@@ -14,7 +14,7 @@ torch.manual_seed(0)
 # ttnn.enable_program_cache(device)
 
 state_dict = torch.load(
-    "/home/moritz/.boltz/boltz1.ckpt", map_location="cpu", mmap=True
+    "/home/moritz/.boltz/boltz1_conf.ckpt", map_location="cpu", mmap=True
 )["state_dict"]
 
 
