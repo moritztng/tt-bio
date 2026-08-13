@@ -17,7 +17,7 @@
   {
    "size": 512,
    "arm": "noshard",
-   "fold_s": 51.025,
+   "fold_s": 51.215,
    "n_tokens": 512,
    "plddt": 0.547851,
    "cif_sha256": {
@@ -80,7 +80,8 @@
     "fused": 488,
     "unfused": 0,
     "l1": 0,
-    "l1_blocks": 0
+    "l1_blocks": 0,
+    "l1_refused": 0
    },
    "transition_h_chunk_size_big": 32,
    "pair_proj_l1_out": true,
@@ -159,35 +160,35 @@
    },
    "sdpa_q_chunk_over_l1": [],
    "loadavg": [
-    "1.12",
-    "0.62",
-    "0.36"
+    "1.49",
+    "0.95",
+    "0.85"
    ],
-   "maxrss_mb": 6114.8,
+   "maxrss_mb": 6113.4,
    "wall_ms": {
     "block:PairformerLayer": {
      "calls": 240,
-     "ms": 33353.12
+     "ms": 33382.97
     },
     "stage:Pairformer": {
      "calls": 4,
-     "ms": 27023.42
+     "ms": 27040.4
     },
     "body:TriangleAttention": {
      "calls": 488,
-     "ms": 26987.05
+     "ms": 26994.61
     },
     "body:TriangleMultiplication": {
      "calls": 488,
-     "ms": 4457.76
+     "ms": 4463.66
     },
     "body:AttentionPairBias": {
      "calls": 192,
-     "ms": 180.12
+     "ms": 183.55
     },
     "body:PairWeightedAveraging": {
      "calls": 12,
-     "ms": 37.84
+     "ms": 38.19
     }
    },
    "decisions": {
@@ -253,17 +254,17 @@
      true
     ]
    },
-   "block_wall_ms": 33353.12,
+   "block_wall_ms": 33382.97,
    "block_calls": 240,
-   "triatt_wall_ms": 26987.05,
+   "triatt_wall_ms": 26994.61,
    "triatt_calls": 488,
-   "trimul_wall_ms": 4457.76,
+   "trimul_wall_ms": 4463.66,
    "trimul_calls": 488
   },
   {
    "size": 512,
    "arm": "on",
-   "fold_s": 44.766,
+   "fold_s": 44.886,
    "n_tokens": 512,
    "plddt": 0.547851,
    "cif_sha256": {
@@ -326,7 +327,8 @@
     "fused": 20984,
     "unfused": 0,
     "l1": 488,
-    "l1_blocks": 20984
+    "l1_blocks": 20984,
+    "l1_refused": 0
    },
    "transition_h_chunk_size_big": 32,
    "pair_proj_l1_out": true,
@@ -405,35 +407,35 @@
    },
    "sdpa_q_chunk_over_l1": [],
    "loadavg": [
-    "1.10",
-    "0.69",
-    "0.39"
+    "2.08",
+    "1.17",
+    "0.93"
    ],
-   "maxrss_mb": 6120.8,
+   "maxrss_mb": 6121.3,
    "wall_ms": {
     "block:PairformerLayer": {
      "calls": 240,
-     "ms": 27121.5
+     "ms": 27122.1
     },
     "stage:Pairformer": {
      "calls": 4,
-     "ms": 22046.41
+     "ms": 22047.72
     },
     "body:TriangleAttention": {
      "calls": 488,
-     "ms": 20628.37
+     "ms": 20626.46
     },
     "body:TriangleMultiplication": {
      "calls": 488,
-     "ms": 4465.01
+     "ms": 4462.67
     },
     "body:AttentionPairBias": {
      "calls": 192,
-     "ms": 183.18
+     "ms": 184.46
     },
     "body:PairWeightedAveraging": {
      "calls": 12,
-     "ms": 38.18
+     "ms": 38.17
     }
    },
    "decisions": {
@@ -499,17 +501,17 @@
      true
     ]
    },
-   "block_wall_ms": 27121.5,
+   "block_wall_ms": 27122.1,
    "block_calls": 240,
-   "triatt_wall_ms": 20628.37,
+   "triatt_wall_ms": 20626.46,
    "triatt_calls": 488,
-   "trimul_wall_ms": 4465.01,
+   "trimul_wall_ms": 4462.67,
    "trimul_calls": 488
   },
   {
    "size": 512,
    "arm": "noshard",
-   "fold_s": 51.116,
+   "fold_s": 51.172,
    "n_tokens": 512,
    "plddt": 0.547851,
    "cif_sha256": {
@@ -572,7 +574,8 @@
     "fused": 488,
     "unfused": 0,
     "l1": 0,
-    "l1_blocks": 0
+    "l1_blocks": 0,
+    "l1_refused": 0
    },
    "transition_h_chunk_size_big": 32,
    "pair_proj_l1_out": true,
@@ -651,35 +654,35 @@
    },
    "sdpa_q_chunk_over_l1": [],
    "loadavg": [
-    "1.00",
-    "0.73",
-    "0.43"
+    "1.73",
+    "1.24",
+    "0.98"
    ],
-   "maxrss_mb": 6121.5,
+   "maxrss_mb": 6121.3,
    "wall_ms": {
     "block:PairformerLayer": {
      "calls": 240,
-     "ms": 33366.83
+     "ms": 33356.66
     },
     "stage:Pairformer": {
      "calls": 4,
-     "ms": 27034.71
+     "ms": 27025.26
     },
     "body:TriangleAttention": {
      "calls": 488,
-     "ms": 26983.59
+     "ms": 26990.31
     },
     "body:TriangleMultiplication": {
      "calls": 488,
-     "ms": 4464.61
+     "ms": 4457.93
     },
     "body:AttentionPairBias": {
      "calls": 192,
-     "ms": 182.17
+     "ms": 180.12
     },
     "body:PairWeightedAveraging": {
      "calls": 12,
-     "ms": 38.13
+     "ms": 37.88
     }
    },
    "decisions": {
@@ -745,17 +748,17 @@
      true
     ]
    },
-   "block_wall_ms": 33366.83,
+   "block_wall_ms": 33356.66,
    "block_calls": 240,
-   "triatt_wall_ms": 26983.59,
+   "triatt_wall_ms": 26990.31,
    "triatt_calls": 488,
-   "trimul_wall_ms": 4464.61,
+   "trimul_wall_ms": 4457.93,
    "trimul_calls": 488
   },
   {
    "size": 512,
    "arm": "on",
-   "fold_s": 44.74,
+   "fold_s": 44.872,
    "n_tokens": 512,
    "plddt": 0.547851,
    "cif_sha256": {
@@ -818,7 +821,8 @@
     "fused": 20984,
     "unfused": 0,
     "l1": 488,
-    "l1_blocks": 20984
+    "l1_blocks": 20984,
+    "l1_refused": 0
    },
    "transition_h_chunk_size_big": 32,
    "pair_proj_l1_out": true,
@@ -897,35 +901,35 @@
    },
    "sdpa_q_chunk_over_l1": [],
    "loadavg": [
-    "1.00",
-    "0.77",
-    "0.46"
+    "1.38",
+    "1.22",
+    "0.99"
    ],
-   "maxrss_mb": 6121.6,
+   "maxrss_mb": 6121.3,
    "wall_ms": {
     "block:PairformerLayer": {
      "calls": 240,
-     "ms": 27112.11
+     "ms": 27129.62
     },
     "stage:Pairformer": {
      "calls": 4,
-     "ms": 22036.77
+     "ms": 22053.76
     },
     "body:TriangleAttention": {
      "calls": 488,
-     "ms": 20624.58
+     "ms": 20629.04
     },
     "body:TriangleMultiplication": {
      "calls": 488,
-     "ms": 4464.23
+     "ms": 4466.96
     },
     "body:AttentionPairBias": {
      "calls": 192,
-     "ms": 181.66
+     "ms": 184.29
     },
     "body:PairWeightedAveraging": {
      "calls": 12,
-     "ms": 38.18
+     "ms": 38.17
     }
    },
    "decisions": {
@@ -991,11 +995,11 @@
      true
     ]
    },
-   "block_wall_ms": 27112.11,
+   "block_wall_ms": 27129.62,
    "block_calls": 240,
-   "triatt_wall_ms": 20624.58,
+   "triatt_wall_ms": 20629.04,
    "triatt_calls": 488,
-   "trimul_wall_ms": 4464.23,
+   "trimul_wall_ms": 4466.96,
    "trimul_calls": 488
   }
  ],
@@ -1023,46 +1027,46 @@
   "512": {
    "noshard": {
     "fold_s": [
-     51.025,
-     51.116
+     51.215,
+     51.172
     ],
     "block_ms": [
-     33353.12,
-     33366.83
+     33382.97,
+     33356.66
     ],
     "plddt": [
      0.547851,
      0.547851
     ],
     "n": 2,
-    "fold_s_median": 51.07,
-    "fold_s_min": 51.025,
-    "fold_s_spread": 0.091,
-    "block_ms_median": 33359.98,
-    "block_ms_spread": 13.71
+    "fold_s_median": 51.194,
+    "fold_s_min": 51.172,
+    "fold_s_spread": 0.043,
+    "block_ms_median": 33369.82,
+    "block_ms_spread": 26.31
    },
    "on": {
     "fold_s": [
-     44.766,
-     44.74
+     44.886,
+     44.872
     ],
     "block_ms": [
-     27121.5,
-     27112.11
+     27122.1,
+     27129.62
     ],
     "plddt": [
      0.547851,
      0.547851
     ],
     "n": 2,
-    "fold_s_median": 44.753,
-    "fold_s_min": 44.74,
-    "fold_s_spread": 0.026,
-    "block_ms_median": 27116.81,
-    "block_ms_spread": 9.39
+    "fold_s_median": 44.879,
+    "fold_s_min": 44.872,
+    "fold_s_spread": 0.014,
+    "block_ms_median": 27125.86,
+    "block_ms_spread": 7.52
    },
-   "aa_floor_fold_s": 0.026,
-   "aa_floor_block_ms": 9.39
+   "aa_floor_fold_s": 0.014,
+   "aa_floor_block_ms": 7.52
   }
  }
 }
