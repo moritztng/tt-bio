@@ -1,5 +1,5 @@
 {
- "struct": "/home/moritz/.coworker/wt/wh-correctness-input-sweep/perf/wh-correctness/results/artifacts/comp_abag_esmfold2-fast/target_1.cif",
+ "struct": "results/artifacts/comp_abag_esmfold2-fast/target_1.cif",
  "checks": {
   "n_atoms": 4913,
   "bbox_diagonal": 140.4,
@@ -60,9 +60,9 @@
    }
   ],
   "clashes": {
-   "n": 3,
+   "n": 0,
    "heavy_atoms": 4913,
-   "worst_dist": 1.928,
+   "worst_dist": 0.0,
    "threshold": 2.0,
    "budget": 4.913
   },
@@ -83,8 +83,7 @@
  },
  "fail": [],
  "warn": [
-  "chain A (protein): 97.5% of Ca-Ca steps in band (shipped predictions measure 0.970-1.000)",
-  "3 marginal contacts < 2.0 A (worst 1.928 A)"
+  "chain A (protein): 97.5% of Ca-Ca steps in band (shipped predictions measure 0.970-1.000)"
  ],
  "verdict": "WARN"
 }
