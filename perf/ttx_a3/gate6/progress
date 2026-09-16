@@ -148,3 +148,12 @@
 2026-09-16T16:05:14Z GATE_DRIVER_DONE
 2026-09-16T16:05:14Z PHASE 2/5 size ladder, in-regime: rf3 (the 1088 rung, the one cell above the cap)
 2026-09-16T16:05:14Z splice-rf3 START card=3 loadavg=0.07
+2026-09-16T16:15:44Z splice-rf3 rc=1 loadavg=1.22
+2026-09-16T16:15:44Z splice-rf3-att2 START card=3 loadavg=1.22
+2026-09-16T16:21:04Z VOID-splice-rf3-att2 killed by worker at the 640 rung (explicit pids 15371 15375 15473 31486-31488 33793 33794 33796, then a later-spawn child): attempt 1 refused DETERMINISTICALLY, not on a wedge. rf3 p300c baseline is stale against 9 merged levers (FP32_SOFTMAX_L1_GRID, TRIMUL_MASK_AFTER_MOVE, APB_CONCAT_HEADS, ATOM_AXIS_BUCKET, TRANSITION_H_CHUNK absent from the record; B2_TOKEN_DIT_SDPA False->True; TRIMUL_TAIL_F1, REBLOCK_PERMUTE, PAIR_PROJ_MINIMAL_MATMUL clauses drifted). Re-running the same 7 folds cannot change that, so attempts 2 and 3 would have burned 14 min of the only idle box today to re-record the same refusal.
+2026-09-16T16:21:04Z ATTRIBUTION TARGET: rf3/1088 is the ONLY rung where an SDPA-family row moves (SDPA_WIDE_K 0.000->1.000 started firing, SDPA_Q_CHUNK_FITS overflow-set 2->0, TRIMUL_TAIL_F1 clause k_tiles=2,4 -> k_tiles=4). Rungs 256-1024 move none. The baseline is flag-OFF, so those three are either this lever or another >1024-threshold lever. A flag-off census at 1088 separates them; that is the measurement 7 passes have not taken.
+2026-09-16T16:21:26Z cen1088-on START card=3 loadavg=2.23
+2026-09-16T16:24:27Z cen1088-on rc=0 loadavg=1.42
+2026-09-16T16:24:27Z cen1088-off START card=3 loadavg=1.42
+2026-09-16T16:27:35Z cen1088-off rc=0 loadavg=1.02
+2026-09-16T16:27:35Z CEN1088_DONE
