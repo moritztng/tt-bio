@@ -626,6 +626,6 @@
    "median": 2.6688442768859253
   },
   "ratio_last_over_first": 0.8626350480575551,
-  "reading": "flat in depth -- consistent with a per-block error that does not accumulate through the stack"
+  "reading": "flat in depth -- neither the forward nor the backward direction accumulates over the stack"
  }
 }
