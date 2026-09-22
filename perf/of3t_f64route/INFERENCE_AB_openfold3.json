@@ -1,13 +1,13 @@
 {
- "AA_floor_seconds": 0.28,
+ "AA_floor_seconds": 0.45,
  "AA_floor_seconds_per_arm": {
-  "base": 0.18,
+  "base": 0.45,
   "off": 0.28,
-  "on": 0.01
+  "on": 0.31
  },
  "AB_seconds": {
-  "off_minus_base": 0.41,
-  "on_minus_off": 0.11
+  "off_minus_base": 0.32,
+  "on_minus_off": -0.04
  },
  "arms": {
   "base": [
@@ -23,7 +23,7 @@
     },
     "clock_line": "CLOCK: dev0 min 800 / median 1350 / max 1350 MHz over 14 samples, polled DURING the work",
     "rc": 0,
-    "seconds": 40.39,
+    "seconds": 40.57,
     "softmax_census": {},
     "tail": ""
    },
@@ -39,7 +39,7 @@
     },
     "clock_line": "CLOCK: dev0 min 800 / median 1350 / max 1350 MHz over 14 samples, polled DURING the work",
     "rc": 0,
-    "seconds": 40.57,
+    "seconds": 40.12,
     "softmax_census": {},
     "tail": ""
    }
@@ -53,17 +53,18 @@
      "max": 1350,
      "median": 1350,
      "min": 800,
-     "n": 15
+     "n": 14
     },
-    "clock_line": "CLOCK: dev0 min 800 / median 1350 / max 1350 MHz over 15 samples, polled DURING the work",
+    "clock_line": "CLOCK: dev0 min 800 / median 1350 / max 1350 MHz over 14 samples, polled DURING the work",
     "rc": 0,
-    "seconds": 41.03,
+    "seconds": 40.52,
     "softmax_census": {
      "declined": 0,
      "elements": 0,
      "refused": 0,
      "selected": 0,
-     "served": 0
+     "served": 0,
+     "tail": 0
     },
     "tail": ""
    },
@@ -79,13 +80,14 @@
     },
     "clock_line": "CLOCK: dev0 min 800 / median 1350 / max 1350 MHz over 14 samples, polled DURING the work",
     "rc": 0,
-    "seconds": 40.75,
+    "seconds": 40.8,
     "softmax_census": {
      "declined": 0,
      "elements": 0,
      "refused": 0,
      "selected": 0,
-     "served": 0
+     "served": 0,
+     "tail": 0
     },
     "tail": ""
    }
@@ -103,13 +105,14 @@
     },
     "clock_line": "CLOCK: dev0 min 800 / median 1350 / max 1350 MHz over 14 samples, polled DURING the work",
     "rc": 0,
-    "seconds": 41.0,
+    "seconds": 40.46,
     "softmax_census": {
      "declined": 0,
      "elements": 0,
      "refused": 0,
      "selected": 0,
-     "served": 0
+     "served": 0,
+     "tail": 0
     },
     "tail": ""
    },
@@ -125,22 +128,21 @@
     },
     "clock_line": "CLOCK: dev0 min 800 / median 1350 / max 1350 MHz over 14 samples, polled DURING the work",
     "rc": 0,
-    "seconds": 40.99,
+    "seconds": 40.77,
     "softmax_census": {
      "declined": 0,
      "elements": 0,
      "refused": 0,
      "selected": 0,
-     "served": 0
+     "served": 0,
+     "tail": 0
     },
     "tail": ""
    }
   ]
  },
  "arms_below_1200MHz": [],
- "arms_slower_than_floor": [
-  "off_minus_base"
- ],
+ "arms_slower_than_floor": [],
  "base_equals_off": true,
  "card": "3",
  "clock": {
@@ -163,7 +165,7 @@
     "max": 1350,
     "median": 1350,
     "min": 800,
-    "n": 15
+    "n": 14
    },
    {
     "max": 1350,
@@ -220,36 +222,36 @@
  "lever_env": "TT_BIO_HOST_F64_SOFTMAX_AB",
  "lever_value": "all",
  "median_seconds": {
-  "base": 40.48,
-  "off": 40.89,
-  "on": 41.0
+  "base": 40.34,
+  "off": 40.66,
+  "on": 40.62
  },
  "model": "openfold3",
  "off_equals_on": true,
  "readable_above_the_floor": {
-  "off_minus_base": true,
+  "off_minus_base": false,
   "on_minus_off": false
  },
  "reps": 2,
  "seconds": {
   "base": [
-   40.39,
-   40.57
+   40.57,
+   40.12
   ],
   "off": [
-   41.03,
-   40.75
+   40.52,
+   40.8
   ],
   "on": [
-   41.0,
-   40.99
+   40.46,
+   40.77
   ]
  },
  "softmax_calls_per_fold": {
   "off": 0,
   "on": 0
  },
- "verdict": "LEVER: LEVER FREE: off == on byte for byte, and on-minus-off (0.11 s) is inside the 0.28 s A/A floor | TREE: TREE DIFFERS: base != off -- NAME THE COMMITS between the two trees; this axis is not a lever reading, and off-minus-base is 0.41 s against a 0.28 s floor",
- "verdict_lever": "LEVER FREE: off == on byte for byte, and on-minus-off (0.11 s) is inside the 0.28 s A/A floor",
- "verdict_tree": "TREE DIFFERS: base != off -- NAME THE COMMITS between the two trees; this axis is not a lever reading, and off-minus-base is 0.41 s against a 0.28 s floor"
+ "verdict": "LEVER: LEVER FREE: off == on byte for byte, and on-minus-off (-0.04 s) is inside the 0.45 s A/A floor | TREE: TREE IDENTICAL: base == off byte for byte, and off-minus-base (0.32 s) is inside the 0.45 s A/A floor",
+ "verdict_lever": "LEVER FREE: off == on byte for byte, and on-minus-off (-0.04 s) is inside the 0.45 s A/A floor",
+ "verdict_tree": "TREE IDENTICAL: base == off byte for byte, and off-minus-base (0.32 s) is inside the 0.45 s A/A floor"
 }
