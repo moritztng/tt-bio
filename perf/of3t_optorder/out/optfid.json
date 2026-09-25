@@ -3,14 +3,14 @@
  "argv": [],
  "env": {
   "host": "pc",
-  "before_rev": "HEAD",
+  "before_rev": "975b6a172",
   "before_sha": "975b6a172dbf2de41d51684eee83700275c71883",
-  "after_commit": "975b6a172dbf2de41d51684eee83700275c71883",
-  "after_dirty": true,
+  "after_commit": "0819197a0b3859b4618f00e548391643745544ee",
+  "after_dirty": false,
   "branch": "wk/of3t-optorder",
   "python": "3.11.2",
   "numpy": "2.4.6",
-  "started_utc": "2026-09-25T18:43:42Z",
+  "started_utc": "2026-09-25T18:50:27Z",
   "card_opened": false,
   "ttnn_imported": false,
   "ttnn_imported_after": false
@@ -29,10 +29,13 @@
   ]
  },
  "duplicate_check": {
-  "params": 5,
+  "params": 240,
+  "distinct_shapes": 12,
   "init_master_differs_from_init_device_on": [],
+  "new_init_differs_from_old_init_master_on": [],
   "identical": true
  },
+ "checkpoint_roundtrip": "safetensors absent on this interpreter; run this script on qb2's bcx_e2e_venv for the checkpoint arm",
  "arms": [
   {
    "arm": "batch/sched=False",
