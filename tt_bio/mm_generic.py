@@ -223,6 +223,19 @@ def _build_core_order_for_axis(core, transpose, axis_length, noc, axis_is_x, ini
     return order, index_of_current
 
 
+def static_cb_bytes(block, in0_dtype, in1_dtype, out_dtype):
+    """Per-core bytes of the static circular buffers `build` lays out for `block` (no bias).
+
+    Mirrors the `cbs` list in `build`: in0, in1 and out double-buffered, the intermediate single
+    and priced at fp32. A caller placing a tensor in L1 next to this program reserves at least
+    this much, or program creation throws "Statically allocated circular buffers ... clash with
+    L1 buffers".
+    """
+    M, K, N = (int(b) for b in block[:3])
+    return (2 * M * K * tile_bytes(in0_dtype) + 2 * K * N * tile_bytes(in1_dtype)
+            + 2 * M * N * tile_bytes(out_dtype) + M * N * tile_bytes(ttnn.float32))
+
+
 def _cb(idx, core_grid, page_size, num_tiles, data_format):
     fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=data_format, page_size=page_size)
     return ttnn.CBDescriptor(
