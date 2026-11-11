@@ -3418,8 +3418,11 @@ class Protenix:
         trunk-pair-z term (reference transformer.py prepare_cache, r_l path)."""
         import torch.nn.functional as F
         E = "diffusion_module.atom_attention_encoder."
-        lnz = F.layer_norm(pair_z, (pair_z.shape[-1],)) * self._w[E + "layernorm_z.weight"]
-        return self._plm_gather(F.linear(lnz, self._w[E + "linear_no_bias_z.weight"]), a2t, nb)
+        # fp32 on the host like every other host weight read: a bf16 checkpoint (opendde-v2) keeps bf16
+        # weights in _w, and the row-blocked conditioning hands over an fp32 pair (1024 tokens).
+        z = pair_z.float()
+        lnz = F.layer_norm(z, (z.shape[-1],)) * self._w[E + "layernorm_z.weight"].float()
+        return self._plm_gather(F.linear(lnz, self._w[E + "linear_no_bias_z.weight"].float()), a2t, nb)
 
     @staticmethod
     def _plm_gather(ztok, a2t, nb):
