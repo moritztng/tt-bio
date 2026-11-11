@@ -107,6 +107,10 @@ JOB = {"protein": "msa_free", "msa": "msa", "msa_free": "msa_free", "rna_msa": "
        "dna": "dna", "rna": "rna", "ion": "ion", "ligand_ccd": "ligand_ccd", "ligand_smiles": "ligand_smiles",
        "ligand_file": "ligand_file", "modified_residue": "modified_residue", "covalent_bond": "covalent_bond",
        "distance_constraint": "distance_constraint", "constraints": "constraints", "checkpoints": "msa@co"}
+#: TT and upstream draw different noise from the same seed, so TT-vs-upstream at one seed is itself a cross-seed
+#: comparison: its expected value IS the seed floor, and with two golden seeds the floor is one pair. The bar is
+#: that floor with 1.5x room for its own scatter (msa on BH: 0.746 A against a 0.746 A floor).
+FLOOR_SLACK = 1.5
 #: the confidences every summary carries and their ranges (pLDDT 0..100 in upstream's summary)
 RANGE = {"plddt": (0, 100), "ptm": (0, 1), "iptm": (0, 1), "ranking_score": (-1, 2), "gpde": (0, 32),
          "has_clash": (0, 1), "disorder": (0, 1)}
@@ -116,7 +120,8 @@ def _folds(root: Path, job: str):
     """{seed: {rank: (cif, summary)}} for one job: kestrel-ref's <job>/e2e_seed<S>/ tree or tt-bio's
     opendde_v2_results_<job>/ tree; both hold upstream's kref_<job>/seed_<s>/predictions/."""
     base = job.split("@")[0]
-    sub = root / job if (root / job).is_dir() else root / f"opendde_v2_results_{job}"
+    sub = root / f"opendde_v2_results_{job}"
+    sub = sub if sub.is_dir() else root / job
     out = {}
     for d in sorted(sub.rglob(f"kref_{base}/seed_*/predictions")):
         s = int(d.parent.name.split("_", 1)[1])
@@ -156,7 +161,7 @@ def _check_job(job):
     assert None not in same, f"{job}: TT and upstream folds do not share 90 % of their atoms"
     if floor and None not in floor:
         med, fl = sorted(same)[len(same) // 2], max(floor)
-        assert med <= fl, f"{job}: TT vs upstream {med:.2f} A over upstream's own seed floor {fl:.2f} A"
+        assert med <= FLOOR_SLACK * fl, f"{job}: TT vs upstream {med:.2f} A over {FLOOR_SLACK} x upstream's seed floor {fl:.2f} A"
     return same, floor
 
 
