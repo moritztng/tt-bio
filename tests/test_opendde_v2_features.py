@@ -100,6 +100,20 @@ def test_sampler_defaults_are_upstreams():
     assert DIFFUSION_SAMPLES.get("opendde-v2", DIFFUSION_SAMPLES_DEFAULT) == 5   # batch_inference.py pred -e
 
 
+def test_msa_env_default_is_upstreams(tmp_path):
+    """opendde-v2's unpaired search adds the ColabFold environmental DB as upstream's does
+    (msa_service_client.py:381); other models do not; an explicit flag wins either way; a local DB
+    without the env DB searches without it rather than failing."""
+    from tt_bio.main import _resolve_use_envdb
+    assert _resolve_use_envdb("opendde-v2", None, None) is True
+    assert _resolve_use_envdb("protenix-v2", None, None) is False
+    assert _resolve_use_envdb("opendde-v2", False, None) is False
+    assert _resolve_use_envdb("protenix-v2", True, None) is True
+    assert _resolve_use_envdb("opendde-v2", None, str(tmp_path)) is False
+    (tmp_path / "COLABDB_READY").touch()
+    assert _resolve_use_envdb("opendde-v2", None, str(tmp_path)) is True
+
+
 def test_tfg_guidance_help_names_opendde_v2():
     """FLAG_READERS lets opendde-v2 read --use_tfg_guidance, so its help must say so."""
     from tt_bio.main import predict
