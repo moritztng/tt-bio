@@ -10,4 +10,8 @@ venv/bin/python -m pip install -q torch==2.15.0 --index-url https://download.pyt
 venv/bin/python -m pip install -q "$SRC"
 venv/bin/python -m pip freeze > freeze.txt
 sha256sum freeze.txt > freeze.sha256
+# kalign for template features (upstream calls it on template hits)
+mkdir -p tools && [ -x tools/kalign/build/src/kalign ] || {
+  git clone -q --depth 1 --branch v3.4.0 https://github.com/TimoLassmann/kalign.git tools/kalign
+  cmake -S tools/kalign -B tools/kalign/build -DCMAKE_BUILD_TYPE=Release && make -C tools/kalign/build -j2; }
 echo BUILD_OK

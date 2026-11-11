@@ -18,6 +18,7 @@ UPSTREAM_SHA = "zip:4f3dca1886f2a153d145b2643d5a56d44e5a79bf8297e5fd87b7cd11af45
 HOME = Path.home() / "conf/kestrel"
 CKPT = {"rc": HOME / "drop/opendde_v2_rc_bf16.pt", "co": HOME / "drop/opendde_v2_co_rc_bf16.pt"}
 INPUTS = HOME / "ref/inputs"
+KALIGN = HOME / "ref/tools/kalign/build/src/kalign"  # v3.4.0, built by build_env.sh
 
 # Module classes the port replaces; per-class sampling keeps the pairformer stacks affordable.
 DEFAULT_CLASSES = [
@@ -33,6 +34,8 @@ DEFAULT_CLASSES = [
 def job_and_flags(feature: str) -> tuple[dict, dict]:
     job = json.loads((INPUTS / f"{feature}.json").read_text())[0]
     flags = {"use_msa": False, **json.loads((INPUTS / "flags.json").read_text())[feature]}
+    if flags.get("use_template"):
+        flags["kalign_binary_path"] = str(KALIGN)
     return job, flags
 
 
