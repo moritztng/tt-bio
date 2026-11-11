@@ -13277,21 +13277,20 @@ class TriangleAttention(Module):
             head_major = len(g_in.shape) == 4
             o_major = len(o_in.shape) == 4 and not head_major   # kept for the tail, g as projected
             if (head_major or o_major) and not gate_fused and (o_major or self.o_bias is None):
-                fused = None
-                if resid_t is not None:
+                def gop(**kw):
+                    # The gate sizes the CBs against the largest free L1 block; one that is a hole above live
+                    # buffers rather than the bottom region the CBs take is refused at launch. Decline then.
                     try:
-                        fused = _triatt_qkv.gated_out_proj(o_in, g_in, self.o_weight, self.compute_kernel_config,
-                                                           bias=self.o_bias, resid_t=resid_t)
+                        return _triatt_qkv.gated_out_proj(o_in, g_in, self.o_weight, self.compute_kernel_config,
+                                                          bias=self.o_bias, **kw)
                     except RuntimeError as exc:
                         if "circular buffers" not in str(exc):
                             raise
                         _triatt_qkv.GOP_STATS[1] += 1
-                else:
-                    fused = _triatt_qkv.gated_out_proj(o_in, g_in, self.o_weight, self.compute_kernel_config,
-                                                       resid=resid, bias=self.o_bias)
+                        return None
+                fused = gop(resid_t=resid_t) if resid_t is not None else gop(resid=resid)
                 if fused is None and (resid is not None or resid_t is not None):
-                    fused = _triatt_qkv.gated_out_proj(o_in, g_in, self.o_weight,
-                                                       self.compute_kernel_config, bias=self.o_bias)
+                    fused = gop()
                 if fused is not None:
                     ttnn.deallocate(o_in)
                     ttnn.deallocate(g_in)
