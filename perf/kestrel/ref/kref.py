@@ -39,12 +39,13 @@ def job_and_flags(feature: str) -> tuple[dict, dict]:
     return job, flags
 
 
-def build(feature: str, ckpt: str, out_dir: Path, device: str = "cpu", **sampler) -> tuple[InferenceRunner, dict]:
+def build(feature: str, ckpt: str, out_dir: Path, device: str = "cpu", dtype: str = "fp32", **sampler) -> tuple[InferenceRunner, dict]:
     """fp32 with the plain torch triangle kernels and TF32 off on every device, so a CUDA golden runs the same
-    computation as the CPU one (on CPU upstream's "auto" already resolves to torch and TF32 does not apply)."""
+    computation as the CPU one (on CPU upstream's "auto" already resolves to torch and TF32 does not apply).
+    dtype="bf16" is upstream's opt-in CUDA autocast (its CLI default is fp32); nothing else changes."""
     job, flags = job_and_flags(feature)
     configs = build_predict_config(
-        out_dir=str(out_dir), dtype="fp32", device=device, model_name="opendde_v2",
+        out_dir=str(out_dir), dtype=dtype, device=device, model_name="opendde_v2",
         load_checkpoint_path=str(CKPT[ckpt]), trimul_kernel="torch", triatt_kernel="torch", enable_tf32=False,
         **sampler, **flags,
     )
