@@ -7,7 +7,9 @@ The CIFs of a fold are ranked by ranking_score, not numbered by noise draw, so a
 would pair different draws by file name. Samples pair by the assignment with the least total RMSD instead; the pairing
 is unambiguous when every matched pair sits below the closest two distinct base samples (`pairing_unambiguous`).
 
-Usage: python perf/mol1/fair/grade_ab.py BASE_DIR ARM_DIR [--out grade.json]
+Usage: python perf/mol1/fair/grade_ab.py BASE_DIR ARM_DIR [--out grade.json] [--any-clock]
+--any-clock also grades rounds discarded only for their AICLK: the structure does not depend on the clock, the walls
+and clocks of such rounds are reported but stand for nothing.
 Each DIR is a one-chip run.py --out (runs.jsonl + chip*/r<i>-s<seed>/ CIFs); arms pair by seed.
 """
 import argparse
@@ -40,12 +42,13 @@ def cif_xyz(path):
     return torch.tensor(xyz, dtype=torch.float64)
 
 
-def rounds(d):
-    """seed -> {wall_s, clock, samples: [xyz, ...]} for the clean warm rounds of one run.py out dir."""
+def rounds(d, any_clock=False):
+    """seed -> {wall_s, clock, samples: [xyz, ...]} for the clean warm rounds of one run.py out dir (with `any_clock`,
+    also the rounds discarded only as clock artifacts)."""
     out = {}
     for line in open(Path(d) / "runs.jsonl"):
         r = json.loads(line)
-        if r.get("kind") != "warm" or r.get("discard"):
+        if r.get("kind") != "warm" or (r.get("discard") and not (any_clock and r["discard"].startswith("clock_artifact"))):
             continue
         c = r["per_chip"][0]
         if c.get("err") or not c.get("finite"):
@@ -70,8 +73,9 @@ def main():
     ap.add_argument("base")
     ap.add_argument("arm")
     ap.add_argument("--out")
+    ap.add_argument("--any-clock", action="store_true")
     a = ap.parse_args()
-    b, x = rounds(a.base), rounds(a.arm)
+    b, x = rounds(a.base, a.any_clock), rounds(a.arm, a.any_clock)
     same = sorted(set(b) & set(x))
     folds = {}  # distinct base folds, keyed by their coordinates
     for s in sorted(b):
@@ -91,7 +95,7 @@ def main():
            "distinct_base_folds": len(folds),
            "seed_floor_rmsd_A": {"median": med([f[0] for f in floor]), "min": round(min(f[0] for f in floor), 3) if floor else None,
                                  "n": len(floor)},
-           "seed_floor_lddt_median": med([f[1] for f in floor]), "bar_A": BAR_A}
+           "seed_floor_lddt_median": med([f[1] for f in floor]), "bar_A": BAR_A, "any_clock": a.any_clock}
     m = res["same_seed_rmsd_A"]["median"]
     res["pairing_unambiguous"] = bool(dev and floor and max(d[0] for d in dev) < min(f[0] for f in floor))
     res["pass"] = bool(m is not None and m <= BAR_A)
