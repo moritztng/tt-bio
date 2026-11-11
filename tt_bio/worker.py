@@ -146,6 +146,9 @@ def _bind_host_threads() -> None:
 
 
 def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
+    from tt_bio.main import canonical_model
+    if "model" in cfg:
+        cfg["model"] = canonical_model(cfg["model"])
     """Make sure model files and caches exist locally for this worker.
 
     Model checkpoints and the molecule library are always resolved to the
@@ -201,13 +204,13 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # Kestrel has no public download: --checkpoint or $TT_BIO_KESTREL names a local copy. Its reference
     # conformers are upstream's own, as Mol-1 reads its own: `ccd_table.npz` beside the checkpoint (written
     # from upstream's CCD pickle by protenix_data.write_conformer_table), or $TT_BIO_KESTREL_CONFORMERS.
-    if cfg.get("model") == "kestrel":
+    if cfg.get("model") == "opendde-v2":
         cfg["opendde_ckpt"] = cfg.get("checkpoint") or os.environ.get("TT_BIO_KESTREL")
         if not cfg["opendde_ckpt"]:
-            raise RuntimeError("--model kestrel needs its checkpoint: pass --checkpoint or set TT_BIO_KESTREL")
+            raise RuntimeError("--model opendde-v2 needs its checkpoint: pass --checkpoint or set TT_BIO_KESTREL")
         table = os.environ.get("TT_BIO_KESTREL_CONFORMERS") or Path(cfg["opendde_ckpt"]).with_name("ccd_table.npz")
         if not Path(table).is_file():
-            raise RuntimeError(f"--model kestrel reads upstream's reference conformers from {table}, which is missing; "
+            raise RuntimeError(f"--model opendde-v2 reads upstream's reference conformers from {table}, which is missing; "
                                "write it with tt_bio.protenix_data.write_conformer_table from upstream's "
                                "components.cif.rdkit_mol.pkl")
         cfg["conformer_table"] = str(table)
@@ -658,6 +661,18 @@ def _with_searched(side: dict, chains, chain_specs, paired_a3ms) -> dict:
     return out
 
 
+def _sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg) -> dict:
+    """A JSON input's MSA features, built exactly as upstream builds them, from the sidecar alignments plus the
+    searched ones for chains it left out. Empty for ordinary YAML/FASTA inputs (no sidecar) and --single_sequence.
+    Protenix-v2 / Mol-1 and OpenDDE share it: OpenDDE once built only the searched MSA, so a JSON input's own
+    alignments were replaced by an online search of every chain."""
+    if not side or cfg.get("single_sequence"):
+        return {}
+    from tt_bio.protenix_msa import features_from_sidecar
+    return features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
+                                 use_rna_msa=bool(cfg.get("use_rna_msa")))
+
+
 def search_msas(path, chains, cfg, progress=None) -> None:
     """Search the unpaired a3m of every protein chain the input left to the search and the
     cache lacks, batched into one call, into ``cfg["msa_dir"]``. Touches no device.
@@ -695,7 +710,7 @@ def _msa_source(cfg) -> bool:
 #: Models that read no alignment at all, so there is nothing to search ahead of the lease.
 _NO_MSA = ("esmfold2-fast", "af2ig")
 #: Models whose upstream pairs a heteromer's MSA (see _paired_msa).
-_PAIRS = ("esmfold2", "opendde", "opendde-abag", "kestrel", "openbind")
+_PAIRS = ("esmfold2", "opendde", "opendde-abag", "opendde-v2", "openbind")
 
 
 def prefetch_msas(model: str, paths, cfg) -> None:
@@ -1353,7 +1368,7 @@ class _WorkerState:
             self.model = rf3_model.load(
                 cfg["rf3_ckpt"], ckc,
                 num_timesteps=int(cfg.get("sampling_steps") or 200))
-        elif model_id in ("opendde", "opendde-abag", "kestrel"):
+        elif model_id in ("opendde", "opendde-abag", "opendde-v2"):
             from tt_bio.opendde import OpenDDE
             from tt_bio.tenstorrent import cleanup, get_device
 
@@ -1486,7 +1501,7 @@ class _WorkerState:
         return contextlib.nullcontext()
 
     def predict_one(self, path: Path, cfg: dict[str, Any]):
-        if cfg.get("model") in ("opendde", "opendde-abag", "kestrel"):
+        if cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2"):
             return self._predict_opendde_one(path, cfg)
         if cfg.get("model") in _protenix_family():
             return self._predict_protenix_one(path, cfg)
@@ -1730,27 +1745,28 @@ class _WorkerState:
                            output_format=cfg.get("output_format"))
         bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
         msa_dir = Path(cfg["msa_dir"])
-
-        # A staged upstream JSON carries its alignments in a sidecar: those chains are not searched, and their MSA
-        # features are built from it below, as the Protenix path does (upstream OpenDDE reads the same fields).
+        # An upstream JSON input's own alignments (its sidecar) are used and never searched, as in Protenix-v2.
         from tt_bio.protenix_json import sidecar
         side = sidecar(path)
-        search_msas(path, _left_to_search(path, chains), cfg, report_progress)
+        left = _left_to_search(path, chains)
+
+        search_msas(path, left, cfg, report_progress)
         chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=False)
 
         # --msa_cache_only: the cache is the only source, so a miss is an error. Without this
         # _resolve_a3m_text returns None for an uncached chain and the fold quietly proceeds
         # single-sequence for it -- a large, invisible accuracy loss in a benchmark run.
         if cfg.get("msa_cache_only"):
+            todo = {c[0] for c in left}
             uncached = [cid for (cid, _s, _sp, mt, _mo), (_q, a3m, _m)
-                        in zip(chains, chain_specs) if mt == "protein" and not a3m]
+                        in zip(chains, chain_specs) if mt == "protein" and not a3m and cid in todo]
             if uncached:
                 raise RuntimeError(
                     f"--msa_cache_only: no cached a3m in {msa_dir} for protein chain(s) "
                     f"{uncached}. Folding them single-sequence would silently change MSA "
                     "depth; search them first, or drop --msa_cache_only.")
 
-        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg)
+        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg) if _protein(left) else None
 
         report_progress("prep")
         # `templates:` -> real template features. The template embedder is always on for
@@ -1767,23 +1783,20 @@ class _WorkerState:
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],
                                        template_dir=tmpl_dir, template_all_gap=True,
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
-        if side and not cfg.get("single_sequence"):
-            from tt_bio.protenix_msa import features_from_sidecar
-            feats.update(features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
-                                               use_rna_msa=bool(cfg.get("use_rna_msa"))))
+        feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
         if side and side.get("templates") and cfg.get("use_template"):
             # the job's templatesPath hits under --use_template; without it upstream OpenDDE keeps its all-gap slots
             from tt_bio import protenix_templates_json as ptj
             feats.update(ptj.features_from_sidecar(feats, chains, side, True))
-        if model == "kestrel":                         # X / N / DN reduced to backbone, identity hidden
+        if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
             from tt_bio.kestrel.io import kestrel_features
             kestrel_features(feats)
         # Kestrel's trunk input (tt_bio.kestrel.constraint); the public checkpoints have no embedder for it.
         from tt_bio.kestrel.io import read_distance_constraint
         spec = read_distance_constraint(path)
         if spec is not None:
-            if model != "kestrel":
-                raise RuntimeError(f"distance_constraint needs a checkpoint with a constraint embedder (--model kestrel); "
+            if model != "opendde-v2":
+                raise RuntimeError(f"distance_constraint needs a checkpoint with a constraint embedder (--model opendde-v2); "
                                    f"{model} has none")
             from tt_bio.kestrel.constraint import distance_constraint_feature
             from tt_bio.tfg.features import entity_groups
@@ -1858,10 +1871,7 @@ class _WorkerState:
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
         # A JSON input's MSA features are built exactly as upstream builds them, from the sidecar alignments
         # plus the searched ones for chains it left out. Ordinary YAML/FASTA inputs have no sidecar.
-        if side and not cfg.get("single_sequence"):
-            from tt_bio.protenix_msa import features_from_sidecar
-            feats.update(features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
-                                               use_rna_msa=bool(cfg.get("use_rna_msa"))))
+        feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
         if side:
             # its templates too: templatesPath hits under --use_template, upstream's empty set otherwise
             from tt_bio import protenix_templates_json as ptj

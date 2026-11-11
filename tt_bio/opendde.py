@@ -429,6 +429,8 @@ def route_opendde_weights(state_dict):
         (the reused Protenix-v2 pairformer-block remap; the refiner IS a PairformerStack).
       - ``constraint``: ``constraint_embedder.*`` (prefix stripped), empty on checkpoints
         without a constraint embedder.
+      - ``design_condition_embedder.*`` is dropped: upstream builds it for training only, and
+        inference never reads it.
       - ``shared``   : everything else -> the Protenix-v2-family graph, keys byte-identical
         to protenix-v2.pt, so it feeds the existing ``protenix.Protenix`` stack unchanged.
 
@@ -437,6 +439,8 @@ def route_opendde_weights(state_dict):
     import re
     import tt_bio.protenix_weights as PW
     EP, RP, CP = "structural_token_expander.", "structural_token_refiner.", "constraint_embedder."
+    TRAINING_ONLY = "design_condition_embedder."
+    state_dict = {k: v for k, v in state_dict.items() if not k.startswith(TRAINING_ONLY)}
     exp = {k[len(EP):]: v for k, v in state_dict.items() if k.startswith(EP)}
     ref_raw = {k: v for k, v in state_dict.items() if k.startswith(RP)}
     con = {k[len(CP):]: v for k, v in state_dict.items() if k.startswith(CP)}

@@ -23,7 +23,7 @@ def tt_round(sha, size, wall, mhz, part="p150a", chips=1, **kw):
             "size": size, "tokens": size, "predictions": chips, "wall_s": wall, "predictions_per_s": chips / wall,
             "work": {"recycling_steps": 10, "sampling_steps": 200, "diffusion_samples": 5}, "aiclk_mhz": mhz,
             "aiclk_min_mhz": mhz, "host": "box", "firmware": "fw", "raw": f"/r/{part}{size}", "t": "2026-11-11T00:00:00Z",
-            "per_chip": [{"coords_sha256": "x"}] * chips, **kw}
+            "per_chip": [{"coords_sha256": "x"}] * chips, "msa": "frozen", **kw}
 
 
 def test_ratio_and_gate_shape(tmp_path, monkeypatch):
@@ -41,6 +41,7 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     lines += [tt_round(sha, s, 20.0, 1000, part="wh", chips=8) for s in V.SIZES for _ in range(5)]
     lines.append(tt_round(sha, 512, 1.0, 900))                                       # BH clock artifact
     lines.append(tt_round(sha, 512, 1.0, 1350, work={"recycling_steps": 3}))         # fewer recycles: a cheat
+    lines.append(tt_round(sha, 512, 1.0, 1350, msa="cli"))                           # MSA searched, not frozen
     runs.write_text("".join(json.dumps(x) + "\n" for x in lines))
     (st / "evidence/gpu-b200.jsonl").write_text("".join(json.dumps(
         {"kind": "warm", "size": s, "predictions": 1, "wall_s": 2.0, "arm": "a", "batch": 1, "session": "s",
@@ -53,7 +54,7 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     assert c["galaxy_bh"]["ratio"] == pytest.approx(0.35) and c["galaxy_bh"]["rounds"] == 5
     assert c["galaxy_wh"]["ratio"] == pytest.approx((0.4 / 8 / 2000) / (0.5 / 8750), abs=1e-3)
     assert c["galaxy_bh"]["sha"] == sha and c["b200"]["gpu"] == "NVIDIA B200"
-    assert sum(v["tt_rejected_measure_rounds"].values()) == 2
+    assert sum(v["tt_rejected_measure_rounds"].values()) == 3
     ev = [json.loads(x) for x in (st / "evidence/tt-galaxy_bh.jsonl").read_text().splitlines()]
     assert len(ev) == 15 and all(e["kind"] == "warm" and e["chips"] == 1 and e["sha"] == sha for e in ev)
     row = json.loads((st / "rows/kestrel-fair-tt.json").read_text())

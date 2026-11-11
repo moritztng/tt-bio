@@ -276,7 +276,7 @@ _ROWS: tuple[Artifact, ...] = (
     Artifact("boltz2-aff", ("boltz2",), "file", "MIT",
              repo=BOLTZ2_REPO, filename="boltz2_aff.ckpt", approx_bytes=2062139170,
              note="affinity head; only read for ligand affinity"),
-    Artifact("mols", ("boltz2", "protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag"), "file", "MIT",
+    Artifact("mols", ("boltz2", "protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2"), "file", "MIT",
              repo=BOLTZ2_REPO, filename="mols.tar", approx_bytes=1855662080,
              derived=Derived("mols", "tar", min_entries=45227),
              note="CCD molecule library, extracted to <cache>/mols"),
@@ -393,6 +393,10 @@ _ROWS: tuple[Artifact, ...] = (
     Artifact("opendde-abag", ("opendde-abag",), "hf-repo", "Apache-2.0 (Aureka Research)",
              repo=OPENDDE_REPO, filename="opendde_abag.pt", approx_bytes=2625271509,
              legacy_env=("OPENDDE_CKPT",)),
+    # OpenDDE v2 has no download yet: --checkpoint or $TT_BIO_KESTREL names a local copy.
+    Artifact("opendde-v2", ("opendde-v2",), "manual", "Apache-2.0 code (Aureka Research); weights not public",
+             filename="opendde-v2.pt", approx_bytes=2043741899, legacy_env=("TT_BIO_KESTREL",),
+             note="Pass the checkpoint with --checkpoint, or set $TT_BIO_KESTREL to its path."),
 
     # -- Nesso-1 (Recursion, Apache-2.0) ---------------------------------------
     # An hf-repo pair rather than two hf-file rows, the same shape as the two OpenDDE rows:
