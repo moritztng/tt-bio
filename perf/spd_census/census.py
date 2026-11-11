@@ -34,7 +34,8 @@ ap.add_argument("--arm", default="exact", help="bench.py arm grammar: NAME[:K=V,
 ap.add_argument("--input", default="c730")
 ap.add_argument("--job", type=Path, default=None, help="fold this job file instead of --input from --data: a YAML, or an "
                 "upstream JSON job list run with cwd beside its MSAs (its MSA paths are relative)")
-ap.add_argument("--model", default="protenix-v2", choices=("protenix-v2", "opendde", "openfold3", "boltz2"))
+ap.add_argument("--model", default="protenix-v2", choices=("protenix-v2", "opendde", "opendde-v2", "openfold3", "boltz2"))
+ap.add_argument("--checkpoint", default=None, help="local checkpoint for a model without a download (opendde-v2)")
 ap.add_argument("--folds", default=None, help="name:cycles:steps,...; default warm:1:2,full:10:200 for Protenix-v2, "
                 "warm:1:2,full:-:- otherwise")
 ap.add_argument("--data", type=Path, default=Path("~/spd-data").expanduser())
@@ -109,7 +110,8 @@ argv = ["predict", str(YAML), "--model", a.model, "--diffusion_samples", str(a.s
         *(["--recycling_steps", "10"] if PV2 else []), "--accelerator", "tenstorrent", "--output_format", "cif",
         # cache-only always: a job file's own MSAs are the source; without the flag the CLI turns the online
         # paired search on for a multi-chain job, which deepens the frozen MSA and sends the sequences out
-        "--msa_dir", str(OUT / "msa" if a.job else a.data / "msa"), "--msa_cache_only", "--out_dir", str(OUT / "cli")]
+        "--msa_dir", str(OUT / "msa" if a.job else a.data / "msa"), "--msa_cache_only", "--out_dir", str(OUT / "cli"),
+        *(["--checkpoint", a.checkpoint] if a.checkpoint else [])]
 if a.job:
     (OUT / "msa").mkdir(exist_ok=True)
 if FAST:
