@@ -22,6 +22,7 @@ from .protenix import (NORMAL_LEVERS as _FAMILY_NORMAL, BRES_NORMAL, T1_PSIG, T2
 from . import hostlane
 from .envflags import env_flag
 from .opendde_data import STRUCTURAL_TOKEN_ROLES
+from . import page_copy as _page_copy
 from . import tenstorrent as _T
 from .tenstorrent import _acc_concat, concat_host_bytes, dram_peak, get_device, under_levers
 
@@ -35,6 +36,26 @@ _BASE = (STRUCTURAL_TOKEN_ROLES["dna_base"], STRUCTURAL_TOKEN_ROLES["rna_base"])
 # Keep the OpenDDE trunk->structural z_trunk host copy in the bf16 the device held instead of
 # upcasting it to fp32 that both consumers immediately undo. Bit-exact; ON by default.
 _SEAM_BF16 = True
+
+
+
+def _padded_group_order(key: torch.Tensor, tile: int):
+    """Rows grouped by `key` (stable), each group padded to a multiple of `tile` rows.
+
+    Returns (uniq, starts, padded, gather, inv): group g holds rows starts[g]:starts[g]+padded[g]
+    of the grouped order, `gather[p]` is the source row of grouped row p (padding rows read row 0)
+    and `inv[i]` is the grouped row of source row i, so `grouped[inv] == source`."""
+    perm = torch.argsort(key, stable=True)
+    uniq, counts = torch.unique_consecutive(key.index_select(0, perm), return_counts=True)
+    padded = (counts + tile - 1) // tile * tile
+    starts = torch.cumsum(padded, 0) - padded
+    slot = (torch.arange(perm.numel()) - torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
+            + torch.repeat_interleave(starts, counts))
+    gather = torch.zeros(int(padded.sum()), dtype=torch.int64)
+    gather[slot] = perm
+    inv = torch.empty_like(perm)
+    inv[perm] = slot
+    return uniq, starts, padded, gather, inv
 
 
 class StructuralTokenExpander(_KeyedWeights):
@@ -235,8 +256,14 @@ class StructuralTokenExpander(_KeyedWeights):
         role-pair grouping is a device gather by the host-computed permutation,
         each group is one device matmul, then scattered back via a second
         device gather -- numerically identical to OpenDDE's per-(role_i,role_j)
-        masked projection, reordered. Bit-exact vs the old host gather +
-        per-group upload: both gathers move the same bf16 values."""
+        masked projection, reordered.
+
+        Each group owns a tile-aligned run of the sorted rows (its count rounded up
+        to 32, the padding rows gathering row 0 and never read back), so its slice
+        and its output are whole tiles and the output is written into one
+        preallocated tensor by `page_copy`. A ttnn.concat of the ~49 row-major
+        group outputs hung Wormhole (the all-features job: every role pair present);
+        a matmul row depends on its own row alone, so the values are unchanged."""
         clen = row_index.numel()
         Ns = role.shape[0]
         C = self.c_z
@@ -245,29 +272,25 @@ class StructuralTokenExpander(_KeyedWeights):
         role_j = role[None, :].expand(clen, Ns).reshape(-1)
         pidx = role_i * self.n_roles + role_j
 
-        perm = torch.argsort(pidx, stable=True)
-        inv = torch.empty_like(perm)
-        inv[perm] = torch.arange(perm.numel())
-        uniq, counts = torch.unique_consecutive(pidx.index_select(0, perm), return_counts=True)
+        uniq, starts, padded, gather, inv = _padded_group_order(pidx, _page_copy.TILE)
+        P = int(padded.sum())
 
         dev = get_device()
         sorted_dev = ttnn.embedding(
-            ttnn.from_torch(perm.reshape(1, -1).to(torch.int32),
+            ttnn.from_torch(gather.reshape(1, -1).to(torch.int32),
                             layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32),
-            z_chunk_dev, layout=ttnn.ROW_MAJOR_LAYOUT,
+            z_chunk_dev, layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        sorted_dev = ttnn.reshape(sorted_dev, (clen * Ns, C))
+        sorted_dev = ttnn.reshape(sorted_dev, (1, 1, P, C))
 
-        pieces = []
-        off = 0
-        for g, c in zip(uniq.tolist(), counts.tolist()):
-            seg = ttnn.to_layout(ttnn.slice(sorted_dev, [off, 0], [off + c, C]),
-                                 ttnn.TILE_LAYOUT)
-            out = self._lin(seg, "pair_block_proj.%d.weight" % g)
-            pieces.append(ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT))
-            off += c
+        sorted_delta = ttnn.empty((1, 1, P, C), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+        for g, off, c in zip(uniq.tolist(), starts.tolist(), padded.tolist()):
+            out = self._lin(ttnn.slice(sorted_dev, [0, 0, off, 0], [1, 1, off + c, C]),
+                            "pair_block_proj.%d.weight" % g)
+            _page_copy.write_cols(sorted_delta, out, off)
+            ttnn.deallocate(out)
         ttnn.deallocate(sorted_dev)
-        sorted_delta = pieces[0] if len(pieces) == 1 else ttnn.concat(pieces, dim=0)
+        sorted_delta = ttnn.to_layout(ttnn.reshape(sorted_delta, (P, C)), ttnn.ROW_MAJOR_LAYOUT)
 
         inv_idx = ttnn.from_torch(inv.reshape(1, -1).to(torch.int32),
                                   layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
@@ -534,7 +557,7 @@ TRIATT_Q10 = frozenset({"triatt_q10"})
 PACKER = frozenset({"ws_psilu"}) | T1_PSIG
 NORMAL_LEVERS = (_FAMILY_NORMAL | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2",
-                    "transition_b8", "ws_b8_plain"})
+                    "transition_b8", "ws_b8_plain", "trimul_t1_c512"})
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # routes (trimul_bres_bh, trimul_t1_2g), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
@@ -558,10 +581,12 @@ BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1"}
 BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # triatt_ln_b8 stays fast-only on Blackhole: ~-0.8 s on this set (arms6), but the BH 11-set normal grade vs
 # TT_BIO_LEVERS=none (glg, 44 paired folds, 2026-11-06) FAILs, pLDDT -0.0070 [-0.0130, -0.0013] and top pose 0.634 A.
-# trimul_t1_c512 fuses both trimul halves at a c_z 512 pair and is a no-op at narrower ones. BH grade on a c_z 512
-# model, same sha +/- the lever, 5 warm folds per size, seeds 102..: 256 tokens 43.8 -> 30.1 s, same-seed RMSD 0.137 A
-# vs a 0.399 A seed floor; 512 tokens 0.165 A vs 0.952 A, lDDT 0.998 both (kestrel-trimul512, 2026-11-11).
-BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN) | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_c512"} | BH_DIT
+# Both chips take trimul_t1_c512 (NORMAL_LEVERS): it fuses both trimul halves at a c_z 512 pair and is a no-op at
+# narrower ones. Graded on a c_z 512 model, same sha +/- the lever (kestrel-trimul512, 2026-11-11). BH p150a, 5 warm
+# folds per size, AICLK 1268-1343 MHz: 256 tokens 43.8 -> 30.1 s, same-seed RMSD 0.137 A vs a 0.399 A seed floor;
+# 512 tokens 89.3 -> 74.0 s, 0.141 A vs 0.988 A. WH Galaxy chip, 2 warm folds per size at 1000 MHz: 256 tokens
+# 64.5 -> 51.4 s, 0.141 A vs 0.362 A; 512 tokens 193.8 -> 147.8 s, 0.186 A vs 0.877 A. lDDT >= 0.997 everywhere.
+BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT
                     | BH_TRUNK)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +

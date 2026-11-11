@@ -1,8 +1,8 @@
 """Upstream Kestrel driver for golden capture (row kestrel-ref). CONFIDENTIAL.
 
 Runs the drop's own InferenceRunner (featurizer, model, dumper) on one feature job at one seed,
-CPU fp32, upstream defaults (N_cycle 10, N_step 200, N_sample 5) unless overridden. Search
-steps (MSA/template/RNA-MSA lookups) are skipped: every job carries its alignments as files.
+fp32 on CPU (or CUDA with --device cuda), upstream defaults (N_cycle 10, N_step 200, N_sample 5)
+unless overridden. Search steps (MSA/template/RNA-MSA lookups) are skipped: every job carries its alignments as files.
 """
 from __future__ import annotations
 
@@ -39,11 +39,14 @@ def job_and_flags(feature: str) -> tuple[dict, dict]:
     return job, flags
 
 
-def build(feature: str, ckpt: str, out_dir: Path, **sampler) -> tuple[InferenceRunner, dict]:
+def build(feature: str, ckpt: str, out_dir: Path, device: str = "cpu", **sampler) -> tuple[InferenceRunner, dict]:
+    """fp32 with the plain torch triangle kernels and TF32 off on every device, so a CUDA golden runs the same
+    computation as the CPU one (on CPU upstream's "auto" already resolves to torch and TF32 does not apply)."""
     job, flags = job_and_flags(feature)
     configs = build_predict_config(
-        out_dir=str(out_dir), dtype="fp32", device="cpu", model_name="opendde_v2",
-        load_checkpoint_path=str(CKPT[ckpt]), **sampler, **flags,
+        out_dir=str(out_dir), dtype="fp32", device=device, model_name="opendde_v2",
+        load_checkpoint_path=str(CKPT[ckpt]), trimul_kernel="torch", triatt_kernel="torch", enable_tf32=False,
+        **sampler, **flags,
     )
     return InferenceRunner(configs), job
 
