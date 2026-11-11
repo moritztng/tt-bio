@@ -44,7 +44,7 @@ worker() {  # chip
     read -r f flags <<< "$job"; name=${f%.json}
     for s in $SEEDS; do
       d=$OUT/.runs/$name/seed_$s; [ -f "$d/rc" ] && grep -q "rc=0" "$d/rc" && continue
-      if [ -n "$OWNER" ] && [ "$(python3 ~/spd/feed/book.py active "$chip" 2>/dev/null)" != "$OWNER" ]; then
+      if [ -n "$OWNER" ] && ! python3 ~/spd/feed/book.py active "$chip" 2>/dev/null | tr " " "\n" | grep -qx "$OWNER"; then  # active may name several owners
         echo "$(date -u +%FT%TZ) TT-STOP chip=$chip window over"; return 0
       fi
       # release legs keep absolute priority (book.py): a gate queued on this card's flock gets it at the fold boundary
