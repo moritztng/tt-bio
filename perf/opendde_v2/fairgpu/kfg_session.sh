@@ -106,6 +106,11 @@ python3 -c "import sys; sys.exit(0 if $C - $CAP_H * ${MAXDPH:-1} >= $FLOOR else 
   { log "REFUSED: credit \$$C - $CAP_H h x \$${MAXDPH:-1}/h would cross the \$$FLOOR floor"; exit 4; }
 log "credit \$$C at start, cap $CAP_H h"
 
+# Host 447869 (the one secure B200 host) hands out /root/.ssh with ownership or modes sshd StrictModes refuses
+# ("bad ownership or modes for file /root/.ssh/authorized_keys", results/kfg-b200-r1-2x-sshfail/nossh-60257412.log), so
+# every B200 session there died "no ssh". Repair it from inside the box for the first 10 min, and relax
+# StrictModes if the chown cannot take (user-namespace remap).
+SSHFIX='(for i in $(seq 120); do chown root:root /root /root/.ssh /root/.ssh/authorized_keys; chmod go-w /root; chmod 700 /root/.ssh; chmod 600 /root/.ssh/authorized_keys; sleep 5; done) >/dev/null 2>&1 & grep -q "^StrictModes no" /etc/ssh/sshd_config || { echo "StrictModes no" >> /etc/ssh/sshd_config; pkill -HUP -x sshd; } 2>/dev/null; true'
 for _ in $(seq $NMAX); do
   O=$(next_offer); [ -z "$O" ] && { log "no untried offer matches: $Q"; break; }
   TRIED="$TRIED$O "; echo "$O" >> "$TRIEDF"
@@ -113,7 +118,7 @@ for _ in $(seq $NMAX); do
     { log "REFUSED at offer $O: credit \$$C would cross the \$$FLOOR floor"; exit 4; }
   # the ledger is shared by concurrent sessions: edit this session's own line, never "the last line"
   mine="-  $CAP_H  $SLUG  # $L creating on offer $O"; echo "$mine" >> $B
-  I=$($V create instance $O --image nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04 --disk ${DISK:-200} --ssh --direct --label $SLUG-$L --raw 2>&1 | grep -oP "new_contract['\"]:\s*\K[0-9]+")
+  I=$($V create instance $O --image nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04 --disk ${DISK:-200} --ssh --direct --onstart-cmd "$SSHFIX" --label $SLUG-$L --raw 2>&1 | grep -oP "new_contract['\"]:\s*\K[0-9]+")
   [ -z "$I" ] && { sed -i "\|^$mine\$|d" $B; log "offer $O: create failed"; continue; }
   mkdir -p $HOLD; echo $$ > $HOLD/$I; sed -i "s|^$mine\$|$I  $CAP_H  $SLUG|" $B
   # Arm the reaper in the same breath as the rental. Session 4 was armed by hand after launch, which is a
@@ -147,7 +152,15 @@ if x.get("actual_status")=="running":
     [ -n "$S" ] && break
     sleep 30
   done
-  [ -z "$S" ] && { destroy $I "no ssh: intended_status=$(state $I)"; continue; }
+  # Three boxes on host 447869 died here with nothing on record (11-11). Keep one verbose attempt per route and the
+  # box's own log, so the next death says whether it was the key, the port or the image.
+  if [ -z "$S" ]; then
+    { echo "== $I routes: ${ROUTES:-none}"
+      while read -r PORT HOST; do [ -z "${PORT:-}" ] && continue; echo "== ssh -v -p $PORT root@$HOST"
+        timeout 40 ssh -v -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=15 -p $PORT root@$HOST true 2>&1 | tail -25
+      done <<< "${ROUTES:-}"
+      echo "== vastai logs $I"; timeout 60 $V logs $I --tail 30 2>&1; } > $OUT/nossh-$I.log 2>&1
+    destroy $I "no ssh: intended_status=$(state $I), see nossh-$I.log"; continue; fi
   W=$(timeout 30 $S "nvidia-smi -i ${SMI_GPU:-0} --query-gpu=power.limit --format=csv,noheader,nounits" 2>/dev/null | head -1 | cut -d. -f1)
   log "$I up at $HOST:$PORT, power limit ${W:-?} W"
   # Some hosts set a lower limit than the board allows. Raising it is free if the container may (session 2 lost six
