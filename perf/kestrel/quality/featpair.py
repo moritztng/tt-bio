@@ -57,13 +57,22 @@ def job_grade(ref, test):
     rm = [m for s in same if (m := matched_rmsd([x[1] for x in ref[s]], [x[1] for x in test[s]])) is not None]
     fl = [m for s, t in itertools.combinations(r_seeds, 2)
           if (m := matched_rmsd([x[1] for x in ref[s]], [x[1] for x in ref[t]])) is not None]
+    # Two devices draw different noise from the same seed number, so same-seed pairs may be no closer than any two
+    # seeds. The like-for-like bar is every test seed against every OTHER ref seed, beside ref vs ref.
+    xs = [m for s in t_seeds for t in r_seeds if t != s
+          if (m := matched_rmsd([x[1] for x in ref[t]], [x[1] for x in test[s]])) is not None]
+    ts = [m for s, t in itertools.combinations(t_seeds, 2)
+          if (m := matched_rmsd([x[1] for x in test[s]], [x[1] for x in test[t]])) is not None]
     cd = [deltas(conf(test[s])[1], conf(ref[s])[1]) for s in same]
     cf = [deltas(conf(ref[t])[1], conf(ref[s])[1]) for s, t in itertools.combinations(r_seeds, 2)]
     agg = lambda ds: {k: (float(np.mean([abs(d[k]) for d in ds if d[k] is not None]))  # noqa: E731
                           if any(d[k] is not None for d in ds) else None) for k in CONF}
     out = {"seeds_ref": r_seeds, "seeds_test": t_seeds, "seeds_paired": same,
            "rmsd_A": {"test_vs_ref_median": float(np.median(rm)) if rm else None, "n": len(rm), "values": rm,
-                      "floor_ref_cross_seed_median": float(np.median(fl)) if fl else None, "floor_n": len(fl)},
+                      "floor_ref_cross_seed_median": float(np.median(fl)) if fl else None, "floor_n": len(fl),
+                      "test_vs_ref_cross_seed_median": float(np.median(xs)) if xs else None, "cross_n": len(xs),
+                      "test_cross_seed_median": float(np.median(ts)) if ts else None, "test_floor_n": len(ts),
+                      "floor_values": fl, "cross_values": xs},
            "conf_abs_delta_sample_mean": {"test_vs_ref": agg(cd), "floor_ref_cross_seed": agg(cf)}}
     r = out["rmsd_A"]
     out["within_floor"] = (None if r["test_vs_ref_median"] is None or r["floor_ref_cross_seed_median"] is None
