@@ -3818,7 +3818,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 f"on the card; --model boltz2 is the one model with a CPU/GPU path."
             )
         for n, on in [("--use_potentials", use_potentials),
-                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY, "kestrel"))]:
+                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY))]:
             if on:
                 click.secho(f"Note: --model {model} does not read {n}; ignoring it", fg="yellow")
         # --max_msa_seqs left at its default means "the depth this model already uses", not
