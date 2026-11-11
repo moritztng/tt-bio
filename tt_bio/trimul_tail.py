@@ -933,7 +933,7 @@ def _fold_weights(wp, ln_w, ln_b):
 # fit L1 and declines. (2, 12, 1, 2, 1) keeps the single K block, so the contraction order is the projection's.
 # WH chip, perf/spd_trimul/tail_t2.py --c 384 vs float64 (10-13): N 512 13.63 -> 6.19 ms, rel_rms 0.0028
 # (four ops it replaces 0.0025), max_abs 2.94 (3.30); every N 32-512 finite, no hang.
-# Every other c_z = hidden key above 256 (Mol-1's 320 and 448) takes the same lever at `t2_fit_block`'s block.
+# Every other c_z = hidden key above 256 (320, 448 and 512) takes the same lever at `t2_fit_block`'s block.
 
 
 def t2_wide(kt, nt):
@@ -949,9 +949,10 @@ def _t2_fit_here(kt, nt):
 
 def t2_fit_block(kt, nt, l1):
     """T2's block at a key outside T2_BLOCK: one K block, so the contraction order is the projection's, and the most
-    rows per block (4, else 2) whose plain-form buffers fit L1, or None. c_z 320 gets (4, 10, 1, 4, 1), 448 (2, 14, 1, 2, 1).
+    rows per block (4, 2, else 1) whose plain-form buffers fit L1, or None. c_z 320 gets (4, 10, 1, 4, 1), 448 (2, 14, 1, 2, 1),
+    512 (1, 16, 1, 1, 1): its 512 KB Wp leaves room for one row tile (1.07 MB of CBs).
     The GATE form, which holds Wg too, still declines on its own L1 check where it does not fit."""
-    for mb in (4, 2):
+    for mb in (4, 2, 1):
         if (mb * nt) % 4 == 0 and _t2_tiles(kt, nt, mb) * MG.tile_bytes(ttnn.bfloat16) <= 0.85 * l1:
             return (mb, kt, 1, mb, 1)
     return None
@@ -1347,6 +1348,14 @@ def _lever(name):
     return lever(name)
 
 
+def _cb_room(TT):
+    """Per-core bytes T2's static circular buffers may take now: 0.85 of the L1 bank, and no more than the largest free
+    run, since a pair-sized tensor a caller left in L1 sits where the buffers would grow. At c_z 512 the one-row block's
+    1.07 MB clashed with a 256-token pair tensor's 0.6 MB per bank (program.cpp:1052); c_z 384's blocks fit beside it."""
+    free = ttnn.get_memory_view(TT.get_device(), ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+    return min(0.85 * TT._l1_bank_bytes(), int(free))
+
+
 def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, moved=None, copy=None,
                   stream16=False):
     """`resid += (layer_norm(x; ln_w, ln_b, eps) @ wp) * sigmoid(g)` in one kernel (with `wg`:
@@ -1384,8 +1393,9 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                 T2M_WHY[why] = T2M_WHY.get(why, 0) + 1
             T2_STATS[1] += 1
             return None
-    elif (_t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None) * MG.tile_bytes(ttnn.bfloat16)
-          > 0.85 * TT._l1_bank_bytes()):
+    tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P)) if moved is not None
+             else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None))
+    if tiles * MG.tile_bytes(ttnn.bfloat16) > _cb_room(TT):
         T2_STATS[1] += 1
         k = ("t2:l1", "x".join(str(int(d)) for d in x.padded_shape))
         REJECTS[k] = REJECTS.get(k, 0) + 1
@@ -1517,7 +1527,8 @@ def t2cm_fit(wp, gate=False, extra=0, cp=0):
 
 
 def _t2cm_parts(wp, min_parts=1, gate=False, extra=0, cp=0):
-    """T2CM's row parts for the [K, K] weight `wp`, or None where T2 itself has no block (c_z 512: no K block fits)."""
+    """T2CM's row parts for the [K, K] weight `wp`, or None where T2 has no block or the stage fits beside it in no part
+    count (c_z 512: T2 runs at (1, 16, 1, 1, 1), T2CM declines)."""
     kt, nt = _tiles(wp.shape[-2]), _tiles(wp.shape[-1])
     block = _t2_block(kt, nt)
     return None if block is None else t2m_parts(kt, nt, block[0], gate, cp, min_parts, extra)
@@ -1692,14 +1703,14 @@ def t1_group(ct2, ntg, groups, g):
 
 
 def t1_wide_lever(key):
-    """The lever that turns T1 on at a c_z = hidden key wider than 128 (trimul_t1_c256, _c384, Mol-1's _c320 and _c448),
+    """The lever that turns T1 on at a c_z = hidden key wider than 128 (trimul_t1_c256, _c384, _c320, _c448, _c512),
     else None. Those keys run channel groups, so each width carries its own grade; c_z 128 and RFD4's c_z 384 / hidden
     256 run under trimul_t1."""
     kt, ct2, ntg = key
     return f"trimul_t1_c{kt * TILE}" if kt > 4 and ct2 == 2 * kt and ntg == kt else None
 
 
-T1_WIDE_LEVERS = ("trimul_t1_c256", "trimul_t1_c320", "trimul_t1_c384", "trimul_t1_c448")
+T1_WIDE_LEVERS = ("trimul_t1_c256", "trimul_t1_c320", "trimul_t1_c384", "trimul_t1_c448", "trimul_t1_c512")
 T1_RB = 8                         # z row tiles per reader barrier
 T1_SBW = 4                        # DST tiles per matmul block (half-sync fp32 DST holds 4)
 T1_ABL = 0                        # bench-only stage-skip bits (kernels/trimul_in_t1 ABL); 0 = the real T1
