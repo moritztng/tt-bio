@@ -59,9 +59,11 @@ def test_trained_checkpoint_routes_every_key_and_reads_its_widths():
     assert (c["c_s"], c["c_z"], c["c_s_inputs"], c["pairformer_tri_heads"], c["refiner_tri_heads"], c["refiner_att_heads"]) \
         == (512, 512, 449, 16, 16, 8)
     r = route_opendde_weights(sd)
+    # Every key lands in exactly one subtree, except the training-only design-condition embedder.
     n = len(r["expander"]) + len(r["constraint"]) + len(r["shared"]) \
         + sum(1 for k in sd if k.startswith("structural_token_refiner."))
-    assert n == len(sd)
+    training_only = [k for k in sd if k.startswith("design_condition_embedder.")]
+    assert len(training_only) == 2 and n + len(training_only) == len(sd)
     assert r["refiner_blocks"] == 4
     assert r["shared"]["diffusion_module.diffusion_conditioning.linear_no_bias_z.weight"].shape == (256, 512)
     assert list(r["constraint"]) == ["distance_z_embedder.weight"]
