@@ -37,6 +37,8 @@ def main():
     ap.add_argument("--model", default="opendde-v2")
     ap.add_argument("--out", required=True)
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--conformer-table", help="upstream's ccd_table.npz (opendde-v2 reads it beside the checkpoint)")
+    ap.add_argument("--msa-dir", help="a frozen MSA cache (as the census passes it); default: an empty one")
     a = ap.parse_args()
     from run import run_config, seeded
     from tt_bio import worker as W
@@ -45,9 +47,12 @@ def main():
     (out / "msa-none").mkdir(parents=True, exist_ok=True)
     ckpt = out / "unused.pt"  # the CLI checks a checkpoint path exists; the stub fold never loads it
     ckpt.touch()
+    if a.conformer_table and not (out / "ccd_table.npz").exists():
+        (out / "ccd_table.npz").symlink_to(Path(a.conformer_table).resolve())
     cfg, jobs = run_config(a.model, Path(a.input).resolve(), out,
                            ["--recycling_steps", "10", "--sampling_steps", "200", "--diffusion_samples", "5",
-                            "--msa_cache_only", "--msa_dir", str(out / "msa-none"), "--checkpoint", str(ckpt)])
+                            "--msa_cache_only", "--msa_dir", a.msa_dir or str(out / "msa-none"), "--checkpoint", str(ckpt)])
+    W._ensure_local_artifacts(cfg)  # as run.py: the worker resolves template/CCD paths into the config
     state = W._WorkerState("cpu")
     state.model_id = cfg["model"]
     marks = {}
