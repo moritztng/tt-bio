@@ -32,13 +32,15 @@ def main():
     levers = OD.NORMAL_LEVERS if _TT.is_wormhole() else OD.BH_NORMAL_LEVERS
     N = gold["N"]
     with _TT.levers(_TT.model_levers(levers, levers, spec=None)):
-        pf = _TT.Pairformer(1, 32, [C["pairformer_tri_heads"]], C["c_s"] // 16, 16, True, comb, ckc,
+        tri = int(sd[pfx + "tri_att_start.linear.weight"].shape[0])
+        att = int(sd[pfx + "attention_pair_bias.linear_nobias_z.weight"].shape[0])
+        pf = _TT.Pairformer(1, 32, [tri], C["c_s"] // att, att, True, comb, ckc,
                             gated_move=True, accurate_softmax=_TT.accurate_softmax_site("opendde.trunk", default=True))
         up = lambda t: ttnn.from_torch(t.float(), layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
         s, z = pf(up(gold["s"].reshape(1, N, C["c_s"])), up(gold["z"].reshape(1, N, N, C["c_z"])))
     s_h = torch.Tensor(ttnn.to_torch(s)).reshape(N, C["c_s"])
     z_h = torch.Tensor(ttnn.to_torch(z)).reshape(N, N, C["c_z"])
-    print("arch", "wh" if _TT.is_wormhole() else "bh", "N", N, "c_s", C["c_s"], "c_z", C["c_z"])
+    print("arch", "wh" if _TT.is_wormhole() else "bh", "block", gold["block"], "N", N, "c_s", C["c_s"], "c_z", C["c_z"])
     print("s", rel(s_h, gold["s_out"]))
     print("z", rel(z_h, gold["z_out"]))
 
