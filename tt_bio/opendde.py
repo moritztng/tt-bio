@@ -565,6 +565,10 @@ BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # 64.5 -> 51.4 s, 0.141 A vs 0.362 A; 512 tokens 193.8 -> 147.8 s, 0.186 A vs 0.877 A. lDDT >= 0.997 everywhere.
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT
                     | BH_TRUNK)
+# Wormhole normal takes WH_DIT too (Blackhole normal and Wormhole fast already do). Without dit_qkvf the c_z 512 token
+# DiT runs stock SDPA, nlp_create_qkv_heads and the four-launch head re-assembly: 9.6 of the 37.3 s diffusion device
+# time at 512 on a Galaxy chip at 1000 MHz (kestrel-whgap census B, 2026-11-11).
+WH_NORMAL_LEVERS = NORMAL_LEVERS | WH_DIT
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
@@ -641,11 +645,11 @@ class OpenDDE:
         (OPENDDE_DIFFUSION_FP32=1 lifts it). Guided runs pass True (host_controller.diffusion_precision).
         levers: the precision levers this model builds and folds under, the same switches
         Protenix-v2 runs (`tenstorrent.LEVERS`); None takes the mode's set
-        (`tenstorrent.model_levers`): `NORMAL_LEVERS` (Protenix family set + ws_chain + T2 tail; `BH_NORMAL_LEVERS` on
+        (`tenstorrent.model_levers`): `WH_NORMAL_LEVERS` (Protenix family set + ws_chain + T2 tail + WH_DIT; `BH_NORMAL_LEVERS` on
         Blackhole), or `WH_FAST_LEVERS` / `BH_FAST_LEVERS` under `--fast`."""
         import tt_bio.tenstorrent as _TT
         wh = _TT.is_wormhole()
-        self._levers = _TT.model_levers(NORMAL_LEVERS if wh else BH_NORMAL_LEVERS,
+        self._levers = _TT.model_levers(WH_NORMAL_LEVERS if wh else BH_NORMAL_LEVERS,
                                         WH_FAST_LEVERS if wh else BH_FAST_LEVERS, spec=levers)
         with _TT.levers(self._levers):
             self._build(state_dict, compute_kernel_config, device, diffusion_fp32)
