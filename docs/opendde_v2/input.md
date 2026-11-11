@@ -1,6 +1,6 @@
 # OpenDDE-v2 input (conf-only)
 
-`tt-bio predict <input> --model opendde-v2` rides the OpenDDE worker path with OpenDDE-v2's checkpoint
+`tt-bio predict <input> --model opendde-v2` (alias `opendde-v2`) rides the OpenDDE worker path with OpenDDE-v2's checkpoint
 (`--checkpoint` or `$TT_BIO_OPENDDE_V2`; reference conformers from `ccd_table.npz` beside it or
 `$TT_BIO_OPENDDE_V2_CONFORMERS`). It reads the tt-bio YAML below, or upstream's JSON job list unchanged
 (staged to YAML plus a sidecar that carries the JSON's alignments and template hits).
