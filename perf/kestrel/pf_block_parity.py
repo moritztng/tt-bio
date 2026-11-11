@@ -4,7 +4,10 @@ usage: python perf/kestrel/pf_block_parity.py <checkpoint> <golden.pt>
 The golden holds {s, z, s_out, z_out, block, N[, bias]} from the upstream module (float64 output) on the same
 checkpoint: random inputs from ~/conf/kestrel/tools/capture_pf.py, or real activations converted from a kestrel-ref
 capture. The block is built the way the model builds it and runs through the same pad-mask-slice helper
-(protenix.bucketed_pairformer), under the serving lever set of this arch; `bias` is the refiner's extra_attn_bias."""
+(protenix.bucketed_pairformer), under the serving lever set of this arch; `bias` is the refiner's extra_attn_bias.
+
+A kestrel-ref PairformerStack capture (cls == "PairformerStack", e.g. structural_token_refiner) is taken as is: every
+block of that stack runs, compared against the capture's float64 output, with its fp32 CPU output as the floor."""
 import sys
 import torch
 
@@ -23,12 +26,25 @@ def main():
     import tt_bio.protenix_weights as PW
     from tt_bio import opendde as OD
     from tt_bio.protenix import bucketed_pairformer
-    ckpt, gold = sys.argv[1], torch.load(sys.argv[2], weights_only=True)
+    ckpt, gold = sys.argv[1], torch.load(sys.argv[2], weights_only=False)
     sd = OD.load_opendde_checkpoint(ckpt)
     C = OD.opendde_config(sd)
+    floor = None
+    if gold.get("cls") == "PairformerStack":
+        kw, out = gold["kwargs"], gold["output_f64"]
+        floor = gold["output"]
+        gold = dict(block=f"{gold['module']}.blocks.0", N=int(kw["s"].shape[0]), s=kw["s"], z=kw["z"],
+                    bias=kw.get("extra_attn_bias"), s_out=out[0], z_out=out[1], stack=gold["module"] + ".blocks.")
+    stack = gold.get("stack")
     pfx = gold["block"] + "."
-    comb = {f"layers.0.{k}": v for k, v in PW.remap_pairformer_block(
-        {k[len(pfx):]: v for k, v in sd.items() if k.startswith(pfx)}).items()}
+    if stack:
+        n_blocks = 1 + max(int(k[len(stack):].split(".")[0]) for k in sd if k.startswith(stack))
+        comb = {f"layers.{i}.{k}": v for i in range(n_blocks) for k, v in PW.remap_pairformer_block(
+            {k[len(f'{stack}{i}.'):]: v for k, v in sd.items() if k.startswith(f"{stack}{i}.")}).items()}
+    else:
+        n_blocks = 1
+        comb = {f"layers.0.{k}": v for k, v in PW.remap_pairformer_block(
+            {k[len(pfx):]: v for k, v in sd.items() if k.startswith(pfx)}).items()}
     dev = _TT.get_device()
     ckc = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
                                                  fp32_dest_acc_en=True, packer_l1_acc=True)
@@ -38,7 +54,7 @@ def main():
     with _TT.levers(_TT.model_levers(levers, levers, spec=None)):
         tri = int(sd[pfx + "tri_att_start.linear.weight"].shape[0])
         att = int(sd[pfx + "attention_pair_bias.linear_nobias_z.weight"].shape[0])
-        pf = _TT.Pairformer(1, 32, [tri], C["c_s"] // att, att, True, comb, ckc,
+        pf = _TT.Pairformer(n_blocks, 32, [tri] * n_blocks, C["c_s"] // att, att, True, comb, ckc,
                             gated_move=True, accurate_softmax=_TT.accurate_softmax_site(site, default=True))
         up = lambda t: ttnn.from_torch(t.float(), layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
         bias = gold.get("bias")
@@ -46,9 +62,12 @@ def main():
                                    dev, extra_attn_bias=None if bias is None else up(bias.reshape(1, 1, N, N)))
     s_h = torch.Tensor(ttnn.to_torch(s)).reshape(N, C["c_s"])
     z_h = torch.Tensor(ttnn.to_torch(z)).reshape(N, N, C["c_z"])
-    print("arch", "wh" if _TT.is_wormhole() else "bh", "block", gold["block"], "N", N, "c_s", C["c_s"], "c_z", C["c_z"])
+    print("arch", "wh" if _TT.is_wormhole() else "bh", "stack" if stack else "block", stack or gold["block"],
+          "blocks", n_blocks, "N", N, "c_s", C["c_s"], "c_z", C["c_z"])
     print("s", rel(s_h, gold["s_out"]))
     print("z", rel(z_h, gold["z_out"]))
+    if floor is not None:
+        print("cpu_fp32_floor s", rel(floor[0], gold["s_out"]), "z", rel(floor[1], gold["z_out"]))
 
 
 if __name__ == "__main__":
