@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # perf/, for clock
 import clocksample  # noqa: E402
 from fairbox import Contention, board_type  # noqa: E402
 
-WORK = {"recycling_steps": 20, "sampling_steps": 200, "diffusion_samples": 5}  # PROTOCOL section 1
+WORK = {"recycling_steps": 20, "sampling_steps": 200, "diffusion_samples": 5}  # Mol-1 PROTOCOL section 1, the default --work
 
 
 def run_config(model, inp, out, extra=()):
@@ -107,7 +107,7 @@ def chip_main(chip, a, barrier, results):
         state = W._WorkerState("tenstorrent")
         t0 = time.time()
         state.load_model(cfg)
-        state.bind_run("mol1-fair", cfg)
+        state.bind_run(f"{a.model}-fair", cfg)
         results.put({"chip": chip, "phase": "load", "wall_s": round(time.time() - t0, 2),
                      "work": {k: cfg.get(k) for k in WORK}, "jobs": [str(j) for j in jobs]})
         m, coords = state.model, {}
@@ -174,13 +174,18 @@ def main():
     ap.add_argument("--cli-extra", nargs=argparse.REMAINDER, default=[],
                     help="dev only: more `tt-bio predict` flags (e.g. an MSA cache); recorded, and verdict.py refuses the line")
     ap.add_argument("--quiet-timeout", type=float, default=1800)
+    ap.add_argument("--work", type=lambda v: {k: int(x) for k, x in (kv.split("=") for kv in v.split(","))},
+                    help="the protocol's work, checked against the run config: recycling_steps=..,sampling_steps=..,"
+                         "diffusion_samples=..; default Mol-1's for --model mol1, unchecked otherwise")
+    ap.add_argument("--size", type=int, help="the protocol's size label; default the number ending --input's name")
     a = ap.parse_args()
+    a.work = a.work or (WORK if a.model == "mol1" else None)
     a.chips = [int(c) for c in a.chips.split(",")]
     grant = os.environ.get("TT_BIO_LEASE_CARDS")
     if grant and not set(a.chips) <= {int(c) for c in grant.split(",")}:
         ap.error(f"--chips {a.chips} outside this process's card grant TT_BIO_LEASE_CARDS={grant}")
     m = re.search(r"(\d+)\.json$", a.input)
-    size = int(m.group(1)) if m else None  # the protocol's size label (256 / 512 / 1024), not the token count
+    size = a.size or (int(m.group(1)) if m else None)  # the protocol's size label (256 / 512 / 1024), not the token count
     a.max_attempts = a.max_attempts or 3 * a.rounds
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -188,7 +193,7 @@ def main():
     gated = a.part == "p150a"
     os.environ["TT_VISIBLE_DEVICES"] = ",".join(map(str, sorted(a.chips)))  # tt-smi then lists exactly these chips
     sha, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain", "--untracked-files=no"))
-    base = {"model": a.model, "arm": a.arm, "part": a.part, "host": a.host, "chips": len(a.chips),
+    base = {"model": a.model, "protocol_work": a.work, "arm": a.arm, "part": a.part, "host": a.host, "chips": len(a.chips),
             "chip_ids": a.chips, "batch": 1, "cli_extra": a.cli_extra, "sha": sha, "tree_dirty": dirty, "firmware": a.firmware,
             "board_type": board_type() if gated else None, "input": a.input, "raw": str(out)}
 
@@ -216,8 +221,8 @@ def main():
             sys.exit(3)
         emit({"kind": "cold", **r})
         work = r["work"]
-    short = {k: (v, WORK[k]) for k, v in work.items() if v is not None and v != WORK[k]}
-    if short and a.model == "mol1":  # the no-cheat rule is checked, not assumed
+    short = {k: (work[k], v) for k, v in (a.work or {}).items() if work.get(k) is not None and work[k] != v}
+    if short:  # the no-cheat rule is checked, not assumed
         emit({"kind": "error", "why": f"work_mismatch: run config {short} (configured, protocol)"})
         sys.exit(4)
     good = 0
@@ -247,8 +252,9 @@ def main():
                **con.summary(), "quiet_wait_s": waited}
         why = [f"error on chip {r['chip']}: {r['err']}" for r in rs if r["err"]]
         why += [f"non-finite on chip {r['chip']}" for r in rs if not r["err"] and not r["finite"]]
-        why += [f"samples {r['samples']} on chip {r['chip']}, protocol 5" for r in rs
-                if a.model == "mol1" and not r["err"] and r["samples"] != WORK["diffusion_samples"]]
+        n = (a.work or {}).get("diffusion_samples")
+        why += [f"samples {r['samples']} on chip {r['chip']}, protocol {n}" for r in rs
+                if n and not r["err"] and r["samples"] != n]
         low = {c: m for c, m in aiclk.items() if m is None or m < floor}
         if low:
             why.append(f"clock_artifact: AICLK {low} < {floor} MHz")
