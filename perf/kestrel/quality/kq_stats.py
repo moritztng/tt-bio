@@ -128,7 +128,7 @@ class Grader:
         return {"rho_test": pt, "rho_base": pb, "mean": pt - pb, "ci": ci, "n": len(keys), "margin": CALIBRATION_MARGIN,
                 **judge(pt - pb, self._tost(rt - rb), ci, CALIBRATION_MARGIN)}
 
-    def compare(self, rows, test, base, seeds=None, cases=None):
+    def compare(self, rows, test, base, seeds=None, cases=None, family=1):
         """All checks of one arm against another: {"verdict": PASS|FAIL|INSUFFICIENT-free raw, "checks": {...}}."""
         if cases is not None:
             rows = [r for r in rows if r.get("case") in cases]
@@ -139,7 +139,7 @@ class Grader:
         cal = [(c, s) for c, s in CALIBRATION if c in names and s in names]
         st, sb = top_success(rows, test, sd.get(test)), top_success(rows, base, sd.get(base))
         has_succ = len(set(st) & set(sb)) >= MIN_TARGETS
-        k = len(names) + len(cal) + int(has_succ)
+        k = (len(names) + len(cal) + int(has_succ)) * family  # family: subsets graded together (per-feature)
         checks = {m: self.diff(pt[m], pb[m], k, METRICS[m]) for m in names}
         if has_succ:
             checks["success_rate"] = self.diff(st, sb, k, SUCCESS_MARGIN)
@@ -151,12 +151,12 @@ class Grader:
         return {"verdict": v, "k": k, "checks": checks}
 
 
-def grade(rows, test, base="gpu", self_arm="gpu_self", seeds=None, cases=None, grader=None):
+def grade(rows, test, base="gpu", self_arm="gpu_self", seeds=None, cases=None, grader=None, family=1):
     """The arm's comparison with base, beside the upstream self-test (self_arm vs base) under the same rule, which
     must PASS for the grade to mean anything (RFD4's first self-test failed upstream against itself)."""
     g = grader or Grader()
-    t = g.compare(rows, test, base, seeds, cases)
-    s = g.compare(rows, self_arm, base, seeds, cases)
+    t = g.compare(rows, test, base, seeds, cases, family)
+    s = g.compare(rows, self_arm, base, seeds, cases, family)
     for m, x in t["checks"].items():
         f = s["checks"].get(m)
         if x and f:
