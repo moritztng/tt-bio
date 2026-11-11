@@ -26,9 +26,12 @@ def trees(tmp, registered=True):
     for f in ("README.md", "CHANGELOG.md", "NOTICE", "tt_bio/capabilities.py"):
         (t / f).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / f, t / f)
+    cap = t / "tt_bio/capabilities.py"
     if registered:
-        with open(t / "tt_bio/capabilities.py", "a") as fh:
+        with open(cap, "a") as fh:
             fh.write('\n_PUBLIC = {"opendde-v2": None}\n')
+    else:  # the live file registers the id; the negative control takes it out
+        cap.write_text(cap.read_text().replace('"opendde-v2":', '"unregistered-id":'))
     (t / "docs").mkdir()
     for p, text in ((j / "clients/skill/SKILL.md", JF_SKILL), (j / "pages/docs/changelog.md", JF_CHANGELOG),
                     (c / "scripts/surface_watch.py", SW)):
