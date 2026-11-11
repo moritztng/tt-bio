@@ -75,6 +75,8 @@ def features_from_yaml(path, *, mol_dir=None, conformer_table=None, msa_dir=None
                                            use_rna_msa=use_rna_msa))
     kestrel_features(feats, upstream_dtypes=True)
     feats.update(build_structural_token_features(feats))
+    from .frames import frame_features
+    feats.update(frame_features(feats))
     spec = read_distance_constraint(path)
     if spec is not None:
         feats["constraint_feature.distance"] = distance_constraint_feature(spec, feats, chains, entity_groups(path))

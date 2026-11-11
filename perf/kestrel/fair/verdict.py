@@ -4,7 +4,7 @@
         --repo <tt-bio clone with remote conf> [--dry]
 
 The TT runs come from `perf/mol1/fair/run.py --model kestrel --work recycling_steps=10,sampling_steps=200,
-diffusion_samples=5` (the serving path, one process per chip, AICLK sampled during every round). Admission is
+diffusion_samples=5 --frozen-msa` (the serving path, one process per chip, AICLK sampled during every round). Admission is
 Mol-1's (`perf/mol1/fair/verdict.py`): warm measure rounds, no dev flags, clean tree, BH on a p150a, WH on >= 8
 chips of one Galaxy, plus this campaign's rules from state/kestrel/PROTOCOL.md: the sha is on conf/kestrel (the
 embargoed integration branch stands in for main until release), the run config did the protocol's work, and the
@@ -39,6 +39,8 @@ CLOCK = {"bh": (1200, None), "wh": (950, 1050)}  # admitted AICLK MHz per round,
 
 def check(r, arch):
     """Kestrel's rules on top of Mol-1's admission."""
+    if r.get("msa") != "frozen":
+        return f"msa {r.get('msa')}: run.py --frozen-msa keeps the frozen MSAs the only source"
     if r.get("work") != WORK:
         return f"work {r.get('work')}, protocol {WORK}"
     lo, hi = CLOCK.get(arch, (None, None))
