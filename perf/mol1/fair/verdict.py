@@ -108,7 +108,7 @@ def gpu_side(path):
         cand = {"predictions_per_s": round(statistics.median(d), 6), "min": round(min(d), 6),
                 "max": round(max(d), 6), "arm": arm, "batch": b, "session": session, "batches": len(v),
                 "gpu": v[0].get("gpu"), "host": v[0].get("host"), "sha": v[0].get("sha"),
-                "clock_mhz": statistics.median(r.get("clock_mhz") or 0 for r in v),
+                "clock_mhz": statistics.median(r.get("clock_mhz") or r.get("sm_mhz_busy_median") or 0 for r in v),
                 "date": max(r.get("t", "") for r in v), "short": len(v) < MIN_ROUNDS}
         cur = per.get(size)
         if cur is None or (cur["short"], -cur["predictions_per_s"]) > (cand["short"], -cand["predictions_per_s"]):

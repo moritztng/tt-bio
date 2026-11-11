@@ -111,3 +111,13 @@ def test_ungraded_gpu_reads_protocol_inputs_only(tmp_path):
     u = m.ungraded_gpu([f])
     assert set(u) == {256} and u[256]["arm"] == "bf16-cueq"
     assert u[256]["predictions_per_s"] == pytest.approx(1 / 9.5, rel=1e-4) and not u[256]["short"]
+
+
+def test_gpu_clock_reads_sampled_sm_clock(tmp_path):
+    # fair-gpu writes the SM clock sampled during the fold as sm_mhz_busy_median, not clock_mhz
+    V = load()
+    p = tmp_path / "gpu.jsonl"
+    p.write_text("\n".join(json.dumps({"kind": "warm", "size": 256, "arm": "a", "batch": 1, "session": "s",
+                                         "predictions": 1, "wall_s": 10.0, "sm_mhz_busy_median": m})
+                             for m in (1965.0, 1950.0, 1965.0)) + "\n")
+    assert V.M.gpu_side(p)[256]["clock_mhz"] == 1965.0
