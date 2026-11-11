@@ -22,10 +22,11 @@ for ph in $PHASES; do for sz in $SIZES; do for arm in $ARMS; do
   S=${sz%%:*}; J=${sz#*:}
   if [ $arm = kestrel ]; then export OPENDDE_CKPT=$CKPT; else unset OPENDDE_CKPT; fi
   if [ $ph = A ]; then
+    mkdir -p "$OUT/A-$arm-$S/msa"  # cache-only: the job file's frozen MSAs are the source, never a search
     say "A $arm $S start load $(cut -d" " -f1-3 /proc/loadavg)"
     PYTHONPATH=$TREE timeout 5400 "$PY" "$TREE/perf/mol1/fair/run.py" --input "$J" --chips $CHIP --part dev \
       --out "$OUT/A-$arm-$S" --model opendde --arm "census-$arm" --rounds 2 --size $S \
-      --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 --cli-extra --diffusion_samples 5 \
+      --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 --cli-extra --diffusion_samples 5 --msa_cache_only --msa_dir "$OUT/A-$arm-$S/msa" \
       > "$OUT/A-$arm-$S.log" 2>&1
   else
     say "B $arm $S start load $(cut -d" " -f1-3 /proc/loadavg)"
