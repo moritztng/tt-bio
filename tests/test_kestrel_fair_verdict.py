@@ -22,8 +22,20 @@ def tt_round(sha, size, wall, mhz, part="p150a", chips=1, **kw):
             ("p150a", "p300c") else None, "chips": chips, "chip_ids": list(range(chips)), "batch": 1, "sha": sha,
             "size": size, "tokens": size, "predictions": chips, "wall_s": wall, "predictions_per_s": chips / wall,
             "work": {"recycling_steps": 10, "sampling_steps": 200, "diffusion_samples": 5}, "aiclk_mhz": mhz,
-            "aiclk_min_mhz": mhz, "host": "box", "firmware": "fw", "raw": f"/r/{part}{size}", "t": "2026-11-11T00:00:00Z",
+            "aiclk_min_mhz": mhz, "host": "box", "firmware": "fw", "raw": f"/r/{part}{size}", "t": "2026-11-11T01:00:00Z",
             "per_chip": [{"coords_sha256": "x"}] * chips, "msa": "frozen", **kw}
+
+
+def controls(sha, a=60.0, b=60.5, spread=2.0):
+    """OpenDDE v1 512 control runs at 00:00 and 02:00 around the 01:00 Kestrel rounds in /r."""
+    return [tt_round(sha, 512, w, 1350, model="opendde", raw=f"/r/ctl-{n}", t=f"2026-11-11T0{h}:00:0{i}Z")
+            for n, h, m in (("a", 0, a), ("b", 2, b)) for i, w in enumerate((m - spread / 2, m, m + spread / 2))]
+
+
+def void(V, tmp_path, lines):
+    p = tmp_path / "v.jsonl"
+    p.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    return V.control_voids([str(p)])
 
 
 def test_ratio_and_gate_shape(tmp_path, monkeypatch):
@@ -39,6 +51,7 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     runs = tmp_path / "runs.jsonl"
     lines = [tt_round(sha, s, 10.0, 1350) for s in V.SIZES for _ in range(5)]
     lines += [tt_round(sha, s, 20.0, 1000, part="wh", chips=8) for s in V.SIZES for _ in range(5)]
+    lines += controls(sha)
     lines.append(tt_round(sha, 512, 1.0, 900))                                       # BH clock artifact
     lines.append(tt_round(sha, 512, 1.0, 1350, work={"recycling_steps": 3}))         # fewer recycles: a cheat
     lines.append(tt_round(sha, 512, 1.0, 1350, msa="cli"))                           # MSA searched, not frozen
@@ -54,7 +67,8 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     assert c["galaxy_bh"]["ratio"] == pytest.approx(0.35) and c["galaxy_bh"]["rounds"] == 5
     assert c["galaxy_wh"]["ratio"] == pytest.approx((0.4 / 8 / 2000) / (0.5 / 8750), abs=1e-3)
     assert c["galaxy_bh"]["sha"] == sha and c["b200"]["gpu"] == "NVIDIA B200"
-    assert sum(v["tt_rejected_measure_rounds"].values()) == 3
+    assert v["tt_void_runs"] == {} and v["tt_rejected_measure_rounds"]["model opendde"] == 6
+    assert sum(n for k, n in v["tt_rejected_measure_rounds"].items() if k != "model opendde") == 3
     ev = [json.loads(x) for x in (st / "evidence/tt-galaxy_bh.jsonl").read_text().splitlines()]
     assert len(ev) == 15 and all(e["kind"] == "warm" and e["chips"] == 1 and e["sha"] == sha for e in ev)
     row = json.loads((st / "rows/kestrel-fair-tt.json").read_text())
@@ -71,3 +85,15 @@ def test_bh_board_admission(monkeypatch):
     assert V.M.admit(ok, ".", "kestrel", "r", V.check)[1] == "part p300c"
     assert V.M.admit(ok | {"board_type": "p150a"}, ".", "kestrel", "r", V.check, V.BH_BOARDS)[1] == "board p150a"
     assert V.M.admit(tt_round("s", 512, 10.0, 1350, part="dev"), ".", "kestrel", "r", V.check, V.BH_BOARDS)[0] is None
+
+
+def test_control_voids(tmp_path):
+    """PROTOCOL s10: a run counts only between two same-session v1 controls that agree within the first's spread."""
+    V = load()
+    run, raw = [tt_round("s", 512, 10.0, 1350, part="p300c")], "/r/p300c512"
+    assert void(V, tmp_path, run + controls("s")) == {}
+    assert "moved 60.0 -> 54.0" in void(V, tmp_path, run + controls("s", b=54.0))[raw]  # the host got quieter
+    assert "either side" in void(V, tmp_path, run)[raw]
+    assert "far side" in void(V, tmp_path, run + controls("s")[:3])[raw]
+    other = [r | {"raw": "/q/" + r["raw"].rsplit("/", 1)[1]} for r in controls("s")]  # controls of another session
+    assert "either side" in void(V, tmp_path, run + other)[raw]
