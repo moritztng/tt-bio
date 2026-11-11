@@ -102,7 +102,7 @@ def chip_main(chip, a, barrier, results):
     out = Path(a.out) / f"chip{chip}"
     out.mkdir(parents=True, exist_ok=True)
     try:
-        cfg, jobs = run_config(a.model, Path(a.input).resolve(), out, a.cli_extra)
+        cfg, jobs = run_config(a.model, Path(a.input).resolve(), out, [*harness_flags(a, out), *a.cli_extra])
         W._ensure_local_artifacts(cfg)
         state = W._WorkerState("tenstorrent")
         t0 = time.time()
@@ -149,6 +149,19 @@ def chip_main(chip, a, barrier, results):
                      "struct_dir": str(sdir)})
 
 
+def harness_flags(a, out):
+    """The `tt-bio predict` flags the protocol itself sets, so a gated line needs no --cli-extra: the work (passed
+    explicitly, then checked against the run config) and, with --frozen-msa, the input's own MSA files as the only
+    source. Without --msa_cache_only the CLI enables the online server before any input is parsed and the worker's
+    multi-chain paired search deepens a frozen MSA (main.py `_resolve_msa_default`); the empty --msa_dir makes a
+    chain without its own a3m fail loudly instead."""
+    flags = [x for k, v in (a.work or {}).items() for x in (f"--{k}", str(v))]
+    if a.frozen_msa:
+        (out / "msa-none").mkdir(parents=True, exist_ok=True)
+        flags += ["--msa_cache_only", "--msa_dir", str(out / "msa-none")]
+    return flags
+
+
 def git(*args):
     """git in the tree tt_bio is imported from: that is the code measured, not this harness."""
     import importlib.util
@@ -177,6 +190,8 @@ def main():
     ap.add_argument("--work", type=lambda v: {k: int(x) for k, x in (kv.split("=") for kv in v.split(","))},
                     help="the protocol's work, checked against the run config: recycling_steps=..,sampling_steps=..,"
                          "diffusion_samples=..; default Mol-1's for --model mol1, unchecked otherwise")
+    ap.add_argument("--frozen-msa", action="store_true",
+                    help="the input JSON's precomputed MSAs are the only source; nothing is searched (Kestrel PROTOCOL)")
     ap.add_argument("--size", type=int, help="the protocol's size label; default the number ending --input's name")
     a = ap.parse_args()
     a.work = a.work or (WORK if a.model == "mol1" else None)
@@ -194,7 +209,8 @@ def main():
     os.environ["TT_VISIBLE_DEVICES"] = ",".join(map(str, sorted(a.chips)))  # tt-smi then lists exactly these chips
     sha, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain", "--untracked-files=no"))
     base = {"model": a.model, "protocol_work": a.work, "arm": a.arm, "part": a.part, "host": a.host, "chips": len(a.chips),
-            "chip_ids": a.chips, "batch": 1, "cli_extra": a.cli_extra, "sha": sha, "tree_dirty": dirty, "firmware": a.firmware,
+            "chip_ids": a.chips, "batch": 1, "cli_extra": a.cli_extra,
+            "msa": "frozen" if a.frozen_msa else "cli", "sha": sha, "tree_dirty": dirty, "firmware": a.firmware,
             "board_type": board_type() if gated else None, "input": a.input, "raw": str(out)}
 
     def emit(rec):
