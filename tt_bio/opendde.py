@@ -561,7 +561,7 @@ BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # Both chips take trimul_t1_c512 (NORMAL_LEVERS): it fuses both trimul halves at a c_z 512 pair and is a no-op at
 # narrower ones. Graded on a c_z 512 model, same sha +/- the lever (kestrel-trimul512, 2026-11-11). BH p150a, 5 warm
 # folds per size, AICLK 1268-1343 MHz: 256 tokens 43.8 -> 30.1 s, same-seed RMSD 0.137 A vs a 0.399 A seed floor;
-# 512 tokens 89.3 -> 74.0 s, 0.165 A vs 0.952 A. WH Galaxy chip, 2 warm folds per size at 1000 MHz: 256 tokens
+# 512 tokens 89.3 -> 74.0 s, 0.141 A vs 0.988 A. WH Galaxy chip, 2 warm folds per size at 1000 MHz: 256 tokens
 # 64.5 -> 51.4 s, 0.141 A vs 0.362 A; 512 tokens 193.8 -> 147.8 s, 0.186 A vs 0.877 A. lDDT >= 0.997 everywhere.
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT
                     | BH_TRUNK)
