@@ -107,7 +107,11 @@ def _grab(*args, **kw):
 M._dispatch_run = _grab; M._dispatch_to_controller = _grab
 argv = ["predict", str(YAML), "--model", a.model, "--diffusion_samples", str(a.samples),
         *(["--recycling_steps", "10"] if PV2 else []), "--accelerator", "tenstorrent", "--output_format", "cif",
-        *([] if a.job else ["--msa_dir", str(a.data / "msa"), "--msa_cache_only"]), "--out_dir", str(OUT / "cli")]
+        # cache-only always: a job file's own MSAs are the source; without the flag the CLI turns the online
+        # paired search on for a multi-chain job, which deepens the frozen MSA and sends the sequences out
+        "--msa_dir", str(OUT / "msa" if a.job else a.data / "msa"), "--msa_cache_only", "--out_dir", str(OUT / "cli")]
+if a.job:
+    (OUT / "msa").mkdir(exist_ok=True)
 if FAST:
     argv.append("--fast")
 if a.model == "boltz2":
