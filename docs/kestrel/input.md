@@ -1,6 +1,6 @@
 # Kestrel input (conf-only)
 
-`tt-bio predict <input> --model kestrel` rides the OpenDDE worker path with Kestrel's checkpoint
+`tt-bio predict <input> --model opendde-v2` (alias `kestrel`) rides the OpenDDE worker path with Kestrel's checkpoint
 (`--checkpoint` or `$TT_BIO_KESTREL`; reference conformers from `ccd_table.npz` beside it or
 `$TT_BIO_KESTREL_CONFORMERS`). It reads the tt-bio YAML below, or upstream's JSON job list unchanged
 (staged to YAML plus a sidecar that carries the JSON's alignments and template hits).

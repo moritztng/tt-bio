@@ -1,6 +1,6 @@
 version: 1
 # Every Kestrel input feature in one job (card-free featurization: tests/test_kestrel_io.py). Fold with:
-#   tt-bio predict examples/kestrel_all_features.yaml --model kestrel --single_sequence
+#   tt-bio predict examples/kestrel_all_features.yaml --model opendde-v2 --single_sequence
 sequences:
   - protein:
       id: [A, B]                  # homodimer: entity 1, copies 1 and 2
