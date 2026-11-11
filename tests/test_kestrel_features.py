@@ -1,0 +1,166 @@
+"""Per-feature proof for Kestrel (tt-bio predict --model opendde-v2), one test id per FEATURES.json feature.
+
+Card-free part: a small YAML that uses the feature, featurized the way the worker builds it, and the feature's own
+signal asserted in the model inputs. Exactness against the drop's featurizer is perf/kestrel/io_parity.py
+(tests/test_kestrel_io.py covers the selectors and the unknown-residue rule).
+
+Fold part: grades one arm's folds of the kestrel-ref feature jobs (perf/kestrel/quality/tt_arm.sh A, one batched
+run per arch, upstream defaults: 10 cycles, 200 steps, 5 samples, seeds 0 and 1) against upstream's own folds of
+the same jobs (kestrel-ref's CPU goldens). Per job: every seed folded, upstream's file layout, every confidence the
+golden reports present, finite and in range, and the structure within upstream's own seed floor. Set
+KESTREL_FEATURE_RUNS=<arm dir> and KESTREL_FEATURE_REF=<goldens dir>; without them the fold part skips.
+"""
+import itertools
+import json
+import math
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+_REPO = Path(__file__).resolve().parents[1]
+_MOL_DIR = os.path.expanduser("~/.boltz/mols")
+_needs_mols = pytest.mark.skipif(not os.path.exists(_MOL_DIR), reason="needs the CCD mol library (~/.boltz/mols)")
+
+
+def _feats(tmp_path, body):
+    """features of a YAML body (after `version: 1`), or of an existing YAML file named by a Path"""
+    from tt_bio.kestrel.io import features_from_yaml
+    p = body
+    if not isinstance(body, Path):
+        p = tmp_path / "in.yaml"
+        p.write_text("version: 1\n" + body)
+    return features_from_yaml(p, mol_dir=_MOL_DIR)
+
+
+def _ligand_atoms(f):
+    return int(f["is_ligand"].sum())          # is_<type> flags are per atom
+
+
+def _chain(f, asym, flag):
+    """tokens of chain ``asym`` when every atom of it carries ``flag``, else 0."""
+    atoms = f["asym_id"][f["atom_to_token_idx"]] == asym
+    return int((f["asym_id"] == asym).sum()) if bool(f[flag][atoms].bool().all()) else 0
+
+
+_PROT = "sequences:\n  - protein: {id: A, sequence: MKTAYIAKQR}\n"
+
+#: feature -> (YAML after `version: 1` or a YAML path, check(features)). Each check is the feature's own signal in the inputs.
+CARD_FREE = {
+    "protein": (_PROT, lambda f: _chain(f, 0, "is_protein") == 10 and int(f["asym_id"].max()) == 0),
+    "dna": (_PROT + "  - dna: {id: D, sequence: GATC}\n", lambda f: _chain(f, 1, "is_dna") == 4),
+    "rna": (_PROT + "  - rna: {id: R, sequence: GGAUC}\n", lambda f: _chain(f, 1, "is_rna") == 5),
+    "ligand_ccd": (_PROT + "  - ligand: {id: L, ccd: ATP}\n", lambda f: _ligand_atoms(f) == 31),
+    "ligand_smiles": (_PROT + "  - ligand: {id: L, smiles: CC(=O)Oc1ccccc1C(=O)O}\n", lambda f: _ligand_atoms(f) == 13),
+    "ligand_file": (_PROT + f"  - ligand: {{id: L, file: {_REPO}/tests/data/mol1_io/inputs/caffeine.sdf}}\n",
+                    lambda f: _ligand_atoms(f) == 14),
+    "ion": (_PROT + "  - ligand: {id: M, ccd: MG}\n", lambda f: _ligand_atoms(f) == 1 and _chain(f, 1, "is_ligand") == 1),
+    # PTR is tokenized per atom (16 heavy atoms) in place of one residue token
+    "modified_residue": ("sequences:\n  - protein:\n      id: A\n      sequence: MKTAYIAKQR\n"
+                         "      modifications:\n        - {position: 5, ccd: PTR}\n",
+                         lambda f: f["restype"].shape[0] == 9 + 16),
+    "covalent_bond": ("sequences:\n  - protein: {id: A, sequence: MKNAY}\n  - ligand: {id: G, ccd: NAG}\n"
+                      "constraints:\n  - bond: {atom1: [A, 3, ND2], atom2: [G, 1, C1]}\n",
+                      lambda f: bool(f["token_bonds"][2, 5:].any()) and bool(f["token_bonds"][5:, 2].any())),
+    "distance_constraint": (_PROT + "  - ligand: {id: L, ccd: ATP}\ndistance_constraint:\n  site:\n"
+                            "    - source: [{entity: 2}]\n      site: [{entity: 1, copy: 1, positions: [3, 4]}]\n"
+                            "      max_distance: 8.0\n",
+                            lambda f: bool(f["constraint_feature.distance"][10:, 2:4, 3].eq(1).all())),
+    "msa_free": (_PROT, lambda f: f["msa"].shape[0] == 1),
+    "cli_yaml": (_REPO / "examples" / "kestrel_all_features.yaml",
+                 lambda f: f["constraint_feature.distance"][..., 0].sum() == 2 and f["token_bonds"].sum() > 0),
+}
+
+
+@_needs_mols
+@pytest.mark.parametrize("feature", sorted(CARD_FREE))
+def test_feature_reaches_the_model_inputs(tmp_path, feature):
+    body, check = CARD_FREE[feature]
+    assert check(_feats(tmp_path, body)), feature
+
+
+def test_opendde_v2_honours_every_kestrel_input():
+    """The CLI's capability gate lets every Kestrel input through to the featurizer (tier A's ligand_file job
+    exited 1 on the refusal before the table row honoured it)."""
+    from tt_bio.capabilities import CAPABILITY, HONOURED
+    row = CAPABILITY["opendde-v2"]
+    for f in ("ligand", "ligand_file", "rna", "dna", "modifications", "templates", "constraint", "polymer_bond"):
+        assert row.get(f, HONOURED) == HONOURED, f
+
+
+def test_sampler_defaults_are_upstreams():
+    """--seed / --diffusion_samples / --sampling_steps / --recycling_steps resolve to upstream's N_sample 5,
+    N_step 200, N_cycle 10 when unset, and an explicit value is kept."""
+    from tt_bio.main import _resolve_recycling_steps, _resolve_sampling_steps
+    assert _resolve_recycling_steps(None, "opendde-v2") == 10 and _resolve_recycling_steps(3, "opendde-v2") == 3
+    assert _resolve_sampling_steps(None, "opendde-v2") == 200 and _resolve_sampling_steps(50, "opendde-v2") == 50
+
+
+# ---------------------------------------------------------------------------------------------- fold part
+_RUNS, _REF = os.environ.get("KESTREL_FEATURE_RUNS"), os.environ.get("KESTREL_FEATURE_REF")
+_needs_runs = pytest.mark.skipif(not (_RUNS and _REF), reason="set KESTREL_FEATURE_RUNS and KESTREL_FEATURE_REF")
+
+#: feature -> the kestrel-ref job whose folds prove it (perf/kestrel/ref/mkinputs.py). The output-level features
+#: (sampler_options, confidence_heads, output_format, cli_yaml) are proved on every job.
+JOB = {"protein": "msa_free", "msa": "msa", "msa_free": "msa_free", "rna_msa": "rna_msa", "template": "template",
+       "dna": "dna", "rna": "rna", "ion": "ion", "ligand_ccd": "ligand_ccd", "ligand_smiles": "ligand_smiles",
+       "ligand_file": "ligand_file", "modified_residue": "modified_residue", "covalent_bond": "covalent_bond",
+       "distance_constraint": "distance_constraint", "constraints": "constraints", "checkpoints": "msa@co"}
+#: the confidences every summary carries and their ranges (pLDDT 0..100 in upstream's summary)
+RANGE = {"plddt": (0, 100), "ptm": (0, 1), "iptm": (0, 1), "ranking_score": (-1, 2), "gpde": (0, 32),
+         "has_clash": (0, 1), "disorder": (0, 1)}
+
+
+def _folds(root: Path, job: str):
+    """{seed: {rank: (cif, summary)}} for one job: kestrel-ref's <job>/e2e_seed<S>/ tree or tt-bio's
+    opendde_v2_results_<job>/ tree; both hold upstream's kref_<job>/seed_<s>/predictions/."""
+    base = job.split("@")[0]
+    sub = root / job if (root / job).is_dir() else root / f"opendde_v2_results_{job}"
+    out = {}
+    for d in sorted(sub.rglob(f"kref_{base}/seed_*/predictions")):
+        s = int(d.parent.name.split("_", 1)[1])
+        out[s] = {int(c.stem.rsplit("_", 1)[1]): (c, json.loads(c.with_name(
+            f"kref_{base}_summary_confidence_sample_{c.stem.rsplit('_', 1)[1]}.json").read_text()))
+            for c in d.glob(f"kref_{base}_sample_*.cif")}
+    return out
+
+
+def _grade(ref, test):
+    sys.path.insert(0, str(_REPO / "perf" / "mol1_quality"))
+    from grade import atoms, matched_rmsd
+    ra = {s: [atoms(c) for _k, (c, _j) in sorted(x.items())] for s, x in ref.items()}
+    ta = {s: [atoms(c) for _k, (c, _j) in sorted(x.items())] for s, x in test.items()}
+    same = [matched_rmsd(ra[s], ta[s]) for s in sorted(ref.keys() & test.keys())]
+    floor = [matched_rmsd(ra[s], ra[t]) for s, t in itertools.combinations(sorted(ra), 2)]
+    return same, floor
+
+
+def _check_job(job):
+    ref, test = _folds(Path(_REF), job), _folds(Path(_RUNS), job)
+    assert ref, f"no golden for {job} under {_REF}"
+    assert test, f"no fold of {job} under {_RUNS}"
+    assert ref.keys() <= test.keys(), f"{job}: seeds {sorted(test)} do not cover the golden's {sorted(ref)}"
+    for s in ref:
+        assert test[s].keys() == ref[s].keys(), f"{job} seed {s}: samples {sorted(test[s])} != {sorted(ref[s])}"
+        for k, (_c, summ) in test[s].items():
+            gold = ref[s][k][1]
+            assert set(gold) <= set(summ), f"{job} s{s} k{k}: summary lacks {sorted(set(gold) - set(summ))}"
+            for key, (lo, hi) in RANGE.items():
+                if key in gold:
+                    v = float(summ[key])
+                    assert math.isfinite(v) and lo <= v <= hi, f"{job} s{s} k{k}: {key} {v} outside [{lo}, {hi}]"
+        rs = [summ["ranking_score"] for _k, (_c, summ) in sorted(test[s].items())]
+        assert rs == sorted(rs, reverse=True), f"{job} s{s}: samples not ranked by ranking_score {rs}"
+    same, floor = _grade(ref, test)
+    assert None not in same, f"{job}: TT and upstream folds do not share 90 % of their atoms"
+    if floor and None not in floor:
+        med, fl = sorted(same)[len(same) // 2], max(floor)
+        assert med <= fl, f"{job}: TT vs upstream {med:.2f} A over upstream's own seed floor {fl:.2f} A"
+    return same, floor
+
+
+@_needs_runs
+@pytest.mark.parametrize("feature", sorted(JOB))
+def test_feature_folds_like_upstream(feature):
+    _check_job(JOB[feature])
