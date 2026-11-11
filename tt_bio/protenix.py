@@ -3874,8 +3874,8 @@ class Trunk(_KeyedWeights):
         # confidence head reads the small channels' per-token part, which a bf16 store erases. One-width trunks keep
         # the bf16 track they shipped with; on them fp32 cost 12-21 % a call at the perf gate's sizes
         # (state/mol1/evidence/confperf/ROOT.md).
-        c_s = self._w["linear_no_bias_sinit.weight"].shape[0]  # single width off the weights
-        self.PF = Pairformer(nb_pf, self.TRI_HEAD_DIM, pf_heads, c_s // 16, 16, True, comb,
+        self.C_S = self._w["linear_no_bias_sinit.weight"].shape[0]  # single width off the weights
+        self.PF = Pairformer(nb_pf, self.TRI_HEAD_DIM, pf_heads, self.C_S // 16, 16, True, comb,
                              compute_kernel_config, gated_move=gated_move,
                              s_fp32=len(self._pair_widths(model_state_dict)) > 1,
                              accurate_softmax=accurate_softmax_site(f"{softmax_scope}.trunk", default=True))
@@ -4217,7 +4217,7 @@ class Trunk(_KeyedWeights):
         `host` is `host_inputs` of the
         same feat, relp and token_bonds, already built (fold() builds it on the host lane while
         the chip runs the input embedder); None builds it here. Returns
-        (s_trunk (N,384), z_trunk (1,N,N,256)) as ttnn tensors."""
+        (s_trunk (N,c_s), z_trunk (1,N,N,c_z)) as ttnn tensors."""
         import torch
         import torch.nn.functional as F
         n_real = s_inputs.shape[0]
@@ -4347,8 +4347,8 @@ class Trunk(_KeyedWeights):
                 del m_feat, rows
             sc = self._lin(self._ln(s, "layernorm_s.weight", "layernorm_s.bias"), "linear_no_bias_s.weight")
             s = ttnn.add(s_init, sc, dtype=ttnn.float32)
-            s, z3 = self.PF(ttnn.reshape(s, (1, N, 384)), z3, pmask_tt, attn_tt, attn_tt)
-            s = ttnn.reshape(s, (N, 384))
+            s, z3 = self.PF(ttnn.reshape(s, (1, N, self.C_S)), z3, pmask_tt, attn_tt, attn_tt)
+            s = ttnn.reshape(s, (N, self.C_S))
             # The one region cycle 0's MSA taps did not cover: the s update and the trunk-level
             # Pairformer. Cheap to tap every cycle -- z3 is ~62 MB here, not m_feat's ~0.7 GiB --
             # so this both tests cycle 0 and, if cycle 0 matches, names the first cycle that does not.
