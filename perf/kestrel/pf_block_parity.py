@@ -33,7 +33,8 @@ def main():
     if gold.get("cls") == "PairformerStack":
         kw, out = gold["kwargs"], gold["output_f64"]
         floor = gold["output"]
-        gold = dict(block=f"{gold['module']}.blocks.0", N=int(kw["s"].shape[0]), s=kw["s"], z=kw["z"],
+        s_in, z_in = (kw["s"], kw["z"]) if "s" in kw else gold["args"][:2]  # the trunk stack is called positionally
+        gold = dict(block=f"{gold['module']}.blocks.0", N=int(s_in.shape[0]), s=s_in, z=z_in,
                     bias=kw.get("extra_attn_bias"), s_out=out[0], z_out=out[1], stack=gold["module"] + ".blocks.")
     stack = gold.get("stack")
     pfx = gold["block"] + "."
