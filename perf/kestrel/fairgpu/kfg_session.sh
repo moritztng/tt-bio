@@ -17,6 +17,8 @@ MINW=${MINW:-900} MAXW=${MAXW:-1300} SLUG=${SLUG:-kestrel-fair-gpu}
 # cannot carry it): qb2's key is authorized on the box, qb2 pushes dir/inputs to /root/kc/qinputs, and every pull
 # also copies the box's /root/kc/kfg (with CIFs) to qb2 dir/<label>/ref.
 BOX=${BOX:-box_kfg.sh}
+# the GPU the box times (BOXENV CUDA_VISIBLE_DEVICES, else 0); per-GPU nvidia-smi reads use it, not the last GPU
+SMI_GPU=$(sed -n 's/.*CUDA_VISIBLE_DEVICES=\([0-9]*\).*/\1/p' <<< "${BOXENV:-}")
 P=$(cd "$(dirname "$0")" && pwd); V=~/.vast-venv/bin/vastai; B=/home/moritz/.coworker/state/vast-budget
 HOLD=/home/moritz/.coworker/state/vast-holder; S4=/home/moritz/.coworker/state/kestrel
 K=$(cat ~/.config/vastai/vast_api_key); API=https://console.vast.ai/api/v0; FLOOR=${VAST_FLOOR_USD:-1}
@@ -146,13 +148,13 @@ if x.get("actual_status")=="running":
     sleep 30
   done
   [ -z "$S" ] && { destroy $I "no ssh: intended_status=$(state $I)"; continue; }
-  W=$(timeout 30 $S 'nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits' 2>/dev/null | tail -1 | cut -d. -f1)
+  W=$(timeout 30 $S "nvidia-smi -i ${SMI_GPU:-0} --query-gpu=power.limit --format=csv,noheader,nounits" 2>/dev/null | head -1 | cut -d. -f1)
   log "$I up at $HOST:$PORT, power limit ${W:-?} W"
   # Some hosts set a lower limit than the board allows. Raising it is free if the container may (session 2 lost six
   # boxes at 133-370 W without asking); a host that refuses stays out.
   if [ "${W:-0}" -lt "$MINW" ]; then
     timeout 30 $S "nvidia-smi -pl $MINW" >/dev/null 2>&1
-    W2=$(timeout 30 $S 'nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits' 2>/dev/null | tail -1 | cut -d. -f1)
+    W2=$(timeout 30 $S "nvidia-smi -i ${SMI_GPU:-0} --query-gpu=power.limit --format=csv,noheader,nounits" 2>/dev/null | head -1 | cut -d. -f1)
     [ "${W2:-0}" != "${W:-0}" ] && { log "$I power limit raised ${W:-?} -> ${W2:-?} W"; W=$W2; }
   fi
   [ "${W:-0}" -ge "$MINW" ] && [ "${W:-0}" -le "$MAXW" ] || { destroy $I "power limit ${W:-?} W outside $MINW-$MAXW"; continue; }
