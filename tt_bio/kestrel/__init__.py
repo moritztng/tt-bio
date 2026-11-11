@@ -5,8 +5,18 @@ input featurizer is `tt_bio.kestrel.constraint`; YAML/JSON I/O is `tt_bio.kestre
 Everything shared with OpenDDE runs through `tt_bio.opendde.OpenDDE` unchanged: widths and head
 counts come off the weights (`opendde_config`). Only what is new lives here.
 """
-from ..opendde import OpenDDE, load_opendde_checkpoint, opendde_config, route_opendde_weights
 from .constraint import N_DISTANCE_CONSTRAINT_CHANNELS
+
+_ENGINE = ("OpenDDE", "load_opendde_checkpoint", "opendde_config", "route_opendde_weights")
+
+
+def __getattr__(name):
+    """The engine names, imported on first use: the featurizer (`.constraint`, `.io`) stays importable
+    without ttnn, so its tests run card-free."""
+    if name in _ENGINE:
+        from .. import opendde
+        return getattr(opendde, name)
+    raise AttributeError(name)
 
 
 class ConstraintEmbedder:
@@ -34,6 +44,7 @@ def load_kestrel_checkpoint(path):
     """A Kestrel checkpoint as a flat state_dict. There is no public download: `path` is required."""
     if path is None:
         raise ValueError("Kestrel has no public checkpoint; pass the path to a local copy")
+    from ..opendde import load_opendde_checkpoint
     return load_opendde_checkpoint(path)
 
 

@@ -149,6 +149,7 @@ _MODEL_RESULTS_PREFIX = {
     "openbind": "openbind_results",
     "opendde": "opendde_results",
     "opendde-abag": "opendde_results",
+    "kestrel": "kestrel_results",
     "rf3": "rf3_results",
     "af2ig": "af2ig_results",
 }
@@ -164,6 +165,10 @@ PREDICT_MODELS = tuple(_MODEL_RESULTS_PREFIX)
 # cannot be applied to preview2 without shifting the input distribution its
 # weights were trained on. Anything that means "either OF3 checkpoint" reads this.
 OF3_FAMILY = ("openfold3", "openbind")
+
+# The OpenDDE engine (tt_bio.opendde): the public checkpoints and Kestrel, its wider variant with a
+# distance-constraint input. Anything that means "rides the OpenDDE worker path" reads this.
+OPENDDE_FAMILY = ("opendde", "opendde-abag", "kestrel")
 
 # Protenix: two ByteDance releases, one implementation. protenix-v1 is upstream's v0.5.0
 # base checkpoint (c_z 128, 4 MSA blocks, no template pairformer stack, N_cycle 4);
@@ -3280,6 +3285,7 @@ RECYCLING_STEPS = {
     "mol1": 20,
     "opendde": 10,
     "opendde-abag": 10,
+    "kestrel": 10,
     "esmfold2": 10,
     "esmfold2-fast": 10,
     "rf3": 10,
@@ -3371,7 +3377,7 @@ def _resolve_sampling_steps(sampling_steps, model):
 # single-sequence with an OPTIONAL MSA and esmfold2-fast ships no MSA encoder at all.
 # scripts/release_gate.py reads this so the accuracy gate folds each model the way it is
 # actually used, instead of hand-listing the same set a second time.
-MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3", "openbind", "opendde", "opendde-abag",
+MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3", "openbind", *OPENDDE_FAMILY,
                      "rf3")
 
 # The models whose worker path actually passes --msa_endpoint to its MSA search
@@ -3382,7 +3388,7 @@ MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3
 # and passing the flag with --model boltz2 was accepted and then died mid-run
 # with "Missing MSAs", blaming the user for supplying no source.
 MSA_ENDPOINT_MODELS = ("esmfold2", "esmfold2-fast", "protenix-v1", "protenix-v2", "mol1",
-                       "openfold3", "openbind", "opendde", "opendde-abag", "rf3")
+                       "openfold3", "openbind", *OPENDDE_FAMILY, "rf3")
 
 
 def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
@@ -3475,7 +3481,8 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
 @click.option("--cache", default=lambda: os.environ.get("BOLTZ_CACHE", str(Path("~/.boltz").expanduser())))
 @click.option("--checkpoint", type=click.Path(exists=True, dir_okay=False), default=None,
               help="Weights to fold with instead of the shipped ones (boltz2, openfold3, "
-                   "openbind, protenix-v1/v2, mol1). For openfold3 this can be a checkpoint "
+                   "openbind, protenix-v1/v2, mol1, kestrel). kestrel has no shipped weights and needs it (or "
+                   "$TT_BIO_KESTREL). For openfold3 this can be a checkpoint "
                    "`tt-bio train` wrote.")
 @click.option("--accelerator", type=click.Choice(["gpu", "cpu", "tenstorrent"]), default="tenstorrent")
 @click.option("--recycling_steps", default=None, type=int,
@@ -3788,8 +3795,8 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
 
     from tt_bio.capabilities import unread_flags
 
-    if model in ("esmfold2", "esmfold2-fast", *PROTENIX_FAMILY, "openfold3", "openbind", "opendde",
-                 "opendde-abag", "rf3", "af2ig"):
+    if model in ("esmfold2", "esmfold2-fast", *PROTENIX_FAMILY, "openfold3", "openbind", *OPENDDE_FAMILY,
+                 "rf3", "af2ig"):
         # ESMFold2, Protenix, OpenFold3, OpenDDE and RF3 ride the SAME scheduler / worker /
         # progress path as Boltz-2: build a run config, then fan jobs across devices via
         # _local_workers + _dispatch_run (or submit to a running --controller). Only the
