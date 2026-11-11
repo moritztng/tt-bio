@@ -156,6 +156,8 @@ def harness_flags(a, out):
     multi-chain paired search deepens a frozen MSA (main.py `_resolve_msa_default`); the empty --msa_dir makes a
     chain without its own a3m fail loudly instead."""
     flags = [x for k, v in (a.work or {}).items() for x in (f"--{k}", str(v))]
+    if a.checkpoint:
+        flags += ["--checkpoint", str(Path(a.checkpoint).resolve())]
     if a.frozen_msa:
         (out / "msa-none").mkdir(parents=True, exist_ok=True)
         flags += ["--msa_cache_only", "--msa_dir", str(out / "msa-none")]
@@ -190,6 +192,7 @@ def main():
     ap.add_argument("--work", type=lambda v: {k: int(x) for k, x in (kv.split("=") for kv in v.split(","))},
                     help="the protocol's work, checked against the run config: recycling_steps=..,sampling_steps=..,"
                          "diffusion_samples=..; default Mol-1's for --model mol1, unchecked otherwise")
+    ap.add_argument("--checkpoint", help="weights other than the shipped ones; named on every line")
     ap.add_argument("--frozen-msa", action="store_true",
                     help="the input JSON's precomputed MSAs are the only source; nothing is searched (Kestrel PROTOCOL)")
     ap.add_argument("--size", type=int, help="the protocol's size label; default the number ending --input's name")
@@ -210,7 +213,7 @@ def main():
     sha, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain", "--untracked-files=no"))
     base = {"model": a.model, "protocol_work": a.work, "arm": a.arm, "part": a.part, "host": a.host, "chips": len(a.chips),
             "chip_ids": a.chips, "batch": 1, "cli_extra": a.cli_extra,
-            "msa": "frozen" if a.frozen_msa else "cli", "sha": sha, "tree_dirty": dirty, "firmware": a.firmware,
+            "msa": "frozen" if a.frozen_msa else "cli", "checkpoint": a.checkpoint and Path(a.checkpoint).name, "sha": sha, "tree_dirty": dirty, "firmware": a.firmware,
             "board_type": board_type() if gated else None, "input": a.input, "raw": str(out)}
 
     def emit(rec):
