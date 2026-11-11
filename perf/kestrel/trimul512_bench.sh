@@ -11,7 +11,7 @@ echo "levers: $SET" > $OUT/set.txt
 for n in 256 512 1024; do
   timeout 1800 $PY perf/spd_trimul/bench.py $OUT/n$n --n $n --valid $((n-6)) --cz 512 --hidden 512 --resid \
     --weights /home/ttuser/conf/kestrel/work/trimul512/tm_out_b10.pt --chip 3 --levers "$SET" \
-    --arms base,lv:trimul_t2w,lv:trimul_t1_c512,lv:trimul_t1_c512+lv:trimul_t2w,lv:trimul_t1_c512+lv:trimul_t2w+lv:trimul_t1w8 \
+    --arms base,lv:trimul_t2w,lv:trimul_t1_c512,lv:trimul_t1_c512+lv:trimul_t2w \
     > $OUT/n$n.log 2>&1
   echo "n$n rc=$?" >> $OUT/done.txt
 done
