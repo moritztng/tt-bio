@@ -3,7 +3,7 @@
 # triangle kernels, TF32 off, same harness/inputs/seeds/upstream defaults as the CPU reference on qb2.
 # Driven by kfg_session.sh (BOX=box_ref.sh): markers in /root/kc/kfg (SETUP-DONE, KFG-DONE | KFG-FAILED).
 # Needs /root/kc/qinputs (pushed by qb2 from ~/conf/kestrel/refgpu/inputs): ckpt/, upstream.tar, ref/, common/,
-# MANIFEST.sha256. JOBS="feature[@ckpt]:seed ..." picks the jobs; a job whose e2e .pt exists is skipped (resumable).
+# MANIFEST.sha256. JOBS="feature[@ckpt]:seed[%bf16] ..." picks the jobs; a job whose e2e .pt exists is skipped (resumable).
 # Every path mirrors qb2's (/home/ttuser/conf/kestrel/...), so the records' paths are the ones the goldens land at.
 set -u
 B=/root/kc/kfg; Q=/root/kc/qinputs; K=/home/ttuser/conf/kestrel; GOLD=$B/ref/goldens-cuda
@@ -43,13 +43,14 @@ $VENV/bin/python -m pip freeze > $GOLD/freeze-cuda.txt 2>&1; sha256sum $GOLD/fre
 { nvidia-smi --query-gpu=name,driver_version,power.limit,memory.total --format=csv; nproc; } > $GOLD/census.txt 2>&1
 
 for j in ${JOBS:?JOBS unset}; do
+  d=fp32 sfx=; [ "${j#*%}" != "$j" ] && { d=${j#*%} sfx=_${j#*%}; j=${j%\%*}; }
   tag=${j%%:*} s=${j##*:} f=${j%%[@:]*} c=rc; [ "$tag" = "$f" ] || c=${tag#*@}
-  [ -f $GOLD/$tag/e2e_seed$s.pt ] && { say "skip $tag s$s"; continue; }
-  say "start $tag s$s"
+  [ -f $GOLD/$tag/e2e_seed$s$sfx.pt ] && { say "skip $tag s$s$sfx"; continue; }
+  say "start $tag s$s$sfx"
   (cd $K/ref && HOME=/home/ttuser OPENDDE_ROOT_DIR=$K/ref/root LAYERNORM_TYPE=torch timeout 7200 $VENV/bin/python -I \
-    harness/capture.py --device cuda --no-modules --feature $f --seed $s --ckpt $c --out $K/ref/goldens-cuda) \
-    > $B/$tag.s$s.log 2>&1
-  say "end $tag s$s rc=$? $(grep -o 'modules fired, [0-9]* s' $B/$tag.s$s.log)"
+    harness/capture.py --device cuda --no-modules --feature $f --seed $s --ckpt $c --dtype $d --out $K/ref/goldens-cuda) \
+    > $B/$tag.s$s$sfx.log 2>&1
+  say "end $tag s$s$sfx rc=$? $(grep -o 'modules fired, [0-9]* s' $B/$tag.s$s$sfx.log)"
 done
 rm -rf $K/drop $Q/ckpt
 echo ok > $B/KFG-DONE

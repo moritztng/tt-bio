@@ -25,8 +25,10 @@ def main() -> None:
     e2e, e2e_dev = {}, {}
     for r in records:
         if r["cls"] == "EndToEnd":
-            e2e.setdefault(r["feature"], set()).add(r["seed"])
-            e2e_dev.setdefault(r["feature"], {}).setdefault(r["device"], []).append(r["seed"])
+            if r["dtype"] == "float32":  # e2e_seeds = fp32 reference seeds; bf16 arms show in e2e_devices
+                e2e.setdefault(r["feature"], set()).add(r["seed"])
+            dev = r["device"] if r["dtype"] == "float32" else f'{r["device"]}-{r["dtype"]}'
+            e2e_dev.setdefault(r["feature"], {}).setdefault(dev, []).append(r["seed"])
     index = {
         "_note": "Upstream Kestrel goldens (CONFIDENTIAL, never in a public repo). Tensors live at "
                  f"{ROOT} (cpu) and {ROOTS[1]} (cuda e2e); this index carries paths and hashes.",
