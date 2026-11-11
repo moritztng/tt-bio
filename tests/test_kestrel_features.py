@@ -249,3 +249,49 @@ def _check_job(job):
 @pytest.mark.parametrize("feature", sorted(JOB))
 def test_feature_folds_like_upstream(feature):
     _check_job(JOB[feature])
+
+
+
+@_needs_mols
+def test_upstream_json_jobs_match_yaml(tmp_path):
+    """An upstream JSON job list (two jobs in one file, `count`, `modelSeeds`) stages one input per job and seed,
+    and each featurizes to the same model inputs as the equivalent YAML. Every tier-A fold on both arches read its
+    job this way (perf/kestrel/quality/tierA/*.json)."""
+    from tt_bio import protenix_json
+    jobs = [{"name": "homo", "modelSeeds": [3, 7],
+             "sequences": [{"proteinChain": {"sequence": "MKTAYIAKQR", "count": 2}},
+                           {"ligand": {"ligand": "CCD_ATP", "count": 1}}]},
+            {"name": "na", "sequences": [{"proteinChain": {"sequence": "MKTAYIAKQR", "count": 1}},
+                                         {"dnaSequence": {"sequence": "GATC", "count": 1}},
+                                         {"ion": {"ion": "MG", "count": 1}}]}]
+    src = tmp_path / "jobs.json"
+    src.write_text(json.dumps(jobs))
+    staged = protenix_json.stage(src, tmp_path / "staged", use_seeds_in_json=False, seeds=[0])
+    assert sorted(p.name for p in staged.glob("*.yaml")) == ["homo__seed_0.yaml", "na__seed_0.yaml"]
+    assert [j.seeds for j in protenix_json.read_jobs(src)] == [[3, 7], None]
+    assert protenix_json.job_seeds(protenix_json.read_jobs(src)[0], use_seeds_in_json=True) == [3, 7]
+    yamls = {"homo": "sequences:\n  - protein: {id: [A, B], sequence: MKTAYIAKQR}\n  - ligand: {id: C, ccd: ATP}\n",
+             "na": _PROT + "  - dna: {id: B, sequence: GATC}\n  - ligand: {id: C, ccd: MG}\n"}
+    for name, body in yamls.items():
+        got, want = _feats(tmp_path, staged / f"{name}__seed_0.yaml"), _feats(tmp_path, body)
+        assert got.keys() == want.keys(), name
+        for k in want:
+            assert torch.equal(torch.as_tensor(got[k]), torch.as_tensor(want[k])), (name, k)
+
+
+# ------------------------------------------------------------------------------------------- structure_to_json
+_S2J = os.environ.get("KESTREL_S2J")
+
+
+@pytest.mark.skipif(not _S2J, reason="set KESTREL_S2J to a perf/kestrel/features_s2j.sh output dir")
+def test_structure_to_json_matches_upstream():
+    """`tt-bio json` writes the JSON upstream's `opendde json` writes, for every input and option set, with
+    upstream's CCD and with tt-bio's shipped one."""
+    root = Path(_S2J)
+    ups = sorted(root.glob("up/*/*.json"))
+    assert len(ups) >= 15 and {p.parent.name for p in ups} >= {"x", "xassembly_id1", "xinclude_discont_poly_poly_bonds"}
+    for u in ups:
+        golden = json.loads(u.read_text())
+        assert golden and golden[0]["sequences"], u
+        for side in ("ttccd", "tt"):
+            assert json.loads((root / side / u.parent.name / u.name).read_text()) == golden, (side, u)
