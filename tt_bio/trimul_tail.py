@@ -1348,6 +1348,14 @@ def _lever(name):
     return lever(name)
 
 
+def _cb_room(TT):
+    """Per-core bytes T2's static circular buffers may take now: 0.85 of the L1 bank, and no more than the largest free
+    run, since a pair-sized tensor a caller left in L1 sits where the buffers would grow. At c_z 512 the one-row block's
+    1.07 MB clashed with a 256-token pair tensor's 0.6 MB per bank (program.cpp:1052); c_z 384's blocks fit beside it."""
+    free = ttnn.get_memory_view(TT.get_device(), ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+    return min(0.85 * TT._l1_bank_bytes(), int(free))
+
+
 def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, moved=None, copy=None,
                   stream16=False):
     """`resid += (layer_norm(x; ln_w, ln_b, eps) @ wp) * sigmoid(g)` in one kernel (with `wg`:
@@ -1385,8 +1393,9 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
                 T2M_WHY[why] = T2M_WHY.get(why, 0) + 1
             T2_STATS[1] += 1
             return None
-    elif (_t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None) * MG.tile_bytes(ttnn.bfloat16)
-          > 0.85 * TT._l1_bank_bytes()):
+    tiles = (_t2_tiles(kt, nt, block[0], wg is not None, (moved[1] // TILE, P)) if moved is not None
+             else _t2_tiles(kt, nt, block[0], wg is not None, res32=copy is not None))
+    if tiles * MG.tile_bytes(ttnn.bfloat16) > _cb_room(TT):
         T2_STATS[1] += 1
         k = ("t2:l1", "x".join(str(int(d)) for d in x.padded_shape))
         REJECTS[k] = REJECTS.get(k, 0) + 1
