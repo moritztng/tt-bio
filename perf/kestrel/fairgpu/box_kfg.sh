@@ -4,13 +4,15 @@
 # a rerun skips an arm whose rc is 0, so a relaunch after a dropped ssh resumes.
 # PHASES=ref (env) runs setup + reference outputs only, on any NVIDIA card: no burn gate, no timed arm, since a
 # reference structure does not depend on clocks. PHASES=quality: setup + quality tier B only. Default PHASES=all.
+# PHASES=timing: burn gate, import gate and the arms only (no climb, no references), for a short credit-bound session;
+# ARMS=a,b and SIZES=k256_5sak,k512_9fm7 (input stems) narrow it, in that order. MARGIN_S: deadline slack (1200 s).
 # Needs /root/kc/qinputs (pushed by qb2): inputs/ (frozen, INDEX.json), drop.zip, ckpt/opendde_v2_rc_bf16.pt, MANIFEST.sha256
 set -u
-CAP_H=${1:-9}; T0=$(date +%s); DEADLINE=$(python3 -c "print(int($T0 + $CAP_H*3600 - 1200))")
+CAP_H=${1:-9}; T0=$(date +%s); DEADLINE=$(python3 -c "print(int($T0 + $CAP_H*3600 - ${MARGIN_S:-1200}))")
 B=/root/kc/kfg; Q=/root/kc/qinputs; I=$Q/inputs; SRC=/root/kestrel/src; CK=/root/kestrel/ckpt/opendde_v2_rc_bf16.pt
 VENV=/opt/kfg-venv; PY="$VENV/bin/python -I"; mkdir -p $B; cd /root/kc
 export OPENDDE_ROOT_DIR=/root/kestrel/data PATH=$PATH:/root/.local/bin KFG_SESSION=${KFG_SESSION:-kfg-b200}
-PHASES=${PHASES:-all}
+PHASES=${PHASES:-all}; TIMED=0; case $PHASES in all|timing) TIMED=1;; esac
 export KFG_GPU="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1) vast:$(cut -d' ' -f1 /root/kc/instance 2>/dev/null)"
 say(){ echo "$(date -u +%FT%TZ) box_kfg: $*"; }
 fail(){ say "FAILED: $1"; echo "$1" > $B/KFG-FAILED; exit 3; }
@@ -36,13 +38,13 @@ if [ ! -f $B/SETUP-DONE ]; then
     # The drop pins torch==2.15.0 (CUDA 13.2 in its Dockerfile; pytorch ships 2.15.0 only as cu132/cu134) and cuEquivariance 0.13 cu13 in [gpu].
     VIRTUAL_ENV=$VENV uv pip install -q --torch-backend cu132 -e "$SRC[gpu]" ninja
   } > $B/setup.log 2>&1 || fail "setup (tail $B/setup.log)"
-  if [ $PHASES = all ] && [ ! -f $B/BURN ]; then $VENV/bin/python /root/kc/burn_gate.py > $B/burn.log 2>&1; rc=$?
+  if [ $TIMED = 1 ] && [ ! -f $B/BURN ]; then $VENV/bin/python /root/kc/burn_gate.py > $B/burn.log 2>&1; rc=$?
     echo $rc > $B/BURN; [ $rc -eq 0 ] || fail "burn gate ($(tail -1 $B/burn.log))"; fi
   # --skip-model: the drop's checkpoint URL is not public (404); the frozen checkpoint is passed by path instead.
   (cd $SRC && bash scripts/download_opendde_data.sh --skip-search-database --skip-model) >> $B/setup.log 2>&1 || fail "data (tail $B/setup.log)"
   echo ok > $B/SETUP-DONE
 fi
-[ $PHASES != all ] || grep -q '^0$' $B/BURN || fail "burn gate ($(tail -1 $B/burn.log))"
+[ $TIMED = 0 ] || grep -q '^0$' $B/BURN || fail "burn gate ($(tail -1 $B/burn.log))"
 say "setup done after $(( $(date +%s) - T0 ))s"
 $VENV/bin/python -m pip freeze > $B/pip-freeze.txt 2>&1; nvidia-smi -q > $B/nvidia-smi-q.txt 2>&1
 { uname -a; nproc; lscpu | grep 'Model name'; free -g; df -h /; nvidia-smi --query-gpu=name,driver_version,power.limit,memory.total --format=csv; } > $B/census.txt 2>&1
@@ -58,16 +60,21 @@ run(){ # run <arm> <k> <warm> <inputs...> -- <kfg_fold flags>; env LN=fast_layer
     --warm $w --out $B/$tag --inputs "${ins[@]}" "$@" > $B/$tag.log 2>&1; local rc=$?; echo $rc > $B/rc-$tag
   cat $B/$tag/runs.jsonl >> $B/runs.jsonl 2>/dev/null; say "$tag rc=$rc"; return $rc; }
 
-if [ $PHASES = all ]; then
+if [ $TIMED = 1 ]; then
 # Import gate: the default arm folds the 256 input once and writes 5 samples, or nothing is timed.
 [ -f $B/GATE-DONE ] || { SUFFIX=-gate run gate 1 0 $I/k256_5sak.json -- || fail "import gate (tail $B/gate-k1-gate.log)"; echo ok > $B/GATE-DONE; }
 
 declare -A ARGS=( [fp32-tf32-cueq]="" [fp32-tf32-torch]="--trimul torch --triatt torch" [bf16-cueq]="--dtype bf16"
   [bf16-cueq-fastln]="--dtype bf16" [fp32-tf32-cueq-fastln]="" [bf16-cueq-nofusion]="--dtype bf16 --no-fusion" )
 ORDER="fp32-tf32-cueq bf16-cueq fp32-tf32-cueq-fastln bf16-cueq-fastln fp32-tf32-torch bf16-cueq-nofusion"
+[ -n "${ARMS:-}" ] && ORDER=${ARMS//,/ }
+[ -n "${SIZES:-}" ] && ALL=$(for n in ${SIZES//,/ }; do echo -n "$I/$n.json "; done)
 for arm in $ORDER; do LN=torch; case $arm in *fastln) LN=fast_layernorm;; esac
   LN=$LN run $arm 1 5 $ALL -- ${ARGS[$arm]}; done
 echo ok > $B/ARMS-DONE
+fi
+
+if [ $PHASES = all ]; then
 
 # Batch climb: per gated size, the two fastest K=1 arms double K until a rung fails or two rungs each buy < 2 %.
 for inp in $GATED; do n=$(basename $inp .json)
@@ -139,8 +146,8 @@ fi
 
 # Reference outputs: the drop's default arm through its own CLI, seeds 101-106 (30 structures per job), on the gated
 # inputs and every drop example that ships its MSAs. Seed floor = seeds 101 vs 102 of these, graded off the box.
-mkdir -p $B/ref
-for spec in "$I/k256_5sak.json:$I" "$I/k512_9fm7.json:$I" "$I/k1024_7wux.json:$I" "$I/show_5sak.json:$I" \
+[ $PHASES = timing ] || mkdir -p $B/ref
+[ $PHASES = timing ] || for spec in "$I/k256_5sak.json:$I" "$I/k512_9fm7.json:$I" "$I/k1024_7wux.json:$I" "$I/show_5sak.json:$I" \
   "$SRC/examples/example.json:$SRC" "$SRC/examples/example_constraint_msa.json:$SRC" \
   "$SRC/examples/examples_with_template/example_9fm7.json:$SRC" "$SRC/examples/examples_with_rna_msa:$SRC"; do
   f=${spec%%:*} cwd=${spec#*:} n=$(basename $f .json); [ "$(cat $B/ref/rc-$n 2>/dev/null)" = 0 ] && continue; left || break
@@ -149,7 +156,7 @@ for spec in "$I/k256_5sak.json:$I" "$I/k512_9fm7.json:$I" "$I/k1024_7wux.json:$I
   (cd $cwd && timeout 10800 $VENV/bin/opendde pred -i $f -o $B/ref/$n --seeds 101,102,103,104,105,106 \
      --load_checkpoint_path $CK $extra) > $B/ref/$n.log 2>&1; echo $? > $B/ref/rc-$n
 done
-echo ok > $B/REF-DONE
+[ $PHASES = timing ] || echo ok > $B/REF-DONE
 [ $PHASES = ref ] && ! ls $B/ref/rc-* >/dev/null 2>&1 && fail "no reference job ran"
 [ $PHASES = ref ] || grep -q '"kind": "warm"' $B/runs.jsonl || fail "no arm produced a warm batch"
 echo ok > $B/KFG-DONE; say "done after $(( $(date +%s) - T0 ))s"
