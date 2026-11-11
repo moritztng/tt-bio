@@ -108,9 +108,9 @@ log "credit \$$C at start, cap $CAP_H h"
 
 # Host 447869 (the one secure B200 host) hands out /root/.ssh with ownership or modes sshd StrictModes refuses
 # ("bad ownership or modes for file /root/.ssh/authorized_keys", results/kfg-b200-r1-2x-sshfail/nossh-60257412.log), so
-# every B200 session there died "no ssh". Repair it from inside the box for the first 10 min, and relax
-# StrictModes if the chown cannot take (user-namespace remap).
-SSHFIX='(for i in $(seq 120); do chown root:root /root /root/.ssh /root/.ssh/authorized_keys; chmod go-w /root; chmod 700 /root/.ssh; chmod 600 /root/.ssh/authorized_keys; sleep 5; done) >/dev/null 2>&1 & grep -q "^StrictModes no" /etc/ssh/sshd_config || { echo "StrictModes no" >> /etc/ssh/sshd_config; pkill -HUP -x sshd; } 2>/dev/null; true'
+# every B200 session there died "no ssh". Repair it from inside the box for the first 10 min; sshd checks the modes
+# at each login, so no reload is needed (a HUP kills the image's foreground sshd: nossh-60258890.log).
+SSHFIX='(for i in $(seq 120); do chown root:root /root /root/.ssh /root/.ssh/authorized_keys; chmod go-w /root; chmod 700 /root/.ssh; chmod 600 /root/.ssh/authorized_keys; sleep 5; done) >/dev/null 2>&1 & true'
 for _ in $(seq $NMAX); do
   O=$(next_offer); [ -z "$O" ] && { log "no untried offer matches: $Q"; break; }
   TRIED="$TRIED$O "; echo "$O" >> "$TRIEDF"
