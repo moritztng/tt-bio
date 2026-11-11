@@ -43,15 +43,22 @@ def _atom_names(feats):
     return ["".join(map(chr, row)).rstrip() for row in codes.tolist()]
 
 
-def _residue_adjacency(asym_id, res_id):
-    """Strict same-chain, adjacent-res_id fallback (opendde/data/core/featurizer.py
-    get_polymer_residue_graph's fallback path -- the only path that applies here, since
-    tt-bio's residue-token features carry no explicit inter-residue bond graph)."""
+def _residue_adjacency(asym_id, res_id, mol_type):
+    """Same-chain, adjacent-res_id links between standard polymer residues (opendde/data/core/featurizer.py
+    get_polymer_residue_graph: its bond-graph path and its fallback agree for a sequence input). A token is a
+    standard polymer residue when it is a protein/DNA/RNA token that owns its whole residue; a ligand component
+    or a modified residue (one token per atom, sharing a res_id) is not, so a glycan's NAG-NAG link or the
+    residues either side of a phosphoserine are not chain neighbours, as upstream."""
     n = asym_id.shape[0]
+    key = list(zip(asym_id.tolist(), res_id.tolist()))
+    count = {}
+    for k in key:
+        count[k] = count.get(k, 0) + 1
+    std = [mt != MOL_TYPE_IDS["ligand"] and count[k] == 1 for mt, k in zip(mol_type.tolist(), key)]
     prev = torch.full((n,), -1, dtype=torch.long)
     nxt = torch.full((n,), -1, dtype=torch.long)
     for i in range(n - 1):
-        if int(asym_id[i]) == int(asym_id[i + 1]) and int(res_id[i + 1]) - int(res_id[i]) == 1:
+        if std[i] and std[i + 1] and key[i][0] == key[i + 1][0] and key[i + 1][1] - key[i][1] == 1:
             nxt[i] = i + 1
             prev[i + 1] = i
     return prev, nxt
@@ -100,7 +107,7 @@ def build_structural_token_features(feats):
             atom_tokatom[members] = torch.arange(len(members))
 
     parent_t = torch.tensor(parent, dtype=torch.long)
-    prev_res, next_res = _residue_adjacency(asym_id, feats["residue_index"])
+    prev_res, next_res = _residue_adjacency(asym_id, feats["residue_index"], feats["mol_type"])
     return {
         "structural_token_index": torch.arange(len(parent), dtype=torch.long),
         "parent_residue_idx": parent_t,

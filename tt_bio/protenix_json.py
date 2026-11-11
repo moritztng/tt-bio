@@ -170,6 +170,11 @@ def job_to_doc(job: dict) -> Job:
     cons = [{"bond": {"atom1": a1, "atom2": a2}} for pair in bonds for a1, a2 in pair]
     if cons:
         out.doc["constraints"] = cons
+    # job-level blocks addressed by upstream's own entity/copy/position, which the staged YAML keeps one-to-one
+    # (one `sequences` entry per upstream entity, its copies as the `id` list)
+    for key in ("constraint", "distance_constraint"):
+        if key in job:
+            out.doc[key] = job[key]
     return out
 
 

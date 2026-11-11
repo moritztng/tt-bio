@@ -1,13 +1,22 @@
 """Kestrel on Tenstorrent: the OpenDDE engine (`tt_bio.opendde`) at the checkpoint's own widths,
-plus the one module the wider graph adds, a distance-constraint pair embedder.
+plus the one module the wider graph adds, a distance-constraint pair embedder. The matching
+input featurizer is `tt_bio.kestrel.constraint`; YAML/JSON I/O is `tt_bio.kestrel.io`.
 
 Everything shared with OpenDDE runs through `tt_bio.opendde.OpenDDE` unchanged: widths and head
 counts come off the weights (`opendde_config`). Only what is new lives here.
 """
-from ..opendde import OpenDDE, load_opendde_checkpoint, opendde_config, route_opendde_weights
+from .constraint import N_DISTANCE_CONSTRAINT_CHANNELS
 
-# Channels of the canonical distance-constraint feature (upstream N_DISTANCE_CONSTRAINT_CHANNELS).
-N_DISTANCE_CHANNELS = 5
+_ENGINE = ("OpenDDE", "load_opendde_checkpoint", "opendde_config", "route_opendde_weights")
+
+
+def __getattr__(name):
+    """The engine names, imported on first use: the featurizer (`.constraint`, `.io`) stays importable
+    without ttnn, so its tests run card-free."""
+    if name in _ENGINE:
+        from .. import opendde
+        return getattr(opendde, name)
+    raise AttributeError(name)
 
 
 class ConstraintEmbedder:
@@ -19,7 +28,7 @@ class ConstraintEmbedder:
 
     def __init__(self, constraint_state_dict):
         w = constraint_state_dict["distance_z_embedder.weight"]
-        assert w.shape[1] == N_DISTANCE_CHANNELS, f"distance_z_embedder takes 5 channels, got {tuple(w.shape)}"
+        assert w.shape[1] == N_DISTANCE_CONSTRAINT_CHANNELS, f"distance_z_embedder takes 5 channels, got {tuple(w.shape)}"
         self.weight = w.float()
         self.c_z = int(w.shape[0])
 
@@ -27,7 +36,7 @@ class ConstraintEmbedder:
         """distance: (..., N, N, 5) canonical constraint feature, or None. Returns (..., N, N, c_z) fp32 or None."""
         if distance is None:
             return None
-        assert distance.shape[-1] == N_DISTANCE_CHANNELS, f"distance feature must end in 5 channels, got {tuple(distance.shape)}"
+        assert distance.shape[-1] == N_DISTANCE_CONSTRAINT_CHANNELS, f"distance feature must end in 5 channels, got {tuple(distance.shape)}"
         return distance.float() @ self.weight.T
 
 
@@ -35,8 +44,9 @@ def load_kestrel_checkpoint(path):
     """A Kestrel checkpoint as a flat state_dict. There is no public download: `path` is required."""
     if path is None:
         raise ValueError("Kestrel has no public checkpoint; pass the path to a local copy")
+    from ..opendde import load_opendde_checkpoint
     return load_opendde_checkpoint(path)
 
 
-__all__ = ["ConstraintEmbedder", "N_DISTANCE_CHANNELS", "OpenDDE", "load_kestrel_checkpoint",
+__all__ = ["ConstraintEmbedder", "N_DISTANCE_CONSTRAINT_CHANNELS", "OpenDDE", "load_kestrel_checkpoint",
            "opendde_config", "route_opendde_weights"]
