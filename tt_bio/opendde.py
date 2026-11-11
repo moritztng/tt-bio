@@ -674,6 +674,11 @@ class OpenDDE:
             diffusion_fp32=(env_flag("OPENDDE_DIFFUSION_FP32", False) if diffusion_fp32 is None
                             else diffusion_fp32), gated_move=True,
             softmax_scope="opendde", levers=self._levers)
+        # Kestrel's constraint embedder (none on the public checkpoints): the trunk reads
+        # feats["constraint_feature.distance"] through it, and refuses that feature without it.
+        from .kestrel import ConstraintEmbedder
+        self._protenix.trunk.constraint = (ConstraintEmbedder(routed["constraint"])
+                                           if routed["constraint"] else None)
         self.expander = StructuralTokenExpander(
             routed["expander"], compute_kernel_config, c_s=C["c_s"], c_z=C["c_z"],
             c_s_inputs=C["c_s_inputs"], n_roles=C["n_roles"], pair_chunk_size=C["pair_chunk_size"])
