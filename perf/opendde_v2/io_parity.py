@@ -60,7 +60,10 @@ def main(cases, gold_dir, *rest):
             src.write_text(json.dumps([g["job"]]))
             staged = protenix_json.stage(src, Path(tmp) / job["name"])
             yaml_path = next(staged.glob("*.yaml"))
-            ours = features_from_yaml(yaml_path, conformer_table=table)
+            ours = features_from_yaml(yaml_path, conformer_table=table,
+                                      msa_dir=(Path(tmp) / "msa") if "--msa" in rest else None,
+                                      use_rna_msa="--rna_msa" in rest,
+                                      template_root=rest[rest.index("--templates") + 1] if "--templates" in rest else None)
             out[job["name"]] = compare(ours, g["feats"])
     bad = {j: {k: v for k, v in r.items() if v != "exact"} for j, r in out.items()}
     for j, r in bad.items():

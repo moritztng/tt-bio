@@ -113,6 +113,16 @@ def test_c384_declines_on_its_part_count(monkeypatch, arch, bank):
     assert TTL.t2cm_fit(torch.zeros(128, 128)) is None
 
 
+def test_c512_without_a_t2_block_declines_on_l1(monkeypatch):
+    """At c_z 512 no T2 block fits L1 (t2_fit_block is None), so T2CM declines instead of indexing a missing block."""
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: L1_BH_BANK)
+    monkeypatch.setattr(T, "arch_name", lambda: "blackhole")
+    TTL._t2_fit_here.cache_clear()
+    assert TTL._t2_block(16, 16) is None
+    assert TTL._t2cm_parts(torch.zeros(512, 512)) is None
+    assert TTL.t2cm_fit(torch.zeros(512, 512)) == "l1"
+
+
 @pytest.mark.parametrize("arch,bank,fit", [("blackhole", L1_BH_BANK, None), ("wormhole_b0", L1_WH_BANK, "parts")])
 def test_c256_two_parts_only_on_blackhole(monkeypatch, arch, bank, fit):
     """Protenix-v2's c_z 256 stage needs 2 parts: Blackhole takes T2CM, Wormhole keeps the move + T2."""
