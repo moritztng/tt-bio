@@ -177,6 +177,7 @@ def main():
     ap.add_argument("--work", type=lambda v: {k: int(x) for k, x in (kv.split("=") for kv in v.split(","))},
                     help="the protocol's work, checked against the run config: recycling_steps=..,sampling_steps=..,"
                          "diffusion_samples=..; default Mol-1's for --model mol1, unchecked otherwise")
+    ap.add_argument("--size", type=int, help="the protocol's size label; default the number ending --input's name")
     a = ap.parse_args()
     a.work = a.work or (WORK if a.model == "mol1" else None)
     a.chips = [int(c) for c in a.chips.split(",")]
@@ -184,7 +185,7 @@ def main():
     if grant and not set(a.chips) <= {int(c) for c in grant.split(",")}:
         ap.error(f"--chips {a.chips} outside this process's card grant TT_BIO_LEASE_CARDS={grant}")
     m = re.search(r"(\d+)\.json$", a.input)
-    size = int(m.group(1)) if m else None  # the protocol's size label (256 / 512 / 1024), not the token count
+    size = a.size or (int(m.group(1)) if m else None)  # the protocol's size label (256 / 512 / 1024), not the token count
     a.max_attempts = a.max_attempts or 3 * a.rounds
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
