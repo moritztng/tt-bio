@@ -17,6 +17,8 @@ MINW=${MINW:-900} MAXW=${MAXW:-1300} SLUG=${SLUG:-kestrel-fair-gpu}
 # cannot carry it): qb2's key is authorized on the box, qb2 pushes dir/inputs to /root/kc/qinputs, and every pull
 # also copies the box's /root/kc/kfg (with CIFs) to qb2 dir/<label>/ref.
 BOX=${BOX:-box_kfg.sh}
+# the GPU the box times (BOXENV CUDA_VISIBLE_DEVICES, else 0); per-GPU nvidia-smi reads use it, not the last GPU
+SMI_GPU=$(sed -n 's/.*CUDA_VISIBLE_DEVICES=\([0-9]*\).*/\1/p' <<< "${BOXENV:-}")
 P=$(cd "$(dirname "$0")" && pwd); V=~/.vast-venv/bin/vastai; B=/home/moritz/.coworker/state/vast-budget
 HOLD=/home/moritz/.coworker/state/vast-holder; S4=/home/moritz/.coworker/state/kestrel
 K=$(cat ~/.config/vastai/vast_api_key); API=https://console.vast.ai/api/v0; FLOOR=${VAST_FLOOR_USD:-1}
@@ -121,8 +123,11 @@ for _ in $(seq $NMAX); do
   echo "# ^ $SLUG $L offer $O created $(date -u +%FT%TZ) by ~/conf/kestrel/tools/fairgpu/kfg_session.sh" >> $B
   T0=$(date +%s); log "created $I on offer $O"; S=""
   echo "| $I | $O | $(date -u +%FT%TZ) created, $($V show instance $I --raw 2>/dev/null | python3 -c 'import json,sys;x=json.load(sys.stdin);print(x.get("host_id"),x.get("geolocation"),"hosting_type",x.get("hosting_type"))' 2>/dev/null) |" >> $S4/GPU-CUSTODY.md
-  # 60148997 sat 12 min "running" without ever answering ssh (11-11); a box that is up answers within ~3 min.
-  while [ $(( $(date +%s) - T0 )) -lt ${SSH_WAIT:-300} ]; do
+  # 60148997 sat 12 min "running" without ever answering ssh (11-11). But on host 447869 a sound box spends ~4 min
+  # building the image and accepts the key ~2 min after reaching running (60250862, 11-11), so a clock started at
+  # creation killed good boxes. SSH_WAIT counts from the first poll that sees running; BOOT_WAIT caps the build.
+  TR=""
+  while [ $(( $(date +%s) - T0 )) -lt ${BOOT_WAIT:-900} ] && { [ -z "$TR" ] || [ $(( $(date +%s) - TR )) -lt ${SSH_WAIT:-300} ]; }; do
     [ $(( $(date +%s) - T0 )) -ge 120 ] && [ "$(state $I)" != running ] && break
     # Two routes to the same box: the host's own open port, and vast's proxy. On 2026-10-19 a box that never
     # answered on the direct port cost two rentals, so try both every poll and take whichever answers.
@@ -133,6 +138,7 @@ if x.get("actual_status")=="running":
     ip=(x.get("public_ipaddr") or "").strip()
     if p and ip: print(p[0]["HostPort"], ip)
     if x.get("ssh_host") and x.get("ssh_port"): print(x["ssh_port"], x["ssh_host"])' 2>/dev/null)
+    [ -n "$ROUTES" ] && [ -z "$TR" ] && TR=$(date +%s)
     while read -r PORT HOST; do
       [ -z "${PORT:-}" ] && continue
       S="ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -p $PORT root@$HOST"
@@ -142,13 +148,13 @@ if x.get("actual_status")=="running":
     sleep 30
   done
   [ -z "$S" ] && { destroy $I "no ssh: intended_status=$(state $I)"; continue; }
-  W=$(timeout 30 $S 'nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits' 2>/dev/null | tail -1 | cut -d. -f1)
+  W=$(timeout 30 $S "nvidia-smi -i ${SMI_GPU:-0} --query-gpu=power.limit --format=csv,noheader,nounits" 2>/dev/null | head -1 | cut -d. -f1)
   log "$I up at $HOST:$PORT, power limit ${W:-?} W"
   # Some hosts set a lower limit than the board allows. Raising it is free if the container may (session 2 lost six
   # boxes at 133-370 W without asking); a host that refuses stays out.
   if [ "${W:-0}" -lt "$MINW" ]; then
     timeout 30 $S "nvidia-smi -pl $MINW" >/dev/null 2>&1
-    W2=$(timeout 30 $S 'nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits' 2>/dev/null | tail -1 | cut -d. -f1)
+    W2=$(timeout 30 $S "nvidia-smi -i ${SMI_GPU:-0} --query-gpu=power.limit --format=csv,noheader,nounits" 2>/dev/null | head -1 | cut -d. -f1)
     [ "${W2:-0}" != "${W:-0}" ] && { log "$I power limit raised ${W:-?} -> ${W2:-?} W"; W=$W2; }
   fi
   [ "${W:-0}" -ge "$MINW" ] && [ "${W:-0}" -le "$MAXW" ] || { destroy $I "power limit ${W:-?} W outside $MINW-$MAXW"; continue; }
