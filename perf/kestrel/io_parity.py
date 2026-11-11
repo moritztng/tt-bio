@@ -3,7 +3,7 @@
 Every upstream feature key is compared by shape, dtype and value; a key tt-bio does not build is reported as such.
 ref_pos is a random-rotated conformer upstream, so it is compared through intra-residue distances only.
 
-  python -I perf/kestrel/io_parity.py CASES.json GOLD_DIR [--json OUT]
+  python -I perf/kestrel/io_parity.py CASES.json GOLD_DIR [--table ccd_table.npz] [--json OUT]
 """
 import json
 import sys
@@ -16,6 +16,7 @@ import torch  # noqa: E402
 
 from tt_bio.kestrel.io import features_from_yaml  # noqa: E402
 from tt_bio import protenix_json  # noqa: E402
+from tt_bio.protenix_data import load_conformer_table  # noqa: E402
 
 
 def _geometry(o, g, uid):
@@ -49,7 +50,7 @@ def compare(ours: dict, gold: dict) -> dict:
 
 
 def main(cases, gold_dir, *rest):
-    drop = str(Path(gold_dir).resolve())
+    table = load_conformer_table(rest[rest.index("--table") + 1]) if "--table" in rest else None
     out = {}
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "cases.json"
@@ -59,14 +60,13 @@ def main(cases, gold_dir, *rest):
             src.write_text(json.dumps([g["job"]]))
             staged = protenix_json.stage(src, Path(tmp) / job["name"])
             yaml_path = next(staged.glob("*.yaml"))
-            ours = features_from_yaml(yaml_path)
+            ours = features_from_yaml(yaml_path, conformer_table=table)
             out[job["name"]] = compare(ours, g["feats"])
     bad = {j: {k: v for k, v in r.items() if v != "exact"} for j, r in out.items()}
     for j, r in bad.items():
         print(j, json.dumps(r, indent=1))
     if "--json" in rest:
         Path(rest[rest.index("--json") + 1]).write_text(json.dumps(out, indent=1))
-    del drop
 
 
 if __name__ == "__main__":
