@@ -1731,7 +1731,11 @@ class _WorkerState:
         bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
         msa_dir = Path(cfg["msa_dir"])
 
-        search_msas(path, chains, cfg, report_progress)
+        # A staged upstream JSON carries its alignments in a sidecar: those chains are not searched, and their MSA
+        # features are built from it below, as the Protenix path does (upstream OpenDDE reads the same fields).
+        from tt_bio.protenix_json import sidecar
+        side = sidecar(path)
+        search_msas(path, _left_to_search(path, chains), cfg, report_progress)
         chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=False)
 
         # --msa_cache_only: the cache is the only source, so a miss is an error. Without this
@@ -1763,6 +1767,10 @@ class _WorkerState:
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],
                                        template_dir=tmpl_dir, template_all_gap=True,
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
+        if side and not cfg.get("single_sequence"):
+            from tt_bio.protenix_msa import features_from_sidecar
+            feats.update(features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
+                                               use_rna_msa=bool(cfg.get("use_rna_msa"))))
         if model == "kestrel":                         # X / N / DN reduced to backbone, identity hidden
             from tt_bio.kestrel.io import kestrel_features
             kestrel_features(feats)
