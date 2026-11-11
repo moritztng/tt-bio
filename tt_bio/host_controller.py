@@ -54,7 +54,7 @@ def diffusion_precision(cfg: dict[str, Any]) -> str | None:
     (docs/constraint-guidance.md), so guided runs stay fp32 in every mode."""
     if cfg.get("diffusion_precision"):
         return cfg["diffusion_precision"]
-    if cfg.get("use_tfg_guidance") and cfg.get("model") in ("opendde", "opendde-abag", "kestrel"):
+    if cfg.get("use_tfg_guidance") and cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2"):
         return "fp32"
     return None
 

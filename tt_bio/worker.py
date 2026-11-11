@@ -146,6 +146,9 @@ def _bind_host_threads() -> None:
 
 
 def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
+    from tt_bio.main import canonical_model
+    if "model" in cfg:
+        cfg["model"] = canonical_model(cfg["model"])
     """Make sure model files and caches exist locally for this worker.
 
     Model checkpoints and the molecule library are always resolved to the
@@ -201,13 +204,13 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # Kestrel has no public download: --checkpoint or $TT_BIO_KESTREL names a local copy. Its reference
     # conformers are upstream's own, as Mol-1 reads its own: `ccd_table.npz` beside the checkpoint (written
     # from upstream's CCD pickle by protenix_data.write_conformer_table), or $TT_BIO_KESTREL_CONFORMERS.
-    if cfg.get("model") == "kestrel":
+    if cfg.get("model") == "opendde-v2":
         cfg["opendde_ckpt"] = cfg.get("checkpoint") or os.environ.get("TT_BIO_KESTREL")
         if not cfg["opendde_ckpt"]:
-            raise RuntimeError("--model kestrel needs its checkpoint: pass --checkpoint or set TT_BIO_KESTREL")
+            raise RuntimeError("--model opendde-v2 needs its checkpoint: pass --checkpoint or set TT_BIO_KESTREL")
         table = os.environ.get("TT_BIO_KESTREL_CONFORMERS") or Path(cfg["opendde_ckpt"]).with_name("ccd_table.npz")
         if not Path(table).is_file():
-            raise RuntimeError(f"--model kestrel reads upstream's reference conformers from {table}, which is missing; "
+            raise RuntimeError(f"--model opendde-v2 reads upstream's reference conformers from {table}, which is missing; "
                                "write it with tt_bio.protenix_data.write_conformer_table from upstream's "
                                "components.cif.rdkit_mol.pkl")
         cfg["conformer_table"] = str(table)
@@ -695,7 +698,7 @@ def _msa_source(cfg) -> bool:
 #: Models that read no alignment at all, so there is nothing to search ahead of the lease.
 _NO_MSA = ("esmfold2-fast", "af2ig")
 #: Models whose upstream pairs a heteromer's MSA (see _paired_msa).
-_PAIRS = ("esmfold2", "opendde", "opendde-abag", "kestrel", "openbind")
+_PAIRS = ("esmfold2", "opendde", "opendde-abag", "opendde-v2", "openbind")
 
 
 def prefetch_msas(model: str, paths, cfg) -> None:
@@ -1353,7 +1356,7 @@ class _WorkerState:
             self.model = rf3_model.load(
                 cfg["rf3_ckpt"], ckc,
                 num_timesteps=int(cfg.get("sampling_steps") or 200))
-        elif model_id in ("opendde", "opendde-abag", "kestrel"):
+        elif model_id in ("opendde", "opendde-abag", "opendde-v2"):
             from tt_bio.opendde import OpenDDE
             from tt_bio.tenstorrent import cleanup, get_device
 
@@ -1486,7 +1489,7 @@ class _WorkerState:
         return contextlib.nullcontext()
 
     def predict_one(self, path: Path, cfg: dict[str, Any]):
-        if cfg.get("model") in ("opendde", "opendde-abag", "kestrel"):
+        if cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2"):
             return self._predict_opendde_one(path, cfg)
         if cfg.get("model") in _protenix_family():
             return self._predict_protenix_one(path, cfg)
@@ -1763,15 +1766,15 @@ class _WorkerState:
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],
                                        template_dir=tmpl_dir, template_all_gap=True,
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
-        if model == "kestrel":                         # X / N / DN reduced to backbone, identity hidden
+        if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
             from tt_bio.kestrel.io import kestrel_features
             kestrel_features(feats)
         # Kestrel's trunk input (tt_bio.kestrel.constraint); the public checkpoints have no embedder for it.
         from tt_bio.kestrel.io import read_distance_constraint
         spec = read_distance_constraint(path)
         if spec is not None:
-            if model != "kestrel":
-                raise RuntimeError(f"distance_constraint needs a checkpoint with a constraint embedder (--model kestrel); "
+            if model != "opendde-v2":
+                raise RuntimeError(f"distance_constraint needs a checkpoint with a constraint embedder (--model opendde-v2); "
                                    f"{model} has none")
             from tt_bio.kestrel.constraint import distance_constraint_feature
             from tt_bio.tfg.features import entity_groups
