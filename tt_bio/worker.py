@@ -1733,8 +1733,14 @@ class _WorkerState:
                            output_format=cfg.get("output_format"))
         bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
         msa_dir = Path(cfg["msa_dir"])
+        # An upstream JSON input carries its alignments in a sidecar, as for Protenix (_predict_protenix_one):
+        # a chain that has them is not searched and its MSA features are built from them; the rest are searched.
+        from tt_bio.protenix_json import sidecar
+        side = sidecar(path)
+        left = _left_to_search(path, chains)
+        to_search = {c[0] for c in left}
 
-        search_msas(path, chains, cfg, report_progress)
+        search_msas(path, left, cfg, report_progress)
         chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=False)
 
         # --msa_cache_only: the cache is the only source, so a miss is an error. Without this
@@ -1742,14 +1748,14 @@ class _WorkerState:
         # single-sequence for it -- a large, invisible accuracy loss in a benchmark run.
         if cfg.get("msa_cache_only"):
             uncached = [cid for (cid, _s, _sp, mt, _mo), (_q, a3m, _m)
-                        in zip(chains, chain_specs) if mt == "protein" and not a3m]
+                        in zip(chains, chain_specs) if mt == "protein" and not a3m and cid in to_search]
             if uncached:
                 raise RuntimeError(
                     f"--msa_cache_only: no cached a3m in {msa_dir} for protein chain(s) "
                     f"{uncached}. Folding them single-sequence would silently change MSA "
                     "depth; search them first, or drop --msa_cache_only.")
 
-        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg)
+        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg) if _protein(left) else None
 
         report_progress("prep")
         # `templates:` -> real template features. The template embedder is always on for
@@ -1766,6 +1772,10 @@ class _WorkerState:
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],
                                        template_dir=tmpl_dir, template_all_gap=True,
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
+        if side and not cfg.get("single_sequence"):
+            from tt_bio.protenix_msa import features_from_sidecar
+            feats.update(features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
+                                               use_rna_msa=bool(cfg.get("use_rna_msa"))))
         if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
             from tt_bio.kestrel.io import kestrel_features
             kestrel_features(feats)
