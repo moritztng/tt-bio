@@ -113,7 +113,7 @@ MSA_GAP_IDX = RESTYPE_DIM - 1  # protenix MSA vocab: gap '-' is the last class (
 MSA_POOL_ROWS = 16384
 
 
-def dummy_template_features(n_token: int, max_templates: int = 4) -> dict:
+def dummy_template_features(n_token: int, max_templates: int = 4, all_gap: bool = False) -> dict:
     """Reproduce upstream's TemplateFeatureAssemblyLine(max_templates=4) output for the
     use_template=False path (zero real templates found for every chain).
 
@@ -130,9 +130,12 @@ def dummy_template_features(n_token: int, max_templates: int = 4) -> dict:
     So template_aatype's one-hot (gap vs ALA) is the entire template-embedder signal under
     use_template=False, and is independent of chain boundaries (concatenating per-chain
     empty/padded features is elementwise identical to filling directly over n_token).
+    OpenDDE (``all_gap``) builds its empty slots differently: make_dummy_feature fills every slot's aatype with
+    the gap token, so its template embedder averages four all-gap slots where Protenix's averages one gap slot
+    and three ALA ones.
     """
     aatype = torch.zeros(max_templates, n_token, dtype=torch.long)
-    aatype[0] = MSA_GAP_IDX
+    aatype[: max_templates if all_gap else 1] = MSA_GAP_IDX
     return {
         "template_aatype": aatype,
         "template_distogram": torch.zeros(max_templates, n_token, n_token, 39),
@@ -326,7 +329,8 @@ def build_complex_features(chains: list, mol_dir: str | None = None,
                            chain_ids: list | None = None, bonds: list | None = None,
                            paired_a3ms: list | None = None, oxt: list | None = None,
                            modifications: list | None = None, templates: list | None = None,
-                           template_dir: str | None = None, conformer_table: dict | None = None) -> dict:
+                           template_dir: str | None = None, conformer_table: dict | None = None,
+                           template_all_gap: bool = False) -> dict:
     """Multi-chain biomolecular complex -> model-ready input_feature_dict.
 
     chains: list of (sequence, a3m_or_None[, mol_type]); mol_type is "protein" (default),
@@ -586,7 +590,7 @@ def build_complex_features(chains: list, mol_dir: str | None = None,
         from .protenix_template import complex_template_features
         feats.update(complex_template_features(tpl_blocks, N_tot))
     else:
-        feats.update(dummy_template_features(N_tot))
+        feats.update(dummy_template_features(N_tot, all_gap=template_all_gap))
     return feats
 
 
