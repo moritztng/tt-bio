@@ -5,7 +5,8 @@
 
 The TT runs come from `perf/mol1/fair/run.py --model kestrel --work recycling_steps=10,sampling_steps=200,
 diffusion_samples=5 --frozen-msa` (the serving path, one process per chip, AICLK sampled during every round). Admission is
-Mol-1's (`perf/mol1/fair/verdict.py`): warm measure rounds, no dev flags, clean tree, BH on a p150a, WH on >= 8
+Mol-1's (`perf/mol1/fair/verdict.py`): warm measure rounds, no dev flags, clean tree, BH on a p150a or, while qb1
+is out, one chip of qb2's loaded p300c box (D-ko-19; the board is on every line and in FAIR.md), WH on >= 8
 chips of one Galaxy, plus this campaign's rules from state/kestrel/PROTOCOL.md: the sha is on conf/kestrel (the
 embargoed integration branch stands in for main until release), the run config did the protocol's work, and the
 round's AICLK clears its arch (BH >= 1200 MHz, WH within 5 % of its 1000 MHz nominal, D-kfg-02).
@@ -34,6 +35,7 @@ MODEL, REF = "kestrel", "conf/kestrel"
 WORK = {"recycling_steps": 10, "sampling_steps": 200, "diffusion_samples": 5}  # PROTOCOL section 1
 SIZES, BAR = M.SIZES, M.BAR
 PLATFORM = {"bh": "galaxy_bh", "wh": "galaxy_wh"}
+BH_BOARDS = ("p150a", "p300c")  # D-ko-19: a qb2 p300c chip stands in while qb1's p150a is out
 CLOCK = {"bh": (1200, None), "wh": (950, 1050)}  # admitted AICLK MHz per round, PROTOCOL section 5
 
 
@@ -74,7 +76,7 @@ def main():
     a = ap.parse_args()
     state = Path(a.state)
     usd = prices(state, a.repo)
-    tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF, check)
+    tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF, check, BH_BOARDS)
     gpu = M.gpu_side(state / "evidence" / "gpu-b200.jsonl")
 
     sizes = {}
@@ -140,19 +142,19 @@ def fair_md(v):
          f"Ratio per size = {v['formula']}; $ per chip: " + ", ".join(f"{k} {x:.2f}" for k, x in sorted(u.items())), "",
          f"**Verdict: {v['verdict']}** against the {v['bar']:.2f}x per-dollar bar on every size and platform.", "",
          "| size | side | predictions/s (min-max, n) | chips x batch | AICLK MHz (per round) | foreign cores | host | "
-         "sha | fw | ratio |", "|---|---|---|---|---|---|---|---|---|---|"]
+         "board | sha | fw | ratio |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for s, c in v["sizes"].items():
         for plat in PLATFORM.values():
             t = c.get(plat)
             L.append(f"| {s} | {plat} | " + (" | ".join(str(x) for x in (
                 f"{t['predictions_per_s']} ({t['min']}-{t['max']}, {t['rounds']})", f"{t['chips']} x {t['batch']}",
-                "/".join(str(x) for x in t["aiclk_mhz"]), t["foreign_cores_median"], t["host"], t["sha"][:9],
-                t["firmware"], t.get("ratio", ""))) if t else "not measured | | | | | | |") + " |")
+                "/".join(str(x) for x in t["aiclk_mhz"]), t["foreign_cores_median"], t["host"], t["board_type"] or "", t["sha"][:9],
+                t["firmware"], t.get("ratio", ""))) if t else "not measured | | | | | | | |") + " |")
         g = c["b200"]
         L.append(f"| {s} | b200 | " + (f"{g['predictions_per_s']} ({g['min']}-{g['max']}, {g['batches']}"
                                        f"{', short' if g['short'] else ''}) | K={g['batch']}, {g['arm']} | "
-                                       f"SM {g['clock_mhz']} | | {g['session']} | | | |" if g else
-                                       "not measured | | | | | | | |"))
+                                       f"SM {g['clock_mhz']} | | {g['session']} | | | | |" if g else
+                                       "not measured | | | | | | | | |"))
     L += ["", f"TT measure rounds rejected: {v['tt_rejected_measure_rounds'] or 'none'}."]
     return "\n".join(L) + "\n"
 

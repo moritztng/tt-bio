@@ -17,6 +17,7 @@ Sampled during each round, never at a boundary: AICLK per chip at 1 Hz (`perf/cl
 arch floor discards the round as `clock_artifact`), foreign CPU and foreign device holders (`perf/fairbox.py`).
 With `--part p150a` a foreign holder or more than `--max-foreign-cores` discards the round; on a Wormhole Galaxy
 (`--part wh`) the rest of the box is serving by design, so its load is recorded and nothing is discarded for it.
+`--part p300c` is one Blackhole chip of a p300c box whose other chips keep working, recorded the same way as wh.
 
 Each line carries the sha of the tree `tt_bio` is imported from (PYTHONPATH), whether it is dirty, the run config's
 recycles / steps / samples next to the protocol's 20 / 200 / 5, and a sha256 of each chip's sampled coordinates,
@@ -177,8 +178,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", required=True, help="a frozen state/mol1/inputs/mol1-<size>.json; run with cwd there")
     ap.add_argument("--chips", required=True, help="comma-separated chip ids of ONE box, each in its own process")
-    ap.add_argument("--part", required=True, choices=("p150a", "wh", "dev"),
-                    help="p150a: the gated BH number, box held quiet; wh: Galaxy chips, box keeps serving; dev: neither")
+    ap.add_argument("--part", required=True, choices=("p150a", "p300c", "wh", "dev"),
+                    help="p150a: the gated BH number, box held quiet; p300c: a BH chip on a loaded p300c box (only a "
+                         "campaign whose verdict admits it counts it); wh: Galaxy chips, box keeps serving; dev: neither")
     ap.add_argument("--out", required=True)
     ap.add_argument("--model", default="mol1")
     ap.add_argument("--arm", default="normal", help="names the tt-bio mode measured; only a PASS-graded mode counts")
@@ -216,7 +218,7 @@ def main():
     base = {"model": a.model, "protocol_work": a.work, "arm": a.arm, "part": a.part, "host": a.host, "chips": len(a.chips),
             "chip_ids": a.chips, "batch": 1, "cli_extra": a.cli_extra,
             "msa": "frozen" if a.frozen_msa else "cli", "checkpoint": a.checkpoint and Path(a.checkpoint).name, "sha": sha, "tree_dirty": dirty, "firmware": a.firmware,
-            "board_type": board_type() if gated else None, "input": a.input, "raw": str(out)}
+            "board_type": board_type() if a.part in ("p150a", "p300c") else None, "input": a.input, "raw": str(out)}
 
     def emit(rec):
         rec = {**rec, **base, "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
