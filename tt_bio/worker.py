@@ -643,6 +643,18 @@ def _with_searched(side: dict, chains, chain_specs, paired_a3ms) -> dict:
     return out
 
 
+def _sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg) -> dict:
+    """A JSON input's MSA features, built exactly as upstream builds them, from the sidecar alignments plus the
+    searched ones for chains it left out. Empty for ordinary YAML/FASTA inputs (no sidecar) and --single_sequence.
+    Protenix-v2 / Mol-1 and OpenDDE share it: OpenDDE once built only the searched MSA, so a JSON input's own
+    alignments were replaced by an online search of every chain."""
+    if not side or cfg.get("single_sequence"):
+        return {}
+    from tt_bio.protenix_msa import features_from_sidecar
+    return features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
+                                 use_rna_msa=bool(cfg.get("use_rna_msa")))
+
+
 def search_msas(path, chains, cfg, progress=None) -> None:
     """Search the unpaired a3m of every protein chain the input left to the search and the
     cache lacks, batched into one call, into ``cfg["msa_dir"]``. Touches no device.
@@ -1715,23 +1727,28 @@ class _WorkerState:
                            output_format=cfg.get("output_format"))
         bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
         msa_dir = Path(cfg["msa_dir"])
+        # An upstream JSON input's own alignments (its sidecar) are used and never searched, as in Protenix-v2.
+        from tt_bio.protenix_json import sidecar
+        side = sidecar(path)
+        left = _left_to_search(path, chains)
 
-        search_msas(path, chains, cfg, report_progress)
+        search_msas(path, left, cfg, report_progress)
         chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=False)
 
         # --msa_cache_only: the cache is the only source, so a miss is an error. Without this
         # _resolve_a3m_text returns None for an uncached chain and the fold quietly proceeds
         # single-sequence for it -- a large, invisible accuracy loss in a benchmark run.
         if cfg.get("msa_cache_only"):
+            todo = {c[0] for c in left}
             uncached = [cid for (cid, _s, _sp, mt, _mo), (_q, a3m, _m)
-                        in zip(chains, chain_specs) if mt == "protein" and not a3m]
+                        in zip(chains, chain_specs) if mt == "protein" and not a3m and cid in todo]
             if uncached:
                 raise RuntimeError(
                     f"--msa_cache_only: no cached a3m in {msa_dir} for protein chain(s) "
                     f"{uncached}. Folding them single-sequence would silently change MSA "
                     "depth; search them first, or drop --msa_cache_only.")
 
-        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg)
+        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg) if _protein(left) else None
 
         report_progress("prep")
         # `templates:` -> real template features. The template embedder is always on for
@@ -1747,6 +1764,7 @@ class _WorkerState:
                                        modifications=[mods for *_x, mods in chains],
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],
                                        template_dir=tmpl_dir, template_all_gap=True)
+        feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
 
         # OpenDDE.fold rides the Protenix-v2 trunk + EDM sampler, so the same
         # progress_fn path reports trunk iterations and diffusion steps — no
@@ -1817,10 +1835,7 @@ class _WorkerState:
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
         # A JSON input's MSA features are built exactly as upstream builds them, from the sidecar alignments
         # plus the searched ones for chains it left out. Ordinary YAML/FASTA inputs have no sidecar.
-        if side and not cfg.get("single_sequence"):
-            from tt_bio.protenix_msa import features_from_sidecar
-            feats.update(features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
-                                               use_rna_msa=bool(cfg.get("use_rna_msa"))))
+        feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
         if side:
             # its templates too: templatesPath hits under --use_template, upstream's empty set otherwise
             from tt_bio import protenix_templates_json as ptj
