@@ -9663,7 +9663,7 @@ def host_acc_after_refusal(key, x, run):
     return run()
 
 
-# Joins whose L1 destination did not fit beside what L1 already held, and went to DRAM instead.
+# Joins whose L1 destination the allocator refused, redone in DRAM.
 CONCAT_L1_DECLINED = [0]
 
 
@@ -9671,22 +9671,25 @@ def _concat_to(parts: list, dim: int, memory_config) -> ttnn.Tensor:
     """`ttnn.concat` into `memory_config`, or wherever it lands by default when that is None.
 
     An L1-interleaved destination is a placement hint from a static gate (`_residual_update_memory_config`)
-    that cannot see what L1 holds when the join runs, so it is checked against the allocator here, at the
-    allocation, and the join goes to DRAM when the result does not fit. Same bytes, other banks. Without
-    this, a Wormhole Galaxy chip (72 banks) folding the c_z 512 refiner at Ns 224 asked for a second
-    0.68 MiB/bank pair tensor beside one already resident and died with "out of device L1" at 118 aa.
-    Where such a refusal is caught instead, `_dram_oom` matches its wording as a DRAM refusal and the
-    caller's host fallback takes that shape for the rest of the process.
+    that cannot see what L1 holds when the join runs. The allocator decides: when it refuses the L1 output,
+    the join is redone in DRAM. Same bytes, other banks; a refused allocation leaves the parts untouched.
+    A Wormhole Galaxy chip (72 banks) folding the c_z 512 refiner at Ns 224 asked for a second 0.68 MiB/bank
+    pair tensor beside one already resident and died with "out of device L1" at 118 aa. A `get_memory_view`
+    check before the join did not catch it: on that chip the view read the whole bank (1395424 B) as one free
+    block while the allocator held 716800 B and refused with 678624 B free.
     """
     if memory_config is None:
         return ttnn.concat(parts, dim=dim)
     if (memory_config.buffer_type == ttnn.BufferType.L1
             and memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED):
-        shape = [int(d) for d in parts[0].padded_shape]
-        shape[dim] = sum(int(p.padded_shape[dim]) for p in parts)
-        if not _l1_placeable_now(parts[0].device(), shape, parts[0].dtype):
-            CONCAT_L1_DECLINED[0] += 1
-            memory_config = ttnn.DRAM_MEMORY_CONFIG
+        from tt_bio.size_limits import is_alloc_refusal
+        try:
+            return ttnn.concat(parts, dim=dim, memory_config=memory_config)
+        except RuntimeError as exc:
+            if not is_alloc_refusal(exc):
+                raise
+        CONCAT_L1_DECLINED[0] += 1
+        memory_config = ttnn.DRAM_MEMORY_CONFIG
     return ttnn.concat(parts, dim=dim, memory_config=memory_config)
 
 
