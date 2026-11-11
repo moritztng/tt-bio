@@ -1,14 +1,16 @@
 #!/bin/bash
 # Kestrel census on one BH chip: the frozen 256/512 inputs, 10 cycles / 200 steps / 5 samples, Kestrel and the v1
 # control. Phase A: unprofiled warm walls through the fair harness (perf/mol1/fair/run.py, 1 cold + 2 warm rounds).
-# Phase B: one profiled fold each through perf/spd_census/census.py (Tracy build), read by perf/spd_census/analyze.py.
+# Phase B: one profiled fold each through perf/spd_census/census.py, read by perf/spd_census/analyze.py. METAL is a
+# Tracy build of the serving tt-metal compiled against THIS box's python: ~/spd/spd-census was built for a Galaxy's
+# python3.10 and segfaults importing _ttnn under qb2's 3.12 (rc=139 in 4 s), so the qb2 default is ~/tt-metal-b2z.
 # usage: run.sh CHIP OUT INPUTS_DIR [PHASES]   (PHASES default "A B"; outputs stay under ~/conf/kestrel, 700)
 set -u
 CHIP=$1; OUT=$2; INP=$3; PHASES=${4:-A B}
 TREE=$(cd "$(dirname "$0")/../../.." && pwd)
 PY=${PY:-$HOME/tt-bio-dev/env/bin/python}
 CKPT=${KESTREL_CKPT:-$HOME/conf/kestrel/drop/opendde_v2_rc_bf16.pt}
-B=${B:-$HOME/spd/spd-census}
+B=${B:-$HOME/spd/spd-census}; METAL=${METAL:-$HOME/tt-metal-b2z}
 SIZES=${SIZES:-"512:k512_9fm7.json 256:k256_5sak.json"}
 ARMS=${ARMS:-"kestrel v1"}
 umask 077; mkdir -p "$OUT"
@@ -31,7 +33,7 @@ for ph in $PHASES; do for sz in $SIZES; do for arm in $ARMS; do
   else
     say "B $arm $S start load $(cut -d" " -f1-3 /proc/loadavg)"
     R=$OUT/B-$arm-$S; mkdir -p "$R/cache"
-    ( export TT_METAL_HOME=$B/tt-metal
+    ( export TT_METAL_HOME=$METAL
       export PYTHONPATH=$TREE:$TT_METAL_HOME/ttnn:$TT_METAL_HOME/tools:$TT_METAL_HOME
       export LD_LIBRARY_PATH=$TT_METAL_HOME/build_Release/lib:$B/syslib TT_METAL_LOGS_PATH=$R/tt-logs
       export TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_MID_RUN_DUMP=1 TT_METAL_PROFILER_CPP_POST_PROCESS=1 \
