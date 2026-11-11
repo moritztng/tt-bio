@@ -72,3 +72,24 @@ def test_trained_checkpoint_routes_every_key_and_reads_its_widths():
     # Without the constraint embedder (the v1 layout) the subtree is empty and nothing else moves.
     r1 = route_opendde_weights({k: v for k, v in sd.items() if not k.startswith("constraint_embedder.")})
     assert r1["constraint"] == {} and r1["shared"].keys() == r["shared"].keys()
+
+
+def test_plm_z_term_takes_bf16_weights_with_an_fp32_host_pair():
+    """The row-blocked pair conditioning (1024 tokens) hands _plm_z_term an fp32 host pair while the bf16
+    checkpoint keeps bf16 weights: it must read them in fp32, matching a float64 reference."""
+    from types import SimpleNamespace
+    from tt_bio.protenix import Protenix
+    g = torch.Generator().manual_seed(0)
+    E = "diffusion_module.atom_attention_encoder."
+    NT, cz, nb = 8, 32, 1
+    w = {E + "layernorm_z.weight": (1 + 0.1 * torch.randn(cz, generator=g)).to(torch.bfloat16),
+         E + "linear_no_bias_z.weight": torch.randn(16, cz, generator=g).to(torch.bfloat16)}
+    z = torch.randn(NT, NT, cz, generator=g)
+    a2t = torch.arange(NT)
+    me = SimpleNamespace(_w=w, _plm_gather=Protenix._plm_gather)
+    out = Protenix._plm_z_term(me, z, a2t, nb, 32, 128)
+    zd = z.double()
+    ln = torch.nn.functional.layer_norm(zd, (cz,)) * w[E + "layernorm_z.weight"].double()
+    ref = Protenix._plm_gather(ln @ w[E + "linear_no_bias_z.weight"].double().T, a2t, nb)
+    assert out.dtype == torch.float32 and out.shape == (nb, 32, 128, 16)
+    assert torch.allclose(out.double(), ref, atol=1e-4)
