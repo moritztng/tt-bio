@@ -121,8 +121,11 @@ for _ in $(seq $NMAX); do
   echo "# ^ $SLUG $L offer $O created $(date -u +%FT%TZ) by ~/conf/kestrel/tools/fairgpu/kfg_session.sh" >> $B
   T0=$(date +%s); log "created $I on offer $O"; S=""
   echo "| $I | $O | $(date -u +%FT%TZ) created, $($V show instance $I --raw 2>/dev/null | python3 -c 'import json,sys;x=json.load(sys.stdin);print(x.get("host_id"),x.get("geolocation"),"hosting_type",x.get("hosting_type"))' 2>/dev/null) |" >> $S4/GPU-CUSTODY.md
-  # 60148997 sat 12 min "running" without ever answering ssh (11-11); a box that is up answers within ~3 min.
-  while [ $(( $(date +%s) - T0 )) -lt ${SSH_WAIT:-300} ]; do
+  # 60148997 sat 12 min "running" without ever answering ssh (11-11). But on host 447869 a sound box spends ~4 min
+  # building the image and accepts the key ~2 min after reaching running (60250862, 11-11), so a clock started at
+  # creation killed good boxes. SSH_WAIT counts from the first poll that sees running; BOOT_WAIT caps the build.
+  TR=""
+  while [ $(( $(date +%s) - T0 )) -lt ${BOOT_WAIT:-900} ] && { [ -z "$TR" ] || [ $(( $(date +%s) - TR )) -lt ${SSH_WAIT:-300} ]; }; do
     [ $(( $(date +%s) - T0 )) -ge 120 ] && [ "$(state $I)" != running ] && break
     # Two routes to the same box: the host's own open port, and vast's proxy. On 2026-10-19 a box that never
     # answered on the direct port cost two rentals, so try both every poll and take whichever answers.
@@ -133,6 +136,7 @@ if x.get("actual_status")=="running":
     ip=(x.get("public_ipaddr") or "").strip()
     if p and ip: print(p[0]["HostPort"], ip)
     if x.get("ssh_host") and x.get("ssh_port"): print(x["ssh_port"], x["ssh_host"])' 2>/dev/null)
+    [ -n "$ROUTES" ] && [ -z "$TR" ] && TR=$(date +%s)
     while read -r PORT HOST; do
       [ -z "${PORT:-}" ] && continue
       S="ssh -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -p $PORT root@$HOST"
