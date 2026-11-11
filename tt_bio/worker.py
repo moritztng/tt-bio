@@ -1821,7 +1821,8 @@ class _WorkerState:
                 seed=_target_seed(path, cfg), progress_fn=report_progress,
                 n_cycles=cfg.get("recycling_steps"), trace=_protenix_trace(cfg) and _protenix_region_reserved(),
                 return_confidence=True, max_parallel_samples=cfg.get("max_parallel_samples"),
-                distogram=bool(cfg.get("write_pae")), guidance=guidance, trunk_cache=trunk_cache)
+                distogram=bool(cfg.get("write_pae")), guidance=guidance, trunk_cache=trunk_cache,
+                return_logits=model == "opendde-v2")   # its upstream layout (_write_upstream_layout)
         confs = conf if isinstance(conf, list) else [conf]
 
         # Rank, write and emit through the Protenix-v2 builder: OpenDDE rides that trunk, sampler

@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# tt-bio Mol-1 on the frozen quality inputs, upstream defaults (20 cycles, 200 steps, 5 samples), one process per
-# leased chip, cases sharded round-robin. Writes upstream's layout, which grade.py reads.
-#   bash run_tt.sh [--reverse] [--book OWNER] [--cases CASES.json] INPUTS OUT "42 66 101 2024 8888" CHIP [CHIP ...]
+# tt-bio on the frozen quality inputs, one process per leased chip, cases sharded round-robin. Writes upstream's
+# layout, which grade.py reads. Default model mol1 at upstream defaults (20 cycles, 200 steps, 5 samples).
+#   bash run_tt.sh [--reverse] [--book OWNER] [--cases CASES.json] [--model M] [--args "EXTRA"] INPUTS OUT \
+#       "42 66 101 2024 8888" CHIP [CHIP ...]
+# --model / --args: another model and the CLI flags its upstream recipe needs (Kestrel: --model opendde-v2
+# --args "--diffusion_samples 5 --checkpoint ..."). $TT_BIO names the CLI (default: tt-bio on PATH).
 # Chip workers take case+seed folds by claim file, so several invocations on one host can share OUT. --reverse walks
 # the case list from the end (a second host starts there; its finished .runs are copied back and skipped). --book
 # OWNER: a chip folds only while the box's arbiter (~/spd/feed/book.py) gives its card to OWNER, and stops when not.
@@ -10,14 +13,15 @@
 # rc=0 is skipped. AICLK of every chip at 1 Hz goes to OUT/aiclk.log for the whole run (accuracy does not depend
 # on it; the record carries it anyway).
 set -uo pipefail
-REV=0; OWNER=; SUB=
-while [[ ${1:-} == --* ]]; do case $1 in --reverse) REV=1; shift ;; --book) OWNER=$2; shift 2 ;; --cases) SUB=$(realpath "$2"); shift 2 ;; *) echo "bad flag $1"; exit 2 ;; esac; done
+REV=0; OWNER=; SUB=; MODEL=mol1; EXTRA=; TT_BIO=${TT_BIO:-tt-bio}
+while [[ ${1:-} == --* ]]; do case $1 in --reverse) REV=1; shift ;; --book) OWNER=$2; shift 2 ;; --cases) SUB=$(realpath "$2"); shift 2 ;; --model) MODEL=$2; shift 2 ;; --args) EXTRA=$2; shift 2 ;; *) echo "bad flag $1"; exit 2 ;; esac; done
 IN=$(cd "${1:?inputs}" && pwd); OUT=$(mkdir -p "${2:?out}" && cd "$2" && pwd); SEEDS=${3:?seeds}; shift 3
-HOLDER=${TT_BIO_LEASE_HOLDER:-worker:mol1-quality}; LOCK_HOST=${LOCK_HOST:-qb2}
+HOLDER=${TT_BIO_LEASE_HOLDER:-worker:$MODEL-quality}; LOCK_HOST=${LOCK_HOST:-qb2}
 CHIPS=("$@"); [ ${#CHIPS[@]} -gt 0 ] || { echo "no chip"; exit 2; }
 ( while :; do echo "$(date -u +%FT%TZ) $(cat /sys/class/tenstorrent/tenstorrent!*/tt_aiclk 2>/dev/null | tr '\n' ' ')"; sleep 1; done ) \
   >> "$OUT/aiclk.log" & CLK=$!; trap 'kill $CLK 2>/dev/null' EXIT
-# case file -> recipe flags, from CASES.json via INDEX.json (default | use_msa_false | use_template_true | use_rna_msa_true)
+# case file -> recipe flags, from CASES.json via INDEX.json (default | use_msa_false | use_template_true |
+# use_rna_msa_true | use_tfg_guidance_true, several joined by +)
 mapfile -t JOBS < <(python3 - "$IN" "$SUB" <<'PY'
 import json, sys
 from pathlib import Path
@@ -27,8 +31,9 @@ sub = {c["id"] for c in json.loads(Path(sys.argv[2]).read_text())["paired"]} if 
 for cid, f in sorted(idx["cases"].items()):
     if cid in idx.get("headline_only", ()) or (sub is not None and cid not in sub):  # GPU-only set / not in the subset
         continue
-    print(f, {"use_msa_false": "--single_sequence", "use_template_true": "--use_template",
-              "use_rna_msa_true": "--use_rna_msa"}.get(rec.get(cid, "default"), ""))
+    flag = {"default": "", "use_msa_false": "--single_sequence", "use_template_true": "--use_template",
+            "use_rna_msa_true": "--use_rna_msa", "use_tfg_guidance_true": "--use_tfg_guidance"}
+    print(f, " ".join(flag[r] for r in rec.get(cid, "default").split("+")))
 PY
 )
 [ $REV = 1 ] && mapfile -t JOBS < <(printf '%s\n' "${JOBS[@]}" | tac)
@@ -53,8 +58,8 @@ worker() {  # chip
       # own process group: timeout kills only tt-bio, and an orphaned spawn worker kept card 3's lease for 7 h (11-03),
       # so every later fold on that chip exited 75. The group kill after the fold takes whatever is left.
       ( cd "$IN" && TT_VISIBLE_DEVICES=$chip TT_BIO_LEASE_CARDS=$chip TT_BIO_LEASE_HOLDER=$HOLDER \
-          exec setsid timeout 5400 tt-bio predict "$f" --model mol1 --seed "$s" \
-          --out_dir "$OUT" $flags ) > "$d/log" 2>&1 &
+          exec setsid timeout 5400 $TT_BIO predict "$f" --model "$MODEL" --seed "$s" \
+          --out_dir "$OUT" $flags $EXTRA ) > "$d/log" 2>&1 &
       pg=$!; wait $pg; rc=$?; kill -KILL -- -$pg 2>/dev/null
       echo "rc=$rc" > "$d/rc"; rm -f "$d/claim"; echo "$(date -u +%FT%TZ) TT-DONE chip=$chip $name $s $(cat "$d/rc")"
     done

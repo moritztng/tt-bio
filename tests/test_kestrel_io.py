@@ -105,3 +105,22 @@ def test_unknown_residues_reduce_to_backbone_with_identity_hidden(tmp_path):
     assert f["template_aatype"][:, x + 1].eq(31).all()
     assert f["template_visibility_id"].unique().numel() == f["template_visibility_id"].numel()
     assert not f["template_token_mask"].any()
+
+
+@pytest.mark.skipif(not os.path.exists(_MOL_DIR), reason="needs bundled CCD mol library (~/.boltz/mols)")
+def test_the_all_features_example_featurizes():
+    """examples/kestrel_all_features.yaml reaches every input feature and builds the full kestrel dict card-free."""
+    from pathlib import Path
+
+    from tt_bio.kestrel.io import features_from_yaml
+    from tt_bio.kestrel.unknown import UNK_DNA, UNK_PROTEIN, UNK_RNA
+
+    f = features_from_yaml(Path(__file__).parents[1] / "examples" / "kestrel_all_features.yaml", mol_dir=_MOL_DIR)
+    rt = f["restype"].argmax(-1)
+    assert int((rt == UNK_PROTEIN).sum()) >= 2 and (rt == UNK_RNA).any() and (rt == UNK_DNA).any()
+    t = f["constraint_feature.distance"]
+    assert t.shape[-1] == 5 and t[..., 0].sum() == 2 and t[..., 3].sum() > 0
+    assert f["token_bonds"].sum() > 0
+    for k in ("has_frame", "frame_atom_index", "structural_has_frame", "structural_frame_atom_index",
+              "pae_rep_atom_mask", "structural_distogram_rep_atom_mask", "template_visibility_id", "msa_mask"):
+        assert k in f
