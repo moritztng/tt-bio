@@ -1517,8 +1517,10 @@ def t2cm_fit(wp, gate=False, extra=0, cp=0):
 
 
 def _t2cm_parts(wp, min_parts=1, gate=False, extra=0, cp=0):
+    """T2CM's row parts for the [K, K] weight `wp`, or None where T2 itself has no block (c_z 512: no K block fits)."""
     kt, nt = _tiles(wp.shape[-2]), _tiles(wp.shape[-1])
-    return t2m_parts(kt, nt, _t2_block(kt, nt)[0], gate, cp, min_parts, extra)
+    block = _t2_block(kt, nt)
+    return None if block is None else t2m_parts(kt, nt, block[0], gate, cp, min_parts, extra)
 
 
 def bias_rows(b):
