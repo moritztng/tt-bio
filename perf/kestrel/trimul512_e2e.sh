@@ -1,7 +1,7 @@
 #!/bin/bash
 # kestrel-trimul512 warm e2e A/B: frozen PROTOCOL inputs, same sha, lever off vs on, one process per arm, 5 warm rounds.
-# off = Kestrel's BH normal set without trimul_t2w (the generic trimul at c_z 512, as conf/kestrel runs it);
-# on  = BH normal + trimul_t1_c512 (T1 and T2 fused at c_z 512).
+# off = BH normal without trimul_t1_c512 and trimul_t2w (the generic trimul at c_z 512);
+# on  = BH normal, which carries trimul_t1_c512 (T1 and T2 fused at c_z 512).
 # Usage: trimul512_e2e.sh CARD [after-file] [sizes, default "256 512"]
 # telemetry.tsv samples every chip's AICLK/power/board power/temperature each 5 s, so a clock drop on CARD can be told
 # apart as the chip's own (its siblings hold their clock under load) or shared.
@@ -22,7 +22,7 @@ cd "$IN" || exit 1
 for sz in $sizes; do
   f=$(ls k${sz}_*.json | head -1)
   for arm in off on; do
-    if [ $arm = off ]; then L="$BH-trimul_t2w"; else L="$BH+trimul_t1_c512"; fi
+    if [ $arm = off ]; then L="$BH-trimul_t2w-trimul_t1_c512"; else L="$BH+trimul_t1_c512"; fi
     echo "$L" > $OUT/levers-$arm.txt
     TT_BIO_LEVERS="$L" TT_VISIBLE_DEVICES=$card TT_BIO_LEASE_CARDS=$card TT_BIO_LEASE_HOLDER=worker:kestrel-trimul512 \
       timeout 5400 $PY $WT/perf/mol1/fair/run.py --model kestrel --input $f --size $sz --chips $card --part dev \
