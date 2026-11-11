@@ -52,6 +52,40 @@ def check(r, arch):
     return None
 
 
+def control_voids(paths, model=MODEL, control=("opendde", 512)):
+    """raw -> reason, for every run of `model` the same-session control does not vouch for (PROTOCOL section 10).
+
+    A session is one output directory. A run is vouched for when an OpenDDE v1 512 control ended before it started,
+    another started after it ended, and the later control's median round sits within the earlier one's spread
+    (max - min). So a host whose load drifted while the run measured cannot hand the run its quiet minutes, and a
+    session with no control (or only one side of it) admits nothing.
+    """
+    runs = {}
+    for p in paths:
+        for r in M.jsonl(p):
+            if r.get("phase") == "measure" and r.get("raw"):
+                runs.setdefault(r["raw"], []).append(r)
+    ctl, out = {}, {}
+    for raw, rs in runs.items():
+        if (rs[0].get("model"), rs[0].get("size")) == control:
+            w = [r["wall_s"] for r in rs]
+            ctl.setdefault(str(Path(raw).parent), []).append(
+                (min(r["t"] for r in rs), max(r["t"] for r in rs), statistics.median(w), max(w) - min(w)))
+    for raw, rs in runs.items():
+        if rs[0].get("model") != model:
+            continue
+        cs, t0, t1 = sorted(ctl.get(str(Path(raw).parent), [])), min(r["t"] for r in rs), max(r["t"] for r in rs)
+        before = [c for c in cs if c[1] <= t0]
+        after = [c for c in cs if c[0] >= t1]
+        if not before or not after:
+            out[raw] = "control: no OpenDDE v1 control on " + ("either side" if not (before or after) else
+                                                              "the far side" if before else "the near side")
+        elif abs(after[0][2] - before[-1][2]) > before[-1][3]:
+            out[raw] = (f"control: v1 512 moved {before[-1][2]:.1f} -> {after[0][2]:.1f} s, "
+                        f"more than its {before[-1][3]:.1f} s spread")
+    return out
+
+
 def prices(state, repo):
     """platform -> usd per accelerator, the way scripts/bringup_gate.py prices() reads it."""
     out = {}
@@ -76,7 +110,9 @@ def main():
     a = ap.parse_args()
     state = Path(a.state)
     usd = prices(state, a.repo)
-    tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF, check, BH_BOARDS)
+    void = control_voids(a.runs)
+    tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF,
+                             lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS)
     gpu = M.gpu_side(state / "evidence" / "gpu-b200.jsonl")
 
     sizes = {}
@@ -99,6 +135,7 @@ def main():
     written = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     old = json.loads((state / "VERDICT.json").read_text()) if (state / "VERDICT.json").exists() else {}
     out = {"verdict": verdict, "bar": BAR, "sizes": sizes, "usd_per_chip": usd, "tt_rejected_measure_rounds": rejected,
+           "tt_void_runs": void,
            "work": WORK, "main_ref": REF,
            "formula": "(predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_dgx)",
            "protocol": "state/kestrel/PROTOCOL.md", "written": written}
@@ -156,6 +193,7 @@ def fair_md(v):
                                        f"SM {g['clock_mhz']} | | {g['session']} | | | | |" if g else
                                        "not measured | | | | | | | | |"))
     L += ["", f"TT measure rounds rejected: {v['tt_rejected_measure_rounds'] or 'none'}."]
+    L += [f"* `{Path(raw).parent.name}/{Path(raw).name}`: {why}" for raw, why in sorted(v.get("tt_void_runs", {}).items())]
     return "\n".join(L) + "\n"
 
 
