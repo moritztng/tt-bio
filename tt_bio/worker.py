@@ -1784,6 +1784,10 @@ class _WorkerState:
                                        template_dir=tmpl_dir, template_all_gap=True,
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
         feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
+        if side and side.get("templates") and cfg.get("use_template"):
+            # the job's templatesPath hits under --use_template; without it upstream OpenDDE keeps its all-gap slots
+            from tt_bio import protenix_templates_json as ptj
+            feats.update(ptj.features_from_sidecar(feats, chains, side, True))
         if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
             from tt_bio.kestrel.io import kestrel_features
             kestrel_features(feats)
