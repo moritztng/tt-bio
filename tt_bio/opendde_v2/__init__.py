@@ -1,5 +1,6 @@
 """OpenDDE-v2 on Tenstorrent: the OpenDDE engine (`tt_bio.opendde`) at the checkpoint's own widths,
-plus the one module the wider graph adds, a distance-constraint pair embedder.
+plus the one module the wider graph adds, a distance-constraint pair embedder. The matching
+input featurizer is `tt_bio.opendde-v2.constraint`; YAML/JSON I/O is `tt_bio.opendde-v2.io`.
 
 Everything shared with OpenDDE runs through `tt_bio.opendde.OpenDDE` unchanged: widths and head
 counts come off the weights (`opendde_config`). Only what is new lives here.
