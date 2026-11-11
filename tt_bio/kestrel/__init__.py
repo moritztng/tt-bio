@@ -6,9 +6,7 @@ Everything shared with OpenDDE runs through `tt_bio.opendde.OpenDDE` unchanged: 
 counts come off the weights (`opendde_config`). Only what is new lives here.
 """
 from ..opendde import OpenDDE, load_opendde_checkpoint, opendde_config, route_opendde_weights
-
-# Channels of the canonical distance-constraint feature (upstream N_DISTANCE_CONSTRAINT_CHANNELS).
-N_DISTANCE_CHANNELS = 5
+from .constraint import N_DISTANCE_CONSTRAINT_CHANNELS
 
 
 class ConstraintEmbedder:
@@ -20,7 +18,7 @@ class ConstraintEmbedder:
 
     def __init__(self, constraint_state_dict):
         w = constraint_state_dict["distance_z_embedder.weight"]
-        assert w.shape[1] == N_DISTANCE_CHANNELS, f"distance_z_embedder takes 5 channels, got {tuple(w.shape)}"
+        assert w.shape[1] == N_DISTANCE_CONSTRAINT_CHANNELS, f"distance_z_embedder takes 5 channels, got {tuple(w.shape)}"
         self.weight = w.float()
         self.c_z = int(w.shape[0])
 
@@ -28,7 +26,7 @@ class ConstraintEmbedder:
         """distance: (..., N, N, 5) canonical constraint feature, or None. Returns (..., N, N, c_z) fp32 or None."""
         if distance is None:
             return None
-        assert distance.shape[-1] == N_DISTANCE_CHANNELS, f"distance feature must end in 5 channels, got {tuple(distance.shape)}"
+        assert distance.shape[-1] == N_DISTANCE_CONSTRAINT_CHANNELS, f"distance feature must end in 5 channels, got {tuple(distance.shape)}"
         return distance.float() @ self.weight.T
 
 
@@ -39,5 +37,5 @@ def load_kestrel_checkpoint(path):
     return load_opendde_checkpoint(path)
 
 
-__all__ = ["ConstraintEmbedder", "N_DISTANCE_CHANNELS", "OpenDDE", "load_kestrel_checkpoint",
+__all__ = ["ConstraintEmbedder", "N_DISTANCE_CONSTRAINT_CHANNELS", "OpenDDE", "load_kestrel_checkpoint",
            "opendde_config", "route_opendde_weights"]
