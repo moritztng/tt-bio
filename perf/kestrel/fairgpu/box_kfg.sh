@@ -17,7 +17,7 @@ nohup nvidia-smi --query-gpu=timestamp,clocks.sm,clocks.mem,power.draw,power.lim
   --format=csv,noheader -l 1 >> $B/smi.csv 2>&1 &
 python3 -c 'import ctypes,sys
 c=ctypes.CDLL("libcuda.so.1"); v=ctypes.c_int()
-sys.exit(0 if c.cuInit(0)==0 and c.cuDriverGetVersion(ctypes.byref(v))==0 and v.value>=13000 else 1)' || fail "driver cannot run cuda 13"
+sys.exit(0 if c.cuInit(0)==0 and c.cuDriverGetVersion(ctypes.byref(v))==0 and v.value>=13020 else 1)' || fail "driver cannot run cuda 13.2"
 
 if [ ! -f $B/SETUP-DONE ]; then
   {
@@ -30,8 +30,8 @@ if [ ! -f $B/SETUP-DONE ]; then
     mkdir -p /root/kestrel/ckpt && chmod 700 /root/kestrel && ln -sf $Q/ckpt/opendde_v2_rc_bf16.pt $CK
     [ -d $SRC ] || { mkdir -p /root/kestrel/unz && unzip -q $Q/drop.zip -d /root/kestrel/unz && mv "$(dirname "$(find /root/kestrel/unz -name pyproject.toml | head -1)")" $SRC; }
     [ -x $VENV/bin/python ] || uv venv -q --python 3.12 --seed $VENV
-    # The drop pins torch==2.15.0 (CUDA 13 build in its Dockerfile) and cuEquivariance 0.13 cu13 in [gpu].
-    VIRTUAL_ENV=$VENV uv pip install -q --torch-backend cu130 -e "$SRC[gpu]" ninja
+    # The drop pins torch==2.15.0 (CUDA 13.2 in its Dockerfile; pytorch ships 2.15.0 only as cu132/cu134) and cuEquivariance 0.13 cu13 in [gpu].
+    VIRTUAL_ENV=$VENV uv pip install -q --torch-backend cu132 -e "$SRC[gpu]" ninja
   } > $B/setup.log 2>&1 || fail "setup (tail $B/setup.log)"
   if [ ! -f $B/BURN ]; then $VENV/bin/python /root/kc/burn_gate.py > $B/burn.log 2>&1; rc=$?
     echo $rc > $B/BURN; [ $rc -eq 0 ] || fail "burn gate ($(tail -1 $B/burn.log))"; fi

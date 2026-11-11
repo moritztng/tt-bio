@@ -10,7 +10,7 @@ set -u
 L=${1:?usage: kfg_session.sh <label> <cap_h> [query] [attempts]} CAP_H=${2:?cap hours} NMAX=${4:-6}
 # reliability>=0.97 was the only clause that rejected a live B200 on 2026-10-19 (offer 51577286, 0.995 passes but the
 # market is thin enough that one filter empties it); 0.90 keeps the junk out without emptying the list.
-Q=${3:-'gpu_name=B200 num_gpus=1 hosting_type=1 cuda_max_good>=13.0 inet_down>=200 reliability>=0.90 dph<=13 disk_space>=200'}
+Q=${3:-'gpu_name=B200 num_gpus=1 hosting_type=1 cuda_max_good>=13.2 inet_down>=200 reliability>=0.90 dph<=13 disk_space>=200'}
 MINW=${MINW:-900} MAXW=${MAXW:-1300} SLUG=${SLUG:-kestrel-fair-gpu}
 # Which script runs on the box. INPUTS=<dir> pushes an already-frozen inputs tree (state/mol1/inputs), so the box
 # reuses those MSAs instead of searching again. QB2=user@host:dir moves bulk data box<->qb2 directly (pc's link
