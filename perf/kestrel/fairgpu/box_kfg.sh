@@ -2,13 +2,16 @@
 # Runs ON the rented B200 for kestrel-fair-gpu (state/kestrel/PROTOCOL.md). Markers in /root/kc/kfg:
 # SETUP-DONE, BURN, GATE-DONE, ARMS-DONE, CLIMB-DONE, REF-DONE, KFG-DONE | KFG-FAILED. Every arm writes rc-<arm>;
 # a rerun skips an arm whose rc is 0, so a relaunch after a dropped ssh resumes.
+# PHASES=ref (env) runs setup + reference outputs only, on any NVIDIA card: no burn gate, no timed arm, since a
+# reference structure does not depend on clocks. Default PHASES=all.
 # Needs /root/kc/qinputs (pushed by qb2): inputs/ (frozen, INDEX.json), drop.zip, ckpt/opendde_v2_rc_bf16.pt, MANIFEST.sha256
 set -u
 CAP_H=${1:-9}; T0=$(date +%s); DEADLINE=$(python3 -c "print(int($T0 + $CAP_H*3600 - 1200))")
 B=/root/kc/kfg; Q=/root/kc/qinputs; I=$Q/inputs; SRC=/root/kestrel/src; CK=/root/kestrel/ckpt/opendde_v2_rc_bf16.pt
 VENV=/opt/kfg-venv; PY="$VENV/bin/python -I"; mkdir -p $B; cd /root/kc
 export OPENDDE_ROOT_DIR=/root/kestrel/data PATH=$PATH:/root/.local/bin KFG_SESSION=${KFG_SESSION:-kfg-b200}
-export KFG_GPU="B200 vast:$(cut -d' ' -f1 /root/kc/instance 2>/dev/null)"
+PHASES=${PHASES:-all}
+export KFG_GPU="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1) vast:$(cut -d' ' -f1 /root/kc/instance 2>/dev/null)"
 say(){ echo "$(date -u +%FT%TZ) box_kfg: $*"; }
 fail(){ say "FAILED: $1"; echo "$1" > $B/KFG-FAILED; exit 3; }
 left(){ [ $(date +%s) -lt $DEADLINE ]; }
@@ -33,12 +36,12 @@ if [ ! -f $B/SETUP-DONE ]; then
     # The drop pins torch==2.15.0 (CUDA 13.2 in its Dockerfile; pytorch ships 2.15.0 only as cu132/cu134) and cuEquivariance 0.13 cu13 in [gpu].
     VIRTUAL_ENV=$VENV uv pip install -q --torch-backend cu132 -e "$SRC[gpu]" ninja
   } > $B/setup.log 2>&1 || fail "setup (tail $B/setup.log)"
-  if [ ! -f $B/BURN ]; then $VENV/bin/python /root/kc/burn_gate.py > $B/burn.log 2>&1; rc=$?
+  if [ $PHASES = all ] && [ ! -f $B/BURN ]; then $VENV/bin/python /root/kc/burn_gate.py > $B/burn.log 2>&1; rc=$?
     echo $rc > $B/BURN; [ $rc -eq 0 ] || fail "burn gate ($(tail -1 $B/burn.log))"; fi
   (cd $SRC && bash scripts/download_opendde_data.sh --skip-search-database) >> $B/setup.log 2>&1 || fail "data (tail $B/setup.log)"
   echo ok > $B/SETUP-DONE
 fi
-grep -q '^0$' $B/BURN || fail "burn gate ($(tail -1 $B/burn.log))"
+[ $PHASES = ref ] || grep -q '^0$' $B/BURN || fail "burn gate ($(tail -1 $B/burn.log))"
 say "setup done after $(( $(date +%s) - T0 ))s"
 $VENV/bin/python -m pip freeze > $B/pip-freeze.txt 2>&1; nvidia-smi -q > $B/nvidia-smi-q.txt 2>&1
 { uname -a; nproc; lscpu | grep 'Model name'; free -g; df -h /; nvidia-smi --query-gpu=name,driver_version,power.limit,memory.total --format=csv; } > $B/census.txt 2>&1
@@ -54,6 +57,7 @@ run(){ # run <arm> <k> <warm> <inputs...> -- <kfg_fold flags>; env LN=fast_layer
     --warm $w --out $B/$tag --inputs "${ins[@]}" "$@" > $B/$tag.log 2>&1; local rc=$?; echo $rc > $B/rc-$tag
   cat $B/$tag/runs.jsonl >> $B/runs.jsonl 2>/dev/null; say "$tag rc=$rc"; return $rc; }
 
+if [ $PHASES = all ]; then
 # Import gate: the default arm folds the 256 input once and writes 5 samples, or nothing is timed.
 [ -f $B/GATE-DONE ] || { SUFFIX=-gate run gate 1 0 $I/k256_5sak.json -- || fail "import gate (tail $B/gate-k1-gate.log)"; echo ok > $B/GATE-DONE; }
 
@@ -90,6 +94,7 @@ print(st.median(v) if len(v)>=5 else 0)")
   done
 done
 echo ok > $B/CLIMB-DONE
+fi
 
 # Reference outputs: the drop's default arm through its own CLI, seeds 101-106 (30 structures per job), on the gated
 # inputs and every drop example that ships its MSAs. Seed floor = seeds 101 vs 102 of these, graded off the box.
@@ -104,5 +109,6 @@ for spec in "$I/k256_5sak.json:$I" "$I/k512_9fm7.json:$I" "$I/k1024_7wux.json:$I
      --load_checkpoint_path $CK $extra) > $B/ref/$n.log 2>&1; echo $? > $B/ref/rc-$n
 done
 echo ok > $B/REF-DONE
-grep -q '"kind": "warm"' $B/runs.jsonl || fail "no arm produced a warm batch"
+[ $PHASES = ref ] && ! ls $B/ref/rc-* >/dev/null 2>&1 && fail "no reference job ran"
+[ $PHASES = ref ] || grep -q '"kind": "warm"' $B/runs.jsonl || fail "no arm produced a warm batch"
 echo ok > $B/KFG-DONE; say "done after $(( $(date +%s) - T0 ))s"
