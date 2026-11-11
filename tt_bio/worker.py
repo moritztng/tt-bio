@@ -146,6 +146,9 @@ def _bind_host_threads() -> None:
 
 
 def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
+    from tt_bio.main import canonical_model
+    if "model" in cfg:
+        cfg["model"] = canonical_model(cfg["model"])
     """Make sure model files and caches exist locally for this worker.
 
     Model checkpoints and the molecule library are always resolved to the
@@ -1763,7 +1766,7 @@ class _WorkerState:
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],
                                        template_dir=tmpl_dir, template_all_gap=True,
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
-        if model == "opendde-v2":                         # X / N / DN reduced to backbone, identity hidden
+        if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
             from tt_bio.opendde-v2.io import opendde-v2_features
             opendde-v2_features(feats)
         # OpenDDE-v2's trunk input (tt_bio.opendde-v2.constraint); the public checkpoints have no embedder for it.
