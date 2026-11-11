@@ -25,6 +25,7 @@ def features_from_yaml(path, *, mol_dir=None, conformer_table=None) -> dict:
     from tt_bio.tfg.features import entity_groups
 
     from .constraint import distance_constraint_feature
+    from .unknown import sanitize_unknown_residues
 
     path = Path(path)
     chains = _read_bio_chains(path)
@@ -33,6 +34,7 @@ def features_from_yaml(path, *, mol_dir=None, conformer_table=None) -> dict:
                                    chain_ids=[c for c, *_r in chains], bonds=bonds,
                                    modifications=[m for *_x, m in chains],
                                    conformer_table=conformer_table, template_all_gap=True)
+    sanitize_unknown_residues(feats)
     feats.update(build_structural_token_features(feats))
     spec = read_distance_constraint(path)
     if spec is not None:
