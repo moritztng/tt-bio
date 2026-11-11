@@ -139,7 +139,8 @@ def chip_main(chip, a, barrier, results):
             metrics, _, _ = state.predict_one(seeded(jobs[0], seed), dict(cfg, seed=seed, struct_dir=str(sdir)))
         except Exception as exc:  # noqa: BLE001 -- a failing prediction is a result
             import traceback
-            err, metrics = f"{type(exc).__name__}: {str(exc)[:600]} | {traceback.format_exc()[-1500:]}", {}
+            frames = "".join(traceback.format_tb(exc.__traceback__)[-8:])  # the Python frames, not a C++ backtrace
+            err, metrics = f"{type(exc).__name__}: {str(exc)[:600]} | {frames}", {}
         t1 = time.time()
         c = coords.get("c")
         results.put({"chip": chip, "phase": "round", "round": i, "seed": seed, "t0": t0, "t1": t1, "err": err,

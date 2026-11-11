@@ -6730,16 +6730,23 @@ def _padded_bytes(shape, elem: int) -> int:
     return volume * ((dims[-2] + 31) // 32) * 32 * ((dims[-1] + 31) // 32) * 32
 
 
-def _residual_update_memory_config(shape, dtype) -> ttnn.MemoryConfig | None:
+def _residual_update_memory_config(shape, dtype, producer_cb_bytes: int = 0) -> ttnn.MemoryConfig | None:
     """L1 for a pair-sized residual update when the grid has room, else None.
 
     Headroom 1.0 and a per-core reserve, because the update is the only pair-sized tensor L1 holds
     while it is alive: the tensors it is produced from are in DRAM, `z` is in DRAM, and the layer
     frees the update as soon as the residual has added it. `None` means leave the destination
     alone, which is what every caller that has not opted in gets.
+
+    `producer_cb_bytes` is the per-core static circular-buffer footprint of the program that WRITES
+    the update: it is laid out while the update is already allocated, so the reserve covers it too.
+    The fixed reserve was measured at c_z 384, where the head-major out projection's CBs are ~0.5 MB;
+    at c_z 512 its (8, 8, 8) block needs ~1.0 MB and a 116-residue OpenDDE v2 refiner died with the
+    clash (L1 buffer at 1103872, CB region to 1159680, p150a). 1.16x margin, as for the fixed one.
     """
     nbytes = _padded_bytes(shape, 4 if dtype == ttnn.float32 else 2)
-    fits = bool(nbytes) and _l1_fits(nbytes, 1.0, _PAIR_L1_CONSUMER_RESERVE)
+    reserve = max(_PAIR_L1_CONSUMER_RESERVE, int(1.16 * producer_cb_bytes))
+    fits = bool(nbytes) and _l1_fits(nbytes, 1.0, reserve)
     RESIDUAL_L1_STATS[0 if fits else 1] += 1
     return ttnn.L1_MEMORY_CONFIG if fits else None
 
@@ -13287,8 +13294,9 @@ class TriangleAttention(Module):
                 x_out = _triatt_qkv.out_proj(
                     o_in, self.o_weight, self.compute_kernel_config, _dtype(),
                     memory_config=_residual_update_memory_config(
-                        (o_in.shape[0], o_in.shape[2], self.o_weight.shape[-1]),
-                        ttnn.bfloat16) if l1_dest else None)
+                        (o_in.shape[0], o_in.shape[2], self.o_weight.shape[-1]), ttnn.bfloat16,
+                        _triatt_qkv.out_proj_cb_bytes(o_in, self.o_weight, _dtype()))
+                    if l1_dest else None)
             else:
                 o_in_mm = self.o_bias is not None and "o" in self.bias_in_matmul
                 x_out = _pair_proj_linear(
