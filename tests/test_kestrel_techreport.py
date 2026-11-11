@@ -1,0 +1,80 @@
+"""Card-free test of perf/kestrel/techreport/build.py on a synthetic state tree."""
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+spec = importlib.util.spec_from_file_location(
+    "techreport_build", Path(__file__).resolve().parents[1] / "perf/kestrel/techreport/build.py")
+build = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(build)
+
+WORK = {"recycling_steps": 10, "sampling_steps": 200, "diffusion_samples": 5}
+
+
+def state(tmp_path, wh_pps=(0.10, 0.12, 0.11), gpu_wall=(10.0, 10.0, 10.0)):
+    s = tmp_path / "kestrel"
+    (s / "evidence").mkdir(parents=True)
+    raw = "/x/kestrel-256"
+    wh = [{"kind": "warm", "size": 256, "predictions_per_s": p, "raw": raw, "sha": "a" * 40, "part": "wh",
+           "chips": 8} for p in wh_pps]
+    gpu = [{"kind": "warm", "size": 256, "arm": "fp32-tf32-cueq", "session": "s1", "predictions": 1, "wall_s": w,
+            "raw": "/g/k1", "sm_mhz_busy_median": 1965.0, "util_pct_median": 100.0,
+            "knobs": {"dtype": "fp32", "tf32": True, "fusion": True}} for w in gpu_wall]
+    (s / "evidence/tt-galaxy_wh.jsonl").write_text("".join(json.dumps(x) + "\n" for x in wh))
+    (s / "evidence/gpu-b200.jsonl").write_text("".join(json.dumps(x) + "\n" for x in gpu))
+    usd = {"galaxy_wh": 2187.5, "galaxy_bh": 5000.0, "dgx_b200": 70269.26125}
+    ratio = (0.11 / 8 / usd["galaxy_wh"]) / (0.1 / usd["dgx_b200"])
+    verdict = {"verdict": "INCOMPLETE", "written": "2026-11-11T00:00:00Z", "work": WORK, "usd_per_chip": usd,
+               "sizes": {"256": {
+                   "b200": {"arm": "fp32-tf32-cueq", "session": "s1", "gpu": "B200", "predictions_per_s": 0.1,
+                            "min": 0.1, "max": 0.1},
+                   "galaxy_wh": {"predictions_per_s": 0.11, "min": 0.10, "max": 0.12, "chips": 8, "sha": "a" * 40,
+                                 "host": "gwh", "arm": "normal", "raw": raw, "aiclk_mhz": [1000.0] * 3,
+                                 "aiclk_min_mhz": 950, "firmware": "19.10.0.0", "ratio": round(ratio, 3)}},
+                   "512": {"b200": {"arm": "fp32-tf32-cueq", "session": "s1", "gpu": "B200",
+                                    "predictions_per_s": 0.1, "min": 0.1, "max": 0.1}}}}
+    gpu512 = [dict(g, size=512) for g in gpu]
+    with open(s / "evidence/gpu-b200.jsonl", "a") as f:
+        f.write("".join(json.dumps(x) + "\n" for x in gpu512))
+    (s / "VERDICT.json").write_text(json.dumps(verdict))
+    (s / "PROTOCOL.md").write_text("# fair protocol (FROZEN 2026-11-11)\n")
+    (s / "PRICES.json").write_text(json.dumps({
+        "galaxy_wh": {"price_usd": 70000, "accelerators": 32, "price_kind": "vendor list", "source": "u (x)",
+                      "accessed": "2026-11-11"},
+        "_from_tt_bio_main": {"dgx_b200": {"price_usd": 562154.09, "accelerators": 8, "price_kind": "reseller"},
+                              "galaxy_bh": {"price_usd": 160000, "accelerators": 32, "price_kind": "vendor list"}}}))
+    return s, ratio
+
+
+def test_builds_admitted_cells_only(tmp_path):
+    s, ratio = state(tmp_path)
+    out = tmp_path / "out"
+    r = build.build(s, out)
+    for f in ("TABLE.md", "table.csv", "figure.png", "figure.pdf", "METHODS.md", "EVIDENCE.md"):
+        assert (out / f).stat().st_size > 100, f
+    assert r["platforms"] == ["b200", "galaxy_wh"] and not r["final"]
+    table = (out / "TABLE.md").read_text()
+    assert f"{ratio:.2f}x" in table and "DRAFT" in table
+    assert "512 Wormhole Galaxy" in r["missing"] and "| 512 | Wormhole" not in table  # absent, never zero
+    assert "lines 1, 2, 3" in (out / "EVIDENCE.md").read_text()
+    assert "AICLK median 1000 MHz" in (out / "METHODS.md").read_text()
+
+
+def test_refuses_verdict_that_disagrees_with_evidence(tmp_path):
+    s, _ = state(tmp_path, wh_pps=(0.2, 0.2, 0.2))
+    with pytest.raises(SystemExit, match="refusing"):
+        build.build(s, tmp_path / "out")
+
+
+def test_refuses_a_real_name(tmp_path):
+    s, _ = state(tmp_path)
+    v = json.loads((s / "VERDICT.json").read_text())
+    v["sizes"]["256"]["b200"]["arm"] = "opendde-arm"
+    for f in ("gpu-b200.jsonl",):
+        p = s / "evidence" / f
+        p.write_text(p.read_text().replace("fp32-tf32-cueq", "opendde-arm"))
+    (s / "VERDICT.json").write_text(json.dumps(v).replace("fp32-tf32-cueq", "opendde-arm"))
+    with pytest.raises(SystemExit, match="codename"):
+        build.build(s, tmp_path / "out")

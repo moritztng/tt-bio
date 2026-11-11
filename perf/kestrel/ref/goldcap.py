@@ -85,8 +85,9 @@ class Capturer:
 
     def __init__(self, out_dir: Path, feature: str, seed: int, sha: str,
                  classes: list[str], per_module: int, records: Path, f64: bool = False,
-                 stop_when_done: bool = False):
+                 stop_when_done: bool = False, device: str = "cpu"):
         self.dir = out_dir / feature
+        self.device = device
         self.dir.mkdir(parents=True, exist_ok=True)
         self.feature = feature
         self.seed = seed
@@ -148,7 +149,7 @@ class Capturer:
         torch.save(payload, path)
         rec = {
             "feature": self.feature, "module": module, "cls": cls, "call": call,
-            "seed": self.seed, "upstream_sha": self.sha, "dtype": "float32", "device": "cpu",
+            "seed": self.seed, "upstream_sha": self.sha, "dtype": "float32", "device": self.device,
             "path": str(path), "bytes": path.stat().st_size, "sha256": _sha256(path),
             "overrides": self.overrides,
             "in_args": None, "in_kwargs": _describe(payload.get("batch")),
@@ -202,7 +203,7 @@ class Capturer:
                 "seed": self.seed,
                 "upstream_sha": self.sha,
                 "dtype": "float32",
-                "device": "cpu",
+                "device": self.device,
                 "path": str(path),
                 "bytes": path.stat().st_size,
                 "sha256": _sha256(path),
