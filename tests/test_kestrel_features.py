@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 
 _REPO = Path(__file__).resolve().parents[1]
 _MOL_DIR = os.path.expanduser("~/.boltz/mols")
@@ -95,6 +96,73 @@ def test_sampler_defaults_are_upstreams():
     from tt_bio.main import _resolve_recycling_steps, _resolve_sampling_steps
     assert _resolve_recycling_steps(None, "opendde-v2") == 10 and _resolve_recycling_steps(3, "opendde-v2") == 3
     assert _resolve_sampling_steps(None, "opendde-v2") == 200 and _resolve_sampling_steps(50, "opendde-v2") == 50
+    from tt_bio.main import DIFFUSION_SAMPLES, DIFFUSION_SAMPLES_DEFAULT
+    assert DIFFUSION_SAMPLES.get("opendde-v2", DIFFUSION_SAMPLES_DEFAULT) == 5   # batch_inference.py pred -e
+
+
+def test_tfg_guidance_help_names_opendde_v2():
+    """FLAG_READERS lets opendde-v2 read --use_tfg_guidance, so its help must say so."""
+    from tt_bio.main import predict
+    opt = next(o for o in predict.params if o.name == "use_tfg_guidance")
+    assert "opendde-v2" in opt.help
+
+
+@_needs_mols
+def test_distance_constraint_pair_form(tmp_path):
+    """The `pair` form (left/right selectors, min and max) lands symmetric on channels 0-2 and nowhere else."""
+    f = _feats(tmp_path, "sequences:\n  - protein: {id: [A, B], sequence: MKTAYIAKQR}\n"
+                         "distance_constraint:\n  pair:\n    - left: [{entity: 1, copy: 1, positions: [3]}]\n"
+                         "      right: [{entity: 1, copy: 2, positions: [3, 4]}]\n"
+                         "      min_distance: 4.0\n      max_distance: 12.0\n")
+    d = f["constraint_feature.distance"]
+    on = {(2, 12), (12, 2), (2, 13), (13, 2)}
+    assert {tuple(x) for x in d[..., 0].nonzero().tolist()} == on
+    for i, j in on:
+        assert d[i, j, 1].item() == 4.0 / 32 and d[i, j, 2].item() == 12.0 / 32
+    assert not d[..., 3:].any()
+
+
+def _mol2(mol, path):
+    """RDKit reads .mol2 but cannot write it: a Tripos file with explicit H and Kekule bonds."""
+    from rdkit import Chem
+    m = Chem.AddHs(mol, addCoords=True)
+    Chem.Kekulize(m, clearAromaticFlags=True)
+    c = m.GetConformer()
+
+    def sybyl(a):
+        s = a.GetSymbol()
+        if s == "C":
+            return "C.3" if a.GetHybridization() == Chem.HybridizationType.SP3 else "C.2"
+        if s == "N":
+            return "N.2" if any(b.GetBondTypeAsDouble() == 2 for b in a.GetBonds()) else "N.pl3"
+        return {"O": "O.2"}.get(s, s)
+    lines = ["@<TRIPOS>MOLECULE", "lig", f"{m.GetNumAtoms()} {m.GetNumBonds()} 0 0 0", "SMALL", "NO_CHARGES", "",
+             "@<TRIPOS>ATOM"]
+    for a in m.GetAtoms():
+        p = c.GetAtomPosition(a.GetIdx())
+        lines.append(f"{a.GetIdx() + 1} {a.GetSymbol()}{a.GetIdx() + 1} {p.x:.4f} {p.y:.4f} {p.z:.4f} {sybyl(a)} 1 LIG 0.0")
+    lines.append("@<TRIPOS>BOND")
+    lines += [f"{i + 1} {b.GetBeginAtomIdx() + 1} {b.GetEndAtomIdx() + 1} {int(b.GetBondTypeAsDouble())}"
+              for i, b in enumerate(m.GetBonds())]
+    path.write_text("\n".join(lines) + "\n")
+
+
+@_needs_mols
+@pytest.mark.parametrize("ext", [".mol", ".pdb", ".mol2"])
+def test_ligand_file_formats(tmp_path, ext):
+    """Upstream reads a ligand file as .sdf, .mol, .pdb or .mol2 (json_parser.lig_file_to_atom_info). The same
+    caffeine in each format featurizes to the .sdf's atoms, elements and reference conformer."""
+    from rdkit import Chem
+    sdf = _REPO / "tests/data/mol1_io/inputs/caffeine.sdf"
+    mol = next(iter(Chem.SDMolSupplier(str(sdf))))
+    out = tmp_path / f"caffeine{ext}"
+    {".mol": lambda: Chem.MolToMolFile(mol, str(out)), ".pdb": lambda: Chem.MolToPDBFile(mol, str(out)),
+     ".mol2": lambda: _mol2(mol, out)}[ext]()
+    ref, got = (_feats(tmp_path, _PROT + f"  - ligand: {{id: L, file: {p}}}\n") for p in (sdf, out))
+    lig = ref["is_ligand"].bool()
+    assert _ligand_atoms(got) == _ligand_atoms(ref) == 14
+    assert (got["ref_element"][lig] == ref["ref_element"][lig]).all()
+    assert torch.allclose(got["ref_pos"][lig], ref["ref_pos"][lig], atol=1e-3)
 
 
 # ---------------------------------------------------------------------------------------------- fold part
@@ -181,3 +249,49 @@ def _check_job(job):
 @pytest.mark.parametrize("feature", sorted(JOB))
 def test_feature_folds_like_upstream(feature):
     _check_job(JOB[feature])
+
+
+
+@_needs_mols
+def test_upstream_json_jobs_match_yaml(tmp_path):
+    """An upstream JSON job list (two jobs in one file, `count`, `modelSeeds`) stages one input per job and seed,
+    and each featurizes to the same model inputs as the equivalent YAML. Every tier-A fold on both arches read its
+    job this way (perf/kestrel/quality/tierA/*.json)."""
+    from tt_bio import protenix_json
+    jobs = [{"name": "homo", "modelSeeds": [3, 7],
+             "sequences": [{"proteinChain": {"sequence": "MKTAYIAKQR", "count": 2}},
+                           {"ligand": {"ligand": "CCD_ATP", "count": 1}}]},
+            {"name": "na", "sequences": [{"proteinChain": {"sequence": "MKTAYIAKQR", "count": 1}},
+                                         {"dnaSequence": {"sequence": "GATC", "count": 1}},
+                                         {"ion": {"ion": "MG", "count": 1}}]}]
+    src = tmp_path / "jobs.json"
+    src.write_text(json.dumps(jobs))
+    staged = protenix_json.stage(src, tmp_path / "staged", use_seeds_in_json=False, seeds=[0])
+    assert sorted(p.name for p in staged.glob("*.yaml")) == ["homo__seed_0.yaml", "na__seed_0.yaml"]
+    assert [j.seeds for j in protenix_json.read_jobs(src)] == [[3, 7], None]
+    assert protenix_json.job_seeds(protenix_json.read_jobs(src)[0], use_seeds_in_json=True) == [3, 7]
+    yamls = {"homo": "sequences:\n  - protein: {id: [A, B], sequence: MKTAYIAKQR}\n  - ligand: {id: C, ccd: ATP}\n",
+             "na": _PROT + "  - dna: {id: B, sequence: GATC}\n  - ligand: {id: C, ccd: MG}\n"}
+    for name, body in yamls.items():
+        got, want = _feats(tmp_path, staged / f"{name}__seed_0.yaml"), _feats(tmp_path, body)
+        assert got.keys() == want.keys(), name
+        for k in want:
+            assert torch.equal(torch.as_tensor(got[k]), torch.as_tensor(want[k])), (name, k)
+
+
+# ------------------------------------------------------------------------------------------- structure_to_json
+_S2J = os.environ.get("KESTREL_S2J")
+
+
+@pytest.mark.skipif(not _S2J, reason="set KESTREL_S2J to a perf/kestrel/features_s2j.sh output dir")
+def test_structure_to_json_matches_upstream():
+    """`tt-bio json` writes the JSON upstream's `opendde json` writes, for every input and option set, with
+    upstream's CCD and with tt-bio's shipped one."""
+    root = Path(_S2J)
+    ups = sorted(root.glob("up/*/*.json"))
+    assert len(ups) >= 15 and {p.parent.name for p in ups} >= {"x", "xassembly_id1", "xinclude_discont_poly_poly_bonds"}
+    for u in ups:
+        golden = json.loads(u.read_text())
+        assert golden and golden[0]["sequences"], u
+        for side in ("ttccd", "tt"):
+            assert json.loads((root / side / u.parent.name / u.name).read_text()) == golden, (side, u)

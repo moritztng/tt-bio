@@ -3327,9 +3327,10 @@ SAMPLING_STEPS = {"esmfold2": 100, "esmfold2-fast": 100, "rf3": 50}
 SAMPLING_STEPS_DEFAULT = 200
 SAMPLING_STEPS_EXECUTED = {100: 68, 50: 49}
 
-#: Structures per fold when --diffusion_samples is unset. mol1 is 5, `mol pred -e`'s default, so a
-#: plain `tt-bio predict --model mol1` writes the same five ranked samples upstream does.
-DIFFUSION_SAMPLES = {"mol1": 5}
+#: Structures per fold when --diffusion_samples is unset. mol1 and opendde-v2 are 5, their upstream CLIs'
+#: default (`mol pred -e`, `batch_inference.py pred -e`), so a plain `tt-bio predict` writes the same five
+#: ranked samples upstream does.
+DIFFUSION_SAMPLES = {"mol1": 5, "opendde-v2": 5}
 DIFFUSION_SAMPLES_DEFAULT = 1
 
 
@@ -3582,7 +3583,7 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
                    "stream (lossless; collapses per-step host dispatch). boltz2 only. "
                    "Default on for Blackhole, off elsewhere; reserves 0.2 GB of device memory.")
 @click.option("--use_tfg_guidance", is_flag=True,
-              help="opendde and opendde-abag. Guided sampling (OpenDDE 1.2.0): apply the input's "
+              help="opendde, opendde-abag and opendde-v2. Guided sampling (OpenDDE 1.2.0): apply the input's "
                    "`constraint:` block (contact pairs or an epitope) by moving the movable "
                    "chains as a rigid body during diffusion, plus physics restraints on every "
                    "step. See docs/constraint-guidance.md.")
