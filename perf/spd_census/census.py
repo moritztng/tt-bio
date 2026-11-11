@@ -372,5 +372,24 @@ for name, cyc, steps in FOLDS:
         aiclk_n=len(clk), aiclk_median=clk[len(clk) // 2] if clk else None, aiclk_min=clk[0] if clk else None,
         aiclk_max=clk[-1] if clk else None, maxrss_gb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1),
         metrics={k: metrics.get(k) for k in ("plddt", "ptm", "iptm", "n_residues", "msa_depth") if k in metrics})
+def _plain(v, depth=0):
+    """A stats container as JSON: tuple keys as strings, nested one level deep."""
+    if isinstance(v, dict):
+        return {str(k): (_plain(x, depth + 1) if depth < 2 else str(x)) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x, depth + 1) if depth < 2 else str(x) for x in v]
+    return v if isinstance(v, (int, float, bool, str)) or v is None else str(v)
+# Every module-level served/declined counter of the engine after the folds (warm + full): which fused kernels took
+# this model's shapes and which fell back, keyed by the clause that refused them where the counter records it.
+STATS = {}
+for mn, mod in list(sys.modules.items()):
+    if not mn.startswith("tt_bio.") or mod is None:
+        continue
+    for k, v in list(vars(mod).items()):
+        if k.isupper() and any(t in k for t in ("STATS", "REJECT", "DECLIN", "SERVED")) and isinstance(v, (dict, list)) and v:
+            pv = _plain(v)
+            if any(x not in (0, None, [], {}, "0") for x in (pv.values() if isinstance(pv, dict) else pv)):
+                STATS[f"{mn[7:]}.{k}"] = pv
+log(ev="stats", stats=STATS)
 log(ev="end")
 os._exit(0)
