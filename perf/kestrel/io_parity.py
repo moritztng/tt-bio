@@ -18,6 +18,16 @@ from tt_bio.kestrel.io import features_from_yaml  # noqa: E402
 from tt_bio import protenix_json  # noqa: E402
 
 
+def _geometry(o, g, uid):
+    """Largest change in any intra-residue atom-atom distance (upstream rotates each residue's conformer)."""
+    worst = 0.0
+    for u in uid.unique():
+        m = uid == u
+        worst = max(worst, float((torch.cdist(o[m].double(), o[m].double())
+                                  - torch.cdist(g[m].double(), g[m].double())).abs().max()))
+    return "exact" if worst < 1e-3 else f"geometry max {worst:.3g} A"
+
+
 def compare(ours: dict, gold: dict) -> dict:
     rows = {}
     for k, g in sorted(gold.items()):
@@ -27,7 +37,7 @@ def compare(ours: dict, gold: dict) -> dict:
         elif tuple(o.shape) != tuple(g.shape):
             rows[k] = f"shape {tuple(o.shape)} != {tuple(g.shape)}"
         elif k == "ref_pos":
-            rows[k] = "geometry-only"
+            rows[k] = _geometry(o, g, gold["ref_space_uid"])
         elif o.dtype != g.dtype:
             rows[k] = f"dtype {o.dtype} != {g.dtype}" + ("" if torch.equal(o.double(), g.double()) else " (values differ)")
         elif not torch.equal(o, g):
