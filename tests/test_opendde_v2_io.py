@@ -105,3 +105,10 @@ def test_unknown_residues_reduce_to_backbone_with_identity_hidden(tmp_path):
     assert f["template_aatype"][:, x + 1].eq(31).all()
     assert f["template_visibility_id"].unique().numel() == f["template_visibility_id"].numel()
     assert not f["template_token_mask"].any()
+
+
+def test_predict_resolves_opendde-v2_artifacts():
+    """`tt-bio predict --model opendde-v2` walks the weights registry before it folds; opendde-v2 has no checkpoint row
+    of its own but reads the shared molecule library, so the walk must know the model."""
+    from tt_bio import weights
+    assert [a.key for a in weights.artifacts_for("opendde-v2")] == ["mols"]
