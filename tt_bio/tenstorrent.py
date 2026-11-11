@@ -6632,17 +6632,40 @@ def _pair_bias_ln_reserve() -> int:
     return _PAIR_BIAS_LN_CONSUMER_RESERVE if _IS_SMALL_GRID else 0
 
 
-def _pair_bias_transpose_memory_config(t: ttnn.Tensor) -> ttnn.MemoryConfig:
-    """`_transpose_memory_config` for the ending transpose, with its consumer priced in bytes.
+# Static circular buffers per core of the pair `ttnn.layer_norm` that reads a transposed pair tensor,
+# by channel tiles. MEASURED on a Blackhole p300c with `perf/kestrel/ln_cb_need.py` (a known L1 filler
+# per bank, the largest that still lets the program be created), worst of bf16 gamma, fp32 gamma and
+# fp32 dest accumulation: 214 528 B at c 128 and 337 408 B at c 512; a c_z 512 fold's own throw read
+# 335 872. Linear in channel tiles between the two. The multiplicative gate above leaves at least
+# 292 352 B per core on this part, which covers c <= 256 and not c 512: a Kestrel refiner at 352 pair
+# tokens was admitted with 306 688 B free and its layer_norm threw.
+LN_CB_BASE = 173568
+LN_CB_PER_TILE = 10240
+
+
+def _ln_cb_reserve(channels: int) -> int:
+    """Bytes per core to keep free under an L1 pair tensor for a layer_norm over `channels`, 1.16x."""
+    return int(1.16 * (LN_CB_BASE + LN_CB_PER_TILE * -(-int(channels) // 32)))
+
+
+def _ln_transpose_memory_config(t: ttnn.Tensor) -> ttnn.MemoryConfig:
+    """`_transpose_memory_config` for a transpose whose consumer is a layer_norm over its channels.
+
+    L1 only if the multiplicative gate admits it AND the layer_norm's static circular buffers still
+    fit beside it. The second test is the restriction; the first keeps every shape it does not bind
+    on where it was. On Blackhole it binds only above c 256; on Wormhole `_pair_bias_ln_reserve` is
+    the larger floor and binds as before.
 
     `_transpose_memory_config`'s own `reserve_per_core` is deliberately not reused: there it is a
     RELAXATION, consulted only once the multiplicative test has already failed. Here the reserve
     has to restrict, and one parameter name cannot carry both meanings.
     """
-    reserve = _pair_bias_ln_reserve()
-    if not reserve:
-        return _transpose_memory_config(t)
-    return _l1_memory_config_if_it_fits(t, 1.0, reserve_per_core=reserve)
+    reserve = max(_pair_bias_ln_reserve(), _ln_cb_reserve(t.shape[-1]))
+    if (_transpose_memory_config(t).buffer_type == ttnn.BufferType.L1
+            and _l1_memory_config_if_it_fits(t, 1.0, reserve_per_core=reserve).buffer_type
+            == ttnn.BufferType.L1):
+        return ttnn.L1_MEMORY_CONFIG
+    return ttnn.DRAM_MEMORY_CONFIG
 
 
 def _pair_bias_ln_row_cap(width: int, channels: int, elem: int = 2) -> int:
@@ -12681,7 +12704,7 @@ def _pair_bias_from_z(z, ln_weight, ln_bias, bias_weight, compute_kernel_config,
         key = None
         if ending:
             key = (tuple(blk.padded_shape), str(blk.dtype))
-            mc = _pair_bias_transpose_memory_config(blk)
+            mc = _ln_transpose_memory_config(blk)
             if mc.buffer_type == ttnn.BufferType.L1 and key in _TRANSPOSE_L1_REFUSED:
                 mc = ttnn.DRAM_MEMORY_CONFIG
             blk = _pair_transpose(blk, mc)
@@ -13028,7 +13051,7 @@ class TriangleAttention(Module):
             def normed_rows(s, e):
                 blk = x[:, s:e, :] if self.ending else x[s:e, :, :]
                 if self.ending:
-                    blk = _pair_transpose(blk, _transpose_memory_config(blk))
+                    blk = _pair_transpose(blk, _ln_transpose_memory_config(blk))
                 return ttnn.layer_norm(
                     blk,
                     weight=self.layer_norm_weight,
@@ -13064,14 +13087,14 @@ class TriangleAttention(Module):
                 int(self.bias_weight.shape[-1]), tuple(COMPUTE_GRID_MAIN), transposed=True, pitch=pitch_ok,
                 bias_heads=bias_heads) if self.ending and fusable else None)
             if self.ending and fused is None:
-                # The DESTINATION stays DRAM here: this transpose's consumer is the layer_norm
-                # below, whose static circular buffers are 274 944 B per core at 768 aa and do not
-                # fit under a pair tensor that size. Norming first instead was tried and is worse
+                # The destination is L1 only where the layer_norm below still fits beside it
+                # (`_ln_transpose_memory_config`): its static circular buffers are 274 944 B per
+                # core at 768 aa and do not fit under a pair tensor that size. Norming first instead was tried and is worse
                 # still -- an L1-resident normed x fails `_common_ok` in the head-major qkv kernel
                 # (it requires a DRAM operand), so the projection falls back to `minimal_matmul`,
                 # which inherits L1 for its own 432 MB output and dies. What DOES apply is the L1
                 # staging route inside `_pair_transpose`: same DRAM result, 1.887x.
-                x = _pair_transpose(x, _transpose_memory_config(x),
+                x = _pair_transpose(x, _ln_transpose_memory_config(x),
                                     l1_stage_reserve=self.transpose_l1_reserve)
             # triatt_ln: the norm and the qkvgb projection as one kernel, the normed copy never
             # leaves L1. x stays the raw (or transposed) pair then, owned only when transposed here.
