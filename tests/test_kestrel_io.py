@@ -72,3 +72,36 @@ def test_selectors_follow_entity_copy_position(tmp_path):
 def test_distance_constraint_needs_pair_or_site():
     with pytest.raises(ValueError, match="pair and/or site"):
         distance_constraint_feature({"contact": []}, {}, [])
+
+
+@pytest.mark.skipif(not os.path.exists(_MOL_DIR), reason="needs bundled CCD mol library (~/.boltz/mols)")
+def test_unknown_residues_reduce_to_backbone_with_identity_hidden(tmp_path):
+    """Protein X / RNA N / DNA DN keep only their backbone atoms on the fixed reference, CA / C1' as the
+    distogram atom, no charge; template identity of X is UNK, as the drop's featurizer builds them."""
+    from tt_bio import protenix_json
+    from tt_bio.kestrel.io import features_from_yaml
+    from tt_bio.kestrel.unknown import BACKBONE, UNK_DNA, UNK_PROTEIN, UNK_RNA, atom_names
+
+    job = {"name": "unk", "sequences": [{"proteinChain": {"sequence": "MKXAY", "count": 1}},
+                                        {"rnaSequence": {"sequence": "AUNG", "count": 1}},
+                                        {"dnaSequence": {"sequence": "ATNC", "count": 1}}]}
+    src = tmp_path / "in.json"
+    src.write_text(json.dumps([job]))
+    yaml_path = next(protenix_json.stage(src, tmp_path / "staged").glob("*.yaml"))
+    f = features_from_yaml(yaml_path, mol_dir=_MOL_DIR)
+    names = atom_names(f)
+    rt = f["restype"].argmax(-1)
+    for unk in (UNK_PROTEIN, UNK_RNA, UNK_DNA):
+        (tok,) = (rt == unk).nonzero().flatten().tolist()
+        atoms = (f["atom_to_token_idx"] == tok).nonzero().flatten()
+        spec, ref, rep = BACKBONE[unk]
+        assert tuple(names[a] for a in atoms) == spec
+        assert torch.allclose(f["ref_pos"][atoms], ref)
+        assert f["ref_charge"][atoms].eq(0).all()
+        assert f["distogram_rep_atom_mask"][atoms].tolist() == [int(n == rep) for n in spec]
+        assert f["msa"][0, tok] == unk
+    x = (rt == UNK_PROTEIN).nonzero().item()
+    assert f["template_aatype"][:, x].eq(UNK_PROTEIN).all()
+    assert f["template_aatype"][:, x + 1].eq(31).all()
+    assert f["template_visibility_id"].unique().numel() == f["template_visibility_id"].numel()
+    assert not f["template_token_mask"].any()

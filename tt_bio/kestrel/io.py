@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import torch
+
 
 def read_distance_constraint(path):
     """The input's top-level ``distance_constraint:`` block, or None (upstream's JSON field unchanged)."""
@@ -13,6 +15,30 @@ def read_distance_constraint(path):
         return None
     import yaml
     return (yaml.safe_load(path.read_text()) or {}).get("distance_constraint")
+
+
+# the dtypes upstream's data_type_transform leaves these in (tt-bio builds them float; the values are equal)
+_UPSTREAM_INT = ("ref_element", "ref_charge", "ref_atom_name_chars", "ref_mask", "distogram_rep_atom_mask")
+
+
+def kestrel_features(feats: dict, *, upstream_dtypes: bool = False) -> dict:
+    """Kestrel's additions to a build_complex_features dict, in place: the unknown-residue rule
+    (tt_bio.kestrel.unknown) and, with dummy templates, the template provenance keys its template
+    embedder reads (distinct negative visibility ids, no visible token: no two dummy slots share a
+    frame). ``upstream_dtypes`` casts the integer-valued atom features to upstream's int64."""
+    from .unknown import sanitize_unknown_residues
+
+    sanitize_unknown_residues(feats)
+    if "template_visibility_id" not in feats and "template_aatype" in feats:
+        t, n = feats["template_aatype"].shape
+        if "template_distogram" not in feats or not feats["template_distogram"].any():
+            feats["template_visibility_id"] = -1 - torch.arange(t * n, dtype=torch.long).reshape(t, n)
+            feats["template_token_mask"] = torch.zeros(t, n, dtype=torch.bool)
+    if upstream_dtypes:
+        for k in _UPSTREAM_INT:
+            if k in feats:
+                feats[k] = feats[k].round().long()
+    return feats
 
 
 def features_from_yaml(path, *, mol_dir=None, conformer_table=None) -> dict:
@@ -33,6 +59,7 @@ def features_from_yaml(path, *, mol_dir=None, conformer_table=None) -> dict:
                                    chain_ids=[c for c, *_r in chains], bonds=bonds,
                                    modifications=[m for *_x, m in chains],
                                    conformer_table=conformer_table, template_all_gap=True)
+    kestrel_features(feats, upstream_dtypes=True)
     feats.update(build_structural_token_features(feats))
     spec = read_distance_constraint(path)
     if spec is not None:
