@@ -334,18 +334,36 @@ def out_proj(gated, w, ckc, dtype, memory_config=None):
     """
     if _taping():
         return None   # no backward for `generic_op`; the composed ops run instead
-    from .tenstorrent import _mm_block_for, COMPUTE_GRID_MAIN
+    from .tenstorrent import _mm_block_for, COMPUTE_GRID_MAIN, describe_l1_clash
     B, H, S, D = (int(d) for d in gated.shape)
     pad = [int(d) for d in gated.padded_shape]
+    key = (tuple(pad), tuple(w.shape), str(dtype))
+    if key in OUT_L1_REFUSED:
+        memory_config = None
     dev = gated.device()
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([B, S, int(w.shape[-1])]), dtype, ttnn.TILE_LAYOUT, dev,
         memory_config if memory_config is not None else ttnn.DRAM_MEMORY_CONFIG)
-    G.generic_minimal_matmul(
-        dev, gated, w, out, (_mm_block_for(w), tuple(COMPUTE_GRID_MAIN)),
-        G.ckc_args(ckc), {"HEAD_MAJOR_IN0_MT": pad[-2] // TILE}, KERNEL_DIR,
-        m_k=(pad[0] * pad[-2], H * D), guard="tri")
+    try:
+        G.generic_minimal_matmul(
+            dev, gated, w, out, (_mm_block_for(w), tuple(COMPUTE_GRID_MAIN)),
+            G.ckc_args(ckc), {"HEAD_MAJOR_IN0_MT": pad[-2] // TILE}, KERNEL_DIR,
+            m_k=(pad[0] * pad[-2], H * D), guard="tri")
+    except RuntimeError as e:
+        # The caller sizes an L1 destination by the output alone. Where the output fits but this
+        # program's circular buffers then do not (opendde-v2, c_z 512, 256 tokens on BH: the CB
+        # region ran 197 KB a core into the resident output), the device refuses at compile and
+        # the class writes DRAM from then on: same bytes, another address.
+        if memory_config is None or describe_l1_clash(e) is None:
+            raise
+        ttnn.deallocate(out)
+        OUT_L1_REFUSED.add(key)
+        return out_proj(gated, w, ckc, dtype)
     return out
+
+
+# out_proj classes (padded input, weight shape, dtype) whose L1 destination the device refused.
+OUT_L1_REFUSED: set = set()
 
 
 # --- the whole tail in one program: gate, `out` projection and residual -----------------------------
