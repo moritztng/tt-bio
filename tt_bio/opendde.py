@@ -766,7 +766,8 @@ class OpenDDE:
     @under_levers
     def fold(self, feats, *, n_step=20, n_cycles=2, seed=None, n_sample=1,
              return_confidence=False, progress_fn=None, trace=False, dump_fn=None,
-             max_parallel_samples=None, distogram=False, guidance=None, trunk_cache=None):
+             max_parallel_samples=None, distogram=False, guidance=None, trunk_cache=None,
+             return_logits=False):
         """End-to-end residue-to-structure co-fold. feats: a tt_bio.protenix_data-style
         residue-token feature dict (as tt_bio.protenix.Protenix.fold consumes -- e.g.
         tt_bio.protenix_data.build_complex_features for a single protein chain).
@@ -893,7 +894,8 @@ class OpenDDE:
             # Residue-axis confidence (select_pair_output_branch(pair_output_space="residue")):
             # s_inputs/s_trunk/z_trunk are the step-1 pre-expansion tensors, `feats` the
             # original residue-level dict -- identical call shape to Protenix.fold's.
-            confs = P._confidences(s_inputs, s_trunk, hostlane.done(z_trunk), z_base, list(coords), feats)
+            confs = P._confidences(s_inputs, s_trunk, hostlane.done(z_trunk), z_base, list(coords), feats,
+                                   keep_logits=return_logits)  # upstream's output layout reads these
             if distogram:
                 # Upstream's DistogramHead on the same residue-axis trunk pair
                 # (compute_distogram_contact_probs reads select_pair_output_branch's pair_z):
