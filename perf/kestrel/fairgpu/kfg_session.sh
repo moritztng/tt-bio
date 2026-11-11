@@ -147,7 +147,15 @@ if x.get("actual_status")=="running":
     [ -n "$S" ] && break
     sleep 30
   done
-  [ -z "$S" ] && { destroy $I "no ssh: intended_status=$(state $I)"; continue; }
+  # Three boxes on host 447869 died here with nothing on record (11-11). Keep one verbose attempt per route and the
+  # box's own log, so the next death says whether it was the key, the port or the image.
+  if [ -z "$S" ]; then
+    { echo "== $I routes: ${ROUTES:-none}"
+      while read -r PORT HOST; do [ -z "${PORT:-}" ] && continue; echo "== ssh -v -p $PORT root@$HOST"
+        timeout 40 ssh -v -o StrictHostKeyChecking=no -o BatchMode=yes -o ConnectTimeout=15 -p $PORT root@$HOST true 2>&1 | tail -25
+      done <<< "${ROUTES:-}"
+      echo "== vastai logs $I"; timeout 60 $V logs $I --tail 30 2>&1; } > $OUT/nossh-$I.log 2>&1
+    destroy $I "no ssh: intended_status=$(state $I), see nossh-$I.log"; continue; fi
   W=$(timeout 30 $S "nvidia-smi -i ${SMI_GPU:-0} --query-gpu=power.limit --format=csv,noheader,nounits" 2>/dev/null | head -1 | cut -d. -f1)
   log "$I up at $HOST:$PORT, power limit ${W:-?} W"
   # Some hosts set a lower limit than the board allows. Raising it is free if the container may (session 2 lost six
