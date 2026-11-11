@@ -19,7 +19,7 @@ for f in k256_5sak.json k512_9fm7.json; do
   for arm in off on; do
     if [ $arm = off ]; then L="$BH-trimul_t2w"; else L="$BH+trimul_t1_c512"; fi
     echo "$L" > $OUT/levers-$arm.txt
-    TT_BIO_LEVERS="$L" TT_VISIBLE_DEVICES=$card TT_BIO_LEASE_CARDS=2,$card TT_BIO_LEASE_HOLDER=worker:kestrel-trimul512 \
+    TT_BIO_LEVERS="$L" TT_VISIBLE_DEVICES=$card TT_BIO_LEASE_CARDS=$card TT_BIO_LEASE_HOLDER=worker:kestrel-trimul512 \
       timeout 5400 $PY $WT/perf/mol1/fair/run.py --model kestrel --input $f --size $sz --chips $card --part dev \
       --arm trimul512-$arm --out $OUT/$arm-$sz --rounds 5 --max-attempts 7 --firmware 19.11.0.0 --checkpoint $CK \
       --frozen-msa --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 > $OUT/$arm-$sz.log 2>&1
