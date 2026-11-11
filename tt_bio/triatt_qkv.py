@@ -445,10 +445,22 @@ def _tail_ok(o, g, w, resid, bias=None):
         if not (_dram_tile_bf16(resid) and pz[-3:] == [po[0], po[2], int(w.shape[-1])]
                 and all(d == 1 for d in pz[:-3])):
             return False
-    from .tenstorrent import _l1_bank_bytes
     kt, nt = po[1], int(w.shape[-1]) // TILE
-    tiles = kt * nt + 5 * kt + (8 if TAIL_KB1 else 7) * nt + (nt if bias is not None else 0)
-    return tiles * G.tile_bytes(ttnn.bfloat16) <= 0.6 * _l1_bank_bytes()
+    return tail_cb_bytes(kt, nt, bias is not None) <= _free_l1(o.device())
+
+
+def tail_cb_bytes(kt, nt, biased=False):
+    """L1 bytes per core of `_build_tail`'s circular buffers without `resid_t` (Wo resident, kt x nt tiles)."""
+    return (kt * nt + 5 * kt + (8 if TAIL_KB1 else 7) * nt + (nt if biased else 0)) * G.tile_bytes(ttnn.bfloat16)
+
+
+def _free_l1(dev):
+    """Largest free L1 block per bank right now: the CBs sit below every live L1 buffer, so this, not a fixed
+    fraction of the bank, is what they may take. 0.6 of a Blackhole bank (877 KB) refused the 16-head x 512
+    tail (950 KB) on a device with the room, and the call fell back to a gate multiply, an unpitch copy and a
+    separate out projection."""
+    lcf = ttnn.get_memory_view(dev, ttnn.BufferType.L1).largest_contiguous_bytes_free_per_bank
+    return min(lcf) if isinstance(lcf, (list, tuple)) else lcf
 
 
 #: id(bias) -> (bias, its [32, N] tile tensor with every row the bias). Holds the bias so a recycled
