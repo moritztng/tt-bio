@@ -32,7 +32,8 @@ for cid, f in sorted(idx["cases"].items()):
     if cid in idx.get("headline_only", ()) or (sub is not None and cid not in sub):  # GPU-only set / not in the subset
         continue
     flag = {"default": "", "use_msa_false": "--single_sequence", "use_template_true": "--use_template",
-            "use_rna_msa_true": "--use_rna_msa", "use_tfg_guidance_true": "--use_tfg_guidance"}
+            "use_rna_msa_true": "--use_rna_msa", "use_tfg_guidance_true": "--use_tfg_guidance",
+            "ligand_as_smiles": "", "ligand_as_sdf_file": ""}  # the ligand variant is in the input bytes
     print(f, " ".join(flag[r] for r in rec.get(cid, "default").split("+")))
 PY
 )
