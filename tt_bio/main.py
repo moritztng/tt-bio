@@ -149,7 +149,7 @@ _MODEL_RESULTS_PREFIX = {
     "openbind": "openbind_results",
     "opendde": "opendde_results",
     "opendde-abag": "opendde_results",
-    "kestrel": "kestrel_results",
+    "opendde-v2": "opendde_v2_results",
     "rf3": "rf3_results",
     "af2ig": "af2ig_results",
 }
@@ -168,7 +168,14 @@ OF3_FAMILY = ("openfold3", "openbind")
 
 # The OpenDDE engine (tt_bio.opendde): the public checkpoints and Kestrel, its wider variant with a
 # distance-constraint input. Anything that means "rides the OpenDDE worker path" reads this.
-OPENDDE_FAMILY = ("opendde", "opendde-abag", "kestrel")
+OPENDDE_FAMILY = ("opendde", "opendde-abag", "opendde-v2")
+# Pre-release codename of `opendde-v2`, accepted wherever a model id enters so runs written against it keep working.
+MODEL_ALIASES = {"kestrel": "opendde-v2"}
+
+
+def canonical_model(model):
+    """The model id a possibly aliased id names."""
+    return MODEL_ALIASES.get(model, model)
 
 # Protenix: two ByteDance releases, one implementation. protenix-v1 is upstream's v0.5.0
 # base checkpoint (c_z 128, 4 MSA blocks, no template pairformer stack, N_cycle 4);
@@ -3285,7 +3292,7 @@ RECYCLING_STEPS = {
     "mol1": 20,
     "opendde": 10,
     "opendde-abag": 10,
-    "kestrel": 10,
+    "opendde-v2": 10,
     "esmfold2": 10,
     "esmfold2-fast": 10,
     "rf3": 10,
@@ -3624,7 +3631,7 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
 @click.option("--controller", default=None, help="Submit to a running `tt-bio controller` at URL (e.g. http://127.0.0.1:8765) instead of starting a scheduler for this run. Compute comes from its workers.")
 @click.option("--run-id", "run_id", default=None, help="Use this run id on the controller (lets the submitter cancel the run later). Requires --controller.")
 @click.option("--owner", "owner", default=None, help="Opaque fairness key (e.g. a hashed session id) the controller uses to fair-share devices across users. Requires --controller.")
-@click.option("--model", type=click.Choice(list(PREDICT_MODELS)), default="boltz2", show_default=True,
+@click.option("--model", type=click.Choice(list(PREDICT_MODELS) + list(MODEL_ALIASES)), default="boltz2", show_default=True,
               help="Structure model. boltz2: MSA + Pairformer (MSA-dependent; MSA on by default). "
                    "esmfold2: ESMC-6B + 48-block trunk + diffusion (single-sequence; optional MSA). "
                    "esmfold2-fast: lighter 24-block checkpoint (single-sequence, no MSA encoder). "
@@ -3683,6 +3690,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
         1   every target failed
         2   some targets failed, some folded
     """
+    model = canonical_model(model)
     # Refuse a size this model is MEASURED not to fold, before anything opens a device. Placed
     # ahead of the model branch so both routes are covered by one call: past this point predict
     # forks into the scheduler path and the Boltz-2 path, and guarding each separately is how one
@@ -3818,7 +3826,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 f"on the card; --model boltz2 is the one model with a CPU/GPU path."
             )
         for n, on in [("--use_potentials", use_potentials),
-                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY))]:
+                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY, "opendde-v2"))]:
             if on:
                 click.secho(f"Note: --model {model} does not read {n}; ignoring it", fg="yellow")
         # --max_msa_seqs left at its default means "the depth this model already uses", not
