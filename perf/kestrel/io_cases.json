@@ -1,0 +1,28 @@
+[
+ {"name": "prot_mod_dna_rna", "sequences": [
+   {"proteinChain": {"sequence": "MKTAYIAKQRQISFVKSHFSRQGX", "count": 1, "modifications": [{"ptmType": "CCD_SEP", "ptmPosition": 14}]}},
+   {"dnaSequence": {"sequence": "GATTACAN", "count": 1, "modifications": [{"modificationType": "CCD_6MA", "basePosition": 2}]}},
+   {"rnaSequence": {"sequence": "GGACUAGCN", "count": 1, "modifications": [{"modificationType": "CCD_PSU", "basePosition": 5}]}}]},
+ {"name": "homodimer_ccd_ion", "sequences": [
+   {"proteinChain": {"sequence": "ACDEFGHIKLMNPQRSTVWY", "count": 2}},
+   {"ligand": {"ligand": "CCD_ATP", "count": 1}},
+   {"ion": {"ion": "MG", "count": 2}}]},
+ {"name": "smiles", "sequences": [
+   {"proteinChain": {"sequence": "GSHMLEDPKRVGC", "count": 1}},
+   {"ligand": {"ligand": "CC(=O)Oc1ccccc1C(=O)O", "count": 1}}]},
+ {"name": "ligand_file", "sequences": [
+   {"proteinChain": {"sequence": "GSHMLEDPKRVG", "count": 1}},
+   {"ligand": {"ligand": "FILE_${DROP}/examples/ligands/compounds-3d-R.sdf", "count": 1}}]},
+ {"name": "glycan_covalent", "sequences": [
+   {"proteinChain": {"sequence": "MKTANVTAKQRG", "count": 1}},
+   {"ligand": {"ligand": "CCD_NAG_NAG", "count": 1}}],
+  "covalent_bonds": [{"entity1": "1", "position1": "5", "atom1": "ND2", "entity2": "2", "position2": "1", "atom2": "C1"}]},
+ {"name": "distance_constraint", "sequences": [
+   {"proteinChain": {"sequence": "MKTAYIAKQRQISFVKSHFSRQG", "count": 2}},
+   {"ligand": {"ligand": "CCD_ATP", "count": 1}},
+   {"dnaSequence": {"sequence": "GATTACA", "count": 1}}],
+  "distance_constraint": {
+   "site": [{"source": [{"entity": 2}], "site": [{"entity": 1, "copy": 1, "positions": [3, 4, 7]}], "max_distance": 10.0}],
+   "pair": [{"left": [{"entity": 1, "copy": 2, "positions": [9]}], "right": [{"entity": 3, "positions": [2, 3]}], "min_distance": 4.0, "max_distance": 9.0},
+            {"left": [{"entity": 1, "copy": 1, "positions": [20]}], "right": [{"entity": 1, "copy": 2, "positions": [20]}], "max_distance": 12.0}]}}
+]
