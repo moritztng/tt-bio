@@ -1,10 +1,10 @@
 """The 24-block token DiT on the device vs an upstream float64 golden (perf/kestrel, card-bound).
 
-usage: python perf/kestrel/dit_parity.py <checkpoint> <golden.pt>
+usage: python perf/kestrel/dit_parity.py <checkpoint> <golden.pt> [fp32]
 The golden is a kestrel-ref capture of `diffusion_module.diffusion_transformer` (kwargs a [M, N, 768],
 s [M, N, c_s], z = LN(pair_z) channel-first [c_z, N, N], extra_attn_bias [N, N]; output_f64 a).
 It runs through the model's own per-fold bias path (_dit_z_device, _dit_block_biases) and _token_dit_device,
-on a DiffusionModule built the way OpenDDE builds it (bf16 diffusion), under the serving lever set of this arch.
+on a DiffusionModule built the way OpenDDE builds it (bf16 diffusion; `fp32` lifts the pin), under the serving lever set of this arch.
 _dit_z_device layer-norms its input again; LN is idempotent to fp32 eps, so passing LN(pair_z) is exact."""
 import sys
 import torch
@@ -37,11 +37,11 @@ def main():
     levers = OD.NORMAL_LEVERS if _TT.is_wormhole() else OD.BH_NORMAL_LEVERS
     with _TT.levers(_TT.model_levers(levers, levers, spec=None)):
         dm = PX.DiffusionModule({k[len(P):]: v for k, v in shared.items() if k.startswith(P)}, dev, ckc,
-                                diffusion_fp32=False)
+                                diffusion_fp32=sys.argv[3:4] == ["fp32"])
         biases = dm._dit_block_biases(dm._dit_z_device(zp), kw.get("extra_attn_bias"))
         out = dm._token_dit_device(dm._up_dit(a), dm._up_dit(s), biases, N)
     o = torch.Tensor(ttnn.to_torch(out)).reshape(M, N, -1)
-    print("arch", "wh" if _TT.is_wormhole() else "bh", "dit blocks", dm.DIT_BLOCKS, "M", M, "N", N)
+    print("arch", "wh" if _TT.is_wormhole() else "bh", "dit blocks", dm.DIT_BLOCKS, "M", M, "N", N, "dtype", dm._dit_dtype)
     print("a", rel(o, gold["output_f64"]))
 
 
