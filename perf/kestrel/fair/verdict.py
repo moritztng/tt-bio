@@ -21,6 +21,8 @@ deck auto-publishes and the model is embargoed (charter EMBARGO 7).
 import argparse
 import importlib.util
 import json
+import re
+import tempfile
 import statistics
 import subprocess
 import time
@@ -106,6 +108,9 @@ def main():
     ap.add_argument("--runs", nargs="+", required=True)
     ap.add_argument("--state", default="/home/moritz/.coworker/state/kestrel")
     ap.add_argument("--repo", required=True, help="a tt-bio clone that has origin/main and conf/kestrel fetched")
+    ap.add_argument("--gpu-ungraded", nargs="*", default=[],
+                    help="raw B200 runs.jsonl of arms not yet graded into evidence; a faster one caps the claim "
+                         "(GPU at its best) until fair-gpu grades it in or rejects it")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
     state = Path(a.state)
@@ -114,12 +119,17 @@ def main():
     tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF,
                              lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS)
     gpu = M.gpu_side(state / "evidence" / "gpu-b200.jsonl")
+    ungraded = ungraded_gpu(a.gpu_ungraded)
 
     sizes = {}
     for s in SIZES:
         g = gpu.get(s)
         cell = {"b200": g and {k: g[k] for k in ("arm", "batch", "session", "gpu", "predictions_per_s", "min", "max",
                                                   "batches", "clock_mhz", "short")}}
+        u = ungraded.get(s)
+        u = u if u and g and u["predictions_per_s"] > g["predictions_per_s"] else None
+        if u:
+            cell["b200_ungraded"] = {k: u[k] for k in ("arm", "session", "predictions_per_s", "batches", "short")}
         for arch, plat in PLATFORM.items():
             t = tt.get(arch, {}).get(s)
             if not t:
@@ -128,9 +138,13 @@ def main():
             if g and not g["short"] and plat in usd and "dgx_b200" in usd:
                 c["ratio"] = round((t["predictions_per_s"] / t["chips"] / usd[plat])
                                    / (g["predictions_per_s"] / usd["dgx_b200"]), 3)
+                if u:
+                    c["ratio_vs_ungraded"] = round(c["ratio"] * g["predictions_per_s"] / u["predictions_per_s"], 3)
             cell[plat] = c
         sizes[str(s)] = cell
-    ratios = [sizes[str(s)].get(p, {}).get("ratio") for s in SIZES for p in PLATFORM.values()]
+    # a faster ungraded B200 arm caps the claim: PASS needs the bar against it too
+    ratios = [min(c["ratio"], c.get("ratio_vs_ungraded", c["ratio"])) if c.get("ratio") is not None else None
+              for c in (sizes[str(s)].get(p, {}) for s in SIZES for p in PLATFORM.values())]
     verdict = ("PASS" if min(ratios) >= BAR else "FAIL") if all(r is not None for r in ratios) else "INCOMPLETE"
     written = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     old = json.loads((state / "VERDICT.json").read_text()) if (state / "VERDICT.json").exists() else {}
@@ -171,6 +185,20 @@ def main():
     print(fair)
 
 
+def ungraded_gpu(paths):
+    """Fastest warm rate per protocol size over raw B200 runs.jsonl files. Raw lines name the input, not the size;
+    only the protocol inputs k<size>_<pdb> count (show_* demo inputs share a token count, not the work)."""
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as f:
+        for path in paths:
+            for line in Path(path).read_text().splitlines():
+                r = json.loads(line) if line.strip() else {}
+                m = re.fullmatch(r"k(\d+)_\w+", str(r.get("input", "")))
+                if r.get("kind") == "warm" and m:
+                    f.write(json.dumps(r | {"size": int(m.group(1))}) + "\n")
+        f.flush()
+        return M.gpu_side(f.name)
+
+
 def fair_md(v):
     u = v["usd_per_chip"]
     L = ["# KESTREL fair number: Wormhole Galaxy and Blackhole against one B200", "",
@@ -186,12 +214,17 @@ def fair_md(v):
             L.append(f"| {s} | {plat} | " + (" | ".join(str(x) for x in (
                 f"{t['predictions_per_s']} ({t['min']}-{t['max']}, {t['rounds']})", f"{t['chips']} x {t['batch']}",
                 "/".join(str(x) for x in t["aiclk_mhz"]), t["foreign_cores_median"], t["host"], t["board_type"] or "", t["sha"][:9],
-                t["firmware"], t.get("ratio", ""))) if t else "not measured | | | | | | | |") + " |")
+                t["firmware"], f"{t.get('ratio', '')}" + (f" ({t['ratio_vs_ungraded']} vs ungraded)"
+                                                          if "ratio_vs_ungraded" in t else ""))) if t else "not measured | | | | | | | |") + " |")
         g = c["b200"]
         L.append(f"| {s} | b200 | " + (f"{g['predictions_per_s']} ({g['min']}-{g['max']}, {g['batches']}"
                                        f"{', short' if g['short'] else ''}) | K={g['batch']}, {g['arm']} | "
                                        f"SM {g['clock_mhz']} | | {g['session']} | | | | |" if g else
                                        "not measured | | | | | | | | |"))
+        u = c.get("b200_ungraded")
+        if u:
+            L.append(f"| {s} | b200 ungraded | {u['predictions_per_s']} ({u['batches']}{', short' if u['short'] else ''})"
+                     f" | {u['arm']} | | | {u['session']} | | | | caps the claim until graded |")
     L += ["", f"TT measure rounds rejected: {v['tt_rejected_measure_rounds'] or 'none'}."]
     L += [f"* `{Path(raw).parent.name}/{Path(raw).name}`: {why}" for raw, why in sorted(v.get("tt_void_runs", {}).items())]
     return "\n".join(L) + "\n"
