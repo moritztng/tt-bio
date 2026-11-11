@@ -1771,6 +1771,10 @@ class _WorkerState:
             from tt_bio.protenix_msa import features_from_sidecar
             feats.update(features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
                                                use_rna_msa=bool(cfg.get("use_rna_msa"))))
+        if side and side.get("templates") and cfg.get("use_template"):
+            # the job's templatesPath hits under --use_template; without it upstream OpenDDE keeps its all-gap slots
+            from tt_bio import protenix_templates_json as ptj
+            feats.update(ptj.features_from_sidecar(feats, chains, side, True))
         if model == "kestrel":                         # X / N / DN reduced to backbone, identity hidden
             from tt_bio.kestrel.io import kestrel_features
             kestrel_features(feats)

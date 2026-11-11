@@ -49,7 +49,7 @@ def kestrel_features(feats: dict, *, upstream_dtypes: bool = False) -> dict:
 
 
 def features_from_yaml(path, *, mol_dir=None, conformer_table=None, msa_dir=None,
-                       use_rna_msa: bool = False) -> dict:
+                       use_rna_msa: bool = False, template_root=None) -> dict:
     """Single-sequence features for one YAML input, the way the worker builds them, flattened like upstream's dict
     (``constraint_feature.distance`` when the input has a distance_constraint). ``conformer_table`` is upstream's own
     reference conformers (protenix_data.load_conformer_table of its CCD pickle), as Mol-1 reads them."""
@@ -79,6 +79,11 @@ def features_from_yaml(path, *, mol_dir=None, conformer_table=None, msa_dir=None
         from tt_bio.worker import _with_searched
         feats.update(features_from_sidecar(feats, chains, _with_searched(side, chains, specs, paired),
                                            use_rna_msa=use_rna_msa))
+    if side and template_root is not None and side.get("templates"):
+        # the job's templatesPath hits, featurized by upstream's hit featurizer (mmCIFs, release dates under the root)
+        from tt_bio import protenix_templates_json as ptj
+        feats.update(ptj.features_from_sidecar(feats, chains, side, True,
+                                               featurizer=ptj.hit_featurizer(str(template_root), fetch_remote=False)))
     kestrel_features(feats, upstream_dtypes=True)
     spec = read_distance_constraint(path)
     if spec is not None:
