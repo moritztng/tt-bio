@@ -97,3 +97,17 @@ def test_control_voids(tmp_path):
     assert "far side" in void(V, tmp_path, run + controls("s")[:3])[raw]
     other = [r | {"raw": "/q/" + r["raw"].rsplit("/", 1)[1]} for r in controls("s")]  # controls of another session
     assert "either side" in void(V, tmp_path, run + other)[raw]
+
+
+def test_ungraded_gpu_reads_protocol_inputs_only(tmp_path):
+    """Raw B200 lines carry the input name, not the size; a show_* demo at the same token count is not the work."""
+    m = load()
+    warm = {"kind": "warm", "arm": "bf16-cueq", "batch": 1, "session": "s", "predictions": 1}
+    raw = [warm | {"input": "k256_5sak", "wall_s": w} for w in (9.5, 9.6, 9.5, 9.5, 9.6)]
+    raw += [warm | {"input": "show_5sak", "wall_s": 3.0, "n_tokens": 256}] * 5
+    raw += [{"kind": "cold", "input": "k512_9fm7", "wall_s": 40.0, "predictions": 1}]
+    f = tmp_path / "runs.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in raw))
+    u = m.ungraded_gpu([f])
+    assert set(u) == {256} and u[256]["arm"] == "bf16-cueq"
+    assert u[256]["predictions_per_s"] == pytest.approx(1 / 9.5, rel=1e-4) and not u[256]["short"]
