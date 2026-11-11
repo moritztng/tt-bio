@@ -387,6 +387,24 @@ OPENDDE_CONFIG = dict(
 )
 
 
+def opendde_config(state_dict):
+    """The widths and head counts of an OpenDDE-family checkpoint, read off its weights.
+
+    OPENDDE_CONFIG is what opendde.pt reads as. Wider checkpoints of the same graph change
+    c_s, c_z and the head counts that follow from them; reading them here means a width the
+    caller passes can never disagree with the weights it passes alongside."""
+    sinit = state_dict["linear_no_bias_sinit.weight"]
+    rb0 = "structural_token_refiner.blocks.0."
+    return dict(
+        OPENDDE_CONFIG,
+        c_s=int(sinit.shape[0]), c_s_inputs=int(sinit.shape[1]),
+        c_z=int(state_dict["layernorm_z_cycle.weight"].shape[0]),
+        pairformer_tri_heads=int(state_dict["pairformer_stack.blocks.0.tri_att_start.linear.weight"].shape[0]),
+        refiner_tri_heads=int(state_dict[rb0 + "tri_att_start.linear.weight"].shape[0]),
+        refiner_att_heads=int(state_dict[rb0 + "attention_pair_bias.linear_nobias_z.weight"].shape[0]),
+    )
+
+
 def load_opendde_checkpoint(path=None, *, abag=False):
     """Load an OpenDDE checkpoint to a flat ``{name: tensor}`` state_dict (``module.``
     prefix stripped, untrusted weights read with ``weights_only=True``). ``path=None``
@@ -409,19 +427,22 @@ def route_opendde_weights(state_dict):
         (the names match ``StructuralTokenExpander``'s consumed keys 1:1).
       - ``refiner``  : ``structural_token_refiner.*`` -> N x ``remap_pairformer_block``
         (the reused Protenix-v2 pairformer-block remap; the refiner IS a PairformerStack).
+      - ``constraint``: ``constraint_embedder.*`` (prefix stripped), empty on checkpoints
+        without a constraint embedder.
       - ``shared``   : everything else -> the Protenix-v2-family graph, keys byte-identical
         to protenix-v2.pt, so it feeds the existing ``protenix.Protenix`` stack unchanged.
 
-    Returns ``dict(expander=..., refiner=..., refiner_blocks=int, shared=...)``.
+    Returns ``dict(expander=..., refiner=..., refiner_blocks=int, constraint=..., shared=...)``.
     """
     import re
     import tt_bio.protenix_weights as PW
-    EP, RP = "structural_token_expander.", "structural_token_refiner."
+    EP, RP, CP = "structural_token_expander.", "structural_token_refiner.", "constraint_embedder."
     exp = {k[len(EP):]: v for k, v in state_dict.items() if k.startswith(EP)}
     ref_raw = {k: v for k, v in state_dict.items() if k.startswith(RP)}
+    con = {k[len(CP):]: v for k, v in state_dict.items() if k.startswith(CP)}
     shared = {k: v for k, v in state_dict.items()
-              if not k.startswith(EP) and not k.startswith(RP)}
-    assert len(exp) + len(ref_raw) + len(shared) == len(state_dict), "routing dropped keys"
+              if not k.startswith((EP, RP, CP))}
+    assert len(exp) + len(ref_raw) + len(con) + len(shared) == len(state_dict), "routing dropped keys"
 
     nb = 1 + max(int(re.search(r"blocks\.(\d+)\.", k).group(1)) for k in ref_raw if "blocks." in k)
     refiner = {}
@@ -430,7 +451,7 @@ def route_opendde_weights(state_dict):
         blk = {k[len(pfx):]: v for k, v in ref_raw.items() if k.startswith(pfx)}
         for k, v in PW.remap_pairformer_block(blk).items():
             refiner[f"layers.{i}.{k}"] = v
-    return dict(expander=exp, refiner=refiner, refiner_blocks=nb, shared=shared)
+    return dict(expander=exp, refiner=refiner, refiner_blocks=nb, constraint=con, shared=shared)
 
 
 # --fast: the shared fast set (transition_ws included: OpenDDE fast grade PASS on Wormhole and Blackhole, 11-set)
@@ -624,7 +645,7 @@ class OpenDDE:
         from .protenix import Protenix
         self.dev = device or get_device()
         self.compute_kernel_config = compute_kernel_config
-        C = OPENDDE_CONFIG
+        C = self.config = opendde_config(state_dict)
         routed = route_opendde_weights(state_dict)
         self._shared = routed["shared"]         # Protenix-v2-family graph (for step-2 trunk/diffusion)
         # Content fingerprint of the checkpoint (opendde vs opendde_abag), for the trunk cache key.
@@ -632,7 +653,7 @@ class OpenDDE:
         self._weights_tag = hashlib.sha256(
             self._shared["distogram_head.linear.weight"].float().numpy().tobytes()).hexdigest()[:16]
         # Shared Protenix-v2-family stack (input embedder, trunk, diffusion, confidence),
-        # built at OpenDDE's c_z=384.
+        # built at the checkpoint's c_z.
         # Reused verbatim -- no duplicated orchestration class. diffusion_fp32=False pins
         # OpenDDE to its own validated bf16 diffusion config regardless of Protenix-v2's
         # PROTENIX_DIFFUSION_FP32_DEVICE default (fp32 diffusion is >60x slower on OpenDDE's

@@ -39,31 +39,33 @@ def jsonl(path):
     return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
 
 
-def on_main(sha, repo):
-    return bool(sha) and subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"], cwd=repo,
+def on_main(sha, repo, ref="origin/main"):
+    return bool(sha) and subprocess.run(["git", "merge-base", "--is-ancestor", sha, ref], cwd=repo,
                                         capture_output=True).returncode == 0
 
 
-def admit(r, repo):
-    """(arch, None) when the round is evidence, else (arch, why not)."""
+def admit(r, repo, model="mol1", ref="origin/main", check=None):
+    """(arch, None) when the round is evidence, else (arch, why not). ``ref`` is the branch that counts as main;
+    ``check(r, arch)`` is a campaign's own extra rule, returning why not or None."""
     arch = {"p150a": "bh", "wh": "wh"}.get(r.get("part"))
     if r.get("kind") != "warm" or r.get("phase") != "measure":
         return arch, "not a warm measure round"
-    for why in ((arch is None and f"part {r.get('part')}"), (r.get("model") != "mol1" and f"model {r.get('model')}"),
+    for why in ((arch is None and f"part {r.get('part')}"), (r.get("model") != model and f"model {r.get('model')}"),
                 r.get("discard"), (r.get("cli_extra") and "dev flags"), (r.get("tree_dirty") and "dirty tree"),
                 (arch == "bh" and r.get("board_type") != "p150a" and f"board {r.get('board_type')}"),
                 (arch == "wh" and r.get("chips", 0) < MIN_WH_CHIPS and f"{r.get('chips')} WH chips"),
-                (not on_main(r.get("sha"), repo) and f"sha {str(r.get('sha'))[:9]} not on main")):
+                (check and check(r, arch)),
+                (not on_main(r.get("sha"), repo, ref) and f"sha {str(r.get('sha'))[:9]} not on {ref}")):
         if why:
             return arch, why
     return arch, None
 
 
-def tt_side(paths, repo):
+def tt_side(paths, repo, model="mol1", ref="origin/main", check=None):
     lines, rejected = defaultdict(list), defaultdict(int)
     for p in paths:
         for r in jsonl(p):
-            arch, why = admit(r, repo)
+            arch, why = admit(r, repo, model, ref, check)
             if why is None:
                 lines[arch].append(r)
             elif r.get("phase") == "measure":

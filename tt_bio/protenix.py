@@ -2489,7 +2489,9 @@ class ConfidenceHead:
         nhp = self._w[b0 + "tri_att_start.linear.weight"].shape[0]
         chpa = self._w[b0 + "tri_att_start.mha.linear_q.weight"].shape[0] // nhp
         apb_nh = self._w[b0 + "attention_pair_bias.linear_nobias_z.weight"].shape[0]
-        self.pf = Pairformer(nb, chpa, nhp, 384 // apb_nh, apb_nh, True, comb,
+        # Single width off the weights: 384 for Protenix-v2 and OpenDDE, wider checkpoints carry their own.
+        self._c_s = self._w["input_strunk_ln.weight"].shape[0]
+        self.pf = Pairformer(nb, chpa, nhp, self._c_s // apb_nh, apb_nh, True, comb,
                              compute_kernel_config, gated_move=gated_move,
                              accurate_softmax=accurate_softmax_site(f"{softmax_scope}.confidence", default=True))
         # The single track runs on the host in fp32 (`_s_path`); the device runs the pair track and hands back each
@@ -2527,7 +2529,7 @@ class ConfidenceHead:
         # Tilized on the host, off the device's critical path, and cast to bf16 by torch first (the
         # same round-to-nearest-even ttnn applies, ~4x faster to tilize); only the copy waits.
         H = lambda x: ttnn.from_torch(x.to(torch.bfloat16), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
-        s_t = F.layer_norm(torch.clamp(s_trunk, -512, 512), (384,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
+        s_t = F.layer_norm(torch.clamp(s_trunk, -512, 512), (self._c_s,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
         z_base = (z_trunk + F.linear(s_inputs, self._g("linear_no_bias_s1.weight")).unsqueeze(1)
                   + F.linear(s_inputs, self._g("linear_no_bias_s2.weight")).unsqueeze(0))
         mask = feats["distogram_rep_atom_mask"].bool()
@@ -2599,12 +2601,12 @@ class ConfidenceHead:
         return self._postprocess(pae_logits, pde_logits, self._plddt_logits(s_single, feats), feats, keep_logits)
 
     def _plddt_logits(self, s_single, feats):
-        """The plddt head on the host in fp32, from the pairformer's (N, 384) single track: it reads the per-token
+        """The plddt head on the host in fp32, from the pairformer's (N, c_s) single track: it reads the per-token
         part of the small channels, which a bf16 gather or layer norm on the device erases."""
         import torch
         import torch.nn.functional as F
         a2t = feats["atom_to_token_idx"].long(); a2ta = feats["atom_to_tokatom_idx"].long()
-        aln = F.layer_norm(s_single[a2t], (384,)) * self._g("plddt_ln.weight") + self._bias("plddt_ln.bias")
+        aln = F.layer_norm(s_single[a2t], (self._c_s,)) * self._g("plddt_ln.weight") + self._bias("plddt_ln.bias")
         return torch.einsum("nc,ncb->nb", aln, self._g("plddt_weight")[a2ta])                # (N_atom, n_bins)
 
     # ---------------------------------------------------------------------------
@@ -2668,9 +2670,9 @@ class ConfidenceHead:
             return cache
         T = lambda x: ttnn.from_torch(x.float(), layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
         N = s_trunk.shape[0]
-        s_t_h = F.layer_norm(torch.clamp(s_trunk, -512, 512), (384,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
+        s_t_h = F.layer_norm(torch.clamp(s_trunk, -512, 512), (self._c_s,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
         s_t = ttnn.from_torch(s_t_h.unsqueeze(0).float(), layout=ttnn.TILE_LAYOUT, device=self.dev,
-                              dtype=ttnn.float32)                         # (1,N,384), fp32 like the head's track
+                              dtype=ttnn.float32)                         # (1,N,c_s), fp32 like the head's track
         # Distance bins in fp32, so the bin of every pair is the host path's (the edges are bf16-exact).
         F32 = lambda k: ttnn.from_torch(self._g(k).reshape(1, 1, 1, -1), layout=ttnn.TILE_LAYOUT,
                                         device=self.dev, dtype=ttnn.float32)
@@ -3872,7 +3874,8 @@ class Trunk(_KeyedWeights):
         # confidence head reads the small channels' per-token part, which a bf16 store erases. One-width trunks keep
         # the bf16 track they shipped with; on them fp32 cost 12-21 % a call at the perf gate's sizes
         # (state/mol1/evidence/confperf/ROOT.md).
-        self.PF = Pairformer(nb_pf, self.TRI_HEAD_DIM, pf_heads, 384 // 16, 16, True, comb,
+        c_s = self._w["linear_no_bias_sinit.weight"].shape[0]  # single width off the weights
+        self.PF = Pairformer(nb_pf, self.TRI_HEAD_DIM, pf_heads, c_s // 16, 16, True, comb,
                              compute_kernel_config, gated_move=gated_move,
                              s_fp32=len(self._pair_widths(model_state_dict)) > 1,
                              accurate_softmax=accurate_softmax_site(f"{softmax_scope}.trunk", default=True))
