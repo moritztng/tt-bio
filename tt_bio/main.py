@@ -241,7 +241,7 @@ def predict_results_dir_name(model: str, stem: str) -> str:
     every consumer (CLI, release gate, parity harness) derives the results-folder
     name from here so a new model gets a correct, model-named folder automatically
     and no generic output path ever hardcodes boltz_."""
-    return f"{_MODEL_RESULTS_PREFIX.get(model, 'results')}_{stem}"
+    return f"{_MODEL_RESULTS_PREFIX.get(canonical_model(model), 'results')}_{stem}"
 
 
 def ensure_rfd3_weights(cache: Path) -> Path:

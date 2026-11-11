@@ -124,3 +124,11 @@ def test_the_all_features_example_featurizes():
     for k in ("has_frame", "frame_atom_index", "structural_has_frame", "structural_frame_atom_index",
               "pae_rep_atom_mask", "structural_distogram_rep_atom_mask", "template_visibility_id", "msa_mask"):
         assert k in f
+
+
+def test_an_alias_names_the_results_dir_the_engine_writes():
+    # The engine canonicalizes the id before it writes; a server that globs for the alias's folder
+    # found none and graded a finished fold as failed (JapanFold dark smoke, 2026-11-11).
+    from tt_bio.main import MODEL_ALIASES, predict_results_dir_name
+    for alias, model in MODEL_ALIASES.items():
+        assert predict_results_dir_name(alias, "x") == predict_results_dir_name(model, "x") != "results_x"
