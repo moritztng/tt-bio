@@ -3822,6 +3822,27 @@ def trunk_recycles(state_dict):
     return 4 if n_blocks(state_dict, "template_embedder.pairformer_stack") == 0 else 10
 
 
+def constraint_pair_term(embedder, feat, pad):
+    """(1, N + pad, N + pad, c_z) fp32 host term for z_init from feat["constraint_feature.distance"], or None.
+
+    Kestrel's distance constraint: upstream adds constraint_embedder(distance) to z_init beside relpos
+    and token_bond, before the first recycle. One (N, N, 5) x (5, c_z) product per fold, so it is built
+    on the host lane in fp32; padded rows and columns get 0, an additive no-op. A distance feature on a
+    checkpoint without the embedder is refused, as upstream refuses it on opendde_v1.
+    """
+    dist = feat.get("constraint_feature.distance")
+    if dist is None:
+        return None
+    if embedder is None:
+        raise RuntimeError("distance_constraint needs a checkpoint with a constraint embedder "
+                           "(--model opendde-v2); this one has none")
+    import torch.nn.functional as F
+    z = embedder(dist)
+    if pad:
+        z = F.pad(z, (0, 0, 0, pad, 0, pad))
+    return z.unsqueeze(0)
+
+
 class Trunk(_KeyedWeights):
     """Protenix-v2 trunk: s_inputs -> (s_trunk, z_trunk) over 10 recycling cycles.
 
@@ -4203,8 +4224,14 @@ class Trunk(_KeyedWeights):
         relp_g = (self.trunk_input.relp_index(relp)
                   if _T.lever("relp_gather") and getattr(self.trunk_input, "dtype", ttnn.bfloat16) == ttnn.bfloat16
                   else None)
+        # Kestrel's distance constraint: upstream adds constraint_embedder(distance) to z_init beside
+        # relpos and token_bond, before the first recycle. One (N, N, 5) x (5, c_z) product per fold,
+        # so it is built here on the host lane in fp32; padded rows get 0, an additive no-op.
+        z_constraint = constraint_pair_term(getattr(self, "constraint", None), feat, pad)
+        if z_constraint is not None:
+            z_constraint = self._host_cast(z_constraint)
         return dict(N=N, pad=pad, feat=feat, relp=self._host_cast(relp), relp_g=relp_g,
-                    token_bonds=self._host_cast(token_bonds.unsqueeze(-1)),
+                    token_bonds=self._host_cast(token_bonds.unsqueeze(-1)), z_constraint=z_constraint,
                     pm_pad=pm_pad, at_pad=at_pad, nt=nt,
                     te_at=[self._host_cast(t.unsqueeze(0)) for t in te_at], ms=ms)
 
@@ -4235,6 +4262,13 @@ class Trunk(_KeyedWeights):
         s_init, z_init = self.trunk_input(self._up(s_inputs),
                                           relp_g if relp_g is not None else self._up(host["relp"]),
                                           self._up(host["token_bonds"]))
+        z_constraint = host.pop("z_constraint", None)
+        if z_constraint is not None:
+            zc = self._up(z_constraint)
+            if tuple(zc.shape) != tuple(z_init.shape):
+                zc = ttnn.reshape(zc, z_init.shape)
+            z_init = ttnn.add(z_init, zc)
+            ttnn.deallocate(zc)
         # te_at is cycle-invariant: upload + project it once here instead of re-uploading
         # ~57 MB x nt on every recycle cycle inside _template. Per-fold local on purpose:
         # N varies between targets, so never cache this on self.
