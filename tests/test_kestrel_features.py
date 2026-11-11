@@ -7,7 +7,7 @@ signal asserted in the model inputs. Exactness against the drop's featurizer is 
 Fold part: grades one arm's folds of the kestrel-ref feature jobs (perf/kestrel/quality/tt_arm.sh A, one batched
 run per arch, upstream defaults: 10 cycles, 200 steps, 5 samples, seeds 0 and 1) against upstream's own folds of
 the same jobs (kestrel-ref's CPU goldens). Per job: every seed folded, upstream's file layout, every confidence the
-golden reports present, finite and in range, and the structure within upstream's own seed floor. Set
+golden reports present, finite and in range, and the folds distributed like upstream's (see SPREAD_SLACK). Set
 KESTREL_FEATURE_RUNS=<arm dir> and KESTREL_FEATURE_REF=<goldens dir>; without them the fold part skips.
 """
 import itertools
@@ -107,10 +107,15 @@ JOB = {"protein": "msa_free", "msa": "msa", "msa_free": "msa_free", "rna_msa": "
        "dna": "dna", "rna": "rna", "ion": "ion", "ligand_ccd": "ligand_ccd", "ligand_smiles": "ligand_smiles",
        "ligand_file": "ligand_file", "modified_residue": "modified_residue", "covalent_bond": "covalent_bond",
        "distance_constraint": "distance_constraint", "constraints": "constraints", "checkpoints": "msa@co"}
-#: TT and upstream draw different noise from the same seed, so TT-vs-upstream at one seed is itself a cross-seed
-#: comparison: its expected value IS the seed floor, and with two golden seeds the floor is one pair. The bar is
-#: that floor with 1.5x room for its own scatter (msa on BH: 0.746 A against a 0.746 A floor).
-FLOOR_SLACK = 1.5
+#: TT and upstream draw different noise from the same seed, so the test is distributional: TT's folds must look
+#: like more draws of upstream's. Pooled over every sample of every seed (2 x 5 = 45 upstream pairs), the median
+#: upstream-vs-TT RMSD and the median TT-vs-TT RMSD must each sit within SPREAD_SLACK of upstream's own
+#: median spread. A single matched seed pair is too noisy for a floor on a multimodal job (dna: 4.38 A for one
+#: pair against an 8.71 A pooled spread), and TT-vs-TT catches a port that is more diffuse than upstream even when
+#: its folds overlap upstream's.
+SPREAD_SLACK = 1.25
+#: seeds of every kestrel-ref golden; a golden with fewer is still being captured, not graded
+GOLDEN_SEEDS = {0, 1}
 #: the confidences every summary carries and their ranges (pLDDT 0..100 in upstream's summary)
 RANGE = {"plddt": (0, 100), "ptm": (0, 1), "iptm": (0, 1), "ranking_score": (-1, 2), "gpde": (0, 32),
          "has_clash": (0, 1), "disorder": (0, 1)}
@@ -132,19 +137,21 @@ def _folds(root: Path, job: str):
 
 
 def _grade(ref, test):
+    """pooled median RMSDs (upstream-upstream, TT-TT, upstream-TT) over every sample of every seed, in A"""
     sys.path.insert(0, str(_REPO / "perf" / "mol1_quality"))
-    from grade import atoms, matched_rmsd
-    ra = {s: [atoms(c) for _k, (c, _j) in sorted(x.items())] for s, x in ref.items()}
-    ta = {s: [atoms(c) for _k, (c, _j) in sorted(x.items())] for s, x in test.items()}
-    same = [matched_rmsd(ra[s], ta[s]) for s in sorted(ref.keys() & test.keys())]
-    floor = [matched_rmsd(ra[s], ra[t]) for s, t in itertools.combinations(sorted(ra), 2)]
-    return same, floor
+    from grade import atoms, rmsd
+    g = [atoms(c) for s in sorted(ref) for _k, (c, _j) in sorted(ref[s].items())]
+    t = [atoms(c) for s in sorted(test) for _k, (c, _j) in sorted(test[s].items())]
+    med = lambda v: None if None in v else sorted(v)[len(v) // 2]
+    return (med([rmsd(a, b) for a, b in itertools.combinations(g, 2)]),
+            med([rmsd(a, b) for a, b in itertools.combinations(t, 2)]),
+            med([rmsd(a, b) for a in g for b in t]))
 
 
 def _check_job(job):
     ref, test = _folds(Path(_REF), job), _folds(Path(_RUNS), job)
-    if not ref:  # kestrel-ref captures goldens job by job; a job without one is not graded yet, not failed
-        pytest.skip(f"no golden for {job} under {_REF} yet")
+    if ref.keys() < GOLDEN_SEEDS:  # kestrel-ref captures goldens seed by seed; an incomplete one is not graded yet
+        pytest.skip(f"golden for {job} under {_REF} has seeds {sorted(ref)} of {sorted(GOLDEN_SEEDS)}")
     assert test, f"no fold of {job} under {_RUNS}"
     assert ref.keys() <= test.keys(), f"{job}: seeds {sorted(test)} do not cover the golden's {sorted(ref)}"
     for s in ref:
@@ -158,12 +165,12 @@ def _check_job(job):
                     assert math.isfinite(v) and lo <= v <= hi, f"{job} s{s} k{k}: {key} {v} outside [{lo}, {hi}]"
         rs = [summ["ranking_score"] for _k, (_c, summ) in sorted(test[s].items())]
         assert rs == sorted(rs, reverse=True), f"{job} s{s}: samples not ranked by ranking_score {rs}"
-    same, floor = _grade(ref, test)
-    assert None not in same, f"{job}: TT and upstream folds do not share 90 % of their atoms"
-    if floor and None not in floor:
-        med, fl = sorted(same)[len(same) // 2], max(floor)
-        assert med <= FLOOR_SLACK * fl, f"{job}: TT vs upstream {med:.2f} A over {FLOOR_SLACK} x upstream's seed floor {fl:.2f} A"
-    return same, floor
+    gg, tt, gt = _grade(ref, test)
+    assert None not in (gg, tt, gt), f"{job}: folds do not share 90 % of their atoms"
+    bar = SPREAD_SLACK * gg
+    assert gt <= bar, f"{job}: upstream vs TT {gt:.2f} A over {SPREAD_SLACK} x upstream's spread {gg:.2f} A"
+    assert tt <= bar, f"{job}: TT spread {tt:.2f} A over {SPREAD_SLACK} x upstream's spread {gg:.2f} A"
+    return gg, tt, gt
 
 
 @_needs_runs
