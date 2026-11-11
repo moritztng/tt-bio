@@ -44,15 +44,16 @@ def on_main(sha, repo, ref="origin/main"):
                                         capture_output=True).returncode == 0
 
 
-def admit(r, repo, model="mol1", ref="origin/main", check=None):
+def admit(r, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150a",)):
     """(arch, None) when the round is evidence, else (arch, why not). ``ref`` is the branch that counts as main;
-    ``check(r, arch)`` is a campaign's own extra rule, returning why not or None."""
-    arch = {"p150a": "bh", "wh": "wh"}.get(r.get("part"))
+    ``check(r, arch)`` is a campaign's own extra rule, returning why not or None; ``bh_boards`` are the Blackhole
+    boards (run.py --part) the campaign's protocol admits."""
+    arch = "bh" if r.get("part") in bh_boards else {"wh": "wh"}.get(r.get("part"))
     if r.get("kind") != "warm" or r.get("phase") != "measure":
         return arch, "not a warm measure round"
     for why in ((arch is None and f"part {r.get('part')}"), (r.get("model") != model and f"model {r.get('model')}"),
                 r.get("discard"), (r.get("cli_extra") and "dev flags"), (r.get("tree_dirty") and "dirty tree"),
-                (arch == "bh" and r.get("board_type") != "p150a" and f"board {r.get('board_type')}"),
+                (arch == "bh" and r.get("board_type") != r.get("part") and f"board {r.get('board_type')}"),
                 (arch == "wh" and r.get("chips", 0) < MIN_WH_CHIPS and f"{r.get('chips')} WH chips"),
                 (check and check(r, arch)),
                 (not on_main(r.get("sha"), repo, ref) and f"sha {str(r.get('sha'))[:9]} not on {ref}")):
@@ -61,11 +62,11 @@ def admit(r, repo, model="mol1", ref="origin/main", check=None):
     return arch, None
 
 
-def tt_side(paths, repo, model="mol1", ref="origin/main", check=None):
+def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150a",)):
     lines, rejected = defaultdict(list), defaultdict(int)
     for p in paths:
         for r in jsonl(p):
-            arch, why = admit(r, repo, model, ref, check)
+            arch, why = admit(r, repo, model, ref, check, bh_boards)
             if why is None:
                 lines[arch].append(r)
             elif r.get("phase") == "measure":

@@ -18,8 +18,8 @@ def load():
 
 
 def tt_round(sha, size, wall, mhz, part="p150a", chips=1, **kw):
-    return {"kind": "warm", "phase": "measure", "model": "opendde-v2", "part": part, "board_type": "p150a" if part ==
-            "p150a" else None, "chips": chips, "chip_ids": list(range(chips)), "batch": 1, "sha": sha,
+    return {"kind": "warm", "phase": "measure", "model": "opendde-v2", "part": part, "board_type": part if part in
+            ("p150a", "p300c") else None, "chips": chips, "chip_ids": list(range(chips)), "batch": 1, "sha": sha,
             "size": size, "tokens": size, "predictions": chips, "wall_s": wall, "predictions_per_s": chips / wall,
             "work": {"recycling_steps": 10, "sampling_steps": 200, "diffusion_samples": 5}, "aiclk_mhz": mhz,
             "aiclk_min_mhz": mhz, "host": "box", "firmware": "fw", "raw": f"/r/{part}{size}", "t": "2026-11-11T00:00:00Z",
@@ -59,3 +59,15 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     assert len(ev) == 15 and all(e["kind"] == "warm" and e["chips"] == 1 and e["sha"] == sha for e in ev)
     row = json.loads((st / "rows/opendde-v2-fair-tt.json").read_text())
     assert row["verdict"] == "FAIL" and row["status"] == "done" and set(row["platforms"]) == {"galaxy_bh", "galaxy_wh"}
+
+
+def test_bh_board_admission(monkeypatch):
+    """OpenDDE-v2 admits a qb2 p300c chip as galaxy_bh while qb1 is out (D-ko-19); Mol-1 still admits only p150a, and a
+    line whose board is not the part it claims, or a dev line, is never evidence."""
+    V = load()
+    monkeypatch.setattr(V.M, "on_main", lambda sha, repo, ref: True)
+    ok = tt_round("s", 512, 10.0, 1350, part="p300c")
+    assert V.M.admit(ok, ".", "opendde-v2", "r", V.check, V.BH_BOARDS) == ("bh", None)
+    assert V.M.admit(ok, ".", "opendde-v2", "r", V.check)[1] == "part p300c"
+    assert V.M.admit(ok | {"board_type": "p150a"}, ".", "opendde-v2", "r", V.check, V.BH_BOARDS)[1] == "board p150a"
+    assert V.M.admit(tt_round("s", 512, 10.0, 1350, part="dev"), ".", "opendde-v2", "r", V.check, V.BH_BOARDS)[0] is None
