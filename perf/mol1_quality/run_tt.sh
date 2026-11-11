@@ -7,14 +7,15 @@
 # --args "--diffusion_samples 5 --checkpoint ..."). $TT_BIO names the CLI (default: tt-bio on PATH).
 # Chip workers take case+seed folds by claim file, so several invocations on one host can share OUT. --reverse walks
 # the case list from the end (a second host starts there; its finished .runs are copied back and skipped). --book
+# --lock-wait S: wait up to S s for the card flock (default 0: give up at once).
 # OWNER: a chip folds only while the box's arbiter (~/spd/feed/book.py) gives its card to OWNER, and stops when not.
 # --cases: only the case ids a CASES.json lists under "paired" (an A/B subset).
 # INPUTS = quality_inputs.py tree (cwd for every run, so MSA/FILE_ paths resolve). Restartable: a case+seed with
 # rc=0 is skipped. AICLK of every chip at 1 Hz goes to OUT/aiclk.log for the whole run (accuracy does not depend
 # on it; the record carries it anyway).
 set -uo pipefail
-REV=0; OWNER=; SUB=; MODEL=mol1; EXTRA=; TT_BIO=${TT_BIO:-tt-bio}
-while [[ ${1:-} == --* ]]; do case $1 in --reverse) REV=1; shift ;; --book) OWNER=$2; shift 2 ;; --cases) SUB=$(realpath "$2"); shift 2 ;; --model) MODEL=$2; shift 2 ;; --args) EXTRA=$2; shift 2 ;; *) echo "bad flag $1"; exit 2 ;; esac; done
+REV=0; OWNER=; LOCK_WAIT=; SUB=; MODEL=mol1; EXTRA=; TT_BIO=${TT_BIO:-tt-bio}
+while [[ ${1:-} == --* ]]; do case $1 in --reverse) REV=1; shift ;; --book) OWNER=$2; shift 2 ;; --lock-wait) LOCK_WAIT=$2; shift 2 ;; --cases) SUB=$(realpath "$2"); shift 2 ;; --model) MODEL=$2; shift 2 ;; --args) EXTRA=$2; shift 2 ;; *) echo "bad flag $1"; exit 2 ;; esac; done
 IN=$(cd "${1:?inputs}" && pwd); OUT=$(mkdir -p "${2:?out}" && cd "$2" && pwd); SEEDS=${3:?seeds}; shift 3
 HOLDER=${TT_BIO_LEASE_HOLDER:-worker:$MODEL-quality}; LOCK_HOST=${LOCK_HOST:-qb2}
 CHIPS=("$@"); [ ${#CHIPS[@]} -gt 0 ] || { echo "no chip"; exit 2; }
@@ -39,14 +40,20 @@ PY
 )
 [ $REV = 1 ] && mapfile -t JOBS < <(printf '%s\n' "${JOBS[@]}" | tac)
 worker() {  # chip
-  local chip=$1 me=$BASHPID
+  local chip=$1 me=$BASHPID in_window=
   for job in "${JOBS[@]}"; do
     read -r f flags <<< "$job"; name=${f%.json}
     for s in $SEEDS; do
       d=$OUT/.runs/$name/seed_$s; [ -f "$d/rc" ] && grep -q "rc=0" "$d/rc" && continue
-      if [ -n "$OWNER" ] && ! python3 ~/spd/feed/book.py active "$chip" 2>/dev/null | tr " " "\n" | grep -qx "$OWNER"; then  # active may name several owners
-        echo "$(date -u +%FT%TZ) TT-STOP chip=$chip window over"; return 0
-      fi
+      # active may name several owners. A runner launched ahead of its window waits for it; one whose window has run
+      # out stops (on 11-11 a chain reached the card 2 min before its booking opened and quit with 840 folds owed).
+      while [ -n "$OWNER" ] && ! python3 ~/spd/feed/book.py active "$chip" 2>/dev/null | tr " " "\n" | grep -qx "$OWNER"; do
+        [ -n "$in_window" ] && { echo "$(date -u +%FT%TZ) TT-STOP chip=$chip window over"; return 0; }
+        python3 ~/spd/feed/book.py list 2>/dev/null | grep -q "$OWNER .*cards [0-9,]*\b$chip\b" \
+          || { echo "$(date -u +%FT%TZ) TT-STOP chip=$chip no booking"; return 0; }
+        sleep 60
+      done
+      in_window=1
       # release legs keep absolute priority (book.py): a gate queued on this card's flock gets it at the fold boundary
       if pgrep -f "flock_first[.]sh $HOME/spd_${LOCK_HOST}_${LOCK_UNIT}$chip[.]lock( |\$)" > /dev/null; then
         echo "$(date -u +%FT%TZ) TT-STOP chip=$chip gate waiting"; return 0
@@ -72,7 +79,7 @@ worker() {  # chip
 W=()
 for i in "${!CHIPS[@]}"; do
   ( exec 9> "$HOME/spd_${LOCK_HOST}_${LOCK_UNIT}${CHIPS[$i]}.lock"
-    flock -n 9 || { echo "chip ${CHIPS[$i]}: card lock held"; exit 3; }
+    flock -w "${LOCK_WAIT:-0}" 9 || { echo "chip ${CHIPS[$i]}: card lock held"; exit 3; }
     worker "${CHIPS[$i]}" ) & W+=($!)
 done
 wait "${W[@]}"  # not the AICLK sampler
