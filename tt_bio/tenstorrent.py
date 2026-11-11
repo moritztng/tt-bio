@@ -15109,6 +15109,13 @@ class Transition(Module):
             x = ttnn.add_(x, u)
             ttnn.deallocate(u)
             return x
+        if add_to_input:
+            # From here the assembled result is x + update: the residual stream itself, which outlives this
+            # layer, not a bare update the caller adds and frees (above). The L1 hint is priced for the latter
+            # (`_residual_update_memory_config` assumes z is in DRAM), so the stream stays in DRAM. Assembled
+            # into L1, z sat in L1 through the next block: on a Wormhole Galaxy chip (c_z 512 refiner, Ns 192-224)
+            # the next transition was refused a second z beside it, and the triangle multiplication hung beside it.
+            memory_config = None
         # The transition's intermediates are L1-resident, which is the tuning this module
         # IS: the row and width chunking exists so `x_norm` and `x_1` fit in L1 and fc1/fc3
         # read them there. A tape cannot have that. It keeps what the forward frees, so the
