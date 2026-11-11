@@ -3,7 +3,7 @@
 # SETUP-DONE, BURN, GATE-DONE, ARMS-DONE, CLIMB-DONE, REF-DONE, KFG-DONE | KFG-FAILED. Every arm writes rc-<arm>;
 # a rerun skips an arm whose rc is 0, so a relaunch after a dropped ssh resumes.
 # PHASES=ref (env) runs setup + reference outputs only, on any NVIDIA card: no burn gate, no timed arm, since a
-# reference structure does not depend on clocks. Default PHASES=all.
+# reference structure does not depend on clocks. PHASES=quality: setup + quality tier B only. Default PHASES=all.
 # Needs /root/kc/qinputs (pushed by qb2): inputs/ (frozen, INDEX.json), drop.zip, ckpt/opendde_v2_rc_bf16.pt, MANIFEST.sha256
 set -u
 CAP_H=${1:-9}; T0=$(date +%s); DEADLINE=$(python3 -c "print(int($T0 + $CAP_H*3600 - 1200))")
@@ -42,7 +42,7 @@ if [ ! -f $B/SETUP-DONE ]; then
   (cd $SRC && bash scripts/download_opendde_data.sh --skip-search-database --skip-model) >> $B/setup.log 2>&1 || fail "data (tail $B/setup.log)"
   echo ok > $B/SETUP-DONE
 fi
-[ $PHASES = ref ] || grep -q '^0$' $B/BURN || fail "burn gate ($(tail -1 $B/burn.log))"
+[ $PHASES != all ] || grep -q '^0$' $B/BURN || fail "burn gate ($(tail -1 $B/burn.log))"
 say "setup done after $(( $(date +%s) - T0 ))s"
 $VENV/bin/python -m pip freeze > $B/pip-freeze.txt 2>&1; nvidia-smi -q > $B/nvidia-smi-q.txt 2>&1
 { uname -a; nproc; lscpu | grep 'Model name'; free -g; df -h /; nvidia-smi --query-gpu=name,driver_version,power.limit,memory.total --format=csv; } > $B/census.txt 2>&1
@@ -95,6 +95,46 @@ print(st.median(v) if len(v)>=5 else 0)")
   done
 done
 echo ok > $B/CLIMB-DONE
+fi
+
+# Quality tier B (PHASES=quality, kestrel-quality QUALITY-PLAN.md): the same CLI and recipe as the references on the
+# FoldBench cases, arm gpu on CASES seeds and gpu_self on the self-test seeds, one process per GPU taking (case, arm)
+# jobs in CASES order (interleaved sets, cheap first) through claim dirs. Needs $Q/quality = qb2 ~/mol1-quality/inputs
+# + KCASES.json (Kestrel CASES.json). SHARD=i/n keeps every n-th job for a split across boxes. Output is upstream's
+# layout quality/arms/<arm>/<case>/seed_<s>/predictions/, which kq_grade.py reads.
+if [ $PHASES = quality ]; then
+  QI=$Q/quality; QB=$B/quality; mkdir -p $QB/arms; rm -rf $QB/.claim
+  mapfile -t JOBS < <(python3 - $QI "${SHARD:-0/1}" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1]); i, n = map(int, sys.argv[2].split("/"))
+idx, kc = json.loads((d / "INDEX.json").read_text()), json.loads((d / "KCASES.json").read_text())
+flag = {"default": "", "use_msa_false": "--use_msa false", "use_template_true": "--use_template true",
+        "use_rna_msa_true": "--use_rna_msa true", "ligand_as_smiles": "", "ligand_as_sdf_file": ""}  # ligand_as_*: in the input bytes
+jobs = []
+for c in sorted(kc["paired"], key=lambda c: c["order"]):
+    if c["id"] not in idx["cases"]:
+        print(f"skip {c['id']}: no input ({str(idx.get('failed', {}).get(c['id'], '-')).strip().splitlines()[-1]})", file=sys.stderr); continue
+    f = " ".join(flag[r] for r in idx.get("recipes", {}).get(c["id"], "default").split("+"))
+    for arm, seeds in (("gpu", kc["seeds"]), ("gpu_self", kc["seeds_self_test"])):
+        jobs.append(f"{idx['cases'][c['id']]} {arm} {','.join(map(str, seeds))} {f}")
+print("\n".join(j for k, j in enumerate(jobs) if k % n == i))
+PY
+  )
+  say "quality: ${#JOBS[@]} jobs, shard ${SHARD:-0/1}"
+  qworker(){ local g=$1 f arm seeds flags
+    for job in "${JOBS[@]}"; do left || return 0
+      read -r f arm seeds flags <<< "$job"; local n=${f%.json} d=$QB/.runs/$arm/${f%.json}
+      [ "$(cat $d/rc 2>/dev/null)" = 0 ] && continue
+      mkdir -p $QB/.claim/$arm $d; mkdir $QB/.claim/$arm/$n 2>/dev/null || continue
+      (cd $QI && CUDA_VISIBLE_DEVICES=$g timeout 21600 $VENV/bin/opendde pred -i $f -o $QB/arms/$arm --seeds $seeds \
+         --load_checkpoint_path $CK $flags) > $d/log 2>&1; echo $? > $d/rc
+      say "quality gpu$g $arm $n rc=$(cat $d/rc)"
+    done; }
+  for g in $(nvidia-smi --query-gpu=index --format=csv,noheader); do qworker $g & done; wait
+  ok=$(grep -lx 0 $QB/.runs/*/*/rc 2>/dev/null | wc -l); say "quality: $ok of ${#JOBS[@]} jobs rc=0"
+  [ $ok -gt 0 ] || fail "no quality job finished"
+  echo ok > $B/KFG-DONE; say "done after $(( $(date +%s) - T0 ))s"; exit 0
 fi
 
 # Reference outputs: the drop's default arm through its own CLI, seeds 101-106 (30 structures per job), on the gated
