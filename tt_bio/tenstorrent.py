@@ -15366,7 +15366,13 @@ class Transition(Module):
         # the clash, see above), and nobody has measured bfp8 there.
         if (_IS_SMALL_GRID and _SMALL_GRID_TRANSITION_H512 and _tile(w_eff) <= 512
                 and H <= SEQ_LEN_MORE_CHUNKING):
-            if _c == 256 and not self._hidden_b8 and x.dtype == ttnn.bfloat16:
+            # c > 384 bf16 takes the same L1-cap height. The compounded ratio leaves c=512 hidden 2048
+            # at h=2 (W=512) and h=4 (W=256), where the cap is 6 and 13 rows (WH .111 chip 21, real
+            # module, perf/spd_bh/transition_h.py): W=512 73.02 -> 61.62 ms at h=6, h=8 clashes in
+            # L1 exactly where the cap says; W=256 18.28 -> 16.02 ms at h=8. Every height is
+            # torch.equal to the shipped one in both exits.
+            if ((_c == 256 or _c > SMALL_GRID_TRANSITION_MAX_C) and not self._hidden_b8
+                    and x.dtype == ttnn.bfloat16):
                 transition_h_chunk_size = max(transition_h_chunk_size, int(_l1_rows_at(w_eff)))
             elif 256 < _c <= SMALL_GRID_TRANSITION_MAX_C and self._hidden_b8:
                 transition_h_chunk_size = max(1, min(_base_h,
