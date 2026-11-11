@@ -325,6 +325,13 @@ def qkvg_heads(x, w, w_o, ckc, n_heads, head_dim, dtype, mm_config):
     return tuple(outs[:3]), outs[3]
 
 
+def out_proj_cb_bytes(gated, w, dtype):
+    """Per-core static CB bytes `out_proj` lays out for this activation and weight (0: no block)."""
+    from .tenstorrent import _mm_block_for
+    blk = _mm_block_for(w)
+    return 0 if blk is None else G.static_cb_bytes(blk, gated.dtype, w.dtype, dtype)
+
+
 def out_proj(gated, w, ckc, dtype, memory_config=None):
     """The `out` projection reading a head-major activation: `[B, H, S, 32] -> [B, S, H*32]`.
 
