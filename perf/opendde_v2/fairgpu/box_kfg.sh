@@ -17,8 +17,10 @@ export KFG_GPU="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1) v
 say(){ echo "$(date -u +%FT%TZ) box_kfg: $*"; }
 fail(){ say "FAILED: $1"; echo "$1" > $B/KFG-FAILED; exit 3; }
 left(){ [ $(date +%s) -lt $DEADLINE ]; }
-pkill -f "nvidia-smi --query-gpu" 2>/dev/null
-nohup nvidia-smi --query-gpu=timestamp,clocks.sm,clocks.mem,power.draw,power.limit,temperature.gpu,utilization.gpu,utilization.memory,clocks_event_reasons.active,memory.used \
+pkill -f "query-gpu=timestamp" 2>/dev/null
+# one GPU only: on a multi-GPU box an unfiltered query interleaves idle GPUs into every window
+SMI_GPU=${CUDA_VISIBLE_DEVICES:-0}; SMI_GPU=${SMI_GPU%%,*}
+nohup nvidia-smi -i "${SMI_GPU:-0}" --query-gpu=timestamp,clocks.sm,clocks.mem,power.draw,power.limit,temperature.gpu,utilization.gpu,utilization.memory,clocks_event_reasons.active,memory.used \
   --format=csv,noheader -l 1 >> $B/smi.csv 2>&1 &
 python3 -c 'import ctypes,sys
 c=ctypes.CDLL("libcuda.so.1"); v=ctypes.c_int()
