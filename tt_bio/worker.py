@@ -1763,6 +1763,9 @@ class _WorkerState:
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],
                                        template_dir=tmpl_dir, template_all_gap=True,
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
+        if model == "opendde-v2":                         # X / N / DN reduced to backbone, identity hidden
+            from tt_bio.opendde-v2.unknown import sanitize_unknown_residues
+            sanitize_unknown_residues(feats)
         # OpenDDE-v2's trunk input (tt_bio.opendde-v2.constraint); the public checkpoints have no embedder for it.
         from tt_bio.opendde-v2.io import read_distance_constraint
         spec = read_distance_constraint(path)
