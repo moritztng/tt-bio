@@ -9,6 +9,7 @@ set -euo pipefail
 TIER=${1:?A|B}; OUT=${2:?out}; SEEDS=${3:?seeds}; shift 3
 K=$HOME/conf/kestrel
 HERE=$(cd "$(dirname "$0")" && pwd)
+export PATH=$K/ref/tools/kalign/build/src:$PATH  # kalign for the template feature (kestrel-ref built it)
 export TT_BIO=${TT_BIO:-$K/ttbio-venv/bin/tt-bio} TT_BIO_LEASE_HOLDER=${TT_BIO_LEASE_HOLDER:-worker:kestrel-quality}
 umask 077; mkdir -p "$OUT"; git -C "$K/tt-bio" rev-parse HEAD > "$OUT/code_sha"
 if [ "$TIER" = A ]; then
