@@ -116,7 +116,7 @@ def frame_features(feats: dict) -> dict:
     return {
         "has_frame": torch.tensor(hf, dtype=torch.long),
         "frame_atom_index": torch.tensor(fi, dtype=torch.long),
-        "pae_rep_atom_mask": rep, "plddt_m_rep_atom_mask": rep.clone(),
+        "pae_rep_atom_mask": rep,
         "structural_has_frame": torch.tensor(s_hf, dtype=torch.long),
         "structural_frame_atom_index": torch.tensor(s_fi, dtype=torch.long),
         "structural_distogram_rep_atom_mask": s_rep, "structural_pae_rep_atom_mask": s_rep.clone(),
