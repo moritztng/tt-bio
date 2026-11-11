@@ -129,6 +129,8 @@ def _folds(root: Path, job: str):
     sub = sub if sub.is_dir() else root / job
     out = {}
     for d in sorted(sub.rglob(f"kref_{base}/seed_*/predictions")):
+        if any(p.startswith("e2e_seed") and not p[8:].isdigit() for p in d.relative_to(sub).parts):
+            continue  # e2e_seed<N>_bf16 and other variants: grade upstream's fp32 default only
         s = int(d.parent.name.split("_", 1)[1])
         out[s] = {int(c.stem.rsplit("_", 1)[1]): (c, json.loads(c.with_name(
             f"kref_{base}_summary_confidence_sample_{c.stem.rsplit('_', 1)[1]}.json").read_text()))
