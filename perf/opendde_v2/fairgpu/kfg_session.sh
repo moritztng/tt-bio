@@ -52,7 +52,7 @@ qb2_key(){ local k; k=$($Q2 'cat ~/.ssh/id_ed25519.pub') || return 1
   $V attach ssh $I "$k" >/dev/null 2>&1; echo "$k" | timeout 30 $S 'cat >> /root/.ssh/authorized_keys' || return 1
   for _ in 1 2 3 4 5 6; do timeout 60 $Q2 "${S% root@*} $H true" >/dev/null 2>&1 && return 0; sleep 30; done
   log "$I: qb2 cannot ssh to the box"; return 1; }
-R(){ timeout 600 rsync -a --exclude '*.cif' --exclude 'ref/*/' -e "${S% root@*}" "$@"; }
+R(){ timeout 600 rsync -a --exclude '*.cif' --exclude 'ref/*/' --exclude 'quality/arms/' -e "${S% root@*}" "$@"; }
 # A fresh box's sshd can drop the connection right after the first login answered (mol1-b200-ref9, 11-01: the push
 # died on "Connection reset" 40 s after boot and the only B200 offer went on the tried list), so the push retries.
 push(){ local n; for n in 1 2 3 4; do R "$@" && return 0; sleep 20; done; return 1; }
@@ -107,10 +107,11 @@ for _ in $(seq $NMAX); do
   TRIED="$TRIED$O "; echo "$O" >> "$TRIEDF"
   C=$(credit); python3 -c "import sys; sys.exit(0 if $C - $CAP_H * ${MAXDPH:-1} >= $FLOOR else 1)" ||
     { log "REFUSED at offer $O: credit \$$C would cross the \$$FLOOR floor"; exit 4; }
-  echo "-  $CAP_H  $SLUG  # $L creating on offer $O" >> $B
+  # the ledger is shared by concurrent sessions: edit this session's own line, never "the last line"
+  mine="-  $CAP_H  $SLUG  # $L creating on offer $O"; echo "$mine" >> $B
   I=$($V create instance $O --image nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04 --disk ${DISK:-200} --ssh --direct --label $SLUG-$L --raw 2>&1 | grep -oP "new_contract['\"]:\s*\K[0-9]+")
-  [ -z "$I" ] && { sed -i '$d' $B; log "offer $O: create failed"; continue; }
-  mkdir -p $HOLD; echo $$ > $HOLD/$I; sed -i "\$s|.*|$I  $CAP_H  $SLUG|" $B
+  [ -z "$I" ] && { sed -i "\|^$mine\$|d" $B; log "offer $O: create failed"; continue; }
+  mkdir -p $HOLD; echo $$ > $HOLD/$I; sed -i "s|^$mine\$|$I  $CAP_H  $SLUG|" $B
   # Arm the reaper in the same breath as the rental. Session 4 was armed by hand after launch, which is a
   # window in which a killed session leaves a $8.61/h box running with no owner and no timer.
   mkdir -p $S4/gpu; echo "$I" >> $S4/gpu/OWNED
