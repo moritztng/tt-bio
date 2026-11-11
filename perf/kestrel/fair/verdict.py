@@ -1,0 +1,159 @@
+"""Kestrel's fair ratio against one B200, from the evidence on both sides. CPU only.
+
+    python perf/kestrel/fair/verdict.py --runs <dir>/runs.jsonl [...] --state <coworker>/state/kestrel \
+        --repo <tt-bio clone with remote conf> [--dry]
+
+The TT runs come from `perf/mol1/fair/run.py --model kestrel --work recycling_steps=10,sampling_steps=200,
+diffusion_samples=5` (the serving path, one process per chip, AICLK sampled during every round). Admission is
+Mol-1's (`perf/mol1/fair/verdict.py`): warm measure rounds, no dev flags, clean tree, BH on a p150a, WH on >= 8
+chips of one Galaxy, plus this campaign's rules from state/kestrel/PROTOCOL.md: the sha is on conf/kestrel (the
+embargoed integration branch stands in for main until release), the run config did the protocol's work, and the
+round's AICLK clears its arch (BH >= 1200 MHz, WH within 5 % of its 1000 MHz nominal, D-kfg-02).
+
+    ratio = (predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_a_dgx)
+
+Prices as the gate reads them: tt-bio origin/main site/data/perf-512aa.json first, state/kestrel/PRICES.json for a
+platform it does not list. Writes evidence/tt-galaxy_bh.jsonl and tt-galaxy_wh.jsonl, VERDICT.json in the shape
+scripts/bringup_gate.py reads, FAIR.md (earlier verdicts kept) and rows/kestrel-fair-tt.json. No deck cell: the
+deck auto-publishes and the model is embargoed (charter EMBARGO 7).
+"""
+import argparse
+import importlib.util
+import json
+import statistics
+import subprocess
+import time
+from pathlib import Path
+
+PERF = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location("mol1_verdict", PERF / "mol1" / "fair" / "verdict.py")
+M = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(M)
+
+MODEL, REF = "kestrel", "conf/kestrel"
+WORK = {"recycling_steps": 10, "sampling_steps": 200, "diffusion_samples": 5}  # PROTOCOL section 1
+SIZES, BAR = M.SIZES, M.BAR
+PLATFORM = {"bh": "galaxy_bh", "wh": "galaxy_wh"}
+CLOCK = {"bh": (1200, None), "wh": (950, 1050)}  # admitted AICLK MHz per round, PROTOCOL section 5
+
+
+def check(r, arch):
+    """Kestrel's rules on top of Mol-1's admission."""
+    if r.get("work") != WORK:
+        return f"work {r.get('work')}, protocol {WORK}"
+    lo, hi = CLOCK.get(arch, (None, None))
+    mhz = r.get("aiclk_mhz")
+    if mhz is None or (lo and mhz < lo) or (hi and mhz > hi):
+        return f"clock: AICLK {mhz} MHz outside {lo}-{hi}"
+    return None
+
+
+def prices(state, repo):
+    """platform -> usd per accelerator, the way scripts/bringup_gate.py prices() reads it."""
+    out = {}
+    r = subprocess.run(["git", "show", "origin/main:site/data/perf-512aa.json"], cwd=repo, capture_output=True,
+                       text=True)
+    if r.returncode == 0:
+        for p in json.loads(r.stdout).get("platforms", []):
+            if p.get("price_usd") and p.get("accelerators"):
+                out[p["id"]] = p["price_usd"] / p["accelerators"]
+    for pid, p in json.loads((state / "PRICES.json").read_text()).items():
+        if pid not in out and isinstance(p, dict) and p.get("price_usd") and p.get("accelerators") and p.get("source"):
+            out[pid] = p["price_usd"] / p["accelerators"]
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--runs", nargs="+", required=True)
+    ap.add_argument("--state", default="/home/moritz/.coworker/state/kestrel")
+    ap.add_argument("--repo", required=True, help="a tt-bio clone that has origin/main and conf/kestrel fetched")
+    ap.add_argument("--dry", action="store_true")
+    a = ap.parse_args()
+    state = Path(a.state)
+    usd = prices(state, a.repo)
+    tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF, check)
+    gpu = M.gpu_side(state / "evidence" / "gpu-b200.jsonl")
+
+    sizes = {}
+    for s in SIZES:
+        g = gpu.get(s)
+        cell = {"b200": g and {k: g[k] for k in ("arm", "batch", "session", "gpu", "predictions_per_s", "min", "max",
+                                                  "batches", "clock_mhz", "short")}}
+        for arch, plat in PLATFORM.items():
+            t = tt.get(arch, {}).get(s)
+            if not t:
+                continue
+            c = {k: v for k, v in t.items() if k != "lines"}
+            if g and not g["short"] and plat in usd and "dgx_b200" in usd:
+                c["ratio"] = round((t["predictions_per_s"] / t["chips"] / usd[plat])
+                                   / (g["predictions_per_s"] / usd["dgx_b200"]), 3)
+            cell[plat] = c
+        sizes[str(s)] = cell
+    ratios = [sizes[str(s)].get(p, {}).get("ratio") for s in SIZES for p in PLATFORM.values()]
+    verdict = ("PASS" if min(ratios) >= BAR else "FAIL") if all(r is not None for r in ratios) else "INCOMPLETE"
+    written = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    old = json.loads((state / "VERDICT.json").read_text()) if (state / "VERDICT.json").exists() else {}
+    out = {"verdict": verdict, "bar": BAR, "sizes": sizes, "usd_per_chip": usd, "tt_rejected_measure_rounds": rejected,
+           "work": WORK, "main_ref": REF,
+           "formula": "(predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_dgx)",
+           "protocol": "state/kestrel/PROTOCOL.md", "written": written}
+    out |= {k: v for k, v in old.items() if k not in out}  # keys other rows own, e.g. the launch example
+    per = {PLATFORM[x]: c for x, c in tt.items()}
+    row = {"status": "done" if verdict in ("PASS", "FAIL") else "running",
+           "platforms": sorted(per), "hosts": sorted({t["host"] for c in per.values() for t in c.values()}),
+           "cards": {p: sorted({i for t in c.values() for i in t["chip_ids"]}) for p, c in per.items()},
+           "fw": {p: sorted({str(t["firmware"]) for t in c.values()}) for p, c in per.items()}, "sizes": list(SIZES),
+           "rate_per_size": {p: {s: t["predictions_per_s"] for s, t in c.items()} for p, c in per.items()},
+           "batch": {p: {s: t["batch"] for s, t in c.items()} for p, c in per.items()},
+           "aiclk_mhz": {p: {s: t["aiclk_mhz"] for s, t in c.items()} for p, c in per.items()},
+           "host_load": {p: {s: {"foreign_cores_median_max": t["foreign_cores_median"],
+                                 "load_per_core_median_max": t["host_load_per_core_median"]} for s, t in c.items()}
+                         for p, c in per.items()},
+           "main_sha": {p: {s: t["sha"] for s, t in c.items()} for p, c in per.items()},
+           "b200_reference": {s: c["b200"] for s, c in sizes.items()},
+           "ratio": {s: {p: c.get(p, {}).get("ratio") for p in PLATFORM.values()} for s, c in sizes.items()},
+           "verdict": verdict, "updated": written}
+    fair = fair_md(out)
+    if a.dry:
+        print(json.dumps(out, indent=1, default=str))
+        print(fair)
+        return
+    for arch, plat in PLATFORM.items():
+        lines = [M.evidence_line(r) for t in tt.get(arch, {}).values() for r in t["lines"]]
+        (state / "evidence" / f"tt-{plat}.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    (state / "VERDICT.json").write_text(json.dumps(out, indent=1) + "\n")
+    (state / "FAIR.md").write_text(M.carry_history(state / "FAIR.md", fair, written))
+    prev = json.loads((state / "rows" / "kestrel-fair-tt.json").read_text()) \
+        if (state / "rows" / "kestrel-fair-tt.json").exists() else {}
+    (state / "rows" / "kestrel-fair-tt.json").write_text(json.dumps(prev | row, indent=1) + "\n")
+    print(fair)
+
+
+def fair_md(v):
+    u = v["usd_per_chip"]
+    L = ["# KESTREL fair number: Wormhole Galaxy and Blackhole against one B200", "",
+         f"Written by `perf/kestrel/fair/verdict.py` at {v['written']}. Protocol {v['protocol']}; work "
+         f"{v['work']}; TT sha must be on {v['main_ref']}.",
+         f"Ratio per size = {v['formula']}; $ per chip: " + ", ".join(f"{k} {x:.2f}" for k, x in sorted(u.items())), "",
+         f"**Verdict: {v['verdict']}** against the {v['bar']:.2f}x per-dollar bar on every size and platform.", "",
+         "| size | side | predictions/s (min-max, n) | chips x batch | AICLK MHz (per round) | foreign cores | host | "
+         "sha | fw | ratio |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for s, c in v["sizes"].items():
+        for plat in PLATFORM.values():
+            t = c.get(plat)
+            L.append(f"| {s} | {plat} | " + (" | ".join(str(x) for x in (
+                f"{t['predictions_per_s']} ({t['min']}-{t['max']}, {t['rounds']})", f"{t['chips']} x {t['batch']}",
+                "/".join(str(x) for x in t["aiclk_mhz"]), t["foreign_cores_median"], t["host"], t["sha"][:9],
+                t["firmware"], t.get("ratio", ""))) if t else "not measured | | | | | | |") + " |")
+        g = c["b200"]
+        L.append(f"| {s} | b200 | " + (f"{g['predictions_per_s']} ({g['min']}-{g['max']}, {g['batches']}"
+                                       f"{', short' if g['short'] else ''}) | K={g['batch']}, {g['arm']} | "
+                                       f"SM {g['clock_mhz']} | | {g['session']} | | | |" if g else
+                                       "not measured | | | | | | | |"))
+    L += ["", f"TT measure rounds rejected: {v['tt_rejected_measure_rounds'] or 'none'}."]
+    return "\n".join(L) + "\n"
+
+
+if __name__ == "__main__":
+    main()
