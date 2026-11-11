@@ -41,9 +41,11 @@ destroy(){ timeout 60 ${S:-false} "rm -rf /root/kestrel /root/kc/qinputs /root/k
   sed -i "/^$1\$/d" $S4/gpu/OWNED 2>/dev/null
   echo "| $1 | ${O:-?} | $(date -u +%FT%TZ) destroyed ($2), instances left $n |" >> $S4/GPU-CUSTODY.md
   sed -i "s|^$1  $CAP_H  $SLUG$|#$1 DESTROYED $(date -u +%FT%TZ) ($2), confirmed instances=$n|" $B; }
+# The vast CLI drops hosting_type from a query ("Unrecognized field", checked 2026-11-11) and returns community
+# offers too, so the secure-cloud rule the embargo requires is enforced here, on the offer itself.
 next_offer(){ $V search offers "$Q" -o dph --raw 2>/dev/null | python3 -c 'import json,sys
 t=sys.argv[1].split()
-print(next((str(o["id"]) for o in json.load(sys.stdin) if str(o["id"]) not in t), ""))' "$TRIED"; }
+print(next((str(o["id"]) for o in json.load(sys.stdin) if o.get("hosting_type")==1 and str(o["id"]) not in t), ""))' "$TRIED"; }
 
 # qb2 -> box: vast's ssh proxy authenticates against keys ATTACHED to the instance, so a line appended to the box's
 # authorized_keys alone was refused (session mol1-b200-ref1, 2026-11-01: gate passed, inputs never arrived, $5 spent).
@@ -119,7 +121,8 @@ for _ in $(seq $NMAX); do
   echo "# ^ $SLUG $L offer $O created $(date -u +%FT%TZ) by ~/conf/kestrel/tools/fairgpu/kfg_session.sh" >> $B
   T0=$(date +%s); log "created $I on offer $O"; S=""
   echo "| $I | $O | $(date -u +%FT%TZ) created, $($V show instance $I --raw 2>/dev/null | python3 -c 'import json,sys;x=json.load(sys.stdin);print(x.get("host_id"),x.get("geolocation"),"hosting_type",x.get("hosting_type"))' 2>/dev/null) |" >> $S4/GPU-CUSTODY.md
-  while [ $(( $(date +%s) - T0 )) -lt 720 ]; do
+  # 60148997 sat 12 min "running" without ever answering ssh (11-11); a box that is up answers within ~3 min.
+  while [ $(( $(date +%s) - T0 )) -lt ${SSH_WAIT:-300} ]; do
     [ $(( $(date +%s) - T0 )) -ge 120 ] && [ "$(state $I)" != running ] && break
     # Two routes to the same box: the host's own open port, and vast's proxy. On 2026-10-19 a box that never
     # answered on the direct port cost two rentals, so try both every poll and take whichever answers.
