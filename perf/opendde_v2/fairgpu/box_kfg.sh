@@ -38,7 +38,8 @@ if [ ! -f $B/SETUP-DONE ]; then
   } > $B/setup.log 2>&1 || fail "setup (tail $B/setup.log)"
   if [ $PHASES = all ] && [ ! -f $B/BURN ]; then $VENV/bin/python /root/kc/burn_gate.py > $B/burn.log 2>&1; rc=$?
     echo $rc > $B/BURN; [ $rc -eq 0 ] || fail "burn gate ($(tail -1 $B/burn.log))"; fi
-  (cd $SRC && bash scripts/download_opendde_data.sh --skip-search-database) >> $B/setup.log 2>&1 || fail "data (tail $B/setup.log)"
+  # --skip-model: the drop's checkpoint URL is not public (404); the frozen checkpoint is passed by path instead.
+  (cd $SRC && bash scripts/download_opendde_data.sh --skip-search-database --skip-model) >> $B/setup.log 2>&1 || fail "data (tail $B/setup.log)"
   echo ok > $B/SETUP-DONE
 fi
 [ $PHASES = ref ] || grep -q '^0$' $B/BURN || fail "burn gate ($(tail -1 $B/burn.log))"
