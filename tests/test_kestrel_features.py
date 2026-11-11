@@ -113,9 +113,11 @@ JOB = {"protein": "msa_free", "msa": "msa", "msa_free": "msa_free", "rna_msa": "
 #: median spread. A single matched seed pair is too noisy for a floor on a multimodal job (dna: 4.38 A for one
 #: pair against an 8.71 A pooled spread), and TT-vs-TT catches a port that is more diffuse than upstream even when
 #: its folds overlap upstream's.
+#: The bar needs at least 4 seeds a side: upstream graded against itself on disjoint seed subsets of its 8
+#: distance_constraint seeds fails 1.25x in 52 of 420 pairs at 2 seeds (worst 1.46x) and 1 of 70 at 4 (worst 1.32x).
 SPREAD_SLACK = 1.25
-#: seeds of every kestrel-ref golden; a golden with fewer is still being captured, not graded
-GOLDEN_SEEDS = {0, 1}
+#: seeds every kestrel-ref golden must carry before it is graded (see SPREAD_SLACK); fewer is still being captured
+GOLDEN_SEEDS = {0, 1, 2, 3}
 #: the confidences every summary carries and their ranges (pLDDT 0..100 in upstream's summary)
 RANGE = {"plddt": (0, 100), "ptm": (0, 1), "iptm": (0, 1), "ranking_score": (-1, 2), "gpde": (0, 32),
          "has_clash": (0, 1), "disorder": (0, 1)}
