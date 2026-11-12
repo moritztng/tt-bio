@@ -249,7 +249,8 @@ def main():
            "protocol": "state/kestrel/PROTOCOL.md", "written": written}
     out |= {k: v for k, v in old.items() if k not in out}  # keys other rows own, e.g. the launch example
     per = {PLATFORM[x]: c for x, c in tt.items()}
-    row = {"status": "done" if verdict in ("PASS", "FAIL") else "running",
+    # done once the verdict is final and the sizes users submit are measured on the same engine floor
+    row = {"status": "done" if verdict in ("PASS", "FAIL") and out["user_sizes"] else "running",
            "platforms": sorted(per), "hosts": sorted({t["host"] for c in per.values() for t in c.values()}),
            "cards": {p: sorted({i for t in c.values() for i in t["chip_ids"]}) for p, c in per.items()},
            "fw": {p: sorted({str(t["firmware"]) for t in c.values()}) for p, c in per.items()}, "sizes": list(SIZES),
