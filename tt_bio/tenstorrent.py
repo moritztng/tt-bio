@@ -13931,12 +13931,20 @@ class AttentionPairBias(Module):
         input and `lp.w` weights (`DitLowp.linear`). The output projection is written `lp.out` (the
         residual takes it) and q/k/v `lp.qkv` under `_sdpa32`, `lp.out` otherwise; the gate at the
         attention output's format, and the gated attention output, which only the output projection
-        reads, `lp.mid`. The bias stays bf16. Rounded on the host from the device copies, once."""
+        reads, `lp.mid`. The bias stays bf16. Rounded on the host from the device copies, once.
+
+        Nothing reads the originals after this (`__call__` and `_gate_out` take `lw` whenever `_lp` is
+        set), so they leave the device before the copies are uploaded, into the space they held. An fp32
+        DiT kept 24 x 15.7 MB of them resident for nothing: on a 12 GiB Wormhole chip at 1024 tokens
+        that was the margin the trunk's single-pass triangle attention missed by (GAP-WH.md, 1024)."""
         assert not self.atom_level
-        up = lambda t, dt: ttnn.from_torch(ttnn.to_torch(t).float().to(torch.bfloat16), dtype=dt,
-                                           layout=ttnn.TILE_LAYOUT, device=self.device)
-        self._lp = (lp, {k: up(getattr(self, k), ttnn.bfloat16 if k == "qkv_bias" else lp.w)
-                         for k in ("qkv_weight", "qkv_bias", "g_weight", "o_weight")})
+        keys = ("qkv_weight", "qkv_bias", "g_weight", "o_weight")
+        host = {k: ttnn.to_torch(getattr(self, k)).float().to(torch.bfloat16) for k in keys}
+        for k in keys:
+            ttnn.deallocate(getattr(self, k))
+            setattr(self, k, None)
+        self._lp = (lp, {k: ttnn.from_torch(host[k], dtype=ttnn.bfloat16 if k == "qkv_bias" else lp.w,
+                                            layout=ttnn.TILE_LAYOUT, device=self.device) for k in keys})
 
     def compute_bias(self, z: ttnn.Tensor) -> ttnn.Tensor:
         """Project the (LN'd) pair tensor z -> per-head additive attention bias
