@@ -330,7 +330,7 @@ def build_complex_features(chains: list, mol_dir: str | None = None,
                            paired_a3ms: list | None = None, oxt: list | None = None,
                            modifications: list | None = None, templates: list | None = None,
                            template_dir: str | None = None, conformer_table: dict | None = None,
-                           template_all_gap: bool = False) -> dict:
+                           template_all_gap: bool = False, constraints: dict | None = None) -> dict:
     """Multi-chain biomolecular complex -> model-ready input_feature_dict.
 
     chains: list of (sequence, a3m_or_None[, mol_type]); mol_type is "protein" (default),
@@ -373,7 +373,13 @@ def build_complex_features(chains: list, mol_dir: str | None = None,
     conformer_table: a model's own reference conformers ({CCD code: {atom name: xyz}},
     load_conformer_table). Atoms it names take its coordinates in place of the CCD ideal ones;
     None keeps the ideal ones. A table that carries topology also supplies the CCD codes the
-    `mols` library lacks (ccd_mols)."""
+    `mols` library lacks (ccd_mols).
+    constraints: Mol-1-constraint SITE / CONTACT / EXCLUSION, as `mol1_constraint.parse` returns them; adds
+    `constraint_pair`, their pair masks on the token axis. Needs chain_ids."""
+    if constraints:
+        if chain_ids is None:
+            raise ValueError("Mol-1 constraints need chain ids")
+        from .mol1_constraint import pair_channels
     norm = [(e[0], e[1], e[2] if len(e) > 2 else "protein") for e in chains]
     conformers = load_ref_conformers()
     # CCD codes needed from the `mols` library: nucleic-acid residues + CCD ligands.
@@ -456,7 +462,7 @@ def build_complex_features(chains: list, mol_dir: str | None = None,
                                    *chain_template_arrays(len("".join(str(seq).split())),
                                                           entries, template_dir)))
         if chain_ids is not None:
-            placement[str(chain_ids[ci])] = {"start": tok_off, "mt": mt, "n": n_res,
+            placement[str(chain_ids[ci])] = {"start": tok_off, "mt": mt, "n": n_res, "tokens": n,
                                              "atoms": lig_names, "res_tok": res_tok,
                                              "res_atoms": res_atoms,
                                              "res_names": _res_names(seq, mt)}
@@ -575,6 +581,7 @@ def build_complex_features(chains: list, mol_dir: str | None = None,
     feats = {
         "restype": torch.cat(restype, 0),
         "token_bonds": token_bonds,
+        **({"constraint_pair": pair_channels(constraints, placement, N_tot)} if constraints else {}),
         "asym_id": torch.cat(asym, 0),
         "entity_id": torch.cat(entity, 0),
         "sym_id": torch.cat(sym, 0),
@@ -749,7 +756,7 @@ def with_conformer_table(conformers: dict, mols: dict, table: dict):
     return conformers, out
 
 
-def protein_atom_features(aatype: torch.Tensor, conformers: dict, oxt=None) -> dict:
+def protein_atom_features(aatype: torch.Tensor, conformers: dict, oxt=None, token_conf=None) -> dict:
     """Atom-level features for a single offline protein chain.
 
     Reuses tt_bio.data.const.ref_atoms (per-residue atom names, in the canonical CCD order
@@ -766,6 +773,8 @@ def protein_atom_features(aatype: torch.Tensor, conformers: dict, oxt=None) -> d
     default, OXT on the last residue only. A chain read out of a structure file passes the
     file's own answer instead, because a chain cropped mid-sequence has no C-terminus and
     the reference does not invent one there.
+    token_conf: {token: conformer} for the tokens whose conformer is not their residue's own
+    (a selenomethionine folded as MET keeps the MSE component's coordinates).
     """
     from .data import const
     letter_to_res = {v: k for k, v in const.prot_token_to_letter.items()}
@@ -777,7 +786,7 @@ def protein_atom_features(aatype: torch.Tensor, conformers: dict, oxt=None) -> d
         res = letter_to_res[RESTYPE_ORDER[aa]] if aa < len(RESTYPE_ORDER) else "UNK"
         atoms = residue_atoms(res)
         disto_atom = const.res_to_disto_atom.get(res, "CA")  # distogram rep atom (CB, or CA for GLY)
-        conf = torch.as_tensor(conformers[res], dtype=torch.float32)
+        conf = torch.as_tensor((token_conf or {}).get(t, conformers[res]), dtype=torch.float32)
         if bool(oxt[t]) if oxt is not None else t == n_tok - 1:  # C-terminal carboxylate O
             # OXT from a conformer that carries it (one row past the residue's atoms), else the
             # carboxylate mirror of O through C (any valid ref conformer)
@@ -958,6 +967,14 @@ def ccd_mol_type(ccd: str) -> str:
     return "dna" if "DNA" in t else "rna" if "RNA" in t else "ligand"
 
 
+def _mse_as_met(mol) -> torch.Tensor:
+    """The MSE component's coordinates in MET's atom order (SE as SD), OXT last when it has one."""
+    pos = mol.GetConformer().GetPositions()
+    at = {a.GetProp("name"): i for i, a in enumerate(mol.GetAtoms()) if a.HasProp("name")}
+    names = ["SE" if nm == "SD" else nm for nm in residue_atoms("MET")] + (["OXT"] if "OXT" in at else [])
+    return torch.tensor(pos[[at[nm] for nm in names]], dtype=torch.float32)
+
+
 def polymer_chain_features(seq: str, mt: str, mods: list | None, conformers: dict,
                            mols: dict, oxt=None):
     """One polymer chain's atom and token features, tokenizing a modified residue PER ATOM.
@@ -987,9 +1004,17 @@ def polymer_chain_features(seq: str, mt: str, mods: list | None, conformers: dic
       msa_col      (n_tok,) alignment column each token reads, -1 for an atom token
     """
     seq = "".join(str(seq).split())
+    mod_ccd = {int(m["position"]): str(m["ccd"]).upper() for m in (mods or [])}
+    if mt == "protein":
+        # AF3 SI 2.1, upstream's mse_to_met: selenomethionine is folded as a standard MET
+        # residue (one token, SE renamed SD) on the MSE component's own conformer, not
+        # tokenized per atom like other modifications
+        mse = {p for p, c in mod_ccd.items() if c == "MSE"}
+        seq = "".join("M" if i + 1 in mse else c for i, c in enumerate(seq))
+        mod_ccd = {p: c for p, c in mod_ccd.items() if p not in mse}
+        mse_conf = _mse_as_met(mols["MSE"]) if mse else None
     rt_all = seq_to_restype(seq, mt)
     n_res = len(seq)
-    mod_ccd = {int(m["position"]): str(m["ccd"]).upper() for m in (mods or [])}
     if mt == "protein" and oxt is None and n_res > 1 and mod_ccd.get(n_res) == "NME":
         # upstream bonds a C-terminal NME only after the leaving atoms are gone, so the
         # residue before it keeps its OXT (json_parser._build_polymer_atom_array)
@@ -1016,7 +1041,8 @@ def polymer_chain_features(seq: str, mt: str, mods: list | None, conformers: dic
         if mt == "protein":
             run_oxt = torch.tensor([bool(oxt[k]) if oxt is not None else k == n_res - 1
                                     for k in range(lo, hi)])
-            return protein_atom_features(rt_all[lo:hi], conformers, oxt=run_oxt)
+            own = {p - 1 - lo: mse_conf for p in mse if lo < p <= hi}
+            return protein_atom_features(rt_all[lo:hi], conformers, oxt=run_oxt, token_conf=own)
         return na_atom_features(codes[lo:hi], mols, first_res=(lo == 0))
 
     parts, restype, resindex, msa_col = [], [], [], []
@@ -1104,10 +1130,13 @@ def _default_mol_dir() -> str:
 
 
 def _smiles_to_mol(smiles: str):
-    """Build a 3D rdkit Mol from a SMILES string with deterministic geometry and per-element
-    atom names (C1, C2, N1, ...), mirroring the v2 reference's SMILES ligand naming. Heavy
-    atoms only after embedding (any valid conformer is acceptable -- ref_pos is geometry, not
-    identity). Atom order is rdkit's own; ligand tokens carry no inherent order."""
+    """Build a 3D rdkit Mol from a SMILES string with per-element atom names (C1, C2, N1, ...),
+    the v2 reference's SMILES ligand naming. The conformer is embedded as upstream's
+    ``smiles_to_atom_info`` embeds it: ``EmbedMolecule`` with RDKit's default parameters, random
+    coordinates only as the fallback, no force field. Upstream leaves the seed unset, and the
+    first embedding in a process then uses RDKit's initial seed 42, so seed 42 gives the
+    conformer upstream folds a one-SMILES job on, whatever ran before it in this process. Heavy
+    atoms only after embedding. Atom order is rdkit's own; ligand tokens carry no inherent order."""
     from collections import Counter
     from rdkit import Chem
     from rdkit.Chem import AllChem
@@ -1115,14 +1144,10 @@ def _smiles_to_mol(smiles: str):
     if mol is None:
         raise ValueError(f"could not parse SMILES ligand: {smiles!r}")
     mol = Chem.AddHs(mol)
-    params = AllChem.ETKDGv3(); params.randomSeed = 0xF00D
-    if AllChem.EmbedMolecule(mol, params) != 0:                  # fall back to random coords
-        params.useRandomCoords = True
-        AllChem.EmbedMolecule(mol, params)
-    try:
-        AllChem.MMFFOptimizeMolecule(mol)
-    except Exception:                                            # geometry need only be valid
-        pass
+    if (AllChem.EmbedMolecule(mol, randomSeed=42) != 0
+            and AllChem.EmbedMolecule(mol, randomSeed=42, useRandomCoords=True) != 0):
+        raise ValueError(f"RDKit could not embed a conformer for SMILES ligand {smiles!r}; "
+                         "give the ligand as a CCD code or a 3D file instead")
     mol = Chem.RemoveHs(mol)
     cnt = Counter()
     for a in mol.GetAtoms():

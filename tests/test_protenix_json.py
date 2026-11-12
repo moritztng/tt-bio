@@ -243,6 +243,8 @@ def test_predict_use_template_needs_kalign_before_any_fold(tmp_path, monkeypatch
 
     monkeypatch.setattr(m.size_limits, "check_input", lambda *a, **k: (_ for _ in ()).throw(SystemExit(0)))
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    for f in ("hits.hhr", "hits.json"):  # a templatesPath that exists is used, not searched
+        (tmp_path / f).write_text("")
     job = {"name": "t", "sequences": [{"proteinChain": {"sequence": "MKV", "count": 1,
                                                         "templatesPath": str(tmp_path / "hits.hhr")}}]}
     (tmp_path / "j.json").write_text(json.dumps([job]))

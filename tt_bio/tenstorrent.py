@@ -621,6 +621,18 @@ _FAST_MODE = False
 #                   of 3.82 ms; ESMFold2's c_z 256 call does not reach T1). ESMFold2's call at 512 on p150a
 #                   (1350 MHz): normal set 9.37 -> 8.71 ms, rel_rms vs float64 0.0088 -> 0.0106; fast set 8.62 -> 8.33
 #                   ms, 0.0088 -> 0.0107 (HiFi3 in the normal set: 9.02 ms at the same error as HiFi4)
+#   trunk_trace     RFD4's trunk replays each call from a capture instead of dispatching its 2,301 ops again,
+#                   one capture per recycle depth. Changes no arithmetic: a replay is the captured program on new
+#                   input-buffer contents. It is a lever because it needs a trace region reserved at device open
+#                   and holds one output pair per depth in DRAM. MEASURED AND IT BUYS NOTHING at PopVax's
+#                   620-token cell: one WH Galaxy chip, AICLK 1000 on every design, all six depths captured,
+#                   off 84.367 s/design (n=2) vs on 84.975 (n=2) -- and the replay is bit-exact against the
+#                   eager path (per-design sha256 70b36d2052 on both arms, seed 1010), so the lever is correct,
+#                   just worthless here. The host profile's 258k ttnn calls / 22.0 s per design look like the
+#                   prize and are not: the card is busy 82.2 s of 87.2, so dispatch runs inside the card's busy
+#                   window and only the ~5 s the card idles was ever reclaimable. Keep it for regimes where the
+#                   card does idle (small widths, many tiny kernels); do not reach for it on a saturated one.
+#                   Two interleaved lanes likewise measured no faster than one (state/rfd4-3x.md)
 #   trimul_sig6     the trimul kernels' gate sigmoid (gin, T1, tails) as a degree-6 polynomial instead of degree 8:
 #                   max |error| 7.4e-4 vs 3.0e-4 against float64, ~1/3 fewer SFPU instructions per gate tile
 #   trimul_gin_fuse gin_moved multiplies value and gate in DST (both side by side, half of DST each) instead of
@@ -958,7 +970,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-           "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8")
+           "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -971,7 +983,10 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
 # (vendored query.REF_MOL_MEMO), read by worker._predict_openfold3_one off the model's lever set.
-UNGRADED_LEVERS = frozenset({"dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+# trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
+# so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
+# every shared --fast set until RFD4's own set asks for it.
+UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -8936,6 +8951,38 @@ def capture_trace(dev, run):
     return tid, out
 
 
+def dram_rise(device, run):
+    """``run()`` eagerly; return its result and its DRAM high-water rise per bank.
+
+    Sampled after every 32nd ttnn call: an allocation only happens inside a call, and the miss
+    between two samples is covered by the hole's margin. Too small a hole fails as a refused
+    capture (the unit stays eager), never as a wrong replay. Run once per signature."""
+    from ttnn import decorators as D
+    mem = lambda: int(ttnn.get_memory_view(device, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank)
+    base = mem()
+    peak = [base]
+    real = {c: c.__call__ for c in (D.FastOperation, D.Operation)}
+    n = [0]
+
+    def sampled(f):
+        def call(op, *a, **k):
+            out = f(op, *a, **k)
+            n[0] += 1
+            if n[0] % 32 == 0:
+                peak[0] = max(peak[0], mem())
+            return out
+        return call
+
+    for c, f in real.items():
+        c.__call__ = sampled(f)
+    try:
+        out = run()
+    finally:
+        for c, f in real.items():
+            c.__call__ = f
+    return out, max(peak[0], mem()) - base
+
+
 class TraceScratch:
     """One DRAM hole that every trace replayed between eager work captures into.
 
@@ -9145,6 +9192,12 @@ TRACE_REGIONS = {
     # while the 128 MiB open came up. 160 MiB covers the measured need with ~20 % to spare.
     # Blackhole is unmeasured; 240 MiB keeps it under the quarter-bank cap every entry obeys.
     "bc2": {"wormhole_b0": 160 << 20, "blackhole": 240 << 20},
+    # RFD4-Proteina trunk call, one capture per recycle depth (6,5,4,3,2,1 over a design's 60
+    # steps): six live captures share the region. PROVISIONAL -- not yet measured with
+    # perf/mgx_trace_region, and deliberately under ESMC's 221 MiB, which is the largest entry we
+    # have evidence for. A region too small shows up as a refused capture, which the trunk prints
+    # and then stays eager, so being wrong here costs speed and never correctness.
+    "rfd4": {"wormhole_b0": 192 << 20, "blackhole": 192 << 20},
     "esmfold2": {"wormhole_b0": 32 << 20, "blackhole": 48 << 20},     # ESMFold2 / -Fast diffusion step, PROVISIONAL
     "saprot": {"wormhole_b0": 64 << 20, "blackhole": 64 << 20},       # one live SaProt batch forward, PROVISIONAL
 }
@@ -13309,21 +13362,20 @@ class TriangleAttention(Module):
             head_major = len(g_in.shape) == 4
             o_major = len(o_in.shape) == 4 and not head_major   # kept for the tail, g as projected
             if (head_major or o_major) and not gate_fused and (o_major or self.o_bias is None):
-                fused = None
-                if resid_t is not None:
+                def gop(**kw):
+                    # The gate sizes the CBs against the largest free L1 block; one that is a hole above live
+                    # buffers rather than the bottom region the CBs take is refused at launch. Decline then.
                     try:
-                        fused = _triatt_qkv.gated_out_proj(o_in, g_in, self.o_weight, self.compute_kernel_config,
-                                                           bias=self.o_bias, resid_t=resid_t)
+                        return _triatt_qkv.gated_out_proj(o_in, g_in, self.o_weight, self.compute_kernel_config,
+                                                          bias=self.o_bias, **kw)
                     except RuntimeError as exc:
                         if "circular buffers" not in str(exc):
                             raise
                         _triatt_qkv.GOP_STATS[1] += 1
-                else:
-                    fused = _triatt_qkv.gated_out_proj(o_in, g_in, self.o_weight, self.compute_kernel_config,
-                                                       resid=resid, bias=self.o_bias)
+                        return None
+                fused = gop(resid_t=resid_t) if resid_t is not None else gop(resid=resid)
                 if fused is None and (resid is not None or resid_t is not None):
-                    fused = _triatt_qkv.gated_out_proj(o_in, g_in, self.o_weight,
-                                                       self.compute_kernel_config, bias=self.o_bias)
+                    fused = gop()
                 if fused is not None:
                     ttnn.deallocate(o_in)
                     ttnn.deallocate(g_in)
