@@ -5,7 +5,8 @@ set -euo pipefail
 BOX=${1:?box}; CASE=${2:?case}; SEED=${3:?seed}; shift 3
 HERE=$(cd "$(dirname "$0")" && pwd); SHA=$(git -C "$HERE" rev-parse --short=9 HEAD)
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "ubuntu@172.16.102.$BOX")
-git -C "$HERE" archive --format=tar HEAD | "${SSH[@]}" "umask 077; D=~/conf/kestrel/diffprec/tree-$SHA; mkdir -p \$D && chmod 700 ~/conf/kestrel/diffprec && tar -x -C \$D"
+ROOT=$(git -C "$HERE" rev-parse --show-toplevel)  # archive the whole tree, not this directory
+git -C "$ROOT" archive --format=tar HEAD | "${SSH[@]}" "umask 077; D=~/conf/kestrel/diffprec/tree-$SHA; mkdir -p \$D && chmod 700 ~/conf/kestrel/diffprec && tar -x -C \$D"
 for spec in "$@"; do
   arm=${spec%%=*}; drop=${spec#*=}
   { echo "# kestrel-diffprec WH arm $arm: 7zj4-class radial bond A/B, one fold. Codename only; files under ~/conf/kestrel (700)."
