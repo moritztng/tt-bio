@@ -7,7 +7,7 @@
 # A JapanFold recall ends the round (users first); the leader then requeues, at most MAXG gangs.
 # Measured tree = gate/tree, a shallow git clone of conf/kestrel (its sha goes on every line). Files 700 (embargo).
 set -u
-K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 MAXG=30
+K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 MAXG=60
 mkdir -p $O
 # A staged tree-new (a depth-1 clone of a newer conf/kestrel) replaces the tree between gangs, never under a run;
 # the sizes measured on the old tree are re-run on the new one (verdict.py keeps the newest sha per size).
