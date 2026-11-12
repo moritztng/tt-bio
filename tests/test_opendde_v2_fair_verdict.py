@@ -219,9 +219,39 @@ def test_pooled_short_sessions(tmp_path, monkeypatch):
                         scale=lambda r: r.get("control_factor", 1.0))
     c = V.charged(tt["wh"][1024], charge)
     f2 = round(60 / 66, 4)
-    assert c["raw"] == "/o/pool-1024" and c["rounds"] == 5 and len(c["pool"]) == 3
+    assert c["raw"] == "box:/o/pool-1024" and c["rounds"] == 5 and len(c["pool"]) == 3
     f1 = 1.0  # g1 and g3 controls agree
     assert c["predictions_per_s"] == round(0.08 * f1, 6)  # median of 0.08 x [f1, f1, f2, f2, f1] (8 chips, 100 s)
     assert sorted(r["predictions_per_s"] * r["control_factor"] for r in c["lines"])[0] == pytest.approx(0.08 * f2)
     assert c["chip_ids"] == sorted(g * 10 + i for g in (1, 2, 3) for i in range(8))
     assert [p["factor"] for p in c["pool"]] == [f1, f2, f1]
+
+
+def test_wh_reserve_run_only_where_no_8_chip_run(tmp_path, monkeypatch):
+    """A 2-chip WH reserve (D-ko-142) fills a size with no full 8-chip run and never displaces one, even when its
+    per-chip rate is better (fewer concurrent folds load the host less)."""
+    if subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True).returncode:
+        pytest.skip("not a git checkout")
+    sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip()
+    V = load()
+    monkeypatch.setattr(V, "REF", "HEAD")
+    monkeypatch.setattr(V, "prices", lambda s, r: {"dgx_b200": 8750.0, "galaxy_bh": 5000.0, "galaxy_wh": 2000.0})
+    st = tmp_path / "state"
+    (st / "evidence").mkdir(parents=True)
+    (st / "rows").mkdir()
+    lines = [tt_round(sha, s, 10.0, 1350) for s in V.SIZES for _ in range(5)] + controls(sha)
+    lines += [tt_round(sha, 512, 20.0, 1000, part="wh", chips=8, raw="/r/wh8-512") for _ in range(5)]
+    lines += [tt_round(sha, s, 10.0, 1000, part="wh", chips=2, raw=f"/r/wh2-{s}") for s in (512, 1024)
+              for _ in range(5)]
+    runs = tmp_path / "runs.jsonl"
+    runs.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    (st / "evidence/gpu-b200.jsonl").write_text("".join(json.dumps(
+        {"kind": "warm", "size": s, "predictions": 1, "wall_s": 2.0, "arm": "a", "batch": 1, "session": "s",
+         "gpu": "NVIDIA B200"}) + "\n" for s in V.SIZES for _ in range(5)))
+    monkeypatch.setattr(sys, "argv", ["v", "--runs", str(runs), "--state", str(st), "--repo", str(REPO),
+                                     "--engine-floor", sha])
+    V.main()
+    v = json.loads((st / "VERDICT.json").read_text())["sizes"]
+    assert v["512"]["galaxy_wh"]["raw"] == "/r/wh8-512" and v["512"]["galaxy_wh"]["predictions_per_s_measured"] == 0.4
+    assert v["1024"]["galaxy_wh"]["raw"] == "/r/wh2-1024" and v["1024"]["galaxy_wh"]["predictions_per_s_measured"] == 0.2
+    assert "galaxy_wh" not in v["256"] or not v["256"]["galaxy_wh"].get("ratio")
