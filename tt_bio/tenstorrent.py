@@ -10451,7 +10451,8 @@ def weights_parked(modules, keep=(), tag="stage"):
     `from_device` keeps the device layout, so the host copy is the same tile bytes and the return is one
     DMA per tensor, no tilize: bit-exact by construction. A tensor also reachable from `keep` (shared with
     the stage that runs, by object or by buffer) stays, and so does one held in a tuple, which cannot be
-    written back. A tensor reached by several paths is copied once and every path gets the one copy back."""
+    written back. A tensor reached by several paths is copied once and every path gets the one copy back,
+    in the memory config it left."""
     def addr(t):
         try:
             return t.buffer_address()
@@ -10474,10 +10475,10 @@ def weights_parked(modules, keep=(), tag="stage"):
                     or addr(t) in keep_addr):
                 continue
             if id(t) not in moved:
-                moved[id(t)] = (t, ttnn.from_device(t))
+                moved[id(t)] = (t, ttnn.from_device(t), t.memory_config())
                 nbytes += _padded_bytes(tuple(t.shape), 4 if t.dtype == ttnn.float32 else 2)
             sites.append((owner, key, id(t)))
-    for t, _ in moved.values():
+    for t, *_ in moved.values():
         ttnn.deallocate(t)
     for owner, key, i in sites:
         put(owner, key, moved[i][1])
@@ -10486,7 +10487,7 @@ def weights_parked(modules, keep=(), tag="stage"):
         yield nbytes
     finally:
         dev = get_device()
-        back = {i: ttnn.to_device(h, dev) for i, (_, h) in moved.items()}
+        back = {i: ttnn.to_device(h, dev, memory_config=mc) for i, (_, h, mc) in moved.items()}
         for owner, key, i in sites:
             put(owner, key, back[i])
         dram_peak(f"{tag}: weights back on the chip")
