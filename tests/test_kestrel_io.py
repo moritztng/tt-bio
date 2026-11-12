@@ -104,6 +104,29 @@ def test_unknown_residues_reduce_to_backbone_with_identity_hidden(tmp_path):
     assert f["template_aatype"][:, x].eq(UNK_PROTEIN).all()
     assert f["template_aatype"][:, x + 1].eq(31).all()
     assert f["template_visibility_id"].unique().numel() == f["template_visibility_id"].numel()
+
+
+@pytest.mark.skipif(not os.path.exists(_MOL_DIR), reason="needs bundled CCD mol library (~/.boltz/mols)")
+def test_one_atom_cap_without_parent_is_not_an_unknown_residue(tmp_path):
+    """An NH2 C-terminal cap has no CCD parent, so its single atom token is restype UNK; upstream keys the rule on the
+    residue name and leaves it alone (FoldBench 7y37 was refused with 'lacks backbone atom(s)')."""
+    from tt_bio import protenix_json
+    from tt_bio.kestrel.io import features_from_yaml
+    from tt_bio.kestrel.unknown import UNK_PROTEIN, atom_names, unknown_token_mask
+
+    job = {"name": "cap", "sequences": [{"proteinChain": {
+        "sequence": "XPPGXPGX", "count": 1,
+        "modifications": [{"ptmPosition": 1, "ptmType": "CCD_ACE"}, {"ptmPosition": 8, "ptmType": "CCD_NH2"}]}}]}
+    src = tmp_path / "in.json"
+    src.write_text(json.dumps([job]))
+    yaml_path = next(protenix_json.stage(src, tmp_path / "staged").glob("*.yaml"))
+    f = features_from_yaml(yaml_path, mol_dir=_MOL_DIR)
+    rt = f["restype"].argmax(-1)
+    (x,) = unknown_token_mask(f).nonzero().flatten().tolist()   # only the X at position 5 is an unknown residue
+    assert rt[x] == UNK_PROTEIN and f["residue_index"][x] == 5
+    names = atom_names(f)
+    nh2 = (f["residue_index"][f["atom_to_token_idx"]] == 8).nonzero().flatten().tolist()
+    assert [names[a] for a in nh2] == ["N"]
     assert not f["template_token_mask"].any()
 
 
