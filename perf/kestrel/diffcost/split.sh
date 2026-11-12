@@ -1,16 +1,19 @@
 #!/bin/bash
 # Per-section diffusion cost at 512 on Blackhole (split.py), bf16 vs fp32 diffusion, one card, one window.
-# Run on qb1/qb2 from a clone of this branch: split.sh OUT CARD [ARM...]   ARM = A (BH normal + diffusion_bf16,
-# the pre-fix precision) | B (the shipping BH normal set, fp32 diffusion). Default "A B A B".
+# Run on qb1/qb2 from a clone of this branch: split.sh OUT CARD [--new TREE] [--rounds R] [ARM...]
+# ARM = A (BH normal + diffusion_bf16, the pre-fix precision) | B (the shipping BH normal set, fp32 diffusion)
+# | N (shipping set on the clone TREE, for an A/B of two commits). Default "A B A B", 2 rounds per arm.
 # Books CARD through the arbiter as fleet-kestrel-diffcost, holds the card flock only while it runs.
-O=$(readlink -f ${1:?out}); C=${2:?card}; shift 2; ARMS=${*:-A B A B}
+O=$(readlink -f ${1:?out}); C=${2:?card}; shift 2; TN=; R=2
+while [ "${1:0:2}" = -- ]; do case $1 in --new) TN=$(readlink -f $2);; --rounds) R=$2;; esac; shift 2; done
+ARMS=${*:-A B A B}
 T=$(cd "$(dirname "$0")/../../.." && pwd); K=$HOME/conf/kestrel; PY=$K/ttbio-venv/bin/python
 CK=$K/drop/opendde_v2_rc_bf16.pt; IN=$K/fair-tt/inputs; [ -d $IN ] || IN=$K/fairgpu/inputs/inputs
 HARN=$HOME/.coworker/wt/kestrel-fair-tt/perf/mol1/fair/run.py
 OWN=fleet-kestrel-diffcost; B="python3 $HOME/spd/feed/book.py"
 export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
 mkdir -p $O; exec >> $O/arm.log 2>&1
-echo "tree $(git -C $T rev-parse --short HEAD) card $C arms $ARMS $(date -u +%FT%TZ)"
+echo "tree $(git -C $T rev-parse --short HEAD) new ${TN:+$(git -C $TN rev-parse --short HEAD)} card $C arms $ARMS rounds $R $(date -u +%FT%TZ)"
 while :; do
   read s e < <($B add $OWN $C 3600 --note "kestrel-diffcost 512 split")
   busy=0; $B active $C --except $OWN >/dev/null 2>&1 && busy=1
@@ -24,11 +27,11 @@ LA=$(PYTHONPATH=$T $PY -c "from tt_bio.opendde import BH_NORMAL_LEVERS as L; pri
 i=0
 for arm in $ARMS; do
   i=$((i+1)); n=$arm$i
-  case $arm in A) LV=$LA;; B) LV=;; esac
-  echo "arm $n levers=${LV:-shipping} lock=$L $(date -u +%FT%TZ)"
-  (cd $IN && TT_BIO_LEVERS=$LV SPLIT_OUT=$O/split.jsonl SPLIT_ARM=$n PYTHONPATH=$T/perf/kestrel/diffcost/split_site:$T \
+  TA=$T; case $arm in A) LV=$LA;; B) LV=;; N) LV=; TA=${TN:?arm N needs --new TREE};; esac
+  echo "arm $n tree $(git -C $TA rev-parse --short HEAD) levers=${LV:-shipping} lock=$L $(date -u +%FT%TZ)"
+  (cd $IN && TT_BIO_LEVERS=$LV SPLIT_OUT=$O/split.jsonl SPLIT_ARM=$n PYTHONPATH=$TA/perf/kestrel/diffcost/split_site:$TA \
     TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$OWN timeout 3600 \
-    $PY $HARN --model kestrel --input k512_9fm7.json --size 512 --chips $C --part dev --firmware "$fw" --rounds 2 \
+    $PY $HARN --model kestrel --input k512_9fm7.json --size 512 --chips $C --part dev --firmware "$fw" --rounds $R \
     --out $O/$n --frozen-msa --checkpoint $CK --arm normal \
     --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 > $O/$n.log 2>&1 9>&-)
   echo "rc $? $n $(date -u +%FT%TZ)"

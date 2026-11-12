@@ -3444,6 +3444,11 @@ def _sdpa32(q, k, v, mask, scale: float) -> ttnn.Tensor:
     return out
 
 
+# `AttentionPairBias.enable_recentre`'s ones-lane broadcast matrices, (device, [P, P], [H*P, H*P]) per
+# (id(device), H, P, head_dim); the device is kept in the entry so its id cannot be reused.
+_RECENTRE_E: dict = {}
+
+
 def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, ckc=None,
                   memory_config=None) -> ttnn.Tensor:
     """`_sdpa32` read straight out of a fused `[S, 1, N, 3 * heads * DH]` qkv projection, written
@@ -13902,17 +13907,26 @@ class AttentionPairBias(Module):
                                         layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.dtype)
         e = torch.zeros(P, P)
         e[d, :d] = 1.0
-        self._recentre_e = ttnn.from_torch(e, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.float32)
+        # [P, P] for the head layout, block-diagonal [H*P, H*P] for the concatenated heads `_qkvf` writes.
+        # Uploaded once per device and shape; every DiT block reads the same pair.
+        key = (id(self.device), H, P, d)
+        if key not in _RECENTRE_E:
+            up = lambda m: ttnn.from_torch(m, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.float32)  # noqa: E731
+            _RECENTRE_E[key] = (self.device, up(e), up(torch.block_diag(*[e] * H)))
+        self._recentre_e = _RECENTRE_E[key][1:]
         self.recentre = True
 
     def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor) -> ttnn.Tensor:
-        """o + (1 - o[..., head_dim]) * v on head-layout [S, H, N, padded_head_dim]: the pad lane's
-        complement broadcast over the head lanes by one [P, P] matmul (the complement, ~1e-3, is what the
-        matmul operand rounds, so the rounding is relative to it)."""
+        """o + (1 - o[..., head_dim]) * v, on head-layout [S, H, N, padded_head_dim] or on the concatenated
+        heads [..., H * padded_head_dim]: each head's pad-lane complement broadcast over its head lanes by
+        one matmul ([P, P], or block-diagonal; the other blocks add exact zeros, so both layouts compute
+        the same value). The complement, ~1e-3, is what the matmul operand rounds, so the rounding is
+        relative to it."""
         if o.dtype != ttnn.float32:
             o = ttnn.typecast(o, ttnn.float32)
+        e = self._recentre_e[int(o.shape[-1]) != self.padded_head_dim]
         d = ttnn.rsub(o, 1.0)
-        c = ttnn.matmul(d, self._recentre_e, compute_kernel_config=self.compute_kernel_config)
+        c = ttnn.matmul(d, e, compute_kernel_config=self.compute_kernel_config)
         ttnn.deallocate(d)
         cv = ttnn.multiply(c, v, dtype=ttnn.float32)
         ttnn.deallocate(c)
@@ -14223,7 +14237,7 @@ class AttentionPairBias(Module):
                                   + [(0, int(z.shape[-1]) - seq), (0, 0)], value=0.0)
                 ttnn.deallocate(qkv)
                 qkv = padded
-            if cat_w is not None and lever("dit_qkvf") and (self.token_dit or self.sdpa32) and not self.recentre:
+            if cat_w is not None and lever("dit_qkvf") and (self.token_dit or self.sdpa32):
                 o = self._qkvf(qkv, z, seq, bias_precomputed, seq_mask)
                 if o is not None:
                     return self._gate_out(s, o, cat_w)
@@ -14466,13 +14480,20 @@ class AttentionPairBias(Module):
               and (fp32 or (self.token_dit and _B2_TOKEN_DIT_SDPA and not self._raw_fp32()))
               and not self.kq_norm and len(qkv.shape) == 3 and sdpa32_chunk(n)
               and int(qkv.shape[-1]) == 3 * self.n_heads * self.padded_head_dim
-              and len(z.shape) == 4 and int(z.shape[-1]) == n and int(z.shape[1]) == self.n_heads)
+              and len(z.shape) == 4 and int(z.shape[-1]) == n and int(z.shape[1]) == self.n_heads
+              and (fp32 or not self.recentre))
         DIT_QKVF_STATS[0 if ok else 1] += 1
         if not ok:
             return None
         o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads) if fp32 else
              _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                            out_dtype=ttnn.bfloat16, ckc=_DIT_QKVF_CKC))
+        if self.recentre:
+            # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
+            hp = self.n_heads * self.padded_head_dim
+            v = ttnn.unsqueeze(qkv[..., 2 * hp:], 1)
+            o = self._recentre(o, v)
+            ttnn.deallocate(v)
         ttnn.deallocate(qkv)
         o = ttnn.reshape(o, (int(o.shape[0]), n, int(o.shape[3])))
         if n > seq:
