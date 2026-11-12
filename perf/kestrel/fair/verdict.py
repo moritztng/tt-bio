@@ -88,11 +88,77 @@ def control_voids(paths, model=MODEL, control=("opendde", 512)):
     return void, charge
 
 
+POOL = "-pool"  # a run dir kestrel-<size>-pool is one short control-bracketed session of a pooled cell (D-ko-100)
+
+
+def pool_lines(paths, void, charge, out):
+    """Write every line to `out` with its session's control factor on it (`control_factor`); every measure round of a
+    non-void `*-pool` run moves to one pooled run per box directory and size (`raw` = <out dir>/pool-<size>, the
+    session's own raw kept as `session_raw`).
+
+    A Galaxy that serves users lends 8 chips together for ~26 min, shorter than one 1024 session of 5 rounds, so a
+    cell is pooled from short sessions instead: each one bracketed by its own two controls and charged its own drift,
+    so a round can only come from a stretch both its controls saw. tt_side then judges the pool like any run: same
+    sha, chip count and batch, at least MIN_ROUNDS rounds.
+    """
+    with open(out, "w") as f:
+        for p in paths:
+            for r in M.jsonl(p):
+                raw = r.get("raw") or ""
+                if raw in charge:
+                    r["control_factor"] = charge[raw]["factor"]
+                    if r.get("phase") == "measure" and raw.endswith(POOL) and raw not in void:
+                        r |= {"session_raw": raw, "raw": f"{Path(raw).parent.parent}/pool-{r['size']}"}
+                f.write(json.dumps(r) + "\n")
+    return out
+
+
 def charged(t, charge):
-    """Name the control charge already in a cell's rate (tt_side applied it per line) and the rate measured before it."""
-    c = charge.get(t["raw"])
-    return t if c is None else t | {"control": c, "predictions_per_s_measured": round(
-        statistics.median(r["predictions_per_s"] for r in t["lines"]), 6)}
+    """Name the control charge already in a cell's rate (tt_side applied it per line) and the rate measured before it;
+    a pooled cell lists its sessions, each with its own charge, and every chip it ran on."""
+    ls = t["lines"]
+    if not any("control_factor" in r for r in ls):
+        return t
+    t = t | {"predictions_per_s_measured": round(statistics.median(r["predictions_per_s"] for r in ls), 6)}
+    if "session_raw" not in ls[0]:
+        return t | {"control": charge[t["raw"]]}
+    sess = {}
+    for r in ls:
+        sess.setdefault(r["session_raw"], []).append(r)
+    return t | {"chip_ids": sorted({i for r in ls for i in r["chip_ids"]}),
+                "pool": [{"raw": k, "rounds": len(v), "chip_ids": v[0]["chip_ids"]} | charge[k]
+                         for k, v in sorted(sess.items())]}
+
+
+def user_sizes(paths, charge):
+    """Ungated sizes users submit (PROTOCOL section 10, inputs u<size>_<pdb>): one row per run, rate charged the same
+    control drift as a gated cell. No ratio: the B200 side has no line at these sizes."""
+    runs = {}
+    for p in paths:
+        for r in M.jsonl(p):
+            if r.get("phase") == "measure" and r.get("model") == MODEL and str(r.get("input", "")).startswith("u"):
+                runs.setdefault(r["raw"], []).append(r)
+    out = []
+    for raw, rs in sorted(runs.items()):
+        arch = "bh" if rs[0].get("board_type") in BH_BOARDS else "wh"
+        ok = [r for r in rs if check(r, arch) is None]
+        if not ok:
+            continue
+        f = charge.get(raw, {}).get("factor")
+        rate = statistics.median(r["predictions_per_s"] for r in ok) * (f or 1.0)
+        out.append({"size": rs[0]["size"], "input": rs[0]["input"], "predictions_per_s": round(rate, 6),
+                    "s_per_prediction_per_chip": round((rs[0].get("chips") or 1) / rate, 2), "rounds": len(ok),
+                    "control_factor": f, "aiclk_mhz": [r["aiclk_mhz"] for r in ok],
+                    "foreign_cores_median": max(r.get("foreign_cores_median") or 0 for r in ok),
+                    "host": rs[0].get("host"), "board_type": rs[0].get("board_type"), "chips": rs[0].get("chips"),
+                    "sha": rs[0].get("sha"), "raw": raw, "t": max(r["t"] for r in ok)})
+    best = {}  # one row per host and size: a control-bracketed run before an unbracketed one, then the newest
+    for u in out:
+        k = (u["host"] or "", u["size"])
+        if k not in best or (u["control_factor"] is not None, u["t"]) > (best[k]["control_factor"] is not None,
+                                                                         best[k]["t"]):
+            best[k] = u
+    return [best[k] for k in sorted(best)]
 
 
 def prices(state, repo):
@@ -123,9 +189,10 @@ def main():
     state = Path(a.state)
     usd = prices(state, a.repo)
     void, charge = control_voids(a.runs)
-    tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF,
-                             lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS,
-                             scale=lambda r: charge.get(r["raw"], {}).get("factor", 1.0))
+    with tempfile.TemporaryDirectory() as d:
+        tt, rejected = M.tt_side([pool_lines(a.runs, void, charge, Path(d, "runs.jsonl"))], a.repo, MODEL, REF,
+                                 lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS,
+                                 scale=lambda r: r.get("control_factor", 1.0))
     gpu, ungraded = gpu_reference(state / "evidence" / "gpu-b200.jsonl", state / "gpu" / "arm_grade-b200.json",
                                   a.gpu_ungraded)
 
@@ -158,7 +225,7 @@ def main():
     written = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     old = json.loads((state / "VERDICT.json").read_text()) if (state / "VERDICT.json").exists() else {}
     out = {"verdict": verdict, "bar": BAR, "sizes": sizes, "usd_per_chip": usd, "tt_rejected_measure_rounds": rejected,
-           "tt_void_runs": void, "tt_control_charge": charge,
+           "tt_void_runs": void, "tt_control_charge": charge, "user_sizes": user_sizes(a.runs, charge),
            "work": WORK, "main_ref": REF,
            "formula": "(predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_dgx)",
            "protocol": "state/kestrel/PROTOCOL.md", "written": written}
@@ -177,6 +244,8 @@ def main():
            "main_sha": {p: {s: t["sha"] for s, t in c.items()} for p, c in per.items()},
            "b200_reference": {s: c["b200"] for s, c in sizes.items()},
            "ratio": {s: {p: c.get(p, {}).get("ratio") for p in PLATFORM.values()} for s, c in sizes.items()},
+           "user_sizes_measured": {f"{u['host']}:{u['size']}": u["predictions_per_s"]
+                                   for u in out["user_sizes"]},
            "verdict": verdict, "updated": written}
     fair = fair_md(out)
     if a.dry:
@@ -184,7 +253,8 @@ def main():
         print(fair)
         return
     for arch, plat in PLATFORM.items():
-        lines = [M.evidence_line(r) for t in tt.get(arch, {}).values() for r in t["lines"]]
+        lines = [M.evidence_line(r | {"raw": r.get("session_raw", r["raw"])})
+                 for t in tt.get(arch, {}).values() for r in t["lines"]]
         (state / "evidence" / f"tt-{plat}.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
     (state / "VERDICT.json").write_text(json.dumps(out, indent=1) + "\n")
     (state / "FAIR.md").write_text(M.carry_history(state / "FAIR.md", fair, written))
@@ -253,7 +323,10 @@ def fair_md(v):
             L.append(f"| {s} | {plat} | " + (" | ".join(str(x) for x in (
                 f"{t['predictions_per_s']} ({t['min']}-{t['max']}, {t['rounds']})" + (
                     f" = {t['predictions_per_s_measured']} x {t['control']['factor']} control "
-                    f"{t['control']['before_s']}->{t['control']['after_s']} s" if "control" in t else ""),
+                    f"{t['control']['before_s']}->{t['control']['after_s']} s" if "control" in t else
+                    f" = {t['predictions_per_s_measured']} measured, pooled from {len(t['pool'])} control-bracketed "
+                    f"sessions charged x{min(p['factor'] for p in t['pool'])}-{max(p['factor'] for p in t['pool'])}"
+                    if "pool" in t else ""),
                 f"{t['chips']} x {t['batch']}",
                 "/".join(str(x) for x in t["aiclk_mhz"]), t["foreign_cores_median"], t["host"], t["board_type"] or "", t["sha"][:9],
                 t["firmware"], f"{t.get('ratio', '')}" + (f" ({t['ratio_vs_ungraded']} vs ungraded)"
@@ -267,6 +340,14 @@ def fair_md(v):
         if u:
             L.append(f"| {s} | b200 ungraded | {u['predictions_per_s']} ({u['batches']}{', short' if u['short'] else ''})"
                      f" | {u['arm']} | | | {u['session']} | | | | caps the claim until graded |")
+    if v.get("user_sizes"):
+        L += ["", "Sizes users submit (ungated; no B200 line at these sizes, so no ratio):", "",
+              "| size | input | predictions/s (n) | s per prediction per chip | control | AICLK MHz | foreign cores | "
+              "host | board | sha |", "|---|---|---|---|---|---|---|---|---|---|"]
+        L += [f"| {u['size']} | {u['input']} | {u['predictions_per_s']} ({u['rounds']}) | "
+              f"{u['s_per_prediction_per_chip']} | {u['control_factor'] or 'none'} | "
+              f"{'/'.join(str(x) for x in u['aiclk_mhz'])} | {u['foreign_cores_median']} | {u['host']} | "
+              f"{u['board_type'] or ''} | {(u['sha'] or '')[:9]} |" for u in v["user_sizes"]]
     L += ["", f"TT measure rounds rejected: {v['tt_rejected_measure_rounds'] or 'none'}."]
     L += [f"* `{Path(raw).parent.name}/{Path(raw).name}`: {why}" for raw, why in sorted(v.get("tt_void_runs", {}).items())]
     return "\n".join(L) + "\n"
