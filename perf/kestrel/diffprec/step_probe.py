@@ -14,45 +14,13 @@ import torch
 import torch.nn.functional as F
 
 import tt_bio.protenix as P
+from dit_ref import dit as _dit_ref
 
 STEPS = {int(s) for s in os.environ.get("PROBE_STEPS", "100,150,180,195,199").split(",") if s}
 OUT = os.environ["PROBE_OUT"]
 # Fold arm: from this sampling step on, every denoise runs the engine's own fp32 host DiT (device_dit=False). If the
 # finished structure loses its radial inter-residue error, the device DiT of those steps is the site.
 HOST_DIT_FROM = int(os.environ.get("PROBE_HOST_DIT_FROM", "100000"))
-
-
-def _dit_f64(D, a_h, s_h, pair_z, extra):
-    nbk, hd, nh = D.DIT_BLOCKS, D.DIT_HEAD_DIM, D.DIT_N_HEADS
-    NT = a_h.shape[0]
-    g = lambda k: D._w["diffusion_transformer." + k].double()
-    z_h = F.layer_norm(pair_z.double(), (pair_z.shape[-1],))
-
-    def adaln(a, s, pre):
-        an = F.layer_norm(a, (a.shape[-1],))
-        sn = F.layer_norm(s, (s.shape[-1],)) * g(pre + "layernorm_s.weight")
-        return (torch.sigmoid(F.linear(sn, g(pre + "linear_s.weight"), g(pre + "linear_s.bias"))) * an
-                + F.linear(sn, g(pre + "linear_nobias_s.weight")))
-
-    for b in range(nbk):
-        A = f"blocks.{b}.attention_pair_bias."; C = f"blocks.{b}.conditioned_transition_block."
-        bias = F.linear(F.layer_norm(z_h, (z_h.shape[-1],)) * g(A + "layernorm_z.weight"),
-                        g(A + "linear_nobias_z.weight")).permute(2, 0, 1)
-        if extra is not None:
-            bias = bias + extra.double().unsqueeze(0)
-        an = adaln(a_h, s_h, A + "layernorm_a.")
-        Q = F.linear(an, g(A + "attention.linear_q.weight"), g(A + "attention.linear_q.bias")).reshape(NT, nh, hd).permute(1, 0, 2)
-        K = F.linear(an, g(A + "attention.linear_k.weight")).reshape(NT, nh, hd).permute(1, 0, 2)
-        V = F.linear(an, g(A + "attention.linear_v.weight")).reshape(NT, nh, hd).permute(1, 0, 2)
-        o = torch.einsum("hij,hjd->hid", torch.softmax(torch.einsum("hid,hjd->hij", Q, K) / hd ** 0.5 + bias, -1), V)
-        o = o.permute(1, 0, 2).reshape(NT, nh * hd) * torch.sigmoid(F.linear(an, g(A + "attention.linear_g.weight")))
-        ao = torch.sigmoid(F.linear(s_h, g(A + "linear_a_last.weight"), g(A + "linear_a_last.bias"))) \
-            * F.linear(o, g(A + "attention.linear_o.weight")) + a_h
-        an2 = adaln(ao, s_h, C + "adaln.")
-        bb = F.silu(F.linear(an2, g(C + "linear_nobias_a1.weight"))) * F.linear(an2, g(C + "linear_nobias_a2.weight"))
-        a_h = torch.sigmoid(F.linear(s_h, g(C + "linear_s.weight"), g(C + "linear_s.bias"))) \
-            * F.linear(bb, g(C + "linear_nobias_b.weight")) + ao
-    return a_h
 
 
 _ORIG = {"denoise": P.DiffusionModule.denoise, "denoise_traced": P.DiffusionModule.denoise_traced}
@@ -103,7 +71,14 @@ def _compare(self, k, x_noisy, t_hat, cond, out):
     keep_dd = self.device_dit
     extra = cond.get("structural_pair_attn_bias")
     self.device_dit = False
-    self._token_dit = lambda a, s, biases, NT: _dit_f64(self, a.double(), s.double(), cond["pair_z"], extra).float()
+    cap = {}
+
+    def f64(a, s, biases, NT):
+        cap["a_in"], cap["s_in"] = a.double().numpy(), s.double().numpy()
+        out = _dit_ref(self, a.double(), s.double(), cond["pair_z"], extra)
+        cap["a_out"] = out.numpy()
+        return out.float()
+    self._token_dit = f64
     hold = cond.pop("dit_biases", None)
     cond["dit_biases"] = [None]                             # truthy: skip the fp32 host bias build
     try:
@@ -118,7 +93,13 @@ def _compare(self, k, x_noisy, t_hat, cond, out):
     os.makedirs(OUT, exist_ok=True)
     np.savez(os.path.join(OUT, f"step{k}.npz"), x_noisy=x0[0].double().numpy(), t_hat=float(t_hat.reshape(-1)[0]),
              dev=dev[0].double().numpy(), ref=ref[0].double().numpy(), out=out[0].double().numpy(),
-             a2t=S.argmax(1).numpy(), has_tok=(S.sum(1) > 0).numpy())
+             a2t=S.argmax(1).numpy(), has_tok=(S.sum(1) > 0).numpy(), **cap)
+    # Once per fold, the DiT's fixed inputs: what dit_emul.py needs to replay the block stack card-free.
+    fixed = os.path.join(OUT, "dit_fixed.npz")
+    if not os.path.exists(fixed):
+        w = {k: v.double().numpy() for k, v in self._w.items() if k.startswith("diffusion_transformer.")}
+        np.savez(fixed, pair_z=cond["pair_z"].float().numpy(),
+                 extra=(extra.double().numpy() if extra is not None else np.zeros(0)), **w)
     print(f"PROBE step {k} t_hat {float(t_hat.reshape(-1)[0]):.4f} saved", flush=True)
 
 

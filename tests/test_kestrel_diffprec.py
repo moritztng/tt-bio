@@ -55,15 +55,13 @@ def test_fp32_is_exact_against_float64():
     assert max(qm.binned_rms(r, e).values()) < 1e-5
 
 
-def test_step_probe_f64_dit_matches_engine_host_dit():
-    """step_probe._dit_f64 is the engine host DiT (_token_dit + _dit_pair_biases) in float64, on random weights."""
-    import os, sys, types, torch
-    os.environ.setdefault("PROBE_OUT", "/nonexistent")
+def test_dit_ref_matches_engine_host_dit():
+    """dit_ref.dit is the engine host DiT (_token_dit + _dit_pair_biases) in float64, on random weights; its rounding
+    hook at fp32 stays at fp32 distance and at bf16 moves the output by bf16 distance."""
+    import types, torch
     pytest.importorskip("ttnn")  # tt_bio.protenix imports it; no device is opened
     import tt_bio.protenix as P
-    keep = P.DiffusionModule.denoise, P.DiffusionModule.denoise_traced
-    sp = _load("step_probe")                       # patches the class on import; undo it for the rest of the session
-    P.DiffusionModule.denoise, P.DiffusionModule.denoise_traced = keep
+    dit_ref = _load("dit_ref")
     torch.manual_seed(0)
     nb, hd, nh, NT, ca, cs, cz = 2, 8, 4, 10, 32, 24, 16
     w = {}
@@ -81,5 +79,8 @@ def test_step_probe_f64_dit_matches_engine_host_dit():
     D = types.SimpleNamespace(_w=w, DIT_BLOCKS=nb, DIT_HEAD_DIM=hd, DIT_N_HEADS=nh)
     a, s, z, ex = torch.randn(NT, ca), torch.randn(NT, cs), torch.randn(NT, NT, cz), torch.randn(NT, NT)
     ref = P.DiffusionModule._token_dit(D, a, s, P.DiffusionModule._dit_pair_biases(D, z, ex), NT)
-    got = sp._dit_f64(D, a.double(), s.double(), z, ex)
+    got = dit_ref.dit(D, a.double(), s.double(), z, ex)
     assert float((got - ref.double()).abs().max()) < 1e-4 * float(ref.abs().max())
+    rel = lambda fmt: float((dit_ref.dit(D, a.double(), s.double(), z, ex, rnd=lambda t: t.to(fmt).double())  # noqa: E731
+                             - got).norm() / got.norm())
+    assert rel(torch.float32) < 1e-5 and rel(torch.bfloat16) > 1e-3
