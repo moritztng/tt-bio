@@ -21,6 +21,7 @@
 # Upstream revision: bd54a05d047b8925a241056f36d619700604068a
 # Upstream file: runner/template_search.py
 
+import hashlib
 import os
 import pathlib
 import shutil
@@ -54,6 +55,8 @@ def run_template_search(
     msa_for_template_search_dir: Optional[str] = None,
     msa_for_template_search_name: Optional[str] = None,
     hmmsearch_binary_path: Optional[str] = None,
+    msa_for_template_search_paths: Optional[list[str]] = None,
+    output_path: Optional[str] = None,
     hmmbuild_binary_path: Optional[str] = None,
     seqres_database_path: Optional[str] = None,
 ) -> None:
@@ -64,6 +67,9 @@ def run_template_search(
         msa_for_template_search_dir: Directory containing MSA files.
             Templates will be saved in the same directory.
         msa_for_template_search_name: Comma-separated names of MSA files to search.
+        msa_for_template_search_paths: Exact MSA paths; when given, file names need not follow the
+            pairing/non_pairing convention (OpenDDE-v2 upstream, runner/template_search.py).
+        output_path: Where the hits go; default hmmsearch.a3m in msa_for_template_search_dir.
         hmmsearch_binary_path: Path to hmmsearch binary.
         hmmbuild_binary_path: Path to hmmbuild binary.
         seqres_database_path: Path to sequence database.
@@ -71,8 +77,18 @@ def run_template_search(
     # msa_for_template_search_dir contains the paired/unpaired MSA files, used for template search
     assert msa_for_template_search_dir is not None, "input msa dir should not be None"
 
-    # msa_for_template_search_name is the name of MSA files to search, e.g. pairing,non_pairing
-    assert msa_for_template_search_name is not None, "input msa name should not be None"
+    if msa_for_template_search_paths is None:
+        # msa_for_template_search_name is the name of MSA files to search, e.g. pairing,non_pairing
+        assert msa_for_template_search_name is not None, "input msa name should not be None"
+        msa_paths = [os.path.join(msa_for_template_search_dir, f"{name}.a3m")
+                     for name in msa_for_template_search_name.split(",")]
+    else:
+        msa_paths = list(dict.fromkeys(os.fspath(p) for p in msa_for_template_search_paths))
+        if not msa_paths:
+            raise ValueError("At least one MSA path is required for template search.")
+        missing = [p for p in msa_paths if not os.path.isfile(p)]
+        if missing:
+            raise FileNotFoundError("Template-search MSA files do not exist: " + ", ".join(missing))
 
     if hmmsearch_binary_path is None:
         hmmsearch_binary_path = shutil.which("hmmsearch")
@@ -124,10 +140,8 @@ def run_template_search(
         alphabet="amino",
     )
     max_a3m_query_sequences = 300
-    msa_search_list = msa_for_template_search_name.split(",")
     msa_a3m = ""
-    for unpaired_msa in msa_search_list:
-        unpaired_msa_path = f"{msa_for_template_search_dir}/{unpaired_msa}.a3m"
+    for unpaired_msa_path in msa_paths:
         logger.info(f"msa path: {unpaired_msa_path}")
         if os.path.exists(unpaired_msa_path):
             with open(unpaired_msa_path, "r") as f:
@@ -145,15 +159,15 @@ def run_template_search(
         a3m=msa_a3m,
     )
 
-    with open(f"{msa_for_template_search_dir}/hmmsearch.a3m", "w") as f:
+    if output_path is None:
+        output_path = os.path.join(msa_for_template_search_dir, "hmmsearch.a3m")
+    with open(output_path, "w") as f:
         f.write(hmmsearch_a3m)
     template_end_time = time.time()
     logger.info(
         f"Template search done!, using {template_end_time - template_start_time}"
     )
-    logger.info(
-        f"Template result is saved at: {msa_for_template_search_dir}/hmmsearch.a3m"
-    )
+    logger.info(f"Template result is saved at: {output_path}")
 
 
 def update_template_info(
@@ -187,47 +201,39 @@ def update_template_info(
                 ):
                     continue
 
-                # Get MSA path to perform template search
-                paired_msa_path = protein_chain.get("pairedMsaPath")
-                unpaired_msa_path = protein_chain.get("unpairedMsaPath")
-                msa_dir = None
-                if paired_msa_path and os.path.exists(paired_msa_path):
-                    msa_dir = os.path.dirname(paired_msa_path)
-                elif unpaired_msa_path and os.path.exists(unpaired_msa_path):
-                    msa_dir = os.path.dirname(unpaired_msa_path)
-
-                if msa_dir and os.path.exists(msa_dir):
-                    pairing_exists = os.path.exists(
-                        os.path.join(msa_dir, "pairing.a3m")
+                # Search exactly the MSA files the chain names (OpenDDE-v2 upstream): a non-standard
+                # name gets its own hmmsearch-<hash>.a3m, and a chain with no MSA file is an error
+                # rather than a silently template-free chain.
+                msa_paths = list(dict.fromkeys(
+                    p for p in (protein_chain.get("pairedMsaPath"), protein_chain.get("unpairedMsaPath"))
+                    if p and os.path.isfile(p)))
+                if not msa_paths:
+                    raise FileNotFoundError(
+                        f"Template search for task {task_name!r} needs an existing pairedMsaPath or "
+                        "unpairedMsaPath on every protein chain; `tt-bio prep --use_template` searches "
+                        "the MSAs first.")
+                msa_dir = os.path.dirname(msa_paths[0])
+                if {os.path.basename(p) for p in msa_paths} <= {"pairing.a3m", "non_pairing.a3m"}:
+                    template_name = "hmmsearch.a3m"
+                else:
+                    identity = "\0".join(os.path.abspath(p) for p in msa_paths).encode("utf-8")
+                    template_name = f"hmmsearch-{hashlib.blake2b(identity, digest_size=8).hexdigest()}.a3m"
+                template_path = os.path.join(msa_dir, template_name)
+                if not os.path.exists(template_path):
+                    logger.info(
+                        f"Running template search for task {task_name}, "
+                        f"sequence: {protein_chain.get('sequence', '')}"
                     )
-                    non_pairing_exists = os.path.exists(
-                        os.path.join(msa_dir, "non_pairing.a3m")
+                    run_template_search(
+                        msa_for_template_search_dir=msa_dir,
+                        msa_for_template_search_paths=msa_paths,
+                        output_path=template_path,
+                        hmmsearch_binary_path=hmmsearch_binary_path,
+                        hmmbuild_binary_path=hmmbuild_binary_path,
+                        seqres_database_path=seqres_database_path,
                     )
-
-                    if pairing_exists or non_pairing_exists:
-                        msa_names = []
-                        if pairing_exists:
-                            msa_names.append("pairing")
-                        if non_pairing_exists:
-                            msa_names.append("non_pairing")
-
-                        msa_name_str = ",".join(msa_names)
-                        template_path = os.path.join(msa_dir, "hmmsearch.a3m")
-
-                        if not os.path.exists(template_path):
-                            logger.info(
-                                f"Running template search for task {task_name}, "
-                                f"sequence: {protein_chain.get('sequence', '')}"
-                            )
-                            run_template_search(
-                                msa_for_template_search_dir=msa_dir,
-                                msa_for_template_search_name=msa_name_str,
-                                hmmsearch_binary_path=hmmsearch_binary_path,
-                                hmmbuild_binary_path=hmmbuild_binary_path,
-                                seqres_database_path=seqres_database_path,
-                            )
-                        protein_chain["templatesPath"] = template_path
-                        actual_updated = True
+                protein_chain["templatesPath"] = template_path
+                actual_updated = True
     return actual_updated
 
 
