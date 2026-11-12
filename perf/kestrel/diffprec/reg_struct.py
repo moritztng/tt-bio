@@ -2,7 +2,7 @@
 
     <python with biotite> -I reg_struct.py BASE_DIR FIX_DIR SEED FLOOR_SEED
 
-Top-ranked sample (upstream ranking_score) per seed; heavy-atom RMSD after Kabsch, atoms paired by
+Top-ranked sample (upstream ranking_score; v1 OpenDDE's structures/<case>__seed_<s>.cif) per seed; heavy-atom RMSD after Kabsch, atoms paired by
 (chain, residue, name). delta = base SEED vs fix SEED; floor = base SEED vs base FLOOR_SEED.
 """
 import json, sys
@@ -17,6 +17,8 @@ def top(d, seed):
         sc = json.loads(j.read_text())["ranking_score"]
         if best is None or sc > best[0]:
             best = (sc, j.with_name(j.name.replace("_summary_confidence_", "_")).with_suffix(".cif"))
+    if best is None:  # v1 OpenDDE's layout: structures/<case>__seed_<s>.cif is the top-ranked model
+        return next(Path(d).rglob(f"structures/*__seed_{seed}.cif"))
     return best[1]
 
 
