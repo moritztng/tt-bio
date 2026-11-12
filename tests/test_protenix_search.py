@@ -31,15 +31,16 @@ def test_template_search_fills_templates_path(tmp_path, monkeypatch):
     src, d = _job(tmp_path)
     calls = []
 
-    def fake(msa_for_template_search_dir, msa_for_template_search_name, **tools):
-        calls.append((msa_for_template_search_dir, msa_for_template_search_name, tools))
-        Path(msa_for_template_search_dir, "hmmsearch.a3m").write_text(">hit\nMKV\n")
+    def fake(msa_for_template_search_dir, msa_for_template_search_paths, output_path, **tools):
+        calls.append((msa_for_template_search_dir, msa_for_template_search_paths, output_path, tools))
+        Path(output_path).write_text(">hit\nMKV\n")
 
     monkeypatch.setattr(template_search, "run_template_search", fake)
     out = pj.search(src, tmp_path / "s", use_template=True, seqres_database_path="/db.fasta")
     assert out == tmp_path / "s" / "jobs-final-updated.json"          # upstream's name for the prepared JSON
-    assert calls == [(str(d), "non_pairing", {"hmmsearch_binary_path": None, "hmmbuild_binary_path": None,
-                                             "seqres_database_path": "/db.fasta"})]
+    assert calls == [(str(d), [str(d / "non_pairing.a3m")], str(d / "hmmsearch.a3m"),
+                      {"hmmsearch_binary_path": None, "hmmbuild_binary_path": None,
+                       "seqres_database_path": "/db.fasta"})]
     assert pj.read_jobs(out)[0].templates == {"A": str(d / "hmmsearch.a3m")}
     calls.clear()
     pj.search(src, tmp_path / "s", use_template=True)                  # an existing hmmsearch.a3m is reused
@@ -47,10 +48,59 @@ def test_template_search_fills_templates_path(tmp_path, monkeypatch):
 
 
 def test_template_search_needs_a_chain_msa(tmp_path, monkeypatch):
-    """As upstream: a chain with no MSA on disk gets no template search."""
+    """As OpenDDE-v2 upstream (runner/template_search.py update_template_info): a chain with no MSA on disk is an
+    error, not a silently template-free fold."""
     src, _ = _job(tmp_path, msa=False)
     monkeypatch.setattr(template_search, "run_template_search", lambda **_k: pytest.fail("searched"))
-    assert pj.search(src, tmp_path / "s", use_template=True) == src
+    with pytest.raises(FileNotFoundError, match="tt-bio prep --use_template"):
+        pj.search(src, tmp_path / "s", use_template=True)
+
+
+def test_template_search_reads_the_named_msa_files(tmp_path, monkeypatch):
+    """A user MSA under any name is searched, into its own hmmsearch-<hash>.a3m (OpenDDE-v2 upstream); only the
+    named files are read, not whatever else sits in the directory."""
+    d = tmp_path / "mine"
+    d.mkdir()
+    (d / "my_chain.a3m").write_text(">query\nMKV\n")
+    (d / "non_pairing.a3m").write_text(">query\nMKV\n>other\nMKI\n")
+    src = tmp_path / "jobs.json"
+    src.write_text(json.dumps([{"name": "j", "sequences": [
+        {"proteinChain": {"sequence": "MKV", "count": 1, "unpairedMsaPath": str(d / "my_chain.a3m")}}]}]))
+    seen = []
+
+    def fake(msa_for_template_search_paths, output_path, **_k):
+        seen.append(msa_for_template_search_paths)
+        Path(output_path).write_text(">hit\nMKV\n")
+
+    monkeypatch.setattr(template_search, "run_template_search", fake)
+    out = pj.search(src, tmp_path / "s", use_template=True)
+    assert seen == [[str(d / "my_chain.a3m")]]
+    tpl = pj.read_jobs(out)[0].templates["A"]
+    assert Path(tpl).parent == d and Path(tpl).name.startswith("hmmsearch-") and Path(tpl).exists()
+
+
+def test_run_template_search_reads_exact_paths(tmp_path, monkeypatch):
+    """run_template_search concatenates exactly the given files and writes output_path."""
+    a, b = tmp_path / "a.a3m", tmp_path / "b.a3m"
+    a.write_text(">q\nMKV")
+    b.write_text(">r\nMKI\n")
+    got = {}
+
+    def fake_hmm(database_path, hmmsearch_config, max_a3m_query_sequences, a3m):
+        got["a3m"] = a3m
+        return ">hit\nMKV\n"
+
+    monkeypatch.setattr(template_search, "run_hmmsearch_with_a3m", fake_hmm)
+    db = tmp_path / "db.fasta"
+    db.write_text(">x\nM\n")
+    out = tmp_path / "o" / "hits.a3m"
+    out.parent.mkdir()
+    template_search.run_template_search(str(tmp_path), msa_for_template_search_paths=[str(a), str(b), str(a)],
+                                        output_path=str(out), hmmsearch_binary_path="/bin/true",
+                                        hmmbuild_binary_path="/bin/true", seqres_database_path=str(db))
+    assert got["a3m"] == ">q\nMKV\n>r\nMKI\n" and out.read_text() == ">hit\nMKV\n"
+    with pytest.raises(FileNotFoundError, match="do not exist"):
+        template_search.run_template_search(str(tmp_path), msa_for_template_search_paths=[str(tmp_path / "no.a3m")])
 
 
 def test_missing_hmmsearch_is_upstreams_error(tmp_path, monkeypatch):
