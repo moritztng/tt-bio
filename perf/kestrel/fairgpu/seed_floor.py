@@ -36,16 +36,15 @@ def flat(ga):
 def rmsd_fit(A, B):
     return float(struc.rmsd(A, struc.superimpose(A, B)[0]))
 
-out = {}
-for n, size in (("k256_5sak", 256), ("k512_9fm7", 512), ("k1024_7wux", 1024)):
-    a, b = load(top(Path(sys.argv[1]) / n, 101)), load(top(Path(sys.argv[1]) / n, 102))
+def compare(a, b):
+    """CA RMSD (Kabsch, copies matched) of structure b onto a, and the drug ligand's heavy-atom RMSD under that fit."""
     pa = (a.atom_name == "CA") & struc.filter_amino_acids(a)
     pb = (b.atom_name == "CA") & struc.filter_amino_acids(b)
     ga, gb = chains(a, pa), chains(b, pb)
     A = struc.concatenate(flat(ga))
     B = min((struc.concatenate(o) for o in orders(gb)), key=lambda B: rmsd_fit(A, B))
     fit, tr = struc.superimpose(A, B)
-    rec = {"input": n, "size": size, "ca_rmsd_a": round(float(struc.rmsd(A, fit)), 3), "n_ca": len(A)}
+    rec = {"ca_rmsd_a": round(float(struc.rmsd(A, fit)), 3), "n_ca": len(A)}
     ha, hb = a.hetero & (a.element != "H"), b.hetero & (b.element != "H")
     if ha.any():
         la, lb = chains(a, ha), chains(b, hb)
@@ -57,6 +56,13 @@ for n, size in (("k256_5sak", 256), ("k512_9fm7", 512), ("k1024_7wux", 1024)):
         drug = max(la, key=lambda k: len(la[k][0]))
         rec |= {"ligand": str(la[drug][0].res_name[0]), "ligand_rmsd_a": round(lrmsd([drug]), 3),
                 "all_hetero_rmsd_a": round(lrmsd(list(la)), 3)}
-    out[str(size)] = rec
-Path(sys.argv[2]).write_text(json.dumps(out, indent=1) + "\n")
-print(json.dumps(out))
+    return rec
+
+GATED = (("k256_5sak", 256), ("k512_9fm7", 512), ("k1024_7wux", 1024))
+
+if __name__ == "__main__":
+    out = {str(size): {"input": n, "size": size, **compare(load(top(Path(sys.argv[1]) / n, 101)),
+                                                           load(top(Path(sys.argv[1]) / n, 102)))}
+           for n, size in GATED}
+    Path(sys.argv[2]).write_text(json.dumps(out, indent=1) + "\n")
+    print(json.dumps(out))

@@ -5,6 +5,7 @@
 # PHASES=ref (env) runs setup + reference outputs only, on any NVIDIA card: no burn gate, no timed arm, since a
 # reference structure does not depend on clocks. PHASES=quality: setup + quality tier B only. Default PHASES=all.
 # PHASES=timing: burn gate, import gate and the arms only (no climb, no references), for a short credit-bound session;
+# PHASES=climb: burn gate, import gate, the ARMS at K=1 and the batch climb on this box (no references).
 # ARMS=a,b and SIZES=k256_5sak,k512_9fm7 (input stems) narrow it, in that order. MARGIN_S: deadline slack (1200 s).
 # Needs /root/kc/qinputs (pushed by qb2): inputs/ (frozen, INDEX.json), drop.zip, ckpt/opendde_v2_rc_bf16.pt, MANIFEST.sha256
 set -u
@@ -12,7 +13,7 @@ CAP_H=${1:-9}; T0=$(date +%s); DEADLINE=$(python3 -c "print(int($T0 + $CAP_H*360
 B=/root/kc/kfg; Q=/root/kc/qinputs; I=$Q/inputs; SRC=/root/kestrel/src; CK=/root/kestrel/ckpt/opendde_v2_rc_bf16.pt
 VENV=/opt/kfg-venv; PY="$VENV/bin/python -I"; mkdir -p $B; cd /root/kc
 export OPENDDE_ROOT_DIR=/root/kestrel/data PATH=$PATH:/root/.local/bin KFG_SESSION=${KFG_SESSION:-kfg-b200}
-PHASES=${PHASES:-all}; TIMED=0; case $PHASES in all|timing) TIMED=1;; esac
+PHASES=${PHASES:-all}; TIMED=0; case $PHASES in all|timing|climb) TIMED=1;; esac; REFS=0; case $PHASES in all|ref) REFS=1;; esac
 export KFG_GPU="$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1) vast:$(cut -d' ' -f1 /root/kc/instance 2>/dev/null)"
 say(){ echo "$(date -u +%FT%TZ) box_kfg: $*"; }
 fail(){ say "FAILED: $1"; echo "$1" > $B/KFG-FAILED; exit 3; }
@@ -76,7 +77,7 @@ for arm in $ORDER; do LN=torch; case $arm in *fastln) LN=fast_layernorm;; esac
 echo ok > $B/ARMS-DONE
 fi
 
-if [ $PHASES = all ]; then
+if [ $PHASES = all ] || [ $PHASES = climb ]; then
 
 # Batch climb: per gated size, the two fastest K=1 arms double K until a rung fails or two rungs each buy < 2 %.
 for inp in $GATED; do n=$(basename $inp .json)
@@ -148,8 +149,8 @@ fi
 
 # Reference outputs: the drop's default arm through its own CLI, seeds 101-106 (30 structures per job), on the gated
 # inputs and every drop example that ships its MSAs. Seed floor = seeds 101 vs 102 of these, graded off the box.
-[ $PHASES = timing ] || mkdir -p $B/ref
-[ $PHASES = timing ] || for spec in "$I/k256_5sak.json:$I" "$I/k512_9fm7.json:$I" "$I/k1024_7wux.json:$I" "$I/show_5sak.json:$I" \
+[ $REFS = 1 ] && mkdir -p $B/ref
+[ $REFS = 1 ] && for spec in "$I/k256_5sak.json:$I" "$I/k512_9fm7.json:$I" "$I/k1024_7wux.json:$I" "$I/show_5sak.json:$I" \
   "$SRC/examples/example.json:$SRC" "$SRC/examples/example_constraint_msa.json:$SRC" \
   "$SRC/examples/examples_with_template/example_9fm7.json:$SRC" "$SRC/examples/examples_with_rna_msa:$SRC"; do
   f=${spec%%:*} cwd=${spec#*:} n=$(basename $f .json); [ "$(cat $B/ref/rc-$n 2>/dev/null)" = 0 ] && continue; left || break
@@ -158,7 +159,7 @@ fi
   (cd $cwd && timeout 10800 $VENV/bin/opendde pred -i $f -o $B/ref/$n --seeds 101,102,103,104,105,106 \
      --load_checkpoint_path $CK $extra) > $B/ref/$n.log 2>&1; echo $? > $B/ref/rc-$n
 done
-[ $PHASES = timing ] || echo ok > $B/REF-DONE
+[ $REFS = 1 ] && echo ok > $B/REF-DONE
 [ $PHASES = ref ] && ! ls $B/ref/rc-* >/dev/null 2>&1 && fail "no reference job ran"
 [ $PHASES = ref ] || grep -q '"kind": "warm"' $B/runs.jsonl || fail "no arm produced a warm batch"
 echo ok > $B/KFG-DONE; say "done after $(( $(date +%s) - T0 ))s"
