@@ -20,8 +20,8 @@ import ttnn
 from .protenix import (NORMAL_LEVERS as _FAMILY_NORMAL, BRES_NORMAL, T1_PSIG, T2_TAIL, TRIATT_K1, TRIATT_LN, TRIATT_LN_B8_FAST,
                        WS_CHAIN, WS_FAST, _KeyedWeights)
 from . import hostlane
-from .envflags import env_flag
 from .opendde_data import STRUCTURAL_TOKEN_ROLES
+from .confidence_export import DISTOGRAM_GRID
 from . import page_copy as _page_copy
 from . import tenstorrent as _T
 from .tenstorrent import _acc_concat, concat_host_bytes, dram_peak, get_device, under_levers
@@ -665,8 +665,8 @@ class OpenDDE:
     axis. Ships co-folding only (no design/affinity)."""
 
     def __init__(self, state_dict, compute_kernel_config, device=None, diffusion_fp32=None, levers=None):
-        """diffusion_fp32: the diffusion module's precision; None keeps the bf16 pin below
-        (OPENDDE_DIFFUSION_FP32=1 lifts it). Guided runs pass True (host_controller.diffusion_precision).
+        """diffusion_fp32: the diffusion module's precision; None resolves it as Protenix-v2 does (fp32,
+        bf16 under the `diffusion_bf16` lever). Guided runs pass True (host_controller.diffusion_precision).
         levers: the precision levers this model builds and folds under, the same switches
         Protenix-v2 runs (`tenstorrent.LEVERS`); None takes the mode's set
         (`tenstorrent.model_levers`): `NORMAL_LEVERS` (Protenix family set + ws_chain + T2 tail; `BH_NORMAL_LEVERS` on
@@ -692,22 +692,16 @@ class OpenDDE:
             self._shared["distogram_head.linear.weight"].float().numpy().tobytes()).hexdigest()[:16]
         # Shared Protenix-v2-family stack (input embedder, trunk, diffusion, confidence),
         # built at the checkpoint's c_z.
-        # Reused verbatim -- no duplicated orchestration class. diffusion_fp32=False pins
-        # OpenDDE to its own validated bf16 diffusion config regardless of Protenix-v2's
-        # PROTENIX_DIFFUSION_FP32_DEVICE default (fp32 diffusion is >60x slower on OpenDDE's
-        # atom-level tensors, see tt-bio-shared-diffusion-global-env-default-regression).
+        # Reused verbatim -- no duplicated orchestration class. The diffusion stack runs fp32 like
+        # Protenix-v2 and upstream: in bf16 the atom stack and the token DiT's attention carry absolute
+        # position on a ~|x|/256 grid, and inter-residue bonds came out 0.40 A off at 80-120 A from the
+        # centroid (A100 0.02 A; perf/kestrel/diffprec/).
         # gated_move=True: E6 fires on 1048 of the fold's 1216 trimul channel moves at c_z=384
         # and is torch.equal to the sequence it replaces at both slice widths.
-        #
-        # OPENDDE_DIFFUSION_FP32=1 lifts the bf16 pin for an A/B. The pin is a perf decision,
-        # so it needs an opt-out that does not also flip Protenix-v2 (which is what
-        # PROTENIX_DIFFUSION_FP32_DEVICE would do -- tt-bio-shared-diffusion-global-env-default-regression).
-        # Diagnostic only: fp32 here is >60x slower on OpenDDE's atom-level tensors.
         self._protenix = Protenix(
             self._shared, compute_kernel_config, self.dev, c_z=C["c_z"], msa_update_first=True,
-            diffusion_fp32=(env_flag("OPENDDE_DIFFUSION_FP32", False) if diffusion_fp32 is None
-                            else diffusion_fp32), gated_move=True,
-            softmax_scope="opendde", levers=self._levers)
+            diffusion_fp32=diffusion_fp32, gated_move=True,
+            softmax_scope="opendde", levers=self._levers, distogram_grid=DISTOGRAM_GRID["opendde"])
         # Kestrel's constraint embedder (none on the public checkpoints): the trunk reads
         # feats["constraint_feature.distance"] through it, and refuses that feature without it.
         from .kestrel import ConstraintEmbedder

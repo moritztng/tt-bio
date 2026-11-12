@@ -7,7 +7,7 @@
 # stray child cannot keep the lock past the session.
 # usage: qb2arm.sh CARD OUT job...
 C=$1 O=$2; shift 2
-LOCK_WAIT_S=3600
+LOCK_WAIT_S=${LOCK_WAIT_S:-3600}  # a caller queuing behind a long gate leg passes more
 WT=/home/ttuser/.coworker/wt/kestrel-fair-tt
 K=/home/ttuser/conf/kestrel
 PY=$K/ttbio-venv/bin/python; CK=$K/drop/opendde_v2_rc_bf16.pt

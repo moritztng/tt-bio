@@ -9,7 +9,9 @@ Mol-1's (`perf/mol1/fair/verdict.py`): warm measure rounds, no dev flags, clean 
 is out, one chip of qb2's loaded p300c box (D-ko-19; the board is on every line and in FAIR.md), WH on >= 8
 chips of one Galaxy, plus this campaign's rules from state/kestrel/PROTOCOL.md: the sha is on conf/kestrel (the
 embargoed integration branch stands in for main until release), the run config did the protocol's work, and the
-round's AICLK clears its arch (BH >= 1200 MHz, WH within 5 % of its 1000 MHz nominal, D-kfg-02).
+round's AICLK clears its arch (BH >= 1200 MHz, WH within 5 % of its 1000 MHz nominal, D-kfg-02), and the sha
+carries the engine floor (--engine-floor, default the fp32-diffusion fix every shipping tree has, D-ko-118), so a
+cell timed on an older, faster engine cannot stand in for the one that ships.
 
     ratio = (predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_a_dgx)
 
@@ -39,6 +41,20 @@ SIZES, BAR = M.SIZES, M.BAR
 PLATFORM = {"bh": "galaxy_bh", "wh": "galaxy_wh"}
 BH_BOARDS = ("p150a", "p300c")  # D-ko-19: a qb2 p300c chip stands in while qb1's p150a is out
 CLOCK = {"bh": (1200, None), "wh": (950, 1050)}  # admitted AICLK MHz per round, PROTOCOL section 5
+ENGINE_FLOOR = "767f2cd2d"  # diffprec: diffusion in fp32 like upstream, ~15 % slower than bf16 (D-ko-118)
+
+
+def floor_check(repo, floor):
+    """r -> reason or None: the run's sha must contain `floor`."""
+    seen = {}
+
+    def f(r):
+        sha = r.get("sha") or ""
+        if sha not in seen:
+            seen[sha] = bool(sha) and subprocess.run(["git", "merge-base", "--is-ancestor", floor, sha], cwd=repo,
+                                                     capture_output=True).returncode == 0
+        return None if seen[sha] else f"engine: {sha[:9]} predates the floor {floor}"
+    return f
 
 
 def check(r, arch):
@@ -130,7 +146,7 @@ def charged(t, charge):
                          for k, v in sorted(sess.items())]}
 
 
-def user_sizes(paths, charge):
+def user_sizes(paths, charge, floor=lambda r: None):
     """Ungated sizes users submit (PROTOCOL section 10, inputs u<size>_<pdb>): one row per run, rate charged the same
     control drift as a gated cell. No ratio: the B200 side has no line at these sizes."""
     runs = {}
@@ -141,7 +157,7 @@ def user_sizes(paths, charge):
     out = []
     for raw, rs in sorted(runs.items()):
         arch = "bh" if rs[0].get("board_type") in BH_BOARDS else "wh"
-        ok = [r for r in rs if check(r, arch) is None]
+        ok = [r for r in rs if check(r, arch) is None and floor(r) is None]
         if not ok:
             continue
         f = charge.get(raw, {}).get("factor")
@@ -184,14 +200,16 @@ def main():
     ap.add_argument("--gpu-ungraded", nargs="*", default=[],
                     help="raw B200 runs.jsonl of arms not yet graded into evidence; a faster one caps the claim "
                          "(GPU at its best) until fair-gpu grades it in or rejects it")
+    ap.add_argument("--engine-floor", default=ENGINE_FLOOR, help="a TT line counts only if its sha contains this")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
+    floor = floor_check(a.repo, a.engine_floor)
     state = Path(a.state)
     usd = prices(state, a.repo)
     void, charge = control_voids(a.runs)
     with tempfile.TemporaryDirectory() as d:
         tt, rejected = M.tt_side([pool_lines(a.runs, void, charge, Path(d, "runs.jsonl"))], a.repo, MODEL, REF,
-                                 lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS,
+                                 lambda r, arch: void.get(r.get("raw")) or check(r, arch) or floor(r), BH_BOARDS,
                                  scale=lambda r: r.get("control_factor", 1.0))
     gpu, ungraded = gpu_reference(state / "evidence" / "gpu-b200.jsonl", state / "gpu" / "arm_grade-b200.json",
                                   a.gpu_ungraded)
@@ -225,13 +243,14 @@ def main():
     written = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     old = json.loads((state / "VERDICT.json").read_text()) if (state / "VERDICT.json").exists() else {}
     out = {"verdict": verdict, "bar": BAR, "sizes": sizes, "usd_per_chip": usd, "tt_rejected_measure_rounds": rejected,
-           "tt_void_runs": void, "tt_control_charge": charge, "user_sizes": user_sizes(a.runs, charge),
+           "tt_void_runs": void, "tt_control_charge": charge, "user_sizes": user_sizes(a.runs, charge, floor),
            "work": WORK, "main_ref": REF,
            "formula": "(predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_dgx)",
            "protocol": "state/kestrel/PROTOCOL.md", "written": written}
     out |= {k: v for k, v in old.items() if k not in out}  # keys other rows own, e.g. the launch example
     per = {PLATFORM[x]: c for x, c in tt.items()}
-    row = {"status": "done" if verdict in ("PASS", "FAIL") else "running",
+    # done once the verdict is final and the sizes users submit are measured on the same engine floor
+    row = {"status": "done" if verdict in ("PASS", "FAIL") and out["user_sizes"] else "running",
            "platforms": sorted(per), "hosts": sorted({t["host"] for c in per.values() for t in c.values()}),
            "cards": {p: sorted({i for t in c.values() for i in t["chip_ids"]}) for p, c in per.items()},
            "fw": {p: sorted({str(t["firmware"]) for t in c.values()}) for p, c in per.items()}, "sizes": list(SIZES),
