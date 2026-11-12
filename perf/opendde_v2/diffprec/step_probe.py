@@ -73,6 +73,15 @@ def _step(self, name, x_noisy, t_hat, cond):
     out = _ORIG[name](self, x_noisy, t_hat, cond)
     if k not in STEPS or cond.get("pair_z") is None:
         return out
+    try:
+        _compare(self, k, x_noisy, t_hat, cond, out)
+    except Exception:                                       # a probe bug must not cost the fold its window
+        import traceback
+        print(f"PROBE step {k} FAILED\n{traceback.format_exc()}", flush=True)
+    return out
+
+
+def _compare(self, k, x_noisy, t_hat, cond, out):
     x0 = x_noisy[:1]
     plain = _ORIG["denoise"]
     dev = plain(self, x0, t_hat, cond)                      # device DiT, untraced, sample 0
@@ -95,8 +104,7 @@ def _step(self, name, x_noisy, t_hat, cond):
     np.savez(os.path.join(OUT, f"step{k}.npz"), x_noisy=x0[0].double().numpy(), t_hat=float(t_hat.reshape(-1)[0]),
              dev=dev[0].double().numpy(), ref=ref[0].double().numpy(), out=out[0].double().numpy(),
              a2t=S.argmax(1).numpy(), has_tok=(S.sum(1) > 0).numpy())
-    print(f"PROBE step {k} via {name} t_hat {float(t_hat.reshape(-1)[0]):.4f} saved", flush=True)
-    return out
+    print(f"PROBE step {k} t_hat {float(t_hat.reshape(-1)[0]):.4f} saved", flush=True)
 
 
 P.DiffusionModule.denoise = _probe("denoise")
