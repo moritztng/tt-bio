@@ -15058,26 +15058,37 @@ class Transition(Module):
         b8 = weight_dtype == ttnn.bfloat16
         self.norm_weight = self.torch_to_tt("norm.weight", dtype=weight_dtype)
         self.norm_bias = self.torch_to_tt("norm.bias", dtype=weight_dtype)
-        self._fc = {on: tuple(self.torch_to_tt(f"fc{i}.weight", dtype=ttnn.bfloat8_b if on else weight_dtype)
-                              for i in (1, 2, 3))
-                    for on in ({lever("transition_b8"), lever_built("transition_b8")} if b8 else {False})}
+        # Uploaded on first read, per weight set: a pair transition that `transition_ws` serves reads only its
+        # own `_ws` copy, so eager originals were a second device copy of every weight it holds (OpenDDE WH
+        # normal at c_z 512: ~3.3 MiB bfp8 per transition, ~16 MiB/bank over a Kestrel fold, enough to push the
+        # second 1024 fold's refiner trimul onto the host). Only the row-blocked fallback and the single track
+        # read them.
+        self._fc = dict.fromkeys({lever("transition_b8"), lever_built("transition_b8")} if b8 else {False})
+        self._fc_dtype = weight_dtype
         self._w12 = {}
 
     @property
     def _hidden_b8(self) -> bool:
         return lever("transition_b8") if len(self._fc) > 1 else next(iter(self._fc))
 
+    def _fc_weights(self) -> tuple:
+        b8 = self._hidden_b8
+        if self._fc[b8] is None:
+            self._fc[b8] = tuple(self.torch_to_tt(f"fc{i}.weight", dtype=ttnn.bfloat8_b if b8 else self._fc_dtype)
+                                 for i in (1, 2, 3))
+        return self._fc[b8]
+
     @property
     def fc1_weight(self):
-        return self._fc[self._hidden_b8][0]
+        return self._fc_weights()[0]
 
     @property
     def fc2_weight(self):
-        return self._fc[self._hidden_b8][1]
+        return self._fc_weights()[1]
 
     @property
     def fc3_weight(self):
-        return self._fc[self._hidden_b8][2]
+        return self._fc_weights()[2]
 
     def _fc12_weight(self):
         """fc1|fc2 interleaved for the fc12g kernel, built on first use; None unless `swiglu_fc12g` is on (and
