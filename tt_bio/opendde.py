@@ -21,6 +21,7 @@ from .protenix import (NORMAL_LEVERS as _FAMILY_NORMAL, BRES_NORMAL, T1_PSIG, T2
                        WS_CHAIN, WS_FAST, _KeyedWeights)
 from . import hostlane
 from .opendde_data import STRUCTURAL_TOKEN_ROLES
+from .confidence_export import DISTOGRAM_GRID
 from . import page_copy as _page_copy
 from . import tenstorrent as _T
 from .tenstorrent import _acc_concat, concat_host_bytes, dram_peak, get_device, under_levers
@@ -695,7 +696,7 @@ class OpenDDE:
         self._protenix = Protenix(
             self._shared, compute_kernel_config, self.dev, c_z=C["c_z"], msa_update_first=True,
             diffusion_fp32=diffusion_fp32, gated_move=True,
-            softmax_scope="opendde", levers=self._levers)
+            softmax_scope="opendde", levers=self._levers, distogram_grid=DISTOGRAM_GRID["opendde"])
         # Kestrel's constraint embedder (none on the public checkpoints): the trunk reads
         # feats["constraint_feature.distance"] through it, and refuses that feature without it.
         from .kestrel import ConstraintEmbedder
