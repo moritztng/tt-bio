@@ -100,6 +100,52 @@ def test_sampler_defaults_are_upstreams():
     assert DIFFUSION_SAMPLES.get("opendde-v2", DIFFUSION_SAMPLES_DEFAULT) == 5   # batch_inference.py pred -e
 
 
+def test_msa_env_default_is_upstreams(tmp_path):
+    """opendde-v2's unpaired search adds the ColabFold environmental DB as upstream's does
+    (msa_service_client.py:381); other models do not; an explicit flag wins either way; a local DB
+    without the env DB searches without it rather than failing."""
+    from tt_bio.main import _resolve_use_envdb
+    assert _resolve_use_envdb("opendde-v2", None, None, use_msa_server=True) is True
+    assert _resolve_use_envdb("protenix-v2", None, None, use_msa_server=True) is False
+    assert _resolve_use_envdb("opendde-v2", False, None, use_msa_server=True) is False
+    assert _resolve_use_envdb("protenix-v2", True, None) is True
+    assert _resolve_use_envdb("opendde-v2", None, str(tmp_path)) is False
+    (tmp_path / "COLABDB_READY").touch()
+    assert _resolve_use_envdb("opendde-v2", None, str(tmp_path)) is True
+    # No search this run (--msa_cache_only, --msa_endpoint): the default must not move the lookup to env/.
+    assert _resolve_use_envdb("opendde-v2", None, None) is False
+
+
+def test_msa_env_search_has_its_own_cache_file(tmp_path, monkeypatch):
+    """An env and a plain search of one sequence land in two files, and the plain one keeps the
+    top-level {hash}.a3m, so an opendde-v2 run sharing --msa_dir never hands another model env-depth
+    rows and no existing cache moves. Goes through the worker's dir resolution and search stage."""
+    import tt_bio.main as M
+    from tt_bio import worker
+    from tt_bio.cache import msa_cache_dir, seq_hash
+    seq = "MKTAYIAKQRQISFVKSHFSRQ"
+    calls = []
+
+    def fake_mmseqs2(seqs, prefix, use_env=False, **kw):
+        calls.append(use_env)
+        return [f">101\n{s}\n>hit_{'env' if use_env else 'plain'}\n{s}\n" for s in seqs]
+
+    monkeypatch.setattr(M, "run_mmseqs2", fake_mmseqs2)
+    base, h = tmp_path / "msa", seq_hash(seq)
+    for env in (False, True):
+        d = msa_cache_dir(base, env)
+        d.mkdir(parents=True)                       # predict creates it in the parent
+        cfg = {"msa_dir": str(d), "use_envdb": env, "use_msa_server": True}
+        cfg["msa_dir"] = worker._resolve_msa_dir(cfg, tmp_path / "cache")
+        worker.search_msas(tmp_path / "job.yaml", [("A", seq, None, "protein", None)], cfg)
+    assert calls == [False, True]
+    assert set(base.rglob(f"{h}.a3m")) == {base / f"{h}.a3m", base / "env" / f"{h}.a3m"}
+    assert "hit_plain" in (base / f"{h}.a3m").read_text() and "hit_env" in (base / "env" / f"{h}.a3m").read_text()
+    # A worker that cannot write the controller's dir falls back to its own cache, still keyed.
+    gone = {"msa_dir": str(tmp_path / "elsewhere"), "use_envdb": True}
+    assert Path(worker._resolve_msa_dir(gone, tmp_path / "cache")) == tmp_path / "cache" / "msa" / "env"
+
+
 def test_tfg_guidance_help_names_opendde_v2():
     """FLAG_READERS lets opendde-v2 read --use_tfg_guidance, so its help must say so."""
     from tt_bio.main import predict
@@ -220,23 +266,49 @@ def _grade(ref, test):
             med([rmsd(a, b) for a in g for b in t]))
 
 
+def _shape(v):
+    return [_shape(x) for x in v] if isinstance(v, list) and v and isinstance(v[0], list) else (
+        len(v) if isinstance(v, list) else type(v).__name__)
+
+
+def _check_outputs(job, ref, test):
+    """upstream's output contract on every seed both sides folded: same files, same summary keys and shapes,
+    confidences finite and in range, samples ranked by ranking_score, full_data shaped like upstream's when written"""
+    seeds = sorted(ref.keys() & test.keys())
+    assert seeds, f"{job}: no seed folded on both sides (golden {sorted(ref)}, TT {sorted(test)})"
+    for s in seeds:
+        assert test[s].keys() == ref[s].keys(), f"{job} seed {s}: samples {sorted(test[s])} != {sorted(ref[s])}"
+        for k, (cif, summ) in test[s].items():
+            gcif, gold = ref[s][k]
+            assert cif.name == gcif.name and cif.parent.relative_to(cif.parents[3]) == \
+                gcif.parent.relative_to(gcif.parents[3]), f"{job} s{s} k{k}: {cif} not at upstream's {gcif}"
+            assert {k2: _shape(v) for k2, v in summ.items()} == {k2: _shape(v) for k2, v in gold.items()}, \
+                f"{job} s{s} k{k}: summary keys/shapes differ from upstream's"
+            for key, (lo, hi) in RANGE.items():
+                v = float(summ[key])
+                assert math.isfinite(v) and lo <= v <= hi, f"{job} s{s} k{k}: {key} {v} outside [{lo}, {hi}]"
+            for key in ("chain_plddt", "chain_ptm", "chain_iptm", "chain_pair_iptm", "chain_pair_plddt"):
+                flat = list(itertools.chain.from_iterable(x if isinstance(x, list) else [x] for x in summ[key]))
+                assert all(math.isfinite(x) and 0 <= x <= 1 for x in flat), f"{job} s{s} k{k}: {key} {flat}"
+            assert summ["num_recycles"] == gold["num_recycles"], f"{job} s{s}: {summ['num_recycles']} recycles"
+            full = cif.with_name(cif.name.replace("_sample_", "_full_data_sample_").replace(".cif", ".json"))
+            gfull = gcif.with_name(full.name)
+            if full.exists() and gfull.exists():
+                a, b = json.loads(full.read_text()), json.loads(gfull.read_text())
+                assert {k2: _shape(v) for k2, v in a.items()} == {k2: _shape(v) for k2, v in b.items()}, \
+                    f"{job} s{s} k{k}: full_data keys/shapes differ from upstream's"
+                assert all(0 <= x <= 100 for x in a["atom_plddt"]), f"{job} s{s} k{k}: atom_plddt out of range"
+        rs = [summ["ranking_score"] for _k, (_c, summ) in sorted(test[s].items())]
+        assert rs == sorted(rs, reverse=True), f"{job} s{s}: samples not ranked by ranking_score {rs}"
+
+
 def _check_job(job):
     ref, test = _folds(Path(_REF), job), _folds(Path(_RUNS), job)
     if ref.keys() < GOLDEN_SEEDS:  # kestrel-ref captures goldens seed by seed; an incomplete one is not graded yet
         pytest.skip(f"golden for {job} under {_REF} has seeds {sorted(ref)} of {sorted(GOLDEN_SEEDS)}")
     assert test, f"no fold of {job} under {_RUNS}"
     assert ref.keys() <= test.keys(), f"{job}: seeds {sorted(test)} do not cover the golden's {sorted(ref)}"
-    for s in ref:
-        assert test[s].keys() == ref[s].keys(), f"{job} seed {s}: samples {sorted(test[s])} != {sorted(ref[s])}"
-        for k, (_c, summ) in test[s].items():
-            gold = ref[s][k][1]
-            assert set(gold) <= set(summ), f"{job} s{s} k{k}: summary lacks {sorted(set(gold) - set(summ))}"
-            for key, (lo, hi) in RANGE.items():
-                if key in gold:
-                    v = float(summ[key])
-                    assert math.isfinite(v) and lo <= v <= hi, f"{job} s{s} k{k}: {key} {v} outside [{lo}, {hi}]"
-        rs = [summ["ranking_score"] for _k, (_c, summ) in sorted(test[s].items())]
-        assert rs == sorted(rs, reverse=True), f"{job} s{s}: samples not ranked by ranking_score {rs}"
+    _check_outputs(job, ref, test)
     gg, tt, gt = _grade(ref, test)
     assert None not in (gg, tt, gt), f"{job}: folds do not share 90 % of their atoms"
     bar = SPREAD_SLACK * gg
@@ -249,6 +321,17 @@ def _check_job(job):
 @pytest.mark.parametrize("feature", sorted(JOB))
 def test_feature_folds_like_upstream(feature):
     _check_job(JOB[feature])
+
+
+@_needs_runs
+@pytest.mark.parametrize("job", sorted(set(JOB.values())))
+def test_outputs_follow_upstreams_contract(job):
+    """output_format, confidence_heads, sampler_options (5 samples, 10 recycles) and cli_yaml (every job is a YAML
+    through tt-bio predict) on whatever seeds this arm folded, independent of the spread bar"""
+    ref, test = _folds(Path(_REF), job), _folds(Path(_RUNS), job)
+    if not test:
+        pytest.skip(f"{job} not folded under {_RUNS}")
+    _check_outputs(job, ref, test)
 
 
 
