@@ -3444,8 +3444,9 @@ def _sdpa32(q, k, v, mask, scale: float) -> ttnn.Tensor:
     return out
 
 
-# `AttentionPairBias.enable_recentre`'s ones-lane broadcast matrices, (device, [P, P], [H*P, H*P]) per
-# (id(device), H, P, head_dim); the device is kept in the entry so its id cannot be reused.
+# `AttentionPairBias.enable_recentre`'s ones-lane matrices per (id(device), H, P, head_dim): (device, [P, P] broadcast
+# for the head layout, [H*P, 32] select and [32, H*P] broadcast for the concatenated heads); the device is kept in the
+# entry so its id cannot be reused.
 _RECENTRE_E: dict = {}
 
 
@@ -13905,28 +13906,42 @@ class AttentionPairBias(Module):
         b[2 * H * P + d::P] = 1.0
         self.qkv_bias = ttnn.from_torch(b.to(torch.bfloat16 if self.dtype == ttnn.bfloat16 else torch.float32),
                                         layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.dtype)
+        assert H <= 32
         e = torch.zeros(P, P)
         e[d, :d] = 1.0
-        # [P, P] for the head layout, block-diagonal [H*P, H*P] for the concatenated heads `_qkvf` writes.
-        # Uploaded once per device and shape; every DiT block reads the same pair.
+        # The concatenated heads `_qkvf` writes take the block-diagonal of e factored through one tile of head
+        # lanes: sel picks each head's ones lane into lane h, bc spreads lane h over head h's lanes. sel @ bc is
+        # the block-diagonal exactly, at 2 * 32 / (H * P) of its matmul work (1/16 at 16 heads of 64 lanes).
+        # Uploaded once per device and shape; every DiT block reads the same matrices.
+        sel, bc = torch.zeros(H * P, 32), torch.zeros(32, H * P)
+        for h in range(H):
+            sel[h * P + d, h] = 1.0
+            bc[h, h * P:h * P + d] = 1.0
         key = (id(self.device), H, P, d)
         if key not in _RECENTRE_E:
             up = lambda m: ttnn.from_torch(m, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.float32)  # noqa: E731
-            _RECENTRE_E[key] = (self.device, up(e), up(torch.block_diag(*[e] * H)))
+            _RECENTRE_E[key] = (self.device, up(e), up(sel), up(bc))
         self._recentre_e = _RECENTRE_E[key][1:]
         self.recentre = True
 
     def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor) -> ttnn.Tensor:
         """o + (1 - o[..., head_dim]) * v, on head-layout [S, H, N, padded_head_dim] or on the concatenated
         heads [..., H * padded_head_dim]: each head's pad-lane complement broadcast over its head lanes by
-        one matmul ([P, P], or block-diagonal; the other blocks add exact zeros, so both layouts compute
-        the same value). The complement, ~1e-3, is what the matmul operand rounds, so the rounding is
-        relative to it."""
+        one matmul against [P, P], or by two through one tile of head lanes (select, then broadcast). Every
+        product is the complement times 1 plus exact zeros, so both layouts compute the same value. The
+        complement, ~1e-3, is what the matmul operand rounds, so the rounding is relative to it; rounding it
+        again in the second matmul changes nothing."""
         if o.dtype != ttnn.float32:
             o = ttnn.typecast(o, ttnn.float32)
-        e = self._recentre_e[int(o.shape[-1]) != self.padded_head_dim]
         d = ttnn.rsub(o, 1.0)
-        c = ttnn.matmul(d, e, compute_kernel_config=self.compute_kernel_config)
+        mm = lambda a, b: ttnn.matmul(a, b, compute_kernel_config=self.compute_kernel_config)  # noqa: E731
+        e, sel, bc = self._recentre_e
+        if int(o.shape[-1]) == self.padded_head_dim:
+            c = mm(d, e)
+        else:
+            c1 = mm(d, sel)
+            c = mm(c1, bc)
+            ttnn.deallocate(c1)
         ttnn.deallocate(d)
         cv = ttnn.multiply(c, v, dtype=ttnn.float32)
         ttnn.deallocate(c)
