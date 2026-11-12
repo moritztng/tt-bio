@@ -1729,7 +1729,6 @@ T1_NB = {(12, 16, 12): 8}
 # so a, b and g_out are bit-identical. At OpenDDE's c_z 384 (3 launches) the layer_norm was 4.67 of T1's 16.18 ms
 # at 512 on a Wormhole Galaxy chip, 1000 MHz (t1abl, ABL 1). A/B knob; True is production.
 T1_LN1 = True
-T1_LN1_REFUSED = [0]             # calls whose xn DRAM refused, so each group normed z itself
 # Row tiles per work item: 32 = one unit (b, xt, yt) per item; 16 = each unit as two items, rows 0-15 and
 # 16-31, which are faces 0-1 and 2-3 of every [B, C, S, S] tile the writer gathers, so the two halves
 # write disjoint bytes. Every row is computed exactly as in the whole unit (same LN, same K order).
@@ -2114,39 +2113,13 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     ab = ttnn.bfloat8_b if b8 else ttnn.bfloat16
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
     fg = t1_fgate(pkey, mask, fg) and groups == 1
-    # A refused output declines T1 here, with nothing left allocated, so the caller's channel loop runs at the
-    # budget it would have had: let through, the refusal reached the in-projection's handler, which halved that
-    # shape's budget for the rest of the fold (WH 1024 c_z 512: chunk 64, GAP-WH.md 1024).
-    outs = []
-    try:
-        for s, dt in (([B, C, S, S], ab), ([B, C, S, S], ab),
-                      (shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16)):
-            outs.append(alloc(s, dt))
-    except Exception as exc:                                                   # noqa: BLE001
-        from .size_limits import is_alloc_refusal
-        for o in outs:
-            ttnn.deallocate(o)
-        if not is_alloc_refusal(exc):
-            raise
-        T1_STATS[1] += 1
-        k = ("t1:dram", "x".join(str(int(d)) for d in x.padded_shape))
-        REJECTS[k] = REJECTS.get(k, 0) + 1
-        return None
+    outs = [alloc([B, C, S, S], ab), alloc([B, C, S, S], ab),
+            alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16)]
     key = ("t1", str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL)
-    xn = None
-    if T1_LN1 and groups > 1:
-        # xn only saves re-running the layer_norm per group; a, b and g_out are bit-identical without it (T1_LN1),
-        # so where DRAM will not hold a fourth pair-sized buffer each group norms z itself.
-        try:
-            xn = alloc(shp)
-        except Exception as exc:                                               # noqa: BLE001
-            from .size_limits import is_alloc_refusal
-            if not is_alloc_refusal(exc):
-                raise
-            T1_LN1_REFUSED[0] += 1
+    xn = alloc(shp) if T1_LN1 and groups > 1 else None
     for g in range(groups):
         ln1 = 0 if xn is None else 1 if g == 0 else 2
         entry = _CACHE.get(key + (g, ln1))
