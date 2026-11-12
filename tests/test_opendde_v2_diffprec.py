@@ -133,3 +133,25 @@ def test_recentre_pad_lane_recipe_equals_the_formula():
     got = o + ((1.0 - o) @ e) * vp
     want = wr @ v + (1.0 - wr.sum(-1, keepdim=True)) * v
     assert torch.allclose(got[:, :d], want, rtol=0, atol=1e-12)
+
+
+def test_recentre_on_concatenated_heads_equals_the_per_head_formula():
+    """The same recipe on the concatenated heads `_qkvf` writes, [N, H*P] against block-diagonal E: every head gets
+    o_h + (1 - sum_j w_hij) v_h, and no head reads another head's ones lane."""
+    torch = pytest.importorskip("torch")
+    H, P = 3, 64
+    heads = [_attention_case(n=200) for _ in range(H)]
+    d = heads[0][1].shape[1]
+    vp = torch.zeros(heads[0][1].shape[0], H * P, dtype=torch.float64)
+    o = torch.zeros_like(vp)
+    want = []
+    for h, (_, v, w) in enumerate(heads):
+        w = (w * (1.0 + 0.01 * h)).to(torch.bfloat16).double()  # a different complement per head
+        vp[:, h * P:h * P + d], vp[:, h * P + d] = v, 1.0
+        o[:, h * P:(h + 1) * P] = w @ vp[:, h * P:(h + 1) * P]
+        want.append(w @ v + (1.0 - w.sum(-1, keepdim=True)) * v)
+    e = torch.zeros(P, P, dtype=torch.float64)
+    e[d, :d] = 1.0
+    got = o + ((1.0 - o) @ torch.block_diag(*[e] * H)) * vp
+    for h in range(H):
+        assert torch.allclose(got[:, h * P:h * P + d], want[h], rtol=0, atol=1e-12)
