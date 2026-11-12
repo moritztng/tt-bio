@@ -3091,7 +3091,7 @@ class Protenix:
 
     def __init__(self, model_state_dict, compute_kernel_config, device=None, c_z=None,
                  msa_update_first=False, diffusion_fp32=None, gated_move=False,
-                 softmax_scope="protenix", levers=None, size_levers=()):
+                 softmax_scope="protenix", levers=None, size_levers=(), distogram_grid=None):
         """diffusion_fp32: explicit per-instantiation override for the coordinate-sensitive
         diffusion stack's precision; None falls back to PROTENIX_DIFFUSION_FP32_DEVICE (default
         fp32). Callers that share this class across models (e.g. OpenDDE) should pass this
@@ -3105,8 +3105,11 @@ class Protenix:
         levers: the precision levers (`tenstorrent.LEVERS`) this model builds and folds under,
         active only inside its own build and fold. `load_from_checkpoint` passes the mode's set,
         and then `--fast` means those levers and nothing else. None is the empty set.
-        size_levers: added to them for a target that pads to `SIZE_LEVERS_MIN_TOKENS` or more (`size_levers`)."""
+        size_levers: added to them for a target that pads to `SIZE_LEVERS_MIN_TOKENS` or more (`size_levers`).
+        distogram_grid: the distogram head's (first, last, n_bins) when it is not Protenix's 64-bin grid (OpenDDE);
+        it picks the contact-probability rule (`protenix_output.contact_probs`)."""
         import tt_bio.tenstorrent as _TT
+        self.distogram_grid = distogram_grid
         self._levers = _TT.parse_levers(levers or ())
         self._size_levers = frozenset(size_levers) - self._levers
         with _TT.levers(self._levers, also=self._size_levers):
@@ -3641,13 +3644,13 @@ class Protenix:
                 ch.drop_device_resident()
         if keep_logits:
             from .protenix_output import contact_probs
-            contact = contact_probs(self.distogram_logits(z_trunk.result()))
+            contact = contact_probs(self.distogram_logits(z_trunk.result()), grid=self.distogram_grid)
             for c in confs:
                 c["contact_probs"] = contact
         return confs
 
     def distogram_logits(self, z_trunk):
-        """Upstream's DistogramHead on the host trunk pair (N,N,c_z): L(z) + L(z)^T, (N,N,64).
+        """Upstream's DistogramHead on the host trunk pair (N,N,c_z): L(z) + L(z)^T, (N,N,n_bins).
         It reads the trunk and feeds nothing back, so no coordinate depends on it."""
         import torch.nn.functional as F
         d = F.linear(z_trunk.float(), self._w["distogram_head.linear.weight"].float(),
