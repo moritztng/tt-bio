@@ -586,6 +586,8 @@ BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # 1000 MHz mean every fold (kestrel-whgap abcat, 2026-11-12): 256 tokens 50.75 -> 49.93 s, 512 tokens 143.54 -> 143.15 s
 # (inside the 1.6 s round spread). Seeds 101-103: every sample's closest same-seed counterpart is 0.05-0.18 A CA
 # (seed floor 0.23 A at 256, 0.44 A at 512); at 512 two seeds' top pick swaps between samples tied to 1e-4 in ranking score.
+# OpenDDE Wormhole 11-set normal grade vs the same sha without it (44 paired folds, seeds 101-104): PASS, every CI covers
+# 0 (DockQ +0.006, pLDDT +0.0000), same-seed top pose median 0.149 A vs a 2.53 A seed floor.
 # Both chips take trimul_t1_c512 (NORMAL_LEVERS): it fuses both trimul halves at a c_z 512 pair and is a no-op at
 # narrower ones. Graded on a c_z 512 model, same sha +/- the lever (kestrel-trimul512, 2026-11-11). BH p150a, 5 warm
 # folds per size, AICLK 1268-1343 MHz: 256 tokens 43.8 -> 30.1 s, same-seed RMSD 0.137 A vs a 0.399 A seed floor;
