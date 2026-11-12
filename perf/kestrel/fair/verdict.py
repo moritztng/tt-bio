@@ -114,8 +114,8 @@ POOL = "-pool"  # a run dir kestrel-<size>-pool is one short control-bracketed s
 
 def pool_lines(paths, void, charge, out):
     """Write every line to `out` with its session's control factor on it (`control_factor`); every measure round of a
-    non-void `*-pool` run moves to one pooled run per box directory and size (`raw` = <out dir>/pool-<size>, the
-    session's own raw kept as `session_raw`).
+    non-void `*-pool` run moves to one pooled run per host, box directory and size (`raw` = <host>:<out dir>/pool-<size>,
+    the session's own raw kept as `session_raw`; two Galaxies share the same out path).
 
     A Galaxy that serves users lends 8 chips together for ~26 min, shorter than one 1024 session of 5 rounds, so a
     cell is pooled from short sessions instead: each one bracketed by its own two controls and charged its own drift,
@@ -129,8 +129,8 @@ def pool_lines(paths, void, charge, out):
                 if raw in charge:
                     r["control_factor"] = charge[raw]["factor"]
                     if r.get("phase") == "measure" and raw.endswith(POOL) and raw not in void:
-                        r |= {"session_raw": raw,
-                              "raw": f"{r.get('host')}:{Path(raw).parent.parent}/pool-{r['size']}"}
+                        r |= {"session_raw": raw, "raw": f"{r['host']}:" * bool(r.get("host"))
+                              + f"{Path(raw).parent.parent}/pool-{r['size']}"}
                 f.write(json.dumps(r) + "\n")
     return out
 
