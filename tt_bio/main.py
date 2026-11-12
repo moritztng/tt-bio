@@ -91,7 +91,7 @@ from tt_bio import __version__, size_limits, weights
 from tt_bio.data import const
 from tt_bio.data.mol import load_molecules
 from tt_bio.data.msa import run_mmseqs2
-from tt_bio.cache import EMPTY_MSA, cached, paired_msa_dir, publish_file, publish_text, seq_hash
+from tt_bio.cache import EMPTY_MSA, cached, msa_cache_dir, paired_msa_dir, publish_file, publish_text, seq_hash
 from tt_bio.data.parse import parse_a3m, parse_csv, parse_fasta, parse_yaml
 from tt_bio.data.pdb import write_atom_array
 from tt_bio.data.types import Coords, Input, Interface
@@ -193,7 +193,8 @@ def _upstream_search_options(f):
     helps = {"hmmsearch_binary_path": "hmmsearch for template search (default: PATH)",
              "hmmbuild_binary_path": "hmmbuild for template search (default: PATH)",
              "seqres_database_path": "template search database (default: $MOL_ROOT_DIR/search_database/"
-                                     "pdb_seqres_20261001.fasta)",
+                                     "pdb_seqres_20261001.fasta; opendde-v2: pdb_seqres_2022_09_28.fasta, "
+                                     "as upstream)",
              "nhmmer_binary_path": "nhmmer for RNA MSA search (default: PATH)",
              "hmmalign_binary_path": "hmmalign for RNA MSA search (default: PATH)",
              "hmmbuild_rna_binary_path": "RNA hmmbuild (default: --hmmbuild_binary_path)",
@@ -2961,6 +2962,8 @@ def _read_bio_constraints(path):
                     "Bond constraint needs atom1 and atom2 as [chain, residue, atom].")
             bonds.append(((str(a1[0]), int(a1[1]), str(a1[2])),
                           (str(a2[0]), int(a2[1]), str(a2[2]))))
+        elif _is_mol1_condition(c):
+            continue                      # Mol-1-constraint, read by _read_mol1_constraints
         elif "pocket" in c or "contact" in c:
             kind = "pocket" if "pocket" in c else "contact"
             raise click.ClickException(
@@ -2970,6 +2973,37 @@ def _read_bio_constraints(path):
         else:
             raise click.ClickException(f"Unsupported constraint for Protenix: {c}")
     return bonds
+
+
+def _is_mol1_condition(item) -> bool:
+    """A `constraints:` list item in Mol-1-constraint's shape: `site`, `exclusion`, or a `contact` given as
+    `pairs` / `token_pairs` (a Boltz contact names token1 / token2 instead)."""
+    if "site" in item or "exclusion" in item:
+        return True
+    c = item.get("contact")
+    return isinstance(c, dict) and bool({"pairs", "token_pairs"} & set(c))
+
+
+def _read_mol1_constraints(path) -> dict | None:
+    """The input's Mol-1-constraint conditions (SITE / CONTACT / EXCLUSION), parsed by upstream's rules
+    (`mol1_constraint.parse`), or None when it names none. Each kind is one list item, as in upstream's
+    `constraints` object; an upstream JSON input is converted to the same items."""
+    if path.suffix.lower() not in (".yml", ".yaml"):
+        return None
+    import yaml
+    from tt_bio import mol1_constraint
+    doc = yaml.safe_load(path.read_text()) or {}
+    merged = {}
+    for c in doc.get("constraints", []) or []:
+        if isinstance(c, dict) and _is_mol1_condition(c):
+            for k, v in c.items():
+                if k in merged:
+                    raise click.ClickException(f"Give one '{k}' constraint per input; list all its residues in it.")
+                merged[k] = v
+    try:
+        return mol1_constraint.parse(merged or None)
+    except ValueError as e:
+        raise click.ClickException(str(e))
 
 
 def _read_cyclic(path) -> list[str]:
@@ -3327,10 +3361,46 @@ SAMPLING_STEPS = {"esmfold2": 100, "esmfold2-fast": 100, "rf3": 50}
 SAMPLING_STEPS_DEFAULT = 200
 SAMPLING_STEPS_EXECUTED = {100: 68, 50: 49}
 
-#: Structures per fold when --diffusion_samples is unset. mol1 is 5, `mol pred -e`'s default, so a
-#: plain `tt-bio predict --model mol1` writes the same five ranked samples upstream does.
-DIFFUSION_SAMPLES = {"mol1": 5}
+#: Structures per fold when --diffusion_samples is unset. mol1 and opendde-v2 are 5, their upstream CLIs'
+#: default (`mol pred -e`, `batch_inference.py pred -e`), so a plain `tt-bio predict` writes the same five
+#: ranked samples upstream does.
+DIFFUSION_SAMPLES = {"mol1": 5, "opendde-v2": 5}
 DIFFUSION_SAMPLES_DEFAULT = 1
+
+#: Models whose upstream unpaired MSA search also reads the ColabFold environmental DB, used when
+#: --use_envdb/--no_use_envdb is left unset. Every other model searches without it.
+#: opendde-v2: upstream msa_service_client.py:381 (run_mmseqs2(..., use_env=True, use_pairing=False)).
+MSA_USE_ENV = {"opendde-v2": True}
+
+#: Models whose upstream template search defaults to another PDB seqres snapshot than Mol-1's
+#: pdb_seqres_20261001.fasta, used when --use_template searches and --seqres_database_path is unset.
+#: opendde-v2: upstream runner/template_search.py:110 (pdb_seqres_2022_09_28.fasta under the root dir).
+SEQRES_DEFAULT = {"opendde-v2": "pdb_seqres_2022_09_28.fasta"}
+
+
+def _default_seqres(model, search_tools):
+    """``search_tools`` with --seqres_database_path filled from :data:`SEQRES_DEFAULT` when unset;
+    the file sits where the vendored search looks for its own default ($MOL_ROOT_DIR/search_database)."""
+    if search_tools.get("seqres_database_path") is not None or model not in SEQRES_DEFAULT:
+        return search_tools
+    root = Path(os.environ.get("MOL_ROOT_DIR", str(Path.home()))) / "search_database"
+    return {**search_tools, "seqres_database_path": str(root / SEQRES_DEFAULT[model])}
+
+
+def _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server=False):
+    """--use_envdb as given, else the model's upstream default (:data:`MSA_USE_ENV`). The default
+    only steers a search this run makes (ColabFold API or local DB): with --msa_cache_only, an
+    --msa_endpoint or no source it would just move the cache lookup to ``env/`` and miss the
+    plain cache. A local DB without the environmental DB cannot honour it either, so it searches
+    without it and says so."""
+    if use_envdb is not None:
+        return use_envdb
+    want = MSA_USE_ENV.get(model, False) and bool(use_msa_server or msa_db_path)
+    if want and msa_db_path and not (Path(msa_db_path) / "COLABDB_READY").exists():
+        click.secho(f"Note: {model}'s upstream also searches the ColabFold environmental DB, which {msa_db_path} "
+                    "lacks; its MSAs will be shallower (`tt-bio msa --db all` adds it).", fg="yellow")
+        return False
+    return want
 
 
 def _grouped_defaults(table, default, models):
@@ -3555,7 +3625,9 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
               help="Treat --msa_dir as the ONLY MSA source: never search (online or local), and "
                    "fail rather than fold a chain single-sequence when its a3m is not cached. Use "
                    "for reproducible benchmark runs, where an unnoticed search changes MSA depth.")
-@click.option("--use_envdb", is_flag=True, help="Also search ColabFold environmental database (requires envdb)")
+@click.option("--use_envdb/--no_use_envdb", default=None,
+              help="Also search the ColabFold environmental database (offline: requires envdb). "
+                   "Default: as the model's upstream does, on for opendde-v2, off otherwise.")
 @click.option("--single_sequence", is_flag=True,
               help="Fold single-sequence: skip MSA entirely for boltz2/protenix-v1/protenix-v2/openfold3/"
                    "opendde (no local DB, no online server). Explicit opt-out for batch-screening "
@@ -3582,7 +3654,7 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
                    "stream (lossless; collapses per-step host dispatch). boltz2 only. "
                    "Default on for Blackhole, off elsewhere; reserves 0.2 GB of device memory.")
 @click.option("--use_tfg_guidance", is_flag=True,
-              help="opendde and opendde-abag. Guided sampling (OpenDDE 1.2.0): apply the input's "
+              help="opendde, opendde-abag and opendde-v2. Guided sampling (OpenDDE 1.2.0): apply the input's "
                    "`constraint:` block (contact pairs or an epitope) by moving the movable "
                    "chains as a rigid body during diffusion, plus physics restraints on every "
                    "step. See docs/constraint-guidance.md.")
@@ -3711,7 +3783,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 if names & seen:
                     raise ValueError(f"job names {sorted(names & seen)} repeat across the directory's JSON files")
                 seen |= names
-                f = protenix_json.search(f, staged, use_template, use_rna_msa, **search_tools)
+                f = protenix_json.search(f, staged, use_template, use_rna_msa, **_default_seqres(model, search_tools))
                 if use_template:
                     protenix_json.check_template_tools(f)
                 protenix_json.stage(f, staged, seeds=[seed] if seed is not None else None,
@@ -3800,6 +3872,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     use_msa_server, msa_db_path = _resolve_msa_default(
         model, use_msa_server, msa_db_path, msa_endpoint, single_sequence, cache,
         controller, msa_server_url, msa_cache_only, msa_dir_opt)
+    use_envdb = _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server)
 
     from tt_bio.capabilities import unread_flags
 
@@ -3879,7 +3952,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
         data = Path(data).expanduser()
         out_dir_path = Path(out_dir).expanduser()
         out = out_dir_path / predict_results_dir_name(model, data.stem)
-        msa_dir = Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa"
+        msa_dir = msa_cache_dir(Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa", use_envdb)
         struct_dir = out / "structures"
         msa_dir.mkdir(parents=True, exist_ok=True)
         struct_dir.mkdir(parents=True, exist_ok=True)
@@ -3889,6 +3962,13 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
             done = discover_jobs(data, struct_dir, output_format, override=True)
             click.echo("All predictions complete" if done else "No input files found")
             return
+
+        # Mol-1 inputs that name a site / contact / exclusion fold on the Mol-1-constraint weights, as upstream's
+        # `mol cpred` does. The run takes one checkpoint, so an unconstrained input beside them folds on those weights
+        # too, with the conditions all zero; --checkpoint overrides the choice.
+        if model == "mol1" and not checkpoint and any(_read_mol1_constraints(j.path) for j in jobs):
+            checkpoint = str(weights.fetch("mol1-constraint", root=Path(cache).expanduser() if cache else None))
+            click.echo("Inputs carry Mol-1 constraints: folding with the Mol-1-constraint weights.")
 
         # Read every input NOW and refuse what this model cannot honour, before the weights
         # download and the first device open. The worker checks again -- that is the
@@ -3985,7 +4065,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     data = Path(data).expanduser()
     out_dir_path = Path(out_dir).expanduser()
     out = out_dir_path / predict_results_dir_name(model, data.stem)
-    msa_dir = Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa"
+    msa_dir = msa_cache_dir(Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa", use_envdb)
     struct_dir = out / "structures"
     msa_dir.mkdir(parents=True, exist_ok=True)
     struct_dir.mkdir(parents=True, exist_ok=True)

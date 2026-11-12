@@ -93,3 +93,18 @@ def test_plm_z_term_takes_bf16_weights_with_an_fp32_host_pair():
     ref = Protenix._plm_gather(ln @ w[E + "linear_no_bias_z.weight"].double().T, a2t, nb)
     assert out.dtype == torch.float32 and out.shape == (nb, 32, 128, 16)
     assert torch.allclose(out.double(), ref, atol=1e-4)
+
+
+def test_padded_group_order_round_trips():
+    """The expander's role-pair grouping: whole-tile groups, every source row read back once."""
+    import torch
+    from tt_bio.opendde import _padded_group_order
+    g = torch.Generator().manual_seed(0)
+    key = torch.randint(0, 49, (5000,), generator=g)
+    uniq, starts, padded, gather, inv = _padded_group_order(key, 32)
+    assert torch.equal(uniq, torch.unique(key))
+    assert bool((padded % 32 == 0).all()) and bool((starts % 32 == 0).all())
+    assert torch.equal(gather[inv], torch.arange(key.numel()))
+    for u, s0, n in zip(uniq.tolist(), starts.tolist(), padded.tolist()):
+        rows = inv[key == u]
+        assert bool(((rows >= s0) & (rows < s0 + n)).all())

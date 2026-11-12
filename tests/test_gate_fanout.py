@@ -283,6 +283,9 @@ def test_a_contended_card_is_not_a_leg_result():
     assert gf.CONTENDED.search("[pxdesign] measurement error: design [pxdesign] rep 2/3 exited 75 after 123s: "
                                "device contention, nothing ran: physical card 3 on tt-quietbox is in use\n")
     assert gf.CONTENDED.search("waited 120s. Refusing to open it concurrently (would wedge)\n")
+    assert gf.CONTENDED.search("tt-quietbox2:1 is leased by worker:some-row (pid 2262127). Nothing was "
+                               "measured. Wait for the card, or point --workers at a free one; do NOT reset it.\n")
+    assert gf.CONTENDED.search("# esmfold2-cocrystal: device contention, nothing ran: tt_bio.device_lease.DeviceInUseError\n")
     assert not gf.CONTENDED.search("GATE FAIL — regressed beyond ±15%: boltzgen\n")
 
 
@@ -1327,13 +1330,28 @@ def test_a_pass_is_reused_on_a_commit_that_changed_nothing_the_leg_read(tmp_path
     assert not gf.reads_match(a, c, ["m/a.py", "dir:m"], repo)
     assert gf.reads_match(a, c, ["m/a.py"], repo)                  # import-system listings are not kept
     assert not gf.reads_match(a, d, ["m/a.py"], repo)
+    assert gf.reads_match(a, b, ["m/a.py", "pyproject.toml"], repo)  # a release's version bump
+    f = commit({"pyproject.toml": 'version = "2"\ndependencies = ["x"]\n'}, "f: a dependency")
+    assert not gf.reads_match(a, f, ["pyproject.toml"], repo)
     np = [gf.content_hash(s, repo, python=False) for s in (a, b, d)]
     assert np[0] == np[1] == np[2]                                 # .py and the version line only
     e = commit({"k/x.cpp": "2"}, "e")
     assert gf.content_hash(e, repo, python=False) != np[0]
     f = commit({"k/fix.json": "1"}, "f: a fixture only Python reads")
     assert gf.content_hash(f, repo, python=False) != gf.content_hash(e, repo, python=False)
-    assert gf.content_hash(f, repo, python=False, data=False) == gf.content_hash(e, repo, python=False, data=False)
+    assert gf.content_hash(f, repo, **gf.SCOPES[0]) == gf.content_hash(e, repo, **gf.SCOPES[0])
+
+    # A perf note and CI's build pins are read by no leg's non-Python reader: the scope holds, and a
+    # row filed under the scope that still keyed them counts at the later commit (scopes_at).
+    g = commit({"perf/note.txt": "1", ".github/pins.txt": "1"}, "g: a note and CI pins")
+    h = commit({"perf/note.txt": "2", ".github/pins.txt": "2"}, "h: both change")
+    i = commit({"k/x.cpp": "3"}, "i: a kernel")
+    assert gf.content_hash(g, repo, **gf.SCOPES[0]) == gf.content_hash(h, repo, **gf.SCOPES[0])
+    assert gf.content_hash(g, repo, **gf.SCOPES[1]) != gf.content_hash(h, repo, **gf.SCOPES[1])
+    now, olds = gf.scopes_at(h, {g, i, "0" * 40}, repo)
+    assert now == gf.content_hash(h, repo, **gf.SCOPES[0])
+    assert gf.content_hash(g, repo, **gf.SCOPES[1]) in olds and gf.content_hash(h, repo, **gf.SCOPES[1]) in olds
+    assert gf.content_hash(i, repo, **gf.SCOPES[1]) not in olds    # a kernel change keys every leg anew
 
     led = gf.Ledger(tmp_path / "led")
     row = {"leg": "parity:m", "verdict": "PASS", "sha": a, "ended": "1", "worker": "h:0", "log": "l",

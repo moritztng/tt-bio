@@ -22,6 +22,7 @@ from .protenix import (NORMAL_LEVERS as _FAMILY_NORMAL, BRES_NORMAL, T1_PSIG, T2
 from . import hostlane
 from .envflags import env_flag
 from .opendde_data import STRUCTURAL_TOKEN_ROLES
+from . import page_copy as _page_copy
 from . import tenstorrent as _T
 from .tenstorrent import _acc_concat, concat_host_bytes, dram_peak, get_device, under_levers
 
@@ -35,6 +36,26 @@ _BASE = (STRUCTURAL_TOKEN_ROLES["dna_base"], STRUCTURAL_TOKEN_ROLES["rna_base"])
 # Keep the OpenDDE trunk->structural z_trunk host copy in the bf16 the device held instead of
 # upcasting it to fp32 that both consumers immediately undo. Bit-exact; ON by default.
 _SEAM_BF16 = True
+
+
+
+def _padded_group_order(key: torch.Tensor, tile: int):
+    """Rows grouped by `key` (stable), each group padded to a multiple of `tile` rows.
+
+    Returns (uniq, starts, padded, gather, inv): group g holds rows starts[g]:starts[g]+padded[g]
+    of the grouped order, `gather[p]` is the source row of grouped row p (padding rows read row 0)
+    and `inv[i]` is the grouped row of source row i, so `grouped[inv] == source`."""
+    perm = torch.argsort(key, stable=True)
+    uniq, counts = torch.unique_consecutive(key.index_select(0, perm), return_counts=True)
+    padded = (counts + tile - 1) // tile * tile
+    starts = torch.cumsum(padded, 0) - padded
+    slot = (torch.arange(perm.numel()) - torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
+            + torch.repeat_interleave(starts, counts))
+    gather = torch.zeros(int(padded.sum()), dtype=torch.int64)
+    gather[slot] = perm
+    inv = torch.empty_like(perm)
+    inv[perm] = slot
+    return uniq, starts, padded, gather, inv
 
 
 class StructuralTokenExpander(_KeyedWeights):
@@ -235,8 +256,14 @@ class StructuralTokenExpander(_KeyedWeights):
         role-pair grouping is a device gather by the host-computed permutation,
         each group is one device matmul, then scattered back via a second
         device gather -- numerically identical to OpenDDE's per-(role_i,role_j)
-        masked projection, reordered. Bit-exact vs the old host gather +
-        per-group upload: both gathers move the same bf16 values."""
+        masked projection, reordered.
+
+        Each group owns a tile-aligned run of the sorted rows (its count rounded up
+        to 32, the padding rows gathering row 0 and never read back), so its slice
+        and its output are whole tiles and the output is written into one
+        preallocated tensor by `page_copy`. A ttnn.concat of the ~49 row-major
+        group outputs hung Wormhole (the all-features job: every role pair present);
+        a matmul row depends on its own row alone, so the values are unchanged."""
         clen = row_index.numel()
         Ns = role.shape[0]
         C = self.c_z
@@ -245,29 +272,25 @@ class StructuralTokenExpander(_KeyedWeights):
         role_j = role[None, :].expand(clen, Ns).reshape(-1)
         pidx = role_i * self.n_roles + role_j
 
-        perm = torch.argsort(pidx, stable=True)
-        inv = torch.empty_like(perm)
-        inv[perm] = torch.arange(perm.numel())
-        uniq, counts = torch.unique_consecutive(pidx.index_select(0, perm), return_counts=True)
+        uniq, starts, padded, gather, inv = _padded_group_order(pidx, _page_copy.TILE)
+        P = int(padded.sum())
 
         dev = get_device()
         sorted_dev = ttnn.embedding(
-            ttnn.from_torch(perm.reshape(1, -1).to(torch.int32),
+            ttnn.from_torch(gather.reshape(1, -1).to(torch.int32),
                             layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32),
-            z_chunk_dev, layout=ttnn.ROW_MAJOR_LAYOUT,
+            z_chunk_dev, layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        sorted_dev = ttnn.reshape(sorted_dev, (clen * Ns, C))
+        sorted_dev = ttnn.reshape(sorted_dev, (1, 1, P, C))
 
-        pieces = []
-        off = 0
-        for g, c in zip(uniq.tolist(), counts.tolist()):
-            seg = ttnn.to_layout(ttnn.slice(sorted_dev, [off, 0], [off + c, C]),
-                                 ttnn.TILE_LAYOUT)
-            out = self._lin(seg, "pair_block_proj.%d.weight" % g)
-            pieces.append(ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT))
-            off += c
+        sorted_delta = ttnn.empty((1, 1, P, C), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+        for g, off, c in zip(uniq.tolist(), starts.tolist(), padded.tolist()):
+            out = self._lin(ttnn.slice(sorted_dev, [0, 0, off, 0], [1, 1, off + c, C]),
+                            "pair_block_proj.%d.weight" % g)
+            _page_copy.write_cols(sorted_delta, out, off)
+            ttnn.deallocate(out)
         ttnn.deallocate(sorted_dev)
-        sorted_delta = pieces[0] if len(pieces) == 1 else ttnn.concat(pieces, dim=0)
+        sorted_delta = ttnn.to_layout(ttnn.reshape(sorted_delta, (P, C)), ttnn.ROW_MAJOR_LAYOUT)
 
         inv_idx = ttnn.from_torch(inv.reshape(1, -1).to(torch.int32),
                                   layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
