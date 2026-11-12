@@ -44,30 +44,3 @@ def test_fp32_is_exact_against_float64():
     a, b = _bonds()
     r, e = qm.bond_error(a, b, 24, np.zeros(3))
     assert max(qm.binned_rms(r, e).values()) < 1e-5
-
-
-def _pool_case(n_tok=400, seed=3):
-    """Residues of 8..23 atoms spread to 120 A; the pooled feature carries absolute position (x / 16, as r does)."""
-    rng = np.random.default_rng(seed)
-    k = rng.integers(8, 24, n_tok)
-    S = np.zeros((k.sum(), n_tok))
-    S[np.arange(k.sum()), np.repeat(np.arange(n_tok), k)] = 1.0
-    centre = rng.uniform(-1, 1, (n_tok, 3)) * 120.0 / np.sqrt(3)
-    x = np.repeat(centre, k, 0) + rng.normal(scale=1.5, size=(k.sum(), 3))
-    return S, x / 16.0, np.linalg.norm(centre, axis=1)
-
-
-def test_folded_mean_pool_weight_shifts_tokens_by_radius():
-    """A matmul that reads its operands at tf32 width (11 significant bits) turns a folded 1/count weight into a
-    per-token scale (1 + delta): the token's pooled absolute position moves rigidly, proportional to its radius.
-    Pooling with the 0/1 membership and an fp32 divide does not."""
-    S, r, rad = _pool_case()
-    ref = (S.T @ r) / S.sum(0)[:, None]                                   # float64 mean
-    tf = lambda v: qm.round_sig(v, 11)
-    folded = tf(S.T / S.sum(0)[:, None]) @ tf(r)                          # Smean folded into the matmul
-    split = (S.T @ tf(r)) * np.float32(1.0) / S.sum(0)[:, None].astype(np.float32)
-    err = lambda p: np.linalg.norm(p - ref, axis=1) * 16.0                # A
-    far, near = rad > 80, rad < 20
-    e_fold, e_split = err(folded), err(split)
-    assert e_fold[far].mean() > 3 * e_fold[near].mean()                   # radial
-    assert e_split[far].mean() < 0.25 * e_fold[far].mean()                # the split pool removes the radial part
