@@ -7,10 +7,11 @@ import torch
 import torch.nn.functional as F
 
 
-def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None):
+def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False):
     """D carries DIT_BLOCKS, DIT_HEAD_DIM, DIT_N_HEADS and _w. rnd, if given, rounds every stored tensor (weights,
     linear outputs, layer norms, the residual stream) to a device format; accumulation stays float64. softmax, if
-    given, replaces the attention's float64 softmax over the last axis (to model a device normalisation)."""
+    given, replaces the attention's float64 softmax over the last axis (to model a device normalisation). recentre adds
+    (1 - P1) v_i to P V with P the probabilities as used: the error left is sum_j dp_ij (v_j - v_i)."""
     nbk, hd, nh = D.DIT_BLOCKS, D.DIT_HEAD_DIM, D.DIT_N_HEADS
     NT = a_h.shape[0]
     r = rnd or (lambda t: t)
@@ -36,7 +37,11 @@ def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None):
         Q = lin(an, A + "attention.linear_q.weight", A + "attention.linear_q.bias").reshape(NT, nh, hd).permute(1, 0, 2)
         K = lin(an, A + "attention.linear_k.weight").reshape(NT, nh, hd).permute(1, 0, 2)
         V = lin(an, A + "attention.linear_v.weight").reshape(NT, nh, hd).permute(1, 0, 2)
-        o = r(torch.einsum("hij,hjd->hid", (softmax or (lambda x: torch.softmax(x, -1)))(torch.einsum("hid,hjd->hij", Q, K) / hd ** 0.5 + bias), V))
+        P = (softmax or (lambda x: torch.softmax(x, -1)))(torch.einsum("hid,hjd->hij", Q, K) / hd ** 0.5 + bias)
+        o = torch.einsum("hij,hjd->hid", P, V)
+        if recentre:
+            o = o + (1.0 - P.sum(-1, keepdim=True)) * V
+        o = r(o)
         o = r(o.permute(1, 0, 2).reshape(NT, nh * hd) * torch.sigmoid(lin(an, A + "attention.linear_g.weight")))
         ao = r(torch.sigmoid(lin(s_h, A + "linear_a_last.weight", A + "linear_a_last.bias"))
               * lin(o, A + "attention.linear_o.weight") + a_h)

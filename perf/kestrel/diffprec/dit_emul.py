@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dit_ref import dit  # noqa: E402
 from step_grade import EDGES  # noqa: E402
 
+ONLY = [x for x in os.environ.get("EMUL_ARMS", "").split(",") if x]
 FORMATS = {"fp32": torch.float32, "bf16": torch.bfloat16}
 
 
@@ -69,6 +70,9 @@ def main(d, steps):
         rad = token_radius(z)[: ref.shape[0]]
         arms = [(n, dict(rnd=lambda t, fmt=fmt: t.to(fmt).double())) for n, fmt in FORMATS.items()]
         arms += [(n, dict(softmax=sm)) for n, sm in SOFTMAX.items()]
+        arms += [(n + "+recentre", dict(softmax=sm, recentre=True)) for n, sm in SOFTMAX.items()]
+        arms += [("bf16+recentre", dict(rnd=lambda t: t.to(torch.bfloat16).double(), recentre=True))]
+        arms = [(n, kw) for n, kw in arms if not ONLY or n in ONLY]
         for name, kw in arms:
             out = dit(D, a, s, pz, ex, **kw)
             e = ((out - ref).norm(dim=1) / ref.norm(dim=1)).numpy()
