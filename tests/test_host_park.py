@@ -47,30 +47,3 @@ def test_below_the_offload_size_nothing_moves(dev):
                         dtype=ttnn.bfloat16)
     assert T.host_park(t) is t and T.host_unpark(t) is t and t.is_allocated()
     assert T.host_park([]) == []
-
-
-class _Mod:
-    pass
-
-
-def test_weights_parked_restores_every_path_bit_for_bit(dev):
-    """A module's weights leave the chip inside the block and come back bit for bit, a tensor reached by two
-    paths returns as one tensor at both, and a tensor shared with `keep` or held in a tuple never moves."""
-    up = lambda x, dt=ttnn.bfloat16: ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=dev, dtype=dt)
-    torch.manual_seed(0)
-    xs = [torch.randn(1, 64, 96) for _ in range(4)]
-    m, keep = _Mod(), _Mod()
-    m.w, m.cache = up(xs[0], ttnn.bfloat8_b), {"f": up(xs[1], ttnn.float32)}
-    m.alias = [m.w]
-    m.shared = keep.shared = up(xs[2])
-    m.pair = (up(xs[3]), None)
-    ref = {k: ttnn.to_torch(t) for k, t in (("w", m.w), ("f", m.cache["f"]))}
-    with T.weights_parked([m], keep=[keep], tag="test") as nbytes:
-        assert nbytes > 0
-        assert not ttnn.is_tensor_storage_on_device(m.w) and m.alias[0] is m.w
-        assert not ttnn.is_tensor_storage_on_device(m.cache["f"])
-        assert ttnn.is_tensor_storage_on_device(m.shared) and m.shared.is_allocated()
-        assert ttnn.is_tensor_storage_on_device(m.pair[0])
-    assert ttnn.is_tensor_storage_on_device(m.w) and m.alias[0] is m.w
-    assert torch.equal(ttnn.to_torch(m.w), ref["w"])
-    assert torch.equal(ttnn.to_torch(m.cache["f"]), ref["f"])

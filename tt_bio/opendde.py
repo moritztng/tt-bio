@@ -779,7 +779,7 @@ class OpenDDE:
         gen = torch.Generator()
         gen.seed() if seed is None else gen.manual_seed(seed)
         st = P._trunk_stage(feats, progress_fn=progress_fn, n_cycles=n_cycles, seed=seed,
-                            msa_sample=(MSA_DEPTH, gen), park=(self.expander, self.refiner))
+                            msa_sample=(MSA_DEPTH, gen))
         fi, s_inputs, c_l, p_lm = st["fi"], st["s_inputs"], st["c_l"], st["p_lm"]
         s_trunk_tt, z_tt = st["s_trunk_tt"], st["z_tt"]
         NT = fi["NT"]
