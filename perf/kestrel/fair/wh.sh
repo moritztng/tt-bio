@@ -38,7 +38,8 @@ run() {  # model input size timeout out [extra...]
 f=$(ls k${s}_*.json); c=$(ls k512_*.json) sha=$(git -C $T rev-parse HEAD) NEED=6
 case $s in 256) KR=5 ;; 512) KR=2 ;; *) KR=1 ;; esac
 [ $s = 1024 ] && TMO=4000 || TMO=2400
-[ -n "$SOLO" ] && { KR=$NEED; [ $s = 1024 ] && TMO=8400 || TMO=4200; }
+# solo 1024 = cold + NEED rounds: 1355 + 6 x 1291 s on .112 (11-12, fp32 diffusion), 8400 s cut the 6th round
+[ -n "$SOLO" ] && { KR=$NEED; [ $s = 1024 ] && TMO=10200 || TMO=4200; }
 # clean pooled rounds of size $1 on this tree in sessions whose two controls both measured
 pooled() { python3 - "$O" "$1" "$sha" <<'PY'
 import json, sys
