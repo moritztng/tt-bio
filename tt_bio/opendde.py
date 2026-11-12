@@ -847,6 +847,12 @@ class OpenDDE:
             import tt_bio.tenstorrent as _TTd
             _TTd.require_trace_region("fold(trace=True)")
         P = self._protenix
+        # The fold-start hook Protenix.fold runs: a new shape signature starts on an empty program
+        # cache (ttnn 0.68's colliding program hash), and a fold after one DRAM refused starts on an
+        # evicted heap. Without it a warm 1024 repeat on Wormhole entered the trunk with 0.82 GiB
+        # more resident than the cold fold (round 0's kernel binaries and trimul width copies) and
+        # ran ~90 s slower.
+        _T.program_cache_for(_T.input_shapes(feats), P.dev)
         # Upstream centres every reference conformer and turns it by a seeded random rotation.
         feats = place_ref_conformers(feats, seed)
         ifd = build_structural_token_features(feats)
