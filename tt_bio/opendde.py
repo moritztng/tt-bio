@@ -555,7 +555,12 @@ TRIATT_Q10 = frozenset({"triatt_q10"})
 # separate-process A/B x5 on Galaxy chips at 1000 MHz (spd-m-opendde-2 wl2, 2026-11-06), CIFs identical on every pair:
 # median of the four warm pairs -0.85 s normal (79.4 s), -0.69 s fast (73.6 s).
 PACKER = frozenset({"ws_psilu"}) | T1_PSIG
-NORMAL_LEVERS = (_FAMILY_NORMAL | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
+# Both chips store the fp32 diffusion's conditioned pair bf16 (dit_z16) and Wormhole reads the DiT's cached pair-bias
+# masks bf16 (dit_mask16; Blackhole ignores it). At 1924 structural tokens (1024 residues) the fp32 pair, its LN and 24
+# fp32 masks pushed trunk and DiT tensors to row blocks and the host. Float64 replay of the 7zj4 DiT (dit_narrow.py),
+# rel |a_out error| at 80-120 A: shipping 1.88e-2, both 1.8e-2 (kestrel-wh1024pc). Fold A/B and grade pending.
+PAIR16 = frozenset({"dit_z16", "dit_mask16"})
+NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2",
                     "transition_b8", "ws_b8_plain", "trimul_t1_c512", "apb_cat"})
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
