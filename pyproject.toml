@@ -11,7 +11,7 @@ requires-python = ">=3.10,<3.13,!=3.11.*"
 dependencies = [
     "torch",
     "numpy",
-    "rdkit",
+    "rdkit>=2026.9.1",
     "requests",
     "pandas",
     "einops",
