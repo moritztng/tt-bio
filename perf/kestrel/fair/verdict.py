@@ -55,24 +55,24 @@ def check(r, arch):
 
 
 def control_voids(paths, model=MODEL, control=("opendde", 512)):
-    """raw -> reason, for every run of `model` the same-session control does not vouch for (PROTOCOL section 10).
+    """(void, charge) for every run of `model` in a session with OpenDDE v1 512 controls (PROTOCOL section 10).
 
-    A session is one output directory. A run is vouched for when an OpenDDE v1 512 control ended before it started,
-    another started after it ended, and the later control's median round sits within the earlier one's spread
-    (max - min). So a host whose load drifted while the run measured cannot hand the run its quiet minutes, and a
-    session with no control (or only one side of it) admits nothing.
+    A session is one output directory. A run counts only when a control ended before it started and another started
+    after it ended; otherwise it is void. The box may drift between the two controls (a Galaxy serves users beside
+    the gate, qb2 is shared), so the run is charged that drift against TT instead of voided: charge = faster control
+    median / slower control median, and its rate is multiplied by it. A run cannot hand TT a quiet stretch the box
+    did not keep, and a drift too small to matter no longer throws the session away (D-kft-03).
     """
     runs = {}
     for p in paths:
         for r in M.jsonl(p):
             if r.get("phase") == "measure" and r.get("raw"):
                 runs.setdefault(r["raw"], []).append(r)
-    ctl, out = {}, {}
+    ctl, void, charge = {}, {}, {}
     for raw, rs in runs.items():
         if (rs[0].get("model"), rs[0].get("size")) == control:
-            w = [r["wall_s"] for r in rs]
             ctl.setdefault(str(Path(raw).parent), []).append(
-                (min(r["t"] for r in rs), max(r["t"] for r in rs), statistics.median(w), max(w) - min(w)))
+                (min(r["t"] for r in rs), max(r["t"] for r in rs), statistics.median(r["wall_s"] for r in rs)))
     for raw, rs in runs.items():
         if rs[0].get("model") != model:
             continue
@@ -80,12 +80,24 @@ def control_voids(paths, model=MODEL, control=("opendde", 512)):
         before = [c for c in cs if c[1] <= t0]
         after = [c for c in cs if c[0] >= t1]
         if not before or not after:
-            out[raw] = "control: no OpenDDE v1 control on " + ("either side" if not (before or after) else
-                                                              "the far side" if before else "the near side")
-        elif abs(after[0][2] - before[-1][2]) > before[-1][3]:
-            out[raw] = (f"control: v1 512 moved {before[-1][2]:.1f} -> {after[0][2]:.1f} s, "
-                        f"more than its {before[-1][3]:.1f} s spread")
-    return out
+            void[raw] = "control: no OpenDDE v1 control on " + ("either side" if not (before or after) else
+                                                               "the far side" if before else "the near side")
+        else:
+            a, b = before[-1][2], after[0][2]
+            charge[raw] = {"before_s": round(a, 2), "after_s": round(b, 2), "factor": round(min(a, b) / max(a, b), 4)}
+    return void, charge
+
+
+def charged(t, charge):
+    """Apply the worst control charge among a cell's runs to its rates, in TT's disfavour."""
+    cs = [charge[r["raw"]] for r in t["lines"] if r.get("raw") in charge]
+    if not cs:
+        return t
+    w = min(cs, key=lambda c: c["factor"])
+    f = w["factor"]
+    return t | {"predictions_per_s_measured": t["predictions_per_s"], "control": w,
+                "predictions_per_s": round(t["predictions_per_s"] * f, 6),
+                "min": round(t["min"] * f, 6), "max": round(t["max"] * f, 6)}
 
 
 def prices(state, repo):
@@ -115,7 +127,7 @@ def main():
     a = ap.parse_args()
     state = Path(a.state)
     usd = prices(state, a.repo)
-    void = control_voids(a.runs)
+    void, charge = control_voids(a.runs)
     tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF,
                              lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS)
     gpu, ungraded = gpu_reference(state / "evidence" / "gpu-b200.jsonl", state / "gpu" / "arm_grade-b200.json",
@@ -134,6 +146,7 @@ def main():
             t = tt.get(arch, {}).get(s)
             if not t:
                 continue
+            t = tt[arch][s] = charged(t, charge)
             c = {k: v for k, v in t.items() if k != "lines"}
             if g and not g["short"] and plat in usd and "dgx_b200" in usd:
                 c["ratio"] = round((t["predictions_per_s"] / t["chips"] / usd[plat])
@@ -149,7 +162,7 @@ def main():
     written = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     old = json.loads((state / "VERDICT.json").read_text()) if (state / "VERDICT.json").exists() else {}
     out = {"verdict": verdict, "bar": BAR, "sizes": sizes, "usd_per_chip": usd, "tt_rejected_measure_rounds": rejected,
-           "tt_void_runs": void,
+           "tt_void_runs": void, "tt_control_charge": charge,
            "work": WORK, "main_ref": REF,
            "formula": "(predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_dgx)",
            "protocol": "state/kestrel/PROTOCOL.md", "written": written}
@@ -242,7 +255,10 @@ def fair_md(v):
         for plat in PLATFORM.values():
             t = c.get(plat)
             L.append(f"| {s} | {plat} | " + (" | ".join(str(x) for x in (
-                f"{t['predictions_per_s']} ({t['min']}-{t['max']}, {t['rounds']})", f"{t['chips']} x {t['batch']}",
+                f"{t['predictions_per_s']} ({t['min']}-{t['max']}, {t['rounds']})" + (
+                    f" = {t['predictions_per_s_measured']} x {t['control']['factor']} control "
+                    f"{t['control']['before_s']}->{t['control']['after_s']} s" if "control" in t else ""),
+                f"{t['chips']} x {t['batch']}",
                 "/".join(str(x) for x in t["aiclk_mhz"]), t["foreign_cores_median"], t["host"], t["board_type"] or "", t["sha"][:9],
                 t["firmware"], f"{t.get('ratio', '')}" + (f" ({t['ratio_vs_ungraded']} vs ungraded)"
                                                           if "ratio_vs_ungraded" in t else ""))) if t else "not measured | | | | | | | |") + " |")
