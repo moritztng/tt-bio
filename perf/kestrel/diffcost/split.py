@@ -59,7 +59,7 @@ def _time(dm, name, run, meta):
 def split(dm, x, cond):
     M, N = int(x.shape[0]), int(x.shape[1])
     NT = int(cond["s_inputs"].shape[0])
-    meta = {"M": M, "N": N, "NT": NT, "dtype": str(dm.dtype), "dit_dtype": str(dm._dit_dtype),
+    meta = {"arm": os.environ.get("SPLIT_ARM"), "M": M, "N": N, "NT": NT, "dtype": str(dm.dtype), "dit_dtype": str(dm._dit_dtype),
             "levers": sorted(_T._LEVERS) if hasattr(_T, "_LEVERS") else None, "time": time.strftime("%FT%TZ", time.gmtime())}
     t_hat = torch.tensor([10.0])
     fou, r = dm._step_inputs(x.float(), t_hat)
