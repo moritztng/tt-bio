@@ -35,7 +35,13 @@ def controls(sha, a=60.0, b=60.5, spread=2.0):
 def void(V, tmp_path, lines):
     p = tmp_path / "v.jsonl"
     p.write_text("".join(json.dumps(x) + "\n" for x in lines))
-    return V.control_voids([str(p)])
+    return V.control_voids([str(p)])[0]
+
+
+def charge(V, tmp_path, lines):
+    p = tmp_path / "c.jsonl"
+    p.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    return V.control_voids([str(p)])[1]
 
 
 def test_ratio_and_gate_shape(tmp_path, monkeypatch):
@@ -63,9 +69,12 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     V.main()
     v = json.loads((st / "VERDICT.json").read_text())
     c = v["sizes"]["512"]
-    # BH: 0.1 pred/s/chip at $5000 a chip vs 0.5 pred/s at $8750 a B200 -> (0.1/5000)/(0.5/8750) = 0.35
-    assert c["galaxy_bh"]["ratio"] == pytest.approx(0.35) and c["galaxy_bh"]["rounds"] == 5
-    assert c["galaxy_wh"]["ratio"] == pytest.approx((0.4 / 8 / 2000) / (0.5 / 8750), abs=1e-3)
+    # BH: 0.1 pred/s/chip at $5000 a chip vs 0.5 pred/s at $8750 a B200 -> (0.1/5000)/(0.5/8750) = 0.35, charged
+    # the controls' 60.0 -> 60.5 s drift against TT
+    f = round(60 / 60.5, 4)
+    assert c["galaxy_bh"]["control"]["factor"] == f and c["galaxy_bh"]["predictions_per_s_measured"] == 0.1
+    assert c["galaxy_bh"]["ratio"] == pytest.approx(0.35 * f, abs=1e-3) and c["galaxy_bh"]["rounds"] == 5
+    assert c["galaxy_wh"]["ratio"] == pytest.approx((0.4 * f / 8 / 2000) / (0.5 / 8750), abs=1e-3)
     assert c["galaxy_bh"]["sha"] == sha and c["b200"]["gpu"] == "NVIDIA B200"
     assert v["tt_void_runs"] == {} and v["tt_rejected_measure_rounds"]["model opendde"] == 6
     assert sum(n for k, n in v["tt_rejected_measure_rounds"].items() if k != "model opendde") == 3
@@ -88,15 +97,35 @@ def test_bh_board_admission(monkeypatch):
 
 
 def test_control_voids(tmp_path):
-    """PROTOCOL s10: a run counts only between two same-session v1 controls that agree within the first's spread."""
+    """PROTOCOL s10: a run counts only between two same-session v1 controls; their drift is charged against TT."""
     V = load()
     run, raw = [tt_round("s", 512, 10.0, 1350, part="p300c")], "/r/p300c512"
     assert void(V, tmp_path, run + controls("s")) == {}
-    assert "moved 60.0 -> 54.0" in void(V, tmp_path, run + controls("s", b=54.0))[raw]  # the host got quieter
+    assert charge(V, tmp_path, run + controls("s", b=54.0))[raw]["factor"] == 0.9   # the host got quieter
+    assert charge(V, tmp_path, run + controls("s", b=66.0))[raw]["factor"] == round(60 / 66, 4)  # or busier
     assert "either side" in void(V, tmp_path, run)[raw]
     assert "far side" in void(V, tmp_path, run + controls("s")[:3])[raw]
     other = [r | {"raw": "/q/" + r["raw"].rsplit("/", 1)[1]} for r in controls("s")]  # controls of another session
     assert "either side" in void(V, tmp_path, run + other)[raw]
+
+
+def test_charge_picks_the_best_charged_run(tmp_path, monkeypatch):
+    """Two runs of one size and sha: the faster raw run carries the bigger drift, so after the charge the other wins."""
+    V = load()
+    monkeypatch.setattr(V.M, "on_main", lambda sha, repo, ref: True)
+    lines = []
+    for sess, w, (a, b) in (("x", 10.0, (60.0, 80.0)), ("y", 10.5, (60.0, 60.5))):
+        lines += [tt_round("s", 512, w, 1350, part="p300c", raw=f"/{sess}/k512", t=f"2026-11-11T01:00:0{i}Z")
+                  for i in range(5)]
+        lines += [r | {"raw": f"/{sess}/" + r["raw"].rsplit("/", 1)[1]} for r in controls("s", a=a, b=b)]
+    p = tmp_path / "r.jsonl"
+    p.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    void, charge = V.control_voids([str(p)])
+    tt, _ = V.M.tt_side([str(p)], ".", V.MODEL, V.REF, lambda r, arch: void.get(r.get("raw")) or V.check(r, arch),
+                        V.BH_BOARDS, scale=lambda r: charge.get(r["raw"], {}).get("factor", 1.0))
+    c = V.charged(tt["bh"][512], charge)
+    assert c["raw"] == "/y/k512" and c["predictions_per_s"] == round(1 / 10.5 * round(60 / 60.5, 4), 6)
+    assert c["predictions_per_s_measured"] == round(1 / 10.5, 6) and c["control"]["after_s"] == 60.5
 
 
 def test_ungraded_gpu_reads_protocol_inputs_only(tmp_path):
