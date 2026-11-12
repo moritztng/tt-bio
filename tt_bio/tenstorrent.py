@@ -15420,15 +15420,6 @@ class Transition(Module):
                 and H <= SEQ_LEN_MORE_CHUNKING):
             if _c == 256 and not self._hidden_b8 and x.dtype == ttnn.bfloat16:
                 transition_h_chunk_size = max(transition_h_chunk_size, int(_l1_rows_at(w_eff)))
-            # c > 384 bf16 rises to the same L1-cap height, at most TRANSITION_H_CHUNK_SIZE_BIG rows.
-            # The compounded ratio leaves c=512 hidden 2048 at h=2 (W=512) and h=4 (W=256), where
-            # the cap is 6 and 13 rows (WH .111, real module, perf/spd_bh/transition_h.py): W=512
-            # 73.02 -> 61.62 ms at h=6, h=8 clashes in L1 as the cap predicts; W=256 18.57 -> 14.96 ms
-            # at h=13. The ceiling is measured too: at W=96 the cap's h=37 clashes in the
-            # add_to_input exit while h=32 runs. Every height is torch.equal to the shipped one.
-            elif _c > SMALL_GRID_TRANSITION_MAX_C and not self._hidden_b8 and x.dtype == ttnn.bfloat16:
-                transition_h_chunk_size = max(transition_h_chunk_size,
-                                              min(TRANSITION_H_CHUNK_SIZE_BIG, int(_l1_rows_at(w_eff))))
             elif 256 < _c <= SMALL_GRID_TRANSITION_MAX_C and self._hidden_b8:
                 transition_h_chunk_size = max(1, min(_base_h,
                                                      2 * SMALL_GRID_TRANSITION_ELEMS // (w_eff * _c)))
