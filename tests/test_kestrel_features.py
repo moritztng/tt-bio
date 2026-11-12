@@ -116,6 +116,18 @@ def test_msa_env_default_is_upstreams(tmp_path):
     assert _resolve_use_envdb("opendde-v2", None, None) is False
 
 
+def test_template_seqres_default_is_upstreams(tmp_path, monkeypatch):
+    """opendde-v2's --use_template searches upstream's pdb_seqres_2022_09_28.fasta snapshot
+    (runner/template_search.py:110), not Mol-1's 20261001 one; an explicit path wins; other models
+    keep the vendored default (None reaches Mol-1's own resolution)."""
+    from tt_bio.main import _default_seqres
+    monkeypatch.setenv("MOL_ROOT_DIR", str(tmp_path))
+    got = _default_seqres("opendde-v2", {"seqres_database_path": None, "hmmsearch_binary_path": None})
+    assert got["seqres_database_path"] == str(tmp_path / "search_database" / "pdb_seqres_2022_09_28.fasta")
+    assert _default_seqres("opendde-v2", {"seqres_database_path": "/x.fa"})["seqres_database_path"] == "/x.fa"
+    assert _default_seqres("mol1", {"seqres_database_path": None})["seqres_database_path"] is None
+
+
 def test_msa_env_search_has_its_own_cache_file(tmp_path, monkeypatch):
     """An env and a plain search of one sequence land in two files, and the plain one keeps the
     top-level {hash}.a3m, so an opendde-v2 run sharing --msa_dir never hands another model env-depth
