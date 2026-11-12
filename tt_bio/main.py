@@ -193,7 +193,8 @@ def _upstream_search_options(f):
     helps = {"hmmsearch_binary_path": "hmmsearch for template search (default: PATH)",
              "hmmbuild_binary_path": "hmmbuild for template search (default: PATH)",
              "seqres_database_path": "template search database (default: $MOL_ROOT_DIR/search_database/"
-                                     "pdb_seqres_20261001.fasta)",
+                                     "pdb_seqres_20261001.fasta; opendde-v2: pdb_seqres_2022_09_28.fasta, "
+                                     "as upstream)",
              "nhmmer_binary_path": "nhmmer for RNA MSA search (default: PATH)",
              "hmmalign_binary_path": "hmmalign for RNA MSA search (default: PATH)",
              "hmmbuild_rna_binary_path": "RNA hmmbuild (default: --hmmbuild_binary_path)",
@@ -3338,6 +3339,20 @@ DIFFUSION_SAMPLES_DEFAULT = 1
 #: opendde-v2: upstream msa_service_client.py:381 (run_mmseqs2(..., use_env=True, use_pairing=False)).
 MSA_USE_ENV = {"opendde-v2": True}
 
+#: Models whose upstream template search defaults to another PDB seqres snapshot than Mol-1's
+#: pdb_seqres_20261001.fasta, used when --use_template searches and --seqres_database_path is unset.
+#: opendde-v2: upstream runner/template_search.py:110 (pdb_seqres_2022_09_28.fasta under the root dir).
+SEQRES_DEFAULT = {"opendde-v2": "pdb_seqres_2022_09_28.fasta"}
+
+
+def _default_seqres(model, search_tools):
+    """``search_tools`` with --seqres_database_path filled from :data:`SEQRES_DEFAULT` when unset;
+    the file sits where the vendored search looks for its own default ($MOL_ROOT_DIR/search_database)."""
+    if search_tools.get("seqres_database_path") is not None or model not in SEQRES_DEFAULT:
+        return search_tools
+    root = Path(os.environ.get("MOL_ROOT_DIR", str(Path.home()))) / "search_database"
+    return {**search_tools, "seqres_database_path": str(root / SEQRES_DEFAULT[model])}
+
 
 def _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server=False):
     """--use_envdb as given, else the model's upstream default (:data:`MSA_USE_ENV`). The default
@@ -3735,7 +3750,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 if names & seen:
                     raise ValueError(f"job names {sorted(names & seen)} repeat across the directory's JSON files")
                 seen |= names
-                f = protenix_json.search(f, staged, use_template, use_rna_msa, **search_tools)
+                f = protenix_json.search(f, staged, use_template, use_rna_msa, **_default_seqres(model, search_tools))
                 if use_template:
                     protenix_json.check_template_tools(f)
                 protenix_json.stage(f, staged, seeds=[seed] if seed is not None else None,
