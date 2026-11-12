@@ -4,12 +4,13 @@
 # without out/DONE-<s> for KR rounds into kestrel-<s>-pool, one control round again (PROTOCOL s10). A lent gang lasts
 # ~26 min between recalls, shorter than 5 rounds at 1024, so verdict.py pools the sessions, each charged the drift of
 # its own two controls (D-ko-100). DONE-<s> once the sessions on this tree with both controls hold NEED clean rounds.
-# A JapanFold recall ends the round (users first); the leader then requeues, at most MAXG gangs.
+# A JapanFold recall ends the round (users first); the leader then requeues up to gang MAXG (env, default 60; a second
+# Galaxy numbers its gangs from 101 so the collected session paths stay distinct).
 # `wh.sh <G> solo` is for a chip set JapanFold will not recall (a reserve, or chips flocked by hand): each session runs
 # all NEED rounds between its two controls and the leader runs the next size itself instead of queueing a gang.
 # Measured tree = gate/tree, a shallow git clone of conf/kestrel (its sha goes on every line). Files 700 (embargo).
 set -u
-K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 SOLO=${2:-} MAXG=60
+K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 SOLO=${2:-} MAXG=${MAXG:-60}
 mkdir -p $O
 # A staged tree-new (a depth-1 clone of a newer conf/kestrel) replaces the tree between gangs, never under a run;
 # the sizes measured on the old tree are re-run on the new one (verdict.py keeps the newest sha per size).
