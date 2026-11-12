@@ -193,7 +193,8 @@ def _upstream_search_options(f):
     helps = {"hmmsearch_binary_path": "hmmsearch for template search (default: PATH)",
              "hmmbuild_binary_path": "hmmbuild for template search (default: PATH)",
              "seqres_database_path": "template search database (default: $MOL_ROOT_DIR/search_database/"
-                                     "pdb_seqres_20261001.fasta)",
+                                     "pdb_seqres_20261001.fasta; opendde-v2: pdb_seqres_2022_09_28.fasta, "
+                                     "as upstream)",
              "nhmmer_binary_path": "nhmmer for RNA MSA search (default: PATH)",
              "hmmalign_binary_path": "hmmalign for RNA MSA search (default: PATH)",
              "hmmbuild_rna_binary_path": "RNA hmmbuild (default: --hmmbuild_binary_path)",
@@ -2961,6 +2962,8 @@ def _read_bio_constraints(path):
                     "Bond constraint needs atom1 and atom2 as [chain, residue, atom].")
             bonds.append(((str(a1[0]), int(a1[1]), str(a1[2])),
                           (str(a2[0]), int(a2[1]), str(a2[2]))))
+        elif _is_mol1_condition(c):
+            continue                      # Mol-1-constraint, read by _read_mol1_constraints
         elif "pocket" in c or "contact" in c:
             kind = "pocket" if "pocket" in c else "contact"
             raise click.ClickException(
@@ -2970,6 +2973,37 @@ def _read_bio_constraints(path):
         else:
             raise click.ClickException(f"Unsupported constraint for Protenix: {c}")
     return bonds
+
+
+def _is_mol1_condition(item) -> bool:
+    """A `constraints:` list item in Mol-1-constraint's shape: `site`, `exclusion`, or a `contact` given as
+    `pairs` / `token_pairs` (a Boltz contact names token1 / token2 instead)."""
+    if "site" in item or "exclusion" in item:
+        return True
+    c = item.get("contact")
+    return isinstance(c, dict) and bool({"pairs", "token_pairs"} & set(c))
+
+
+def _read_mol1_constraints(path) -> dict | None:
+    """The input's Mol-1-constraint conditions (SITE / CONTACT / EXCLUSION), parsed by upstream's rules
+    (`mol1_constraint.parse`), or None when it names none. Each kind is one list item, as in upstream's
+    `constraints` object; an upstream JSON input is converted to the same items."""
+    if path.suffix.lower() not in (".yml", ".yaml"):
+        return None
+    import yaml
+    from tt_bio import mol1_constraint
+    doc = yaml.safe_load(path.read_text()) or {}
+    merged = {}
+    for c in doc.get("constraints", []) or []:
+        if isinstance(c, dict) and _is_mol1_condition(c):
+            for k, v in c.items():
+                if k in merged:
+                    raise click.ClickException(f"Give one '{k}' constraint per input; list all its residues in it.")
+                merged[k] = v
+    try:
+        return mol1_constraint.parse(merged or None)
+    except ValueError as e:
+        raise click.ClickException(str(e))
 
 
 def _read_cyclic(path) -> list[str]:
@@ -3337,6 +3371,20 @@ DIFFUSION_SAMPLES_DEFAULT = 1
 #: --use_envdb/--no_use_envdb is left unset. Every other model searches without it.
 #: opendde-v2: upstream msa_service_client.py:381 (run_mmseqs2(..., use_env=True, use_pairing=False)).
 MSA_USE_ENV = {"opendde-v2": True}
+
+#: Models whose upstream template search defaults to another PDB seqres snapshot than Mol-1's
+#: pdb_seqres_20261001.fasta, used when --use_template searches and --seqres_database_path is unset.
+#: opendde-v2: upstream runner/template_search.py:110 (pdb_seqres_2022_09_28.fasta under the root dir).
+SEQRES_DEFAULT = {"opendde-v2": "pdb_seqres_2022_09_28.fasta"}
+
+
+def _default_seqres(model, search_tools):
+    """``search_tools`` with --seqres_database_path filled from :data:`SEQRES_DEFAULT` when unset;
+    the file sits where the vendored search looks for its own default ($MOL_ROOT_DIR/search_database)."""
+    if search_tools.get("seqres_database_path") is not None or model not in SEQRES_DEFAULT:
+        return search_tools
+    root = Path(os.environ.get("MOL_ROOT_DIR", str(Path.home()))) / "search_database"
+    return {**search_tools, "seqres_database_path": str(root / SEQRES_DEFAULT[model])}
 
 
 def _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server=False):
@@ -3735,7 +3783,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 if names & seen:
                     raise ValueError(f"job names {sorted(names & seen)} repeat across the directory's JSON files")
                 seen |= names
-                f = protenix_json.search(f, staged, use_template, use_rna_msa, **search_tools)
+                f = protenix_json.search(f, staged, use_template, use_rna_msa, **_default_seqres(model, search_tools))
                 if use_template:
                     protenix_json.check_template_tools(f)
                 protenix_json.stage(f, staged, seeds=[seed] if seed is not None else None,
@@ -3914,6 +3962,13 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
             done = discover_jobs(data, struct_dir, output_format, override=True)
             click.echo("All predictions complete" if done else "No input files found")
             return
+
+        # Mol-1 inputs that name a site / contact / exclusion fold on the Mol-1-constraint weights, as upstream's
+        # `mol cpred` does. The run takes one checkpoint, so an unconstrained input beside them folds on those weights
+        # too, with the conditions all zero; --checkpoint overrides the choice.
+        if model == "mol1" and not checkpoint and any(_read_mol1_constraints(j.path) for j in jobs):
+            checkpoint = str(weights.fetch("mol1-constraint", root=Path(cache).expanduser() if cache else None))
+            click.echo("Inputs carry Mol-1 constraints: folding with the Mol-1-constraint weights.")
 
         # Read every input NOW and refuse what this model cannot honour, before the weights
         # download and the first device open. The worker checks again -- that is the
