@@ -25,7 +25,6 @@ structures within sample variance of the reference (scripts/protenix_fold_e2e.py
 scripts/protenix_predict.py -> PDB). Remaining (packaging): data-pipeline vendoring
 (sequence/CCD -> feats dict), worker/CLI --model protenix-v2, unified README.
 """
-import contextlib
 import gc
 import math
 import os
@@ -3574,14 +3573,12 @@ class Protenix:
                 "p_lm": p_lm, "S": S, "mask_trunked": mt.float(), **pz_cond}
         return cond, dict(N=N, NT=NT, s_inputs=s_inputs, s_trunk=s_trunk, z_trunk=z_trunk)
 
-    def _trunk_stage(self, feats, *, progress_fn=None, n_cycles=None, seed=None, msa_sample=None, park=()):
+    def _trunk_stage(self, feats, *, progress_fn=None, n_cycles=None, seed=None, msa_sample=None):
         """Input embedder, the diffusion's atom cache (c_l, p_lm) and the trunk, with the trunk's
         host inputs on the host lane: everything before the trunk is read back. Protenix and
         OpenDDE (which diffuses on its own token axis) both start here. Returns a dict with fi,
         s_inputs, c_l, p_lm, relp and the resident s_trunk_tt, z_tt. msa_sample: the trunk's
-        per-cycle alignment draw when the caller has its own rule (OpenDDE), else the lever's.
-        park: the caller's own after-trunk modules, which leave the chip with the diffusion and
-        confidence weights while the trunk runs on a pair large against DRAM (`stage_park_wanted`)."""
+        per-cycle alignment draw when the caller has its own rule (OpenDDE), else the lever's."""
         fi = self._atom_feat_inputs(feats)
         N, NT, nb, nq, nk = fi["N"], fi["NT"], fi["nb"], fi["nq"], fi["nk"]
         mt = fi["mt"]; S = fi["S"]
@@ -3615,11 +3612,9 @@ class Protenix:
         if msa_sample is None and _TT.lever("msa_sample") and self.trunk.TPL:
             gen = torch.Generator()
             msa_sample = (None, gen.manual_seed(seed) if seed is not None else gen)
-        after = (self.diffusion, self.confidence_head, *park) if _TT.stage_park_wanted(NT, self._c_z) else ()
-        with _TT.weights_parked(after, keep=(self.trunk,), tag="trunk") if after else contextlib.nullcontext():
-            s_trunk_tt, z_tt = self.trunk(feats, s_inputs, relp, feats["token_bonds"],
-                                          progress_fn=progress_fn, n_cycles=n_cycles, host=host,
-                                          msa_sample=msa_sample)
+        s_trunk_tt, z_tt = self.trunk(feats, s_inputs, relp, feats["token_bonds"],
+                                      progress_fn=progress_fn, n_cycles=n_cycles, host=host,
+                                      msa_sample=msa_sample)
         return dict(fi=fi, s_inputs=s_inputs, c_l=c_l, p_lm=p_lm, relp=relp,
                     s_trunk_tt=s_trunk_tt, z_tt=z_tt)
 
