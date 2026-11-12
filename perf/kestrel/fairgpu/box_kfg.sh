@@ -107,6 +107,14 @@ done
 echo ok > $B/CLIMB-DONE
 fi
 
+# Untimed extra, after every timed rung so it cannot touch a clock window: upstream bf16 with atom confidence on each
+# input in qinputs/extra (kestrel-features' precision floor for confidence_heads contact_probs), seed 0, no MSA.
+[ $PHASES = climb ] && for f in $Q/extra/*.json; do [ -f "$f" ] || continue; n=$(basename $f .json)
+  [ "$(cat $B/rc-extra-$n 2>/dev/null)" = 0 ] && continue; left || break
+  (cd $Q/extra && timeout 1800 $VENV/bin/opendde pred -i $f -o $B/extra/$n --seeds 0 --use_msa false --dtype bf16 \
+     --need_atom_confidence true --load_checkpoint_path $CK) > $B/extra-$n.log 2>&1; echo $? > $B/rc-extra-$n
+  say "extra $n rc=$(cat $B/rc-extra-$n)"; done
+
 # Quality tier B (PHASES=quality, kestrel-quality QUALITY-PLAN.md): the same CLI and recipe as the references on the
 # FoldBench cases, arm gpu on CASES seeds and gpu_self on the self-test seeds, one process per GPU taking (case, arm)
 # jobs in CASES order (interleaved sets, cheap first) through claim dirs. Needs $Q/quality = qb2 ~/mol1-quality/inputs
