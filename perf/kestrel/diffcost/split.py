@@ -24,7 +24,7 @@ import ttnn
 from tt_bio import protenix as P
 import tt_bio.tenstorrent as _T
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 import clocksample  # noqa: E402  perf/clocksample.py
 
 REPS = int(os.environ.get("SPLIT_REPS", "20"))
