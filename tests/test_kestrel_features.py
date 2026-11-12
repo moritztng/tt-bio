@@ -324,7 +324,10 @@ def _check_job(job):
     if ref.keys() < GOLDEN_SEEDS:  # kestrel-ref captures goldens seed by seed; an incomplete one is not graded yet
         pytest.skip(f"golden for {job} under {_REF} has seeds {sorted(ref)} of {sorted(GOLDEN_SEEDS)}")
     assert test, f"no fold of {job} under {_RUNS}"
-    assert ref.keys() <= test.keys(), f"{job}: seeds {sorted(test)} do not cover the golden's {sorted(ref)}"
+    # graded on the seeds both sides folded: a golden extended to 8 seeds still grades a 4-seed arm
+    seeds = ref.keys() & test.keys()
+    assert seeds >= GOLDEN_SEEDS, f"{job}: TT seeds {sorted(test)} miss golden seeds {sorted(GOLDEN_SEEDS - seeds)}"
+    ref, test = {s: ref[s] for s in seeds}, {s: test[s] for s in seeds}
     _check_outputs(job, ref, test)
     gg, tt, gt = _grade(ref, test)
     assert None not in (gg, tt, gt), f"{job}: folds do not share 90 % of their atoms"
