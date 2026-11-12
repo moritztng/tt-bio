@@ -7,10 +7,12 @@
 # A JapanFold recall ends the round (users first); the leader then requeues up to gang MAXG (env, default 60; a second
 # Galaxy numbers its gangs from 101 so the collected session paths stay distinct).
 # `wh.sh <G> solo` is for a chip set JapanFold will not recall (a reserve, or chips flocked by hand): each session runs
-# all NEED rounds between its two controls and the leader runs the next size itself instead of queueing a gang.
+# all NEED rounds between its two controls and the leader runs the next size itself instead of queueing a gang. WH_SIZES
+# limits which sizes this box runs (default all three).
 # Measured tree = gate/tree, a shallow git clone of conf/kestrel (its sha goes on every line). Files 700 (embargo).
 set -u
 K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 SOLO=${2:-} MAXG=${MAXG:-60}
+SIZES=${WH_SIZES:-256 512 1024}  # a box can be given a subset (a 2-chip reserve per size, 11-12)
 mkdir -p $O
 # A staged tree-new (a depth-1 clone of a newer conf/kestrel) replaces the tree between gangs, never under a run;
 # the sizes measured on the old tree are re-run on the new one (verdict.py keeps the newest sha per size).
@@ -21,7 +23,7 @@ if [ -d $K/tree-new ] && ! pgrep -f "$T/perf" >/dev/null; then
   echo "$(date -u +%FT%TZ) g$G tree $old -> $(git -C $T rev-parse --short HEAD), DONE markers moved aside" >> $O/wh.log
 fi
 say() { echo "$(date -u +%FT%TZ) g$G $*" >> $O/wh.log; }
-s=; for x in 256 512 1024; do [ -f $O/DONE-$x ] || { s=$x; break; }; done
+s=; for x in $SIZES; do [ -f $O/DONE-$x ] || { s=$x; break; }; done
 [ -n "$s" ] || { say "nothing left"; exit 0; }
 [ "$(stat -c %s $K/opendde_v2_rc_bf16.pt)" = 2043741899 ] || { say "checkpoint incomplete"; exit 4; }
 S=$O/g$G; mkdir -p $S
@@ -64,7 +66,7 @@ else
   # a control that fails outright (not a recall) is a harness fault: stop, the row reads it next pass
   [ $ra = 130 ] || [ $ra = 143 ] || { say "stopping: control cannot run"; touch $O/END; exit 5; }
 fi
-left=; for x in 256 512 1024; do [ -f $O/DONE-$x ] || left="$left $x"; done
+left=; for x in $SIZES; do [ -f $O/DONE-$x ] || left="$left $x"; done
 if [ -n "$left" ] && [ $G -lt $MAXG ] && [ -n "$SOLO" ]; then
   say "solo: next size$left"; exec bash "$0" $((G+1)) solo
 elif [ -n "$left" ] && [ $G -lt $MAXG ]; then
