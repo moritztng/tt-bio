@@ -1,0 +1,73 @@
+#!/bin/bash
+# kestrel-fair-tt galaxy_wh gated leader, runs inside ~/spd/galaxy/gang.sh on 8 lent chips of this box ($CHIPS).
+# One gang = one short session = one size: one OpenDDE v1 512 control round, Kestrel at the first of 256 512 1024
+# without out/DONE-<s> for KR rounds into kestrel-<s>-pool, one control round again (PROTOCOL s10). A lent gang lasts
+# ~26 min between recalls, shorter than 5 rounds at 1024, so verdict.py pools the sessions, each charged the drift of
+# its own two controls (D-ko-100). DONE-<s> once the sessions on this tree with both controls hold NEED clean rounds.
+# A JapanFold recall ends the round (users first); the leader then requeues, at most MAXG gangs.
+# Measured tree = gate/tree, a shallow git clone of conf/kestrel (its sha goes on every line). Files 700 (embargo).
+set -u
+K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 MAXG=30
+mkdir -p $O
+# A staged tree-new (a depth-1 clone of a newer conf/kestrel) replaces the tree between gangs, never under a run;
+# the sizes measured on the old tree are re-run on the new one (verdict.py keeps the newest sha per size).
+if [ -d $K/tree-new ] && ! pgrep -f "$T/perf" >/dev/null; then
+  old=$(git -C $T rev-parse --short HEAD)
+  mv $T $K/tree-$old && mv $K/tree-new $T && chmod 700 $T
+  for d in $O/DONE-256 $O/DONE-512 $O/DONE-1024; do [ -f $d ] && mv $d $d.$old; done
+  echo "$(date -u +%FT%TZ) g$G tree $old -> $(git -C $T rev-parse --short HEAD), DONE markers moved aside" >> $O/wh.log
+fi
+say() { echo "$(date -u +%FT%TZ) g$G $*" >> $O/wh.log; }
+s=; for x in 256 512 1024; do [ -f $O/DONE-$x ] || { s=$x; break; }; done
+[ -n "$s" ] || { say "nothing left"; exit 0; }
+[ "$(stat -c %s $K/opendde_v2_rc_bf16.pt)" = 2043741899 ] || { say "checkpoint incomplete"; exit 4; }
+S=$O/g$G; mkdir -p $S
+say "start size $s chips $CHIPS tree $(git -C $T rev-parse --short HEAD) session $S"
+cd $K/inputs
+run() {  # model input size timeout out [extra...]
+  local m=$1 f=$2 z=$3 tmo=$4 out=$5; shift 5
+  TT_BIO_KESTREL_CONFORMERS=$K/ccd_table.npz PYTHONPATH=$T timeout $tmo python $T/perf/mol1/fair/run.py --model $m \
+    --input $f --size $z --chips "$CHIPS" --part wh --firmware "$(cat $K/fw)" \
+    --frozen-msa --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 --out $out "$@" >> $out.log 2>&1
+}
+f=$(ls k${s}_*.json); c=$(ls k512_*.json) sha=$(git -C $T rev-parse HEAD) NEED=6
+case $s in 256) KR=5 ;; 512) KR=2 ;; *) KR=1 ;; esac
+[ $s = 1024 ] && TMO=4000 || TMO=2400
+# clean pooled rounds of size $1 on this tree in sessions whose two controls both measured
+pooled() { python3 - "$O" "$1" "$sha" <<'PY'
+import json, sys
+from pathlib import Path
+o, s, sha = sys.argv[1:]
+def lines(p):
+    p = Path(p, "runs.jsonl")
+    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+n = 0
+for k in Path(o).glob(f"g*/kestrel-{s}-pool"):
+    ctl = [any(r.get("phase") == "measure" for r in lines(k.parent / f"opendde-512-{x}")) for x in "ab"]
+    n += all(ctl) * sum(r.get("phase") == "measure" and r.get("sha") == sha for r in lines(k))
+print(n)
+PY
+}
+run opendde $c 512 1200 $S/opendde-512-a --rounds 1 --max-attempts 2; ra=$?
+if [ $ra = 0 ] && grep -q '"phase": "measure"' $S/opendde-512-a/runs.jsonl 2>/dev/null; then
+  run kestrel $f $s $TMO $S/kestrel-$s-pool --rounds $KR --max-attempts $((KR+1)) --checkpoint $K/opendde_v2_rc_bf16.pt; rk=$?
+  run opendde $c 512 1200 $S/opendde-512-b --rounds 1 --max-attempts 2; rb=$?
+  n=$(pooled $s)
+  say "size $s rc control-a $ra kestrel $rk control-b $rb, pooled rounds $n of $NEED"
+  [ "$n" -ge $NEED ] && touch $O/DONE-$s
+else
+  say "control-a rc $ra without a measure round"
+  # a control that fails outright (not a recall) is a harness fault: stop, the row reads it next pass
+  [ $ra = 130 ] || [ $ra = 143 ] || { say "stopping: control cannot run"; touch $O/END; exit 5; }
+fi
+left=; for x in 256 512 1024; do [ -f $O/DONE-$x ] || left="$left $x"; done
+if [ -n "$left" ] && [ $G -lt $MAXG ]; then
+  n=$((G+1)); case "${left# }" in 1024) mem=48 cap=18000 ;; *) mem=32 cap=10800 ;; esac
+  for k in 1 2 3 4 5 6 7 8; do
+    sed -e "s/@ID@/kestrelwh-g$n/" -e "s/@G@/$n/" -e "s/@MEM@/$mem/" -e "s/@CAP@/$cap/" $K/job.tmpl \
+      > $HOME/spd/pool/queue/1-kestrel-fair-tt-kestrelwh-g$n-k$k.sh
+  done
+  say "queued g$n for$left"
+else
+  say "end, left:${left:- none}"; touch $O/END
+fi
