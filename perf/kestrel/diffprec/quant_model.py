@@ -6,6 +6,7 @@ grows linearly with R. This is the float64 reference for that mechanism: round r
 radius. Nothing else is modelled.
 
     python -I quant_model.py MODEL.cif [MODEL.cif ...]   # O3'-P / C-N rms per radius bin, per significand width
+    python -I quant_model.py --measured MODEL.cif [...]   # the models' own error against 1.607 / 1.329 A
 """
 import sys
 
@@ -40,23 +41,32 @@ def binned_rms(radius, err, edges=EDGES, min_n=20):
 
 
 def cif_bonds(path):
-    """Inter-residue O3'-P and C-N atom pairs of a model, and the model centroid (bond_radial.py's selection)."""
+    """Inter-residue O3'-P and C-N atom pairs of a model, their ideal lengths and the model centroid (bond_radial.py's
+    selection)."""
     import gemmi
     st = gemmi.read_structure(path)
     xyz = np.array([a.pos.tolist() for ch in st[0] for r in ch for a in r])
-    A, B = [], []
+    A, B, L = [], [], []
     for ch in st[0]:
         res = list(ch)
         for r, nxt in zip(res, res[1:]):
-            for k, k2 in (("O3'", "P"), ("C", "N")):
+            for k, k2, ideal in (("O3'", "P", 1.607), ("C", "N", 1.329)):
                 if r.find_atom(k, "*") and nxt.find_atom(k2, "*"):
                     A.append(r.find_atom(k, "*").pos.tolist()); B.append(nxt.find_atom(k2, "*").pos.tolist())
-    return np.array(A), np.array(B), xyz.mean(0)
+                    L.append(ideal)
+    return np.array(A), np.array(B), np.array(L), xyz.mean(0)
 
 
 if __name__ == "__main__":
-    A, B, C = map(np.concatenate, zip(*[(a, b, np.repeat(c[None], len(a), 0))
-                                         for a, b, c in map(cif_bonds, sys.argv[1:])]))
+    measured = sys.argv[1] == "--measured"
+    paths = sys.argv[1 + measured:]
+    A, B, L, C = map(np.concatenate, zip(*[(a, b, l, np.repeat(c[None], len(a), 0))
+                                            for a, b, l, c in map(cif_bonds, paths)]))
+    if measured:
+        d = np.linalg.norm(A - B, axis=1)
+        rms = binned_rms(np.linalg.norm((A + B) / 2 - C, axis=1), d - L)
+        print(f"measured {len(paths)} files", " | ".join(f"{k} A rms {v:.4f}" for k, v in rms.items()))
+        sys.exit(0)
     for name, bits in WIDTHS:
         r, e = bond_error(A, B, bits, C)
         print(name, " | ".join(f"{k} A rms {v:.4f}" for k, v in binned_rms(r, e).items()))
