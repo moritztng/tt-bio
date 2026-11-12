@@ -557,7 +557,7 @@ TRIATT_Q10 = frozenset({"triatt_q10"})
 PACKER = frozenset({"ws_psilu"}) | T1_PSIG
 NORMAL_LEVERS = (_FAMILY_NORMAL | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2",
-                    "transition_b8", "ws_b8_plain", "trimul_t1_c512", "apb_cat"})
+                    "transition_b8", "ws_b8_plain", "trimul_t1_c512", "apb_cat", "trimul_t1_3g"})
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # routes (trimul_bres_bh, trimul_t1_2g), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
@@ -593,7 +593,11 @@ BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # folds per size, AICLK 1268-1343 MHz: 256 tokens 43.8 -> 30.1 s, same-seed RMSD 0.137 A vs a 0.399 A seed floor;
 # 512 tokens 89.3 -> 74.0 s, 0.141 A vs 0.988 A. WH Galaxy chip, 2 warm folds per size at 1000 MHz: 256 tokens
 # 64.5 -> 51.4 s, 0.141 A vs 0.362 A; 512 tokens 193.8 -> 147.8 s, 0.186 A vs 0.877 A. lDDT >= 0.997 everywhere.
-BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT
+# Wormhole normal lets T1 hold 3 GiB of outputs (trimul_t1_3g, Mol-1's Wormhole form of trimul_t1_part): a c_z 512
+# pair at 1024 tokens needs (2 x 512 + 512) x 1024^2 x 2 B = 3 GiB of a, b and g_out, over the 1 GiB cap, so every
+# trimul there declined to the chunk-32 channel loop. c_z 384 crosses 1 GiB at ~680 tokens. Blackhole keeps
+# trimul_t1_part alone. Measured in state/kestrel/GAP-WH.md (1024 section), pending.
+BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - {"trimul_t1_3g"}) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT
                     | BH_TRUNK)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
