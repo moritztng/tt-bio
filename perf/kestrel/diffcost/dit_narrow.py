@@ -15,11 +15,18 @@ from dit_ref import dit  # noqa: E402
 
 bf = lambda t: t.to(torch.bfloat16).double()  # noqa: E731
 f32 = lambda t: t.to(torch.float32).double()  # noqa: E731
+# The shipping BH normal DiT (fp32, dit_mm16 + dit_qkv16 + dit_sdpa32, recentred): linear weights, adaLN outputs,
+# q/k/v and the gated products bf16; the `_sdpa32` probabilities bf16 (its exps CB); its output, the projections,
+# the s path and the residual stream fp32. Each candidate narrows one more site of it.
+SHIP = dict(rnd=f32, softmax=E.SOFTMAX["probs_bf16"], recentre=True,
+            sites=dict(w=bf, act=bf, qkv=bf, mid=bf))
 ARMS = {
-    "fp32": dict(rnd=f32, recentre=True),                               # shipping: fp32 DiT, recentred
-    "bf16+recentre": dict(rnd=bf, recentre=True),                       # everything bf16
-    "branch_bf16+res32": dict(rnd=bf, res=f32),                         # narrowed, plain attention
-    "branch_bf16+res32+recentre": dict(rnd=bf, res=f32, recentre=True),  # narrowed, recentred
+    "ship": SHIP,
+    "ship-recentre": {**SHIP, "recentre": False},
+    "ship+o16": {**SHIP, "sites": {**SHIP["sites"], "o": bf}},
+    "ship+out16": {**SHIP, "sites": {**SHIP["sites"], "out": bf}},
+    "ship+s16": {**SHIP, "sites": {**SHIP["sites"], "s": bf}},
+    "ship+res16": {**SHIP, "sites": {**SHIP["sites"], "res": bf}},
 }
 
 
