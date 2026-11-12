@@ -13794,6 +13794,8 @@ class AttentionPairBias(Module):
         # Set by protenix's DiffusionModule under `dit_sdpa32`: the fp32 token DiT's attention
         # runs as `_sdpa32` on a padded token axis, and `finish_bias` makes its mask.
         self.sdpa32 = False
+        # Set by protenix's DiffusionModule through `enable_recentre`.
+        self.recentre = False
         # A DitLowp and the qkv / gate / out weights at its format, set by `enable_lowp`.
         self._lp = None
         if atom_level:
@@ -13881,7 +13883,44 @@ class AttentionPairBias(Module):
             self._cat_w = (wide(g_w, -1), wide(o_w, 0))
         return self._cat_w if lever("apb_cat") or lever("dit_qkvf") else None
 
-    def enable_lowp(self, lp: DitLowp):
+    def enable_recentre(self):
+        """Recentre the token DiT's attention on each query's own value: o_i + (1 - sum_j w_ij) v_i.
+
+        The token activations carry absolute position (they pool W_r r from the atoms), so V does. With
+        the weights rounded to any device format (bf16 exps, tf32 matmul operands), w~ = w + dw and
+        sum_j dw_ij v_j moves every token by its rounding times its distance from the centre: inter-residue
+        bonds 10x worse at the rim than at the centre. Adding (1 - sum_j w~_ij) v_i, with the sum taken by
+        the same matmul against a ones lane, leaves sum_j dw_ij (v_j - v_i), which depends only on how far
+        apart the attended tokens are. The ones lane is V's first pad lane (bias 1, weight 0); the gate and
+        output projection read pad lanes against zero weights. Float64 replay on captured DiT inputs:
+        perf/kestrel/diffprec/dit_emul.py. Call before `enable_lowp`."""
+        assert not self.atom_level and self.padded_head_dim > self.head_dim and self._lp is None
+        P, H, d = self.padded_head_dim, self.n_heads, self.head_dim
+        b = ttnn.to_torch(self.qkv_bias).float().reshape(-1)
+        b[2 * H * P + d::P] = 1.0
+        self.qkv_bias = ttnn.from_torch(b.to(torch.bfloat16 if self.dtype == ttnn.bfloat16 else torch.float32),
+                                        layout=ttnn.TILE_LAYOUT, device=self.device, dtype=self.dtype)
+        e = torch.zeros(P, P)
+        e[d, :d] = 1.0
+        self._recentre_e = ttnn.from_torch(e, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.float32)
+        self.recentre = True
+
+    def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor) -> ttnn.Tensor:
+        """o + (1 - o[..., head_dim]) * v on head-layout [S, H, N, padded_head_dim]: the pad lane's
+        complement broadcast over the head lanes by one [P, P] matmul (the complement, ~1e-3, is what the
+        matmul operand rounds, so the rounding is relative to it)."""
+        if o.dtype != ttnn.float32:
+            o = ttnn.typecast(o, ttnn.float32)
+        d = ttnn.rsub(o, 1.0)
+        c = ttnn.matmul(d, self._recentre_e, compute_kernel_config=self.compute_kernel_config)
+        ttnn.deallocate(d)
+        cv = ttnn.multiply(c, v, dtype=ttnn.float32)
+        ttnn.deallocate(c)
+        out = ttnn.add(o, cv, dtype=ttnn.float32)
+        ttnn.deallocate(cv)
+        ttnn.deallocate(o)
+        return out
+
         """`dit_mm16` / `dit_b8` on this token-level instance: its three linears read an `lp.act`
         input and `lp.w` weights (`DitLowp.linear`). The output projection is written `lp.out` (the
         residual takes it) and q/k/v `lp.qkv` under `_sdpa32`, `lp.out` otherwise; the gate at the
@@ -14183,7 +14222,7 @@ class AttentionPairBias(Module):
                                   + [(0, int(z.shape[-1]) - seq), (0, 0)], value=0.0)
                 ttnn.deallocate(qkv)
                 qkv = padded
-            if cat_w is not None and lever("dit_qkvf") and (self.token_dit or self.sdpa32):
+            if cat_w is not None and lever("dit_qkvf") and (self.token_dit or self.sdpa32) and not self.recentre:
                 o = self._qkvf(qkv, z, seq, bias_precomputed, seq_mask)
                 if o is not None:
                     return self._gate_out(s, o, cat_w)
@@ -14337,6 +14376,8 @@ class AttentionPairBias(Module):
                 ttnn.deallocate(logits)
                 o = batched_matmul(probs, v, compute_kernel_config=self.compute_kernel_config)
                 ttnn.deallocate(probs)
+            if self.recentre:
+                o = self._recentre(o, v)
             ttnn.deallocate(q)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
