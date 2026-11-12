@@ -50,18 +50,17 @@ def atom_names(feats: dict) -> list[str]:
 
 
 def unknown_token_mask(feats: dict) -> torch.Tensor:
-    """(n_token,) True on a protein UNK / RNA N / DNA DN residue token. A residue tokenized
-    per atom (a modified residue or ligand) shares its (asym, residue) with other tokens and
-    never counts, the way upstream reads the residue name rather than the parent type."""
+    """(n_token,) True on a protein UNK / RNA N / DNA DN residue token. Upstream reads the
+    residue name, not the parent type, so a residue tokenized per atom (a modified residue
+    without a parent, like the one-atom NH2 cap, or a ligand) never counts: its tokens carry
+    one atom each, while an unknown residue is one token over all its atoms."""
     rt = feats["restype"].argmax(-1)
     mt = feats["mol_type"]
-    key = feats["asym_id"] * (1 << 20) + feats["residue_index"]
-    _, inv, cnt = torch.unique(key, return_inverse=True, return_counts=True)
-    single = cnt[inv] == 1
+    residue_token = torch.bincount(feats["atom_to_token_idx"], minlength=rt.shape[0]) > 1
     mask = torch.zeros_like(rt, dtype=torch.bool)
     for r, m in _MOL_TYPE.items():
         mask |= (rt == r) & (mt == m)
-    return mask & single
+    return mask & residue_token
 
 
 def sanitize_unknown_residues(feats: dict) -> dict:
