@@ -88,11 +88,46 @@ def control_voids(paths, model=MODEL, control=("opendde", 512)):
     return void, charge
 
 
+POOL = "-pool"  # a run dir kestrel-<size>-pool is one short control-bracketed session of a pooled cell (D-ko-100)
+
+
+def pool_lines(paths, void, charge, out):
+    """Write every line to `out` with its session's control factor on it (`control_factor`); every measure round of a
+    non-void `*-pool` run moves to one pooled run per box directory and size (`raw` = <out dir>/pool-<size>, the
+    session's own raw kept as `session_raw`).
+
+    A Galaxy that serves users lends 8 chips together for ~26 min, shorter than one 1024 session of 5 rounds, so a
+    cell is pooled from short sessions instead: each one bracketed by its own two controls and charged its own drift,
+    so a round can only come from a stretch both its controls saw. tt_side then judges the pool like any run: same
+    sha, chip count and batch, at least MIN_ROUNDS rounds.
+    """
+    with open(out, "w") as f:
+        for p in paths:
+            for r in M.jsonl(p):
+                raw = r.get("raw") or ""
+                if raw in charge:
+                    r["control_factor"] = charge[raw]["factor"]
+                    if r.get("phase") == "measure" and raw.endswith(POOL) and raw not in void:
+                        r |= {"session_raw": raw, "raw": f"{Path(raw).parent.parent}/pool-{r['size']}"}
+                f.write(json.dumps(r) + "\n")
+    return out
+
+
 def charged(t, charge):
-    """Name the control charge already in a cell's rate (tt_side applied it per line) and the rate measured before it."""
-    c = charge.get(t["raw"])
-    return t if c is None else t | {"control": c, "predictions_per_s_measured": round(
-        statistics.median(r["predictions_per_s"] for r in t["lines"]), 6)}
+    """Name the control charge already in a cell's rate (tt_side applied it per line) and the rate measured before it;
+    a pooled cell lists its sessions, each with its own charge, and every chip it ran on."""
+    ls = t["lines"]
+    if not any("control_factor" in r for r in ls):
+        return t
+    t = t | {"predictions_per_s_measured": round(statistics.median(r["predictions_per_s"] for r in ls), 6)}
+    if "session_raw" not in ls[0]:
+        return t | {"control": charge[t["raw"]]}
+    sess = {}
+    for r in ls:
+        sess.setdefault(r["session_raw"], []).append(r)
+    return t | {"chip_ids": sorted({i for r in ls for i in r["chip_ids"]}),
+                "pool": [{"raw": k, "rounds": len(v), "chip_ids": v[0]["chip_ids"]} | charge[k]
+                         for k, v in sorted(sess.items())]}
 
 
 def user_sizes(paths, charge):
@@ -154,9 +189,10 @@ def main():
     state = Path(a.state)
     usd = prices(state, a.repo)
     void, charge = control_voids(a.runs)
-    tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF,
-                             lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS,
-                             scale=lambda r: charge.get(r["raw"], {}).get("factor", 1.0))
+    with tempfile.TemporaryDirectory() as d:
+        tt, rejected = M.tt_side([pool_lines(a.runs, void, charge, Path(d, "runs.jsonl"))], a.repo, MODEL, REF,
+                                 lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS,
+                                 scale=lambda r: r.get("control_factor", 1.0))
     gpu, ungraded = gpu_reference(state / "evidence" / "gpu-b200.jsonl", state / "gpu" / "arm_grade-b200.json",
                                   a.gpu_ungraded)
 
@@ -217,7 +253,8 @@ def main():
         print(fair)
         return
     for arch, plat in PLATFORM.items():
-        lines = [M.evidence_line(r) for t in tt.get(arch, {}).values() for r in t["lines"]]
+        lines = [M.evidence_line(r | {"raw": r.get("session_raw", r["raw"])})
+                 for t in tt.get(arch, {}).values() for r in t["lines"]]
         (state / "evidence" / f"tt-{plat}.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
     (state / "VERDICT.json").write_text(json.dumps(out, indent=1) + "\n")
     (state / "FAIR.md").write_text(M.carry_history(state / "FAIR.md", fair, written))
@@ -286,7 +323,10 @@ def fair_md(v):
             L.append(f"| {s} | {plat} | " + (" | ".join(str(x) for x in (
                 f"{t['predictions_per_s']} ({t['min']}-{t['max']}, {t['rounds']})" + (
                     f" = {t['predictions_per_s_measured']} x {t['control']['factor']} control "
-                    f"{t['control']['before_s']}->{t['control']['after_s']} s" if "control" in t else ""),
+                    f"{t['control']['before_s']}->{t['control']['after_s']} s" if "control" in t else
+                    f" = {t['predictions_per_s_measured']} measured, pooled from {len(t['pool'])} control-bracketed "
+                    f"sessions charged x{min(p['factor'] for p in t['pool'])}-{max(p['factor'] for p in t['pool'])}"
+                    if "pool" in t else ""),
                 f"{t['chips']} x {t['batch']}",
                 "/".join(str(x) for x in t["aiclk_mhz"]), t["foreign_cores_median"], t["host"], t["board_type"] or "", t["sha"][:9],
                 t["firmware"], f"{t.get('ratio', '')}" + (f" ({t['ratio_vs_ungraded']} vs ungraded)"

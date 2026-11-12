@@ -121,8 +121,9 @@ def test_charge_picks_the_best_charged_run(tmp_path, monkeypatch):
     p = tmp_path / "r.jsonl"
     p.write_text("".join(json.dumps(x) + "\n" for x in lines))
     void, charge = V.control_voids([str(p)])
-    tt, _ = V.M.tt_side([str(p)], ".", V.MODEL, V.REF, lambda r, arch: void.get(r.get("raw")) or V.check(r, arch),
-                        V.BH_BOARDS, scale=lambda r: charge.get(r["raw"], {}).get("factor", 1.0))
+    tt, _ = V.M.tt_side([str(V.pool_lines([str(p)], void, charge, tmp_path / "p.jsonl"))], ".", V.MODEL, V.REF,
+                        lambda r, arch: void.get(r.get("raw")) or V.check(r, arch), V.BH_BOARDS,
+                        scale=lambda r: r.get("control_factor", 1.0))
     c = V.charged(tt["bh"][512], charge)
     assert c["raw"] == "/y/k512" and c["predictions_per_s"] == round(1 / 10.5 * round(60 / 60.5, 4), 6)
     assert c["predictions_per_s_measured"] == round(1 / 10.5, 6) and c["control"]["after_s"] == 60.5
@@ -188,3 +189,33 @@ def test_user_sizes_prefer_bracketed_run(tmp_path):
     assert u["predictions_per_s"] == round(c["/r/u320"]["factor"] / 30.0, 6)
     alone = V.user_sizes([str(p)], {})
     assert alone[0]["raw"] == "/q/u320" and alone[0]["rounds"] == 4  # newest wins without a control; 900 MHz dropped
+
+
+def test_pooled_short_sessions(tmp_path, monkeypatch):
+    """D-ko-100: short WH sessions (`kestrel-<size>-pool`), each between its own two controls, pool into one cell;
+    each round keeps its own session's charge, a void session adds nothing, the evidence names the session."""
+    V = load()
+    monkeypatch.setattr(V.M, "on_main", lambda sha, repo, ref: True)
+    lines = []
+    for g, b, n in (("g1", 60.0, 2), ("g2", 66.0, 2), ("g3", 60.0, 1)):
+        lines += [tt_round("s", 1024, 100.0, 1000, part="wh", chips=8, raw=f"/o/{g}/kestrel-1024-pool",
+                           chip_ids=[int(g[1]) * 10 + i for i in range(8)], t=f"2026-11-11T01:00:0{i}Z")
+                  for i in range(n)]
+        lines += [r | {"raw": f"/o/{g}/" + r["raw"].rsplit("/", 1)[1], "part": "wh", "board_type": None,
+                       "aiclk_mhz": 1000} for r in controls("s", b=b)]
+    lines += [tt_round("s", 1024, 1.0, 1000, part="wh", chips=8, raw="/o/g4/kestrel-1024-pool")]  # no controls
+    src = tmp_path / "r.jsonl"
+    src.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    void, charge = V.control_voids([str(src)])
+    assert set(void) == {"/o/g4/kestrel-1024-pool"}
+    tt, _ = V.M.tt_side([str(V.pool_lines([str(src)], void, charge, tmp_path / "p.jsonl"))], ".", V.MODEL, V.REF,
+                        lambda r, arch: void.get(r.get("raw")) or V.check(r, arch), V.BH_BOARDS,
+                        scale=lambda r: r.get("control_factor", 1.0))
+    c = V.charged(tt["wh"][1024], charge)
+    f2 = round(60 / 66, 4)
+    assert c["raw"] == "/o/pool-1024" and c["rounds"] == 5 and len(c["pool"]) == 3
+    f1 = 1.0  # g1 and g3 controls agree
+    assert c["predictions_per_s"] == round(0.08 * f1, 6)  # median of 0.08 x [f1, f1, f2, f2, f1] (8 chips, 100 s)
+    assert sorted(r["predictions_per_s"] * r["control_factor"] for r in c["lines"])[0] == pytest.approx(0.08 * f2)
+    assert c["chip_ids"] == sorted(g * 10 + i for g in (1, 2, 3) for i in range(8))
+    assert [p["factor"] for p in c["pool"]] == [f1, f2, f1]
