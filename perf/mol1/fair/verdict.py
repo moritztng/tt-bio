@@ -62,7 +62,9 @@ def admit(r, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150
     return arch, None
 
 
-def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150a",)):
+def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150a",), scale=None):
+    """scale(line) -> factor applied to a line's rate before runs are compared (Kestrel's control charge)."""
+    rate = (lambda r: r["predictions_per_s"] * scale(r)) if scale else (lambda r: r["predictions_per_s"])
     lines, rejected = defaultdict(list), defaultdict(int)
     for p in paths:
         for r in jsonl(p):
@@ -83,8 +85,8 @@ def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=
                 continue
             sha = max(full, key=lambda v: max(r["t"] for r in v))[0]["sha"]
             v = max((v for v in full if v[0]["sha"] == sha),
-                    key=lambda v: statistics.median(r["predictions_per_s"] for r in v))
-            d = [r["predictions_per_s"] for r in v]
+                    key=lambda v: statistics.median(rate(r) for r in v))
+            d = [rate(r) for r in v]
             per[arch][size] = {
                 "predictions_per_s": round(statistics.median(d), 6), "min": round(min(d), 6),
                 "max": round(max(d), 6), "rounds": len(v), "batch": v[0]["batch"], "chips": v[0]["chips"],

@@ -89,15 +89,10 @@ def control_voids(paths, model=MODEL, control=("opendde", 512)):
 
 
 def charged(t, charge):
-    """Apply the worst control charge among a cell's runs to its rates, in TT's disfavour."""
-    cs = [charge[r["raw"]] for r in t["lines"] if r.get("raw") in charge]
-    if not cs:
-        return t
-    w = min(cs, key=lambda c: c["factor"])
-    f = w["factor"]
-    return t | {"predictions_per_s_measured": t["predictions_per_s"], "control": w,
-                "predictions_per_s": round(t["predictions_per_s"] * f, 6),
-                "min": round(t["min"] * f, 6), "max": round(t["max"] * f, 6)}
+    """Name the control charge already in a cell's rate (tt_side applied it per line) and the rate measured before it."""
+    c = charge.get(t["raw"])
+    return t if c is None else t | {"control": c, "predictions_per_s_measured": round(
+        statistics.median(r["predictions_per_s"] for r in t["lines"]), 6)}
 
 
 def prices(state, repo):
@@ -129,7 +124,8 @@ def main():
     usd = prices(state, a.repo)
     void, charge = control_voids(a.runs)
     tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF,
-                             lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS)
+                             lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS,
+                             scale=lambda r: charge.get(r["raw"], {}).get("factor", 1.0))
     gpu, ungraded = gpu_reference(state / "evidence" / "gpu-b200.jsonl", state / "gpu" / "arm_grade-b200.json",
                                   a.gpu_ungraded)
 

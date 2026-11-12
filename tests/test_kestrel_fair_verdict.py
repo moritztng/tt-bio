@@ -109,12 +109,23 @@ def test_control_voids(tmp_path):
     assert "either side" in void(V, tmp_path, run + other)[raw]
 
 
-def test_charge_scales_the_cell_rate():
+def test_charge_picks_the_best_charged_run(tmp_path, monkeypatch):
+    """Two runs of one size and sha: the faster raw run carries the bigger drift, so after the charge the other wins."""
     V = load()
-    t = {"predictions_per_s": 0.1, "min": 0.09, "max": 0.11, "lines": [{"raw": "/r/a"}, {"raw": "/r/b"}]}
-    c = V.charged(t, {"/r/a": {"factor": 0.98}, "/r/b": {"factor": 0.95}})
-    assert (c["predictions_per_s"], c["predictions_per_s_measured"], c["control"]["factor"]) == (0.095, 0.1, 0.95)
-    assert V.charged(t, {}) is t
+    monkeypatch.setattr(V.M, "on_main", lambda sha, repo, ref: True)
+    lines = []
+    for sess, w, (a, b) in (("x", 10.0, (60.0, 80.0)), ("y", 10.5, (60.0, 60.5))):
+        lines += [tt_round("s", 512, w, 1350, part="p300c", raw=f"/{sess}/k512", t=f"2026-11-11T01:00:0{i}Z")
+                  for i in range(5)]
+        lines += [r | {"raw": f"/{sess}/" + r["raw"].rsplit("/", 1)[1]} for r in controls("s", a=a, b=b)]
+    p = tmp_path / "r.jsonl"
+    p.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    void, charge = V.control_voids([str(p)])
+    tt, _ = V.M.tt_side([str(p)], ".", V.MODEL, V.REF, lambda r, arch: void.get(r.get("raw")) or V.check(r, arch),
+                        V.BH_BOARDS, scale=lambda r: charge.get(r["raw"], {}).get("factor", 1.0))
+    c = V.charged(tt["bh"][512], charge)
+    assert c["raw"] == "/y/k512" and c["predictions_per_s"] == round(1 / 10.5 * round(60 / 60.5, 4), 6)
+    assert c["predictions_per_s_measured"] == round(1 / 10.5, 6) and c["control"]["after_s"] == 60.5
 
 
 def test_ungraded_gpu_reads_protocol_inputs_only(tmp_path):
