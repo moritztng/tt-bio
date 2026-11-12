@@ -78,3 +78,29 @@ def test_refuses_a_real_name(tmp_path):
     (s / "VERDICT.json").write_text(json.dumps(v).replace("fp32-tf32-cueq", "opendde-arm"))
     with pytest.raises(SystemExit, match="codename"):
         build.build(s, tmp_path / "out")
+
+
+def charge(s, factor_seen, before=100.0, after=125.0):
+    v = json.loads((s / "VERDICT.json").read_text())
+    c = v["sizes"]["256"]["galaxy_wh"]
+    ctl = {"before_s": before, "after_s": after, "factor": factor_seen}
+    c |= {"control": ctl, "predictions_per_s_measured": 0.11, "predictions_per_s": round(0.11 * factor_seen, 6),
+          "ratio": round((0.11 * factor_seen / 8 / 2187.5) / (0.1 / 70269.26125), 3)}
+    v["tt_control_charge"] = {c["raw"]: ctl}
+    (s / "VERDICT.json").write_text(json.dumps(v))
+
+
+def test_control_charge_is_rederived_and_named(tmp_path):
+    s, _ = state(tmp_path)
+    charge(s, 0.8)
+    out = tmp_path / "out"
+    build.build(s, out)
+    assert "factors 0.800 to 0.800" in (out / "METHODS.md").read_text()
+    assert "control charge 0.8" in (out / "EVIDENCE.md").read_text()
+
+
+def test_refuses_a_control_factor_its_controls_do_not_give(tmp_path):
+    s, _ = state(tmp_path)
+    charge(s, 0.9)  # controls 100 s / 125 s give 0.8
+    with pytest.raises(SystemExit, match="control factor"):
+        build.build(s, tmp_path / "out")

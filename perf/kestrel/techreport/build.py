@@ -65,6 +65,20 @@ def check(label, ours, verdict):
         raise SystemExit(f"{label}: evidence median {ours:.6g} != VERDICT {verdict:.6g}; refusing to build")
 
 
+def control_factor(label, cell, charges):
+    """The control drift charged against a TT cell (PROTOCOL section 10, D-kft-03): faster control median over
+    slower, re-derived from the two control medians and required to match both the cell and the verdict's ledger."""
+    c = cell.get("control")
+    if c is None:
+        if cell["raw"] in charges:
+            raise SystemExit(f"{label}: VERDICT charges {cell['raw']} but the cell carries no control")
+        return 1.0
+    factor = min(c["before_s"], c["after_s"]) / max(c["before_s"], c["after_s"])
+    if abs(factor - c["factor"]) > 1e-4 or charges.get(cell["raw"]) != c:
+        raise SystemExit(f"{label}: control factor {factor:.4f} does not match VERDICT {c}; refusing to build")
+    return c["factor"]
+
+
 def cells(verdict, ev, systems):
     usd = verdict["usd_per_chip"]
     out = []
@@ -91,7 +105,11 @@ def cells(verdict, ev, systems):
             f, rows = tt_lines(ev, plat, size, c)
             if not rows:
                 raise SystemExit(f"{size} {plat}: no evidence line for raw {c['raw']}")
-            check(f"{size} {plat}", statistics.median(d["predictions_per_s"] for _, d in rows), c["predictions_per_s"])
+            measured = statistics.median(d["predictions_per_s"] for _, d in rows)
+            factor = control_factor(f"{size} {plat}", c, verdict.get("tt_control_charge", {}))
+            if factor != 1.0:
+                check(f"{size} {plat} measured", measured, c["predictions_per_s_measured"])
+            check(f"{size} {plat}", measured * factor, c["predictions_per_s"])
             per_chip = c["predictions_per_s"] / c["chips"]
             ratio = per_chip / usd[plat] / b200_per_usd if b200_per_usd else None
             if ratio is not None and "ratio" in c and abs(ratio - c["ratio"]) > 0.005:
@@ -103,6 +121,7 @@ def cells(verdict, ev, systems):
                 per_usd=per_chip * 3600 / usd[plat] * PER_USD, ratio=ratio, n=len(rows),
                 clock=statistics.median(c["aiclk_mhz"]), clock_min=c.get("aiclk_min_mhz"), clock_kind="AICLK",
                 spread=(c["min"] / c["chips"], c["max"] / c["chips"]), chips=c["chips"], firmware=c.get("firmware"),
+                control=c.get("control"), pps_measured=measured / c["chips"],
                 evidence=f, lines=[i for i, _ in rows], raw=sorted({d["raw"] for _, d in rows}), date=c.get("date")))
         for arm, g, f, rows in gpu_rows:
             per = g["predictions_per_s"]
@@ -164,7 +183,8 @@ def write_table(out, verdict, cs, systems, quality):
           "every platform. Seconds per prediction is one complex on one chip or one GPU. Per system scales the "
           f"per-device rate to {systems['galaxy_wh']['accelerators']} chips (Galaxy) or "
           f"{systems['dgx_b200']['accelerators']} GPUs (DGX). Ratio = predictions per list-price dollar, DGX B200 "
-          "fastest passing arm = 1x. Clock sampled during the measured runs.", "",
+          "fastest passing arm = 1x. Clock sampled during the measured runs. Tenstorrent rates include the control "
+          "charge described in METHODS.md; the rate before the charge is in EVIDENCE.md.", "",
           "| " + " | ".join(COLS) + " |", "|" + "---|" * len(COLS)]
     md += ["| " + " | ".join(str(x) for x in r) + " |" for r in rows]
     md += ungraded_note(verdict)
@@ -245,7 +265,6 @@ def write_methods(out, verdict, cs, systems, protocol, quality):
     bh = [c for c in tt if c["platform"] == "galaxy_bh"]
     pw, pb, pd = systems["galaxy_wh"], systems["galaxy_bh"], systems["dgx_b200"]
     sm = sorted({c["clock"] for c in gpu if c["clock"]})
-    k = gpu[0]["knobs"] if gpu else {}
     p = []
     p.append(
         f"We measured inference throughput with one protocol on every platform (frozen {frozen_line(protocol)}). "
@@ -274,15 +293,15 @@ def write_methods(out, verdict, cs, systems, protocol, quality):
             f"discarded. Priced at ${pb['price_usd']:,.0f} for {pb['accelerators']} chips ({pb['price_kind']}).")
     if gpu:
         hw.append(
-            f"NVIDIA: one B200 GPU on a rented datacenter host, running the fastest same-work arm admitted so far "
-            f"({gpu[0]['arm']}: dtype {k.get('dtype')}, TF32 matmuls {'on' if k.get('tf32') else 'off'}, "
-            f"cuEquivariance triangle kernels, diffusion fusion {'on' if k.get('fusion') else 'off'}). Every same-work speed option the reference "
+            "NVIDIA: one B200 GPU on a rented datacenter host, running at each size the fastest same-work arm "
+            f"admitted so far ({gpu_arms(gpu)}). Every same-work speed option the reference "
             "implementation ships is measured and graded. SM clock median "
             f"{', '.join(f'{x:.0f}' for x in sm)} MHz and GPU utilisation median "
             f"{statistics.median(c['util'] for c in gpu if c.get('util') is not None):.0f} % during the runs. Priced "
             f"at ${pd['price_usd']:,.2f} for a DGX B200 with {pd['accelerators']} GPUs ({pd['price_kind']}), "
             f"${usd['dgx_b200']:,.2f} per GPU.")
     p.append(" ".join(hw) + "".join(" " + x for x in ungraded_note(verdict)[1:]))
+    p.append(control_text(tt))
     p.append(
         "On Tenstorrent hardware the model runs through tt-bio's port in normal mode (no reduced-precision fast "
         "mode), from the trained bf16 checkpoint, on the same serving path the hosted service uses; the recipe, "
@@ -291,7 +310,30 @@ def write_methods(out, verdict, cs, systems, protocol, quality):
         "per accelerator divided by list price per accelerator, relative to the B200; per-system figures scale a "
         "single device's rate to the full system.")
     p.append(quality_text(quality))
-    (out / "METHODS.md").write_text("# Methods\n\n" + "\n\n".join(p) + "\n")
+    (out / "METHODS.md").write_text("# Methods\n\n" + "\n\n".join(x for x in p if x) + "\n")
+
+
+def gpu_arms(gpu):
+    arms = {}
+    for c in sorted(gpu, key=lambda c: c["size"]):
+        arms.setdefault(c["arm"], (c["knobs"] or {}, []))[1].append(str(c["size"]))
+    return "; ".join(
+        f"{a} at {', '.join(sz)} tokens: dtype {k.get('dtype')}, TF32 matmuls {'on' if k.get('tf32') else 'off'}, "
+        f"cuEquivariance triangle kernels, diffusion fusion {'on' if k.get('fusion') else 'off'}, "
+        f"{'fused LayerNorm kernel' if k.get('layernorm') == 'fast_layernorm' else 'PyTorch LayerNorm'}"
+        for a, (k, sz) in arms.items())
+
+
+def control_text(tt):
+    f = sorted(c["control"]["factor"] for c in tt if c.get("control"))
+    if not f:
+        return ""
+    return ("The Tenstorrent hosts were shared with other work during the measurements, so each Tenstorrent run sat "
+            "between two runs of a fixed public control workload on the same chips in the same session, and a run "
+            "without a control on both sides was discarded. Any drift between the two controls is charged against "
+            "Tenstorrent: the run's rate is multiplied by the faster control time over the slower one "
+            f"(factors {f[0]:.3f} to {f[-1]:.3f} in this table), so a quiet stretch the host did not keep cannot "
+            "raise a Tenstorrent number. The B200 host was not shared and carries no charge.")
 
 
 def quality_text(q):
@@ -321,7 +363,10 @@ def write_evidence(out, state, cs, verdict):
     for c in sorted(cs, key=lambda c: (c["size"], c["platform"])):
         md.append(f"- **{c['size']} {c['label']}** ({c['arm']}, {c['sha']}): `evidence/{c['evidence']}` lines "
                   f"{', '.join(map(str, c['lines']))}; raw run dir {', '.join(f'`{r}`' for r in c['raw'])}"
-                  + (f" on {c['host']}" if c["platform"] in TT else ""))
+                  + (f" on {c['host']}" if c["platform"] in TT else "")
+                  + (f"; measured {c['pps_measured']:.6g} pred/s per chip, control charge {c['control']['factor']} "
+                     f"(controls {c['control']['before_s']} s before, {c['control']['after_s']} s after, "
+                     "VERDICT.json tt_control_charge)" if c.get("control") else ""))
     md += ["", "Prices: `PRICES.json`; protocol: `PROTOCOL.md`; per-chip prices and the admitted lines: `VERDICT.json`."]
     (out / "EVIDENCE.md").write_text("\n".join(md) + "\n")
 
