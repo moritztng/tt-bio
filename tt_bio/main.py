@@ -91,7 +91,7 @@ from tt_bio import __version__, size_limits, weights
 from tt_bio.data import const
 from tt_bio.data.mol import load_molecules
 from tt_bio.data.msa import run_mmseqs2
-from tt_bio.cache import EMPTY_MSA, cached, paired_msa_dir, publish_file, publish_text, seq_hash
+from tt_bio.cache import EMPTY_MSA, cached, msa_cache_dir, paired_msa_dir, publish_file, publish_text, seq_hash
 from tt_bio.data.parse import parse_a3m, parse_csv, parse_fasta, parse_yaml
 from tt_bio.data.pdb import write_atom_array
 from tt_bio.data.types import Coords, Input, Interface
@@ -3339,12 +3339,15 @@ DIFFUSION_SAMPLES_DEFAULT = 1
 MSA_USE_ENV = {"opendde-v2": True}
 
 
-def _resolve_use_envdb(model, use_envdb, msa_db_path):
-    """--use_envdb as given, else the model's upstream default (:data:`MSA_USE_ENV`). A local DB
-    without the environmental DB cannot honour the default, so it searches without it and says so."""
+def _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server=False):
+    """--use_envdb as given, else the model's upstream default (:data:`MSA_USE_ENV`). The default
+    only steers a search this run makes (ColabFold API or local DB): with --msa_cache_only, an
+    --msa_endpoint or no source it would just move the cache lookup to ``env/`` and miss the
+    plain cache. A local DB without the environmental DB cannot honour it either, so it searches
+    without it and says so."""
     if use_envdb is not None:
         return use_envdb
-    want = MSA_USE_ENV.get(model, False)
+    want = MSA_USE_ENV.get(model, False) and bool(use_msa_server or msa_db_path)
     if want and msa_db_path and not (Path(msa_db_path) / "COLABDB_READY").exists():
         click.secho(f"Note: {model}'s upstream also searches the ColabFold environmental DB, which {msa_db_path} "
                     "lacks; its MSAs will be shallower (`tt-bio msa --db all` adds it).", fg="yellow")
@@ -3821,7 +3824,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     use_msa_server, msa_db_path = _resolve_msa_default(
         model, use_msa_server, msa_db_path, msa_endpoint, single_sequence, cache,
         controller, msa_server_url, msa_cache_only, msa_dir_opt)
-    use_envdb = _resolve_use_envdb(model, use_envdb, msa_db_path)
+    use_envdb = _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server)
 
     from tt_bio.capabilities import unread_flags
 
@@ -3901,7 +3904,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
         data = Path(data).expanduser()
         out_dir_path = Path(out_dir).expanduser()
         out = out_dir_path / predict_results_dir_name(model, data.stem)
-        msa_dir = Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa"
+        msa_dir = msa_cache_dir(Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa", use_envdb)
         struct_dir = out / "structures"
         msa_dir.mkdir(parents=True, exist_ok=True)
         struct_dir.mkdir(parents=True, exist_ok=True)
@@ -4007,7 +4010,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     data = Path(data).expanduser()
     out_dir_path = Path(out_dir).expanduser()
     out = out_dir_path / predict_results_dir_name(model, data.stem)
-    msa_dir = Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa"
+    msa_dir = msa_cache_dir(Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa", use_envdb)
     struct_dir = out / "structures"
     msa_dir.mkdir(parents=True, exist_ok=True)
     struct_dir.mkdir(parents=True, exist_ok=True)

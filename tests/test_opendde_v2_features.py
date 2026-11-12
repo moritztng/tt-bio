@@ -105,13 +105,45 @@ def test_msa_env_default_is_upstreams(tmp_path):
     (msa_service_client.py:381); other models do not; an explicit flag wins either way; a local DB
     without the env DB searches without it rather than failing."""
     from tt_bio.main import _resolve_use_envdb
-    assert _resolve_use_envdb("opendde-v2", None, None) is True
-    assert _resolve_use_envdb("protenix-v2", None, None) is False
-    assert _resolve_use_envdb("opendde-v2", False, None) is False
+    assert _resolve_use_envdb("opendde-v2", None, None, use_msa_server=True) is True
+    assert _resolve_use_envdb("protenix-v2", None, None, use_msa_server=True) is False
+    assert _resolve_use_envdb("opendde-v2", False, None, use_msa_server=True) is False
     assert _resolve_use_envdb("protenix-v2", True, None) is True
     assert _resolve_use_envdb("opendde-v2", None, str(tmp_path)) is False
     (tmp_path / "COLABDB_READY").touch()
     assert _resolve_use_envdb("opendde-v2", None, str(tmp_path)) is True
+    # No search this run (--msa_cache_only, --msa_endpoint): the default must not move the lookup to env/.
+    assert _resolve_use_envdb("opendde-v2", None, None) is False
+
+
+def test_msa_env_search_has_its_own_cache_file(tmp_path, monkeypatch):
+    """An env and a plain search of one sequence land in two files, and the plain one keeps the
+    top-level {hash}.a3m, so an opendde-v2 run sharing --msa_dir never hands another model env-depth
+    rows and no existing cache moves. Goes through the worker's dir resolution and search stage."""
+    import tt_bio.main as M
+    from tt_bio import worker
+    from tt_bio.cache import msa_cache_dir, seq_hash
+    seq = "MKTAYIAKQRQISFVKSHFSRQ"
+    calls = []
+
+    def fake_mmseqs2(seqs, prefix, use_env=False, **kw):
+        calls.append(use_env)
+        return [f">101\n{s}\n>hit_{'env' if use_env else 'plain'}\n{s}\n" for s in seqs]
+
+    monkeypatch.setattr(M, "run_mmseqs2", fake_mmseqs2)
+    base, h = tmp_path / "msa", seq_hash(seq)
+    for env in (False, True):
+        d = msa_cache_dir(base, env)
+        d.mkdir(parents=True)                       # predict creates it in the parent
+        cfg = {"msa_dir": str(d), "use_envdb": env, "use_msa_server": True}
+        cfg["msa_dir"] = worker._resolve_msa_dir(cfg, tmp_path / "cache")
+        worker.search_msas(tmp_path / "job.yaml", [("A", seq, None, "protein", None)], cfg)
+    assert calls == [False, True]
+    assert set(base.rglob(f"{h}.a3m")) == {base / f"{h}.a3m", base / "env" / f"{h}.a3m"}
+    assert "hit_plain" in (base / f"{h}.a3m").read_text() and "hit_env" in (base / "env" / f"{h}.a3m").read_text()
+    # A worker that cannot write the controller's dir falls back to its own cache, still keyed.
+    gone = {"msa_dir": str(tmp_path / "elsewhere"), "use_envdb": True}
+    assert Path(worker._resolve_msa_dir(gone, tmp_path / "cache")) == tmp_path / "cache" / "msa" / "env"
 
 
 def test_tfg_guidance_help_names_opendde_v2():
