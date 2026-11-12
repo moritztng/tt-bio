@@ -61,11 +61,15 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     lines.append(tt_round(sha, 512, 1.0, 900))                                       # BH clock artifact
     lines.append(tt_round(sha, 512, 1.0, 1350, work={"recycling_steps": 3}))         # fewer recycles: a cheat
     lines.append(tt_round(sha, 512, 1.0, 1350, msa="cli"))                           # MSA searched, not frozen
+    old = subprocess.run(["git", "rev-parse", "HEAD~1"], cwd=REPO, capture_output=True, text=True).stdout.strip()
+    lines.append(tt_round(old, 512, 1.0, 1350))                                      # engine below the floor
+    lines += [tt_round(sha, 384, 5.0, 1350, input="u384_x.json") for _ in range(5)]  # a size users submit
     runs.write_text("".join(json.dumps(x) + "\n" for x in lines))
     (st / "evidence/gpu-b200.jsonl").write_text("".join(json.dumps(
         {"kind": "warm", "size": s, "predictions": 1, "wall_s": 2.0, "arm": "a", "batch": 1, "session": "s",
          "gpu": "NVIDIA B200"}) + "\n" for s in V.SIZES for _ in range(5)))
-    monkeypatch.setattr(sys, "argv", ["v", "--runs", str(runs), "--state", str(st), "--repo", str(REPO)])
+    monkeypatch.setattr(sys, "argv", ["v", "--runs", str(runs), "--state", str(st), "--repo", str(REPO),
+                                     "--engine-floor", sha])
     V.main()
     v = json.loads((st / "VERDICT.json").read_text())
     c = v["sizes"]["512"]
@@ -77,10 +81,12 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     assert c["galaxy_wh"]["ratio"] == pytest.approx((0.4 * f / 8 / 2000) / (0.5 / 8750), abs=1e-3)
     assert c["galaxy_bh"]["sha"] == sha and c["b200"]["gpu"] == "NVIDIA B200"
     assert v["tt_void_runs"] == {} and v["tt_rejected_measure_rounds"]["model opendde"] == 6
-    assert sum(n for k, n in v["tt_rejected_measure_rounds"].items() if k != "model opendde") == 3
+    assert sum(n for k, n in v["tt_rejected_measure_rounds"].items() if k != "model opendde") == 4
+    assert v["tt_rejected_measure_rounds"]["engine"] == 1
     ev = [json.loads(x) for x in (st / "evidence/tt-galaxy_bh.jsonl").read_text().splitlines()]
     assert len(ev) == 15 and all(e["kind"] == "warm" and e["chips"] == 1 and e["sha"] == sha for e in ev)
     row = json.loads((st / "rows/kestrel-fair-tt.json").read_text())
+    assert row["user_sizes_measured"] == {"box:384": pytest.approx(0.2 * f, abs=1e-5)}  # charged like a cell; done needs it
     assert row["verdict"] == "FAIL" and row["status"] == "done" and set(row["platforms"]) == {"galaxy_bh", "galaxy_wh"}
 
 
