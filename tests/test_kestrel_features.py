@@ -390,3 +390,27 @@ def test_structure_to_json_matches_upstream():
         assert golden and golden[0]["sequences"], u
         for side in ("ttccd", "tt"):
             assert json.loads((root / side / u.parent.name / u.name).read_text()) == golden, (side, u)
+
+
+_MT = os.environ.get("KESTREL_MT")
+
+
+@pytest.mark.skipif(not _MT, reason="set KESTREL_MT to a dir holding perf/kestrel/features_mt.py runs up/ and tt/")
+def test_template_and_rna_msa_search_match_upstream():
+    """`tt-bio prep --use_template --use_rna_msa` (protenix_json.search) writes the template hits and RNA MSA that
+    upstream's mt/prep steps write from the same MSAs: byte-identical files, and the hashed name for non-standard
+    MSA names follows upstream's formula."""
+    import hashlib
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "perf" / "kestrel"))
+    from features_mt import CASES, RNA
+
+    root = Path(_MT)
+    up, tt = (json.loads((root / s / "paths.json").read_text()) for s in ("up", "tt"))
+    assert set(up) == set(tt) == set(CASES) | set(RNA)
+    for case in up:
+        a, b = (root / "up" / up[case]).read_bytes(), (root / "tt" / tt[case]).read_bytes()
+        assert a == b and a.count(b">") > 50, case
+    d = (root / "tt" / "9fm7_named").resolve()
+    want = hashlib.blake2b(f"{d}/a.a3m\0{d}/b.a3m".encode(), digest_size=8).hexdigest()
+    assert tt["9fm7_named"] == f"9fm7_named/hmmsearch-{want}.a3m"
