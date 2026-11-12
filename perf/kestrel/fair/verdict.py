@@ -95,6 +95,37 @@ def charged(t, charge):
         statistics.median(r["predictions_per_s"] for r in t["lines"]), 6)}
 
 
+def user_sizes(paths, charge):
+    """Ungated sizes users submit (PROTOCOL section 10, inputs u<size>_<pdb>): one row per run, rate charged the same
+    control drift as a gated cell. No ratio: the B200 side has no line at these sizes."""
+    runs = {}
+    for p in paths:
+        for r in M.jsonl(p):
+            if r.get("phase") == "measure" and r.get("model") == MODEL and str(r.get("input", "")).startswith("u"):
+                runs.setdefault(r["raw"], []).append(r)
+    out = []
+    for raw, rs in sorted(runs.items()):
+        arch = "bh" if rs[0].get("board_type") in BH_BOARDS else "wh"
+        ok = [r for r in rs if check(r, arch) is None]
+        if not ok:
+            continue
+        f = charge.get(raw, {}).get("factor")
+        rate = statistics.median(r["predictions_per_s"] for r in ok) * (f or 1.0)
+        out.append({"size": rs[0]["size"], "input": rs[0]["input"], "predictions_per_s": round(rate, 6),
+                    "s_per_prediction_per_chip": round((rs[0].get("chips") or 1) / rate, 2), "rounds": len(ok),
+                    "control_factor": f, "aiclk_mhz": [r["aiclk_mhz"] for r in ok],
+                    "foreign_cores_median": max(r.get("foreign_cores_median") or 0 for r in ok),
+                    "host": rs[0].get("host"), "board_type": rs[0].get("board_type"), "chips": rs[0].get("chips"),
+                    "sha": rs[0].get("sha"), "raw": raw, "t": max(r["t"] for r in ok)})
+    best = {}  # one row per host and size: a control-bracketed run before an unbracketed one, then the newest
+    for u in out:
+        k = (u["host"] or "", u["size"])
+        if k not in best or (u["control_factor"] is not None, u["t"]) > (best[k]["control_factor"] is not None,
+                                                                         best[k]["t"]):
+            best[k] = u
+    return [best[k] for k in sorted(best)]
+
+
 def prices(state, repo):
     """platform -> usd per accelerator, the way scripts/bringup_gate.py prices() reads it."""
     out = {}
@@ -158,7 +189,7 @@ def main():
     written = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     old = json.loads((state / "VERDICT.json").read_text()) if (state / "VERDICT.json").exists() else {}
     out = {"verdict": verdict, "bar": BAR, "sizes": sizes, "usd_per_chip": usd, "tt_rejected_measure_rounds": rejected,
-           "tt_void_runs": void, "tt_control_charge": charge,
+           "tt_void_runs": void, "tt_control_charge": charge, "user_sizes": user_sizes(a.runs, charge),
            "work": WORK, "main_ref": REF,
            "formula": "(predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_dgx)",
            "protocol": "state/kestrel/PROTOCOL.md", "written": written}
@@ -177,6 +208,8 @@ def main():
            "main_sha": {p: {s: t["sha"] for s, t in c.items()} for p, c in per.items()},
            "b200_reference": {s: c["b200"] for s, c in sizes.items()},
            "ratio": {s: {p: c.get(p, {}).get("ratio") for p in PLATFORM.values()} for s, c in sizes.items()},
+           "user_sizes_measured": {f"{u['host']}:{u['size']}": u["predictions_per_s"]
+                                   for u in out["user_sizes"]},
            "verdict": verdict, "updated": written}
     fair = fair_md(out)
     if a.dry:
@@ -267,6 +300,14 @@ def fair_md(v):
         if u:
             L.append(f"| {s} | b200 ungraded | {u['predictions_per_s']} ({u['batches']}{', short' if u['short'] else ''})"
                      f" | {u['arm']} | | | {u['session']} | | | | caps the claim until graded |")
+    if v.get("user_sizes"):
+        L += ["", "Sizes users submit (ungated; no B200 line at these sizes, so no ratio):", "",
+              "| size | input | predictions/s (n) | s per prediction per chip | control | AICLK MHz | foreign cores | "
+              "host | board | sha |", "|---|---|---|---|---|---|---|---|---|---|"]
+        L += [f"| {u['size']} | {u['input']} | {u['predictions_per_s']} ({u['rounds']}) | "
+              f"{u['s_per_prediction_per_chip']} | {u['control_factor'] or 'none'} | "
+              f"{'/'.join(str(x) for x in u['aiclk_mhz'])} | {u['foreign_cores_median']} | {u['host']} | "
+              f"{u['board_type'] or ''} | {(u['sha'] or '')[:9]} |" for u in v["user_sizes"]]
     L += ["", f"TT measure rounds rejected: {v['tt_rejected_measure_rounds'] or 'none'}."]
     L += [f"* `{Path(raw).parent.name}/{Path(raw).name}`: {why}" for raw, why in sorted(v.get("tt_void_runs", {}).items())]
     return "\n".join(L) + "\n"
