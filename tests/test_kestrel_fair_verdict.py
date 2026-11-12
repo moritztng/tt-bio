@@ -86,7 +86,7 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     ev = [json.loads(x) for x in (st / "evidence/tt-galaxy_bh.jsonl").read_text().splitlines()]
     assert len(ev) == 15 and all(e["kind"] == "warm" and e["chips"] == 1 and e["sha"] == sha for e in ev)
     row = json.loads((st / "rows/kestrel-fair-tt.json").read_text())
-    assert row["user_sizes_measured"] == {"box:384": 0.2}  # done needs the user sizes too
+    assert row["user_sizes_measured"] == {"box:384": pytest.approx(0.2 * f, abs=1e-5)}  # charged like a cell; done needs it
     assert row["verdict"] == "FAIL" and row["status"] == "done" and set(row["platforms"]) == {"galaxy_bh", "galaxy_wh"}
 
 
