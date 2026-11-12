@@ -84,3 +84,52 @@ def test_dit_ref_matches_engine_host_dit():
     rel = lambda fmt: float((dit_ref.dit(D, a.double(), s.double(), z, ex, rnd=lambda t: t.to(fmt).double())  # noqa: E731
                              - got).norm() / got.norm())
     assert rel(torch.float32) < 1e-5 and rel(torch.bfloat16) > 1e-3
+
+
+def _attention_case(n=600, seed=0):
+    """Tokens on a 100 A ball, values carrying absolute position (as the token DiT's do), local attention."""
+    torch = pytest.importorskip("torch")
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randn(n, 3, generator=g, dtype=torch.float64)
+    x = x / x.norm(dim=1, keepdim=True) * 100.0 * torch.rand(n, 1, generator=g, dtype=torch.float64) ** (1 / 3)
+    v = torch.cat([x @ torch.randn(3, 45, generator=g, dtype=torch.float64) / 30.0,
+                   torch.randn(n, 3, generator=g, dtype=torch.float64)], 1)
+    w = torch.softmax(-torch.cdist(x, x) / 8.0 + torch.randn(n, n, generator=g, dtype=torch.float64), -1)
+    return x.norm(dim=1), v, w
+
+
+def _centre_rim(rad, err):
+    return float(err[rad < 20].mean()), float(err[rad > 85].mean())
+
+
+def test_rounded_attention_weights_shift_tokens_by_radius_and_recentring_removes_it():
+    """The device's rounded attention weights move every token by (its rounding) x (absolute position); adding
+    (1 - sum_j w~_ij) v_i (AttentionPairBias.enable_recentre) leaves only sum_j dw_ij (v_j - v_i), flat in radius.
+    The same split dit_emul.py measures on the captured 7zj4 DiT inputs."""
+    torch = pytest.importorskip("torch")
+    rad, v, w = _attention_case()
+    exact = w @ v
+    wr = w.to(torch.bfloat16).double()
+    plain = ((wr @ v) - exact).norm(dim=1)
+    rec = ((wr @ v) + (1.0 - wr.sum(-1, keepdim=True)) * v - exact).norm(dim=1)
+    c, r = _centre_rim(rad, plain)
+    assert r > 3 * c
+    c2, r2 = _centre_rim(rad, rec)
+    assert r2 < 1.5 * c2 and r2 < r / 4
+
+
+def test_recentre_pad_lane_recipe_equals_the_formula():
+    """`_recentre`'s device recipe on head-layout lanes: V's first pad lane is 1 (qkv bias), so the attention output's
+    pad lane is sum_j w_ij; (1 - o) @ E with E[d, :d] = 1 broadcasts its complement over the head lanes."""
+    torch = pytest.importorskip("torch")
+    rad, v, w = _attention_case(n=200)
+    d, P = v.shape[1], 64
+    vp = torch.zeros(v.shape[0], P, dtype=torch.float64)
+    vp[:, :d], vp[:, d] = v, 1.0
+    wr = w.to(torch.bfloat16).double()
+    o = wr @ vp
+    e = torch.zeros(P, P, dtype=torch.float64)
+    e[d, :d] = 1.0
+    got = o + ((1.0 - o) @ e) * vp
+    want = wr @ v + (1.0 - wr.sum(-1, keepdim=True)) * v
+    assert torch.allclose(got[:, :d], want, rtol=0, atol=1e-12)
