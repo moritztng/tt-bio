@@ -7,11 +7,20 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 _spec = importlib.util.spec_from_file_location(
     "quant_model", Path(__file__).resolve().parents[1] / "perf/kestrel/diffprec/quant_model.py")
 qm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(qm)
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(
+        name, Path(__file__).resolve().parents[1] / f"perf/kestrel/diffprec/{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _bonds(n=40000, length=1.5, radius=120.0, seed=0):
@@ -44,3 +53,33 @@ def test_fp32_is_exact_against_float64():
     a, b = _bonds()
     r, e = qm.bond_error(a, b, 24, np.zeros(3))
     assert max(qm.binned_rms(r, e).values()) < 1e-5
+
+
+def test_step_probe_f64_dit_matches_engine_host_dit():
+    """step_probe._dit_f64 is the engine host DiT (_token_dit + _dit_pair_biases) in float64, on random weights."""
+    import os, sys, types, torch
+    os.environ.setdefault("PROBE_OUT", "/nonexistent")
+    pytest.importorskip("ttnn")  # tt_bio.protenix imports it; no device is opened
+    import tt_bio.protenix as P
+    keep = P.DiffusionModule.denoise, P.DiffusionModule.denoise_traced
+    sp = _load("step_probe")                       # patches the class on import; undo it for the rest of the session
+    P.DiffusionModule.denoise, P.DiffusionModule.denoise_traced = keep
+    torch.manual_seed(0)
+    nb, hd, nh, NT, ca, cs, cz = 2, 8, 4, 10, 32, 24, 16
+    w = {}
+    def add(k, *shape): w["diffusion_transformer." + k] = torch.randn(*shape) * 0.3
+    for b in range(nb):
+        A = f"blocks.{b}.attention_pair_bias."; C = f"blocks.{b}.conditioned_transition_block."
+        for pre in (A + "layernorm_a.", C + "adaln."):
+            add(pre + "layernorm_s.weight", cs); add(pre + "linear_s.weight", ca, cs); add(pre + "linear_s.bias", ca); add(pre + "linear_nobias_s.weight", ca, cs)
+        add(A + "layernorm_z.weight", cz); add(A + "linear_nobias_z.weight", nh, cz)
+        add(A + "attention.linear_q.weight", ca, ca); add(A + "attention.linear_q.bias", ca)
+        for n in "kvgo": add(A + f"attention.linear_{n}.weight", ca, ca)
+        add(A + "linear_a_last.weight", ca, cs); add(A + "linear_a_last.bias", ca)
+        add(C + "linear_nobias_a1.weight", 2 * ca, ca); add(C + "linear_nobias_a2.weight", 2 * ca, ca); add(C + "linear_nobias_b.weight", ca, 2 * ca)
+        add(C + "linear_s.weight", ca, cs); add(C + "linear_s.bias", ca)
+    D = types.SimpleNamespace(_w=w, DIT_BLOCKS=nb, DIT_HEAD_DIM=hd, DIT_N_HEADS=nh)
+    a, s, z, ex = torch.randn(NT, ca), torch.randn(NT, cs), torch.randn(NT, NT, cz), torch.randn(NT, NT)
+    ref = P.DiffusionModule._token_dit(D, a, s, P.DiffusionModule._dit_pair_biases(D, z, ex), NT)
+    got = sp._dit_f64(D, a.double(), s.double(), z, ex)
+    assert float((got - ref.double()).abs().max()) < 1e-4 * float(ref.abs().max())
