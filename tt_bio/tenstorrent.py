@@ -10429,6 +10429,69 @@ def walk_device_weights(obj, prefix: str = "", _seen=None, _depth: int = 0):
             yield from walk_device_weights(value, path + ".", _seen, _depth + 1)
 
 
+# A stage's weights leave the chip while another stage runs once the pair is this large a share of DRAM:
+# 1/12, a 1 GiB pair on a 12 GiB Wormhole chip (c_z 512 at 1024 tokens). The trunk's triangle attention
+# holds the pair plus a 2 GiB bias and a 1 GiB output at its peak, ~10 GiB used of 12 at 1024 on WH, and the
+# fp32 diffusion and confidence weights resident beside it were what pushed its single pass and the 3 GiB
+# trimul T1 into row blocks (state/kestrel/GAP-WH.md, 1024). Below the share nothing moves: the round trip
+# is a fixed cost and a small fold has the room.
+STAGE_PARK_PAIR_SHARE = 12
+
+
+def stage_park_wanted(n_tokens: int, c_z: int) -> bool:
+    """Whether a stage at `n_tokens` x `c_z` should run with the other stages' weights on the host."""
+    total = _dram_total_bytes()
+    return bool(total) and n_tokens * n_tokens * c_z * 2 * STAGE_PARK_PAIR_SHARE >= total
+
+
+@contextlib.contextmanager
+def weights_parked(modules, keep=(), tag="stage"):
+    """Every device tensor reachable from `modules` on the host inside the block, back after.
+
+    `from_device` keeps the device layout, so the host copy is the same tile bytes and the return is one
+    DMA per tensor, no tilize: bit-exact by construction. A tensor also reachable from `keep` (shared with
+    the stage that runs, by object or by buffer) stays, and so does one held in a tuple, which cannot be
+    written back. A tensor reached by several paths is copied once and every path gets the one copy back."""
+    def addr(t):
+        try:
+            return t.buffer_address()
+        except Exception:
+            return None
+
+    def put(owner, key, v):
+        if isinstance(owner, (dict, list)):
+            owner[key] = v
+        else:
+            setattr(owner, key, v)
+
+    on_dev = ttnn.is_tensor_storage_on_device
+    kept = [t for k in keep for *_, t in walk_device_weights(k) if on_dev(t)]
+    keep_ids, keep_addr = {id(t) for t in kept}, {addr(t) for t in kept} - {None}
+    moved, sites, nbytes = {}, [], 0
+    for m in modules:
+        for _, owner, key, t in list(walk_device_weights(m)):
+            if (isinstance(owner, tuple) or id(t) in keep_ids or not on_dev(t)
+                    or addr(t) in keep_addr):
+                continue
+            if id(t) not in moved:
+                moved[id(t)] = (t, ttnn.from_device(t))
+                nbytes += _padded_bytes(tuple(t.shape), 4 if t.dtype == ttnn.float32 else 2)
+            sites.append((owner, key, id(t)))
+    for t, _ in moved.values():
+        ttnn.deallocate(t)
+    for owner, key, i in sites:
+        put(owner, key, moved[i][1])
+    dram_peak(f"{tag}: {len(moved)} weight tensor(s) parked on the host [{nbytes} B]")
+    try:
+        yield nbytes
+    finally:
+        dev = get_device()
+        back = {i: ttnn.to_device(h, dev) for i, (_, h) in moved.items()}
+        for owner, key, i in sites:
+            put(owner, key, back[i])
+        dram_peak(f"{tag}: weights back on the chip")
+
+
 def device_weights(model) -> dict:
     """`{path: tensor}` for every device tensor reachable from `model`. The DENOMINATOR.
 
