@@ -118,8 +118,8 @@ def main():
     void = control_voids(a.runs)
     tt, rejected = M.tt_side(a.runs, a.repo, MODEL, REF,
                              lambda r, arch: void.get(r.get("raw")) or check(r, arch), BH_BOARDS)
-    gpu = M.gpu_side(state / "evidence" / "gpu-b200.jsonl")
-    ungraded = ungraded_gpu(a.gpu_ungraded)
+    gpu, ungraded = gpu_reference(state / "evidence" / "gpu-b200.jsonl", state / "gpu" / "arm_grade-b200.json",
+                                  a.gpu_ungraded)
 
     sizes = {}
     for s in SIZES:
@@ -185,16 +185,46 @@ def main():
     print(fair)
 
 
+def grade_of(grade, r):
+    """True/False when fair-gpu graded this arm at this size and batch (gpu/arm_grade-b200.json), None when not."""
+    arms, b = grade.get("arms", {}), r.get("batch") or 1
+    g = arms.get(r.get("arm")) if b == 1 else arms.get(f"{r.get('arm')}-k{b}")
+    return (g or {}).get("sizes", {}).get(str(r.get("size")), {}).get("pass")
+
+
+def gpu_reference(evidence, grade_path, raw_ungraded=()):
+    """size -> B200 reference, size -> fastest arm nobody graded yet (D-ko-74).
+
+    The reference is the fastest arm fair-gpu graded PASS at that size: the GPU at its best among the arms that keep
+    its accuracy. An ungraded arm (raw run or evidence line) caps the claim when it is faster; a graded FAIL is
+    neither. Without a grade file every evidence line is the reference, as before grading existed.
+    """
+    if not Path(grade_path).exists():
+        return M.gpu_side(evidence), ungraded_gpu(raw_ungraded)
+    grade = json.loads(Path(grade_path).read_text())
+    lines, raw = M.jsonl(evidence), [r for path in raw_ungraded for r in protocol_lines(path)]
+    with tempfile.TemporaryDirectory() as d:
+        ok, open_ = Path(d, "pass.jsonl"), Path(d, "open.jsonl")
+        ok.write_text("".join(json.dumps(r) + "\n" for r in lines if grade_of(grade, r) is True))  # evidence only
+        open_.write_text("".join(json.dumps(r) + "\n" for r in lines + raw if grade_of(grade, r) is None))
+        return M.gpu_side(ok), M.gpu_side(open_)
+
+
+def protocol_lines(path):
+    """Raw B200 lines carry the input name, not the size; only the protocol inputs k<size>_<pdb> count (show_* demo
+    inputs share a token count, not the work)."""
+    for line in Path(path).read_text().splitlines():
+        r = json.loads(line) if line.strip() else {}
+        m = re.fullmatch(r"k(\d+)_\w+", str(r.get("input", "")))
+        if r.get("kind") == "warm" and m:
+            yield r | {"size": int(m.group(1))}
+
+
 def ungraded_gpu(paths):
     """Fastest warm rate per protocol size over raw B200 runs.jsonl files. Raw lines name the input, not the size;
     only the protocol inputs k<size>_<pdb> count (show_* demo inputs share a token count, not the work)."""
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as f:
-        for path in paths:
-            for line in Path(path).read_text().splitlines():
-                r = json.loads(line) if line.strip() else {}
-                m = re.fullmatch(r"k(\d+)_\w+", str(r.get("input", "")))
-                if r.get("kind") == "warm" and m:
-                    f.write(json.dumps(r | {"size": int(m.group(1))}) + "\n")
+        f.write("".join(json.dumps(r) + "\n" for path in paths for r in protocol_lines(path)))
         f.flush()
         return M.gpu_side(f.name)
 

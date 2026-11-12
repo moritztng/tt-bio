@@ -121,3 +121,23 @@ def test_gpu_clock_reads_sampled_sm_clock(tmp_path):
                                          "predictions": 1, "wall_s": 10.0, "sm_mhz_busy_median": m})
                              for m in (1965.0, 1950.0, 1965.0)) + "\n")
     assert V.M.gpu_side(p)[256]["clock_mhz"] == 1965.0
+
+
+def test_b200_reference_is_fastest_graded_pass(tmp_path):
+    """D-ko-74: the reference is the fastest arm fair-gpu graded PASS at that size; a graded FAIL never counts, a
+    faster ungraded arm (evidence line or raw run) only caps the claim."""
+    V = load()
+    w = {"kind": "warm", "batch": 1, "session": "s", "predictions": 1}
+    ev = [w | {"arm": a, "size": 256, "wall_s": s} for a, s in (("ref", 20.0), ("fast", 10.0), ("bad", 5.0),
+                                                                 ("new", 8.0)) for _ in range(5)]
+    ev += [w | {"arm": "fast", "size": 256, "batch": 4, "predictions": 4, "wall_s": 16.0}] * 5  # K=4 not graded
+    (tmp_path / "ev.jsonl").write_text("".join(json.dumps(r) + "\n" for r in ev))
+    (tmp_path / "raw.jsonl").write_text("".join(json.dumps(w | {"arm": "fast", "input": "k256_x", "wall_s": 1.0})
+                                                 + "\n" for _ in range(5)))  # graded arm: its raw run is not a cap
+    grade = {"arms": {a: {"sizes": {"256": {"pass": p}}} for a, p in (("ref", True), ("fast", True), ("bad", False))}}
+    (tmp_path / "g.json").write_text(json.dumps(grade))
+    ref, cap = V.gpu_reference(tmp_path / "ev.jsonl", tmp_path / "g.json", [tmp_path / "raw.jsonl"])
+    assert ref[256]["arm"] == "fast" and ref[256]["batch"] == 1 and ref[256]["predictions_per_s"] == 0.1
+    assert cap[256]["arm"] == "fast" and cap[256]["batch"] == 4 and cap[256]["predictions_per_s"] == 0.25
+    ref, cap = V.gpu_reference(tmp_path / "ev.jsonl", tmp_path / "none.json")
+    assert ref[256]["arm"] == "fast" and ref[256]["batch"] == 4 and cap == {}  # no grade: fastest line
