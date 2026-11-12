@@ -1,6 +1,6 @@
 """One-step bisection of the radial bond error: the device token DiT against the same DiT in host float64.
 
-Imported before the tt-bio CLI (see step_probe.sh). At the sampling steps PROBE_STEPS names, sample 0's denoise runs
+Loaded into every interpreter by probe_site/sitecustomize.py (see step_probe.sh), the spawned fold worker included. At the sampling steps PROBE_STEPS names, sample 0's denoise runs
 twice from the same x_noisy, t_hat and conditioning: once as shipped (device DiT) and once with the 24-block DiT on
 the host in float64, everything else unchanged. Both denoised coordinate sets go to PROBE_OUT/step<k>.npz with the
 atom->token map; step_grade.py splits their difference into a rigid per-token part and an intra-token rest by radius.
