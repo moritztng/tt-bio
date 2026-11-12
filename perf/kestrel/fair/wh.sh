@@ -4,10 +4,13 @@
 # without out/DONE-<s> for KR rounds into kestrel-<s>-pool, one control round again (PROTOCOL s10). A lent gang lasts
 # ~26 min between recalls, shorter than 5 rounds at 1024, so verdict.py pools the sessions, each charged the drift of
 # its own two controls (D-ko-100). DONE-<s> once the sessions on this tree with both controls hold NEED clean rounds.
-# A JapanFold recall ends the round (users first); the leader then requeues, at most MAXG gangs.
+# A JapanFold recall ends the round (users first); the leader then requeues up to gang MAXG (env, default 60; a second
+# Galaxy numbers its gangs from 101 so the collected session paths stay distinct).
+# `wh.sh <G> solo` is for a chip set JapanFold will not recall (a reserve, or chips flocked by hand): each session runs
+# all NEED rounds between its two controls and the leader runs the next size itself instead of queueing a gang.
 # Measured tree = gate/tree, a shallow git clone of conf/kestrel (its sha goes on every line). Files 700 (embargo).
 set -u
-K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 MAXG=60
+K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 SOLO=${2:-} MAXG=${MAXG:-60}
 mkdir -p $O
 # A staged tree-new (a depth-1 clone of a newer conf/kestrel) replaces the tree between gangs, never under a run;
 # the sizes measured on the old tree are re-run on the new one (verdict.py keeps the newest sha per size).
@@ -33,6 +36,7 @@ run() {  # model input size timeout out [extra...]
 f=$(ls k${s}_*.json); c=$(ls k512_*.json) sha=$(git -C $T rev-parse HEAD) NEED=6
 case $s in 256) KR=5 ;; 512) KR=2 ;; *) KR=1 ;; esac
 [ $s = 1024 ] && TMO=4000 || TMO=2400
+[ -n "$SOLO" ] && { KR=$NEED; [ $s = 1024 ] && TMO=8400 || TMO=4200; }
 # clean pooled rounds of size $1 on this tree in sessions whose two controls both measured
 pooled() { python3 - "$O" "$1" "$sha" <<'PY'
 import json, sys
@@ -61,7 +65,9 @@ else
   [ $ra = 130 ] || [ $ra = 143 ] || { say "stopping: control cannot run"; touch $O/END; exit 5; }
 fi
 left=; for x in 256 512 1024; do [ -f $O/DONE-$x ] || left="$left $x"; done
-if [ -n "$left" ] && [ $G -lt $MAXG ]; then
+if [ -n "$left" ] && [ $G -lt $MAXG ] && [ -n "$SOLO" ]; then
+  say "solo: next size$left"; exec bash "$0" $((G+1)) solo
+elif [ -n "$left" ] && [ $G -lt $MAXG ]; then
   n=$((G+1)); case "${left# }" in 1024) mem=48 cap=18000 ;; *) mem=32 cap=10800 ;; esac
   # A 1024 session (~38 min) outlasts a JST-daytime lend (recalls at 19-29 min, 11-12), so a 1024 gang queued
   # between 23:00Z and 09:00Z (JST 08-18) is held in $K/held and moved into the pool queue at 09:00Z.
