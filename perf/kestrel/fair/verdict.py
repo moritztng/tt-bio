@@ -42,6 +42,11 @@ PLATFORM = {"bh": "galaxy_bh", "wh": "galaxy_wh"}
 BH_BOARDS = ("p150a", "p300c")  # D-ko-19: a qb2 p300c chip stands in while qb1's p150a is out
 CLOCK = {"bh": (1200, None), "wh": (950, 1050)}  # admitted AICLK MHz per round, PROTOCOL section 5
 ENGINE_FLOOR = "767f2cd2d"  # diffprec: diffusion in fp32 like upstream, ~15 % slower than bf16 (D-ko-118)
+#: WH chips per run. PROTOCOL section 10 measures >= 8 chips of one Galaxy; when a size has no full 8-chip run, a
+#: 2-chip kestrel reserve stands in (chips.py RESERVE_MAX 2, D-ko-142). Fewer concurrent folds load the host less, so
+#: an 8-chip run, when there is one, always wins over a reserve run.
+WH_CHIPS, WH_RESERVE_CHIPS = M.MIN_WH_CHIPS, 2
+M.MIN_WH_CHIPS = WH_RESERVE_CHIPS
 
 
 def floor_check(repo, floor):
@@ -124,7 +129,8 @@ def pool_lines(paths, void, charge, out):
                 if raw in charge:
                     r["control_factor"] = charge[raw]["factor"]
                     if r.get("phase") == "measure" and raw.endswith(POOL) and raw not in void:
-                        r |= {"session_raw": raw, "raw": f"{Path(raw).parent.parent}/pool-{r['size']}"}
+                        r |= {"session_raw": raw,
+                              "raw": f"{r.get('host')}:{Path(raw).parent.parent}/pool-{r['size']}"}
                 f.write(json.dumps(r) + "\n")
     return out
 
@@ -208,9 +214,14 @@ def main():
     usd = prices(state, a.repo)
     void, charge = control_voids(a.runs)
     with tempfile.TemporaryDirectory() as d:
-        tt, rejected = M.tt_side([pool_lines(a.runs, void, charge, Path(d, "runs.jsonl"))], a.repo, MODEL, REF,
-                                 lambda r, arch: void.get(r.get("raw")) or check(r, arch) or floor(r), BH_BOARDS,
-                                 scale=lambda r: r.get("control_factor", 1.0))
+        pooled = pool_lines(a.runs, void, charge, Path(d, "runs.jsonl"))
+        side = lambda few: M.tt_side(  # noqa: E731
+            [pooled], a.repo, MODEL, REF, lambda r, arch: (void.get(r.get("raw")) or check(r, arch) or floor(r) or (
+                arch == "wh" and not few and r.get("chips", 0) < WH_CHIPS and f"{r.get('chips')} WH chips")),
+            BH_BOARDS, scale=lambda r: r.get("control_factor", 1.0))
+        tt, rejected = side(False)
+        for s, t in side(True)[0].get("wh", {}).items():  # a reserve run only where no 8-chip run is full
+            tt.setdefault("wh", {}).setdefault(s, t)
     gpu, ungraded = gpu_reference(state / "evidence" / "gpu-b200.jsonl", state / "gpu" / "arm_grade-b200.json",
                                   a.gpu_ungraded)
 
