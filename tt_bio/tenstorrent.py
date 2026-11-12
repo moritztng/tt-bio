@@ -13921,6 +13921,7 @@ class AttentionPairBias(Module):
         ttnn.deallocate(o)
         return out
 
+    def enable_lowp(self, lp: DitLowp):
         """`dit_mm16` / `dit_b8` on this token-level instance: its three linears read an `lp.act`
         input and `lp.w` weights (`DitLowp.linear`). The output projection is written `lp.out` (the
         residual takes it) and q/k/v `lp.qkv` under `_sdpa32`, `lp.out` otherwise; the gate at the
