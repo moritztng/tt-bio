@@ -33,7 +33,7 @@ from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, ControllerClie
                                     run_config_hash)
 from tt_bio.envflags import env_flag
 from tt_bio import ranking as rank
-from tt_bio.cache import EMPTY_MSA, cached, msa_pinned, seq_hash, staged
+from tt_bio.cache import EMPTY_MSA, cached, msa_cache_dir, msa_pinned, seq_hash, staged
 from tt_bio.capabilities import check_capabilities
 
 
@@ -170,7 +170,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # missing or corrupt, so a truncated file from a killed download can never be
     # loaded as if it were complete.
     if cfg.get("model") in _protenix_family():
-        cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+        cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         cfg["protenix_ckpt"] = cfg.get("checkpoint") or str(weights.fetch(cfg["model"]))
         cfg["mol_dir"] = str(weights.fetch("mols"))    # CCD templates for nucleic acids / ligands
         # A checkpoint that ships its own reference conformers (Mol-1) reads them instead of the
@@ -183,7 +183,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # local cache, else upstream's bucket. The artifact key is the model id, so the
     # right checkpoint follows from --model with no second mapping to keep in sync.
     if cfg.get("model") in _of3_family():
-        cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+        cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         cfg["of3_ckpt"] = str(weights.fetch(cfg["model"]))
         cfg["of3_max_msa_seqs"] = os.environ.get("OF3_MAX_MSA_SEQS")
         return
@@ -191,7 +191,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # main.py pre-fetches in the parent before fanning out, so this is normally a
     # cache hit; a worker serving a persistent controller fetches for itself.
     if cfg.get("model") == "rf3":
-        cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+        cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         cfg["rf3_ckpt"] = str(weights.fetch("rf3"))
         return
     # OpenDDE loads its weights from HF on the first fold; None means "the registry
@@ -229,7 +229,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # ESMFold2 loads its weights from HF on the first fold and needs no Boltz-2
     # checkpoints / molecule library — only a writable MSA dir.
     if cfg.get("model", "boltz2") in ("esmfold2", "esmfold2-fast"):
-        cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+        cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         return
     # Embedding models (ESMC, SaProt): weights come straight from the HF cache,
     # no Boltz-2 checkpoints/molecule library/MSA dir needed.
@@ -238,7 +238,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     cfg["conf_ckpt"] = str(weights.fetch("boltz2-conf"))
     cfg["aff_ckpt"] = str(weights.fetch("boltz2-aff"))
     cfg["mol_dir"] = str(weights.fetch("mols"))
-    cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+    cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
 
 
 def _template_structure_dir(cache: Path) -> str:
@@ -254,14 +254,16 @@ def _template_structure_dir(cache: Path) -> str:
     return str(d)
 
 
-def _resolve_msa_dir(requested: str | None, cache: Path) -> str:
+def _resolve_msa_dir(cfg: dict, cache: Path) -> str:
     """Honor controller's msa_dir if it already exists and is writable by this
-    worker; otherwise fall back to ~/.boltz/msa/ on the worker."""
+    worker; otherwise fall back to ~/.boltz/msa/ on the worker (its ``env/`` for an
+    environmental-DB search, :func:`tt_bio.cache.msa_cache_dir`)."""
+    requested = cfg.get("msa_dir")
     if requested:
         path = Path(requested)
         if path.is_dir() and os.access(path, os.W_OK):
             return str(path)
-    fallback = cache / "msa"
+    fallback = msa_cache_dir(cache / "msa", cfg.get("use_envdb", False))
     fallback.mkdir(parents=True, exist_ok=True)
     return str(fallback)
 
