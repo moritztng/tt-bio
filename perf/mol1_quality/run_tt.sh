@@ -42,24 +42,25 @@ PY
 gate_waiting() {  # chip: a release leg queued on its flock (flock_first.sh may carry --book OWNER SECONDS first)
   pgrep -f "flock_first[.]sh (--book [^ ]+ [0-9]+ )?$HOME/spd_${LOCK_HOST}_${LOCK_UNIT}$1[.]lock( |\$)" > /dev/null
 }
+in_window() { python3 ~/spd/feed/book.py active "$1" 2>/dev/null | tr " " "\n" | grep -qx "$OWNER"; }  # chip
+await_window() {  # chip: a runner launched ahead of its booking waits for it WITHOUT the card flock, so the card stays
+  # free for everyone until then (11-12: a runner sleeping inside the flock idled qb2 card 0 for 30 min ahead of a
+  # booked verification). active may name several owners. A booking that is gone stops the runner.
+  [ -n "$OWNER" ] || return 0
+  until in_window "$1"; do
+    python3 ~/spd/feed/book.py list 2>/dev/null | grep -q "$OWNER .*cards [0-9,]*\b$1\b" \
+      || { echo "$(date -u +%FT%TZ) TT-STOP chip=$1 no booking"; return 1; }
+    sleep 60
+  done
+}
 worker() {  # chip
-  local chip=$1 me=$BASHPID in_window=
+  local chip=$1 me=$BASHPID
   for job in "${JOBS[@]}"; do
     read -r f flags <<< "$job"; name=${f%.json}
     for s in $SEEDS; do
       d=$OUT/.runs/$name/seed_$s; [ -f "$d/rc" ] && grep -q "rc=0" "$d/rc" && continue
-      # active may name several owners. A runner launched ahead of its window waits for it; one whose window has run
-      # out stops (on 11-11 a chain reached the card 2 min before its booking opened and quit with 840 folds owed).
-      # A runner waiting for its window holds the card flock, so a queued release leg stops it here too (11-12: a
-      # waiting runner held qb1 card 2 for 6.7 h ahead of a gate leg).
-      while [ -n "$OWNER" ] && ! python3 ~/spd/feed/book.py active "$chip" 2>/dev/null | tr " " "\n" | grep -qx "$OWNER"; do
-        [ -n "$in_window" ] && { echo "$(date -u +%FT%TZ) TT-STOP chip=$chip window over"; return 0; }
-        gate_waiting "$chip" && { echo "$(date -u +%FT%TZ) TT-STOP chip=$chip gate waiting"; return 0; }
-        python3 ~/spd/feed/book.py list 2>/dev/null | grep -q "$OWNER .*cards [0-9,]*\b$chip\b" \
-          || { echo "$(date -u +%FT%TZ) TT-STOP chip=$chip no booking"; return 0; }
-        sleep 60
-      done
-      in_window=1
+      # the window opened before the flock was taken (await_window); once it closes this runner stops
+      [ -z "$OWNER" ] || in_window "$chip" || { echo "$(date -u +%FT%TZ) TT-STOP chip=$chip window over"; return 0; }
       # release legs keep absolute priority (book.py): a gate queued on this card's flock gets it at the fold boundary
       gate_waiting "$chip" && { echo "$(date -u +%FT%TZ) TT-STOP chip=$chip gate waiting"; return 0; }
       mkdir -p "$d"
@@ -82,7 +83,8 @@ worker() {  # chip
 [ "$LOCK_HOST" = qb2 ] && LOCK_UNIT=chip || LOCK_UNIT=card
 W=()
 for i in "${!CHIPS[@]}"; do
-  ( exec 9> "$HOME/spd_${LOCK_HOST}_${LOCK_UNIT}${CHIPS[$i]}.lock"
+  ( await_window "${CHIPS[$i]}" || exit 0
+    exec 9> "$HOME/spd_${LOCK_HOST}_${LOCK_UNIT}${CHIPS[$i]}.lock"
     flock -w "${LOCK_WAIT:-0}" 9 || { echo "chip ${CHIPS[$i]}: card lock held"; exit 3; }
     worker "${CHIPS[$i]}" ) & W+=($!)
 done
