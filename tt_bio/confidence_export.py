@@ -41,7 +41,9 @@ DISTOGRAM_GRID = {
     "esmfold2": (2.3125, 21.6875, 64),
     "rf3": (2.0, 22.0, 65),             # foundry rf3 af3_losses.py linspace(2, 22, 64) breaks
 }
-DISTOGRAM_GRID.update(openbind=DISTOGRAM_GRID["openfold3"], **{"opendde-abag": DISTOGRAM_GRID["opendde"]},
+# opendde-v2 keeps OpenDDE's grid: its model_base.py confidence.distogram is the same 2.25/25.75/96.
+DISTOGRAM_GRID.update(openbind=DISTOGRAM_GRID["openfold3"],
+                      **{m: DISTOGRAM_GRID["opendde"] for m in ("opendde-abag", "opendde-v2")},
                       **{"esmfold2-fast": DISTOGRAM_GRID["esmfold2"]})
 
 UNITS = {"pae": "angstrom", "pde": "angstrom", "contact_probs": "probability",

@@ -67,3 +67,8 @@ def test_write_crops_names_and_keeps_the_pae_key(tmp_path):
 def test_write_refuses_matrices_on_different_axes(tmp_path):
     with pytest.raises(ValueError, match="token axis"):
         ce.write(tmp_path, "t", "boltz2", pae=np.zeros((4, 4)), pde=np.zeros((5, 5)))
+
+
+def test_every_model_with_a_distogram_head_has_its_grid():
+    from tt_bio.capabilities import FLAG_READERS
+    assert set(FLAG_READERS["--contact_cutoff"]) <= set(ce.DISTOGRAM_GRID)
