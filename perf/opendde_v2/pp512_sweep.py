@@ -43,6 +43,8 @@ def main():
     ap.add_argument("--n", type=int, default=1024)
     ap.add_argument("--c", type=int, default=512)
     ap.add_argument("--reps", type=int, default=10)
+    ap.add_argument("--blocks", default="", help="';'-separated M,K,N,sh,sw blocks to time instead of the family")
+    ap.add_argument("--fids", default="HiFi4,HiFi2")
     a = ap.parse_args()
 
     import ttnn
@@ -84,7 +86,7 @@ def main():
 
     res = []
     with clocksample.during() as clk:
-        for fid in ("HiFi4", "HiFi2"):
+        for fid in a.fids.split(","):
             ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=getattr(ttnn.MathFidelity, fid),
                                                    math_approx_mode=False, fp32_dest_acc_en=True,
                                                    packer_l1_acc=True)
@@ -93,7 +95,20 @@ def main():
             base = rows_of(ship())
             row["shipped_err"] = err(base)
             row["configs"] = []
-            for blk in blocks(c // 32, c // 32, n * n // 32):
+            # The shipping route: `_pair_proj_linear` with this K width admitted to the minimal_matmul gate.
+            kt0 = T._PAIR_PROJ_MM_KT
+            T._PAIR_PROJ_MM_KT = kt0 | {c // 32}
+            try:
+                gate = lambda: T._pair_proj_linear(xt, wt, ckc, ttnn.bfloat16)  # noqa: E731
+                row["gated_ms"] = timed(gate, a.reps)
+                got = rows_of(gate())
+                row["gated_err"], row["gated_equal"] = err(got), bool(torch.equal(got, base))
+                print(fid, "gated", round(row["gated_ms"], 2), flush=True)
+            finally:
+                T._PAIR_PROJ_MM_KT = kt0
+            fam = ([tuple(int(v) for v in b.split(",")) for b in a.blocks.split(";")] if a.blocks
+                   else blocks(c // 32, c // 32, n * n // 32))
+            for blk in fam:
                 cfg = ttnn.MinimalMatmulConfig(M_block_size=blk[0], K_block_size=blk[1], N_block_size=blk[2],
                                                subblock_h=blk[3], subblock_w=blk[4],
                                                compute_with_storage_grid_size=grid)
