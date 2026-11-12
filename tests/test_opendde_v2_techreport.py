@@ -99,6 +99,12 @@ def test_control_charge_is_rederived_and_named(tmp_path):
     assert "control charge 0.8" in (out / "EVIDENCE.md").read_text()
 
 
+def test_control_factor_from_rounded_seconds_is_accepted(tmp_path):
+    s, _ = state(tmp_path)
+    charge(s, 0.9671, before=62.66, after=60.59)  # 60.59/62.66 = 0.96696; the verdict's unrounded times gave 0.9671
+    build.build(s, tmp_path / "out")
+
+
 def test_refuses_a_control_factor_its_controls_do_not_give(tmp_path):
     s, _ = state(tmp_path)
     charge(s, 0.9)  # controls 100 s / 125 s give 0.8
