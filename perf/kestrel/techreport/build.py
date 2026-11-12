@@ -80,8 +80,10 @@ def control_factor(label, raw, c, charges):
         if raw in charges:
             raise SystemExit(f"{label}: VERDICT charges {raw} but the cell carries no control")
         return 1.0
-    factor = min(c["before_s"], c["after_s"]) / max(c["before_s"], c["after_s"])
-    if abs(factor - c["factor"]) > 1e-4 or charges.get(raw) != c:
+    lo, hi = sorted((c["before_s"], c["after_s"]))
+    factor = lo / hi
+    # The ledger stores seconds to 0.01 s and the factor (computed unrounded) to 1e-4: allow exactly that rounding.
+    if abs(factor - c["factor"]) > 0.005 * (1 / hi + lo / hi ** 2) + 5e-5 or charges.get(raw) != c:
         raise SystemExit(f"{label}: control factor {factor:.4f} for {raw} does not match VERDICT {c}; refusing to build")
     return c["factor"]
 
