@@ -7466,8 +7466,12 @@ def _l1_out_narrow(key) -> None:
 # the DRAM linear. Scoped to the single-block contractions where the identical accumulation order
 # was verified: kt == 8 above, and kt == 12 (OpenDDE's c_z=384 trimul output projections,
 # [1,736,736,384] x [384,384], `torch.equal` against the shipped call, perf/wh-opendde/oproj384.py).
+# kt == 16 is the c_z 512 trimul output projection, where the DRAM linear runs at a quarter of roof
+# at 1024 tokens. NOT bit-exact (K_block 8 folds the contraction in two), and no closer to or
+# further from float64: on a Wormhole chip at 1000 MHz, [1,1024,1024,512] x [512,512] HiFi4,
+# 36.49 -> 14.15 ms at rel RMS 0.00291 -> 0.00289 against float64 (perf/kestrel/pp512_sweep.py).
 PAIR_PROJ_MINIMAL_MATMUL = True
-_PAIR_PROJ_MM_KT = frozenset({8, 12})
+_PAIR_PROJ_MM_KT = frozenset({8, 12, 16})
 _PAIR_PROJ_MM = os.environ.get(
     "TT_BIO_PAIR_PROJ_MM", "1" if PAIR_PROJ_MINIMAL_MATMUL else "0") == "1"
 
