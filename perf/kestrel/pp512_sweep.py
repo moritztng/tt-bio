@@ -3,7 +3,8 @@ tt-bio's shipped `_pair_proj_linear` against `minimal_matmul` block configs, tim
 
     TT_VISIBLE_DEVICES=<chip> python perf/kestrel/pp512_sweep.py --out <json> [--n 1024] [--reps 10]
 
-`_pair_proj_minimal_matmul` serves K tiles 8 and 12 only, so at c_z 512 (16) the call keeps ttnn.linear.
+`shipped` is `_pair_proj_linear` with this width kept out of the minimal_matmul gate (K tiles 16 joined it in
+1d0ca68f1), `gated` the same call with it admitted.
 Fidelity arms HiFi4 and HiFi2, fp32 accumulate both. Error is rel RMS on a row sample against float64;
 `equal` says whether the config is torch.equal to the shipped call at the same fidelity.
 """
@@ -90,13 +91,18 @@ def main():
             ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=getattr(ttnn.MathFidelity, fid),
                                                    math_approx_mode=False, fp32_dest_acc_en=True,
                                                    packer_l1_acc=True)
-            ship = lambda: T._pair_proj_linear(xt, wt, ckc, ttnn.bfloat16)  # noqa: E731
-            row = dict(n=n, c=c, fid=fid, shipped_ms=timed(ship, a.reps))
-            base = rows_of(ship())
+            # "shipped" is the DRAM linear the width took before kt 16 joined the minimal_matmul gate.
+            kt0 = T._PAIR_PROJ_MM_KT
+            T._PAIR_PROJ_MM_KT = kt0 - {c // 32}
+            try:
+                ship = lambda: T._pair_proj_linear(xt, wt, ckc, ttnn.bfloat16)  # noqa: E731
+                row = dict(n=n, c=c, fid=fid, shipped_ms=timed(ship, a.reps))
+                base = rows_of(ship())
+            finally:
+                T._PAIR_PROJ_MM_KT = kt0
             row["shipped_err"] = err(base)
             row["configs"] = []
             # The shipping route: `_pair_proj_linear` with this K width admitted to the minimal_matmul gate.
-            kt0 = T._PAIR_PROJ_MM_KT
             T._PAIR_PROJ_MM_KT = kt0 | {c // 32}
             try:
                 gate = lambda: T._pair_proj_linear(xt, wt, ckc, ttnn.bfloat16)  # noqa: E731
