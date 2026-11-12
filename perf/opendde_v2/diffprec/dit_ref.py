@@ -7,14 +7,17 @@ import torch
 import torch.nn.functional as F
 
 
-def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False):
+def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False, res=None):
     """D carries DIT_BLOCKS, DIT_HEAD_DIM, DIT_N_HEADS and _w. rnd, if given, rounds every stored tensor (weights,
     linear outputs, layer norms, the residual stream) to a device format; accumulation stays float64. softmax, if
     given, replaces the attention's float64 softmax over the last axis (to model a device normalisation). recentre adds
-    (1 - P1) v_i to P V with P the probabilities as used: the error left is sum_j dp_ij (v_j - v_i)."""
+    (1 - P1) v_i to P V with P the probabilities as used: the error left is sum_j dp_ij (v_j - v_i). res, if given,
+    rounds the residual stream (a_h, ao: the gated adds and the layer norms' inputs) instead of rnd, which then covers
+    only the branch compute: res=fp32 with rnd=bf16 is the narrowed DiT, fp32 where absolute position lives."""
     nbk, hd, nh = D.DIT_BLOCKS, D.DIT_HEAD_DIM, D.DIT_N_HEADS
     NT = a_h.shape[0]
     r = rnd or (lambda t: t)
+    rr = res or r
     g = lambda k: r(D._w["diffusion_transformer." + k].double())  # noqa: E731
     lin = lambda x, w, b=None: r(F.linear(x, g(w), g(b) if b else None))  # noqa: E731
     ln = lambda x: r(F.layer_norm(x, (x.shape[-1],)))  # noqa: E731
@@ -43,10 +46,10 @@ def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False):
             o = o + (1.0 - P.sum(-1, keepdim=True)) * V
         o = r(o)
         o = r(o.permute(1, 0, 2).reshape(NT, nh * hd) * torch.sigmoid(lin(an, A + "attention.linear_g.weight")))
-        ao = r(torch.sigmoid(lin(s_h, A + "linear_a_last.weight", A + "linear_a_last.bias"))
+        ao = rr(torch.sigmoid(lin(s_h, A + "linear_a_last.weight", A + "linear_a_last.bias"))
               * lin(o, A + "attention.linear_o.weight") + a_h)
         an2 = adaln(ao, s_h, C + "adaln.")
         bb = r(F.silu(lin(an2, C + "linear_nobias_a1.weight")) * lin(an2, C + "linear_nobias_a2.weight"))
-        a_h = r(torch.sigmoid(lin(s_h, C + "linear_s.weight", C + "linear_s.bias"))
+        a_h = rr(torch.sigmoid(lin(s_h, C + "linear_s.weight", C + "linear_s.bias"))
                * lin(bb, C + "linear_nobias_b.weight") + ao)
     return a_h

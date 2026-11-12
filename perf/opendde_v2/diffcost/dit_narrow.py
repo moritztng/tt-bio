@@ -1,0 +1,53 @@
+"""Card-free check of the narrowed token DiT on the 7zj4 inputs diffprec's step_probe.py captured: float64 with the
+branch compute rounded to bf16 and the residual stream kept at fp32, against exact float64, by token radius.
+
+    python -I dit_narrow.py PROBE_OUT [STEP ...]        (reads dit_fixed.npz + step<k>.npz, as dit_emul.py)
+"""
+import os
+import sys
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "diffprec"))
+import dit_emul as E  # noqa: E402
+from dit_ref import dit  # noqa: E402
+
+bf = lambda t: t.to(torch.bfloat16).double()  # noqa: E731
+f32 = lambda t: t.to(torch.float32).double()  # noqa: E731
+ARMS = {
+    "fp32": dict(rnd=f32, recentre=True),                               # shipping: fp32 DiT, recentred
+    "bf16+recentre": dict(rnd=bf, recentre=True),                       # everything bf16
+    "branch_bf16+res32": dict(rnd=bf, res=f32),                         # narrowed, plain attention
+    "branch_bf16+res32+recentre": dict(rnd=bf, res=f32, recentre=True),  # narrowed, recentred
+}
+
+
+def main(d, steps):
+    import types
+    f = np.load(os.path.join(d, "dit_fixed.npz"))
+    w = {k: torch.from_numpy(f[k]) for k in f.files if k.startswith("diffusion_transformer.")}
+    nb = 1 + max(int(k.split(".")[2]) for k in w if ".blocks." in k)
+    nh = w["diffusion_transformer.blocks.0.attention_pair_bias.linear_nobias_z.weight"].shape[0]
+    D = types.SimpleNamespace(_w=w, DIT_BLOCKS=nb, DIT_N_HEADS=nh,
+                              DIT_HEAD_DIM=w["diffusion_transformer.blocks.0.attention_pair_bias.attention.linear_q.weight"].shape[0] // nh)
+    pz = torch.from_numpy(f["pair_z"]); ex = torch.from_numpy(f["extra"]) if f["extra"].size else None
+    only = [x for x in os.environ.get("EMUL_ARMS", "").split(",") if x]
+    for k in steps:
+        z = np.load(os.path.join(d, f"step{k}.npz"))
+        a, s = torch.from_numpy(z["a_in"]), torch.from_numpy(z["s_in"])
+        ref = dit(D, a, s, pz, ex)
+        rad = E.token_radius(z)[: ref.shape[0]]
+        print(f"step{k} t_hat {float(z['t_hat']):.4f}", flush=True)
+        for name, kw in ARMS.items():
+            if only and name not in only:
+                continue
+            e = ((dit(D, a, s, pz, ex, **kw) - ref).norm(dim=1) / ref.norm(dim=1)).numpy()
+            cells = [f"{lo}-{hi} {e[(rad >= lo) & (rad < hi)].mean():.2e}" if ((rad >= lo) & (rad < hi)).sum() >= 3
+                     else f"{lo}-{hi} -" for lo, hi in zip(E.EDGES, E.EDGES[1:])]
+            print(f"  {name} rel |da| by token radius: " + " | ".join(cells), flush=True)
+
+
+if __name__ == "__main__":
+    d = sys.argv[1]
+    main(d, [int(x) for x in sys.argv[2:]] or [150, 180])
