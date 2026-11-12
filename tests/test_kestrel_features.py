@@ -422,3 +422,18 @@ def test_template_and_rna_msa_search_match_upstream():
     d = (root / "tt" / "9fm7_named").resolve()
     want = hashlib.blake2b(f"{d}/a.a3m\0{d}/b.a3m".encode(), digest_size=8).hexdigest()
     assert tt["9fm7_named"] == f"9fm7_named/hmmsearch-{want}.a3m"
+
+
+_MD = os.environ.get("KESTREL_MD")
+
+
+@pytest.mark.skipif(not _MD, reason="set KESTREL_MD to perf/kestrel/features_multidev.sh output dirs (os.pathsep-separated)")
+def test_multi_device_fan_equals_solo():
+    """`--devices A,B` hands whole jobs to one worker per chip and changes no byte: every CIF and confidence JSON of
+    the fanned run equals the one-chip run at the same host threads per worker, for all four tier-A jobs."""
+    for run in map(Path, _MD.split(os.pathsep)):
+        files = sorted(p.relative_to(run / "fan") for p in (run / "fan").rglob("*")
+                       if p.suffix == ".cif" or (p.suffix == ".json" and "confidence" in p.name))
+        assert {f.name.split("__")[0] for f in files} >= {"kref_msa_free", "kref_dna", "kref_ion", "kref_ligand_ccd"}, run
+        for f in files:
+            assert (run / "fan" / f).read_bytes() == (run / "solo" / f).read_bytes(), (run, f)
