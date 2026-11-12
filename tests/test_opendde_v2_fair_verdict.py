@@ -170,3 +170,21 @@ def test_b200_reference_is_fastest_graded_pass(tmp_path):
     assert cap[256]["arm"] == "fast" and cap[256]["batch"] == 4 and cap[256]["predictions_per_s"] == 0.25
     ref, cap = V.gpu_reference(tmp_path / "ev.jsonl", tmp_path / "none.json")
     assert ref[256]["arm"] == "fast" and ref[256]["batch"] == 4 and cap == {}  # no grade: fastest line
+
+
+def test_user_sizes_prefer_bracketed_run(tmp_path):
+    """One row per host and size: a control-bracketed run is charged its drift and beats a newer unbracketed one;
+    a round under the BH clock floor is dropped."""
+    V = load()
+    run = lambda raw, t, wall, mhz=1350: tt_round("s", 320, wall, mhz, part="p300c", input="u320_x.json", raw=raw, t=t)
+    lines = controls("s") + [run("/r/u320", "2026-11-11T01:00:00Z", 30.0) for _ in range(5)]
+    lines += [run("/q/u320", "2026-11-11T05:00:00Z", 20.0) for _ in range(4)]
+    lines += [run("/q/u320", "2026-11-11T05:00:00Z", 10.0, mhz=900)]
+    p = tmp_path / "u.jsonl"
+    p.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    c = V.control_voids([str(p)])[1]
+    (u,) = V.user_sizes([str(p)], c)
+    assert u["raw"] == "/r/u320" and u["control_factor"] == c["/r/u320"]["factor"] < 1
+    assert u["predictions_per_s"] == round(c["/r/u320"]["factor"] / 30.0, 6)
+    alone = V.user_sizes([str(p)], {})
+    assert alone[0]["raw"] == "/q/u320" and alone[0]["rounds"] == 4  # newest wins without a control; 900 MHz dropped
