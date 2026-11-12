@@ -104,3 +104,32 @@ def test_refuses_a_control_factor_its_controls_do_not_give(tmp_path):
     charge(s, 0.9)  # controls 100 s / 125 s give 0.8
     with pytest.raises(SystemExit, match="control factor"):
         build.build(s, tmp_path / "out")
+
+
+def test_pooled_cell_charges_each_round_its_own_session(tmp_path):
+    """D-ko-100: a cell pooled from short sessions; each round is charged its session's control drift and the cell
+    rate is the median of the charged rounds."""
+    s, _ = state(tmp_path)
+    ctl = {"/o/g1/kestrel-256-pool": {"before_s": 100.0, "after_s": 125.0, "factor": 0.8},
+           "/o/g2/kestrel-256-pool": {"before_s": 100.0, "after_s": 100.0, "factor": 1.0}}
+    rounds = [("/o/g1/kestrel-256-pool", 0.10), ("/o/g1/kestrel-256-pool", 0.12), ("/o/g2/kestrel-256-pool", 0.11)]
+    (s / "evidence/tt-galaxy_wh.jsonl").write_text("".join(json.dumps(
+        {"kind": "warm", "size": 256, "predictions_per_s": p, "raw": r, "sha": "a" * 40, "part": "wh", "chips": 8})
+        + "\n" for r, p in rounds))
+    v = json.loads((s / "VERDICT.json").read_text())
+    c = v["sizes"]["256"]["galaxy_wh"]
+    rate = 0.096  # charged rounds 0.08, 0.096, 0.11
+    c |= {"raw": "/o/pool-256", "predictions_per_s": rate, "predictions_per_s_measured": 0.11,
+          "pool": [{"raw": r, "rounds": 1, "chip_ids": [0]} | x for r, x in ctl.items()],
+          "ratio": round((rate / 8 / 2187.5) / (0.1 / 70269.26125), 3)}
+    v["tt_control_charge"] = ctl
+    (s / "VERDICT.json").write_text(json.dumps(v))
+    out = tmp_path / "out"
+    r = build.build(s, out)
+    assert set(ctl) <= set(r["evidence_paths"])
+    assert "pools the rounds" in (out / "METHODS.md").read_text()
+    assert "session `/o/g1/kestrel-256-pool`" in (out / "EVIDENCE.md").read_text()
+    v["tt_control_charge"]["/o/g2/kestrel-256-pool"]["factor"] = 0.9  # ledger disagrees with the cell
+    (s / "VERDICT.json").write_text(json.dumps(v))
+    with pytest.raises(SystemExit, match="control factor"):
+        build.build(s, tmp_path / "out2")
