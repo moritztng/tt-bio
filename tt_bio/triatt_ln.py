@@ -11,7 +11,7 @@ against the resident [K, 4c + 32] weight, written straight to the head-major q, 
 
 Not bit-exact with the two calls it replaces: the statistics are ln_prologue's (two-pass, fp32
 CBs) and the normed tile is packed to bf16 before the matmul, as T1 does. Lever `triatt_ln`.
-Declines (None) on anything but bf16 TILE DRAM operands with 32-channel heads and K <= 8 tiles.
+Declines (None) on anything but bf16 TILE interleaved operands (DRAM, or L1 where the CBs still fit beside it) with 32-channel heads and K <= 8 tiles.
 `transposed=True` norms x^T for the ending variant without writing it: the reader gathers each row
 tile of x^T from the 32 x tiles that hold it and shuffles rows in L1 (reader.cpp TR), so the
 `_pair_transpose` before the norm, a full read and write of the pair, is gone. Same arithmetic on the
@@ -109,10 +109,6 @@ def _check(x, w, ln_w, ln_b, ckc):
             return "dtype"
         if t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
             return "memcfg"
-    if x.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
-        # The ending variant's transposed pair is L1-resident: its ~0.6 MB a core beside these CBs
-        # is unmeasured, so it keeps the two-call path until a device run says it fits.
-        return "memcfg"
     shp, pad = [int(d) for d in x.shape], [int(d) for d in x.padded_shape]
     K = shp[-1]
     if len(shp) != 3 or shp != pad or K % TILE or K > 16 * TILE:
@@ -347,7 +343,9 @@ def _hp(outs, H, MT):
 
 def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0):
     g, nw, tr = plan
-    key = (x.device().id(), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
+    # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
+    # block's transpose) must not reuse a DRAM pair's program.
+    key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
            tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, LN_SHARE, tuple(cols or ()),
            _hp(outs, H, MT), hm)
     entry = _CACHE.get(key)
@@ -358,7 +356,16 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
                                   ln_b.buffer_address()]
     writer.common_runtime_args = [o.buffer_address() for o in outs]
     pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
-    ttnn.generic_op([x, w, ln_w, ln_b] + outs, pd)
+    try:
+        ttnn.generic_op([x, w, ln_w, ln_b] + outs, pd)
+    except RuntimeError as exc:
+        # `_plan` priced the CBs against the largest free L1 block. Where that block is a hole above a live
+        # buffer (an L1 pair) rather than the bottom region the CBs take, the launch refuses: decline.
+        if "circular buffers" not in str(exc):
+            raise
+        for o in outs:
+            ttnn.deallocate(o)
+        return _reject("cb_clash", x)
     STATS[0] += 1
     if H:
         return tuple(outs[:3]), outs[3], outs[4]
