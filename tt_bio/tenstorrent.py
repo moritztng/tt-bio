@@ -738,6 +738,8 @@ _FAST_MODE = False
 #                   lower than the cap; a 12 GiB Wormhole part reads 1.12 GiB and keeps 2 GiB under trimul_t1_2g
 #   trimul_t1_3g    T1 may hold 3 GiB of outputs, the Wormhole form of trimul_t1_part: Mol-1's c_z 448 needs 2.63 GiB
 #                   at 1024 tokens and otherwise runs the chunk-32 channel loop at 3.6x the c_z 320 call's time
+#   trimul_t1_slice T1 as channel slices (`trimul_tail.fused_in_ln(wgo=None)`): a and b of one slice per launch and no
+#                   g_out, for a channel loop whose budget refuses whole T1 (c_z 512 at 1024 tokens on Wormhole: 3 GiB)
 #   trimul_t1_psig  T1's gate sigmoid runs on the packer thread's SFPU, overlapping the next [a|b] matmul block on the
 #                   FPU. Same instructions on the same values: bit-identical outputs. N 512 c_z 256 on a Galaxy chip at
 #                   1000 MHz (t1sig): 6.84 -> 6.41 ms/call bf16 weights, 6.27 -> 5.86 bfp8, equal to skipping the sigmoid
@@ -970,7 +972,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-           "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace")
+           "trimul_t1_3g", "trimul_t1split", "trimul_t1_slice", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1002,7 +1004,7 @@ UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_bf16", "atom_kvcat", "bres_ta_h
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1split"})
+                             "trimul_t1_3g", "trimul_t1split", "trimul_t1_slice"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -10971,6 +10973,41 @@ class TriangleMultiplication(Module):
             self._gp_gout_cache[key] = cached
         return cached
 
+    def _t1_why(self, x, mask, H, Hr):
+        """Why T1 (whole or as channel slices) cannot take this call's input side, or None: it asks for the route
+        the channel loop takes with the fused gate (DRAM path, matmul taking the inner swap, mask past the move,
+        no biases, no tape)."""
+        mask_ok = mask is None or (_TRIMUL_MASK_AFTER_MOVE and len(mask.shape) == 3)
+        return next((k for k, bad in (
+            ("tape", lambda: ops.taping()), ("fast_mode", lambda: _FAST_MODE),
+            ("raw_moves", lambda: _TRIMUL_RAW_CHANNEL_MOVES), ("rowblock", lambda: _TRIMUL_INPROJ_ROWBLOCK),
+            ("g_in", lambda: self.g_in_weight is not None or self._g_in_b is not None),
+            ("g_out_bias", lambda: self.g_out_bias is not None), ("mask", lambda: not mask_ok),
+            ("move", lambda: not (self.gated_move or _TRIMUL_MASK_AFTER_MOVE)),
+            ("chunking", lambda: H > SEQ_LEN_MORE_CHUNKING),
+            ("not_dram", lambda: _triangle_mul_memory_config(Hr).buffer_type != ttnn.BufferType.DRAM),
+            ("host_concat", lambda: _host_concat(x))) if bad()), None)
+
+    def _t1_slice(self, x, mask, w, i):
+        """T1 on hidden channels [i * w, (i + 1) * w) (lever trimul_t1_slice): `(a, b, a_masked)` of that slice,
+        or None. No g_out; the tail takes it from the input norm as the channel loop always has. Each slice
+        computes its channels exactly as whole T1 does, so slices of any width give the same a and b."""
+        TT1 = _trimul_tail
+        key = (w, i)
+        if key not in self._t1_w:
+            wpT, wgT, _ = TT1.t1_host_weights(self._g_in_t, self._p_in_t, self.weights["g_out.weight"].t())
+            h = self._hidden
+            rows = list(range(i * w, (i + 1) * w)) + list(range(h + i * w, h + (i + 1) * w))
+            up = lambda t: ttnn.from_torch(  # noqa: E731
+                t[rows].contiguous(), layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.bfloat16)
+            self._t1_w[key] = (up(wpT), up(wgT))
+        wpT, wgT = self._t1_w[key]
+        fold = mask is not None and TT1.t1_mask_ok(mask, x)
+        outs = TT1.fused_in_ln(x, self.in_norm_weight, self.in_norm_bias, wpT, wgT, None,
+                               _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                               mask=mask if fold else None)
+        return None if outs is None else (outs[0], outs[1], fold)
+
     def _t1_in(self, x, mask, H, shp):
         """T1's `(a, b, g_out, a_masked)` for this call, or None, in which case nothing ran.
 
@@ -10982,16 +11019,7 @@ class TriangleMultiplication(Module):
         Hr = _trimul_route_n(H, prod(shp[:-3]))
         if not TT1.t1_any() or Hr < TT1.MIN_N:
             return None
-        mask_ok = mask is None or (_TRIMUL_MASK_AFTER_MOVE and len(mask.shape) == 3)
-        why = next((k for k, bad in (
-            ("tape", lambda: ops.taping()), ("fast_mode", lambda: _FAST_MODE),
-            ("raw_moves", lambda: _TRIMUL_RAW_CHANNEL_MOVES), ("rowblock", lambda: _TRIMUL_INPROJ_ROWBLOCK),
-            ("g_in", lambda: self.g_in_weight is not None or self._g_in_b is not None),
-            ("g_out_bias", lambda: self.g_out_bias is not None), ("mask", lambda: not mask_ok),
-            ("move", lambda: not (self.gated_move or _TRIMUL_MASK_AFTER_MOVE)),
-            ("chunking", lambda: H > SEQ_LEN_MORE_CHUNKING),
-            ("not_dram", lambda: _triangle_mul_memory_config(Hr).buffer_type != ttnn.BufferType.DRAM),
-            ("host_concat", lambda: _host_concat(x))) if bad()), None)
+        why = self._t1_why(x, mask, H, Hr)
         if why:
             TT1.T1_STATS[1] += 1
             TT1.T1_WHY[why] = TT1.T1_WHY.get(why, 0) + 1
@@ -11481,6 +11509,14 @@ class TriangleMultiplication(Module):
             chunk_size = _trimul_inproj_chunk_cap(H, self._hidden, batch, chunk_size)
         if t1 is not None:
             chunk_size = self._hidden   # T1's a and b are the whole hidden: one channel-loop iteration
+        # trimul_t1_slice: where whole T1 declined, each channel-loop iteration takes T1 on its own channels. A
+        # slice's a and b take the bytes the fused projection (4 x chunk channels) was budgeted, so the slice is
+        # twice the chunk and the loop's live set stays as priced.
+        Hr = _trimul_route_n(H, batch)
+        t1s = (t1 is None and not row_norm and lever("trimul_t1_slice") and Hr >= _trimul_tail.MIN_N
+               and self._hidden % (2 * chunk_size) == 0 and self._t1_why(x, mask, H, Hr) is None)
+        if t1s:
+            chunk_size *= 2
         n_pairs = self._hidden // chunk_size
         # Hold the L1 channel chunks where they are and let the single concat read them there,
         # instead of cloning each one to DRAM as it is produced. The clone exists only so that all
@@ -11500,7 +11536,7 @@ class TriangleMultiplication(Module):
         # path: on the L1 path _trimul_chunk_size has already widened the chunk itself and the L1
         # budget it protects is real. Everything below the four-way unpack is unchanged.
         group = (
-            _trimul_inproj_group(H, chunk_size, batch, n_pairs) if large_seq else 1
+            _trimul_inproj_group(H, chunk_size, batch, n_pairs) if large_seq and not t1s else 1
         )
         gp_in_chunks = self._gp_in_chunks(chunk_size, group)
         # Rank 2 of the block's redundancy census: the tail's gate reads the very tensor the
@@ -11684,6 +11720,13 @@ class TriangleMultiplication(Module):
                         branch = "t1"
                         defer_a = perm_a == (0, 3, 2, 1)
                         defer_b = perm_b == (0, 3, 2, 1)
+                    elif t1s and defer:
+                        ts = self._t1_slice(x, mask, chunk_size, i)
+                        if ts is not None:
+                            a_chunk, b_chunk, a_masked = ts
+                            branch = "t1-slice"
+                            defer_a = perm_a == (0, 3, 2, 1)
+                            defer_b = perm_b == (0, 3, 2, 1)
                     if a_chunk is None and ((_TRIMUL_INPROJ_ROWBLOCK and not row_norm
                          or _TRIMUL_INPROJ_ROWBLOCK_NORM and row_norm and len(shp) == 4)
                             and not _FAST_MODE
