@@ -8,6 +8,12 @@ OUT=${1:?out}; CHIP=${2:?chip}; OWNER=${3:?owner}; CASE=${4:?case}; SEED=${5:?se
 K=$HOME/conf/kestrel; HERE=$(cd "$(dirname "$0")" && pwd); TREE=$(cd "$HERE/../../.." && pwd)
 umask 077; mkdir -p "$OUT"
 python3 -c 'import json,sys; json.dump({"paired":[{"id":sys.argv[2]}]}, open(sys.argv[1],"w"))' "$OUT/cases.json" "$CASE"
+# Wait for the window here: run_tt.sh takes the card flock before it waits, which would starve the bookings ahead.
+BOOK="python3 $HOME/spd/feed/book.py"
+until $BOOK active "$CHIP" 2>/dev/null | tr " " "\n" | grep -qx "$OWNER"; do
+  $BOOK list 2>/dev/null | grep -q "$OWNER .*cards [0-9,]*\b$CHIP\b" || { echo "$(date -u +%FT%TZ) no booking"; exit 3; }
+  sleep 60
+done
 for spec in "$@"; do
   arm=${spec%%=*}; lev=${spec#*=}
   echo "$(date -u +%FT%TZ) ARM $arm levers=$lev"
