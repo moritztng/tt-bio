@@ -247,7 +247,7 @@ class ProtenixDesign(Protenix):
             asserted rather than assumed.
           * Through the atom<->token matrix S (N_atom, NT). Zero-padding its token axis closes
             both directions at once: ``S_dev`` gives a padded token no atom to write to, and
-            ``Smean_dev`` divides its all-zero column by sum + 1e-6, so it reads no atom either.
+            ``St_dev`` has an all-zero row for it (``pool_inv_dev`` 1/(0 + 1e-6) multiplies 0), so it reads no atom either.
 
         Everything downstream takes NT from ``cond["s_inputs"].shape[0]`` (protenix.py
         ``_denoise``, ``_prepare_device``), so padding the cond dict is the whole change. ``aux``
