@@ -42,10 +42,18 @@ def frozen_line(protocol):
     return m.group(1) if m else None
 
 
-def tt_lines(ev, plat, size, cell):
+def sessions(cell):
+    """The control-bracketed sessions a TT cell was measured in: one for a plain run, several for a cell pooled from
+    short sessions (`pool`, D-ko-100), each with its own raw run dir and control charge (None if uncharged)."""
+    if "pool" in cell:
+        return [(p["raw"], {k: p[k] for k in ("before_s", "after_s", "factor")}) for p in cell["pool"]]
+    return [(cell["raw"], cell.get("control"))]
+
+
+def tt_lines(ev, plat, size, cell, raws):
     f = f"tt-{plat}.jsonl"
     rows = [(i, d) for i, d in ev.get(f, []) if d.get("kind") == "warm" and d.get("size") == int(size)
-            and d.get("raw") == cell["raw"] and d.get("sha") == cell["sha"]]
+            and d.get("raw") in raws and d.get("sha") == cell["sha"]]
     return f, rows
 
 
@@ -65,17 +73,16 @@ def check(label, ours, verdict):
         raise SystemExit(f"{label}: evidence median {ours:.6g} != VERDICT {verdict:.6g}; refusing to build")
 
 
-def control_factor(label, cell, charges):
-    """The control drift charged against a TT cell (PROTOCOL section 10, D-kft-03): faster control median over
+def control_factor(label, raw, c, charges):
+    """The control drift charged against one TT session (PROTOCOL section 10, D-kft-03): faster control median over
     slower, re-derived from the two control medians and required to match both the cell and the verdict's ledger."""
-    c = cell.get("control")
     if c is None:
-        if cell["raw"] in charges:
-            raise SystemExit(f"{label}: VERDICT charges {cell['raw']} but the cell carries no control")
+        if raw in charges:
+            raise SystemExit(f"{label}: VERDICT charges {raw} but the cell carries no control")
         return 1.0
     factor = min(c["before_s"], c["after_s"]) / max(c["before_s"], c["after_s"])
-    if abs(factor - c["factor"]) > 1e-4 or charges.get(cell["raw"]) != c:
-        raise SystemExit(f"{label}: control factor {factor:.4f} does not match VERDICT {c}; refusing to build")
+    if abs(factor - c["factor"]) > 1e-4 or charges.get(raw) != c:
+        raise SystemExit(f"{label}: control factor {factor:.4f} for {raw} does not match VERDICT {c}; refusing to build")
     return c["factor"]
 
 
@@ -102,14 +109,19 @@ def cells(verdict, ev, systems):
             c = s.get(plat)
             if not c:
                 continue
-            f, rows = tt_lines(ev, plat, size, c)
-            if not rows:
-                raise SystemExit(f"{size} {plat}: no evidence line for raw {c['raw']}")
+            sess = sessions(c)
+            factor = {raw: control_factor(f"{size} {plat}", raw, ctl, verdict.get("tt_control_charge", {}))
+                      for raw, ctl in sess}
+            f, rows = tt_lines(ev, plat, size, c, factor)
+            for raw in factor:
+                if not any(d["raw"] == raw for _, d in rows):
+                    raise SystemExit(f"{size} {plat}: no evidence line for raw {raw}")
             measured = statistics.median(d["predictions_per_s"] for _, d in rows)
-            factor = control_factor(f"{size} {plat}", c, verdict.get("tt_control_charge", {}))
-            if factor != 1.0:
+            if set(factor.values()) != {1.0}:
                 check(f"{size} {plat} measured", measured, c["predictions_per_s_measured"])
-            check(f"{size} {plat}", measured * factor, c["predictions_per_s"])
+            # each round carries its own session's charge, so a pooled cell is the median of charged rounds
+            check(f"{size} {plat}", statistics.median(d["predictions_per_s"] * factor[d["raw"]] for _, d in rows),
+                  c["predictions_per_s"])
             per_chip = c["predictions_per_s"] / c["chips"]
             ratio = per_chip / usd[plat] / b200_per_usd if b200_per_usd else None
             if ratio is not None and "ratio" in c and abs(ratio - c["ratio"]) > 0.005:
@@ -121,7 +133,7 @@ def cells(verdict, ev, systems):
                 per_usd=per_chip * 3600 / usd[plat] * PER_USD, ratio=ratio, n=len(rows),
                 clock=statistics.median(c["aiclk_mhz"]), clock_min=c.get("aiclk_min_mhz"), clock_kind="AICLK",
                 spread=(c["min"] / c["chips"], c["max"] / c["chips"]), chips=c["chips"], firmware=c.get("firmware"),
-                control=c.get("control"), pps_measured=measured / c["chips"],
+                controls=[(raw, ctl) for raw, ctl in sess if ctl], pps_measured=measured / c["chips"],
                 evidence=f, lines=[i for i, _ in rows], raw=sorted({d["raw"] for _, d in rows}), date=c.get("date")))
         for arm, g, f, rows in gpu_rows:
             per = g["predictions_per_s"]
@@ -325,7 +337,7 @@ def gpu_arms(gpu):
 
 
 def control_text(tt):
-    f = sorted(c["control"]["factor"] for c in tt if c.get("control"))
+    f = sorted(ctl["factor"] for c in tt for _, ctl in c["controls"])
     if not f:
         return ""
     return ("The Tenstorrent hosts were shared with other work during the measurements, so each Tenstorrent run sat "
@@ -333,7 +345,11 @@ def control_text(tt):
             "without a control on both sides was discarded. Any drift between the two controls is charged against "
             "Tenstorrent: the run's rate is multiplied by the faster control time over the slower one "
             f"(factors {f[0]:.3f} to {f[-1]:.3f} in this table), so a quiet stretch the host did not keep cannot "
-            "raise a Tenstorrent number. The B200 host was not shared and carries no charge.")
+            "raise a Tenstorrent number."
+            + (" Where the serving Galaxy could lend its chips only for short windows, a cell pools the rounds of "
+               "several such sessions, each round charged its own session's drift."
+               if any(len(c["controls"]) > 1 for c in tt) else "")
+            + " The B200 host was not shared and carries no charge.")
 
 
 def quality_text(q):
@@ -364,9 +380,11 @@ def write_evidence(out, state, cs, verdict):
         md.append(f"- **{c['size']} {c['label']}** ({c['arm']}, {c['sha']}): `evidence/{c['evidence']}` lines "
                   f"{', '.join(map(str, c['lines']))}; raw run dir {', '.join(f'`{r}`' for r in c['raw'])}"
                   + (f" on {c['host']}" if c["platform"] in TT else "")
-                  + (f"; measured {c['pps_measured']:.6g} pred/s per chip, control charge {c['control']['factor']} "
-                     f"(controls {c['control']['before_s']} s before, {c['control']['after_s']} s after, "
-                     "VERDICT.json tt_control_charge)" if c.get("control") else ""))
+                  + (f"; measured {c['pps_measured']:.6g} pred/s per chip, control charge "
+                     + "; ".join(f"{ctl['factor']} (controls {ctl['before_s']} s before, {ctl['after_s']} s after"
+                                 + (f", session `{raw}`)" if len(c["controls"]) > 1 else ")")
+                                 for raw, ctl in c["controls"])
+                     + ", VERDICT.json tt_control_charge" if c.get("controls") else ""))
     md += ["", "Prices: `PRICES.json`; protocol: `PROTOCOL.md`; per-chip prices and the admitted lines: `VERDICT.json`."]
     (out / "EVIDENCE.md").write_text("\n".join(md) + "\n")
 
