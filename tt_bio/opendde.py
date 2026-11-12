@@ -555,9 +555,16 @@ TRIATT_Q10 = frozenset({"triatt_q10"})
 # separate-process A/B x5 on Galaxy chips at 1000 MHz (spd-m-opendde-2 wl2, 2026-11-06), CIFs identical on every pair:
 # median of the four warm pairs -0.85 s normal (79.4 s), -0.69 s fast (73.6 s).
 PACKER = frozenset({"ws_psilu"}) | T1_PSIG
+# Wormhole normal takes apb_cat (the token attention's heads re-assembled by one concat). Galaxy chip at 1000 MHz, warm
+# fold A/B (spd-integrate apbcat, 2026-11-12): l384 77.52 -> 75.87 s, l448 90.47 -> 88.70 s (-2 %). WH 11-set normal grade
+# (gapb, 43 paired folds): PASS, same-seed top pose median 0.114 A (A/A floor 1.409 A), ipTM -0.0013, docking 24 -> 24.
+# Not graded on Blackhole, so BH_NORMAL_LEVERS drops it; BH normal's dit_qkvf takes the same path anyway. On the c_z 512
+# model (WH Galaxy chip, 1000 MHz, 2026-11-12): 256 tokens 50.75 -> 49.93 s, 512 tokens 143.54 -> 143.15 s, every sample
+# 0.05-0.18 A CA from its same-seed counterpart (seed floor 0.23 A at 256, 0.44 A at 512).
+WH_APB = frozenset({"apb_cat"})
 NORMAL_LEVERS = (_FAMILY_NORMAL | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2",
-                    "transition_b8", "ws_b8_plain", "trimul_t1_c512", "apb_cat"})
+                    "transition_b8", "ws_b8_plain", "trimul_t1_c512"} | WH_APB)
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # routes (trimul_bres_bh, trimul_t1_2g), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
@@ -581,20 +588,12 @@ BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1"}
 BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # triatt_ln_b8 stays fast-only on Blackhole: ~-0.8 s on this set (arms6), but the BH 11-set normal grade vs
 # TT_BIO_LEVERS=none (glg, 44 paired folds, 2026-11-06) FAILs, pLDDT -0.0070 [-0.0130, -0.0013] and top pose 0.634 A.
-# Wormhole normal re-assembles the token DiT's heads with one nlp_concat_heads (apb_cat); Blackhole normal's dit_qkvf
-# already implies it, so only Wormhole changes. c_z 512 model, Galaxy chip, same sha +/- the lever, 1 cold + 2 warm folds,
-# 1000 MHz mean every fold (kestrel-whgap abcat, 2026-11-12): 256 tokens 50.75 -> 49.93 s, 512 tokens 143.54 -> 143.15 s
-# (inside the 1.6 s round spread). Seeds 101-103: every sample's closest same-seed counterpart is 0.05-0.18 A CA
-# (seed floor 0.23 A at 256, 0.44 A at 512); at 512 two seeds' top pick swaps between samples tied to 1e-4 in ranking score.
-# OpenDDE Wormhole 11-set normal grade vs the same sha without it (44 paired folds, seeds 101-104): PASS, every CI covers
-# 0 (DockQ +0.006, pLDDT +0.0000), same-seed top pose median 0.149 A vs a 2.53 A seed floor.
 # Both chips take trimul_t1_c512 (NORMAL_LEVERS): it fuses both trimul halves at a c_z 512 pair and is a no-op at
 # narrower ones. Graded on a c_z 512 model, same sha +/- the lever (kestrel-trimul512, 2026-11-11). BH p150a, 5 warm
 # folds per size, AICLK 1268-1343 MHz: 256 tokens 43.8 -> 30.1 s, same-seed RMSD 0.137 A vs a 0.399 A seed floor;
 # 512 tokens 89.3 -> 74.0 s, 0.141 A vs 0.988 A. WH Galaxy chip, 2 warm folds per size at 1000 MHz: 256 tokens
 # 64.5 -> 51.4 s, 0.141 A vs 0.362 A; 512 tokens 193.8 -> 147.8 s, 0.186 A vs 0.877 A. lDDT >= 0.997 everywhere.
-BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT
-                    | BH_TRUNK)
+BH_NORMAL_LEVERS = (NORMAL_LEVERS - WS_CHAIN - WH_APB) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
