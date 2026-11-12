@@ -1695,6 +1695,10 @@ class DiffusionModule(_KeyedWeights):
             # rather than the explicit matmul/softmax/matmul chain.
             self._dit[-1][1].token_dit = _T.lever("dit_sdpa") and self._dit_dtype == ttnn.bfloat16
             self._dit[-1][1].sdpa32 = self._dit_sdpa32
+            if self._dit_dtype == ttnn.float32:
+                # Rounded attention weights times position-carrying values shift tokens in proportion to
+                # their radius; recentring leaves only their distances (`AttentionPairBias.enable_recentre`).
+                self._dit[-1][1].enable_recentre()
             if self._dit_lp is not None:
                 self._dit[-1][1].enable_lowp(self._dit_lp)
         # dit_bpad: the bf16 fused-SDPA DiT runs its whole token axis at `dit_bias_pad_len` (rows are
