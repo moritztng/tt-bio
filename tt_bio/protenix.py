@@ -1766,9 +1766,12 @@ class DiffusionModule(_KeyedWeights):
         mm = self._lin(ttnn.relu(mm), E + "small_mlp.5.weight")
         cond["c_la_dev"] = c_la
         cond["p_dev"] = ttnn.add(p, mm)
-        # atom->token mean-pool matrix and S onehot, resident (re-uploaded every step otherwise)
-        Smean = S.t().contiguous() / (S.sum(0, keepdim=True).t() + 1e-6)
-        cond["Smean_dev"] = T(Smean)
+        # atom->token pooling: the 0/1 membership St and 1/count kept apart, resident. A TT fp32 matmul reads
+        # its operands at ~tf32 width, so a folded 1/count weight scales each token's whole pooled vector
+        # by its own (1 + delta); that vector carries absolute position, so the token shifts rigidly by
+        # an amount proportional to its radius. 0/1 is exact in any format and the divide is fp32 eltwise.
+        cond["St_dev"] = T(S.t().contiguous())
+        cond["pool_inv_dev"] = T((1.0 / (S.sum(0).reshape(-1, 1) + 1e-6)).expand(-1, 768).contiguous())  # full width: no column broadcast
         cond["S_dev"] = T(S)
         # atom-transformer (enc + dec) pair/pad biases: pure functions of p (=p_dev, fixed) and
         # the window mask -> precompute once; replayed every step via bias_cache.
@@ -1826,8 +1829,8 @@ class DiffusionModule(_KeyedWeights):
         q_l = ttnn.add(c_la, self._lin(T(r_noisy[0]), E + "linear_no_bias_r.weight"))
         q_out = self.atxE(ttnn.reshape(q_l, (1, N, 128)), ttnn.reshape(c_la, (1, N, 128)), p, mt,
                           bias_cache=cond.get("atxE_bias"), terms=cond.get("atxE_terms"))
-        a_tok = ttnn.matmul(cond["Smean_dev"], ttnn.reshape(ttnn.relu(self._lin(q_out, E + "linear_no_bias_q.weight")), (N, 768)),
-                            compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
+        a_tok = self._pool(cond["St_dev"], cond["pool_inv_dev"],
+                           ttnn.reshape(ttnn.relu(self._lin(q_out, E + "linear_no_bias_q.weight")), (N, 768)))
         q_skip = q_out; c_skip = c_la; p_skip = p
         a_tok = ttnn.add(a_tok, ttnn.reshape(
             self._lin(self._ln(ttnn.reshape(s_single, (NT, s_single.shape[-1])), "layernorm_s.weight"),
@@ -1908,8 +1911,8 @@ class DiffusionModule(_KeyedWeights):
         q_l = ttnn.add(c_la, self._lin(r_noisy_dev, E + "linear_no_bias_r.weight"))
         q_out = self.atxE(ttnn.reshape(q_l, (1, N, 128)), ttnn.reshape(c_la, (1, N, 128)), p, mt,
                           bias_cache=cond.get("atxE_bias"), terms=cond.get("atxE_terms"))
-        a_tok = ttnn.matmul(cond["Smean_dev"], ttnn.reshape(ttnn.relu(self._lin(q_out, E + "linear_no_bias_q.weight")), (N, 768)),
-                            compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
+        a_tok = self._pool(cond["St_dev"], cond["pool_inv_dev"],
+                           ttnn.reshape(ttnn.relu(self._lin(q_out, E + "linear_no_bias_q.weight")), (N, 768)))
         q_skip = q_out; c_skip = c_la; p_skip = p
         a_tok = ttnn.add(a_tok, ttnn.reshape(
             self._lin(self._ln(ttnn.reshape(s_single, (NT, s_single.shape[-1])), "layernorm_s.weight"),
@@ -2341,7 +2344,7 @@ class DiffusionModule(_KeyedWeights):
     def _denoise_multiplicity(self, x_noisy, t_hat, cond):
         """M-aware batched denoise (gated by supports_multiplicity). Mirrors denoise() but
         carries the leading M batch dim through the atom encoder, token DiT, and atom
-        decoder. Shared conditioning (cond: c_la_dev, p_dev, Smean_dev, S_dev, atxE_bias,
+        decoder. Shared conditioning (cond: c_la_dev, p_dev, St_dev, pool_inv_dev, S_dev, atxE_bias,
         atxD_bias, dit_block_biases) is sample-invariant, so it keeps its leading dim of 1
         and is broadcast over M; only the coordinate stream x_noisy carries M.
         Returns denoised coords (M,N,3) host."""
@@ -2373,6 +2376,11 @@ class DiffusionModule(_KeyedWeights):
         sr = (t_hat / sd).reshape(-1, 1, 1)
         return (1.0 / (1.0 + sr ** 2)) * x_noisy[:, :N] + (t_hat.reshape(-1, 1, 1) / torch.sqrt(1.0 + sr ** 2)) * r_update
 
+    def _pool(self, St, inv, v):
+        """Atom->token mean pool: (St @ v) * inv, St the 0/1 membership and inv 1/count (see _atom_cond)."""
+        return ttnn.multiply(ttnn.matmul(St, v, compute_kernel_config=self.compute_kernel_config,
+                                         core_grid=CORE_GRID_MAIN), inv)
+
     def _pool_mats(self, cond, M):
         """The atom->token mean-pool and token->atom broadcast matrices with a sample axis of
         M. ttnn matmul has no batch broadcast for its first operand, so they are replicated;
@@ -2381,8 +2389,9 @@ class DiffusionModule(_KeyedWeights):
         key = ("_pool_m", M)
         if key not in cond:
             N = cond["c_l"].shape[0]; NT = cond["s_inputs"].shape[0]
-            sm, s = cond["Smean_dev"], cond["S_dev"]
-            cond[key] = (sm if len(sm.shape) == 3 else stack_samples([ttnn.reshape(sm, (1, NT, N))] * M),
+            st, inv, s = cond["St_dev"], cond["pool_inv_dev"], cond["S_dev"]
+            cond[key] = (st if len(st.shape) == 3 else stack_samples([ttnn.reshape(st, (1, NT, N))] * M),
+                         inv if len(inv.shape) == 3 else ttnn.reshape(inv, (1, NT, 768)),
                          s if len(s.shape) == 3 else stack_samples([ttnn.reshape(s, (1, N, NT))] * M))
         return cond[key]
 
@@ -2398,7 +2407,7 @@ class DiffusionModule(_KeyedWeights):
         # c_la_dev is 2D (N,128) (see _atom_cond) and sample-invariant, so it is kept at
         # (1,N,128) and broadcast over M. Merged it is already (M,N,128).
         c_la_1 = c_la if len(c_la.shape) == 3 else ttnn.reshape(c_la, (1, N, 128))
-        Smean_m, S_m = self._pool_mats(cond, M)
+        St_m, inv_m, S_m = self._pool_mats(cond, M)
 
         # 1) single conditioning: shared (t-independent base + per-step fourier(t_hat)).
         nn_ = self._lin(self._ln(fou_dev, "diffusion_conditioning.layernorm_n.weight"),
@@ -2417,8 +2426,7 @@ class DiffusionModule(_KeyedWeights):
                           bias_cache=cond.get("atxE_bias"), multiplicity=M,
                           terms=cond.get("atxE_terms"))   # (M,N,128)
         qo_lin = ttnn.relu(self._lin(q_out, E + "linear_no_bias_q.weight"))   # (M,N,768)
-        a_tok = ttnn.matmul(Smean_m, qo_lin, compute_kernel_config=self.compute_kernel_config,
-                            core_grid=CORE_GRID_MAIN)                         # (M,NT,768)
+        a_tok = self._pool(St_m, inv_m, qo_lin)                               # (M,NT,768)
         _Ms = s_single.shape[0]                       # 1 when shared, M when merged
         s_bias = ttnn.reshape(
             self._lin(self._ln(ttnn.reshape(s_single, (_Ms * NT, s_single.shape[-1])),
@@ -4570,7 +4578,8 @@ def merge_conds(diffusion_module, conds):
     m = dict(conds[0])
     m["c_la_dev"] = cat([ttnn.reshape(c["c_la_dev"], (1, N, 128)) for c in conds])
     m["ss_base"] = cat([ttnn.reshape(c["ss_base"], (1, NT, c["ss_base"].shape[-1])) for c in conds])
-    m["Smean_dev"] = cat([ttnn.reshape(c["Smean_dev"], (1, NT, N)) for c in conds])
+    m["St_dev"] = cat([ttnn.reshape(c["St_dev"], (1, NT, N)) for c in conds])
+    m["pool_inv_dev"] = cat([ttnn.reshape(c["pool_inv_dev"], (1, NT, 768)) for c in conds])
     m["S_dev"] = cat([ttnn.reshape(c["S_dev"], (1, N, NT)) for c in conds])
     m["p_dev"] = cat([c["p_dev"] for c in conds])
     for key in ("atxE_bias", "atxD_bias"):
