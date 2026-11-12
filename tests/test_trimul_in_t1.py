@@ -474,3 +474,17 @@ def test_t1_pairs_only_where_balance_is_free():
     assert not TTL.t1_pair_free(items(256), 110)                    # 3 items -> 4 on the busiest p300c core
     assert TTL.t1_pair_free(items(256), 130) and TTL.t1_pair_free(items(512), 130)
     assert not TTL.t1_pair_free(items(384), 130)                    # 5 -> 6 on a p150a
+
+
+def test_t1_slice_plans_carry_no_g_out():
+    """trimul_t1_slice: a channel slice of c_z 512 (64 or 128 hidden channels, ntg 0) plans whole launches with no
+    Wg_out / g_out CBs, inside the gate, and every launch's t1_group writes no g_out tile."""
+    assert "trimul_t1_slice" in T.LEVERS and "trimul_t1_slice" in T.UNGRADED_LEVERS
+    for ct2 in (4, 8):
+        key = (16, ct2, 0)
+        plan = TTL.t1_fit(key, False, L1_ALLOCATOR_BANK)
+        assert plan is not None
+        cbs = dict(TTL.t1_cb_plan(*key, True, plan=plan)[0])
+        assert 18 not in cbs and 19 not in cbs
+        assert TTL.t1_cb_bytes(*key, True, plan=plan) <= 0.85 * L1_ALLOCATOR_BANK
+        assert all(TTL.t1_group(ct2, 0, plan[0], g)[3] == 0 for g in range(plan[0]))
