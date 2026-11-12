@@ -68,9 +68,13 @@ def postprocess(src, dst):
 
 def cache(work, arm, arm_dir):
     """An arm's grading cache. Postprocessed CIFs and OST outputs are reused by file name, so an arm dir that names its
-    engine (ENGINE_SHA) gets its own cache: tt_bh at 7374eb5a6 would otherwise read 90cef828f's cached scores."""
-    sha = Path(arm_dir) / "ENGINE_SHA"
-    return work / (f"{arm}@{sha.read_text().strip()}" if sha.exists() else arm)
+    engine gets its own cache: tt_bh at 7374eb5a6 would otherwise read 90cef828f's cached scores. The engine is ENGINE_SHA
+    if the arm dir has one, else the code_sha the TT runner writes (an arm re-run on a fix commit keeps its arm name)."""
+    for name in ("ENGINE_SHA", "code_sha"):
+        sha = Path(arm_dir) / name
+        if sha.exists() and sha.read_text().strip():
+            return work / f"{arm}@{sha.read_text().split()[0][:9]}"
+    return work / arm
 
 
 def predictions(arm_dir, case, work):
