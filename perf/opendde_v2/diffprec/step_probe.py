@@ -15,8 +15,11 @@ import torch.nn.functional as F
 
 import tt_bio.protenix as P
 
-STEPS = {int(s) for s in os.environ.get("PROBE_STEPS", "100,150,180,195,199").split(",")}
+STEPS = {int(s) for s in os.environ.get("PROBE_STEPS", "100,150,180,195,199").split(",") if s}
 OUT = os.environ["PROBE_OUT"]
+# Fold arm: from this sampling step on, every denoise runs the engine's own fp32 host DiT (device_dit=False). If the
+# finished structure loses its radial inter-residue error, the device DiT of those steps is the site.
+HOST_DIT_FROM = int(os.environ.get("PROBE_HOST_DIT_FROM", "100000"))
 
 
 def _dit_f64(D, a_h, s_h, pair_z, extra):
@@ -70,6 +73,8 @@ def _probe(name):
 def _step(self, name, x_noisy, t_hat, cond):
     k = self.__dict__.setdefault("_probe_k", 0)
     self._probe_k = k + 1
+    if k >= HOST_DIT_FROM:
+        return _host_dit_step(self, x_noisy, t_hat, cond)
     out = _ORIG[name](self, x_noisy, t_hat, cond)
     if k not in STEPS or cond.get("pair_z") is None:
         return out
@@ -79,6 +84,16 @@ def _step(self, name, x_noisy, t_hat, cond):
         import traceback
         print(f"PROBE step {k} FAILED\n{traceback.format_exc()}", flush=True)
     return out
+
+
+def _host_dit_step(self, x_noisy, t_hat, cond):
+    if "dit_biases" not in cond:                            # fp32 host pair biases, built once per fold
+        cond["dit_biases"] = self._dit_pair_biases(cond["pair_z"].float(), cond.get("structural_pair_attn_bias"))
+    keep_dd, self.device_dit = self.device_dit, False
+    try:
+        return _ORIG["denoise"](self, x_noisy, t_hat, cond)
+    finally:
+        self.device_dit = keep_dd
 
 
 def _compare(self, k, x_noisy, t_hat, cond, out):
