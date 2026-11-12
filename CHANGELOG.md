@@ -20,6 +20,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   too narrow a format. The diffusion transformer's attention now adds back each token's own value for the weight its
   rounding lost, and OpenDDE runs its diffusion in fp32 like Protenix-v2. `OPENDDE_DIFFUSION_FP32` is gone.
 
+## [0.31.0] - 2026-11-12
+
 ### Changed
 - **Mol-1 `--fast` is faster than the default mode.** It used to drop Mol-1's tuned kernels and ran about 1.5x slower.
   It now keeps them and adds bfp8 pair-stack weights (Wormhole) or the shared fast precision set (Blackhole): 9DBP
