@@ -43,6 +43,13 @@ def main():
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--ckpt", default=str(Path.home() / "conf/kestrel/drop/opendde_v2_rc_bf16.pt"))
     ap.add_argument("--msa", type=int, default=1)
+    ap.add_argument("--step", type=int, default=200)
+    ap.add_argument("--sample", type=int, default=5,
+                    help="trunk-only arms use --step 2 --sample 1: the hook still captures the trunk tensors, and mix.py "
+                         "scores them against another run's coordinates")
+    ap.add_argument("--round", default="none", choices=["none", "z", "sz"],
+                    help="round the trunk pairformer blocks' outputs to bf16 (z only, or s and z): emulates bf16 "
+                         "storage of the residual stream between blocks")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     from runner.batch_inference import build_predict_config
@@ -55,18 +62,27 @@ def main():
     (out / "dump").mkdir(parents=True, exist_ok=True)
     cfg = build_predict_config(out_dir=str(out / "dump"), dtype="fp32", device="cpu", model_name="opendde_v2",
                                load_checkpoint_path=a.ckpt, trimul_kernel="torch", triatt_kernel="torch",
-                               enable_tf32=False, use_msa=bool(a.msa), cycle=10, step=200, sample=5)
+                               enable_tf32=False, use_msa=bool(a.msa), cycle=10, step=a.step, sample=a.sample)
     rnr = InferenceRunner(cfg)
     got = []
     h = rnr.model.confidence_head.register_forward_hook(
         lambda m, args, kwargs, output: got.append({"args": _detach(args), "kwargs": _detach(kwargs),
                                                     "output": _detach(output)}), with_kwargs=True)
+    rh = []
+    if a.round != "none":
+        def _rnd(m, args, output):
+            s_, z_ = output
+            r = lambda t: t if t is None else t.to(torch.bfloat16).to(t.dtype)
+            return (r(s_) if a.round == "sz" else s_), r(z_)
+        rh = [b.register_forward_hook(_rnd) for b in rnr.model.pairformer_stack.blocks]
     seed_everything(seed=a.seed, deterministic=rnr.configs.deterministic)
     t0 = time.time()
     rnr.predict_job(job, a.seed)
     h.remove()
+    for x in rh:
+        x.remove()
     torch.save(got[-1] if got else None, out / f"conf_seed{a.seed}.pt")
-    print(f"[up_capture] {job['name']} seed {a.seed}: {len(got)} head calls, {time.time() - t0:.0f} s", flush=True)
+    print(f"[up_capture] {job['name']} seed {a.seed}: {len(got)} head calls, round={a.round}, {time.time() - t0:.0f} s", flush=True)
     return 0 if got else 1
 
 
