@@ -33,7 +33,7 @@ from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, ControllerClie
                                     run_config_hash)
 from tt_bio.envflags import env_flag
 from tt_bio import ranking as rank
-from tt_bio.cache import EMPTY_MSA, cached, msa_cache_dir, msa_pinned, seq_hash, staged
+from tt_bio.cache import EMPTY_MSA, cached, msa_cache_dir, msa_pinned, seq_hash, single_flight, staged
 from tt_bio.capabilities import check_capabilities
 
 
@@ -173,11 +173,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
         cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         cfg["protenix_ckpt"] = cfg.get("checkpoint") or str(weights.fetch(cfg["model"]))
         cfg["mol_dir"] = str(weights.fetch("mols"))    # CCD templates for nucleic acids / ligands
-        # A checkpoint that ships its own reference conformers (Mol-1) reads them instead of the
-        # CCD ideal coordinates, as upstream does.
-        for art in weights.artifacts_for(cfg["model"]):
-            if art.derived and art.derived.producer == "rdkit-conformers":
-                cfg.setdefault("conformer_table", str(weights.fetch(art.key) / "ccd_table.npz"))
+        _own_conformers(cfg)
         return
     # OpenFold3 / OpenBind: $TT_BIO_OPENFOLD3 / $OF3_CKPT or $TT_BIO_OPENBIND, else the
     # local cache, else upstream's bucket. The artifact key is the model id, so the
@@ -200,6 +196,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     if cfg.get("model", "boltz2") in ("opendde", "opendde-abag"):
         cfg["opendde_ckpt"] = os.environ.get("TT_BIO_OPENDDE") or os.environ.get("OPENDDE_CKPT")
         cfg["mol_dir"] = str(weights.fetch("mols"))
+        _own_conformers(cfg)
         return
     # Kestrel has no public download: --checkpoint or $TT_BIO_KESTREL names a local copy. Its reference
     # conformers are upstream's own, as Mol-1 reads its own: `ccd_table.npz` beside the checkpoint (written
@@ -589,6 +586,15 @@ def _target_seed(path, cfg) -> int:
     return int(cfg.get("seed") or 0)
 
 
+def _own_conformers(cfg) -> None:
+    """A checkpoint that ships its own reference conformers (Mol-1, OpenDDE) reads them instead of
+    the CCD ideal coordinates, as upstream does: cfg["conformer_table"] names its ccd_table.npz."""
+    from tt_bio import weights
+    for art in weights.artifacts_for(cfg["model"]):
+        if art.derived and art.derived.producer == "rdkit-conformers":
+            cfg.setdefault("conformer_table", str(weights.fetch(art.key) / "ccd_table.npz"))
+
+
 @functools.lru_cache(maxsize=2)
 def _conformer_table(path):
     """A model's own reference conformers (protenix_data.load_conformer_table), read once per path; None
@@ -698,11 +704,11 @@ def search_msas(path, chains, cfg, progress=None) -> None:
         return
     if progress:
         progress("msa")
-    _generate_esmfold2_a3m(
-        need, path.stem, msa_dir, cfg.get("msa_db_path"), cfg.get("use_envdb", False),
+    single_flight(msa_dir, need, lambda h: not cached(msa_dir / f"{h}.a3m"), lambda todo: _generate_esmfold2_a3m(
+        {h: need[h] for h in todo}, path.stem, msa_dir, cfg.get("msa_db_path"), cfg.get("use_envdb", False),
         cfg.get("msa_server_url"), cfg.get("msa_pairing_strategy"),
         cfg.get("msa_server_username"), cfg.get("msa_server_password"),
-        cfg.get("api_key_value"), msa_endpoint=cfg.get("msa_endpoint"))
+        cfg.get("api_key_value"), msa_endpoint=cfg.get("msa_endpoint")))
 
 
 def _msa_source(cfg) -> bool:
@@ -1779,7 +1785,8 @@ class _WorkerState:
         tmpl_dir = cfg.get("template_structures")
         if tmpl_map:
             _prefetch_template_structures(tmpl_map, Path(tmpl_dir))
-        feats = build_complex_features(chain_specs, chain_ids=[cid for cid, _s, _sp, _mt, _mods in chains],
+        feats = build_complex_features(chain_specs, mol_dir=cfg.get("mol_dir"),
+                                       chain_ids=[cid for cid, _s, _sp, _mt, _mods in chains],
                                        bonds=bonds, paired_a3ms=paired_a3ms,
                                        modifications=[mods for *_x, mods in chains],
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],

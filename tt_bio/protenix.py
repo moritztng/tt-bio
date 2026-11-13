@@ -2178,7 +2178,7 @@ class DiffusionModule(_KeyedWeights):
         the validated trunk-pairformer convention, incl. the head-dim scaling)."""
         import torch.nn.functional as F
         z_h = F.layer_norm(pair_z, (pair_z.shape[-1],)).unsqueeze(0).contiguous()
-        return _T.upload(z_h, self._dit_dtype, self.dev)
+        return _T.upload(z_h, ttnn.bfloat16 if _T.lever("dit_z16") else self._dit_dtype, self.dev)
 
     def _dit_block_biases(self, z_dev, extra_attn_bias=None):
         """Per-block DiT attention pair biases, computed ONCE per fold from z_dev=LN(pair_z).
@@ -3322,22 +3322,24 @@ class Protenix:
         z_trunk_tt = ttnn.reshape(z_trunk_tt, (N, W, -1))
         cz = int(z_trunk_tt.shape[-1])
         compress = C + "linear_no_bias_z_trunk.weight" in self._w
+        # `dit_z16`: an fp32 diffusion's conditioned pair is stored bf16 (fp32 accumulation, ckc).
+        pdt = ttnn.bfloat16 if _T.lever("dit_z16") else self.diffusion.dtype
         transitions = []
         for nm in ("transition_z1", "transition_z2"):
             sub = {k[len(C + nm + "."):]: v for k, v in self._w.items() if k.startswith(C + nm + ".")}
             transitions.append((nm, Transition(PW.remap_transition(sub), self.compute_kernel_config,
-                                               dtype=self.diffusion.dtype)))
+                                               dtype=pdt)))
 
         def _relpe(rp):
             out = ttnn.linear(T(rp), w_relpe,
-                              **paircond_mm_kw(self.compute_kernel_config, self.diffusion.dtype))
+                              **paircond_mm_kw(self.compute_kernel_config, pdt))
             _sync("relpe linear")
             return out
 
         def _cast(zt):
-            if not self.diffusion._diffusion_fp32 or zt.dtype == self.diffusion.dtype:
+            if not self.diffusion._diffusion_fp32 or zt.dtype == pdt:
                 return zt
-            out = ttnn.typecast(zt, self.diffusion.dtype)
+            out = ttnn.typecast(zt, pdt)
             _sync("typecast")
             return out
 
@@ -3347,7 +3349,7 @@ class Protenix:
                                  epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
             _w_zt = self._w[C + "linear_no_bias_z_trunk.weight"]
             out = ttnn.linear(zn, T(_w_zt.t().contiguous()),
-                              **paircond_mm_kw(self.compute_kernel_config, self.diffusion.dtype))
+                              **paircond_mm_kw(self.compute_kernel_config, pdt))
             ttnn.deallocate(zn)
             return out
 
@@ -3360,7 +3362,7 @@ class Protenix:
             # No forced core grid: see paircond_mm_kw for the multicast deadlock this avoids.
             _w_z = self._w[C + "linear_no_bias_z.weight"]
             pb = ttnn.linear(zc, T(_w_z.t().contiguous()),
-                             **paircond_mm_kw(self.compute_kernel_config, self.diffusion.dtype))
+                             **paircond_mm_kw(self.compute_kernel_config, pdt))
             ttnn.deallocate(zc)
             _sync("linear_z")
             return pb
@@ -3415,7 +3417,7 @@ class Protenix:
             # whole chain runs until DRAM refuses it: protenix-v2 at 1300 tokens on a Wormhole
             # chip was refused the 3.25 GiB fp32 layernorm_z of the [N,N,512] concat.
             pz = _T.row_block_after_refusal(
-                self._paircond_rows_refused, (N, W, cz, str(self.diffusion.dtype)),
+                self._paircond_rows_refused, (N, W, cz, str(pdt)),
                 _whole, _rows, rows=rb, tag="protenix pair conditioning")
         # The input pair's only reader was this chain.
         ttnn.deallocate(z_in)
