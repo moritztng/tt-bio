@@ -1,0 +1,74 @@
+"""Upstream Kestrel fp32 on CPU for one quality case, capturing the confidence head's inputs and logits.
+CONFIDENTIAL (perf/kestrel). Runs inside the kestrel-ref venv on qb2:
+
+    cd ~/conf/kestrel/ref && OPENDDE_ROOT_DIR=$PWD/root nice -n 19 venv/bin/python -I \
+        <this> --job <case.json> --seed 42 --out <dir> [--threads 8]
+
+The job's relative MSA paths are resolved against the job file's directory. Writes <out>/conf_seed<S>.pt with
+{"kwargs": confidence_head kwargs (s_inputs, s_trunk, z_trunk, x_pred_coords, input_feature_dict, ...),
+"output": its logits}, plus upstream's own prediction dump (summary confidences) under <out>/dump."""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+
+def _abs_paths(job, base):
+    for ent in job["sequences"]:
+        for v in ent.values():
+            for k in ("pairedMsaPath", "unpairedMsaPath"):
+                if isinstance(v, dict) and v.get(k) and not Path(v[k]).is_absolute():
+                    v[k] = str(base / v[k])
+    return job
+
+
+def _detach(o):
+    if torch.is_tensor(o):
+        return o.detach().cpu().clone()
+    if isinstance(o, dict):
+        return {k: _detach(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return type(o)(_detach(v) for v in o)
+    return o
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--job", required=True)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--ckpt", default=str(Path.home() / "conf/kestrel/drop/opendde_v2_rc_bf16.pt"))
+    ap.add_argument("--msa", type=int, default=1)
+    a = ap.parse_args()
+    torch.set_num_threads(a.threads)
+    from runner.batch_inference import build_predict_config
+    from runner.inference import InferenceRunner
+    from opendde.utils.seed import seed_everything
+
+    jp = Path(a.job).resolve()
+    job = _abs_paths(json.loads(jp.read_text())[0], jp.parent)
+    out = Path(a.out)
+    (out / "dump").mkdir(parents=True, exist_ok=True)
+    cfg = build_predict_config(out_dir=str(out / "dump"), dtype="fp32", device="cpu", model_name="opendde_v2",
+                               load_checkpoint_path=a.ckpt, trimul_kernel="torch", triatt_kernel="torch",
+                               enable_tf32=False, use_msa=bool(a.msa), cycle=10, step=200, sample=5)
+    rnr = InferenceRunner(cfg)
+    got = []
+    h = rnr.model.confidence_head.register_forward_hook(
+        lambda m, args, kwargs, output: got.append({"args": _detach(args), "kwargs": _detach(kwargs),
+                                                    "output": _detach(output)}), with_kwargs=True)
+    seed_everything(seed=a.seed, deterministic=rnr.configs.deterministic)
+    t0 = time.time()
+    rnr.predict_job(job, a.seed)
+    h.remove()
+    torch.save(got[-1] if got else None, out / f"conf_seed{a.seed}.pt")
+    print(f"[up_capture] {job['name']} seed {a.seed}: {len(got)} head calls, {time.time() - t0:.0f} s", flush=True)
+    return 0 if got else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
