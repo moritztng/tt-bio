@@ -118,7 +118,7 @@ fi
 # Quality tier B (PHASES=quality, kestrel-quality QUALITY-PLAN.md): the same CLI and recipe as the references on the
 # FoldBench cases, arm gpu on CASES seeds and gpu_self on the self-test seeds, one process per GPU taking (case, arm)
 # jobs in CASES order (interleaved sets, cheap first) through claim dirs. Needs $Q/quality = qb2 ~/mol1-quality/inputs
-# + KCASES.json (Kestrel CASES.json). SHARD=i/n keeps every n-th job for a split across boxes. Output is upstream's
+# + KCASES.json (Kestrel CASES.json); an optional DONE.txt ("<arm> <case>" lines) skips jobs already landed. SHARD=i/n keeps every n-th job for a split across boxes. Output is upstream's
 # layout quality/arms/<arm>/<case>/seed_<s>/predictions/, which kq_grade.py reads.
 if [ $PHASES = quality ]; then
   QI=$Q/quality; QB=$B/quality; mkdir -p $QB/arms; rm -rf $QB/.claim
@@ -129,12 +129,14 @@ d = Path(sys.argv[1]); i, n = map(int, sys.argv[2].split("/"))
 idx, kc = json.loads((d / "INDEX.json").read_text()), json.loads((d / "KCASES.json").read_text())
 flag = {"default": "", "use_msa_false": "--use_msa false", "use_template_true": "--use_template true",
         "use_rna_msa_true": "--use_rna_msa true", "ligand_as_smiles": "", "ligand_as_sdf_file": ""}  # ligand_as_*: in the input bytes
+done = set(map(tuple, (l.split() for l in (d / "DONE.txt").read_text().splitlines()))) if (d / "DONE.txt").exists() else set()
 jobs = []
 for c in sorted(kc["paired"], key=lambda c: c["order"]):
     if c["id"] not in idx["cases"]:
         print(f"skip {c['id']}: no input ({str(idx.get('failed', {}).get(c['id'], '-')).strip().splitlines()[-1]})", file=sys.stderr); continue
     f = " ".join(flag[r] for r in idx.get("recipes", {}).get(c["id"], "default").split("+"))
     for arm, seeds in (("gpu", kc["seeds"]), ("gpu_self", kc["seeds_self_test"])):
+        if (arm, idx["cases"][c["id"]][:-5]) in done: continue  # landed on qb2 by an earlier session
         jobs.append(f"{idx['cases'][c['id']]} {arm} {','.join(map(str, seeds))} {f}")
 print("\n".join(j for k, j in enumerate(jobs) if k % n == i))
 PY
