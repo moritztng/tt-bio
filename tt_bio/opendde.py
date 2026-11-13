@@ -513,12 +513,12 @@ def route_opendde_weights(state_dict):
 # 101-104, 44 paired folds each (t1h): normal PASS, same-seed top pose median 0.572 A (A/A floor 1.907 A), CA-lDDT
 # -0.0013 [-0.0032, +0.0001], docking 25 -> 24; fast PASS, top pose median 0.624 A (floor 2.240 A), CA-lDDT -0.0001
 # [-0.0010, +0.0007], docking 26 -> 26. The 11-set (515-791 tokens) never reaches it.
-# Wormhole normal runs the trunk's matmuls at HiFi2 (trunk_hifi2, over the family's trunk_hifi3); it reaches the pair
-# transition too, whose ws_swiglu takes the caller's fidelity. Galaxy chip, 1000 MHz, separate-process ABBA, 4 warm folds
-# per arm (spd-m-opendde th2p, 2026-10-21): normal 608 127.1 -> 124.6 s, 288 -0.33 s. WH 11-set normal grade, shipped set
-# vs + trunk_hifi2, seeds 109-112, 44 paired folds (th2g): PASS, same-seed top pose median 0.216 A (A/A floor 1.330 A),
-# CA-lDDT +0.0006 [+0.0002, +0.0013], DockQ +0.0033 [+0.0004, +0.0068], docking 26 -> 26; the confidence head reads ipTM
-# -0.018 [-0.048, -0.002] and pLDDT -0.0014. Wormhole fast takes it too. It was dropped 10-22 because the 608 fast set
+# Normal runs the trunk's matmuls at HiFi3 (the family's trunk_hifi3), not HiFi2. trunk_hifi2 took 2.5 s off WH 608
+# (spd-m-opendde th2p) but moved the confidence head: WH 11-set grade th2g ipTM -0.018 [-0.048, -0.002]. Once it went
+# Blackhole-only (`hifi2_allowed`, 11-07) Blackhole normal was the one arm still running it, and there it put 9W3L seeds
+# 42 and 2024 in a low-ipTM mode (ipTM 0.20 vs 0.79 at HiFi3, pTM 0.61 vs 0.75) and failed a graded subset
+# (kestrel-bhconf, 2026-11-13).
+# Fast takes trunk_hifi2. It was dropped 10-22 because the 608 fast set
 # hung 15 of 54 processes with it; the hang was bmm_res's transposed-a call at HiFi2, which fast now runs at HiFi3
 # (bres_ta_hifi3). With both, 0 of 12 processes hung (cold + 6 warm each) and fast 608 read 111.7 s against 114.2 s for
 # the set without them (Galaxy chips, 1000 MHz, spd-m-opendde bta, 2026-10-24). WH 11-set fast grade, shipped set vs +
@@ -562,8 +562,16 @@ PACKER = frozenset({"ws_psilu"}) | T1_PSIG
 # model (WH Galaxy chip, 1000 MHz, 2026-11-12): 256 tokens 50.75 -> 49.93 s, 512 tokens 143.54 -> 143.15 s, every sample
 # 0.05-0.18 A CA from its same-seed counterpart (seed floor 0.23 A at 256, 0.44 A at 512).
 WH_APB = frozenset({"apb_cat"})
-NORMAL_LEVERS = (_FAMILY_NORMAL | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
-                 | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2",
+# Both chips store the fp32 diffusion's conditioned pair bf16 (dit_z16) and Wormhole reads the DiT's cached pair-bias
+# masks bf16 (dit_mask16; Blackhole ignores it). At 1924 structural tokens (1024 residues) the fp32 pair, its LN and 24
+# fp32 masks pushed trunk and DiT tensors to row blocks and the host. Float64 replay of the 7zj4 DiT (dit_narrow.py),
+# rel |a_out error| at 80-120 A: shipping 1.88e-2, both 1.8e-2. c_z 512 model, same chip, 1000 MHz (kestrel-wh1024pc,
+# 2026-11-12/13): WH 1024 warm 1288.7 -> 1187.5 s, top sample 0.17-0.29 A CA from base (floor 1.43 A); BH 512 warm
+# 79.37 -> 79.23 s, 7zj4 top sample 0.29 A. WH 11-set normal grade (44 paired folds): every metric's shift inside its A/A
+# floor (dockq -0.0020 vs 0.0142), top pose median 0.115 A, docking 25 -> 25.
+PAIR16 = frozenset({"dit_z16", "dit_mask16"})
+NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
+                 | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram",
                     "transition_b8", "ws_b8_plain", "trimul_t1_c512"} | WH_APB)
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # routes (trimul_bres_bh, trimul_t1_2g), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
@@ -846,6 +854,12 @@ class OpenDDE:
             import tt_bio.tenstorrent as _TTd
             _TTd.require_trace_region("fold(trace=True)")
         P = self._protenix
+        # The fold-start hook Protenix.fold runs: a new shape signature starts on an empty program
+        # cache (ttnn 0.68's colliding program hash), and a fold after one DRAM refused starts on an
+        # evicted heap. Without it a warm 1024 repeat on Wormhole entered the trunk with 0.82 GiB
+        # more resident than the cold fold (round 0's kernel binaries and trimul width copies) and
+        # ran ~90 s slower.
+        _T.program_cache_for(_T.input_shapes(feats), P.dev)
         # Upstream centres every reference conformer and turns it by a seeded random rotation.
         feats = place_ref_conformers(feats, seed)
         ifd = build_structural_token_features(feats)

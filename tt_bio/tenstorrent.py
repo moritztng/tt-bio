@@ -896,6 +896,11 @@ _FAST_MODE = False
 #                   token DiT (bf16, or fp32 in normal mode) and the atom encoder's 16-wide z term, which is all
 #                   that is downloaded, instead of an fp32 download, two host LNs and a re-upload. Device LN and W_z
 #                   in the DiT's dtype, so outputs move.
+#   dit_z16         an fp32 diffusion stores its conditioned pair (`Protenix._diffusion_pair_cond`) and the token DiT's
+#                   LN(pair) bf16, accumulating fp32; each block's pair-bias projection still writes the DiT's dtype
+#                   (the cached mask's format is `dit_mask*`'s). At 1924 structural tokens the two fp32 pairs are
+#                   3.8 GB each. The pair carries no absolute position: float64 replay of the 7zj4 DiT moves a_out
+#                   1.78e-2 vs shipping's 1.88e-2 at 80-120 A (perf/kestrel/diffcost/dit_narrow.py ship+z16).
 #   pair_block      RFD4's pair transition (LayerNorm, fc1 + bias, ReLU, fc2 + bias) as one `pair_relu` program with
 #                   bfp8 weights, the only form whose weights fit L1 at c_z 384 / hidden 768; the hidden never leaves
 #                   the core. 512 tokens 6.20 -> 3.85 ms a call against the fast set's composed path, error vs
@@ -970,7 +975,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-           "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace")
+           "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -986,7 +991,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -7472,8 +7477,12 @@ def _l1_out_narrow(key) -> None:
 # the DRAM linear. Scoped to the single-block contractions where the identical accumulation order
 # was verified: kt == 8 above, and kt == 12 (OpenDDE's c_z=384 trimul output projections,
 # [1,736,736,384] x [384,384], `torch.equal` against the shipped call, perf/wh-opendde/oproj384.py).
+# kt == 16 is the c_z 512 trimul output projection, where the DRAM linear runs at a quarter of roof
+# at 1024 tokens. NOT bit-exact (K_block 8 folds the contraction in two), and no closer to or
+# further from float64: on a Wormhole chip at 1000 MHz, [1,1024,1024,512] x [512,512] HiFi4,
+# 36.49 -> 14.15 ms at rel RMS 0.00291 -> 0.00289 against float64 (perf/kestrel/pp512_sweep.py).
 PAIR_PROJ_MINIMAL_MATMUL = True
-_PAIR_PROJ_MM_KT = frozenset({8, 12})
+_PAIR_PROJ_MM_KT = frozenset({8, 12, 16})
 _PAIR_PROJ_MM = os.environ.get(
     "TT_BIO_PAIR_PROJ_MM", "1" if PAIR_PROJ_MINIMAL_MATMUL else "0") == "1"
 
@@ -13986,8 +13995,10 @@ class AttentionPairBias(Module):
                 x, weight=self.z_norm_weight, bias=self.z_norm_bias, epsilon=1e-5,
                 compute_kernel_config=self.compute_kernel_config,
             )
+            # The bias at the module's dtype even from a bf16-stored z (`dit_z16`); otherwise z's dtype already is.
             x = ttnn.linear(
                 x, self.z_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN,
+                dtype=self.dtype,
             )
             return ttnn.permute(x, (0, 3, 1, 2))
 
@@ -15093,26 +15104,37 @@ class Transition(Module):
         b8 = weight_dtype == ttnn.bfloat16
         self.norm_weight = self.torch_to_tt("norm.weight", dtype=weight_dtype)
         self.norm_bias = self.torch_to_tt("norm.bias", dtype=weight_dtype)
-        self._fc = {on: tuple(self.torch_to_tt(f"fc{i}.weight", dtype=ttnn.bfloat8_b if on else weight_dtype)
-                              for i in (1, 2, 3))
-                    for on in ({lever("transition_b8"), lever_built("transition_b8")} if b8 else {False})}
+        # Uploaded on first read, per weight set: a pair transition that `transition_ws` serves reads only its
+        # own `_ws` copy, so eager originals were a second device copy of every weight it holds (OpenDDE WH
+        # normal at c_z 512: ~3.3 MiB bfp8 per transition, ~16 MiB/bank over a Kestrel fold, enough to push the
+        # second 1024 fold's refiner trimul onto the host). Only the row-blocked fallback and the single track
+        # read them.
+        self._fc = dict.fromkeys({lever("transition_b8"), lever_built("transition_b8")} if b8 else {False})
+        self._fc_dtype = weight_dtype
         self._w12 = {}
 
     @property
     def _hidden_b8(self) -> bool:
         return lever("transition_b8") if len(self._fc) > 1 else next(iter(self._fc))
 
+    def _fc_weights(self) -> tuple:
+        b8 = self._hidden_b8
+        if self._fc[b8] is None:
+            self._fc[b8] = tuple(self.torch_to_tt(f"fc{i}.weight", dtype=ttnn.bfloat8_b if b8 else self._fc_dtype)
+                                 for i in (1, 2, 3))
+        return self._fc[b8]
+
     @property
     def fc1_weight(self):
-        return self._fc[self._hidden_b8][0]
+        return self._fc_weights()[0]
 
     @property
     def fc2_weight(self):
-        return self._fc[self._hidden_b8][1]
+        return self._fc_weights()[1]
 
     @property
     def fc3_weight(self):
-        return self._fc[self._hidden_b8][2]
+        return self._fc_weights()[2]
 
     def _fc12_weight(self):
         """fc1|fc2 interleaved for the fc12g kernel, built on first use; None unless `swiglu_fc12g` is on (and

@@ -9,7 +9,8 @@
 # `wh.sh <G> solo` is for a chip set JapanFold will not recall (a reserve, or chips flocked by hand): each session runs
 # all NEED rounds between its two controls and the leader runs the next size itself instead of queueing a gang. WH_SIZES
 # limits which sizes this box runs (default all three).
-# Measured tree = gate/tree, a shallow git clone of conf/kestrel (its sha goes on every line). Files 700 (embargo).
+# Measured tree = gate/tree (or gate/tree.<size>), a shallow git clone of conf/kestrel (its sha goes on every line).
+# Files 700 (embargo).
 set -u
 K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 SOLO=${2:-} MAXG=${MAXG:-60}
 SIZES=${WH_SIZES:-256 512 1024}  # a box can be given a subset (a 2-chip reserve per size, 11-12)
@@ -25,6 +26,9 @@ fi
 say() { echo "$(date -u +%FT%TZ) g$G $*" >> $O/wh.log; }
 s=; for x in $SIZES; do [ -f $O/DONE-$x ] || { s=$x; break; }; done
 [ -n "$s" ] || { say "nothing left"; exit 0; }
+# A size can be pinned to its own tree: gate/tree.<size> -> tree-<sha> (D-ko-193: 1024 on a dfree tree while the
+# 256/512 cells keep the tree they were measured on). Its lines carry that sha, and pooled() counts only those.
+[ -e $K/tree.$s ] && T=$(readlink -f $K/tree.$s)
 [ "$(stat -c %s $K/opendde_v2_rc_bf16.pt)" = 2043741899 ] || { say "checkpoint incomplete"; exit 4; }
 S=$O/g$G; mkdir -p $S
 say "start size $s chips $CHIPS tree $(git -C $T rev-parse --short HEAD) session $S"

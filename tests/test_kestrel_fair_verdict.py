@@ -69,7 +69,7 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
         {"kind": "warm", "size": s, "predictions": 1, "wall_s": 2.0, "arm": "a", "batch": 1, "session": "s",
          "gpu": "NVIDIA B200"}) + "\n" for s in V.SIZES for _ in range(5)))
     monkeypatch.setattr(sys, "argv", ["v", "--runs", str(runs), "--state", str(st), "--repo", str(REPO),
-                                     "--engine-floor", sha])
+                                     "--engine-floor", f"bh={sha}", f"wh={sha}"])
     V.main()
     v = json.loads((st / "VERDICT.json").read_text())
     c = v["sizes"]["512"]
@@ -226,3 +226,38 @@ def test_pooled_short_sessions(tmp_path, monkeypatch):
     assert c["chip_ids"] == sorted(g * 10 + i for g in (1, 2, 3) for i in range(8))
     assert [p["factor"] for p in c["pool"]] == [f1, f2, f1]
 
+
+
+def test_concurrent_boxes(tmp_path, monkeypatch):
+    """D-ko-214: four 2-chip solo sessions on four boxes sum to one 8-chip cell only while their Kestrel legs overlap;
+    each keeps its own control charge, and a box whose leg misses the common stretch stays out."""
+    V = load()
+    monkeypatch.setattr(V.M, "on_main", lambda sha, repo, ref: True)
+    lines = []
+    for host, h, b in (("b1", 1, 60.0), ("b2", 1, 66.0), ("b3", 1, 60.0), ("b4", 1, 60.0), ("b5", 5, 60.0)):
+        lines += [tt_round("s", 1024, 100.0, 1000, part="wh", chips=2, host=host, chip_ids=[6, 24],
+                           raw=f"/o/g{host}/kestrel-1024-pool", t=f"2026-11-11T0{h}:0{i}:00Z") for i in range(6)]
+        lines += [r | {"raw": f"/o/g{host}/" + r["raw"].rsplit("/", 1)[1], "part": "wh", "board_type": None,
+                       "aiclk_mhz": 1000, "host": host,
+                       "t": r["t"].replace("T00", f"T0{h - 1}").replace("T02", f"T0{h + 1}")} for r in controls("s", b=b)]
+    src = tmp_path / "r.jsonl"
+    src.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    void, charge = V.control_voids([str(src)])
+    assert not void
+    rule = lambda r, arch: void.get(r.get("raw")) or V.check(r, arch)  # noqa: E731
+    ok = lambda r: V.M.admit(r | {"chips": 8}, ".", V.MODEL, V.REF, rule, V.BH_BOARDS)[1] is None  # noqa: E731
+    runs = V.concurrent_lines(V.pool_lines([str(src)], void, charge, tmp_path / "p.jsonl"), ok)
+    tt, rej = V.M.tt_side([str(runs)], ".", V.MODEL, V.REF, rule, V.BH_BOARDS,
+                          scale=lambda r: r.get("control_factor", 1.0))
+    c = V.charged(tt["wh"][1024], charge)
+    f2 = round(60 / 66, 4)
+    assert c["chips"] == 8 and c["rounds"] == 6 and c["host"] == "b1+b2+b3+b4"
+    assert [b["control_factor"] for b in c["concurrent"]] == [1.0, f2, 1.0, 1.0]
+    assert c["predictions_per_s_measured"] == 0.08 and c["predictions_per_s"] == round(0.02 * (3 + f2), 6)
+    assert rej["2 WH chips"] == 30  # every 2-chip session round is still rejected on its own
+    V.M.MIN_WH_CHIPS, old = 10, V.M.MIN_WH_CHIPS  # four boxes x 2 chips cannot make a 10-chip cell
+    try:
+        assert "concurrent" not in "".join(open(V.concurrent_lines(V.pool_lines([str(src)], void, charge,
+                                                                                 tmp_path / "q.jsonl"), ok)))
+    finally:
+        V.M.MIN_WH_CHIPS = old
