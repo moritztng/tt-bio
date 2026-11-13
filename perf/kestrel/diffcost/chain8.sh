@@ -13,7 +13,7 @@ while :; do
   $B active $C --except $OWN >/dev/null 2>&1 || { [ $(date +%s) -ge $s ] && break; }
   sleep 60
 done
-L=$(readlink -f $(ls $HOME/spd_*_card$C.lock $HOME/spd_*_chip$C.lock 2>/dev/null | head -1))
+L=$(cardlock $C)
 ( flock -w 1800 9 || exit 75
   cd tree-f && TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$OWN PYTHONPATH=$PWD \
     timeout 600 $K/ttbio-venv/bin/python perf/kestrel/diffcost/addcmul_probe.py ) 9> "$L" > probe.log 2>&1
