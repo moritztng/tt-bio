@@ -20,7 +20,8 @@ run $O/n opendde-v2 7zj4-assembly1 "--diffusion_samples 5 --checkpoint $K/drop/o
 for m in opendde protenix-v2; do run $O/reg-$m $m 7wii-assembly1 "--diffusion_samples 5"; done
 python3 ~/spd/feed/book.py rm $OWN
 bash $T/perf/kestrel/diffprec/grade.sh $O/n $D/x3/n
-(cd $HOME/mol1-quality && $FB $T/perf/kestrel/diffprec/lddt.py 7zj4-assembly1 new=$O/n ship=$D/x3/n)
+# lddt.py caches graded CIFs by file name under lddt-work/<arm>, so the arm is named for the tree; OST is in fb's bin.
+(cd $HOME/mol1-quality && PATH=$(dirname $FB):$PATH $FB $T/perf/kestrel/diffprec/lddt.py 7zj4-assembly1 dc-${O##*-}=$O/n)
 for m in opendde protenix-v2; do echo "== reg $m new vs ship (767f2cd2d) s42"; $FB -I $T/perf/kestrel/diffprec/reg_struct.py $D/reg/$m-fix $O/reg-$m 42 42; done
 for f in $(cd $O/n && find . -name '*_sample_*.cif' | sort); do cmp -s $O/n/$f $D/x3/n/$f && echo "same $f" || echo "diff $f"; done
 echo "$(date -u +%FT%TZ) ACC-DONE"
