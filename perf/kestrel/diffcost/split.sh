@@ -13,6 +13,7 @@ HARN=$HOME/.coworker/wt/kestrel-fair-tt/perf/mol1/fair/run.py
 OWN=fleet-kestrel-diffcost; B="python3 $HOME/spd/feed/book.py"
 export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
 mkdir -p $O; exec >> $O/arm.log 2>&1
+. "$(dirname "$0")/cardok.sh"
 echo "tree $(git -C $T rev-parse --short HEAD) new ${TN:+$(git -C $TN rev-parse --short HEAD)} card $C arms $ARMS rounds $R $(date -u +%FT%TZ)"
 while :; do
   read s e < <($B add $OWN $C 3600 --note "kestrel-diffcost 512 split")

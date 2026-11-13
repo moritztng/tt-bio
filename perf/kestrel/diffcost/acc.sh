@@ -9,6 +9,7 @@ T=$(readlink -f ${1:?tree}); C=${2:?card}; W=${3:-}
 cd $HOME/conf/kestrel/diffcost; K=$HOME/conf/kestrel; D=$K/diffprec; OWN=fleet-kestrel-diffcost
 export TT_BIO=$K/ttbio-venv/bin/tt-bio; R=$T/perf/mol1_quality/run_tt.sh; FB=$HOME/mol1-quality/env/fb/bin/python
 O=$PWD/acc-$(git -C $T rev-parse --short HEAD); mkdir -p $O; exec >> $O/acc.log 2>&1
+. "$T/perf/kestrel/diffcost/cardok.sh"
 [ -z "$W" ] || until grep -q SPLIT-DONE $W 2>/dev/null; do sleep 30; done
 echo "$(date -u +%FT%TZ) tree $(git -C $T rev-parse --short HEAD) card $C booked $(python3 ~/spd/feed/book.py add $OWN $C 2700 --note 'kestrel-diffcost accuracy+regression')"
 run() { # OUT MODEL CASE ARGS
