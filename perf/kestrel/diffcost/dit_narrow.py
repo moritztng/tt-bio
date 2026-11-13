@@ -38,6 +38,11 @@ ARMS = {
     # 7f3d1884a: the recentred `_sdpa32_fused` at HiFi2, Q and P read at 7 bits by the score and PV matmuls.
     "ship+hifi2": {**SHIP, "sites": {**SHIP["sites"], "q": trunc7, "p": trunc7}},
     "ship+hifi2-recentre": {**SHIP, "recentre": False, "sites": {**SHIP["sites"], "q": trunc7, "p": trunc7}},
+    # The recentre as a rescale, o (2 - P1): no V read. Alone (float64 but the probabilities) and in the shipping DiT.
+    "probs_bf16+recentre": dict(softmax=E.SOFTMAX["probs_bf16"], recentre=True),
+    "probs_bf16+scale": dict(softmax=E.SOFTMAX["probs_bf16"], recentre="scale"),
+    "ship~scale": {**SHIP, "recentre": "scale"},
+    "ship+hifi2~scale": {**SHIP, "recentre": "scale", "sites": {**SHIP["sites"], "q": trunc7, "p": trunc7}},
 }
 
 

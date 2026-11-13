@@ -20,7 +20,8 @@ def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False, site
     """D carries DIT_BLOCKS, DIT_HEAD_DIM, DIT_N_HEADS and _w. rnd, if given, rounds every stored tensor to a device
     format; accumulation stays float64. sites overrides rnd per site (SITES). softmax, if given, replaces the
     attention's float64 softmax over the last axis (to model a device normalisation). recentre adds (1 - P1) v_i to
-    P V with P the probabilities as used: the error left is sum_j dp_ij (v_j - v_i)."""
+    P V with P the probabilities as used: the error left is sum_j dp_ij (v_j - v_i). recentre="scale" multiplies P V
+    by (2 - P1) instead, first order in 1 - P1 of dividing by P1: the error left is sum_j dp_ij (v_j - o_i)."""
     nbk, hd, nh = D.DIT_BLOCKS, D.DIT_HEAD_DIM, D.DIT_N_HEADS
     NT = a_h.shape[0]
     ident = lambda t: t  # noqa: E731
@@ -52,7 +53,9 @@ def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False, site
         V = lin(an, A + "attention.linear_v.weight", at="qkv").reshape(NT, nh, hd).permute(1, 0, 2)
         P = R["p"]((softmax or (lambda x: torch.softmax(x, -1)))(torch.einsum("hid,hjd->hij", Q, K) / hd ** 0.5 + bias))
         o = torch.einsum("hij,hjd->hid", P, V)
-        if recentre:
+        if recentre == "scale":
+            o = o * (2.0 - P.sum(-1, keepdim=True))
+        elif recentre:
             o = o + (1.0 - P.sum(-1, keepdim=True)) * V
         o = R["o"](o)
         o = R["mid"](o.permute(1, 0, 2).reshape(NT, nh * hd)
