@@ -12,7 +12,8 @@ import torch.nn.functional as F
 #   qkv  q, k, v                      o    the attention output (after the recentre)
 #   mid  o * gate and the swiglu product   out  the two output projections (W_o, linear_nobias_b)
 #   s    the s-path terms (adaLN scale/shift, sigmoid gates)   res  the residual stream (the gated adds)
-SITES = ("w", "act", "qkv", "o", "mid", "out", "s", "res")
+#   q    q once more, as the score matmul reads it    p    the probabilities as the PV matmul reads them
+SITES = ("w", "act", "qkv", "o", "mid", "out", "s", "res", "q", "p")
 
 
 def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False, sites=None):
@@ -46,10 +47,10 @@ def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False, site
         if extra is not None:
             bias = bias + extra.double().unsqueeze(0)
         an = adaln(a_h, s_h, A + "layernorm_a.")
-        Q = lin(an, A + "attention.linear_q.weight", A + "attention.linear_q.bias", "qkv").reshape(NT, nh, hd).permute(1, 0, 2)
+        Q = R["q"](lin(an, A + "attention.linear_q.weight", A + "attention.linear_q.bias", "qkv")).reshape(NT, nh, hd).permute(1, 0, 2)
         K = lin(an, A + "attention.linear_k.weight", at="qkv").reshape(NT, nh, hd).permute(1, 0, 2)
         V = lin(an, A + "attention.linear_v.weight", at="qkv").reshape(NT, nh, hd).permute(1, 0, 2)
-        P = (softmax or (lambda x: torch.softmax(x, -1)))(torch.einsum("hid,hjd->hij", Q, K) / hd ** 0.5 + bias)
+        P = R["p"]((softmax or (lambda x: torch.softmax(x, -1)))(torch.einsum("hid,hjd->hij", Q, K) / hd ** 0.5 + bias))
         o = torch.einsum("hij,hjd->hid", P, V)
         if recentre:
             o = o + (1.0 - P.sum(-1, keepdim=True)) * V

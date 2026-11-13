@@ -15,6 +15,14 @@ from dit_ref import dit  # noqa: E402
 
 bf = lambda t: t.to(torch.bfloat16).double()  # noqa: E731
 f32 = lambda t: t.to(torch.float32).double()  # noqa: E731
+
+
+def trunc7(t):
+    """Keep 7 significant bits (hidden + 6), truncated: what a HiFi2 matmul reads of its in0 operand (srcB)."""
+    i = t.to(torch.float32).view(torch.int32)
+    return (i & ~((1 << 17) - 1)).view(torch.float32).double()
+
+
 # The shipping BH normal DiT (fp32, dit_mm16 + dit_qkv16 + dit_sdpa32, recentred): linear weights, adaLN outputs,
 # q/k/v and the gated products bf16; the `_sdpa32` probabilities bf16 (its exps CB); its output, the projections,
 # the s path and the residual stream fp32. Each candidate narrows one more site of it.
@@ -27,6 +35,9 @@ ARMS = {
     "ship+out16": {**SHIP, "sites": {**SHIP["sites"], "out": bf}},
     "ship+s16": {**SHIP, "sites": {**SHIP["sites"], "s": bf}},
     "ship+res16": {**SHIP, "sites": {**SHIP["sites"], "res": bf}},
+    # 7f3d1884a: the recentred `_sdpa32_fused` at HiFi2, Q and P read at 7 bits by the score and PV matmuls.
+    "ship+hifi2": {**SHIP, "sites": {**SHIP["sites"], "q": trunc7, "p": trunc7}},
+    "ship+hifi2-recentre": {**SHIP, "recentre": False, "sites": {**SHIP["sites"], "q": trunc7, "p": trunc7}},
 }
 
 
