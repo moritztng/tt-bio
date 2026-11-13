@@ -1,4 +1,4 @@
-"""Structure deviation of a lever arm against its base arm, same seed, same chip (wh_pool.sh phase A layout).
+"""Structure deviation of a lever arm against its base arm, same seed, same chip (wh_pool.sh phase A or L layout).
 Per size and seed: the base arm's top-ranked sample vs the lever arm's top-ranked sample, CA RMSD after Kabsch over all
 protein CA (atom order is the same input's), plus whether the two arms' coordinates are identical.
   <python with biotite> -I ab_struct.py <ab_dir>/<base_sha> <ab_dir>/<lever_sha> [out.json]"""
@@ -25,7 +25,7 @@ def ca(p):
 
 
 res = {}
-for a_size in sorted(Path(sys.argv[1]).glob("A-*/")):
+for a_size in sorted(Path(sys.argv[1]).glob("[AL]-*/")):
     b_size = Path(sys.argv[2]) / a_size.name
     ta, tb = top(a_size), top(b_size)
     for seed in sorted(set(ta) & set(tb)):
