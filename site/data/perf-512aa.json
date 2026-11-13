@@ -1,6 +1,6 @@
 {
   "schema": 3,
-  "updated": "2026-11-12",
+  "updated": "2026-11-13",
   "title": "TT-Bio benchmarks: biomolecular structure prediction, design and binding affinity on Tenstorrent hardware",
   "subtitle": "Nine structure-prediction models, four binder-design models and one binding-affinity model at 512 residues, measured on Tenstorrent Blackhole and on NVIDIA H200, B200 and A100.",
   "notes": [
@@ -469,12 +469,12 @@
           "when": "2026-11-12T12:29:32Z",
           "parity": "Passes all 4 release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 21.497,
+            "s_per_fold": 20.93,
             "n": 4,
-            "spread_pct": 7.72,
+            "spread_pct": 1.69,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 0952bd62c, ttnn 0.68.0, qb1 p150a card 1",
-            "when": "2026-11-12T12:33:30Z"
+            "versions": "tt-bio main 1051233cf, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-11-13T01:04:35Z"
           }
         },
         "h200": {
@@ -751,12 +751,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 7.24,
+          "s_per_fold": 7.032,
           "n": 4,
-          "spread_pct": 2.53,
+          "spread_pct": 1.69,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main 1121d5440, ttnn 0.68.0, qb1 p150a card 1",
-          "when": "2026-11-06T03:31:29Z",
+          "versions": "tt-bio main 1051233cf, ttnn 0.68.0, qb1 p150a card 0",
+          "when": "2026-11-13T01:23:08Z",
           "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 6.826,
@@ -1411,13 +1411,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.0444,
+            "s_per_batch": 0.05238,
             "n": 7,
-            "spread_pct": 43.6,
+            "spread_pct": 33.89,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 597079b10, ttnn None, qb1 p150a card 0",
-            "when": "2026-11-06T04:16:45Z",
+            "versions": "tt-bio main 00474ee92, ttnn None, qb1 p150a card 2",
+            "when": "2026-11-13T05:41:23Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.06006,
@@ -1586,13 +1586,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.11663,
+            "s_per_batch": 0.09234,
             "n": 7,
-            "spread_pct": 29.46,
+            "spread_pct": 30.47,
             "batch": 1,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main ef159a110, ttnn None, qb1 p150a card 0",
-            "when": "2026-11-12T05:55:06Z",
+            "versions": "tt-bio main 00474ee92, ttnn None, qb1 p150a card 2",
+            "when": "2026-11-13T05:44:03Z",
             "fast": {
               "s_per_batch": 0.09516,
               "n": 7,
@@ -1745,13 +1745,13 @@
             "when": "2026-11-06T05:19:07Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
-              "s_per_batch": 0.05988,
+              "s_per_batch": 0.05845,
               "n": 7,
-              "spread_pct": 2.81,
+              "spread_pct": 5.49,
               "batch": 7,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 597079b10, ttnn None, qb1 p150a card 0",
-              "when": "2026-11-06T05:20:04Z"
+              "versions": "tt-bio main 1051233cf, ttnn None, qb1 p150a card 0",
+              "when": "2026-11-13T00:49:54Z"
             }
           },
           "h200": {
