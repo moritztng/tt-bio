@@ -118,9 +118,27 @@ def test_rounded_attention_weights_shift_tokens_by_radius_and_recentring_removes
     assert r2 < 1.5 * c2 and r2 < r / 4
 
 
+def test_renormalising_by_the_rounded_weights_is_as_flat_as_the_recentre():
+    """The engine's form, (w~ v)(2 - sum_j w~_ij): first order in the complement of dividing by sum_j w~_ij, which
+    leaves sum_j dw_ij (v_j - o_i). Flat in radius like the recentre, within 1e-6 of the division, and no V read."""
+    torch = pytest.importorskip("torch")
+    rad, v, w = _attention_case()
+    exact = w @ v
+    wr = w.to(torch.bfloat16).double()
+    s = wr.sum(-1, keepdim=True)
+    got = (wr @ v) * (2.0 - s)
+    rec = ((wr @ v) + (1.0 - s) * v - exact).norm(dim=1)
+    err = (got - exact).norm(dim=1)
+    c, r = _centre_rim(rad, err)
+    assert r < 1.5 * c
+    assert float(err.mean()) < 1.5 * float(rec.mean())
+    assert float(((got - (wr @ v) / s).norm(dim=1) / exact.norm(dim=1)).max()) < 1e-5
+
+
 def test_recentre_pad_lane_recipe_equals_the_formula():
     """`_recentre`'s device recipe on head-layout lanes: V's first pad lane is 1 (qkv bias), so the attention output's
-    pad lane is sum_j w_ij; (1 - o) @ E with E[d, :d] = 1 broadcasts its complement over the head lanes."""
+    pad lane is sum_j w_ij; (1 - o) @ E with E[d, :d] = 1 broadcasts its complement over the head lanes, and
+    o + c o leaves the pad lanes as they were."""
     torch = pytest.importorskip("torch")
     rad, v, w = _attention_case(n=200)
     d, P = v.shape[1], 64
@@ -130,15 +148,16 @@ def test_recentre_pad_lane_recipe_equals_the_formula():
     o = wr @ vp
     e = torch.zeros(P, P, dtype=torch.float64)
     e[d, :d] = 1.0
-    got = o + ((1.0 - o) @ e) * vp
-    want = wr @ v + (1.0 - wr.sum(-1, keepdim=True)) * v
+    got = o + ((1.0 - o) @ e) * o
+    want = (wr @ v) * (2.0 - wr.sum(-1, keepdim=True))
     assert torch.allclose(got[:, :d], want, rtol=0, atol=1e-12)
+    assert torch.equal(got[:, d:], o[:, d:])
 
 
 def test_recentre_on_concatenated_heads_equals_the_per_head_formula():
     """The same recipe on the concatenated heads `_qkvf` writes, [N, H*P], through `enable_recentre`'s select
     [H*P, 32] and broadcast [32, H*P] (their product is block-diagonal E): every head gets
-    o_h + (1 - sum_j w_hij) v_h, and no head reads another head's ones lane."""
+    o_h (2 - sum_j w_hij), and no head reads another head's ones lane."""
     torch = pytest.importorskip("torch")
     H, P = 3, 64
     heads = [_attention_case(n=200) for _ in range(H)]
@@ -150,7 +169,7 @@ def test_recentre_on_concatenated_heads_equals_the_per_head_formula():
         w = (w * (1.0 + 0.01 * h)).to(torch.bfloat16).double()  # a different complement per head
         vp[:, h * P:h * P + d], vp[:, h * P + d] = v, 1.0
         o[:, h * P:(h + 1) * P] = w @ vp[:, h * P:(h + 1) * P]
-        want.append(w @ v + (1.0 - w.sum(-1, keepdim=True)) * v)
+        want.append((w @ v) * (2.0 - w.sum(-1, keepdim=True)))
     e = torch.zeros(P, P, dtype=torch.float64)
     e[d, :d] = 1.0
     sel = torch.zeros(H * P, 32, dtype=torch.float64)
@@ -159,6 +178,6 @@ def test_recentre_on_concatenated_heads_equals_the_per_head_formula():
         sel[h * P + d, h] = 1.0
         bc[h, h * P:h * P + d] = 1.0
     assert torch.equal(sel @ bc, torch.block_diag(*[e] * H))
-    got = o + (((1.0 - o) @ sel) @ bc) * vp
+    got = o + (((1.0 - o) @ sel) @ bc) * o
     for h in range(H):
         assert torch.allclose(got[:, h * P:h * P + d], want[h], rtol=0, atol=1e-12)

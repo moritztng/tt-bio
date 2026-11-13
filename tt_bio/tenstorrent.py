@@ -13890,16 +13890,17 @@ class AttentionPairBias(Module):
         return self._cat_w if lever("apb_cat") or lever("dit_qkvf") else None
 
     def enable_recentre(self):
-        """Recentre the token DiT's attention on each query's own value: o_i + (1 - sum_j w_ij) v_i.
+        """Renormalise the token DiT's attention by the weights as rounded: o_i (2 - sum_j w~_ij).
 
         The token activations carry absolute position (they pool W_r r from the atoms), so V does. With
         the weights rounded to any device format (bf16 exps, tf32 matmul operands), w~ = w + dw and
         sum_j dw_ij v_j moves every token by its rounding times its distance from the centre: inter-residue
-        bonds 10x worse at the rim than at the centre. Adding (1 - sum_j w~_ij) v_i, with the sum taken by
-        the same matmul against a ones lane, leaves sum_j dw_ij (v_j - v_i), which depends only on how far
-        apart the attended tokens are. The ones lane is V's first pad lane (bias 1, weight 0); the gate and
-        output projection read pad lanes against zero weights. Float64 replay on captured DiT inputs:
-        perf/kestrel/diffprec/dit_emul.py. Call before `enable_lowp`."""
+        bonds 10x worse at the rim than at the centre. Dividing by sum_j w~_ij makes the weights sum to one,
+        which leaves sum_j dw_ij (v_j - o_i): it depends only on how far apart the attended tokens are.
+        sum_j w~_ij is 1 - c with c ~1e-3 to 1e-2, so multiplying by 1 + c is the division to c^2. The sum
+        is the same matmul against a ones lane: V's first pad lane (bias 1, weight 0); the gate and output
+        projection read pad lanes against zero weights. Float64 replay on captured DiT inputs:
+        perf/kestrel/diffprec/dit_emul.py, perf/kestrel/diffcost/dit_narrow.py (diffcost.md s6). Call before `enable_lowp`."""
         assert not self.atom_level and self.padded_head_dim > self.head_dim and self._lp is None
         P, H, d = self.padded_head_dim, self.n_heads, self.head_dim
         b = ttnn.to_torch(self.qkv_bias).float().reshape(-1)
@@ -13924,13 +13925,13 @@ class AttentionPairBias(Module):
         self._recentre_e = _RECENTRE_E[key][1:]
         self.recentre = True
 
-    def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor) -> ttnn.Tensor:
-        """o + (1 - o[..., head_dim]) * v (one fp32 addcmul), on head-layout [S, H, N, padded_head_dim] or on the concatenated
-        heads [..., H * padded_head_dim]: each head's pad-lane complement broadcast over its head lanes by
-        one matmul against [P, P], or by two through one tile of head lanes (select, then broadcast). Every
-        product is the complement times 1 plus exact zeros, so both layouts compute the same value. The
-        complement, ~1e-3, is what the matmul operand rounds, so the rounding is relative to it; rounding it
-        again in the second matmul changes nothing."""
+    def _recentre(self, o: ttnn.Tensor) -> ttnn.Tensor:
+        """o (2 - o[..., head_dim]) as one fp32 addcmul, o + c o, on head-layout [S, H, N, padded_head_dim] or on the
+        concatenated heads [..., H * padded_head_dim]: c, each head's pad-lane complement, is broadcast over its head
+        lanes by one matmul against [P, P], or by two through one tile of head lanes (select, then broadcast). Every
+        product is the complement times 1 plus exact zeros, so both layouts compute the same value. The complement,
+        ~1e-3, is what the matmul operand rounds, so the rounding is relative to it; rounding it again in the second
+        matmul changes nothing. Pad lanes get c = 0 and stay as they were."""
         if o.dtype != ttnn.float32:
             o = ttnn.typecast(o, ttnn.float32)
         d = ttnn.rsub(o, 1.0)
@@ -13943,7 +13944,7 @@ class AttentionPairBias(Module):
             c = mm(c1, bc)
             ttnn.deallocate(c1)
         ttnn.deallocate(d)
-        out = ttnn.addcmul(o, c, v, value=1.0)
+        out = ttnn.addcmul(o, c, o, value=1.0)
         ttnn.deallocate(c)
         ttnn.deallocate(o)
         return out
@@ -14413,7 +14414,7 @@ class AttentionPairBias(Module):
                 o = batched_matmul(probs, v, compute_kernel_config=self.compute_kernel_config)
                 ttnn.deallocate(probs)
             if self.recentre:
-                o = self._recentre(o, v)
+                o = self._recentre(o)
             ttnn.deallocate(q)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
@@ -14514,10 +14515,7 @@ class AttentionPairBias(Module):
                            out_dtype=ttnn.bfloat16, ckc=_DIT_QKVF_CKC))
         if self.recentre:
             # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
-            hp = self.n_heads * self.padded_head_dim
-            v = ttnn.unsqueeze(qkv[..., 2 * hp:], 1)
-            o = self._recentre(o, v)
-            ttnn.deallocate(v)
+            o = self._recentre(o)
         ttnn.deallocate(qkv)
         o = ttnn.reshape(o, (int(o.shape[0]), n, int(o.shape[3])))
         if n > seq:
