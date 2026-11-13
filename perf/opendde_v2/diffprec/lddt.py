@@ -8,7 +8,7 @@ cases come from quality's ~/conf/opendde-v2/quality/work/rows.json.
 import json, sys
 from pathlib import Path
 
-Q = Path.home() / ".coworker/wt/opendde-v2-quality/perf"
+Q = Path(__file__).resolve().parents[2]  # this tree's perf/: quality's grader is merged, its worktree is gone
 sys.path[:0] = [str(Q / "mol1_quality"), str(Q / "mol1_quality/foldbench")]
 import grade as fb  # noqa: E402
 
