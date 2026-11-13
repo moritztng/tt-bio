@@ -9,6 +9,7 @@ would. Sections:
   pool    linear_q + relu + token mean pool + the s path
   dit     the 24-block token DiT + layernorm_a
   apb     the DiT's 24 AttentionPairBias calls alone (q/k/v projection, attention, recentre), same inputs
+  apb_norec  the same with the recentre off (recentred DiTs only); apb - apb_norec is the recentre
   dec     linear_a + broadcast + atom decoder (atxD) + layernorm_q + linear_out
   step    the whole `_denoise_device_m`
 dit - apb is the DiT's adaLN, gates and transitions. Sum of sections vs step checks the split.
@@ -122,6 +123,17 @@ def split(dm, x, cond):
             o = apb(b_in, bias, bias_precomputed=True)
         return o
     _time(dm, "apb", s_apb, meta)
+    # apb_norec: the same 24 calls with the recentre off; apb - apb_norec is what the recentre costs.
+    apbs = [apb for (_, apb, _, _, _) in dm._dit]
+    rec = [getattr(apb, "recentre", False) for apb in apbs]
+    if any(rec):
+        for apb in apbs:
+            apb.recentre = False
+        try:
+            _time(dm, "apb_norec", s_apb, meta)
+        finally:
+            for apb, r in zip(apbs, rec):
+                apb.recentre = r
 
     def s_dec():
         a_lin = dm._lin(ttnn.reshape(a_t, (M, NT, 768)), DE + "linear_no_bias_a.weight")
