@@ -1945,9 +1945,9 @@ def t1_mask_ok(mask, x):
 
 
 def t1_any() -> bool:
-    """T1 may serve some plan: the knob, trimul_t1 (every plan's master), a wide plan's own lever, or slices."""
+    """T1 may serve some plan: the knob, trimul_t1 (every plan's master), or a wide plan's own lever."""
     from .tenstorrent import lever
-    return T1 or lever("trimul_t1") or any(lever(v) for v in T1_WIDE_LEVERS + ("trimul_t1_slice",))
+    return T1 or lever("trimul_t1") or any(lever(v) for v in T1_WIDE_LEVERS)
 
 
 def t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask=None):
@@ -1956,7 +1956,7 @@ def t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask=None):
     on = T1 or lever("trimul_t1")
     if not t1_any():
         return "off"
-    for t in (x, wpT, wgT) + (() if wgo is None else (wgo,)):
+    for t in (x, wpT, wgT, wgo):
         if t is None or t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or t.layout != ttnn.TILE_LAYOUT:
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
@@ -1973,17 +1973,13 @@ def t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask=None):
     if (len(wpT.shape) != 2 or [int(d) for d in wpT.shape] != [int(d) for d in wgT.shape]
             or int(wpT.shape[-1]) != K or int(wpT.shape[-2]) % (2 * TILE)):
         return "weight_shape"
-    if wgo is not None and (len(wgo.shape) != 2 or int(wgo.shape[-2]) != K or int(wgo.shape[-1]) % TILE):
+    if len(wgo.shape) != 2 or int(wgo.shape[-2]) != K or int(wgo.shape[-1]) % TILE:
         return "gout_shape"
-    key = (K // TILE, int(wpT.shape[-2]) // TILE, 0 if wgo is None else int(wgo.shape[-1]) // TILE)
-    wide = None if wgo is None else t1_wide_lever(key)
-    if wgo is None:
-        # A channel slice (`fused_in_ln(wgo=None)`): a and b of some channels, no g_out. Its own lever, any width.
-        if not lever("trimul_t1_slice"):
-            return "slice_off"
-    elif key not in T1_KEYS and not wide:
+    key = (K // TILE, int(wpT.shape[-2]) // TILE, int(wgo.shape[-1]) // TILE)
+    wide = t1_wide_lever(key)
+    if key not in T1_KEYS and not wide:
         return "key=" + "x".join(map(str, key))
-    elif wide:
+    if wide:
         if not (lever(wide) or (on and T1_C256)):
             return wide[len("trimul_t1_"):] + "_off"
     elif not on:
@@ -2015,7 +2011,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     shp = [int(d) for d in x.shape]
     B = shp[0] if len(shp) == 4 else 1
     St, kt, ct2 = shp[-2] // TILE, shp[-1] // TILE, int(wpT.shape[-2]) // TILE
-    ntg = 0 if wgo is None else int(wgo.shape[-1]) // TILE
+    ntg = int(wgo.shape[-1]) // TILE
     w8 = bool(t1_w8(wpT, wgT, wgo))
     groups = t1_plan((kt, ct2, ntg), w8)[0]
     q0, qn, n0, ng = t1_group(ct2, ntg, groups, group)
@@ -2048,14 +2044,14 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         kernel_source=str(d / "reader.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, qn, St, int(mask is not None), ng, rb, (inv << 16) | inv,
                            eps_bits, q0, n0, ntg, il]
-        + acc(xn if ln1 == 2 else x) + acc(wpT) + acc(wgT) + acc(wpT if wgo is None else wgo) + acc(ln_w) + acc(ln_b) + acc(m)
+        + acc(xn if ln1 == 2 else x) + acc(wpT) + acc(wgT) + acc(wgo) + acc(ln_w) + acc(ln_b) + acc(m)
         + ([ct2, nb] + acc(outs[0]) + acc(outs[1]) if split else []),
         defines=abl + pre + sp + ([("T1B8", "1")] if b8 else []) + ([("T1MCAST", "1")] if mcast else []),
         runtime_args=rd, common_runtime_args=[0] * ((9 if split else 7) + len(mc)),
         config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(d / "writer.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[ct2, St, nb, ng, q0, qn, n0, ntg, il] + acc(outs[0]) + acc(outs[1]) + acc(outs[-1])
+        compile_time_args=[ct2, St, nb, ng, q0, qn, n0, ntg, il] + acc(outs[0]) + acc(outs[1]) + acc(outs[2])
         + ([kt] + acc(xn) if ln1 == 1 else []),
         defines=abl + xout + sp + ([("T1B8", "1")] if b8 else []), runtime_args=wr,
         common_runtime_args=[0] * (4 if ln1 == 1 else 3), config=ttnn.WriterConfigDescriptor())
@@ -2071,7 +2067,7 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
             math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
             dst_full_sync_en=full))
     bf, f32 = t1_cb_plan(kt, ct2, ntg, mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng)
-    g8 = len(outs) > 2 and outs[2].dtype == ttnn.bfloat8_b
+    g8 = outs[2].dtype == ttnn.bfloat8_b
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
             if t1_cb_b8(i, w8, b8) or (g8 and i == 19) or (i == 7 and x.dtype == ttnn.bfloat8_b)
             else _cb(i, core_grid, t) for i, t in bf]
@@ -2084,8 +2080,7 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     """`[a, b, g_out]` of the trimul input side from the raw pair `x`, one kernel:
     xn = layer_norm(x; ln_w, ln_b, eps), [a | b] = (xn @ wpT^T) * sigmoid(xn @ wgT^T), `a` times
     the pair mask when `mask` is given, both [B, C, S, S] (gin_moved's layout), and
-    g_out = xn @ wgo as [*x.shape[:-1], N]. `wgo` None (lever trimul_t1_slice): a channel slice, `[a, b]` of the
-    channels wpT / wgT hold and no g_out, so a channel loop can hold one slice at a time. None when T1 is off or does not cover the call;
+    g_out = xn @ wgo as [*x.shape[:-1], N]. None when T1 is off or does not cover the call;
     nothing is allocated then. `x` is not touched. `b8` (or T1_B8) writes a and b as bfp8, `g8` (or T1_G8) g_out
     at the T1_G8_KEYS (whole tiles: compute packs c_19 as bfp8, the writer moves 1088-byte pages), `fg` (or T1_FG)
     the gate fused in DST (t1_fgate), `sp` both data-movement cores gathering wherever it fits (T1_SPLIT)."""
@@ -2106,8 +2101,7 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     S, C = shp[-2], int(wpT.shape[-2]) // 2
     device = x.device()
     w8 = bool(t1_w8(wpT, wgT, wgo))
-    ntg = 0 if wgo is None else int(wgo.shape[-1]) // TILE
-    pkey = (int(x.shape[-1]) // TILE, 2 * C // TILE, ntg)
+    pkey = (int(x.shape[-1]) // TILE, 2 * C // TILE, int(wgo.shape[-1]) // TILE)
     groups, il = t1_plan(pkey, w8)
     il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
     b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1]))
@@ -2119,9 +2113,9 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     ab = ttnn.bfloat8_b if b8 else ttnn.bfloat16
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
     fg = t1_fgate(pkey, mask, fg) and groups == 1
-    outs = [alloc([B, C, S, S], ab), alloc([B, C, S, S], ab)] + (
-        [alloc(shp[:-1] + [ntg * TILE], ttnn.bfloat8_b if g8 else ttnn.bfloat16)] if ntg else [])
-    key = ("t1", str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), ntg, tuple(grid),
+    outs = [alloc([B, C, S, S], ab), alloc([B, C, S, S], ab),
+            alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16)]
+    key = ("t1", str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL)
@@ -2135,13 +2129,13 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
         reader, writer, _ = entry["kernels"]
         src = xn if ln1 == 2 else x
         reader.common_runtime_args = [src.buffer_address(), wpT.buffer_address(), wgT.buffer_address(),
-                                      (wpT if wgo is None else wgo).buffer_address(), ln_w.buffer_address(),
+                                      wgo.buffer_address(), ln_w.buffer_address(),
                                       ln_b.buffer_address(),
                                       (mask if mask is not None else x).buffer_address()] + (
                                      [outs[0].buffer_address(), outs[1].buffer_address()] if split else []) + entry["mc"]
-        writer.common_runtime_args = [o.buffer_address() for o in outs + outs[-1:] * (3 - len(outs))] + ([xn.buffer_address()] if ln1 == 1 else [])
+        writer.common_runtime_args = [o.buffer_address() for o in outs] + ([xn.buffer_address()] if ln1 == 1 else [])
         pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
-        ttnn.generic_op([src, wpT, wgT] + ([wgo] if ntg else []) + [ln_w, ln_b] + ([mask] if mask is not None else []) + outs
+        ttnn.generic_op([src, wpT, wgT, wgo, ln_w, ln_b] + ([mask] if mask is not None else []) + outs
                         + ([xn] if ln1 == 1 else []), pd)
     if xn is not None:
         ttnn.deallocate(xn)
