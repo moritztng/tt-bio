@@ -10,8 +10,9 @@ is out, one chip of qb2's loaded p300c box (D-ko-19; the board is on every line 
 chips of one Galaxy (or summed over concurrent solo sessions on several, D-ko-214), plus this campaign's rules
 from state/kestrel/PROTOCOL.md: the sha is on conf/kestrel (the embargoed integration branch stands in for main
 until release), the run config did the protocol's work, and the round's AICLK clears its arch (BH >= 1200 MHz,
-WH within 5 % of its 1000 MHz nominal, D-kfg-02), and the sha carries the engine floor (--engine-floor, default the fp32-diffusion fix every shipping tree has, D-ko-118), so a
-cell timed on an older, faster engine cannot stand in for the one that ships.
+WH within 5 % of its 1000 MHz nominal, D-kfg-02), and the sha carries its arch's engine floor (--engine-floor ARCH=SHA:
+the fp32-diffusion fix on both, D-ko-118, plus the HiFi3 trunk on BH, D-ko-224), so a cell timed on an older,
+faster engine cannot stand in for the one that ships.
 
     ratio = (predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_a_dgx)
 
@@ -43,19 +44,21 @@ SIZES, BAR = M.SIZES, M.BAR
 PLATFORM = {"bh": "galaxy_bh", "wh": "galaxy_wh"}
 BH_BOARDS = ("p150a", "p300c")  # D-ko-19: a qb2 p300c chip stands in while qb1's p150a is out
 CLOCK = {"bh": (1200, None), "wh": (950, 1050)}  # admitted AICLK MHz per round, PROTOCOL section 5
-ENGINE_FLOOR = "767f2cd2d"  # diffprec: diffusion in fp32 like upstream, ~15 % slower than bf16 (D-ko-118)
+# per arch: diffusion in fp32 like upstream, ~15 % slower than bf16 (767f2cd2d, D-ko-118); on BH also the normal
+# trunk at HiFi3, the bhconf quality fix (dfc5070d6, D-ko-224, which carries 767f2cd2d)
+ENGINE_FLOOR = {"bh": "dfc5070d6", "wh": "767f2cd2d"}
 
 
-def floor_check(repo, floor):
-    """r -> reason or None: the run's sha must contain `floor`."""
+def floor_check(repo, floors):
+    """(r, arch) -> reason or None: the run's sha must contain its arch's floor."""
     seen = {}
 
-    def f(r):
-        sha = r.get("sha") or ""
-        if sha not in seen:
-            seen[sha] = bool(sha) and subprocess.run(["git", "merge-base", "--is-ancestor", floor, sha], cwd=repo,
-                                                     capture_output=True).returncode == 0
-        return None if seen[sha] else f"engine: {sha[:9]} predates the floor {floor}"
+    def f(r, arch):
+        sha, floor = r.get("sha") or "", floors[arch]
+        if (floor, sha) not in seen:
+            seen[floor, sha] = bool(sha) and subprocess.run(["git", "merge-base", "--is-ancestor", floor, sha],
+                                                            cwd=repo, capture_output=True).returncode == 0
+        return None if seen[floor, sha] else f"engine: {sha[:9]} predates the {arch} floor {floor}"
     return f
 
 
@@ -217,7 +220,7 @@ def charged(t, charge):
                          for k, v in sorted(sess.items())]}
 
 
-def user_sizes(paths, charge, floor=lambda r: None):
+def user_sizes(paths, charge, floor=lambda r, arch: None):
     """Ungated sizes users submit (PROTOCOL section 10, inputs u<size>_<pdb>): one row per run, rate charged the same
     control drift as a gated cell. No ratio: the B200 side has no line at these sizes."""
     runs = {}
@@ -228,7 +231,7 @@ def user_sizes(paths, charge, floor=lambda r: None):
     out = []
     for raw, rs in sorted(runs.items()):
         arch = "bh" if rs[0].get("board_type") in BH_BOARDS else "wh"
-        ok = [r for r in rs if check(r, arch) is None and floor(r) is None]
+        ok = [r for r in rs if check(r, arch) is None and floor(r, arch) is None]
         if not ok:
             continue
         f = charge.get(raw, {}).get("factor")
@@ -271,15 +274,16 @@ def main():
     ap.add_argument("--gpu-ungraded", nargs="*", default=[],
                     help="raw B200 runs.jsonl of arms not yet graded into evidence; a faster one caps the claim "
                          "(GPU at its best) until fair-gpu grades it in or rejects it")
-    ap.add_argument("--engine-floor", default=ENGINE_FLOOR, help="a TT line counts only if its sha contains this")
+    ap.add_argument("--engine-floor", nargs="*", default=[], metavar="ARCH=SHA",
+                    help=f"a TT line counts only if its sha contains its arch's floor (default {ENGINE_FLOOR})")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
-    floor = floor_check(a.repo, a.engine_floor)
+    floor = floor_check(a.repo, ENGINE_FLOOR | dict(x.split("=", 1) for x in a.engine_floor))
     state = Path(a.state)
     usd = prices(state, a.repo)
     void, charge = control_voids(a.runs)
     with tempfile.TemporaryDirectory() as d:
-        rule = lambda r, arch: void.get(r.get("raw")) or check(r, arch) or floor(r)  # noqa: E731
+        rule = lambda r, arch: void.get(r.get("raw")) or check(r, arch) or floor(r, arch)  # noqa: E731
         ok = lambda r: M.admit(r | {"chips": M.MIN_WH_CHIPS}, a.repo, MODEL, REF, rule, BH_BOARDS)[1] is None  # noqa
         runs = concurrent_lines(pool_lines(a.runs, void, charge, Path(d, "runs.jsonl")), ok)
         tt, rejected = M.tt_side([runs], a.repo, MODEL, REF, rule, BH_BOARDS,
