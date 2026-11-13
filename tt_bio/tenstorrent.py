@@ -13925,7 +13925,7 @@ class AttentionPairBias(Module):
         self.recentre = True
 
     def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor) -> ttnn.Tensor:
-        """o + (1 - o[..., head_dim]) * v, on head-layout [S, H, N, padded_head_dim] or on the concatenated
+        """o + (1 - o[..., head_dim]) * v (one fp32 addcmul), on head-layout [S, H, N, padded_head_dim] or on the concatenated
         heads [..., H * padded_head_dim]: each head's pad-lane complement broadcast over its head lanes by
         one matmul against [P, P], or by two through one tile of head lanes (select, then broadcast). Every
         product is the complement times 1 plus exact zeros, so both layouts compute the same value. The
@@ -13943,10 +13943,8 @@ class AttentionPairBias(Module):
             c = mm(c1, bc)
             ttnn.deallocate(c1)
         ttnn.deallocate(d)
-        cv = ttnn.multiply(c, v, dtype=ttnn.float32)
+        out = ttnn.addcmul(o, c, v, value=1.0)
         ttnn.deallocate(c)
-        out = ttnn.add(o, cv, dtype=ttnn.float32)
-        ttnn.deallocate(cv)
         ttnn.deallocate(o)
         return out
 
