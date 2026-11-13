@@ -69,7 +69,7 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
         {"kind": "warm", "size": s, "predictions": 1, "wall_s": 2.0, "arm": "a", "batch": 1, "session": "s",
          "gpu": "NVIDIA B200"}) + "\n" for s in V.SIZES for _ in range(5)))
     monkeypatch.setattr(sys, "argv", ["v", "--runs", str(runs), "--state", str(st), "--repo", str(REPO),
-                                     "--engine-floor", sha])
+                                     "--engine-floor", f"bh={sha}", f"wh={sha}"])
     V.main()
     v = json.loads((st / "VERDICT.json").read_text())
     c = v["sizes"]["512"]
