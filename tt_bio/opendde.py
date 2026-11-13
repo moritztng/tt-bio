@@ -517,7 +517,7 @@ def route_opendde_weights(state_dict):
 # (spd-m-opendde th2p) but moved the confidence head: WH 11-set grade th2g ipTM -0.018 [-0.048, -0.002]. Once it went
 # Blackhole-only (`hifi2_allowed`, 11-07) Blackhole normal was the one arm still running it, and there it put 9W3L seeds
 # 42 and 2024 in a low-ipTM mode (ipTM 0.20 vs 0.79 at HiFi3, pTM 0.61 vs 0.75) and failed a graded subset
-# (kestrel-bhconf, 2026-11-13).
+# (2026-11-13).
 # Fast takes trunk_hifi2. It was dropped 10-22 because the 608 fast set
 # hung 15 of 54 processes with it; the hang was bmm_res's transposed-a call at HiFi2, which fast now runs at HiFi3
 # (bres_ta_hifi3). With both, 0 of 12 processes hung (cold + 6 warm each) and fast 608 read 111.7 s against 114.2 s for
@@ -565,7 +565,7 @@ WH_APB = frozenset({"apb_cat"})
 # Both chips store the fp32 diffusion's conditioned pair bf16 (dit_z16) and Wormhole reads the DiT's cached pair-bias
 # masks bf16 (dit_mask16; Blackhole ignores it). At 1924 structural tokens (1024 residues) the fp32 pair, its LN and 24
 # fp32 masks pushed trunk and DiT tensors to row blocks and the host. Float64 replay of the 7zj4 DiT (dit_narrow.py),
-# rel |a_out error| at 80-120 A: shipping 1.88e-2, both 1.8e-2. c_z 512 model, same chip, 1000 MHz (kestrel-wh1024pc,
+# rel |a_out error| at 80-120 A: shipping 1.88e-2, both 1.8e-2. c_z 512 model, same chip, 1000 MHz (
 # 2026-11-12/13): WH 1024 warm 1288.7 -> 1187.5 s, top sample 0.17-0.29 A CA from base (floor 1.43 A); BH 512 warm
 # 79.37 -> 79.23 s, 7zj4 top sample 0.29 A. WH 11-set normal grade (44 paired folds): every metric's shift inside its A/A
 # floor (dockq -0.0020 vs 0.0142), top pose median 0.115 A, docking 25 -> 25.
@@ -597,7 +597,7 @@ BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # triatt_ln_b8 stays fast-only on Blackhole: ~-0.8 s on this set (arms6), but the BH 11-set normal grade vs
 # TT_BIO_LEVERS=none (glg, 44 paired folds, 2026-11-06) FAILs, pLDDT -0.0070 [-0.0130, -0.0013] and top pose 0.634 A.
 # Both chips take trimul_t1_c512 (NORMAL_LEVERS): it fuses both trimul halves at a c_z 512 pair and is a no-op at
-# narrower ones. Graded on a c_z 512 model, same sha +/- the lever (kestrel-trimul512, 2026-11-11). BH p150a, 5 warm
+# narrower ones. Graded on a c_z 512 model, same sha +/- the lever (2026-11-11). BH p150a, 5 warm
 # folds per size, AICLK 1268-1343 MHz: 256 tokens 43.8 -> 30.1 s, same-seed RMSD 0.137 A vs a 0.399 A seed floor;
 # 512 tokens 89.3 -> 74.0 s, 0.141 A vs 0.988 A. WH Galaxy chip, 2 warm folds per size at 1000 MHz: 256 tokens
 # 64.5 -> 51.4 s, 0.141 A vs 0.362 A; 512 tokens 193.8 -> 147.8 s, 0.186 A vs 0.877 A. lDDT >= 0.997 everywhere.
@@ -704,7 +704,7 @@ class OpenDDE:
         # Reused verbatim -- no duplicated orchestration class. The diffusion stack runs fp32 like
         # Protenix-v2 and upstream: in bf16 the atom stack and the token DiT's attention carry absolute
         # position on a ~|x|/256 grid, and inter-residue bonds came out 0.40 A off at 80-120 A from the
-        # centroid (A100 0.02 A; perf/kestrel/diffprec/).
+        # centroid (A100 0.02 A).
         # gated_move=True: E6 fires on 1048 of the fold's 1216 trimul channel moves at c_z=384
         # and is torch.equal to the sequence it replaces at both slice widths.
         self._protenix = Protenix(
