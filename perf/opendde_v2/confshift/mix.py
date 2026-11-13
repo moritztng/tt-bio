@@ -77,7 +77,8 @@ def main():
         return dict(ptm=[round(float(v), 5) for v in ptm], ptm_mean=round(float(ptm.mean()), 5),
                     plddt_mean=round(float(pl.mean()), 5)), (plddt, pae, pde)
 
-    trunks = {"up": {}}
+    # The TT seam hands the head a bf16 z_trunk (_SEAM_BF16); this arm prices that rounding alone.
+    trunks = {"up": {}, "up_zbf16": {"z_trunk": kw["z_trunk"].to(torch.bfloat16).float()}}
     for t in a.trunk:
         name, p = t.split("=", 1)
         d = torch.load(p, weights_only=False)
