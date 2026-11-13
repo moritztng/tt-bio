@@ -7,9 +7,9 @@ The TT runs come from `perf/mol1/fair/run.py --model kestrel --work recycling_st
 diffusion_samples=5 --frozen-msa` (the serving path, one process per chip, AICLK sampled during every round). Admission is
 Mol-1's (`perf/mol1/fair/verdict.py`): warm measure rounds, no dev flags, clean tree, BH on a p150a or, while qb1
 is out, one chip of qb2's loaded p300c box (D-ko-19; the board is on every line and in FAIR.md), WH on >= 8
-chips of one Galaxy, plus this campaign's rules from state/kestrel/PROTOCOL.md: the sha is on conf/kestrel (the
-embargoed integration branch stands in for main until release), the run config did the protocol's work, and the
-round's AICLK clears its arch (BH >= 1200 MHz, WH within 5 % of its 1000 MHz nominal, D-kfg-02), and the sha
+chips of one Galaxy (or summed over concurrent solo sessions on several, D-ko-214), plus this campaign's rules
+from state/kestrel/PROTOCOL.md: the sha is on conf/kestrel (the embargoed integration branch stands in for main
+until release), the run config did the protocol's work, and the round's AICLK clears its arch (BH >= 1200 MHz, WH within 5 % of its 1000 MHz nominal, D-kfg-02), and the sha
 carries the engine floor (--engine-floor, default the fp32-diffusion fix every shipping tree has, D-ko-118), so a
 cell timed on an older, faster engine cannot stand in for the one that ships.
 
@@ -28,6 +28,8 @@ import tempfile
 import statistics
 import subprocess
 import time
+from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 PERF = Path(__file__).resolve().parents[2]
@@ -130,10 +132,78 @@ def pool_lines(paths, void, charge, out):
     return out
 
 
+def _epoch(t):
+    return datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+
+
+def concurrent_lines(path, ok):
+    """Append to `path` one cell summed from concurrent solo sessions on several WH boxes (D-ko-214).
+
+    No WH Galaxy that serves users stays recall-free for a 1024 session on 8 chips, so the cell may instead run as solo
+    sessions of fewer chips on several boxes at once. The cell is data-parallel single-chip folds, so eight chips on
+    four loaded boxes measure the same per-chip throughput as eight on one. Sessions of one size and sha, one per box,
+    are summed only when their Kestrel legs share a common stretch of wall time and their chips reach MIN_WH_CHIPS:
+    round k of the cell is round k of every session, its rate the sum of their rates, each charged by its own
+    controls (no control is pooled across boxes). `ok(r)` judges a session's round by every rule but the chip count.
+    """
+    sess = defaultdict(list)
+    for r in M.jsonl(path):
+        if r.get("part") == "wh" and r.get("session_raw") and r.get("chips", 0) < M.MIN_WH_CHIPS and ok(r):
+            sess[(r["host"], r["session_raw"])].append(r)
+    groups = defaultdict(list)
+    for (host, raw), rs in sess.items():
+        if len(rs) >= M.MIN_ROUNDS:
+            rs.sort(key=lambda r: r["t"])
+            groups[(rs[0]["size"], rs[0]["sha"])].append(
+                (min(_epoch(r["t"]) - r["wall_s"] for r in rs), max(_epoch(r["t"]) for r in rs), host, rs))
+    out = []
+    for g in groups.values():
+        best = None
+        for p in sorted(s[0] for s in g):  # a common stretch starts at one session's start
+            per_box = {}
+            for s in g:
+                if s[0] <= p < s[1] and len(s[3]) > len(per_box.get(s[2], (0, 0, 0, ()))[3]):
+                    per_box[s[2]] = s
+            pick = sorted(per_box.values(), key=lambda s: s[2])
+            key = (sum(s[3][0]["chips"] for s in pick), min(len(s[3]) for s in pick))
+            best = max(best or (key, pick), (key, pick), key=lambda b: b[0])
+        (chips, n), pick = best
+        if chips < M.MIN_WH_CHIPS:
+            continue
+        window = (max(s[0] for s in pick), min(s[1] for s in pick))
+        raw = f"concurrent:{pick[0][3][0]['size']}:" + "+".join(f"{s[2]}:{s[3][0]['session_raw']}" for s in pick)
+        for k in range(n):
+            parts = [s[3][k] for s in pick]
+            out.append({x: v for x, v in parts[0].items() if x not in ("control_factor", "session_raw")} | {
+                "chips": chips, "predictions": sum(r["predictions"] for r in parts),
+                "predictions_per_s": sum(r["predictions_per_s"] * r.get("control_factor", 1.0) for r in parts),
+                "predictions_per_s_measured": sum(r["predictions_per_s"] for r in parts),
+                "chip_ids": sorted(i for r in parts for i in r["chip_ids"]),  # ids repeat across boxes
+                "host": "+".join(r["host"] for r in parts), "per_chip": [c for r in parts for c in r["per_chip"]],
+                "aiclk_mhz": min(r["aiclk_mhz"] for r in parts), "aiclk_min_mhz": min(r["aiclk_min_mhz"] for r in parts),
+                "foreign_cores_median": max(r.get("foreign_cores_median") or 0 for r in parts),
+                "host_load_per_core_median": max(r.get("host_load_per_core_median") or 0 for r in parts),
+                "wall_s": max(r["wall_s"] for r in parts), "t": max(r["t"] for r in parts), "raw": raw,
+                "overlap_utc": [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(x)) for x in window],
+                "concurrent": [{"host": r["host"], "raw": r["session_raw"], "chips": r["chips"],
+                                "chip_ids": r["chip_ids"], "sha": r["sha"], "aiclk_mhz": r["aiclk_mhz"],
+                                "control_factor": r.get("control_factor", 1.0)} for r in parts]})
+    with open(path, "a") as f:
+        f.writelines(json.dumps(r) + "\n" for r in out)
+    return path
+
+
 def charged(t, charge):
     """Name the control charge already in a cell's rate (tt_side applied it per line) and the rate measured before it;
-    a pooled cell lists its sessions, each with its own charge, and every chip it ran on."""
+    a pooled cell lists its sessions, each with its own charge, and every chip it ran on; a concurrent cell lists its
+    boxes, each with its sha, chips, clock per round and charge."""
     ls = t["lines"]
+    if "concurrent" in ls[0]:
+        boxes = [b | {"aiclk_mhz": [r["concurrent"][i]["aiclk_mhz"] for r in ls]}
+                 for i, b in enumerate(ls[0]["concurrent"])]
+        return t | {"predictions_per_s_measured": round(statistics.median(r["predictions_per_s_measured"]
+                                                                           for r in ls), 6),
+                    "concurrent": boxes, "overlap_utc": ls[0]["overlap_utc"]}
     if not any("control_factor" in r for r in ls):
         return t
     t = t | {"predictions_per_s_measured": round(statistics.median(r["predictions_per_s"] for r in ls), 6)}
@@ -209,8 +279,10 @@ def main():
     usd = prices(state, a.repo)
     void, charge = control_voids(a.runs)
     with tempfile.TemporaryDirectory() as d:
-        tt, rejected = M.tt_side([pool_lines(a.runs, void, charge, Path(d, "runs.jsonl"))], a.repo, MODEL, REF,
-                                 lambda r, arch: void.get(r.get("raw")) or check(r, arch) or floor(r), BH_BOARDS,
+        rule = lambda r, arch: void.get(r.get("raw")) or check(r, arch) or floor(r)  # noqa: E731
+        ok = lambda r: M.admit(r | {"chips": M.MIN_WH_CHIPS}, a.repo, MODEL, REF, rule, BH_BOARDS)[1] is None  # noqa
+        runs = concurrent_lines(pool_lines(a.runs, void, charge, Path(d, "runs.jsonl")), ok)
+        tt, rejected = M.tt_side([runs], a.repo, MODEL, REF, rule, BH_BOARDS,
                                  scale=lambda r: r.get("control_factor", 1.0))
     gpu, ungraded = gpu_reference(state / "evidence" / "gpu-b200.jsonl", state / "gpu" / "arm_grade-b200.json",
                                   a.gpu_ungraded)
@@ -252,7 +324,8 @@ def main():
     per = {PLATFORM[x]: c for x, c in tt.items()}
     # done once the verdict is final and the sizes users submit are measured on the same engine floor
     row = {"status": "done" if verdict in ("PASS", "FAIL") and out["user_sizes"] else "running",
-           "platforms": sorted(per), "hosts": sorted({t["host"] for c in per.values() for t in c.values()}),
+           "platforms": sorted(per), "hosts": sorted({h for c in per.values() for t in c.values()
+                                                      for h in t["host"].split("+")}),
            "cards": {p: sorted({i for t in c.values() for i in t["chip_ids"]}) for p, c in per.items()},
            "fw": {p: sorted({str(t["firmware"]) for t in c.values()}) for p, c in per.items()}, "sizes": list(SIZES),
            "rate_per_size": {p: {s: t["predictions_per_s"] for s, t in c.items()} for p, c in per.items()},
@@ -346,8 +419,14 @@ def fair_md(v):
                     f"{t['control']['before_s']}->{t['control']['after_s']} s" if "control" in t else
                     f" = {t['predictions_per_s_measured']} measured, pooled from {len(t['pool'])} control-bracketed "
                     f"sessions charged x{min(p['factor'] for p in t['pool'])}-{max(p['factor'] for p in t['pool'])}"
-                    if "pool" in t else ""),
-                f"{t['chips']} x {t['batch']}",
+                    if "pool" in t else
+                    f" = {t['predictions_per_s_measured']} measured, summed over concurrent boxes "
+                    f"{t['overlap_utc'][0]}-{t['overlap_utc'][1]}: " + "; ".join(
+                        f"{b['host']} {b['sha'][:9]} chips {b['chip_ids']} AICLK {'/'.join(str(x) for x in b['aiclk_mhz'])}"
+                        f" x{b['control_factor']}" for b in t["concurrent"]) if "concurrent" in t else ""),
+                f"{t['chips']} x {t['batch']}" + (f" ({len(t['concurrent'])} boxes x "
+                                                   f"{'/'.join(str(b['chips']) for b in t['concurrent'])} chips, "
+                                                   "concurrent)" if "concurrent" in t else ""),
                 "/".join(str(x) for x in t["aiclk_mhz"]), t["foreign_cores_median"], t["host"], t["board_type"] or "", t["sha"][:9],
                 t["firmware"], f"{t.get('ratio', '')}" + (f" ({t['ratio_vs_ungraded']} vs ungraded)"
                                                           if "ratio_vs_ungraded" in t else ""))) if t else "not measured | | | | | | | |") + " |")
