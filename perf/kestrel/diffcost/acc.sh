@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Accuracy and regression of a diffcost tree against the shipping fix, BH qb2, one card, after an A/B run ends.
-#   bash acc.sh TREE CARD [WAIT_FILE]     run from ~/conf/kestrel/diffcost; WAIT_FILE: start after it says SPLIT-DONE
+#   bash acc.sh TREE CARD [WAIT_FILE] [OWNER]   run from ~/conf/kestrel/diffcost; WAIT_FILE: start after it says
+#   SPLIT-DONE ("" for none); OWNER: arbiter owner, default fleet-kestrel-diffcost (another name runs it beside split.sh)
 # (1) 7zj4-assembly1 s42 opendde-v2 (Kestrel), BH normal: bond rms by radius (grade.sh) and FoldBench lDDT, beside
 #     diffprec's shipping arm x3/n (tree 767f2cd2d, same card 0). (2) 7wii-assembly1 s42, v1 OpenDDE and Protenix-v2,
 #     top-ranked heavy-atom RMSD vs diffprec reg/<model>-fix (767f2cd2d s42); the seed floor is diffprec's (~2.0 A).
 set -u
-T=$(readlink -f ${1:?tree}); C=${2:?card}; W=${3:-}
-cd $HOME/conf/kestrel/diffcost; K=$HOME/conf/kestrel; D=$K/diffprec; OWN=fleet-kestrel-diffcost
+T=$(readlink -f ${1:?tree}); C=${2:?card}; W=${3:-}; OWN=${4:-fleet-kestrel-diffcost}
+cd $HOME/conf/kestrel/diffcost; K=$HOME/conf/kestrel; D=$K/diffprec
 export TT_BIO=$K/ttbio-venv/bin/tt-bio; R=$T/perf/mol1_quality/run_tt.sh; FB=$HOME/mol1-quality/env/fb/bin/python
 O=$PWD/acc-$(git -C $T rev-parse --short HEAD); mkdir -p $O; exec >> $O/acc.log 2>&1
 . "$T/perf/kestrel/diffcost/cardok.sh"
