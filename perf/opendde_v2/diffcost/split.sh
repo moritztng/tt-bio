@@ -21,7 +21,7 @@ while :; do
   [ $(date +%s) -ge $s ] && [ $busy = 0 ] && break
   sleep 60
 done
-L=$(ls $HOME/spd_*_card$C.lock $HOME/spd_*_chip$C.lock 2>/dev/null | head -1); L=$(readlink -f "$L")
+L=$(cardlock $C)
 exec 9> "$L"; flock -w 1800 9 || { echo "lock busy $L $(date -u +%FT%TZ)"; $B rm $OWN; exit 75; }
 fw=$(cat /sys/class/tenstorrent/tenstorrent!$C/tt_fw_bundle_ver 2>/dev/null || echo unknown)
 LA=$(PYTHONPATH=$T $PY -c "from tt_bio.opendde import BH_NORMAL_LEVERS as L; print(','.join(sorted(L | {'diffusion_bf16'})))")

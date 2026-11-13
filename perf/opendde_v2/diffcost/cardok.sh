@@ -4,3 +4,7 @@ case $(hostname) in *quietbox2) _h=qb2;; *quietbox) _h=qb1;; *) _h=$(hostname -s
 if [ -e "$HOME/.coworker/state/cardblock-$_h-$C" ]; then
   echo "card $C refused: $HOME/.coworker/state/cardblock-$_h-$C $(date -u +%FT%TZ)"; exit 75
 fi
+# The card flock is this host's own (qb2: spd_qb2_chipN.lock). 11-13: a glob over spd_*_ picked a stray
+# spd_qb1_card1.lock on qb2, so ab5 and the probe held a lock nobody else takes.
+[ "$_h" = qb2 ] && _u=chip || _u=card
+cardlock() { readlink -f "$HOME/spd_${_h}_${_u}$1.lock"; }
