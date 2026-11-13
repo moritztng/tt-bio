@@ -13,6 +13,7 @@ HARN=$HOME/.coworker/wt/opendde-v2-fair-tt/perf/mol1/fair/run.py
 OWN=fleet-opendde-v2-diffcost; B="python3 $HOME/spd/feed/book.py"
 export TT_BIO_OPENDDE_V2_CONFORMERS=$K/fair/ccd_table.npz
 mkdir -p $O; exec >> $O/arm.log 2>&1
+. "$(dirname "$0")/cardok.sh"
 echo "tree $(git -C $T rev-parse --short HEAD) new ${TN:+$(git -C $TN rev-parse --short HEAD)} card $C arms $ARMS rounds $R $(date -u +%FT%TZ)"
 while :; do
   read s e < <($B add $OWN $C 3600 --note "opendde-v2-diffcost 512 split")
