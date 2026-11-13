@@ -9,8 +9,8 @@ Mol-1's (`perf/mol1/fair/verdict.py`): warm measure rounds, no dev flags, clean 
 is out, one chip of qb2's loaded p300c box (D-ko-19; the board is on every line and in FAIR.md), WH on >= 8
 chips of one Galaxy (or summed over concurrent solo sessions on several, D-ko-214), plus this campaign's rules
 from state/kestrel/PROTOCOL.md: the sha is on conf/kestrel (the embargoed integration branch stands in for main
-until release), the run config did the protocol's work, and the round's AICLK clears its arch (BH >= 1200 MHz, WH within 5 % of its 1000 MHz nominal, D-kfg-02), and the sha
-carries the engine floor (--engine-floor, default the fp32-diffusion fix every shipping tree has, D-ko-118), so a
+until release), the run config did the protocol's work, and the round's AICLK clears its arch (BH >= 1200 MHz,
+WH within 5 % of its 1000 MHz nominal, D-kfg-02), and the sha carries the engine floor (--engine-floor, default the fp32-diffusion fix every shipping tree has, D-ko-118), so a
 cell timed on an older, faster engine cannot stand in for the one that ships.
 
     ratio = (predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_a_dgx)
