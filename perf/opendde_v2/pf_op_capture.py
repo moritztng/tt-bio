@@ -38,6 +38,7 @@ def main():
     host = lambda t: torch.Tensor(ttnn.to_torch(t)).float()[0, :N, :N].to(torch.bfloat16).clone()
     rec = {}
     with _TT.levers(_TT.model_levers(levers, levers, spec=None)):
+        ckc = _TT.trunk_compute_kernel_config(ckc)  # the model's trunk runs at the lever-picked fidelity
         tri = int(sd[stack + "0.tri_att_start.linear.weight"].shape[0])
         att = int(sd[stack + "0.attention_pair_bias.linear_nobias_z.weight"].shape[0])
         pf = _TT.Pairformer(n_blocks, 32, [tri] * n_blocks, C["c_s"] // att, att, True, comb, ckc,
@@ -59,7 +60,7 @@ def main():
         s, z = bucketed_pairformer(pf, up(s_in.reshape(1, N, C["c_s"])), up(z_in.reshape(1, N, N, C["c_z"])), dev)
     z_h = torch.Tensor(ttnn.to_torch(z)).reshape(N, N, C["c_z"]).double()
     zg = gold["output_f64"][1].reshape(N, N, C["c_z"]).double()
-    print("arch", "wh" if _TT.is_wormhole() else "bh", "N", N, "blocks", n_blocks, "captured", len(rec),
+    print("fidelity", ckc.math_fidelity, "arch", "wh" if _TT.is_wormhole() else "bh", "N", N, "blocks", n_blocks, "captured", len(rec),
           "stack z rel_fro %.4f norm_ratio %.4f" % (((z_h - zg).norm() / zg.norm()).item(), (z_h.norm() / zg.norm()).item()),
           "levers", ",".join(sorted(levers)) if not isinstance(levers, str) else levers, flush=True)
     torch.save(dict(rec=rec, N=N, block_prefix=stack, ops=OPS), out)
