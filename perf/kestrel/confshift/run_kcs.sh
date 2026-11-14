@@ -34,6 +34,9 @@ while read -r label case seed levers cache mode; do
     fixrows) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=- KCS_STATS=1 PYTHONPATH=$C/injsite:$C/headtree);;  # branch fix tree (qb2 headtree: this branch, RNE pair residuals)
     fixenv:*) IFS=, read -ra kv <<< "${mode#fixenv:}"
               env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=- KCS_STATS=1 PYTHONPATH=$C/injsite:$C/headtree "${kv[@]}");;  # fix tree + VAR=val,...
+    tree:*) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=- PYTHONPATH=$C/injsite:$C/${mode#tree:});;  # matched draws on tree $C/<dir>
+    plain:*) env+=(PYTHONPATH=$C/${mode#plain:});;  # a plain fold on tree $C/<dir> (own MSA draw)
+    plainoff:*) env+=(PYTHONPATH=$C/${mode#plainoff:} TT_BIO_PAIR_RNE_ADD=0);;  # the same with every pair-RNE path off
     host:*) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=- KCS_HOSTOP="${mode#host:}" KCS_HOST_THREADS=6 KCS_CKPT=$K/drop/opendde_v2_rc_bf16.pt
               KCS_UPSITE=$K/ref/venv/lib/python3.12/site-packages OPENDDE_ROOT_DIR=$K/ref/root);;  # upstream fp32 z ops on the host
     inj:*) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT="${mode#inj:}");;  # e.g. inj:pf_out@3, inj:- = replay + per-cycle log
