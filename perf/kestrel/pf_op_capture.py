@@ -1,6 +1,7 @@
 """Record each z op's (input, output) inside chosen trunk pairformer blocks on the device (perf/kestrel, card-bound).
 
-usage: python perf/kestrel/pf_op_capture.py <checkpoint> <PairformerStack golden.pt> <out.pt> [blocks, default 0,12,24,47]
+usage: python perf/kestrel/pf_op_capture.py <checkpoint> <PairformerStack golden.pt> <out.pt> [blocks, default 0,12,24,47] [sdpa_hifi]
+sdpa_hifi builds the stack with tri_att_sdpa_hifi=True (fp32 softmax route, one k chunk).
 Runs the main-trunk stack the way pf_block_parity does (serving lever set, bucketed_pairformer) on the golden's input.
 For each listed block it stores z before and after tri_mul_out, tri_mul_in, tri_att_start, tri_att_end and transition_z
 (bf16, cropped to the N valid tokens). pf_op_error.py then runs upstream's own op in float64 on the SAME input, so each
@@ -22,6 +23,7 @@ def main():
     from tt_bio.protenix import bucketed_pairformer
     ckpt, gold, out = sys.argv[1], torch.load(sys.argv[2], weights_only=False), sys.argv[3]
     want = [int(b) for b in (sys.argv[4] if len(sys.argv) > 4 else "0,12,24,47").split(",")]
+    hifi = "sdpa_hifi" in sys.argv[5:]
     sd = OD.load_opendde_checkpoint(ckpt)
     C = OD.opendde_config(sd)
     kw = gold["kwargs"]
@@ -42,7 +44,8 @@ def main():
         tri = int(sd[stack + "0.tri_att_start.linear.weight"].shape[0])
         att = int(sd[stack + "0.attention_pair_bias.linear_nobias_z.weight"].shape[0])
         pf = _TT.Pairformer(n_blocks, 32, [tri] * n_blocks, C["c_s"] // att, att, True, comb, ckc,
-                            gated_move=True, accurate_softmax=_TT.accurate_softmax_site("opendde.trunk", default=True))
+                            gated_move=True, accurate_softmax=_TT.accurate_softmax_site("opendde.trunk", default=True),
+                            tri_att_sdpa_hifi=hifi)
         for b in want:
             for op in OPS:
                 mod = getattr(pf.blocks[b], op)
@@ -60,7 +63,7 @@ def main():
         s, z = bucketed_pairformer(pf, up(s_in.reshape(1, N, C["c_s"])), up(z_in.reshape(1, N, N, C["c_z"])), dev)
     z_h = torch.Tensor(ttnn.to_torch(z)).reshape(N, N, C["c_z"]).double()
     zg = gold["output_f64"][1].reshape(N, N, C["c_z"]).double()
-    print("fidelity", ckc.math_fidelity, "arch", "wh" if _TT.is_wormhole() else "bh", "N", N, "blocks", n_blocks, "captured", len(rec),
+    print("fidelity", ckc.math_fidelity, "arch", "wh" if _TT.is_wormhole() else "bh", "N", N, "blocks", n_blocks, "captured", len(rec), "sdpa_hifi", hifi,
           "stack z rel_fro %.4f norm_ratio %.4f" % (((z_h - zg).norm() / zg.norm()).item(), (z_h.norm() / zg.norm()).item()),
           "levers", ",".join(sorted(levers)) if not isinstance(levers, str) else levers, flush=True)
     torch.save(dict(rec=rec, N=N, block_prefix=stack, ops=OPS), out)
