@@ -8,6 +8,8 @@ error alone. Columns:
   rel_z      |z_tt_out - z_f64_out| / |z_f64_out|  (the op's contribution to trunk z error)
   floor_z    the same for float64's output merely rounded to bf16 (what bf16 storage alone costs)
   gain       <u_tt, u_f64> / <u_f64, u_f64>  (1.0 = no systematic scale on the update)
+  zdrift     <z_tt_out - z_f64_out, z_in> / |z_in|^2 x 1e4  (error along z itself: what grows |z| over the stack;
+             rne_drift is the same for float64 merely rounded to bf16)
 """
 import argparse
 import json
@@ -36,7 +38,7 @@ def main():
     model = InferenceRunner(cfg).model
     pfx = cap["block_prefix"]
     blocks, res = {}, {}
-    print(f"{'block.op':40s} {'upd/z':>8s} {'rel_upd':>8s} {'rel_z':>8s} {'floor_z':>8s} {'gain':>8s}")
+    print(f"{'block.op':40s} {'upd/z':>8s} {'rel_upd':>8s} {'rel_z':>8s} {'floor_z':>8s} {'gain':>8s} {'zdrift':>8s} {'rne_dr':>8s}")
     for key, r in cap["rec"].items():
         b, op = key.split(".", 1)
         if b not in blocks:  # the block upstream built from this checkpoint, promoted to float64
@@ -66,7 +68,9 @@ def main():
                  rel_upd=((u_tt - u).norm() / u.norm()).item(),
                  rel_z=((zout - zout_ref).norm() / zout_ref.norm()).item(),
                  floor_z=((zout_ref.to(torch.bfloat16).double() - zout_ref).norm() / zout_ref.norm()).item(),
-                 gain=((u_tt * u).sum() / (u * u).sum()).item())
+                 gain=((u_tt * u).sum() / (u * u).sum()).item(),
+                 zdrift=1e4 * (((zout - zout_ref) * zin).sum() / (zin * zin).sum()).item(),
+                 rne_drift=1e4 * (((zout_ref.to(torch.bfloat16).double() - zout_ref) * zin).sum() / (zin * zin).sum()).item())
         res[key] = d
         print(f"{key:40s} " + " ".join(f"{v:8.5f}" for v in d.values()), flush=True)
     if a.out:
