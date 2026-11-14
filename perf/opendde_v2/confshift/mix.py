@@ -6,7 +6,7 @@ the coordinates carry the shift.
     venv/bin/python -I mix.py --gold conf_seed42.pt --order <upstream dump sample_0.cif> \
         --set up=gold --set tt_bh_s42=<dir with *_sample_[0-4].cif> ... [--trunk tt=<trunk.pt>] --out mix.json
 
---trunk NAME=<pt> loads {"s_inputs","s_trunk","z_trunk"} (TT trunk dump) and runs every coordinate set against it too.
+--trunk NAME=<pt> loads {"s_inputs","s_trunk","z_trunk"} (TT trunk dump or an up_capture conf pt) and runs every coordinate set against it too.
 """
 import argparse
 import glob
@@ -82,6 +82,7 @@ def main():
     for t in a.trunk:
         name, p = t.split("=", 1)
         d = torch.load(p, weights_only=False)
+        d = d.get("kwargs", d)  # an up_capture conf_seed*.pt nests the trunk under the head's kwargs
         trunks[name] = {k: d[k].float().reshape(kw[k].shape) for k in ("s_inputs", "s_trunk", "z_trunk") if k in d}
     sets = {}
     for s in a.set:
