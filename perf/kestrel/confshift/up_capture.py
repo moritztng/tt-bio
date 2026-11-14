@@ -48,9 +48,10 @@ def main():
     ap.add_argument("--sample", type=int, default=5,
                     help="trunk-only arms use --step 2 --sample 1: the hook still captures the trunk tensors, and mix.py "
                          "scores them against another run's coordinates")
-    ap.add_argument("--round", default="none", choices=["none", "z", "sz"],
+    ap.add_argument("--round", default="none", choices=["none", "z", "sz", "op"],
                     help="round the trunk pairformer blocks' outputs to bf16 (z only, or s and z): emulates bf16 "
-                         "storage of the residual stream between blocks")
+                         "storage of the residual stream between blocks; op: also round every residual add inside the pairformer and MSA "
+                         "blocks (z and m), as the device stores each op's sum in bf16")
     ap.add_argument("--taps", default="",
                     help="comma list of trunk taps saved from the LAST recycle to <out>/taps_seed<S>.pt: msa, template, "
                          "or a pairformer block index (e.g. msa,template,0,12,24,47)")
@@ -76,12 +77,18 @@ def main():
         lambda m, args, kwargs, output: got.append({"args": _detach(args), "kwargs": _detach(kwargs),
                                                     "output": _detach(output)}), with_kwargs=True)
     rh = []
-    if a.round != "none":
+    if a.round in ("z", "sz", "op"):
         def _rnd(m, args, output):
             s_, z_ = output
             r = lambda t: t if t is None else t.to(torch.bfloat16).to(t.dtype)
-            return (r(s_) if a.round == "sz" else s_), r(z_)
+            return (r(s_) if a.round in ("sz", "op") else s_), r(z_)
         rh = [b.register_forward_hook(_rnd) for b in rnr.model.pairformer_stack.blocks]
+    if a.round == "op":
+        import opendde.model.modules.pairformer as P
+        _add = P.dropout_add_rowwise
+        P.dropout_add_rowwise = lambda r_, x_, p_, t_: _add(r_, x_, p_, t_).to(torch.bfloat16).to(r_.dtype)
+        _b = lambda m, args, output: tuple(t if t is None else t.to(torch.bfloat16).to(t.dtype) for t in output)
+        rh += [b.register_forward_hook(_b) for b in rnr.model.msa_module.blocks]
     taps = {}
     for t in filter(None, a.taps.split(",")):
         named = {"msa": rnr.model.msa_module, "template": rnr.model.template_embedder}
