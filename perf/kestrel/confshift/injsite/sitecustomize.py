@@ -132,3 +132,13 @@ if os.environ.get("KCS_TAPS"):
             return spec
 
     sys.meta_path.insert(0, _Hook())
+
+# KESTREL_RNE_ADD=1 (KESTREL_RNE_DIR=<tree>/perf/kestrel): every bf16 ttnn.add/add_ through fp32 + SFPU typecast (RNE),
+# the rnesite arm, so a matched-draw replay can carry it (one sitecustomize per process).
+if os.environ.get("KESTREL_RNE_ADD") == "1":
+    import atexit
+    import sys
+    sys.path.insert(0, os.environ["KESTREL_RNE_DIR"])
+    import rne_add
+    rne_add.install()
+    atexit.register(lambda: sys.stderr.write(f"[rne_add] pid {os.getpid()} served {rne_add.STATS[0]}\n"))
