@@ -15692,13 +15692,13 @@ class Transition(Module):
             # eager path below joins the blocks with a concat and the caller then runs add_ over
             # the whole pair: 2P + 3P of traffic for 3P here. swiglu is row-local, so block I's
             # update depends on x[I] alone and x[I] can take the sum once the block is done. Same
-            # heights, same blocks, and `pair_add` adds the way ttnn.add does: the same bytes.
+            # heights, same blocks, and `pair_add` adds the way `_pair_sum` does: the same bytes.
             for s in range(0, H, transition_h_chunk_size):
                 c = x if transition_h_chunk_size >= H else _rows(x, s, min(s + transition_h_chunk_size, H))
                 y = swiglu(c)
                 if c is not x:
                     ttnn.deallocate(c)
-                _pair_add.add_rows(x, y, s)
+                _pair_add.add_rows(x, y, s, rne=_PAIR_RNE_ADD)
                 ttnn.deallocate(y)
                 PAIR_INPLACE_STATS[1] += 1
             TRANSITION_ADD_ROWS_STATS[0] += 1
