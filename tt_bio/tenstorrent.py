@@ -29,6 +29,7 @@ from .addcmul_at import addcmul_at as _addcmul_at
 from . import ln_split as _ln_split
 from . import page_copy as _page_copy
 from . import pair_add as _pair_add
+from . import rne_add as _rne_add
 from . import pair_swiglu_ws as _pair_ws
 from . import pair_transpose_add as _pair_tr_add
 from .envflags import env_flag, env_int
@@ -9840,14 +9841,8 @@ def _chunk_l1_per_core(t: ttnn.Tensor) -> int:
     return -(-tiles // cores) * tile
 
 
-# Pair residual sums round to nearest-even (`rne_add`). The packer turns a 32-bit DEST into bfloat16 by
-# rounding ties AWAY FROM ZERO, and z + update of two bfloat16 values lands on an exact tie often (0.3-1 %
-# of a trunk z's elements per add), so every `ttnn.add` residual pushed z outward along itself. Over
-# OpenDDE's 48-block trunk that grew |z| by 4 % against float64 and doubled the z error (0.103 vs 0.048
-# for bf16 storage alone), the pTM shift WH and BH shared with every lever off. With RNE sums the stack
-# reads 0.057 / norm 1.001 (state/kestrel/evidence/confshift.md). `TT_BIO_PAIR_RNE_ADD=0` restores add_.
-PAIR_RNE_ADD = True
-_PAIR_RNE_ADD = env_flag("TT_BIO_PAIR_RNE_ADD", PAIR_RNE_ADD)
+# Pair residual sums round to nearest-even where `rne_add` serves them (`rne_add.PAIR` says why).
+_PAIR_RNE_ADD = _rne_add.PAIR
 # (rne sums, ttnn.add fallbacks)
 PAIR_RNE_ADD_STATS = [0, 0]
 
@@ -9855,10 +9850,9 @@ PAIR_RNE_ADD_STATS = [0, 0]
 def _pair_sum(a: ttnn.Tensor, b: ttnn.Tensor, out: ttnn.Tensor | None = None) -> ttnn.Tensor:
     """`a + b` for a pair residual, rounded to nearest-even where `rne_add` serves it; `out=a` sums in place."""
     if _PAIR_RNE_ADD and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16:
-        from . import rne_add as K
-        if K.eligible(a, b, a.memory_config()):
+        if _rne_add.eligible(a, b, a.memory_config()):
             PAIR_RNE_ADD_STATS[0] += 1
-            return K.rne_add(a, b, memory_config=a.memory_config(), out=out)
+            return _rne_add.rne_add(a, b, memory_config=a.memory_config(), out=out)
     PAIR_RNE_ADD_STATS[1] += 1
     return ttnn.add_(a, b) if out is a else ttnn.add(a, b)
 
