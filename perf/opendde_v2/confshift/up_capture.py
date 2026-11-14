@@ -50,6 +50,9 @@ def main():
     ap.add_argument("--round", default="none", choices=["none", "z", "sz"],
                     help="round the trunk pairformer blocks' outputs to bf16 (z only, or s and z): emulates bf16 "
                          "storage of the residual stream between blocks")
+    ap.add_argument("--taps", default="",
+                    help="comma list of trunk taps saved from the LAST recycle to <out>/taps_seed<S>.pt: msa, template, "
+                         "or a pairformer block index (e.g. msa,template,0,12,24,47)")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     from runner.batch_inference import build_predict_config
@@ -75,6 +78,11 @@ def main():
             r = lambda t: t if t is None else t.to(torch.bfloat16).to(t.dtype)
             return (r(s_) if a.round == "sz" else s_), r(z_)
         rh = [b.register_forward_hook(_rnd) for b in rnr.model.pairformer_stack.blocks]
+    taps = {}
+    for t in filter(None, a.taps.split(",")):
+        named = {"msa": rnr.model.msa_module, "template": rnr.model.template_embedder}
+        mod = named[t] if t in named else rnr.model.pairformer_stack.blocks[int(t)]
+        rh.append(mod.register_forward_hook(lambda m, args, output, t=t: taps.__setitem__(t, _detach(output))))
     seed_everything(seed=a.seed, deterministic=rnr.configs.deterministic)
     t0 = time.time()
     rnr.predict_job(job, a.seed)
@@ -82,6 +90,8 @@ def main():
     for x in rh:
         x.remove()
     torch.save(got[-1] if got else None, out / f"conf_seed{a.seed}.pt")
+    if taps:
+        torch.save(taps, out / f"taps_seed{a.seed}.pt")
     print(f"[up_capture] {job['name']} seed {a.seed}: {len(got)} head calls, round={a.round}, {time.time() - t0:.0f} s", flush=True)
     return 0 if got else 1
 
