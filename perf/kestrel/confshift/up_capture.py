@@ -52,6 +52,9 @@ def main():
                     help="round the trunk pairformer blocks' outputs to bf16 (z only, or s and z): emulates bf16 "
                          "storage of the residual stream between blocks; op: also round every residual add inside the pairformer and MSA "
                          "blocks (z and m), as the device stores each op's sum in bf16")
+    ap.add_argument("--triatt_gain", type=float, default=1.0,
+                    help="scale every TriangleAttention update (trunk, MSA, template) by this factor: emulates the "
+                         "device's measured tri-att under-gain (~0.98 on the HiFi2 fused SDPA)")
     ap.add_argument("--taps", default="",
                     help="comma list of trunk taps saved from the LAST recycle to <out>/taps_seed<S>.pt: msa, template, "
                          "or a pairformer block index (e.g. msa,template,0,12,24,47); pf_in / msa_in: that stage's input")
@@ -91,6 +94,11 @@ def main():
         P.dropout_add_rowwise = lambda r_, x_, p_, t_: _add(r_, x_, p_, t_).to(torch.bfloat16).to(r_.dtype)
         _b = lambda m, args, output: tuple(t if t is None else t.to(torch.bfloat16).to(t.dtype) for t in output)
         rh += [b.register_forward_hook(_b) for b in rnr.model.msa_module.blocks]
+    if a.triatt_gain != 1.0:
+        from opendde.model.triangular.triangular import TriangleAttention
+        rh += [m.register_forward_hook(lambda m_, ar_, out_: out_ * a.triatt_gain)
+               for m in rnr.model.modules() if isinstance(m, TriangleAttention)]
+        print(f"[up_capture] triatt_gain {a.triatt_gain} on {len(rh)} hooks", flush=True)
     taps = {}
     if a.record_rows:
         # Each cycle's sampled alignment rows, so a TT fold can replay exactly upstream's draws: an index column
