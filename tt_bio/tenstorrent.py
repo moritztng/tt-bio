@@ -15067,7 +15067,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
         if out is None:
             out = o
         else:
-            ttnn.add_(out, o)
+            out = _pair_sum(out, o, out=out)
             ttnn.deallocate(o)
     ttnn.deallocate(x_norm)
     return out
@@ -15245,17 +15245,10 @@ class Transition(Module):
                 return out
         out = self._weight_stationary(x, memory_config)
         if out is not None:
-            if not add_to_input:
-                return out
-            x = ttnn.add_(x, out)
-            ttnn.deallocate(out)
-            return x
+            return _add_input(x, out) if add_to_input else out
         add_rows = add_to_input and self._add_rows_ok(x, memory_config)
         if add_to_input and not add_rows and not (len(x.shape) == 4 and x.shape[1] > SEQ_LEN_MORE_CHUNKING):
-            u = self(x, memory_config)
-            x = ttnn.add_(x, u)
-            ttnn.deallocate(u)
-            return x
+            return _add_input(x, self(x, memory_config))
         if add_to_input:
             # From here the assembled result is x + update: the residual stream itself, which outlives this
             # layer, not a bare update the caller adds and frees (above). The L1 hint is priced for the latter
@@ -15712,9 +15705,7 @@ class Transition(Module):
                 ttnn.concat([swiglu(c[:, :, w:min(w + w_chunk, W), :]) for w in range(0, W, w_chunk)], dim=2)
                 for c in chunks
             ], 1, None)
-            x = ttnn.add_(x, out)
-            ttnn.deallocate(out)
-            return x
+            return _add_input(x, out)
         if not w_chunked:
             return _concat_to(
                 [swiglu(c) for c in chunks], 1, memory_config)
