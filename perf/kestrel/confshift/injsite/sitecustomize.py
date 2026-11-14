@@ -54,6 +54,85 @@ if os.environ.get("KCS_TAPS"):
                 with open(log, "a") as fp:
                     fp.write(json.dumps(rec) + "\n")
 
+        # KCS_HOSTOP=<tmul_out,tmul_in,tatt_start,tatt_end,trans_z | all>: inside the TRUNK pairformer only, those z
+        # ops run as upstream's own fp32 modules on the host (the checkpoint's block i for layer i) instead of on the
+        # device: the device's input z goes down, upstream's update comes back (z + u rounded to bf16 RNE by torch for
+        # add_to_input, else u in bf16 for the device's residual add). Op-type bisect of the per-pass device error.
+        names = {"tmul_out": "triangle_multiplication_start", "tmul_in": "triangle_multiplication_end",
+                 "tatt_start": "triangle_attention_start", "tatt_end": "triangle_attention_end",
+                 "trans_z": "transition_z"}
+        hs = os.environ.get("KCS_HOSTOP", "")
+        HOST = {"on": False, "blk": 0, "paths": {},
+                "ops": set(names) if hs == "all" else set(filter(None, hs.split(",")))}
+        if HOST["ops"]:
+            sys.path.append(os.environ["KCS_UPSITE"])  # upstream's own package (ref venv site-packages), after ours
+            from runner.batch_inference import build_predict_config
+            from runner.inference import InferenceRunner
+            import tt_bio.tenstorrent as T
+            torch.set_num_threads(int(os.environ.get("KCS_HOST_THREADS", "16")))
+            up = InferenceRunner(build_predict_config(
+                out_dir="/tmp/kcs_hostop", dtype="fp32", device="cpu", model_name="opendde_v2",
+                load_checkpoint_path=os.environ["KCS_CKPT"], trimul_kernel="torch", triatt_kernel="torch",
+                enable_tf32=False, use_msa=True)).model.pairformer_stack.blocks.eval()
+            UPN = {"tmul_out": "tri_mul_out", "tmul_in": "tri_mul_in", "tatt_start": "tri_att_start",
+                   "tatt_end": "tri_att_end", "trans_z": "pair_transition"}
+            n_tok = taps["pf_in_all"][0][1].reshape(taps["pf_in_all"][0][1].shape[-3:]).shape[0]
+
+            def _host(op, blk, orig):
+                mod = getattr(up[blk], UPN[op])
+
+                def run(x, *a, add_to_input=False, **k):
+                    h = ttnn.to_torch(x)
+                    shp = h.shape
+                    g = h.float().reshape(shp[-3:])
+                    zin = g[:n_tok, :n_tok].contiguous()
+                    m = torch.ones(n_tok, n_tok)
+                    with torch.no_grad():
+                        if op == "tatt_end":
+                            u = mod(zin.transpose(0, 1).contiguous(), mask=m, triangle_attention="torch").transpose(0, 1)
+                        elif op == "trans_z":
+                            u = mod(zin)
+                        elif op.startswith("tatt"):
+                            u = mod(zin, mask=m, triangle_attention="torch")
+                        else:
+                            u = mod(zin, mask=m, triangle_multiplicative="torch")
+                    key = f"{op}:{'add' if add_to_input else 'upd'}"
+                    HOST["paths"][key] = HOST["paths"].get(key, 0) + 1
+                    if add_to_input:
+                        g[:n_tok, :n_tok] = zin + u
+                        out = ttnn.from_torch(g.reshape(shp).to(torch.bfloat16), dtype=x.dtype, layout=x.layout,
+                                              device=x.device(), memory_config=x.memory_config())
+                        ttnn.copy(out, x)  # in place, as the device's add_to_input path is
+                        ttnn.deallocate(out)
+                        return x
+                    o = torch.zeros_like(g)
+                    o[:n_tok, :n_tok] = u
+                    return ttnn.from_torch(o.reshape(shp), dtype=x.dtype, layout=x.layout,
+                                           device=x.device(), memory_config=x.memory_config())
+                return run
+
+            layer_call = T.PairformerLayer.__call__
+
+            def _layer(self, *a, **k):
+                if not HOST["on"]:
+                    return layer_call(self, *a, **k)
+                blk = HOST["blk"]
+                HOST["blk"] += 1
+                saved = {}
+                for op in HOST["ops"]:
+                    attr = names[op]
+                    orig = getattr(self, attr, None)
+                    if orig is None:
+                        continue
+                    saved[attr] = orig
+                    object.__setattr__(self, attr, _host(op, blk, orig))
+                try:
+                    return layer_call(self, *a, **k)
+                finally:
+                    for attr, v in saved.items():
+                        object.__setattr__(self, attr, v)
+            T.PairformerLayer.__call__ = _layer
+
         init = P.Trunk.__init__
 
         def _init(self, *a, **k):
@@ -99,7 +178,12 @@ if os.environ.get("KCS_TAPS"):
                 if inject == f"pf_in@{c}":
                     s, z3 = _swap(s, s_up), _swap(z3, z_up)
                     r["swap"] = "in"
+                HOST["blk"] = 0
+                HOST["on"] = bool(HOST["ops"])
                 s, z3 = pf(s, z3, *a, **k)
+                HOST["on"] = False
+                if HOST["ops"]:
+                    r["hostop"] = {"ops": sorted(HOST["ops"]), "blocks": HOST["blk"], "paths": dict(HOST["paths"])}
                 so, zo = taps["pf_out_all"][c]
                 so, zo = so.reshape(-1, so.shape[-1]), zo.reshape(zo.shape[-3:])
                 r["out_s"], r["out_z"] = _rel(s, so), _rel(z3, zo)
@@ -142,3 +226,17 @@ if os.environ.get("KESTREL_RNE_ADD") == "1":
     import rne_add
     rne_add.install()
     atexit.register(lambda: sys.stderr.write(f"[rne_add] pid {os.getpid()} served {rne_add.STATS[0]}\n"))
+
+# KCS_STATS=1: at exit, how many pair residual sums the engine's own RNE path served and what rne_add declined.
+if os.environ.get("KCS_STATS") == "1":
+    import atexit
+    import sys
+
+    def _stats():
+        T, R = sys.modules.get("tt_bio.tenstorrent"), sys.modules.get("tt_bio.rne_add")
+        if T is None:
+            return
+        sys.stderr.write(f"[kcs-stats] pid {os.getpid()} PAIR_RNE_ADD {getattr(T, 'PAIR_RNE_ADD_STATS', None)} "
+                         f"PAIR_INPLACE {T.PAIR_INPLACE_STATS} ADD_ROWS {T.TRANSITION_ADD_ROWS_STATS} "
+                         f"rne_add {getattr(R, 'STATS', None)} rejects {sorted(getattr(R, 'REJECTS', {}).items())[:20]}\n")
+    atexit.register(_stats)

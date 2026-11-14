@@ -31,6 +31,9 @@ while read -r label case seed levers cache mode; do
     replay_hifi) env+=("${kcs[@]}" KCS_REPLAY=1 TT_BIO_TRIATT_SDPA_HIFI_AB=all);;
     replay_rne) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=- KESTREL_RNE_ADD=1 KESTREL_RNE_DIR=/home/ttuser/conf/kestrel/confshift/bin TT_BIO_PAIR_INPLACE=0 TT_BIO_TRANSITION_ADD_ROWS=0);;
     replay_rne_hifi) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=- KESTREL_RNE_ADD=1 KESTREL_RNE_DIR=/home/ttuser/conf/kestrel/confshift/bin TT_BIO_PAIR_INPLACE=0 TT_BIO_TRANSITION_ADD_ROWS=0 TT_BIO_TRIATT_SDPA_HIFI_AB=all);;
+    fixrows) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=- KCS_STATS=1 PYTHONPATH=$C/injsite:$C/rowstree);;  # branch fix tree (rne _pair_sum + add_rows)
+    host:*) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=- KCS_HOSTOP="${mode#host:}" KCS_HOST_THREADS=6 KCS_CKPT=$K/drop/opendde_v2_rc_bf16.pt
+              KCS_UPSITE=$K/ref/venv/lib/python3.12/site-packages OPENDDE_ROOT_DIR=$K/ref/root);;  # upstream fp32 z ops on the host
     inj:*) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT="${mode#inj:}");;  # e.g. inj:pf_out@3, inj:- = replay + per-cycle log
   esac
   tc=(); [ "${cache:--}" = - ] || tc=(--trunk_cache "$cache")
