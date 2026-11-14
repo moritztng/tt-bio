@@ -54,7 +54,9 @@ def main():
                          "blocks (z and m), as the device stores each op's sum in bf16")
     ap.add_argument("--taps", default="",
                     help="comma list of trunk taps saved from the LAST recycle to <out>/taps_seed<S>.pt: msa, template, "
-                         "or a pairformer block index (e.g. msa,template,0,12,24,47)")
+                         "or a pairformer block index (e.g. msa,template,0,12,24,47); pf_in / msa_in: that stage's input")
+    ap.add_argument("--record_rows", action="store_true",
+                    help="save every cycle's sampled MSA row indices to taps['rows'] (list, one LongTensor per cycle)")
     ap.add_argument("--trunk_only", action="store_true",
                     help="save {s_inputs, s_trunk, z_trunk} (+ taps) to conf_seed<S>.pt as soon as the trunk returns and "
                          "exit: skips diffusion and the head, which swap-thrashed a 30 GB box into the OOM killer")
@@ -90,7 +92,26 @@ def main():
         _b = lambda m, args, output: tuple(t if t is None else t.to(torch.bfloat16).to(t.dtype) for t in output)
         rh += [b.register_forward_hook(_b) for b in rnr.model.msa_module.blocks]
     taps = {}
+    if a.record_rows:
+        # Each cycle's sampled alignment rows, so a TT fold can replay exactly upstream's draws: an index column
+        # rides through the subsample's own index_select, so the rows are the ones the module read, not a re-draw.
+        import opendde.model.modules.pairformer as P
+        _sub = P.subsample_msa_feature_dict_valid_first
+
+        def _rec(feat_dict, dim_dict, **kw):
+            n = feat_dict["msa"].shape[-2]
+            out_ = _sub({**feat_dict, "_row": torch.arange(n)[:, None]}, {**dim_dict, "_row": -2}, **kw)
+            taps.setdefault("rows", []).append(out_.pop("_row")[:, 0].clone())
+            return out_
+        P.subsample_msa_feature_dict_valid_first = _rec
     for t in filter(None, a.taps.split(",")):
+        if t in ("pf_in", "msa_in"):
+            # A stage's INPUT on the last cycle (each cycle overwrites): pairformer_stack(s, z) / msa_module z.
+            mod = rnr.model.pairformer_stack if t == "pf_in" else rnr.model.msa_module
+            pick = (lambda ar, kw: (ar[0], ar[1])) if t == "pf_in" else (lambda ar, kw: kw.get("z", ar[1] if len(ar) > 1 else None))
+            rh.append(mod.register_forward_pre_hook(
+                lambda m, ar, kw, t=t, pick=pick: taps.__setitem__(t, _detach(pick(ar, kw))), with_kwargs=True))
+            continue
         named = {"msa": rnr.model.msa_module, "template": rnr.model.template_embedder}
         mod = named[t] if t in named else rnr.model.pairformer_stack.blocks[int(t)]
         rh.append(mod.register_forward_hook(lambda m, args, output, t=t: taps.__setitem__(t, _detach(output))))
