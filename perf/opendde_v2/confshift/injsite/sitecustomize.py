@@ -2,6 +2,8 @@
 #   KCS_TAPS=<upstream taps_seed<S>.pt from up_capture --record_rows --taps pf_in,msa_in,-1>
 #   KCS_REPLAY=1        every cycle reads upstream's recorded MSA rows instead of its own draw
 #   KCS_INJECT=pf_in|msa_in   on the last cycle, overwrite the real block of that stage's input with upstream's
+#   KCS_INJECT=pf_in@K|pf_out@K  with per-cycle taps (up_capture --taps pf_in_all,pf_out_all): swap upstream's
+#                       cycle-K pairformer input / output in; every cycle logs its TT-vs-upstream rel
 #   KCS_LOG=<json>      rel_fro (float64) of TT vs upstream at the last cycle's msa_in, pf_in and pf_out (before any
 #                       injection), one record per fold
 # Applied after tt_bio.protenix imports, so ttnn is not imported before the CLI sets up the device.
@@ -71,6 +73,8 @@ if os.environ.get("KCS_TAPS"):
             def _pf(s, z3, *a, **k):
                 c = calls["pf"]
                 calls["pf"] += 1
+                if "pf_in_all" in taps:
+                    return _pf_cycle(c, s, z3, *a, **k)
                 if c != last():
                     return pf(s, z3, *a, **k)
                 s_up, z_up = taps["pf_in"]
@@ -85,6 +89,30 @@ if os.environ.get("KCS_TAPS"):
                 _dump()
                 print(f"[kcs] {rec}", file=sys.stderr, flush=True)
                 return s, z3
+            def _pf_cycle(c, s, z3, *a, **k):
+                # Per-cycle taps: rel (and norm ratio) of the TT pairformer input/output to upstream's at EVERY cycle;
+                # pf_in@K swaps upstream's cycle-K input in, pf_out@K swaps upstream's cycle-K output out (so the
+                # recycle, template and MSA module of cycle K+1 run on the device from upstream's carry).
+                s_up, z_up = taps["pf_in_all"][c]
+                s_up, z_up = s_up.reshape(-1, s_up.shape[-1]), z_up.reshape(z_up.shape[-3:])
+                r = {"cycle": c, "in_s": _rel(s, s_up), "in_z": _rel(z3, z_up)}
+                if inject == f"pf_in@{c}":
+                    s, z3 = _swap(s, s_up), _swap(z3, z_up)
+                    r["swap"] = "in"
+                s, z3 = pf(s, z3, *a, **k)
+                so, zo = taps["pf_out_all"][c]
+                so, zo = so.reshape(-1, so.shape[-1]), zo.reshape(zo.shape[-3:])
+                r["out_s"], r["out_z"] = _rel(s, so), _rel(z3, zo)
+                if inject == f"pf_out@{c}":
+                    s, z3 = _swap(s, so), _swap(z3, zo)
+                    r["swap"] = "out"
+                r["inject"], r["replay"] = inject, os.environ.get("KCS_REPLAY") == "1"
+                if log:
+                    with open(log, "a") as fp:
+                        fp.write(json.dumps(r) + "\n")
+                print(f"[kcs] {r}", file=sys.stderr, flush=True)
+                return s, z3
+
             self.PF, self._msa = _pf, _msa
         P.Trunk.__init__ = _init
 
