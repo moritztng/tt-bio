@@ -15,6 +15,14 @@ from dit_ref import dit  # noqa: E402
 
 bf = lambda t: t.to(torch.bfloat16).double()  # noqa: E731
 f32 = lambda t: t.to(torch.float32).double()  # noqa: E731
+
+
+def trunc7(t):
+    """Keep 7 significant bits (hidden + 6), truncated: what a HiFi2 matmul reads of its in0 operand (srcB)."""
+    i = t.to(torch.float32).view(torch.int32)
+    return (i & ~((1 << 17) - 1)).view(torch.float32).double()
+
+
 # The shipping BH normal DiT (fp32, dit_mm16 + dit_qkv16 + dit_sdpa32, recentred): linear weights, adaLN outputs,
 # q/k/v and the gated products bf16; the `_sdpa32` probabilities bf16 (its exps CB); its output, the projections,
 # the s path and the residual stream fp32. Each candidate narrows one more site of it.
@@ -27,6 +35,14 @@ ARMS = {
     "ship+out16": {**SHIP, "sites": {**SHIP["sites"], "out": bf}},
     "ship+s16": {**SHIP, "sites": {**SHIP["sites"], "s": bf}},
     "ship+res16": {**SHIP, "sites": {**SHIP["sites"], "res": bf}},
+    # 7f3d1884a: the recentred `_sdpa32_fused` at HiFi2, Q and P read at 7 bits by the score and PV matmuls.
+    "ship+hifi2": {**SHIP, "sites": {**SHIP["sites"], "q": trunc7, "p": trunc7}},
+    "ship+hifi2-recentre": {**SHIP, "recentre": False, "sites": {**SHIP["sites"], "q": trunc7, "p": trunc7}},
+    # The recentre as a rescale, o (2 - P1): no V read. Alone (float64 but the probabilities) and in the shipping DiT.
+    "probs_bf16+recentre": dict(softmax=E.SOFTMAX["probs_bf16"], recentre=True),
+    "probs_bf16+scale": dict(softmax=E.SOFTMAX["probs_bf16"], recentre="scale"),
+    "ship~scale": {**SHIP, "recentre": "scale"},
+    "ship+hifi2~scale": {**SHIP, "recentre": "scale", "sites": {**SHIP["sites"], "q": trunc7, "p": trunc7}},
     # The fp32 diffusion conditioning written bf16 (kestrel-wh1024pc): the stored pair (pair_z, the DiT's LN(pair_z),
     # each block's LN of it), the per-block pair bias (dit_mask16's format), or both.
     "ship+z16": {**SHIP, "sites": {**SHIP["sites"], "z": bf}},
