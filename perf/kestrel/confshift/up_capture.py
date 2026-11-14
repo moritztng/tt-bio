@@ -57,7 +57,8 @@ def main():
                          "device's measured tri-att under-gain (~0.98 on the HiFi2 fused SDPA)")
     ap.add_argument("--taps", default="",
                     help="comma list of trunk taps saved from the LAST recycle to <out>/taps_seed<S>.pt: msa, template, "
-                         "or a pairformer block index (e.g. msa,template,0,12,24,47); pf_in / msa_in: that stage's input")
+                         "or a pairformer block index (e.g. msa,template,0,12,24,47); pf_in / msa_in: that stage's input; pf_in_all / "
+                         "pf_out_all: the pairformer input / output (s, z) of EVERY cycle, as lists")
     ap.add_argument("--record_rows", action="store_true",
                     help="save every cycle's sampled MSA row indices to taps['rows'] (list, one LongTensor per cycle)")
     ap.add_argument("--trunk_only", action="store_true",
@@ -113,6 +114,16 @@ def main():
             return out_
         P.subsample_msa_feature_dict_valid_first = _rec
     for t in filter(None, a.taps.split(",")):
+        if t in ("pf_in_all", "pf_out_all"):
+            # Every cycle's pairformer_stack input / output (s, z), one entry per cycle, for a per-cycle injection.
+            mod = rnr.model.pairformer_stack
+            if t == "pf_in_all":
+                rh.append(mod.register_forward_pre_hook(
+                    lambda m, ar, kw: taps.setdefault("pf_in_all", []).append(_detach((ar[0], ar[1]))), with_kwargs=True))
+            else:
+                rh.append(mod.register_forward_hook(
+                    lambda m, ar, out_: taps.setdefault("pf_out_all", []).append(_detach(tuple(out_[:2])))))
+            continue
         if t in ("pf_in", "msa_in"):
             # A stage's INPUT on the last cycle (each cycle overwrites): pairformer_stack(s, z) / msa_module z.
             mod = rnr.model.pairformer_stack if t == "pf_in" else rnr.model.msa_module

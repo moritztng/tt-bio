@@ -23,12 +23,13 @@ while read -r label case seed levers cache mode; do
   python3 ~/spd/feed/book.py active "$CHIP" | tr ' ' '\n' | grep -qx "$OWNER" || { echo "window over"; exit 0; }
   rm -rf "$d"; mkdir -p "$d"; git -C "$TREE" rev-parse HEAD > "$d/code_sha"; 
   env=(); [ "$levers" = ship ] || env=(TT_BIO_LEVERS="$levers")
-  C=/home/ttuser/conf/kestrel/confshift; kcs=(KCS_TAPS=$C/up_8c5h_s42_rows/taps_seed42.pt KCS_LOG=$d/kcs.jsonl PYTHONPATH=$C/injsite:$TREE)
+  C=/home/ttuser/conf/kestrel/confshift; kcs=(KCS_TAPS=${KCS_TAPS_FILE:-$C/up_8c5h_s42_rows/taps_seed42.pt} KCS_LOG=$d/kcs.jsonl PYTHONPATH=$C/injsite:$TREE)
   case "${mode:--}" in
     replay) env+=("${kcs[@]}" KCS_REPLAY=1);;
     pfin) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=pf_in);;
     msain) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT=msa_in);;
     replay_hifi) env+=("${kcs[@]}" KCS_REPLAY=1 TT_BIO_TRIATT_SDPA_HIFI_AB=all);;
+    inj:*) env+=("${kcs[@]}" KCS_REPLAY=1 KCS_INJECT="${mode#inj:}");;  # e.g. inj:pf_out@3, inj:- = replay + per-cycle log
   esac
   tc=(); [ "${cache:--}" = - ] || tc=(--trunk_cache "$cache")
   ( while :; do echo "$(date -u +%T) $(cat /sys/class/tenstorrent/tenstorrent!$CHIP/tt_aiclk 2>/dev/null)"; sleep 1; done ) \
