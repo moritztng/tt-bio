@@ -9,10 +9,13 @@
 # `wh.sh <G> solo` is for a chip set JapanFold will not recall (a reserve, or chips flocked by hand): each session runs
 # all NEED rounds between its two controls and the leader runs the next size itself instead of queueing a gang. WH_SIZES
 # limits which sizes this box runs (default all three).
+# `wh.sh <G> requeue` only queues gang G+1: job.tmpl calls it once when gang G gave up short of chips (gang.sh rc 4),
+# which never starts this leader; without it the chain died silently on 11-14 (g62).
 # Measured tree = gate/tree (or gate/tree.<size>), a shallow git clone of conf/kestrel (its sha goes on every line).
 # Files 700 (embargo).
 set -u
-K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 SOLO=${2:-} MAXG=${MAXG:-60}
+K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 MODE=${2:-} MAXG=${MAXG:-60}
+SOLO=; [ "$MODE" = solo ] && SOLO=solo
 SIZES=${WH_SIZES:-256 512 1024}  # a box can be given a subset (a 2-chip reserve per size, 11-12)
 # A solo leg keeps its own DONE-<s>-solo marker and counts only rounds of its own chip count: on 11-13 a 2-chip
 # reserve sharing out/ with the 8-chip pool wrote DONE-1024 from its 7 rounds and stopped the pool chain.
@@ -27,6 +30,33 @@ if [ -d $K/tree-new ] && ! pgrep -f "$T/perf" >/dev/null; then
   echo "$(date -u +%FT%TZ) g$G tree $old -> $(git -C $T rev-parse --short HEAD), DONE markers moved aside" >> $O/wh.log
 fi
 say() { echo "$(date -u +%FT%TZ) g$G $*" >> $O/wh.log; }
+next_gang() {
+  left=; for x in $SIZES; do [ -f $O/DONE-$x$X ] || left="$left $x"; done
+  if [ -n "$left" ] && [ $G -lt $MAXG ] && [ -n "$SOLO" ]; then
+    say "solo: next size$left"; exec bash "$0" $((G+1)) solo
+  elif [ -n "$left" ] && [ $G -lt $MAXG ]; then
+    n=$((G+1)); case "${left# }" in 1024) mem=48 cap=18000 ;; *) mem=32 cap=10800 ;; esac
+    # A 1024 session (~38 min) outlasts a JST-daytime lend (recalls at 19-29 min, 11-12), so a 1024 gang queued
+    # between 23:00Z and 09:00Z (JST 08-18) is held in $K/held and moved into the pool queue at 09:00Z.
+    q=$HOME/spd/pool/queue h=$(date -u +%-H) wait=0
+    [ "${left# }" = 1024 ] && { [ $h -ge 23 ] || [ $h -lt 9 ]; } && wait=$(( $(date -u -d "$([ $h -ge 23 ] && echo tomorrow) 09:00" +%s) - $(date +%s) ))
+    [ $wait -gt 0 ] && q=$K/held && mkdir -p $q
+    for k in 1 2 3 4 5 6 7 8; do
+      sed -e "s/@ID@/kestrelwh-g$n/" -e "s/@G@/$n/g" -e "s/@MEM@/$mem/" -e "s/@CAP@/$cap/" $K/job.tmpl \
+        > $q/1-kestrel-fair-tt-kestrelwh-g$n-k$k.sh
+    done
+    if [ $wait -gt 0 ]; then
+      setsid nohup bash -c "sleep $wait; mv $q/1-kestrel-fair-tt-kestrelwh-g$n-k*.sh $HOME/spd/pool/queue/" >/dev/null 2>&1 &
+      say "held g$n for$left until $(date -u -d "+$wait sec" +%FT%TZ) (JST day), timer pid $!"
+    else
+      say "queued g$n for$left"
+    fi
+  else
+    [ -n "$left" ] && say "gang cap: g$G reached MAXG=$MAXG with$left still owed; raise MAXG in job.tmpl and queue g$((G+1))" || say "end, left: none"
+    touch $O/END
+  fi
+}
+[ "$MODE" = requeue ] && { say "gang gave up short of chips"; next_gang; exit 0; }
 s=; for x in $SIZES; do [ -f $O/DONE-$x$X ] || { s=$x; break; }; done
 [ -n "$s" ] || { say "nothing left"; exit 0; }
 # A size can be pinned to its own tree: gate/tree.<size> -> tree-<sha> (D-ko-193: 1024 on a dfree tree while the
@@ -74,27 +104,4 @@ else
   # a control that fails outright (not a recall) is a harness fault: stop, the row reads it next pass
   [ $ra = 130 ] || [ $ra = 143 ] || { say "stopping: control cannot run"; touch $O/END; exit 5; }
 fi
-left=; for x in $SIZES; do [ -f $O/DONE-$x$X ] || left="$left $x"; done
-if [ -n "$left" ] && [ $G -lt $MAXG ] && [ -n "$SOLO" ]; then
-  say "solo: next size$left"; exec bash "$0" $((G+1)) solo
-elif [ -n "$left" ] && [ $G -lt $MAXG ]; then
-  n=$((G+1)); case "${left# }" in 1024) mem=48 cap=18000 ;; *) mem=32 cap=10800 ;; esac
-  # A 1024 session (~38 min) outlasts a JST-daytime lend (recalls at 19-29 min, 11-12), so a 1024 gang queued
-  # between 23:00Z and 09:00Z (JST 08-18) is held in $K/held and moved into the pool queue at 09:00Z.
-  q=$HOME/spd/pool/queue h=$(date -u +%-H) wait=0
-  [ "${left# }" = 1024 ] && { [ $h -ge 23 ] || [ $h -lt 9 ]; } && wait=$(( $(date -u -d "$([ $h -ge 23 ] && echo tomorrow) 09:00" +%s) - $(date +%s) ))
-  [ $wait -gt 0 ] && q=$K/held && mkdir -p $q
-  for k in 1 2 3 4 5 6 7 8; do
-    sed -e "s/@ID@/kestrelwh-g$n/" -e "s/@G@/$n/" -e "s/@MEM@/$mem/" -e "s/@CAP@/$cap/" $K/job.tmpl \
-      > $q/1-kestrel-fair-tt-kestrelwh-g$n-k$k.sh
-  done
-  if [ $wait -gt 0 ]; then
-    setsid nohup bash -c "sleep $wait; mv $q/1-kestrel-fair-tt-kestrelwh-g$n-k*.sh $HOME/spd/pool/queue/" >/dev/null 2>&1 &
-    say "held g$n for$left until $(date -u -d "+$wait sec" +%FT%TZ) (JST day), timer pid $!"
-  else
-    say "queued g$n for$left"
-  fi
-else
-  [ -n "$left" ] && say "gang cap: g$G reached MAXG=$MAXG with$left still owed; raise MAXG in job.tmpl and queue g$((G+1))" || say "end, left: none"
-  touch $O/END
-fi
+next_gang
