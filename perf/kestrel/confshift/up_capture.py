@@ -9,6 +9,7 @@ The job's relative MSA paths are resolved against the job file's directory. Writ
 "output": its logits}, plus upstream's own prediction dump (summary confidences) under <out>/dump."""
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -53,6 +54,9 @@ def main():
     ap.add_argument("--taps", default="",
                     help="comma list of trunk taps saved from the LAST recycle to <out>/taps_seed<S>.pt: msa, template, "
                          "or a pairformer block index (e.g. msa,template,0,12,24,47)")
+    ap.add_argument("--trunk_only", action="store_true",
+                    help="save {s_inputs, s_trunk, z_trunk} (+ taps) to conf_seed<S>.pt as soon as the trunk returns and "
+                         "exit: skips diffusion and the head, which swap-thrashed a 30 GB box into the OOM killer")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
     from runner.batch_inference import build_predict_config
@@ -83,6 +87,19 @@ def main():
         named = {"msa": rnr.model.msa_module, "template": rnr.model.template_embedder}
         mod = named[t] if t in named else rnr.model.pairformer_stack.blocks[int(t)]
         rh.append(mod.register_forward_hook(lambda m, args, output, t=t: taps.__setitem__(t, _detach(output))))
+    if a.trunk_only:
+        trunk_fn = rnr.model.get_pairformer_output
+
+        def _trunk_then_exit(*args, **kwargs):
+            s_inputs, s_, z_ = trunk_fn(*args, **kwargs)
+            torch.save({"s_inputs": _detach(s_inputs), "s_trunk": _detach(s_), "z_trunk": _detach(z_)},
+                       out / f"conf_seed{a.seed}.pt")
+            if taps:
+                torch.save(taps, out / f"taps_seed{a.seed}.pt")
+            print(f"[up_capture] {job['name']} seed {a.seed}: trunk saved, round={a.round}, {time.time() - t0:.0f} s",
+                  flush=True)
+            os._exit(0)  # a runner try/except must not swallow it
+        rnr.model.get_pairformer_output = _trunk_then_exit
     seed_everything(seed=a.seed, deterministic=rnr.configs.deterministic)
     t0 = time.time()
     rnr.predict_job(job, a.seed)
