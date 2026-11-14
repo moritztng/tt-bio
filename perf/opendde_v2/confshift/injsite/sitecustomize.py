@@ -132,3 +132,13 @@ if os.environ.get("KCS_TAPS"):
             return spec
 
     sys.meta_path.insert(0, _Hook())
+
+# OPENDDE_V2_RNE_ADD=1 (OPENDDE_V2_RNE_DIR=<tree>/perf/opendde-v2): every bf16 ttnn.add/add_ through fp32 + SFPU typecast (RNE),
+# the rnesite arm, so a matched-draw replay can carry it (one sitecustomize per process).
+if os.environ.get("OPENDDE_V2_RNE_ADD") == "1":
+    import atexit
+    import sys
+    sys.path.insert(0, os.environ["OPENDDE_V2_RNE_DIR"])
+    import rne_add
+    rne_add.install()
+    atexit.register(lambda: sys.stderr.write(f"[rne_add] pid {os.getpid()} served {rne_add.STATS[0]}\n"))
