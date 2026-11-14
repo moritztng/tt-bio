@@ -24,6 +24,9 @@ def main():
     ckpt, gold, out = sys.argv[1], torch.load(sys.argv[2], weights_only=False), sys.argv[3]
     want = [int(b) for b in (sys.argv[4] if len(sys.argv) > 4 else "0,12,24,47").split(",")]
     hifi = "sdpa_hifi" in sys.argv[5:]
+    if "rne_add" in sys.argv[5:]:  # test arm: residual adds rounded to nearest-even (perf/kestrel/rne_add.py)
+        import rne_add
+        rne_add.install()
     sd = OD.load_opendde_checkpoint(ckpt)
     C = OD.opendde_config(sd)
     kw = gold["kwargs"]
@@ -63,7 +66,7 @@ def main():
         s, z = bucketed_pairformer(pf, up(s_in.reshape(1, N, C["c_s"])), up(z_in.reshape(1, N, N, C["c_z"])), dev)
     z_h = torch.Tensor(ttnn.to_torch(z)).reshape(N, N, C["c_z"]).double()
     zg = gold["output_f64"][1].reshape(N, N, C["c_z"]).double()
-    print("fidelity", ckc.math_fidelity, "arch", "wh" if _TT.is_wormhole() else "bh", "N", N, "blocks", n_blocks, "captured", len(rec), "sdpa_hifi", hifi,
+    print("fidelity", ckc.math_fidelity, "arch", "wh" if _TT.is_wormhole() else "bh", "N", N, "blocks", n_blocks, "captured", len(rec), "sdpa_hifi", hifi, "rne_add", "rne_add" in sys.argv[5:],
           "stack z rel_fro %.4f norm_ratio %.4f" % (((z_h - zg).norm() / zg.norm()).item(), (z_h.norm() / zg.norm()).item()),
           "levers", ",".join(sorted(levers)) if not isinstance(levers, str) else levers, flush=True)
     torch.save(dict(rec=rec, N=N, block_prefix=stack, ops=OPS), out)
