@@ -2,12 +2,13 @@
 
     python3 perf/kestrel/techreport/build.py [--state ~/.coworker/state/kestrel] [--out <state>/TECH-REPORT]
 
-Reads only VERDICT.json, evidence/*.jsonl, PROTOCOL.md, PRICES.json (and QUALITY.json when the quality row has
-written it). Every number in the output is computed from those files; nothing is typed here. A cell the verdict
+Reads only VERDICT.json, evidence/*.jsonl, PROTOCOL.md, PRICES.json (and QUALITY.json with its case list
+quality/CASES.json when the quality row has written it). Every number in the output is computed from those files; nothing is typed here. A cell the verdict
 did not admit is absent. Each admitted cell is re-derived from its raw evidence lines and the build stops if the
 two disagree, so a hand edit to VERDICT.json cannot reach the report.
 """
 import argparse
+from collections import Counter
 import csv
 import hashlib
 import json
@@ -33,8 +34,12 @@ def load(state):
     prices = json.loads((state / "PRICES.json").read_text())
     systems = {"galaxy_wh": prices["galaxy_wh"], **prices["_from_tt_bio_main"]}
     q = state / "QUALITY.json"
+    quality = json.loads(q.read_text()) if q.exists() else None
+    cases = state / "quality" / "CASES.json"
+    if quality and cases.exists():
+        quality["_set_sizes"] = Counter(c["set"] for c in json.loads(cases.read_text())["paired"])
     return (json.loads((state / "VERDICT.json").read_text()), ev, systems,
-            (state / "PROTOCOL.md").read_text(), json.loads(q.read_text()) if q.exists() else None)
+            (state / "PROTOCOL.md").read_text(), quality)
 
 
 def frozen_line(protocol):
@@ -359,18 +364,36 @@ def quality_text(q):
         return ("Accuracy: the grade against experimental structures (FoldBench cases, five seeds per target, paired "
                 "equivalence test against the reference implementation on the B200) has not finished; this "
                 "paragraph is rebuilt from its result.")
-    arch = q.get("per_arch", {})
+    arch, sizes = q.get("per_arch", {}), q.get("_set_sizes", {})
     parts = []
     for a, name in (("wh", "Wormhole"), ("bh", "Blackhole")):
-        if a in arch:
-            x = arch[a]
-            parts.append(f"{name} {x['verdict']} ({x.get('n_targets', '?')} targets, seeds "
-                         f"{', '.join(map(str, x.get('seeds', [])))})")
+        if a not in arch:
+            continue
+        x = arch[a]
+        t = f"{name} {x['verdict']}"
+        fails = []
+        for sub in x.get("failed_subsets", []):
+            st = q.get("per_feature", {}).get(a, {}).get(sub, {}).get("status", {})
+            bad = [m for m, v in st.items() if v == "FAIL"]
+            tag = sub.split(":", 1)[-1]
+            n = f"{sizes[tag]}-case " if tag in sizes else ""
+            fails.append(f"the {n}subset '{tag}' on {', '.join(bad) or 'a check'}")
+        if fails:
+            pooled = {m: v.get("status") for m, v in x.get("metrics", {}).items()}
+            nonpass = [f"{m} {v}" for m, v in pooled.items() if v != "PASS"]
+            t += (" (fails only on " + "; ".join(fails) + "; pooled over all targets "
+                  + ("no check fails, " + ", ".join(nonpass) if nonpass else "every check passes") + ")")
+        parts.append(t)
+    seeds = sorted({s for x in arch.values() for s in x.get("seeds", [])})
+    ntg = sorted({x.get("n_targets") for x in arch.values() if x.get("n_targets")})
     floor = q.get("seed_floor", {})
     fl = "; ".join(f"{m} {v['mean']:+.3f}" for m, v in floor.items() if v and v.get("mean") is not None)
-    return (f"Accuracy was graded against experimental structures on {q['n']['cases']} cases: each Tenstorrent "
-            "platform's structures and confidences against the reference implementation on the B200, paired per "
-            "target, 90 % equivalence interval inside fixed margins on every check. Result: " + "; ".join(parts) +
+    return (f"Accuracy was graded against experimental structures on {q['n']['cases']} cases"
+            + (f" ({'/'.join(map(str, ntg))} graded targets, a case can carry several)" if ntg else "")
+            + (f", seeds {', '.join(map(str, seeds))}" if seeds else "")
+            + ": each Tenstorrent platform's structures and confidences against the reference implementation on "
+            "the B200, paired per target, 90 % equivalence interval inside fixed margins on every check. Result: "
+            + "; ".join(parts) +
             f". The reference implementation re-run with different seeds (seed floor) gave {q['self_test']}"
             + (f", mean paired differences {fl}" if fl else "") + ".")
 
