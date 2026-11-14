@@ -9840,6 +9840,29 @@ def _chunk_l1_per_core(t: ttnn.Tensor) -> int:
     return -(-tiles // cores) * tile
 
 
+# Pair residual sums round to nearest-even (`rne_add`). The packer turns a 32-bit DEST into bfloat16 by
+# rounding ties AWAY FROM ZERO, and z + update of two bfloat16 values lands on an exact tie often (0.3-1 %
+# of a trunk z's elements per add), so every `ttnn.add` residual pushed z outward along itself. Over
+# OpenDDE's 48-block trunk that grew |z| by 4 % against float64 and doubled the z error (0.103 vs 0.048
+# for bf16 storage alone), the pTM shift WH and BH shared with every lever off. With RNE sums the stack
+# reads 0.057 / norm 1.001 (state/kestrel/evidence/confshift.md). `TT_BIO_PAIR_RNE_ADD=0` restores add_.
+PAIR_RNE_ADD = True
+_PAIR_RNE_ADD = env_flag("TT_BIO_PAIR_RNE_ADD", PAIR_RNE_ADD)
+# (rne sums, ttnn.add fallbacks)
+PAIR_RNE_ADD_STATS = [0, 0]
+
+
+def _pair_sum(a: ttnn.Tensor, b: ttnn.Tensor, out: ttnn.Tensor | None = None) -> ttnn.Tensor:
+    """`a + b` for a pair residual, rounded to nearest-even where `rne_add` serves it; `out=a` sums in place."""
+    if _PAIR_RNE_ADD and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16:
+        from . import rne_add as K
+        if K.eligible(a, b, a.memory_config()):
+            PAIR_RNE_ADD_STATS[0] += 1
+            return K.rne_add(a, b, memory_config=a.memory_config(), out=out)
+    PAIR_RNE_ADD_STATS[1] += 1
+    return ttnn.add_(a, b) if out is a else ttnn.add(a, b)
+
+
 def _add_input(x: ttnn.Tensor, u: ttnn.Tensor) -> ttnn.Tensor:
     """`x + u`, consuming `x`: the end of every pair op's `add_to_input` path.
 
@@ -9850,7 +9873,7 @@ def _add_input(x: ttnn.Tensor, u: ttnn.Tensor) -> ttnn.Tensor:
     same op the Pairformer layer ran itself."""
     if u is x or not x.is_allocated():
         return u
-    x = ttnn.add_(x, u)
+    x = _pair_sum(x, u, out=x)
     ttnn.deallocate(u)
     return x
 
@@ -12550,7 +12573,7 @@ class TriangleMultiplication(Module):
                 p_block, g_block, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
             ttnn.deallocate(g_block)
             if residual:
-                y_add = ttnn.add(r, y)
+                y_add = _pair_sum(r, y)
                 ttnn.deallocate(y)
                 if e - s < H:               # a whole-axis slice is x_in itself
                     ttnn.deallocate(r)
@@ -13556,7 +13579,7 @@ class TriangleAttention(Module):
                     r = x[:, s:end, :] if self.ending else x[s:end, :, :]
                     if self.ending and not back:
                         r = _pair_transpose(r, ttnn.DRAM_MEMORY_CONFIG)
-                    r_add = ttnn.add(r, out_chunk)
+                    r_add = _pair_sum(r, out_chunk)
                     ttnn.deallocate(out_chunk)
                     if end - s < S or (self.ending and not back):  # a whole-axis slice is x
                         ttnn.deallocate(r)
@@ -15628,7 +15651,7 @@ class Transition(Module):
                 if not w_chunked:
                     y = swiglu(c)
                     if add_to_input:
-                        y_add = ttnn.add(c, y)
+                        y_add = _pair_sum(c, y)
                         ttnn.deallocate(y)
                         y = y_add
                     if c is not x:
@@ -15650,7 +15673,7 @@ class Transition(Module):
                         for wp in w_parts:
                             ttnn.deallocate(wp)
                     if add_to_input:
-                        y_add = ttnn.add(c, y)
+                        y_add = _pair_sum(c, y)
                         ttnn.deallocate(y)
                         y = y_add
                     if c is not x:
@@ -15711,7 +15734,7 @@ def _z_compute(z: ttnn.Tensor, wide: bool) -> ttnn.Tensor:
 def _z_residual(z: ttnn.Tensor, zc: ttnn.Tensor, update: ttnn.Tensor, wide: bool) -> ttnn.Tensor:
     """`z + update`: the shipped in-place bf16 add, or an fp32 sum when `wide`."""
     if not wide:
-        z = ttnn.add_(z, update)
+        z = _pair_sum(z, update, out=z)
         ttnn.deallocate(update)
         return z
     f32 = lambda t: t if t.dtype == ttnn.float32 else ttnn.typecast(t, ttnn.float32)
