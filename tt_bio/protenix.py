@@ -47,7 +47,7 @@ from .tenstorrent import (Module, CORE_GRID_MAIN, get_device, dram_peak,
                           msa_rows_device, msa_upload_whole, msa_update_chunks, msa_embed_chunks,
                           MSA_JOIN_MAX_BYTES,
                           pair_row_blocks,
-                          row_block_after_refusal, device_generation, accurate_softmax_site,
+                          row_block_after_refusal, device_generation, accurate_softmax_site, triatt_sdpa_hifi_site,
                           softmax_ckc, host_f64_softmax_site, site_softmax, stack_samples)
 from . import tenstorrent as _T   # for the module-level A/B toggles, which must be read live
 
@@ -3913,7 +3913,8 @@ class Trunk(_KeyedWeights):
         self.PF = Pairformer(nb_pf, self.TRI_HEAD_DIM, pf_heads, self.C_S // 16, 16, True, comb,
                              compute_kernel_config, gated_move=gated_move,
                              s_fp32=len(self._pair_widths(model_state_dict)) > 1,
-                             accurate_softmax=accurate_softmax_site(f"{softmax_scope}.trunk", default=True))
+                             accurate_softmax=accurate_softmax_site(f"{softmax_scope}.trunk", default=True),
+                             tri_att_sdpa_hifi=triatt_sdpa_hifi_site(f"{softmax_scope}.trunk"))
         # Template embedder: pair-only PairformerLayers, count from the weights. Protenix-v2
         # has 2. Every PXDesign-pinned Protenix variant ships a template embedder that is only
         # its five projections (layernorm_v, layernorm_z, linear_no_bias_{a,u,z}) with NO
@@ -3925,7 +3926,8 @@ class Trunk(_KeyedWeights):
                     PW.remap_msa_pair_stack({k[len(f"template_embedder.pairformer_stack.blocks.{b}."):]: v
                                              for k, v in self._w.items()
                                              if k.startswith(f"template_embedder.pairformer_stack.blocks.{b}.")}),
-                    compute_kernel_config, gated_move=gated_move) for b in range(nb_tpl)]
+                    compute_kernel_config, gated_move=gated_move,
+                    tri_att_sdpa_hifi=triatt_sdpa_hifi_site(f"{softmax_scope}.template")) for b in range(nb_tpl)]
         # Noisy structure embedder: `protenix_mini_tmpl_v0.5.0` and nothing else on this
         # branch. It is the entire difference between `mini_tmpl` and `mini_default` -- eleven
         # tensors, same 1612 elsewhere -- and it is what the "tmpl" in the name means: the
@@ -3959,7 +3961,8 @@ class Trunk(_KeyedWeights):
                                    scale_bias=True)
             pl = PairformerLayer(self.TRI_HEAD_DIM, n_tri_heads, None, None, False,
                                  PW.remap_msa_pair_stack(sub(P + "pair_stack.")),
-                                 compute_kernel_config, gated_move=gated_move)
+                                 compute_kernel_config, gated_move=gated_move,
+                                 tri_att_sdpa_hifi=triatt_sdpa_hifi_site(f"{softmax_scope}.msa"))
             has = any(k.startswith(P + "msa_stack.") for k in self._w)
             pwa = tm = None
             if has:
