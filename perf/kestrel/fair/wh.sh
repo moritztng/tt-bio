@@ -14,6 +14,9 @@
 set -u
 K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 SOLO=${2:-} MAXG=${MAXG:-60}
 SIZES=${WH_SIZES:-256 512 1024}  # a box can be given a subset (a 2-chip reserve per size, 11-12)
+# A solo leg keeps its own DONE-<s>-solo marker and counts only rounds of its own chip count: on 11-13 a 2-chip
+# reserve sharing out/ with the 8-chip pool wrote DONE-1024 from its 7 rounds and stopped the pool chain.
+X=${SOLO:+-solo} NC=$(echo ${CHIPS:-} | tr , " " | wc -w)
 mkdir -p $O
 # A staged tree-new (a depth-1 clone of a newer conf/kestrel) replaces the tree between gangs, never under a run;
 # the sizes measured on the old tree are re-run on the new one (verdict.py keeps the newest sha per size).
@@ -24,7 +27,7 @@ if [ -d $K/tree-new ] && ! pgrep -f "$T/perf" >/dev/null; then
   echo "$(date -u +%FT%TZ) g$G tree $old -> $(git -C $T rev-parse --short HEAD), DONE markers moved aside" >> $O/wh.log
 fi
 say() { echo "$(date -u +%FT%TZ) g$G $*" >> $O/wh.log; }
-s=; for x in $SIZES; do [ -f $O/DONE-$x ] || { s=$x; break; }; done
+s=; for x in $SIZES; do [ -f $O/DONE-$x$X ] || { s=$x; break; }; done
 [ -n "$s" ] || { say "nothing left"; exit 0; }
 # A size can be pinned to its own tree: gate/tree.<size> -> tree-<sha> (D-ko-193: 1024 on a dfree tree while the
 # 256/512 cells keep the tree they were measured on). Its lines carry that sha, and pooled() counts only those.
@@ -45,17 +48,17 @@ case $s in 256) KR=5 ;; 512) KR=2 ;; *) KR=1 ;; esac
 # solo 1024 = cold + NEED rounds: 1355 + 6 x 1291 s on .112 (11-12, fp32 diffusion), 8400 s cut the 6th round
 [ -n "$SOLO" ] && { KR=$NEED; [ $s = 1024 ] && TMO=10200 || TMO=4200; }
 # clean pooled rounds of size $1 on this tree in sessions whose two controls both measured
-pooled() { python3 - "$O" "$1" "$sha" <<'PY'
+pooled() { python3 - "$O" "$1" "$sha" "$NC" <<'PY'
 import json, sys
 from pathlib import Path
-o, s, sha = sys.argv[1:]
+o, s, sha, nc = sys.argv[1:]
 def lines(p):
     p = Path(p, "runs.jsonl")
     return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
 n = 0
 for k in Path(o).glob(f"g*/kestrel-{s}-pool"):
     ctl = [any(r.get("phase") == "measure" for r in lines(k.parent / f"opendde-512-{x}")) for x in "ab"]
-    n += all(ctl) * sum(r.get("phase") == "measure" and r.get("sha") == sha for r in lines(k))
+    n += all(ctl) * sum(r.get("phase") == "measure" and r.get("sha") == sha and r.get("chips") == int(nc) for r in lines(k))
 print(n)
 PY
 }
@@ -65,13 +68,13 @@ if [ $ra = 0 ] && grep -q '"phase": "measure"' $S/opendde-512-a/runs.jsonl 2>/de
   run opendde $c 512 1200 $S/opendde-512-b --rounds 1 --max-attempts 2; rb=$?
   n=$(pooled $s)
   say "size $s rc control-a $ra kestrel $rk control-b $rb, pooled rounds $n of $NEED"
-  [ "$n" -ge $NEED ] && touch $O/DONE-$s
+  [ "$n" -ge $NEED ] && touch $O/DONE-$s$X
 else
   say "control-a rc $ra without a measure round"
   # a control that fails outright (not a recall) is a harness fault: stop, the row reads it next pass
   [ $ra = 130 ] || [ $ra = 143 ] || { say "stopping: control cannot run"; touch $O/END; exit 5; }
 fi
-left=; for x in $SIZES; do [ -f $O/DONE-$x ] || left="$left $x"; done
+left=; for x in $SIZES; do [ -f $O/DONE-$x$X ] || left="$left $x"; done
 if [ -n "$left" ] && [ $G -lt $MAXG ] && [ -n "$SOLO" ]; then
   say "solo: next size$left"; exec bash "$0" $((G+1)) solo
 elif [ -n "$left" ] && [ $G -lt $MAXG ]; then
@@ -92,5 +95,6 @@ elif [ -n "$left" ] && [ $G -lt $MAXG ]; then
     say "queued g$n for$left"
   fi
 else
-  say "end, left:${left:- none}"; touch $O/END
+  [ -n "$left" ] && say "gang cap: g$G reached MAXG=$MAXG with$left still owed; raise MAXG in job.tmpl and queue g$((G+1))" || say "end, left: none"
+  touch $O/END
 fi
