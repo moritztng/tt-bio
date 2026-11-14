@@ -14518,10 +14518,9 @@ class AttentionPairBias(Module):
         DIT_QKVF_STATS[0 if ok else 1] += 1
         if not ok:
             return None
-        # Recentred, the fp32 program runs at HiFi2 like the bf16 one: the recentre cancels what the weights'
-        # rounding does to absolute position, which is the error HiFi4 was paying for (diffcost.md s5).
-        o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
-                           ckc=_DIT_QKVF_CKC if self.recentre else None) if fp32 else
+        # The fp32 program stays at HiFi4 even recentred: with HiFi2 here the BH bond error at 80-120 A rose
+        # 0.034 -> 0.054 A (2.8x A100) and tilted radial again (diffcost.md s8).
+        o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads) if fp32 else
              _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                            out_dtype=ttnn.bfloat16, ckc=_DIT_QKVF_CKC))
         if self.recentre:
