@@ -12,8 +12,9 @@ import torch.nn.functional as F
 #   qkv  q, k, v                      o    the attention output (after the recentre)
 #   mid  o * gate and the swiglu product   out  the two output projections (W_o, linear_nobias_b)
 #   s    the s-path terms (adaLN scale/shift, sigmoid gates)   res  the residual stream (the gated adds)
+#   q    q once more, as the score matmul reads it    p    the probabilities as the PV matmul reads them
 #   z    the stored pair: pair_z, its LN (the DiT's z input) and each block's LN of it   bias  each block's pair bias
-SITES = ("w", "act", "qkv", "o", "mid", "out", "s", "res")
+SITES = ("w", "act", "qkv", "o", "mid", "out", "s", "res", "q", "p")
 PAIR_SITES = ("z", "bias")
 
 
@@ -21,7 +22,8 @@ def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False, site
     """D carries DIT_BLOCKS, DIT_HEAD_DIM, DIT_N_HEADS and _w. rnd, if given, rounds every stored tensor to a device
     format; accumulation stays float64. sites overrides rnd per site (SITES). softmax, if given, replaces the
     attention's float64 softmax over the last axis (to model a device normalisation). recentre adds (1 - P1) v_i to
-    P V with P the probabilities as used: the error left is sum_j dp_ij (v_j - v_i)."""
+    P V with P the probabilities as used: the error left is sum_j dp_ij (v_j - v_i). recentre="scale" multiplies P V
+    by (2 - P1) instead, first order in 1 - P1 of dividing by P1: the error left is sum_j dp_ij (v_j - o_i)."""
     nbk, hd, nh = D.DIT_BLOCKS, D.DIT_HEAD_DIM, D.DIT_N_HEADS
     NT = a_h.shape[0]
     ident = lambda t: t  # noqa: E731
@@ -50,12 +52,14 @@ def dit(D, a_h, s_h, pair_z, extra, rnd=None, softmax=None, recentre=False, site
             bias = bias + extra.double().unsqueeze(0)
         bias = R["bias"](bias)
         an = adaln(a_h, s_h, A + "layernorm_a.")
-        Q = lin(an, A + "attention.linear_q.weight", A + "attention.linear_q.bias", "qkv").reshape(NT, nh, hd).permute(1, 0, 2)
+        Q = R["q"](lin(an, A + "attention.linear_q.weight", A + "attention.linear_q.bias", "qkv")).reshape(NT, nh, hd).permute(1, 0, 2)
         K = lin(an, A + "attention.linear_k.weight", at="qkv").reshape(NT, nh, hd).permute(1, 0, 2)
         V = lin(an, A + "attention.linear_v.weight", at="qkv").reshape(NT, nh, hd).permute(1, 0, 2)
-        P = (softmax or (lambda x: torch.softmax(x, -1)))(torch.einsum("hid,hjd->hij", Q, K) / hd ** 0.5 + bias)
+        P = R["p"]((softmax or (lambda x: torch.softmax(x, -1)))(torch.einsum("hid,hjd->hij", Q, K) / hd ** 0.5 + bias))
         o = torch.einsum("hij,hjd->hid", P, V)
-        if recentre:
+        if recentre == "scale":
+            o = o * (2.0 - P.sum(-1, keepdim=True))
+        elif recentre:
             o = o + (1.0 - P.sum(-1, keepdim=True)) * V
         o = R["o"](o)
         o = R["mid"](o.permute(1, 0, 2).reshape(NT, nh * hd)

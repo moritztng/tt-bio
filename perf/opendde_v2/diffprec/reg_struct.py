@@ -3,7 +3,8 @@
     <python with biotite> -I reg_struct.py BASE_DIR FIX_DIR SEED FLOOR_SEED
 
 Top-ranked sample (upstream ranking_score; v1 OpenDDE's structures/<case>__seed_<s>.cif) per seed; heavy-atom RMSD after Kabsch, atoms paired by
-(chain, residue, name). delta = base SEED vs fix SEED; floor = base SEED vs base FLOOR_SEED.
+(chain, residue, name). delta = base SEED vs fix SEED; floor = SEED vs FLOOR_SEED within base, or within fix when
+base has no FLOOR_SEED run. FLOOR_SEED == SEED is an error: the floor would read 0.
 """
 import json, sys
 from pathlib import Path
@@ -41,8 +42,10 @@ def rmsd(p, q):
 
 
 base, fix, seed, floor = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+assert floor != seed, "FLOOR_SEED must differ from SEED"
 b = top(base, seed)
 delta, n = rmsd(b, top(fix, seed))
-fl, _ = rmsd(b, top(base, floor))
+fd = base if any(Path(base).rglob(f"*seed_{floor}*")) else fix
+fl, _ = rmsd(top(fd, seed), top(fd, floor))
 print(json.dumps({"base": base, "fix": fix, "seed": seed, "atoms": n, "delta_A": round(delta, 3),
-                  "seed_floor_A": round(fl, 3), "ratio": round(delta / fl, 3)}))
+                  "seed_floor_A": round(fl, 3), "floor_from": fd, "ratio": round(delta / fl, 3)}))
