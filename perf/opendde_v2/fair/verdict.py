@@ -45,8 +45,9 @@ PLATFORM = {"bh": "galaxy_bh", "wh": "galaxy_wh"}
 BH_BOARDS = ("p150a", "p300c")  # D-ko-19: a qb2 p300c chip stands in while qb1's p150a is out
 CLOCK = {"bh": (1200, None), "wh": (950, 1050)}  # admitted AICLK MHz per round, PROTOCOL section 5
 # per arch: diffusion in fp32 like upstream, ~15 % slower than bf16 (767f2cd2d, D-ko-118); on BH also the normal
-# trunk at HiFi3, the bhconf quality fix (dfc5070d6, D-ko-224, which carries 767f2cd2d)
-ENGINE_FLOOR = {"bh": "dfc5070d6", "wh": "767f2cd2d"}
+# trunk at HiFi3, the bhconf quality fix (dfc5070d6, D-ko-224, which carries 767f2cd2d). D-ko-285: the graded stack,
+# BH 842d384ed (pair-RNE, PAIR16 off on BH normal) and WH 8da4144a8 (tri-att tail without fp32 unpack-to-DEST on WH)
+ENGINE_FLOOR = {"bh": "842d384ed", "wh": "8da4144a8"}
 
 
 def floor_check(repo, floors):
