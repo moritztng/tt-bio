@@ -8,10 +8,10 @@
 # A job is model:input[@sha]: with @sha it measures that conf commit instead of conf/kestrel, so one session can
 # alternate two trees on one chip (ABAB lever price). Off qb2 (qb1 p150a, relative prices only) pass PART=p150a; the
 # chip lock is the host's own ~/spd_qbN_chipC.lock.
-# usage: [PART=p150a] qb2arm.sh CARD OUT job...
+# usage: [PART=p150a] [WT=harness-clone] qb2arm.sh CARD OUT job...
 C=$1 O=$2; shift 2; PART=${PART:-p300c}
 LOCK_WAIT_S=${LOCK_WAIT_S:-3600}  # a caller queuing behind a long gate leg passes more
-WT=/home/ttuser/.coworker/wt/kestrel-fair-tt
+WT=${WT:-/home/ttuser/.coworker/wt/kestrel-fair-tt}  # harness checkout; any clone with a conf remote
 K=/home/ttuser/conf/kestrel
 PY=$K/ttbio-venv/bin/python; CK=$K/drop/opendde_v2_rc_bf16.pt
 export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
