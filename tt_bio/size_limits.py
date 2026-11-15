@@ -386,6 +386,47 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
                      "0.701), above the 5062 s cube-scaled platform watchdog at 1536 on a loaded host",
         ),
     },
+    # opendde-v2 shares opendde's trunk, and opendde FREEZES that trunk at 1536 on Blackhole and
+    # takes the chip with it. Both rows below are set from opendde-v2's OWN folds, not inherited:
+    # the largest it has folded on each arch is 1024 TOKENS, so 1024 is the cap and nothing above
+    # it is admitted until a walk measures it. Evidence lives in state/kestrel/evidence/ on pc.
+    "opendde-v2": {
+        "blackhole": Ceiling(
+            residues=1024, pass_at=1024, fail_at=None, binds=LADDER_TOP, mechanism=NO_FAILURE,
+            ladder_ligand_atoms=0,
+            evidence="its OWN 1024 rung, not inherited from opendde by architecture argument. The "
+                     "fair-protocol gate (perf/kestrel/fair/qb2arm.sh) folded k1024_7wux (976 "
+                     "residues in four chains plus P4G, 2x 6OI and 3x MG, 1024 TOKENS, its "
+                     "precomputed alignment, 10 recycles, 200 steps, 5 samples) five times in a row on qb2 p300c chip 1, 2026-11-14 "
+                     "17:33-18:10Z, tt-bio 50fc41ac6, firmware 19.11.0.0: warm 366.4-374.3 s at "
+                     "AICLK 1200-1212 MHz sampled DURING each fold, every session opening the chip "
+                     "again after the last (state/kestrel/evidence/tt-galaxy_bh.jsonl). Cold "
+                     "486.2 s at 1250 MHz on qb2 p300c card 3 with the fp32 PLM fix 0a3213a43, "
+                     "pLDDT 0.885; re-timed warm 377 s on dfc5070d6, qb2 card 2, 2026-11-13, "
+                     "1187-1350 MHz. LADDER_TOP because nothing above 1024 has been run. The wall "
+                     "is on TOKENS, so ladder_ligand_atoms=0 leaves no room for a ligand on top of "
+                     "1024 residues: 1024 is the largest token width measured, and opendde's "
+                     "trunk, which this model shares, freezes at 1536 on both p150a and p300c and "
+                     "leaves the chip refusing device opens. 1025 and up stay refused until a walk "
+                     "on an isolated pair measures them",
+        ),
+        "wormhole_b0": Ceiling(
+            residues=1024, pass_at=1024, fail_at=None, binds=LADDER_TOP, mechanism=NO_FAILURE,
+            ladder_ligand_atoms=0,
+            evidence="its OWN 1024 rung, not inherited from opendde: the 1536 opendde folds on a "
+                     "Galaxy chip says nothing about this checkpoint until it is walked. The "
+                     "fair-protocol gate (perf/kestrel/fair/wh.sh) folded k1024_7wux (976 residues "
+                     "in four chains plus P4G, 2x 6OI and 3x MG, 1024 TOKENS, its precomputed "
+                     "alignment, 10 recycles, 200 steps, 5 samples) on 8 chips at once in each of five sessions on the "
+                     "UF-EV-A6-GWH01 Galaxy, 2026-11-13/14, tt-bio 2e2f78222, firmware 19.10.0.0: "
+                     "warm 839.8-861.7 s per fold at AICLK 1000 MHz sampled DURING the fold, 40 "
+                     "folds on 20 distinct chips (state/kestrel/evidence/tt-galaxy_wh.jsonl). "
+                     "Also .107 chip 17 with the WH fp32 fix a2c2ad079: warm 837.9 s, cold 864.2 "
+                     "s, AICLK 1000 MHz mean (state/kestrel/evidence/whregress.md). LADDER_TOP "
+                     "because nothing above 1024 has been run; the wall is on TOKENS and "
+                     "ladder_ligand_atoms=0 leaves no room for a ligand on top of 1024 residues",
+        ),
+    },
     "openfold3": {
         "wormhole_b0": Ceiling(
             residues=1664, pass_at=1664, fail_at=1792, binds=MEMORY, mechanism=FRAGMENTATION,
