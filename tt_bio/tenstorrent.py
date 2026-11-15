@@ -8196,6 +8196,18 @@ def is_wormhole() -> bool:
     return arch_name() == "wormhole_b0"
 
 
+#: Architectures where a fused kernel may unpack a float32 CB straight into DEST (`UnpackToDestFp32`). On a Wormhole
+#: Galaxy chip that form is wrong, not imprecise, in both kernels that used it: trimul T2_RES32's update landed at 0.56x
+#: plus noise (rel_rms 1.38 vs float64, perf/rfd4/wh/pair_tail_forms.py, .103 chip 26, 2026-10-23), and the triangle-
+#: attention tail's exact pair-RNE sum (KB1, c_6) cut Kestrel's WH ipTM on 7zj4 from 0.69 to 0.36 (2026-11-15).
+#: Until the cause is found those paths decline on Wormhole and take their bfloat16-operand arithmetic.
+UNPACK_TO_DEST_FP32_ARCHS = ("blackhole",)
+
+
+def unpack_to_dest_fp32_ok() -> bool:
+    return arch_name() in UNPACK_TO_DEST_FP32_ARCHS
+
+
 def lofi_allowed() -> bool:
     """Whether a LoFi lever (`lofi`, `ws_lofi`, `triatt_lofi`) may take effect: Blackhole only. On Wormhole a LoFi
     matmul stalls one core's unpacker on some chips and the fold hangs until the op timeout (spd-fasthang 2026-10-08:
