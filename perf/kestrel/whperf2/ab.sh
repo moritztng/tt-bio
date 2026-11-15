@@ -1,0 +1,21 @@
+#!/bin/bash
+# kestrel-whperf2 pool job: same-chip A/B of `tt-bio predict` flag sets on one WH chip, 1024 (L: 1 cold + 1 warm)
+# then 512 (A: 1 cold + 2 warm), arms interleaved A B | B A so drift does not favour one side.
+# usage (pool job body): W=<box dir> TREE=<tree dir> OUT=<out dir> ARMS="base: trace:--trace" bash ab.sh
+# An arm is NAME:FLAGS (FLAGS may be empty; separate several flags with commas). Resumable per (arm, size).
+set -u
+: "${W:?}" "${TREE:?}" "${OUT:?}" "${ARMS:?}"
+done_(){ python3 -c "import json,sys; sys.exit(0 if any(json.loads(l).get('round')==int(sys.argv[2]) for l in open(sys.argv[1])) else 1)" "$1/runs.jsonl" "$2" 2>/dev/null; }
+mkdir -p "$OUT"; echo "$(date -u +%FT%TZ) chip $CHIP pass" >> "$OUT/passes.log"
+export K=$HOME/conf/kestrel/fair-tt/gate TT_BIO_LEASE_HOLDER=kestrel-whperf2
+fwd=$ARMS; rev=$(echo $ARMS | tr ' ' '\n' | tac | tr '\n' ' ')
+run(){  # run arm size phase lastround
+  local name=${1%%:*} flags=${1#*:} S=$2 ph=$3 last=$4 J
+  case $S in 1024) J=k1024_7wux.json ;; 512) J=k512_9fm7.json ;; esac
+  done_ "$OUT/$name/$ph-$S" $last && return
+  rm -rf "$OUT/$name/$ph-$S" "$OUT/$name/$ph-$S.log"
+  if [ $ph = L ]; then e="SIZES_L=$S:$J"; else e="SIZES=$S:$J"; fi
+  env "$e" ARM=whperf2-$name CLI_EXTRA="${flags//,/ }" bash "$TREE/perf/kestrel/census/wh_pool.sh" "$OUT/$name" $ph
+}
+for a in $fwd; do run "$a" 1024 L 1; done
+for a in $rev; do run "$a" 512 A 2; done

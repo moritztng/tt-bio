@@ -4,7 +4,8 @@
 # Phase B: one profiled fold per size through perf/spd_census/census.py with the box's Tracy build (v0.68.0, the serving
 # wheel, built for the Galaxies' python 3.10), then analyze.py on the WH roofline and families.py.
 # Phase L: one unprofiled fold per size in SIZES_L (e.g. 1024), no census.
-# usage: wh_pool.sh OUT [PHASES]   env: K (kit dir: checkpoint, ccd_table.npz, inputs/, fw), INP, SIZES, SIZES_L, ARM_ENV
+# usage: wh_pool.sh OUT [PHASES]   env: K (kit dir: checkpoint, ccd_table.npz, inputs/, fw), INP, SIZES, SIZES_L, ARM_ENV,
+#   CLI_EXTRA (extra `tt-bio predict` flags for phases A and L, e.g. "--trace")
 set -u
 OUT=$1; PHASES=${2:-A B}
 TREE=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -18,12 +19,12 @@ say(){ echo "$(date -u +%FT%TZ) $*" >> "$OUT/run.log"; }
 export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_HOLDER=${TT_BIO_LEASE_HOLDER:-kestrel-whgap} TT_BIO_KESTREL_CONFORMERS=$K/ccd_table.npz
 [ -n "${ARM_ENV:-}" ] && export $ARM_ENV
 fw=$(cat $K/fw 2>/dev/null || echo unknown)
-say "start $(hostname) chip $CHIP tree $(cat $TREE/REVISION 2>/dev/null) phases $PHASES arm_env ${ARM_ENV:-none}"
+say "start $(hostname) chip $CHIP tree $(cat $TREE/REVISION 2>/dev/null) phases $PHASES arm_env ${ARM_ENV:-none} cli_extra ${CLI_EXTRA:-none}"
 cd $INP || exit 3
 fair(){  # fair(size, job, outdir, rounds)
   PYTHONPATH=$TREE timeout 7000 python $TREE/perf/mol1/fair/run.py --model kestrel --input $2 --size $1 --chips $CHIP \
     --part dev --out $3 --rounds $4 --max-attempts $(($4 + 1)) --firmware $fw --checkpoint $CKPT --frozen-msa \
-    --arm "${ARM:-whgap}" --work $WORK > $3.log 2>&1
+    --arm "${ARM:-whgap}" --work $WORK ${CLI_EXTRA:+--cli-extra $CLI_EXTRA} > $3.log 2>&1
 }
 for ph in $PHASES; do
   if [ $ph = L ]; then sz_list=$SIZES_L; else sz_list=$SIZES; fi
