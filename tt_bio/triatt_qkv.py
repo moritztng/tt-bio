@@ -378,6 +378,13 @@ TAIL_RNE = int(os.environ.get("TT_BIO_TRIATT_TAIL_RNE", "0"))
 # Bit 2, the residual sums as one exact float32 SFPU add and one nearest-even round (compute.cpp `exact_sum_rne`),
 # follows the pair-residual switch (rne_add.PAIR): the FPU add breaks ties away from zero.
 TAIL_RNE |= 4 if _rne_add.PAIR else 0
+
+
+def _tail_rne() -> int:
+    """TAIL_RNE as built. Under KB1 the exact sum unpacks the float32 projection to DST, which is wrong on Wormhole
+    (tenstorrent.UNPACK_TO_DEST_FP32_ARCHS), so there bit 2 drops and the residual takes the FPU add."""
+    from .tenstorrent import unpack_to_dest_fp32_ok
+    return TAIL_RNE & ~4 if TAIL_KB1 and not unpack_to_dest_fp32_ok() else TAIL_RNE
 # K one tile per DST pass, summed by the packer in fp32 (compute.cpp KB1): the Wormhole fp32-DST erratum
 # lives in accumulation across a multi-tile K block (BOARD 2026-10-09 12:08Z, spd-swiglu). Counted vs
 # float64 on WH, S 384/512/736 x 4 seeds, 974 M elements per arm (perf/spd_pair/tail_outliers.py): the
@@ -530,13 +537,14 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0):
     fid, fp32 = ttnn.MathFidelity.HiFi3, True
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=fp32,
                                         dst_full_sync_en=full)
-    if TAIL_RNE & 4 and TAIL_KB1:   # the exact sum reads the float32 projection (c_6) straight to DST, all 32 bits
+    rne = _tail_rne()
+    if rne & 4 and TAIL_KB1:   # the exact sum reads the float32 projection (c_6) straight to DST, all 32 bits
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[6] = ttnn.UnpackToDestMode.UnpackToDestFp32
         ccfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(
         kernel_source=str(_TAIL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nt, int(resid), TAIL_SIGPOLY, TAIL_RNE, _tail_dw(kt, nt), TAIL_KB1,
+        compile_time_args=[kt, nt, int(resid), TAIL_SIGPOLY, rne, _tail_dw(kt, nt), TAIL_KB1,
                            int(brows is not None), int(g.dtype == ttnn.bfloat8_b), trans, TAIL_T_GRAN],
         runtime_args=cp, config=ccfg)
     cbs = [_tail_cb(0, core_grid, kt * nt), _tail_cb(1, core_grid, 2 * kt), _tail_cb(2, core_grid, 2 * kt, g.dtype),
