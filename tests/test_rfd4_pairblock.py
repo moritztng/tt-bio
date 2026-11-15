@@ -117,8 +117,8 @@ def test_pair_tail_residual_in_place(outgoing):
                              memory_config=ttnn.DRAM_MEMORY_CONFIG)
         zbt = _dev(zb, dev)
         got = tri(zbt, None, stream32=zt)
-    if T.arch_name() not in TAIL.T2_RES32_ARCHS:
-        # The float32-stream form declines here (wrong on Wormhole, see T2_RES32_ARCHS): nothing is written in
+    if not T.unpack_to_dest_fp32_ok():
+        # The float32-stream form declines here (wrong on Wormhole, see tenstorrent.UNPACK_TO_DEST_FP32_ARCHS): nothing is written in
         # place and the update comes back for the caller's residual, graded the same way.
         assert not tri.took_residual and got is not zt
         err = rel_rms(ttnn.to_torch(got).double().reshape(ref.shape), ref)
