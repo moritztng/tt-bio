@@ -525,8 +525,12 @@ def box_split(B: int, H: int, Q: int, cores: int):
 
     The factored split (`plan`) hands every core the same box, so at 5 samples and 16 heads it fills 80 cores and
     leaves the rest of a 110-core grid idle. Here each (batch, head) is cut into runs of `t` q chunks and each batch's
-    remainders are grouped `t // r` heads a core, for the smallest `t` that fits the grid. A box is
-    `(b, b_end, h, h_end, q, q_end)`, the kernels' own runtime ranges, so each row's arithmetic is unchanged."""
+    remainders are grouped `t // r` heads a core, for the smallest `t` that fits the grid. When a regular grid of
+    (samples, heads, q chunks) cuboids leaves fewer units on the busiest core, that wins instead: at 5 x 16 x 8 on
+    Wormhole's 72 cores the runs above cannot split q (t starts at 9 > 8) and fall back to whole heads, 16 units a
+    core, where 5-sample x 1-head x 2-chunk cuboids give 10. A box is `(b, b_end, h, h_end, q, q_end)`, the kernels'
+    own runtime ranges, so each row's arithmetic is unchanged."""
+    best = None
     for t in range(max(1, -(-B * H * Q // cores)), H * Q + 1):
         if t >= Q:
             g = t // Q
@@ -538,8 +542,15 @@ def box_split(B: int, H: int, Q: int, cores: int):
                 g = t // r
                 boxes += [(b, b + 1, h, min(h + g, H), full * t, Q) for b in range(B) for h in range(0, H, g)]
         if len(boxes) <= cores:
-            return t, tuple(boxes)
-    return None
+            best = (t, tuple(boxes))
+            break
+    cub = min(((tb * th * tq, tb, th, tq) for tb in range(1, B + 1) for th in range(1, H + 1) for tq in range(1, Q + 1)
+               if -(-B // tb) * -(-H // th) * -(-Q // tq) <= cores), default=None)
+    if cub and (best is None or cub[0] < best[0]):
+        _, tb, th, tq = cub
+        best = (cub[0], tuple((b, min(b + tb, B), h, min(h + th, H), q, min(q + tq, Q))
+                              for b in range(0, B, tb) for h in range(0, H, th) for q in range(0, Q, tq)))
+    return best
 
 
 def plan_for_shape(seq, heads, head_dim, q_chunk, k_chunk, grid=(11, 10), split=None,
