@@ -9,18 +9,21 @@ fold that exits cleanly but kills the next job is not a size the platform can ta
 
 The walk stops at the first rung that is not clean. A stalled fold (log silent for --stall s) or one past its
 budget gets SIGINT, then SIGKILL; resetting the board is left to the caller, because on a p300 a reset takes the
-pair down and only the booking knows the pair is ours. AICLK is sampled from sysfs during every fold.
+pair down and only the booking knows the pair is ours. AICLK is sampled during every fold (perf/clocksample.py).
 
     walk.py --card 2 --checkpoint CK --out DIR [--rungs 1088,1152,...] [--dry-run]
 
 One JSON line per rung in DIR/results.jsonl.
 """
-import argparse, json, os, signal, statistics, subprocess, sys, time
+import argparse, json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 WT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(WT))
 sys.path.insert(0, str(WT / "scripts"))
+sys.path.insert(0, str(WT / "perf"))
 import capacity_fixture  # noqa: E402
+import clocksample  # noqa: E402  (the shared sampler: sysfs on BH and on a WH Galaxy alike)
 
 RUNGS = (1088, 1152, 1216, 1280, 1344, 1408, 1472, 1536)
 COLD_1024_S = 486.2   # BH cold fold at 1024 tokens, qb2 p300c @1250 MHz (state/kestrel evidence)
@@ -29,13 +32,6 @@ PROBE = ("import torch, ttnn\nfrom tt_bio.main import ensure_p300_mesh_descripto
          "d = ttnn.open_device(device_id=0)\nt = ttnn.from_torch(torch.zeros((32, 32), dtype=torch.bfloat16), "
          "layout=ttnn.TILE_LAYOUT, device=d)\nttnn.add(t, t)\nttnn.synchronize_device(d)\nttnn.close_device(d)\n"
          "print('CARD_HEALTHY', flush=True)\n")
-
-
-def aiclk(card):
-    try:
-        return int(Path(f"/sys/class/tenstorrent/tenstorrent!{card}/tt_aiclk").read_text())
-    except (OSError, ValueError):
-        return None
 
 
 def env_for(card):
@@ -77,16 +73,13 @@ def fold(n, a, work):
     if a.dry_run:
         return dict(rec, verdict="DRY")
     log = work / f"r{n}.log"
-    t0, clocks = time.time(), []
-    with open(log, "w") as lf:
+    t0 = time.time()
+    with open(log, "w") as lf, clocksample.during(period=5.0) as clk:
         proc = subprocess.Popen(argv, stdout=lf, stderr=subprocess.STDOUT, env=env_for(a.card),
                                 start_new_session=True)
         verdict = None
         while proc.poll() is None:
             time.sleep(10)
-            c = aiclk(a.card)
-            if c:
-                clocks.append(c)
             idle = time.time() - log.stat().st_mtime
             if idle > a.stall:
                 verdict = "STALL"
@@ -100,9 +93,10 @@ def fold(n, a, work):
     cas = ca_count(out) if verdict is None and rc == 0 else 0
     if verdict is None:
         verdict = "PASS" if rc == 0 and cas >= rec["residues"] else "FAIL"
+    c = clk.summary().get(0, {})
     return dict(rec, verdict=verdict, rc=rc, wall_s=round(time.time() - t0, 1), ca_atoms=cas,
-                aiclk_median_mhz=statistics.median(clocks) if clocks else None,
-                aiclk_min_mhz=min(clocks, default=None), aiclk_samples=len(clocks), tail=tail)
+                aiclk_median_mhz=c.get("median"), aiclk_min_mhz=c.get("min"), aiclk_samples=c.get("n", 0),
+                tail=tail)
 
 
 def probe(a):
@@ -125,6 +119,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
+    os.environ["TT_VISIBLE_DEVICES"] = str(a.card)   # what clocksample reads; this process never opens a device
     head = subprocess.run(["git", "-C", str(WT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     for n in map(int, a.rungs.split(",")):
         rec = fold(n, a, a.out)
