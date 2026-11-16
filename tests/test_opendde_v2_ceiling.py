@@ -1,6 +1,6 @@
 """opendde-v2's size ceiling on both launch arches: the measured cap admitted, one more refused before a device opens.
 
-Blackhole: 1024 (nothing above it walked yet). Wormhole: 1280, walked on a Galaxy, 1344 fails on DRAM fragmentation.
+Blackhole: 1536, walked on an isolated p300c pair to the top of the ladder. Wormhole: 1280, walked on a Galaxy, 1344 fails on DRAM fragmentation.
 
 opendde-v2 shares opendde's trunk, which freezes at 1536 on Blackhole and leaves the chip refusing device opens.
 The row is tt_bio/size_limits.py "opendde-v2". The CLI cases go through `tt-bio predict` the way a user runs it,
@@ -18,7 +18,7 @@ from click.testing import CliRunner
 
 from tt_bio import main, size_limits as sl
 
-CAP = {"blackhole": (1024, None, "ladder_top"), "wormhole_b0": (1280, 1344, "memory")}
+CAP = {"blackhole": (1536, None, "ladder_top"), "wormhole_b0": (1280, 1344, "memory")}
 ARCHES = tuple(CAP)
 UBQ = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
 
@@ -107,4 +107,4 @@ def test_the_served_ceiling_is_the_cap(arch):
     c = sl.ceiling("opendde-v2", arch)
     assert c.measured and c.counts == sl.RESIDUES and c.residues == CAP[arch][0]
     with pytest.raises(sl.SizeTooLargeError):
-        sl.check("opendde-v2", 1536, arch=arch)
+        sl.check("opendde-v2", CAP[arch][0] + 1, arch=arch)
