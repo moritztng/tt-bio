@@ -27,6 +27,7 @@ import ttnn
 from . import dest_guard
 from . import mm_generic as MG
 from .envflags import env_flag
+from . import rne_add as _rne_add
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "trimul_tail"
 
@@ -312,6 +313,10 @@ def _sigpoly():
 # (tests/test_trimul_tail_epi.py's bound holds, rel_rms 0.00240 -> 0.00224) for +5 % tail time (gm9/gm10), so it
 # stays off: the fold grades pass without it.
 RNE = int(os.environ.get("TT_BIO_TRIMUL_RNE", "0"))
+# T2's residual z + update as one exact float32 SFPU add and one round to nearest-even (compute_ln.cpp T2_RNE), where
+# the FPU add truncates the update into srcA and breaks the sum's ties away from zero. Follows the pair-residual switch
+# (rne_add.PAIR); bfloat16 z, plain or GATE form (not FOLD / EXTRA, which keep the FPU add).
+RES_RNE = _rne_add.PAIR
 RES_ABL = 0          # the resident compute's stage ablation (see its compute.cpp). Diagnostic only.
 RES_STATS = [0, 0]   # served by the resident program, declined to the 2D one
 
@@ -959,12 +964,8 @@ def t2_fit_block(kt, nt, l1):
 # RFD4's (8, 12) (hidden 256 -> c_z 384) at the same block, only in the float32-stream form (`copy`, T2_RES32),
 # whose caller (the rfd4 trunk's `pair_tail` lever) gates it: no other model's T2 eligibility changes.
 T2_RES32_KEYS = {(8, 12)}
-# The float32-stream form is graded on Blackhole only. On a Wormhole Galaxy chip it is wrong, not imprecise: the sum
-# carries z exactly but the update lands at 0.56x plus noise, rel_rms 1.38 vs float64 (bar 0.05), both directions at
-# 256 tokens (perf/rfd4/wh/pair_tail_forms.py, .103 chip 26, 2026-10-23). The bf16 stream16 form the trunk runs by
-# default (`pair_bf16z`) is right there, rel_rms 0.0097 at a 0.0032 bf16 floor. Until the cause is found T2_RES32
-# declines on Wormhole and the call takes the unfused residual.
-T2_RES32_ARCHS = ("blackhole",)
+# The float32-stream form declines where a float32 CB cannot be unpacked to DEST (tenstorrent.UNPACK_TO_DEST_FP32_ARCHS,
+# Wormhole is wrong there); the bf16 stream16 form the RFD4 trunk runs by default (`pair_bf16z`) is right on both.
 # T2 reads x and g through TensorAccessors, so interleaved L1 operands need no kernel change. Accepted under
 # RFD4's `pair_tail_small`, whose chain leaves both in L1 below MIN_N; the residual stream and its copy stay DRAM.
 # A DRAM copy of the two instead lost (0.98x a trunk pass at 128 tokens, state/rfd4/bets/tri128.md).
@@ -1077,8 +1078,8 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
     if copy is None and not (stream16 or T2 or lever("trimul_t2" if wg is None else "trimul_t2g")):
         return "off"
     if copy is not None:
-        from .tenstorrent import arch_name
-        if arch_name() not in T2_RES32_ARCHS:
+        from .tenstorrent import unpack_to_dest_fp32_ok
+        if not unpack_to_dest_fp32_ok():
             return "res32_arch"
         if (resid is None or resid.dtype != ttnn.float32 or resid.layout != ttnn.TILE_LAYOUT
                 or resid.memory_config() != ttnn.DRAM_MEMORY_CONFIG
@@ -1178,6 +1179,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     res32 = copy is not None
     assert not (res32 and (moved is not None or fold)), "T2_RES32 is the plain or GATE form"
     defines = [("T2_RES32", "1")] if res32 else []
+    if RES_RNE and not (res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
+        defines.append(("T2_RNE", "1"))
     if _t2_zw(kt, nt, x) and moved is None:
         defines.append(("T2_ZW", "1"))
     z8 = resid.dtype == ttnn.bfloat8_b      # pair_bfp8z: z in c_7 and the sum out of c_2 are bfp8
@@ -1405,7 +1408,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), str(g.dtype), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
-           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
+           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid), str(t2_mm_fid(kt, nt, wg is not None)))
     entry = _CACHE.get(key)
@@ -1611,7 +1614,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     P = parts(T2CM_MIN_P or balance_split(_tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
-           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
+           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid),
            str(t2_mm_fid(kt, nt, gate)), bool(rot))
     entry = _CACHE.get(key)
