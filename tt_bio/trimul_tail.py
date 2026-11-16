@@ -315,7 +315,8 @@ def _sigpoly():
 RNE = int(os.environ.get("TT_BIO_TRIMUL_RNE", "0"))
 # T2's residual z + update as one exact float32 SFPU add and one round to nearest-even (compute_ln.cpp T2_RNE), where
 # the FPU add truncates the update into srcA and breaks the sum's ties away from zero. Follows the pair-residual switch
-# (rne_add.PAIR); bfloat16 z, plain or GATE form (not FOLD / EXTRA, which keep the FPU add).
+# (rne_add.PAIR); bfloat16 z, plain form only. The GATE form (`trimul_t2g`) serves only where it reproduces F1's
+# residual fold bit for bit (tenstorrent `_t2g_exact`), and F1 keeps the FPU add, as do FOLD and EXTRA.
 RES_RNE = _rne_add.PAIR
 RES_ABL = 0          # the resident compute's stage ablation (see its compute.cpp). Diagnostic only.
 RES_STATS = [0, 0]   # served by the resident program, declined to the 2D one
@@ -1179,7 +1180,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     res32 = copy is not None
     assert not (res32 and (moved is not None or fold)), "T2_RES32 is the plain or GATE form"
     defines = [("T2_RES32", "1")] if res32 else []
-    if RES_RNE and not (res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
+    if RES_RNE and not (gate or res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
         defines.append(("T2_RNE", "1"))
     if _t2_zw(kt, nt, x) and moved is None:
         defines.append(("T2_ZW", "1"))
