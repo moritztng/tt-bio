@@ -293,6 +293,9 @@ SPECS: dict[str, dict] = {
     # single-chain protocol as "opendde" -- this gate measures the shared code path's
     # throughput, not docking quality (that's release_gate.py's DockQ leg).
     "opendde-abag":   dict(kind="fold", unit="structures/s", direction="higher"),
+    # opendde-v2 is the wider OpenDDE checkpoint (OPENDDE_FAMILY in tt_bio/main.py) through the same class, with
+    # its own lever sets, so it gets its own cell by the opendde-abag rule above. Same light TRPCAGE protocol.
+    "opendde-v2":     dict(kind="fold", unit="structures/s", direction="higher"),
     # AF2-IG, the binder-design selection filter. It cannot fold TRPCAGE -- its input is a
     # designed complex, target plus binder backbone plus the binder's sequence -- so it
     # carries the committed 48-token example instead. Four trunk passes, no diffusion and no
