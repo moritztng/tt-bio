@@ -387,9 +387,9 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
         ),
     },
     # opendde-v2 shares opendde's trunk, and opendde FREEZES that trunk at 1536 on Blackhole and
-    # takes the chip with it. Both rows below are set from opendde-v2's OWN folds, not inherited:
-    # the largest it has folded on each arch is 1024 TOKENS, so 1024 is the cap and nothing above
-    # it is admitted until a walk measures it. Evidence lives in state/kestrel/evidence/ on pc.
+    # takes the chip with it. Both rows below are set from opendde-v2's OWN folds, not inherited.
+    # Blackhole stays at its measured 1024 until the isolated-pair walk runs; Wormhole is walked
+    # to 1280 and fails cleanly (DRAM fragmentation) at 1344. Evidence: state/kestrel/evidence/ on pc.
     "opendde-v2": {
         "blackhole": Ceiling(
             residues=1024, pass_at=1024, fail_at=None, binds=LADDER_TOP, mechanism=NO_FAILURE,
@@ -411,20 +411,23 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
                      "on an isolated pair measures them",
         ),
         "wormhole_b0": Ceiling(
-            residues=1024, pass_at=1024, fail_at=None, binds=LADDER_TOP, mechanism=NO_FAILURE,
+            residues=1280, pass_at=1280, fail_at=1344, binds=MEMORY, mechanism=FRAGMENTATION,
             ladder_ligand_atoms=0,
-            evidence="its OWN 1024 rung, not inherited from opendde: the 1536 opendde folds on a "
-                     "Galaxy chip says nothing about this checkpoint until it is walked. The "
-                     "fair-protocol gate (perf/kestrel/fair/wh.sh) folded k1024_7wux (976 residues "
-                     "in four chains plus P4G, 2x 6OI and 3x MG, 1024 TOKENS, its precomputed "
-                     "alignment, 10 recycles, 200 steps, 5 samples) on 8 chips at once in each of five sessions on the "
-                     "UF-EV-A6-GWH01 Galaxy, 2026-11-13/14, tt-bio 2e2f78222, firmware 19.10.0.0: "
-                     "warm 839.8-861.7 s per fold at AICLK 1000 MHz sampled DURING the fold, 40 "
-                     "folds on 20 distinct chips (state/kestrel/evidence/tt-galaxy_wh.jsonl). "
-                     "Also .107 chip 17 with the WH fp32 fix a2c2ad079: warm 837.9 s, cold 864.2 "
-                     "s, AICLK 1000 MHz mean (state/kestrel/evidence/whregress.md). LADDER_TOP "
-                     "because nothing above 1024 has been run; the wall is on TOKENS and "
-                     "ladder_ligand_atoms=0 leaves no room for a ligand on top of 1024 residues",
+            evidence="its OWN walk, not inherited from opendde. perf/kestrel/ceiling/wh.sh on the "
+                     "UF-EV-A6-GWH02 Galaxy (.112), two reserved-lend chips, tt-bio 0a5bc6964, "
+                     "2026-11-15 22:35Z-11-16 00:12Z, all-protein fixtures with alignment, 10 "
+                     "recycles, 200 steps, 5 samples, guard off, AICLK median 1000 MHz sampled "
+                     "DURING every fold: 1088 PASS 1535 s (chip 2), 1152 PASS 1806 s (chip 28), "
+                     "1216 PASS 2146 s (chip 2), 1280 PASS 2167 s (chip 28), every one with every "
+                     "CA placed and the chip opening clean after it. 1344 FAILS on chip 2 after "
+                     "2027 s: 6.54 GiB requested, 826.7 MiB free but the largest block 512.6 MiB "
+                     "(fragmentation); 1408 fails the same way at trunk recycle 1 on chip 28. "
+                     "Both failures are clean refusals and the chip opened healthy after each "
+                     "(state/kestrel/evidence/ceiling.md). Below the walk, the fair-protocol gate "
+                     "folded k1024_7wux (976 residues plus ligands, 1024 TOKENS) 40 times on 20 "
+                     "GWH01 chips at 839.8-861.7 s, 1000 MHz (evidence/tt-galaxy_wh.jsonl). The "
+                     "wall is on TOKENS and ladder_ligand_atoms=0 leaves no room for a ligand on "
+                     "top of 1280 residues",
         ),
     },
     "openfold3": {
