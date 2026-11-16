@@ -387,28 +387,30 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
         ),
     },
     # opendde-v2 shares opendde's trunk, and opendde FREEZES that trunk at 1536 on Blackhole and
-    # takes the chip with it. Both rows below are set from opendde-v2's OWN folds, not inherited.
-    # Blackhole stays at its measured 1024 until the isolated-pair walk runs; Wormhole is walked
+    # takes the chip with it. Both rows below are set from opendde-v2's OWN walks, not inherited:
+    # Blackhole folds every rung to 1536 with the chip opening clean after each; Wormhole folds
     # to 1280 and fails cleanly (DRAM fragmentation) at 1344. Evidence: state/kestrel/evidence/ on pc.
     "opendde-v2": {
         "blackhole": Ceiling(
-            residues=1024, pass_at=1024, fail_at=None, binds=LADDER_TOP, mechanism=NO_FAILURE,
+            residues=1536, pass_at=1536, fail_at=None, binds=LADDER_TOP, mechanism=NO_FAILURE,
             ladder_ligand_atoms=0,
-            evidence="its OWN 1024 rung, not inherited from opendde by architecture argument. The "
-                     "fair-protocol gate (perf/kestrel/fair/qb2arm.sh) folded k1024_7wux (976 "
-                     "residues in four chains plus P4G, 2x 6OI and 3x MG, 1024 TOKENS, its "
-                     "precomputed alignment, 10 recycles, 200 steps, 5 samples) five times in a row on qb2 p300c chip 1, 2026-11-14 "
-                     "17:33-18:10Z, tt-bio 50fc41ac6, firmware 19.11.0.0: warm 366.4-374.3 s at "
-                     "AICLK 1200-1212 MHz sampled DURING each fold, every session opening the chip "
-                     "again after the last (state/kestrel/evidence/tt-galaxy_bh.jsonl). Cold "
-                     "486.2 s at 1250 MHz on qb2 p300c card 3 with the fp32 PLM fix 0a3213a43, "
-                     "pLDDT 0.885; re-timed warm 377 s on dfc5070d6, qb2 card 2, 2026-11-13, "
-                     "1187-1350 MHz. LADDER_TOP because nothing above 1024 has been run. The wall "
-                     "is on TOKENS, so ladder_ligand_atoms=0 leaves no room for a ligand on top of "
-                     "1024 residues: 1024 is the largest token width measured, and opendde's "
-                     "trunk, which this model shares, freezes at 1536 on both p150a and p300c and "
-                     "leaves the chip refusing device opens. 1025 and up stay refused until a walk "
-                     "on an isolated pair measures them",
+            evidence="its OWN walk, not inherited from opendde. perf/kestrel/ceiling/walk.py on qb2 "
+                     "p300c chip 2 with its pair chip 3 booked and held idle, tt-bio 51afb8e6e, "
+                     "2026-11-16 09:20-11:24Z, scripts/capacity_fixture.py's all-protein tandem "
+                     "chain with its alignment, 10 recycles, 200 steps, 5 samples, guard off, "
+                     "AICLK sampled DURING every fold: 1088 PASS 625.6 s (median 1296 MHz), 1152 "
+                     "PASS 625.9 s (1281), 1216 PASS 817.0 s (1293), 1280 PASS 824.2 s (1293), 1344 "
+                     "PASS 873.0 s (1275), 1408 PASS 1067.3 s (1318), 1472 PASS 1097.4 s (1246), "
+                     "1536 PASS 1250.8 s (1225), every CA placed and a fresh device open on the "
+                     "same chip dispatching after every rung. opendde's trunk froze at recycle 9 "
+                     "of 10 at 1536 on the same board type; opendde-v2 ran through it. LADDER_TOP "
+                     "because 1536 is the top of the walk, nothing above it has run, so 1537 and "
+                     "up stay refused. Below the walk, the fair-protocol gate folded k1024_7wux "
+                     "(perf/kestrel/fair/qb2arm.sh, 976 residues plus ligands, 1024 TOKENS) five "
+                     "times on qb2 p300c chip 1, "
+                     "2026-11-14, tt-bio 50fc41ac6, warm 366.4-374.3 s at 1200-1212 MHz "
+                     "(state/kestrel/evidence/tt-galaxy_bh.jsonl). The wall is on TOKENS and "
+                     "ladder_ligand_atoms=0 leaves no room for a ligand on top of 1536 residues",
         ),
         "wormhole_b0": Ceiling(
             residues=1280, pass_at=1280, fail_at=1344, binds=MEMORY, mechanism=FRAGMENTATION,
