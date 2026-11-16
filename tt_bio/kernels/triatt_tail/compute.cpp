@@ -8,7 +8,10 @@
 // bf16 (c_4) for the matmul, which takes the whole K in one block, Nt in DW-wide strips. With RESID
 // the projection is packed to bf16 (c_5) and z added on the FPU, the order production's add_ uses.
 // RNE bit 0 rounds the gated product to nearest-even before its pack (the pack truncates), bit 1
-// the output. KB1 takes K one tile per DST pass and sums the passes in the packer (fp32 L1
+// the output. RNE bit 2 (the pair-RNE switch, rne_add.PAIR) makes each residual sum exact: z and the update
+// unpacked into DST, added by the SFPU in float32 and rounded once to nearest-even (`exact_sum_rne`). The FPU
+// add_tiles follows its narrowest operand and breaks ties away from zero, so bit 1 after it changes nothing and
+// every tri-att residual pushed z outward (state/kestrel/evidence/confshift.md). KB1 takes K one tile per DST pass and sums the passes in the packer (fp32 L1
 // accumulate into c_6), the order ttnn's matmul uses at in0_block_w 1: on Wormhole, fp32 DST
 // accumulation across a multi-tile K block writes rare elements off by exactly 1, 2 or 4.
 // OBIAS (KB1 only) seeds that fp32 sum with the out projection's bias: c_7 holds Nt bias tiles with
@@ -22,12 +25,34 @@
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
 
 ALWI void sigmoid_bf16_tile(uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(idst, (int)VectorMode::RC)));
+}
+
+// out <- round_rne_bf16(z + u) for n tiles, two a DST batch (z and u side by side in a 32-bit DST). Leaves
+// srcA in z_cb's format and the SFPU programmed for the add: the caller re-inits its sigmoid.
+ALWI void exact_sum_rne(uint32_t z_cb, uint32_t u_cb, uint32_t z0, uint32_t u0, uint32_t n, uint32_t out_cb) {
+    for (uint32_t j = 0; j < n; j += 2) {
+        const uint32_t r = n - j < 2 ? n - j : 2;
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short_with_dt(u_cb, z_cb);
+        for (uint32_t i = 0; i < r; ++i) copy_tile(z_cb, z0 + j + i, i);
+        copy_tile_to_dst_init_short_with_dt(z_cb, u_cb);
+        for (uint32_t i = 0; i < r; ++i) copy_tile(u_cb, u0 + j + i, 2 + i);
+        add_binary_tile_init();
+        for (uint32_t i = 0; i < r; ++i) add_binary_tile(i, 2 + i, i);
+        for (uint32_t i = 0; i < r; ++i) round_bf16_rne_tile(i);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < r; ++i) pack_tile(i, out_cb);
+        tile_regs_release();
+    }
+    copy_tile_to_dst_init_short_with_dt(u_cb, z_cb);
 }
 
 void kernel_main() {
@@ -166,6 +191,10 @@ void kernel_main() {
             cb_wait_front(z_cb, Nt);
             cb_reserve_back(out_cb, Nt);
             if constexpr (KB1) reconfig_data_format(z_cb, acc_cb);
+            if constexpr (RNE & 4) {
+                exact_sum_rne(z_cb, sum_cb, 0, 0, Nt, out_cb);
+                sigmoid_tile_init();
+            } else {
             add_tiles_init(z_cb, sum_cb);
             for (uint32_t n0 = 0; n0 < Nt; n0 += DW) {
                 tile_regs_acquire();
@@ -177,6 +206,7 @@ void kernel_main() {
                 tile_regs_wait();
                 for (uint32_t i = 0; i < DW; ++i) pack_tile(i, out_cb);
                 tile_regs_release();
+            }
             }
             cb_push_back(out_cb, Nt);
             cb_pop_front(sum_cb, Nt);
@@ -193,12 +223,16 @@ void kernel_main() {
                     cb_wait_front(z_cb, 32);
                     for (uint32_t q = 0; q < 32; q += GRAN) {
                         cb_reserve_back(s_cb, GRAN);
+                        if constexpr (RNE & 4) {
+                            exact_sum_rne(z_cb, t_cb, q, q, GRAN, s_cb);
+                        } else {
                         tile_regs_acquire();
                         for (uint32_t j = 0; j < GRAN; ++j) add_tiles(z_cb, t_cb, q + j, q + j, j);
                         tile_regs_commit();
                         tile_regs_wait();
                         for (uint32_t j = 0; j < GRAN; ++j) pack_tile(j, s_cb);
                         tile_regs_release();
+                        }
                         if (q + GRAN == 32) {
                             cb_pop_front(t_cb, 32);
                             cb_pop_front(z_cb, 32);

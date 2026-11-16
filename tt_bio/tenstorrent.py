@@ -29,6 +29,7 @@ from .addcmul_at import addcmul_at as _addcmul_at
 from . import ln_split as _ln_split
 from . import page_copy as _page_copy
 from . import pair_add as _pair_add
+from . import rne_add as _rne_add
 from . import pair_swiglu_ws as _pair_ws
 from . import pair_transpose_add as _pair_tr_add
 from .envflags import env_flag, env_int
@@ -8200,6 +8201,18 @@ def is_wormhole() -> bool:
     return arch_name() == "wormhole_b0"
 
 
+#: Architectures where a fused kernel may unpack a float32 CB straight into DEST (`UnpackToDestFp32`). On a Wormhole
+#: Galaxy chip that form is wrong, not imprecise, in both kernels that used it: trimul T2_RES32's update landed at 0.56x
+#: plus noise (rel_rms 1.38 vs float64, perf/rfd4/wh/pair_tail_forms.py, .103 chip 26, 2026-10-23), and the triangle-
+#: attention tail's exact pair-RNE sum (KB1, c_6) cut Kestrel's WH ipTM on 7zj4 from 0.69 to 0.36 (2026-11-15).
+#: Until the cause is found those paths decline on Wormhole and take their bfloat16-operand arithmetic.
+UNPACK_TO_DEST_FP32_ARCHS = ("blackhole",)
+
+
+def unpack_to_dest_fp32_ok() -> bool:
+    return arch_name() in UNPACK_TO_DEST_FP32_ARCHS
+
+
 def lofi_allowed() -> bool:
     """Whether a LoFi lever (`lofi`, `ws_lofi`, `triatt_lofi`) may take effect: Blackhole only. On Wormhole a LoFi
     matmul stalls one core's unpacker on some chips and the fold hangs until the op timeout (spd-fasthang 2026-10-08:
@@ -9830,6 +9843,22 @@ def _chunk_l1_per_core(t: ttnn.Tensor) -> int:
     return -(-tiles // cores) * tile
 
 
+# Pair residual sums round to nearest-even where `rne_add` serves them (`rne_add.PAIR` says why).
+_PAIR_RNE_ADD = _rne_add.PAIR
+# (rne sums, ttnn.add fallbacks)
+PAIR_RNE_ADD_STATS = [0, 0]
+
+
+def _pair_sum(a: ttnn.Tensor, b: ttnn.Tensor, out: ttnn.Tensor | None = None) -> ttnn.Tensor:
+    """`a + b` for a pair residual, rounded to nearest-even where `rne_add` serves it; `out=a` sums in place."""
+    if _PAIR_RNE_ADD and a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat16:
+        if _rne_add.eligible(a, b, a.memory_config()):
+            PAIR_RNE_ADD_STATS[0] += 1
+            return _rne_add.rne_add(a, b, memory_config=a.memory_config(), out=out)
+    PAIR_RNE_ADD_STATS[1] += 1
+    return ttnn.add_(a, b) if out is a else ttnn.add(a, b)
+
+
 def _add_input(x: ttnn.Tensor, u: ttnn.Tensor) -> ttnn.Tensor:
     """`x + u`, consuming `x`: the end of every pair op's `add_to_input` path.
 
@@ -9840,7 +9869,7 @@ def _add_input(x: ttnn.Tensor, u: ttnn.Tensor) -> ttnn.Tensor:
     same op the Pairformer layer ran itself."""
     if u is x or not x.is_allocated():
         return u
-    x = ttnn.add_(x, u)
+    x = _pair_sum(x, u, out=x)
     ttnn.deallocate(u)
     return x
 
@@ -11264,68 +11293,75 @@ class TriangleMultiplication(Module):
         since at that size one row block of the pair is already more than the grid's L1. The
         alternative is `_in_proj_rows`, which builds each channel group's whole projection and,
         past `concat_host_bytes()`, joins it on the host: at OpenDDE's 1536-residue refiner that
-        was four 6.95 GB round trips per trimul. R is then the widest tile multiple up to
-        `_TRIMUL_INPROJ_ROWBLOCK_R` that divides H, so 3008 (= 64 * 47) blocks at 64.
+        was four 6.95 GB round trips per trimul. R is then `_TRIMUL_INPROJ_ROWBLOCK_R` with a
+        short last block: 1952 (= 32 * 61, the 1024-residue refiner) has no wider divisor and ran
+        61 blocks of 32 rows. If DRAM refuses that block, the widest tile multiple up to the cap
+        that divides H is next (3008 = 64 * 47 blocks at 64). Rows are independent, so the block
+        height changes no bit.
 
         Returns `(None, None)` if the block shape is not eligible, so the caller falls back to the
         whole-tensor projection with nothing spent but the gate.
         """
+        T = _reblock.TILE_H
         if x_norm_in is None:
-            R = next((r for r in range(_TRIMUL_INPROJ_ROWBLOCK_R, 0, -_reblock.TILE_H)
-                      if H % r == 0), 0)
+            cap = _TRIMUL_INPROJ_ROWBLOCK_R // T * T
+            heights = dict.fromkeys((cap, next((r for r in range(cap, 0, -T) if H % r == 0), 0)))
             l1 = ttnn.DRAM_MEMORY_CONFIG
         else:
-            R = _TRIMUL_INPROJ_ROWBLOCK_R
+            heights = (_TRIMUL_INPROJ_ROWBLOCK_R,) if H % _TRIMUL_INPROJ_ROWBLOCK_R == 0 else ()
             l1 = ttnn.L1_MEMORY_CONFIG
-        if not R or R % _reblock.TILE_H or H % R:
-            return None, None
         cw = int((x_in if x_norm_in is None else x_norm_in).shape[-1])
-        key = (H, cw, slice_c, R, x_norm_in is None, str(memory_config.buffer_type))
-        if key in _GATED_ROWBLOCK_REFUSED:
-            return None, None
         a = b = None
-        try:
-            for s_off in range(0, H, R):
-                if x_norm_in is None:
-                    raw = x_in[:, s_off:s_off + R]
-                    rows = ttnn.layer_norm(
-                        raw, weight=self.in_norm_weight, bias=self.in_norm_bias, epsilon=1e-5,
-                        compute_kernel_config=ln_compute_kernel_config(self.compute_kernel_config),
-                        memory_config=l1)
-                    ttnn.deallocate(raw)
-                else:
-                    rows = ttnn.slice(x_norm_in, [0, s_off, 0, 0], [1, s_off + R, H, cw],
-                                      memory_config=l1)
-                blk = ttnn.experimental.minimal_matmul(
-                    rows, w, bias_tensor=bias, memory_config=l1, dtype=_dtype(),
-                    compute_kernel_config=self.compute_kernel_config)
-                ttnn.deallocate(rows)
-                if a is None:
-                    if not _reblock.eligible_gated(blk, slice_c, memory_config):
-                        ttnn.deallocate(blk)
-                        return None, None
-                    a, b = [ttnn.allocate_tensor_on_device(
-                        ttnn.Shape([1, slice_c, H, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
-                        self.device, memory_config) for _ in range(2)]
-                _reblock.reblock_permute_gated(blk, gp_off("p_a", slice_c),
-                                               gp_off("g_a", slice_c), slice_c,
-                                               out=a, row_off=s_off)
-                _reblock.reblock_permute_gated(blk, gp_off("p_b", slice_c),
-                                               gp_off("g_b", slice_c), slice_c,
-                                               out=b, row_off=s_off)
-                ttnn.deallocate(blk)
-        except RuntimeError as exc:
-            # An L1 refusal here is a budget miss, not a wrong answer: drop what was allocated and
-            # let the caller run the whole-tensor projection. Report it first, so the `critical`
-            # text tt-metal already wrote to fd 2 is attributed to this site instead of reading
-            # like the cause of death of a fold that went on to finish.
-            # Remember it, as every other refusal site does: the budget miss repeats on every call
-            # at this shape, and a refusal that is not remembered moves `refusals_learned` each time.
-            _GATED_ROWBLOCK_REFUSED.add(key)
-            report_l1_refusal("reblock_gated_inproj", exc)
-            for t in (a, b):
-                if t is not None:
-                    ttnn.deallocate(t)
+        for R in heights:
+            key = (H, cw, slice_c, R, x_norm_in is None, str(memory_config.buffer_type))
+            if not R or R % T or key in _GATED_ROWBLOCK_REFUSED:
+                continue
+            a = b = None
+            try:
+                for s_off in range(0, H, R):
+                    e = min(s_off + R, H)
+                    if x_norm_in is None:
+                        raw = x_in[:, s_off:e]
+                        rows = ttnn.layer_norm(
+                            raw, weight=self.in_norm_weight, bias=self.in_norm_bias, epsilon=1e-5,
+                            compute_kernel_config=ln_compute_kernel_config(self.compute_kernel_config),
+                            memory_config=l1)
+                        ttnn.deallocate(raw)
+                    else:
+                        rows = ttnn.slice(x_norm_in, [0, s_off, 0, 0], [1, e, H, cw], memory_config=l1)
+                    blk = ttnn.experimental.minimal_matmul(
+                        rows, w, bias_tensor=bias, memory_config=l1, dtype=_dtype(),
+                        compute_kernel_config=self.compute_kernel_config)
+                    ttnn.deallocate(rows)
+                    if a is None:
+                        if not _reblock.eligible_gated(blk, slice_c, memory_config):
+                            ttnn.deallocate(blk)
+                            return None, None
+                        a, b = [ttnn.allocate_tensor_on_device(
+                            ttnn.Shape([1, slice_c, H, H]), ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                            self.device, memory_config) for _ in range(2)]
+                    _reblock.reblock_permute_gated(blk, gp_off("p_a", slice_c),
+                                                   gp_off("g_a", slice_c), slice_c,
+                                                   out=a, row_off=s_off)
+                    _reblock.reblock_permute_gated(blk, gp_off("p_b", slice_c),
+                                                   gp_off("g_b", slice_c), slice_c,
+                                                   out=b, row_off=s_off)
+                    ttnn.deallocate(blk)
+                break
+            except RuntimeError as exc:
+                # A refusal here is a budget miss, not a wrong answer: drop what was allocated and try
+                # the next block height, or let the caller run the whole-tensor projection. Report it
+                # first, so the `critical` text tt-metal already wrote to fd 2 is attributed to this site
+                # instead of reading like the cause of death of a fold that went on to finish.
+                # Remember it, as every other refusal site does: the budget miss repeats on every call
+                # at this shape, and a refusal that is not remembered moves `refusals_learned` each time.
+                _GATED_ROWBLOCK_REFUSED.add(key)
+                report_l1_refusal("reblock_gated_inproj", exc)
+                for t in (a, b):
+                    if t is not None:
+                        ttnn.deallocate(t)
+                a = b = None
+        if a is None:
             return None, None
         # The kernel moves (0, 3, 1, 2). The other variant is that move followed by a transpose,
         # which is what `_transform_chunk_gated` does per chunk and what happens here once the
@@ -12540,7 +12576,7 @@ class TriangleMultiplication(Module):
                 p_block, g_block, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
             ttnn.deallocate(g_block)
             if residual:
-                y_add = ttnn.add(r, y)
+                y_add = _pair_sum(r, y)
                 ttnn.deallocate(y)
                 if e - s < H:               # a whole-axis slice is x_in itself
                     ttnn.deallocate(r)
@@ -13546,7 +13582,7 @@ class TriangleAttention(Module):
                     r = x[:, s:end, :] if self.ending else x[s:end, :, :]
                     if self.ending and not back:
                         r = _pair_transpose(r, ttnn.DRAM_MEMORY_CONFIG)
-                    r_add = ttnn.add(r, out_chunk)
+                    r_add = _pair_sum(r, out_chunk)
                     ttnn.deallocate(out_chunk)
                     if end - s < S or (self.ending and not back):  # a whole-axis slice is x
                         ttnn.deallocate(r)
@@ -15065,7 +15101,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
         if out is None:
             out = o
         else:
-            ttnn.add_(out, o)
+            out = _pair_sum(out, o, out=out)
             ttnn.deallocate(o)
     ttnn.deallocate(x_norm)
     return out
@@ -15243,17 +15279,10 @@ class Transition(Module):
                 return out
         out = self._weight_stationary(x, memory_config)
         if out is not None:
-            if not add_to_input:
-                return out
-            x = ttnn.add_(x, out)
-            ttnn.deallocate(out)
-            return x
+            return _add_input(x, out) if add_to_input else out
         add_rows = add_to_input and self._add_rows_ok(x, memory_config)
         if add_to_input and not add_rows and not (len(x.shape) == 4 and x.shape[1] > SEQ_LEN_MORE_CHUNKING):
-            u = self(x, memory_config)
-            x = ttnn.add_(x, u)
-            ttnn.deallocate(u)
-            return x
+            return _add_input(x, self(x, memory_config))
         if add_to_input:
             # From here the assembled result is x + update: the residual stream itself, which outlives this
             # layer, not a bare update the caller adds and frees (above). The L1 hint is priced for the latter
@@ -15649,7 +15678,7 @@ class Transition(Module):
                 if not w_chunked:
                     y = swiglu(c)
                     if add_to_input:
-                        y_add = ttnn.add(c, y)
+                        y_add = _pair_sum(c, y)
                         ttnn.deallocate(y)
                         y = y_add
                     if c is not x:
@@ -15671,7 +15700,7 @@ class Transition(Module):
                         for wp in w_parts:
                             ttnn.deallocate(wp)
                     if add_to_input:
-                        y_add = ttnn.add(c, y)
+                        y_add = _pair_sum(c, y)
                         ttnn.deallocate(y)
                         y = y_add
                     if c is not x:
@@ -15690,13 +15719,13 @@ class Transition(Module):
             # eager path below joins the blocks with a concat and the caller then runs add_ over
             # the whole pair: 2P + 3P of traffic for 3P here. swiglu is row-local, so block I's
             # update depends on x[I] alone and x[I] can take the sum once the block is done. Same
-            # heights, same blocks, and `pair_add` adds the way ttnn.add does: the same bytes.
+            # heights, same blocks, and `pair_add` adds the way `_pair_sum` does: the same bytes.
             for s in range(0, H, transition_h_chunk_size):
                 c = x if transition_h_chunk_size >= H else _rows(x, s, min(s + transition_h_chunk_size, H))
                 y = swiglu(c)
                 if c is not x:
                     ttnn.deallocate(c)
-                _pair_add.add_rows(x, y, s)
+                _pair_add.add_rows(x, y, s, rne=_PAIR_RNE_ADD)
                 ttnn.deallocate(y)
                 PAIR_INPLACE_STATS[1] += 1
             TRANSITION_ADD_ROWS_STATS[0] += 1
@@ -15710,9 +15739,7 @@ class Transition(Module):
                 ttnn.concat([swiglu(c[:, :, w:min(w + w_chunk, W), :]) for w in range(0, W, w_chunk)], dim=2)
                 for c in chunks
             ], 1, None)
-            x = ttnn.add_(x, out)
-            ttnn.deallocate(out)
-            return x
+            return _add_input(x, out)
         if not w_chunked:
             return _concat_to(
                 [swiglu(c) for c in chunks], 1, memory_config)
@@ -15732,7 +15759,7 @@ def _z_compute(z: ttnn.Tensor, wide: bool) -> ttnn.Tensor:
 def _z_residual(z: ttnn.Tensor, zc: ttnn.Tensor, update: ttnn.Tensor, wide: bool) -> ttnn.Tensor:
     """`z + update`: the shipped in-place bf16 add, or an fp32 sum when `wide`."""
     if not wide:
-        z = ttnn.add_(z, update)
+        z = _pair_sum(z, update, out=z)
         ttnn.deallocate(update)
         return z
     f32 = lambda t: t if t.dtype == ttnn.float32 else ttnn.typecast(t, ttnn.float32)
