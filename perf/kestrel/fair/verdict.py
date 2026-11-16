@@ -45,8 +45,9 @@ PLATFORM = {"bh": "galaxy_bh", "wh": "galaxy_wh"}
 BH_BOARDS = ("p150a", "p300c")  # D-ko-19: a qb2 p300c chip stands in while qb1's p150a is out
 CLOCK = {"bh": (1200, None), "wh": (950, 1050)}  # admitted AICLK MHz per round, PROTOCOL section 5
 # per arch: diffusion in fp32 like upstream, ~15 % slower than bf16 (767f2cd2d, D-ko-118); on BH also the normal
-# trunk at HiFi3, the bhconf quality fix (dfc5070d6, D-ko-224, which carries 767f2cd2d)
-ENGINE_FLOOR = {"bh": "dfc5070d6", "wh": "767f2cd2d"}
+# trunk at HiFi3, the bhconf quality fix (dfc5070d6, D-ko-224, which carries 767f2cd2d). D-ko-285: the graded stack,
+# BH 842d384ed (pair-RNE, PAIR16 off on BH normal) and WH 8da4144a8 (tri-att tail without fp32 unpack-to-DEST on WH)
+ENGINE_FLOOR = {"bh": "842d384ed", "wh": "8da4144a8"}
 
 
 def floor_check(repo, floors):
@@ -276,6 +277,8 @@ def main():
                          "(GPU at its best) until fair-gpu grades it in or rejects it")
     ap.add_argument("--engine-floor", nargs="*", default=[], metavar="ARCH=SHA",
                     help=f"a TT line counts only if its sha contains its arch's floor (default {ENGINE_FLOOR})")
+    ap.add_argument("--ref", default=REF, help=f"the branch a TT sha must be on (default {REF}); the graded stack branch "
+                    "stands in while the land row has not moved it onto conf/kestrel yet (D-ko-307)")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
     floor = floor_check(a.repo, ENGINE_FLOOR | dict(x.split("=", 1) for x in a.engine_floor))
@@ -284,9 +287,9 @@ def main():
     void, charge = control_voids(a.runs)
     with tempfile.TemporaryDirectory() as d:
         rule = lambda r, arch: void.get(r.get("raw")) or check(r, arch) or floor(r, arch)  # noqa: E731
-        ok = lambda r: M.admit(r | {"chips": M.MIN_WH_CHIPS}, a.repo, MODEL, REF, rule, BH_BOARDS)[1] is None  # noqa
+        ok = lambda r: M.admit(r | {"chips": M.MIN_WH_CHIPS}, a.repo, MODEL, a.ref, rule, BH_BOARDS)[1] is None  # noqa
         runs = concurrent_lines(pool_lines(a.runs, void, charge, Path(d, "runs.jsonl")), ok)
-        tt, rejected = M.tt_side([runs], a.repo, MODEL, REF, rule, BH_BOARDS,
+        tt, rejected = M.tt_side([runs], a.repo, MODEL, a.ref, rule, BH_BOARDS,
                                  scale=lambda r: r.get("control_factor", 1.0))
     gpu, ungraded = gpu_reference(state / "evidence" / "gpu-b200.jsonl", state / "gpu" / "arm_grade-b200.json",
                                   a.gpu_ungraded)
@@ -321,7 +324,7 @@ def main():
     old = json.loads((state / "VERDICT.json").read_text()) if (state / "VERDICT.json").exists() else {}
     out = {"verdict": verdict, "bar": BAR, "sizes": sizes, "usd_per_chip": usd, "tt_rejected_measure_rounds": rejected,
            "tt_void_runs": void, "tt_control_charge": charge, "user_sizes": user_sizes(a.runs, charge, floor),
-           "work": WORK, "main_ref": REF,
+           "work": WORK, "main_ref": a.ref,
            "formula": "(predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_dgx)",
            "protocol": "state/kestrel/PROTOCOL.md", "written": written}
     out |= {k: v for k, v in old.items() if k not in out}  # keys other rows own, e.g. the launch example

@@ -39,7 +39,9 @@ next_gang() {
     # A 1024 session (~38 min) outlasts a JST-daytime lend (recalls at 19-29 min, 11-12), so a 1024 gang queued
     # between 23:00Z and 09:00Z (JST 08-18) is held in $K/held and moved into the pool queue at 09:00Z.
     q=$HOME/spd/pool/queue h=$(date -u +%-H) wait=0
-    [ "${left# }" = 1024 ] && { [ $h -ge 23 ] || [ $h -lt 9 ]; } && wait=$(( $(date -u -d "$([ $h -ge 23 ] && echo tomorrow) 09:00" +%s) - $(date +%s) ))
+    # gate/hold-until (an epoch, set by the row) replaces that window: hold until then, no night hold after it.
+    if [ -f $K/hold-until ]; then wait=$(( $(cat $K/hold-until) - $(date +%s) ))
+    else [ "${left# }" = 1024 ] && { [ $h -ge 23 ] || [ $h -lt 9 ]; } && wait=$(( $(date -u -d "$([ $h -ge 23 ] && echo tomorrow) 09:00" +%s) - $(date +%s) )); fi
     [ $wait -gt 0 ] && q=$K/held && mkdir -p $q
     for k in 1 2 3 4 5 6 7 8; do
       sed -e "s/@ID@/kestrelwh-g$n/" -e "s/@G@/$n/g" -e "s/@MEM@/$mem/" -e "s/@CAP@/$cap/" $K/job.tmpl \
@@ -47,7 +49,7 @@ next_gang() {
     done
     if [ $wait -gt 0 ]; then
       setsid nohup bash -c "sleep $wait; mv $q/1-kestrel-fair-tt-kestrelwh-g$n-k*.sh $HOME/spd/pool/queue/" >/dev/null 2>&1 &
-      say "held g$n for$left until $(date -u -d "+$wait sec" +%FT%TZ) (JST day), timer pid $!"
+      say "held g$n for$left until $(date -u -d "+$wait sec" +%FT%TZ), timer pid $!"
     else
       say "queued g$n for$left"
     fi
