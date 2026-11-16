@@ -356,9 +356,9 @@
    }
   },
   "p300c": {
-   "recorded": "2026-11-02T14:19:53Z",
+   "recorded": "2026-11-16T11:31:18Z",
    "host": "tt-quietbox2",
-   "tree": "1cf560aa6cade818a8cd264105d6417ed6e2e721",
+   "tree": "618fda4d0f2916e6a6b7c07adce0fd231170fca6",
    "dirty_tree": false,
    "geometry": {
     "arch": "blackhole",
@@ -377,7 +377,7 @@
     },
     "board_type": "p300c",
     "host": "tt-quietbox2",
-    "card": 1
+    "card": 2
    },
    "reductions": [
     "diffusion_samples=1. Samples are independent and add no peak, so this costs no coverage.",
@@ -784,6 +784,25 @@
      "ceilings_fingerprint": "7a69c6f8c8589c16",
      "tree": "1cf560aa6cade818a8cd264105d6417ed6e2e721",
      "measured_on": "tt-quietbox2:1"
+    },
+    "opendde-v2": {
+     "verdict": "PASS",
+     "tokens_requested": 1536,
+     "tokens_padded": 1536,
+     "residues": 1536,
+     "msa_rows_effective": 8832,
+     "dram_peak_bytes": 11429630976,
+     "dram_total_bytes": 33923530240,
+     "wall_s": 981.1,
+     "mechanism": null,
+     "decided_by": "residency",
+     "ceiling_tokens": null,
+     "alloc_ceiling_tokens": null,
+     "alloc_ceiling_note": null,
+     "reason": null,
+     "ceilings_fingerprint": "a1ec44cf5d591c7f",
+     "tree": "618fda4d0f2916e6a6b7c07adce0fd231170fca6",
+     "measured_on": "tt-quietbox2:2"
     }
    }
   }
