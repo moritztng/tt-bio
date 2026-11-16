@@ -1,25 +1,39 @@
 #!/bin/bash
-# capacity_gate for opendde-v2 on qb2's p300c pair 2+3 (chip 2 runs, chip 3 held idle), inside our book.py window.
-# Report only: the baseline is written on pc with `capacity_gate.py --record-from REPORT`, so the cell carries the
-# ceiling table of the tree that ran it and nothing on qb2 edits the repo. --no-card-reset: a reset takes the pair
-# down and is the operator's call. Files stay under ~/conf/kestrel (700, embargo).
-# usage: setsid nohup gate.sh OWNER > /dev/null 2>&1 &
+# capacity_gate for opendde-v2 on one QuietBox chip, inside our book.py window.
+# usage: setsid nohup gate.sh OWNER CARD_TYPE CHIP [HOLD_CHIP] > /dev/null 2>&1 &
+#   qb2 p300c: gate.sh fleet-kestrel-ceiling p300c 2 3   (chip 3 is chip 2's p300 partner, booked and held idle)
+#   qb1 p150a: gate.sh fleet-kestrel-ceiling p150a 0     (a p150a is one chip, nothing to hold)
+# Report only: the baseline is written with `capacity_gate.py --record-from REPORT`, so the cell carries the ceiling
+# table of the tree that ran it and nothing on the box edits the repo. --no-card-reset: a reset takes a p300 pair down
+# and is the operator's call. Files stay under ~/conf/kestrel (700, embargo). The tree is $C/gtree, its own checkout.
 set -u
-OWNER=${1:-fleet-kestrel-ceiling}
-K=/home/ttuser/conf/kestrel; C=$K/ceiling; T=$C/gtree; O=$C/gate  # gtree: its own checkout, the walk imports from tree
-B=/home/ttuser/rfd4-size-old/perf/spd/book.py
+OWNER=$1 TYPE=$2 CHIP=$3 HOLD=${4:-}
+CHIPS=$CHIP${HOLD:+,$HOLD}
+K=$HOME/conf/kestrel; C=$K/ceiling; T=$C/gtree; O=$C/gate
+B=$HOME/spd/feed/book.py
+BOX=$(case $(hostname) in tt-quietbox2) echo qb2;; *) echo qb1;; esac)
 mkdir -p $O; exec >> $O/run.log 2>&1
-echo "$(date -u +%FT%TZ) waiting for $OWNER on chips 2,3"
-until python3 $B active 2 | grep -qx "$OWNER" && python3 $B active 3 | grep -qx "$OWNER"; do
-  python3 $B add $OWNER 2,3 3600 --note "kestrel-ceiling capacity_gate" > /dev/null
+echo "$(date -u +%FT%TZ) waiting for $OWNER on $BOX chips $CHIPS ($TYPE)"
+booked() { for c in ${CHIPS//,/ }; do python3 $B active $c | grep -qx "$OWNER" || return 1; done; }
+give_up=$(( $(date +%s) + 6*3600 ))  # a cardblocked chip refuses every add (rc 3); do not wait on it forever
+until booked; do
+  [ $(date +%s) -lt $give_up ] || { echo "$(date -u +%FT%TZ) no window in 6 h, giving up"; exit 75; }
+  python3 $B add $OWNER $CHIPS 3600 --note "kestrel-ceiling capacity_gate $TYPE" > /dev/null
   sleep 60
 done
-exec 8> /home/ttuser/spd_qb2_chip2.lock 7> /home/ttuser/spd_qb2_chip3.lock
-flock -w 3600 8 && flock -w 3600 7 || { echo "$(date -u +%FT%TZ) chip flock busy"; exit 75; }
-echo "$(date -u +%FT%TZ) window open, gate on chip 2 tree $(git -C $T rev-parse --short HEAD)"
-cd $T && TT_BIO_KESTREL=$K/drop/opendde_v2_rc_bf16.pt TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz \
-  TT_BIO_LEASE_CARDS=2 TT_BIO_LEASE_HOLDER=worker:kestrel-ceiling \
-  timeout 7200 $K/ttbio-venv/bin/python scripts/capacity_gate.py --models opendde-v2 --workers localhost:2 \
-  --card-type p300c --no-card-reset --work-dir $O/work --report $O/report_p300c.json 7>&- 8>&-
+# Every flock name the box's other users take for these chips (card* and chip* both exist on qb2).
+fd=20
+for c in ${CHIPS//,/ }; do for n in card chip; do
+  eval "exec $fd> $HOME/spd_${BOX}_$n$c.lock"
+  flock -w 3600 $fd || { echo "$(date -u +%FT%TZ) flock spd_${BOX}_$n$c busy"; python3 $B rm $OWNER > /dev/null; exit 75; }
+  fd=$((fd+1))
+done; done
+echo "$(date -u +%FT%TZ) window open, gate on chip $CHIP tree $(git -C $T rev-parse --short HEAD 2>/dev/null || cat $T/.sha)"
+# The child does not inherit the lock fds: an orphan it leaves behind must not keep the chips locked.
+(for f in $(seq 20 $((fd-1))); do eval "exec $f>&-"; done
+ cd $T && exec env TT_BIO_KESTREL=$K/drop/opendde_v2_rc_bf16.pt TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz \
+  TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:kestrel-ceiling \
+  timeout 7200 $K/ttbio-venv/bin/python scripts/capacity_gate.py --models opendde-v2 --workers localhost:$CHIP \
+  --card-type $TYPE --no-card-reset --work-dir $O/work-$TYPE --report $O/report_$TYPE.json)
 echo "$(date -u +%FT%TZ) gate rc $?"
 python3 $B rm $OWNER > /dev/null
