@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -873,6 +874,13 @@ def _protenix_family() -> tuple[str, ...]:
     from tt_bio.main import PROTENIX_FAMILY
 
     return PROTENIX_FAMILY
+
+
+def _finishes_on_host(cfg: dict[str, Any]) -> bool:
+    """Whether ``fold_one``'s ``finish`` for this run is host work only (OpenDDE, Kestrel, Protenix), so the
+    worker loop may write job N's outputs on its finisher thread while the chip folds job N+1. Boltz-2's
+    affinity leg runs on the chip after the structure, so it and every other model finish in line."""
+    return cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2", *_protenix_family())
 
 
 def _trace_default(flag) -> bool:
@@ -2593,6 +2601,17 @@ def run_worker_loop(
     # KeyboardInterrupt handler below reads it to tell an ordinary stop from a
     # killed fold.
     inflight: dict[str, Any] | None = None
+    # One job at a time may still be finishing (outputs written, result sent) on this thread
+    # while the chip folds the next one; see _finishes_on_host. ``pending`` is (job id, future).
+    finisher = ThreadPoolExecutor(1, thread_name_prefix="finish")
+    pending: tuple[str, Any] | None = None
+
+    def drain():
+        nonlocal pending
+        if pending is not None:
+            pending[1].result()
+            pending = None
+
     try:
         while True:
             if _dispatcher_pid and os.getppid() != _dispatcher_pid:
@@ -2606,7 +2625,8 @@ def run_worker_loop(
                 # can keep us on it (affinity) and avoid a reload.
                 worker_info["model"] = state.model_id
                 worker_info["warm"] = state.config_hash
-                lease = client.lease(worker_info, batch_size=1)
+                lease = client.lease(worker_info, batch_size=1,
+                                     finishing=[pending[0]] if pending else ())
             except Exception:
                 time.sleep(idle_poll)
                 continue
@@ -2628,6 +2648,7 @@ def run_worker_loop(
             # fresh one per shard (which raced the UMD device-init path and
             # deadlocked). Free the predict model first (memory) but keep the chip.
             if cfg.get("kind") == "design":
+                drain()
                 state.free_model()
                 shard = {"rfd3": _execute_rfd3_job_inprocess,
                          "pxdesign": _execute_pxdesign_job_inprocess,
@@ -2646,6 +2667,7 @@ def run_worker_loop(
                 # Reload weights only when the model actually changes — a resident
                 # model is reused across runs/users of the same model.
                 if not state.configured_for(cfg):
+                    drain()
                     state.reset()
                     emit(run_id, "loading")
                     state.load_model(cfg)
@@ -2676,8 +2698,11 @@ def run_worker_loop(
                 # finally: a finally runs before the exception reaches the handler
                 # below, which would hide the very case this exists to catch.
                 inflight = job
-                _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
+                settle = _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
                 inflight = None
+                drain()                        # at most one finish in flight
+                if settle is not None:
+                    pending = (job["id"], finisher.submit(settle))
                 leased_at = time.time()
     except KeyboardInterrupt as exc:
         # SIGINT between leases is how _stop_worker_processes ends a FINISHED run, so
@@ -2713,6 +2738,7 @@ def run_worker_loop(
                       f"{traceback.format_exc()}")
         raise
     finally:
+        finisher.shutdown(wait=True)   # a finishing job's outputs and result still go out
         state.reset()
         _cleanup_worker_capture()
 
@@ -2726,7 +2752,10 @@ def _execute_job(
     worker_id: str,
     meta: dict[str, Any],
     leased_at: float | None = None,
-) -> None:
+):
+    """Fold one leased job. Returns None once its result is sent, or, when the model finishes on the
+    host (_finishes_on_host), ``settle``: write the outputs and send the result, safe on another
+    thread while the chip folds the next job."""
     job_id = job["id"]
     filename = job.get("name") or f"{job_id}.yaml"
     t0 = time.time()
@@ -2750,63 +2779,78 @@ def _execute_job(
     job_cfg["struct_dir"] = str(output_dir)
     job_cfg["job_id"] = job_id
 
-    outputs: dict[str, str] = {}
     emit("start", name=job_id)
+    finish = None
     try:
         try:
             stage_input(job, input_path)
         except Exception as exc:
             raise RuntimeError(f"failed to decode input bytes: {exc}") from exc
-
-        metrics, best, feats = state.predict_one(input_path, job_cfg)
-        emit("stage", stage="saving")
-        if metrics:
-            row.update(metrics)
-            row["status"] = "ok"
-            # runtime_s is the whole job, affinity included. Stamping it here, before
-            # predict_affinity, made results.json report the structure leg only: a 191 s
-            # affinity prediction read 32 s, so anyone pricing the affinity path off the
-            # result file was off by ~6x. The split is reported too, because the two legs
-            # have very different cost drivers.
-            structure_runtime_s = round(time.time() - t0, 1)
-            if feats["record"].affinity and best is not None:
-                t_aff = time.time()
-                try:
-                    aff = state.predict_affinity(input_path, best, job_cfg)
-                    row.update(aff)
-                except Exception as exc:
-                    # The structure stands, so the row stays ok; but a screen reads the
-                    # affinity, and a row with no affinity and no reason reads as a pass.
-                    traceback.print_exc()
-                    row["affinity_error"] = _err_text(exc)
-                row["structure_runtime_s"] = structure_runtime_s
-                row["affinity_runtime_s"] = round(time.time() - t_aff, 1)
-            row["runtime_s"] = round(time.time() - t0, 1)
-        outputs = _read_outputs(output_dir, _shared_outputs_dir(cfg))
+        finish = state.fold_one(input_path, job_cfg)
     except Exception as exc:
         traceback.print_exc()
         row["error"] = _err_text(exc)
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
 
-    try:
-        client.complete(
-            run_id,
-            worker_id,
-            row,
-            {
-                **meta,
-                "event": "done",
-                "name": job_id,
-                "time": round(time.time() - t0, 1),
-                "status": row["status"],
-                "error": row.get("error", ""),
-                "row": row,
-            },
-            outputs=outputs or None,
-        )
-    except Exception:
-        traceback.print_exc()
+    def settle() -> None:
+        outputs: dict[str, str] = {}
+        try:
+            if finish is not None:
+                metrics, best, feats = finish()
+                emit("stage", stage="saving")
+                if metrics:
+                    row.update(metrics)
+                    row["status"] = "ok"
+                    # runtime_s is the whole job, affinity included. Stamping it here, before
+                    # predict_affinity, made results.json report the structure leg only: a 191 s
+                    # affinity prediction read 32 s, so anyone pricing the affinity path off the
+                    # result file was off by ~6x. The split is reported too, because the two legs
+                    # have very different cost drivers.
+                    structure_runtime_s = round(time.time() - t0, 1)
+                    if feats["record"].affinity and best is not None:
+                        t_aff = time.time()
+                        try:
+                            aff = state.predict_affinity(input_path, best, job_cfg)
+                            row.update(aff)
+                        except Exception as exc:
+                            # The structure stands, so the row stays ok; but a screen reads the
+                            # affinity, and a row with no affinity and no reason reads as a pass.
+                            traceback.print_exc()
+                            row["affinity_error"] = _err_text(exc)
+                        row["structure_runtime_s"] = structure_runtime_s
+                        row["affinity_runtime_s"] = round(time.time() - t_aff, 1)
+                    row["runtime_s"] = round(time.time() - t0, 1)
+                outputs = _read_outputs(output_dir, _shared_outputs_dir(cfg))
+        except Exception as exc:
+            traceback.print_exc()
+            row["error"] = _err_text(exc)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+        try:
+            client.complete(
+                run_id,
+                worker_id,
+                row,
+                {
+                    **meta,
+                    "event": "done",
+                    "name": job_id,
+                    "time": round(time.time() - t0, 1),
+                    "status": row["status"],
+                    "error": row.get("error", ""),
+                    "row": row,
+                },
+                outputs=outputs or None,
+            )
+        except Exception:
+            traceback.print_exc()
+
+    # A failed fold, or a model whose finish needs the chip, settles here; otherwise the caller
+    # runs ``settle`` on its finisher thread and the chip starts the next job now.
+    if finish is None or not _finishes_on_host(cfg):
+        settle()
+        return None
+    return settle
 
 
 def _execute_design_job_inprocess(
