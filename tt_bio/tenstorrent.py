@@ -792,6 +792,11 @@ _FAST_MODE = False
 #                   the sum rounds at t's magnitude as before, once per chunk instead of once per add.
 #   ws_resid2       with ws_resid and ws_chain, where the weights take n > 1 hidden chunks: the last chunk adds z and
 #                   the chain's partial sum into its fp32 dest, so z + t rounds once and the residual add_ pass goes.
+#   ws_hsplit       with transition_ws, an add_to_input transition whose weights take n > 1 hidden chunks runs as ONE
+#                   program (`pair_swiglu_ws.pair_swiglu_hsplit`): groups of n cores, chunk j resident on core j, the
+#                   LayerNorm once, the normed row relayed and fc3's float32 partial passed core to core, z added in
+#                   fp32 and the sum rounded once. x read once, z written once; no chunk-sum or residual add passes.
+#                   Numerics move (one rounding instead of n), so it is GATED. Off in every shipped set.
 #   opm_jd          the OPM contracts against b in (j d) row order, so z's tile (i, j) is pair (i, j)'s [c, d]
 #                   block and one data-movement kernel (opm_relayout) lays it out for the projection in place of
 #                   the 4-op chain. Moves bytes only: bit-exact. C = D = 32 and J a whole number of tiles.
@@ -989,7 +994,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
+          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -1022,7 +1027,7 @@ UNGRADED_LEVERS = frozenset({"trunk_trace", "triatt_head_groups", "dit_z16", "di
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
                              "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain",
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
+                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -15178,6 +15183,13 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     """
     # ws_b8_plain: bfp8 weights take one chunk and run the plain kernel; the l1acc kernel costs ~1.5x there (psn wsla).
     acc = lever("ws_l1acc") and not (lever("ws_b8_plain") and parts[0][0].dtype == ttnn.bfloat8_b)
+    fid = ttnn.MathFidelity.HiFi2 if parts[0][0].dtype == ttnn.bfloat8_b else ckc.math_fidelity
+    if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
+        fid = ttnn.MathFidelity.LoFi
+    ps = lever("ws_psilu")   # silu on the packer, overlapping the matmuls; bit-identical
+    if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
+            and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
+        return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)
     resid2 = (resid is not None and len(parts) > _WS_RESID_CHUNKS and lever("ws_resid2") and lever("ws_chain")
               and all(_pair_ws.eligible(x, w12, w3, l1acc=acc, resid=x) for w12, w3 in parts[1:-1])
               and _pair_ws.eligible(x, *parts[-1], l1acc=acc, resid=resid, resid2=x))
@@ -15186,10 +15198,6 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     if not all(_pair_ws.eligible(x, w12, w3, l1acc=acc, resid=None if resid2 else resid)
                for w12, w3 in parts):
         return None
-    fid = ttnn.MathFidelity.HiFi2 if parts[0][0].dtype == ttnn.bfloat8_b else ckc.math_fidelity
-    if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
-        fid = ttnn.MathFidelity.LoFi
-    ps = lever("ws_psilu")   # silu on the packer, overlapping the matmuls; bit-identical
     if (((resid is None and lever("ws_ln")) or (resid is x and lever("ws_ln_resid"))) and len(parts) == 1
             and _pair_ws.eligible(x, *parts[0], ln=(norm_weight, norm_bias), l1acc=acc, resid=resid)):
         out = _pair_ws.pair_swiglu(x, *parts[0], fid, ln=(norm_weight, norm_bias, 1e-5), l1acc=acc, pack_silu=ps,
