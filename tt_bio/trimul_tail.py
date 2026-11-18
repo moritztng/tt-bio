@@ -1774,6 +1774,9 @@ T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1}
 # normal set, qb2 p300 chip at 1118-1318 MHz in-loop, output torch.equal: 5.44 -> 4.76 ms at 256 tokens,
 # 15.7 -> 15.5 at 512, both orientations (perf/kestrel/wcfuse/t1mc.py).
 T1_MCAST = {(12, 16, 12): 1, (10, 20, 10): 1, (14, 28, 14): 1, (8, 16, 8): 2, (16, 32, 16): 1}
+# Largest token count a key multicasts at. c512 at 1024 tokens (trimul_t1_3g, one process, interleaved, qb2 c1 at
+# 1093-1150 MHz, output torch.equal): 62.4 -> 63.7 ms and 63.4 -> 64.8 ms with the multicast, so it stops at 512.
+T1_MCAST_SMAX = {(16, 32, 16): 512}
 
 
 def _t1_knob(knob, key, default):
@@ -2129,7 +2132,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1]))
     nb, split = t1_dm(pkey, mask is not None, w8, b8, sp)
     mc = _t1_knob(T1_MCAST, pkey, 0)
-    mcast = bool(mc) and (mc != 2 or split) and grid[0] * grid[1] > 1
+    mcast = bool(mc) and (mc != 2 or split) and grid[0] * grid[1] > 1 and S <= T1_MCAST_SMAX.get(pkey, S)
     alloc = lambda s, dt=ttnn.bfloat16: ttnn.allocate_tensor_on_device(  # noqa: E731
         ttnn.Shape(s), dt, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
     ab = ttnn.bfloat8_b if b8 else ttnn.bfloat16
