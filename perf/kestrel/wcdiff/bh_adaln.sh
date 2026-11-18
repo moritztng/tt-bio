@@ -1,13 +1,14 @@
 #!/bin/bash
 # adaln32 A/B on one qb2 Blackhole card. First adaln32_check.py (fp32_ln.adaln vs ttnn.layer_norm + addcmul_at: bit
 # compare, float64 error, ms a call). Then E / A interleaved at 512 and 256 (E = the shipped set named explicitly,
-# A = E + adaln32), probe off, coords digest per fold. Books CARD through the arbiter as fleet-kestrel-wc-diffusion
+# A = E + adaln32), probe off, coords digest per fold. Books CARD through the arbiter as fleet-kestrel-wc-diffusion-adaln
+# (its own owner: `book.py add` replaces an owner's booking, so a second job under the row's owner steals its window)
 # and holds the card flock only while it runs.
 # usage: bh_adaln.sh OUT CARD LEVERS(comma list = the shipped set the census recorded)
 O=$(readlink -f ${1:?out}); C=${2:?card}; LEV_E=${3:?levers}
 T=$(cd "$(dirname "$0")/../../.." && pwd); K=$HOME/conf/kestrel; PY=$K/ttbio-venv/bin/python
 CK=$K/drop/opendde_v2_rc_bf16.pt; IN=$K/fair-tt/inputs; [ -d $IN ] || IN=$K/fairgpu/inputs/inputs
-OWN=fleet-kestrel-wc-diffusion; B="python3 $HOME/spd/feed/book.py"
+OWN=fleet-kestrel-wc-diffusion-adaln; B="python3 $HOME/spd/feed/book.py"
 export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
 mkdir -p $O; exec >> $O/arm.log 2>&1
 . "$T/perf/kestrel/diffcost/cardok.sh"
