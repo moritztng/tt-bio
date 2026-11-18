@@ -261,3 +261,103 @@ def test_concurrent_boxes(tmp_path, monkeypatch):
                                                                                  tmp_path / "q.jsonl"), ok)))
     finally:
         V.M.MIN_WH_CHIPS = old
+
+
+def stream_line(chip, chip_wall, folds=5, chips=8, **kw):
+    """One free-running chip as run.py --stream writes it: folds back to back, rate = folds / its own wall."""
+    rate = folds / chip_wall
+    return tt_round("s", 512, round(1 / rate, 3), 1000, part="wh", chips=chips, timing="stream", folds=folds,
+                    chip=chip, chip_wall_s=chip_wall, **kw) | {"predictions_per_s": chips * rate}
+
+
+def test_stream_cell_is_the_median_chip_never_mixed(tmp_path, monkeypatch):
+    """D-ko-327: a streamed WH session is one line per chip; the cell is the median chip, and a lockstep session
+    pooled under the same pool raw stays its own run, so no cell mixes the two timings."""
+    V = load()
+    monkeypatch.setattr(V.M, "on_main", lambda sha, repo, ref: True)
+    lines = [stream_line(c, 100.0 + 2 * c, raw="/o/g1/kestrel-512-pool", t=f"2026-11-11T01:00:0{c}Z") for c in range(8)]
+    lines += [tt_round("s", 512, 10.0, 1000, part="wh", chips=8, raw="/o/g2/kestrel-512-pool",
+                       t=f"2026-11-11T01:00:0{i}Z") for i in range(5)]  # lockstep: 8 chips per 10 s round, faster
+    for g in ("g1", "g2"):
+        lines += [r | {"raw": f"/o/{g}/" + r["raw"].rsplit("/", 1)[1], "part": "wh", "board_type": None,
+                       "aiclk_mhz": 1000} for r in controls("s")]
+    lines.append(stream_line(0, 10.0, folds=4, raw="/o/g3/kestrel-512"))  # 4 folds: under the protocol's 5
+    src = tmp_path / "r.jsonl"
+    src.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    void, charge = V.control_voids([str(src)])
+    rule = lambda r, arch: void.get(r.get("raw")) or V.check(r, arch)  # noqa: E731
+    pooled = V.pool_lines([str(src)], void, charge, tmp_path / "p.jsonl")
+    runs = {(r["raw"], V.M.timing(r)) for r in V.M.jsonl(pooled) if r.get("phase") == "measure"}
+    assert ("box:/o/pool-512", "stream") in runs and ("box:/o/pool-512", "lockstep") in runs
+    # without the faster lockstep run the cell is the streamed one: median chip of 8 = (5/106 + 5/108) / 2
+    only = tmp_path / "s.jsonl"
+    only.write_text("".join(json.dumps(r) + "\n" for r in V.M.jsonl(pooled) if V.M.timing(r) == "stream"
+                            or r.get("model") == "opendde"))
+    tt, _ = V.M.tt_side([str(only)], ".", V.MODEL, V.REF, rule, V.BH_BOARDS)
+    c = tt["wh"][512]
+    assert c["timing"] == "stream" and c["rounds"] == 8 and {r["timing"] for r in c["lines"]} == {"stream"}
+    assert c["predictions_per_s"] / c["chips"] == pytest.approx((5 / 106 + 5 / 108) / 2, abs=1e-6)
+    assert c["min"] / 8 == pytest.approx(5 / 114, abs=1e-6)
+    tt, _ = V.M.tt_side([str(pooled)], ".", V.MODEL, V.REF, rule, V.BH_BOARDS)
+    c = tt["wh"][512]  # both runs full: the faster one is the cell, alone
+    assert c["timing"] == "lockstep" and {V.M.timing(r) for r in c["lines"]} == {"lockstep"}
+    assert V.M.evidence_line(c["lines"][0])["timing"] == "lockstep"
+    assert "concurrent" not in "".join(open(V.concurrent_lines(pooled, lambda r: True)))  # stream never sums boxes
+
+
+def test_run_stream_one_line_per_chip(monkeypatch):
+    """run.py --stream: one start, each chip's folds back to back, its rate = folds / (its last output - start), its
+    clock read only inside its own stretch; a chip with a failed fold is discarded alone."""
+    sys.path.insert(0, str(REPO / "perf"))
+    spec = importlib.util.spec_from_file_location("fair_run", REPO / "perf/mol1/fair/run.py")
+    R = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(R)
+    import queue
+    import types
+
+    t0 = 1000.0
+    q = queue.Queue()
+    for c, per in ((3, 20.0), (7, 25.0)):
+        for i in range(5):
+            q.put({"chip": c, "seed": i, "t0": t0 + per * i, "t1": t0 + per * (i + 1), "tokens": 512,
+                   "err": "boom" if (c, i) == (7, 2) else None, "finite": True, "samples": 5, "coords_sha256": "x",
+                   "plddt": 0.9, "ptm": None, "iptm": None, "struct_dir": "d"})
+
+    class Clk:
+        load = [0.5]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *e):
+            return False
+
+        def summary(self, windows=None):
+            assert windows == {0: (t0, t0 + 100), 1: (t0, t0 + 125)}
+            return {0: {"median": 1000, "min": 990, "n": 100}, 1: {"median": 1000, "min": 980, "n": 125}}
+
+    class Con(Clk):
+        holders = set()
+
+        def summary(self):
+            return {"foreign_cores_median": 3.0}
+
+    monkeypatch.setattr(R.clocksample, "during", lambda period: Clk())
+    monkeypatch.setattr(R, "Contention", Con)
+    monkeypatch.setattr(R.time, "time", lambda: t0)
+    out = []
+    a = types.SimpleNamespace(chips=[7, 3], rounds=5, part="wh", max_foreign_cores=1.0, quiet_timeout=1)
+    barrier = types.SimpleNamespace(wait=lambda: None)
+
+    def judge(rec, rs, aiclk, con, waited, loud):
+        bad = [r for r in rs if r["err"]]
+        if bad:
+            rec["discard"] = "error"
+        return not bad
+
+    good = R.stream(a, barrier, q, out.append, judge, 512, {"w": 1}, ("chip", "seed", "err"))
+    assert good == 1 and [r["chip"] for r in out] == [7, 3]
+    r7, r3 = out
+    assert r3["chip_predictions_per_s"] == 0.05 and r3["predictions_per_s"] == 0.1 and r3["wall_s"] == 20.0
+    assert r7["chip_predictions_per_s"] == 0.04 and r7["discard"] == "error" and r7["aiclk_min_mhz"] == 980
+    assert r3["aiclk_per_chip"] == {3: 1000} and r3["stream_wall_s"] == 125.0 and len(r3["per_chip"]) == 5

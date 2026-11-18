@@ -95,7 +95,7 @@ def _tt_smi_reading():
             for t in tel]
 
 
-def sample_aiclk(stop, out, *, period=2.0, load=None, power=None):
+def sample_aiclk(stop, out, *, period=2.0, load=None, power=None, stamps=None):
     """Append AICLK samples per device index into ``out`` until ``stop`` is set.
 
     Index k is the k-th chip of TT_VISIBLE_DEVICES (every chip when unset), so index 0 is the
@@ -107,15 +107,20 @@ def sample_aiclk(stop, out, *, period=2.0, load=None, power=None):
     the MGX re-record), so a runtime needs its load beside it just as it needs its clock.
 
     ``power``, if given, collects board power in watts per device index from the same reading.
+
+    ``stamps``, if given, collects the wall time of each AICLK sample beside it, per device index.
     """
     while not stop.is_set():
         if load is not None:
             load.append(os.getloadavg()[0] / (os.cpu_count() or 1))
         try:
+            now = time.time()
             for i, (clk, w) in enumerate(_sysfs_reading() or _tt_smi_reading()):
                 clk = None if clk is None else aiclk_reading(int(clk))
                 if clk is not None:
                     out.setdefault(i, []).append(clk)
+                    if stamps is not None:
+                        stamps.setdefault(i, []).append(now)
                 if power is not None and w is not None:
                     power.setdefault(i, []).append(w)
         except Exception:
@@ -134,13 +139,15 @@ class during:
         self.clocks = {}
         self.load = []
         self.power = {}
+        self.stamps = {}
         self._stop = threading.Event()
         self._period = period
 
     def __enter__(self):
         self._t = threading.Thread(target=sample_aiclk,
                                    args=(self._stop, self.clocks),
-                                   kwargs={"period": self._period, "load": self.load, "power": self.power},
+                                   kwargs={"period": self._period, "load": self.load, "power": self.power,
+                                           "stamps": self.stamps},
                                    daemon=True)
         self._t.start()
         return self
@@ -150,9 +157,14 @@ class during:
         self._t.join(timeout=30)
         return False
 
-    def summary(self):
+    def summary(self, windows=None):
+        """Per device index; ``windows`` {index: (t0, t1)} keeps only that device's samples taken inside its window
+        (a chip that finished its folds early is not read idling while the others work)."""
         out = {}
         for i, xs in self.clocks.items():
+            if windows and i in windows:
+                t0, t1 = windows[i]
+                xs = [x for x, t in zip(xs, self.stamps.get(i, ())) if t0 <= t <= t1]
             if xs:
                 s = sorted(xs)
                 out[i] = {"min": s[0], "max": s[-1], "median": s[len(s) // 2],
