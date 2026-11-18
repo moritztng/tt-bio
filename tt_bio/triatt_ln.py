@@ -89,6 +89,11 @@ LN_SHARE = True
 #: (at most G - 1 cores). Fewer groups read x fewer times; each output tile is still one core's full-K dot
 #: product, so the values do not change.
 IDLE_CORES = {"wormhole": False, "blackhole": True}
+#: LN_SHARE across G >= 3 column groups (plain read, any output dtype): the G cores of a row block read and norm
+#: every G-th row each and copy the rest from their partners, so x is read once instead of G times. Bit-identical
+#: by the LN_SHARE argument. Kestrel's c_z 512 plans G = 3 on Blackhole (w 65 tiles): torch.equal, tri-att block
+#: 4.31 -> 3.83 ms at 256, 16.2 -> 14.4 at 512, 88.3 -> 82.1 at 1024 (lns-1118T1828, qb2). WH not measured yet.
+LN_SHARE_WIDE = {"wormhole": False, "blackhole": True}
 _CACHE: dict = {}
 #: (served, declined, served with bfp8 q/k/v, served head-pitched, served with a head-major bias)
 STATS = [0, 0, 0, 0, 0]
@@ -185,7 +190,10 @@ def _share(g, tr, H, b8=True):
     """LN_SHARE applies: two column groups, plain read, head outputs, bfp8 q|k|v. With bf16 outputs the call is
     bound by its DRAM writes and sharing is slower (512 x c384: HiFi3 7.93 -> 8.72 ms, HiFi2 8.71 -> 9.12), with
     bfp8 it is not (HiFi3 8.02 -> 6.45, HiFi2 7.21 -> 5.66; lnsh3, .103, 1000 MHz)."""
-    return LN_SHARE and g == 2 and not tr and H > 0 and b8
+    from .tenstorrent import is_wormhole
+    if tr or H <= 0:
+        return False
+    return (LN_SHARE and g == 2 and b8) or (g >= 3 and LN_SHARE_WIDE["wormhole" if is_wormhole() else "blackhole"])
 
 
 def _nq(nq):
@@ -237,11 +245,12 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         n0, q, end = cols[c % g] if cols else ((c % g) * nw, 0, nwf)
         s = (c // g) % n if STAGGER and not units and n else 0
         bi = 4 * H - n0 if hm and 0 <= 4 * H - n0 < nw else 0xFFFF   # the bias tile's place in this group, if any
-        own = 2 + c % 2 if lns else 0
-        p = phys(c ^ 1) if lns else ttnn.CoreCoord(0, 0)
-        rd[cx][cy] = [r0, n if tr else rows, int(bool(tr)), MT, n0, s, own, p.x, p.y]   # TR reads units, plain rows
+        own = 2 + c % g if lns else 0
+        part = [phys(c - c % g + j) for j in range(g) if j != c % g] if lns and n else []   # partners, group order
+        rd[cx][cy] = [r0, n if tr else rows, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
+            + [0, 0] * (g - 1 - len(part))   # TR reads units, plain rows
         wr[cx][cy] = [r0, rows, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
-        cp[cx][cy] = [rows, q, c % 2, bi]
+        cp[cx][cy] = [rows, q, c % g, bi]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -259,7 +268,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk() + [("LNS", "1")] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
+        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, 2 * kt), _cb(2, core_grid, c2, outs[0].dtype),
@@ -351,7 +360,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program.
     key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
-           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, LN_SHARE, tuple(cols or ()),
+           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm)
     entry = _CACHE.get(key)
     if entry is None:
