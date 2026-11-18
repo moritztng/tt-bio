@@ -132,3 +132,15 @@ def test_hsplit_plan_fits_kestrel_transition(monkeypatch, budget, dr):
     dx, dp, dr = plan
     assert W._hs_role_bytes("first", 16, 16, 16, ttnn.bfloat8_b, dx, dp, dr) <= budget
     assert all(W._hs_role_bytes(r, 16, 16, 16, ttnn.bfloat8_b, dx, dp) <= budget for r in ("mid", "last"))
+
+
+def test_hsplit_eligible_on_kestrel_transition(monkeypatch):
+    # hsplit_eligible budgets its own roles: the single-chunk kernel's LN budget (a 16-tile chunk plus the prologue,
+    # over budget) must not veto it. The 2026-11-18 module A/B declined at every N on exactly that.
+    monkeypatch.setattr(W, "_ln_budget", lambda: 1242496)
+    monkeypatch.setattr(W, "_ln_vec_ok", lambda v, k: True)
+    x, g = _t([1, 512, 512, 512]), _t([1, 512])
+    x.device = lambda: SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=13, y=10))
+    parts = [(_t([512, 1024], ttnn.bfloat8_b), _t([512, 512], ttnn.bfloat8_b))] * 4
+    assert not W.eligible(x, *parts[0], ln=(g, g), resid=x)
+    assert W.hsplit_eligible(x, parts, (g, g, 1e-5))
