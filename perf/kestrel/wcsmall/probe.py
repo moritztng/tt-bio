@@ -4,6 +4,7 @@ Cases (shapes from the BH Tracy census, state/kestrel/WC/SMALL.md):
   atom   the atom transformer's k1_linear calls, [5, M, K] x [K, N] bf16, out bf16 or fp32, DiT ckc
   bias   AttentionPairBias.compute_bias's narrow projection, LN'd fp32 z [1, S, S, c] x [c, 16], out fp32
   opmo   the OPM output linear [rows*J, 1024] x [1024, 512] + bias, trunk ckc
+  ctr    the confidence head's token-axis transpose [1, N, N, c] (0, 2, 1, 3): ttnn.permute vs pair_transpose
   opmc   the OPM contraction [M, K] x [N, K]^T, trunk ckc (shipped plan vs out-block variants at the same K block)
 Every arm is checked torch.equal against the shipped call on the same inputs; only equal arms can be a
 bit-identical lever. Timing: 2 warm calls per arm, then --reps rounds, arms interleaved inside each round,
@@ -16,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 ap = argparse.ArgumentParser()
-ap.add_argument("--cases", default="atom,bias,opmo,opmc")
+ap.add_argument("--cases", default="ctr,atom,bias,opmo,opmc")
 ap.add_argument("--reps", type=int, default=7)
 ap.add_argument("--maxarms", type=int, default=24)
 ap.add_argument("--out", required=True)
@@ -148,6 +149,14 @@ def linear_case(name, M, K, N, xdt, odt, ckc, bias=False, batch=5, base_fn=None,
 
 
 cases = A.cases.split(",")
+if "ctr" in cases:
+    from tt_bio import pair_transpose as PT
+    for N, C in ((256, 512), (512, 512), (1024, 512)):
+        for dt in (ttnn.bfloat16, ttnn.float32):
+            x = up(torch.randn(1, N, N, C, generator=g), dt)
+            run_case("ctr", [N, C, str(dt), PT.eligible(x)], lambda: ttnn.permute(x, (0, 2, 1, 3)),
+                     [("pair_transpose", lambda: PT.pair_transpose(x))])
+            ttnn.deallocate(x)
 if "atom" in cases:
     for M in (3404, 7668, 1737):
         for K, N in ((256, 128), (128, 256), (128, 128)):

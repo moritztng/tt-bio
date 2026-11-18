@@ -41,6 +41,7 @@ from .sample_chunks import denoise_in_chunks, resolve_sample_chunk_width
 from .token_axis import bucket_multiple as _bucket_multiple
 from .protenix_weights import remap_adaln  # single source of all v2->tt-bio weight remaps
 from . import ops
+from . import pair_transpose as PT
 from .tenstorrent import (Module, CORE_GRID_MAIN, get_device, dram_peak,
                           MSA_CHUNK_SIZE, batched_matmul, dram_bytes, msa_depth_chunks, host_park,
                           host_unpark, msa_embed, msa_row_bucket, msa_rows_host, msa_rows_mask, msa_rows_table,
@@ -2836,7 +2837,9 @@ class ConfidenceHead:
                                  epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
         pae_logits = self._dev_lin(pae_ln, "linear_no_bias_pae.weight")      # (1,N,N,64)
         ttnn.deallocate(pae_ln)
-        zot = ttnn.permute(zof, (0, 2, 1, 3))                                # transpose token axes
+        # Transpose the token axes. ttnn.permute moves each C-row on its own (1024 tokens, c_z 512: 58.5 ms a call
+        # at 0.08 of the DRAM roof, five calls a fold); pair_transpose moves whole tiles and is the same copy.
+        zot = PT.pair_transpose(zof) if PT.eligible(zof) else ttnn.permute(zof, (0, 2, 1, 3))
         # The symmetrising add feeds nothing but this norm, so it folds into the norm's
         # own kernel (tt_bio/eltwise_fusion.py).
         pde_ln = norm_residual(zof, zot, weight=self._wtt("pde_ln.weight", False),
