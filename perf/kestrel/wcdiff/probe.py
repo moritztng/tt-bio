@@ -142,9 +142,10 @@ def probe(dm, x, cond):
         return t
     for spec in os.environ.get("WCDIFF_VARIANTS", "").split():
         name, sign = spec.split(":")
-        had = name in _T._LEVERS
+        names = set(name.split(","))                          # "dit_rec_k,dit_rec_g:+" toggles both together
+        had = _T._LEVERS
         y0 = step_out()
-        _T._LEVERS = _T._LEVERS | {name} if sign == "+" else _T._LEVERS - {name}   # a frozenset: rebind
+        _T._LEVERS = _T._LEVERS | names if sign == "+" else _T._LEVERS - names   # a frozenset: rebind
         tag = f"[{spec}]"
         try:
             _sdpa_cores(dm, x, cond, dict(meta, variant=spec), tag)
@@ -155,7 +156,7 @@ def probe(dm, x, cond):
         except Exception as e:  # noqa: BLE001
             _emit(dict(meta, section="variant" + tag, error=repr(e)))
         finally:
-            _T._LEVERS = _T._LEVERS | {name} if had else _T._LEVERS - {name}
+            _T._LEVERS = had
     ttnn.synchronize_device(dm.dev)
 
 
