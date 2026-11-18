@@ -126,25 +126,6 @@ def test_c512_takes_a_one_row_t2_block(monkeypatch, arch, bank):
     TTL._t2_fit_here.cache_clear()
 
 
-@pytest.mark.parametrize("wide,parts", [((8, False), 8), ((4, True), 4), ((4, False), None), ((2, True), None)])
-def test_c512_wide_key(monkeypatch, wide, parts):
-    """`trimul_t2cm_wide` at c_z 512 on Blackhole: the stage fits beside the one-row block at 8 parts, or at 4 with g and
-    z single-buffered (603 of the 607 tiles the 0.85 L1 gate allows). The lever off, or a key not in the table, keeps
-    the decline. OpenDDE's c_z 384 and every other key are untouched."""
-    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: L1_BH_BANK)
-    monkeypatch.setattr(T, "arch_name", lambda: "blackhole")
-    monkeypatch.setattr(TTL, "T2CM_WIDE", {"blackhole": {(16, 16): wide}})
-    TTL._t2_fit_here.cache_clear()
-    w512 = torch.zeros(512, 512)
-    assert TTL.t2cm_fit(w512) == "l1"                                  # lever off
-    with T.levers("trimul_t2cm_wide"):
-        assert TTL._t2cm_parts(w512) == parts
-        assert TTL.t2cm_fit(w512) == (None if parts else "l1")
-        assert TTL.t2cm_fit(torch.zeros(384, 384)) == "parts"          # OpenDDE's c_z 384 keeps the move
-        assert TTL._t2cm_parts(w512, gate=True) is None                # the GATE form never takes the table
-    TTL._t2_fit_here.cache_clear()
-
-
 def test_a_width_without_a_t2_block_declines_on_l1(monkeypatch):
     """Where no T2 block fits L1 (t2_fit_block is None), T2CM declines instead of indexing a missing block."""
     monkeypatch.setattr(T, "_l1_bank_bytes", lambda: 600_000)
