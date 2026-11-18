@@ -749,8 +749,6 @@ _FAST_MODE = False
 #   trimul_t2cm     with trimul_t2, T2 reads the einsum's channel-major [1, C, S, S] output itself (T2m's program with
 #                   the whole hidden as its one chunk), so `reblock_permute_back`
 #                   (0.58 ms a call at 512 on p150a) never runs. A pure data move: bit-exact against trimul_t2
-#   trimul_t2cm_wide with trimul_t2cm, T2CM also at the keys `trimul_tail.T2CM_WIDE` lists (c_z 512's one-row T2
-#                   block): more stage parts and single-buffered g / z. Buffer depths only, bit-exact against trimul_t2cm
 #   dit_fuse        OpenFold3's token DiT block in 23 ttnn calls instead of 33, bf16 or fp32: one shared
 #                   parameter-free LN(s) per stack call with the adaLN gammas folded into the weights, every s-path
 #                   sigmoid in its linear's epilogue, the adaLN modulations and gated residuals as one addcmul each,
@@ -986,7 +984,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4",
-           "ws_ln_t1l1", "trimul_t2cm_wide")
+           "ws_ln_t1l1")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
