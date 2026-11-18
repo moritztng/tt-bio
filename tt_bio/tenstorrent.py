@@ -898,6 +898,10 @@ _FAST_MODE = False
 #   dit_step_mm     the token DiT's step linears (`DitLowp.linear`) on minimal_matmul with the blocks measured at Protenix-v2's
 #                   shapes (`_DIT_STEP_MM`, Wormhole): 1.12-1.18x (fp32 accumulation, K block 1) and 1.04-1.35x (bfp8 HiFi2), lower
 #                   float64 error than the site at every shape (spd-m-protenix dms). Other shapes keep their program.
+#   small_mm        Blackhole: three narrow-N linears on minimal_matmul with blocks measured at Kestrel's shapes
+#                   (`small_mm`): the atom transformer's bf16-operand fp32-accumulated linears, the pair-bias projection
+#                   ([S*S, c] x [c, 16] fp32) and the OPM output linear ([rows*J, 1024] x [1024, 512]). ttnn's programs
+#                   ran them at 0.3-0.45 of roof. Float64 error at or below today's program, not torch.equal to it.
 #   dit_shard       the token DiT's conditioned transition (Boltz-2) with its three [N, 2D] hidden products
 #                   block-sharded in L1 (`_dit_transition_sharded`); the adaLN before it and the gate after it as before.
 #   dit_fc123g      under dit_shard, the three hidden products and both multiplies as one fc12g pass over the
@@ -995,7 +999,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1")
+           "ws_ln_t1l1", "small_mm")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1027,7 +1031,7 @@ UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat",
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1split", "ws_ln_t1l1"})
+                             "trimul_t1_3g", "trimul_t1split", "ws_ln_t1l1", "small_mm"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3295,6 +3299,44 @@ def _dit_step_mm(x, w, bias, lp, dtype, activation):
     cfg = ttnn.MinimalMatmulConfig(M_block_size=m, K_block_size=k, N_block_size=n, subblock_h=sh, subblock_w=sw,
                                    compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
     return ttnn.experimental.minimal_matmul(x, w, bias_tensor=bias, compute_kernel_config=lp.ckc, dtype=dtype, config=cfg)
+
+
+# small_mm on Blackhole: (site, K tiles, N tiles, fp32 out) -> ((min M tiles, (M, K, N, subblock h, w) block), ...), the
+# last row whose M floor the call reaches serves; below the first floor the call keeps its program. Fastest arm per
+# shape on qb2 (perf/kestrel/wcsmall/probe.py, p1-1118T1830-c1, AICLK 1187-1350): atom k1 linears -26..-55 %, the
+# pair-bias projection -28..-56 %, the OPM output -51..-53 % a call. Every arm's float64 error is at or below the
+# shipped program's where the host could hold the float64 product (state/kestrel/WC/SMALL.md).
+_SMALL_MM_BH = {
+    ("atom", 8, 4, False): ((0, (4, 4, 1, 4, 1)), (500, (4, 8, 1, 4, 1))),
+    ("atom", 8, 4, True): ((0, (4, 4, 1, 4, 1)), (1000, (4, 8, 1, 4, 1))),
+    ("atom", 4, 8, False): ((0, (4, 2, 2, 2, 2)), (500, (4, 4, 4, 1, 4)), (1000, (4, 4, 4, 2, 2))),
+    ("atom", 4, 8, True): ((0, (1, 4, 1, 1, 1)), (500, (2, 4, 8, 2, 2)), (1000, (2, 4, 8, 1, 4))),
+    ("atom", 4, 4, False): ((0, (4, 4, 1, 4, 1)), (500, (8, 4, 1, 4, 1)), (1000, (8, 4, 2, 2, 2))),
+    ("atom", 4, 4, True): ((0, (4, 4, 2, 4, 1)), (500, (4, 4, 1, 4, 1))),
+    ("bias", 8, 1, True): ((0, (4, 8, 1, 4, 1)), (20000, (8, 8, 1, 4, 1))),
+    ("bias", 16, 1, True): ((0, (8, 8, 1, 4, 1)),),
+    ("opmo", 32, 16, False): ((0, (8, 8, 2, 4, 1)),),
+}
+
+
+def small_mm(site, x, w, bias, ckc, dtype):
+    """`x @ w (+ bias)` on minimal_matmul with `_SMALL_MM_BH`'s block for this site and shape (`small_mm`), or None
+    where the lever is off, the chip is not Blackhole or no block was measured."""
+    if not lever("small_mm") or is_wormhole():
+        return None
+    mt = prod(tuple(x.padded_shape)[:-1]) // 32
+    blk = None
+    for floor, b in _SMALL_MM_BH.get((site, int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32,
+                                      dtype == ttnn.float32), ()):
+        if mt >= floor:
+            blk = b
+    if blk is None:
+        return None
+    m, k, n, sh, sw = blk
+    g = x.device().compute_with_storage_grid_size()
+    cfg = ttnn.MinimalMatmulConfig(M_block_size=m, K_block_size=k, N_block_size=n, subblock_h=sh, subblock_w=sw,
+                                   compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y))
+    return ttnn.experimental.minimal_matmul(x, w, bias_tensor=bias, compute_kernel_config=ckc, dtype=dtype, config=cfg)
 
 
 def dit_lowp(dit_dtype, ckc):
@@ -14078,7 +14120,8 @@ class AttentionPairBias(Module):
                 compute_kernel_config=self.compute_kernel_config,
             )
             # The bias at the module's dtype even from a bf16-stored z (`dit_z16`); otherwise z's dtype already is.
-            x = ttnn.linear(
+            y = small_mm("bias", x, self.z_weight, None, self.compute_kernel_config, self.dtype)
+            x = y if y is not None else ttnn.linear(
                 x, self.z_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN,
                 dtype=self.dtype,
             )
@@ -18621,7 +18664,9 @@ class OuterProductMean(Module):
             o_bias = self.o_bias
             if self.scale_bias:
                 o_bias = ttnn.multiply(self.o_bias, scale)
-            out = ttnn.linear(
+            out = None if legacy else small_mm("opmo", z, self.o_weight, o_bias, self.compute_kernel_config,
+                                                ttnn.bfloat16)
+            out = out if out is not None else ttnn.linear(
                 z,
                 self.o_weight,
                 bias=o_bias,
