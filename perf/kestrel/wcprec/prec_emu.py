@@ -57,8 +57,23 @@ FMT = {"f64": lambda t: t, "fp32": lambda t: t.float().double(), "bf16": bf16,
        "bfp8": lambda t: bfp(t, 7), "bfp4": lambda t: bfp(t, 3)}
 
 
+PHASES = {"LoFi": 1, "HiFi2": 2, "HiFi3": 3, "HiFi4": 4}
+
+
 def fid_mm(x, w, fid):
-    """x [M, K] (srcB), w [K, N] (srcA), product under a math fidelity."""
+    """x [M, K] (srcB), w [K, N] (srcA), product under a math fidelity. A trailing 'b' (HiFi2b, ...) is the
+    fp32_dest_acc_en=False mode: dest holds bf16, so the running sum is rounded to bf16 after every phase of every
+    32-wide K tile (the order the FPU walks it); without it dest is fp32-like and float64 stands in for it."""
+    if fid.endswith("b"):
+        n = PHASES[fid[:-1]]
+        xh, wh = trunc(x, 7), trunc(w, 5)
+        terms = [(xh, wh), (xh, w - wh), (x - xh, wh), (x - xh, w - wh)][:n]
+        acc = None
+        for k in range(0, x.shape[-1], 32):
+            for xa, wa in terms:
+                p = xa[..., k:k + 32] @ wa[..., k:k + 32, :]
+                acc = bf16(p if acc is None else acc + p)
+        return acc
     if fid == "HiFi4":
         return x @ w
     xh, wh = trunc(x, 7), trunc(w, 5)
