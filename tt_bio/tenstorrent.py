@@ -840,6 +840,8 @@ _FAST_MODE = False
 #                   nlp_create_qkv_heads nor the head re-assembly runs; gate and output projection as apb_cat
 #   dit_qkvf_h4     with dit_qkvf on a bf16 DiT, the attention at HiFi4 instead of HiFi2. HiFi2 drops low mantissa
 #                   bits of v in the PV product, and v carries the absolute atom position, so the error grew with |x|
+#   dit_rec_at      the recentred fp32 DiT under dit_qkvf adds (1 - sum w) v as one addcmul_at program reading v
+#                   straight out of the bf16 qkv projection, instead of slicing v out and running multiply then add
 #   dit_pad_short   with dit_chunk, Boltz-2 / BoltzGen's token DiT stages its bias at the first tile multiple a 192-320
 #                   chunk divides rather than the 256 grid (`dit_bias_pad_len`): BoltzGen's 544 tokens at 576, not 768
 #   relp_gather     the Protenix family's trunk input projects relative position by one row gather from a per-fold
@@ -983,7 +985,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
-           "dit_qkvf_h4",
+           "dit_qkvf_h4", "dit_rec_at",
            "ws_ln_t1l1")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -13963,13 +13965,16 @@ class AttentionPairBias(Module):
         self._recentre_e = _RECENTRE_E[key][1:]
         self.recentre = True
 
-    def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor) -> ttnn.Tensor:
+    def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor = None, qkv: ttnn.Tensor = None, v_off: int = 0) -> ttnn.Tensor:
         """o + (1 - o[..., head_dim]) * v, on head-layout [S, H, N, padded_head_dim] or on the concatenated
         heads [..., H * padded_head_dim]: each head's pad-lane complement broadcast over its head lanes by
         one matmul against [P, P], or by two through one tile of head lanes (select, then broadcast). Every
         product is the complement times 1 plus exact zeros, so both layouts compute the same value. The
         complement, ~1e-3, is what the matmul operand rounds, so the rounding is relative to it; rounding it
-        again in the second matmul changes nothing."""
+        again in the second matmul changes nothing.
+
+        `qkv` / `v_off` instead of `v`: v is the column window of the fused projection starting at `v_off`; under
+        `dit_rec_at` the product and sum are one addcmul_at program reading that window in place."""
         if o.dtype != ttnn.float32:
             o = ttnn.typecast(o, ttnn.float32)
         d = ttnn.rsub(o, 1.0)
@@ -13982,7 +13987,16 @@ class AttentionPairBias(Module):
             c = mm(c1, bc)
             ttnn.deallocate(c1)
         ttnn.deallocate(d)
+        if qkv is not None:
+            out = _addcmul_at(o, c, qkv, int(o.shape[-1]), z_off=v_off, out_dtype=ttnn.float32) if lever("dit_rec_at") else None
+            if out is not None:
+                ttnn.deallocate(c)
+                ttnn.deallocate(o)
+                return out
+            v = qkv[..., v_off:v_off + int(o.shape[-1])]
         cv = ttnn.multiply(c, v, dtype=ttnn.float32)
+        if qkv is not None:
+            ttnn.deallocate(v)
         ttnn.deallocate(c)
         out = ttnn.add(o, cv, dtype=ttnn.float32)
         ttnn.deallocate(cv)
@@ -14556,9 +14570,7 @@ class AttentionPairBias(Module):
         if self.recentre:
             # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
             hp = self.n_heads * self.padded_head_dim
-            v = ttnn.unsqueeze(qkv[..., 2 * hp:], 1)
-            o = self._recentre(o, v)
-            ttnn.deallocate(v)
+            o = self._recentre(o, qkv=ttnn.unsqueeze(qkv, 1), v_off=2 * hp)
         ttnn.deallocate(qkv)
         o = ttnn.reshape(o, (int(o.shape[0]), n, int(o.shape[3])))
         if n > seq:
