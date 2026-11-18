@@ -90,6 +90,18 @@ def test_dit_lowp_formats_follow_the_dit_dtype_and_the_levers():
     assert T.dit_lowp(ttnn.float32, ckc) is None
 
 
+def test_dit_hifi2_drops_the_fp32_dits_bf16_linears_to_hifi2_and_keeps_fp32_accumulation():
+    ttnn = T.ttnn
+    ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                           fp32_dest_acc_en=True, packer_l1_acc=True)
+    with T.levers("dit_mm16+dit_hifi2"):
+        h2 = T.dit_lowp(ttnn.float32, ckc).ckc
+    with T.levers("dit_mm16"):
+        assert T.dit_lowp(ttnn.float32, ckc).ckc is ckc
+    assert (h2.math_fidelity, h2.fp32_dest_acc_en, h2.packer_l1_acc) == (ttnn.MathFidelity.HiFi2, True, True)
+    assert ckc.math_fidelity == ttnn.MathFidelity.HiFi4
+
+
 @pytest.mark.parametrize("fast", [False, True])
 def test_checkpoint_entry_takes_the_modes_set(monkeypatch, tmp_path, fast):
     import torch
