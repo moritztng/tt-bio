@@ -135,14 +135,23 @@ def probe(dm, x, cond):
         except Exception as e:  # noqa: BLE001
             _emit(dict(meta, section="traced_host", error=repr(e)))
         dm._release_trace()
+    def step_out():
+        y = dm._denoise_device_m(r_dev, fou_dev, cond, M)
+        t = ttnn.to_torch(y).double()
+        ttnn.deallocate(y)
+        return t
     for spec in os.environ.get("WCDIFF_VARIANTS", "").split():
         name, sign = spec.split(":")
         had = name in _T._LEVERS
+        y0 = step_out()
         _T._LEVERS = _T._LEVERS | {name} if sign == "+" else _T._LEVERS - {name}   # a frozenset: rebind
         tag = f"[{spec}]"
         try:
             _sdpa_cores(dm, x, cond, dict(meta, variant=spec), tag)
             S._time(dm, "step" + tag, lambda: dm._denoise_device_m(r_dev, fou_dev, cond, M), dict(meta, variant=spec))
+            y1 = step_out()                                    # the lever's step output against the shipped one
+            _emit(dict(meta, section="variant_diff" + tag, equal=bool((y0 == y1).all()),
+                       max_abs=float((y0 - y1).abs().max()), rms=float((y0 - y1).pow(2).mean().sqrt())))
         except Exception as e:  # noqa: BLE001
             _emit(dict(meta, section="variant" + tag, error=repr(e)))
         finally:
