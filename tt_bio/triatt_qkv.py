@@ -566,17 +566,18 @@ def _tail_t_rows(o, w, z, bias) -> int:
     """b rows per unit (32, 16 or 8) when `z` is the transposed pair `[1?, S, B, N]` of o's `[B, H, S, 32]`,
     the widest block that fits in L1; 0 when none does. The stage is R row tiles of Nt, so a wide pair
     takes a narrower block: at 320 channels the 32-row block is 558 tiles (1.14 MB), 16 rows 398. Every R
-    computes the same sums: R moves only which rows a unit owns. Priced exactly against the L1 free now
-    (`_free_l1`, as `tail_cb_bytes`): 0.75 of a Blackhole bank (1.10 MB) refused 512 channels at 8 rows
-    (564 tiles, 1.16 MB), so the ending tail fell back to a second program and a pair_transpose_add (3P)."""
-    from .tenstorrent import arch_name
+    computes the same sums: R moves only which rows a unit owns. Priced against 0.75 of a Blackhole bank,
+    or with `triatt_tail_free` exactly against the L1 free now (`_free_l1`, as `tail_cb_bytes`): the bank
+    rule (1.10 MB) refuses 512 channels at 8 rows (564 tiles, 1.16 MB), so the ending tail falls back to a
+    second program and a pair_transpose_add (3P)."""
+    from .tenstorrent import _l1_bank_bytes, arch_name, lever
     if not ((int(TAIL_T) if TAIL_T is not None else arch_name() == "blackhole") and TAIL_KB1 and _dram_tile_bf16(z)):
         return 0
     po, pz = [int(d) for d in o.padded_shape], [int(d) for d in z.padded_shape]
     nt, kt = int(w.shape[-1]) // TILE, po[1]
     if not (pz[-3:] == [po[2], po[0], nt * TILE] and all(d == 1 for d in pz[:-3]) and po[0] % TILE == 0):
         return 0
-    free = _free_l1(o.device())
+    free = _free_l1(o.device()) if lever("triatt_tail_free") else 0.75 * _l1_bank_bytes()
     for r in (TILE, 16, 8):
         # c_0 Wo, c_1/c_2/c_4 o, g and o*g, c_16 the stage, c_6 the float32 projection (2 bf16 tiles each),
         # c_3/c_18 z rows and the shuffle, c_17 the sums, c_7 the bias rows
