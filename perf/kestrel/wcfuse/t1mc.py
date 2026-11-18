@@ -1,8 +1,12 @@
-"""Kestrel trimul module A/B: T1's weight multicast (trimul_tail.T1_MCAST) at the c_z 512 key, off against on.
+"""Kestrel trimul module A/B at c_z 512: T1's weight multicast (trimul_tail.T1_MCAST key) and `trimul_t1_3g`.
 
 One TriangleMultiplication (random weights, c_z = hidden = --c) called as the pairformer calls it (add_to_input,
-pair mask), levers = opendde.BH_NORMAL_LEVERS (Kestrel's Blackhole normal set). The arms differ only in whether
-T1_MCAST holds this key. Per (N, variant): bit-exactness against base, served counters (t1mc == t1[0] when the
+pair mask), levers = opendde.BH_NORMAL_LEVERS (Kestrel's Blackhole normal set) minus trimul_t1_3g. Arms (--arms):
+base, t1mc (T1_MCAST holds this key), 3g (+trimul_t1_3g: T1 may hold 3 GiB of outputs, which c_z 512 needs at 1024
+tokens), 3g_mc (both), gx (+trimul_t1_gx: T1 one channel group at a time where whole T1 declines; must equal 3g
+where both serve), h2 (+opendde.TRIMUL_HIFI2, the S0 canary set tmh2: T1 and the einsum at HiFi2), h2t (h2 + the
+tail's p GEMM at HiFi2, opendde.TRIMUL_HIFI2T). Per (N, variant): bit-exactness against base, rel_rms of each
+arm's update against a float64 reference (N <= --ref-max), served counters (t1mc == t1[0] when the
 multicast engaged), T1 decline reasons, AICLK sampled during the timed loop, and the median ms of interleaved warm
 synchronized calls. One JSON line per (N, variant).
 
@@ -12,12 +16,15 @@ import argparse, glob, json, os, statistics, sys, threading, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # perf/ for clocksample
 ap = argparse.ArgumentParser()
 ap.add_argument("--ns", default="256,512,1024")
 ap.add_argument("--reps", type=int, default=9)
 ap.add_argument("--c", type=int, default=512)
 ap.add_argument("--variants", default="start,end")
+ap.add_argument("--arms", default="t1mc")
 ap.add_argument("--out")
+ap.add_argument("--ref-max", type=int, default=512, help="no float64 reference above this N")
 A = ap.parse_args()
 
 from tt_bio.main import ensure_p300_mesh_descriptor
@@ -26,7 +33,7 @@ import torch, ttnn
 from tt_bio import tenstorrent as T, trimul_tail as TT, opendde
 
 dev = T.get_device()
-BASE = frozenset(opendde.BH_NORMAL_LEVERS)
+BASE = frozenset(opendde.BH_NORMAL_LEVERS) - {"trimul_t1_3g"}
 T._LEVERS = BASE
 kcfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
     dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
@@ -41,7 +48,10 @@ T1KEY = (C // 32, 2 * C // 32, C // 32)
 T1MC0 = dict(TT.T1_MCAST)
 
 
-ARMS = [("base", False), ("t1mc", True)]
+KNOWN = {"t1mc": (BASE, True), "3g": (BASE | {"trimul_t1_3g"}, False), "3g_mc": (BASE | {"trimul_t1_3g"}, True),
+         "gx": (BASE | {"trimul_t1_gx"}, False), "h2": (BASE | opendde.TRIMUL_HIFI2, False),
+         "h2t": (BASE | opendde.TRIMUL_HIFI2T, False)}
+ARMS = [("base", BASE, False)] + [(a, *KNOWN[a]) for a in A.arms.split(",") if a]
 
 
 def aiclk():
@@ -90,14 +100,35 @@ def stats():
 
 
 def run(mod, arm, zt, m):
-    TT.T1_MCAST = {**T1MC0, T1KEY: 1} if arm[1] else {k: v for k, v in T1MC0.items() if k != T1KEY}
+    T._LEVERS = arm[1]
+    TT.T1_MCAST = {**T1MC0, T1KEY: 1} if arm[2] else {k: v for k, v in T1MC0.items() if k != T1KEY}
+    TT.T1_MCAST_SMAX = {}   # an arm states the multicast itself, at every size
     return mod(zt, m, add_to_input=True)
+
+
+def reference(z, mask, ending):
+    """float64 update of the module (perf/spd_trimul/bench.py's convention: a = first half of g_in/p_in)."""
+    d = torch.float64
+    W = {k: v.to(d) for k, v in sd.items()}
+    ln = torch.nn.functional.layer_norm
+    x = ln(z.to(d), (C,), W["norm_in.weight"], W["norm_in.bias"], 1e-5)
+    gp = torch.sigmoid(x @ W["g_in.weight"].T) * (x @ W["p_in.weight"].T)
+    mk = mask.to(d)[..., None]
+    a, b = gp[..., :C] * mk, gp[..., C:] * mk
+    o = torch.einsum("bkic,bkjc->bijc", a, b) if ending else torch.einsum("bikc,bjkc->bijc", a, b)
+    o = ln(o, (C,), W["norm_out.weight"], W["norm_out.bias"], 1e-5)
+    return (o @ W["p_out.weight"].T) * torch.sigmoid(x @ W["g_out.weight"].T)
 
 
 bad = 0
 for n in [int(v) for v in A.ns.split(",") if v]:
-    z0 = torch.randn(1, n, n, C, generator=g).to(torch.bfloat16)
-    m = up((torch.rand(1, n, n, generator=g) > 0.1).float())
+    # z at 2^-6 scale (exact in bf16; the input LayerNorm makes the update scale-free), so the bf16 rounding of
+    # z + update stays well under the update and rel_rms reads the module's own error
+    z0 = (torch.randn(1, n, n, C, generator=g) * 2.0 ** -6).to(torch.bfloat16)
+    nv = n - n // 16   # a padded bucket: the last n/16 tokens invalid, the pair mask their outer product
+    v = (torch.arange(n) < nv).float()
+    mh = (v[:, None] * v[None, :])[None]
+    m = up(mh)
     for var in A.variants.split(","):
         rec = {"n": n, "variant": var}
         try:
@@ -113,11 +144,24 @@ for n in [int(v) for v in A.ns.split(",") if v]:
             rec["finite"] = all(bool(torch.isfinite(o).all()) for o in outs.values())
             rec["bit_exact"] = {k: bool(torch.equal(o, ref)) for k, o in outs.items() if k != "base"}
             rec["max_abs_diff"] = {k: float((o - ref).abs().max()) for k, o in outs.items() if k != "base"}
+            if n <= A.ref_max:   # the update each arm added to z, against float64 (bf16 z + update is the floor)
+                u64 = reference(z0, mh, var == "end")
+                u64 = u64[:, :nv, :nv]   # valid rows only, as perf/spd_trimul/bench.py reads it
+                rec["rel_rms_f64"] = {k: float(((o.double() - z0.double())[:, :nv, :nv] - u64).pow(2).mean().sqrt()
+                                                / u64.pow(2).mean().sqrt()) for k, o in outs.items()}
+                rec["update_rms"] = float(u64.pow(2).mean().sqrt())
+            if "3g" in outs and "gx" in outs:   # same T1 tiles, grouped: gx must equal 3g where both serve
+                rec["gx_vs_3g"] = {"equal": bool(torch.equal(outs["gx"], outs["3g"])),
+                                   "max_abs": float((outs["gx"] - outs["3g"]).abs().max())}
             rec["rejects"] = {f"{k[0]}:{k[1]}": v for k, v in TT.REJECTS.items() if k[0][:2] in ("t1", "t2")}
             rec["t1_why"] = dict(TT.T1_WHY)
             zs = {a[0]: run(mod, a, up(z0), m) for a in ARMS}
             ttnn.synchronize_device(dev)
             ts = {a[0]: [] for a in ARMS}
+            # clocksample maps the visible chip itself; the sysfs glob in aiclk() lists every node by its own index,
+            # and on qb2 that index is not the TT_VISIBLE_DEVICES number (a c3 run read node 2 at 800 MHz).
+            import clocksample
+            clk = clocksample.during(period=0.2).__enter__()
             with Sampler() as smp:
                 for i in range(A.reps):
                     order = ARMS if i % 2 == 0 else ARMS[::-1]
@@ -128,12 +172,15 @@ for n in [int(v) for v in A.ns.split(",") if v]:
                 ttnn.deallocate(z)
             rec["ms"] = {k: round(statistics.median(v), 4) for k, v in ts.items()}
             rec["ms_min"] = {k: round(min(v), 4) for k, v in ts.items()}
-            rec["aiclk_in_loop"] = smp.summary()
+            clk.__exit__(None, None, None)
+            rec["aiclk"] = clk.summary()   # the visible chip
+            rec["aiclk_in_loop"] = smp.summary()   # every sysfs node, by node index
         except Exception as e:                                                # noqa: BLE001
             import traceback
             traceback.print_exc()
             rec["err"] = str(e).splitlines()[0][:300]
-        bad += "err" in rec or not all(rec.get("bit_exact", {"x": False}).values()) or not rec.get("finite", False)
+        exact = {k: v for k, v in rec.get("bit_exact", {"x": False}).items() if k not in ("h2", "h2t")}   # HiFi2 is GATED
+        bad += "err" in rec or not all(exact.values()) or not rec.get("finite", False)
         line = json.dumps(rec)
         print(line, flush=True)
         if A.out:

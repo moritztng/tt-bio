@@ -600,7 +600,11 @@ WH_DIT = frozenset({"dit_shoist", "atom_mm16", "dit_qbox", "dit_mask_chain", "di
 # max_vs_shipped 0 at 512 and 1024 tokens, bf16 and fp32 qkv; Kestrel 512 fold coords sha256 equal on 3 of 3 seeds) and
 # 13.1 ms off a 108.5 ms denoise step at 1350 MHz, -2.6 s a 512 fold (qb2 p300c c2, 2026-11-18, kestrel-wc-diffusion).
 BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k"}
-BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
+# trimul_t1_3g: a c_z 512 pair needs exactly 3 GiB of T1 outputs (a, b, g_out) at 1024 tokens, and trimul_t1_part's
+# 3/32 of a Blackhole chip's DRAM is 2.99 GiB, so without it every 1024 trimul ran the unfused channel loop (BH 1024
+# census: 98 s of pairformer trimul against 13.4 s at 512). Narrower pairs already serve T1 at 1024; for them it only
+# moves the cap from 2.99 to 3 GiB.
+BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest", "trimul_t1_3g"})
 # triatt_ln_b8 stays fast-only on Blackhole: ~-0.8 s on this set (arms6), but the BH 11-set normal grade vs
 # TT_BIO_LEVERS=none (glg, 44 paired folds, 2026-11-06) FAILs, pLDDT -0.0070 [-0.0130, -0.0013] and top pose 0.634 A.
 # Both chips take trimul_t1_c512 (NORMAL_LEVERS): it fuses both trimul halves at a c_z 512 pair and is a no-op at
@@ -611,6 +615,14 @@ BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # Blackhole normal also drops PAIR16. It buys BH nothing at 512 and costs bond precision at fixed conditioning: on 7zj4
 # (shipping 35b6df357 +/- dit_z16, same trunk, 10 paired seeds x 5 samples, qb2 p150a, 2026-11-14) the 40-60 A
 # inter-bond rms reads 0.024 A without it and 0.026 A with it, worse at all 10 seeds; the 80-120 A rim 0.042 vs 0.043 A.
+# TRIMUL_HIFI2: the triangle multiplication's T1 kernel (a/b projections and gates) and its bmm_res einsum at HiFi2,
+# the tail's output projection kept at the trunk's HiFi3. Blackhole only: a HiFi2 fp32-dest bmm_res hangs Wormhole
+# (`tenstorrent.hifi2_allowed`). In no set. Emulated on the PairformerBlock 24 golden against float64 it reads block z
+# error 1.03x today's map; the whole pair stack at HiFi2 (trunk_hifi2) read 1.36x and failed the BH grade on 9W3L.
+TRIMUL_HIFI2 = frozenset({"trimul_gin_hifi2", "trimul_bres_hifi2"})
+# TRIMUL_HIFI2T: TRIMUL_HIFI2 plus the tail's p GEMM at HiFi2 (trimul_tail_hifi2 at the c_z 512 key), so every
+# matmul of the triangle multiplication's fused kernels runs HiFi2. Blackhole only, in no set (GATED, stack grade).
+TRIMUL_HIFI2T = TRIMUL_HIFI2 | {"trimul_tail_hifi2"}
 BH_NORMAL_LEVERS = (NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
