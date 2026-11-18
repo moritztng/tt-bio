@@ -608,11 +608,6 @@ BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # Blackhole normal also drops PAIR16. It buys BH nothing at 512 and costs bond precision at fixed conditioning: on 7zj4
 # (shipping 35b6df357 +/- dit_z16, same trunk, 10 paired seeds x 5 samples, qb2 p150a, 2026-11-14) the 40-60 A
 # inter-bond rms reads 0.024 A without it and 0.026 A with it, worse at all 10 seeds; the 80-120 A rim 0.042 vs 0.043 A.
-# TRIMUL_HIFI2: the triangle multiplication's T1 kernel (a/b projections and gates) and its bmm_res einsum at HiFi2,
-# the tail's output projection kept at the trunk's HiFi3. Blackhole only: a HiFi2 fp32-dest bmm_res hangs Wormhole
-# (`tenstorrent.hifi2_allowed`). In no set. Emulated on the PairformerBlock 24 golden against float64 it reads block z
-# error 1.03x today's map; the whole pair stack at HiFi2 (trunk_hifi2) read 1.36x and failed the BH grade on 9W3L.
-TRIMUL_HIFI2 = frozenset({"trimul_gin_hifi2", "trimul_bres_hifi2"})
 BH_NORMAL_LEVERS = (NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
