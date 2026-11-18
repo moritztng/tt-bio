@@ -469,22 +469,28 @@ _HS_SEMS = 6          # x ready / valid, partial ready / valid, the next core's 
 _HS_TOK_CB = 29
 
 
-def _hs_role_bytes(role, kt, h, ct, wdtype, dx, dp) -> int:
+def _hs_role_bytes(role, kt, h, ct, wdtype, dx, dp, dr=2) -> int:
     """L1 a core of `role` ("first", "mid", "last") takes in a hidden-split group."""
     tw, T = _tile_bytes(wdtype), _TILE
-    b = (kt * 2 * h + h * ct) * tw + (2 * _SW + 2 * h) * T          # weights, gate, hidden
-    if role == "first":
-        return b + kt * T + ln_bytes(kt) + kt * T + 8 * 2 * T + T    # c_0 one row, LN (c_5 two rows), fp32 out, token
-    b += dx * kt * T + dp * ct * 2 * T                                # c_0 ring, float32 partial ring
+    b = (kt * 2 * h + h * ct) * tw + 2 * _SW * T                     # weights, gate
+    if role == "first":   # hidden one row deep (compute fills and drains it), c_0 one row, LN (c_5 dr rows), out, token
+        return b + h * T + kt * T + ln_bytes(kt) + (dr - 1) * kt * T + 4 * 2 * T + T
+    b += 2 * h * T + dx * kt * T + dp * ct * 2 * T                    # hidden, c_0 ring, float32 partial ring
     return b + (4 * 2 * T if role == "mid" else 2 * ct * T)           # float32 out, or the bf16 row the writer drains
 
 
 def _hs_plan(kt, h, ct, wdtype):
-    """(dx, dp): ring depths in rows, 2 where every role fits the LayerNorm budget, else 1; None if nothing fits."""
+    """(dx, dp, dr): the c_0 and partial ring depths and the first core's raw x depth, in rows; 2 where it fits the
+    LayerNorm budget, else 1 (the first core's raw x read ahead goes first). None if nothing fits."""
     budget = _ln_budget()
+    for dr in (2, 1):
+        if _hs_role_bytes("first", kt, h, ct, wdtype, 1, 1, dr) <= budget:
+            break
+    else:
+        return None
     for dx, dp in ((2, 2), (1, 2), (2, 1), (1, 1)):
-        if all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp) <= budget for r in ("first", "mid", "last")):
-            return dx, dp
+        if all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp) <= budget for r in ("mid", "last")):
+            return dx, dp, dr
     return None
 
 
@@ -511,7 +517,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     import struct
     n = len(parts)
     wdtype = parts[0][0].dtype
-    dx, dp = _hs_plan(kt, h, ct, wdtype)
+    dx, dp, dr = _hs_plan(kt, h, ct, wdtype)
     g = device.compute_with_storage_grid_size()
     cores = [ttnn.CoreCoord(cx, cy) for cy in range(g.y) for cx in range(g.x)]
     groups = len(cores) // n
@@ -549,15 +555,14 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
         return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=where, format_descriptors=[fmt])
 
     f32, b16 = ttnn.float32, ttnn.bfloat16
-    cbs = [cb(W12_CB, kt * 2 * h, wdtype, allc), cb(W3_CB, h * ct, wdtype, allc), cb(GATE_CB, 2 * _SW, b16, allc),
-           cb(HID_CB, 2 * h, b16, allc)]
+    cbs = [cb(W12_CB, kt * 2 * h, wdtype, allc), cb(W3_CB, h * ct, wdtype, allc), cb(GATE_CB, 2 * _SW, b16, allc)]
     fr = crs["first"]
-    cbs += [cb(X_CB, kt, b16, fr), cb(XRAW_CB, 2 * kt, b16, fr), cb(GAMMA_CB, kt, b16, fr), cb(BETA_CB, kt, b16, fr),
-            cb(SCALER_CB, 1, b16, fr), cb(OUT_CB, 8, f32, fr), cb(_HS_TOK_CB, 1, b16, fr)]
+    cbs += [cb(X_CB, kt, b16, fr), cb(XRAW_CB, dr * kt, b16, fr), cb(GAMMA_CB, kt, b16, fr), cb(BETA_CB, kt, b16, fr),
+            cb(SCALER_CB, 1, b16, fr), cb(OUT_CB, 4, f32, fr), cb(_HS_TOK_CB, 1, b16, fr), cb(HID_CB, h, b16, fr)]
     cbs += [cb(i, kt if m is None else m, f32, fr) for i, m in LN_F32_CBS]
     for r in ("mid", "last"):
         if r in crs:
-            cbs += [cb(X_CB, dx * kt, b16, crs[r]), cb(RES_CB, dp * ct, f32, crs[r]),
+            cbs += [cb(HID_CB, 2 * h, b16, crs[r]), cb(X_CB, dx * kt, b16, crs[r]), cb(RES_CB, dp * ct, f32, crs[r]),
                     cb(OUT_CB, 4, f32, crs[r]) if r == "mid" else cb(OUT_CB, 2 * ct, b16, crs[r])]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
     scaler = (inv << 16) | inv
