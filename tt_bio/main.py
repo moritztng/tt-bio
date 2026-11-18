@@ -3458,7 +3458,7 @@ MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3
                      "rf3")
 
 # The models whose worker path actually passes --msa_endpoint to its MSA search
-# (grep msa_endpoint in worker.py: _predict_esmfold2_one, _predict_opendde_one,
+# (grep msa_endpoint in worker.py: _predict_esmfold2_one, _fold_opendde,
 # _protenix_inputs, _predict_rf3_one, _predict_openfold3_one). boltz2 resolves
 # MSAs through main.py's own path, which has no endpoint client. The option help
 # is built from this tuple so the two cannot drift: the help used to omit rf3,
