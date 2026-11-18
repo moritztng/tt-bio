@@ -138,7 +138,7 @@ def probe(dm, x, cond):
     for spec in os.environ.get("WCDIFF_VARIANTS", "").split():
         name, sign = spec.split(":")
         had = name in _T._LEVERS
-        (_T._LEVERS.add if sign == "+" else _T._LEVERS.discard)(name)
+        _T._LEVERS = _T._LEVERS | {name} if sign == "+" else _T._LEVERS - {name}   # a frozenset: rebind
         tag = f"[{spec}]"
         try:
             _sdpa_cores(dm, x, cond, dict(meta, variant=spec), tag)
@@ -146,7 +146,7 @@ def probe(dm, x, cond):
         except Exception as e:  # noqa: BLE001
             _emit(dict(meta, section="variant" + tag, error=repr(e)))
         finally:
-            (_T._LEVERS.add if had else _T._LEVERS.discard)(name)
+            _T._LEVERS = _T._LEVERS | {name} if had else _T._LEVERS - {name}
     ttnn.synchronize_device(dm.dev)
 
 
