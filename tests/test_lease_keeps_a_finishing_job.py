@@ -76,7 +76,7 @@ def _job(cfg_model):
     return settle, log, client
 
 
-def test_a_host_finishing_model_hands_back_its_settle(monkeypatch):
+def test_a_fold_hands_back_its_settle_unsent(monkeypatch):
     monkeypatch.setattr(W, "stage_input", lambda job, path: path.write_text("x"))
     settle, log, client = _job("opendde-v2")
     assert log == ["fold"] and client.done == [] and callable(settle)
@@ -84,7 +84,7 @@ def test_a_host_finishing_model_hands_back_its_settle(monkeypatch):
     assert log == ["fold", "finish"] and client.done[0]["status"] == "ok"
 
 
-def test_other_models_settle_in_line(monkeypatch):
-    monkeypatch.setattr(W, "stage_input", lambda job, path: path.write_text("x"))
-    settle, log, client = _job("boltz2")
-    assert settle is None and log == ["fold", "finish"] and client.done[0]["status"] == "ok"
+def test_only_host_finishing_models_settle_on_the_finisher_thread():
+    assert W._finishes_on_host({"model": "opendde-v2"}) and W._finishes_on_host({"model": "protenix-v2"})
+    # Boltz-2's affinity leg runs on the chip after the structure, so it settles in line.
+    assert not W._finishes_on_host({"model": "boltz2"}) and not W._finishes_on_host({"model": "esmfold2"})

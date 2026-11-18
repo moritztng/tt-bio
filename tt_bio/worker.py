@@ -2693,16 +2693,19 @@ def run_worker_loop(
                 state.reset()
                 continue
 
+            host_finish = _finishes_on_host(cfg)
             for job in jobs:
                 # Cleared only on the way OUT of a finished job, deliberately not in a
                 # finally: a finally runs before the exception reaches the handler
                 # below, which would hide the very case this exists to catch.
                 inflight = job
                 settle = _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
-                inflight = None
                 drain()                        # at most one finish in flight
-                if settle is not None:
+                if host_finish:
                     pending = (job["id"], finisher.submit(settle))
+                else:
+                    settle()
+                inflight = None
                 leased_at = time.time()
     except KeyboardInterrupt as exc:
         # SIGINT between leases is how _stop_worker_processes ends a FINISHED run, so
@@ -2753,9 +2756,9 @@ def _execute_job(
     meta: dict[str, Any],
     leased_at: float | None = None,
 ):
-    """Fold one leased job. Returns None once its result is sent, or, when the model finishes on the
-    host (_finishes_on_host), ``settle``: write the outputs and send the result, safe on another
-    thread while the chip folds the next job."""
+    """Fold one leased job and return ``settle``, which writes its outputs and sends its result. When
+    the model finishes on the host (_finishes_on_host) the loop runs settle on its finisher thread
+    while the chip folds the next job; otherwise it settles in line."""
     job_id = job["id"]
     filename = job.get("name") or f"{job_id}.yaml"
     t0 = time.time()
@@ -2845,11 +2848,6 @@ def _execute_job(
         except Exception:
             traceback.print_exc()
 
-    # A failed fold, or a model whose finish needs the chip, settles here; otherwise the caller
-    # runs ``settle`` on its finisher thread and the chip starts the next job now.
-    if finish is None or not _finishes_on_host(cfg):
-        settle()
-        return None
     return settle
 
 
