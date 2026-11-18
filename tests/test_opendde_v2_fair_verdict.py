@@ -179,6 +179,21 @@ def test_b200_reference_is_fastest_graded_pass(tmp_path):
     assert ref[256]["arm"] == "fast" and ref[256]["batch"] == 4 and cap == {}  # no grade: fastest line
 
 
+def test_b200_k_process_rung_carries_arm_grade_and_mps_is_its_own_rung(tmp_path):
+    """PROTOCOL s4 climb: K processes that each fold one complex keep the arm's grade, so the GPU at its best is the
+    reference, not a cap. MPS and time-sliced runs at the same K in one session are two rungs, never one median."""
+    V = load()
+    w = {"kind": "warm", "arm": "fast", "size": 256, "session": "s"}
+    ev = [w | {"batch": 1, "predictions": 1, "wall_s": 10.0}] * 5
+    ev += [w | {"batch": 4, "workers": 4, "predictions": 4, "mode": "stream", "knobs": {"mps": m}, "wall_s": t}
+           for m, t in ((True, 20.0), (False, 40.0)) for _ in range(5)]
+    (tmp_path / "ev.jsonl").write_text("".join(json.dumps(r) + "\n" for r in ev))
+    (tmp_path / "g.json").write_text(json.dumps({"arms": {"fast": {"sizes": {"256": {"pass": True}}}}}))
+    ref, cap = V.gpu_reference(tmp_path / "ev.jsonl", tmp_path / "g.json")
+    assert ref[256]["batch"] == 4 and ref[256]["mode"] == "mps" and ref[256]["predictions_per_s"] == 0.2
+    assert ref[256]["batches"] == 5 and cap == {}
+
+
 def test_user_sizes_prefer_bracketed_run(tmp_path):
     """One row per host and size: a control-bracketed run is charged its drift and beats a newer unbracketed one;
     a round under the BH clock floor is dropped."""
