@@ -744,6 +744,8 @@ _FAST_MODE = False
 #                   a and b on the same channels (T1PAIR) and the channel loop takes them as they land, so only
 #                   g_out and one group's a and b are held: c_z 512 at 1024 tokens on a Wormhole chip, where whole
 #                   T1 (3 GiB) costs the trunk tri_att its single pass
+#   trimul_t1_lnpass under T1_LN1, T1's xn-reading launches (no layer_norm, smaller buffers) take wider channel
+#                   groups (trimul_tail.t1_layout): c_z 512 runs 5 launches instead of 8, xn read back 4 times not 7
 #   trimul_t1_psig  T1's gate sigmoid runs on the packer thread's SFPU, overlapping the next [a|b] matmul block on the
 #                   FPU. Same instructions on the same values: bit-identical outputs. N 512 c_z 256 on a Galaxy chip at
 #                   1000 MHz (t1sig): 6.84 -> 6.41 ms/call bf16 weights, 6.27 -> 5.86 bfp8, equal to skipping the sigmoid
@@ -996,7 +998,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-           "trimul_t1_3g", "trimul_t1_gx", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
+           "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
@@ -1030,7 +1032,7 @@ UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat",
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1split", "ws_ln_t1l1"})
+                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
