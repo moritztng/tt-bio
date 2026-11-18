@@ -26,6 +26,7 @@ from . import mm_generic as _mm_generic
 from . import fp32_ln as _fp32_ln
 from . import bmm_res as _bmm_res
 from .addcmul_at import addcmul_at as _addcmul_at
+from .recentre import recentre_at as _recentre_at
 from . import ln_split as _ln_split
 from . import page_copy as _page_copy
 from . import pair_add as _pair_add
@@ -841,6 +842,12 @@ _FAST_MODE = False
 #                   nlp_create_qkv_heads nor the head re-assembly runs; gate and output projection as apb_cat
 #   dit_qkvf_h4     with dit_qkvf on a bf16 DiT, the attention at HiFi4 instead of HiFi2. HiFi2 drops low mantissa
 #                   bits of v in the PV product, and v carries the absolute atom position, so the error grew with |x|
+#   dit_rec_at      the recentred fp32 DiT under dit_qkvf adds (1 - sum w) v as one addcmul_at program reading v
+#                   straight out of the bf16 qkv projection, instead of slicing v out and running multiply then add
+#   dit_rec_k       the recentred fp32 DiT under dit_qkvf runs the whole recentre as one program (`recentre.py`): o and
+#                   v read once, the output written once, the composition's arithmetic
+#   dit_rec_g       with dit_rec_k, the same program also applies the attention's output gate (* sigmoid(s W_g)), so the
+#                   gated output is not written and re-read by a separate multiply
 #   dit_pad_short   with dit_chunk, Boltz-2 / BoltzGen's token DiT stages its bias at the first tile multiple a 192-320
 #                   chunk divides rather than the 256 grid (`dit_bias_pad_len`): BoltzGen's 544 tokens at 576, not 768
 #   relp_gather     the Protenix family's trunk input projects relative position by one row gather from a per-fold
@@ -959,6 +966,9 @@ _FAST_MODE = False
 #                   kernel, `shift + layer_norm(a) * scale` (`ln_split.adaln`): the normalised activation is never
 #                   written and re-read, and each row tile is split over several cores. The norm stays fp32 into the
 #                   modulation, so not bit-exact against layer_norm then addcmul_at.
+#   adaln32         an fp32 token DiT AdaLN whose scale and shift are windows (`dit_shoist`) as one SFPU program,
+#                   `shift + LN(a) * scale` (`fp32_ln.adaln`): LN(a) is never written and re-read, and its statistics
+#                   are exact fp32 sums rather than ttnn.layer_norm's, so not bit-exact against layer_norm then addcmul_at.
 #   mask_at_mix     RFD4's padded trunk call masks only where tokens mix (attention keys, the triangle multiplication's
 #                   a and b) and zeroes the pad tokens once on the way out, so it runs the unpadded call's fused programs
 #                   (state/bat-lever.md)
@@ -983,8 +993,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-           "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
-           "dit_qkvf_h4",
+           "trimul_t1_3g", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
+           "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -13975,15 +13985,35 @@ class AttentionPairBias(Module):
         self._recentre_e = _RECENTRE_E[key][1:]
         self.recentre = True
 
-    def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor) -> ttnn.Tensor:
+    def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor = None, qkv: ttnn.Tensor = None, v_off: int = 0,
+                  gate: ttnn.Tensor = None) -> "ttnn.Tensor | tuple":
         """o + (1 - o[..., head_dim]) * v, on head-layout [S, H, N, padded_head_dim] or on the concatenated
         heads [..., H * padded_head_dim]: each head's pad-lane complement broadcast over its head lanes by
         one matmul against [P, P], or by two through one tile of head lanes (select, then broadcast). Every
         product is the complement times 1 plus exact zeros, so both layouts compute the same value. The
         complement, ~1e-3, is what the matmul operand rounds, so the rounding is relative to it; rounding it
-        again in the second matmul changes nothing."""
+        again in the second matmul changes nothing.
+
+        `qkv` / `v_off` instead of `v`: v is the column window of the fused projection starting at `v_off`; under
+        `dit_rec_at` the product and sum are one addcmul_at program reading that window in place, and under
+        `dit_rec_k` the whole recentre is one program (`recentre.recentre_at`).
+
+        `gate` (dit_rec_g, the attention's pre-sigmoid output gate): returns `(out, gated)`, `gated` True when the
+        program also applied `* sigmoid(gate)`; the caller applies the gate itself when it is False."""
         if o.dtype != ttnn.float32:
             o = ttnn.typecast(o, ttnn.float32)
+        if qkv is not None and lever("dit_rec_k"):
+            ckc = self.compute_kernel_config
+            fid = ckc.math_fidelity if ckc is not None else ttnn.MathFidelity.HiFi4
+            out = (_recentre_at(o, qkv, v_off, self.n_heads, self.padded_head_dim, self.head_dim, fid, gate=gate)
+                   if gate is not None else None)
+            if out is not None:
+                ttnn.deallocate(o)
+                return out, True
+            out = _recentre_at(o, qkv, v_off, self.n_heads, self.padded_head_dim, self.head_dim, fid)
+            if out is not None:
+                ttnn.deallocate(o)
+                return (out, False) if gate is not None else out
         d = ttnn.rsub(o, 1.0)
         mm = lambda a, b: ttnn.matmul(a, b, compute_kernel_config=self.compute_kernel_config)  # noqa: E731
         e, sel, bc = self._recentre_e
@@ -13994,12 +14024,21 @@ class AttentionPairBias(Module):
             c = mm(c1, bc)
             ttnn.deallocate(c1)
         ttnn.deallocate(d)
+        if qkv is not None:
+            out = _addcmul_at(o, c, qkv, int(o.shape[-1]), z_off=v_off, out_dtype=ttnn.float32) if lever("dit_rec_at") else None
+            if out is not None:
+                ttnn.deallocate(c)
+                ttnn.deallocate(o)
+                return (out, False) if gate is not None else out
+            v = qkv[..., v_off:v_off + int(o.shape[-1])]
         cv = ttnn.multiply(c, v, dtype=ttnn.float32)
+        if qkv is not None:
+            ttnn.deallocate(v)
         ttnn.deallocate(c)
         out = ttnn.add(o, cv, dtype=ttnn.float32)
         ttnn.deallocate(cv)
         ttnn.deallocate(o)
-        return out
+        return (out, False) if gate is not None else out
 
     def enable_lowp(self, lp: DitLowp):
         """`dit_mm16` / `dit_b8` on this token-level instance: its three linears read an `lp.act`
@@ -14314,9 +14353,15 @@ class AttentionPairBias(Module):
                 ttnn.deallocate(qkv)
                 qkv = padded
             if cat_w is not None and lever("dit_qkvf") and (self.token_dit or self.sdpa32):
-                o = self._qkvf(qkv, z, seq, bias_precomputed, seq_mask)
+                # dit_rec_g: the gate projection first, so the recentre program applies sigmoid(g) in its last pass.
+                g = (self._gate_proj(s, cat_w[0]) if lever("dit_rec_g") and lever("dit_rec_k") and self.recentre
+                     and lp is None and not _FAST_MODE and self.dtype == ttnn.float32 else None)
+                o = self._qkvf(qkv, z, seq, bias_precomputed, seq_mask, gate=g)
                 if o is not None:
-                    return self._gate_out(s, o, cat_w)
+                    o, gated = o
+                    return self._gate_out(s, o, cat_w, g=g, gated=gated)
+                if g is not None:
+                    ttnn.deallocate(g)
             qkv = ttnn.unsqueeze(qkv, 1)
             q, k, v = ttnn.experimental.nlp_create_qkv_heads(
                 qkv,
@@ -14547,11 +14592,12 @@ class AttentionPairBias(Module):
             o = ttnn.reshape(o, (B, K, W, D_S))
         return self._gate_out(s, o, cat_w)
 
-    def _qkvf(self, qkv, z, seq, bias_precomputed, seq_mask):
-        """dit_qkvf's attention, `[B, seq, n_heads * padded_head_dim]` (bf16, fp32 under `_sdpa32`), or None where
-        it does not apply."""
+    def _qkvf(self, qkv, z, seq, bias_precomputed, seq_mask, gate=None):
+        """dit_qkvf's attention, `([B, seq, n_heads * padded_head_dim], gated)` (bf16, fp32 under `_sdpa32`), or None
+        where it does not apply. `gated`: the recentre program applied `* sigmoid(gate)` (dit_rec_g)."""
         n = int(qkv.shape[-2])
         fp32 = self._raw_fp32() and self.sdpa32
+        gated = False
         ok = (bias_precomputed and z is not None and seq_mask is None
               and (fp32 or (self.token_dit and _B2_TOKEN_DIT_SDPA and not self._raw_fp32()))
               and not self.kq_norm and len(qkv.shape) == 3 and sdpa32_chunk(n)
@@ -14568,19 +14614,24 @@ class AttentionPairBias(Module):
         if self.recentre:
             # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
             hp = self.n_heads * self.padded_head_dim
-            v = ttnn.unsqueeze(qkv[..., 2 * hp:], 1)
-            o = self._recentre(o, v)
-            ttnn.deallocate(v)
+            o = self._recentre(o, qkv=ttnn.unsqueeze(qkv, 1), v_off=2 * hp, gate=gate)
+            if gate is not None:
+                o, gated = o
         ttnn.deallocate(qkv)
         o = ttnn.reshape(o, (int(o.shape[0]), n, int(o.shape[3])))
         if n > seq:
             sl = o[:, :seq, :]
             ttnn.deallocate(o)
             o = sl
-        return o
+        return o, gated
 
-    def _gate_out(self, s, o, cat_w):
-        """sigmoid(s W_g) * o, then the output projection (on the padded head lanes when `cat_w`)."""
+    def _gate_proj(self, s, g_weight):
+        """The pre-sigmoid output gate s W_g, the full-precision path's op."""
+        return ttnn.linear(s, g_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
+
+    def _gate_out(self, s, o, cat_w, g=None, gated=False):
+        """sigmoid(s W_g) * o, then the output projection (on the padded head lanes when `cat_w`). `g`: s W_g already
+        computed (dit_rec_g); `gated`: o already carries the gate."""
         if self._lp is not None:
             lp, lw = self._lp
             g_weight, o_weight = cat_w or (lw["g_weight"], lw["o_weight"])
@@ -14594,16 +14645,14 @@ class AttentionPairBias(Module):
             ttnn.deallocate(o)
             return x
         g_weight, o_weight = cat_w or (self.g_weight, self.o_weight)
-        g = ttnn.linear(
-            s,
-            g_weight,
-            compute_kernel_config=self.compute_kernel_config,
-            core_grid=CORE_GRID_MAIN,
-        )
-        if _FAST_MODE:
-            o = ttnn.typecast(o, ttnn.bfloat16)
-        o = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], dtype=self.dtype)
-        ttnn.deallocate(g)
+        if not gated:
+            if g is None:
+                g = self._gate_proj(s, g_weight)
+            if _FAST_MODE:
+                o = ttnn.typecast(o, ttnn.bfloat16)
+            o = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], dtype=self.dtype)
+        if g is not None:
+            ttnn.deallocate(g)
         x = ttnn.linear(
             o, o_weight, compute_kernel_config=self.compute_kernel_config,
             core_grid=CORE_GRID_MAIN,
@@ -16977,6 +17026,11 @@ class AdaLN(Module):
         if (not self.atom_level and lever("adaln_at") and s_terms is not None and dtype in (None, ttnn.bfloat16)
                 and isinstance(s_terms, _SigTerms) and isinstance(s_terms[0], _ColWin)):
             out = _ln_split.adaln(a, s_terms[0], s_terms[1])
+            if out is not None:
+                return out
+        if (not self.atom_level and lever("adaln32") and a.dtype == ttnn.float32 and isinstance(s_terms, _SigTerms)
+                and isinstance(s_terms[0], _ColWin) and isinstance(s_terms[1], _ColWin)):
+            out = _fp32_ln.adaln(a, s_terms[0], s_terms[1], 1e-5, dtype or ttnn.float32)
             if out is not None:
                 return out
         if self.atom_level:
