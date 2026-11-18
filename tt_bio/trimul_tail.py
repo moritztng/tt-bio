@@ -1718,8 +1718,9 @@ def t1_group(ct2, ntg, groups, g):
 # are ~320 KB a core smaller at c_z 512 (t1_cb_plan `pre`) and fit wider channel groups. The first launch keeps the
 # plan's group; the rest take the widest multiple of it that fits. Kestrel's c_z 512: 4 + 8 + 8 + 8 + 4 tiles, five
 # launches instead of eight, so xn is read back four times instead of seven (T1 is data-movement-bound there: the
-# stage ablation reads 11.35 of 11.93 ms with every compute stage skipped). Every channel tile is computed as before.
-T1_LNPASS = False
+# stage ablation reads 11.35 of 11.93 ms with every compute stage skipped). Every channel tile is computed as before,
+# so it is on by default: torch.equal with the eight-launch plan at 256 and 512 tokens on BH, T1 512 12.35 -> 11.02 ms.
+T1_LNPASS = True
 
 
 def t1_layout(key, w8=False, lnpass=False, il=None, mask=True, nb=None):
