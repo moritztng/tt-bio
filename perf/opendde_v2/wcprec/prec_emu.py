@@ -75,6 +75,16 @@ class QLinear(nn.Module):
         super().__init__()
         self.lin, self.arm = lin, arm
 
+    @property
+    def weight(self):
+        """Code that reads the weight directly (upstream folds an LN into the pair-bias projection) gets the stored
+        format; its matmul then runs outside the fidelity emulation."""
+        return FMT[self.arm[0]](self.lin.weight.double().t().contiguous()).t()
+
+    @property
+    def bias(self):
+        return self.lin.bias
+
     def forward(self, x):
         wf, af, fid = self.arm
         w = FMT[wf](self.lin.weight.double().t().contiguous())       # [K, N], blocks along N
@@ -153,7 +163,7 @@ def main():
     want = a.families.split(",") if a.families else fams + (["all"] if len(fams) > 1 else [])
     arms = [tuple(s.split(":")) for s in a.arms.split(",")] if a.arms else DEFAULT_ARMS
     args, kwargs = to64(g["args"]), to64(g["kwargs"])
-    ref = g["output_f64"]
+    ref = g.get("output_f64")
 
     def run():
         with torch.no_grad():
@@ -161,6 +171,8 @@ def main():
 
     t0 = time.time()
     base = run()
+    if ref is None:                                   # golden without a float64 output: our float64 rerun is the ref
+        ref = base
     res = {"module": g["module"], "cls": g["cls"], "feature": g["feature"], "families": fams,
            "linears": {f: [n for n in lins if family_of(n) == f] for f in fams},
            "floor_f64_rerun": rel_rms(base, ref), "floor_fp32_golden": rel_rms(g["output"], ref), "arms": {}}
