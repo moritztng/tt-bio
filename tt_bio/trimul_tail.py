@@ -1683,6 +1683,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
 T1 = False
 MIN_N = 160
 T1_STATS = [0, 0]                 # served, declined
+T1_MC_STATS = [0]                 # served calls that multicast their weights (T1_MCAST)
 T1_WHY = {}                       # decline reason -> calls (tenstorrent._t1_in)
 # (kt, ct2, ntg) -> (channel groups, row tiles per unit). c_z 128 (openfold3, boltz2) is one launch of
 # whole 32-row units. c_z 256 (protenix-v2, opendde, esmfold2) holds twice the weights and twice the
@@ -2178,5 +2179,6 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     if xn is not None:
         ttnn.deallocate(xn)
     T1_STATS[0] += 1
+    T1_MC_STATS[0] += mcast
     MASK_STATS[0] += mask is not None
     return outs
