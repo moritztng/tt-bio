@@ -1257,8 +1257,9 @@ def bfp8_fidelity(ckc, a: ttnn.Tensor, b: ttnn.Tensor):
     return out
 
 
-def parse_levers(spec) -> frozenset:
-    """A lever set from names (iterable or comma string); `fast`/`normal` expand to the mode sets.
+def parse_levers(spec, normal=None, fast=None) -> frozenset:
+    """A lever set from names (iterable or comma string); `fast`/`normal` expand to the mode sets, the
+    caller's model sets when given (`model_levers`), else NORMAL_LEVERS / FAST_LEVERS.
     A string may add or drop names after its first term: `fast-lofi`, `normal+opm_b8`."""
     if isinstance(spec, str):
         terms = re.findall(r"([+,-]?)([^+,-]+)", spec.replace(" ", ""))
@@ -1269,7 +1270,8 @@ def parse_levers(spec) -> frozenset:
         if n in ("", "none"):
             continue
         if n in ("fast", "normal"):
-            names = FAST_LEVERS if n == "fast" else NORMAL_LEVERS
+            names = ((FAST_LEVERS if fast is None else fast) if n == "fast"
+                     else (NORMAL_LEVERS if normal is None else normal))
         elif n in LEVERS:
             names = {n}
         else:
@@ -1293,11 +1295,13 @@ def levers(names, also=()):
 def model_levers(normal=None, fast=None, spec=None) -> frozenset:
     """The lever set a model builds and folds under: `spec` when its caller names one, else
     TT_BIO_LEVERS when a harness grades a set through the serving path (no user sets it), else the
-    model's graded set for the current mode (NORMAL_LEVERS / FAST_LEVERS when it names none)."""
+    model's graded set for the current mode (NORMAL_LEVERS / FAST_LEVERS when it names none). In a named
+    spec, `normal` and `fast` mean this model's sets: `normal+x` under a model with its own normal set is
+    that set plus x, not the generic NORMAL_LEVERS plus x."""
     if spec is None:
         spec = os.environ.get("TT_BIO_LEVERS") or (
             (FAST_LEVERS if fast is None else fast) if _FAST_MODE else (NORMAL_LEVERS if normal is None else normal))
-    return parse_levers(spec)
+    return parse_levers(spec, normal, fast)
 
 
 @contextlib.contextmanager
