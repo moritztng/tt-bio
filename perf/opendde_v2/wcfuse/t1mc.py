@@ -121,7 +121,9 @@ def reference(z, mask, ending):
 
 bad = 0
 for n in [int(v) for v in A.ns.split(",") if v]:
-    z0 = torch.randn(1, n, n, C, generator=g).to(torch.bfloat16)
+    # z at 2^-6 scale (exact in bf16; the input LayerNorm makes the update scale-free), so the bf16 rounding of
+    # z + update stays well under the update and rel_rms reads the module's own error
+    z0 = (torch.randn(1, n, n, C, generator=g) * 2.0 ** -6).to(torch.bfloat16)
     mh = (torch.rand(1, n, n, generator=g) > 0.1).float()
     m = up(mh)
     for var in A.variants.split(","):
@@ -143,6 +145,7 @@ for n in [int(v) for v in A.ns.split(",") if v]:
                 u64 = reference(z0, mh, var == "end")
                 rec["rel_rms_f64"] = {k: float(((o.double() - z0.double()) - u64).pow(2).mean().sqrt()
                                                 / u64.pow(2).mean().sqrt()) for k, o in outs.items()}
+                rec["update_rms"] = float(u64.pow(2).mean().sqrt())
             if "3g" in outs and "gx" in outs:   # same T1 tiles, grouped: gx must equal 3g where both serve
                 rec["gx_vs_3g"] = {"equal": bool(torch.equal(outs["gx"], outs["3g"])),
                                    "max_abs": float((outs["gx"] - outs["3g"]).abs().max())}
