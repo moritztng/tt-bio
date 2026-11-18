@@ -170,8 +170,13 @@ def test_kernel_page_expressions_match_the_python_mirror():
     assert "const uint32_t off0 = IL == 32 ? 0 : (r0 >> 4) * 2 * FB + (r0 & 15) * RB;" in gather
     assert "get_noc_addr(page, off0)" in gather
     assert "page += SS" in gather
-    assert "const uint32_t page = (b * CT + (q < CT ? q : q - CT)) * 32 * SS + cube;" in writer
-    assert "const uint32_t pg = (b * CT + (q < CT ? q : q - CT)) * 32 * St * St + cube;" in reader
+    assert "const uint32_t page = (b * R::CT + R::ch(q)) * 32 * SS + cube;" in writer
+    assert "const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;" in reader
+    unit = (KDIR / "unit.hpp").read_text()
+    assert "static constexpr uint32_t CT = T1PAIR ? QN / 2 : CT2 / 2;" in unit
+    assert "return T1PAIR ? q - Q0 < QN / 2 : q < CT2 / 2;" in unit
+    assert "return T1PAIR ? (q - Q0) % (QN / 2) : (q < CT ? q : q - CT);" in unit
+    assert "t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q)" in (KDIR / "compute.cpp").read_text()
     # T1_SPLIT: compute's even channel tiles (from the launch's first) go to the reader, the odd ones to the writer.
     assert "for (uint32_t q = Q0 + T1SPLIT; q < Q0 + QN; q += 1 + T1SPLIT)" in writer
     assert "for (uint32_t q = Q0; q < Q0 + QN; q += 2)" in reader
@@ -474,3 +479,35 @@ def test_t1_pairs_only_where_balance_is_free():
     assert not TTL.t1_pair_free(items(256), 110)                    # 3 items -> 4 on the busiest p300c core
     assert TTL.t1_pair_free(items(256), 130) and TTL.t1_pair_free(items(512), 130)
     assert not TTL.t1_pair_free(items(384), 130)                    # 5 -> 6 on a p150a
+
+
+TILE = 32
+
+
+def _route(q, ct2, q0, qn, pair):
+    """unit.hpp t1_q::Route: (is a, channel tile in the launch's own output)."""
+    if pair:
+        return q - q0 < qn // 2, (q - q0) % (qn // 2)
+    return q < ct2 // 2, q if q < ct2 // 2 else q - ct2 // 2
+
+
+def test_t1_pair_rows_put_each_groups_a_and_b_on_the_same_channels():
+    """trimul_t1_gx: with the weight rows in t1_pair_rows order, every T1PAIR launch writes a and b of the same
+    channels, and each output channel tile gets the weight rows the whole-hidden launch would give it."""
+    import torch
+    for ct2, groups in ((32, 8), (32, 4), (24, 3), (16, 2)):
+        h = ct2 * TILE // 2
+        w = torch.arange(2 * h, dtype=torch.float32)[:, None].expand(2 * h, 3)
+        wp = TTL.t1_pair_rows(w, groups)
+        assert sorted(wp[:, 0].tolist()) == w[:, 0].tolist()      # a permutation of the rows
+        for g in range(groups):
+            q0, qn, _, _ = TTL.t1_group(ct2, ct2 // 2, groups, g)
+            for q in range(q0, q0 + qn):
+                is_a, ch = _route(q, ct2, q0, qn, True)
+                row = int(wp[q * TILE, 0])                         # the stored row tile q reads
+                want = (g * (qn // 2) + ch) * TILE + (0 if is_a else h)
+                assert row == want, (ct2, groups, g, q)
+        # default routing unchanged: tile q is row q of [a | b]
+        for q in range(ct2):
+            is_a, ch = _route(q, ct2, 0, ct2, False)
+            assert (ch + (0 if is_a else ct2 // 2)) == q
