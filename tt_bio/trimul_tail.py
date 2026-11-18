@@ -998,10 +998,11 @@ def _t2_mcast(kt, nt, gate, extra, grid):
     return (kt, nt) in T2_MCAST and not gate and not extra and grid[0] * grid[1] > 1
 
 
-# trimul_tail_hifi2: the plain-form tail's p GEMM at HiFi2 at these (kt, nt) keys, RFD4's tail; the LayerNorm and
-# epilogue multiplies keep the caller's fidelity (compute_ln.cpp T2_MM_FID). T2_HIFI2 forces it on for the benches.
+# trimul_tail_hifi2: the plain-form tail's p GEMM at HiFi2 at these (kt, nt) keys, RFD4's (8, 12) and Kestrel's c_z 512
+# (16, 16); the LayerNorm and epilogue multiplies keep the caller's fidelity (compute_ln.cpp T2_MM_FID). T2_HIFI2 forces
+# it on for the benches.
 T2_HIFI2 = False
-T2_HIFI2_KEYS = {(8, 12)}
+T2_HIFI2_KEYS = {(8, 12), (16, 16)}
 
 
 def t2_mm_fid(kt, nt, gate):
