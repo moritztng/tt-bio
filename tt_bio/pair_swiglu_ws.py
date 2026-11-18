@@ -137,6 +137,17 @@ def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None) -> bool:
     `ln` = (gamma, beta) also the LayerNorm prologue (beta None: RMSNorm): bf16 x, bf16 [1, C] gamma / beta, and its
     CBs in budget. `l1acc` adds its fp32 accumulator CB; `resid` (bf16, TILE, interleaved DRAM, the output's padded
     shape) its two row tiles; `resid2` (same form, needs `resid`) one or two row tiles beside it."""
+    if not _form_ok(x, w12, w3, ln, resid, resid2):
+        return False
+    kt, ct, nh = int(x.padded_shape[-1]) // 32, int(w3.shape[-1]) // 32, int(w3.shape[0]) // 32
+    base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln else 0)
+            + (_SW * 2 * _TILE if l1acc else 0))
+    n_res = (resid is not None and not _res_x(x, ln, resid, resid2)) + (resid2 is not None)
+    return base + n_res * _res_depth(base, ct, n_res) * ct * _TILE <= (_ln_budget() if ln else _L1_BUDGET)
+
+
+def _form_ok(x, w12, w3, ln=(), resid=None, resid2=None) -> bool:
+    """`eligible` without the L1 budget: dtypes, layouts and shapes only (`hsplit_eligible` budgets its own roles)."""
     if resid2 is not None and resid is None:
         return False
     if x.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or w12.dtype != w3.dtype \
@@ -159,10 +170,7 @@ def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None) -> bool:
                 and r.memory_config().buffer_type == ttnn.BufferType.DRAM
                 and [int(d) for d in r.padded_shape] == [int(d) for d in x.padded_shape][:-1] + [32 * ct]):
             return False
-    base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln else 0)
-            + (_SW * 2 * _TILE if l1acc else 0))
-    n_res = (resid is not None and not _res_x(x, ln, resid, resid2)) + (resid2 is not None)
-    return base + n_res * _res_depth(base, ct, n_res) * ct * _TILE <= (_ln_budget() if ln else _L1_BUDGET)
+    return True
 
 
 def _l1_bytes(kt, nh, ct, wdtype, xdtype=ttnn.bfloat16) -> int:
@@ -507,7 +515,8 @@ def hsplit_eligible(x, parts, ln) -> bool:
         return False
     w12, w3 = parts[0]
     kt, ct, h = int(x.padded_shape[-1]) // 32, int(w3.shape[-1]) // 32, int(w3.shape[0]) // 32
-    if kt != ct or not eligible(x, w12, w3, ln=ln[:2], resid=x):
+    # The single-chunk kernel's budget does not apply: each role holds one chunk, budgeted by `_hs_plan`.
+    if kt != ct or not _form_ok(x, w12, w3, ln=ln[:2], resid=x):
         return False
     g = x.device().compute_with_storage_grid_size()
     return g.x * g.y >= len(parts) and _hs_plan(kt, h, ct, w12.dtype) is not None
