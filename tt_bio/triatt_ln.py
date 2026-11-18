@@ -85,6 +85,10 @@ LN_BLK = 1
 #: OpenDDE WH fast fold, same chip, 2 paired warm, CIFs identical, 1000 MHz (spd-m-opendde lnf): 512 75.40 -> 74.25 s,
 #: 640 117.96 -> 115.72 s, 288 null.
 LN_SHARE = True
+#: parts where `_plan` may take a column-group count that does not divide the core count, idling the remainder
+#: (at most G - 1 cores). Fewer groups read x fewer times; each output tile is still one core's full-K dot
+#: product, so the values do not change.
+IDLE_CORES = {"wormhole": False, "blackhole": True}
 _CACHE: dict = {}
 #: (served, declined, served with bfp8 q/k/v, served head-pitched, served with a head-major bias)
 STATS = [0, 0, 0, 0, 0]
@@ -163,12 +167,13 @@ def _plan(kt, nw, tr, dev, ncores):
     they may take. At 8 heads x 32 (w 33 tiles wide, Protenix-v2) and K 256 one unit needs 1.12 MB
     of a 1.40 MB Wormhole bank, which a fixed fraction of the bank refused.
 
-    Groups are the divisors of the core count in increasing order (a core's group is c % G and its
-    rows c // G of an even split, so G must divide it), so any shape that fits at 1, 2 or 4 groups
-    plans exactly as before. Blackhole's 130 cores have no 4; Mol-1's c_z 448 (14 heads, w 57 tiles)
-    fits there at 5."""
+    A core's group is c % G and its rows c // G of an even split over the first ncores - ncores % G
+    cores; the rest idle. Where `IDLE_CORES` is off G must divide the core count: Blackhole's 130 cores
+    then skip 3 and 4, and Kestrel's c_z 512 (w 65 tiles) plans at 5, reading x five times."""
+    from .tenstorrent import is_wormhole
     lcf = _lcf(dev)
-    for g in (d for d in range(1, min(ncores, nw) + 1) if ncores % d == 0):
+    idle = IDLE_CORES["wormhole" if is_wormhole() else "blackhole"]
+    for g in (d for d in range(1, min(ncores, nw) + 1) if idle or ncores % d == 0):
         nwg = -(-nw // g)
         for nb in ((2, 1) if tr else (0,)):
             if _cb_bytes(kt, nwg, nb, _share(g, tr, 1)) <= lcf:
@@ -220,7 +225,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     # TR and HM split 16-row units (2 per row-tile pair (bt, jt)), the rest splits row tiles. Core c is in
     # column group c % g, and every group splits the same rows.
     units = tr or hm
-    split = split_rows(m // 16 if units else m, gx * gy // g)
+    split = split_rows(m // 16 if units else m, gx * gy // g) + [(0, 0)] * (g - 1)   # the idle remainder
     nq = max(q for _, q, _ in cols) if cols else 0
     lns = _share(g, tr, H, bool(nq))
     phys = lambda c: x.device().worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))  # noqa: E731
