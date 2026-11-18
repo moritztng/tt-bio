@@ -1,13 +1,12 @@
-"""Kestrel trimul module A/B: T2CM at the c_z 512 key (`trimul_t2cm_wide`) against the move back + T2 the base set runs.
+"""Kestrel trimul module A/B: T1's weight multicast (trimul_tail.T1_MCAST) at the c_z 512 key, off against on.
 
 One TriangleMultiplication (random weights, c_z = hidden = --c) called as the pairformer calls it (add_to_input,
-pair mask), base levers = opendde.BH_NORMAL_LEVERS (Kestrel's Blackhole normal set). Arms differ only in
-trimul_tail.T2CM_WIDE: base (T2CM declines on L1), and one arm per --arms entry "P:slim" (most stage parts, single-buffered
-g / z), plus "mc": the base set with T1's weight multicast (trimul_tail.T1_MCAST) at this key, and "P:slim+mc" both.
-Per (N, variant): bit-exactness of every arm against base, served counters, AICLK sampled during the timed
-loop, and the median ms of interleaved warm synchronized calls. One JSON line per (N, variant).
+pair mask), levers = opendde.BH_NORMAL_LEVERS (Kestrel's Blackhole normal set). The arms differ only in whether
+T1_MCAST holds this key. Per (N, variant): bit-exactness against base, served counters (t1mc == t1[0] when the
+multicast engaged), T1 decline reasons, AICLK sampled during the timed loop, and the median ms of interleaved warm
+synchronized calls. One JSON line per (N, variant).
 
-usage: TT_VISIBLE_DEVICES=<chip> timeout 1800 python perf/kestrel/wcfuse/t2cm_wide.py --ns 256,512,1024 --out x.jsonl
+usage: TT_VISIBLE_DEVICES=<chip> timeout 1800 python perf/kestrel/wcfuse/t1mc.py --ns 256,512,1024 --out x.jsonl
 """
 import argparse, glob, json, os, statistics, sys, threading, time
 from pathlib import Path
@@ -17,7 +16,6 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--ns", default="256,512,1024")
 ap.add_argument("--reps", type=int, default=9)
 ap.add_argument("--c", type=int, default=512)
-ap.add_argument("--arms", default="8:0,4:1")
 ap.add_argument("--variants", default="start,end")
 ap.add_argument("--out")
 A = ap.parse_args()
@@ -29,7 +27,6 @@ from tt_bio import tenstorrent as T, trimul_tail as TT, opendde
 
 dev = T.get_device()
 BASE = frozenset(opendde.BH_NORMAL_LEVERS)
-WIDE = BASE | {"trimul_t2cm_wide"}
 T._LEVERS = BASE
 kcfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
     dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
@@ -40,21 +37,11 @@ sd = {"norm_in.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_in.bias": 0
       "norm_out.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_out.bias": 0.1 * torch.randn(C, generator=g),
       "g_in.weight": r(2 * C, C), "p_in.weight": r(2 * C, C), "g_out.weight": r(C, C), "p_out.weight": r(C, C)}
 sd = {k: v.to(torch.bfloat16).float() for k, v in sd.items()}
-KEY = (C // 32, C // 32)
 T1KEY = (C // 32, 2 * C // 32, C // 32)
 T1MC0 = dict(TT.T1_MCAST)
 
 
-def parse_arm(spec):
-    """(name, T2CM_WIDE entry or None, levers, T1 multicast at T1KEY) for one --arms entry."""
-    t2, _, mc = spec.partition("+")
-    if t2 == "mc":
-        return ("t1mc", None, BASE, True)
-    p, slim = t2.split(":")
-    return (f"p{p}{'s' if slim == '1' else ''}{'_t1mc' if mc else ''}", (int(p), slim == "1"), WIDE, mc == "mc")
-
-
-ARMS = [("base", None, BASE, False)] + [parse_arm(a) for a in A.arms.split(",") if a]
+ARMS = [("base", False), ("t1mc", True)]
 
 
 def aiclk():
@@ -103,10 +90,7 @@ def stats():
 
 
 def run(mod, arm, zt, m):
-    _, wide, lev, mc = arm
-    T._LEVERS = lev
-    TT.T1_MCAST = {**T1MC0, T1KEY: 1} if mc else {k: v for k, v in T1MC0.items() if k != T1KEY}
-    TT.T2CM_WIDE = {"blackhole": {KEY: wide}} if wide else {"blackhole": {}}
+    TT.T1_MCAST = {**T1MC0, T1KEY: 1} if arm[1] else {k: v for k, v in T1MC0.items() if k != T1KEY}
     return mod(zt, m, add_to_input=True)
 
 
@@ -130,6 +114,7 @@ for n in [int(v) for v in A.ns.split(",") if v]:
             rec["bit_exact"] = {k: bool(torch.equal(o, ref)) for k, o in outs.items() if k != "base"}
             rec["max_abs_diff"] = {k: float((o - ref).abs().max()) for k, o in outs.items() if k != "base"}
             rec["rejects"] = {f"{k[0]}:{k[1]}": v for k, v in TT.REJECTS.items() if k[0][:2] in ("t1", "t2")}
+            rec["t1_why"] = dict(TT.T1_WHY)
             zs = {a[0]: run(mod, a, up(z0), m) for a in ARMS}
             ttnn.synchronize_device(dev)
             ts = {a[0]: [] for a in ARMS}
