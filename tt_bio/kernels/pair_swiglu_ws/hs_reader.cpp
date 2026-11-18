@@ -14,8 +14,8 @@
 //
 // Compile-time args: KT, CT, SCALER, EPS, DX (c_0 ring depth in rows of the NEXT core), H (hidden tiles of this
 // core's chunk), then accessors for x, w12, w3
-// (+ gamma, beta under WS_HS_FIRST). Common args: x, gamma, beta addresses. Per-core args: first row tile, count,
-// w12 address, w3 address, previous core NOC (x << 16 | y), next core NOC (x << 16 | y).
+// (+ gamma, beta under WS_HS_FIRST). Common args: x, gamma, beta addresses, then (w12, w3) of every chunk. Per-core
+// args: first row tile, count, chunk index j, previous core NOC (x << 16 | y), next core NOC (x << 16 | y).
 #include "api/dataflow/dataflow_api.h"
 #ifdef WS_HS_FIRST
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
@@ -40,20 +40,21 @@ void kernel_main() {
     constexpr auto w12_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto w3_args = TensorAccessorArgs<w12_args.next_compile_time_args_offset()>();
     const uint32_t first = get_arg_val<uint32_t>(0), count = get_arg_val<uint32_t>(1);
-    const auto s12 = TensorAccessor(w12_args, get_arg_val<uint32_t>(2));
-    const auto s3 = TensorAccessor(w3_args, get_arg_val<uint32_t>(3));
-    [[maybe_unused]] const uint32_t prev = get_arg_val<uint32_t>(4), next = get_arg_val<uint32_t>(5);
+    const uint32_t j = get_arg_val<uint32_t>(2);
+    const auto s12 = TensorAccessor(w12_args, get_common_arg_val<uint32_t>(3 + 2 * j));
+    const auto s3 = TensorAccessor(w3_args, get_common_arg_val<uint32_t>(4 + 2 * j));
+    [[maybe_unused]] const uint32_t prev = get_arg_val<uint32_t>(3), next = get_arg_val<uint32_t>(4);
     constexpr uint32_t cb_w12 = 1, cb_w3 = 2, n12 = KT * 2 * H, n3 = H * CT;
     constexpr uint32_t cb_x = 0, cb_raw = 5, cb_part = 20;
 
+    if (count == 0) {   // an idle core, or a group without rows: none of its cores talks to a neighbour
+        return;
+    }
 #ifndef WS_HS_FIRST
     // Announce where this core's rings live; the previous core's writer (or relay) waits for both words.
     noc_inline_dw_write(hs::at(prev, get_semaphore(hs::NEXT_X)), get_write_ptr(cb_x));
     noc_inline_dw_write(hs::at(prev, get_semaphore(hs::NEXT_P)), get_write_ptr(cb_part));
 #endif
-    if (count == 0) {
-        return;
-    }
 
     // This core's hidden chunk, resident for the call.
     const uint32_t t12 = get_tile_size(cb_w12), t3 = get_tile_size(cb_w3);
