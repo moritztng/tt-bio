@@ -14,6 +14,8 @@ def _wrap(mod, name, key):
     def g(*a, **k):
         r = f(*a, **k)
         key(r, a, k)
+        if sum(_N.values()) % 500 == 1:      # a daemon worker killed at the end may never reach atexit
+            _dump()
         return r
     setattr(mod, name, g)
 
@@ -50,8 +52,10 @@ def _import(name, *a, **k):
 builtins.__import__ = _import
 
 
-@atexit.register
 def _dump():
     if _N and os.environ.get("S3REACH_OUT"):
         with open(os.path.join(os.environ["S3REACH_OUT"], f"reach-{os.getpid()}.json"), "w") as fh:
             json.dump(dict(_N), fh, indent=1, sort_keys=True)
+
+
+atexit.register(_dump)
