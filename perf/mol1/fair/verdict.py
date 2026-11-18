@@ -107,16 +107,22 @@ def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=
     return per, dict(rejected)
 
 
+def gpu_mode(r):
+    """How a B200 line shared the GPU: one process (lockstep), K processes under CUDA MPS (mps) or time-sliced
+    (stream). One session can hold both K-process modes at the same K; they are different rungs, never one median."""
+    return "mps" if (r.get("knobs") or {}).get("mps") else r.get("mode") or "lockstep"
+
+
 def gpu_side(path):
     groups = defaultdict(list)
     for r in jsonl(path):
         if r.get("kind") == "warm" and (r.get("wall_s") or 0) > 0 and (r.get("predictions") or 0) > 0:
-            groups[(r["size"], r.get("arm"), r.get("batch"), r.get("session"))].append(r)
+            groups[(r["size"], r.get("arm"), r.get("batch"), r.get("session"), gpu_mode(r))].append(r)
     per = {}
-    for (size, arm, b, session), v in groups.items():
+    for (size, arm, b, session, mode), v in groups.items():
         d = [r["predictions"] / r["wall_s"] for r in v]
         cand = {"predictions_per_s": round(statistics.median(d), 6), "min": round(min(d), 6),
-                "max": round(max(d), 6), "arm": arm, "batch": b, "session": session, "batches": len(v),
+                "max": round(max(d), 6), "arm": arm, "batch": b, "mode": mode, "session": session, "batches": len(v),
                 "gpu": v[0].get("gpu"), "host": v[0].get("host"), "sha": v[0].get("sha"),
                 "clock_mhz": statistics.median(r.get("clock_mhz") or r.get("sm_mhz_busy_median") or 0 for r in v),
                 "date": max(r.get("t", "") for r in v), "short": len(v) < MIN_ROUNDS}
