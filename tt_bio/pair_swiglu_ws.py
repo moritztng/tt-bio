@@ -45,14 +45,15 @@ _SW = 4                   # hidden tiles per dest pass (one fp32 dest half)
 _L1_BUDGET = 1100 * 1024
 
 
-def _ln_budget() -> int:
+def _ln_budget(t1=False) -> int:
     """The budget a plan with the LayerNorm prologue checks against. On Blackhole it is T1's rule, 0.85 of the
     allocator's bank (1242496 B on a p150a), which T1 holds in the same trunk: ESMFold2's c_z 256 bfp8 transition
     with the prologue and its residual takes 1230848 B. Wormhole takes the same rule under `ws_ln_t1l1` (1186110 B of
     a Galaxy chip's 1395424 B bank), where Protenix-v2's --fast c_z 256 bfp8 plan takes 1181696 B; else it keeps
-    `_L1_BUDGET`. Plans without the prologue keep `_L1_BUDGET` on both arches, so no other chunking or routing moves."""
+    `_L1_BUDGET`. Plans without the prologue keep `_L1_BUDGET` on both arches, so no other chunking or routing moves.
+    `t1`: T1's rule on Wormhole too (`pair_swiglu_hsplit`'s roles, a plan no shipped set runs)."""
     from .tenstorrent import _l1_bank_bytes, is_wormhole, lever
-    if is_wormhole() and not lever("ws_ln_t1l1"):
+    if is_wormhole() and not (t1 or lever("ws_ln_t1l1")):
         return _L1_BUDGET
     return max(_L1_BUDGET, int(0.85 * _l1_bank_bytes()))
 
@@ -490,7 +491,7 @@ def _hs_role_bytes(role, kt, h, ct, wdtype, dx, dp, dr=2) -> int:
 def _hs_plan(kt, h, ct, wdtype):
     """(dx, dp, dr): the c_0 and partial ring depths and the first core's raw x depth, in rows; 2 where it fits the
     LayerNorm budget, else 1 (the first core's raw x read ahead goes first). None if nothing fits."""
-    budget = _ln_budget()
+    budget = _ln_budget(t1=True)      # ws_hsplit is its own lever: T1's rule moves no other plan
     for dr in (2, 1):
         if _hs_role_bytes("first", kt, h, ct, wdtype, 1, 1, dr) <= budget:
             break
