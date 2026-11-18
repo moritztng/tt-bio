@@ -5,6 +5,7 @@ Cases (shapes from the BH Tracy census, state/kestrel/WC/SMALL.md):
   bias   AttentionPairBias.compute_bias's narrow projection, LN'd fp32 z [1, S, S, c] x [c, 16], out fp32
   opmo   the OPM output linear [rows*J, 1024] x [1024, 512] + bias, trunk ckc
   ctr    the confidence head's token-axis transpose [1, N, N, c] (0, 2, 1, 3): ttnn.permute vs pair_transpose
+  p201   PWA's value-head permute (2, 0, 1): ttnn.permute vs tenstorrent.permute_201
   opmc   the OPM contraction [M, K] x [N, K]^T, trunk ckc (shipped plan vs out-block variants at the same K block)
 Every arm is checked torch.equal against the shipped call on the same inputs; only equal arms can be a
 bit-identical lever. Timing: 2 warm calls per arm, then --reps rounds, arms interleaved inside each round,
@@ -17,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 ap = argparse.ArgumentParser()
-ap.add_argument("--cases", default="ctr,atom,bias,opmo,opmc")
+ap.add_argument("--cases", default="ctr,p201,atom,bias,opmo,opmc")
 ap.add_argument("--reps", type=int, default=7)
 ap.add_argument("--maxarms", type=int, default=24)
 ap.add_argument("--out", required=True)
@@ -156,6 +157,15 @@ if "ctr" in cases:
             x = up(torch.randn(1, N, N, C, generator=g), dt)
             run_case("ctr", [N, C, str(dt), PT.eligible(x)], lambda: ttnn.permute(x, (0, 2, 1, 3)),
                      [("pair_transpose", lambda: PT.pair_transpose(x))])
+            ttnn.deallocate(x)
+if "p201" in cases:
+    for A_, B_, C_ in ((512, 1024, 64), (1280, 512, 64), (1280, 256, 64), (512, 1024, 128)):
+        for dt in (ttnn.bfloat16, ttnn.float32):
+            x = up(torch.randn(A_, B_, C_, generator=g), dt)
+            def pbase(x=x):  # the clone both arms pay, freed like permute_201 frees its input
+                c = ttnn.clone(x); y = ttnn.permute(c, (2, 0, 1)); ttnn.deallocate(c); return y
+            run_case("p201", [A_, B_, C_, str(dt)], pbase,
+                     [("permute_201", lambda: T.permute_201(ttnn.clone(x)))])
             ttnn.deallocate(x)
 if "atom" in cases:
     for M in (3404, 7668, 1737):
