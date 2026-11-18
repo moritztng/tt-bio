@@ -1509,10 +1509,22 @@ class _WorkerState:
         return contextlib.nullcontext()
 
     def predict_one(self, path: Path, cfg: dict[str, Any]):
+        return self.fold_one(path, cfg)()
+
+    def fold_one(self, path: Path, cfg: dict[str, Any]):
+        """Fold ``path`` and return ``finish``, a zero-argument callable giving predict_one's
+        (metrics, best, feats). For OpenDDE, Kestrel and Protenix the fold ends with the
+        coordinates on the host and ``finish`` (rank, structure files, confidence write-out)
+        touches no device, so a caller may run it on another thread while the next fold starts.
+        Every other model folds and finishes here, and its ``finish`` only returns the result."""
         if cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2"):
-            return self._predict_opendde_one(path, cfg)
+            return self._fold_opendde(path, cfg)
         if cfg.get("model") in _protenix_family():
-            return self._predict_protenix_one(path, cfg)
+            return self._fold_protenix(path, cfg)
+        result = self._predict_other_one(path, cfg)
+        return lambda: result
+
+    def _predict_other_one(self, path: Path, cfg: dict[str, Any]):
         if cfg.get("model") in _of3_family():
             return self._predict_openfold3_one(path, cfg)
         if cfg.get("model") == "rf3":
@@ -1729,7 +1741,7 @@ class _WorkerState:
         feats = {"record": types.SimpleNamespace(affinity=False)}
         return metrics, None, feats
 
-    def _predict_opendde_one(self, path: Path, cfg: dict[str, Any]):
+    def _fold_opendde(self, path: Path, cfg: dict[str, Any]):
         """OpenDDE protein co-fold: sequence(s) -> (optional per-chain MSA) -> on-device
         structural-token fold -> structure. Rides the SAME MSA stage as Protenix-v2 /
         ESMFold2 / Boltz-2: each protein chain whose {seq_hash}.a3m is not cached is
@@ -1822,7 +1834,7 @@ class _WorkerState:
             from tt_bio.cache import TrunkCache
             trunk_cache = TrunkCache(cfg["trunk_cache"])
         # Integration-parity envelope: run the bf16 CPU reference fold under bf16
-        # autocast (see _predict_protenix_one / _maybe_ref_bf16). nullcontext on
+        # autocast (see _fold_protenix / _maybe_ref_bf16). nullcontext on
         # device and on the fp32 reference, so those paths are untouched.
         with torch.no_grad(), self._maybe_ref_bf16():
             coords, conf = self.model.fold(
@@ -1836,7 +1848,7 @@ class _WorkerState:
 
         # Rank, write and emit through the Protenix-v2 builder: OpenDDE rides that trunk, sampler
         # and ConfidenceHead, so it gets the same structure names and the same metrics row.
-        return self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, confs)
+        return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, confs)
 
     def _protenix_inputs(self, path: Path, cfg: dict[str, Any]):
         """Sequences -> (optional per-chain MSA) -> model-ready features for one target.
@@ -1963,7 +1975,7 @@ class _WorkerState:
                 {"contact_probs": f"tt-bio does not run the {model} distogram head"})
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
-    def _predict_protenix_one(self, path: Path, cfg: dict[str, Any]):
+    def _fold_protenix(self, path: Path, cfg: dict[str, Any]):
         """Protenix-v2 protein fold: sequence(s) -> (optional per-chain MSA) -> on-device fold
         -> structure. Rides the same MSA stage as ESMFold2/Boltz-2: each chain whose
         {seq_hash}.a3m is not cached is searched into the shared msa_dir, resolved, and
@@ -2000,7 +2012,7 @@ class _WorkerState:
                 return_logits=cfg.get("model") == "mol1",
             )
         confs = conf if isinstance(conf, list) else [conf]
-        return self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, confs)
+        return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, confs)
 
     def predict_many(self, paths: list, cfg: dict[str, Any]):
         """Fold several targets in one batched diffusion trajectory. Returns one
