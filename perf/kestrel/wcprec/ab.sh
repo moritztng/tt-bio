@@ -2,7 +2,6 @@
 # kestrel-wc-precision warm e2e A/B on qb2 (from kestrel-bfp8pair's chain): frozen PROTOCOL inputs, one tree, one
 # process per arm, same seeds. Tree = a conf commit, extracted from the bare repo so no worktree is shared.
 #   base = the tree's own BH normal set (opendde.BH_NORMAL_LEVERS)
-#   ph3  = base + pair_hifi3 (refiner, expander and confidence Pairformers at HiFi3)
 #   dh2  = base + dit_hifi2 (the fp32 DiT's bf16-operand linears at HiFi2)
 # Waits for its qb2 booking (book.py add re-run each minute, so the start only moves earlier).
 # Re-runnable: an arm whose runs.jsonl already holds a clean summary is skipped, a failed one is moved aside.
@@ -15,7 +14,7 @@
 # Usage: [TAG=t] ab.sh CARD SHA [ROUNDS] [ARMS]
 set -u
 card=$1; sha=$2; rounds=${3:-3}
-arms=${4:-"base-512 ph3-512 base-512.2 ph3-512.2 base-1024 ph3-1024"}
+arms=${4:-"base-512 dh2-512 base-512.2 dh2-512.2 base-1024 dh2-1024"}
 C=/home/ttuser/conf/kestrel
 PY=$C/ttbio-venv/bin/python
 IN=$C/fairgpu/inputs/inputs
@@ -41,7 +40,7 @@ BH=$(cd "$T" && $PY -c "from tt_bio import opendde as o; print(','.join(sorted(o
 cd "$IN" || exit 1
 for run in $arms; do
   arm=${run%%-*}; rest=${run#*-}; sz=${rest%%.*}; f=$(ls k${sz}_*.json | head -1)
-  case $arm in base) L=$BH;; ph3) L="$BH+pair_hifi3";; dh2) L="$BH+dit_hifi2";; *) exit 2;; esac
+  case $arm in base) L=$BH;; dh2) L="$BH+dit_hifi2";; *) exit 2;; esac
   echo "$L" > "$OUT/levers-$arm.txt"
   clean "$run" && continue
   while [ -n "$($BOOK active "$card" --except $OWNER 2>/dev/null)" ] || fuser "/dev/tenstorrent/$card" >/dev/null 2>&1; do

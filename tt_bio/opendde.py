@@ -695,7 +695,7 @@ class OpenDDE:
             self._build(state_dict, compute_kernel_config, device, diffusion_fp32)
 
     def _build(self, state_dict, compute_kernel_config, device, diffusion_fp32):
-        from .tenstorrent import get_device, Pairformer, accurate_softmax_site, pair_compute_kernel_config
+        from .tenstorrent import get_device, Pairformer, accurate_softmax_site
         from .protenix import Protenix
         self.dev = device or get_device()
         self.compute_kernel_config = compute_kernel_config
@@ -723,14 +723,13 @@ class OpenDDE:
         from .kestrel import ConstraintEmbedder
         self._protenix.trunk.constraint = (ConstraintEmbedder(routed["constraint"])
                                            if routed["constraint"] else None)
-        pair_ckc = pair_compute_kernel_config(compute_kernel_config)
         self.expander = StructuralTokenExpander(
-            routed["expander"], pair_ckc, c_s=C["c_s"], c_z=C["c_z"],
+            routed["expander"], compute_kernel_config, c_s=C["c_s"], c_z=C["c_z"],
             c_s_inputs=C["c_s_inputs"], n_roles=C["n_roles"], pair_chunk_size=C["pair_chunk_size"])
         self.refiner = Pairformer(
             routed["refiner_blocks"], C["c_z"] // C["refiner_tri_heads"], C["refiner_tri_heads"],
             C["c_s"] // C["refiner_att_heads"], C["refiner_att_heads"], True,
-            routed["refiner"], pair_ckc, gated_move=True,
+            routed["refiner"], compute_kernel_config, gated_move=True,
             accurate_softmax=accurate_softmax_site("opendde.refiner", default=True))
 
     @classmethod

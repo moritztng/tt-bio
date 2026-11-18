@@ -649,8 +649,6 @@ _FAST_MODE = False
 #                   1.58 A seed floor, docking 32 -> 33; ESMFold2-Fast -0.0006 [-0.0027, +0.0013], 0.82 vs 1.19 A,
 #                   docking 24 -> 24. In ESMFold2's Wormhole fast set. Blackhole only since 2026-11-07: on Wormhole
 #                   it hangs chips (`hifi2_allowed`) and the trunk runs at HiFi3 instead.
-#   pair_hifi3      the Pairformers outside the trunk (OpenDDE's refiner and expander, the confidence head) at
-#                   HiFi3 like the trunk instead of the HiFi4 base (`pair_compute_kernel_config`).
 #   trunk_hifi3     the trunk's matmuls at HiFi3 instead of HiFi4 (`trunk_compute_kernel_config`).
 #                   Also a correctness fix on Wormhole: HiFi4 with fp32 accumulation returns wrong
 #                   values on some row blocks there (perf/spd_overhead/wh_hifi4_dot.py).
@@ -987,7 +985,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4",
-           "ws_ln_t1l1", "pair_hifi3")
+           "ws_ln_t1l1")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1003,7 +1001,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"pair_hifi3", "trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1695,13 +1693,6 @@ def trunk_compute_kernel_config(base):
         raise ValueError(f"TT_BIO_TRUNK_MATH_FIDELITY must be one of {sorted(_MATH_FIDELITIES)}, "
                          f"got {fid!r}")
     return _with_fidelity(base, fid)
-
-
-def pair_compute_kernel_config(base):
-    """The config of a Pairformer outside the trunk (OpenDDE's refiner, the confidence head's pair stack): `base`
-    (HiFi4) unless `pair_hifi3`, then a distinct HiFi3 copy, the trunk's normal fidelity. HiFi3 drops only the
-    A_lo*B_lo pass, below bf16 rounding (state/kestrel/WC/PRECISION.md module sweep: equal error to three digits)."""
-    return _with_fidelity(base, "hifi3") if lever("pair_hifi3") else base
 
 
 def _with_fidelity(base, fid):

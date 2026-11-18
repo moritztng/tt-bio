@@ -3172,7 +3172,7 @@ class Protenix:
         self.diffusion = DiffusionModule(under("diffusion_module."), self.dev, compute_kernel_config,
                                           diffusion_fp32=resolved_diffusion_fp32)
         self.confidence_head = ConfidenceHead(under("confidence_head."), self.dev,
-                                              _TT.pair_compute_kernel_config(compute_kernel_config), gated_move=gated_move,
+                                              compute_kernel_config, gated_move=gated_move,
                                               softmax_scope=softmax_scope)
 
     @classmethod
