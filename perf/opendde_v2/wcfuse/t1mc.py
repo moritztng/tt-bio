@@ -16,6 +16,7 @@ import argparse, glob, json, os, statistics, sys, threading, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # perf/ for clocksample
 ap = argparse.ArgumentParser()
 ap.add_argument("--ns", default="256,512,1024")
 ap.add_argument("--reps", type=int, default=9)
@@ -157,6 +158,10 @@ for n in [int(v) for v in A.ns.split(",") if v]:
             zs = {a[0]: run(mod, a, up(z0), m) for a in ARMS}
             ttnn.synchronize_device(dev)
             ts = {a[0]: [] for a in ARMS}
+            # clocksample maps the visible chip itself; the sysfs glob in aiclk() lists every node by its own index,
+            # and on qb2 that index is not the TT_VISIBLE_DEVICES number (a c3 run read node 2 at 800 MHz).
+            import clocksample
+            clk = clocksample.during(period=0.2).__enter__()
             with Sampler() as smp:
                 for i in range(A.reps):
                     order = ARMS if i % 2 == 0 else ARMS[::-1]
@@ -167,7 +172,9 @@ for n in [int(v) for v in A.ns.split(",") if v]:
                 ttnn.deallocate(z)
             rec["ms"] = {k: round(statistics.median(v), 4) for k, v in ts.items()}
             rec["ms_min"] = {k: round(min(v), 4) for k, v in ts.items()}
-            rec["aiclk_in_loop"] = smp.summary()
+            clk.__exit__(None, None, None)
+            rec["aiclk"] = clk.summary()   # the visible chip
+            rec["aiclk_in_loop"] = smp.summary()   # every sysfs node, by node index
         except Exception as e:                                                # noqa: BLE001
             import traceback
             traceback.print_exc()
