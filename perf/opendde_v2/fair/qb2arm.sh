@@ -34,6 +34,7 @@ for j in "$@"; do
   sz=$(echo "$f" | sed -E 's/^[ku]([0-9]+)_.*/\1/')
   d=$K/fairgpu/inputs/inputs; [ "${f:0:1}" = u ] && d=$d/users
   ck=(); [ "$m" = opendde-v2 ] && ck=(--checkpoint $CK)
+  [ "$m" = opendde-v2 ] && [ "${TIMING:-lockstep}" = stream ] && ck+=(--stream)  # D-ko-327; controls stay lockstep
   n=$m-$sz; i=1; while [ -e "$O/$n" ]; do i=$((i+1)); n=$m-$sz-$i; done
   echo "job $j tree $(basename $MEAS) $(date -u +%FT%TZ)"
   (cd "$d" && PYTHONPATH=$MEAS TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:opendde-v2-fair-tt \
