@@ -600,7 +600,11 @@ WH_DIT = frozenset({"dit_shoist", "atom_mm16", "dit_qbox", "dit_mask_chain", "di
 # max_vs_shipped 0 at 512 and 1024 tokens, bf16 and fp32 qkv; Kestrel 512 fold coords sha256 equal on 3 of 3 seeds) and
 # 13.1 ms off a 108.5 ms denoise step at 1350 MHz, -2.6 s a 512 fold (qb2 p300c c2, 2026-11-18, kestrel-wc-diffusion).
 BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k"}
-BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
+# trimul_t1_3g: a c_z 512 pair needs exactly 3 GiB of T1 outputs (a, b, g_out) at 1024 tokens, and trimul_t1_part's
+# 3/32 of a Blackhole chip's DRAM is 2.99 GiB, so without it every 1024 trimul ran the unfused channel loop (BH 1024
+# census: 98 s of pairformer trimul against 13.4 s at 512). Narrower pairs already serve T1 at 1024; for them it only
+# moves the cap from 2.99 to 3 GiB.
+BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest", "trimul_t1_3g"})
 # triatt_ln_b8 stays fast-only on Blackhole: ~-0.8 s on this set (arms6), but the BH 11-set normal grade vs
 # TT_BIO_LEVERS=none (glg, 44 paired folds, 2026-11-06) FAILs, pLDDT -0.0070 [-0.0130, -0.0013] and top pose 0.634 A.
 # Both chips take trimul_t1_c512 (NORMAL_LEVERS): it fuses both trimul halves at a c_z 512 pair and is a no-op at

@@ -1,8 +1,9 @@
-"""Kestrel trimul module A/B: T1's weight multicast (trimul_tail.T1_MCAST) at the c_z 512 key, off against on.
+"""Kestrel trimul module A/B at c_z 512: T1's weight multicast (trimul_tail.T1_MCAST key) and `trimul_t1_3g`.
 
 One TriangleMultiplication (random weights, c_z = hidden = --c) called as the pairformer calls it (add_to_input,
-pair mask), levers = opendde.BH_NORMAL_LEVERS (Kestrel's Blackhole normal set). The arms differ only in whether
-T1_MCAST holds this key. Per (N, variant): bit-exactness against base, served counters (t1mc == t1[0] when the
+pair mask), levers = opendde.BH_NORMAL_LEVERS (Kestrel's Blackhole normal set) minus trimul_t1_3g. Arms (--arms):
+base, t1mc (T1_MCAST holds this key), 3g (+trimul_t1_3g: T1 may hold 3 GiB of outputs, which c_z 512 needs at 1024
+tokens), 3g_mc (both). Per (N, variant): bit-exactness against base, served counters (t1mc == t1[0] when the
 multicast engaged), T1 decline reasons, AICLK sampled during the timed loop, and the median ms of interleaved warm
 synchronized calls. One JSON line per (N, variant).
 
@@ -17,6 +18,7 @@ ap.add_argument("--ns", default="256,512,1024")
 ap.add_argument("--reps", type=int, default=9)
 ap.add_argument("--c", type=int, default=512)
 ap.add_argument("--variants", default="start,end")
+ap.add_argument("--arms", default="t1mc")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -26,7 +28,7 @@ import torch, ttnn
 from tt_bio import tenstorrent as T, trimul_tail as TT, opendde
 
 dev = T.get_device()
-BASE = frozenset(opendde.BH_NORMAL_LEVERS)
+BASE = frozenset(opendde.BH_NORMAL_LEVERS) - {"trimul_t1_3g"}
 T._LEVERS = BASE
 kcfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
     dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
@@ -41,7 +43,8 @@ T1KEY = (C // 32, 2 * C // 32, C // 32)
 T1MC0 = dict(TT.T1_MCAST)
 
 
-ARMS = [("base", False), ("t1mc", True)]
+KNOWN = {"t1mc": (BASE, True), "3g": (BASE | {"trimul_t1_3g"}, False), "3g_mc": (BASE | {"trimul_t1_3g"}, True)}
+ARMS = [("base", BASE, False)] + [(a, *KNOWN[a]) for a in A.arms.split(",") if a]
 
 
 def aiclk():
@@ -90,7 +93,8 @@ def stats():
 
 
 def run(mod, arm, zt, m):
-    TT.T1_MCAST = {**T1MC0, T1KEY: 1} if arm[1] else {k: v for k, v in T1MC0.items() if k != T1KEY}
+    T._LEVERS = arm[1]
+    TT.T1_MCAST = {**T1MC0, T1KEY: 1} if arm[2] else {k: v for k, v in T1MC0.items() if k != T1KEY}
     return mod(zt, m, add_to_input=True)
 
 
