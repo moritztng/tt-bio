@@ -62,6 +62,12 @@ def admit(r, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150
     return arch, None
 
 
+def timing(r):
+    """lockstep: rounds behind a barrier, the rate is chips / round wall; stream: one line per free-running chip, folds
+    back to back (run.py --stream). Lines from before the field existed are lockstep. A run is one or the other."""
+    return r.get("timing", "lockstep")
+
+
 def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150a",), scale=None):
     """scale(line) -> factor applied to a line's rate before runs are compared (Kestrel's control charge)."""
     rate = (lambda r: r["predictions_per_s"] * scale(r)) if scale else (lambda r: r["predictions_per_s"])
@@ -79,8 +85,9 @@ def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=
             runs = defaultdict(list)
             for r in rs:
                 if r["size"] == size:
-                    runs[(r["raw"], r["sha"], r["batch"], r["chips"])].append(r)
-            full = [v for v in runs.values() if len(v) >= MIN_ROUNDS]
+                    runs[(r["raw"], r["sha"], r["batch"], r["chips"], timing(r))].append(r)
+            full = [v for v in runs.values() if len(v) >= MIN_ROUNDS
+                    or timing(v[0]) == "stream" and min(r["folds"] for r in v) >= MIN_ROUNDS]
             if not full:
                 continue
             sha = max(full, key=lambda v: max(r["t"] for r in v))[0]["sha"]
@@ -90,6 +97,7 @@ def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=
             per[arch][size] = {
                 "predictions_per_s": round(statistics.median(d), 6), "min": round(min(d), 6),
                 "max": round(max(d), 6), "rounds": len(v), "batch": v[0]["batch"], "chips": v[0]["chips"],
+                "timing": timing(v[0]),
                 "chip_ids": v[0]["chip_ids"], "sha": sha, "host": v[0]["host"], "board_type": v[0].get("board_type"),
                 "firmware": v[0].get("firmware"), "arm": v[0].get("arm"), "raw": v[0]["raw"],
                 "aiclk_mhz": [r["aiclk_mhz"] for r in v], "aiclk_min_mhz": min(r["aiclk_min_mhz"] for r in v),
@@ -99,16 +107,22 @@ def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=
     return per, dict(rejected)
 
 
+def gpu_mode(r):
+    """How a B200 line shared the GPU: one process (lockstep), K processes under CUDA MPS (mps) or time-sliced
+    (stream). One session can hold both K-process modes at the same K; they are different rungs, never one median."""
+    return "mps" if (r.get("knobs") or {}).get("mps") else r.get("mode") or "lockstep"
+
+
 def gpu_side(path):
     groups = defaultdict(list)
     for r in jsonl(path):
         if r.get("kind") == "warm" and (r.get("wall_s") or 0) > 0 and (r.get("predictions") or 0) > 0:
-            groups[(r["size"], r.get("arm"), r.get("batch"), r.get("session"))].append(r)
+            groups[(r["size"], r.get("arm"), r.get("batch"), r.get("session"), gpu_mode(r))].append(r)
     per = {}
-    for (size, arm, b, session), v in groups.items():
+    for (size, arm, b, session, mode), v in groups.items():
         d = [r["predictions"] / r["wall_s"] for r in v]
         cand = {"predictions_per_s": round(statistics.median(d), 6), "min": round(min(d), 6),
-                "max": round(max(d), 6), "arm": arm, "batch": b, "session": session, "batches": len(v),
+                "max": round(max(d), 6), "arm": arm, "batch": b, "mode": mode, "session": session, "batches": len(v),
                 "gpu": v[0].get("gpu"), "host": v[0].get("host"), "sha": v[0].get("sha"),
                 "clock_mhz": statistics.median(r.get("clock_mhz") or r.get("sm_mhz_busy_median") or 0 for r in v),
                 "date": max(r.get("t", "") for r in v), "short": len(v) < MIN_ROUNDS}
@@ -122,8 +136,9 @@ def evidence_line(r):
     keep = ("kind", "size", "tokens", "predictions", "wall_s", "predictions_per_s", "batch", "chips", "chip_ids",
             "part", "board_type", "firmware", "host", "arm", "sha", "seed", "aiclk_mhz", "aiclk_per_chip",
             "aiclk_min_mhz", "aiclk_samples", "foreign_cores_median", "foreign_device_holders",
-            "host_load_per_core_median", "work", "raw", "t")
-    return {k: r.get(k) for k in keep} | {"coords_sha256": [c["coords_sha256"] for c in r["per_chip"]]}
+            "host_load_per_core_median", "work", "raw", "t", "folds", "chip_wall_s")
+    return {k: r.get(k) for k in keep} | {"timing": timing(r),
+                                          "coords_sha256": [c["coords_sha256"] for c in r["per_chip"]]}
 
 
 def main():

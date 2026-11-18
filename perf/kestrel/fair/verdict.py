@@ -152,7 +152,8 @@ def concurrent_lines(path, ok):
     """
     sess = defaultdict(list)
     for r in M.jsonl(path):
-        if r.get("part") == "wh" and r.get("session_raw") and r.get("chips", 0) < M.MIN_WH_CHIPS and ok(r):
+        if r.get("part") == "wh" and r.get("session_raw") and r.get("chips", 0) < M.MIN_WH_CHIPS and ok(r) \
+                and M.timing(r) == "lockstep":  # round k of every box is one barrier's worth; a streamed chip has none
             sess[(r["host"], r["session_raw"])].append(r)
     groups = defaultdict(list)
     for (host, raw), rs in sess.items():
@@ -297,12 +298,12 @@ def main():
     sizes = {}
     for s in SIZES:
         g = gpu.get(s)
-        cell = {"b200": g and {k: g[k] for k in ("arm", "batch", "session", "gpu", "predictions_per_s", "min", "max",
-                                                  "batches", "clock_mhz", "short")}}
+        cell = {"b200": g and {k: g[k] for k in ("arm", "batch", "mode", "session", "gpu", "predictions_per_s",
+                                                  "min", "max", "batches", "clock_mhz", "short")}}
         u = ungraded.get(s)
         u = u if u and g and u["predictions_per_s"] > g["predictions_per_s"] else None
         if u:
-            cell["b200_ungraded"] = {k: u[k] for k in ("arm", "session", "predictions_per_s", "batches", "short")}
+            cell["b200_ungraded"] = {k: u[k] for k in ("arm", "batch", "mode", "session", "predictions_per_s", "batches", "short")}
         for arch, plat in PLATFORM.items():
             t = tt.get(arch, {}).get(s)
             if not t:
@@ -337,6 +338,7 @@ def main():
            "fw": {p: sorted({str(t["firmware"]) for t in c.values()}) for p, c in per.items()}, "sizes": list(SIZES),
            "rate_per_size": {p: {s: t["predictions_per_s"] for s, t in c.items()} for p, c in per.items()},
            "batch": {p: {s: t["batch"] for s, t in c.items()} for p, c in per.items()},
+           "timing": {p: {s: t["timing"] for s, t in c.items()} for p, c in per.items()},
            "aiclk_mhz": {p: {s: t["aiclk_mhz"] for s, t in c.items()} for p, c in per.items()},
            "host_load": {p: {s: {"foreign_cores_median_max": t["foreign_cores_median"],
                                  "load_per_core_median_max": t["host_load_per_core_median"]} for s, t in c.items()}
@@ -367,7 +369,8 @@ def main():
 def grade_of(grade, r):
     """True/False when fair-gpu graded this arm at this size and batch (gpu/arm_grade-b200.json), None when not."""
     arms, b = grade.get("arms", {}), r.get("batch") or 1
-    g = arms.get(r.get("arm")) if b == 1 else arms.get(f"{r.get('arm')}-k{b}")
+    # K processes that each fold one complex run the arm's own kernels, so they carry its grade (PROTOCOL s4 climb)
+    g = arms.get(r.get("arm")) if b == 1 or r.get("workers") == b else arms.get(f"{r.get('arm')}-k{b}")
     return (g or {}).get("sizes", {}).get(str(r.get("size")), {}).get("pass")
 
 
@@ -415,7 +418,7 @@ def fair_md(v):
          f"{v['work']}; TT sha must be on {v['main_ref']}.",
          f"Ratio per size = {v['formula']}; $ per chip: " + ", ".join(f"{k} {x:.2f}" for k, x in sorted(u.items())), "",
          f"**Verdict: {v['verdict']}** against the {v['bar']:.2f}x per-dollar bar on every size and platform.", "",
-         "| size | side | predictions/s (min-max, n) | chips x batch | AICLK MHz (per round) | foreign cores | host | "
+         "| size | side | predictions/s (min-max, n) | chips x batch, timing | AICLK MHz (per round) | foreign cores | host | "
          "board | sha | fw | ratio |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for s, c in v["sizes"].items():
         for plat in PLATFORM.values():
@@ -431,7 +434,7 @@ def fair_md(v):
                     f"{t['overlap_utc'][0]}-{t['overlap_utc'][1]}: " + "; ".join(
                         f"{b['host']} {b['sha'][:9]} chips {b['chip_ids']} AICLK {'/'.join(str(x) for x in b['aiclk_mhz'])}"
                         f" x{b['control_factor']}" for b in t["concurrent"]) if "concurrent" in t else ""),
-                f"{t['chips']} x {t['batch']}" + (f" ({len(t['concurrent'])} boxes x "
+                f"{t['chips']} x {t['batch']}, {t['timing']}" + (f" ({len(t['concurrent'])} boxes x "
                                                    f"{'/'.join(str(b['chips']) for b in t['concurrent'])} chips, "
                                                    "concurrent)" if "concurrent" in t else ""),
                 "/".join(str(x) for x in t["aiclk_mhz"]), t["foreign_cores_median"], t["host"], t["board_type"] or "", t["sha"][:9],

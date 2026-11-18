@@ -107,7 +107,7 @@ def test_opendde_json_input_folds_its_own_msa_and_searches_nothing(tmp_path, mon
     cfg = {"model": "opendde", "msa_dir": str(tmp_path / "cache"), "msa_cache_only": True,
            "template_structures": str(tmp_path / "tmpl"), "diffusion_samples": 1, "output_format": "cif"}
     try:
-        W._WorkerState._predict_opendde_one(Fake(), staged, cfg)
+        W._WorkerState._fold_opendde(Fake(), staged, cfg)
     except Stop:
         pass
     assert searched == []                                  # nothing searched, no paired search, no cache-only refusal
