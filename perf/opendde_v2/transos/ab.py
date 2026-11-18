@@ -22,6 +22,7 @@ ap.add_argument("--c", type=int, default=512)
 ap.add_argument("--zscale", type=float, default=10.0, help="std of x, the residual stream")
 ap.add_argument("--rows", type=int, default=4096)
 ap.add_argument("--no-time", action="store_true")
+ap.add_argument("--hifi4-arm", action="store_true")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -104,13 +105,16 @@ def ensure_ws(xd):
         o is not None and ttnn.deallocate(o)
 
 
-def arm_hsplit(xd):
-    fid = ttnn.MathFidelity.HiFi2 if mod._ws[0][0].dtype == ttnn.bfloat8_b else kcfg.math_fidelity
+def arm_hsplit(xd, fid=None):
+    if fid is None:
+        fid = ttnn.MathFidelity.HiFi2 if mod._ws[0][0].dtype == ttnn.bfloat8_b else kcfg.math_fidelity
     return W.pair_swiglu_hsplit(xd, mod._ws, (mod.norm_weight, mod.norm_bias, 1e-5), fid,
                                 pack_silu=T.lever("ws_psilu"))
 
 
 ARMS = {"base": arm_base, "hsplit": arm_hsplit}
+if A.hifi4_arm:     # every role at HiFi4: isolates what the matmul fidelity costs the LayerNorm prologue
+    ARMS["hsplit_hifi4"] = lambda xd: arm_hsplit(xd, ttnn.MathFidelity.HiFi4)
 print(json.dumps({"arch": str(dev.arch()), "c": C, "levers_has": {k: T.lever(k) for k in
                   ("transition_ws", "transition_b8", "ws_b8_plain", "ws_resid", "ws_chain", "ws_psilu", "ws_l1acc")},
                   "visible": os.environ.get("TT_VISIBLE_DEVICES"), "aiclk": aiclk()}), flush=True)
