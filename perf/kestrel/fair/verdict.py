@@ -298,12 +298,12 @@ def main():
     sizes = {}
     for s in SIZES:
         g = gpu.get(s)
-        cell = {"b200": g and {k: g[k] for k in ("arm", "batch", "session", "gpu", "predictions_per_s", "min", "max",
-                                                  "batches", "clock_mhz", "short")}}
+        cell = {"b200": g and {k: g[k] for k in ("arm", "batch", "mode", "session", "gpu", "predictions_per_s",
+                                                  "min", "max", "batches", "clock_mhz", "short")}}
         u = ungraded.get(s)
         u = u if u and g and u["predictions_per_s"] > g["predictions_per_s"] else None
         if u:
-            cell["b200_ungraded"] = {k: u[k] for k in ("arm", "session", "predictions_per_s", "batches", "short")}
+            cell["b200_ungraded"] = {k: u[k] for k in ("arm", "batch", "mode", "session", "predictions_per_s", "batches", "short")}
         for arch, plat in PLATFORM.items():
             t = tt.get(arch, {}).get(s)
             if not t:
@@ -369,7 +369,8 @@ def main():
 def grade_of(grade, r):
     """True/False when fair-gpu graded this arm at this size and batch (gpu/arm_grade-b200.json), None when not."""
     arms, b = grade.get("arms", {}), r.get("batch") or 1
-    g = arms.get(r.get("arm")) if b == 1 else arms.get(f"{r.get('arm')}-k{b}")
+    # K processes that each fold one complex run the arm's own kernels, so they carry its grade (PROTOCOL s4 climb)
+    g = arms.get(r.get("arm")) if b == 1 or r.get("workers") == b else arms.get(f"{r.get('arm')}-k{b}")
     return (g or {}).get("sizes", {}).get(str(r.get("size")), {}).get("pass")
 
 
