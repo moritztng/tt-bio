@@ -1146,6 +1146,8 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            kw.get("kv_window"), kw.get("qkv_fused"), kw.get("css") is not None, bool(kw.get("merged_out")),
            kw.get("rows"), bool(kw.get("kv_chain")), kw.get("boxes"), bool(kw.get("mask_chain")),
            bool(kw.get("pv_l1acc")),
+           # compiled in as EXP_APPROX_MODE: without it a same-shape approx call gets the exact program, or the reverse
+           bool(kw.get("exp_approx_mode")),
            None if kw.get("keypad") is None else str(kw["keypad"].padded_shape))
     e = _CACHE.get(key)
     if e is None:
