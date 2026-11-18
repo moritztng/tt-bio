@@ -115,6 +115,11 @@ for n in [int(s) for s in A.ns.split(",")]:
     rows = torch.randperm(n * n, generator=g)[:A.rows]
     xr = xh.reshape(-1, C)[rows].float()
     ref = ref64(xr)
+    rec["eligible"] = W.hsplit_eligible(up(xh[:, :32, :32]), mod._ws, (mod.norm_weight, mod.norm_bias, 1e-5))
+    if not rec["eligible"]:
+        print(json.dumps(rec), flush=True)
+        fo and fo.write(json.dumps(rec) + "\n")
+        continue
     outs = {}
     for name, fn in ARMS.items():
         xd = up(xh)
@@ -123,7 +128,6 @@ for n in [int(s) for s in A.ns.split(",")]:
         ttnn.deallocate(o)
         rec[name] = grade(outs[name], xr, ref)
     rec["engaged_parts"] = len(mod._ws)
-    rec["eligible"] = W.hsplit_eligible(up(xh[:, :32, :32]), mod._ws, (mod.norm_weight, mod.norm_bias, 1e-5))
     rec["max_abs_hsplit_vs_base"] = float((outs["hsplit"] - outs["base"]).abs().max())
     if not A.no_time:
         ms = {k: [] for k in ARMS}

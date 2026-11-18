@@ -119,3 +119,16 @@ def test_wh_ln_prologue_fits_c256_bfp8_under_t1_rule(monkeypatch, on):
     # the prologue holds (WS_RES_X), so no residual CB joins the plan and it fits exactly where the plain prologue does.
     assert W.eligible(x, w12, w3, ln=(g, g), resid=x) == on
     assert not W.eligible(x, w12, w3, ln=(g, g), resid=_t([1, 512, 512, 256]))
+
+
+@pytest.mark.parametrize("budget,dr", [(1242496, 2), (1186110, 1)])   # BH p150a LN budget; WH under ws_ln_t1l1
+def test_hsplit_plan_fits_kestrel_transition(monkeypatch, budget, dr):
+    # c_z 512, hidden 2048 in bfp8: four chunks of 16 tiles. The first core carries the LayerNorm prologue beside its
+    # chunk; on Wormhole it fits only with the raw x row single-buffered.
+    assert W.hidden_chunks(16, 64, 16, ttnn.bfloat8_b) == [16] * 4
+    monkeypatch.setattr(W, "_ln_budget", lambda: budget)
+    plan = W._hs_plan(16, 16, 16, ttnn.bfloat8_b)
+    assert plan is not None and plan[2] == dr
+    dx, dp, dr = plan
+    assert W._hs_role_bytes("first", 16, 16, 16, ttnn.bfloat8_b, dx, dp, dr) <= budget
+    assert all(W._hs_role_bytes(r, 16, 16, 16, ttnn.bfloat8_b, dx, dp) <= budget for r in ("mid", "last"))
