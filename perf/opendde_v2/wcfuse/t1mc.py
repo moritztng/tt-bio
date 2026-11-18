@@ -97,6 +97,7 @@ def stats():
 def run(mod, arm, zt, m):
     T._LEVERS = arm[1]
     TT.T1_MCAST = {**T1MC0, T1KEY: 1} if arm[2] else {k: v for k, v in T1MC0.items() if k != T1KEY}
+    TT.T1_MCAST_SMAX = {}   # an arm states the multicast itself, at every size
     return mod(zt, m, add_to_input=True)
 
 
