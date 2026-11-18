@@ -596,7 +596,10 @@ NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES
 # (gdf, 2026-11-07): PASS, same-seed top pose median 0.358 A (A/A floor 1.483 A), CA-lDDT +0.0019 [+0.0008, +0.0029],
 # pLDDT -0.0000, DockQ +0.0005, docking 26 -> 26 of 44. Normal with adaln_mod and atom_l1 read -0.14 s, inside noise.
 WH_DIT = frozenset({"dit_shoist", "atom_mm16", "dit_qbox", "dit_mask_chain", "dit_qkvf"})
-BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1"}
+# Blackhole runs the fp32 DiT's recentre as one program (dit_rec_k): bit-identical to the six-op composition (rec_check
+# max_vs_shipped 0 at 512 and 1024 tokens, bf16 and fp32 qkv; Kestrel 512 fold coords sha256 equal on 3 of 3 seeds) and
+# 13.1 ms off a 108.5 ms denoise step at 1350 MHz, -2.6 s a 512 fold (qb2 p300c c2, 2026-11-18, kestrel-wc-diffusion).
+BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k"}
 BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # triatt_ln_b8 stays fast-only on Blackhole: ~-0.8 s on this set (arms6), but the BH 11-set normal grade vs
 # TT_BIO_LEVERS=none (glg, 44 paired folds, 2026-11-06) FAILs, pLDDT -0.0070 [-0.0130, -0.0013] and top pose 0.634 A.
