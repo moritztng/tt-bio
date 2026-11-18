@@ -1655,6 +1655,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
 T1 = False
 MIN_N = 160
 T1_STATS = [0, 0]                 # served, declined
+T1_MC_STATS = [0]                 # served calls that multicast their weights (T1_MCAST)
 T1_WHY = {}                       # decline reason -> calls (tenstorrent._t1_in)
 # (kt, ct2, ntg) -> (channel groups, row tiles per unit). c_z 128 (openfold3, boltz2) is one launch of
 # whole 32-row units. c_z 256 (protenix-v2, opendde, esmfold2) holds twice the weights and twice the
@@ -1769,7 +1770,10 @@ T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1}
 # that is the bfp8-weight single launch (ESMFold2 on Blackhole, Protenix-v2 --fast on Wormhole), while Protenix-v2's
 # bf16 two-launch plan on Blackhole keeps the plain reader (fold A/B there read 0.3-0.6 s slower with the multicast).
 # rel_rms against float64 identical to every digit across arms (state/spd-m-esmfold-3.md, t1k, t1pb).
-T1_MCAST = {(12, 16, 12): 1, (10, 20, 10): 1, (14, 28, 14): 1, (8, 16, 8): 2}
+# c512 (four channel-group launches): the whole module (T1 + einsum + tail) under OpenDDE's Blackhole
+# normal set, qb2 p300 chip at 1118-1318 MHz in-loop, output torch.equal: 5.44 -> 4.76 ms at 256 tokens,
+# 15.7 -> 15.5 at 512, both orientations (perf/kestrel/wcfuse/t1mc.py).
+T1_MCAST = {(12, 16, 12): 1, (10, 20, 10): 1, (14, 28, 14): 1, (8, 16, 8): 2, (16, 32, 16): 1}
 
 
 def _t1_knob(knob, key, default):
@@ -2150,5 +2154,6 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     if xn is not None:
         ttnn.deallocate(xn)
     T1_STATS[0] += 1
+    T1_MC_STATS[0] += mcast
     MASK_STATS[0] += mask is not None
     return outs
