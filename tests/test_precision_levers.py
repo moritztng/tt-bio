@@ -159,7 +159,23 @@ def test_model_levers_take_the_mode_set_unless_a_harness_names_one(monkeypatch):
     monkeypatch.setenv("TT_BIO_LEVERS", "none")
     assert T.model_levers({"silu_f32"}, {"opm_b8"}) == frozenset()
     monkeypatch.setenv("TT_BIO_LEVERS", "normal-trimul_ibw")
-    assert T.model_levers((), ()) == T.NORMAL_LEVERS - {"trimul_ibw"}
+    assert T.model_levers() == T.NORMAL_LEVERS - {"trimul_ibw"}
+
+
+def test_a_named_spec_expands_normal_and_fast_to_the_models_own_sets(monkeypatch):
+    from tt_bio.opendde import BH_FAST_LEVERS, BH_NORMAL_LEVERS
+
+    x = "trimul_bres_hifi2"
+    assert x in T.LEVERS and x not in BH_NORMAL_LEVERS and BH_NORMAL_LEVERS != T.NORMAL_LEVERS
+    monkeypatch.setattr(T, "_FAST_MODE", False)
+    monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
+    assert T.model_levers(BH_NORMAL_LEVERS, BH_FAST_LEVERS) == BH_NORMAL_LEVERS
+    monkeypatch.setenv("TT_BIO_LEVERS", f"normal+{x}")
+    assert T.model_levers(BH_NORMAL_LEVERS, BH_FAST_LEVERS) == BH_NORMAL_LEVERS | {x}
+    monkeypatch.setenv("TT_BIO_LEVERS", f"fast-{next(iter(BH_FAST_LEVERS))}")
+    assert T.model_levers(BH_NORMAL_LEVERS, BH_FAST_LEVERS) < BH_FAST_LEVERS
+    monkeypatch.delenv("TT_BIO_LEVERS")
+    assert T.model_levers(BH_NORMAL_LEVERS, BH_FAST_LEVERS, spec=f"normal+{x}") == BH_NORMAL_LEVERS | {x}
 
 
 def test_trimul_levers_reach_their_kernels_only_inside_the_set():
