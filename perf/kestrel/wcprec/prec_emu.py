@@ -79,7 +79,7 @@ class QLinear(nn.Module):
     def weight(self):
         """Code that reads the weight directly (upstream folds an LN into the pair-bias projection) gets the stored
         format; its matmul then runs outside the fidelity emulation."""
-        return FMT[self.arm[0]](self.lin.weight.double().t().contiguous()).t()
+        return FMT[self.arm[0]](self.lin.weight.double().t().contiguous()).t().to(self.lin.weight.dtype)
 
     @property
     def bias(self):
@@ -93,7 +93,7 @@ class QLinear(nn.Module):
         y = fid_mm(xa, w, fid)
         if self.lin.bias is not None:
             y = y + self.lin.bias.double()
-        return y.reshape(*sh[:-1], -1)
+        return y.reshape(*sh[:-1], -1).to(x.dtype)   # the e2e fold runs fp32, the module sweep float64
 
 
 def family_of(name):
