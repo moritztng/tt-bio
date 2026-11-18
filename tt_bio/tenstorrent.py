@@ -831,6 +831,9 @@ _FAST_MODE = False
 #                   scales with their sigmoid, the two shifts, the two gates), whose halves the layer reads in place
 #                   (`addcmul_at`); same K, so each term's arithmetic is unchanged.
 #   triatt_lofi     triangle attention's fused SDPA (QK^T and PV) at LoFi instead of HiFi2; the softmax is unchanged.
+#   triatt_head_groups  triangle attention's fused SDPA in head groups (one program per group, one output) where all
+#                   heads at once need more cores than the grid has, e.g. 16 heads at 1952 rows on 110 or 64 cores,
+#                   which today fall to the stock op. Moves numerics there (fused chunking); calls served today keep theirs.
 #   dit_shoist      the DiT's conditioning as three wide linears a step whose columns each layer reads in place
 #                   (`addcmul_at`): OpenFold3's DiT, and Boltz-2's token DiT, where it takes precedence over
 #                   dit_cond_jit (adaLN modulation, the attention gate and the transition gate + residual each one op).
@@ -997,7 +1000,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1")
+           "ws_ln_t1l1", "triatt_head_groups")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1013,7 +1016,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trunk_trace", "triatt_head_groups", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -4024,7 +4027,37 @@ def _tri_att_fused_padded(q, k, v, bias, scale: float, ckc=None, gate=None, rows
         if o is not None:
             SDPA_FUSED_PADDED_STATS[0] += 1
             return o, q_chunk, k_chunk
-    SDPA_FUSED_PADDED_STATS[1] += 1
+    served = _tri_att_head_groups(q, k, v, bias, scale, ckc, gate, rows, cores) if lever("triatt_head_groups") else None
+    SDPA_FUSED_PADDED_STATS[served is None] += 1
+    return served
+
+
+HEAD_GROUP_STATS = [0, 0]  # (calls served in head groups, calls offered and declined)
+
+
+def _tri_att_head_groups(q, k, v, bias, scale: float, ckc, gate, rows, cores):
+    """`(o, q_chunk, k_chunk)` from the padded fused kernel run once per head group, or None.
+
+    The kernel wants one (head, q chunk) per core, so heads x q chunks must fit the grid. At the Kestrel
+    1024 refiner's 1952 rows (61 tiles, prime) 16 heads fit no pair on 110 or 64 cores and the call went
+    to the stock op at a tenth of its DRAM roof; 8 heads a group fit (q192 on 110 cores, q256 on 64).
+    Groups are the largest that fit; every group runs the same pair into the same output."""
+    H, q_len = int(q.shape[1]), rows or int(q.shape[2])
+    for g in (H // d for d in range(2, H + 1) if H % d == 0):
+        for q_chunk, k_chunk in _triatt_sdpa.fused_pairs(q_len, g, int(q.shape[3]), cores, bias.dtype, padded=True):
+            o = None
+            for h0 in range(0, H, g):
+                part = _triatt_sdpa.sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=ckc, q_split_cap=0,
+                                         gate=gate, padded_mask=True, rows=rows, heads=(h0, h0 + g), out=o)
+                if part is None:
+                    break
+                o = part
+            else:
+                HEAD_GROUP_STATS[0] += 1
+                return o, q_chunk, k_chunk
+            if o is not None:
+                ttnn.deallocate(o)
+    HEAD_GROUP_STATS[1] += 1
     return None
 
 
