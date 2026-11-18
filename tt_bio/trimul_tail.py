@@ -1146,14 +1146,16 @@ def _t2_shape_why(xs, xps, ln_w, ln_b, wp, g, resid, wg=None, res32=False):
     return None
 
 
-def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False):
+def _t2_tiles(kt, nt, Mb, gate=False, moved=None, extra=0, res32=False, grow=False, slim=False):
     """bf16-tile equivalents of T2's circular buffers per core (an fp32 tile counts 2). The GATE
     form adds Wg and the double-buffered xb rows, and computes g single-buffered. `moved` = (Cp, P):
     T2m assembles one x row at a time (Kt tiles instead of 2 Mb Kt), plus the gather's two-tile
     input (two rows of Kt - Cp tiles with `grow`), the Cp prev tiles and the stage, (Kt - Cp) * 32 channel
-    parts of 2048 / P bytes."""
+    parts of 2048 / P bytes. `slim` (T2CM_WIDE): g and z single-buffered, one block each."""
     blk = Mb * nt
     bf16 = 2 * Mb * kt + kt * nt + 2 * blk + Mb * kt + blk + 2 * blk + 2 * blk + 2 * kt + 1
+    if slim:
+        bf16 -= 2 * blk
     if gate:
         bf16 += kt * nt + 2 * Mb * kt - blk
     if moved is not None:
@@ -1172,8 +1174,9 @@ def _extra_bits(ex):
 
 
 def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved=None, ex=None, fold=False, rot=False,
-              copy=None):
-    """T2's program. `wg`: the GATE form. `moved` (T2m, and T2CM with c_off 0): see `fused_tail_ln`.
+              copy=None, slim=False):
+    """T2's program. `wg`: the GATE form. `moved` (T2m, and T2CM with c_off 0): see `fused_tail_ln`. `slim`: c_5 and
+    c_7 one block each (T2CM_WIDE).
     `ex` (moved only) = (bp, bg, mask, out), see `fused_tail_ln_cm`. `fold`: T2_FOLD, `wp` and `ln_b`
     already Wc and the bias tiles."""
     import struct
@@ -1185,6 +1188,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     gate = wg is not None
     res32 = copy is not None
     assert not (res32 and (moved is not None or fold)), "T2_RES32 is the plain or GATE form"
+    assert not slim or (moved is not None and not gate and not res32 and Mb == 1), "slim is T2CM_WIDE's plain form"
     defines = [("T2_RES32", "1")] if res32 else []
     if RES_RNE and not (gate or res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
         defines.append(("T2_RNE", "1"))
@@ -1289,8 +1293,9 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
            _cb(1, core_grid, (1 + gate) * kt * nt),
            _cb_fmt(2, core_grid, 2 * blk, f32 if res32 else resid.dtype), _cb(3, core_grid, Mb * kt),
            _cb(4, core_grid, blk),
-           _cb_fmt(5, core_grid, (2 - gate) * blk, ttnn.bfloat16 if gate and moved is not None else g.dtype),
-           _cb_fmt(7, core_grid, 2 * blk, f32 if res32 else resid.dtype),
+           _cb_fmt(5, core_grid, (1 if slim else 2 - gate) * blk,
+                   ttnn.bfloat16 if gate and moved is not None else g.dtype),
+           _cb_fmt(7, core_grid, (1 if slim else 2) * blk, f32 if res32 else resid.dtype),
            _cb(8, core_grid, kt), _cb(9, core_grid, kt), _cb(10, core_grid, 1),
            _cb_fmt(11, core_grid, 1, f32), _cb_fmt(12, core_grid, 1, f32),
            _cb_fmt(13, core_grid, 1, f32), _cb_fmt(14, core_grid, Mb if fold else 1, f32),
@@ -1325,13 +1330,13 @@ def _t2_grow_fits(kt, nt, Mb, gate, cp, P, extra):
             <= 0.85 * TT._l1_bank_bytes())
 
 
-def t2m_parts(kt, nt, Mb, gate, cp, min_parts=1, extra=0):
-    """Row parts per (it, jt) block for T2m: the fewest (>= min_parts) whose stage fits beside T2's
+def t2m_parts(kt, nt, Mb, gate, cp, min_parts=1, extra=0, slim=False, pmax=4):
+    """Row parts per (it, jt) block for T2m: the fewest (>= min_parts, <= pmax) whose stage fits beside T2's
     buffers, or None. Fewer parts read each channel tile in fewer, longer pieces."""
     from . import tenstorrent as TT
-    for P in (p for p in (1, 2, 4) if p >= min_parts):
-        if ((TILE // P) % Mb == 0 and _t2_tiles(kt, nt, Mb, gate, (cp, P), extra) * MG.tile_bytes(ttnn.bfloat16)
-                <= 0.85 * TT._l1_bank_bytes()):
+    for P in (p for p in (1, 2, 4, 8) if min_parts <= p <= pmax):
+        if ((TILE // P) % Mb == 0 and _t2_tiles(kt, nt, Mb, gate, (cp, P), extra, slim=slim)
+                * MG.tile_bytes(ttnn.bfloat16) <= 0.85 * TT._l1_bank_bytes()):
             return P
     return None
 
@@ -1525,23 +1530,44 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
 # off (spd-m-protenix cmn, 2026-10-19): 60.39 -> 59.38 s median, 4 of 5 pairs faster, CIFs byte-identical.
 # Blackhole keeps P = 2 until measured there.
 T2CM_MAX_P = {"wormhole_b0": 1, "blackhole": 2}
+# T2CM at a wide key, plain form only (lever `trimul_t2cm_wide`): arch -> {(kt, nt): (most parts, slim)}. At c_z 512 the
+# one-row T2 block leaves no room for the stage at P <= 2. `slim` single-buffers the writer's g and z (one block each):
+# the writer reads block b before it writes b - 1, so compute's LayerNorm and GEMM of b still overlap both. Only the
+# buffer depths and the stage's piece size move; every tile is computed as before, so the output is bit-identical.
+# T2CM_WIDE_ON (bench) forces it on. Empty until a key is measured faster than the move + T2 there.
+T2CM_WIDE = {"blackhole": {}}
+T2CM_WIDE_ON = False
+
+
+def _t2cm_wide(kt, nt, gate, extra, cp):
+    """(most parts, slim) for a plain-form key under `trimul_t2cm_wide`, else None."""
+    from .tenstorrent import arch_name
+    if gate or extra or cp or not (T2CM_WIDE_ON or _lever("trimul_t2cm_wide")):
+        return None
+    return T2CM_WIDE.get(arch_name(), {}).get((kt, nt))
 
 
 def t2cm_fit(wp, gate=False, extra=0, cp=0):
-    """None when T2CM's stage fits L1 in at most T2CM_MAX_P parts for the [K, K] weight `wp`, else the reason."""
+    """None when T2CM's stage fits L1 in at most T2CM_MAX_P parts (T2CM_WIDE's at its keys) for the [K, K] weight `wp`,
+    else the reason."""
     from .tenstorrent import arch_name
     P = _t2cm_parts(wp, 1, gate, extra, cp)
     if P is None:
         return "l1"
-    return "parts" if P > T2CM_MAX_P.get(arch_name(), 1) else None
+    wide = _t2cm_wide(_tiles(wp.shape[-2]), _tiles(wp.shape[-1]), gate, extra, cp)
+    return "parts" if P > (wide[0] if wide else T2CM_MAX_P.get(arch_name(), 1)) else None
 
 
 def _t2cm_parts(wp, min_parts=1, gate=False, extra=0, cp=0):
     """T2CM's row parts for the [K, K] weight `wp`, or None where T2 has no block or the stage fits beside it in no part
-    count (c_z 512: T2 runs at (1, 16, 1, 1, 1), T2CM declines)."""
+    count (c_z 512: T2 runs at (1, 16, 1, 1, 1), T2CM declines unless T2CM_WIDE serves the key)."""
     kt, nt = _tiles(wp.shape[-2]), _tiles(wp.shape[-1])
     block = _t2_block(kt, nt)
-    return None if block is None else t2m_parts(kt, nt, block[0], gate, cp, min_parts, extra)
+    if block is None:
+        return None
+    wide = _t2cm_wide(kt, nt, gate, extra, cp)
+    slim = bool(wide and wide[1] and block[0] == 1)
+    return t2m_parts(kt, nt, block[0], gate, cp, min_parts, extra, slim=slim, pmax=wide[0] if wide else 4)
 
 
 def bias_rows(b):
@@ -1619,16 +1645,18 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     c_off = 0 if prev is None else int(prev[1])
     parts = lambda m: _t2cm_parts(wp, m, gate, extra, c_off // TILE)  # noqa: E731
     P = parts(T2CM_MIN_P or balance_split(_tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
+    wide = _t2cm_wide(kt, nt, gate, extra, c_off // TILE)
+    slim = bool(wide and wide[1] and block[0] == 1)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid),
-           str(t2_mm_fid(kt, nt, gate)), bool(rot))
+           str(t2_mm_fid(kt, nt, gate)), bool(rot), slim)
     entry = _CACHE.get(key)
     if entry is None:
         # x is only read for the channels before c_off, so with c_off 0 xcm stands in for it.
         entry = _CACHE[key] = _build_t2(xcm, ln_w, ln_b, wp, g, resid, grid, ckc, block,
-                                        eps, wg=wg, moved=(xcm, c_off, P), ex=ex, rot=bool(rot))
+                                        eps, wg=wg, moved=(xcm, c_off, P), ex=ex, rot=bool(rot), slim=slim)
     reader, writer, _ = entry["kernels"]
     a, addr = xcm.buffer_address(), lambda t, d: (t if t is not None else d).buffer_address()  # noqa: E731
     reader.common_runtime_args = [a, a if prev is None else prev[0].buffer_address(), wp.buffer_address(), addr(wg, wp), ln_w.buffer_address(),
