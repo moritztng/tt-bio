@@ -20,22 +20,31 @@ def _wrap(mod, name, key):
     setattr(mod, name, g)
 
 
-def _patch():
+def _sites():
     m = sys.modules
-    if "tt_bio.tenstorrent" in m and "tt" not in _DONE:
-        T = m["tt_bio.tenstorrent"]; _DONE.add("tt")
-        _wrap(T, "_tri_att_head_groups", lambda r, a, k: _N.update([f"triatt_head_groups served={r is not None}"]))
-        _wrap(T, "_dit_step_mm", lambda r, a, k: _N.update([f"dit_step_mm served={r is not None}"]))
-        _wrap(T, "_with_fidelity", lambda r, a, k: _N.update(
-            [f"with_fidelity {a[1]} from {sys._getframe(2).f_code.co_name} dit_hifi2={T.lever('dit_hifi2')}"])
-            if len(a) > 1 and a[1] == "hifi2" else None)
-    if "tt_bio.triatt_qkv" in m and "qkv" not in _DONE:
-        Q = m["tt_bio.triatt_qkv"]; _DONE.add("qkv")
-        _wrap(Q, "_tail_t_rows", lambda r, a, k: _N.update(
-            [f"tail_t_rows R={r} N={int(a[1].shape[-1])} triatt_tail_free={sys.modules['tt_bio.tenstorrent'].lever('triatt_tail_free')}"]))
-    if "tt_bio.pair_swiglu_ws" in m and "ws" not in _DONE:
-        W = m["tt_bio.pair_swiglu_ws"]; _DONE.add("ws")
-        _wrap(W, "pair_swiglu_hsplit", lambda r, a, k: _N.update(["ws_hsplit served"]))
+    T = m.get("tt_bio.tenstorrent")
+    lv = (lambda n: T.lever(n)) if T else (lambda n: None)
+    return [
+        ("tt_bio.tenstorrent", "_tri_att_head_groups", lambda r, a, k: _N.update([f"triatt_head_groups served={r is not None}"])),
+        ("tt_bio.tenstorrent", "_dit_step_mm", lambda r, a, k: _N.update([f"dit_step_mm served={r is not None}"])),
+        ("tt_bio.tenstorrent", "_with_fidelity", lambda r, a, k: _N.update(
+            [f"with_fidelity hifi2 from {sys._getframe(2).f_code.co_name} dit_hifi2={lv('dit_hifi2')}"])
+            if len(a) > 1 and a[1] == "hifi2" else None),
+        ("tt_bio.triatt_qkv", "_tail_t_rows", lambda r, a, k: _N.update(
+            [f"tail_t_rows R={r} N={int(a[1].shape[-1])} triatt_tail_free={lv('triatt_tail_free')}"])),
+        ("tt_bio.pair_swiglu_ws", "pair_swiglu_hsplit", lambda r, a, k: _N.update(["ws_hsplit served"])),
+    ]
+
+
+_NSITES = 5
+
+
+def _patch():
+    for mod, name, key in _sites():
+        M = sys.modules.get(mod)
+        if (mod, name) in _DONE or M is None or getattr(M.__spec__, "_initializing", False) or not hasattr(M, name):
+            continue
+        _wrap(M, name, key); _DONE.add((mod, name))
 
 
 _imp = builtins.__import__
@@ -44,7 +53,7 @@ _imp = builtins.__import__
 def _import(name, *a, **k):
     r = _imp(name, *a, **k)
     caller = str((a[0] or {}).get("__name__", "")) if a else ""
-    if len(_DONE) < 3 and (name.startswith("tt_bio") or caller.startswith("tt_bio")):
+    if len(_DONE) < _NSITES and (name.startswith("tt_bio") or caller.startswith("tt_bio")):
         _patch()
     return r
 
