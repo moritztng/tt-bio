@@ -26,6 +26,7 @@ from . import mm_generic as _mm_generic
 from . import fp32_ln as _fp32_ln
 from . import bmm_res as _bmm_res
 from .addcmul_at import addcmul_at as _addcmul_at
+from .recentre import recentre_at as _recentre_at
 from . import ln_split as _ln_split
 from . import page_copy as _page_copy
 from . import pair_add as _pair_add
@@ -842,6 +843,8 @@ _FAST_MODE = False
 #                   bits of v in the PV product, and v carries the absolute atom position, so the error grew with |x|
 #   dit_rec_at      the recentred fp32 DiT under dit_qkvf adds (1 - sum w) v as one addcmul_at program reading v
 #                   straight out of the bf16 qkv projection, instead of slicing v out and running multiply then add
+#   dit_rec_k       the recentred fp32 DiT under dit_qkvf runs the whole recentre as one program (`recentre.py`): o and
+#                   v read once, the output written once, the composition's arithmetic
 #   dit_pad_short   with dit_chunk, Boltz-2 / BoltzGen's token DiT stages its bias at the first tile multiple a 192-320
 #                   chunk divides rather than the 256 grid (`dit_bias_pad_len`): BoltzGen's 544 tokens at 576, not 768
 #   relp_gather     the Protenix family's trunk input projects relative position by one row gather from a per-fold
@@ -985,7 +988,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
-           "dit_qkvf_h4", "dit_rec_at",
+           "dit_qkvf_h4", "dit_rec_at", "dit_rec_k",
            "ws_ln_t1l1")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -13974,9 +13977,17 @@ class AttentionPairBias(Module):
         again in the second matmul changes nothing.
 
         `qkv` / `v_off` instead of `v`: v is the column window of the fused projection starting at `v_off`; under
-        `dit_rec_at` the product and sum are one addcmul_at program reading that window in place."""
+        `dit_rec_at` the product and sum are one addcmul_at program reading that window in place, and under
+        `dit_rec_k` the whole recentre is one program (`recentre.recentre_at`)."""
         if o.dtype != ttnn.float32:
             o = ttnn.typecast(o, ttnn.float32)
+        if qkv is not None and lever("dit_rec_k"):
+            ckc = self.compute_kernel_config
+            out = _recentre_at(o, qkv, v_off, self.n_heads, self.padded_head_dim, self.head_dim,
+                               ckc.math_fidelity if ckc is not None else ttnn.MathFidelity.HiFi4)
+            if out is not None:
+                ttnn.deallocate(o)
+                return out
         d = ttnn.rsub(o, 1.0)
         mm = lambda a, b: ttnn.matmul(a, b, compute_kernel_config=self.compute_kernel_config)  # noqa: E731
         e, sel, bc = self._recentre_e
