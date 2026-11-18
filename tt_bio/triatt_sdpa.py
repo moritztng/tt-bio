@@ -509,8 +509,17 @@ def _out_dtype(q):
 KV_CHAIN = {"wormhole": False, "blackhole": True}
 
 
+def head_boxes(B: int, q_num: int, split: tuple, h0: int) -> tuple:
+    """`sdpa_generic` boxes for the factored `split = (batch_pf, nh_pf, q_pf)` with the heads moved to
+    h0..h0+nh_pf: the per-core work of a call on those heads alone, addressed in the full tensors."""
+    batch_pf, nh_pf, q_pf = split
+    bpc, q_pc = -(-B // batch_pf), -(-q_num // q_pf)
+    return tuple((b, min(b + bpc, B), h0 + h, h0 + h + 1, j * q_pc, min((j + 1) * q_pc, q_num))
+                 for b in range(0, B, bpc) for h in range(nh_pf) for j in range(q_pf))
+
+
 def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_factor=2,
-         q_split_cap: int = -1, gate=None, padded_mask: bool = False, rows=None):
+         q_split_cap: int = -1, gate=None, padded_mask: bool = False, rows=None, heads=None, out=None):
     """The fold's SDPA with the mask read once per head, or `None` to leave the call alone.
 
     `rows` is the real sequence length when q, k and v are head-pitched `[B, H, rows + 32, 32]`
@@ -526,6 +535,10 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     `padded_mask` admits a q or k chunk that does not divide the sequence: the persistent-mask
     reader fills the padded tiles with -inf exactly as the per-chunk read does. Taken from
     `fused_pairs(..., padded=True)` at lengths with no dividing pair, and by the LPX prototype.
+
+    `heads=(h0, h1)` runs heads h0..h1-1 only, writing their rows of `out` (allocated here when None) and
+    leaving the rest alone: `_tri_att_head_groups` calls it once per group where all heads at once need
+    more cores than the grid has. Each core still holds one head and one q chunk, as the hoisted fill needs.
     """
     from . import ops
     if ops.taping():
@@ -566,7 +579,8 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         return _reject("q_chunk_over_l1", shape)
     if pm_key in _PM_OVER_L1:
         return _reject("pm_over_l1", shape)
-    H = shape[1]
+    h0, h1 = heads or (0, shape[1])
+    H = h1 - h0
     cores = grid[0] * grid[1]
     if cores // H < 1:
         return _reject("grid_too_small", shape)
@@ -578,22 +592,33 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     # per core are unchanged: the batch factor shrinks by exactly the amount the q factor grows.
     q_pf = q_parallel_factor(shape[2], H, q_chunk, cores, cap=q_split_cap)
     split = (cores // (H * q_pf), H, q_pf)
+    boxes = None if heads is None else head_boxes(shape[0], -(-shape[2] // q_chunk), split, h0)
 
     dev = q.device()
     # The destination follows the operands rather than being pinned to bf16: the CB page sizes
     # come from `tile_bytes(out.dtype)` and the writer takes its tile bytes from the CB, so a
     # narrower destination is a page-size change and not a kernel change. Byte-identical while the
     # gate above only admits bf16 operands.
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(shape), OUT_DTYPE or _out_dtype(q), ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    own_out = out is None
+    if own_out:
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(shape), OUT_DTYPE or _out_dtype(q), ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+
+    def drop():
+        # a declined call frees only an output it allocated; a caller's `out` keeps its other heads
+        if own_out:
+            ttnn.deallocate(out)
     # The op's own default compute kernel config, not the trunk's -- see perf/triatt_fused/s4_gate.py
     ckc = _ckc(ckc_default)
 
-    p = SG.plan(q, k, v, bias, out, q_chunk, k_chunk, grid, ckc, scale, split, kv_buffer_factor, rows)
+    p = SG.plan(q, k, v, bias, out, q_chunk, k_chunk, grid, ckc, scale, None if boxes else split,
+                kv_buffer_factor, rows, boxes)
+    one_box = (all(b[3] - b[2] == 1 and b[5] - b[4] == 1 for b in boxes) if boxes
+               else p["nh_per_core"] == 1 and p["q_per_core"] == 1)
     # everything the hoisted fill assumes
-    if not (p["nh_per_core"] == 1 and p["q_per_core"] == 1 and p["bcast_batch"]
-            and (padded_mask or not p["use_padded_mask"]) and p["NKH"] == H and p["NVH"] == H):
-        ttnn.deallocate(out)
+    if not (one_box and p["bcast_batch"] and (padded_mask or not p["use_padded_mask"])
+            and p["NKH"] == p["NQH"] and p["NVH"] == p["NQH"]):
+        drop()
         return _reject("fill_preconditions", shape)
 
     persistent = p["k_num_chunks"] * p["Sq_chunk_t"] * p["Sk_chunk_t"]
@@ -604,7 +629,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     if gate is None and not SG.cb_fits_l1(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
                                           mask_dtype=bias.dtype, out_dtype=out.dtype,
                                           mask_cb_tiles=persistent, one_k_trim=True):
-        ttnn.deallocate(out)
+        drop()
         _PM_OVER_L1.add(pm_key)
         return _reject("l1_budget", shape)
 
@@ -613,18 +638,18 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         gmc = gate.memory_config()
         if (p["DHt"] != 1 or p["vDHt"] != 1):
             # head_dim 32 is one tile, which is what makes gate tile i the output's tile i.
-            ttnn.deallocate(out)
+            drop()
             return _gate_reject("head_dim", shape)
         if (len(gate.shape) != 4 or str(gate.padded_shape) != str(q.padded_shape)
                 or gate.dtype != q.dtype or gate.layout != ttnn.TILE_LAYOUT
                 or gmc.buffer_type != ttnn.BufferType.DRAM
                 or gmc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
-            ttnn.deallocate(out)
+            drop()
             return _gate_reject("gate_operand", shape)
         # The gate CB is priced with everything else rather than left to a device throw:
         # `fused_pairs` chose this (q, k) without it, so a pair that fits ungated can refuse here.
         if pm_key in _GATE_OVER_L1:
-            ttnn.deallocate(out)
+            drop()
             return _gate_reject("gate_over_l1", shape)
         for gbf in (2, 1):
             extra = SG.gate_cbs(p, gbf, gate.dtype)
@@ -633,18 +658,18 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                 gate_arg = (gate, gbf)
                 break
         if gate_arg is None:
-            ttnn.deallocate(out)
+            drop()
             return _gate_reject("l1_budget", shape)
     try:
         SG.sdpa(dev, q, k, v, bias, out, q_chunk, k_chunk, grid, ckc, scale, split=split,
                 kernel_dir=KERNEL_DIR, mask_cb_tiles=persistent,
-                kv_buffer_factor=kv_buffer_factor, gate=gate_arg, rows=rows,
+                kv_buffer_factor=kv_buffer_factor, gate=gate_arg, rows=rows, boxes=boxes,
                 kv_chain=KV_CHAIN["wormhole" if is_wormhole() else "blackhole"],
                 defines_extra={**_mask_defines(p["k_num_chunks"]),
                                **{f"ABLATE_{a}": 1 for a in _ABLATE},
                                **({"TRIATT_ZONES": 1} if _ZONES else {})})
     except Exception as exc:  # noqa: BLE001 -- an L1 refusal must reach the stock op, not the caller
-        ttnn.deallocate(out)
+        drop()
         if "circular buffers" not in str(exc):
             raise
         # Remember it here only, so the next call declines instead of re-throwing while the stock
