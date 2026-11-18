@@ -3307,7 +3307,7 @@ def _dit_step_mm_block(k1, mt, kt, nt):
 def _dit_step_mm(x, w, bias, lp, dtype, activation):
     """`DitLowp.linear` on minimal_matmul (`dit_step_mm`), or None where no block was measured (a fused activation
     was not)."""
-    blk = (_dit_step_mm_block(lp.k1, prod(x.padded_shape[:-1]) // 32, int(w.padded_shape[-2]) // 32,
+    blk = (_dit_step_mm_block(lp.k1, prod(tuple(x.padded_shape)[:-1]) // 32, int(w.padded_shape[-2]) // 32,
                               int(w.padded_shape[-1]) // 32) if activation is None else None)
     if blk is None:
         return None
