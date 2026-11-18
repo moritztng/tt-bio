@@ -216,24 +216,6 @@ def permute_120(x):
     return ttnn.reshape(y, (B, C, A))
 
 
-def permute_201(x):
-    """`ttnn.permute(x, (2, 0, 1))` of a tiled 3D tensor, which it consumes.
-
-    On Blackhole as a WH then an HC tile transpose, the inverse of `permute_120`'s chain: PWA's value heads
-    [rows, T, H*hd] -> [H*hd, rows, T] ran 2.9 ms at 0.10 of the DRAM roof at 1024 tokens as a permute.
-    Same bytes either way. Wormhole was not measured and keeps the permute."""
-    A, B, C = x.shape
-    if B % 32 or C % 32 or x.device().arch() != ttnn.Arch.BLACKHOLE:
-        y = ttnn.permute(x, (2, 0, 1))
-        ttnn.deallocate(x)
-        return y
-    t = ttnn.transpose(ttnn.reshape(x, (1, A, B, C)), 2, 3)     # [1, A, C, B]
-    ttnn.deallocate(x)
-    y = ttnn.transpose(t, 1, 2)                                  # [1, C, A, B]
-    ttnn.deallocate(t)
-    return ttnn.reshape(y, (C, A, B))
-
-
 def permute_210(x):
     """`ttnn.permute(x, (2, 1, 0))` of a tiled 3D tensor, which it consumes.
 
@@ -17900,7 +17882,8 @@ class PairWeightedAveraging(Module):
         lin = dict(compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
         proj = functools.partial(self._proj, lin=lin)
         v = proj(mc, self.m_weight)                              # [rows, T, H*hd]
-        vh = permute_201(v)                                      # [H*hd, rows, T]
+        vh = ttnn.permute(v, (2, 0, 1))                          # [H*hd, rows, T]
+        ttnn.deallocate(v)
         vh = ttnn.reshape(vh, (H, hd * rows, T))                 # a view when rows % 32 == 0
         o = self._head_contract(vh, ws, H, hd * rows, T, lin)   # [H, hd*rows, T]
         ot = permute_120(ttnn.reshape(o, (H * hd, rows, T)))     # [rows, T, H*hd]
