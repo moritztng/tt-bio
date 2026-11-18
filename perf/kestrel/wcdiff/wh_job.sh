@@ -1,0 +1,31 @@
+#!/bin/bash
+# Diffusion-loop census on one Wormhole Galaxy chip, as a pool job (pool.sh sets CHIP and holds the chip's flock).
+# Per size: arm T = the fold with --trace and probe.py (sections, attention cores, eager vs traced step, WCDIFF_VARIANTS),
+# arm E = the shipped fold (no trace, probe off) for its per-fold loop wall. Same chip, same process layout, 1 cold + 1 warm.
+# usage: wh_job.sh OUT   env: K (kit: checkpoint, ccd_table.npz, inputs/, fw), SIZES, WCDIFF_VARIANTS
+set -u
+OUT=$1; TREE=$(cd "$(dirname "$0")/../../.." && pwd)
+K=${K:-$HOME/conf/kestrel/fair-tt}; CKPT=$K/opendde_v2_rc_bf16.pt; INP=${INP:-$K/inputs}
+SIZES=${SIZES:-"512:k512_9fm7.json 256:k256_5sak.json"}
+WORK=recycling_steps=10,sampling_steps=200,diffusion_samples=5
+[ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
+umask 077; mkdir -p "$OUT"
+say(){ echo "$(date -u +%FT%TZ) $*" >> "$OUT/run.log"; }
+export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_HOLDER=${TT_BIO_LEASE_HOLDER:-kestrel-wc-diffusion} TT_BIO_KESTREL_CONFORMERS=$K/ccd_table.npz
+export WCDIFF_VARIANTS=${WCDIFF_VARIANTS:-"dit_kl1:+ dit_kc:+ dit_mask_chain:+"}
+fw=$(cat $K/fw 2>/dev/null || echo unknown)
+say "start $(hostname) chip $CHIP tree $(cat $TREE/REVISION 2>/dev/null) variants $WCDIFF_VARIANTS"
+cd $INP || exit 3
+for sz in $SIZES; do
+  S=${sz%%:*}; J=${sz#*:}
+  for arm in T E; do
+    say "$arm $S start load $(cut -d' ' -f1-3 /proc/loadavg)"
+    X=; P=0; [ $arm = T ] && { X="--cli-extra --trace"; P=1; }
+    SPLIT_OUT=$OUT/wcdiff.jsonl SPLIT_ARM=$arm-$S WCDIFF_PROBE=$P \
+    PYTHONPATH=$TREE/perf/kestrel/wcdiff/site:$TREE timeout 5000 python $TREE/perf/mol1/fair/run.py --model kestrel \
+      --input $J --size $S --chips $CHIP --part dev --out $OUT/$arm-$S --rounds 1 --max-attempts 2 --firmware $fw \
+      --checkpoint $CKPT --frozen-msa --arm wcdiff-$arm --work $WORK $X > $OUT/$arm-$S.log 2>&1
+    say "$arm $S end rc=$?"
+  done
+done
+say DONE
