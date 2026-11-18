@@ -10,7 +10,9 @@
 # and fuser shows no process on its device node.
 # ARMS (optional) is the run order, e.g. "base-256 x8b8-256 base-256.2 x8b8-256.2": a ".N" suffix repeats an arm in its
 # own directory, so interleaving cancels host-load drift between arms (qb2 10-11 load 43 voided a blocked 256 A/B).
-# Usage: ab.sh CARD SHA [ROUNDS] [ARMS]
+# TAG (env, optional) names a second chain on the same tree: its own booking owner and out dir, e.g. a timed chain on
+# a full-clock card beside a numerics-only one on a clamped card.
+# Usage: [TAG=t] ab.sh CARD SHA [ROUNDS] [ARMS]
 set -u
 card=$1; sha=$2; rounds=${3:-3}
 arms=${4:-"base-512 ph3-512 base-512.2 ph3-512.2 base-1024 ph3-1024"}
@@ -19,8 +21,8 @@ PY=$C/ttbio-venv/bin/python
 IN=$C/fairgpu/inputs/inputs
 CK=$C/drop/opendde_v2_rc_bf16.pt
 T=$C/work/wcprec/tree-${sha:0:9}
-OUT=$C/work/wcprec/ab-${sha:0:9}
-OWNER=fleet-kestrel-wc-precision
+OUT=$C/work/wcprec/ab-${sha:0:9}${TAG:+-$TAG}
+OWNER=fleet-kestrel-wc-precision${TAG:+-$TAG}
 BOOK="python3 /home/ttuser/spd/feed/book.py"
 mkdir -p "$T" "$OUT"
 [ -f "$T/tt_bio/__init__.py" ] || git --git-dir=/home/ttuser/conf-git/tt-bio-kestrel.git archive "$sha" | tar -x -C "$T" || exit 1

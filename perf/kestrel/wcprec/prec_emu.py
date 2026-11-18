@@ -16,6 +16,7 @@ HiFi3 = 1+2+3, HiFi4 = all. Accumulation float64 (fp32 dest on chip).
 """
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -96,6 +97,50 @@ class QLinear(nn.Module):
         return y.reshape(*sh[:-1], -1).to(x.dtype)   # the e2e fold runs fp32, the module sweep float64
 
 
+def q_combine(mod, arm):
+    """Triangle-multiplication einsum (`_combine_projections`, a @ b per channel) under an arm: a is in0 (srcB, the
+    activation format, blocks along the contraction), b is in1 (srcA, the weight format, blocks along its rows)."""
+    orig = type(mod)._combine_projections
+    perm = (lambda t, d: t.permute(*range(t.dim() - 3), *(t.dim() - 3 + i for i in d)))
+
+    def f(a, b):
+        if mod._outgoing:
+            a, b = perm(a, (2, 0, 1)), perm(b, (2, 1, 0))
+        else:
+            a, b = perm(a, (2, 1, 0)), perm(b, (2, 0, 1))
+        wf, af, fid = arm
+        p = fid_mm(FMT[af](a.double()), FMT[wf](b.double()), fid)
+        return perm(p, (1, 2, 0)).to(a.dtype)
+    return f
+
+
+EINSUM = "@einsum"
+
+
+def apply_map(mod, lins, assign):
+    """assign: linear name (or '<trimul>.@einsum') -> arm; returns an undo closure."""
+    undo = []
+    for n, arm in assign.items():
+        parent, _, leaf = n.rpartition(".")
+        owner = mod.get_submodule(parent) if parent else mod
+        if leaf == EINSUM:
+            owner._combine_projections = q_combine(owner, arm)
+            undo.append(lambda o=owner: o.__dict__.pop("_combine_projections"))
+        else:
+            setattr(owner, leaf, QLinear(lins[n], arm))
+            undo.append(lambda o=owner, l=leaf, m=lins[n]: setattr(o, l, m))
+    return lambda: [u() for u in undo]
+
+
+def parse_map(spec):
+    """'regex=w:a:f;regex=w:a:f' -> [(regex, arm)], first match wins."""
+    out = []
+    for item in filter(None, spec.split(";")):
+        r, _, arm = item.rpartition("=")
+        out.append((re.compile(r), tuple(arm.split(":"))))
+    return out
+
+
 def family_of(name):
     return name.split(".")[0] if "." in name else "_self"
 
@@ -152,6 +197,10 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--arms", default="")
     ap.add_argument("--families", default="", help="comma list; default every family plus 'all'")
+    ap.add_argument("--base", default="", help="today's map, 'regex=w:a:f;...' over linear names and "
+                    "'<trimul>.@einsum'; first match wins, unmatched stay float64")
+    ap.add_argument("--groups", default="", help="'name=regex;...': each group switched alone to every arm on top of "
+                    "--base (replaces the family loop); adds key 'today' = --base alone")
     ap.add_argument("--src", default=str(WC / "src/OpenDDE-beta-opendde-v2-release-rc"), help="upstream source tree")
     a = ap.parse_args()
     sys.path.insert(0, a.src)
@@ -178,6 +227,31 @@ def main():
            "floor_f64_rerun": rel_rms(base, ref), "floor_fp32_golden": rel_rms(g["output"], ref), "arms": {}}
     print(g["module"], "f64 rerun", res["floor_f64_rerun"], "fp32 golden", res["floor_fp32_golden"],
           f"{time.time() - t0:.1f}s", flush=True)
+    if a.groups:
+        names = list(lins) + [n + "." + EINSUM for n, m in mod.named_modules() if hasattr(m, "_combine_projections")]
+        base = {}
+        for n in names:
+            arm = next((arm for r, arm in parse_map(a.base) if r.search(n)), None)
+            if arm:
+                base[n] = arm
+        res["base"] = {n: ":".join(v) for n, v in base.items()}
+        undo = apply_map(mod, lins, base)
+        res["arms"]["today"] = rel_rms(run(), ref)
+        undo()
+        print("today", ["%.2e" % e for e in res["arms"]["today"]], flush=True)
+        groups = [(g.split("=", 1)[0], re.compile(g.split("=", 1)[1])) for g in filter(None, a.groups.split(";"))]
+        res["groups"] = {}
+        for gname, r in groups:
+            members = [n for n in names if r.search(n)]
+            res["groups"][gname] = members
+            for arm in arms:
+                undo = apply_map(mod, lins, {**base, **{n: arm for n in members}})
+                err = rel_rms(run(), ref)
+                undo()
+                key = f"{gname}|{':'.join(arm)}"
+                res["arms"][key] = err
+                print(key, ["%.2e" % e for e in err], flush=True)
+        want = []
     for fam in want:
         names = [n for n in lins if fam == "all" or family_of(n) == fam]
         for arm in arms:
