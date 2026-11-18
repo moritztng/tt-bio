@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 ap = argparse.ArgumentParser()
-ap.add_argument("--cases", default="ctr,p201,atom,bias,opmo,opmc")
+ap.add_argument("--cases", default="ctr,p201,atom,bias,opmo,opmc")  # p2 adds opmo2 (the served 2D / blocked view)
 ap.add_argument("--reps", type=int, default=7)
 ap.add_argument("--maxarms", type=int, default=24)
 ap.add_argument("--out", required=True)
@@ -91,11 +91,16 @@ def mm_call(blk, x, w, bias, ckc, dtype):
     return ttnn.experimental.minimal_matmul(x, w, bias_tensor=bias, compute_kernel_config=ckc, dtype=dtype, config=cfg)
 
 
-def run_case(name, shape, base, arms):
+def run_case(name, shape, base, arms, ref64=None):
     """arms: list of (label, fn). Equality against base first, then interleaved timing of base + equal arms + the
-    two fastest-looking unequal ones are timed too (for the GATED column)."""
+    two fastest-looking unequal ones are timed too (for the GATED column). ref64: the float64 product of the
+    device operands; every arm and the base then also carry rel64, their error against it."""
     ref = ttnn.to_torch(base()).float()
     rec = {"case": name, "shape": shape, "arms": {}}
+    def r64(o):
+        return float((o.double().reshape(ref64.shape) - ref64).norm() / ref64.norm().clamp_min(1e-300))
+    if ref64 is not None:
+        rec["base_rel64"] = r64(ref)
     live = [("base", base)]
     for lab, fn in arms:
         try:
@@ -104,6 +109,8 @@ def run_case(name, shape, base, arms):
             d = (o - ref)
             rel = float(d.norm() / ref.norm().clamp_min(1e-30))
             rec["arms"][lab] = {"eq": eq, "rel": rel}
+            if ref64 is not None:
+                rec["arms"][lab]["rel64"] = r64(o)
             live.append((lab, fn))
         except Exception as exc:  # noqa: BLE001  a refused program is a data point
             rec["arms"][lab] = {"err": str(exc).splitlines()[0][:160]}
@@ -135,15 +142,21 @@ def run_case(name, shape, base, arms):
         f.write(json.dumps(rec) + "\n")
 
 
-def linear_case(name, M, K, N, xdt, odt, ckc, bias=False, batch=5, base_fn=None, mmax=8):
-    x = up(torch.randn(batch, M, K, generator=g), xdt)
+def linear_case(name, M, K, N, xdt, odt, ckc, bias=False, batch=5, base_fn=None, mmax=8, view=None, f64=True):
+    """view: the shape the model hands ttnn (e.g. OPM's 2D (rows*J, K)); default [batch, M, K]."""
+    x = up(torch.randn(*(view or (batch, M, K)), generator=g), xdt)
     w = up(torch.randn(K, N, generator=g) / K ** 0.5, ttnn.bfloat16)
     bb = up(0.1 * torch.randn(1, N, generator=g), ttnn.bfloat16) if bias else None
     base = base_fn(x, w, bb) if base_fn else (lambda: T.k1_linear(x, w, bb, compute_kernel_config=ckc, dtype=odt))
     arms = [("auto", lambda: ttnn.linear(x, w, bias=bb, dtype=odt, compute_kernel_config=ckc))]
     mt, kt, nt = -(-batch * M // 32), -(-K // 32), -(-N // 32)
     arms += [(":".join(map(str, blk)), (lambda blk=blk: mm_call(blk, x, w, bb, ckc, odt))) for blk in mm_arms(mt, kt, nt, mmax)]
-    run_case(name, [batch, M, K, N, str(xdt), str(odt)], base, arms)
+    ref64 = None
+    if f64 and batch * M * K <= 2.5e8:  # the float64 operand copy stays under ~2 GB host
+        ref64 = ttnn.to_torch(x).double() @ ttnn.to_torch(w).double()
+        if bb is not None:
+            ref64 = ref64 + ttnn.to_torch(bb).double().reshape(-1)
+    run_case(name, [batch, M, K, N, str(xdt), str(odt)] + ([list(view)] if view else []), base, arms, ref64)
     for t in (x, w, bb):
         if t is not None:
             ttnn.deallocate(t)
@@ -182,6 +195,15 @@ if "opmo" in cases:
         def ofn(x, w, bb):
             return lambda: ttnn.linear(x, w, bias=bb, compute_kernel_config=TRUNK_CKC)
         linear_case("opmo", rows * J, 1024, 512, ttnn.bfloat16, ttnn.bfloat16, TRUNK_CKC, bias=True, batch=1, base_fn=ofn)
+if "opmo2" in cases:
+    # The served view: OuterProductMean flattens to one 2D call, or opm_proj_blocks row blocks, unpinned grid.
+    for rows, J in ((256, 256), (512, 512), (256, 1024)):
+        nb = T.opm_proj_blocks(rows, J)
+        view = (rows * J, 1024) if nb == 1 else (nb, rows * J // nb, 1024)
+        def ofn2(x, w, bb):
+            return lambda: ttnn.linear(x, w, bias=bb, compute_kernel_config=TRUNK_CKC)
+        linear_case("opmo2", rows * J, 1024, 512, ttnn.bfloat16, ttnn.bfloat16, TRUNK_CKC, bias=True, batch=1,
+                    base_fn=ofn2, view=view)
 if "opmc" in cases:
     for M, N, K in ((2048, 8192, 1280), (4096, 16384, 1280), (8192, 32768, 1280)):
         x = up(torch.randn(M, K, generator=g) / 30, ttnn.bfloat16)
