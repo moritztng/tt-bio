@@ -60,6 +60,16 @@ def test_builds_admitted_cells_only(tmp_path):
     assert "512 Wormhole Galaxy" in r["missing"] and "| 512 | Wormhole" not in table  # absent, never zero
     assert "lines 1, 2, 3" in (out / "EVIDENCE.md").read_text()
     assert "AICLK median 1000 MHz" in (out / "METHODS.md").read_text()
+    assert "re-time is owed" not in table  # WH at its 1000 MHz nominal is never flagged by the Blackhole floor
+
+
+def test_blackhole_dip_below_floor_is_flagged():
+    bh = {"platform": "galaxy_bh", "size": 512, "clock_min": 1062}
+    ok = {"platform": "galaxy_bh", "size": 256, "clock_min": 1200}
+    wh = {"platform": "galaxy_wh", "size": 512, "clock_min": 878}
+    assert build.clamped(bh) and not build.clamped(ok) and not build.clamped(wh)
+    assert "Blackhole at 512 tokens" in build.clamp_note([bh, ok, wh])
+    assert build.clamp_note([ok, wh]) == ""
 
 
 def test_refuses_verdict_that_disagrees_with_evidence(tmp_path):
