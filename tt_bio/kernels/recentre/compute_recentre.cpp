@@ -8,7 +8,8 @@
 //   2. that complement times PT selector tiles on the FPU (sel_t[dc, j] = 1 where 32 t + j < d), packed to c_25: the
 //      host's two ones-lane matmuls, the same operand rounding (only the complement is rounded) and exact sums of zeros
 //   3. o_t, c_t, v_t into DEST at fp32 (a bf16 v through SrcA, exact), multiply then add on the SFPU, as
-//      ttnn's fp32 multiply and add
+//      ttnn's fp32 multiply and add; with GATE the gate tile too, sigmoid_tile on it (ttnn's default SIGMOID, the
+//      b activation of the shipped gate multiply) and one more fp32 SFPU multiply
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -23,7 +24,8 @@ void kernel_main() {
     const uint32_t num_units = get_arg_val<uint32_t>(0);
     constexpr uint32_t PT = get_compile_time_arg_val(0);
     constexpr uint32_t DT = get_compile_time_arg_val(1);  // the o tile of the head that holds lane d
-    constexpr uint32_t cb_o = 0, cb_s = 1, cb_v = 2, cb_d = 24, cb_c = 25, cb_out = 16;
+    constexpr bool GATE = get_compile_time_arg_val(2) != 0;
+    constexpr uint32_t cb_o = 0, cb_s = 1, cb_v = 2, cb_g = 3, cb_d = 24, cb_c = 25, cb_out = 16;
     constexpr uint32_t ONE = 0x3f800000u;
 
     mm_init(cb_d, cb_s, cb_c);
@@ -32,6 +34,7 @@ void kernel_main() {
     for (uint32_t u = 0; u < num_units; ++u) {
         cb_wait_front(cb_o, PT);
         cb_wait_front(cb_v, PT);
+        if constexpr (GATE) cb_wait_front(cb_g, PT);
 
         cb_reserve_back(cb_d, 1);
         tile_regs_acquire();
@@ -69,10 +72,21 @@ void kernel_main() {
             copy_tile_to_dst_init_short_with_dt(cb_c, cb_v);
             copy_tile(cb_v, t, 2);
             last_a = cb_v;
+            if constexpr (GATE) {
+                copy_tile_to_dst_init_short_with_dt(cb_v, cb_g);
+                copy_tile(cb_g, t, 3);
+                last_a = cb_g;
+            }
             mul_binary_tile_init();
             mul_binary_tile(1, 2, 1);
             add_binary_tile_init();
             add_binary_tile(0, 1, 0);
+            if constexpr (GATE) {
+                sigmoid_tile_init();
+                sigmoid_tile(3);
+                mul_binary_tile_init();
+                mul_binary_tile(0, 3, 0);
+            }
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_out);
@@ -81,6 +95,7 @@ void kernel_main() {
         cb_pop_front(cb_c, PT);
         cb_pop_front(cb_o, PT);
         cb_pop_front(cb_v, PT);
+        if constexpr (GATE) cb_pop_front(cb_g, PT);
         cb_push_back(cb_out, PT);
     }
 }

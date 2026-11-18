@@ -4,7 +4,9 @@ For each (tokens, qkv dtype): o fp32 [5, 1, N, H*P] shaped like a softmax output
 sum_j w ~ 1 - 1e-3, qkv [5, 1, N, 3*H*P]. Runs the shipped composition (`AttentionPairBias._recentre`'s ops), the
 addcmul_at variant and the one-program kernel; reports bit equality against the shipped output, the max error of
 each against a float64 recentre of the same device inputs, and ms per call (50 calls, one sync) with AICLK sampled
-during. Usage (p300: TT_VISIBLE_DEVICES=<card>): python rec_check.py OUT.jsonl
+during. With --gate also dit_rec_g: the shipped recentre then the attention gate multiply (`_gate_out`'s
+`ttnn.multiply(o, g, input_tensor_b_activations=[SIGMOID])`, fp32) against the one program with the gate, float64
+reference `(o + c v) * sigmoid(g)`. Usage (p300: TT_VISIBLE_DEVICES=<card>): python rec_check.py OUT.jsonl [--gate]
 """
 import json
 import os
@@ -61,8 +63,18 @@ def shipped(o, qkv, rec_at=False):
     return out
 
 
-def kernel(o, qkv):
-    out = recentre_at(o, qkv, 2 * H * P, H, P, D, ttnn.MathFidelity.HiFi4)
+GATE = "--gate" in sys.argv
+
+
+def gated(o, qkv, g):
+    r = shipped(o, qkv)
+    out = ttnn.multiply(r, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], dtype=ttnn.float32)
+    ttnn.deallocate(r)
+    return out
+
+
+def kernel(o, qkv, g=None):
+    out = recentre_at(o, qkv, 2 * H * P, H, P, D, ttnn.MathFidelity.HiFi4, gate=g)
     assert out is not None, "recentre_at declined"
     return out
 
@@ -96,9 +108,16 @@ for N in (1024, 512):
             cref[..., h * P:h * P + D] = (1.0 - od[..., h * P + D]).unsqueeze(-1)
         ref = od + cref * v
         res = {"N": N, "qkv": str(qdt), "arch": T.arch_name()}
-        y0 = ttnn.to_torch(shipped(o, qkv)).double()
-        for name, fn in (("shipped", lambda: shipped(o, qkv)), ("rec_at", lambda: shipped(o, qkv, True)),
-                         ("rec_k", lambda: kernel(o, qkv))):
+        arms = (("shipped", lambda: shipped(o, qkv)), ("rec_at", lambda: shipped(o, qkv, True)),
+                ("rec_k", lambda: kernel(o, qkv)))
+        g = None
+        if GATE:
+            g = ttnn.from_torch(torch.randn(5, 1, N, H * P) * 3.0, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
+            ref = ref * torch.sigmoid(ttnn.to_torch(g).double())
+            res["gate"] = True
+            arms = (("shipped", lambda: gated(o, qkv, g)), ("rec_g", lambda: kernel(o, qkv, g)))
+        y0 = ttnn.to_torch(arms[0][1]()).double()
+        for name, fn in arms:
             try:
                 y = ttnn.to_torch(fn()).double()
                 ms, clk = timed(fn)
@@ -111,3 +130,5 @@ for N in (1024, 512):
         out_f.flush()
         ttnn.deallocate(o)
         ttnn.deallocate(qkv)
+        if g is not None:
+            ttnn.deallocate(g)
