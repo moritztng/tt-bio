@@ -268,7 +268,9 @@ class ControllerStore:
         A worker that asks for work is holding none, so any job still leased to it is
         one it abandoned (a respawned process under the same id, a completion that
         never arrived) and goes back in the queue now. Otherwise its heartbeats would
-        keep renewing a lease on work nobody is doing."""
+        keep renewing a lease on work nobody is doing. The one exception is a job the
+        worker names in ``finishing``: its fold is done and the worker is writing its
+        outputs on the host while the chip starts the next job, so it stays leased."""
         worker = payload["worker"]
         worker_id = worker["worker_id"]
         warm = worker.get("warm")  # run_config_hash of the weights this worker has resident
@@ -277,8 +279,10 @@ class ControllerStore:
         lease_until = now + self.lease_s
         with self._lock, self._connect() as conn:
             self._upsert_worker(conn, worker, now)
-            conn.execute("UPDATE jobs SET lease_until=0 WHERE worker_id=? AND status='running'",
-                         (worker_id,))
+            finishing = [str(j) for j in payload.get("finishing") or []]
+            conn.execute("UPDATE jobs SET lease_until=0 WHERE worker_id=? AND status='running' "
+                         f"AND job_id NOT IN ({','.join('?' * len(finishing))})",
+                         (worker_id, *finishing))
             self._fail_spent_leases(conn, now)
             # Work-conserving max-min fair share across users (owners). Devices in
             # use right now, per owner:
@@ -770,8 +774,11 @@ class ControllerClient:
     def create_run(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/runs", payload)
 
-    def lease(self, worker: dict[str, Any], batch_size: int) -> dict[str, Any]:
-        return self._request("POST", "/lease", {"worker": worker, "batch_size": batch_size})
+    def lease(self, worker: dict[str, Any], batch_size: int, finishing=()) -> dict[str, Any]:
+        payload = {"worker": worker, "batch_size": batch_size}
+        if finishing:
+            payload["finishing"] = list(finishing)
+        return self._request("POST", "/lease", payload)
 
     def event(self, run_id: str, worker_id: str, event: dict[str, Any]) -> None:
         self._request("POST", "/events", {"run_id": run_id, "worker_id": worker_id, "event": event})

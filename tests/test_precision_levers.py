@@ -19,8 +19,8 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert T.model_levers() == T.FAST_LEVERS
     assert T.model_levers(of3.NORMAL_LEVERS, of3.FAST_LEVERS) == of3.FAST_LEVERS == of3.NORMAL_LEVERS | {"dit_s16", "diffusion_bf16", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "dit_fuse", "edm_device", "ws_l1dest", "dit_kc", "dit_mask16", "triatt_ln", "dit_b8", "ws_lofi", "dit_l1"}
-    monkeypatch.setenv("TT_BIO_LEVERS", "fast")
-    assert T.model_levers(of3.NORMAL_LEVERS, of3.FAST_LEVERS) == T.FAST_LEVERS
+    monkeypatch.setenv("TT_BIO_LEVERS", "fast")   # the harness switch wins, and "fast" is this model's fast set
+    assert T.model_levers(of3.NORMAL_LEVERS, of3.FAST_LEVERS) == of3.FAST_LEVERS
     monkeypatch.setattr(T, "_FAST_MODE", False)
     monkeypatch.delenv("TT_BIO_LEVERS")
     assert T.model_levers(of3.NORMAL_LEVERS, of3.FAST_LEVERS) == of3.NORMAL_LEVERS
@@ -110,7 +110,7 @@ def test_checkpoint_entry_takes_the_modes_set(monkeypatch, tmp_path, fast):
     assert seen["levers"] == want
     monkeypatch.setenv("TT_BIO_LEVERS", "fast-lofi")
     P.Protenix.load_from_checkpoint(str(ckpt), compute_kernel_config=object(), device=object())
-    assert T.parse_levers(seen["levers"]) == T.FAST_LEVERS - {"lofi"}
+    assert T.parse_levers(seen["levers"]) == P.FAST_LEVERS - {"lofi"}
 
 
 def test_fold_runs_under_the_models_levers_and_restores():
@@ -159,7 +159,23 @@ def test_model_levers_take_the_mode_set_unless_a_harness_names_one(monkeypatch):
     monkeypatch.setenv("TT_BIO_LEVERS", "none")
     assert T.model_levers({"silu_f32"}, {"opm_b8"}) == frozenset()
     monkeypatch.setenv("TT_BIO_LEVERS", "normal-trimul_ibw")
-    assert T.model_levers((), ()) == T.NORMAL_LEVERS - {"trimul_ibw"}
+    assert T.model_levers() == T.NORMAL_LEVERS - {"trimul_ibw"}
+
+
+def test_a_named_spec_expands_normal_and_fast_to_the_models_own_sets(monkeypatch):
+    from tt_bio.opendde import BH_FAST_LEVERS, BH_NORMAL_LEVERS
+
+    x = "trimul_bres_hifi2"
+    assert x in T.LEVERS and x not in BH_NORMAL_LEVERS and BH_NORMAL_LEVERS != T.NORMAL_LEVERS
+    monkeypatch.setattr(T, "_FAST_MODE", False)
+    monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
+    assert T.model_levers(BH_NORMAL_LEVERS, BH_FAST_LEVERS) == BH_NORMAL_LEVERS
+    monkeypatch.setenv("TT_BIO_LEVERS", f"normal+{x}")
+    assert T.model_levers(BH_NORMAL_LEVERS, BH_FAST_LEVERS) == BH_NORMAL_LEVERS | {x}
+    monkeypatch.setenv("TT_BIO_LEVERS", f"fast-{next(iter(BH_FAST_LEVERS))}")
+    assert T.model_levers(BH_NORMAL_LEVERS, BH_FAST_LEVERS) < BH_FAST_LEVERS
+    monkeypatch.delenv("TT_BIO_LEVERS")
+    assert T.model_levers(BH_NORMAL_LEVERS, BH_FAST_LEVERS, spec=f"normal+{x}") == BH_NORMAL_LEVERS | {x}
 
 
 def test_trimul_levers_reach_their_kernels_only_inside_the_set():
