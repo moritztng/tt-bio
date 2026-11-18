@@ -96,9 +96,15 @@ def arm_base(xd):
     return mod(xd, add_to_input=True)
 
 
-def arm_hsplit(xd):
+def ensure_ws(xd):
+    """Build mod._ws exactly as the served path does (one throwaway call on a small x)."""
     if getattr(mod, "_ws", None) is None:
-        mod._weight_stationary(ttnn.clone(xd))          # builds mod._ws exactly as the served path does
+        o = mod._weight_stationary(ttnn.clone(xd), None)
+        assert getattr(mod, "_ws", None) is not None, "transition_ws declined: no _ws to compare against"
+        o is not None and ttnn.deallocate(o)
+
+
+def arm_hsplit(xd):
     fid = ttnn.MathFidelity.HiFi2 if mod._ws[0][0].dtype == ttnn.bfloat8_b else kcfg.math_fidelity
     return W.pair_swiglu_hsplit(xd, mod._ws, (mod.norm_weight, mod.norm_bias, 1e-5), fid,
                                 pack_silu=T.lever("ws_psilu"))
@@ -115,6 +121,7 @@ for n in [int(s) for s in A.ns.split(",")]:
     rows = torch.randperm(n * n, generator=g)[:A.rows]
     xr = xh.reshape(-1, C)[rows].float()
     ref = ref64(xr)
+    ensure_ws(up(xh[:, :32, :32]))
     rec["eligible"] = W.hsplit_eligible(up(xh[:, :32, :32]), mod._ws, (mod.norm_weight, mod.norm_bias, 1e-5))
     if not rec["eligible"]:
         print(json.dumps(rec), flush=True)
