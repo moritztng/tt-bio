@@ -7,7 +7,8 @@
 // loses a single track's per-token part. Per row tile: the KT tiles folded by SFPU adds and their 32 columns summed by
 // sfpu_reduce (REDUCE_ROW, sums in column 0) give the mean, which goes to the reader and comes back broadcast over the
 // columns (c_5); x - mean to c_3; the same for the biased variance of x - mean, whose rsqrt comes back as c_7; then
-// (x - mean) * rstd * gamma + beta, gamma and beta full fp32 tiles, packed to c_16 (rounded to nearest even for bf16).
+// (x - mean) * rstd * gamma + beta, gamma and beta full fp32 tiles (under WIN this row tile's
+// AdaLN scale and shift, so `shift + LN(x) * scale` in addcmul_at's order), packed to c_16 (rounded to nearest even for bf16).
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -23,6 +24,7 @@ constexpr uint32_t KT = get_compile_time_arg_val(0);
 constexpr uint32_t INV_K = get_compile_time_arg_val(1);   // fp32 bits of 1 / K
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(2);     // fp32 bits
 constexpr uint32_t OUT_BF16 = get_compile_time_arg_val(3);
+constexpr uint32_t WIN = get_compile_time_arg_val(4);         // AdaLN: gamma / beta are this row tile's windows
 
 constexpr uint32_t cb_x = tt::CBIndex::c_0, cb_g = tt::CBIndex::c_1, cb_b = tt::CBIndex::c_2;
 constexpr uint32_t cb_xc = tt::CBIndex::c_3, cb_s1 = tt::CBIndex::c_4, cb_m = tt::CBIndex::c_5;
@@ -67,9 +69,11 @@ ALWI void pack_one(uint32_t cb) {
 void kernel_main() {
     const uint32_t nr = get_arg_val<uint32_t>(0);
     binary_op_init_common(cb_x, cb_x, cb_out);
-    cb_wait_front(cb_g, KT);
-    cb_wait_front(cb_b, KT);
     for (uint32_t r = 0; r < nr; ++r) {
+        if (WIN || r == 0) {
+            cb_wait_front(cb_g, KT);
+            cb_wait_front(cb_b, KT);
+        }
         cb_wait_front(cb_x, KT);
         cb_reserve_back(cb_s1, 1);
         tile_regs_acquire();
@@ -121,7 +125,9 @@ void kernel_main() {
         }
         cb_pop_front(cb_xc, KT);
         cb_pop_front(cb_r, 1);
+        if (WIN || r + 1 == nr) {
+            cb_pop_front(cb_g, KT);
+            cb_pop_front(cb_b, KT);
+        }
     }
-    cb_pop_front(cb_g, KT);
-    cb_pop_front(cb_b, KT);
 }
