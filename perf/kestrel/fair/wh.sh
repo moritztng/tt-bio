@@ -15,6 +15,8 @@
 # `wh.sh <G> requeue` only queues gang G+1: job.tmpl calls it once when gang G gave up short of chips (gang.sh rc 4),
 # which never starts this leader; without it the chain died silently on 11-14 (g62).
 # Measured tree = gate/tree (or gate/tree.<size>), a shallow git clone of conf/kestrel (its sha goes on every line).
+# Harness = gate/harness when staged (run.py from a newer conf/kestrel, e.g. --stream over a pinned older tree;
+# run.py records the sha of the tt_bio it imports, never its own), else the measured tree's own perf/.
 # Files 700 (embargo).
 set -u
 K=$HOME/conf/kestrel/fair-tt/gate T=$K/tree O=$K/out G=$1 MODE=${2:-} MAXG=${MAXG:-60}
@@ -27,7 +29,7 @@ X=${SOLO:+-solo}${ST:+-stream} NC=$(echo ${CHIPS:-} | tr , " " | wc -w)
 mkdir -p $O
 # A staged tree-new (a depth-1 clone of a newer conf/kestrel) replaces the tree between gangs, never under a run;
 # the sizes measured on the old tree are re-run on the new one (verdict.py keeps the newest sha per size).
-if [ -d $K/tree-new ] && ! pgrep -f "$T/perf" >/dev/null; then
+if [ -d $K/tree-new ] && ! pgrep -f "$K/(tree|harness)/perf" >/dev/null; then
   old=$(git -C $T rev-parse --short HEAD)
   mv $T $K/tree-$old && mv $K/tree-new $T && chmod 700 $T
   for d in $O/DONE-256 $O/DONE-512 $O/DONE-1024; do [ -f $d ] && mv $d $d.$old; done
@@ -74,7 +76,8 @@ say "start size $s chips $CHIPS tree $(git -C $T rev-parse --short HEAD) session
 cd $K/inputs
 run() {  # model input size timeout out [extra...]
   local m=$1 f=$2 z=$3 tmo=$4 out=$5; shift 5
-  TT_BIO_KESTREL_CONFORMERS=$K/ccd_table.npz PYTHONPATH=$T timeout $tmo python $T/perf/mol1/fair/run.py --model $m \
+  local h=$T; [ -d $K/harness/perf ] && h=$K/harness
+  TT_BIO_KESTREL_CONFORMERS=$K/ccd_table.npz PYTHONPATH=$T timeout $tmo python $h/perf/mol1/fair/run.py --model $m \
     --input $f --size $z --chips "$CHIPS" --part wh --firmware "$(cat $K/fw)" \
     --frozen-msa --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 --out $out "$@" >> $out.log 2>&1
 }
