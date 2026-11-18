@@ -1,0 +1,146 @@
+"""Kestrel trimul module A/B: T2CM at the c_z 512 key (`trimul_t2cm_wide`) against the move back + T2 the base set runs.
+
+One TriangleMultiplication (random weights, c_z = hidden = --c) called as the pairformer calls it (add_to_input,
+pair mask), base levers = opendde.BH_NORMAL_LEVERS (Kestrel's Blackhole normal set). Arms differ only in
+trimul_tail.T2CM_WIDE: base (T2CM declines on L1), and one arm per --arms entry "P:slim" (most stage parts, single-buffered
+g / z). Per (N, variant): bit-exactness of every arm against base, served counters, AICLK sampled during the timed
+loop, and the median ms of interleaved warm synchronized calls. One JSON line per (N, variant).
+
+usage: TT_VISIBLE_DEVICES=<chip> timeout 1800 python perf/kestrel/wcfuse/t2cm_wide.py --ns 256,512,1024 --out x.jsonl
+"""
+import argparse, glob, json, os, statistics, sys, threading, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+ap = argparse.ArgumentParser()
+ap.add_argument("--ns", default="256,512,1024")
+ap.add_argument("--reps", type=int, default=9)
+ap.add_argument("--c", type=int, default=512)
+ap.add_argument("--arms", default="8:0,4:1")
+ap.add_argument("--variants", default="start,end")
+ap.add_argument("--out")
+A = ap.parse_args()
+
+from tt_bio.main import ensure_p300_mesh_descriptor
+ensure_p300_mesh_descriptor()
+import torch, ttnn
+from tt_bio import tenstorrent as T, trimul_tail as TT, opendde
+
+dev = T.get_device()
+BASE = frozenset(opendde.BH_NORMAL_LEVERS)
+WIDE = BASE | {"trimul_t2cm_wide"}
+T._LEVERS = BASE
+kcfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+    dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+C = A.c
+g = torch.Generator().manual_seed(0)
+r = lambda *s: torch.randn(*s, generator=g) / s[-1] ** 0.5  # noqa: E731
+sd = {"norm_in.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_in.bias": 0.1 * torch.randn(C, generator=g),
+      "norm_out.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_out.bias": 0.1 * torch.randn(C, generator=g),
+      "g_in.weight": r(2 * C, C), "p_in.weight": r(2 * C, C), "g_out.weight": r(C, C), "p_out.weight": r(C, C)}
+sd = {k: v.to(torch.bfloat16).float() for k, v in sd.items()}
+ARMS = [("base", None, BASE)] + [(f"p{a.split(':')[0]}{'s' if a.split(':')[1] == '1' else ''}",
+                                  (int(a.split(":")[0]), a.split(":")[1] == "1"), WIDE)
+                                 for a in A.arms.split(",") if a]
+KEY = (C // 32, C // 32)
+
+
+def aiclk():
+    out = {}
+    for f in sorted(glob.glob("/sys/class/tenstorrent/*/tt_aiclk")):
+        try:
+            out[f.split("/")[-2]] = int(open(f).read().split()[0])
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+
+class Sampler:
+    """AICLK of every visible chip every 0.2 s while the timed loop runs."""
+    def __enter__(self):
+        self.s, self.stop = [], threading.Event()
+        def loop():
+            while not self.stop.wait(0.2):
+                self.s.append(aiclk())
+        self.t = threading.Thread(target=loop, daemon=True); self.t.start()
+        return self
+
+    def __exit__(self, *a):
+        self.stop.set(); self.t.join()
+
+    def summary(self):
+        by = {}
+        for d in self.s:
+            for k, v in d.items():
+                by.setdefault(k, []).append(v)
+        return {k: {"min": min(v), "med": int(statistics.median(v)), "n": len(v)} for k, v in by.items()}
+
+
+print(json.dumps({"grid": tuple(T.COMPUTE_GRID_MAIN), "arch": str(dev.arch()), "fid": str(kcfg.math_fidelity),
+                  "c": C, "arms": [a[0] for a in ARMS], "visible": os.environ.get("TT_VISIBLE_DEVICES"),
+                  "aiclk": aiclk()}), flush=True)
+
+
+def up(t):
+    return ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def stats():
+    return {"t2": list(TT.T2_STATS), "t2cm": list(TT.T2CM_STATS), "t1": list(TT.T1_STATS)}
+
+
+def run(mod, arm, zt, m):
+    _, wide, lev = arm
+    T._LEVERS = lev
+    TT.T2CM_WIDE = {"blackhole": {KEY: wide}} if wide else {"blackhole": {}}
+    return mod(zt, m, add_to_input=True)
+
+
+bad = 0
+for n in [int(v) for v in A.ns.split(",") if v]:
+    z0 = torch.randn(1, n, n, C, generator=g).to(torch.bfloat16)
+    m = up((torch.rand(1, n, n, generator=g) > 0.1).float())
+    for var in A.variants.split(","):
+        rec = {"n": n, "variant": var}
+        try:
+            mod = T.TriangleMultiplication(var == "end", sd, kcfg, gated_move=True)
+            outs, served = {}, {}
+            for arm in ARMS:
+                s0 = stats()
+                outs[arm[0]] = ttnn.to_torch(run(mod, arm, up(z0), m)).float()
+                s1 = stats()
+                served[arm[0]] = {k: [b - a for a, b in zip(s0[k], s1[k])] for k in s0}
+            rec["served"] = served
+            ref = outs["base"]
+            rec["finite"] = all(bool(torch.isfinite(o).all()) for o in outs.values())
+            rec["bit_exact"] = {k: bool(torch.equal(o, ref)) for k, o in outs.items() if k != "base"}
+            rec["max_abs_diff"] = {k: float((o - ref).abs().max()) for k, o in outs.items() if k != "base"}
+            rec["rejects"] = {f"{k[0]}:{k[1]}": v for k, v in TT.REJECTS.items() if k[0].startswith("t2")}
+            zs = {a[0]: run(mod, a, up(z0), m) for a in ARMS}
+            ttnn.synchronize_device(dev)
+            ts = {a[0]: [] for a in ARMS}
+            with Sampler() as smp:
+                for i in range(A.reps):
+                    order = ARMS if i % 2 == 0 else ARMS[::-1]
+                    for a in order:
+                        t0 = time.perf_counter(); zs[a[0]] = run(mod, a, zs[a[0]], m); ttnn.synchronize_device(dev)
+                        ts[a[0]].append((time.perf_counter() - t0) * 1e3)
+            for z in zs.values():
+                ttnn.deallocate(z)
+            rec["ms"] = {k: round(statistics.median(v), 4) for k, v in ts.items()}
+            rec["ms_min"] = {k: round(min(v), 4) for k, v in ts.items()}
+            rec["aiclk_in_loop"] = smp.summary()
+        except Exception as e:                                                # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            rec["err"] = str(e).splitlines()[0][:300]
+        bad += "err" in rec or not all(rec.get("bit_exact", {"x": False}).values()) or not rec.get("finite", False)
+        line = json.dumps(rec)
+        print(line, flush=True)
+        if A.out:
+            with open(A.out, "a") as f:
+                f.write(line + "\n")
+    ttnn.deallocate(m)
+T._LEVERS = BASE
+sys.exit(1 if bad else 0)
