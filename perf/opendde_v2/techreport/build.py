@@ -173,11 +173,19 @@ COLS = ["size", "platform", "arm", "complexes in flight", "sha / session", "s pe
         "pred/h per $100k list", "vs DGX B200", "n", "clock MHz median (min)"]
 
 
+BH_FLOOR_MHZ = 1200  # PROTOCOL.md: a Blackhole AICLK median under 1200 MHz is a clock artifact
+
+
+def clamped(c):
+    """An admitted Blackhole cell whose AICLK dipped under the floor mid-run: its rate is understated."""
+    return c["platform"] == "galaxy_bh" and c["clock_min"] is not None and c["clock_min"] < BH_FLOOR_MHZ
+
+
 def table_rows(cs):
     for c in sorted(cs, key=lambda c: (c["size"], list(PLATFORMS).index(c["platform"]) if c["platform"] in PLATFORMS else 3)):
         yield [c["size"], c["label"], c["arm"], f"{c['batch']}{' (MPS)' if c['mps'] else ''}", c["sha"], fmt(c["s_per_pred"], 1), fmt(c["pps_chip"], 4),
                fmt(c["pps_system"], 4), fmt(c["per_usd"], 0), "" if c["ratio"] is None else f"{c['ratio']:.2f}x",
-               c["n"], "" if c["clock"] is None else f"{c['clock_kind']} {c['clock']:.0f} ({c['clock_min']:.0f})"]
+               c["n"], "" if c["clock"] is None else f"{c['clock_kind']} {c['clock']:.0f} ({c['clock_min']:.0f}){'*' if clamped(c) else ''}"]
 
 
 def missing(verdict, cs):
@@ -213,7 +221,7 @@ def write_table(out, verdict, cs, systems, quality):
           "charge described in METHODS.md; the rate before the charge is in EVIDENCE.md.", "",
           "| " + " | ".join(COLS) + " |", "|" + "---|" * len(COLS)]
     md += ["| " + " | ".join(str(x) for x in r) + " |" for r in rows]
-    md += [x for x in [batch_note(cs)] if x]
+    md += [x for x in [batch_note(cs), clamp_note(cs)] if x]
     md += ungraded_note(verdict)
     miss = missing(verdict, cs)
     if miss:
@@ -229,6 +237,15 @@ def batch_note(cs):
         return ""
     return ("\nTenstorrent at one complex per chip at " + ", ".join(map(str, s)) + " tokens; its multi-complex batch "
             "is still being measured, while the B200 is already at its best.")
+
+
+def clamp_note(cs):
+    s = sorted(c["size"] for c in cs if clamped(c))
+    if not s:
+        return ""
+    return (f"\n\\* Blackhole at {', '.join(map(str, s))} tokens: the AICLK median cleared the {BH_FLOOR_MHZ} MHz floor, "
+            "so the run is admitted, but the clock dipped below it during the run (minimum in brackets). These rates "
+            "are understated and a re-time is owed.")
 
 
 def ungraded_note(verdict):
@@ -325,7 +342,7 @@ def write_methods(out, verdict, cs, systems, protocol, quality):
         hw.append(
             f"Blackhole: one Blackhole chip on a {bh[0]['board']} board (firmware {bh[0]['firmware']}), standing for "
             f"one of the {pb['accelerators']} chips of a Blackhole Galaxy, which is built from the same chip; AICLK "
-            f"median {', '.join(sorted({f'{c['clock']:.0f}' for c in bh}))} MHz during the runs, runs below 1200 MHz "
+            f"median {', '.join(sorted({f'{c['clock']:.0f}' for c in bh}))} MHz during the runs, runs below {BH_FLOOR_MHZ} MHz "
             f"discarded. Priced at ${pb['price_usd']:,.0f} for {pb['accelerators']} chips ({pb['price_kind']}).")
     if gpu:
         hw.append(
