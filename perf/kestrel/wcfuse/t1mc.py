@@ -3,7 +3,8 @@
 One TriangleMultiplication (random weights, c_z = hidden = --c) called as the pairformer calls it (add_to_input,
 pair mask), levers = opendde.BH_NORMAL_LEVERS (Kestrel's Blackhole normal set) minus trimul_t1_3g. Arms (--arms):
 base, t1mc (T1_MCAST holds this key), 3g (+trimul_t1_3g: T1 may hold 3 GiB of outputs, which c_z 512 needs at 1024
-tokens), 3g_mc (both). Per (N, variant): bit-exactness against base, served counters (t1mc == t1[0] when the
+tokens), 3g_mc (both), gx (+trimul_t1_gx: T1 one channel group at a time where whole T1 declines; must equal 3g
+where both serve). Per (N, variant): bit-exactness against base, served counters (t1mc == t1[0] when the
 multicast engaged), T1 decline reasons, AICLK sampled during the timed loop, and the median ms of interleaved warm
 synchronized calls. One JSON line per (N, variant).
 
@@ -43,7 +44,8 @@ T1KEY = (C // 32, 2 * C // 32, C // 32)
 T1MC0 = dict(TT.T1_MCAST)
 
 
-KNOWN = {"t1mc": (BASE, True), "3g": (BASE | {"trimul_t1_3g"}, False), "3g_mc": (BASE | {"trimul_t1_3g"}, True)}
+KNOWN = {"t1mc": (BASE, True), "3g": (BASE | {"trimul_t1_3g"}, False), "3g_mc": (BASE | {"trimul_t1_3g"}, True),
+         "gx": (BASE | {"trimul_t1_gx"}, False)}
 ARMS = [("base", BASE, False)] + [(a, *KNOWN[a]) for a in A.arms.split(",") if a]
 
 
@@ -117,6 +119,9 @@ for n in [int(v) for v in A.ns.split(",") if v]:
             rec["finite"] = all(bool(torch.isfinite(o).all()) for o in outs.values())
             rec["bit_exact"] = {k: bool(torch.equal(o, ref)) for k, o in outs.items() if k != "base"}
             rec["max_abs_diff"] = {k: float((o - ref).abs().max()) for k, o in outs.items() if k != "base"}
+            if "3g" in outs and "gx" in outs:   # same T1 tiles, grouped: gx must equal 3g where both serve
+                rec["gx_vs_3g"] = {"equal": bool(torch.equal(outs["gx"], outs["3g"])),
+                                   "max_abs": float((outs["gx"] - outs["3g"]).abs().max())}
             rec["rejects"] = {f"{k[0]}:{k[1]}": v for k, v in TT.REJECTS.items() if k[0][:2] in ("t1", "t2")}
             rec["t1_why"] = dict(TT.T1_WHY)
             zs = {a[0]: run(mod, a, up(z0), m) for a in ARMS}
