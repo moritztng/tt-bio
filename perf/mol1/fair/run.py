@@ -13,6 +13,12 @@ A round: every chip starts one prediction (the input on its own seed) at one bar
 predictions / wall_s and the gate divides it by `chips`. The first round per process compiles and is
 `"kind":"cold"`; then `--rounds` warm rounds (protocol: >= 5), up to `--max-attempts` to get that many clean.
 
+`--stream` times the chips free-running instead, the way the B200's K>1 rungs are timed (Kestrel PROTOCOL section 10,
+D-ko-327): after the cold round, one start for all chips, then each chip folds `--rounds` warm predictions back to back
+with no barrier. Each chip gets one line, its rate = folds / (its last output - the start), and its clock is read over
+its own stretch only. `predictions_per_s` on that line is chips x that rate, so dividing by `chips` gives the chip, as
+for a round. Every line says `timing: lockstep|stream`; a verdict never mixes the two in one cell.
+
 Sampled during each round, never at a boundary: AICLK per chip at 1 Hz (`perf/clocksample.py`; a chip under its
 arch floor discards the round as `clock_artifact`), foreign CPU and foreign device holders (`perf/fairbox.py`).
 With `--part p150a` a foreign holder or more than `--max-foreign-cores` discards the round; on a Wormhole Galaxy
@@ -125,10 +131,11 @@ def chip_main(chip, a, barrier, results):
         results.put({"chip": chip, "phase": "error", "error": f"{type(exc).__name__}: {str(exc)[:600]}"})
         barrier.abort()
         return
-    for i in range(1 + a.max_attempts):
+    for i in range(1 + (a.rounds if a.stream else a.max_attempts)):
         seed = a.seed + 1000 * a.chips.index(chip) + i
         try:
-            barrier.wait()
+            if i <= 1 or not a.stream:  # streamed: the cold round, then one start for every warm fold
+                barrier.wait()
         except Exception:  # noqa: BLE001 -- the parent ended the run
             return
         sdir = out / f"r{i}-s{seed}"
@@ -200,6 +207,8 @@ def main():
     ap.add_argument("--frozen-msa", action="store_true",
                     help="the input JSON's precomputed MSAs are the only source; nothing is searched (Kestrel PROTOCOL)")
     ap.add_argument("--size", type=int, help="the protocol's size label; default the number ending --input's name")
+    ap.add_argument("--stream", action="store_true",
+                    help="free-running: each chip folds --rounds warm predictions back to back, one line per chip")
     a = ap.parse_args()
     a.work = a.work or (WORK if a.model == "mol1" else None)
     a.chips = [int(c) for c in a.chips.split(",")]
@@ -216,7 +225,7 @@ def main():
     os.environ["TT_VISIBLE_DEVICES"] = ",".join(map(str, sorted(a.chips)))  # tt-smi then lists exactly these chips
     sha, dirty = git("rev-parse", "HEAD"), bool(git("status", "--porcelain", "--untracked-files=no"))
     base = {"model": a.model, "protocol_work": a.work, "arm": a.arm, "part": a.part, "host": a.host, "chips": len(a.chips),
-            "chip_ids": a.chips, "batch": 1, "cli_extra": a.cli_extra,
+            "chip_ids": a.chips, "batch": 1, "cli_extra": a.cli_extra, "timing": "stream" if a.stream else "lockstep",
             "msa": "frozen" if a.frozen_msa else "cli", "checkpoint": a.checkpoint and Path(a.checkpoint).name, "sha": sha, "tree_dirty": dirty, "firmware": a.firmware,
             "board_type": board_type() if a.part in ("p150a", "p300c") else None, "input": a.input, "raw": str(out)}
 
@@ -248,36 +257,14 @@ def main():
     if short:  # the no-cheat rule is checked, not assumed
         emit({"kind": "error", "why": f"work_mismatch: run config {short} (configured, protocol)"})
         sys.exit(4)
-    good = 0
-    for i in range(1 + a.max_attempts):
-        kind = "cold" if i == 0 else "warm"
-        waited, loud = 0, None
-        if gated:
-            waited, loud, _ = Contention.wait_quiet(a.max_foreign_cores, timeout=a.quiet_timeout)
-        with clocksample.during(period=1.0) as clk, Contention() as con:
-            barrier.wait()
-            start = time.time()
-            rs = [results.get(timeout=7200) for _ in a.chips]
-        wall = max(r["t1"] for r in rs) - start
-        cs = clk.summary()
-        aiclk = {c: (cs.get(k) or {}).get("median") for k, c in enumerate(sorted(a.chips))}
-        floor = clocksample.clock_floor_mhz()
-        rec = {"kind": kind, "phase": "compile" if i == 0 else "measure", "round": i,
-               "size": size or rs[0]["tokens"], "tokens": rs[0]["tokens"], "predictions": len(rs), "wall_s": round(wall, 3),
-               "predictions_per_s": round(len(rs) / wall, 6), "work": work, "seed": [r["seed"] for r in rs],
-               "per_chip": [{k: r[k] for k in ("chip", "seed", "err", "finite", "samples", "coords_sha256",
-                                               "plddt", "ptm", "iptm", "struct_dir")}
-                            | {"wall_s": round(r["t1"] - start, 3)} for r in rs],
-               "aiclk_mhz": statistics.median(v for v in aiclk.values() if v) if any(aiclk.values()) else None,
-               "aiclk_per_chip": aiclk, "aiclk_min_mhz": min((s["min"] for s in cs.values()), default=None),
-               "aiclk_samples": min((s["n"] for s in cs.values()), default=0),
-               "host_load_per_core_median": round(statistics.median(clk.load), 3) if clk.load else None,
-               **con.summary(), "quiet_wait_s": waited}
+    def judge(rec, rs, aiclk, con, waited, loud):
+        """The round's discard reasons, or none; rs are the folds it covers, aiclk {chip: median MHz}."""
         why = [f"error on chip {r['chip']}: {r['err']}" for r in rs if r["err"]]
         why += [f"non-finite on chip {r['chip']}" for r in rs if not r["err"] and not r["finite"]]
         n = (a.work or {}).get("diffusion_samples")
         why += [f"samples {r['samples']} on chip {r['chip']}, protocol {n}" for r in rs
                 if n and not r["err"] and r["samples"] != n]
+        floor = clocksample.clock_floor_mhz()
         low = {c: m for c, m in aiclk.items() if m is None or m < floor}
         if low:
             why.append(f"clock_artifact: AICLK {low} < {floor} MHz")
@@ -289,19 +276,81 @@ def main():
             rec["quiet_wait_foreign_cores"] = loud
         if why:
             rec["discard"] = "; ".join(why)
-        elif kind == "warm":
+        return not why
+
+    fold_keys = ("chip", "seed", "err", "finite", "samples", "coords_sha256", "plddt", "ptm", "iptm", "struct_dir")
+    good = 0
+    for i in range(1 + (0 if a.stream else a.max_attempts)):
+        kind = "cold" if i == 0 else "warm"
+        waited, loud = 0, None
+        if gated:
+            waited, loud, _ = Contention.wait_quiet(a.max_foreign_cores, timeout=a.quiet_timeout)
+        with clocksample.during(period=1.0) as clk, Contention() as con:
+            barrier.wait()
+            start = time.time()
+            rs = [results.get(timeout=7200) for _ in a.chips]
+        wall = max(r["t1"] for r in rs) - start
+        cs = clk.summary()
+        aiclk = {c: (cs.get(k) or {}).get("median") for k, c in enumerate(sorted(a.chips))}
+        rec = {"kind": kind, "phase": "compile" if i == 0 else "measure", "round": i,
+               "size": size or rs[0]["tokens"], "tokens": rs[0]["tokens"], "predictions": len(rs), "wall_s": round(wall, 3),
+               "predictions_per_s": round(len(rs) / wall, 6), "work": work, "seed": [r["seed"] for r in rs],
+               "per_chip": [{k: r[k] for k in fold_keys} | {"wall_s": round(r["t1"] - start, 3)} for r in rs],
+               "aiclk_mhz": statistics.median(v for v in aiclk.values() if v) if any(aiclk.values()) else None,
+               "aiclk_per_chip": aiclk, "aiclk_min_mhz": min((s["min"] for s in cs.values()), default=None),
+               "aiclk_samples": min((s["n"] for s in cs.values()), default=0),
+               "host_load_per_core_median": round(statistics.median(clk.load), 3) if clk.load else None,
+               **con.summary(), "quiet_wait_s": waited}
+        if judge(rec, rs, aiclk, con, waited, loud) and kind == "warm":
             good += 1
         emit(rec)
         if any(r["err"] for r in rs) and i == 0:
             break
         if good >= a.rounds:
             break
+    need = a.rounds
+    if a.stream and not any(r["err"] for r in rs):
+        need, good = len(a.chips), stream(a, barrier, results, emit, judge, size, work, fold_keys)
     barrier.abort()
     for p in procs:
         p.join(timeout=60)
     emit({"kind": "summary", "clean": good, "rounds_tried": i})
-    if good < a.rounds:
-        sys.exit(5)  # too few clean rounds: a gate's control must not read this as a pass
+    if good < need:
+        sys.exit(5)  # too few clean rounds (streamed: chips): a gate's control must not read this as a pass
+
+
+def stream(a, barrier, results, emit, judge, size, work, fold_keys):
+    """The warm folds free-running (--stream): one start, then every chip folds --rounds predictions back to back.
+    One line per chip; returns how many chips came out clean."""
+    order = sorted(a.chips)
+    waited, loud = 0, None
+    if a.part == "p150a":
+        waited, loud, _ = Contention.wait_quiet(a.max_foreign_cores, timeout=a.quiet_timeout)
+    with clocksample.during(period=1.0) as clk, Contention() as con:
+        barrier.wait()
+        start = time.time()
+        rs = [results.get(timeout=7200) for _ in range(a.rounds * len(a.chips))]
+    folds = {c: sorted((r for r in rs if r["chip"] == c), key=lambda r: r["t1"]) for c in a.chips}
+    end = {c: f[-1]["t1"] for c, f in folds.items()}
+    cs = clk.summary(windows={order.index(c): (start, end[c]) for c in a.chips})
+    shared = {"host_load_per_core_median": round(statistics.median(clk.load), 3) if clk.load else None,
+              **con.summary(), "quiet_wait_s": waited, "stream_wall_s": round(max(end.values()) - start, 3)}
+    good = 0
+    for k, c in enumerate(a.chips):
+        s, wall = cs.get(order.index(c)) or {}, end[c] - start
+        rate = a.rounds / wall
+        rec = {"kind": "warm", "phase": "measure", "round": k, "size": size or folds[c][0]["tokens"],
+               "tokens": folds[c][0]["tokens"], "folds": a.rounds, "chip": c, "chip_wall_s": round(wall, 3),
+               "predictions": len(a.chips), "wall_s": round(1 / rate, 3),
+               "predictions_per_s": round(len(a.chips) * rate, 6), "chip_predictions_per_s": round(rate, 6),
+               "work": work, "seed": [r["seed"] for r in folds[c]],
+               "per_chip": [{x: r[x] for x in fold_keys} | {"wall_s": round(r["t1"] - r["t0"], 3),
+                                                            "end_s": round(r["t1"] - start, 3)} for r in folds[c]],
+               "aiclk_mhz": s.get("median"), "aiclk_per_chip": {c: s.get("median")},
+               "aiclk_min_mhz": s.get("min"), "aiclk_samples": s.get("n", 0), **shared}
+        good += judge(rec, folds[c], {c: s.get("median")}, con, waited, loud)
+        emit(rec)
+    return good
 
 
 if __name__ == "__main__":

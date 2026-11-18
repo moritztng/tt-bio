@@ -9,6 +9,9 @@
 # `wh.sh <G> solo` is for a chip set JapanFold will not recall (a reserve, or chips flocked by hand): each session runs
 # all NEED rounds between its two controls and the leader runs the next size itself instead of queueing a gang. WH_SIZES
 # limits which sizes this box runs (default all three).
+# TIMING=stream (D-ko-327, PROTOCOL s10 "Free-running rate") times the Kestrel leg free-running: run.py --stream, each
+# chip folds >= 5 predictions back to back, one line per chip; a size is DONE-<s>[-solo]-stream once one session on this
+# tree has every chip clean. The controls stay lockstep rounds; they only measure the box's drift.
 # `wh.sh <G> requeue` only queues gang G+1: job.tmpl calls it once when gang G gave up short of chips (gang.sh rc 4),
 # which never starts this leader; without it the chain died silently on 11-14 (g62).
 # Measured tree = gate/tree (or gate/tree.<size>), a shallow git clone of conf/kestrel (its sha goes on every line).
@@ -19,7 +22,8 @@ SOLO=; [ "$MODE" = solo ] && SOLO=solo
 SIZES=${WH_SIZES:-256 512 1024}  # a box can be given a subset (a 2-chip reserve per size, 11-12)
 # A solo leg keeps its own DONE-<s>-solo marker and counts only rounds of its own chip count: on 11-13 a 2-chip
 # reserve sharing out/ with the 8-chip pool wrote DONE-1024 from its 7 rounds and stopped the pool chain.
-X=${SOLO:+-solo} NC=$(echo ${CHIPS:-} | tr , " " | wc -w)
+ST=; [ "${TIMING:-lockstep}" = stream ] && ST=--stream
+X=${SOLO:+-solo}${ST:+-stream} NC=$(echo ${CHIPS:-} | tr , " " | wc -w)
 mkdir -p $O
 # A staged tree-new (a depth-1 clone of a newer conf/kestrel) replaces the tree between gangs, never under a run;
 # the sizes measured on the old tree are re-run on the new one (verdict.py keeps the newest sha per size).
@@ -79,24 +83,26 @@ case $s in 256) KR=5 ;; 512) KR=2 ;; *) KR=1 ;; esac
 [ $s = 1024 ] && TMO=4000 || TMO=2400
 # solo 1024 = cold + NEED rounds: 1355 + 6 x 1291 s on .112 (11-12, fp32 diffusion), 8400 s cut the 6th round
 [ -n "$SOLO" ] && { KR=$NEED; [ $s = 1024 ] && TMO=10200 || TMO=4200; }
+[ -n "$ST" ] && { KR=5 NEED=$NC; [ $s = 1024 ] && TMO=10200 || TMO=4200; }  # cold + 5 folds per chip, one session
 # clean pooled rounds of size $1 on this tree in sessions whose two controls both measured
-pooled() { python3 - "$O" "$1" "$sha" "$NC" <<'PY'
+pooled() { python3 - "$O" "$1" "$sha" "$NC" "${ST:+stream}" <<'PY'
 import json, sys
 from pathlib import Path
-o, s, sha, nc = sys.argv[1:]
+o, s, sha, nc, tm = sys.argv[1:]
 def lines(p):
     p = Path(p, "runs.jsonl")
     return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
 n = 0
 for k in Path(o).glob(f"g*/kestrel-{s}-pool"):
     ctl = [any(r.get("phase") == "measure" for r in lines(k.parent / f"opendde-512-{x}")) for x in "ab"]
-    n += all(ctl) * sum(r.get("phase") == "measure" and r.get("sha") == sha and r.get("chips") == int(nc) for r in lines(k))
+    n += all(ctl) * sum(r.get("phase") == "measure" and r.get("sha") == sha and r.get("chips") == int(nc)
+                        and r.get("timing", "lockstep") == (tm or "lockstep") and "discard" not in r for r in lines(k))
 print(n)
 PY
 }
 run opendde $c 512 1200 $S/opendde-512-a --rounds 1 --max-attempts 2; ra=$?
 if [ $ra = 0 ] && grep -q '"phase": "measure"' $S/opendde-512-a/runs.jsonl 2>/dev/null; then
-  run kestrel $f $s $TMO $S/kestrel-$s-pool --rounds $KR --max-attempts $((KR+1)) --checkpoint $K/opendde_v2_rc_bf16.pt; rk=$?
+  run kestrel $f $s $TMO $S/kestrel-$s-pool --rounds $KR --max-attempts $((KR+1)) --checkpoint $K/opendde_v2_rc_bf16.pt $ST; rk=$?
   run opendde $c 512 1200 $S/opendde-512-b --rounds 1 --max-attempts 2; rb=$?
   n=$(pooled $s)
   say "size $s rc control-a $ra kestrel $rk control-b $rb, pooled rounds $n of $NEED"
