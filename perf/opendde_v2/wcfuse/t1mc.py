@@ -124,7 +124,9 @@ for n in [int(v) for v in A.ns.split(",") if v]:
     # z at 2^-6 scale (exact in bf16; the input LayerNorm makes the update scale-free), so the bf16 rounding of
     # z + update stays well under the update and rel_rms reads the module's own error
     z0 = (torch.randn(1, n, n, C, generator=g) * 2.0 ** -6).to(torch.bfloat16)
-    mh = (torch.rand(1, n, n, generator=g) > 0.1).float()
+    nv = n - n // 16   # a padded bucket: the last n/16 tokens invalid, the pair mask their outer product
+    v = (torch.arange(n) < nv).float()
+    mh = (v[:, None] * v[None, :])[None]
     m = up(mh)
     for var in A.variants.split(","):
         rec = {"n": n, "variant": var}
@@ -143,7 +145,8 @@ for n in [int(v) for v in A.ns.split(",") if v]:
             rec["max_abs_diff"] = {k: float((o - ref).abs().max()) for k, o in outs.items() if k != "base"}
             if n <= A.ref_max:   # the update each arm added to z, against float64 (bf16 z + update is the floor)
                 u64 = reference(z0, mh, var == "end")
-                rec["rel_rms_f64"] = {k: float(((o.double() - z0.double()) - u64).pow(2).mean().sqrt()
+                u64 = u64[:, :nv, :nv]   # valid rows only, as perf/spd_trimul/bench.py reads it
+                rec["rel_rms_f64"] = {k: float(((o.double() - z0.double())[:, :nv, :nv] - u64).pow(2).mean().sqrt()
                                                 / u64.pow(2).mean().sqrt()) for k, o in outs.items()}
                 rec["update_rms"] = float(u64.pow(2).mean().sqrt())
             if "3g" in outs and "gx" in outs:   # same T1 tiles, grouped: gx must equal 3g where both serve
