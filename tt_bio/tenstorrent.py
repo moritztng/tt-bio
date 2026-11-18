@@ -898,6 +898,8 @@ _FAST_MODE = False
 #   dit_step_mm     the token DiT's step linears (`DitLowp.linear`) on minimal_matmul with the blocks measured at Protenix-v2's
 #                   shapes (`_DIT_STEP_MM`, Wormhole): 1.12-1.18x (fp32 accumulation, K block 1) and 1.04-1.35x (bfp8 HiFi2), lower
 #                   float64 error than the site at every shape (spd-m-protenix dms). Other shapes keep their program.
+#                   Blackhole (`_DIT_STEP_MM_BH`, fp32 accumulation only, picked per M): a 768-wide token DiT's
+#                   linears, -6..-29 % a call where an arm beat ttnn's program. In no Blackhole set (GATED).
 #   dit_shard       the token DiT's conditioned transition (Boltz-2) with its three [N, 2D] hidden products
 #                   block-sharded in L1 (`_dit_transition_sharded`); the adaLN before it and the gate after it as before.
 #   dit_fc123g      under dit_shard, the three hidden products and both multiplies as one fc12g pass over the
@@ -3283,11 +3285,30 @@ class DitLowp(NamedTuple):
 _DIT_STEP_MM = {(True, 24, 96): (4, 1, 16, 1, 4), (True, 24, 48): (4, 1, 8, 1, 4), (True, 48, 24): (2, 1, 4, 1, 4),
                 (True, 24, 24): (2, 1, 4, 1, 4), (False, 24, 96): (2, 4, 16, 2, 4), (False, 24, 48): (2, 4, 8, 2, 4),
                 (False, 48, 24): (2, 4, 4, 2, 4), (False, 24, 24): (2, 4, 4, 2, 4)}
+# Blackhole, fp32 accumulation only (K block 2 has no wrong pixel there): (K tiles, N tiles) -> ((min M tiles, block),
+# ...), the last row whose M floor the call reaches serves. Fastest arm per M on a 768-wide token DiT, 5 samples of
+# 512 / 1024 / 2048 rows (op_probe mm16, qb2 dlin-1118T1050); a shape or M where no arm beat ttnn's program keeps
+# it. Same float64 error as that program, not torch.equal to it (GATED).
+_DIT_STEP_MM_BH = {(24, 96): ((0, (4, 2, 16, 2, 2)), (160, (8, 2, 4, 2, 2))), (24, 48): ((320, (8, 2, 8, 2, 2)),),
+                   (48, 24): ((0, (4, 2, 4, 1, 4)),), (32, 24): ((160, (4, 2, 4, 1, 4)),),
+                   (24, 32): ((320, (8, 2, 4, 1, 4)),)}
+
+
+def _dit_step_mm_block(k1, mt, kt, nt):
+    if is_wormhole():
+        return _DIT_STEP_MM.get((k1, kt, nt))
+    blk = None
+    for floor, b in _DIT_STEP_MM_BH.get((kt, nt), ()) if k1 else ():
+        if mt >= floor:
+            blk = b
+    return blk
+
+
 def _dit_step_mm(x, w, bias, lp, dtype, activation):
     """`DitLowp.linear` on minimal_matmul (`dit_step_mm`), or None where no block was measured (a fused activation
     was not)."""
-    blk = (_DIT_STEP_MM.get((lp.k1, int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32))
-           if is_wormhole() and activation is None else None)
+    blk = (_dit_step_mm_block(lp.k1, prod(x.padded_shape[:-1]) // 32, int(w.padded_shape[-2]) // 32,
+                              int(w.padded_shape[-1]) // 32) if activation is None else None)
     if blk is None:
         return None
     m, k, n, sh, sw = blk
