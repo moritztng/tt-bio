@@ -2756,17 +2756,37 @@ class ConfidenceHead:
         return self.confidence_device_samples(s_inputs, s_trunk, z_base_dev, [coords], feats)[0]
 
     def confidence_device_samples(self, s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits=False):
-        """`confidence_device` for each of `coords`. Each sample's logits are read off the chip as
-        soon as it has them, and their untilize and post-processing (softmaxes, pTM/ipTM) run on
-        the host lane while the chip computes the next sample instead of between them. Same values
-        in the same order; only the host work moves."""
-        confs = []
-        for c in coords:
-            logits = self._confidence_device_logits(s_inputs, s_trunk, z_base_dev, c, feats)
+        """`confidence_device` for each of `coords`. Sample k+1 is enqueued before sample k is read,
+        so the chip computes the next sample while the host waits for, and copies off, this one's
+        logits (the read blocks until the chip reaches it); their untilize and post-processing
+        (softmaxes, pTM/ipTM) run on the host lane. The chip runs the same ops in the same order,
+        so every value is unchanged. The held sample's logits (384 bytes per token pair at 64 bins
+        and 4 x 16 heads) sit beside the next sample's pairformer, so this only happens when z_base
+        is on the chip and they fit an eighth of `concat_host_bytes()` (~1450 tokens on a p150a,
+        ~720 on Wormhole); otherwise each sample is read before the next starts."""
+        confs, held = [], None
+        N = int(s_trunk.shape[0])
+        per_pair = 2 * self._w["linear_no_bias_pae.weight"].shape[0] + len(self._bias_scale) * \
+            self._w["pairformer_stack.blocks.0.attention_pair_bias.linear_nobias_z.weight"].shape[0]
+        overlap = (not isinstance(z_base_dev, torch.Tensor)
+                   and 2 * N * N * per_pair <= _T.concat_host_bytes() // 8)   # bf16 pae, pde, block biases
+
+        def collect(logits):
             reads = [hostlane.read(t) for t in logits]
             for t in logits:
                 ttnn.deallocate(t)
             confs.append(hostlane.submit(self._postprocess_read, reads, self._dev_res["s_t_h"], feats, keep_logits))
+
+        for c in coords:
+            logits = self._confidence_device_logits(s_inputs, s_trunk, z_base_dev, c, feats)
+            if held is not None:
+                collect(held)
+            held = logits
+            if not overlap:
+                collect(held)
+                held = None
+        if held is not None:
+            collect(held)
         return [f.result() for f in confs]
 
     def _pair_embed(self, z_base, rc, dist):
@@ -3654,12 +3674,20 @@ class Protenix:
             return None
         return hostlane.submit(lambda: ch.z_base_host(s_inputs, z_trunk.result()))
 
-    def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False):
+    def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False, distogram=False):
         """One confidence dict per sample in `coords`: on the device when `_confidence_start` gave
         a z_base, else the host heads. `z_trunk` is a host-lane Future of the trunk pair.
         keep_logits adds each sample's pae/pde/plddt logits and the fold's distogram contact
-        probabilities, everything the upstream output writer needs."""
+        probabilities, everything the upstream output writer needs; distogram adds the distogram
+        logits themselves. Both read one distogram, computed on the host lane ahead of the samples'
+        post-processing, so it runs while the chip computes them."""
         ch = self.confidence_head
+        dist = None
+        if keep_logits or distogram:
+            dist = hostlane.submit(lambda: self.distogram_logits(z_trunk.result()))
+            if keep_logits:
+                from .protenix_output import contact_probs
+                contact = hostlane.submit(lambda: contact_probs(dist.result(), grid=self.distogram_grid))
         if z_base is None:
             confs = ch.confidence_samples(s_inputs, s_trunk, z_trunk.result(), coords, feats, keep_logits)
         else:
@@ -3668,11 +3696,11 @@ class Protenix:
                 confs = ch.confidence_device_samples(s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits)
             finally:
                 ch.drop_device_resident()
-        if keep_logits:
-            from .protenix_output import contact_probs
-            contact = contact_probs(self.distogram_logits(z_trunk.result()), grid=self.distogram_grid)
-            for c in confs:
-                c["contact_probs"] = contact
+        for c in confs:
+            if keep_logits:
+                c["contact_probs"] = contact.result()
+            if distogram:
+                c["distogram"] = dist.result()
         return confs
 
     def distogram_logits(self, z_trunk):
