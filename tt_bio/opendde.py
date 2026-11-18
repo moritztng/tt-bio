@@ -952,18 +952,12 @@ class OpenDDE:
             # Residue-axis confidence (select_pair_output_branch(pair_output_space="residue")):
             # s_inputs/s_trunk/z_trunk are the step-1 pre-expansion tensors, `feats` the
             # original residue-level dict -- identical call shape to Protenix.fold's.
+            # distogram: upstream's DistogramHead on the same residue-axis trunk pair
+            # (compute_distogram_contact_probs reads select_pair_output_branch's pair_z), one
+            # [N, N, 96] for every sample, the same logits the contact probabilities read. It reads
+            # the trunk and writes nothing back, so no coordinate depends on whether it ran.
             confs = P._confidences(s_inputs, s_trunk, hostlane.done(z_trunk), z_base, list(coords), feats,
-                                   keep_logits=return_logits)  # upstream's output layout reads these
-            if distogram:
-                # Upstream's DistogramHead on the same residue-axis trunk pair
-                # (compute_distogram_contact_probs reads select_pair_output_branch's pair_z):
-                # L(z) + L(z).T, one [N, N, 96] for every sample. It reads the trunk and writes
-                # nothing back, so no coordinate depends on whether it ran.
-                import torch.nn.functional as F
-                d = F.linear(z_trunk.float(), self._shared["distogram_head.linear.weight"].float(),
-                             self._shared["distogram_head.linear.bias"].float())
-                d = d + d.transpose(0, 1)
-                for c in confs:
-                    c["distogram"] = d
+                                   keep_logits=return_logits,  # upstream's output layout reads these
+                                   distogram=distogram)
             return coords, (confs[0] if n_sample == 1 else confs)
         return coords
