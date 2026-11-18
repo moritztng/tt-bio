@@ -795,8 +795,9 @@ _FAST_MODE = False
 #   opm_jd          the OPM contracts against b in (j d) row order, so z's tile (i, j) is pair (i, j)'s [c, d]
 #                   block and one data-movement kernel (opm_relayout) lays it out for the projection in place of
 #                   the 4-op chain. Moves bytes only: bit-exact. C = D = 32 and J a whole number of tiles.
-#   dit_hifi2       a bf16 token DiT's linears (OpenFold3's `--fast` stack) at HiFi2 instead of the model's
-#                   fidelity, fp32 accumulation kept. Boltz-2 / BoltzGen's token DiT takes it through
+#   dit_hifi2       a bf16 token DiT's linears (OpenFold3's `--fast` stack), and an fp32 DiT's bf16-operand
+#                   linears under `dit_mm16` (`dit_lowp`), at HiFi2 instead of the model's fidelity, fp32
+#                   accumulation kept. Boltz-2 / BoltzGen's token DiT takes it through
 #                   `Module.compute_kernel_config`, so its layer norms and modulation run at HiFi2 too. On a Galaxy chip they are math-bound at HiFi4 (768 x 3072:
 #                   107 us, ~23 TF/s at 1000 MHz) and take 2.5 s of the 512-token fold.
 #   dit_qsplit      `_sdpa32` / `_sdpa32_fused` (the token DiT's attention) take the q chunk that puts the fewest
@@ -1701,6 +1702,10 @@ def trunk_compute_kernel_config(base):
     if fid not in _MATH_FIDELITIES:
         raise ValueError(f"TT_BIO_TRUNK_MATH_FIDELITY must be one of {sorted(_MATH_FIDELITIES)}, "
                          f"got {fid!r}")
+    return _with_fidelity(base, fid)
+
+
+def _with_fidelity(base, fid):
     cfg = type(base)(
         math_fidelity=getattr(ttnn.MathFidelity, _MATH_FIDELITIES[fid]),
         math_approx_mode=base.math_approx_mode,
@@ -3299,6 +3304,9 @@ def dit_lowp(dit_dtype, ckc):
     block 1, the transition b 556 -> 464). `dit_b8`: bfp8 operands at HiFi2 without fp32
     accumulation (qkv 609 -> 481 us, gate/out 180 -> 135, a1/a2 289 -> 230, b 273 -> 187)."""
     if dit_dtype == ttnn.float32 and lever("dit_mm16"):
+        # dit_hifi2: those bf16-operand linears at HiFi2, fp32 accumulation kept (the fp32 DiT's k1_linear
+        # family, math-bound at HiFi4 on Blackhole 512: state/kestrel/WC/SOL.md).
+        ckc = _with_fidelity(ckc, "hifi2") if lever("dit_hifi2") else ckc
         return DitLowp(ttnn.bfloat16, ttnn.bfloat16, ttnn.bfloat16, ttnn.float32, ckc, True,
                        ttnn.bfloat16 if lever("dit_qkv16") else ttnn.float32)
     if dit_dtype in (ttnn.bfloat16, ttnn.float32) and lever("dit_b8"):

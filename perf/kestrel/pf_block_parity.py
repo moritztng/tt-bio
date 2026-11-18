@@ -1,12 +1,15 @@
 """One trunk pairformer block on the device vs an upstream float64 golden (perf/kestrel, card-bound).
 
-usage: python perf/kestrel/pf_block_parity.py <checkpoint> <golden.pt>
+usage: [TT_BIO_LEVERS=normal+x] python perf/kestrel/pf_block_parity.py <checkpoint> <golden.pt>
 The golden holds {s, z, s_out, z_out, block, N[, bias]} from the upstream module (float64 output) on the same
 checkpoint: random inputs from ~/conf/kestrel/tools/capture_pf.py, or real activations converted from a kestrel-ref
 capture. The block is built the way the model builds it and runs through the same pad-mask-slice helper
 (protenix.bucketed_pairformer), under the serving lever set of this arch; `bias` is the refiner's extra_attn_bias.
 
-A kestrel-ref PairformerStack capture (cls == "PairformerStack", e.g. structural_token_refiner) is taken as is: every
+TT_BIO_LEVERS grades another set through the same build (normal = this arch's serving set, see model_levers).
+
+A kestrel-ref PairformerBlock capture (wcprec goldens, e.g. pairformer_stack.blocks.24) runs that one block; a
+kestrel-ref PairformerStack capture (cls == "PairformerStack", e.g. structural_token_refiner) is taken as is: every
 block of that stack runs, compared against the capture's float64 output, with its fp32 CPU output as the floor."""
 import sys
 import torch
@@ -30,12 +33,13 @@ def main():
     sd = OD.load_opendde_checkpoint(ckpt)
     C = OD.opendde_config(sd)
     floor = None
-    if gold.get("cls") == "PairformerStack":
-        kw, out = gold["kwargs"], gold["output_f64"]
+    if gold.get("cls") in ("PairformerStack", "PairformerBlock"):
+        kw, out, cls = gold["kwargs"], gold["output_f64"], gold["cls"]
         floor = gold["output"]
         s_in, z_in = (kw["s"], kw["z"]) if "s" in kw else gold["args"][:2]  # the trunk stack is called positionally
-        gold = dict(block=f"{gold['module']}.blocks.0", N=int(s_in.shape[0]), s=s_in, z=z_in,
-                    bias=kw.get("extra_attn_bias"), s_out=out[0], z_out=out[1], stack=gold["module"] + ".blocks.")
+        gold = dict(block=gold["module"] if cls == "PairformerBlock" else f"{gold['module']}.blocks.0",
+                    N=int(s_in.shape[0]), s=s_in, z=z_in, bias=kw.get("extra_attn_bias"), s_out=out[0], z_out=out[1],
+                    stack=gold["module"] + ".blocks." if cls == "PairformerStack" else None)
     stack = gold.get("stack")
     pfx = gold["block"] + "."
     if stack:
@@ -63,6 +67,7 @@ def main():
                                    dev, extra_attn_bias=None if bias is None else up(bias.reshape(1, 1, N, N)))
     s_h = torch.Tensor(ttnn.to_torch(s)).reshape(N, C["c_s"])
     z_h = torch.Tensor(ttnn.to_torch(z)).reshape(N, N, C["c_z"])
+    print("levers", ",".join(sorted(_TT.model_levers(levers, levers, spec=None))))
     print("arch", "wh" if _TT.is_wormhole() else "bh", "stack" if stack else "block", stack or gold["block"],
           "blocks", n_blocks, "N", N, "c_s", C["c_s"], "c_z", C["c_z"])
     print("s", rel(s_h, gold["s_out"]))
