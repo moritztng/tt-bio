@@ -1008,6 +1008,10 @@ class AtomTransformer(_KeyedWeights, Module):
     def _lin(self, x, wkey, bkey=None, activation=None, dtype=None):
         """`dtype`: what an `atom_mm16` linear (a bf16 `x`) writes, bf16 unless given."""
         if self._mm16 and x.dtype == ttnn.bfloat16:
+            y = (_T.small_mm("atom", x, self._w16(wkey), None, self.compute_kernel_config, dtype or ttnn.bfloat16)
+                 if bkey is None and activation is None else None)
+            if y is not None:
+                return y
             return _T.k1_linear(x, self._w16(wkey), self._w16(bkey, False) if bkey else None,
                                 dtype=dtype or ttnn.bfloat16, activation=activation,
                                 compute_kernel_config=self.compute_kernel_config)
