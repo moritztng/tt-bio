@@ -562,6 +562,13 @@ PACKER = frozenset({"ws_psilu"}) | T1_PSIG
 # model (WH Galaxy chip, 1000 MHz, 2026-11-12): 256 tokens 50.75 -> 49.93 s, 512 tokens 143.54 -> 143.15 s, every sample
 # 0.05-0.18 A CA from its same-seed counterpart (seed floor 0.23 A at 256, 0.44 A at 512).
 WH_APB = frozenset({"apb_cat"})
+# Wormhole fast: the triangle contraction writes x bfp8 into the one-pass move back (trimul_x8) and the T2 tail reads
+# the moved x bfp8 (pair_x8t), as Protenix-v2 ships on Wormhole (protenix.X8_WH). Galaxy chip, cdk2x2 512, AICLK 1000 MHz,
+# one process per arm, 2 x 2 warm folds on main a80c14e6e (spd-m-opendde-5 x2, 2026-11-19): fast 71.72 -> 70.37 s (-1.9 %).
+# WH 11-set fast grade (g2, 44 paired folds): PASS, same-seed top pose median 0.223 A (A/A floor 1.511 A), CA-lDDT
+# -0.0002 [-0.0006, +0.0001], ipTM +0.0133, docking 26 -> 26. Normal stays off: 75.94 vs 77.03 s (-1.4 %), but its g2
+# grade (42 pairs) FAILs on ipTM -0.0078 [-0.0174, -0.0002] (top pose 0.328 A). Not graded on Blackhole.
+WH_X8 = frozenset({"trimul_x8", "pair_x8t"})
 # Both chips store the fp32 diffusion's conditioned pair bf16 (dit_z16) and Wormhole reads the DiT's cached pair-bias
 # masks bf16 (dit_mask16; Blackhole ignores it). At 1924 structural tokens (1024 residues) the fp32 pair, its LN and 24
 # fp32 masks pushed trunk and DiT tensors to row blocks and the host. Float64 replay of the 7zj4 DiT (dit_narrow.py),
@@ -631,13 +638,13 @@ FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS
 # Wormhole fast takes DIT_SEAM too (above).
 WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split",
                                    "trimul_t1_dram", "trunk_hifi2", "bres_ta_hifi3"}
-                  | TRIATT_LN | TRIATT_K1 | DIT_SEAM | TRIATT_Q10 | TRIATT_LN_B8_FAST | PACKER | WH_DIT)
+                  | TRIATT_LN | TRIATT_K1 | DIT_SEAM | TRIATT_Q10 | TRIATT_LN_B8_FAST | PACKER | WH_DIT | WH_X8)
 # Blackhole fast takes the Wormhole fast set plus WS_FAST, ws_lofi, the BH trimul routes and T1_PSIG. p150a, cdk2x2 512,
 # one process per arm, 1 cold + 3 warm folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1,
 # 2026-11-04): 47.20 -> 36.32 s (-23.1 %).
 # Graded vs TT_BIO_LEVERS=none on the BH 11-set, 44 paired folds: PASS on the fast bar, same-seed top pose median 1.092 A
 # (A/A floor 1.241 A), pLDDT -0.0148 [-0.0212, -0.0091] (tolerance 0.03), CA-lDDT +0.0016, docking 24 -> 24 of 44.
-BH_FAST_LEVERS = WH_FAST_LEVERS | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
 # c384 15.76 -> 11.05 ms per call (1000 MHz, spd-m-opendde lbg). Galaxy chip, separate-process ABBA, 2 warm folds per
