@@ -30,7 +30,8 @@ import torch, ttnn
 from tt_bio import tenstorrent as T, opendde
 
 dev = T.get_device()
-T._LEVERS = frozenset(opendde.BH_NORMAL_LEVERS)
+cases = A.cases.split(",")
+T._LEVERS = frozenset(opendde.BH_NORMAL_LEVERS) | ({"small_mm"} if "smm" in cases else set())
 GRID = dev.compute_with_storage_grid_size()
 DIT_CKC = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
                                                  fp32_dest_acc_en=True, packer_l1_acc=True)
@@ -142,7 +143,7 @@ def run_case(name, shape, base, arms, ref64=None):
         f.write(json.dumps(rec) + "\n")
 
 
-def linear_case(name, M, K, N, xdt, odt, ckc, bias=False, batch=5, base_fn=None, mmax=8, view=None, f64=True):
+def linear_case(name, M, K, N, xdt, odt, ckc, bias=False, batch=5, base_fn=None, mmax=8, view=None, f64=True, site=None):
     """view: the shape the model hands ttnn (e.g. OPM's 2D (rows*J, K)); default [batch, M, K]."""
     x = up(torch.randn(*(view or (batch, M, K)), generator=g), xdt)
     w = up(torch.randn(K, N, generator=g) / K ** 0.5, ttnn.bfloat16)
@@ -151,6 +152,8 @@ def linear_case(name, M, K, N, xdt, odt, ckc, bias=False, batch=5, base_fn=None,
     arms = [("auto", lambda: ttnn.linear(x, w, bias=bb, dtype=odt, compute_kernel_config=ckc))]
     mt, kt, nt = -(-batch * M // 32), -(-K // 32), -(-N // 32)
     arms += [(":".join(map(str, blk)), (lambda blk=blk: mm_call(blk, x, w, bb, ckc, odt))) for blk in mm_arms(mt, kt, nt, mmax)]
+    if site and "smm" in cases:  # the served path: T.small_mm with the lever on, must equal its table's arm
+        arms.append(("small_mm", lambda: T.small_mm(site, x, w, bb, ckc, odt)))
     ref64 = None
     if f64 and batch * M * K <= 2.5e8:  # the float64 operand copy stays under ~2 GB host
         ref64 = ttnn.to_torch(x).double() @ ttnn.to_torch(w).double()
@@ -162,7 +165,6 @@ def linear_case(name, M, K, N, xdt, odt, ckc, bias=False, batch=5, base_fn=None,
             ttnn.deallocate(t)
 
 
-cases = A.cases.split(",")
 if "ctr" in cases:
     from tt_bio import pair_transpose as PT
     for N, C in ((256, 512), (512, 512), (1024, 512)):
@@ -184,12 +186,12 @@ if "atom" in cases:
     for M in (3404, 7668, 1737):
         for K, N in ((256, 128), (128, 256), (128, 128)):
             for odt in (ttnn.bfloat16, ttnn.float32):
-                linear_case("atom", M, K, N, ttnn.bfloat16, odt, DIT_CKC)
+                linear_case("atom", M, K, N, ttnn.bfloat16, odt, DIT_CKC, site="atom")
 if "bias" in cases:
     for S, C in ((462, 256), (926, 256), (1924, 256), (1024, 512)):
         def bfn(x, w, bb):
             return lambda: ttnn.linear(x, w, compute_kernel_config=DIT_CKC, core_grid=T.CORE_GRID_MAIN, dtype=ttnn.float32)
-        linear_case("bias", S * S, C, 16, ttnn.float32, ttnn.float32, DIT_CKC, batch=1, base_fn=bfn)
+        linear_case("bias", S * S, C, 16, ttnn.float32, ttnn.float32, DIT_CKC, batch=1, base_fn=bfn, site="bias")
 if "opmo" in cases:
     for rows, J in ((256, 256), (256, 512), (256, 1024)):
         def ofn(x, w, bb):
@@ -203,7 +205,7 @@ if "opmo2" in cases:
         def ofn2(x, w, bb):
             return lambda: ttnn.linear(x, w, bias=bb, compute_kernel_config=TRUNK_CKC)
         linear_case("opmo2", rows * J, 1024, 512, ttnn.bfloat16, ttnn.bfloat16, TRUNK_CKC, bias=True, batch=1,
-                    base_fn=ofn2, view=view)
+                    base_fn=ofn2, view=view, site="opmo")
 if "opmc" in cases:
     for M, N, K in ((2048, 8192, 1280), (4096, 16384, 1280), (8192, 32768, 1280)):
         x = up(torch.randn(M, K, generator=g) / 30, ttnn.bfloat16)
