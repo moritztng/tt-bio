@@ -119,3 +119,40 @@ def test_wh_ln_prologue_fits_c256_bfp8_under_t1_rule(monkeypatch, on):
     # the prologue holds (WS_RES_X), so no residual CB joins the plan and it fits exactly where the plain prologue does.
     assert W.eligible(x, w12, w3, ln=(g, g), resid=x) == on
     assert not W.eligible(x, w12, w3, ln=(g, g), resid=_t([1, 512, 512, 256]))
+
+
+@pytest.mark.parametrize("budget,dr", [(1242496, 2), (1186110, 1)])   # BH p150a LN budget; WH under ws_ln_t1l1
+def test_hsplit_plan_fits_kestrel_transition(monkeypatch, budget, dr):
+    # c_z 512, hidden 2048 in bfp8: four chunks of 16 tiles. The first core carries the LayerNorm prologue beside its
+    # chunk; on Wormhole it fits only with the raw x row single-buffered.
+    assert W.hidden_chunks(16, 64, 16, ttnn.bfloat8_b) == [16] * 4
+    monkeypatch.setattr(W, "_ln_budget", lambda t1=False: budget)
+    plan = W._hs_plan(16, 16, 16, ttnn.bfloat8_b)
+    assert plan is not None and plan[2] == dr
+    dx, dp, dr = plan
+    assert W._hs_role_bytes("first", 16, 16, 16, ttnn.bfloat8_b, dx, dp, dr) <= budget
+    assert all(W._hs_role_bytes(r, 16, 16, 16, ttnn.bfloat8_b, dx, dp) <= budget for r in ("mid", "last"))
+
+
+def test_hsplit_eligible_on_kestrel_transition(monkeypatch):
+    # hsplit_eligible budgets its own roles: the single-chunk kernel's LN budget (a 16-tile chunk plus the prologue,
+    # over budget) must not veto it. The 2026-11-18 module A/B declined at every N on exactly that.
+    monkeypatch.setattr(W, "_ln_budget", lambda t1=False: 1242496)
+    monkeypatch.setattr(W, "_ln_vec_ok", lambda v, k: True)
+    x, g = _t([1, 512, 512, 512]), _t([1, 512])
+    x.device = lambda: SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=13, y=10))
+    parts = [(_t([512, 1024], ttnn.bfloat8_b), _t([512, 512], ttnn.bfloat8_b))] * 4
+    assert not W.eligible(x, *parts[0], ln=(g, g), resid=x)
+    assert W.hsplit_eligible(x, parts, (g, g, 1e-5))
+
+
+def test_hsplit_budgets_under_t1_on_wormhole(monkeypatch):
+    # Kestrel's WH normal set has no ws_ln_t1l1; hsplit's own plan still budgets under T1's rule (1186110 B on a Galaxy
+    # chip), where the first core fits with the raw x row single-buffered. Other prologue plans keep _L1_BUDGET.
+    from tt_bio import tenstorrent as T
+    monkeypatch.setattr(T, "is_wormhole", lambda: True)
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: 1395424)
+    monkeypatch.setattr(T, "lever", lambda name: False)
+    assert W._ln_budget() == W._L1_BUDGET
+    assert W._ln_budget(t1=True) == 1186110
+    assert W._hs_plan(16, 16, 16, ttnn.bfloat8_b)[2] == 1

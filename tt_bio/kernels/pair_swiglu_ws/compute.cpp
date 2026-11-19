@@ -38,6 +38,11 @@
 // is x itself, so the sum is rounded once to bfloat16 and written over x; there is no copy (c_25 is not built).
 // WS_Z8 (with WS_RES_NOCOPY; `pair_bfp8z`): x, c_5, c_20 and c_16 are bfloat8_b, the sum packed straight into it; the
 // packer goes back to the bf16 hidden's format after each output group.
+// WS_HS_FIRST / WS_HS_OUT32 (`pair_swiglu_hsplit`: a group of cores, one hidden chunk each, the float32 partial passed
+// core to core; dataflow in hs_reader.cpp / hs_writer.cpp). OUT32 packs fc3's fp32 dest unrounded into a float32 c_16
+// for the next core. The first core (WS_LN + WS_RES_X: seeded with the raw x) pops each normed row only after its
+// writer's token in c_29 says the row was relayed. Later cores take the partial as WS_RESID + WS_RES32 + WS_RES_NOCOPY
+// (float32 c_20 unpacked to dest, SFPU add); the last one packs bf16, the transition's only rounding.
 // WS_RELU_BW (that Transition's backward to its normed input): ((x @ w1 + b1 > 0) * (dy @ w2t)) @ w3 with w12 =
 // [w1 | w2^T] and w3 = w1^T, the SwiGLU program with b1 seeding fc1, a step function for the silu, and fc2 reading
 // the cotangent dy (c_23, KT tiles a row) instead of x. The hidden pre-activation is recomputed, never stored.
@@ -430,7 +435,13 @@ void kernel_main() {
 #endif
         }
 #endif  // WS_PACK_SILU
+#ifdef WS_HS_FIRST
+        cb_wait_front(29, 1);    // the writer has relayed this normed row to the next core
         cb_pop_front(cb_x, KT);
+        cb_pop_front(29, 1);     // after c_0: a free token slot tells the writer row r has left c_0
+#else
+        cb_pop_front(cb_x, KT);
+#endif
 #ifdef WS_RELU_BW
         cb_pop_front(cb_dy, KT);
 #endif
@@ -463,6 +474,11 @@ void kernel_main() {
             pack_reconfig_data_format(cb_out);
 #else
             tile_regs_acquire();
+#if defined(WS_RES32) && !defined(WS_RELU)
+            // the previous group's float32 copy re-pointed the unpacker; WS_RELU re-arms after its bias copy below
+            mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
+            reconfig_data_format(cb_w3, cb_hid);
+#endif
 #ifdef WS_RELU
             copy_tile_to_dst_init_short(cb_b3);
             reconfig_data_format_srca(cb_b3);
@@ -503,11 +519,11 @@ void kernel_main() {
             cb_reserve_back(cb_outb, OG);
 #endif
             tile_regs_wait();
-#ifdef WS_RES32
+#if defined(WS_RES32) || defined(WS_HS_OUT32)
             pack_reconfig_data_format(cb_out);
 #endif
             pack_tile_block(0, cb_out, OG);
-#ifdef WS_Z8
+#if defined(WS_Z8) || defined(WS_HS_OUT32)
             pack_reconfig_data_format(cb_hid);
 #endif
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY)
