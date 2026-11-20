@@ -13,7 +13,7 @@ export TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=${T
 export TT_BIO_KESTREL_CONFORMERS=${TT_BIO_KESTREL_CONFORMERS:-$HOME/conf/kestrel/fair/ccd_table.npz}
 exec 9> "$HOME/spd/locks/chip$CHIP.lock"
 flock -w 900 9 || { say "chip$CHIP.lock busy after 900 s, not running"; exit 4; }
-say "start chip $CHIP tree $(git -C "$TREE" rev-parse --short HEAD) sizes $SIZES"
+say "start chip $CHIP tree $(cat "$TREE/.sha" 2>/dev/null || git -C "$TREE" rev-parse --short HEAD) sizes $SIZES"
 cd "$INP" || exit 3
 for sz in $SIZES; do
   S=${sz%%:*}; J=${sz#*:}; R=$OUT/$S
