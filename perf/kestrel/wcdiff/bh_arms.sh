@@ -35,12 +35,12 @@ if [ -n "$CHECK" ]; then
   echo "rc $? $n $(date -u +%FT%TZ)"
 fi
 for run in $RUNS; do
-  S=${run%%:*}; A=${run#*:}; X=${A%%[0-9]*}; J=k512_9fm7.json; [ $S = 256 ] && J=k256_5sak.json
+  S=${run%%:*}; A=${run#*:}; X=${A%%[0-9]*}; J=k512_9fm7.json; [ $S = 256 ] && J=k256_5sak.json; [ $S = 1024 ] && J=k1024_7wux.json
   P=0; [ $X = P ] && P=1
   v=ARM_$X; LV=$LEV_E${!v:+,${!v}}
   echo "$A-$S start $(date -u +%FT%TZ) load $(cut -d' ' -f1-3 /proc/loadavg) levers +${!v:-none}"
   (cd $IN && env SPLIT_OUT=$O/wcdiff.jsonl SPLIT_ARM=$A-$S WCDIFF_PROBE=$P TT_BIO_LEVERS=$LV \
-    PYTHONPATH=$T/perf/kestrel/wcdiff/site:$T $DEV timeout 3000 \
+    PYTHONPATH=$T/perf/kestrel/wcdiff/site:$T $DEV timeout ${FOLD_TIMEOUT:-3000} \
     $PY $T/perf/mol1/fair/run.py --model kestrel --input $J --size $S --chips $C --part p300c --firmware "$fw" --rounds 1 \
     --out $O/$A-$S --frozen-msa --checkpoint $CK --arm wcdiff-$A \
     --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 > $O/$A-$S.log 2>&1 9>&-)
