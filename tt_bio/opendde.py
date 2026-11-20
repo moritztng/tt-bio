@@ -23,6 +23,7 @@ from . import hostlane
 from .opendde_data import STRUCTURAL_TOKEN_ROLES
 from .confidence_export import DISTOGRAM_GRID
 from . import page_copy as _page_copy
+from .token_axis import bounded_rows as _group_rows
 from . import tenstorrent as _T
 from .tenstorrent import _acc_concat, concat_host_bytes, dram_peak, get_device, under_levers
 
@@ -40,14 +41,15 @@ _SEAM_BF16 = True
 
 
 def _padded_group_order(key: torch.Tensor, tile: int):
-    """Rows grouped by `key` (stable), each group padded to a multiple of `tile` rows.
+    """Rows grouped by `key` (stable), each group padded to `_group_rows(count, tile)` rows
+    (a multiple of `tile` from a bounded set of widths).
 
     Returns (uniq, starts, padded, gather, inv): group g holds rows starts[g]:starts[g]+padded[g]
     of the grouped order, `gather[p]` is the source row of grouped row p (padding rows read row 0)
     and `inv[i]` is the grouped row of source row i, so `grouped[inv] == source`."""
     perm = torch.argsort(key, stable=True)
     uniq, counts = torch.unique_consecutive(key.index_select(0, perm), return_counts=True)
-    padded = (counts + tile - 1) // tile * tile
+    padded = torch.tensor([_group_rows(c, tile) for c in counts.tolist()], dtype=torch.int64)
     starts = torch.cumsum(padded, 0) - padded
     slot = (torch.arange(perm.numel()) - torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
             + torch.repeat_interleave(starts, counts))
@@ -258,12 +260,14 @@ class StructuralTokenExpander(_KeyedWeights):
         device gather -- numerically identical to OpenDDE's per-(role_i,role_j)
         masked projection, reordered.
 
-        Each group owns a tile-aligned run of the sorted rows (its count rounded up
-        to 32, the padding rows gathering row 0 and never read back), so its slice
-        and its output are whole tiles and the output is written into one
-        preallocated tensor by `page_copy`. A ttnn.concat of the ~49 row-major
-        group outputs hung Wormhole (the all-features job: every role pair present);
-        a matmul row depends on its own row alone, so the values are unchanged."""
+        Each group owns a tile-aligned run of the sorted rows, its count rounded up to
+        `_group_rows(count)` (a multiple of 32 from a bounded set of widths), the padding
+        rows gathering row 0 and never read back. Whole tiles let each group's output be
+        written into one preallocated tensor by `page_copy` (a ttnn.concat of the ~49
+        row-major group outputs hung Wormhole on the all-features job), and the bounded
+        widths keep a matmul from compiling new kernels for every new protein (~37
+        programs, ~6-10 s of a fold on WH, at the raw counts). A matmul row depends on
+        its own row alone, so the values are unchanged."""
         clen = row_index.numel()
         Ns = role.shape[0]
         C = self.c_z
@@ -768,14 +772,17 @@ class OpenDDE:
 
     @under_levers
     def expand_and_refine(self, ifd, s_inputs_res, s_res, z_res, *,
-                          extra_attn_bias=True, return_attn_bias=False):
+                          extra_attn_bias=True, return_attn_bias=False, keep_padded=False):
         """The novel seam (opendde/model/opendde.py forward): residue-trunk (s_inputs, s, z)
         -> structural-token (s_inputs, s, z). The expander produces the structural-token
         tensors + the additive pair attention bias; the 4-block refiner then refines (s, z),
         with that bias fed to the pair/triangle attention (matching OpenDDE's
         ``extra_attn_bias``). Returns ``(s_inputs_struct, s_struct, z_struct)`` as resident
         ttnn tensors. All inputs are host tensors / the integer feature dict, as for
-        :meth:`StructuralTokenExpander.__call__`."""
+        :meth:`StructuralTokenExpander.__call__`.
+
+        ``keep_padded`` returns the refined (s, z) at the bucketed width instead of Ns (padded rows
+        are finite and masked out of every key the refiner read); s_inputs and the bias stay at Ns."""
         import ttnn
         s_inputs_st, s_st, z_st, attn_bias = self.expander(ifd, s_inputs_res, s_res, z_res)
         Ns = s_st.shape[0]
@@ -800,8 +807,8 @@ class OpenDDE:
         # confidence head were both bucketed. Same helper, same gate, on by default.
         from .tenstorrent import get_device as _gd
         s_ref, z_ref = bucketed_pairformer(self.refiner, s3, z4, _gd(),
-                                           extra_attn_bias=bias)
-        result = (s_inputs_st, ttnn.reshape(s_ref, (Ns, self.expander.c_s)), z_ref)
+                                           extra_attn_bias=bias, keep_padded=keep_padded)
+        result = (s_inputs_st, ttnn.reshape(s_ref, (int(s_ref.shape[1]), self.expander.c_s)), z_ref)
         if return_attn_bias:
             return (*result, attn_bias)
         return result
@@ -915,12 +922,20 @@ class OpenDDE:
                   if return_confidence else None)
 
         # 2) the novel seam: residue -> structural-token axis
+        # The diffusion stage runs the structural axis at the refiner's bucketed width Nw, not Ns:
+        # Ns = 2 * residues - glycines differs between proteins of one token bucket (981..1008 at
+        # 512 tokens), and every distinct length compiled its own pair-conditioning and DiT kernels
+        # on the serving host (state/spd-fix-ddefirst.md). Padded tokens are keys nobody reads (-1e9
+        # in the structural bias), map to no atom (zero S columns) and carry zero inputs.
         s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
-            ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True)
-        dram_peak(f"refiner done [Ns={Ns}]")
-        s_inputs_struct = P._to_host(s_inputs_st, (Ns, self.expander.c_s_inputs))
-        s_struct = P._to_host(s_st, (Ns, self.expander.c_s))
-        structural_attn_bias = P._to_host(structural_attn_bias, (Ns, Ns))
+            ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
+        Nw = int(s_st.shape[0])
+        pad = Nw - Ns
+        dram_peak(f"refiner done [Ns={Ns}, Nw={Nw}]")
+        F = torch.nn.functional
+        s_inputs_struct = F.pad(P._to_host(s_inputs_st, (Ns, self.expander.c_s_inputs)), (0, 0, 0, pad))
+        s_struct = P._to_host(s_st, (Nw, self.expander.c_s))
+        structural_attn_bias = F.pad(P._to_host(structural_attn_bias, (Ns, Ns)), (0, pad, 0, pad), value=-1e9)
 
         # 3) diffusion pair conditioning + EDM sampler, structural-token axis
         parent = ifd["parent_residue_idx"]
@@ -931,13 +946,14 @@ class OpenDDE:
             "sym_id": feats["sym_id"].index_select(0, parent),
             "token_index": ifd["structural_token_index"],
         })
+        relp_struct = F.pad(relp_struct, (0, 0, 0, pad, 0, pad))
         # The structural pair's only consumer, so the conditioning frees it (confidence runs
         # on the residue axis): at Ns=2113 it is 3.2 GiB the confidence pairformer needs back.
         pz = P._diffusion_pair_cond(z_st, relp_struct, device=P._pz_device())
         dram_peak("structural pair conditioned")
         a2s = ifd["atom_to_structural_token_idx"]
-        S_struct = torch.zeros(N, Ns); S_struct[torch.arange(N), a2s] = 1.0
-        z_term, pz_cond = P._pair_z_seam(pz, Ns, a2s, nb, nq, nk)
+        S_struct = torch.zeros(N, Nw); S_struct[torch.arange(N), a2s] = 1.0
+        z_term, pz_cond = P._pair_z_seam(pz, Nw, a2s, nb, nq, nk)
         p_lm = p_lm + z_term
 
         cond = {"s_trunk": s_struct, "s_inputs": s_inputs_struct, "c_l": c_l,
