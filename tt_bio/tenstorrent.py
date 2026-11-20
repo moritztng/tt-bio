@@ -933,6 +933,10 @@ _FAST_MODE = False
 #                   token DiT (bf16, or fp32 in normal mode) and the atom encoder's 16-wide z term, which is all
 #                   that is downloaded, instead of an fp32 download, two host LNs and a re-upload. Device LN and W_z
 #                   in the DiT's dtype, so outputs move.
+#   pz_rows_dev     under pz_device, a conditioned pair that DRAM refused as one pass (`_diffusion_pair_cond`'s row
+#                   blocks; 1024-residue Kestrel at 1924 structural tokens, fp32) stays on the chip and goes down
+#                   pz_device's path instead of the host's fp32 download, host LNs and re-upload. Outputs move as
+#                   pz_device's do at the sizes that fit.
 #   dit_z16         an fp32 diffusion stores its conditioned pair (`Protenix._diffusion_pair_cond`) and the token DiT's
 #                   LN(pair) bf16, accumulating fp32; each block's pair-bias projection still writes the DiT's dtype
 #                   (the cached mask's format is `dit_mask*`'s). At 1924 structural tokens the two fp32 pairs are
@@ -1018,7 +1022,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "triatt_head_groups", "triatt_tail_free", "small_mm")
+           "ws_ln_t1l1", "triatt_head_groups", "triatt_tail_free", "small_mm", "pz_rows_dev")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1050,7 +1054,8 @@ UNGRADED_LEVERS = frozenset({"trunk_trace", "triatt_head_groups", "triatt_tail_f
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "small_mm"})
+                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "small_mm",
+                             "pz_rows_dev"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands

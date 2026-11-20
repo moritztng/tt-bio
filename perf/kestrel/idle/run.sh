@@ -17,9 +17,9 @@ say "start chip $CHIP tree $(cat "$TREE/.sha" 2>/dev/null || git -C "$TREE" rev-
 cd "$INP" || exit 3
 for sz in $SIZES; do
   S=${sz%%:*}; J=${sz#*:}; R=$OUT/$S
-  W=2; [ "$S" -ge 1024 ] && W=1
+  W=${WARM_OVERRIDE:-2}; [ -z "${WARM_OVERRIDE:-}" ] && [ "$S" -ge 1024 ] && W=1
   say "$S start load $(cut -d' ' -f1-3 /proc/loadavg)"
   PYTHONPATH=$TREE timeout 7200 "$PY" "$TREE/perf/kestrel/idle/split.py" "$R" --model opendde-v2 --input "$J" \
-    --chip "$CHIP" --checkpoint "$CKPT" --warm $W --probe 1 > "$R.log" 2>&1
+    --chip "$CHIP" --checkpoint "$CKPT" --warm $W --probe ${PROBE:-1} > "$R.log" 2>&1
   say "$S rc=$?"
 done

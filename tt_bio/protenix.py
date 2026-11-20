@@ -3449,6 +3449,9 @@ class Protenix:
             # channel concat or transition ever materializes. Each finished block goes to the
             # host, which is where the conditioned pair is returned. OpenDDE's structural pair
             # at 1536 residues (2987 tokens) wanted a 2300133376 B fp32 relpe before any block.
+            # `pz_rows_dev`: under pz_device the blocks stay on the chip and are joined there, so a
+            # pair too big for the single pass still reaches `_pair_z_seam`'s device path.
+            keep = device and _z_sha is None and _T.lever("pz_rows_dev")
             blocks = []
             for s in range(0, N, rb):
                 e = min(s + rb, N)
@@ -3456,9 +3459,17 @@ class Protenix:
                 pb = _chain(zt, relp[s:e])
                 if zt is not z_trunk_tt:
                     ttnn.deallocate(zt)
+                if keep:
+                    blocks.append(pb)
+                    continue
                 blocks.append(Protenix._to_host(pb).reshape(e - s, N, -1))
                 ttnn.deallocate(pb)
-            return torch.cat(blocks, dim=0)
+            if not keep:
+                return torch.cat(blocks, dim=0)
+            pz = ttnn.concat(blocks, dim=1) if len(blocks) > 1 else blocks[0]
+            for b in blocks if len(blocks) > 1 else ():
+                ttnn.deallocate(b)
+            return pz
 
         rb = max(32, (256 * 2 ** 20) // (W * cz * 2) // 32 * 32)
         if N * W * cz * 2 > PAIRCOND_BLOCK_BYTES and self.diffusion.dtype == ttnn.bfloat16:
