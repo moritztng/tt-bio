@@ -284,7 +284,12 @@ WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_p
 # 2026-10-25), 44 paired folds over 4 seeds, PASS: same-seed top pose median 0.080 A vs the 0.6 A bar (1.299 A A/A floor),
 # CA-lDDT +0.0002 [+0.0001, +0.0004], ipTM +0.0002, docking 36 -> 36. 9TY2_512 on a p300 chip, in-process A/B x3 (bhpzn,
 # AICLK not sampled): warm -0.47 / -0.18 s on ~26.4 s.
-BH_V2_NORMAL = frozenset({"trimul_t1_2g", "trimul_t1w8", "ws_psilu", "pz_device"})
+# edm_device in normal mode too (see BH_V2_FAST). Blackhole 512-token normal grade vs the set above (spd-m-protenix-7 ge2,
+# 2026-11-20), first 4 of 11 complexes, 16 paired folds, PASS: same-seed top pose median 0.138 A vs the 0.6 A bar (1.308 A
+# A/A floor), CA-lDDT +0.0006 [+0.0001, +0.0010], iRMSD -0.02 [-0.07, +0.02], docking 12/16 -> 12/16. Same folds, p300
+# chips at 1306-1331 MHz median: paired warm fold -0.39 s median, -1.08 s mean, 9 of 12 faster; diffusion stage 5.65 ->
+# 5.15 s on cdk2x2 (sp).
+BH_V2_NORMAL = frozenset({"trimul_t1_2g", "trimul_t1w8", "ws_psilu", "pz_device", "edm_device"})
 # Protenix-v2's Blackhole normal pair stack: T1 writes g_out bfp8 (trimul_t1g8), the contraction writes x bfp8 for the move
 # back (trimul_x8) and the plain T2 tail reads that moved x as bfp8 (pair_x8t). x8 needs the row-major tail, so this mode
 # drops T2CM (BH_NORMAL_DROP). Device kernel seconds from a Tracy census of cdk2x2 512 x 1 on a p300 chip, AICLK 1350 MHz
@@ -3914,6 +3919,20 @@ def constraint_pair_term(embedder, feat, pad):
     return z.unsqueeze(0)
 
 
+def unique_slots(xs):
+    """(distinct, slot): the distinct tensors of xs in first-seen order, and for each element of xs
+    the index of its equal in `distinct` (torch.equal, so exact). The template embedder runs one
+    stack per distinct template and still sums one term per slot."""
+    distinct, slot = [], []
+    for x in xs:
+        j = next((j for j, d in enumerate(distinct) if torch.equal(d, x)), None)
+        if j is None:
+            j = len(distinct)
+            distinct.append(x)
+        slot.append(j)
+    return distinct, slot
+
+
 class Trunk(_KeyedWeights):
     """Protenix-v2 trunk: s_inputs -> (s_trunk, z_trunk) over 10 recycling cycles.
 
@@ -4051,8 +4070,12 @@ class Trunk(_KeyedWeights):
         c_z = Trunk._derive_c_z(state_dict)
         return w or ({c_z} if c_z else set())
 
-    def _template(self, z3, tpl_a, N, nt, pmask_tt=None, attn_tt=None):
-        # tpl_a: nt device tensors, each already `linear_no_bias_a(at)` for one template.
+    def _template(self, z3, tpl_a, tslot, pmask_tt=None, attn_tt=None):
+        # tpl_a: one device tensor per DISTINCT template, each already `linear_no_bias_a(at)`;
+        # tslot[t] names template t's entry (`unique_slots`). Equal inputs give equal stack
+        # outputs, so each distinct template runs the 2-block stack once and the mean still adds
+        # one term per slot in slot order, the same adds as running every slot. Without real
+        # templates the features are one gap slot and three identical ALA slots: 2 stacks, not 4.
         # The projection is cycle-invariant, so the caller hoists it out of the recycling
         # loop (see Trunk.__call__); passing the raw host feature concat here is a bug.
         # nt template projections read this whole normed pair tensor to write two tiles of
@@ -4066,21 +4089,21 @@ class Trunk(_KeyedWeights):
         zn = self._ln(z3, "template_embedder.layernorm_z.weight",
                       "template_embedder.layernorm_z.bias", l1=True)
         vs = []
-        for t in range(nt):
-            a = host_unpark(tpl_a[t])
+        for ta in tpl_a:
+            a = host_unpark(ta)
             vs.append(ttnn.add(a, self._lin(zn, "template_embedder.linear_no_bias_z.weight"),
                                memory_config=ttnn.DRAM_MEMORY_CONFIG))
-            if a is not tpl_a[t]:
+            if a is not ta:
                 ttnn.deallocate(a)
         ttnn.deallocate(zn)
-        u = None
-        for t in range(nt):
-            v = vs[t]
+        for i, v in enumerate(vs):
             for pl in self.TPL:
                 v = pl(None, v, pmask_tt, attn_tt, attn_tt)[1]
-            v = self._ln(v, "template_embedder.layernorm_v.weight", "template_embedder.layernorm_v.bias")
-            u = v if u is None else ttnn.add(u, v)
-        u = ttnn.multiply(u, 1.0 / (1e-7 + nt))
+            vs[i] = self._ln(v, "template_embedder.layernorm_v.weight", "template_embedder.layernorm_v.bias")
+        u = vs[tslot[0]]
+        for i in tslot[1:]:
+            u = ttnn.add(u, vs[i])
+        u = ttnn.multiply(u, 1.0 / (1e-7 + len(tslot)))
         # z + linear_u(relu(u)), the embedder's residual. Per pair position, so after DRAM refuses
         # the single pass it runs in row blocks and the old z is freed at the join: at 1536 tokens
         # the c_z=384 projection alone is 1811939328 B, refused beside z with a 96 MiB/bank run.
@@ -4297,6 +4320,7 @@ class Trunk(_KeyedWeights):
             uv = feat["template_unit_vector"][t] * mc[..., None] * pm[..., None]
             bb = (feat["template_backbone_frame_mask"][t] * mc * pm).unsqueeze(-1)
             te_at.append(torch.cat([dg, pb, aai, aaj, uv, bb], -1))
+        te_at, tslot = unique_slots(te_at)
         # msa feature
         # Built in bf16, the dtype it is uploaded in: the one-hot and has_deletion are exact and
         # torch rounds deletion_value as the fp32 upload did, so the device tensor is identical,
@@ -4316,7 +4340,7 @@ class Trunk(_KeyedWeights):
             z_constraint = self._host_cast(z_constraint)
         return dict(N=N, pad=pad, feat=feat, relp=self._host_cast(relp), relp_g=relp_g,
                     token_bonds=self._host_cast(token_bonds), z_constraint=z_constraint,
-                    pm_pad=pm_pad, at_pad=at_pad, nt=nt,
+                    pm_pad=pm_pad, at_pad=at_pad, nt=nt, tslot=tslot,
                     te_at=[self._host_cast(t.unsqueeze(0)) for t in te_at], ms=ms)
 
     def __call__(self, feat, s_inputs, relp, token_bonds, progress_fn=None, n_cycles=None, host=None,
@@ -4455,7 +4479,7 @@ class Trunk(_KeyedWeights):
             # where upstream adds nothing. Inert for protenix-v2 and opendde, which both ship
             # a 2-block stack (pinned by tests/test_protenix_template_gate.py).
             if nt > 0 and self.TPL:
-                z3 = self._template(z3, tpl_a, N, nt, pmask_tt, attn_tt)
+                z3 = self._template(z3, tpl_a, host["tslot"], pmask_tt, attn_tt)
             z3 = self._msa(z3, m_feat, pmask_tt, attn_tt, rows)
             if rows is not None and not ops.taping():
                 # Held through the Pairformer, the draw left the 1536-token OpenDDE trunk's
