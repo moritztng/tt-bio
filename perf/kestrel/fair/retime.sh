@@ -30,12 +30,15 @@ while [ $(date +%s) -lt ${NOTBEFORE:-0} ]; do sleep 60; done
 D=${DUR:-9600}; N="kestrel-fair-tt BH re-time $FIX ($TAG)"
 busy() { local c; for c in ${CS//,/ }; do
   $B active $c --except $O_ >/dev/null || fuser /dev/tenstorrent/$c >/dev/null 2>&1 && return 0; done; return 1; }
+# TAKEN=1 (D-wc-100): OWNER already holds CARDS through `book.py take` (an orchestrator-arbitrated window); do not re-add,
+# which would requeue it behind every booking the take moved. Only wait for the folds in flight to leave the cards.
+if [ -n "$TAKEN" ]; then while busy; do echo "wait cards $CS $(date -u +%FT%TZ): taken window, folds in flight"; sleep 60; done; else
 while :; do
   s=$($B add $O_ $CS $D --note "$N" | cut -d' ' -f1)
   [ -n "$s" ] || { echo "book.py add failed, abort"; exit 2; }
   if [ $(date +%s) -ge $s ] && ! busy; then break; fi
   echo "wait cards $CS $(date -u +%FT%TZ): booking $(date -u -d @$s +%FT%TZ)"; sleep 60
-done
+done; fi
 git -C $WT fetch -q conf
 if [[ " ${J[*]}" == *@* ]]; then  # jobs pin their own conf commit (@sha): FIX only has to exist
   git -C $WT cat-file -e $FIX^{commit} || { echo "no commit $FIX in conf, abort"; exit 3; }
@@ -57,12 +60,14 @@ for r in sorted(o.glob("kestrel-*/runs.jsonl")):
         print(r.parent.name, f"{w[0]['input']} min_aiclk={clk} foreign={fc}")
 EOF
 }
+# A rerun keeps the leg's pin: runs.jsonl names only the input file, so map it back to its job (model:input@sha).
+declare -A PIN; for j in "${J[@]}"; do [[ $j == kestrel:* ]] && { k=${j#kestrel:}; PIN[${k%@*}]=$j; }; done
 for n in $(seq ${RERUN:-2}); do
   bad=$(dirty); [ -n "$bad" ] || break
   mkdir -p $F/artifact-$(basename $O); rj=()
   while read -r leg inp why; do
     echo "artifact $leg ($why), rerun $n $(date -u +%FT%TZ)"
-    mv $O/$leg $O/$leg.log $F/artifact-$(basename $O)/ 2>/dev/null; rj+=(kestrel:$inp)
+    mv $O/$leg $O/$leg.log $F/artifact-$(basename $O)/ 2>/dev/null; rj+=("${PIN[$inp]:-kestrel:$inp}")
   done <<< "$bad"
   bash $F/qb2arm.sh $C $O "${rj[@]}" opendde:k512_9fm7.json; rc=$?
 done
