@@ -119,7 +119,8 @@ def main():
     marks = Marks()
     got = install(state.model, marks)
     dev = state.model._protenix.diffusion.dev
-    sha = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    sha = (ROOT / ".sha").read_text().strip() if (ROOT / ".sha").exists() else subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     log = open(out / "folds.jsonl", "a")
     log.write(json.dumps({"ev": "load", "model": a.model, "chip": a.chip, "s": round(time.time() - t0, 2),
                           "sha": sha, "host": os.uname().nodename}) + "\n")
