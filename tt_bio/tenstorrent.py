@@ -845,6 +845,9 @@ _FAST_MODE = False
 #   triatt_tail_free  the tri-att tail into z^T prices its stage against the L1 free now, not 0.75 of a bank, so
 #                   512 channels take the 8-row block (one program, no pair_transpose_add). Same sums a row; moves
 #                   which program writes the ending update, so not torch.equal at the block.
+#   triatt_tail_zt  the starting tri-att tail (residual in place) also writes the sum transposed into a fresh z^T,
+#                   which the ending block reads instead of running its own pair_transpose (Blackhole, square bf16
+#                   pair, no output bias). A copy of the same values: owes a digest comparison, not a grade.
 #   triatt_head_groups  triangle attention's fused SDPA in head groups (one program per group, one output) where all
 #                   heads at once need more cores than the grid has, e.g. 16 heads at 1952 rows on 110 or 64 cores,
 #                   which today fall to the stock op. Moves numerics there (fused chunking); calls served today keep theirs.
@@ -1018,7 +1021,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "triatt_head_groups", "triatt_tail_free", "small_mm")
+           "ws_ln_t1l1", "triatt_head_groups", "triatt_tail_free", "small_mm", "triatt_tail_zt")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1034,7 +1037,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trunk_trace", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trunk_trace", "triatt_tail_zt", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -13264,9 +13267,22 @@ class TriangleAttention(Module):
         ) or (None, None, None)
 
     def __call__(self, x: ttnn.Tensor, attn_mask: ttnn.Tensor | None = None,
-                 add_to_input: bool = False) -> ttnn.Tensor:
-        """The update, or `x + update` consuming `x` with `add_to_input` (see `_add_input`)."""
-        u = self._update(x, attn_mask, add_to_input)
+                 add_to_input: bool = False, zt: list | None = None) -> ttnn.Tensor:
+        """The update, or `x + update` consuming `x` with `add_to_input` (see `_add_input`).
+
+        `zt` hands the transposed pair from the starting block to the ending block that follows it
+        (lever `triatt_tail_zt`): the starting block appends `(x + update)^T` to an empty list when its
+        one-program tail writes it, and the ending block reads `zt[0]` as its x^T instead of running
+        its own pair_transpose, then frees it. A copy of the same values either way."""
+        self._zt = zt
+        try:
+            u = self._update(x, attn_mask, add_to_input)
+        finally:
+            self._zt = None
+            if self.ending and zt:
+                for t in zt:
+                    ttnn.deallocate(t)
+                zt.clear()
         return _add_input(x, u) if add_to_input else u
 
     def _update(self, x, attn_mask, add_to_input):
@@ -13385,8 +13401,12 @@ class TriangleAttention(Module):
                 # (it requires a DRAM operand), so the projection falls back to `minimal_matmul`,
                 # which inherits L1 for its own 432 MB output and dies. What DOES apply is the L1
                 # staging route inside `_pair_transpose`: same DRAM result, 1.887x.
-                x = _pair_transpose(x, _ln_transpose_memory_config(x),
-                                    l1_stage_reserve=self.transpose_l1_reserve)
+                zt = getattr(self, "_zt", None)
+                if zt:
+                    x = zt.pop()   # the starting block's tail already wrote x^T (`triatt_tail_zt`)
+                else:
+                    x = _pair_transpose(x, _ln_transpose_memory_config(x),
+                                        l1_stage_reserve=self.transpose_l1_reserve)
             # triatt_ln: the norm and the qkvgb projection as one kernel, the normed copy never
             # leaves L1. x stays the raw (or transposed) pair then, owned only when transposed here.
             transposed = self.ending and fused is None
@@ -13575,7 +13595,23 @@ class TriangleAttention(Module):
                             raise
                         _triatt_qkv.GOP_STATS[1] += 1
                         return None
-                fused = gop(resid_t=resid_t) if resid_t is not None else gop(resid=resid)
+                fused = None
+                zt = getattr(self, "_zt", None)
+                if (resid is not None and zt is not None and not zt and not self.ending
+                        and _triatt_qkv._tail_zt_rows(o_in, self.o_weight, resid, self.o_bias)):
+                    # the ending block that follows reads this transposed copy (`triatt_tail_zt`)
+                    try:
+                        t = _triatt_qkv.tail_zt_alloc(resid)
+                    except RuntimeError:
+                        t = None   # no room for the copy: today's path
+                    if t is not None:
+                        fused = gop(resid=resid, out_t=t)
+                        if fused is None:
+                            ttnn.deallocate(t)
+                        else:
+                            zt.append(t)
+                if fused is None:
+                    fused = gop(resid_t=resid_t) if resid_t is not None else gop(resid=resid)
                 if fused is None and (resid is not None or resid_t is not None):
                     fused = gop()
                 if fused is not None:
@@ -16197,9 +16233,10 @@ class PairformerLayer(Module):
             z = self.triangle_multiplication_end(z, mask, add_to_input=True)
             _layer_tap("tmul_in", z)
             if self.triangle_attention_start is not None:
-                z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True)
+                zt = []   # z^T from the starting tail to the ending block (`triatt_tail_zt`), else unused
+                z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
                 _layer_tap("tatt_start", z)
-                z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True)
+                z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
                 _layer_tap("tatt_end", z)
             # Same lever as the starting triangle attention: the residual reads this update back
             # immediately, so assembling the row blocks into L1 removes the write and the read.
