@@ -280,6 +280,8 @@ def main():
                     help=f"a TT line counts only if its sha contains its arch's floor (default {ENGINE_FLOOR})")
     ap.add_argument("--ref", default=REF, help=f"the branch a TT sha must be on (default {REF}); the graded stack branch "
                     "stands in while the land row has not moved it onto conf/kestrel yet (D-ko-307)")
+    ap.add_argument("--provisional", metavar="WHY", help="the TT tree is not graded or landed yet (D-wc-100): the verdict is "
+                    "written but marked provisional, and the row stays running")
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args()
     floor = floor_check(a.repo, ENGINE_FLOOR | dict(x.split("=", 1) for x in a.engine_floor))
@@ -325,13 +327,13 @@ def main():
     old = json.loads((state / "VERDICT.json").read_text()) if (state / "VERDICT.json").exists() else {}
     out = {"verdict": verdict, "bar": BAR, "sizes": sizes, "usd_per_chip": usd, "tt_rejected_measure_rounds": rejected,
            "tt_void_runs": void, "tt_control_charge": charge, "user_sizes": user_sizes(a.runs, charge, floor),
-           "work": WORK, "main_ref": a.ref,
+           "work": WORK, "main_ref": a.ref, "provisional": a.provisional,
            "formula": "(predictions_s_tt / chips / usd_per_tt_chip) / (predictions_s_b200 / usd_per_b200_in_dgx)",
            "protocol": "state/kestrel/PROTOCOL.md", "written": written}
     out |= {k: v for k, v in old.items() if k not in out}  # keys other rows own, e.g. the launch example
     per = {PLATFORM[x]: c for x, c in tt.items()}
     # done once the verdict is final and the sizes users submit are measured on the same engine floor
-    row = {"status": "done" if verdict in ("PASS", "FAIL") and out["user_sizes"] else "running",
+    row = {"status": "done" if verdict in ("PASS", "FAIL") and out["user_sizes"] and not a.provisional else "running",
            "platforms": sorted(per), "hosts": sorted({h for c in per.values() for t in c.values()
                                                       for h in t["host"].split("+")}),
            "cards": {p: sorted({i for t in c.values() for i in t["chip_ids"]}) for p, c in per.items()},
@@ -417,7 +419,8 @@ def fair_md(v):
          f"Written by `perf/kestrel/fair/verdict.py` at {v['written']}. Protocol {v['protocol']}; work "
          f"{v['work']}; TT sha must be on {v['main_ref']}.",
          f"Ratio per size = {v['formula']}; $ per chip: " + ", ".join(f"{k} {x:.2f}" for k, x in sorted(u.items())), "",
-         f"**Verdict: {v['verdict']}** against the {v['bar']:.2f}x per-dollar bar on every size and platform.", "",
+         f"**Verdict: {v['verdict']}** against the {v['bar']:.2f}x per-dollar bar on every size and platform."
+         + (f" **PROVISIONAL**: {v['provisional']}" if v.get("provisional") else ""), "",
          "| size | side | predictions/s (min-max, n) | chips x batch, timing | AICLK MHz (per round) | foreign cores | host | "
          "board | sha | fw | ratio |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for s, c in v["sizes"].items():
