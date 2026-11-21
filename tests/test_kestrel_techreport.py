@@ -60,6 +60,16 @@ def test_builds_admitted_cells_only(tmp_path):
     assert "512 Wormhole Galaxy" in r["missing"] and "| 512 | Wormhole" not in table  # absent, never zero
     assert "lines 1, 2, 3" in (out / "EVIDENCE.md").read_text()
     assert "AICLK median 1000 MHz" in (out / "METHODS.md").read_text()
+    assert "re-time is owed" not in table  # WH at its 1000 MHz nominal is never flagged by the Blackhole floor
+
+
+def test_blackhole_dip_below_floor_is_flagged():
+    bh = {"platform": "galaxy_bh", "size": 512, "clock_min": 1062}
+    ok = {"platform": "galaxy_bh", "size": 256, "clock_min": 1200}
+    wh = {"platform": "galaxy_wh", "size": 512, "clock_min": 878}
+    assert build.clamped(bh) and not build.clamped(ok) and not build.clamped(wh)
+    assert "Blackhole at 512 tokens" in build.clamp_note([bh, ok, wh])
+    assert build.clamp_note([ok, wh]) == ""
 
 
 def test_refuses_verdict_that_disagrees_with_evidence(tmp_path):
@@ -139,3 +149,32 @@ def test_pooled_cell_charges_each_round_its_own_session(tmp_path):
     (s / "VERDICT.json").write_text(json.dumps(v))
     with pytest.raises(SystemExit, match="control factor"):
         build.build(s, tmp_path / "out2")
+
+
+def test_b200_cell_is_its_batch_and_mps_rung(tmp_path):
+    """A batched MPS verdict cell is re-derived from that rung's lines only, not from the same arm's K=1 lines, and
+    the reference arm is still shown at one complex per GPU from the session that ran it."""
+    s, _ = state(tmp_path)
+    v = json.loads((s / "VERDICT.json").read_text())
+    fast = {"kind": "warm", "size": 256, "arm": "bf16-cueq-fastln", "session": "s2", "raw": "/g/f",
+            "sm_mhz_busy_median": 1965.0, "util_pct_median": 100.0, "knobs": {"dtype": "bf16", "mps": False},
+            "predictions": 1, "wall_s": 8.0}
+    lines = [fast] * 3 + [dict(fast, batch=4, workers=4, predictions=4, wall_s=20.0,
+                               knobs={"dtype": "bf16", "mps": True}, raw="/g/f-mps")] * 3
+    with open(s / "evidence/gpu-b200.jsonl", "a") as f:
+        f.write("".join(json.dumps(x) + "\n" for x in lines))
+    v["sizes"]["256"]["b200"] = {"arm": "bf16-cueq-fastln", "session": "s2", "batch": 4, "mode": "mps",
+                                 "predictions_per_s": 0.2, "min": 0.2, "max": 0.2}
+    v["sizes"]["256"]["galaxy_wh"].pop("ratio")
+    (s / "VERDICT.json").write_text(json.dumps(v))
+    out = tmp_path / "out"
+    build.build(s, out)
+    table = (out / "TABLE.md").read_text()
+    assert "| 256 | DGX B200 | bf16-cueq-fastln | 4 (MPS) | s2 | 5.0 |" in table
+    assert "| 256 | DGX B200 (reference arm) | fp32-tf32-cueq | 1 | s1 | 10.0 |" in table
+    assert "one complex per chip at 256" in table
+    assert "4 at 256" in (out / "METHODS.md").read_text()
+    v["sizes"]["256"]["b200"]["predictions_per_s"] = 0.125  # the K=1 lines' rate: must not be accepted
+    (s / "VERDICT.json").write_text(json.dumps(v))
+    with pytest.raises(SystemExit, match="refusing"):
+        build.build(s, out)
