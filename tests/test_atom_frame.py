@@ -22,7 +22,7 @@ def test_the_frame_kernels_only_move_addresses(tmp_path, monkeypatch):
     d, f = SG.qkv_fused_kernel_dir(), SG.qkv_fused_kernel_dir(frame=True)
     assert d != f
     for name in ("dataflow_common.hpp", "reader_interleaved.cpp", "writer_interleaved.cpp"):
-        a, b = (x / "dataflow" / name).read_text(), (f / "dataflow" / name).read_text()
+        a, b = (d / "dataflow" / name).read_text(), (f / "dataflow" / name).read_text()
         strip = lambda s: re.sub(r"#ifdef QKV_FUSED_W\n.*?#else\n", "", s, flags=re.S)
         assert strip(a) == strip(b), name                                   # same code off the twins
     assert "AF_LEAD_T" in (f / "dataflow/reader_interleaved.cpp").read_text()
