@@ -275,7 +275,7 @@ def test_protenix_family_normal_set():
     from tt_bio.protenix import BRES_NORMAL, NORMAL_LEVERS, T2_TAIL, TRIATT_LN, WS_CHAIN
 
     assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "trimul_t1_c512", "apb_cat", "dit_z16", "dit_mask16", "dit_qbox"} and DDE <= set(T.LEVERS)
-    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16"}) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK | BH_S5
+    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16"}) | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4"} | BH_DIT | BH_TRUNK | BH_S5
     assert BH_S3 == {"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_groups", "ws_hsplit"}
     assert BH_S5 == BH_S3 | {"small_mm"}
     # Normal trunk at HiFi3 on both chips: HiFi2 put BH 9W3L in a low-ipTM mode.
