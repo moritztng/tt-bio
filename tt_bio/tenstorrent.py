@@ -13281,7 +13281,8 @@ class TriangleAttention(Module):
             self._zt = None
             if self.ending and zt:
                 for t in zt:
-                    ttnn.deallocate(t)
+                    if t.is_allocated():
+                        ttnn.deallocate(t)
                 zt.clear()
         return _add_input(x, u) if add_to_input else u
 
@@ -13403,7 +13404,9 @@ class TriangleAttention(Module):
                 # staging route inside `_pair_transpose`: same DRAM result, 1.887x.
                 zt = getattr(self, "_zt", None)
                 if zt:
-                    x = zt.pop()   # the starting block's tail already wrote x^T (`triatt_tail_zt`)
+                    # the starting block's tail already wrote x^T (`triatt_tail_zt`). The list keeps it: freed
+                    # below like a transpose of our own, or by `__call__` if a refusal ends this path first.
+                    x = zt[0]
                 else:
                     x = _pair_transpose(x, _ln_transpose_memory_config(x),
                                         l1_stage_reserve=self.transpose_l1_reserve)
