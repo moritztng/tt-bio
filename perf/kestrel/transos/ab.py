@@ -3,7 +3,9 @@
 One pair Transition (random weights, c_z --c, hidden 4 c_z) called as the pairformer calls it (add_to_input), levers =
 opendde.BH_NORMAL_LEVERS (Kestrel's Blackhole normal set: bfp8 weights, HiFi2, packer silu). Arms:
   base    `Transition(x, add_to_input=True)`: LN, the hidden chunks, their bf16 sums and the residual add, as served;
-  hsplit  `pair_swiglu_hsplit` on the same bfp8 chunks, the same fidelity and silu.
+  hsplit  `pair_swiglu_hsplit` on the same bfp8 chunks, the same fidelity and silu;
+  hsplit_wmc  (--wmc-arm) the same under lever ws_hsplit_wmc (band layout, chunk multicast); `wmc_equal` is torch.equal
+          of the whole output against hsplit.
 Accuracy: on --rows sampled rows, x + fc3(silu(LN(x) w1) * (LN(x) w2)) in float64 from the bf16 weights; per arm
 rel_rms and max_err of the output and of the update (out - x) against it, and max |hsplit - base|. Timing: interleaved
 warm synchronized calls, each on a fresh copy of x (the copy is outside the timed region), AICLK sampled during the
@@ -23,6 +25,7 @@ ap.add_argument("--zscale", type=float, default=10.0, help="std of x, the residu
 ap.add_argument("--rows", type=int, default=4096)
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--hifi4-arm", action="store_true")
+ap.add_argument("--wmc-arm", action="store_true")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -115,6 +118,11 @@ def arm_hsplit(xd, fid=None):
 ARMS = {"base": arm_base, "hsplit": arm_hsplit}
 if A.hifi4_arm:     # every role at HiFi4: isolates what the matmul fidelity costs the LayerNorm prologue
     ARMS["hsplit_hifi4"] = lambda xd: arm_hsplit(xd, ttnn.MathFidelity.HiFi4)
+if A.wmc_arm:
+    def arm_wmc(xd):
+        with T.levers(sorted(T._LEVERS | {"ws_hsplit_wmc"})):
+            return arm_hsplit(xd)
+    ARMS["hsplit_wmc"] = arm_wmc
 print(json.dumps({"arch": str(dev.arch()), "c": C, "levers_has": {k: T.lever(k) for k in
                   ("transition_ws", "transition_b8", "ws_b8_plain", "ws_resid", "ws_chain", "ws_psilu", "ws_l1acc")},
                   "visible": os.environ.get("TT_VISIBLE_DEVICES"), "aiclk": aiclk()}), flush=True)
@@ -131,15 +139,20 @@ for n in [int(s) for s in A.ns.split(",")]:
         print(json.dumps(rec), flush=True)
         fo and fo.write(json.dumps(rec) + "\n")
         continue
-    outs = {}
+    outs, full = {}, {}
     for name, fn in ARMS.items():
         xd = up(xh)
         o = fn(xd)
-        outs[name] = ttnn.to_torch(o).reshape(-1, C)[rows].float()
+        f = ttnn.to_torch(o).reshape(-1, C)
+        full[name] = f if name.startswith("hsplit") else None
+        outs[name] = f[rows].float()
         ttnn.deallocate(o)
         rec[name] = grade(outs[name], xr, ref)
     rec["engaged_parts"] = len(mod._ws)
     rec["max_abs_hsplit_vs_base"] = float((outs["hsplit"] - outs["base"]).abs().max())
+    if "hsplit_wmc" in full:
+        rec["wmc_equal"] = bool(torch.equal(full["hsplit"], full["hsplit_wmc"]))
+    full = None
     if not A.no_time:
         ms = {k: [] for k in ARMS}
         with Sampler() as s:

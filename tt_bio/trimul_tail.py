@@ -987,15 +987,26 @@ T2_ZW_KEYS = {(10, 10)}
 T2_ZW_MAX_ROWS = 768 * 768
 
 
-def _t2_zw(kt, nt, x):
+def _rows(x):
     rows = 1
     for d in [int(d) for d in x.padded_shape][:-1]:
         rows *= d
-    return T2_ZW or ((kt, nt) in T2_ZW_KEYS and rows <= T2_ZW_MAX_ROWS)
+    return rows
 
 
-def _t2_mcast(kt, nt, gate, extra, grid):
-    return (kt, nt) in T2_MCAST and not gate and not extra and grid[0] * grid[1] > 1
+def _t2_zw(kt, nt, x):
+    return T2_ZW or ((kt, nt) in T2_ZW_KEYS and _rows(x) <= T2_ZW_MAX_ROWS)
+
+
+# trimul_t2_wmc: the plain-form T2 also multicasts at these keys, up to the given row count. Kestrel's c_z 512 (16, 16)
+# at 256 tokens: 1.30 -> 1.08 ms a call, torch.equal (tail_t2.py --mcast, qb2 p300c c0, 11-21); at 512 it loses
+# (3.64 -> 3.87 ms), so the gate stops at 256 x 256 rows.
+T2_WMC_MAX_ROWS = {(16, 16): 256 * 256}
+
+
+def _t2_mcast(kt, nt, gate, extra, grid, rows):
+    on = (kt, nt) in T2_MCAST or (rows <= T2_WMC_MAX_ROWS.get((kt, nt), -1) and _lever("trimul_t2_wmc"))
+    return on and not gate and not extra and grid[0] * grid[1] > 1
 
 
 # trimul_tail_hifi2: the plain-form tail's p GEMM at HiFi2 at these (kt, nt) keys, RFD4's (8, 12) and Kestrel's c_z 512
@@ -1202,7 +1213,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         defines.append(("T2_Z8", "1"))
     gx, gy = grid
     ncores = gx * gy
-    mcast = _t2_mcast(kt, nt, gate, EXTRA, grid)
+    mcast = _t2_mcast(kt, nt, gate, EXTRA, grid, _rows(x) if moved is None else int(x.padded_shape[-1]) ** 2)
     mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     me = lambda c: [int(c == 0)] if mcast else []  # noqa: E731
     grow = moved is not None and T2_GROW and _t2_grow_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA)
@@ -1442,7 +1453,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     key = ("t2", spec(x), spec(wp), str(g.dtype), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
-           _t2_mcast(kt, nt, wg is not None, 0, grid), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
+           _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,
@@ -1588,10 +1599,16 @@ def balance_split(units, ncores):
 
 def t1_rows(plan_il, units, ncores):
     """Row tiles per T1 work item: the plan's (T1_PLANS), except that whole 32-row units run as two
-    16-row halves where balance_split says so (`units` of them on `ncores`). T1_ROWS forces it."""
+    16-row halves where balance_split says so (`units` of them on `ncores`). Under `trimul_t1_il4` a plan of
+    16 or 8 rows halves the same way, down to 4 (T1_IL4). T1_ROWS forces it."""
     if T1_ROWS:
         return min(plan_il, T1_ROWS)
-    return plan_il // balance_split(units, ncores) if plan_il == 32 else plan_il
+    if plan_il == 32:
+        return plan_il // balance_split(units, ncores)
+    il = plan_il
+    while il > 4 and _lever("trimul_t1_il4") and balance_split(units * 32 // il, ncores) == 2:
+        il //= 2
+    return il
 
 
 # RFD4's pair_tail on the bf16 stream (`pair_tail_cm`) reads channel-major only where balance_split cuts its units in
@@ -1649,7 +1666,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
-           tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid),
+           tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
            str(t2_mm_fid(kt, nt, gate)), bool(rot))
     entry = _CACHE.get(key)
     if entry is None:
@@ -1749,12 +1766,31 @@ def t1_group(ct2, ntg, groups, g):
 T1_LNPASS = True
 
 
-def t1_layout(key, w8=False, lnpass=False, il=None, mask=True, nb=None):
-    """Each launch's (Q0, QN, N0, NG): t1_group's even split of t1_plan's groups, or under `lnpass` (T1_LN1 plans of
-    three or more groups) the first group then the widest whole multiple of it whose xn-reading launch fits L1.
-    g_out's tiles follow the [a | b] tiles in proportion where they divide evenly, else the even split stands."""
-    kt, ct2, ntg = key
+T1_REGROUP = 0                    # bench knob for lever trimul_t1_il4g
+
+
+def t1_regroup(key, w8, il, mask=True, nb=None):
+    """The plan's channel groups, or under `trimul_t1_il4g` (T1_REGROUP forces it), where t1_rows cut the items below
+    the plan's rows, the fewest groups (a divisor of the plan's) whose first launch fits L1 at those rows: the row
+    CBs shrink with il, so wider groups fit and T1 runs fewer launches, each reading xn once. Every channel tile is
+    computed as before (bit-identical). Kestrel's c_z 512 at 256 tokens: IL 4 takes 4 groups, 4 launches, not 5."""
     groups, plan_il = t1_plan(key, w8)
+    if il >= plan_il or not (T1_REGROUP or _lever("trimul_t1_il4g")):
+        return groups
+    from .tenstorrent import _l1_bank_bytes
+    nb = GIN_MOVE_NB if nb is None else nb
+    return next(g for g in range(1, groups + 1) if groups % g == 0 and (
+        g == groups or t1_cb_bytes(*key, mask, nb=nb, w8=w8, il=il, plan=(g, il)) <= 0.85 * _l1_bank_bytes()))
+
+
+def t1_layout(key, w8=False, lnpass=False, il=None, mask=True, nb=None, groups=None):
+    """Each launch's (Q0, QN, N0, NG): t1_group's even split of t1_plan's groups (or `groups`), or under `lnpass`
+    (T1_LN1 plans of three or more groups) the first group then the widest whole multiple of it whose xn-reading
+    launch fits L1. g_out's tiles follow the [a | b] tiles in proportion where they divide evenly, else the even split
+    stands."""
+    kt, ct2, ntg = key
+    plan_groups, plan_il = t1_plan(key, w8)
+    groups = groups or plan_groups
     even = [t1_group(ct2, ntg, groups, g) for g in range(groups)]
     q1 = ct2 // groups
     if not (lnpass and T1_LN1 and groups > 2) or (ntg * q1) % ct2:
@@ -1811,6 +1847,11 @@ T1_LN1 = True
 # 512 halves is 5 rounds against 4.65 (93 %). Bit-exact (same digest at 64/128/512, identical CIFs);
 # the op runs 2.07 -> 1.78 ms at 512 on a p150a. A/B knob; 0 = balance_split's choice (production).
 T1_ROWS = 0
+# T1_IL4 (lever trimul_t1_il4): a plan that already runs 16- or 8-row items (Kestrel's c_z 512 plans 8) halves them
+# again while balance_split lifts the core-round fill by >= 10 %, down to the kernel's 4-row items. 256 tokens on a
+# 110-core p300c chip: 256 items fill 78 % of the rounds (busiest core 3, mean 2.33), 512 items 93 %. At 512 tokens
+# 8-row items are already at 93 %, so the rule leaves 512 and up alone. Rows only move between cores (same LN, same
+# K order), so a, b and g_out are bit-identical.
 BF16_TILE, FP32_TILE = 2048, 4096
 
 
@@ -2232,7 +2273,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, pair, stats is not None, T1_STATS_RND)
-    lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb)
+    lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
+                    None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
     groups = len(lay)
     xn = alloc(shp) if T1_LN1 and groups > 1 else None
     for g in range(groups):

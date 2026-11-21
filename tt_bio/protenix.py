@@ -51,6 +51,7 @@ from .tenstorrent import (Module, CORE_GRID_MAIN, get_device, dram_peak,
                           row_block_after_refusal, device_generation, accurate_softmax_site, triatt_sdpa_hifi_site,
                           softmax_ckc, host_f64_softmax_site, site_softmax, stack_samples)
 from . import tenstorrent as _T   # for the module-level A/B toggles, which must be read live
+from . import pair_swiglu_ws as _pair_ws
 
 # The Protenix family's normal set (Protenix-v2, Protenix-v1, OpenDDE): the shared one plus transition_ws with
 # ws_l1acc, which keeps each matmul's fp32 dest sum to 2 K tiles so bf16 weights at c_z 256 / 384 take the fused
@@ -1168,14 +1169,20 @@ class AtomTransformer(_KeyedWeights, Module):
         return ttnn.from_torch(zz.reshape(B, H * nb, nq, W).contiguous(), dtype=dtype,
                                layout=ttnn.TILE_LAYOUT, device=self.device)
 
-    def _attention_superset(self, q_norm, kv_norm, apb, N, NP, zs):
+    def _attention_superset(self, q_norm, kv_norm, apb, N, NP, zs, frame=False):
         """Windowed attention for (M, N, c) inputs over the superset key window. Q is
         (M, H*nb, nq, dh); K/V are (M, H*nb, W, dh), built from the padded key rows as W/nq
-        block-shifted slices of one (M*H, nb + W/nq - 1, nq, dh) tensor."""
+        block-shifted slices of one (M*H, nb + W/nq - 1, nq, dh) tensor.
+
+        `frame` (lever atom_frame): q_norm and kv_norm are already (M, F, c) key frames
+        (`_to_frame`), so the three projections are the frames the SDPA reads in place and
+        the output comes back as an (M, F, c) frame whose non-query rows are zero."""
         H, dh, nq = self.N_HEADS, self.HEAD_DIM, self.N_QUERIES
         lead, W = self._superset()
         M, nb, S = q_norm.shape[0], NP // nq, W // nq
         nbk = nb + S - 1
+        if frame:
+            return self._attention_frame(q_norm, kv_norm, apb, zs, M, nb, nbk * nq, lead, W)
 
         def heads(x, front, rows):                       # (M, N, H*dh) -> (M, H, rows, dh)
             x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
@@ -1191,12 +1198,7 @@ class AtomTransformer(_KeyedWeights, Module):
 
         Q = self._lin(q_norm, apb + "attention.linear_q.weight", apb + "attention.linear_q.bias")
         if self._tile_heads and _T.lever("atom_kvcat"):
-            # K and V read the same kv_norm: one linear over their stacked weights writes [K | V].
-            kv = apb + "attention.linear_kv.weight"
-            if kv not in self._w:
-                self._w[kv] = torch.cat([self._w[apb + "attention.linear_k.weight"],
-                                         self._w[apb + "attention.linear_v.weight"]], 0)
-            KV = (self._lin(kv_norm, kv),)
+            KV = (self._lin(kv_norm, self._kv_weight(apb)),)
         else:
             KV = (self._lin(kv_norm, apb + "attention.linear_k.weight"),
                   self._lin(kv_norm, apb + "attention.linear_v.weight"))
@@ -1259,6 +1261,68 @@ class AtomTransformer(_KeyedWeights, Module):
             z = self._zeros[key] = ttnn.zeros((M, rows, like.shape[-1]), dtype=like.dtype,
                                                layout=ttnn.TILE_LAYOUT, device=self.device)
         return z
+
+    def _kv_weight(self, apb):
+        """K and V read the same kv_norm: their stacked weights, so one linear writes [K | V] (`atom_kvcat`)."""
+        kv = apb + "attention.linear_kv.weight"
+        if kv not in self._w:
+            self._w[kv] = torch.cat([self._w[apb + "attention.linear_k.weight"],
+                                     self._w[apb + "attention.linear_v.weight"]], 0)
+        return kv
+
+    def _attention_frame(self, q_norm, kv_norm, apb, zs, M, nb, F, lead, W):
+        from . import sdpa_generic as SG
+        H, dh = self.N_HEADS, self.HEAD_DIM
+        fr = lambda t: ttnn.reshape(t, (M, 1, F, t.shape[-1]))
+        q = self._lin(q_norm, apb + "attention.linear_q.weight", apb + "attention.linear_q.bias")
+        if _T.lever("atom_kvcat"):
+            k = v = fr(self._lin(kv_norm, self._kv_weight(apb)))          # the SDPA reads V at column H * dh
+        else:
+            k, v = (fr(self._lin(kv_norm, apb + f"attention.linear_{n}.weight")) for n in "kv")
+        if self._sdpa32:
+            g = self.device.compute_with_storage_grid_size()
+            grid, ckc = (g.x, g.y), _ATOM_SDPA32_CKC
+            kc = 32 if self.device.arch() == ttnn.Arch.WORMHOLE_B0 else W     # see _attention_superset
+        else:
+            grid, ckc, kc = tuple(_T.COMPUTE_GRID_MAIN), _ATOM_SDPA_CKC, W
+        # The kernel writes only the query rows lead .. lead + NP; the rest of this cached buffer
+        # stays the zeros it was made with, so the frame's outer rows never pick up garbage.
+        key = ("frame_out", M, F, H * dh, q.dtype)
+        o = self._zeros.get(key)
+        if o is None:
+            o = self._zeros[key] = ttnn.zeros((M, 1, F, H * dh), dtype=q.dtype, layout=ttnn.TILE_LAYOUT,
+                                               device=self.device)
+        SG.sdpa(self.device, fr(q), k, v, zs, o, self.N_QUERIES, kc, grid, ckc, dh ** -0.5,
+                atom_frame=(nb, W, lead, H))
+        ATOM_SUPERSET_STATS[0] += 1
+        return ttnn.reshape(o, (M, F, H * dh))
+
+    def _to_frame(self, x, N, NP):
+        """(M, N, c) -> the (M, F, c) key frame of `_attention_superset`: `lead` zero rows, the
+        atoms, zeros to NP, then the tail's zero rows."""
+        lead, W = self._superset()
+        M, F = x.shape[0], NP + W - self.N_QUERIES
+        x = ttnn.pad(x, [[0, 0], [0, NP - N], [0, 0]], 0.0)
+        return ttnn.concat([self._zero_rows(M, lead, x), x, self._zero_rows(M, F - lead - NP, x)], dim=1)
+
+    def _frame_terms(self, terms, N, NP):
+        """`cond_terms` with every tensor moved to the key frame, once per terms list (they are
+        built once a fold)."""
+        memo = self.__dict__.setdefault("_frame_memo", {})
+        hit = memo.get(id(terms))
+        if hit is not None and hit[0] is terms:
+            return hit[1]
+
+        def mv(t):
+            if isinstance(t, ttnn.Tensor):
+                return self._to_frame(t, N, NP)
+            if isinstance(t, tuple):
+                return type(t)(mv(u) for u in t)
+            return t
+        out = [{k: mv(t) for k, t in tb.items()} for tb in terms]
+        memo.clear()
+        memo[id(terms)] = (terms, out)
+        return out
 
     def _pair_bias(self, p, apb):
         """Atom-pair attention bias: LayerNorm(p, weight only) -> linear_nobias_z -> permute
@@ -1436,7 +1500,7 @@ class AtomTransformer(_KeyedWeights, Module):
         o = ttnn.slice(ttnn.to_layout(o, ttnn.ROW_MAJOR_LAYOUT), [0, 0, 0], [M, N, H * dh])  # (M, N, H*dh)
         return ttnn.to_layout(o, ttnn.TILE_LAYOUT)
 
-    def _block_m(self, a, s, p, b, N, NP, M, pad_bias, z_pre=None, terms=None, zs=None):
+    def _block_m(self, a, s, p, b, N, NP, M, pad_bias, z_pre=None, terms=None, zs=None, frame=False):
         apb, ctb = self._prefixes(b)
         t = terms or {}
         # atom_mm16: the kv adaLN reads the fp32 q_norm and writes bf16; q/g read one bf16 copy of it.
@@ -1446,7 +1510,7 @@ class AtomTransformer(_KeyedWeights, Module):
         if lo is not None:
             q_norm = ttnn.typecast(q_norm, lo)
         if zs is not None:
-            o = self._attention_superset(q_norm, kv_norm, apb, N, NP, zs)
+            o = self._attention_superset(q_norm, kv_norm, apb, N, NP, zs, frame=frame)
         else:
             o = self._attention_m(q_norm, kv_norm, p, apb, N, NP, M, pad_bias, z_pre=z_pre)
         g = self._lin_g(q_norm, apb)
@@ -1455,11 +1519,34 @@ class AtomTransformer(_KeyedWeights, Module):
         gate = t["gate"] if t else self._lin(s, apb + "linear_a_last.weight", apb + "linear_a_last.bias")
         a1 = _gated_residual(a, attn, gate)
         an = self._adaln(a1, s, ctb + "adaln.", t.get("ctb"), dtype=lo)
-        b1 = self._lin(an, ctb + "linear_nobias_a1.weight", activation="silu")
-        b2 = self._lin(an, ctb + "linear_nobias_a2.weight")
-        out = self._lin(ttnn.multiply(b1, b2), ctb + "linear_nobias_b.weight", dtype=self.dtype)
+        out = self._transition(an, ctb)
         cg = t["cg"] if t else self._lin(s, ctb + "linear_s.weight", ctb + "linear_s.bias")
         return _gated_residual(a1, out, cg)
+
+    def _transition(self, an, ctb):
+        """`linear_b(silu(an a1) * (an a2))`. `atom_ws` (GATED): one `pair_swiglu_ws` program, [a1 | a2] and b
+        resident in L1, where four programs (a1, a2, the multiply, b) run otherwise. It writes bf16, cast back to
+        the stream's dtype, so a block runs two programs where it ran four."""
+        if _T.lever("atom_ws") and an.dtype == ttnn.bfloat16:
+            parts = self._ws_parts(ctb)
+            acc = _T.lever("ws_l1acc")
+            if len(parts) == 1 and _pair_ws.eligible(an, *parts[0], l1acc=acc):
+                out = _pair_ws.pair_swiglu(an, *parts[0], self.compute_kernel_config.math_fidelity, l1acc=acc,
+                                           pack_silu=_T.lever("ws_psilu"))
+                _T._latch("atom_ws", "served")
+                return out if out.dtype == self.dtype else ttnn.typecast(out, self.dtype)
+            _T._latch("atom_ws", "declined")
+        b1 = self._lin(an, ctb + "linear_nobias_a1.weight", activation="silu")
+        b2 = self._lin(an, ctb + "linear_nobias_a2.weight")
+        return self._lin(ttnn.multiply(b1, b2), ctb + "linear_nobias_b.weight", dtype=self.dtype)
+
+    def _ws_parts(self, ctb):
+        """`pair_swiglu_ws.weights` of one transition block, built once."""
+        memo = self.__dict__.setdefault("_ws_memo", {})
+        if ctb not in memo:
+            w = lambda n: self._w[ctb + f"linear_nobias_{n}.weight"].float().t()     # noqa: E731  [in, out]
+            memo[ctb] = _pair_ws.weights(w("a1"), w("a2"), w("b"), self.device)
+        return memo[ctb]
 
     def __call__(self, a, s, p, mask_trunked, bias_cache=None, multiplicity=1, terms=None):
         """a,s: (1,N,c_atom) at M=1, (M,N,c_atom) at M>1; p: (nb,nq,nk,c_atompair) shared;
@@ -1477,12 +1564,20 @@ class AtomTransformer(_KeyedWeights, Module):
             # over the samples in the score add, and only s needs a real M dim (AdaLN).
             s_m = s if (terms is not None or s.shape[0] == multiplicity) else ttnn.to_layout(
                 ttnn.concat([s] * multiplicity, dim=0), ttnn.TILE_LAYOUT)
-            x = a
+            frame = (terms is not None and _T.lever("atom_frame") and self._tile_heads and self._kvwin
+                     and (self._sdpa or self._sdpa32))
+            if frame:
+                terms = self._frame_terms(terms, N, NP)
+                tb = lambda b: terms[b]
+            x = self._to_frame(a, N, NP) if frame else a
             for b in range(self.n_blocks):
                 zs = bias_cache[0][b] if bias_cache is not None else self._superset_bias(
                     self._pair_bias(p, f"diffusion_transformer.blocks.{b}.attention_pair_bias."),
                     mask_trunked, NP // self.N_QUERIES)
-                x = self._block_m(x, s_m, None, b, N, NP, multiplicity, None, terms=tb(b), zs=zs)
+                x = self._block_m(x, s_m, None, b, N, NP, multiplicity, None, terms=tb(b), zs=zs, frame=frame)
+            if frame:
+                lead = self._superset()[0]
+                x = ttnn.slice(x, [0, lead, 0], [x.shape[0], lead + N, x.shape[-1]])
             return x
         ATOM_SUPERSET_STATS[1] += self.n_blocks
         if multiplicity == 1:
@@ -3484,6 +3579,9 @@ class Protenix:
             # channel concat or transition ever materializes. Each finished block goes to the
             # host, which is where the conditioned pair is returned. OpenDDE's structural pair
             # at 1536 residues (2987 tokens) wanted a 2300133376 B fp32 relpe before any block.
+            # `pz_rows_dev`: under pz_device the blocks stay on the chip and are joined there, so a
+            # pair too big for the single pass still reaches `_pair_z_seam`'s device path.
+            keep = device and _z_sha is None and _T.lever("pz_rows_dev")
             blocks = []
             for s in range(0, N, rb):
                 e = min(s + rb, N)
@@ -3491,9 +3589,17 @@ class Protenix:
                 pb = _chain(zt, relp[s:e])
                 if zt is not z_trunk_tt:
                     ttnn.deallocate(zt)
+                if keep:
+                    blocks.append(pb)
+                    continue
                 blocks.append(Protenix._to_host(pb).reshape(e - s, N, -1))
                 ttnn.deallocate(pb)
-            return torch.cat(blocks, dim=0)
+            if not keep:
+                return torch.cat(blocks, dim=0)
+            pz = ttnn.concat(blocks, dim=1) if len(blocks) > 1 else blocks[0]
+            for b in blocks if len(blocks) > 1 else ():
+                ttnn.deallocate(b)
+            return pz
 
         rb = max(32, (256 * 2 ** 20) // (W * cz * 2) // 32 * 32)
         if N * W * cz * 2 > PAIRCOND_BLOCK_BYTES and self.diffusion.dtype == ttnn.bfloat16:

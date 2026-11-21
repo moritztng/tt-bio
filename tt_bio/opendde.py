@@ -614,7 +614,10 @@ WH_DIT = frozenset({"dit_shoist", "atom_mm16", "dit_qbox", "dit_mask_chain", "di
 # Blackhole runs the fp32 DiT's recentre as one program (dit_rec_k): bit-identical to the six-op composition (rec_check
 # max_vs_shipped 0 at 512 and 1024 tokens, bf16 and fp32 qkv; Kestrel 512 fold coords sha256 equal on 3 of 3 seeds) and
 # 13.1 ms off a 108.5 ms denoise step at 1350 MHz, -2.6 s a 512 fold (qb2 p300c c2, 2026-11-18, kestrel-wc-diffusion).
-BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k"}
+# dit_q128: dit_qbox's attention in 128-row q chunks where that leaves the busiest core fewer rows (512 padded tokens:
+# 384 against 512), outputs equal; qbox boxes at q 128 read 0.285 ms a call against 0.308-0.319 at q 256, 1350 MHz
+# (qb2 p300c c2, 2026-11-21, kestrel-wc-apb sdpa_probe and the 11-20 census).
+BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k", "dit_q128"}
 # trimul_t1_3g: a c_z 512 pair needs exactly 3 GiB of T1 outputs (a, b, g_out) at 1024 tokens, and trimul_t1_part's
 # 3/32 of a Blackhole chip's DRAM is 2.99 GiB, so without it every 1024 trimul ran the unfused channel loop (BH 1024
 # census: 98 s of pairformer trimul against 13.4 s at 512). Narrower pairs already serve T1 at 1024; for them it only
@@ -645,8 +648,20 @@ BH_S3 = frozenset({"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_
 # Stack S5 (GATED, Blackhole normal only): S3 on top of trimul_t1_3g, plus small_mm (the atom k1 linears, the
 # pair-bias projection and the OPM output on measured minimal_matmul blocks).
 BH_S5 = BH_S3 | {"small_mm"}
-BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
-                    | BH_S5)
+# Stack S6 candidate (GATED, Blackhole normal only, graded as one stack): S5 plus the conditioned pair kept on the chip
+# row-blocked (pz_rows_dev), the DiT gate on the fused q|k|v projection (apb_qkvg), the fp32 atom AdaLN as one program
+# (atom_adaln32) and the atom transition as one program (atom_ws). dit_q128 rides BH_DIT (outputs equal).
+BH_S6 = BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32", "atom_ws"}
+# The atom transformer in its key frame (bit-identical by construction: masked keys, dropped queries; kestrel-wc-atomtx).
+BH_ATOM = frozenset({"atom_frame"})
+# Bit-identical, 256 tokens only: trimul_t1_il4 moves T1 rows between cores (balance_split's 10 % rule fires it at 256,
+# not at 512+; module A/B on qb2 p300c, 1350 MHz: 3.63 -> 3.13 ms a call, torch.equal at 256/512/1024) and
+# trimul_t2_wmc multicasts the T2 weights (1.30 -> 1.08 ms a call, torch.equal; gated off above 256 where it loses).
+# Together, fold ABBA at 256 (qb2 c0): trunk 12.35 -> 11.99 s, coords sha256 equal per seed at 256 and 512.
+# ws_hsplit_wmc (bit-identical, every size): one hsplit call 3.51 -> 3.32 ms at 256, 11.81 -> 11.68 at 512.
+BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16)
+                    | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc"}
+                    | BH_DIT | BH_TRUNK | BH_S6 | BH_ATOM)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
