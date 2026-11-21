@@ -38,9 +38,10 @@ from . import hostlane
 from .envflags import env_flag
 from .size_limits import restart_lighter
 from .sample_chunks import denoise_in_chunks, resolve_sample_chunk_width
-from .token_axis import bucket_multiple as _bucket_multiple
+from .token_axis import bucket_multiple as _bucket_multiple, bounded_rows
 from .protenix_weights import remap_adaln  # single source of all v2->tt-bio weight remaps
 from . import ops
+from . import pair_transpose as PT
 from .tenstorrent import (Module, CORE_GRID_MAIN, get_device, dram_peak,
                           MSA_CHUNK_SIZE, batched_matmul, dram_bytes, msa_depth_chunks, host_park,
                           host_unpark, msa_embed, msa_row_bucket, msa_rows_host, msa_rows_mask, msa_rows_table,
@@ -234,8 +235,13 @@ X8_WH = frozenset({"trimul_x8"})
 # cdk2x2 512 x 1 on a p300 chip, AICLK 1350 MHz median in-run, the shipped Blackhole fast set written out (spd-m-protenix-6
 # dcb, 2026-11-16): 18.26 -> 17.62 s, the tail 2.12 -> 1.66 s and T1 2.12 -> 1.99 s. Measured on device time because
 # that host's wall clock moved +-2 s under load.
+# edm_device (the EDM trajectory stays on the card, as Mol-1 and OF3 already run it on Blackhole). Blackhole 512-token fast
+# grade vs the set above (spd-m-protenix-7 ge2, 2026-11-19), 44 paired folds over 4 seeds, PASS: same-seed top pose median
+# 0.220 A vs the 0.6 A bar (1.318 A A/A floor), CA-lDDT +0.0002 [-0.0002, +0.0006], iRMSD -0.12 [-0.33, -0.004], docking
+# 36/44 -> 36/44. Same folds, a p300 chip at 1325-1337 MHz median: paired warm fold -0.23 s median, -0.68 s mean, 10 of 11
+# complexes faster; the diffusion stage alone 3.49 -> 3.05 s on cdk2x2 (sp, 4 paired warm folds).
 BH_V2_FAST = frozenset({"triatt_ln", "ws_ln", "ws_lofi", "trimul_sig6", "trimul_t1w8", "trimul_bres_bh", "ws_psilu",
-                        "trimul_t1_dram", "trimul_t1g8"}) | TRIATT_LN_B8_FAST
+                        "trimul_t1_dram", "trimul_t1g8", "edm_device"}) | TRIATT_LN_B8_FAST
 # dit_shoist and trimul_t1w8 (T1's resident weights bfp8, c_z 256 in one launch) in Protenix-v2's Wormhole normal set.
 # Wormhole 512-token normal grade, shipped Protenix-v2 Wormhole normal set vs + both, 44 paired folds (spd-m-protenix
 # gstn, 2026-10-20), PASS: same-seed top pose median 0.221 A vs the 0.6 A bar (1.145 A A/A floor), CA-lDDT +0.0002
@@ -278,7 +284,12 @@ WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_p
 # 2026-10-25), 44 paired folds over 4 seeds, PASS: same-seed top pose median 0.080 A vs the 0.6 A bar (1.299 A A/A floor),
 # CA-lDDT +0.0002 [+0.0001, +0.0004], ipTM +0.0002, docking 36 -> 36. 9TY2_512 on a p300 chip, in-process A/B x3 (bhpzn,
 # AICLK not sampled): warm -0.47 / -0.18 s on ~26.4 s.
-BH_V2_NORMAL = frozenset({"trimul_t1_2g", "trimul_t1w8", "ws_psilu", "pz_device"})
+# edm_device in normal mode too (see BH_V2_FAST). Blackhole 512-token normal grade vs the set above (spd-m-protenix-7 ge2,
+# 2026-11-20), first 4 of 11 complexes, 16 paired folds, PASS: same-seed top pose median 0.138 A vs the 0.6 A bar (1.308 A
+# A/A floor), CA-lDDT +0.0006 [+0.0001, +0.0010], iRMSD -0.02 [-0.07, +0.02], docking 12/16 -> 12/16. Same folds, p300
+# chips at 1306-1331 MHz median: paired warm fold -0.39 s median, -1.08 s mean, 9 of 12 faster; diffusion stage 5.65 ->
+# 5.15 s on cdk2x2 (sp).
+BH_V2_NORMAL = frozenset({"trimul_t1_2g", "trimul_t1w8", "ws_psilu", "pz_device", "edm_device"})
 # Protenix-v2's Blackhole normal pair stack: T1 writes g_out bfp8 (trimul_t1g8), the contraction writes x bfp8 for the move
 # back (trimul_x8) and the plain T2 tail reads that moved x as bfp8 (pair_x8t). x8 needs the row-major tail, so this mode
 # drops T2CM (BH_NORMAL_DROP). Device kernel seconds from a Tracy census of cdk2x2 512 x 1 on a p300 chip, AICLK 1350 MHz
@@ -581,14 +592,14 @@ def bucketed_width(N: int, mult: int | None = None) -> int:
     return _w(N, mult or _token_pad_multiple()) if _token_bucket() else N
 
 
-def bucketed_pairformer(pf, s, z, dev, mult: int | None = None, extra_attn_bias=None):
+def bucketed_pairformer(pf, s, z, dev, mult: int | None = None, extra_attn_bias=None, keep_padded=False):
     """`token_axis.bucketed_pairformer` under this family's flag and multiple.
 
     The mechanism lives in token_axis.py next to the census; this is the two lines that decide
     whether protenix-v2 / opendde / opendde-abag use it and how wide.
     """
     from .token_axis import bucketed_pairformer as _bp
-    return _bp(pf, s, z, dev, bucketed_width(int(z.shape[1]), mult), extra_attn_bias)
+    return _bp(pf, s, z, dev, bucketed_width(int(z.shape[1]), mult), extra_attn_bias, keep_padded)
 
 
 def _msa_take_whole_path(nbytes):
@@ -2756,17 +2767,37 @@ class ConfidenceHead:
         return self.confidence_device_samples(s_inputs, s_trunk, z_base_dev, [coords], feats)[0]
 
     def confidence_device_samples(self, s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits=False):
-        """`confidence_device` for each of `coords`. Each sample's logits are read off the chip as
-        soon as it has them, and their untilize and post-processing (softmaxes, pTM/ipTM) run on
-        the host lane while the chip computes the next sample instead of between them. Same values
-        in the same order; only the host work moves."""
-        confs = []
-        for c in coords:
-            logits = self._confidence_device_logits(s_inputs, s_trunk, z_base_dev, c, feats)
+        """`confidence_device` for each of `coords`. Sample k+1 is enqueued before sample k is read,
+        so the chip computes the next sample while the host waits for, and copies off, this one's
+        logits (the read blocks until the chip reaches it); their untilize and post-processing
+        (softmaxes, pTM/ipTM) run on the host lane. The chip runs the same ops in the same order,
+        so every value is unchanged. The held sample's logits (384 bytes per token pair at 64 bins
+        and 4 x 16 heads) sit beside the next sample's pairformer, so this only happens when z_base
+        is on the chip and they fit an eighth of `concat_host_bytes()` (~1450 tokens on a p150a,
+        ~720 on Wormhole); otherwise each sample is read before the next starts."""
+        confs, held = [], None
+        N = int(s_trunk.shape[0])
+        per_pair = 2 * self._w["linear_no_bias_pae.weight"].shape[0] + len(self._bias_scale) * \
+            self._w["pairformer_stack.blocks.0.attention_pair_bias.linear_nobias_z.weight"].shape[0]
+        overlap = (not isinstance(z_base_dev, torch.Tensor)
+                   and 2 * N * N * per_pair <= _T.concat_host_bytes() // 8)   # bf16 pae, pde, block biases
+
+        def collect(logits):
             reads = [hostlane.read(t) for t in logits]
             for t in logits:
                 ttnn.deallocate(t)
             confs.append(hostlane.submit(self._postprocess_read, reads, self._dev_res["s_t_h"], feats, keep_logits))
+
+        for c in coords:
+            logits = self._confidence_device_logits(s_inputs, s_trunk, z_base_dev, c, feats)
+            if held is not None:
+                collect(held)
+            held = logits
+            if not overlap:
+                collect(held)
+                held = None
+        if held is not None:
+            collect(held)
         return [f.result() for f in confs]
 
     def _pair_embed(self, z_base, rc, dist):
@@ -2836,7 +2867,9 @@ class ConfidenceHead:
                                  epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
         pae_logits = self._dev_lin(pae_ln, "linear_no_bias_pae.weight")      # (1,N,N,64)
         ttnn.deallocate(pae_ln)
-        zot = ttnn.permute(zof, (0, 2, 1, 3))                                # transpose token axes
+        # Transpose the token axes. ttnn.permute moves each C-row on its own (1024 tokens, c_z 512: 58.5 ms a call
+        # at 0.08 of the DRAM roof, five calls a fold); pair_transpose moves whole tiles and is the same copy.
+        zot = PT.pair_transpose(zof) if PT.eligible(zof) else ttnn.permute(zof, (0, 2, 1, 3))
         # The symmetrising add feeds nothing but this norm, so it folds into the norm's
         # own kernel (tt_bio/eltwise_fusion.py).
         pde_ln = norm_residual(zof, zot, weight=self._wtt("pde_ln.weight", False),
@@ -3252,14 +3285,16 @@ class Protenix:
         return out
 
     @staticmethod
-    def _atom_pair_feats(ref_pos, ref_space_uid):
+    def _atom_pair_feats(ref_pos, ref_space_uid, n_real=None):
         """Algorithm 5 lines 1-3 (reference update_input_feature_dict): windowed atom-pair
         feats from ref_pos + ref_space_uid (NQ=32, NK=128, pad_left=48). Validated vs the
         reference (d_lm exact, v_lm/mask exact). Returns d_lm (nb,NQ,NK,3), v_lm (nb,NQ,NK,1),
-        mask_trunked (nb,NQ,NK)."""
+        mask_trunked (nb,NQ,NK). n_real: atoms past it are padding (zero position, uid 0, the
+        values the reference pads with) and the mask drops them as queries and keys."""
         import torch
         import torch.nn.functional as F
         N = ref_pos.shape[0]; NQ, NK, PADL = 32, 128, 48
+        R = N if n_real is None else n_real
         nb = (N + NQ - 1) // NQ; NP = nb * NQ; qpad = NP - N
         ruid = ref_space_uid.long()
         qpos = F.pad(ref_pos.float(), (0, 0, 0, qpad)).reshape(nb, NQ, 3)
@@ -3271,11 +3306,36 @@ class Protenix:
         kuid = torch.stack([kuid_p[b * NQ:b * NQ + NK] for b in range(nb)], 0)   # (nb,NK)
         d_lm = qpos[:, :, None, :] - kpos[:, None, :, :]                         # (nb,NQ,NK,3)
         v_lm = (quid[:, :, None] == kuid[:, None, :]).float().unsqueeze(-1)      # (nb,NQ,NK,1)
-        qidx = torch.arange(NP).reshape(nb, NQ); qval = (qidx < N).float()
+        qidx = torch.arange(NP).reshape(nb, NQ); qval = (qidx < R).float()
         kglob = torch.stack([torch.arange(b * NQ - PADL, b * NQ - PADL + NK) for b in range(nb)], 0)
-        kval = ((kglob >= 0) & (kglob < N)).float()
+        kval = ((kglob >= 0) & (kglob < R)).float()
         mask_trunked = qval[:, :, None] * kval[:, None, :]                      # (nb,NQ,NK)
         return d_lm, v_lm, mask_trunked
+
+    @staticmethod
+    def _pair_feat_rows(d_lm, v_lm):
+        """The windowed pair feats as the (nb*nq*nk, *) rows AtomFeaturization.p_lm reads."""
+        d = d_lm.reshape(-1, 3)
+        return d, v_lm.reshape(-1, 1), 1.0 / (1.0 + (d ** 2).sum(-1, keepdim=True))
+
+    def _embedder_atoms(self, feats, fi):
+        """Host inputs of the input embedder's atom encoder (`input_aae`), the atom axis padded
+        to `bounded_rows(N)`. Every op in that encoder compiles per atom count, so a raw count
+        compiled a fresh set of kernels for each protein new to a host (~13 s of an OpenDDE fold
+        on WH). Padded atoms carry zero features and mask, the pair mask drops them as queries
+        and keys, and the atom->token mean gives them zero weight; the output is per token, so
+        nothing after the encoder sees them. Returns (device args, host mask_trunked, Mmat)."""
+        import torch.nn.functional as F
+        N, S = fi["N"], fi["S"]
+        Mmat = S.t() / (S.t().sum(-1, keepdim=True) + 1e-6)
+        atoms = [feats["ref_pos"], fi["ref_charge_asinh"], feats["ref_mask"].reshape(N, 1), fi["f_in"]]
+        NA = bounded_rows(N)
+        if NA == N or "d_lm" in feats:
+            return atoms + [fi["d"], fi["v"], fi["invd"]], fi["mt"], Mmat
+        atoms = [F.pad(x, (0, 0, 0, NA - N)) for x in atoms]
+        d_lm, v_lm, mt = self._atom_pair_feats(atoms[0], F.pad(feats["ref_space_uid"], (0, NA - N)),
+                                               n_real=N)
+        return atoms + list(self._pair_feat_rows(d_lm, v_lm)), mt.float(), F.pad(Mmat, (0, NA - N))
 
     def _atom_feat_inputs(self, feats):
         """Build the per-atom feature tensors shared by both atom encoders. Accepts the
@@ -3293,9 +3353,7 @@ class Protenix:
         else:
             d_lm, v_lm, mt = self._atom_pair_feats(feats["ref_pos"], feats["ref_space_uid"])
         nb, nq, nk, _ = d_lm.shape
-        M = nb * nq * nk
-        d = d_lm.reshape(M, 3); v = v_lm.reshape(M, 1)
-        invd = (1.0 / (1.0 + (d_lm ** 2).sum(-1, keepdim=True))).reshape(M, 1)
+        d, v, invd = self._pair_feat_rows(d_lm, v_lm)
         a2t = feats["atom_to_token_idx"].long(); NT = int(a2t.max()) + 1
         S = torch.zeros(N, NT); S[torch.arange(N), a2t] = 1.0
         return dict(N=N, NT=NT, nb=nb, nq=nq, nk=nk, f_in=f_in, d=d, v=v, invd=invd,
@@ -3607,18 +3665,16 @@ class Protenix:
         per-cycle alignment draw when the caller has its own rule (OpenDDE), else the lever's."""
         fi = self._atom_feat_inputs(feats)
         N, NT, nb, nq, nk = fi["N"], fi["NT"], fi["nb"], fi["nq"], fi["nk"]
-        mt = fi["mt"]; S = fi["S"]
+        mt = fi["mt"]
         tt = self._tt
         # The trunk's host-only inputs (relp, padding, template and MSA features) are built on the
         # host lane while the chip runs the input embedder and the diffusion atom cache below.
         trunk_host = hostlane.submit(self._trunk_host_inputs, feats, NT)
         # 1) s_inputs (input embedder atom encoder)
-        Mmat = (S.t() / (S.t().sum(-1, keepdim=True) + 1e-6))
+        atoms, emb_mt, Mmat = self._embedder_atoms(feats, fi)
         dm = feats["deletion_mean"]; dm = dm.reshape(-1, 1) if dm.dim() == 1 else dm
-        s_inputs_tt = self.input_aae(
-            tt(feats["ref_pos"]), tt(fi["ref_charge_asinh"]), tt(feats["ref_mask"].reshape(N, 1)),
-            tt(fi["f_in"]), tt(fi["d"]), tt(fi["v"]), tt(fi["invd"]), mt, tt(Mmat),
-            tt(feats["restype"]), tt(feats["profile"]), tt(dm))
+        s_inputs_tt = self.input_aae(*map(tt, atoms), emb_mt, tt(Mmat),
+                                     tt(feats["restype"]), tt(feats["profile"]), tt(dm))
         s_inputs = self._to_host(s_inputs_tt)[:NT]
         # 2) diffusion atom cache (c_l, p_lm) -- t-independent and gate-controlled
         dtt = self.diffusion._up
@@ -3654,12 +3710,20 @@ class Protenix:
             return None
         return hostlane.submit(lambda: ch.z_base_host(s_inputs, z_trunk.result()))
 
-    def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False):
+    def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False, distogram=False):
         """One confidence dict per sample in `coords`: on the device when `_confidence_start` gave
         a z_base, else the host heads. `z_trunk` is a host-lane Future of the trunk pair.
         keep_logits adds each sample's pae/pde/plddt logits and the fold's distogram contact
-        probabilities, everything the upstream output writer needs."""
+        probabilities, everything the upstream output writer needs; distogram adds the distogram
+        logits themselves. Both read one distogram, computed on the host lane ahead of the samples'
+        post-processing, so it runs while the chip computes them."""
         ch = self.confidence_head
+        dist = None
+        if keep_logits or distogram:
+            dist = hostlane.submit(lambda: self.distogram_logits(z_trunk.result()))
+            if keep_logits:
+                from .protenix_output import contact_probs
+                contact = hostlane.submit(lambda: contact_probs(dist.result(), grid=self.distogram_grid))
         if z_base is None:
             confs = ch.confidence_samples(s_inputs, s_trunk, z_trunk.result(), coords, feats, keep_logits)
         else:
@@ -3668,11 +3732,11 @@ class Protenix:
                 confs = ch.confidence_device_samples(s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits)
             finally:
                 ch.drop_device_resident()
-        if keep_logits:
-            from .protenix_output import contact_probs
-            contact = contact_probs(self.distogram_logits(z_trunk.result()), grid=self.distogram_grid)
-            for c in confs:
-                c["contact_probs"] = contact
+        for c in confs:
+            if keep_logits:
+                c["contact_probs"] = contact.result()
+            if distogram:
+                c["distogram"] = dist.result()
         return confs
 
     def distogram_logits(self, z_trunk):
@@ -3878,6 +3942,20 @@ def constraint_pair_term(embedder, feat, pad):
     return z.unsqueeze(0)
 
 
+def unique_slots(xs):
+    """(distinct, slot): the distinct tensors of xs in first-seen order, and for each element of xs
+    the index of its equal in `distinct` (torch.equal, so exact). The template embedder runs one
+    stack per distinct template and still sums one term per slot."""
+    distinct, slot = [], []
+    for x in xs:
+        j = next((j for j, d in enumerate(distinct) if torch.equal(d, x)), None)
+        if j is None:
+            j = len(distinct)
+            distinct.append(x)
+        slot.append(j)
+    return distinct, slot
+
+
 class Trunk(_KeyedWeights):
     """Protenix-v2 trunk: s_inputs -> (s_trunk, z_trunk) over 10 recycling cycles.
 
@@ -4015,8 +4093,12 @@ class Trunk(_KeyedWeights):
         c_z = Trunk._derive_c_z(state_dict)
         return w or ({c_z} if c_z else set())
 
-    def _template(self, z3, tpl_a, N, nt, pmask_tt=None, attn_tt=None):
-        # tpl_a: nt device tensors, each already `linear_no_bias_a(at)` for one template.
+    def _template(self, z3, tpl_a, tslot, pmask_tt=None, attn_tt=None):
+        # tpl_a: one device tensor per DISTINCT template, each already `linear_no_bias_a(at)`;
+        # tslot[t] names template t's entry (`unique_slots`). Equal inputs give equal stack
+        # outputs, so each distinct template runs the 2-block stack once and the mean still adds
+        # one term per slot in slot order, the same adds as running every slot. Without real
+        # templates the features are one gap slot and three identical ALA slots: 2 stacks, not 4.
         # The projection is cycle-invariant, so the caller hoists it out of the recycling
         # loop (see Trunk.__call__); passing the raw host feature concat here is a bug.
         # nt template projections read this whole normed pair tensor to write two tiles of
@@ -4030,21 +4112,21 @@ class Trunk(_KeyedWeights):
         zn = self._ln(z3, "template_embedder.layernorm_z.weight",
                       "template_embedder.layernorm_z.bias", l1=True)
         vs = []
-        for t in range(nt):
-            a = host_unpark(tpl_a[t])
+        for ta in tpl_a:
+            a = host_unpark(ta)
             vs.append(ttnn.add(a, self._lin(zn, "template_embedder.linear_no_bias_z.weight"),
                                memory_config=ttnn.DRAM_MEMORY_CONFIG))
-            if a is not tpl_a[t]:
+            if a is not ta:
                 ttnn.deallocate(a)
         ttnn.deallocate(zn)
-        u = None
-        for t in range(nt):
-            v = vs[t]
+        for i, v in enumerate(vs):
             for pl in self.TPL:
                 v = pl(None, v, pmask_tt, attn_tt, attn_tt)[1]
-            v = self._ln(v, "template_embedder.layernorm_v.weight", "template_embedder.layernorm_v.bias")
-            u = v if u is None else ttnn.add(u, v)
-        u = ttnn.multiply(u, 1.0 / (1e-7 + nt))
+            vs[i] = self._ln(v, "template_embedder.layernorm_v.weight", "template_embedder.layernorm_v.bias")
+        u = vs[tslot[0]]
+        for i in tslot[1:]:
+            u = ttnn.add(u, vs[i])
+        u = ttnn.multiply(u, 1.0 / (1e-7 + len(tslot)))
         # z + linear_u(relu(u)), the embedder's residual. Per pair position, so after DRAM refuses
         # the single pass it runs in row blocks and the old z is freed at the join: at 1536 tokens
         # the c_z=384 projection alone is 1811939328 B, refused beside z with a 96 MiB/bank run.
@@ -4261,6 +4343,7 @@ class Trunk(_KeyedWeights):
             uv = feat["template_unit_vector"][t] * mc[..., None] * pm[..., None]
             bb = (feat["template_backbone_frame_mask"][t] * mc * pm).unsqueeze(-1)
             te_at.append(torch.cat([dg, pb, aai, aaj, uv, bb], -1))
+        te_at, tslot = unique_slots(te_at)
         # msa feature
         # Built in bf16, the dtype it is uploaded in: the one-hot and has_deletion are exact and
         # torch rounds deletion_value as the fp32 upload did, so the device tensor is identical,
@@ -4280,7 +4363,7 @@ class Trunk(_KeyedWeights):
             z_constraint = self._host_cast(z_constraint)
         return dict(N=N, pad=pad, feat=feat, relp=self._host_cast(relp), relp_g=relp_g,
                     token_bonds=self._host_cast(token_bonds), z_constraint=z_constraint,
-                    pm_pad=pm_pad, at_pad=at_pad, nt=nt,
+                    pm_pad=pm_pad, at_pad=at_pad, nt=nt, tslot=tslot,
                     te_at=[self._host_cast(t.unsqueeze(0)) for t in te_at], ms=ms)
 
     def __call__(self, feat, s_inputs, relp, token_bonds, progress_fn=None, n_cycles=None, host=None,
@@ -4419,7 +4502,7 @@ class Trunk(_KeyedWeights):
             # where upstream adds nothing. Inert for protenix-v2 and opendde, which both ship
             # a 2-block stack (pinned by tests/test_protenix_template_gate.py).
             if nt > 0 and self.TPL:
-                z3 = self._template(z3, tpl_a, N, nt, pmask_tt, attn_tt)
+                z3 = self._template(z3, tpl_a, host["tslot"], pmask_tt, attn_tt)
             z3 = self._msa(z3, m_feat, pmask_tt, attn_tt, rows)
             if rows is not None and not ops.taping():
                 # Held through the Pairformer, the draw left the 1536-token OpenDDE trunk's
