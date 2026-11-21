@@ -238,7 +238,13 @@ def raster_rects(a, b, gx):
 
 def _wmc_args(dev, c, g, per, gx):
     """reader.cpp's WMC args for core c: 1 + rectangles for its group's first core, 2 + that core's x, y for the rest,
-    0 (read alone) for the idle remainder."""
+    0 (read alone) for the idle remainder. Zero-padded to 17 (three rectangles): after a launch the program cache holds
+    every core of a kernel at its longest args, and a cache hit with a shorter list is a TT_FATAL."""
+    out = _wmc_args_raw(dev, c, g, per, gx)
+    return out + [0] * (17 - len(out))
+
+
+def _wmc_args_raw(dev, c, g, per, gx):
     if c >= g * per:
         return [0, 0]
     phys = lambda i: dev.worker_core_from_logical_core(ttnn.CoreCoord(i % gx, i // gx))  # noqa: E731
