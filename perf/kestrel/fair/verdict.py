@@ -63,15 +63,32 @@ def floor_check(repo, floors):
     return f
 
 
-def grade_check(quality):
+MODEL_PATHS = ("tt_bio", "pyproject.toml")  # what a fold runs; perf/, tests/, docs never change a prediction
+
+
+def model_key(repo, sha):
+    """The model bytes a commit ships (git object ids of MODEL_PATHS), or None when the sha is unknown here."""
+    out = subprocess.run(["git", "rev-parse", *(f"{sha}:{p}" for p in MODEL_PATHS)], cwd=repo,
+                         capture_output=True, text=True)
+    return tuple(out.stdout.split()) if out.returncode == 0 else None
+
+
+def grade_check(quality, repo):
     """(r, arch) -> reason or None: a cell is claimed only on a tree kestrel-quality graded on that arch
-    (QUALITY.json graded_shas, D-ko-342). The run may come first; its lines count from the first collect after."""
+    (QUALITY.json graded_shas, D-ko-342). A run counts when its commit ships the same model bytes as a graded sha
+    (model_key), so a perf/ or tests/ commit on top of a graded head never voids the grade. The run may come first;
+    its lines count from the first collect after."""
     graded = json.loads(Path(quality).read_text())["graded_shas"]
+    keys = {arch: {k for k in (model_key(repo, x) for x in shas) if k} for arch, shas in graded.items()}
+    seen = {}
 
     def g(r, arch):
         sha = r.get("sha") or ""
-        ok = len(sha) >= 9 and any(x.startswith(sha) or sha.startswith(x) for x in graded.get(arch, []))
-        return None if ok else f"ungraded: {sha[:9]} not in QUALITY.json graded_shas.{arch}"
+        if sha not in seen:
+            seen[sha] = model_key(repo, sha) if len(sha) >= 9 else None
+        ok = any(x.startswith(sha) or sha.startswith(x) for x in graded.get(arch, [])) if len(sha) >= 9 else False
+        return None if ok or (seen[sha] and seen[sha] in keys.get(arch, ())) else \
+            f"ungraded: {sha[:9]} ships no model bytes graded on {arch} (QUALITY.json graded_shas.{arch})"
     return g
 
 
@@ -306,7 +323,7 @@ def main():
     a = ap.parse_args()
     floor = floor_check(a.repo, ENGINE_FLOOR | dict(x.split("=", 1) for x in a.engine_floor))
     state = Path(a.state)
-    graded = grade_check(state / "QUALITY.json")
+    graded = grade_check(state / "QUALITY.json", a.repo)
     usd = prices(state, a.repo)
     void, charge = control_voids(a.runs)
     with tempfile.TemporaryDirectory() as d:
