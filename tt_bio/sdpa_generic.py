@@ -493,20 +493,25 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     `frame` (`build(atom_frame=...)`): q, k, v and the output are four `[B, 1, F, NH * DH]` frames,
     and virtual head `n = h * AF_NB + i` is column tile `h * DHt`, rows starting at frame tile row `i`
     (k, v: a `W`-row window) or `AF_LEAD_T + i` (q and the output: one tile row). That is
-    `kv_window`'s sliding windows read in place, with the head split and join of `qkv_fused`."""
+    `kv_window`'s sliding windows read in place, with the head split and join of `qkv_fused`.
+    K and V rows are `AF_KV_W` tiles wide and V starts at column tile `AF_V_OFF_T`, so they may be
+    one `[K | V]` projection (`atom_kvcat`)."""
     common = (_kdir() / "dataflow/dataflow_common.hpp").read_text()
     for orig, alt in _QKV_ROW_SKIPS:
         assert common.count(orig) == 1, ("qkv_fused: the wheel's dataflow_common changed", orig)
+        if frame:                                        # K and V rows may be [K | V] (AF_KV_W wide)
+            alt = alt.replace("QKV_FUSED_W - DHT_FUSED; }", "(cb_id == 0 ? QKV_FUSED_W : AF_KV_W) - DHT_FUSED; }")
         common = common.replace(orig, alt, 1)
     rows = "(nb * QKV_ROWS_T + {r}) * QKV_FUSED_W"
+    kv_rows = "(nb * QKV_ROWS_T + {r}) * AF_KV_W"
     reader = (_kdir() / "dataflow/reader_interleaved.cpp").read_text()
     for orig, alt in ((_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN)):
         assert reader.count(orig) == 1, ("mask_chain: the wheel's reader changed", orig)
         reader = reader.replace(orig, alt, 1)
     if frame:
         q_id = rows.format(r="AF_LEAD_T + nq % AF_NB + read_offset + q_row_start_tile") + " + (nq / AF_NB) * DHt;"
-        k_id = rows.format(r="k_head % AF_NB + kv_row_start_tile") + " + (k_head / AF_NB) * DHt;"
-        v_id = rows.format(r="v_head % AF_NB + kv_row_start_tile") + " + (v_head / AF_NB) * DHt;"
+        k_id = kv_rows.format(r="k_head % AF_NB + kv_row_start_tile") + " + (k_head / AF_NB) * DHt;"
+        v_id = kv_rows.format(r="v_head % AF_NB + kv_row_start_tile") + " + AF_V_OFF_T + (v_head / AF_NB) * DHt;"
         o_id = ("(nb * QKV_ROWS_T + AF_LEAD_T + nq % AF_NB + write_offset + out_row_start_tile) * OUT_FUSED_W"
                 " + (nq / AF_NB) * vDHt;")
     else:
@@ -739,7 +744,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     only the key chunks its row lists (`css_kernel_dir`).
 
     `atom_frame` is `(nb, W, lead, NH)`: q, k, v and `out` are `[B, 1, F, NH * DH]` frames (a projection
-    over the whole key frame, F rows) and the attention runs as `kv_window=(nb, W, lead, 32)` on their
+    over the whole key frame, F rows; k and v may instead be one `[B, 1, F, 2 * NH * DH]` [K | V] frame) and the attention runs as `kv_window=(nb, W, lead, 32)` on their
     head-split forms, writing the merged `out` rows `lead .. lead + 32 * nb` (the other rows are not
     touched). Addresses only (`qkv_fused_kernel_dir(frame=True)`), so it is bit-identical to building
     the head-split frames and concatenating the heads back.
@@ -778,7 +783,11 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         B_, one, F_, C_ = (int(d) for d in q.padded_shape)
         DH_ = C_ // NH
         assert one == 1 and C_ == NH * DH_ and DH_ % TILE == 0 and F_ % TILE == 0 and W % TILE == 0, (q.shape, atom_frame)
-        assert all([int(d) for d in t.padded_shape] == [B_, 1, F_, C_] for t in (k, v, out)), (k.shape, v.shape, out.shape)
+        # k and v are two frames, or the same [K | V] frame twice (`atom_kvcat`).
+        kvcat = k is v and int(k.padded_shape[-1]) == 2 * C_
+        kv_shape = [B_, 1, F_, 2 * C_ if kvcat else C_]
+        assert all([int(d) for d in t.padded_shape] == [B_, 1, F_, C_] for t in (q, out)), (q.shape, out.shape)
+        assert all([int(d) for d in t.padded_shape] == kv_shape for t in (k, v)), (k.shape, v.shape)
         assert lead % TILE == 0 and lead + nbw * TILE <= F_ and (nbw - 1) * TILE + W <= F_, (q.shape, atom_frame)
         af_real = (q, k, v, out)
         q, out = _ShapeOnly([B_, NH * nbw, TILE, DH_], q.dtype), _ShapeOnly([B_, NH * nbw, TILE, DH_], out.dtype)
@@ -989,7 +998,9 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         defines.update(QKV_FUSED_W=str(int(q.padded_shape[-1]) // TILE), DHT_FUSED=str(p["DHt"]),
                        OUT_FUSED_W=str(int(out.padded_shape[-1]) // TILE),
                        QKV_ROWS_T=str(int(q.padded_shape[2]) // TILE),
-                       AF_NB=str(atom_frame[0]), AF_LEAD_T=str(atom_frame[2] // TILE))
+                       AF_NB=str(atom_frame[0]), AF_LEAD_T=str(atom_frame[2] // TILE),
+                       AF_KV_W=str(int(kp.padded_shape[-1]) // TILE),
+                       AF_V_OFF_T=str(C_ // TILE if kvcat else 0))
     if out_merged is not None:
         # QKV_FUSED_W = DHT_FUSED leaves every read-side skip of the twin at zero; only the writer moves.
         defines.update(QKV_FUSED_W=str(p["DHt"]), DHT_FUSED=str(p["DHt"]),

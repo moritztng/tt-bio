@@ -1187,12 +1187,7 @@ class AtomTransformer(_KeyedWeights, Module):
 
         Q = self._lin(q_norm, apb + "attention.linear_q.weight", apb + "attention.linear_q.bias")
         if self._tile_heads and _T.lever("atom_kvcat"):
-            # K and V read the same kv_norm: one linear over their stacked weights writes [K | V].
-            kv = apb + "attention.linear_kv.weight"
-            if kv not in self._w:
-                self._w[kv] = torch.cat([self._w[apb + "attention.linear_k.weight"],
-                                         self._w[apb + "attention.linear_v.weight"]], 0)
-            KV = (self._lin(kv_norm, kv),)
+            KV = (self._lin(kv_norm, self._kv_weight(apb)),)
         else:
             KV = (self._lin(kv_norm, apb + "attention.linear_k.weight"),
                   self._lin(kv_norm, apb + "attention.linear_v.weight"))
@@ -1256,12 +1251,23 @@ class AtomTransformer(_KeyedWeights, Module):
                                                layout=ttnn.TILE_LAYOUT, device=self.device)
         return z
 
+    def _kv_weight(self, apb):
+        """K and V read the same kv_norm: their stacked weights, so one linear writes [K | V] (`atom_kvcat`)."""
+        kv = apb + "attention.linear_kv.weight"
+        if kv not in self._w:
+            self._w[kv] = torch.cat([self._w[apb + "attention.linear_k.weight"],
+                                     self._w[apb + "attention.linear_v.weight"]], 0)
+        return kv
+
     def _attention_frame(self, q_norm, kv_norm, apb, zs, M, nb, F, lead, W):
         from . import sdpa_generic as SG
         H, dh = self.N_HEADS, self.HEAD_DIM
+        fr = lambda t: ttnn.reshape(t, (M, 1, F, t.shape[-1]))
         q = self._lin(q_norm, apb + "attention.linear_q.weight", apb + "attention.linear_q.bias")
-        k = self._lin(kv_norm, apb + "attention.linear_k.weight")
-        v = self._lin(kv_norm, apb + "attention.linear_v.weight")
+        if _T.lever("atom_kvcat"):
+            k = v = fr(self._lin(kv_norm, self._kv_weight(apb)))          # the SDPA reads V at column H * dh
+        else:
+            k, v = (fr(self._lin(kv_norm, apb + f"attention.linear_{n}.weight")) for n in "kv")
         if self._sdpa32:
             g = self.device.compute_with_storage_grid_size()
             grid, ckc = (g.x, g.y), _ATOM_SDPA32_CKC
@@ -1275,8 +1281,7 @@ class AtomTransformer(_KeyedWeights, Module):
         if o is None:
             o = self._zeros[key] = ttnn.zeros((M, 1, F, H * dh), dtype=q.dtype, layout=ttnn.TILE_LAYOUT,
                                                device=self.device)
-        fr = lambda t: ttnn.reshape(t, (M, 1, F, H * dh))
-        SG.sdpa(self.device, fr(q), fr(k), fr(v), zs, o, self.N_QUERIES, kc, grid, ckc, dh ** -0.5,
+        SG.sdpa(self.device, fr(q), k, v, zs, o, self.N_QUERIES, kc, grid, ckc, dh ** -0.5,
                 atom_frame=(nb, W, lead, H))
         ATOM_SUPERSET_STATS[0] += 1
         return ttnn.reshape(o, (M, F, H * dh))
