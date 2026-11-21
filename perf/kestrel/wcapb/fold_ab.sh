@@ -6,7 +6,7 @@
 # BASE_LEVERS (optional): the base arm's TT_BIO_LEVERS when LEVER is already in normal, e.g. "normal-dit_q128".
 # GATE="cmd" (optional) runs once the window opens; non-zero drops the booking and runs nothing.
 set -u
-CHIP=$1; OUT=$2; LEVER=$3; SPECS=$4; OWNER=fleet-kestrel-wc-apb-fold; B=$HOME/spd/feed/book.py
+CHIP=$1; OUT=$2; LEVER=$3; SPECS=$4; OWNER=${FOLD_OWNER:-fleet-kestrel-wc-apb-fold}; B=$HOME/spd/feed/book.py
 TREE=$(cd "$(dirname "$0")/../../.." && pwd)
 case $CHIP in 0|2) ;; *) echo "chip $CHIP refused (1 sags under load, 3 is the faulty board)" >&2; exit 2;; esac
 [ -x "$TREE/perf/kestrel/idle/run.sh" ] || { echo "stage perf/kestrel/idle from wk/kestrel-wc-idle into $TREE" >&2; exit 2; }
