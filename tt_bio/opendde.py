@@ -630,11 +630,11 @@ BH_S3 = frozenset({"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_
 # Stack S5 (GATED, Blackhole normal only): S3 on top of trimul_t1_3g, plus small_mm (the atom k1 linears, the
 # pair-bias projection and the OPM output on measured minimal_matmul blocks).
 BH_S5 = BH_S3 | {"small_mm"}
-# trimul_t1_il4 moves T1 rows between cores and trimul_t1_il4g regroups the channels where it fired, both
-# bit-identical. balance_split's 10 % rule fires them at 256 tokens, not at 512+ (module A/B on qb2 p300c, 1350 MHz:
-# il4 256 3.63 -> 3.13 ms a call, torch.equal at 256/512/1024).
+# Bit-identical, 256 tokens only: trimul_t1_il4 moves T1 rows between cores (balance_split's 10 % rule fires it at 256,
+# not at 512+; module A/B on qb2 p300c, 1350 MHz: 3.63 -> 3.13 ms a call, torch.equal at 256/512/1024) and
+# trimul_t2_wmc multicasts the T2 weights (1.30 -> 1.08 ms a call, torch.equal; gated off above 256 where it loses).
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16)
-                    | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t1_il4g"} | BH_DIT | BH_TRUNK | BH_S5)
+                    | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc"} | BH_DIT | BH_TRUNK | BH_S5)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
