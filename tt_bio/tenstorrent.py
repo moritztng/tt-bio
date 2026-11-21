@@ -928,6 +928,8 @@ _FAST_MODE = False
 #                   chunk and the row's first core reads it once and multicasts it (`pair_swiglu_ws.hs_layout`): Kestrel
 #                   otherwise reads each 835 KB chunk on 27 cores, ~90 MB a call. Same rows per group. Bit-identical; one hsplit
 #                   call 3.51 -> 3.32 ms at 256 tokens, 11.81 -> 11.68 at 512, 46.37 -> 46.16 at 1024.
+#   triatt_tail_wmc gated_out_proj (the tri-attention tail) reads Wo on core 0 and multicasts it, up to
+#                   `triatt_qkv.TAIL_WMC_MAX_ROWS` output rows (Kestrel 256: ~56 MB of weight reads a call). Bit-identical.
 #   small_mm        Blackhole: three narrow-N linears on minimal_matmul with blocks measured at Kestrel's shapes
 #                   (`small_mm`): the atom transformer's bf16-operand fp32-accumulated linears, the pair-bias projection
 #                   ([S*S, c] x [c, 16] fp32) and the OPM output linear ([rows*J, 1024] x [1024, 512]). ttnn's programs
@@ -1029,7 +1031,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "triatt_head_groups", "triatt_tail_free", "small_mm", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc")
+           "ws_ln_t1l1", "triatt_head_groups", "triatt_tail_free", "small_mm", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1062,7 +1064,7 @@ UNGRADED_LEVERS = frozenset({"trunk_trace", "triatt_head_groups", "triatt_tail_f
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
                              "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "small_mm",
-                             "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc"})
+                             "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
