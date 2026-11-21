@@ -481,14 +481,19 @@ _MASK_PUSH_CHAIN = ("                            noc_async_read_barrier();\n#ifd
                     "                            cb_push_back(cb_mask_in, mask_chunk_tiles);")
 
 
-def qkv_fused_kernel_dir() -> Path:
+def qkv_fused_kernel_dir(frame=False) -> Path:
     """The wheel's SDPA reader and writer reading q, k and v straight out of one fused projection.
 
     `qkv_fused`: the tensor is `[B, 1, S, 3 * NH * DH]` (q heads, then k, then v, DH-wide each, the
     layout a fused qkv linear writes) and the output is written `[B, 1, S, NH * DH]`, the layout
     `nlp_concat_heads` gives. Only tile ADDRESSES change: head `n`'s chunk starts at column tile
     `n * DHt` of its row and every row skips the other heads' columns. The arithmetic is the stock
-    program's, so the result is bit-identical to create-heads, SDPA, concat-heads."""
+    program's, so the result is bit-identical to create-heads, SDPA, concat-heads.
+
+    `frame` (`build(atom_frame=...)`): q, k, v and the output are four `[B, 1, F, NH * DH]` frames,
+    and virtual head `n = h * AF_NB + i` is column tile `h * DHt`, rows starting at frame tile row `i`
+    (k, v: a `W`-row window) or `AF_LEAD_T + i` (q and the output: one tile row). That is
+    `kv_window`'s sliding windows read in place, with the head split and join of `qkv_fused`."""
     common = (_kdir() / "dataflow/dataflow_common.hpp").read_text()
     for orig, alt in _QKV_ROW_SKIPS:
         assert common.count(orig) == 1, ("qkv_fused: the wheel's dataflow_common changed", orig)
@@ -498,17 +503,25 @@ def qkv_fused_kernel_dir() -> Path:
     for orig, alt in ((_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN)):
         assert reader.count(orig) == 1, ("mask_chain: the wheel's reader changed", orig)
         reader = reader.replace(orig, alt, 1)
-    reader = _twin(reader, _Q_WINDOW_ORIG, "                    uint32_t q_read_tile_id = "
-                   + rows.format(r="read_offset + q_row_start_tile") + " + nq * DHt;")
-    reader = _twin(reader, _KV_WINDOW_ORIG[0], "                        const uint32_t k_start_tile_id = "
-                   + rows.format(r="kv_row_start_tile") + " + (NQH + k_head) * DHt;")
-    reader = _twin(reader, _KV_WINDOW_ORIG[1], "                        const uint32_t v_start_tile_id = "
-                   + rows.format(r="kv_row_start_tile") + " + (2 * NQH + v_head) * DHt;")
+    if frame:
+        q_id = rows.format(r="AF_LEAD_T + nq % AF_NB + read_offset + q_row_start_tile") + " + (nq / AF_NB) * DHt;"
+        k_id = rows.format(r="k_head % AF_NB + kv_row_start_tile") + " + (k_head / AF_NB) * DHt;"
+        v_id = rows.format(r="v_head % AF_NB + kv_row_start_tile") + " + (v_head / AF_NB) * DHt;"
+        o_id = ("(nb * QKV_ROWS_T + AF_LEAD_T + nq % AF_NB + write_offset + out_row_start_tile) * OUT_FUSED_W"
+                " + (nq / AF_NB) * vDHt;")
+    else:
+        q_id = rows.format(r="read_offset + q_row_start_tile") + " + nq * DHt;"
+        k_id = rows.format(r="kv_row_start_tile") + " + (NQH + k_head) * DHt;"
+        v_id = rows.format(r="kv_row_start_tile") + " + (2 * NQH + v_head) * DHt;"
+        o_id = "(nb * QKV_ROWS_T + write_offset + out_row_start_tile) * OUT_FUSED_W + nq * vDHt;"
+    reader = _twin(reader, _Q_WINDOW_ORIG, "                    uint32_t q_read_tile_id = " + q_id)
+    reader = _twin(reader, _KV_WINDOW_ORIG[0], "                        const uint32_t k_start_tile_id = " + k_id)
+    reader = _twin(reader, _KV_WINDOW_ORIG[1], "                        const uint32_t v_start_tile_id = " + v_id)
     writer = _twin((_kdir() / "dataflow/writer_interleaved.cpp").read_text(), _OUT_ID_ORIG,
-                   "                    uint32_t out_tile_id = (nb * QKV_ROWS_T + write_offset + "
-                   "out_row_start_tile) * OUT_FUSED_W + nq * vDHt;")
+                   "                    uint32_t out_tile_id = " + o_id)
     import hashlib
-    d = (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tt_bio" / "sdpa_qkv_fused"
+    d = (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tt_bio"
+         / ("sdpa_atom_frame" if frame else "sdpa_qkv_fused")
          / hashlib.sha1((reader + writer + common).encode()).hexdigest()[:12])
     if not (d / "dataflow/writer_interleaved.cpp").exists():
         (d / "dataflow").mkdir(parents=True, exist_ok=True)
@@ -697,7 +710,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
           split=None, kv_buffer_factor=2, fuse_qkv=None, gate=None, im_dtype=None,
           out_im_dtype=None, stats_dtype=None, kv_window=None, qkv_fused=None, css=None,
           keypad=None, merged_out=False, rows=None, kv_chain=False, boxes=None,
-          mask_chain=False, pv_l1acc=False):
+          mask_chain=False, pv_l1acc=False, atom_frame=None):
     """The ProgramDescriptor for the fold's SDPA call.
 
     `rows` is the real sequence length when q, k and v are head-pitched `[B, H, rows + 32, DH]`
@@ -724,6 +737,12 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
 
     `css` is `(lists, counts)` from `css_lists` (lists on device, ROW_MAJOR uint32): q chunk i visits
     only the key chunks its row lists (`css_kernel_dir`).
+
+    `atom_frame` is `(nb, W, lead, NH)`: q, k, v and `out` are `[B, 1, F, NH * DH]` frames (a projection
+    over the whole key frame, F rows) and the attention runs as `kv_window=(nb, W, lead, 32)` on their
+    head-split forms, writing the merged `out` rows `lead .. lead + 32 * nb` (the other rows are not
+    touched). Addresses only (`qkv_fused_kernel_dir(frame=True)`), so it is bit-identical to building
+    the head-split frames and concatenating the heads back.
 
     `qkv_fused` is the head count NH: `q` is a fused `[B, 1, S, 3*NH*DH]` projection (`k` and `v`
     are the same tensor) and `out` is `[B, 1, S, NH*DH]` (`qkv_fused_kernel_dir`).
@@ -753,6 +772,18 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         q = kp = vp = _ShapeOnly([B_, qkv_fused, S_, DH_], q.dtype)
         out = _ShapeOnly([B_, qkv_fused, S_, DH_], out.dtype)
         kernel_dir = kernel_dir or qkv_fused_kernel_dir()
+    if atom_frame is not None:
+        assert not (kv_window or qkv_fused or fuse_qkv or gate or merged_out or css or keypad or rows)
+        nbw, W, lead, NH = atom_frame
+        B_, one, F_, C_ = (int(d) for d in q.padded_shape)
+        DH_ = C_ // NH
+        assert one == 1 and C_ == NH * DH_ and DH_ % TILE == 0 and F_ % TILE == 0 and W % TILE == 0, (q.shape, atom_frame)
+        assert all([int(d) for d in t.padded_shape] == [B_, 1, F_, C_] for t in (k, v, out)), (k.shape, v.shape, out.shape)
+        assert lead % TILE == 0 and lead + nbw * TILE <= F_ and (nbw - 1) * TILE + W <= F_, (q.shape, atom_frame)
+        af_real = (q, k, v, out)
+        q, out = _ShapeOnly([B_, NH * nbw, TILE, DH_], q.dtype), _ShapeOnly([B_, NH * nbw, TILE, DH_], out.dtype)
+        kp, vp = _ShapeOnly([B_, NH * nbw, W, DH_], k.dtype), _ShapeOnly([B_, NH * nbw, W, DH_], v.dtype)
+        kernel_dir = kernel_dir or qkv_fused_kernel_dir(frame=True)
     if kv_window is not None:
         # `kv_window` is `(nb, W)`: k and v are FRAMES [B, NKH, F, DH], and the attention runs as if
         # K/V were [B, NKH * nb, W, DH] with head h * nb + i = frame head h, rows i*32 .. i*32 + W.
@@ -786,6 +817,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         q = q_frame
     if qkv_fused is not None:
         q, kp, vp, out = q_fused, q_fused, q_fused, out_fused
+    if atom_frame is not None:
+        q, kp, vp, out = af_real
     if out_merged is not None:
         out = out_merged
     gx, gy, num_cores = p["gx"], p["gy"], p["num_cores"]
@@ -952,6 +985,11 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         defines.update(QKV_FUSED_W=str(int(q.padded_shape[-1]) // TILE), DHT_FUSED=str(p["DHt"]),
                        OUT_FUSED_W=str(int(out.padded_shape[-1]) // TILE),
                        QKV_ROWS_T=str(int(q.padded_shape[2]) // TILE))
+    if atom_frame is not None:
+        defines.update(QKV_FUSED_W=str(int(q.padded_shape[-1]) // TILE), DHT_FUSED=str(p["DHt"]),
+                       OUT_FUSED_W=str(int(out.padded_shape[-1]) // TILE),
+                       QKV_ROWS_T=str(int(q.padded_shape[2]) // TILE),
+                       AF_NB=str(atom_frame[0]), AF_LEAD_T=str(atom_frame[2] // TILE))
     if out_merged is not None:
         # QKV_FUSED_W = DHT_FUSED leaves every read-side skip of the twin at zero; only the writer moves.
         defines.update(QKV_FUSED_W=str(p["DHt"]), DHT_FUSED=str(p["DHt"]),
@@ -1144,6 +1182,7 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            os.environ.get("TT_BIO_SDPA_ADD_GRANULARITY"),
            str(kw.get("im_dtype")), str(kw.get("out_im_dtype")), str(kw.get("stats_dtype")),
            kw.get("kv_window"), kw.get("qkv_fused"), kw.get("css") is not None, bool(kw.get("merged_out")),
+           kw.get("atom_frame"),
            kw.get("rows"), bool(kw.get("kv_chain")), kw.get("boxes"), bool(kw.get("mask_chain")),
            bool(kw.get("pv_l1acc")),
            # compiled in as EXP_APPROX_MODE: without it a same-shape approx call gets the exact program, or the reverse

@@ -1158,14 +1158,20 @@ class AtomTransformer(_KeyedWeights, Module):
         return ttnn.from_torch(zz.reshape(B, H * nb, nq, W).contiguous(), dtype=dtype,
                                layout=ttnn.TILE_LAYOUT, device=self.device)
 
-    def _attention_superset(self, q_norm, kv_norm, apb, N, NP, zs):
+    def _attention_superset(self, q_norm, kv_norm, apb, N, NP, zs, frame=False):
         """Windowed attention for (M, N, c) inputs over the superset key window. Q is
         (M, H*nb, nq, dh); K/V are (M, H*nb, W, dh), built from the padded key rows as W/nq
-        block-shifted slices of one (M*H, nb + W/nq - 1, nq, dh) tensor."""
+        block-shifted slices of one (M*H, nb + W/nq - 1, nq, dh) tensor.
+
+        `frame` (lever atom_frame): q_norm and kv_norm are already (M, F, c) key frames
+        (`_to_frame`), so the three projections are the frames the SDPA reads in place and
+        the output comes back as an (M, F, c) frame whose non-query rows are zero."""
         H, dh, nq = self.N_HEADS, self.HEAD_DIM, self.N_QUERIES
         lead, W = self._superset()
         M, nb, S = q_norm.shape[0], NP // nq, W // nq
         nbk = nb + S - 1
+        if frame:
+            return self._attention_frame(q_norm, kv_norm, apb, zs, M, nb, nbk * nq, lead, W)
 
         def heads(x, front, rows):                       # (M, N, H*dh) -> (M, H, rows, dh)
             x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
@@ -1249,6 +1255,58 @@ class AtomTransformer(_KeyedWeights, Module):
             z = self._zeros[key] = ttnn.zeros((M, rows, like.shape[-1]), dtype=like.dtype,
                                                layout=ttnn.TILE_LAYOUT, device=self.device)
         return z
+
+    def _attention_frame(self, q_norm, kv_norm, apb, zs, M, nb, F, lead, W):
+        from . import sdpa_generic as SG
+        H, dh = self.N_HEADS, self.HEAD_DIM
+        q = self._lin(q_norm, apb + "attention.linear_q.weight", apb + "attention.linear_q.bias")
+        k = self._lin(kv_norm, apb + "attention.linear_k.weight")
+        v = self._lin(kv_norm, apb + "attention.linear_v.weight")
+        if self._sdpa32:
+            g = self.device.compute_with_storage_grid_size()
+            grid, ckc = (g.x, g.y), _ATOM_SDPA32_CKC
+            kc = 32 if self.device.arch() == ttnn.Arch.WORMHOLE_B0 else W     # see _attention_superset
+        else:
+            grid, ckc, kc = tuple(_T.COMPUTE_GRID_MAIN), _ATOM_SDPA_CKC, W
+        # The kernel writes only the query rows lead .. lead + NP; the rest of this cached buffer
+        # stays the zeros it was made with, so the frame's outer rows never pick up garbage.
+        key = ("frame_out", M, F, H * dh, q.dtype)
+        o = self._zeros.get(key)
+        if o is None:
+            o = self._zeros[key] = ttnn.zeros((M, 1, F, H * dh), dtype=q.dtype, layout=ttnn.TILE_LAYOUT,
+                                               device=self.device)
+        fr = lambda t: ttnn.reshape(t, (M, 1, F, H * dh))
+        SG.sdpa(self.device, fr(q), fr(k), fr(v), zs, o, self.N_QUERIES, kc, grid, ckc, dh ** -0.5,
+                atom_frame=(nb, W, lead, H))
+        ATOM_SUPERSET_STATS[0] += 1
+        return ttnn.reshape(o, (M, F, H * dh))
+
+    def _to_frame(self, x, N, NP):
+        """(M, N, c) -> the (M, F, c) key frame of `_attention_superset`: `lead` zero rows, the
+        atoms, zeros to NP, then the tail's zero rows."""
+        lead, W = self._superset()
+        M, F = x.shape[0], NP + W - self.N_QUERIES
+        x = ttnn.pad(x, [[0, 0], [0, NP - N], [0, 0]], 0.0)
+        return ttnn.concat([self._zero_rows(M, lead, x), x, self._zero_rows(M, F - lead - NP, x)], dim=1)
+
+    def _frame_terms(self, terms, N, NP):
+        """`cond_terms` with every tensor moved to the key frame, once per terms list (they are
+        built once a fold)."""
+        memo = self.__dict__.setdefault("_frame_memo", {})
+        hit = memo.get(id(terms))
+        if hit is not None and hit[0] is terms:
+            return hit[1]
+
+        def mv(t):
+            if isinstance(t, ttnn.Tensor):
+                return self._to_frame(t, N, NP)
+            if isinstance(t, tuple):
+                return type(t)(mv(u) for u in t)
+            return t
+        out = [{k: mv(t) for k, t in tb.items()} for tb in terms]
+        memo.clear()
+        memo[id(terms)] = (terms, out)
+        return out
 
     def _pair_bias(self, p, apb):
         """Atom-pair attention bias: LayerNorm(p, weight only) -> linear_nobias_z -> permute
@@ -1426,7 +1484,7 @@ class AtomTransformer(_KeyedWeights, Module):
         o = ttnn.slice(ttnn.to_layout(o, ttnn.ROW_MAJOR_LAYOUT), [0, 0, 0], [M, N, H * dh])  # (M, N, H*dh)
         return ttnn.to_layout(o, ttnn.TILE_LAYOUT)
 
-    def _block_m(self, a, s, p, b, N, NP, M, pad_bias, z_pre=None, terms=None, zs=None):
+    def _block_m(self, a, s, p, b, N, NP, M, pad_bias, z_pre=None, terms=None, zs=None, frame=False):
         apb, ctb = self._prefixes(b)
         t = terms or {}
         # atom_mm16: the kv adaLN reads the fp32 q_norm and writes bf16; q/g read one bf16 copy of it.
@@ -1436,7 +1494,7 @@ class AtomTransformer(_KeyedWeights, Module):
         if lo is not None:
             q_norm = ttnn.typecast(q_norm, lo)
         if zs is not None:
-            o = self._attention_superset(q_norm, kv_norm, apb, N, NP, zs)
+            o = self._attention_superset(q_norm, kv_norm, apb, N, NP, zs, frame=frame)
         else:
             o = self._attention_m(q_norm, kv_norm, p, apb, N, NP, M, pad_bias, z_pre=z_pre)
         g = self._lin_g(q_norm, apb)
@@ -1467,12 +1525,20 @@ class AtomTransformer(_KeyedWeights, Module):
             # over the samples in the score add, and only s needs a real M dim (AdaLN).
             s_m = s if (terms is not None or s.shape[0] == multiplicity) else ttnn.to_layout(
                 ttnn.concat([s] * multiplicity, dim=0), ttnn.TILE_LAYOUT)
-            x = a
+            frame = (terms is not None and _T.lever("atom_frame") and self._tile_heads and self._kvwin
+                     and (self._sdpa or self._sdpa32))
+            if frame:
+                terms = self._frame_terms(terms, N, NP)
+                tb = lambda b: terms[b]
+            x = self._to_frame(a, N, NP) if frame else a
             for b in range(self.n_blocks):
                 zs = bias_cache[0][b] if bias_cache is not None else self._superset_bias(
                     self._pair_bias(p, f"diffusion_transformer.blocks.{b}.attention_pair_bias."),
                     mask_trunked, NP // self.N_QUERIES)
-                x = self._block_m(x, s_m, None, b, N, NP, multiplicity, None, terms=tb(b), zs=zs)
+                x = self._block_m(x, s_m, None, b, N, NP, multiplicity, None, terms=tb(b), zs=zs, frame=frame)
+            if frame:
+                lead = self._superset()[0]
+                x = ttnn.slice(x, [0, lead, 0], [x.shape[0], lead + N, x.shape[-1]])
             return x
         ATOM_SUPERSET_STATS[1] += self.n_blocks
         if multiplicity == 1:
