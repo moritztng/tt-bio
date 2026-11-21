@@ -932,6 +932,8 @@ _FAST_MODE = False
 #                   (state/rfd4/bets/tri128.md)
 #   pair_bias_rms   RFD4's pair biases (RMSNorm of the pair, the stacked bias projection, head-first layout, the split per
 #                   block) as one `dit_pair_bias.rms_pair_bias` program, with no padded token (state/rfd4/bets/pairbias.md)
+#   pair_bias_fuse  with pair_bias_rms: the pair transition (`pair_relu`) also computes the next blocks' pair biases from
+#                   the z' it writes (`pb`), so the bias call's read of z' goes. Off by default, ungraded.
 #   pair_write_res  RFD4's Hadamard pair write and its residual add into the float32 pair stream as one
 #                   `outer_residual` program, with no padded token (state/rfd4/bets/pairbias.md)
 #   pair_bf16z      RFD4's pair stream in bf16 between sublayers, written in place by pair_write_res, pair_tail and
@@ -1001,7 +1003,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "dit_gres", "atom_kvw")
+           "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1009,7 +1011,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # BoltzGen's designs, and its normal sets dit_pad_short.
 # RFD4's own set (rfd4.trunk.NORMAL_LEVERS) names pair_block, pair_tail, pair_tail_small, pair_bias_rms, pair_write_res,
 # trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2 and
-# pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs.
+# pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs; its Wormhole normal set
+# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats and pair_bias_fuse.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
@@ -1033,7 +1036,8 @@ UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat",
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw"})
+                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
+                             "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -11035,7 +11039,7 @@ class TriangleMultiplication(Module):
             self._gp_gout_cache[key] = cached
         return cached
 
-    def _t1_in(self, x, mask, H, shp):
+    def _t1_in(self, x, mask, H, shp, stats=None):
         """T1's `(a, b, g_out, a_masked, groups, pairs)` for this call, or None, in which case nothing ran.
         Under trimul_t1_gx a and b are None and `pairs` yields each of the `groups` channel groups' (a, b).
 
@@ -11110,7 +11114,7 @@ class TriangleMultiplication(Module):
             x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
             ckc, tuple(COMPUTE_GRID_MAIN),
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
-            fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"))
+            fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats)
         if outs is None:
             return None
         if gx:   # (None, None, g_out, fold, groups, the generator yielding each group's (a, b))
@@ -11455,7 +11459,8 @@ class TriangleMultiplication(Module):
         self._gp_in_biases(chunk_size, group)
 
     def __call__(self, x: ttnn.Tensor, mask: ttnn.Tensor | None = None,
-                 add_to_input: bool = False, fused_residual=None, stream32=None) -> ttnn.Tensor:
+                 add_to_input: bool = False, fused_residual=None, stream32=None, stats=None,
+                 stats_out=None) -> ttnn.Tensor:
         """The update, or `x + update` consuming `x` with `add_to_input` (see `_add_input`).
 
         `fused_residual` = (dropout mask or None,) is AF2's offer: where T2CM serves the tail it
@@ -11466,16 +11471,25 @@ class TriangleMultiplication(Module):
         float32 form serves the tail (`trimul_tail.fused_tail_ln(copy=)`) the update is added to it in the
         same program, the sum written over `stream32` and its bf16 copy over `x`; `stream32` comes back and
         `took_residual` is set. `stream32` may be `x` itself (RFD4's bf16 stream, `pair_bf16z`): the sum is
-        written over `x`. Anywhere else the bare update, as without it."""
+        written over `x`. Anywhere else the bare update, as without it.
+
+        `stats`: x's LayerNorm row statistics at eps 1e-5 from the kernel that wrote x (`outer_residual(stats_eps=)`),
+        which T1 reads in place of computing them. Ignored wherever T1 does not serve the call.
+
+        `stats_out` (with `stream32` is `x`): a ROW_MAJOR float32 [B, S, S/32, 64] tensor for the LayerNorm row
+        statistics at eps 1e-5 of the pair this call writes, the next trimul's `stats`. `stats_written` says whether
+        the tail filled it (T2's stream16 form); where it did not, the tensor is untouched and must not be read."""
         self.took_residual = False
+        self.stats_written = False
         u = host_acc_after_refusal(
             ("trimul", tuple(x.padded_shape), self.ending), x, lambda: _inplace_guarded(
                 "triangle multiplication", lambda: self._multiply(x, mask, add_to_input, fused_residual,
-                                                                  stream32)))
+                                                                  stream32, stats, stats_out)))
         return _add_input(x, u) if add_to_input else u
 
     def _multiply(self, x: ttnn.Tensor, mask: ttnn.Tensor | None,
-                  add_to_input: bool = False, fused_residual=None, stream32=None) -> ttnn.Tensor:
+                  add_to_input: bool = False, fused_residual=None, stream32=None, stats=None,
+                  stats_out=None) -> ttnn.Tensor:
         x_in = x  # keep the pair tensor reachable for the row-blocked tail below
         shp = [int(d) for d in x.shape]
         H = shp[1]
@@ -11500,7 +11514,7 @@ class TriangleMultiplication(Module):
         # kernel reading z once. Served, the input norm never exists: `t1` is (a, b, g_out, a
         # masked) and the channel loop below takes a and b as they are. None runs everything as
         # before.
-        t1 = None if row_norm else self._t1_in(x, mask, H, shp)
+        t1 = None if row_norm else self._t1_in(x, mask, H, shp, stats)
         if not row_norm and t1 is None:
             from tt_bio.size_limits import is_alloc_refusal
             try:
@@ -12441,10 +12455,15 @@ class TriangleMultiplication(Module):
         if (stream32 is not None and g_out_fused is not None and not x_normed and not add_to_input
                 and self.p_out_bias is None and not ops.taping()):
             t2m_flush()
-            fused = _trimul_tail.fused_tail_ln(
-                x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, g_out_fused, stream32,
-                _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
-                copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in)
+            fused = None
+            for st in ((stats_out, None) if stats_out is not None and stream32 is x_in else (None,)):
+                fused = _trimul_tail.fused_tail_ln(
+                    x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, g_out_fused, stream32,
+                    _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                    copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in, stats=st)
+                if fused is not None:
+                    self.stats_written = st is not None
+                    break
             if fused is not None:
                 ttnn.deallocate(x)
                 ttnn.deallocate(g_out_fused)

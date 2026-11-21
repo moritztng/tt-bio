@@ -35,6 +35,11 @@ ap.add_argument("--fid", default="", help="HiFi4/HiFi3/HiFi2/LoFi: run T1 at thi
 ap.add_argument("--save", default="", help="DIR: torch.save inc_{a,b,g} and t1_{a,b,g} of the --save-n call here, to locate wrong values offline")
 ap.add_argument("--save-n", type=int, default=0, help="the --ns entry (its first occurrence) whose outputs --save writes")
 ap.add_argument("--z8", action="store_true", help="z as bfp8_b (lever pair_bfp8z, the RFD4 trunk at unpadded sizes)")
+ap.add_argument("--stats", action="store_true", help="with --w8, also run T1 on row statistics computed on the host"
+                " (fused_in_ln stats, what a producer kernel would forward): its error and time, and --abl 128 on top")
+ap.add_argument("--stats-diag", action="store_true", help="with --stats: g_out's per-row error vs float64 for the computed"
+                " and forwarded statistics, by row position in the tile and against the row mean / rstd, and with the"
+                " forwarded mean or rstd rounded to bf16, to tell a layout fault from a precision one")
 ap.add_argument("--out", help="also append each JSON line here (the qb runner passes it)")
 A = ap.parse_args()
 
@@ -80,6 +85,48 @@ def rel(a, r):
     a = a.double()
     return (float((a - r).pow(2).mean().sqrt() / r.pow(2).mean().sqrt()),
             float((a - r).abs().max()))
+
+
+def stats_diag(t1w, t1st, mu, rs, ref_g, n, zd):
+    """g_out row errors with computed (w8) vs forwarded (st) statistics, see --stats-diag. The _nat variants are stats
+    with T1's own reduce scaler, 1/K truncated to bf16 (trimul_tail inv): mean and variance biased low by the same factor."""
+    def row_err(outs):
+        g = ttnn.to_torch(outs[2]).double().reshape(ref_g.shape)
+        free(outs)
+        return (g - ref_g).pow(2).mean(-1).sqrt().reshape(-1)        # one value per pair row
+    def run_st(m_, r_):
+        st = torch.cat([m_.reshape(1, n, n // 32, 32), r_.reshape(1, n, n // 32, 32)], -1)
+        dst = ttnn.from_torch(st.to(torch.float32), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
+        e = row_err(t1st(dst))
+        free([dst])
+        return e
+    e0 = row_err(t1w())
+    e1 = run_st(mu, rs)
+    bf = lambda t: t.to(torch.bfloat16).double()  # noqa: E731
+    bfc = lambda t: ((t.to(torch.float32).view(torch.int32) + 0xFFFF) & ~0xFFFF).view(torch.float32).double()  # noqa: E731,E501
+
+    def tf32(t):   # round to nearest at TF32's 10 mantissa bits (what the unpacker keeps of an fp32 operand)
+        i = t.to(torch.float32).view(torch.int32)
+        return ((i + 0xFFF + ((i >> 13) & 1)) & ~0x1FFF).view(torch.float32).double()
+    rms = lambda m_, r_: float(run_st(m_, r_).pow(2).mean().sqrt())  # noqa: E731
+    out = {"dg_rms_w8": float(e0.pow(2).mean().sqrt()), "dg_rms_st": float(e1.pow(2).mean().sqrt()),
+           "dg_rms_st_mbf16": rms(bf(mu), rs), "dg_rms_st_rbf16": rms(mu, bf(rs)),
+           "dg_rms_st_mbf16_rbf16": rms(bf(mu), bf(rs)), "dg_rms_st_mtf32_rbf16": rms(tf32(mu), bf(rs)),
+           "dg_rms_st_mtf32_rtf32": rms(tf32(mu), tf32(rs)), "dg_rms_st_rbf16ceil": rms(mu, bfc(rs))}
+    K = zd.shape[-1]
+    sb = float(torch.tensor(1.0 / K, dtype=torch.float32).view(torch.int32).bitwise_and(~0xFFFF).view(torch.float32))
+    mu_n = zd.sum(-1) * sb
+    rs_n = ((zd - mu_n[..., None]).pow(2).sum(-1) * sb + 1e-5).rsqrt()
+    out.update({"dg_rms_st_nat": rms(mu_n, rs_n), "dg_rms_st_nat_rbf16": rms(mu_n, bf(rs_n)),
+                "dg_rms_st_nat_mbf16_rbf16": rms(bf(mu_n), bf(rs_n)), "dg_rms_st_rbf16_up": rms(mu, bf(rs * (K * sb) ** -0.5))})
+    pos = torch.arange(e0.numel()) % 32
+    out["dg_ratio_by_pos"] = [round(float(e1[pos == k].pow(2).mean().sqrt() / e0[pos == k].pow(2).mean().sqrt()), 3)
+                              for k in range(32)]
+    d2 = (e1.pow(2) - e0.pow(2))
+    for name, v in (("absmean", mu.reshape(-1).abs().double()), ("rstd", rs.reshape(-1).double())):
+        v = v - v.mean()
+        out[f"dg_corr_{name}"] = round(float((d2 - d2.mean()).mul(v).mean() / (d2.std() * v.std())), 3)
+    return out
 
 
 def bad_units(a, r, il):
@@ -274,6 +321,40 @@ for n in [int(s) for s in A.ns.split(",") if s]:
                         TT.T1_ABL = m_
                         rec[f"w8_abl{m_}_ms"] = timed(lambda: free(t1w()), A.reps)
                     TT.T1_ABL = 0
+                    if A.stats:
+                        zd = z.to(d)
+                        mu = zd.mean(-1)
+                        rs = (zd.var(-1, unbiased=False) + 1e-5).rsqrt()
+                        st = torch.cat([mu.reshape(1, n, n // 32, 32), rs.reshape(1, n, n // 32, 32)], -1)
+                        dst = ttnn.from_torch(st.to(torch.float32), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                              device=dev)
+                        t1s = lambda: TT.fused_in_ln(dz, dw["gamma"], dw["beta"], dw8["wpT"], dw8["wgT"],  # noqa: E731
+                                                     dw8["wgo"], ckc, grid, mask=dm, stats=dst)
+                        rnd0 = TT.T1_STATS_RND
+                        for r_ in (0, 1, 2):        # forwarded rstd fp32 / bf16 nearest / bf16 up (reader T1STATS_RND)
+                            TT.T1_STATS_RND = r_
+                            pf = "w8st" if r_ == rnd0 else f"w8st_rnd{r_}"
+                            outs = t1s()
+                            ttnn.synchronize_device(dev)
+                            rec[f"{pf}_digest"] = digest([ttnn.to_torch(o) for o in outs])
+                            for k, o in zip("abg", outs):
+                                t = ttnn.to_torch(o)
+                                rec[f"{pf}_{k}_finite"] = bool(torch.isfinite(t).all())
+                                rec[f"{pf}_{k}_rel_rms_f64"], rec[f"{pf}_{k}_max_abs"] = rel(t.reshape(ref[k].shape),
+                                                                                            ref[k])
+                            free(outs)
+                        TT.T1_STATS_RND = rnd0
+                        if A.stats_diag:
+                            TT.T1_STATS_RND = 0     # host-side rounding variants need the reader to pass fp32 through
+                            rec.update(stats_diag(t1w, lambda st_: TT.fused_in_ln(
+                                dz, dw["gamma"], dw["beta"], dw8["wpT"], dw8["wgT"], dw8["wgo"], ckc, grid, mask=dm,
+                                stats=st_), mu, rs, ref["g"], n, zd))
+                            TT.T1_STATS_RND = rnd0
+                        rec["w8st_ms"] = timed(lambda: free(t1s()), A.reps)
+                        TT.T1_ABL = 128
+                        rec["w8st_abl128_ms"] = timed(lambda: free(t1s()), A.reps)
+                        TT.T1_ABL = 0
+                        free([dst])
             if A.ab:
                 f = t1w if A.w8 else t1
                 outs = f()
