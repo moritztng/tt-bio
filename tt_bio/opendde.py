@@ -599,7 +599,10 @@ WH_DIT = frozenset({"dit_shoist", "atom_mm16", "dit_qbox", "dit_mask_chain", "di
 # Blackhole runs the fp32 DiT's recentre as one program (dit_rec_k): bit-identical to the six-op composition (rec_check
 # max_vs_shipped 0 at 512 and 1024 tokens, bf16 and fp32 qkv; Kestrel 512 fold coords sha256 equal on 3 of 3 seeds) and
 # 13.1 ms off a 108.5 ms denoise step at 1350 MHz, -2.6 s a 512 fold (qb2 p300c c2, 2026-11-18, kestrel-wc-diffusion).
-BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k"}
+# dit_q128: dit_qbox's attention in 128-row q chunks where that leaves the busiest core fewer rows (512 padded tokens:
+# 384 against 512), outputs equal; qbox boxes at q 128 read 0.285 ms a call against 0.308-0.319 at q 256, 1350 MHz
+# (qb2 p300c c2, 2026-11-21, kestrel-wc-apb sdpa_probe and the 11-20 census).
+BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k", "dit_q128"}
 # trimul_t1_3g: a c_z 512 pair needs exactly 3 GiB of T1 outputs (a, b, g_out) at 1024 tokens, and trimul_t1_part's
 # 3/32 of a Blackhole chip's DRAM is 2.99 GiB, so without it every 1024 trimul ran the unfused channel loop (BH 1024
 # census: 98 s of pairformer trimul against 13.4 s at 512). Narrower pairs already serve T1 at 1024; for them it only

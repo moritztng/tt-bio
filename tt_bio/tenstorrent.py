@@ -869,6 +869,9 @@ _FAST_MODE = False
 #                   projection as a fourth block of columns, `_sdpa32_fused` reads q, k, v at that wider row and the
 #                   recentre program reads the gate in place, applies sigmoid and writes the gated output bf16 (lp.mid),
 #                   so neither the separate gate linear nor the gate multiply runs
+#   dit_q128        with dit_qbox, the token DiT's fp32 attention takes 128-row q chunks where their boxes leave the
+#                   busiest core fewer rows than 256's (512 tokens on Blackhole's 110 cores: 384 against 512 rows);
+#                   the k chunk does not move, so every row's softmax is bit-identical
 #   dit_pad_short   with dit_chunk, Boltz-2 / BoltzGen's token DiT stages its bias at the first tile multiple a 192-320
 #                   chunk divides rather than the 256 grid (`dit_bias_pad_len`): BoltzGen's 544 tokens at 576, not 768
 #   relp_gather     the Protenix family's trunk input projects relative position by one row gather from a per-fold
@@ -1021,7 +1024,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
-           "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g", "apb_qkvg",
+           "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g", "apb_qkvg", "dit_q128",
            "ws_ln_t1l1", "triatt_head_groups", "triatt_tail_free", "small_mm")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -3515,7 +3518,9 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
     sdpa_generic.plan spreads (batch, head, q chunk) over the grid, so at one sample and 16 heads
     a 512-token call is 32 units of 256 rows: 32 busy cores of 72 on Wormhole, of 110 on Blackhole.
     Under dit_qsplit the q chunk is the one with the fewest rows on the busiest core (ties keep the
-    larger). The k chunk does not move, so every row's softmax reads its keys in the same order:
+    larger). dit_q128 makes the same choice on dit_qbox's boxes: at 5 samples x 16 heads on 110 cores the boxes leave
+    384 rows of 128 on the busiest core at 512 tokens against 512 rows of 256, tie at 1024 and 2048 (256 kept).
+    The k chunk does not move, so every row's softmax reads its keys in the same order:
     work moves between cores, not arithmetic.
     """
     g = dev.compute_with_storage_grid_size()
@@ -3533,10 +3538,15 @@ def _sdpa32_chunks(dev, B: int, heads: int, n: int):
     boxes = None
     if lever("dit_qbox"):
         from .sdpa_generic import box_split
-        best = rows(q_chunk)
-        bs = box_split(B, heads, n // q_chunk, cores)
-        if bs and bs[0] * q_chunk < best:
-            boxes = bs[1]
+
+        def boxed(chunk):
+            bs = box_split(B, heads, n // chunk, cores)
+            return (bs[0] * chunk, bs[1]) if bs and bs[0] * chunk < rows(chunk) else (rows(chunk), None)
+        best, boxes = boxed(q_chunk)
+        if big == 256 and q_chunk == 256 and lever("dit_q128"):
+            r128, b128 = boxed(128)
+            if r128 < best:
+                q_chunk, boxes = 128, b128
     return q_chunk, k_chunk, (g.x, g.y), boxes
 
 

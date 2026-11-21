@@ -27,6 +27,7 @@ REAL = {2048: 1924, 512: 462, 1024: 926}
 dev = T.get_device()
 out_f = open(sys.argv[1], "a")
 sizes = [int(a) for a in sys.argv[2:]] or [512, 2048]
+only = os.environ.get("ARMS", "").split(",") if os.environ.get("ARMS") else None
 F = ttnn.MathFidelity
 
 
@@ -61,8 +62,17 @@ def reference(q64, m64, n, scale):
     return out.reshape(B, n, H * P)
 
 
-def run(qkv, mask, scale, N, *, fid=F.HiFi4, approx=False, k_chunk=None, q_chunk=None, chain=True, boxes=True):
-    chunk, kc, grid, bx = T._sdpa32_chunks(dev, B, H, N)
+SERVED = frozenset({"dit_qbox", "dit_mask_chain", "dit_qkvf"})   # Blackhole normal's levers on this call
+T._LEVERS = SERVED
+
+
+def run(qkv, mask, scale, N, *, fid=F.HiFi4, approx=False, k_chunk=None, q_chunk=None, chain=True, boxes=True,
+        levers=frozenset()):
+    T._LEVERS = SERVED | levers
+    try:
+        chunk, kc, grid, bx = T._sdpa32_chunks(dev, B, H, N)
+    finally:
+        T._LEVERS = SERVED
     if q_chunk:
         chunk = q_chunk
         bx = SG.box_split(B, H, N // chunk, grid[0] * grid[1])
@@ -75,7 +85,7 @@ def run(qkv, mask, scale, N, *, fid=F.HiFi4, approx=False, k_chunk=None, q_chunk
     return out
 
 
-ARMS = (("served", {}), ("exp_approx", {"approx": True}), ("hifi3", {"fid": F.HiFi3}), ("hifi2", {"fid": F.HiFi2}),
+ARMS = (("served", {}), ("dit_q128", {"levers": frozenset({"dit_q128"})}), ("exp_approx", {"approx": True}), ("hifi3", {"fid": F.HiFi3}), ("hifi2", {"fid": F.HiFi2}),
         ("no_chain", {"chain": False}), ("q128", {"q_chunk": 128}), ("k512", {"k_chunk": 512}),
         ("k128", {"k_chunk": 128}))
 
@@ -100,7 +110,7 @@ for N in sizes:
         rn = float(ref.pow(2).mean().sqrt())
         base = None
         for name, kw in ARMS:
-            if qdt == ttnn.float32 and name != "served":
+            if qdt == ttnn.float32 and name != "served" or only and name not in only:
                 continue
             res = {"N": N, "tokens": n, "qkv": str(qdt), "arm": name, "arch": T.arch_name()}
             try:
