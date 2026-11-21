@@ -22,6 +22,7 @@ scripts/bringup_gate.py reads, FAIR.md (earlier verdicts kept) and rows/kestrel-
 deck auto-publishes and the model is embargoed (charter EMBARGO 7).
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import re
@@ -63,14 +64,16 @@ def floor_check(repo, floors):
     return f
 
 
-MODEL_PATHS = ("tt_bio", "pyproject.toml")  # what a fold runs; perf/, tests/, docs never change a prediction
-
-
 def model_key(repo, sha):
-    """The model bytes a commit ships (git object ids of MODEL_PATHS), or None when the sha is unknown here."""
-    out = subprocess.run(["git", "rev-parse", *(f"{sha}:{p}" for p in MODEL_PATHS)], cwd=repo,
-                         capture_output=True, text=True)
-    return tuple(out.stdout.split()) if out.returncode == 0 else None
+    """The model bytes a commit ships, or None when the sha is unknown here: the git tree id of tt_bio plus a hash of
+    pyproject.toml without its `version = ...` line (D-ko-345: a release bump changes no prediction, deps and extras
+    still count). perf/, tests/ and docs never change a prediction."""
+    tree = subprocess.run(["git", "rev-parse", f"{sha}:tt_bio"], cwd=repo, capture_output=True, text=True)
+    proj = subprocess.run(["git", "show", f"{sha}:pyproject.toml"], cwd=repo, capture_output=True, text=True)
+    if tree.returncode or proj.returncode:
+        return None
+    deps = "".join(ln for ln in proj.stdout.splitlines(True) if not re.match(r"version\s*=", ln))
+    return tree.stdout.strip(), hashlib.sha256(deps.encode()).hexdigest()
 
 
 def grade_check(quality, repo):
