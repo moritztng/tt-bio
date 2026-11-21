@@ -5,6 +5,72 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Changed
+- **RFD4 designs about 3 % faster on Wormhole in normal mode.** Triangle multiplication takes its LayerNorm row
+  statistics from the kernel that wrote the pair instead of recomputing them, and the pair transition also produces the
+  next blocks' attention pair biases. A 336-token design 28.5 -> 27.7 s at 1000 MHz. On 12 paired seeds the designed
+  chain moves 2.3 A (median CA RMSD), against 28.5 A between two seeds. Blackhole and `--fast` are unchanged.
+
+## [0.42.0] - 2026-11-21
+
+### Changed
+- **OpenDDE and Protenix-v2 start faster on a protein the server has not folded before.** Shapes that used to follow
+  the exact protein length now snap to a small set of widths, so fewer kernels compile per new protein. On Wormhole an
+  OpenDDE fold of a new protein spends 25 s on first-time setup instead of 33 s, and a new Protenix-v2 protein takes
+  101 s instead of 114 s. Results are bit-identical; repeat folds are unchanged.
+- **Boltz-2 is about 2-4 % faster on Wormhole and Blackhole, both modes.** Atom attention reads its key windows in
+  place instead of copying them, and triangle multiplication hands its intermediate to the next kernel in 8-bit block
+  floating point; `--fast` also runs the diffusion transformer's adaptive LayerNorm as one fused kernel. A 512-token
+  fold is about 0.5 s faster in normal mode and 0.6 s in `--fast` on Wormhole, 0.24 s and 0.38 s on Blackhole.
+  Structure accuracy unchanged on 44 paired normal folds and 44 paired fast folds per architecture.
+
+## [0.41.0] - 2026-11-21
+
+### Changed
+- **ESMFold2 and ESMFold2-Fast `--fast` are about 5-6 % faster on Blackhole.** Triangle multiplication hands its
+  gated output to the next kernel in 8-bit block floating point. A 512-residue ESMFold2 fold 10.42 -> 9.76 s,
+  ESMFold2-Fast 6.63 -> 6.30 s. Accuracy holds the `--fast` bar for both models. Normal mode and Wormhole are unchanged.
+- **Boltz-2 is about 3 % faster on Wormhole, both modes.** Atom attention reads its key windows in place instead of
+  copying them, and triangle multiplication hands its intermediate to the next kernel in 8-bit block floating point;
+  `--fast` also runs the diffusion transformer's adaptive LayerNorm as one fused kernel. A 512-token fold is about
+  0.5 s faster in normal mode and 0.6 s in `--fast`. Structure accuracy unchanged on 44 paired normal folds and 44
+  paired fast folds. Blackhole is unchanged.
+
+## [0.40.0] - 2026-11-20
+
+### Changed
+- **Protenix-v2 is slightly faster on Blackhole, both modes.** The diffusion trajectory stays on the card, as Mol-1 and
+  OpenFold3 already do there. The diffusion stage of a 512-token complex 3.49 -> 3.05 s in `--fast` and 5.65 -> 5.15 s
+  in normal mode; a whole fold is 0.23 s (fast) and 0.39 s (normal) faster at the median. Structure accuracy unchanged
+  on 44 paired fast folds and 44 paired normal folds. Wormhole is unchanged.
+- **Protenix-v2, OpenDDE and Mol-1 skip duplicate template work.** Without real templates the template features are
+  one gap slot and three identical slots, so the trunk now runs the template stack once per distinct template. Output
+  is bit-identical. A 512-token Protenix-v2 fold on Blackhole is about 2 % faster in both modes (24.95 -> 24.45 s
+  normal, 20.23 -> 19.86 s `--fast`).
+
+## [0.39.0] - 2026-11-20
+
+### Changed
+- **OpenDDE `--fast` is about 2 % faster on Wormhole.** Two more shared pair-stack kernels run in fast mode. A
+  512-token complex 71.7 -> 70.4 s; structure accuracy unchanged on 44 paired folds.
+- **BoltzGen is about 3 % faster on Wormhole in both modes.** The atom attention reads its key windows in place, and
+  the pair stack runs six more of the shared kernel levers. A 514-token design 28.95 -> 27.98 s in `--fast`,
+  30.03 -> 29.37 s in normal mode; design quality unchanged on 64 paired designs per mode.
+- **BoltzGen `--fast` is about 5 % faster on Blackhole.** The atom attention reads its key windows in place, as on
+  Wormhole. A 514-token design 18.32 -> 17.45 s; design quality unchanged on 40 paired designs. Blackhole normal mode
+  is unchanged.
+
+## [0.38.0] - 2026-11-19
+
+### Changed
+- **BoltzGen is about 3 % faster on Wormhole in both modes.** The atom attention reads its key windows in place, and
+  the pair stack runs six more of the shared kernel levers. A 514-token design 28.95 -> 27.98 s in `--fast`,
+  30.03 -> 29.37 s in normal mode; design quality unchanged on 64 paired designs per mode. Blackhole is unchanged.
+- **RoseTTAFold3 `--fast` is about 3 % faster on Wormhole.** It now runs the five pair-stack kernel levers Boltz-2's
+  Wormhole fast mode already uses. A 512-residue fold 34.3 -> 33.0 s; every complex of the 11-complex test set folds
+  2.5-4.1 % faster, accuracy unchanged on 44 paired folds (same-seed structure 0.29 A apart against a 0.60 A bar,
+  docking success 28/44 on both). Normal mode and Blackhole are unchanged.
+
 ## [0.37.0] - 2026-11-18
 
 ### Changed

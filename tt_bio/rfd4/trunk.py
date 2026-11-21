@@ -531,17 +531,22 @@ class PairUpdate(Module):
         op = ttnn.multiply if hadamard else ttnn.add
         return op(pj4, pi4), hadamard
 
-    def _transition_block(self, z, resid=None):
+    def _transition_block(self, z, resid=None, pb=None):
         """`pair_block`: LayerNorm, fc1 + bias, ReLU, fc2 + bias as one program, unmasked; None where it does not
         serve. The hidden stays in the core's L1 and no normalised copy of z is written. With `resid` (the float32
         stream `z` is the bf16 copy of, or under `pair_bf16z` z itself) the update is added to it in the same
-        program, both written in place: returns `(resid, z)`."""
+        program, both written in place: returns `(resid, z)`. `pb` (`pair_bias_fuse`, with resid z itself): the same
+        program also computes the next group's pair biases into `self.biases`, where `pb_eligible`."""
         from .. import pair_swiglu_ws
         w1, b1, w2, b2 = self.tr_ws
         ln = (self.tr_ln_w, self.tr_ln_b)
         if not pair_swiglu_ws.relu_eligible(z, w1, w2, ln, resid=resid):
             return None
         fid = ttnn.MathFidelity.HiFi2 if lever("pair_block_hifi2") else self.compute_kernel_config.math_fidelity
+        if pb is not None and resid is z and pair_swiglu_ws.pb_eligible(z):
+            z, zb, self.biases = pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, fidelity=fid, ln=ln + (EPS,), resid=resid,
+                                                          pb=pb)
+            return z, zb
         return pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, fidelity=fid, ln=ln + (EPS,), resid=resid)
 
     def _transition(self, z, pair_mask_c):
@@ -571,19 +576,26 @@ class PairUpdate(Module):
             ttnn.deallocate(zb)
         return z
 
-    def run(self, x, z, mask, pair_mask, pair_mask_c):
+    def run(self, x, z, mask, pair_mask, pair_mask_c, pb=None):
         """`__call__`, returning `(z, zb)`: the new pair and its `dtype` copy, which every residual
-        write produces alongside the pair and the trunk's next pair bias reads."""
+        write produces alongside the pair and the trunk's next pair bias reads. `pb` = (W^T, eps, heads, n_out) of
+        the next bias group (`pair_bias_fuse`): `self.biases` is then that group's biases if the transition made
+        them, else None."""
+        self.biases = None
         xs = _as(x, self.dtype)
         rd = z.dtype if self.residual_dtype == ttnn.bfloat8_b else self.residual_dtype   # `Trunk.pair_dtype`
-        both = None
+        both, stats = None, None
         if (lever("pair_write_res") and self.pair_write == "hadamard" and mask is None
                 and (z.dtype == ttnn.float32 or lever("pair_bf16z"))):
-            # no padded token: the Hadamard product is formed and added to the pair stream in one program
+            # no padded token: the Hadamard product is formed and added to the pair stream in one program;
+            # `trimul_t1_stats`: it also writes the row statistics of zb that tri_out's T1 LayerNorm would compute
             pi, pj = self._factors(xs, mask)
-            both = outer_residual.outer_residual(z, pi, pj)
+            both = outer_residual.outer_residual(z, pi, pj, stats_eps=1e-5 if lever("trimul_t1_stats") else None)
         if both is not None:
-            z, zb = both
+            if len(both) == 3:
+                z, zb, stats = both
+            else:
+                z, zb = both
         else:
             write, write_masked = self._write(xs, mask)
             z, zb = _residual(z, write, rd, None if write_masked else pair_mask_c,
@@ -604,14 +616,31 @@ class PairUpdate(Module):
             u = None
             if not own_mask and unmasked and fused and whole and lever("pair_tail"):
                 # no residual mask: the triangle's output tail adds into the pair stream in the same program,
-                # z and zb written in place
+                # z and zb written in place. `trimul_t1_stats2`: tri_out's tail also writes the row statistics of
+                # the z tri_in's T1 then reads (zb is z on the bf16 stream), as outer_residual does for tri_out
                 tri = self.tri_out if sub is subs[0][0] else self.tri_in
-                u = tri(zb, pair_mask, stream32=z)
+                st_out = None
+                if tri is self.tri_out and zb is z and lever("trimul_t1_stats2"):
+                    B, n = int(z.shape[0]), int(z.shape[1])
+                    st_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32,
+                                                            ttnn.ROW_MAJOR_LAYOUT, z.device(), ttnn.DRAM_MEMORY_CONFIG)
+                u = tri(zb, pair_mask, stream32=z, stats=stats, stats_out=st_out)
+                if stats is not None:
+                    ttnn.deallocate(stats)   # read by this call alone: z moves on
+                    stats = None
+                if st_out is not None:
+                    if tri.took_residual and tri.stats_written:
+                        stats = st_out
+                    else:
+                        ttnn.deallocate(st_out)
                 if tri.took_residual:
                     continue
+            if stats is not None:
+                ttnn.deallocate(stats)   # z moves on without a reader of these
+                stats = None
             if own_mask and unmasked and self.tr_ws is not None and fused:
                 # the transition with no residual mask: its residual write rides the same program, in place
-                both = self._transition_block(zb, resid=z)
+                both = self._transition_block(zb, resid=z, pb=pb)
                 if both is not None:
                     z, zb = both
                     continue
@@ -768,12 +797,23 @@ FAST_LEVERS = NORMAL_LEVERS
 #: clears the fast bar. It fails the normal trunk parity suite (above), so normal does not take it, and Blackhole
 #: is ungraded (state/spd-m-rfd4.md).
 WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
+#: Wormhole normal adds two pair-stream fusions. `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
+#: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`:
+#: the pair transition also computes the next group's pair biases from the z it writes (Wormhole only, its 32 B
+#: DRAM rows; `pair_swiglu_ws.pb_eligible`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium,
+#: b1): 28.505 -> 27.706 s a design (-2.8 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of 6 per
+#: arm, every pair -0.76 to -0.78 s. T1's g vs float64: rel RMS 0.0129 against 0.0131 computing the stats in place.
+#: The bias fusion is bit-equal to the separate bias program. 12 paired seeds: designed-chain CA RMSD median 2.33 A
+#: against a 28.51 A seed floor, ratio 0.082 against the 0.5 kill line, no oracle-free column failed
+#: (state/spd-m-rfd4-2.md). Blackhole is unmeasured.
+WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse"}
 
 
 def mode_levers() -> frozenset:
     """This process's RFD4 trunk lever set: the mode's set for this card's arch, or TT_BIO_LEVERS."""
     from ..tenstorrent import is_wormhole
-    return model_levers(normal=NORMAL_LEVERS, fast=WH_FAST_LEVERS if is_wormhole() else FAST_LEVERS)
+    wh = is_wormhole()
+    return model_levers(normal=WH_NORMAL_LEVERS if wh else NORMAL_LEVERS, fast=WH_FAST_LEVERS if wh else FAST_LEVERS)
 
 
 class Trunk(Module):
@@ -840,6 +880,13 @@ class Trunk(Module):
             self.bias_wts = [dit_pair_bias.rms_weight([mhas[i].bias_w_host for i in g], self.device)
                              for g in self.bias_groups]
 
+    @staticmethod
+    def _masked(out, mask_scaled):
+        masked = [ttnn.add(t, mask_scaled) for t in out]
+        for t in out:
+            ttnn.deallocate(t)
+        return masked
+
     def _group_biases(self, k, zb, mask_scaled):
         """The pre-scaled [b, heads, n, n] pair bias of every block in `bias_groups[k]`."""
         g = self.bias_groups[k]
@@ -847,12 +894,7 @@ class Trunk(Module):
                 and dit_pair_bias.rms_eligible(zb, self.bias_wts[k])):
             out = dit_pair_bias.rms_pair_bias(zb, self.bias_wts[k], EPS, self.n_heads, n_out=len(g),
                                               fidelity=self.compute_kernel_config.math_fidelity)
-            if mask_scaled is None:
-                return out
-            masked = [ttnn.add(t, mask_scaled) for t in out]
-            for t in out:
-                ttnn.deallocate(t)
-            return masked
+            return out if mask_scaled is None else self._masked(out, mask_scaled)
         both = pair_biases(zb, self.bias_ws[k], mask_scaled, self.compute_kernel_config, self.dtype)
         if len(g) == 1:
             return [both]
@@ -902,10 +944,16 @@ class Trunk(Module):
         mask_scaled = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
         if zb is None:
             zb = _as(z, self.dtype)  # the attention's pair bias reads z; cast once per pair update
-        biases = []
+        biases, made = [], None
+        fuse = (self.bias_wts is not None and lever("pair_bias_fuse")
+                and (mask_scaled is None or lever("mask_at_mix")))
         for i, block in enumerate(self.blocks):
             if i in self._group_at:
-                biases = self._group_biases(self._group_at[i], zb, mask_scaled)
+                if made is not None:   # `pair_bias_fuse`: the transition before this block made them
+                    biases = made if mask_scaled is None else self._masked(made, mask_scaled)
+                    made = None
+                else:
+                    biases = self._group_biases(self._group_at[i], zb, mask_scaled)
             bias = biases.pop(0)
             s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias)
             self._ran = (self._ran[0], self._ran[1] + 1)
@@ -914,7 +962,10 @@ class Trunk(Module):
             s = s_new
             pu = self.pair_updates.get(i)
             if pu is not None:
-                z_new, zb_new = pu.run(s, z, mask, pair_mask, pair_mask_c)
+                k = self._group_at.get(i + 1)
+                pb = None if not fuse or k is None else (self.bias_wts[k], EPS, self.n_heads, len(self.bias_groups[k]))
+                z_new, zb_new = pu.run(s, z, mask, pair_mask, pair_mask_c, pb=pb)
+                made = pu.biases
                 if zb is not z:
                     ttnn.deallocate(zb)
                 ttnn.deallocate(z)

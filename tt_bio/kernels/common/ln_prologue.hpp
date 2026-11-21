@@ -26,9 +26,17 @@
 
 // LN_ABL (bench-only, 0 in every model path; trimul_in_t1 maps ABL bits 128 / 256 to it): bit 0 skips the * gamma and
 // + beta stages (the normalised tile is copied to the pack hook), bit 1 reduces x - mean directly instead of its
-// square. Each prices what fusing those stages away could save.
+// square, bit 2 skips the statistics (mean reduce, square, variance reduce, rsqrt) and centres / scales by the eps
+// tile instead: wrong values, the timing of a row whose mean and rstd arrive precomputed from the kernel that wrote x.
+// Each prices what fusing those stages away could save.
 #ifndef LN_ABL
 #define LN_ABL 0
+#endif
+// LN_STATS (trimul_in_t1 T1STATS): the row statistics arrive precomputed from the kernel that wrote x, one fp32 tile of
+// means and one of rstd = rsqrt(var + eps) per row tile (column 0), pushed by the reader into C::mean and C::rstd.
+// layer_norm_row then only centres and scales (fp32, as the two-pass path does) before gamma and beta.
+#ifndef LN_STATS
+#define LN_STATS 0
 #endif
 // LN_BLK: channel tiles per dest acquire in layer_norm_row's eltwise stages (1 or 4, a half-sync fp32 dest holds 4).
 // Same ops on the same values in other dest slots, so bit-identical; a kernel opts in with the define.
@@ -109,15 +117,19 @@ ALWI void rstd() {
     cb_wait_front(C::rstd, 1);
 }
 
-// Kt tiles at the front of C::x (popped unless KEEP_X: the caller reads the raw row again and pops it) -> pack(i)
-// for every channel tile i, `out` the CB pack writes to (its data format is configured here).
-template <class C, class Pack, bool KEEP_X = false>
-ALWI void layer_norm_row(uint32_t out, Pack pack) {
+// The two-pass statistics of the Kt tiles at the front of C::x: C::rstd gets rsqrt(var + eps) (column 0, waited on),
+// C::xc x - mean (Kt tiles, waited on), C::mean the row means (column 0; popped under POP, and x with it, as soon as
+// x - mean is formed). Shared by layer_norm_row and by the kernels that forward a row's statistics to the next
+// LayerNorm (outer_residual OR_STATS), which keep x and the mean (POP false).
+template <class C, bool POP>
+ALWI void row_stats() {
     row_mean<C>(C::x, C::mean, false);                    // mean
     cb_wait_front(C::mean, 1);
     stage<C, SUB_COL, LN_BLK>(C::x, C::mean, C::xc);              // xc = x - mean
-    if constexpr (!KEEP_X) cb_pop_front(C::x, C::Kt);
-    cb_pop_front(C::mean, 1);
+    if constexpr (POP) {
+        cb_pop_front(C::x, C::Kt);
+        cb_pop_front(C::mean, 1);
+    }
     cb_wait_front(C::xc, C::Kt);
     if constexpr (LN_ABL & 2) {
         row_mean<C>(C::xc, C::var, false);
@@ -126,10 +138,44 @@ ALWI void layer_norm_row(uint32_t out, Pack pack) {
         row_mean<C>(C::tmp, C::var, true);                // var (biased, as layer_norm)
     }
     rstd<C>();                                            // rstd = rsqrt(var + eps)
+}
+
+// Kt tiles at the front of C::x (popped unless KEEP_X: the caller reads the raw row again and pops it) -> pack(i)
+// for every channel tile i, `out` the CB pack writes to (its data format is configured here).
+template <class C, class Pack, bool KEEP_X = false>
+ALWI void layer_norm_row(uint32_t out, Pack pack) {
+    if constexpr (LN_STATS) {
+        cb_wait_front(C::x, C::Kt);
+        cb_wait_front(C::mean, 1);
+        stage<C, SUB_COL, LN_BLK>(C::x, C::mean, C::xc);          // xc = x - mean
+        if constexpr (!KEEP_X) cb_pop_front(C::x, C::Kt);
+        cb_pop_front(C::mean, 1);
+        cb_wait_front(C::xc, C::Kt);
+        cb_wait_front(C::rstd, 1);
+        stage<C, MUL_COL, LN_BLK>(C::xc, C::rstd, C::tmp);        // norm = xc * rstd
+        cb_pop_front(C::xc, C::Kt);
+        cb_pop_front(C::rstd, 1);
+        cb_wait_front(C::tmp, C::Kt);
+    } else if constexpr (LN_ABL & 4) {
+        cb_wait_front(C::x, C::Kt);
+        stage<C, SUB_COL, LN_BLK>(C::x, C::eps, C::xc);
+        if constexpr (!KEEP_X) cb_pop_front(C::x, C::Kt);
+        cb_wait_front(C::xc, C::Kt);
+        stage<C, MUL_COL, LN_BLK>(C::xc, C::eps, C::tmp);
+        cb_pop_front(C::xc, C::Kt);
+        cb_wait_front(C::tmp, C::Kt);
+    } else {
+    if constexpr (KEEP_X) {
+        row_stats<C, false>();
+        cb_pop_front(C::mean, 1);
+    } else {
+        row_stats<C, true>();
+    }
     stage<C, MUL_COL, LN_BLK>(C::xc, C::rstd, C::tmp);            // norm = xc * rstd
     cb_pop_front(C::xc, C::Kt);
     cb_pop_front(C::rstd, 1);
     cb_wait_front(C::tmp, C::Kt);
+    }
     if constexpr (LN_ABL & 1) {
         reconfig_data_format_srca(C::tmp);
         pack_reconfig_data_format(out);

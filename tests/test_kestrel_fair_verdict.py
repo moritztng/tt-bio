@@ -361,7 +361,8 @@ def test_run_stream_one_line_per_chip(monkeypatch):
     monkeypatch.setattr(R, "Contention", Con)
     monkeypatch.setattr(R.time, "time", lambda: t0)
     out = []
-    a = types.SimpleNamespace(chips=[7, 3], rounds=5, part="wh", max_foreign_cores=1.0, quiet_timeout=1)
+    a = types.SimpleNamespace(chips=[7, 3], rounds=5, part="wh", max_foreign_cores=1.0, quiet_timeout=1,
+                              stream=True, hang_s=900)
     barrier = types.SimpleNamespace(wait=lambda: None)
 
     def judge(rec, rs, aiclk, con, waited, loud):
@@ -370,9 +371,30 @@ def test_run_stream_one_line_per_chip(monkeypatch):
             rec["discard"] = "error"
         return not bad
 
-    good = R.stream(a, barrier, q, out.append, judge, 512, {"w": 1}, ("chip", "seed", "err"))
+    good = R.stream(a, barrier, q, out.append, judge, 512, {"w": 1}, ("chip", "seed", "err"), [])
     assert good == 1 and [r["chip"] for r in out] == [7, 3]
     r7, r3 = out
     assert r3["chip_predictions_per_s"] == 0.05 and r3["predictions_per_s"] == 0.1 and r3["wall_s"] == 20.0
     assert r7["chip_predictions_per_s"] == 0.04 and r7["discard"] == "error" and r7["aiclk_min_mhz"] == 980
     assert r3["aiclk_per_chip"] == {3: 1000} and r3["stream_wall_s"] == 125.0 and len(r3["per_chip"]) == 5
+
+
+def test_run_collect_stops_a_round_on_silent_chips():
+    """run.py collect(): after the first result, a chip silent for --hang-s is named, every chip process is killed and
+    the run exits rc 6 (g401 waited 2 h on 4 hung chips)."""
+    sys.path.insert(0, str(REPO / "perf"))
+    spec = importlib.util.spec_from_file_location("fair_run", REPO / "perf/mol1/fair/run.py")
+    R = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(R)
+    import queue
+    import types
+
+    q = queue.Queue()
+    q.put({"chip": 3, "t0": 0.0, "t1": 10.0})
+    killed, out = [], []
+    procs = [types.SimpleNamespace(kill=lambda c=c: killed.append(c)) for c in (3, 7)]
+    a = types.SimpleNamespace(chips=[3, 7], hang_s=0.05, stream=False)
+    with pytest.raises(SystemExit) as e:
+        R.collect(a, q, 2, procs, out.append, 1)
+    assert e.value.code == 6 and killed == [3, 7]
+    assert out[-1]["phase"] == "hang" and out[-1]["chips_silent"] == [7] and out[-1]["results"] == 1

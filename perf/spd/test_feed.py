@@ -128,7 +128,8 @@ def test_a_recalled_chips_sigint_does_not_quarantine_the_cell(tmp_path, monkeypa
     box.exists |= {"~/o/1/A/b/bench.jsonl", "~/o/1/B/b/bench.jsonl", "~/o/2/B/b/bench.jsonl"}
     run(tmp_path)
     name = box.queue.pop()
-    for at, rc in ((100, "130"), (200, "143"), (300, "130")):
+    # 11-19 spd-m-opendde-5: python exits 1 on the recall's SIGINT; pool.sh marks that end "1 recall"
+    for at, rc in ((100, "130"), (200, "143"), (300, "1 recall"), (400, "1 recall"), (500, "1 recall")):
         box.ended[name] = {"state": "ended", "dur": 40, "rc": rc, "at": at, "tail": "Aborted!"}
         run(tmp_path)
         assert box.queue == [name]
@@ -389,6 +390,25 @@ def test_a_waiter_held_off_by_a_booking_does_not_block_a_lower_prio_one(tmp_path
         assert Path(f"{sh}.log").read_text() == "card 5\n"
     finally:
         subprocess.run(["pkill", "-s", Path(f"{long}.pid").read_text()])
+
+
+def test_a_booking_on_one_card_does_not_hide_a_waiter_from_its_other_cards(tmp_path):
+    # 11-20 qb2: a booking on card 1 set .w on four prio-2 waiters that also wanted busy cards 0 and 2, and prio-3
+    # backfill took both cards as they freed.
+    import fcntl, threading
+    now = int(time.time())
+    _book(tmp_path, (now + 2000, now + 5000, "fleet-row", "6"))
+    busy = open(tmp_path / "l5", "a"); fcntl.flock(busy, fcntl.LOCK_EX)
+    out = {}
+    hi = threading.Thread(target=lambda: out.setdefault("hi", _place_bh(tmp_path, [5, 6], "sleep 1\n", cap=5000, name="3-hi.sh")))
+    hi.start(); time.sleep(0.6)
+    lo = threading.Thread(target=lambda: out.setdefault("lo", _place_bh(tmp_path, [5], "sleep 1\n", name="8-lo.sh")))
+    lo.start(); time.sleep(0.6)
+    fcntl.flock(busy, fcntl.LOCK_UN)
+    hi.join(); lo.join()
+    j = tmp_path / "spd/feed/jobs"
+    assert (j / "3-hi.sh.card").read_text().strip() == "5"
+    assert (j / "3-hi.sh.start").stat().st_mtime < (j / "8-lo.sh.start").stat().st_mtime
 
 
 def test_withdraw_on_a_galaxy_sets_aside_queued_jobs_and_leaves_started_ones(tmp_path):

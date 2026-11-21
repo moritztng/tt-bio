@@ -740,6 +740,12 @@ _FAST_MODE = False
 #                   lower than the cap; a 12 GiB Wormhole part reads 1.12 GiB and keeps 2 GiB under trimul_t1_2g
 #   trimul_t1_3g    T1 may hold 3 GiB of outputs, the Wormhole form of trimul_t1_part: Mol-1's c_z 448 needs 2.63 GiB
 #                   at 1024 tokens and otherwise runs the chunk-32 channel loop at 3.6x the c_z 320 call's time
+#   trimul_t1_gx    where T1's whole outputs exceed the cap, T1 runs one channel group at a time with each group's
+#                   a and b on the same channels (T1PAIR) and the channel loop takes them as they land, so only
+#                   g_out and one group's a and b are held: c_z 512 at 1024 tokens on a Wormhole chip, where whole
+#                   T1 (3 GiB) costs the trunk tri_att its single pass
+#   trimul_t1_lnpass under T1_LN1, T1's xn-reading launches (no layer_norm, smaller buffers) take wider channel
+#                   groups (trimul_tail.t1_layout): c_z 512 runs 5 launches instead of 8, xn read back 4 times not 7
 #   trimul_t1_psig  T1's gate sigmoid runs on the packer thread's SFPU, overlapping the next [a|b] matmul block on the
 #                   FPU. Same instructions on the same values: bit-identical outputs. N 512 c_z 256 on a Galaxy chip at
 #                   1000 MHz (t1sig): 6.84 -> 6.41 ms/call bf16 weights, 6.27 -> 5.86 bfp8, equal to skipping the sigmoid
@@ -795,8 +801,9 @@ _FAST_MODE = False
 #   opm_jd          the OPM contracts against b in (j d) row order, so z's tile (i, j) is pair (i, j)'s [c, d]
 #                   block and one data-movement kernel (opm_relayout) lays it out for the projection in place of
 #                   the 4-op chain. Moves bytes only: bit-exact. C = D = 32 and J a whole number of tiles.
-#   dit_hifi2       a bf16 token DiT's linears (OpenFold3's `--fast` stack) at HiFi2 instead of the model's
-#                   fidelity, fp32 accumulation kept. Boltz-2 / BoltzGen's token DiT takes it through
+#   dit_hifi2       a bf16 token DiT's linears (OpenFold3's `--fast` stack), and an fp32 DiT's bf16-operand
+#                   linears under `dit_mm16` (`dit_lowp`), at HiFi2 instead of the model's fidelity, fp32
+#                   accumulation kept. Boltz-2 / BoltzGen's token DiT takes it through
 #                   `Module.compute_kernel_config`, so its layer norms and modulation run at HiFi2 too. On a Galaxy chip they are math-bound at HiFi4 (768 x 3072:
 #                   107 us, ~23 TF/s at 1000 MHz) and take 2.5 s of the 512-token fold.
 #   dit_qsplit      `_sdpa32` / `_sdpa32_fused` (the token DiT's attention) take the q chunk that puts the fewest
@@ -925,6 +932,8 @@ _FAST_MODE = False
 #                   (state/rfd4/bets/tri128.md)
 #   pair_bias_rms   RFD4's pair biases (RMSNorm of the pair, the stacked bias projection, head-first layout, the split per
 #                   block) as one `dit_pair_bias.rms_pair_bias` program, with no padded token (state/rfd4/bets/pairbias.md)
+#   pair_bias_fuse  with pair_bias_rms: the pair transition (`pair_relu`) also computes the next blocks' pair biases from
+#                   the z' it writes (`pb`), so the bias call's read of z' goes. Off by default, ungraded.
 #   pair_write_res  RFD4's Hadamard pair write and its residual add into the float32 pair stream as one
 #                   `outer_residual` program, with no padded token (state/rfd4/bets/pairbias.md)
 #   pair_bf16z      RFD4's pair stream in bf16 between sublayers, written in place by pair_write_res, pair_tail and
@@ -992,9 +1001,9 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-           "trimul_t1_3g", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
+           "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1")
+           "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1002,7 +1011,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # BoltzGen's designs, and its normal sets dit_pad_short.
 # RFD4's own set (rfd4.trunk.NORMAL_LEVERS) names pair_block, pair_tail, pair_tail_small, pair_bias_rms, pair_write_res,
 # trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2 and
-# pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs.
+# pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs; its Wormhole normal set
+# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats and pair_bias_fuse.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
@@ -1026,7 +1036,8 @@ UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat",
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1split", "ws_ln_t1l1"})
+                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
+                             "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -1701,6 +1712,10 @@ def trunk_compute_kernel_config(base):
     if fid not in _MATH_FIDELITIES:
         raise ValueError(f"TT_BIO_TRUNK_MATH_FIDELITY must be one of {sorted(_MATH_FIDELITIES)}, "
                          f"got {fid!r}")
+    return _with_fidelity(base, fid)
+
+
+def _with_fidelity(base, fid):
     cfg = type(base)(
         math_fidelity=getattr(ttnn.MathFidelity, _MATH_FIDELITIES[fid]),
         math_approx_mode=base.math_approx_mode,
@@ -2080,15 +2095,23 @@ ATOM_N_LAYERS = 3
 # gather, bit-exact (torch.equal), whglx card 4, WH: perf/b2z2_elision/atom_gather_ab.py.
 ATOM_KEY_SHIFT = (ATOM_DIM - ATOM_WINDOW) // 2
 ATOM_SHIFT_GATHER_STATS = [0, 0]        # [slice+concat, one-hot matmul]
+ATOM_KVW_STATS = [0, 0]                 # [atom_kvw served, declined]
+# atom_kvw reads each query window's keys in place from a frame of the atom stream (sdpa_generic `kv_window`).
+# The centred 128-key window starts ATOM_KEY_SHIFT = 48 atoms before its queries, which is not a tile row, so the
+# kernel reads the tile-aligned superset [32 i - 64, 32 i + 96) and the 16 extra keys on each side carry -1e9.
+ATOM_KVW_LEAD = 64
+ATOM_KVW_KEYS = ATOM_DIM + 2 * (ATOM_KVW_LEAD - ATOM_KEY_SHIFT)
+# The compute config the stock fused SDPA defaults to (ttnn's sdpa: HiFi2, approx exp, no fp32 dest), so the
+# in-place read changes where keys come from and nothing else.
+_ATOM_KVW_CKC = (ttnn.MathFidelity.HiFi2, True, False, False)
 ATOM_L1_STATS = [0, 0]                  # atom_l1: [atom transformer intermediates into L1, into DRAM]
 
 
 class _AtomShiftGather:
     """Stands in for the gather matrix once it has been proven to be the centred window.
 
-    Carries `windows`, the real window count the matrix gathers for: the atom axis is bucketed,
-    and the matrix is zero-padded out to the bucket, so the windows past `windows` gather nothing
-    at all. Reproducing that is what keeps the two arms byte-identical.
+    Carries `windows`, the real window count the matrix gathers for. The gather itself does not
+    need it: windows past it are masked whole, so `_atom_shift_gather` fills them from the uncut source.
 
     Cached in place of the device one-hot, so the decision is made once per fold where the torch
     matrix is in hand and every call site downstream needs one identity check, not a new argument
@@ -2130,32 +2153,29 @@ def _atom_gather_shift_windows(ki):
     return real if torch.equal(ki, want) else None
 
 
-def _atom_shift_gather(s: "ttnn.Tensor", windows: int, memory_config=None) -> "ttnn.Tensor":
+def _atom_shift_gather(s: "ttnn.Tensor", memory_config=None) -> "ttnn.Tensor":
     """The centred key window as four window-axis slices, no matmul and no permutes.
 
     One misaligned op survives: the 48-row shift, which is 48 % 32 != 0 and so cannot be a tile
     boundary move. It goes through ROW_MAJOR on 1.2 MB. A tiled `ttnn.pad` with the same front
     padding was also measured and did not reproduce the matmul path, so it is not used.
 
-    `windows` bounds both ends of the bucket. The source is cut there so a key window straddling
-    the boundary picks up zeros for the padded half exactly as the one-hot did, and the output is
-    padded back out on the window axis so the padded windows gather nothing at all.
+    All `k` windows gather from the uncut source, padded ones included. A padded window then sees real
+    keys and a real window may see a padded atom's row, but every padded key carries the -1e9 additive mask
+    (`stage_atom_windows`), so its softmax weight is exactly 0: only padded atoms' rows differ from a
+    one-hot gather, and nothing reads them. Cutting the source at `windows` and padding the output back
+    would only re-zero those rows, at 61 us a call on BoltzGen's design shape (3000 calls a design).
     """
     b, k, w, d = s.shape
     pieces = ATOM_DIM // w
     flat = ttnn.reshape(s, (b, 1, k * w, d))
-    if windows < k:
-        flat = flat[:, :, :windows * w, :]
     rm = ttnn.to_layout(flat, ttnn.ROW_MAJOR_LAYOUT)
-    tail = (k + pieces) * w - ATOM_KEY_SHIFT - windows * w
+    tail = pieces * w - ATOM_KEY_SHIFT
     shifted = ttnn.pad(rm, [(0, 0), (0, 0), (ATOM_KEY_SHIFT, tail), (0, 0)], 0.0)
     ttnn.deallocate(rm)
     shifted = ttnn.to_layout(shifted, ttnn.TILE_LAYOUT, dtype=s.dtype)
     src = ttnn.reshape(shifted, (b, k + pieces, w, d))
-    out = ttnn.concat([src[:, j:j + windows] for j in range(pieces)], dim=2,
-                      memory_config=None if windows < k else memory_config)
-    if windows < k:
-        out = ttnn.pad(out, [(0, 0), (0, k - windows), (0, 0), (0, 0)], 0.0, memory_config=memory_config)
+    out = ttnn.concat([src[:, j:j + k] for j in range(pieces)], dim=2, memory_config=memory_config)
     return out
 
 
@@ -3278,6 +3298,10 @@ class DitLowp(NamedTuple):
 _DIT_STEP_MM = {(True, 24, 96): (4, 1, 16, 1, 4), (True, 24, 48): (4, 1, 8, 1, 4), (True, 48, 24): (2, 1, 4, 1, 4),
                 (True, 24, 24): (2, 1, 4, 1, 4), (False, 24, 96): (2, 4, 16, 2, 4), (False, 24, 48): (2, 4, 8, 2, 4),
                 (False, 48, 24): (2, 4, 4, 2, 4), (False, 24, 24): (2, 4, 4, 2, 4)}
+# `dit_gres`'s blocks: _DIT_STEP_MM's, plus the token attention's output projection on its padded head lanes
+# (`dit_qkvf`: 16 heads x 64 lanes = K 32 tiles at c_s 768), which _DIT_STEP_MM never measured. fp32 accumulation
+# only: under bf16 accumulation the fused projection loses to ttnn.linear at 17 row tiles (perf/spd/bg_gres_check.py).
+_DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
 def _dit_step_mm(x, w, bias, lp, dtype, activation):
     """`DitLowp.linear` on minimal_matmul (`dit_step_mm`), or None where no block was measured (a fused activation
     was not)."""
@@ -3299,6 +3323,9 @@ def dit_lowp(dit_dtype, ckc):
     block 1, the transition b 556 -> 464). `dit_b8`: bfp8 operands at HiFi2 without fp32
     accumulation (qkv 609 -> 481 us, gate/out 180 -> 135, a1/a2 289 -> 230, b 273 -> 187)."""
     if dit_dtype == ttnn.float32 and lever("dit_mm16"):
+        # dit_hifi2: those bf16-operand linears at HiFi2, fp32 accumulation kept (the fp32 DiT's k1_linear
+        # family, math-bound at HiFi4 on Blackhole 512: state/kestrel/WC/SOL.md).
+        ckc = _with_fidelity(ckc, "hifi2") if lever("dit_hifi2") else ckc
         return DitLowp(ttnn.bfloat16, ttnn.bfloat16, ttnn.bfloat16, ttnn.float32, ckc, True,
                        ttnn.bfloat16 if lever("dit_qkv16") else ttnn.float32)
     if dit_dtype in (ttnn.bfloat16, ttnn.float32) and lever("dit_b8"):
@@ -10886,7 +10913,7 @@ class TriangleMultiplication(Module):
         # lever ever takes a call at this width.
         self._gp_gout_cache: dict[tuple[int, int], ttnn.Tensor] = {}
         self._gp_gated_cache: dict = {}
-        self._t1_w = {}       # trimul_t1w8 -> T1's (wpT, wgT, bfp8 g_out or None), built on first use
+        self._t1_w = {}       # (trimul_t1w8, trimul_t1_gx groups or 0) -> T1's (wpT, wgT, bfp8 g_out or None), built on first use
         _TRIMULS.add(self)
         # The in-projection as device leaves, set only by `train_in_proj`. Inference never
         # sets them and reads the caches above.
@@ -11012,8 +11039,9 @@ class TriangleMultiplication(Module):
             self._gp_gout_cache[key] = cached
         return cached
 
-    def _t1_in(self, x, mask, H, shp):
-        """T1's `(a, b, g_out, a_masked)` for this call, or None, in which case nothing ran.
+    def _t1_in(self, x, mask, H, shp, stats=None):
+        """T1's `(a, b, g_out, a_masked, groups, pairs)` for this call, or None, in which case nothing ran.
+        Under trimul_t1_gx a and b are None and `pairs` yields each of the `groups` channel groups' (a, b).
 
         Asks for exactly the route the channel loop would otherwise take at this shape with the
         fused gate: the DRAM path, one channel-loop iteration, the matmul taking the inner swap,
@@ -11049,34 +11077,49 @@ class TriangleMultiplication(Module):
             3 if lever("trimul_t1_3g") else 2 if lever("trimul_t1_2g") else 1)
         if lever("trimul_t1_part"):
             t1_cap = _single_shot_budget(t1_cap, _dram_total_bytes())
-        if (t1_bytes > t1_cap
+        # trimul_t1w8: all three resident weights as bfp8, so c_z 384 runs two channel groups, not three,
+        # and c_z 256 one
+        w8 = lever("trimul_t1w8")
+        # trimul_t1_gx: where the whole hidden's outputs exceed the cap, T1 runs one channel group at a time
+        # (fused_in_ln_pairs) and the channel loop takes each group's a and b as it lands, so only g_out
+        # and one group's a and b are held. Wormhole's c_z 512 at 1024 tokens: 1.25 GiB instead of 3.
+        gx = 0
+        if t1_bytes > t1_cap and lever("trimul_t1_gx"):
+            ng = TT1.t1_plan((shp[-1] // 32, 2 * self._hidden // 32, shp[-1] // 32), w8)[0]
+            if ng > 1 and (2 * self._hidden // ng + shp[-1]) * H * H * batch * 2 <= t1_cap:
+                gx = ng
+        if ((t1_bytes > t1_cap and not gx)
                 or (not T1_OWN_BUDGET and self._hidden * 4 * H * H * batch * 2 > _trimul_inproj_budget(
                     H, self._hidden, batch))
                 or not _mm_transpose_deferred(pc)):
             TT1.T1_STATS[1] += 1
             TT1.T1_WHY["route"] = TT1.T1_WHY.get("route", 0) + 1
             return None
-        # trimul_t1w8: all three resident weights as bfp8, so c_z 384 runs two channel groups, not three,
-        # and c_z 256 one
-        w8 = lever("trimul_t1w8")
-        if w8 not in self._t1_w:
+        if (w8, gx) not in self._t1_w:
             wpT, wgT, wgo = TT1.t1_host_weights(self._g_in_t, self._p_in_t,
                                                 self.weights["g_out.weight"].t())
+            if gx:
+                wpT, wgT = TT1.t1_pair_rows(wpT, gx), TT1.t1_pair_rows(wgT, gx)
             up = lambda t: ttnn.from_torch(  # noqa: E731
                 t, layout=ttnn.TILE_LAYOUT, device=self.device,
                 dtype=ttnn.bfloat8_b if w8 else ttnn.bfloat16)
-            self._t1_w[w8] = (up(wpT), up(wgT), up(wgo) if w8 else None)
-        wts = self._t1_w[w8]
+            self._t1_w[(w8, gx)] = (up(wpT), up(wgT), up(wgo) if w8 else None)
+        wts = self._t1_w[(w8, gx)]
         fold = mask is not None and TT1.t1_mask_ok(mask, x)
         ckc = _mm_generic.ckc_args(self.compute_kernel_config)
         if lever("trimul_gin_hifi2"):
             ckc = (ttnn.MathFidelity.HiFi2,) + ckc[1:]
-        outs = TT1.fused_in_ln(
+        run = TT1.fused_in_ln_pairs if gx else TT1.fused_in_ln
+        outs = run(
             x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
             ckc, tuple(COMPUTE_GRID_MAIN),
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
-            fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"))
-        return None if outs is None else (outs[0], outs[1], outs[2], fold)
+            fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats)
+        if outs is None:
+            return None
+        if gx:   # (None, None, g_out, fold, groups, the generator yielding each group's (a, b))
+            return (None, None, outs[0], fold, gx, outs[1])
+        return (outs[0], outs[1], outs[2], fold, 1, None)
 
     def _gout_eligible(self, x_norm_in, H, n_pairs, group, memory_config, row_norm) -> bool:
         """Whether `g_out` may ride the in-projection. Every decline names its own reason."""
@@ -11416,7 +11459,8 @@ class TriangleMultiplication(Module):
         self._gp_in_biases(chunk_size, group)
 
     def __call__(self, x: ttnn.Tensor, mask: ttnn.Tensor | None = None,
-                 add_to_input: bool = False, fused_residual=None, stream32=None) -> ttnn.Tensor:
+                 add_to_input: bool = False, fused_residual=None, stream32=None, stats=None,
+                 stats_out=None) -> ttnn.Tensor:
         """The update, or `x + update` consuming `x` with `add_to_input` (see `_add_input`).
 
         `fused_residual` = (dropout mask or None,) is AF2's offer: where T2CM serves the tail it
@@ -11427,16 +11471,25 @@ class TriangleMultiplication(Module):
         float32 form serves the tail (`trimul_tail.fused_tail_ln(copy=)`) the update is added to it in the
         same program, the sum written over `stream32` and its bf16 copy over `x`; `stream32` comes back and
         `took_residual` is set. `stream32` may be `x` itself (RFD4's bf16 stream, `pair_bf16z`): the sum is
-        written over `x`. Anywhere else the bare update, as without it."""
+        written over `x`. Anywhere else the bare update, as without it.
+
+        `stats`: x's LayerNorm row statistics at eps 1e-5 from the kernel that wrote x (`outer_residual(stats_eps=)`),
+        which T1 reads in place of computing them. Ignored wherever T1 does not serve the call.
+
+        `stats_out` (with `stream32` is `x`): a ROW_MAJOR float32 [B, S, S/32, 64] tensor for the LayerNorm row
+        statistics at eps 1e-5 of the pair this call writes, the next trimul's `stats`. `stats_written` says whether
+        the tail filled it (T2's stream16 form); where it did not, the tensor is untouched and must not be read."""
         self.took_residual = False
+        self.stats_written = False
         u = host_acc_after_refusal(
             ("trimul", tuple(x.padded_shape), self.ending), x, lambda: _inplace_guarded(
                 "triangle multiplication", lambda: self._multiply(x, mask, add_to_input, fused_residual,
-                                                                  stream32)))
+                                                                  stream32, stats, stats_out)))
         return _add_input(x, u) if add_to_input else u
 
     def _multiply(self, x: ttnn.Tensor, mask: ttnn.Tensor | None,
-                  add_to_input: bool = False, fused_residual=None, stream32=None) -> ttnn.Tensor:
+                  add_to_input: bool = False, fused_residual=None, stream32=None, stats=None,
+                  stats_out=None) -> ttnn.Tensor:
         x_in = x  # keep the pair tensor reachable for the row-blocked tail below
         shp = [int(d) for d in x.shape]
         H = shp[1]
@@ -11461,7 +11514,7 @@ class TriangleMultiplication(Module):
         # kernel reading z once. Served, the input norm never exists: `t1` is (a, b, g_out, a
         # masked) and the channel loop below takes a and b as they are. None runs everything as
         # before.
-        t1 = None if row_norm else self._t1_in(x, mask, H, shp)
+        t1 = None if row_norm else self._t1_in(x, mask, H, shp, stats)
         if not row_norm and t1 is None:
             from tt_bio.size_limits import is_alloc_refusal
             try:
@@ -11528,7 +11581,9 @@ class TriangleMultiplication(Module):
             # been recorded for this shape.
             chunk_size = _trimul_inproj_chunk_cap(H, self._hidden, batch, chunk_size)
         if t1 is not None:
-            chunk_size = self._hidden   # T1's a and b are the whole hidden: one channel-loop iteration
+            # T1's a and b are the whole hidden (one channel-loop iteration), or under trimul_t1_gx one
+            # iteration per T1 channel group
+            chunk_size = self._hidden // t1[4]
         n_pairs = self._hidden // chunk_size
         # Hold the L1 channel chunks where they are and let the single concat read them there,
         # instead of cloning each one to DRAM as it is produced. The clone exists only so that all
@@ -11548,7 +11603,7 @@ class TriangleMultiplication(Module):
         # path: on the L1 path _trimul_chunk_size has already widened the chunk itself and the L1
         # budget it protects is real. Everything below the four-way unpack is unchanged.
         group = (
-            _trimul_inproj_group(H, chunk_size, batch, n_pairs) if large_seq else 1
+            _trimul_inproj_group(H, chunk_size, batch, n_pairs) if large_seq and t1 is None else 1
         )
         gp_in_chunks = self._gp_in_chunks(chunk_size, group)
         # Rank 2 of the block's redundancy census: the tail's gate reads the very tensor the
@@ -11727,8 +11782,10 @@ class TriangleMultiplication(Module):
                     branch = "?"
                     defer = _mm_transpose_deferred(program_config)
                     if t1 is not None:
-                        # One iteration (`_t1_in` asked for it); both chunks are (0,3,1,2) moves.
-                        a_chunk, b_chunk, a_masked = t1[0], t1[1], t1[3]
+                        # One iteration (`_t1_in` asked for it), or one per T1 channel group under
+                        # trimul_t1_gx; both chunks are (0,3,1,2) moves.
+                        a_chunk, b_chunk = (t1[0], t1[1]) if t1[5] is None else next(t1[5])
+                        a_masked = t1[3]
                         branch = "t1"
                         defer_a = perm_a == (0, 3, 2, 1)
                         defer_b = perm_b == (0, 3, 2, 1)
@@ -12187,8 +12244,13 @@ class TriangleMultiplication(Module):
                     # T1's a and b may already be consumed, so the retry takes the incumbent route
                     # from a fresh input norm; its g_out goes with g_out_fused below.
                     for _t in t1[:2]:
-                        if _t.is_allocated():
+                        if _t is not None and _t.is_allocated():
                             ttnn.deallocate(_t)
+                    if t1[5] is not None:
+                        # trimul_t1_gx: finish the groups so g_out is whole; their a and b go unused.
+                        for pair in t1[5]:
+                            for _t in pair:
+                                ttnn.deallocate(_t)
                     t1 = None
                     x_norm_in = ttnn.layer_norm(
                         x_in, weight=self.in_norm_weight, bias=self.in_norm_bias, epsilon=1e-5,
@@ -12393,10 +12455,15 @@ class TriangleMultiplication(Module):
         if (stream32 is not None and g_out_fused is not None and not x_normed and not add_to_input
                 and self.p_out_bias is None and not ops.taping()):
             t2m_flush()
-            fused = _trimul_tail.fused_tail_ln(
-                x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, g_out_fused, stream32,
-                _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
-                copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in)
+            fused = None
+            for st in ((stats_out, None) if stats_out is not None and stream32 is x_in else (None,)):
+                fused = _trimul_tail.fused_tail_ln(
+                    x, self.out_norm_weight, self.out_norm_bias, self.out_p_weight, g_out_fused, stream32,
+                    _mm_generic.ckc_args(self.compute_kernel_config), tuple(COMPUTE_GRID_MAIN),
+                    copy=None if stream32 is x_in else x_in, stream16=stream32 is x_in, stats=st)
+                if fused is not None:
+                    self.stats_written = st is not None
+                    break
             if fused is not None:
                 ttnn.deallocate(x)
                 ttnn.deallocate(g_out_fused)
@@ -13812,6 +13879,10 @@ def _tri_att_fused_qkv_sdpa(att, x, bias):
 _APB_BIAS_REFUSED = {}
 
 
+#: [token-DiT attention gated residuals in the output projection's epilogue (dit_gres), declined where asked]
+DIT_GRES_STATS = [0, 0]
+
+
 class AttentionPairBias(Module):
     def __init__(
         self,
@@ -14315,8 +14386,12 @@ class AttentionPairBias(Module):
         keys_indexing: "ttnn.Tensor | _AtomShiftGather | None" = None,
         seq_mask: ttnn.Tensor | None = None,
         bias_precomputed: bool = False,
+        gres=None,
     ) -> ttnn.Tensor:
+        """`gres`, when given, is `(resid, gate)`: the caller's gated residual `resid + gate * out`, which the output
+        projection then computes in its epilogue where `dit_gres` serves; `self.gres_hit` says whether it did."""
         self._load_kq_norm()
+        self.gres_hit = False
         lp, lw = self._lp or (None, None)
         cat_w = self._cat_weights()
         if lp is not None and s.dtype != lp.act:
@@ -14351,7 +14426,7 @@ class AttentionPairBias(Module):
                 o = self._qkvf(qkv, z, seq, bias_precomputed, seq_mask, gate=g)
                 if o is not None:
                     o, gated = o
-                    return self._gate_out(s, o, cat_w, g=g, gated=gated)
+                    return self._gate_out(s, o, cat_w, gres, g=g, gated=gated)
                 if g is not None:
                     ttnn.deallocate(g)
             qkv = ttnn.unsqueeze(qkv, 1)
@@ -14523,66 +14598,138 @@ class AttentionPairBias(Module):
         else:
             s = ttnn.to_memory_config(s, ttnn.DRAM_MEMORY_CONFIG, dtype=_dtype())
             B, K, W, D_S = s.shape
-            mc = _atom_l1((B, K, ATOM_DIM, 2 * D_S), _dtype())
-            if isinstance(keys_indexing, _AtomShiftGather):
-                ATOM_SHIFT_GATHER_STATS[0] += 1
-                s_kv = _atom_shift_gather(s, keys_indexing.windows, memory_config=mc)
-            else:
-                ATOM_SHIFT_GATHER_STATS[1] += 1
-                s_kv = ttnn.reshape(s, (B, 2 * K, W // 2, -1))
-                s_kv = ttnn.permute(s_kv, (0, 2, 3, 1))
-                s_kv = ttnn.matmul(
-                    s_kv,
-                    keys_indexing,
+            o = self._atom_kvw(s, z, keys_indexing)
+            if o is None:
+                mc = _atom_l1((B, K, ATOM_DIM, 2 * D_S), _dtype())
+                if isinstance(keys_indexing, _AtomShiftGather):
+                    ATOM_SHIFT_GATHER_STATS[0] += 1
+                    s_kv = _atom_shift_gather(s, memory_config=mc)
+                else:
+                    ATOM_SHIFT_GATHER_STATS[1] += 1
+                    s_kv = ttnn.reshape(s, (B, 2 * K, W // 2, -1))
+                    s_kv = ttnn.permute(s_kv, (0, 2, 3, 1))
+                    s_kv = ttnn.matmul(
+                        s_kv,
+                        keys_indexing,
+                        compute_kernel_config=self.compute_kernel_config,
+                        core_grid=CORE_GRID_MAIN,
+                    )
+                    s_kv = ttnn.permute(s_kv, (0, 3, 1, 2))
+                    s_kv = ttnn.reshape(s_kv, (B, K, -1, D_S))
+
+                q = ttnn.linear(
+                    s,
+                    self.q_weight,
+                    bias=self.q_bias,
                     compute_kernel_config=self.compute_kernel_config,
                     core_grid=CORE_GRID_MAIN,
+                    dtype=_dtype(),
+                    memory_config=mc,
                 )
-                s_kv = ttnn.permute(s_kv, (0, 3, 1, 2))
-                s_kv = ttnn.reshape(s_kv, (B, K, -1, D_S))
+                kv = ttnn.linear(
+                    s_kv,
+                    self.kv_weight,
+                    compute_kernel_config=self.compute_kernel_config,
+                    core_grid=CORE_GRID_MAIN,
+                    dtype=_dtype(),
+                    memory_config=mc,
+                )
+                ttnn.deallocate(s_kv)
 
-            q = ttnn.linear(
-                s,
-                self.q_weight,
-                bias=self.q_bias,
-                compute_kernel_config=self.compute_kernel_config,
-                core_grid=CORE_GRID_MAIN,
-                dtype=_dtype(),
-                memory_config=mc,
-            )
-            kv = ttnn.linear(
-                s_kv,
-                self.kv_weight,
-                compute_kernel_config=self.compute_kernel_config,
-                core_grid=CORE_GRID_MAIN,
-                dtype=_dtype(),
-                memory_config=mc,
-            )
-            ttnn.deallocate(s_kv)
+                if self.kq_norm:
+                    q, kv = self._apply_kq_norm_atom(q, kv)
 
-            if self.kq_norm:
-                q, kv = self._apply_kq_norm_atom(q, kv)
+                if _ATOM_PAD_IN_TILE:
+                    q = ttnn.pad(q, [[0, 0], [0, 0], [0, ATOM_DIM - ATOM_WINDOW], [0, 0]], 0.0)
+                else:
+                    q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
+                    q = ttnn.pad(q, [[0, 0], [0, 0], [0, ATOM_DIM - ATOM_WINDOW], [0, 0]], 0.0)
+                    q = ttnn.to_layout(q, ttnn.TILE_LAYOUT, dtype=_dtype())
+                q = ttnn.reshape(q, (B * K, 1, ATOM_DIM, -1))
+                kv = ttnn.reshape(kv, (B * K, 1, ATOM_DIM, -1))
+                q, k, v = ttnn.experimental.nlp_create_qkv_heads(q, kv, num_heads=self.n_heads, num_kv_heads=self.n_heads, transpose_k_heads=False)
+                _, H, S, D_Q = q.shape
+                q = ttnn.reshape(q, (B, K * H, S, D_Q))
+                k = ttnn.reshape(k, (B, K * H, S, D_Q))
+                v = ttnn.reshape(v, (B, K * H, S, D_Q))
+                q = q[:, :, :ATOM_WINDOW, :]
+                z = ttnn.reshape(z, (1, -1, z.shape[2], z.shape[3]))
+                o = self._attention(q, k, v, z)
+                o = ttnn.reshape(o, (B * K, H, W, D_Q))
+                o = ttnn.experimental.nlp_concat_heads(o)
+                o = ttnn.squeeze(o, 1)
+                o = ttnn.reshape(o, (B, K, W, D_S))
+        return self._gate_out(s, o, cat_w, gres)
 
-            if _ATOM_PAD_IN_TILE:
-                q = ttnn.pad(q, [[0, 0], [0, 0], [0, ATOM_DIM - ATOM_WINDOW], [0, 0]], 0.0)
-            else:
-                q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
-                q = ttnn.pad(q, [[0, 0], [0, 0], [0, ATOM_DIM - ATOM_WINDOW], [0, 0]], 0.0)
-                q = ttnn.to_layout(q, ttnn.TILE_LAYOUT, dtype=_dtype())
-            q = ttnn.reshape(q, (B * K, 1, ATOM_DIM, -1))
-            kv = ttnn.reshape(kv, (B * K, 1, ATOM_DIM, -1))
-            q, k, v = ttnn.experimental.nlp_create_qkv_heads(q, kv, num_heads=self.n_heads, num_kv_heads=self.n_heads, transpose_k_heads=False)
-            _, H, S, D_Q = q.shape
-            q = ttnn.reshape(q, (B, K * H, S, D_Q))
-            k = ttnn.reshape(k, (B, K * H, S, D_Q))
-            v = ttnn.reshape(v, (B, K * H, S, D_Q))
-            q = q[:, :, :ATOM_WINDOW, :]
-            z = ttnn.reshape(z, (1, -1, z.shape[2], z.shape[3]))
-            o = self._attention(q, k, v, z)
-            o = ttnn.reshape(o, (B * K, H, W, D_Q))
-            o = ttnn.experimental.nlp_concat_heads(o)
-            o = ttnn.squeeze(o, 1)
-            o = ttnn.reshape(o, (B, K, W, D_S))
-        return self._gate_out(s, o, cat_w)
+    def _atom_kvw(self, s, z, keys_indexing):
+        """`atom_kvw`: the windowed atom attention with every key window read in place, `[B, K, W, D_S]`, or None
+        where it does not serve.
+
+        Today's path materialises the key windows (`_atom_shift_gather`: a row-major shift, four slices and a
+        concat), projects K and V on all four copies of every atom, pads each 32-row query window to 128 rows so
+        one head split serves q and kv, and runs the stock SDPA. Here one fused q|k|v projection runs once per
+        atom on the stream framed by ATOM_KVW_LEAD zero rows at each end, one head split cuts it, and the SDPA
+        reader takes window i's queries and its ATOM_KVW_KEYS-key superset straight from that frame. The superset
+        bias is today's bias with -1e9 on the extra keys, built once per bias tensor (one a layer a fold)."""
+        ok = (lever("atom_kvw") and z is not None and isinstance(keys_indexing, _AtomShiftGather) and not self.kq_norm
+              and self._lp is None and not (_FP32_SOFTMAX or self.fp32_softmax)
+              and self.head_dim % 32 == 0 and int(s.shape[2]) == ATOM_WINDOW
+              and len(z.shape) == 4 and int(z.shape[-1]) == ATOM_DIM and int(z.shape[-2]) == ATOM_WINDOW
+              and int(z.shape[0]) * int(z.shape[1]) == int(s.shape[1]) * self.n_heads)
+        ATOM_KVW_STATS[0 if ok else 1] += 1
+        if not ok:
+            return None
+        from . import sdpa_generic as SG
+        B, K, W, D = (int(d) for d in s.shape)
+        H, dh, L, Wk = self.n_heads, self.head_dim, ATOM_KVW_LEAD, ATOM_KVW_KEYS
+        dev = s.device()
+        if getattr(self, "_kvw_w", None) is None:
+            w = self.weights
+            self._kvw_w = ttnn.from_torch(
+                torch.cat([w["proj_q.weight"], w["proj_k.weight"], w["proj_v.weight"]], dim=0).t().contiguous(),
+                layout=ttnn.TILE_LAYOUT, device=dev, dtype=self.dtype)
+            self._kvw_b = ttnn.from_torch(
+                torch.cat([w["proj_q.bias"], torch.zeros(2 * H * dh, dtype=w["proj_q.bias"].dtype)]),
+                layout=ttnn.TILE_LAYOUT, device=dev, dtype=self.dtype)
+            self._kvw_bias, self._kvw_zeros = {}, {}
+        hit = self._kvw_bias.get(B)
+        if hit is None or hit[0] is not z:
+            # [K, H, 32, 128] window-major -> [1, B * H * K, 32, Wk] in the kernel's head order (b H + h) K + i.
+            x = ttnn.to_layout(ttnn.typecast(ttnn.reshape(z, (K, H, W, ATOM_DIM)), ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
+            x = ttnn.permute(x, (1, 0, 2, 3))
+            fill = ttnn.full((H, K, W, L - ATOM_KEY_SHIFT), -1e9, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
+                             device=dev)
+            x = ttnn.concat([fill, x, fill], dim=3)
+            x = ttnn.to_layout(ttnn.reshape(x, (1, H * K, W, Wk)), ttnn.TILE_LAYOUT)
+            if B > 1:
+                x = ttnn.repeat(x, (1, B, 1, 1))
+            self._kvw_bias[B] = hit = (z, x)
+        F = 2 * L + K * W                     # L zero rows on both ends: Wk - L - W == L
+        zeros = self._kvw_zeros.get((B, D, s.dtype))
+        if zeros is None:
+            zeros = self._kvw_zeros[(B, D, s.dtype)] = ttnn.zeros((B, L, D), dtype=s.dtype,
+                                                                   layout=ttnn.TILE_LAYOUT, device=dev)
+        xs = ttnn.concat([zeros, ttnn.reshape(s, (B, K * W, D)), zeros], dim=1)
+        qkv = ttnn.linear(xs, self._kvw_w, bias=self._kvw_b, compute_kernel_config=self.compute_kernel_config,
+                          core_grid=CORE_GRID_MAIN, dtype=_dtype())
+        ttnn.deallocate(xs)
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(ttnn.reshape(qkv, (B, 1, F, 3 * H * dh)), num_heads=H,
+                                                          num_kv_heads=H, transpose_k_heads=False)
+        ttnn.deallocate(qkv)
+        q, k, v = (ttnn.reshape(t, (1, B * H, F, dh)) for t in (q, k, v))
+        if q.dtype != ttnn.bfloat16:
+            # The SDPA takes bf16 only; an fp32 stream crosses into it in bf16 as today's fp32 branch does.
+            q, k, v = (ttnn.typecast(t, ttnn.bfloat16) for t in (q, k, v))
+        o = ttnn.allocate_tensor_on_device(ttnn.Shape([1, B * H * K, W, dh]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+                                           ttnn.DRAM_MEMORY_CONFIG)
+        g = dev.compute_with_storage_grid_size()
+        SG.sdpa(dev, q, k, v, hit[1], o, W, Wk, (g.x, g.y), _ATOM_KVW_CKC, dh ** -0.5, kv_window=(K, Wk, L, W))
+        for t in (q, k, v):
+            ttnn.deallocate(t)
+        o = ttnn.experimental.nlp_concat_heads(ttnn.reshape(o, (B, H, K * W, dh)))
+        if o.dtype != s.dtype:
+            o = ttnn.typecast(o, s.dtype)
+        return ttnn.reshape(o, (B, K, W, H * dh))
 
     def _qkvf(self, qkv, z, seq, bias_precomputed, seq_mask, gate=None):
         """dit_qkvf's attention, `([B, seq, n_heads * padded_head_dim], gated)` (bf16, fp32 under `_sdpa32`), or None
@@ -14621,9 +14768,30 @@ class AttentionPairBias(Module):
         """The pre-sigmoid output gate s W_g, the full-precision path's op."""
         return ttnn.linear(s, g_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
 
-    def _gate_out(self, s, o, cat_w, g=None, gated=False):
-        """sigmoid(s W_g) * o, then the output projection (on the padded head lanes when `cat_w`). `g`: s W_g already
-        computed (dit_rec_g); `gated`: o already carries the gate."""
+    def _gres(self, o, o_weight, gres, ckc, k1):
+        """`resid + gate * (o @ o_weight)` as one mm_gres matmul (`dit_gres`, Wormhole token DiT), or None where it
+        does not serve: no measured block for the shape, a gate window the kernel cannot read in place, a residual
+        whose rows are not o's."""
+        if gres is None or self.atom_level or not (lever("dit_gres") and is_wormhole()):
+            return None
+        resid, gate = gres
+        blk = _DIT_GRES_MM.get((bool(k1), int(o_weight.padded_shape[-2]) // 32, int(o_weight.padded_shape[-1]) // 32))
+        if blk is None:
+            return None
+        from tt_bio import mm_gres
+        try:
+            out = mm_gres.matmul_gate_add(o, o_weight, None, tuple(gate) if isinstance(gate, _ColWin) else gate,
+                                          resid, blk, COMPUTE_GRID_MAIN, ckc)
+        except RuntimeError:   # a block the program cannot place at this shape: today's path serves it
+            out = None
+        self.gres_hit = out is not None
+        DIT_GRES_STATS[0 if self.gres_hit else 1] += 1
+        return out
+
+    def _gate_out(self, s, o, cat_w, gres=None, g=None, gated=False):
+        """sigmoid(s W_g) * o, then the output projection (on the padded head lanes when `cat_w`), with the caller's
+        gated residual in its epilogue where `gres` is given and `dit_gres` serves. `g`: s W_g already computed
+        (dit_rec_g); `gated`: o already carries the gate."""
         if self._lp is not None:
             lp, lw = self._lp
             g_weight, o_weight = cat_w or (lw["g_weight"], lw["o_weight"])
@@ -14633,7 +14801,9 @@ class AttentionPairBias(Module):
             g = lp.linear(s, g_weight, dtype=o.dtype)
             o = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], dtype=lp.mid)
             ttnn.deallocate(g)
-            x = lp.linear(o, o_weight, dtype=lp.out)
+            x = self._gres(o, o_weight, gres, lp.ckc, lp.k1)
+            if x is None:
+                x = lp.linear(o, o_weight, dtype=lp.out)
             ttnn.deallocate(o)
             return x
         g_weight, o_weight = cat_w or (self.g_weight, self.o_weight)
@@ -14645,10 +14815,13 @@ class AttentionPairBias(Module):
             o = ttnn.multiply(o, g, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID], dtype=self.dtype)
         if g is not None:
             ttnn.deallocate(g)
-        x = ttnn.linear(
-            o, o_weight, compute_kernel_config=self.compute_kernel_config,
-            core_grid=CORE_GRID_MAIN,
-        )
+        x = self._gres(o, o_weight, gres, self.compute_kernel_config,
+                       bool(getattr(self.compute_kernel_config, "fp32_dest_acc_en", False)))
+        if x is None:
+            x = ttnn.linear(
+                o, o_weight, compute_kernel_config=self.compute_kernel_config,
+                core_grid=CORE_GRID_MAIN,
+            )
         ttnn.deallocate(o)
         return x
 
@@ -17270,14 +17443,6 @@ class DiffusionTransformerLayer(Module):
         """`cond`, when given, is this layer's slice of the hoisted conditioning half:
         `(attn_s_terms, attn_s_out, trans_s_terms, trans_s_out)`, both `s_out` post-sigmoid."""
         t_attn, s_o_pre, t_trans, s_o2_pre = cond if cond is not None else (None,) * 4
-        b = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
-        if not self.atom_level:
-            # z is the bias the sampler staged once per rollout (`_stage_token_bias`): scaled, permuted and padded
-            # past the sequence, which is what `bias_precomputed` reads (finish_bias is the identity here), so q, k
-            # and v reach that width with one pad of the fused qkv instead of three.
-            b = self.attn_pair_bias(b, z, bias_precomputed=True)
-        else:
-            b = self.attn_pair_bias(b, z, keys_indexing)
         if s_o_pre is not None:
             s_o = s_o_pre
         elif self.s_o is None or self._s_o_src is not s:
@@ -17293,6 +17458,15 @@ class DiffusionTransformerLayer(Module):
                 self.s_o, self._s_o_src = s_o, s
         else:
             s_o = self.s_o
+        b = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=t_attn)
+        if not self.atom_level:
+            # z is the bias the sampler staged once per rollout (`_stage_token_bias`): scaled, permuted and padded
+            # past the sequence, which is what `bias_precomputed` reads (finish_bias is the identity here), so q, k
+            # and v reach that width with one pad of the fused qkv instead of three.
+            b = self.attn_pair_bias(b, z, bias_precomputed=True,
+                                    gres=None if self.no_residual else (a, s_o))
+        else:
+            b = self.attn_pair_bias(b, z, keys_indexing)
         def gate(a):
             so = s_o
             if isinstance(so, _ColWin):
@@ -17309,6 +17483,8 @@ class DiffusionTransformerLayer(Module):
             if so is not s_o:
                 ttnn.deallocate(so)
             return out
+        # dit_gres: the attention's output projection already wrote a + s_o * b
+        gated = (lambda a: b) if getattr(self.attn_pair_bias, "gres_hit", False) else gate
         if self.no_residual:
             # transition reads the block input, so it must be evaluated BEFORE a
             # absorbs the attention output
@@ -17316,10 +17492,10 @@ class DiffusionTransformerLayer(Module):
                                   cond=None if cond is None else (t_trans, s_o2_pre))
             a = ttnn.add(gate(a), a_t)
         elif isinstance(s_o2_pre, _ColWin):
-            a = gate(a)
+            a = gated(a)
             a = self.transition(a, s, large_seq_len=large_seq_len, cond=(t_trans, s_o2_pre), residual=a)
         else:
-            a = gate(a)
+            a = gated(a)
             a_t = self.transition(a, s, large_seq_len=large_seq_len,
                                   cond=None if cond is None else (t_trans, s_o2_pre))
             a = ttnn.add(a, a_t)
