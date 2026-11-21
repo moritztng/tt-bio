@@ -110,10 +110,16 @@ def check(r, arch):
 
 def host_lines(path):
     """M.jsonl with every run's `raw` qualified by its host: two Galaxies share the same out path (g401 ran on .107
-    and on .103), and one session must never take the other's rounds or controls."""
+    and on .103), and one session must never take the other's rounds or controls. A session moved aside when its gang
+    re-queues (out/g601 -> out/g601-8a04e38cb) keeps the raw it was written with, so its raw takes the directory it
+    sits in now: otherwise it merges with the new session of the old name and voids both (D-ko-346)."""
+    here = Path(path).parent
     for r in M.jsonl(path):
-        if r.get("host") and r.get("raw") and not r["raw"].startswith(r["host"] + ":"):
-            r["raw"] = f"{r['host']}:{r['raw']}"
+        raw = r.get("raw")
+        if raw and Path(raw).name == here.name and here.parent.name.startswith(Path(raw).parent.name + "-"):
+            r["raw"] = raw = str(Path(raw).parent.parent / here.parent.name / here.name)
+        if r.get("host") and raw and not raw.startswith(r["host"] + ":"):
+            r["raw"] = f"{r['host']}:{raw}"
         yield r
 
 

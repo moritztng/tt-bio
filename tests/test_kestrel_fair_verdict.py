@@ -116,6 +116,27 @@ def test_control_voids(tmp_path):
     assert "either side" in void(V, tmp_path, run + other)["box:" + raw]
 
 
+def test_moved_aside_session_keeps_its_own_controls(tmp_path):
+    """D-ko-346: a gang re-queue moves out/g6 to out/g6-old without rewriting raw; the old session must not merge with
+    the new out/g6 (the merged span has no control on either side and voids the new, bracketed run)."""
+    V = load()
+
+    def session(d, h):
+        run = [tt_round("s", 256, 55.0, 1000, part="wh", chips=8, raw="/o/g6/kestrel-256-pool",
+                        t=f"2026-11-11T{h + 1:02d}:00:00Z")]
+        ctl = [r | {"raw": "/o/g6/" + r["raw"].rsplit("/", 1)[1], "part": "wh", "board_type": None,
+                    "t": r["t"].replace("T00", f"T{h:02d}").replace("T02", f"T{h + 2:02d}")} for r in controls("s")]
+        for raw in {r["raw"] for r in run + ctl}:
+            f = tmp_path / d / Path(raw).name / "runs.jsonl"
+            f.parent.mkdir(parents=True)
+            f.write_text("".join(json.dumps(x) + "\n" for x in run + ctl if x["raw"] == raw))
+        return [str(f) for f in (tmp_path / d).glob("*/runs.jsonl")]
+
+    void, charge = V.control_voids(session("g6-old", 0) + session("g6", 10))
+    assert not void
+    assert set(charge) == {"box:/o/g6/kestrel-256-pool", "box:/o/g6-old/kestrel-256-pool"}
+
+
 def test_charge_picks_the_best_charged_run(tmp_path, monkeypatch):
     """Two runs of one size and sha: the faster raw run carries the bigger drift, so after the charge the other wins."""
     V = load()
