@@ -798,6 +798,11 @@ _FAST_MODE = False
 #                   the sum rounds at t's magnitude as before, once per chunk instead of once per add.
 #   ws_resid2       with ws_resid and ws_chain, where the weights take n > 1 hidden chunks: the last chunk adds z and
 #                   the chain's partial sum into its fp32 dest, so z + t rounds once and the residual add_ pass goes.
+#   ws_hsplit       with transition_ws, an add_to_input transition whose weights take n > 1 hidden chunks runs as ONE
+#                   program (`pair_swiglu_ws.pair_swiglu_hsplit`): groups of n cores, chunk j resident on core j, the
+#                   LayerNorm once, the normed row relayed and fc3's float32 partial passed core to core, z added in
+#                   fp32 and the sum rounded once. x read once, z written once; no chunk-sum or residual add passes.
+#                   Numerics move (one rounding instead of n), so it is GATED. Off in every shipped set.
 #   opm_jd          the OPM contracts against b in (j d) row order, so z's tile (i, j) is pair (i, j)'s [c, d]
 #                   block and one data-movement kernel (opm_relayout) lays it out for the projection in place of
 #                   the 4-op chain. Moves bytes only: bit-exact. C = D = 32 and J a whole number of tiles.
@@ -837,6 +842,12 @@ _FAST_MODE = False
 #                   scales with their sigmoid, the two shifts, the two gates), whose halves the layer reads in place
 #                   (`addcmul_at`); same K, so each term's arithmetic is unchanged.
 #   triatt_lofi     triangle attention's fused SDPA (QK^T and PV) at LoFi instead of HiFi2; the softmax is unchanged.
+#   triatt_tail_free  the tri-att tail into z^T prices its stage against the L1 free now, not 0.75 of a bank, so
+#                   512 channels take the 8-row block (one program, no pair_transpose_add). Same sums a row; moves
+#                   which program writes the ending update, so not torch.equal at the block.
+#   triatt_head_groups  triangle attention's fused SDPA in head groups (one program per group, one output) where all
+#                   heads at once need more cores than the grid has, e.g. 16 heads at 1952 rows on 110 or 64 cores,
+#                   which today fall to the stock op. Moves numerics there (fused chunking); calls served today keep theirs.
 #   dit_shoist      the DiT's conditioning as three wide linears a step whose columns each layer reads in place
 #                   (`addcmul_at`): OpenFold3's DiT, and Boltz-2's token DiT, where it takes precedence over
 #                   dit_cond_jit (adaLN modulation, the attention gate and the transition gate + residual each one op).
@@ -904,6 +915,12 @@ _FAST_MODE = False
 #   dit_step_mm     the token DiT's step linears (`DitLowp.linear`) on minimal_matmul with the blocks measured at Protenix-v2's
 #                   shapes (`_DIT_STEP_MM`, Wormhole): 1.12-1.18x (fp32 accumulation, K block 1) and 1.04-1.35x (bfp8 HiFi2), lower
 #                   float64 error than the site at every shape (spd-m-protenix dms). Other shapes keep their program.
+#                   Blackhole (`_DIT_STEP_MM_BH`, fp32 accumulation only, picked per M): a 768-wide token DiT's
+#                   linears, -6..-29 % a call where an arm beat ttnn's program. In no Blackhole set (GATED).
+#   small_mm        Blackhole: three narrow-N linears on minimal_matmul with blocks measured at Kestrel's shapes
+#                   (`small_mm`): the atom transformer's bf16-operand fp32-accumulated linears, the pair-bias projection
+#                   ([S*S, c] x [c, 16] fp32) and the OPM output linear ([rows*J, 1024] x [1024, 512]). ttnn's programs
+#                   ran them at 0.3-0.45 of roof. Float64 error at or below today's program, not torch.equal to it.
 #   dit_shard       the token DiT's conditioned transition (Boltz-2) with its three [N, 2D] hidden products
 #                   block-sharded in L1 (`_dit_transition_sharded`); the adaLN before it and the gate after it as before.
 #   dit_fc123g      under dit_shard, the three hidden products and both multiplies as one fc12g pass over the
@@ -992,7 +1009,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
           "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
+          "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -1003,7 +1020,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse")
+           "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
+           "triatt_head_groups", "triatt_tail_free", "small_mm")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1020,13 +1038,13 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"trunk_trace", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
                              "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain",
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
-                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
+                             "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
@@ -1037,7 +1055,7 @@ UNGRADED_LEVERS = frozenset({"trunk_trace", "dit_z16", "dit_bf16", "atom_kvcat",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
                              "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
-                             "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse"})
+                             "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3302,11 +3320,30 @@ _DIT_STEP_MM = {(True, 24, 96): (4, 1, 16, 1, 4), (True, 24, 48): (4, 1, 8, 1, 4
 # (`dit_qkvf`: 16 heads x 64 lanes = K 32 tiles at c_s 768), which _DIT_STEP_MM never measured. fp32 accumulation
 # only: under bf16 accumulation the fused projection loses to ttnn.linear at 17 row tiles (perf/spd/bg_gres_check.py).
 _DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
+# Blackhole, fp32 accumulation only (K block 2 has no wrong pixel there): (K tiles, N tiles) -> ((min M tiles, block),
+# ...), the last row whose M floor the call reaches serves. Fastest arm per M on a 768-wide token DiT, 5 samples of
+# 512 / 1024 / 2048 rows (op_probe mm16, qb2 dlin-1118T1050); a shape or M where no arm beat ttnn's program keeps
+# it. Same float64 error as that program, not torch.equal to it (GATED).
+_DIT_STEP_MM_BH = {(24, 96): ((0, (4, 2, 16, 2, 2)), (160, (8, 2, 4, 2, 2))), (24, 48): ((320, (8, 2, 8, 2, 2)),),
+                   (48, 24): ((0, (4, 2, 4, 1, 4)),), (32, 24): ((160, (4, 2, 4, 1, 4)),),
+                   (24, 32): ((320, (8, 2, 4, 1, 4)),)}
+
+
+def _dit_step_mm_block(k1, mt, kt, nt):
+    if is_wormhole():
+        return _DIT_STEP_MM.get((k1, kt, nt))
+    blk = None
+    for floor, b in _DIT_STEP_MM_BH.get((kt, nt), ()) if k1 else ():
+        if mt >= floor:
+            blk = b
+    return blk
+
+
 def _dit_step_mm(x, w, bias, lp, dtype, activation):
     """`DitLowp.linear` on minimal_matmul (`dit_step_mm`), or None where no block was measured (a fused activation
     was not)."""
-    blk = (_DIT_STEP_MM.get((lp.k1, int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32))
-           if is_wormhole() and activation is None else None)
+    blk = (_dit_step_mm_block(lp.k1, prod(tuple(x.padded_shape)[:-1]) // 32, int(w.padded_shape[-2]) // 32,
+                              int(w.padded_shape[-1]) // 32) if activation is None else None)
     if blk is None:
         return None
     m, k, n, sh, sw = blk
@@ -3314,6 +3351,44 @@ def _dit_step_mm(x, w, bias, lp, dtype, activation):
     cfg = ttnn.MinimalMatmulConfig(M_block_size=m, K_block_size=k, N_block_size=n, subblock_h=sh, subblock_w=sw,
                                    compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
     return ttnn.experimental.minimal_matmul(x, w, bias_tensor=bias, compute_kernel_config=lp.ckc, dtype=dtype, config=cfg)
+
+
+# small_mm on Blackhole: (site, K tiles, N tiles, fp32 out) -> ((min M tiles, (M, K, N, subblock h, w) block), ...), the
+# last row whose M floor the call reaches serves; below the first floor the call keeps its program. Fastest arm per
+# shape on qb2 (perf/kestrel/wcsmall/probe.py, p1-1118T1830-c1, AICLK 1187-1350): atom k1 linears -26..-55 %, the
+# pair-bias projection -28..-56 %, the OPM output -51..-53 % a call. Every arm's float64 error is at or below the
+# shipped program's where the host could hold the float64 product (state/kestrel/WC/SMALL.md).
+_SMALL_MM_BH = {
+    ("atom", 8, 4, False): ((0, (4, 4, 1, 4, 1)), (500, (4, 8, 1, 4, 1))),
+    ("atom", 8, 4, True): ((0, (4, 4, 1, 4, 1)), (1000, (4, 8, 1, 4, 1))),
+    ("atom", 4, 8, False): ((0, (4, 2, 2, 2, 2)), (500, (4, 4, 4, 1, 4)), (1000, (4, 4, 4, 2, 2))),
+    # K 128 with fp32 out stays on k1_linear: every minimal_matmul block there reads 1.19x its float64 error
+    # (4.89e-4 vs 4.09e-4, qb2 p1-1118T2158-c1). Under 500 M tiles the 128 -> 128 bf16 block was 5 % slower.
+    ("atom", 4, 4, False): ((500, (8, 4, 1, 4, 1)), (1000, (8, 4, 2, 2, 2))),
+    ("bias", 8, 1, True): ((0, (4, 8, 1, 4, 1)), (20000, (8, 8, 1, 4, 1))),
+    ("bias", 16, 1, True): ((0, (8, 8, 1, 4, 1)),),
+    ("opmo", 32, 16, False): ((0, (8, 8, 2, 4, 1)),),
+}
+
+
+def small_mm(site, x, w, bias, ckc, dtype):
+    """`x @ w (+ bias)` on minimal_matmul with `_SMALL_MM_BH`'s block for this site and shape (`small_mm`), or None
+    where the lever is off, the chip is not Blackhole or no block was measured."""
+    if not lever("small_mm") or is_wormhole():
+        return None
+    mt = prod(tuple(x.padded_shape)[:-1]) // 32
+    blk = None
+    for floor, b in _SMALL_MM_BH.get((site, int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32,
+                                      dtype == ttnn.float32), ()):
+        if mt >= floor:
+            blk = b
+    if blk is None:
+        return None
+    m, k, n, sh, sw = blk
+    g = x.device().compute_with_storage_grid_size()
+    cfg = ttnn.MinimalMatmulConfig(M_block_size=m, K_block_size=k, N_block_size=n, subblock_h=sh, subblock_w=sw,
+                                   compute_with_storage_grid_size=ttnn.CoreCoord(g.x, g.y))
+    return ttnn.experimental.minimal_matmul(x, w, bias_tensor=bias, compute_kernel_config=ckc, dtype=dtype, config=cfg)
 
 
 def dit_lowp(dit_dtype, ckc):
@@ -4022,7 +4097,37 @@ def _tri_att_fused_padded(q, k, v, bias, scale: float, ckc=None, gate=None, rows
         if o is not None:
             SDPA_FUSED_PADDED_STATS[0] += 1
             return o, q_chunk, k_chunk
-    SDPA_FUSED_PADDED_STATS[1] += 1
+    served = _tri_att_head_groups(q, k, v, bias, scale, ckc, gate, rows, cores) if lever("triatt_head_groups") else None
+    SDPA_FUSED_PADDED_STATS[served is None] += 1
+    return served
+
+
+HEAD_GROUP_STATS = [0, 0]  # (calls served in head groups, calls offered and declined)
+
+
+def _tri_att_head_groups(q, k, v, bias, scale: float, ckc, gate, rows, cores):
+    """`(o, q_chunk, k_chunk)` from the padded fused kernel run once per head group, or None.
+
+    The kernel wants one (head, q chunk) per core, so heads x q chunks must fit the grid. At the Kestrel
+    1024 refiner's 1952 rows (61 tiles, prime) 16 heads fit no pair on 110 or 64 cores and the call went
+    to the stock op at a tenth of its DRAM roof; 8 heads a group fit (q192 on 110 cores, q256 on 64).
+    Groups are the largest that fit; every group runs the same pair into the same output."""
+    H, q_len = int(q.shape[1]), rows or int(q.shape[2])
+    for g in (H // d for d in range(2, H + 1) if H % d == 0):
+        for q_chunk, k_chunk in _triatt_sdpa.fused_pairs(q_len, g, int(q.shape[3]), cores, bias.dtype, padded=True):
+            o = None
+            for h0 in range(0, H, g):
+                part = _triatt_sdpa.sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=ckc, q_split_cap=0,
+                                         gate=gate, padded_mask=True, rows=rows, heads=(h0, h0 + g), out=o)
+                if part is None:
+                    break
+                o = part
+            else:
+                HEAD_GROUP_STATS[0] += 1
+                return o, q_chunk, k_chunk
+            if o is not None:
+                ttnn.deallocate(o)
+    HEAD_GROUP_STATS[1] += 1
     return None
 
 
@@ -14141,7 +14246,8 @@ class AttentionPairBias(Module):
                 compute_kernel_config=self.compute_kernel_config,
             )
             # The bias at the module's dtype even from a bf16-stored z (`dit_z16`); otherwise z's dtype already is.
-            x = ttnn.linear(
+            y = small_mm("bias", x, self.z_weight, None, self.compute_kernel_config, self.dtype)
+            x = y if y is not None else ttnn.linear(
                 x, self.z_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN,
                 dtype=self.dtype,
             )
@@ -15289,6 +15395,13 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     """
     # ws_b8_plain: bfp8 weights take one chunk and run the plain kernel; the l1acc kernel costs ~1.5x there (psn wsla).
     acc = lever("ws_l1acc") and not (lever("ws_b8_plain") and parts[0][0].dtype == ttnn.bfloat8_b)
+    fid = ttnn.MathFidelity.HiFi2 if parts[0][0].dtype == ttnn.bfloat8_b else ckc.math_fidelity
+    if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
+        fid = ttnn.MathFidelity.LoFi
+    ps = lever("ws_psilu")   # silu on the packer, overlapping the matmuls; bit-identical
+    if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
+            and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
+        return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)
     resid2 = (resid is not None and len(parts) > _WS_RESID_CHUNKS and lever("ws_resid2") and lever("ws_chain")
               and all(_pair_ws.eligible(x, w12, w3, l1acc=acc, resid=x) for w12, w3 in parts[1:-1])
               and _pair_ws.eligible(x, *parts[-1], l1acc=acc, resid=resid, resid2=x))
@@ -15297,10 +15410,6 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     if not all(_pair_ws.eligible(x, w12, w3, l1acc=acc, resid=None if resid2 else resid)
                for w12, w3 in parts):
         return None
-    fid = ttnn.MathFidelity.HiFi2 if parts[0][0].dtype == ttnn.bfloat8_b else ckc.math_fidelity
-    if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
-        fid = ttnn.MathFidelity.LoFi
-    ps = lever("ws_psilu")   # silu on the packer, overlapping the matmuls; bit-identical
     if (((resid is None and lever("ws_ln")) or (resid is x and lever("ws_ln_resid"))) and len(parts) == 1
             and _pair_ws.eligible(x, *parts[0], ln=(norm_weight, norm_bias), l1acc=acc, resid=resid)):
         out = _pair_ws.pair_swiglu(x, *parts[0], fid, ln=(norm_weight, norm_bias, 1e-5), l1acc=acc, pack_silu=ps,
@@ -18789,7 +18898,9 @@ class OuterProductMean(Module):
             o_bias = self.o_bias
             if self.scale_bias:
                 o_bias = ttnn.multiply(self.o_bias, scale)
-            out = ttnn.linear(
+            out = None if legacy else small_mm("opmo", z, self.o_weight, o_bias, self.compute_kernel_config,
+                                                ttnn.bfloat16)
+            out = out if out is not None else ttnn.linear(
                 z,
                 self.o_weight,
                 bias=o_bias,
