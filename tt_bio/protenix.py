@@ -51,6 +51,7 @@ from .tenstorrent import (Module, CORE_GRID_MAIN, get_device, dram_peak,
                           row_block_after_refusal, device_generation, accurate_softmax_site, triatt_sdpa_hifi_site,
                           softmax_ckc, host_f64_softmax_site, site_softmax, stack_samples)
 from . import tenstorrent as _T   # for the module-level A/B toggles, which must be read live
+from . import pair_swiglu_ws as _pair_ws
 
 # The Protenix family's normal set (Protenix-v2, Protenix-v1, OpenDDE): the shared one plus transition_ws with
 # ws_l1acc, which keeps each matmul's fp32 dest sum to 2 K tiles so bf16 weights at c_z 256 / 384 take the fused
@@ -1508,11 +1509,34 @@ class AtomTransformer(_KeyedWeights, Module):
         gate = t["gate"] if t else self._lin(s, apb + "linear_a_last.weight", apb + "linear_a_last.bias")
         a1 = _gated_residual(a, attn, gate)
         an = self._adaln(a1, s, ctb + "adaln.", t.get("ctb"), dtype=lo)
-        b1 = self._lin(an, ctb + "linear_nobias_a1.weight", activation="silu")
-        b2 = self._lin(an, ctb + "linear_nobias_a2.weight")
-        out = self._lin(ttnn.multiply(b1, b2), ctb + "linear_nobias_b.weight", dtype=self.dtype)
+        out = self._transition(an, ctb)
         cg = t["cg"] if t else self._lin(s, ctb + "linear_s.weight", ctb + "linear_s.bias")
         return _gated_residual(a1, out, cg)
+
+    def _transition(self, an, ctb):
+        """`linear_b(silu(an a1) * (an a2))`. `atom_ws` (GATED): one `pair_swiglu_ws` program, [a1 | a2] and b
+        resident in L1, where four programs (a1, a2, the multiply, b) run otherwise. It writes bf16, cast back to
+        the stream's dtype, so a block runs two programs where it ran four."""
+        if _T.lever("atom_ws") and an.dtype == ttnn.bfloat16:
+            parts = self._ws_parts(ctb)
+            acc = _T.lever("ws_l1acc")
+            if len(parts) == 1 and _pair_ws.eligible(an, *parts[0], l1acc=acc):
+                out = _pair_ws.pair_swiglu(an, *parts[0], self.compute_kernel_config.math_fidelity, l1acc=acc,
+                                           pack_silu=_T.lever("ws_psilu"))
+                _T._latch("atom_ws", "served")
+                return out if out.dtype == self.dtype else ttnn.typecast(out, self.dtype)
+            _T._latch("atom_ws", "declined")
+        b1 = self._lin(an, ctb + "linear_nobias_a1.weight", activation="silu")
+        b2 = self._lin(an, ctb + "linear_nobias_a2.weight")
+        return self._lin(ttnn.multiply(b1, b2), ctb + "linear_nobias_b.weight", dtype=self.dtype)
+
+    def _ws_parts(self, ctb):
+        """`pair_swiglu_ws.weights` of one transition block, built once."""
+        memo = self.__dict__.setdefault("_ws_memo", {})
+        if ctb not in memo:
+            w = lambda n: self._w[ctb + f"linear_nobias_{n}.weight"].float().t()     # noqa: E731  [in, out]
+            memo[ctb] = _pair_ws.weights(w("a1"), w("a2"), w("b"), self.device)
+        return memo[ctb]
 
     def __call__(self, a, s, p, mask_trunked, bias_cache=None, multiplicity=1, terms=None):
         """a,s: (1,N,c_atom) at M=1, (M,N,c_atom) at M>1; p: (nb,nq,nk,c_atompair) shared;
