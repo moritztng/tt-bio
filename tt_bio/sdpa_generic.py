@@ -746,8 +746,10 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     if qkv_fused is not None:
         assert kv_window is None and fuse_qkv is None and gate is None
         B_, one, S_, W_ = (int(d) for d in q.padded_shape)
-        DH_ = W_ // (3 * qkv_fused)
-        assert one == 1 and W_ == 3 * qkv_fused * DH_ and DH_ % TILE == 0, (q.shape, qkv_fused)
+        # DH from the output row: the fused row may carry columns after q|k|v (apb_qkvg's gate); the
+        # reader steps rows by the tensor width (QKV_FUSED_W), so only the head width is needed here.
+        DH_ = int(out.padded_shape[-1]) // qkv_fused
+        assert one == 1 and W_ >= 3 * qkv_fused * DH_ and DH_ % TILE == 0, (q.shape, qkv_fused)
         assert [int(d) for d in out.padded_shape] == [B_, 1, S_, qkv_fused * DH_], (out.shape, q.shape)
         q_fused, out_fused = q, out
         q = kp = vp = _ShapeOnly([B_, qkv_fused, S_, DH_], q.dtype)
