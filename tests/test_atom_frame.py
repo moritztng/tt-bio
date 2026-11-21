@@ -23,7 +23,9 @@ def test_the_frame_kernels_only_move_addresses(tmp_path, monkeypatch):
     assert d != f
     for name in ("dataflow_common.hpp", "reader_interleaved.cpp", "writer_interleaved.cpp"):
         a, b = (d / "dataflow" / name).read_text(), (f / "dataflow" / name).read_text()
-        strip = lambda s: re.sub(r"#ifdef QKV_FUSED_W\n.*?#else\n", "", s, flags=re.S)
+        # Off the twins the one difference is the K/V row pitch, AF_KV_W wide for a [K | V] frame.
+        strip = lambda s: re.sub(r"#ifdef QKV_FUSED_W\n.*?#else\n", "", s, flags=re.S).replace(
+            "(cb_id == 0 ? QKV_FUSED_W : AF_KV_W)", "QKV_FUSED_W")
         assert strip(a) == strip(b), name                                   # same code off the twins
     assert "AF_LEAD_T" in (f / "dataflow/reader_interleaved.cpp").read_text()
     assert "AF_LEAD_T" in (f / "dataflow/writer_interleaved.cpp").read_text()
