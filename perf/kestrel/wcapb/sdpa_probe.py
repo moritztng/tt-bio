@@ -1,6 +1,6 @@
 """The token DiT's `_sdpa32_fused` at Kestrel's served shapes, served config against knob arms.
 
-Shapes: 5 samples, 16 heads of 48 lanes padded to 64, qkv [5, 1, N, 3072] at N = 2048 (1924 tokens, BH 1024) and
+Shapes: 5 samples, 16 heads of 48 lanes padded to 64, qkv [5, 1, N, 3072] bf16 as served (dit_qkv16) at N = 2048 (1924 tokens, BH 1024) and
 512 (462 tokens, BH 256); the mask is the finish_bias form, [1, 16, N, N] fp32 already divided by scale, keys past the
 real tokens at `_SDPA32_PAD_MASK`, pad query rows 0. V carries the recentre's ones lane. Each arm: ms a call (one
 sync over n calls) with AICLK sampled during, and rel_rms / max_abs against a float64 attention on the real rows,
@@ -94,13 +94,13 @@ def timed(fn, n):
 
 
 for N in sizes:
-    for qdt in (ttnn.float32, ttnn.bfloat16):
+    for qdt in (ttnn.bfloat16, ttnn.float32):   # served: bf16 (dit_qkv16); fp32 served-config only, for scale
         qkv, mask, q64, m64, n, scale = inputs(N, qdt)
         ref = reference(q64, m64, n, scale)
         rn = float(ref.pow(2).mean().sqrt())
         base = None
         for name, kw in ARMS:
-            if qdt == ttnn.bfloat16 and name not in ("served",):
+            if qdt == ttnn.float32 and name != "served":
                 continue
             res = {"N": N, "tokens": n, "qkv": str(qdt), "arm": name, "arch": T.arch_name()}
             try:
