@@ -76,6 +76,15 @@ def check(r, arch):
     return None
 
 
+def host_lines(path):
+    """M.jsonl with every run's `raw` qualified by its host: two Galaxies share the same out path (g401 ran on .107
+    and on .103), and one session must never take the other's rounds or controls."""
+    for r in M.jsonl(path):
+        if r.get("host") and r.get("raw") and not r["raw"].startswith(r["host"] + ":"):
+            r["raw"] = f"{r['host']}:{r['raw']}"
+        yield r
+
+
 def control_voids(paths, model=MODEL, control=("opendde", 512)):
     """(void, charge) for every run of `model` in a session with OpenDDE v1 512 controls (PROTOCOL section 10).
 
@@ -87,7 +96,7 @@ def control_voids(paths, model=MODEL, control=("opendde", 512)):
     """
     runs = {}
     for p in paths:
-        for r in M.jsonl(p):
+        for r in host_lines(p):
             if r.get("phase") == "measure" and r.get("raw"):
                 runs.setdefault(r["raw"], []).append(r)
     ctl, void, charge = {}, {}, {}
@@ -125,13 +134,12 @@ def pool_lines(paths, void, charge, out):
     """
     with open(out, "w") as f:
         for p in paths:
-            for r in M.jsonl(p):
+            for r in host_lines(p):
                 raw = r.get("raw") or ""
                 if raw in charge:
                     r["control_factor"] = charge[raw]["factor"]
                     if r.get("phase") == "measure" and raw.endswith(POOL) and raw not in void:
-                        r |= {"session_raw": raw, "raw": f"{r['host']}:" * bool(r.get("host"))
-                              + f"{Path(raw).parent.parent}/pool-{r['size']}"}
+                        r |= {"session_raw": raw, "raw": f"{Path(raw).parent.parent}/pool-{r['size']}"}
                 f.write(json.dumps(r) + "\n")
     return out
 
@@ -227,7 +235,7 @@ def user_sizes(paths, charge, floor=lambda r, arch: None):
     control drift as a gated cell. No ratio: the B200 side has no line at these sizes."""
     runs = {}
     for p in paths:
-        for r in M.jsonl(p):
+        for r in host_lines(p):
             if r.get("phase") == "measure" and r.get("model") == MODEL and str(r.get("input", "")).startswith("u"):
                 runs.setdefault(r["raw"], []).append(r)
     out = []
