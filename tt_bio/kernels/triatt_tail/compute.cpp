@@ -13,7 +13,9 @@
 // add_tiles follows its narrowest operand and breaks ties away from zero, so bit 1 after it changes nothing and
 // every tri-att residual pushed z outward (state/kestrel/evidence/confshift.md). KB1 takes K one tile per DST pass and sums the passes in the packer (fp32 L1
 // accumulate into c_6), the order ttnn's matmul uses at in0_block_w 1: on Wormhole, fp32 DST
-// accumulation across a multi-tile K block writes rare elements off by exactly 1, 2 or 4.
+// accumulation across a multi-tile K block writes rare elements off by exactly 1, 2 or 4. KBW (KB1 only) takes KBW
+// K tiles per DST pass instead of one, so the packer adds Kt / KBW float32 partials, not Kt (Blackhole, lever
+// triatt_tail_kbw). KBW 1 is the one-tile form exactly.
 // OBIAS (KB1 only) seeds that fp32 sum with the out projection's bias: c_7 holds Nt bias tiles with
 // every row equal to b, packed into c_6 before the first K pass, so the bias is added exactly in fp32
 // and rounded once with the sum.
@@ -68,6 +70,7 @@ void kernel_main() {
     constexpr uint32_t TRANS = get_compile_time_arg_val(9);
     constexpr uint32_t RB = TRANS ? TRANS : 1;   // b rows per TRANS unit, never a zero divisor
     constexpr uint32_t GRAN = get_compile_time_arg_val(10);
+    constexpr uint32_t KBW = get_compile_time_arg_val(11);   // K tiles per DST pass under KB1, divides Kt
     const uint32_t nunits = get_arg_val<uint32_t>(0);
 
     constexpr uint32_t w_cb = tt::CBIndex::c_0;
@@ -140,12 +143,12 @@ void kernel_main() {
                     tile_regs_release();
                     mm_block_init_short(x_cb, w_cb, false, DW, 1, Kt);
                 }
-                for (uint32_t k = 0; k < Kt; ++k) {
+                for (uint32_t k0 = 0; k0 < Kt; k0 += KBW) {
                     tile_regs_acquire();
-                    matmul_block(x_cb, w_cb, k, k * Nt + n0, 0, false, DW, 1, Kt);
+                    for (uint32_t k = k0; k < k0 + KBW; ++k) matmul_block(x_cb, w_cb, k, k * Nt + n0, 0, false, DW, 1, Kt);
                     tile_regs_commit();
                     tile_regs_wait();
-                    pack_reconfig_l1_acc(OBIAS || k > 0);
+                    pack_reconfig_l1_acc(OBIAS || k0 > 0);
                     for (uint32_t i = 0; i < DW; ++i) pack_tile<true>(i, acc_cb, n0 + i);
                     tile_regs_release();
                 }
