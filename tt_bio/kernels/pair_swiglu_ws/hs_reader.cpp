@@ -15,14 +15,19 @@
 // Compile-time args: KT, CT, SCALER, EPS, DX (c_0 ring depth in rows of the NEXT core), H (hidden tiles of this
 // core's chunk), then accessors for x, w12, w3
 // (+ gamma, beta under WS_HS_FIRST). Common args: x, gamma, beta addresses, then (w12, w3) of every chunk. Per-core
-// args: first row tile, count, chunk index j, previous core NOC (x << 16 | y), next core NOC (x << 16 | y).
+// args: first row tile, count, chunk index j, previous core NOC (x << 16 | y), next core NOC (x << 16 | y), then under
+// WS_HS_WMC: 0 (read the chunk alone), 1 + send_rects' rectangles (read it and multicast it along the band row), or
+// 2 + the sender's NOC xy (receive it; semaphores 6 and 7).
 #include "api/dataflow/dataflow_api.h"
 #ifdef WS_HS_FIRST
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 #endif
+#ifdef WS_HS_WMC
+#include "../common/weight_mcast.hpp"
+#endif
 
 namespace hs {
-constexpr uint32_t X_READY = 0, X_VALID = 1, P_READY = 2, P_VALID = 3, NEXT_X = 4, NEXT_P = 5;
+constexpr uint32_t X_READY = 0, X_VALID = 1, P_READY = 2, P_VALID = 3, NEXT_X = 4, NEXT_P = 5, W_READY = 6, W_VALID = 7;
 inline volatile tt_l1_ptr uint32_t* sem(uint32_t id) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id));
 }
@@ -60,10 +65,18 @@ void kernel_main() {
     const uint32_t t12 = get_tile_size(cb_w12), t3 = get_tile_size(cb_w3);
     cb_reserve_back(cb_w12, n12);
     cb_reserve_back(cb_w3, n3);
-    uint32_t w = get_write_ptr(cb_w12);
-    for (uint32_t p = 0; p < n12; ++p, w += t12) noc_async_read_page(p, s12, w);
-    w = get_write_ptr(cb_w3);
-    for (uint32_t p = 0; p < n3; ++p, w += t3) noc_async_read_page(p, s3, w);
+    const uint32_t a12 = get_write_ptr(cb_w12), a3 = get_write_ptr(cb_w3);
+#ifdef WS_HS_WMC
+    const uint32_t wmc = get_arg_val<uint32_t>(5);
+#else
+    constexpr uint32_t wmc = 0;
+#endif
+    uint32_t w = a12;
+    if (wmc != 2) {   // a receiver takes its chunk from its band row's first core instead
+        for (uint32_t p = 0; p < n12; ++p, w += t12) noc_async_read_page(p, s12, w);
+        w = a3;
+        for (uint32_t p = 0; p < n3; ++p, w += t3) noc_async_read_page(p, s3, w);
+    }
 #ifdef WS_HS_FIRST
     constexpr uint32_t cb_gamma = 8, cb_beta = 9, cb_scaler = 10, cb_eps = 11;
     constexpr auto g_args = TensorAccessorArgs<w3_args.next_compile_time_args_offset()>();
@@ -88,6 +101,14 @@ void kernel_main() {
     cb_push_back(cb_beta, KT);
 #else
     noc_async_read_barrier();
+#endif
+#ifdef WS_HS_WMC
+    if (wmc == 1) {
+        const uint32_t addr[2] = {a12, a3}, bytes[2] = {n12 * t12, n3 * t3};
+        weight_mcast::send_rects<hs::W_READY, hs::W_VALID>(addr, bytes, 2, 6);
+    } else if (wmc == 2) {
+        weight_mcast::receive_from<hs::W_READY, hs::W_VALID>(get_arg_val<uint32_t>(6));
+    }
 #endif
     cb_push_back(cb_w12, n12);
     cb_push_back(cb_w3, n3);
