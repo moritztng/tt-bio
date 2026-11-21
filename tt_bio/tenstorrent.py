@@ -865,6 +865,10 @@ _FAST_MODE = False
 #                   v read once, the output written once, the composition's arithmetic
 #   dit_rec_g       with dit_rec_k, the same program also applies the attention's output gate (* sigmoid(s W_g)), so the
 #                   gated output is not written and re-read by a separate multiply
+#   apb_qkvg        the fp32 token DiT under dit_mm16 + dit_qkvf + dit_rec_k: the gate projection rides the fused q|k|v
+#                   projection as a fourth block of columns, `_sdpa32_fused` reads q, k, v at that wider row and the
+#                   recentre program reads the gate in place, applies sigmoid and writes the gated output bf16 (lp.mid),
+#                   so neither the separate gate linear nor the gate multiply runs
 #   dit_pad_short   with dit_chunk, Boltz-2 / BoltzGen's token DiT stages its bias at the first tile multiple a 192-320
 #                   chunk divides rather than the 256 grid (`dit_bias_pad_len`): BoltzGen's 544 tokens at 576, not 768
 #   relp_gather     the Protenix family's trunk input projects relative position by one row gather from a per-fold
@@ -1017,7 +1021,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
-           "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
+           "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g", "apb_qkvg",
            "ws_ln_t1l1", "triatt_head_groups", "triatt_tail_free", "small_mm")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
@@ -3315,11 +3319,16 @@ _DIT_STEP_MM_BH = {(24, 96): ((0, (4, 2, 16, 2, 2)), (160, (8, 2, 4, 2, 2))), (2
                    (24, 32): ((320, (8, 2, 4, 1, 4)),)}
 
 
+# apb_qkvg's q|k|v|g projection on Blackhole: (24, 96)'s blocks until an arm of its own is measured. Only under the lever.
+_DIT_STEP_MM_BH_QKVG = {(24, 128): _DIT_STEP_MM_BH[24, 96]}
+
+
 def _dit_step_mm_block(k1, mt, kt, nt):
     if is_wormhole():
         return _DIT_STEP_MM.get((k1, kt, nt))
     blk = None
-    for floor, b in _DIT_STEP_MM_BH.get((kt, nt), ()) if k1 else ():
+    rows = _DIT_STEP_MM_BH.get((kt, nt)) or (_DIT_STEP_MM_BH_QKVG.get((kt, nt)) if lever("apb_qkvg") else None)
+    for floor, b in (rows or ()) if k1 else ():
         if mt >= floor:
             blk = b
     return blk
@@ -3567,7 +3576,7 @@ _RECENTRE_E: dict = {}
 
 
 def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, ckc=None,
-                  memory_config=None) -> ttnn.Tensor:
+                  memory_config=None, out_w=None) -> ttnn.Tensor:
     """`_sdpa32` read straight out of a fused `[S, 1, N, 3 * heads * DH]` qkv projection, written
     `[S, 1, N, heads * DH]`: what nlp_create_qkv_heads, `_sdpa32` and nlp_concat_heads give, as one
     program and the same arithmetic (`sdpa_generic.qkv_fused_kernel_dir`). `memory_config` places the
@@ -3578,7 +3587,8 @@ def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, c
     dev = qkv.device()
     chunk, k_chunk, grid, boxes = _sdpa32_chunks(dev, S, heads, n)
     # `out_dtype` bf16 (dit_fuse): the packer writes the result bf16, no typecast program after it.
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([S, 1, n, w // 3]), out_dtype,
+    # `out_w`: heads * DH when the row carries more than q, k, v (apb_qkvg's gate columns after them).
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([S, 1, n, out_w or w // 3]), out_dtype,
                                          ttnn.TILE_LAYOUT, dev, memory_config or ttnn.DRAM_MEMORY_CONFIG)
     SG.sdpa(dev, qkv, qkv, qkv, mask, out, chunk, k_chunk, grid, ckc or _SDPA32_CKC, scale,
             qkv_fused=heads, boxes=boxes, mask_chain=n >= 512 and lever("dit_mask_chain"),
@@ -14085,6 +14095,26 @@ class AttentionPairBias(Module):
             self._cat_w = (wide(g_w, -1), wide(o_w, 0))
         return self._cat_w if lever("apb_cat") or lever("dit_qkvf") else None
 
+    def _qkvg_weights(self):
+        """apb_qkvg's `(weight [K, 4 H P], bias [4 H P])` under `enable_lowp`, None where it does not apply: the fused
+        q|k|v columns then the gate's on the padded head lanes, bias zero over the gate. Concatenated once from the
+        device copies (exact), never inside a trace capture."""
+        if self._lp is None or not lever("apb_qkvg"):
+            return None
+        if getattr(self, "_qkvg_w", None) is None:
+            lp, lw = self._lp
+            cat_w = self._cat_weights()
+            if (cat_w is None or not self.recentre or not self.sdpa32 or self.kq_norm
+                    or _FAST_MODE or CAPTURING[0] or not (lever("dit_qkvf") and lever("dit_rec_k"))):
+                return None
+            host = lambda t: ttnn.to_torch(t).reshape(-1, int(t.shape[-1])).squeeze(0)  # noqa: E731
+            w = torch.cat([host(lw["qkv_weight"]), host(cat_w[0])], dim=-1)
+            b = host(lw["qkv_bias"])
+            b = torch.cat([b, torch.zeros(self.n_heads * self.padded_head_dim, dtype=b.dtype)])
+            up = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.device)  # noqa: E731
+            self._qkvg_w = (up(w, lw["qkv_weight"].dtype), up(b, lw["qkv_bias"].dtype))
+        return self._qkvg_w
+
     def enable_recentre(self):
         """Recentre the token DiT's attention on each query's own value: o_i + (1 - sum_j w_ij) v_i.
 
@@ -14121,7 +14151,7 @@ class AttentionPairBias(Module):
         self.recentre = True
 
     def _recentre(self, o: ttnn.Tensor, v: ttnn.Tensor = None, qkv: ttnn.Tensor = None, v_off: int = 0,
-                  gate: ttnn.Tensor = None) -> "ttnn.Tensor | tuple":
+                  gate: ttnn.Tensor = None, g_off: int = None, out_dtype=None) -> "ttnn.Tensor | tuple":
         """o + (1 - o[..., head_dim]) * v, on head-layout [S, H, N, padded_head_dim] or on the concatenated
         heads [..., H * padded_head_dim]: each head's pad-lane complement broadcast over its head lanes by
         one matmul against [P, P], or by two through one tile of head lanes (select, then broadcast). Every
@@ -14134,12 +14164,21 @@ class AttentionPairBias(Module):
         `dit_rec_k` the whole recentre is one program (`recentre.recentre_at`).
 
         `gate` (dit_rec_g, the attention's pre-sigmoid output gate): returns `(out, gated)`, `gated` True when the
-        program also applied `* sigmoid(gate)`; the caller applies the gate itself when it is False."""
+        program also applied `* sigmoid(gate)`; the caller applies the gate itself when it is False.
+
+        `g_off` (apb_qkvg): the gate is qkv's columns from `g_off`, applied by the program, output `out_dtype`;
+        returns `(out, True)` and asserts the program took it (there is no gate tensor to fall back on)."""
         if o.dtype != ttnn.float32:
             o = ttnn.typecast(o, ttnn.float32)
         if qkv is not None and lever("dit_rec_k"):
             ckc = self.compute_kernel_config
             fid = ckc.math_fidelity if ckc is not None else ttnn.MathFidelity.HiFi4
+            if g_off is not None:
+                out = _recentre_at(o, qkv, v_off, self.n_heads, self.padded_head_dim, self.head_dim, fid,
+                                   g_off=g_off, out_dtype=out_dtype)
+                assert out is not None, "apb_qkvg: the recentre program declined"
+                ttnn.deallocate(o)
+                return out, True
             out = (_recentre_at(o, qkv, v_off, self.n_heads, self.padded_head_dim, self.head_dim, fid, gate=gate)
                    if gate is not None else None)
             if out is not None:
@@ -14465,6 +14504,14 @@ class AttentionPairBias(Module):
         cat_w = self._cat_weights()
         if lp is not None and s.dtype != lp.act:
             s = ttnn.typecast(s, lp.act)
+        qkvg = self._qkvg_weights() if not self.atom_level and bias_precomputed else None
+        if qkvg is not None:
+            # apb_qkvg: q|k|v|g in one projection; `_qkvf` reads q, k, v at the wider row and the gate in place.
+            qkv = lp.linear(s, qkvg[0], qkvg[1], dtype=lp.qkv)
+            o = self._qkvf(qkv, z, int(qkv.shape[-2]), bias_precomputed, seq_mask, qkvg=True)
+            if o is not None:
+                return self._gate_out(s, o[0], cat_w, gated=o[1])
+            raise AssertionError("apb_qkvg: _qkvf declined a call _qkvg_weights accepted")
         if not self.atom_level:
             qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
                              dtype=lp.qkv if self.sdpa32 and not self.kq_norm else lp.out)
@@ -14728,30 +14775,32 @@ class AttentionPairBias(Module):
             o = ttnn.reshape(o, (B, K, W, D_S))
         return self._gate_out(s, o, cat_w)
 
-    def _qkvf(self, qkv, z, seq, bias_precomputed, seq_mask, gate=None):
+    def _qkvf(self, qkv, z, seq, bias_precomputed, seq_mask, gate=None, qkvg=False):
         """dit_qkvf's attention, `([B, seq, n_heads * padded_head_dim], gated)` (bf16, fp32 under `_sdpa32`), or None
-        where it does not apply. `gated`: the recentre program applied `* sigmoid(gate)` (dit_rec_g)."""
+        where it does not apply. `gated`: the recentre program applied `* sigmoid(gate)` (dit_rec_g), or under `qkvg`
+        (apb_qkvg) the gate columns of qkv, written lp.mid."""
         n = int(qkv.shape[-2])
+        hp = self.n_heads * self.padded_head_dim
         fp32 = self._raw_fp32() and self.sdpa32
         gated = False
         ok = (bias_precomputed and z is not None and seq_mask is None
               and (fp32 or (self.token_dit and _B2_TOKEN_DIT_SDPA and not self._raw_fp32()))
               and not self.kq_norm and len(qkv.shape) == 3 and sdpa32_chunk(n)
-              and int(qkv.shape[-1]) == 3 * self.n_heads * self.padded_head_dim
+              and int(qkv.shape[-1]) == (4 if qkvg else 3) * hp and (not qkvg or (fp32 and self.recentre))
               and len(z.shape) == 4 and int(z.shape[-1]) == n and int(z.shape[1]) == self.n_heads
               and (fp32 or not self.recentre))
         DIT_QKVF_STATS[0 if ok else 1] += 1
         if not ok:
             return None
         # The fp32 program stays at HiFi4 even recentred: HiFi2 here tilts the BH bond error radial again (diffcost.md s8).
-        o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads) if fp32 else
+        o = (_sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads, out_w=hp) if fp32 else
              _sdpa32_fused(ttnn.unsqueeze(qkv, 1), z, self.head_dim ** -0.5, self.n_heads,
                            out_dtype=ttnn.bfloat16, ckc=_SDPA32_CKC if lever("dit_qkvf_h4") else _DIT_QKVF_CKC))
         if self.recentre:
             # The output is the padded head lanes, so the ones lane `enable_recentre` put in V is there.
-            hp = self.n_heads * self.padded_head_dim
-            o = self._recentre(o, qkv=ttnn.unsqueeze(qkv, 1), v_off=2 * hp, gate=gate)
-            if gate is not None:
+            o = self._recentre(o, qkv=ttnn.unsqueeze(qkv, 1), v_off=2 * hp, gate=gate,
+                               g_off=3 * hp if qkvg else None, out_dtype=self._lp[0].mid if qkvg else None)
+            if gate is not None or qkvg:
                 o, gated = o
         ttnn.deallocate(qkv)
         o = ttnn.reshape(o, (int(o.shape[0]), n, int(o.shape[3])))
@@ -14771,6 +14820,10 @@ class AttentionPairBias(Module):
         if self._lp is not None:
             lp, lw = self._lp
             g_weight, o_weight = cat_w or (lw["g_weight"], lw["o_weight"])
+            if gated:  # apb_qkvg: o is already o * sigmoid(s W_g) at lp.mid
+                x = lp.linear(o, o_weight, dtype=lp.out)
+                ttnn.deallocate(o)
+                return x
             # The gate is written at o's format: a multiply whose b carries a fused sigmoid is wrong on
             # mixed operand formats (Wormhole, fp32 o x bf16 g: rms 5.4e-2, max 3.1 against float64;
             # same formats: 9e-4, bf16 rounding). perf/spd_difflin/k1_check.py --elementwise.

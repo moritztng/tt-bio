@@ -5,7 +5,8 @@
 // recentre reader. The work unit is (row tile r, head h): the head's PT o tiles into c_0 and its PT v tiles, a column
 // window of the fused qkv projection, into c_2. The PT selector tiles go into c_1 once and stay.
 // o tile (r, h, t) is page r * OW + h * PT + t; v tile is page r * ZW + v_off + h * PT + t. With GATE the gate's
-// PT tiles (o's layout) go into c_3.
+// PT tiles go into c_3: page r * GW + g_off + h * PT + t (GW = OW, g_off 0 for a separate gate; the qkv row
+// width and the gate's column offset when the gate is read in place from the fused projection, apb_qkvg).
 //
 // IMPORTANT: use the api/-prefixed include path (bare dataflow_api.h is a known device-wedge cause in this codebase).
 #include "api/dataflow/dataflow_api.h"
@@ -16,6 +17,7 @@ void kernel_main() {
     const uint32_t v_off = get_common_arg_val<uint32_t>(2);
     const uint32_t s_addr = get_common_arg_val<uint32_t>(3);
     const uint32_t g_addr = get_common_arg_val<uint32_t>(4);
+    const uint32_t g_off = get_common_arg_val<uint32_t>(5);
     const uint32_t first_unit = get_arg_val<uint32_t>(0);
     const uint32_t num_units = get_arg_val<uint32_t>(1);
 
@@ -23,8 +25,9 @@ void kernel_main() {
     constexpr uint32_t H = get_compile_time_arg_val(1);
     constexpr uint32_t ZW = get_compile_time_arg_val(2);
     constexpr bool GATE = get_compile_time_arg_val(3) != 0;
+    constexpr uint32_t GW = get_compile_time_arg_val(4);
     constexpr uint32_t OW = H * PT;
-    constexpr auto o_args = TensorAccessorArgs<4>();
+    constexpr auto o_args = TensorAccessorArgs<5>();
     constexpr auto z_args = TensorAccessorArgs<o_args.next_compile_time_args_offset()>();
     constexpr auto s_args = TensorAccessorArgs<z_args.next_compile_time_args_offset()>();
     const auto so = TensorAccessor(o_args, o_addr);
@@ -56,7 +59,7 @@ void kernel_main() {
             noc_async_read_page(r * OW + h * PT + t, so, wo);
             noc_async_read_page(r * ZW + v_off + h * PT + t, sz, wv);
             if constexpr (GATE) {
-                noc_async_read_page(r * OW + h * PT + t, sg, wg);
+                noc_async_read_page(r * GW + g_off + h * PT + t, sg, wg);
                 wg += tile_g;
             }
             wo += tile_o;
