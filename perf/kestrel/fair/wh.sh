@@ -106,6 +106,10 @@ PY
 run opendde $c 512 1200 $S/opendde-512-a --rounds 1 --max-attempts 2; ra=$?
 if [ $ra = 0 ] && grep -q '"phase": "measure"' $S/opendde-512-a/runs.jsonl 2>/dev/null; then
   run kestrel $f $s $TMO $S/kestrel-$s-pool --rounds $KR --max-attempts $((KR+1)) --checkpoint $K/opendde_v2_rc_bf16.pt $ST; rk=$?
+  if [ $rk = 6 ]; then  # run.py: chips stopped reporting mid-round (g401, 11-21); a control would open the hung chips
+    say "size $s chip hang: $(grep -o '"chips_silent": \[[^]]*\]' $S/kestrel-$s-pool/runs.jsonl | tail -1), they need a reset; stopping"
+    touch $O/END; exit 6
+  fi
   run opendde $c 512 1200 $S/opendde-512-b --rounds 1 --max-attempts 2; rb=$?
   n=$(pooled $s)
   say "size $s rc control-a $ra kestrel $rk control-b $rb, pooled rounds $n of $NEED"

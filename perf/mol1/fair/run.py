@@ -207,6 +207,9 @@ def main():
     ap.add_argument("--frozen-msa", action="store_true",
                     help="the input JSON's precomputed MSAs are the only source; nothing is searched (Kestrel PROTOCOL)")
     ap.add_argument("--size", type=int, help="the protocol's size label; default the number ending --input's name")
+    ap.add_argument("--hang-s", type=float, default=900,
+                    help="a chip that has not reported this long after another chip's last fold (lockstep), or after "
+                         "twice the longest fold so far (stream, if longer), has hung: the run stops with rc 6")
     ap.add_argument("--stream", action="store_true",
                     help="free-running: each chip folds --rounds warm predictions back to back, one line per chip")
     a = ap.parse_args()
@@ -288,7 +291,7 @@ def main():
         with clocksample.during(period=1.0) as clk, Contention() as con:
             barrier.wait()
             start = time.time()
-            rs = [results.get(timeout=7200) for _ in a.chips]
+            rs = collect(a, results, len(a.chips), procs, emit, i)
         wall = max(r["t1"] for r in rs) - start
         cs = clk.summary()
         aiclk = {c: (cs.get(k) or {}).get("median") for k, c in enumerate(sorted(a.chips))}
@@ -310,7 +313,7 @@ def main():
             break
     need = a.rounds
     if a.stream and not any(r["err"] for r in rs):
-        need, good = len(a.chips), stream(a, barrier, results, emit, judge, size, work, fold_keys)
+        need, good = len(a.chips), stream(a, barrier, results, emit, judge, size, work, fold_keys, procs)
     barrier.abort()
     for p in procs:
         p.join(timeout=60)
@@ -319,7 +322,28 @@ def main():
         sys.exit(5)  # too few clean rounds (streamed: chips): a gate's control must not read this as a pass
 
 
-def stream(a, barrier, results, emit, judge, size, work, fold_keys):
+def collect(a, results, n, procs, emit, label):
+    """n fold results. The first may take the full 7200 s; after it, silence longer than --hang-s (stream: or twice the
+    longest fold so far) means a chip hung. g401 (WH 1024, 11-21) lost 4 of 8 chips mid-round and waited 2 h on a
+    7200 s get while the other 4 had finished in 14 min; this ends such a round, names the chips and exits rc 6."""
+    import queue
+    rs = []
+    while len(rs) < n:
+        gap = 7200 if not rs else max(a.hang_s, 2 * max(r["t1"] - r["t0"] for r in rs) if a.stream else 0)
+        try:
+            rs.append(results.get(timeout=gap))
+        except queue.Empty:
+            per = n // len(a.chips)  # folds owed by each chip
+            silent = sorted(c for c in a.chips if sum(r["chip"] == c for r in rs) < per)
+            emit({"kind": "error", "phase": "hang", "round": label, "why": f"no result for {gap:.0f} s",
+                  "chips_silent": silent, "results": len(rs), "expected": n})
+            for p in procs:
+                p.kill()
+            sys.exit(6)
+    return rs
+
+
+def stream(a, barrier, results, emit, judge, size, work, fold_keys, procs):
     """The warm folds free-running (--stream): one start, then every chip folds --rounds predictions back to back.
     One line per chip; returns how many chips came out clean."""
     order = sorted(a.chips)
@@ -329,7 +353,7 @@ def stream(a, barrier, results, emit, judge, size, work, fold_keys):
     with clocksample.during(period=1.0) as clk, Contention() as con:
         barrier.wait()
         start = time.time()
-        rs = [results.get(timeout=7200) for _ in range(a.rounds * len(a.chips))]
+        rs = collect(a, results, a.rounds * len(a.chips), procs, emit, "stream")
     folds = {c: sorted((r for r in rs if r["chip"] == c), key=lambda r: r["t1"]) for c in a.chips}
     end = {c: f[-1]["t1"] for c, f in folds.items()}
     cs = clk.summary(windows={order.index(c): (start, end[c]) for c in a.chips})
