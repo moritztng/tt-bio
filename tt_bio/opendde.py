@@ -633,10 +633,14 @@ BH_S3 = frozenset({"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_
 # Stack S5 (GATED, Blackhole normal only): S3 on top of trimul_t1_3g, plus small_mm (the atom k1 linears, the
 # pair-bias projection and the OPM output on measured minimal_matmul blocks).
 BH_S5 = BH_S3 | {"small_mm"}
+# Stack S6 candidate (GATED, Blackhole normal only, graded as one stack): S5 plus the conditioned pair kept on the chip
+# row-blocked (pz_rows_dev), the DiT gate on the fused q|k|v projection (apb_qkvg), the fp32 atom AdaLN as one program
+# (atom_adaln32) and the atom transition as one program (atom_ws). dit_q128 rides BH_DIT (outputs equal).
+BH_S6 = BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32", "atom_ws"}
 # The atom transformer in its key frame (bit-identical by construction: masked keys, dropped queries; kestrel-wc-atomtx).
 BH_ATOM = frozenset({"atom_frame"})
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
-                    | BH_S5 | BH_ATOM)
+                    | BH_S6 | BH_ATOM)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
