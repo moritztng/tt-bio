@@ -97,3 +97,34 @@ def test_the_frame_sdpa_equals_split_sdpa_join(N, M, fp32):
     got = ttnn.to_torch(of)
     assert torch.equal(got[:, :, lead:lead + NP], ref.reshape(M, 1, NP, H * DH))
     assert (got[:, :, :lead] == 0).all() and (got[:, :, lead + NP:] == 0).all()
+
+
+@pytest.mark.skipif(not _device_available(), reason="needs a TT card and TT_VISIBLE_DEVICES pinned to it")
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_atom_adaln32_is_at_least_as_close_to_float64(dtype):
+    """atom_adaln32 (GATED): `fp32_ln.adaln` on an atom frame against today's layer_norm then addcmul,
+    both graded against float64; the fused kernel must not be worse than 1.1x today's error."""
+    from tt_bio import fp32_ln
+    from tt_bio import tenstorrent as T
+    dev = T.get_device()
+    torch.manual_seed(7)
+    M, F, C = 5, 1888, 128
+    x = torch.randn(M, F, C) * 3 + 0.5
+    sc, sh = torch.sigmoid(torch.randn(1, F, C)), torch.randn(1, F, C)
+    out_dt = getattr(ttnn, dtype)
+    up = lambda t: ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
+    xt, st, bt = up(x), up(sc), up(sh)
+    xd = x.double()
+    ref = sh.double() + (xd - xd.mean(-1, keepdim=True)) / torch.sqrt(xd.var(-1, unbiased=False, keepdim=True) + 1e-5) * sc.double()
+    ln = ttnn.layer_norm(xt, epsilon=1e-5, compute_kernel_config=ttnn.init_device_compute_kernel_config(
+        dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=False))
+    kw = {} if out_dt == ttnn.float32 else {"output_tensor": ttnn.allocate_tensor_on_device(
+        ttnn.Shape([M, F, C]), out_dt, ttnn.TILE_LAYOUT, dev)}
+    old = ttnn.to_torch(ttnn.addcmul(bt, ln, st, value=1.0, **kw)).double()
+    new = fp32_ln.adaln(xt, T._ColWin(st, 0, C), T._ColWin(bt, 0, C), 1e-5, out_dt)
+    assert new is not None
+    new = ttnn.to_torch(new).double()
+    rel = lambda a: ((a - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
+    print(f"atom_adaln32 {dtype}: rel_rms old {rel(old):.3e} new {rel(new):.3e} max_err old "
+          f"{(old - ref).abs().max().item():.3e} new {(new - ref).abs().max().item():.3e}")
+    assert rel(new) <= 1.1 * rel(old)
