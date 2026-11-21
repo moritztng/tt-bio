@@ -987,15 +987,26 @@ T2_ZW_KEYS = {(10, 10)}
 T2_ZW_MAX_ROWS = 768 * 768
 
 
-def _t2_zw(kt, nt, x):
+def _rows(x):
     rows = 1
     for d in [int(d) for d in x.padded_shape][:-1]:
         rows *= d
-    return T2_ZW or ((kt, nt) in T2_ZW_KEYS and rows <= T2_ZW_MAX_ROWS)
+    return rows
 
 
-def _t2_mcast(kt, nt, gate, extra, grid):
-    return (kt, nt) in T2_MCAST and not gate and not extra and grid[0] * grid[1] > 1
+def _t2_zw(kt, nt, x):
+    return T2_ZW or ((kt, nt) in T2_ZW_KEYS and _rows(x) <= T2_ZW_MAX_ROWS)
+
+
+# trimul_t2_wmc: the plain-form T2 also multicasts at these keys, up to the given row count. Kestrel's c_z 512 (16, 16)
+# at 256 tokens: 1.30 -> 1.08 ms a call, torch.equal (tail_t2.py --mcast, qb2 p300c c0, 11-21); at 512 it loses
+# (3.64 -> 3.87 ms), so the gate stops at 256 x 256 rows.
+T2_WMC_MAX_ROWS = {(16, 16): 256 * 256}
+
+
+def _t2_mcast(kt, nt, gate, extra, grid, rows):
+    on = (kt, nt) in T2_MCAST or (rows <= T2_WMC_MAX_ROWS.get((kt, nt), -1) and _lever("trimul_t2_wmc"))
+    return on and not gate and not extra and grid[0] * grid[1] > 1
 
 
 # trimul_tail_hifi2: the plain-form tail's p GEMM at HiFi2 at these (kt, nt) keys, RFD4's (8, 12) and Kestrel's c_z 512
@@ -1196,7 +1207,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         defines.append(("T2_Z8", "1"))
     gx, gy = grid
     ncores = gx * gy
-    mcast = _t2_mcast(kt, nt, gate, EXTRA, grid)
+    mcast = _t2_mcast(kt, nt, gate, EXTRA, grid, _rows(x) if moved is None else int(x.padded_shape[-1]) ** 2)
     mc, sems = _mcast_args(x.device(), gx, gy) if mcast else ([], [])
     me = lambda c: [int(c == 0)] if mcast else []  # noqa: E731
     grow = moved is not None and T2_GROW and _t2_grow_fits(kt, nt, Mb, gate, moved[1] // TILE, moved[2], EXTRA)
@@ -1418,7 +1429,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
     key = ("t2", spec(x), spec(wp), str(g.dtype), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
-           _t2_mcast(kt, nt, wg is not None, 0, grid), str(t2_mm_fid(kt, nt, wg is not None)))
+           _t2_mcast(kt, nt, wg is not None, 0, grid, _rows(x)), str(t2_mm_fid(kt, nt, wg is not None)))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg,
@@ -1629,7 +1640,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
            tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, RES_RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
-           tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid),
+           tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid, int(xcm.padded_shape[-1]) ** 2),
            str(t2_mm_fid(kt, nt, gate)), bool(rot))
     entry = _CACHE.get(key)
     if entry is None:
