@@ -989,6 +989,8 @@ _FAST_MODE = False
 #                   in the attention's key frame (lead + padded atoms + tail rows) for the whole call, so Q, K and V
 #                   feed the SDPA straight from their linears and it writes the heads merged (`sdpa_generic`
 #                   `atom_frame`): no pad, frame concat, head split, head join or slice per block (state/kestrel/WC/ATOMTX.md)
+#   atom_adaln32    with atom_frame on an fp32 atom stack: each atom AdaLN as `fp32_ln.adaln` (one program for layer_norm
+#                   then addcmul; exact fp32 statistics, so not bit-exact: GATED, state/kestrel/WC/ATOMTX.md)
 #   adaln_at        a bf16 token DiT AdaLN whose scale and shift are windows (`dit_shoist` / `dit_cond_steps`) as one
 #                   kernel, `shift + layer_norm(a) * scale` (`ln_split.adaln`): the normalised activation is never
 #                   written and re-read, and each row tile is split over several cores. The norm stays fp32 into the
@@ -1004,7 +1006,7 @@ _FAST_MODE = False
 LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffusion_bf16", "dit_bf16", "dit_sdpa", "triatt_bias_b8", "triatt_b8",
           "transition_b8", "opm_b8", "atom_sdpa", "trimul_ibw", "trimul_tail", "trimul_b8in",
           "trimul_gin", "trunk_hifi3", "dit_sdpa32", "silu_f32", "ln_f32", "triatt_tail", "transition_bw",
-          "transition_shard", "dit_mm16", "atom_k1", "dit_b8", "dit_qkv16", "atom_mm16", "adaln_mod", "atom_kvcat", "atom_frame",
+          "transition_shard", "dit_mm16", "atom_k1", "dit_b8", "dit_qkv16", "atom_mm16", "adaln_mod", "atom_kvcat", "atom_frame", "atom_adaln32",
           "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
           "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
@@ -17174,6 +17176,13 @@ class AdaLN(Module):
         if (not self.atom_level and lever("adaln32") and a.dtype == ttnn.float32 and isinstance(s_terms, _SigTerms)
                 and isinstance(s_terms[0], _ColWin) and isinstance(s_terms[1], _ColWin)):
             out = _fp32_ln.adaln(a, s_terms[0], s_terms[1], 1e-5, dtype or ttnn.float32)
+            if out is not None:
+                return out
+        if (self.atom_level and lever("atom_adaln32") and a.dtype == ttnn.float32 and isinstance(s_terms, _SigTerms)
+                and isinstance(s_terms[0], ttnn.Tensor)):
+            # atom_frame rows are whole tiles, so the token DiT's one-program fp32 AdaLN serves the atoms too.
+            w = int(a.shape[-1])
+            out = _fp32_ln.adaln(a, _ColWin(s_terms[0], 0, w), _ColWin(s_terms[1], 0, w), 1e-5, dtype or ttnn.float32)
             if out is not None:
                 return out
         if self.atom_level:
