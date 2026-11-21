@@ -3,6 +3,7 @@
 # tree from conf wk/kestrel-wc-idle): one process per arm, cold + warm timed folds, AICLK in-fold, coords sha256 per
 # seed. Arm "on" = TT_BIO_LEVERS=normal+LEVER, "base" = the model's normal set. Books CHIP via book.py add (never take).
 # usage: fold_ab.sh CHIP OUT LEVER "SIZE:INPUT:ARMS ..."  e.g. "256:k256_5sak.json:base,on,on,base"
+# GATE="cmd" (optional) runs once the window opens; non-zero drops the booking and runs nothing.
 set -u
 CHIP=$1; OUT=$2; LEVER=$3; SPECS=$4; OWNER=fleet-kestrel-wc-apb-fold; B=$HOME/spd/feed/book.py
 TREE=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -16,6 +17,10 @@ for i in $(seq 1 900); do
   sleep 60
 done
 say "window chip $CHIP tree $(cat "$TREE/.sha") lever $LEVER"
+if [ -n "${GATE:-}" ]; then
+  g=$(bash -c "$GATE" 2>&1); rc=$?; say "gate rc=$rc $g"
+  [ $rc -eq 0 ] || { python3 $B rm $OWNER >/dev/null; say "DONE (gate closed)"; exit 0; }
+fi
 export TT_BIO_LEASE_HOLDER=worker:kestrel-wc-apb
 for spec in $SPECS; do
   S=${spec%%:*}; r=${spec#*:}; J=${r%%:*}; ARMS=${r#*:}; i=0
