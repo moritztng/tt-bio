@@ -594,6 +594,11 @@ def _tail_t_rows(o, w, z, bias) -> int:
     return 0
 
 
+# Below this many rows the copy costs more than the pair_transpose it saves (module A/B, c_z 512, BH p300c, ms per
+# start tail + ending transpose: 256 1.71 -> 2.34, 512 6.23 -> 6.01, 1024 26.98 -> 20.53).
+TAIL_ZT_MIN_S = 512
+
+
 def _tail_zt_rows(o, w, z, bias) -> int:
     """b rows per unit (32, 16 or 8) for the starting tail that also writes its sum transposed into a fresh zt
     (writer_zt.cpp, lever `triatt_tail_zt`), the widest block whose stage fits the L1 free now; 0 when none does
@@ -606,7 +611,7 @@ def _tail_zt_rows(o, w, z, bias) -> int:
     po, pz = [int(d) for d in o.padded_shape], [int(d) for d in z.padded_shape]
     nt, kt = int(w.shape[-1]) // TILE, po[1]
     if not (pz[-3:] == [po[0], po[2], nt * TILE] and po[0] == po[2] and all(d == 1 for d in pz[:-3])
-            and po[0] % TILE == 0):
+            and po[0] % TILE == 0 and po[0] >= TAIL_ZT_MIN_S):
         return 0
     free = _free_l1(o.device())
     for r in (TILE, 16, 8):
