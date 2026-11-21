@@ -27,6 +27,8 @@ def test_the_frame_kernels_only_move_addresses(tmp_path, monkeypatch):
         assert strip(a) == strip(b), name                                   # same code off the twins
     assert "AF_LEAD_T" in (f / "dataflow/reader_interleaved.cpp").read_text()
     assert "AF_LEAD_T" in (f / "dataflow/writer_interleaved.cpp").read_text()
+    assert "AF_V_OFF_T" in (f / "dataflow/reader_interleaved.cpp").read_text()
+    assert "AF_KV_W" in (f / "dataflow/dataflow_common.hpp").read_text()
 
 
 @pytest.mark.parametrize("M,nb,S,lead_t", [(1, 3, 5, 2), (5, 55, 5, 2), (2, 7, 3, 1)])
@@ -50,8 +52,9 @@ def _device_available():
 
 
 @pytest.mark.skipif(not _device_available(), reason="needs a TT card and TT_VISIBLE_DEVICES pinned to it")
+@pytest.mark.parametrize("kvcat", [False, True])
 @pytest.mark.parametrize("N,M,fp32", [(1737, 5, True), (100, 1, True), (1737, 5, False)])
-def test_the_frame_sdpa_equals_split_sdpa_join(N, M, fp32):
+def test_the_frame_sdpa_equals_split_sdpa_join(N, M, fp32, kvcat):
     from tt_bio import protenix as PX
     from tt_bio import tenstorrent as T
     dev = T.get_device()
@@ -93,6 +96,8 @@ def test_the_frame_sdpa_equals_split_sdpa_join(N, M, fp32):
         ttnn.reshape(o, (M, H, NP, DH)), memory_config=ttnn.DRAM_MEMORY_CONFIG))
 
     of = ttnn.zeros((M, 1, F, H * DH), dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev)
+    if kvcat:                                                               # one [K | V] frame read twice
+        k = v = up(torch.cat(frames[1:], -1))
     SG.sdpa(dev, q, k, v, zs, of, NQ, W, grid, ckc, DH ** -0.5, atom_frame=(nb, W, lead, H))
     got = ttnn.to_torch(of)
     assert torch.equal(got[:, :, lead:lead + NP], ref.reshape(M, 1, NP, H * DH))
@@ -127,4 +132,35 @@ def test_atom_adaln32_is_at_least_as_close_to_float64(dtype):
     rel = lambda a: ((a - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
     print(f"atom_adaln32 {dtype}: rel_rms old {rel(old):.3e} new {rel(new):.3e} max_err old "
           f"{(old - ref).abs().max().item():.3e} new {(new - ref).abs().max().item():.3e}")
+    assert rel(new) <= 1.1 * rel(old)
+
+
+@pytest.mark.skipif(not _device_available(), reason="needs a TT card and TT_VISIBLE_DEVICES pinned to it")
+@pytest.mark.parametrize("F", [1888, 7136])
+def test_atom_kvcat_linear_against_k_and_v(F):
+    """atom_kvcat in the frame: one [K | V] linear (small_mm's 128 -> 256 block on Blackhole) against the two
+    128 -> 128 linears it replaces (k1_linear at 256 tokens, small_mm at 1024). Prints whether they are
+    bit-identical and both errors against float64; the [K | V] error must not exceed 1.1x today's."""
+    from tt_bio import tenstorrent as T
+    from tt_bio.protenix import AtomTransformer
+    dev = T.get_device()
+    torch.manual_seed(F)
+    M, C = 5, 128
+    x = torch.randn(M, F, C)
+    wk, wv = torch.randn(C, C) / C ** 0.5, torch.randn(C, C) / C ** 0.5
+    xb = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+    ckc = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                 fp32_dest_acc_en=True, packer_l1_acc=False)
+    at = types.SimpleNamespace(_mm16=True, _k1=True, compute_kernel_config=ckc,
+                               _w={"k": wk, "v": wv, "kv": torch.cat([wk, wv], 0)})   # (out, in), as _kv_weight
+    at._w16 = types.MethodType(AtomTransformer._w16, at)
+    lin = lambda key: ttnn.to_torch(AtomTransformer._lin(at, xb, key)).double()
+    with T.levers({"small_mm"}):
+        old = torch.cat([lin("k"), lin("v")], -1)
+        new = lin("kv")
+    xd = x.to(torch.bfloat16).double()
+    ref = xd @ at._w["kv"].T.to(torch.bfloat16).double()
+    rel = lambda a: ((a - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
+    print(f"atom_kvcat F {F}: equal {torch.equal(old, new)} rel_rms old {rel(old):.3e} new {rel(new):.3e} "
+          f"max_err old {(old - ref).abs().max().item():.3e} new {(new - ref).abs().max().item():.3e}")
     assert rel(new) <= 1.1 * rel(old)
