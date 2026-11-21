@@ -259,14 +259,14 @@ def _gather(src_tiles_faces, c, il=32, r0=0):
         st[d + FB:d + FB + RB] = src[s0 + i * TB + FB:s0 + i * TB + FB + RB]
     off0 = 0 if il == 32 else (r0 >> 4) * 2 * FB + (r0 & 15) * RB
     wlen = TB if il == 32 else (2 * FB if il == 16 else il * RB)
-    writes = [(off0, wlen)] + ([(off0 + FB, wlen)] if il == 8 else [])
+    writes = [(off0, wlen)] + ([(off0 + FB, wlen)] if il < 16 else [])
     return st, writes
 
 
 @pytest.mark.parametrize("S,masked,K,rows", [(64, True, 128, 32), (96, False, 128, 32), (64, True, 128, 16),
                                              (96, False, 128, 16), (64, True, 256, 16), (96, False, 256, 16),
                                              (64, True, 384, 8), (96, False, 384, 8), (64, True, 320, 8),
-                                             (96, False, 448, 8)])
+                                             (96, False, 448, 8), (64, True, 384, 4), (96, False, 128, 4)])
 def test_emulated_data_flow_matches_the_model(S, masked, K, rows):
     """The kernels' loops, page for page, against float64 torch: one launch of 32-row units at
     c_z 128 (or of 16-row halves, t1_rows), two channel groups of 16-row units writing half tiles
@@ -454,6 +454,22 @@ def test_t1_rows(plan_il, units, ncores, want, monkeypatch):
     assert TTL.t1_rows(plan_il, units, ncores) == want
     monkeypatch.setattr(TTL, "T1_ROWS", 16)
     assert TTL.t1_rows(plan_il, units, ncores) == min(plan_il, 16)
+
+
+@pytest.mark.parametrize("plan_il,units,ncores,want", [
+    (8, 64, 110, 4),      # Kestrel c_z 512 at 256 tokens on a p300c: 256 items 78 % -> 512 items 93 %
+    (8, 256, 110, 8),     # 512 tokens: 1024 items already 93 %
+    (8, 1024, 110, 8),    # 1024 tokens
+    (8, 64, 130, 8),      # 256 tokens on a p150a: 256 items 98 %
+    (16, 64, 110, 4),     # a 16-row plan halves twice where each step pays
+    (32, 256, 110, 16),   # whole units keep balance_split's single halving
+])
+def test_t1_rows_il4(plan_il, units, ncores, want, monkeypatch):
+    monkeypatch.setattr(TTL, "T1_ROWS", 0)
+    with T.levers({"trimul_t1_il4"}):
+        assert TTL.t1_rows(plan_il, units, ncores) == want
+    assert TTL.t1_rows(plan_il, units, ncores) == (plan_il // TTL.balance_split(units, ncores) if plan_il == 32
+                                                   else plan_il)
 
 
 @pytest.mark.parametrize("St,cores", [(16, 110), (16, 130), (8, 110), (12, 7)])

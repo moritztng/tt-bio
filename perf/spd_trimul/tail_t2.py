@@ -28,6 +28,9 @@ ap.add_argument("--abl", default="",
                 help="comma list of T2_ABL stage-ablation masks also timed after the full T2 (bench only)")
 ap.add_argument("--fold", action="store_true",
                 help="also run T2_FOLD (LN centring + gamma folded into Wp; needs --gate) vs float64 and its ms")
+ap.add_argument("--mcast", action="store_true",
+                help="also run T2 with this key in T2_MCAST (core (0, 0) reads Wp, gamma, beta and multicasts them): "
+                     "its bit-equality to the default T2 and its ms")
 ap.add_argument("--out", help="also append each JSON line here (the qb runner passes it)")
 A = ap.parse_args()
 
@@ -135,6 +138,17 @@ for n in [int(s) for s in A.ns.split(",") if s]:
                 rec[f"t2_ms_abl{m}"] = timed(lambda: TT.fused_tail_ln(
                     d["x"], d["gamma"], d["beta"], d["w"], d["g"], z, ckc, grid, wg=wg), A.reps)
             TT.T2_ABL = 0
+            if A.mcast and wg is None:
+                prev = TT.T2_MCAST
+                TT.T2_MCAST = prev | {(C // 32, C // 32)}
+                z2 = up(h["z"])
+                y2 = TT.fused_tail_ln(d["x"], d["gamma"], d["beta"], d["w"], d["g"], z2, ckc, grid)
+                ttnn.synchronize_device(dev)
+                rec["mcast_equal"] = bool(torch.equal(ttnn.to_torch(y2).reshape(ref.shape), out))
+                rec["mcast_ms"] = timed(lambda: TT.fused_tail_ln(d["x"], d["gamma"], d["beta"], d["w"], d["g"], z2,
+                                                                 ckc, grid), A.reps)
+                ttnn.deallocate(z2)
+                TT.T2_MCAST = prev
         ttnn.deallocate(z)
     except Exception as e:                                                    # noqa: BLE001
         rec["t2_err"] = str(e).splitlines()[0][:300]

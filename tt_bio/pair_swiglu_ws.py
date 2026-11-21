@@ -523,14 +523,49 @@ def hsplit_eligible(x, parts, ln) -> bool:
     return g.x * g.y >= len(parts) and _hs_plan(kt, h, ct, w12.dtype) is not None
 
 
-def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu):
+def hs_layout(gx, gy, n, wmc=False):
+    """Logical (x, y) cores of `pair_swiglu_hsplit`: (groups, idle). Groups of n cores, core j holding chunk j. Raster
+    order by default. Under `wmc` the grid's first n * (gy // n) rows are bands of n rows, each column of a band one
+    group, so band b's row b * n + j holds chunk j on every core and takes it as one multicast; the remaining rows
+    group in raster order. Where that would lose a group, the raster layout."""
+    raster = [(cx, cy) for cy in range(gy) for cx in range(gx)]
+    total = len(raster) // n
+    if wmc and gy >= n:
+        nb = gy // n
+        tail = [(cx, cy) for cy in range(nb * n, gy) for cx in range(gx)]
+        groups = [[(cx, b * n + j) for j in range(n)] for b in range(nb) for cx in range(gx)]
+        groups += [tail[k * n:(k + 1) * n] for k in range(len(tail) // n)]
+        if len(groups) == total:
+            return groups, tail[len(tail) // n * n:]
+    return [raster[k * n:(k + 1) * n] for k in range(total)], raster[total * n:]
+
+
+def _hs_wmc_args(device, c, gx, n, nb):
+    """hs_reader.cpp's WS_HS_WMC args for logical core c: [1, 1, x0, y0, x1, y1, gx - 1] for the first core of a band
+    row (it reads the chunk and multicasts it along the row), [2, sender] for the row's other cores, [0] (read
+    alone) outside the bands. All seven long: the program cache holds every core of a kernel at its longest args."""
+    if c[1] >= nb * n or gx == 1:
+        return [0] * 7
+    phys = lambda x, y: device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))  # noqa: E731
+    s = phys(0, c[1])
+    if c[0]:
+        return [2, (s.x << 16) | s.y] + [0] * 5
+    e = phys(gx - 1, c[1])
+    return [1, 1, s.x, s.y, e.x, e.y, gx - 1]
+
+
+def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc=False):
     import struct
     n = len(parts)
     wdtype = parts[0][0].dtype
     dx, dp, dr = _hs_plan(kt, h, ct, wdtype)
     g = device.compute_with_storage_grid_size()
+    layout, idle = hs_layout(g.x, g.y, n, wmc)
+    groups = len(layout)
+    # Every band core must reach the multicast handshake: a group without rows returns early, so wmc needs rows for all.
+    wmc = wmc and mt >= groups and layout[0][1] == (0, 1)
+    nb = g.y // n if wmc else 0
     cores = [ttnn.CoreCoord(cx, cy) for cy in range(g.y) for cx in range(g.x)]
-    groups = len(cores) // n
     per, extra = divmod(mt, groups)
     noc = lambda c: (lambda p: (p.x << 16) | p.y)(device.worker_core_from_logical_core(c))  # noqa: E731
     roles = {"first": [], "mid": [], "last": []}
@@ -538,22 +573,22 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     first = 0
     for k in range(groups):
         cnt = per + (k < extra)
-        grp = cores[k * n:(k + 1) * n]
+        grp = [ttnn.CoreCoord(*c) for c in layout[k]]
         for j, c in enumerate(grp):
             role = "first" if j == 0 else "last" if j == n - 1 else "mid"
             roles[role].append(c)
             prev = noc(grp[j - 1]) if j else 0
             nxt = noc(grp[j + 1]) if j < n - 1 else 0
             rd, cp, wr = args[role]
-            rd[c.x][c.y] = [first, cnt, j, prev, nxt]
+            rd[c.x][c.y] = [first, cnt, j, prev, nxt] + (_hs_wmc_args(device, layout[k][j], g.x, n, nb) if wmc else [])
             cp[c.x][c.y] = [first, cnt]
             wr[c.x][c.y] = [first, cnt, nxt]
         first += cnt
     assert first == mt, (first, mt)
     rd, cp, wr = args["mid"]
-    for c in cores[groups * n:]:                      # idle cores: the kernels return on count 0
+    for c in [ttnn.CoreCoord(*c) for c in idle]:      # idle cores: the kernels return on count 0
         roles["mid"].append(c)
-        rd[c.x][c.y] = [0, 0, 0, 0, 0]
+        rd[c.x][c.y] = [0, 0, 0, 0, 0] + ([0] * 7 if wmc else [])
         cp[c.x][c.y] = [0, 0]
         wr[c.x][c.y] = [0, 0, 0]
     crs = {r: ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs]) for r, cs in roles.items() if cs}
@@ -592,7 +627,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
              "last": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")]}
     kernels = []
     for r, where in crs.items():
-        tag = [("WS_HS_" + r.upper(), "1")]
+        tag = [("WS_HS_" + r.upper(), "1")] + ([("WS_HS_WMC", "1")] if wmc else [])
         rd, cp, wr = args[r]
         rct_r = rct + (acc(ln[0]) + acc(ln[1]) if r == "first" else [])
         kernels.append(ttnn.KernelDescriptor(
@@ -610,7 +645,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
         kernels.append(ttnn.KernelDescriptor(
             kernel_source=src("compute.cpp"), source_type=path, core_ranges=where,
             compile_time_args=[kt, h, ct, silu_poly], runtime_args=cp, defines=cdefs[r] + base, config=ccfg))
-    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=allc, initial_value=0) for i in range(_HS_SEMS)]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=allc, initial_value=0) for i in range(_HS_SEMS + 2 * wmc)]
     return kernels, cbs, sems
 
 
@@ -628,9 +663,11 @@ def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly
     kt, h, ct = xs[-1] // 32, int(w3.shape[0]) // 32, int(w3.shape[-1]) // 32
     silu_poly = SILU_POLY if silu_poly is None else silu_poly
     pack_silu = pack_silu and silu_poly in (1, 2)
-    key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, silu_poly, float(ln[2]), pack_silu)
+    from .tenstorrent import lever
+    wmc = lever("ws_hsplit_wmc")
+    key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, silu_poly, float(ln[2]), pack_silu, wmc)
     if key not in _CACHE:
-        _CACHE[key] = _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu)
+        _CACHE[key] = _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc)
     kernels, cbs, sems = _CACHE[key]
     waddr = [t.buffer_address() for pair in parts for t in pair]
     for k in kernels[0::3]:

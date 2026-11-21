@@ -639,7 +639,10 @@ BH_S5 = BH_S3 | {"small_mm"}
 BH_S6 = BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32", "atom_ws"}
 # The atom transformer in its key frame (bit-identical by construction: masked keys, dropped queries; kestrel-wc-atomtx).
 BH_ATOM = frozenset({"atom_frame"})
-BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+# Bit-identical, 256 tokens only: trimul_t1_il4 moves T1 rows between cores (balance_split's 10 % rule fires it at 256,
+# not at 512+; module A/B on qb2 p300c, 1350 MHz: 3.63 -> 3.13 ms a call, torch.equal at 256/512/1024) and
+# trimul_t2_wmc multicasts the T2 weights (1.30 -> 1.08 ms a call, torch.equal; gated off above 256 where it loses).
+BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16) | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc"} | BH_DIT | BH_TRUNK
                     | BH_S6 | BH_ATOM)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +

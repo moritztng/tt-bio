@@ -156,3 +156,17 @@ def test_hsplit_budgets_under_t1_on_wormhole(monkeypatch):
     assert W._ln_budget() == W._L1_BUDGET
     assert W._ln_budget(t1=True) == 1186110
     assert W._hs_plan(16, 16, 16, ttnn.bfloat8_b)[2] == 1
+
+
+@pytest.mark.parametrize("gx,gy,n", [(11, 10, 4), (8, 8, 4), (13, 10, 4), (11, 10, 3), (8, 8, 2), (11, 3, 4)])
+def test_hs_layout_wmc_bands_hold_one_chunk_a_row(gx, gy, n):
+    """ws_hsplit_wmc: as many groups as the raster layout, every core once, and in the band rows every core of row
+    b * n + j holds chunk j (one multicast a row). Kestrel on a 110-core Blackhole: 22 band groups + 5 raster ones."""
+    raster, ridle = W.hs_layout(gx, gy, n)
+    bands, bidle = W.hs_layout(gx, gy, n, wmc=True)
+    assert len(bands) == len(raster) == gx * gy // n
+    flat = [c for g in bands for c in g] + bidle
+    assert sorted(flat) == sorted((x, y) for x in range(gx) for y in range(gy))
+    nb = gy // n
+    for g in bands[:gx * nb]:
+        assert [c[1] % n for c in g] == list(range(n)) and len({c[0] for c in g}) == 1
