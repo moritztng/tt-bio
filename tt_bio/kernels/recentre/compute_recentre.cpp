@@ -10,6 +10,8 @@
 //   3. o_t, c_t, v_t into DEST at fp32 (a bf16 v through SrcA, exact), multiply then add on the SFPU, as
 //      ttnn's fp32 multiply and add; with GATE the gate tile too, sigmoid_tile on it (ttnn's default SIGMOID, the
 //      b activation of the shipped gate multiply) and one more fp32 SFPU multiply
+// OUT16: the output CB is bf16 (apb_qkvg: the gated output the out projection reads, packed once as the shipped
+// multiply's bf16 output is); the packer is reconfigured around that pack and back for the fp32 c_24 / c_25.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -25,6 +27,7 @@ void kernel_main() {
     constexpr uint32_t PT = get_compile_time_arg_val(0);
     constexpr uint32_t DT = get_compile_time_arg_val(1);  // the o tile of the head that holds lane d
     constexpr bool GATE = get_compile_time_arg_val(2) != 0;
+    constexpr bool OUT16 = get_compile_time_arg_val(3) != 0;
     constexpr uint32_t cb_o = 0, cb_s = 1, cb_v = 2, cb_g = 3, cb_d = 24, cb_c = 25, cb_out = 16;
     constexpr uint32_t ONE = 0x3f800000u;
 
@@ -63,6 +66,7 @@ void kernel_main() {
 
         cb_wait_front(cb_c, PT);
         cb_reserve_back(cb_out, PT);
+        if constexpr (OUT16) pack_reconfig_data_format(cb_c, cb_out);
         for (uint32_t t = 0; t < PT; ++t) {
             tile_regs_acquire();
             copy_tile_to_dst_init_short_with_dt(last_a, cb_o);
@@ -97,5 +101,6 @@ void kernel_main() {
         cb_pop_front(cb_v, PT);
         if constexpr (GATE) cb_pop_front(cb_g, PT);
         cb_push_back(cb_out, PT);
+        if constexpr (OUT16) pack_reconfig_data_format(cb_out, cb_d);
     }
 }

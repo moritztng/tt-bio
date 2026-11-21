@@ -10,6 +10,8 @@ the SFPU. v is read in place from the fused qkv projection (bfloat16 or float32)
 With `gate` (lever dit_rec_g) the program also applies the attention's output gate, `out * sigmoid(g)`, in the same
 DEST pass: g read once at fp32, ttnn's default sigmoid_tile and an fp32 SFPU multiply, the ops `ttnn.multiply(o, g,
 input_tensor_b_activations=[SIGMOID])` runs on fp32 operands, so the gated output is not written and re-read.
+`g_off` (lever apb_qkvg) reads that gate in place from the fused projection, columns g_off .. g_off + H P of qkv at
+its own format (bf16 under dit_qkv16: the gate is then rounded to bf16 before the sigmoid, GATED), as v is read; `out_dtype` bfloat16 packs the gated output once at bf16, as the shipped multiply writes it.
 
 Declines (returns None) unless o is float32 [.., H * P] TILE interleaved with P a tile multiple and d inside the
 last pad tile's range, and qkv has o's row tiles.
@@ -50,7 +52,7 @@ def _rows(shape):
     return math.prod(shape[:-2]) * (shape[-2] // TILE)
 
 
-def _build(o, qkv, sel, gate, out, device, units, PT, H, ZW, DT, fidelity):
+def _build(o, qkv, sel, gate, out, device, units, PT, H, ZW, DT, fidelity, GW):
     g = device.compute_with_storage_grid_size()
     num_cores, core_grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, units, 0)
 
@@ -72,14 +74,14 @@ def _build(o, qkv, sel, gate, out, device, units, PT, H, ZW, DT, fidelity):
     assert first == units, (first, units)
 
     GATE = int(gate is not None)
-    reader_ct = [PT, H, ZW, GATE]
+    reader_ct = [PT, H, ZW, GATE, GW]
     for t in (o, qkv, sel, gate if GATE else o):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     writer_ct = [PT] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     src = lambda n: str(KERNEL_DIR / n)  # noqa: E731
     reader = ttnn.KernelDescriptor(kernel_source=src("reader_recentre.cpp"),
                                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=core_grid,
-                                   compile_time_args=reader_ct, runtime_args=reader_rt, common_runtime_args=[0] * 5,
+                                   compile_time_args=reader_ct, runtime_args=reader_rt, common_runtime_args=[0] * 6,
                                    config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=src("writer_recentre.cpp"),
                                    source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=core_grid,
@@ -90,29 +92,38 @@ def _build(o, qkv, sel, gate, out, device, units, PT, H, ZW, DT, fidelity):
     modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
     # o and c are copied straight into DEST at fp32; the matmul operands (complement, selectors) and a bf16 v go
     # through the source registers.
-    for i in (O_CB, C_CB, G_CB) + ((V_CB,) if qkv.dtype == ttnn.float32 else ()):
+    for i in (O_CB, C_CB) + tuple(c for c, t in ((V_CB, qkv), (G_CB, gate)) if t is not None and t.dtype == ttnn.float32):
         modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(kernel_source=src("compute_recentre.cpp"),
                                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=core_grid,
-                                    compile_time_args=[PT, DT, GATE], runtime_args=compute_rt, config=cfg)
+                                    compile_time_args=[PT, DT, GATE, int(out.dtype == ttnn.bfloat16)], runtime_args=compute_rt,
+                                    config=cfg)
     f32 = ttnn.float32
     cbs = [cb(O_CB, f32, 2 * PT), cb(S_CB, f32, PT), cb(V_CB, qkv.dtype, 2 * PT), cb(D_CB, f32, 1),
-           cb(C_CB, f32, PT), cb(OUT_CB, f32, 2 * PT)] + ([cb(G_CB, f32, 2 * PT)] if GATE else [])
+           cb(C_CB, f32, PT), cb(OUT_CB, out.dtype, 2 * PT)] + ([cb(G_CB, gate.dtype, 2 * PT)] if GATE else [])
     return {"kernels": [reader, writer, compute], "cbs": cbs}
 
 
-def recentre_at(o, qkv, v_off: int, n_heads: int, padded_head_dim: int, head_dim: int, fidelity, gate=None):
+def recentre_at(o, qkv, v_off: int, n_heads: int, padded_head_dim: int, head_dim: int, fidelity, gate=None,
+                g_off: int | None = None, out_dtype=ttnn.float32):
     """o + (1 - o[.., h P + d]) * v over each head h's first d lanes, v = qkv[.., v_off : v_off + H P], times
-    sigmoid(gate) when `gate` (float32, o's row tiles and width) is given; a new float32 tensor shaped like o, or None
-    when the kernel declines. No operand is deallocated."""
+    sigmoid(gate) when `gate` (float32, o's row tiles and width) is given, or sigmoid(qkv[.., g_off : g_off + H P])
+    when `g_off` is; a new `out_dtype` (float32 or bfloat16) tensor shaped like o, or None when the
+    kernel declines. No operand is deallocated."""
+    if g_off is not None:
+        if gate is not None or g_off % TILE or g_off + n_heads * padded_head_dim > int(qkv.shape[-1]):
+            STATS[1] += 1
+            return None
+        gate = qkv
     P, H, d = padded_head_dim, n_heads, head_dim
     os_, zs = [int(x) for x in o.shape], [int(x) for x in qkv.shape]
     if (o.dtype != ttnn.float32 or qkv.dtype not in _TILE_BYTES or P % TILE or not (0 < d < P)
             or os_[-1] != H * P or os_[-2] % TILE or zs[-2] != os_[-2] or _rows(os_) != _rows(zs)
             or v_off % TILE or v_off + H * P > zs[-1] or zs[-1] % TILE
-            or (gate is not None and (gate.dtype != ttnn.float32 or int(gate.shape[-1]) != H * P
-                                      or _rows([int(x) for x in gate.padded_shape]) != _rows(os_)))
+            or out_dtype not in (ttnn.float32, ttnn.bfloat16)
+            or (gate is not None and g_off is None and (gate.dtype != ttnn.float32 or int(gate.shape[-1]) != H * P
+                                                        or _rows([int(x) for x in gate.padded_shape]) != _rows(os_)))
             or any(t.layout != ttnn.TILE_LAYOUT or t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
                    for t in (o, qkv) + ((gate,) if gate is not None else ()))):
         STATS[1] += 1
@@ -122,15 +133,16 @@ def recentre_at(o, qkv, v_off: int, n_heads: int, padded_head_dim: int, head_dim
     PT, ZW, DT = P // TILE, zs[-1] // TILE, d // TILE
     units = _rows(os_) * H
     sel = _sel(device, P, d)
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape(os_), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
-    key = (device.id(), units, PT, H, ZW, DT, qkv.dtype, fidelity, gate is not None,
+    GW = ZW if g_off is not None else H * PT
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape(os_), out_dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    key = (device.id(), units, PT, H, ZW, DT, qkv.dtype, fidelity, gate is not None, GW, out_dtype,
            *(t.memory_config().buffer_type for t in (o, qkv) + ((gate,) if gate is not None else ())))
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(o, qkv, sel, gate, out, device, units, PT, H, ZW, DT, fidelity)
+        entry = _CACHE[key] = _build(o, qkv, sel, gate, out, device, units, PT, H, ZW, DT, fidelity, GW)
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = [o.buffer_address(), qkv.buffer_address(), v_off // TILE, sel.buffer_address(),
-                                  gate.buffer_address() if gate is not None else 0]
+                                  gate.buffer_address() if gate is not None else 0, (g_off or 0) // TILE]
     writer.common_runtime_args = [out.buffer_address()]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
-    return ttnn.generic_op([o, qkv, sel] + ([gate] if gate is not None else []) + [out], pd)
+    return ttnn.generic_op([o, qkv, sel] + ([gate] if gate is not None and g_off is None else []) + [out], pd)
