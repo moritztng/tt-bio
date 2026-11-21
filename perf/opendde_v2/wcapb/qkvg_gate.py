@@ -1,5 +1,5 @@
-"""Gate for the apb_qkvg fold A/B: rc 0 only if qkvg_check.py's CHECK.jsonl says the lever compiled, kept q|k|v
-columns equal, stayed within 1.5x of the shipped block's float64 error, and was faster than both shipped timings at
+"""Gate for the apb_qkvg fold A/B: rc 0 only if qkvg_check.py's CHECK.jsonl says the lever compiled, stayed within
+1.05x of the shipped block's float64 rel_rms and max error, and was faster than both shipped timings at
 every N, with every timed arm at AICLK min >= 1200 MHz. Prints the reason either way.
 usage: python3 qkvg_gate.py CHECK.jsonl N [N ...]"""
 import json
@@ -17,10 +17,11 @@ def verdict(path, sizes):
             return f"N {n} missing"
         if "error" in r:
             return f"N {n} error: {r['error'][-200:]}"
-        if not r.get("qkv_cols_equal"):
-            return f"N {n} q|k|v columns differ"
-        if r["qkvg"]["rel_rms_f64"] > 1.5 * r["shipped"]["rel_rms_f64"]:
-            return f"N {n} rel_rms {r['qkvg']['rel_rms_f64']:.3g} > 1.5x shipped {r['shipped']['rel_rms_f64']:.3g}"
+        # q|k|v columns may differ from the 3-wide projection (wider N block, different program at large M): the
+        # lever is GATED, so what binds is the block's error against float64, not equality with today's bits.
+        for key in ("rel_rms_f64", "max_f64"):
+            if r["qkvg"][key] > 1.05 * r["shipped"][key]:
+                return f"N {n} {key} {r['qkvg'][key]:.3g} > 1.05x shipped {r['shipped'][key]:.3g}"
         for arm, clk in r["aiclk"].items():
             lo = min((c["min"] for c in clk.values()), default=0)
             if lo < 1200:
