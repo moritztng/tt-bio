@@ -166,3 +166,39 @@ def test_atom_kvcat_linear_against_k_and_v(F):
     print(f"atom_kvcat F {F}: equal {torch.equal(old, new)} rel_rms old {rel(old):.3e} new {rel(new):.3e} "
           f"max_err old {(old - ref).abs().max().item():.3e} new {(new - ref).abs().max().item():.3e}")
     assert rel(new) <= 1.1 * rel(old)
+
+
+@pytest.mark.skipif(not _device_available(), reason="needs a TT card and TT_VISIBLE_DEVICES pinned to it")
+@pytest.mark.parametrize("F", [1888, 7136])
+def test_atom_ws_transition_against_float64(F):
+    """atom_ws (GATED): the atom transition as one `pair_swiglu_ws` program (bf16 out, cast to fp32) against today's
+    a1 (silu), a2, multiply and b, both graded against float64; the new error must not exceed 1.1x today's."""
+    from tt_bio import tenstorrent as T
+    from tt_bio.protenix import AtomTransformer
+    dev = T.get_device()
+    torch.manual_seed(F + 1)
+    M, C, Hd = 5, 128, 256
+    x = torch.randn(M, F, C)
+    w = {"ct.linear_nobias_a1.weight": torch.randn(Hd, C) / C ** 0.5,
+         "ct.linear_nobias_a2.weight": torch.randn(Hd, C) / C ** 0.5,
+         "ct.linear_nobias_b.weight": torch.randn(C, Hd) / Hd ** 0.5}                 # (out, in)
+    xb = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
+    ckc = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                 fp32_dest_acc_en=True, packer_l1_acc=False)
+    at = types.SimpleNamespace(_mm16=True, _k1=True, compute_kernel_config=ckc, _w=w, dtype=ttnn.float32,
+                               device=dev)
+    for name in ("_w16", "_lin", "_transition", "_ws_parts"):
+        setattr(at, name, types.MethodType(getattr(AtomTransformer, name), at))
+    base = {"small_mm", "atom_mm16", "ws_l1acc", "ws_psilu"}
+    with T.levers(base):
+        old = ttnn.to_torch(at._transition(xb, "ct.")).double()
+    with T.levers(base | {"atom_ws"}):
+        new = ttnn.to_torch(at._transition(xb, "ct.")).double()
+    bf = lambda t: t.to(torch.bfloat16).double()                                     # noqa: E731
+    xd = bf(x)
+    h = torch.nn.functional.silu(xd @ bf(w["ct.linear_nobias_a1.weight"]).T) * (xd @ bf(w["ct.linear_nobias_a2.weight"]).T)
+    ref = h @ bf(w["ct.linear_nobias_b.weight"]).T
+    rel = lambda a: ((a - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()   # noqa: E731
+    print(f"atom_ws F {F}: equal {torch.equal(old, new)} rel_rms old {rel(old):.3e} new {rel(new):.3e} "
+          f"max_err old {(old - ref).abs().max().item():.3e} new {(new - ref).abs().max().item():.3e}")
+    assert rel(new) <= 1.1 * rel(old)
