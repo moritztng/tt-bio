@@ -63,6 +63,18 @@ def floor_check(repo, floors):
     return f
 
 
+def grade_check(quality):
+    """(r, arch) -> reason or None: a cell is claimed only on a tree kestrel-quality graded on that arch
+    (QUALITY.json graded_shas, D-ko-342). The run may come first; its lines count from the first collect after."""
+    graded = json.loads(Path(quality).read_text())["graded_shas"]
+
+    def g(r, arch):
+        sha = r.get("sha") or ""
+        ok = len(sha) >= 9 and any(x.startswith(sha) or sha.startswith(x) for x in graded.get(arch, []))
+        return None if ok else f"ungraded: {sha[:9]} not in QUALITY.json graded_shas.{arch}"
+    return g
+
+
 def check(r, arch):
     """Kestrel's rules on top of Mol-1's admission."""
     if r.get("msa") != "frozen":
@@ -294,10 +306,11 @@ def main():
     a = ap.parse_args()
     floor = floor_check(a.repo, ENGINE_FLOOR | dict(x.split("=", 1) for x in a.engine_floor))
     state = Path(a.state)
+    graded = grade_check(state / "QUALITY.json")
     usd = prices(state, a.repo)
     void, charge = control_voids(a.runs)
     with tempfile.TemporaryDirectory() as d:
-        rule = lambda r, arch: void.get(r.get("raw")) or check(r, arch) or floor(r, arch)  # noqa: E731
+        rule = lambda r, arch: void.get(r.get("raw")) or check(r, arch) or floor(r, arch) or graded(r, arch)  # noqa: E731
         ok = lambda r: M.admit(r | {"chips": M.MIN_WH_CHIPS}, a.repo, MODEL, a.ref, rule, BH_BOARDS)[1] is None  # noqa
         runs = concurrent_lines(pool_lines(a.runs, void, charge, Path(d, "runs.jsonl")), ok)
         tt, rejected = M.tt_side([runs], a.repo, MODEL, a.ref, rule, BH_BOARDS,
