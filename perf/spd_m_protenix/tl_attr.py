@@ -12,6 +12,8 @@ deviation from a float64 reference beside the bfp8 arm's (rel_rms_f64, per outpu
 whether the bfp8 arm's bf16 outputs (gate, bias) are torch.equal to the bf16 arm's (bf16_rest_exact).
 --tr 0 skips the transposed read, which declines on column groups (OpenDDE's c 384).
 --share 0,1 repeats every arm with triatt_ln.LN_SHARE (ABL 0 rows print exact_vs_first against the first arm).
+--wmc 0,1 repeats every arm with lever triatt_ln_wmc (weights multicast per column group), --heads 1 asks for the
+head-pitched q/k/v/g and the head-major bias as the trunk does (pitch, bias_heads), --bias the bias channels.
 """
 import argparse, json, os, statistics, time
 
@@ -29,6 +31,9 @@ ap.add_argument("--stagger", default="1", help="comma list: triatt_ln.STAGGER of
 ap.add_argument("--lnblk", default="1", help="comma list: triatt_ln.LN_BLK (1 or 4). With more than one stagger x lnblk "
                 "arm, ABL 0 rows print exact_vs_first, torch.equal to the first arm")
 ap.add_argument("--share", default="0", help="comma list: triatt_ln.LN_SHARE off (0) / on (1)")
+ap.add_argument("--wmc", default="0", help="comma list: lever triatt_ln_wmc off (0) / on (1)")
+ap.add_argument("--heads", type=int, default=0, help="1: pitch=True, bias_heads=True, as the trunk calls it")
+ap.add_argument("--bias", type=int, default=8)
 a = ap.parse_args()
 
 from tt_bio.main import ensure_p300_mesh_descriptor  # noqa: E402
@@ -44,15 +49,18 @@ up = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, 
 x = up(torch.randn(a.n, a.n, c, generator=g))
 w = up(torch.randn(c, 4 * c + 32, generator=g) / c ** 0.5)
 lw, lb = up(torch.ones(c)), up(torch.zeros(c))
+if "1" in a.wmc:   # gamma / beta travel in the multicast too: give them values a misplaced tile would show
+    lw, lb = up(1 + 0.1 * torch.randn(c, generator=g)), up(0.1 * torch.randn(c, generator=g))
 grid = tuple(T.COMPUTE_GRID_MAIN)
 
 
-B8 = False
+B8 = WMC = False
 
 
 def run(fid, tr, grid=grid):
-    with T.lever_scope(["triatt_ln"] + ["triatt_ln_b8"] * B8):
-        r = TL.ln_qkvgb_heads(x, lw, lb, w, (fid, False, True, False), H, 32, 8, grid, transposed=tr)
+    with T.lever_scope(["triatt_ln"] + ["triatt_ln_b8"] * B8 + ["triatt_ln_wmc"] * WMC):
+        r = TL.ln_qkvgb_heads(x, lw, lb, w, (fid, False, True, False), H, 32, a.bias, grid, transposed=tr,
+                              pitch=bool(a.heads), bias_heads=bool(a.heads))
     assert r is not None, TL.REJECTS
     return r
 
@@ -106,14 +114,14 @@ for fid in [getattr(ttnn.MathFidelity, f) for f in a.fids.split(",")]:
           B8 = b8
           base = None
           arms = [(st, blk, sh) for st in [bool(int(d)) for d in a.stagger.split(",")] for blk in [int(d) for d in a.lnblk.split(",")]
-                  for sh in [bool(int(d)) for d in a.share.split(",")]]
-          for st, blk, sh in arms:
-            TL.STAGGER, TL.LN_BLK, TL.LN_SHARE = st, blk, sh
+                  for sh in [bool(int(d)) for d in a.share.split(",")] for wm in [bool(int(d)) for d in a.wmc.split(",")]]
+          for st, blk, sh, wm in arms:
+            TL.STAGGER, TL.LN_BLK, TL.LN_SHARE, WMC = st, blk, sh, wm
             for abl in [int(m) for m in a.abl.split(",")]:
                 TL.ABL = abl
                 ms = timed(lambda: run(fid, tr))
                 row = dict(n=a.n, c=c, card=os.environ.get("TT_VISIBLE_DEVICES"), fid=str(fid), tr=tr, b8=b8,
-                           abl=abl, stagger=st, lnblk=blk, share=sh, ms=ms)
+                           abl=abl, stagger=st, lnblk=blk, share=sh, wmc=wm, ms=ms)
                 if abl == 0 and len(arms) > 1:
                     r = run(fid, tr)
                     out = host(r)

@@ -20,7 +20,11 @@
 #ifndef HM
 #define HM 0      // triatt_ln.BIAS_HEADS: plain rows run in TR's 16-row units too (writer.cpp row_of), r0 is a unit
 #endif
+#ifndef WMC
+#define WMC 0     // triatt_ln.WMC: column groups as raster ranges, weights multicast from each group's first core
+#endif
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
+#include "../common/weight_mcast.hpp"
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -61,15 +65,29 @@ void kernel_main() {
     cb_reserve_back(beta_cb, Kt);
     const uint32_t n0 = get_arg_val<uint32_t>(4);
     const uint32_t nw = (NWF - n0 < NW) ? NWF - n0 : NW;
-    uint32_t w = get_write_ptr(w_cb);
-    for (uint32_t k = 0; k < Kt; ++k)
-        for (uint32_t j = 0; j < NW; ++j, w += tb)
-            if (j < nw) noc_async_read_page(k * NWF + n0 + j, wt, w);
-    w = get_write_ptr(gamma_cb);
-    for (uint32_t t = 0; t < Kt; ++t, w += tb) noc_async_read_page(t, gm, w);
-    w = get_write_ptr(beta_cb);
-    for (uint32_t t = 0; t < Kt; ++t, w += tb) noc_async_read_page(t, bt, w);
-    noc_async_read_barrier();
+    // WMC (triatt_ln.WMC): the column group is a raster range of the grid; its first core reads the weight, gamma and
+    // beta and multicasts them (common/weight_mcast.hpp send_rects, semaphores 1 and 2), the rest receive them. Arg A
+    // (after the partner list) = 0 read alone, 1 send (rectangles from A + 1), 2 receive (sender x << 16 | y at A + 1).
+    const uint32_t A = 8 + 2 * (get_arg_val<uint32_t>(7) - 1);
+    const uint32_t role = WMC ? get_arg_val<uint32_t>(A) : 0;
+    if (role == 2) {
+        weight_mcast::receive_from<1, 2>(get_arg_val<uint32_t>(A + 1));
+    } else {
+        uint32_t w = get_write_ptr(w_cb);
+        for (uint32_t k = 0; k < Kt; ++k)
+            for (uint32_t j = 0; j < NW; ++j, w += tb)
+                if (j < nw) noc_async_read_page(k * NWF + n0 + j, wt, w);
+        w = get_write_ptr(gamma_cb);
+        for (uint32_t t = 0; t < Kt; ++t, w += tb) noc_async_read_page(t, gm, w);
+        w = get_write_ptr(beta_cb);
+        for (uint32_t t = 0; t < Kt; ++t, w += tb) noc_async_read_page(t, bt, w);
+        noc_async_read_barrier();
+        if (role == 1) {
+            const uint32_t addr[3] = {get_write_ptr(w_cb), get_write_ptr(gamma_cb), get_write_ptr(beta_cb)};
+            const uint32_t bytes[3] = {Kt * NW * tb, Kt * tb, Kt * tb};
+            weight_mcast::send_rects<1, 2>(addr, bytes, 3, A + 1);
+        }
+    }
     cb_push_back(w_cb, Kt * NW);
     cb_push_back(gamma_cb, Kt);
     cb_push_back(beta_cb, Kt);
