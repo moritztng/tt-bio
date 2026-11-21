@@ -415,20 +415,24 @@ def test_grade_check(tmp_path):
 
 
 def test_grade_check_keys_model_bytes(tmp_path):
-    """A perf/ or tests/ commit on a graded head keeps the grade; a tt_bio or pyproject change voids it."""
+    """A perf/ or tests/ commit or a version bump on a graded head keeps the grade; a tt_bio or dependency change
+    voids it (D-ko-345)."""
     V = load()
     git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path,
                                     check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
     git("init", "-q")
     for d, f in (("tt_bio", "m.py"), ("perf", "p.py"), (".", "pyproject.toml")):
         (tmp_path / d).mkdir(exist_ok=True)
-        (tmp_path / d / f).write_text("0")
+        (tmp_path / d / f).write_text('[project]\nversion = "0.42.0"\ndependencies = ["torch"]\n' if d == "." else "0")
     git("add", "."); git("commit", "-qm", "graded")
     graded = git("rev-parse", "HEAD")
     shas = {}
-    for name, path in (("harness", "perf/p.py"), ("model", "tt_bio/m.py"), ("deps", "pyproject.toml")):
+    edits = {"harness": ("perf/p.py", "harness"), "model": ("tt_bio/m.py", "model"),
+             "bump": ("pyproject.toml", '[project]\nversion = "0.43.0"\ndependencies = ["torch"]\n'),
+             "deps": ("pyproject.toml", '[project]\nversion = "0.42.0"\ndependencies = ["torch", "jax"]\n')}
+    for name, (path, text) in edits.items():
         git("checkout", "-q", graded)
-        (tmp_path / path).write_text(name)
+        (tmp_path / path).write_text(text)
         git("commit", "-qam", name)
         shas[name] = git("rev-parse", "HEAD")
     q = tmp_path / "QUALITY.json"
@@ -436,6 +440,7 @@ def test_grade_check_keys_model_bytes(tmp_path):
     g = V.grade_check(q, tmp_path)
     assert g({"sha": shas["harness"]}, "wh") is None
     assert g({"sha": shas["harness"][:9]}, "wh") is None
+    assert g({"sha": shas["bump"]}, "wh") is None
     assert g({"sha": shas["model"]}, "wh").startswith("ungraded")
     assert g({"sha": shas["deps"]}, "wh").startswith("ungraded")
     assert g({"sha": shas["harness"]}, "bh").startswith("ungraded")
