@@ -585,9 +585,13 @@ PAIR16 = frozenset({"dit_z16", "dit_mask16"})
 # boxes. On Wormhole's 72 cores the cuboid split (`sdpa_generic.box_split`) puts 10 q-chunk units on the busiest core
 # at 1024 tokens where the factored split left 16, and 5 where it left 8 at 512. Same Galaxy chip, 1000 MHz mean,
 # coords identical on every seed: 512 warm 174.2/174.5 -> 168.3/168.3 s.
+# Wormhole normal takes dit_qkvf and dit_rec_k, both coordinate-identical to the set before them on WH (.103 Galaxy, chip 0,
+# 2026-11-21, AICLK median 1000 MHz, 4 folds an arm): DiT loop 256 -1.34 s (qkvf) and -3.61 s (rec_k), 512 -1.99 / -5.42 s,
+# coords sha256 equal per arm (rec_check max_vs_shipped 0.0 at N 512/1024, bf16 and fp32). Blackhole already had both.
 NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram",
-                    "transition_b8", "ws_b8_plain", "trimul_t1_c512", "dit_qbox"} | WH_APB)
+                    "transition_b8", "ws_b8_plain", "trimul_t1_c512", "dit_qbox", "dit_qkvf",
+                    "dit_rec_k"} | WH_APB)
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # routes (trimul_bres_bh, trimul_t1_2g), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
