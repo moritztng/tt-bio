@@ -1562,10 +1562,16 @@ def balance_split(units, ncores):
 
 def t1_rows(plan_il, units, ncores):
     """Row tiles per T1 work item: the plan's (T1_PLANS), except that whole 32-row units run as two
-    16-row halves where balance_split says so (`units` of them on `ncores`). T1_ROWS forces it."""
+    16-row halves where balance_split says so (`units` of them on `ncores`). Under `trimul_t1_il4` a plan of
+    16 or 8 rows halves the same way, down to 4 (T1_IL4). T1_ROWS forces it."""
     if T1_ROWS:
         return min(plan_il, T1_ROWS)
-    return plan_il // balance_split(units, ncores) if plan_il == 32 else plan_il
+    if plan_il == 32:
+        return plan_il // balance_split(units, ncores)
+    il = plan_il
+    while il > 4 and _lever("trimul_t1_il4") and balance_split(units * 32 // il, ncores) == 2:
+        il //= 2
+    return il
 
 
 # RFD4's pair_tail on the bf16 stream (`pair_tail_cm`) reads channel-major only where balance_split cuts its units in
@@ -1785,6 +1791,11 @@ T1_LN1 = True
 # 512 halves is 5 rounds against 4.65 (93 %). Bit-exact (same digest at 64/128/512, identical CIFs);
 # the op runs 2.07 -> 1.78 ms at 512 on a p150a. A/B knob; 0 = balance_split's choice (production).
 T1_ROWS = 0
+# T1_IL4 (lever trimul_t1_il4): a plan that already runs 16- or 8-row items (Kestrel's c_z 512 plans 8) halves them
+# again while balance_split lifts the core-round fill by >= 10 %, down to the kernel's 4-row items. 256 tokens on a
+# 110-core p300c chip: 256 items fill 78 % of the rounds (busiest core 3, mean 2.33), 512 items 93 %. At 512 tokens
+# 8-row items are already at 93 %, so the rule leaves 512 and up alone. Rows only move between cores (same LN, same
+# K order), so a, b and g_out are bit-identical.
 BF16_TILE, FP32_TILE = 2048, 4096
 
 
