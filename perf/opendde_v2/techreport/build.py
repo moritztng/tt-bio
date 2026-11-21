@@ -62,11 +62,13 @@ def tt_lines(ev, plat, size, cell, raws):
     return f, rows
 
 
-def gpu_lines(ev, size, arm, session):
+def gpu_lines(ev, size, arm, session=None, batch=1, mps=False):
+    """Warm B200 lines of one (size, arm, batch, MPS) rung; `session=None` takes the latest session that ran it."""
     f = "gpu-b200.jsonl"
     rows = [(i, d) for i, d in ev.get(f, []) if d.get("kind") == "warm" and d.get("size") == int(size)
-            and d.get("arm") == arm and d.get("session") == session]
-    return f, rows
+            and d.get("arm") == arm and d.get("batch", 1) == batch and bool(d.get("knobs", {}).get("mps")) == mps]
+    session = session or (rows[-1][1]["session"] if rows else None)
+    return f, [(i, d) for i, d in rows if d.get("session") == session]
 
 
 def gpu_pps(d):
@@ -102,15 +104,17 @@ def cells(verdict, ev, systems):
         b200_per_usd = None
         gpu_rows = []
         if b:
-            f, rows = gpu_lines(ev, size, b["arm"], b["session"])
+            f, rows = gpu_lines(ev, size, b["arm"], b["session"], b.get("batch", 1), b.get("mode") == "mps")
+            if not rows:
+                raise SystemExit(f"{size} b200: no evidence line for {b['arm']} batch {b.get('batch', 1)}; refusing to build")
             check(f"{size} b200", statistics.median(gpu_pps(d) for _, d in rows), b["predictions_per_s"])
             gpu_rows.append((b["arm"], b, f, rows))
-            if b["arm"] != REF_ARM:  # the reference arm, shown beside the fastest passing one
-                f, rows = gpu_lines(ev, size, REF_ARM, b["session"])
+            if b["arm"] != REF_ARM:  # the reference arm at one complex per GPU, shown beside the fastest passing one
+                f, rows = gpu_lines(ev, size, REF_ARM)
                 if rows:
                     pps = [gpu_pps(d) for _, d in rows]
                     gpu_rows.append((REF_ARM, {"predictions_per_s": statistics.median(pps), "min": min(pps),
-                                               "max": max(pps)}, f, rows))
+                                               "max": max(pps), "session": rows[0][1]["session"]}, f, rows))
             b200_per_usd = b["predictions_per_s"] / usd["dgx_b200"]
         for plat in TT:
             c = s.get(plat)
@@ -140,6 +144,7 @@ def cells(verdict, ev, systems):
                 per_usd=per_chip * 3600 / usd[plat] * PER_USD, ratio=ratio, n=len(rows),
                 clock=statistics.median(c["aiclk_mhz"]), clock_min=c.get("aiclk_min_mhz"), clock_kind="AICLK",
                 spread=(c["min"] / c["chips"], c["max"] / c["chips"]), chips=c["chips"], firmware=c.get("firmware"),
+                batch=c.get("batch", 1), mps=False,
                 controls=[(raw, ctl) for raw, ctl in sess if ctl], pps_measured=measured / c["chips"],
                 evidence=f, lines=[i for i, _ in rows], raw=sorted({d["raw"] for _, d in rows}), date=c.get("date")))
         for arm, g, f, rows in gpu_rows:
@@ -149,7 +154,8 @@ def cells(verdict, ev, systems):
             out.append(dict(
                 size=int(size), platform="b200" if arm == b["arm"] else "b200_ref",
                 label="DGX B200" + ("" if arm == b["arm"] else " (reference arm)"), arm=arm,
-                sha=b["session"], part=b.get("gpu"), board=None, host=b.get("gpu"),
+                sha=g["session"], part=rows[0][1].get("gpu"), board=None, host=rows[0][1].get("gpu"),
+                batch=rows[0][1].get("batch", 1), mps=bool(rows[0][1].get("knobs", {}).get("mps")),
                 s_per_pred=1 / per, pps_chip=per, pps_system=per * systems["dgx_b200"]["accelerators"],
                 per_usd=per * 3600 / usd["dgx_b200"] * PER_USD, ratio=per / usd["dgx_b200"] / b200_per_usd,
                 n=len(rows), clock=statistics.median(sm) if sm else None, clock_min=min(sm) if sm else None,
@@ -163,15 +169,23 @@ def fmt(x, d=3):
     return "" if x is None else f"{x:.{d}g}" if abs(x) < 1 else f"{x:,.{d if x < 10 else 1 if x < 100 else 0}f}"
 
 
-COLS = ["size", "platform", "arm", "sha / session", "s per prediction", "pred/s per chip or GPU", "pred/s per system",
+COLS = ["size", "platform", "arm", "complexes in flight", "sha / session", "s per prediction", "pred/s per chip or GPU", "pred/s per system",
         "pred/h per $100k list", "vs DGX B200", "n", "clock MHz median (min)"]
+
+
+BH_FLOOR_MHZ = 1200  # PROTOCOL.md: a Blackhole AICLK median under 1200 MHz is a clock artifact
+
+
+def clamped(c):
+    """An admitted Blackhole cell whose AICLK dipped under the floor mid-run: its rate is understated."""
+    return c["platform"] == "galaxy_bh" and c["clock_min"] is not None and c["clock_min"] < BH_FLOOR_MHZ
 
 
 def table_rows(cs):
     for c in sorted(cs, key=lambda c: (c["size"], list(PLATFORMS).index(c["platform"]) if c["platform"] in PLATFORMS else 3)):
-        yield [c["size"], c["label"], c["arm"], c["sha"], fmt(c["s_per_pred"], 1), fmt(c["pps_chip"], 4),
+        yield [c["size"], c["label"], c["arm"], f"{c['batch']}{' (MPS)' if c['mps'] else ''}", c["sha"], fmt(c["s_per_pred"], 1), fmt(c["pps_chip"], 4),
                fmt(c["pps_system"], 4), fmt(c["per_usd"], 0), "" if c["ratio"] is None else f"{c['ratio']:.2f}x",
-               c["n"], "" if c["clock"] is None else f"{c['clock_kind']} {c['clock']:.0f} ({c['clock_min']:.0f})"]
+               c["n"], "" if c["clock"] is None else f"{c['clock_kind']} {c['clock']:.0f} ({c['clock_min']:.0f}){'*' if clamped(c) else ''}"]
 
 
 def missing(verdict, cs):
@@ -199,18 +213,39 @@ def write_table(out, verdict, cs, systems, quality):
           ("" if final else f"**DRAFT.** Speed verdict {verdict['verdict']}, accuracy {qv}. Cells still owed are "
            "listed at the end; they are absent, not zero.\n"),
           f"Speed verdict written {verdict['written']}. One prediction = {work_text(verdict)}; identical work on "
-          "every platform. Seconds per prediction is one complex on one chip or one GPU. Per system scales the "
+          "every platform. Each device runs at its own best number of complexes in flight. Seconds per prediction is "
+          "device time per complex (1 / throughput); with several complexes in flight each one takes longer. Per system scales the "
           f"per-device rate to {systems['galaxy_wh']['accelerators']} chips (Galaxy) or "
           f"{systems['dgx_b200']['accelerators']} GPUs (DGX). Ratio = predictions per list-price dollar, DGX B200 "
           "fastest passing arm = 1x. Clock sampled during the measured runs. Tenstorrent rates include the control "
           "charge described in METHODS.md; the rate before the charge is in EVIDENCE.md.", "",
           "| " + " | ".join(COLS) + " |", "|" + "---|" * len(COLS)]
     md += ["| " + " | ".join(str(x) for x in r) + " |" for r in rows]
+    md += [x for x in [batch_note(cs), clamp_note(cs)] if x]
     md += ungraded_note(verdict)
     miss = missing(verdict, cs)
     if miss:
         md += ["", "Not admitted yet: " + ", ".join(miss) + "."]
     (out / "TABLE.md").write_text("\n".join(md).replace("\n\n\n", "\n\n") + "\n")
+
+
+def batch_note(cs):
+    """Sizes where Tenstorrent ran fewer complexes in flight than the B200: its batch climb is still owed there."""
+    gpu = {c["size"]: c["batch"] for c in cs if c["platform"] == "b200"}
+    s = sorted({c["size"] for c in cs if c["platform"] in TT and c["batch"] < gpu.get(c["size"], 1)})
+    if not s:
+        return ""
+    return ("\nTenstorrent at one complex per chip at " + ", ".join(map(str, s)) + " tokens; its multi-complex batch "
+            "is still being measured, while the B200 is already at its best.")
+
+
+def clamp_note(cs):
+    s = sorted(c["size"] for c in cs if clamped(c))
+    if not s:
+        return ""
+    return (f"\n\\* Blackhole at {', '.join(map(str, s))} tokens: the AICLK median cleared the {BH_FLOOR_MHZ} MHz floor, "
+            "so the run is admitted, but the clock dipped below it during the run (minimum in brackets). These rates "
+            "are understated and a re-time is owed.")
 
 
 def ungraded_note(verdict):
@@ -293,8 +328,7 @@ def write_methods(out, verdict, cs, systems, protocol, quality):
         f" steps and {verdict['work']['diffusion_samples']} samples, and every confidence head the reference CLI runs "
         "by default. This is the reference implementation's default recipe and is identical on all platforms; no "
         "platform runs fewer steps, recycles or samples. Inputs are crops of three released complexes to 256, 512 and "
-        "1024 tokens. Each device folds one complex at a time with its samples batched inside the prediction. "
-        "Throughput is the median of at least five warm runs on fixed seeds (spread reported as min and max); model "
+        "1024 tokens. " + concurrency_text(cs) + " Throughput is the median of at least five warm runs on fixed seeds (spread reported as min and max); model "
         "load, compilation and graph capture are measured separately and excluded.")
     hw = []
     if wh:
@@ -308,7 +342,7 @@ def write_methods(out, verdict, cs, systems, protocol, quality):
         hw.append(
             f"Blackhole: one Blackhole chip on a {bh[0]['board']} board (firmware {bh[0]['firmware']}), standing for "
             f"one of the {pb['accelerators']} chips of a Blackhole Galaxy, which is built from the same chip; AICLK "
-            f"median {', '.join(sorted({f'{c['clock']:.0f}' for c in bh}))} MHz during the runs, runs below 1200 MHz "
+            f"median {', '.join(sorted({f'{c['clock']:.0f}' for c in bh}))} MHz during the runs, runs below {BH_FLOOR_MHZ} MHz "
             f"discarded. Priced at ${pb['price_usd']:,.0f} for {pb['accelerators']} chips ({pb['price_kind']}).")
     if gpu:
         hw.append(
@@ -330,6 +364,19 @@ def write_methods(out, verdict, cs, systems, protocol, quality):
         "single device's rate to the full system.")
     p.append(quality_text(quality))
     (out / "METHODS.md").write_text("# Methods\n\n" + "\n\n".join(x for x in p if x) + "\n")
+
+
+def concurrency_text(cs):
+    gpu = sorted((c for c in cs if c["platform"] == "b200"), key=lambda c: c["size"])
+    tt = sorted({c["batch"] for c in cs if c["platform"] in TT})
+    t = ("Every prediction batches its samples inside one diffusion pass. Each side runs at its own best number of "
+         "complexes in flight, found by doubling it until throughput stops rising or memory runs out.")
+    if any(c["batch"] > 1 for c in gpu):
+        t += (" The B200 runs " + ", ".join(f"{c['batch']} at {c['size']}" for c in gpu) + " tokens as separate "
+              "processes" + (" sharing the GPU through NVIDIA MPS" if any(c["mps"] for c in gpu) else "") + ".")
+    if tt == [1]:
+        t += " Tenstorrent chips fold one complex at a time; their multi-complex batch has not been measured yet."
+    return t
 
 
 def gpu_arms(gpu):
