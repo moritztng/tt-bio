@@ -1,6 +1,6 @@
 #!/bin/bash
 # GATE for fold_ab.sh: run the apb_qkvg module check (qkvg_check.py at N 512 and 2048) on CHIP inside the fold's own
-# booked window, then qkvg_gate.py on its result. rc 0 only on a paying, equal-columns, in-clock check.
+# booked window, then qkvg_gate.py on its result. rc 0 only on a paying, f64-accurate, in-clock check.
 # usage: qkvg_inwin.sh CHIP OUT   (TREE = this script's tree; OUT gets check.jsonl + probe.log)
 set -u
 C=$1; OUT=$2; T=$(cd "$(dirname "$0")/../../.." && pwd)
