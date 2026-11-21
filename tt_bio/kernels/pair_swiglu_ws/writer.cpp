@@ -26,6 +26,13 @@ void kernel_main() {
     const auto sb = TensorAccessor(b_args, get_common_arg_val<uint32_t>(1));
     const uint32_t tb = get_tile_size(cb_outb);
 #endif
+#ifdef WS_PB
+    // WS_PB: compile args from WS_PB_ARGS: NT (n / 32), HO (heads per output), HV (real heads), the bias accessor; common args
+    // from 2: one address per output [B, HV, n, n]. Head h of the 32 goes to output h / HO, head h % HO, if real.
+    constexpr uint32_t PB_NT = get_compile_time_arg_val(WS_PB_ARGS), PB_HO = get_compile_time_arg_val(WS_PB_ARGS + 1),
+                       PB_HV = get_compile_time_arg_val(WS_PB_ARGS + 2), cb_pb = 30;
+    constexpr auto pb_args = TensorAccessorArgs<WS_PB_ARGS + 3>();
+#endif
 #ifdef WS_ROWLIST
     const auto rows = row_list_read<WS_ROWLIST, WS_LIST_BYTES>(first, get_common_arg_val<uint32_t>(2),
                                                                get_write_ptr(27));
@@ -33,7 +40,8 @@ void kernel_main() {
     for (uint32_t i = 0; i < nrows; ++i) {
         const uint32_t r = rows[i];
 #else
-    for (uint32_t r = first; r < first + count; ++r) {
+    for (uint32_t q = first; q < first + count; ++q) {
+        const uint32_t r = q;
 #endif
         cb_wait_front(cb_out, CT);
         uint32_t rd = get_read_ptr(cb_out);
@@ -54,5 +62,28 @@ void kernel_main() {
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY)
         cb_pop_front(cb_outb, CT);
 #endif
+#ifdef WS_PB
+        {   // row h of the row tile's P tile is row ii of head h's bias tile (b, ib, jb): 16 bf16 a face row, 32 B
+            constexpr uint32_t n = PB_NT * 32;
+            const uint32_t jb = r % PB_NT, i = (r / PB_NT) % n, b = r / (PB_NT * n), ib = i >> 5, ii = i & 31;
+            const uint32_t doff = (ii >> 4) * 1024 + (ii & 15) * 32;
+            cb_wait_front(cb_pb, 1);
+            const uint32_t src = get_read_ptr(cb_pb);
+            for (uint32_t h = 0; h < 32; ++h) {
+                if (h % PB_HO < PB_HV) {
+                    const auto sp = TensorAccessor(pb_args, get_common_arg_val<uint32_t>(2 + h / PB_HO));
+                    const uint64_t dst = sp.get_noc_addr(((b * PB_HV + h % PB_HO) * PB_NT + ib) * PB_NT + jb, doff);
+                    const uint32_t s0 = src + (h >> 4) * 1024 + (h & 15) * 32;
+                    noc_async_write(s0, dst, 32);
+                    noc_async_write(s0 + 512, dst + 512, 32);
+                }
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(cb_pb, 1);
+        }
+#endif
     }
+#ifdef WS_PB
+    noc_async_write_barrier();
+#endif
 }
