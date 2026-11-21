@@ -15,7 +15,8 @@ whether the bfp8 arm's bf16 outputs (gate, bias) are torch.equal to the bf16 arm
 --wmc 0,1 repeats every arm with lever triatt_ln_wmc (weights multicast per column group), --heads 1 asks for the
 head-pitched q/k/v/g and the head-major bias as the trunk does (pitch, bias_heads), --bias the bias channels.
 """
-import argparse, json, os, statistics, time
+import argparse, json, os, statistics, sys, time
+from pathlib import Path
 
 import torch
 
@@ -39,6 +40,8 @@ a = ap.parse_args()
 from tt_bio.main import ensure_p300_mesh_descriptor  # noqa: E402
 ensure_p300_mesh_descriptor()
 import ttnn  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # perf/ for clocksample
+import clocksample  # noqa: E402
 from tt_bio import tenstorrent as T  # noqa: E402
 from tt_bio import triatt_ln as TL  # noqa: E402
 
@@ -119,9 +122,10 @@ for fid in [getattr(ttnn.MathFidelity, f) for f in a.fids.split(",")]:
             TL.STAGGER, TL.LN_BLK, TL.LN_SHARE, WMC = st, blk, sh, wm
             for abl in [int(m) for m in a.abl.split(",")]:
                 TL.ABL = abl
-                ms = timed(lambda: run(fid, tr))
+                with clocksample.during(period=0.5) as clk:
+                    ms = timed(lambda: run(fid, tr))
                 row = dict(n=a.n, c=c, card=os.environ.get("TT_VISIBLE_DEVICES"), fid=str(fid), tr=tr, b8=b8,
-                           abl=abl, stagger=st, lnblk=blk, share=sh, wmc=wm, ms=ms)
+                           abl=abl, stagger=st, lnblk=blk, share=sh, wmc=wm, ms=ms, aiclk=clk.summary())
                 if abl == 0 and len(arms) > 1:
                     r = run(fid, tr)
                     out = host(r)
