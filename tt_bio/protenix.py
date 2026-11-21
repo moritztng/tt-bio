@@ -51,6 +51,7 @@ from .tenstorrent import (Module, CORE_GRID_MAIN, get_device, dram_peak,
                           row_block_after_refusal, device_generation, accurate_softmax_site, triatt_sdpa_hifi_site,
                           softmax_ckc, host_f64_softmax_site, site_softmax, stack_samples)
 from . import tenstorrent as _T   # for the module-level A/B toggles, which must be read live
+from . import pair_swiglu_ws as _pair_ws
 
 # The Protenix family's normal set (Protenix-v2, Protenix-v1, OpenDDE): the shared one plus transition_ws with
 # ws_l1acc, which keeps each matmul's fp32 dest sum to 2 K tiles so bf16 weights at c_z 256 / 384 take the fused
@@ -1187,12 +1188,7 @@ class AtomTransformer(_KeyedWeights, Module):
 
         Q = self._lin(q_norm, apb + "attention.linear_q.weight", apb + "attention.linear_q.bias")
         if self._tile_heads and _T.lever("atom_kvcat"):
-            # K and V read the same kv_norm: one linear over their stacked weights writes [K | V].
-            kv = apb + "attention.linear_kv.weight"
-            if kv not in self._w:
-                self._w[kv] = torch.cat([self._w[apb + "attention.linear_k.weight"],
-                                         self._w[apb + "attention.linear_v.weight"]], 0)
-            KV = (self._lin(kv_norm, kv),)
+            KV = (self._lin(kv_norm, self._kv_weight(apb)),)
         else:
             KV = (self._lin(kv_norm, apb + "attention.linear_k.weight"),
                   self._lin(kv_norm, apb + "attention.linear_v.weight"))
@@ -1256,12 +1252,23 @@ class AtomTransformer(_KeyedWeights, Module):
                                                layout=ttnn.TILE_LAYOUT, device=self.device)
         return z
 
+    def _kv_weight(self, apb):
+        """K and V read the same kv_norm: their stacked weights, so one linear writes [K | V] (`atom_kvcat`)."""
+        kv = apb + "attention.linear_kv.weight"
+        if kv not in self._w:
+            self._w[kv] = torch.cat([self._w[apb + "attention.linear_k.weight"],
+                                     self._w[apb + "attention.linear_v.weight"]], 0)
+        return kv
+
     def _attention_frame(self, q_norm, kv_norm, apb, zs, M, nb, F, lead, W):
         from . import sdpa_generic as SG
         H, dh = self.N_HEADS, self.HEAD_DIM
+        fr = lambda t: ttnn.reshape(t, (M, 1, F, t.shape[-1]))
         q = self._lin(q_norm, apb + "attention.linear_q.weight", apb + "attention.linear_q.bias")
-        k = self._lin(kv_norm, apb + "attention.linear_k.weight")
-        v = self._lin(kv_norm, apb + "attention.linear_v.weight")
+        if _T.lever("atom_kvcat"):
+            k = v = fr(self._lin(kv_norm, self._kv_weight(apb)))          # the SDPA reads V at column H * dh
+        else:
+            k, v = (fr(self._lin(kv_norm, apb + f"attention.linear_{n}.weight")) for n in "kv")
         if self._sdpa32:
             g = self.device.compute_with_storage_grid_size()
             grid, ckc = (g.x, g.y), _ATOM_SDPA32_CKC
@@ -1275,8 +1282,7 @@ class AtomTransformer(_KeyedWeights, Module):
         if o is None:
             o = self._zeros[key] = ttnn.zeros((M, 1, F, H * dh), dtype=q.dtype, layout=ttnn.TILE_LAYOUT,
                                                device=self.device)
-        fr = lambda t: ttnn.reshape(t, (M, 1, F, H * dh))
-        SG.sdpa(self.device, fr(q), fr(k), fr(v), zs, o, self.N_QUERIES, kc, grid, ckc, dh ** -0.5,
+        SG.sdpa(self.device, fr(q), k, v, zs, o, self.N_QUERIES, kc, grid, ckc, dh ** -0.5,
                 atom_frame=(nb, W, lead, H))
         ATOM_SUPERSET_STATS[0] += 1
         return ttnn.reshape(o, (M, F, H * dh))
@@ -1503,11 +1509,34 @@ class AtomTransformer(_KeyedWeights, Module):
         gate = t["gate"] if t else self._lin(s, apb + "linear_a_last.weight", apb + "linear_a_last.bias")
         a1 = _gated_residual(a, attn, gate)
         an = self._adaln(a1, s, ctb + "adaln.", t.get("ctb"), dtype=lo)
-        b1 = self._lin(an, ctb + "linear_nobias_a1.weight", activation="silu")
-        b2 = self._lin(an, ctb + "linear_nobias_a2.weight")
-        out = self._lin(ttnn.multiply(b1, b2), ctb + "linear_nobias_b.weight", dtype=self.dtype)
+        out = self._transition(an, ctb)
         cg = t["cg"] if t else self._lin(s, ctb + "linear_s.weight", ctb + "linear_s.bias")
         return _gated_residual(a1, out, cg)
+
+    def _transition(self, an, ctb):
+        """`linear_b(silu(an a1) * (an a2))`. `atom_ws` (GATED): one `pair_swiglu_ws` program, [a1 | a2] and b
+        resident in L1, where four programs (a1, a2, the multiply, b) run otherwise. It writes bf16, cast back to
+        the stream's dtype, so a block runs two programs where it ran four."""
+        if _T.lever("atom_ws") and an.dtype == ttnn.bfloat16:
+            parts = self._ws_parts(ctb)
+            acc = _T.lever("ws_l1acc")
+            if len(parts) == 1 and _pair_ws.eligible(an, *parts[0], l1acc=acc):
+                out = _pair_ws.pair_swiglu(an, *parts[0], self.compute_kernel_config.math_fidelity, l1acc=acc,
+                                           pack_silu=_T.lever("ws_psilu"))
+                _T._latch("atom_ws", "served")
+                return out if out.dtype == self.dtype else ttnn.typecast(out, self.dtype)
+            _T._latch("atom_ws", "declined")
+        b1 = self._lin(an, ctb + "linear_nobias_a1.weight", activation="silu")
+        b2 = self._lin(an, ctb + "linear_nobias_a2.weight")
+        return self._lin(ttnn.multiply(b1, b2), ctb + "linear_nobias_b.weight", dtype=self.dtype)
+
+    def _ws_parts(self, ctb):
+        """`pair_swiglu_ws.weights` of one transition block, built once."""
+        memo = self.__dict__.setdefault("_ws_memo", {})
+        if ctb not in memo:
+            w = lambda n: self._w[ctb + f"linear_nobias_{n}.weight"].float().t()     # noqa: E731  [in, out]
+            memo[ctb] = _pair_ws.weights(w("a1"), w("a2"), w("b"), self.device)
+        return memo[ctb]
 
     def __call__(self, a, s, p, mask_trunked, bias_cache=None, multiplicity=1, terms=None):
         """a,s: (1,N,c_atom) at M=1, (M,N,c_atom) at M>1; p: (nb,nq,nk,c_atompair) shared;
