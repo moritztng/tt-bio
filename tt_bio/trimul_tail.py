@@ -1729,12 +1729,31 @@ def t1_group(ct2, ntg, groups, g):
 T1_LNPASS = True
 
 
-def t1_layout(key, w8=False, lnpass=False, il=None, mask=True, nb=None):
-    """Each launch's (Q0, QN, N0, NG): t1_group's even split of t1_plan's groups, or under `lnpass` (T1_LN1 plans of
-    three or more groups) the first group then the widest whole multiple of it whose xn-reading launch fits L1.
-    g_out's tiles follow the [a | b] tiles in proportion where they divide evenly, else the even split stands."""
-    kt, ct2, ntg = key
+T1_REGROUP = 0                    # bench knob for lever trimul_t1_il4g
+
+
+def t1_regroup(key, w8, il, mask=True, nb=None):
+    """The plan's channel groups, or under `trimul_t1_il4g` (T1_REGROUP forces it), where t1_rows cut the items below
+    the plan's rows, the fewest groups (a divisor of the plan's) whose first launch fits L1 at those rows: the row
+    CBs shrink with il, so wider groups fit and T1 runs fewer launches, each reading xn once. Every channel tile is
+    computed as before (bit-identical). Kestrel's c_z 512 at 256 tokens: IL 4 takes 4 groups, 4 launches, not 5."""
     groups, plan_il = t1_plan(key, w8)
+    if il >= plan_il or not (T1_REGROUP or _lever("trimul_t1_il4g")):
+        return groups
+    from .tenstorrent import _l1_bank_bytes
+    nb = GIN_MOVE_NB if nb is None else nb
+    return next(g for g in range(1, groups + 1) if groups % g == 0 and (
+        g == groups or t1_cb_bytes(*key, mask, nb=nb, w8=w8, il=il, plan=(g, il)) <= 0.85 * _l1_bank_bytes()))
+
+
+def t1_layout(key, w8=False, lnpass=False, il=None, mask=True, nb=None, groups=None):
+    """Each launch's (Q0, QN, N0, NG): t1_group's even split of t1_plan's groups (or `groups`), or under `lnpass`
+    (T1_LN1 plans of three or more groups) the first group then the widest whole multiple of it whose xn-reading
+    launch fits L1. g_out's tiles follow the [a | b] tiles in proportion where they divide evenly, else the even split
+    stands."""
+    kt, ct2, ntg = key
+    plan_groups, plan_il = t1_plan(key, w8)
+    groups = groups or plan_groups
     even = [t1_group(ct2, ntg, groups, g) for g in range(groups)]
     q1 = ct2 // groups
     if not (lnpass and T1_LN1 and groups > 2) or (ntg * q1) % ct2:
@@ -2203,7 +2222,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, pair)
-    lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb)
+    lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
+                    None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
     groups = len(lay)
     xn = alloc(shp) if T1_LN1 and groups > 1 else None
     for g in range(groups):
