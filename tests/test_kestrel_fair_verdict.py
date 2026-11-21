@@ -54,6 +54,7 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
     st = tmp_path / "state"
     (st / "evidence").mkdir(parents=True)
     (st / "rows").mkdir()
+    (st / "QUALITY.json").write_text(json.dumps({"graded_shas": {"bh": [sha], "wh": [sha]}}))
     runs = tmp_path / "runs.jsonl"
     lines = [tt_round(sha, s, 10.0, 1350) for s in V.SIZES for _ in range(5)]
     lines += [tt_round(sha, s, 20.0, 1000, part="wh", chips=8) for s in V.SIZES for _ in range(5)]
@@ -107,12 +108,12 @@ def test_control_voids(tmp_path):
     V = load()
     run, raw = [tt_round("s", 512, 10.0, 1350, part="p300c")], "/r/p300c512"
     assert void(V, tmp_path, run + controls("s")) == {}
-    assert charge(V, tmp_path, run + controls("s", b=54.0))[raw]["factor"] == 0.9   # the host got quieter
-    assert charge(V, tmp_path, run + controls("s", b=66.0))[raw]["factor"] == round(60 / 66, 4)  # or busier
-    assert "either side" in void(V, tmp_path, run)[raw]
-    assert "far side" in void(V, tmp_path, run + controls("s")[:3])[raw]
+    assert charge(V, tmp_path, run + controls("s", b=54.0))["box:" + raw]["factor"] == 0.9   # the host got quieter
+    assert charge(V, tmp_path, run + controls("s", b=66.0))["box:" + raw]["factor"] == round(60 / 66, 4)  # or busier
+    assert "either side" in void(V, tmp_path, run)["box:" + raw]
+    assert "far side" in void(V, tmp_path, run + controls("s")[:3])["box:" + raw]
     other = [r | {"raw": "/q/" + r["raw"].rsplit("/", 1)[1]} for r in controls("s")]  # controls of another session
-    assert "either side" in void(V, tmp_path, run + other)[raw]
+    assert "either side" in void(V, tmp_path, run + other)["box:" + raw]
 
 
 def test_charge_picks_the_best_charged_run(tmp_path, monkeypatch):
@@ -131,7 +132,7 @@ def test_charge_picks_the_best_charged_run(tmp_path, monkeypatch):
                         lambda r, arch: void.get(r.get("raw")) or V.check(r, arch), V.BH_BOARDS,
                         scale=lambda r: r.get("control_factor", 1.0))
     c = V.charged(tt["bh"][512], charge)
-    assert c["raw"] == "/y/k512" and c["predictions_per_s"] == round(1 / 10.5 * round(60 / 60.5, 4), 6)
+    assert c["raw"] == "box:/y/k512" and c["predictions_per_s"] == round(1 / 10.5 * round(60 / 60.5, 4), 6)
     assert c["predictions_per_s_measured"] == round(1 / 10.5, 6) and c["control"]["after_s"] == 60.5
 
 
@@ -206,10 +207,10 @@ def test_user_sizes_prefer_bracketed_run(tmp_path):
     p.write_text("".join(json.dumps(x) + "\n" for x in lines))
     c = V.control_voids([str(p)])[1]
     (u,) = V.user_sizes([str(p)], c)
-    assert u["raw"] == "/r/u320" and u["control_factor"] == c["/r/u320"]["factor"] < 1
-    assert u["predictions_per_s"] == round(c["/r/u320"]["factor"] / 30.0, 6)
+    assert u["raw"] == "box:/r/u320" and u["control_factor"] == c["box:/r/u320"]["factor"] < 1
+    assert u["predictions_per_s"] == round(c["box:/r/u320"]["factor"] / 30.0, 6)
     alone = V.user_sizes([str(p)], {})
-    assert alone[0]["raw"] == "/q/u320" and alone[0]["rounds"] == 4  # newest wins without a control; 900 MHz dropped
+    assert alone[0]["raw"] == "box:/q/u320" and alone[0]["rounds"] == 4  # newest wins without a control; 900 MHz dropped
 
 
 def test_pooled_short_sessions(tmp_path, monkeypatch):
@@ -228,7 +229,7 @@ def test_pooled_short_sessions(tmp_path, monkeypatch):
     src = tmp_path / "r.jsonl"
     src.write_text("".join(json.dumps(x) + "\n" for x in lines))
     void, charge = V.control_voids([str(src)])
-    assert set(void) == {"/o/g4/kestrel-1024-pool"}
+    assert set(void) == {"box:/o/g4/kestrel-1024-pool"}
     tt, _ = V.M.tt_side([str(V.pool_lines([str(src)], void, charge, tmp_path / "p.jsonl"))], ".", V.MODEL, V.REF,
                         lambda r, arch: void.get(r.get("raw")) or V.check(r, arch), V.BH_BOARDS,
                         scale=lambda r: r.get("control_factor", 1.0))
@@ -398,3 +399,16 @@ def test_run_collect_stops_a_round_on_silent_chips():
         R.collect(a, q, 2, procs, out.append, 1)
     assert e.value.code == 6 and killed == [3, 7]
     assert out[-1]["phase"] == "hang" and out[-1]["chips_silent"] == [7] and out[-1]["results"] == 1
+
+
+def test_grade_check(tmp_path):
+    """D-ko-342: a run may precede its grade, but its lines count only once QUALITY.json grades its sha on that arch."""
+    V = load()
+    q = tmp_path / "QUALITY.json"
+    q.write_text(json.dumps({"graded_shas": {"wh": ["8da4144a85c281e05391a6779d365814fa6ad06a"], "bh": ["842d384edcd9"]}}))
+    g = V.grade_check(q)
+    assert g({"sha": "8da4144a85c281e05391a6779d365814fa6ad06a"}, "wh") is None
+    assert g({"sha": "8da4144a8"}, "wh") is None                     # short sha on the line
+    assert g({"sha": "842d384edcd90c79f564eab49af5121c3e15edd0"}, "bh") is None
+    assert g({"sha": "8da4144a8"}, "bh").startswith("ungraded")      # graded on WH only
+    assert g({"sha": "65bc940b1"}, "wh").startswith("ungraded") and g({"sha": ""}, "wh").startswith("ungraded")
