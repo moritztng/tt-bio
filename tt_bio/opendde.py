@@ -642,8 +642,11 @@ BH_ATOM = frozenset({"atom_frame"})
 # Bit-identical, 256 tokens only: trimul_t1_il4 moves T1 rows between cores (balance_split's 10 % rule fires it at 256,
 # not at 512+; module A/B on qb2 p300c, 1350 MHz: 3.63 -> 3.13 ms a call, torch.equal at 256/512/1024) and
 # trimul_t2_wmc multicasts the T2 weights (1.30 -> 1.08 ms a call, torch.equal; gated off above 256 where it loses).
-BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16) | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc"} | BH_DIT | BH_TRUNK
-                    | BH_S6 | BH_ATOM)
+# Together, fold ABBA at 256 (qb2 c0): trunk 12.35 -> 11.99 s, coords sha256 equal per seed at 256 and 512.
+# ws_hsplit_wmc (bit-identical, every size): one hsplit call 3.51 -> 3.32 ms at 256, 11.81 -> 11.68 at 512.
+BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16)
+                    | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc"}
+                    | BH_DIT | BH_TRUNK | BH_S6 | BH_ATOM)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
