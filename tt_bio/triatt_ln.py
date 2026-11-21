@@ -221,7 +221,40 @@ def _cb_tiles(cols, nw):
     return 2 * lcm([q for _, q, _ in cols]), 2 * lcm([nw - q for _, q, _ in cols if nw > q])
 
 
-def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, hm=0):
+def raster_rects(a, b, gx):
+    """Logical (x0, y0, x1, y1) rectangles covering raster cores a .. b - 1 of a gx-wide grid: at most three."""
+    out = []
+    while a < b:
+        y, x = divmod(a, gx)
+        if x or b - a < gx:   # a partial row
+            e = min(b, (y + 1) * gx)
+            out.append((x, y, (e - 1) % gx, y))
+        else:                 # the full rows
+            e = a + (b - a) // gx * gx
+            out.append((0, y, gx - 1, (e - 1) // gx))
+        a = e
+    return out
+
+
+def _wmc_args(dev, c, g, per, gx):
+    """reader.cpp's WMC args for core c: 1 + rectangles for its group's first core, 2 + that core's x, y for the rest,
+    0 (read alone) for the idle remainder."""
+    if c >= g * per:
+        return [0, 0]
+    phys = lambda i: dev.worker_core_from_logical_core(ttnn.CoreCoord(i % gx, i // gx))  # noqa: E731
+    a = c - c % per
+    if c != a:
+        s = phys(a)
+        return [2, (s.x << 16) | s.y]
+    rects = raster_rects(a, a + per, gx)
+    out = [1, len(rects)]
+    for i, (x0, y0, x1, y1) in enumerate(rects):   # the sender is the first rectangle's first core
+        lo, hi = phys(y0 * gx + x0), phys(y1 * gx + x1)
+        out += [lo.x, lo.y, hi.x, hi.y, (x1 - x0 + 1) * (y1 - y0 + 1) - (i == 0)]
+    return out
+
+
+def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, hm=0, wmc=False):
     kt, nwf = int(x.shape[-1]) // TILE, int(w.padded_shape[-1]) // TILE
     m = 1
     for d in list(x.padded_shape)[:-1]:
@@ -231,26 +264,31 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     # TR and HM split 16-row units (2 per row-tile pair (bt, jt)), the rest splits row tiles. Core c is in
-    # column group c % g, and every group splits the same rows.
+    # column group c % g (with WMC: c // per, each group a raster range), and every group splits the same rows.
     units = tr or hm
+    per = gx * gy // g
+    grp = (lambda c: c // per if c < g * per else c % g) if wmc else (lambda c: c % g)  # noqa: E731
+    blk = (lambda c: c % per if c < g * per else per) if wmc else (lambda c: c // g)  # noqa: E731
+    core = (lambda j, b: j * per + b) if wmc else (lambda j, b: b * g + j)  # noqa: E731
     split = split_rows(m // 16 if units else m, gx * gy // g) + [(0, 0)] * (g - 1)   # the idle remainder
     nq = max(q for _, q, _ in cols) if cols else 0
     lns = _share(g, tr, H, bool(nq))
     phys = lambda c: x.device().worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))  # noqa: E731
     c2, c4 = _cb_tiles(cols, nw) if cols else (2 * nw, 0)
     for c in range(gx * gy):
-        r0, n = split[c // g]
+        k, b = grp(c), blk(c)
+        r0, n = split[b]
         cx, cy = c % gx, c // gx
         rows = 16 * n if units else n
-        n0, q, end = cols[c % g] if cols else ((c % g) * nw, 0, nwf)
-        s = (c // g) % n if STAGGER and not units and n else 0
+        n0, q, end = cols[k] if cols else (k * nw, 0, nwf)
+        s = b % n if STAGGER and not units and n else 0
         bi = 4 * H - n0 if hm and 0 <= 4 * H - n0 < nw else 0xFFFF   # the bias tile's place in this group, if any
-        own = 2 + c % g if lns else 0
-        part = [phys(c - c % g + j) for j in range(g) if j != c % g] if lns and n else []   # partners, group order
+        own = 2 + k if lns else 0
+        part = [phys(core(j, b)) for j in range(g) if j != k] if lns and n else []   # partners, group order
         rd[cx][cy] = [r0, n if tr else rows, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
-            + [0, 0] * (g - 1 - len(part))   # TR reads units, plain rows
+            + [0, 0] * (g - 1 - len(part)) + (_wmc_args(x.device(), c, g, per, gx) if wmc else [])   # TR reads units, plain rows
         wr[cx][cy] = [r0, rows, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
-        cp[cx][cy] = [rows, q, c % g, bi]
+        cp[cx][cy] = [rows, q, k, bi]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -258,7 +296,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nw, RB, (inv << 16) | inv, eps_bits, nwf] + acc(x) + acc(w) + acc(ln_w) + acc(ln_b),
-        defines=([("ABL_R", "1")] if ABL & 8 else []) + [("HM", "1")] * bool(hm),
+        defines=([("ABL_R", "1")] if ABL & 8 else []) + [("HM", "1")] * bool(hm) + [("WMC", "1")] * bool(wmc),
         runtime_args=rd, common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,
@@ -283,7 +321,8 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     if lns:
         cbs += [_cb(5, core_grid, 2 * kt), _cb(6, core_grid, 2)]   # the partner's xn, own-xn tokens
     cbs += [_cb(i, core_grid, t, ttnn.float32) for i, t in ((11, 1), (12, 1), (13, 1), (14, 1), (16, kt), (17, kt))]
-    sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=core_grid, initial_value=0)] if lns else []
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0)
+            for i in ([0] if lns else []) + ([1, 2] if wmc else [])]
     return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
@@ -348,23 +387,23 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
     bshape = [1, bias_channels, shp[0], shp[1]] if hm else [shp[0], shp[1], bias_channels]
     outs.append(ttnn.allocate_tensor_on_device(ttnn.Shape(bshape), ttnn.bfloat16,
                                                ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG))
-    return _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, bias_channels, plan, cols, hm)
+    return _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, bias_channels, plan, cols, hm, lever("triatt_ln_wmc"))
 
 
 def _hp(outs, H, MT):
     return int(bool(H) and int(outs[0].padded_shape[2]) == (MT + 1) * TILE)
 
 
-def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0):
+def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0, wmc=False):
     g, nw, tr = plan
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program.
     key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
            tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
-           _hp(outs, H, MT), hm)
+           _hp(outs, H, MT), hm, wmc)
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols, hm)
+        entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols, hm, wmc)
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [x.buffer_address(), w.buffer_address(), ln_w.buffer_address(),
                                   ln_b.buffer_address()]
