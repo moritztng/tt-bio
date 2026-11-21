@@ -542,14 +542,14 @@ def hs_layout(gx, gy, n, wmc=False):
 
 def _hs_wmc_args(device, c, gx, n, nb):
     """hs_reader.cpp's WS_HS_WMC args for logical core c: [1, 1, x0, y0, x1, y1, gx - 1] for the first core of a band
-    row (it reads the chunk and multicasts it along the row), [2, sender] for the row's other cores, [0, 0] (read
-    alone) outside the bands."""
+    row (it reads the chunk and multicasts it along the row), [2, sender] for the row's other cores, [0] (read
+    alone) outside the bands. All seven long: the program cache holds every core of a kernel at its longest args."""
     if c[1] >= nb * n or gx == 1:
-        return [0, 0]
+        return [0] * 7
     phys = lambda x, y: device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))  # noqa: E731
     s = phys(0, c[1])
     if c[0]:
-        return [2, (s.x << 16) | s.y]
+        return [2, (s.x << 16) | s.y] + [0] * 5
     e = phys(gx - 1, c[1])
     return [1, 1, s.x, s.y, e.x, e.y, gx - 1]
 
@@ -588,7 +588,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     rd, cp, wr = args["mid"]
     for c in [ttnn.CoreCoord(*c) for c in idle]:      # idle cores: the kernels return on count 0
         roles["mid"].append(c)
-        rd[c.x][c.y] = [0, 0, 0, 0, 0] + ([0, 0] if wmc else [])
+        rd[c.x][c.y] = [0, 0, 0, 0, 0] + ([0] * 7 if wmc else [])
         cp[c.x][c.y] = [0, 0]
         wr[c.x][c.y] = [0, 0, 0]
     crs = {r: ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs]) for r, cs in roles.items() if cs}
