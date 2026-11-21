@@ -406,9 +406,37 @@ def test_grade_check(tmp_path):
     V = load()
     q = tmp_path / "QUALITY.json"
     q.write_text(json.dumps({"graded_shas": {"wh": ["8da4144a85c281e05391a6779d365814fa6ad06a"], "bh": ["842d384edcd9"]}}))
-    g = V.grade_check(q)
+    g = V.grade_check(q, tmp_path)                                   # no git here: sha prefix only
     assert g({"sha": "8da4144a85c281e05391a6779d365814fa6ad06a"}, "wh") is None
     assert g({"sha": "8da4144a8"}, "wh") is None                     # short sha on the line
     assert g({"sha": "842d384edcd90c79f564eab49af5121c3e15edd0"}, "bh") is None
     assert g({"sha": "8da4144a8"}, "bh").startswith("ungraded")      # graded on WH only
     assert g({"sha": "65bc940b1"}, "wh").startswith("ungraded") and g({"sha": ""}, "wh").startswith("ungraded")
+
+
+def test_grade_check_keys_model_bytes(tmp_path):
+    """A perf/ or tests/ commit on a graded head keeps the grade; a tt_bio or pyproject change voids it."""
+    V = load()
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path,
+                                    check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
+    git("init", "-q")
+    for d, f in (("tt_bio", "m.py"), ("perf", "p.py"), (".", "pyproject.toml")):
+        (tmp_path / d).mkdir(exist_ok=True)
+        (tmp_path / d / f).write_text("0")
+    git("add", "."); git("commit", "-qm", "graded")
+    graded = git("rev-parse", "HEAD")
+    shas = {}
+    for name, path in (("harness", "perf/p.py"), ("model", "tt_bio/m.py"), ("deps", "pyproject.toml")):
+        git("checkout", "-q", graded)
+        (tmp_path / path).write_text(name)
+        git("commit", "-qam", name)
+        shas[name] = git("rev-parse", "HEAD")
+    q = tmp_path / "QUALITY.json"
+    q.write_text(json.dumps({"graded_shas": {"wh": [graded]}}))
+    g = V.grade_check(q, tmp_path)
+    assert g({"sha": shas["harness"]}, "wh") is None
+    assert g({"sha": shas["harness"][:9]}, "wh") is None
+    assert g({"sha": shas["model"]}, "wh").startswith("ungraded")
+    assert g({"sha": shas["deps"]}, "wh").startswith("ungraded")
+    assert g({"sha": shas["harness"]}, "bh").startswith("ungraded")
+    assert g({"sha": "deadbeef0123"}, "wh").startswith("ungraded")   # unknown sha
