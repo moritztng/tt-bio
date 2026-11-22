@@ -12,11 +12,6 @@ spec.loader.exec_module(aps)
 CFG = json.loads((REL / "surfaces.json").read_text())
 
 # The JapanFold and coworker anchors live in other repos; these lines are copied from them verbatim.
-JF_SKILL = ("  Predict 3D biomolecular structures and binding affinity (Boltz-2, ESMFold-2,\n"
-            "  OpenFold3, OpenBind-0, RoseTTAFold3, OpenDDE, Mol-1), score a binder you\n"
-            "  binding constraints from this input format), and the OpenDDE family, `opendde`\n"
-            "  (general protein-complex checkpoint) and `opendde-abag` (antibody-antigen\n"
-            "  checkpoint), both protein-only with MSA on by default, no affinity, and `mol1`\n")
 JF_CHANGELOG = "# Changelog\n\nChanges a caller can see.\n\n## 2026-11-10: ligands\n\n- one\n"
 SW = 'FAMILIES = {\n    "opendde": ("OpenDDE", r"OpenDDE"), "rf3": ("RoseTTAFold3", r"RoseTTAFold-?3"),\n}\n'
 
@@ -33,7 +28,7 @@ def trees(tmp, registered=True):
     else:  # the live file registers the id; the negative control takes it out
         cap.write_text(cap.read_text().replace('"opendde-v2":', '"unregistered-id":'))
     (t / "docs").mkdir()
-    for p, text in ((j / "clients/skill/SKILL.md", JF_SKILL), (j / "pages/docs/changelog.md", JF_CHANGELOG),
+    for p, text in ((j / "pages/docs/changelog.md", JF_CHANGELOG),
                     (c / "scripts/surface_watch.py", SW)):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
@@ -52,7 +47,7 @@ def test_applies_once_then_changes_nothing(tmp_path):
     state.mkdir()
     changed, blocked, _ = aps.run(CFG, ts, state, apply=True, root=ROOT)
     assert not blocked, blocked
-    assert len(changed) == 9, changed
+    assert len(changed) == 7, changed
     first = snapshot(ts)
     changed, blocked, _ = aps.run(CFG, ts, state, apply=True, root=ROOT)
     assert changed == [] and not blocked
@@ -63,8 +58,12 @@ def test_applies_once_then_changes_nothing(tmp_path):
     assert changelog.index("OpenDDE v2 (`--model opendde-v2`)") < changelog.index("## [0.")
     notice = (ts["ttbio"] / "NOTICE").read_text()
     assert notice.index("OpenDDE and OpenDDE v2") < notice.index("\nNot included")
-    assert "OpenDDE, OpenDDE v2, Mol-1)" in (ts["japanfold"] / "clients/skill/SKILL.md").read_text()
     compile((ts["coworker"] / "scripts/surface_watch.py").read_text(), "surface_watch.py", "exec")
+
+
+def test_no_surface_edits_the_generated_skill():
+    # aiand-bio renders the skill from GET /v1/models (scripts/client_docs.py); the release reruns it after jf-flag.
+    assert not [e for e in CFG["japanfold"] if e["file"].startswith("clients/")]
 
 
 def test_unregistered_id_blocks_and_no_verdict_means_no_number(tmp_path):

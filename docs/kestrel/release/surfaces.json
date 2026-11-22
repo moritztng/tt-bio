@@ -50,20 +50,6 @@
   ],
   "japanfold": [
     {
-      "id": "skill_description",
-      "file": "clients/skill/SKILL.md",
-      "replace": "RoseTTAFold3, OpenDDE, Mol-1\\)",
-      "marker": "OpenDDE, OpenDDE v2, Mol-1)",
-      "text": "RoseTTAFold3, OpenDDE, OpenDDE v2, Mol-1)"
-    },
-    {
-      "id": "skill_models",
-      "file": "clients/skill/SKILL.md",
-      "replace": "`opendde-abag` \\(antibody-antigen\\s+checkpoint\\),",
-      "marker": "`opendde-v2` (OpenDDE v2",
-      "text": "`opendde-abag` (antibody-antigen\n  checkpoint), `opendde-v2` (OpenDDE v2 from {author}: the wider general checkpoint,\n  which also takes a `distance_constraint`),"
-    },
-    {
       "id": "jf_changelog",
       "file": "pages/docs/changelog.md",
       "before": "^## ",
