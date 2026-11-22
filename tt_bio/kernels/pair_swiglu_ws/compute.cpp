@@ -12,8 +12,9 @@
 // (one fp32 dest half each), so c_z = 256 (CT = 8) runs two fc3 groups per row tile.
 // WS_NO_{FC12,SILU,GATE,FC3} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py); the output
 // is then wrong by design. No production call sets them.
-// WS_RNE: the gate and the hidden are rounded to bf16 nearest-even in dest before their packs, which otherwise
-// truncate. ttnn's linear / multiply round, so this matches the four-program path's rounding (atom_ws; float64 test).
+// WS_RNE (not with WS_PACK_SILU): fc2's fp32 result is rounded to bf16 nearest-even in dest before the gate multiply
+// moves it to srcB, where the FPU reads it truncated. ttnn's linear rounds a2 before its multiply, so this matches the
+// four-program path (atom_ws; float64 test). The packs already round on Blackhole: rounding before them changed nothing.
 // WS_LN (the `ws_ln` lever): the caller's LayerNorm runs here instead, per row tile, from the raw x in c_5 into
 // c_0 (kernels/common/ln_prologue.hpp, shared with trimul T1/T2), so the normalised x never goes to DRAM.
 // WS_RMS with it: the norm is an RMSNorm (RFdiffusion3's pair Transition); the beta CB is loaded and unused.
@@ -175,11 +176,6 @@ void fc1_gate(uint32_t j) {
         silu_poly_v_tile_pack<V>(i);
     }
 #endif
-#ifdef WS_RNE
-    for (uint32_t i = 0; i < SW; ++i) {
-        round_bf16_rne_tile_pack(i);
-    }
-#endif
     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     pack_tile_block(0, cb_gate, SW);
     tile_regs_release();
@@ -283,6 +279,9 @@ void kernel_main() {
         cb_wait_front(cb_dy, KT);
 #endif
 #ifdef WS_PACK_SILU
+#ifdef WS_RNE
+#error "WS_RNE runs on the math thread's SFPU, which the packer-thread silu holds"
+#endif
         static_assert(SILU_POLY == 1 || SILU_POLY == 2);
         fc1_gate<KT, NH, SW, SILU_POLY>(0);
         for (uint32_t j = 0; j < NH; j += SW) {
@@ -316,11 +315,6 @@ void kernel_main() {
                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gate, cb_gate, i, true)));
             }
             cb_pop_front(cb_gate, SW);
-#ifdef WS_RNE
-            for (uint32_t i = 0; i < SW; ++i) {
-                round_bf16_rne_tile(i);
-            }
-#endif
             tile_regs_commit();
             cb_reserve_back(cb_hid, SW);
             tile_regs_wait();
@@ -398,11 +392,6 @@ void kernel_main() {
                 }
             }
 #endif
-#ifdef WS_RNE
-            for (uint32_t i = 0; i < SW; ++i) {
-                round_bf16_rne_tile(i);
-            }
-#endif
             tile_regs_commit();
             cb_reserve_back(cb_gate, SW);
             tile_regs_wait();
@@ -432,6 +421,11 @@ void kernel_main() {
             reconfig_data_format_srca(cb_w12, cb_gate);  // bfp8 weights leave srcA in their format
 #endif
 #ifndef WS_NO_GATE
+#ifdef WS_RNE
+            for (uint32_t i = 0; i < SW; ++i) {
+                round_bf16_rne_tile(i);
+            }
+#endif
             UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                 false, false, cb_gate)));
             MATH((llk_math_eltwise_binary_init<ELWMUL, NONE, mul_fidelity, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
@@ -443,11 +437,6 @@ void kernel_main() {
             }
 #endif
             cb_pop_front(cb_gate, SW);
-#ifdef WS_RNE
-            for (uint32_t i = 0; i < SW; ++i) {
-                round_bf16_rne_tile(i);
-            }
-#endif
             tile_regs_commit();
             cb_reserve_back(cb_hid, SW);
             tile_regs_wait();

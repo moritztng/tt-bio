@@ -316,8 +316,8 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     what it held. Each row tile's result is the one the full call writes, bit for bit.
     `resid_src` (with `resid`): the residual is read from `resid_src`, a tensor of `resid`'s form, and `resid` is only
     written: `resid = resid_src + f(x)` out of place.
-    `rne`: the gate and the hidden are rounded to nearest-even before their bf16 packs, which truncate otherwise
-    (WS_RNE). Off by default, so every existing caller is unchanged."""
+    `rne`: fc2's result is rounded to bf16 nearest-even before the gate multiply, which reads it truncated otherwise
+    (WS_RNE); not with `pack_silu`. Off by default, so every existing caller is unchanged."""
     if resid is not None:
         defines = tuple(defines) + (("WS_RESID", "1"),)
     if resid2 is not None:
@@ -333,6 +333,7 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         defines = tuple(defines) + (("WS_RMS", "1"),)
     assert resid_src is None or resid is not None
     if rne:
+        assert not pack_silu, "WS_RNE needs the math thread's SFPU"
         defines = tuple(defines) + (("WS_RNE", "1"),)
     if out32:
         assert resid is None
