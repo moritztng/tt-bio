@@ -7,7 +7,9 @@ opendde.BH_NORMAL_LEVERS, called as `pair_swiglu_hsplit` the way `ws_swiglu` ser
   with --attr, timing-only arms whose output is wrong by design: lofi / hifi4 (every matmul at that fidelity: does
   the FPU set the pace?), no_silu, no_gate, no_fc12, no_fc3, no_mm (fc12 + fc3) and skel (no matmul, silu or gate:
   what is left is the LayerNorm, the relay, the CB handshakes and the DRAM traffic), no_ln and skel_no_ln (the
-  first core passes the raw row on unnormed: how much of the group pace is its LayerNorm).
+  first core passes the raw row on unnormed: how much of the group pace is its LayerNorm);
+  with --ln instead, the LayerNorm stage by stage: ln_blk4 (LN_BLK 4, graded, `equal` = torch.equal to hsplit),
+  no_ln, ln_nogb (no * gamma + beta), ln_nostats (no mean / variance / rsqrt), ln_hifi2 (the LN's multiplies at HiFi2).
 Accuracy (hsplit, seed): x + fc3(silu(LN(x) w1) * (LN(x) w2)) in float64 from the bf16 weights on --rows sampled
 rows, rel_rms / max_err of the output and of the update; seed_equal is torch.equal of the whole output to hsplit's.
 Timing: interleaved warm synchronized calls, arm order reversed every rep, each on a fresh copy of x (outside the
@@ -28,6 +30,7 @@ ap.add_argument("--zscale", type=float, default=10.0, help="std of x, the residu
 ap.add_argument("--rows", type=int, default=4096)
 ap.add_argument("--attr", action="store_true")
 ap.add_argument("--no-time", action="store_true")
+ap.add_argument("--ln", action="store_true", help="LayerNorm breakdown arms instead of --attr's")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -121,6 +124,11 @@ if A.attr:
                  "no_fc12": arm(defines=NO("FC12")), "no_fc3": arm(defines=NO("FC3")),
                  "no_mm": arm(defines=NO("FC12", "FC3")), "skel": arm(defines=NO("FC12", "FC3", "SILU", "GATE")),
                  "no_ln": arm(defines=NO("LN")), "skel_no_ln": arm(defines=NO("FC12", "FC3", "SILU", "GATE", "LN"))})
+if A.ln:   # the first core's LayerNorm (ln_prologue.hpp) stage by stage; ln_blk4 is a lever (same ops, 4 tiles an acquire)
+    ARMS.update({"ln_blk4": arm(defines=(("LN_BLK", "4"),)), "no_ln": arm(defines=NO("LN")),
+                 "ln_nogb": arm(defines=(("LN_ABL", "1"),)), "ln_nostats": arm(defines=(("LN_ABL", "4"),)),
+                 "ln_hifi2": arm(defines=(("LN_FIDELITY", "MathFidelity::HiFi2"),))})
+    GRADED = ("hsplit", "seed", "ln_blk4")
 print(json.dumps({"arch": str(dev.arch()), "c": C, "arms": list(ARMS), "visible": os.environ.get("TT_VISIBLE_DEVICES"),
                   "grid": str(dev.compute_with_storage_grid_size()), "aiclk": aiclk(),
                   "levers_has": {k: T.lever(k) for k in ("ws_hsplit", "ws_hsplit_wmc", "ws_psilu", "transition_b8")}}),
@@ -148,6 +156,7 @@ for n in [int(s) for s in A.ns.split(",")]:
         ttnn.deallocate(o)
         rec[name] = grade(full[name][rows].float(), xr, ref)
     rec["seed_equal"] = bool(torch.equal(full["hsplit"], full["seed"]))
+    rec["equal"] = {k: bool(torch.equal(full["hsplit"], full[k])) for k in GRADED[1:]}
     rec["max_abs_seed_vs_hsplit"] = float((full["seed"].float() - full["hsplit"].float()).abs().max())
     rec["frac_differ"] = float((full["seed"] != full["hsplit"]).float().mean())
     full = None
