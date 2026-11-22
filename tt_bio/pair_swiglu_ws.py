@@ -673,6 +673,8 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
                        ("LN_FIDELITY", "MathFidelity::HiFi4")],
              "mid": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_HS_OUT32", "1")],
              "last": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")]}
+    over = {k for k, _ in defines}   # a caller's define (attribution: LN_FIDELITY) replaces the role default
+    cdefs = {r: [d for d in v if d[0] not in over] for r, v in cdefs.items()}
     if seed:   # the partial seeds fc3's dest (one fp32 copy), so fc3 runs four output tiles a pass and no SFPU add
         for r in ("mid", "last"):
             cdefs[r] = [d for d in cdefs[r] if d[0] != "WS_RES32"] + [("WS_HS_SEED", "1")]
