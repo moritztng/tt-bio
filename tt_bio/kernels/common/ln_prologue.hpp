@@ -83,9 +83,9 @@ ALWI void mul(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
     UNPACK((llk_unpack_AB<B>(a, b, ia, ib)));
 }
 
-// LN_MMRED (attribution, pair_swiglu_hsplit only): the row reductions as matmuls, in @ a tile whose every element is
-// 1/K (the reader fills C::scaler whole), accumulated over the Kt tiles in one fp32 dest tile, so every column holds
-// the row mean. Same sum in a different order: not bit-identical, graded against float64.
+// LN_MMRED (pair_swiglu_hsplit under ws_hsplit_mmred, GATED): the row reductions as matmuls, in @ a tile whose
+// every element is 1/K (the reader fills C::scaler whole), accumulated over the Kt tiles in one fp32 dest tile, so
+// every column holds the row mean. Same sum in a different order: not bit-identical, graded against float64.
 #ifndef LN_MMRED
 #define LN_MMRED 0
 #endif

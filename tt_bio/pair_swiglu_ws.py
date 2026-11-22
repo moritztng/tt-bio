@@ -603,7 +603,7 @@ def _hs_wmc_args(device, c, gx, n, nb):
 
 
 def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc=False, seed=False, defines=(),
-              rings=None):
+              rings=None, mmred=False):
     import struct
     n = len(parts)
     wdtype = parts[0][0].dtype
@@ -673,9 +673,13 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     base = ([] if not pack_silu else [("WS_PACK_SILU", "1")]) + list(defines)
     # LN_FIDELITY: the prologue's multiplies at HiFi4 whatever the matmuls run at (ln_prologue.hpp); at HiFi2 the
-    # hsplit's update error vs float64 was 1.6x the separate ttnn.layer_norm's, at HiFi4 below it.
+    # hsplit's update error vs float64 was 1.6x the separate ttnn.layer_norm's, at HiFi4 below it. The two row
+    # reductions run at HiFi2 (LN_RFID): their srcB is the 1/K scaler, a power of two, so the low passes add zero and
+    # the output is torch.equal at 256/512/1024 tokens, 3 % faster a call. LN_BLK 4 is the same ops in other dest slots.
+    # ws_hsplit_mmred (GATED) computes the two means as x @ a whole 1/K tile instead: another summation order.
     cdefs = {"first": [("WS_LN", "1"), ("WS_RESID", "1"), ("WS_RES_X", "1"), ("WS_HS_FIRST", "1"), ("WS_HS_OUT32", "1"),
-                       ("LN_FIDELITY", "MathFidelity::HiFi4")],
+                       ("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2"), ("LN_BLK", "4")]
+                      + ([("LN_MMRED", "1")] if mmred else []),
              "mid": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_HS_OUT32", "1")],
              "last": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")]}
     over = {k for k, _ in defines}   # a caller's define (attribution: LN_FIDELITY) replaces the role default
@@ -686,7 +690,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     kernels = []
     for r, where in crs.items():
         tag = [("WS_HS_" + r.upper(), "1")] + ([("WS_HS_WMC", "1")] if wmc else [])
-        tag += [d for d in defines if d[0] == "LN_MMRED"]   # the reader fills the whole 1/K tile
+        tag += [d for d in defines if d[0] == "LN_MMRED"] + ([("LN_MMRED", "1")] if mmred else [])   # whole 1/K tile
         rd, cp, wr = args[r]
         rct_r = rct + (acc(ln[0]) + acc(ln[1]) if r == "first" else [])
         kernels.append(ttnn.KernelDescriptor(
@@ -726,12 +730,12 @@ def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly
     silu_poly = SILU_POLY if silu_poly is None else silu_poly
     pack_silu = pack_silu and silu_poly in (1, 2)
     from .tenstorrent import lever
-    wmc, seed = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed")
+    wmc, seed, mmred = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed"), lever("ws_hsplit_mmred")
     key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, silu_poly, float(ln[2]), pack_silu, wmc,
-           seed, tuple(defines), rings)
+           seed, tuple(defines), rings, mmred)
     if key not in _CACHE:
         _CACHE[key] = _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc, seed,
-                                defines, rings)
+                                defines, rings, mmred)
     kernels, cbs, sems = _CACHE[key]
     waddr = [t.buffer_address() for pair in parts for t in pair]
     for k in kernels[0::3]:
