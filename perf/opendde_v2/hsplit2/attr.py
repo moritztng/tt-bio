@@ -10,6 +10,8 @@ opendde.BH_NORMAL_LEVERS, called as `pair_swiglu_hsplit` the way `ws_swiglu` ser
   first core passes the raw row on unnormed: how much of the group pace is its LayerNorm);
   with --ln instead, the LayerNorm stage by stage: ln_blk4 (LN_BLK 4, graded, `equal` = torch.equal to hsplit),
   no_ln, ln_nogb (no * gamma + beta), ln_nostats (no mean / variance / rsqrt), ln_hifi2 (the LN's multiplies at HiFi2).
+  with --lnfid, one LN stage at a time below HiFi4 (ln_prologue.hpp LN_RFID / LN_GFID / LN_CFID / LN_QFID), every arm
+  graded and torch.equal'd to hsplit: a stage that stays equal is a bit-identical speedup.
 Accuracy (hsplit, seed): x + fc3(silu(LN(x) w1) * (LN(x) w2)) in float64 from the bf16 weights on --rows sampled
 rows, rel_rms / max_err of the output and of the update; seed_equal is torch.equal of the whole output to hsplit's.
 Timing: interleaved warm synchronized calls, arm order reversed every rep, each on a fresh copy of x (outside the
@@ -31,6 +33,7 @@ ap.add_argument("--rows", type=int, default=4096)
 ap.add_argument("--attr", action="store_true")
 ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--ln", action="store_true", help="LayerNorm breakdown arms instead of --attr's")
+ap.add_argument("--lnfid", action="store_true", help="per-stage LayerNorm fidelity arms, each graded for equality")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -129,6 +132,14 @@ if A.ln:   # the first core's LayerNorm (ln_prologue.hpp) stage by stage; ln_blk
                  "ln_nogb": arm(defines=(("LN_ABL", "1"),)), "ln_nostats": arm(defines=(("LN_ABL", "4"),)),
                  "ln_hifi2": arm(defines=(("LN_FIDELITY", "MathFidelity::HiFi2"),))})
     GRADED = ("hsplit", "seed", "ln_blk4")
+if A.lnfid:   # ln_prologue.hpp LN_RFID / LN_QFID / LN_CFID / LN_GFID below the role's HiFi4: which stages stay torch.equal
+    F = lambda k, f: (k, "MathFidelity::" + f)  # noqa: E731
+    LNF = {"ln_r2": (F("LN_RFID", "HiFi2"),), "ln_r0": (F("LN_RFID", "LoFi"),), "ln_r3": (F("LN_RFID", "HiFi3"),),
+           "ln_g3": (F("LN_GFID", "HiFi3"),), "ln_g2": (F("LN_GFID", "HiFi2"),), "ln_c3": (F("LN_CFID", "HiFi3"),),
+           "ln_q3": (F("LN_QFID", "HiFi3"),), "ln_r2g3": (F("LN_RFID", "HiFi2"), F("LN_GFID", "HiFi3")),
+           "ln_r2b4": (F("LN_RFID", "HiFi2"), ("LN_BLK", "4"))}
+    ARMS.update({k: arm(defines=v) for k, v in LNF.items()})
+    GRADED = ("hsplit", "seed") + tuple(LNF)
 print(json.dumps({"arch": str(dev.arch()), "c": C, "arms": list(ARMS), "visible": os.environ.get("TT_VISIBLE_DEVICES"),
                   "grid": str(dev.compute_with_storage_grid_size()), "aiclk": aiclk(),
                   "levers_has": {k: T.lever(k) for k in ("ws_hsplit", "ws_hsplit_wmc", "ws_psilu", "transition_b8")}}),
@@ -149,17 +160,21 @@ for n in [int(s) for s in A.ns.split(",")]:
         print(json.dumps(rec), flush=True)
         fo and fo.write(json.dumps(rec) + "\n")
         continue
-    full = {}
-    for name in GRADED:
+    base, rec["equal"], rec["max_abs_vs_hsplit"], rec["frac_differ"] = None, {}, {}, {}
+    for name in GRADED:   # one output on the host besides hsplit's (11 arms at 1024 would hold ~11 GB)
         o = ARMS[name](up(xh))
-        full[name] = ttnn.to_torch(o).reshape(-1, C)
+        y = ttnn.to_torch(o).reshape(-1, C)
         ttnn.deallocate(o)
-        rec[name] = grade(full[name][rows].float(), xr, ref)
-    rec["seed_equal"] = bool(torch.equal(full["hsplit"], full["seed"]))
-    rec["equal"] = {k: bool(torch.equal(full["hsplit"], full[k])) for k in GRADED[1:]}
-    rec["max_abs_seed_vs_hsplit"] = float((full["seed"].float() - full["hsplit"].float()).abs().max())
-    rec["frac_differ"] = float((full["seed"] != full["hsplit"]).float().mean())
-    full = None
+        rec[name] = grade(y[rows].float(), xr, ref)
+        if base is None:
+            base = y
+            continue
+        rec["equal"][name] = bool(torch.equal(base, y))
+        rec["max_abs_vs_hsplit"][name] = float((y.float() - base.float()).abs().max())
+        rec["frac_differ"][name] = float((y != base).float().mean())
+        y = None
+    rec["seed_equal"] = rec["equal"]["seed"]
+    base = None
     if not A.no_time:
         ms = {k: [] for k in ARMS}
         items = list(ARMS.items())
