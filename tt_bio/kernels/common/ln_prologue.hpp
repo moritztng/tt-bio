@@ -49,7 +49,13 @@
 // weights and sets HiFi4 here: at HiFi2 the full-precision LN operands lose low bits (update rel_rms vs float64 0.030
 // against 0.019 for ttnn.layer_norm, BH c_z 512, perf/kestrel/transos/ab.py).
 #ifndef LN_FIDELITY
+#ifdef UCK_CHLKC_MATH
 #define LN_FIDELITY MATH_FIDELITY
+#else
+// MATH_FIDELITY exists only on the math TRISC (jit_build genfiles); unpack and pack see the fidelity only in template
+// arguments whose MATH() bodies compile away, so any value works there.
+#define LN_FIDELITY MathFidelity::HiFi4
+#endif
 #endif
 // Per stage, each defaulting to LN_FIDELITY (same instructions unless a kernel sets one): LN_RFID the two row
 // reductions, whose srcB operand is the 1/K scaler (a power of two for K = 32 Kt, so its low mantissa bits are zero),
