@@ -403,10 +403,6 @@ TAIL_FORCE = os.environ.get("TT_BIO_TRIATT_TAIL")   # "1" / "0" overrides the `t
 # triatt_tail_wmc: core 0 reads Wo (and the bias rows) and multicasts them instead of every core reading them from
 # DRAM (Kestrel's c_z 512: 512 KB a core, ~56 MB a call on 110 cores), up to TAIL_WMC_MAX_ROWS output rows (B * S).
 TAIL_WMC_MAX_ROWS = 256 * 256
-# triatt_tail_kbw: under KB1 the projection takes TAIL_KBW K tiles per DST pass (0 = all of K) instead of one, so
-# the packer's float32 L1 accumulate runs Kt / TAIL_KBW times a strip instead of Kt. Blackhole only: the one-tile
-# form exists for the Wormhole fp32-DST K-block erratum. Not bit-identical (the float32 sum associates differently).
-TAIL_KBW = 0
 GOP_STATS = [0, 0]   # gated_out_proj served, declined (TAIL_STATS above is the head-major tail's)
 _TAIL_DIR = Path(__file__).resolve().parent / "kernels" / "triatt_tail"
 _TAIL_CACHE: dict = {}
@@ -517,17 +513,7 @@ def _tail_wmc(o, grid) -> bool:
     return grid[0] * grid[1] > 1 and rows <= TAIL_WMC_MAX_ROWS and lever("triatt_tail_wmc")
 
 
-def _tail_kbw(kt) -> int:
-    """K tiles per DST pass of the KB1 projection: 1, or with `triatt_tail_kbw` off Wormhole the largest divisor of
-    Kt up to TAIL_KBW (all of K at 0)."""
-    from .tenstorrent import is_wormhole, lever
-    if not (TAIL_KB1 and lever("triatt_tail_kbw")) or is_wormhole():
-        return 1
-    cap = TAIL_KBW or kt
-    return max(d for d in range(1, min(cap, kt) + 1) if kt % d == 0)
-
-
-def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, kbw=1):
+def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False):
     from .trimul_tail import _mcast_args
     B, kt, St = int(o.padded_shape[0]), int(o.padded_shape[1]), int(o.padded_shape[2]) // TILE
     nt = int(w.shape[-1]) // TILE
@@ -571,7 +557,7 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
     compute = ttnn.KernelDescriptor(
         kernel_source=str(_TAIL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nt, int(resid), TAIL_SIGPOLY, rne, _tail_dw(kt, nt), TAIL_KB1,
-                           int(brows is not None), int(g.dtype == ttnn.bfloat8_b), trans, TAIL_T_GRAN, kbw],
+                           int(brows is not None), int(g.dtype == ttnn.bfloat8_b), trans, TAIL_T_GRAN],
         runtime_args=cp, config=ccfg)
     cbs = [_tail_cb(0, core_grid, kt * nt), _tail_cb(1, core_grid, 2 * kt), _tail_cb(2, core_grid, 2 * kt, g.dtype),
            _tail_cb(4, core_grid, kt), _tail_cb(16, core_grid, (trans or 2) * nt)]
@@ -638,11 +624,11 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None):
     brows = _bias_rows(bias) if bias is not None else None
     key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
-           trans, _tail_wmc(o, grid), _tail_kbw(int(o.padded_shape[1])))
+           trans, _tail_wmc(o, grid))
     entry = _TAIL_CACHE.get(key)
     if entry is None:
         entry = _TAIL_CACHE[key] = _build_tail(o, g, w, out, ckc, grid, resid is not None, brows,
-                                               trans=trans, wmc=key[-2], kbw=key[-1])
+                                               trans=trans, wmc=key[-1])
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [o.buffer_address(), g.buffer_address(), w.buffer_address(),
                                   brows.buffer_address() if brows is not None else 0] + entry["mc"]
