@@ -1,5 +1,5 @@
 """dit_gres on Blackhole: the token DiT's two gated residuals `resid + gate * (x @ w)` in the projection's epilogue
-(tt_bio/mm_gres, fp32 SFPU epilogue), against today's path (DitLowp.linear writing bf16, then addcmul_at reading the
+(tt_bio/mm_gres, fp32 SFPU epilogue), against today's path (DitLowp.linear writing its out format, fp32 here, then addcmul_at reading the
 hoisted gate window in place). Kestrel's formats under BH_NORMAL_LEVERS: bf16 operands, HiFi2, fp32 accumulation, an
 fp32 stream, the gate a 768-column window of the hoisted [1, NP, 36864] fp32 gates shared by the M samples.
 
@@ -37,7 +37,7 @@ T._LEVERS = frozenset(opendde.BH_NORMAL_LEVERS) | {"dit_gres"}
 CKC = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
                                              fp32_dest_acc_en=True, packer_l1_acc=True)
 LP = T.dit_lowp(ttnn.float32, CKC)
-assert LP is not None and LP.k1 and LP.out == ttnn.bfloat16, LP
+assert LP is not None and LP.k1, LP   # LP.out is the stream format (fp32 here)
 SITES = {"o24": 768, "o32": 1024, "b48": 1536}
 gen = torch.Generator().manual_seed(0)
 
