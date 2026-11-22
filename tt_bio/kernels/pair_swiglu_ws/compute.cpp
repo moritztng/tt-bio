@@ -55,6 +55,10 @@
 // WS_HS_SEED (`ws_hsplit_seed`, in place of WS_RES32 on the later cores): the float32 partial is unpacked into dest
 // first and fc3 accumulates on it, so fc3 runs four output tiles a pass (RES32 needs four dest slots for two) and
 // there is no SFPU add. The same float32 sum in another order: not bit-identical.
+// WS_GRES (with WS_RESID + WS_RES32; Protenix's atom transition, `atom_gres`): the gated residual `z + t * g`. fc3
+// runs from zero, the float32 gate row tiles of c_31 (unpacked to dest, as the residual) multiply its unrounded fp32
+// result on the SFPU, then the residual is added as under WS_RES32: one float32 rounding each, as ttnn's fp32
+// addcmul. The sum is written over z only (no bf16 copy). The FPU multiply would read t through srcB truncated.
 // WS_RELU_BW (that Transition's backward to its normed input): ((x @ w1 + b1 > 0) * (dy @ w2t)) @ w3 with w12 =
 // [w1 | w2^T] and w3 = w1^T, the SwiGLU program with b1 seeding fc1, a step function for the silu, and fc2 reading
 // the cotangent dy (c_23, KT tiles a row) instead of x. The hidden pre-activation is recomputed, never stored.
@@ -290,6 +294,9 @@ void kernel_main() {
     constexpr uint32_t cb_res = 20;
 #endif
     constexpr uint32_t cb_x = 0, cb_w12 = 1, cb_w3 = 2, cb_gate = 3, cb_hid = 4, cb_out = 16;
+#ifdef WS_GRES
+    constexpr uint32_t cb_gres = 31;
+#endif
 #ifdef WS_RELU
     constexpr uint32_t cb_b1 = 21, cb_b3 = 22, W12 = NH;   // c_1 is w1 alone, [KT, NH]
 #else
@@ -554,7 +561,7 @@ void kernel_main() {
 #endif
 #endif
 #ifdef WS_L1ACC
-#ifdef WS_RESID
+#if defined(WS_RESID) && !defined(WS_GRES)
             mm_acc<NH, OG>(cb_hid, cb_w3, CT, c, cb_res, ri);
 #else
             mm_acc<NH, OG>(cb_hid, cb_w3, CT, c);
@@ -595,8 +602,24 @@ void kernel_main() {
             }
 #endif
 #endif
-#ifdef WS_RES32
+#ifdef WS_GRES
+            cb_wait_front(cb_gres, OG);
+            copy_tile_to_dst_init_short(cb_gres);
+            reconfig_data_format_srca(cb_gres);
+            for (uint32_t i = 0; i < OG; ++i) {
+                copy_tile(cb_gres, i, OG + i);
+            }
+            mul_binary_tile_init();
+            for (uint32_t i = 0; i < OG; ++i) {
+                mul_binary_tile(i, OG + i, i);
+            }
+            cb_pop_front(cb_gres, OG);
+            copy_tile_to_dst_init_short(cb_res);
+            reconfig_data_format_srca(cb_res);
+#elif defined(WS_RES32)
             copy_tile_to_dst_init_short_with_dt(cb_w3, cb_res);
+#endif
+#ifdef WS_RES32
             for (uint32_t i = 0; i < OG; ++i) {
                 copy_tile(cb_res, i, OG + i);
             }
@@ -613,7 +636,7 @@ void kernel_main() {
 #endif
             tile_regs_commit();
             cb_reserve_back(cb_out, OG);
-#if defined(WS_RES32) && !defined(WS_RES_NOCOPY)
+#if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
             cb_reserve_back(cb_outb, OG);
 #endif
 #ifdef WS_PB
@@ -630,13 +653,13 @@ void kernel_main() {
 #if defined(WS_Z8) || defined(WS_HS_OUT32)
             pack_reconfig_data_format(cb_hid);
 #endif
-#if defined(WS_RES32) && !defined(WS_RES_NOCOPY)
+#if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
             pack_reconfig_data_format(cb_outb);
             pack_tile_block(0, cb_outb, OG);
 #endif
             tile_regs_release();
             cb_push_back(cb_out, OG);
-#if defined(WS_RES32) && !defined(WS_RES_NOCOPY)
+#if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
             cb_push_back(cb_outb, OG);
 #endif
 #ifdef WS_PB

@@ -203,3 +203,41 @@ def test_atom_ws_transition_against_float64(F):
     print(f"atom_ws F {F}: equal {torch.equal(old, new)} rel_rms old {rel(old):.3e} new {rel(new):.3e} "
           f"max_err old {(old - ref).abs().max().item():.3e} new {(new - ref).abs().max().item():.3e}")
     assert rel(new) <= 1.1 * rel(old)
+
+
+@pytest.mark.skipif(not _device_available(), reason="needs a TT card and TT_VISIBLE_DEVICES pinned to it")
+@pytest.mark.parametrize("F", [1888, 7136])
+def test_atom_gres_against_float64(F):
+    """atom_gres (GATED): the transition's gated residual `a1 + t * g` inside the atom_ws program against today's
+    atom_ws program + fp32 addcmul, both graded against float64; the new error must not exceed 1.1x today's."""
+    from tt_bio import tenstorrent as T
+    from tt_bio.protenix import AtomTransformer, _Sig, _gated_residual
+    dev = T.get_device()
+    torch.manual_seed(F + 2)
+    M, C, Hd = 5, 128, 256
+    x, a1, g = torch.randn(M, F, C), torch.randn(M, F, C), torch.sigmoid(torch.randn(M, F, C))
+    w = {"ct.linear_nobias_a1.weight": torch.randn(Hd, C) / C ** 0.5,
+         "ct.linear_nobias_a2.weight": torch.randn(Hd, C) / C ** 0.5,
+         "ct.linear_nobias_b.weight": torch.randn(C, Hd) / Hd ** 0.5}                 # (out, in)
+    up = lambda t, d: ttnn.from_torch(t, dtype=d, layout=ttnn.TILE_LAYOUT, device=dev)  # noqa: E731
+    xb, gt = up(x, ttnn.bfloat16), up(g, ttnn.float32)
+    ckc = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
+                                                 fp32_dest_acc_en=True, packer_l1_acc=False)
+    at = types.SimpleNamespace(_mm16=True, _k1=True, compute_kernel_config=ckc, _w=w, dtype=ttnn.float32,
+                               device=dev)
+    for name in ("_w16", "_lin", "_transition", "_ws_parts"):
+        setattr(at, name, types.MethodType(getattr(AtomTransformer, name), at))
+    base = {"small_mm", "atom_mm16", "ws_l1acc", "atom_ws"}
+    with T.levers(base):
+        old = ttnn.to_torch(_gated_residual(up(a1, ttnn.float32), at._transition(xb, "ct."), _Sig((gt,)))).double()
+        assert at._transition(xb, "ct.", gres=(up(a1, ttnn.float32), gt)) is None     # lever off: composes
+    with T.levers(base | {"atom_gres"}):
+        new = ttnn.to_torch(at._transition(xb, "ct.", gres=(up(a1, ttnn.float32), gt))).double()
+    bf = lambda t: t.to(torch.bfloat16).double()                                     # noqa: E731
+    xd = bf(x)
+    h = torch.nn.functional.silu(xd @ bf(w["ct.linear_nobias_a1.weight"]).T) * (xd @ bf(w["ct.linear_nobias_a2.weight"]).T)
+    ref = a1.double() + (h @ bf(w["ct.linear_nobias_b.weight"]).T) * g.double()
+    rel = lambda a: ((a - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()   # noqa: E731
+    print(f"atom_gres F {F}: equal {torch.equal(old, new)} rel_rms old {rel(old):.3e} new {rel(new):.3e} "
+          f"max_err old {(old - ref).abs().max().item():.3e} new {(new - ref).abs().max().item():.3e}")
+    assert rel(new) <= 1.1 * rel(old)
