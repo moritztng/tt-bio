@@ -1870,6 +1870,19 @@ class DiffusionModule(_KeyedWeights):
             cache[key] = v
         return v
 
+    def _w_tt_lp_gate(self, Cc, group):
+        """`dit_mmgate`'s weight: the transition's a1 and a2 as `_w_tt_lp` rounds them, interleaved in column groups of
+        `group` (`mm_gate.interleave`), cached per block and group."""
+        from tt_bio import mm_gate
+        cache = self.__dict__.setdefault("_wc_dit_gate", {})
+        v = cache.get((Cc, group))
+        if v is None:
+            rd = lambda k: self._w[k].t().contiguous().float().to(torch.bfloat16)  # noqa: E731
+            v = ttnn.from_torch(mm_gate.interleave(rd(Cc + "linear_nobias_a1.weight"), rd(Cc + "linear_nobias_a2.weight"),
+                                                   group), layout=ttnn.TILE_LAYOUT, device=get_device(), dtype=self._dit_lp.w)
+            cache[(Cc, group)] = v
+        return v
+
     def _ln_dit(self, x, wkey, bkey=None):
         """Layer norm at the DiT dtype (used for the DiT-output layernorm_a when fp32)."""
         return ops.layer_norm(x, self._w_tt_dit(wkey, False, self.dtype),
@@ -2430,10 +2443,12 @@ class DiffusionModule(_KeyedWeights):
             ao = (attn if gres and apb.gres_hit else
                   gated(a_t, attn, 2 * _bi, A + "linear_a_last.weight", A + "linear_a_last.bias"))
             an2 = ctb_adaln(ao, s_t, dtype=ln_dt, s_terms=terms(2 * _bi + 1))
-            if lp:
+            bb = _T.dit_mmgate(an2, int(self._w[Cc + "linear_nobias_a1.weight"].shape[0]),
+                               lambda group, Cc=Cc: self._w_tt_lp_gate(Cc, group), lp) if lp else None
+            if bb is None and lp:
                 bb = ttnn.multiply(linlp(an2, Cc + "linear_nobias_a1.weight", ttnn.bfloat16, "silu"),
                                    linlp(an2, Cc + "linear_nobias_a2.weight", ttnn.bfloat16), dtype=lp.mid)
-            else:
+            elif bb is None:
                 bb = ttnn.multiply(linb(an2, Cc + "linear_nobias_a1.weight", act="silu"),
                                    linb(an2, Cc + "linear_nobias_a2.weight"))
             w_b = self._w_tt_lp(Cc + "linear_nobias_b.weight") if lp else wtt(Cc + "linear_nobias_b.weight")

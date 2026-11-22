@@ -932,6 +932,9 @@ _FAST_MODE = False
 #   trimul_t1_il4g  where trimul_t1_il4 cut the rows, the freed L1 takes wider channel groups (`trimul_tail.t1_regroup`):
 #                   fewer launches, xn read fewer times. Kestrel 256: 4 launches instead of 5. NOT bit-identical: the a
 #                   output differs from the plan's groups at 256 and 512 (b and g equal), 3.22 -> 3.13 ms a T1 call.
+#   dit_mmgate      the fp32 token DiT's transition hidden silu(x a1) * (x a2) as one gated minimal_matmul (`mm_gate`,
+#                   [a1 | a2] interleaved per half N block), in place of two linears and a multiply: the product comes
+#                   from the fp32 accumulator and is rounded to bf16 once. Not bit-identical (GATED), in no set.
 #   trimul_t2_wmc   the plain-form T2 reads Wp, gamma and beta on one core and multicasts them at `trimul_tail.T2_WMC_MAX_ROWS`
 #                   (Kestrel's c_z 512 up to 256 tokens: 1.30 -> 1.08 ms a call). Bit-identical.
 #   ws_hsplit_wmc   ws_hsplit's groups laid out as columns of n-row bands, so every core of a band row holds the same hidden
@@ -1063,7 +1066,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
-           "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt")
+           "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
+           "dit_mmgate")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1098,7 +1102,8 @@ UNGRADED_LEVERS = frozenset({"atom_ws", "trunk_trace", "triatt_tail_zt", "triatt
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
                              "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
-                             "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc"})
+                             "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
+                             "dit_mmgate"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3369,6 +3374,29 @@ _DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
 # shape but one (within 2 %), 0.081 -> 0.053 ms (o24), 0.093 -> 0.066 (b48) at 256, 0.324 -> 0.228 (b48) at 1024, against
 # today's projection + addcmul_at; float64 error 0.998-1.008x today's.
 _DIT_GRES_MM_BH = {(24, 24): (4, 4, 4, 1, 4), (32, 24): (4, 4, 4, 1, 4), (48, 24): (4, 4, 4, 1, 4)}
+
+
+DIT_MMGATE_STATS = [0, 0]   # served, declined
+
+
+def dit_mmgate(x, n, w12_for, lp):
+    """`silu(x @ a1) * (x @ a2)` at `lp.mid` as one `mm_gate` program (`dit_mmgate`), or None where it does not serve:
+    the lever off, no fp32-accumulating `lp`, no block config for the shape. `n` is a1's width; `w12_for(group)`
+    returns [a1 | a2] interleaved in column groups of `group` (`mm_gate.interleave`) at `lp.w`, on the device."""
+    if not lever("dit_mmgate") or lp is None or not lp.k1:
+        return None
+    from tt_bio import mm_gate
+    g = x.device().compute_with_storage_grid_size()
+    grid = (int(g.x), int(g.y))
+    cfg = mm_gate.config(x, 2 * n, int(x.padded_shape[-1]) // 32, grid, False)
+    out = None
+    if cfg is not None:
+        try:
+            out = mm_gate.gated(x, w12_for(cfg[2] // 2 * 32), cfg, lp.ckc, grid, out_dtype=lp.mid)
+        except RuntimeError:   # a block the program cannot place at this shape: the linears serve it
+            out = None
+    DIT_MMGATE_STATS[0 if out is not None else 1] += 1
+    return out
 
 
 def dit_gres_mm(x, w, gate, resid, ckc, k1):
