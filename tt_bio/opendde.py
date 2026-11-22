@@ -650,8 +650,8 @@ BH_S3 = frozenset({"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_
 BH_S5 = BH_S3 | {"small_mm"}
 # Stack S6 candidate (GATED, Blackhole normal only, graded as one stack): S5 plus the conditioned pair kept on the chip
 # row-blocked (pz_rows_dev), the DiT gate on the fused q|k|v projection (apb_qkvg), the fp32 atom AdaLN as one program
-# (atom_adaln32) and the atom transition as one program (atom_ws). dit_q128 rides BH_DIT (outputs equal).
-BH_S6 = BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32", "atom_ws"}
+# (atom_adaln32). dit_q128 rides BH_DIT (outputs equal). atom_ws is out: 1.51x today's error vs float64 (rule 1.1x).
+BH_S6 = BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32"}
 # The atom transformer in its key frame (bit-identical by construction: masked keys, dropped queries; kestrel-wc-atomtx).
 BH_ATOM = frozenset({"atom_frame"})
 # Bit-identical, 256 tokens only: trimul_t1_il4 moves T1 rows between cores (balance_split's 10 % rule fires it at 256,

@@ -283,7 +283,7 @@ def test_protenix_family_normal_set():
     assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16"}) | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc"} | BH_DIT | BH_TRUNK | BH_S6 | BH_ATOM
     assert BH_S3 == {"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_groups", "ws_hsplit"}
     assert BH_S5 == BH_S3 | {"small_mm"}
-    assert BH_S6 == BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32", "atom_ws"}
+    assert BH_S6 == BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32"}
     # Normal trunk at HiFi3 on both chips: HiFi2 put BH 9W3L in a low-ipTM mode.
     assert "trunk_hifi3" in BH_NORMAL_LEVERS and "trunk_hifi2" not in BH_NORMAL_LEVERS | DDE
     assert BH_NORMAL_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
