@@ -3355,8 +3355,10 @@ _DIT_STEP_MM = {(True, 24, 96): (4, 1, 16, 1, 4), (True, 24, 48): (4, 1, 8, 1, 4
 _DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
 # Blackhole, fp32 accumulation only (the fp32 stream's SFPU epilogue): (K tiles, N tiles) -> block. The attention's
 # output projection (K 24 plain, 32 on padded head lanes) and the transition's b (K 48) at c_a 768; K block 2 as
-# _DIT_STEP_MM_BH (no wrong element there). PROVISIONAL until the qb2 sweep (perf/kestrel/wcdres) replaces them.
-_DIT_GRES_MM_BH = {(24, 24): (4, 2, 4, 1, 4), (32, 24): (4, 2, 4, 1, 4), (48, 24): (4, 2, 4, 1, 4)}
+# 8 blocks swept (perf/kestrel/wcdres/unit.py, qb2 c1, 5 samples x 256/512/1024 tokens): (4, 4, 4, 1, 4) fastest at every
+# shape but one (within 2 %), 0.081 -> 0.053 ms (o24), 0.093 -> 0.066 (b48) at 256, 0.324 -> 0.228 (b48) at 1024, against
+# today's projection + addcmul_at; float64 error 0.998-1.008x today's.
+_DIT_GRES_MM_BH = {(24, 24): (4, 4, 4, 1, 4), (32, 24): (4, 4, 4, 1, 4), (48, 24): (4, 4, 4, 1, 4)}
 
 
 def dit_gres_mm(x, w, gate, resid, ckc, k1):

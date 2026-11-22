@@ -148,6 +148,7 @@ def main():
             "marks": [(w, round(t - t0, 4)) for w, t in marks.ev],
             "plddt": metrics.get("plddt"), "tokens": metrics.get("n_tokens"),
             "coords_sha256": hashlib.sha256(c.numpy().tobytes()).hexdigest() if c is not None else None,
+            "dit_gres": list(getattr(sys.modules.get("tt_bio.tenstorrent"), "DIT_GRES_STATS", []) or []),
             "sha": sha}) + "\n")
         log.flush()
 

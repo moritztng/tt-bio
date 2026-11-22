@@ -13,7 +13,7 @@ case $CHIP in 0|2) ;; *) echo "chip $CHIP refused (1 sags under load, 3 is the f
 umask 077; mkdir -p "$OUT"
 say(){ echo "$(date -u +%FT%TZ) $*" >> "$OUT/run.log"; }
 for i in $(seq 1 900); do
-  read S E < <(python3 $B add $OWNER $CHIP ${BOOK_S:-3600} --note "kestrel-wc-apb $LEVER fold A/B")
+  read S E < <(python3 $B add $OWNER $CHIP ${BOOK_S:-3600} --note "${FOLD_NOTE:-kestrel-wc-apb} $LEVER fold A/B")
   [ "$S" -le "$(date +%s)" ] && ! fuser /dev/tenstorrent/$CHIP >/dev/null 2>&1 && break
   sleep 60
 done
@@ -22,7 +22,7 @@ if [ -n "${GATE:-}" ]; then
   g=$(bash -c "$GATE" 2>&1); rc=$?; say "gate rc=$rc $g"
   [ $rc -eq 0 ] || { python3 $B rm $OWNER >/dev/null; say "DONE (gate closed)"; exit 0; }
 fi
-export TT_BIO_LEASE_HOLDER=worker:kestrel-wc-apb
+export TT_BIO_LEASE_HOLDER=${LEASE_HOLDER:-worker:kestrel-wc-apb}
 for spec in $SPECS; do
   S=${spec%%:*}; r=${spec#*:}; J=${r%%:*}; ARMS=${r#*:}; i=0
   for arm in ${ARMS//,/ }; do
