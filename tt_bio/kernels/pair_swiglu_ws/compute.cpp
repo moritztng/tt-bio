@@ -10,8 +10,8 @@
 // The gate, the hidden and the output are bf16; x and the weights are bf16 or bfp8, each CB in its own format, and
 // srcA / srcB are reconfigured at every phase change. SW = 4 hidden tiles per fc1/fc2 pass, fc3 in groups of 4 output tiles
 // (one fp32 dest half each), so c_z = 256 (CT = 8) runs two fc3 groups per row tile.
-// WS_NO_{FC12,SILU,GATE,FC3} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py); the output
-// is then wrong by design. No production call sets them.
+// WS_NO_{FC12,SILU,GATE,FC3,LN} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py,
+// perf/kestrel/hsplit2/attr.py), on the math-thread and the WS_PACK_SILU paths alike; the output is then wrong by design. No production call sets them.
 // WS_RNE (not with WS_PACK_SILU): fc2's fp32 result is rounded to bf16 nearest-even in dest before the gate multiply
 // moves it to srcB, where the FPU reads it truncated. ttnn's linear rounds a2 before its multiply, so this matches the
 // four-program path (atom_ws; float64 test). The packs already round on Blackhole: rounding before them changed nothing.
@@ -52,6 +52,9 @@
 // for the next core. The first core (WS_LN + WS_RES_X: seeded with the raw x) pops each normed row only after its
 // writer's token in c_29 says the row was relayed. Later cores take the partial as WS_RESID + WS_RES32 + WS_RES_NOCOPY
 // (float32 c_20 unpacked to dest, SFPU add); the last one packs bf16, the transition's only rounding.
+// WS_HS_SEED (`ws_hsplit_seed`, in place of WS_RES32 on the later cores): the float32 partial is unpacked into dest
+// first and fc3 accumulates on it, so fc3 runs four output tiles a pass (RES32 needs four dest slots for two) and
+// there is no SFPU add. The same float32 sum in another order: not bit-identical.
 // WS_RELU_BW (that Transition's backward to its normed input): ((x @ w1 + b1 > 0) * (dy @ w2t)) @ w3 with w12 =
 // [w1 | w2^T] and w3 = w1^T, the SwiGLU program with b1 seeding fc1, a step function for the silu, and fc2 reading
 // the cotangent dy (c_23, KT tiles a row) instead of x. The hidden pre-activation is recomputed, never stored.
@@ -171,9 +174,11 @@ void fc1_gate(uint32_t j) {
     mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
     reconfig_data_format(cb_w12, cb_x);
     tile_regs_acquire();
+#ifndef WS_NO_FC12
     for (uint32_t k = 0; k < KT; ++k) {
         matmul_block(cb_x, cb_w12, k, k * 2 * NH + j, 0, false, SW, 1, KT);
     }
+#endif
 #endif
     tile_regs_commit();
     cb_reserve_back(cb_gate, SW);
@@ -333,7 +338,11 @@ void kernel_main() {
         constexpr bool keep_x = false;
 #endif
         auto pack_x = [](uint32_t i) { pack_tile<true>(0, cb_x, i); };
-#ifdef WS_RMS
+#if defined(WS_NO_LN)   // attribution only: the raw row is consumed, c_0 is pushed unwritten
+        cb_wait_front(LnCbs::x, LnCbs::Kt);
+        if constexpr (!keep_x) cb_pop_front(LnCbs::x, LnCbs::Kt);
+        (void)pack_x;
+#elif defined(WS_RMS)
         ln_prologue::rms_norm_row<LnCbs, decltype(pack_x), keep_x>(cb_x, pack_x);
 #else
         ln_prologue::layer_norm_row<LnCbs, decltype(pack_x), keep_x>(cb_x, pack_x);
@@ -365,12 +374,15 @@ void kernel_main() {
             mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
             reconfig_data_format(cb_w12, cb_x);
             tile_regs_acquire();
+#ifndef WS_NO_FC12
             for (uint32_t k = 0; k < KT; ++k) {
                 matmul_block(cb_x, cb_w12, k, k * 2 * NH + NH + j, 0, false, SW, 1, KT);
             }
+#endif
             cb_wait_front(cb_gate, SW);
             reconfig_data_format_srca(cb_w12, cb_gate);
 #endif
+#ifndef WS_NO_GATE
             UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                 false, false, cb_gate)));
             MATH((llk_math_eltwise_binary_init<ELWMUL, NONE, mul_fidelity, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
@@ -380,6 +392,7 @@ void kernel_main() {
                 MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, mul_fidelity,
                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gate, cb_gate, i, true)));
             }
+#endif
             cb_pop_front(cb_gate, SW);
             tile_regs_commit();
             cb_reserve_back(cb_hid, SW);
@@ -565,7 +578,15 @@ void kernel_main() {
             mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
             reconfig_data_format(cb_w3, cb_hid);
 #endif
-#if defined(WS_RESID) && !defined(WS_RES32)
+#if defined(WS_HS_SEED)
+            // the previous cores' float32 partial straight into dest (c_20 is UnpackToDestFp32), fc3 accumulating on it
+            copy_tile_to_dst_init_short_with_dt(cb_w3, cb_res);
+            for (uint32_t i = 0; i < OG; ++i) {
+                copy_tile(cb_res, i, i);
+            }
+            mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
+            reconfig_data_format(cb_w3, cb_hid);
+#elif defined(WS_RESID) && !defined(WS_RES32)
             seed_res<OG>(cb_res, cb_hid, cb_w3, NH, ri);
 #endif
 #ifndef WS_NO_FC3

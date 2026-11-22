@@ -134,6 +134,17 @@ def test_hsplit_plan_fits_kestrel_transition(monkeypatch, budget, dr):
     assert all(W._hs_role_bytes(r, 16, 16, 16, ttnn.bfloat8_b, dx, dp) <= budget for r in ("mid", "last"))
 
 
+@pytest.mark.parametrize("budget", [1242496, 1186110])
+def test_hsplit_seed_plan_keeps_both_rings_double(monkeypatch, budget):
+    # ws_hsplit_seed: a mid core's float32 out goes two 4-tile passes deep (16 KB more); the c_0 and partial rings stay
+    # two rows deep on both chips, so the lever moves no ring depth.
+    monkeypatch.setattr(W, "_ln_budget", lambda t1=False: budget)
+    plan, seeded = W._hs_plan(16, 16, 16, ttnn.bfloat8_b), W._hs_plan(16, 16, 16, ttnn.bfloat8_b, seed=True)
+    assert seeded == plan and plan[:2] == (2, 2)
+    assert (W._hs_role_bytes("mid", 16, 16, 16, ttnn.bfloat8_b, 2, 2, seed=True)
+            - W._hs_role_bytes("mid", 16, 16, 16, ttnn.bfloat8_b, 2, 2)) == 4 * 4096
+
+
 def test_hsplit_eligible_on_kestrel_transition(monkeypatch):
     # hsplit_eligible budgets its own roles: the single-chunk kernel's LN budget (a 16-tile chunk plus the prologue,
     # over budget) must not veto it. The 2026-11-18 module A/B declined at every N on exactly that.
