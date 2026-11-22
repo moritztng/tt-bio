@@ -400,6 +400,9 @@ TAIL_KB1 = int(os.environ.get("TT_BIO_TRIATT_TAIL_KB1", "1"))
 TAIL_T = os.environ.get("TT_BIO_TRIATT_TAIL_T")   # "1" / "0" overrides the per-arch default
 TAIL_T_GRAN = 4   # sums per DEST batch, as pair_transpose_add
 TAIL_FORCE = os.environ.get("TT_BIO_TRIATT_TAIL")   # "1" / "0" overrides the `triatt_tail` lever
+# triatt_tail_wmc: core 0 reads Wo (and the bias rows) and multicasts them instead of every core reading them from
+# DRAM (Kestrel's c_z 512: 512 KB a core, ~56 MB a call on 110 cores), up to TAIL_WMC_MAX_ROWS output rows (B * S).
+TAIL_WMC_MAX_ROWS = 256 * 256
 GOP_STATS = [0, 0]   # gated_out_proj served, declined (TAIL_STATS above is the head-major tail's)
 _TAIL_DIR = Path(__file__).resolve().parent / "kernels" / "triatt_tail"
 _TAIL_CACHE: dict = {}
@@ -503,20 +506,29 @@ def _tail_dw(kt, nt):
     return next(d for d in (4, 2, 1) if kt % d == 0 and nt % d == 0)
 
 
-def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0):
+def _tail_wmc(o, grid) -> bool:
+    """The `triatt_tail_wmc` lever, for at most TAIL_WMC_MAX_ROWS output rows on a multi-core grid."""
+    from .tenstorrent import lever
+    rows = int(o.padded_shape[0]) * int(o.padded_shape[2])
+    return grid[0] * grid[1] > 1 and rows <= TAIL_WMC_MAX_ROWS and lever("triatt_tail_wmc")
+
+
+def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False):
+    from .trimul_tail import _mcast_args
     B, kt, St = int(o.padded_shape[0]), int(o.padded_shape[1]), int(o.padded_shape[2]) // TILE
     nt = int(w.shape[-1]) // TILE
     nu = B * St // trans if trans else B * St   # trans = R: a unit is an R x 32 block, R row tiles
     sub = trans or 1
     gx, gy = grid
     ncores = gx * gy
+    mc, sems = _mcast_args(o.device(), gx, gy) if wmc else ([], [])
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     u0 = 0
     for c in range(ncores):
         n = nu // ncores + (c < nu % ncores)
         x_, y_ = c % gx, c // gx
-        rd[x_][y_] = [u0 * sub, n * sub]
+        rd[x_][y_] = [u0 * sub, n * sub] + [int(c == 0)] * wmc
         wr[x_][y_] = [u0 * sub, n * sub]
         cp[x_][y_] = [n * sub]
         u0 += n
@@ -526,8 +538,8 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0):
         kernel_source=str(_TAIL_DIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nt, St, int(_g3d(o, g)), int(brows is not None), int(trans)]
         + acc(o) + acc(g) + acc(w) + acc(brows if brows is not None else w),
-        defines=[("GP", "1")] * _gp(o, g),
-        runtime_args=rd, common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor())
+        defines=[("GP", "1")] * _gp(o, g) + [("TAILMC", "1")] * wmc,
+        runtime_args=rd, common_runtime_args=[0] * (4 + len(mc)), config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(_TAIL_DIR / ("writer_t.cpp" if trans else "writer.cpp")), source_type=src,
         core_ranges=core_grid,
@@ -559,7 +571,7 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0):
         cbs.append(_tail_cb(7, core_grid, nt))
     elif resid:
         cbs.append(_tail_cb(5, core_grid, nt))
-    return {"kernels": [reader, writer, compute], "cbs": cbs}
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "mc": mc, "sems": sems}
 
 
 def _tail_t_rows(o, w, z, bias) -> int:
@@ -612,16 +624,16 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None):
     brows = _bias_rows(bias) if bias is not None else None
     key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
-           trans)
+           trans, _tail_wmc(o, grid))
     entry = _TAIL_CACHE.get(key)
     if entry is None:
         entry = _TAIL_CACHE[key] = _build_tail(o, g, w, out, ckc, grid, resid is not None, brows,
-                                               trans=trans)
+                                               trans=trans, wmc=key[-1])
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [o.buffer_address(), g.buffer_address(), w.buffer_address(),
-                                  brows.buffer_address() if brows is not None else 0]
+                                  brows.buffer_address() if brows is not None else 0] + entry["mc"]
     writer.common_runtime_args = [out.buffer_address()]
-    pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=[], cbs=entry["cbs"])
+    pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
     ref = None if resid_t is not None else _tail_check_ref(o, g, w, resid, bias)
     ttnn.generic_op([o, g, w, out], pd)
     if ref is not None:
