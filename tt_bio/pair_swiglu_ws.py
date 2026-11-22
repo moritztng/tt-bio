@@ -288,7 +288,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
 
 
 def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_poly=None, ln=None, l1acc=False,
-                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None, out32=False):
+                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None, out32=False, rne=False):
     """`fc3(silu(x @ w1) * (x @ w2))` for a TILE `x` [..., C]; a new bfloat16 DRAM tensor [..., C_out], float32
     with `out32` (fc3's fp32 dest packed unrounded, WS_HS_OUT32's pack; not with `resid`).
 
@@ -315,7 +315,9 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     `rows` = `row_list(...)`: only those row tiles are computed and written, every other row tile of the output keeps
     what it held. Each row tile's result is the one the full call writes, bit for bit.
     `resid_src` (with `resid`): the residual is read from `resid_src`, a tensor of `resid`'s form, and `resid` is only
-    written: `resid = resid_src + f(x)` out of place."""
+    written: `resid = resid_src + f(x)` out of place.
+    `rne`: the gate and the hidden are rounded to nearest-even before their bf16 packs, which truncate otherwise
+    (WS_RNE). Off by default, so every existing caller is unchanged."""
     if resid is not None:
         defines = tuple(defines) + (("WS_RESID", "1"),)
     if resid2 is not None:
@@ -330,6 +332,8 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         ln = (ln[0], ln[0], ln[2])   # the reader loads a beta either way; the RMS prologue never reads it
         defines = tuple(defines) + (("WS_RMS", "1"),)
     assert resid_src is None or resid is not None
+    if rne:
+        defines = tuple(defines) + (("WS_RNE", "1"),)
     if out32:
         assert resid is None
         defines = tuple(defines) + (("WS_HS_OUT32", "1"),)

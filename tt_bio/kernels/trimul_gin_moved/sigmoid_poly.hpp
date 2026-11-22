@@ -165,6 +165,12 @@ ALWI void silu_poly_v_tile_pack(uint32_t idst) {
     PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_sig_rows_<V, true>(); }, idst, (int)VectorMode::RC)));
 }
+
+// round_bf16_rne_tile issued by the packer thread on the dest half it holds (pair_swiglu_ws's WS_RNE gate).
+ALWI void round_bf16_rne_tile_pack(uint32_t idst) {
+    PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
+        ckernel::sfpu::_round_bf16_rne_<8>, idst, (int)VectorMode::RC)));
+}
 #endif
 
 ALWI void round_bf16_rne_tile(uint32_t idst) {
