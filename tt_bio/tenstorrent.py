@@ -3353,6 +3353,31 @@ _DIT_STEP_MM = {(True, 24, 96): (4, 1, 16, 1, 4), (True, 24, 48): (4, 1, 8, 1, 4
 # (`dit_qkvf`: 16 heads x 64 lanes = K 32 tiles at c_s 768), which _DIT_STEP_MM never measured. fp32 accumulation
 # only: under bf16 accumulation the fused projection loses to ttnn.linear at 17 row tiles (perf/spd/bg_gres_check.py).
 _DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
+# Blackhole, fp32 accumulation only (the fp32 stream's SFPU epilogue): (K tiles, N tiles) -> block. The attention's
+# output projection (K 24 plain, 32 on padded head lanes) and the transition's b (K 48) at c_a 768; K block 2 as
+# _DIT_STEP_MM_BH (no wrong element there). PROVISIONAL until the qb2 sweep (perf/kestrel/wcdres) replaces them.
+_DIT_GRES_MM_BH = {(24, 24): (4, 2, 4, 1, 4), (32, 24): (4, 2, 4, 1, 4), (48, 24): (4, 2, 4, 1, 4)}
+
+
+def dit_gres_mm(x, w, gate, resid, ckc, k1):
+    """`resid + gate * (x @ w)` as one mm_gres matmul (`dit_gres`), or None where it does not serve: the lever off, no
+    measured block for the shape (Blackhole: fp32 accumulation only), a gate the kernel cannot read in place, a
+    residual whose rows are not x's. `gate` is a tensor or a `_ColWin`, with x's rows or one sample's rows shared by
+    every sample of a sample-batched x."""
+    if not lever("dit_gres"):
+        return None
+    kt, nt = int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32
+    blk = _DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (_DIT_GRES_MM_BH.get((kt, nt)) if k1 else None)
+    if blk is None:
+        return None
+    from tt_bio import mm_gres
+    try:
+        out = mm_gres.matmul_gate_add(x, w, None, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, blk,
+                                      COMPUTE_GRID_MAIN, ckc)
+    except RuntimeError:   # a block the program cannot place at this shape: today's path serves it
+        out = None
+    DIT_GRES_STATS[0 if out is not None else 1] += 1
+    return out
 # Blackhole, fp32 accumulation only (K block 2 has no wrong pixel there): (K tiles, N tiles) -> ((min M tiles, block),
 # ...), the last row whose M floor the call reaches serves. Fastest arm per M on a 768-wide token DiT, 5 samples of
 # 512 / 1024 / 2048 rows (op_probe mm16, qb2 dlin-1118T1050); a shape or M where no arm beat ttnn's program keeps
@@ -14583,7 +14608,7 @@ class AttentionPairBias(Module):
             qkv = lp.linear(s, qkvg[0], qkvg[1], dtype=lp.qkv)
             o = self._qkvf(qkv, z, int(qkv.shape[-2]), bias_precomputed, seq_mask, qkvg=True)
             if o is not None:
-                return self._gate_out(s, o[0], cat_w, gated=o[1])
+                return self._gate_out(s, o[0], cat_w, gres, gated=o[1])
             raise AssertionError("apb_qkvg: _qkvf declined a call _qkvg_weights accepted")
         if not self.atom_level:
             qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
@@ -14960,23 +14985,11 @@ class AttentionPairBias(Module):
         return ttnn.linear(s, g_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
 
     def _gres(self, o, o_weight, gres, ckc, k1):
-        """`resid + gate * (o @ o_weight)` as one mm_gres matmul (`dit_gres`, Wormhole token DiT), or None where it
-        does not serve: no measured block for the shape, a gate window the kernel cannot read in place, a residual
-        whose rows are not o's."""
-        if gres is None or self.atom_level or not (lever("dit_gres") and is_wormhole()):
+        """`resid + gate * (o @ o_weight)` through `dit_gres_mm` on the token DiT, or None where it does not serve."""
+        if gres is None or self.atom_level:
             return None
-        resid, gate = gres
-        blk = _DIT_GRES_MM.get((bool(k1), int(o_weight.padded_shape[-2]) // 32, int(o_weight.padded_shape[-1]) // 32))
-        if blk is None:
-            return None
-        from tt_bio import mm_gres
-        try:
-            out = mm_gres.matmul_gate_add(o, o_weight, None, tuple(gate) if isinstance(gate, _ColWin) else gate,
-                                          resid, blk, COMPUTE_GRID_MAIN, ckc)
-        except RuntimeError:   # a block the program cannot place at this shape: today's path serves it
-            out = None
+        out = dit_gres_mm(o, o_weight, gres[1], gres[0], ckc, k1)
         self.gres_hit = out is not None
-        DIT_GRES_STATS[0 if self.gres_hit else 1] += 1
         return out
 
     def _gate_out(self, s, o, cat_w, gres=None, g=None, gated=False):
@@ -14987,7 +15000,9 @@ class AttentionPairBias(Module):
             lp, lw = self._lp
             g_weight, o_weight = cat_w or (lw["g_weight"], lw["o_weight"])
             if gated:  # apb_qkvg: o is already o * sigmoid(s W_g) at lp.mid
-                x = lp.linear(o, o_weight, dtype=lp.out)
+                x = self._gres(o, o_weight, gres, lp.ckc, lp.k1)
+                if x is None:
+                    x = lp.linear(o, o_weight, dtype=lp.out)
                 ttnn.deallocate(o)
                 return x
             # The gate is written at o's format: a multiply whose b carries a fused sigmoid is wrong on

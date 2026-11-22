@@ -2401,6 +2401,12 @@ class DiffusionModule(_KeyedWeights):
         wide = self._dit_shoist(s_t) if _T.lever("dit_shoist") else None
         W = lambda t, j: _T._ColWin(t, j * 768, 768)  # noqa: E731
 
+        # dit_gres: with the gates hoisted, both gated residuals run in their projection's epilogue (mm_gres), the
+        # attention's through apb's gres, the transition's here; where it declines the addcmul below serves.
+        gres = wide is not None and _T.lever("dit_gres")
+        ckc_b = lp.ckc if lp else ckc
+        k1_b = lp.k1 if lp else bool(getattr(ckc, "fp32_dest_acc_en", False))
+
         def gated(x, y, j, wk, bk):
             out = _T._win_addcmul(x, y, W(wide[2], j)) if wide else None
             if out is None and _T.lever("dit_mod16") and x.dtype == ttnn.bfloat16:
@@ -2414,11 +2420,12 @@ class DiffusionModule(_KeyedWeights):
             terms = (lambda j: _T._SigTerms((W(wide[0], j), W(wide[1], j)))) if wide else (lambda j: None)
             b = adaln_a(a_t, s_t, dtype=ln_dt, s_terms=terms(2 * _bi))
             bias_dev = _T.host_unpark(bias)
-            attn = apb(b, bias_dev, bias_precomputed=True)
+            attn = apb(b, bias_dev, bias_precomputed=True, gres=(a_t, W(wide[2], 2 * _bi)) if gres else None)
             if bias_dev is not bias:
                 ttnn.deallocate(bias_dev)
             dram_peak(f"dit[M={a_t.shape[0]}] block {_bi}")
-            ao = gated(a_t, attn, 2 * _bi, A + "linear_a_last.weight", A + "linear_a_last.bias")
+            ao = (attn if gres and apb.gres_hit else
+                  gated(a_t, attn, 2 * _bi, A + "linear_a_last.weight", A + "linear_a_last.bias"))
             an2 = ctb_adaln(ao, s_t, dtype=ln_dt, s_terms=terms(2 * _bi + 1))
             if lp:
                 bb = ttnn.multiply(linlp(an2, Cc + "linear_nobias_a1.weight", ttnn.bfloat16, "silu"),
@@ -2426,9 +2433,11 @@ class DiffusionModule(_KeyedWeights):
             else:
                 bb = ttnn.multiply(linb(an2, Cc + "linear_nobias_a1.weight", act="silu"),
                                    linb(an2, Cc + "linear_nobias_a2.weight"))
-            a_t = gated(ao, linlp(bb, Cc + "linear_nobias_b.weight", lp.out) if lp
-                        else linb(bb, Cc + "linear_nobias_b.weight"), 2 * _bi + 1,
-                        Cc + "linear_s.weight", Cc + "linear_s.bias")
+            w_b = self._w_tt_lp(Cc + "linear_nobias_b.weight") if lp else wtt(Cc + "linear_nobias_b.weight")
+            a_t = _T.dit_gres_mm(bb, w_b, W(wide[2], 2 * _bi + 1), ao, ckc_b, k1_b) if gres else None
+            if a_t is None:
+                a_t = gated(ao, lp.linear(bb, w_b, dtype=lp.out) if lp else linb(bb, Cc + "linear_nobias_b.weight"),
+                            2 * _bi + 1, Cc + "linear_s.weight", Cc + "linear_s.bias")
         if wide:
             for t in wide:
                 ttnn.deallocate(t)
