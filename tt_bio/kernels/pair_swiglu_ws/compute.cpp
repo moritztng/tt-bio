@@ -10,7 +10,7 @@
 // The gate, the hidden and the output are bf16; x and the weights are bf16 or bfp8, each CB in its own format, and
 // srcA / srcB are reconfigured at every phase change. SW = 4 hidden tiles per fc1/fc2 pass, fc3 in groups of 4 output tiles
 // (one fp32 dest half each), so c_z = 256 (CT = 8) runs two fc3 groups per row tile.
-// WS_NO_{FC12,SILU,GATE,FC3} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py,
+// WS_NO_{FC12,SILU,GATE,FC3,LN} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py,
 // perf/kestrel/hsplit2/attr.py), on the math-thread and the WS_PACK_SILU paths alike; the output is then wrong by design. No production call sets them.
 // WS_LN (the `ws_ln` lever): the caller's LayerNorm runs here instead, per row tile, from the raw x in c_5 into
 // c_0 (kernels/common/ln_prologue.hpp, shared with trimul T1/T2), so the normalised x never goes to DRAM.
@@ -335,7 +335,11 @@ void kernel_main() {
         constexpr bool keep_x = false;
 #endif
         auto pack_x = [](uint32_t i) { pack_tile<true>(0, cb_x, i); };
-#ifdef WS_RMS
+#if defined(WS_NO_LN)   // attribution only: the raw row is consumed, c_0 is pushed unwritten
+        cb_wait_front(LnCbs::x, LnCbs::Kt);
+        if constexpr (!keep_x) cb_pop_front(LnCbs::x, LnCbs::Kt);
+        (void)pack_x;
+#elif defined(WS_RMS)
         ln_prologue::rms_norm_row<LnCbs, decltype(pack_x), keep_x>(cb_x, pack_x);
 #else
         ln_prologue::layer_norm_row<LnCbs, decltype(pack_x), keep_x>(cb_x, pack_x);
