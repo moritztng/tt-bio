@@ -1520,7 +1520,7 @@ class AtomTransformer(_KeyedWeights, Module):
         a1 = _gated_residual(a, attn, gate)
         an = self._adaln(a1, s, ctb + "adaln.", t.get("ctb"), dtype=lo)
         cg = t["cg"] if t else self._lin(s, ctb + "linear_s.weight", ctb + "linear_s.bias")
-        if isinstance(cg, _Sig) and _T.lever("atom_gres"):
+        if isinstance(cg, _Sig):
             a2 = self._transition(an, ctb, gres=(a1, cg[0]))
             if a2 is not None:
                 return a2
@@ -1536,7 +1536,8 @@ class AtomTransformer(_KeyedWeights, Module):
         same program (WS_GRES: fp32 SFPU multiply and add, as the fp32 addcmul), written over a1, which is returned;
         None when the fused program cannot serve, before anything ran, and the caller composes it."""
         if gres is not None:
-            if not (_T.lever("atom_ws") and an.dtype == ttnn.bfloat16 and self.dtype == ttnn.float32):
+            if not (_T.lever("atom_gres") and _T.lever("atom_ws") and an.dtype == ttnn.bfloat16
+                    and self.dtype == ttnn.float32):
                 return None
             parts = self._ws_parts(ctb)
             acc = _T.lever("ws_l1acc")
