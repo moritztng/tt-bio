@@ -10,8 +10,8 @@
 // The gate, the hidden and the output are bf16; x and the weights are bf16 or bfp8, each CB in its own format, and
 // srcA / srcB are reconfigured at every phase change. SW = 4 hidden tiles per fc1/fc2 pass, fc3 in groups of 4 output tiles
 // (one fp32 dest half each), so c_z = 256 (CT = 8) runs two fc3 groups per row tile.
-// WS_NO_{FC12,SILU,GATE,FC3} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py); the output
-// is then wrong by design. No production call sets them.
+// WS_NO_{FC12,SILU,GATE,FC3} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py,
+// perf/kestrel/hsplit2/attr.py), on the math-thread and the WS_PACK_SILU paths alike; the output is then wrong by design. No production call sets them.
 // WS_LN (the `ws_ln` lever): the caller's LayerNorm runs here instead, per row tile, from the raw x in c_5 into
 // c_0 (kernels/common/ln_prologue.hpp, shared with trimul T1/T2), so the normalised x never goes to DRAM.
 // WS_RMS with it: the norm is an RMSNorm (RFdiffusion3's pair Transition); the beta CB is loaded and unused.
@@ -171,9 +171,11 @@ void fc1_gate(uint32_t j) {
     mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
     reconfig_data_format(cb_w12, cb_x);
     tile_regs_acquire();
+#ifndef WS_NO_FC12
     for (uint32_t k = 0; k < KT; ++k) {
         matmul_block(cb_x, cb_w12, k, k * 2 * NH + j, 0, false, SW, 1, KT);
     }
+#endif
 #endif
     tile_regs_commit();
     cb_reserve_back(cb_gate, SW);
@@ -362,12 +364,15 @@ void kernel_main() {
             mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
             reconfig_data_format(cb_w12, cb_x);
             tile_regs_acquire();
+#ifndef WS_NO_FC12
             for (uint32_t k = 0; k < KT; ++k) {
                 matmul_block(cb_x, cb_w12, k, k * 2 * NH + NH + j, 0, false, SW, 1, KT);
             }
+#endif
             cb_wait_front(cb_gate, SW);
             reconfig_data_format_srca(cb_w12, cb_gate);
 #endif
+#ifndef WS_NO_GATE
             UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                 false, false, cb_gate)));
             MATH((llk_math_eltwise_binary_init<ELWMUL, NONE, mul_fidelity, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
@@ -377,6 +382,7 @@ void kernel_main() {
                 MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, mul_fidelity,
                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gate, cb_gate, i, true)));
             }
+#endif
             cb_pop_front(cb_gate, SW);
             tile_regs_commit();
             cb_reserve_back(cb_hid, SW);
