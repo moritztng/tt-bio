@@ -9,7 +9,13 @@
 // [.., B, S, Kt*32] (a biased block's gate, which has no head-major form), so its tile (b, jt, h).
 // OBIAS loads the Nt bias tiles ([32, Nt*32], every row b) to c_7 once. TRANS = R (the ending block's tail
 // into z^T, writer_t.cpp; 0 off) walks a unit (bg, jt) as its R row tiles (bg*R + r, jt), r = 0..R-1.
+// TAILMC (lever triatt_tail_wmc): core 0 reads Wo and the bias rows and multicasts them (common/weight_mcast.hpp,
+// common args 4..; per-core arg 2 marks the sender).
 #include "api/dataflow/dataflow_api.h"
+#include "../common/weight_mcast.hpp"
+#ifndef TAILMC
+#define TAILMC 0
+#endif
 
 #ifndef GP
 #define GP 0   // head-major g with a head pitch of St + GP row tiles (triatt_ln.head_pitch)
@@ -40,19 +46,30 @@ void kernel_main() {
     const uint32_t tb = get_tile_size(o_cb);
     const uint32_t tbg = get_tile_size(g_cb);   // bfp8 under lever triatt_ln_b8g
 
+    constexpr uint32_t b_cb = tt::CBIndex::c_7;
+    const bool sender = !TAILMC || get_arg_val<uint32_t>(2);
     cb_reserve_back(w_cb, Kt * Nt);
-    uint32_t wp = get_write_ptr(w_cb);
-    for (uint32_t t = 0; t < Kt * Nt; ++t, wp += tb) noc_async_read_page(t, w, wp);
-    noc_async_read_barrier();
-    cb_push_back(w_cb, Kt * Nt);
-    if constexpr (OBIAS) {
-        constexpr uint32_t b_cb = tt::CBIndex::c_7;
-        cb_reserve_back(b_cb, Nt);
-        uint32_t bp = get_write_ptr(b_cb);
-        for (uint32_t t = 0; t < Nt; ++t, bp += tb) noc_async_read_page(t, bias, bp);
+    if constexpr (OBIAS) cb_reserve_back(b_cb, Nt);
+    if (sender) {
+        uint32_t wp = get_write_ptr(w_cb);
+        for (uint32_t t = 0; t < Kt * Nt; ++t, wp += tb) noc_async_read_page(t, w, wp);
+        if constexpr (OBIAS) {
+            uint32_t bp = get_write_ptr(b_cb);
+            for (uint32_t t = 0; t < Nt; ++t, bp += tb) noc_async_read_page(t, bias, bp);
+        }
         noc_async_read_barrier();
-        cb_push_back(b_cb, Nt);
     }
+    if constexpr (TAILMC) {
+        if (sender) {
+            const uint32_t addr[] = {get_write_ptr(w_cb), OBIAS ? get_write_ptr(b_cb) : 0};
+            const uint32_t bytes[] = {Kt * Nt * tb, Nt * tb};
+            weight_mcast::send<4>(addr, bytes, 1 + OBIAS);
+        } else {
+            weight_mcast::receive<4>();
+        }
+    }
+    cb_push_back(w_cb, Kt * Nt);
+    if constexpr (OBIAS) cb_push_back(b_cb, Nt);
 
     for (uint32_t v = u0; v < u0 + nunits; ++v) {
         const uint32_t b = TRANS ? v / RB / St * RB + v % RB : v / St;
