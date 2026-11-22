@@ -11,7 +11,8 @@ opendde.BH_NORMAL_LEVERS, called as `pair_swiglu_hsplit` the way `ws_swiglu` ser
   with --ln instead, the LayerNorm stage by stage: ln_blk4 (LN_BLK 4, graded, `equal` = torch.equal to hsplit),
   no_ln, ln_nogb (no * gamma + beta), ln_nostats (no mean / variance / rsqrt), ln_hifi2 (the LN's multiplies at HiFi2).
   with --lnfid, one LN stage at a time below HiFi4 (ln_prologue.hpp LN_RFID / LN_GFID / LN_CFID / LN_QFID), every arm
-  graded and torch.equal'd to hsplit: a stage that stays equal is a bit-identical speedup.
+  graded and torch.equal'd to hsplit: a stage that stays equal is a bit-identical speedup; ring32 the mid / last c_0
+  relay ring 3 rows deep instead of 2 (same ops, must be equal).
 Accuracy (hsplit, seed): x + fc3(silu(LN(x) w1) * (LN(x) w2)) in float64 from the bf16 weights on --rows sampled
 rows, rel_rms / max_err of the output and of the update; seed_equal is torch.equal of the whole output to hsplit's.
 Timing: interleaved warm synchronized calls, arm order reversed every rep, each on a fresh copy of x (outside the
@@ -110,11 +111,11 @@ def up(t):
 HIFI2 = ttnn.MathFidelity.HiFi2
 
 
-def arm(fid=HIFI2, defines=(), extra=()):
+def arm(fid=HIFI2, defines=(), extra=(), rings=None):
     def run(xd):
         with T.levers(sorted(T._LEVERS | set(extra))):
             return W.pair_swiglu_hsplit(xd, mod._ws, (mod.norm_weight, mod.norm_bias, 1e-5), fid,
-                                        pack_silu=T.lever("ws_psilu"), defines=defines)
+                                        pack_silu=T.lever("ws_psilu"), defines=defines, rings=rings)
     return run
 
 
@@ -139,7 +140,8 @@ if A.lnfid:   # ln_prologue.hpp LN_RFID / LN_QFID / LN_CFID / LN_GFID below the 
            "ln_q3": (F("LN_QFID", "HiFi3"),), "ln_r2g3": (F("LN_RFID", "HiFi2"), F("LN_GFID", "HiFi3")),
            "ln_r2b4": (F("LN_RFID", "HiFi2"), ("LN_BLK", "4"))}
     ARMS.update({k: arm(defines=v) for k, v in LNF.items()})
-    GRADED = ("hsplit", "seed") + tuple(LNF)
+    ARMS["ring32"] = arm(rings=(3, 2))   # c_0 ring 3 rows deep on mid / last (production 2, 2): same ops
+    GRADED = ("hsplit", "seed") + tuple(LNF) + ("ring32",)
 print(json.dumps({"arch": str(dev.arch()), "c": C, "arms": list(ARMS), "visible": os.environ.get("TT_VISIBLE_DEVICES"),
                   "grid": str(dev.compute_with_storage_grid_size()), "aiclk": aiclk(),
                   "levers_has": {k: T.lever(k) for k in ("ws_hsplit", "ws_hsplit_wmc", "ws_psilu", "transition_b8")}}),
