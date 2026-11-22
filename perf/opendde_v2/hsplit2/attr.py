@@ -6,7 +6,8 @@ opendde.BH_NORMAL_LEVERS, called as `pair_swiglu_hsplit` the way `ws_swiglu` ser
   seed     the same under ws_hsplit_seed (the later cores seed fc3's dest with the float32 partial, fc3 four tiles wide);
   with --attr, timing-only arms whose output is wrong by design: lofi / hifi4 (every matmul at that fidelity: does
   the FPU set the pace?), no_silu, no_gate, no_fc12, no_fc3, no_mm (fc12 + fc3) and skel (no matmul, silu or gate:
-  what is left is the LayerNorm, the relay, the CB handshakes and the DRAM traffic).
+  what is left is the LayerNorm, the relay, the CB handshakes and the DRAM traffic), no_ln and skel_no_ln (the
+  first core passes the raw row on unnormed: how much of the group pace is its LayerNorm).
 Accuracy (hsplit, seed): x + fc3(silu(LN(x) w1) * (LN(x) w2)) in float64 from the bf16 weights on --rows sampled
 rows, rel_rms / max_err of the output and of the update; seed_equal is torch.equal of the whole output to hsplit's.
 Timing: interleaved warm synchronized calls, arm order reversed every rep, each on a fresh copy of x (outside the
@@ -118,7 +119,8 @@ if A.attr:
     ARMS.update({"lofi": arm(ttnn.MathFidelity.LoFi), "hifi4": arm(ttnn.MathFidelity.HiFi4),
                  "no_silu": arm(defines=NO("SILU")), "no_gate": arm(defines=NO("GATE")),
                  "no_fc12": arm(defines=NO("FC12")), "no_fc3": arm(defines=NO("FC3")),
-                 "no_mm": arm(defines=NO("FC12", "FC3")), "skel": arm(defines=NO("FC12", "FC3", "SILU", "GATE"))})
+                 "no_mm": arm(defines=NO("FC12", "FC3")), "skel": arm(defines=NO("FC12", "FC3", "SILU", "GATE")),
+                 "no_ln": arm(defines=NO("LN")), "skel_no_ln": arm(defines=NO("FC12", "FC3", "SILU", "GATE", "LN"))})
 print(json.dumps({"arch": str(dev.arch()), "c": C, "arms": list(ARMS), "visible": os.environ.get("TT_VISIBLE_DEVICES"),
                   "grid": str(dev.compute_with_storage_grid_size()), "aiclk": aiclk(),
                   "levers_has": {k: T.lever(k) for k in ("ws_hsplit", "ws_hsplit_wmc", "ws_psilu", "transition_b8")}}),
