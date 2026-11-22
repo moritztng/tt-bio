@@ -652,6 +652,10 @@ BH_S5 = BH_S3 | {"small_mm"}
 # row-blocked (pz_rows_dev), the DiT gate on the fused q|k|v projection (apb_qkvg), the fp32 atom AdaLN as one program
 # (atom_adaln32). dit_q128 rides BH_DIT (outputs equal). atom_ws is out: 1.51x today's error vs float64 (rule 1.1x).
 BH_S6 = BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32"}
+# Stack S7 candidate (GATED, Blackhole normal only, graded as one stack): S6 plus the hoisted DiT conditioning linears
+# on minimal_matmul (dit_shoist_mm, closer to float64 than ttnn.linear) and the DiT gated residual in the matmul
+# epilogue (dit_gres, same-seed CA 0.03-0.06 A).
+BH_S7 = BH_S6 | {"dit_shoist_mm", "dit_gres"}
 # The atom transformer in its key frame (bit-identical by construction: masked keys, dropped queries; kestrel-wc-atomtx).
 BH_ATOM = frozenset({"atom_frame"})
 # Bit-identical, 256 tokens only: trimul_t1_il4 moves T1 rows between cores (balance_split's 10 % rule fires it at 256,
@@ -664,7 +668,7 @@ BH_ATOM = frozenset({"atom_frame"})
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16)
                     | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc"}
-                    | BH_DIT | BH_TRUNK | BH_S6 | BH_ATOM)
+                    | BH_DIT | BH_TRUNK | BH_S7 | BH_ATOM)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
