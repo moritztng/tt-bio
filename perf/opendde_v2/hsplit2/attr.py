@@ -14,7 +14,7 @@ opendde.BH_NORMAL_LEVERS, called as `pair_swiglu_hsplit` the way `ws_swiglu` ser
   graded and torch.equal'd to hsplit: a stage that stays equal is a bit-identical speedup; ring32 the mid / last c_0
   relay ring 3 rows deep instead of 2 (same ops, must be equal).
   with --mmred, the LN's two row means as matmuls against a whole 1/K tile (LN_MMRED; ln_mm at HiFi4, ln_mm_r2 at
-  HiFi2, ln_mm_b4 with LN_BLK 4), graded vs float64 (a different summation order), beside ln_nostats (the floor).
+  HiFi2, ln_mm_b4 with LN_BLK 4, mmred the ws_hsplit_mmred lever), graded vs float64 (a different summation order), beside ln_nostats (the floor).
 Accuracy (hsplit, seed): x + fc3(silu(LN(x) w1) * (LN(x) w2)) in float64 from the bf16 weights on --rows sampled
 rows, rel_rms / max_err of the output and of the update; seed_equal is torch.equal of the whole output to hsplit's.
 Timing: interleaved warm synchronized calls, arm order reversed every rep, each on a fresh copy of x (outside the
@@ -148,8 +148,9 @@ if A.lnfid:   # ln_prologue.hpp LN_RFID / LN_QFID / LN_CFID / LN_GFID below the 
 if A.mmred:   # ln_prologue.hpp LN_MMRED: the two row means as x @ (1/K tile), next to the stats-free floor
     MM = (("LN_MMRED", "1"),)
     ARMS.update({"ln_mm": arm(defines=MM), "ln_mm_r2": arm(defines=MM + (("LN_RFID", "MathFidelity::HiFi2"),)),
-                 "ln_mm_b4": arm(defines=MM + (("LN_BLK", "4"),)), "ln_nostats": arm(defines=(("LN_ABL", "4"),))})
-    GRADED = GRADED + ("ln_mm", "ln_mm_r2", "ln_mm_b4")
+                 "ln_mm_b4": arm(defines=MM + (("LN_BLK", "4"),)), "ln_nostats": arm(defines=(("LN_ABL", "4"),)),
+                 "mmred": arm(extra=("ws_hsplit_mmred",))})   # the lever as shipped (role defaults: LN_RFID HiFi2, LN_BLK 4)
+    GRADED = GRADED + ("ln_mm", "ln_mm_r2", "ln_mm_b4", "mmred")
 print(json.dumps({"arch": str(dev.arch()), "c": C, "arms": list(ARMS), "visible": os.environ.get("TT_VISIBLE_DEVICES"),
                   "grid": str(dev.compute_with_storage_grid_size()), "aiclk": aiclk(),
                   "levers_has": {k: T.lever(k) for k in ("ws_hsplit", "ws_hsplit_wmc", "ws_psilu", "transition_b8")}}),
