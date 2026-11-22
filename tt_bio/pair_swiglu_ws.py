@@ -602,11 +602,16 @@ def _hs_wmc_args(device, c, gx, n, nb):
     return [1, 1, s.x, s.y, e.x, e.y, gx - 1]
 
 
-def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc=False, seed=False, defines=()):
+def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc=False, seed=False, defines=(),
+              rings=None):
     import struct
     n = len(parts)
     wdtype = parts[0][0].dtype
     dx, dp, dr = _hs_plan(kt, h, ct, wdtype, seed)
+    if rings is not None:   # attribution: deeper relay rings, same ops (perf/kestrel/hsplit2/attr.py --ring)
+        dx, dp = rings
+        assert all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp, seed=seed) <= _ln_budget(t1=True)
+                   for r in ("mid", "last")), f"rings {rings} over the L1 budget"
     g = device.compute_with_storage_grid_size()
     layout, idle = hs_layout(g.x, g.y, n, wmc)
     groups = len(layout)
@@ -702,11 +707,13 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     return kernels, cbs, sems
 
 
-def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly=None, pack_silu=False, defines=()):
+def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly=None, pack_silu=False, defines=(),
+                       rings=None):
     """`x + fc3(silu(LN(x) w1) * (LN(x) w2))` over all hidden chunks `parts` (`weights`) as one program, written over x
     and returned (x itself). `ln` = (gamma, beta, eps) as `pair_swiglu`'s. Check `hsplit_eligible` first.
     The partial sums and the residual stay float32 until the one bf16 rounding at the end. `defines`: extra compute
-    defines for every role (the WS_NO_* phase drops of perf/kestrel/hsplit2/attr.py); no production call sets them."""
+    defines for every role (the WS_NO_* phase drops of perf/kestrel/hsplit2/attr.py); no production call sets them.
+    `rings`: (dx, dp) relay ring depths in rows in place of `_hs_plan`'s (attribution only)."""
     device = x.device()
     xs = [int(d) for d in x.padded_shape]
     mt = 1
@@ -720,10 +727,10 @@ def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly
     from .tenstorrent import lever
     wmc, seed = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed")
     key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, silu_poly, float(ln[2]), pack_silu, wmc,
-           seed, tuple(defines))
+           seed, tuple(defines), rings)
     if key not in _CACHE:
         _CACHE[key] = _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc, seed,
-                                defines)
+                                defines, rings)
     kernels, cbs, sems = _CACHE[key]
     waddr = [t.buffer_address() for pair in parts for t in pair]
     for k in kernels[0::3]:
