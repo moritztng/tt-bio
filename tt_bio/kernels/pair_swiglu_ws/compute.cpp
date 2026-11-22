@@ -49,6 +49,9 @@
 // for the next core. The first core (WS_LN + WS_RES_X: seeded with the raw x) pops each normed row only after its
 // writer's token in c_29 says the row was relayed. Later cores take the partial as WS_RESID + WS_RES32 + WS_RES_NOCOPY
 // (float32 c_20 unpacked to dest, SFPU add); the last one packs bf16, the transition's only rounding.
+// WS_HS_SEED (`ws_hsplit_seed`, in place of WS_RES32 on the later cores): the float32 partial is unpacked into dest
+// first and fc3 accumulates on it, so fc3 runs four output tiles a pass (RES32 needs four dest slots for two) and
+// there is no SFPU add. The same float32 sum in another order: not bit-identical.
 // WS_RELU_BW (that Transition's backward to its normed input): ((x @ w1 + b1 > 0) * (dy @ w2t)) @ w3 with w12 =
 // [w1 | w2^T] and w3 = w1^T, the SwiGLU program with b1 seeding fc1, a step function for the silu, and fc2 reading
 // the cotangent dy (c_23, KT tiles a row) instead of x. The hidden pre-activation is recomputed, never stored.
@@ -554,7 +557,15 @@ void kernel_main() {
             mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
             reconfig_data_format(cb_w3, cb_hid);
 #endif
-#if defined(WS_RESID) && !defined(WS_RES32)
+#if defined(WS_HS_SEED)
+            // the previous cores' float32 partial straight into dest (c_20 is UnpackToDestFp32), fc3 accumulating on it
+            copy_tile_to_dst_init_short_with_dt(cb_w3, cb_res);
+            for (uint32_t i = 0; i < OG; ++i) {
+                copy_tile(cb_res, i, i);
+            }
+            mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
+            reconfig_data_format(cb_w3, cb_hid);
+#elif defined(WS_RESID) && !defined(WS_RES32)
             seed_res<OG>(cb_res, cb_hid, cb_w3, NH, ri);
 #endif
 #ifndef WS_NO_FC3
