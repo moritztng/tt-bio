@@ -70,8 +70,9 @@ def test_the_frame_sdpa_equals_split_sdpa_join(N, M, fp32, kvcat):
     F = NP + W - NQ
     key = torch.arange(nb)[:, None, None] * NQ - PAD_LEFT + torch.arange(NK)[None, None, :]
     mask = ((key >= 0) & (key < N)).expand(nb, NQ, NK).float()
-    zs = PX.AtomTransformer._superset_bias(at, torch.randn(nb, H, NQ, NK), mask, nb)
     dt = ttnn.float32 if fp32 else ttnn.bfloat16
+    z = ttnn.from_torch(torch.randn(nb, H, NQ, NK), dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev)
+    zs = PX.AtomTransformer._superset_bias(at, z, mask, nb)                 # takes the device z, as the model does
     frames = []
     for bias in (True, False, False):                                       # q has a bias row value
         x = torch.zeros(M, 1, F, H * DH)
