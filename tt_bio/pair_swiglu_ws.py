@@ -686,6 +686,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     kernels = []
     for r, where in crs.items():
         tag = [("WS_HS_" + r.upper(), "1")] + ([("WS_HS_WMC", "1")] if wmc else [])
+        tag += [d for d in defines if d[0] == "LN_MMRED"]   # the reader fills the whole 1/K tile
         rd, cp, wr = args[r]
         rct_r = rct + (acc(ln[0]) + acc(ln[1]) if r == "first" else [])
         kernels.append(ttnn.KernelDescriptor(
