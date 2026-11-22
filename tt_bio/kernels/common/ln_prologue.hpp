@@ -83,14 +83,36 @@ ALWI void mul(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
     UNPACK((llk_unpack_AB<B>(a, b, ia, ib)));
 }
 
+// LN_MMRED (attribution, pair_swiglu_hsplit only): the row reductions as matmuls, in @ a tile whose every element is
+// 1/K (the reader fills C::scaler whole), accumulated over the Kt tiles in one fp32 dest tile, so every column holds
+// the row mean. Same sum in a different order: not bit-identical, graded against float64.
+#ifndef LN_MMRED
+#define LN_MMRED 0
+#endif
+#if LN_MMRED
+#include "api/compute/matmul.h"
+#endif
+
 // Sum of each row of the Kt tiles at the front of `in`, times the 1/K scaler, into one tile.
 template <class C>
 ALWI void row_mean(uint32_t in, uint32_t out, bool pop) {
+#if LN_MMRED
+    reconfig_data_format(C::scaler, in);   // srcA = the 1/K tile, srcB = the rows
+#else
     reconfig_data_format(in, C::scaler);
+#endif
     pack_reconfig_data_format(out);
     cb_wait_front(in, C::Kt);
     cb_reserve_back(out, 1);
     tile_regs_acquire();
+#if LN_MMRED
+    UNPACK((llk_unpack_AB_matmul_init(in, C::scaler, 0)));
+    MATH((llk_math_matmul_init<LN_RFID, MM_THROTTLE>(in, C::scaler, 0)));
+    for (uint32_t i = 0; i < C::Kt; ++i) {
+        UNPACK((llk_unpack_AB_matmul(in, C::scaler, i, 0)));
+        MATH((llk_math_matmul<LN_RFID, MM_THROTTLE>(0)));
+    }
+#else
     reduce_init<REDUCE_OP, REDUCE_DIM, true>(in, C::scaler, out);
     MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
     for (uint32_t i = 0; i < C::Kt; ++i) {
@@ -98,6 +120,7 @@ ALWI void row_mean(uint32_t in, uint32_t out, bool pop) {
         UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(in, C::scaler, i, 0)));
     }
     reduce_uninit<true>();
+#endif
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, out);

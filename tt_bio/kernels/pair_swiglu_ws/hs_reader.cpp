@@ -84,7 +84,15 @@ void kernel_main() {
     const auto sx = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0));
     const auto sg = TensorAccessor(g_args, get_common_arg_val<uint32_t>(1));
     const auto sb = TensorAccessor(b_args, get_common_arg_val<uint32_t>(2));
+#if defined(LN_MMRED) && LN_MMRED
+    // every element 1/K: ln_prologue.hpp's LN_MMRED row means are x @ this tile (the mean lands in every column)
+    cb_reserve_back(cb_scaler, 1);
+    volatile tt_l1_ptr uint32_t* sc = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scaler));
+    for (uint32_t i = 0; i < 512; ++i) sc[i] = SCALER;   // a bf16 tile, two values a word
+    cb_push_back(cb_scaler, 1);
+#else
     generate_reduce_scaler(cb_scaler, SCALER);
+#endif
     cb_reserve_back(cb_eps, 1);
     volatile tt_l1_ptr uint32_t* e = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));
     for (uint32_t i = 0; i < 1024; ++i) e[i] = EPS;
