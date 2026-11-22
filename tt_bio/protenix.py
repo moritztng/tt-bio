@@ -1515,16 +1515,17 @@ class AtomTransformer(_KeyedWeights, Module):
 
     def _transition(self, an, ctb):
         """`linear_b(silu(an a1) * (an a2))`. `atom_ws` (GATED): one `pair_swiglu_ws` program, [a1 | a2] and b
-        resident in L1, where four programs (a1, a2, the multiply, b) run otherwise. It writes bf16, cast back to
-        the stream's dtype, so a block runs two programs where it ran four."""
+        resident in L1, where four programs (a1, a2, the multiply, b) run otherwise. It writes the stream's dtype
+        (fp32 straight from the dest, as linear_b does), so a block runs one program where it ran four."""
         if _T.lever("atom_ws") and an.dtype == ttnn.bfloat16:
             parts = self._ws_parts(ctb)
             acc = _T.lever("ws_l1acc")
-            if len(parts) == 1 and _pair_ws.eligible(an, *parts[0], l1acc=acc):
+            o32 = self.dtype == ttnn.float32
+            if len(parts) == 1 and _pair_ws.eligible(an, *parts[0], l1acc=acc, out32=o32):
                 out = _pair_ws.pair_swiglu(an, *parts[0], self.compute_kernel_config.math_fidelity, l1acc=acc,
-                                           pack_silu=_T.lever("ws_psilu"))
+                                           pack_silu=_T.lever("ws_psilu"), out32=o32)
                 _T._latch("atom_ws", "served")
-                return out if out.dtype == self.dtype else ttnn.typecast(out, self.dtype)
+                return out
             _T._latch("atom_ws", "declined")
         b1 = self._lin(an, ctb + "linear_nobias_a1.weight", activation="silu")
         b2 = self._lin(an, ctb + "linear_nobias_a2.weight")

@@ -172,7 +172,7 @@ def test_atom_kvcat_linear_against_k_and_v(F):
 @pytest.mark.skipif(not _device_available(), reason="needs a TT card and TT_VISIBLE_DEVICES pinned to it")
 @pytest.mark.parametrize("F", [1888, 7136])
 def test_atom_ws_transition_against_float64(F):
-    """atom_ws (GATED): the atom transition as one `pair_swiglu_ws` program (bf16 out, cast to fp32) against today's
+    """atom_ws (GATED): the atom transition as one `pair_swiglu_ws` program (fp32 out) against today's
     a1 (silu), a2, multiply and b, both graded against float64; the new error must not exceed 1.1x today's."""
     from tt_bio import tenstorrent as T
     from tt_bio.protenix import AtomTransformer
