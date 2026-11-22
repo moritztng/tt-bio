@@ -132,17 +132,18 @@ def _res_x(x, ln, resid, resid2) -> bool:
     return RES_X and bool(ln) and resid is x and resid2 is None
 
 
-def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None) -> bool:
+def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None, out32=False) -> bool:
     """bfloat16 TILE interleaved x, bf16/bfp8 TILE interleaved weights, hidden a multiple of 4 tiles, output
     width at most 4 tiles or a multiple of 2, and the weights plus the streaming CBs inside `_L1_BUDGET`. With
     `ln` = (gamma, beta) also the LayerNorm prologue (beta None: RMSNorm): bf16 x, bf16 [1, C] gamma / beta, and its
     CBs in budget. `l1acc` adds its fp32 accumulator CB; `resid` (bf16, TILE, interleaved DRAM, the output's padded
-    shape) its two row tiles; `resid2` (same form, needs `resid`) one or two row tiles beside it."""
-    if not _form_ok(x, w12, w3, ln, resid, resid2):
+    shape) its two row tiles; `resid2` (same form, needs `resid`) one or two row tiles beside it. `out32` (no
+    `resid`) doubles the output CB's tile size."""
+    if not _form_ok(x, w12, w3, ln, resid, resid2) or (out32 and resid is not None):
         return False
     kt, ct, nh = int(x.padded_shape[-1]) // 32, int(w3.shape[-1]) // 32, int(w3.shape[0]) // 32
     base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln else 0)
-            + (_SW * 2 * _TILE if l1acc else 0))
+            + (_SW * 2 * _TILE if l1acc else 0) + (2 * ct * _TILE if out32 else 0))
     n_res = (resid is not None and not _res_x(x, ln, resid, resid2)) + (resid2 is not None)
     return base + n_res * _res_depth(base, ct, n_res) * ct * _TILE <= (_ln_budget() if ln else _L1_BUDGET)
 
@@ -189,7 +190,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=size)
         return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=grid, format_descriptors=[fmt])
 
-    cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, 2 * nh), cb(OUT_CB, 2 * ct)]
+    cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, 2 * nh), cb(OUT_CB, 2 * ct, out.dtype)]
     if bias is None or bw:
         cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, 2 * _SW)]
     if bw:
@@ -287,8 +288,9 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
 
 
 def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_poly=None, ln=None, l1acc=False,
-                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None):
-    """`fc3(silu(x @ w1) * (x @ w2))` for a TILE `x` [..., C]; a new bfloat16 DRAM tensor [..., C_out].
+                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None, out32=False):
+    """`fc3(silu(x @ w1) * (x @ w2))` for a TILE `x` [..., C]; a new bfloat16 DRAM tensor [..., C_out], float32
+    with `out32` (fc3's fp32 dest packed unrounded, WS_HS_OUT32's pack; not with `resid`).
 
     Accumulation is fp32 in dest at every fidelity; `fidelity` is the caller's matmul fidelity. `defines` are
     the kernels' WS_NO_* time-attribution switches (perf/spd_fastmode/ws_attr.py), empty in production.
@@ -328,6 +330,9 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         ln = (ln[0], ln[0], ln[2])   # the reader loads a beta either way; the RMS prologue never reads it
         defines = tuple(defines) + (("WS_RMS", "1"),)
     assert resid_src is None or resid is not None
+    if out32:
+        assert resid is None
+        defines = tuple(defines) + (("WS_HS_OUT32", "1"),)
     if resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
     return _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, resid2=resid2, rows=rows, resid_src=resid_src)
@@ -439,7 +444,8 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
     mt //= 32
     kt, nh, ct = xs[-1] // 32, int(w3.shape[0]) // 32, int(w3.shape[-1]) // 32
     out = resid if resid is not None else ttnn.allocate_tensor_on_device(
-        ttnn.Shape([int(d) for d in x.shape][:-1] + [int(w3.shape[-1])]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+        ttnn.Shape([int(d) for d in x.shape][:-1] + [int(w3.shape[-1])]),
+        ttnn.float32 if ("WS_HS_OUT32", "1") in defines else ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
         ttnn.DRAM_MEMORY_CONFIG)
     key = (device.id(), tuple(xs), nh, ct, x.memory_config().buffer_type, fidelity, w12.dtype, x.dtype,
            tuple(defines), silu_poly, None if ln is None else float(ln[2]), bias is not None, bw, WEIGHTS_MCAST,
