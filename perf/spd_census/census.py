@@ -116,11 +116,11 @@ if a.job:
     (OUT / "msa").mkdir(exist_ok=True)
 if FAST:
     argv.append("--fast")
-if a.model == "boltz2":
-    # A traced fold replays the DiT steps with no Python op calls, so the per-op hook cannot
-    # attribute them (kernel times are the same untraced). Off also keeps load_model from closing
-    # and reopening the chip to reserve the trace region under the census's device handle.
-    argv.append("--no_diffusion_trace")
+# A traced fold replays the diffusion steps with no Python op calls, so the per-op hook cannot
+# attribute them (kernel times are the same untraced). Off also keeps load_model from closing
+# and reopening the chip to reserve the trace region under the census's device handle. Both
+# traces default on for Blackhole: boltz2 has its own flag, the Protenix family and OpenDDE --trace.
+argv.append("--no_diffusion_trace" if a.model == "boltz2" else "--no_trace")
 try:
     M.cli.main(argv, standalone_mode=False)
 except _Stop:
