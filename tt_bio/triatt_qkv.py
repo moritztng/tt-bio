@@ -513,12 +513,13 @@ def _tail_wmc(o, grid) -> bool:
     return grid[0] * grid[1] > 1 and rows <= TAIL_WMC_MAX_ROWS and lever("triatt_tail_wmc")
 
 
-def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False):
+def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, zt=None, zt_rows=0):
     from .trimul_tail import _mcast_args
     B, kt, St = int(o.padded_shape[0]), int(o.padded_shape[1]), int(o.padded_shape[2]) // TILE
     nt = int(w.shape[-1]) // TILE
-    nu = B * St // trans if trans else B * St   # trans = R: a unit is an R x 32 block, R row tiles
-    sub = trans or 1
+    blk = trans or zt_rows   # R b rows a unit: the ending tail into z^T, or the starting tail also writing zt
+    nu = B * St // blk if blk else B * St   # a unit is an R x 32 block, R row tiles
+    sub = blk or 1
     gx, gy = grid
     ncores = gx * gy
     mc, sems = _mcast_args(o.device(), gx, gy) if wmc else ([], [])
@@ -536,15 +537,19 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False):
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
         kernel_source=str(_TAIL_DIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nt, St, int(_g3d(o, g)), int(brows is not None), int(trans)]
+        compile_time_args=[kt, nt, St, int(_g3d(o, g)), int(brows is not None), int(blk)]
         + acc(o) + acc(g) + acc(w) + acc(brows if brows is not None else w),
         defines=[("GP", "1")] * _gp(o, g) + [("TAILMC", "1")] * wmc,
         runtime_args=rd, common_runtime_args=[0] * (4 + len(mc)), config=ttnn.ReaderConfigDescriptor())
+    if zt_rows:
+        wsrc, wargs, nca = "writer_zt.cpp", [nt, St, B // TILE, zt_rows] + acc(out) + acc(zt), 2
+    elif trans:
+        wsrc, wargs, nca = "writer_t.cpp", [nt, St, B // TILE, TAIL_T_GRAN, trans] + acc(out), 1
+    else:
+        wsrc, wargs, nca = "writer.cpp", [nt, int(resid)] + acc(out), 1
     writer = ttnn.KernelDescriptor(
-        kernel_source=str(_TAIL_DIR / ("writer_t.cpp" if trans else "writer.cpp")), source_type=src,
-        core_ranges=core_grid,
-        compile_time_args=([nt, St, B // TILE, TAIL_T_GRAN, trans] if trans else [nt, int(resid)]) + acc(out),
-        runtime_args=wr, common_runtime_args=[0], config=ttnn.WriterConfigDescriptor())
+        kernel_source=str(_TAIL_DIR / wsrc), source_type=src, core_ranges=core_grid, compile_time_args=wargs,
+        runtime_args=wr, common_runtime_args=[0] * nca, config=ttnn.WriterConfigDescriptor())
     fid, approx, fp32, full = G.ckc_args(ckc)
     fid, fp32 = ttnn.MathFidelity.HiFi3, True
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=fp32,
@@ -560,7 +565,9 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False):
                            int(brows is not None), int(g.dtype == ttnn.bfloat8_b), trans, TAIL_T_GRAN],
         runtime_args=cp, config=ccfg)
     cbs = [_tail_cb(0, core_grid, kt * nt), _tail_cb(1, core_grid, 2 * kt), _tail_cb(2, core_grid, 2 * kt, g.dtype),
-           _tail_cb(4, core_grid, kt), _tail_cb(16, core_grid, (trans or 2) * nt)]
+           _tail_cb(4, core_grid, kt), _tail_cb(16, core_grid, (trans or zt_rows or 2) * nt)]
+    if zt_rows:
+        cbs.append(_tail_cb(18, core_grid, TILE))
     if trans:
         cbs += [_tail_cb(3, core_grid, TILE), _tail_cb(18, core_grid, TILE), _tail_cb(17, core_grid, TAIL_T_GRAN)]
     if resid:
@@ -599,20 +606,60 @@ def _tail_t_rows(o, w, z, bias) -> int:
     return 0
 
 
-def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None):
+# Below this many rows the copy costs more than the pair_transpose it saves (module A/B, c_z 512, BH p300c, ms per
+# start tail + ending transpose: 256 1.71 -> 2.34, 512 6.23 -> 6.01, 1024 26.98 -> 20.53).
+TAIL_ZT_MIN_S = 512
+
+
+def _tail_zt_rows(o, w, z, bias) -> int:
+    """b rows per unit (32, 16 or 8) for the starting tail that also writes its sum transposed into a fresh zt
+    (writer_zt.cpp, lever `triatt_tail_zt`), the widest block whose stage fits the L1 free now; 0 when none does
+    or the call is not the square bf16 pair `[1?, B, S, N]` of o's `[B, H, S, 32]` with B == S. The values are
+    the plain residual tail's: R moves only which rows a unit owns and where the copy goes."""
+    from .tenstorrent import arch_name, lever
+    if not (lever("triatt_tail_zt") and arch_name() == "blackhole" and TAIL_KB1 and bias is None
+            and _dram_tile_bf16(z)):
+        return 0
+    po, pz = [int(d) for d in o.padded_shape], [int(d) for d in z.padded_shape]
+    nt, kt = int(w.shape[-1]) // TILE, po[1]
+    if not (pz[-3:] == [po[0], po[2], nt * TILE] and po[0] == po[2] and all(d == 1 for d in pz[:-3])
+            and po[0] % TILE == 0 and po[0] >= TAIL_ZT_MIN_S):
+        return 0
+    free = _free_l1(o.device())
+    for r in (TILE, 16, 8):
+        # c_0 Wo, c_1/c_2/c_4 o, g and o*g, c_16 the R sums, c_3 z rows, c_5 the bf16 update, c_6 the float32
+        # projection (2 bf16 tiles each), c_18 the shuffle
+        tiles = kt * nt + 5 * kt + (r + 5) * nt + TILE
+        if tiles * G.tile_bytes(ttnn.bfloat16) <= free:
+            return r
+    return 0
+
+
+def tail_zt_alloc(z):
+    """The fresh transposed pair `[S, S, N]` the starting tail writes beside z (z is square), shaped as the
+    ending block's own transpose leaves x."""
+    return ttnn.allocate_tensor_on_device(ttnn.Shape([int(d) for d in z.shape][-3:]), ttnn.bfloat16, ttnn.TILE_LAYOUT, z.device(),
+                                          ttnn.DRAM_MEMORY_CONFIG)
+
+
+def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None):
     """`(o * sigmoid(g)) @ w [+ bias]` from head-major o `[B, H, S, 32]` and g either head-major
     too or as its projection wrote it (`[.., B, S, H*32]`, a biased block's gate), as `[B, S, N]`;
     with `resid` (the pair `[1?, B, S, N]` the update belongs to) the sum is written into `resid`
     in place and `resid` is returned. With `resid_t` instead (the pair `[1?, S, B, N]` the transposed
-    update belongs to) the update goes into `resid_t` transposed. None where it declines; the caller
-    then runs the three ops."""
+    update belongs to) the update goes into `resid_t` transposed. With `resid`
+    AND `out_t` (a fresh `[1?, S, B, N]` from `tail_zt_alloc`) the sum also goes into `out_t` transposed, for
+    the ending block that follows, and the call declines unless that copy is written. None where it
+    declines; the caller then runs the three ops."""
     if (_taping() or not tail_on(bias is not None or _g3d(o, g)) or not _tail_ok(o, g, w, resid, bias)
-            or (resid_t is not None and (resid is not None or not _tail_t_rows(o, w, resid_t, bias)))):
+            or (resid_t is not None and (resid is not None or not _tail_t_rows(o, w, resid_t, bias)))
+            or (out_t is not None and (resid is None or not _tail_zt_rows(o, w, resid, bias)))):
         GOP_STATS[1] += 1
         return None
     from .tenstorrent import COMPUTE_GRID_MAIN
     B, S = int(o.shape[0]), int(o.shape[2])
     trans = _tail_t_rows(o, w, resid_t, bias) if resid_t is not None else 0
+    zt_rows = _tail_zt_rows(o, w, resid, bias) if out_t is not None else 0
     if resid_t is not None:
         out = resid_t
     elif resid is None:
@@ -624,18 +671,18 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None):
     brows = _bias_rows(bias) if bias is not None else None
     key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
-           trans, _tail_wmc(o, grid))
+           trans, zt_rows, _tail_wmc(o, grid))
     entry = _TAIL_CACHE.get(key)
     if entry is None:
         entry = _TAIL_CACHE[key] = _build_tail(o, g, w, out, ckc, grid, resid is not None, brows,
-                                               trans=trans, wmc=key[-1])
+                                               trans=trans, wmc=key[-1], zt=out_t, zt_rows=zt_rows)
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [o.buffer_address(), g.buffer_address(), w.buffer_address(),
                                   brows.buffer_address() if brows is not None else 0] + entry["mc"]
-    writer.common_runtime_args = [out.buffer_address()]
+    writer.common_runtime_args = [out.buffer_address()] + ([out_t.buffer_address()] if zt_rows else [])
     pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
     ref = None if resid_t is not None else _tail_check_ref(o, g, w, resid, bias)
-    ttnn.generic_op([o, g, w, out], pd)
+    ttnn.generic_op([o, g, w, out] + ([out_t] if zt_rows else []), pd)
     if ref is not None:
         _tail_check_log(ref, out, o, g)
     GOP_STATS[0] += 1

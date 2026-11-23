@@ -845,6 +845,9 @@ _FAST_MODE = False
 #   triatt_tail_free  the tri-att tail into z^T prices its stage against the L1 free now, not 0.75 of a bank, so
 #                   512 channels take the 8-row block (one program, no pair_transpose_add). Same sums a row; moves
 #                   which program writes the ending update, so not torch.equal at the block.
+#   triatt_tail_zt  the starting tri-att tail (residual in place) also writes the sum transposed into a fresh z^T,
+#                   which the ending block reads instead of running its own pair_transpose (Blackhole, square bf16
+#                   pair, no output bias). A copy of the same values: owes a digest comparison, not a grade.
 #   triatt_head_groups  triangle attention's fused SDPA in head groups (one program per group, one output) where all
 #                   heads at once need more cores than the grid has, e.g. 16 heads at 1952 rows on 110 or 64 cores,
 #                   which today fall to the stock op. Moves numerics there (fused chunking); calls served today keep theirs.
@@ -929,12 +932,20 @@ _FAST_MODE = False
 #   trimul_t1_il4g  where trimul_t1_il4 cut the rows, the freed L1 takes wider channel groups (`trimul_tail.t1_regroup`):
 #                   fewer launches, xn read fewer times. Kestrel 256: 4 launches instead of 5. NOT bit-identical: the a
 #                   output differs from the plan's groups at 256 and 512 (b and g equal), 3.22 -> 3.13 ms a T1 call.
+#   dit_mmgate      the fp32 token DiT's transition hidden silu(x a1) * (x a2) as one gated minimal_matmul (`mm_gate`,
+#                   [a1 | a2] interleaved per half N block), in place of two linears and a multiply: the product comes
+#                   from the fp32 accumulator and is rounded to bf16 once. Not bit-identical (GATED), in no set.
 #   trimul_t2_wmc   the plain-form T2 reads Wp, gamma and beta on one core and multicasts them at `trimul_tail.T2_WMC_MAX_ROWS`
 #                   (Kestrel's c_z 512 up to 256 tokens: 1.30 -> 1.08 ms a call). Bit-identical.
 #   ws_hsplit_wmc   ws_hsplit's groups laid out as columns of n-row bands, so every core of a band row holds the same hidden
 #                   chunk and the row's first core reads it once and multicasts it (`pair_swiglu_ws.hs_layout`): Kestrel
 #                   otherwise reads each 835 KB chunk on 27 cores, ~90 MB a call. Same rows per group. Bit-identical; one hsplit
 #                   call 3.51 -> 3.32 ms at 256 tokens, 11.81 -> 11.68 at 512, 46.37 -> 46.16 at 1024.
+#   ws_hsplit_seed  ws_hsplit's later cores unpack the float32 partial into dest and fc3 accumulates on it, four output
+#                   tiles a pass instead of two plus an SFPU add. Same float32 sum in another order: not bit-identical.
+#   ws_hsplit_mmred ws_hsplit's LayerNorm takes its two row means as matmuls (x @ a whole 1/K tile) instead of row
+#                   reductions. Same sum in another order: not bit-identical; update rel_rms vs float64 0.95x today.
+#                   One call 46.3 -> 42.7 ms at 1024 tokens, 11.65 -> 10.76 at 512, 3.32 -> 3.10 at 256 (BH).
 #   triatt_tail_wmc gated_out_proj (the tri-attention tail) reads Wo on core 0 and multicasts it, up to
 #                   `triatt_qkv.TAIL_WMC_MAX_ROWS` output rows (Kestrel 256: ~56 MB of weight reads a call). Bit-identical.
 #   small_mm        Blackhole: three narrow-N linears on minimal_matmul with blocks measured at Kestrel's shapes
@@ -1055,7 +1066,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
-           "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc")
+           "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
+           "dit_mmgate")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1072,7 +1084,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"atom_ws", "trunk_trace", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"atom_ws", "trunk_trace", "triatt_tail_zt", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1090,7 +1102,8 @@ UNGRADED_LEVERS = frozenset({"atom_ws", "trunk_trace", "triatt_head_groups", "tr
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
                              "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
-                             "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc"})
+                             "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
+                             "dit_mmgate"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3361,6 +3374,29 @@ _DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
 # shape but one (within 2 %), 0.081 -> 0.053 ms (o24), 0.093 -> 0.066 (b48) at 256, 0.324 -> 0.228 (b48) at 1024, against
 # today's projection + addcmul_at; float64 error 0.998-1.008x today's.
 _DIT_GRES_MM_BH = {(24, 24): (4, 4, 4, 1, 4), (32, 24): (4, 4, 4, 1, 4), (48, 24): (4, 4, 4, 1, 4)}
+
+
+DIT_MMGATE_STATS = [0, 0]   # served, declined
+
+
+def dit_mmgate(x, n, w12_for, lp):
+    """`silu(x @ a1) * (x @ a2)` at `lp.mid` as one `mm_gate` program (`dit_mmgate`), or None where it does not serve:
+    the lever off, no fp32-accumulating `lp`, no block config for the shape. `n` is a1's width; `w12_for(group)`
+    returns [a1 | a2] interleaved in column groups of `group` (`mm_gate.interleave`) at `lp.w`, on the device."""
+    if not lever("dit_mmgate") or lp is None or not lp.k1:
+        return None
+    from tt_bio import mm_gate
+    g = x.device().compute_with_storage_grid_size()
+    grid = (int(g.x), int(g.y))
+    cfg = mm_gate.config(x, 2 * n, int(x.padded_shape[-1]) // 32, grid, False)
+    out = None
+    if cfg is not None:
+        try:
+            out = mm_gate.gated(x, w12_for(cfg[2] // 2 * 32), cfg, lp.ckc, grid, out_dtype=lp.mid)
+        except RuntimeError:   # a block the program cannot place at this shape: the linears serve it
+            out = None
+    DIT_MMGATE_STATS[0 if out is not None else 1] += 1
+    return out
 
 
 def dit_gres_mm(x, w, gate, resid, ckc, k1):
@@ -13368,9 +13404,23 @@ class TriangleAttention(Module):
         ) or (None, None, None)
 
     def __call__(self, x: ttnn.Tensor, attn_mask: ttnn.Tensor | None = None,
-                 add_to_input: bool = False) -> ttnn.Tensor:
-        """The update, or `x + update` consuming `x` with `add_to_input` (see `_add_input`)."""
-        u = self._update(x, attn_mask, add_to_input)
+                 add_to_input: bool = False, zt: list | None = None) -> ttnn.Tensor:
+        """The update, or `x + update` consuming `x` with `add_to_input` (see `_add_input`).
+
+        `zt` hands the transposed pair from the starting block to the ending block that follows it
+        (lever `triatt_tail_zt`): the starting block appends `(x + update)^T` to an empty list when its
+        one-program tail writes it, and the ending block reads `zt[0]` as its x^T instead of running
+        its own pair_transpose, then frees it. A copy of the same values either way."""
+        self._zt = zt
+        try:
+            u = self._update(x, attn_mask, add_to_input)
+        finally:
+            self._zt = None
+            if self.ending and zt:
+                for t in zt:
+                    if t.is_allocated():
+                        ttnn.deallocate(t)
+                zt.clear()
         return _add_input(x, u) if add_to_input else u
 
     def _update(self, x, attn_mask, add_to_input):
@@ -13489,8 +13539,14 @@ class TriangleAttention(Module):
                 # (it requires a DRAM operand), so the projection falls back to `minimal_matmul`,
                 # which inherits L1 for its own 432 MB output and dies. What DOES apply is the L1
                 # staging route inside `_pair_transpose`: same DRAM result, 1.887x.
-                x = _pair_transpose(x, _ln_transpose_memory_config(x),
-                                    l1_stage_reserve=self.transpose_l1_reserve)
+                zt = getattr(self, "_zt", None)
+                if zt:
+                    # the starting block's tail already wrote x^T (`triatt_tail_zt`). The list keeps it: freed
+                    # below like a transpose of our own, or by `__call__` if a refusal ends this path first.
+                    x = zt[0]
+                else:
+                    x = _pair_transpose(x, _ln_transpose_memory_config(x),
+                                        l1_stage_reserve=self.transpose_l1_reserve)
             # triatt_ln: the norm and the qkvgb projection as one kernel, the normed copy never
             # leaves L1. x stays the raw (or transposed) pair then, owned only when transposed here.
             transposed = self.ending and fused is None
@@ -13679,7 +13735,23 @@ class TriangleAttention(Module):
                             raise
                         _triatt_qkv.GOP_STATS[1] += 1
                         return None
-                fused = gop(resid_t=resid_t) if resid_t is not None else gop(resid=resid)
+                fused = None
+                zt = getattr(self, "_zt", None)
+                if (resid is not None and zt is not None and not zt and not self.ending
+                        and _triatt_qkv._tail_zt_rows(o_in, self.o_weight, resid, self.o_bias)):
+                    # the ending block that follows reads this transposed copy (`triatt_tail_zt`)
+                    try:
+                        t = _triatt_qkv.tail_zt_alloc(resid)
+                    except RuntimeError:
+                        t = None   # no room for the copy: today's path
+                    if t is not None:
+                        fused = gop(resid=resid, out_t=t)
+                        if fused is None:
+                            ttnn.deallocate(t)
+                        else:
+                            zt.append(t)
+                if fused is None:
+                    fused = gop(resid_t=resid_t) if resid_t is not None else gop(resid=resid)
                 if fused is None and (resid is not None or resid_t is not None):
                     fused = gop()
                 if fused is not None:
@@ -16440,9 +16512,10 @@ class PairformerLayer(Module):
             z = self.triangle_multiplication_end(z, mask, add_to_input=True)
             _layer_tap("tmul_in", z)
             if self.triangle_attention_start is not None:
-                z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True)
+                zt = []   # z^T from the starting tail to the ending block (`triatt_tail_zt`), else unused
+                z = self.triangle_attention_start(z, attn_mask_start, add_to_input=True, zt=zt)
                 _layer_tap("tatt_start", z)
-                z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True)
+                z = self.triangle_attention_end(z, attn_mask_end, add_to_input=True, zt=zt)
                 _layer_tap("tatt_end", z)
             # Same lever as the starting triangle attention: the residual reads this update back
             # immediately, so assembling the row blocks into L1 removes the write and the read.
