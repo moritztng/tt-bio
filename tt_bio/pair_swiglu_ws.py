@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import math
 import struct
 
 import torch
@@ -138,16 +139,19 @@ def _res_x(x, ln, resid, resid2) -> bool:
 
 def gres_eligible(x, w12, w3, resid, gate, l1acc=False) -> bool:
     """`pair_swiglu(..., resid=resid, gres=gate)`: `eligible` without `ln`, `resid` and `gate` float32 TILE interleaved
-    DRAM tensors of the output's padded shape. Budgeted as `out32` (the res32 CBs are single-buffered, so they fit
-    where its double-buffered fp32 output does)."""
-    if not eligible(x, w12, w3, l1acc=l1acc, out32=True):
+    DRAM tensors, `resid` of the output's padded shape and `gate` of it or broadcast over its leading dims (the atom
+    transformer's gate is one sample's, shared by all M). Budgeted as `out32` (the res32 CBs are single-buffered, so
+    they fit where its double-buffered fp32 output does)."""
+    if not eligible(x, w12, w3, l1acc=l1acc, out32=True) or gate is None:
         return False
     ct = int(w3.shape[-1]) // 32
     shape = [int(d) for d in x.padded_shape][:-1] + [32 * ct]
-    return all(t is not None and t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT
-               and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
-               and t.memory_config().buffer_type == ttnn.BufferType.DRAM
-               and [int(d) for d in t.padded_shape] == shape for t in (resid, gate))
+    gs = [int(d) for d in gate.padded_shape]
+    return (all(t is not None and t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT
+                and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+                and t.memory_config().buffer_type == ttnn.BufferType.DRAM for t in (resid, gate))
+            and [int(d) for d in resid.padded_shape] == shape
+            and (gs == shape or (gs[-2:] == shape[-2:] and math.prod(gs[:-2]) == 1)))
 
 
 def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None, out32=False) -> bool:
@@ -351,7 +355,8 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     written: `resid = resid_src + f(x)` out of place.
     `rne`: fc2's result is rounded to bf16 nearest-even before the gate multiply, which reads it truncated otherwise
     (WS_RNE); not with `pack_silu`. Off by default, so every existing caller is unchanged.
-    `gres` (with a float32 `resid`, both of the output's padded shape, `gres_eligible`): the gated residual
+    `gres` (with a float32 `resid` of the output's padded shape, the gate of it or broadcast over its leading dims,
+    `gres_eligible`): the gated residual
     `resid + f(x) * gres`, the product and the sum each one float32 rounding on the SFPU (WS_GRES), written over
     `resid`, which is returned. Not with `ln`, `resid2`, `rows`, `resid_src` or `out32`."""
     if resid is not None:
@@ -377,7 +382,8 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     if gres is not None:
         assert resid is not None and resid.dtype == ttnn.float32 and ln is None and resid2 is None \
             and rows is None and resid_src is None and not out32
-        defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"))
+        rows_g = math.prod(int(d) for d in gres.padded_shape[:-1]) // 32
+        defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
     elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
     return _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, resid2=resid2, rows=rows, resid_src=resid_src,

@@ -207,15 +207,17 @@ def test_atom_ws_transition_against_float64(F):
 
 @pytest.mark.skipif(not _device_available(), reason="needs a TT card and TT_VISIBLE_DEVICES pinned to it")
 @pytest.mark.parametrize("F", [1888, 7136])
-def test_atom_gres_against_float64(F):
+@pytest.mark.parametrize("bcast", [False, True])
+def test_atom_gres_against_float64(F, bcast):
     """atom_gres (GATED): the transition's gated residual `a1 + t * g` inside the atom_ws program against today's
-    atom_ws program + fp32 addcmul, both graded against float64; the new error must not exceed 1.1x today's."""
+    atom_ws program + fp32 addcmul, both graded against float64; the new error must not exceed 1.1x today's.
+    `bcast`: the gate is one sample's (1, F, C), shared by all M, as `cond_terms` builds it in a fold."""
     from tt_bio import tenstorrent as T
     from tt_bio.protenix import AtomTransformer, _Sig, _gated_residual
     dev = T.get_device()
     torch.manual_seed(F + 2)
     M, C, Hd = 5, 128, 256
-    x, a1, g = torch.randn(M, F, C), torch.randn(M, F, C), torch.sigmoid(torch.randn(M, F, C))
+    x, a1, g = torch.randn(M, F, C), torch.randn(M, F, C), torch.sigmoid(torch.randn(1 if bcast else M, F, C))
     w = {"ct.linear_nobias_a1.weight": torch.randn(Hd, C) / C ** 0.5,
          "ct.linear_nobias_a2.weight": torch.randn(Hd, C) / C ** 0.5,
          "ct.linear_nobias_b.weight": torch.randn(C, Hd) / Hd ** 0.5}                 # (out, in)
@@ -238,6 +240,6 @@ def test_atom_gres_against_float64(F):
     h = torch.nn.functional.silu(xd @ bf(w["ct.linear_nobias_a1.weight"]).T) * (xd @ bf(w["ct.linear_nobias_a2.weight"]).T)
     ref = a1.double() + (h @ bf(w["ct.linear_nobias_b.weight"]).T) * g.double()
     rel = lambda a: ((a - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()   # noqa: E731
-    print(f"atom_gres F {F}: equal {torch.equal(old, new)} rel_rms old {rel(old):.3e} new {rel(new):.3e} "
+    print(f"atom_gres F {F} bcast {bcast}: equal {torch.equal(old, new)} rel_rms old {rel(old):.3e} new {rel(new):.3e} "
           f"max_err old {(old - ref).abs().max().item():.3e} new {(new - ref).abs().max().item():.3e}")
     assert rel(new) <= 1.1 * rel(old)
