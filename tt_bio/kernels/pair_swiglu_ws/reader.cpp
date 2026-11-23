@@ -13,7 +13,9 @@
 // is x, which compute keeps in c_5), and under WS_RESID2 the second
 // residual's into c_24 (common runtime arg 8).
 //
-// Under WS_GRES the float32 gate's row tile follows the residual's into c_31.
+// Under WS_GRES the float32 gate's row tile follows the residual's into c_31. The gate may broadcast over the
+// residual's leading dims (one sample's gate for every sample): WS_GRES_ROWS is its tile-row count, row r reads
+// gate row r % WS_GRES_ROWS.
 // Under WS_RES32 the residual is float32 (its pages are 4 KB; `tr` is c_20's page size either way).
 //
 // Under WS_RELU c_1 holds w1 alone ([KT, NH] tiles) and the row-replicated biases are read once into c_21 (b1, NH
@@ -259,7 +261,7 @@ void kernel_main() {
         cb_reserve_back(cb_gres, CT);
         uint32_t wg = get_write_ptr(cb_gres);
         for (uint32_t c = 0; c < CT; ++c, wg += tr) {
-            noc_async_read_page(r * CT + c, sgr, wg);
+            noc_async_read_page((r % WS_GRES_ROWS) * CT + c, sgr, wg);
         }
 #endif
 #endif
