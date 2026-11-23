@@ -935,6 +935,8 @@ _FAST_MODE = False
 #                   chunk and the row's first core reads it once and multicasts it (`pair_swiglu_ws.hs_layout`): Kestrel
 #                   otherwise reads each 835 KB chunk on 27 cores, ~90 MB a call. Same rows per group. Bit-identical; one hsplit
 #                   call 3.51 -> 3.32 ms at 256 tokens, 11.81 -> 11.68 at 512, 46.37 -> 46.16 at 1024.
+#   triatt_tail_wmc gated_out_proj (the tri-attention tail) reads Wo on core 0 and multicasts it, up to
+#                   `triatt_qkv.TAIL_WMC_MAX_ROWS` output rows (Kestrel 256: ~56 MB of weight reads a call). Bit-identical.
 #   small_mm        Blackhole: three narrow-N linears on minimal_matmul with blocks measured at Kestrel's shapes
 #                   (`small_mm`): the atom transformer's bf16-operand fp32-accumulated linears, the pair-bias projection
 #                   ([S*S, c] x [c, 16] fp32) and the OPM output linear ([rows*J, 1024] x [1024, 512]). ttnn's programs
@@ -1053,7 +1055,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
-           "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc")
+           "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1088,7 +1090,7 @@ UNGRADED_LEVERS = frozenset({"atom_ws", "trunk_trace", "triatt_head_groups", "tr
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
                              "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
-                             "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc"})
+                             "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
@@ -3353,6 +3355,33 @@ _DIT_STEP_MM = {(True, 24, 96): (4, 1, 16, 1, 4), (True, 24, 48): (4, 1, 8, 1, 4
 # (`dit_qkvf`: 16 heads x 64 lanes = K 32 tiles at c_s 768), which _DIT_STEP_MM never measured. fp32 accumulation
 # only: under bf16 accumulation the fused projection loses to ttnn.linear at 17 row tiles (perf/spd/bg_gres_check.py).
 _DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
+# Blackhole, fp32 accumulation only (the fp32 stream's SFPU epilogue): (K tiles, N tiles) -> block. The attention's
+# output projection (K 24 plain, 32 on padded head lanes) and the transition's b (K 48) at c_a 768; K block 2 as
+# 8 blocks swept (perf/kestrel/wcdres/unit.py, qb2 c1, 5 samples x 256/512/1024 tokens): (4, 4, 4, 1, 4) fastest at every
+# shape but one (within 2 %), 0.081 -> 0.053 ms (o24), 0.093 -> 0.066 (b48) at 256, 0.324 -> 0.228 (b48) at 1024, against
+# today's projection + addcmul_at; float64 error 0.998-1.008x today's.
+_DIT_GRES_MM_BH = {(24, 24): (4, 4, 4, 1, 4), (32, 24): (4, 4, 4, 1, 4), (48, 24): (4, 4, 4, 1, 4)}
+
+
+def dit_gres_mm(x, w, gate, resid, ckc, k1):
+    """`resid + gate * (x @ w)` as one mm_gres matmul (`dit_gres`), or None where it does not serve: the lever off, no
+    measured block for the shape (Blackhole: fp32 accumulation only), a gate the kernel cannot read in place, a
+    residual whose rows are not x's. `gate` is a tensor or a `_ColWin`, with x's rows or one sample's rows shared by
+    every sample of a sample-batched x."""
+    if not lever("dit_gres"):
+        return None
+    kt, nt = int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32
+    blk = _DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (_DIT_GRES_MM_BH.get((kt, nt)) if k1 else None)
+    if blk is None:
+        return None
+    from tt_bio import mm_gres
+    try:
+        out = mm_gres.matmul_gate_add(x, w, None, tuple(gate) if isinstance(gate, _ColWin) else gate, resid, blk,
+                                      COMPUTE_GRID_MAIN, ckc)
+    except RuntimeError:   # a block the program cannot place at this shape: today's path serves it
+        out = None
+    DIT_GRES_STATS[0 if out is not None else 1] += 1
+    return out
 # Blackhole, fp32 accumulation only (K block 2 has no wrong pixel there): (K tiles, N tiles) -> ((min M tiles, block),
 # ...), the last row whose M floor the call reaches serves. Fastest arm per M on a 768-wide token DiT, 5 samples of
 # 512 / 1024 / 2048 rows (op_probe mm16, qb2 dlin-1118T1050); a shape or M where no arm beat ttnn's program keeps
@@ -14583,7 +14612,7 @@ class AttentionPairBias(Module):
             qkv = lp.linear(s, qkvg[0], qkvg[1], dtype=lp.qkv)
             o = self._qkvf(qkv, z, int(qkv.shape[-2]), bias_precomputed, seq_mask, qkvg=True)
             if o is not None:
-                return self._gate_out(s, o[0], cat_w, gated=o[1])
+                return self._gate_out(s, o[0], cat_w, gres, gated=o[1])
             raise AssertionError("apb_qkvg: _qkvf declined a call _qkvg_weights accepted")
         if not self.atom_level:
             qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
@@ -14960,23 +14989,11 @@ class AttentionPairBias(Module):
         return ttnn.linear(s, g_weight, compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
 
     def _gres(self, o, o_weight, gres, ckc, k1):
-        """`resid + gate * (o @ o_weight)` as one mm_gres matmul (`dit_gres`, Wormhole token DiT), or None where it
-        does not serve: no measured block for the shape, a gate window the kernel cannot read in place, a residual
-        whose rows are not o's."""
-        if gres is None or self.atom_level or not (lever("dit_gres") and is_wormhole()):
+        """`resid + gate * (o @ o_weight)` through `dit_gres_mm` on the token DiT, or None where it does not serve."""
+        if gres is None or self.atom_level:
             return None
-        resid, gate = gres
-        blk = _DIT_GRES_MM.get((bool(k1), int(o_weight.padded_shape[-2]) // 32, int(o_weight.padded_shape[-1]) // 32))
-        if blk is None:
-            return None
-        from tt_bio import mm_gres
-        try:
-            out = mm_gres.matmul_gate_add(o, o_weight, None, tuple(gate) if isinstance(gate, _ColWin) else gate,
-                                          resid, blk, COMPUTE_GRID_MAIN, ckc)
-        except RuntimeError:   # a block the program cannot place at this shape: today's path serves it
-            out = None
+        out = dit_gres_mm(o, o_weight, gres[1], gres[0], ckc, k1)
         self.gres_hit = out is not None
-        DIT_GRES_STATS[0 if self.gres_hit else 1] += 1
         return out
 
     def _gate_out(self, s, o, cat_w, gres=None, g=None, gated=False):
@@ -14987,7 +15004,9 @@ class AttentionPairBias(Module):
             lp, lw = self._lp
             g_weight, o_weight = cat_w or (lw["g_weight"], lw["o_weight"])
             if gated:  # apb_qkvg: o is already o * sigmoid(s W_g) at lp.mid
-                x = lp.linear(o, o_weight, dtype=lp.out)
+                x = self._gres(o, o_weight, gres, lp.ckc, lp.k1)
+                if x is None:
+                    x = lp.linear(o, o_weight, dtype=lp.out)
                 ttnn.deallocate(o)
                 return x
             # The gate is written at o's format: a multiply whose b carries a fused sigmoid is wrong on
