@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Resident weights read once and multicast to the grid rectangle, for readers whose every core needs every weight
-// tile (trimul T1, the T2 tails). One core (the `sender`) reads the CB regions from DRAM as before and calls
+// tile (trimul T1, the T2 tails, the tri-attention tail). One core (the `sender`) reads the CB regions from DRAM as before and calls
 // `send`; every other core skips the reads and calls `receive`. Receivers count themselves ready on the sender's
 // semaphore 0; the sender then writes the regions and sets semaphore 1 on every core, ordered behind the data on
 // the same path (pair_swiglu_ws's WS_MCAST handshake). Common args MC.. : x0, y0, x1, y1 (NOC coordinates of the
@@ -40,7 +40,7 @@ inline void receive() {
 
 // The same for a core set given as rectangles in runtime args from A on: nrect, then x0, y0, x1, y1, ndest per
 // rectangle (NOC coordinates; ndest counts the rectangle's cores other than the sender). A raster range of the grid
-// is at most three rectangles (triatt_ln's column groups). Semaphores R (ready, on the sender) and V (valid), so a
+// is at most three rectangles. Semaphores R (ready, on the sender) and V (valid), so a
 // kernel that already uses semaphore 0 picks others.
 template <uint32_t R, uint32_t V>
 inline void send_rects(const uint32_t* addr, const uint32_t* bytes, uint32_t n, uint32_t A) {
