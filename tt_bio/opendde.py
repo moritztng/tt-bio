@@ -667,6 +667,9 @@ BH_S8 = BH_S7 | {"atom_ws", "atom_kvcat", "ws_hsplit_mmred", "triatt_tail_zt"}
 # Stack S8' (GATED, Blackhole normal only): S8 plus the DiT transition hidden silu(x a1) * (x a2) as one mm_gate program
 # (dit_mmgate; unit qb2 c1: 512 rows 0.207 -> 0.150 ms a call, rel_rms vs float64 0.97-1.00x today's).
 BH_S8P = BH_S8 | {"dit_mmgate"}
+# Stack S9 (GATED, Blackhole normal only): S8' plus the atom transition's gated residual inside the atom_ws program
+# (atom_gres; float64 unit test_atom_gres_against_float64, rel_rms 1.00x today's).
+BH_S9 = BH_S8P | {"atom_gres"}
 # Bit-identical, 256 tokens only: trimul_t1_il4 moves T1 rows between cores (balance_split's 10 % rule fires it at 256,
 # not at 512+; module A/B on qb2 p300c, 1350 MHz: 3.63 -> 3.13 ms a call, torch.equal at 256/512/1024) and
 # trimul_t2_wmc multicasts the T2 weights (1.30 -> 1.08 ms a call, torch.equal; gated off above 256 where it loses).
@@ -677,7 +680,7 @@ BH_S8P = BH_S8 | {"dit_mmgate"}
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16)
                     | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc"}
-                    | BH_DIT | BH_TRUNK | BH_S8P | BH_ATOM)
+                    | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
