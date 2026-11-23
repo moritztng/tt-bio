@@ -70,8 +70,9 @@ def test_the_frame_sdpa_equals_split_sdpa_join(N, M, fp32, kvcat):
     F = NP + W - NQ
     key = torch.arange(nb)[:, None, None] * NQ - PAD_LEFT + torch.arange(NK)[None, None, :]
     mask = ((key >= 0) & (key < N)).expand(nb, NQ, NK).float()
-    zs = PX.AtomTransformer._superset_bias(at, torch.randn(nb, H, NQ, NK), mask, nb)
     dt = ttnn.float32 if fp32 else ttnn.bfloat16
+    z = ttnn.from_torch(torch.randn(nb, H, NQ, NK), dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev)
+    zs = PX.AtomTransformer._superset_bias(at, z, mask, nb)                 # takes the device z, as the model does
     frames = []
     for bias in (True, False, False):                                       # q has a bias row value
         x = torch.zeros(M, 1, F, H * DH)
@@ -171,7 +172,7 @@ def test_atom_kvcat_linear_against_k_and_v(F):
 @pytest.mark.skipif(not _device_available(), reason="needs a TT card and TT_VISIBLE_DEVICES pinned to it")
 @pytest.mark.parametrize("F", [1888, 7136])
 def test_atom_ws_transition_against_float64(F):
-    """atom_ws (GATED): the atom transition as one `pair_swiglu_ws` program (bf16 out, cast to fp32) against today's
+    """atom_ws (GATED): the atom transition as one `pair_swiglu_ws` program (fp32 out) against today's
     a1 (silu), a2, multiply and b, both graded against float64; the new error must not exceed 1.1x today's."""
     from tt_bio import tenstorrent as T
     from tt_bio.protenix import AtomTransformer

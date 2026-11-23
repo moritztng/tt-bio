@@ -1525,16 +1525,19 @@ class AtomTransformer(_KeyedWeights, Module):
 
     def _transition(self, an, ctb):
         """`linear_b(silu(an a1) * (an a2))`. `atom_ws` (GATED): one `pair_swiglu_ws` program, [a1 | a2] and b
-        resident in L1, where four programs (a1, a2, the multiply, b) run otherwise. It writes bf16, cast back to
-        the stream's dtype, so a block runs two programs where it ran four."""
+        resident in L1, where four programs (a1, a2, the multiply, b) run otherwise. It writes the stream's dtype
+        (fp32 straight from the dest, as linear_b does), so a block runs one program where it ran four. a2 rounds to
+        bf16 before the gate multiply as linear_a2 does (rne): the multiply's truncated read graded 1.50x today's error.
+        The silu stays on the math thread (no ws_psilu here), which the rounding needs."""
         if _T.lever("atom_ws") and an.dtype == ttnn.bfloat16:
             parts = self._ws_parts(ctb)
             acc = _T.lever("ws_l1acc")
-            if len(parts) == 1 and _pair_ws.eligible(an, *parts[0], l1acc=acc):
+            o32 = self.dtype == ttnn.float32
+            if len(parts) == 1 and _pair_ws.eligible(an, *parts[0], l1acc=acc, out32=o32):
                 out = _pair_ws.pair_swiglu(an, *parts[0], self.compute_kernel_config.math_fidelity, l1acc=acc,
-                                           pack_silu=_T.lever("ws_psilu"))
+                                           out32=o32, rne=True)
                 _T._latch("atom_ws", "served")
-                return out if out.dtype == self.dtype else ttnn.typecast(out, self.dtype)
+                return out
             _T._latch("atom_ws", "declined")
         b1 = self._lin(an, ctb + "linear_nobias_a1.weight", activation="silu")
         b2 = self._lin(an, ctb + "linear_nobias_a2.weight")
@@ -1865,6 +1868,19 @@ class DiffusionModule(_KeyedWeights):
             v = ttnn.from_torch(self._w[key].t().contiguous().float().to(torch.bfloat16),
                                 layout=ttnn.TILE_LAYOUT, device=get_device(), dtype=self._dit_lp.w)
             cache[key] = v
+        return v
+
+    def _w_tt_lp_gate(self, Cc, group):
+        """`dit_mmgate`'s weight: the transition's a1 and a2 as `_w_tt_lp` rounds them, interleaved in column groups of
+        `group` (`mm_gate.interleave`), cached per block and group."""
+        from tt_bio import mm_gate
+        cache = self.__dict__.setdefault("_wc_dit_gate", {})
+        v = cache.get((Cc, group))
+        if v is None:
+            rd = lambda k: self._w[k].t().contiguous().float().to(torch.bfloat16)  # noqa: E731
+            v = ttnn.from_torch(mm_gate.interleave(rd(Cc + "linear_nobias_a1.weight"), rd(Cc + "linear_nobias_a2.weight"),
+                                                   group), layout=ttnn.TILE_LAYOUT, device=get_device(), dtype=self._dit_lp.w)
+            cache[(Cc, group)] = v
         return v
 
     def _ln_dit(self, x, wkey, bkey=None):
@@ -2427,10 +2443,12 @@ class DiffusionModule(_KeyedWeights):
             ao = (attn if gres and apb.gres_hit else
                   gated(a_t, attn, 2 * _bi, A + "linear_a_last.weight", A + "linear_a_last.bias"))
             an2 = ctb_adaln(ao, s_t, dtype=ln_dt, s_terms=terms(2 * _bi + 1))
-            if lp:
+            bb = _T.dit_mmgate(an2, int(self._w[Cc + "linear_nobias_a1.weight"].shape[0]),
+                               lambda group, Cc=Cc: self._w_tt_lp_gate(Cc, group), lp) if lp else None
+            if bb is None and lp:
                 bb = ttnn.multiply(linlp(an2, Cc + "linear_nobias_a1.weight", ttnn.bfloat16, "silu"),
                                    linlp(an2, Cc + "linear_nobias_a2.weight", ttnn.bfloat16), dtype=lp.mid)
-            else:
+            elif bb is None:
                 bb = ttnn.multiply(linb(an2, Cc + "linear_nobias_a1.weight", act="silu"),
                                    linb(an2, Cc + "linear_nobias_a2.weight"))
             w_b = self._w_tt_lp(Cc + "linear_nobias_b.weight") if lp else wtt(Cc + "linear_nobias_b.weight")
