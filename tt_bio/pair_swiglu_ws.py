@@ -382,7 +382,7 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     if gres is not None:
         assert resid is not None and resid.dtype == ttnn.float32 and ln is None and resid2 is None \
             and rows is None and resid_src is None and not out32
-        rows_g = math.prod(int(d) for d in gres.padded_shape[:-1]) // 32
+        rows_g = math.prod([int(d) for d in gres.padded_shape][:-1]) // 32
         defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
     elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
