@@ -2658,6 +2658,7 @@ class ConfidenceHead:
         import re
         from .tenstorrent import Pairformer
         self._w = dict(conf_state_dict)
+        self._gf = {}                                                    # `_g`'s fp32 copies
         self.dev = device
         self.compute_kernel_config = compute_kernel_config
         nb = 1 + max(int(re.search(r"pairformer_stack\.blocks\.(\d+)\.", k).group(1))
@@ -2686,7 +2687,12 @@ class ConfidenceHead:
         self._bias_scale = [b.attention_pair_bias._bias_scale for b in self.pf.blocks]
 
     def _g(self, k):
-        return self._w[k].float()
+        """Host weight `k` in fp32, converted once: the host lane reads the single track's ~17 M weights
+        every confidence sample, and a bf16 checkpoint paid their conversion each time."""
+        w = self._gf.get(k)
+        if w is None:
+            w = self._gf[k] = self._w[k].float()
+        return w
 
     def _bias(self, k):
         return self._w[k].float() if k in self._w else 0.0
@@ -2759,7 +2765,7 @@ class ConfidenceHead:
         for i, b in enumerate(biases):
             p = f"pairformer_stack.blocks.{i}."
             a, t = p + "attention_pair_bias.", p + "single_transition."
-            b = torch.as_tensor(b).float().reshape(-1, *b.shape[-3:])[0, :, :N, :N] / self._bias_scale[i]
+            b = torch.as_tensor(b).reshape(-1, *b.shape[-3:])[0, :, :N, :N].float() / self._bias_scale[i]
             H = b.shape[0]
             x = F.layer_norm(s, (C,), self._g(a + "layernorm_a.weight"), self._g(a + "layernorm_a.bias"))
             heads = lambda w, bias=None: F.linear(x, self._g(a + w), bias).reshape(N, H, -1).transpose(0, 1)  # noqa: E731
@@ -2789,8 +2795,18 @@ class ConfidenceHead:
         import torch
         import torch.nn.functional as F
         a2t = feats["atom_to_token_idx"].long(); a2ta = feats["atom_to_tokatom_idx"].long()
-        aln = F.layer_norm(s_single[a2t], (self._c_s,)) * self._g("plddt_ln.weight") + self._bias("plddt_ln.bias")
-        return torch.einsum("nc,ncb->nb", aln, self._g("plddt_weight")[a2ta])                # (N_atom, n_bins)
+        # The layer norm is per row, so it runs on the N tokens before the atom gather; then one GEMM gives every
+        # token its logits for all atom slots, and each atom picks its (token, slot). Gathering a weight per atom
+        # instead wrote 100 KB per atom (205 MB a sample at 2048 atoms) and took ~100 ms of the host lane per
+        # sample on one thread, against ~3 ms for this. Closer to an f64 reference, not bit-equal (sum order).
+        aln = F.layer_norm(s_single, (self._c_s,)) * self._g("plddt_ln.weight") + self._bias("plddt_ln.bias")
+        w = self._g("plddt_weight")                                                          # (slots, c_s, n_bins)
+        S, C, B = w.shape
+        wt = self._gf.get("plddt_weight/cs-major")
+        if wt is None:
+            wt = self._gf["plddt_weight/cs-major"] = w.permute(1, 0, 2).reshape(C, S * B).contiguous()
+        logits = aln @ wt
+        return logits.view(-1, S, B)[a2t, a2ta]                                              # (N_atom, n_bins)
 
     # ---------------------------------------------------------------------------
     # Device-resident confidence path (opt-in). The host path (confidence())
