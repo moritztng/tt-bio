@@ -112,6 +112,7 @@ from tt_bio.runtime import (
     P300_SUBSYSTEMS,
     bind_host_threads,
     build_local_workers,
+    chip_summary,
     conflicting_mpi_env,
     mpi_env_warning,
     detect_tenstorrent_devices,
@@ -2225,6 +2226,7 @@ def preflight_cmd(models, download, cache):
     cache_dir = weights.cache_root(root)
     free = shutil.disk_usage(cache_dir if cache_dir.exists() else Path.home()).free
     click.echo(f"cache {cache_dir}  ({free / (1 << 30):.0f} GiB free)")
+    click.echo(f"chips {chip_summary()}")
     _warn_conflicting_mpi_env()
     click.echo()
 
@@ -2367,7 +2369,7 @@ def _print_weights_table(rows, root) -> None:
         note = f"  ({st.extra})" if st.extra else ""
         if st.override:
             note += f"  [${st.override}]"
-        click.echo(f"{a.key:{width}s}  {a.models[0]:14s} {src[a.key]:{swidth}s} "
+        click.echo(f"{a.key:{width}s}  {(a.models or ('-',))[0]:14s} {src[a.key]:{swidth}s} "
                    + click.style(f"{st.state:8s}", fg=colour.get(st.state))
                    + f" {size:>8s}  {st.path or '-'}{note}")
 
