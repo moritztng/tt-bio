@@ -1842,6 +1842,25 @@ class DiffusionModule(_KeyedWeights):
         # independent everywhere but the attention, whose staged bias masks the new keys).
         self._dit_bpad = (_T.lever("dit_bpad") and not self._dit_sdpa32
                           and all(apb.token_dit for (_, apb, _, _, _) in self._dit))
+        self._upload_dit_weights()
+
+    def _upload_dit_weights(self):
+        """The token DiT's linears that `_token_dit_device` would otherwise upload on the first denoise step, uploaded
+        with the module, as AdaLN and AttentionPairBias already are. Uploaded at step 0 they land among that fold's
+        transients (the conditioning, dit_shoist's ~1 GB of wide terms at 2k tokens) and stay there as islands once
+        those are freed: Kestrel's 7wux on Wormhole then had 388 MiB a bank free but no 127 MiB block for the
+        confidence head. Same tensors, same caches, so no output moves; only their addresses do."""
+        lp = self._dit_lp
+        wtt = self._w_tt_dit if self._dit_fp32 else self._w_tt
+        shoist = _T.lever("dit_shoist")
+        if shoist:
+            self._dit_shoist_weights(self._dit_dtype)
+        for _, _, _, A, Cc in self._dit:
+            if not shoist:
+                for pre in (A + "linear_a_last.", Cc + "linear_s."):
+                    wtt(pre + "weight"); wtt(pre + "bias", False)
+            for k in ("linear_nobias_a1.weight", "linear_nobias_a2.weight", "linear_nobias_b.weight"):
+                self._w_tt_lp(Cc + k) if lp else wtt(Cc + k)
 
 
     def _up_dit(self, t):
@@ -2467,21 +2486,8 @@ class DiffusionModule(_KeyedWeights):
         linears off this step's `s_t`, two 768-column windows a block in order (attention, transition).
         The adaLN terms take the s-norm's gamma folded into their weights (`AdaLN.folded_weights`),
         as Boltz-2's hoisted conditioning does."""
+        w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(s_t.dtype)
         dt = s_t.dtype
-        ws = self.__dict__.setdefault("_dit_shoist_w", {})
-        if dt not in ws:
-            sw, sb, bw, gw, gb = [], [], [], [], []
-            for adaln_a, _apb, ctb_adaln, A, Cc in self._dit:
-                for ad in (adaln_a, ctb_adaln):
-                    w_sc, b_sc, w_sb = ad.folded_weights()
-                    sw.append(w_sc); sb.append(b_sc); bw.append(w_sb)
-                for pre in (A + "linear_a_last.", Cc + "linear_s."):
-                    gw.append(self._w[pre + "weight"].t()); gb.append(self._w[pre + "bias"])
-            up = lambda t: ttnn.from_torch(t.float().contiguous(), dtype=dt, layout=ttnn.TILE_LAYOUT,  # noqa: E731
-                                           device=self.dev)
-            ws[dt] = (up(torch.cat(sw, 1)), up(torch.cat(sb, 0).reshape(1, -1)), up(torch.cat(bw, 1)),
-                      up(torch.cat(gw, 1)), up(torch.cat(gb, 0).reshape(1, -1)))
-        w_sc, b_sc, w_sb, w_g, b_g = ws[dt]
         ckc = self._dit_ckc
         s_hat = ttnn.layer_norm(s_t, epsilon=1e-5, compute_kernel_config=ckc)
         lin = lambda x, w, b=None, act=None: ttnn.linear(  # noqa: E731
@@ -2501,6 +2507,23 @@ class DiffusionModule(_KeyedWeights):
         out = (lin(s_hat, w_sc, b_sc, sig), lin(s_hat, w_sb), lin(s_t, w_g, b_g, sig))
         ttnn.deallocate(s_hat)
         return out
+
+    def _dit_shoist_weights(self, dt):
+        """`_dit_shoist`'s five device weights at `dt`, uploaded once (with the module, `_upload_dit_weights`)."""
+        ws = self.__dict__.setdefault("_dit_shoist_w", {})
+        if dt not in ws:
+            sw, sb, bw, gw, gb = [], [], [], [], []
+            for adaln_a, _apb, ctb_adaln, A, Cc in self._dit:
+                for ad in (adaln_a, ctb_adaln):
+                    w_sc, b_sc, w_sb = ad.folded_weights()
+                    sw.append(w_sc); sb.append(b_sc); bw.append(w_sb)
+                for pre in (A + "linear_a_last.", Cc + "linear_s."):
+                    gw.append(self._w[pre + "weight"].t()); gb.append(self._w[pre + "bias"])
+            up = lambda t: ttnn.from_torch(t.float().contiguous(), dtype=dt, layout=ttnn.TILE_LAYOUT,  # noqa: E731
+                                           device=self.dev)
+            ws[dt] = (up(torch.cat(sw, 1)), up(torch.cat(sb, 0).reshape(1, -1)), up(torch.cat(bw, 1)),
+                      up(torch.cat(gw, 1)), up(torch.cat(gb, 0).reshape(1, -1)))
+        return ws[dt]
 
 
     def _denoise_multiplicity(self, x_noisy, t_hat, cond):

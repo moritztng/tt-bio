@@ -588,10 +588,16 @@ PAIR16 = frozenset({"dit_z16", "dit_mask16"})
 # Wormhole normal takes dit_qkvf and dit_rec_k, both coordinate-identical to the set before them on WH (.103 Galaxy, chip 0,
 # 2026-11-21, AICLK median 1000 MHz, 4 folds an arm): DiT loop 256 -1.34 s (qkvf) and -3.61 s (rec_k), 512 -1.99 / -5.42 s,
 # coords sha256 equal per arm (rec_check max_vs_shipped 0.0 at N 512/1024, bf16 and fp32). Blackhole already had both.
+# KESTREL-WC stack S2 (GATED, Wormhole normal, graded as one stack): the rest of WH_DIT (below). dit_shoist (every DiT block's
+# conditioning as three wide linears a step) moves the output; atom_mm16 and dit_mask_chain did not on the .103 probe.
+# .103 Galaxy, AICLK median 1000 MHz, 4 folds an arm (2026-11-21): DiT loop 512 -3.52 s, 256 -1.66 s beyond dit_qkvf.
+# Blackhole normal already carries all three through BH_DIT. Plus dit_kc, the fp32 DiT attention's full k chunk on
+# Wormhole: -24.9 ms a 512 denoise step on the same probe, float64 error 1.00-1.01x today's in emulation (s2wh/kchunk_f64).
+WH_S2 = frozenset({"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"})
 NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram",
                     "transition_b8", "ws_b8_plain", "trimul_t1_c512", "dit_qbox", "dit_qkvf",
-                    "dit_rec_k"} | WH_APB)
+                    "dit_rec_k"} | WH_APB | WH_S2)
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # routes (trimul_bres_bh, trimul_t1_2g), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
@@ -674,7 +680,7 @@ BH_S8P = BH_S8 | {"dit_mmgate"}
 # ws_hsplit_wmc (bit-identical, every size): one hsplit call 3.51 -> 3.32 ms at 256, 11.81 -> 11.68 at 512.
 # triatt_tail_wmc (bit-identical, 256 tokens only): gated_out_proj 1.27 -> 1.13 ms (plain), 2.53 -> 2.28 ms (z^T form)
 # a call at 256, torch.equal at 256/512/1024; neutral at 512 and 2.6 % slower at 1024, so TAIL_WMC_MAX_ROWS stops it.
-BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16)
+BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"})
                     | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc"}
                     | BH_DIT | BH_TRUNK | BH_S8P | BH_ATOM)
