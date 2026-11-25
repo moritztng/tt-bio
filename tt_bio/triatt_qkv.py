@@ -409,8 +409,11 @@ TAIL_T_R = 0
 # NOC moves a row tile a channel tile) and wrote the sums, one channel tile at a time, serial with compute's adds: at 256
 # that chain alone is 1.79 of the call's 2.25 ms (perf/kestrel/k256/tail_attr.py, state/kestrel/WC/K256.md). The lever
 # gives the shuffle to the reader RISC, which idles once o and g are in, and makes the z-rows and shuffle rings
-# TAIL_T_PIPE_DEPTH channel tiles deep (2: shuffle n+1 and read z n+1 while compute adds n). Same bytes, same adds.
-TAIL_T_PIPE_DEPTH = 2
+# two channel tiles deep up to TAIL_T_PIPE2_MAX_ROWS output rows (shuffle and read z n+1 while compute adds n), one
+# above. Same bytes, same adds: torch.equal. Module ms, c_z 512, BH p300c c2 at 1350 MHz (run-1125T1539-c2):
+# 256 2.25 -> 1.60 (depth 2, which leaves L1 for R 8 only), 512 5.81 -> 5.41 and 1024 20.46 -> 19.24 (depth 1, R 16;
+# depth 2 at R 8 there 5.61 and 28.3).
+TAIL_T_PIPE2_MAX_ROWS = 256 * 256
 TAIL_T_PIPE = None   # bench-only override of the ring depth (0 off, 1, 2); None = the lever
 TAIL_FORCE = os.environ.get("TT_BIO_TRIATT_TAIL")   # "1" / "0" overrides the `triatt_tail` lever
 # triatt_tail_wmc: core 0 reads Wo (and the bias rows) and multicasts them instead of every core reading them from
@@ -526,9 +529,14 @@ def _tail_wmc(o, grid) -> bool:
     return grid[0] * grid[1] > 1 and rows <= TAIL_WMC_MAX_ROWS and lever("triatt_tail_wmc")
 
 
-def _tail_t_pipe() -> int:
+def _tail_t_pipe(o) -> int:
+    """z^T ring depth for o's tail under triatt_tail_t_pipe (0 = the lever is off)."""
     from .tenstorrent import lever
-    return TAIL_T_PIPE if TAIL_T_PIPE is not None else TAIL_T_PIPE_DEPTH * lever("triatt_tail_t_pipe")
+    if TAIL_T_PIPE is not None:
+        return TAIL_T_PIPE
+    if not lever("triatt_tail_t_pipe"):
+        return 0
+    return 2 if int(o.padded_shape[0]) * int(o.padded_shape[2]) <= TAIL_T_PIPE2_MAX_ROWS else 1
 
 
 def _abl():
@@ -536,7 +544,7 @@ def _abl():
 
 
 def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, zt=None, zt_rows=0):
-    pipe = _tail_t_pipe() if trans else 0
+    pipe = _tail_t_pipe(o) if trans else 0
     from .trimul_tail import _mcast_args
     B, kt, St = int(o.padded_shape[0]), int(o.padded_shape[1]), int(o.padded_shape[2]) // TILE
     nt = int(w.shape[-1]) // TILE
@@ -621,7 +629,7 @@ def _tail_t_rows(o, w, z, bias) -> int:
     if not (pz[-3:] == [po[2], po[0], nt * TILE] and all(d == 1 for d in pz[:-3]) and po[0] % TILE == 0):
         return 0
     free = _free_l1(o.device()) if lever("triatt_tail_free") else 0.75 * _l1_bank_bytes()
-    ring = max(_tail_t_pipe(), 1)
+    ring = max(_tail_t_pipe(o), 1)
     for r in (TAIL_T_R,) if TAIL_T_R else (TILE, 16, 8):
         # c_0 Wo, c_1/c_2/c_4 o, g and o*g, c_16 the stage, c_6 the float32 projection (2 bf16 tiles each),
         # c_3/c_18 z rows and the shuffle (`ring` channel tiles each), c_17 the sums, c_7 the bias rows
@@ -696,7 +704,7 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None
     brows = _bias_rows(bias) if bias is not None else None
     key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
-           trans, zt_rows, TAIL_ABL, _tail_t_pipe() if trans else 0, _tail_wmc(o, grid))
+           trans, zt_rows, TAIL_ABL, _tail_t_pipe(o) if trans else 0, _tail_wmc(o, grid))
     entry = _TAIL_CACHE.get(key)
     if entry is None:
         entry = _TAIL_CACHE[key] = _build_tail(o, g, w, out, ckc, grid, resid is not None, brows,

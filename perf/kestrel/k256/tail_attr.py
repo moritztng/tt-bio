@@ -104,7 +104,7 @@ for N in [int(v) for v in A.n.split(",")]:
                 calls[site]()
             ttnn.synchronize_device(dev)
             per.append((time.perf_counter() - t) / reps)
-        row = dict(n=N, cz=C, site=site, abl=m, pipe=TQ._tail_t_pipe(), R=r or TQ._tail_t_rows(od, wd, z, None) if site == "end" else 0,
+        row = dict(n=N, cz=C, site=site, abl=m, pipe=TQ._tail_t_pipe(od), R=r or TQ._tail_t_rows(od, wd, z, None) if site == "end" else 0,
                    ms=round(1e3 * statistics.median(per), 4), ms_min=round(1e3 * min(per), 4),
                    aiclk=aiclk(t0, time.monotonic()), equal_vs_rule=eq)
         s = json.dumps(row); LOG.write(s + "\n"); LOG.flush(); print(s, flush=True)
