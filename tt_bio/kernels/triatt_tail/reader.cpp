@@ -20,6 +20,10 @@
 #define TAILMC 0
 #endif
 
+#ifndef TPIPE
+#define TPIPE 0   // lever triatt_tail_t_pipe (TRANS only), = the c_3 / c_18 ring depth: this RISC shuffles the stage
+#endif
+
 #ifndef GP
 #define GP 0   // head-major g with a head pitch of St + GP row tiles (triatt_ln.head_pitch)
 #endif
@@ -74,6 +78,33 @@ void kernel_main() {
     cb_push_back(w_cb, Kt * Nt);
     if constexpr (OBIAS) cb_push_back(b_cb, Nt);
 
+    // TPIPE: the stage of R row tiles, Nt channel tiles each, goes into z^T's orientation one channel tile at a time:
+    // row q of staged tile (r, n) -> row r0 + r of tile q of c_18 (two 32 B face rows a move), writer_t.cpp's shuffle.
+    constexpr uint32_t stage_cb = tt::CBIndex::c_16, t_cb = tt::CBIndex::c_18;
+    constexpr uint32_t ROW = 16 * 2, FACE = 16 * ROW;
+    auto shuffle = [&](uint32_t blk) {
+        const uint32_t r0 = blk / St * RB % 32;   // blk = bg * St + st, writer_t.cpp's unit
+        cb_wait_front(stage_cb, RB * Nt);
+        const uint32_t stage = get_read_ptr(stage_cb);
+        for (uint32_t n = 0; n < Nt; ++n) {
+            cb_reserve_back(t_cb, 32);
+            const uint32_t slot = get_write_ptr(t_cb);
+            for (uint32_t r = 0; r < RB && !(TAIL_ABL & 64); ++r) {
+                const uint32_t src_tile = stage + (r * Nt + n) * tb, rr = r0 + r;
+                const uint32_t dst_row = ((rr >> 4) * 2) * FACE + (rr & 15) * ROW;
+                for (uint32_t q = 0; q < 32; ++q) {
+                    const uint32_t src = src_tile + ((q >> 4) * 2) * FACE + (q & 15) * ROW;
+                    const uint32_t dst = slot + q * tb + dst_row;
+                    noc_async_read(get_noc_addr(src), dst, ROW);
+                    noc_async_read(get_noc_addr(src + FACE), dst + FACE, ROW);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(t_cb, 32);
+        }
+        cb_pop_front(stage_cb, RB * Nt);
+    };
+
     for (uint32_t v = u0; v < u0 + nunits; ++v) {
         const uint32_t b = TRANS ? v / RB / St * RB + v % RB : v / St;
         const uint32_t jt = TRANS ? v / RB % St : v % St;
@@ -91,5 +122,12 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(g_cb, Kt);
         cb_push_back(o_cb, Kt);
+        // the previous block's stage once this block's first row tile is in (compute projects it meanwhile)
+        if constexpr (TPIPE && TRANS) {
+            if (v % RB == 0 && v > u0) shuffle(v / RB - 1);
+        }
+    }
+    if constexpr (TPIPE && TRANS) {
+        if (nunits) shuffle((u0 + nunits) / RB - 1);
     }
 }

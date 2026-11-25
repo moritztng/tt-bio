@@ -12,6 +12,9 @@
 // share a tile (R < 32) never write each other's rows; the rows a unit does not own are summed and dropped.
 // R < 32 halves or quarters the stage, which is what lets a wide pair (320, 448 channels) fit in L1.
 #include "api/dataflow/dataflow_api.h"
+#ifndef TPIPE
+#define TPIPE 0   // lever triatt_tail_t_pipe, = the c_3 / c_18 ring depth: reader.cpp shuffles the stage into c_18;
+#endif           // this kernel only reads z rows (one channel tile ahead when the ring is 2 deep) and writes the sums
 #ifndef TAIL_ABL
 #define TAIL_ABL 0   // bench-only stage skips (triatt_qkv.TAIL_ABL), 0 in production
 #endif
@@ -45,6 +48,38 @@ void kernel_main() {
         }
     };
 
+    if constexpr (TPIPE) {
+        auto zread = [&](uint32_t st, uint32_t bt, uint32_t off, uint32_t n) {
+            cb_reserve_back(z_cb, 32);
+            uint32_t lz = get_write_ptr(z_cb);
+            for (uint32_t q = 0; q < 32 && !(TAIL_ABL & 32); ++q, lz += tb)
+                rows(z.get_noc_addr(((st * 32 + q) * Bt + bt) * Nt + n), lz, off, false);
+            noc_async_read_barrier();
+            cb_push_back(z_cb, 32);
+        };
+        auto zwrite = [&](uint32_t st, uint32_t bt, uint32_t off, uint32_t n) {
+            for (uint32_t q = 0; q < 32; q += GRAN) {
+                cb_wait_front(s_cb, GRAN);
+                uint32_t l1 = get_read_ptr(s_cb);
+                for (uint32_t k = 0; k < GRAN && !(TAIL_ABL & 4); ++k, l1 += tb)
+                    rows(z.get_noc_addr(((st * 32 + q + k) * Bt + bt) * Nt + n), l1, off, true);
+                noc_async_writes_flushed();
+                cb_pop_front(s_cb, GRAN);
+            }
+        };
+        for (uint32_t u = u0; u < u0 + nunits; ++u) {
+            const uint32_t bg = u / St, st = u % St, bt = bg * R / 32, r0 = bg * R % 32;
+            const uint32_t off = (r0 >> 4) * 2 * FACE + (r0 & 15) * ROW;
+            if constexpr (TPIPE > 1) zread(st, bt, off, 0);
+            for (uint32_t n = 0; n < Nt; ++n) {
+                if (TPIPE > 1 && n + 1 < Nt) zread(st, bt, off, n + 1);   // a second c_3 slot: one ahead
+                else if (TPIPE == 1) zread(st, bt, off, n);
+                zwrite(st, bt, off, n);
+            }
+        }
+        noc_async_write_barrier();
+        return;
+    }
     for (uint32_t u = u0; u < u0 + nunits; ++u) {
         const uint32_t bg = u / St, st = u % St, bt = bg * R / 32, r0 = bg * R % 32;
         const uint32_t off = (r0 >> 4) * 2 * FACE + (r0 & 15) * ROW;
