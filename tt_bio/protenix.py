@@ -1519,16 +1519,34 @@ class AtomTransformer(_KeyedWeights, Module):
         gate = t["gate"] if t else self._lin(s, apb + "linear_a_last.weight", apb + "linear_a_last.bias")
         a1 = _gated_residual(a, attn, gate)
         an = self._adaln(a1, s, ctb + "adaln.", t.get("ctb"), dtype=lo)
-        out = self._transition(an, ctb)
         cg = t["cg"] if t else self._lin(s, ctb + "linear_s.weight", ctb + "linear_s.bias")
-        return _gated_residual(a1, out, cg)
+        if isinstance(cg, _Sig):
+            a2 = self._transition(an, ctb, gres=(a1, cg[0]))
+            if a2 is not None:
+                return a2
+        return _gated_residual(a1, self._transition(an, ctb), cg)
 
-    def _transition(self, an, ctb):
+    def _transition(self, an, ctb, gres=None):
         """`linear_b(silu(an a1) * (an a2))`. `atom_ws` (GATED): one `pair_swiglu_ws` program, [a1 | a2] and b
         resident in L1, where four programs (a1, a2, the multiply, b) run otherwise. It writes the stream's dtype
         (fp32 straight from the dest, as linear_b does), so a block runs one program where it ran four. a2 rounds to
         bf16 before the gate multiply as linear_a2 does (rne): the multiply's truncated read graded 1.50x today's error.
-        The silu stays on the math thread (no ws_psilu here), which the rounding needs."""
+        The silu stays on the math thread (no ws_psilu here), which the rounding needs.
+        `gres` = (a1, gate) (`atom_gres`, GATED, with atom_ws): the block's gated residual `a1 + t * gate` runs in the
+        same program (WS_GRES: fp32 SFPU multiply and add, as the fp32 addcmul), written over a1, which is returned;
+        None when the fused program cannot serve, before anything ran, and the caller composes it."""
+        if gres is not None:
+            if not (_T.lever("atom_gres") and _T.lever("atom_ws") and an.dtype == ttnn.bfloat16
+                    and self.dtype == ttnn.float32):
+                return None
+            parts = self._ws_parts(ctb)
+            acc = _T.lever("ws_l1acc")
+            if len(parts) != 1 or not _pair_ws.gres_eligible(an, *parts[0], *gres, l1acc=acc):
+                _T._latch("atom_gres", "declined")
+                return None
+            _T._latch("atom_gres", "served")
+            return _pair_ws.pair_swiglu(an, *parts[0], self.compute_kernel_config.math_fidelity, l1acc=acc,
+                                        rne=True, resid=gres[0], gres=gres[1])
         if _T.lever("atom_ws") and an.dtype == ttnn.bfloat16:
             parts = self._ws_parts(ctb)
             acc = _T.lever("ws_l1acc")
