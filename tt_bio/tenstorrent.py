@@ -10954,6 +10954,10 @@ _TRIMUL_INPROJ_ROWBLOCK_R = int(os.environ.get("TT_BIO_TRIMUL_INPROJ_ROWBLOCK_R"
 # the alternative is a DRAM round trip; here the alternative is `_in_proj_rows`, joined on the
 # host past `concat_host_bytes()`. ON; "0" sends those shapes back to it.
 _TRIMUL_INPROJ_ROWBLOCK_NORM = env_flag("TT_BIO_TRIMUL_INPROJ_ROWBLOCK_NORM", True)
+# Past the byte gate, norm each row block of the pair once per trimul and hand it to every channel
+# group, instead of slicing and norming it again per group (`_gated_rowblocked(norm_rows=)`).
+# Bit-identical; off only for the A/B.
+_TRIMUL_HOLD_NORM_ROWS = env_flag("TT_BIO_TRIMUL_HOLD_NORM_ROWS", True)
 
 
 def set_trimul_inproj_rowblock(on: bool, r: int | None = None) -> tuple[bool, int]:
@@ -11558,7 +11562,7 @@ class TriangleMultiplication(Module):
         return _acc_concat(blocks, 1, host)
 
     def _gated_rowblocked(self, x_norm_in, w, bias, H, slice_c, perm_a, perm_b, memory_config,
-                          defer_transpose=False, x_in=None):
+                          defer_transpose=False, x_in=None, norm_rows=None):
         """`LN(z) @ w` in row blocks in L1, gated and moved straight into the full destination.
 
         The whole-tensor path writes the fused projection to DRAM and the gated move reads it
@@ -11585,6 +11589,13 @@ class TriangleMultiplication(Module):
         that divides H is next (3008 = 64 * 47 blocks at 64). Rows are independent, so the block
         height changes no bit.
 
+        `norm_rows` (a dict the caller owns for one trimul call, freed with `_free_norm_rows`) keeps
+        each normed row block for the next channel group instead of re-slicing and re-norming it:
+        at the 1024-residue refiner that is 16 groups x 16 blocks of slice + LN, 5.5 s a fold, for
+        3.9 GB of blocks held. The same tensor goes into the same matmul, so no bit moves. Blocks
+        are allocated one at a time, so no single pair-sized block is needed; if holding them gets
+        a refusal, they are dropped and this call and the rest of the trimul norm per group again.
+
         Returns `(None, None)` if the block shape is not eligible, so the caller falls back to the
         whole-tensor projection with nothing spent but the gate.
         """
@@ -11598,27 +11609,43 @@ class TriangleMultiplication(Module):
             l1 = ttnn.L1_MEMORY_CONFIG
         cw = int((x_in if x_norm_in is None else x_norm_in).shape[-1])
         a = b = None
-        for R in heights:
+        attempts = [R for R in heights for _ in range(2)]  # a refused hold retries its height once, unheld
+        retry = False
+        for R in attempts:
             key = (H, cw, slice_c, R, x_norm_in is None, str(memory_config.buffer_type))
-            if not R or R % T or key in _GATED_ROWBLOCK_REFUSED:
+            if retry:
+                retry = False
+            elif not R or R % T or key in _GATED_ROWBLOCK_REFUSED:
                 continue
+            keep = None
+            if x_norm_in is None and norm_rows is not None and not norm_rows.get("off"):
+                if norm_rows.get("R") != R:
+                    self._free_norm_rows(norm_rows)
+                    norm_rows["R"] = R
+                keep = norm_rows["blocks"] = norm_rows.get("blocks", {})
             a = b = None
             try:
                 for s_off in range(0, H, R):
                     e = min(s_off + R, H)
-                    if x_norm_in is None:
+                    held = None if keep is None else keep.get((s_off, e))
+                    if held is not None:
+                        rows = held
+                    elif x_norm_in is None:
                         raw = x_in[:, s_off:e]
                         rows = ttnn.layer_norm(
                             raw, weight=self.in_norm_weight, bias=self.in_norm_bias, epsilon=1e-5,
                             compute_kernel_config=ln_compute_kernel_config(self.compute_kernel_config),
                             memory_config=l1)
                         ttnn.deallocate(raw)
+                        if keep is not None:
+                            keep[(s_off, e)] = rows
                     else:
                         rows = ttnn.slice(x_norm_in, [0, s_off, 0, 0], [1, e, H, cw], memory_config=l1)
                     blk = ttnn.experimental.minimal_matmul(
                         rows, w, bias_tensor=bias, memory_config=l1, dtype=_dtype(),
                         compute_kernel_config=self.compute_kernel_config)
-                    ttnn.deallocate(rows)
+                    if keep is None:
+                        ttnn.deallocate(rows)
                     if a is None:
                         if not _reblock.eligible_gated(blk, slice_c, memory_config):
                             ttnn.deallocate(blk)
@@ -11635,6 +11662,17 @@ class TriangleMultiplication(Module):
                     ttnn.deallocate(blk)
                 break
             except RuntimeError as exc:
+                for t in (a, b):
+                    if t is not None:
+                        ttnn.deallocate(t)
+                a = b = None
+                if keep:
+                    # Holding the normed blocks cost the room this needed: drop them for the rest of
+                    # this trimul and rerun the height without holding.
+                    self._free_norm_rows(norm_rows)
+                    norm_rows["off"] = True
+                    retry = True
+                    continue
                 # A refusal here is a budget miss, not a wrong answer: drop what was allocated and try
                 # the next block height, or let the caller run the whole-tensor projection. Report it
                 # first, so the `critical` text tt-metal already wrote to fd 2 is attributed to this site
@@ -11643,10 +11681,6 @@ class TriangleMultiplication(Module):
                 # at this shape, and a refusal that is not remembered moves `refusals_learned` each time.
                 _GATED_ROWBLOCK_REFUSED.add(key)
                 report_l1_refusal("reblock_gated_inproj", exc)
-                for t in (a, b):
-                    if t is not None:
-                        ttnn.deallocate(t)
-                a = b = None
         if a is None:
             return None, None
         # The kernel moves (0, 3, 1, 2). The other variant is that move followed by a transpose,
@@ -11662,6 +11696,14 @@ class TriangleMultiplication(Module):
             b, old = ttnn.transpose(b, -2, -1, memory_config=memory_config), b
             ttnn.deallocate(old)
         return a, b
+
+    @staticmethod
+    def _free_norm_rows(norm_rows) -> None:
+        """Free the row blocks `_gated_rowblocked` held for one trimul call."""
+        for t in norm_rows.pop("blocks", {}).values():
+            if t.is_allocated():
+                ttnn.deallocate(t)
+        norm_rows.pop("R", None)
 
     def prewarm(self, H: int, batch: int = 1) -> None:
         """Build the fused input-weight cache this shape will use, before the call that uses it.
@@ -11987,6 +12029,7 @@ class TriangleMultiplication(Module):
         x_cm_rot = False             # x_cm was written page-rotated (`cm_rot`)
         pre_split = None
         a_chunk = b_chunk = None
+        norm_rows: dict = {}         # row blocks of LN(x) held across channel groups (`_gated_rowblocked`)
         while True:
             tma_live = False         # an L1 `a` (TT_BIO_OF3L1_TMA) is live in this attempt
             try:
@@ -12024,7 +12067,8 @@ class TriangleMultiplication(Module):
                         a_chunk, b_chunk = self._gated_rowblocked(
                             x_norm_in, gp_in_chunks[i], bias_i, H,
                             int(gp_in_chunks[i].shape[-1]) // 4, perm_a, perm_b, memory_config,
-                            defer_transpose=defer, x_in=x_in)
+                            defer_transpose=defer, x_in=x_in,
+                            norm_rows=norm_rows if _TRIMUL_HOLD_NORM_ROWS else None)
                         branch = "rowblock" if a_chunk is not None else "rowblock-declined"
                         if a_chunk is not None and defer:
                             defer_a = perm_a == (0, 3, 2, 1)
@@ -12492,7 +12536,13 @@ class TriangleMultiplication(Module):
                           f"buffers (seq {H}): moving the mask to DRAM and retrying. The tt-metal "
                           f"'critical' line above is expected and handled; the result is unchanged.",
                           file=sys.stderr, flush=True)
-                if oom and _DEVICE_ACC_TRIAL[0]:
+                # Held normed row blocks (`norm_rows`) are the newest DRAM claimant: give them up
+                # before anything that changes the route.
+                held_oom = oom and bool(norm_rows.get("blocks"))
+                if held_oom:
+                    self._free_norm_rows(norm_rows)
+                    norm_rows["off"] = True
+                if oom and _DEVICE_ACC_TRIAL[0] and not held_oom:
                     raise       # the device-held chunks may be the cause: try the host join first
                 for _t in x_chunks:
                     # Host-assembled chunks are torch tensors (`_acc_append`), and the large
@@ -12525,6 +12575,8 @@ class TriangleMultiplication(Module):
                     ttnn.deallocate(g_out_fused)
                     g_out_fused = None
                     fuse_gout = False
+                if held_oom:
+                    continue
                 if oom:
                     was = (chunk_size, group)
                     _record_trimul_inproj_oom(
@@ -12572,6 +12624,7 @@ class TriangleMultiplication(Module):
                     host_acc = _host_concat(x_in)
                     group = _trimul_inproj_group(H, chunk_size, batch, n_pairs)
                     gp_in_chunks = self._gp_in_chunks(chunk_size, group)
+        self._free_norm_rows(norm_rows)
         for _transposed, _m in _mask_moved_memo.items():
             # Only the transposed orientation is a tensor this call owns; the other is a view
             # over the caller's pair mask.
