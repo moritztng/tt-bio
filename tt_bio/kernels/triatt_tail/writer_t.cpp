@@ -12,6 +12,9 @@
 // share a tile (R < 32) never write each other's rows; the rows a unit does not own are summed and dropped.
 // R < 32 halves or quarters the stage, which is what lets a wide pair (320, 448 channels) fit in L1.
 #include "api/dataflow/dataflow_api.h"
+#ifndef TAIL_ABL
+#define TAIL_ABL 0   // bench-only stage skips (triatt_qkv.TAIL_ABL), 0 in production
+#endif
 
 void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
@@ -51,10 +54,10 @@ void kernel_main() {
         for (uint32_t n = 0; n < Nt; ++n) {
             cb_reserve_back(z_cb, 32);
             uint32_t lz = get_write_ptr(z_cb);
-            for (uint32_t q = 0; q < 32; ++q, lz += tb) rows(z.get_noc_addr(page(q, n)), lz, off, false);
+            for (uint32_t q = 0; q < 32 && !(TAIL_ABL & 32); ++q, lz += tb) rows(z.get_noc_addr(page(q, n)), lz, off, false);
             cb_reserve_back(t_cb, 32);
             const uint32_t slot = get_write_ptr(t_cb);
-            for (uint32_t r = 0; r < R; ++r) {
+            for (uint32_t r = 0; r < R && !(TAIL_ABL & 64); ++r) {
                 const uint32_t src_tile = stage + (r * Nt + n) * tb, rr = r0 + r;
                 const uint32_t dst_row = ((rr >> 4) * 2) * FACE + (rr & 15) * ROW;
                 for (uint32_t q = 0; q < 32; ++q) {
@@ -70,7 +73,7 @@ void kernel_main() {
             for (uint32_t q = 0; q < 32; q += GRAN) {
                 cb_wait_front(s_cb, GRAN);
                 uint32_t l1 = get_read_ptr(s_cb);
-                for (uint32_t k = 0; k < GRAN; ++k, l1 += tb) rows(z.get_noc_addr(page(q + k, n)), l1, off, true);
+                for (uint32_t k = 0; k < GRAN && !(TAIL_ABL & 4); ++k, l1 += tb) rows(z.get_noc_addr(page(q + k, n)), l1, off, true);
                 noc_async_writes_flushed();
                 cb_pop_front(s_cb, GRAN);
             }

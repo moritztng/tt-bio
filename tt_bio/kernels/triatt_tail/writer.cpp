@@ -9,6 +9,9 @@
 // read before compute can produce that unit's output, by the RISC that then writes it, and no other
 // unit touches them.
 #include "api/dataflow/dataflow_api.h"
+#ifndef TAIL_ABL
+#define TAIL_ABL 0   // bench-only stage skips (triatt_qkv.TAIL_ABL), 0 in production
+#endif
 
 void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
@@ -26,13 +29,13 @@ void kernel_main() {
         if constexpr (RESID) {
             cb_reserve_back(z_cb, Nt);
             uint32_t zp = get_write_ptr(z_cb);
-            for (uint32_t n = 0; n < Nt; ++n, zp += tb) noc_async_read_page(u * Nt + n, out, zp);
+            for (uint32_t n = 0; n < Nt && !(TAIL_ABL & 32); ++n, zp += tb) noc_async_read_page(u * Nt + n, out, zp);
             noc_async_read_barrier();
             cb_push_back(z_cb, Nt);
         }
         cb_wait_front(out_cb, Nt);
         uint32_t rp = get_read_ptr(out_cb);
-        for (uint32_t n = 0; n < Nt; ++n, rp += tb) noc_async_write_page(u * Nt + n, out, rp);
+        for (uint32_t n = 0; n < Nt && !(TAIL_ABL & 4); ++n, rp += tb) noc_async_write_page(u * Nt + n, out, rp);
         noc_async_writes_flushed();
         cb_pop_front(out_cb, Nt);
     }
