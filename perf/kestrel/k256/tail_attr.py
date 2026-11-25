@@ -23,7 +23,7 @@ ap.add_argument("--heads", type=int, default=16)
 ap.add_argument("--reps", type=int, default=20)
 ap.add_argument("--rounds", type=int, default=5)
 ap.add_argument("--arms", default=DEF)
-ap.add_argument("--levers", default="bh_normal", help="bh_normal = opendde.BH_NORMAL_LEVERS, else a comma list")
+ap.add_argument("--levers", default="bh_normal", help="bh_normal[+lever..] = opendde.BH_NORMAL_LEVERS plus levers, else a comma list")
 A = ap.parse_args()
 OUT = Path(A.out); OUT.mkdir(parents=True, exist_ok=True)
 LOG = open(OUT / "tail.jsonl", "a")
@@ -36,7 +36,8 @@ import tt_bio.tenstorrent as T  # noqa: E402
 from tt_bio import triatt_qkv as TQ  # noqa: E402
 
 from tt_bio import opendde  # noqa: E402
-LEV = opendde.BH_NORMAL_LEVERS if A.levers == "bh_normal" else frozenset(filter(None, A.levers.split(",")))
+head, *extra = A.levers.split("+")   # bh_normal[+lever...] or a comma list
+LEV = (opendde.BH_NORMAL_LEVERS if head == "bh_normal" else frozenset(filter(None, head.split(",")))) | set(extra)
 _LCTX = T.levers(LEV)   # keep the reference: a collected generator runs its finally and drops the set
 _LCTX.__enter__()
 print("levers", sorted(l for l in LEV if l.startswith("triatt")), "tail_free", T.lever("triatt_tail_free"), flush=True)
