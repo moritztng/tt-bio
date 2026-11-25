@@ -1462,20 +1462,26 @@ def _spawn_worker_processes(controller_url: str, workers: list, debug: bool) -> 
 
 
 def _stop_worker_processes(procs: list) -> None:
-    """Cleanly stop spawned worker processes."""
-    for proc in procs:
-        if proc.is_alive():
+    """Cleanly stop spawned worker processes, all at once.
+
+    Every escalation step (SIGINT, SIGTERM, SIGKILL) goes to all live workers together and
+    shares one deadline, so stopping N workers costs what stopping one does. Stopping them
+    one after another made a 4-card run sit ~80 s after its last result was on disk.
+    """
+    def _escalate(send, grace: float) -> None:
+        live = [p for p in procs if p.is_alive()]
+        for proc in live:
             try:
-                os.kill(proc.pid, signal.SIGINT)
+                send(proc)
             except Exception:
                 pass
-            proc.join(timeout=12)
-            if proc.is_alive():
-                proc.terminate()
-                proc.join(timeout=8)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=3)
+        deadline = time.monotonic() + grace
+        for proc in live:
+            proc.join(timeout=max(0.0, deadline - time.monotonic()))
+
+    _escalate(lambda p: os.kill(p.pid, signal.SIGINT), 12)
+    _escalate(lambda p: p.terminate(), 8)
+    _escalate(lambda p: p.kill(), 3)
     # A worker that exits through Python removes its own capture file; one we had to kill
     # cannot. By here the run is over and anything worth reading has already been read on
     # the all-dead or respawn path, so consume what is left rather than keep it in /tmp.
@@ -2004,6 +2010,40 @@ def _scheduler_session(workers: list, debug: bool):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _local_cards(device_ids: str | None, n_jobs: int) -> list[int]:
+    """The cards a local run spreads ``n_jobs`` independent jobs over: ``--devices`` if given,
+    else every card on this host, never more cards than jobs. The same rule `predict` uses."""
+    from tt_bio.runtime import detect_tenstorrent_devices
+    try:
+        return detect_tenstorrent_devices(device_ids, 0, max_workers=max(int(n_jobs), 1))
+    except ValueError as e:
+        raise click.UsageError(str(e))
+
+
+@contextmanager
+def _local_controller(cards: list[int], debug: bool = False, *, ready_s: float = 900.0):
+    """A loopback controller with one pinned worker per card; yields its URL.
+
+    This is how a single-card model runs on several cards: the command takes its own
+    ``--controller`` path against a private pool, exactly as it would against a fleet, so
+    multi-card is one code path (the predict scheduler and the fleet workers), not a second
+    fanout per model. Returns once at least one worker is online; the rest join as they open.
+    """
+    with _scheduler_session(_local_workers("tenstorrent", 0, ",".join(map(str, cards)),
+                                           max_workers=len(cards)), debug) as (client, procs):
+        deadline = time.time() + ready_s
+        while int(client.cluster().get("online_workers") or 0) < 1:
+            if not any(p.is_alive() for p in procs):
+                raise click.ClickException(
+                    f"no worker could open any of cards {cards}; rerun with --debug to see why.")
+            if time.time() > deadline:
+                raise click.ClickException(f"no worker came online on cards {cards} "
+                                           f"within {ready_s:.0f} s.")
+            time.sleep(1.0)
+        click.echo(f"Fanning out across {len(cards)} card(s): {cards}")
+        yield client.base_url
+
+
 def _persist_run_results(client: ControllerClient, run_id: str, results_path: Path) -> None:
     """Merge per-run result rows from the controller into the local results.json."""
     try:
@@ -2210,7 +2250,9 @@ def preflight_cmd(models, download, cache):
         tt-bio preflight protenix-v1         one model
         tt-bio preflight protenix-v1 --download
 
-    Exits non-zero when anything asked for is not ready, so it works in a script. For
+    Exits non-zero when anything asked for is not ready, so it works in a script. With no
+    MODELS, a model whose licence keeps its checkpoint off the internet is listed but does not
+    fail the check. For
     a model that is missing weights it also measures whether the hosts those weights
     come from can be reached from HERE, which is the part that a job submitted anyway
     would have discovered ten minutes later.
@@ -2284,8 +2326,13 @@ def preflight_cmd(models, download, cache):
         missing_models = [m for m in missing_models if not weights.model_ready(m, root)[0]]
 
     click.echo()
-    if not missing_models and not manual_models:
-        click.echo(f"{len(names)} model(s) ready.")
+    # A bare `tt-bio preflight` asks "is this machine ready", and a checkpoint whose licence
+    # forbids redistribution is something only its owner can add, so it is shown but does not
+    # fail the check. Naming the model asks about it, and then it does.
+    optional = [] if models else manual_models
+    if not missing_models and manual_models == optional:
+        click.echo(f"{len(names) - len(optional)} model(s) ready."
+                   + (f" Optional, bring your own checkpoint: {', '.join(optional)}." if optional else ""))
         return
     if missing_models:
         click.echo(f"{len(missing_models)} model(s) need weights. Fetch them with:")
@@ -3684,7 +3731,9 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
 @click.option("--devices", "--device_ids", "device_ids", default=None, type=str,
               help="Comma-separated physical TT card ids to fan the folding jobs across, "
                    "e.g. '0,1,2,3' (data-parallel: one pinned worker per card, each an "
-                   "untouched single-card fold). Matches `tt-bio embed`. Default: all detected cards.")
+                   "untouched single-card fold), the same pattern `tt-bio embed` uses. "
+                   "Default: every card on this machine -- unlike `tt-bio embed`, which "
+                   "defaults to one, because a fold is big enough to be worth a card.")
 @click.option("--host_threads", default=None, type=int,
               help="CPU threads this process may use in total, split across its cards "
                    "(default: all cores). Set this when you run several single-card "
@@ -4449,8 +4498,10 @@ def _dispatch_embed_to_controller(controller_url: str, sequences: dict, *, model
 @click.option("--devices", default=None,
               help="Comma-separated physical TT card ids to shard the sequences across, "
                    "e.g. '0,1,2,3'. Runs one pinned subprocess per card (data-parallel); "
-                   "results are reassembled in input order. Default: this machine's single card. "
-                   "Ignored with --controller.")
+                   "results are reassembled in input order. Default: ONE card, because each "
+                   "card spends about 9 s starting up, so fanning out only pays from a few "
+                   "hundred sequences: on a 4x p150a, ESMC-6B took 1024 sequences from 139 s "
+                   "to 78 s, but 64 sequences from 37 s to 39 s. Ignored with --controller.")
 @click.option("--controller", default=None,
               help="Submit to a running `tt-bio controller` instead of spawning local "
                    "subprocess shards. Workers keep the ESMC model resident across calls, so repeated embed runs against the same "
@@ -4580,20 +4631,24 @@ def embed_cmd(data, model, out_dir, out_format, pool, return_logits, fast, batch
               help="Path to ccd.pkl. Auto-discovered next to the checkpoint if omitted.")
 @click.option("--cache", default=None, type=click.Path(path_type=Path),
               help="HuggingFace cache dir for the checkpoint and the ESM-2 encoder.")
-@click.option("--devices", default=None,
-              help="Physical TT card id to pin, e.g. '2'. Default: this machine's first card.")
+@click.option("--devices", "--device_ids", "devices", default=None,
+              help="Comma-separated physical TT card ids to spread a screen across, e.g. "
+                   "'0,1,2,3'. Default: every card on this machine, never more cards than inputs.")
 @click.option("--host_threads", default=None, type=int,
-              help="CPU threads this process may use (default: all cores). Set it when you run "
-                   "one affinity screen per card side by side, as for `predict`.")
+              help="CPU threads this process may use (default: all cores, split evenly between "
+                   "the cards of a multi-card screen).")
+@click.option("--shard", default=None, hidden=True,
+              help="I/N: score every N-th input from the I-th (one card of a multi-card screen).")
 @torch.no_grad()
 def affinity_cmd(data, model, out_dir, accelerator, trunk, recycling_steps, tokens_budget,
-                 num_workers, seed, ccd, cache, devices, host_threads):
+                 num_workers, seed, ccd, cache, devices, host_threads, shard):
     """Predict protein-ligand binding affinity without folding a structure.
 
     DATA is a YAML file or a directory of them. Each needs ``version: 1``, at least one
     protein and one ligand, and a ``properties.affinity.binder`` naming the ligand to
     score. A directory is a screen: the model loads once and stays resident, so many
     ligands against one target pay the weight load and the kernel compile a single time.
+    A screen spreads over every card on the machine, one process per card (--devices).
 
     \b
     Output (--out_dir, default ./affinity):
@@ -4608,9 +4663,15 @@ def affinity_cmd(data, model, out_dir, accelerator, trunk, recycling_steps, toke
     from tt_bio.capabilities import check_capabilities
     from tt_bio.nesso1_input import find_yamls
 
-    for yp in find_yamls(Path(data)):
+    yamls = find_yamls(Path(data))
+    for yp in yamls:
         check_capabilities(yp, None, model)
-    _pin_one_card(devices, "nesso1")
+    out = Path(out_dir).expanduser()
+    cards = _local_cards(devices, len(yamls)) if accelerator == "tenstorrent" and not shard else []
+    if len(cards) > 1:
+        _affinity_across_cards(click.get_current_context(), data, yamls, out, cards)
+        return
+    _pin_one_card(",".join(map(str, cards)) or devices, "nesso1")
     _cap_worker_threads(1, host_threads)
     bind_host_threads()
     use_tt = accelerator == "tenstorrent"
@@ -4619,7 +4680,6 @@ def affinity_cmd(data, model, out_dir, accelerator, trunk, recycling_steps, toke
         ensure_p300_mesh_descriptor()
     from tt_bio.nesso1 import DEFAULT_SEED, REPORTED_SCALARS, screen
 
-    out = Path(out_dir).expanduser()
     # --trunk picks the device pairformer; the torch path is fp32 whatever it says.
     click.echo(f"Loading {model} ({f'tenstorrent, trunk {trunk}' if use_tt else 'cpu, fp32'}) …")
     try:
@@ -4633,6 +4693,7 @@ def affinity_cmd(data, model, out_dir, accelerator, trunk, recycling_steps, toke
             ccd_pkl=ccd,
             cache=cache,
             seed=None if seed == -1 else (DEFAULT_SEED if seed is None else seed),
+            shard=tuple(map(int, shard.split("/"))) if shard else (0, 1),
             progress=lambda r: click.echo(
                 f"  {r['id']}: affinity {r['affinity_pred_value']:.3f} "
                 f"p(binder) {r['affinity_probability_binary']:.3f} "
@@ -4642,20 +4703,66 @@ def affinity_cmd(data, model, out_dir, accelerator, trunk, recycling_steps, toke
     except (FileNotFoundError, ValueError) as e:
         raise click.ClickException(str(e))
 
-    csv_path = out / "affinity.csv"
-    cols = ["id", "n_tokens", "seconds", *REPORTED_SCALARS]
+    _write_affinity_csv(out, rows)
+
+
+def _write_affinity_csv(out: Path, rows: list[dict]) -> None:
+    """affinity.csv for a screen, one row per input; exits 1 when any input failed."""
     import csv
 
+    from tt_bio.nesso1 import REPORTED_SCALARS
+
+    csv_path = out / "affinity.csv"
+    cols = ["id", "n_tokens", "seconds", *REPORTED_SCALARS]
     with csv_path.open("w", newline="") as fh:
         # csv quotes an error message's commas; a plain join split them into extra columns.
         w = csv.writer(fh)
         w.writerow([*cols, "error"])
         for r in rows:
             w.writerow([r.get(c, "") for c in cols] + [r.get("error", "")])
-    ok = [r for r in rows if "error" not in r]
+    ok = [r for r in rows if not r.get("error")]
     click.echo(f"Done — {len(ok)}/{len(rows)} scored → {csv_path}")
     if len(ok) != len(rows):
         raise SystemExit(1)
+
+
+def _affinity_across_cards(ctx, data, yamls: list[Path], out: Path, cards: list[int]) -> None:
+    """One affinity process per card, each scoring every len(cards)-th input, merged into one
+    out_dir. Same as running one screen per card by hand, which is what users did before."""
+    import csv
+    import subprocess
+
+    n = len(cards)
+    click.echo(f"Screening {len(yamls)} input(s) across cards {cards} → {out}")
+    argv = []
+    for p in ctx.command.params:  # forward every option the user gave, except the card split
+        v = ctx.params[p.name]
+        if (p.name in ("data", "devices", "out_dir", "shard", "host_threads")
+                or ctx.get_parameter_source(p.name).name == "DEFAULT"):
+            continue
+        argv += [p.opts[0]] if v is True else [p.opts[0], str(v)]
+    threads = ctx.params["host_threads"] or max(1, (os.cpu_count() or n) // n)
+    parts = [out / f".card{c}" for c in cards]
+    procs = [subprocess.Popen([_sys.executable, "-m", "tt_bio.main", "affinity", str(data), *argv,
+                               "--devices", str(c), "--shard", f"{i}/{n}", "--out_dir", str(d),
+                               "--host_threads", str(threads)])
+             for i, (c, d) in enumerate(zip(cards, parts))]
+    rcs = [p.wait() for p in procs]
+    rows, order = [], {y.stem: i for i, y in enumerate(yamls)}
+    for c, d, rc in zip(cards, parts, rcs):
+        if not (d / "affinity.csv").exists():
+            raise click.ClickException(f"card {c} failed (exit {rc}) before scoring anything; "
+                                       f"its files are in {d}")
+        # rc 1 is "some input failed"; those rows carry their error and are merged like any other.
+        with (d / "affinity.csv").open() as fh:
+            rows += list(csv.DictReader(fh))
+        for f in d.glob("*_affinity.json"):
+            f.replace(out / f.name)
+        if (d / "processed").exists():
+            (out / "processed").mkdir(parents=True, exist_ok=True)
+            (d / "processed").replace(out / "processed" / f"card{c}")
+        shutil.rmtree(d, ignore_errors=True)
+    _write_affinity_csv(out, sorted(rows, key=lambda r: order.get(r["id"], len(order))))
 
 
 @cli.command("saprot")
@@ -4692,8 +4799,10 @@ def affinity_cmd(data, model, out_dir, accelerator, trunk, recycling_steps, toke
 @click.option("--devices", default=None,
               help="Comma-separated physical TT card ids to shard the sequences across, "
                    "e.g. '0,1,2,3'. Runs one pinned subprocess per card (data-parallel); "
-                   "results are reassembled in input order. Default: this machine's single card. "
-                   "Ignored with --controller.")
+                   "results are reassembled in input order. Default: ONE card, because each "
+                   "card spends about 9 s starting up, so fanning out only pays from a few "
+                   "hundred sequences: on a 4x p150a, ESMC-6B took 1024 sequences from 139 s "
+                   "to 78 s, but 64 sequences from 37 s to 39 s. Ignored with --controller.")
 @click.option("--controller", default=None,
               help="Submit to a running `tt-bio controller` instead of spawning local "
                    "subprocess shards. Sequence-only "
@@ -4834,7 +4943,7 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
                   spec_subset, annotated_cif: bool, validate: bool, fast: bool = False,
                   controller: str | None = None, run_id: str | None = None, owner: str | None = None,
                   sampling: dict | None = None, tsr_k: float | None = None,
-                  save_trajectory_every: int = 0) -> None:
+                  save_trajectory_every: int = 0, shards: int | None = None) -> None:
     """`tt-bio design --model rfd4`: a design spec to annotated-CIF designs.
 
     The host path is RFD4's own (tt_bio/_vendor/rfd4_prep): the spec is built into an
@@ -4861,13 +4970,14 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
             "--lora is a local run: the adapter is not shipped to fleet workers. Merge it into a "
             "checkpoint the workers can load, or drop --controller.")
     if controller:
-        # Every design in the spec, times --num_designs, becomes one fleet job. The inputs are
-        # built here so a worker needs no view of this filesystem (tt_bio/rfd4/fleet.py).
+        # The designs are split into one batched slice per card; the inputs are built here so a
+        # worker needs no view of this filesystem (tt_bio/rfd4/fleet.py).
         from tt_bio.rfd4.fleet import design_via_controller
 
         try:
             design_via_controller(inputs, out_dir,
                                   controller_url=controller, num_designs=num_designs,
+                                  shards=shards,
                                   backend=backend,
                                   recipe=recipe, nsteps=nsteps, seed=seed, only=only,
                                   validate=validate, annotated_cif=annotated_cif, fast=fast,
@@ -4927,9 +5037,7 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
 @click.option("--devices", "--device_ids", "devices", default=None,
               help="Comma-separated physical TT card ids to fan the designs across, e.g. "
                    "'0,1,2,3' (data-parallel, the same pattern `tt-bio predict` uses). "
-                   "Default: all detected cards (boltzgen) or this machine's single card (rfd3). "
-                   "pxdesign and rfd4 run on one card: --devices N opens only card N, so one "
-                   "process per card packs a multi-card host.")
+                   "Default: every card on this machine, never more cards than designs.")
 # ---- rfd3-scoped options ----
 @click.option("--checkpoint", "checkpoint", default=None, metavar="DIR",
               help="rfd3 only. Directory of extracted RFD3 device weights. Default: "
@@ -5208,10 +5316,21 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
         _run_boltzgen_cli("tt-bio design", argv)
         return
 
+    cards: list[int] = []
     if model in ("pxdesign", "rfd4"):
-        # One card per local process: --devices names it, and nothing else is opened.
+        # Every design is an independent job. Several of them on a multi-card host run through
+        # the same controller path a fleet uses, against a private pool of one worker per card;
+        # one design (or a run only a local process can do) opens exactly one card.
         if not controller:
-            _pin_one_card(devices, model)
+            local_only = model == "rfd4" and bool(
+                lora or tsr_k is not None or save_trajectory_every
+                or _rfd4_sampling(partial_fraction, partial_t_backbone, partial_t_latent,
+                                  couple_partial_t, inverse_folding))
+            cards = [] if local_only else _local_cards(devices, num_designs or 1)
+            if len(cards) > 1:
+                controller = click.get_current_context().with_resource(_local_controller(cards))
+            else:
+                _pin_one_card(devices, model)
         elif _explicit("devices"):
             click.secho("Note: with --controller the fleet's workers pick the cards; "
                         "ignoring --devices.", fg="yellow")
@@ -5248,7 +5367,8 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                 rows = run_design_via_controller(
                     Path(inputs), out_dir or "./designs", controller_url=controller,
                     num_designs=num_designs if num_designs is not None else 1,
-                    n_step=n_step, seed=seed, run_id=run_id, owner=owner)
+                    n_step=n_step, seed=seed, run_id=run_id, owner=owner,
+                    shards=len(cards) or None)
             except (ValueError, FileNotFoundError) as e:
                 raise click.ClickException(str(e))
             click.echo(f"Done — {len(rows)} design(s) → {out_dir or './designs'}")
@@ -5282,7 +5402,8 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                       sampling=_rfd4_sampling(partial_fraction, partial_t_backbone,
                                               partial_t_latent, couple_partial_t,
                                               inverse_folding),
-                      tsr_k=tsr_k, save_trajectory_every=save_trajectory_every)
+                      tsr_k=tsr_k, save_trajectory_every=save_trajectory_every,
+                      shards=len(cards) or None)
         return
 
     # --model rfd3
@@ -5359,10 +5480,11 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
         if not Path(gdir).exists():
             raise click.ClickException(f"checkpoint not found: {gdir}")
 
-    device_list = None
-    if devices:
-        from tt_bio import runtime
-        device_list = runtime.detect_tenstorrent_devices(devices, 0, len(specs) * num_designs)
+    # Every card on the machine by default, never more cards than designs. rfd3's own fan-out
+    # shards the (spec, design) jobs across pinned subprocesses, and each card still batches its
+    # share -- which is why rfd3 keeps this path instead of the per-job controller one that
+    # rfd4 and pxdesign use.
+    device_list = _local_cards(devices, len(specs) * num_designs) or None
 
     ensure_p300_mesh_descriptor()
 
