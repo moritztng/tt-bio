@@ -29,6 +29,9 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
+#ifndef TAIL_ABL
+#define TAIL_ABL 0   // bench-only stage skips (triatt_qkv.TAIL_ABL), 0 in production
+#endif
 
 ALWI void sigmoid_bf16_tile(uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(idst, (int)VectorMode::RC)));
@@ -96,7 +99,7 @@ void kernel_main() {
             reconfig_data_format(g_cb, o_cb);
             pack_reconfig_data_format(x_cb);
         }
-        for (uint32_t k0 = 0; k0 < Kt; k0 += DW) {
+        for (uint32_t k0 = 0; k0 < Kt && !(TAIL_ABL & 1); k0 += DW) {
             tile_regs_acquire();
             if constexpr (GB8) reconfig_data_format_srca(o_cb, g_cb);
             copy_tile_to_dst_init_short(g_cb);
@@ -128,7 +131,7 @@ void kernel_main() {
         mm_block_init_short(x_cb, w_cb, false, DW, 1, Kt);
         if constexpr (KB1) {
             pack_reconfig_data_format(acc_cb);
-            for (uint32_t n0 = 0; n0 < Nt; n0 += DW) {
+            for (uint32_t n0 = 0; n0 < Nt && !(TAIL_ABL & 2); n0 += DW) {
                 if constexpr (OBIAS) {
                     tile_regs_acquire();
                     copy_tile_to_dst_init_short(b_cb);
@@ -191,7 +194,8 @@ void kernel_main() {
             cb_wait_front(z_cb, Nt);
             cb_reserve_back(out_cb, Nt);
             if constexpr (KB1) reconfig_data_format(z_cb, acc_cb);
-            if constexpr (RNE & 4) {
+            if constexpr (TAIL_ABL & 16) {
+            } else if constexpr (RNE & 4) {
                 exact_sum_rne(z_cb, sum_cb, 0, 0, Nt, out_cb);
                 sigmoid_tile_init();
             } else {
@@ -223,7 +227,8 @@ void kernel_main() {
                     cb_wait_front(z_cb, 32);
                     for (uint32_t q = 0; q < 32; q += GRAN) {
                         cb_reserve_back(s_cb, GRAN);
-                        if constexpr (RNE & 4) {
+                        if constexpr (TAIL_ABL & 128) {
+                        } else if constexpr (RNE & 4) {
                             exact_sum_rne(z_cb, t_cb, q, q, GRAN, s_cb);
                         } else {
                         tile_regs_acquire();

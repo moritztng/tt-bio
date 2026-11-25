@@ -13,6 +13,9 @@
 // common args 4..; per-core arg 2 marks the sender).
 #include "api/dataflow/dataflow_api.h"
 #include "../common/weight_mcast.hpp"
+#ifndef TAIL_ABL
+#define TAIL_ABL 0   // bench-only stage skips (triatt_qkv.TAIL_ABL), 0 in production
+#endif
 #ifndef TAILMC
 #define TAILMC 0
 #endif
@@ -81,6 +84,7 @@ void kernel_main() {
         uint32_t page = b * Kt * St + jt;
         uint32_t gpage = b * Kt * (St + GP) + jt;
         for (uint32_t h = 0; h < Kt; ++h, page += St, gpage += St + GP, gp += tbg, op += tb) {
+            if constexpr (TAIL_ABL & 8) continue;
             noc_async_read_page(G3D ? u * Kt + h : gpage, g, gp);
             noc_async_read_page(page, o, op);
         }
