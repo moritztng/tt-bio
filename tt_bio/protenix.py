@@ -2681,6 +2681,7 @@ class ConfidenceHead:
         import re
         from .tenstorrent import Pairformer
         self._w = dict(conf_state_dict)
+        self._gf = {}                                                    # `_g`'s fp32 copies
         self.dev = device
         self.compute_kernel_config = compute_kernel_config
         nb = 1 + max(int(re.search(r"pairformer_stack\.blocks\.(\d+)\.", k).group(1))
@@ -2709,7 +2710,12 @@ class ConfidenceHead:
         self._bias_scale = [b.attention_pair_bias._bias_scale for b in self.pf.blocks]
 
     def _g(self, k):
-        return self._w[k].float()
+        """Host weight `k` in fp32, converted once: the host lane reads the single track's ~17 M weights
+        every confidence sample, and a bf16 checkpoint paid their conversion each time."""
+        w = self._gf.get(k)
+        if w is None:
+            w = self._gf[k] = self._w[k].float()
+        return w
 
     def _bias(self, k):
         return self._w[k].float() if k in self._w else 0.0
@@ -2782,7 +2788,7 @@ class ConfidenceHead:
         for i, b in enumerate(biases):
             p = f"pairformer_stack.blocks.{i}."
             a, t = p + "attention_pair_bias.", p + "single_transition."
-            b = torch.as_tensor(b).float().reshape(-1, *b.shape[-3:])[0, :, :N, :N] / self._bias_scale[i]
+            b = torch.as_tensor(b).reshape(-1, *b.shape[-3:])[0, :, :N, :N].float() / self._bias_scale[i]
             H = b.shape[0]
             x = F.layer_norm(s, (C,), self._g(a + "layernorm_a.weight"), self._g(a + "layernorm_a.bias"))
             heads = lambda w, bias=None: F.linear(x, self._g(a + w), bias).reshape(N, H, -1).transpose(0, 1)  # noqa: E731
@@ -2812,8 +2818,18 @@ class ConfidenceHead:
         import torch
         import torch.nn.functional as F
         a2t = feats["atom_to_token_idx"].long(); a2ta = feats["atom_to_tokatom_idx"].long()
-        aln = F.layer_norm(s_single[a2t], (self._c_s,)) * self._g("plddt_ln.weight") + self._bias("plddt_ln.bias")
-        return torch.einsum("nc,ncb->nb", aln, self._g("plddt_weight")[a2ta])                # (N_atom, n_bins)
+        # The layer norm is per row, so it runs on the N tokens before the atom gather; then one GEMM gives every
+        # token its logits for all atom slots, and each atom picks its (token, slot). Gathering a weight per atom
+        # instead wrote 100 KB per atom (205 MB a sample at 2048 atoms) and took ~100 ms of the host lane per
+        # sample on one thread, against ~3 ms for this. Closer to an f64 reference, not bit-equal (sum order).
+        aln = F.layer_norm(s_single, (self._c_s,)) * self._g("plddt_ln.weight") + self._bias("plddt_ln.bias")
+        w = self._g("plddt_weight")                                                          # (slots, c_s, n_bins)
+        S, C, B = w.shape
+        wt = self._gf.get("plddt_weight/cs-major")
+        if wt is None:
+            wt = self._gf["plddt_weight/cs-major"] = w.permute(1, 0, 2).reshape(C, S * B).contiguous()
+        logits = aln @ wt
+        return logits.view(-1, S, B)[a2t, a2ta]                                              # (N_atom, n_bins)
 
     # ---------------------------------------------------------------------------
     # Device-resident confidence path (opt-in). The host path (confidence())
@@ -2919,8 +2935,8 @@ class ConfidenceHead:
         2 GiB z_base of protenix-v2 at 2048 tokens left no single block for the distance embed's
         2 GiB sum on a 12 GiB Wormhole chip in any mode."""
         import ttnn
-        if z_base.numel() * 2 > _T.concat_host_bytes():
-            return z_base
+        if not isinstance(z_base, torch.Tensor) or z_base.numel() * 2 > _T.concat_host_bytes():
+            return z_base  # on the chip already (`_confidence_upload_early`), or kept on the host
         return _T.upload(z_base, ttnn.bfloat16, self.dev)
 
     def confidence_device(self, s_inputs, s_trunk, z_base_dev, coords, feats):
@@ -3408,6 +3424,12 @@ class Protenix:
         return _T.upload(x, ttnn.bfloat16, self.dev)
 
     @staticmethod
+    def _lane_host(t, shape):
+        """`_to_host(t, shape)` as a Future: the device read here, in command-queue order, the
+        untilize on the host lane. The host untilize is the same permutation as the chip's."""
+        return hostlane.to_torch(hostlane.read(t), lambda h: h.float().reshape(shape))
+
+    @staticmethod
     def _to_host(t, shape=None, fp32=True):
         """Download a device tensor to host. `fp32=False` keeps the bf16 the device held, for
         call sites whose consumers only cast it back (the OpenDDE z_trunk seam): bf16 -> fp32 is
@@ -3841,13 +3863,16 @@ class Protenix:
         OpenDDE (which diffuses on its own token axis) both start here. Returns a dict with fi,
         s_inputs, c_l, p_lm, relp and the resident s_trunk_tt, z_tt. msa_sample: the trunk's
         per-cycle alignment draw when the caller has its own rule (OpenDDE), else the lever's."""
+        # The trunk's host-only inputs (relp, padding, template and MSA features) are built on the
+        # host lane while the main thread builds the atom features and the chip runs the input
+        # embedder and the diffusion atom cache below. The lane is the longer of the two, so it
+        # starts first; NT as `_atom_feat_inputs` derives it.
+        trunk_host = hostlane.submit(self._trunk_host_inputs, feats,
+                                     int(feats["atom_to_token_idx"].max()) + 1)
         fi = self._atom_feat_inputs(feats)
         N, NT, nb, nq, nk = fi["N"], fi["NT"], fi["nb"], fi["nq"], fi["nk"]
         mt = fi["mt"]
         tt = self._tt
-        # The trunk's host-only inputs (relp, padding, template and MSA features) are built on the
-        # host lane while the chip runs the input embedder and the diffusion atom cache below.
-        trunk_host = hostlane.submit(self._trunk_host_inputs, feats, NT)
         # 1) s_inputs (input embedder atom encoder)
         atoms, emb_mt, Mmat = self._embedder_atoms(feats, fi)
         dm = feats["deletion_mean"]; dm = dm.reshape(-1, 1) if dm.dim() == 1 else dm
@@ -3857,10 +3882,12 @@ class Protenix:
         # 2) diffusion atom cache (c_l, p_lm) -- t-independent and gate-controlled
         dtt = self.diffusion._up
         mt_dev = dtt(mt.reshape(-1, 1).float())
-        c_l = self._to_host(self.diff_feat.c_l(dtt(feats["ref_pos"]), dtt(fi["ref_charge_asinh"]),
-                                               dtt(feats["ref_mask"].reshape(N, 1)), dtt(fi["f_in"])), (N, 128))
-        p_lm = self._to_host(self.diff_feat.p_lm(dtt(fi["d"]), dtt(fi["v"]), dtt(fi["invd"]), mt_dev),
-                             (nb, nq, nk, 16))
+        # Only the sampler reads c_l and p_lm, so they are untilized on the lane while the trunk runs
+        # (`_lane_host`); the main thread goes straight on to dispatch it.
+        c_l = self._lane_host(self.diff_feat.c_l(dtt(feats["ref_pos"]), dtt(fi["ref_charge_asinh"]),
+                                                 dtt(feats["ref_mask"].reshape(N, 1)), dtt(fi["f_in"])), (N, 128))
+        p_lm = self._lane_host(self.diff_feat.p_lm(dtt(fi["d"]), dtt(fi["v"]), dtt(fi["invd"]), mt_dev),
+                               (nb, nq, nk, 16))
         # 3) trunk
         import tt_bio.tenstorrent as _TT
         relp, host = trunk_host.result()
@@ -3875,7 +3902,7 @@ class Protenix:
         s_trunk_tt, z_tt = self.trunk(feats, s_inputs, relp, feats["token_bonds"],
                                       progress_fn=progress_fn, n_cycles=n_cycles, host=host,
                                       msa_sample=msa_sample)
-        return dict(fi=fi, s_inputs=s_inputs, c_l=c_l, p_lm=p_lm, relp=relp,
+        return dict(fi=fi, s_inputs=s_inputs, c_l=c_l.result(), p_lm=p_lm.result(), relp=relp,
                     s_trunk_tt=s_trunk_tt, z_tt=z_tt)
 
     def _confidence_start(self, s_inputs, z_trunk, NT):
@@ -3887,6 +3914,19 @@ class Protenix:
         if not (ch.device_confidence_enabled() and NT >= 128):
             return None
         return hostlane.submit(lambda: ch.z_base_host(s_inputs, z_trunk.result()))
+
+    def _confidence_upload_early(self, z_base):
+        """Put z_base on the chip now if the lane has it ready, while the chip still has queued work
+        to hide the upload behind; else leave it for the confidence head's entry, where the chip
+        idles through it (~55 ms at 256 tokens, ~0.22 s at 500). The same upload either way, only
+        earlier. It then stays resident through the sampler, so only a z_base within 1/64 of the
+        part's DRAM goes early (192 MiB on a 12 GiB Wormhole, ~510 MiB on a p150a)."""
+        if z_base is None or not z_base.done():
+            return z_base
+        z = z_base.result()
+        if not isinstance(z, torch.Tensor) or z.numel() * z.element_size() * 8 > _T.concat_host_bytes():
+            return z_base
+        return hostlane.done(self.confidence_head.z_base_upload(z))
 
     def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False, distogram=False):
         """One confidence dict per sample in `coords`: on the device when `_confidence_start` gave
