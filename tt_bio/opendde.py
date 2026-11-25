@@ -973,6 +973,18 @@ class OpenDDE:
         z_base = (P._confidence_start(s_inputs, hostlane.done(z_trunk), NT)
                   if return_confidence else None)
 
+        # The diffusion's structural relative-position one-hot reads only the features, so the lane
+        # builds it while the chip runs the refiner below (on the main thread the chip idled through
+        # it: 45 ms at 256 tokens, 0.63 s at 1024 on one 8-thread host).
+        parent = ifd["parent_residue_idx"]
+        relp_struct = hostlane.submit(P._generate_relp, {
+            "asym_id": feats["asym_id"].index_select(0, parent),
+            "residue_index": feats["residue_index"].index_select(0, parent),
+            "entity_id": feats["entity_id"].index_select(0, parent),
+            "sym_id": feats["sym_id"].index_select(0, parent),
+            "token_index": ifd["structural_token_index"],
+        })
+
         # 2) the novel seam: residue -> structural-token axis
         # The diffusion stage runs the structural axis at the refiner's bucketed width Nw, not Ns:
         # Ns = 2 * residues - glycines differs between proteins of one token bucket (981..1008 at
@@ -981,24 +993,19 @@ class OpenDDE:
         # in the structural bias), map to no atom (zero S columns) and carry zero inputs.
         s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
             ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
+        # The chip is still running the refiner: the confidence head's z_base goes up behind it.
+        z_base = P._confidence_upload_early(z_base)
         Nw = int(s_st.shape[0])
         pad = Nw - Ns
         dram_peak(f"refiner done [Ns={Ns}, Nw={Nw}]")
         F = torch.nn.functional
+        relp_struct = hostlane.submit(lambda r: F.pad(r.result(), (0, 0, 0, pad, 0, pad)), relp_struct)
         s_inputs_struct = F.pad(P._to_host(s_inputs_st, (Ns, self.expander.c_s_inputs)), (0, 0, 0, pad))
         s_struct = P._to_host(s_st, (Nw, self.expander.c_s))
         structural_attn_bias = F.pad(P._to_host(structural_attn_bias, (Ns, Ns)), (0, pad, 0, pad), value=-1e9)
 
         # 3) diffusion pair conditioning + EDM sampler, structural-token axis
-        parent = ifd["parent_residue_idx"]
-        relp_struct = P._generate_relp({
-            "asym_id": feats["asym_id"].index_select(0, parent),
-            "residue_index": feats["residue_index"].index_select(0, parent),
-            "entity_id": feats["entity_id"].index_select(0, parent),
-            "sym_id": feats["sym_id"].index_select(0, parent),
-            "token_index": ifd["structural_token_index"],
-        })
-        relp_struct = F.pad(relp_struct, (0, 0, 0, pad, 0, pad))
+        relp_struct = relp_struct.result()
         # The structural pair's only consumer, so the conditioning frees it (confidence runs
         # on the residue axis): at Ns=2113 it is 3.2 GiB the confidence pairformer needs back.
         pz = P._diffusion_pair_cond(z_st, relp_struct, device=P._pz_device())
@@ -1008,6 +1015,7 @@ class OpenDDE:
         z_term, pz_cond = P._pair_z_seam(pz, Nw, a2s, nb, nq, nk)
         p_lm = p_lm + z_term
 
+        z_base = P._confidence_upload_early(z_base)  # if the lane had not finished it above
         cond = {"s_trunk": s_struct, "s_inputs": s_inputs_struct, "c_l": c_l,
                 "p_lm": p_lm, "S": S_struct, "mask_trunked": mt.float(),
                 "structural_pair_attn_bias": structural_attn_bias, **pz_cond}
