@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import math
 import struct
 
 import torch
@@ -39,6 +40,7 @@ DY_CB = 23                # bf16, 2 row tiles of `pair_relu_bw`'s cotangent
 ZB_CB, PW_CB, ONE_CB, SQ_CB, PB_CB = 6, 7, 15, 28, 30   # `pb`: z', W^T, ones, z'^2, the head-row tiles
 RES2_CB = 24              # bf16, the second residual (`resid2`), as deep as RES_CB
 OUTB_CB = 25              # bf16, `pair_relu`'s copy of its float32 residual sum (`resid` float32)
+GRES_CB = 31              # fp32, one row tile of `pair_swiglu`'s residual gate (`gres`); c_30 is `pb`'s
 LIST_CB_R, LIST_CB_W = 26, 27   # uint32, a core's page of the `rows` work list (reader, writer)
 _NUM_CBS = 64             # unpack_to_dest_mode is indexed by CB id
 _TILE = 32 * 32 * 2
@@ -135,6 +137,23 @@ def _res_x(x, ln, resid, resid2) -> bool:
     return RES_X and bool(ln) and resid is x and resid2 is None
 
 
+def gres_eligible(x, w12, w3, resid, gate, l1acc=False) -> bool:
+    """`pair_swiglu(..., resid=resid, gres=gate)`: `eligible` without `ln`, `resid` and `gate` float32 TILE interleaved
+    DRAM tensors, `resid` of the output's padded shape and `gate` of it or broadcast over its leading dims (the atom
+    transformer's gate is one sample's, shared by all M). Budgeted as `out32` (the res32 CBs are single-buffered, so
+    they fit where its double-buffered fp32 output does)."""
+    if not eligible(x, w12, w3, l1acc=l1acc, out32=True) or gate is None:
+        return False
+    ct = int(w3.shape[-1]) // 32
+    shape = [int(d) for d in x.padded_shape][:-1] + [32 * ct]
+    gs = [int(d) for d in gate.padded_shape]
+    return (all(t is not None and t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT
+                and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+                and t.memory_config().buffer_type == ttnn.BufferType.DRAM for t in (resid, gate))
+            and [int(d) for d in resid.padded_shape] == shape
+            and (gs == shape or (gs[-2:] == shape[-2:] and math.prod(gs[:-2]) == 1)))
+
+
 def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None, out32=False) -> bool:
     """bfloat16 TILE interleaved x, bf16/bfp8 TILE interleaved weights, hidden a multiple of 4 tiles, output
     width at most 4 tiles or a multiple of 2, and the weights plus the streaming CBs inside `_L1_BUDGET`. With
@@ -184,7 +203,7 @@ def _l1_bytes(kt, nh, ct, wdtype, xdtype=ttnn.bfloat16) -> int:
 
 
 def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly, ln, bias=None, bw=False,
-           resid2=None, rows=None, pb=None):
+           resid2=None, rows=None, pb=None, gres=None):
     g = device.compute_with_storage_grid_size()
     num_cores, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, mt, 0)
 
@@ -209,10 +228,11 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     if res32:
         # One row tile deep each: the float32 residual, the float32 sum and its bf16 copy. The normed x and the hidden,
         # which compute alone fills and drains, go single-buffered to pay for them (same L1 as without). NOCOPY: the
-        # residual is x and the sum bf16, no copy.
+        # residual is x and the sum bf16, no copy. `gres`: the float32 gate beside the residual, the sum over z only.
         rd = x.dtype if nocopy else ttnn.float32       # bfloat8_b under pair_bfp8z (WS_Z8)
         cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh), cb(OUT_CB, ct, rd)]
-               + ([] if nocopy else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)] + cbs[4:])
+               + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)]
+               + ([] if gres is None else [cb(GRES_CB, ct, ttnn.float32)]) + cbs[4:])
     elif ("WS_RESID", "1") in defines and ("WS_RES_X", "1") not in defines:
         base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln is not None else 0)
                 + (_SW * 2 * _TILE if ("WS_L1ACC", "1") in defines else 0))
@@ -253,10 +273,11 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         defines = tuple(defines) + (("WS_MCAST", "1"),)
     rct = [kt, nh, ct, scaler, eps_bits]
     for t in ((x, w12, w3) + (() if ln is None else ln[:2]) + ((out,) if ("WS_RESID", "1") in defines else ())
-              + (() if resid2 is None else (resid2,)) + (() if bias is None else bias)):
+              + (() if resid2 is None else (resid2,)) + (() if gres is None else (gres,))
+              + (() if bias is None else bias)):
         rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     wct = [ct] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-    if res32 and not nocopy:
+    if res32 and not nocopy and gres is None:
         wct += list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
     rdef = wdef = cdef = list(defines)
     if pb is not None:
@@ -294,6 +315,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     if res32 and not nocopy:   # the float32 residual straight to dest: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
         modes[RES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if gres is not None:
+            modes[GRES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
         ccfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(
         kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid, compile_time_args=[kt, nh, ct, silu_poly],
@@ -302,7 +325,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
 
 
 def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_poly=None, ln=None, l1acc=False,
-                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None, out32=False, rne=False):
+                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None, out32=False, rne=False, gres=None):
     """`fc3(silu(x @ w1) * (x @ w2))` for a TILE `x` [..., C]; a new bfloat16 DRAM tensor [..., C_out], float32
     with `out32` (fc3's fp32 dest packed unrounded, WS_HS_OUT32's pack; not with `resid`).
 
@@ -331,7 +354,11 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     `resid_src` (with `resid`): the residual is read from `resid_src`, a tensor of `resid`'s form, and `resid` is only
     written: `resid = resid_src + f(x)` out of place.
     `rne`: fc2's result is rounded to bf16 nearest-even before the gate multiply, which reads it truncated otherwise
-    (WS_RNE); not with `pack_silu`. Off by default, so every existing caller is unchanged."""
+    (WS_RNE); not with `pack_silu`. Off by default, so every existing caller is unchanged.
+    `gres` (with a float32 `resid` of the output's padded shape, the gate of it or broadcast over its leading dims,
+    `gres_eligible`): the gated residual
+    `resid + f(x) * gres`, the product and the sum each one float32 rounding on the SFPU (WS_GRES), written over
+    `resid`, which is returned. Not with `ln`, `resid2`, `rows`, `resid_src` or `out32`."""
     if resid is not None:
         defines = tuple(defines) + (("WS_RESID", "1"),)
     if resid2 is not None:
@@ -352,9 +379,15 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     if out32:
         assert resid is None
         defines = tuple(defines) + (("WS_HS_OUT32", "1"),)
-    if resid_src is None and _res_x(x, ln, resid, resid2):
+    if gres is not None:
+        assert resid is not None and resid.dtype == ttnn.float32 and ln is None and resid2 is None \
+            and rows is None and resid_src is None and not out32
+        rows_g = math.prod([int(d) for d in gres.padded_shape][:-1]) // 32
+        defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
+    elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
-    return _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, resid2=resid2, rows=rows, resid_src=resid_src)
+    return _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, resid2=resid2, rows=rows, resid_src=resid_src,
+                gres=gres)
 
 
 def row_list(device, x, rows):
@@ -483,7 +516,7 @@ def relu_bw_weights(w1: torch.Tensor, w2: torch.Tensor, device):
 
 
 def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=False, resid2=None, rows=None,
-         resid_src=None, pb=None):
+         resid_src=None, pb=None, gres=None):
     device = x.device()
     xs = [int(d) for d in x.padded_shape]
     mt = 1
@@ -500,7 +533,7 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
            None if rows is None else tuple(rows[0].shape))
     if key not in _CACHE:
         _CACHE[key] = _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly, ln, bias, bw,
-                             resid2, None if rows is None else rows[0], pb)
+                             resid2, None if rows is None else rows[0], pb, gres)
     kernels, cbs, sems, mc_args = _CACHE[key]
     g, b = (0, 0) if ln is None else (ln[0].buffer_address(), ln[1].buffer_address())
     b1, b3 = (0, 0) if bias is None else (bias[0].buffer_address(), bias[1].buffer_address())
@@ -513,7 +546,9 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
         kernels[2].common_runtime_args = tail[1:]
         extra.append(lst)
     kernels[0].common_runtime_args = [x.buffer_address(), w12.buffer_address(), w3.buffer_address(), g, b,
-                                      src.buffer_address(), b1, b3, 0 if resid2 is None else resid2.buffer_address()
+                                      src.buffer_address(), b1, b3,
+                                      (resid2 if gres is None else gres).buffer_address() if resid2 is not None
+                                      or gres is not None else 0
                                       ] + mc_args + tail + ([] if pb is None else [pb[0].buffer_address()])
     kernels[1].common_runtime_args = [out.buffer_address(), x.buffer_address()] + tail + (
         [] if pb is None else [o.buffer_address() for o in pb[1]])
@@ -521,7 +556,7 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
         extra += [pb[0]] + list(pb[1])
     pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     return ttnn.generic_op([x, w12, w3] + ([] if ln is None else list(ln[:2])) + ([] if bias is None else list(bias))
-                           + ([] if resid2 is None else [resid2]) + extra + [out], pd)
+                           + ([] if resid2 is None else [resid2]) + ([] if gres is None else [gres]) + extra + [out], pd)
 
 
 # `pair_swiglu_hsplit`: the whole hidden width of a chunked transition as ONE program. Groups of n cores (n = the
