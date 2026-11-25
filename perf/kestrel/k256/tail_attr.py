@@ -37,8 +37,9 @@ from tt_bio import triatt_qkv as TQ  # noqa: E402
 
 from tt_bio import opendde  # noqa: E402
 LEV = opendde.BH_NORMAL_LEVERS if A.levers == "bh_normal" else frozenset(filter(None, A.levers.split(",")))
-T.levers(LEV).__enter__()   # held for the whole process
-print("levers", sorted(l for l in LEV if l.startswith("triatt")), flush=True)
+_LCTX = T.levers(LEV)   # keep the reference: a collected generator runs its finally and drops the set
+_LCTX.__enter__()
+print("levers", sorted(l for l in LEV if l.startswith("triatt")), "tail_free", T.lever("triatt_tail_free"), flush=True)
 
 dev = T.get_device()
 node = os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0]
