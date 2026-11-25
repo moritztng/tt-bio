@@ -1,8 +1,8 @@
 """Stage attribution of the tri-att tail (gated_out_proj) at Kestrel's 256 / 512 shapes, both forms: `start` (resid=z,
 writer.cpp) and `end` (resid_t=z^T, writer_t.cpp, the TRANS form). Each arm = (site, TAIL_ABL mask, R) where R forces the
-z^T unit's b rows (0 = the rule). Masks: 1 gate, 2 projection, 4 writes, 8 o/g reads, 16 residual add, 32 z reads,
+z^T unit's b rows (0 = the rule); an optional 4th field sets the z^T ring depth (triatt_tail_t_pipe: 0 off, 1, 2). Masks: 1 gate, 2 projection, 4 writes, 8 o/g reads, 16 residual add, 32 z reads,
 64 z^T shuffle, 128 z^T adds. Output is wrong under a mask, so timing only, except `--check`: every R arm with mask 0
-is compared torch.equal against R=0 on a fresh z (rows move between cores, arithmetic per row unchanged).
+is compared torch.equal against the first end:0:0 arm (R=0, no pipe override) on a fresh z (rows move between cores, arithmetic per row unchanged).
 Timing: --reps calls back to back, one synchronize, ms per call = total / reps (median of --rounds), AICLK sampled in-call.
 
     python tail_attr.py OUT [--n 256,512] [--arms end:0:0,end:64:0,...]
@@ -78,8 +78,10 @@ for N in [int(v) for v in A.n.split(",")]:
     print(json.dumps(dict(n=N, rule_R=TQ._tail_t_rows(od, wd, z, None), free_l1=TQ._free_l1(dev))), flush=True)
     ref = None
     for arm in A.arms.split(","):
-        site, m, r = arm.split(":"); m, r = int(m), int(r)
+        site, m, r, *pp = arm.split(":"); m, r = int(m), int(r)
         TQ.TAIL_ABL, TQ.TAIL_T_R = m, r
+        TQ.TAIL_T_PIPE = int(pp[0]) if pp else None   # z^T ring depth (lever triatt_tail_t_pipe); absent = the lever set
+        reps = max(2, A.reps * 256 * 256 // (N * N))
         eq = None
         if m == 0 and site == "end":   # numerics: one call on a fresh z, R arm vs the rule
             zf = put(z_h)
@@ -98,15 +100,15 @@ for N in [int(v) for v in A.n.split(",")]:
         per, t0 = [], time.monotonic()
         for _ in range(A.rounds):
             t = time.perf_counter()
-            for _ in range(A.reps):
+            for _ in range(reps):
                 calls[site]()
             ttnn.synchronize_device(dev)
-            per.append((time.perf_counter() - t) / A.reps)
-        row = dict(n=N, cz=C, site=site, abl=m, R=r or TQ._tail_t_rows(od, wd, z, None) if site == "end" else 0,
+            per.append((time.perf_counter() - t) / reps)
+        row = dict(n=N, cz=C, site=site, abl=m, pipe=TQ._tail_t_pipe(), R=r or TQ._tail_t_rows(od, wd, z, None) if site == "end" else 0,
                    ms=round(1e3 * statistics.median(per), 4), ms_min=round(1e3 * min(per), 4),
                    aiclk=aiclk(t0, time.monotonic()), equal_vs_rule=eq)
         s = json.dumps(row); LOG.write(s + "\n"); LOG.flush(); print(s, flush=True)
-    TQ.TAIL_ABL, TQ.TAIL_T_R = 0, 0
+    TQ.TAIL_ABL, TQ.TAIL_T_R, TQ.TAIL_T_PIPE = 0, 0, None
     for t in (od, gd, wd, z):
         ttnn.deallocate(t)
 _SAMPLER.terminate()

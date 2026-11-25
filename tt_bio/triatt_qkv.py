@@ -405,6 +405,13 @@ TAIL_T_GRAN = 4   # sums per DEST batch, as pair_transpose_add
 TAIL_ABL = 0
 #: bench-only: force the z^T unit's b rows (32, 16, 8 or 4) instead of the widest that fits; 0 = the rule.
 TAIL_T_R = 0
+# triatt_tail_t_pipe: in the z^T tail the writer RISC read z rows, shuffled the stage into z^T's orientation (64 32-byte
+# NOC moves a row tile a channel tile) and wrote the sums, one channel tile at a time, serial with compute's adds: at 256
+# that chain alone is 1.79 of the call's 2.25 ms (perf/kestrel/k256/tail_attr.py, state/kestrel/WC/K256.md). The lever
+# gives the shuffle to the reader RISC, which idles once o and g are in, and makes the z-rows and shuffle rings
+# TAIL_T_PIPE_DEPTH channel tiles deep (2: shuffle n+1 and read z n+1 while compute adds n). Same bytes, same adds.
+TAIL_T_PIPE_DEPTH = 2
+TAIL_T_PIPE = None   # bench-only override of the ring depth (0 off, 1, 2); None = the lever
 TAIL_FORCE = os.environ.get("TT_BIO_TRIATT_TAIL")   # "1" / "0" overrides the `triatt_tail` lever
 # triatt_tail_wmc: core 0 reads Wo (and the bias rows) and multicasts them instead of every core reading them from
 # DRAM (Kestrel's c_z 512: 512 KB a core, ~56 MB a call on 110 cores), up to TAIL_WMC_MAX_ROWS output rows (B * S).
@@ -519,11 +526,17 @@ def _tail_wmc(o, grid) -> bool:
     return grid[0] * grid[1] > 1 and rows <= TAIL_WMC_MAX_ROWS and lever("triatt_tail_wmc")
 
 
+def _tail_t_pipe() -> int:
+    from .tenstorrent import lever
+    return TAIL_T_PIPE if TAIL_T_PIPE is not None else TAIL_T_PIPE_DEPTH * lever("triatt_tail_t_pipe")
+
+
 def _abl():
     return [("TAIL_ABL", str(TAIL_ABL))] if TAIL_ABL else []
 
 
 def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, zt=None, zt_rows=0):
+    pipe = _tail_t_pipe() if trans else 0
     from .trimul_tail import _mcast_args
     B, kt, St = int(o.padded_shape[0]), int(o.padded_shape[1]), int(o.padded_shape[2]) // TILE
     nt = int(w.shape[-1]) // TILE
@@ -549,7 +562,7 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         kernel_source=str(_TAIL_DIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nt, St, int(_g3d(o, g)), int(brows is not None), int(blk)]
         + acc(o) + acc(g) + acc(w) + acc(brows if brows is not None else w),
-        defines=[("GP", "1")] * _gp(o, g) + [("TAILMC", "1")] * wmc + _abl(),
+        defines=[("GP", "1")] * _gp(o, g) + [("TAILMC", "1")] * wmc + [("TPIPE", str(pipe))] * bool(pipe) + _abl(),
         runtime_args=rd, common_runtime_args=[0] * (4 + len(mc)), config=ttnn.ReaderConfigDescriptor())
     if zt_rows:
         wsrc, wargs, nca = "writer_zt.cpp", [nt, St, B // TILE, zt_rows] + acc(out) + acc(zt), 2
@@ -559,7 +572,7 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         wsrc, wargs, nca = "writer.cpp", [nt, int(resid)] + acc(out), 1
     writer = ttnn.KernelDescriptor(
         kernel_source=str(_TAIL_DIR / wsrc), source_type=src, core_ranges=core_grid, compile_time_args=wargs,
-        defines=_abl(), runtime_args=wr, common_runtime_args=[0] * nca, config=ttnn.WriterConfigDescriptor())
+        defines=[("TPIPE", str(pipe))] * bool(pipe) + _abl(), runtime_args=wr, common_runtime_args=[0] * nca, config=ttnn.WriterConfigDescriptor())
     fid, approx, fp32, full = G.ckc_args(ckc)
     fid, fp32 = ttnn.MathFidelity.HiFi3, True
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=fp32,
@@ -579,7 +592,8 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
     if zt_rows:
         cbs.append(_tail_cb(18, core_grid, TILE))
     if trans:
-        cbs += [_tail_cb(3, core_grid, TILE), _tail_cb(18, core_grid, TILE), _tail_cb(17, core_grid, TAIL_T_GRAN)]
+        ring = max(pipe, 1)
+        cbs += [_tail_cb(3, core_grid, ring * TILE), _tail_cb(18, core_grid, ring * TILE), _tail_cb(17, core_grid, TAIL_T_GRAN)]
     if resid:
         cbs.append(_tail_cb(3, core_grid, 2 * nt))
     if TAIL_KB1:
@@ -607,10 +621,11 @@ def _tail_t_rows(o, w, z, bias) -> int:
     if not (pz[-3:] == [po[2], po[0], nt * TILE] and all(d == 1 for d in pz[:-3]) and po[0] % TILE == 0):
         return 0
     free = _free_l1(o.device()) if lever("triatt_tail_free") else 0.75 * _l1_bank_bytes()
+    ring = max(_tail_t_pipe(), 1)
     for r in (TAIL_T_R,) if TAIL_T_R else (TILE, 16, 8):
         # c_0 Wo, c_1/c_2/c_4 o, g and o*g, c_16 the stage, c_6 the float32 projection (2 bf16 tiles each),
-        # c_3/c_18 z rows and the shuffle, c_17 the sums, c_7 the bias rows
-        tiles = kt * nt + 5 * kt + (r + 2) * nt + 2 * TILE + TAIL_T_GRAN + (nt if bias is not None else 0)
+        # c_3/c_18 z rows and the shuffle (`ring` channel tiles each), c_17 the sums, c_7 the bias rows
+        tiles = kt * nt + 5 * kt + (r + 2) * nt + 2 * ring * TILE + TAIL_T_GRAN + (nt if bias is not None else 0)
         if tiles * G.tile_bytes(ttnn.bfloat16) <= free:
             return r
     return 0
@@ -681,7 +696,7 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None
     brows = _bias_rows(bias) if bias is not None else None
     key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
-           trans, zt_rows, TAIL_ABL, _tail_wmc(o, grid))
+           trans, zt_rows, TAIL_ABL, _tail_t_pipe() if trans else 0, _tail_wmc(o, grid))
     entry = _TAIL_CACHE.get(key)
     if entry is None:
         entry = _TAIL_CACHE[key] = _build_tail(o, g, w, out, ckc, grid, resid is not None, brows,
