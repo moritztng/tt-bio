@@ -56,12 +56,17 @@ ALLOWED = {
     # brings the leaf gradients home. Through the shim the uploads would be taped twice.
     # `train/folds.py` patches the real `ttnn.from_torch` while the model is built (as `lineage.py`
     # does) and moves gradients only after the tape replay has finished (as `mesh.py` does).
-    "train/bridge.py", "train/folds.py",
+    "train/bridge.py", "train/folds.py", "train/device_optim.py",
     # `train/rfd4_run.py` is the RFD4 step driver, moved verbatim from perf/r4t_step/trunk_step.py
     # (D56) and pinned by an A/A on master digests. Its own uploads under a tape are the
     # trunk's inputs and seeds, which it wraps itself; the network's taped work runs in the
     # trunk's modules, and the host glue crosses through `train/bridge.py`.
     "train/rfd4_run.py",
+    # `train/ccl.py` all-reduces gradients on device after the backward has closed (same as
+    # `train/mesh.py`), and `train/mesh_dp.py` shards/reads batches and wraps leaves at the
+    # host-mesh boundary (same as `train/bridge.py`). Both defer `import ttnn` so CPU callers
+    # and unit tests import them without loading the wheel.
+    "train/ccl.py", "train/mesh_dp.py",
     # `af2_structure.Card` uploads its leaves with the raw `from_torch` and tapes its own VJPs
     # (`sqrt`, `reciprocal` on `.value`, then `autograd._tape`), so the shim would tape them
     # twice. It defers the import for the same `pin_card()` reason as `bindcraft2.py`, which
