@@ -68,6 +68,8 @@ for spec in A.arms.split(","):
     name, _, sets = spec.partition("=")
     ARMS.append((name, [(a, conv(b)) for a, b in (kv.split(":", 1) for kv in sets.split("+") if kv)]))
 DEFAULTS = {a: getattr(TS, a) for _, sets in ARMS for a, _ in sets}   # a typo in ATTR raises here, before any device work
+# a tuple-valued switch (_ABLATE, an instrument arm: wrong values on purpose) takes NAME or NAME/NAME
+ARMS = [(n, [(a, tuple(str(b).split("/")) if isinstance(DEFAULTS[a], tuple) else b) for a, b in sets]) for n, sets in ARMS]
 
 
 def arm_on(sets):

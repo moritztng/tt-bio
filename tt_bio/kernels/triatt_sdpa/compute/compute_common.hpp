@@ -1558,7 +1558,11 @@ inline void seed_srcb_to_dst(uint32_t dst_tile) {
     using namespace ckernel;
     ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_tile);
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::SRCB_VLD);
-#if QK_SEED_SRCB >= 2
+#if defined(ABLATE_SEEDNOMOVE)
+    // INSTRUMENT (TT_BIO_TRIATT_ABLATE=SEEDNOMOVE), wrong values on purpose: the seed keeps its unpack and the
+    // SrcB valid/clear handshake and drops the 16 moves. s1 minus this arm is what the moves cost on the
+    // stage's critical path, the ceiling of any seed that needs no moves.
+#elif QK_SEED_SRCB >= 2
     lltt::replay(0, 16);
 #else
     seed_moves();
