@@ -114,7 +114,21 @@ def load(options, *, cache=None, download: bool = False) -> ScoreNetwork:
     from tt_bio.tenstorrent import get_device
 
     ensure_p300_mesh_descriptor()
-    # The fp32 GEMM form is the default. The fused edge-tile kernel (options.edge_tp="tile") is
-    # 3.9x faster per step and passes the SE(3) check; it becomes the default once it clears
-    # QUALITY.md's PoseBusters top-1 bar, not on a same-seed comparison alone.
-    return DeviceScoreNetwork(host, get_device(), edge_tp=options.edge_tp)
+    edge_tp, confidence_edge_tp = card_forms(options.edge_tp)
+    return DeviceScoreNetwork(host, get_device(), edge_tp=edge_tp,
+                              confidence_edge_tp=confidence_edge_tp)
+
+
+def card_forms(edge_tp: str | None) -> tuple[str, str]:
+    """The edge tensor-product form of the rollout and of the confidence pass on this host's card.
+
+    An explicit *edge_tp* sets both. The default is the form the PoseBusters device grade
+    covered: on Blackhole the rollout on the fused tile kernel (about 3.6x faster per step,
+    top-1 under 2 A 0.2353 against GEMM's 0.2471 on 85 complexes, paired CI [-0.035, 0.0]) and
+    the confidence pass on GEMM; on Wormhole, which has no tile kernel, GEMM for both.
+    """
+    if edge_tp is not None:
+        return edge_tp, edge_tp
+    from tt_bio.tenstorrent import is_wormhole
+
+    return ("gemm" if is_wormhole() else "tile"), "gemm"
