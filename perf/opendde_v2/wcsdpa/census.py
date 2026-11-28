@@ -11,6 +11,10 @@ scaled, the mask bias, the triangle bias). Per call, over the rows that have a v
     d      m - max_k(bias): what a bias-only shift leaves (same window)
     over   (|q_i| max_k|k_k| + max_k bias) - m >= 0: the overshoot of the Cauchy-Schwarz shift, which can never
            overflow (needs over < 64)
+    s      max_i|q_i| max_k|k_k| of one (batch row, head): ONE scalar an iteration, the shift a kernel can load
+           into the exponential's constant for free once max_k(bias) is folded into the resident bias. Its
+           overshoot s - d is under 2 s, so s < 32 proves the iteration safe with nothing but two norms
+           (`iters_s_out` counts the iterations that fail that proof, `rows_over2` the rows truly outside)
 
 The lower edge is -64, not -87: with the max at e^-64 the terms a float drops are under e^-87, K e^-23 of the row
 sum, and below that the row loses precision before it loses its sum. Rows whose keys are all masked are counted
@@ -58,7 +62,7 @@ def census(query, key, value, biases):
         query, key, biases = v4(query), v4(key), [v4(b) for b in biases]
         B, H, Q, K = *query.shape[:-1], key.shape[-2]
         r = dict(name=CUR[0], shape=[B, H, Q, K], rows=0, rows_masked=0, rows_m_out=0, rows_m_pos=0, rows_d_out=0,
-                 rows_over=0, m_max=-1e30, m_min=1e30, d_max=-1e30, d_min=1e30, over_max=0.0, cs_max=0.0,
+                 rows_over=0, rows_over2=0, iters=0, iters_s_out=0, s_max=0.0, m_max=-1e30, m_min=1e30, d_max=-1e30, d_min=1e30, over_max=0.0, cs_max=0.0,
                  qk_absmax=0.0, bias_spread_max=0.0)
         step = max(1, CHUNK // (H * Q * K))
         for s in range(0, B, step):
@@ -72,6 +76,11 @@ def census(query, key, value, biases):
             bmin = torch.where(valid, bias, bias.new_tensor(float("inf"))).min(-1).values
             kn = torch.where(valid.any(-2), k.norm(dim=-1), k.new_zeros(())).max(-1).values   # [b, H], valid keys
             cs = q.norm(dim=-1) * kn[..., None]
+            sc = torch.where(live, cs, cs.new_zeros(())).max(-1).values                   # [b, H]
+            r["iters"] += sc.numel()
+            r["iters_s_out"] += int((sc >= -LO / 2).sum())
+            r["s_max"] = max(r["s_max"], sc.max().item())
+            r["rows_over2"] += int(((sc[..., None] - (m - bmax) > -LO) & live).sum())
             m, d, over, cs, spread = m[live], (m - bmax)[live], (cs + bmax - m)[live], cs[live], (bmax - bmin)[live]
             r["rows"] += m.numel()
             r["rows_masked"] += int((~live).sum())
@@ -90,7 +99,8 @@ def census(query, key, value, biases):
         if len(REC) % 10 == 0:
             dump(False)
             print(f"{len(REC)} calls {time.time() - T0:.0f} s {r['name']} {r['shape']} m [{r['m_min']:.1f}, "
-                  f"{r['m_max']:.1f}] d [{r['d_min']:.1f}, {r['d_max']:.1f}] over {r['over_max']:.1f}", flush=True)
+                  f"{r['m_max']:.1f}] d [{r['d_min']:.1f}, {r['d_max']:.1f}] over {r['over_max']:.1f} s {r['s_max']:.1f} "
+                  f"iters out {r['iters_s_out']}/{r['iters']} rows out {r['rows_over2']}", flush=True)
     return _attention(*ARGS)
 
 
