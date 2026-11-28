@@ -6,7 +6,8 @@
 #   fold_ab.sh CARD SHA SIZE:INPUT ROUNDS WINDOW_S TAG ON  -> ~/conf/kestrel/wc-sdpa/fab-<sha>-<tag>-<size>-c<card>/
 # Waits for its book.py window (add, never take) and the chip lock, never starts on a cardblocked chip, drops the
 # booking at the end. Each arm logs the switches as its own interpreter reads them, so a flat result cannot be a
-# lever that never switched on. AICLK per arm is in each arm's runs.jsonl: an arm with an in-fold median under
+# lever that never switched on. An arm is one cold fold and ROUNDS warm ones back to back; its timeout is 3/8 of
+# the window (the first arm also compiles the tree's kernels). AICLK per arm is in each arm's runs.jsonl: an arm with an in-fold median under
 # 1200 is void.
 set -u
 C=$1 SHA=$2 SZ=${3%%:*} IN=${3#*:} R=$4 WIN=$5 TAG=$6 ON=$7
@@ -40,7 +41,7 @@ for arm in base on on base; do
     [ $arm = on ] && export "${ONV[@]}"
     echo "arm $i $arm $(PYTHONPATH=$T timeout 120 $PY -c 'import tt_bio.triatt_sdpa as m; print("switches seed_srcb", m._SEED_SRCB, "subexp_split", m._SUBEXP_SPLIT)' 2>/dev/null | tail -1) $(date -u +%FT%TZ)"
     cd $K/fairgpu/inputs/inputs && PYTHONPATH=$T TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:kestrel-wc-sdpa \
-      timeout ${ARM_TO:-$((WIN / 4))} $PY $T/perf/mol1/fair/run.py --model kestrel --input "$IN" --size "$SZ" --chips $C --part p300c \
+      timeout ${ARM_TO:-$((WIN * 3 / 8))} $PY $T/perf/mol1/fair/run.py --model kestrel --input "$IN" --size "$SZ" --chips $C --part p300c \
       --firmware "$fw" --rounds $R --out "$O/a$i-$arm" --frozen-msa --checkpoint $CK --stream --arm normal \
       --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 > "$O/a$i-$arm.log" 2>&1 9>&-
   )
