@@ -226,19 +226,20 @@ def main():
 
     card = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     dev = TT.get_device()
-    TT.set_model_levers(opendde.BH_NORMAL_LEVERS)
+    levers = TT.model_levers(opendde.BH_NORMAL_LEVERS)
 
     rows = []
-    for mode in args.modes.split(","):
-        out_t = mode.strip() == "zt"
-        for s_str in args.sizes.split(","):
-            S = int(s_str)
-            rec = run_size(S, args.reps, card, out_t, dev)
-            rows.append(rec)
-            print(json.dumps(rec), flush=True)
-            if args.out:
-                with open(args.out, "a") as f:
-                    f.write(json.dumps(rec) + "\n")
+    with TT.use_levers(levers):
+        for mode in args.modes.split(","):
+            out_t = mode.strip() == "zt"
+            for s_str in args.sizes.split(","):
+                S = int(s_str)
+                rec = run_size(S, args.reps, card, out_t, dev)
+                rows.append(rec)
+                print(json.dumps(rec), flush=True)
+                if args.out:
+                    with open(args.out, "a") as f:
+                        f.write(json.dumps(rec) + "\n")
 
 
 if __name__ == "__main__":
