@@ -188,6 +188,7 @@ _PV_DST = env_int("TT_BIO_TRIATT_PV_DST", 0)
 # LEVER under A/B, off until it is measured (perf/kestrel/wcsdpa/ab.py arm `seedb=_SEED_SRCB:1`): the QK^T mask
 # seed goes through SrcB with no per-subblock re-init (compute_common.hpp QK_SEED_SRCB). Bit-identical by
 # construction; only taken when the mask shares Q's data format, since it rides the matmul's SrcB unpack config.
+# Value 2 (arm `s2=_SEED_SRCB:2`) issues a tile's 16 moves from the replay buffer instead of pushing them one by one.
 _SEED_SRCB = env_int("TT_BIO_TRIATT_SEED_SRCB", 0)
 
 # PROBE, never a shipped knob (ab.py arm `subpt=_SUBEXP_PT:1`): the SUBEXP stage's exponential issued by the
@@ -694,7 +695,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                                **{f"ABLATE_{a}": 1 for a in _ABLATE},
                                **({"TRIATT_ZONES": 1} if _ZONES else {}),
                                **({"PV_FROM_DST": 1} if _PV_DST else {}),
-                               **({"QK_SEED_SRCB": 1} if _SEED_SRCB and QK_MASK_PRELOAD
+                               **({"QK_SEED_SRCB": int(_SEED_SRCB)} if _SEED_SRCB and QK_MASK_PRELOAD
                                   and bias.dtype == q.dtype else {}),
                                **({"SUBEXP_PT": 1} if _SUBEXP_PT else {}),
                                **({"Q_BUF2": 1} if _Q_BUF2 else {}),

@@ -1527,9 +1527,7 @@ inline void seed_addrmod_init() {
     }
         .set(ADDR_MOD_3);
 }
-inline void seed_srcb_to_dst(uint32_t dst_tile) {
-    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_tile);
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::SRCB_VLD);
+inline void seed_moves() {
     TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 0, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 0);
     TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 4, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 4);
     TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 8, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 8);
@@ -1546,6 +1544,25 @@ inline void seed_srcb_to_dst(uint32_t dst_tile) {
     TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 52, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 52);
     TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 56, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 56);
     TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 60, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 60);
+}
+#if QK_SEED_SRCB >= 2
+// S2 (_SEED_SRCB=2): the 16 moves are recorded once a stage call in the SFPU half of the math thread's replay
+// buffer (slots 0-15; the matmul owns 16-31, this stage runs no SFPU op, and the SUBEXP stage's exp_tile_init
+// re-records all 32 before it replays any), so a tile's seed is 4 instruction pushes from the TRISC, not 19.
+inline void seed_replay_init() {
+    using namespace ckernel;
+    load_replay_buf(0, 16, seed_moves);
+}
+#endif
+inline void seed_srcb_to_dst(uint32_t dst_tile) {
+    using namespace ckernel;
+    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_tile);
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::SRCB_VLD);
+#if QK_SEED_SRCB >= 2
+    lltt::replay(0, 16);
+#else
+    seed_moves();
+#endif
     TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
 }
 #endif
@@ -1583,6 +1600,9 @@ ALWI void matmul_blocks(
 #if defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB)
     if (preload_mask) {
         MATH((seed_addrmod_init()));
+#if QK_SEED_SRCB >= 2
+        MATH((seed_replay_init()));
+#endif
     }
 #endif
 
