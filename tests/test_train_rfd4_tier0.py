@@ -313,7 +313,7 @@ def test_rfd4_cli_mesh_dry_run_and_help_layering():
     res = CliRunner().invoke(train, ["--model", "rfd4", "--mesh", "8x4", "--dry-run"])
     assert res.exit_code == 0, res.output
     assert "plan: fits at 256 tokens on 32 chip(s)" in res.output, res.output
-    assert "2.58 s/step" in res.output and "17.85 GB" in res.output, res.output
+    assert "1.75 s/step" in res.output and "19.06 GB" in res.output, res.output
 
     # Auto-fallback with --optimizer adamw succeeds cleanly on --dry-run
     res_adam = CliRunner().invoke(train, ["--model", "rfd4", "--optimizer", "adamw", "--dry-run"])

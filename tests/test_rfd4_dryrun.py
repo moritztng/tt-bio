@@ -29,8 +29,8 @@ def test_rfd4_dry_run_cli_fits_without_importing_device_stack():
 
     assert "plan: fits at 256 tokens on 1 chip(s)" in res.output, res.output
     assert UNMEASURED not in res.output, res.output
-    assert "15.83 GB" in res.output and "2.00 s/step" in res.output, res.output
-    assert "4e31c35c74" in res.output, res.output
+    assert "15.83 GB" in res.output and "1.69 s/step" in res.output, res.output
+    assert "cada6fec17" in res.output, res.output
 
 
 def test_rfd4_plan_crop_256_fits_blackhole_28_gib_and_default_budget():
@@ -44,20 +44,20 @@ def test_rfd4_plan_crop_256_fits_blackhole_28_gib_and_default_budget():
         assert abs(p.replica_gb - 15.833) < 1e-6
         assert abs(p.occupancy - 15.833 / budget_gb) < 1e-6
         assert p.occupancy < 1.0
-        assert p.seconds_per_step == pytest.approx(2.00)
+        assert p.seconds_per_step == pytest.approx(1.69)
         assert p.sources
 
     accum = plan(tokens=256, model="rfd4", chips=1, global_batch=2, frozen_trunk=False)
-    assert accum.verdict == "fits" and accum.seconds_per_step == pytest.approx(4.00)
+    assert accum.verdict == "fits" and accum.seconds_per_step == pytest.approx(3.38)
     assert not needs_exact("rfd4", 256)
     assert not needs_exact("rfd4", 384)
 
 
 @pytest.mark.parametrize("chips,want_step,want_peak_gb", [
-    (4, 2.04, 19.409),
-    (8, 1.91, 19.079),
-    (16, 2.06, 18.322),
-    (32, 2.58, 17.850),
+    (4, 1.42, 19.725),
+    (8, 1.40, 20.481),
+    (16, 1.45, 19.250),
+    (32, 1.75, 19.058),
 ])
 def test_rfd4_plan_galaxy_spmd_widths_return_measured_numbers(chips, want_step, want_peak_gb):
     """Galaxy SPMD widths 4/8/16/32 return measured MeshTrace step time and per-chip DRAM."""
@@ -69,7 +69,7 @@ def test_rfd4_plan_galaxy_spmd_widths_return_measured_numbers(chips, want_step, 
     assert p.seconds_per_step == pytest.approx(want_step)
     assert p.replica_gb == pytest.approx(want_peak_gb)
     assert p.occupancy < 1.0
-    assert any("24ad49b68a" in s for s in p.sources)
+    assert any("960a7c5053" in s for s in p.sources)
 
 
 def test_rfd4_unmeasured_crop_arch_and_chip_width_are_honest():
@@ -145,7 +145,7 @@ def test_rfd4_negative_impossible_dram_budget_refuses_loudly(monkeypatch):
         assert p.occupancy > 1.0
         assert "exceeds" in p.why
 
-    # 32-chip SPMD needs 17.850 GB; 16 GB must refuse.
+    # 32-chip SPMD needs 19.058 GB; 16 GB must refuse.
     p32 = dryrun.plan(tokens=256, model="rfd4", chips=32, frozen_trunk=False, card_gb=16.0)
     assert p32.verdict == "refused" and p32.fits is False
 
