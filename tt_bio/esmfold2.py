@@ -2106,10 +2106,11 @@ def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0
         schedule = F.pad(schedule, (1, 0), value=float(max_inference_sigma))
     lam, eta = noise_scale, step_scale
     B = ref_mask.shape[0]
-    # Noise is drawn for the valid atoms only when they lead the axis (the atom bucket pads behind them), so a
-    # padded fold draws exactly what the unpadded one does.
+    # prepare_input.py pads atoms to a multiple of 32; _install_atom_bucket pads further to ATOM_BUCKET.
+    # Draw noise for the 32-padded unbucketed count so the RNG stream matches unbucketed main.
     n_valid = int(ref_mask[0].sum())
-    n_draw = n_valid if bool(ref_mask[:, :n_valid].all()) else n_atoms
+    n_unbucketed = ((n_valid + 31) // 32) * 32 if n_valid > 0 else 32
+    n_draw = n_unbucketed if (n_unbucketed <= n_atoms and bool(ref_mask[:, :n_valid].all())) else n_atoms
     randn = lambda: F.pad(torch.randn(B, n_draw, 3, generator=gen), (0, 0, 0, n_atoms - n_draw))
     x = schedule[0] * randn()
     if _DUMP is not None:
