@@ -246,8 +246,9 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
 
     compute_defs = dict(common_defs)
-    compute_defs["GATE_EPILOGUE"] = "1"
-    compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
+    if not (TAIL_ABL & 4):
+        compute_defs["GATE_EPILOGUE"] = "1"
+        compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
 
