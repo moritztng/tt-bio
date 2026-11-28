@@ -20,6 +20,7 @@ from . import triatt_qkv as _triatt_qkv
 from . import triatt_ln as _triatt_ln
 from . import pair_transpose as _pair_tr
 from . import triatt_sdpa as _triatt_sdpa
+from . import triatt_sdpa_tail as _triatt_sdpa_tail
 from . import dest_guard as _dest_guard
 from . import trimul_tail as _trimul_tail
 from . import mm_generic as _mm_generic
@@ -1072,7 +1073,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
-           "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf")
+           "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_sdpa_tail")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1089,7 +1090,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -13543,15 +13544,24 @@ class TriangleAttention(Module):
             self._zt = None
             if self.ending and zt:
                 for t in zt:
-                    if t.is_allocated():
+                    if isinstance(t, ttnn.Tensor) and t.is_allocated():
                         ttnn.deallocate(t)
                 zt.clear()
         return _add_input(x, u) if add_to_input else u
+
+    def _materialize_zt_only(self, x):
+        zt = getattr(self, "_zt", None)
+        if self.ending and zt and len(zt) > 1 and zt[1] == "zt_only":
+            tmp = _pair_transpose(zt[0], ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.copy(ttnn.reshape(tmp, x.shape), x)
+            ttnn.deallocate(tmp)
+            zt[1] = "materialized"
 
     def _update(self, x, attn_mask, add_to_input):
         S = x.shape[1]
 
         def blocked(rows):
+            self._materialize_zt_only(x)
             return host_acc_after_refusal(
                 ("tri_att", tuple(x.padded_shape), self.ending), x,
                 lambda: _inplace_guarded("triangle attention", lambda: self._attend_pair(
@@ -13651,11 +13661,12 @@ class TriangleAttention(Module):
             bias_heads = not (self.ending and not self.transpose_bias)
             # triatt_ln TR: the ending variant norms x^T straight out of x, no transpose pass (x is square,
             # so x^T has x's shape and the L1-qkv test above reads the same).
+            zt = getattr(self, "_zt", None)
             fused = (_triatt_ln.ln_qkvgb_heads(
                 x, self.layer_norm_weight, self.layer_norm_bias, self.qkvgb_weight,
                 _mm_generic.ckc_args(self.compute_kernel_config), self.n_heads, self.head_dim,
                 int(self.bias_weight.shape[-1]), tuple(COMPUTE_GRID_MAIN), transposed=True, pitch=pitch_ok,
-                bias_heads=bias_heads) if self.ending and fusable else None)
+                bias_heads=bias_heads) if self.ending and fusable and not zt else None)
             if self.ending and fused is None:
                 # The destination is L1 only where the layer_norm below still fits beside it
                 # (`_ln_transpose_memory_config`): its static circular buffers are 274 944 B per
@@ -13664,7 +13675,6 @@ class TriangleAttention(Module):
                 # (it requires a DRAM operand), so the projection falls back to `minimal_matmul`,
                 # which inherits L1 for its own 432 MB output and dies. What DOES apply is the L1
                 # staging route inside `_pair_transpose`: same DRAM result, 1.887x.
-                zt = getattr(self, "_zt", None)
                 if zt:
                     # the starting block's tail already wrote x^T (`triatt_tail_zt`). The list keeps it: freed
                     # below like a transpose of our own, or by `__call__` if a refusal ends this path first.
@@ -14153,8 +14163,60 @@ class TriangleAttention(Module):
             if self.g_bias is not None and not g_in_mm:
                 g = ttnn.add_(g, self.g_bias)
                 _pair_bias_stat("g_add")
-            if x_owned:
+            zt = getattr(self, "_zt", None)
+            sdpa_tail_ok = (lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
+                            and not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE
+                                     or self.subtile or self.o_bias is not None)
+                            and fold_o is None and isinstance(qkv, tuple) and len(g.shape) == 4
+                            and (not self.ending or transposed))
+            keep_x = sdpa_tail_ok and self.ending and transposed
+            if x_owned and not keep_x:
                 ttnn.deallocate(x)
+            if sdpa_tail_ok:
+                q_t, k_t, v_t = qkv
+                b_t = triangle_bias
+                if self._bias_scale != self.scale:
+                    b_t = ttnn.multiply(triangle_bias, self.scale / self._bias_scale)
+                fused_z = None
+                if not self.ending:
+                    use_zt = zt is not None and not zt and not os.environ.get("TT_BIO_TRUNK_TAP")
+                    t_zt = None
+                    if use_zt:
+                        try:
+                            t_zt = _triatt_qkv.tail_zt_alloc(x_in)
+                        except RuntimeError:
+                            t_zt = None
+                    if t_zt is not None:
+                        fused_z = _triatt_sdpa_tail.sdpa_tail(
+                            q_t, k_t, v_t, b_t, g, self.o_weight, x_in, t_zt,
+                            self.scale ** -1, rows=pitch_rows, out_t=True)
+                        if fused_z is not None:
+                            zt.append(t_zt)
+                            zt.append("zt_only")
+                        else:
+                            ttnn.deallocate(t_zt)
+                    if fused_z is None:
+                        fused_z = _triatt_sdpa_tail.sdpa_tail(
+                            q_t, k_t, v_t, b_t, g, self.o_weight, x_in, x_in,
+                            self.scale ** -1, rows=pitch_rows, out_t=False)
+                else:
+                    fused_z = _triatt_sdpa_tail.sdpa_tail(
+                        q_t, k_t, v_t, b_t, g, self.o_weight, x, x_in,
+                        self.scale ** -1, rows=pitch_rows, out_t=True)
+                if b_t is not triangle_bias:
+                    ttnn.deallocate(b_t)
+                if fused_z is not None:
+                    ttnn.deallocate(q_t)
+                    ttnn.deallocate(k_t)
+                    ttnn.deallocate(v_t)
+                    ttnn.deallocate(g)
+                    ttnn.deallocate(triangle_bias)
+                    if keep_x and (not zt or x is not zt[0]):
+                        ttnn.deallocate(x)
+                    return x_in
+                if keep_x and (not zt or x is not zt[0]):
+                    ttnn.deallocate(x)
+            self._materialize_zt_only(x_in)
             if fold_o is not None:
                 o = fold_o
                 if len(g.shape) != 4:
