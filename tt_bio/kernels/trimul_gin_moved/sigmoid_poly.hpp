@@ -58,8 +58,7 @@ __attribute__((always_inline)) inline sfpi::vFloat _sig_t_(sfpi::vFloat x, sfpi:
 // gate multiply otherwise (trimul_gin_moved's FUSE path: neither product is packed and read back). GOFF is a template
 // argument because the JIT's LTO compiles this out of line, where a runtime DST offset turns every load of it into an
 // instruction built in a GPR and stored to the instruction buffer.
-// SILUG (with MUL, GOFF != 0): row <- row * silu(row + GOFF), the SwiGLU product of two fp32 results in one dest half.
-template <uint32_t V, bool MUL, uint32_t GOFF = 0, int ITERATIONS = 8, bool SILUG = false>
+template <uint32_t V, bool MUL, uint32_t GOFF = 0, int ITERATIONS = 8>
 __attribute__((always_inline)) inline void _sig_rows_() {
     static_assert(ITERATIONS % 2 == 0);
     // Hoisted per face: the two leading coefficients. The 1/9 scale (V 1) loads per pass: hoisted too it is one
@@ -98,10 +97,6 @@ __attribute__((always_inline)) inline void _sig_rows_() {
         }
         h0 = sfpi::setsgn(h0 * t0, sfpi::vFloat(sfpi::dst_reg[GOFF])) + 0.5f;
         h1 = sfpi::setsgn(h1 * t1, sfpi::vFloat(sfpi::dst_reg[GOFF + 1])) + 0.5f;
-        if constexpr (SILUG) {
-            h0 = h0 * sfpi::vFloat(sfpi::dst_reg[GOFF]);
-            h1 = h1 * sfpi::vFloat(sfpi::dst_reg[GOFF + 1]);
-        }
         if constexpr (MUL) {
             sfpi::dst_reg[0] = sfpi::dst_reg[0] * h0;
             sfpi::dst_reg[1] = sfpi::dst_reg[1] * h1;
@@ -171,17 +166,7 @@ ALWI void silu_poly_v_tile_pack(uint32_t idst) {
         []() __attribute__((always_inline)) { ckernel::sfpu::_sig_rows_<V, true>(); }, idst, (int)VectorMode::RC)));
 }
 #endif
-#ifdef WS_FGATE
-// DST tile ip <- tile ip * silu(tile ip + GAP), issued by the packer thread on the dest half it holds
-// (pair_swiglu_ws's WS_FGATE: fc2 and fc1 of the same hidden tiles side by side in dest).
-template <uint32_t V, uint32_t GAP>
-ALWI void silu_gate_poly_tile_pack(uint32_t ip) {
-    PACK((ckernel::sfpu::_sig_init_<V>()));
-    PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
-        []() __attribute__((always_inline)) { ckernel::sfpu::_sig_rows_<V, true, GAP * 32, 8, true>(); }, ip, (int)VectorMode::RC)));
-}
-#endif
-#if defined(TAIL_PG) || defined(WS_FGATE)
+#ifdef TAIL_PG
 // round_bf16_rne_tile issued by the packer thread on the dest half it holds (triatt_tail's TAIL_PG).
 ALWI void round_bf16_rne_tile_pack(uint32_t idst) {
     PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
