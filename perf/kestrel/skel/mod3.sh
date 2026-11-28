@@ -2,7 +2,8 @@
 # kestrel-wc-skel: module A/B of lever triatt_tail_pg (perf/kestrel/skel/tail_pg.py) on one qb2 chip behind book.py
 # windows, one waiter and one booking a mode:
 #   tail   owner kestrel-wc-skel-tail  1500 s  tail at 256/512/1024, base vs pg ABBA plus stage masks
-#   attr   owner kestrel-wc-skel-attr  600 s   tail at 512 and 1024, each DM stream off in turn (the block forms lose there)
+#   attr   owner kestrel-wc-skel-attr  600 s   tail at 512 and 1024, each DM stream off in turn (the block forms lose
+#                                              there), plus pg with the gate in its own row (arm s)
 # The tail window runs a 256 smoke first if none has passed in OUT.
 # usage: mod3.sh TREE OUT tail|attr
 set -u
@@ -66,7 +67,7 @@ tail)
 attr)   # where the 1024 block forms lose under pg and the 512 ones do not: every DM stream off in turn, base and pg
   M="0 8 32 4 36 64 68 16 1"; ARMS=
   for s in startzt end; do for m in $M 108; do ARMS=$ARMS,$s:b:$m,$s:p:$m; done; done
-  ARMS=${ARMS#,},end:b:128,end:p:128,end:b:236,end:p:236,start:b:0,start:p:0,start:b:8,start:p:8,start:b:32,start:p:32,start:b:4,start:p:4,start:b:44,start:p:44
+  ARMS=${ARMS#,},startzt:s:0,end:s:0,start:s:0,startzt:s:108,end:s:108,start:s:44,end:b:128,end:p:128,end:b:236,end:p:236,start:b:0,start:p:0,start:b:8,start:p:8,start:b:32,start:p:32,start:b:4,start:p:4,start:b:44,start:p:44
   win 600 "wc-skel tail_pg DM attribution 512,1024 ($(basename "$OUT")), one chip, ~5 min"
   run "$OUT/attr_tail.log" 540 "$T/perf/kestrel/skel/tail_pg.py" "$OUT/attr_tail" --n 512,1024 --rounds 3 --arms "$ARMS"
   say "attr tail rc=$?"
