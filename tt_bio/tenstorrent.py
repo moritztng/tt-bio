@@ -946,6 +946,9 @@ _FAST_MODE = False
 #   ws_hsplit_mmred ws_hsplit's LayerNorm takes its two row means as matmuls (x @ a whole 1/K tile) instead of row
 #                   reductions. Same sum in another order: not bit-identical; update rel_rms vs float64 0.95x today.
 #                   One call 46.3 -> 42.7 ms at 1024 tokens, 11.65 -> 10.76 at 512, 3.32 -> 3.10 at 256 (BH).
+#   triatt_tail_pg  gated_out_proj's gate o * sigmoid(g) runs on the packer thread's SFPU while the FPU projects the
+#                   row before, and the residual is seeded into the projection's fp32 dest (Blackhole). Not
+#                   bit-identical: ungraded, off in every mode.
 #   triatt_tail_wmc gated_out_proj (the tri-attention tail) reads Wo on core 0 and multicasts it, up to
 #                   `triatt_qkv.TAIL_WMC_MAX_ROWS` output rows (Kestrel 256: ~56 MB of weight reads a call). Bit-identical.
 #   small_mm        Blackhole: three narrow-N linears on minimal_matmul with blocks measured at Kestrel's shapes
@@ -1072,7 +1075,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
-           "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf")
+           "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_tail_pg")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1089,7 +1092,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",

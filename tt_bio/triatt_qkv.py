@@ -539,11 +539,20 @@ def _tail_t_pipe(o) -> int:
     return 2 if int(o.padded_shape[0]) * int(o.padded_shape[2]) <= TAIL_T_PIPE2_MAX_ROWS else 1
 
 
+def _tail_pg(o, g, w, bias) -> bool:
+    """The `triatt_tail_pg` lever: the gate on the packer thread's SFPU beside the projection (compute.cpp TAIL_PG).
+    Blackhole, bf16 g, no bias, even K and N tiles, the gate/projection RNE bits off."""
+    from .tenstorrent import arch_name, lever
+    kt, nt = int(o.padded_shape[1]), int(w.shape[-1]) // TILE
+    return (bias is None and g.dtype == ttnn.bfloat16 and kt % 2 == 0 and nt % 2 == 0 and not TAIL_RNE & 3
+            and bool(TAIL_KB1) and arch_name() == "blackhole" and lever("triatt_tail_pg"))
+
+
 def _abl():
     return [("TAIL_ABL", str(TAIL_ABL))] if TAIL_ABL else []
 
 
-def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, zt=None, zt_rows=0):
+def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, zt=None, zt_rows=0, pg=False):
     pipe = _tail_t_pipe(o) if trans else 0
     from .trimul_tail import _mcast_args
     B, kt, St = int(o.padded_shape[0]), int(o.padded_shape[1]), int(o.padded_shape[2]) // TILE
@@ -586,7 +595,7 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=fp32,
                                         dst_full_sync_en=full)
     rne = _tail_rne()
-    if rne & 4 and TAIL_KB1:   # the exact sum reads the float32 projection (c_6) straight to DST, all 32 bits
+    if rne & 4 and TAIL_KB1 and not pg:   # the exact sum reads the float32 projection (c_6) straight to DST, all 32 bits
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[6] = ttnn.UnpackToDestMode.UnpackToDestFp32
         ccfg.unpack_to_dest_mode = modes
@@ -594,9 +603,10 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         kernel_source=str(_TAIL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nt, int(resid), TAIL_SIGPOLY, rne, _tail_dw(kt, nt), TAIL_KB1,
                            int(brows is not None), int(g.dtype == ttnn.bfloat8_b), trans, TAIL_T_GRAN],
-        defines=_abl(), runtime_args=cp, config=ccfg)
+        defines=_abl() + [("TAIL_PG", "1")] * pg, runtime_args=cp, config=ccfg)
+    # under pg x holds the row being projected and the row being gated, and nothing reads c_6 or c_5
     cbs = [_tail_cb(0, core_grid, kt * nt), _tail_cb(1, core_grid, 2 * kt), _tail_cb(2, core_grid, 2 * kt, g.dtype),
-           _tail_cb(4, core_grid, kt), _tail_cb(16, core_grid, (trans or zt_rows or 2) * nt)]
+           _tail_cb(4, core_grid, (2 if pg else 1) * kt), _tail_cb(16, core_grid, (trans or zt_rows or 2) * nt)]
     if zt_rows:
         cbs.append(_tail_cb(18, core_grid, TILE))
     if trans:
@@ -604,11 +614,11 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         cbs += [_tail_cb(3, core_grid, ring * TILE), _tail_cb(18, core_grid, ring * TILE), _tail_cb(17, core_grid, TAIL_T_GRAN)]
     if resid:
         cbs.append(_tail_cb(3, core_grid, 2 * nt))
-    if TAIL_KB1:
+    if TAIL_KB1 and not pg:
         cbs.append(_tail_cb(6, core_grid, nt, ttnn.float32))
     if brows is not None:
         cbs.append(_tail_cb(7, core_grid, nt))
-    elif resid:
+    elif resid and not pg:
         cbs.append(_tail_cb(5, core_grid, nt))
     return {"kernels": [reader, writer, compute], "cbs": cbs, "mc": mc, "sems": sems}
 
@@ -704,11 +714,11 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None
     brows = _bias_rows(bias) if bias is not None else None
     key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
-           trans, zt_rows, TAIL_ABL, _tail_t_pipe(o) if trans else 0, _tail_wmc(o, grid))
+           trans, zt_rows, TAIL_ABL, _tail_t_pipe(o) if trans else 0, _tail_pg(o, g, w, bias), _tail_wmc(o, grid))
     entry = _TAIL_CACHE.get(key)
     if entry is None:
         entry = _TAIL_CACHE[key] = _build_tail(o, g, w, out, ckc, grid, resid is not None, brows,
-                                               trans=trans, wmc=key[-1], zt=out_t, zt_rows=zt_rows)
+                                               trans=trans, wmc=key[-1], zt=out_t, zt_rows=zt_rows, pg=key[-2])
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [o.buffer_address(), g.buffer_address(), w.buffer_address(),
                                   brows.buffer_address() if brows is not None else 0] + entry["mc"]
