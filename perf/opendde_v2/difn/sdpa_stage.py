@@ -108,7 +108,7 @@ for N in sizes:
             fn = lambda: run(qkv, mask, scale, N, **kw)  # noqa: E731
             y = ttnn.to_torch(fn()).double().reshape(B, N, H * P)[:, :n]
             y[..., D::P] = 0.0
-            ms, clk = timed(fn, 400 if N <= 512 else 150 if N <= 1024 else 60)
+            ms, clk = timed(fn, 2000 if N <= 512 else 600 if N <= 1024 else 300)   # >= 0.5 s a timed block: several clock samples
             res.update(ms=round(ms, 4), aiclk=clk)
             if name != "no_mask":   # its output is the unbiased attention: time only
                 e = y - ref
