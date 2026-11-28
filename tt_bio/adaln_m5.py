@@ -25,6 +25,7 @@ KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "adaln_m5"
 TILE = 32
 BLK = 4
 _CACHE: dict = {}
+ADDR_WRITE_MODE = None
 #: (served, declined)
 STATS = [0, 0]
 
@@ -156,7 +157,14 @@ def _build(x, out, g, b, m: int, rh: int, kt: int, dtype, eps: float, win_ct, mc
         _cb(25, grid, kt, f32),        # cb_tmp
         _cb(16, grid, 2 * kt, dtype),  # cb_out (double-buffered)
     ]
-    return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+    global ADDR_WRITE_MODE
+    if ADDR_WRITE_MODE is None:
+        probe = 0xABCD1234
+        pd.kernels[0].common_runtime_args = [probe] + [0] * 4
+        ADDR_WRITE_MODE = ("in_place" if list(pd.kernels[0].common_runtime_args)[0] == probe
+                           else "rebuild_pd")
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
 def adaln(a, scale, shift, epsilon: float = 1e-5, dtype=None, mcast: bool | None = None):
@@ -204,11 +212,18 @@ def adaln(a, scale, shift, epsilon: float = 1e-5, dtype=None, mcast: bool | None
             STATS[1] += 1
             return None
         _CACHE[key] = entry
-    reader, writer, _ = entry["kernels"]
-    reader.common_runtime_args = [a.buffer_address(), scale[0].buffer_address(), shift[0].buffer_address(),
-                                  ws[2], wb[2]]
-    writer.common_runtime_args = [out.buffer_address()]
-    ttnn.generic_op([a, scale[0], shift[0], out],
-                    ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"]))
+    common_r = [a.buffer_address(), scale[0].buffer_address(), shift[0].buffer_address(), ws[2], wb[2]]
+    common_w = [out.buffer_address()]
+    if ADDR_WRITE_MODE == "in_place":
+        pd = entry["pd"]
+        pd.kernels[0].common_runtime_args = common_r
+        pd.kernels[1].common_runtime_args = common_w
+    else:
+        reader, writer, _ = entry["kernels"]
+        reader.common_runtime_args = common_r
+        writer.common_runtime_args = common_w
+        pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"],
+                                                  cbs=entry["cbs"])
+    ttnn.generic_op([a, scale[0], shift[0], out], pd)
     STATS[0] += 1
     return out
