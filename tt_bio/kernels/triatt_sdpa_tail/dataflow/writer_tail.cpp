@@ -215,15 +215,24 @@ void kernel_main() {
             }
 #endif
             cb_pop_front(cb_z_out, Sq_chunk_t);
+#if TAIL_ABL & 256
+            // Bench only, output invalid: block b's packets go out total_q / R per row during block b + 1
+            // (the staging is being overwritten meanwhile), to time a spread flush against the burst.
+            if (out_idx >= R) {
+                const uint32_t b0 = nb_out - r - R;
+#else
             if (r == R - 1) {
+#endif
 #if !(TAIL_ABL & 8)
                 asm volatile("" ::: "memory");
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) && !(TAIL_ABL & 256)
                 if (out_idx >= R) {
                     noc_async_write_barrier_with_trid(TRID_ZOUT);
                 }
 #endif
+#if !(TAIL_ABL & 256)
                 const uint32_t b0 = nb_out + 1 - R;
+#endif
                 const uint32_t bt = b0 / 32;
                 const uint32_t r0 = b0 % 32;
                 const uint32_t off = ((r0 >> 4) * 2) * FACE + (r0 & 15) * ROW;
@@ -236,8 +245,15 @@ void kernel_main() {
                 uint64_t far = far0;
                 uint32_t page = base_page;
                 const uint32_t total_q = valid_q_tiles * 32;
-                uint32_t sq = t_base;
-                for (uint32_t qi = 0; qi < ((TAIL_ABL & 64) ? 0 : total_q); ++qi, sq += 2 * SEG) {
+#if TAIL_ABL & 256
+                const uint32_t q_lo = r * (total_q / R), q_hi = q_lo + total_q / R;
+                far += q_lo * far_stride;
+                page += q_lo * q_page_stride;
+#else
+                const uint32_t q_lo = 0, q_hi = (TAIL_ABL & 64) ? 0 : total_q;
+#endif
+                uint32_t sq = t_base + q_lo * 2 * SEG;
+                for (uint32_t qi = q_lo; qi < q_hi; ++qi, sq += 2 * SEG) {
                     const uint64_t dst = const_bank ? far : zout_acc.get_noc_addr(page);
                     if constexpr (R == 16) {
 #ifdef ARCH_BLACKHOLE

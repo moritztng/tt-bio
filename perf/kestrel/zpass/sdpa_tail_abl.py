@@ -106,6 +106,7 @@ def run_size(S: int, reps: int, card: int, dev, zt: bool = False):
             ("zt_abl192_no_copy_no_write", make_abl(192, True)),
             ("zt_abl64_copy_only", make_abl(64, True)),
             ("zt_abl128_write_only", make_abl(128, True)),
+            ("zt_abl256_spread_invalid", make_abl(256, True)),
             ("zt_abl0_full", make_abl(0, True)),
         ]
     # Warmup all arms
