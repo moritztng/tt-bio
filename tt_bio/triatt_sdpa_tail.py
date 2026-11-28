@@ -39,6 +39,10 @@ STATS = [0, 0]  # [served, declined]
 
 # Bench-only ablation mask (1: skip Wo+resid compute, 2: skip mcast exchange)
 TAIL_ABL = 0
+# Optional bench overrides (0 = auto: R=16 when B >= 16*batch_pf else 8; k_buf=2 on plain / <=512, 1 on 1024 R=16)
+ZT_R_OVERRIDE = 0
+K_BUF_OVERRIDE = 0
+_UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
 
 
 def core_groups(grid: tuple[int, int]) -> list[list[tuple[int, int]]]:
@@ -67,17 +71,21 @@ def core_groups(grid: tuple[int, int]) -> list[list[tuple[int, int]]]:
     return groups
 
 
-def _split_mult8(total: int, n: int) -> list[tuple[int, int]]:
-    """Split `total` (a multiple of 8) into `n` balanced contiguous ranges, each a multiple of 8."""
-    assert total % 8 == 0 and n >= 1
-    blocks = total // 8
+def _split_mult(total: int, n: int, align: int = 8) -> list[tuple[int, int]]:
+    """Split `total` (a multiple of `align`) into `n` balanced contiguous ranges, each a multiple of `align`."""
+    assert total % align == 0 and n >= 1 and total >= n * align, (total, n, align)
+    blocks = total // align
     base, rem = divmod(blocks, n)
     out, cur = [], 0
     for i in range(n):
-        take = (base + (1 if i < rem else 0)) * 8
+        take = (base + (1 if i < rem else 0)) * align
         out.append((cur, cur + take))
         cur += take
     return out
+
+
+def _split_mult8(total: int, n: int) -> list[tuple[int, int]]:
+    return _split_mult(total, n, 8)
 
 
 def plan_chunks(S: int, B: int) -> tuple[int, int, int, int] | None:
@@ -125,12 +133,27 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     num_cores = gx * gy
     core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
 
-    # Reuse sdpa_generic.plan for subblock / granularity / CB math (using z_out only as dummy out dtype).
-    # At S > 512 (1024), kv_buffer_factor=1 frees 128 KB so dedicated cb_y_all (192 KB) + streaming z^T (96 KB)
-    # fit in BH L1 (1,406,976 B <= 1,461,760 B) with zero stall because k_num_chunks == 1.
-    kv_buf = 1 if S > 512 else 2
+    # Choose z^T row block R and K/V buffer depths to maximize BH L1 utilization (<= 1,461,760 B):
+    # - Dropping 5 unused one-k CBs (c_4,25,27,29,31) and single-buffering c_12/c_13/c_17 frees 47 KB at 1024.
+    # - Plain 1024 fits k_buf=2, v_buf=2 (1,392,640 B).
+    # - z^T 1024 fits R=16 (1024 B contiguous 2-face DRAM writes, 4x fewer txns, 1,458,176 B) at k_buf=1, v_buf=1,
+    #   or R=8 with k_buf=2, v_buf=1 (1,425,408 B). At <= 512, R=16 + k_buf=2 + v_buf=2 all fit easily.
+    if out_t:
+        R = ZT_R_OVERRIDE if ZT_R_OVERRIDE in (8, 16) else (16 if B % 16 == 0 and B >= 16 * batch_pf else 8)
+    else:
+        R = 8
+    if S > 512:
+        if out_t:
+            k_buf = K_BUF_OVERRIDE if K_BUF_OVERRIDE in (1, 2) else (1 if R == 16 else 2)
+            v_buf = 1
+        else:
+            k_buf = K_BUF_OVERRIDE if K_BUF_OVERRIDE in (1, 2) else 2
+            v_buf = 2
+    else:
+        k_buf, v_buf = 2, 2
+
     p = SG.plan(q, k, v, mask, q, q_chunk, k_chunk, grid, ckc, scale,
-                split=(batch_pf, H, q_pf), kv_buffer_factor=kv_buf, rows=rows)
+                split=(batch_pf, H, q_pf), kv_buffer_factor=1, rows=rows)
     assert p["k_num_chunks"] == 1 and p["DHt"] == 1 and p["vDHt"] == 1
     assert p["bcast_batch"] and not p["bcast_heads"]
 
@@ -140,15 +163,14 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     Sk_chunk_t = p["Sk_chunk_t"]
     qk_chunk_tiles = Sq_chunk_t * Sk_chunk_t
     g_stride_t = int(g.padded_shape[2]) // TILE
-    R = 8
 
-    # Circular buffers: base SDPA CBs (one_k_trim=True, persistent mask, double-buffered cb_out) + sdpa_tail CBs.
+    # Circular buffers: base SDPA CBs (one_k_trim + unused A/sink CBs omitted, double-buffered cb_out) + sdpa_tail CBs.
     tile_b = SG.tile_bytes(ttnn.bfloat16)
     extra_cbs = [
         (11, H, tile_b, ttnn.bfloat16),                                    # cb_wo: Wo[:, h]
-        (12, 2 * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_gate_in (double-buf)
-        (13, 2 * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_z_in (double-buf)
-        (17, 2 * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_z_out (double-buf)
+        (12, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_gate_in (1-slot, read after cb_out)
+        (13, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_in (1-slot, read after cb_z_out)
+        (17, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_out (1-slot, popped before next wo)
         (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
     ]
     if out_t:
@@ -158,8 +180,18 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     cb_spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
                           mask_dtype=mask.dtype, out_dtype=ttnn.bfloat16,
                           mask_cb_tiles=persistent, extra_cbs=extra_cbs, one_k_trim=True)
-    # Double-buffer cb_out (c_16) so compute runs sdpa(nb+1) while writer all-gathers y_local(nb).
-    cb_spec = [(idx, 2 * Sq_chunk_t if idx == 16 else n, page, df) for idx, n, page, df in cb_spec]
+    # Omit unused one-k CBs, apply k_buf / v_buf, and double-buffer cb_out (c_16).
+    cb_spec = [
+        (idx,
+         k_buf * Sk_chunk_t if idx == 1 else
+         v_buf * Sk_chunk_t if idx == 2 else
+         2 * Sq_chunk_t if idx == 16 else n,
+         page, df)
+        for idx, n, page, df in cb_spec
+        if idx not in _UNUSED_ONE_K_CBS
+    ]
+    assert sum(n * page for _, n, page, _ in cb_spec) <= SG.cb_budget(wormhole=False), (
+        S, out_t, R, k_buf, v_buf, sum(n * page for _, n, page, _ in cb_spec))
     cbs = [ttnn.CBDescriptor(
         total_size=n * page, core_ranges=core_grid,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=df, page_size=page)])
@@ -176,7 +208,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     ]
 
     # Build core assignment map: logical (x, y) -> work tuple.
-    b_ranges = _split_mult8(B, batch_pf)
+    b_ranges = _split_mult(B, batch_pf, R if out_t else 8)
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
     group_phys: list[list[tuple[int, int]]] = []
@@ -212,7 +244,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + SG.NULL_ACCESSOR * 3
 
     writer_ct = [
-        B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, int(out_t), 3, 4, 5,
+        B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, int(out_t), R, 3, 4, 5,
         SG._packed_identity_scalar(),
     ] + _acc(wo) + _acc(g) + _acc(z_in) + _acc(z_out)
 
@@ -249,6 +281,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         "QK_MASK_PRELOAD": "1",
     }
     reader_defs = dict(common_defs)
+    reader_defs["FAST_READ_BARRIER"] = "64"
     if rows is not None:
         reader_defs["QKV_PITCH_T"] = "1"
     chained = q_pf > 1
@@ -355,7 +388,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     # Default v1 ckc: HiFi2, math_approx=True, fp32_dest_acc=True (exact fp32 Wo + RNE residual + 2x better SDPA f64)
     ckc = ckc or (ttnn.MathFidelity.HiFi2, True, True, False)
     key = (B, H, S_raw, S, int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
-           bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, struct.pack("f", float(scale)))
+           bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
+           struct.pack("f", float(scale)))
     e = _CACHE.get(key)
     dev = q.device()
     if e is None:

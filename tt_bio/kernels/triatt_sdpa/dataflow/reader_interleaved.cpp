@@ -277,7 +277,11 @@ void kernel_main() {
     constexpr uint32_t q_num_subblocks = Sq_chunk_t / qk_subblock_h;
     constexpr bool use_q_subblock_push = (q_num_subblocks > 1);
 
+#ifdef FAST_READ_BARRIER
+    constexpr uint32_t barrier_threshold = FAST_READ_BARRIER;
+#else
     constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();
+#endif
 
     const auto q_reader = TensorAccessor(q_args, q_addr, q_tile_bytes);
     const auto k_reader = TensorAccessor(k_args, k_addr, k_tile_bytes);

@@ -42,13 +42,14 @@ def test_plan_chunks_and_batch_split():
     assert ST.plan_chunks(250, 250) is None
 
     for B, pf in ((256, 6), (512, 3), (1024, 1)):
-        ranges = ST._split_mult8(B, pf)
-        assert len(ranges) == pf
-        assert ranges[0][0] == 0 and ranges[-1][1] == B
-        for i, (a, b) in enumerate(ranges):
-            assert a < b and (b - a) % 8 == 0
-            if i > 0:
-                assert ranges[i - 1][1] == a
+        for align in (8, 16):
+            ranges = ST._split_mult(B, pf, align)
+            assert len(ranges) == pf
+            assert ranges[0][0] == 0 and ranges[-1][1] == B
+            for i, (a, b) in enumerate(ranges):
+                assert a < b and (b - a) % align == 0 and a % align == 0
+                if i > 0:
+                    assert ranges[i - 1][1] == a
 
 
 def test_lever_registered_and_default_off():

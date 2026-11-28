@@ -32,12 +32,13 @@ void kernel_main() {
     constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);
     constexpr uint32_t g_stride_t = get_compile_time_arg_val(6);  // St + 1 if head-pitched, else St
     constexpr uint32_t ZT_OUT = get_compile_time_arg_val(7);
-    constexpr uint32_t READY_SEM_ID = get_compile_time_arg_val(8);
-    constexpr uint32_t PAIR_DONE_SEM_ID = get_compile_time_arg_val(9);
-    constexpr uint32_t RING_DONE_SEM_ID = get_compile_time_arg_val(10);
-    constexpr uint32_t identity_scalar_packed = get_compile_time_arg_val(11);
+    constexpr uint32_t ZT_R = get_compile_time_arg_val(8);        // 8 or 16 rows buffered for z^T
+    constexpr uint32_t READY_SEM_ID = get_compile_time_arg_val(9);
+    constexpr uint32_t PAIR_DONE_SEM_ID = get_compile_time_arg_val(10);
+    constexpr uint32_t RING_DONE_SEM_ID = get_compile_time_arg_val(11);
+    constexpr uint32_t identity_scalar_packed = get_compile_time_arg_val(12);
 
-    constexpr auto wo_args = TensorAccessorArgs<12>();
+    constexpr auto wo_args = TensorAccessorArgs<13>();
     constexpr auto g_args = TensorAccessorArgs<wo_args.next_compile_time_args_offset()>();
     constexpr auto zin_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr auto zout_args = TensorAccessorArgs<zin_args.next_compile_time_args_offset()>();
@@ -135,7 +136,21 @@ void kernel_main() {
 #endif
     };
 
-    auto read_zin_hold = [&](uint32_t nb) {
+    // Combined single-barrier read of g(nb + 1) (if any) and z_in(nb).
+    // Pushes cb_gate_in(nb + 1) and cb_z_in(nb) (signaling both z_in and cb_y_all ready).
+    auto read_g_and_zin = [&](uint32_t nb) {
+        const bool need_g = (nb + 1 < local_batch_end);
+#if !(TAIL_ABL & 4)
+        if (need_g) {
+            cb_reserve_back(cb_gate_in, Sq_chunk_t);
+            uint32_t gp = get_write_ptr(cb_gate_in);
+            const uint32_t g_base = ((nb + 1) * NQH + nq) * g_stride_t + q0;
+            for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += tb) {
+                const uint32_t gm = m < valid_q_tiles ? m : 0;
+                noc_async_read_page(g_base + gm, g_acc, gp);
+            }
+        }
+#endif
         cb_reserve_back(cb_z_in, Sq_chunk_t);
 #if !(TAIL_ABL & 8)
         uint32_t zp = get_write_ptr(cb_z_in);
@@ -144,17 +159,22 @@ void kernel_main() {
             const uint32_t zm = m < valid_q_tiles ? m : 0;
             noc_async_read_page(z_row + zm * NQH, zin_acc, zp);
         }
-        noc_async_read_barrier();
-#else
-        (void)nb;
 #endif
-        // Deliberately do NOT push cb_z_in yet: pushed after all-gather to signal both z_in and cb_y_all.
+#if !(TAIL_ABL & 4) || !(TAIL_ABL & 8)
+        noc_async_read_barrier();
+#endif
+#if !(TAIL_ABL & 4)
+        if (need_g) {
+            cb_push_back(cb_gate_in, Sq_chunk_t);
+        }
+#endif
+        cb_push_back(cb_z_in, Sq_chunk_t);
     };
 
-    constexpr uint32_t R = 8;
+    constexpr uint32_t R = ZT_R;
     constexpr uint32_t ROW = 16 * 2;
     constexpr uint32_t FACE = 16 * ROW;
-    constexpr uint32_t SEG = R * ROW;  // 256 B per half-face strip
+    constexpr uint32_t SEG = R * ROW;  // 256 B (R=8) or 512 B (R=16 = full face)
 
     auto all_gather = [&](uint32_t iter_idx) {
 #if !(TAIL_ABL & 2)
@@ -218,7 +238,7 @@ void kernel_main() {
             for (uint32_t m = 0; m < valid_q_tiles; ++m, op += tb) {
                 noc_async_write_page(z_row + m * NQH, zout_acc, op);
             }
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
 #else
             (void)nb_out;
 #endif
@@ -253,58 +273,64 @@ void kernel_main() {
             if (r == R - 1) {
 #if !(TAIL_ABL & 8)
                 asm volatile("" ::: "memory");
-                const uint32_t b0 = nb_out + 1 - R;  // multiple of 8
+                const uint32_t b0 = nb_out + 1 - R;  // multiple of R (8 or 16)
                 const uint32_t bt = b0 / 32;
                 const uint32_t r0 = b0 % 32;
                 const uint32_t off = ((r0 >> 4) * 2) * FACE + (r0 & 15) * ROW;
-                for (uint32_t m = 0; m < valid_q_tiles; ++m) {
-                    const uint32_t st = q0 + m;
-                    const uint32_t dst_m = t_base + m * (32 * 2 * SEG);
-                    for (uint32_t q = 0; q < 32; ++q) {
-                        const uint64_t far = zout_acc.get_noc_addr(((st * 32 + q) * Bt + bt) * NQH + nq);
-                        const uint32_t sq = dst_m + q * (2 * SEG);
-                        noc_async_write(sq, far + off, SEG);
-                        noc_async_write(sq + SEG, far + off + FACE, SEG);
+                const uint32_t base_page = (q0 * 32 * Bt + bt) * NQH + nq;
+                const uint32_t q_page_stride = Bt * NQH;
+                const uint64_t far0 = zout_acc.get_noc_addr(base_page);
+                const uint64_t far1 = zout_acc.get_noc_addr(base_page + q_page_stride);
+                const bool const_bank = ((far0 >> 32) == (far1 >> 32)) && (far1 > far0);
+                const uint64_t far_stride = far1 - far0;
+                uint64_t far = far0;
+                uint32_t page = base_page;
+                const uint32_t total_q = valid_q_tiles * 32;
+                uint32_t sq = t_base;
+                for (uint32_t qi = 0; qi < total_q; ++qi, sq += 2 * SEG) {
+                    const uint64_t dst = const_bank ? far : zout_acc.get_noc_addr(page);
+                    if constexpr (R == 16) {
+                        // SEG == FACE == 512 B: face 0+1 (r0=0) or face 2+3 (r0=16) are one contiguous 1024 B write.
+                        noc_async_write(sq, dst + off, 2 * SEG);
+                    } else {
+                        noc_async_write(sq, dst + off, SEG);
+                        noc_async_write(sq + SEG, dst + off + FACE, SEG);
                     }
+                    far += far_stride;
+                    page += q_page_stride;
                 }
-                noc_async_write_barrier();
+                // Non-blocking: writes drain behind sdpa(nb+1) + run_wo_resid(nb) and complete at
+                // all_gather(i+1)'s noc_async_write_barrier() before read_g_and_zin or next t_base write.
 #endif
             }
         }
     };
 
-    // Startup prefetches: g(0) and g(1) fill double-buffered cb_gate_in so sdpa(1) starts immediately
-    // after sdpa(0) without waiting for writer; z_in(0) is held until all_gather(0) completes.
+    // Startup prefetch: g(0) fills single-buffered cb_gate_in.
     read_g(local_batch_start);
-    if (local_batch_start + 1 < local_batch_end) {
-        read_g(local_batch_start + 1);
-    }
-    read_zin_hold(local_batch_start);
 
     const uint32_t num_rows = local_batch_end - local_batch_start;
     for (uint32_t i = 0; i < num_rows; ++i) {
         const uint32_t nb = local_batch_start + i;
         if (i > 0) {
-            // Compute pops cb_y_all(nb - 1) before pushing cb_z_out(nb - 1).
+            // Compute pops cb_y_all(nb - 1) and cb_z_in(nb - 1) before pushing cb_z_out(nb - 1).
             cb_wait_front(cb_z_out, Sq_chunk_t);
         }
+        // Compute pops cb_gate_in(nb) before pushing cb_out(nb).
         cb_wait_front(cb_out, Sq_chunk_t);
 
         all_gather(i);
-        cb_push_back(cb_z_in, Sq_chunk_t);
+#if (TAIL_ABL & 2) || (TAIL_ABL & 16)
+        noc_async_write_barrier();
+#endif
+        read_g_and_zin(nb);
 
         if (i > 0) {
             drain_zout_body(nb - 1, i - 1);
         }
-        if (nb + 1 < local_batch_end) {
-            read_zin_hold(nb + 1);
-        }
-        if (nb + 2 < local_batch_end) {
-            read_g(nb + 2);
-        }
     }
 
-    // Drain final z_out(local_batch_end - 1).
+    // Drain final z_out(local_batch_end - 1) and wait for all DRAM writes.
     cb_wait_front(cb_z_out, Sq_chunk_t);
     drain_zout_body(local_batch_end - 1, num_rows - 1);
     noc_async_write_barrier();
