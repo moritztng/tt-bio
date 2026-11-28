@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-11-28
+
 ### Changed
 - **`tt-bio dock` runs on the card.** On a host with a Tenstorrent card the convolutions of both the score and the
   confidence network run on the card, otherwise on CPU. The card's confidence network ranks poses exactly as
