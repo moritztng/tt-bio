@@ -652,7 +652,7 @@ def main(argv=None, on_step=None):
                 spmd_mesh_shape,
                 full_shape=full_mesh_shape,
                 eth_dispatch=eth_opt,
-                trace_region_size=(768 << 20) if use_spmd_trace else 0,
+                trace="rfd4_spmd" if use_spmd_trace else None,
             )
         )
         world = mesh_world(dev)
