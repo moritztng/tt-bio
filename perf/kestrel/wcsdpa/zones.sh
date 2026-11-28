@@ -2,7 +2,7 @@
 # kestrel-wc-sdpa: Blackhole zone attribution of the trunk tri-att SDPA (zones.py). Attribution only, no timing claim.
 # usage: zones.sh CARD SHA TIMEOUT [zones.py args]. book.py add, never take: grade lanes and the s13g re-time outrank us.
 set -u
-C=$1; SHA=$2; TO=$3; shift 3; OWNER=kestrel-wc-sdpa; BOOK="python3 $HOME/spd/feed/book.py"
+C=$1; SHA=$2; TO=$3; shift 3; OWNER=kestrel-wc-sdpa-c$C; BOOK="python3 $HOME/spd/feed/book.py"
 D=$HOME/conf/kestrel/wc-sdpa; T=$D/tree-$SHA; OUT=$D/zones-$SHA-c$C
 PY=$HOME/tt-bio-dev/env/bin/python; METAL=$HOME/tt-metal-b2z
 umask 077; mkdir -p "$OUT"; say(){ echo "$(date -u +%FT%TZ) $*" >> "$OUT/run.log"; }
