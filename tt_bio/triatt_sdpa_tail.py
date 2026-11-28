@@ -194,7 +194,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         0,                                   # is_causal
         1,                                   # use_provided_mask
         int(p["bcast_batch"]), int(p["bcast_heads"]), int(p["use_padded_mask"]),
-        0, 0, 0, 0, 0,                       # chunked, block_size_t, page_table, sink, mla, overlap
+        0, 0, 0, 0, 0, 0,                    # chunked, block_size_t, page_table, sink, mla, overlap
         p["qk_sb_h"],
         0, 1, 2,                             # sender / receiver / valid semaphore ids
         0,                                   # mcast_enabled (KV_CHAIN uses unicast)
