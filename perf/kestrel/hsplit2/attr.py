@@ -38,6 +38,7 @@ ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--ln", action="store_true", help="LayerNorm breakdown arms instead of --attr's")
 ap.add_argument("--lnfid", action="store_true", help="per-stage LayerNorm fidelity arms, each graded for equality")
 ap.add_argument("--mmred", action="store_true", help="LayerNorm row reductions as matmuls (LN_MMRED), graded vs f64")
+ap.add_argument("--fgate", action="store_true", help="the ws_hsplit_fgate lever (fc2 * silu(fc1) by the packer SFPU), graded vs f64, with its no-matmul and skeleton arms")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -151,6 +152,13 @@ if A.mmred:   # ln_prologue.hpp LN_MMRED: the two row means as x @ (1/K tile), n
                  "ln_mm_b4": arm(defines=MM + (("LN_BLK", "4"),)), "ln_nostats": arm(defines=(("LN_ABL", "4"),)),
                  "mmred": arm(extra=("ws_hsplit_mmred",))})   # the lever as shipped (role defaults: LN_RFID HiFi2, LN_BLK 4)
     GRADED = GRADED + ("ln_mm", "ln_mm_r2", "ln_mm_b4", "mmred")
+if A.fgate:   # kestrel-wc-skel: the lever beside the base, each with its matmuls dropped and as a bare skeleton
+    FG = ("ws_hsplit_fgate",)
+    ARMS.update({"fgate": arm(extra=FG), "no_mm": arm(defines=NO("FC12", "FC3")),
+                 "fgate_no_mm": arm(extra=FG, defines=NO("FC12", "FC3")),
+                 "skel": arm(defines=NO("FC12", "FC3", "SILU", "GATE")),
+                 "fgate_skel": arm(extra=FG, defines=NO("FC12", "FC3", "SILU", "GATE"))})
+    GRADED = GRADED + ("fgate",)
 print(json.dumps({"arch": str(dev.arch()), "c": C, "arms": list(ARMS), "visible": os.environ.get("TT_VISIBLE_DEVICES"),
                   "grid": str(dev.compute_with_storage_grid_size()), "aiclk": aiclk(),
                   "levers_has": {k: T.lever(k) for k in ("ws_hsplit", "ws_hsplit_wmc", "ws_psilu", "transition_b8")}}),

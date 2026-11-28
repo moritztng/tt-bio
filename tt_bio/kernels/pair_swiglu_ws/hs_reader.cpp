@@ -73,7 +73,14 @@ void kernel_main() {
 #endif
     uint32_t w = a12;
     if (wmc != 2) {   // a receiver takes its chunk from its band row's first core instead
+#ifdef WS_FGATE   // a CB row is [fc2 j, fc2 j+1, fc1 j, fc1 j+1] for j = 0, 2, ..: one 4-tile matmul block a dest pass
+        for (uint32_t p = 0; p < n12; ++p, w += t12) {
+            const uint32_t c = p % (2 * H), q = c / 4, r = c % 4;
+            noc_async_read_page(p - c + (r < 2 ? H + 2 * q + r : 2 * q + r - 2), s12, w);
+        }
+#else
         for (uint32_t p = 0; p < n12; ++p, w += t12) noc_async_read_page(p, s12, w);
+#endif
         w = a3;
         for (uint32_t p = 0; p < n3; ++p, w += t3) noc_async_read_page(p, s3, w);
     }

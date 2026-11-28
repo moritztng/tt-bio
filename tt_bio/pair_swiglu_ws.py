@@ -649,7 +649,7 @@ def _hs_wmc_args(device, c, gx, n, nb):
 
 
 def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc=False, seed=False, defines=(),
-              rings=None, mmred=False):
+              rings=None, mmred=False, fgate=False):
     import struct
     n = len(parts)
     wdtype = parts[0][0].dtype
@@ -718,6 +718,10 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     src = lambda name: str(KERNEL_DIR / name)  # noqa: E731
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     base = ([] if not pack_silu else [("WS_PACK_SILU", "1")]) + list(defines)
+    # ws_hsplit_fgate (GATED): fc2 and fc1 of two hidden tiles share a dest pass and the packer's SFPU multiplies them
+    # in float32 (compute.cpp WS_FGATE); the reader lays w12 out for it.
+    fg = [("WS_FGATE", "1")] if fgate else []
+    base += fg
     # LN_FIDELITY: the prologue's multiplies at HiFi4 whatever the matmuls run at (ln_prologue.hpp); at HiFi2 the
     # hsplit's update error vs float64 was 1.6x the separate ttnn.layer_norm's, at HiFi4 below it. The two row
     # reductions run at HiFi2 (LN_RFID): their srcB is the 1/K scaler, a power of two, so the low passes add zero and
@@ -735,7 +739,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
             cdefs[r] = [d for d in cdefs[r] if d[0] != "WS_RES32"] + [("WS_HS_SEED", "1")]
     kernels = []
     for r, where in crs.items():
-        tag = [("WS_HS_" + r.upper(), "1")] + ([("WS_HS_WMC", "1")] if wmc else [])
+        tag = [("WS_HS_" + r.upper(), "1")] + ([("WS_HS_WMC", "1")] if wmc else []) + fg
         tag += [d for d in defines if d[0] == "LN_MMRED"] + ([("LN_MMRED", "1")] if mmred else [])   # whole 1/K tile
         rd, cp, wr = args[r]
         rct_r = rct + (acc(ln[0]) + acc(ln[1]) if r == "first" else [])
@@ -777,11 +781,14 @@ def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly
     pack_silu = pack_silu and silu_poly in (1, 2)
     from .tenstorrent import lever
     wmc, seed, mmred = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed"), lever("ws_hsplit_mmred")
+    from .tenstorrent import arch_name
+    fgate = bool(pack_silu and h % 2 == 0 and not any(d[0] == "WS_L1ACC" for d in defines)
+                 and arch_name() == "blackhole" and lever("ws_hsplit_fgate"))
     key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, silu_poly, float(ln[2]), pack_silu, wmc,
-           seed, tuple(defines), rings, mmred)
+           seed, tuple(defines), rings, mmred, fgate)
     if key not in _CACHE:
         _CACHE[key] = _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc, seed,
-                                defines, rings, mmred)
+                                defines, rings, mmred, fgate)
     kernels, cbs, sems = _CACHE[key]
     waddr = [t.buffer_address() for pair in parts for t in pair]
     for k in kernels[0::3]:
