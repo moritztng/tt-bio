@@ -117,9 +117,14 @@ void kernel_main() {
     mm_init(cb_q_in, cb_k_in, cb_out);
     cb_wait_front(cb_wo, NQH);
 
+#ifdef BF16_DST_WO
+    // bf16 DST holds 8 tiles: single acquire covers all valid_q_tiles (up to 6 at 1024, 4 at 512, 2 at 256).
+    const uint32_t sb = (valid_q_tiles <= 8) ? valid_q_tiles : 4;
+#else
     // fp32 DST holds 4 tiles: preload z_in into DST[0..sb-1] and accumulate y_all @ Wo directly onto it
     // (no separate add_binary_tile, and sb=4 at 256/512, sb=3 at 1024 cuts DST acquires in half).
     const uint32_t sb = (valid_q_tiles == 6) ? 3 : (valid_q_tiles >= 4 ? 4 : valid_q_tiles);
+#endif
 
     auto run_wo_resid = [&]() {
         // Writer pushes cb_z_in ONLY AFTER all 16 heads' y_local have landed in cb_y_all.
@@ -131,8 +136,10 @@ void kernel_main() {
         cb_reserve_back(cb_z_out, Sq_chunk_t);
 
 #if !(TAIL_ABL & 1)
-        reconfig_data_format(cb_wo, cb_y_all);
-        pack_reconfig_data_format(cb_z_out);
+        if constexpr (!uniform_dataformat) {
+            reconfig_data_format(cb_wo, cb_y_all);
+            pack_reconfig_data_format(cb_z_out);
+        }
         for (uint32_t m0 = 0; m0 < valid_q_tiles; m0 += sb) {
             tile_regs_acquire();
 #if !(TAIL_ABL & 32)
@@ -145,7 +152,7 @@ void kernel_main() {
             for (uint32_t k = 0; k < NQH; ++k) {
                 matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, sb, 1);
             }
-#if !(TAIL_ABL & 32)
+#if !(TAIL_ABL & 32) && !defined(BF16_DST_WO)
             for (uint32_t i = 0; i < sb; ++i) {
                 round_bf16_rne_tile(i);
             }

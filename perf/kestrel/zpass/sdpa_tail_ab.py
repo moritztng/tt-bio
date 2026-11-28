@@ -93,7 +93,8 @@ def _to_tt(t: torch.Tensor, dev):
                            device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
-def run_size(S: int, reps: int, card: int, out_t: bool, dev, zt_r: int = 0, k_buf: int = 0, tag: str = ""):
+def run_size(S: int, reps: int, card: int, out_t: bool, dev, zt_r: int = 0, k_buf: int = 0,
+             tag: str = "", ckc_tail_override=None):
     H, DH, C = 16, 32, 512
     scale = 1.0 / math.sqrt(DH)
     torch.manual_seed(1000 + S)
@@ -164,7 +165,8 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev, zt_r: int = 0, k_bu
     ST.K_BUF_OVERRIDE = k_buf
 
     def run_tail():
-        res = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out, scale, rows=S, out_t=out_t)
+        res = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out, scale, rows=S,
+                           out_t=out_t, ckc=ckc_tail_override)
         assert res is not None
 
     # Correctness check (single fresh run of base and tail against f64)
@@ -186,7 +188,8 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev, zt_r: int = 0, k_bu
     tail_got = ttnn.to_torch(z_out).float()
     # Verify cached ProgramDescriptor address-rebind path against a fresh output buffer
     z_out2 = _to_tt(torch.zeros_like(z_h), dev)
-    res2 = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out2, scale, rows=S, out_t=out_t)
+    res2 = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out2, scale, rows=S,
+                        out_t=out_t, ckc=ckc_tail_override)
     assert res2 is not None
     ttnn.synchronize_device(dev)
     rebind_eq = bool(torch.equal(tail_got, ttnn.to_torch(z_out2).float()))
@@ -251,11 +254,13 @@ def main():
     ap.add_argument("--modes", default="plain,zt")
     ap.add_argument("--out", default="")
     ap.add_argument("--also-1024-r8k2", action="store_true")
+    ap.add_argument("--also-bf16-dst", action="store_true")
     args = ap.parse_args()
 
     card = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     dev = TT.get_device()
     levers = TT.model_levers(opendde.BH_NORMAL_LEVERS)
+    bf16_ckc = (ttnn.MathFidelity.HiFi2, True, False, False)
 
     rows = []
     with TT.lever_scope(levers):
@@ -276,6 +281,13 @@ def main():
                     if args.out:
                         with open(args.out, "a") as f:
                             f.write(json.dumps(rec2) + "\n")
+                if args.also_bf16_dst and S == 1024:
+                    rec3 = run_size(S, args.reps, card, out_t, dev, tag="bf16_dst", ckc_tail_override=bf16_ckc)
+                    rows.append(rec3)
+                    print(json.dumps(rec3), flush=True)
+                    if args.out:
+                        with open(args.out, "a") as f:
+                            f.write(json.dumps(rec3) + "\n")
         ST.ZT_R_OVERRIDE = 0
         ST.K_BUF_OVERRIDE = 0
 

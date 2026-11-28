@@ -6,6 +6,10 @@
 #include "api/dataflow/dataflow_api.h"
 #include "dataflow_common.hpp"
 
+#ifndef TAIL_ABL
+#define TAIL_ABL 0
+#endif
+
 #ifdef ABLATE_KVREAD
 // INSTRUMENT (TT_BIO_TRIATT_ABLATE=KVREAD), wrong values on purpose: the K and V chunks are pushed
 // without their DRAM reads, so the arm's time is the call without the K/V traffic.
@@ -127,6 +131,16 @@ void kernel_main() {
     // (asserted on the host), so this accessor follows chunk_start_idx's.
     constexpr auto gate_args = TensorAccessorArgs<chunk_start_idx_args.next_compile_time_args_offset()>();
 #endif
+#ifdef TAIL_ZOUT_IN_READER
+    // Fused sdpa_tail: drain cb_z_out (plain or R-row streaming z^T) on NCRISC/NOC_0 while compute
+    // runs sdpa(nb) and BRISC/NOC_1 runs all_gather + g/z_in reads in parallel.
+    constexpr uint32_t tail_ct_base = chunk_start_idx_args.next_compile_time_args_offset();
+    constexpr uint32_t TAIL_ZT_OUT = get_compile_time_arg_val(tail_ct_base);
+    constexpr uint32_t TAIL_ZT_R = get_compile_time_arg_val(tail_ct_base + 1);
+    constexpr uint32_t TAIL_ST = get_compile_time_arg_val(tail_ct_base + 2);
+    constexpr uint32_t TAIL_BT = get_compile_time_arg_val(tail_ct_base + 3);
+    constexpr auto tail_zout_args = TensorAccessorArgs<tail_ct_base + 4>();
+#endif
 
     uint32_t argidx = 0;
     const uint32_t q_addr = get_arg_val<uint32_t>(argidx++);
@@ -239,6 +253,95 @@ void kernel_main() {
 #endif
 #ifdef GATE_EPILOGUE
     const uint32_t gate_addr = get_arg_val<uint32_t>(argidx++);
+#endif
+#ifdef TAIL_ZOUT_IN_READER
+    const uint32_t tail_zout_addr = get_arg_val<uint32_t>(argidx++);
+    const uint32_t tail_valid_q_tiles = get_arg_val<uint32_t>(argidx++);
+    const auto tail_zout_acc = TensorAccessor(tail_zout_args, tail_zout_addr);
+    constexpr uint32_t cb_tail_z_out = tt::CBIndex::c_17;
+    constexpr uint32_t cb_tail_t_scratch = tt::CBIndex::c_19;
+    const uint32_t tail_t_base = TAIL_ZT_OUT ? get_write_ptr(cb_tail_t_scratch) : 0;
+    const uint32_t tail_tb = get_tile_size(cb_tail_z_out);
+    const uint32_t tail_q0 = local_q_start * Sq_chunk_t;
+    const uint32_t tail_nq = local_nh_start;
+    constexpr uint32_t TAIL_ROW = 16 * 2;
+    constexpr uint32_t TAIL_FACE = 16 * TAIL_ROW;
+    constexpr uint32_t TAIL_SEG = TAIL_ZT_R * TAIL_ROW;
+    auto drain_zout_reader = [&](uint32_t nb_out, uint32_t out_idx) {
+        cb_wait_front(cb_tail_z_out, Sq_chunk_t);
+        if constexpr (TAIL_ZT_OUT == 0) {
+#if !(TAIL_ABL & 8)
+            uint32_t op = get_read_ptr(cb_tail_z_out);
+            const uint32_t z_row = (nb_out * TAIL_ST + tail_q0) * NQH + tail_nq;
+            for (uint32_t m = 0; m < tail_valid_q_tiles; ++m, op += tail_tb) {
+                noc_async_write_page(z_row + m * NQH, tail_zout_acc, op);
+            }
+            noc_async_writes_flushed();
+#else
+            (void)nb_out;
+#endif
+            cb_pop_front(cb_tail_z_out, Sq_chunk_t);
+        } else {
+            const uint32_t r = out_idx & (TAIL_ZT_R - 1);
+#if !(TAIL_ABL & 8)
+            if (r == 0 && out_idx > 0) {
+                noc_async_writes_flushed();
+            }
+            const uint32_t row_base = get_read_ptr(cb_tail_z_out);
+            for (uint32_t m = 0; m < tail_valid_q_tiles; ++m) {
+                const uint32_t src_tile = row_base + m * tail_tb;
+                const uint32_t dst_m = tail_t_base + m * (32 * 2 * TAIL_SEG) + r * TAIL_ROW;
+                for (uint32_t q = 0; q < 32; ++q) {
+                    const uint32_t s_addr = src_tile + ((q >> 4) * 2) * TAIL_FACE + (q & 15) * TAIL_ROW;
+                    const uint32_t d_addr = dst_m + q * (2 * TAIL_SEG);
+                    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(s_addr);
+                    const uint32_t* s1 = reinterpret_cast<const uint32_t*>(s_addr + TAIL_FACE);
+                    uint32_t* d0 = reinterpret_cast<uint32_t*>(d_addr);
+                    uint32_t* d1 = reinterpret_cast<uint32_t*>(d_addr + TAIL_SEG);
+                    uint32_t a0 = s0[0], a1 = s0[1], a2 = s0[2], a3 = s0[3];
+                    d0[0] = a0; d0[1] = a1; d0[2] = a2; d0[3] = a3;
+                    uint32_t a4 = s0[4], a5 = s0[5], a6 = s0[6], a7 = s0[7];
+                    d0[4] = a4; d0[5] = a5; d0[6] = a6; d0[7] = a7;
+                    uint32_t b0 = s1[0], b1 = s1[1], b2 = s1[2], b3 = s1[3];
+                    d1[0] = b0; d1[1] = b1; d1[2] = b2; d1[3] = b3;
+                    uint32_t b4 = s1[4], b5 = s1[5], b6 = s1[6], b7 = s1[7];
+                    d1[4] = b4; d1[5] = b5; d1[6] = b6; d1[7] = b7;
+                }
+            }
+#endif
+            cb_pop_front(cb_tail_z_out, Sq_chunk_t);
+            if (r == TAIL_ZT_R - 1) {
+#if !(TAIL_ABL & 8)
+                asm volatile("" ::: "memory");
+                const uint32_t b0 = nb_out + 1 - TAIL_ZT_R;
+                const uint32_t bt = b0 / 32;
+                const uint32_t r0 = b0 % 32;
+                const uint32_t off = ((r0 >> 4) * 2) * TAIL_FACE + (r0 & 15) * TAIL_ROW;
+                const uint32_t base_page = (tail_q0 * 32 * TAIL_BT + bt) * NQH + tail_nq;
+                const uint32_t q_page_stride = TAIL_BT * NQH;
+                const uint64_t far0 = tail_zout_acc.get_noc_addr(base_page);
+                const uint64_t far1 = tail_zout_acc.get_noc_addr(base_page + q_page_stride);
+                const bool const_bank = ((far0 >> 32) == (far1 >> 32)) && (far1 > far0);
+                const uint64_t far_stride = far1 - far0;
+                uint64_t far = far0;
+                uint32_t page = base_page;
+                const uint32_t total_q = tail_valid_q_tiles * 32;
+                uint32_t sq = tail_t_base;
+                for (uint32_t qi = 0; qi < total_q; ++qi, sq += 2 * TAIL_SEG) {
+                    const uint64_t dst = const_bank ? far : tail_zout_acc.get_noc_addr(page);
+                    if constexpr (TAIL_ZT_R == 16) {
+                        noc_async_write(sq, dst + off, 2 * TAIL_SEG);
+                    } else {
+                        noc_async_write(sq, dst + off, TAIL_SEG);
+                        noc_async_write(sq + TAIL_SEG, dst + off + TAIL_FACE, TAIL_SEG);
+                    }
+                    far += far_stride;
+                    page += q_page_stride;
+                }
+#endif
+            }
+        }
+    };
 #endif
 
     // When chunked: only process K/V up to (chunk_start_idx + Q_chunk_length) tokens.
@@ -815,7 +918,23 @@ void kernel_main() {
             if constexpr (is_chunked) {
                 cb_pop_front(cb_id_page_table, 1);
             }
+#ifdef TAIL_ZOUT_IN_READER
+            const uint32_t tail_row_idx = nb - local_batch_start;
+            if (tail_row_idx >= 2) {
+                drain_zout_reader(nb - 2, tail_row_idx - 2);
+            }
+#endif
         }
+#ifdef TAIL_ZOUT_IN_READER
+        if (local_batch_start < local_batch_end && tail_valid_q_tiles > 0) {
+            const uint32_t tail_num_rows = local_batch_end - local_batch_start;
+            const uint32_t tail_rem_start = (tail_num_rows >= 2) ? (tail_num_rows - 2) : 0;
+            for (uint32_t oi = tail_rem_start; oi < tail_num_rows; ++oi) {
+                drain_zout_reader(local_batch_start + oi, oi);
+            }
+            noc_async_write_barrier();
+        }
+#endif
 #endif
     }
 }
