@@ -66,7 +66,9 @@ def run_size(S: int, reps: int, card: int, dev):
 
     q_chunk_base = 192 if S == 1024 else S
     ckc_fp32 = (ttnn.MathFidelity.HiFi2, True, True, False)
-    ckc_tail = TT._ckc_hifi3_fp32()
+    ckc_tail = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
+        fp32_dest_acc_en=True, packer_l1_acc=True)
 
     def sdpa_only():
         o = triatt_sdpa.sdpa(q_d, k_d, v_d, b_d, scale, q_chunk_base, S,
