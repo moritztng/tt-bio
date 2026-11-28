@@ -17,11 +17,6 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   and the new default reads 23.5 % (one complex differs). Poses can differ from 0.48.0's on Blackhole for the same
   seed.
 - **Boltz-2 deep-MSA folds are 5 to 7 % faster on Wormhole.** `process_msa_features` computes the MSA profile with `torch.bincount`, `TrunkModule` uploads compact MSA indices and scalars for an on-chip embedding gather instead of a 1.1 GB one-hot tensor, and `MSALayer` reuses pair-weighted averaging head weights across row chunks. On a Wormhole Galaxy chip at 1000 MHz (normal mode, 8,192 MSA rows), plain folds drop from 26.6 to 25.3 s at 506 tokens (-1.3 s) and from 43.2 to 41.0 s at 690 tokens (-2.2 s). Graded on 506 and 690 tokens within the seed floor (tensor parity within 1 bf16 ULP, `pcc=1.0`; bincount bit-exact).
-- **ESMFold2 avoids kernel recompilation on new sequence lengths.** The atom axis pads to 256-atom buckets and the
-  trunk, structure head and confidence head run at the token bucket with padded keys masked out, reusing compiled
-  programs across lengths. On a served Wormhole Galaxy chip at 1000 MHz (`--fast`), folding an unseen ~680-residue
-  sequence drops from 85.9 s to 50.8 s (1.69x). Graded on Wormhole and Blackhole (`--fast` CA RMSD 0.069 A on WH
-  and 0.086 A on BH for T4L, 0.000 A on BH for 681 aa and custom MSA).
 - **BindCraft 2 MSA row attention uses the fused triangle-attention SDPA on Blackhole.** Folding the two MSA rows into the head axis removes 1,158 programs and 918 calls per gradient iteration (-0.066 s/it synced, -0.032 s/it derived device at the row-attention sites on Blackhole at 1350 MHz). Graded PASS on 27 PD-L1 trajectories (13/27 accepted vs 8/30 TT-REF and 10/34 GPU, 17/27 completed vs 16/30). See [`docs/tuning-flags.md`](docs/tuning-flags.md#bindcraft-2-round-kernels).
 
 ## [0.48.0] - 2026-11-28
