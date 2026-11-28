@@ -163,8 +163,9 @@ def adaln(a, scale, shift, epsilon: float = 1e-5, dtype=None, mcast: bool | None
     """`shift + LN(a, epsilon) * scale` written at `dtype` (`bfloat16` or `float32`).
 
     Returns None (nothing allocated) when shape/dtype/layout is unsupported so the caller falls back.
-    When `mcast` is None, uses multicast (`True`) when `rh <= 32` and `m >= 2` (maximizing core
-    occupancy on smaller sequences), and per-row sample loop (`False`) otherwise.
+    When `mcast` is None, uses multicast (`True`) whenever `m >= 2` (falling back to the per-row
+    sample loop if the grid cannot pack disjoint `m`-core strips): beats the sample loop at 512,
+    1024 and 2048 rows on Blackhole.
     """
     dtype = dtype or a.dtype
     pad = [int(d) for d in a.padded_shape]
@@ -182,7 +183,7 @@ def adaln(a, scale, shift, epsilon: float = 1e-5, dtype=None, mcast: bool | None
     if ws is None or wb is None or m < 1 or rh < 1:
         STATS[1] += 1
         return None
-    use_mcast = (m >= 2 and rh <= 32) if mcast is None else bool(mcast and m >= 2)
+    use_mcast = (m >= 2) if mcast is None else bool(mcast and m >= 2)
     dev = a.device()
     win_ct = (ws[0], ws[1], wb[0], wb[1])
     key = (dev.id(), m, rh, kt, dtype, float(epsilon), win_ct, use_mcast,

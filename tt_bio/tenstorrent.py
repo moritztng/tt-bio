@@ -836,9 +836,9 @@ _FAST_MODE = False
 #                   core to core along the samples (`sdpa_generic._MASK_READ_CHAIN`), from 512 tokens. Bit-exact. p150a,
 #                   5 samples, ms a call: 1024 1.495 -> 1.168 with dit_qbox (1.449 without), 512 0.432 -> 0.410,
 #                   256 0.126 -> 0.155 (the per-chunk hand-off costs more than the read it saves).
-#   dit_mask_mcast  packs each sample span of `dit_mask_chain` into a contiguous grid strip, multicasts each mask chunk
-#                   from its injector in one hop, and drops the reader's 2-tile intermediate barrier (`sdpa_generic`).
-#                   Bit-identical to `dit_mask_chain`.
+#   dit_mask_mcast  packs each sample span of `dit_mask_chain` into a contiguous grid strip and multicasts each mask
+#                   chunk from its injector in one hop (`sdpa_generic`; 4-tile read barrier for bf16 masks to match
+#                   fp32's 8 KB burst cadence, stock 2-tile barrier for fp32). Bit-identical to `dit_mask_chain`.
 #   dit_mask_dest   `_sdpa32_fused` copies each k chunk's pair bias into the dest its QK matmul accumulates onto
 #                   (`sdpa_generic` mask_preload), so the mask-add pass over the packed scores does not run and the
 #                   scores round to the score CB once. Not bit-identical (GATED). Off where dit_kl1 swaps the kernel.
