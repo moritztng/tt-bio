@@ -29,6 +29,7 @@ import ttnn
 from . import core_split
 from . import genq
 from . import ops as _ops
+from .envflags import env_flag
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "rne_add"
 
