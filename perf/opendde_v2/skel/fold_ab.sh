@@ -19,7 +19,7 @@ while :; do
   [ -e "$O/STOP" ] && { $BOOK rm $OWNER; echo "stopped"; exit 0; }
   if [ -z "$C" ]; then
     bst=
-    for c in 0 1 2; do
+    for c in ${CARDS:-0 1 2 3}; do
       st=$($BOOK add $OWNER $c $WIN --note "$NOTE" 2>/dev/null | tail -1 | awk '{print $1}')
       [ -n "$st" ] && { [ -z "$bst" ] || [ "$st" -lt "$bst" ]; } && { C=$c; bst=$st; }
     done

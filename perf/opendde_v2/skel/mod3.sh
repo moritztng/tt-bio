@@ -19,7 +19,7 @@ win(){   # win HOLD NOTE: book the card (0-2) whose window starts first, wait fo
   while :; do
     if [ -z "$best" ]; then
       bst=
-      for c in 0 1 2; do
+      for c in ${CARDS:-0 1 2 3}; do
         st=$($BOOK add $OWNER $c $hold --note "$note" 2>/dev/null | awk '{print $1}')
         [ -n "$st" ] && { [ -z "$bst" ] || [ "$st" -lt "$bst" ]; } && { best=$c; bst=$st; }
       done
