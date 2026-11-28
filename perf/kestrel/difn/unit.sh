@@ -11,7 +11,7 @@ echo "waiter pid $$ card $C tree $(cat $T/.sha 2>/dev/null) $(date -u +%FT%TZ)"
 busy() { $B active $C --except $O_ >/dev/null || fuser /dev/tenstorrent/$C >/dev/null 2>&1; }
 t0=$(date -u +%s)
 while :; do
-  s=$($B add $O_ $C ${DUR:-720} --note "wc-difn DiT SDPA stage probe (mask-add cost, dit_mask_dest f64 + ms)" | cut -d' ' -f1)
+  s=$($B add $O_ $C ${DUR:-1200} --note "wc-difn DiT SDPA stage probe (mask-add cost, dit_mask_dest f64 + ms)" | cut -d' ' -f1)
   [ -n "$s" ] || { echo "book.py add failed"; exit 2; }
   [ $(date -u +%s) -ge $s ] && ! busy && break
   [ $(( $(date -u +%s) - t0 )) -ge ${WAIT_MAX:-28800} ] && { echo "gave up waiting"; $B rm $O_; exit 3; }
@@ -21,6 +21,6 @@ echo "start $(date -u +%FT%TZ)"
 ( export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:kestrel-wc-difn
   export TT_METAL_HOME=$METAL PYTHONPATH=$T:$METAL/ttnn:$METAL/tools:$METAL
   export LD_LIBRARY_PATH=$METAL/build_Release/lib TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
-  cd "$OUT" && timeout -s INT ${TMO:-660} $PY "$T/perf/kestrel/difn/sdpa_stage.py" "$OUT/stage.jsonl" "$@" )
+  cd "$OUT" && timeout -s INT ${TMO:-1080} $PY "$T/perf/kestrel/difn/sdpa_stage.py" "$OUT/stage.jsonl" "$@" )
 echo "unit rc=$? $(date -u +%FT%TZ)"
 $B rm $O_
