@@ -16,6 +16,12 @@
 #ifndef TAIL_ABL
 #define TAIL_ABL 0   // bench-only stage skips (triatt_qkv.TAIL_ABL), 0 in production
 #endif
+#ifndef ZTPIPE
+#define ZTPIPE 0   // stream z writes during compute + consume reader-shuffled c_18 (ring depth ZTPIPE)
+#endif
+#ifndef TAIL_NBANK
+#define TAIL_NBANK 0   // stagger channel tile n by core index (n = (ni + n0) % Nt)
+#endif
 
 void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
@@ -28,11 +34,58 @@ void kernel_main() {
     const auto zt = TensorAccessor(t_args, get_common_arg_val<uint32_t>(1));
     const uint32_t u0 = get_arg_val<uint32_t>(0) / R;
     const uint32_t nunits = get_arg_val<uint32_t>(1) / R;
+    const uint32_t n0 = TAIL_NBANK ? get_arg_val<uint32_t>(2) : 0;
 
     constexpr uint32_t z_cb = tt::CBIndex::c_3, stage_cb = tt::CBIndex::c_16, t_cb = tt::CBIndex::c_18;
     constexpr uint32_t ROW = 16 * 2, FACE = 16 * ROW;
     constexpr uint32_t SEG = R == 32 ? 0 : R * ROW;   // rows r0 .. r0+R-1: whole tile, else one run per face pair
     const uint32_t tb = get_tile_size(stage_cb);
+
+    if constexpr (ZTPIPE) {
+        const uint32_t stage = get_read_ptr(stage_cb);   // fixed base of the 1-block stage_cb (popped by reader)
+        for (uint32_t u = u0; u < u0 + nunits; ++u) {
+            const uint32_t bg = u / St, st = u % St, bt = bg * R / 32, r0 = bg * R % 32;
+            const uint32_t off = (r0 >> 4) * 2 * FACE + (r0 & 15) * ROW;
+            for (uint32_t r = 0; r < R; ++r) {
+                const uint32_t row = ((bg * R + r) * St + st) * Nt;
+                cb_reserve_back(z_cb, Nt);
+                uint32_t zp = get_write_ptr(z_cb);
+                for (uint32_t n = 0; n < Nt && !(TAIL_ABL & 32); ++n, zp += tb) noc_async_read_page(row + n, z, zp);
+                noc_async_read_barrier();
+                cb_push_back(z_cb, Nt);
+                if (r >= 1) {   // stream previous row's z write while compute runs the current row
+                    cb_wait_front(stage_cb, r * Nt);
+                    const uint32_t wrow = ((bg * R + r - 1) * St + st) * Nt;
+                    uint32_t sp = stage + (r - 1) * Nt * tb;
+                    for (uint32_t n = 0; n < Nt && !(TAIL_ABL & 4); ++n, sp += tb) noc_async_write_page(wrow + n, z, sp);
+                }
+            }
+            cb_wait_front(stage_cb, R * Nt);
+            {
+                const uint32_t wrow = ((bg * R + R - 1) * St + st) * Nt;
+                uint32_t sp = stage + (R - 1) * Nt * tb;
+                for (uint32_t n = 0; n < Nt && !(TAIL_ABL & 4); ++n, sp += tb) noc_async_write_page(wrow + n, z, sp);
+            }
+            noc_async_writes_flushed();   // all z writes out of stage_cb before reader can pop stage_cb on ni == Nt - 1
+            for (uint32_t ni = 0; ni < Nt; ++ni) {
+                const uint32_t n = TAIL_NBANK ? (ni + n0) % Nt : ni;
+                cb_wait_front(t_cb, 32);
+                uint32_t l1 = get_read_ptr(t_cb);
+                for (uint32_t q = 0; q < 32 && !(TAIL_ABL & 4); ++q, l1 += tb) {
+                    const uint64_t far = zt.get_noc_addr(((st * 32 + q) * Bt + bt) * Nt + n);
+                    if constexpr (SEG == 0) {
+                        noc_async_write(l1, far, 4 * FACE);
+                    } else {
+                        for (uint32_t f = 0; f < 2; ++f) noc_async_write(l1 + off + f * FACE, far + off + f * FACE, SEG);
+                    }
+                }
+                noc_async_writes_flushed();
+                cb_pop_front(t_cb, 32);
+            }
+        }
+        noc_async_write_barrier();
+        return;
+    }
 
     for (uint32_t u = u0; u < u0 + nunits; ++u) {
         const uint32_t bg = u / St, st = u % St, bt = bg * R / 32, r0 = bg * R % 32;
@@ -52,7 +105,8 @@ void kernel_main() {
             const uint32_t row = ((bg * R + r) * St + st) * Nt;
             for (uint32_t n = 0; n < Nt && !(TAIL_ABL & 4); ++n, sp += tb) noc_async_write_page(row + n, z, sp);
         }
-        for (uint32_t n = 0; n < Nt; ++n) {
+        for (uint32_t ni = 0; ni < Nt; ++ni) {
+            const uint32_t n = TAIL_NBANK ? (ni + n0) % Nt : ni;
             cb_reserve_back(t_cb, 32);
             const uint32_t slot = get_write_ptr(t_cb);
             for (uint32_t r = 0; r < R && !(TAIL_ABL & 64); ++r) {

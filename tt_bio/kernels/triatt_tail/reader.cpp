@@ -23,6 +23,12 @@
 #ifndef TPIPE
 #define TPIPE 0   // lever triatt_tail_t_pipe (TRANS only), = the c_3 / c_18 ring depth: this RISC shuffles the stage
 #endif
+#ifndef ZTPIPE
+#define ZTPIPE 0   // startzt pipelining: this RISC shuffles stage_cb into c_18 (ring depth ZTPIPE) while writer_zt writes z/zt
+#endif
+#ifndef TAIL_NBANK
+#define TAIL_NBANK 0   // stagger channel tile n by core index (n = (ni + n0) % Nt) to break 1-of-8 DRAM bank convoy
+#endif
 
 #ifndef GP
 #define GP 0   // head-major g with a head pitch of St + GP row tiles (triatt_ln.head_pitch)
@@ -46,6 +52,7 @@ void kernel_main() {
     const auto bias = TensorAccessor(b_args, get_common_arg_val<uint32_t>(3));
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t nunits = get_arg_val<uint32_t>(1);
+    const uint32_t n0 = TAIL_NBANK ? get_arg_val<uint32_t>(2 + TAILMC) : 0;
 
     constexpr uint32_t w_cb = tt::CBIndex::c_0;
     constexpr uint32_t o_cb = tt::CBIndex::c_1;
@@ -78,15 +85,17 @@ void kernel_main() {
     cb_push_back(w_cb, Kt * Nt);
     if constexpr (OBIAS) cb_push_back(b_cb, Nt);
 
-    // TPIPE: the stage of R row tiles, Nt channel tiles each, goes into z^T's orientation one channel tile at a time:
+    // TPIPE / ZTPIPE: the stage of R row tiles, Nt channel tiles each, goes into z^T's orientation one channel tile at a time:
     // row q of staged tile (r, n) -> row r0 + r of tile q of c_18 (two 32 B face rows a move), writer_t.cpp's shuffle.
+    constexpr bool SHUF = (TPIPE || ZTPIPE) && TRANS;
     constexpr uint32_t stage_cb = tt::CBIndex::c_16, t_cb = tt::CBIndex::c_18;
     constexpr uint32_t ROW = 16 * 2, FACE = 16 * ROW;
     auto shuffle = [&](uint32_t blk) {
         const uint32_t r0 = blk / St * RB % 32;   // blk = bg * St + st, writer_t.cpp's unit
         cb_wait_front(stage_cb, RB * Nt);
         const uint32_t stage = get_read_ptr(stage_cb);
-        for (uint32_t n = 0; n < Nt; ++n) {
+        for (uint32_t ni = 0; ni < Nt; ++ni) {
+            const uint32_t n = TAIL_NBANK ? (ni + n0) % Nt : ni;
             cb_reserve_back(t_cb, 32);
             const uint32_t slot = get_write_ptr(t_cb);
             for (uint32_t r = 0; r < RB && !(TAIL_ABL & 64); ++r) {
@@ -100,9 +109,10 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
+            // pop stage_cb before pushing the last channel tile so writer_zt (ZTPIPE) sees stage_cb empty before next block
+            if (ni + 1 == Nt) cb_pop_front(stage_cb, RB * Nt);
             cb_push_back(t_cb, 32);
         }
-        cb_pop_front(stage_cb, RB * Nt);
     };
 
     for (uint32_t v = u0; v < u0 + nunits; ++v) {
@@ -123,11 +133,11 @@ void kernel_main() {
         cb_push_back(g_cb, Kt);
         cb_push_back(o_cb, Kt);
         // the previous block's stage once this block's first row tile is in (compute projects it meanwhile)
-        if constexpr (TPIPE && TRANS) {
+        if constexpr (SHUF) {
             if (v % RB == 0 && v > u0) shuffle(v / RB - 1);
         }
     }
-    if constexpr (TPIPE && TRANS) {
+    if constexpr (SHUF) {
         if (nunits) shuffle((u0 + nunits) / RB - 1);
     }
 }

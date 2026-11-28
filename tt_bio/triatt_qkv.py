@@ -556,13 +556,23 @@ def _abl():
 #: instead of beside the row before's, the base tail's handshake order. Splits the lever's block-form cost at 1024
 #: into what the packer-side gate does and what the cross-row interleave does.
 TAIL_PG_SEQ = 0
+#: stagger channel tile n by core index (n = (ni + c) % Nt) in block forms (startzt, end) to break 1-of-8 DRAM bank convoys.
+TAIL_NBANK = int(os.environ.get("TT_BIO_TRIATT_TAIL_NBANK", "0"))
+#: startzt pipelining (writer_zt streams z writes during compute, reader shuffles stage_cb -> c_18 on NOC 0).
+TAIL_ZT_PIPE = int(os.environ.get("TT_BIO_TRIATT_TAIL_ZT_PIPE", "0"))
+#: end TPIPE==1 half-tile z_cb double-buffering (2 x 16 tiles, 0 extra L1 for z_cb) + 2-deep s_cb (8 tiles) / t_cb if L1 fits.
+TAIL_T_PIPE_H = int(os.environ.get("TT_BIO_TRIATT_TAIL_T_PIPE_H", "0"))
 
 
-def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, zt=None, zt_rows=0, pg=False):
+def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, zt=None, zt_rows=0, pg=False,
+                nbank=0, zt_pipe=0, t_pipe_h=0):
     pipe = _tail_t_pipe(o) if trans else 0
     from .trimul_tail import _mcast_args
     B, kt, St = int(o.padded_shape[0]), int(o.padded_shape[1]), int(o.padded_shape[2]) // TILE
     nt = int(w.shape[-1]) // TILE
+    ztp = int(zt_pipe) if (zt_rows and nt >= 4) else 0
+    tph = int(bool(t_pipe_h and trans and pipe == 1))
+    nb = int(bool(nbank and (trans or zt_rows)))
     blk = trans or zt_rows   # R b rows a unit: the ending tail into z^T, or the starting tail also writing zt
     nu = B * St // blk if blk else B * St   # a unit is an R x 32 block, R row tiles
     sub = blk or 1
@@ -575,8 +585,8 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
     for c in range(ncores):
         n = nu // ncores + (c < nu % ncores)
         x_, y_ = c % gx, c // gx
-        rd[x_][y_] = [u0 * sub, n * sub] + [int(c == 0)] * wmc
-        wr[x_][y_] = [u0 * sub, n * sub]
+        rd[x_][y_] = [u0 * sub, n * sub] + [int(c == 0)] * wmc + [c % nt] * nb
+        wr[x_][y_] = [u0 * sub, n * sub] + [c % nt] * nb
         cp[x_][y_] = [n * sub]
         u0 += n
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
@@ -585,7 +595,8 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         kernel_source=str(_TAIL_DIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nt, St, int(_g3d(o, g)), int(brows is not None), int(blk)]
         + acc(o) + acc(g) + acc(w) + acc(brows if brows is not None else w),
-        defines=[("GP", "1")] * _gp(o, g) + [("TAILMC", "1")] * wmc + [("TPIPE", str(pipe))] * bool(pipe) + _abl(),
+        defines=[("GP", "1")] * _gp(o, g) + [("TAILMC", "1")] * wmc + [("TPIPE", str(pipe))] * bool(pipe)
+        + [("ZTPIPE", str(ztp))] * bool(ztp) + [("TAIL_NBANK", "1")] * nb + _abl(),
         runtime_args=rd, common_runtime_args=[0] * (4 + len(mc)), config=ttnn.ReaderConfigDescriptor())
     if zt_rows:
         wsrc, wargs, nca = "writer_zt.cpp", [nt, St, B // TILE, zt_rows] + acc(out) + acc(zt), 2
@@ -595,7 +606,9 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         wsrc, wargs, nca = "writer.cpp", [nt, int(resid)] + acc(out), 1
     writer = ttnn.KernelDescriptor(
         kernel_source=str(_TAIL_DIR / wsrc), source_type=src, core_ranges=core_grid, compile_time_args=wargs,
-        defines=[("TPIPE", str(pipe))] * bool(pipe) + _abl(), runtime_args=wr, common_runtime_args=[0] * nca, config=ttnn.WriterConfigDescriptor())
+        defines=[("TPIPE", str(pipe))] * bool(pipe) + [("ZTPIPE", str(ztp))] * bool(ztp)
+        + [("TAIL_NBANK", "1")] * nb + [("TPIPE_H", "1")] * tph + _abl(),
+        runtime_args=wr, common_runtime_args=[0] * nca, config=ttnn.WriterConfigDescriptor())
     fid, approx, fp32, full = G.ckc_args(ckc)
     fid, fp32 = ttnn.MathFidelity.HiFi3, True
     ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=fp32,
@@ -609,16 +622,25 @@ def _build_tail(o, g, w, out, ckc, grid, resid, brows=None, trans=0, wmc=False, 
         kernel_source=str(_TAIL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nt, int(resid), TAIL_SIGPOLY, rne, _tail_dw(kt, nt), TAIL_KB1,
                            int(brows is not None), int(g.dtype == ttnn.bfloat8_b), trans, TAIL_T_GRAN],
-        defines=_abl() + [("TAIL_PG", "1")] * pg + [("TAIL_PG_SEQ", "1")] * bool(pg and TAIL_PG_SEQ),
+        defines=_abl() + [("TAIL_PG", "1")] * pg + [("TAIL_PG_SEQ", "1")] * bool(pg and TAIL_PG_SEQ)
+        + [("TPIPE_H", "1")] * tph,
         runtime_args=cp, config=ccfg)
     # under pg x holds the row being projected and the row being gated, and nothing reads c_6 or c_5
     cbs = [_tail_cb(0, core_grid, kt * nt), _tail_cb(1, core_grid, 2 * kt), _tail_cb(2, core_grid, 2 * kt, g.dtype),
            _tail_cb(4, core_grid, (2 if pg else 1) * kt), _tail_cb(16, core_grid, (trans or zt_rows or 2) * nt)]
+    free_tiles = _free_l1(o.device()) // G.tile_bytes(ttnn.bfloat16)
+    used_tiles = (kt * nt + 4 * kt + (2 if pg else 1) * kt + (trans or zt_rows or 2) * nt
+                  + (2 * nt if resid else 0) + (2 * nt if TAIL_KB1 and not pg else 0)
+                  + (nt if brows is not None else (nt if resid and not pg else 0)))
     if zt_rows:
-        cbs.append(_tail_cb(18, core_grid, TILE))
+        zt_ring = 2 if (ztp and used_tiles + 2 * TILE <= free_tiles) else 1
+        cbs.append(_tail_cb(18, core_grid, zt_ring * TILE))
     if trans:
         ring = max(pipe, 1)
-        cbs += [_tail_cb(3, core_grid, ring * TILE), _tail_cb(18, core_grid, ring * TILE), _tail_cb(17, core_grid, TAIL_T_GRAN)]
+        s_depth = 2 if (tph and used_tiles + 2 * ring * TILE + 2 * TAIL_T_GRAN <= free_tiles) else 1
+        t_ring = 2 if (tph and ring == 1 and used_tiles + 3 * TILE + s_depth * TAIL_T_GRAN <= free_tiles) else ring
+        cbs += [_tail_cb(3, core_grid, ring * TILE), _tail_cb(18, core_grid, t_ring * TILE),
+                _tail_cb(17, core_grid, s_depth * TAIL_T_GRAN)]
     if resid:
         cbs.append(_tail_cb(3, core_grid, 2 * nt))
     if TAIL_KB1 and not pg:
@@ -722,11 +744,12 @@ def gated_out_proj(o, g, w, ckc, resid=None, bias=None, resid_t=None, out_t=None
     key = (str(o.padded_shape), str(g.padded_shape), str(g.dtype), str(w.padded_shape), str(out.padded_shape), grid,
            G.ckc_args(ckc), resid is not None, bias is not None, TAIL_SIGPOLY, TAIL_RNE, TAIL_KB1,
            trans, zt_rows, TAIL_ABL, TAIL_PG_SEQ, _tail_t_pipe(o) if trans else 0, _tail_pg(o, g, w, bias),
-           _tail_wmc(o, grid))
+           _tail_wmc(o, grid), TAIL_NBANK, TAIL_ZT_PIPE, TAIL_T_PIPE_H)
     entry = _TAIL_CACHE.get(key)
     if entry is None:
         entry = _TAIL_CACHE[key] = _build_tail(o, g, w, out, ckc, grid, resid is not None, brows,
-                                               trans=trans, wmc=key[-1], zt=out_t, zt_rows=zt_rows, pg=key[-2])
+                                               trans=trans, wmc=key[-4], zt=out_t, zt_rows=zt_rows, pg=key[-5],
+                                               nbank=TAIL_NBANK, zt_pipe=TAIL_ZT_PIPE, t_pipe_h=TAIL_T_PIPE_H)
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [o.buffer_address(), g.buffer_address(), w.buffer_address(),
                                   brows.buffer_address() if brows is not None else 0] + entry["mc"]

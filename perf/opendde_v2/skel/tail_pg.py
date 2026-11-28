@@ -88,13 +88,15 @@ for N in [int(v) for v in A.n.split(",")]:
     od, gd, wd, z = put(o_h), put(g_h), put(w_h), put(z_h)
     del o_h, g_h
 
-    def call(site, zz):
+    def call(site, zz, keep_zt=False):
         if site == "start":
             return TQ.gated_out_proj(od, gd, wd, ckc, resid=zz)
         if site == "end":
             return TQ.gated_out_proj(od, gd, wd, ckc, resid_t=zz)
         zt = TQ.tail_zt_alloc(zz)
         r = TQ.gated_out_proj(od, gd, wd, ckc, resid=zz, out_t=zt)
+        if keep_zt:
+            return (r, zt) if r is not None else (ttnn.deallocate(zt) or (None, None))
         ttnn.deallocate(zt)
         return r
 
@@ -105,22 +107,38 @@ for N in [int(v) for v in A.n.split(",")]:
     base = {}
     for arm in A.arms.split(","):
         site, lv, m = arm.split(":"); m = int(m)
-        with T.levers(LEVS[lv]):
-            TQ.TAIL_ABL, TQ.TAIL_PG_SEQ = m, int(lv == "s")
+        parts = lv.split("+")
+        mode, flags = parts[0], set(parts[1:])
+        with T.levers(LEVS[mode]):
+            TQ.TAIL_ABL, TQ.TAIL_PG_SEQ = m, int(mode == "s")
+            TQ.TAIL_NBANK = int("nb" in flags)
+            TQ.TAIL_ZT_PIPE = int("zp" in flags)
+            TQ.TAIL_T_PIPE_H = int("th" in flags)
             tag = dict(n=N, cz=C, site=site, arm=lv, abl=m)
             num = {}
             if m == 0:
                 zf = put(z_h)
-                if call(site, zf) is None:
-                    emit(dict(tag, declined=True)); ttnn.deallocate(zf); continue
-                got = read(site, zf)
-                ttnn.deallocate(zf)
+                if site == "startzt":
+                    r, zt = call(site, zf, keep_zt=True)
+                    if r is None:
+                        emit(dict(tag, declined=True)); ttnn.deallocate(zf); continue
+                    got = read(site, zf)
+                    got_zt = read("end", zt)
+                    ttnn.deallocate(zt); ttnn.deallocate(zf)
+                else:
+                    if call(site, zf) is None:
+                        emit(dict(tag, declined=True)); ttnn.deallocate(zf); continue
+                    got = read(site, zf)
+                    ttnn.deallocate(zf)
                 ref, g64 = zs[site] + upd, got.double()
                 e, eu = g64 - ref, (g64 - zs[site]) - upd
                 num = dict(rel_rms=float(e.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()),
                            rel_rms_upd=float(eu.pow(2).mean().sqrt() / upd.pow(2).mean().sqrt()),
                            max_err=float(e.abs().max()), bias=float(e.mean() / upd.abs().mean()),
                            finite=bool(torch.isfinite(g64).all()))
+                if site == "startzt":
+                    num["zt_equal_z"] = bool(torch.equal(got_zt, got))
+                    num["zt_max_diff"] = float((got_zt.double() - g64).abs().max())
                 if lv == "b" and site not in base:
                     base[site] = got
                 num["equal_vs_base"] = bool(torch.equal(got, base[site])) if site in base else None
@@ -142,7 +160,7 @@ for N in [int(v) for v in A.n.split(",")]:
                    TQ._tail_t_rows(od, wd, z, None) if site == "end" else 0)   # b rows a unit in the block forms
             emit(dict(tag, blk=blk, pg=bool(TQ._tail_pg(od, gd, wd, None)), ms=round(1e3 * statistics.median(per), 4),
                       ms_min=round(1e3 * min(per), 4), aiclk=aiclk(t0, time.monotonic()), **num))
-    TQ.TAIL_ABL = TQ.TAIL_PG_SEQ = 0
+    TQ.TAIL_ABL = TQ.TAIL_PG_SEQ = TQ.TAIL_NBANK = TQ.TAIL_ZT_PIPE = TQ.TAIL_T_PIPE_H = 0
     for t in (od, gd, wd, z):
         ttnn.deallocate(t)
 _SAMPLER.terminate()
