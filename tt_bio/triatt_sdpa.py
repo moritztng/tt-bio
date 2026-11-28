@@ -206,20 +206,29 @@ _Q_BUF2 = env_int("TT_BIO_TRIATT_Q_BUF2", 0)
 # (compute_common.hpp SUBEXP_SPLIT). Bit-identical by construction; 2 balances the two threads at 1024.
 _SUBEXP_SPLIT = env_int("TT_BIO_TRIATT_SUBEXP_SPLIT", 0)
 
-# LEVER under A/B, off until it is measured (lever `triatt_stream`, or `TT_BIO_TRIATT_STREAMING` / ab.py
-# arm `st1=_STREAMING:1`): Blackhole streaming compute with persistent-mask SrcB seeding, row-pipelined
-# QK/SUBEXP overlap, full-row PV overlap in Phase 2, and batched fused normalization (compute_streaming.hpp
-# `sdpa_triatt_streaming`). Value 2 adds `mm_no_mop_reinit_after_sub` and `reduce_trigger` (when
-# kt_blocks >= 4). Values 3/4 (STX) split 3/4 of the 8 exponentials onto TRISC_MATH. Values 5/6/7 drop
-# PACK's L1-acc sum packs (FPU P@col_identity in Phase 3) with 0/2/1 math-thread exps + fast Q/K/V reads.
-# Combines orthogonally with `_SEED_SRCB` (defaults to 1) and `_FAST_READ`.
+# Lever `triatt_stream` (= value 8, the fastest measured; or `TT_BIO_TRIATT_STREAMING` / ab.py arm
+# `st8=_STREAMING:8`), off until a fold grade names it, not torch.equal: Blackhole streaming compute with
+# persistent-mask SrcB seeding, row-pipelined QK/SUBEXP overlap, full-row PV overlap in Phase 2 and batched fused
+# normalization (compute_streaming.hpp `sdpa_triatt_streaming`). Value 2 adds `mm_no_mop_reinit_after_sub` and
+# `reduce_trigger` (when kt_blocks >= 4). Values 3/4 (STX) split 3/4 of the 8 exponentials onto TRISC_MATH.
+# Values 5/6/7 drop PACK's L1-acc sum packs (FPU P@col_identity in Phase 3) with 0/2/1 math-thread exps and fast
+# Q/K/V reads. Values 8/9/10 take the row sums by ELWADD into DST instead (8 = no math-thread exp). Values 11/12
+# run the exponential on the pack thread without the per-tile SFPU stall: measured no faster than 8.
+# Combines with `_SEED_SRCB` (defaults to 1) and `_FAST_READ`.
 _STREAMING = env_int("TT_BIO_TRIATT_STREAMING", 0)
 _FAST_READ = env_int("TT_BIO_TRIATT_FAST_READ", 0)
-# LEVER under A/B, off until measured (ab.py arm `pg=_PACK_GRID:1`, `TT_BIO_TRIATT_PACK_GRID=1`):
-# linear (head, batch) work-unit packing across `cores // q_pf` full-grid K/V chains (`TRIATT_LINEAR_WORK`).
-# Eliminates the 14 idle cores on p300c (96->108/110) and eliminates q192 padding at S=1024 (serves q256 on 27x4=108 cores).
-# Reloads cb_mask_in on head change (1-2x per call). Bit-identical to the non-packed path at the same k_chunk.
+# Lever `triatt_pack_grid` (or `TT_BIO_TRIATT_PACK_GRID=1` / ab.py arm `pg=_PACK_GRID:1`), Blackhole, off until a
+# fold set names it: the (head, batch) work units are laid linearly over `cores // q_pf` K/V chains
+# (`TRIATT_LINEAR_WORK`) instead of a fixed 16-head split. The 14 cores the head split leaves idle on p300c work
+# (96 -> 108/110), and 1024 serves q256 unpadded on 27 x 4 cores where it served a padded q192. A core reloads
+# cb_mask_in when its range crosses a head. torch.equal to the head split at 256/512/1024 (module A/B a0ec00a837,
+# qb2: 1024 42.88 -> 34.69 ms, 512 5.116 -> 4.676, 256 0.7706 -> 0.7167).
 _PACK_GRID = env_flag("TT_BIO_TRIATT_PACK_GRID", False)
+
+
+def pack_grid() -> bool:
+    from .tenstorrent import lever
+    return bool(_PACK_GRID or lever("triatt_pack_grid"))
 
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
              "HiFi4": ttnn.MathFidelity.HiFi4}
@@ -457,7 +466,7 @@ def split_q_chunk(seq: int, heads: int, head_dim: int, cores: int, k_chunk: int,
     above it `q_parallel_factor` gives no split and the large-S route ranks its own pairs. `iter_rows` is the
     fixed cost of one (batch row, q chunk) iteration in q rows on top of the model's own (SPLIT_Q_ITER_ROWS)."""
     return _split_q_chunk(seq, heads, head_dim, cores, k_chunk, mask_dtype, dividing, iter_rows, margin,
-                          bool(_PACK_GRID))
+                          pack_grid())
 
 
 @lru_cache(maxsize=None)
@@ -650,7 +659,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     H = h1 - h0
     cores = grid[0] * grid[1]
     qnc = -(-shape[2] // q_chunk)
-    use_linear = bool(_PACK_GRID and not is_wormhole() and gate is None and heads is None and qnc <= cores)
+    use_linear = bool(pack_grid() and not is_wormhole() and gate is None and heads is None and qnc <= cores)
     if not use_linear and cores // H < 1:
         return _reject("grid_too_small", shape)
     # One q chunk per core is a precondition of the hoisted fill, and `q_pf = 1` hands a core every
@@ -736,7 +745,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
             drop()
             return _gate_reject("l1_budget", shape)
     from .tenstorrent import lever
-    streaming_mode = int(_STREAMING) or (2 if lever("triatt_stream") else 0)
+    streaming_mode = int(_STREAMING) or (8 if lever("triatt_stream") else 0)
     use_streaming = (
         bool(streaming_mode)
         and not is_wormhole()
