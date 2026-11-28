@@ -1627,7 +1627,9 @@ constexpr uint32_t st_valid_granularity(uint32_t n, uint32_t max_g) {
     return g > 0 ? g : 1;
 }
 
-#define STX_SPLIT_EXP (TRIATT_STREAMING == 3 || TRIATT_STREAMING == 4 || TRIATT_STREAMING == 6 || TRIATT_STREAMING == 7)
+#define STX_SPLIT_EXP \
+    (TRIATT_STREAMING == 3 || TRIATT_STREAMING == 4 || TRIATT_STREAMING == 6 || TRIATT_STREAMING == 7 || \
+     TRIATT_STREAMING == 9 || TRIATT_STREAMING == 10)
 
 #if STX_SPLIT_EXP
 #ifdef TRISC_MATH
@@ -1851,11 +1853,12 @@ void sdpa_triatt_streaming(
     // are packed in L1 before UNPACK starts the first half of reduce_block_max_row_runtime.
     constexpr bool reduce_trigger = (TRIATT_STREAMING >= 2) && (kt_blocks >= 4) && ((Sk_chunk_t % 2) == 0);
     constexpr bool st_no_l1acc_sum = (TRIATT_STREAMING >= 5) && (vDHt == 1);
+    constexpr bool st_elwadd_rsum = (TRIATT_STREAMING >= 8) && st_no_l1acc_sum && ((Sk_chunk_t % 2) == 0);
     constexpr uint32_t stx_math_tiles_cfg =
         (TRIATT_STREAMING == 3) ? 3u :
         (TRIATT_STREAMING == 4) ? 4u :
-        (TRIATT_STREAMING == 6) ? 2u :
-        (TRIATT_STREAMING == 7) ? 1u : 0u;
+        (TRIATT_STREAMING == 6 || TRIATT_STREAMING == 9) ? 2u :
+        (TRIATT_STREAMING == 7 || TRIATT_STREAMING == 10) ? 1u : 0u;
     constexpr uint32_t stx_math_tiles = (stx_math_tiles_cfg < sbw) ? stx_math_tiles_cfg : (sbw / 2u);
 #if STX_SPLIT_EXP
     MATH((stx_sem_init()));
@@ -2048,7 +2051,29 @@ void sdpa_triatt_streaming(
     // ========== PHASE 3: Batched fused RSUM + RECIP and batched MUL_BCAST_COLS ==========
     if constexpr (vDHt == 1) {
         constexpr uint32_t norm_g = STATS_GRANULARITY;
-        if constexpr (st_no_l1acc_sum) {
+        if constexpr (st_elwadd_rsum) {
+            add_tiles_init(cb_qkt_im, cb_qkt_im, true /*acc_to_dest*/);
+            for (uint32_t base = 0; base < Sq_chunk_t; base += norm_g) {
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < Sk_chunk_t; k += 2) {
+                    uint32_t idx = base * Sk_chunk_t + k;
+                    for (uint32_t j = 0; j < norm_g; ++j, idx += Sk_chunk_t) {
+                        add_tiles(cb_qkt_im, cb_qkt_im, idx, idx + 1, j);
+                    }
+                }
+                tile_regs_commit();
+                cb_reserve_back(cb_sum_B, norm_g);
+                tile_regs_wait();
+                for (uint32_t j = 0; j < norm_g; ++j) {
+                    pack_tile(j, cb_sum_B);
+                }
+                tile_regs_release();
+                cb_push_back(cb_sum_B, norm_g);
+            }
+            cb_pop_front(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
+            cb_wait_front(cb_sum_B, Sq_chunk_t);
+        }
+        if constexpr (st_no_l1acc_sum && !st_elwadd_rsum) {
             for (uint32_t base = 0; base < Sq_chunk_t; base += norm_g) {
                 mm_no_mop_init_short(cb_qkt_im, cb_col_identity, false, 1, norm_g, Sk_chunk_t);
                 tile_regs_acquire();
