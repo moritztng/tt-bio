@@ -6,7 +6,8 @@ and weights) under opendde.BH_NORMAL_LEVERS. Arms, all timing-only bench knobs o
   nog   trimul_tail.T1_NOG = 1: no T1 launch computes, packs or writes g_out (NG 0, same launches; T2 reads stale g)
   t2x2  trimul_tail.T2_ABL = 64: T2 runs its p GEMM twice, the K x N contraction the gate GEMM would add to it
   both  nog and t2x2 together: the lever's module as far as the shipped kernels can show it
-  t1g   trimul_tail.T1_ABL = 2: T1 skips its g_out GEMM (g_out is still packed and written)
+  ln    trimul_tail.T2_ABL = 1: T2 skips its LayerNorm, an upper bound on what T2_FOLD (four of its five passes) frees
+  bothln  nog, T2 with two GEMMs and no LayerNorm: the lever with T2_FOLD, at FOLD's best
 base - both is the lever's module gain: base - nog is what T1 gives up with g_out gone at today's launch count,
 t2x2 - base what one more GEMM costs inside T2. Skipping T2's p GEMM (T2_ABL 2, price-1128c) cannot price that:
 T2 is bound on its reader, so a skipped GEMM reads free whether or not a second one would be. One JSON line per N:
@@ -44,7 +45,8 @@ sd = {"norm_in.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_in.bias": 0
       "norm_out.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_out.bias": 0.1 * torch.randn(C, generator=g),
       "g_in.weight": r(2 * C, C), "p_in.weight": r(2 * C, C), "g_out.weight": r(C, C), "p_out.weight": r(C, C)}
 sd = {k: v.to(torch.bfloat16).float() for k, v in sd.items()}
-ARMS = [("base", 0, 0, 0), ("nog", 0, 0, 1), ("t2x2", 0, 64, 0), ("both", 0, 64, 1), ("t1g", 2, 0, 0)]   # name, T1_ABL, T2_ABL, T1_NOG
+ARMS = [("base", 0, 0, 0), ("nog", 0, 0, 1), ("t2x2", 0, 64, 0), ("both", 0, 64, 1), ("ln", 0, 1, 0),
+        ("bothln", 0, 65, 1)]   # name, T1_ABL, T2_ABL, T1_NOG
 
 
 def emit(rec):
@@ -112,8 +114,8 @@ for n in [int(v) for v in A.ns.split(",") if v]:
             rec["ms"] = {k: round(statistics.median(x), 4) for k, x in ts.items()}
             rec["ms_min"] = {k: round(min(x), 4) for k, x in ts.items()}
             b = rec["ms"]
-            for k, arm, sign in (("t1_gout_gemm_ms", "t1g", 1), ("t1_gout_ms", "nog", 1), ("t2_gemm_ms", "t2x2", -1),
-                                 ("net_gain_ms", "both", 1)):
+            for k, arm, sign in (("t1_gout_ms", "nog", 1), ("t2_gemm_ms", "t2x2", -1), ("net_gain_ms", "both", 1),
+                                 ("t2_ln_ms", "ln", 1), ("net_gain_fold_ms", "bothln", 1)):
                 if arm in b:
                     rec[k] = round(sign * (b["base"] - b[arm]), 4)
         except Exception as e:   # one size failing must not lose the others
