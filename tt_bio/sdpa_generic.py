@@ -1132,7 +1132,6 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
             reader_ct[30] = 1
             defines["MASK_CHAIN"] = "1"
             defines["MASK_MCAST"] = "1"
-            defines.setdefault("READER_BARRIER_T", "1024")
         else:
             spans = {}
             for i, b in raw_boxes:

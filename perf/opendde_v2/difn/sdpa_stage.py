@@ -102,7 +102,18 @@ ARMS_MCAST = (
     ("no_mask_read", {"defines_extra": {"ABLATE_MASK_READ": 1, "READER_BARRIER_T": 1024}}),
     ("served2", {}),
 )
-ARMS = ARMS_MCAST if os.environ.get("SDPA_STAGE_MODE") == "mcast" else ARMS_STAGE
+ARMS_MCAST2 = (
+    ("served", {}),
+    ("mcast", {"mask_mcast": True}),
+    ("mask16", {"m16": True}),
+    ("mask16_mcast", {"m16": True, "mask_mcast": True}),
+    ("mask16_mcast_bar4", {"m16": True, "mask_mcast": True, "defines_extra": {"READER_BARRIER_T": 4}}),
+    ("mask16_mcast_bar8", {"m16": True, "mask_mcast": True, "defines_extra": {"READER_BARRIER_T": 8}}),
+    ("mask16_mcast_hifi2", {"m16": True, "mask_mcast": True, "fid": ttnn.MathFidelity.HiFi2}),
+    ("served2", {}),
+)
+_MODE = os.environ.get("SDPA_STAGE_MODE", "")
+ARMS = ARMS_MCAST2 if _MODE == "mcast2" else (ARMS_MCAST if _MODE == "mcast" else ARMS_STAGE)
 TIME_ONLY = ("no_mask", "no_exp", "no_mask_read")   # their output is wrong by construction
 
 
