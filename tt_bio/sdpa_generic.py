@@ -1132,6 +1132,9 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
             reader_ct[30] = 1
             defines["MASK_CHAIN"] = "1"
             defines["MASK_MCAST"] = "1"
+            if mask.dtype == ttnn.bfloat16 and "READER_BARRIER_T" not in defines:
+                # Match fp32's 8 KB DRAM burst cadence (2 * 4 KB = 4 * 2 KB); beats bar=2 at all 3 Kestrel sizes.
+                defines["READER_BARRIER_T"] = "4"
         else:
             spans = {}
             for i, b in raw_boxes:
