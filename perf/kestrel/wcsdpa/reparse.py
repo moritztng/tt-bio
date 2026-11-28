@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Re-read a zones.py run whose device log came out as ONE profile_log_device.csv (this profiler build writes the
+log at device close, so zones.py found no CSV per arm and logged `no_csv`).
+
+Every SDPA call is its own `run host ID`; an arm that ran made 2 warm-up calls and `--reps` read ones, in zones.jsonl
+order. Each TRISC (unpack, math, pack) records the zones on its own clock: the math thread only enqueues, so a stage
+is as long as its slowest thread says, and TA_ITER start to start on any thread is the iteration period.
+
+    python reparse.py zones.jsonl profile_log_device.csv > zones.parsed.jsonl
+"""
+import collections, csv, json, statistics, sys
+
+arms = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+ran = [a for a in arms if "pick" in a]
+ev = collections.defaultdict(list)                 # (run, x, y, risc) -> [(t, zone, start?)] in log order
+with open(sys.argv[2]) as f:
+    f.readline()
+    rows = csv.reader(f)
+    next(rows)
+    for r in rows:
+        if len(r) > 11 and r[10].startswith("TA_"):
+            ev[(int(r[7]), r[1], r[2], r[3])].append((int(r[5]), r[10], r[11] == "ZONE_START"))
+runs = sorted({k[0] for k in ev})
+per_arm = len(runs) // len(ran)
+assert per_arm * len(ran) == len(runs), (len(runs), len(ran))
+med = lambda v: statistics.median(v) if v else None   # noqa: E731
+for i, a in enumerate(ran):
+    read = set(runs[i * per_arm + 2:(i + 1) * per_arm])       # the calls after the two warm-ups
+    dur, period, first, iters = collections.defaultdict(list), collections.defaultdict(list), \
+        collections.defaultdict(list), collections.Counter()
+    for (run, x, y, risc), es in ev.items():
+        if run not in read:
+            continue
+        open_, starts, n_it = {}, [], 0
+        for t, z, s in es:
+            if s:
+                open_[z] = t
+                if z == "TA_ITER":
+                    starts.append(t)
+            elif z in open_:
+                # iteration 0 of a core waits on the K/V chain and the first q block: kept apart
+                (first if n_it == 0 else dur)[(risc, z)].append(t - open_.pop(z))
+                n_it += z == "TA_ITER"
+        period[risc] += [b - c for c, b in zip(starts[1:], starts[2:])]
+        iters[len(starts)] += 1
+    out = dict(a, iters_per_core_thread=dict(iters), runs=sorted(read),
+               period={r: dict(n=len(v), med=med(v), p10=sorted(v)[len(v) // 10], p90=sorted(v)[9 * len(v) // 10])
+                       for r, v in period.items()},
+               zones={r: {z: dict(n=len(v), med=med(v)) for (rr, z), v in sorted(dur.items()) if rr == r}
+                      for r in sorted({k[0] for k in dur})},
+               first={r: {z: med(v) for (rr, z), v in sorted(first.items()) if rr == r}
+                      for r in sorted({k[0] for k in first})})
+    out.pop("no_csv", None)
+    print(json.dumps(out), flush=True)

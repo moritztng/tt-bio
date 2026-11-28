@@ -22,4 +22,8 @@ say "start load $(cut -d' ' -f1-3 /proc/loadavg) aiclk $(cat /sys/class/tenstorr
   export TT_METAL_PROFILER_DIR=$OUT/profiler TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
   cd "$OUT" && timeout -s TERM $TO timeout -s INT $((TO-60)) $PY $T/perf/kestrel/wcsdpa/zones.py "$OUT" "$@" ) > "$OUT/zones.log" 2>&1
 say "zones rc=$?"
+# this profiler build writes ONE device log at close: split it per arm and thread, then drop the 460 MB CSV
+CSV=$(find "$OUT/profiler" -name profile_log_device.csv | head -1)
+[ -n "$CSV" ] && nice python3 "$T/perf/kestrel/wcsdpa/reparse.py" "$OUT/zones.jsonl" "$CSV" > "$OUT/zones.parsed.jsonl" 2> "$OUT/reparse.err" \
+  && say "reparse ok $(wc -l < "$OUT/zones.parsed.jsonl") arms" && rm -f "$CSV"
 $BOOK rm $OWNER >/dev/null 2>&1; say DONE
