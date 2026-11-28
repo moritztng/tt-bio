@@ -1843,10 +1843,11 @@ inline void st_pack_exp_run_range(uint32_t j_start, uint32_t j_end) {
     // and ADDR_MOD_7 hoisted once at q==1. DEST_TARGET_REG_CFG_MATH_Offset is in THREAD_CFGREG (per-TRISC).
     const uint32_t base = get_dest_buffer_base();
     for (uint32_t j = j_start; j < j_end; ++j) {
-        if (j > j_start) {
+        if (j > 0) {
             TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
         }
         TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (j << 6) + base);
+        TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
         lltt::replay(0, 32);
         lltt::replay(0, 32);
         TTI_SFPNOP;
