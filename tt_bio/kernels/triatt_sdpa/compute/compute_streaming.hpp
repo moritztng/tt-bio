@@ -1608,4 +1608,246 @@ void sdpa_ring_v2(
     }
 }
 
+#if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
+    defined(TRIATT_STREAMING)
+// Lever ST (tt_bio.triatt_sdpa._STREAMING): Blackhole streaming SDPA for single-K-chunk triangle attention
+// with persistent-mask SrcB seeding, row-pipelined QK/SUBEXP overlap, full-row PV overlap in Phase 2 (no
+// K-split L1-acc, bit-exact K accumulation order), and batched fused normalization.
+// Preconditions (enforced on host): k_num_chunks == 1, Sq_chunk_t >= 2, qk_subblock_h == 1,
+// Sk_chunk_t % qkt_subblock_w == 0, uniform bf16, cb_identity_scale_in / cb_col_identity / cb_mask_in fronted.
+constexpr uint32_t st_valid_granularity(uint32_t n, uint32_t max_g) {
+    uint32_t g = (n < max_g) ? n : max_g;
+    while (g > 1 && (n % g) != 0) {
+        --g;
+    }
+    return g > 0 ? g : 1;
+}
+
+template <
+    uint32_t Sq_chunk_t,
+    uint32_t Sk_chunk_t,
+    uint32_t DHt,
+    uint32_t vDHt,
+    uint32_t scale_fp32,
+    uint32_t qkt_subblock_w,
+    uint32_t cb_q_in,
+    uint32_t cb_kt_in,
+    uint32_t cb_v_in,
+    uint32_t cb_qkt_im,
+    uint32_t cb_identity_scale_in,
+    uint32_t cb_col_identity,
+    uint32_t cb_recip_scratch,
+    uint32_t cb_normalized_out,
+    uint32_t cb_mask_in>
+void sdpa_triatt_streaming(
+    const uint32_t cb_out_im_B,
+    const uint32_t cb_max_B,
+    const uint32_t cb_sum_B) {
+    constexpr uint32_t sbw = qkt_subblock_w;
+    constexpr uint32_t kt_blocks = Sk_chunk_t / sbw;
+    constexpr uint32_t dst_size = DST_ACCUM_MODE ? 4 : 8;
+    constexpr uint32_t max_pv_h = (dst_size / vDHt) > 0 ? (dst_size / vDHt) : 1;
+    constexpr uint32_t pv_avail_rows = Sq_chunk_t - 1;
+    constexpr uint32_t target_pv_rows = (32u / Sk_chunk_t) > 0 ? (32u / Sk_chunk_t) : 1u;
+    constexpr uint32_t cap_pv_rows = (pv_avail_rows / kt_blocks) > 0 ? (pv_avail_rows / kt_blocks) : 1u;
+    constexpr uint32_t pv_rows_per_kt_raw = (target_pv_rows < cap_pv_rows) ? target_pv_rows : cap_pv_rows;
+    constexpr uint32_t pv_rows_per_kt = (pv_rows_per_kt_raw < max_pv_h) ? pv_rows_per_kt_raw : max_pv_h;
+    constexpr uint32_t pv_overlapped =
+        (kt_blocks * pv_rows_per_kt < pv_avail_rows) ? (kt_blocks * pv_rows_per_kt) : pv_avail_rows;
+    constexpr uint32_t rem_total = Sq_chunk_t - pv_overlapped;
+    constexpr uint32_t rem_h = st_valid_granularity(rem_total, max_pv_h);
+    // reduce_trigger needs >= 4 subblocks so MATH's tile_regs_acquire on kt>=2 guarantees cols 0..Sk/2-1
+    // are packed in L1 before UNPACK starts the first half of reduce_block_max_row_runtime.
+    constexpr bool reduce_trigger = (TRIATT_STREAMING >= 2) && (kt_blocks >= 4) && ((Sk_chunk_t % 2) == 0);
+
+    cb_reserve_back(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
+    cb_reserve_back(cb_sum_B, Sq_chunk_t);
+    PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, sbw)));
+    cb_wait_front(cb_kt_in, DHt * Sk_chunk_t);
+
+    // ========== PHASE 1: Row-pipelined QK (with SrcB mask seed) + SUBEXP (pack-thread exp) + MAX ==========
+    for (uint32_t q = 0; q < Sq_chunk_t; ++q) {
+        cb_wait_front(cb_q_in, (q + 1) * DHt);
+
+        mm_no_mop_init_short(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
+        MATH((seed_addrmod_init()));
+#if SEED_REPLAY_MOVES
+        if (q == 0) {
+            MATH((seed_replay_init()));
+        }
+#endif
+        if (q == 1) {
+            exp_packthread_tile_init<true, true, scale_fp32, InputClamping::None>();
+        }
+
+        for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
+            if (q > 0) {
+                sub_exp_block_bcast_cols<false, scale_fp32, true /*blocked_pack*/>(
+                    cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, q - 1, kt * sbw, 1, sbw);
+#if TRIATT_STREAMING >= 2
+                mm_no_mop_reinit_after_sub(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
+#else
+                mm_no_mop_reinit_short(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
+#endif
+            }
+
+            const uint32_t mask_off = q * Sk_chunk_t + kt * sbw;
+            tile_regs_acquire();
+#if SEED_STEP_TILES
+            UNPACK((seed_unpack_srcb_row(cb_mask_in, mask_off, sbw)));
+            for (uint32_t c = 0; c < sbw; ++c) {
+                MATH((seed_srcb_to_dst(c)));
+            }
+#else
+            for (uint32_t c = 0; c < sbw; ++c) {
+                UNPACK((seed_unpack_srcb(cb_mask_in, mask_off + c)));
+                MATH((seed_srcb_to_dst(c)));
+            }
+#endif
+            for (uint32_t inner = 0; inner < DHt; ++inner) {
+                matmul_block_no_mop(
+                    cb_q_in, cb_kt_in, q * DHt + inner, kt * sbw + inner * Sk_chunk_t, 0, true, sbw, 1, DHt);
+            }
+            tile_regs_commit();
+
+            tile_regs_wait();
+            pack_tile<true>(0, cb_qkt_im, mask_off);
+            if constexpr (reduce_trigger) {
+                if (kt == kt_blocks - 1) {
+                    PACK((t6_semaphore_post<p_stall::NONE>(semaphore::FPU_SFPU)));
+                }
+            }
+            tile_regs_release();
+        }
+
+        cb_push_back_hold_wr_ptr(cb_qkt_im, Sk_chunk_t);
+
+        cb_reserve_back(cb_max_B, 1);
+        PACK((llk_pack_mop_config<false, false, false>(cb_max_B, 1)));
+        reduce_c_row_group<cb_qkt_im, cb_identity_scale_in, Sk_chunk_t>(
+            cb_max_B, cb_max_B, q, false /*do_eltwise_max*/, 1, Sk_chunk_t, reduce_trigger);
+        cb_push_back(cb_max_B, 1);
+        PACK((llk_pack_mop_config<false, false, false>(cb_max_B, sbw)));
+    }
+
+    cb_pop_front(cb_kt_in, DHt * Sk_chunk_t);
+    cb_pop_front(cb_q_in, Sq_chunk_t * DHt);
+
+    // ========== PHASE 2: Drain last row's sub_exp overlapped with FULL-ROW PV, then remaining PV ==========
+    cb_reserve_back(cb_out_im_B, Sq_chunk_t * vDHt);
+    PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, 1)));
+
+    auto run_pv_rows = [&](uint32_t row_start, uint32_t rows_h) {
+        tile_regs_acquire();
+        uint32_t in0_idx = row_start * Sk_chunk_t;
+        uint32_t in1_idx = 0;
+        for (uint32_t inner = 0; inner < Sk_chunk_t; ++inner) {
+            matmul_block_no_mop(cb_qkt_im, cb_v_in, in0_idx, in1_idx, 0, false, vDHt, rows_h, Sk_chunk_t);
+            in0_idx++;
+            in1_idx += vDHt;
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t r = 0; r < rows_h; ++r) {
+            for (uint32_t c = 0; c < vDHt; ++c) {
+                pack_tile<true>(r * vDHt + c, cb_out_im_B, (row_start + r) * vDHt + c);
+            }
+        }
+        tile_regs_release();
+    };
+
+    uint32_t pv_done = 0;
+    uint32_t last_pv_h = 0;
+    for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
+        // Pack-thread exp writes row Sq-1; rows 0..Sq-2 are already finalized in L1 after Phase 1's cur.max push.
+        sub_exp_block_bcast_cols<false, scale_fp32, false /*blocked_pack*/>(
+            cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, Sq_chunk_t - 1, kt * sbw, 1, sbw);
+
+        if (kt == 0) {
+            cb_wait_front(cb_v_in, Sk_chunk_t * vDHt);
+        }
+        uint32_t pv_h = 0;
+        if (pv_done < pv_avail_rows) {
+            uint32_t avail = pv_avail_rows - pv_done;
+            pv_h = (avail < pv_rows_per_kt) ? avail : pv_rows_per_kt;
+        }
+        if (pv_h > 0) {
+            if (pv_h != last_pv_h) {
+                mm_no_mop_init_short(cb_qkt_im, cb_v_in, false, vDHt, pv_h, Sk_chunk_t);
+                last_pv_h = pv_h;
+            } else {
+                mm_no_mop_reinit_short(cb_qkt_im, cb_v_in, false, vDHt, pv_h, Sk_chunk_t);
+            }
+            run_pv_rows(pv_done, pv_h);
+            pv_done += pv_h;
+        }
+    }
+
+    // Push cb_sum_B AFTER the last sub_exp(row Sq-1) tile_regs_release(): waiting on cb_sum_B before
+    // the PV batch that reads row Sq-1 synchronizes PACK's L1 writes to both cb_qkt_im[Sq-1] and cb_sum_B.
+    cb_push_back(cb_sum_B, Sq_chunk_t);
+
+    if (rem_h != last_pv_h) {
+        mm_no_mop_init_short(cb_qkt_im, cb_v_in, false, vDHt, rem_h, Sk_chunk_t);
+    }
+    for (uint32_t r = pv_done; r < Sq_chunk_t; r += rem_h) {
+        if (r + rem_h == Sq_chunk_t) {
+            cb_wait_front(cb_sum_B, Sq_chunk_t);
+        }
+        run_pv_rows(r, rem_h);
+    }
+
+    cb_push_back(cb_out_im_B, Sq_chunk_t * vDHt);
+    cb_pop_front(cb_v_in, Sk_chunk_t * vDHt);
+    cb_pop_front(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
+    cb_pop_front(cb_max_B, Sq_chunk_t);
+
+    // ========== PHASE 3: Batched fused RSUM + RECIP and batched MUL_BCAST_COLS ==========
+    if constexpr (vDHt == 1) {
+        constexpr uint32_t norm_g = STATS_GRANULARITY;
+        for (uint32_t base = 0; base < Sq_chunk_t; base += norm_g) {
+            mm_block_init_short(cb_sum_B, cb_col_identity, 0, 1, norm_g, 1);
+            tile_regs_acquire();
+            matmul_block(cb_sum_B, cb_col_identity, 0, 0, 0, 0, 1, norm_g, 1);
+            recip_tile_init<false>();
+            for (uint32_t j = 0; j < norm_g; ++j) {
+                MATH((recip_tile<false>(j, (int)VectorMode::C)));
+            }
+            tile_regs_commit();
+            cb_pop_front(cb_sum_B, norm_g);
+            cb_reserve_back(cb_sum_B, norm_g);
+            tile_regs_wait();
+            for (uint32_t j = 0; j < norm_g; ++j) {
+                pack_tile(j, cb_sum_B);
+            }
+            tile_regs_release();
+            cb_push_back(cb_sum_B, norm_g);
+        }
+
+        mul_bcast_cols_init_short(cb_out_im_B, cb_sum_B);
+        cb_wait_front(cb_out_im_B, Sq_chunk_t);
+        cb_wait_front(cb_sum_B, Sq_chunk_t);
+        cb_reserve_back(cb_normalized_out, Sq_chunk_t);
+        for (uint32_t base = 0; base < Sq_chunk_t; base += norm_g) {
+            tile_regs_acquire();
+            for (uint32_t j = 0; j < norm_g; ++j) {
+                mul_tiles_bcast_cols(cb_out_im_B, cb_sum_B, base + j, base + j, j);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t j = 0; j < norm_g; ++j) {
+                pack_tile(j, cb_normalized_out);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(cb_normalized_out, Sq_chunk_t);
+        cb_pop_front(cb_out_im_B, Sq_chunk_t);
+        cb_pop_front(cb_sum_B, Sq_chunk_t);
+    } else {
+        normalize_row_streaming<false, vDHt, dst_size>(
+            cb_sum_B, cb_out_im_B, cb_col_identity, cb_recip_scratch, cb_normalized_out, Sq_chunk_t);
+    }
+}
+#endif
+
 #undef SDPA_NOINLINE

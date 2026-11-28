@@ -94,7 +94,7 @@ Q_BUFFER_FLOOR = 1
 
 
 def plan(q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split=None,
-         kv_buffer_factor=2, rows=None, boxes=None):
+         kv_buffer_factor=2, rows=None, boxes=None, streaming=False):
     """Everything the descriptor needs, derived exactly as the factory derives it.
 
     `boxes` (`box_split`) gives each core its own (batch, head, q chunk) ranges instead of the factored split.
@@ -150,7 +150,7 @@ def plan(q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split
     math_fidelity, math_approx, fp32_dest_acc, dst_full_sync = ckc
     dst_size = 4 if fp32_dest_acc else 8
     qk_in0_block_w = DHt
-    qk_sb_h, qk_sb_w = largest_subblock(Sq_chunk_t, Sk_chunk_t, dst_size)
+    qk_sb_h, qk_sb_w = largest_subblock(Sq_chunk_t, Sk_chunk_t, dst_size, max_h=1 if streaming else None)
     qk_in0_ns, qk_in1_ns = Sq_chunk_t // qk_sb_h, Sk_chunk_t // qk_sb_w
     qk_num_blocks = DHt // qk_in0_block_w
     out_in0_block_w = Sk_chunk_t
@@ -721,7 +721,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
           split=None, kv_buffer_factor=2, fuse_qkv=None, gate=None, im_dtype=None,
           out_im_dtype=None, stats_dtype=None, kv_window=None, qkv_fused=None, css=None,
           keypad=None, merged_out=False, rows=None, kv_chain=False, boxes=None,
-          mask_chain=False, pv_l1acc=False, atom_frame=None):
+          mask_chain=False, pv_l1acc=False, atom_frame=None, streaming=False):
     """The ProgramDescriptor for the fold's SDPA call.
 
     `rows` is the real sequence length when q, k and v are head-pitched `[B, H, rows + 32, DH]`
@@ -823,7 +823,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     if rows is not None:
         assert not (merged_out or qkv_fused or kv_window or fuse_qkv or gate or css or keypad), "plain reads only"
     p = plan(q, kp, vp, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split,
-             kv_buffer_factor, rows, boxes)
+             kv_buffer_factor, rows, boxes, streaming=streaming)
     if css is not None:
         assert kv_window is None and qkv_fused is None and fuse_qkv is None and gate is None
         css_w = css_width(p["k_num_chunks"])
@@ -955,7 +955,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         _f32_bits(p["scale"]),
         0,                                   # sliding_window_size
         0,                                   # use_attention_sink
-        0,                                   # use_streaming_compute
+        int(streaming),                      # use_streaming_compute
         p["valid_Skt"],
         int(_uniform_dataformat(q, k, v, out, mask)),
     ] + acc(out)
@@ -1204,6 +1204,7 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            kw.get("atom_frame"),
            kw.get("rows"), bool(kw.get("kv_chain")), kw.get("boxes"), bool(kw.get("mask_chain")),
            bool(kw.get("pv_l1acc")),
+           bool(kw.get("streaming")),
            # compiled in as EXP_APPROX_MODE: without it a same-shape approx call gets the exact program, or the reverse
            bool(kw.get("exp_approx_mode")),
            None if kw.get("keypad") is None else str(kw["keypad"].padded_shape))
