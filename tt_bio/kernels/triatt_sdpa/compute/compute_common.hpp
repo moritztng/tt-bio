@@ -1519,6 +1519,13 @@ ALWI void matmul_blocks(
 #endif
             uint32_t dst_idx = 0;
             uint32_t out_col_offset = in1_subblock * subblock_w;
+#if defined(ABLATE_QKNOPACK) && defined(QK_MASK_PRELOAD)
+            // INSTRUMENT (TT_BIO_TRIATT_ABLATE=QKNOPACK, alone or with QKEXPPT), wrong values on purpose:
+            // the score tiles are not packed, so the later stages read whatever the block held. It prices
+            // the QK^T stage of a kernel whose score tile never leaves DST (with QKEXPPT: plus the exp on
+            // the pack thread under the next subblock's matmul).
+            if (!preload_mask)
+#endif
             for (uint32_t r = 0; r < subblock_h; r++) {
                 uint32_t out_row_offset = r * N;
                 for (uint32_t c = 0; c < subblock_w; c++) {
@@ -1526,7 +1533,7 @@ ALWI void matmul_blocks(
                     dst_idx++;
                 }
             }
-#if (defined(ABLATE_QKEXP) || defined(ABLATE_QKEXPPT)) && defined(QK_MASK_PRELOAD)
+#if (defined(ABLATE_QKEXP) || defined(ABLATE_QKEXPPT)) && defined(QK_MASK_PRELOAD) && !defined(ABLATE_QKNOPACK)
             if (preload_mask) {
                 PACK((llk_pack_reconfig_l1_acc(1)));
                 dst_idx = 0;
