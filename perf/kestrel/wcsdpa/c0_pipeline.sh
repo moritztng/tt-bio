@@ -60,7 +60,7 @@ fw=$(cat "/sys/class/tenstorrent/tenstorrent!$C/tt_fw_bundle_ver" 2>/dev/null ||
 say "start card $C fw $fw load $(cut -d' ' -f1-3 /proc/loadavg) aiclk $(cat /sys/class/tenstorrent/tenstorrent!$C/tt_aiclk 2>/dev/null)"
 
 # ==================== STEP 1: Module A/B ====================
-TO_AB=360
+TO_AB=600
 say "step1 ab start out=$OUT_AB"
 rm -f "$OUT_AB/ab.jsonl" "$OUT_AB/ab.log" "$OUT_AB/STEP1_DONE"
 (
@@ -75,7 +75,7 @@ if [ $rc -ne 0 ] && { grep -q "Timeout (" "$OUT_AB/ab.log" || [ $rc -ge 124 ]; }
   say "step1 HANG: $(grep -E '^# (warm|time)' "$OUT_AB/ab.log" | tail -1)"
   (
     export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT_AB/tt-logs TT_METAL_CACHE=$OUT_AB/cache XDG_CACHE_HOME=$OUT_AB/xdg
-    cd "$OUT_AB" && timeout -s TERM 300 \
+    cd "$OUT_AB" && timeout -s TERM 480 \
       "$PY" "$T/perf/kestrel/wcsdpa/ab.py" "$OUT_AB/rerun" "$@" --after-hang "$OUT_AB/ab.log" 9>&-
   ) > "$OUT_AB/rerun.log" 2>&1
   rr=$?
@@ -89,6 +89,16 @@ if [ $rc -ne 0 ] && { grep -q "Timeout (" "$OUT_AB/ab.log" || [ $rc -ge 124 ]; }
     say "step1 recover rc=$?"
   fi
 fi
+python3 - "$OUT_AB" <<'PYEOF'
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+for p in (out / "ab.jsonl", out / "rerun" / "ab.jsonl"):
+    if p.exists():
+        for ln in p.read_text().splitlines():
+            if ln.strip():
+                r = json.loads(ln)
+                print(f"AB S={r['S']} {r['arm']:7s} ms={r['ms']:8.4f} vs={r['vs_first']:.4f} f64={r['rel_rms_vs_f64']:.5f} eq={r['equal_vs_first']} clk={r['aiclk']}")
+PYEOF
 touch "$OUT_AB/STEP1_DONE"
 
 # ==================== STEP 2: Auto-pick winning arm & 1024 fold ABBA ====================
