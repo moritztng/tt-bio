@@ -123,6 +123,7 @@ void kernel_main() {
     cb_push_back(cb_wo, NQH);
 
     auto read_g = [&](uint32_t nb) {
+#if !(TAIL_ABL & 4)
         cb_reserve_back(cb_gate_in, Sq_chunk_t);
         uint32_t gp = get_write_ptr(cb_gate_in);
         const uint32_t g_base = (nb * NQH + nq) * g_stride_t + q0;
@@ -132,10 +133,14 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(cb_gate_in, Sq_chunk_t);
+#else
+        (void)nb;
+#endif
     };
 
     auto read_zin_hold = [&](uint32_t nb) {
         cb_reserve_back(cb_z_in, Sq_chunk_t);
+#if !(TAIL_ABL & 8)
         uint32_t zp = get_write_ptr(cb_z_in);
         const uint32_t z_row = (nb * St + q0) * NQH + nq;
         for (uint32_t m = 0; m < Sq_chunk_t; ++m, zp += tb) {
@@ -143,6 +148,9 @@ void kernel_main() {
             noc_async_read_page(z_row + zm * NQH, zin_acc, zp);
         }
         noc_async_read_barrier();
+#else
+        (void)nb;
+#endif
         // Deliberately do NOT push cb_z_in yet: pushed after Barrier 2 to signal both z_in and cb_y_all.
     };
 
@@ -174,12 +182,14 @@ void kernel_main() {
         }
         noc_semaphore_wait_min(ready_sem_ptr, iter_num * NPEERS);
 
+#if !(TAIL_ABL & 16)
         // Multicast y_local into slot h of cb_y_all on the 15 peers + local copy into own slot h.
         const uint32_t src = get_read_ptr(cb_out);
         const uint32_t y_bytes = valid_q_tiles * tb;
         noc_async_write_multicast(src, mcast_base | y_slot_dst, y_bytes, NPEERS);
         noc_async_write(src, get_noc_addr(y_slot_dst), y_bytes);
         noc_async_write_barrier();
+#endif
         cb_pop_front(cb_out, Sq_chunk_t);
 
         // Barrier 2: all 16 multicasts landed in cb_y_all.
@@ -201,12 +211,14 @@ void kernel_main() {
 
         if constexpr (ZT_OUT == 0) {
             cb_wait_front(cb_z_out, Sq_chunk_t);
+#if !(TAIL_ABL & 8)
             uint32_t op = get_read_ptr(cb_z_out);
             const uint32_t z_row = (nb * St + q0) * NQH + nq;
             for (uint32_t m = 0; m < valid_q_tiles; ++m, op += tb) {
                 noc_async_write_page(z_row + m * NQH, zout_acc, op);
             }
             noc_async_writes_flushed();
+#endif
             cb_pop_front(cb_z_out, Sq_chunk_t);
         } else {
             if (iter_num % R == 0) {

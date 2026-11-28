@@ -192,6 +192,7 @@ void kernel_main() {
             for (uint32_t k = 0; k < NQH; ++k) {
                 matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, SB, 1);
             }
+#if !(TAIL_ABL & 32)
             copy_tile_to_dst_init_short(cb_z_in);
             for (uint32_t i = 0; i < SB; ++i) {
                 copy_tile(cb_z_in, m0 + i, SB + i);
@@ -203,6 +204,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < SB; ++i) {
                 round_bf16_rne_tile(i);
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t i = 0; i < SB; ++i) {
