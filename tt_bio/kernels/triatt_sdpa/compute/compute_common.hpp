@@ -572,6 +572,11 @@ void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_
         for (uint32_t j = 0; j < G; ++j) {
             copy_tile(gate_cb, i + j, G + j);
         }
+#ifdef GATE_POLY
+        for (uint32_t j = 0; j < G; ++j) {
+            gate_poly_tile<GATE_POLY, G>(j);
+        }
+#else
         sigmoid_tile_init();
         for (uint32_t j = 0; j < G; ++j) {
             sigmoid_tile(G + j);
@@ -580,6 +585,7 @@ void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_
         for (uint32_t j = 0; j < G; ++j) {
             mul_binary_tile(j, G + j, j);
         }
+#endif
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t j = 0; j < G; ++j) {

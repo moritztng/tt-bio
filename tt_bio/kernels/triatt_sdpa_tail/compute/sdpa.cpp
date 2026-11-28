@@ -21,8 +21,8 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
-#include "../../triatt_sdpa/compute/compute_common.hpp"
 #include "../../trimul_gin_moved/sigmoid_poly.hpp"
+#include "../../triatt_sdpa/compute/compute_common.hpp"
 
 #ifndef TAIL_ABL
 #define TAIL_ABL 0
@@ -118,7 +118,9 @@ void kernel_main() {
     mm_init(cb_q_in, cb_k_in, cb_out);
     cb_wait_front(cb_wo, NQH);
 
-    constexpr uint32_t SB = 2;  // fp32 DST holds 4 tiles: 0..1 for u accum, 2..3 for z_in
+    // fp32 DST holds 4 tiles: preload z_in into DST[0..sb-1] and accumulate y_all @ Wo directly onto it
+    // (no separate add_binary_tile, and sb=4 at 256/512, sb=3 at 1024 cuts DST acquires in half).
+    const uint32_t sb = (valid_q_tiles == 6) ? 3 : (valid_q_tiles >= 4 ? 4 : valid_q_tiles);
 
     for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
         sdpa_standard<
@@ -186,28 +188,26 @@ void kernel_main() {
 #if !(TAIL_ABL & 1)
         reconfig_data_format(cb_wo, cb_y_all);
         pack_reconfig_data_format(cb_z_out);
-        for (uint32_t m0 = 0; m0 < valid_q_tiles; m0 += SB) {
-            mm_block_init_short(cb_y_all, cb_wo, 0, 1, SB, 1);
+        for (uint32_t m0 = 0; m0 < valid_q_tiles; m0 += sb) {
             tile_regs_acquire();
-            for (uint32_t k = 0; k < NQH; ++k) {
-                matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, SB, 1);
-            }
 #if !(TAIL_ABL & 32)
             copy_tile_to_dst_init_short(cb_z_in);
-            for (uint32_t i = 0; i < SB; ++i) {
-                copy_tile(cb_z_in, m0 + i, SB + i);
+            for (uint32_t i = 0; i < sb; ++i) {
+                copy_tile(cb_z_in, m0 + i, i);
             }
-            add_binary_tile_init();
-            for (uint32_t i = 0; i < SB; ++i) {
-                add_binary_tile(i, SB + i, i);
+#endif
+            mm_block_init_short(cb_y_all, cb_wo, 0, 1, sb, 1);
+            for (uint32_t k = 0; k < NQH; ++k) {
+                matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, sb, 1);
             }
-            for (uint32_t i = 0; i < SB; ++i) {
+#if !(TAIL_ABL & 32)
+            for (uint32_t i = 0; i < sb; ++i) {
                 round_bf16_rne_tile(i);
             }
 #endif
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t i = 0; i < SB; ++i) {
+            for (uint32_t i = 0; i < sb; ++i) {
                 pack_tile(i, cb_z_out);
             }
             tile_regs_release();

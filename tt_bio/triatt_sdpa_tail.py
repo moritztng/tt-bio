@@ -41,20 +41,35 @@ STATS = [0, 0]  # [served, declined]
 TAIL_ABL = 0
 
 
-def rect_groups(grid: tuple[int, int]) -> list[tuple[list[tuple[int, int]], tuple[int, int, int, int]]]:
-    """Six disjoint 16-core logical rectangles inside a >= 10x10 grid:
-    five 2x8 columns in x=[0..9], y=[0..7] and one 8x2 strip in x=[0..7], y=[8..9]."""
+def core_groups(grid: tuple[int, int]) -> list[list[tuple[int, int]]]:
+    """Six disjoint compact 16-core clusters for high-bisection staggered-unicast all-gather.
+
+    On >= 12x8 (BH Galaxy 13x10): six 4x4 squares (4 links across both X and Y cuts).
+    On >= 10x10 (qb2 11x10 / 10x10): two horizontal bands of height 5, each split into three
+    compact 16-core clusters (span <= 4x5, >= 3 links across both X and Y cuts).
+    """
     gx, gy = grid
+    if gx >= 12 and gy >= 8:
+        groups = []
+        for by in (0, 4):
+            for bx in (0, 4, 8):
+                groups.append([(x, y) for y in range(by, by + 4) for x in range(bx, bx + 4)])
+        return groups
     if gx < 10 or gy < 10:
         return []
     groups = []
-    for g in range(5):
-        x0, x1 = 2 * g, 2 * g + 1
-        y0, y1 = 0, 7
-        coords = [(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
-        groups.append((coords, (x0, y0, x1, y1)))
-    coords5 = [(x, y) for y in range(8, 10) for x in range(0, 8)]
-    groups.append((coords5, (0, 8, 7, 9)))
+    for by in (0, 5):
+        if gx >= 11:
+            g0 = [(x, y) for y in range(by, by + 5) for x in range(0, 3)] + [(3, by)]
+            g1 = [(x, y) for y in range(by, by + 5) for x in range(4, 7)] + [(3, by + 1)]
+            g2 = [(x, y) for y in range(by, by + 5) for x in range(7, 10)] + [(10, by)]
+        else:
+            g0 = [(x, y) for y in range(by, by + 5) for x in range(0, 3)] + [(3, by)]
+            g1 = ([(3, y) for y in range(by + 1, by + 5)]
+                  + [(x, y) for y in range(by, by + 5) for x in range(4, 6)]
+                  + [(6, by + 1), (6, by + 2)])
+            g2 = [(x, y) for y in range(by, by + 5) for x in range(7, 10)] + [(6, by)]
+        groups.extend([g0, g1, g2])
     return groups
 
 
@@ -109,7 +124,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     assert cfg is not None, (S, B)
     q_chunk, k_chunk, batch_pf, q_pf = cfg
 
-    groups = rect_groups(grid)
+    groups = core_groups(grid)
     assert len(groups) >= batch_pf * q_pf
 
     gx, gy = grid
@@ -137,12 +152,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         (11, H, tile_b, ttnn.bfloat16),                                    # cb_wo: Wo[:, h]
         (12, 2 * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_gate_in (double-buf)
         (13, 2 * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_z_in (double-buf)
-        (17, (R if out_t else 1) * Sq_chunk_t, tile_b, ttnn.bfloat16),     # cb_z_out
+        (17, 2 * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_z_out (double-buf)
     ]
     if not reuse_qk_im:
         extra_cbs.append((18, H * Sq_chunk_t, tile_b, ttnn.bfloat16))      # cb_y_all (256 only)
     if out_t:
-        extra_cbs.append((19, 8, tile_b, ttnn.bfloat16))                   # cb_t_scratch (16 KB)
+        extra_cbs.append((19, R * Sq_chunk_t, tile_b, ttnn.bfloat16))      # cb_t_scratch (streaming z^T)
 
     persistent = p["k_num_chunks"] * qk_chunk_tiles
     cb_spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
@@ -166,20 +181,17 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     b_ranges = _split_mult8(B, batch_pf)
     core_work: dict[tuple[int, int], tuple] = {}
     core_of: dict[tuple[int, int, int], tuple[int, int]] = {}
-    group_info: list[tuple[list[tuple[int, int]], tuple[int, int, int, int]]] = []
+    group_phys: list[list[tuple[int, int]]] = []
     for g_idx in range(batch_pf * q_pf):
-        coords, (lx0, ly0, lx1, ly1) = groups[g_idx]
+        coords = groups[g_idx]
         p_coords = [device.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for (x, y) in coords]
-        p0 = device.worker_core_from_logical_core(ttnn.CoreCoord(lx0, ly0))
-        p1 = device.worker_core_from_logical_core(ttnn.CoreCoord(lx1, ly1))
-        assert p0.x <= p1.x and p0.y <= p1.y, ((lx0, ly0, lx1, ly1), (p0.x, p0.y, p1.x, p1.y))
-        group_info.append(([(pc.x, pc.y) for pc in p_coords], (p0.x, p0.y, p1.x, p1.y)))
+        group_phys.append([(pc.x, pc.y) for pc in p_coords])
 
     for b_idx in range(batch_pf):
         lb, lbe = b_ranges[b_idx]
         for q_idx in range(q_pf):
             g_idx = b_idx * q_pf + q_idx
-            coords, _ = groups[g_idx]
+            coords = groups[g_idx]
             valid_q = min(Sq_chunk_t, St - q_idx * Sq_chunk_t)
             assert valid_q > 0 and valid_q % 2 == 0, (St, q_idx, Sq_chunk_t, valid_q)
             for h in range(H):
@@ -248,6 +260,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     compute_defs = dict(common_defs)
     if not (TAIL_ABL & 4):
         compute_defs["GATE_EPILOGUE"] = "1"
+        compute_defs["GATE_POLY"] = "1"
         compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
@@ -266,7 +279,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         w = core_work.get(xy)
         if w is None:
             rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, B, B, H, H, 0, 0, 1, 0, 0] + [0] * 14))
-            wr.append((core, [wo_a, g_a, zin_a, zout_a, B, B, 0, 0, 0, 0, 0, 0, 0] + [0] * (2 * (H - 1))))
+            wr.append((core, [wo_a, g_a, zin_a, zout_a, B, B, 0, 0, 0] + [0] * (2 * (H - 1))))
             cr.append((core, [i, B, B, H, H, 0, 0, 1, 0, 0, 0]))
             continue
         b_idx, q_idx, h, lb, lbe, valid_q, g_idx = w
@@ -284,12 +297,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
         rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0] + c_args))
 
-        p_coords, (mx0, my0, mx1, my1) = group_info[g_idx]
+        p_coords = group_phys[g_idx]
         peers_flat = []
-        for ph in range(H):
-            if ph != h:
-                peers_flat.extend(p_coords[ph])
-        wr.append((core, [wo_a, g_a, zin_a, zout_a, lb, lbe, h, q_idx, valid_q, mx0, my0, mx1, my1] + peers_flat))
+        for step in range(1, H):
+            peers_flat.extend(p_coords[(h + step) % H])
+        wr.append((core, [wo_a, g_a, zin_a, zout_a, lb, lbe, h, q_idx, valid_q] + peers_flat))
         cr.append((core, [i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0, valid_q]))
 
     kernels = [
@@ -322,7 +334,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         STATS[1] += 1
         return None
     grid = tuple(COMPUTE_GRID_MAIN)
-    if grid[0] < 10 or grid[1] < 10:
+    if not core_groups(grid):
         STATS[1] += 1
         return None
     if any(not _dram_tile_bf16(t) for t in (q, k, v, mask, g, wo, z_in, z_out)):
