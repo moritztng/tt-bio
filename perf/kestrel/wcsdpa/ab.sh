@@ -18,16 +18,29 @@ while :; do
 done
 export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:kestrel-wc-sdpa
 say "start load $(cut -d' ' -f1-3 /proc/loadavg) aiclk $(cat /sys/class/tenstorrent/tenstorrent!$C/tt_aiclk 2>/dev/null)"
+T0=$(date +%s)
 ( export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT/tt-logs TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
   cd "$OUT" && timeout -s TERM $TO timeout -s INT $((TO-30)) $PY $T/perf/kestrel/wcsdpa/ab.py "$OUT" "$@" ) > "$OUT/ab.log" 2>&1
 rc=$?; say "ab rc=$rc rows $(wc -l < "$OUT/ab.jsonl" 2>/dev/null)"
 # A kernel that hung (ab.py --hang-s exits through faulthandler, or the timeout fired) leaves the cores waiting.
-# Reopen the chip on the stock kernel before the booking ends, so the next row starts from a reset, working chip.
+# Rerun inside the same booking without the hung arm (ab.py --after-hang): the other arms keep their read, and a
+# rerun with rows also shows the chip runs again. With too little time left, or a rerun that fails, reopen the
+# chip on the stock kernel only, so the next row starts from a reset, working chip.
 if [ $rc -ne 0 ] && { grep -q "Timeout (" "$OUT/ab.log" || [ $rc -ge 124 ]; }; then
-  say "HANG: $(grep "^# warm" "$OUT/ab.log" | tail -1)"
-  ( export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT/tt-logs TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
-    cd "$OUT" && timeout -s TERM 90 $PY $T/perf/kestrel/wcsdpa/ab.py "$OUT/recover" --sizes 256 --rounds 1 \
-      --target-s 0.2 --arms base ) > "$OUT/recover.log" 2>&1
-  say "recover rc=$? rows $(wc -l < "$OUT/recover/ab.jsonl" 2>/dev/null) (0 and 1 row = the chip runs the stock kernel again)"
+  say "HANG: $(grep -E "^# (warm|time)" "$OUT/ab.log" | tail -1)"
+  left=$(( T0 + TO + 120 - $(date +%s) - 20 )); rr=1
+  if [ $left -ge 75 ]; then
+    ( export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT/tt-logs TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
+      cd "$OUT" && timeout -s TERM $left $PY $T/perf/kestrel/wcsdpa/ab.py "$OUT/rerun" "$@" \
+        --after-hang "$OUT/ab.log" ) > "$OUT/rerun.log" 2>&1
+    rr=$?; say "rerun rc=$rr rows $(wc -l < "$OUT/rerun/ab.jsonl" 2>/dev/null): $(grep "^# after-hang" "$OUT/rerun.log" | tail -1)"
+  fi
+  left=$(( T0 + TO + 120 - $(date +%s) - 10 ))
+  if [ $rr -ne 0 ] && [ $left -ge 30 ]; then
+    ( export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT/tt-logs TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
+      cd "$OUT" && timeout -s TERM $(( left < 90 ? left : 90 )) $PY $T/perf/kestrel/wcsdpa/ab.py "$OUT/recover" --sizes 256 \
+        --rounds 1 --target-s 0.2 --arms base ) > "$OUT/recover.log" 2>&1
+    say "recover rc=$? rows $(wc -l < "$OUT/recover/ab.jsonl" 2>/dev/null) (0 and 1 row = the chip runs the stock kernel again)"
+  fi
 fi
 $BOOK rm $OWNER >/dev/null 2>&1; say DONE
