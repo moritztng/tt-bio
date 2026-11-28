@@ -13,7 +13,9 @@ case $MODE in smoke) OWNER=kestrel-wc-skel;; *) OWNER=kestrel-wc-skel-$MODE;; es
 umask 077; mkdir -p "$OUT"; say(){ echo "$(date -u +%FT%TZ) [$MODE] $*" >> "$OUT/run.log"; }
 say "waiter pid $$ tree $T"
 win(){   # win HOLD NOTE: book the card (0-2) whose window starts first, wait for it, hold its flock on fd 8; sets C
-  local hold=$1 note=$2 best bst c st
+  # The card is picked once. `add` replaces the owner's booking, so probing the other cards again gives the slot up
+  # for a moment and another row's re-add takes it (11-28: the 03:33Z smoke slot went to 05:22Z that way).
+  local hold=$1 note=$2 best= bst c st
   while :; do
     if [ "$MODE" != smoke ] && [ -e "$OUT/smoke_$MODE.fail" ]; then
       $BOOK rm $OWNER >/dev/null 2>&1; say "smoke failed: window dropped"; exit 0
@@ -21,13 +23,17 @@ win(){   # win HOLD NOTE: book the card (0-2) whose window starts first, wait fo
     if [ "$MODE" = smoke ] && [ -e "$OUT/smoke_tail.ok" ] && [ -e "$OUT/smoke_hs.ok" ]; then
       $BOOK rm $OWNER >/dev/null 2>&1; say "both smokes passed inside the lever windows: smoke window dropped"; exit 0
     fi
-    best=; bst=
-    for c in 0 1 2; do
-      st=$($BOOK add $OWNER $c $hold --note "$note" 2>/dev/null | awk '{print $1}')
-      [ -n "$st" ] && { [ -z "$bst" ] || [ "$st" -lt "$bst" ]; } && { best=$c; bst=$st; }
-    done
-    [ -z "$best" ] && { sleep 60; continue; }
+    if [ -z "$best" ]; then
+      bst=
+      for c in 0 1 2; do
+        st=$($BOOK add $OWNER $c $hold --note "$note" 2>/dev/null | awk '{print $1}')
+        [ -n "$st" ] && { [ -z "$bst" ] || [ "$st" -lt "$bst" ]; } && { best=$c; bst=$st; }
+      done
+      [ -z "$best" ] && { sleep 60; continue; }
+      say "card $best picked, first start $(date -u -d @$bst +%H:%MZ)"
+    fi
     st=$($BOOK add $OWNER $best $hold --note "$note" 2>/dev/null | awk '{print $1}')
+    [ -z "$st" ] && { best=; sleep 60; continue; }   # the card took a block: pick again
     if [ -n "$st" ] && [ "$st" -le "$(date +%s)" ] && ! $BOOK active $best --except $OWNER >/dev/null \
        && ! fuser /dev/tenstorrent/$best >/dev/null 2>&1; then
       exec 8> "$HOME/spd_qb2_chip$best.lock"
