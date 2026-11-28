@@ -1,5 +1,5 @@
 #!/bin/bash
-# dit_mask_dest fold A/B on one qb2 chip, ABBA, stream protocol (perf/mol1/fair/run.py --stream), one tree for both
+# One DiT lever's fold A/B (dit_mask_bf16, dit_mask_dest) on one qb2 chip, ABBA, stream protocol (perf/mol1/fair/run.py --stream), one tree for both
 # arms: base = the served set, on = TT_BIO_LEVERS=normal+LEVER. After kestrel-wc-wall's ab.sh.
 #   fold_ab.sh CHIP SHA SIZE:INPUT ROUNDS WINDOW_S [LEVER]  -> ~/conf/kestrel/wc-difn/fab-<sha>-c<chip>-<size>/
 # Waits for its book.py window (add, never take) and the chip lock, never starts on a cardblocked chip, drops the
