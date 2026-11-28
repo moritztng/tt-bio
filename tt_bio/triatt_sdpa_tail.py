@@ -241,12 +241,14 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         p["qk_sb_h"],
         0, 1, 2,                             # sender / receiver / valid semaphore ids
         0,                                   # mcast_enabled (KV_CHAIN uses unicast)
-    ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + SG.NULL_ACCESSOR * 3
+    ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + SG.NULL_ACCESSOR * 3 + [
+        int(out_t), R, St, Bt,
+    ] + _acc(z_out)
 
     writer_ct = [
-        B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, int(out_t), R, 3, 4, 5,
+        B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, 3, 4, 5,
         SG._packed_identity_scalar(),
-    ] + _acc(wo) + _acc(g) + _acc(z_in) + _acc(z_out)
+    ] + _acc(wo) + _acc(g) + _acc(z_in)
 
     compute_ct = [
         p["B"], p["NQH"], p["NKH"], p["Skt"], p["DHt"], p["vDHt"], p["Sq_chunk_t"],
@@ -282,6 +284,9 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     }
     reader_defs = dict(common_defs)
     reader_defs["FAST_READ_BARRIER"] = "64"
+    reader_defs["TAIL_ZOUT_IN_READER"] = "1"
+    if TAIL_ABL:
+        reader_defs["TAIL_ABL"] = str(TAIL_ABL)
     if rows is not None:
         reader_defs["QKV_PITCH_T"] = "1"
     chained = q_pf > 1
@@ -289,6 +294,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         reader_defs["KV_CHAIN_EVERY_BATCH"] = "1"
 
     compute_defs = dict(common_defs)
+    if not p["fp32_dest_acc"]:
+        compute_defs["BF16_DST_WO"] = "1"
     if not (TAIL_ABL & 4):
         compute_defs["GATE_EPILOGUE"] = "1"
         compute_defs["GATE_POLY"] = "2"
@@ -309,8 +316,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         core = ttnn.CoreCoord(xy[0], xy[1])
         w = core_work.get(xy)
         if w is None:
-            rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, B, B, H, H, 0, 0, 1, 0, 0] + [0] * 14))
-            wr.append((core, [wo_a, g_a, zin_a, zout_a, B, B, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+            rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, B, B, H, H, 0, 0, 1, 0, 0] + [0] * 14 + [zout_a, 0]))
+            wr.append((core, [wo_a, g_a, zin_a, B, B, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
             cr.append((core, [i, B, B, H, H, 0, 0, 1, 0, 0, 0]))
             continue
         b_idx, q_idx, h, lb, lbe, valid_q, g_idx = w
@@ -326,14 +333,15 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         else:
             c_args = [0] * 14
 
-        rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0] + c_args))
+        rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0]
+                   + c_args + [zout_a, valid_q]))
 
         p_coords = group_phys[g_idx]
         r_pos, lane = h >> 1, h & 1
         pair_x, pair_y = p_coords[h ^ 1]
         prev_x, prev_y = p_coords[((r_pos + 1) & 7) * 2 + lane]
         next_x, next_y = p_coords[((r_pos + 7) & 7) * 2 + lane]
-        wr.append((core, [wo_a, g_a, zin_a, zout_a, lb, lbe, h, q_idx, valid_q,
+        wr.append((core, [wo_a, g_a, zin_a, lb, lbe, h, q_idx, valid_q,
                           pair_x, pair_y, prev_x, prev_y, next_x, next_y]))
         cr.append((core, [i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0, valid_q]))
 
@@ -403,9 +411,9 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
             rr, wr = e["rt"]
             q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a = addrs
             for _c, a in rr:
-                a[0], a[1], a[2], a[3] = q_a, k_a, v_a, m_a
+                a[0], a[1], a[2], a[3], a[-2] = q_a, k_a, v_a, m_a, zout_a
             for _c, a in wr:
-                a[0], a[1], a[2], a[3] = wo_a, g_a, zin_a, zout_a
+                a[0], a[1], a[2] = wo_a, g_a, zin_a
             e["kernels"][0].runtime_args = rr
             e["kernels"][1].runtime_args = wr
             e["pd"] = ttnn.ProgramDescriptor(kernels=e["kernels"], semaphores=e["semaphores"],
