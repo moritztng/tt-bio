@@ -5,7 +5,8 @@
 # After kestrel-wc-skel's fold_ab.sh; these levers are env switches of tt_bio.triatt_sdpa, not TT_BIO_LEVERS names.
 #   fold_ab.sh CARD SHA SIZE:INPUT ROUNDS WINDOW_S TAG ON [ON...]  -> ~/conf/kestrel/wc-sdpa/fab-<sha>-<tag>-<size>-c<card>/
 # The arms run as a palindrome, base on1 .. onN onN .. on1 base (ABBA with one ON, arm label `on`), so a drift
-# across the window cancels for every arm. Waits for its book.py window (add, never take) and the chip lock, never
+# across the window cancels for every arm; ARMS="base on2 on1 base" overrides the order when the window is too
+# short for the palindrome (the two base arms then bound the drift). Waits for its book.py window (add, never take) and the chip lock, never
 # starts on a cardblocked chip, drops the booking at the end. Each arm logs the switches as its own interpreter
 # reads them, so a flat result cannot be a lever that never switched on. An arm is one cold fold and ROUNDS warm
 # ones back to back; its timeout is 1.5x its share of the window (the first arm also compiles the tree's kernels).
@@ -21,6 +22,7 @@ if [ ${#ONS[@]} -eq 1 ]; then SEQ=(base on on base); else
   SEQ=(base); for j in "${!ONS[@]}"; do SEQ+=("on$((j+1))"); done
   for ((j=${#ONS[@]}; j>=1; j--)); do SEQ+=("on$j"); done; SEQ+=(base)
 fi
+[ -n "${ARMS:-}" ] && read -r -a SEQ <<< "$ARMS"
 ARM_TO=${ARM_TO:-$((WIN * 3 / (2 * ${#SEQ[@]})))}
 export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
 umask 077; mkdir -p "$O"; exec >> "$O/ab.log" 2>&1
