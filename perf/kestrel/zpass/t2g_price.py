@@ -5,9 +5,10 @@ and weights) under opendde.BH_NORMAL_LEVERS. Arms, all timing-only stage skips o
   base  the module as served
   t1g   trimul_tail.T1_ABL = 2: T1 skips its g_out GEMM (g_out is still packed and written)
   t2p   trimul_tail.T2_ABL = 2: T2 skips its p GEMM, the same K x N contraction the gate GEMM would add to it
-  both  the two together
-base - t1g is what T1 gives up with g_out's GEMM gone (a floor: the g_out write would go too); base - t2p is what
-one more GEMM costs inside T2. Their difference is the lever's module gain. One JSON line per N: median and min ms
+  nog   trimul_tail.T1_NOG = 1: no T1 launch computes, packs or writes g_out (NG 0, same launches; T2 reads stale g)
+  both  nog and t2p together
+base - nog is what T1 gives up with g_out gone, at today's launch count; base - t2p is what one more GEMM costs
+inside T2. Their difference is the lever's module gain; base - t1g says how much of T1's part is the GEMM itself. One JSON line per N: median and min ms
 of interleaved warm synchronized calls, served counters, AICLK sampled during the timed loop.
 
 usage: TT_VISIBLE_DEVICES=<chip> timeout 900 python perf/kestrel/zpass/t2g_price.py --ns 256,512,1024 --out x.jsonl
@@ -42,7 +43,7 @@ sd = {"norm_in.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_in.bias": 0
       "norm_out.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_out.bias": 0.1 * torch.randn(C, generator=g),
       "g_in.weight": r(2 * C, C), "p_in.weight": r(2 * C, C), "g_out.weight": r(C, C), "p_out.weight": r(C, C)}
 sd = {k: v.to(torch.bfloat16).float() for k, v in sd.items()}
-ARMS = [("base", 0, 0), ("t1g", 2, 0), ("t2p", 0, 2), ("both", 2, 2)]   # name, T1_ABL, T2_ABL
+ARMS = [("base", 0, 0, 0), ("t1g", 2, 0, 0), ("nog", 0, 0, 1), ("t2p", 0, 2, 0), ("both", 0, 2, 1)]   # name, T1_ABL, T2_ABL, T1_NOG
 
 
 def emit(rec):
@@ -63,11 +64,11 @@ def stats():
 
 
 def run(mod, arm, zt, m):
-    TT.T1_ABL, TT.T2_ABL = arm[1], arm[2]
+    TT.T1_ABL, TT.T2_ABL, TT.T1_NOG = arm[1], arm[2], arm[3]
     try:
         return mod(zt, m, add_to_input=True)
     finally:
-        TT.T1_ABL = TT.T2_ABL = 0
+        TT.T1_ABL = TT.T2_ABL = TT.T1_NOG = 0
 
 
 emit({"arch": str(dev.arch()), "grid": tuple(T.COMPUTE_GRID_MAIN), "c": C, "arms": [a[0] for a in ARMS],
@@ -81,19 +82,25 @@ for n in [int(v) for v in A.ns.split(",") if v]:
         rec = {"n": n, "variant": var}
         try:
             mod = T.TriangleMultiplication(var == "end", sd, kcfg, gated_move=True)
-            zs, served = {}, {}
-            for arm in ARMS:   # compile + warm
+            zs, served, failed = {}, {}, {}
+            for arm in ARMS:   # compile + warm; an arm that does not build is dropped, the others still time
                 s0 = stats()
-                zs[arm[0]] = run(mod, arm, up(z0), m)
-                ttnn.synchronize_device(dev)
+                try:
+                    zs[arm[0]] = run(mod, arm, up(z0), m)
+                    ttnn.synchronize_device(dev)
+                except Exception as e:
+                    failed[arm[0]] = f"{type(e).__name__}: {e}"[:300]
+                    zs.pop(arm[0], None)
+                    continue
                 s1 = stats()
                 served[arm[0]] = {k: [b - a for a, b in zip(s0[k], s1[k])] for k in s0}
-            rec["served"] = served
+            rec["served"], rec["failed"] = served, failed
             rec["t1_why"] = dict(TT.T1_WHY)
-            ts = {a[0]: [] for a in ARMS}
+            live = [a for a in ARMS if a[0] in zs]
+            ts = {a[0]: [] for a in live}
             with clocksample.during(period=0.2) as clk:
                 for i in range(A.reps):
-                    for arm in (ARMS if i % 2 == 0 else ARMS[::-1]):
+                    for arm in (live if i % 2 == 0 else live[::-1]):
                         t0 = time.perf_counter()
                         zs[arm[0]] = run(mod, arm, zs[arm[0]], m)
                         ttnn.synchronize_device(dev)
@@ -104,9 +111,11 @@ for n in [int(v) for v in A.ns.split(",") if v]:
             rec["ms"] = {k: round(statistics.median(x), 4) for k, x in ts.items()}
             rec["ms_min"] = {k: round(min(x), 4) for k, x in ts.items()}
             b = rec["ms"]
-            rec["t1_gout_gemm_ms"] = round(b["base"] - b["t1g"], 4)
-            rec["t2_gemm_ms"] = round(b["base"] - b["t2p"], 4)
-            rec["net_gain_ms"] = round(rec["t1_gout_gemm_ms"] - rec["t2_gemm_ms"], 4)
+            for k, arm in (("t1_gout_gemm_ms", "t1g"), ("t1_gout_ms", "nog"), ("t2_gemm_ms", "t2p")):
+                if arm in b:
+                    rec[k] = round(b["base"] - b[arm], 4)
+            if "t1_gout_ms" in rec and "t2_gemm_ms" in rec:
+                rec["net_gain_ms"] = round(rec["t1_gout_ms"] - rec["t2_gemm_ms"], 4)
         except Exception as e:   # one size failing must not lose the others
             rec["error"] = f"{type(e).__name__}: {e}"[:600]
         emit(rec)
