@@ -215,6 +215,11 @@ _SUBEXP_SPLIT = env_int("TT_BIO_TRIATT_SUBEXP_SPLIT", 0)
 # Combines orthogonally with `_SEED_SRCB` (defaults to 1) and `_FAST_READ`.
 _STREAMING = env_int("TT_BIO_TRIATT_STREAMING", 0)
 _FAST_READ = env_int("TT_BIO_TRIATT_FAST_READ", 0)
+# LEVER under A/B, off until measured (ab.py arm `pg=_PACK_GRID:1`, `TT_BIO_TRIATT_PACK_GRID=1`):
+# linear (head, batch) work-unit packing across `cores // q_pf` full-grid K/V chains (`TRIATT_LINEAR_WORK`).
+# Eliminates the 14 idle cores on p300c (96->108/110) and eliminates q192 padding at S=1024 (serves q256 on 27x4=108 cores).
+# Reloads cb_mask_in on head change (1-2x per call). Bit-identical to the non-packed path at the same k_chunk.
+_PACK_GRID = env_flag("TT_BIO_TRIATT_PACK_GRID", False)
 
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
              "HiFi4": ttnn.MathFidelity.HiFi4}
@@ -442,7 +447,6 @@ SPLIT_Q_ITER_ROWS = {"wormhole": 0, "blackhole": 80}
 SPLIT_Q_STATS = [0, 0]   # (served, offered and declined)
 
 
-@lru_cache(maxsize=None)
 def split_q_chunk(seq: int, heads: int, head_dim: int, cores: int, k_chunk: int, mask_dtype,
                   dividing: tuple, iter_rows: int = 0, margin: float = 0.12) -> int:
     """A padded q chunk for `sdpa(..., padded_mask=True)` at `k_chunk`, or 0 for the dividing ladder.
@@ -452,11 +456,33 @@ def split_q_chunk(seq: int, heads: int, head_dim: int, cores: int, k_chunk: int,
     and one wins only if `per_core_cost` puts it `margin` under that pick (SPLIT_Q_MARGIN). Within the cap only:
     above it `q_parallel_factor` gives no split and the large-S route ranks its own pairs. `iter_rows` is the
     fixed cost of one (batch row, q chunk) iteration in q rows on top of the model's own (SPLIT_Q_ITER_ROWS)."""
+    return _split_q_chunk(seq, heads, head_dim, cores, k_chunk, mask_dtype, dividing, iter_rows, margin,
+                          bool(_PACK_GRID))
+
+
+@lru_cache(maxsize=None)
+def _split_q_chunk(seq: int, heads: int, head_dim: int, cores: int, k_chunk: int, mask_dtype,
+                   dividing: tuple, iter_rows: int = 0, margin: float = 0.12, pack_grid: bool = False) -> int:
     if not SPLIT_Q or seq > _Q_SPLIT_MAX_S or seq % k_chunk:
         return 0
     dts = {} if mask_dtype is None else {f"{o}_dtype": mask_dtype for o in ("q", "k", "v", "mask", "out")}
 
     def cost(qc):
+        if pack_grid:
+            q_pf = -(-seq // qc)
+            if q_pf > cores:
+                return None
+            p = SG.plan_for_shape(seq, heads, head_dim, qc, k_chunk, grid=(cores, 1),
+                                  split=(1, 1, q_pf), dtype=mask_dtype)
+            if p["q_per_core"] != 1:
+                return None
+            if not SG.cb_fits_l1(p, mask_cb_tiles=p["k_num_chunks"] * p["Sq_chunk_t"] * p["Sk_chunk_t"], one_k_trim=True,
+                                 **dts):
+                return None
+            chains = cores // q_pf
+            iters = -(-(seq * heads) // chains)
+            kv = p["k_num_chunks"] * k_chunk
+            return iters * (qc * (2 * kv + p["k_num_chunks"] - 1) + 2 * kv + iter_rows * 2 * kv)
         q_pf = q_parallel_factor(seq, heads, qc, cores)
         p = SG.plan_for_shape(seq, heads, head_dim, qc, k_chunk, grid=(cores, 1),
                               split=(max(cores // (heads * q_pf), 1), heads, q_pf), dtype=mask_dtype)
@@ -471,9 +497,13 @@ def split_q_chunk(seq: int, heads: int, head_dim: int, cores: int, k_chunk: int,
     base = next((c for c in (cost(qc) for qc in dividing if seq % qc == 0) if c is not None), None)
     if base is None:
         return 0
-    pads = {-(-seq // (n * SG.TILE)) * SG.TILE for n in range(2, cores // heads + 1)}
+    max_n = min(cores, -(-seq // (4 * SG.TILE))) if pack_grid else (cores // heads)
+    pads = {-(-seq // (n * SG.TILE)) * SG.TILE for n in range(2, max_n + 1)}
     best = min(((c, qc) for qc in pads if seq % qc and (c := cost(qc)) is not None), default=None)
     return best[1] if best and best[0] < (1 - margin) * base else 0
+
+
+split_q_chunk.cache_clear = _split_q_chunk.cache_clear
 
 
 # The gate multiply folded into this kernel's pack stage. `gate_and_project` runs
@@ -619,7 +649,9 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     h0, h1 = heads or (0, shape[1])
     H = h1 - h0
     cores = grid[0] * grid[1]
-    if cores // H < 1:
+    qnc = -(-shape[2] // q_chunk)
+    use_linear = bool(_PACK_GRID and not is_wormhole() and gate is None and heads is None and qnc <= cores)
+    if not use_linear and cores // H < 1:
         return _reject("grid_too_small", shape)
     # One q chunk per core is a precondition of the hoisted fill, and `q_pf = 1` hands a core every
     # q chunk there is. That is free while the widest q_chunk spans the sequence, which is true up to
@@ -627,9 +659,14 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     # gate then declines the whole fold (0 of 2424 calls served at 768, 0 of 2528 at 1024, all
     # `fill_preconditions`, all on this one term). Give the q chunks their own factor instead. Tiles
     # per core are unchanged: the batch factor shrinks by exactly the amount the q factor grows.
-    q_pf = q_parallel_factor(shape[2], H, q_chunk, cores, cap=q_split_cap)
-    split = (cores // (H * q_pf), H, q_pf)
-    boxes = None if heads is None else head_boxes(shape[0], -(-shape[2] // q_chunk), split, h0)
+    if use_linear:
+        q_pf = qnc
+        split = (1, 1, q_pf)
+        boxes = None
+    else:
+        q_pf = q_parallel_factor(shape[2], H, q_chunk, cores, cap=q_split_cap)
+        split = (cores // (H * q_pf), H, q_pf)
+        boxes = None if heads is None else head_boxes(shape[0], qnc, split, h0)
 
     dev = q.device()
     # The destination follows the operands rather than being pinned to bf16: the CB page sizes
@@ -650,7 +687,8 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
 
     p = SG.plan(q, k, v, bias, out, q_chunk, k_chunk, grid, ckc, scale, None if boxes else split,
                 kv_buffer_factor, rows, boxes)
-    one_box = (all(b[3] - b[2] == 1 and b[5] - b[4] == 1 for b in boxes) if boxes
+    one_box = (p["q_per_core"] == 1 if use_linear
+               else all(b[3] - b[2] == 1 and b[5] - b[4] == 1 for b in boxes) if boxes
                else p["nh_per_core"] == 1 and p["q_per_core"] == 1)
     # everything the hoisted fill assumes
     if not (one_box and p["bcast_batch"] and (padded_mask or not p["use_padded_mask"])
@@ -721,6 +759,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                 kv_buffer_factor=kv_buffer_factor, gate=gate_arg, rows=rows, boxes=boxes,
                 kv_chain=KV_CHAIN["wormhole" if is_wormhole() else "blackhole"],
                 streaming=use_streaming,
+                linear_work=use_linear,
                 defines_extra={**_mask_defines(p["k_num_chunks"]),
                                **{f"ABLATE_{a}": 1 for a in _ABLATE},
                                **({"TRIATT_ZONES": 1} if _ZONES else {}),

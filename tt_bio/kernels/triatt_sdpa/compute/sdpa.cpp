@@ -129,6 +129,48 @@ void kernel_main() {
         cb_wait_front(cb_identity_scale_in, 1);
 #if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
     defined(TRIATT_STREAMING)
+#ifdef TRIATT_LINEAR_WORK
+        (void)local_nh_start;
+        (void)local_nh_end;
+        if (num_phases > 0 && local_batch_start < local_batch_end) {
+            cb_wait_front(cb_col_identity, 1);
+        }
+        uint32_t loaded_nq = 0xFFFFFFFF;
+        for (uint32_t phase = 0; phase < num_phases; ++phase) {
+            uint32_t lin_nb = (local_batch_start < local_batch_end) ? (local_batch_start % B) : 0;
+            uint32_t lin_nq = (local_batch_start < local_batch_end) ? (local_batch_start / B) : 0;
+            for (uint32_t lin_u = local_batch_start; lin_u < local_batch_end; ++lin_u) {
+                const uint32_t nq = lin_nq;
+                if (++lin_nb == B) {
+                    lin_nb = 0;
+                    ++lin_nq;
+                }
+                if (nq != loaded_nq) {
+                    if (loaded_nq != 0xFFFFFFFF) {
+                        cb_pop_front(cb_mask_in, PERSISTENT_MASK * qk_chunk_tiles);
+                    }
+                    cb_wait_front(cb_mask_in, PERSISTENT_MASK * qk_chunk_tiles);
+                    loaded_nq = nq;
+                }
+                sdpa_triatt_streaming<
+                    Sq_chunk_t,
+                    Sk_chunk_t,
+                    DHt,
+                    vDHt,
+                    scale_fp32,
+                    qk_subblock_w,
+                    cb_q_in,
+                    cb_k_in,
+                    cb_v_in,
+                    cb_qk_im,
+                    cb_identity_scale_in,
+                    cb_col_identity,
+                    cb_recip_scratch,
+                    cb_out,
+                    cb_mask_in>(cb_out_im_B, cb_max_B, cb_sum_B);
+            }
+        }
+#else
         if (num_phases > 0 && local_batch_start < local_batch_end && local_nh_start < local_nh_end) {
             cb_wait_front(cb_col_identity, 1);
             cb_wait_front(cb_mask_in, qk_chunk_tiles);
@@ -156,6 +198,7 @@ void kernel_main() {
                 }
             }
         }
+#endif
 #else
         for (uint32_t phase = 0; phase < num_phases; ++phase) {
             for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
@@ -204,8 +247,32 @@ void kernel_main() {
                 chunked_q_chunk_offset = chunked_q_chunk_offset_phase_2;
             }
 
+#ifdef TRIATT_LINEAR_WORK
+            (void)local_nh_start;
+            (void)local_nh_end;
+            uint32_t lin_nb = (local_batch_start < local_batch_end) ? (local_batch_start % B) : 0;
+            uint32_t lin_nq = (local_batch_start < local_batch_end) ? (local_batch_start / B) : 0;
+            uint32_t loaded_nq = 0xFFFFFFFF;
+            for (uint32_t lin_u = local_batch_start; lin_u < local_batch_end; ++lin_u) {
+                const uint32_t nq = lin_nq;
+                if (++lin_nb == B) {
+                    lin_nb = 0;
+                    ++lin_nq;
+                }
+#ifdef PERSISTENT_MASK
+                if (nq != loaded_nq) {
+                    if (loaded_nq != 0xFFFFFFFF) {
+                        cb_pop_front(cb_mask_in, PERSISTENT_MASK * qk_chunk_tiles);
+                    }
+                    cb_wait_front(cb_mask_in, PERSISTENT_MASK * qk_chunk_tiles);
+                    loaded_nq = nq;
+                }
+#endif
+                {
+#else
             for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
                 for (uint32_t nq = local_nh_start; nq < local_nh_end; ++nq) {
+#endif
 #ifdef FUSE_QKV
                     // Sq_chunk_t == Sqt == Skt at this gate (one q chunk per core, square
                     // attention), so all three projections are the same M.
