@@ -293,8 +293,9 @@ rfd4.design("binder.yaml", "designs/", adapter="my-lora/")
 and alpha come from that config. An adapter naming a layer the checkpoint does not have is
 refused rather than silently skipped, and a path that is not a directory is refused before the
 weights load. An adapter is not shipped to fleet workers, so `--lora` and `--controller` together
-are refused rather than quietly dropping the fine-tune. Training an adapter is not something
-tt-bio does; it runs one you already have.
+are refused rather than quietly dropping the fine-tune. Training a LoRA adapter is not something
+tt-bio does (it runs one you already have); for full-weight RFD4-Proteina training, see
+[`docs/training.md`](training.md#rfd4-proteina-a-model-whose-step-is-its-own).
 
 ## Checkpoint
 
