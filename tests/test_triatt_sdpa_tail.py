@@ -34,6 +34,8 @@ def test_plan_chunks_and_batch_split():
     assert ST.plan_chunks(1024, 1024) == (192, 1024, 1, 6)
     assert ST.plan_chunks(128, 128) == (128, 128, 6, 1)
     assert ST.plan_chunks(32, 32) is None
+    assert ST.plan_chunks(96, 96) is None
+    assert ST.plan_chunks(64, 40) is None
     assert ST.plan_chunks(1056, 1056) is None
     assert ST.plan_chunks(250, 250) is None
 

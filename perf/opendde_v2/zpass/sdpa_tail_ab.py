@@ -181,11 +181,19 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev):
     run_tail()
     ttnn.synchronize_device(dev)
     tail_got = ttnn.to_torch(z_out).float()
+    # Verify cached ProgramDescriptor address-rebind path against a fresh output buffer
+    z_out2 = _to_tt(torch.zeros_like(z_h), dev)
+    res2 = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out2, scale, rows=S, out_t=out_t)
+    assert res2 is not None
+    ttnn.synchronize_device(dev)
+    rebind_eq = bool(torch.equal(tail_got, ttnn.to_torch(z_out2).float()))
+    ttnn.deallocate(z_out2)
     if out_t:
         tail_chk = tail_got[:, :, :check_rows, :].transpose(1, 2)
     else:
         tail_chk = tail_got[:, :check_rows, :, :]
     m_tail = _metrics(tail_chk, ref_part)
+    m_tail["rebind_eq"] = rebind_eq
 
     # Also check full-tensor agreement between base and tail (including last chunk & transpose!)
     diff_bt = (tail_got - base_got).abs()
