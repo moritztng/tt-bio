@@ -56,7 +56,8 @@ def inputs(N):
     m[:, :, n:, n:] = T._SDPA32_PAD_MASK
     up = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev)  # noqa: E731
     qd, md = up(qkv, ttnn.bfloat16), up(m, ttnn.float32)
-    return qd, md, up(m, ttnn.bfloat16), ttnn.to_torch(qd).double(), ttnn.to_torch(md).double(), n, scale
+    return (qd, md, up(m, ttnn.bfloat16), up(m, ttnn.bfloat8_b),
+            ttnn.to_torch(qd).double(), ttnn.to_torch(md).double(), n, scale)
 
 
 def reference(q64, m64, n, scale, mask=True):
@@ -81,13 +82,28 @@ def run(qkv, mask, scale, N, fid=ttnn.MathFidelity.HiFi4, **kw):
     return out
 
 
-ARMS = (("served", {}), ("vkernel", {"mask_preload": "kernel"}),
-        ("no_mask", {"mask_preload": True, "defines_extra": {"ABLATE_MASK_PRELOAD": 1}}),
-        ("mask_dest", {"mask_preload": True}), ("mask16", {"m16": True}),
-        ("mask16_dest", {"m16": True, "mask_preload": True}),
-        ("no_exp", {"mask_preload": "kernel", "defines_extra": {"ABLATE_EXP": 1}}),
-        ("hifi2", {"fid": ttnn.MathFidelity.HiFi2}), ("served2", {}))
-TIME_ONLY = ("no_mask", "no_exp")   # their output is wrong by construction
+ARMS_STAGE = (("served", {}), ("vkernel", {"mask_preload": "kernel"}),
+              ("no_mask", {"mask_preload": True, "defines_extra": {"ABLATE_MASK_PRELOAD": 1}}),
+              ("mask_dest", {"mask_preload": True}), ("mask16", {"m16": True}),
+              ("mask16_dest", {"m16": True, "mask_preload": True}),
+              ("no_exp", {"mask_preload": "kernel", "defines_extra": {"ABLATE_EXP": 1}}),
+              ("hifi2", {"fid": ttnn.MathFidelity.HiFi2}), ("served2", {}))
+ARMS_MCAST = (
+    ("served", {}),
+    ("no_barrier", {"defines_extra": {"READER_BARRIER_T": 1024}}),
+    ("mcast_bar2", {"mask_mcast": True, "defines_extra": {"READER_BARRIER_T": 2}}),
+    ("mcast", {"mask_mcast": True}),
+    ("mask16", {"m16": True}),
+    ("mask16_mcast", {"m16": True, "mask_mcast": True}),
+    ("mask16_mcast_dest", {"m16": True, "mask_mcast": True, "mask_preload": True}),
+    ("mask16_mcast_hifi2", {"m16": True, "mask_mcast": True, "fid": ttnn.MathFidelity.HiFi2}),
+    ("mask8", {"m8": True}),
+    ("mask8_mcast", {"m8": True, "mask_mcast": True}),
+    ("no_mask_read", {"defines_extra": {"ABLATE_MASK_READ": 1, "READER_BARRIER_T": 1024}}),
+    ("served2", {}),
+)
+ARMS = ARMS_MCAST if os.environ.get("SDPA_STAGE_MODE") == "mcast" else ARMS_STAGE
+TIME_ONLY = ("no_mask", "no_exp", "no_mask_read")   # their output is wrong by construction
 
 
 def timed(fn, n):
@@ -104,7 +120,7 @@ def timed(fn, n):
 
 
 for N in sizes:
-    qkv, mask, mask16, q64, m64, n, scale = inputs(N)
+    qkv, mask, mask16, mask8, q64, m64, n, scale = inputs(N)
     ref = reference(q64, m64, n, scale)
     ref[..., D::P] = 0.0   # the ones lane / pad lanes are the recentre's business, not attention's
     rn = float(ref.pow(2).mean().sqrt())
@@ -113,11 +129,11 @@ for N in sizes:
         res = {"N": N, "tokens": n, "arm": name, "arch": T.arch_name(), "chunks": str(T._sdpa32_chunks(dev, B, H, N)[:3])}
         try:
             kw = dict(kw)
-            mk = mask16 if kw.pop("m16", False) else mask
+            mk = mask8 if kw.pop("m8", False) else (mask16 if kw.pop("m16", False) else mask)
             fn = lambda: run(qkv, mk, scale, N, **kw)  # noqa: E731
             y = ttnn.to_torch(fn()).double().reshape(B, N, H * P)[:, :n]
             y[..., D::P] = 0.0
-            ms, clk = timed(fn, 2000 if N <= 512 else 600 if N <= 1024 else 300)   # >= 0.5 s a timed block: several clock samples
+            ms, clk = timed(fn, 1500 if N <= 512 else 500 if N <= 1024 else 200)   # >= 0.4 s a timed block: several clock samples
             res.update(ms=round(ms, 4), aiclk=clk)
             if name not in TIME_ONLY:
                 e = y - ref
@@ -132,5 +148,5 @@ for N in sizes:
         print(json.dumps(res), flush=True)
         out_f.write(json.dumps(res) + "\n")
         out_f.flush()
-    for t in (qkv, mask, mask16):
+    for t in (qkv, mask, mask16, mask8):
         ttnn.deallocate(t)
