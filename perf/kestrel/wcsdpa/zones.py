@@ -11,8 +11,9 @@ for that arm (EXP the SFPU exponential, SUMPACK the row-sum pack): wrong output 
 
     TT_BIO_TRIATT_ZONES=1 TT_METAL_DEVICE_PROFILER=1 python zones.py OUT --arms 1024:0:0,1024:64:1024,...
 
-`--batch` rows a call (a core's iterations): small keeps the marker buffer from flushing mid-iteration; an
-iteration's stage times do not depend on how many a core runs. Wall per call is timed too, AICLK sampled in-call.
+`--batch` rows a call per size, chosen for ~10 iterations a core: a RISC keeps 250 markers a program run and DROPS
+zones past that (11 zones x 2 markers an iteration), and an iteration's stage times do not depend on how many a core
+runs. Read `iters_per_core` and `n` per zone before trusting an arm. AICLK sampled in-call.
 """
 import argparse, collections, csv, json, os, statistics, subprocess, sys, time
 from pathlib import Path
@@ -23,7 +24,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("out")
 ap.add_argument("--arms", default="1024:0:0,1024:64:1024,1024:128:1024,1024:0:0:EXP,1024:0:0:SUMPACK,"
                                    "512:0:0,512:256:512,512:0:0:EXP,512:0:0:SUMPACK,256:0:0")
-ap.add_argument("--batch", type=int, default=16)
+ap.add_argument("--batch", default="1024=10,512=60,256=60", help="rows a call per size")
 ap.add_argument("--heads", type=int, default=16)
 ap.add_argument("--reps", type=int, default=3)
 A = ap.parse_args()
@@ -91,11 +92,13 @@ def parse(path):
     return out, mhz, units
 
 
-B, H, D = A.batch, A.heads, 32
+BATCH = {int(a): int(b) for a, b in (x.split("=") for x in A.batch.split(","))}
+H, D = A.heads, 32
 put = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16,  # noqa: E731
                                 memory_config=ttnn.DRAM_MEMORY_CONFIG)
 for arm in A.arms.split(","):
     S, qc, kc = (int(x) for x in arm.split(":")[:3])
+    B = BATCH[S]
     TS._ABLATE = tuple(filter(None, "".join(arm.split(":")[3:]).split("+")))   # in the program key (defines_extra)
     torch.manual_seed(0)
     q, k, v = (put(torch.randn(B, H, S + 32, D).bfloat16()) for _ in range(3))   # head-pitched, as triatt_ln serves it
