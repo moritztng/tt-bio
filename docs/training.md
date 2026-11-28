@@ -206,10 +206,11 @@ Measured, and each carries its source:
   by default: at torch's own width the same step takes 931 s.
 - **RFD4-Proteina at 256 tokens on Blackhole**: a full 558-parameter device-resident step peaks at
   **15.83 GB** (14.75 GiB: 3.50 GB resident state plus 12.34 GB retained tape) of 34.23 GB and
-  runs in **2.00 s/step** warm median on one Blackhole Galaxy chip at 1350 MHz (`k=4`, recycle
-  depth 2). Blackhole Galaxy SPMD (`1x4`, `2x4`, `4x4`, `8x4`) is measured at 2.04, 1.91, 2.06
-  and 2.58 s/step with 17.85 to 19.41 GB per chip. Crops above 256 tokens and Wormhole return
-  `UNMEASURED`.
+  runs in **1.69 s/step** mean (**1.45 s/step** at fixed depth 2) on one Blackhole Galaxy chip at
+  1350 MHz (`k=4`, upstream Poisson(3) recycle schedule with mean depth 2.75). Blackhole Galaxy
+  SPMD (`1x4`, `2x4`, `4x4`, `8x4`) is measured at 1.42, 1.40, 1.45 s/step (depth 2) and
+  **1.75 s/step** (Poisson(3); 1.62 s/step at depth 2) with 18.89 to 20.48 GB per chip. Crops
+  above 256 tokens and Wormhole return `UNMEASURED`.
 
 Refused rather than estimated. **A memory wall belongs to a model, not to a token count**, so
 these are per model and `plan()` applies only the one you asked for:
@@ -448,22 +449,24 @@ SPMD runs checkpoint directly under `OUT`; multi-process `--dp-cards` runs check
 moments and Muon momentum, so a resumed step matches an uninterrupted run bit for bit on the
 same chip.
 
-**Measured Blackhole vs DGX B200 performance** (crop 256, `k=4`, all 558 parameters, 1350 MHz
-sampled during every Blackhole run; list-price basis $160k per 32-chip BH Galaxy vs $562,154 per
-8-GPU DGX B200):
+**Measured Blackhole vs DGX B200 performance** (crop 256, `k=4`, all 558 parameters, 1300-1350 MHz
+median 1350 MHz sampled during every Blackhole run; list-price basis $160,000 per 32-chip BH
+Galaxy vs $562,154 per 8-GPU DGX B200; DGX B200 runs upstream's compiled `bf16-mixed` mode at
+**0.1907 s/step**, 5.24 examples/s per GPU at 1965 MHz):
 
-- **Landed device-resident single chip** (depth 2, `anx-glx` BH Galaxy chip 12, 1350 MHz):
-  **2.00 s/step** warm median, **15.83 GB** peak DRAM (14.75 GiB), 28.4 MB/step host transfer.
-- **Fair per-chip comparison vs DGX B200** (identical Poisson(3) recycle schedule, mean depth
-  2.75, 40 timed steps; B200 at its best compiled bf16-mixed mode runs **0.1907 s/step**, 5.24
-  examples/s per GPU at 1965 MHz): provisional optimized single-chip Blackhole reaches
-  **1.59 s/step** (**1.69x throughput per dollar** vs B200; **1.35 s/step** at fixed depth 2,
-  1.82x per dollar) at 1350 MHz.
-- **Full 32-chip Blackhole Galaxy SPMD** (`--mesh 8x4`, fixed depth 2, 1350 MHz, provisional
-  pre-optimizer-speedup sweep): **2.58 s/step** (**12.41 examples/s**, 75.4 % scaling
-  efficiency, 72.9 ms 2D Ring all-reduce, 558/558 bit-identical consensus across all 32 ranks;
-  4, 8 and 16 chips scale at 95.1 %, 101.9 % and 94.3 % efficiency). Final post-merge Galaxy
-  Poisson(3) timing is in progress.
+- **Single Blackhole chip** (identical Poisson(3) recycle schedule, mean depth 2.75, 40 timed
+  steps, `anx-glx` chip 10): **1.69 s/step** mean (**1.59 s/step** median, **1.58x throughput per
+  dollar** vs DGX B200; **1.45 s/step** median at fixed depth 2), **15.83 GB** peak DRAM
+  (14.75 GiB), 26.0 MB/step host transfer.
+- **Full 32-chip Blackhole Galaxy SPMD** (`--mesh 8x4`, identical Poisson(3) schedule, 40 timed
+  steps, `anx-glx` chips 0-31): **1.75 s/step** mean (**18.30 examples/s**, **1.53x throughput per
+  dollar** vs a whole DGX B200, 69.1 ms 2D Ring all-reduce, 19.06 GB per chip with 0 B steady-state
+  DRAM drift, 558/558 bit-identical parameter consensus across all 32 ranks, and bit-exact 32-chip
+  checkpoint resume). On fixed depth 2, 1, 4, 8, 16 and 32 chips run in 1.36, 1.42, 1.40, 1.45 and
+  1.62 s/step (95.8 %, 97.1 %, 93.5 % and 83.7 % scaling efficiency; 19.74 examples/s on 32 chips).
+- **Protocol note:** upstream back-propagates through all 4 candidates' batched graph on GPU, while
+  tt-bio runs the 4 candidates with gradients off and tapes the selected winner (proven equal
+  selected loss at `8.2e-6` relative error).
 
 ## What a run writes
 

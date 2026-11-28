@@ -161,9 +161,10 @@ TRAINED_TRUNK_BOUND_BY_MODEL = {
                       "Muon/Adam/EMA moments) + 12.336 GB retained tape = 15.833 GB "
                       "(14.75 GiB) measured on anx-glx BH-Galaxy-120c chip 12 "
                       "(origin/main 4e31c35c74, AICLK 1312-1350 med 1350 MHz, "
-                      "state/r4t/rows/land.md); 32-chip SPMD MeshTrace peak 17.850 GB "
-                      "(16.62 GiB) per chip on anx-glx chips 0-31 (wk/r4t-scale "
-                      "24ad49b68a, AICLK 1350 MHz, state/r4t/rows/scale.md)"),
+                      "state/r4t/rows/land.md); 32-chip SPMD MeshTrace peak 19.058 GB "
+                      "(17.75 GiB) per chip with 0 B drift on anx-glx chips 0-31 "
+                      "(origin/main 960a7c5053 / cdcc886521, AICLK 1300-1350 med 1350 MHz, "
+                      "state/r4t/rows/scale.md)"),
     },
 }
 
@@ -265,37 +266,42 @@ WEIGHTS_STEP_S = {
                      "1350 MHz sampled DURING; 54.2 s on qb1's p150a (of3t-p10default)"),
     },
     "rfd4": {
-        256: (2.00, "r4t-land -- 2.0010 s/step warm median (n=8, steps 2-9) on landed "
-                    "origin/main 4e31c35c74, crop 256, k=4, depth 2, --resident --win-pre "
-                    "suspend, anx-glx BH-Galaxy-120c chip 12, AICLK 1312-1350 med 1350 MHz "
-                    "(state/r4t/rows/land.md); provisional wk/r4t-perf 3c9f25e60a measures "
-                    "1.59 s/step on exact Poisson(3) mean_depth=2.75 and 1.35 s/step at "
-                    "depth 2 on anx-glx chip 10 at 1350 MHz (state/r4t/rows/perf.md)"),
+        256: (1.69, "r4t-perf -- 1.6949 s/step mean (1.5924 s med, 1.581x/$ vs DGX B200, "
+                    "25.99 MB/step host transfer) on landed origin/main cada6fec17 "
+                    "(343e687d5f), crop 256, k=4, exact Poisson(3) mean_depth=2.75 (n=40; "
+                    "fixed depth 2: 1.4486 s/step med), --resident --win-pre suspend, "
+                    "anx-glx BH-Galaxy-120c chip 10, AICLK 1306-1350 med 1350 MHz "
+                    "(state/r4t/rows/perf.md)"),
     },
 }
 
 #: Multi-chip Galaxy SPMD MeshTrace step time (s) and per-chip peak DRAM (GB), measured on
-#: Blackhole (anx-glx 120c, AICLK 1350 MHz). Keyed by model -> crop -> chip count.
+#: Blackhole (anx-glx 120c, AICLK 1300-1350 med 1350 MHz). Keyed by model -> crop -> chip count.
 WEIGHTS_SPMD_STEP_S = {
     "rfd4": {
         256: {
-            4: (2.04, 19.409, "r4t-scale -- 2.0425 s/step (0.951 eff, sync 49.7 ms, "
-                              "19.409 GB / 18.08 GiB peak per chip) on 1x4 BH Galaxy SPMD "
-                              "MeshTrace, anx-glx chips 0-3, wk/r4t-scale 24ad49b68a, "
-                              "AICLK 1350 MHz, crop 256, k=4, depth 2 (state/r4t/rows/scale.md)"),
-            8: (1.91, 19.079, "r4t-scale -- 1.9078 s/step (1.019 eff, sync 76.9 ms, "
-                              "19.079 GB / 17.77 GiB peak per chip) on 2x4 BH Galaxy SPMD "
-                              "MeshTrace, anx-glx chips 0-7, wk/r4t-scale 24ad49b68a, "
-                              "AICLK 1350 MHz, crop 256, k=4, depth 2 (state/r4t/rows/scale.md)"),
-            16: (2.06, 18.322, "r4t-scale -- 2.0619 s/step (0.943 eff, sync 92.3 ms, "
-                               "18.322 GB / 17.06 GiB peak per chip) on 4x4 BH Galaxy SPMD "
-                               "MeshTrace, anx-glx chips 0-15, wk/r4t-scale 24ad49b68a, "
-                               "AICLK 1350 MHz, crop 256, k=4, depth 2 (state/r4t/rows/scale.md)"),
-            32: (2.58, 17.850, "r4t-scale -- 2.5777 s/step (0.754 eff, 12.41 ex/s, "
-                               "sync 72.9 ms, 17.850 GB / 16.62 GiB peak per chip) on 8x4 "
-                               "BH Galaxy SPMD MeshTrace, anx-glx chips 0-31, "
-                               "wk/r4t-scale 24ad49b68a, AICLK 1350 MHz, crop 256, "
+            4: (1.42, 19.725, "r4t-scale -- 1.4161 s/step (0.958 eff, sync 50.7 ms, "
+                              "19.725 GB / 18.37 GiB per chip) on 1x4 BH Galaxy SPMD "
+                              "MeshTrace, anx-glx chips 0-3, origin/main 960a7c5053 "
+                              "(4892f18b5f), AICLK 1300-1350 med 1350 MHz, crop 256, "
+                              "k=4, depth 2 (state/r4t/rows/scale.md)"),
+            8: (1.40, 20.481, "r4t-scale -- 1.3977 s/step (0.971 eff, sync 74.0 ms, "
+                              "20.481 GB / 19.07 GiB per chip) on 2x4 BH Galaxy SPMD "
+                              "MeshTrace, anx-glx chips 0-7, origin/main 960a7c5053 "
+                              "(4892f18b5f), AICLK 1300-1350 med 1350 MHz, crop 256, "
+                              "k=4, depth 2 (state/r4t/rows/scale.md)"),
+            16: (1.45, 19.250, "r4t-scale -- 1.4520 s/step (0.935 eff, sync 90.0 ms, "
+                               "19.250 GB / 17.93 GiB per chip) on 4x4 BH Galaxy SPMD "
+                               "MeshTrace, anx-glx chips 0-15, origin/main 960a7c5053 "
+                               "(4892f18b5f), AICLK 1300-1350 med 1350 MHz, crop 256, "
                                "k=4, depth 2 (state/r4t/rows/scale.md)"),
+            32: (1.75, 19.058, "r4t-scale -- 1.7485 s/step mean (18.30 ex/s, 1.533x/$ vs "
+                               "DGX B200, sync 69.1 ms, 19.058 GB / 17.75 GiB per chip, "
+                               "0 B drift) on 8x4 BH Galaxy SPMD MeshTrace, anx-glx chips "
+                               "0-31, origin/main 960a7c5053 (cdcc886521), AICLK 1300-1350 "
+                               "med 1350 MHz, crop 256, k=4, Poisson(3) mean_depth=2.75 "
+                               "(n=40; fixed depth 2: 1.6212 s/step, 19.74 ex/s, 0.837 "
+                               "eff; state/r4t/rows/scale.md)"),
         },
     },
 }

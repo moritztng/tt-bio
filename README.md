@@ -1128,32 +1128,22 @@ tt-bio train batches/ --model rfd4 --steps 2000 --chips 4
 tt-bio train batches/ --model rfd4 --steps 2000 --mesh 8x4
 ```
 
-RFD4 trains the release trunk's own weights on upstream's flow-matching objective (exact loss
-parity against upstream at `8.2e-6` relative error across 5 loss terms and 8/8 candidate
-winners). Each step runs `k` noise candidates through the production trunk with gradients off,
-picks a winner the way upstream does, and trains that candidate's last recycle. DATA is required
-and is a directory of training batches dumped by `perf/r4t/loss_parity_reference.py`, one `.npz`
-per example.
+Trains RFD4-Proteina's release trunk weights on upstream's flow-matching objective (8.2e-6 loss
+parity, tracks upstream's 2,000-step curve within 3.2 % in float32 attention; inference and design
+stay bit-identical at 0.000 A when gradients are off). DATA is a directory of `.npz` training
+batches.
 
-On Blackhole, `--resident` is on by default with `--optimizer muon`, keeping weights, fp32
-masters, optimizer state and EMA on the card (`--no-resident` or `--optimizer adamw` falls back
-to the host optimizer). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`, `2x4`, `4x4`, `8x4`,
-auto-selected when `--chips` matches a Galaxy mesh) runs 2D Ring CCL SPMD data parallelism over
-the Ethernet fabric; non-Galaxy multi-chip boxes fall back to process-per-chip data parallelism.
-Flags the step does not honour (`--lr`, `--warmup-steps`, LoRA flags, `--objective`, `--seed`)
-and invalid `--mesh`/`--chips` combinations are refused by name before any device opens.
-
-Training runs attention in float32, tracking upstream's 2,000-step loss curve within 3.2 %
-running mean; inference and design outputs stay bit-identical (`0.000 A`) when gradients are
-off ([why](docs/training.md#training-runs-on-the-device-float64-is-a-diagnostic)). On one
-Blackhole Galaxy chip at 1350 MHz (256 tokens, `k=4`, depth 2), the landed device-resident step
-runs in 2.00 s (15.83 GB peak DRAM). Under the fair Poisson(3) schedule (mean depth 2.75)
-against NVIDIA DGX B200 (0.1907 s/step at 1965 MHz, list-price basis), provisional optimized
-single-chip Blackhole reaches 1.59 s/step (1.69x throughput per dollar vs B200; 1.35 s/step at
-depth 2), and a full 32-chip Blackhole Galaxy (`--mesh 8x4`, provisional pre-optimizer-speedup
-sweep at depth 2) runs at 2.58 s/step (12.41 examples/s, 75.4 % efficiency, 558/558
-bit-identical consensus). See
-[`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own) for details.
+On Blackhole, `--resident` and `--optimizer muon` are on by default (`--no-resident` or
+`--optimizer adamw` falls back to host state). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`,
+`2x4`, `4x4`, `8x4`, auto-selected for matching `--chips`) runs 2D Ring CCL SPMD over the Ethernet
+fabric, while non-Galaxy multi-chip boxes use process-per-chip data parallelism. At 256 tokens
+(`k=4`, upstream Poisson(3) schedule, 1350 MHz), one Blackhole chip runs at 1.69 s/step (1.58x
+throughput per dollar vs NVIDIA DGX B200, 15.83 GB peak DRAM) and a full 32-chip Galaxy
+(`--mesh 8x4`) runs at 1.75 s/step (18.30 examples/s, 1.53x throughput per dollar vs DGX B200,
+558/558 bit-identical consensus). Unhonoured flags and invalid mesh or chip combinations refuse by
+name before a device opens. See
+[`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own) for the full
+protocol, scaling curve, and data format.
 
 `--help` lists the next layer: `--steps`, `--chips`, `--global-batch`, `--lr`,
 `--warmup-steps`, `--checkpoint-every`, `--tokens`, `--seed`. `--help-all` adds the expert
