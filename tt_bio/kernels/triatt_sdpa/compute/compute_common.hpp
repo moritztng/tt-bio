@@ -427,6 +427,9 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                 cb_push_back(in0_cb, dst_tiles);
             }
 
+#ifndef ABLATE_SUMPACK
+            // ABLATE_SUMPACK is an INSTRUMENT like ABLATE_EXP: the L1-accumulated row-sum pack (the second pack of
+            // every score tile) is dropped, the sum CB keeps stale tiles and the output is wrong on purpose.
             if constexpr (do_reduce) {
                 if constexpr (write_result_inplace) {
                     pack_reconfig_data_format(in0_cb, reduce_cb);
@@ -445,10 +448,13 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                     }
                 }
             }
+#endif
             tile_regs_release();
+#ifndef ABLATE_SUMPACK
             if constexpr (do_reduce) {
                 PACK((llk_pack_reconfig_l1_acc(0)));
             }
+#endif
         }
     }
     if constexpr (do_reduce) {

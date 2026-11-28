@@ -5,8 +5,9 @@ model.py splits a call into iterations x (F + tiles x c) and calibrates F from o
 kernel is compiled with TRIATT_ZONES (values unchanged) under a profiler build, and every (batch row, q chunk)
 iteration reports TA_ITER (the whole iteration), the stages TA_QK / TA_MAX / TA_SUBEXP / TA_PV, the tail TA_RSUM /
 TA_RECIP / TA_NORM, and the waits TA_QWAIT / TA_KWAIT / TA_VWAIT (a wait pulled out of the stage that hid it).
-TA_ITER minus the rest is hand-off time. Arms are `S:q:k` (q 0 = the served ladder); the same S at several q chunks
-gives each stage's fixed cost and its slope per q tile row.
+TA_ITER minus the rest is hand-off time. Arms are `S:q:k[:ABL+ABL]` (q 0 = the served ladder); the same S at several
+q chunks gives each stage's fixed cost and its slope per q tile row. ABL names a TT_BIO_TRIATT_ABLATE stage removed
+for that arm (EXP the SFPU exponential, SUMPACK the row-sum pack): wrong output on purpose, the arm prices the stage.
 
     TT_BIO_TRIATT_ZONES=1 TT_METAL_DEVICE_PROFILER=1 python zones.py OUT --arms 1024:0:0,1024:64:1024,...
 
@@ -20,7 +21,8 @@ ZONES = ("TA_ITER", "TA_QWAIT", "TA_KWAIT", "TA_QK", "TA_MAX", "TA_SUBEXP", "TA_
          "TA_RSUM", "TA_RECIP", "TA_NORM")
 ap = argparse.ArgumentParser()
 ap.add_argument("out")
-ap.add_argument("--arms", default="1024:0:0,1024:64:1024,1024:128:1024,1024:192:1024,512:0:0,512:256:512,256:0:0")
+ap.add_argument("--arms", default="1024:0:0,1024:64:1024,1024:128:1024,1024:0:0:EXP,1024:0:0:SUMPACK,"
+                                   "512:0:0,512:256:512,512:0:0:EXP,512:0:0:SUMPACK,256:0:0")
 ap.add_argument("--batch", type=int, default=16)
 ap.add_argument("--heads", type=int, default=16)
 ap.add_argument("--reps", type=int, default=3)
@@ -93,7 +95,8 @@ B, H, D = A.batch, A.heads, 32
 put = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16,  # noqa: E731
                                 memory_config=ttnn.DRAM_MEMORY_CONFIG)
 for arm in A.arms.split(","):
-    S, qc, kc = (int(x) for x in arm.split(":"))
+    S, qc, kc = (int(x) for x in arm.split(":")[:3])
+    TS._ABLATE = tuple(filter(None, "".join(arm.split(":")[3:]).split("+")))   # in the program key (defines_extra)
     torch.manual_seed(0)
     q, k, v = (put(torch.randn(B, H, S + 32, D).bfloat16()) for _ in range(3))   # head-pitched, as triatt_ln serves it
     bias = put(torch.randn(1, H, S, S).bfloat16())
@@ -104,7 +107,7 @@ for arm in A.arms.split(","):
             return TS.sdpa(q, k, v, bias, scale, qc, kc, ckc_default=None, q_split_cap=0, rows=S)
         return T._tri_att_sdpa_at(q, k, v, bias, scale, None, rows=S)
 
-    row = dict(arm=arm, S=S, B=B, H=H)
+    row = dict(arm=arm, S=S, B=B, H=H, ablate=list(TS._ABLATE))
     try:
         o = call()
         if o is None:
