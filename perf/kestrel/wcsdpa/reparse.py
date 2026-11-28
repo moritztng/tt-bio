@@ -7,8 +7,31 @@ order. Each TRISC (unpack, math, pack) records the zones on its own clock: the m
 is as long as its slowest thread says, and TA_ITER start to start on any thread is the iteration period.
 
     python reparse.py zones.jsonl profile_log_device.csv > zones.parsed.jsonl
+    python reparse.py --show zones.parsed.jsonl      # the math thread's table, ablation arms against their plain arm
 """
 import collections, csv, json, statistics, sys
+
+TODAY = {1024: 34.8, 512: 4.16, 256: 0.76}   # trunk tri-att SDPA device s a production fold (SITE1024 / TRUNK)
+if sys.argv[1] == "--show":
+    rows = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+    math = lambda r, z: r["zones"]["TRISC_1"].get(z, {}).get("med", 0)   # noqa: E731
+    plain = {r["S"]: r for r in rows if not r["ablate"] and r["pick"][2] != "explicit"}
+    for r in rows:
+        per = r["period"]["TRISC_1"]["med"]
+        print(f"{r['arm']:18s} pick {r['pick']} AICLK {r['aiclk']} period {per:.0f}  " + "  ".join(
+            f"{z[3:]} {math(r, z):.0f}" for z in ("TA_QK", "TA_MAX", "TA_SUBEXP", "TA_PV", "TA_RSUM", "TA_RECIP", "TA_NORM"))
+            + f"  q wait {r['zones']['TRISC_0'].get('TA_QWAIT', {}).get('med', 0):.0f}")
+        b = plain.get(r["S"])
+        if r["ablate"] and b:
+            bp = b["period"]["TRISC_1"]["med"]
+            sec = lambda cyc: TODAY[r["S"]] * cyc / bp   # noqa: E731
+            print(f"    vs plain: period {per - bp:+.0f} cycles ({sec(per - bp):+.2f} s a fold)")
+            if "QKEXP" in r["ablate"]:   # one-pass ceiling: MAX and SUBEXP go, QK takes the exp and the row-sum pack
+                gone = math(b, "TA_MAX") + math(b, "TA_SUBEXP")
+                add = math(r, "TA_QK") - math(b, "TA_QK")
+                print(f"    one-pass: -(MAX + SUBEXP) {gone:.0f} + QK growth {add:.0f} = {add - gone:+.0f} cycles an "
+                      f"iteration, {TODAY[r['S']]} -> {TODAY[r['S']] + sec(add - gone):.2f} s a fold ({sec(add - gone):+.2f})")
+    sys.exit(0)
 
 arms = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 ran = [a for a in arms if "pick" in a]
