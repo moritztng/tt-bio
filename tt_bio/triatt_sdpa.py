@@ -194,6 +194,11 @@ _SEED_SRCB = env_int("TT_BIO_TRIATT_SEED_SRCB", 0)
 # pack thread instead of the math thread. Asks one thing: is it bit-identical to the stock stage.
 _SUBEXP_PT = env_int("TT_BIO_TRIATT_SUBEXP_PT", 0)
 
+# LEVER under A/B, off until it is measured (ab.py arm `qbuf=_Q_BUF2:1`): the Q circular buffer holds two chunks
+# even when a core has one q chunk per (row, head), so the reader fetches the next Q under this iteration's
+# compute (sdpa_generic.Q_BUFFER_FLOOR). Dataflow only, bit-identical; costs one q chunk of L1 a core.
+_Q_BUF2 = env_int("TT_BIO_TRIATT_Q_BUF2", 0)
+
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
              "HiFi4": ttnn.MathFidelity.HiFi4}
 
@@ -554,6 +559,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     leaving the rest alone: `_tri_att_head_groups` calls it once per group where all heads at once need
     more cores than the grid has. Each core still holds one head and one q chunk, as the hoisted fill needs.
     """
+    SG.Q_BUFFER_FLOOR = 2 if _Q_BUF2 else 1   # read by SG.plan, for the L1 fit check and the build alike
     from . import ops
     if ops.taping():
         return None   # generic_op has no backward; the stock fused SDPA verb is taped
@@ -685,7 +691,8 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                                **({"PV_FROM_DST": 1} if _PV_DST else {}),
                                **({"QK_SEED_SRCB": 1} if _SEED_SRCB and QK_MASK_PRELOAD
                                   and bias.dtype == q.dtype else {}),
-                               **({"SUBEXP_PT": 1} if _SUBEXP_PT else {})})
+                               **({"SUBEXP_PT": 1} if _SUBEXP_PT else {}),
+                               **({"Q_BUF2": 1} if _Q_BUF2 else {})})
     except Exception as exc:  # noqa: BLE001 -- an L1 refusal must reach the stock op, not the caller
         drop()
         if "circular buffers" not in str(exc):
