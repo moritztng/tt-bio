@@ -55,7 +55,7 @@ void kernel_main() {
             for (uint32_t k = 0; k < KT; ++k) {
                 reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_x, cb_scaler, k, 0, 0);
             }
-            reduce_uninit<true>();
+            reduce_uninit<true>(cb_x);
             binop_with_scalar_tile_init();
             mul_unary_tile(0, INV_K);
             tile_regs_commit();
@@ -103,7 +103,7 @@ void kernel_main() {
             for (uint32_t k = 0; k < KT; ++k) {
                 reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_tmp, cb_scaler, k, 0, 0);
             }
-            reduce_uninit<true>();
+            reduce_uninit<true>(cb_tmp);
             binop_with_scalar_tile_init();
             mul_unary_tile(0, INV_K);
             add_unary_tile(0, EPS_BITS);

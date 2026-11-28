@@ -6,7 +6,7 @@
 # booking at the end. AICLK per arm is in each arm's runs.jsonl: an arm with an in-fold median under 1200 is void.
 set -u
 C=$1 SHA=$2 SZ=${3%%:*} IN=${3#*:} R=$4 WIN=$5 LEVER=${6:-dit_mask_dest}
-K=/home/ttuser/conf/kestrel; W=$K/wc-difn; O=$W/fab-$SHA-c$C-$SZ; T=$W/tree-$SHA
+K=/home/ttuser/conf/kestrel; W=$K/wc-difn; O=$W/fab-$SHA${TAG:+-$TAG}-c$C-$SZ; T=$W/tree-$SHA
 PY=$K/ttbio-venv/bin/python; CK=$K/drop/opendde_v2_rc_bf16.pt; OWNER=${OWNER:-kestrel-wc-difn}   # one booking an owner: a second size waiting at once names its own
 export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
 mkdir -p "$O"; exec >> "$O/ab.log" 2>&1
