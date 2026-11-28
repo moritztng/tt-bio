@@ -44,6 +44,9 @@
 #ifndef TAIL_ABL
 #define TAIL_ABL 0   // bench-only stage skips (triatt_qkv.TAIL_ABL), 0 in production
 #endif
+#ifndef TAIL_PG_SEQ
+#define TAIL_PG_SEQ 0   // bench only (triatt_qkv.TAIL_PG_SEQ): a row's gate before its own strips, the base handshake order
+#endif
 
 ALWI void sigmoid_bf16_tile(uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(idst, (int)VectorMode::RC)));
@@ -166,7 +169,7 @@ void kernel_main() {
     constexpr uint32_t PAIRS = (Kt > Nt ? Kt : Nt) / 2;
     PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));   // the packer thread's SFPU address modes
     pack_reconfig_data_format(x_cb);   // x, the output and the z^T sums are all bf16
-    if (nunits) {   // row 0's gate has no projection to overlap
+    if (nunits && !TAIL_PG_SEQ) {   // row 0's gate has no projection to overlap
         cb_wait_front(g_cb, Kt);
         cb_wait_front(o_cb, Kt);
         cb_reserve_back(x_cb, Kt);
@@ -179,7 +182,16 @@ void kernel_main() {
     for (uint32_t u = 0; u < nunits; ++u) {
 #ifdef TAIL_PG
         // row u's projection, each strip beside one gate pass of row u + 1
-        const bool next = u + 1 < nunits;
+        const bool next = !TAIL_PG_SEQ && u + 1 < nunits;
+        if constexpr (TAIL_PG_SEQ) {
+            cb_wait_front(g_cb, Kt);
+            cb_wait_front(o_cb, Kt);
+            cb_reserve_back(x_cb, Kt);
+            for (uint32_t k0 = 0; k0 < Kt; k0 += 2) pg_gate<SIGPOLY>(o_cb, g_cb, x_cb, k0);
+            cb_push_back(x_cb, Kt);
+            cb_pop_front(g_cb, Kt);
+            cb_pop_front(o_cb, Kt);
+        }
         cb_wait_front(x_cb, Kt);
         if constexpr (RESID) cb_wait_front(z_cb, Nt);
         cb_reserve_back(out_cb, Nt);
