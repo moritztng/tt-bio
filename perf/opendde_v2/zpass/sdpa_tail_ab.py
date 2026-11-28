@@ -93,7 +93,7 @@ def _to_tt(t: torch.Tensor, dev):
                            device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
-def run_size(S: int, reps: int, card: int, out_t: bool, dev):
+def run_size(S: int, reps: int, card: int, out_t: bool, dev, zt_r: int = 0, k_buf: int = 0, tag: str = ""):
     H, DH, C = 16, 32, 512
     scale = 1.0 / math.sqrt(DH)
     torch.manual_seed(1000 + S)
@@ -160,6 +160,9 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev):
         ttnn.deallocate(o)
         return out_ref
 
+    ST.ZT_R_OVERRIDE = zt_r
+    ST.K_BUF_OVERRIDE = k_buf
+
     def run_tail():
         res = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out, scale, rows=S, out_t=out_t)
         assert res is not None
@@ -225,7 +228,7 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev):
     med_f = statistics.median(t_fp32)
     med_t = statistics.median(t_tail)
     rec = {
-        "S": S, "out_t": out_t, "reps": reps,
+        "S": S, "out_t": out_t, "tag": tag or f"auto(r={zt_r},kb={k_buf})", "reps": reps,
         "base_ms": round(med_b, 3), "base_min": round(min(t_base), 3),
         "fp32_ms": round(med_f, 3), "fp32_min": round(min(t_fp32), 3),
         "tail_ms": round(med_t, 3), "tail_min": round(min(t_tail), 3),
@@ -247,6 +250,7 @@ def main():
     ap.add_argument("--reps", type=int, default=7)
     ap.add_argument("--modes", default="plain,zt")
     ap.add_argument("--out", default="")
+    ap.add_argument("--also-1024-r8k2", action="store_true")
     args = ap.parse_args()
 
     card = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
@@ -265,6 +269,15 @@ def main():
                 if args.out:
                     with open(args.out, "a") as f:
                         f.write(json.dumps(rec) + "\n")
+                if args.also_1024_r8k2 and out_t and S == 1024:
+                    rec2 = run_size(S, args.reps, card, True, dev, zt_r=8, k_buf=2, tag="r8_kbuf2")
+                    rows.append(rec2)
+                    print(json.dumps(rec2), flush=True)
+                    if args.out:
+                        with open(args.out, "a") as f:
+                            f.write(json.dumps(rec2) + "\n")
+        ST.ZT_R_OVERRIDE = 0
+        ST.K_BUF_OVERRIDE = 0
 
 
 if __name__ == "__main__":
