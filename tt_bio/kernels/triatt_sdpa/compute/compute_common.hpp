@@ -1938,6 +1938,14 @@ void sdpa_inner_loop(
     const uint32_t q_per_core = iter_q_end - iter_q_start;
 
     for (uint32_t q_iter = iter_q_start; q_iter < iter_q_end; ++q_iter) {
+        TZONE("TA_ITER");  // one (batch row, q chunk) iteration, hand-offs included
+#ifdef TRIATT_ZONES
+        {
+            // the waits the stages would otherwise hide inside themselves (a second wait is free)
+            TZONE("TA_QWAIT");
+            cb_wait_front(cb_q_in, q_chunk_tiles);
+        }
+#endif
         uint32_t q_low_idx;
         uint32_t q_high_idx;
         if constexpr (sdpa_type == STANDARD) {
@@ -2028,6 +2036,12 @@ void sdpa_inner_loop(
             // windowed, ring or lightweight.
             const bool qk_mask_preload = use_provided_mask && !is_causal && sliding_window_size == 0 &&
                                          sdpa_type != RING && !lw_mask.enabled;
+#endif
+#ifdef TRIATT_ZONES
+            {
+                TZONE("TA_KWAIT");
+                cb_wait_front(cb_k_in, k_chunk_tiles);
+            }
 #endif
             {
             TZONE("TA_QK");
@@ -2190,6 +2204,12 @@ void sdpa_inner_loop(
             }
 
             // Reconfigure unpackers: srcA (context 0) = cb_v_in, srcB (context 1) = cb_qk_im (operands are swapped in matmul)
+#ifdef TRIATT_ZONES
+            {
+                TZONE("TA_VWAIT");
+                cb_wait_front(cb_v_in, v_chunk_tiles);
+            }
+#endif
             {
             TZONE("TA_PV");
             reconfig_data_format(cb_v_in, cb_qk_im);
@@ -2254,7 +2274,10 @@ void sdpa_inner_loop(
         /**
          * Performs final row-reduction on the partial sum.
          */
+        {
+        TZONE("TA_RSUM");
         matmul_reduce<Sq_chunk_t>(cb_col_identity, alias_prev_sum);
+        }
 
         /**
          * Process attention sink as a virtual K chunk.
@@ -2367,9 +2390,13 @@ void sdpa_inner_loop(
             }
         } else {
             /* cb_cur_sum = 1.0 / cb_cur_sum */
+            {
+            TZONE("TA_RECIP");
             recip_block_inplace(alias_prev_sum, Sq_chunk_t);
+            }
 
             /* cb_out_accumulate_im *= cb_cur_sum */
+            TZONE("TA_NORM");  // to the end of the iteration: normalise, pack out, pops
             pack_reconfig_data_format(cb_out);
 #ifdef GATE_EPILOGUE
             // ...and *= sigmoid(gate) in the same DST acquire. c_12 is the gate CB the reader
