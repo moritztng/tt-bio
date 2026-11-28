@@ -189,6 +189,8 @@ _PV_DST = env_int("TT_BIO_TRIATT_PV_DST", 0)
 # seed goes through SrcB with no per-subblock re-init (compute_common.hpp QK_SEED_SRCB). Bit-identical by
 # construction; only taken when the mask shares Q's data format, since it rides the matmul's SrcB unpack config.
 # Value 2 (arm `s2=_SEED_SRCB:2`) issues a tile's 16 moves from the replay buffer instead of pushing them one by one.
+# Value 3 (arm `s4=_SEED_SRCB:3`) steps the mask tiles of a subblock row inside the Tensix, one TRISC round trip
+# a row instead of one a tile; value 4 is 2 and 3 together.
 _SEED_SRCB = env_int("TT_BIO_TRIATT_SEED_SRCB", 0)
 
 # PROBE, never a shipped knob (ab.py arm `subpt=_SUBEXP_PT:1`): the SUBEXP stage's exponential issued by the

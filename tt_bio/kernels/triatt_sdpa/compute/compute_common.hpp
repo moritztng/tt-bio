@@ -1498,6 +1498,10 @@ ALWI void project_into(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32
 // tile is one UNPACR into SrcB under the matmul's own unpack configuration (the mask shares Q's data format,
 // the host checks it), and 16 MOVB2D carry it to DST. Nothing is re-programmed, the transposing SrcA path is
 // not touched, and the values are the stock seed's: same tile, same DST rows, before the same MVMULs.
+// Values of the switch: 1 the seed above; 2 its moves replayed (S2); 3 its tiles stepped inside the Tensix (S4);
+// 4 both.
+#define SEED_REPLAY_MOVES (QK_SEED_SRCB == 2 || QK_SEED_SRCB == 4)
+#define SEED_STEP_TILES (QK_SEED_SRCB >= 3)
 #ifdef TRISC_UNPACK
 inline void seed_unpack_srcb(uint32_t cb, uint32_t tile_index) {
     using namespace ckernel;
@@ -1516,6 +1520,44 @@ inline void seed_unpack_srcb(uint32_t cb, uint32_t tile_index) {
     t6_semaphore_get(semaphore::UNPACK_SYNC);
     switch_config_context(unp_cfg_context);
 }
+#if SEED_STEP_TILES
+// S4 (_SEED_SRCB=3, or 4 with the replayed moves): one TRISC round trip a subblock row instead of one a tile.
+// The first mask tile's address goes into the context's SrcB base register as above; the tiles behind it are
+// reached the way the matmul reaches its own (llk_unpack_AB_matmul.h), by stepping that register one tile on
+// inside the Tensix. TILE_SIZE_B is unpacker 1's tile size, and the mask shares Q's format.
+inline void seed_unpack_srcb_row(uint32_t cb, uint32_t tile_index, uint32_t count) {
+    using namespace ckernel;
+    using namespace ckernel::unpacker;
+    const uint32_t operand_id = get_operand_id(cb);
+    const uint32_t address = get_local_cb_interface(operand_id).fifo_rd_ptr - 1 +
+                             get_local_cb_interface(operand_id).fifo_page_size * tile_index;
+    auto cfg = get_cfg_pointer();
+    wait_for_next_context(2);
+    cfg[(unp_cfg_context == 0) ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_cntx1_address_ADDR32] =
+        address;
+    semaphore_post(semaphore::UNPACK_SYNC);
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+    for (uint32_t c = 0; c < count; c++) {
+        TTI_UNPACR(SrcB, 0, 0, 0, 0, 1 /*OvrdThreadId*/, 1 /*Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        if (c + 1 < count) {
+            if (unp_cfg_context == 0) {
+                TTI_RDCFG(p_gpr_unpack::TMP0, THCON_SEC1_REG3_Base_address_ADDR32);
+                TTI_ADDDMAREG(0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TILE_SIZE_B);
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+                TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC1_REG3_Base_address_ADDR32);
+            } else {
+                TTI_RDCFG(p_gpr_unpack::TMP0, THCON_SEC1_REG3_Base_cntx1_address_ADDR32);
+                TTI_ADDDMAREG(0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TILE_SIZE_B);
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+                TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC1_REG3_Base_cntx1_address_ADDR32);
+            }
+            TTI_NOP;  // the WRCFG takes two cycles
+        }
+    }
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    switch_config_context(unp_cfg_context);
+}
+#endif
 #endif
 #ifdef TRISC_MATH
 inline void seed_addrmod_init() {
@@ -1545,7 +1587,7 @@ inline void seed_moves() {
     TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 56, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 56);
     TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 60, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 60);
 }
-#if QK_SEED_SRCB >= 2
+#if SEED_REPLAY_MOVES
 // S2 (_SEED_SRCB=2): the 16 moves are recorded once a stage call in the SFPU half of the math thread's replay
 // buffer (slots 0-15; the matmul owns 16-31, this stage runs no SFPU op, and the SUBEXP stage's exp_tile_init
 // re-records all 32 before it replays any), so a tile's seed is 4 instruction pushes from the TRISC, not 19.
@@ -1562,7 +1604,7 @@ inline void seed_srcb_to_dst(uint32_t dst_tile) {
     // INSTRUMENT (TT_BIO_TRIATT_ABLATE=SEEDNOMOVE), wrong values on purpose: the seed keeps its unpack and the
     // SrcB valid/clear handshake and drops the 16 moves. s1 minus this arm is what the moves cost on the
     // stage's critical path, the ceiling of any seed that needs no moves.
-#elif QK_SEED_SRCB >= 2
+#elif SEED_REPLAY_MOVES
     lltt::replay(0, 16);
 #else
     seed_moves();
@@ -1604,7 +1646,7 @@ ALWI void matmul_blocks(
 #if defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB)
     if (preload_mask) {
         MATH((seed_addrmod_init()));
-#if QK_SEED_SRCB >= 2
+#if SEED_REPLAY_MOVES
         MATH((seed_replay_init()));
 #endif
     }
@@ -1645,8 +1687,13 @@ ALWI void matmul_blocks(
                                                       in1_subblock * subblock_w;
                 [[maybe_unused]] uint32_t sd = 0;
                 for (uint32_t r = 0; r < subblock_h; r++) {
+#if SEED_STEP_TILES
+                    UNPACK((seed_unpack_srcb_row(mask_cb, sm0 + r * N, subblock_w)));
+#endif
                     for (uint32_t c = 0; c < subblock_w; c++) {
+#if !SEED_STEP_TILES
                         UNPACK((seed_unpack_srcb(mask_cb, sm0 + r * N + c)));
+#endif
                         MATH((seed_srcb_to_dst(sd)));
                         sd++;
                     }
