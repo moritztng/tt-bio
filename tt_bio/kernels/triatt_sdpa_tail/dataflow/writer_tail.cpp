@@ -192,7 +192,8 @@ void kernel_main() {
             }
 #endif
             const uint32_t row_base = get_read_ptr(cb_z_out);
-            for (uint32_t m = 0; m < valid_q_tiles; ++m) {
+            // TAIL_ABL 128: skip the L1 transpose copy, 64: skip the z^T DRAM packets (bench only).
+            for (uint32_t m = 0; m < ((TAIL_ABL & 128) ? 0 : valid_q_tiles); ++m) {
                 const uint32_t src_tile = row_base + m * tb;
                 const uint32_t dst_m = t_base + m * (32 * 2 * SEG) + r * ROW;
                 for (uint32_t q = 0; q < 32; ++q) {
@@ -236,7 +237,7 @@ void kernel_main() {
                 uint32_t page = base_page;
                 const uint32_t total_q = valid_q_tiles * 32;
                 uint32_t sq = t_base;
-                for (uint32_t qi = 0; qi < total_q; ++qi, sq += 2 * SEG) {
+                for (uint32_t qi = 0; qi < ((TAIL_ABL & 64) ? 0 : total_q); ++qi, sq += 2 * SEG) {
                     const uint64_t dst = const_bank ? far : zout_acc.get_noc_addr(page);
                     if constexpr (R == 16) {
 #ifdef ARCH_BLACKHOLE
