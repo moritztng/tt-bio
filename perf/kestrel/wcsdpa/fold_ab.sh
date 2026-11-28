@@ -39,7 +39,7 @@ for arm in base on on base; do
   i=$((i+1))
   (
     [ $arm = on ] && export "${ONV[@]}"
-    echo "arm $i $arm $(PYTHONPATH=$T timeout 120 $PY -c 'import tt_bio.triatt_sdpa as m; print("switches seed_srcb", m._SEED_SRCB, "subexp_split", m._SUBEXP_SPLIT, "streaming", m._STREAMING)' 2>/dev/null | tail -1) $(date -u +%FT%TZ)"
+    echo "arm $i $arm $(PYTHONPATH=$T timeout 120 $PY -c 'import tt_bio.triatt_sdpa as m; print("switches seed_srcb", m._SEED_SRCB, "subexp_split", m._SUBEXP_SPLIT, "streaming", m._STREAMING, "fast_read", m._FAST_READ)' 2>/dev/null | tail -1) $(date -u +%FT%TZ)"
     cd $K/fairgpu/inputs/inputs && PYTHONPATH=$T TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:kestrel-wc-sdpa \
       timeout ${ARM_TO:-$((WIN * 3 / 8))} $PY $T/perf/mol1/fair/run.py --model kestrel --input "$IN" --size "$SZ" --chips $C --part p300c \
       --firmware "$fw" --rounds $R --out "$O/a$i-$arm" --frozen-msa --checkpoint $CK --stream --arm normal \

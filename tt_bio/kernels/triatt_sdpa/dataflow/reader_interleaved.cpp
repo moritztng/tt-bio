@@ -277,7 +277,13 @@ void kernel_main() {
     constexpr uint32_t q_num_subblocks = Sq_chunk_t / qk_subblock_h;
     constexpr bool use_q_subblock_push = (q_num_subblocks > 1);
 
+#ifdef TRIATT_FAST_READ
+    // BH 110-core get_barrier_read_threshold() truncates to 2 tiles, serializing K/V into 8-16 barriers.
+    // 64 tiles matches read_chunk_for_forwarding's single-barrier K/V reads while bounding mask preload.
+    constexpr uint32_t barrier_threshold = 64;
+#else
     constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();
+#endif
 
     const auto q_reader = TensorAccessor(q_args, q_addr, q_tile_bytes);
     const auto k_reader = TensorAccessor(k_args, k_addr, k_tile_bytes);
@@ -710,6 +716,32 @@ void kernel_main() {
                         // when NOC writes are in-flight).
                         if constexpr (use_q_subblock_push) {
                             if (k_chunk == 0) {
+#ifdef TRIATT_FAST_READ
+                                // Push the first Q subblock so compute starts row 0 immediately, then burst
+                                // the remaining rows in one pipelined read (1 barrier instead of q_num_subblocks-1).
+                                read_q_subblock<q_tile_bytes>(
+                                    q_reader,
+                                    cb_q_in,
+                                    q_read_tile_id,
+                                    0,
+                                    qk_subblock_h,
+                                    q_row_tile_count,
+                                    DHt,
+                                    DHt,
+                                    barrier_threshold);
+                                if constexpr (Sq_chunk_t > qk_subblock_h) {
+                                    read_q_subblock<q_tile_bytes>(
+                                        q_reader,
+                                        cb_q_in,
+                                        q_read_tile_id,
+                                        qk_subblock_h,
+                                        Sq_chunk_t - qk_subblock_h,
+                                        q_row_tile_count,
+                                        DHt,
+                                        DHt,
+                                        barrier_threshold);
+                                }
+#else
                                 for (uint32_t q_sub = 0; q_sub < q_num_subblocks; ++q_sub) {
                                     read_q_subblock<q_tile_bytes>(
                                         q_reader,
@@ -722,6 +754,7 @@ void kernel_main() {
                                         DHt,
                                         barrier_threshold);
                                 }
+#endif
                             }
                         }
 
