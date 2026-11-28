@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: (c) 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Card-free unit tests for triatt_sdpa_tail planning and lever gating."""
+
+import pytest
+
+pytest.importorskip("ttnn")
+from tt_bio import opendde, tenstorrent as TT, triatt_sdpa_tail as ST  # noqa: E402
+
+
+def test_rect_groups_disjoint_96():
+    for grid in ((10, 10), (11, 10), (13, 10)):
+        groups = ST.rect_groups(grid)
+        assert len(groups) == 6
+        seen = set()
+        for coords, (x0, y0, x1, y1) in groups:
+            assert len(coords) == 16
+            assert (x1 - x0 + 1) * (y1 - y0 + 1) == 16
+            for x, y in coords:
+                assert x0 <= x <= x1 and y0 <= y <= y1
+                assert 0 <= x < grid[0] and 0 <= y < grid[1]
+                assert (x, y) not in seen
+                seen.add((x, y))
+        assert len(seen) == 96
+    assert ST.rect_groups((8, 8)) == []
+    assert ST.rect_groups((9, 10)) == []
+
+
+def test_plan_chunks_and_batch_split():
+    assert ST.plan_chunks(256, 256) == (256, 256, 6, 1)
+    assert ST.plan_chunks(512, 512) == (256, 512, 3, 2)
+    assert ST.plan_chunks(1024, 1024) == (192, 1024, 1, 6)
+    assert ST.plan_chunks(128, 128) == (128, 128, 6, 1)
+    assert ST.plan_chunks(32, 32) is None
+    assert ST.plan_chunks(1056, 1056) is None
+    assert ST.plan_chunks(250, 250) is None
+
+    for B, pf in ((256, 6), (512, 3), (1024, 1)):
+        ranges = ST._split_mult8(B, pf)
+        assert len(ranges) == pf
+        assert ranges[0][0] == 0 and ranges[-1][1] == B
+        for i, (a, b) in enumerate(ranges):
+            assert a < b and (b - a) % 8 == 0
+            if i > 0:
+                assert ranges[i - 1][1] == a
+
+
+def test_lever_registered_and_default_off():
+    assert "triatt_sdpa_tail" in TT.LEVERS
+    assert "triatt_sdpa_tail" in TT.UNGRADED_LEVERS
+    assert "triatt_sdpa_tail" not in TT.NORMAL_LEVERS
+    assert "triatt_sdpa_tail" not in TT.FAST_LEVERS
+    assert "triatt_sdpa_tail" not in opendde.BH_NORMAL_LEVERS
+    assert "triatt_sdpa_tail" not in opendde.WH_FAST_LEVERS
