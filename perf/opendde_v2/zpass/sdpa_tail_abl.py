@@ -48,7 +48,7 @@ def _to_tt(t: torch.Tensor, dev):
                            device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
 
-def run_size(S: int, reps: int, card: int, dev):
+def run_size(S: int, reps: int, card: int, dev, zt: bool = False):
     H, DH, C = 16, 32, 512
     scale = 1.0 / math.sqrt(DH)
     torch.manual_seed(1000 + S)
@@ -81,10 +81,10 @@ def run_size(S: int, reps: int, card: int, dev):
         triatt_qkv.gated_out_proj(o, g_d, wo_d, ckc_tail, resid=z_out)
         ttnn.deallocate(o)
 
-    def make_abl(abl: int):
+    def make_abl(abl: int, out_t: bool = False):
         def fn():
             ST.TAIL_ABL = abl
-            res = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out, scale, rows=S, out_t=False)
+            res = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out, scale, rows=S, out_t=out_t)
             assert res is not None
         return fn
 
@@ -100,12 +100,20 @@ def run_size(S: int, reps: int, card: int, dev):
         ("abl2_plus_mm_rne", make_abl(2)),
         ("abl0_full", make_abl(0)),
     ]
+    if zt:  # where the z^T output's cost over plain sits: L1 transpose copy (128) vs DRAM packets (64)
+        arms = [
+            ("abl0_plain", make_abl(0)),
+            ("zt_abl192_no_copy_no_write", make_abl(192, True)),
+            ("zt_abl64_copy_only", make_abl(64, True)),
+            ("zt_abl128_write_only", make_abl(128, True)),
+            ("zt_abl0_full", make_abl(0, True)),
+        ]
     # Warmup all arms
     for _name, fn in arms:
         fn()
         ttnn.synchronize_device(dev)
 
-    out = {"S": S, "reps": reps, "arms": {}}
+    out = {"S": S, "zt": zt, "reps": reps, "arms": {}}
     for name, fn in arms:
         med, mn, clk = _time(card, fn, reps)
         out["arms"][name] = {"med_ms": med, "min_ms": mn, "aiclk": clk}
@@ -121,13 +129,14 @@ def main():
     ap.add_argument("--sizes", default="256,512,1024")
     ap.add_argument("--reps", type=int, default=4)
     ap.add_argument("--out", default="")
+    ap.add_argument("--zt", action="store_true", help="z^T output arms instead of the plain stage arms")
     args = ap.parse_args()
     card = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     dev = TT.get_device()
     levers = TT.model_levers(opendde.BH_NORMAL_LEVERS)
     with TT.lever_scope(levers):
         for s_str in args.sizes.split(","):
-            rec = run_size(int(s_str), args.reps, card, dev)
+            rec = run_size(int(s_str), args.reps, card, dev, args.zt)
             print(json.dumps(rec), flush=True)
             if args.out:
                 with open(args.out, "a") as f:
