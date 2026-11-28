@@ -90,6 +90,9 @@ def _packed_identity_scalar():
     return (0x3F80 << 16) | 0x3F80
 
 
+Q_BUFFER_FLOOR = 1
+
+
 def plan(q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split=None,
          kv_buffer_factor=2, rows=None, boxes=None):
     """Everything the descriptor needs, derived exactly as the factory derives it.
@@ -139,7 +142,10 @@ def plan(q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split
     if boxes is not None:
         assert len(boxes) <= num_cores, (len(boxes), num_cores)
         q_per_core = max(b[5] - b[4] for b in boxes)
-    q_buffer_factor = 2 if q_per_core > 1 else 1
+    # Q_BUFFER_FLOOR = 2 (set by tt_bio.triatt_sdpa._Q_BUF2, an A/B switch) double-buffers Q even when a core has
+    # one q chunk per (batch, head): the core still iterates over many of those, and with room for one chunk the
+    # reader cannot fetch the next Q until the compute kernel pops this one, so every iteration opens on a wait.
+    q_buffer_factor = 2 if (q_per_core > 1 or Q_BUFFER_FLOOR > 1) else 1
 
     math_fidelity, math_approx, fp32_dest_acc, dst_full_sync = ckc
     dst_size = 4 if fp32_dest_acc else 8
