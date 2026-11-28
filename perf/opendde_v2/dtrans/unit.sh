@@ -10,7 +10,7 @@ echo "waiter pid $$ card $C tree $(cat $T/.sha 2>/dev/null) $(date -u +%FT%TZ)"
 busy() { $B active $C --except $O_ >/dev/null || fuser /dev/tenstorrent/$C >/dev/null 2>&1; }
 while :; do
   s=$($B add $O_ $C ${DUR:-1800} --note "wc-dtrans gres block + bf16 gate + qkvg block unit" | cut -d' ' -f1)
-  [ -n "$s" ] || { echo "book.py add failed"; exit 2; }
+  [ -n "$s" ] || { echo "book.py add refused $(date -u +%FT%TZ), retry"; sleep 60; continue; }  # a cardblock is transient
   [ $(date -u +%s) -ge $s ] && ! busy && break
   echo "wait card $C $(date -u +%FT%TZ): booking $(date -u -d @$s +%FT%TZ)"; sleep 60
 done
