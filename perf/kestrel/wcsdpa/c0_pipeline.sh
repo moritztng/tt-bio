@@ -116,6 +116,7 @@ env_map = {
     "_FAST_READ": "TT_BIO_TRIATT_FAST_READ",
     "_SEED_SRCB": "TT_BIO_TRIATT_SEED_SRCB",
     "_SUBEXP_SPLIT": "TT_BIO_TRIATT_SUBEXP_SPLIT",
+    "_PACK_GRID": "TT_BIO_TRIATT_PACK_GRID",
 }
 cands = [
     r for r in rows
@@ -158,7 +159,7 @@ for arm in base on on base; do
   [ -e "$OUT_AB/STOP_FOLD" ] && { say "step2 stopped by STOP_FOLD before arm $i"; break; }
   (
     [ "$arm" = on ] && export "${ONV[@]}"
-    sw=$(PYTHONPATH=$T timeout 120 "$PY" -c 'import tt_bio.triatt_sdpa as m; print("switches seed_srcb", m._SEED_SRCB, "subexp_split", m._SUBEXP_SPLIT, "streaming", m._STREAMING, "fast_read", m._FAST_READ)' 2>/dev/null | tail -1)
+    sw=$(PYTHONPATH=$T timeout 120 "$PY" -c 'import tt_bio.triatt_sdpa as m; print("switches seed_srcb", m._SEED_SRCB, "subexp_split", m._SUBEXP_SPLIT, "streaming", m._STREAMING, "fast_read", m._FAST_READ, "pack_grid", m._PACK_GRID)' 2>/dev/null | tail -1)
     echo "$(date -u +%FT%TZ) arm $i $arm $sw" >> "$OUT_FOLD/ab.log"
     cd "$K/fairgpu/inputs/inputs" && PYTHONPATH=$T \
       timeout 1320 "$PY" "$T/perf/mol1/fair/run.py" --model kestrel --input k1024_7wux.json --size 1024 \

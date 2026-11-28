@@ -1816,6 +1816,111 @@ SDPA_NOINLINE void sub_exp_block_bcast_cols_nosum(
     PACK((llk_pack_relu_config(ReluType::NO_RELU)));
 }
 
+#if TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12
+#ifdef TRISC_PACK
+inline void st_pack_wait_for_math_sfpu() {
+    using namespace ckernel;
+    // tile_regs_commit() posts MATH_PACK with <p_stall::MATH | p_stall::WAIT_SFPU>, so waiting
+    // here on STALL_TDMA|STALL_SFPU|STALL_CFG guarantees SUB has committed to our DST half before
+    // SFPU touches it — eliminating the per-tile STALLWAIT(STALL_SFPU, MATH) inside stock
+    // exp_packthread_tile that serialized SFPU behind TRISC_MATH's FPU on the opposite DST half.
+    TTI_SEMWAIT(
+        p_stall::STALL_TDMA | p_stall::STALL_SFPU | p_stall::STALL_CFG,
+        semaphore::t6_sem(semaphore::MATH_PACK),
+        p_stall::STALL_ON_ZERO);
+}
+inline void st_pack_exp_addrmod_init() {
+    using namespace ckernel;
+    addr_mod_t {
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 2},
+    }.set(ADDR_MOD_7);
+}
+inline void st_pack_exp_run_range(uint32_t j_start, uint32_t j_end) {
+    using namespace ckernel;
+    // Uses the 32-inst fast_and_approx exp replay buffer programmed once by exp_packthread_tile_init
+    // and ADDR_MOD_7 hoisted once at q==1. DEST_TARGET_REG_CFG_MATH_Offset is in THREAD_CFGREG (per-TRISC).
+    const uint32_t base = get_dest_buffer_base();
+    for (uint32_t j = j_start; j < j_end; ++j) {
+        if (j > j_start) {
+            TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+        }
+        TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, (j << 6) + base);
+        lltt::replay(0, 32);
+        lltt::replay(0, 32);
+        TTI_SFPNOP;
+        TTI_SFPSHFT2(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+        TTI_SFPNOP;
+        TTI_SFPSHFT2(p_sfpu::LREG3, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+    }
+}
+#endif
+
+// Overlapped pack-thread EXP + deferred ZERO_RELU + optional 4+4 EXP/PACK pipelining (TRIATT_STREAMING 11/12).
+template <uint32_t scale_fp32, bool blocked_pack, bool pipe4>
+SDPA_NOINLINE void sub_exp_block_bcast_cols_fast(
+    uint32_t inout_cb,
+    uint32_t max_cb,
+    uint32_t cols_in_row,
+    uint32_t q_subblock,
+    uint32_t global_col_base,
+    uint32_t sbw) {
+    sub_bcast_cols_init_short_custom(inout_cb, max_cb, sbw);
+    cb_wait_front(max_cb, q_subblock + 1);
+
+    tile_regs_acquire();
+    sub_tiles_bcast_cols_custom(inout_cb, max_cb, q_subblock * cols_in_row + global_col_base, q_subblock, 0, sbw);
+    tile_regs_commit();
+
+    PACK((st_pack_wait_for_math_sfpu()));
+    const uint32_t out_base = q_subblock * cols_in_row + global_col_base;
+    if constexpr (pipe4) {
+        const uint32_t half = sbw >> 1;
+        PACK((st_pack_exp_run_range(0, half)));
+        // ZERO_RELU runs on CFG while SFPU executes EXP(0..half-1), hiding previous QK pack drain.
+        PACK((llk_pack_relu_config(ReluType::ZERO_RELU)));
+        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU | p_stall::CFGEXU));
+        if constexpr (blocked_pack) {
+            pack_tile<true>(0, inout_cb, out_base);
+        } else {
+#pragma GCC unroll 1
+            for (uint32_t j = 0; j < half; ++j) {
+                pack_tile<true>(j, inout_cb, out_base + j);
+            }
+        }
+        PACK((st_pack_exp_run_range(half, sbw)));
+        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+        if constexpr (blocked_pack) {
+            pack_tile<true>(half, inout_cb, out_base + half);
+        } else {
+#pragma GCC unroll 1
+            for (uint32_t j = half; j < sbw; ++j) {
+                pack_tile<true>(j, inout_cb, out_base + j);
+            }
+        }
+    } else {
+        PACK((st_pack_exp_run_range(0, sbw)));
+        PACK((llk_pack_relu_config(ReluType::ZERO_RELU)));
+        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU | p_stall::CFGEXU));
+        if constexpr (blocked_pack) {
+            pack_tile<true>(0, inout_cb, out_base);
+        } else {
+#pragma GCC unroll 1
+            for (uint32_t j = 0; j < sbw; ++j) {
+                pack_tile<true>(j, inout_cb, out_base + j);
+            }
+        }
+    }
+    tile_regs_release();
+
+    PACK((llk_pack_relu_config(ReluType::NO_RELU)));
+}
+#endif
+
 template <
     uint32_t Sq_chunk_t,
     uint32_t Sk_chunk_t,
@@ -1854,6 +1959,9 @@ void sdpa_triatt_streaming(
     constexpr bool reduce_trigger = (TRIATT_STREAMING >= 2) && (kt_blocks >= 4) && ((Sk_chunk_t % 2) == 0);
     constexpr bool st_no_l1acc_sum = (TRIATT_STREAMING >= 5) && (vDHt == 1);
     constexpr bool st_elwadd_rsum = (TRIATT_STREAMING >= 8) && st_no_l1acc_sum && ((Sk_chunk_t % 2) == 0);
+    constexpr bool st_fast_pack_exp = (TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12) && st_no_l1acc_sum;
+    constexpr bool st_pack_exp_pipe4 = (TRIATT_STREAMING == 11) && st_fast_pack_exp && (sbw >= 4) && ((sbw % 2) == 0);
+    constexpr uint32_t qk_pack_w = st_pack_exp_pipe4 ? (sbw >> 1) : sbw;
     constexpr uint32_t stx_math_tiles_cfg =
         (TRIATT_STREAMING == 3) ? 3u :
         (TRIATT_STREAMING == 4) ? 4u :
@@ -1868,7 +1976,7 @@ void sdpa_triatt_streaming(
     if constexpr (!st_no_l1acc_sum) {
         cb_reserve_back(cb_sum_B, Sq_chunk_t);
     }
-    PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, sbw)));
+    PACK((llk_pack_mop_config<false, false, false>(cb_qkt_im, qk_pack_w)));
     cb_wait_front(cb_kt_in, DHt * Sk_chunk_t);
 
     // ========== PHASE 1: Row-pipelined QK (with SrcB mask seed) + SUBEXP (pack-thread exp) + MAX ==========
@@ -1887,6 +1995,11 @@ void sdpa_triatt_streaming(
 #endif
         if (q == 1) {
             exp_packthread_tile_init<true, true, scale_fp32, InputClamping::None>();
+#if TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12
+            if constexpr (st_fast_pack_exp) {
+                PACK((st_pack_exp_addrmod_init()));
+            }
+#endif
 #if STX_SPLIT_EXP
             PACK((stx_pack_give_sfpu()));
 #endif
@@ -1894,6 +2007,12 @@ void sdpa_triatt_streaming(
 
         for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
             if (q > 0) {
+#if TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12
+                if constexpr (st_fast_pack_exp) {
+                    sub_exp_block_bcast_cols_fast<scale_fp32, true /*blocked_pack*/, st_pack_exp_pipe4>(
+                        cb_qkt_im, cb_max_B, Sk_chunk_t, q - 1, kt * sbw, sbw);
+                } else
+#endif
                 if constexpr (st_no_l1acc_sum) {
                     sub_exp_block_bcast_cols_nosum<scale_fp32, true /*blocked_pack*/, stx_math_tiles>(
                         cb_qkt_im, cb_max_B, Sk_chunk_t, q - 1, kt * sbw, sbw);
@@ -1934,6 +2053,9 @@ void sdpa_triatt_streaming(
 
             tile_regs_wait();
             pack_tile<true>(0, cb_qkt_im, mask_off);
+            if constexpr (st_pack_exp_pipe4) {
+                pack_tile<true>(qk_pack_w, cb_qkt_im, mask_off + qk_pack_w);
+            }
             if constexpr (reduce_trigger) {
                 if (kt == kt_blocks - 1) {
                     PACK((t6_semaphore_post<p_stall::NONE>(semaphore::FPU_SFPU)));
@@ -1949,7 +2071,7 @@ void sdpa_triatt_streaming(
         reduce_c_row_group<cb_qkt_im, cb_identity_scale_in, Sk_chunk_t>(
             cb_max_B, cb_max_B, q, false /*do_eltwise_max*/, 1, Sk_chunk_t, reduce_trigger);
         cb_push_back(cb_max_B, 1);
-        PACK((llk_pack_mop_config<false, false, false>(cb_max_B, sbw)));
+        PACK((llk_pack_mop_config<false, false, false>(cb_max_B, qk_pack_w)));
     }
 
 #if STX_SPLIT_EXP
@@ -1989,6 +2111,12 @@ void sdpa_triatt_streaming(
     for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
         pv_ran_last = false;
         // Pack-thread exp writes row Sq-1; rows 0..Sq-2 are already finalized in L1 after Phase 1's cur.max push.
+#if TRIATT_STREAMING == 11 || TRIATT_STREAMING == 12
+        if constexpr (st_fast_pack_exp) {
+            sub_exp_block_bcast_cols_fast<scale_fp32, false /*blocked_pack*/, st_pack_exp_pipe4>(
+                cb_qkt_im, cb_max_B, Sk_chunk_t, Sq_chunk_t - 1, kt * sbw, sbw);
+        } else
+#endif
         if constexpr (st_no_l1acc_sum) {
             sub_exp_block_bcast_cols_nosum<scale_fp32, false /*blocked_pack*/, 0>(
                 cb_qkt_im, cb_max_B, Sk_chunk_t, Sq_chunk_t - 1, kt * sbw, sbw);
