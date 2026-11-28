@@ -1613,6 +1613,10 @@ void sdpa_ring_v2(
 // Lever ST (tt_bio.triatt_sdpa._STREAMING): Blackhole streaming SDPA for single-K-chunk triangle attention
 // with persistent-mask SrcB seeding, row-pipelined QK/SUBEXP overlap, full-row PV overlap in Phase 2 (no
 // K-split L1-acc, bit-exact K accumulation order), and batched fused normalization.
+// Lever STX (TRIATT_STREAMING >= 3): balances Phase 1 between MATH and PACK by running M = (3 or 4) of the
+// 8 exponentials on TRISC_MATH (via slots 0..15, disjoint from matmul's 16..31) and 8-M on TRISC_PACK,
+// synchronized with PACK_DONE (math->pack) and UNPACK_OPERAND_SYNC (pack->math) so FPU_SFPU stays free for
+// reduce_trigger. Phase 2 stays 0/8 on PACK because PV fills MATH.
 // Preconditions (enforced on host): k_num_chunks == 1, Sq_chunk_t >= 2, qk_subblock_h == 1,
 // Sk_chunk_t % qkt_subblock_w == 0, uniform bf16, cb_identity_scale_in / cb_col_identity / cb_mask_in fronted.
 constexpr uint32_t st_valid_granularity(uint32_t n, uint32_t max_g) {
@@ -1622,6 +1626,133 @@ constexpr uint32_t st_valid_granularity(uint32_t n, uint32_t max_g) {
     }
     return g > 0 ? g : 1;
 }
+
+#if TRIATT_STREAMING >= 3
+#ifdef TRISC_MATH
+inline void stx_sem_init() {
+    using namespace ckernel;
+    TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::PACK_DONE));
+    TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC));
+}
+inline void stx_math_take_sfpu() {
+    using namespace ckernel;
+    TTI_SEMWAIT(
+        p_stall::STALL_SFPU | p_stall::STALL_SYNC,
+        semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC),
+        p_stall::STALL_ON_ZERO);
+    TTI_SEMGET(semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC));
+}
+inline void stx_math_give_sfpu() {
+    using namespace ckernel;
+    TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::WAIT_SFPU);
+    TTI_SEMPOST(semaphore::t6_sem(semaphore::PACK_DONE));
+}
+inline void stx_math_exp_replay_init() {
+    using namespace ckernel;
+    // 16-inst fast_and_approx exp replay in TRISC_MATH slots 0..15 (matmul_block_no_mop owns 16..31).
+    // Shared SFPU constants (LREG12/13/14) and macro registers are programmed once by exp_packthread_tile_init.
+    load_replay_buf(0, 16, [] {
+        TTI_SFPLOADMACRO(0, 0, ADDR_MOD_7, 0);
+        TTI_SFPSHFT2(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+        TTI_SFPLOADMACRO(1, 0, ADDR_MOD_7, 0);
+        TTI_SFPSHFT2(p_sfpu::LREG3, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+        TTI_SFPLOADMACRO(2, 0, ADDR_MOD_7, 0);
+        TTI_SFPSHFT2(p_sfpu::LREG0, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+        TTI_SFPLOADMACRO(3, 0, ADDR_MOD_7, 0);
+        TTI_SFPSHFT2(p_sfpu::LREG1, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+        TTI_SFPLOADMACRO(0, 0, ADDR_MOD_7, 0);
+        TTI_SFPSHFT2(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+        TTI_SFPLOADMACRO(1, 0, ADDR_MOD_7, 0);
+        TTI_SFPSHFT2(p_sfpu::LREG3, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+        TTI_SFPLOADMACRO(2, 0, ADDR_MOD_7, 0);
+        TTI_SFPSHFT2(p_sfpu::LREG0, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+        TTI_SFPLOADMACRO(3, 0, ADDR_MOD_7, 0);
+        TTI_SFPSHFT2(p_sfpu::LREG1, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    });
+}
+inline void stx_math_exp_tile(const uint32_t dst_idx) {
+    using namespace ckernel;
+    _llk_math_eltwise_unary_sfpu_start_<DST_SYNC_MODE>(dst_idx);
+    addr_mod_t {
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 2},
+    }.set(ADDR_MOD_7);
+    lltt::replay(0, 16);
+    lltt::replay(0, 16);
+    lltt::replay(0, 16);
+    lltt::replay(0, 16);
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(p_sfpu::LREG3, p_sfpu::LREG14, p_sfpu::LREG4, 5);
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    _llk_math_eltwise_unary_sfpu_done_();
+}
+#endif
+#ifdef TRISC_PACK
+inline void stx_pack_take_sfpu() {
+    using namespace ckernel;
+    TTI_SEMWAIT(
+        p_stall::STALL_SFPU | p_stall::STALL_SYNC,
+        semaphore::t6_sem(semaphore::PACK_DONE),
+        p_stall::STALL_ON_ZERO);
+    TTI_SEMGET(semaphore::t6_sem(semaphore::PACK_DONE));
+}
+inline void stx_pack_give_sfpu() {
+    using namespace ckernel;
+    TTI_STALLWAIT(p_stall::STALL_PACK | p_stall::STALL_SYNC, p_stall::WAIT_SFPU);
+    TTI_SEMPOST(semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC));
+}
+#endif
+
+template <uint32_t scale_fp32, uint32_t math_exp_tiles>
+SDPA_NOINLINE void sub_exp_block_bcast_cols_split(
+    uint32_t inout_cb,
+    uint32_t max_cb,
+    uint32_t reduce_cb,
+    uint32_t cols_in_row,
+    uint32_t q_subblock,
+    uint32_t global_col_base,
+    uint32_t sbw) {
+    sub_bcast_cols_init_short_custom(inout_cb, max_cb, sbw);
+    PACK((llk_pack_relu_config(ReluType::ZERO_RELU)));
+    cb_wait_front(max_cb, q_subblock + 1);
+
+    tile_regs_acquire();
+    sub_tiles_bcast_cols_custom(inout_cb, max_cb, q_subblock * cols_in_row + global_col_base, q_subblock, 0, sbw);
+    MATH((stx_math_take_sfpu()));
+    for (uint32_t j = 0; j < math_exp_tiles; ++j) {
+        MATH((stx_math_exp_tile(j)));
+    }
+    MATH((stx_math_give_sfpu()));
+    tile_regs_commit();
+
+    tile_regs_wait();
+    PACK((stx_pack_take_sfpu()));
+    for (uint32_t j = math_exp_tiles; j < sbw; ++j) {
+        exp_packthread_tile<true, true, false, false, InputClamping::None, 32>(j, (int)VectorMode::None);
+    }
+    PACK((stx_pack_give_sfpu()));
+
+    pack_tile<true>(0, inout_cb, q_subblock * cols_in_row + global_col_base);
+    PACK((llk_pack_mop_config<false, false, false>(reduce_cb, 1)));
+    PACK((llk_pack_reconfig_l1_acc(global_col_base > 0 ? 1 : 0)));
+#pragma GCC unroll 1
+    for (uint32_t j = 0; j < sbw; ++j) {
+        pack_tile<true>(j, reduce_cb, q_subblock);
+        if (global_col_base == 0 && j == 0) {
+            PACK((llk_pack_reconfig_l1_acc(1)));
+        }
+    }
+    tile_regs_release();
+
+    PACK((llk_pack_relu_config(ReluType::NO_RELU)));
+    PACK((llk_pack_mop_config<false, false, false>(reduce_cb, sbw)));
+    PACK((llk_pack_reconfig_l1_acc(0)));
+}
+#endif
 
 template <
     uint32_t Sq_chunk_t,
@@ -1659,6 +1790,11 @@ void sdpa_triatt_streaming(
     // reduce_trigger needs >= 4 subblocks so MATH's tile_regs_acquire on kt>=2 guarantees cols 0..Sk/2-1
     // are packed in L1 before UNPACK starts the first half of reduce_block_max_row_runtime.
     constexpr bool reduce_trigger = (TRIATT_STREAMING >= 2) && (kt_blocks >= 4) && ((Sk_chunk_t % 2) == 0);
+#if TRIATT_STREAMING >= 3
+    constexpr uint32_t stx_math_tiles_raw = (TRIATT_STREAMING == 3) ? 3u : 4u;
+    constexpr uint32_t stx_math_tiles = (stx_math_tiles_raw < sbw) ? stx_math_tiles_raw : (sbw / 2u);
+    MATH((stx_sem_init()));
+#endif
 
     cb_reserve_back(cb_qkt_im, Sq_chunk_t * Sk_chunk_t);
     cb_reserve_back(cb_sum_B, Sq_chunk_t);
@@ -1671,18 +1807,30 @@ void sdpa_triatt_streaming(
 
         mm_no_mop_init_short(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
         MATH((seed_addrmod_init()));
-#if SEED_REPLAY_MOVES
+#if TRIATT_STREAMING >= 3
+        if (q > 0) {
+            MATH((stx_math_exp_replay_init()));
+        }
+#elif SEED_REPLAY_MOVES
         // reduce_c_row_group records into TRISC_MATH replay slots 0..14 on every q, so re-record every row.
         MATH((seed_replay_init()));
 #endif
         if (q == 1) {
             exp_packthread_tile_init<true, true, scale_fp32, InputClamping::None>();
+#if TRIATT_STREAMING >= 3
+            PACK((stx_pack_give_sfpu()));
+#endif
         }
 
         for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
             if (q > 0) {
+#if TRIATT_STREAMING >= 3
+                sub_exp_block_bcast_cols_split<scale_fp32, stx_math_tiles>(
+                    cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, q - 1, kt * sbw, sbw);
+#else
                 sub_exp_block_bcast_cols<false, scale_fp32, true /*blocked_pack*/>(
                     cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, q - 1, kt * sbw, 1, sbw);
+#endif
 #if TRIATT_STREAMING >= 2
                 mm_no_mop_reinit_after_sub(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
 #else
@@ -1728,6 +1876,11 @@ void sdpa_triatt_streaming(
         cb_push_back(cb_max_B, 1);
         PACK((llk_pack_mop_config<false, false, false>(cb_max_B, sbw)));
     }
+
+#if TRIATT_STREAMING >= 3
+    // Drain PACK's final Phase-1 SFPU release token so Phase 2 starts with both STX semaphores at 0.
+    MATH((stx_math_take_sfpu()));
+#endif
 
     cb_pop_front(cb_kt_in, DHt * Sk_chunk_t);
     cb_pop_front(cb_q_in, Sq_chunk_t * DHt);

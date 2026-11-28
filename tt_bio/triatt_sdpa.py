@@ -52,11 +52,10 @@ from . import sdpa_generic as SG
 from .mm_generic import fast_dtypes_ok
 from .envflags import env_flag, env_int
 
-# Five files, not the fifteen the stock kernel directory holds. Three carry our edits:
-# `compute/sdpa.cpp`, `compute/compute_common.hpp`, `dataflow/reader_interleaved.cpp`. The other
-# two, `compute/compute_streaming.hpp` and `dataflow/dataflow_common.hpp`, are byte-identical to
-# the wheel and stay only because those two entry points include them by bare name, which the
-# kernel compiler resolves against the directory the including kernel lives in. The rest of the
+# Five files, not the fifteen the stock kernel directory holds. Four carry our edits:
+# `compute/sdpa.cpp`, `compute/compute_common.hpp`, `compute/compute_streaming.hpp`,
+# `dataflow/reader_interleaved.cpp`. `dataflow/dataflow_common.hpp` stays byte-identical to the
+# wheel because the reader includes it by bare name. The rest of the
 # original copy -- the joint and ring-joint kernels with their headers, and
 # `dataflow/writer_interleaved.cpp`, since `sdpa_generic.sdpa` takes the writer from the wheel --
 # was reachable from nothing and was deleted.
@@ -207,10 +206,12 @@ _Q_BUF2 = env_int("TT_BIO_TRIATT_Q_BUF2", 0)
 # (compute_common.hpp SUBEXP_SPLIT). Bit-identical by construction; 2 balances the two threads at 1024.
 _SUBEXP_SPLIT = env_int("TT_BIO_TRIATT_SUBEXP_SPLIT", 0)
 
-# LEVER under A/B, off until it is measured (ab.py arm `st1=_STREAMING:1`): Blackhole streaming compute with
-# persistent-mask SrcB seeding, row-pipelined QK/SUBEXP overlap, full-row PV overlap in Phase 2, and batched
-# fused normalization (compute_streaming.hpp `sdpa_triatt_streaming`). Value 2 adds `mm_no_mop_reinit_after_sub`
-# and `reduce_trigger` (when Sk_chunk_t / sbw > 1). Combines orthogonally with `_SEED_SRCB` (defaults to 1).
+# LEVER under A/B, off until it is measured (lever `triatt_stream`, or `TT_BIO_TRIATT_STREAMING` / ab.py
+# arm `st1=_STREAMING:1`): Blackhole streaming compute with persistent-mask SrcB seeding, row-pipelined
+# QK/SUBEXP overlap, full-row PV overlap in Phase 2, and batched fused normalization (compute_streaming.hpp
+# `sdpa_triatt_streaming`). Value 2 adds `mm_no_mop_reinit_after_sub` and `reduce_trigger` (when
+# kt_blocks >= 4). Values 3/4 (STX) balance Phase 1 by splitting 3/4 of the 8 exponentials onto TRISC_MATH.
+# Combines orthogonally with `_SEED_SRCB` (defaults to 1).
 _STREAMING = env_int("TT_BIO_TRIATT_STREAMING", 0)
 
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
@@ -694,8 +695,10 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         if gate_arg is None:
             drop()
             return _gate_reject("l1_budget", shape)
+    from .tenstorrent import lever
+    streaming_mode = int(_STREAMING) or (2 if lever("triatt_stream") else 0)
     use_streaming = (
-        bool(_STREAMING)
+        bool(streaming_mode)
         and not is_wormhole()
         and QK_MASK_PRELOAD
         and gate is None
@@ -706,6 +709,9 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         and p["Sk_chunk_t"] % SG.largest_subblock(p["Sq_chunk_t"], p["Sk_chunk_t"], p["dst_size"], max_h=1)[1] == 0
     )
     seed_srcb = int(_SEED_SRCB) or (1 if use_streaming else 0)
+    if use_streaming and streaming_mode >= 3 and seed_srcb in (2, 4):
+        # STX owns TRISC_MATH replay slots 0..15 for exp; keep S4 tile stepping (3) without S2 move replay.
+        seed_srcb -= 1
     try:
         SG.sdpa(dev, q, k, v, bias, out, q_chunk, k_chunk, grid, ckc, scale, split=split,
                 kernel_dir=KERNEL_DIR, mask_cb_tiles=persistent,
@@ -718,7 +724,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                                **({"PV_FROM_DST": 1} if _PV_DST else {}),
                                **({"QK_SEED_SRCB": seed_srcb} if seed_srcb and QK_MASK_PRELOAD
                                   and bias.dtype == q.dtype else {}),
-                               **({"TRIATT_STREAMING": int(_STREAMING)} if use_streaming else {}),
+                               **({"TRIATT_STREAMING": streaming_mode} if use_streaming else {}),
                                **({"SUBEXP_PT": 1} if _SUBEXP_PT else {}),
                                **({"Q_BUF2": 1} if _Q_BUF2 else {}),
                                **({"SUBEXP_SPLIT": int(_SUBEXP_SPLIT)} if _SUBEXP_SPLIT and not _SUBEXP_PT
