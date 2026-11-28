@@ -24,6 +24,8 @@ ap.add_argument("--target-s", type=float, default=1.0, help="seconds of calls a 
 ap.add_argument("--ref-rows", type=int, default=8)
 ap.add_argument("--hang-s", type=float, default=0, help="exit 1 with a traceback when one arm's warm-up or one "
                 "timed block takes longer (a hung kernel never returns to Python; faulthandler's watchdog needs no GIL)")
+ap.add_argument("--after-hang", help="the log of a run that hung: drop the arm its last '# warm' / '# time' line names "
+                "and every arm that carries all of that arm's switches, and start at the size it hung at")
 A = ap.parse_args()
 OUT = Path(A.out); OUT.mkdir(parents=True, exist_ok=True)
 LOG = open(OUT / "ab.jsonl", "a")
@@ -70,6 +72,16 @@ for spec in A.arms.split(","):
 DEFAULTS = {a: getattr(TS, a) for _, sets in ARMS for a, _ in sets}   # a typo in ATTR raises here, before any device work
 # a tuple-valued switch (_ABLATE, an instrument arm: wrong values on purpose) takes NAME or NAME/NAME
 ARMS = [(n, [(a, tuple(str(b).split("/")) if isinstance(DEFAULTS[a], tuple) else b) for a, b in sets]) for n, sets in ARMS]
+SIZES = [int(x) for x in A.sizes.split(",")]
+if A.after_hang:   # one hung lever must not cost the other arms their read
+    import re
+    marks = [m for m in (re.match(r"# (?:warm|time) S=(\d+) arm=(\S+)", ln) for ln in open(A.after_hang)) if m]
+    if marks:
+        hung_s, hung = int(marks[-1].group(1)), marks[-1].group(2)
+        hung_sets = {kv for n, sets in ARMS if n == hung for kv in sets}
+        ARMS = [(n, sets) for n, sets in ARMS if not set(sets) >= hung_sets] if hung_sets else ARMS[:1]
+        SIZES = SIZES[SIZES.index(hung_s):] if hung_s in SIZES else SIZES
+        print(f"# after-hang: {hung} hung at S={hung_s}; arms {[n for n, _ in ARMS]} sizes {SIZES}", flush=True)
 
 
 def arm_on(sets):
@@ -82,7 +94,7 @@ def arm_on(sets):
 H, D = A.heads, 32
 put = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16,  # noqa: E731
                                 memory_config=ttnn.DRAM_MEMORY_CONFIG)
-for S in [int(x) for x in A.sizes.split(",")]:
+for S in SIZES:
     torch.manual_seed(S)
     qh, kh, vh = (torch.randn(S, H, S + 32, D).bfloat16() for _ in range(3))
     bh = (2.0 * torch.randn(1, H, S, S)).bfloat16()
@@ -128,6 +140,7 @@ for S in [int(x) for x in A.sizes.split(",")]:
         for name, sets in (ARMS if r % 2 == 0 else ARMS[::-1]):   # ABBA
             arm_on(sets)
             if A.hang_s:
+                print(f"# time S={S} arm={name} r={r}", flush=True)
                 faulthandler.dump_traceback_later(A.hang_s, exit=True)
             ttnn.deallocate(call())
             ttnn.synchronize_device(dev)
