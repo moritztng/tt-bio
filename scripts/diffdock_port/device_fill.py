@@ -50,13 +50,13 @@ def bar(a_path, b_path, out_path, n_subset):
     }
 
 
-def arm(d: Path, form: str):
+def arm(d: Path, form: str, network: str | None = None):
     s = json.load(open(d / f"acc-{form}" / "summary.json"))
     clk_path = d / f"poses-{form}" / "clock.json"
     clk = json.load(open(clk_path)) if clk_path.exists() else None
     lo = (clk or {}).get("aiclk_min")
     return {
-        "network": f"device, edge_tp={form}" + (" (tor_bond_conv on gemm)" if form == "tile" else ""),
+        "network": network or (f"device, edge_tp={form}" + (" (tor_bond_conv on gemm)" if form == "tile" else "")),
         "n_requested": s["n_requested"], "n_scored": s["n_graded"],
         "top1_rmsd_lt2": s["top1_success_lt2A"], "top1_ci95_wilson": s["top1_success_ci95"],
         "median_rmsd": s["median_rmsd_top1"],
@@ -72,6 +72,7 @@ def main():
     ap.add_argument("--dir", required=True)
     ap.add_argument("--chip", required=True, help="host, board and chip the two arms ran on")
     ap.add_argument("--tree", default=None, help="sha of the tree the arms docked with")
+    ap.add_argument("--tile-network", default=None, help="override network description for tile arm")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     d = Path(a.dir).expanduser()
@@ -86,7 +87,7 @@ def main():
             "host": {"network": "host torch HostScoreNetwork (slice of the 428-set grade)",
                      "n_scored": sum(1 for r in host if r["rmsd"][0] is not None),
                      "top1_rmsd_lt2": round(sum(r["rmsd"][0] < 2.0 for r in host) / n, 4)},
-            "gemm": arm(d, "gemm"), "tile": arm(d, "tile"),
+            "gemm": arm(d, "gemm"), "tile": arm(d, "tile", a.tile_network),
         },
         "bar1_card_faithful_gemm_vs_host": bar(
             d / "acc-gemm/per_complex.json", HOST, d / "compare-gemm-vs-host.json", n),
