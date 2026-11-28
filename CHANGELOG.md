@@ -16,6 +16,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   sequence drops from 85.9 s to 50.8 s (1.69x). Graded on Wormhole and Blackhole (`--fast` CA RMSD 0.069 A on WH
   and 0.086 A on BH for T4L, 0.000 A on BH for 681 aa and custom MSA).
 - **BindCraft 2 MSA row attention uses the fused triangle-attention SDPA on Blackhole.** Folding the two MSA rows into the head axis removes 1,158 programs and 918 calls per gradient iteration (-0.066 s/it synced, -0.032 s/it derived device at the row-attention sites on Blackhole at 1350 MHz). Graded PASS on 27 PD-L1 trajectories (13/27 accepted vs 8/30 TT-REF and 10/34 GPU, 17/27 completed vs 16/30). See [`docs/tuning-flags.md`](docs/tuning-flags.md#bindcraft-2-round-kernels).
+
+## [0.48.0] - 2026-11-28
+
+### Changed
 - **`tt-bio dock` runs on the card.** On a host with a Tenstorrent card the convolutions of both the score and the
   confidence network run on the card, otherwise on CPU. The card's confidence network ranks poses exactly as
   upstream's does. See [`docs/docking.md`](docs/docking.md).
