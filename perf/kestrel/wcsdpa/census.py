@@ -3,31 +3,38 @@
 
 A one-pass kernel computes exp(score - shift) with no measured row max, so the row's largest term must stay inside
 the exponential's range: score_max - shift in (-87, +88), or the row comes out 0/0 or inf. This runs the upstream
-fold on CPU (fp32, the wcprec harness and its venv) and wraps the reference `_attention`, which sees exactly the
-scores the kernel forms (q already scaled, the mask bias, the triangle bias). Per call and per row it reads:
+fold on CPU (fp32) and wraps the reference `_attention`, which sees exactly the scores the kernel forms (q already
+scaled, the mask bias, the triangle bias). Per call, over the rows that have a valid key, it reads:
 
-    m      the true row max
-    d      m - max_k(bias): what a bias-only shift leaves in the exponent (needs -87 < d < 88)
+    m      the true row max: what NO shift leaves in the exponent (needs -64 < m < 88, and m <= 0 if the SFPU
+           exponential is only good for negative inputs)
+    d      m - max_k(bias): what a bias-only shift leaves (same window)
     over   (|q_i| max_k|k_k| + max_k bias) - m >= 0: the overshoot of the Cauchy-Schwarz shift, which can never
-           overflow (needs over < 87, and < ~70 to keep 17 nats under the max)
+           overflow (needs over < 64)
+
+The lower edge is -64, not -87: with the max at e^-64 the terms a float drops are under e^-87, K e^-23 of the row
+sum, and below that the row loses precision before it loses its sum. Rows whose keys are all masked are counted
+apart (`rows_masked`): two-pass gives them a uniform row, one-pass gives 0/0, and nothing valid reads them.
 
 The fold stops at the first diffusion call: the trunk (and the template / MSA pair stacks) is all that is wanted.
+The census works a chunk of batch rows at a time, so a 512-token call (2.1 G scores) stays under ~10 GB.
 
-    cd ~/conf/kestrel/wcprec && venv/bin/python -I <this file> OUT.json [--feature msa] [--seed 0]
+    cd <dir of INPUT.json> && python -I census.py OUT.json --input INPUT.json --src UPSTREAM --ckpt CKPT [--no-msa]
 """
 import argparse, json, os, sys, time
 from pathlib import Path
 
 import torch
 
-WC = Path.home() / "conf/kestrel/wcprec"
-sys.path.insert(0, str(WC / "src/OpenDDE-beta-opendde-v2-release-rc"))
-CKPT = Path.home() / "conf/kestrel/drop/opendde_v2_rc_bf16.pt"
 ap = argparse.ArgumentParser()
 ap.add_argument("out")
-ap.add_argument("--feature", default="msa")
+ap.add_argument("--input", required=True)
+ap.add_argument("--src", required=True)
+ap.add_argument("--ckpt", required=True)
+ap.add_argument("--no-msa", action="store_true")
 ap.add_argument("--seed", type=int, default=0)
 A = ap.parse_args()
+sys.path.insert(0, A.src)
 
 from runner.batch_inference import build_predict_config  # noqa: E402
 from runner.inference import InferenceRunner  # noqa: E402
@@ -36,44 +43,61 @@ from opendde.model.triangular import layers as L, triangular as TR  # noqa: E402
 
 REC, CUR, T0 = [], [None], time.time()
 _attention = L._attention
+LO, HI, CHUNK = -64.0, 80.0, 1 << 28
 
 
 def dump(done):
-    Path(A.out).write_text(json.dumps(dict(done=done, wall_s=round(time.time() - T0), feature=A.feature, seed=A.seed,
-                                           calls=REC)))
+    Path(A.out).write_text(json.dumps(dict(done=done, wall_s=round(time.time() - T0), input=A.input, seed=A.seed,
+                                           window=[LO, HI], calls=REC)))
 
 
 def census(query, key, value, biases):
+    ARGS = (query, key, value, biases)
     with torch.no_grad():
-        q, k = query.double(), key.double()
-        qk = q @ k.transpose(-1, -2)                                  # [*, H, Q, K]
-        bias = sum(b.double() for b in biases).expand(qk.shape)
-        valid = bias > -1e8                                           # the mask bias is -1e9 on a padded key
-        a = qk + bias
-        m = a.max(-1).values
-        bmax = bias.max(-1).values
-        bmin = torch.where(valid, bias, torch.full_like(bias, float("inf"))).min(-1).values
-        kn = torch.where(valid.any(-2), k.norm(dim=-1), torch.zeros(())).max(-1).values      # [*, H] over valid keys
-        cs = q.norm(dim=-1) * kn[..., None]                           # [*, H, Q]
-        over = cs + bmax - m
-        d = m - bmax
-        REC.append(dict(name=CUR[0], shape=list(qk.shape), m_max=m.max().item(), m_min=m.min().item(),
-                        d_max=d.max().item(), d_min=d.min().item(), over_max=over.max().item(),
-                        over_p999=over.flatten().kthvalue(max(1, int(0.999 * over.numel()))).values.item(),
-                        over_med=over.median().item(), cs_max=cs.max().item(), qk_absmax=qk.abs().max().item(),
-                        bias_spread_max=(bmax - bmin).max().item(), rows=m.numel(),
-                        rows_over70=int((over > 70).sum()), rows_d_out=int(((d > 80) | (d < -70)).sum()),
-                        rows_m_out=int(((m > 80) | (m < -70)).sum())))
-        if len(REC) % 100 == 0:
+        v4 = lambda t: t.reshape(t.shape[-4:]) if t.dim() > 4 else t   # noqa: E731  leading dims past the batch are 1
+        query, key, biases = v4(query), v4(key), [v4(b) for b in biases]
+        B, H, Q, K = *query.shape[:-1], key.shape[-2]
+        r = dict(name=CUR[0], shape=[B, H, Q, K], rows=0, rows_masked=0, rows_m_out=0, rows_m_pos=0, rows_d_out=0,
+                 rows_over=0, m_max=-1e30, m_min=1e30, d_max=-1e30, d_min=1e30, over_max=0.0, cs_max=0.0,
+                 qk_absmax=0.0, bias_spread_max=0.0)
+        step = max(1, CHUNK // (H * Q * K))
+        for s in range(0, B, step):
+            q, k = query[s:s + step].float(), key[s:s + step].float()
+            qk = q @ k.transpose(-1, -2)                                # [b, H, Q, K]
+            bias = sum((b[s:s + step] if b.shape[0] == B else b).float() for b in biases).expand(qk.shape)
+            valid = bias > -1e8                                         # the mask bias is -1e9 on a padded key
+            m = (qk + bias).max(-1).values
+            bmax = bias.max(-1).values
+            live = bmax > -1e8                                          # the row has a valid key
+            bmin = torch.where(valid, bias, bias.new_tensor(float("inf"))).min(-1).values
+            kn = torch.where(valid.any(-2), k.norm(dim=-1), k.new_zeros(())).max(-1).values   # [b, H], valid keys
+            cs = q.norm(dim=-1) * kn[..., None]
+            m, d, over, cs, spread = m[live], (m - bmax)[live], (cs + bmax - m)[live], cs[live], (bmax - bmin)[live]
+            r["rows"] += m.numel()
+            r["rows_masked"] += int((~live).sum())
+            if not m.numel():
+                continue
+            out = lambda x: int(((x > HI) | (x < LO)).sum())            # noqa: E731
+            r["rows_m_out"] += out(m)
+            r["rows_m_pos"] += int((m > 0).sum())
+            r["rows_d_out"] += out(d)
+            r["rows_over"] += int((over > -LO).sum())
+            for key_, v, f in (("m_max", m, max), ("m_min", m, min), ("d_max", d, max), ("d_min", d, min),
+                               ("over_max", over, max), ("cs_max", cs, max), ("bias_spread_max", spread, max),
+                               ("qk_absmax", qk.abs(), max)):
+                r[key_] = f(r[key_], (v.max() if f is max else v.min()).item())
+        REC.append(r)
+        if len(REC) % 10 == 0:
             dump(False)
-    return _attention(query, key, value, biases)
+            print(f"{len(REC)} calls {time.time() - T0:.0f} s {r['name']} {r['shape']} m [{r['m_min']:.1f}, "
+                  f"{r['m_max']:.1f}] d [{r['d_min']:.1f}, {r['d_max']:.1f}] over {r['over_max']:.1f}", flush=True)
+    return _attention(*ARGS)
 
 
 L._attention = census
 cfg = build_predict_config(out_dir=str(Path(A.out).with_suffix("")), device="cpu", model_name="opendde_v2",
-                           load_checkpoint_path=str(CKPT), trimul_kernel="torch", triatt_kernel="torch",
-                           enable_tf32=False,
-                           **{"use_msa": False, **json.loads((WC / "inputs/flags.json").read_text())[A.feature]})
+                           load_checkpoint_path=A.ckpt, trimul_kernel="torch", triatt_kernel="torch",
+                           enable_tf32=False, use_msa=not A.no_msa)
 rnr = InferenceRunner(cfg)
 for n, mod in rnr.model.named_modules():
     if isinstance(mod, TR.TriangleAttention):
@@ -88,5 +112,5 @@ def stop(*_):
 
 rnr.model.diffusion_module.register_forward_pre_hook(stop)
 seed_everything(seed=A.seed, deterministic=rnr.configs.deterministic)
-rnr.predict_job(json.loads((WC / f"inputs/{A.feature}.json").read_text())[0], A.seed)
+rnr.predict_job(json.loads(Path(A.input).read_text())[0], A.seed)
 dump(True)
