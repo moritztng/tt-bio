@@ -81,9 +81,9 @@ def run_size(S: int, reps: int, card: int, dev, zt: bool = False):
         triatt_qkv.gated_out_proj(o, g_d, wo_d, ckc_tail, resid=z_out)
         ttnn.deallocate(o)
 
-    def make_abl(abl: int, out_t: bool = False):
+    def make_abl(abl: int, out_t: bool = False, zt_r: int = 0):
         def fn():
-            ST.TAIL_ABL = abl
+            ST.TAIL_ABL, ST.ZT_R_OVERRIDE = abl, zt_r
             res = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out, scale, rows=S, out_t=out_t)
             assert res is not None
         return fn
@@ -107,6 +107,8 @@ def run_size(S: int, reps: int, card: int, dev, zt: bool = False):
             ("zt_abl64_copy_only", make_abl(64, True)),
             ("zt_abl128_write_only", make_abl(128, True)),
             ("zt_abl256_spread_invalid", make_abl(256, True)),
+            ("zt_r8_abl256_spread_invalid", make_abl(256, True, 8)),
+            ("zt_r8_abl0_full", make_abl(0, True, 8)),
             ("zt_abl0_full", make_abl(0, True)),
         ]
     # Warmup all arms
@@ -119,7 +121,7 @@ def run_size(S: int, reps: int, card: int, dev, zt: bool = False):
         med, mn, clk = _time(card, fn, reps)
         out["arms"][name] = {"med_ms": med, "min_ms": mn, "aiclk": clk}
 
-    ST.TAIL_ABL = 0
+    ST.TAIL_ABL = ST.ZT_R_OVERRIDE = 0
     for t in (q_d, k_d, v_d, g_d, b_d, wo_d, z_src, z_out):
         ttnn.deallocate(t)
     return out
