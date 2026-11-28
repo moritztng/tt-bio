@@ -9,13 +9,14 @@ PY=$HOME/tt-bio-dev/env/bin/python; METAL=$HOME/tt-metal-b2z
 umask 077; mkdir -p "$OUT"; say(){ echo "$(date -u +%FT%TZ) $*" >> "$OUT/run.log"; }
 say "waiter pid $$ card $C sha $SHA"
 python3 "$T/perf/kestrel/wcsdpa/zonehash.py" "$T" >> "$OUT/run.log" 2>&1 || { say "zone hash collision under $T, nothing booked"; exit 65; }
+# a release leg holds the chip lock across its whole leg and may overrun its booking: wait it out, never give up
+exec 8> "$HOME/spd_qb2_chip$C.lock"
 while :; do
   st=$($BOOK add $OWNER $C $((TO+300)) --note "wc-sdpa tri-att SDPA zone attribution $SHA, one chip, attribution only" | awk '{print $1}')
   [ -n "$st" ] && [ "$st" -le "$(date +%s)" ] && ! $BOOK active $C --except $OWNER >/dev/null \
-    && ! fuser /dev/tenstorrent/$C >/dev/null 2>&1 && break
-  sleep 60
+    && ! fuser /dev/tenstorrent/$C >/dev/null 2>&1 && flock -n 8 && break
+  sleep 20
 done
-exec 8> "$HOME/spd_qb2_chip$C.lock"; flock -w 600 8 || { say "chip lock busy"; $BOOK rm $OWNER; exit 75; }
 export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:kestrel-wc-sdpa
 say "start load $(cut -d' ' -f1-3 /proc/loadavg) aiclk $(cat /sys/class/tenstorrent/tenstorrent!$C/tt_aiclk 2>/dev/null)"
 ( export TT_METAL_HOME=$METAL PYTHONPATH=$T:$METAL/ttnn:$METAL/tools:$METAL
