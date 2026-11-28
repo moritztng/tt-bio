@@ -2588,7 +2588,9 @@ def preflight_cmd(models, download, cache, warm):
         click.echo()
         click.echo("compiling diffdock's card kernels ...")
         t0 = time.perf_counter()
+        from tt_bio.diffdock import esm as dock_esm
         dock_run.load_model(DockOptions(device="tt"), cache=root).warm()
+        dock_esm.warm(cache_dir=root)
         click.echo(f"  done in {time.perf_counter() - t0:.0f} s; they are cached on this machine")
 
     click.echo()

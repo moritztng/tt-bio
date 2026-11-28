@@ -118,6 +118,22 @@ def encoder(*, on_device: bool = True, model_name: str = ESM2_MODEL, cache_dir=N
     return enc
 
 
+def warm(*, model_name: str = ESM2_MODEL, cache_dir=None, multiple: int = 32) -> None:
+    """Embed one chain of every padded length the card encoder can be asked for.
+
+    The card ESM-2 pads the token axis to *multiple* and compiles per padded length, so a
+    receptor with a chain length this machine has not seen compiles a few kernels. Chains are
+    capped at ``ESM2_TRUNCATION`` residues, so the lengths are a short list and one pass over
+    it leaves none to compile.
+    """
+    from tt_bio.saprot import esm2_encoder
+
+    encode = esm2_encoder(model_name, cache_dir)
+    longest = ESM2_TRUNCATION + 2                     # <cls> + residues + <eos>
+    for tokens in range(multiple, longest + multiple, multiple):
+        encode("A" * (min(tokens, longest) - 2))
+
+
 def receptor_embeddings(
     chains: Iterable[str],
     *,
