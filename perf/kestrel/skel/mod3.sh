@@ -5,7 +5,7 @@
 #   tail   owner kestrel-wc-skel-tail  1500 s  tail at 256/512/1024, base vs pg ABBA plus stage masks
 #   hs     owner kestrel-wc-skel-hs    1500 s  transition at 256/512/1024, 7 reps interleaved
 # A lever window whose smoke has not run yet runs it first, inside its own window; a failed smoke drops the window.
-#   attr   owner kestrel-wc-skel-attr  600 s   tail at 1024, each DM stream off in turn (the block forms lose there)
+#   attr   owner kestrel-wc-skel-attr  600 s   tail at 512 and 1024, each DM stream off in turn (the block forms lose there)
 # usage: mod3.sh TREE OUT smoke|tail|hs|attr
 set -u
 T=$1; OUT=$2; MODE=$3
@@ -91,12 +91,12 @@ hs)
     say "hsplit smoke did not pass: no full hsplit run"
   fi
   done_win;;
-attr)   # where the 1024 block forms lose under pg: every DM stream off in turn, base and pg
-  M="0 8 32 4 64 68 16 1"; ARMS=
+attr)   # where the 1024 block forms lose under pg and the 512 ones do not: every DM stream off in turn, base and pg
+  M="0 8 32 4 36 64 68 16 1"; ARMS=
   for s in startzt end; do for m in $M 108; do ARMS=$ARMS,$s:b:$m,$s:p:$m; done; done
   ARMS=${ARMS#,},end:b:128,end:p:128,end:b:236,end:p:236,start:b:0,start:p:0,start:b:8,start:p:8,start:b:32,start:p:32,start:b:4,start:p:4,start:b:44,start:p:44
-  win 600 "wc-skel tail_pg DM attribution 1024 ($(basename "$OUT")), one chip, ~5 min"
-  run "$OUT/attr_tail.log" 540 "$T/perf/kestrel/skel/tail_pg.py" "$OUT/attr_tail" --n 1024 --rounds 3 --arms "$ARMS"
+  win 600 "wc-skel tail_pg DM attribution 512,1024 ($(basename "$OUT")), one chip, ~5 min"
+  run "$OUT/attr_tail.log" 540 "$T/perf/kestrel/skel/tail_pg.py" "$OUT/attr_tail" --n 512,1024 --rounds 3 --arms "$ARMS"
   say "attr tail rc=$?"
   done_win;;
 esac
