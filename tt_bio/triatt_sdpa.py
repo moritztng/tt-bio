@@ -207,6 +207,12 @@ _Q_BUF2 = env_int("TT_BIO_TRIATT_Q_BUF2", 0)
 # (compute_common.hpp SUBEXP_SPLIT). Bit-identical by construction; 2 balances the two threads at 1024.
 _SUBEXP_SPLIT = env_int("TT_BIO_TRIATT_SUBEXP_SPLIT", 0)
 
+# LEVER under A/B, off until it is measured (ab.py arm `st1=_STREAMING:1`): Blackhole streaming compute with
+# persistent-mask SrcB seeding, row-pipelined QK/SUBEXP overlap, full-row PV overlap in Phase 2, and batched
+# fused normalization (compute_streaming.hpp `sdpa_triatt_streaming`). Value 2 adds `mm_no_mop_reinit_after_sub`
+# and `reduce_trigger` (when Sk_chunk_t / sbw > 1). Combines orthogonally with `_SEED_SRCB` (defaults to 1).
+_STREAMING = env_int("TT_BIO_TRIATT_STREAMING", 0)
+
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
              "HiFi4": ttnn.MathFidelity.HiFi4}
 
@@ -688,17 +694,31 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         if gate_arg is None:
             drop()
             return _gate_reject("l1_budget", shape)
+    use_streaming = (
+        bool(_STREAMING)
+        and not is_wormhole()
+        and QK_MASK_PRELOAD
+        and gate is None
+        and p["k_num_chunks"] == 1
+        and p["Sq_chunk_t"] >= 2
+        and p["valid_Skt"] == p["Skt"]
+        and q.dtype == k.dtype == v.dtype == bias.dtype == out.dtype == ttnn.bfloat16
+        and p["Sk_chunk_t"] % SG.largest_subblock(p["Sq_chunk_t"], p["Sk_chunk_t"], p["dst_size"], max_h=1)[1] == 0
+    )
+    seed_srcb = int(_SEED_SRCB) or (1 if use_streaming else 0)
     try:
         SG.sdpa(dev, q, k, v, bias, out, q_chunk, k_chunk, grid, ckc, scale, split=split,
                 kernel_dir=KERNEL_DIR, mask_cb_tiles=persistent,
                 kv_buffer_factor=kv_buffer_factor, gate=gate_arg, rows=rows, boxes=boxes,
                 kv_chain=KV_CHAIN["wormhole" if is_wormhole() else "blackhole"],
+                streaming=use_streaming,
                 defines_extra={**_mask_defines(p["k_num_chunks"]),
                                **{f"ABLATE_{a}": 1 for a in _ABLATE},
                                **({"TRIATT_ZONES": 1} if _ZONES else {}),
                                **({"PV_FROM_DST": 1} if _PV_DST else {}),
-                               **({"QK_SEED_SRCB": int(_SEED_SRCB)} if _SEED_SRCB and QK_MASK_PRELOAD
+                               **({"QK_SEED_SRCB": seed_srcb} if seed_srcb and QK_MASK_PRELOAD
                                   and bias.dtype == q.dtype else {}),
+                               **({"TRIATT_STREAMING": int(_STREAMING)} if use_streaming else {}),
                                **({"SUBEXP_PT": 1} if _SUBEXP_PT else {}),
                                **({"Q_BUF2": 1} if _Q_BUF2 else {}),
                                **({"SUBEXP_SPLIT": int(_SUBEXP_SPLIT)} if _SUBEXP_SPLIT and not _SUBEXP_PT

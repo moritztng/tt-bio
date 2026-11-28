@@ -127,7 +127,34 @@ void kernel_main() {
 
         // Wait once for identity scale; v2 removes per-call waits inside reduce_c_row_group
         cb_wait_front(cb_identity_scale_in, 1);
+#if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
+    defined(TRIATT_STREAMING)
+        cb_wait_front(cb_col_identity, 1);
+        cb_wait_front(cb_mask_in, qk_chunk_tiles);
 
+        for (uint32_t phase = 0; phase < num_phases; ++phase) {
+            for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
+                for (uint32_t nq = local_nh_start; nq < local_nh_end; ++nq) {
+                    sdpa_triatt_streaming<
+                        Sq_chunk_t,
+                        Sk_chunk_t,
+                        DHt,
+                        vDHt,
+                        scale_fp32,
+                        qk_subblock_w,
+                        cb_q_in,
+                        cb_k_in,
+                        cb_v_in,
+                        cb_qk_im,
+                        cb_identity_scale_in,
+                        cb_col_identity,
+                        cb_recip_scratch,
+                        cb_out,
+                        cb_mask_in>(cb_out_im_B, cb_max_B, cb_sum_B);
+                }
+            }
+        }
+#else
         for (uint32_t phase = 0; phase < num_phases; ++phase) {
             for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
                 for (uint32_t nq = local_nh_start; nq < local_nh_end; ++nq) {
@@ -165,6 +192,7 @@ void kernel_main() {
                 }
             }
         }
+#endif
     } else {
         // Standard SDPA path (causal, masked, chunked, etc.)
         for (uint32_t phase = 0; phase < num_phases; ++phase) {
