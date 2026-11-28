@@ -47,6 +47,9 @@
 #ifndef TAIL_PG_SEQ
 #define TAIL_PG_SEQ 0   // bench only (triatt_qkv.TAIL_PG_SEQ): a row's gate before its own strips, the base handshake order
 #endif
+#ifndef TPIPE_H
+#define TPIPE_H 0   // half-tile (16-tile) z_cb double-buffering in TRANS (writer_t.cpp)
+#endif
 
 ALWI void sigmoid_bf16_tile(uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(idst, (int)VectorMode::RC)));
@@ -347,6 +350,30 @@ void kernel_main() {
                 add_tiles_init(z_cb, t_cb);
                 for (uint32_t n = 0; n < Nt; ++n) {
                     cb_wait_front(t_cb, 32);
+                    if constexpr (TPIPE_H) {
+                        for (uint32_t h = 0; h < 2; ++h) {
+                            cb_wait_front(z_cb, 16);
+                            for (uint32_t q = 0; q < 16; q += GRAN) {
+                                cb_reserve_back(s_cb, GRAN);
+                                if constexpr (TAIL_ABL & 128) {
+                                } else if constexpr (RNE & 4) {
+                                    exact_sum_rne(z_cb, t_cb, q, h * 16 + q, GRAN, s_cb);
+                                } else {
+                                    tile_regs_acquire();
+                                    for (uint32_t j = 0; j < GRAN; ++j) add_tiles(z_cb, t_cb, q + j, h * 16 + q + j, j);
+                                    tile_regs_commit();
+                                    tile_regs_wait();
+                                    for (uint32_t j = 0; j < GRAN; ++j) pack_tile(j, s_cb);
+                                    tile_regs_release();
+                                }
+                                if (q + GRAN == 16) {
+                                    cb_pop_front(z_cb, 16);
+                                    if (h == 1) cb_pop_front(t_cb, 32);
+                                }
+                                cb_push_back(s_cb, GRAN);
+                            }
+                        }
+                    } else {
                     cb_wait_front(z_cb, 32);
                     for (uint32_t q = 0; q < 32; q += GRAN) {
                         cb_reserve_back(s_cb, GRAN);
@@ -366,6 +393,7 @@ void kernel_main() {
                             cb_pop_front(z_cb, 32);
                         }
                         cb_push_back(s_cb, GRAN);
+                    }
                     }
                 }
                 sigmoid_tile_init();

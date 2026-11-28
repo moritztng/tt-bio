@@ -72,5 +72,13 @@ attr)   # where the 1024 block forms lose under pg and the 512 ones do not: ever
   run "$OUT/attr_tail.log" 540 "$T/perf/kestrel/skel/tail_pg.py" "$OUT/attr_tail" --n 512,1024 --rounds 3 --arms "$ARMS"
   say "attr tail rc=$?"
   done_win;;
+pipe)   # bank stagger (nb), startzt pipeline (zp), end half-tile z_cb + 2-deep s_cb/t_cb (th), base and pg at 512,1024
+  ARMS=startzt:b:0,startzt:b+nb:0,startzt:b+zp:0,startzt:b+nb+zp:0,startzt:p:0,startzt:p+nb:0,startzt:p+zp:0,startzt:p+nb+zp:0,startzt:b+nb+zp:0,startzt:b:0
+  ARMS=$ARMS,end:b:0,end:b+nb:0,end:b+th:0,end:b+nb+th:0,end:p:0,end:p+nb:0,end:p+th:0,end:p+nb+th:0,end:b+nb+th:0,end:b:0
+  ARMS=$ARMS,start:b:0,start:p:0
+  win 480 "wc-skel tail nbank+ztpipe+tpipeh A/B 512,1024 ($(basename "$OUT")), one chip, ~4 min"
+  run "$OUT/pipe_tail.log" 420 "$T/perf/kestrel/skel/tail_pg.py" "$OUT/pipe_tail" --n 512,1024 --rounds 3 --arms "$ARMS"
+  say "pipe tail rc=$?"
+  done_win;;
 esac
 say DONE
