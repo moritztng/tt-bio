@@ -420,13 +420,28 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
             if (xs_pt) {
                 // All subtractions first (FPU), under the pack thread's exponentials of the group before; then
                 // wait for those, then this group's head tiles on the SFPU.
-                for (uint32_t j = 0; j < dst_tiles; ++j) {
-                    sub_tiles_bcast_cols(in0_cb, in1_cb, j, i, j);
-                }
+                // INSTRUMENTS for the wrong output XS read on card (qb2 card 2, 12:41Z; TT_BIO_TRIATT_ABLATE):
+                // XSSERIAL takes the SFPU before the subtractions, so no FPU work of this thread overlaps the pack
+                // thread's exponentials; XSMATHALL keeps the new order (all subtractions, then the exponentials)
+                // but leaves every exponential on this thread. Each asks one question, neither is a shipped knob.
+#if defined(ABLATE_XSSERIAL)
                 if (i != 0 || u != 0) {
                     MATH((xs_take_sfpu()));
                 }
+#endif
+                for (uint32_t j = 0; j < dst_tiles; ++j) {
+                    sub_tiles_bcast_cols(in0_cb, in1_cb, j, i, j);
+                }
+#if !defined(ABLATE_XSSERIAL)
+                if (i != 0 || u != 0) {
+                    MATH((xs_take_sfpu()));
+                }
+#endif
+#if defined(ABLATE_XSMATHALL)
+                for (uint32_t j = 0; j < dst_tiles; ++j) {
+#else
                 for (uint32_t j = 0; j + xs_pt < dst_tiles; ++j) {
+#endif
                     exp_tile<approx_exp, approx_exp, false, false, InputClamping::None, 32>(j, (int)VectorMode::None);
                 }
             } else
@@ -495,6 +510,7 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
 #endif
 #if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
             if (xs_pt) {
+#if !defined(ABLATE_XSMATHALL)
                 if (i == 0 && u == 0) {
                     exp_packthread_tile_init<approx_exp, approx_exp, scale_fp32, InputClamping::None>();
                 }
@@ -502,6 +518,7 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                     exp_packthread_tile<approx_exp, approx_exp, false, false, InputClamping::None, 32>(
                         j, (int)VectorMode::None);
                 }
+#endif
                 // Holds the packer and the post until the SFPU has finished these tiles.
                 PACK((xs_give_sfpu()));
             }
