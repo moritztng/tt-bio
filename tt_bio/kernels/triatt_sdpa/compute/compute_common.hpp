@@ -352,7 +352,9 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     // The exponential function uses InputClamping::None for better performance. This version
     // produces incorrect outputs for inputs <~ -88, but those outputs are guaranteed to be negative.
     // Enable packer ReLU to zero any negative values produced by the exponential approximation.
+#ifndef SUBEXP_PT
     exp_tile_init<approx_exp, approx_exp, scale_fp32, InputClamping::None>();
+#endif
     PACK((llk_pack_relu_config(ReluType::ZERO_RELU)));
 
     cb_wait_front(in0_cb, rows * cols);
@@ -375,8 +377,9 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sub_tiles_bcast_cols(in0_cb, in1_cb, j, i, j);
                 constexpr int iterations = (vector_mode == VectorMode::RC) ? 32 : 8;
-                constexpr int vector_mode_exp = (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
-#ifndef ABLATE_EXP
+                [[maybe_unused]] constexpr int vector_mode_exp =
+                    (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
+#if !defined(ABLATE_EXP) && !defined(SUBEXP_PT)
                 // ABLATE_EXP is an INSTRUMENT, not a knob: dropping the exponential leaves the
                 // subtraction, the L1-accumulated row sum and both matmuls exactly where they are,
                 // so the difference between the two arms is the SFPU's exp and nothing else. The
@@ -413,6 +416,26 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
             }
 
             tile_regs_wait();
+
+#ifdef SUBEXP_PT
+            // PROBE (tt_bio.triatt_sdpa._SUBEXP_PT, never a shipped knob): the same exponential, issued by the
+            // pack thread after the commit instead of by the math thread before it. It asks whether the
+            // pack-thread exp is the math-thread exp bit for bit, which is what a fused SUBEXP + PV loop
+            // (math thread free for the PV matmul while the SFPU runs) would stand on. The init waits for the
+            // first commit; its arguments match the call's.
+            {
+                constexpr int pt_iterations = (vector_mode == VectorMode::RC) ? 32 : 8;
+                constexpr int pt_vector_mode = (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
+                if (i == 0 && u == 0) {
+                    exp_packthread_tile_init<approx_exp, approx_exp, scale_fp32, InputClamping::None>();
+                }
+                for (uint32_t j = 0; j < dst_tiles; ++j) {
+                    exp_packthread_tile<approx_exp, approx_exp, false, false, InputClamping::None, pt_iterations>(
+                        j, pt_vector_mode);
+                }
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+            }
+#endif
 
             if constexpr (write_result_inplace) {
                 // The scores and the running sum alternate on the packer; reconfigure between them
