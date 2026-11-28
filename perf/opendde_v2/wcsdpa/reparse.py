@@ -26,11 +26,14 @@ if sys.argv[1] == "--show":
             bp = b["period"]["TRISC_1"]["med"]
             sec = lambda cyc: TODAY[r["S"]] * cyc / bp   # noqa: E731
             print(f"    vs plain: period {per - bp:+.0f} cycles ({sec(per - bp):+.2f} s a fold)")
-            if "QKEXP" in r["ablate"]:   # one-pass ceiling: MAX and SUBEXP go, QK takes the exp and the row-sum pack
+            if any(a.startswith("QKEXP") for a in r["ablate"]):
+                # one-pass ceiling: MAX and SUBEXP go, QK takes the exp (math thread, or pack thread for QKEXPPT) and
+                # the row-sum pack. The arm still runs MAX and SUBEXP, so its period growth is what QK took on.
                 gone = math(b, "TA_MAX") + math(b, "TA_SUBEXP")
                 add = math(r, "TA_QK") - math(b, "TA_QK")
-                print(f"    one-pass: -(MAX + SUBEXP) {gone:.0f} + QK growth {add:.0f} = {add - gone:+.0f} cycles an "
-                      f"iteration, {TODAY[r['S']]} -> {TODAY[r['S']] + sec(add - gone):.2f} s a fold ({sec(add - gone):+.2f})")
+                print(f"    one-pass: -(MAX + SUBEXP) {gone:.0f} + QK growth {add:.0f} (period growth {per - bp:.0f}) = "
+                      f"{add - gone:+.0f} cycles an iteration, {TODAY[r['S']]} -> {TODAY[r['S']] + sec(add - gone):.2f} s "
+                      f"a fold ({sec(add - gone):+.2f}) before the guard")
     sys.exit(0)
 
 arms = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
