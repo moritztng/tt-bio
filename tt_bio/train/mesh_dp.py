@@ -94,7 +94,7 @@ def open_galaxy_submesh(
     *,
     full_shape: Tuple[int, int] = (8, 4),
     max_payload_bytes: int = 8192,
-    trace_region_size: int = 0,
+    trace: str | None = None,
     eth_dispatch: bool | None = None,
 ):
     """Open a clean single-submesh Blackhole Galaxy ``MeshDevice`` and bind ``tenstorrent._device``.
@@ -116,8 +116,9 @@ def open_galaxy_submesh(
 
     configure_fp32_ring_fabric(max_payload_bytes)
     open_kw: dict[str, Any] = {}
-    if trace_region_size > 0:
-        open_kw["trace_region_size"] = int(trace_region_size)
+    if trace:
+        from ..tenstorrent import trace_region_bytes
+        open_kw["trace_region_size"] = trace_region_bytes(trace)
     use_eth = eth_dispatch
     if use_eth is None:
         from .. import tenstorrent as T
