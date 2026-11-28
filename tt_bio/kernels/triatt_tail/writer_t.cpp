@@ -21,9 +21,6 @@
 #ifndef TAIL_NBANK
 #define TAIL_NBANK 0   // stagger channel tile n by core index (n = (ni + n0) % Nt)
 #endif
-#ifndef TPIPE_H
-#define TPIPE_H 0   // half-tile (16-tile) z_cb double-buffering under TPIPE == 1 (0 extra L1 for z_cb)
-#endif
 
 void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
@@ -56,43 +53,6 @@ void kernel_main() {
     };
 
     if constexpr (TPIPE) {
-        if constexpr (TPIPE == 1 && TPIPE_H) {
-            auto zread_h = [&](uint32_t st, uint32_t bt, uint32_t off, uint32_t n, uint32_t q0) {
-                cb_reserve_back(z_cb, 16);
-                uint32_t lz = get_write_ptr(z_cb);
-                for (uint32_t q = q0; q < q0 + 16 && !(TAIL_ABL & 32); ++q, lz += tb)
-                    rows(z.get_noc_addr(((st * 32 + q) * Bt + bt) * Nt + n), lz, off, false);
-                noc_async_read_barrier();
-                cb_push_back(z_cb, 16);
-            };
-            auto zwrite_h = [&](uint32_t st, uint32_t bt, uint32_t off, uint32_t n, uint32_t q0) {
-                for (uint32_t q = q0; q < q0 + 16; q += GRAN) {
-                    cb_wait_front(s_cb, GRAN);
-                    uint32_t l1 = get_read_ptr(s_cb);
-                    for (uint32_t k = 0; k < GRAN && !(TAIL_ABL & 4); ++k, l1 += tb)
-                        rows(z.get_noc_addr(((st * 32 + q + k) * Bt + bt) * Nt + n), l1, off, true);
-                    noc_async_writes_flushed();
-                    cb_pop_front(s_cb, GRAN);
-                }
-            };
-            for (uint32_t u = u0; u < u0 + nunits; ++u) {
-                const uint32_t bg = u / St, st = u % St, bt = bg * R / 32, r0 = bg * R % 32;
-                const uint32_t off = (r0 >> 4) * 2 * FACE + (r0 & 15) * ROW;
-                zread_h(st, bt, off, TAIL_NBANK ? n0 : 0, 0);
-                for (uint32_t step = 0; step < 2 * Nt; ++step) {
-                    const uint32_t ni = step >> 1, h = step & 1;
-                    const uint32_t n = TAIL_NBANK ? (ni + n0) % Nt : ni;
-                    if (step + 1 < 2 * Nt) {
-                        const uint32_t ni2 = (step + 1) >> 1, h2 = (step + 1) & 1;
-                        const uint32_t n2 = TAIL_NBANK ? (ni2 + n0) % Nt : ni2;
-                        zread_h(st, bt, off, n2, h2 * 16);
-                    }
-                    zwrite_h(st, bt, off, n, h * 16);
-                }
-            }
-            noc_async_write_barrier();
-            return;
-        }
         auto zread = [&](uint32_t st, uint32_t bt, uint32_t off, uint32_t n) {
             cb_reserve_back(z_cb, 32);
             uint32_t lz = get_write_ptr(z_cb);
