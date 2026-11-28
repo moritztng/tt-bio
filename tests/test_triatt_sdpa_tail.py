@@ -19,8 +19,8 @@ def test_core_groups_disjoint_96():
             assert len(coords) == 16
             xs = [x for x, _ in coords]
             ys = [y for _, y in coords]
-            assert max(xs) - min(xs) <= 3
-            assert max(ys) - min(ys) <= 4
+            span = (max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
+            assert span in ((2, 8), (8, 2))
             for x, y in coords:
                 assert 0 <= x < grid[0] and 0 <= y < grid[1]
                 assert (x, y) not in seen
