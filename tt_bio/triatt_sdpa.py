@@ -224,11 +224,20 @@ _FAST_READ = env_int("TT_BIO_TRIATT_FAST_READ", 0)
 # cb_mask_in when its range crosses a head. torch.equal to the head split at 256/512/1024 (module A/B a0ec00a837,
 # qb2: 1024 42.88 -> 34.69 ms, 512 5.116 -> 4.676, 256 0.7706 -> 0.7167).
 _PACK_GRID = env_flag("TT_BIO_TRIATT_PACK_GRID", False)
+# Beside the pack grid the streaming kernel serves from this many key tiles up, the sizes where the pair is measured
+# to pay (a0ec00a837, qb2): 512 -16.8 % and 1024 -30.2 % against the stock kernel. At 256 the pair is +11 % while
+# each alone is -7..-8 %: either one already moves q, k, v and the output at ~380 GB/s there, which reads as the
+# DRAM rate limit (not verified), so the second has nothing left to take. Below the bound the pack grid serves alone.
+_STREAM_PACK_MIN_KT = 16
 
 
 def pack_grid() -> bool:
     from .tenstorrent import lever
     return bool(_PACK_GRID or lever("triatt_pack_grid"))
+
+
+def stream_beside_pack_grid(k_tiles: int) -> bool:
+    return k_tiles >= _STREAM_PACK_MIN_KT
 
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
              "HiFi4": ttnn.MathFidelity.HiFi4}
@@ -754,6 +763,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         and p["k_num_chunks"] == 1
         and p["Sq_chunk_t"] >= 2
         and p["valid_Skt"] == p["Skt"]
+        and (not use_linear or stream_beside_pack_grid(p["Skt"]))
         and q.dtype == k.dtype == v.dtype == bias.dtype == out.dtype == ttnn.bfloat16
         and p["Sk_chunk_t"] % SG.largest_subblock(p["Sq_chunk_t"], p["Sk_chunk_t"], p["dst_size"], max_h=1)[1] == 0
     )
