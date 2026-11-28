@@ -9,6 +9,8 @@ base arms. The clocks are printed beside it; an arm whose in-fold median is unde
 Numerics: an arm with the base arm's coords sha256 at every seed is bit-identical. Otherwise every sample of every
 seed is compared with the base arm's sample of the same name (CA RMSD, Kabsch, interchangeable chains matched,
 perf/kestrel/fairgpu/seed_floor.py), next to the base arm's own seed floor (its top file, seed against seed).
+BH folds are not always run-to-run deterministic on one chip, tree and seed. When the base arms differ from each
+other, their sample-against-sample deviation is printed as the rerun floor: a lever inside it has not moved the fold.
 """
 import argparse, itertools, json, re, statistics as st, sys
 from pathlib import Path
@@ -72,10 +74,24 @@ def top(a, seed):
     return next(p for p in sorted(a["dirs"][seed].glob("*.cif")) if "_model_" not in p.name)
 
 
+def moved(a, ref):
+    """CA RMSD of every sample of arm `a` against arm `ref`'s sample of the same seed and name."""
+    return [compare(load(g), load(f))["ca_rmsd_a"] for s in seeds for f in sorted(a["dirs"][s].glob("*.cif"))
+            if (g := ref["dirs"][s] / f.name).exists()]
+
+
+def spread(r):
+    return f"median {st.median(r):.3f} max {max(r):.3f} A, {sum(x <= 0.60 for x in r)}/{len(r)} under 0.60"
+
+
 seeds = sorted(base[0]["sha"])
 floor = [compare(load(top(base[0], s)), load(top(base[0], t)))["ca_rmsd_a"] for s, t in itertools.combinations(seeds, 2)]
 print(f"base seed floor (top file, seeds {seeds} pairwise): CA RMSD {floor} A, median {st.median(floor):.3f}")
 out["base"] = {"warm_mean_s": round(base_mean, 3), "aiclk": round(base_clk), "seed_floor_ca_a": floor}
+rerun = [x for b in base[1:] if b["sha"] != base[0]["sha"] for x in moved(b, base[0])]
+if rerun:
+    print(f"base rerun floor (base arm against base arm, same seeds, {len(rerun)} samples): CA RMSD {spread(rerun)}")
+    out["base"] |= {"rerun_ca_a": rerun, "rerun_median_a": round(st.median(rerun), 3), "rerun_max_a": max(rerun)}
 
 for label, group in by.items():
     if label == "base":
@@ -92,17 +108,12 @@ for label, group in by.items():
     line = (f"{label}: {mean:.3f} s a fold, {mean - base_mean:+.3f} s ({mean / base_mean - 1:+.2%}) vs base, "
             f"AICLK {clk:.0f} vs {base_clk:.0f}; bit-identical to base: {same}; arms reproduce: {rec['reproduces']}")
     if not same:
-        a, r = done[0], []
-        for s in seeds:
-            for f in sorted(a["dirs"][s].glob("*.cif")):
-                g = base[0]["dirs"][s] / f.name
-                if g.exists():
-                    r.append(compare(load(g), load(f))["ca_rmsd_a"])
+        a = done[0]
+        r = moved(a, base[0])
         dconf = max(abs(x - y) for s in seeds for x, y in zip(a["conf"][s], base[0]["conf"][s]))
         rec |= {"ca_rmsd_a": r, "ca_median_a": round(st.median(r), 3), "ca_max_a": max(r),
                 "under_0p60": sum(x <= 0.60 for x in r), "conf_max_abs_diff": round(dconf, 4)}
-        line += (f"\n  CA RMSD vs base, {len(r)} matched samples: median {st.median(r):.3f} max {max(r):.3f} A, "
-                 f"{rec['under_0p60']}/{len(r)} under 0.60; pLDDT/pTM/ipTM max abs diff {dconf:.4f}")
+        line += f"\n  CA RMSD vs base, {len(r)} matched samples: {spread(r)}; pLDDT/pTM/ipTM max abs diff {dconf:.4f}"
     print(line)
     out["levers"][label] = rec
 if A.json:
