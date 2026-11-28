@@ -170,7 +170,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     # Circular buffers: base SDPA CBs (one_k_trim + unused A/sink CBs omitted, double-buffered cb_out) + sdpa_tail CBs.
     tile_b = SG.tile_bytes(ttnn.bfloat16)
-    zout_in_reader = (ZOUT_READER_OVERRIDE == 1) if ZOUT_READER_OVERRIDE in (0, 1) else (out_t and S > 512)
+    zout_in_reader = ZOUT_READER_OVERRIDE == 1
     extra_cbs = [
         (11, H, tile_b, ttnn.bfloat16),                                    # cb_wo: Wo[:, h]
         (12, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_gate_in (1-slot, read after cb_out)

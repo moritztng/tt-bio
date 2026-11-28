@@ -575,12 +575,12 @@ void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_
 #ifdef GATE_PACK_THREAD
         tile_regs_commit();
         PACK(TTI_SEMWAIT(
-            p_stall::STALL_TDMA | p_stall::STALL_CFG,
+            p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
             semaphore::t6_sem(semaphore::MATH_PACK),
             p_stall::STALL_ON_ZERO));
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
         for (uint32_t j = 0; j < G; ++j) {
-            gate_poly_tile_pack<GATE_POLY, G>(j);
+            gate_poly_tile_pack_nostall<GATE_POLY, G>(j);
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         for (uint32_t j = 0; j < G; ++j) {

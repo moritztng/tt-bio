@@ -159,6 +159,35 @@ ALWI void gate_poly_tile_pack(uint32_t ip) {
         []() __attribute__((always_inline)) { ckernel::sfpu::_sig_rows_<V, true, GAP * 32>(); }, ip, (int)VectorMode::RC)));
 }
 
+// Same as gate_poly_tile_pack without _llk_math_eltwise_unary_sfpu_start_'s STALLWAIT(STALL_SFPU, MATH),
+// which serializes TRISC_PACK SFPU behind TRISC_MATH FPU on the opposite DST half. Caller must have already
+// waited on MATH_PACK with STALL_SFPU | STALL_CFG before invoking.
+#ifdef TRISC_PACK
+namespace ckernel {
+namespace sfpu {
+template <uint32_t V, uint32_t GAP>
+ALWI void _gate_poly_pack_nostall_(uint32_t ip) {
+    _sig_init_<V>();
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+#pragma GCC unroll 0
+    for (int face = 0; face < 4; face++) {
+        _sig_rows_<V, true, GAP * 32>();
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+    }
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    math::clear_dst_reg_addr();
+}
+}  // namespace sfpu
+}  // namespace ckernel
+#endif
+
+template <uint32_t V, uint32_t GAP>
+ALWI void gate_poly_tile_pack_nostall(uint32_t ip) {
+    PACK((ckernel::sfpu::_gate_poly_pack_nostall_<V, GAP>(ip)));
+}
+
 template <uint32_t V = 2>
 ALWI void silu_poly_v_tile_pack(uint32_t idst) {
     PACK((ckernel::sfpu::_sig_init_<V>()));

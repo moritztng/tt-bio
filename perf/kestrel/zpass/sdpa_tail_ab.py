@@ -271,7 +271,7 @@ def main():
             out_t = mode.strip() == "zt"
             for s_str in args.sizes.split(","):
                 S = int(s_str)
-                rec = run_size(S, args.reps, card, out_t, dev, tag="v6_default")
+                rec = run_size(S, args.reps, card, out_t, dev, tag="v7_default")
                 rows.append(rec)
                 print(json.dumps(rec), flush=True)
                 if args.out:
@@ -279,8 +279,7 @@ def main():
                         f.write(json.dumps(rec) + "\n")
                 if args.also_v6_abl and out_t and S == 1024:
                     for lbl, kw in [
-                        ("v6_math_gate", {"pack_gate": False}),
-                        ("v6_fp32_dst", {"ckc_tail_override": fp32_ckc, "pack_gate": False}),
+                        ("v7_math_gate", {"pack_gate": False}),
                     ]:
                         rec2 = run_size(S, args.reps, card, True, dev, tag=lbl, **kw)
                         rows.append(rec2)
