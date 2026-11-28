@@ -18,13 +18,15 @@ while :; do
   echo "wait card $C $(date -u +%FT%TZ): booking $(date -u -d @$s +%FT%TZ)"; sleep 30
 done
 echo "start $(date -u +%FT%TZ)"
+L=$(readlink -f $(ls /home/ttuser/spd_qb*_chip$C.lock | head -1)); exec 9> "$L"
+flock -w 300 9 || { echo "lock busy $(date -u +%FT%TZ)"; $B rm $O_; exit 75; }
 ( export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$O_
   export TT_METAL_HOME=$METAL PYTHONPATH=$T:$METAL/ttnn:$METAL/tools:$METAL
   export LD_LIBRARY_PATH=$METAL/build_Release/lib TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
-  cd "$OUT" && timeout -s INT ${TMO:-1440} $PY "$T/perf/kestrel/difn/${PROBE_SCRIPT:-sdpa_stage.py}" "$OUT/${PROBE_OUT:-stage.jsonl}" "$@"
+  cd "$OUT" && timeout -s INT ${TMO:-1440} $PY "$T/perf/kestrel/difn/${PROBE_SCRIPT:-sdpa_stage.py}" "$OUT/${PROBE_OUT:-stage.jsonl}" "$@" 9>&-
   rc=$?
   if [ -n "${EXTRA_PROBE:-}" ]; then
-    timeout -s INT ${EXTRA_TMO:-300} $PY "$T/perf/kestrel/difn/$EXTRA_PROBE" "$OUT/${EXTRA_OUT:-extra.jsonl}" "$@"
+    timeout -s INT ${EXTRA_TMO:-300} $PY "$T/perf/kestrel/difn/$EXTRA_PROBE" "$OUT/${EXTRA_OUT:-extra.jsonl}" "$@" 9>&-
     erc=$?
     echo "extra_probe rc=$erc $(date -u +%FT%TZ)"
     [ $rc -eq 0 ] && rc=$erc
