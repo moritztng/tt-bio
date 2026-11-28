@@ -1559,6 +1559,82 @@ ALWI void matmul_blocks(
     cb_pop_front(in1_cb, K * N);
 }
 
+#ifdef PV_FROM_DST
+// PROBE (tt_bio.triatt_sdpa._PV_DST, never a shipped knob): out = P @ V with the P tile handed to the matmul
+// from DST instead of from the unpacker. It answers one question for a fused one-pass softmax whose score
+// tile never leaves DST: can a 32x32 tile in DST be the matmul's left operand. The LLK does this for one face
+// in the eltwise ops (cmath_common.h move_d2b_fixed_face behind a dummy SrcB valid); here it is a whole tile.
+// The P tile is copied L1 -> DST tile 1, moved DST -> SrcB by MOVD2B, and the stock MVMUL loop accumulates
+// onto DST tile 0 across the K inner tiles. Same MVMULs on the same values as the stock path, so the output
+// must be bit-identical to it. Slow by construction (inits a tile): a correctness probe, no timing claim.
+#ifdef TRISC_MATH
+inline void pv_dst_tile_to_srcb(uint32_t src_tile) {
+    // ADDR_MOD_3 is not one of the matmul's (0, 1, 2, 4, 5, 6); the datacopy init may have set it, so set here.
+    addr_mod_t{
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 0},
+    }
+        .set(ADDR_MOD_3);
+    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(src_tile);
+    // The unpacker has loaded a decoy tile into SrcB and set its valid; MOVD2B then owns the math-side bank.
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::SRCB_VLD);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 0, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 0);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 4, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 4);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 8, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 8);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 12, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 12);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 16, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 16);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 20, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 20);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 24, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 24);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 28, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 28);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 32, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 32);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 36, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 36);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 40, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 40);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 44, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 44);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 48, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 48);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 52, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 52);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 56, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 56);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 60, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 60);
+}
+#endif
+
+ALWI void pv_from_dst(
+    const uint32_t& in0_cb,
+    const uint32_t& in1_cb,
+    const uint32_t& out_cb,
+    const uint32_t& M,
+    const uint32_t& N,
+    const uint32_t& K) {
+    constexpr uint32_t scratch = 1;  // DST tile the P tile passes through; the output accumulates in tile 0
+    reconfig_data_format(in1_cb, in0_cb);
+    cb_wait_front(in1_cb, K * N);
+    cb_wait_front(in0_cb, M * K);
+    cb_reserve_back(out_cb, M * N);
+    for (uint32_t r = 0; r < M; r++) {
+        for (uint32_t n = 0; n < N; n++) {
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < K; k++) {
+                reconfig_data_format_srca(in1_cb, in0_cb);
+                copy_tile_to_dst_init_short(in0_cb);
+                copy_tile(in0_cb, r * K + k, scratch);
+                reconfig_data_format_srca(in0_cb, in1_cb);
+                // in0 of the matmul is a decoy: V is unpacked into SrcB only for its valid, MOVD2B overwrites it.
+                mm_block_init_short(in1_cb, in1_cb, 0 /*transpose*/, 1 /*ct_dim*/, 1 /*rt_dim*/, 1 /*kt_dim*/);
+                UNPACK((llk_unpack_AB_matmul(in1_cb, in1_cb, k * N + n, k * N + n, 1, 1, 1)));
+                MATH((pv_dst_tile_to_srcb(scratch)));
+                MATH((matmul_block_math_dynamic_throttle(in1_cb, in1_cb, 0, 0 /*transpose*/, 1, 1)));
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile<true>(0, out_cb, r * N + n);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(out_cb, M * N);
+    cb_pop_front(in1_cb, K * N);
+}
+#endif
+
 template <uint32_t M>
 void matmul_reduce(uint32_t in1_cb, const uint32_t& out_cb) {
     // precondition: in0_cb has M*K produced
@@ -2232,6 +2308,9 @@ void sdpa_inner_loop(
             pack_reconfig_data_format(alias_mm2_cur_out);
 
             /* OUT_IM = QK @ V_CHUNK */
+#ifdef PV_FROM_DST
+            pv_from_dst(cb_qk_im, cb_v_in, alias_mm2_cur_out, Sq_chunk_t, vDHt, Sk_chunk_t);
+#else
             matmul_blocks(
                 cb_qk_im,
                 cb_v_in,
@@ -2246,6 +2325,7 @@ void sdpa_inner_loop(
                 out_subblock_h,
                 out_subblock_w,
                 false /*transpose*/);
+#endif
 
             cb_pop_front(cb_qk_im, qk_chunk_tiles);
             }

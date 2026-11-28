@@ -180,6 +180,11 @@ if _ABLATE:
 # (TA_QK, TA_MAX, TA_SUBEXP, TA_PV, TA_CORR). Values are unchanged; read them under a profiler build.
 _ZONES = bool(os.environ.get("TT_BIO_TRIATT_ZONES"))
 
+# PROBE, never a shipped knob (perf/kestrel/wcsdpa/ab.py arm `pvdst=_PV_DST:1`): the P @ V stage takes its
+# P tile from DST (MOVD2B into SrcB) instead of from the unpacker. Bit-identical to the stock stage by
+# construction and several times slower; it exists to prove the data path a fused one-pass softmax needs.
+_PV_DST = env_int("TT_BIO_TRIATT_PV_DST", 0)
+
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
              "HiFi4": ttnn.MathFidelity.HiFi4}
 
@@ -667,7 +672,8 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                 kv_chain=KV_CHAIN["wormhole" if is_wormhole() else "blackhole"],
                 defines_extra={**_mask_defines(p["k_num_chunks"]),
                                **{f"ABLATE_{a}": 1 for a in _ABLATE},
-                               **({"TRIATT_ZONES": 1} if _ZONES else {})})
+                               **({"TRIATT_ZONES": 1} if _ZONES else {}),
+                               **({"PV_FROM_DST": 1} if _PV_DST else {})})
     except Exception as exc:  # noqa: BLE001 -- an L1 refusal must reach the stock op, not the caller
         drop()
         if "circular buffers" not in str(exc):
