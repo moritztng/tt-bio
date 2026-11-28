@@ -5,20 +5,20 @@
 set -u
 C=$1; OUT=$2; shift 2; T=$(cd "$(dirname "$0")/../../.." && pwd)
 PY=$HOME/tt-bio-dev/env/bin/python; METAL=$HOME/tt-metal-b2z
-B="python3 $HOME/spd/feed/book.py"; O_=kestrel-wc-difn
+B="python3 $HOME/spd/feed/book.py"; O_=${OWNER:-kestrel-wc-difn}
 mkdir -p "$OUT"; exec >> "$OUT/run.log" 2>&1
 echo "waiter pid $$ card $C tree $(cat $T/.sha 2>/dev/null) $(date -u +%FT%TZ)"
 busy() { $B active $C --except $O_ >/dev/null || fuser /dev/tenstorrent/$C >/dev/null 2>&1; }
 t0=$(date -u +%s)
 while :; do
-  s=$($B add $O_ $C ${DUR:-1560} --note "wc-difn DiT SDPA stage probe (mask-add cost, dit_mask_dest f64 + ms)" | cut -d' ' -f1)
+  s=$($B add $O_ $C ${DUR:-1560} --note "${NOTE:-wc-difn DiT SDPA stage probe (mask-add cost, dit_mask_dest f64 + ms)}" | cut -d' ' -f1)
   [ -n "$s" ] || { echo "book.py add failed"; exit 2; }
   [ $(date -u +%s) -ge $s ] && ! busy && break
   [ $(( $(date -u +%s) - t0 )) -ge ${WAIT_MAX:-28800} ] && { echo "gave up waiting"; $B rm $O_; exit 3; }
-  echo "wait card $C $(date -u +%FT%TZ): booking $(date -u -d @$s +%FT%TZ)"; sleep 60
+  echo "wait card $C $(date -u +%FT%TZ): booking $(date -u -d @$s +%FT%TZ)"; sleep 30
 done
 echo "start $(date -u +%FT%TZ)"
-( export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:kestrel-wc-difn
+( export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$O_
   export TT_METAL_HOME=$METAL PYTHONPATH=$T:$METAL/ttnn:$METAL/tools:$METAL
   export LD_LIBRARY_PATH=$METAL/build_Release/lib TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
   cd "$OUT" && timeout -s INT ${TMO:-1440} $PY "$T/perf/kestrel/difn/sdpa_stage.py" "$OUT/stage.jsonl" "$@" )
