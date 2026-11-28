@@ -20,5 +20,14 @@ export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:ke
 say "start load $(cut -d' ' -f1-3 /proc/loadavg) aiclk $(cat /sys/class/tenstorrent/tenstorrent!$C/tt_aiclk 2>/dev/null)"
 ( export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT/tt-logs TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
   cd "$OUT" && timeout -s TERM $TO timeout -s INT $((TO-30)) $PY $T/perf/kestrel/wcsdpa/ab.py "$OUT" "$@" ) > "$OUT/ab.log" 2>&1
-say "ab rc=$? rows $(wc -l < "$OUT/ab.jsonl" 2>/dev/null)"
+rc=$?; say "ab rc=$rc rows $(wc -l < "$OUT/ab.jsonl" 2>/dev/null)"
+# A kernel that hung (ab.py --hang-s exits through faulthandler, or the timeout fired) leaves the cores waiting.
+# Reopen the chip on the stock kernel before the booking ends, so the next row starts from a reset, working chip.
+if [ $rc -ne 0 ] && { grep -q "Timeout (" "$OUT/ab.log" || [ $rc -ge 124 ]; }; then
+  say "HANG: $(grep "^# warm" "$OUT/ab.log" | tail -1)"
+  ( export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT/tt-logs TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
+    cd "$OUT" && timeout -s TERM 90 $PY $T/perf/kestrel/wcsdpa/ab.py "$OUT/recover" --sizes 256 --rounds 1 \
+      --target-s 0.2 --arms base ) > "$OUT/recover.log" 2>&1
+  say "recover rc=$? rows $(wc -l < "$OUT/recover/ab.jsonl" 2>/dev/null) (0 and 1 row = the chip runs the stock kernel again)"
+fi
 $BOOK rm $OWNER >/dev/null 2>&1; say DONE

@@ -11,7 +11,7 @@ softmax((q k^T + bias) * scale) v on --ref-rows batch rows (rel_rms).
 
     python ab.py OUT --sizes 256,512,1024 --arms base,hoist=_HOIST:1
 """
-import argparse, json, os, statistics, subprocess, sys, time
+import argparse, faulthandler, json, os, statistics, subprocess, sys, time
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
@@ -22,6 +22,8 @@ ap.add_argument("--heads", type=int, default=16)
 ap.add_argument("--rounds", type=int, default=6)
 ap.add_argument("--target-s", type=float, default=1.0, help="seconds of calls a timed block")
 ap.add_argument("--ref-rows", type=int, default=8)
+ap.add_argument("--hang-s", type=float, default=0, help="exit 1 with a traceback when one arm's warm-up or one "
+                "timed block takes longer (a hung kernel never returns to Python; faulthandler's watchdog needs no GIL)")
 A = ap.parse_args()
 OUT = Path(A.out); OUT.mkdir(parents=True, exist_ok=True)
 LOG = open(OUT / "ab.jsonl", "a")
@@ -97,6 +99,9 @@ for S in [int(x) for x in A.sizes.split(",")]:
     outs, reps, first = {}, {}, None
     for name, sets in ARMS:   # warm-up, numerics, reps
         arm_on(sets)
+        print(f"# warm S={S} arm={name}", flush=True)
+        if A.hang_s:
+            faulthandler.dump_traceback_later(A.hang_s, exit=True)
         o = call()
         got = ttnn.to_torch(o)[:, :, :S].float()
         ttnn.deallocate(o)
@@ -105,6 +110,8 @@ for S in [int(x) for x in A.sizes.split(",")]:
             ttnn.deallocate(call())
         ttnn.synchronize_device(dev)
         reps[name] = max(3, int(A.target_s / ((time.perf_counter() - t) / 3)))
+        if A.hang_s:
+            faulthandler.cancel_dump_traceback_later()
         first = got if first is None else first
         d = (got.double() - first.double())
         outs[name] = dict(pick=T.SDPA_CHUNK_PICKS.get((S, S)), equal_vs_first=bool(torch.equal(got, first)),
@@ -118,12 +125,16 @@ for S in [int(x) for x in A.sizes.split(",")]:
     for r in range(A.rounds):
         for name, sets in (ARMS if r % 2 == 0 else ARMS[::-1]):   # ABBA
             arm_on(sets)
+            if A.hang_s:
+                faulthandler.dump_traceback_later(A.hang_s, exit=True)
             ttnn.deallocate(call())
             ttnn.synchronize_device(dev)
             t0, t = time.monotonic(), time.perf_counter()
             for _ in range(reps[name]):
                 ttnn.deallocate(call())
             ttnn.synchronize_device(dev)
+            if A.hang_s:
+                faulthandler.cancel_dump_traceback_later()
             per[name].append((time.perf_counter() - t) / reps[name])
             spans[name].append((t0, time.monotonic()))
     base = statistics.median(per[ARMS[0][0]])
