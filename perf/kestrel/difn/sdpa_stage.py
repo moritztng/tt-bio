@@ -7,6 +7,9 @@ the finish_bias form. Arms:
     vkernel    tt_bio's own compute kernel without the lever's define: must equal served bit for bit
     no_mask    that kernel with neither the mask copy nor the mask add (time only: the bound of the lever)
     mask_dest  dit_mask_dest: the mask copied into the dest the QK matmul accumulates onto
+    mask16, mask16_dest   the same two with the mask uploaded bf16 (dit_mask_bf16; error is against the fp32 mask)
+    no_exp     own kernel without the exponential (time only: the SFPU exp's share)
+    hifi2      served at HiFi2 (the two matmuls' share: two of four fidelity phases)
 Each arm: ms a call (one sync over n calls) with AICLK sampled during, rel_rms / max_abs against a float64 attention on
 the real rows. Time only, no profiler. Usage (p300: TT_VISIBLE_DEVICES=<card>):
     python sdpa_stage.py OUT.jsonl [N ...]
@@ -30,7 +33,7 @@ H, P, D, B = 16, 64, 48, 5
 REAL = {2048: 1924, 1024: 926, 512: 462}
 dev = T.get_device()
 out_f = open(sys.argv[1], "a")
-sizes = [int(a) for a in sys.argv[2:]] or [512, 1024, 2048]
+sizes = [int(a) for a in sys.argv[2:]] or [1024, 2048, 512]
 SERVED = frozenset({"dit_qbox", "dit_mask_chain", "dit_qkvf", "dit_q128"})   # Blackhole normal's levers on this call
 T._LEVERS = SERVED
 
@@ -53,7 +56,7 @@ def inputs(N):
     m[:, :, n:, n:] = T._SDPA32_PAD_MASK
     up = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev)  # noqa: E731
     qd, md = up(qkv, ttnn.bfloat16), up(m, ttnn.float32)
-    return qd, md, ttnn.to_torch(qd).double(), ttnn.to_torch(md).double(), n, scale
+    return qd, md, up(m, ttnn.bfloat16), ttnn.to_torch(qd).double(), ttnn.to_torch(md).double(), n, scale
 
 
 def reference(q64, m64, n, scale, mask=True):
@@ -69,18 +72,22 @@ def reference(q64, m64, n, scale, mask=True):
     return out.reshape(B, n, H * P)
 
 
-def run(qkv, mask, scale, N, **kw):
+def run(qkv, mask, scale, N, fid=ttnn.MathFidelity.HiFi4, **kw):
     chunk, kc, grid, bx = T._sdpa32_chunks(dev, B, H, N)
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, 1, N, H * P]), ttnn.float32, ttnn.TILE_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
-    SG.sdpa(dev, qkv, qkv, qkv, mask, out, chunk, kc, grid, T._SDPA32_CKC, scale, qkv_fused=H, boxes=bx,
+    SG.sdpa(dev, qkv, qkv, qkv, mask, out, chunk, kc, grid, (fid,) + tuple(T._SDPA32_CKC[1:]), scale, qkv_fused=H, boxes=bx,
             mask_chain=N >= 512, **kw)
     return out
 
 
 ARMS = (("served", {}), ("vkernel", {"mask_preload": "kernel"}),
         ("no_mask", {"mask_preload": True, "defines_extra": {"ABLATE_MASK_PRELOAD": 1}}),
-        ("mask_dest", {"mask_preload": True}), ("served2", {}))
+        ("mask_dest", {"mask_preload": True}), ("mask16", {"m16": True}),
+        ("mask16_dest", {"m16": True, "mask_preload": True}),
+        ("no_exp", {"mask_preload": "kernel", "defines_extra": {"ABLATE_EXP": 1}}),
+        ("hifi2", {"fid": ttnn.MathFidelity.HiFi2}), ("served2", {}))
+TIME_ONLY = ("no_mask", "no_exp")   # their output is wrong by construction
 
 
 def timed(fn, n):
@@ -97,7 +104,7 @@ def timed(fn, n):
 
 
 for N in sizes:
-    qkv, mask, q64, m64, n, scale = inputs(N)
+    qkv, mask, mask16, q64, m64, n, scale = inputs(N)
     ref = reference(q64, m64, n, scale)
     ref[..., D::P] = 0.0   # the ones lane / pad lanes are the recentre's business, not attention's
     rn = float(ref.pow(2).mean().sqrt())
@@ -105,12 +112,14 @@ for N in sizes:
     for name, kw in ARMS:
         res = {"N": N, "tokens": n, "arm": name, "arch": T.arch_name(), "chunks": str(T._sdpa32_chunks(dev, B, H, N)[:3])}
         try:
-            fn = lambda: run(qkv, mask, scale, N, **kw)  # noqa: E731
+            kw = dict(kw)
+            mk = mask16 if kw.pop("m16", False) else mask
+            fn = lambda: run(qkv, mk, scale, N, **kw)  # noqa: E731
             y = ttnn.to_torch(fn()).double().reshape(B, N, H * P)[:, :n]
             y[..., D::P] = 0.0
             ms, clk = timed(fn, 2000 if N <= 512 else 600 if N <= 1024 else 300)   # >= 0.5 s a timed block: several clock samples
             res.update(ms=round(ms, 4), aiclk=clk)
-            if name != "no_mask":   # its output is the unbiased attention: time only
+            if name not in TIME_ONLY:
                 e = y - ref
                 res.update(rel_rms=float(e.pow(2).mean().sqrt()) / rn, max_abs=float(e.abs().max()),
                            finite=bool(torch.isfinite(y).all()))
@@ -123,5 +132,5 @@ for N in sizes:
         print(json.dumps(res), flush=True)
         out_f.write(json.dumps(res) + "\n")
         out_f.flush()
-    for t in (qkv, mask):
+    for t in (qkv, mask, mask16):
         ttnn.deallocate(t)
