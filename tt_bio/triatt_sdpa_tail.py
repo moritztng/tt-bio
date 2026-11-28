@@ -25,6 +25,7 @@ import struct
 
 import ttnn
 
+from . import mm_generic as MG
 from . import sdpa_generic as SG
 
 TILE = 32
@@ -72,7 +73,7 @@ def _split_mult8(total: int, n: int) -> list[tuple[int, int]]:
 
 def plan_chunks(S: int, B: int) -> tuple[int, int, int, int] | None:
     """Return (q_chunk, k_chunk, batch_pf, q_pf) for sequence S and batch B on 6 x 16-core groups."""
-    if S % TILE != 0 or B % 8 != 0 or S > 1024 or S < 64:
+    if S % (2 * TILE) != 0 or B % TILE != 0 or S > 1024 or S < 64 or B < 64:
         return None
     k_chunk = S
     q_chunk = 192 if S > 512 else min(256, S)
@@ -307,7 +308,9 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
                 fp32_dest_acc_en=p["fp32_dest_acc"], dst_full_sync_en=p["dst_full_sync"])),
     ]
     pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
-    return {"pd": pd, "kernels": kernels, "rt": (rr, wr), "plan": p}
+    addrs = (q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a)
+    return {"pd": pd, "kernels": kernels, "cbs": cbs, "semaphores": semaphores,
+            "rt": (rr, wr), "addrs": addrs, "plan": p}
 
 
 def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
@@ -322,6 +325,9 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         STATS[1] += 1
         return None
     if any(not _dram_tile_bf16(t) for t in (q, k, v, mask, g, wo, z_in, z_out)):
+        STATS[1] += 1
+        return None
+    if out_t and z_in.buffer_address() == z_out.buffer_address():
         STATS[1] += 1
         return None
     B, H, S_raw, DH = (int(d) for d in q.shape)
@@ -341,16 +347,26 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     dev = q.device()
     if e is None:
         e = _CACHE[key] = _build(dev, q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
-    else:
-        rr, wr = e["rt"]
-        q_a, k_a, v_a, m_a = q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address()
-        wo_a, g_a, zin_a, zout_a = wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address()
-        for _c, a in rr:
-            a[0], a[1], a[2], a[3] = q_a, k_a, v_a, m_a
-        for _c, a in wr:
-            a[0], a[1], a[2], a[3] = wo_a, g_a, zin_a, zout_a
-        e["kernels"][0].runtime_args = rr
-        e["kernels"][1].runtime_args = wr
+    addrs = (q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address(),
+             wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address())
+    if addrs != e["addrs"]:
+        pd = MG.bound_descriptor(e, addrs)
+        if pd is None:
+            MG.remember_bound(e, e["addrs"], e["pd"])
+            rr, wr = e["rt"]
+            q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a = addrs
+            for _c, a in rr:
+                a[0], a[1], a[2], a[3] = q_a, k_a, v_a, m_a
+            for _c, a in wr:
+                a[0], a[1], a[2], a[3] = wo_a, g_a, zin_a, zout_a
+            e["kernels"][0].runtime_args = rr
+            e["kernels"][1].runtime_args = wr
+            e["pd"] = ttnn.ProgramDescriptor(kernels=e["kernels"], semaphores=e["semaphores"],
+                                             cbs=e["cbs"])
+            MG.remember_bound(e, addrs, e["pd"])
+        else:
+            e["pd"] = pd
+        e["addrs"] = addrs
 
     ttnn.generic_op([q, k, v, mask, g, wo, z_in, z_out], e["pd"])
     STATS[0] += 1
