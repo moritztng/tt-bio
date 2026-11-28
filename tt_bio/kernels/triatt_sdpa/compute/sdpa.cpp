@@ -129,8 +129,10 @@ void kernel_main() {
         cb_wait_front(cb_identity_scale_in, 1);
 #if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
     defined(TRIATT_STREAMING)
-        cb_wait_front(cb_col_identity, 1);
-        cb_wait_front(cb_mask_in, qk_chunk_tiles);
+        if (num_phases > 0 && local_batch_start < local_batch_end && local_nh_start < local_nh_end) {
+            cb_wait_front(cb_col_identity, 1);
+            cb_wait_front(cb_mask_in, qk_chunk_tiles);
+        }
 
         for (uint32_t phase = 0; phase < num_phases; ++phase) {
             for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {

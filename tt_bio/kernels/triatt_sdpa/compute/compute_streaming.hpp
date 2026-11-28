@@ -1672,9 +1672,8 @@ void sdpa_triatt_streaming(
         mm_no_mop_init_short(cb_q_in, cb_kt_in, true, sbw, 1, DHt);
         MATH((seed_addrmod_init()));
 #if SEED_REPLAY_MOVES
-        if (q == 0) {
-            MATH((seed_replay_init()));
-        }
+        // reduce_c_row_group records into TRISC_MATH replay slots 0..14 on every q, so re-record every row.
+        MATH((seed_replay_init()));
 #endif
         if (q == 1) {
             exp_packthread_tile_init<true, true, scale_fp32, InputClamping::None>();
@@ -1758,7 +1757,9 @@ void sdpa_triatt_streaming(
 
     uint32_t pv_done = 0;
     uint32_t last_pv_h = 0;
+    bool pv_ran_last = false;
     for (uint32_t kt = 0; kt < kt_blocks; ++kt) {
+        pv_ran_last = false;
         // Pack-thread exp writes row Sq-1; rows 0..Sq-2 are already finalized in L1 after Phase 1's cur.max push.
         sub_exp_block_bcast_cols<false, scale_fp32, false /*blocked_pack*/>(
             cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, Sq_chunk_t - 1, kt * sbw, 1, sbw);
@@ -1780,6 +1781,7 @@ void sdpa_triatt_streaming(
             }
             run_pv_rows(pv_done, pv_h);
             pv_done += pv_h;
+            pv_ran_last = true;
         }
     }
 
@@ -1787,7 +1789,7 @@ void sdpa_triatt_streaming(
     // the PV batch that reads row Sq-1 synchronizes PACK's L1 writes to both cb_qkt_im[Sq-1] and cb_sum_B.
     cb_push_back(cb_sum_B, Sq_chunk_t);
 
-    if (rem_h != last_pv_h) {
+    if (!pv_ran_last || rem_h != last_pv_h) {
         mm_no_mop_init_short(cb_qkt_im, cb_v_in, false, vDHt, rem_h, Sk_chunk_t);
     }
     for (uint32_t r = pv_done; r < Sq_chunk_t; r += rem_h) {
