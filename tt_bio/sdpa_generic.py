@@ -715,7 +715,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
           split=None, kv_buffer_factor=2, fuse_qkv=None, gate=None, im_dtype=None,
           out_im_dtype=None, stats_dtype=None, kv_window=None, qkv_fused=None, css=None,
           keypad=None, merged_out=False, rows=None, kv_chain=False, boxes=None,
-          mask_chain=False, pv_l1acc=False, atom_frame=None):
+          mask_chain=False, pv_l1acc=False, atom_frame=None, mask_preload=False):
     """The ProgramDescriptor for the fold's SDPA call.
 
     `rows` is the real sequence length when q, k and v are head-pitched `[B, H, rows + 32, DH]`
@@ -739,6 +739,11 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     that multiply as its own program. Head-major and DHt == 1, so gate tile i is output tile i.
 
     `pv_l1acc` runs the compute kernel of `pv_l1acc_kernel_dir` (not with `css`, which patches its own).
+    `mask_preload` runs tt_bio's own compute kernel (`kernels/triatt_sdpa`, the wheel's plus guarded blocks) with
+    `QK_MASK_PRELOAD`: each k chunk's mask tiles are copied into the dest the QK matmul then accumulates onto, and
+    the separate mask-add pass over the packed scores (two unpacks, an add, a pack) does not run. The scores are
+    rounded to the score CB once instead of twice. "kernel" compiles that kernel without the define (a probe's
+    control: same arithmetic as the wheel's).
 
     `css` is `(lists, counts)` from `css_lists` (lists on device, ROW_MAJOR uint32): q chunk i visits
     only the key chunks its row lists (`css_kernel_dir`).
@@ -983,6 +988,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         # kernel's other granularities use.
         defines["GATE_GRANULARITY"] = str(
             valid_granularity(p["Sq_chunk_t"], max(p["dst_size"] // 2, 1)))
+    if mask_preload and mask_preload != "kernel":
+        defines["QK_MASK_PRELOAD"] = "1"
     if im_dtype not in (None, ttnn.bfloat16):
         # The block row-max LLK streams the score tiles at bf16's tile stride (its own header says
         # the operand must be bfloat16_b), so a narrower score CB takes the per-tile reduce.
@@ -1064,6 +1071,9 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     if pv_l1acc:
         assert css is None, "pv_l1acc and css both patch the compute kernel"
         compute_src = str(pv_l1acc_kernel_dir() / "compute/sdpa.cpp")
+    if mask_preload:
+        assert css is None and not pv_l1acc, "mask_preload runs tt_bio's own compute kernel"
+        compute_src = str(Path(__file__).resolve().parent / "kernels/triatt_sdpa/compute/sdpa.cpp")
 
     q_a, k_a, v_a = q.buffer_address(), k.buffer_address(), v.buffer_address()
     m_a, o_a = mask.buffer_address(), out.buffer_address()
@@ -1197,7 +1207,7 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            kw.get("kv_window"), kw.get("qkv_fused"), kw.get("css") is not None, bool(kw.get("merged_out")),
            kw.get("atom_frame"),
            kw.get("rows"), bool(kw.get("kv_chain")), kw.get("boxes"), bool(kw.get("mask_chain")),
-           bool(kw.get("pv_l1acc")),
+           bool(kw.get("pv_l1acc")), bool(kw.get("mask_preload")),
            # compiled in as EXP_APPROX_MODE: without it a same-shape approx call gets the exact program, or the reverse
            bool(kw.get("exp_approx_mode")),
            None if kw.get("keypad") is None else str(kw["keypad"].padded_shape))
