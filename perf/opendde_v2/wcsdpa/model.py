@@ -24,6 +24,8 @@ from the weights alone (LayerNorm radius x operator norm) would be free and is 4
 F, A, C = 1000.0, 950.0, 225.0
 EXP_WH = 88.0
 NORM_TILE, FOLD_MS, CALLS = 70.0, 0.1, 960          # guard: cycles a q or K tile, host fold a call, calls a fold
+FALLBACK = 0.075                  # share of iterations whose bound fails s < 32 and run two-pass (census: 2 % at 256 in
+                                  # recycle 1, 6 % in its last blocks, 2.9 % in the first blocks at 512; 5-10 % assumed at 1024)
 BAR_1024_S = 8.3                  # a third of the target saving (34.8 -> 10 s)
 # size: fold s today, q tile rows, score tiles, measured period, QK, MAX, SUBEXP, PV, tail, period without the exp
 # (K tile rows = score tiles / q tile rows)
@@ -38,7 +40,8 @@ def main():
         sec = lambda cyc: today * cyc / period   # noqa: E731
         exp = period - no_exp if no_exp else 41.0 * tiles          # 256 has no exp-removed arm: 41 a tile as measured
         guard = NORM_TILE * (rows + tiles / rows) + FOLD_MS * 1e-3 * CALLS / today * period
-        lo, hi = period - mx - subexp + exp + guard, period - mx - subexp + EXP_WH * tiles + guard
+        one = lambda e: period + guard + (1 - FALLBACK) * (e - mx - subexp)   # noqa: E731
+        lo, hi = one(exp), one(EXP_WH * tiles)
         print(f"{S}: period {period} (fit {fit:.0f}, {fit / period - 1:+.1%}); fixed {F / period:.0%}, per q row "
               f"{A * rows / period:.0%}, per score tile {C * tiles / period:.0%}")
         print(f"  s a fold: QK {sec(qk):.2f}  MAX {sec(mx):.2f}  SUBEXP {sec(subexp):.2f} (exp {sec(exp):.2f}, "
@@ -48,8 +51,9 @@ def main():
               f"({sec(lo) - today:+.2f} .. {sec(hi) - today:+.2f})")
         if S == 1024:
             need = BAR_1024_S / today * period
-            print(f"  kill line: QK(:QKEXP) - QK(plain) <= {mx + subexp - guard - need:.0f} cycles an iteration "
-                  f"({(mx + subexp - guard - need) / tiles:.0f} a score tile) for {-BAR_1024_S} s")
+            line = mx + subexp - (guard + need) / (1 - FALLBACK)
+            print(f"  kill line: QK(one-pass arm) - QK(plain) <= {line:.0f} cycles an iteration "
+                  f"({line / tiles:.0f} a score tile) for {-BAR_1024_S} s, the cheaper of :QKEXP and :QKEXPPT")
 
 
 if __name__ == "__main__":
