@@ -157,15 +157,28 @@ void kernel_main() {
     };
 
 #ifndef TAIL_ZOUT_IN_READER
+#ifdef ARCH_BLACKHOLE
+    constexpr uint32_t TRID_AG = 1;
+    constexpr uint32_t TRID_ZOUT = 2;
+#endif
     auto drain_zout_body = [&](uint32_t nb_out, uint32_t out_idx) {
         if constexpr (ZT_OUT == 0) {
 #if !(TAIL_ABL & 8)
             uint32_t op = get_read_ptr(cb_z_out);
             const uint32_t z_row = (nb_out * St + q0) * NQH + nq;
             for (uint32_t m = 0; m < valid_q_tiles; ++m, op += tb) {
+#ifdef ARCH_BLACKHOLE
+                noc_async_write_one_packet_with_trid(
+                    op, zout_acc.get_noc_addr(z_row + m * NQH), tb, TRID_ZOUT);
+#else
                 noc_async_write_page(z_row + m * NQH, zout_acc, op);
+#endif
             }
+#ifdef ARCH_BLACKHOLE
+            noc_async_write_flushed_with_trid(TRID_ZOUT);
+#else
             noc_async_writes_flushed();
+#endif
 #else
             (void)nb_out;
 #endif
@@ -173,6 +186,11 @@ void kernel_main() {
         } else {
             const uint32_t r = out_idx & (R - 1);
 #if !(TAIL_ABL & 8)
+#ifdef ARCH_BLACKHOLE
+            if (r == 0 && out_idx > 0) {
+                noc_async_write_flushed_with_trid(TRID_ZOUT);
+            }
+#endif
             const uint32_t row_base = get_read_ptr(cb_z_out);
             for (uint32_t m = 0; m < valid_q_tiles; ++m) {
                 const uint32_t src_tile = row_base + m * tb;
@@ -199,6 +217,11 @@ void kernel_main() {
             if (r == R - 1) {
 #if !(TAIL_ABL & 8)
                 asm volatile("" ::: "memory");
+#ifdef ARCH_BLACKHOLE
+                if (out_idx >= R) {
+                    noc_async_write_barrier_with_trid(TRID_ZOUT);
+                }
+#endif
                 const uint32_t b0 = nb_out + 1 - R;
                 const uint32_t bt = b0 / 32;
                 const uint32_t r0 = b0 % 32;
@@ -216,10 +239,19 @@ void kernel_main() {
                 for (uint32_t qi = 0; qi < total_q; ++qi, sq += 2 * SEG) {
                     const uint64_t dst = const_bank ? far : zout_acc.get_noc_addr(page);
                     if constexpr (R == 16) {
+#ifdef ARCH_BLACKHOLE
+                        noc_async_write_one_packet_with_trid(sq, dst + off, 2 * SEG, TRID_ZOUT);
+#else
                         noc_async_write(sq, dst + off, 2 * SEG);
+#endif
                     } else {
+#ifdef ARCH_BLACKHOLE
+                        noc_async_write_one_packet_with_trid(sq, dst + off, SEG, TRID_ZOUT);
+                        noc_async_write_one_packet_with_trid(sq + SEG, dst + off + FACE, SEG, TRID_ZOUT);
+#else
                         noc_async_write(sq, dst + off, SEG);
                         noc_async_write(sq + SEG, dst + off + FACE, SEG);
+#endif
                     }
                     far += far_stride;
                     page += q_page_stride;
@@ -251,7 +283,11 @@ void kernel_main() {
 #if !(TAIL_ABL & 2)
         const uint32_t src = get_read_ptr(cb_out);
 #if !(TAIL_ABL & 16)
+#if !defined(TAIL_ZOUT_IN_READER) && defined(ARCH_BLACKHOLE)
+        noc_async_write_one_packet_with_trid(src, self_y_dst_noc, y_bytes, TRID_AG);
+#else
         noc_async_write(src, self_y_dst_noc, y_bytes);
+#endif
 #endif
         if (i > 0) {
             noc_semaphore_inc(pair_ready_noc, 1);
@@ -259,8 +295,13 @@ void kernel_main() {
             noc_semaphore_wait_min(ready_sem_ptr, i * 2);
         }
 #if !(TAIL_ABL & 16)
+#if !defined(TAIL_ZOUT_IN_READER) && defined(ARCH_BLACKHOLE)
+        noc_async_write_one_packet_with_trid(src, pair_y_dst_noc, y_bytes, TRID_AG);
+        noc_async_write_barrier_with_trid(TRID_AG);
+#else
         noc_async_write(src, pair_y_dst_noc, y_bytes);
         noc_async_write_barrier();
+#endif
 #endif
         cb_pop_front(cb_out, Sq_chunk_t);
         noc_semaphore_inc(pair_done_noc, 1);
@@ -274,6 +315,12 @@ void kernel_main() {
 #if !(TAIL_ABL & 16)
             const uint32_t send_pair = (ring_pos + s) & 7;
             const uint32_t off = send_pair * pair_stride;
+#if !defined(TAIL_ZOUT_IN_READER) && defined(ARCH_BLACKHOLE)
+            noc_async_write_one_packet_with_trid(y_all_base + off, next_y_all_noc_base + off, y_bytes, TRID_AG);
+            noc_async_write_one_packet_with_trid(
+                y_all_base + off + slot_stride, next_y_all_noc_base + off + slot_stride, y_bytes, TRID_AG);
+            noc_async_write_barrier_with_trid(TRID_AG);
+#else
             if (valid_q_tiles == Sq_chunk_t) {
                 noc_async_write(y_all_base + off, next_y_all_noc_base + off, pair_stride);
             } else {
@@ -282,6 +329,7 @@ void kernel_main() {
                     y_all_base + off + slot_stride, next_y_all_noc_base + off + slot_stride, y_bytes);
             }
             noc_async_write_barrier();
+#endif
 #endif
             noc_semaphore_inc(next_ring_done_noc, 1);
         }
@@ -337,6 +385,10 @@ void kernel_main() {
 #ifndef TAIL_ZOUT_IN_READER
     cb_wait_front(cb_z_out, Sq_chunk_t);
     drain_zout_body(local_batch_end - 1, num_rows - 1);
+#ifdef ARCH_BLACKHOLE
+    noc_async_write_barrier_with_trid(TRID_ZOUT);
+    noc_async_write_set_trid(0);
+#endif
     noc_async_write_barrier();
 #endif
 }
