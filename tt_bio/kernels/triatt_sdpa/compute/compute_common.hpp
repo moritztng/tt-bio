@@ -340,7 +340,21 @@ inline void calculate_exp_21f() {
 inline void xs_sem_init() {
     using namespace ckernel;
     TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::FPU_SFPU));
+#if defined(ABLATE_XSGATE)
+    TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::PACK_DONE));
+#endif
 }
+#if defined(ABLATE_XSGATE)
+// CANDIDATE FIX under test (TT_BIO_TRIATT_ABLATE=XSGATE): the packer's wait for the commit stalls only packer
+// instructions (llk_pack_common.h: SEMWAIT(STALL_TDMA, MATH_PACK)), so nothing holds the pack thread's
+// exponentials and their init back until this thread has left the SFPU. PACK_DONE (unused by the LLK) carries
+// that as a token: posted here after the group's exponentials, taken by the pack thread before its own.
+inline void xs_post_group() {
+    using namespace ckernel;
+    TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::MATH | p_stall::WAIT_SFPU);
+    TTI_SEMPOST(semaphore::t6_sem(semaphore::PACK_DONE));
+}
+#endif
 inline void xs_take_sfpu() {
     using namespace ckernel;
     TTI_SEMWAIT(p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
@@ -349,6 +363,14 @@ inline void xs_take_sfpu() {
 }
 #endif
 #ifdef TRISC_PACK
+#if defined(ABLATE_XSGATE)
+inline void xs_wait_group() {
+    using namespace ckernel;
+    TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
+                semaphore::t6_sem(semaphore::PACK_DONE), p_stall::STALL_ON_ZERO);
+    TTI_SEMGET(semaphore::t6_sem(semaphore::PACK_DONE));
+}
+#endif
 inline void xs_give_sfpu() {
     using namespace ckernel;
     TTI_STALLWAIT(p_stall::STALL_PACK | p_stall::STALL_SYNC, p_stall::WAIT_SFPU);
@@ -444,6 +466,9 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
 #endif
                     exp_tile<approx_exp, approx_exp, false, false, InputClamping::None, 32>(j, (int)VectorMode::None);
                 }
+#if defined(ABLATE_XSGATE)
+                MATH((xs_post_group()));
+#endif
             } else
 #endif
             for (uint32_t j = 0; j < dst_tiles; ++j) {
@@ -510,6 +535,9 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
 #endif
 #if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
             if (xs_pt) {
+#if defined(ABLATE_XSGATE)
+                PACK((xs_wait_group()));
+#endif
 #if !defined(ABLATE_XSMATHALL)
                 if (i == 0 && u == 0) {
                     exp_packthread_tile_init<approx_exp, approx_exp, scale_fp32, InputClamping::None>();
