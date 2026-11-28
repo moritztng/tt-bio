@@ -18,6 +18,9 @@ D-ko-327): after the cold round, one start for all chips, then each chip folds `
 with no barrier. Each chip gets one line, its rate = folds / (its last output - the start), and its clock is read over
 its own stretch only. `predictions_per_s` on that line is chips x that rate, so dividing by `chips` gives the chip, as
 for a round. Every line says `timing: lockstep|stream`; a verdict never mixes the two in one cell.
+A streamed chip serves back-to-back folds the way the worker loop does (`worker._finishes_on_host`): for OpenDDE,
+Kestrel and Protenix the finish of fold N (rank, structure files, confidence write-out, host only) runs on one finisher
+thread while the chip folds N+1. The line says `finish: overlap|inline`; `--inline-finish` gives the serial order.
 
 Sampled during each round, never at a boundary: AICLK per chip at 1 Hz (`perf/clocksample.py`; a chip under its
 arch floor discards the round as `clock_artifact`), foreign CPU and foreign device holders (`perf/fairbox.py`).
@@ -39,6 +42,8 @@ import statistics
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # perf/, for clocksample and fairbox
@@ -131,6 +136,15 @@ def chip_main(chip, a, barrier, results):
         results.put({"chip": chip, "phase": "error", "error": f"{type(exc).__name__}: {str(exc)[:600]}"})
         barrier.abort()
         return
+    rounds(state, a, chip, cfg, jobs[0], out, coords, barrier, results,
+           overlap=a.stream and not a.inline_finish and W._finishes_on_host(cfg))
+
+
+def rounds(state, a, chip, cfg, job, out, coords, barrier, results, overlap):
+    """The chip's folds, one per round. A streamed chip folds the way the worker loop serves back-to-back jobs: with
+    ``overlap`` (the model finishes on the host: rank, structure files, confidence write-out) fold N's finish runs on
+    one finisher thread while the chip folds N+1, at most one in flight. A fold's t1 is still its written output."""
+    finisher, pending = ThreadPoolExecutor(1, thread_name_prefix="finish"), None
     for i in range(1 + (a.rounds if a.stream else a.max_attempts)):
         seed = a.seed + 1000 * a.chips.index(chip) + i
         try:
@@ -141,22 +155,41 @@ def chip_main(chip, a, barrier, results):
         sdir = out / f"r{i}-s{seed}"
         sdir.mkdir(parents=True, exist_ok=True)  # the worker makes it before predict_one (run_job)
         t0 = time.time()
-        err = None
         coords.clear()
         try:
-            metrics, _, _ = state.predict_one(seeded(jobs[0], seed), dict(cfg, seed=seed, struct_dir=str(sdir)))
+            finish, err = state.fold_one(seeded(job, seed), dict(cfg, seed=seed, struct_dir=str(sdir))), None
         except Exception as exc:  # noqa: BLE001 -- a failing prediction is a result
-            import traceback
-            frames = "".join(traceback.format_tb(exc.__traceback__)[-8:])  # the Python frames, not a C++ backtrace
-            err, metrics = f"{type(exc).__name__}: {str(exc)[:600]} | {frames}", {}
-        t1 = time.time()
-        c = coords.get("c")
-        results.put({"chip": chip, "phase": "round", "round": i, "seed": seed, "t0": t0, "t1": t1, "err": err,
-                     "tokens": metrics.get("n_tokens"), "finite": bool(c is not None and torch.isfinite(c).all()),
-                     "samples": int(c.shape[0]) if c is not None and c.dim() == 3 else None,
-                     "coords_sha256": hashlib.sha256(c.numpy().tobytes()).hexdigest() if c is not None else None,
-                     "plddt": metrics.get("plddt"), "ptm": metrics.get("ptm"), "iptm": metrics.get("iptm"),
-                     "struct_dir": str(sdir)})
+            finish, err = None, _err(exc)
+        if pending is not None:
+            pending.result()
+        settle = partial(_settle, results, finish, err, coords.get("c"),
+                         {"chip": chip, "phase": "round", "round": i, "seed": seed, "t0": t0, "struct_dir": str(sdir),
+                          "finish": "overlap" if overlap and i >= 1 else "inline"})
+        pending = finisher.submit(settle) if overlap and i >= 1 else settle()
+    if pending is not None:
+        pending.result()
+
+
+def _err(exc):
+    import traceback
+    frames = "".join(traceback.format_tb(exc.__traceback__)[-8:])  # the Python frames, not a C++ backtrace
+    return f"{type(exc).__name__}: {str(exc)[:600]} | {frames}"
+
+
+def _settle(results, finish, err, c, rec):
+    """Run a fold's finish and report the fold. ``c`` is the fold's sampled coordinates, taken when it returned."""
+    import torch
+    metrics = {}
+    if finish is not None:
+        try:
+            metrics, _, _ = finish()
+        except Exception as exc:  # noqa: BLE001 -- a failing prediction is a result
+            err = _err(exc)
+    results.put({**rec, "t1": time.time(), "err": err, "tokens": metrics.get("n_tokens"),
+                 "finite": bool(c is not None and torch.isfinite(c).all()),
+                 "samples": int(c.shape[0]) if c is not None and c.dim() == 3 else None,
+                 "coords_sha256": hashlib.sha256(c.numpy().tobytes()).hexdigest() if c is not None else None,
+                 "plddt": metrics.get("plddt"), "ptm": metrics.get("ptm"), "iptm": metrics.get("iptm")})
 
 
 def harness_flags(a, out):
@@ -212,6 +245,8 @@ def main():
                          "twice the longest fold so far (stream, if longer), has hung: the run stops with rc 6")
     ap.add_argument("--stream", action="store_true",
                     help="free-running: each chip folds --rounds warm predictions back to back, one line per chip")
+    ap.add_argument("--inline-finish", action="store_true",
+                    help="--stream only: finish each fold before the next starts instead of on the finisher thread")
     a = ap.parse_args()
     a.work = a.work or (WORK if a.model == "mol1" else None)
     a.chips = [int(c) for c in a.chips.split(",")]
@@ -367,7 +402,7 @@ def stream(a, barrier, results, emit, judge, size, work, fold_keys, procs):
                "tokens": folds[c][0]["tokens"], "folds": a.rounds, "chip": c, "chip_wall_s": round(wall, 3),
                "predictions": len(a.chips), "wall_s": round(1 / rate, 3),
                "predictions_per_s": round(len(a.chips) * rate, 6), "chip_predictions_per_s": round(rate, 6),
-               "work": work, "seed": [r["seed"] for r in folds[c]],
+               "work": work, "seed": [r["seed"] for r in folds[c]], "finish": folds[c][-1]["finish"],
                "per_chip": [{x: r[x] for x in fold_keys} | {"wall_s": round(r["t1"] - r["t0"], 3),
                                                             "end_s": round(r["t1"] - start, 3)} for r in folds[c]],
                "aiclk_mhz": s.get("median"), "aiclk_per_chip": {c: s.get("median")},

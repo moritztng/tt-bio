@@ -607,7 +607,7 @@ class Templates:
         all_pb_masks = np.empty(
             (num_templates, num_res, num_res), dtype=np.float32
         )
-        all_dgrams = np.empty(
+        all_dgrams = np.zeros(
             (num_templates, num_res, num_res, 39), dtype=np.float32
         )
         all_unit_vectors = np.empty(
@@ -629,10 +629,9 @@ class Templates:
             )
             pb_mask_2d = pb_mask[:, None] * pb_mask[None, :]
 
-            dgram = TemplateFeatures.dgram_from_positions(
-                pb_pos, config=config
+            TemplateFeatures.masked_dgram_into(
+                all_dgrams[i], pb_pos, pb_mask_2d, config
             )
-            all_dgrams[i] = dgram * pb_mask_2d[..., None]
             all_pb_masks[i] = pb_mask_2d
 
             uv, bb_mask_2d = TemplateFeatures.compute_template_unit_vector(
