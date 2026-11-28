@@ -190,6 +190,10 @@ _PV_DST = env_int("TT_BIO_TRIATT_PV_DST", 0)
 # construction; only taken when the mask shares Q's data format, since it rides the matmul's SrcB unpack config.
 _SEED_SRCB = env_int("TT_BIO_TRIATT_SEED_SRCB", 0)
 
+# PROBE, never a shipped knob (ab.py arm `subpt=_SUBEXP_PT:1`): the SUBEXP stage's exponential issued by the
+# pack thread instead of the math thread. Asks one thing: is it bit-identical to the stock stage.
+_SUBEXP_PT = env_int("TT_BIO_TRIATT_SUBEXP_PT", 0)
+
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
              "HiFi4": ttnn.MathFidelity.HiFi4}
 
@@ -680,7 +684,8 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                                **({"TRIATT_ZONES": 1} if _ZONES else {}),
                                **({"PV_FROM_DST": 1} if _PV_DST else {}),
                                **({"QK_SEED_SRCB": 1} if _SEED_SRCB and QK_MASK_PRELOAD
-                                  and bias.dtype == q.dtype else {})})
+                                  and bias.dtype == q.dtype else {}),
+                               **({"SUBEXP_PT": 1} if _SUBEXP_PT else {})})
     except Exception as exc:  # noqa: BLE001 -- an L1 refusal must reach the stock op, not the caller
         drop()
         if "circular buffers" not in str(exc):
