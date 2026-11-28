@@ -199,6 +199,11 @@ _SUBEXP_PT = env_int("TT_BIO_TRIATT_SUBEXP_PT", 0)
 # compute (sdpa_generic.Q_BUFFER_FLOOR). Dataflow only, bit-identical; costs one q chunk of L1 a core.
 _Q_BUF2 = env_int("TT_BIO_TRIATT_Q_BUF2", 0)
 
+# LEVER under A/B, off until it is measured (ab.py arm `xs=_SUBEXP_SPLIT:2`): the pack thread issues the SUBEXP
+# exponential for the last N tiles of each 8-tile group, under the math thread's subtraction of the next group
+# (compute_common.hpp SUBEXP_SPLIT). Bit-identical by construction; 2 balances the two threads at 1024.
+_SUBEXP_SPLIT = env_int("TT_BIO_TRIATT_SUBEXP_SPLIT", 0)
+
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
              "HiFi4": ttnn.MathFidelity.HiFi4}
 
@@ -692,7 +697,9 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                                **({"QK_SEED_SRCB": 1} if _SEED_SRCB and QK_MASK_PRELOAD
                                   and bias.dtype == q.dtype else {}),
                                **({"SUBEXP_PT": 1} if _SUBEXP_PT else {}),
-                               **({"Q_BUF2": 1} if _Q_BUF2 else {})})
+                               **({"Q_BUF2": 1} if _Q_BUF2 else {}),
+                               **({"SUBEXP_SPLIT": int(_SUBEXP_SPLIT)} if _SUBEXP_SPLIT and not _SUBEXP_PT
+                                  else {})})
     except Exception as exc:  # noqa: BLE001 -- an L1 refusal must reach the stock op, not the caller
         drop()
         if "circular buffers" not in str(exc):

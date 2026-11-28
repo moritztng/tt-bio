@@ -326,6 +326,37 @@ inline void calculate_exp_21f() {
 }  // namespace ckernel::sfpu
 #endif
 
+#ifdef SUBEXP_SPLIT
+// LEVER XS (tt_bio.triatt_sdpa._SUBEXP_SPLIT, off until measured): the SUBEXP stage is bound by its math thread,
+// which subtracts and then runs the SFPU's exponential on all 8 tiles of a group while the pack thread only
+// packs the group before (zone run 1: 108 cycles a tile with the exp, 65 without, the exp itself ~85). Here the
+// pack thread issues the exponential for the last SUBEXP_SPLIT tiles of each group right after the commit, while
+// the math thread is subtracting the next group, so the SFPU never waits for the subtraction. Same exponential
+// on the same DST rows (probe SUBEXP_PT read torch.equal at 256/512/1024), same packs: bit-identical.
+// The SFPU is one unit with shared LREGs and macro registers, so the two threads must never be in it together:
+// the pack thread posts FPU_SFPU (free in this kernel, the LLK never touches it) when its tiles are done, and
+// the math thread takes it before its own exponentials of the next group and once more after the last group.
+#ifdef TRISC_MATH
+inline void xs_sem_init() {
+    using namespace ckernel;
+    TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::FPU_SFPU));
+}
+inline void xs_take_sfpu() {
+    using namespace ckernel;
+    TTI_SEMWAIT(p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
+                semaphore::t6_sem(semaphore::FPU_SFPU), p_stall::STALL_ON_ZERO);
+    TTI_SEMGET(semaphore::t6_sem(semaphore::FPU_SFPU));
+}
+#endif
+#ifdef TRISC_PACK
+inline void xs_give_sfpu() {
+    using namespace ckernel;
+    TTI_STALLWAIT(p_stall::STALL_PACK | p_stall::STALL_SYNC, p_stall::WAIT_SFPU);
+    TTI_SEMPOST(semaphore::t6_sem(semaphore::FPU_SFPU));
+}
+#endif
+#endif
+
 /**
  * in0_cb = exp((in0_cb - in1_cb) * scale_fp32)
  */
@@ -371,9 +402,35 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     uint32_t granularity = 1;
 #endif
 
+#if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
+    // Tiles of a group whose exponential the pack thread issues; 0 keeps the stock loop below.
+    const uint32_t xs_pt =
+        (approx_exp && vector_mode == (int)VectorMode::RC && dst_tiles > 2 * SUBEXP_SPLIT) ? SUBEXP_SPLIT : 0;
+    if (xs_pt) {
+        MATH((xs_sem_init()));
+    }
+#else
+    constexpr uint32_t xs_pt = 0;
+#endif
+
     for (uint32_t i = 0; i < rows; ++i) {
         for (uint32_t u = 0; u < granularity; u++) {
             tile_regs_acquire();
+#if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
+            if (xs_pt) {
+                // All subtractions first (FPU), under the pack thread's exponentials of the group before; then
+                // wait for those, then this group's head tiles on the SFPU.
+                for (uint32_t j = 0; j < dst_tiles; ++j) {
+                    sub_tiles_bcast_cols(in0_cb, in1_cb, j, i, j);
+                }
+                if (i != 0 || u != 0) {
+                    MATH((xs_take_sfpu()));
+                }
+                for (uint32_t j = 0; j + xs_pt < dst_tiles; ++j) {
+                    exp_tile<approx_exp, approx_exp, false, false, InputClamping::None, 32>(j, (int)VectorMode::None);
+                }
+            } else
+#endif
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sub_tiles_bcast_cols(in0_cb, in1_cb, j, i, j);
                 constexpr int iterations = (vector_mode == VectorMode::RC) ? 32 : 8;
@@ -436,6 +493,19 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
             }
 #endif
+#if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
+            if (xs_pt) {
+                if (i == 0 && u == 0) {
+                    exp_packthread_tile_init<approx_exp, approx_exp, scale_fp32, InputClamping::None>();
+                }
+                for (uint32_t j = dst_tiles - xs_pt; j < dst_tiles; ++j) {
+                    exp_packthread_tile<approx_exp, approx_exp, false, false, InputClamping::None, 32>(
+                        j, (int)VectorMode::None);
+                }
+                // Holds the packer and the post until the SFPU has finished these tiles.
+                PACK((xs_give_sfpu()));
+            }
+#endif
 
             if constexpr (write_result_inplace) {
                 // The scores and the running sum alternate on the packer; reconfigure between them
@@ -480,6 +550,13 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
 #endif
         }
     }
+#if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
+    if (xs_pt) {
+        // The last group's post: taken here so the semaphore is 0 again and no later SFPU user on the math
+        // thread (the reciprocal) starts under the pack thread's last exponentials.
+        MATH((xs_take_sfpu()));
+    }
+#endif
     if constexpr (do_reduce) {
         cb_push_back(reduce_cb, rows);
     }
