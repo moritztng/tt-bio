@@ -59,6 +59,7 @@ from .tenstorrent import (
     Weights,
     _fp32_softmax_attention,
     _pair_bias_from_z,
+    _tri_att_sdpa_hifi,
     _PAIR_L1_CONSUMER_RESERVE,
     _l1_fits,
     _padded_bytes,
@@ -128,6 +129,11 @@ TRANSITION_L1 = env_flag("TT_BIO_AF2_TRANSITION_L1", False)
 # alone and its backward is `pair_relu_bw` (pre-activation recomputed in L1) then `lnbw.layer_norm_bw`. AF2-IG at 195
 # tokens: Evoformer -0.12 s on Wormhole, -0.10 s on p150a, structure within 0.03 A of the composed path.
 TRANSITION_WS = env_flag("TT_BIO_AF2_TRANSITION_WS", True)
+# The transition's residual add inside that program (`pair_relu(resid=x, keep_x=True)`): `x + f(x)` summed in float32
+# and rounded once, so the update is never written and the residual add is not a pass of its own. Not bit-identical
+# to the update rounded to bfloat16 and then added, so `bindcraft2.fast_round` arms it on Blackhole and a plain
+# AF2 fold leaves it off.
+TRANSITION_RES = env_flag("TT_BIO_AF2_TRANSITION_RES", False)
 # Hand the pair representation from the extra-MSA stack straight to the Evoformer stack as a
 # device tensor, instead of downloading it and uploading the same bytes back. `AF2Model.forward`
 # does not touch `pair` between the two calls -- it only concatenates the template torsion rows
@@ -144,6 +150,11 @@ _AF2_T2CM = env_flag("TT_BIO_AF2_T2CM", False)
 # [rows, n, c] layout: no permutes, and no 2-row axis padded to a 32-row tile. Depth 2 is every
 # BindCraft 2 round and every AF2-IG fold (the query row plus one template torsion row).
 COL_DEPTH2 = env_flag("TT_BIO_AF2_COL_DEPTH2", True)
+# The MSA row attention through the fused SDPA the triangle attention uses (`AF2Attention._row_sdpa`):
+# scores, bias, softmax and the value product as one program, and under a tape one backward program
+# (`triatt_bw`) where the composed fp32 chain runs about nine and eighteen. Not bit-identical to that
+# chain. Off here; `bindcraft2._FAST_ROUND` arms it, where BindCraft 2's designs grade it.
+ROW_SDPA = env_flag("TT_BIO_AF2_ROW_SDPA", False)
 
 
 #: The op classes `scripts/af2_port/tap_gate.py --substitute` moves to host torch, one class per
@@ -269,7 +280,11 @@ class ReluTransition(Module):
         self.fc2_bias = self.torch_to_tt("fc2.bias")
         self._ws_weights = self._ws_bw = None
 
-    def _ws(self, x: ttnn.Tensor) -> ttnn.Tensor | None:
+    def residual(self, x: ttnn.Tensor) -> ttnn.Tensor | None:
+        """`x + self(x)` as one program in a new tensor (`TRANSITION_RES`), or None where it does not serve."""
+        return self._ws(x, residual=True) if TRANSITION_WS and TRANSITION_RES else None
+
+    def _ws(self, x: ttnn.Tensor, residual: bool = False) -> ttnn.Tensor | None:
         """The transition as one `pair_relu` program, or None where it does not serve."""
         from . import ops
         from . import pair_swiglu_ws as W
@@ -283,10 +298,10 @@ class ReluTransition(Module):
             self._ws_bw = W.relu_bw_weights(w["fc1.weight"].t(), w["fc2.weight"].t(), self.device)
         w1, b1, w2, b2 = self._ws_weights
         ln = (self.norm_weight, self.norm_bias)
-        if not W.relu_eligible(x, w1, w2, ln):
+        if not W.relu_eligible(x, w1, w2, ln, resid=x if residual else None):
             return None
         return W.pair_relu(x, w1, b1, w2, b2, fidelity=self.compute_kernel_config.math_fidelity,
-                           ln=ln + (1e-5,), bw_weights=self._ws_bw)
+                           ln=ln + (1e-5,), bw_weights=self._ws_bw, **({"resid": x, "keep_x": True} if residual else {}))
 
     def _rows(self, x: ttnn.Tensor) -> ttnn.Tensor:
         if TRANSITION_L1:
@@ -610,9 +625,17 @@ class AF2PairBlock(Module):
                  ("tri_att_end", lambda t: self.tri_att_end(t, attn_mask))]
         if not self.evoformer_order:
             order = order[2:] + order[:2]
-        for name, device in order + [("pair_transition", self.pair_transition)]:
+        for name, device in order:
             z = self._step(lambda t, name=name, device=device: self._pair_op(t, name, device, drop), z)
-        return z
+        return self._step(lambda t: self._transition("pair_transition", self.pair_transition, t, drop), z)
+
+    def _transition(self, name: str, transition: ReluTransition, x, drop=None):
+        """`x + transition(x)`: one program where `ReluTransition.residual` serves it, else the update and its add."""
+        plain = name not in self.skip and name not in self.substitute and (drop is None or drop.get(name) is None)
+        if plain and (out := transition.residual(x)) is not None:
+            ttnn.deallocate(x)
+            return out
+        return self._residual_dropped(x, name, self._update(name, transition, x), drop)
 
     def _pair_op(self, x, name: str, device, drop):
         """One pair op and its dropped residual. Under `TT_BIO_AF2_T2CM` a triangle multiplication is
@@ -759,7 +782,10 @@ class AF2Attention(Module):
         # MSA row, where the answer is v exactly, the helper misses by rel L2 2.8e-2 and this path
         # by 0.0 (perf/bcx_maskbias/colop.json). That was the whole of the masked block's `mo`
         # error at an all-ones mask (perf/bcx_maskbias/fwd_b0.json).
-        if self.pair_bias:
+        out = self._row_sdpa(q, k, v, bias) if self.pair_bias and ROW_SDPA else None
+        if out is not None:
+            pass
+        elif self.pair_bias:
             out = _fp32_softmax_attention(
                 q, k, v, bias, scale_inv=self.scale_inv,
                 compute_kernel_config=self.compute_kernel_config,
@@ -784,6 +810,26 @@ class AF2Attention(Module):
         for t in (q, k, v):
             ttnn.deallocate(t)
         return out
+
+    def _row_sdpa(self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor,
+                  bias: ttnn.Tensor) -> ttnn.Tensor | None:
+        """The row attention as the fused triangle-attention SDPA, or None where it declines.
+
+        The MSA rows are independent attention problems that differ only in their mask bias, so
+        they fold into the head axis: [rows, heads, n, d] is read as [1, rows * heads, n, d] and
+        the summed bias as [1, rows * heads, n, n]. That is the one bias form the fused forward
+        and its fused backward both take, and the reshapes move no data. The kernel adds the bias
+        before the scale, so the raw AF2 bias goes in times sqrt(head_dim), as
+        `TriangleAttention` hands a `scale_pair_bias=False` bias to the same kernel.
+        """
+        rows, heads, n, d = (int(x) for x in q.shape)
+        if tuple(int(x) for x in bias.shape) != (rows, heads, n, n):
+            return None
+        fold = lambda t: ttnn.reshape(t, (1, rows * heads, n, int(t.shape[-1])))
+        b = ttnn.multiply(fold(bias), 1.0 / self.scale_inv)
+        out = _tri_att_sdpa_hifi(fold(q), fold(k), fold(v), b, self.scale_inv)
+        ttnn.deallocate(b)
+        return None if out is None else ttnn.reshape(out, (rows, heads, n, d))
 
     def _column_depth2(self, msa: ttnn.Tensor, mask_bias: ttnn.Tensor | None) -> ttnn.Tensor:
         """The column attention over exactly two MSA rows, in the MSA's own [2, n, c] layout.
@@ -1197,8 +1243,7 @@ class AF2EvoformerBlock(AF2PairBlock):
                              drop)), msa, pair)
         msa = self._step(lambda m: self._residual(
             m, self._update("msa_col_attn", self.msa_col_attn, m, None, col_bias)), msa)
-        msa = self._step(lambda m: self._residual(
-            m, self._update("msa_transition", self.msa_transition, m)), msa)
+        msa = self._step(lambda m: self._transition("msa_transition", self.msa_transition, m), msa)
         return msa
 
     def _opm_update(self, msa: ttnn.Tensor, msa_mask: ttnn.Tensor | None) -> ttnn.Tensor:
