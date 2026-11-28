@@ -365,6 +365,41 @@ void kernel_main() {
 #error "WS_RNE runs on the math thread's SFPU, which the packer-thread silu holds"
 #endif
         static_assert(SILU_POLY == 1 || SILU_POLY == 2);
+#ifdef WS_FGATE
+        // WS_FGATE (lever ws_hsplit_fgate, hs_reader.cpp interleaves w12 for it): a dest pass holds fc2 of two hidden
+        // tiles (0, 1) and fc1 of the same two (2, 3); the packer's SFPU writes fc2 * silu(fc1) over tiles 0, 1 in
+        // float32, rounds once to bf16 and packs the hidden tiles. No gate CB round trip, no FPU gate multiply, and
+        // the product no longer sees silu(fc1) cut to bf16 first: not bit-identical.
+#ifdef WS_L1ACC
+#error "WS_FGATE keeps fc1 and fc2 in one dest half; WS_L1ACC sends K chunks through c_19"
+#endif
+        static_assert(NH % 2 == 0 && SW == 4);
+        mm_block_init_short(cb_x, cb_w12, false, 4, 1, KT);
+        reconfig_data_format(cb_w12, cb_x);
+        for (uint32_t j = 0; j < NH; j += 2) {
+            tile_regs_acquire();
+#ifndef WS_NO_FC12
+            for (uint32_t k = 0; k < KT; ++k) {
+                matmul_block(cb_fc2, cb_w12, k, k * 2 * NH + 2 * j, 0, false, 4, 1, KT);
+            }
+#endif
+            tile_regs_commit();
+            cb_reserve_back(cb_hid, 2);
+            PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK),
+                             p_stall::STALL_ON_ZERO));
+            PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+#if !defined(WS_NO_SILU) && !defined(WS_NO_GATE)
+            silu_gate_poly_tile_pack<SILU_POLY, 2>(0);
+            silu_gate_poly_tile_pack<SILU_POLY, 2>(1);
+            round_bf16_rne_tile_pack(0);
+            round_bf16_rne_tile_pack(1);
+#endif
+            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+            pack_tile_block(0, cb_hid, 2);
+            tile_regs_release();
+            cb_push_back(cb_hid, 2);
+        }
+#else
         fc1_gate<KT, NH, SW, SILU_POLY>(0);
         for (uint32_t j = 0; j < NH; j += SW) {
             if (j + SW < NH) {
@@ -408,6 +443,7 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(cb_hid, SW);
         }
+#endif   // WS_FGATE
 #else
         for (uint32_t j = 0; j < NH; j += SW) {
 #ifdef WS_RELU
