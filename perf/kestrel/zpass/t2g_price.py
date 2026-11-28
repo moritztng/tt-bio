@@ -1,15 +1,16 @@
 """Price of moving the trimul's out-gate GEMM from T1 into the tail T2, before any kernel is written (kestrel-wc-zpass).
 
 One TriangleMultiplication at c_z 512 called as the pairformer calls it (perf/kestrel/wcfuse/t1mc.py's module, mask
-and weights) under opendde.BH_NORMAL_LEVERS. Arms, all timing-only stage skips of the shipped kernels:
+and weights) under opendde.BH_NORMAL_LEVERS. Arms, all timing-only bench knobs of the shipped kernels:
   base  the module as served
-  t1g   trimul_tail.T1_ABL = 2: T1 skips its g_out GEMM (g_out is still packed and written)
-  t2p   trimul_tail.T2_ABL = 2: T2 skips its p GEMM, the same K x N contraction the gate GEMM would add to it
   nog   trimul_tail.T1_NOG = 1: no T1 launch computes, packs or writes g_out (NG 0, same launches; T2 reads stale g)
-  both  nog and t2p together
-base - nog is what T1 gives up with g_out gone, at today's launch count; base - t2p is what one more GEMM costs
-inside T2. Their difference is the lever's module gain; base - t1g says how much of T1's part is the GEMM itself. One JSON line per N: median and min ms
-of interleaved warm synchronized calls, served counters, AICLK sampled during the timed loop.
+  t2x2  trimul_tail.T2_ABL = 64: T2 runs its p GEMM twice, the K x N contraction the gate GEMM would add to it
+  both  nog and t2x2 together: the lever's module as far as the shipped kernels can show it
+  t1g   trimul_tail.T1_ABL = 2: T1 skips its g_out GEMM (g_out is still packed and written)
+base - both is the lever's module gain: base - nog is what T1 gives up with g_out gone at today's launch count,
+t2x2 - base what one more GEMM costs inside T2. Skipping T2's p GEMM (T2_ABL 2, price-1128c) cannot price that:
+T2 is bound on its reader, so a skipped GEMM reads free whether or not a second one would be. One JSON line per N:
+median and min ms of interleaved warm synchronized calls, served counters, AICLK sampled during the timed loop.
 
 usage: TT_VISIBLE_DEVICES=<chip> timeout 900 python perf/kestrel/zpass/t2g_price.py --ns 256,512,1024 --out x.jsonl
 """
@@ -20,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # perf/ for clocksample
 ap = argparse.ArgumentParser()
 ap.add_argument("--ns", default="256,512,1024")
-ap.add_argument("--reps", type=int, default=9)
+ap.add_argument("--reps", type=int, default=15)
 ap.add_argument("--c", type=int, default=512)
 ap.add_argument("--variants", default="start")
 ap.add_argument("--out")
@@ -43,7 +44,7 @@ sd = {"norm_in.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_in.bias": 0
       "norm_out.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_out.bias": 0.1 * torch.randn(C, generator=g),
       "g_in.weight": r(2 * C, C), "p_in.weight": r(2 * C, C), "g_out.weight": r(C, C), "p_out.weight": r(C, C)}
 sd = {k: v.to(torch.bfloat16).float() for k, v in sd.items()}
-ARMS = [("base", 0, 0, 0), ("t1g", 2, 0, 0), ("nog", 0, 0, 1), ("t2p", 0, 2, 0), ("both", 0, 2, 1)]   # name, T1_ABL, T2_ABL, T1_NOG
+ARMS = [("base", 0, 0, 0), ("nog", 0, 0, 1), ("t2x2", 0, 64, 0), ("both", 0, 64, 1), ("t1g", 2, 0, 0)]   # name, T1_ABL, T2_ABL, T1_NOG
 
 
 def emit(rec):
@@ -111,11 +112,10 @@ for n in [int(v) for v in A.ns.split(",") if v]:
             rec["ms"] = {k: round(statistics.median(x), 4) for k, x in ts.items()}
             rec["ms_min"] = {k: round(min(x), 4) for k, x in ts.items()}
             b = rec["ms"]
-            for k, arm in (("t1_gout_gemm_ms", "t1g"), ("t1_gout_ms", "nog"), ("t2_gemm_ms", "t2p")):
+            for k, arm, sign in (("t1_gout_gemm_ms", "t1g", 1), ("t1_gout_ms", "nog", 1), ("t2_gemm_ms", "t2x2", -1),
+                                 ("net_gain_ms", "both", 1)):
                 if arm in b:
-                    rec[k] = round(b["base"] - b[arm], 4)
-            if "t1_gout_ms" in rec and "t2_gemm_ms" in rec:
-                rec["net_gain_ms"] = round(rec["t1_gout_ms"] - rec["t2_gemm_ms"], 4)
+                    rec[k] = round(sign * (b["base"] - b[arm]), 4)
         except Exception as e:   # one size failing must not lose the others
             rec["error"] = f"{type(e).__name__}: {e}"[:600]
         emit(rec)
