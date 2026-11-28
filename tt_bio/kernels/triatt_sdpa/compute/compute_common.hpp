@@ -1533,7 +1533,10 @@ ALWI void matmul_blocks(
                     dst_idx++;
                 }
             }
-#if (defined(ABLATE_QKEXP) || defined(ABLATE_QKEXPPT)) && defined(QK_MASK_PRELOAD) && !defined(ABLATE_QKNOPACK)
+// INSTRUMENT: QKNOSUM (with QKEXP or QKEXPPT) leaves the row-sum pack out, so the stage carries the
+// exp and ONE pack a tile: the price of a one-pass softmax whose row sum is taken in the PV stage.
+#if (defined(ABLATE_QKEXP) || defined(ABLATE_QKEXPPT)) && defined(QK_MASK_PRELOAD) && !defined(ABLATE_QKNOPACK) && \
+    !defined(ABLATE_QKNOSUM)
             if (preload_mask) {
                 PACK((llk_pack_reconfig_l1_acc(1)));
                 dst_idx = 0;
