@@ -10,22 +10,24 @@ pytest.importorskip("ttnn")
 from tt_bio import opendde, tenstorrent as TT, triatt_sdpa_tail as ST  # noqa: E402
 
 
-def test_rect_groups_disjoint_96():
-    for grid in ((10, 10), (11, 10), (13, 10)):
-        groups = ST.rect_groups(grid)
+def test_core_groups_disjoint_96():
+    for grid in ((10, 10), (11, 10), (12, 8), (13, 10)):
+        groups = ST.core_groups(grid)
         assert len(groups) == 6
         seen = set()
-        for coords, (x0, y0, x1, y1) in groups:
+        for coords in groups:
             assert len(coords) == 16
-            assert (x1 - x0 + 1) * (y1 - y0 + 1) == 16
+            xs = [x for x, _ in coords]
+            ys = [y for _, y in coords]
+            assert max(xs) - min(xs) <= 3
+            assert max(ys) - min(ys) <= 4
             for x, y in coords:
-                assert x0 <= x <= x1 and y0 <= y <= y1
                 assert 0 <= x < grid[0] and 0 <= y < grid[1]
                 assert (x, y) not in seen
                 seen.add((x, y))
         assert len(seen) == 96
-    assert ST.rect_groups((8, 8)) == []
-    assert ST.rect_groups((9, 10)) == []
+    assert ST.core_groups((8, 8)) == []
+    assert ST.core_groups((9, 10)) == []
 
 
 def test_plan_chunks_and_batch_split():

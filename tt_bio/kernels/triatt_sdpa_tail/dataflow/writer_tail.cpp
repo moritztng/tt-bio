@@ -56,10 +56,6 @@ void kernel_main() {
     const uint32_t nq = get_arg_val<uint32_t>(6);
     const uint32_t local_q_start = get_arg_val<uint32_t>(7);
     const uint32_t valid_q_tiles = get_arg_val<uint32_t>(8);
-    const uint32_t mc_x0 = get_arg_val<uint32_t>(9);
-    const uint32_t mc_y0 = get_arg_val<uint32_t>(10);
-    const uint32_t mc_x1 = get_arg_val<uint32_t>(11);
-    const uint32_t mc_y1 = get_arg_val<uint32_t>(12);
 
     if (local_batch_start >= local_batch_end || valid_q_tiles == 0) {
         return;
@@ -91,24 +87,25 @@ void kernel_main() {
     // Snapshot cb_y_all's L1 base address before compute touches c_24.
     const uint32_t y_all_base = get_write_ptr(cb_y_all);
     const uint32_t y_slot_dst = y_all_base + nq * Sq_chunk_t * tb;
-
-    const uint64_t mcast_base = noc_index == 0
-        ? get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0)
-        : get_noc_multicast_addr(mc_x1, mc_y1, mc_x0, mc_y0, 0);
+    const uint32_t t_base = ZT_OUT ? get_write_ptr(cb_t_scratch) : 0;
 
     const uint32_t ready_sem_addr = get_semaphore(READY_SEM_ID);
     const uint32_t arrived_sem_addr = get_semaphore(ARRIVED_SEM_ID);
     volatile tt_l1_ptr uint32_t* ready_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_sem_addr);
     volatile tt_l1_ptr uint32_t* arrived_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrived_sem_addr);
 
+    // Peers arrive in staggered cyclic order (nq+1)%16 .. (nq+15)%16 so every unicast step
+    // is a bijection across the 16 head cores with zero destination hotspot.
     constexpr uint32_t NPEERS = NQH - 1;
     uint64_t peer_ready[NPEERS];
     uint64_t peer_arrived[NPEERS];
+    uint64_t peer_y_dst[NPEERS];
     for (uint32_t p = 0; p < NPEERS; ++p) {
-        const uint32_t px = get_arg_val<uint32_t>(13 + 2 * p);
-        const uint32_t py = get_arg_val<uint32_t>(13 + 2 * p + 1);
+        const uint32_t px = get_arg_val<uint32_t>(9 + 2 * p);
+        const uint32_t py = get_arg_val<uint32_t>(9 + 2 * p + 1);
         peer_ready[p] = get_noc_addr(px, py, ready_sem_addr);
         peer_arrived[p] = get_noc_addr(px, py, arrived_sem_addr);
+        peer_y_dst[p] = get_noc_addr(px, py, y_slot_dst);
     }
 
     // 1. Load Wo[:, n=h] once into cb_wo.
@@ -176,6 +173,15 @@ void kernel_main() {
         cb_wait_front(cb_out, Sq_chunk_t);
 
 #if !(TAIL_ABL & 2)
+        const uint32_t src = get_read_ptr(cb_out);
+        const uint32_t y_bytes = valid_q_tiles * tb;
+
+        // Our own c_24 is already free (compute popped it before pushing cb_out); start self-copy
+        // before Barrier 1 so it overlaps with peer arrival.
+#if !(TAIL_ABL & 16)
+        noc_async_write(src, get_noc_addr(y_slot_dst), y_bytes);
+#endif
+
         // Barrier 1: all 16 head cores have finished SDPA(nb) and popped c_24.
         for (uint32_t p = 0; p < NPEERS; ++p) {
             noc_semaphore_inc(peer_ready[p], 1);
@@ -183,16 +189,15 @@ void kernel_main() {
         noc_semaphore_wait_min(ready_sem_ptr, iter_num * NPEERS);
 
 #if !(TAIL_ABL & 16)
-        // Multicast y_local into slot h of cb_y_all on the 15 peers + local copy into own slot h.
-        const uint32_t src = get_read_ptr(cb_out);
-        const uint32_t y_bytes = valid_q_tiles * tb;
-        noc_async_write_multicast(src, mcast_base | y_slot_dst, y_bytes, NPEERS);
-        noc_async_write(src, get_noc_addr(y_slot_dst), y_bytes);
+        // Staggered unicast all-gather into slot h of cb_y_all on the 15 peers.
+        for (uint32_t p = 0; p < NPEERS; ++p) {
+            noc_async_write(src, peer_y_dst[p], y_bytes);
+        }
         noc_async_write_barrier();
 #endif
         cb_pop_front(cb_out, Sq_chunk_t);
 
-        // Barrier 2: all 16 multicasts landed in cb_y_all.
+        // Barrier 2: all 16 heads' y_local have landed in cb_y_all.
         for (uint32_t p = 0; p < NPEERS; ++p) {
             noc_semaphore_inc(peer_arrived[p], 1);
         }
@@ -221,37 +226,49 @@ void kernel_main() {
 #endif
             cb_pop_front(cb_z_out, Sq_chunk_t);
         } else {
-            if (iter_num % R == 0) {
+            cb_wait_front(cb_z_out, Sq_chunk_t);
+            const uint32_t r = (iter_num - 1) & (R - 1);
+#if !(TAIL_ABL & 8)
+            const uint32_t row_base = get_read_ptr(cb_z_out);
+            for (uint32_t m = 0; m < valid_q_tiles; ++m) {
+                const uint32_t src_tile = row_base + m * tb;
+                const uint32_t dst_m = t_base + m * (32 * 2 * SEG) + r * ROW;
+                for (uint32_t q = 0; q < 32; ++q) {
+                    const uint32_t s_addr = src_tile + ((q >> 4) * 2) * FACE + (q & 15) * ROW;
+                    const uint32_t d_addr = dst_m + q * (2 * SEG);
+                    const volatile tt_l1_ptr uint32_t* s0 =
+                        reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(s_addr);
+                    const volatile tt_l1_ptr uint32_t* s1 =
+                        reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(s_addr + FACE);
+                    volatile tt_l1_ptr uint32_t* d0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d_addr);
+                    volatile tt_l1_ptr uint32_t* d1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d_addr + SEG);
+#pragma GCC unroll 8
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        d0[w] = s0[w];
+                        d1[w] = s1[w];
+                    }
+                }
+            }
+#endif
+            cb_pop_front(cb_z_out, Sq_chunk_t);
+            if (r == R - 1) {
+#if !(TAIL_ABL & 8)
                 const uint32_t b0 = nb + 1 - R;  // multiple of 8
                 const uint32_t bt = b0 / 32;
                 const uint32_t r0 = b0 % 32;
                 const uint32_t off = ((r0 >> 4) * 2) * FACE + (r0 & 15) * ROW;
-
-                cb_wait_front(cb_z_out, R * Sq_chunk_t);
-                const uint32_t stage = get_read_ptr(cb_z_out);
-                const uint32_t t_base = get_write_ptr(cb_t_scratch);
-
                 for (uint32_t m = 0; m < valid_q_tiles; ++m) {
                     const uint32_t st = q0 + m;
-                    for (uint32_t r = 0; r < R; ++r) {
-                        const uint32_t src_tile = stage + (r * Sq_chunk_t + m) * tb;
-                        for (uint32_t q = 0; q < 32; ++q) {
-                            const uint32_t s_addr = src_tile + ((q >> 4) * 2) * FACE + (q & 15) * ROW;
-                            const uint32_t d_addr = t_base + q * (2 * SEG) + r * ROW;
-                            noc_async_read(get_noc_addr(s_addr), d_addr, ROW);
-                            noc_async_read(get_noc_addr(s_addr + FACE), d_addr + SEG, ROW);
-                        }
-                    }
-                    noc_async_read_barrier();
+                    const uint32_t dst_m = t_base + m * (32 * 2 * SEG);
                     for (uint32_t q = 0; q < 32; ++q) {
                         const uint64_t far = zout_acc.get_noc_addr(((st * 32 + q) * Bt + bt) * NQH + nq);
-                        const uint32_t sq = t_base + q * (2 * SEG);
+                        const uint32_t sq = dst_m + q * (2 * SEG);
                         noc_async_write(sq, far + off, SEG);
                         noc_async_write(sq + SEG, far + off + FACE, SEG);
                     }
-                    noc_async_writes_flushed();
                 }
-                cb_pop_front(cb_z_out, R * Sq_chunk_t);
+                noc_async_writes_flushed();
+#endif
             }
         }
     }
