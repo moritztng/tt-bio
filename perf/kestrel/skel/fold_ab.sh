@@ -14,6 +14,13 @@ export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
 umask 077; mkdir -p "$O"; exec >> "$O/ab.log" 2>&1
 [ -d "$T" ] || { mkdir -p "$T" && git --git-dir=/home/ttuser/conf-git/tt-bio-kestrel.git archive "$SHA" | tar -x -C "$T" && echo "$SHA" > "$T/.sha"; } || { echo "no tree $SHA"; exit 2; }
 echo "wait $(date -u +%FT%TZ) pid $$ sha $SHA size $SZ rounds $R lever $LEVER"
+book_span(){
+  python3 -c 'import sys, time; sys.path.insert(0, "/home/ttuser/spd/feed"); import book
+now = int(time.time())
+for s, e, o, cs, _ in book.read(now):
+    if o == sys.argv[1] and int(sys.argv[2]) in cs and e > now:
+        print(s, e); break' "$OWNER" "$1" 2>/dev/null
+}
 C=
 while :; do
   [ -e "$O/STOP" ] && { $BOOK rm $OWNER; echo "stopped"; exit 0; }
@@ -23,14 +30,28 @@ while :; do
       st=$($BOOK add $OWNER $c $WIN --note "$NOTE" 2>/dev/null | tail -1 | awk '{print $1}')
       [ -n "$st" ] && { [ -z "$bst" ] || [ "$st" -lt "$bst" ]; } && { C=$c; bst=$st; }
     done
-    [ -z "$C" ] && { sleep 60; continue; }
-    echo "card $C picked, first start $(date -u -d @$bst +%H:%MZ)"
+    [ -z "$C" ] && { sleep 30; continue; }
+    START=$($BOOK add $OWNER $C $WIN --note "$NOTE" 2>/dev/null | tail -1 | awk '{print $1}')
+    echo "card $C picked, booked $(date -u -d @${START:-$bst} +%H:%MZ)"
   fi
-  START=$($BOOK add $OWNER $C $WIN --note "$NOTE" 2>/dev/null | tail -1 | awk '{print $1}')
-  [ -z "$START" ] && { C=; sleep 60; continue; }
+  read -r START _END <<< "$(book_span "$C")"
+  if [ -z "$START" ]; then
+    START=$($BOOK add $OWNER $C $WIN --note "$NOTE" 2>/dev/null | tail -1 | awk '{print $1}')
+    [ -z "$START" ] && { C=; sleep 30; continue; }
+    echo "card $C re-booked $(date -u -d @$START +%H:%MZ)"
+  fi
+  NOW=$(date +%s)
+  if [ "$START" -gt "$NOW" ] && [ ! -e /home/ttuser/.coworker/state/cardblock-qb2-$C ] \
+     && ! $BOOK active $C --except $OWNER >/dev/null && ! fuser /dev/tenstorrent/$C >/dev/null 2>&1; then
+    NXT=$($BOOK next $C --except $OWNER 2>/dev/null || echo 0)
+    if [ -n "$NXT" ] && [ "$NXT" -ge "$((NOW + WIN))" ]; then
+      START=$($BOOK add $OWNER $C $WIN --note "$NOTE" 2>/dev/null | tail -1 | awk '{print $1}')
+      echo "card $C pulled to $(date -u -d @$START +%H:%MZ)"
+    fi
+  fi
   if [ "$(date +%s)" -ge "$START" ] && [ ! -e /home/ttuser/.coworker/state/cardblock-qb2-$C ] \
      && ! $BOOK active $C --except $OWNER >/dev/null && ! fuser /dev/tenstorrent/$C >/dev/null 2>&1; then break; fi
-  echo "$START" > "$O/start_epoch"; sleep 60
+  echo "$START" > "$O/start_epoch"; sleep 15
 done
 L=$(readlink -f $(ls /home/ttuser/spd_qb*_chip$C.lock | head -1)); exec 9> "$L"
 flock -w 900 9 || { echo "lock busy, abort $(date -u +%FT%TZ)"; $BOOK rm $OWNER; exit 75; }

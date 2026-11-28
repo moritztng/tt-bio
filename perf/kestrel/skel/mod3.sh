@@ -12,10 +12,15 @@ BOOK="python3 $HOME/spd/feed/book.py"; PY=$HOME/tt-bio-dev/env/bin/python
 OWNER=kestrel-wc-skel-$MODE
 umask 077; mkdir -p "$OUT"; say(){ echo "$(date -u +%FT%TZ) [$MODE] $*" >> "$OUT/run.log"; }
 say "waiter pid $$ tree $T"
-win(){   # win HOLD NOTE: book the card (0-2) whose window starts first, wait for it, hold its flock on fd 8; sets C
-  # The card is picked once. `add` replaces the owner's booking, so probing the other cards again gives the slot up
-  # for a moment and another row's re-add takes it (11-28: the 03:33Z smoke slot went to 05:22Z that way).
-  local hold=$1 note=$2 best= bst c st
+book_span(){   # prints "start end" if OWNER already holds a live booking on card $1
+  python3 -c 'import sys, time; sys.path.insert(0, "/home/ttuser/spd/feed"); import book
+now = int(time.time())
+for s, e, o, cs, _ in book.read(now):
+    if o == sys.argv[1] and int(sys.argv[2]) in cs and e > now:
+        print(s, e); break' "$OWNER" "$1" 2>/dev/null
+}
+win(){   # win HOLD NOTE: book the card whose window starts first, hold that queue spot, wait for it, hold flock on fd 8; sets C
+  local hold=$1 note=$2 best= bst c st en nxt now
   while :; do
     if [ -z "$best" ]; then
       bst=
@@ -23,17 +28,31 @@ win(){   # win HOLD NOTE: book the card (0-2) whose window starts first, wait fo
         st=$($BOOK add $OWNER $c $hold --note "$note" 2>/dev/null | awk '{print $1}')
         [ -n "$st" ] && { [ -z "$bst" ] || [ "$st" -lt "$bst" ]; } && { best=$c; bst=$st; }
       done
-      [ -z "$best" ] && { sleep 60; continue; }
-      say "card $best picked, first start $(date -u -d @$bst +%H:%MZ)"
+      [ -z "$best" ] && { sleep 30; continue; }
+      st=$($BOOK add $OWNER $best $hold --note "$note" 2>/dev/null | awk '{print $1}')
+      say "card $best picked, booked $(date -u -d @${st:-$bst} +%H:%MZ)"
     fi
-    st=$($BOOK add $OWNER $best $hold --note "$note" 2>/dev/null | awk '{print $1}')
-    [ -z "$st" ] && { best=; sleep 60; continue; }   # the card took a block: pick again
+    read -r st en <<< "$(book_span "$best")"
+    if [ -z "$st" ]; then
+      st=$($BOOK add $OWNER $best $hold --note "$note" 2>/dev/null | awk '{print $1}')
+      [ -z "$st" ] && { best=; sleep 30; continue; }   # the card took a block: pick again
+      say "card $best re-booked $(date -u -d @$st +%H:%MZ)"
+    fi
+    now=$(date +%s)
+    if [ "$st" -gt "$now" ] && ! $BOOK active $best --except $OWNER >/dev/null \
+       && ! fuser /dev/tenstorrent/$best >/dev/null 2>&1; then
+      nxt=$($BOOK next $best --except $OWNER 2>/dev/null || echo 0)
+      if [ -n "$nxt" ] && [ "$nxt" -ge "$((now + hold))" ]; then
+        st=$($BOOK add $OWNER $best $hold --note "$note" 2>/dev/null | awk '{print $1}')
+        say "card $best pulled to $(date -u -d @$st +%H:%MZ)"
+      fi
+    fi
     if [ -n "$st" ] && [ "$st" -le "$(date +%s)" ] && ! $BOOK active $best --except $OWNER >/dev/null \
        && ! fuser /dev/tenstorrent/$best >/dev/null 2>&1; then
       exec 8> "$HOME/spd_qb2_chip$best.lock"
       if flock -n 8; then C=$best; say "window card $C hold $hold load $(cut -d' ' -f1-3 /proc/loadavg)"; return 0; fi
     fi
-    sleep 60
+    sleep 15
   done
 }
 done_win(){ flock -u 8; $BOOK rm $OWNER >/dev/null 2>&1; }
