@@ -111,9 +111,7 @@ for N in [int(v) for v in A.n.split(",")]:
         mode, flags = parts[0], set(parts[1:])
         with T.levers(LEVS[mode]):
             TQ.TAIL_ABL, TQ.TAIL_PG_SEQ = m, int(mode == "s")
-            TQ.TAIL_NBANK = int("nb" in flags)
-            TQ.TAIL_ZT_PIPE = int("zp" in flags)
-            TQ.TAIL_T_PIPE_H = int("th" in flags)
+            TQ.TAIL_NBANK = 1 if "nb" in flags else (0 if "nonb" in flags else None)
             tag = dict(n=N, cz=C, site=site, arm=lv, abl=m)
             num = {}
             if m == 0:
@@ -158,9 +156,11 @@ for N in [int(v) for v in A.n.split(",")]:
                 per.append((time.perf_counter() - t) / reps)
             blk = (TQ._tail_zt_rows(od, wd, z, None) if site == "startzt" else
                    TQ._tail_t_rows(od, wd, z, None) if site == "end" else 0)   # b rows a unit in the block forms
-            emit(dict(tag, blk=blk, pg=bool(TQ._tail_pg(od, gd, wd, None)), ms=round(1e3 * statistics.median(per), 4),
+            emit(dict(tag, blk=blk, pg=bool(TQ._tail_pg(od, gd, wd, None, zt_rows=blk if site == "startzt" else 0)),
+                      ms=round(1e3 * statistics.median(per), 4),
                       ms_min=round(1e3 * min(per), 4), aiclk=aiclk(t0, time.monotonic()), **num))
-    TQ.TAIL_ABL = TQ.TAIL_PG_SEQ = TQ.TAIL_NBANK = TQ.TAIL_ZT_PIPE = TQ.TAIL_T_PIPE_H = 0
+    TQ.TAIL_ABL = TQ.TAIL_PG_SEQ = 0
+    TQ.TAIL_NBANK = None
     for t in (od, gd, wd, z):
         ttnn.deallocate(t)
 _SAMPLER.terminate()
