@@ -108,7 +108,7 @@ void kernel_main() {
                 const uint32_t b_ptr = get_write_ptr(cb_b);
                 noc_semaphore_wait(sender_sem, n_peers);
                 noc_semaphore_set(sender_sem, 0);
-                noc_async_write_multicast(g_ptr, mcast_base | g_ptr, gb_bytes, n_peers, true);
+                noc_async_write_multicast(g_ptr, mcast_base | g_ptr, gb_bytes, n_peers, false);
                 noc_async_write_multicast(b_ptr, mcast_base | b_ptr, gb_bytes, n_peers, true);
                 noc_semaphore_set_multicast(valid_sem_addr, mcast_base | recv_sem_addr, n_peers, false);
                 noc_async_write_barrier();
