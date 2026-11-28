@@ -7,12 +7,12 @@
 # Waits for its book.py window (add, never take) and the chip lock, never starts on a cardblocked chip, drops the
 # booking at the end. Each arm logs the switches as its own interpreter reads them, so a flat result cannot be a
 # lever that never switched on. An arm is one cold fold and ROUNDS warm ones back to back; its timeout is 3/8 of
-# the window (the first arm also compiles the tree's kernels). AICLK per arm is in each arm's runs.jsonl: an arm with an in-fold median under
-# 1200 is void.
+# the window (the first arm also compiles the tree's kernels). AICLK per arm is in each arm's runs.jsonl: an arm
+# with an in-fold median under 1200 is void. The booking owner carries the card, so one size can wait on two chips.
 set -u
 C=$1 SHA=$2 SZ=${3%%:*} IN=${3#*:} R=$4 WIN=$5 TAG=$6 ON=$7
 K=/home/ttuser/conf/kestrel; W=$K/wc-sdpa; O=$W/fab-$SHA-$TAG-$SZ-c$C; T=$W/tree-$SHA
-PY=$K/ttbio-venv/bin/python; CK=$K/drop/opendde_v2_rc_bf16.pt; OWNER=kestrel-wc-sdpa-fold$SZ
+PY=$K/ttbio-venv/bin/python; CK=$K/drop/opendde_v2_rc_bf16.pt; OWNER=kestrel-wc-sdpa-fold$SZ-c$C
 BOOK="python3 $HOME/spd/feed/book.py"; NOTE="wc-sdpa tri-att SDPA $TAG stream ABBA $SZ, one chip"
 IFS=, read -r -a ONV <<< "$ON"
 export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
