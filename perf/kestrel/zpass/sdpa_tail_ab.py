@@ -229,7 +229,7 @@ def main():
     levers = TT.model_levers(opendde.BH_NORMAL_LEVERS)
 
     rows = []
-    with TT.use_levers(levers):
+    with TT.lever_scope(levers):
         for mode in args.modes.split(","):
             out_t = mode.strip() == "zt"
             for s_str in args.sizes.split(","):
