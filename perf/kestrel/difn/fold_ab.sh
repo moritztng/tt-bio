@@ -7,7 +7,7 @@
 set -u
 C=$1 SHA=$2 SZ=${3%%:*} IN=${3#*:} R=$4 WIN=$5 LEVER=${6:-dit_mask_dest}
 K=/home/ttuser/conf/kestrel; W=$K/wc-difn; O=$W/fab-$SHA-c$C-$SZ; T=$W/tree-$SHA
-PY=$K/ttbio-venv/bin/python; CK=$K/drop/opendde_v2_rc_bf16.pt; OWNER=kestrel-wc-difn
+PY=$K/ttbio-venv/bin/python; CK=$K/drop/opendde_v2_rc_bf16.pt; OWNER=${OWNER:-kestrel-wc-difn}   # one booking an owner: a second size waiting at once names its own
 export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
 mkdir -p "$O"; exec >> "$O/ab.log" 2>&1
 [ -d "$T" ] || { mkdir -p "$T" && git --git-dir=/home/ttuser/conf-git/tt-bio-kestrel.git archive "$SHA" | tar -x -C "$T" && echo "$SHA" > "$T/.sha"; } || { echo "no tree $SHA"; exit 2; }
@@ -27,7 +27,7 @@ i=0
 for arm in base on on base; do
   i=$((i+1)); unset TT_BIO_LEVERS; [ $arm = on ] && export TT_BIO_LEVERS="normal+$LEVER"
   echo "arm $i $arm TT_BIO_LEVERS=${TT_BIO_LEVERS:-} $(date -u +%FT%TZ)"
-  (cd $K/fairgpu/inputs/inputs && PYTHONPATH=$T TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$OWNER \
+  (cd $K/fairgpu/inputs/inputs && PYTHONPATH=$T TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:kestrel-wc-difn \
     timeout ${ARM_TO:-2400} $PY $T/perf/mol1/fair/run.py --model kestrel --input "$IN" --size "$SZ" --chips $C --part p300c \
     --firmware "$fw" --rounds $R --out "$O/a$i-$arm" --frozen-msa --checkpoint $CK --stream --arm normal \
     --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 > "$O/a$i-$arm.log" 2>&1 9>&-)
