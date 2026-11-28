@@ -1072,7 +1072,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
-           "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf")
+           "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1108,7 +1108,7 @@ UNGRADED_LEVERS = frozenset({"atom_ws", "atom_gres", "trunk_trace", "triatt_tail
                              "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
-                             "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf"})
+                             "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
