@@ -534,17 +534,8 @@ class TowerFeatures:
 
 
 def pose_centers(lig_pos, n_poses: int, n_lig: int):
-    """Each pose's ligand centre of mass, ``[n_poses, 3]``.
-
-    The host writes ``lig_pos[:n_lig * P].reshape(P, n_lig, 3).mean(1)``. The pose axis is
-    the leading one and every pose holds the same atom count, so this is the same kind of
-    reduction as :func:`rec_keep`: a view and a mean, no scatter and no index tensor.
-    """
-    import ttnn
-    real = n_poses * n_lig
-    flat = ttnn.to_layout(ttnn.slice(lig_pos, [0, 0], [real, 3]), ttnn.ROW_MAJOR_LAYOUT)
-    block = ttnn.to_layout(ttnn.reshape(flat, [n_poses, n_lig, 3]), ttnn.TILE_LAYOUT)
-    return ttnn.reshape(ttnn.mean(block, dim=1), [n_poses, 3])
+    """Each pose's ligand centre of mass, ``[n_poses, 3]``."""
+    return _pose_reduce(lig_pos, n_poses, n_lig, 3, "mean")
 
 
 class CenterHead:
@@ -795,15 +786,24 @@ class FullTP:
 def _pose_reduce(col, n_poses: int, n_lig: int, width: int, how: str):
     """Reduce a per-atom ``[n, width]`` column over each pose's real atoms -> ``[n_poses, width]``.
 
-    The same view :func:`pose_centers` and :func:`rec_keep` take: the pose axis is the leading
-    one and every pose holds the same atom count, so this is a reshape and a reduction, with no
-    index tensor and no scatter.
+    Splits the fp32 block into bf16 hi+lo halves before reducing with fp32 accumulation, because
+    Blackhole's FPU reduce unpacks fp32 as bf16 (~9e-4 relative error on pose centres).
     """
     import ttnn
     real = n_poses * n_lig
     flat = ttnn.to_layout(ttnn.slice(col, [0, 0], [real, width]), ttnn.ROW_MAJOR_LAYOUT)
     block = ttnn.to_layout(ttnn.reshape(flat, [n_poses, n_lig, width]), ttnn.TILE_LAYOUT)
-    out = ttnn.sum(block, dim=1) if how == "sum" else ttnn.mean(block, dim=1)
+    ckc = ttnn.types.BlackholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+        fp32_dest_acc_en=True, packer_l1_acc=True)
+    fn = ttnn.sum if how == "sum" else ttnn.mean
+    b_hi = ttnn.typecast(ttnn.typecast(block, ttnn.bfloat16), ttnn.float32)
+    b_lo = ttnn.subtract(block, b_hi)
+    r_hi = fn(b_hi, dim=1, compute_kernel_config=ckc)
+    r_lo = fn(b_lo, dim=1, compute_kernel_config=ckc)
+    out = ttnn.add(r_hi, r_lo)
+    for t in (b_hi, b_lo, r_hi, r_lo):
+        ttnn.deallocate(t)
     return ttnn.reshape(out, [n_poses, width])
 
 
