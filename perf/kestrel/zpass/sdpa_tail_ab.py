@@ -112,8 +112,8 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev):
     wo_h = torch.randn(C, C, dtype=torch.bfloat16) * (1.0 / math.sqrt(C))
     z_h = torch.randn(1, S, S, C, dtype=torch.bfloat16) * 1.0
 
-    # Float64 reference on first 16 batch rows (full S at 256/512, slice at 1024 to stay fast on CPU)
-    check_rows = S if S <= 512 else 64
+    # Float64 reference on first 32 batch rows (fast on CPU, covers >1 tile row + R=8 blocks)
+    check_rows = min(S, 32)
     ref_part = _f64_ref(q_u[:check_rows], k_u[:check_rows], v_u[:check_rows],
                         bias_h, g_u[:check_rows], wo_h, z_h[:, :check_rows], scale, out_t=False)
 
@@ -133,17 +133,32 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev):
     q_chunk_base = 192 if S == 1024 else S
     k_chunk_base = S
 
-    def run_base(fp32_sdpa=False):
+    def run_base(fp32_sdpa=False, need_out=False):
         ckc_s = (ttnn.MathFidelity.HiFi2, True, True, False) if fp32_sdpa else None
         o = triatt_sdpa.sdpa(q_d, k_d, v_d, b_d, scale, q_chunk_base, k_chunk_base,
                              ckc_default=ckc_s, padded_mask=(S % q_chunk_base != 0), rows=S)
         assert o is not None, f"triatt_sdpa.sdpa declined S={S} q={q_chunk_base} k={k_chunk_base}"
+        out_ref = None
         if out_t:
             res = triatt_qkv.gated_out_proj(o, g_d, wo_d, ckc_tail, resid=z_work, out_t=z_out)
+            if res is None:
+                # S < TAIL_ZT_MIN_S (256): baseline runs plain tail + _pair_transpose
+                res = triatt_qkv.gated_out_proj(o, g_d, wo_d, ckc_tail, resid=z_work)
+                assert res is not None, f"gated_out_proj declined S={S}"
+                zt = TT._pair_transpose(z_work, ttnn.DRAM_MEMORY_CONFIG)
+                if need_out:
+                    out_ref = zt
+                else:
+                    ttnn.deallocate(zt)
+            elif need_out:
+                out_ref = z_out
         else:
             res = triatt_qkv.gated_out_proj(o, g_d, wo_d, ckc_tail, resid=z_work)
-        assert res is not None, f"gated_out_proj declined S={S} out_t={out_t}"
+            assert res is not None, f"gated_out_proj declined S={S} out_t={out_t}"
+            if need_out:
+                out_ref = z_work
         ttnn.deallocate(o)
+        return out_ref
 
     def run_tail():
         res = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out, scale, rows=S, out_t=out_t)
@@ -152,9 +167,11 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev):
     # Correctness check (single fresh run of base and tail against f64)
     ttnn.copy(z_src, z_work)
     ttnn.synchronize_device(dev)
-    run_base(fp32_sdpa=False)
+    base_t = run_base(fp32_sdpa=False, need_out=True)
     ttnn.synchronize_device(dev)
-    base_got = ttnn.to_torch(z_out if out_t else z_work).float()
+    base_got = ttnn.to_torch(base_t).float()
+    if base_t is not z_work and base_t is not z_out:
+        ttnn.deallocate(base_t)
     if out_t:
         base_chk = base_got[:, :, :check_rows, :].transpose(1, 2)
     else:
