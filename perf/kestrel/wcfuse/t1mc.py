@@ -7,7 +7,7 @@ tokens), 3g_mc (both), gx (+trimul_t1_gx: T1 one channel group at a time where w
 where both serve), h2 (+opendde.TRIMUL_HIFI2, the S0 canary set tmh2: T1 and the einsum at HiFi2), h2t (h2 + the
 tail's p GEMM at HiFi2, opendde.TRIMUL_HIFI2T), big (3g + trimul_t1_big: T1 by channel group and T2 past the
 row-block lines, the refiner's 1952 tokens at 1024 aa; run it as --arms 3g,big, 3g being production there). Per (N, variant): bit-exactness against base, rel_rms of each
-arm's update against a float64 reference (N <= --ref-max; above it with --ref-big, a channel chunk at a time after
+arm's update against a float64 reference (N <= --ref-max; above it with --ref-big, on 64 evenly spaced rows after
 the timed loop), served counters (t1mc == t1[0] when the
 multicast engaged), T1 decline reasons, AICLK sampled during the timed loop, and the median ms of interleaved warm
 synchronized calls. One JSON line per (N, variant).
@@ -27,7 +27,7 @@ ap.add_argument("--variants", default="start,end")
 ap.add_argument("--arms", default="t1mc")
 ap.add_argument("--out")
 ap.add_argument("--ref-max", type=int, default=512, help="no whole float64 reference above this N")
-ap.add_argument("--ref-big", action="store_true", help="above --ref-max, the chunked float64 reference (~35 GB host)")
+ap.add_argument("--ref-big", action="store_true", help="above --ref-max, the float64 reference on 64 rows (~20 GB host at 1952)")
 ap.add_argument("--ref-threads", type=int, default=8)
 A = ap.parse_args()
 
@@ -126,27 +126,26 @@ def reference(z, mask, ending):
     return (o @ W["p_out.weight"].T) * torch.sigmoid(x @ W["g_out.weight"].T)
 
 
-def rel_rms_big(z, ending, nv, outs, cc=64, rb=128):
-    """`reference`'s rel_rms per arm on the valid block, without the whole float64 intermediates (gp alone is 31 GB
-    at 1952 tokens): a and b a channel chunk at a time, the tail and the error sums a row block at a time. Invalid
-    tokens are masked out of a and b, so the valid block depends on nothing outside it."""
+def rel_rms_big(z, ending, nv, outs, cc=64, rows=64):
+    """`reference`'s rel_rms per arm on `rows` evenly spaced valid rows of the update (every row when rows >= nv),
+    without the whole float64 intermediates (gp alone is 31 GB at 1952 tokens): a on those rows only, b a channel
+    chunk at a time. Invalid tokens are masked out of a and b, so the valid block depends on nothing outside it."""
     d = torch.float64
     W = {k: v.to(d) for k, v in sd.items()}
     ln = torch.nn.functional.layer_norm
+    sub = torch.unique(torch.linspace(0, nv - 1, min(rows, nv)).long())
     x = ln(z[0, :nv, :nv].to(d), (C,), W["norm_in.weight"], W["norm_in.bias"], 1e-5)
-    o = torch.empty(nv, nv, C, dtype=d)
+    xa = x[:, sub] if ending else x[sub]      # a[k, i] (ending) or a[i, k], i in sub
+    gp = lambda t, q: torch.sigmoid(t @ W["g_in.weight"][q:q + cc].T) * (t @ W["p_in.weight"][q:q + cc].T)  # noqa: E731
+    o = torch.empty(len(sub), nv, C, dtype=d)
     for c in range(0, C, cc):
-        a, b = (torch.sigmoid(x @ W["g_in.weight"][q:q + cc].T) * (x @ W["p_in.weight"][q:q + cc].T) for q in (c, C + c))
+        a, b = gp(xa, c), gp(x, C + c)
         o[..., c:c + cc] = torch.einsum("kic,kjc->ijc", a, b) if ending else torch.einsum("ikc,jkc->ijc", a, b)
-    err, ref = {k: 0.0 for k in outs}, 0.0
-    for r in range(0, nv, rb):
-        e = min(r + rb, nv)
-        u = (ln(o[r:e], (C,), W["norm_out.weight"], W["norm_out.bias"], 1e-5) @ W["p_out.weight"].T) * torch.sigmoid(
-            x[r:e] @ W["g_out.weight"].T)
-        ref += float(u.pow(2).sum())
-        for k, v in outs.items():
-            err[k] += float(((v[0, r:e, :nv].double() - z[0, r:e, :nv].double()) - u).pow(2).sum())
-    return {k: (e / ref) ** 0.5 for k, e in err.items()}, (ref / (nv * nv * C)) ** 0.5
+    u = (ln(o, (C,), W["norm_out.weight"], W["norm_out.bias"], 1e-5) @ W["p_out.weight"].T) * torch.sigmoid(
+        x[sub] @ W["g_out.weight"].T)
+    ref = u.pow(2).sum()
+    return ({k: float((((v[0, sub, :nv].double() - z[0, sub, :nv].double()) - u).pow(2).sum() / ref).sqrt())
+             for k, v in outs.items()}, float((ref / u.numel()).sqrt()))
 
 
 bad = 0
