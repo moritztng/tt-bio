@@ -111,9 +111,8 @@ void kernel_main() {
     constexpr uint32_t cb_sum_B = tt::CBIndex::c_30;
     constexpr uint32_t cb_exp_max_diff = tt::CBIndex::c_31;
 
-    constexpr bool reuse_qk_im = qk_chunk_tiles >= (NQH * Sq_chunk_t);
-    constexpr uint32_t cb_y_all = reuse_qk_im ? cb_qk_im : tt::CBIndex::c_18;
-    constexpr uint32_t y_all_cb_tiles = reuse_qk_im ? qk_chunk_tiles : (NQH * Sq_chunk_t);
+    constexpr uint32_t cb_y_all = tt::CBIndex::c_18;
+    constexpr uint32_t y_all_cb_tiles = NQH * Sq_chunk_t;
 
     mm_init(cb_q_in, cb_k_in, cb_out);
     cb_wait_front(cb_wo, NQH);
@@ -122,6 +121,51 @@ void kernel_main() {
     // (no separate add_binary_tile, and sb=4 at 256/512, sb=3 at 1024 cuts DST acquires in half).
     const uint32_t sb = (valid_q_tiles == 6) ? 3 : (valid_q_tiles >= 4 ? 4 : valid_q_tiles);
 
+    auto run_wo_resid = [&]() {
+        // Writer pushes cb_z_in ONLY AFTER all 16 heads' y_local have landed in cb_y_all.
+        // Compute owns cb_y_all's CB pointers exclusively so c_18's fifo pointers never desync.
+        cb_wait_front(cb_z_in, Sq_chunk_t);
+        cb_reserve_back(cb_y_all, y_all_cb_tiles);
+        cb_push_back(cb_y_all, y_all_cb_tiles);
+        cb_wait_front(cb_y_all, y_all_cb_tiles);
+        cb_reserve_back(cb_z_out, Sq_chunk_t);
+
+#if !(TAIL_ABL & 1)
+        reconfig_data_format(cb_wo, cb_y_all);
+        pack_reconfig_data_format(cb_z_out);
+        for (uint32_t m0 = 0; m0 < valid_q_tiles; m0 += sb) {
+            tile_regs_acquire();
+#if !(TAIL_ABL & 32)
+            copy_tile_to_dst_init_short(cb_z_in);
+            for (uint32_t i = 0; i < sb; ++i) {
+                copy_tile(cb_z_in, m0 + i, i);
+            }
+#endif
+            mm_block_init_short(cb_y_all, cb_wo, 0, 1, sb, 1);
+            for (uint32_t k = 0; k < NQH; ++k) {
+                matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, sb, 1);
+            }
+#if !(TAIL_ABL & 32)
+            for (uint32_t i = 0; i < sb; ++i) {
+                round_bf16_rne_tile(i);
+            }
+#endif
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < sb; ++i) {
+                pack_tile(i, cb_z_out);
+            }
+            tile_regs_release();
+        }
+#endif
+
+        cb_pop_front(cb_y_all, y_all_cb_tiles);
+        cb_pop_front(cb_z_in, Sq_chunk_t);
+        cb_push_back(cb_z_out, Sq_chunk_t);
+    };
+
+    // 1-row-lagged pipeline: while compute runs sdpa_standard(nb), writer runs the 2-phase ring
+    // all-gather of row (nb - 1) into dedicated cb_y_all (c_18) + DRAM I/O, hiding 100% of exchange.
     for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
         sdpa_standard<
             cb_qk_im,
@@ -176,46 +220,9 @@ void kernel_main() {
             cb_exp_max_diff,
             cb_out);
 
-        // Writer pushes cb_z_in ONLY AFTER all 16 heads' y_local have landed in cb_y_all
-        // (and Barrier 2 completed). Compute owns cb_y_all's CB pointers exclusively so c_24's
-        // fifo pointers never desync between TRISC and BRISC.
-        cb_wait_front(cb_z_in, Sq_chunk_t);
-        cb_reserve_back(cb_y_all, y_all_cb_tiles);
-        cb_push_back(cb_y_all, y_all_cb_tiles);
-        cb_wait_front(cb_y_all, y_all_cb_tiles);
-        cb_reserve_back(cb_z_out, Sq_chunk_t);
-
-#if !(TAIL_ABL & 1)
-        reconfig_data_format(cb_wo, cb_y_all);
-        pack_reconfig_data_format(cb_z_out);
-        for (uint32_t m0 = 0; m0 < valid_q_tiles; m0 += sb) {
-            tile_regs_acquire();
-#if !(TAIL_ABL & 32)
-            copy_tile_to_dst_init_short(cb_z_in);
-            for (uint32_t i = 0; i < sb; ++i) {
-                copy_tile(cb_z_in, m0 + i, i);
-            }
-#endif
-            mm_block_init_short(cb_y_all, cb_wo, 0, 1, sb, 1);
-            for (uint32_t k = 0; k < NQH; ++k) {
-                matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, sb, 1);
-            }
-#if !(TAIL_ABL & 32)
-            for (uint32_t i = 0; i < sb; ++i) {
-                round_bf16_rne_tile(i);
-            }
-#endif
-            tile_regs_commit();
-            tile_regs_wait();
-            for (uint32_t i = 0; i < sb; ++i) {
-                pack_tile(i, cb_z_out);
-            }
-            tile_regs_release();
+        if (nb > local_batch_start) {
+            run_wo_resid();
         }
-#endif
-
-        cb_pop_front(cb_y_all, y_all_cb_tiles);
-        cb_pop_front(cb_z_in, Sq_chunk_t);
-        cb_push_back(cb_z_out, Sq_chunk_t);
     }
+    run_wo_resid();
 }

@@ -42,34 +42,28 @@ TAIL_ABL = 0
 
 
 def core_groups(grid: tuple[int, int]) -> list[list[tuple[int, int]]]:
-    """Six disjoint compact 16-core clusters for high-bisection staggered-unicast all-gather.
+    """Six disjoint 2x8 (or 8x2) rectangles ordered as h = ring_pos * 2 + pair_lane.
 
-    On >= 12x8 (BH Galaxy 13x10): six 4x4 squares (4 links across both X and Y cuts).
-    On >= 10x10 (qb2 11x10 / 10x10): two horizontal bands of height 5, each split into three
-    compact 16-core clusters (span <= 4x5, >= 3 links across both X and Y cuts).
+    On >= 12x8 (BH Galaxy 13x10): six vertical 2x8 columns in x=[0..11], y=[0..7].
+    On >= 10x10 (qb2 11x10 / 10x10): five vertical 2x8 columns in x=[0..9], y=[0..7] plus one
+    horizontal 8x2 strip in x=[0..7], y=[8..9].
+    In every rectangle, ring_pos -> (ring_pos - 1) % 8 is a 1-hop -Y (or -X) step on NOC_1 with
+    zero inter-cluster sharing along the 8-core ring axis.
     """
     gx, gy = grid
     if gx >= 12 and gy >= 8:
         groups = []
-        for by in (0, 4):
-            for bx in (0, 4, 8):
-                groups.append([(x, y) for y in range(by, by + 4) for x in range(bx, bx + 4)])
+        for g in range(6):
+            x0 = 2 * g
+            groups.append([(x0 + lane, r) for r in range(8) for lane in range(2)])
         return groups
     if gx < 10 or gy < 10:
         return []
     groups = []
-    for by in (0, 5):
-        if gx >= 11:
-            g0 = [(x, y) for y in range(by, by + 5) for x in range(0, 3)] + [(3, by)]
-            g1 = [(x, y) for y in range(by, by + 5) for x in range(4, 7)] + [(3, by + 1)]
-            g2 = [(x, y) for y in range(by, by + 5) for x in range(7, 10)] + [(10, by)]
-        else:
-            g0 = [(x, y) for y in range(by, by + 5) for x in range(0, 3)] + [(3, by)]
-            g1 = ([(3, y) for y in range(by + 1, by + 5)]
-                  + [(x, y) for y in range(by, by + 5) for x in range(4, 6)]
-                  + [(6, by + 1), (6, by + 2)])
-            g2 = [(x, y) for y in range(by, by + 5) for x in range(7, 10)] + [(6, by)]
-        groups.extend([g0, g1, g2])
+    for g in range(5):
+        x0 = 2 * g
+        groups.append([(x0 + lane, r) for r in range(8) for lane in range(2)])
+    groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
     return groups
 
 
@@ -132,8 +126,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
 
     # Reuse sdpa_generic.plan for subblock / granularity / CB math (using z_out only as dummy out dtype).
+    # At S > 512 (1024), kv_buffer_factor=1 frees 128 KB so dedicated cb_y_all (192 KB) + streaming z^T (96 KB)
+    # fit in BH L1 (1,406,976 B <= 1,461,760 B) with zero stall because k_num_chunks == 1.
+    kv_buf = 1 if S > 512 else 2
     p = SG.plan(q, k, v, mask, q, q_chunk, k_chunk, grid, ckc, scale,
-                split=(batch_pf, H, q_pf), kv_buffer_factor=2, rows=rows)
+                split=(batch_pf, H, q_pf), kv_buffer_factor=kv_buf, rows=rows)
     assert p["k_num_chunks"] == 1 and p["DHt"] == 1 and p["vDHt"] == 1
     assert p["bcast_batch"] and not p["bcast_heads"]
 
@@ -142,20 +139,18 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     Sq_chunk_t = p["Sq_chunk_t"]
     Sk_chunk_t = p["Sk_chunk_t"]
     qk_chunk_tiles = Sq_chunk_t * Sk_chunk_t
-    reuse_qk_im = qk_chunk_tiles >= (H * Sq_chunk_t)
     g_stride_t = int(g.padded_shape[2]) // TILE
     R = 8
 
-    # Circular buffers: base SDPA CBs (one_k_trim=True, persistent mask) + sdpa_tail CBs.
+    # Circular buffers: base SDPA CBs (one_k_trim=True, persistent mask, double-buffered cb_out) + sdpa_tail CBs.
     tile_b = SG.tile_bytes(ttnn.bfloat16)
     extra_cbs = [
         (11, H, tile_b, ttnn.bfloat16),                                    # cb_wo: Wo[:, h]
         (12, 2 * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_gate_in (double-buf)
         (13, 2 * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_z_in (double-buf)
         (17, 2 * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_z_out (double-buf)
+        (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
     ]
-    if not reuse_qk_im:
-        extra_cbs.append((18, H * Sq_chunk_t, tile_b, ttnn.bfloat16))      # cb_y_all (256 only)
     if out_t:
         extra_cbs.append((19, R * Sq_chunk_t, tile_b, ttnn.bfloat16))      # cb_t_scratch (streaming z^T)
 
@@ -163,6 +158,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     cb_spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
                           mask_dtype=mask.dtype, out_dtype=ttnn.bfloat16,
                           mask_cb_tiles=persistent, extra_cbs=extra_cbs, one_k_trim=True)
+    # Double-buffer cb_out (c_16) so compute runs sdpa(nb+1) while writer all-gathers y_local(nb).
+    cb_spec = [(idx, 2 * Sq_chunk_t if idx == 16 else n, page, df) for idx, n, page, df in cb_spec]
     cbs = [ttnn.CBDescriptor(
         total_size=n * page, core_ranges=core_grid,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=df, page_size=page)])
@@ -174,7 +171,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         ttnn.SemaphoreDescriptor(id=1, core_ranges=core_grid, initial_value=INVALID),  # KV_CHAIN receiver
         ttnn.SemaphoreDescriptor(id=2, core_ranges=core_grid, initial_value=VALID),    # KV_CHAIN valid
         ttnn.SemaphoreDescriptor(id=3, core_ranges=core_grid, initial_value=0),        # tail ready_sem
-        ttnn.SemaphoreDescriptor(id=4, core_ranges=core_grid, initial_value=0),        # tail arrived_sem
+        ttnn.SemaphoreDescriptor(id=4, core_ranges=core_grid, initial_value=0),        # tail pair_done_sem
+        ttnn.SemaphoreDescriptor(id=5, core_ranges=core_grid, initial_value=0),        # tail ring_done_sem
     ]
 
     # Build core assignment map: logical (x, y) -> work tuple.
@@ -214,7 +212,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + SG.NULL_ACCESSOR * 3
 
     writer_ct = [
-        B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, int(out_t), 3, 4,
+        B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, int(out_t), 3, 4, 5,
         SG._packed_identity_scalar(),
     ] + _acc(wo) + _acc(g) + _acc(z_in) + _acc(z_out)
 
@@ -260,7 +258,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     compute_defs = dict(common_defs)
     if not (TAIL_ABL & 4):
         compute_defs["GATE_EPILOGUE"] = "1"
-        compute_defs["GATE_POLY"] = "1"
+        compute_defs["GATE_POLY"] = "2"
         compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
@@ -279,7 +277,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         w = core_work.get(xy)
         if w is None:
             rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, B, B, H, H, 0, 0, 1, 0, 0] + [0] * 14))
-            wr.append((core, [wo_a, g_a, zin_a, zout_a, B, B, 0, 0, 0] + [0] * (2 * (H - 1))))
+            wr.append((core, [wo_a, g_a, zin_a, zout_a, B, B, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
             cr.append((core, [i, B, B, H, H, 0, 0, 1, 0, 0, 0]))
             continue
         b_idx, q_idx, h, lb, lbe, valid_q, g_idx = w
@@ -298,10 +296,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0] + c_args))
 
         p_coords = group_phys[g_idx]
-        peers_flat = []
-        for step in range(1, H):
-            peers_flat.extend(p_coords[(h + step) % H])
-        wr.append((core, [wo_a, g_a, zin_a, zout_a, lb, lbe, h, q_idx, valid_q] + peers_flat))
+        r_pos, lane = h >> 1, h & 1
+        pair_x, pair_y = p_coords[h ^ 1]
+        prev_x, prev_y = p_coords[((r_pos + 1) & 7) * 2 + lane]
+        next_x, next_y = p_coords[((r_pos + 7) & 7) * 2 + lane]
+        wr.append((core, [wo_a, g_a, zin_a, zout_a, lb, lbe, h, q_idx, valid_q,
+                          pair_x, pair_y, prev_x, prev_y, next_x, next_y]))
         cr.append((core, [i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0, valid_q]))
 
     kernels = [
