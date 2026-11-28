@@ -744,6 +744,11 @@ _FAST_MODE = False
 #                   a and b on the same channels (T1PAIR) and the channel loop takes them as they land, so only
 #                   g_out and one group's a and b are held: c_z 512 at 1024 tokens on a Wormhole chip, where whole
 #                   T1 (3 GiB) costs the trunk tri_att its single pass
+#   trimul_t1_big   T1 by channel group (as trimul_t1_gx) and T2 for a pair past SEQ_LEN_MORE_CHUNKING or past
+#                   TRIMUL_IN_NORM_ROWBLOCK_BYTES, where the trimul otherwise norms, projects and tails in 128-row
+#                   blocks: Kestrel's refiner at 1024 aa (1952 structural tokens, a 3.9 GB pair). T1 never holds the
+#                   normed pair the byte gate protects; it may hold a quarter of the part's DRAM, so a 12 GiB
+#                   Wormhole chip declines and keeps the row blocks. A refusal falls back to them
 #   trimul_t1_lnpass under T1_LN1, T1's xn-reading launches (no layer_norm, smaller buffers) take wider channel
 #                   groups (trimul_tail.t1_layout): c_z 512 runs 5 launches instead of 8, xn read back 4 times not 7
 #   trimul_t1_psig  T1's gate sigmoid runs on the packer thread's SFPU, overlapping the next [a|b] matmul block on the
@@ -1067,7 +1072,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-           "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
+           "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
@@ -1105,7 +1110,7 @@ UNGRADED_LEVERS = frozenset({"atom_ws", "atom_gres", "trunk_trace", "triatt_tail
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
+                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf"})
@@ -11004,6 +11009,9 @@ _TRIMUL_INPROJ_ROWBLOCK_NORM = env_flag("TT_BIO_TRIMUL_INPROJ_ROWBLOCK_NORM", Tr
 # group, instead of slicing and norming it again per group (`_gated_rowblocked(norm_rows=)`).
 # Bit-identical; off only for the A/B.
 _TRIMUL_HOLD_NORM_ROWS = env_flag("TT_BIO_TRIMUL_HOLD_NORM_ROWS", True)
+# Pair shapes whose `trimul_t1_big` attempt DRAM refused in this process: they keep the row blocks.
+_TRIMUL_T1_BIG_REFUSED: set = set()
+TRIMUL_T1_BIG_STATS = [0, 0, 0]   # calls T1 served past the row-block lines, of them tails T2 declined, refusals
 
 
 def set_trimul_inproj_rowblock(on: bool, r: int | None = None) -> tuple[bool, int]:
@@ -11315,13 +11323,15 @@ class TriangleMultiplication(Module):
             self._gp_gout_cache[key] = cached
         return cached
 
-    def _t1_in(self, x, mask, H, shp, stats=None):
+    def _t1_in(self, x, mask, H, shp, stats=None, big=False):
         """T1's `(a, b, g_out, a_masked, groups, pairs)` for this call, or None, in which case nothing ran.
         Under trimul_t1_gx a and b are None and `pairs` yields each of the `groups` channel groups' (a, b).
 
         Asks for exactly the route the channel loop would otherwise take at this shape with the
         fused gate: the DRAM path, one channel-loop iteration, the matmul taking the inner swap,
         the mask past the move, no biases, no tape. Every decline is counted in T1_STATS[1].
+        `big` (`trimul_t1_big`): the call is past the row-block lines, so T1 runs by channel group and may hold a
+        quarter of the part's DRAM.
         """
         TT1 = _trimul_tail
         Hr = _trimul_route_n(H, prod(shp[:-3]))
@@ -11334,7 +11344,7 @@ class TriangleMultiplication(Module):
             ("g_in", lambda: self.g_in_weight is not None or self._g_in_b is not None),
             ("g_out_bias", lambda: self.g_out_bias is not None), ("mask", lambda: not mask_ok),
             ("move", lambda: not (self.gated_move or _TRIMUL_MASK_AFTER_MOVE)),
-            ("chunking", lambda: H > SEQ_LEN_MORE_CHUNKING),
+            ("chunking", lambda: H > SEQ_LEN_MORE_CHUNKING and not big),
             ("not_dram", lambda: _triangle_mul_memory_config(Hr).buffer_type != ttnn.BufferType.DRAM),
             ("host_concat", lambda: _host_concat(x))) if bad()), None)
         if why:
@@ -11353,6 +11363,8 @@ class TriangleMultiplication(Module):
             3 if lever("trimul_t1_3g") else 2 if lever("trimul_t1_2g") else 1)
         if lever("trimul_t1_part"):
             t1_cap = _single_shot_budget(t1_cap, _dram_total_bytes())
+        if big:
+            t1_cap = max(t1_cap, _dram_total_bytes() // 4)
         # trimul_t1w8: all three resident weights as bfp8, so c_z 384 runs two channel groups, not three,
         # and c_z 256 one
         w8 = lever("trimul_t1w8")
@@ -11360,7 +11372,7 @@ class TriangleMultiplication(Module):
         # (fused_in_ln_pairs) and the channel loop takes each group's a and b as it lands, so only g_out
         # and one group's a and b are held. Wormhole's c_z 512 at 1024 tokens: 1.25 GiB instead of 3.
         gx = 0
-        if t1_bytes > t1_cap and lever("trimul_t1_gx"):
+        if t1_bytes > t1_cap and (big or lever("trimul_t1_gx")):
             ng = TT1.t1_plan((shp[-1] // 32, 2 * self._hidden // 32, shp[-1] // 32), w8)[0]
             if ng > 1 and (2 * self._hidden // ng + shp[-1]) * H * H * batch * 2 <= t1_cap:
                 gx = ng
@@ -11828,7 +11840,16 @@ class TriangleMultiplication(Module):
         # kernel reading z once. Served, the input norm never exists: `t1` is (a, b, g_out, a
         # masked) and the channel loop below takes a and b as they are. None runs everything as
         # before.
-        t1 = None if row_norm else self._t1_in(x, mask, H, shp, stats)
+        # `trimul_t1_big` asks T1 past the byte gate too: T1 holds g_out and one channel group's a and b, never the
+        # normed pair. Served, the call is no longer row-blocked (`t1_big` remembers that it would be, for the
+        # refusal retry and the tail).
+        t1_big = ((row_norm or H > SEQ_LEN_MORE_CHUNKING) and lever("trimul_t1_big")
+                  and tuple(shp) not in _TRIMUL_T1_BIG_REFUSED)
+        t1 = None if row_norm and not t1_big else self._t1_in(x, mask, H, shp, stats, big=t1_big)
+        t1_big = t1_big and t1 is not None
+        if t1_big:
+            TRIMUL_T1_BIG_STATS[0] += 1
+            t1_big, row_norm = (row_norm,), False     # a 1-tuple: truthy, and it carries the byte gate's answer
         if not row_norm and t1 is None:
             from tt_bio.size_limits import is_alloc_refusal
             try:
@@ -12044,7 +12065,8 @@ class TriangleMultiplication(Module):
 
         def rows_tail_now():
             # The row-blocked tail's test: read after the loop, and before it by `cm_rot`.
-            return (H > SEQ_LEN_MORE_CHUNKING or (x_norm_in is None and t1 is None)
+            return ((H > SEQ_LEN_MORE_CHUNKING and not (t1_big and t1 is not None))
+                    or (x_norm_in is None and t1 is None)
                     or keep_chunks or (tuple(shp), x.dtype) in _TRIMUL_TAIL_ROWS_SHAPES)
 
         def moves(xc):
@@ -12575,9 +12597,15 @@ class TriangleMultiplication(Module):
                             for _t in pair:
                                 ttnn.deallocate(_t)
                     t1 = None
-                    x_norm_in = ttnn.layer_norm(
-                        x_in, weight=self.in_norm_weight, bias=self.in_norm_bias, epsilon=1e-5,
-                        compute_kernel_config=ln_compute_kernel_config(self.compute_kernel_config))
+                    if t1_big:
+                        _TRIMUL_T1_BIG_REFUSED.add(tuple(shp))   # one refused attempt a shape, not one a call
+                        TRIMUL_T1_BIG_STATS[2] += 1
+                    if t1_big and t1_big[0]:
+                        row_norm = True      # past the byte gate the retry is the row blocks, as without the lever
+                    else:
+                        x_norm_in = ttnn.layer_norm(
+                            x_in, weight=self.in_norm_weight, bias=self.in_norm_bias, epsilon=1e-5,
+                            compute_kernel_config=ln_compute_kernel_config(self.compute_kernel_config))
                 if mask_clash:
                     _TRIMUL_MASK_DRAM_SHAPES.add(mask_key)
                     for _transposed, _m in list(_mask_moved_memo.items()):
@@ -12837,6 +12865,12 @@ class TriangleMultiplication(Module):
             # A `pair_x8t` x whose T2 declined at run time: the unfused tail below is planned for bf16.
             x8, x = x, ttnn.typecast(x, ttnn.bfloat16)
             ttnn.deallocate(x8)
+        if t1_big and t1 is not None:
+            # `trimul_t1_big` and T2 declined: the unfused tail's whole-pair norm and products are what the
+            # row-blocked tail exists to avoid at this size, so it takes the rest from x_in, as without the lever.
+            TRIMUL_T1_BIG_STATS[1] += 1
+            ttnn.deallocate(g_out_fused)
+            return self._tail_rows(x_in, x, H, host_acc, add_to_input)
         try:
             xn = x if x_normed else ttnn.layer_norm(
                 x,
