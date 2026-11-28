@@ -42,6 +42,10 @@ TAIL_ABL = 0
 # Optional bench overrides (0 = auto: R=16 when B >= 16*batch_pf else 8; k_buf=2 on plain / <=512, 1 on 1024 R=16)
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
+# -1 = auto (True for 1024 z^T where k_buf=1 and BRISC would otherwise overflow, False for plain / <=512)
+ZOUT_READER_OVERRIDE = -1
+# Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
+GATE_PACK_THREAD_EN = True
 _UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
 
 
@@ -166,6 +170,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     # Circular buffers: base SDPA CBs (one_k_trim + unused A/sink CBs omitted, double-buffered cb_out) + sdpa_tail CBs.
     tile_b = SG.tile_bytes(ttnn.bfloat16)
+    zout_in_reader = (ZOUT_READER_OVERRIDE == 1) if ZOUT_READER_OVERRIDE in (0, 1) else (out_t and S > 512)
     extra_cbs = [
         (11, H, tile_b, ttnn.bfloat16),                                    # cb_wo: Wo[:, h]
         (12, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_gate_in (1-slot, read after cb_out)
@@ -175,6 +180,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     ]
     if out_t:
         extra_cbs.append((19, R * Sq_chunk_t, tile_b, ttnn.bfloat16))      # cb_t_scratch (streaming z^T)
+    if not p["fp32_dest_acc"]:
+        extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
 
     persistent = p["k_num_chunks"] * qk_chunk_tiles
     cb_spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
@@ -241,14 +248,20 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         p["qk_sb_h"],
         0, 1, 2,                             # sender / receiver / valid semaphore ids
         0,                                   # mcast_enabled (KV_CHAIN uses unicast)
-    ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + SG.NULL_ACCESSOR * 3 + [
-        int(out_t), R, St, Bt,
-    ] + _acc(z_out)
+    ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + SG.NULL_ACCESSOR * 3
+    if zout_in_reader:
+        reader_ct = reader_ct + [int(out_t), R, St, Bt] + _acc(z_out)
 
-    writer_ct = [
-        B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, 3, 4, 5,
-        SG._packed_identity_scalar(),
-    ] + _acc(wo) + _acc(g) + _acc(z_in)
+    if zout_in_reader:
+        writer_ct = [
+            B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, 3, 4, 5,
+            SG._packed_identity_scalar(),
+        ] + _acc(wo) + _acc(g) + _acc(z_in)
+    else:
+        writer_ct = [
+            B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, 3, 4, 5,
+            SG._packed_identity_scalar(), int(out_t), R,
+        ] + _acc(wo) + _acc(g) + _acc(z_in) + _acc(z_out)
 
     compute_ct = [
         p["B"], p["NQH"], p["NKH"], p["Skt"], p["DHt"], p["vDHt"], p["Sq_chunk_t"],
@@ -284,7 +297,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     }
     reader_defs = dict(common_defs)
     reader_defs["FAST_READ_BARRIER"] = "64"
-    reader_defs["TAIL_ZOUT_IN_READER"] = "1"
+    if zout_in_reader:
+        reader_defs["TAIL_ZOUT_IN_READER"] = "1"
     if TAIL_ABL:
         reader_defs["TAIL_ABL"] = str(TAIL_ABL)
     if rows is not None:
@@ -300,10 +314,16 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["GATE_EPILOGUE"] = "1"
         compute_defs["GATE_POLY"] = "2"
         compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
+        if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN:
+            compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
 
     writer_defs = {}
+    if zout_in_reader:
+        writer_defs["TAIL_ZOUT_IN_READER"] = "1"
+    if not p["fp32_dest_acc"]:
+        writer_defs["GEN_ZERO_TILE"] = "1"
     if TAIL_ABL:
         writer_defs["TAIL_ABL"] = str(TAIL_ABL)
 
@@ -316,8 +336,12 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         core = ttnn.CoreCoord(xy[0], xy[1])
         w = core_work.get(xy)
         if w is None:
-            rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, B, B, H, H, 0, 0, 1, 0, 0] + [0] * 14 + [zout_a, 0]))
-            wr.append((core, [wo_a, g_a, zin_a, B, B, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+            r_row = [q_a, k_a, v_a, m_a, 0, 0, 0, i, B, B, H, H, 0, 0, 1, 0, 0] + [0] * 14
+            if zout_in_reader:
+                r_row += [zout_a, 0]
+            rr.append((core, r_row))
+            w_row = [wo_a, g_a, zin_a] + ([] if zout_in_reader else [zout_a]) + [B, B, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            wr.append((core, w_row))
             cr.append((core, [i, B, B, H, H, 0, 0, 1, 0, 0, 0]))
             continue
         b_idx, q_idx, h, lb, lbe, valid_q, g_idx = w
@@ -333,16 +357,19 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         else:
             c_args = [0] * 14
 
-        rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0]
-                   + c_args + [zout_a, valid_q]))
+        r_row = [q_a, k_a, v_a, m_a, 0, 0, 0, i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0] + c_args
+        if zout_in_reader:
+            r_row += [zout_a, valid_q]
+        rr.append((core, r_row))
 
         p_coords = group_phys[g_idx]
         r_pos, lane = h >> 1, h & 1
         pair_x, pair_y = p_coords[h ^ 1]
         prev_x, prev_y = p_coords[((r_pos + 1) & 7) * 2 + lane]
         next_x, next_y = p_coords[((r_pos + 7) & 7) * 2 + lane]
-        wr.append((core, [wo_a, g_a, zin_a, lb, lbe, h, q_idx, valid_q,
-                          pair_x, pair_y, prev_x, prev_y, next_x, next_y]))
+        w_row = ([wo_a, g_a, zin_a] + ([] if zout_in_reader else [zout_a]) +
+                 [lb, lbe, h, q_idx, valid_q, pair_x, pair_y, prev_x, prev_y, next_x, next_y])
+        wr.append((core, w_row))
         cr.append((core, [i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0, valid_q]))
 
     kernels = [
@@ -364,7 +391,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
     addrs = (q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a)
     return {"pd": pd, "kernels": kernels, "cbs": cbs, "semaphores": semaphores,
-            "rt": (rr, wr), "addrs": addrs, "plan": p}
+            "rt": (rr, wr), "addrs": addrs, "plan": p, "zout_in_reader": zout_in_reader}
 
 
 def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
@@ -393,11 +420,12 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         STATS[1] += 1
         return None
 
-    # Default v1 ckc: HiFi2, math_approx=True, fp32_dest_acc=True (exact fp32 Wo + RNE residual + 2x better SDPA f64)
-    ckc = ckc or (ttnn.MathFidelity.HiFi2, True, True, False)
+    # Default v6 ckc: HiFi2, math_approx=True, fp32_dest_acc=False (ds=8 SDPA + 1-acquire Wo from 0 + add_z_after
+    # matches fp32 f64 parity while unlocking pack-thread gate overlap with FPU Wo matmul).
+    ckc = ckc or (ttnn.MathFidelity.HiFi2, True, False, False)
     key = (B, H, S_raw, S, int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
-           struct.pack("f", float(scale)))
+           ZOUT_READER_OVERRIDE, bool(GATE_PACK_THREAD_EN), struct.pack("f", float(scale)))
     e = _CACHE.get(key)
     dev = q.device()
     if e is None:
@@ -410,10 +438,16 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
             MG.remember_bound(e, e["addrs"], e["pd"])
             rr, wr = e["rt"]
             q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a = addrs
-            for _c, a in rr:
-                a[0], a[1], a[2], a[3], a[-2] = q_a, k_a, v_a, m_a, zout_a
-            for _c, a in wr:
-                a[0], a[1], a[2] = wo_a, g_a, zin_a
+            if e["zout_in_reader"]:
+                for _c, a in rr:
+                    a[0], a[1], a[2], a[3], a[-2] = q_a, k_a, v_a, m_a, zout_a
+                for _c, a in wr:
+                    a[0], a[1], a[2] = wo_a, g_a, zin_a
+            else:
+                for _c, a in rr:
+                    a[0], a[1], a[2], a[3] = q_a, k_a, v_a, m_a
+                for _c, a in wr:
+                    a[0], a[1], a[2], a[3] = wo_a, g_a, zin_a, zout_a
             e["kernels"][0].runtime_args = rr
             e["kernels"][1].runtime_args = wr
             e["pd"] = ttnn.ProgramDescriptor(kernels=e["kernels"], semaphores=e["semaphores"],

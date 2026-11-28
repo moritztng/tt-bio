@@ -22,6 +22,9 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "../../trimul_gin_moved/sigmoid_poly.hpp"
+#if defined(GATE_PACK_THREAD) && defined(TRISC_PACK)
+#include "llk_math_eltwise_unary_sfpu_silu.h"
+#endif
 #include "../../triatt_sdpa/compute/compute_common.hpp"
 
 #ifndef TAIL_ABL
@@ -112,13 +115,22 @@ void kernel_main() {
     constexpr uint32_t cb_exp_max_diff = tt::CBIndex::c_31;
 
     constexpr uint32_t cb_y_all = tt::CBIndex::c_18;
+    constexpr uint32_t cb_zero = tt::CBIndex::c_20;
     constexpr uint32_t y_all_cb_tiles = NQH * Sq_chunk_t;
 
     mm_init(cb_q_in, cb_k_in, cb_out);
+#ifdef GATE_PACK_THREAD
+    PACK((llk_math_eltwise_unary_sfpu_silu_init<true>()));
+#endif
     cb_wait_front(cb_wo, NQH);
+#ifdef BF16_DST_WO
+    cb_wait_front(cb_zero, 1);
+#endif
 
 #ifdef BF16_DST_WO
     // bf16 DST holds 8 tiles: single acquire covers all valid_q_tiles (up to 6 at 1024, 4 at 512, 2 at 256).
+    // Accumulate u = y_all @ Wo from 0.0 (8x smaller than z_in, so bf16 RNE noise stays below z_in's ULP),
+    // then add z_in once at the end via add_tiles_init(cb_zero, cb_z_in, acc_to_dest=true): matches fp32 f64 parity.
     const uint32_t sb = (valid_q_tiles <= 8) ? valid_q_tiles : 4;
 #else
     // fp32 DST holds 4 tiles: preload z_in into DST[0..sb-1] and accumulate y_all @ Wo directly onto it
@@ -142,6 +154,18 @@ void kernel_main() {
         }
         for (uint32_t m0 = 0; m0 < valid_q_tiles; m0 += sb) {
             tile_regs_acquire();
+#ifdef BF16_DST_WO
+            mm_block_init_short(cb_y_all, cb_wo, 0, 1, sb, 1);
+            for (uint32_t k = 0; k < NQH; ++k) {
+                matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, sb, 1);
+            }
+#if !(TAIL_ABL & 32)
+            add_tiles_init(cb_zero, cb_z_in, true);
+            for (uint32_t i = 0; i < sb; ++i) {
+                add_tiles(cb_zero, cb_z_in, 0, m0 + i, i);
+            }
+#endif
+#else
 #if !(TAIL_ABL & 32)
             copy_tile_to_dst_init_short(cb_z_in);
             for (uint32_t i = 0; i < sb; ++i) {
@@ -152,10 +176,11 @@ void kernel_main() {
             for (uint32_t k = 0; k < NQH; ++k) {
                 matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, sb, 1);
             }
-#if !(TAIL_ABL & 32) && !defined(BF16_DST_WO)
+#if !(TAIL_ABL & 32)
             for (uint32_t i = 0; i < sb; ++i) {
                 round_bf16_rne_tile(i);
             }
+#endif
 #endif
             tile_regs_commit();
             tile_regs_wait();

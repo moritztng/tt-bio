@@ -94,7 +94,7 @@ def _to_tt(t: torch.Tensor, dev):
 
 
 def run_size(S: int, reps: int, card: int, out_t: bool, dev, zt_r: int = 0, k_buf: int = 0,
-             tag: str = "", ckc_tail_override=None):
+             tag: str = "", ckc_tail_override=None, zout_reader: int = -1, pack_gate: bool = True):
     H, DH, C = 16, 32, 512
     scale = 1.0 / math.sqrt(DH)
     torch.manual_seed(1000 + S)
@@ -163,6 +163,8 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev, zt_r: int = 0, k_bu
 
     ST.ZT_R_OVERRIDE = zt_r
     ST.K_BUF_OVERRIDE = k_buf
+    ST.ZOUT_READER_OVERRIDE = zout_reader
+    ST.GATE_PACK_THREAD_EN = pack_gate
 
     def run_tail():
         res = ST.sdpa_tail(q_d, k_d, v_d, b_d, g_d, wo_d, z_src, z_out, scale, rows=S,
@@ -255,12 +257,13 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--also-1024-r8k2", action="store_true")
     ap.add_argument("--also-bf16-dst", action="store_true")
+    ap.add_argument("--also-v6-abl", action="store_true")
     args = ap.parse_args()
 
     card = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     dev = TT.get_device()
     levers = TT.model_levers(opendde.BH_NORMAL_LEVERS)
-    bf16_ckc = (ttnn.MathFidelity.HiFi2, True, False, False)
+    fp32_ckc = (ttnn.MathFidelity.HiFi2, True, True, False)
 
     rows = []
     with TT.lever_scope(levers):
@@ -268,28 +271,27 @@ def main():
             out_t = mode.strip() == "zt"
             for s_str in args.sizes.split(","):
                 S = int(s_str)
-                rec = run_size(S, args.reps, card, out_t, dev)
+                rec = run_size(S, args.reps, card, out_t, dev, tag="v6_default")
                 rows.append(rec)
                 print(json.dumps(rec), flush=True)
                 if args.out:
                     with open(args.out, "a") as f:
                         f.write(json.dumps(rec) + "\n")
-                if args.also_1024_r8k2 and out_t and S == 1024:
-                    rec2 = run_size(S, args.reps, card, True, dev, zt_r=8, k_buf=2, tag="r8_kbuf2")
-                    rows.append(rec2)
-                    print(json.dumps(rec2), flush=True)
-                    if args.out:
-                        with open(args.out, "a") as f:
-                            f.write(json.dumps(rec2) + "\n")
-                if args.also_bf16_dst and S == 1024:
-                    rec3 = run_size(S, args.reps, card, out_t, dev, tag="bf16_dst", ckc_tail_override=bf16_ckc)
-                    rows.append(rec3)
-                    print(json.dumps(rec3), flush=True)
-                    if args.out:
-                        with open(args.out, "a") as f:
-                            f.write(json.dumps(rec3) + "\n")
+                if args.also_v6_abl and out_t and S == 1024:
+                    for lbl, kw in [
+                        ("v6_math_gate", {"pack_gate": False}),
+                        ("v6_fp32_dst", {"ckc_tail_override": fp32_ckc, "pack_gate": False}),
+                    ]:
+                        rec2 = run_size(S, args.reps, card, True, dev, tag=lbl, **kw)
+                        rows.append(rec2)
+                        print(json.dumps(rec2), flush=True)
+                        if args.out:
+                            with open(args.out, "a") as f:
+                                f.write(json.dumps(rec2) + "\n")
         ST.ZT_R_OVERRIDE = 0
         ST.K_BUF_OVERRIDE = 0
+        ST.ZOUT_READER_OVERRIDE = -1
+        ST.GATE_PACK_THREAD_EN = True
 
 
 if __name__ == "__main__":
