@@ -1451,8 +1451,13 @@ ALWI void matmul_blocks(
             if (preload_mask) {
                 // Seed DST with the mask so the matmul accumulates QK^T onto it: the scores are
                 // packed once with the bias already in, and the separate add pass goes away.
+                // INSTRUMENT (TT_BIO_TRIATT_ABLATE), wrong values on purpose, to split what the seed costs
+                // the QK^T stage: QKNOMASK drops the whole seed (copies and both re-inits), QKNOCOPY keeps
+                // the datacopy init and the matmul re-init a subblock but drops the tile copies.
+#ifndef ABLATE_QKNOMASK
                 reconfig_data_format_srca(in1_cb, mask_cb);
                 copy_tile_to_dst_init_short(mask_cb);
+#ifndef ABLATE_QKNOCOPY
                 uint32_t d = 0;
                 const uint32_t m0 = mask_base + in0_subblock * in0_subblock_all_cols_num_tiles +
                                     in1_subblock * subblock_w;
@@ -1461,9 +1466,11 @@ ALWI void matmul_blocks(
                         copy_tile(mask_cb, m0 + r * N + c, d++);
                     }
                 }
+#endif
                 reconfig_data_format_srca(mask_cb, in1_cb);
                 mm_block_init_short(
                     in0_cb, in1_cb, transpose, subblock_w /*ct_dim*/, subblock_h /*rt_dim*/, in0_block_w /*kt_dim*/);
+#endif
             }
 #endif
 
