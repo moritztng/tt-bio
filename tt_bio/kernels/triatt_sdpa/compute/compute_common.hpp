@@ -1391,6 +1391,66 @@ ALWI void project_into(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32
 }
 #endif
 
+#if defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB)
+// QK_SEED_SRCB (tt_bio.triatt_sdpa._SEED_SRCB): the mask seed of the QK^T stage through SrcB instead of SrcA.
+// The stock seed re-programs the datacopy and then the whole matmul (both MOPs, the replay buffer, seven addr
+// mods) for every subblock, and it queues its mask tiles on the SrcA unpacker behind the K tiles. Here a mask
+// tile is one UNPACR into SrcB under the matmul's own unpack configuration (the mask shares Q's data format,
+// the host checks it), and 16 MOVB2D carry it to DST. Nothing is re-programmed, the transposing SrcA path is
+// not touched, and the values are the stock seed's: same tile, same DST rows, before the same MVMULs.
+#ifdef TRISC_UNPACK
+inline void seed_unpack_srcb(uint32_t cb, uint32_t tile_index) {
+    using namespace ckernel;
+    using namespace ckernel::unpacker;
+    const uint32_t operand_id = get_operand_id(cb);
+    const uint32_t address = get_local_cb_interface(operand_id).fifo_rd_ptr - 1 +
+                             get_local_cb_interface(operand_id).fifo_page_size * tile_index;
+    auto cfg = get_cfg_pointer();
+    wait_for_next_context(2);
+    cfg[(unp_cfg_context == 0) ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_cntx1_address_ADDR32] =
+        address;
+    semaphore_post(semaphore::UNPACK_SYNC);
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+    // The matmul's own in0 unpack: a whole tile into SrcB, valid set.
+    TTI_UNPACR(SrcB, 0, 0, 0, 0, 1 /*OvrdThreadId*/, 1 /*Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    switch_config_context(unp_cfg_context);
+}
+#endif
+#ifdef TRISC_MATH
+inline void seed_addrmod_init() {
+    // ADDR_MOD_3 is not one of the matmul's (0, 1, 2, 4, 5, 6): a no-increment mode for the moves below.
+    addr_mod_t{
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 0},
+    }
+        .set(ADDR_MOD_3);
+}
+inline void seed_srcb_to_dst(uint32_t dst_tile) {
+    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_tile);
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::SRCB_VLD);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 0, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 0);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 4, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 4);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 8, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 8);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 12, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 16, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 16);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 20, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 20);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 24, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 24);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 28);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 32, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 32);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 36, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 36);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 40, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 40);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 44, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 44);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 48, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 48);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 52, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 52);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 56, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 56);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 60, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 60);
+    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+}
+#endif
+#endif
+
 /**
  * out_cb = in0_cb @ in1_cb
  */
@@ -1420,6 +1480,11 @@ ALWI void matmul_blocks(
 
     mm_block_init_short(
         in0_cb, in1_cb, transpose /*transpose*/, subblock_w /*ct_dim*/, subblock_h /*rt_dim*/, in0_block_w /*kt_dim*/);
+#if defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB)
+    if (preload_mask) {
+        MATH((seed_addrmod_init()));
+    }
+#endif
 
     const uint32_t output_num_tiles = M * N;
     const uint32_t out_subblock_num_tiles = subblock_h * subblock_w;
@@ -1451,6 +1516,18 @@ ALWI void matmul_blocks(
             if (preload_mask) {
                 // Seed DST with the mask so the matmul accumulates QK^T onto it: the scores are
                 // packed once with the bias already in, and the separate add pass goes away.
+#ifdef QK_SEED_SRCB
+                [[maybe_unused]] const uint32_t sm0 = mask_base + in0_subblock * in0_subblock_all_cols_num_tiles +
+                                                      in1_subblock * subblock_w;
+                [[maybe_unused]] uint32_t sd = 0;
+                for (uint32_t r = 0; r < subblock_h; r++) {
+                    for (uint32_t c = 0; c < subblock_w; c++) {
+                        UNPACK((seed_unpack_srcb(mask_cb, sm0 + r * N + c)));
+                        MATH((seed_srcb_to_dst(sd)));
+                        sd++;
+                    }
+                }
+#else
                 // INSTRUMENT (TT_BIO_TRIATT_ABLATE), wrong values on purpose, to split what the seed costs
                 // the QK^T stage: QKNOMASK drops the whole seed (copies and both re-inits), QKNOCOPY keeps
                 // the datacopy init and the matmul re-init a subblock but drops the tile copies.
@@ -1470,6 +1547,7 @@ ALWI void matmul_blocks(
                 reconfig_data_format_srca(mask_cb, in1_cb);
                 mm_block_init_short(
                     in0_cb, in1_cb, transpose, subblock_w /*ct_dim*/, subblock_h /*rt_dim*/, in0_block_w /*kt_dim*/);
+#endif
 #endif
             }
 #endif
