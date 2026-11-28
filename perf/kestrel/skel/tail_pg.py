@@ -1,7 +1,8 @@
 """Module A/B of lever `triatt_tail_pg` on the tri-att tail (gated_out_proj) at Kestrel's shapes, three forms: `start`
 (resid=z, writer.cpp), `startzt` (resid=z and the transposed copy, writer_zt.cpp, 512 tokens up) and `end` (resid_t=z^T,
 writer_t.cpp). An arm is site:b|p:mask, b the base stack, p the base plus triatt_tail_pg, mask a TAIL_ABL (1 gate,
-2 projection, 4 writes, 8 o/g reads, 16 residual add, 32 z reads, 64 z^T shuffle, 128 z^T adds; 44 = no DM at start).
+2 projection, 4 writes, 8 o/g reads, 16 residual add, 32 z reads, 64 z^T shuffle, 128 z^T adds; 44 = no DM at start,
+108 = no DM in the block forms).
 Numerics (mask 0 only): one call on a fresh z, compared on --brows b rows against float64 of the bf16 inputs: rel_rms of
 the sum and of the update alone (got - z against the float64 update), max abs error, mean signed error over mean |update|
 (a truncating pack shows there), and torch.equal against the first base arm of the site.
@@ -135,7 +136,9 @@ for N in [int(v) for v in A.n.split(",")]:
                     call(site, z)
                 ttnn.synchronize_device(dev)
                 per.append((time.perf_counter() - t) / reps)
-            emit(dict(tag, pg=bool(TQ._tail_pg(od, gd, wd, None)), ms=round(1e3 * statistics.median(per), 4),
+            blk = (TQ._tail_zt_rows(od, wd, z, None) if site == "startzt" else
+                   TQ._tail_t_rows(od, wd, z, None) if site == "end" else 0)   # b rows a unit in the block forms
+            emit(dict(tag, blk=blk, pg=bool(TQ._tail_pg(od, gd, wd, None)), ms=round(1e3 * statistics.median(per), 4),
                       ms_min=round(1e3 * min(per), 4), aiclk=aiclk(t0, time.monotonic()), **num))
     TQ.TAIL_ABL = 0
     for t in (od, gd, wd, z):
