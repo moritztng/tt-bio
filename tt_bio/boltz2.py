@@ -137,7 +137,7 @@ LEVERS_FAST = frozenset({"acc_off", "diffusion_bf16", "dit_sdpa", "transition_b8
 WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "triatt_k1", "triatt_ln", "apb_ln",
                                     "dit_cond_jit", "dit_cond_jcat", "dit_cond_steps", "adaln_mod", "transition_ws",
                                     "ws_resid", "trimul_sig6", "trimul_t2", "trimul_t1", "triatt_ln_b8",
-                                    "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t"}
+                                    "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "pwa_heads"}
 # atom_kvw + trimul_x8 + pair_x8t on top of that set, graded as a stack (g1wh, spd-m-boltz2-5, 2026-11-20): 44-fold
 # normal grade PASS, top pose median 1.332 A (floor 2.355 A), DockQ -0.0041 [-0.0139, +0.0028], CA-lDDT -0.0001
 # [-0.0006, +0.0004], docking 24 -> 24. Galaxy chip 512 x 1 (AICLK median 1000 MHz), warm pairs past warm0:
@@ -166,7 +166,17 @@ WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "tr
 # normal +0.03/-0.10/-0.10 s (l6wh, spd-m-boltz2-4, 2026-11-16).
 WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_sig6", "dit_cond_jcat", "triatt_k1",
                                 "atom_l1", "triatt_ln_b8", "triatt_ln_b8g", "dit_shard", "trimul_bres", "ie_dev", "opm_b8cfg",
-                                "dit_cond_steps", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at"}
+                                "dit_cond_steps", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at", "pwa_heads"}
+# pwa_heads (PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head
+# contraction, tt_bio/pwa_heads.py) is in both Wormhole sets (spd-m-protenix-9, 2026-11-29, tree f9be1f896). Its sums add
+# one K tile a dest pass, so they do not carry the Wormhole fp32 dest fault, and inside real folds it sits closer to
+# float64 than the path it replaces (rel_rms 0.0024-0.0027 vs 0.0026-0.0029 normal, 0.0040-0.0049 vs 0.0067-0.0086 fast,
+# 16 calls each). The head contraction itself stays the stock matmul. Deep-MSA cell (506 tok x 8,192 rows, 1000 MHz,
+# 12 paired folds a mode): normal 24.68 -> 22.90 s, fast 23.21 -> 21.29 s. Fast grade, 44 paired folds: PASS, top pose
+# median 1.793 A (floor 2.472 A), docking 24 -> 24. Normal grade, 180 paired folds (11 complexes x 12 seeds, plus 24
+# more seeds on 9W8A and 9TY2): PASS, ipTM +0.0005 [-0.0091, +0.0131], top pose median 1.761 A, docking 72 -> 72. The
+# first 88 of those folds alone fail on ipTM (-0.0194 [-0.0460, -0.0011]), all of it 9W8A, whose ipTM moves 0.12
+# between two seeds of the base path; over 36 seeds its delta is -0.005 [-0.056, +0.047].
 # atom_kvw + trimul_x8 + pair_x8t + adaln_at on top of that set, graded as a stack (g2wh, spd-m-boltz2-5, 2026-11-20):
 # 44-fold fast grade PASS, top pose median 1.155 A (floor 2.365 A), DockQ -0.0004 [-0.0075, +0.0063], CA-lDDT +0.0003
 # [-0.0004, +0.0010], docking 24 -> 24. Galaxy chip 512 x 1 (1000 MHz), 3 warm pairs: -0.64 s (-0.64 -0.81 -0.60, n3wh).

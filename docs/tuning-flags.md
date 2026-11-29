@@ -926,6 +926,9 @@ reference path as well as the normal set: one Protenix-v2 fold at 512 tokens had
 at a time. It is off by default because it costs fold time (Protenix-v2 at 512 tokens: 167 to 179 s on
 the reference path, 79 to 122 s on the normal set, AICLK 1000) and the structures with and without it
 differ by less than two seeds do (1.6 to 1.9 A against 7 to 8 A, CA RMSD of the whole complex).
+Boltz-2 on Wormhole runs the MSA module's pair weighted averaging through a kernel
+(`pwa_heads`) whose value projection, gate and output projection add one K tile at a time, so those
+three sums do not need the guard. The head contraction between them is still the stock matmul and still does.
 
 **Accuracy: moves, inside the seed-to-seed spread.** On 11 post-cutoff complexes the same-seed top-pose
 deviation from the reference path has a median of 0.58 A on Wormhole (20 seeds, 220 pairs) and 0.55 A on
