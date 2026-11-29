@@ -36,3 +36,9 @@ def test_one_fold_is_not_a_pass(tmp_path):
     assert not cg.verdict(r)[0]
     r.write_text(json.dumps({"cold": fold, "folds": [fold]}))
     assert cg.verdict(r)[0]
+
+
+def test_roster_is_the_runnable_models_not_held():
+    runnable = {leg[0] for arch in ("wormhole_b0", "blackhole") for leg in cg.legs(arch)[0]}
+    assert set(cg.roster()) == runnable - set(cg.HELD) and "boltz2" in cg.roster()
+    assert set(cg.HELD) <= runnable       # a held model that no longer has a leg is a stale entry
