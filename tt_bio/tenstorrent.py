@@ -9217,6 +9217,10 @@ TRACE_REGIONS = {
     # only the port's grading scripts capture today, `tt-bio dock` runs eager. Too small shows up
     # as a refused capture, never as a wrong pose.
     "diffdock": {"wormhole_b0": 64 << 20, "blackhole": 64 << 20},
+    # RFD4 training on a Blackhole Galaxy mesh (train/spmd_trace): the traced SPMD step's captures.
+    # Blackhole only, `tt-bio train --mesh` refuses a Wormhole host, and sized against Blackhole's
+    # 3.984 GiB bank; it is more than a whole Wormhole bank would survive.
+    "rfd4_spmd": {"blackhole": 768 << 20},
 }
 
 
