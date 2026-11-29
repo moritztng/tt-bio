@@ -74,7 +74,7 @@ def checked(self, mc, ws, packed):
                             far=dict(far, row_in_block=r - b0, call=state["n"])), OUT / "pwa_block.pt")
             state["dumped"] = True
         rec = dict(call=state["n"], fidelity=str(self.compute_kernel_config.math_fidelity), fp32_acc=bool(self.compute_kernel_config.fp32_dest_acc_en),
-                   mm_hifi3=T.lever("pwa_mm_hifi3"), mm_bf16=T.lever("pwa_mm_bf16"), rows=rows, tokens=Tn, heads=H, head_dim=hd, kernel_served=served,
+                   mm_hifi3=T.lever("pwa_mm_hifi3"), rows=rows, tokens=Tn, heads=H, head_dim=hd, kernel_served=served,
                    kernel=grade(k[idx], ref), stock=grade(s[idx], ref),
                    kernel_tail=grade(k[idx[-SUB // 3:]], ref[-SUB // 3:]), stock_tail=grade(s[idx[-SUB // 3:]], ref[-SUB // 3:]),
                    kern_vs_stock=dict(rel_rms=float((k - s).pow(2).mean().sqrt() / s.pow(2).mean().sqrt()),
