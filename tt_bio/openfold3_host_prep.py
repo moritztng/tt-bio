@@ -168,22 +168,27 @@ def derive_relpos_codes(features: dict) -> tuple[torch.Tensor, torch.Tensor]:
     return codes.to(torch.int32), table
 
 
-ATOM_FEATURES = ("atom_mask", "atom_to_token_index", "ref_pos", "ref_mask", "ref_element",
-                 "ref_charge", "ref_atom_name_chars", "ref_space_uid")
+ATOM_INDEX_FEATURES = ("atom_mask", "atom_to_token_index", "ref_space_uid")
+ATOM_VALUE_FEATURES = ("ref_pos", "ref_mask", "ref_element", "ref_charge", "ref_atom_name_chars")
 
 
 def pad_atom_features(features: dict, n_pad: int) -> dict:
-    """``features`` with the atom axis zero-padded to ``n_pad`` atoms, for the device legs.
+    """``features`` with the atom axis padded to ``n_pad`` atoms, for the device legs.
 
     A pad atom has ``atom_mask`` 0. ``get_block_indices`` and ``get_pair_atom_block_mask`` read
     the atom count from the mask, so every real atom keeps its key window and no real query
-    attends to a pad key: the same thing the reference does when it pads a batch. The token
-    features and ``atom_array`` are shared, not copied."""
+    attends to a pad key: the same thing the reference does when it pads a batch. The pad
+    atoms' feature values are ``token_axis.pad_poison()`` (0 unless a test sets it), so a fold
+    that moves with the poison has a mask leak. The token features and ``atom_array`` are
+    shared, not copied."""
+    from .token_axis import pad_poison
+
     n_atom = int(features["atom_mask"].shape[0])
     if n_pad == n_atom:
         return features
-    return {**features, **{k: F.pad(features[k], (0, 0) * (features[k].dim() - 1) + (0, n_pad - n_atom))
-                           for k in ATOM_FEATURES}}
+    pad = lambda k, v: F.pad(features[k], (0, 0) * (features[k].dim() - 1) + (0, n_pad - n_atom), value=v)
+    return {**features, **{k: pad(k, 0) for k in ATOM_INDEX_FEATURES},
+            **{k: pad(k, pad_poison()) for k in ATOM_VALUE_FEATURES}}
 
 
 def derive_block_aux(features: dict) -> dict:

@@ -641,7 +641,7 @@ class OpenFold3(Module):
         n_atom_s = int(dm_aux_host["atom_mask"].shape[0])    # and its atom width
         tm_s = F.pad(token_mask, (0, n_tok_s - n_token))
 
-        s_input_d = ft(F.pad(s_input, (0, 0, 0, n_tok_s - n_token)).unsqueeze(0))
+        s_input_d = None if bucketed else ft(s_input.unsqueeze(0))
         relpos_dev = None
         if isinstance(relpos, tuple):
             # derive_relpos_codes: the device expands the one-hots, the host keeps them only to pad.
@@ -693,7 +693,11 @@ class OpenFold3(Module):
                 ttnn.deallocate(relpos_t)
             # msa_d is NOT here: it stays on the host and the trunk's `msa_embed` uploads it,
             # whole or a depth chunk at a time, so it is never held across the trunk.
-            for t in (s_input_t, token_bonds_t, pair_mask_pad, attn_mask_pad):
+            if bucketed:
+                s_input_d = s_input_t        # the sampler's single branch reads the padded one
+            else:
+                ttnn.deallocate(s_input_t)
+            for t in (token_bonds_t, pair_mask_pad, attn_mask_pad):
                 ttnn.deallocate(t)
         si_trunk_d = s_trunk_d
         zij_trunk_d = z_trunk_d
