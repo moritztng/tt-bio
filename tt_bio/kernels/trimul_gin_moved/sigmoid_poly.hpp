@@ -143,7 +143,7 @@ ALWI void silu_poly6_tile(uint32_t idst) { silu_poly_v_tile<2>(idst); }
 
 // silu_poly_v_tile issued by the packer thread, on the dest half the packer holds; the caller points the SFPU at that
 // half first (pair_swiglu_ws's WS_PACK_SILU, as kernels/fc12g). Same instructions on the same values: bit-identical.
-#if defined(WS_PACK_SILU) || defined(T1_PSIG)
+#if defined(WS_PACK_SILU) || defined(T1_PSIG) || defined(T2_PSIG)
 template <uint32_t V = 1>
 ALWI void sigmoid_poly_tile_pack(uint32_t idst) {
     PACK((ckernel::sfpu::_sig_init_<V>()));
