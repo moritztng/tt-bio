@@ -198,7 +198,13 @@ class OF3SampleDiffusion:
         for t, orig in zip((zij_trunk_dev, relpos_dev), pair_inputs):
             if t is not orig:
                 ttnn.deallocate(t)
-        zij_pad = pad_dim(zij_dev, self._act_dtype, n_token, n_tok_pad, dims=2)
+        n_pair = int(zij_dev.shape[1])
+        if n_pair != n_token:
+            # The pair came in at the token bucket (already n_tok_pad wide): zero its pad, which
+            # is what padding the n_token result would have left there.
+            zij_dev = ttnn.multiply_(zij_dev, pair_mask_dev if self._act_dtype == ttnn.bfloat16
+                                     else self.to_act_dtype(pair_mask_dev))
+        zij_pad = pad_dim(zij_dev, self._act_dtype, n_pair, n_tok_pad, dims=2)
         if zij_pad is not zij_dev:
             ttnn.deallocate(zij_dev)
         inv_cache: dict = {}
