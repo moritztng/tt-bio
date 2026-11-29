@@ -199,3 +199,24 @@ def test_a_contended_regression_is_measured_once_more_and_the_better_read_graded
     monkeypatch.setattr(m, "_print_table", lambda rows, *a: graded.extend(rows) or True)
     assert m.cmd_gate(Namespace(model=["rfd3"], update_baseline=False, threshold=15.0)) == 0
     assert [r["throughput"] for r in graded] == [0.124]
+
+
+def test_against_measures_each_model_back_to_back_with_its_reference(monkeypatch):
+    """One model's two reads are neighbours, so host load cannot move between them; a model the
+    reference does not know is measured here only."""
+    m = _module()
+    calls = []
+    monkeypatch.setattr(m, "_assert_full_model_coverage", lambda: None)
+    monkeypatch.setattr(m, "_reference_models", lambda tree: {"boltz2", "esmfold2"})
+    monkeypatch.setattr(m, "_measure_reference", lambda args, model: calls.append(("ref", model)))
+    monkeypatch.setattr(m, "_run_measure", lambda model: calls.append(("cur", model)))
+    monkeypatch.setattr(m, "_update_baselines", lambda rows, args: 0)
+    m.cmd_gate(Namespace(model=["boltz2", "mol1", "esmfold2"], against=Path("ref"), update_baseline=True))
+    assert calls == [("ref", "boltz2"), ("cur", "boltz2"), ("cur", "mol1"), ("ref", "esmfold2"), ("cur", "esmfold2")]
+
+
+def test_reference_models_are_read_from_the_reference_tree(tmp_path):
+    ref = tmp_path / "ref"
+    (ref / "scripts").mkdir(parents=True)
+    (ref / "scripts" / "perf_regression.py").write_text("SPECS = {'boltz2': {}, 'old-model': {}}\n")
+    assert _module()._reference_models(ref) == {"boltz2", "old-model"}
