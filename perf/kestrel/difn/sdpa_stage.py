@@ -8,6 +8,7 @@ the finish_bias form. Arms:
     no_mask    that kernel with neither the mask copy nor the mask add (time only: the bound of the lever)
     mask_dest  dit_mask_dest: the mask copied into the dest the QK matmul accumulates onto
     mask16, mask16_dest   the same two with the mask uploaded bf16 (dit_mask_bf16; error is against the fp32 mask)
+    SDPA_STAGE_MODE=kvres: dit_kv_res beside its base on the mcast and the bf16-mask mcast kernel (`ARMS_KVRES`)
     no_exp     own kernel without the exponential (time only: the SFPU exp's share)
     hifi2      served at HiFi2 (the two matmuls' share: two of four fidelity phases)
 Each arm: ms a call (one sync over n calls) with AICLK sampled during, rel_rms / max_abs against a float64 attention on
@@ -112,9 +113,21 @@ ARMS_MCAST2 = (
     ("mask16_mcast_hifi2", {"m16": True, "mask_mcast": True, "fid": ttnn.MathFidelity.HiFi2}),
     ("served2", {}),
 )
+# dit_kv_res (K/V resident in L1 over a core's q chunks) on the S14 (`mcast`) and S15 (`mask16_mcast`) kernels. "vs"
+# names the arm an output must equal; `kv_no_mask_read` is the compute + q/out floor under the lever (time only).
+ARMS_KVRES = (
+    ("mcast", {"mask_mcast": True}),
+    ("mcast_kv", {"mask_mcast": True, "kv_resident": True, "vs": "mcast"}),
+    ("mask16_mcast", {"m16": True, "mask_mcast": True}),
+    ("mask16_mcast_kv", {"m16": True, "mask_mcast": True, "kv_resident": True, "vs": "mask16_mcast"}),
+    ("kv_no_mask_read", {"mask_mcast": True, "kv_resident": True,
+                         "defines_extra": {"ABLATE_MASK_READ": 1, "READER_BARRIER_T": 1024}}),
+    ("mcast_kv2", {"mask_mcast": True, "kv_resident": True, "vs": "mcast"}),
+    ("mcast2", {"mask_mcast": True, "vs": "mcast"}),
+)
 _MODE = os.environ.get("SDPA_STAGE_MODE", "")
-ARMS = ARMS_MCAST2 if _MODE == "mcast2" else (ARMS_MCAST if _MODE == "mcast" else ARMS_STAGE)
-TIME_ONLY = ("no_mask", "no_exp", "no_mask_read")   # their output is wrong by construction
+ARMS = {"mcast2": ARMS_MCAST2, "mcast": ARMS_MCAST, "kvres": ARMS_KVRES}.get(_MODE, ARMS_STAGE)
+TIME_ONLY = ("no_mask", "no_exp", "no_mask_read", "kv_no_mask_read")   # their output is wrong by construction
 
 
 def timed(fn, n):
@@ -135,11 +148,12 @@ for N in sizes:
     ref = reference(q64, m64, n, scale)
     ref[..., D::P] = 0.0   # the ones lane / pad lanes are the recentre's business, not attention's
     rn = float(ref.pow(2).mean().sqrt())
-    base = None
+    base, outs = None, {}
     for name, kw in ARMS:
         res = {"N": N, "tokens": n, "arm": name, "arch": T.arch_name(), "chunks": str(T._sdpa32_chunks(dev, B, H, N)[:3])}
         try:
             kw = dict(kw)
+            vs = kw.pop("vs", None)
             mk = mask8 if kw.pop("m8", False) else (mask16 if kw.pop("m16", False) else mask)
             fn = lambda: run(qkv, mk, scale, N, **kw)  # noqa: E731
             y = ttnn.to_torch(fn()).double().reshape(B, N, H * P)[:, :n]
@@ -154,6 +168,9 @@ for N in sizes:
                     base = y
                 res["equal_served"] = bool((y == base).all())
                 res["max_vs_served"] = float((y - base).abs().max())
+                outs[name] = y
+                if vs:
+                    res.update(vs=vs, equal_vs=bool((y == outs[vs]).all()), kv_resident_builds=list(SG.KV_RESIDENT_BUILDS))
         except Exception as ex:  # noqa: BLE001
             res["error"] = repr(ex)[:600]
         print(json.dumps(res), flush=True)
