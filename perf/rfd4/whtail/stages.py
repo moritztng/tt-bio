@@ -123,6 +123,33 @@ for B in ints(A.batches):
                         pk(); t2(z, xo); ttnn.synchronize_device(dev)
                         shas["seq"] = rec["sha"] = sha(z)
                         rec["ms"] = timed(lambda: (pk(), t2(z, xo)))
+                    elif leg == "psig":
+                        # T2 with the sigmoid on the packer thread (trimul_tail.T2_PSIG) against plain T2: the bits
+                        # of one call from the same z, then interleaved warm timing, then both with the sigmoid off.
+                        z2 = up(zh)
+                        t2(z); ttnn.synchronize_device(dev)
+                        TT.T2_PSIG = True
+                        try:
+                            t2(z2); ttnn.synchronize_device(dev)
+                            a, b = ttnn.to_torch(z).float(), ttnn.to_torch(z2).float()
+                            rec["bit_equal"] = bool(torch.equal(a, b))
+                            rec["max_abs_diff"] = float((a - b).abs().max())
+                            rec["rel_rms_diff"] = float((a - b).pow(2).mean().sqrt() / a.pow(2).mean().sqrt())
+                            rec["finite"] = bool(torch.isfinite(b).all())
+                            base, lev = [], []
+                            for r in range(3):
+                                TT.T2_PSIG = False
+                                base.append(timed(lambda: t2(z)))
+                                TT.T2_PSIG = True
+                                lev.append(timed(lambda: t2(z2)))
+                            rec["base_ms"], rec["psig_ms"] = base, lev
+                            TT.T2_ABL = 16
+                            rec["psig_ms_abl16"] = timed(lambda: t2(z2))
+                            TT.T2_ABL = 96
+                            rec["psig_ms_abl96"] = timed(lambda: t2(z2))
+                        finally:
+                            TT.T2_PSIG, TT.T2_ABL = False, 0
+                            ttnn.deallocate(z2)
                     elif leg == "cm":
                         if B > 1:
                             rec["skipped"] = "T2CM takes one design (cm_shape); the batched reader is lever L3"
