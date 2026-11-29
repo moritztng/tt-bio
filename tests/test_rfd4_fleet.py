@@ -132,6 +132,8 @@ def test_the_run_writes_the_metrics_every_design_landed_in(submitted):
     metrics = json.loads((out / "metrics.json").read_text())
     assert [m["tokens"] for m in metrics] == [128, 128]
     assert [m["runtime_s"] for m in metrics] == [12.3, 12.3]
+    # Each design names the controller job that made it, so a bill can be tied to a row.
+    assert all(m["job"].startswith("rfd4_") for m in metrics)
 
 
 def test_the_recipe_rides_in_the_run_config_and_a_bad_one_never_reaches_the_fleet(submitted):
