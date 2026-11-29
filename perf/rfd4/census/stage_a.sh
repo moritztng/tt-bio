@@ -12,6 +12,7 @@ stamp() { echo "$(date -u +%FT%TZ) load $(cut -d' ' -f1 /proc/loadavg) $*"; }
 stamp "pid $$ tree $(cat "$TREE/.sha") card $CARD"
 while :; do   # re-adding pulls the window earlier when the work ahead ends early
   read -r S E < <($BOOK add $OWNER "$CARD" "$SECS" --note "rfn-census RFD4 whole-design split 128-512, timing, one chip")
+  [ -n "${S:-}" ] || { stamp "no window (card blocked or book down), retry in 60 s"; sleep 60; continue; }
   now=$(date +%s); [ "$S" -le "$now" ] && break
   stamp "window $(date -u -d @"$S" +%H:%MZ)-$(date -u -d @"$E" +%H:%MZ)"; sleep $(( S - now < 60 ? S - now : 60 ))
 done
