@@ -16,6 +16,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--seeds", type=int, default=20)
 ap.add_argument("--unseeded", type=int, default=3)
 ap.add_argument("--out", default="/home/ttuser/scratch/dfd/host/freeze1.json")
+ap.add_argument("--only", help="one ligand name, for a second process beside a running sweep")
+ap.add_argument("--seed0", type=int, default=0, help="first seed of the sweep")
 args = ap.parse_args()
 
 import torch
@@ -62,7 +64,8 @@ opts0 = DockOptions(device="cpu")
 model = dock_run.load_model(opts0)
 OUT = Path("/home/ttuser/scratch/dfd/host/freeze1")
 rows = []
-runs = [(n, s) for n in LIG for s in list(range(args.seeds)) + [None] * args.unseeded]
+runs = [(n, s) for n in LIG if args.only in (None, n)
+        for s in list(range(args.seed0, args.seed0 + args.seeds)) + [None] * args.unseeded]
 for name, seed in runs:
     STATE["step"] = -1
     STATE["tag"] = f"{name}/seed={seed}"
