@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import random
 import runpy
@@ -35,7 +34,7 @@ UPSTREAM = Path(os.environ.get("DFD_UPSTREAM", str(Path.home() / "scratch/dfd/up
 #: The gate's complexes. Chosen off the 85 `dfd-eval-ship` graded, spanning ligand size with one
 #: past 6 rotatable bonds, and none of the four complexes whose score head overflows (7AVI_S2Q,
 #: 7TBU_S3P, 7X5N_5M5, 7ZCC_OGA) or of the two the neighbour cap splits (7F8T_FAD, 8AEU_M0L).
-COMPLEXES = ("7BJJ_TVW", "7NUT_GLP", "8G0V_YHT")   # 10, 16, 26 heavy atoms; 0, 3, 6 rot. bonds
+COMPLEXES = ("7BJJ_TVW", "7NUT_GLP", "7NB4_U6Q")   # 10, 16, 31 heavy atoms; 0, 3, 7 rot. bonds
 SEEDS = (42, 43)
 
 
@@ -76,46 +75,22 @@ def rank1(run: Path, cid: str) -> Path:
     raise SystemExit(f"{cid}: no rank-1 pose under {d}")
 
 
-def symm_rmsd(a: Path, b: Path) -> float:
-    """Symmetry-corrected heavy-atom RMSD, the grader `pose_eval.py` uses, no minimisation."""
+def rmsd(pose: Path, refs: Path) -> float:
+    """The leg's own grader (`tt_bio.diffdock.evaluate`), so the floor and the reading it is
+    compared with come from one function: symmetry-corrected heavy-atom RMSD, no minimisation,
+    minimum over every molecule in `refs` (upstream's evaluator does that for the crystal
+    copies in <id>_ligands.sdf, datasets/pdbbind.py:392-402)."""
     from rdkit import Chem
-    from spyrmsd import rmsd as sprmsd
-    from spyrmsd.molecule import Molecule
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tt_bio.diffdock.evaluate import best_symmetry_rmsd
 
-    def mol(p: Path):
-        m = Chem.RemoveHs(next(Chem.SDMolSupplier(str(p), sanitize=True, removeHs=True)))
-        mm = Molecule.from_rdkit(m)
-        mm.strip()
-        return mm
+    def mols(p: Path):
+        return [m for m in Chem.SDMolSupplier(str(p), sanitize=True, removeHs=True) if m is not None]
 
-    x, y = mol(a), mol(b)
-    return float(sprmsd.symmrmsd(x.coordinates, y.coordinates, x.atomicnums, y.atomicnums,
-                                 x.adjacency_matrix, y.adjacency_matrix, minimize=False))
-
-
-def crystal_rmsd(pose: Path, cid: str) -> float:
-    """Against EVERY conformer in <id>_ligands.sdf, minimum, which is what upstream's own
-    evaluator does for the PoseBusters set (datasets/pdbbind.py:392-402)."""
-    from rdkit import Chem
-    from spyrmsd import rmsd as sprmsd
-    from spyrmsd.molecule import Molecule
-
-    refs = [m for m in Chem.SDMolSupplier(str(PB / cid / f"{cid}_ligands.sdf"), sanitize=True,
-                                          removeHs=True) if m is not None]
-    if not refs:
-        refs = [next(Chem.SDMolSupplier(str(PB / cid / f"{cid}_ligand.sdf"), sanitize=True,
-                                        removeHs=True))]
-    m = Chem.RemoveHs(next(Chem.SDMolSupplier(str(pose), sanitize=True, removeHs=True)))
-    mm = Molecule.from_rdkit(m)
-    mm.strip()
-    best = math.inf
-    for r in refs:
-        mr = Molecule.from_rdkit(Chem.RemoveHs(r))
-        mr.strip()
-        best = min(best, float(sprmsd.symmrmsd(mm.coordinates, mr.coordinates, mm.atomicnums,
-                                               mr.atomicnums, mm.adjacency_matrix,
-                                               mr.adjacency_matrix, minimize=False)))
-    return best
+    value, naive = best_symmetry_rmsd(mols(refs), mols(pose)[0])
+    if naive:
+        raise SystemExit(f"spyrmsd fell back to the naive RMSD on {pose} vs {refs}")
+    return value
 
 
 def build(runs: Path, data: Path) -> int:
@@ -136,8 +111,8 @@ def build(runs: Path, data: Path) -> int:
                                       removeHs=True))
         rec["complexes"][cid] = {
             "heavy_atoms": Chem.RemoveHs(lig).GetNumHeavyAtoms(),
-            "upstream_rank1_crystal_A": round(crystal_rmsd(a, cid), 4),
-            "upstream_seed_floor_A": round(symm_rmsd(a, b), 4),
+            "upstream_rank1_crystal_A": round(rmsd(a, PB / cid / f"{cid}_ligands.sdf"), 4),
+            "upstream_seed_floor_A": round(rmsd(b, a), 4),
             "pose": f"{cid}/upstream_seed{SEEDS[0]}_rank1.sdf",
         }
     (data / "reference.json").write_text(json.dumps(rec, indent=2) + "\n")
