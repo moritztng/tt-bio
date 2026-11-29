@@ -1,0 +1,175 @@
+"""rfn-grade: grade the Wormhole b4 arms against the shipped b1 recipe, on the CPU (pc).
+
+    python3 perf/rfd4/grade/grade_wh.py [--arms l1 psig] [--no-pull]
+
+Reads what `perf/rfd4/grade/submit_wh.sh` ran on the .108 pool: three arms over the same eight
+seeds (1010-1013, 1110-1113), four designs a seed. The reference arm is main at lane width 1, so
+every design is a B=1 trunk call, the shipped b1 recipe; an arm's design (seed, k) pairs with the
+reference's (seed, k) because per_design noise is design_seed(seed, k) whatever the width
+(tt_bio/rfd4/sampler.py, DesignRng).
+
+Two instruments, the ones LAND9-12 and the Wormhole bring-up used:
+
+* per design, `perf/rfd4/e2e/grade.py`: designed-chain CA RMSD arm vs reference at the same
+  (seed, k), against the reference's own seed floor (reference (seed, k) vs (seed, k+1), two
+  independent draws of the same input);
+* per arm, `perf/rfd4/quality.py grade --feature binder`, the population KS grade against the
+  calibrated binder floor in state/rfd4/QUALITY.json.
+
+Before either, the digests: a batched arm whose design digests equal the reference's is
+bit-identical and needs no grade at all.
+
+Writes `<work>/grade-<arm>.json`, `<work>/quality-<arm>.json` and prints one table.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import statistics as st
+import subprocess
+import sys
+
+WT = pathlib.Path(__file__).resolve().parents[3]
+BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
+REMOTE = "spd/rfn-grade/out"
+PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
+CELLS = {"ref": ("ref-a", "ref-b"), "l1": ("l1-a", "l1-b"), "psig": ("psig-a", "psig-b")}
+CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
+
+
+def pull(work: pathlib.Path, cells):
+    for c in cells:
+        (work / c).mkdir(parents=True, exist_ok=True)
+        subprocess.run(["rsync", "-a", "--prune-empty-dirs", "--include=*/", "--include=*.cif",
+                        "--include=runs.jsonl", "--include=done", "--exclude=*",
+                        f"{BOX}:{REMOTE}/{c}/", f"{work}/{c}/"], check=True)
+
+
+def lines(work: pathlib.Path, arm):
+    """The warm measure batches of an arm, seed -> line, across its two cells."""
+    out = {}
+    for c in CELLS[arm]:
+        p = work / c / "runs.jsonl"
+        if not p.exists():
+            continue
+        for ln in p.read_text().splitlines():
+            r = json.loads(ln)
+            if r.get("kind") == "warm" and r.get("phase") == "measure":
+                out[r["seed"]] = r  # a requeued cell reruns a seed; the last line is the one that finished
+    return out
+
+
+def designs(work: pathlib.Path, arm, seed):
+    """CIF paths by design index for one seed, newest batch dir wins."""
+    hits = {}
+    for c in CELLS[arm]:
+        for d in sorted((work / c).glob(f"b4*/measure-s{seed}")):
+            for f in sorted(d.glob(f"*_s{seed}_d*.cif")):
+                hits[int(f.stem.rsplit("_d", 1)[1])] = f
+    return hits
+
+
+def pair_grade(ours, ref, floor, out):
+    r = subprocess.run([PY, str(WT / "perf/rfd4/e2e/grade.py"), "--ours", str(ours),
+                        "--upstream", str(ref), "--floor", str(floor), "--out", str(out)],
+                       capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(WT)})
+    if r.returncode:
+        print(f"  grade failed for {ours.name}: {r.stderr.strip().splitlines()[-1:]}")
+        return None
+    return json.loads(out.read_text())
+
+
+def population(work: pathlib.Path, arm, ref_cifs, arm_cifs, label):
+    """quality.py's binder grade over the two pools, against the campaign's calibrated seed floor."""
+    pool = work / f"pool-{arm}"
+    for side, cifs in (("tt", arm_cifs), ("ref", ref_cifs)):
+        d = pool / side
+        d.mkdir(parents=True, exist_ok=True)
+        for f in d.glob("*"):
+            f.unlink()
+        for f in cifs:
+            (d / f"{f.stem}_generated.cif").symlink_to(f)  # quality.py reads *_generated.cif
+    qj = work / f"quality-{arm}.json"
+    qj.write_text(json.dumps({"seed_floor": json.loads(CAMPAIGN_QUALITY.read_text())["seed_floor"]}))
+    r = subprocess.run([PY, str(WT / "perf/rfd4/quality.py"), "grade", "--feature", "binder",
+                        "--tt", str(pool / "tt"), "--ref", str(pool / "ref"), "--allow-no-oracle",
+                        "--label", label, "--out", str(qj)],
+                       capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(WT)})
+    (work / f"quality-{arm}.log").write_text(r.stdout + r.stderr)
+    return json.loads(qj.read_text()), r.returncode
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--arms", nargs="+", default=["l1", "psig"])
+    ap.add_argument("--work", default=os.path.expanduser("~/scratch/rfn-grade"))
+    ap.add_argument("--no-pull", action="store_true")
+    ap.add_argument("--bar", type=float, default=0.60)
+    a = ap.parse_args()
+    work = pathlib.Path(a.work)
+    work.mkdir(parents=True, exist_ok=True)
+    cells = [c for arm in ["ref", *a.arms] for c in CELLS[arm]]
+    if not a.no_pull:
+        pull(work, cells)
+
+    ref_lines = lines(work, "ref")
+    seeds = sorted(ref_lines)
+    if not seeds:
+        sys.exit("no reference batches pulled yet")
+    report = {"seeds": seeds, "arms": {}}
+    print(f"reference: main at lane width 1, seeds {seeds}, "
+          f"AICLK median {sorted({l.get('aiclk_mhz') for l in ref_lines.values()})}")
+
+    for arm in a.arms:
+        arm_lines = lines(work, arm)
+        shared = [s for s in seeds if s in arm_lines]
+        same = [s for s in shared if arm_lines[s]["design_digests"] == ref_lines[s]["design_digests"]]
+        rows, ref_pool, arm_pool = [], [], []
+        for s in shared:
+            rc, ac = designs(work, "ref", s), designs(work, arm, s)
+            for k in sorted(set(rc) & set(ac)):
+                fl = rc.get((k + 1) % len(rc))
+                if fl is None:
+                    continue
+                g = pair_grade(ac[k], rc[k], fl, work / f"g-{arm}-s{s}-d{k}.json")
+                if g:
+                    rows.append({"seed": s, "k": k, **{x: g[x] for x in ("rmsd_a", "seed_floor_a", "cross_a", "verdict")}})
+                ref_pool.append(rc[k])
+                arm_pool.append(ac[k])
+        r = [x["rmsd_a"] for x in rows]
+        fl = [x["seed_floor_a"] for x in rows]
+        entry = {"n_designs": len(arm_pool), "seeds": shared,
+                 "digest_identical_seeds": f"{len(same)}/{len(shared)}",
+                 "bit_identical": len(same) == len(shared) and bool(shared),
+                 "rmsd_median_a": round(st.median(r), 3) if r else None,
+                 "rmsd_mean_a": round(st.mean(r), 3) if r else None,
+                 "rmsd_max_a": round(max(r), 3) if r else None,
+                 "seed_floor_median_a": round(st.median(fl), 3) if fl else None,
+                 "ratio_to_floor": round(st.median(r) / st.median(fl), 4) if r and st.median(fl) else None,
+                 "under_floor": f"{sum(x < y for x, y in zip(r, fl))}/{len(r)}",
+                 f"per_design_le_{a.bar}": f"{sum(x <= a.bar for x in r)}/{len(r)}",
+                 "s_per_design": [round(arm_lines[s]["wall_s"] / arm_lines[s]["designs"], 3) for s in shared],
+                 "aiclk_mhz": sorted({arm_lines[s].get("aiclk_mhz") for s in shared}),
+                 "rows": rows}
+        if entry["bit_identical"]:
+            entry["verdict"] = "BIT-IDENTICAL to the b1 recipe: no grade owed"
+        elif arm_pool:
+            q, rc_q = population(work, arm, ref_pool, arm_pool, f"rfn-grade: {arm} b4 vs main b1 recipe, 336-token PD-L1 binder")
+            b = q.get("features", {}).get("binder", {})
+            entry["binder_grade"] = b.get("verdict", f"quality.py rc={rc_q}")
+            entry["binder_metrics"] = {k: v.get("p") for k, v in (b.get("metrics") or {}).items()}
+        report["arms"][arm] = entry
+        print(f"\n{arm}: n {entry['n_designs']} | digests equal {entry['digest_identical_seeds']} seeds | "
+              f"RMSD median {entry['rmsd_median_a']} A (max {entry['rmsd_max_a']}) | floor median "
+              f"{entry['seed_floor_median_a']} A | ratio {entry['ratio_to_floor']} | under floor "
+              f"{entry['under_floor']} | binder {entry.get('binder_grade', '-')} | "
+              f"{entry['s_per_design']} s a design at {entry['aiclk_mhz']} MHz")
+
+    (work / "grade.json").write_text(json.dumps(report, indent=1))
+    print(f"\nwrote {work}/grade.json")
+
+
+if __name__ == "__main__":
+    main()
