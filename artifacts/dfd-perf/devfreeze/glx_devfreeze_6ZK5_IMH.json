@@ -1,0 +1,89 @@
+{
+ "host": "DC16-BG-0203-u26-22",
+ "device": "tt",
+ "receptor": "5SAK_ZRY",
+ "runs": [
+  {
+   "name": "6ZK5_IMH",
+   "seed": 100,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 30.3
+  },
+  {
+   "name": "6ZK5_IMH",
+   "seed": 101,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 9.7
+  },
+  {
+   "name": "6ZK5_IMH",
+   "seed": 102,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 9.7
+  },
+  {
+   "name": "6ZK5_IMH",
+   "seed": 103,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 9.2
+  },
+  {
+   "name": "6ZK5_IMH",
+   "seed": 104,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 9.3
+  },
+  {
+   "name": "6ZK5_IMH",
+   "seed": 105,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 9.2
+  },
+  {
+   "name": "6ZK5_IMH",
+   "seed": 106,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 9.2
+  },
+  {
+   "name": "6ZK5_IMH",
+   "seed": 107,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 9.2
+  },
+  {
+   "name": "6ZK5_IMH",
+   "seed": 108,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 9.2
+  },
+  {
+   "name": "6ZK5_IMH",
+   "seed": 109,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 9.2
+  }
+ ],
+ "events": [],
+ "note": "WORKLOAD-S is unseeded; these seeds are a sweep, not a replay."
+}

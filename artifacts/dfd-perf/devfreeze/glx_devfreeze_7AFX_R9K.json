@@ -1,0 +1,161 @@
+{
+ "host": "DC16-BG-0203-u26-22",
+ "device": "tt",
+ "receptor": "5SAK_ZRY",
+ "runs": [
+  {
+   "name": "7AFX_R9K",
+   "seed": 0,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 31.0
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 1,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.9
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 2,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.7
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 3,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 4,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 5,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 6,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.7
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 7,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 8,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.7
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 9,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.7
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 10,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 11,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.7
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 12,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 13,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 14,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 15,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 16,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 17,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  },
+  {
+   "name": "7AFX_R9K",
+   "seed": 18,
+   "docked": 1,
+   "failed_complex": 0,
+   "failed_samples": 0,
+   "wall_s": 8.6
+  }
+ ],
+ "events": [],
+ "note": "WORKLOAD-S is unseeded; these seeds are a sweep, not a replay."
+}
