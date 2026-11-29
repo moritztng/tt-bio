@@ -129,7 +129,7 @@ def run_design_via_controller(
     slices to cut, one per card, defaulting to the workers online now. A slice is seeded
     ``seed + first``, as the per-design shards were.
     """
-    from tt_bio.host_controller import connect_controller
+    from tt_bio.host_controller import connect_controller, designs_per_job
     from tt_bio.main import _write_job_outputs
     from tt_bio.pxdesign.inputs import read_design_yaml
 
@@ -152,7 +152,7 @@ def run_design_via_controller(
         "structures": [{"name": src.name, "content": src.read_text()}],
     }
     n = int(num_designs)
-    per_job = max(1, -(-n // max(1, int(shards or online or 1))))
+    per_job = designs_per_job(n, int(shards or online or 1))
     jobs = []
     for first in range(0, n, per_job):
         count = min(per_job, n - first)
