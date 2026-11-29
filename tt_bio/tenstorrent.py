@@ -19884,21 +19884,35 @@ class DiffusionModule(TorchWrapper):
         bias = ttnn.multiply_(
             bias, (TOKEN_DIM / TOKEN_N_HEADS) ** 0.5
         )
-        bias_token_tt = ttnn.permute(bias, (0, 3, 1, 2))
-        if isinstance(bias_token, ttnn.Tensor):
-            # The device conditioning hands its tensor over (the multiply_ above already
-            # scaled it in place) and nothing reads it after this permute. Kept, it was a
-            # second [n, n, heads * layers] copy through the whole sampler: 2.14 GiB at
-            # 1728 tokens. Nothing may re-stage from it, hence reset_sample_width.
-            ttnn.deallocate(bias)
+        # Cut each layer's head-range out of the channel-last bias, then permute it: the whole-tensor
+        # permute wants one block the size of the bias (225 MiB a bank at 1920 tokens) beside the
+        # source, and after a deep-MSA trunk the free space is there but not in one piece. A layer's
+        # slice is 1/24 of that. Same values as slicing the permuted tensor (`_hoist_layer_bias`).
+        # The fp32 token path typecasts the whole tensor and has no list form.
+        hoist = _B2_BIAS_SLICE_HOIST and not self.module.token_transformer_fp32
+        n_parts = len(self.module.token_transformer.layers) if hoist else 1
+        dim = bias.shape[-1] // n_parts
+        # Additive padding mask, fused into the bias (bfloat16 for -1e9)
+        seq_mask = None
         if token_pad:
-            # Fuse additive padding mask into token bias (bfloat16 for -1e9)
             seq_mask = torch.zeros(1, 1, 1, padded_seq)
             seq_mask[..., seq_len:] = -1e9
-            bias_token_tt = ttnn.add_(bias_token_tt, self._from_torch(seq_mask))
-        parts = self._hoist_layer_bias(
-            bias_token_tt,
-            None if self.module.token_transformer_fp32 else self.module.token_transformer)
+            seq_mask = self._from_torch(seq_mask)
+        parts = []
+        for i in range(n_parts):
+            part = bias if n_parts == 1 else bias[:, :, :, i * dim : (i + 1) * dim]
+            parts.append(ttnn.permute(part, (0, 3, 1, 2)))
+            if n_parts > 1:
+                ttnn.deallocate(part)
+            if seq_mask is not None:
+                parts[i] = ttnn.add_(parts[i], seq_mask)
+        # Nothing reads the source after this: the device conditioning hands its tensor over (the
+        # multiply_ above scaled it in place). Kept, it was a second [n, n, heads * layers] copy
+        # through the whole sampler: 2.14 GiB at 1728 tokens. Nothing may re-stage from it, hence
+        # reset_sample_width.
+        ttnn.deallocate(bias)
+        if not hoist:
+            parts = parts[0]
         # Stock SDPA only: `dit_sdpa_pm` picks its own chunks and read slower padded on a p150a
         # (BoltzGen fast, 52 -> 56-62 ms a step), so it keeps the unpadded bias.
         to = 0
