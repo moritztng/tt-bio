@@ -33,6 +33,7 @@ import sys
 import torch
 import ttnn
 
+from . import account_state
 from . import protenix_weights as PW
 from . import hostlane
 from .envflags import env_flag
@@ -1682,6 +1683,7 @@ class DiffusionModule(_KeyedWeights):
         diffusion_fp32: explicit override; None falls back to PROTENIX_DIFFUSION_FP32_DEVICE."""
         import torch.nn.functional as F  # noqa: F401  (used in DiT)
         self._w = dict(diffusion_state_dict)
+        account_state.register(self._release_trace)   # its input buffers hold the last fold's coordinates
         self.dev = device
         self.compute_kernel_config = compute_kernel_config
         self._diffusion_fp32 = (env_flag("PROTENIX_DIFFUSION_FP32_DEVICE", True)

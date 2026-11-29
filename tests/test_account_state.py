@@ -159,3 +159,21 @@ def test_a_dock_forgets_its_receptor():
         assert host.model.receptor_cache is None
     finally:
         del esm._ENCODERS["test"]
+
+
+def test_a_conditioning_memo_is_freed(monkeypatch):
+    """AdaLN's `(s_scale, s_bias)` memo and a transformer layer's output gate are projections of one
+    input's conditioning; RF3 builds these modules bare, so each drops its own."""
+    pytest.importorskip("ttnn")
+    from tt_bio import tenstorrent as T
+
+    freed = []
+    monkeypatch.setattr(account_state, "free", lambda *ts: freed.extend(ts))
+    adaln, layer = object.__new__(T.AdaLN), object.__new__(T.DiffusionTransformerLayer)
+    adaln._s_memo, adaln._s_memo_src = ("scale", "bias"), "s"
+    layer.s_o, layer._s_o_src = "gate", "s"
+    adaln.drop(), layer.drop()
+    assert freed == ["scale", "bias", "gate"]
+    assert adaln._s_memo is adaln._s_memo_src is layer.s_o is layer._s_o_src is None
+    adaln.drop(), layer.drop()  # nothing kept: nothing to free
+    assert freed == ["scale", "bias", "gate", None]
