@@ -94,7 +94,7 @@ def _to_tt(t: torch.Tensor, dev):
 
 
 def run_size(S: int, reps: int, card: int, out_t: bool, dev, zt_r: int = 0, k_buf: int = 0,
-             tag: str = "", ckc_tail_override=None, zout_reader: int = -1, pack_gate: bool = True):
+             tag: str = "", ckc_tail_override=None, pack_gate: bool = True):
     H, DH, C = 16, 32, 512
     scale = 1.0 / math.sqrt(DH)
     torch.manual_seed(1000 + S)
@@ -163,7 +163,6 @@ def run_size(S: int, reps: int, card: int, out_t: bool, dev, zt_r: int = 0, k_bu
 
     ST.ZT_R_OVERRIDE = zt_r
     ST.K_BUF_OVERRIDE = k_buf
-    ST.ZOUT_READER_OVERRIDE = zout_reader
     ST.GATE_PACK_THREAD_EN = pack_gate
 
     def run_tail():
@@ -271,7 +270,7 @@ def main():
             out_t = mode.strip() == "zt"
             for s_str in args.sizes.split(","):
                 S = int(s_str)
-                rec = run_size(S, args.reps, card, out_t, dev, tag="v7_default")
+                rec = run_size(S, args.reps, card, out_t, dev, tag="default")
                 rows.append(rec)
                 print(json.dumps(rec), flush=True)
                 if args.out:
@@ -279,7 +278,7 @@ def main():
                         f.write(json.dumps(rec) + "\n")
                 if args.also_v6_abl and out_t and S == 1024:
                     for lbl, kw in [
-                        ("v7_math_gate", {"pack_gate": False}),
+                        ("math_gate", {"pack_gate": False}),
                     ]:
                         rec2 = run_size(S, args.reps, card, True, dev, tag=lbl, **kw)
                         rows.append(rec2)
@@ -289,7 +288,6 @@ def main():
                                 f.write(json.dumps(rec2) + "\n")
         ST.ZT_R_OVERRIDE = 0
         ST.K_BUF_OVERRIDE = 0
-        ST.ZOUT_READER_OVERRIDE = -1
         ST.GATE_PACK_THREAD_EN = True
 
 
