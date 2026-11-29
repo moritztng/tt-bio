@@ -140,6 +140,22 @@ def test_a_shared_fleet_sizes_jobs_by_the_design(submitted, monkeypatch, tokens,
     assert len(rows) == num_designs
 
 
+@pytest.mark.parametrize("tokens, chips, expected", [
+    (336, 4, [1, 1, 1, 1]),   # a chip a design was granted: nothing changes, nothing waits
+    (336, 2, [2, 2]),         # two chips for four designs: each batches two instead of queueing two
+    (336, 1, [4]),
+    (128, 4, [4]),            # small designs share a chip whatever was granted
+])
+def test_a_run_given_fewer_chips_than_designs_batches_them(submitted, monkeypatch, tokens, chips, expected):
+    """`chips` is what the fleet's owner gave the run (a JapanFold lease's grant), not what is online."""
+    client, spec, out = submitted
+    monkeypatch.setattr(fleet, "_tokens", lambda cif, seed: tokens)
+    monkeypatch.setattr("tt_bio.host_controller.connect_controller", lambda url: (client, 30))
+    fleet.design_via_controller(spec, out, controller_url="http://c", num_designs=4, chips=chips,
+                                only=["a"], verbose=False)
+    assert counts(client) == expected
+
+
 def test_a_caller_that_names_its_cards_keeps_one_slice_a_card(submitted, monkeypatch):
     """A local pool's wall time is its own: 4 small designs on 4 cards stay one a card."""
     client, spec, out = submitted
@@ -325,9 +341,10 @@ def test_the_cli_submits_rather_than_designing_locally(monkeypatch, tmp_path):
                                       "--out_dir", str(tmp_path / "out"), "--num_designs", "4",
                                       "--seed", "3", "--recipe", "high/flat",
                                       "--controller", "http://c", "--run-id", "job-9",
-                                      "--owner", "abc"])
+                                      "--owner", "abc", "--chips", "2"])
     assert result.exit_code == 0, result.output
     assert seen["controller_url"] == "http://c" and seen["num_designs"] == 4
+    assert (seen["chips"], seen["shards"]) == (2, None)
     assert (seen["seed"], seen["recipe"], seen["run_id"], seen["owner"]) == (3, "high/flat",
                                                                             "job-9", "abc")
 
