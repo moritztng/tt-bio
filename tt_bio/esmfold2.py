@@ -1962,9 +1962,7 @@ class MSAEncoderBlock(Module):
         ffn = self._ffns[name, False]
         if name == "msa_transition":
             return _msa_transition_residual(x, ffn)
-        u = ffn(x)
-        ttnn.add_(x, u)
-        ttnn.deallocate(u)
+        ffn.add_into(x)
         return x
 
     def __call__(self, m, pair, recip_nvalid, mf=None):
