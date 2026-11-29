@@ -363,14 +363,24 @@ def test_the_device_branch_of_load_is_reachable(monkeypatch):
     monkeypatch.setattr("tt_bio.tenstorrent.get_device", lambda *a, **k: "a-card")
     seen = {}
     monkeypatch.setattr("tt_bio.diffdock.device.DeviceScoreNetwork",
-                        lambda h, d, edge_tp: seen.update(host=h, device=d, edge_tp=edge_tp)
+                        lambda h, d, **forms: seen.update(host=h, device=d, **forms)
                         or "device-network")
+    wormhole = [False]
+    monkeypatch.setattr("tt_bio.tenstorrent.is_wormhole", lambda: wormhole[0])
 
     assert network.load(DockOptions(no_confidence=True)) is host
+    # The default is the form the PoseBusters device grade covered: on Blackhole the rollout on
+    # the tile kernel and the confidence pass on GEMM, on Wormhole GEMM for both.
     assert network.load(DockOptions(device="tt", no_confidence=True)) == "device-network"
-    assert seen == {"host": host, "device": "a-card", "edge_tp": "gemm"}
-    network.load(DockOptions(device="tt", edge_tp="tile", no_confidence=True))
-    assert seen["edge_tp"] == "tile"
+    assert seen == {"host": host, "device": "a-card", "edge_tp": "tile",
+                    "confidence_edge_tp": "gemm"}
+    wormhole[0] = True
+    network.load(DockOptions(device="tt", no_confidence=True))
+    assert (seen["edge_tp"], seen["confidence_edge_tp"]) == ("gemm", "gemm")
+    # An explicit form moves both networks, on either card.
+    for form in ("tile", "gemm"):
+        network.load(DockOptions(device="tt", edge_tp=form, no_confidence=True))
+        assert (seen["edge_tp"], seen["confidence_edge_tp"]) == (form, form)
 
 
 def test_the_tile_form_keeps_the_torsion_head_on_gemm(monkeypatch):
@@ -407,6 +417,11 @@ def test_the_tile_form_keeps_the_torsion_head_on_gemm(monkeypatch):
         monkeypatch.setattr(device, "DeviceConfidence", lambda m, convs: None)
         host.confidence_model = model()
         device.DeviceScoreNetwork(host, "a-card", edge_tp=edge_tp)
+        assert [made[k] for k in ("conv_layers.0", "conv_layers.1", "tor_bond_conv")] == want
+        # unless it is given its own, which is how the graded default ranks on GEMM
+        made.clear()
+        host.model, host.confidence_model = model(), model()    # the swap is in place
+        device.DeviceScoreNetwork(host, "a-card", edge_tp="gemm", confidence_edge_tp=edge_tp)
         assert [made[k] for k in ("conv_layers.0", "conv_layers.1", "tor_bond_conv")] == want
 
 
