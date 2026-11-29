@@ -165,6 +165,20 @@ def phead(s, head_lin=dict(compute_kernel_config=ckc)):
     s("out_tWH", lambda x: ttnn.transpose(x, -2, -1))
 
 
+def tailk(s, abl=0):
+    """cmajor with everything after the head contraction in tt_bio.pwa_tail (one kernel)."""
+    from tt_bio import pwa_tail
+    rows, T = ROWS, T_
+    s("mT", lambda: ttnn.transpose(mc, -2, -1))
+    s("vT", lambda m: (m, ttnn.matmul(WvT, m, **lin)), keep=True)
+    s("v_outer", lambda mv: (mv[0], ttnn.reshape(ttnn.permute(ttnn.reshape(mv[1], (rows, H, HD, T)),
+                                                              (1, 0, 2, 3)), (H, rows * HD, T))), keep=True)
+    s("head_mm", lambda mv: (mv[0], ttnn.matmul(mv[1], W, transpose_b=True, **lin)), keep=True)
+    s("tail", lambda mo: pwa_tail.tail(mo[0], mo[1], WgF, WoF, ckc, abl=abl))
+    s("out_tWH", lambda x: ttnn.transpose(x, -2, -1))
+
+
+tailk_nogate = lambda s: tailk(s, abl=1)
 phead_cg = lambda s: phead(s, lin)
 up2 = lambda x: up(x.t().contiguous())
 WvF, WgF, WoF = (up2(wv), up2(wg), up2(wo)) if padded else (None,) * 3                    # [256, 64] x2, [64, 256]
