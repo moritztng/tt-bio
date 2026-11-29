@@ -14,7 +14,7 @@ Replaces `triatt_sdpa.sdpa` + `triatt_qkv.gated_out_proj` with a single program 
   (reusing c_24 = cb_qk_im at 512/1024, separate c_18 at 256).
 - Each head core h holds Wo[:, n=h] (16 bf16 tiles = 32 KB) resident, contracts y_all @ Wo[:, h]
   in fp32 DST, adds z_in[nb, q_chunk, h] in fp32 DST with round-to-nearest-even, and writes z_new
-  (either in-place to z or transposed via R=8 shuffle into z^T).
+  (either in-place to z or transposed into z^T, staged in L1 and written a few packets per row).
 
 Eliminates O write + O read (4 passes/block) and start's dual z write (1 pass/block) = 5 full
 z-passes and 2 launches per Pairformer block.
@@ -39,11 +39,9 @@ STATS = [0, 0]  # [served, declined]
 
 # Bench-only ablation mask (1: skip Wo+resid compute, 2: skip mcast exchange)
 TAIL_ABL = 0
-# Optional bench overrides (0 = auto: R=16 when B >= 16*batch_pf else 8; k_buf=2 on plain / <=512, 1 on 1024 R=16)
+# Optional bench overrides (0 = auto: z^T R=16 up to 512 and 8 above; k_buf=2 on plain / <=512, 1 on 1024 z^T)
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
-# -1 = auto (True for 1024 z^T where k_buf=1 and BRISC would otherwise overflow, False for plain / <=512)
-ZOUT_READER_OVERRIDE = -1
 # Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
 GATE_PACK_THREAD_EN = True
 _UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
@@ -137,24 +135,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     num_cores = gx * gy
     core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
 
-    # Choose z^T row block R and K/V buffer depths to maximize BH L1 utilization (<= 1,461,760 B):
-    # - Dropping 5 unused one-k CBs (c_4,25,27,29,31) and single-buffering c_12/c_13/c_17 frees 47 KB at 1024.
-    # - Plain 1024 fits k_buf=2, v_buf=2 (1,392,640 B).
-    # - z^T 1024 fits R=16 (1024 B contiguous 2-face DRAM writes, 4x fewer txns, 1,458,176 B) at k_buf=1, v_buf=1,
-    #   or R=8 with k_buf=2, v_buf=1 (1,425,408 B). At <= 512, R=16 + k_buf=2 + v_buf=2 all fit easily.
-    if out_t:
-        R = ZT_R_OVERRIDE if ZT_R_OVERRIDE in (8, 16) else (16 if B % 16 == 0 and B >= 16 * batch_pf else 8)
-    else:
-        R = 8
-    if S > 512:
-        if out_t:
-            k_buf = K_BUF_OVERRIDE if K_BUF_OVERRIDE in (1, 2) else (1 if R == 16 else 2)
-            v_buf = 1
-        else:
-            k_buf = K_BUF_OVERRIDE if K_BUF_OVERRIDE in (1, 2) else 2
-            v_buf = 2
-    else:
-        k_buf, v_buf = 2, 2
+    # K/V buffer depths, sized to the BH L1 budget (1,461,760 B): 1024 z^T has room for one K and one V
+    # chunk beside its staging (1,458,176 B), everything else double-buffers both.
+    k_buf = v_buf = 1 if S > 512 and out_t else 2
+    if K_BUF_OVERRIDE in (1, 2):
+        k_buf = K_BUF_OVERRIDE
 
     p = SG.plan(q, k, v, mask, q, q_chunk, k_chunk, grid, ckc, scale,
                 split=(batch_pf, H, q_pf), kv_buffer_factor=1, rows=rows)
@@ -170,35 +155,38 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     # Circular buffers: base SDPA CBs (one_k_trim + unused A/sink CBs omitted, double-buffered cb_out) + sdpa_tail CBs.
     tile_b = SG.tile_bytes(ttnn.bfloat16)
-    zout_in_reader = ZOUT_READER_OVERRIDE == 1
-    extra_cbs = [
-        (11, H, tile_b, ttnn.bfloat16),                                    # cb_wo: Wo[:, h]
-        (12, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_gate_in (1-slot, read after cb_out)
-        (13, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_in (1-slot, read after cb_z_out)
-        (17, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_out (1-slot, popped before next wo)
-        (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
-    ]
-    if out_t:
-        extra_cbs.append((19, R * Sq_chunk_t, tile_b, ttnn.bfloat16))      # cb_t_scratch (streaming z^T)
-    if not p["fp32_dest_acc"]:
-        extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
-
     persistent = p["k_num_chunks"] * qk_chunk_tiles
-    cb_spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
-                          mask_dtype=mask.dtype, out_dtype=ttnn.bfloat16,
-                          mask_cb_tiles=persistent, extra_cbs=extra_cbs, one_k_trim=True)
-    # Omit unused one-k CBs, apply k_buf / v_buf, and double-buffer cb_out (c_16).
-    cb_spec = [
-        (idx,
-         k_buf * Sk_chunk_t if idx == 1 else
-         v_buf * Sk_chunk_t if idx == 2 else
-         2 * Sq_chunk_t if idx == 16 else n,
-         page, df)
-        for idx, n, page, df in cb_spec
-        if idx not in _UNUSED_ONE_K_CBS
-    ]
-    assert sum(n * page for _, n, page, _ in cb_spec) <= SG.cb_budget(wormhole=False), (
-        S, out_t, R, k_buf, v_buf, sum(n * page for _, n, page, _ in cb_spec))
+
+    def cb_spec_for(R: int) -> list[tuple]:
+        extra_cbs = [
+            (11, H, tile_b, ttnn.bfloat16),                                    # cb_wo: Wo[:, h]
+            (12, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_gate_in (1-slot, read after cb_out)
+            (13, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_in (1-slot, read after cb_z_out)
+            (17, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_out (1-slot, popped before next wo)
+            (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
+        ]
+        if out_t:
+            extra_cbs.append((19, 2 * R * Sq_chunk_t, tile_b, ttnn.bfloat16))  # cb_t_scratch (z^T staging x 2)
+        if not p["fp32_dest_acc"]:
+            extra_cbs.append((20, 1, tile_b, ttnn.bfloat16))                   # cb_zero (for add_tiles acc_to_dest z_in)
+        spec = SG.cb_table(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
+                           mask_dtype=mask.dtype, out_dtype=ttnn.bfloat16,
+                           mask_cb_tiles=persistent, extra_cbs=extra_cbs, one_k_trim=True)
+        # Omit unused one-k CBs, apply k_buf / v_buf, and double-buffer cb_out (c_16).
+        return [(idx,
+                 k_buf * Sk_chunk_t if idx == 1 else
+                 v_buf * Sk_chunk_t if idx == 2 else
+                 2 * Sq_chunk_t if idx == 16 else n,
+                 page, df)
+                for idx, n, page, df in spec if idx not in _UNUSED_ONE_K_CBS]
+
+    # z^T stages R rows in each of two alternating L1 buffers: the largest R the budget takes.
+    for R in ((ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (8, 16) else (16, 8) if out_t and B % 16 == 0 else (8,)):
+        cb_spec = cb_spec_for(R)
+        cb_bytes = sum(n * page for _, n, page, _ in cb_spec)
+        if cb_bytes <= SG.cb_budget(wormhole=False):
+            break
+    assert cb_bytes <= SG.cb_budget(wormhole=False), (S, out_t, R, k_buf, v_buf, cb_bytes)
     cbs = [ttnn.CBDescriptor(
         total_size=n * page, core_ranges=core_grid,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=df, page_size=page)])
@@ -249,19 +237,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         0, 1, 2,                             # sender / receiver / valid semaphore ids
         0,                                   # mcast_enabled (KV_CHAIN uses unicast)
     ] + _acc(q) + _acc(k) + _acc(v) + _acc(mask) + SG.NULL_ACCESSOR * 3
-    if zout_in_reader:
-        reader_ct = reader_ct + [int(out_t), R, St, Bt] + _acc(z_out)
-
-    if zout_in_reader:
-        writer_ct = [
-            B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, 3, 4, 5,
-            SG._packed_identity_scalar(),
-        ] + _acc(wo) + _acc(g) + _acc(z_in)
-    else:
-        writer_ct = [
-            B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, 3, 4, 5,
-            SG._packed_identity_scalar(), int(out_t), R,
-        ] + _acc(wo) + _acc(g) + _acc(z_in) + _acc(z_out)
+    writer_ct = [
+        B, H, St, Bt, Sq_chunk_t, Sk_chunk_t, g_stride_t, 3, 4, 5,
+        SG._packed_identity_scalar(), int(out_t), R,
+    ] + _acc(wo) + _acc(g) + _acc(z_in) + _acc(z_out)
 
     compute_ct = [
         p["B"], p["NQH"], p["NKH"], p["Skt"], p["DHt"], p["vDHt"], p["Sq_chunk_t"],
@@ -297,10 +276,6 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     }
     reader_defs = dict(common_defs)
     reader_defs["FAST_READ_BARRIER"] = "64"
-    if zout_in_reader:
-        reader_defs["TAIL_ZOUT_IN_READER"] = "1"
-    if TAIL_ABL:
-        reader_defs["TAIL_ABL"] = str(TAIL_ABL)
     if rows is not None:
         reader_defs["QKV_PITCH_T"] = "1"
     chained = q_pf > 1
@@ -320,8 +295,6 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
 
     writer_defs = {}
-    if zout_in_reader:
-        writer_defs["TAIL_ZOUT_IN_READER"] = "1"
     if not p["fp32_dest_acc"]:
         writer_defs["GEN_ZERO_TILE"] = "1"
     if TAIL_ABL:
@@ -337,10 +310,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         w = core_work.get(xy)
         if w is None:
             r_row = [q_a, k_a, v_a, m_a, 0, 0, 0, i, B, B, H, H, 0, 0, 1, 0, 0] + [0] * 14
-            if zout_in_reader:
-                r_row += [zout_a, 0]
             rr.append((core, r_row))
-            w_row = [wo_a, g_a, zin_a] + ([] if zout_in_reader else [zout_a]) + [B, B, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            w_row = [wo_a, g_a, zin_a, zout_a, B, B, 0, 0, 0, 0, 0, 0, 0, 0, 0]
             wr.append((core, w_row))
             cr.append((core, [i, B, B, H, H, 0, 0, 1, 0, 0, 0]))
             continue
@@ -358,8 +329,6 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             c_args = [0] * 14
 
         r_row = [q_a, k_a, v_a, m_a, 0, 0, 0, i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0] + c_args
-        if zout_in_reader:
-            r_row += [zout_a, valid_q]
         rr.append((core, r_row))
 
         p_coords = group_phys[g_idx]
@@ -367,8 +336,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         pair_x, pair_y = p_coords[h ^ 1]
         prev_x, prev_y = p_coords[((r_pos + 1) & 7) * 2 + lane]
         next_x, next_y = p_coords[((r_pos + 7) & 7) * 2 + lane]
-        w_row = ([wo_a, g_a, zin_a] + ([] if zout_in_reader else [zout_a]) +
-                 [lb, lbe, h, q_idx, valid_q, pair_x, pair_y, prev_x, prev_y, next_x, next_y])
+        w_row = [wo_a, g_a, zin_a, zout_a, lb, lbe, h, q_idx, valid_q,
+                 pair_x, pair_y, prev_x, prev_y, next_x, next_y]
         wr.append((core, w_row))
         cr.append((core, [i, lb, lbe, h, h + 1, q_idx, q_idx + 1, 1, 0, 0, valid_q]))
 
@@ -391,7 +360,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=semaphores, cbs=cbs)
     addrs = (q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a)
     return {"pd": pd, "kernels": kernels, "cbs": cbs, "semaphores": semaphores,
-            "rt": (rr, wr), "addrs": addrs, "plan": p, "zout_in_reader": zout_in_reader}
+            "rt": (rr, wr), "addrs": addrs, "plan": p}
 
 
 def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
@@ -420,12 +389,12 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         STATS[1] += 1
         return None
 
-    # Default v6 ckc: HiFi2, math_approx=True, fp32_dest_acc=False (ds=8 SDPA + 1-acquire Wo from 0 + add_z_after
+    # Default ckc: HiFi2, math_approx=True, fp32_dest_acc=False (ds=8 SDPA + 1-acquire Wo from 0 + add_z_after
     # matches fp32 f64 parity while unlocking pack-thread gate overlap with FPU Wo matmul).
     ckc = ckc or (ttnn.MathFidelity.HiFi2, True, False, False)
     key = (B, H, S_raw, S, int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
-           ZOUT_READER_OVERRIDE, bool(GATE_PACK_THREAD_EN), struct.pack("f", float(scale)))
+           bool(GATE_PACK_THREAD_EN), struct.pack("f", float(scale)))
     e = _CACHE.get(key)
     dev = q.device()
     if e is None:
@@ -438,16 +407,10 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
             MG.remember_bound(e, e["addrs"], e["pd"])
             rr, wr = e["rt"]
             q_a, k_a, v_a, m_a, wo_a, g_a, zin_a, zout_a = addrs
-            if e["zout_in_reader"]:
-                for _c, a in rr:
-                    a[0], a[1], a[2], a[3], a[-2] = q_a, k_a, v_a, m_a, zout_a
-                for _c, a in wr:
-                    a[0], a[1], a[2] = wo_a, g_a, zin_a
-            else:
-                for _c, a in rr:
-                    a[0], a[1], a[2], a[3] = q_a, k_a, v_a, m_a
-                for _c, a in wr:
-                    a[0], a[1], a[2], a[3] = wo_a, g_a, zin_a, zout_a
+            for _c, a in rr:
+                a[0], a[1], a[2], a[3] = q_a, k_a, v_a, m_a
+            for _c, a in wr:
+                a[0], a[1], a[2], a[3] = wo_a, g_a, zin_a, zout_a
             e["kernels"][0].runtime_args = rr
             e["kernels"][1].runtime_args = wr
             e["pd"] = ttnn.ProgramDescriptor(kernels=e["kernels"], semaphores=e["semaphores"],
