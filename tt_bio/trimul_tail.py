@@ -900,10 +900,11 @@ T2_GROW = True
 # whole faces side by side, so reader_moved.cpp reads them as one 1 KB read instead of two 512 B ones. Same bytes,
 # same places, bit-identical; RFD4's tail 1.99 -> 1.91 ms at 512, 1.25 -> 1.20 at 384 (state/rfd4/bets/tri512.md).
 T2_S1K = True
-# T2_PSIG (bench knob, off): the plain form's gate sigmoid on the packer thread's SFPU, interleaved with the p GEMM's
-# sections (compute_ln.cpp T2_PSIG). One more float32 block in L1 (c_26). Not with GATE, FOLD, the float32 stream,
-# EXTRA or RNE; those callers build the program they built before.
-T2_PSIG = False
+# T2_PSIG (bench knob, 0 = off): the plain form's gate sigmoid on the packer thread's SFPU, interleaved with the p
+# GEMM's sections (compute_ln.cpp T2_PSIG). One more block in L1 (c_26) holds sigmoid(g) for the epilogue's multiply:
+# 1 float32, 2 bf16. Not with GATE, FOLD, the float32 stream, EXTRA or RNE; those callers build the program they
+# built before.
+T2_PSIG = 0
 
 
 def _t2_psig(gate, fold, res32, extra):
@@ -1315,7 +1316,7 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
            _cb_fmt(16, core_grid, max(kt, nt) if stats is not None else kt, f32),
            _cb_fmt(17, core_grid, max(kt, nt) if stats is not None else kt, f32)]
     if psig:
-        cbs.append(_cb_fmt(26, core_grid, blk, f32))
+        cbs.append(_cb_fmt(26, core_grid, blk, ttnn.bfloat16 if T2_PSIG == 2 else f32))
     if stats is not None:
         cbs += [_cb_fmt(22, core_grid, blk, resid.dtype), _cb(23, core_grid, 1), _cb_fmt(24, core_grid, 2 * Mb, f32)]
         fmt = ttnn.CBFormatDescriptor(buffer_index=25, data_format=f32, page_size=256)
