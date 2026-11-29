@@ -18,6 +18,9 @@
 #ifndef TAIL_ABL
 #define TAIL_ABL 0   // bench-only stage skips (triatt_qkv.TAIL_ABL), 0 in production
 #endif
+#ifndef TAIL_NBANK
+#define TAIL_NBANK 0   // stagger channel tile n by core index (n = (ni + n0) % Nt)
+#endif
 
 void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
@@ -29,6 +32,7 @@ void kernel_main() {
     const auto z = TensorAccessor(z_args, get_common_arg_val<uint32_t>(0));
     const uint32_t u0 = get_arg_val<uint32_t>(0) / R;
     const uint32_t nunits = get_arg_val<uint32_t>(1) / R;
+    const uint32_t n0 = TAIL_NBANK ? get_arg_val<uint32_t>(2) : 0;
 
     constexpr uint32_t stage_cb = tt::CBIndex::c_16, z_cb = tt::CBIndex::c_3;
     constexpr uint32_t t_cb = tt::CBIndex::c_18, s_cb = tt::CBIndex::c_17;
@@ -70,9 +74,10 @@ void kernel_main() {
         for (uint32_t u = u0; u < u0 + nunits; ++u) {
             const uint32_t bg = u / St, st = u % St, bt = bg * R / 32, r0 = bg * R % 32;
             const uint32_t off = (r0 >> 4) * 2 * FACE + (r0 & 15) * ROW;
-            if constexpr (TPIPE > 1) zread(st, bt, off, 0);
-            for (uint32_t n = 0; n < Nt; ++n) {
-                if (TPIPE > 1 && n + 1 < Nt) zread(st, bt, off, n + 1);   // a second c_3 slot: one ahead
+            if constexpr (TPIPE > 1) zread(st, bt, off, TAIL_NBANK ? n0 : 0);
+            for (uint32_t ni = 0; ni < Nt; ++ni) {
+                const uint32_t n = TAIL_NBANK ? (ni + n0) % Nt : ni;
+                if (TPIPE > 1 && ni + 1 < Nt) zread(st, bt, off, TAIL_NBANK ? (ni + 1 + n0) % Nt : ni + 1);
                 else if (TPIPE == 1) zread(st, bt, off, n);
                 zwrite(st, bt, off, n);
             }
@@ -86,7 +91,8 @@ void kernel_main() {
         auto page = [&](uint32_t q, uint32_t n) { return ((st * 32 + q) * Bt + bt) * Nt + n; };
         cb_wait_front(stage_cb, R * Nt);
         const uint32_t stage = get_read_ptr(stage_cb);
-        for (uint32_t n = 0; n < Nt; ++n) {
+        for (uint32_t ni = 0; ni < Nt; ++ni) {
+            const uint32_t n = TAIL_NBANK ? (ni + n0) % Nt : ni;
             cb_reserve_back(z_cb, 32);
             uint32_t lz = get_write_ptr(z_cb);
             for (uint32_t q = 0; q < 32 && !(TAIL_ABL & 32); ++q, lz += tb) rows(z.get_noc_addr(page(q, n)), lz, off, false);
