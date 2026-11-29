@@ -52,6 +52,10 @@ def main():
                          "every design (KEEP_BYTES 0), then twice with keeping on, the second of which reuses it")
     ap.add_argument("--batch", type=int, default=1, help="designs a call, per-design seeds when over 1")
     ap.add_argument("--lane-width", type=int, help="designs a trunk call; default the whole batch")
+    ap.add_argument("--reseed", action="store_true",
+                    help="every design on its own seed, featurized again, as a gate batch and a served design are; "
+                         "a --keep-ab round is then [rebuilt on s, prime on s + 1, kept on s], so the kept design "
+                         "reuses another seed's constant and its digest is the rebuilt one's")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
@@ -186,7 +190,13 @@ def main():
     N.FlowNetwork.prepare = stamped_prepare
     N.FlowNetwork.complete = stamped_complete
 
-    def one(i, kind, sync=False, keep=None):
+    def one(i, kind, sync=False, keep=None, seed=None):
+        nonlocal features, atom_array, t_feat
+        seed = a.seed if seed is None else seed
+        if a.reseed:
+            t = now()
+            features, atom_array = rfd4.featurize(designs[0].cif, seed=seed)
+            t_feat = now() - t
         if keep is not None:  # the pair constant: rebuilt for this design, or kept from the last one
             split = type(g.pair_split)
             split.KEEP_BYTES = keep_bytes if keep else 0
@@ -198,7 +208,7 @@ def main():
         load0 = os.getloadavg()[0]
         with clocksample.during(period=1.0) as clk:
             mark["start"] = t0 = now()
-            output = engine.design(features, num_designs=a.batch, nsteps=engine.spec.nsteps, seed=a.seed,
+            output = engine.design(features, num_designs=a.batch, nsteps=engine.spec.nsteps, seed=seed,
                                    rng="upstream" if a.batch == 1 else "per_design")
             t_design = now() - t0
             rfd4.write_designs(output, features, atom_array,
@@ -211,7 +221,7 @@ def main():
         rec = {"kind": kind, "i": i, "tag": a.tag, "size": int(features["padding_mask"].shape[-1]),
                "batch": a.batch, "lane_width": lane, "design_s": round(t_design, 3), "write_s": round(t_write, 3),
                **{k: round(v, 4) for k, v in sorted(acc.items())},
-               "digest": output.digest(), "featurize_s": round(t_feat, 3),
+               "seed": seed, "digest": output.digest(), "featurize_s": round(t_feat, 3),
                "threads": torch.get_num_threads(), "aiclk_mhz": mhz, "aiclk": summ,
                "clock_artifact": clocksample.is_clock_artifact(mhz),
                "load1": round(load0, 2), "load1_end": round(os.getloadavg()[0], 2), "nproc": os.cpu_count(),
@@ -223,12 +233,14 @@ def main():
         print(json.dumps({k: v for k, v in rec.items() if k != "aiclk"}), flush=True)
 
     keep_bytes = getattr(type(g.pair_split), "KEEP_BYTES", 0) if g.pair_split is not None else 0
+    step = 1 if a.reseed else 0
     for i in range(a.designs):
-        one(i, "compile" if i == 0 else "warm")
+        one(i, "compile" if i == 0 else "warm", seed=a.seed + step * i)
     for r in range(a.keep_ab):
-        one(r, "rebuilt", keep=False)
-        one(r, "prime", keep=True)
-        one(r, "kept", keep=True)
+        s = a.seed + step * (a.designs + 2 * r)
+        one(r, "rebuilt", keep=False, seed=s)
+        one(r, "prime", keep=True, seed=s + step)
+        one(r, "kept", keep=True, seed=s)
     if a.sync:
         one(0, "synced", sync=True)
 

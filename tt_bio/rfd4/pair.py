@@ -65,16 +65,18 @@ def split_bf16(w: torch.Tensor) -> torch.Tensor:
 
 
 def _snapshot(value):
-    """A private copy of a feature batch, so a later in-place edit of the caller's cannot pass for it."""
+    """A private copy of features, so a later in-place edit of the caller's cannot pass for them."""
     if torch.is_tensor(value):
         return value.clone()
     if isinstance(value, dict):
         return {k: _snapshot(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot(v) for v in value]
     return value
 
 
 def _same(a, b) -> bool:
-    """Whether two feature batches are the same input, bit for bit (so a NaN coordinate equals itself)."""
+    """Whether two sets of features are the same, bit for bit (so a NaN equals itself)."""
     if torch.is_tensor(a) or torch.is_tensor(b):
         if not (torch.is_tensor(a) and torch.is_tensor(b)) or a.dtype != b.dtype or a.shape != b.shape:
             return False
@@ -85,6 +87,9 @@ def _same(a, b) -> bool:
     if isinstance(a, dict) or isinstance(b, dict):
         return (isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys()
                 and all(_same(a[k], b[k]) for k in a))
+    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+        return (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b)
+                and all(_same(x, y) for x, y in zip(a, b)))
     try:
         return type(a) is type(b) and bool(a == b)
     except Exception:  # noqa: BLE001 -- a value that cannot be compared is not known to be the same
@@ -151,7 +156,7 @@ class PairSplit:
         self._cross = torch.cat([w, w * w2]).t().contiguous()  # [pair, 2 nbins]
         self._sq = torch.stack([torch.ones_like(w2), w2], 1)  # [pair, 2]
         self._wsq = torch.stack([(w * w).sum(-1), (w * w * w2).sum(-1)])  # [2, nbins]
-        self._kept = None  # (the batch it was built from, its PairConstant)
+        self._kept = None  # (the constant features it was built from, its PairConstant)
         account_state.register(self.drop)
 
     def drop(self):
@@ -164,6 +169,8 @@ class PairSplit:
     #: tokens). A campaign designs against one target for hours, and every design after the first then skips
     #: the projection, the float64 scales and the upload: 0.39 s of 0.43 s before the first trunk call at 352
     #: tokens on a serving Wormhole. Above it a constant is rebuilt, so a large design holds no memory for the next.
+    #: The key is the constant's own features, not the batch: every design of a job is featurized on its own
+    #: seed, which moves features the constant never reads, and those designs share one constant.
     KEEP_BYTES = 512 << 20
 
     @property
@@ -184,22 +191,24 @@ class PairSplit:
             raise RuntimeError("the pair builder's weights changed since this PairSplit copied them (an optimizer "
                                "step?): build a new PairSplit. Training builds z_init on the host through the "
                                "builder itself and `train.bridge.Bridge.up`, never through a split.")
-        if self._kept is not None and _same(self._kept[0], batch):
-            return self._kept[1]  # the same features give the same constant: every creator is a function of them
+        parts = self._constant_features(batch)
+        if self._kept is not None and _same(self._kept[0], parts):
+            return self._kept[1]  # the constant is a function of these features and the weights checked above
         self._kept = None
-        const = self._build_constant(batch)
+        const = self._build_constant(batch, parts)
         if const.proj.untyped_storage().nbytes() <= self.KEEP_BYTES:
-            self._kept = (_snapshot(batch), const)
+            self._kept = (_snapshot(parts), const)
         return const
 
-    def _build_constant(self, batch: dict) -> PairConstant:
+    def _constant_features(self, batch: dict) -> list:
+        """What each constant creator makes of `batch`, before any broadcast over the pair."""
+        return [creator(batch).float() for creator in self.const_creators]
+
+    def _build_constant(self, batch: dict, parts: list | None = None) -> PairConstant:
         n = batch["padding_mask"].shape[-1]
-        parts = []
-        for creator in self.const_creators:
-            f = creator(batch)
-            if f.ndim == 2:  # per-example features broadcast over the pair, as FeatureFactory does
-                f = f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1)
-            parts.append(f.float())
+        # per-example features broadcast over the pair, as FeatureFactory does
+        parts = [f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1) if f.ndim == 2 else f
+                 for f in (self._constant_features(batch) if parts is None else parts)]
         b = parts[0].shape[0]
         # Every constant feature is structural, so a batch of one design's samples (the K training
         # candidates, serving's samples) repeats one row b times: project and scale it once.
