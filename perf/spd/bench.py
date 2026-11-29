@@ -20,7 +20,8 @@ the `L=` lever set. bindcraft2 is a design loop, not a fold: see "BindCraft 2" b
 ARM grammar: NAME[:K=V[,K=V...]][:L=<set>[+lever|-lever...]][:fast]. K=V are environment variables set
 before tt_bio is imported; `fast` passes --fast; `L=` builds Protenix-v2, OpenFold3, OpenBind-0, RF3, OpenDDE, Boltz-2 or ESMFold2
 under that precision-lever set
-(tenstorrent.LEVERS, e.g. `L=fast-lofi`, `L=normal+opm_b8`), otherwise the mode's own set. Nothing here edits the model: an arm is only switches the engine already has.
+(tenstorrent.LEVERS, e.g. `L=fast-lofi`, `L=normal+opm_b8`), otherwise the mode's own set. `L=+lever` / `L=-lever` is the model's own
+mode set with that edit, the arm to A/B a lever against the served fold (`normal` is the shared set, not Boltz-2's or Protenix-v2's). Nothing here edits the model: an arm is only switches the engine already has.
 `L=` is refused for every other model: none of them reads tenstorrent.LEVERS, so the arm would be a no-op.
 
 Inputs live in --data (default ~/spd-data, built by perf/spd/make_inputs.py): <data>/inputs/<name>.yaml with
@@ -164,8 +165,10 @@ def parse_arm(spec):
 
 ARM, ARM_ENV, FAST, LEVER_SPEC, TRACE = parse_arm(a.arm)
 PV2 = a.model == "protenix-v2"
-if LEVER_SPEC is not None and a.model in ("openfold3", "openbind", "rf3", "opendde", "opendde-abag", "boltz2", "esmfold2",
-                                           "esmfold2-fast"):
+# `L=+lever` edits the model's own mode set (tenstorrent.model_levers), which every model reads from TT_BIO_LEVERS.
+RELATIVE = LEVER_SPEC is not None and LEVER_SPEC[:1] in ("+", "-")
+if LEVER_SPEC is not None and (RELATIVE and PV2 or a.model in ("openfold3", "openbind", "rf3", "opendde", "opendde-abag", "boltz2", "esmfold2",
+                                           "esmfold2-fast")):
     # OpenFold3, OpenBind-0, RF3, OpenDDE and Boltz-2 build under `tenstorrent.model_levers()`, ESMFold2 folds under
     # `lever_scope`; all read the set from TT_BIO_LEVERS.
     ARM_ENV["TT_BIO_LEVERS"] = LEVER_SPEC
@@ -503,7 +506,7 @@ def lever_set(spec):
     return sorted(out)
 
 
-LEVER_SET = None if LEVER_SPEC is None else lever_set(LEVER_SPEC)
+LEVER_SET = None if LEVER_SPEC is None or RELATIVE else lever_set(LEVER_SPEC)
 if PV2:
     # What `Worker.load_model` does before it builds. Without it `load_from_checkpoint` reads fast mode
     # as off, takes NORMAL_LEVERS, and a `:fast` arm folds exact (same digest as `exact` at seed 101).
