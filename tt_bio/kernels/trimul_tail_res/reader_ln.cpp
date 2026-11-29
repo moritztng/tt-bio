@@ -27,8 +27,9 @@ void kernel_main() {
     constexpr uint32_t SCALER = get_compile_time_arg_val(3);   // packed bf16 pair
     constexpr uint32_t EPS = get_compile_time_arg_val(4);      // fp32 bits
     constexpr uint32_t GATE = get_compile_time_arg_val(5);
-    // T2_ABL bit 16 (bench only): the per-block reads are skipped and the CBs pushed as they are.
-    constexpr bool NOREAD = get_compile_time_arg_val(6) & 16;
+    // T2_ABL bit 64 (bench only): the per-block reads are skipped and the CBs pushed as they are. It was bit 16, which
+    // compute_ln.cpp also reads as "no sigmoid", so one mask dropped both and neither could be priced alone.
+    constexpr bool NOREAD = get_compile_time_arg_val(6) & 64;
     constexpr auto x_args = TensorAccessorArgs<7>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto g_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
