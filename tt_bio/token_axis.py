@@ -54,6 +54,13 @@ TILE = 32
 # side by side, chosen by vintage, is not" the answer).
 TOKEN_BUCKET = 32
 
+# The atom axis of the all-atom models' atom attention. Its blocks are 32 queries wide, so at
+# the 32 the axis already rounded to, a protein meets a new atom shape every four residues and
+# a served fold of a new length compiles the atom-axis kernels again. The worker pads the atom
+# features to this multiple instead; pad atoms carry atom_mask 0, which is how the reference
+# model pads a batch, and the fold returns the real atoms.
+ATOM_BUCKET = 256
+
 # The escape hatch, and it is EMPTY. An entry belongs here only with that model's own numbers in
 # EVIDENCE below -- its size distribution makes the fleet value cost measurably more. "It has
 # always been 64" is not a reason, and neither is "re-measuring would be work".

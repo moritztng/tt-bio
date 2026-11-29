@@ -479,11 +479,16 @@ class OpenFold3(Module):
     def _ft(self, x, dtype=ttnn.bfloat16):
         return _T.upload(x.float(), dtype, self.device)
 
-    def _gen_rollout(self, noise_schedule, n_atom, seed):
+    def _gen_rollout(self, noise_schedule, n_atom, seed, n_pad=None):
         """Fresh per-step (rots, trans, noise, t, c_tau) + xl_init for one sample,
-        matching AF3 Algorithm 18/19 RNG call order (rots -> trans -> noise)."""
+        matching AF3 Algorithm 18/19 RNG call order (rots -> trans -> noise).
+
+        The draws are for the ``n_atom`` real atoms, so a seed gives the same numbers at any
+        atom bucket; ``n_pad`` appends zero rows for the pad atoms."""
+        pad = lambda x: x if n_pad in (None, n_atom) else torch.nn.functional.pad(
+            x, (0, 0, 0, n_pad - n_atom))
         torch.manual_seed(seed)
-        xl_init = noise_schedule[0] * torch.randn(n_atom, 3, dtype=torch.float32)
+        xl_init = pad(noise_schedule[0] * torch.randn(n_atom, 3, dtype=torch.float32))
         rots_l, trans_l, noise_l, t_l, c_tau_l = [], [], [], [], []
         for tau in range(len(noise_schedule) - 1):
             c_tau = float(noise_schedule[tau + 1])
@@ -493,7 +498,7 @@ class OpenFold3(Module):
             trans = 1.0 * torch.randn(3, dtype=torch.float32)     # [3]
             noise = self.noise_scale * math.sqrt(max(t * t - float(noise_schedule[tau]) ** 2, 0.0)) \
                 * torch.randn(n_atom, 3, dtype=torch.float32)
-            rots_l.append(rots); trans_l.append(trans); noise_l.append(noise)
+            rots_l.append(rots); trans_l.append(trans); noise_l.append(pad(noise))
             t_l.append(t); c_tau_l.append(c_tau)
         return xl_init, rots_l, trans_l, noise_l, t_l, c_tau_l
 
@@ -516,13 +521,25 @@ class OpenFold3(Module):
             representative = sample[aux["representative_atom_indices"].long()]
         n_tok = si_trunk.shape[0]
         vecs = _pae_bin_vectors(n_tok, aux.get("asym_id")) if _T.lever("conf_bins") else None
+        # A device trunk pair wider than the token count is the fold's bucketed pair: the head
+        # runs at that width behind its token mask and the readings are cut back below.
+        z_d = None if shared is None else shared.get("zij_trunk_d")
+        pad = 0 if z_d is None else int(z_d.shape[1]) - n_tok
+        rows = lambda t, k=1: torch.nn.functional.pad(t.float(), (0, 0) * (t.dim() - 1) + (0, pad * k))
+        atom_slots = aux["max_atom_per_token_mask"].float()
         out = self.confidence_head.forward(
-            si_input=si_input.float(), si_trunk=si_trunk.float(),
-            zij_trunk=None if zij_trunk is None else zij_trunk.float(), repr_x_pred=representative.float(),
-            max_atom_per_token_mask=aux["max_atom_per_token_mask"].float(),
+            si_input=rows(si_input), si_trunk=rows(si_trunk),
+            zij_trunk=None if zij_trunk is None else zij_trunk.float(), repr_x_pred=rows(representative),
+            max_atom_per_token_mask=rows(atom_slots, atom_slots.shape[0] // n_tok),
             use_zij_trunk_embedding=True, shared=shared,
+            token_mask=rows(torch.ones(n_tok)) if pad else None,
             bin_vectors=None if vecs is None else torch.stack(vecs, -1),
         )
+        if pad:
+            cut = {"si_conf": 1, "pae_logits": 2, "pde_logits": 2, "distogram_logits": 2,
+                   "zij_conf": 2, "pae_proj": 2, "pde_proj": 2}
+            out = {k: v if v is None or k not in cut else v[:n_tok] if cut[k] == 1
+                   else v[:n_tok, :n_tok] for k, v in out.items()}
         if "pae_proj" in out:
             # The pae / pde heads were reduced on the card: every reading below is softmax(pae)
             # times one bin vector, so the [N, N, 64] logits never cross.
@@ -614,13 +631,24 @@ class OpenFold3(Module):
         tok_pad = pad_amount(n_token, bucket_multiple("openfold3")) if bucket_enabled() else 0
         n_tok_trunk = n_token + tok_pad
         pair_mask_pad = attn_mask_pad = None
+        # The single and the pair stay at the trunk's bucket through the sampler and the
+        # confidence head when the sampler's own tile pad is the same width, and the atom axis
+        # arrives at its bucket (the worker pads the atom features, `pad_atom_features`). No op
+        # downstream of the trunk then sees the exact token or atom count, so a length new to
+        # the card reuses its bucket's compiled kernels instead of building its own.
+        bucketed = bool(tok_pad) and n_tok_trunk == n_tok_pad
+        n_tok_s = n_tok_trunk if bucketed else n_token       # the sampler's token width
+        n_atom_s = int(dm_aux_host["atom_mask"].shape[0])    # and its atom width
+        tm_s = F.pad(token_mask, (0, n_tok_s - n_token))
 
-        s_input_d = ft(s_input.unsqueeze(0))
+        s_input_d = None if bucketed else ft(s_input.unsqueeze(0))
+        relpos_dev = None
         if isinstance(relpos, tuple):
             # derive_relpos_codes: the device expands the one-hots, the host keeps them only to pad.
-            relpos_dev = pair_lookup_device(*relpos, self.device)
+            if not bucketed:
+                relpos_dev = pair_lookup_device(*relpos, self.device)
             relpos = relpos[1][relpos[0].long()] if tok_pad else None
-        else:
+        elif not bucketed:
             relpos_dev = ft(relpos.unsqueeze(0))
         token_bonds_dev = ft(token_bonds.unsqueeze(0).unsqueeze(-1))
         if tok_pad:
@@ -650,23 +678,34 @@ class OpenFold3(Module):
                                           template_slots=template_slots,
                                           pair_mask=pair_mask_pad, attn_mask=attn_mask_pad)
         if tok_pad:
-            # Slice both trunk outputs back: the sampler wants them at the real n_token.
-            s_trunk_d = ttnn.slice(s_trunk_d, (0, 0, 0), (1, n_token, s_trunk_d.shape[2]))
-            z_trunk_d = ttnn.slice(z_trunk_d, (0, 0, 0, 0),
-                                   (1, n_token, n_token, z_trunk_d.shape[3]))
+            # Bucketed, s and the pair go on as they are, with the padded relpos; the pad rows
+            # of s are zeroed, which is what padding the sliced s left there. Otherwise both
+            # are sliced back to n_token.
+            if bucketed:
+                relpos_dev = relpos_t
+                s_pad = s_trunk_d
+                s_trunk_d = ttnn.multiply(s_pad, ft(tm_s.reshape(1, n_tok_s, 1)))
+                ttnn.deallocate(s_pad)
+            else:
+                s_trunk_d = ttnn.slice(s_trunk_d, (0, 0, 0), (1, n_token, s_trunk_d.shape[2]))
+                z_trunk_d = ttnn.slice(z_trunk_d, (0, 0, 0, 0),
+                                       (1, n_token, n_token, z_trunk_d.shape[3]))
+                ttnn.deallocate(relpos_t)
             # msa_d is NOT here: it stays on the host and the trunk's `msa_embed` uploads it,
             # whole or a depth chunk at a time, so it is never held across the trunk.
-            for t in (s_input_t, relpos_t, token_bonds_t, pair_mask_pad, attn_mask_pad):
+            if bucketed:
+                s_input_d = s_input_t        # the sampler's single branch reads the padded one
+            else:
+                ttnn.deallocate(s_input_t)
+            for t in (token_bonds_t, pair_mask_pad, attn_mask_pad):
                 ttnn.deallocate(t)
         si_trunk_d = s_trunk_d
         zij_trunk_d = z_trunk_d
 
         si_input_dev = s_input_d
-        n_tok = token_mask.shape[0]
-        pair_mask = (token_mask[:, None] * token_mask[None, :]).reshape(n_tok, n_tok, 1).unsqueeze(0)
-        tok_mask = token_mask.reshape(n_tok, 1).unsqueeze(0)
-        pair_mask_dev, tok_mask_dev = ft(pair_mask), ft(tok_mask)
-        tm_dev = ft(token_mask.reshape(1, n_tok))
+        pair_mask = (tm_s[:, None] * tm_s[None, :]).unsqueeze(-1).unsqueeze(0)
+        pair_mask_dev, tok_mask_dev = ft(pair_mask), ft(tm_s.reshape(1, n_tok_s, 1))
+        tm_dev = ft(tm_s.reshape(1, n_tok_s))
 
         aux = build_dm_device_aux(
             self.device, ft,
@@ -679,8 +718,9 @@ class OpenFold3(Module):
             key_block_idxs=dm_aux_host["key_block_idxs"],
             invalid_mask=dm_aux_host["invalid_mask"],
             mask_trunked=dm_aux_host["mask_trunked"],
-            atom_to_token_mean=dm_aux_host["atom_to_token_mean"],
-            token_mask=token_mask, n_atom=n_atom, n_token=n_token, nb=nb, NP=NP,
+            atom_to_token_mean=F.pad(dm_aux_host["atom_to_token_mean"],
+                                     (0, 0, 0, n_tok_s - n_token)),
+            token_mask=tm_s, n_atom=n_atom_s, n_token=n_tok_s, nb=nb, NP=NP,
             n_tok_pad=n_tok_pad,
             cl0_d=dm_aux_host.get("cl0_d"), plm0_d=dm_aux_host.get("plm0_d"))
 
@@ -689,7 +729,8 @@ class OpenFold3(Module):
         # Every sample's draws up front, each from its own seed, so a sample's numbers do not
         # depend on how many run beside it; then all of them step together (the sampler's list
         # form), max_parallel_samples per diffusion-module call.
-        rollouts = [self._gen_rollout(noise_schedule, n_atom, seed + k) for k in range(no_samples)]
+        rollouts = [self._gen_rollout(noise_schedule, n_atom, seed + k, n_atom_s)
+                    for k in range(no_samples)]
         _, _, _, _, t_l, c_tau_l = rollouts[0]
         xl_init_devs = [ft(r[0].unsqueeze(0)) for r in rollouts]
         if max_parallel_samples is None:
@@ -701,14 +742,15 @@ class OpenFold3(Module):
             aux["idx_tt"], aux["flat_tt"], aux["zij_mask_d"], aux["kidx_tt"],
             aux["valid_d"], aux["mb_d"], aux["pm_d"], aux["mean_d"],
             aux["tok_pad_tt"], aux["tok_col_pad_tt"],
-            n_atom, NP, nb, n_token, n_tok_pad,
+            n_atom_s, NP, nb, n_tok_s, n_tok_pad,
             noise_schedule, [r[1] for r in rollouts], [r[2] for r in rollouts],
             [r[3] for r in rollouts], t_l, c_tau_l,
             self.step_scale, progress_fn=progress_fn, max_parallel_samples=max_parallel_samples)
         del rollouts
+        ttnn.deallocate(relpos_dev)      # the sampler's pair branch was its last reader
         samples = []
         for sample_index, (x0, xf) in enumerate(zip(xl_init_devs, xl_final_devs)):
-            xl_final = torch.Tensor(ttnn.to_torch(xf)).float().reshape(n_atom, 3)
+            xl_final = torch.Tensor(ttnn.to_torch(xf)).float().reshape(n_atom_s, 3)[:n_atom]
             ttnn.deallocate(x0)
             ttnn.deallocate(xf)
             samples.append(xl_final)
@@ -720,7 +762,7 @@ class OpenFold3(Module):
         if confidence_aux_host is not None:
             if progress_fn is not None:
                 progress_fn("confidence", step=0, total=0)
-            si_trunk = torch.Tensor(ttnn.to_torch(si_trunk_d)).float().reshape(n_token, -1)
+            si_trunk = torch.Tensor(ttnn.to_torch(si_trunk_d)).float().reshape(n_tok_s, -1)[:n_token]
             # Trunk terms, computed with the first sample; the device trunk pair lets the head
             # build each sample's pair embedding and the distogram on device, so the pair itself
             # never comes back (OF3ConfidenceHead._z_embed_device).

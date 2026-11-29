@@ -168,6 +168,29 @@ def derive_relpos_codes(features: dict) -> tuple[torch.Tensor, torch.Tensor]:
     return codes.to(torch.int32), table
 
 
+ATOM_INDEX_FEATURES = ("atom_mask", "atom_to_token_index", "ref_space_uid")
+ATOM_VALUE_FEATURES = ("ref_pos", "ref_mask", "ref_element", "ref_charge", "ref_atom_name_chars")
+
+
+def pad_atom_features(features: dict, n_pad: int) -> dict:
+    """``features`` with the atom axis padded to ``n_pad`` atoms, for the device legs.
+
+    A pad atom has ``atom_mask`` 0. ``get_block_indices`` and ``get_pair_atom_block_mask`` read
+    the atom count from the mask, so every real atom keeps its key window and no real query
+    attends to a pad key: the same thing the reference does when it pads a batch. The pad
+    atoms' feature values are ``token_axis.pad_poison()`` (0 unless a test sets it), so a fold
+    that moves with the poison has a mask leak. The token features and ``atom_array`` are
+    shared, not copied."""
+    from .token_axis import pad_poison
+
+    n_atom = int(features["atom_mask"].shape[0])
+    if n_pad == n_atom:
+        return features
+    pad = lambda k, v: F.pad(features[k], (0, 0) * (features[k].dim() - 1) + (0, n_pad - n_atom), value=v)
+    return {**features, **{k: pad(k, 0) for k in ATOM_INDEX_FEATURES},
+            **{k: pad(k, pad_poison()) for k in ATOM_VALUE_FEATURES}}
+
+
 def derive_block_aux(features: dict) -> dict:
     """Atom-attention block auxiliaries from ``atom_mask``/``atom_to_token_index``.
 
@@ -187,6 +210,15 @@ def derive_block_aux(features: dict) -> dict:
         atom_mask=atom_mask, num_blocks=nb, n_query=N_QUERY, n_key=N_KEY,
         pad_len_right_q=pad_right, key_block_idxs=key_block_idxs,
         invalid_mask=invalid_mask)
+    # A block of pad queries (`pad_atom_features`) attends to nothing, so its key window is
+    # free. The reference shifts it back onto the last real atoms, up to a whole atom bucket
+    # away from the block; here it takes the window an unpadded axis has, next to its block,
+    # so the superset attention's frame is as wide as at the exact atom count.
+    pad_blocks = torch.arange(nb) * N_QUERY >= int(atom_mask.sum())
+    if pad_blocks.any():
+        key_block_idxs[pad_blocks] = get_block_indices(
+            atom_mask=torch.ones_like(atom_mask), n_query=N_QUERY, n_key=N_KEY,
+            device=torch.device("cpu"))[0][pad_blocks]
     npe_q_indices = F.pad(atom_to_token_index, (0, pad_right), value=0).reshape(nb, N_QUERY).long()
     npe_k_indices = torch.gather(
         atom_to_token_index.unsqueeze(0).expand(nb, n_atom), 1, key_block_idxs.long())

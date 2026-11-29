@@ -940,6 +940,7 @@ class OpenFold3HostInputs:
     single-sequence query on pc with no card."""
 
     features: dict
+    atom_features: dict   # `features` with the atom axis at its bucket; `aux` is derived from it
     of3_query: Any
     chains: list
     msa_feat: Any
@@ -1035,7 +1036,8 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
     from tt_bio.envflags import env_flag
     from tt_bio.openfold3_host_prep import (
         RELPOS_CODES, derive_block_aux, derive_relpos, derived_template_slots,
-        derive_relpos_codes)
+        derive_relpos_codes, pad_atom_features)
+    from tt_bio.token_axis import ATOM_BUCKET, bucket_enabled, bucketed_width
 
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
         _json.dump({"queries": {path.stem: query}}, fh)
@@ -1126,13 +1128,17 @@ def openfold3_host_inputs(path: Path, cfg: dict[str, Any], *, model_name: str = 
         features,
         max_sequences=int(cfg.get("msa_cap") or cfg.get("of3_max_msa_seqs") or 16384),
         seed=0)
-    aux = derive_block_aux(features)
+    n_atom = int(features["atom_mask"].shape[0])
+    atom_features = pad_atom_features(
+        features, bucketed_width(n_atom, ATOM_BUCKET) if bucket_enabled() else n_atom)
+    aux = derive_block_aux(atom_features)
     template_feat, template_slots = derived_template_slots(features)
     relpos = (derive_relpos_codes(features) if env_flag(RELPOS_CODES, True)
               else derive_relpos(features))
 
     return OpenFold3HostInputs(
-        features=features, of3_query=of3_query, chains=chains, msa_feat=msa_feat, aux=aux,
+        features=features, atom_features=atom_features, of3_query=of3_query, chains=chains,
+        msa_feat=msa_feat, aux=aux,
         template_feat=template_feat, template_slots=template_slots, relpos=relpos, seed=seed)
 
 
@@ -1161,7 +1167,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     dev = model.device
     if getattr(model, "input_atom_transformer", None) is None:
         model.input_atom_transformer = input_atom_transformer(model.ckc, model.sd)
-    ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,
+    ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.atom_features, host.aux,
                                 model.input_atom_transformer)
     s_input = _torch.cat(
         [ai, host.features["restype"], host.features["profile"],
@@ -1171,10 +1177,10 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     if env_flag(DEVICE_REF_ATOM, False):
         cl0, plm0 = None, None
         cl0_d, plm0_d = ref_atom_embed_device(
-            model.ckc, rafe_sd, host.features, host.aux["atom_mask"], n_pad=host.aux["NP"])
+            model.ckc, rafe_sd, host.atom_features, host.aux["atom_mask"], n_pad=host.aux["NP"])
     else:
         cl0_d, plm0_d = None, None
-        cl0, plm0 = ref_atom_embed(rafe_sd, host.features)
+        cl0, plm0 = ref_atom_embed(rafe_sd, host.atom_features)
     dm_aux_host = dict(
         cl0=cl0, plm0=plm0, cl0_d=cl0_d, plm0_d=plm0_d, atom_mask=host.aux["atom_mask"],
         atom_to_token_index=host.aux["atom_to_token_index"],
@@ -1183,7 +1189,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         invalid_mask=host.aux["invalid_mask"], mask_trunked=host.aux["mask_trunked"],
         atom_to_token_mean=host.aux["atom_to_token_mean"], nb=host.aux["nb"], NP=host.aux["NP"])
     ca_mask = host.aux["ca_mask"]
-    atom_to_token = host.aux["atom_to_token_index"].long()
+    atom_to_token = host.features["atom_to_token_index"].long()
     polymer_token = (host.features["is_protein"] | host.features["is_rna"]
                      | host.features["is_dna"]).bool()
     confidence_aux = dict(
@@ -1209,7 +1215,7 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
         msa_feat=host.msa_feat, s_input=s_input,
         relpos=host.relpos, token_bonds=host.features["token_bonds"],
         token_mask=host.features["token_mask"], dm_aux_host=dm_aux_host,
-        n_atom=host.aux["n_atom"], n_token=host.aux["n_token"],
+        n_atom=int(host.features["atom_mask"].shape[0]), n_token=host.aux["n_token"],
         no_rollout_steps=int(sampling_steps), seed=int(host.seed),
         no_samples=int(diffusion_samples), confidence_aux_host=confidence_aux,
         progress_fn=progress_fn, max_parallel_samples=max_parallel_samples,
