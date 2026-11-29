@@ -865,7 +865,7 @@ class _KeyedWeights:
     the cache + ttnn.linear/layer_norm wrappers. Requires self._w + self.compute_kernel_config."""
 
     def _w_tt(self, key, transpose=True):
-        cache = self.__dict__.setdefault("_wc", {})
+        cache = self.__dict__.setdefault("_wc", _T.LazyWeights())
         v = cache.get((key, transpose))
         if v is None:
             w = self._w[key]
@@ -1021,7 +1021,7 @@ class AtomTransformer(_KeyedWeights, Module):
         self._mm16 = _T.lever("atom_mm16") and self._sdpa32 and self._tile_heads
 
     def _w16(self, key, transpose=True):
-        cache = self.__dict__.setdefault("_wc16", {})
+        cache = self.__dict__.setdefault("_wc16", _T.LazyWeights())
         v = cache.get((key, transpose))
         if v is None:
             w = self._w[key]
@@ -1700,7 +1700,7 @@ class DiffusionModule(_KeyedWeights):
                                         for k, v in self._w.items()
                                         if k.startswith("atom_attention_decoder.atom_transformer.")},
                                     compute_kernel_config, dtype=self.dtype)
-        self._wc = {}  # device-weight cache (upload once; reused across all sampling steps)
+        self._wc = _T.LazyWeights()  # device-weight cache (upload once; reused across all sampling steps)
         from .tenstorrent import AdaLN, AttentionPairBias, Transition
         C = "diffusion_conditioning."
         self._cond_transitions = [
@@ -1760,7 +1760,7 @@ class DiffusionModule(_KeyedWeights):
     def _w_tt_dit(self, key, transpose=True, dtype=None):
         """Dedicated DiT weight-upload cache at the DiT dtype (or `dtype`)."""
         dtype = self._dit_dtype if dtype is None else dtype
-        cache = self.__dict__.setdefault("_wc_dit", {})
+        cache = self.__dict__.setdefault("_wc_dit", _T.LazyWeights())
         v = cache.get((key, transpose, dtype))
         if v is None:
             w = self._w[key]
@@ -1771,7 +1771,7 @@ class DiffusionModule(_KeyedWeights):
 
     def _w_tt_lp(self, key):
         """A DiT weight, transposed and rounded via bf16 on the host to `_dit_lp.w`."""
-        cache = self.__dict__.setdefault("_wc_dit_lp", {})
+        cache = self.__dict__.setdefault("_wc_dit_lp", _T.LazyWeights())
         v = cache.get(key)
         if v is None:
             v = ttnn.from_torch(self._w[key].t().contiguous().float().to(torch.bfloat16),
@@ -3936,7 +3936,7 @@ class Trunk(_KeyedWeights):
         self.C_Z = c_z or self._derive_c_z(model_state_dict) or self.C_Z
         self._msa_update_first = msa_update_first
         n_tri_heads = self.C_Z // self.TRI_HEAD_DIM
-        self._wc = {}  # cached device weights (upload once; reused every recycle cycle)
+        self._wc = _T.LazyWeights()  # cached device weights (upload once; reused every recycle cycle)
         ti_keys = ("linear_no_bias_sinit", "linear_no_bias_zinit1", "linear_no_bias_zinit2",
                    "linear_no_bias_token_bond", "relative_position_encoding")
         ti_sd = {k: v for k, v in self._w.items() if any(k.startswith(p) for p in ti_keys)}

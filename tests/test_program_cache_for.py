@@ -174,3 +174,21 @@ def test_a_fold_starts_with_the_last_folds_lazy_weight_copies_settled(evicting, 
 
 def test_resettled_keeps_the_container_shape():
     assert T._resettled([("a", None), ["b"]]) == [("a", None), ["b"]]
+
+
+def test_lazy_weights_settle_once_and_again_after_a_rebuild(evicting, monkeypatch):
+    # Protenix-v2 at 2048 on Wormhole: by-key weight uploads made mid-fold stayed between the next
+    # fold's activations (state/spd-b2ceil.md). A settled copy is left alone; a replaced one moves.
+    moved = []
+    monkeypatch.setattr(T, "_resettled", lambda v: moved.append(v) or ("low", v))
+    w = T.LazyWeights()
+    w["a"], w["b"] = "A", "B"
+    T.program_cache_for(None, CachingDevice(programs=0))
+    assert moved == ["A", "B"] and w == {"a": ("low", "A"), "b": ("low", "B")}
+    T.program_cache_for(None, CachingDevice(programs=0))
+    assert moved == ["A", "B"]
+    w["a"] = "A2"
+    assert T.settle_shape_keyed() == 1 and moved[-1] == "A2"
+    del w
+    T.settle_shape_keyed()
+    assert not T._LAZY_WEIGHTS

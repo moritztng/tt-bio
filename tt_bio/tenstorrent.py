@@ -8874,11 +8874,40 @@ def settle_shape_keyed() -> int:
     refused 150 MiB (state/spd-b2ceil.md). Between folds nothing else is live, so a re-upload lands
     each copy at the bottom of the heap, once; a settled copy is not touched again.
 
+    The Protenix-family modules' by-key weight uploads (`LazyWeights`) are the same thing and move
+    with them.
+
     Skipped on a device with a trace region: a captured trace has the old addresses baked in.
     """
     if _trace_region_size:
         return 0
-    return sum(t.settle_width_variants() for t in list(_TRIMULS))
+    live = [w for w in (r() for r in _LAZY_WEIGHTS) if w is not None]
+    _LAZY_WEIGHTS[:] = [weakref.ref(w) for w in live]
+    return sum(t.settle_width_variants() for t in list(_TRIMULS)) + sum(w.settle() for w in live)
+
+
+_LAZY_WEIGHTS: list = []   # weakrefs to every live LazyWeights
+
+
+class LazyWeights(dict):
+    """A module's device weights, uploaded on first use and kept while the model is resident.
+
+    First use is mid-fold, so each upload lands in the first hole above the live activations and
+    stays there, in the way of every later fold. `settle_shape_keyed` moves the ones built since
+    the last fold down beside the eager weights. Hand a cached tensor to an op, never store it
+    elsewhere: `settle` deallocates the old copy.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._settled: dict = {}   # key -> the tensor `settle` put there
+        _LAZY_WEIGHTS.append(weakref.ref(self))
+
+    def settle(self) -> int:
+        fresh = [k for k, v in self.items() if self._settled.get(k) is not v]
+        for k in fresh:
+            self[k] = self._settled[k] = _resettled(self[k])
+        return len(fresh)
 
 
 def _clear_programs(dev) -> None:
