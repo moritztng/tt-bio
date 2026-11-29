@@ -6,7 +6,7 @@
 // round-to-nearest-even of DST to bf16 ahead of a pack.
 #pragma once
 
-#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(WS_PACK_SILU) || defined(T1_PSIG)))
+#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(WS_PACK_SILU) || defined(T1_PSIG) || defined(T2_PSIG)))
 #include "llk_math_eltwise_unary_sfpu_params.h"
 #include "sfpi.h"
 
@@ -122,7 +122,7 @@ inline void _round_bf16_rne_() {
 }
 }  // namespace sfpu
 }  // namespace ckernel
-#endif  // TRISC_MATH, or TRISC_PACK under WS_PACK_SILU / T1_PSIG
+#endif  // TRISC_MATH, or TRISC_PACK under WS_PACK_SILU / T1_PSIG / T2_PSIG
 
 // V is the kernels' SIGPOLY compile-time arg: 1 the degree-8 polynomial, 2 the degree-6 one.
 template <uint32_t V = 1>
