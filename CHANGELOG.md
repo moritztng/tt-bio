@@ -6,6 +6,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
+  value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
+  on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
+  24.68 to 22.90 s in normal mode and from 23.21 to 21.29 s with `--fast`. Accuracy grades pass in both modes and
+  the 1920-token ceiling still folds. Protenix-v2 can opt in with `TT_BIO_LEVERS=+pwa_heads`; see
+  `docs/tuning-flags.md`.
 - **A host that serves several accounts from one worker can have the engine drop what it kept of the last
   input.** Some models keep state from one run for the next (RFD4-Proteina keeps a design's pair constant, on
   the host and on the card, for the next design of the same input). `tt_bio.account_state.drop_all()` frees
