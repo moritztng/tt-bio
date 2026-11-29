@@ -14002,14 +14002,14 @@ class AttentionPairBias(Module):
             )
         self.o_weight = self.torch_to_tt("proj_o.weight", transform=_relane(0),
                                           dtype=self.dtype)
-        self._cat_w = None
+        self._cat_w = LazyWeights()
 
     def _cat_weights(self):
         """`(g_weight, o_weight)` on the padded head lanes for the `apb_cat` lever, None when it does not
         apply. Re-laned once from the device copies the gate and output projection read (`enable_lowp`'s when
         set): exact for bf16 and fp32, so a bfp8 copy declines, as does a first call inside a trace capture
         (it would upload)."""
-        if self._cat_w is None:
+        if "w" not in self._cat_w:
             g_w, o_w = (self._lp[1]["g_weight"], self._lp[1]["o_weight"]) if self._lp else (self.g_weight, self.o_weight)
             if (self.atom_level or self._concat_heads or not (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf"))
                     or getattr(self, "padded_head_dim", self.head_dim) == self.head_dim
@@ -14018,8 +14018,8 @@ class AttentionPairBias(Module):
             wide = lambda w, ax: ttnn.from_torch(  # noqa: E731
                 _pad_head_lanes(ttnn.to_torch(w), self.n_heads, self.head_dim, self.padded_head_dim, ax),
                 dtype=w.dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
-            self._cat_w = (wide(g_w, -1), wide(o_w, 0))
-        return self._cat_w if lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf") else None
+            self._cat_w["w"] = (wide(g_w, -1), wide(o_w, 0))
+        return self._cat_w["w"] if lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf") else None
 
     def enable_lowp(self, lp: DitLowp):
         """`dit_mm16` / `dit_b8` on this token-level instance: its three linears read an `lp.act`
