@@ -9,6 +9,15 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 - **Device-resident RFD4-Proteina training (`--resident`, `--mesh`, `--dry-run`) beats NVIDIA DGX B200 on throughput per dollar on both one Blackhole chip and a full 32-chip Blackhole Galaxy.** On Blackhole, `--resident` is on by default with `--optimizer muon` (1.69 s/step mean and 1.58x throughput per dollar vs DGX B200 under upstream's Poisson(3) recycle schedule, 1.45 s/step at depth 2, 15.83 GB peak DRAM at crop 256, 1350 MHz; opt out with `--no-resident` or fall back to host AdamW with `--optimizer adamw`). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`, `2x4`, `4x4`, `8x4`, auto-selected when `--chips` matches a Galaxy mesh, with `--dp-cards` fallback on non-Galaxy boxes) runs 2D Ring CCL SPMD data parallelism at 1.75 s/step (18.30 examples/s, 1.53x throughput per dollar vs DGX B200, 69.1 ms sync, 0 B DRAM drift, 558/558 bit-identical consensus; 83.7 % scaling efficiency at depth 2). `--dry-run` reports measured Blackhole memory and timing tables without opening a device, invalid flag/mesh combinations refuse before launch, training tracks upstream's 2,000-step loss curve within 3.2 % running mean in float32 attention (exact loss parity at `8.2e-6` relative error), and inference/design outputs stay bit-identical (`0.000 A`) when gradients are off. See [`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own).
 
 ### Changed
+- **Batched RFD4-Proteina designs are 1.29x faster on Wormhole.** At batch sizes above one the triangle
+  contraction fell back to `ttnn.matmul`; it now runs on the same L1-resident kernel a single design uses. Four
+  336-token designs on one Wormhole chip at 1000 MHz take 23.28 s each instead of 30.06 s, so a batch of four is
+  now cheaper per design than one alone (27.84 s). Batched designs can differ from 0.48.0's for the same seed;
+  single designs are unchanged.
+- **A fleet design run batches by the cards it was given (`tt-bio design --chips N`).** With `--controller`, RFD4-Proteina
+  and PXDesign designs are split over N cards and each card batches its share, instead of one design a job
+  queueing behind the others. Without the flag a run uses the workers online, as before
+  ([details](docs/rfd4-design.md#many-designs-at-once)).
 - **A fleet keeps RFD4-Proteina designs on the cards that already hold the engine.** A worker holding the
   engine now reports it to the controller, so a design shard no longer lands on a card that has to rebuild the
   engine first (2.9 to 7.9 s on a Wormhole chip). `metrics.json` rows split that build (`load_s`) from the design
