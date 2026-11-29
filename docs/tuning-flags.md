@@ -919,6 +919,14 @@ Each was graded on its own and then all together, and only the combination that 
 `--fast` uses a larger set. `TT_BIO_LEVERS=none` runs the reference numerics; a comma list of names
 picks a set by hand (the names are listed in `tt_bio/tenstorrent.py`).
 
+On Wormhole a matmul that accumulates in an fp32 dest returns a few values per fold low by a power of
+two (0.25, 0.5, sometimes more). It is a hardware fault, Blackhole does not have it, and it affects the
+reference path as well as the normal set: one Protenix-v2 fold at 512 tokens had 105 such values on
+`TT_BIO_LEVERS=none` and 155 on the normal set. `TT_BIO_DEST_GUARD=1` removes them by adding one K tile
+at a time. It is off by default because it costs fold time (Protenix-v2 at 512 tokens: 167 to 179 s on
+the reference path, 79 to 122 s on the normal set, AICLK 1000) and the structures with and without it
+differ by less than two seeds do (1.6 to 1.9 A against 7 to 8 A, CA RMSD of the whole complex).
+
 **Accuracy: moves, inside the seed-to-seed spread.** On 11 post-cutoff complexes the same-seed top-pose
 deviation from the reference path has a median of 0.58 A on Wormhole (20 seeds, 220 pairs) and 0.55 A on
 Blackhole (4 seeds, 44 pairs), against a 0.60 A bar and a 0.75 to 0.76 A median between two seeds of the
