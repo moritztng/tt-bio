@@ -332,7 +332,11 @@ def main():
         P(f"Docking success (DockQ >= {SUCCESS}, top pose): {a.base} {succ_b}/{n} = {100 * succ_b / n:.1f} %, "
           f"{a.test} {succ_t}/{n} = {100 * succ_t / n:.1f} %.")
         pl_drop = {p: -per["plddt"][p] for p in per["plddt"]}
-        P(f"Per-complex mean pLDDT change: " + ", ".join(f"{p} {-v:+.3f}" for p, v in sorted(pl_drop.items())) + "\n")
+        P(f"Per-complex mean pLDDT change: " + ", ".join(f"{p} {-v:+.3f}" for p, v in sorted(pl_drop.items())))
+        P(f"Per-complex mean DockQ change: " + ", ".join(f"{p} {v:+.3f}" for p, v in sorted(per["dockq"].items())))
+        far = sorted(((rmsd(T[k]["top_ca"], B[k]["top_ca"]), k) for k in paired
+                      if T[k]["top_ca"] is not None and B[k]["top_ca"] is not None), reverse=True)[:3]
+        P("Largest same-seed pose deviations: " + ", ".join(f"{p} seed {s} {d:.2f} A" for d, (p, s) in far) + "\n")
 
         # Verdict.
         why = []
