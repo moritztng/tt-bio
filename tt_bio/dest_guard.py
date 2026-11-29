@@ -86,7 +86,7 @@ def _l1acc(ckc):
     return _L1ACC[key]
 
 
-def _bf16(ckc):
+def bf16_dest(ckc):
     """`ckc` with a bf16 dest."""
     key = (str(ckc.math_fidelity), bool(ckc.math_approx_mode), bool(getattr(ckc, "packer_l1_acc", False)),
            bool(getattr(ckc, "dst_full_sync_en", False)), "bf16")
@@ -158,7 +158,7 @@ def _rewrite(op, a, b, kw):
         # A batched weight (PairWeightedAveraging's head contraction) has no K block 1 program that is right:
         # the per-core one with packer_l1_acc was wrong all over on one chip of two (batched_probe r1, 11-29).
         # A bf16 dest does not have the fault and costs no wall; kw keeps core_grid.
-        return [dict(kw, compute_kernel_config=_bf16(kw["compute_kernel_config"]))]
+        return [dict(kw, compute_kernel_config=bf16_dest(kw["compute_kernel_config"]))]
     out = []
     for cap in _AUTO_CAPS:
         pc = _auto2d(a, b, cap)
