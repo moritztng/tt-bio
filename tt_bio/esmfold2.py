@@ -1807,7 +1807,8 @@ class OuterProductMean(Module):
             x = ttnn.multiply(x, mf)
         return ttnn.chunk(x, 2, dim=-1)
 
-    def __call__(self, m, recip_nvalid, mf=None):  # m [B,L,M,128]; recip_nvalid [B,L,L,1]; mf [B,L,M,1] or None
+    def __call__(self, m, pair, recip_nvalid, mf=None):  # m [B,L,M,128]; recip_nvalid [B,L,L,1]; mf [B,L,M,1] or None
+        """`pair += outer_product_mean(m)`, in place."""
         ck = self.compute_kernel_config
         B, L, M = m.shape[0], m.shape[1], m.shape[2]
         # The LayerNorm transient is a full [B,L,M,128] (2 GiB at L=1024, M=8192);
@@ -1845,8 +1846,10 @@ class OuterProductMean(Module):
         # blocked: 2048*L^2 bytes, 4.50 GiB at L=1536.
         from tt_bio import tenstorrent
         chunk = tenstorrent.pair_row_tile(L)
+        done = [0]  # rows already in `pair`: a block re-run after a refusal resumes here and adds no row twice
+        blocked = lambda n: self._row_blocked(pair, a, b2, recip_nvalid, L, M, n, rows, done)
         if chunk:
-            return self._row_blocked(a, b2, recip_nvalid, L, M, chunk, rows)
+            return blocked(chunk)
         # `pair_row_tile` returns 0 on a big grid, so Blackhole runs this op in a single
         # pass -- which was right at every size it was measured at and is not at 1536.
         # `_rows` builds a [B, Bl*32, L*32] product, quadratic in L with a 32x blow-up on
@@ -1863,18 +1866,35 @@ class OuterProductMean(Module):
         # After the refusal, never before it, so every size that fits keeps its single pass.
         # The try/refuse/halve/remember loop itself is `tenstorrent.row_block_after_refusal`,
         # shared with the pair transition rather than written out again here.
-        return tenstorrent.row_block_after_refusal(
-            _OPM_ROWS_REFUSED, L,
-            lambda: rows(a, b2, recip_nvalid, L, M),
-            lambda n: self._row_blocked(a, b2, recip_nvalid, L, M, n, rows),
-            rows=_opm_fallback_rows(L), tag="opm")
+        def single():
+            u = rows(a, b2, recip_nvalid, L, M)
+            ttnn.add_(pair, u)
+            ttnn.deallocate(u)
 
-    def _row_blocked(self, a, b2, recip_nvalid, L, M, chunk, rows):
-        """`rows` (one of the `_rows*` paths) over `chunk`-row blocks. A further refusal is the caller's to shrink."""
-        outs = [rows(a[:, s:min(s + chunk, L), :, :], b2,
-                           recip_nvalid[:, s:min(s + chunk, L), :, :], L, M)
-                for s in range(0, L, chunk)]
-        return ttnn.concat(outs, dim=1)
+        tenstorrent.row_block_after_refusal(_OPM_ROWS_REFUSED, L, single, blocked, rows=_opm_fallback_rows(L), tag="opm")
+
+    def _row_blocked(self, pair, a, b2, recip_nvalid, L, M, chunk, rows, done):
+        """`pair += rows(...)` (one of the `_rows*` paths) over `chunk`-row blocks. A further refusal is the caller's to shrink.
+
+        Each block is added into its rows of `pair` and freed (`tt_bio/pair_add.py`, the bytes `add_` writes).
+        Joining the blocks first needs every block and the whole update live beside `pair`: at 1664 tokens
+        with a 16,384-row MSA Wormhole refused that join, 1.42 GB with 11.8 of 12.5 GB allocated."""
+        from tt_bio import ops, pair_add
+        inplace = not ops.taping() and pair_add.ok(pair, pair)
+        outs = []
+        for s in range(done[0], L, chunk):
+            e = min(s + chunk, L)
+            u = rows(a[:, s:e, :, :], b2, recip_nvalid[:, s:e, :, :], L, M)
+            if inplace:
+                pair_add.add_rows(pair, u, s)
+                ttnn.deallocate(u)
+                done[0] = e
+            else:
+                outs.append(u)
+        if outs:
+            u = ttnn.concat(outs, dim=1)
+            ttnn.add_(pair, u)
+            ttnn.deallocate(u)
 
 
 class MSAPairWeightedAveraging(Module):
@@ -1942,9 +1962,7 @@ class MSAEncoderBlock(Module):
         ffn = self._ffns[name, False]
         if name == "msa_transition":
             return _msa_transition_residual(x, ffn)
-        u = ffn(x)
-        ttnn.add_(x, u)
-        ttnn.deallocate(u)
+        ffn.add_into(x)
         return x
 
     def __call__(self, m, pair, recip_nvalid, mf=None):
@@ -1952,16 +1970,14 @@ class MSAEncoderBlock(Module):
         # residual adds in place. A fresh sum is a third pair tensor beside the MSA: 3abq at 1536
         # with its MSA was refused the pair-transition sum, 1193803776 B against a 64.7 MiB/bank
         # largest block.
-        u = self.opm(m, recip_nvalid, mf)
-        ttnn.add_(pair, u)
-        ttnn.deallocate(u)
+        self.opm(m, pair, recip_nvalid, mf)
         if not self.is_final:
             m = self.mpwa(m, pair)  # residual included
             m = self._residual("msa_transition", m)
-        for f in (lambda z: self.tri_out(z, None), lambda z: self.tri_in(z, None)):
-            u = f(pair)
-            ttnn.add_(pair, u)
-            ttnn.deallocate(u)
+        # The trunk's form: a row-blocked update goes into the pair's rows, never a second pair beside it
+        # (1664 tokens with a 16,384-row MSA was refused that update on Wormhole, 118 MiB a bank with 177 free).
+        pair = self.tri_out(pair, None, add_to_input=True)
+        pair = self.tri_in(pair, None, add_to_input=True)
         return m, self._residual("pair_transition", pair)
 
 
