@@ -124,8 +124,9 @@ Walked on one j10glx02 chip up to 2048 with the alignment depth each model reads
 Boltz-2 at its 8192 default, RF3 drawing 1024 per recycle), every first failure above 1536 is a
 single pair-sized allocation that no free block on the chip can hold:
 
-- `boltz2` folds 1920 and fails at 2048 in the diffusion cache, one 3.0 GiB tensor with 55 % of
-  the chip free but no block large enough.
+- `boltz2` folds 1536 with a deep alignment and fails at 1920 in the diffusion cache, one 2.6 GiB
+  tensor with more than half the chip free but no block large enough. 1920 folded in earlier
+  releases and is being restored. Single-sequence it still folds.
 - `protenix-v1` folds 2048, the top of the ladder, since the diffusion transformer's pair bias
   waits on the host. Before that it failed at 2048 on that bias, with enough memory free but no
   block large enough.
