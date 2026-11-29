@@ -2688,43 +2688,21 @@ DIFFDOCK_GATE_SEED = 42
 DIFFDOCK_GATE_TIMEOUT_S = 2400
 
 
-def _diffdock_gate_rmsd(pose: Path, ref: Path) -> float:
-    """Symmetry-corrected heavy-atom RMSD, no minimisation: pose_eval.py's metric, one call."""
+def _diffdock_gate_mols(path: Path) -> list:
     from rdkit import Chem
-    from spyrmsd import rmsd as sprmsd
-    from spyrmsd.molecule import Molecule
-
-    def mol(p: Path):
-        m = Chem.RemoveHs(next(Chem.SDMolSupplier(str(p), sanitize=True, removeHs=True)))
-        mm = Molecule.from_rdkit(m)
-        mm.strip()
-        return mm
-
-    a, b = mol(pose), mol(ref)
-    return float(sprmsd.symmrmsd(a.coordinates, b.coordinates, a.atomicnums, b.atomicnums,
-                                 a.adjacency_matrix, b.adjacency_matrix, minimize=False))
+    return [m for m in Chem.SDMolSupplier(str(path), sanitize=True, removeHs=True) if m is not None]
 
 
-def _diffdock_gate_crystal_rmsd(pose: Path, cid: str) -> float:
-    """Minimum over every conformer in <id>_ligands.sdf, which is what upstream's evaluator does
-    for the PoseBusters set (datasets/pdbbind.py:392-402)."""
-    from rdkit import Chem
-    from spyrmsd import rmsd as sprmsd
-    from spyrmsd.molecule import Molecule
-
-    refs = [m for m in Chem.SDMolSupplier(str(DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf"),
-                                          sanitize=True, removeHs=True) if m is not None]
-    m = Chem.RemoveHs(next(Chem.SDMolSupplier(str(pose), sanitize=True, removeHs=True)))
-    mm = Molecule.from_rdkit(m)
-    mm.strip()
-    best = None
-    for r in refs:
-        mr = Molecule.from_rdkit(Chem.RemoveHs(r))
-        mr.strip()
-        d = float(sprmsd.symmrmsd(mm.coordinates, mr.coordinates, mm.atomicnums, mr.atomicnums,
-                                  mm.adjacency_matrix, mr.adjacency_matrix, minimize=False))
-        best = d if best is None else min(best, d)
-    return best
+def _diffdock_gate_rmsd(pose: Path, refs: Path) -> float:
+    """Symmetry-corrected heavy-atom RMSD, minimum over every molecule in `refs`: the grader
+    `pose_eval.py` runs over the whole PoseBusters set. `<id>_ligands.sdf` carries every crystal
+    copy and upstream's evaluator takes the minimum (datasets/pdbbind.py:392-402). A naive
+    atom-order fallback is an error here, it would grade the atom numbering."""
+    from tt_bio.diffdock.evaluate import best_symmetry_rmsd
+    rmsd, naive = best_symmetry_rmsd(_diffdock_gate_mols(refs), _diffdock_gate_mols(pose)[0])
+    if naive:
+        raise RuntimeError(f"spyrmsd fell back to the naive RMSD on {pose.name} vs {refs.name}")
+    return rmsd
 
 
 def _diffdock_gate_receptor(cid: str, work: Path) -> Path:
@@ -2781,7 +2759,8 @@ def run_diffdock_pose(keep: bool) -> dict:
             continue
         cell["vs_upstream_A"] = round(_diffdock_gate_rmsd(
             pose, DIFFDOCK_GATE_DATA / meta["pose"]), 4)
-        cell["crystal_A"] = round(_diffdock_gate_crystal_rmsd(pose, cid), 4)
+        cell["crystal_A"] = round(_diffdock_gate_rmsd(
+            pose, DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf"), 4)
         cell["over_floor"] = round(cell["vs_upstream_A"] / cell["floor_A"], 3)
         row["complexes"][cid] = cell
         row["n_docked"] += 1
