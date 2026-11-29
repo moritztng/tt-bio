@@ -1689,9 +1689,13 @@ def cmd_gate(args) -> int:
     _assert_full_model_coverage()
     models = args.model or DEFAULT_MODELS
     rows = []
+    against = getattr(args, "against", None)
+    ref_models = _reference_models(against) if against else ()
     for m in models:
         if m not in SPECS:
             sys.exit(f"unknown model {m!r}; choose from {', '.join(SPECS)}")
+        if m in ref_models:   # a model the reference lacks is seeded from this run below
+            _measure_reference(args, m)
         r = _run_measure(m)
         if r is None:
             # a measurement failure is itself a gate failure
@@ -1883,31 +1887,51 @@ def main() -> int:
             print(f"[{args.measure}] measurement error: {e}", file=sys.stderr)
             return 1
 
-    if args.against:
-        _measure_reference(args)
     return cmd_gate(args)
 
 
-def _measure_reference(args) -> None:
+def _reference_env(tree: Path) -> dict:
+    """This environment with the reference tree on PYTHONPATH in place of this one."""
+    return {**os.environ, "PYTHONPATH": os.pathsep.join(
+        [str(tree)] + [q for q in os.environ.get("PYTHONPATH", "").split(os.pathsep)
+                       if q and Path(q).resolve() != REPO_ROOT.resolve()])}
+
+
+def _reference_models(tree: Path) -> set:
+    """The models the reference tree's perf_regression.py can measure (its SPECS)."""
+    tree = tree.resolve()
+    code = ("import importlib.util, json, sys; s = importlib.util.spec_from_file_location('ref', sys.argv[1]); "
+            "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(list(m.SPECS)))")
+    p = subprocess.run([sys.executable, "-c", code, str(tree / "scripts" / "perf_regression.py")],
+                       cwd=tree, env=_reference_env(tree), capture_output=True, text=True)
+    if p.returncode:
+        sys.exit(f"GATE FAIL — cannot read the A/B reference's models in {tree}: {p.stderr.strip()[-400:]}")
+    return set(json.loads(p.stdout.strip().splitlines()[-1]))
+
+
+def _measure_reference(args, model: str | None = None) -> None:
     """Run the reference tree's own perf_regression.py with --update-baseline on this card, in
     this session and interpreter, then point the gate at the file it wrote. Its numbers land in
-    the reference tree's copy of docs/perf_baselines.json, never in this tree's."""
+    the reference tree's copy of docs/perf_baselines.json, never in this tree's.
+
+    The gate calls this once per `model`, right before it measures the same model in this tree.
+    Measuring the whole reference first put up to an hour between the two reads of a model, and on
+    a shared Galaxy host the load moved in between: rel-a532ec9ac read 12 structure models 6 to
+    16 % slow, three past the threshold, with the reference half at a load average of 7 and this
+    tree's half at 40 on 64 cores. Back to back, both reads see the same host."""
     global BASELINE_FILE
     tree = args.against.resolve()
     argv = [sys.executable, str(tree / "scripts" / "perf_regression.py"), "--update-baseline",
             "--allow-contended", "--note", f"A/B reference for {REPO_ROOT}, same card and session"]
-    for m in args.model or []:
+    for m in [model] if model else args.model or []:
         argv += ["--model", m]
-    print(f"A/B reference: {tree}", flush=True)
+    print(f"A/B reference: {tree}" + (f" ({model})" if model else ""), flush=True)
     # The reference is an older release whose save_baselines writes in place (v0.21.0 hit EACCES
     # on a deduplicated tree, gate rel-624358ec2): give it a private, writable copy first.
     ref_file = tree / "docs" / "perf_baselines.json"
     if ref_file.exists():
         _replace_text(ref_file, ref_file.read_text())
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
-        [str(tree)] + [q for q in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-                       if q and Path(q).resolve() != REPO_ROOT.resolve()])}
-    rc = subprocess.run(argv, cwd=tree, env=env).returncode
+    rc = subprocess.run(argv, cwd=tree, env=_reference_env(tree)).returncode
     if rc:
         sys.exit(f"GATE FAIL — the A/B reference run in {tree} exited {rc}")
     BASELINE_FILE = tree / "docs" / "perf_baselines.json"

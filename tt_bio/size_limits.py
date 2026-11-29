@@ -808,19 +808,22 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
     # --- No measured ceiling. Never refused. ---------------------------------------------------
     "boltz2": {
         "wormhole_b0": Ceiling(
-            residues=1536, pass_at=1536, fail_at=1920, binds=MEMORY, mechanism=FRAGMENTATION,
+            residues=1920, pass_at=1920, fail_at=2048, binds=MEMORY, mechanism=FRAGMENTATION,
             msa_rows=8192,
-            evidence="lowered from 1920 on 2026-11-29: tag 0.48.0 (92611ef18f) fails 1920 x 8192 "
-                     "rows in normal mode in the cold fold, one WH chip on .111, AICLK 1000 MHz "
-                     "(ws:spd-b2ceil, arm v-dn): the token-bias staging permute "
-                     "(tenstorrent.py _stage_token_bias) asks 225.0 MiB per bank against a "
-                     "201.7 MiB largest block with 595.7 MiB free. The a102dfb5c control still "
-                     "folds it, so this is a regression, and 1920 comes back when it folds twice "
-                     "in one process again. 1536 x 8192 folds twice in one process on main, "
-                     "340.9 s cold and 317.0 s warm in normal mode, 265.7 and 255.3 s under "
-                     "--fast, AICLK 1000 MHz (ws:spd-b2deeptop). Nothing between 1536 and 1920 "
-                     "was run with a deep alignment on 0.48.0. Single-sequence 1920 still folds "
-                     "twice in both modes (v-sn, v-sf). "
+            evidence="1920 x 8192 rows folds twice in one process again, 2026-11-29 on 7ab730de94, one WH "
+                     "chip on .111/.107, AICLK 1000 MHz in every fold (ws:spd-b2ceil): 541.7 s cold and "
+                     "540.9 s warm in normal mode (z-dn), 457.0 and 442.5 s under --fast (z-df), the "
+                     "same structure file from both folds of an arm. Single-sequence 1920: 491.7 s "
+                     "warm in normal mode (z-sn2), 407.7 and 401.9 s under --fast (z-sf2). 2048 x 8192 "
+                     "fails in the cold fold at the MSA module's scalar linear, 170.7 MiB a bank asked "
+                     "against a 158.3 MiB largest block with 351.3 MiB free (z-2048n). "
+                     "Tag 0.48.0 (92611ef18f) failed 1920 x 8192 in normal mode in the cold fold: the "
+                     "token-bias staging permute (tenstorrent.py _stage_token_bias) asked 225.0 MiB "
+                     "per bank against a 201.7 MiB largest block with 595.7 MiB free, and with that "
+                     "fixed the warm fold was refused 150-160 MiB because the triangle "
+                     "multiplications' lazily built weight copies sat in the middle of the heap. "
+                     "Staging now permutes two layers at a time (18.8 MiB a bank) and each fold "
+                     "starts with those copies settled beside the weights (settle_shape_keyed). "
                      "Before that: re-walked 2026-09-23 after the combos merge freed the trunk's staged inputs "
                      "before diffusion (ws:mgx-ceilings, perf/mgxceil, j10glx02 card 16, guard off, "
                      "--host_threads 2, apo CDK2 tiled with 8192 alignment rows). On a2a70b160 1792 "
