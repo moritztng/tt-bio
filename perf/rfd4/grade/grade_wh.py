@@ -43,7 +43,8 @@ def pull(work: pathlib.Path, cells):
     for c in cells:
         (work / c).mkdir(parents=True, exist_ok=True)
         subprocess.run(["rsync", "-a", "--prune-empty-dirs", "--include=*/", "--include=*.cif",
-                        "--include=runs.jsonl", "--include=done", "--exclude=*",
+                        "--include=runs.jsonl", "--include=done", "--include=aiclk.tsv",
+                        "--include=nodes.txt", "--exclude=*",
                         f"{BOX}:{REMOTE}/{c}/", f"{work}/{c}/"], check=True)
 
 
@@ -58,6 +59,32 @@ def lines(work: pathlib.Path, arm):
             r = json.loads(ln)
             if r.get("kind") == "warm" and r.get("phase") == "measure":
                 out[r["seed"]] = r  # a requeued cell reruns a seed; the last line is the one that finished
+    return out
+
+
+def clock(work: pathlib.Path, arm):
+    """AICLK sampled DURING the cell, per arm: the device node run_cell.sh opened, 0.5 s samples.
+
+    The measure lines in runs.jsonl carry no clock of their own on this path (only the cold load
+    line does), so a number quoted without this is a number without a clock. Wormhole on .108 runs
+    at 1000 MHz; the host is shared, so the loadavg beside each sample is reported too.
+    """
+    out = {}
+    for c in CELLS[arm]:
+        tsv, nodes = work / c / "cell/aiclk.tsv", work / c / "cell/nodes.txt"
+        if not tsv.exists() or not nodes.exists():
+            continue
+        want = {n.strip().split("/")[-1] for n in nodes.read_text().split() if n.strip()}
+        mhz, load = [], []
+        for ln in tsv.read_text().splitlines():
+            f = ln.split("\t")
+            if len(f) == 4 and f[1] in want and f[2].isdigit():
+                mhz.append(int(f[2]))
+                load.append(float(f[3]))
+        if mhz:
+            out[c] = {"node": sorted(want), "n_samples": len(mhz), "mhz_median": st.median(mhz),
+                      "mhz_min": min(mhz), "mhz_max": max(mhz),
+                      "host_loadavg_median": round(st.median(load), 2)}
     return out
 
 
@@ -138,8 +165,8 @@ def main():
     if not seeds:
         sys.exit("no reference batches pulled yet")
     report = {"seeds": seeds, "arms": {}}
-    print(f"reference: main at lane width 1, seeds {seeds}, "
-          f"AICLK median {sorted({l.get('aiclk_mhz') for l in ref_lines.values()})}")
+    report["ref_aiclk"] = clock(work, "ref")
+    print(f"reference: main at lane width 1, seeds {seeds}, AICLK {report['ref_aiclk']}")
 
     for arm in a.arms:
         arm_lines = lines(work, arm)
@@ -177,7 +204,7 @@ def main():
                  "identity_median": round(st.median(ident), 4) if ident else None,
                  "identity_floor_median": round(st.median(ident_fl), 4) if ident_fl else None,
                  "s_per_design": [round(arm_lines[s]["wall_s"] / arm_lines[s]["designs"], 3) for s in shared],
-                 "aiclk_mhz": sorted({arm_lines[s].get("aiclk_mhz") for s in shared}),
+                 "aiclk": clock(work, arm),
                  "rows": rows}
         # How to read the per-design numbers. RFD4 decides a discrete sequence as it denoises, so a
         # lever that moves numerics at all can flip those decisions: the pair is then the same draw
@@ -208,7 +235,9 @@ def main():
               f"{entry['seed_floor_median_a']} A | pairing {entry.get('pairing')} "
               f"(identity {entry.get('identity_median')} vs {entry.get('identity_floor_median')} "
               f"independent) | binder {entry.get('binder_grade', '-')} | "
-              f"{entry['s_per_design']} s a design at {entry['aiclk_mhz']} MHz")
+              f"{entry['s_per_design']} s a design at "
+              f"{[ (c, v['mhz_median'], v['mhz_min'], v['host_loadavg_median']) for c, v in entry['aiclk'].items() ]} "
+              f"(cell, median MHz, min MHz, host loadavg, sampled during the run)")
 
     (work / "grade.json").write_text(json.dumps(report, indent=1))
     print(f"\nwrote {work}/grade.json")
