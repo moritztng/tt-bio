@@ -6,7 +6,8 @@
 The shape is PairWeightedAveraging's head contraction (`_head_contract`): a is N(0, 1.2) values, b a softmax over K per
 output column (token weights), both rounded to bf16. `auto` is how tt-bio calls it (ttnn.matmul, core_grid = the
 main grid, ttnn picks the program); `autobf` the same with a bf16 dest; `rN` a MatmulMultiCoreReuse program with
-in0_block_w = N (`rfull` all of K), fp32 dest and packer L1 accumulation; `guard` the call as PairWeightedAveraging
+in0_block_w = N (`rfull` all of K), fp32 dest and packer L1 accumulation (NOT a remedy: r1 read rms 0.056 on .110 chip 20
+against 4.6e-4 on chip 10); `guard` the call as PairWeightedAveraging
 makes it (transpose_b, core_grid; `rNt` is rN with ttnn's own transpose_b) through `dest_guard`'s wrapper, with the guard's rewrite count in the cell. Wrong-pixel rule and timing as in site_probe.py.
 """
 import argparse, json, statistics, sys, time
