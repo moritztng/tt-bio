@@ -627,6 +627,8 @@ for i_in, (name, y) in enumerate(INPUTS):
             aiclk=clock(t0, t1, OPENED), arch=ARCH, nodes=OPENED, finite=finite, digest=digest, err=err,
             loadavg=[round(la0[0], 2), round(os.getloadavg()[0], 2)], programs=programs, jit_new=sum(jit_new.values()), jit_top=dict(sorted(jit_new.items(), key=lambda x: -x[1])[:12]),
             jit_cache=os.environ.get("TT_METAL_CACHE"), conf=LAST.get("conf"),
+            # PWA head-path calls the pwa_heads kernel served so far (0: lever off, or it declined every one)
+            pwa_kernel=T.PWA_KERNEL_STATS[0],
             metrics={k: metrics.get(k) for k in ("plddt", "ptm", "iptm", "msa_depth", "n_tokens", "confidence_score")
                      if k in metrics},
             samples_conf=[{k: v for k, v in r.items() if not isinstance(v, dict)} for r in metrics.get("all_runs", [])],
