@@ -984,7 +984,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_qkvf_h4",
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "apb_sdpa", "apb_qkvf",
-           "pwa_heads")
+           "pwa_heads", "pwa_mm_hifi3")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1001,7 +1001,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"pwa_heads", "trunk_trace", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"pwa_heads", "pwa_mm_hifi3", "trunk_trace", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -17927,6 +17927,15 @@ class PairWeightedAveraging(Module):
         """`vh` [H, M, T] against every head's token weights: [H, M, T], vh freed."""
         owned = not isinstance(ws, ttnn.Tensor)
         w = ttnn.concat(list(ws), dim=0) if owned else ws        # [H, T, T]
+        if lever("pwa_mm_hifi3"):
+            # HiFi4 with fp32 accumulation returns rare elements of this contraction low by 2^-k (0.125 to 0.5 on
+            # values of rms 0.05: 0 to 8 of 42 M elements a block, perf/spd_b2deep/pwa32_split.py mmdefect, WH);
+            # HiFi3 returns none and the same rms.
+            base = lin["compute_kernel_config"]
+            cfg = type(base)(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=base.math_approx_mode,
+                             fp32_dest_acc_en=base.fp32_dest_acc_en, packer_l1_acc=base.packer_l1_acc)
+            cfg.dst_full_sync_en, cfg.throttle_level = base.dst_full_sync_en, base.throttle_level
+            lin = dict(lin, compute_kernel_config=cfg)
         o = ttnn.matmul(vh, w, transpose_b=True, **lin)
         ttnn.deallocate(vh)
         if owned:

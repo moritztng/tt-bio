@@ -137,7 +137,7 @@ def unpadded(s):
     s("ln", lambda: (ttnn.deallocate(ttnn.layer_norm(mc, epsilon=1e-5, compute_kernel_config=ckc)), mc)[1])
     s("v", lambda m: proj(m, Wv))                                                  # [rows, T, H*hd]
     s("v_perm", lambda x: ttnn.reshape(ttnn.permute(x, (2, 0, 1)), (H, HD * rows, T)))
-    s("head_mm", lambda x: ttnn.matmul(x, W, transpose_b=True, **lin))
+    s("head_mm", lambda x: ttnn.matmul(x, W, transpose_b=True, **HEAD_LIN[0]))
     s("o_perm", lambda x: T_mod.permute_120(ttnn.reshape(x, (H * HD, rows, T))))   # [rows, T, H*hd]
     s("g", lambda x: (x, proj(mc, Wg)), keep=True)
     s("gate_mul", lambda xg: ttnn.multiply_(xg[0], xg[1], input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID]))
@@ -146,7 +146,7 @@ def unpadded(s):
 
 
 if not padded:
-    ARMS = [a for a in ARMS if a == "unpadded" or (a.startswith("kern") and a not in ("kern_tail", "kern_head"))]
+    ARMS = [a for a in ARMS if a.startswith("unpadded") or (a.startswith("kern") and a not in ("kern_tail", "kern_head"))]
 WvTh = [up(wv[:, h * HD:(h + 1) * HD].t().contiguous().unsqueeze(0).expand(ROWS, -1, -1).contiguous())
         for h in range(H)] if padded else None
 WgTh = [up(wg[:, h * HD:(h + 1) * HD].t().contiguous().unsqueeze(0).expand(ROWS, -1, -1).contiguous())
@@ -185,7 +185,7 @@ def kern(s, sig=1, head=True, rne=0):
         s("vT", lambda m: ttnn.matmul(WvT, m, **lin))
         s("v_outer", lambda v: ttnn.reshape(ttnn.permute(ttnn.reshape(v, (rows, H, HD, T)), (1, 0, 2, 3)),
                                             (H, rows * HD, T)))
-    s("head_mm", lambda v: ttnn.matmul(v, W, transpose_b=True, **lin))
+    s("head_mm", lambda v: ttnn.matmul(v, W, transpose_b=True, **HEAD_LIN[0]))
     s("tail", lambda o: PH.tail(mc, o, Xg, Xo, ckc, sig=sig, rne=rne))
     s("out_tWH", lambda x: ttnn.transpose(x, -2, -1))
 
@@ -197,7 +197,7 @@ def kern_head(s):
     if "x" not in KW:
         KW["x"] = [up(t) for t in PH.expand(wv, wg, wo, H, HD)]
     s("head", lambda: PH.head(mc, KW["x"][0], ckc))
-    s("head_mm", lambda v: ttnn.matmul(v, W, transpose_b=True, **lin))
+    s("head_mm", lambda v: ttnn.matmul(v, W, transpose_b=True, **HEAD_LIN[0]))
     s("o_outer", lambda o: ttnn.reshape(ttnn.permute(ttnn.reshape(o, (H, rows, HD, T)), (1, 0, 2, 3)),
                                         (rows, H * HD, T)))
     s("gT", lambda o: (o, ttnn.matmul(WgT, ttnn.transpose(mc, -2, -1), **lin)), keep=True)
@@ -207,12 +207,30 @@ def kern_head(s):
 
 
 KW = {}
+# The head contraction's config, swapped by the *_h3 arms: HiFi4 with fp32 accumulation drops rare elements by 2^-k
+# (mmdefect arm), HiFi3 does not.
+ckc3 = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
+                                        fp32_dest_acc_en=True, packer_l1_acc=True)
+HEAD_LIN = [lin]
+
+
+def h3(arm):
+    def run(s):
+        HEAD_LIN[0] = dict(lin, compute_kernel_config=ckc3)
+        try:
+            return arm(s)
+        finally:
+            HEAD_LIN[0] = lin
+    return run
+
+
 kern_s0, kern_p6, kern_f32, kern_nosig = (functools.partial(kern, sig=i) for i in (0, 2, 3, 4))
 kern_r1, kern_r2, kern_r3 = (functools.partial(kern, rne=i) for i in (1, 2, 3))
 kern_f32r3 = functools.partial(kern, sig=3, rne=3)
 kern_r4, kern_r7 = (functools.partial(kern, rne=i) for i in (4, 7))
 kern_f32r4 = functools.partial(kern, sig=3, rne=4)
 kern_tail = functools.partial(kern, head=False)
+kern_r4h3, unpadded_h3 = h3(kern_r4), h3(unpadded)
 phead_cg = lambda s: phead(s, lin)
 up2 = lambda x: up(x.t().contiguous())
 WvF, WgF, WoF = (up2(wv), up2(wg), up2(wo)) if padded else (None,) * 3                    # [256, 64] x2, [64, 256]
