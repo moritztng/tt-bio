@@ -17718,6 +17718,14 @@ class PairWeightedAveraging(Module):
         self.g_weight = self.torch_to_tt("proj_g.weight")
         self.z_weight = self.torch_to_tt("proj_z.weight")
         self.o_weight = self.torch_to_tt("proj_o.weight")
+        # pwa_heads' weights, uploaded with the build: a tensor first uploaded inside a fold lands between the fold's
+        # tensors and stays there, and the second Boltz-2 1920 x 8,192 fold was refused a 2.0 GB MSA buffer with
+        # 4.7 GB free in pieces (largest free block 153 MB a bank against 168 MB needed).
+        self._kern_w = None
+        if lever_built("pwa_heads") and 32 % head_dim == 0:
+            w = _pwa_heads.expand(*(self.weights[f"proj_{k}.weight"].t() for k in "mgo"), n_heads, head_dim)
+            self._kern_w = tuple(ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=self.device,
+                                                 dtype=_dtype(ttnn.bfloat16)) for x in w)
 
     def _z_heads(self, z, attn_mask):
         """PWA's pair half: `(release, token_weight, token_weights)`, the per-head and all-head
@@ -17918,19 +17926,9 @@ class PairWeightedAveraging(Module):
         kernels decline (the first block decides, so a block list is all or nothing)."""
         H, hd = self.n_heads, self.head_dim
         rows, T, cm = (int(d) for d in mc.shape)
-        if 32 % hd or T % 32 or cm % 32:
+        if self._kern_w is None or T % 32 or cm % 32:
             return None
-        cached = getattr(self, "_kern_w", None)
-        if cached is None or cached[0] != _device_generation:
-            try:
-                w = _pwa_heads.expand(self.weights["proj_m.weight"].t(), self.weights["proj_g.weight"].t(),
-                                      self.weights["proj_o.weight"].t(), H, hd)
-            except KeyError:
-                return None
-            dt = _dtype(ttnn.bfloat16)
-            cached = self._kern_w = (_device_generation, tuple(
-                ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt) for x in w))
-        wv, wg, wo = cached[1]
+        wv, wg, wo = self._kern_w
         lin = dict(compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
         # Row blocks keep the contraction's operand, [heads, rows*head_dim, T], under the depth budget.
         blk = max(32, PWA_DEPTH_BUDGET_BYTES // (T * H * hd * 2) // 32 * 32)
