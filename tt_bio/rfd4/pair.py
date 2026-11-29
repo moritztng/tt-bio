@@ -41,6 +41,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .. import account_state
+
 #: The pair features a sampler step changes. Everything else in `feats_pair_repr` is read off the
 #: featurized input, which is the same on every step of a design.
 STEP_FEATURE = "XtBBCAPairwiseDistancesPairFeat"
@@ -150,6 +152,11 @@ class PairSplit:
         self._sq = torch.stack([torch.ones_like(w2), w2], 1)  # [pair, 2]
         self._wsq = torch.stack([(w * w).sum(-1), (w * w * w2).sum(-1)])  # [2, nbins]
         self._kept = None  # (the batch it was built from, its PairConstant)
+        account_state.register(self.drop)
+
+    def drop(self):
+        """Forget the kept design: its input belongs to one account (`tt_bio.account_state`)."""
+        self._kept = None
 
     #: Project and scale a batch of identical constant rows once (`constant`).
     DEDUP = True
@@ -283,6 +290,7 @@ class PairOnCard:
         self.table = ttnn.from_torch(split.w_step.float().contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
                                      dtype=ttnn.float32)
         self._const = None  # (host PairConstant, npad, its padded projection on the card)
+        account_state.register(self.release)
 
     def _constant(self, c: PairConstant, npad: int):
         """The design's constant projection on the card, uploaded on its first step only."""

@@ -14,6 +14,7 @@ from functools import lru_cache, partial, wraps
 from types import BuiltinFunctionType, FunctionType, MappingProxyType, MethodType, ModuleType
 
 from . import ops
+from . import account_state
 from . import back_ln as _back_ln
 from . import reblock_permute as _reblock
 from . import triatt_qkv as _triatt_qkv
@@ -17035,10 +17036,16 @@ class AdaLN(Module):
         # Kept apart so a reset can free the pair without touching the caller's `s`.
         self._s_memo = None
         self._s_memo_src = None
+        account_state.register(self.drop)
         self.s_norm_weight = self.torch_to_tt("s_norm.weight", dtype=dtype)
         self.s_scale_weight = self.torch_to_tt("s_scale.weight", dtype=dtype)
         self.s_scale_bias = self.torch_to_tt("s_scale.bias", dtype=dtype)
         self.s_bias_weight = self.torch_to_tt("s_bias.weight", dtype=dtype)
+
+    def drop(self):
+        """Free the memo, a projection of the last input's conditioning (`tt_bio.account_state`)."""
+        account_state.free(*(self._s_memo or ()))
+        self._s_memo = self._s_memo_src = None
 
     def s_terms(self, s: ttnn.Tensor, large_seq_len: bool = False):
         """``(s_scale, s_bias)``: the conditioning half, a pure function of ``s``.
@@ -17320,6 +17327,7 @@ class DiffusionTransformerLayer(Module):
         # before. tt-bio's wrapper path clears this in `reset_static_cache`; RF3 uses the
         # raw modules and never reaches it.
         self._s_o_src = None
+        account_state.register(self.drop)
         self.adaln = AdaLN(
             atom_level, self.scope("adaln"), compute_kernel_config
         )
@@ -17344,6 +17352,11 @@ class DiffusionTransformerLayer(Module):
             compute_kernel_config,
             a_to_b_gate=a_to_b_gate,
         )
+
+    def drop(self):
+        """Free the kept output gate, a projection of the last input's conditioning (`tt_bio.account_state`)."""
+        account_state.free(self.s_o)
+        self.s_o = self._s_o_src = None
 
     def __call__(
         self,
@@ -19386,6 +19399,8 @@ class TorchWrapper(nn.Module):
         self.tt_device = get_device()
         self._runtime_cache = {}
         self._first_forward_pass = True
+        # What a model keeps between forwards (static caches, a capture's input buffers) is the last input's.
+        account_state.register(self.reset_static_cache)
         kernel_cls = (
             ttnn.types.WormholeComputeKernelConfig
             if self.tt_device.arch() == ttnn.Arch.WORMHOLE_B0

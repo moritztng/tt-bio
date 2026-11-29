@@ -6,6 +6,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **A host that serves several accounts from one worker can have the engine drop what it kept of the last
+  input.** Some models keep state from one run for the next (RFD4-Proteina keeps a design's pair constant, on
+  the host and on the card, for the next design of the same input). `tt_bio.account_state.drop_all()` frees
+  all of it, device tensors included; the next run of the same input rebuilds it and gives the same result.
 - **A fleet keeps RFD4-Proteina designs on the cards that already hold the engine.** A worker holding the
   engine now reports it to the controller, so a design shard no longer lands on a card that has to rebuild the
   engine first (2.9 to 7.9 s on a Wormhole chip). `metrics.json` rows split that build (`load_s`) from the design
