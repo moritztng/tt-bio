@@ -421,7 +421,9 @@ class OF3AtomTransformer(Module):
             if sup:
                 bias, q_terms, k_terms = sup[b]
                 a_qn = self.adaln_q[b](x, s, s_terms=q_terms or None)
-                a_kn = self.adaln_k[b](x, s, s_terms=k_terms or None)
+                # A pad atom is a zero key and value, like the frame rows around the atoms: the
+                # fold then cannot depend on what the padding holds (linear_kv has no bias).
+                a_kn = ttnn.multiply_(self.adaln_k[b](x, s, s_terms=k_terms or None), atom_mask_col)
                 o = self._attend_superset(a_qn, a_kn, apb, bias, NP, nb, mc)
                 ttnn.deallocate(a_kn)
                 o = ttnn.multiply(o, self._lin(a_qn, apb + "mha.linear_g.weight", memory_config=mc),
