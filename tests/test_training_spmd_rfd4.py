@@ -1408,11 +1408,11 @@ def test_device_winner_glue_forward_backward_parity_and_no_leaks(monkeypatch):
 
 def test_rfd4_run_spmd_trace_region_size_at_least_512mib():
     """Guard against D110 trace_region_size overflow (258.45 MiB > 256 MiB caused refused=1 on step 5)."""
-    import re
+    from tt_bio.tenstorrent import TRACE_REGIONS
 
     src = Path("tt_bio/train/rfd4_run.py").read_text()
-    m = re.search(r"trace_region_size=\((\d+)\s*<<\s*20\)", src)
-    assert m is not None and int(m.group(1)) >= 512
+    assert 'trace="rfd4_spmd"' in src
+    assert TRACE_REGIONS["rfd4_spmd"]["blackhole"] >= 512 << 20
 
 
 def test_make_rfd4_refold_hook_in_place_refreshes_t1_wgo16(monkeypatch):

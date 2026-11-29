@@ -17,6 +17,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SHIPPED = [ROOT / "tt_bio", ROOT / "scripts"]
 WORMHOLE_BANK = 1073741792   # bytes per DRAM bank on a Wormhole chip, measured on j10glx02
+BLACKHOLE_BANK = 4278190016  # bytes per DRAM bank on a Blackhole chip (8 banks x 3.984 GiB)
+BANK = {"wormhole_b0": WORMHOLE_BANK, "blackhole": BLACKHOLE_BANK}
+BLACKHOLE_ONLY = {"rfd4_spmd"}   # captures whose command refuses a Wormhole host
 
 # Every file that begins a ttnn trace capture, and the TRACE_REGIONS entry that sizes it.
 CAPTURE_SITES = {
@@ -31,6 +34,7 @@ CAPTURE_SITES = {
     "tt_bio/saprot.py": "saprot",
     "tt_bio/rfd4/trunk.py": "rfd4",
     "tt_bio/diffdock/capture.py": "diffdock",
+    "tt_bio/train/spmd_trace.py": "rfd4_spmd",
 }
 
 
@@ -127,12 +131,14 @@ def test_every_capture_site_is_sized():
 def test_no_entry_can_eat_a_bank():
     """A quarter of a Wormhole bank at most, on every arch: the region is taken from every bank,
     so anything near the bank size starves the model and at the bank size wedges the chip.
-    The largest entry, ESMC's eight live traces on Wormhole, is 221 MiB."""
+    The largest entry, ESMC's eight live traces on Wormhole, is 221 MiB. A capture that only
+    runs on Blackhole has no Wormhole entry and is held to a quarter of a Blackhole bank."""
     from tt_bio.tenstorrent import TRACE_REGIONS
     for cap, per_arch in TRACE_REGIONS.items():
-        assert set(per_arch) == {"wormhole_b0", "blackhole"}, (cap, sorted(per_arch))
+        only_bh = cap in BLACKHOLE_ONLY
+        assert set(per_arch) == ({"blackhole"} if only_bh else set(BANK)), (cap, sorted(per_arch))
         for arch, n in per_arch.items():
-            assert 0 < n <= WORMHOLE_BANK // 4, (cap, arch, n)
+            assert 0 < n <= (BLACKHOLE_BANK if only_bh else WORMHOLE_BANK) // 4, (cap, arch, n)
             assert n % (1 << 20) == 0, (cap, arch, n)
 
 
