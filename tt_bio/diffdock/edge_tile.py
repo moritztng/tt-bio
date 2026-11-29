@@ -39,7 +39,19 @@ from dataclasses import dataclass, field
 import torch
 from torch import Tensor
 
+from tt_bio.diffdock.conv import blocks
+
 TILE = 32
+
+
+def per_block(fn, x, cut=blocks):
+    """*fn* over the rows of *x* in power-of-two blocks (:func:`~tt_bio.diffdock.conv.blocks`),
+    stacked. A matmul, linear or embedding kernel is compiled per row count, so this is how
+    one is run on an axis of any length from a closed set of kernels."""
+    import ttnn
+    n = int(x.shape[0])
+    parts = [fn(x if k == n else x[a:a + k, :]) for a, k in cut(n)]
+    return parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=0)
 LIST_BYTES = 1024  # compute.cpp schedule lists: TRISC0 has ~2 KB for them and its stack
 
 
@@ -407,6 +419,8 @@ class DeviceEdgeTile:
             cbs += [cb(i, n, cr, f32, tf) if wide else cb(i, n, cr) for i, (n, wide) in pages.items()]
         return kernels, cbs
 
+    row_keyed = False     # the kernel reads its row count at run time
+
     def __call__(self, edge_attr, x1, sh, h=None):
         """TILE bf16 or fp32 inputs ``[E, *]`` (E a multiple of 32) -> fp32 ``[E, out_pad]``.
 
@@ -416,10 +430,11 @@ class DeviceEdgeTile:
         bf = ttnn.bfloat16
         E = int(x1.shape[0])
         cast = lambda t: t if t.dtype == bf else ttnn.typecast(t, bf)
-        h = (ttnn.relu(ttnn.linear(cast(edge_attr), self.w1, bias=self.b1, dtype=bf))
+        h = (ttnn.relu(per_block(lambda t: ttnn.linear(t, self.w1, bias=self.b1, dtype=bf),
+                                 cast(edge_attr)))
              if h is None else cast(h))
         a = cast(x1)
-        b = ttnn.matmul(cast(sh), self.erep, dtype=bf)
+        b = per_block(lambda t: ttnn.matmul(t, self.erep, dtype=bf), cast(sh))
         out = ttnn.empty(ttnn.Shape([E, self.out_w]), ttnn.float32, ttnn.TILE_LAYOUT,
                          self.device, ttnn.DRAM_MEMORY_CONFIG)
         key = E // TILE

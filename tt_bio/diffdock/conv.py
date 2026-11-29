@@ -149,26 +149,35 @@ def bucket(n: int, multiple: int = 32, bits: int | None = None) -> int:
     return (-(-tiles >> shift) << shift) * multiple
 
 
-BLOCK_CAP = 512
+BLOCK_CAP = 2048
+NODE_CAP = 256
 
 
-def blocks(n: int, multiple: int = 32) -> list[tuple[int, int]]:
+def blocks(n: int, multiple: int = 32, cap: int | None = None) -> list[tuple[int, int]]:
     """``(start, rows)`` ranges cutting an *n*-row axis into power-of-two tile counts, largest
     first.
 
     A matmul run per block is keyed on a power of two whatever the axis length, so the kernels
     any complex needs are one small closed set. On the :func:`bucket` grid an axis has at most
-    ``GRID_BITS`` blocks. ``BLOCK_CAP`` tiles, when set, is the largest block: a longer axis
-    repeats it, so the set stops growing with the complex.
+    ``GRID_BITS`` blocks. *cap* tiles (``BLOCK_CAP`` unless given), when set, is the largest
+    block: a longer axis repeats it, so the set stops growing with the complex.
     """
+    cap = BLOCK_CAP if cap is None else cap
     tiles, lo, out = n // multiple, 0, []
     while tiles:
         size = 1 << tiles.bit_length() - 1
-        if BLOCK_CAP:
-            size = min(size, BLOCK_CAP)
+        if cap:
+            size = min(size, cap)
         out.append((lo, size * multiple))
         lo, tiles = lo + size * multiple, tiles - size
     return out
+
+
+def node_blocks(n: int) -> list[tuple[int, int]]:
+    """:func:`blocks` of a node axis. The dense scatter is a ``[node block, edge block]``
+    matmul, so its largest piece is the product of the two caps: ``NODE_CAP`` keeps that a
+    size a card holds, which is what lets a warm pass run every pair once."""
+    return blocks(n, cap=NODE_CAP)
 
 
 def pad_nodes(x: Tensor, n_padded: int) -> Tensor:

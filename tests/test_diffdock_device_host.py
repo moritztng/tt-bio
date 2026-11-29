@@ -91,6 +91,7 @@ def test_warm_asks_for_every_matmul_a_capped_graph_can(host_ttnn, monkeypatch, n
     from tt_bio.diffdock import conv
     from tt_bio.diffdock.device import DeviceConvLayer, to_device
     monkeypatch.setattr(conv, "BLOCK_CAP", 4)
+    monkeypatch.setattr(conv, "NODE_CAP", 4)
     seen = set()
 
     def spy(name):

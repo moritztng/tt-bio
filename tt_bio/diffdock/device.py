@@ -32,7 +32,8 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from tt_bio.diffdock.conv import blocks, bucket
+from tt_bio.diffdock.conv import blocks, bucket, node_blocks
+from tt_bio.diffdock.edge_tile import per_block
 from tt_bio.diffdock.tensor_product import FullyConnectedTensorProduct
 
 TILE = 32
@@ -174,6 +175,8 @@ class DeviceEdgeTP:
             math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
             fp32_dest_acc_en=True, packer_l1_acc=True)
 
+    row_keyed = True      # every op is a matmul, compiled per row count
+
     def __call__(self, edge_attr, x1, x2, h=None):
         """*h*, when given, is the FC block's hidden layer already built (``[E, pad32(hidden)]``)
         and *edge_attr* is not read."""
@@ -230,8 +233,10 @@ def to_device(device, x: Tensor, dtype=None):
                            device=device)
 
 
-def gather_rows(table, idx, n: int, slices: int = 3):
-    """``table[idx]`` for a TILE ``[N, d]`` table and a ``[1, n]`` uint32 row index.
+def gather_rows(table, idx, slices: int = 3):
+    """``table[idx]`` for a TILE ``[N, d]`` table. *idx* is a list of ``(index, n)`` row blocks,
+    each a ``[1, n]`` uint32 row index: one embedding per block (its kernel is compiled per
+    row count), stacked, so the table is split once however many blocks read it.
 
     ``ttnn.embedding`` only takes a bf16 table. A bf16 table goes straight through; a float32
     one is split into bf16 *slices*, ``hi + mid + lo``, each the rounding of what the ones
@@ -240,17 +245,20 @@ def gather_rows(table, idx, n: int, slices: int = 3):
     the card, so a table the previous layer produced never leaves it.
     """
     import ttnn
-    bf, rm = ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT
+    bf, d = ttnn.bfloat16, table.shape[-1]
+
+    def take(part):
+        part = ttnn.to_layout(part, ttnn.ROW_MAJOR_LAYOUT)
+        return _stack(ttnn.reshape(ttnn.embedding(i, part, layout=ttnn.TILE_LAYOUT), (n, d))
+                      for i, n in idx)
     if table.dtype == bf:
-        return ttnn.reshape(ttnn.embedding(idx, ttnn.to_layout(table, rm), layout=ttnn.TILE_LAYOUT),
-                            (n, table.shape[-1]))
+        return take(table)
     out, rest = None, table
     for k in range(slices):
         part = ttnn.typecast(rest, bf)
         if k < slices - 1:
             rest = ttnn.subtract(rest, ttnn.typecast(part, ttnn.float32))
-        got = ttnn.embedding(idx, ttnn.to_layout(part, rm), layout=ttnn.TILE_LAYOUT)
-        got = ttnn.typecast(ttnn.reshape(got, (n, table.shape[-1])), ttnn.float32)
+        got = ttnn.typecast(take(part), ttnn.float32)
         out = got if out is None else ttnn.add(out, got)
     return out
 
@@ -373,7 +381,7 @@ class DeviceConvLayer:
                     group.append((a, k, up(src), up(dst), [
                         ttnn.from_torch(S[b:b + m], dtype=exact01_dtype(self.device, self.dtype),
                                         layout=ttnn.TILE_LAYOUT, device=self.device)
-                        for b, m in blocks(g["n_out"])]))
+                        for b, m in node_blocks(g["n_out"])]))
                 out.append(group)
                 lo += n
             g[key] = out
@@ -407,12 +415,12 @@ class DeviceConvLayer:
     def gather(self, g, table, side: str, lo: int, n: int, idx=None):
         """Rows of *table* at the *side* (``src`` or ``dst``) node of edges ``[lo, lo + n)``.
 
-        A dense graph gathers through *idx* (:func:`gather_rows`). A pose graph multiplies each
-        block's one-pose 0/1 matrix into that pose's rows of the table, which rounds an fp32
-        table to bf16 as one slice does.
+        A dense graph gathers through *idx*, its row blocks (:func:`gather_rows`). A pose graph
+        multiplies each block's one-pose 0/1 matrix into that pose's rows of the table, which
+        rounds an fp32 table to bf16 as one slice does.
         """
         if "blocks" not in g:
-            return gather_rows(table, idx, n, self.slices)
+            return gather_rows(table, idx, self.slices)
         ttnn, P, d, parts = self.ttnn, g["P"], table.shape[-1], []
         for b in g["blocks"]:
             if not lo <= b["at"] < lo + n:
@@ -470,23 +478,23 @@ class DeviceConvLayer:
                                           min=float(torch.finfo(torch.float32).eps)))
 
     def _mm(self, x, w):
-        """``x @ w`` with the rows of *x* in power-of-two blocks (:func:`blocks`)."""
-        ttnn, n = self.ttnn, int(x.shape[0])
-        return _stack(ttnn.matmul(x if k == n else x[a:a + k, :], w, compute_kernel_config=self.ckc,
-                                  dtype=self.dtype) for a, k in blocks(n))
+        """``x @ w`` for node rows *x*, in power-of-two blocks (:func:`node_blocks`)."""
+        return per_block(lambda t: self.ttnn.matmul(t, w, compute_kernel_config=self.ckc,
+                                                    dtype=self.dtype), x, node_blocks)
 
     def warm(self, ns=None, graphs=None):
         """One pass over zeros with a block of every size on every row axis, so every kernel
         this layer can ask for is compiled. *ns* as in :meth:`__call__`. The edge groups share
         their shapes, so the first carries the blocks and the rest are one tile. *graphs* holds
-        the graph per group count across layers; the caller frees it. Needs
-        ``conv.BLOCK_CAP``: without a largest block the set of sizes has no end.
+        the graph per group count across layers; the caller frees it. Needs ``conv.BLOCK_CAP``
+        and ``conv.NODE_CAP``: without a largest block the set of sizes has no end.
         """
         from tt_bio.diffdock import conv
-        if not conv.BLOCK_CAP:
-            raise ValueError("no largest row block (conv.BLOCK_CAP), so no finite set to warm")
-        n, G = (2 * conv.BLOCK_CAP - 1) * TILE, len(self.tps)
-        sizes = [n] + [TILE] * (G - 1)
+        if not (conv.BLOCK_CAP and conv.NODE_CAP):
+            raise ValueError("no largest row block (conv.BLOCK_CAP, conv.NODE_CAP), so no finite "
+                             "set to warm")
+        n, G = (2 * conv.NODE_CAP - 1) * TILE, len(self.tps)
+        sizes = [(2 * conv.BLOCK_CAP - 1) * TILE] + [TILE] * (G - 1)
         E = sum(sizes)
         graphs = {} if graphs is None else graphs
         if G not in graphs:
@@ -524,15 +532,22 @@ class DeviceConvLayer:
                 w1a, w1s, w1d, b1 = self.fc1_split(ns)[gi]
                 at_src = self._mm(node_attr if out_attr is None else out_attr, w1s)
                 at_dst = self._mm(node_attr, w1d)
-            for a, k, src, dst, *_ in group:
-                rows = lambda t, at: t if k == t.shape[0] else t[at:at + k, :]
-                e, h = rows(ea, a), None
+            # A kernel compiled per row count runs per power-of-two block: the first FC layer,
+            # the gathers, the scatter and a gemm product. The tile kernel takes its row count
+            # at run time, so it and the eltwise ops around it run once over the edge group.
+            for span in ([[b] for b in group] if tp.row_keyed else [group]):
+                a, n = span[0][0], sum(b[1] for b in span)
+                cut = lambda t: [_rows(t, b[0] - a, b[1]) for b in span]
+                take = lambda table, side: self.gather(
+                    g, table, side, lo + a, n, [(b[2 + (side == "dst")], b[1]) for b in span])
+                e, h = _rows(ea, a, n), None
                 if ns is not None:
-                    h = ttnn.linear(e, w1a, bias=b1, compute_kernel_config=ckc, dtype=self.dtype)
-                    h = ttnn.add(h, self.gather(g, at_src, "src", lo + a, k, src))
-                    h = ttnn.relu(ttnn.add(h, self.gather(g, at_dst, "dst", lo + a, k, dst)))
-                msg = tp(e, self.gather(g, x1, "dst", lo + a, k, dst), rows(edge_sh, lo + a), h=h)
-                msgs.append(ttnn.multiply(msg, rows(edge_mask, lo + a)))
+                    h = _stack(ttnn.linear(x, w1a, bias=b1, compute_kernel_config=ckc,
+                                           dtype=self.dtype) for x in cut(e))
+                    h = ttnn.add(h, take(at_src, "src"))
+                    h = ttnn.relu(ttnn.add(h, take(at_dst, "dst")))
+                msg = tp(e, take(x1, "dst"), _rows(edge_sh, lo + a, n), h=h)
+                msgs += cut(ttnn.multiply(msg, _rows(edge_mask, lo + a, n)))
             lo += sizes[gi]
         s = self.scatter(g, msgs, sizes)
         if self.perm is not None:
@@ -547,6 +562,11 @@ class DeviceConvLayer:
                 res = ttnn.pad(res, [(0, 0), (0, self.out_pad - res.shape[-1])], value=0.0)
             out = ttnn.add(out, res)
         return out
+
+
+def _rows(t, at: int, n: int):
+    """Rows ``[at, at + n)`` of *t*, which is *t* itself when that is all of it."""
+    return t if n == t.shape[0] else t[at:at + n, :]
 
 
 def _stack(parts):

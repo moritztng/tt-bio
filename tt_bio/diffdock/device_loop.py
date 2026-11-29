@@ -331,7 +331,7 @@ def gather(table, idx, n: int):
     (`WH.md`), so every gather in the loop goes through it.
     """
     from .device import gather_rows
-    return gather_rows(table, idx, n)
+    return gather_rows(table, [(idx, n)])
 
 
 class EdgeGeometry:
