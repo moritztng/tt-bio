@@ -516,13 +516,25 @@ class OpenFold3(Module):
             representative = sample[aux["representative_atom_indices"].long()]
         n_tok = si_trunk.shape[0]
         vecs = _pae_bin_vectors(n_tok, aux.get("asym_id")) if _T.lever("conf_bins") else None
+        # A device trunk pair wider than the token count is the fold's bucketed pair: the head
+        # runs at that width behind its token mask and the readings are cut back below.
+        z_d = None if shared is None else shared.get("zij_trunk_d")
+        pad = 0 if z_d is None else int(z_d.shape[1]) - n_tok
+        rows = lambda t, k=1: torch.nn.functional.pad(t.float(), (0, 0) * (t.dim() - 1) + (0, pad * k))
+        atom_slots = aux["max_atom_per_token_mask"].float()
         out = self.confidence_head.forward(
-            si_input=si_input.float(), si_trunk=si_trunk.float(),
-            zij_trunk=None if zij_trunk is None else zij_trunk.float(), repr_x_pred=representative.float(),
-            max_atom_per_token_mask=aux["max_atom_per_token_mask"].float(),
+            si_input=rows(si_input), si_trunk=rows(si_trunk),
+            zij_trunk=None if zij_trunk is None else zij_trunk.float(), repr_x_pred=rows(representative),
+            max_atom_per_token_mask=rows(atom_slots, atom_slots.shape[0] // n_tok),
             use_zij_trunk_embedding=True, shared=shared,
+            token_mask=rows(torch.ones(n_tok)) if pad else None,
             bin_vectors=None if vecs is None else torch.stack(vecs, -1),
         )
+        if pad:
+            cut = {"si_conf": 1, "pae_logits": 2, "pde_logits": 2, "distogram_logits": 2,
+                   "zij_conf": 2, "pae_proj": 2, "pde_proj": 2}
+            out = {k: v if v is None or k not in cut else v[:n_tok] if cut[k] == 1
+                   else v[:n_tok, :n_tok] for k, v in out.items()}
         if "pae_proj" in out:
             # The pae / pde heads were reduced on the card: every reading below is softmax(pae)
             # times one bin vector, so the [N, N, 64] logits never cross.
@@ -614,13 +626,20 @@ class OpenFold3(Module):
         tok_pad = pad_amount(n_token, bucket_multiple("openfold3")) if bucket_enabled() else 0
         n_tok_trunk = n_token + tok_pad
         pair_mask_pad = attn_mask_pad = None
+        # The pair stays at the trunk's bucket through the sampler's pair branch and the
+        # confidence head when the sampler's own tile pad is the same width, so no pair op
+        # downstream of the trunk sees the exact token count: a length new to the card then
+        # reuses the bucket's compiled kernels instead of building its own.
+        pair_bucketed = bool(tok_pad) and n_tok_trunk == n_tok_pad
 
         s_input_d = ft(s_input.unsqueeze(0))
+        relpos_dev = None
         if isinstance(relpos, tuple):
             # derive_relpos_codes: the device expands the one-hots, the host keeps them only to pad.
-            relpos_dev = pair_lookup_device(*relpos, self.device)
+            if not pair_bucketed:
+                relpos_dev = pair_lookup_device(*relpos, self.device)
             relpos = relpos[1][relpos[0].long()] if tok_pad else None
-        else:
+        elif not pair_bucketed:
             relpos_dev = ft(relpos.unsqueeze(0))
         token_bonds_dev = ft(token_bonds.unsqueeze(0).unsqueeze(-1))
         if tok_pad:
@@ -650,20 +669,26 @@ class OpenFold3(Module):
                                           template_slots=template_slots,
                                           pair_mask=pair_mask_pad, attn_mask=attn_mask_pad)
         if tok_pad:
-            # Slice both trunk outputs back: the sampler wants them at the real n_token.
+            # The sampler's single branch wants s at the real n_token. The pair goes on at the
+            # bucket (`pair_bucketed`) with the padded relpos, or is sliced back like s.
             s_trunk_d = ttnn.slice(s_trunk_d, (0, 0, 0), (1, n_token, s_trunk_d.shape[2]))
-            z_trunk_d = ttnn.slice(z_trunk_d, (0, 0, 0, 0),
-                                   (1, n_token, n_token, z_trunk_d.shape[3]))
+            if pair_bucketed:
+                relpos_dev = relpos_t
+            else:
+                z_trunk_d = ttnn.slice(z_trunk_d, (0, 0, 0, 0),
+                                       (1, n_token, n_token, z_trunk_d.shape[3]))
+                ttnn.deallocate(relpos_t)
             # msa_d is NOT here: it stays on the host and the trunk's `msa_embed` uploads it,
             # whole or a depth chunk at a time, so it is never held across the trunk.
-            for t in (s_input_t, relpos_t, token_bonds_t, pair_mask_pad, attn_mask_pad):
+            for t in (s_input_t, token_bonds_t, pair_mask_pad, attn_mask_pad):
                 ttnn.deallocate(t)
         si_trunk_d = s_trunk_d
         zij_trunk_d = z_trunk_d
 
         si_input_dev = s_input_d
         n_tok = token_mask.shape[0]
-        pair_mask = (token_mask[:, None] * token_mask[None, :]).reshape(n_tok, n_tok, 1).unsqueeze(0)
+        tm_pair = F.pad(token_mask, (0, tok_pad)) if pair_bucketed else token_mask
+        pair_mask = (tm_pair[:, None] * tm_pair[None, :]).unsqueeze(-1).unsqueeze(0)
         tok_mask = token_mask.reshape(n_tok, 1).unsqueeze(0)
         pair_mask_dev, tok_mask_dev = ft(pair_mask), ft(tok_mask)
         tm_dev = ft(token_mask.reshape(1, n_tok))
@@ -706,6 +731,7 @@ class OpenFold3(Module):
             [r[3] for r in rollouts], t_l, c_tau_l,
             self.step_scale, progress_fn=progress_fn, max_parallel_samples=max_parallel_samples)
         del rollouts
+        ttnn.deallocate(relpos_dev)      # the sampler's pair branch was its last reader
         samples = []
         for sample_index, (x0, xf) in enumerate(zip(xl_init_devs, xl_final_devs)):
             xl_final = torch.Tensor(ttnn.to_torch(xf)).float().reshape(n_atom, 3)
