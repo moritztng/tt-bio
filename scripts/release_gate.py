@@ -2665,6 +2665,142 @@ def run_bc2_stack(keep: bool) -> dict:
     return row
 
 
+# DiffDock-L's parity leg: the pose a user receives, on the card, against upstream's own pose.
+# Three PoseBusters complexes spanning ligand size (10, 16 and 26 heavy atoms; 0, 3 and 6
+# rotatable bonds), docked at the shipped default recipe at seed 42, and each rank-1 pose
+# compared with upstream DiffDock-L's rank-1 pose at the same seed by the symmetry-corrected
+# RMSD `scripts/diffdock_port/pose_eval.py` grades the whole PoseBusters set with.
+#
+# The reference is upstream's float run, committed (tests/data/diffdock_gate/, produced once by
+# scripts/diffdock_port/gate_reference.py on pc CPU), never another port form: a CPU dock is
+# ~20 minutes a complex, so the gate cannot re-run it and must not substitute the port's own
+# host path for it.
+#
+# The bar is the one QUALITY.md states for a pose-level reading: the device must sit no further
+# from upstream's pose than upstream sits from ITSELF when only its seed changes (seed 42 vs 43,
+# same recipe, same box, measured per complex and committed beside the pose). DiffDock is a
+# generative sampler, so an absolute Angstrom bar would grade the sampler's own spread; this
+# grades drift against it. The rank-1 distance to the crystal ligand rides along in the detail
+# next to upstream's, as the number a reader actually recognises -- it is reported, not gated,
+# because at n=3 it is the sampler's variance, not an accuracy measurement.
+DIFFDOCK_GATE_DATA = REPO_ROOT / "tests" / "data" / "diffdock_gate"
+DIFFDOCK_GATE_SEED = 42
+DIFFDOCK_GATE_TIMEOUT_S = 2400
+
+
+def _diffdock_gate_rmsd(pose: Path, ref: Path) -> float:
+    """Symmetry-corrected heavy-atom RMSD, no minimisation: pose_eval.py's metric, one call."""
+    from rdkit import Chem
+    from spyrmsd import rmsd as sprmsd
+    from spyrmsd.molecule import Molecule
+
+    def mol(p: Path):
+        m = Chem.RemoveHs(next(Chem.SDMolSupplier(str(p), sanitize=True, removeHs=True)))
+        mm = Molecule.from_rdkit(m)
+        mm.strip()
+        return mm
+
+    a, b = mol(pose), mol(ref)
+    return float(sprmsd.symmrmsd(a.coordinates, b.coordinates, a.atomicnums, b.atomicnums,
+                                 a.adjacency_matrix, b.adjacency_matrix, minimize=False))
+
+
+def _diffdock_gate_crystal_rmsd(pose: Path, cid: str) -> float:
+    """Minimum over every conformer in <id>_ligands.sdf, which is what upstream's evaluator does
+    for the PoseBusters set (datasets/pdbbind.py:392-402)."""
+    from rdkit import Chem
+    from spyrmsd import rmsd as sprmsd
+    from spyrmsd.molecule import Molecule
+
+    refs = [m for m in Chem.SDMolSupplier(str(DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf"),
+                                          sanitize=True, removeHs=True) if m is not None]
+    m = Chem.RemoveHs(next(Chem.SDMolSupplier(str(pose), sanitize=True, removeHs=True)))
+    mm = Molecule.from_rdkit(m)
+    mm.strip()
+    best = None
+    for r in refs:
+        mr = Molecule.from_rdkit(Chem.RemoveHs(r))
+        mr.strip()
+        d = float(sprmsd.symmrmsd(mm.coordinates, mr.coordinates, mm.atomicnums, mr.atomicnums,
+                                  mm.adjacency_matrix, mr.adjacency_matrix, minimize=False))
+        best = d if best is None else min(best, d)
+    return best
+
+
+def _diffdock_gate_receptor(cid: str, work: Path) -> Path:
+    """The committed receptor is gzipped (2.4 MB of PDB for the three, 0.6 MB compressed)."""
+    import gzip
+    out = work / f"{cid}_protein.pdb"
+    with gzip.open(DIFFDOCK_GATE_DATA / cid / f"{cid}_protein.pdb.gz", "rb") as f:
+        out.write_bytes(f.read())
+    return out
+
+
+def _diffdock_gate_smiles(cid: str) -> str:
+    """Upstream's own input for the PoseBusters set is the ligand's SMILES, re-embedded by RDKit;
+    both sides start from the crystal SDF's SMILES, so the ligand input is shared (D-dfd-7)."""
+    from rdkit import Chem
+    m = next(Chem.SDMolSupplier(str(DIFFDOCK_GATE_DATA / cid / f"{cid}_ligand.sdf"),
+                                sanitize=True, removeHs=True))
+    return Chem.MolToSmiles(Chem.RemoveHs(m))
+
+
+def run_diffdock_pose(keep: bool) -> dict:
+    """Dock the gate's three complexes on the card and grade each rank-1 pose against upstream's
+    committed pose, under that complex's upstream seed floor. Returns a row."""
+    ref_path = DIFFDOCK_GATE_DATA / "reference.json"
+    row = {"model": "diffdock", "seconds": None, "complexes": {}, "n_docked": 0,
+           "worst_over_floor": None, "gate": False, "error": None}
+    if not ref_path.is_file():
+        row["error"] = f"no committed upstream reference at {_rel_to_repo(ref_path)}"
+        return row
+    ref = json.loads(ref_path.read_text())
+    work = RUN_DIR / "perf" / "diffdock" / "gate_parity"
+    if work.exists():
+        shutil.rmtree(work)   # a previous run's poses here would be graded as this one's
+    work.mkdir(parents=True, exist_ok=True)
+    ids = sorted(ref["complexes"])
+    print(f"\n{'='*70}\n[diffdock] rank-1 pose vs upstream DiffDock-L at seed "
+          f"{DIFFDOCK_GATE_SEED}, {len(ids)} PoseBusters complexes, bar: each within that "
+          f"complex's upstream seed floor\n{'='*70}", flush=True)
+    t0 = time.monotonic()
+    for cid in ids:
+        meta = ref["complexes"][cid]
+        out = work / cid
+        cmd = [sys.executable, "-m", "tt_bio.main", "dock", str(_diffdock_gate_receptor(cid, work)),
+               "--ligand", _diffdock_gate_smiles(cid), "--name", cid, "--out_dir", str(out),
+               "--seed", str(DIFFDOCK_GATE_SEED)]
+        rc, timed_out = _run_fold(cmd, DIFFDOCK_GATE_TIMEOUT_S, cwd=REPO_ROOT)
+        cell = {"floor_A": meta["upstream_seed_floor_A"],
+                "upstream_crystal_A": meta["upstream_rank1_crystal_A"]}
+        pose = out / cid / "rank1.sdf"
+        if timed_out or not pose.is_file() or pose.stat().st_size == 0:
+            cell["error"] = (f"dock timed out after {DIFFDOCK_GATE_TIMEOUT_S}s" if timed_out
+                             else f"dock exited {rc} and wrote no rank-1 pose")
+            row["complexes"][cid] = cell
+            continue
+        cell["vs_upstream_A"] = round(_diffdock_gate_rmsd(
+            pose, DIFFDOCK_GATE_DATA / meta["pose"]), 4)
+        cell["crystal_A"] = round(_diffdock_gate_crystal_rmsd(pose, cid), 4)
+        cell["over_floor"] = round(cell["vs_upstream_A"] / cell["floor_A"], 3)
+        row["complexes"][cid] = cell
+        row["n_docked"] += 1
+    row["seconds"] = time.monotonic() - t0
+    over = [c["over_floor"] for c in row["complexes"].values() if "over_floor" in c]
+    row["worst_over_floor"] = max(over) if over else None
+    row["gate"] = row["n_docked"] == len(ids) and over and max(over) <= 1.0
+    if not row["gate"]:
+        bad = [
+            f"{i}: {c['error']}" if c.get("error")
+            else f"{i} {c['vs_upstream_A']} A vs floor {c['floor_A']} A"
+            for i, c in row["complexes"].items()
+            if c.get("error") or c.get("over_floor", 0) > 1.0]
+        row["error"] = "; ".join(bad) or "no complex graded"
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return row
+
+
 def run_capacity(keep: bool, leg) -> dict:
     """Fold one capacity leg (large target, campaign-scale sample count) and check the
     peak device DRAM against its budget. Also checks the per-sample output contract,
