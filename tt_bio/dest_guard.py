@@ -12,6 +12,7 @@ At K block 1 dest holds one K tile at a time and the packer adds the partial sum
 
 * `install()` wraps ttnn.linear, ttnn.matmul and ttnn.experimental.minimal_matmul: a program config
   with in0_block_w > 1 is cloned at 1, an unconfigured 2D-weight call gets a 2D multicast config at 1,
+  an unconfigured batched matmul (PairWeightedAveraging's head contraction) a per-core config at 1,
   a minimal_matmul config gets K_block_size 1, and packer_l1_acc is switched on (without it the partials
   are reloaded into dest between K blocks, the same add).
 * `descriptor()` does the same for the generic_op launchers that drive the minimal_matmul compute
@@ -112,6 +113,22 @@ def _auto2d(a, b, cap):
         fused_activation=None, fuse_batch=True)
 
 
+def _auto_batched(a, b, transpose_b):
+    """Every core owns an [M / cores, N] block of every batch, at in0_block_w 1; None when the operands do not fit."""
+    ash, bsh = [int(d) for d in a.shape], [int(d) for d in b.shape]
+    n = bsh[-2] if transpose_b else bsh[-1]
+    if ash[:-2] != bsh[:-2] or ash[-2] % 32 or n % 32 or a.is_sharded():
+        return None
+    g = a.device().compute_with_storage_grid_size()
+    nt = n // 32
+    pm = -(-(ash[-2] // 32) // (g.x * g.y))
+    sw = max(s for s in range(1, min(4, nt) + 1) if nt % s == 0)
+    sh = max(h for h in range(1, min(4 // sw, pm) + 1) if pm % h == 0)
+    return ttnn.MatmulMultiCoreReuseProgramConfig(
+        compute_with_storage_grid_size=(g.x, g.y), in0_block_w=1, out_subblock_h=sh, out_subblock_w=sw,
+        per_core_M=pm, per_core_N=nt)
+
+
 def _rewrite(op, a, b, kw):
     """Candidate kwargs at K block 1, best first; empty to run the call as it is."""
     kw2 = dict(kw)
@@ -142,6 +159,9 @@ def _rewrite(op, a, b, kw):
     if "auto" not in GUARDED:
         return []
     kw2.pop("core_grid", None)
+    if any(int(d) != 1 for d in tuple(b.shape)[:-2]):
+        pc = _auto_batched(a, b, bool(kw.get("transpose_b")))
+        return [] if pc is None else [dict(kw2, program_config=pc)]
     out = []
     for cap in _AUTO_CAPS:
         pc = _auto2d(a, b, cap)

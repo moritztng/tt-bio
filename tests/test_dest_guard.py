@@ -97,6 +97,19 @@ def test_unconfigured_call_falls_back_to_a_smaller_block_and_remembers_it(guard)
     assert len(calls) == n + 1 and calls[-1]["program_config"].out_block_h == ok.out_block_h
 
 
+def test_unconfigured_batched_matmul_gets_a_per_core_config_at_k1(guard):
+    op, calls = _recorder()
+    f = guard._wrap("matmul", op, _MM)
+    f(_T(8, 10240, 512), _T(8, 512, 512), transpose_b=True, compute_kernel_config=_ckc(),
+      core_grid=ttnn.CoreGrid(y=9, x=8))
+    pc = calls[-1]["program_config"]
+    assert isinstance(pc, ttnn.MatmulMultiCoreReuseProgramConfig) and pc.in0_block_w == 1
+    assert (pc.per_core_M, pc.per_core_N) == (5, 16) and calls[-1]["transpose_b"] and "core_grid" not in calls[-1]
+    assert calls[-1]["compute_kernel_config"].packer_l1_acc and guard.STATS["rewritten"] == 1
+    f(_T(8, 10240, 512), _T(4, 512, 512), compute_kernel_config=_ckc())      # batches differ: left as written
+    assert "program_config" not in calls[-1] and guard.STATS["kept"] == 1
+
+
 def test_every_rewrite_refused_runs_the_call_as_written(guard):
     op, calls = _recorder(refuse=lambda kw: kw.get("program_config") is not None)
     f = guard._wrap("linear", op, _MM)
