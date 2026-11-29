@@ -126,16 +126,19 @@ def qkvg_arms(rows):
 def case(rows, site):
     arms, ref, held = qkvg_arms(rows) if site == "qkvg" else gres_arms(rows, site)
     rec = {"rows": rows, "site": site, "M": A.samples, "arms": {}}
-    live = []
+    live, first = [], None
     for lab, fn in arms:
         try:
             o = fn()
             if o is None:
                 rec["arms"][lab] = {"err": "declined"}
                 continue
-            d = ttnn.to_torch(o).double() - ref
+            got = ttnn.to_torch(o)
             ttnn.deallocate(o)
-            rec["arms"][lab] = {"rel_rms": float(d.norm() / ref.norm()), "max_err": float(d.abs().max())}
+            first = got if first is None else first   # the served arm: "eq" is torch.equal to it
+            d = got.double() - ref
+            rec["arms"][lab] = {"rel_rms": float(d.norm() / ref.norm()), "max_err": float(d.abs().max()),
+                                "eq": bool(torch.equal(got, first))}
             live.append((lab, fn))
         except Exception as exc:  # noqa: BLE001  a refused program is a data point
             rec["arms"][lab] = {"err": str(exc).splitlines()[0][:200]}

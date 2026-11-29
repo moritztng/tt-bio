@@ -2472,7 +2472,7 @@ class DiffusionModule(_KeyedWeights):
         # dit_gres: with the gates hoisted, both gated residuals run in their projection's epilogue (mm_gres), the
         # attention's through apb's gres, the transition's here; where it declines the addcmul below serves.
         gres = wide is not None and _T.lever("dit_gres")
-        gate16 = wide is not None and wide[2].dtype != a_t.dtype   # dit_gres_lean: only mm_gres reads a bf16 gate
+        gate16 = wide is not None and wide[2].dtype != a_t.dtype   # dit_lean: only mm_gres reads a bf16 gate
         ckc_b = lp.ckc if lp else ckc
         k1_b = lp.k1 if lp else bool(getattr(ckc, "fp32_dest_acc_en", False))
 
@@ -2539,7 +2539,7 @@ class DiffusionModule(_KeyedWeights):
             lin = lambda x, w, b=None, act=None, dt=dt: ttnn.experimental.minimal_matmul(  # noqa: E731
                 x, w, bias_tensor=b, compute_kernel_config=ckc, dtype=dt, config=cfg,
                 fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID) if act else None)
-            if _T.lever("dit_gres_lean") and _T.lever("dit_gres") and not _T.is_wormhole():
+            if _T.lever("dit_lean") and _T.lever("dit_gres") and not _T.is_wormhole():
                 gate_dt = ttnn.bfloat16   # the gates' only readers are then mm_gres's two epilogues
         out = (lin(s_hat, w_sc, b_sc, sig), lin(s_hat, w_sb), lin(s_t, w_g, b_g, sig, gate_dt))
         ttnn.deallocate(s_hat)
