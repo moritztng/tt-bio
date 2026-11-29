@@ -33,7 +33,7 @@ HARNESS_MODELS = ("boltz2", "esmfold2", "protenix-v2", "mol1", "opendde", "openf
 #: commit gates nothing, and a leg nobody has seen pass would stop a release on its first run.
 #: Remove a model once its leg has passed by hand (--model) on the card that publishes the row.
 HELD = {"protenix-v2": "2048 x 16,384 fails its warm fold on Wormhole (spd-b2ceil, 11-29)",
-        **dict.fromkeys(("esmfold2", "mol1", "opendde", "openfold3"), "first run by hand is owed")}
+        "opendde": "first run by hand is owed"}
 MODES = ("normal", "fast")
 STEM = "ceiling"
 #: Seconds a stopped fold gets to release its card before it is killed.

@@ -1851,3 +1851,33 @@ def test_a_chip_whose_mark_clears_mid_gate_rejoins_it(tmp_path, monkeypatch):
 
     res = gf.Gate({"bh": list(legs)}, [(h, 0), (h, 1)], set(), execute, tmp_path).run()
     assert 0 in ran and len(res) == len(legs)
+
+
+def test_no_leg_starts_into_a_whole_box_window(tmp_path, monkeypatch):
+    """A feed window booking every card of a box is a timed whole-box run (11-29): from
+    QUIET_LEAD_S before it to its end no leg starts on that host, nor earlier if it is expected to still run then. A
+    window on some of the cards, or one already over, holds nothing."""
+    now = int(time.time())
+    dev = tmp_path / "dev"
+    for n in ("0", "1", "by-id"):
+        (dev / n).mkdir(parents=True)
+    (tmp_path / "spd" / "feed").mkdir(parents=True)
+    (tmp_path / "spd" / "feed" / "windows.tsv").write_text(
+        f"{now - 7200}\t{now - 3600}\tover\t0,1\twhole box, over\n"
+        f"{now + 600}\t{now + 900}\tone-card\t0\tone card\n"
+        f"{now + 3600}\t{now + 7200}\tretime\t0,1\twhole box\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(gf, "QUIET", gf.QUIET.replace("/dev/tenstorrent", str(dev)))
+    h = _host("qb2", "bh", tmp_path)
+    h.read_lend()
+    assert h.quiet == ((now + 3600, now + 7200),)
+    short, long = gf.Leg("a", [], "check", known_s=600), gf.Leg("b", [], "check", known_s=3000)
+    assert not h.lent(short) and h.lent(long)       # 3000 s reaches the 900 s lead of a window 3600 s out
+    h.quiet = ((now - 10, now + 60),)
+    assert h.lent(short)
+    h.quiet = ((now - 100, now - 10),)
+    assert not h.lent(short)
+    pool = _pool_host("g111", tmp_path)             # a pool host reads the same record, and LEND-AT stays clean
+    pool.lend = (float("-inf"),) + pool.lend[1:]
+    pool.read_lend()
+    assert pool.quiet == ((now + 3600, now + 7200),) and pool.lend[1] is None
