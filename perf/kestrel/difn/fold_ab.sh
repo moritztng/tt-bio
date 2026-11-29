@@ -1,6 +1,6 @@
 #!/bin/bash
 # One DiT lever's fold A/B (dit_mask_bf16, dit_mask_dest) on one qb2 chip, ABBA, stream protocol (perf/mol1/fair/run.py --stream), one tree for both
-# arms: base = the served set, on = TT_BIO_LEVERS=normal+LEVER. After kestrel-wc-wall's ab.sh.
+# arms: base = the served set, on = TT_BIO_LEVERS=+LEVER. After kestrel-wc-wall's ab.sh.
 #   fold_ab.sh CHIP SHA SIZE:INPUT ROUNDS WINDOW_S [LEVER]  -> ~/conf/kestrel/wc-difn/fab-<sha>-c<chip>-<size>/
 # Waits for its book.py window (add, never take) and the chip lock, never starts on a cardblocked chip, drops the
 # booking at the end. AICLK per arm is in each arm's runs.jsonl: an arm with an in-fold median under 1200 is void.
@@ -25,7 +25,7 @@ fw=$(cat /sys/class/tenstorrent/tenstorrent!$C/tt_fw_bundle_ver 2>/dev/null || e
 echo "start $(date -u +%FT%TZ) fw $fw"
 i=0
 for arm in base on on base; do
-  i=$((i+1)); unset TT_BIO_LEVERS; [ $arm = on ] && export TT_BIO_LEVERS="normal+$LEVER"
+  i=$((i+1)); unset TT_BIO_LEVERS; [ $arm = on ] && export TT_BIO_LEVERS="+$LEVER"
   echo "arm $i $arm TT_BIO_LEVERS=${TT_BIO_LEVERS:-} $(date -u +%FT%TZ)"
   (cd $K/fairgpu/inputs/inputs && PYTHONPATH=$T TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:kestrel-wc-difn \
     timeout ${ARM_TO:-2400} $PY $T/perf/mol1/fair/run.py --model kestrel --input "$IN" --size "$SZ" --chips $C --part p300c \

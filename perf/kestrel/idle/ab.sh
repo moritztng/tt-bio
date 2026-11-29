@@ -1,6 +1,6 @@
 #!/bin/bash
 # Lever A/B on one qb2 chip through split.py (one process per arm: cold + WARM timed + PROBE folds, AICLK in-fold,
-# coords sha256 per seed). Arm "on" adds LEVER to the model's normal set (TT_BIO_LEVERS=normal+LEVER), "base" runs it.
+# coords sha256 per seed). Arm "on" adds LEVER to the model's normal set (TT_BIO_LEVERS=+LEVER), "base" runs it.
 # usage: ab.sh CHIP OUT LEVER "SIZE:INPUT:ARMS ..."   e.g. "256:k256_5sak.json:base,on 1024:k1024_7wux.json:base,on,on,base"
 # Books CHIP via book.py (add, never take) and waits for the window.
 set -u
@@ -19,7 +19,7 @@ for spec in $SPECS; do
   S=${spec%%:*}; r=${spec#*:}; J=${r%%:*}; ARMS=${r#*:}; i=0
   for arm in ${ARMS//,/ }; do
     i=$((i+1)); R=$OUT/$S-$i-$arm
-    if [ $arm = on ]; then export TT_BIO_LEVERS="normal+$LEVER"; else unset TT_BIO_LEVERS; fi
+    if [ $arm = on ]; then export TT_BIO_LEVERS="+$LEVER"; else unset TT_BIO_LEVERS; fi
     W=${WARM:-2}; [ "$S" -ge 1024 ] && W=${WARM1024:-1}
     say "$S $i $arm start"
     PY=${PY:-$HOME/conf/kestrel/ttbio-venv/bin/python} WARM_OVERRIDE=$W PROBE=${PROBE:-0} \

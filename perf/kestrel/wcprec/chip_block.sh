@@ -3,19 +3,19 @@
 # (wcprec golden, 116 tok) on ONE leased chip through perf/kestrel/pf_block_parity.py twice, the arch's normal set and
 # the candidate set, and prints block z/s rel error vs float64 for both and the ratio. Card-bound: TT_VISIBLE_DEVICES
 # must be your lease; run from the build's tt-bio tree with its venv active.
-#   TT_VISIBLE_DEVICES=3 perf/kestrel/wcprec/chip_block.sh 'normal+trimul_gin_hifi2+trimul_bres_hifi2' [golden]
+#   TT_VISIBLE_DEVICES=3 perf/kestrel/wcprec/chip_block.sh '+trimul_gin_hifi2+trimul_bres_hifi2' [golden]
 # Bar (PRECISION.md, emulated on the same golden): the BH tmh2 set reads z 1.03x today; a fused HiFi2 kernel that
 # keeps fp32 dest should land near that, and ratio <= 1.10x is the block bar the orchestrator set (not torch.equal).
 # A chip run of today carries every bf16 activation rounding the emulation leaves out, so compare RATIOS, not levels.
 set -euo pipefail
-CAND=${1:?lever spec, e.g. normal+trimul_gin_hifi2}
+CAND=${1:?lever spec, e.g. +trimul_gin_hifi2}
 GOLD=${2:-$HOME/conf/kestrel/wcprec/goldens/PairformerBlock__pairformer_stack_blocks_24__call0.pt}
 CKPT=${CKPT:-$HOME/conf/kestrel/drop/opendde_v2_rc_bf16.pt}
 : "${TT_VISIBLE_DEVICES:?set TT_VISIBLE_DEVICES to your leased chip}"
 out=$(mktemp -d)
-for arm in normal "$CAND"; do
-  TT_BIO_LEVERS=$arm timeout 900 python perf/kestrel/pf_block_parity.py "$CKPT" "$GOLD" > "$out/$(echo "$arm" | tr '+' '_').log" 2>&1 \
-    || { echo "arm $arm failed, log $out"; tail -5 "$out"/*.log; exit 1; }
+for arm in "" "$CAND"; do  # empty TT_BIO_LEVERS = the arch's normal set
+  TT_BIO_LEVERS=$arm timeout 900 python perf/kestrel/pf_block_parity.py "$CKPT" "$GOLD" > "$out/$(echo "${arm:-normal}" | tr '+' '_').log" 2>&1 \
+    || { echo "arm ${arm:-normal} failed, log $out"; tail -5 "$out"/*.log; exit 1; }
 done
 python3 - "$out" normal "$CAND" <<'PY'
 import ast, sys, re

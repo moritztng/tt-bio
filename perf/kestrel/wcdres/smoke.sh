@@ -1,7 +1,7 @@
 #!/bin/bash
 # dit_gres end-to-end smoke on one qb2 chip (numerics, hit count; no timing claim): smoke.sh CARD OUT [SIZE:INPUT].
 # Books CARD through book.py add, runs perf/kestrel/idle/run.sh (cold + 1 warm) for base (normal) then on
-# (normal+dit_gres), drops the booking. folds.jsonl per arm carries coords sha256 and dit_gres [served, declined].
+# (+dit_gres), drops the booking. folds.jsonl per arm carries coords sha256 and dit_gres [served, declined].
 set -u
 C=$1; OUT=$2; SZ=${3:-256:k256_5sak.json}; T=$(cd "$(dirname "$0")/../../.." && pwd)
 B="python3 $HOME/spd/feed/book.py"; O_=fleet-kestrel-wc-dres-s$C
@@ -16,7 +16,7 @@ while :; do
 done
 export TT_BIO_LEASE_HOLDER=worker:kestrel-wc-dres
 for arm in base on; do
-  if [ $arm = on ]; then export TT_BIO_LEVERS=normal+dit_gres; else unset TT_BIO_LEVERS; fi
+  if [ $arm = on ]; then export TT_BIO_LEVERS=+dit_gres; else unset TT_BIO_LEVERS; fi
   WARM_OVERRIDE=1 PROBE=0 bash "$T/perf/kestrel/idle/run.sh" "$C" "$OUT/$arm" "$SZ"; echo "$arm rc=$? $(date -u +%FT%TZ)"
 done
 $B rm $O_; echo "smoke done $(date -u +%FT%TZ)"

@@ -1,9 +1,9 @@
 #!/bin/bash
 # apb lever fold A/B on one qb2 chip, wc-idle's harness (perf/kestrel/idle/run.sh + split.py, staged into the same
 # tree from conf wk/kestrel-wc-idle): one process per arm, cold + warm timed folds, AICLK in-fold, coords sha256 per
-# seed. Arm "on" = TT_BIO_LEVERS=normal+LEVER, "base" = the model's normal set. Books CHIP via book.py add (never take).
+# seed. Arm "on" = TT_BIO_LEVERS=+LEVER, "base" = the model's normal set. Books CHIP via book.py add (never take).
 # usage: fold_ab.sh CHIP OUT LEVER "SIZE:INPUT:ARMS ..."  e.g. "256:k256_5sak.json:base,on,on,base"
-# BASE_LEVERS (optional): the base arm's TT_BIO_LEVERS when LEVER is already in normal, e.g. "normal-dit_q128".
+# BASE_LEVERS (optional): the base arm's TT_BIO_LEVERS when LEVER is already in normal, e.g. "-dit_q128".
 # GATE="cmd" (optional) runs once the window opens; non-zero drops the booking and runs nothing.
 set -u
 CHIP=$1; OUT=$2; LEVER=$3; SPECS=$4; OWNER=${FOLD_OWNER:-fleet-kestrel-wc-apb-fold}; B=$HOME/spd/feed/book.py
@@ -27,7 +27,7 @@ for spec in $SPECS; do
   S=${spec%%:*}; r=${spec#*:}; J=${r%%:*}; ARMS=${r#*:}; i=0
   for arm in ${ARMS//,/ }; do
     i=$((i+1)); R=$OUT/$S-$i-$arm
-    if [ $arm = on ]; then export TT_BIO_LEVERS="normal+$LEVER"
+    if [ $arm = on ]; then export TT_BIO_LEVERS="+$LEVER"
     elif [ -n "${BASE_LEVERS:-}" ]; then export TT_BIO_LEVERS=$BASE_LEVERS; else unset TT_BIO_LEVERS; fi
     W=${WARM:-2}; [ "$S" -ge 1024 ] && W=${WARM1024:-1}
     say "$S $i $arm start"

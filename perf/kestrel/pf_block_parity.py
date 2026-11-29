@@ -1,6 +1,6 @@
 """One trunk pairformer block on the device vs an upstream float64 golden (perf/kestrel, card-bound).
 
-usage: [TT_BIO_LEVERS=normal+x] python perf/kestrel/pf_block_parity.py <checkpoint> <golden.pt>
+usage: [TT_BIO_LEVERS=+x] python perf/kestrel/pf_block_parity.py <checkpoint> <golden.pt>
 The golden holds {s, z, s_out, z_out, block, N[, bias]} from the upstream module (float64 output) on the same
 checkpoint: random inputs from ~/conf/kestrel/tools/capture_pf.py, or real activations converted from a kestrel-ref
 capture. The block is built the way the model builds it and runs through the same pad-mask-slice helper
