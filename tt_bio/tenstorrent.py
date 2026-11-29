@@ -847,6 +847,10 @@ _FAST_MODE = False
 #   dit_mask_dest   `_sdpa32_fused` copies each k chunk's pair bias into the dest its QK matmul accumulates onto
 #                   (`sdpa_generic` mask_preload), so the mask-add pass over the packed scores does not run and the
 #                   scores round to the score CB once. Not bit-identical (GATED). Off where dit_kl1 swaps the kernel.
+#   dit_gres_lean   on Blackhole, dit_gres's two projections on a block that reads W once per 8 row tiles at a core's
+#                   own 3-tile output width (`_DIT_GRES_LEAN_BH`), and the Protenix family's hoisted gates written bf16
+#                   (the shared gate is half the bytes each of the 5 samples reads). The bf16 gate is not bit-identical
+#                   (GATED).
 #   dit_cond_jit    under adaln_mod, Boltz-2's token DiT projects each layer's six conditioning terms just before
 #                   the layer, one [768, 768] linear each off the shared normed s, instead of three [768, 36864]
 #                   linears for all 24 layers and 144 slices a step to cut them back out.
@@ -1089,7 +1093,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
+           "ws_ln_t1l1", "dit_gres", "dit_gres_lean", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg")
@@ -1125,7 +1129,7 @@ UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "atom_ws", "atom_gres", "trunk_tr
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
+                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "dit_gres_lean", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid"})
@@ -3400,6 +3404,10 @@ _DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
 # shape but one (within 2 %), 0.081 -> 0.053 ms (o24), 0.093 -> 0.066 (b48) at 256, 0.324 -> 0.228 (b48) at 1024, against
 # today's projection + addcmul_at; float64 error 0.998-1.008x today's.
 _DIT_GRES_MM_BH = {(24, 24): (4, 4, 4, 1, 4), (32, 24): (4, 4, 4, 1, 4), (48, 24): (4, 4, 4, 1, 4)}
+# `dit_gres_lean`: the two sites are DRAM-bound, not math-bound (326-359 GB/s of a 446 GB/s roof), and (4, 4, 4, 1, 4)
+# re-reads W: once per 4-row block and at N block 4 where a core owns 3 of the 24 output tiles. M block 8 at the real
+# 3-tile width reads it once per 8 rows (state/kestrel/WC/DTRANS.md).
+_DIT_GRES_LEAN_BH = {(32, 24): (8, 8, 3, 1, 3), (48, 24): (8, 8, 3, 1, 3)}
 
 
 DIT_MMGATE_STATS = [0, 0]   # served, declined
@@ -3433,7 +3441,8 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1):
     if not lever("dit_gres"):
         return None
     kt, nt = int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32
-    blk = _DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (_DIT_GRES_MM_BH.get((kt, nt)) if k1 else None)
+    blk = _DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (
+        ((lever("dit_gres_lean") and _DIT_GRES_LEAN_BH.get((kt, nt))) or _DIT_GRES_MM_BH.get((kt, nt))) if k1 else None)
     if blk is None:
         return None
     from tt_bio import mm_gres
