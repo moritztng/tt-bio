@@ -210,6 +210,8 @@ KW = {}
 kern_s0, kern_p6, kern_f32, kern_nosig = (functools.partial(kern, sig=i) for i in (0, 2, 3, 4))
 kern_r1, kern_r2, kern_r3 = (functools.partial(kern, rne=i) for i in (1, 2, 3))
 kern_f32r3 = functools.partial(kern, sig=3, rne=3)
+kern_r4, kern_r7 = (functools.partial(kern, rne=i) for i in (4, 7))
+kern_f32r4 = functools.partial(kern, sig=3, rne=4)
 kern_tail = functools.partial(kern, head=False)
 phead_cg = lambda s: phead(s, lin)
 up2 = lambda x: up(x.t().contiguous())

@@ -160,7 +160,7 @@ def tail(m, o, wg, wo, compute_kernel_config=None, max_cores=0, sig=SIG, rne=RNE
     `sig` picks the sigmoid: 0 metal's bf16 one (what the stock gate multiply runs), 1 / 2 the degree-8 / degree-6
     polynomial of kernels/trimul_gin_moved/sigmoid_poly.hpp (3.0e-4 / 7.4e-4), 3 metal's fp32 one, 4 none (time
     attribution only). `rne` rounds to nearest even before a pack, which otherwise truncates: bit 0 the kernel's
-    output, bit 1 the gated product ahead of the head sum.
+    output, bit 1 the gated product ahead of the head sum, bit 2 the sigmoid ahead of the gate multiply.
     """
     out = _run(m, wg, o, wo, compute_kernel_config, max_cores, sig, rne)
     STATS[out is None] += 1
