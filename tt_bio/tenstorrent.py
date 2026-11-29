@@ -1058,8 +1058,8 @@ UNGRADED_LEVERS = frozenset({"pwa_mm_hifi3", "trunk_trace", "dit_bf16", "atom_kv
 # fold, paired: Galaxy chip (1000 MHz) OpenDDE -3.8 s, Protenix-v2 -0.9 s; p150a (1350 MHz) -1.6 / -0.5 s.
 # Protenix-v1 (shared set) graded the same way, PASS (spd-fastmode wr1): top pose 0.744 A vs a 2.366 A floor, CA-lDDT
 # +0.0020 [-0.0004, +0.0051], docking 24 -> 24 of 44.
-# pwa_heads is graded and ceiling-tested for Boltz-2 on Wormhole only, whose sets name it themselves. It stays out of
-# the shared set until another model has its own grade and top-rung leg.
+# pwa_heads is graded and ceiling-tested for Boltz-2 and Protenix-v2 on Wormhole only, whose sets name it themselves.
+# It stays out of the shared set until the other models have their own grade and top-rung leg.
 FAST_LEVERS = (frozenset(LEVERS) - {"lofi", "triatt_b8", "triatt_bias_b8", "trimul_t1_dram", "trimul_t2g", "pwa_heads"}
                - UNGRADED_LEVERS)
 # trimul_ibw + trimul_tail: Wormhole 11-set grade PASS, 44 paired folds, same-seed top pose median
