@@ -77,14 +77,16 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
                           only: list[str] | None = None, validate: bool = True,
                           annotated_cif: bool = False, fast: bool = False, run_id: str | None = None,
                           owner: str | None = None, shards: int | None = None,
-                          verbose: bool = True) -> list[dict]:
+                          chips: int | None = None, verbose: bool = True) -> list[dict]:
     """Fleet twin of :func:`tt_bio.rfd4.design`. Returns one row per design written.
 
     ``shards`` is how many slices the designs are split into, one per card the run should use.
     A local pool passes its card count, because a worker that is still opening its chip is not
     online yet and would otherwise get no designs. Without it the run is on a shared fleet: it
-    spreads over the workers online right now, a small design fills a chip before the run takes
-    the next one, and a long run is cut into jobs short enough to share the chips (`_jobs`).
+    spreads over ``chips``, what the fleet's owner gave this run, or the workers online right now;
+    a small design fills a chip before the run takes the next one, and a long run is cut into
+    jobs short enough to share the chips (`_jobs`). So a run given fewer chips than it has
+    designs batches them instead of queueing one design a job behind everybody else's.
 
     A row is ``{"cif", "name", "example_id", "tokens", "runtime_s", "load_s", "chip", "job"}``:
     ``runtime_s`` is the design's job on its card, ``load_s`` what that card spent on the engine
@@ -116,7 +118,8 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
     if fast:
         config["fast"] = True
 
-    jobs = _jobs(inputs, int(num_designs), int(seed), int(shards or online or 1), sized=not shards)
+    jobs = _jobs(inputs, int(num_designs), int(seed), int(shards or chips or online or 1),
+                 sized=not shards)
     run_payload = {"data": "rfd4-design", "out_dir": str(out_dir), "result_dir": str(out_dir),
                    "jobs": jobs, "config": config, "owner": owner}
     if run_id:
