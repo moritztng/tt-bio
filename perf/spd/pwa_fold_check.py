@@ -57,6 +57,14 @@ def checked(self, mc, ws, packed):
         o = torch.einsum("hij,rjhc->rihc", wh, (ms @ wm).reshape(len(idx), Tn, H, hd)) * torch.sigmoid(g).reshape(len(idx), Tn, H, hd)
         ref = o.reshape(len(idx), Tn, H * hd) @ wo
         per_row = (k - s).pow(2).mean((1, 2)).sqrt() / s.pow(2).mean().sqrt()
+        # The element where kernel and stock differ most, against float64 of its own row: which side is wrong.
+        r, t, c = (int(x) for x in torch.unravel_index((k - s).abs().argmax(), k.shape))
+        mr = m[r:r + 1]
+        rr = (torch.einsum("hij,rjhc->rihc", wh, (mr @ wm).reshape(1, Tn, H, hd)) * torch.sigmoid(mr @ wg).reshape(1, Tn, H, hd)
+              ).reshape(1, Tn, H * hd) @ wo
+        far = dict(row=r, token=t, ch=c, kernel=float(k[r, t, c]), stock=float(s[r, t, c]), ref=float(rr[0, t, c]),
+                   row_kernel=grade(k[r:r + 1], rr), row_stock=grade(s[r:r + 1], rr), ref_abs_max=float(rr.abs().max()),
+                   n_far=int(((k - s).abs() > 0.25 * (k - s).abs().max()).sum()))
         rec = dict(call=state["n"], rows=rows, tokens=Tn, heads=H, head_dim=hd, kernel_served=served,
                    kernel=grade(k[idx], ref), stock=grade(s[idx], ref),
                    kernel_tail=grade(k[idx[-SUB // 3:]], ref[-SUB // 3:]), stock_tail=grade(s[idx[-SUB // 3:]], ref[-SUB // 3:]),
@@ -64,7 +72,7 @@ def checked(self, mc, ws, packed):
                                       bias=float((k - s).mean() / s.pow(2).mean().sqrt()), max_abs=float((k - s).abs().max()),
                                       worst_row=int(per_row.argmax()), worst_row_rel=float(per_row.max()),
                                       median_row_rel=float(per_row.median())),
-                   ref_rms=float(ref.pow(2).mean().sqrt()), gate_abs_max=float(g.abs().max()), gate_abs_p999=float(g.abs().flatten()[::7].quantile(0.999)),
+                   far=far, ref_rms=float(ref.pow(2).mean().sqrt()), gate_abs_max=float(g.abs().max()), gate_abs_p999=float(g.abs().flatten()[::7].quantile(0.999)),
                    m_abs_max=float(m.abs().max()), finite=bool(torch.isfinite(k).all()))
         LOG.write(json.dumps(rec) + "\n"); LOG.flush(); print("PWA_CHECK " + json.dumps(rec), flush=True)
         state["n"] += 1
