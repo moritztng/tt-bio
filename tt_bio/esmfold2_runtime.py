@@ -1837,9 +1837,10 @@ _BH_LM_KEEP = "+lm_qk_chain+lm_gate_ng+lm_k64+lm_linear"
 
 def fold_levers(fast: bool) -> str:
     """The lever set ESMFold2 builds and folds under: TT_BIO_LEVERS when a harness grades a set through the
-    serving path (no user sets it), else the mode's."""
-    if os.environ.get("TT_BIO_LEVERS"):
-        return os.environ["TT_BIO_LEVERS"]
+    serving path (no user sets it), else the mode's; a harness set that opens with a sign edits the mode's."""
+    spec = os.environ.get("TT_BIO_LEVERS", "").strip()
+    if spec[:1] not in ("", "+", "-"):
+        return spec
     levers = LEVERS_FAST if fast else LEVERS_NORMAL
     if is_wormhole():
         # ws_lofi too, since 2026-10-20: LoFi hangs Wormhole chips (tenstorrent.lofi_allowed)
@@ -1848,7 +1849,7 @@ def fold_levers(fast: bool) -> str:
         levers += (_WH_FAST_EXTRA if fast else _WH_NORMAL_EXTRA) + _WH_EXTRA
     else:
         levers += _BH_LM_KEEP
-    return levers + _LM_STOCK
+    return levers + _LM_STOCK + spec
 
 
 def fold_scope(fast: bool):

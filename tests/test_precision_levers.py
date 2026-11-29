@@ -385,3 +385,17 @@ def test_mode_levers_keys_the_transition_stack_on_pair_width(monkeypatch):
         assert mode_levers({tr.format(0): torch.zeros(128)}) == NORMAL_LEVERS
         monkeypatch.setattr(T, "_FAST_MODE", True)
         assert mode_levers(mol1) == normal | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
+
+
+def test_signed_spec_edits_the_models_own_set(monkeypatch):
+    """`+lever` / `-lever` is the model's graded set with that edit; `normal+lever` stays the shared set."""
+    from tt_bio import tenstorrent as T
+    own = T.NORMAL_LEVERS | {"transition_ws"}
+    monkeypatch.setattr(T, "_FAST_MODE", False)
+    monkeypatch.setenv("TT_BIO_LEVERS", "+pwa_heads-opm_jd")
+    assert T.model_levers(normal=own) == own - {"opm_jd"} | {"pwa_heads"}
+    monkeypatch.setenv("TT_BIO_LEVERS", "normal+pwa_heads")
+    assert T.model_levers(normal=own) == T.NORMAL_LEVERS | {"pwa_heads"}
+    monkeypatch.delenv("TT_BIO_LEVERS")
+    assert T.model_levers(normal=own) == own
+    assert T.parse_levers("+pwa_heads") == {"pwa_heads"}
