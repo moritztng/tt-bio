@@ -1700,6 +1700,34 @@ class SwiGLUFFN(_MMLin, Module):
             ttnn.deallocate(ffn_out)
         return out
 
+    def add_into(self, x: ttnn.Tensor) -> None:
+        """`x += ffn(x)` for a pair the caller owns.
+
+        Where `__call__` cuts the pair into `pair_row_tile` blocks, each block's update is added
+        into its rows of `x` and freed (`tt_bio/pair_add.py`, the bytes `add_` writes), in the
+        block heights `ttnn.chunk` gave. Cut, run and joined first, the blocks, their updates and
+        the join are three more pair tensors beside `x`: ESMFold2's MSA-encoder pair transition
+        at 1664 tokens with a 16,384-row MSA was refused on Wormhole with 1032 of 1040 MiB a
+        bank allocated. Every other shape keeps `__call__` and one `add_`.
+        """
+        from tt_bio import ops, pair_add, tenstorrent
+        L = x.shape[1]
+        split, rows = self._split_plan(x)
+        chunk = tenstorrent.pair_row_tile(L) if len(x.shape) == 4 else 0
+        if chunk and not rows and not self._rows_after_refusal(x) and not ops.taping() and pair_add.ok(x, x):
+            SPLIT_STATS[0 if split else 1] += 1
+            rows = -(-L // -(-L // chunk))
+            for s in range(0, L, rows):
+                part = ttnn.slice(x, [0, s, 0, 0], [1, min(s + rows, L), x.shape[2], x.shape[3]])
+                u = self._ffn(part, split=split)
+                ttnn.deallocate(part)
+                pair_add.add_rows(x, u, s)
+                ttnn.deallocate(u)
+            return
+        u = self(x)
+        ttnn.add_(x, u)
+        ttnn.deallocate(u)
+
     def residual(self, x: ttnn.Tensor) -> ttnn.Tensor:
         """`x + ffn(x)`, with the add folded into the row block where that path applies (lever F).
 

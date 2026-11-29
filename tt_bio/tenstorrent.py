@@ -8877,11 +8877,40 @@ def settle_shape_keyed() -> int:
     refused 150 MiB (state/spd-b2ceil.md). Between folds nothing else is live, so a re-upload lands
     each copy at the bottom of the heap, once; a settled copy is not touched again.
 
+    The Protenix-family modules' by-key weight uploads (`LazyWeights`) are the same thing and move
+    with them.
+
     Skipped on a device with a trace region: a captured trace has the old addresses baked in.
     """
     if _trace_region_size:
         return 0
-    return sum(t.settle_width_variants() for t in list(_TRIMULS))
+    live = [w for w in (r() for r in _LAZY_WEIGHTS) if w is not None]
+    _LAZY_WEIGHTS[:] = [weakref.ref(w) for w in live]
+    return sum(t.settle_width_variants() for t in list(_TRIMULS)) + sum(w.settle() for w in live)
+
+
+_LAZY_WEIGHTS: list = []   # weakrefs to every live LazyWeights
+
+
+class LazyWeights(dict):
+    """A module's device weights, uploaded on first use and kept while the model is resident.
+
+    First use is mid-fold, so each upload lands in the first hole above the live activations and
+    stays there, in the way of every later fold. `settle_shape_keyed` moves the ones built since
+    the last fold down beside the eager weights. Hand a cached tensor to an op, never store it
+    elsewhere: `settle` deallocates the old copy.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._settled: dict = {}   # key -> the tensor `settle` put there
+        _LAZY_WEIGHTS.append(weakref.ref(self))
+
+    def settle(self) -> int:
+        fresh = [k for k, v in self.items() if self._settled.get(k) is not v]
+        for k in fresh:
+            self[k] = self._settled[k] = _resettled(self[k])
+        return len(fresh)
 
 
 def _clear_programs(dev) -> None:
@@ -13976,14 +14005,14 @@ class AttentionPairBias(Module):
             )
         self.o_weight = self.torch_to_tt("proj_o.weight", transform=_relane(0),
                                           dtype=self.dtype)
-        self._cat_w = None
+        self._cat_w = LazyWeights()
 
     def _cat_weights(self):
         """`(g_weight, o_weight)` on the padded head lanes for the `apb_cat` lever, None when it does not
         apply. Re-laned once from the device copies the gate and output projection read (`enable_lowp`'s when
         set): exact for bf16 and fp32, so a bfp8 copy declines, as does a first call inside a trace capture
         (it would upload)."""
-        if self._cat_w is None:
+        if "w" not in self._cat_w:
             g_w, o_w = (self._lp[1]["g_weight"], self._lp[1]["o_weight"]) if self._lp else (self.g_weight, self.o_weight)
             if (self.atom_level or self._concat_heads or not (lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf"))
                     or getattr(self, "padded_head_dim", self.head_dim) == self.head_dim
@@ -13992,8 +14021,8 @@ class AttentionPairBias(Module):
             wide = lambda w, ax: ttnn.from_torch(  # noqa: E731
                 _pad_head_lanes(ttnn.to_torch(w), self.n_heads, self.head_dim, self.padded_head_dim, ax),
                 dtype=w.dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
-            self._cat_w = (wide(g_w, -1), wide(o_w, 0))
-        return self._cat_w if lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf") else None
+            self._cat_w["w"] = (wide(g_w, -1), wide(o_w, 0))
+        return self._cat_w["w"] if lever("apb_cat") or lever("dit_qkvf") or lever("apb_qkvf") else None
 
     def enable_lowp(self, lp: DitLowp):
         """`dit_mm16` / `dit_b8` on this token-level instance: its three linears read an `lp.act`

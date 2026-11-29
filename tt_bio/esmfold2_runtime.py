@@ -1193,11 +1193,13 @@ def _install_resident_trunk_loop(model):
             return out
 
         def inject_dev(step):
+            # A per-loop MSA pair is encoded before the LM pair is refined: the MSA encoder is the tighter of the two
+            # on a 12 GiB chip, and in the other order it runs with the refined pair held beside it.
+            b = base if base is not None else msa_base(msa_loops[min(step, len(msa_loops) - 1)])
             x = _lm_dropout(lm_z, lm_p, draws.take())
             refined = _trunk_on_device(self.lm_encoder.m, x, to_host=False)
             if not _aliases(refined, x.t):
                 ttnn.deallocate(x.t)
-            b = base if base is not None else msa_base(msa_loops[min(step, len(msa_loops) - 1)])
             s = ttnn.add(b, refined)
             ttnn.deallocate(refined)
             if b is not base:
