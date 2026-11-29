@@ -687,9 +687,14 @@ BH_S9 = BH_S8P | {"atom_gres"}
 # deepen; 2.26 -> 1.61 ms a call at 256, 5.82 -> 5.36 at 512, 20.4 -> 19.2 at 1024, torch.equal (triatt_qkv.py).
 # dit_mask_mcast (bit-identical, n >= 512): contiguous sample-span strip packing + 1-hop mask multicast in DiT SDPA;
 # fold ABBA BH 512 (qb2 c1, 1168-1175 MHz) -0.40 s/fold, coords sha256 equal per seed; module -4.7..-5.8 s/fold at 1024.
+# S15, one stack, one fold grade. triatt_pack_grid is bit-identical (torch.equal 256/512/1024); the rest move the
+# digest: triatt_stream (serves from 512 tokens up), trimul_t1_big (1024), triatt_tail_pg, dit_mask_bf16 + dit_adaln_m5.
+BH_S15 = frozenset({"triatt_pack_grid", "triatt_stream", "trimul_t1_big", "triatt_tail_pg", "dit_mask_bf16",
+                    "dit_adaln_m5"})
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"})
                     | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"}
+                    | BH_S15
                     | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
