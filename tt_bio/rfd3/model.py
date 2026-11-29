@@ -24,7 +24,7 @@ import torch.nn.functional as F
 
 import ttnn
 
-from .. import rfd3_bias, softmax_generic
+from .. import account_state, rfd3_bias, softmax_generic
 from .. import sdpa_generic as _SG
 from ..envflags import env_flag
 from . import block_sparse as _BS
@@ -4427,6 +4427,17 @@ def _attention_index_prefix(f, tok_idx, n_keys, n_seq_neighbours):
         _ATTN_INDEX_CACHE.pop(next(iter(_ATTN_INDEX_CACHE)))
     _ATTN_INDEX_CACHE[key] = (asym, upm, tok_idx, parts)
     return parts
+
+
+@account_state.register
+def drop_design_state():
+    """Forget the last design: every module cache here is keyed by, or holds, one design's token layout,
+    coordinates or conditioning, and none is cleared when a design ends (`tt_bio.account_state`)."""
+    account_state.free(*(t for _, t in _UPLOAD_CACHE.values()),
+                       *(t for s in _DKNN_STATIC_CACHE.values() for t in s.tables.values()),
+                       *(step[1][0] for step in _CSS_STEP.values()))
+    for cache in (_UPLOAD_CACHE, _STATIC_KNN_CACHE, _NN_ROWS_CACHE, _DKNN_STATIC_CACHE, _ATTN_INDEX_CACHE, _CSS_STEP):
+        cache.clear()
 
 
 def _attention_indices_future(f, X_L, tok_idx, n_keys, n_seq_neighbours, device=None):

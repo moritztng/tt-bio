@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import ttnn
 
-from . import core_split
+from . import account_state, core_split
 from .envflags import env_flag
 from .sdpa_generic import L1_PER_CORE, PROGRAM_RESERVE
 
@@ -32,6 +32,13 @@ ASYNC_READ = env_flag("RFD3_DKNN_ASYNC_READ", True)
 _CB = (0, 8)   # first CB of BRISC's and NCRISC's six
 _CACHE: dict = {}
 _MASKS: dict = {}
+
+
+@account_state.register
+def drop_masks():
+    """Free the last design's sequence mask (`tt_bio.account_state`)."""
+    account_state.free(*(t for _, t in _MASKS.values()))
+    _MASKS.clear()
 
 
 def _align(n, a=8):

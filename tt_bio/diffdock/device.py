@@ -34,6 +34,7 @@ import logging
 import torch
 from torch import Tensor
 
+from tt_bio import account_state
 from tt_bio.diffdock.tensor_product import FullyConnectedTensorProduct
 
 log = logging.getLogger(__name__)
@@ -900,6 +901,7 @@ class DeviceScoreNetwork:
                                                       **form(confidence_edge_tp or edge_tp)))
         self._confidence = (None if host.confidence_model is None
                             else DeviceConfidence(host.confidence_model, self.confidence_convs))
+        account_state.register(self.drop_trace)   # the cached graphs are the last complex's
 
     def score_fn(self, graph):
         from tt_bio.diffdock.conv import pad_nodes
@@ -1027,6 +1029,14 @@ class DeviceConfidence:
         self._held = {}
         self.first_layer = len(WIRING)
         self._same = {}                   # conv -> (out, src, edges, update), see _conv
+        account_state.register(self.drop)
+
+    def drop(self):
+        """Free the last receptor's tables, edges and first-layer updates (`tt_bio.account_state`)."""
+        _free([held for _, held in self._held.values()])
+        account_state.free(*(update for *_, update in self._same.values()))
+        self._held.clear()
+        self._same.clear()
 
     def _keep(self, key, src: Tensor, build):
         """*build()*'s upload for *key*, rebuilt only when *src* is a different host tensor."""
