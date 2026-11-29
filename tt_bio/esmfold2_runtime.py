@@ -1342,10 +1342,6 @@ def patch_esmfold2(model, esmc_repo: str = "biohub/ESMC-6B", persistent_lm: bool
             z = kw["z"]
             keep, z.keep = z.keep, None
             kw = dict(kw, z=keep if keep is not None else z.host)
-        # The trunk's first pass left its in-projection copies inside the blocks this trunk's pairs need.
-        from tt_bio import tenstorrent
-        tenstorrent.reseat_width_variants()
-        dram_peak("esmfold2/variants-reseated")
         try:
             return _confidence(*args, **kw)
         finally:

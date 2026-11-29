@@ -8872,54 +8872,9 @@ def evict_shape_keyed(dev=None) -> tuple[int, int]:
     for _, m in _ZERO_MASKS.values():
         ttnn.deallocate(m)
     _ZERO_MASKS.clear()
-    _VARIANTS_SEATED[0] = 0
     gc.collect()
     DRAM_REFUSALS[0] = 0
     return n, k
-
-
-#: `width_variants` entries the last `reseat_width_variants` saw, so a fold that built none does no work.
-_VARIANTS_SEATED = [0]
-
-
-def reseat_width_variants() -> int:
-    """Move the triangle multiplications' per-width in-projection copies to lower DRAM; the number moved.
-
-    A copy is uploaded on first use, between the pair-sized temporaries of that pass, and stays at the
-    start of a block one of them freed. Each one leaves that block too short for the next pair: a
-    1024-token ESMFold2 fold on a Wormhole chip was refused 44.7 MiB per bank in the confidence head
-    with 196 MiB free, the largest block 43.4 MiB (2026-11-28). A copy is cloned and the lower of the
-    two kept, so the copies collect in the lowest blocks and the others are whole again. Same bytes.
-    """
-    k = sum(len(c) for t in _TRIMULS for c in t.width_variants())
-    if k == _VARIANTS_SEATED[0]:
-        return 0
-    moved = [0]
-
-    def low(v):
-        if isinstance(v, (list, tuple)):
-            return type(v)(low(x) for x in v)
-        if not isinstance(v, ttnn.Tensor) or not v.is_allocated():
-            return v
-        try:
-            c = ttnn.clone(v)
-        except RuntimeError as exc:
-            if not is_dram_refusal(exc):
-                raise
-            return v
-        if c.buffer_address() > v.buffer_address():
-            c, v = v, c
-        else:
-            moved[0] += 1
-        ttnn.deallocate(v)
-        return c
-
-    for t in list(_TRIMULS):
-        for cache in t.width_variants():
-            for key in list(cache):
-                cache[key] = low(cache[key])
-    _VARIANTS_SEATED[0] = k
-    return moved[0]
 
 
 def is_dram_refusal(exc: BaseException) -> bool:
