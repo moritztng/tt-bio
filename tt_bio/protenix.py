@@ -4406,16 +4406,22 @@ class Trunk(_KeyedWeights):
             # MSA module has read it.
             z3, s = carry
             carry.clear()
-            zc = self._lin(self._ln(z3, "layernorm_z_cycle.weight", "layernorm_z_cycle.bias"), "linear_no_bias_z_cycle.weight")
-            # The previous pair, zc and an unparked z_init are each a whole pair tensor (2 GiB in
-            # bf16 at 2048 tokens, C_Z 256), and zc used to live to the end of the cycle: the add
-            # held four of them and --fast died on the fourth on a 12 GiB Wormhole chip. The old
-            # pair goes once zc is made, and zc and the upload go right after the add. Still
-            # `ttnn.add`: `add_` into the upload saves one more pair but moved exact's l2048
-            # digest on Blackhole.
+            # The previous pair, its norm, zc and an unparked z_init are each a whole pair tensor
+            # (2 GiB in bf16 at 2048 tokens, C_Z 256), and zc used to live to the end of the cycle:
+            # the add held four of them and --fast died on the fourth on a 12 GiB Wormhole chip.
+            # The old pair goes once it is normed, so the projection lands in the block it leaves:
+            # held across it, 1920 tokens with a 16,384-row MSA was refused zc on Wormhole, 157.3 MiB
+            # a bank against a 156.8 MiB largest block with 546 free. zc and the upload go right
+            # after the add. Still `ttnn.add`: `add_` into the upload saves one more pair but moved
+            # exact's l2048 digest on Blackhole.
             free = not ops.taping()
+            zn = self._ln(z3, "layernorm_z_cycle.weight", "layernorm_z_cycle.bias")
             if free:
                 ttnn.deallocate(z3)
+            zc = self._lin(zn, "linear_no_bias_z_cycle.weight")
+            if free:
+                ttnn.deallocate(zn)
+            del zn
             zi = host_unpark(z_init)
             z3 = ttnn.add(ttnn.reshape(zi, (1, N, N, self.C_Z)), zc)
             if zi is not z_init:
