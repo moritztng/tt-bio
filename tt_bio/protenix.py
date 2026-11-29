@@ -4870,18 +4870,33 @@ class TrunkInput(_KeyedWeights, Module):
 
     def __call__(self, s_inputs, relp, token_bonds):
         """s_inputs (N,449); relp (N,N,139); token_bonds (N,N,1), or (N,N,6) under Mol-1-constraint. Returns (s_init (N,c_s),
-        z_init (N,N,c_z))."""
+        z_init (N,N,c_z)).
+
+        relp and token_bonds are consumed: each pair tensor is freed as soon as its projection exists, so at most
+        three [N, N, c_z] are live at once. Kept to the end it was four of them beside both inputs, 171 MiB a bank
+        each at 2048 tokens, and a second fold in the process was refused the bond projection here."""
         N = s_inputs.shape[0]
         s_init = self._lin(s_inputs, "linear_no_bias_sinit.weight")
         cz = self._w["linear_no_bias_zinit1.weight"].shape[0]
         z1 = ttnn.reshape(self._lin(s_init, "linear_no_bias_zinit1.weight"), (N, 1, cz))
         z2 = ttnn.reshape(self._lin(s_init, "linear_no_bias_zinit2.weight"), (1, N, cz))
-        z = ttnn.add(z1, z2)
-        rel = (self.relp_gather(*relp, N) if isinstance(relp, tuple)
-               else self._lin(relp, "relative_position_encoding.linear_no_bias.weight"))
-        z = ttnn.add(z, rel)
-        z = ttnn.add(z, self._lin(token_bonds, "linear_no_bias_token_bond.weight"))
-        return s_init, z
+        if isinstance(relp, tuple):
+            rel = self.relp_gather(*relp, N)
+        else:
+            rel = self._lin(relp, "relative_position_encoding.linear_no_bias.weight")
+            ttnn.deallocate(relp)
+        z = self._plus(ttnn.add(z1, z2), rel)
+        bond = self._lin(token_bonds, "linear_no_bias_token_bond.weight")
+        ttnn.deallocate(token_bonds)
+        return s_init, self._plus(z, bond)
+
+    @staticmethod
+    def _plus(a, b):
+        """a + b, both freed."""
+        out = ttnn.add(a, b)
+        ttnn.deallocate(a)
+        ttnn.deallocate(b)
+        return out
 
     # relp_gather: column k of the 139-wide one-hot -> its digit in one joint id per pair,
     # ((d_res * 66 + d_tok) * 2 + same_entity) * 6 + d_chain. Exact in fp32 (max 52271).
