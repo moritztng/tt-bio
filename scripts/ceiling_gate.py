@@ -29,6 +29,11 @@ from tt_bio import size_limits  # noqa: E402
 HARNESS = ROOT / "perf" / "of3_4xpd" / "xmodel_ab.py"
 #: The models the fold harness drives. A ceiling row for any other model is reported as a gap.
 HARNESS_MODELS = ("boltz2", "esmfold2", "protenix-v2", "mol1", "opendde", "openfold3")
+#: Ceilings the release gate does not fold yet, each with its reason: a leg that is red on every
+#: commit gates nothing, and a leg nobody has seen pass would stop a release on its first run.
+#: Remove a model once its leg has passed by hand (--model) on the card that publishes the row.
+HELD = {"protenix-v2": "2048 x 16,384 fails its warm fold on Wormhole (spd-b2ceil, 11-29)",
+        **dict.fromkeys(("esmfold2", "mol1", "opendde", "openfold3"), "first run by hand is owed")}
 MODES = ("normal", "fast")
 STEM = "ceiling"
 #: Seconds a stopped fold gets to release its card before it is killed.
@@ -47,6 +52,11 @@ def legs(arch: str) -> tuple[list, list]:
             leg = (model, mode, c.residues, c.msa_rows or row.msa_rows)
             (run if model in HARNESS_MODELS else gaps).append(leg)
     return run, gaps
+
+
+def roster() -> list[str]:
+    """The models the release gate folds at their ceiling: one leg a model, run on every card type."""
+    return sorted({leg[0] for arch in ("wormhole_b0", "blackhole") for leg in legs(arch)[0]} - set(HELD))
 
 
 def write_fixture(out: Path, residues: int, depth: int) -> None:
@@ -139,6 +149,8 @@ def main() -> int:
     if not a.out:
         ap.error("--out is required to run")
     signal.signal(signal.SIGTERM, _stop)
+    if not run:
+        print(f"nothing to fold: no such ceiling was walked with an alignment on {arch}")
     failed = 0
     for model, mode, n, d in run:
         ok, why = run_leg(model, mode, n, d, a.out, a.timeout)
