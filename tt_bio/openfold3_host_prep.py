@@ -210,6 +210,15 @@ def derive_block_aux(features: dict) -> dict:
         atom_mask=atom_mask, num_blocks=nb, n_query=N_QUERY, n_key=N_KEY,
         pad_len_right_q=pad_right, key_block_idxs=key_block_idxs,
         invalid_mask=invalid_mask)
+    # A block of pad queries (`pad_atom_features`) attends to nothing, so its key window is
+    # free. The reference shifts it back onto the last real atoms, up to a whole atom bucket
+    # away from the block; here it takes the window an unpadded axis has, next to its block,
+    # so the superset attention's frame is as wide as at the exact atom count.
+    pad_blocks = torch.arange(nb) * N_QUERY >= int(atom_mask.sum())
+    if pad_blocks.any():
+        key_block_idxs[pad_blocks] = get_block_indices(
+            atom_mask=torch.ones_like(atom_mask), n_query=N_QUERY, n_key=N_KEY,
+            device=torch.device("cpu"))[0][pad_blocks]
     npe_q_indices = F.pad(atom_to_token_index, (0, pad_right), value=0).reshape(nb, N_QUERY).long()
     npe_k_indices = torch.gather(
         atom_to_token_index.unsqueeze(0).expand(nb, n_atom), 1, key_block_idxs.long())
