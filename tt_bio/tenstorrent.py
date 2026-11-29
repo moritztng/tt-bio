@@ -13748,12 +13748,14 @@ class TriangleAttention(Module):
             bias_heads = not (self.ending and not self.transpose_bias)
             # triatt_ln TR: the ending variant norms x^T straight out of x, no transpose pass (x is square,
             # so x^T has x's shape and the L1-qkv test above reads the same).
+            # Not after a starting `triatt_sdpa_tail`, which wrote its sum only to z^T ("zt_only"): x is stale then.
             zt = getattr(self, "_zt", None)
+            zt_only = bool(zt) and len(zt) > 1 and zt[1] == "zt_only"
             fused = (_triatt_ln.ln_qkvgb_heads(
                 x, self.layer_norm_weight, self.layer_norm_bias, self.qkvgb_weight,
                 _mm_generic.ckc_args(self.compute_kernel_config), self.n_heads, self.head_dim,
                 int(self.bias_weight.shape[-1]), tuple(COMPUTE_GRID_MAIN), transposed=True, pitch=pitch_ok,
-                bias_heads=bias_heads) if self.ending and fusable and not zt else None)
+                bias_heads=bias_heads) if self.ending and fusable and not zt_only else None)
             if self.ending and fused is None:
                 # The destination is L1 only where the layer_norm below still fits beside it
                 # (`_ln_transpose_memory_config`): its static circular buffers are 274 944 B per
