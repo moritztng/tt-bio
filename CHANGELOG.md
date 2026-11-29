@@ -10,6 +10,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ### Changed
 - **ESMFold2 on Wormhole is limited to 1536 residues, down from 1664.** A 1664-residue fold now runs out of chip memory (with an alignment on the first fold, single-sequence on the second fold in the same worker), so the size is refused up front instead of failing part way. 1536 residues with a 16,384-row alignment folds twice in a row (574 s and 564 s on a Wormhole Galaxy chip at 1000 MHz). `esmfold2-fast` and Blackhole are unchanged.
+- **`tt-bio dock` keeps a ligand's whole reverse diffusion on the card, and the confidence network joins the fused kernel on Blackhole.**
+  A ligand in a 64-ligand screen against one receptor takes about 19 s on one Blackhole chip (1350 MHz, 10 poses),
+  where it took about 25 s. Top pose within 2 A of the crystal ligand on the 85-complex PoseBusters subset: 24.7 %,
+  the same as the card's fp32 form (paired 95 % interval -3.5 to +3.5 points). `--max_parallel_samples` below the
+  pose count and `--save_trajectory` step the diffusion from the host as before. Poses can differ from the
+  previous default on Blackhole for the same seed.
 - **`tt-bio dock` uses the fused edge kernel on Blackhole by default, and its accuracy is graded on PoseBusters.**
   The score network's convolutions run about 3.6x faster per diffusion step (0.91 s to about 0.25 s, 10 poses, one
   Blackhole chip at 1350 MHz); the torsion head and the confidence network keep the fp32 form, and Wormhole is
