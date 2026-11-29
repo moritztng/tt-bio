@@ -29,6 +29,7 @@ import json
 import math
 import os
 import random
+import re
 import statistics
 import subprocess
 import sys
@@ -125,6 +126,21 @@ def smiles_of(i):
     return None if m is None else Chem.MolToSmiles(Chem.RemoveHs(m))
 
 
+def crashed(out_dir: Path, i: str) -> bool:
+    """The worker died on this complex twice, the second time as the first job of a fresh
+    process. It is an outcome of the arm (the form cannot dock it), not a complex to retry."""
+    return (out_dir / i / "CRASHED").exists() and not docked(out_dir, i)
+
+
+def _death(log: Path) -> str | None:
+    """The exception a dead worker left in its log, or None if it was stopped from outside."""
+    text = log.read_text(errors="replace")
+    if "Traceback" not in text or "KeyboardInterrupt" in text:
+        return None
+    hit = re.search(r"^\w[\w.]*(?:Error|Exception|Exit)\b.*$", text[text.rindex("Traceback"):], re.M)
+    return hit.group(0)[:300] if hit else "worker died without an exception line"
+
+
 def dock_chunk(ids, out_dir: Path, seed: int, device: str = "cpu", edge_tp: str = "gemm"):
     """Dock `ids` in THIS process with the default recipe. Used by the worker subprocess.
 
@@ -183,7 +199,7 @@ def dock(ids, out_dir: Path, workers: int, chunk: int, seed: int, threads: int,
         # and the whole list is one chunk. A clock sample runs for the length of the arm, because
         # a device timing without the AICLK it ran at is not a measurement.
         workers, chunk = 1, max(1, len(ids))
-    todo = [i for i in ids if not docked(out_dir, i)]
+    todo = [i for i in ids if not docked(out_dir, i) and not crashed(out_dir, i)]
     print(f"{len(ids)} complexes, {len(ids) - len(todo)} already docked, {len(todo)} to go",
           flush=True)
     chunks = [todo[s:s + chunk] for s in range(0, len(todo), chunk)]
@@ -226,6 +242,19 @@ def dock(ids, out_dir: Path, workers: int, chunk: int, seed: int, threads: int,
                 done = sum(1 for i in part if docked(out_dir, i))
                 print(f"chunk {part[0]}..{part[-1]}: rc={p.returncode} {done}/{len(part)} "
                       f"({time.time() - t0:.0f}s elapsed)", flush=True)
+                rest = [i for i in part if not docked(out_dir, i)]
+                why = _death(logs / f"dock-{part[0]}.log") if p.returncode and rest else None
+                if why:
+                    # The worker died on rest[0] and took the complexes behind it down too.
+                    # Give it one fresh process of its own before calling it a crash: the
+                    # first death may be the chip state its predecessors left.
+                    if rest[0] == part[0]:
+                        (out_dir / rest[0]).mkdir(exist_ok=True)
+                        (out_dir / rest[0] / "CRASHED").write_text(why + "\n")
+                        print(f"CRASHED {rest[0]}: {why}", flush=True)
+                        rest = rest[1:]
+                    if rest:
+                        chunks.insert(0, rest)
     # The done-marker must assert the work this run did, not the artifacts it happens to find.
     # On 2026-11-27 Galaxy .112 was launched without the checkpoints: all 20 workers raised
     # CheckpointMissing, every chunk returned rc=1 0/n, and the run still printed
@@ -247,6 +276,7 @@ def dock(ids, out_dir: Path, workers: int, chunk: int, seed: int, threads: int,
         for ln in lg.read_text(errors="replace").splitlines():
             if ln.startswith("FAILED ") or ln.startswith("skip "):
                 refused.add(ln.split(None, 2)[1].rstrip(":"))
+    refused |= {i for i in ids if crashed(out_dir, i)}
     unexplained = [i for i in ids if not docked(out_dir, i) and i not in refused]
     el = time.time() - t0
     if unexplained:
