@@ -4,7 +4,8 @@ two in sequence under one sync (what a channel-major reader has to beat), and at
 one-part limit lifted (the two-part reader, bit-compared with the sequence).
 
 Shapes are RFD4's: hidden 256 -> c_z 384, bf16 pair stream, g_out bfp8 (trimul_t1g8), p GEMM HiFi2. The contraction's
-output is bf16 at batch 1 and bfp8 at a batch (pair_x8), so the move reads what the trunk gives it.
+output is bf16 at batch 1 and bfp8 at a batch (pair_x8), and the moved x stays bfp8 there (pair_x8t), so each leg
+reads what the trunk gives it.
 
 Ablation masks. T2 (trimul_tail.T2_ABL): 1 LayerNorm, 2 p GEMM, 8 epilogue, 16 sigmoid, 32 no writes, 64 no reads.
 Move (permute_back_pk.ABL): 1 no read, 2 no tilize / transpose, 4 no write. T2CM data movement (T2_DMABL): 1 no
@@ -90,11 +91,12 @@ for B in ints(A.batches):
     gen = torch.Generator().manual_seed(n * 7 + B)
     x = (torch.randn(B, n, n, K, generator=gen) * 2 + torch.randn(B, n, n, 1, generator=gen)).to(torch.bfloat16)
     zh = torch.randn(B, n, n, N, generator=gen).to(torch.bfloat16)
-    d = {"x": up(x), "xcm": up(x.permute(0, 3, 1, 2), ttnn.bfloat16 if B == 1 else ttnn.bfloat8_b),
+    xdt = ttnn.bfloat16 if B == 1 else ttnn.bfloat8_b
+    d = {"x": up(x, xdt), "xcm": up(x.permute(0, 3, 1, 2), xdt),
          "g": up(torch.randn(B, n, n, N, generator=gen), ttnn.bfloat8_b),
          "w": up(torch.randn(K, N, generator=gen) / K ** 0.5),
          "gamma": up(1 + 0.1 * torch.randn(1, K, generator=gen)), "beta": up(0.1 * torch.randn(1, K, generator=gen))}
-    xo = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n, K]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+    xo = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n, K]), xdt, ttnn.TILE_LAYOUT, dev,
                                         ttnn.DRAM_MEMORY_CONFIG)
     t2 = lambda z, xin=None: TT.fused_tail_ln(d["x"] if xin is None else xin, d["gamma"], d["beta"], d["w"],  # noqa: E731
                                               d["g"], z, ckc, grid, stream16=True)
