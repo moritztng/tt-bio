@@ -5,7 +5,7 @@ read that bucket, so nothing saw it. This walks each planner that derives a bloc
 the token count over the whole ladder on a Wormhole Galaxy chip and a Blackhole p150a, and marks:
 
   FALLBACK  the plan declines or pads at a bucket below one where it does not (a ceiling at the top is not flagged)
-  SPIKE     the plan's cost proxy is >= --bar above the mean of its two neighbours
+  SPIKE     the plan's cost proxy is >= --bar above BOTH neighbours (a step to a new level is not flagged)
   DIP       same, below (a bucket that is much cheaper than its neighbours is the same finding seen from the side)
 
 The cost proxy is per planner (blocks, re-reads, padded area) and is a count, not a time. A flag names a bucket to
@@ -248,11 +248,11 @@ def walk(name, fn, lo, hi, bar):
         if r["flag"]:
             continue
         if None not in (a["cost"], r["cost"], b["cost"]):
-            fit = (a["cost"] + b["cost"]) / 2
-            if r["cost"] >= bar * fit:
-                r["flag"] = f"SPIKE {r['cost'] / fit:.2f}x"
-            elif r["cost"] * bar <= fit:
-                r["flag"] = f"DIP {r['cost'] / fit:.2f}x"
+            hi, lo = max(a["cost"], b["cost"]), min(a["cost"], b["cost"])
+            if r["cost"] >= bar * hi:          # above BOTH neighbours: a step up to a new level is not a spike
+                r["flag"] = f"SPIKE {r['cost'] / hi:.2f}x"
+            elif r["cost"] * bar <= lo:
+                r["flag"] = f"DIP {r['cost'] / lo:.2f}x"
     return rows
 
 
@@ -261,7 +261,7 @@ def main():
     ap.add_argument("--part", choices=[*PARTS, "both"], default="both")
     ap.add_argument("--lo", type=int, default=64)
     ap.add_argument("--hi", type=int, default=2048)
-    ap.add_argument("--bar", type=float, default=1.3, help="cost proxy over the neighbours' mean that flags a bucket")
+    ap.add_argument("--bar", type=float, default=1.3, help="cost proxy over both neighbours that flags a bucket")
     ap.add_argument("--only", default="", help="comma-separated planner names")
     ap.add_argument("--flags-only", action="store_true", help="print only flagged buckets")
     ap.add_argument("--json", default="")
