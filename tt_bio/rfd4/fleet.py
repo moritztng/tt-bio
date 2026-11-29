@@ -135,7 +135,8 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
                         rows.append({"cif": str(out_dir / f"{one}_generated.cif"), "name": one,
                                      "example_id": row.get("example_id"),
                                      "tokens": row.get("tokens"),
-                                     "runtime_s": row.get("runtime_s")})
+                                     "runtime_s": row.get("runtime_s"),
+                                     "load_s": row.get("load_s"), "chip": row.get("chip")})
                     if verbose:
                         print(f"[design:{name}] {len(names)} design(s) done "
                               f"({row.get('runtime_s', '?')}s)", flush=True)
