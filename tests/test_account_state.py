@@ -140,3 +140,22 @@ def test_every_holder_of_input_state_is_registered(monkeypatch):
     M._STATIC_KNN_CACHE[(4, 2)] = M._NN_ROWS_CACHE[(4, 2)] = M._ATTN_INDEX_CACHE["k"] = object()
     account_state.drop_all()
     assert not any(caches)
+
+
+def test_a_dock_forgets_its_receptor():
+    from tt_bio.diffdock import esm
+    from tt_bio.diffdock.score_model import HostScoreNetwork
+
+    enc = esm.memoize(lambda seq: torch.zeros(1, len(seq) + 2, 4))
+    esm._ENCODERS["test"] = enc
+    account_state.register(esm.drop_embeddings)
+    try:
+        enc("MKV")
+        host = HostScoreNetwork(types.SimpleNamespace(config=None, receptor_cache=("tower",)))
+        host._confidence_receptor = ("key", "centre", "receptor")
+        assert enc.cache
+        account_state.drop_all()
+        assert not enc.cache and host._confidence_receptor == (None, None, None)
+        assert host.model.receptor_cache is None
+    finally:
+        del esm._ENCODERS["test"]

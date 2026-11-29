@@ -14,6 +14,7 @@ from functools import lru_cache, partial, wraps
 from types import BuiltinFunctionType, FunctionType, MappingProxyType, MethodType, ModuleType
 
 from . import ops
+from . import account_state
 from . import back_ln as _back_ln
 from . import reblock_permute as _reblock
 from . import triatt_qkv as _triatt_qkv
@@ -19369,6 +19370,8 @@ class TorchWrapper(nn.Module):
         self.tt_device = get_device()
         self._runtime_cache = {}
         self._first_forward_pass = True
+        # What a model keeps between forwards (static caches, a capture's input buffers) is the last input's.
+        account_state.register(self.reset_static_cache)
         kernel_cls = (
             ttnn.types.WormholeComputeKernelConfig
             if self.tt_device.arch() == ttnn.Arch.WORMHOLE_B0
