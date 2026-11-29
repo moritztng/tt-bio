@@ -32,9 +32,10 @@ from .. import dit_pair_bias
 from .. import ops
 from .. import outer_residual
 from .. import rne_add
+from ..addcmul_at import addcmul_at
 from ..envflags import env_flag
 from ..tenstorrent import (CORE_GRID_MAIN, Module, TriangleMultiplication, WeightScope, _pair_proj_minimal_matmul,
-                           TraceScratch, _sdpa_program_config_for_lengths, bfp8_fidelity, device_generation,
+                           TraceScratch, _ColWin, _sdpa_program_config_for_lengths, bfp8_fidelity, device_generation,
                            download, dram_rise, fused_sdpa,
                            lever, lever_scope, model_levers, refusals_learned, trace_region_size,
                            under_lever_scope, upload)
@@ -118,6 +119,9 @@ class AdaptiveNorm(Module):
     projections: W (w * rms0(c)) = (W diag(w)) rms0(c), where rms0 is the RMSNorm without a weight.
     So every adaptive norm of a pass reads the same rms0(cond), which the trunk computes once
     (`cn`) instead of 28 times (two per block).
+
+    `win` (`tok_choist`) is this norm's (gamma, beta) as column windows of the trunk's wide projections of
+    the same rms0(cond): the modulation is then one kernel reading both in place.
     """
 
     def __init__(self, state_dict, ckc, dtype=None):
@@ -129,21 +133,29 @@ class AdaptiveNorm(Module):
         self.gamma_b = self.torch_to_tt("to_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
         self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=self.dtype)
 
-    def __call__(self, x, cond, mask, cn=None):
+    def __call__(self, x, cond, mask, cn=None, win=None):
         """`cn` is rms0(cond) when the caller already has it."""
         ckc = self.compute_kernel_config
         xn = _rms(x, None, ckc)
-        own = cn is None
-        if own:
-            cn = _rms(cond, None, ckc)
-        gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid")
-        beta = self._lin(cn, self.beta_w, dtype=self.dtype)
-        if own:
-            ttnn.deallocate(cn)
-        out = ttnn.add(ttnn.multiply(xn, gamma), beta)
+        out = None
+        if win is not None:
+            gamma, beta = win
+            out = addcmul_at(beta[0], xn, gamma[0], beta[2], x_off=beta[1], z_off=gamma[1])
+            if out is None:
+                gamma, beta = gamma.cut(), beta.cut()
+        else:
+            own = cn is None
+            if own:
+                cn = _rms(cond, None, ckc)
+            gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid")
+            beta = self._lin(cn, self.beta_w, dtype=self.dtype)
+            if own:
+                ttnn.deallocate(cn)
+        if out is None:
+            out = ttnn.add(ttnn.multiply(xn, gamma), beta)
+            ttnn.deallocate(gamma)
+            ttnn.deallocate(beta)
         ttnn.deallocate(xn)
-        ttnn.deallocate(gamma)
-        ttnn.deallocate(beta)
         return _mul_mask(out, mask)
 
 
@@ -158,11 +170,20 @@ class AdaptiveScale(Module):
         self.w = self.torch_to_tt("to_adaln_zero_gamma.0.weight", dtype=self.dtype)
         self.b = self.torch_to_tt("to_adaln_zero_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
 
-    def __call__(self, x, cond, mask):
-        gamma = self._lin(cond, self.w, bias=self.b, dtype=self.dtype, activation="sigmoid")
-        out = _mul_mask(ttnn.multiply(x, gamma), mask)
-        ttnn.deallocate(gamma)
-        return out
+    def __call__(self, x, cond, mask, win=None):
+        """`win` (`tok_choist`) is `(gate, zero)`: the gate as a column window of the trunk's wide projection
+        and a [1, n, dim] zero, so the multiply is `addcmul_at`'s 0 + x * gate with the gate read in place."""
+        out = None
+        if win is not None:
+            gate, zero = win
+            out = addcmul_at(zero, x, gate[0], gate[2], z_off=gate[1])
+            gamma = gate.cut() if out is None else None
+        else:
+            gamma = self._lin(cond, self.w, bias=self.b, dtype=self.dtype, activation="sigmoid")
+        if out is None:
+            out = ttnn.multiply(x, gamma)
+            ttnn.deallocate(gamma)
+        return _mul_mask(out, mask)
 
 
 def _token_weights(mod):
@@ -219,11 +240,13 @@ class TransitionADALN(Module):
         self.transition = Transition(self.scope("transition"), ckc, dtype=self.dtype)
         self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype)
 
-    def __call__(self, x, cond, mask, cn=None):
-        h = self.adaln(x, cond, mask, cn)
+    def __call__(self, x, cond, mask, cn=None, hoist=None):
+        """`hoist` is this sublayer's `(norm windows, scale window)` under `tok_choist`."""
+        norm_win, scale_win = hoist or (None, None)
+        h = self.adaln(x, cond, mask, cn, norm_win)
         t = self.transition(h)
         ttnn.deallocate(h)
-        out = self.scale_output(t, cond, mask)
+        out = self.scale_output(t, cond, mask, scale_win)
         ttnn.deallocate(t)
         return out
 
@@ -373,12 +396,13 @@ class AttnADALN(Module):
         self.mha = PairBiasAttention(self.scope("mha"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype)
         self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype)
 
-    def __call__(self, x, z, cond, mask, pair_bias_mask, cn=None, bias=None):
-        """`cn` and `bias` are the trunk's per-pass shares (see `TrunkBlock`)."""
-        h = self.adaln(x, cond, mask, cn)
+    def __call__(self, x, z, cond, mask, pair_bias_mask, cn=None, bias=None, hoist=None):
+        """`cn`, `bias` and `hoist` are the trunk's per-pass shares (see `TrunkBlock`)."""
+        norm_win, scale_win = hoist or (None, None)
+        h = self.adaln(x, cond, mask, cn, norm_win)
         a = self.mha(h, z, pair_bias_mask, bias)
         ttnn.deallocate(h)
-        out = self.scale_output(a, cond, mask)
+        out = self.scale_output(a, cond, mask, scale_win)
         ttnn.deallocate(a)
         return out
 
@@ -394,15 +418,16 @@ class TrunkBlock(Module):
         self.mhba = AttnADALN(self.scope("mhba"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype)
         self.transition = TransitionADALN(self.scope("transition"), ckc, dtype=self.dtype)
 
-    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None):
+    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None, hoist=(None, None)):
         """`x` is the masked residual stream in `residual_dtype`; the sublayers read a `dtype` copy
         of it, as autocast hands a matmul bf16 inputs. Both sublayers mask their own output, so the
         residual adds need no mask (`res_mask` is accepted for the old call shape and unused).
         `cn` (rms0(cond)) and `bias` (this block's pre-scaled pair bias) are the trunk's per-pass
-        shares; without them the block builds its own. Does not free `x`."""
+        shares; without them the block builds its own. `hoist` is `Trunk._windows` for this block, one entry a
+        sublayer. Does not free `x`."""
         given, h = x, _as(x, self.dtype)
-        subs = (lambda h: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias),
-                lambda h: self.transition(h, cond, mask, cn))
+        subs = (lambda h: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias, hoist[0]),
+                lambda h: self.transition(h, cond, mask, cn, hoist[1]))
         for k, sub in enumerate(subs):
             u = sub(h)
             if h is not x:
@@ -873,6 +898,9 @@ class Trunk(Module):
     #: path. Replaced, never mutated in place, so the class default serves a stand-in trunk that never runs
     #: `__call__` and a bench that calls `run_pass` directly.
     _ran = (0, 0)
+    #: `tok_choist`'s stacked conditioning weights (`_stack_cond`), None when the lever is off. An A/B can hold
+    #: both arms on one build by setting it to None and back.
+    choist, _zero = None, (None, None)
 
     def __init__(self, state_dict, ckc, nlayers: int = 24, n_heads: int = 16, every_n: int = 2,
                  dtype=None, residual_dtype=None, pair_residual_dtype=None, training: bool = False,
@@ -912,11 +940,54 @@ class Trunk(Module):
                                         layout=ttnn.TILE_LAYOUT, device=self.device)
                         for g in self.bias_groups]
         self._group_at = {g[0]: k for k, g in enumerate(self.bias_groups)}
+        # tok_choist: every adaptive norm and scale of a pass reads the same conditioning, so their projections run
+        # as three wide linears a pass and each sublayer reads its columns in place. Not under a tape.
+        if "tok_choist" in self._levers and self.dtype == ttnn.bfloat16 and not training:
+            self.choist = self._stack_cond()
         # pair_bias_rms: each group's biases as one program from zb (RMSNorm, projection, head-first layout, split)
         self.bias_wts = None
         if "pair_bias_rms" in self._levers:
             self.bias_wts = [dit_pair_bias.rms_weight([mhas[i].bias_w_host for i in g], self.device)
                              for g in self.bias_groups]
+
+    def _stack_cond(self):
+        """`tok_choist`: the 84 conditioning projections of a pass stacked over their output columns into three
+        weights, `(gamma_w, gamma_b, beta_w, scale_w, scale_b)`. Sublayer k of block i owns columns
+        [(2 i + k) * dim, (2 i + k + 1) * dim) of each."""
+        gw, gb, bw, sw, sb = [], [], [], [], []
+        for blk in self.blocks:
+            for sub in (blk.mhba, blk.transition):
+                a, sc = sub.adaln.weights, sub.scale_output.weights
+                wn = a["norm_cond.weight"].float()
+                gw.append((a["to_gamma.0.weight"].float() * wn).t())
+                gb.append(a["to_gamma.0.bias"].float())
+                bw.append((a["to_beta.weight"].float() * wn).t())
+                sw.append(sc["to_adaln_zero_gamma.0.weight"].float().t())
+                sb.append(sc["to_adaln_zero_gamma.0.bias"].float())
+        up = lambda ts, bias=False: ttnn.from_torch(  # noqa: E731
+            torch.cat(ts, dim=-1).reshape(1, -1) if bias else torch.cat(ts, dim=-1).contiguous(),
+            dtype=self.dtype, layout=ttnn.TILE_LAYOUT, device=self.device)
+        self.token_dim = int(gb[0].shape[0])
+        return up(gw), up(gb, True), up(bw), up(sw), up(sb, True)
+
+    def _cond_wide(self, cn, cond):
+        """The pass's wide (gamma, beta, scale) and the zero the scale's kernel adds to, see `_stack_cond`."""
+        gw, gb, bw, sw, sb = self.choist
+        n = int(cond.shape[-2])
+        key = (device_generation(), n)
+        if self._zero[0] != key:
+            self._zero = (key, ttnn.from_torch(torch.zeros(1, n, self.token_dim), dtype=self.dtype,
+                                               layout=ttnn.TILE_LAYOUT, device=self.device))
+        return (self._lin(cn, gw, bias=gb, dtype=self.dtype, activation="sigmoid"),
+                self._lin(cn, bw, dtype=self.dtype),
+                self._lin(cond, sw, bias=sb, dtype=self.dtype, activation="sigmoid"), self._zero[1])
+
+    def _windows(self, wide, i):
+        """Block i's share of `_cond_wide`: `((gamma, beta), (scale, zero))` for each of its two sublayers."""
+        gamma, beta, scale, zero = wide
+        d = self.token_dim
+        return tuple(((_ColWin(gamma, off, d), _ColWin(beta, off, d)), (_ColWin(scale, off, d), zero))
+                     for off in (2 * i * d, (2 * i + 1) * d))
 
     @staticmethod
     def _masked(out, mask_scaled):
@@ -982,6 +1053,7 @@ class Trunk(Module):
             mask = pair_mask_c = res_mask = None
         ckc = self.compute_kernel_config
         cn = _rms(cond, None, ckc)  # every adaptive norm of the pass reads rms0(cond)
+        wide = None if self.choist is None else self._cond_wide(cn, cond)
         mask_scaled = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
         if zb is None:
             zb = _as(z, self.dtype)  # the attention's pair bias reads z; cast once per pair update
@@ -996,7 +1068,8 @@ class Trunk(Module):
                 else:
                     biases = self._group_biases(self._group_at[i], zb, mask_scaled)
             bias = biases.pop(0)
-            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias)
+            hoist = (None, None) if wide is None else self._windows(wide, i)
+            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias, hoist=hoist)
             self._ran = (self._ran[0], self._ran[1] + 1)
             ttnn.deallocate(bias)
             ttnn.deallocate(s)
@@ -1014,6 +1087,8 @@ class Trunk(Module):
         if zb is not z:
             ttnn.deallocate(zb)
         ttnn.deallocate(cn)
+        for t in wide[:3] if wide is not None else ():
+            ttnn.deallocate(t)
         if mask_scaled is not None:
             ttnn.deallocate(mask_scaled)
         self._ran = (self._ran[0] + 1, self._ran[1])

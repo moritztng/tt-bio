@@ -45,6 +45,9 @@ def main():
                     help="after the warm designs, ROUNDS of [rebuilt, prime, kept]: the pair constant built for "
                          "every design (KEEP_BYTES 0), then twice with keeping on, the second of which reuses it")
     ap.add_argument("--batch", type=int, default=1, help="designs in one call, as one lane of that width")
+    ap.add_argument("--choist-ab", type=int, default=0, metavar="ROUNDS",
+                    help="with TT_BIO_LEVERS=+tok_choist: after the warm designs, one design that compiles the "
+                         "per-block conditioning linears, then ROUNDS of [choist_off, choist_on] on the one build")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
@@ -187,6 +190,16 @@ def main():
         one(r, "rebuilt", keep=False)
         one(r, "prime", keep=True)
         one(r, "kept", keep=True)
+    if a.choist_ab:
+        # One build holds both arms: with `trunk.choist` None the pass runs main's 84 linears, bit for bit.
+        stacked = engine.trunk.choist
+        assert stacked is not None, "build with TT_BIO_LEVERS=+tok_choist"
+        engine.trunk.choist = None
+        one(0, "choist_off_compile")
+        for r in range(a.choist_ab):
+            for kind, arm in (("choist_off", None), ("choist_on", stacked)):
+                engine.trunk.choist = arm
+                one(r, kind)
     if a.sync:
         one(0, "synced", sync=True)
 

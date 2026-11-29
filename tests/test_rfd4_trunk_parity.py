@@ -270,6 +270,49 @@ def test_trunk_stack(nlayers, cycles, mode):
 
 
 @pytest.mark.device
+def test_tok_choist_holds_the_stack_grade(monkeypatch):
+    """`tok_choist` runs a pass's 84 conditioning projections as three wide linears and each sublayer reads its
+    columns in place (`addcmul_at`). The stack has to hold `test_trunk_stack`'s grade against float64 with it on,
+    every window has to be served by the kernel (a declined window would grade the fallback instead), and with
+    the stacked weights taken away again the same build has to be the lever-off trunk bit for bit, which is what
+    the paired design A/B relies on."""
+    from tt_bio import addcmul_at
+    nlayers, cycles = 4, 2
+    w = REF.trunk_weights(nlayers, DIM, DIM_PAIR, DIM_COND, HEADS, seed=11)
+    wb = {k: _bf16(v) for k, v in w.items()}
+    s0, z0, _, mask = REF.block_inputs(1, 128, DIM, DIM_PAIR, DIM_COND, lengths=[96], seed=12)
+    g = torch.Generator().manual_seed(13)
+    conds = [torch.randn(1, 128, DIM_COND, generator=g, dtype=torch.float64) for _ in range(cycles)]
+    ref_s, ref_z = REF.trunk(w, s0, z0, conds, mask, nlayers, n_heads=HEADS)
+    fl_s, fl_z = REF.trunk(wb, _bf16(s0), _bf16(z0), [_bf16(c) for c in conds], mask, nlayers,
+                           n_heads=HEADS, rnd=_MODES["mixed"][1])
+    dev = T.get_device()
+
+    def run(mod):
+        masks = TR.trunk_masks(mask, dev, residual_dtype=ttnn.float32)
+        s, z = mod(_dev(s0, dev), _dev(z0, dev), [_dev(c, dev) for c in conds], masks)
+        return ttnn.to_torch(s).double(), ttnn.to_torch(z).double()
+
+    base_s, base_z = run(TR.Trunk(_scope(w), TR.compute_kernel_config(), nlayers, HEADS, residual_dtype=ttnn.float32))
+    monkeypatch.setenv("TT_BIO_LEVERS", "+tok_choist")
+    mod = TR.Trunk(_scope(w), TR.compute_kernel_config(), nlayers, HEADS, residual_dtype=ttnn.float32)
+    assert mod.choist is not None
+    served, declined = addcmul_at.STATS
+    got_s, got_z = run(mod)
+    assert addcmul_at.STATS == [served + cycles * nlayers * 4, declined]
+    pair = mask[:, :, None] * mask[:, None, :]
+    _grade("trunk 4x2 tok_choist s", got_s, ref_s, fl_s, mask)
+    _grade("trunk 4x2 tok_choist z", got_z, ref_z, fl_z, pair)
+    m, pm = mask.bool(), pair.bool()
+    print(f"tok_choist vs float64: s {_rel_rms(got_s[m], ref_s[m]):.3e} (off {_rel_rms(base_s[m], ref_s[m]):.3e}), "
+          f"z {_rel_rms(got_z[pm], ref_z[pm]):.3e} (off {_rel_rms(base_z[pm], ref_z[pm]):.3e}); "
+          f"on vs off: s {_rel_rms(got_s[m], base_s[m]):.3e}, z {_rel_rms(got_z[pm], base_z[pm]):.3e}")
+    mod.choist = None
+    off_s, off_z = run(mod)
+    assert torch.equal(off_s, base_s) and torch.equal(off_z, base_z)
+
+
+@pytest.mark.device
 def test_full_mask_elision_is_bit_identical(monkeypatch):
     """With no padded token `trunk_masks` hands back None for every mask (the triangle's is None either
     way) and the trunk skips those multiplies. That has to be the identity, bit for bit, on both streams.
