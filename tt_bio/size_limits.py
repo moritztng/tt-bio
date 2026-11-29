@@ -808,9 +808,20 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
     # --- No measured ceiling. Never refused. ---------------------------------------------------
     "boltz2": {
         "wormhole_b0": Ceiling(
-            residues=1920, pass_at=1920, fail_at=2048, binds=MEMORY, mechanism=FRAGMENTATION,
+            residues=1536, pass_at=1536, fail_at=1920, binds=MEMORY, mechanism=FRAGMENTATION,
             msa_rows=8192,
-            evidence="re-walked 2026-09-23 after the combos merge freed the trunk's staged inputs "
+            evidence="lowered from 1920 on 2026-11-29: tag 0.48.0 (92611ef18f) fails 1920 x 8192 "
+                     "rows in normal mode in the cold fold, one WH chip on .111, AICLK 1000 MHz "
+                     "(ws:spd-b2ceil, arm v-dn): the token-bias staging permute "
+                     "(tenstorrent.py _stage_token_bias) asks 225.0 MiB per bank against a "
+                     "201.7 MiB largest block with 595.7 MiB free. The a102dfb5c control still "
+                     "folds it, so this is a regression, and 1920 comes back when it folds twice "
+                     "in one process again. 1536 x 8192 folds twice in one process on main, "
+                     "340.9 s cold and 317.0 s warm in normal mode, 265.7 and 255.3 s under "
+                     "--fast, AICLK 1000 MHz (ws:spd-b2deeptop). Nothing between 1536 and 1920 "
+                     "was run with a deep alignment on 0.48.0. Single-sequence 1920 still folds "
+                     "twice in both modes (v-sn, v-sf). "
+                     "Before that: re-walked 2026-09-23 after the combos merge freed the trunk's staged inputs "
                      "before diffusion (ws:mgx-ceilings, perf/mgxceil, j10glx02 card 16, guard off, "
                      "--host_threads 2, apo CDK2 tiled with 8192 alignment rows). On a2a70b160 1792 "
                      "folds in 813.6 s (pLDDT 0.77, no CA-CA gap over 4.2 A), 1920 in 880.7 s, and "
