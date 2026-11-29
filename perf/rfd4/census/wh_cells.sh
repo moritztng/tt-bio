@@ -1,0 +1,25 @@
+#!/bin/bash
+# Wormhole half of the RFD4 census: one pool cell per size and batch for a lent Galaxy box (spd-galaxy's pool).
+#   wh_cells.sh OUTDIR [SHA]      writes 1-rfn-census-NN-<cell>.sh; copy them to the box and mv into ~/spd/pool/queue/
+# Each cell is idempotent (out/<cell>/ok), runs under ~/spd/rfn-census/run_cell.sh (chip flock, AICLK into cell/aiclk.tsv).
+set -eu
+D=${1:?outdir}; SHA=${2:-7b891f9817}; mkdir -p "$D"; cd "$D"
+mk() {  # seq name mem_gb cap_s description harness-and-args
+cat > "1-rfn-census-$1-$2.sh" <<CELL
+# rfn-census: RFD4 warm designs on main $SHA, $5
+# mem: $3
+# cap: $4
+[ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
+R=\$HOME/spd/rfn-census; T=\$R/trees/t$SHA; P=\$HOME/spd/bat-lever; o=\$R/out/$2
+[ -f \$o/ok ] && exit 0
+[ -e \$o ] && mv \$o \$o.partial-\$(date +%s); mkdir -p \$o
+TREE=\$T bash \$R/run_cell.sh \$CHIP \$o/cell $4 -- bash -c "cd \$R/inputs && TT_BIO_CACHE=\$P/cache BOLTZ_CACHE=\$P/cache HF_HOME=\$P/cache/huggingface PYTHONPATH=\$T:\$T/perf python \$T/perf/rfd4/$6 --weights nvidia/RFD4-Proteina --out \$o"
+r=\$?; [ \$r = 0 ] && touch \$o/ok; exit \$r
+CELL
+}
+hs() { mk "$1" "hs$2" 60 "$3" "$2 tokens b1 host split (compile + 3 warm)" "e2e/host_split.py --spec pdl1-$2.yaml --designs 4 --seed 1010"; }
+bt() { mk "$1" "b$3${4:+l$4}-$2" 90 "$5" "$2 tokens batch $3${4:+ lanes of $4}, 3 warm batches" \
+  "fair/run.py --spec pdl1-$2.yaml --part wh --shared-box --max-foreign-cores 60 --quiet-timeout 60 --batch $3 ${4:+--lane-width $4} --batches 3 --max-attempts 4"; }
+hs 01 352 1500; bt 02 352 4 "" 2400; bt 03 352 4 1 2400
+hs 04 128 900; hs 05 256 1200; hs 06 512 2400
+bt 07 128 4 "" 1200; bt 08 256 4 "" 1800; bt 09 512 4 1 3600
