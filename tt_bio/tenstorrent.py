@@ -19884,14 +19884,17 @@ class DiffusionModule(TorchWrapper):
         bias = ttnn.multiply_(
             bias, (TOKEN_DIM / TOKEN_N_HEADS) ** 0.5
         )
-        # Cut each layer's head-range out of the channel-last bias, then permute it: the whole-tensor
-        # permute wants one block the size of the bias (225 MiB a bank at 1920 tokens) beside the
-        # source, and after a deep-MSA trunk the free space is there but not in one piece. A layer's
-        # slice is 1/24 of that. Same values as slicing the permuted tensor (`_hoist_layer_bias`).
+        # Cut the bias into layers before permuting it: the whole-tensor permute wants one block the
+        # size of the bias (225 MiB a bank at 1920 tokens) beside the source, and after a deep-MSA
+        # trunk the free space is there but not in one piece. The channel cut is a whole number of
+        # tiles (two 16-head layers), because ttnn.slice untilizes its entire input for any other
+        # cut and that copy is the same 225 MiB block. Each group is permuted (18.8 MiB a bank) and
+        # then cut per layer on the head axis. Same values as slicing the permuted tensor.
         # The fp32 token path typecasts the whole tensor and has no list form.
         hoist = _B2_BIAS_SLICE_HOIST and not self.module.token_transformer_fp32
-        n_parts = len(self.module.token_transformer.layers) if hoist else 1
-        dim = bias.shape[-1] // n_parts
+        n_layers = len(self.module.token_transformer.layers) if hoist else 1
+        dim = bias.shape[-1] // n_layers
+        group = 32 // gcd(dim, 32) if hoist else 1
         # Additive padding mask, fused into the bias (bfloat16 for -1e9)
         seq_mask = None
         if token_pad:
@@ -19899,13 +19902,19 @@ class DiffusionModule(TorchWrapper):
             seq_mask[..., seq_len:] = -1e9
             seq_mask = self._from_torch(seq_mask)
         parts = []
-        for i in range(n_parts):
-            part = bias if n_parts == 1 else bias[:, :, :, i * dim : (i + 1) * dim]
-            parts.append(ttnn.permute(part, (0, 3, 1, 2)))
-            if n_parts > 1:
-                ttnn.deallocate(part)
+        for g in range(0, n_layers, group):
+            n = min(group, n_layers - g)
+            cut = bias if not hoist else bias[:, :, :, g * dim : (g + n) * dim]
+            heads = ttnn.permute(cut, (0, 3, 1, 2))
+            if hoist:
+                ttnn.deallocate(cut)
             if seq_mask is not None:
-                parts[i] = ttnn.add_(parts[i], seq_mask)
+                heads = ttnn.add_(heads, seq_mask)
+            if n == 1:
+                parts.append(heads)
+                continue
+            parts += [heads[:, i * dim : (i + 1) * dim, :, :] for i in range(n)]
+            ttnn.deallocate(heads)
         # Nothing reads the source after this: the device conditioning hands its tensor over (the
         # multiply_ above scaled it in place). Kept, it was a second [n, n, heads * layers] copy
         # through the whole sampler: 2.14 GiB at 1728 tokens. Nothing may re-stage from it, hence
