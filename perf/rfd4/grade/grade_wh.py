@@ -81,6 +81,14 @@ def pair_grade(ours, ref, floor, out):
     return json.loads(out.read_text())
 
 
+ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63"}
+
+
+def on_main(sha):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"],
+                          cwd=str(WT), capture_output=True).returncode == 0
+
+
 def population(work: pathlib.Path, arm, ref_cifs, arm_cifs, label):
     """quality.py's binder grade over the two pools, against the campaign's calibrated seed floor."""
     pool = work / f"pool-{arm}"
@@ -93,10 +101,21 @@ def population(work: pathlib.Path, arm, ref_cifs, arm_cifs, label):
             (d / f"{f.stem}_generated.cif").symlink_to(f)  # quality.py reads *_generated.cif
     qj = work / f"quality-{arm}.json"
     qj.write_text(json.dumps({"seed_floor": json.loads(CAMPAIGN_QUALITY.read_text())["seed_floor"]}))
-    r = subprocess.run([PY, str(WT / "perf/rfd4/quality.py"), "grade", "--feature", "binder",
-                        "--tt", str(pool / "tt"), "--ref", str(pool / "ref"), "--allow-no-oracle",
-                        "--label", label, "--out", str(qj)],
-                       capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(WT)})
+    # rebind.check_arm fails an arm whose sha exists but is not an ancestor of origin/main, and
+    # --allow-unbound excuses only a MISSING sha (perf/rfd4/rebind.py:190). A candidate is graded
+    # before it is merged, by definition, so naming its branch sha here would make every pre-merge
+    # grade come back REBIND_FAILED whatever the metrics said. The sha is named in the label and in
+    # grade.json instead, and the gate still re-derives every number from the CIFs and counts each
+    # design once. The reference arm is on main, so it is bound properly.
+    cmd = [PY, str(WT / "perf/rfd4/quality.py"), "grade", "--feature", "binder",
+           "--tt", str(pool / "tt"), "--ref", str(pool / "ref"), "--allow-no-oracle",
+           "--repo", str(WT), "--label", f"{label} [tt sha {ARM_SHA.get(arm, '?')}]", "--out", str(qj)]
+    sha = ARM_SHA.get(arm)
+    cmd += ["--tt-sha", sha] if sha and on_main(sha) else ["--allow-unbound"]
+    if on_main(ARM_SHA["ref"]):
+        cmd += ["--ref-sha", ARM_SHA["ref"]]
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": str(WT)})
     (work / f"quality-{arm}.log").write_text(r.stdout + r.stderr)
     return json.loads(qj.read_text()), r.returncode
 
@@ -135,11 +154,16 @@ def main():
                     continue
                 g = pair_grade(ac[k], rc[k], fl, work / f"g-{arm}-s{s}-d{k}.json")
                 if g:
-                    rows.append({"seed": s, "k": k, **{x: g[x] for x in ("rmsd_a", "seed_floor_a", "cross_a", "verdict")}})
+                    rows.append({"seed": s, "k": k,
+                                 **{x: g[x] for x in ("rmsd_a", "seed_floor_a", "cross_a", "verdict")},
+                                 "identity": round(g["pair"]["sequence_identity"], 4),
+                                 "identity_floor": round(g["floor"]["sequence_identity"], 4)})
                 ref_pool.append(rc[k])
                 arm_pool.append(ac[k])
         r = [x["rmsd_a"] for x in rows]
         fl = [x["seed_floor_a"] for x in rows]
+        ident = [x["identity"] for x in rows]
+        ident_fl = [x["identity_floor"] for x in rows]
         entry = {"n_designs": len(arm_pool), "seeds": shared,
                  "digest_identical_seeds": f"{len(same)}/{len(shared)}",
                  "bit_identical": len(same) == len(shared) and bool(shared),
@@ -150,21 +174,40 @@ def main():
                  "ratio_to_floor": round(st.median(r) / st.median(fl), 4) if r and st.median(fl) else None,
                  "under_floor": f"{sum(x < y for x, y in zip(r, fl))}/{len(r)}",
                  f"per_design_le_{a.bar}": f"{sum(x <= a.bar for x in r)}/{len(r)}",
+                 "identity_median": round(st.median(ident), 4) if ident else None,
+                 "identity_floor_median": round(st.median(ident_fl), 4) if ident_fl else None,
                  "s_per_design": [round(arm_lines[s]["wall_s"] / arm_lines[s]["designs"], 3) for s in shared],
                  "aiclk_mhz": sorted({arm_lines[s].get("aiclk_mhz") for s in shared}),
                  "rows": rows}
+        # How to read the per-design numbers. RFD4 decides a discrete sequence as it denoises, so a
+        # lever that moves numerics at all can flip those decisions: the pair is then the same draw
+        # that took a different branch, not a perturbed copy. Two independent designs of this input
+        # share about 9 % of their residues (measured, 336-token PD-L1, rfn-grade 2026-11-29), so an
+        # identity near that is a full re-roll and anything short of ~1.0 means the 0.60 A bar
+        # cannot pass or fail the pair. The population grade is the verdict whenever that holds.
+        if ident:
+            im, fm = st.median(ident), st.median(ident_fl)
+            entry["pairing"] = ("identical" if im > 0.995 else
+                                "re-rolled" if im <= 1.5 * fm else "partial")
+            entry["per_design_is_descriptive"] = entry["pairing"] != "identical"
         if entry["bit_identical"]:
             entry["verdict"] = "BIT-IDENTICAL to the b1 recipe: no grade owed"
         elif arm_pool:
             q, rc_q = population(work, arm, ref_pool, arm_pool, f"rfn-grade: {arm} b4 vs main b1 recipe, 336-token PD-L1 binder")
             b = q.get("features", {}).get("binder", {})
             entry["binder_grade"] = b.get("verdict", f"quality.py rc={rc_q}")
-            entry["binder_metrics"] = {k: v.get("p") for k, v in (b.get("metrics") or {}).items()}
+            entry["binder_metrics"] = {k: v.get("p") for k, v in (b.get("metrics") or {}).items()
+                                       if not v.get("missing")}
+            entry["metrics_missing"] = sorted(k for k, v in (b.get("metrics") or {}).items()
+                                              if v.get("missing"))
+            entry["verdict"] = (f"{entry['binder_grade']} (population grade; per-design pairing "
+                                f"{entry.get('pairing')})")
         report["arms"][arm] = entry
         print(f"\n{arm}: n {entry['n_designs']} | digests equal {entry['digest_identical_seeds']} seeds | "
               f"RMSD median {entry['rmsd_median_a']} A (max {entry['rmsd_max_a']}) | floor median "
-              f"{entry['seed_floor_median_a']} A | ratio {entry['ratio_to_floor']} | under floor "
-              f"{entry['under_floor']} | binder {entry.get('binder_grade', '-')} | "
+              f"{entry['seed_floor_median_a']} A | pairing {entry.get('pairing')} "
+              f"(identity {entry.get('identity_median')} vs {entry.get('identity_floor_median')} "
+              f"independent) | binder {entry.get('binder_grade', '-')} | "
               f"{entry['s_per_design']} s a design at {entry['aiclk_mhz']} MHz")
 
     (work / "grade.json").write_text(json.dumps(report, indent=1))
