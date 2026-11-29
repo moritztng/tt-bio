@@ -277,6 +277,40 @@ cmajor_pret = lambda s: cmajor(s, Wh=Wt)
 W8 = ttnn.from_torch(bf(w.transpose(-2, -1).contiguous()), layout=TL, device=dev, dtype=ttnn.bfloat8_b)
 cmajor_w8 = lambda s: cmajor(s, Wh=W8)
 
+def probe():
+    """The tail's gated product x = o * sigmoid(g) read out directly: the output weight selects 64 of x's
+    heads*head_dim channels at a time, so the kernel's output IS x (one exact product by 1.0 per element). Logs the
+    worst elements against float64 with the o and g that produced them. 32-wide heads only."""
+    from tt_bio import pwa_heads as PH
+    Xv, Xg, _ = [up(t) for t in PH.expand(wv, wg, wo, H, HD)]
+    g64 = mn.double() @ wg.double()
+    o64 = torch.einsum("hij,rjhc->rihc", w.double(), (mn.double() @ wv.double()).reshape(ROWS, T_, H, HD)).reshape(
+        ROWS, T_, H * HD)
+    x64 = o64 * torch.sigmoid(g64)
+    for sig, rne in ((1, 0), (1, 4), (3, 0), (0, 0)):
+        for sel in range(H * HD // C_M):
+            ws = torch.zeros(H * HD, C_M)
+            ws[sel * C_M + torch.arange(C_M), torch.arange(C_M)] = 1.0
+            Xs = up(PH.expand(wv, wg, bf(ws), H, HD)[2])
+            o = ttnn.matmul(PH.head(mc, Xv, ckc), W, transpose_b=True, **lin)
+            got = ttnn.to_torch(ttnn.transpose(PH.tail(mc, o, Xg, Xs, ckc, sig=sig, rne=rne), -2, -1)).double()
+            sl = slice(sel * C_M, (sel + 1) * C_M)
+            d = (got - x64[..., sl]).abs()
+            top = torch.topk(d.flatten(), 4).indices
+            worst = []
+            for i in top:
+                r, t, c = (int(v) for v in torch.unravel_index(i, d.shape))
+                worst.append(dict(at=[r, t, sel * C_M + c], got=float(got[r, t, c]), x=float(x64[r, t, sl][c]),
+                                  o=float(o64[r, t, sl][c]), g=float(g64[r, t, sl][c])))
+            log(ev="probe", sig=sig, rne=rne, sel=sel, rms=float(d.pow(2).mean().sqrt()), worst=worst)
+
+
+if "probe" in ARMS:
+    ARMS.remove("probe")
+    try:
+        probe()
+    except Exception as e:
+        log(ev="fail", arm="probe", err=str(e)[:300] + " ... " + str(e)[-1500:])
 res = {}
 for name in ARMS:
     try:
