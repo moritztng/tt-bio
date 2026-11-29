@@ -47,8 +47,9 @@ def test_score_one_emits_the_reward_keys_from_openfold3s_confidence_dict(monkeyp
     n_token = 10                                   # 5 + 5 residues, one atom per token here
     host = types.SimpleNamespace(
         features={"restype": np.zeros((n_token, 32)),
-                  "asym_id": np.array([0] * 5 + [1] * 5)},
-        aux={"atom_to_token_index": np.arange(n_token)}, seed=0)
+                  "asym_id": np.array([0] * 5 + [1] * 5),
+                  "atom_to_token_index": np.arange(n_token)},
+        aux={}, seed=0)
     monkeypatch.setattr(worker, "openfold3_host_inputs", lambda *a, **k: host)
     monkeypatch.setattr(worker, "openfold3_device_fold",
                         lambda *a, **k: _stub_result(n_token))
