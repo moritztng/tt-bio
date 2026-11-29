@@ -9,7 +9,7 @@ per freeze, the step and the per-head max |score| that tripped it.
 Note on "the same seed": WORKLOAD-S runs UNSEEDED (`workload_s5.py` builds DockOptions with
 no seed, default None), so the glx_wls5 draws cannot be replayed. Seeds here are a sweep.
 """
-import argparse, dataclasses, json, time, sys
+import argparse, dataclasses, json, os, socket, time, sys
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
@@ -26,7 +26,7 @@ import torch
 from tt_bio.diffdock import run as dock_run, sampling
 from tt_bio.diffdock.job import DockJob, DockOptions
 
-REC = "/home/ttuser/scratch/dfd/pbset/posebusters_benchmark_set/5SAK_ZRY/5SAK_ZRY_protein.pdb"
+REC = os.environ.get("DFD_FREEZE_REC", "/home/ttuser/scratch/dfd/pbset/posebusters_benchmark_set/5SAK_ZRY/5SAK_ZRY_protein.pdb")
 LIG = {"7AFX_R9K": "Cc1cccc2c(-c3ccccc3Cl)c(C(=O)O)[nH]c12",
        "6ZK5_IMH": "OC[C@H]1N[C@@H](c2c[nH]c3c(O)ncnc23)[C@H](O)[C@@H]1O"}
 
@@ -87,7 +87,7 @@ for name, seed in runs:
     rows.append(row)
     print(json.dumps(row), flush=True)
     Path(args.out).write_text(json.dumps(
-        {"host": "tt-quietbox2", "device": args.device,
+        {"host": socket.gethostname(), "device": args.device,
          "receptor": "5SAK_ZRY", "runs": rows, "events": EVENTS,
          "note": "WORKLOAD-S is unseeded; these seeds are a sweep, not a replay."}, indent=1))
 print("done", flush=True)
