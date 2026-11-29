@@ -203,11 +203,11 @@ def test_probe_drops_the_booking_of_a_concluded_row(tmp_path):
     assert [l.split("\t")[2] for l in w.read_text().splitlines()] == ["rfd4-live"]
 
 
-def _probe_bh(tmp_path, queued):
+def _probe_bh(tmp_path, queued, waiter="4-a.sh"):
     import fcntl
     jobs = tmp_path / "spd/feed/jobs"; jobs.mkdir(parents=True)
     me = str(subprocess.os.getpid())
-    for n, card, started in (("4-a.sh", -1, False), ("4-b.sh", 1, True))[0 if queued else 1:]:
+    for n, card, started in ((waiter, -1, False), ("4-b.sh", 1, True))[0 if queued else 1:]:
         (jobs / n).write_text(""); (jobs / f"{n}.card").write_text(str(card)); (jobs / f"{n}.pid").write_text(me)
         if started:
             (jobs / f"{n}.start").touch()
@@ -230,7 +230,12 @@ def test_probe_reports_waiter_age(tmp_path):
     out = _probe_bh(tmp_path, queued=True)
     assert out["free"] == [] and out["queued"] == 1
     assert out["jobs"]["4-a.sh"]["state"] == "queued" and out["jobs"]["4-a.sh"]["age"] >= 0
-    assert out["qprio"] == [0, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert out["qprio"] == [0, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+
+
+def test_probe_counts_a_priority_9_waiter(tmp_path):
+    """A hand-queued `9-*.sh` waiter indexed past a 9-slot list and failed the whole qb2 probe (53 passes, 10-18..11-29)."""
+    assert _probe_bh(tmp_path, queued=True, waiter="9-probe.sh")["qprio"][9] == 1
 
 
 def test_a_bh_box_full_of_backfill_still_takes_a_lower_digit_cell(tmp_path, monkeypatch):
