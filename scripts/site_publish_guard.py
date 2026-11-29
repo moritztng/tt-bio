@@ -65,9 +65,10 @@ def missing(row: dict) -> list[str]:
 def unlabelled(doc: dict) -> list[str]:
     """Cells that do not say what they are.
 
-    An NVIDIA cell is either the Anthropic kit's exact mode or the authors' own release, and
-    the page labels every bar from `ref`, so a cell without one would draw an unattributed
-    number. A campaign cell (one without the free-text `provenance` the older cells carry)
+    An NVIDIA cell is the Anthropic kit's exact mode, the authors' own release, or a timing
+    NVIDIA published for its own NIM (`nim`, which must say so in `provenance` because it has
+    no run of ours behind it). The page labels every bar from `ref`, so a cell without one
+    would draw an unattributed number. A campaign cell (one without the free-text `provenance` the older cells carry)
     states its run in fields: sample count, clock, versions and date. A number without the
     clock it ran at is not a measurement.
     """
@@ -81,8 +82,10 @@ def unlabelled(doc: dict) -> list[str]:
                 where = f"{cat}/{row['id']}/{k}"
                 if c.get("fake") or "FAKE" in str(c.get("versions", "")):
                     bad.append(f"{where} is a fake render fixture (perf/pnr/cells_to_page.py --fake)")
-                if vendor.get(k) == "nvidia" and c.get("ref") not in ("kit", "stock"):
-                    bad.append(f"{where} has no ref (kit or stock)")
+                if vendor.get(k) == "nvidia" and c.get("ref") not in ("kit", "stock", "nim"):
+                    bad.append(f"{where} has no ref (kit, stock or nim)")
+                if c.get("ref") == "nim" and not c.get("provenance"):
+                    bad.append(f"{where} is a vendor-published cell without provenance")
                 if not c.get("provenance"):
                     clock = "aiclk_mhz" if vendor.get(k) == "tenstorrent" else "clock_mhz"
                     gone = [f for f in ("n", clock, "versions", "when") if not c.get(f)]
