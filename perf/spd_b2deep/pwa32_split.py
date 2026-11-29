@@ -74,6 +74,18 @@ mn = bf(torch.randn(ROWS, T_, C_M))
 wv, wg = bf(torch.randn(C_M, H * HD) / C_M ** 0.5), bf(torch.randn(C_M, H * HD) / C_M ** 0.5)
 wo = bf(torch.randn(H * HD, C_M) / (H * HD) ** 0.5)
 w = bf(torch.softmax(torch.randn(H, T_, T_), -1))
+# data=<file>: one kernel row block of a real fold (perf/spd/pwa_fold_check.py dumps it where the kernel and the stock
+# path disagree) in place of the random operands; hifi3: the fidelity the models serve this op at.
+DATA = next((a[5:] for a in sys.argv if a.startswith("data=")), None)
+if DATA:
+    _d = torch.load(DATA)
+    mn, wv, wg, wo, w = (bf(_d[k]) for k in ("m", "wv", "wg", "wo", "w"))
+    ROWS, T_ = int(mn.shape[0]), int(mn.shape[1])
+    log(ev="data", file=DATA, rows=ROWS, tokens=T_, far=_d.get("far"))
+if "hifi3" in sys.argv:
+    ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
+                                           fp32_dest_acc_en=True, packer_l1_acc=True)
+    lin = dict(lin, compute_kernel_config=ckc)
 v = mn.double() @ wv.double(); g = torch.sigmoid(mn.double() @ wg.double())
 o = torch.einsum("hij,rjhc->rihc", w.double(), v.reshape(ROWS, T_, H, HD)) * g.reshape(ROWS, T_, H, HD)
 ref = o.reshape(ROWS, T_, H * HD) @ wo.double()
