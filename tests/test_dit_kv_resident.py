@@ -36,6 +36,6 @@ def test_the_reader_twin_skips_the_dram_read_only_after_the_first_q_chunk():
         assert reader.count(skip) == 1
 
 
-def test_the_lever_is_registered_off():
+def test_the_lever_is_registered_and_graded():
     from tt_bio import tenstorrent as T
-    assert "dit_kv_res" in T.LEVERS and "dit_kv_res" in T.UNGRADED_LEVERS
+    assert "dit_kv_res" in T.LEVERS and "dit_kv_res" not in T.UNGRADED_LEVERS
