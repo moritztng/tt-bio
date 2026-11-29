@@ -860,15 +860,14 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
     },
     "esmfold2": {
         "wormhole_b0": Ceiling(
-            residues=1536, pass_at=1536, fail_at=1664, binds=MEMORY, mechanism=DRAM,
+            residues=1664, pass_at=1664, fail_at=1792, binds=MEMORY, mechanism=DRAM,
             msa_rows=16384, ladder_ligand_atoms=0,
-            evidence="WALKED DOWN 2026-11-29 on c0507ac479 (scripts/ceiling_gate.py run_leg, two folds in "
-                     "one worker, Wormhole Galaxy .103, AICLK median 1000 MHz during the folds): 1536 x "
-                     "16384 rows PASS twice (cold 573.6 s, warm 563.8 s, chip 19). 1664 no longer "
-                     "folds: with 8192 rows the cold fold dies, single-sequence the cold fold passes and "
-                     "the warm one dies, both on a DRAM refusal that survives the cache eviction "
-                     "(bank_manager.cpp:439 from worker._predict_esmfold2_one). The 1664 passes below "
-                     "predate that and stand as history. "
+            evidence="RE-PROVEN 2026-11-29 on 15b439ab42 (scripts/ceiling_gate.py run_leg, two folds in one "
+                     "worker, Wormhole Galaxy .103, AICLK median 1000 MHz during the folds): 1664 x 16384 "
+                     "rows PASS twice, normal cold 758.2 s / warm 796.9 s, fast 657.8 / 695.2 s. Earlier "
+                     "the same day 1664 did not fold (c0507ac479: the MSA encoder ran with five pair "
+                     "tensors alive and built its updates beside the pair); the limit read 1536 for a "
+                     "few hours and was never released. "
                      "walked 2026-09-23 on origin/main 1b423e9e4 (esmfold2 folds its MSA, a "
                      "fresh <=1024-row subsample per trunk loop), j10glx02, guard off, "
                      "--host_threads 2, --fast as Wormhole forces, apo CDK2 tiled "
