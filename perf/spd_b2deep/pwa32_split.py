@@ -10,7 +10,9 @@ against a channel-major formulation with no in-tile transpose of the 256-wide v,
   sums the heads in K, and one WH transpose of the 64-wide result returns [rows, T, 64].
   Same products and sums; graded against the same float64 reference.
 
-usage: TT_VISIBLE_DEVICES=<chip> python pwa32_split.py OUT [ROWS=320] [TOKENS=768] [REPS=5] [ARMS=fused,cmajor]
+usage: TT_VISIBLE_DEVICES=<chip> python pwa32_split.py OUT [ROWS=320] [TOKENS=768] [REPS=5] [ARMS=fused,cmajor] [HEAD_DIM=32]
+       HEAD_DIM=8 is Protenix-v2 / OpenFold3 (8 heads x 8): only the `unpadded` arm applies there, the shipped
+       `_heads_unpadded` step by step, with the row layer norm timed in front of it (its output is dropped).
        (more arms: cmajor_hifi3, cmajor_hifi2 = cmajor with the head contraction at that fidelity;
         cmajor_pret = token weights pre-transposed, no transpose_b; cmajor_nof32 = head contraction without
         fp32 dest accumulation (twice the dest tiles per subblock); cmajor_hifi2_nof32 = both;
@@ -32,6 +34,7 @@ ROWS = int(sys.argv[2]) if len(sys.argv) > 2 else 320
 T_ = int(sys.argv[3]) if len(sys.argv) > 3 else 768
 REPS = int(sys.argv[4]) if len(sys.argv) > 4 else 5
 ARMS = sys.argv[5].split(",") if len(sys.argv) > 5 else ["fused", "cmajor"]
+HD_ARG = int(sys.argv[6]) if len(sys.argv) > 6 else 32
 LOG = open(OUT / "split.jsonl", "a")
 
 
@@ -54,12 +57,13 @@ from tt_bio.main import ensure_p300_mesh_descriptor
 ensure_p300_mesh_descriptor()
 import torch, ttnn
 import tt_bio.tenstorrent as T
+T_mod = T
 
 torch.manual_seed(0)
 dev = T.get_device()
 ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
                                        fp32_dest_acc_en=True, packer_l1_acc=True)
-C_M, H, HD = 64, 8, 32
+C_M, H, HD = 64, 8, HD_ARG
 TL = ttnn.TILE_LAYOUT
 bf = lambda t: t.to(torch.bfloat16)
 up = lambda t: ttnn.from_torch(bf(t), layout=TL, device=dev, dtype=ttnn.bfloat16)
@@ -76,8 +80,9 @@ ref = o.reshape(ROWS, T_, H * HD) @ wo.double()
 del v, g, o
 
 mc = up(mn); W = up(w); Wv, Wg, Wo = up(wv), up(wg), up(wo)
+padded = HD == 32          # the fused / cmajor / phead / flat arms are written for full 32-wide heads
 rep = lambda x: up(x.t().contiguous().unsqueeze(0).expand(ROWS, -1, -1).contiguous())
-WvT, WgT, WoT = rep(wv), rep(wg), rep(wo)                     # [rows, 256, 64] x2, [rows, 64, 256]
+WvT, WgT, WoT = (rep(wv), rep(wg), rep(wo)) if padded else (None,) * 3                     # [rows, 256, 64] x2, [rows, 64, 256]
 
 
 def proj(x, wt):
@@ -122,10 +127,25 @@ def cmajor(s, head_lin=lin, Wh=None):
     s("out_tWH", lambda x: ttnn.transpose(x, -2, -1))                              # [rows, T, 64]
 
 
+def unpadded(s):
+    rows, T = ROWS, T_
+    s("ln", lambda: (ttnn.deallocate(ttnn.layer_norm(mc, epsilon=1e-5, compute_kernel_config=ckc)), mc)[1])
+    s("v", lambda m: proj(m, Wv))                                                  # [rows, T, H*hd]
+    s("v_perm", lambda x: ttnn.reshape(ttnn.permute(x, (2, 0, 1)), (H, HD * rows, T)))
+    s("head_mm", lambda x: ttnn.matmul(x, W, transpose_b=True, **lin))
+    s("o_perm", lambda x: T_mod.permute_120(ttnn.reshape(x, (H * HD, rows, T))))   # [rows, T, H*hd]
+    s("g", lambda x: (x, proj(mc, Wg)), keep=True)
+    s("gate_mul", lambda xg: ttnn.multiply_(xg[0], xg[1], input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID]))
+    s("o_proj", lambda x: proj(x, Wo))
+    s("resid", lambda x: (ttnn.deallocate(ttnn.add(mc, x)), x)[1])                 # timed, dropped
+
+
+if not padded:
+    ARMS = [a for a in ARMS if a == "unpadded"]
 WvTh = [up(wv[:, h * HD:(h + 1) * HD].t().contiguous().unsqueeze(0).expand(ROWS, -1, -1).contiguous())
-        for h in range(H)]
+        for h in range(H)] if padded else None
 WgTh = [up(wg[:, h * HD:(h + 1) * HD].t().contiguous().unsqueeze(0).expand(ROWS, -1, -1).contiguous())
-        for h in range(H)]
+        for h in range(H)] if padded else None
 Wh1 = [up(w[h].unsqueeze(0)) for h in range(H)]                 # [1, T, T] per head, as head_weights returns
 
 
@@ -147,7 +167,7 @@ def phead(s, head_lin=dict(compute_kernel_config=ckc)):
 
 phead_cg = lambda s: phead(s, lin)
 up2 = lambda x: up(x.t().contiguous())
-WvF, WgF, WoF = up2(wv), up2(wg), up2(wo)                    # [256, 64] x2, [64, 256]
+WvF, WgF, WoF = (up2(wv), up2(wg), up2(wo)) if padded else (None,) * 3                    # [256, 64] x2, [64, 256]
 view = ttnn.experimental.view
 
 
