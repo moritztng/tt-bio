@@ -154,3 +154,11 @@ def test_a_cold_worker_leaves_an_rfd4_shard_to_an_idle_chip_that_holds_the_engin
     _run(store, "design", RFD4)
     assert _next(store, _worker("cold", warm=H.run_config_hash(BOLTZ2))) is None
     assert _next(store, _worker("warm", warm=warm)) == "design"
+
+
+def test_a_chip_holding_the_rfd4_engine_is_not_kept_from_a_fold_job(tmp_path):
+    """Affinity only orders the queue. A chip warm for RFD4 takes a fold job the moment no idle
+    chip holds that fold model, so a fold job never waits on a chip that is free."""
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
+    _run(store, "fold", BOLTZ2)
+    assert _next(store, _worker("d", warm=H.run_config_hash(RFD4))) == "fold"
