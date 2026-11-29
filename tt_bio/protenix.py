@@ -2353,7 +2353,7 @@ class DiffusionModule(_KeyedWeights):
         The adaLN terms take the s-norm's gamma folded into their weights (`AdaLN.folded_weights`),
         as Boltz-2's hoisted conditioning does."""
         dt = s_t.dtype
-        ws = self.__dict__.setdefault("_dit_shoist_w", {})
+        ws = self.__dict__.setdefault("_dit_shoist_w", _T.LazyWeights())
         if dt not in ws:
             sw, sb, bw, gw, gb = [], [], [], [], []
             for adaln_a, _apb, ctb_adaln, A, Cc in self._dit:
