@@ -345,20 +345,20 @@ def dock_on_host_torch(out_dir, monkeypatch, *, samples=4, actual_steps=3, seed=
         if not path.exists():
             pytest.skip(f"no {what} at {path}")
 
-    from tt_bio.diffdock import esm, sampling
+    from tt_bio.diffdock import esm, run
     from tt_bio.main import cli
 
     monkeypatch.setattr(esm, "receptor_embeddings", _stub_receptor_embeddings)
     if rollout is not None:
-        real = sampling.sample
+        real = run._roll_out
 
         def spy(*a, **kw):
             result = real(*a, **kw)
             rollout.append(result.poses.detach().clone().numpy())
             return result
 
-        # `run._sample_one` imports the module, not the function, so this one patch is seen.
-        monkeypatch.setattr(sampling, "sample", spy)
+        # `_roll_out` is the one place a rollout comes from, resident or stepped.
+        monkeypatch.setattr(run, "_roll_out", spy)
 
     out_dir = Path(out_dir)
     argv = ["dock", str(DIFFDOCK_RECEPTOR), "--ligand", DIFFDOCK_LIGAND, "--name", "cx",
