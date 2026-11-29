@@ -1,4 +1,4 @@
-"""Keep every fp32-accumulating matmul on Wormhole at K block 1.
+"""Keep every fp32-accumulating matmul on Wormhole at K block 1 (or off the fp32 dest).
 
 On Wormhole, a matmul that accumulates more than one K tile in an fp32 dest writes a wrong value when
 the next tile's partial sum nearly cancels the one already in dest: the result comes back as about
@@ -12,7 +12,7 @@ At K block 1 dest holds one K tile at a time and the packer adds the partial sum
 
 * `install()` wraps ttnn.linear, ttnn.matmul and ttnn.experimental.minimal_matmul: a program config
   with in0_block_w > 1 is cloned at 1, an unconfigured 2D-weight call gets a 2D multicast config at 1,
-  an unconfigured batched matmul (PairWeightedAveraging's head contraction) a per-core config at 1,
+  an unconfigured batched matmul (PairWeightedAveraging's head contraction) runs with a bf16 dest instead,
   a minimal_matmul config gets K_block_size 1, and packer_l1_acc is switched on (without it the partials
   are reloaded into dest between K blocks, the same add).
 * `descriptor()` does the same for the generic_op launchers that drive the minimal_matmul compute
@@ -86,6 +86,17 @@ def _l1acc(ckc):
     return _L1ACC[key]
 
 
+def _bf16(ckc):
+    """`ckc` with a bf16 dest."""
+    key = (str(ckc.math_fidelity), bool(ckc.math_approx_mode), bool(getattr(ckc, "packer_l1_acc", False)),
+           bool(getattr(ckc, "dst_full_sync_en", False)), "bf16")
+    if key not in _L1ACC:
+        _L1ACC[key] = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ckc.math_fidelity, math_approx_mode=ckc.math_approx_mode, fp32_dest_acc_en=False,
+            packer_l1_acc=key[2], dst_full_sync_en=key[3])
+    return _L1ACC[key]
+
+
 # Output block caps (tiles) tried in order for an unconfigured call: the largest block keeps ttnn's own
 # operand reuse, a smaller one is the fallback when L1 is already holding something.
 _AUTO_CAPS = (128, 32, 8)
@@ -111,22 +122,6 @@ def _auto2d(a, b, cap):
         compute_with_storage_grid_size=(g.x, g.y), in0_block_w=1, out_subblock_h=sh, out_subblock_w=sw,
         out_block_h=bh, out_block_w=pn, per_core_M=pm, per_core_N=pn, transpose_mcast=False,
         fused_activation=None, fuse_batch=True)
-
-
-def _auto_batched(a, b, transpose_b):
-    """Every core owns an [M / cores, N] block of every batch, at in0_block_w 1; None when the operands do not fit."""
-    ash, bsh = [int(d) for d in a.shape], [int(d) for d in b.shape]
-    n = bsh[-2] if transpose_b else bsh[-1]
-    if ash[:-2] != bsh[:-2] or ash[-2] % 32 or n % 32 or a.is_sharded():
-        return None
-    g = a.device().compute_with_storage_grid_size()
-    nt = n // 32
-    pm = -(-(ash[-2] // 32) // (g.x * g.y))
-    sw = max(s for s in range(1, min(4, nt) + 1) if nt % s == 0)
-    sh = max(h for h in range(1, min(4 // sw, pm) + 1) if pm % h == 0)
-    return ttnn.MatmulMultiCoreReuseProgramConfig(
-        compute_with_storage_grid_size=(g.x, g.y), in0_block_w=1, out_subblock_h=sh, out_subblock_w=sw,
-        per_core_M=pm, per_core_N=nt)
 
 
 def _rewrite(op, a, b, kw):
@@ -160,13 +155,10 @@ def _rewrite(op, a, b, kw):
         return []
     kw2.pop("core_grid", None)
     if any(int(d) != 1 for d in tuple(b.shape)[:-2]):
-        tb = bool(kw.get("transpose_b"))
-        pc = _auto_batched(a, b, tb)
-        if pc is None:
-            return []
-        # The per-core program's own transpose_b still wrote wrong values at K block 1 (gprobe, 11-29), a transposed
-        # copy of b does not: _call makes the copy.
-        return [dict(kw2, program_config=pc, **({"transpose_b": False, _COPY_B: True} if tb else {}))]
+        # A batched weight (PairWeightedAveraging's head contraction) has no K block 1 program that is right:
+        # the per-core one with packer_l1_acc was wrong all over on one chip of two (batched_probe r1, 11-29).
+        # A bf16 dest does not have the fault and costs no wall; kw keeps core_grid.
+        return [dict(kw, compute_kernel_config=_bf16(kw["compute_kernel_config"]))]
     out = []
     for cap in _AUTO_CAPS:
         pc = _auto2d(a, b, cap)
@@ -175,22 +167,6 @@ def _rewrite(op, a, b, kw):
         if not out or pc.out_block_h != out[-1]["program_config"].out_block_h:
             out.append(dict(kw2, program_config=pc))
     return out
-
-
-_COPY_B = "_dest_guard_transposed_b"
-
-
-def _call(fn, args, kw):
-    """`fn(*args, **kw)`; under _COPY_B with b replaced by a transposed copy, freed after the call."""
-    if not kw.get(_COPY_B):
-        return fn(*args, **{k: v for k, v in kw.items() if k != _COPY_B})
-    kw = {k: v for k, v in kw.items() if k != _COPY_B}
-    b = args[1] if len(args) > 1 else kw.pop("input_tensor_b")
-    bt = ttnn.transpose(b, -1, -2)
-    try:
-        return fn(args[0], bt, *args[2:], **kw) if len(args) > 1 else fn(*args, input_tensor_b=bt, **kw)
-    finally:
-        ttnn.deallocate(bt)
 
 
 def _wrap(op, fn, operands):
@@ -208,11 +184,11 @@ def _wrap(op, fn, operands):
             if swap is False:
                 return fn(*args, **kw)
             STATS["rewritten"] += 1
-            return _call(fn, args, _apply(kw, swap))
+            return fn(*args, **_apply(kw, swap))
         cands = _rewrite(op, a, b, kw)
         for kw2 in cands:
             try:
-                y = _call(fn, args, kw2)
+                y = fn(*args, **kw2)
             except Exception as e:   # a config the device refuses (L1): try the next one down
                 _REFUSED[key] = str(e)[:300]
                 continue
