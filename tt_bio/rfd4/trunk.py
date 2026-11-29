@@ -506,6 +506,7 @@ class PairUpdate(Module):
         self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=self.dtype)
         self.tri_out = TriangleMultiplication(False, _trimul_weights(self.scope("tri_mult_out")), ckc)
         self.tri_in = TriangleMultiplication(True, _trimul_weights(self.scope("tri_mult_in")), ckc)
+        self.tri_out.mask01 = self.tri_in.mask01 = True   # the pair mask is the outer product of a 0/1 token mask
         t = "transition_out"
         # transition_b8: both weights and the hidden activation in bfp8. The linears write their
         # output, so the hidden's bytes are most of their time (fc1 at 128 tokens 0.407 -> 0.240 ms,

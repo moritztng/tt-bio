@@ -11,6 +11,10 @@
 // exponent bytes, which DRAM cannot take alone (16 B write alignment). At IL 8 the item order pairs the two items of a
 // face pair (T1PAIR, unit.hpp), the first leaves its exponent bytes in a hold CB, and the second writes them for both:
 // 32 B a tile at offset (r0 / 16) * 32. Mantissas go as 128 B rows like bf16's 256 B.
+// GM (T1GMASK, trimul_tail.t1_fgate with a mask): a 0/1 pair mask folded into `a` by the gather, for the compute that
+// has no room for the multiply. `mask()` takes the unit's bf16 mask tile in this core's L1; a face row the mask zeroes
+// is then read from the mask tile's own row (16 zeros) instead of compute's tile, the same NOC traffic and no core
+// work, and a face row the mask zeroes in part is read as usual and its masked values stored as zero before the write.
 #pragma once
 
 #include "api/dataflow/dataflow_api.h"
@@ -37,12 +41,37 @@ inline void transpose4(const uint32_t* w, uint32_t* out) {
     }
 }
 
-template <uint32_t NB, uint32_t IL, uint32_t SKIP, bool B8>
+template <uint32_t NB, uint32_t IL, uint32_t SKIP, bool B8, bool GM = false>
 struct Gather {
     static_assert(!B8 || IL == 32 || IL == 8, "bfp8 gathers whole tiles or paired 8-row items");
     static constexpr uint32_t SB = B8 ? TB8 : TB;   // staged tile stride
     uint32_t stage0, hold0;
     bool dirty[2];
+    uint32_t mk0, mzero[2], mmix[2];   // GM: the mask tile; per face side, bit il: row r0 + il all zero / zero in part
+
+    // The left face row of row r in a bf16 tile at `t`; the right one is FB further.
+    static uint32_t face_row(uint32_t t, uint32_t r) { return t + (r >> 4) * 2 * FB + (r & 15) * RB; }
+
+    // GM: the unit's mask tile `mk` (bf16, rows x, columns y), rows r0 .. r0 + IL - 1. Before the unit's `tile` calls.
+    void mask(uint32_t mk, uint32_t r0) {
+        mk0 = mk;
+        for (uint32_t side = 0; side < 2; ++side) {
+            uint32_t z = 0, m = 0;
+            for (uint32_t il = 0; il < IL; ++il) {
+                volatile tt_l1_ptr uint32_t* p =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(face_row(mk, r0 + il) + side * FB);
+                uint32_t n = 0;
+                for (uint32_t k = 0; k < 8; ++k) {
+                    const uint32_t w = p[k];
+                    n += ((w & 0xFFFFu) != 0) + ((w >> 16) != 0);
+                }
+                if (n == 0) z |= 1u << il;
+                else if (n != 16) m |= 1u << il;
+            }
+            mzero[side] = z;
+            mmix[side] = m;
+        }
+    }
 
     // `hold_cb`: IL 8 bfp8 only, HB bytes per output tile of every channel tile this core gathers.
     void init(uint32_t stage_cb, uint32_t hold_cb = 0) {
@@ -53,12 +82,18 @@ struct Gather {
             hold0 = get_write_ptr(hold_cb);
         }
         dirty[0] = dirty[1] = false;
+        mk0 = 0;
     }
 
     // Channel tile `page` (its first output tile, channel c = 0) of unit rows r0 .. r0 + IL - 1; `out` is a or b.
-    // `slot`: this core's index of the channel tile, for the exponent hold (bfp8 IL 8).
+    // `slot`: this core's index of the channel tile, for the exponent hold (bfp8 IL 8). `masked` (GM): the tile is
+    // one of `a`, which takes the mask.
     template <class Acc>
-    void tile(uint32_t src_cb, const Acc& out, uint32_t page, uint32_t r0, uint32_t SS, uint32_t slot = 0) {
+    void tile(uint32_t src_cb, const Acc& out, uint32_t page, uint32_t r0, uint32_t SS, uint32_t slot = 0,
+              [[maybe_unused]] bool masked = false) {
+        // Bits il whose left / right face row comes from the mask tile's zeros, and those fixed after the read.
+        [[maybe_unused]] const uint32_t zl = GM && masked ? mzero[0] : 0, zr = GM && masked ? mzero[1] : 0;
+        [[maybe_unused]] const uint32_t xl = GM && masked ? mmix[0] : 0, xr = GM && masked ? mmix[1] : 0;
         // The staged tile keeps the unit's rows where the output has them, so one write (IL >= 16) or one per
         // face pair column (IL = 8 or 4) moves them.
         [[maybe_unused]] const uint32_t off0 = IL == 32 ? 0 : (r0 >> 4) * 2 * FB + (r0 & 15) * RB;
@@ -100,8 +135,9 @@ struct Gather {
                     for (uint32_t il = 0; il < 8; ++il) {
                         const uint32_t r = r0 + il;
                         const uint32_t d0 = st + EB + (r >> 4) * 2 * FB8 + (r & 15) * RB8;
-                        noc_async_read_one_packet_with_state(s0 + il * TB8, d0);
-                        noc_async_read_one_packet_with_state(s0 + il * TB8 + FB8, d0 + FB8);
+                        const uint32_t mr = face_row(mk0, r);
+                        noc_async_read_one_packet_with_state(zl >> il & 1u ? mr : s0 + il * TB8, d0);
+                        noc_async_read_one_packet_with_state(zr >> il & 1u ? mr + FB : s0 + il * TB8 + FB8, d0 + FB8);
                     }
                 } else if constexpr (B8) {
                     const uint32_t sf = (c >> 4) * 2, sr = c & 15;
@@ -111,8 +147,9 @@ struct Gather {
                         const uint32_t df = (il >> 4) * 2, dr = il & 15;
                         const uint32_t s0 = src + il * TB8 + EB + sf * FB8 + sr * RB8;
                         const uint32_t d0 = st + EB + df * FB8 + dr * RB8;
-                        noc_async_read_one_packet_with_state(s0, d0);
-                        noc_async_read_one_packet_with_state(s0 + FB8, d0 + FB8);
+                        const uint32_t mr = face_row(mk0, il);
+                        noc_async_read_one_packet_with_state(zl >> il & 1u ? mr : s0, d0);
+                        noc_async_read_one_packet_with_state(zr >> il & 1u ? mr + FB : s0 + FB8, d0 + FB8);
                         de[df * 16 + dr] = se[il * TB8 + sf * 16 + sr];
                         de[(df + 1) * 16 + dr] = se[il * TB8 + (sf + 1) * 16 + sr];
                     }
@@ -122,12 +159,36 @@ struct Gather {
                     for (uint32_t il = 0; il < IL; ++il, s0 += TB) {
                         const uint32_t r = r0 + il;
                         const uint32_t d0 = st + (r >> 4) * 2 * FB + (r & 15) * RB;
-                        noc_async_read_one_packet_with_state(s0, d0);
-                        noc_async_read_one_packet_with_state(s0 + FB, d0 + FB);
+                        const uint32_t mr = face_row(mk0, r);
+                        noc_async_read_one_packet_with_state(zl >> il & 1u ? mr : s0, d0);
+                        noc_async_read_one_packet_with_state(zr >> il & 1u ? mr + FB : s0 + FB, d0 + FB);
                     }
                 }
             }
             noc_async_read_barrier();
+            if constexpr (GM && !(SKIP & 32)) {
+                for (uint32_t side = 0; side < 2 && (xl | xr); ++side)
+                    for (uint32_t il = 0; il < IL; ++il) {
+                        if (!((side ? xr : xl) >> il & 1u)) continue;
+                        const uint32_t r = r0 + il;
+                        volatile tt_l1_ptr uint16_t* m =
+                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(mk0, r) + side * FB);
+                        for (uint32_t j = 0; j < NB; ++j) {
+                            const uint32_t st = gbase + j * SB;
+                            if constexpr (B8) {
+                                volatile tt_l1_ptr uint8_t* d = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(
+                                    st + EB + ((r >> 4) * 2 + side) * FB8 + (r & 15) * RB8);
+                                for (uint32_t k = 0; k < 16; ++k)
+                                    if (!m[k]) d[k] = 0;
+                            } else {
+                                volatile tt_l1_ptr uint16_t* d =
+                                    reinterpret_cast<volatile tt_l1_ptr uint16_t*>(face_row(st, r) + side * FB);
+                                for (uint32_t k = 0; k < 16; ++k)
+                                    if (!m[k]) d[k] = 0;
+                            }
+                        }
+                    }
+            }
             for (uint32_t j = 0; j < NB; ++j, page += SS) {
                 if constexpr (SKIP & 64) continue;
                 const uint32_t st = gbase + j * SB;
