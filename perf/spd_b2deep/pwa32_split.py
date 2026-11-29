@@ -346,6 +346,38 @@ def probe():
             log(ev="probe", sig=sig, rne=rne, sel=sel, rms=float(d.pow(2).mean().sqrt()), worst=worst)
 
 
+def mmdefect():
+    """The head contraction alone, stock ttnn.matmul on host-made bf16 v [H, ROWS*HD, T] by W^T, against float64 of
+    the same bf16 operands: counts elements off by more than 0.03 (bf16 rounding of |o| < 1 is under 0.004) per seed and
+    per compute config, to price the rare power-of-two outlier seen in the PWA head matmul."""
+    F = ttnn.MathFidelity
+    cfgs = dict(hifi4_fp32_l1=(F.HiFi4, True, True), hifi4_fp32=(F.HiFi4, True, False),
+                hifi4_l1=(F.HiFi4, False, True), hifi4=(F.HiFi4, False, False), hifi3_fp32_l1=(F.HiFi3, True, True))
+    for seed in range(4):
+        gen = torch.Generator().manual_seed(1000 + seed)
+        vs = bf(torch.randn(H, ROWS * HD, T_, generator=gen) * 1.2)
+        ws = bf(torch.softmax(torch.randn(H, T_, T_, generator=gen), -1))
+        r = vs.double() @ ws.double().transpose(-1, -2)
+        vd, wd, wtd = up(vs), up(ws), up(ws.transpose(-1, -2).contiguous())
+        for nm, (fid, fp32, l1) in cfgs.items():
+            c = ttnn.WormholeComputeKernelConfig(math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=fp32,
+                                                 packer_l1_acc=l1)
+            for form, kw, b in (("tb", dict(transpose_b=True), wd), ("plain", {}, wtd)):
+                try:
+                    got = ttnn.to_torch(ttnn.matmul(vd, b, compute_kernel_config=c, core_grid=T.CORE_GRID_MAIN,
+                                                    **kw)).double()
+                except Exception as e:
+                    log(ev="mmdefect_fail", seed=seed, cfg=nm, form=form, err=str(e)[-300:]); continue
+                d = (got - r).abs()
+                far = (d > 0.03).nonzero()[:6]
+                log(ev="mmdefect", seed=seed, cfg=nm, form=form, n=d.numel(), n_far=int((d > 0.03).sum()),
+                    max=float(d.max()), rms=float(d.pow(2).mean().sqrt()),
+                    far=[dict(at=[int(x) for x in i], got=float(got[tuple(i)]), ref=float(r[tuple(i)])) for i in far])
+
+
+if "mmdefect" in ARMS:
+    ARMS.remove("mmdefect")
+    mmdefect()
 if "probe" in ARMS:
     ARMS.remove("probe")
     try:
