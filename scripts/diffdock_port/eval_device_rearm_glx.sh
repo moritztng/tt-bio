@@ -8,11 +8,12 @@
 # start as its stop epoch, a window booked after the arm started stops it two minutes ahead, and
 # nothing is armed while one is open.
 #
-#   eval_device_rearm_glx.sh <name> <forms> <chip> <start_epoch> <stop_epoch>
+#   eval_device_rearm_glx.sh <name> <forms> <chip> <start_epoch> <stop_epoch> [root] [kernel cache]
 set -uo pipefail
 name=${1:?name} forms=${2:?forms} chip=${3:?chip} start=${4:?start epoch} stop=${5:?stop epoch}
 WT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-R=/home/ttuser/dfd-eval L=/home/moritz/scratch/dfd/eval/device-$name
+root=${6:-dfd-eval} cache=${7:-}
+R=/home/ttuser/$root L=/home/moritz/scratch/dfd/eval/device-$name
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 [ "$(date +%s)" -ge "$start" ] || exit 0
 [ -e "$L/$name.pulled" ] && exit 0
@@ -35,7 +36,7 @@ if [ $inwin = 1 ]; then
 else
   # bounded: an sshd that holds the channel open past setsid+nohup must not hang the tick
   timeout 30 $SSH anx-glx "setsid nohup bash $R/wt/scripts/diffdock_port/eval_device_arm_glx.sh \
-    $name $forms $chip $stop $R/device/subset85.json > /dev/null 2>&1 < /dev/null &" </dev/null
+    $name $forms $chip $stop $R/device/subset85.json $root $cache > /dev/null 2>&1 < /dev/null &" </dev/null
 fi
 timeout 600 rsync -a -e "$SSH" "anx-glx:$R/device/$name.log" "anx-glx:$R/device/$name.tree" \
   $(for f in ${forms//,/ }; do echo "anx-glx:$R/device/poses-$f"; done) "$L/" 2>/dev/null

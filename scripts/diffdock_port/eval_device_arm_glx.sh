@@ -3,14 +3,17 @@
 # without qb2's booking calendar. The chip is held in state/anx-glx/HOLDER instead, and the arm
 # stops by itself at <stop_epoch> (a whole-box window) or when ~/fleet/HANDBACK appears.
 #
-#   eval_device_arm_glx.sh <name> <forms, e.g. gemm,tile> <chip> <stop_epoch> <ids.json>
+#   eval_device_arm_glx.sh <name> <forms, e.g. gemm,tile> <chip> <stop_epoch> <ids.json> [root] [kernel cache]
+#
+# [root] (default dfd-eval, under $HOME) lets a second arm on another tree run beside the first.
+# [kernel cache] is a TT_METAL_CACHE directory, e.g. a copy of a prewarmed one.
 #
 # Chips 16-31 open the device node 8 away from their id (state/anx-glx/USE.md), so the idle check
 # and the AICLK read go to the node, not the id. The dock is resumable, so a stop costs only the
 # complex in flight.
 set -uo pipefail
 name=${1:?name} etps=${2:?forms} chip=${3:?chip} stop=${4:?stop epoch} ids=${5:?ids.json}
-R=$HOME/dfd-eval; WT=$R/wt; OUT=$R/device; PY=$HOME/fleet/env/bin/python
+R=$HOME/${6:-dfd-eval}; WT=$R/wt; OUT=$R/device; PY=$HOME/fleet/env/bin/python
 node=$chip; [ $chip -ge 24 ] && node=$((chip - 8)); [ $chip -ge 16 ] && [ $chip -le 23 ] && node=$((chip + 8))
 log=$OUT/$name.log
 mkdir -p "$OUT"
@@ -21,6 +24,7 @@ exec 9>"$OUT/$name.armlock"; flock -n 9 || exit 0
 [ -s /proc/driver/tenstorrent/$node/pids ] && { say "chip $chip (node $node) has an opener, not run"; exit 0; }
 cd "$WT" || exit 1
 export PYTHONPATH=$WT DFD_PB=$R/pb/posebusters_benchmark_set
+[ -n "${7:-}" ] && export TT_METAL_CACHE=$7
 export TT_VISIBLE_DEVICES=$chip TT_BIO_LEASE_CARDS=$chip TT_BIO_LEASE_HOLDER=worker:dfd-eval
 ( while sleep 20; do [ -e $HOME/fleet/HANDBACK ] && pkill -INT -P $$ -f pose_eval; done ) &
 watch=$!
