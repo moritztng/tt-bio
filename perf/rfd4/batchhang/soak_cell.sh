@@ -19,7 +19,8 @@ while kill -0 $PY 2>/dev/null; do
   ( cd $KIT/tm && TT_METAL_LOGS_PATH="$OUT/tmlogs" TRIAGE_NO_INSPECTOR_FW=$KIT/fwdbg \
       TRIAGE_KERNEL_CACHE=${TT_METAL_CACHE:-$HOME/japanfold/cache/tt-metal} TRIAGE_KERNEL_INDEX=$KIT \
       PYTHONUNBUFFERED=1 TRIAGE_DUMP_DIR="$OUT" PYTHONPATH= timeout 420 $KIT/xv/bin/python tools/tt-triage.py -vv --verbosity=5 \
-      --print-script-times --disable-colors --disable-progress > "$OUT/triage.txt" 2>&1; echo "triage rc=$?" >> "$OUT/hang" )
+      --print-script-times --disable-colors --disable-progress \
+      --inspector-rpc-port=1 --inspector-log-path="$OUT/no-inspector" > "$OUT/triage.txt" 2>&1; echo "triage rc=$?" >> "$OUT/hang" )
   PYTHONPATH= timeout 120 $KIT/xv/bin/python $KIT/name_stuck_kernel.py "$OUT" > "$OUT/names.txt" 2>&1
   kill -INT $PY 2>/dev/null; sleep 8; kill -KILL $PY 2>/dev/null
   break
