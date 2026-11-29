@@ -1,6 +1,6 @@
 """Fold the Wormhole pool cells of the whole-design split into one JSON per size.
 
-    python perf/rfd4/census/wh_fold.py <raw dir with hs<S>/, b4-<S>/, b4l1-<S>/> <out dir>
+    python perf/rfd4/census/wh_fold.py <raw dir with hs<S>/, b<B>[l<W>]-<S>/> <out dir>
 
 b1 comes from host_split.py (median of the warm designs), the batch cells from fair/run.py (median
 of the warm batches). A cell with no warm line is recorded as such, never filled in.
@@ -23,7 +23,7 @@ def med(rows, k):
     return round(st.median(r[k] for r in rows), 3)
 
 
-for size in (128, 256, 352, 512):
+for size in sorted({int(d.name.rsplit('-', 1)[-1].lstrip('hs')) for d in raw.iterdir() if d.name[0] in 'hb'}):
     doc = {"arch": "wormhole", "host": "172.16.102.108 (lent Galaxy chip, loaded host)", "tree": "7b891f9817",
            "size": size, "recipe": "thinking_medium", "steps": 60}
     rows = lines(raw / f"hs{size}" / "split.jsonl")
@@ -37,7 +37,7 @@ for size in (128, 256, 352, 512):
                   aiclk_min_mhz=min(r["aiclk"]["0"]["min"] for r in warm),
                   load1=[r["load1"] for r in warm], nproc=warm[0]["nproc"])
         doc["b1"] = b1
-    for cell in (f"b4-{size}", f"b4l1-{size}"):
+    for cell in sorted(d.name for d in raw.glob(f"b*-{size}")):
         rows = lines(raw / cell / "runs.jsonl")
         if not rows:
             continue
@@ -60,4 +60,4 @@ for size in (128, 256, 352, 512):
             c["result"] = "no warm batch before the wall cap"
         doc[cell.rsplit("-", 1)[0]] = c
     (out / f"wh-split-{size}.json").write_text(json.dumps(doc, indent=1) + "\n")
-    print(size, json.dumps({k: doc[k] for k in doc if k in ("b1", "b4", "b4l1")}))
+    print(size, {k: (v.get("wall_s") or v.get("s_per_design") or v.get("result")) for k, v in doc.items() if k[0] == "b"})
