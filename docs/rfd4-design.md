@@ -245,7 +245,8 @@ The inputs are built once on the submitting host and each prepared CIF rides wit
 worker needs no view of your filesystem and a spec that selects nothing fails here rather than on
 every worker. Design *k* gets seed `seed + k`, so a single design out of a 32-design run
 reproduces on its own. `<out_dir>/metrics.json` lists every design that landed with its token
-count and runtime.
+count, its runtime, the seconds its card spent building the engine first (`load_s`, about zero on
+a card that already held it) and the card (`chip`).
 
 Without a controller, a local run uses one card. `--devices N` makes card N the only one the
 process opens, so a scheduler can pack a multi-card host with one process per card:
