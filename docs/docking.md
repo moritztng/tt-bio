@@ -17,9 +17,9 @@ run, no noise on the final step.
 
 A receptor above 3000 residues is refused, as upstream refuses it, before any weights load.
 Below that the cost is time rather than memory: on one CPU box a 1712-residue receptor docks in
-639 s against 129 s for 87 residues, with peak memory 5.1 GB against 3.3 GB. On a p300 card a
-PoseBusters-sized complex takes 54 s at the default recipe; the first run after a new install
-adds about 70 s of one-off kernel compilation.
+639 s against 129 s for 87 residues, with peak memory 5.1 GB against 3.3 GB. In a 64-ligand
+screen against one receptor, one Blackhole chip docks a ligand in about 25 s at the default
+recipe (1350 MHz); the first run after a new install also compiles its kernels once.
 
 On a host with a Tenstorrent card `tt-bio dock` pins a card and runs the convolutions of both
 networks on it; with no card both run on host torch, so a dock never requires one. The score
@@ -28,6 +28,13 @@ three complexes at five points of the schedule. The confidence network on the ca
 poses exactly as upstream's does on every complex graded (same top pose, same full ranking,
 scores at PCC 0.99998), and scores ten poses in 0.54 s against 1.54 s on host torch. `--no_model` still runs upstream's randomized seed-conformer
 baseline, which needs no checkpoint.
+
+Docking accuracy matches upstream on the PoseBusters set. With the default recipe the top pose is
+within 2 A of the crystal ligand on 24.1 % of 424 complexes against upstream's 24.5 % (paired
+95 % interval -4.0 to +3.1 points). On an 85-complex subset the card gives the same rate as host
+torch, 24.7 %. On Blackhole the score network's convolutions use a fused kernel by default, about
+3.6x faster per diffusion step, which scored 23.5 % on that subset: one complex of 85 differs,
+inside the interval. Wormhole runs the unfused form.
 
 One deliberate difference from upstream: where upstream keeps at most 32 neighbours per ligand
 atom, this port keeps every neighbour inside the radius, because the subset upstream's cap keeps

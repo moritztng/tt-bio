@@ -654,16 +654,18 @@ class DeviceScoreNetwork:
 
     on_device = True
 
-    def __init__(self, host, device, *, edge_tp: str = "gemm"):
+    def __init__(self, host, device, *, edge_tp: str = "gemm",
+                 confidence_edge_tp: str | None = None):
         self.host, self.device = host, device
         self.model, self.config = host.model, host.config
-        form = dict(edge_tp=edge_tp, gemm_modules=TILE_GEMM_MODULES if edge_tp == "tile" else ())
-        self.convs = convs_on_device(host.model, device, **form)
-        # The ranking pass takes the same form as the rollout: on the tile kernel its card time
-        # is 2.1-2.5x lower and it ranked three graded pose sets exactly as the host does.
+        form = lambda tp: dict(edge_tp=tp, gemm_modules=TILE_GEMM_MODULES if tp == "tile" else ())
+        self.convs = convs_on_device(host.model, device, **form(edge_tp))
+        # The ranking pass takes the rollout's form unless told otherwise: on the tile kernel its
+        # card time is 2.1-2.5x lower and it ranked three graded pose sets exactly as the host does.
         self.confidence_convs = ({} if host.confidence_model is None
                                  else convs_on_device(host.confidence_model, device,
-                                                      graphs=CONFIDENCE_GRAPHS, **form))
+                                                      graphs=CONFIDENCE_GRAPHS,
+                                                      **form(confidence_edge_tp or edge_tp)))
         self._confidence = (None if host.confidence_model is None
                             else DeviceConfidence(host.confidence_model, self.confidence_convs))
 

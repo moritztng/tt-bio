@@ -81,10 +81,10 @@ class DockOptions:
     #: Where the score network runs: "cpu" (host torch) or "tt" (the card this run
     #: pinned). `tt_bio.main._dock_on_card` sets it; `network.load` reads it.
     device: str = "cpu"
-    #: The card's per-edge tensor product: "gemm" (fp32, the default) or "tile" (the fused
-    #: Blackhole kernel, torsion head on gemm), for the rollout and the confidence pass alike.
-    #: Not the default until the PoseBusters grade.
-    edge_tp: str = "gemm"
+    #: The card's per-edge tensor product: "gemm" (fp32) or "tile" (the fused Blackhole kernel,
+    #: torsion head on gemm), for the rollout and the confidence pass alike. None is the graded
+    #: default, see `network.card_forms`.
+    edge_tp: str | None = None
     pocket: tuple[float, float, float] | None = None
     pocket_radius: float = 5.0              # evaluate.py --pocket_cutoff
     save_trajectory: bool = False

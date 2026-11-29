@@ -94,8 +94,12 @@ def test_the_wrapper_never_forwards_none(monkeypatch):
 
     monkeypatch.setattr(ttnn.transformer, OP,
                         lambda q, k, v, **kw: seen.append(kw) or "o", raising=False)
+    class Mask(tuple):   # fused_sdpa re-uploads a cached mask whose buffer was freed
+        def is_allocated(self):
+            return True
+
     monkeypatch.setattr(ttnn, "zeros",
-                        lambda shape, **kw: uploads.append(("zeros", tuple(shape), kw["device"]))
+                        lambda shape, **kw: uploads.append(Mask(("zeros", tuple(shape), kw["device"])))
                         or uploads[-1])
     monkeypatch.setattr(ten, "_ZERO_MASKS", {})
     q, k = T((2, 16, 128, 64)), T((2, 16, 96, 64))

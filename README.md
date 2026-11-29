@@ -76,7 +76,7 @@ On a host without a Tenstorrent card, plain `pip install tt-bio` is enough: the 
 ### From GitHub / source
 Pin to a tagged release, track nightly `main` (may be untested), or work from an editable clone:
 ```bash
-pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@v0.47.0"   # pinned release, see Releases for the latest
+pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@v0.48.0"   # pinned release, see Releases for the latest
 pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@main"     # nightly
 # or
 git clone https://github.com/moritztng/tt-bio.git
@@ -425,7 +425,9 @@ Poses are written in upstream DiffDock's layout (`rank1.sdf`,
 `rank1_confidence-0.42.sdf`, ...) plus a `confidence.json` listing the ranking, so an
 existing pipeline reads them unchanged. Defaults are DiffDock-L's published recipe, and
 the weights are fetched on first use with `tt-bio weights --download diffdock`. On a host
-with a Tenstorrent card the score network runs on the card, otherwise on CPU. See [`docs/docking.md`](docs/docking.md) for the input forms, pocket docking and the
+with a Tenstorrent card both networks run on the card, otherwise on CPU. On the PoseBusters
+set the top pose is within 2 A of the crystal ligand as often as upstream's (24.1 % against
+24.5 % of 424 complexes). See [`docs/docking.md`](docs/docking.md) for the input forms, pocket docking and the
 full flag map.
 
 ## Design

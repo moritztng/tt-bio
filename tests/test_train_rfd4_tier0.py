@@ -306,7 +306,14 @@ def test_rfd4_dp_cards_fallback_on_non_galaxy_boxes_and_non_mesh_widths(tmp_path
     assert "--resident" not in argv and "--mesh" not in argv and on_step is None
 
 
-def test_rfd4_cli_mesh_dry_run_and_help_layering():
+@pytest.fixture
+def bh_galaxy(monkeypatch):
+    """The CLI reads the host's cards from sysfs; these plans are a Blackhole Galaxy's on any host."""
+    from tt_bio.train import rfd4_tier0
+    monkeypatch.setattr(rfd4_tier0, "host_topology", lambda: ("blackhole", 32))
+
+
+def test_rfd4_cli_mesh_dry_run_and_help_layering(bh_galaxy):
     """`--mesh 8x4 --dry-run` plans 32 chips; expert flags stay out of --help and in --help-all."""
     from tt_bio.train.cli import train
 
@@ -344,7 +351,7 @@ def test_rfd4_cli_mesh_dry_run_and_help_layering():
     (["--model", "openfold3", "--resident", "--dry-run"], "only supported for --model rfd4"),
     (["--model", "openfold3", "--optimizer", "muon", "--dry-run"], "only supported for --model rfd4"),
 ])
-def test_rfd4_negative_invalid_mesh_chips_and_broken_flags_refuse_loudly(args, expect):
+def test_rfd4_negative_invalid_mesh_chips_and_broken_flags_refuse_loudly(args, expect, bh_galaxy):
     """Every invalid mesh, chip count mismatch, contradictory or broken flag fails loudly."""
     from tt_bio.train.cli import train
 
