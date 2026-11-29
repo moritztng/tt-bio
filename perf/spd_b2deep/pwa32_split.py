@@ -259,7 +259,7 @@ for name in ARMS:
     try:
         res[name] = run(name, globals()[name])
     except Exception as e:
-        log(ev="fail", arm=name, err=str(e)[:600])
+        log(ev="fail", arm=name, err=str(e)[:300] + " ... " + str(e)[-1500:])
 if "fused" in res and "cmajor" in res:
     d = (res["cmajor"].double() - res["fused"].double()).abs()
     log(ev="ab", max_abs=float(d.max()), bitident=bool(torch.equal(res["cmajor"], res["fused"])))

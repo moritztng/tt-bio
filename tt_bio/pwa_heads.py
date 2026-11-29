@@ -60,7 +60,7 @@ def _g(*ns):
     return next(g for g in (4, 2, 1) if all(n % g == 0 for n in ns))
 
 
-def _build(tensors, out, qr, tt, km, ht, rg, tail_, fidelity, max_cores, sig, rne):
+def _build(tensors, out, rows, qr, tt, km, ht, rg, tail_, fidelity, max_cores, sig, rne):
     dev = out.device()
     _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(dev.compute_with_storage_grid_size(), qr * tt,
                                                                      max_cores)
@@ -81,9 +81,9 @@ def _build(tensors, out, qr, tt, km, ht, rg, tail_, fidelity, max_cores, sig, rn
                     rd[cx][cy] = cp[cx][cy] = wr[cx][cy] = [first, per]
                     first += per
     assert first == qr * tt, (first, qr, tt)
-    dims = [qr, tt, km, ht, rg, int(tail_)]
+    dims = [qr, tt, km, ht, rg, int(tail_), rows]
     rct = list(dims)
-    for t in tensors:
+    for t in (tensors * 2)[:4]:      # the reader declares four accessors; a head call's last two are never read
         rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     wct = dims + [g] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
@@ -123,9 +123,7 @@ def _run(m, w0, o, w1, compute_kernel_config, max_cores, sig, rne):
     if cm % 32 or T % 32 or rk32 % cm or int(w0.shape[0]) % 32:
         return None
     rg = rk32 // cm
-    if rows % rg:
-        return None
-    qr, km, tt = rows // rg, cm // 32, T // 32
+    qr, km, tt = -(-rows // rg), cm // 32, T // 32
     tile = MG.tile_bytes(ttnn.bfloat16)
     rk = rg * km
     if ((2 * DEPTH * rk + (2 * heads * rk + (DEPTH + 1) * heads if tail_ else heads * rk + DEPTH * heads)) * tile
@@ -141,7 +139,7 @@ def _run(m, w0, o, w1, compute_kernel_config, max_cores, sig, rne):
     key = (dev.id(), rows, T, cm, heads, rg, tail_, fidelity, max_cores, sig, rne,
            tuple(t.memory_config().buffer_type for t in tensors))
     if key not in _CACHE:
-        _CACHE[key] = _build(tensors, out, qr, tt, km, heads, rg, tail_, fidelity, max_cores, sig, rne)
+        _CACHE[key] = _build(tensors, out, rows, qr, tt, km, heads, rg, tail_, fidelity, max_cores, sig, rne)
     kernels, cbs = _CACHE[key]
     kernels[0].common_runtime_args = [t.buffer_address() for t in tensors] + [0] * (4 - len(tensors))
     kernels[1].common_runtime_args = [out.buffer_address()]
@@ -149,7 +147,8 @@ def _run(m, w0, o, w1, compute_kernel_config, max_cores, sig, rne):
 
 
 def head(m, wv, compute_kernel_config=None, max_cores=0, rne=RNE):
-    """The value projection of `m` [rows, T, c_m] in the head contraction's layout, [heads, rows*head_dim, T]."""
+    """The value projection of `m` [rows, T, c_m] in the head contraction's layout, [heads, QR*32, T] with QR the
+    row groups: rows*head_dim rows a head, zero rows after them where the last group is ragged."""
     out = _run(m, wv, None, None, compute_kernel_config, max_cores, 0, rne)
     STATS[out is None] += 1
     return out
