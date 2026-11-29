@@ -4,6 +4,8 @@
 
 *cap* is ``conv.BLOCK_CAP`` in tiles for this run, 0 for none. ``<cap>,<bits>`` also sets
 ``conv.GRID_BITS``; 30 bits is plain pad-to-32, the control for what the grid's pad rows do.
+``<cap>,<bits>,<min>`` also sets ``conv.MIN_BLOCK``. An *out.json* of ``-`` wraps nothing and
+writes nothing, for a wall time without the census in it.
 
 Runs ``tt-bio`` with the three shape-keyed ops wrapped. Writes one record per distinct
 (op, input shapes, call site) with its call count, so two complexes can be compared set against
@@ -36,12 +38,15 @@ if __name__ == "__main__":
     out = sys.argv[1]
     from tt_bio.diffdock import conv
     if hasattr(conv, "BLOCK_CAP"):
-        cap, _, bits = sys.argv[2].partition(",")
+        cap, bits, low = (sys.argv[2].split(",") + ["", ""])[:3]
         conv.BLOCK_CAP, conv.GRID_BITS = int(cap) or None, int(bits or conv.GRID_BITS)
+        conv.MIN_BLOCK = int(low or getattr(conv, "MIN_BLOCK", 1))
     sys.argv = ["tt-bio"] + sys.argv[3:]
+    from tt_bio.main import cli
+    if out == "-":
+        sys.exit(cli())
     for op in ("matmul", "linear", "embedding"):
         wrap(op)
-    from tt_bio.main import cli
     try:
         cli()
     finally:

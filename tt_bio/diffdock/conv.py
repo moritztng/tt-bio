@@ -127,6 +127,7 @@ class IrrepBatchNorm(nn.Module):
 
 
 GRID_BITS = 5
+MIN_BLOCK = 1
 
 
 def bucket(n: int, multiple: int = 32, bits: int | None = None) -> int:
@@ -134,14 +135,17 @@ def bucket(n: int, multiple: int = 32, bits: int | None = None) -> int:
 
     A matmul kernel is compiled per row-tile count, so an axis padded only to the next tile
     brings new kernels with every ligand, and with every pose where the graph is per pose.
-    The grid keeps the top ``GRID_BITS`` bits of the tile count: at five, every count up to
-    32 tiles is on it and above that the step is 1/32 to 1/16 of the length. Pad rows are
-    dead edges or pad nodes (mask 0), so the grid changes no result. This is the one ladder
-    for every row axis of both networks; ``GRID_BITS`` is read per call, so an A/B sets it
-    for a whole process. *bits* coarsens one axis: at one bit the grid is the powers of two.
+    The grid keeps the top ``GRID_BITS`` bits of the tile count, so above 32 tiles the step is
+    1/32 to 1/16 of the length. Its step is also at least ``MIN_BLOCK`` tiles (an axis shorter
+    than that is one power of two): the axis runs as one call per set bit (:func:`blocks`), and
+    a short block costs more in dispatch than the rows it saves. Pad rows are dead edges or pad
+    nodes (mask 0), so the grid changes no result. This is the one ladder for every row axis of
+    both networks; both constants are read per call, so an A/B sets them for a whole process.
+    *bits* coarsens one axis: at one bit the grid is the powers of two.
     """
     tiles = -(-n // multiple)
-    shift = max(tiles.bit_length() - (bits or GRID_BITS), 0)
+    top = tiles.bit_length()
+    shift = max(top - (bits or GRID_BITS), min(MIN_BLOCK.bit_length(), top) - 1, 0)
     return (-(-tiles >> shift) << shift) * multiple
 
 
