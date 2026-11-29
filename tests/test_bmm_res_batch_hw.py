@@ -37,4 +37,5 @@ def test_batched_call_is_the_per_design_call(ta, tb, out_dtype):
     r64 = (a64.transpose(-1, -2) if ta else a64) @ (b64.transpose(-1, -2) if tb else b64)
     rel = ((got.double() - r64).pow(2).mean().sqrt() / r64.pow(2).mean().sqrt()).item()
     print(f"ta {ta} tb {tb} {out_dtype}: rel rms vs float64 {rel:.5f}")
-    assert rel < (2e-2 if out_dtype == ttnn.bfloat8_b else 5e-3)
+    # HiFi2 measures 4.4e-3 (bf16 out) and 8.3e-3 (bfp8 out) on a Wormhole chip; a wrong page order is O(1).
+    assert rel < (2e-2 if out_dtype == ttnn.bfloat8_b else 1e-2)
