@@ -65,7 +65,8 @@ def checked(self, mc, ws, packed):
         far = dict(row=r, token=t, ch=c, kernel=float(k[r, t, c]), stock=float(s[r, t, c]), ref=float(rr[0, t, c]),
                    row_kernel=grade(k[r:r + 1], rr), row_stock=grade(s[r:r + 1], rr), ref_abs_max=float(rr.abs().max()),
                    n_far=int(((k - s).abs() > 0.25 * (k - s).abs().max()).sum()))
-        rec = dict(call=state["n"], rows=rows, tokens=Tn, heads=H, head_dim=hd, kernel_served=served,
+        rec = dict(call=state["n"], fidelity=str(self.compute_kernel_config.math_fidelity), fp32_acc=bool(self.compute_kernel_config.fp32_dest_acc_en),
+                   mm_hifi3=T.lever("pwa_mm_hifi3"), rows=rows, tokens=Tn, heads=H, head_dim=hd, kernel_served=served,
                    kernel=grade(k[idx], ref), stock=grade(s[idx], ref),
                    kernel_tail=grade(k[idx[-SUB // 3:]], ref[-SUB // 3:]), stock_tail=grade(s[idx[-SUB // 3:]], ref[-SUB // 3:]),
                    kern_vs_stock=dict(rel_rms=float((k - s).pow(2).mean().sqrt() / s.pow(2).mean().sqrt()),
