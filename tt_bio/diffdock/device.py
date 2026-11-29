@@ -981,9 +981,18 @@ class DeviceScoreNetwork:
                 raise
         log.warning("the card refused the ranking pass beside the cached graphs; freeing them "
                     "and ranking again")
+        self.drop_trace()
+        return run()
+
+    def drop_trace(self) -> None:
+        """Free every cached graph on the card: what a refused allocation is retried without.
+
+        The cache keeps up to sixteen dense scatter matrices per network, the last complex's
+        among them. A 12 GiB Wormhole chip that kept them refused the next complex down to one
+        pose and then failed it. The denoising chunker calls this before each narrower attempt.
+        """
         for mod in (*self.convs.values(), *self.confidence_convs.values()):
             mod.graphs.clear()
-        return run()
 
 
 #: The confidence edge sets a pose changes: the ligand's radius graph and its two cross sets.
