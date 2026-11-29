@@ -1,4 +1,4 @@
-"""A ranking pass the card refuses beside the rollout's cached graphs frees them and runs again."""
+"""A ranking pass or a denoising chunk the card refuses beside cached graphs frees them and runs again."""
 
 import types
 
@@ -30,3 +30,28 @@ def test_a_refused_ranking_pass_frees_the_cached_graphs_and_runs_again():
     net.host = types.SimpleNamespace(confidence=lambda *a, **k: 1 / 0)
     with pytest.raises(ZeroDivisionError):
         net.confidence(None, None)
+
+
+def test_a_refused_denoising_chunk_frees_the_cached_graphs_before_the_narrower_one():
+    """7A9H_TPP after 6M2B_EZO on a Wormhole: the last complex's graphs stayed on the card, every
+    width down to one pose was refused beside them and the dock failed. `run._roll_out` hands the
+    chunker `model.drop_trace`, so the network has to offer it."""
+    from tt_bio.diffdock.device import DeviceScoreNetwork, GraphCache
+    from tt_bio.sample_chunks import denoise_in_chunks
+    cache, seen = GraphCache(), []
+    cache.get("last complex", torch.zeros(2, 4), lambda: {"t": None})
+    net = object.__new__(DeviceScoreNetwork)
+    net.convs, net.confidence_convs = {"a": types.SimpleNamespace(graphs=cache)}, {}
+
+    def run(chunk, width):
+        seen.append((chunk.shape[0], len(cache.entries)))
+        if cache.entries:
+            raise RuntimeError(
+                "TT_FATAL @ bank_manager.cpp:439: false\nOut of Memory: Not enough space to "
+                "allocate 241238016 B DRAM buffer across 12 banks, where each bank needs to store "
+                "20103168 B, but bank size is 1073741792 B (allocated: 1062847456 B, free: "
+                "10894336 B, largest free block: 6384128 B)")
+        return chunk
+    x = torch.arange(10.0)[:, None]
+    out, width = denoise_in_chunks(x, 10, run, reset=net.drop_trace)
+    assert torch.equal(out, x) and width == 5 and seen[:2] == [(10, 1), (5, 0)]
