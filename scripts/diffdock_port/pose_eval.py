@@ -147,7 +147,9 @@ def dock_chunk(ids, out_dir: Path, seed: int, device: str = "cpu", edge_tp: str 
     kw = {}
     if device != "cpu":
         kw["device"] = device
-        if "edge_tp" in {f.name for f in dataclasses.fields(DockOptions)}:
+        if edge_tp == "auto":
+            pass  # the checkout's own default form for this card
+        elif "edge_tp" in {f.name for f in dataclasses.fields(DockOptions)}:
             kw["edge_tp"] = edge_tp
         elif edge_tp != "gemm":
             raise SystemExit("this checkout has no DockOptions.edge_tp: merge wk/dfd-perf-tile "
@@ -494,8 +496,9 @@ def main():
     d.add_argument("--device", default="cpu",
                    help="DockOptions.device: cpu (host torch, the set grade) or tt (the card). "
                         "On a card the pool is one process on one chip.")
-    d.add_argument("--edge-tp", default="gemm", choices=("gemm", "tile"),
-                   help="device only: the edge tensor-product form of the score network.")
+    d.add_argument("--edge-tp", default="gemm", choices=("gemm", "tile", "auto"),
+                   help="device only: the edge tensor-product form of the score network; "
+                        "auto leaves DockOptions at its default.")
     d.add_argument("--clk-sysfs", default=None,
                    help="device only: read AICLK from this sysfs tt_aiclk file instead of "
                         "tt-smi (a Galaxy, where the chip id is not the device node).")
@@ -505,7 +508,7 @@ def main():
     w.add_argument("--complexes", required=True)
     w.add_argument("--seed", type=int, default=42)
     w.add_argument("--device", default="cpu")
-    w.add_argument("--edge-tp", default="gemm", choices=("gemm", "tile"))
+    w.add_argument("--edge-tp", default="gemm", choices=("gemm", "tile", "auto"))
 
     g = sub.add_parser("grade")
     g.add_argument("--ids", default="all")
