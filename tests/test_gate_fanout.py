@@ -22,7 +22,7 @@ spec.loader.exec_module(gf)
 ROSTER = {"parity": ["esmc-300m", "boltzgen", "capacity"],
           "rg": ["boltz2", "boltzgen", "opendde-abag", "capacity", "nesso1", "rf3-1024aa",
                  "l1-budget", "size-ladder"],
-          "ladder": ["boltz2", "rf3"], "capacity": ["boltz2"], "ux": ["boltz2"]}
+          "ladder": ["boltz2", "rf3"], "capacity": ["boltz2"], "ceiling": ["boltz2"], "ux": ["boltz2"]}
 
 
 @pytest.fixture(autouse=True)
@@ -45,7 +45,7 @@ def test_every_arm_becomes_a_leg_and_duplicates_of_parity_are_dropped():
     for arm in gf.PARITY_COVERS_RG:
         assert f"rg:{arm}" not in names
     assert "rg:size-ladder" not in names
-    assert {"ladder:boltz2", "ladder:rf3", "capacity:boltz2", "ux:boltz2", "perf"} <= set(names)
+    assert {"ladder:boltz2", "ladder:rf3", "capacity:boltz2", "ceiling:boltz2", "ux:boltz2", "perf"} <= set(names)
     assert {"check", "packaging_smoke", "pytest_cpu"} <= set(names)
 
 

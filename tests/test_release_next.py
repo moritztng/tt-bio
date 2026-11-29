@@ -362,14 +362,20 @@ def test_a_fix_that_does_not_apply_on_the_frozen_commit_is_a_fix(tmp_path):
     x = git("rev-parse", "HEAD")
     (tmp_path / "a.py").write_text("x = 3\n")
     git("commit", "-qam", "staging2")
+    git("checkout", "-qb", "fixrow")
     (tmp_path / "a.py").write_text("x = 4\n")
     git("commit", "-qam", "fix on top of staging2")
+    fix = git("rev-parse", "HEAD")
+    git("checkout", "-q", "main")
     gates = tmp_path / "gates"
     g = _plan(gates, "gx", x, tmp_path)
     (g / "verdict.json").write_text(json.dumps({"pass": False, "results": []}))
-    (g / "FIXES").write_text(git("rev-parse", "HEAD") + "\n")
+    (g / "FIXES").write_text(fix + "\n")
     d = rn.decide(tmp_path, gates, "main")
     assert d["do"] == "FIX" and d["sha"] == x and "does not apply" in d["why"]
+    git("merge", "-q", "--ff-only", "fixrow")       # main carries it now, behind staging2: gate main's head
+    d = rn.decide(tmp_path, gates, "main")
+    assert (d["do"], d["sha"]) == ("GATE", fix) and "fixes" not in d
 
 
 def test_a_waiver_in_the_base_gate_covers_every_candidate_fixed_forward_from_it(tmp_path):

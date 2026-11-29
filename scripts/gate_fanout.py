@@ -15,6 +15,7 @@ Legs (enumerated from the tree under test, so a new arm or model is picked up wi
   rg:<arm>           release_gate.py --model <arm>                       every arm but size-ladder
   ladder:<model>@<lo>-<hi>  release_gate.py --model size-ladder --size-ladder-models <model> --size-ladder-rungs <group>
   capacity:<model>   capacity_gate.py --models <model>
+  ceiling:<model>    ceiling_gate.py --model <model>
   ux:<model>         ux_regression.py --model <model>
   pytest_device:i/K  pytest over every K-th test file, starting at i
   bc2:boundary       two BindCraft 2 trajectories from the installed wheel
@@ -131,13 +132,13 @@ REPO = Path(__file__).resolve().parents[1]
 # Per-leg budgets (s). A budget is a hang guard, not an expected time, so a leg known to need longer
 # gets BUDGET_X times that instead (Leg.known_s): rf3's Wormhole record took 4.6 h of folds that each
 # ran at its baseline's speed and was stopped at the flat 4 h (rec-c2b4b898e, 10-14).
-BUDGET = {"parity": 14400, "rg": 7200, "ladder": 14400, "capacity": 14400, "ux": 3600,
+BUDGET = {"parity": 14400, "rg": 7200, "ladder": 14400, "capacity": 14400, "ceiling": 14400, "ux": 3600,
           "pytest_device": 7200, "perf": 7200, "check": 900, "packaging_smoke": 1800,
           "pytest_cpu": 5400, "bc2": 3600, "record": 14400,
           "bench": 3600}
 # Expected wall (s) per family when the ledger has no history for a leg, from the 0.13.1 and
 # 0.14.0 chains. Legs start longest first so the gate ends close to its longest leg.
-EXPECT = {"parity": 900, "rg": 900, "ladder": 5400, "capacity": 1800, "ux": 300,
+EXPECT = {"parity": 900, "rg": 900, "ladder": 5400, "capacity": 1800, "ceiling": 1800, "ux": 300,
           "pytest_device": 3000, "perf": 3600, "check": 60, "packaging_smoke": 600,
           "pytest_cpu": 1800, "bc2": 1200, "record": 2700,
           "bench": 300}
@@ -528,7 +529,12 @@ def owed_levers(docs, levers, models) -> dict:
 ENUMERATE = inspect.getsource(owed_levers) + inspect.getsource(ladder_caps) + r"""
 import json, full_parity_gate as f, release_gate as r, capacity_gate as c, ux_regression as u
 import lever_census
-print(json.dumps({"parity": [l.id for l in f.LEGS if not l.opt_in], "rg": r.default_arms(),
+try:
+    import ceiling_gate
+    ceiling = ceiling_gate.roster()
+except (ImportError, AttributeError):       # a tree from before the ceiling legs
+    ceiling = []
+print(json.dumps({"ceiling": ceiling, "parity": [l.id for l in f.LEGS if not l.opt_in], "rg": r.default_arms(),
                   "ladder": list(r.SIZE_LADDER_MODELS), "capacity": c.roster(), "ux": u.ALL_LEGS,
                   "owed": owed_levers("docs", lever_census.LEVERS, r.SIZE_LADDER_MODELS),
                   "caps": ladder_caps("docs", r.SIZE_LADDER_MODELS),
@@ -910,6 +916,9 @@ def build_legs(roster: dict, test_files: list, shards: int, record_lever: str = 
                                           "--workers", "localhost:{CARD}", "--no-card-reset",
                                           "--work-dir", "{OUT}", "--report", "{OUT}/report.json"],
                         "capacity", workdir=True))
+    for m in roster.get("ceiling", ()):
+        legs.append(Leg(f"ceiling:{m}", ["PY", "scripts/ceiling_gate.py", "--model", m, "--out", "{OUT}"],
+                        "ceiling", workdir=True))
     for m in roster["ux"]:
         legs.append(Leg(f"ux:{m}", ["PY", "scripts/ux_regression.py", "--model", m], "ux"))
     for i in range(shards):
