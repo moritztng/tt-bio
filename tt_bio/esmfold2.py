@@ -184,11 +184,6 @@ def _sdpa_bf16(q, k, v, attn_mask, scale):
 C_Z = 256  # pair channels
 from .token_axis import bucket_multiple as _bucket_multiple, pad_amount
 
-# Atom-axis bucket (`esmfold2_runtime._install_atom_bucket`). A kernel is compiled per shape, and the atom count
-# differs between two sequences of one length, so on design traffic nearly every fold was a new shape for its chip.
-# 256 atoms is about one 32-token bucket of protein, at most ~5 % more atom-transformer rows at 600 residues. 0 = off.
-ATOM_BUCKET = int(os.environ.get("TT_BIO_ESMFOLD2_ATOM_BUCKET", "256"))
-
 # token-dim tile bucket for the folding trunk (pads + masks + slices), from the fleet value.
 PAD_MULTIPLE = _bucket_multiple("esmfold2")
 #                    Stays at 32 (not 64): the trimul's matmul contraction size depends on
@@ -2106,13 +2101,7 @@ def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0
         schedule = F.pad(schedule, (1, 0), value=float(max_inference_sigma))
     lam, eta = noise_scale, step_scale
     B = ref_mask.shape[0]
-    # prepare_input.py pads atoms to a multiple of 32; _install_atom_bucket pads further to ATOM_BUCKET.
-    # Draw noise for the 32-padded unbucketed count so the RNG stream matches unbucketed main.
-    n_valid = int(ref_mask[0].sum())
-    n_unbucketed = ((n_valid + 31) // 32) * 32 if n_valid > 0 else 32
-    n_draw = n_unbucketed if (n_unbucketed <= n_atoms and bool(ref_mask[:, :n_valid].all())) else n_atoms
-    randn = lambda: F.pad(torch.randn(B, n_draw, 3, generator=gen), (0, 0, 0, n_atoms - n_draw))
-    x = schedule[0] * randn()
+    x = schedule[0] * torch.randn(B, n_atoms, 3, generator=gen)
     if _DUMP is not None:
         _DUMP(-1, x, None)
     atom_mask = ref_mask.float()
@@ -2125,7 +2114,7 @@ def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0
         eps = lam * max(t_hat ** 2 - s_tm_v ** 2, 0.0) ** 0.5
         with serial_host():  # atom-sized host math, cheaper on one thread than fanned out
             x, x_prev = _center_random_augmentation(x, atom_mask, gen, x_prev)
-            x_noisy = x + eps * randn()
+            x_noisy = x + eps * torch.randn(x.shape, generator=gen)
         x_den = denoise_fn(x_noisy, torch.full((B,), t_hat))
         with serial_host():
             x_noisy = _weighted_rigid_align(x_noisy.float(), x_den.float(), atom_mask, atom_mask)
