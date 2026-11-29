@@ -27,7 +27,7 @@ _CACHE: dict = {}
 STATS = [0, 0]         # calls served, calls declined
 
 
-def _build(mt, o, wg, wo, out, rows, tt, km, ht, fidelity, max_cores, abl):
+def _build(mt, o, wg, wo, out, rows, tt, km, ht, fidelity, max_cores, sig):
     g = mt.device().compute_with_storage_grid_size()
     _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, rows * tt, max_cores)
     tile = MG.tile_bytes(ttnn.bfloat16)
@@ -58,27 +58,27 @@ def _build(mt, o, wg, wo, out, rows, tt, km, ht, fidelity, max_cores, abl):
                                    config=ttnn.WriterConfigDescriptor())
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=path, core_ranges=grid,
-        compile_time_args=[km, ht, 4 if ht % 4 == 0 else 2 if ht % 2 == 0 else 1], runtime_args=cp,
-        defines=[("PWA_TAIL_NO_GATE", "1")] if abl & 1 else [],
+        compile_time_args=[km, ht, 4 if ht % 4 == 0 else 2 if ht % 2 == 0 else 1, sig], runtime_args=cp,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True))
     cbs = [cb(M_CB, DEPTH * km), cb(O_CB, DEPTH * ht), cb(WG_CB, ht * km), cb(WO_CB, ht * km), cb(X_CB, ht),
            cb(OUT_CB, DEPTH * km)]
     return [reader, writer, compute], cbs
 
 
-def tail(mt, o, wg, wo, compute_kernel_config=None, max_cores=0, abl=0):
+def tail(mt, o, wg, wo, compute_kernel_config=None, max_cores=0, sig=0):
     """``wo @ (o' * sigmoid(wg @ mt))`` as a new [rows, c_m, T] bf16 DRAM tensor, o' being `o` read row-major.
 
     `mt` [rows, c_m, T] is the normed MSA block channel-major, `o` [heads, rows*32, T] the head contraction,
-    `wg` [heads*32, c_m] and `wo` [c_m, heads*32] the transposed gate and output weights. `abl` 1 skips the sigmoid
-    (time attribution only, wrong output).
+    `wg` [heads*32, c_m] and `wo` [c_m, heads*32] the transposed gate and output weights. `sig` picks the sigmoid:
+    0 metal's bf16 one (what the stock gate multiply runs), 1 / 2 the degree-8 / degree-6 polynomial of
+    kernels/trimul_gin_moved/sigmoid_poly.hpp (3.0e-4 / 7.4e-4), 3 metal's fp32 one, 4 none (time attribution only).
     """
-    out = _tail(mt, o, wg, wo, compute_kernel_config, max_cores, abl)
+    out = _tail(mt, o, wg, wo, compute_kernel_config, max_cores, sig)
     STATS[out is None] += 1
     return out
 
 
-def _tail(mt, o, wg, wo, compute_kernel_config, max_cores, abl):
+def _tail(mt, o, wg, wo, compute_kernel_config, max_cores, sig):
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
         return None
     fidelity = ttnn.MathFidelity.HiFi4 if compute_kernel_config is None else compute_kernel_config.math_fidelity
@@ -98,10 +98,10 @@ def _tail(mt, o, wg, wo, compute_kernel_config, max_cores, abl):
     dev = mt.device()
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([rows, cm, T]), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
                                          ttnn.DRAM_MEMORY_CONFIG)
-    key = (dev.id(), rows, cm, T, heads, fidelity, max_cores, abl,
+    key = (dev.id(), rows, cm, T, heads, fidelity, max_cores, sig,
            tuple(t.memory_config().buffer_type for t in (mt, o, wg, wo)))
     if key not in _CACHE:
-        _CACHE[key] = _build(mt, o, wg, wo, out, rows, tt, km, ht, fidelity, max_cores, abl)
+        _CACHE[key] = _build(mt, o, wg, wo, out, rows, tt, km, ht, fidelity, max_cores, sig)
     kernels, cbs = _CACHE[key]
     kernels[0].common_runtime_args = [t.buffer_address() for t in (mt, o, wg, wo)]
     kernels[1].common_runtime_args = [out.buffer_address()]
