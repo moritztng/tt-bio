@@ -1,6 +1,7 @@
 #!/bin/bash
-# smallsites run1 on one booked qb2 chip: the stage probe, then the pass-start cast (trunk.BIAS_Z8) paired against
-# the same tree with it off, traced trunk, 30 reps, at 512 b1, 256 b8 and 128 b32.
+# smallsites on one booked qb2 chip: the stage probe, the pass-start cast (trunk.BIAS_Z8) paired against the same
+# tree with it off (ab*), and the fused pair bias against the graded set (fuse*): traced trunk, 30 reps, at 512 b1,
+# 256 b8 and 128 b32.
 # Run it from a snapshot of the tree (git archive into ~/scratch), never the live worktree.
 #   bash perf/rfd4/smallsites/run1.sh <chip> <outdir> [legs]
 set -u
@@ -16,18 +17,23 @@ exec 9>"$HOME/spd_qb2_chip$N.lock"; flock -w 7200 9 || { stamp "flock timeout"; 
 while fuser "/dev/tenstorrent/$N" > /dev/null 2>&1; do sleep 20; done
 stamp "start chip $N tree $(cat TREE 2>/dev/null)"
 B=$($PY -c "from tt_bio.rfd4.trunk import NORMAL_LEVERS as L; print(','.join(sorted(L)))" 2>/dev/null | tail -1)
-ab() {   # leg n batch
+ab() {   # leg n batch levers [base-set]: the paired traced trunk, `levers` against the graded set
   TT_BIO_TRACE_REGION_MB=512 timeout 900 $PY perf/rfd4/bfp8/stack_ab.py --weights $HOME/rfd4-bundle \
-    --out $R/$1.json --n $2 --batch $3 --reps 30 --base $B --levers "$B" --base-set "rfd4.trunk.BIAS_Z8=False"
+    --out $R/$1.json --n $2 --batch $3 --reps 30 --base $B --levers "$4" ${5:+--base-set "$5"}
 }
+Z8="rfd4.trunk.BIAS_Z8=False"; F="$B,pair_bias_fuse"
 for leg in ${3:-probe ab512 ab256 ab128}; do
   case $leg in
     probe) timeout 600 $PY perf/rfd4/smallsites/probe.py --out $R/probe.json ;;
-    ab512) ab $leg 512 1 ;;
-    ab256) ab $leg 256 8 ;;
-    ab128) ab $leg 128 32 ;;
+    ab512) ab $leg 512 1 "$B" $Z8 ;;
+    ab256) ab $leg 256 8 "$B" $Z8 ;;
+    ab128) ab $leg 128 32 "$B" $Z8 ;;
+    fuse512) ab $leg 512 1 "$F" ;;   # the bias fused into the pair transition (Blackhole: WS_PB_PAIR)
+    fuse256) ab $leg 256 8 "$F" ;;
+    fuse128) ab $leg 128 32 "$F" ;;
   esac > $R/$leg.log 2>&1
-  stamp "$leg rc=$?"
+  rc=$?; stamp "$leg rc=$rc"
+  [ $rc = 0 ] || case $leg in fuse*) break ;; esac   # a new kernel that failed once is not retried on a shared chip
 done
 exec 9>&-; $BOOK rm $OWN
 stamp ALLDONE
