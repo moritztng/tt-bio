@@ -403,8 +403,9 @@ SIZE_LEVERS_MIN_TOKENS = 512
 
 def size_levers(state_dict):
     """The levers a checkpoint's normal mode adds from `SIZE_LEVERS_MIN_TOKENS` padded tokens: `MOL1_BH_512` for Mol-1
-    on Blackhole in either mode, else none. None under a harness set (TT_BIO_LEVERS), which names the whole set."""
-    if os.environ.get("TT_BIO_LEVERS") or _T.is_wormhole():
+    on Blackhole in either mode, else none. None under a harness set (TT_BIO_LEVERS) that names the whole set;
+    one that edits the mode's set (`+lever`) keeps them."""
+    if os.environ.get("TT_BIO_LEVERS", "").lstrip()[:1] not in ("", "+", "-") or _T.is_wormhole():
         return frozenset()
     widths = Trunk._pair_widths(state_dict)
     return MOL1_BH_512 if widths and widths <= WS_NORMAL_WIDTHS and 448 in widths else frozenset()
