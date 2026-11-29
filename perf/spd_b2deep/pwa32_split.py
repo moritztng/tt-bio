@@ -305,6 +305,29 @@ def probe():
             terms = (mn[r, t].double() * wv.double()[:, h * HD + rc % HD])
             log(ev="probe_terms", h=h, row=r, c=rc % HD, t=t, m=[float(v) for v in mn[r, t]],
                 wv=[float(v) for v in wv[:, h * HD + rc % HD]], partial=[float(terms[:32].sum()), float(terms[32:].sum())])
+    vh = ttnn.to_torch(vd)
+    oh = ttnn.to_torch(od).double()
+    ref = lay(o64)
+    h, rc, t = (int(v) for v in torch.unravel_index((oh[:, :ROWS * HD] - ref).abs().argmax(), ref.shape))
+    line = vh[h, rc].float()
+    bits = line.float().view(torch.int32)
+    emu = float((w.double()[h, t] * line.double()).sum())
+    log(ev="probe_line", h=h, rc=rc, t=t, got=float(oh[h, rc, t]), ref=float(ref[h, rc, t]), emu_from_dev_v=emu,
+        n_zero=int((line == 0).sum()), n_negzero=int(((line == 0) & torch.signbit(line)).sum()),
+        n_tiny=int((line.abs() < 1e-30).sum()), n_nonfinite=int((~torch.isfinite(line)).sum()),
+        abs_min=float(line.abs().min()), abs_max=float(line.abs().max()),
+        low_bits=int((bits & 0xFFFF).ne(0).sum()), w_max=float(w[h, t].max()), w_argmax=int(w[h, t].argmax()),
+        v_at_wmax=float(line[int(w[h, t].argmax())]))
+    for nm, vv in (("reupload", up(vh)), ("reupload_clean", up(bf(vh.float() + 0.0)))):
+        o2 = ttnn.to_torch(ttnn.matmul(vv, W, transpose_b=True, **lin)).double()
+        d = (o2[:, :ROWS * HD] - ref).abs()
+        log(ev="probe_" + nm, n_far=int((d > 0.03).sum()), max=float(d.max()), same_el=float(o2[h, rc, t]))
+    vs = up(bf(lay(v64).float()))
+    o3 = ttnn.to_torch(ttnn.matmul(vs, W, transpose_b=True, **lin)).double()
+    d = (o3[:, :ROWS * HD] - ref).abs()
+    log(ev="probe_hostv", n_far=int((d > 0.03).sum()), max=float(d.max()), same_el=float(o3[h, rc, t]))
+    if "probe_only_o" in sys.argv:
+        return
     for sig, rne in ((1, 0), (1, 4), (3, 0), (0, 0)):
         for sel in range(H * HD // C_M):
             ws = torch.zeros(H * HD, C_M)
