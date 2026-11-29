@@ -14,6 +14,7 @@ from functools import lru_cache, partial, wraps
 from types import BuiltinFunctionType, FunctionType, MappingProxyType, MethodType, ModuleType
 
 from . import ops
+from . import hostlane as _hostlane
 from . import back_ln as _back_ln
 from . import reblock_permute as _reblock
 from . import triatt_qkv as _triatt_qkv
@@ -9631,12 +9632,14 @@ def upload(t, dtype=ttnn.bfloat16, device=None):
 
 
 def download(t):
-    """`ttnn.to_torch(t)` of a TILE device tensor, untilized on the chip when that pays."""
+    """`ttnn.to_torch(t)` of a TILE device tensor, untilized on the chip when that pays. The read waits
+    for the chip without the GIL (`hostlane.read`): after a trunk is enqueued the chip is tens of seconds
+    behind, and through `ttnn.to_torch` that wait stopped the thread finishing the previous fold."""
     if t.layout != ttnn.TILE_LAYOUT or t.dtype not in _TORCH_DT or \
             not _device_tilize(t.volume() * _TORCH_DT[t.dtype].itemsize):
-        return ttnn.to_torch(t)
+        return ttnn.to_torch(_hostlane.read(t))
     rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
-    h = ttnn.to_torch(rm)
+    h = ttnn.to_torch(_hostlane.read(rm))
     ttnn.deallocate(rm)
     return h
 
