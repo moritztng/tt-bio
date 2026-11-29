@@ -427,7 +427,9 @@ existing pipeline reads them unchanged. Defaults are DiffDock-L's published reci
 the weights are fetched on first use with `tt-bio weights --download diffdock`. On a host
 with a Tenstorrent card both networks run on the card, otherwise on CPU. On the PoseBusters
 set the top pose is within 2 A of the crystal ligand as often as upstream's (24.1 % against
-24.5 % of 424 complexes). See [`docs/docking.md`](docs/docking.md) for the input forms, pocket docking and the
+24.5 % of 424 complexes). Run `tt-bio preflight diffdock --warm` once per machine (about
+21 min) to precompile the card kernels: an unseen complex then docks in 1 to 12 min instead
+of about 25 min cold. See [`docs/docking.md`](docs/docking.md) for the input forms, pocket docking and the
 full flag map.
 
 ## Design

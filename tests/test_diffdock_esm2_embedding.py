@@ -130,3 +130,22 @@ def test_tt_embedding_matches_fair_esm():
                            for i in range(u.shape[0])])
         assert rel < 1e-4, f"chain {j}: relative Frobenius {rel:.2e}"
         assert pcc.min() > 0.9999, f"chain {j}: worst residue PCC {pcc.min():.7f}"
+
+
+def test_warm_embeds_every_padded_chain_length(monkeypatch):
+    """`preflight diffdock --warm` leaves no chain length for a later receptor to compile:
+    one chain per 32-token length, up to the longest chain the encoder accepts."""
+    import sys
+    import types
+
+    from tt_bio.diffdock.config import ESM2_TRUNCATION
+
+    seen = []
+    stub = types.ModuleType("tt_bio.saprot")
+    stub.esm2_encoder = lambda name, cache_dir: lambda seq: seen.append(len(seq) + 2)
+    monkeypatch.setitem(sys.modules, "tt_bio.saprot", stub)
+    dfd_esm.warm()
+    assert max(seen) == ESM2_TRUNCATION + 2
+    padded = {-(-n // 32) * 32 for n in seen}
+    assert padded == {-(-(L + 2) // 32) * 32 for L in range(1, ESM2_TRUNCATION + 1)}
+    assert len(seen) == len(padded)
