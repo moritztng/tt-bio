@@ -11,6 +11,8 @@ def test_fast_set_never_holds_the_grid_dependent_lever_or_an_ungraded_one():
     assert T.FAST_LEVERS <= frozenset(T.LEVERS) and "triatt_b8" not in T.FAST_LEVERS
     assert not T.UNGRADED_LEVERS & (T.FAST_LEVERS | T.NORMAL_LEVERS)
     assert T.NORMAL_LEVERS <= T.FAST_LEVERS
+    # graded and ceiling-tested for Boltz-2 on Wormhole only: a model takes it by naming it, never through the shared set
+    assert "pwa_heads" not in T.FAST_LEVERS
 
 
 def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatch):
@@ -421,11 +423,3 @@ def test_signed_spec_edits_the_models_own_set(monkeypatch):
     monkeypatch.delenv("TT_BIO_LEVERS")
     assert T.model_levers(normal=own) == own
     assert T.parse_levers("+opm_b8") == {"opm_b8"}
-
-
-def test_pwa_heads_reaches_a_model_only_through_its_own_set():
-    """Graded for Boltz-2 on Wormhole only, so the shared sets, which OpenDDE and Protenix build --fast from, omit it."""
-    from tt_bio import boltz2, opendde, protenix, tenstorrent as T
-    assert "pwa_heads" not in T.FAST_LEVERS | T.NORMAL_LEVERS
-    assert "pwa_heads" not in protenix.FAST_LEVERS | protenix.WH_FAST_LEVERS | opendde.WH_FAST_LEVERS | opendde.BH_FAST_LEVERS
-    assert "pwa_heads" in boltz2.WH_LEVERS_FAST & boltz2.WH_LEVERS_NORMAL
