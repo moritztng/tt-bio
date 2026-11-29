@@ -859,6 +859,11 @@ def mode_levers(training: bool = False) -> frozenset:
     return model_levers(normal=normal, fast=fast)
 
 
+#: A pass that starts on a bfloat8_b pair hands it to the first pair-bias program as it is. Off, the pass makes a
+#: bfloat16 copy first (0.9 ms at 512 tokens), which only the composed bias path needs. Same bits either way.
+BIAS_Z8 = True
+
+
 class Trunk(Module):
     """`LocalLatentsTransformer._run_trunk` in inference: `nlayers` trunk blocks with a pair update
     after every `every_n`-th one but the last, run once per recycle.
@@ -937,11 +942,15 @@ class Trunk(Module):
             ttnn.deallocate(t)
         return masked
 
+    def _bias_fused(self, k, zb, mask_scaled) -> bool:
+        """Whether group `k`'s biases come from `zb` as one `rms_pair_bias` program."""
+        return (self.bias_wts is not None and (mask_scaled is None or lever("mask_at_mix"))
+                and dit_pair_bias.rms_eligible(zb, self.bias_wts[k]))
+
     def _group_biases(self, k, zb, mask_scaled):
         """The pre-scaled [b, heads, n, n] pair bias of every block in `bias_groups[k]`."""
         g = self.bias_groups[k]
-        if (self.bias_wts is not None and (mask_scaled is None or lever("mask_at_mix"))
-                and dit_pair_bias.rms_eligible(zb, self.bias_wts[k])):
+        if self._bias_fused(k, zb, mask_scaled):
             out = dit_pair_bias.rms_pair_bias(zb, self.bias_wts[k], EPS, self.n_heads, n_out=len(g),
                                               fidelity=self.compute_kernel_config.math_fidelity)
             return out if mask_scaled is None else self._masked(out, mask_scaled)
@@ -996,7 +1005,10 @@ class Trunk(Module):
         cn = _rms(cond, None, ckc)  # every adaptive norm of the pass reads rms0(cond)
         mask_scaled = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
         if zb is None:
-            zb = _as(z, self.dtype)  # the attention's pair bias reads z; cast once per pair update
+            # The first group's pair bias reads z. The fused bias program unpacks a bfloat8_b pair (`pair_bfp8z`)
+            # itself, as it does for every later group, so only the composed path needs the `dtype` copy.
+            direct = BIAS_Z8 and z.dtype == ttnn.bfloat8_b and self._bias_fused(0, z, mask_scaled)
+            zb = z if direct else _as(z, self.dtype)
         biases, made = [], None
         fuse = (self.bias_wts is not None and lever("pair_bias_fuse")
                 and (mask_scaled is None or lever("mask_at_mix")))
