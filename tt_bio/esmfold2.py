@@ -2114,7 +2114,7 @@ def sample_structure(denoise_fn, n_atoms, ref_mask, *, steps=14, sigma_data=16.0
         eps = lam * max(t_hat ** 2 - s_tm_v ** 2, 0.0) ** 0.5
         with serial_host():  # atom-sized host math, cheaper on one thread than fanned out
             x, x_prev = _center_random_augmentation(x, atom_mask, gen, x_prev)
-            x_noisy = x + eps * torch.randn(B, n_atoms, 3, generator=gen)
+            x_noisy = x + eps * torch.randn(x.shape, generator=gen)
         x_den = denoise_fn(x_noisy, torch.full((B,), t_hat))
         with serial_host():
             x_noisy = _weighted_rigid_align(x_noisy.float(), x_den.float(), atom_mask, atom_mask)
