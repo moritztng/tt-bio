@@ -31,7 +31,9 @@ folded: it reads OWED, failing the verdict, which names the `--record-lever` run
 
 TIMED legs measure speed, so they must not share a host with this gate's own load. They run only
 on a --timed card, after every correctness leg of that arch has been handed out, and while one runs
-no other leg of this gate starts on that host (running ones finish first). Everything else is a correctness leg: an independent fold whose answer does not
+no other leg of this gate starts on that host (running ones finish first). Other tenants load a pool
+host too, so of several --timed hosts the least loaded one (1-min loadavg per core) takes the leg, and
+a timed FAIL runs once more before it is recorded. Everything else is a correctness leg: an independent fold whose answer does not
 depend on what the next card is doing, which is why they can run side by side.
 
 REUSE. Every leg result is keyed by
@@ -279,6 +281,11 @@ LEND_READ_S = 300
 #: windows.tsv is the one booking record (spd_backfill.py reads it the same way), so a window that slides takes the
 #: quiet with it.
 QUIET_LEAD_S = 900
+#: The host's 1-min loadavg per core, read with QUIET. The timed leg's folds are host-dispatch-bound, and a pool
+#: host carries other tenants the gate's own quiet hold does not reach: on 11-29 `perf wh` read esmfold2-fast
+#: -16.2 % on g103 at 40/64 and boltz2 -20.9 % on g112 at 24/64, both on trees that had touched neither model,
+#: and +1.3 % on g107 at 9/64. So a timed leg goes to the least loaded of its --timed hosts (`Gate._quietest`).
+LOAD = "awk -v n=$(nproc) '{print \"LOAD\", $1/n}' /proc/loadavg"
 QUIET = ("awk -F'\\t' -v n=$(date +%s) -v k=$(ls /dev/tenstorrent 2>/dev/null | grep -c '^[0-9]') "
          "'k && n<$2 && split($4,c,\",\")>=k {print \"QUIET\", $1, $2}' ~/spd/feed/windows.tsv 2>/dev/null")
 NONE_LENT_S = 1800
@@ -1046,25 +1053,26 @@ class Host:
     # (read at, LEND-AT epoch, pool PAUSEd, lend mode's skip regex, first read with no chip lent, latest reserved_until)
     lend: tuple = (float("-inf"), None, False, None, None, None)
     quiet: tuple = ()      # (start, end) of each whole-box window not yet over, read with `lend`
+    load: float = 0.0      # 1-min loadavg per core, read with `lend`
 
     def read_lend(self) -> None:
         """Refresh `lend` from the host's pool and `quiet` from its feed at most every LEND_READ_S."""
         if time.time() - self.lend[0] < LEND_READ_S:
             return
         if "pool" not in self.cfg:
-            r = self.ssh(f"{QUIET}; true", capture_output=True, timeout=120)
+            r = self.ssh(f"{QUIET}; {LOAD}; true", capture_output=True, timeout=120)
             if r.returncode == 0:
                 self.lend = (time.time(),) + self.lend[1:]
         else:
             pause = shlex.quote(str(Path(self.cfg["pool"]["queue"]).parent / "PAUSE"))
-            r = self.ssh(f"{QUIET}; cat {LEND_AT} 2>/dev/null; echo; test -e {pause} && echo PAUSE; "
+            r = self.ssh(f"{QUIET}; {LOAD}; cat {LEND_AT} 2>/dev/null; echo; test -e {pause} && echo PAUSE; "
                          f"{SERVING_NONE_LENT} && echo NONELENT; {LEND_MODE}", capture_output=True, timeout=120)
             if r.returncode not in (0, 1):
                 return
             lines = r.stdout.splitlines()
             skip = next((ln.split(" ", 1)[1] for ln in lines if ln.startswith("LENDSKIP ")), None)
             reserved = max((int(ln.split()[1]) for ln in lines if ln.startswith("RESERVED ")), default=None)
-            words = [w for ln in lines if not ln.startswith(("LENDSKIP ", "RESERVED ", "QUIET ")) for w in ln.split()]
+            words = [w for ln in lines if not ln.startswith(("LENDSKIP ", "RESERVED ", "QUIET ", "LOAD ")) for w in ln.split()]
             at = next((int(w) for w in words if w.isdigit()), None)
             now = time.time()
             none = (self.lend[4] or now) if "NONELENT" in words else None
@@ -1072,6 +1080,7 @@ class Host:
         if self.lend[0] > time.time() - LEND_READ_S:    # the read answered
             self.quiet = tuple((int(a), int(b)) for ln in r.stdout.splitlines() if ln.startswith("QUIET ")
                                for a, b in [ln.split()[1:3]])
+            self.load = next((float(ln.split()[1]) for ln in r.stdout.splitlines() if ln.startswith("LOAD ")), self.load)
 
     def lent(self, leg: "Leg") -> bool:
         """True while `leg` must not start here: it would reach a whole-box window's quiet (from `quiet`), or the
@@ -1566,7 +1575,8 @@ def write_verdict(out: Path, sha: str, archs: list, results: list) -> bool:
 # ---------------------------------------------------------------------------------------------
 class Gate:
     """One worker thread per host:card; each takes the next leg of its arch. A timed leg runs only
-    on a --timed card and holds its host quiet (no new leg starts there while it runs)."""
+    on a --timed card, on the least loaded host that has one, and holds its host quiet (no new leg
+    starts there while it runs). One that FAILs runs once more before the FAIL is recorded."""
 
     def __init__(self, todo: dict, workers: list, timed: set, execute, out: Path,
                  ledger: "Ledger | None" = None, keys: dict | None = None, roster: dict | None = None):
@@ -1580,6 +1590,8 @@ class Gate:
         self.roster = roster or {}  # ENUMERATE's output; its "caps" keep a ladder leg on a host of its cap
         self.held: dict = {}      # queue -> [Leg] another runner holds
         self.bounced: set = set()  # (leg name, queue) already put back once off a dead card
+        self.retimed: set = set()  # (leg name, queue) of a timed leg already put back once after a FAIL
+        self.sitting: dict = {}    # host name -> --timed workers that left or are benched
         self.inflight: dict = {}   # queue -> legs started and not yet recorded or put back
         self.results: list = []
         self.mu = threading.Lock()
@@ -1595,6 +1607,7 @@ class Gate:
         print(f"benched {host.name}:{card}, its chip is marked bad: {mark}; it rejoins when cleared", flush=True)
         with self.mu:
             self.benched += 1
+        self._sit(host, card, 1)
         try:
             while True:
                 with self.mu:
@@ -1605,6 +1618,7 @@ class Gate:
                     print(f"{host.name}:{card} rejoins, its mark cleared", flush=True)
                     return True
         finally:
+            self._sit(host, card, -1)
             with self.mu:
                 self.benched -= 1
 
@@ -1612,6 +1626,7 @@ class Gate:
         try:
             self.worker(host, card)
         finally:
+            self._sit(host, card, 1)
             with self.mu:
                 self.alive -= 1
                 self.changed.notify_all()
@@ -1620,11 +1635,38 @@ class Gate:
     def _queue(host: Host, card) -> str:
         return host.arch if card is not None else "any"
 
+    def _sit(self, host: Host, card, n: int) -> None:
+        if (host.name, card) in self.timed:
+            with self.mu:
+                self.sitting[host.name] = self.sitting.get(host.name, 0) + n
+
+    def _fits(self, host: Host, lg: Leg) -> bool:
+        return not host.lent(lg) and cap_fits(self.roster, host, lg) and rungs_fit(self.roster, host, lg) \
+            and type_fits(host, lg)
+
+    def _rivals(self, host: Host, card) -> list:
+        """The other hosts with a --timed worker on this card's queue."""
+        queue = self._queue(host, card)
+        return list({h.name: h for h, c in self.workers if h is not host and (h.name, c) in self.timed
+                     and self._queue(h, c) == queue}.values())
+
+    def _quietest(self, host: Host, rivals: list, lg: Leg) -> bool:
+        """Whether no rival that could still run `lg` is less loaded than `host`. A rival whose timed
+        workers have all left or sit benched cannot, nor can one that stopped answering the lend read, so
+        nobody waits for it. Called under `mu`."""
+        return all(host.load <= h.load or not self._fits(h, lg) or h.lend[0] < time.time() - 2 * LEND_READ_S
+                   or self.sitting.get(h.name, 0) >= sum(1 for w, c in self.workers if w is h and (h.name, c) in self.timed)
+                   for h in rivals)
+
     def _take(self, host: Host, card) -> Leg | None:
         """The next leg this card may run, or None. A leg whose output dir is in use on the host
         stays queued (see `out_group`); `_blocked` tells the caller to wait for it."""
         is_timed = (host.name, card) in self.timed
         host.read_lend()
+        rivals = self._rivals(host, card) if is_timed else []
+        if any(lg.timed for lg in self.todo.get(self._queue(host, card), [])):
+            for h in rivals:
+                h.read_lend()       # an ssh: never under the lock
         with self.mu:
             q = self.todo.get(self._queue(host, card), [])
             # Correctness legs first, timed legs last: by then the host's other cards have run out
@@ -1632,17 +1674,18 @@ class Gate:
             for timed in (False, True):
                 for i, lg in enumerate(q):
                     if lg.timed == timed and (is_timed or not timed) \
-                            and out_group(lg.name) not in host.outputs and not host.lent(lg) \
-                            and cap_fits(self.roster, host, lg) and rungs_fit(self.roster, host, lg) \
-                            and type_fits(host, lg):
+                            and out_group(lg.name) not in host.outputs and self._fits(host, lg) \
+                            and (not timed or self._quietest(host, rivals, lg)):
                         return q.pop(i)
         return None
 
     def _lent_out(self, host: Host, card) -> bool:
-        """True when a leg this card could take is held back only by its host's lend."""
+        """True when a leg this card could take is held back only by its host's lend, or is a timed
+        leg waiting for a less loaded host."""
         is_timed = (host.name, card) in self.timed
+        rivals = self._rivals(host, card) if is_timed else []
         with self.mu:
-            return any((is_timed or not lg.timed) and host.lent(lg)
+            return any((is_timed or not lg.timed) and (host.lent(lg) or lg.timed and not self._quietest(host, rivals, lg))
                        for lg in self.todo.get(self._queue(host, card), []))
 
     def _blocked(self, host: Host, card) -> bool:
@@ -1792,6 +1835,16 @@ class Gate:
                 with host.lock:
                     host.lock.notify_all()
                 return
+            if leg.timed and res.get("verdict") == "FAIL" and (leg.name, queue) not in self.retimed:
+                # One draw of a host-dispatch-bound fold is not a verdict (see LOAD): the leg goes back once,
+                # to whichever --timed host is least loaded now. A regression fails there too.
+                with self.mu:
+                    self.retimed.add((leg.name, queue))
+                    self.todo.setdefault(queue, []).insert(0, leg)
+                    self.inflight[queue] -= 1
+                print(f"{leg.name} {queue} read FAIL on {host.name}:{card} at load {host.load:.2f} per core "
+                      f"({res.get('log')}); it runs once more before that is recorded", flush=True)
+                continue
             self._record(res)
             with self.mu:
                 self.inflight[queue] -= 1
