@@ -111,11 +111,11 @@ def _plain(t, nd):
 
 def _run(m, w0, o, w1, compute_kernel_config, max_cores, sig, rne):
     tail_ = o is not None
-    if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
-        return None
+    # fp32 accumulation always, and never below HiFi3 (the unpacker-transpose matmul below it is bmm_res's Wormhole
+    # hang family): a mode that asks for less (acc_off, HiFi2 in --fast) gets the more exact kernel, not the stock path.
     fidelity = ttnn.MathFidelity.HiFi4 if compute_kernel_config is None else compute_kernel_config.math_fidelity
-    if fidelity not in (ttnn.MathFidelity.HiFi4, ttnn.MathFidelity.HiFi3):
-        return None     # the unpacker-transpose matmul below HiFi3 is bmm_res's Wormhole hang family
+    if fidelity != ttnn.MathFidelity.HiFi4:
+        fidelity = ttnn.MathFidelity.HiFi3
     if not (_plain(m, 3) and _plain(w0, 2) and (not tail_ or (_plain(o, 3) and _plain(w1, 2)))):
         return None
     rows, T, cm = (int(d) for d in m.shape)
