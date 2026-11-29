@@ -1,0 +1,172 @@
+"""How long the card waits on the host inside one RFD4 design, measured without stopping the card.
+
+    TT_VISIBLE_DEVICES=<card> python perf/rfd4/e2e/host_idle.py --spec <spec.yaml> --weights <bundle> \
+        --out <dir> [--designs 4] [--seed 1010] [--sync] [--tag x]
+
+`host_split.py` syncs around every trunk call, which serialises work the shipped path overlaps (the next
+step's conditioning runs behind the trunk), so its host seconds are an upper bound on what the card waits
+for. This one only reads the clock. Per step it stamps
+
+    collect returns (the card has just finished)  ->  the trunk's first op is dispatched
+
+and splits that gap by who spends it: heads, the sampler update, the step's features and bins, the pads
+and uploads, the pair build's dispatch. The card is idle through that gap except for the pair build
+itself, which is device work; `--sync` (a separate, slower design) puts a sync after the pair build and
+after the trunk so those two device times can be read, and its wall is not a measurement.
+
+Every row carries the AICLK sampled during the design, the host load and the design's digest.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tt_bio.main import ensure_p300_mesh_descriptor
+
+ensure_p300_mesh_descriptor()
+
+import clocksample  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--spec", required=True)
+    ap.add_argument("--weights", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--seed", type=int, default=1010)
+    ap.add_argument("--designs", type=int, default=4, help="the first compiles")
+    ap.add_argument("--sync", action="store_true", help="one more design with syncs, for the device times")
+    ap.add_argument("--tag", default="")
+    a = ap.parse_args()
+
+    import torch
+    import ttnn
+    from tt_bio import rfd4, tenstorrent
+    from tt_bio.rfd4 import engine as E, network as N, pair as P, trunk as T
+
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    log = open(out / "idle.jsonl", "a")
+    designs = rfd4.prepare_examples(a.spec, out / "inputs")
+    t0 = time.perf_counter()
+    features, atom_array = rfd4.featurize(designs[0].cif, seed=a.seed)
+    t_feat = time.perf_counter() - t0
+    engine = E.DesignEngine(a.weights, recipe="thinking_medium")
+    dev = engine._device
+
+    acc = defaultdict(float)
+    mark = {"collect": None, "sync": False}
+    now = time.perf_counter
+
+    def timed(name, fn, after=None):
+        def wrapper(*args, **kwargs):
+            t = now()
+            r = fn(*args, **kwargs)
+            acc[name] += now() - t
+            if after:
+                after()
+            return r
+        return wrapper
+
+    def synced(name):
+        def after():
+            if mark["sync"]:
+                t = now()
+                ttnn.synchronize_device(dev)
+                acc[name] += now() - t
+        return after
+
+    g = engine.glue
+    g.heads = timed("heads_s", g.heads)
+    g.conditioning = timed("cond_s", g.conditioning)
+    if g.seq_split is not None:
+        g.seq_split.s_init = timed("init_s", g.seq_split.s_init)
+        g.seq_split.constant = timed("seq_constant_s", g.seq_split.constant)
+    if g.pair_split is not None:
+        g.pair_split.inputs = timed("bins_s", g.pair_split.inputs)
+        g.pair_split.constant = timed("pair_constant_s", g.pair_split.constant)
+        g.pair_split.modulation = timed("pair_mod_s", g.pair_split.modulation)
+    if engine.pair is not None:
+        engine.pair._constant = timed("pair_constant_upload_s", engine.pair._constant)
+        build = type(engine.pair).__call__
+        P.PairOnCard.__call__ = timed("pair_build_host_s", lambda self, *x, **k: build(self, *x, **k),
+                                      after=synced("pair_build_device_s"))
+    up = tenstorrent.upload
+    T.upload = timed("upload_s", up)
+    masks_for = engine.trunk.masks_for
+    engine.trunk.masks_for = timed("masks_s", masks_for)
+    call = T.Trunk.__call__
+
+    def trunk_call(self, *x, **k):
+        t = now()
+        if mark["collect"] is not None:
+            acc["gap_s"] += t - mark["collect"]  # card finished the last step -> this step's trunk starts
+            acc["gaps"] += 1
+        else:
+            acc["lead_s"] += t - mark["start"]  # design start -> first trunk op
+        r = call(self, *x, **k)
+        acc["trunk_dispatch_s"] += now() - t
+        synced("trunk_device_s")()
+        return r
+
+    T.Trunk.__call__ = trunk_call
+    collect = engine.trunk.collect
+
+    def trunk_collect(pending):
+        t = now()
+        r = collect(pending)
+        mark["collect"] = now()
+        acc["collect_wait_s"] += mark["collect"] - t
+        return r
+
+    engine.trunk.collect = trunk_collect
+    decode = engine.decode
+
+    def timed_decode(*x, **k):
+        t = now()
+        acc["tail_s"] += t - mark["collect"]  # last collect -> decode starts (heads, last update)
+        r = decode(*x, **k)
+        acc["decode_s"] += now() - t
+        return r
+
+    engine.decode = timed_decode
+    net_prepare, net_complete = N.FlowNetwork.prepare, N.FlowNetwork.complete
+    N.FlowNetwork.prepare = timed("prepare_s", net_prepare)
+    N.FlowNetwork.complete = timed("complete_s", net_complete)
+
+    def one(i, kind, sync=False):
+        acc.clear()
+        mark.update(collect=None, sync=sync)
+        load0 = os.getloadavg()[0]
+        with clocksample.during(period=1.0) as clk:
+            mark["start"] = t0 = now()
+            output = engine.design(features, num_designs=1, nsteps=engine.spec.nsteps, seed=a.seed, rng="upstream")
+            t_design = now() - t0
+        summ = clk.summary()
+        mhz = (summ.get(0) or summ.get("0") or next(iter(summ.values()), {}) or {}).get("median") if summ else None
+        rec = {"kind": kind, "i": i, "tag": a.tag, "size": int(features["padding_mask"].shape[-1]),
+               "design_s": round(t_design, 3), **{k: round(v, 4) for k, v in sorted(acc.items())},
+               "digest": output.digest(), "featurize_s": round(t_feat, 3),
+               "threads": torch.get_num_threads(), "aiclk_mhz": mhz, "aiclk": summ,
+               "clock_artifact": clocksample.is_clock_artifact(mhz),
+               "load1": round(load0, 2), "load1_end": round(os.getloadavg()[0], 2), "nproc": os.cpu_count(),
+               "card": os.environ.get("TT_VISIBLE_DEVICES"),
+               "levers": os.environ.get("TT_BIO_LEVERS", ""),
+               "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        log.write(json.dumps(rec) + "\n")
+        log.flush()
+        print(json.dumps({k: v for k, v in rec.items() if k != "aiclk"}), flush=True)
+
+    for i in range(a.designs):
+        one(i, "compile" if i == 0 else "warm")
+    if a.sync:
+        one(0, "synced", sync=True)
+
+
+if __name__ == "__main__":
+    main()
