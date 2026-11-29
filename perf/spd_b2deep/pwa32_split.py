@@ -92,8 +92,13 @@ def proj(x, wt):
 
 def err(x):
     x = x.double(); d = x - ref
+    i = int(d.abs().argmax())
+    at = [int(v) for v in torch.unravel_index(torch.tensor(i), d.shape)]
+    # the worst element (index, reference, result) and how many sit far outside the rounding noise
     return dict(rel_rms=float(d.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()), max_abs=float(d.abs().max()),
-                finite=bool(torch.isfinite(x).all()))
+                finite=bool(torch.isfinite(x).all()), worst=dict(at=at, ref=float(ref.flatten()[i]),
+                got=float(x.flatten()[i])), n_far=int((d.abs() > 8 * d.pow(2).mean().sqrt()).sum()),
+                ref_rms=float(ref.pow(2).mean().sqrt()), ref_max=float(ref.abs().max()))
 
 
 def fused(s):
@@ -141,7 +146,7 @@ def unpadded(s):
 
 
 if not padded:
-    ARMS = [a for a in ARMS if a == "unpadded" or (a.startswith("kern") and a != "kern_tail")]
+    ARMS = [a for a in ARMS if a == "unpadded" or (a.startswith("kern") and a not in ("kern_tail", "kern_head"))]
 WvTh = [up(wv[:, h * HD:(h + 1) * HD].t().contiguous().unsqueeze(0).expand(ROWS, -1, -1).contiguous())
         for h in range(H)] if padded else None
 WgTh = [up(wg[:, h * HD:(h + 1) * HD].t().contiguous().unsqueeze(0).expand(ROWS, -1, -1).contiguous())
@@ -182,6 +187,22 @@ def kern(s, sig=1, head=True, rne=0):
                                             (H, rows * HD, T)))
     s("head_mm", lambda v: ttnn.matmul(v, W, transpose_b=True, **lin))
     s("tail", lambda o: PH.tail(mc, o, Xg, Xo, ckc, sig=sig, rne=rne))
+    s("out_tWH", lambda x: ttnn.transpose(x, -2, -1))
+
+
+def kern_head(s):
+    """`head` in front of cmajor's stock tail (32-wide heads): isolates the value kernel."""
+    from tt_bio import pwa_heads as PH
+    rows, T = ROWS, T_
+    if "x" not in KW:
+        KW["x"] = [up(t) for t in PH.expand(wv, wg, wo, H, HD)]
+    s("head", lambda: PH.head(mc, KW["x"][0], ckc))
+    s("head_mm", lambda v: ttnn.matmul(v, W, transpose_b=True, **lin))
+    s("o_outer", lambda o: ttnn.reshape(ttnn.permute(ttnn.reshape(o, (H, rows, HD, T)), (1, 0, 2, 3)),
+                                        (rows, H * HD, T)))
+    s("gT", lambda o: (o, ttnn.matmul(WgT, ttnn.transpose(mc, -2, -1), **lin)), keep=True)
+    s("gate_mul", lambda og: ttnn.multiply_(og[0], og[1], input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID]))
+    s("outT", lambda x: ttnn.matmul(WoT, x, **lin))
     s("out_tWH", lambda x: ttnn.transpose(x, -2, -1))
 
 
