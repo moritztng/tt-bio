@@ -24,6 +24,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   and 0.086 A on BH for T4L, 0.000 A on BH for 681 aa and custom MSA).
 - **BindCraft 2 MSA row attention uses the fused triangle-attention SDPA on Blackhole.** Folding the two MSA rows into the head axis removes 1,158 programs and 918 calls per gradient iteration (-0.066 s/it synced, -0.032 s/it derived device at the row-attention sites on Blackhole at 1350 MHz). Graded PASS on 27 PD-L1 trajectories (13/27 accepted vs 8/30 TT-REF and 10/34 GPU, 17/27 completed vs 16/30). See [`docs/tuning-flags.md`](docs/tuning-flags.md#bindcraft-2-round-kernels).
 
+### Fixed
+- **`tt-bio dock` no longer fails when the card has no room left to rank a large ligand's poses.** The graphs a
+  rollout keeps on the card for the next ligand could leave too little memory for the ranking pass, which then
+  raised. The cached graphs are now freed and the ranking runs again; poses and scores are unchanged.
+
 ## [0.48.0] - 2026-11-28
 
 ### Changed
