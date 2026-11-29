@@ -1,6 +1,6 @@
 #!/bin/bash
 # kestrel-wc-skel: one lever's fold A/B on one qb2 chip, ABBA, stream protocol (perf/mol1/fair/run.py --stream), one
-# tree for both arms: base = the served set, on = TT_BIO_LEVERS=normal+LEVER. After kestrel-wc-difn's fold_ab.sh; the
+# tree for both arms: base = the served set, on = TT_BIO_LEVERS=+LEVER. After kestrel-wc-difn's fold_ab.sh; the
 # card (0-2) is the one whose window starts first, picked once (mod3.sh says why).
 #   fold_ab.sh SHA SIZE:INPUT ROUNDS WINDOW_S LEVER  -> ~/conf/kestrel/wc-skel/fab-<sha>-<lever>-<size>/
 # Waits for its book.py window (add, never take) and the chip lock, never starts on a cardblocked chip, drops the
@@ -59,7 +59,7 @@ fw=$(cat /sys/class/tenstorrent/tenstorrent!$C/tt_fw_bundle_ver 2>/dev/null || e
 echo "start $(date -u +%FT%TZ) card $C fw $fw"
 i=0
 for arm in base on on base; do
-  i=$((i+1)); unset TT_BIO_LEVERS; [ $arm = on ] && export TT_BIO_LEVERS="normal+$LEVER"
+  i=$((i+1)); unset TT_BIO_LEVERS; [ $arm = on ] && export TT_BIO_LEVERS="+$LEVER"
   echo "arm $i $arm TT_BIO_LEVERS=${TT_BIO_LEVERS:-} $(date -u +%FT%TZ)"
   (cd $K/fairgpu/inputs/inputs && PYTHONPATH=$T TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:kestrel-wc-skel \
     timeout ${ARM_TO:-2400} $PY $T/perf/mol1/fair/run.py --model kestrel --input "$IN" --size "$SZ" --chips $C --part p300c \
