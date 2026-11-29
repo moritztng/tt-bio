@@ -867,7 +867,7 @@ class _KeyedWeights:
     the cache + ttnn.linear/layer_norm wrappers. Requires self._w + self.compute_kernel_config."""
 
     def _w_tt(self, key, transpose=True):
-        cache = self.__dict__.setdefault("_wc", {})
+        cache = self.__dict__.setdefault("_wc", _T.LazyWeights())
         v = cache.get((key, transpose))
         if v is None:
             w = self._w[key]
@@ -1023,7 +1023,7 @@ class AtomTransformer(_KeyedWeights, Module):
         self._mm16 = _T.lever("atom_mm16") and self._sdpa32 and self._tile_heads
 
     def _w16(self, key, transpose=True):
-        cache = self.__dict__.setdefault("_wc16", {})
+        cache = self.__dict__.setdefault("_wc16", _T.LazyWeights())
         v = cache.get((key, transpose))
         if v is None:
             w = self._w[key]
@@ -1821,7 +1821,7 @@ class DiffusionModule(_KeyedWeights):
                                         for k, v in self._w.items()
                                         if k.startswith("atom_attention_decoder.atom_transformer.")},
                                     compute_kernel_config, dtype=self.dtype)
-        self._wc = {}  # device-weight cache (upload once; reused across all sampling steps)
+        self._wc = _T.LazyWeights()  # device-weight cache (upload once; reused across all sampling steps)
         from .tenstorrent import AdaLN, AttentionPairBias, Transition
         C = "diffusion_conditioning."
         self._cond_transitions = [
@@ -1904,7 +1904,7 @@ class DiffusionModule(_KeyedWeights):
     def _w_tt_dit(self, key, transpose=True, dtype=None):
         """Dedicated DiT weight-upload cache at the DiT dtype (or `dtype`)."""
         dtype = self._dit_dtype if dtype is None else dtype
-        cache = self.__dict__.setdefault("_wc_dit", {})
+        cache = self.__dict__.setdefault("_wc_dit", _T.LazyWeights())
         v = cache.get((key, transpose, dtype))
         if v is None:
             w = self._w[key]
@@ -1915,7 +1915,7 @@ class DiffusionModule(_KeyedWeights):
 
     def _w_tt_lp(self, key):
         """A DiT weight, transposed and rounded via bf16 on the host to `_dit_lp.w`."""
-        cache = self.__dict__.setdefault("_wc_dit_lp", {})
+        cache = self.__dict__.setdefault("_wc_dit_lp", _T.LazyWeights())
         v = cache.get(key)
         if v is None:
             v = ttnn.from_torch(self._w[key].t().contiguous().float().to(torch.bfloat16),
@@ -2544,7 +2544,7 @@ class DiffusionModule(_KeyedWeights):
 
     def _dit_shoist_weights(self, dt):
         """`_dit_shoist`'s five device weights at `dt`, uploaded once (with the module, `_upload_dit_weights`)."""
-        ws = self.__dict__.setdefault("_dit_shoist_w", {})
+        ws = self.__dict__.setdefault("_dit_shoist_w", _T.LazyWeights())
         if dt not in ws:
             sw, sb, bw, gw, gb = [], [], [], [], []
             for adaln_a, _apb, ctb_adaln, A, Cc in self._dit:
@@ -4220,7 +4220,7 @@ class Trunk(_KeyedWeights):
         self.C_Z = c_z or self._derive_c_z(model_state_dict) or self.C_Z
         self._msa_update_first = msa_update_first
         n_tri_heads = self.C_Z // self.TRI_HEAD_DIM
-        self._wc = {}  # cached device weights (upload once; reused every recycle cycle)
+        self._wc = _T.LazyWeights()  # cached device weights (upload once; reused every recycle cycle)
         ti_keys = ("linear_no_bias_sinit", "linear_no_bias_zinit1", "linear_no_bias_zinit2",
                    "linear_no_bias_token_bond", "relative_position_encoding")
         ti_sd = {k: v for k, v in self._w.items() if any(k.startswith(p) for p in ti_keys)}
@@ -4707,16 +4707,22 @@ class Trunk(_KeyedWeights):
             # MSA module has read it.
             z3, s = carry
             carry.clear()
-            zc = self._lin(self._ln(z3, "layernorm_z_cycle.weight", "layernorm_z_cycle.bias"), "linear_no_bias_z_cycle.weight")
-            # The previous pair, zc and an unparked z_init are each a whole pair tensor (2 GiB in
-            # bf16 at 2048 tokens, C_Z 256), and zc used to live to the end of the cycle: the add
-            # held four of them and --fast died on the fourth on a 12 GiB Wormhole chip. The old
-            # pair goes once zc is made, and zc and the upload go right after the add. Still
-            # `ttnn.add`: `add_` into the upload saves one more pair but moved exact's l2048
-            # digest on Blackhole.
+            # The previous pair, its norm, zc and an unparked z_init are each a whole pair tensor
+            # (2 GiB in bf16 at 2048 tokens, C_Z 256), and zc used to live to the end of the cycle:
+            # the add held four of them and --fast died on the fourth on a 12 GiB Wormhole chip.
+            # The old pair goes once it is normed, so the projection lands in the block it leaves:
+            # held across it, 1920 tokens with a 16,384-row MSA was refused zc on Wormhole, 157.3 MiB
+            # a bank against a 156.8 MiB largest block with 546 free. zc and the upload go right
+            # after the add. Still `ttnn.add`: `add_` into the upload saves one more pair but moved
+            # exact's l2048 digest on Blackhole.
             free = not ops.taping()
+            zn = self._ln(z3, "layernorm_z_cycle.weight", "layernorm_z_cycle.bias")
             if free:
                 ttnn.deallocate(z3)
+            zc = self._lin(zn, "linear_no_bias_z_cycle.weight")
+            if free:
+                ttnn.deallocate(zn)
+            del zn
             zi = host_unpark(z_init)
             z3 = ttnn.add(ttnn.reshape(zi, (1, N, N, self.C_Z)), zc)
             if zi is not z_init:
@@ -5171,18 +5177,33 @@ class TrunkInput(_KeyedWeights, Module):
 
     def __call__(self, s_inputs, relp, token_bonds):
         """s_inputs (N,449); relp (N,N,139); token_bonds (N,N,1), or (N,N,6) under Mol-1-constraint. Returns (s_init (N,c_s),
-        z_init (N,N,c_z))."""
+        z_init (N,N,c_z)).
+
+        relp and token_bonds are consumed: each pair tensor is freed as soon as its projection exists, so at most
+        three [N, N, c_z] are live at once. Kept to the end it was four of them beside both inputs, 171 MiB a bank
+        each at 2048 tokens, and a second fold in the process was refused the bond projection here."""
         N = s_inputs.shape[0]
         s_init = self._lin(s_inputs, "linear_no_bias_sinit.weight")
         cz = self._w["linear_no_bias_zinit1.weight"].shape[0]
         z1 = ttnn.reshape(self._lin(s_init, "linear_no_bias_zinit1.weight"), (N, 1, cz))
         z2 = ttnn.reshape(self._lin(s_init, "linear_no_bias_zinit2.weight"), (1, N, cz))
-        z = ttnn.add(z1, z2)
-        rel = (self.relp_gather(*relp, N) if isinstance(relp, tuple)
-               else self._lin(relp, "relative_position_encoding.linear_no_bias.weight"))
-        z = ttnn.add(z, rel)
-        z = ttnn.add(z, self._lin(token_bonds, "linear_no_bias_token_bond.weight"))
-        return s_init, z
+        if isinstance(relp, tuple):
+            rel = self.relp_gather(*relp, N)
+        else:
+            rel = self._lin(relp, "relative_position_encoding.linear_no_bias.weight")
+            ttnn.deallocate(relp)
+        z = self._plus(ttnn.add(z1, z2), rel)
+        bond = self._lin(token_bonds, "linear_no_bias_token_bond.weight")
+        ttnn.deallocate(token_bonds)
+        return s_init, self._plus(z, bond)
+
+    @staticmethod
+    def _plus(a, b):
+        """a + b, both freed."""
+        out = ttnn.add(a, b)
+        ttnn.deallocate(a)
+        ttnn.deallocate(b)
+        return out
 
     # relp_gather: column k of the 139-wide one-hot -> its digit in one joint id per pair,
     # ((d_res * 66 + d_tok) * 2 + same_entity) * 6 + d_chain. Exact in fp32 (max 52271).

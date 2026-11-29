@@ -132,7 +132,7 @@ class StructuralTokenExpander(_KeyedWeights):
         """Pair-init embedding table, uploaded once as fp32 TILE and cached.
         fp32 so the five-way sum below rounds once at the final fp32->bf16
         cast, bit-identical to the old host fp32 sum + from_torch upload."""
-        cache = self.__dict__.setdefault("_wc", {})
+        cache = self.__dict__.setdefault("_wc", _T.LazyWeights())
         v = cache.get((key, "emb_fp32"))
         if v is None:
             v = ttnn.from_torch(self._w[key], layout=ttnn.TILE_LAYOUT,
@@ -177,7 +177,7 @@ class StructuralTokenExpander(_KeyedWeights):
         corrupted 6c3f5ecaf."""
         if _T.lever("pib_where"):
             return self._pair_init_bias_where(pf)
-        cache = self.__dict__.setdefault("_wc", {})
+        cache = self.__dict__.setdefault("_wc", _T.LazyWeights())
         tab = cache.get("pib_joint")
         if tab is None:
             tab = ttnn.from_torch(self._pib_joint([self._w[k] for k, _, _ in self._PIB_TABLES]),
