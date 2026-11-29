@@ -107,6 +107,9 @@ def main():
 
     def trunk_call(self, *x, **k):
         t = now()
+        if mark.get("prepared") is not None:
+            acc["g4_launch_s"] += t - mark["prepared"]  # pads, uploads, the pair build's dispatch
+            mark["prepared"] = None
         if mark["collect"] is not None:
             acc["gap_s"] += t - mark["collect"]  # card finished the last step -> this step's trunk starts
             acc["gaps"] += 1
@@ -138,9 +141,31 @@ def main():
         return r
 
     engine.decode = timed_decode
+    # The gap, split into disjoint pieces by stamping the boundaries rather than nesting timers:
+    # collect returns -> heads -> the sampler's update -> the next step's host prepare -> its uploads
+    # and the pair build -> the trunk's first op.
     net_prepare, net_complete = N.FlowNetwork.prepare, N.FlowNetwork.complete
-    N.FlowNetwork.prepare = timed("prepare_s", net_prepare)
-    N.FlowNetwork.complete = timed("complete_s", net_complete)
+
+    def stamped_complete(self, collected):
+        r = net_complete(self, collected)
+        t = now()
+        if mark["collect"] is not None:
+            acc["g1_heads_s"] += t - mark["collect"]
+        mark["complete"] = t
+        return r
+
+    def stamped_prepare(self, *x, **k):
+        t = now()
+        if mark.get("complete") is not None:
+            acc["g2_update_s"] += t - mark["complete"]
+            mark["complete"] = None
+        r = net_prepare(self, *x, **k)
+        mark["prepared"] = now()
+        acc["g3_prepare_s"] += mark["prepared"] - t
+        return r
+
+    N.FlowNetwork.prepare = stamped_prepare
+    N.FlowNetwork.complete = stamped_complete
 
     def one(i, kind, sync=False, keep=None):
         if keep is not None:  # the pair constant: rebuilt for this design, or kept from the last one
@@ -150,7 +175,7 @@ def main():
                 g.pair_split._kept = None
                 engine.pair.release()
         acc.clear()
-        mark.update(collect=None, sync=sync)
+        mark.update(collect=None, complete=None, prepared=None, sync=sync)
         load0 = os.getloadavg()[0]
         with clocksample.during(period=1.0) as clk:
             mark["start"] = t0 = now()
