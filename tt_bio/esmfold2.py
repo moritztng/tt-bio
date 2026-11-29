@@ -1974,10 +1974,10 @@ class MSAEncoderBlock(Module):
         if not self.is_final:
             m = self.mpwa(m, pair)  # residual included
             m = self._residual("msa_transition", m)
-        for f in (lambda z: self.tri_out(z, None), lambda z: self.tri_in(z, None)):
-            u = f(pair)
-            ttnn.add_(pair, u)
-            ttnn.deallocate(u)
+        # The trunk's form: a row-blocked update goes into the pair's rows, never a second pair beside it
+        # (1664 tokens with a 16,384-row MSA was refused that update on Wormhole, 118 MiB a bank with 177 free).
+        pair = self.tri_out(pair, None, add_to_input=True)
+        pair = self.tri_in(pair, None, add_to_input=True)
         return m, self._residual("pair_transition", pair)
 
 
