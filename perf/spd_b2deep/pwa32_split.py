@@ -82,6 +82,9 @@ if DATA:
     mn, wv, wg, wo, w = (bf(_d[k]) for k in ("m", "wv", "wg", "wo", "w"))
     ROWS, T_ = int(mn.shape[0]), int(mn.shape[1])
     log(ev="data", file=DATA, rows=ROWS, tokens=T_, far=_d.get("far"))
+if "acc0" in sys.argv:           # the kernel with all of K in the fp32 dest (the form with the Wormhole fault)
+    from tt_bio import pwa_heads as _PH
+    _PH.ACC = 0
 if "hifi3" in sys.argv:
     ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=False,
                                            fp32_dest_acc_en=True, packer_l1_acc=True)
