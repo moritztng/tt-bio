@@ -8815,6 +8815,32 @@ def _close_device_locked(dev):
         _release_ownership_fn()()
 
 
+_ttnn_concat = getattr(ttnn.concat, "__wrapped__", ttnn.concat)
+
+
+@wraps(_ttnn_concat)
+def _concat_rank4(tensors, dim=0, **kw):
+    """`ttnn.concat`, with parts below rank 4 lifted here instead of inside ttnn.
+
+    ttnn 0.68.0 lifts such parts to rank 4 itself, but its program cache keys the lifted call
+    on the dim it was given. Three [N, U] parts at dim 1 and three [1, 1, N, U] parts at dim 1
+    then share one entry although the first concatenates the last axis and the second axis 1:
+    whichever spelling runs second in a process gets the other's program and returns garbage
+    (relative rms 1.40 against torch.cat, fp32 and bf16, both orders, Wormhole and Blackhole)
+    on every call for the life of the device. Two rank-4 calls at different dims never share
+    an entry, so making every call rank 4 with its real axis removes the pair. The lift is the
+    one ttnn does (a view), so the program and its output are unchanged.
+    """
+    rank = len(tensors[0].shape)
+    if rank >= 4:
+        return _ttnn_concat(tensors, dim, **kw)
+    out = _ttnn_concat([ttnn.unsqueeze_to_4D(t) for t in tensors], dim % rank + 4 - rank, **kw)
+    return ttnn.reshape(out, tuple(out.shape)[4 - rank:])
+
+
+ttnn.concat = _concat_rank4
+
+
 CAPTURING = [0]   # open trace captures: nothing may upload to the device inside one
 
 
