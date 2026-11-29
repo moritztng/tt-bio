@@ -851,6 +851,8 @@ _FAST_MODE = False
 #                   one that reads W once per 8 row tiles at a core's own 3-tile output width, apb_qkvg's at N block 8
 #                   from 1024 rows up (`_DIT_LEAN_BH`), and the Protenix family's hoisted gates written bf16 (the shared
 #                   gate is half the bytes each of the 5 samples reads). Not bit-identical (GATED).
+#   dit_gres_n3     on Blackhole, dit_gres's attention-out and transition-b block at N block 3 (`_DIT_GRES_N3_BH`).
+#                   Bit-identical to dit_gres. dit_lean's block wins where both are on.
 #   dit_cond_jit    under adaln_mod, Boltz-2's token DiT projects each layer's six conditioning terms just before
 #                   the layer, one [768, 768] linear each off the shared normed s, instead of three [768, 36864]
 #                   linears for all 24 layers and 144 slices a step to cut them back out.
@@ -1093,7 +1095,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "dit_gres", "dit_lean", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
+           "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg")
@@ -1129,7 +1131,7 @@ UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "atom_ws", "atom_gres", "trunk_tr
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "dit_lean", "atom_kvw",
+                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid"})
@@ -3409,6 +3411,10 @@ _DIT_GRES_MM_BH = {(24, 24): (4, 4, 4, 1, 4), (32, 24): (4, 4, 4, 1, 4), (48, 24
 # 3-tile width with K block 8 runs 8-12 % under it at 5 x 512 / 1024 / 2048 rows, 15-19 % with the gate bf16; float64
 # error 1.000x and 1.014x today's (qb2 unit-1129T1122, AICLK 1350).
 _DIT_LEAN_BH = {(32, 24): (8, 8, 3, 1, 3), (48, 24): (8, 8, 3, 1, 3)}
+# `dit_gres_n3`: the served block at N block 3, a core's own share of the 24 output tiles, so W is not read a
+# fourth tile wide. torch.equal to (4, 4, 4, 1, 4) at 5 x 512 / 1024 / 2048 rows on both sites, 2.6-8.1 % under it a
+# call (qb2 uniteq-5fed08e6a6, AICLK 1350 at 512 / 1024 rows, 1244-1287 at 2048).
+_DIT_GRES_N3_BH = {(32, 24): (4, 4, 3, 1, 3), (48, 24): (4, 4, 3, 1, 3)}
 
 
 DIT_MMGATE_STATS = [0, 0]   # served, declined
@@ -3443,7 +3449,8 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1):
         return None
     kt, nt = int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32
     blk = _DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (
-        ((lever("dit_lean") and _DIT_LEAN_BH.get((kt, nt))) or _DIT_GRES_MM_BH.get((kt, nt))) if k1 else None)
+        ((lever("dit_lean") and _DIT_LEAN_BH.get((kt, nt))) or (lever("dit_gres_n3") and _DIT_GRES_N3_BH.get((kt, nt)))
+         or _DIT_GRES_MM_BH.get((kt, nt))) if k1 else None)
     if blk is None:
         return None
     from tt_bio import mm_gres
