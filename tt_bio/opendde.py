@@ -906,7 +906,7 @@ class OpenDDE:
     def fold(self, feats, *, n_step=20, n_cycles=2, seed=None, n_sample=1,
              return_confidence=False, progress_fn=None, trace=False, dump_fn=None,
              max_parallel_samples=None, distogram=False, guidance=None, trunk_cache=None,
-             return_logits=False):
+             return_logits=False, confidence_later=False):
         """End-to-end residue-to-structure co-fold. feats: a tt_bio.protenix_data-style
         residue-token feature dict (as tt_bio.protenix.Protenix.fold consumes -- e.g.
         tt_bio.protenix_data.build_complex_features for a single protein chain).
@@ -936,6 +936,7 @@ class OpenDDE:
         coords (n_sample, N_atom, 3) host tensor; if
         return_confidence, returns (coords, conf) where conf is a dict (n_sample==1) or a
         list of dicts (n_sample>1), same shape as tt_bio.protenix.Protenix.fold.
+        confidence_later: as in Protenix.fold, conf comes back as a zero-argument callable.
 
         guidance (tt_bio.tfg.Guidance) applies constraint guidance inside the sampler
         (OpenDDE 1.2.0's ``--use_tfg_guidance``); None samples exactly as before.
@@ -944,7 +945,7 @@ class OpenDDE:
         """
         import torch
         from .opendde_data import build_structural_token_features
-        from .protenix import DEFAULT_MAX_PARALLEL_SAMPLES, edm_sample
+        from .protenix import DEFAULT_MAX_PARALLEL_SAMPLES, _conf_shape, edm_sample
         from .protenix_data import place_ref_conformers
 
         if trace:
@@ -1062,6 +1063,6 @@ class OpenDDE:
             # the trunk and writes nothing back, so no coordinate depends on whether it ran.
             confs = P._confidences(s_inputs, s_trunk, hostlane.done(z_trunk), z_base, list(coords), feats,
                                    keep_logits=return_logits,  # upstream's output layout reads these
-                                   distogram=distogram)
-            return coords, (confs[0] if n_sample == 1 else confs)
+                                   distogram=distogram, later=confidence_later)
+            return coords, _conf_shape(confs, n_sample)
         return coords

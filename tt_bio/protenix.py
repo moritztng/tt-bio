@@ -2965,7 +2965,14 @@ class ConfidenceHead:
         return self.confidence_device_samples(s_inputs, s_trunk, z_base_dev, [coords], feats)[0]
 
     def confidence_device_samples(self, s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits=False):
-        """`confidence_device` for each of `coords`. Sample k+1 is enqueued before sample k is read,
+        """`confidence_device` for each of `coords`."""
+        return [f.result() for f in self.confidence_device_reads(s_inputs, s_trunk, z_base_dev, coords, feats,
+                                                                 keep_logits)]
+
+    def confidence_device_reads(self, s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits=False):
+        """One host-lane Future of `confidence_device`'s dict for each of `coords`. On return every sample is
+        read off the chip and the device is free; the lane may still be post-processing.
+        Sample k+1 is enqueued before sample k is read,
         so the chip computes the next sample while the host waits for, and copies off, this one's
         logits (the read blocks until the chip reaches it); their untilize and post-processing
         (softmaxes, pTM/ipTM) run on the host lane. The chip runs the same ops in the same order,
@@ -2996,7 +3003,7 @@ class ConfidenceHead:
                 held = None
         if held is not None:
             collect(held)
-        return [f.result() for f in confs]
+        return confs
 
     def _pair_embed(self, z_base, rc, dist):
         """z_base + linear_no_bias_d(onehot bins of dist) + linear_no_bias_d_wo_onehot(dist), a new
@@ -3943,13 +3950,16 @@ class Protenix:
             return z_base
         return hostlane.done(self.confidence_head.z_base_upload(z))
 
-    def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False, distogram=False):
+    def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False, distogram=False,
+                     later=False):
         """One confidence dict per sample in `coords`: on the device when `_confidence_start` gave
         a z_base, else the host heads. `z_trunk` is a host-lane Future of the trunk pair.
         keep_logits adds each sample's pae/pde/plddt logits and the fold's distogram contact
         probabilities, everything the upstream output writer needs; distogram adds the distogram
         logits themselves. Both read one distogram, computed on the host lane ahead of the samples'
-        post-processing, so it runs while the chip computes them."""
+        post-processing, so it runs while the chip computes them.
+        later: return a zero-argument callable giving that list instead. The device is done when
+        this returns; the callable waits for the lane (`fold(confidence_later=True)`)."""
         ch = self.confidence_head
         dist = None
         if keep_logits or distogram:
@@ -3958,19 +3968,24 @@ class Protenix:
                 from .protenix_output import contact_probs
                 contact = hostlane.submit(lambda: contact_probs(dist.result(), grid=self.distogram_grid))
         if z_base is None:
-            confs = ch.confidence_samples(s_inputs, s_trunk, z_trunk.result(), coords, feats, keep_logits)
+            reads = [hostlane.done(c) for c in
+                     ch.confidence_samples(s_inputs, s_trunk, z_trunk.result(), coords, feats, keep_logits)]
         else:
             z_base_dev = ch.z_base_upload(z_base.result())
             try:
-                confs = ch.confidence_device_samples(s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits)
+                reads = ch.confidence_device_reads(s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits)
             finally:
                 ch.drop_device_resident()
-        for c in confs:
-            if keep_logits:
-                c["contact_probs"] = contact.result()
-            if distogram:
-                c["distogram"] = dist.result()
-        return confs
+
+        def collect():
+            confs = [f.result() for f in reads]
+            for c in confs:
+                if keep_logits:
+                    c["contact_probs"] = contact.result()
+                if distogram:
+                    c["distogram"] = dist.result()
+            return confs
+        return collect if later else collect()
 
     def distogram_logits(self, z_trunk):
         """Upstream's DistogramHead on the host trunk pair (N,N,c_z): L(z) + L(z)^T, (N,N,n_bins).
@@ -3983,14 +3998,18 @@ class Protenix:
     @_under_size_levers
     def fold(self, feats, *, n_step=200, n_sample=1, seed=None, progress_fn=None,
              return_confidence=False, n_cycles=None, trace=False,
-             max_parallel_samples=None, gamma0=None, step_scale=None, return_logits=False, draws=None):
+             max_parallel_samples=None, gamma0=None, step_scale=None, return_logits=False, draws=None,
+             confidence_later=False):
         """Run the full pipeline. feats: model-ready tensor dict. n_cycles = trunk recycling
         iterations (default 10, protenix-v2's spec; fewer trades accuracy for speed). Returns
         coords (n_sample, N, 3) host tensor; if return_confidence, returns (coords, conf) where
         conf is a dict {plddt (mean, float), plddt_atom (N_atom,), pae (N,N), pde (N,N),
         ptm, iptm} for n_sample==1, or a list of such dicts (one per sample) for n_sample>1.
         return_logits adds pae_logits / pde_logits / plddt_logits and contact_probs to each conf
-        (`_confidences`), the input of the upstream output layout. draws: one iterator of upstream
+        (`_confidences`), the input of the upstream output layout. confidence_later: conf comes back as
+        a zero-argument callable instead. The fold returns when the last sample is read off the chip,
+        and the callable waits for the host lane's post-processing, so a caller that finishes on
+        another thread can start the next fold meanwhile. draws: one iterator of upstream
         sampler draws per sample (`edm_sample`), for grading against an upstream trajectory.
         trace=True replays a captured ttnn trace of the denoise stream (lossless; faster on
         dispatch-bound diffusion, e.g. -22% warm at L256). Requires the device to have been
@@ -4081,9 +4100,16 @@ class Protenix:
             # report pTM/ipTM/pLDDT per sample. n_sample==1 returns a single dict
             # (back-compat); n_sample>1 returns a list aligned with coords.
             confs = self._confidences(s_inputs, s_trunk, z_trunk, z_base, list(coords), feats,
-                                      keep_logits=return_logits)
-            return coords, (confs[0] if n_sample == 1 else confs)
+                                      keep_logits=return_logits, later=confidence_later)
+            return coords, _conf_shape(confs, n_sample)
         return coords
+
+
+def _conf_shape(confs, n_sample):
+    """`fold`'s confidence return: one dict for a single sample, else the list. `confs` is the list, or with
+    confidence_later the callable giving it, and then so is the result."""
+    one = lambda c: c[0] if n_sample == 1 else c
+    return (lambda: one(confs())) if callable(confs) else one(confs)
 
 
 def msa_cycle_rows(msa, n_cycles, depth, generator):

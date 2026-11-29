@@ -83,7 +83,8 @@ class _ProtenixStub:
 
     def fold(self, feats, **_kw):
         n = feats["atom_to_token_idx"].shape[0]
-        return [torch.randn(n, 3)], [{"plddt": 0.5, "plddt_atom": torch.zeros(n)}]
+        confs = [{"plddt": 0.5, "plddt_atom": torch.zeros(n)}]
+        return [torch.randn(n, 3)], ((lambda: confs) if _kw.get("confidence_later") else confs)
 
 
 class _ESMFold2Stub:
