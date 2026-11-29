@@ -153,7 +153,7 @@ class OpenFold3Oracle:
         best = max(range(len(confs)), key=lambda k: confs[k]["ranking_score"])
         conf = confs[best]
         n_token = int(host.features["restype"].shape[0])
-        plddt = token_plddt(conf["plddt_atom"], host.aux["atom_to_token_index"], n_token)
+        plddt = token_plddt(conf["plddt_atom"], host.features["atom_to_token_index"], n_token)
         asym = np.asarray(host.features["asym_id"]).reshape(-1)[:n_token]
         order = {a: i for i, a in enumerate(dict.fromkeys(asym.tolist()))}
         labels = [chains[order[a]] if order[a] < len(chains) else str(a) for a in asym.tolist()]

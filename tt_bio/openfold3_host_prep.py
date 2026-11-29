@@ -168,6 +168,24 @@ def derive_relpos_codes(features: dict) -> tuple[torch.Tensor, torch.Tensor]:
     return codes.to(torch.int32), table
 
 
+ATOM_FEATURES = ("atom_mask", "atom_to_token_index", "ref_pos", "ref_mask", "ref_element",
+                 "ref_charge", "ref_atom_name_chars", "ref_space_uid")
+
+
+def pad_atom_features(features: dict, n_pad: int) -> dict:
+    """``features`` with the atom axis zero-padded to ``n_pad`` atoms, for the device legs.
+
+    A pad atom has ``atom_mask`` 0. ``get_block_indices`` and ``get_pair_atom_block_mask`` read
+    the atom count from the mask, so every real atom keeps its key window and no real query
+    attends to a pad key: the same thing the reference does when it pads a batch. The token
+    features and ``atom_array`` are shared, not copied."""
+    n_atom = int(features["atom_mask"].shape[0])
+    if n_pad == n_atom:
+        return features
+    return {**features, **{k: F.pad(features[k], (0, 0) * (features[k].dim() - 1) + (0, n_pad - n_atom))
+                           for k in ATOM_FEATURES}}
+
+
 def derive_block_aux(features: dict) -> dict:
     """Atom-attention block auxiliaries from ``atom_mask``/``atom_to_token_index``.
 
