@@ -132,6 +132,8 @@ def test_the_run_writes_the_metrics_every_design_landed_in(submitted):
     metrics = json.loads((out / "metrics.json").read_text())
     assert [m["tokens"] for m in metrics] == [128, 128]
     assert [m["runtime_s"] for m in metrics] == [12.3, 12.3]
+    # Each design names the controller job that made it, so a bill can be tied to a row.
+    assert all(m["job"].startswith("rfd4_") for m in metrics)
 
 
 def test_the_recipe_rides_in_the_run_config_and_a_bad_one_never_reaches_the_fleet(submitted):
@@ -228,6 +230,49 @@ def test_a_worker_designs_from_the_shipped_cif_and_reports_tokens(monkeypatch, t
     assert (seen["num_designs"], seen["first_index"], seen["total_designs"]) == (2, 4, 8)
     assert client.row["names"] == ["a_4", "a_5"]
     assert sorted(client.outputs or {}) == ["a_4_generated.cif", "a_5_generated.cif"]
+
+
+def test_a_shard_reports_the_engine_build_apart_from_the_design(monkeypatch):
+    """`load_s` is the lease before the design (the wait plus the engine build), `runtime_s` the
+    design, and the row names the chip: a bill can then say what a cold worker cost and where."""
+    import time
+
+    from tt_bio import rfd4, worker as worker_mod
+
+    def fake_design(spec, out_dir, **kw):
+        out = pathlib.Path(out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "a_generated.cif").write_text("data_out\n")
+        return [out / "a_generated.cif"]
+
+    monkeypatch.setattr(rfd4, "design", fake_design)
+    monkeypatch.setattr(worker_mod, "_rfd4_engine", lambda cfg: time.sleep(0.25) or "ENGINE")
+    client = WorkerClient()
+    payload = {"stem": "a", "seed": 7, "cif": "data_in\n", "count": 1, "total": 1}
+    job = {"id": "rfd4_a", "name": "a",
+           "input_b64": base64.b64encode(json.dumps(payload).encode()).decode()}
+    worker_mod._execute_rfd4_job_inprocess(client, "run-1", "w1", {}, {"dev": 5}, job,
+                                           {"engine": "rfd4"}, time.time() - 2.0)
+    assert client.row["status"] == "ok", client.row.get("error")
+    assert 2.2 <= client.row["load_s"] <= 2.6 and client.row["runtime_s"] <= 0.2
+    assert client.row["chip"] == 5
+
+
+def test_the_engine_a_worker_holds_is_keyed_by_the_hash_it_reports_as_warm(monkeypatch):
+    from tt_bio import rfd4, tenstorrent, worker as worker_mod
+    from tt_bio.host_controller import run_config_hash
+
+    built = []
+    monkeypatch.setattr(rfd4, "get_engine", lambda **kw: built.append(kw) or object())
+    monkeypatch.setattr(tenstorrent, "set_fast_mode", lambda fast: None)
+    monkeypatch.setattr(worker_mod, "_RFD4_ENGINE", (None, None))
+    cfg = {"kind": "design", "engine": "rfd4", "nsteps": 60}
+    first = worker_mod._rfd4_engine(cfg)
+    assert worker_mod._RFD4_ENGINE[0] == run_config_hash(cfg)
+    assert worker_mod._rfd4_engine({**cfg, "nsteps": 20}) is first and len(built) == 1
+    assert worker_mod._rfd4_engine({**cfg, "fast": True}) is not first and len(built) == 2
+    assert worker_mod._rfd4_engine({**cfg, "recipe": "high/flat"}) is not None
+    assert built[-1] == {"recipe": "high/flat"}
 
 
 def test_a_shard_with_no_input_fails_with_a_reason_not_a_traceback(monkeypatch):

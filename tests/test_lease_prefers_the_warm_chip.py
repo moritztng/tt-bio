@@ -120,3 +120,37 @@ def test_the_worker_reloads_on_exactly_the_key_it_reports():
     state.model, state.config_hash = object(), H.run_config_hash(BOLTZ2)
     assert state.configured_for(BOLTZ2)
     assert not state.configured_for({**BOLTZ2, "fast": True})
+
+
+# A design run names its weights by engine and recipe. Every design config used to hash alike
+# and a worker holding the RFD4 engine reported nothing, so RFD4 shards went to the first free
+# chip and each chip coming from another model rebuilt the engine inside the customer's lease.
+RFD4 = {"kind": "design", "engine": "rfd4"}
+
+
+def test_design_engines_and_recipes_hash_apart_and_predict_hashes_do_not_move():
+    hashes = {H.run_config_hash(c) for c in (
+        RFD4, {**RFD4, "recipe": "high/flat"}, {**RFD4, "fast": True},
+        {"kind": "design", "engine": "rfd3"}, {"kind": "dock", "engine": "diffdock"}, BOLTZ2)}
+    assert len(hashes) == 6
+    # Per-design arguments are not weights.
+    assert H.run_config_hash({**RFD4, "nsteps": 60}) == H.run_config_hash(RFD4)
+    # The keys a predict config never carries leave its hash where a deployed worker has it.
+    assert H.run_config_hash(BOLTZ2) == H.run_config_hash({**BOLTZ2, "kind": None, "engine": None})
+
+
+def test_a_worker_holding_the_rfd4_engine_takes_rfd4_over_an_older_job(tmp_path):
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
+    _run(store, "boltz", BOLTZ2)
+    time.sleep(0.01)
+    _run(store, "design", RFD4)
+    assert _next(store, _worker("a", warm=H.run_config_hash(RFD4))) == "design"
+
+
+def test_a_cold_worker_leaves_an_rfd4_shard_to_an_idle_chip_that_holds_the_engine(tmp_path):
+    store = H.ControllerStore(tmp_path / "c.sqlite3")
+    warm = H.run_config_hash(RFD4)
+    store.heartbeat({"worker": _worker("warm", warm=warm)})
+    _run(store, "design", RFD4)
+    assert _next(store, _worker("cold", warm=H.run_config_hash(BOLTZ2))) is None
+    assert _next(store, _worker("warm", warm=warm)) == "design"
