@@ -213,3 +213,65 @@ def test_the_largest_input_of_a_submission_is_leased_first(tmp_path, clock):
                                for i, s in seqs.items()]})
     order = [store.lease({"worker": _worker(f"w{n}")})["jobs"][0]["id"] for n in range(3)]
     assert order == ["b", "c", "a"]
+
+
+def _complete(client_or_store, run, wid, job):
+    client_or_store.complete_job({"run_id": run, "worker_id": wid,
+                                  "result": {"id": job, "status": "ok"}})
+
+
+def test_a_held_lease_and_a_held_events_read_answer_on_the_change_not_on_the_clock(tmp_path):
+    """docs/multi-host.md: `wait_s` holds an empty lease until a run is created, `wait` holds
+    a running run's events until it ends. Over real HTTP, with the change made 0.3 s in."""
+    import threading
+    import time
+
+    server = H.ControllerServer(0, tmp_path / "c.sqlite3")
+    server.serve_in_background()
+    try:
+        client = H.ControllerClient(f"http://127.0.0.1:{server.port}")
+        t0 = time.monotonic()
+        assert client.lease(_worker("a"), 1, wait=60)["jobs"] == []
+        assert H.LONG_POLL_S <= time.monotonic() - t0 < H.LONG_POLL_S + 1   # held, to the cap
+
+        made = {}
+        threading.Timer(0.3, lambda: made.update(run=_run(server.store, "x"), t=time.monotonic())).start()
+        lease = client.lease(_worker("a"), 1, wait=H.LONG_POLL_S)
+        assert [j["id"] for j in lease["jobs"]] == ["x"]
+        assert time.monotonic() - made["t"] < 0.2
+
+        t0 = time.monotonic()
+        assert client.events(made["run"], 0, wait=0.5)["status"] == "running"
+        assert 0.5 <= time.monotonic() - t0 < 1.0               # progress at the reader's pace
+        ended = {}
+        threading.Timer(0.3, lambda: (_complete(server.store, made["run"], "a", "x"),
+                                      ended.update(t=time.monotonic()))).start()
+        snap = client.events(made["run"], 0, wait=H.LONG_POLL_S)
+        assert snap["status"] == "ok" and snap["events"][-1]["event"] == "run_done"
+        assert time.monotonic() - ended["t"] < 0.2
+    finally:
+        server.shutdown()
+
+
+def test_a_controller_that_does_not_hold_is_polled_no_faster_than_before(tmp_path, monkeypatch):
+    """A scheduler of someone else's, or an older tt-bio controller, answers at once. The
+    client then sleeps the rest of `wait` itself, so no reader's loop spins. (The worker's
+    idle loop keeps its own floor, `idle_poll`.)"""
+    import time
+
+    monkeypatch.setattr(H, "LONG_POLL_S", 0.0)      # the store's hold is capped at nothing
+    server = H.ControllerServer(0, tmp_path / "c.sqlite3")
+    server.serve_in_background()
+    try:
+        client = H.ControllerClient(f"http://127.0.0.1:{server.port}")
+        run = _run(server.store, "x")
+        server.store.lease({"worker": _worker("a")})
+        t0 = time.monotonic()
+        assert client.events(run, 0, wait=0.3)["status"] == "running"
+        assert time.monotonic() - t0 >= 0.3
+        _complete(server.store, run, "a", "x")
+        t0 = time.monotonic()
+        assert client.events(run, 0, wait=0.3)["status"] == "ok"
+        assert time.monotonic() - t0 < 0.2
+    finally:
+        server.shutdown()
