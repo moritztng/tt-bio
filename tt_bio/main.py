@@ -1679,7 +1679,7 @@ def _stream_run(client: ControllerClient, run_id: str, total: int, n_workers: in
             # A transient controller error (e.g. a store hiccup on a full shared disk) must
             # not kill an hours-long run. The retry lives in ControllerClient._request now,
             # so every reader has it rather than only this loop.
-            snapshot = client.events(run_id, after)
+            snapshot = client.events(run_id, after, wait=0.5)
             for ev in snapshot.get("events", []):
                 after = max(after, int(ev.get("seq", after)))
                 if ev.get("event") in ("run", "run_done"):
@@ -1750,7 +1750,6 @@ def _stream_run(client: ControllerClient, run_id: str, total: int, n_workers: in
                 all_dead_seen = True
             else:
                 all_dead_seen = False
-            time.sleep(0.5)
     finally:
         display.stop()
         if cap_fh is not None:

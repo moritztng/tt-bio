@@ -515,7 +515,7 @@ def run_design_via_controller(
     last_beat = 0.0
     multi = num_designs > 1
     while True:
-        snap = client.events(run_id, after)
+        snap = client.events(run_id, after, wait=0.5)
         for ev in snap.get("events", []):
             after = max(after, int(ev.get("seq", after)))
             etype = ev.get("event")
@@ -555,7 +555,6 @@ def run_design_via_controller(
             return []
         if st in ("ok", "failed"):
             break
-        time.sleep(0.5)
 
     if failures:
         for sid, err in failures.items():
