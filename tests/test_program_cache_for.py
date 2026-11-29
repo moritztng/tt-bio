@@ -120,6 +120,10 @@ class WidthVariants:
     def drop_width_variants(self):
         self.gp.clear()
 
+    def settle_width_variants(self):
+        self.settled = set(self.gp)
+        return len(self.gp)
+
 
 def test_a_refusal_drops_per_width_weight_copies_even_with_no_programs(evicting):
     # Program eviction alone left these, and JapanFold's ESMFold2 retries were refused beside them.
@@ -153,3 +157,20 @@ def test_a_fold_after_a_refused_fold_starts_on_an_evicted_heap(evicting):
     dev.programs = 1546
     T.program_cache_for(a, dev)                      # and the one after a clean fold is warm again
     assert dev.programs == 1546
+
+
+def test_a_fold_starts_with_the_last_folds_lazy_weight_copies_settled(evicting, monkeypatch):
+    # Boltz-2 at 1920 on Wormhole: 516 copies built mid-trunk sat between the activations of every
+    # later fold, and the second fold in a process was refused (state/spd-b2ceil.md).
+    dev, tm = CachingDevice(programs=0), WidthVariants()
+    T._TRIMULS.add(tm)
+    T.program_cache_for(None, dev)
+    assert tm.settled == {(64, 1), (32, 2)}
+    tm.settled = None
+    monkeypatch.setattr(T, "_trace_region_size", 1 << 20)   # a trace has the old addresses baked in
+    T.program_cache_for(None, dev)
+    assert tm.settled is None
+
+
+def test_resettled_keeps_the_container_shape():
+    assert T._resettled([("a", None), ["b"]]) == [("a", None), ["b"]]
