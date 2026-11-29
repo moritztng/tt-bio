@@ -28,6 +28,7 @@ import ttnn
 
 import torch
 
+from .. import account_state
 from .. import dit_pair_bias
 from .. import ops
 from .. import outer_residual
@@ -881,6 +882,7 @@ class Trunk(Module):
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype
         self.nlayers = nlayers
+        account_state.register(self.drop)
         self._levers = mode_levers(training)
         self.pair_residual_dtype = pair_residual_dtype or (
             (ttnn.bfloat8_b if "pair_bfp8z" in self._levers else ttnn.bfloat16) if "pair_bf16z" in self._levers
@@ -1149,16 +1151,20 @@ class Trunk(Module):
         if cached is not None and cached[0] is device and torch.equal(cached[1], mask):
             return cached[2]
         if cached is not None and cached[0] is device:
-            # A capture reads these mask tensors at the addresses they had when it was taken, and a
-            # trace key is shapes and dtypes, which a different mask of the same shape matches. So
-            # the captures go with the masks they were taken against, before the masks are freed.
-            self.release_traces(device)
-            for t in {id(t): t for t in cached[2] if t is not None}.values():
-                if t.is_allocated():
-                    ttnn.deallocate(t)
+            self.drop()
         masks = trunk_masks(mask, device, dtype=self.dtype, residual_dtype=self.residual_dtype)
         self._masks = (device, mask.clone(), masks)
         return masks
+
+    def drop(self):
+        """Free the kept masks and every capture: a capture's buffers hold the last design's activations
+        (`tt_bio.account_state`), and it reads the mask tensors at the addresses they had when it was taken.
+        A trace key is shapes and dtypes, which a different mask of the same shape matches, so the captures
+        go with the masks they were taken against, before the masks are freed."""
+        cached = self.__dict__.pop("_masks", None)
+        self.release_traces(cached[0] if cached is not None else self.device)
+        if cached is not None:
+            account_state.free(*{id(t): t for t in cached[2] if t is not None}.values())
 
     @property
     def counted(self) -> dict:
