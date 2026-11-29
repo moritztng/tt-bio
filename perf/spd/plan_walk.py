@@ -26,7 +26,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 import ttnn  # noqa: E402
-from tt_bio import bmm_res, shsdpa, triatt_bw  # noqa: E402
+from tt_bio import bmm_res, opendde, protenix, shsdpa, triatt_bw  # noqa: E402
 from tt_bio import sdpa_generic as SG  # noqa: E402
 from tt_bio import tenstorrent as T  # noqa: E402
 from tt_bio import trimul_tail  # noqa: E402
@@ -128,6 +128,20 @@ def _trimul_chunk(hidden):
     return f
 
 
+def _t1_cap(c_z, sets):
+    def f(n):
+        """T1's output cap (a, b and g_out, 3 * c_z channels of bf16) under the model's served lever set for this
+        part. Over the cap every trimul call declines to the channel loop. Proxy: none, the plan is serve or decline."""
+        with T.levers(sets[T._sysfs_arch()]):
+            cap = T._trimul_inproj_budget(n, c_z, 1) * (
+                3 if T.lever("trimul_t1_3g") else 2 if T.lever("trimul_t1_2g") else 1)
+            if T.lever("trimul_t1_part"):
+                cap = T._single_shot_budget(cap, T._dram_total_bytes())
+        need = 3 * c_z * n * n * 2
+        return f"{need / GIB:.2f} of {cap / GIB:.2f} GiB" + ("" if need <= cap else " declines"), None, need > cap
+    return f
+
+
 def _trimul_ibw(n):
     """K block width of the stock trimul matmul: widest divisor of the tile count in the band. Proxy: K blocks."""
     nt = n // 32
@@ -221,6 +235,10 @@ PLANNERS = {
     "pwa_rows_h8": _pwa_rows(8),
     "transition_shard_c128": _transition_shard(512, 128),
     "msa_rows_m2048": _msa_rows(2048),
+    # Fallbacks the whole ladder is held to: (planner, top served bucket). A decline below the top is flagged.
+    "t1_cap_opendde": (_t1_cap(384, {"wormhole_b0": opendde.NORMAL_LEVERS, "blackhole": opendde.BH_NORMAL_LEVERS}), 1536),
+    "t1_cap_mol1": (_t1_cap(448, {"wormhole_b0": protenix.MOL1_WH, "blackhole": protenix.MOL1_BH}), 1536),
+    "t1_cap_protenix_v2": (_t1_cap(256, {"wormhole_b0": protenix.WH_V2_NORMAL, "blackhole": protenix.BH_V2_NORMAL}), 1536),
 }
 
 
@@ -233,6 +251,7 @@ def _smallest_factor_note(nt):
 
 
 def walk(name, fn, lo, hi, bar):
+    fn, served_to = fn if isinstance(fn, tuple) else (fn, 0)
     rows = []
     for n in range(lo, hi + 1, 32):
         try:
@@ -242,7 +261,7 @@ def walk(name, fn, lo, hi, bar):
         rows.append(dict(tokens=n, tiles=_smallest_factor_note(n // 32), plan=plan, cost=cost, fallback=fb, flag=""))
     top = max((r["tokens"] for r in rows if not r["fallback"]), default=0)
     for r in rows:
-        if r["fallback"] and r["tokens"] < top:
+        if r["fallback"] and (r["tokens"] < top or r["tokens"] <= served_to):
             r["flag"] = "FALLBACK"
     for a, r, b in zip(rows, rows[1:], rows[2:]):
         if r["flag"]:
