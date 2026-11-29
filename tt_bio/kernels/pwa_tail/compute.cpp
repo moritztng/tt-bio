@@ -12,11 +12,23 @@
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/pack.h"
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+
+// metal's sigmoid as a bf16 dest runs it (exp_21f, one reciprocal step), which is what the stock gate multiply uses.
+ALWI void sigmoid_bf16_tile(uint32_t idst) {
+    MATH((llk_math_eltwise_unary_sfpu_sigmoid<false, false>(idst, (int)VectorMode::RC)));
+}
+
+#include "../trimul_gin_moved/sigmoid_poly.hpp"
 
 void kernel_main() {
     constexpr uint32_t KM = get_compile_time_arg_val(0);
     constexpr uint32_t HT = get_compile_time_arg_val(1);
     constexpr uint32_t G = get_compile_time_arg_val(2);  // gate tiles per dest pass, divides HT
+    // 0: metal's bf16 sigmoid, 1 / 2: sigmoid_poly.hpp's degree-8 / degree-6 polynomial, 3: metal's fp32 sigmoid,
+    // 4: none (time attribution only).
+    constexpr uint32_t SIG = get_compile_time_arg_val(3);
     const uint32_t count = get_arg_val<uint32_t>(1);
     constexpr uint32_t cb_m = 0, cb_o = 1, cb_wg = 2, cb_wo = 3, cb_x = 4, cb_out = 16;
     constexpr auto MUL = EltwiseBinaryType::ELWMUL;
@@ -39,12 +51,18 @@ void kernel_main() {
                     matmul_block(cb_wg, cb_m, (h0 + j) * KM + k, k, j, 0, 1, 1, KM);
                 }
             }
-#ifndef PWA_TAIL_NO_GATE  // time attribution only
-            sigmoid_tile_init();
-            for (uint32_t j = 0; j < G; ++j) {
-                sigmoid_tile(j);
+            if constexpr (SIG == 0 || SIG == 3) {
+                sigmoid_tile_init();
             }
-#endif
+            for (uint32_t j = 0; j < G; ++j) {
+                if constexpr (SIG == 0) {
+                    sigmoid_bf16_tile(j);
+                } else if constexpr (SIG == 1 || SIG == 2) {
+                    sigmoid_poly_tile<SIG>(j);
+                } else if constexpr (SIG == 3) {
+                    sigmoid_tile(j);
+                }
+            }
             binary_dest_reuse_tiles_init<MUL, TO_A>(cb_o);
             for (uint32_t j = 0; j < G; ++j) {
                 binary_dest_reuse_tiles<MUL, TO_A>(cb_o, h0 + j, j);
