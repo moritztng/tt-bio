@@ -287,6 +287,24 @@ def probe():
     o64 = torch.einsum("hij,rjhc->rihc", w.double(), (mn.double() @ wv.double()).reshape(ROWS, T_, H, HD)).reshape(
         ROWS, T_, H * HD)
     x64 = o64 * torch.sigmoid(g64)
+    v64 = mn.double() @ wv.double()
+    lay = lambda t: t.reshape(ROWS, T_, H, HD).permute(2, 0, 3, 1).reshape(H, ROWS * HD, T_)
+    vd = PH.head(mc, Xv, ckc)
+    od = ttnn.matmul(vd, W, transpose_b=True, **lin)
+    for nm, dev, ref in (("v", vd, lay(v64)), ("o", od, lay(o64))):
+        got = ttnn.to_torch(dev).double()[:, :ROWS * HD]
+        d = (got - ref).abs()
+        worst = []
+        for i in torch.topk(d.flatten(), 6).indices:
+            h, rc, t = (int(v) for v in torch.unravel_index(i, d.shape))
+            worst.append(dict(h=h, row=rc // HD, c=rc % HD, t=t, got=float(got[h, rc, t]), ref=float(ref[h, rc, t])))
+        log(ev="probe_" + nm, rms=float(d.pow(2).mean().sqrt()), n_far=int((d > 0.03).sum()), worst=worst)
+        if nm == "v":
+            h, rc, t = (int(v) for v in torch.unravel_index(d.argmax(), d.shape))
+            r = rc // HD
+            terms = (mn[r, t].double() * wv.double()[:, h * HD + rc % HD])
+            log(ev="probe_terms", h=h, row=r, c=rc % HD, t=t, m=[float(v) for v in mn[r, t]],
+                wv=[float(v) for v in wv[:, h * HD + rc % HD]], partial=[float(terms[:32].sum()), float(terms[32:].sum())])
     for sig, rne in ((1, 0), (1, 4), (3, 0), (0, 0)):
         for sel in range(H * HD // C_M):
             ws = torch.zeros(H * HD, C_M)
