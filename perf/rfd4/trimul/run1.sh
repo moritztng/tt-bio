@@ -2,7 +2,9 @@
 # rfn-trimul run1 (pricing on main, no code change): the triangle multiplication's three programs at 512 as the
 # RFD4 trunk runs them, split by stage skips, and the one triangle lever Blackhole has never timed.
 #   t1      standalone T1 (PSIG, B8, G8, FG, bfp8 weights and z, HiFi2): real, compute only (ABL 112), data movement
-#           only (527), layer_norm statistics skipped (1024) and compute only without them (1136), 512 / 384
+#           only (527), layer_norm statistics skipped (1024) and compute only without them (1136); then compute only
+#           with one stage skipped: layer_norm (113), g_out matmul (114), [a | b] matmuls (116), both matmuls (118),
+#           gate multiply (120), gate sigmoid (624). 118 is T1's compute that is not a matmul. 512 / 384
 #   tail    the T2CM tail as main runs it: real, no stage reads (dm 2), compute only (dm 15), data movement only
 #           (abl 91), no sigmoid and no g / z reads (abl 16, dm 4), 512 / 384
 #   bmm     bmm_res at 512 x 256 channels, bfp8 a / b, HiFi2, plain and transpose_a: real, no matmul (1), no write (2)
@@ -27,8 +29,8 @@ stamp "start chip $N tree $(cat .sha 2>/dev/null)"
 B=$($PY -c "from tt_bio.rfd4.trunk import NORMAL_LEVERS as L; print(','.join(sorted(L)))")
 for leg in ${3:-ab512 t1 tail bmm ab256}; do
   case $leg in
-    t1) timeout 600 $PY perf/spd_trimul/in_t1.py --c 384 --hidden 256 --w8 --z8 --no-mask --reps 20 --fid HiFi2 \
-          --set T1_PSIG=1,T1_B8=1,T1_G8=1,T1_FG=1 --ns 512,384 --abl 112,527,1024,1136 --out $R/t1.jsonl ;;
+    t1) timeout 1000 $PY perf/spd_trimul/in_t1.py --c 384 --hidden 256 --w8 --z8 --no-mask --reps 20 --fid HiFi2 \
+          --set T1_PSIG=1,T1_B8=1,T1_G8=1,T1_FG=1 --ns 512,384 --abl 112,527,1024,1136,113,114,116,118,120,624 --out $R/t1.jsonl ;;
     tail) timeout 600 $PY perf/rfd4/g512/tail.py --ns 512,384 --rounds 2 \
           --legs "dm=2;dm=15;abl=91;abl=16,dm=4" --out $R/tail.jsonl ;;
     bmm) for tr in none a; do
