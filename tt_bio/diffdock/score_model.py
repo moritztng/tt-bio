@@ -48,6 +48,7 @@ import os
 import torch
 from torch import Tensor, nn
 
+from tt_bio import account_state
 from tt_bio.diffdock.config import DiffDockConfig
 from tt_bio.diffdock.constants import lig_feature_dims, rec_residue_feature_dims
 from tt_bio.diffdock.conv import TensorProductConvLayer
@@ -388,6 +389,7 @@ class HostScoreNetwork:
         self.confidence_model = confidence_model
         #: (structure file identity, centre, embedded receptor) of the last :meth:`confidence`
         self._confidence_receptor = (None, None, None)
+        account_state.register(self.drop)
         #: host torch: the ESM-2 pass runs on the CPU so the whole dock does.
         self.on_device = False
 
@@ -435,6 +437,12 @@ class HostScoreNetwork:
             return (torch.cat(trs), torch.cat(rots), torch.cat(tors))
 
         return score
+
+    def drop(self):
+        """Forget the last receptor: its embedding for the confidence model and the score model's
+        receptor tower output (`tt_bio.account_state`)."""
+        self._confidence_receptor = (None, None, None)
+        self.model.receptor_cache = None
 
     def confidence(self, graph, poses: Tensor, *, convolve=None):
         """Confidence of each pose, ``[B]``, or None when no confidence model is loaded.
