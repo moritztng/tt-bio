@@ -6,8 +6,8 @@
 The shape is PairWeightedAveraging's head contraction (`_head_contract`): a is N(0, 1.2) values, b a softmax over K per
 output column (token weights), both rounded to bf16. `auto` is how tt-bio calls it (ttnn.matmul, core_grid = the
 main grid, ttnn picks the program); `autobf` the same with a bf16 dest; `rN` a MatmulMultiCoreReuse program with
-in0_block_w = N (`rfull` all of K), fp32 dest and packer L1 accumulation. `dest_guard` cannot rewrite `auto` here
-because its 2D multicast plan needs an unbatched weight. Wrong-pixel rule and timing as in site_probe.py.
+in0_block_w = N (`rfull` all of K), fp32 dest and packer L1 accumulation; `guard` the call as PairWeightedAveraging
+makes it (transpose_b, core_grid) through `dest_guard`'s wrapper, with the guard's rewrite count in the cell. Wrong-pixel rule and timing as in site_probe.py.
 """
 import argparse, json, statistics, sys, time
 from pathlib import Path
@@ -17,6 +17,7 @@ from site_probe import wrong  # noqa: E402
 import torch  # noqa: E402
 import ttnn  # noqa: E402
 import tt_bio.tenstorrent as T  # noqa: E402
+from tt_bio import dest_guard  # noqa: E402
 
 
 def reuse(variant, mt, kt, nt, grid):
@@ -45,6 +46,7 @@ def main():
     dev = T.get_device()
     g = T.CORE_GRID_MAIN; grid = (g.x, g.y)
     res = {"shape": [B, M, K, N], "grid": grid, "arch": str(dev.arch()), "cells": []}
+    guarded = dest_guard._wrap("matmul", ttnn.matmul, lambda args, kw: (args[0], args[1]))
     up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
     for d in range(a.draws):
         gen = torch.Generator().manual_seed(a.seed0 + d)
@@ -52,19 +54,23 @@ def main():
         W = torch.softmax(torch.randn(B, N, K, generator=gen), -1).bfloat16().transpose(-1, -2).contiguous()
         R = A.double() @ W.double()
         ta, tw = up(A), up(W)
+        twt = up(W.transpose(-1, -2).contiguous()) if "guard" in a.variants.split(",") else None
         for fid in a.fid.split(","):
             for v in a.variants.split(","):
                 ck = ttnn.init_device_compute_kernel_config(
                     dev.arch(), math_fidelity=getattr(ttnn.MathFidelity, fid), math_approx_mode=False,
                     fp32_dest_acc_en=v != "autobf", packer_l1_acc=True)
                 kw = dict(compute_kernel_config=ck, dtype=ttnn.bfloat16)
-                if v.startswith("auto"):
+                if v.startswith("auto") or v == "guard":
                     kw["core_grid"] = g
                 else:
                     kw["program_config"] = reuse(v, M // 32, K // 32, N // 32, grid)
                     if kw["program_config"] is None:
                         continue
                 run = lambda: ttnn.matmul(ta, tw, **kw)
+                if v == "guard":
+                    dest_guard._ON[0] = True
+                    run = lambda: guarded(ta, twt, transpose_b=True, **kw)
                 try:
                     y = run()
                 except Exception as e:
@@ -79,10 +85,13 @@ def main():
                         ttnn.synchronize_device(dev); t0 = time.perf_counter(); y = run(); ttnn.synchronize_device(dev)
                         ts.append(time.perf_counter() - t0); ttnn.deallocate(y)
                     us = round(statistics.median(ts) * 1e6, 1)
-                cell = dict(draw=d, fid=fid, v=v, n=R.numel(), wrong=nb, big=nbig, max_err=round(mx, 4),
+                dest_guard._ON[0] = False
+                cell = dict(draw=d, fid=fid, v=v, guard=dict(dest_guard.STATS) if v == "guard" else None, n=R.numel(), wrong=nb, big=nbig, max_err=round(mx, 4),
                             rms_err=round(rms, 6), worst=worst, us=us)
                 res["cells"].append(cell); print(json.dumps(cell), flush=True)
         ttnn.deallocate(ta); ttnn.deallocate(tw)
+        if twt is not None:
+            ttnn.deallocate(twt)
         a.out.write_text(json.dumps(res, indent=1))
 
 
