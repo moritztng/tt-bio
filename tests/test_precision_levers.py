@@ -421,3 +421,11 @@ def test_signed_spec_edits_the_models_own_set(monkeypatch):
     monkeypatch.delenv("TT_BIO_LEVERS")
     assert T.model_levers(normal=own) == own
     assert T.parse_levers("+opm_b8") == {"opm_b8"}
+
+
+def test_pwa_heads_reaches_a_model_only_through_its_own_set():
+    """Graded for Boltz-2 on Wormhole only, so the shared sets, which OpenDDE and Protenix build --fast from, omit it."""
+    from tt_bio import boltz2, opendde, protenix, tenstorrent as T
+    assert "pwa_heads" not in T.FAST_LEVERS | T.NORMAL_LEVERS
+    assert "pwa_heads" not in protenix.FAST_LEVERS | protenix.WH_FAST_LEVERS | opendde.WH_FAST_LEVERS | opendde.BH_FAST_LEVERS
+    assert "pwa_heads" in boltz2.WH_LEVERS_FAST & boltz2.WH_LEVERS_NORMAL
