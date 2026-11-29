@@ -7,7 +7,7 @@ The shape is PairWeightedAveraging's head contraction (`_head_contract`): a is N
 output column (token weights), both rounded to bf16. `auto` is how tt-bio calls it (ttnn.matmul, core_grid = the
 main grid, ttnn picks the program); `autobf` the same with a bf16 dest; `rN` a MatmulMultiCoreReuse program with
 in0_block_w = N (`rfull` all of K), fp32 dest and packer L1 accumulation; `guard` the call as PairWeightedAveraging
-makes it (transpose_b, core_grid) through `dest_guard`'s wrapper, with the guard's rewrite count in the cell. Wrong-pixel rule and timing as in site_probe.py.
+makes it (transpose_b, core_grid; `rNt` is rN with ttnn's own transpose_b) through `dest_guard`'s wrapper, with the guard's rewrite count in the cell. Wrong-pixel rule and timing as in site_probe.py.
 """
 import argparse, json, statistics, sys, time
 from pathlib import Path
@@ -54,7 +54,7 @@ def main():
         W = torch.softmax(torch.randn(B, N, K, generator=gen), -1).bfloat16().transpose(-1, -2).contiguous()
         R = A.double() @ W.double()
         ta, tw = up(A), up(W)
-        twt = up(W.transpose(-1, -2).contiguous()) if "guard" in a.variants.split(",") else None
+        twt = up(W.transpose(-1, -2).contiguous()) if any(v == "guard" or v.endswith("t") for v in a.variants.split(",")) else None
         for fid in a.fid.split(","):
             for v in a.variants.split(","):
                 ck = ttnn.init_device_compute_kernel_config(
@@ -64,10 +64,12 @@ def main():
                 if v.startswith("auto") or v == "guard":
                     kw["core_grid"] = g
                 else:
-                    kw["program_config"] = reuse(v, M // 32, K // 32, N // 32, grid)
+                    kw["program_config"] = reuse(v.rstrip("t"), M // 32, K // 32, N // 32, grid)
                     if kw["program_config"] is None:
                         continue
                 run = lambda: ttnn.matmul(ta, tw, **kw)
+                if v.endswith("t"):      # rNt: the same program reading b through its own transpose_b
+                    run = lambda: ttnn.matmul(ta, twt, transpose_b=True, **kw)
                 if v == "guard":
                     dest_guard._ON[0] = True
                     run = lambda: guarded(ta, twt, transpose_b=True, **kw)

@@ -160,8 +160,13 @@ def _rewrite(op, a, b, kw):
         return []
     kw2.pop("core_grid", None)
     if any(int(d) != 1 for d in tuple(b.shape)[:-2]):
-        pc = _auto_batched(a, b, bool(kw.get("transpose_b")))
-        return [] if pc is None else [dict(kw2, program_config=pc)]
+        tb = bool(kw.get("transpose_b"))
+        pc = _auto_batched(a, b, tb)
+        if pc is None:
+            return []
+        # The per-core program's own transpose_b still wrote wrong values at K block 1 (gprobe, 11-29), a transposed
+        # copy of b does not: _call makes the copy.
+        return [dict(kw2, program_config=pc, **({"transpose_b": False, _COPY_B: True} if tb else {}))]
     out = []
     for cap in _AUTO_CAPS:
         pc = _auto2d(a, b, cap)
@@ -170,6 +175,22 @@ def _rewrite(op, a, b, kw):
         if not out or pc.out_block_h != out[-1]["program_config"].out_block_h:
             out.append(dict(kw2, program_config=pc))
     return out
+
+
+_COPY_B = "_dest_guard_transposed_b"
+
+
+def _call(fn, args, kw):
+    """`fn(*args, **kw)`; under _COPY_B with b replaced by a transposed copy, freed after the call."""
+    if not kw.get(_COPY_B):
+        return fn(*args, **{k: v for k, v in kw.items() if k != _COPY_B})
+    kw = {k: v for k, v in kw.items() if k != _COPY_B}
+    b = args[1] if len(args) > 1 else kw.pop("input_tensor_b")
+    bt = ttnn.transpose(b, -1, -2)
+    try:
+        return fn(args[0], bt, *args[2:], **kw) if len(args) > 1 else fn(*args, input_tensor_b=bt, **kw)
+    finally:
+        ttnn.deallocate(bt)
 
 
 def _wrap(op, fn, operands):
@@ -187,11 +208,11 @@ def _wrap(op, fn, operands):
             if swap is False:
                 return fn(*args, **kw)
             STATS["rewritten"] += 1
-            return fn(*args, **_apply(kw, swap))
+            return _call(fn, args, _apply(kw, swap))
         cands = _rewrite(op, a, b, kw)
         for kw2 in cands:
             try:
-                y = fn(*args, **kw2)
+                y = _call(fn, args, kw2)
             except Exception as e:   # a config the device refuses (L1): try the next one down
                 _REFUSED[key] = str(e)[:300]
                 continue
