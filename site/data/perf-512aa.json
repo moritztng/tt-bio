@@ -1,6 +1,6 @@
 {
   "schema": 3,
-  "updated": "2026-11-28",
+  "updated": "2026-11-29",
   "title": "TT-Bio benchmarks: biomolecular structure prediction, design and binding affinity on Tenstorrent hardware",
   "subtitle": "Nine structure-prediction models, four binder-design models and one binding-affinity model at 512 residues, measured on Tenstorrent Blackhole and on NVIDIA H200, B200 and A100.",
   "notes": [
@@ -24,7 +24,7 @@
     "protocol": "Warm runs, one prediction at a time on one accelerator, the same input on every platform, each model at its shipped settings. Tenstorrent runs tt-bio main in its default mode.",
     "nvidia_code": "The GPUs run Anthropic's open kit for these models in exact mode where it has the model, and the authors' own release where it does not.",
     "nvidia_impl": "Exact mode keeps the upstream arithmetic: checked on every GPU, it matched the unpatched package bit for bit where determinism can be switched on, and within 0.6 Å elsewhere.",
-    "timed_region": "Tenstorrent times the whole call, featurisation and file writing included. Most kit cells time the model call alone, which favours the NVIDIA column; RoseTTAFold3 is timed whole on both sides. RFD4-Proteina's Tenstorrent cell times featurisation, design, decoding and file writing for each batch, its GPU cells the generate call alone.",
+    "timed_region": "Tenstorrent times the whole call, featurisation and file writing included. Most kit cells time the model call alone, which favours the NVIDIA column; RoseTTAFold3 is timed whole on both sides. RFD4-Proteina's Tenstorrent cell times featurisation, design, decoding and file writing for each batch, its GPU cells, published by NVIDIA, the model alone.",
     "accuracy": "Every release scores each model against its official reference implementation on Blackhole, run the way people use it: with an MSA wherever the model takes one. Per-target results, thresholds and reproduction commands are in the repository's docs/implementation-parity.md."
   },
   "platforms": [
@@ -986,9 +986,9 @@
     }
   ],
   "design": {
-    "cond": "Seconds per binder design on one AI Processor, warm, at shipped defaults. Shorter is better. Each row runs one design at a time except RFD4-Proteina, which runs a batch on each side at that side's best batch size and divides the batch's wall time by its designs.",
+    "cond": "Seconds per binder design on one AI Processor, warm, at shipped defaults. Shorter is better. Each row runs one design at a time except RFD4-Proteina, which runs a batch on each side and divides the batch's time by its designs: Tenstorrent at its best batch, the GPUs at batch 4, the largest NVIDIA publishes.",
     "note": "Each row has its own target, BoltzGen at 514 tokens, PXDesign at 592, BindCraft 2 an 80-residue binder to PD-L1 and RFD4-Proteina at 224 tokens, so compare each model only with itself.",
-    "methods": "One fixed target per row at shipped defaults. BoltzGen (500 sampling steps) and PXDesign (400) run one design at a time. A BindCraft 2 design is one 140-iteration design trajectory, one at a time on both sides; the sequence redesign and AlphaFold2 validation after it are not timed. RFD4-Proteina (60 steps) grows the batch on each side until it stops paying, prints that batch in its cell and reports wall time divided by designs. Figures are warm medians, with the run count on hover; GPU figures use the same protocol on rented single-GPU nodes.",
+    "methods": "One fixed target per row at shipped defaults. BoltzGen (500 sampling steps) and PXDesign (400) run one design at a time. A BindCraft 2 design is one 140-iteration design trajectory, one at a time on both sides; the sequence redesign and AlphaFold2 validation after it are not timed. RFD4-Proteina (60 steps) grows the Tenstorrent batch until it stops paying and reports wall time divided by designs; its GPU figures are NVIDIA's published NIM 1.1.0 timings at batch 4. Figures are warm medians, with the run count on hover; the other rows' GPU figures use the same protocol on rented single-GPU nodes.",
     "models": [
       {
         "id": "rfd3",
@@ -1240,7 +1240,7 @@
         "target": "PD-L1 (5O45 chain A, residues 17-131, hotspots A56, A115, A123), 109-residue binder, 224 tokens",
         "sampling_steps": 60,
         "batch": "each side's best",
-        "nvidia_impl": "RFD4-Proteina as released at commit 2db07bb4, on every GPU, at the batch and with the shipped option that ran fastest on each: compile-cueq on the H200 at batch 256, compile-cueq on the B200 at batch 128, native-compile on the A100 at batch 128.",
+        "nvidia_impl": "NVIDIA's RFD4-Proteina NIM 1.1.0 on its default bioir backend, from NVIDIA's published performance table at the 224-token bucket and batch 4, the largest batch NVIDIA publishes. These GPU figures are NVIDIA's measurements on a synthetic backbone, timing the model alone, and its default recipe runs 185 trunk passes to the 180 of the open release that Tenstorrent runs. Until 2026-11-29 this row showed our own timings of the open release at commit 2db07bb4, which the NIM beats.",
         "cells": {
           "p150a": {
             "status": "measured",
@@ -1255,38 +1255,30 @@
           },
           "h200": {
             "status": "measured",
-            "s_per_design": 1.481,
-            "n": 6,
-            "spread_pct": 1.49,
-            "batch": 256,
-            "clock_mhz": 1680,
-            "versions": "compile-cueq, RFD4-Proteina 2db07bb4 ckpt a06e2509, torch 2.14.1, CUDA 13.0, driver 580.178.04, image nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04, NVIDIA H200",
-            "when": "2026-11-03T20:30:02Z",
-            "ref": "stock"
+            "s_per_design": 0.8925,
+            "batch": 4,
+            "when": "2026-11-03",
+            "ref": "nim",
+            "provenance": "NVIDIA's published timing, not ours: RFD4-Proteina NIM 1.1.0, bioir backend, 224-token bucket, 3.57 s for a batch of 4, NVIDIA H200"
           },
           "b200": {
             "status": "measured",
-            "s_per_design": 1.124,
-            "n": 6,
-            "spread_pct": 0.36,
-            "batch": 128,
-            "clock_mhz": 1965,
-            "versions": "compile-cueq, RFD4-Proteina 2db07bb4 ckpt a06e2509, torch 2.14.1, CUDA 13.0, driver 580.126.09, image nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04, NVIDIA B200",
-            "when": "2026-11-03T21:08:53Z",
-            "ref": "stock"
+            "s_per_design": 0.8175,
+            "batch": 4,
+            "when": "2026-11-03",
+            "ref": "nim",
+            "provenance": "NVIDIA's published timing, not ours: RFD4-Proteina NIM 1.1.0, bioir backend, 224-token bucket, 3.27 s for a batch of 4, NVIDIA B200"
           },
           "a100": {
             "status": "measured",
-            "s_per_design": 3.498,
-            "n": 6,
-            "spread_pct": 1.34,
-            "batch": 128,
-            "clock_mhz": 1245,
-            "versions": "native-compile, RFD4-Proteina 2db07bb4 ckpt a06e2509, torch 2.14.1, CUDA 13.2, driver 595.71.05, image nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04, NVIDIA A100-SXM4-80GB",
-            "when": "2026-11-03T20:33:19Z",
-            "ref": "stock"
+            "s_per_design": 2.705,
+            "batch": 4,
+            "when": "2026-11-03",
+            "ref": "nim",
+            "provenance": "NVIDIA's published timing, not ours: RFD4-Proteina NIM 1.1.0, bioir backend, 224-token bucket, 10.82 s for a batch of 4, NVIDIA A100-SXM4-80GB"
           }
-        }
+        },
+        "note": "GPU figures are NVIDIA's published NIM 1.1.0 timings at batch 4, not our measurements. A full GPU may run a larger batch faster; NVIDIA publishes none."
       },
       {
         "id": "bindcraft2",
@@ -1918,6 +1910,12 @@
       "url": "https://www.broadberry.com/xeon-scalable-processor-gen4-rackmount-servers/nvidia-dgx-b200",
       "accessed": "2026-10-14",
       "detail": "$562,154.09 excluding sales tax for the base configuration with 3 years of NVIDIA support and installation, against a stated RRP of $702,692.62. NVIDIA publishes no DGX price, so this page uses what a US buyer is quoted."
+    },
+    "nvidia-nim-rfd4": {
+      "label": "NVIDIA, RFD4-Proteina NIM 1.1.0 performance benchmarks",
+      "url": "https://docs.nvidia.com/nim/bionemo/rfd4-proteina/1.1.0/performance",
+      "accessed": "2026-11-28",
+      "detail": "The published table the RFD4-Proteina GPU cells are taken from, measured by NVIDIA on 2026-11-03."
     }
   },
   "caveats": [

@@ -69,7 +69,9 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
     it defaults to the workers online right now. A local pool passes its card count, because a
     worker that is still opening its chip is not online yet and would otherwise get no designs.
 
-    A row is ``{"cif", "name", "example_id", "tokens", "runtime_s"}``. The CIFs land under
+    A row is ``{"cif", "name", "example_id", "tokens", "runtime_s", "load_s", "chip", "job"}``:
+    ``runtime_s`` is the design's job on its card, ``load_s`` what that card spent on the engine
+    before it, and ``job`` the controller job that made it. The CIFs land under
     ``out_dir`` exactly as the local path names them, and ``out_dir/metrics.json`` collects the
     rows, which is this fleet's answer to upstream's concatenated per-job metrics CSVs.
     """
@@ -135,7 +137,9 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
                         rows.append({"cif": str(out_dir / f"{one}_generated.cif"), "name": one,
                                      "example_id": row.get("example_id"),
                                      "tokens": row.get("tokens"),
-                                     "runtime_s": row.get("runtime_s")})
+                                     "runtime_s": row.get("runtime_s"),
+                                     "load_s": row.get("load_s"), "chip": row.get("chip"),
+                                     "job": row.get("id")})
                     if verbose:
                         print(f"[design:{name}] {len(names)} design(s) done "
                               f"({row.get('runtime_s', '?')}s)", flush=True)

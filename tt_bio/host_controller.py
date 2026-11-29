@@ -73,6 +73,9 @@ def run_config_hash(cfg: dict[str, Any]) -> str:
     # it had before the option existed (a controller and its agents may run different versions).
     if prec := diffusion_precision(cfg):
         keep["diffusion_precision"] = prec
+    # A design or dock run names its weights by engine and recipe, not by model. Without them
+    # every design config hashed alike and a worker holding a design engine could not say so.
+    keep.update({k: cfg[k] for k in ("kind", "engine", "recipe") if cfg.get(k)})
     return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()
 
 
