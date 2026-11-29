@@ -326,6 +326,59 @@ inline void calculate_exp_21f() {
 }  // namespace ckernel::sfpu
 #endif
 
+#ifdef SUBEXP_SPLIT
+// LEVER XS (tt_bio.triatt_sdpa._SUBEXP_SPLIT, off until measured): the SUBEXP stage is bound by its math thread,
+// which subtracts and then runs the SFPU's exponential on all 8 tiles of a group while the pack thread only
+// packs the group before (zone run 1: 108 cycles a tile with the exp, 65 without, the exp itself ~85). Here the
+// pack thread issues the exponential for the last SUBEXP_SPLIT tiles of each group right after the commit, while
+// the math thread is subtracting the next group, so the SFPU never waits for the subtraction. Same exponential
+// on the same DST rows (probe SUBEXP_PT read torch.equal at 256/512/1024), same packs: bit-identical.
+// The SFPU is one unit with shared LREGs and macro registers, so the two threads must never be in it together:
+// the pack thread posts FPU_SFPU (free in this kernel, the LLK never touches it) when its tiles are done, and
+// the math thread takes it before its own exponentials of the next group and once more after the last group.
+#ifdef TRISC_MATH
+inline void xs_sem_init() {
+    using namespace ckernel;
+    TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::FPU_SFPU));
+#if defined(ABLATE_XSGATE)
+    TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::PACK_DONE));
+#endif
+}
+#if defined(ABLATE_XSGATE)
+// CANDIDATE FIX under test (TT_BIO_TRIATT_ABLATE=XSGATE): the packer's wait for the commit stalls only packer
+// instructions (llk_pack_common.h: SEMWAIT(STALL_TDMA, MATH_PACK)), so nothing holds the pack thread's
+// exponentials and their init back until this thread has left the SFPU. PACK_DONE (unused by the LLK) carries
+// that as a token: posted here after the group's exponentials, taken by the pack thread before its own.
+inline void xs_post_group() {
+    using namespace ckernel;
+    TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::MATH | p_stall::WAIT_SFPU);
+    TTI_SEMPOST(semaphore::t6_sem(semaphore::PACK_DONE));
+}
+#endif
+inline void xs_take_sfpu() {
+    using namespace ckernel;
+    TTI_SEMWAIT(p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
+                semaphore::t6_sem(semaphore::FPU_SFPU), p_stall::STALL_ON_ZERO);
+    TTI_SEMGET(semaphore::t6_sem(semaphore::FPU_SFPU));
+}
+#endif
+#ifdef TRISC_PACK
+#if defined(ABLATE_XSGATE)
+inline void xs_wait_group() {
+    using namespace ckernel;
+    TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_SFPU | p_stall::STALL_SYNC,
+                semaphore::t6_sem(semaphore::PACK_DONE), p_stall::STALL_ON_ZERO);
+    TTI_SEMGET(semaphore::t6_sem(semaphore::PACK_DONE));
+}
+#endif
+inline void xs_give_sfpu() {
+    using namespace ckernel;
+    TTI_STALLWAIT(p_stall::STALL_PACK | p_stall::STALL_SYNC, p_stall::WAIT_SFPU);
+    TTI_SEMPOST(semaphore::t6_sem(semaphore::FPU_SFPU));
+}
+#endif
+#endif
+
 /**
  * in0_cb = exp((in0_cb - in1_cb) * scale_fp32)
  */
@@ -352,7 +405,9 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     // The exponential function uses InputClamping::None for better performance. This version
     // produces incorrect outputs for inputs <~ -88, but those outputs are guaranteed to be negative.
     // Enable packer ReLU to zero any negative values produced by the exponential approximation.
+#ifndef SUBEXP_PT
     exp_tile_init<approx_exp, approx_exp, scale_fp32, InputClamping::None>();
+#endif
     PACK((llk_pack_relu_config(ReluType::ZERO_RELU)));
 
     cb_wait_front(in0_cb, rows * cols);
@@ -369,14 +424,59 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
     uint32_t granularity = 1;
 #endif
 
+#if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
+    // Tiles of a group whose exponential the pack thread issues; 0 keeps the stock loop below.
+    const uint32_t xs_pt =
+        (approx_exp && vector_mode == (int)VectorMode::RC && dst_tiles > 2 * SUBEXP_SPLIT) ? SUBEXP_SPLIT : 0;
+    if (xs_pt) {
+        MATH((xs_sem_init()));
+    }
+#else
+    constexpr uint32_t xs_pt = 0;
+#endif
+
     for (uint32_t i = 0; i < rows; ++i) {
         for (uint32_t u = 0; u < granularity; u++) {
             tile_regs_acquire();
+#if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
+            if (xs_pt) {
+                // All subtractions first (FPU), under the pack thread's exponentials of the group before; then
+                // wait for those, then this group's head tiles on the SFPU.
+                // INSTRUMENTS for the wrong output XS read on card (qb2 card 2, 12:41Z; TT_BIO_TRIATT_ABLATE):
+                // XSSERIAL takes the SFPU before the subtractions, so no FPU work of this thread overlaps the pack
+                // thread's exponentials; XSMATHALL keeps the new order (all subtractions, then the exponentials)
+                // but leaves every exponential on this thread. Each asks one question, neither is a shipped knob.
+#if defined(ABLATE_XSSERIAL)
+                if (i != 0 || u != 0) {
+                    MATH((xs_take_sfpu()));
+                }
+#endif
+                for (uint32_t j = 0; j < dst_tiles; ++j) {
+                    sub_tiles_bcast_cols(in0_cb, in1_cb, j, i, j);
+                }
+#if !defined(ABLATE_XSSERIAL)
+                if (i != 0 || u != 0) {
+                    MATH((xs_take_sfpu()));
+                }
+#endif
+#if defined(ABLATE_XSMATHALL)
+                for (uint32_t j = 0; j < dst_tiles; ++j) {
+#else
+                for (uint32_t j = 0; j + xs_pt < dst_tiles; ++j) {
+#endif
+                    exp_tile<approx_exp, approx_exp, false, false, InputClamping::None, 32>(j, (int)VectorMode::None);
+                }
+#if defined(ABLATE_XSGATE)
+                MATH((xs_post_group()));
+#endif
+            } else
+#endif
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sub_tiles_bcast_cols(in0_cb, in1_cb, j, i, j);
                 constexpr int iterations = (vector_mode == VectorMode::RC) ? 32 : 8;
-                constexpr int vector_mode_exp = (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
-#ifndef ABLATE_EXP
+                [[maybe_unused]] constexpr int vector_mode_exp =
+                    (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
+#if !defined(ABLATE_EXP) && !defined(SUBEXP_PT)
                 // ABLATE_EXP is an INSTRUMENT, not a knob: dropping the exponential leaves the
                 // subtraction, the L1-accumulated row sum and both matmuls exactly where they are,
                 // so the difference between the two arms is the SFPU's exp and nothing else. The
@@ -414,6 +514,44 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
 
             tile_regs_wait();
 
+#ifdef SUBEXP_PT
+            // PROBE (tt_bio.triatt_sdpa._SUBEXP_PT, never a shipped knob): the same exponential, issued by the
+            // pack thread after the commit instead of by the math thread before it. It asks whether the
+            // pack-thread exp is the math-thread exp bit for bit, which is what a fused SUBEXP + PV loop
+            // (math thread free for the PV matmul while the SFPU runs) would stand on. The init waits for the
+            // first commit; its arguments match the call's.
+            {
+                constexpr int pt_iterations = (vector_mode == VectorMode::RC) ? 32 : 8;
+                constexpr int pt_vector_mode = (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
+                if (i == 0 && u == 0) {
+                    exp_packthread_tile_init<approx_exp, approx_exp, scale_fp32, InputClamping::None>();
+                }
+                for (uint32_t j = 0; j < dst_tiles; ++j) {
+                    exp_packthread_tile<approx_exp, approx_exp, false, false, InputClamping::None, pt_iterations>(
+                        j, pt_vector_mode);
+                }
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+            }
+#endif
+#if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
+            if (xs_pt) {
+#if defined(ABLATE_XSGATE)
+                PACK((xs_wait_group()));
+#endif
+#if !defined(ABLATE_XSMATHALL)
+                if (i == 0 && u == 0) {
+                    exp_packthread_tile_init<approx_exp, approx_exp, scale_fp32, InputClamping::None>();
+                }
+                for (uint32_t j = dst_tiles - xs_pt; j < dst_tiles; ++j) {
+                    exp_packthread_tile<approx_exp, approx_exp, false, false, InputClamping::None, 32>(
+                        j, (int)VectorMode::None);
+                }
+#endif
+                // Holds the packer and the post until the SFPU has finished these tiles.
+                PACK((xs_give_sfpu()));
+            }
+#endif
+
             if constexpr (write_result_inplace) {
                 // The scores and the running sum alternate on the packer; reconfigure between them
                 // so a score CB narrower than the bf16 statistics is packed in its own format.
@@ -427,6 +565,9 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                 cb_push_back(in0_cb, dst_tiles);
             }
 
+#ifndef ABLATE_SUMPACK
+            // ABLATE_SUMPACK is an INSTRUMENT like ABLATE_EXP: the L1-accumulated row-sum pack (the second pack of
+            // every score tile) is dropped, the sum CB keeps stale tiles and the output is wrong on purpose.
             if constexpr (do_reduce) {
                 if constexpr (write_result_inplace) {
                     pack_reconfig_data_format(in0_cb, reduce_cb);
@@ -445,12 +586,22 @@ void sub_exp_block_bcast_cols_inplace(uint32_t in1_cb, uint32_t reduce_cb, uint3
                     }
                 }
             }
+#endif
             tile_regs_release();
+#ifndef ABLATE_SUMPACK
             if constexpr (do_reduce) {
                 PACK((llk_pack_reconfig_l1_acc(0)));
             }
+#endif
         }
     }
+#if defined(SUBEXP_SPLIT) && !defined(SUBEXP_PT) && !defined(ABLATE_EXP)
+    if (xs_pt) {
+        // The last group's post: taken here so the semaphore is 0 again and no later SFPU user on the math
+        // thread (the reciprocal) starts under the pack thread's last exponentials.
+        MATH((xs_take_sfpu()));
+    }
+#endif
     if constexpr (do_reduce) {
         cb_push_back(reduce_cb, rows);
     }
@@ -1385,6 +1536,129 @@ ALWI void project_into(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32
 }
 #endif
 
+#if defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB)
+// QK_SEED_SRCB (tt_bio.triatt_sdpa._SEED_SRCB): the mask seed of the QK^T stage through SrcB instead of SrcA.
+// The stock seed re-programs the datacopy and then the whole matmul (both MOPs, the replay buffer, seven addr
+// mods) for every subblock, and it queues its mask tiles on the SrcA unpacker behind the K tiles. Here a mask
+// tile is one UNPACR into SrcB under the matmul's own unpack configuration (the mask shares Q's data format,
+// the host checks it), and 16 MOVB2D carry it to DST. Nothing is re-programmed, the transposing SrcA path is
+// not touched, and the values are the stock seed's: same tile, same DST rows, before the same MVMULs.
+// Values of the switch: 1 the seed above; 2 its moves replayed (S2); 3 its tiles stepped inside the Tensix (S4);
+// 4 both.
+#define SEED_REPLAY_MOVES (QK_SEED_SRCB == 2 || QK_SEED_SRCB == 4)
+#define SEED_STEP_TILES (QK_SEED_SRCB >= 3)
+#ifdef TRISC_UNPACK
+inline void seed_unpack_srcb(uint32_t cb, uint32_t tile_index) {
+    using namespace ckernel;
+    using namespace ckernel::unpacker;
+    const uint32_t operand_id = get_operand_id(cb);
+    const uint32_t address = get_local_cb_interface(operand_id).fifo_rd_ptr - 1 +
+                             get_local_cb_interface(operand_id).fifo_page_size * tile_index;
+    auto cfg = get_cfg_pointer();
+    wait_for_next_context(2);
+    cfg[(unp_cfg_context == 0) ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_cntx1_address_ADDR32] =
+        address;
+    semaphore_post(semaphore::UNPACK_SYNC);
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+    // The matmul's own in0 unpack: a whole tile into SrcB, valid set.
+    TTI_UNPACR(SrcB, 0, 0, 0, 0, 1 /*OvrdThreadId*/, 1 /*Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    switch_config_context(unp_cfg_context);
+}
+#if SEED_STEP_TILES
+// S4 (_SEED_SRCB=3, or 4 with the replayed moves): one TRISC round trip a subblock row instead of one a tile.
+// The first mask tile's address goes into the context's SrcB base register as above; the tiles behind it are
+// reached the way the matmul reaches its own (llk_unpack_AB_matmul.h), by stepping that register one tile on
+// inside the Tensix. TILE_SIZE_B is unpacker 1's tile size, and the mask shares Q's format.
+inline void seed_unpack_srcb_row(uint32_t cb, uint32_t tile_index, uint32_t count) {
+    using namespace ckernel;
+    using namespace ckernel::unpacker;
+    const uint32_t operand_id = get_operand_id(cb);
+    const uint32_t address = get_local_cb_interface(operand_id).fifo_rd_ptr - 1 +
+                             get_local_cb_interface(operand_id).fifo_page_size * tile_index;
+    auto cfg = get_cfg_pointer();
+    wait_for_next_context(2);
+    cfg[(unp_cfg_context == 0) ? THCON_SEC1_REG3_Base_address_ADDR32 : THCON_SEC1_REG3_Base_cntx1_address_ADDR32] =
+        address;
+    semaphore_post(semaphore::UNPACK_SYNC);
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+    for (uint32_t c = 0; c < count; c++) {
+        TTI_UNPACR(SrcB, 0, 0, 0, 0, 1 /*OvrdThreadId*/, 1 /*Dvalid*/, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+        if (c + 1 < count) {
+            if (unp_cfg_context == 0) {
+                TTI_RDCFG(p_gpr_unpack::TMP0, THCON_SEC1_REG3_Base_address_ADDR32);
+                TTI_ADDDMAREG(0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TILE_SIZE_B);
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+                TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC1_REG3_Base_address_ADDR32);
+            } else {
+                TTI_RDCFG(p_gpr_unpack::TMP0, THCON_SEC1_REG3_Base_cntx1_address_ADDR32);
+                TTI_ADDDMAREG(0, p_gpr_unpack::TMP0, p_gpr_unpack::TMP0, p_gpr_unpack::TILE_SIZE_B);
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::THCON);
+                TTI_WRCFG(p_gpr_unpack::TMP0, 0, THCON_SEC1_REG3_Base_cntx1_address_ADDR32);
+            }
+            TTI_NOP;  // the WRCFG takes two cycles
+        }
+    }
+    t6_semaphore_get(semaphore::UNPACK_SYNC);
+    switch_config_context(unp_cfg_context);
+}
+#endif
+#endif
+#ifdef TRISC_MATH
+inline void seed_addrmod_init() {
+    // ADDR_MOD_3 is not one of the matmul's (0, 1, 2, 4, 5, 6): a no-increment mode for the moves below.
+    addr_mod_t{
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 0},
+    }
+        .set(ADDR_MOD_3);
+}
+inline void seed_moves() {
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 0, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 0);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 4, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 4);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 8, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 8);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 12, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 12);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 16, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 16);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 20, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 20);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 24, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 24);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 28, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 28);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 32, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 32);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 36, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 36);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 40, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 40);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 44, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 44);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 48, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 48);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 52, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 52);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 56, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 56);
+    TTI_MOVB2D(0, p_movb2d::SRC_ZERO_OFFSET + 60, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 60);
+}
+#if SEED_REPLAY_MOVES
+// S2 (_SEED_SRCB=2): the 16 moves are recorded once a stage call in the SFPU half of the math thread's replay
+// buffer (slots 0-15; the matmul owns 16-31, this stage runs no SFPU op, and the SUBEXP stage's exp_tile_init
+// re-records all 32 before it replays any), so a tile's seed is 4 instruction pushes from the TRISC, not 19.
+inline void seed_replay_init() {
+    using namespace ckernel;
+    load_replay_buf(0, 16, seed_moves);
+}
+#endif
+inline void seed_srcb_to_dst(uint32_t dst_tile) {
+    using namespace ckernel;
+    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_tile);
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::SRCB_VLD);
+#if defined(ABLATE_SEEDNOMOVE)
+    // INSTRUMENT (TT_BIO_TRIATT_ABLATE=SEEDNOMOVE), wrong values on purpose: the seed keeps its unpack and the
+    // SrcB valid/clear handshake and drops the 16 moves. s1 minus this arm is what the moves cost on the
+    // stage's critical path, the ceiling of any seed that needs no moves.
+#elif SEED_REPLAY_MOVES
+    lltt::replay(0, 16);
+#else
+    seed_moves();
+#endif
+    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+}
+#endif
+#endif
+
 /**
  * out_cb = in0_cb @ in1_cb
  */
@@ -1414,6 +1688,14 @@ ALWI void matmul_blocks(
 
     mm_block_init_short(
         in0_cb, in1_cb, transpose /*transpose*/, subblock_w /*ct_dim*/, subblock_h /*rt_dim*/, in0_block_w /*kt_dim*/);
+#if defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB)
+    if (preload_mask) {
+        MATH((seed_addrmod_init()));
+#if SEED_REPLAY_MOVES
+        MATH((seed_replay_init()));
+#endif
+    }
+#endif
 
     const uint32_t output_num_tiles = M * N;
     const uint32_t out_subblock_num_tiles = subblock_h * subblock_w;
@@ -1446,8 +1728,30 @@ ALWI void matmul_blocks(
             if (preload_mask) {
                 // Seed DST with the mask so the matmul accumulates QK^T onto it: the scores are
                 // packed once with the bias already in, and the separate add pass goes away.
+#ifdef QK_SEED_SRCB
+                [[maybe_unused]] const uint32_t sm0 = mask_base + in0_subblock * in0_subblock_all_cols_num_tiles +
+                                                      in1_subblock * subblock_w;
+                [[maybe_unused]] uint32_t sd = 0;
+                for (uint32_t r = 0; r < subblock_h; r++) {
+#if SEED_STEP_TILES
+                    UNPACK((seed_unpack_srcb_row(mask_cb, sm0 + r * N, subblock_w)));
+#endif
+                    for (uint32_t c = 0; c < subblock_w; c++) {
+#if !SEED_STEP_TILES
+                        UNPACK((seed_unpack_srcb(mask_cb, sm0 + r * N + c)));
+#endif
+                        MATH((seed_srcb_to_dst(sd)));
+                        sd++;
+                    }
+                }
+#else
+                // INSTRUMENT (TT_BIO_TRIATT_ABLATE), wrong values on purpose, to split what the seed costs
+                // the QK^T stage: QKNOMASK drops the whole seed (copies and both re-inits), QKNOCOPY keeps
+                // the datacopy init and the matmul re-init a subblock but drops the tile copies.
+#ifndef ABLATE_QKNOMASK
                 reconfig_data_format_srca(in1_cb, mask_cb);
                 copy_tile_to_dst_init_short(mask_cb);
+#ifndef ABLATE_QKNOCOPY
                 uint32_t d = 0;
                 const uint32_t m0 = mask_base + in0_subblock * in0_subblock_all_cols_num_tiles +
                                     in1_subblock * subblock_w;
@@ -1456,9 +1760,12 @@ ALWI void matmul_blocks(
                         copy_tile(mask_cb, m0 + r * N + c, d++);
                     }
                 }
+#endif
                 reconfig_data_format_srca(mask_cb, in1_cb);
                 mm_block_init_short(
                     in0_cb, in1_cb, transpose, subblock_w /*ct_dim*/, subblock_h /*rt_dim*/, in0_block_w /*kt_dim*/);
+#endif
+#endif
             }
 #endif
 
@@ -1514,6 +1821,13 @@ ALWI void matmul_blocks(
 #endif
             uint32_t dst_idx = 0;
             uint32_t out_col_offset = in1_subblock * subblock_w;
+#if defined(ABLATE_QKNOPACK) && defined(QK_MASK_PRELOAD)
+            // INSTRUMENT (TT_BIO_TRIATT_ABLATE=QKNOPACK, alone or with QKEXPPT), wrong values on purpose:
+            // the score tiles are not packed, so the later stages read whatever the block held. It prices
+            // the QK^T stage of a kernel whose score tile never leaves DST (with QKEXPPT: plus the exp on
+            // the pack thread under the next subblock's matmul).
+            if (!preload_mask)
+#endif
             for (uint32_t r = 0; r < subblock_h; r++) {
                 uint32_t out_row_offset = r * N;
                 for (uint32_t c = 0; c < subblock_w; c++) {
@@ -1521,7 +1835,10 @@ ALWI void matmul_blocks(
                     dst_idx++;
                 }
             }
-#if (defined(ABLATE_QKEXP) || defined(ABLATE_QKEXPPT)) && defined(QK_MASK_PRELOAD)
+// INSTRUMENT: QKNOSUM (with QKEXP or QKEXPPT) leaves the row-sum pack out, so the stage carries the
+// exp and ONE pack a tile: the price of a one-pass softmax whose row sum is taken in the PV stage.
+#if (defined(ABLATE_QKEXP) || defined(ABLATE_QKEXPPT)) && defined(QK_MASK_PRELOAD) && !defined(ABLATE_QKNOPACK) && \
+    !defined(ABLATE_QKNOSUM)
             if (preload_mask) {
                 PACK((llk_pack_reconfig_l1_acc(1)));
                 dst_idx = 0;
@@ -1543,6 +1860,82 @@ ALWI void matmul_blocks(
     }
     cb_pop_front(in1_cb, K * N);
 }
+
+#ifdef PV_FROM_DST
+// PROBE (tt_bio.triatt_sdpa._PV_DST, never a shipped knob): out = P @ V with the P tile handed to the matmul
+// from DST instead of from the unpacker. It answers one question for a fused one-pass softmax whose score
+// tile never leaves DST: can a 32x32 tile in DST be the matmul's left operand. The LLK does this for one face
+// in the eltwise ops (cmath_common.h move_d2b_fixed_face behind a dummy SrcB valid); here it is a whole tile.
+// The P tile is copied L1 -> DST tile 1, moved DST -> SrcB by MOVD2B, and the stock MVMUL loop accumulates
+// onto DST tile 0 across the K inner tiles. Same MVMULs on the same values as the stock path, so the output
+// must be bit-identical to it. Slow by construction (inits a tile): a correctness probe, no timing claim.
+#ifdef TRISC_MATH
+inline void pv_dst_tile_to_srcb(uint32_t src_tile) {
+    // ADDR_MOD_3 is not one of the matmul's (0, 1, 2, 4, 5, 6); the datacopy init may have set it, so set here.
+    addr_mod_t{
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = 0},
+    }
+        .set(ADDR_MOD_3);
+    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(src_tile);
+    // The unpacker has loaded a decoy tile into SrcB and set its valid; MOVD2B then owns the math-side bank.
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::SRCB_VLD);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 0, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 0);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 4, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 4);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 8, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 8);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 12, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 12);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 16, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 16);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 20, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 20);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 24, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 24);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 28, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 28);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 32, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 32);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 36, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 36);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 40, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 40);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 44, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 44);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 48, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 48);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 52, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 52);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 56, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 56);
+    TTI_MOVD2B(0, p_movd2b::SRC_ZERO_OFFSET + 60, ADDR_MOD_3, p_movd2b::MOV_4_ROWS, 60);
+}
+#endif
+
+ALWI void pv_from_dst(
+    const uint32_t& in0_cb,
+    const uint32_t& in1_cb,
+    const uint32_t& out_cb,
+    const uint32_t& M,
+    const uint32_t& N,
+    const uint32_t& K) {
+    constexpr uint32_t scratch = 1;  // DST tile the P tile passes through; the output accumulates in tile 0
+    reconfig_data_format(in1_cb, in0_cb);
+    cb_wait_front(in1_cb, K * N);
+    cb_wait_front(in0_cb, M * K);
+    cb_reserve_back(out_cb, M * N);
+    for (uint32_t r = 0; r < M; r++) {
+        for (uint32_t n = 0; n < N; n++) {
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < K; k++) {
+                reconfig_data_format_srca(in1_cb, in0_cb);
+                copy_tile_to_dst_init_short(in0_cb);
+                copy_tile(in0_cb, r * K + k, scratch);
+                reconfig_data_format_srca(in0_cb, in1_cb);
+                // in0 of the matmul is a decoy: V is unpacked into SrcB only for its valid, MOVD2B overwrites it.
+                mm_block_init_short(in1_cb, in1_cb, 0 /*transpose*/, 1 /*ct_dim*/, 1 /*rt_dim*/, 1 /*kt_dim*/);
+                UNPACK((llk_unpack_AB_matmul(in1_cb, in1_cb, k * N + n, k * N + n, 1, 1, 1)));
+                MATH((pv_dst_tile_to_srcb(scratch)));
+                MATH((matmul_block_math_dynamic_throttle(in1_cb, in1_cb, 0, 0 /*transpose*/, 1, 1)));
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile<true>(0, out_cb, r * N + n);
+            tile_regs_release();
+        }
+    }
+    cb_push_back(out_cb, M * N);
+    cb_pop_front(in1_cb, K * N);
+}
+#endif
 
 template <uint32_t M>
 void matmul_reduce(uint32_t in1_cb, const uint32_t& out_cb) {
@@ -1939,6 +2332,14 @@ void sdpa_inner_loop(
     const uint32_t q_per_core = iter_q_end - iter_q_start;
 
     for (uint32_t q_iter = iter_q_start; q_iter < iter_q_end; ++q_iter) {
+        TZONE("TA_ITER");  // one (batch row, q chunk) iteration, hand-offs included
+#ifdef TRIATT_ZONES
+        {
+            // the waits the stages would otherwise hide inside themselves (a second wait is free)
+            TZONE("TA_QWAIT");
+            cb_wait_front(cb_q_in, q_chunk_tiles);
+        }
+#endif
         uint32_t q_low_idx;
         uint32_t q_high_idx;
         if constexpr (sdpa_type == STANDARD) {
@@ -2029,6 +2430,12 @@ void sdpa_inner_loop(
             // windowed, ring or lightweight.
             const bool qk_mask_preload = use_provided_mask && !is_causal && sliding_window_size == 0 &&
                                          sdpa_type != RING && !lw_mask.enabled;
+#endif
+#ifdef TRIATT_ZONES
+            {
+                TZONE("TA_KWAIT");
+                cb_wait_front(cb_k_in, k_chunk_tiles);
+            }
 #endif
             {
             TZONE("TA_QK");
@@ -2209,12 +2616,21 @@ void sdpa_inner_loop(
             }
 
             // Reconfigure unpackers: srcA (context 0) = cb_v_in, srcB (context 1) = cb_qk_im (operands are swapped in matmul)
+#ifdef TRIATT_ZONES
+            {
+                TZONE("TA_VWAIT");
+                cb_wait_front(cb_v_in, v_chunk_tiles);
+            }
+#endif
             {
             TZONE("TA_PV");
             reconfig_data_format(cb_v_in, cb_qk_im);
             pack_reconfig_data_format(alias_mm2_cur_out);
 
             /* OUT_IM = QK @ V_CHUNK */
+#ifdef PV_FROM_DST
+            pv_from_dst(cb_qk_im, cb_v_in, alias_mm2_cur_out, Sq_chunk_t, vDHt, Sk_chunk_t);
+#else
             matmul_blocks(
                 cb_qk_im,
                 cb_v_in,
@@ -2229,6 +2645,7 @@ void sdpa_inner_loop(
                 out_subblock_h,
                 out_subblock_w,
                 false /*transpose*/);
+#endif
 
             cb_pop_front(cb_qk_im, qk_chunk_tiles);
             }
@@ -2273,7 +2690,10 @@ void sdpa_inner_loop(
         /**
          * Performs final row-reduction on the partial sum.
          */
+        {
+        TZONE("TA_RSUM");
         matmul_reduce<Sq_chunk_t>(cb_col_identity, alias_prev_sum);
+        }
 
         /**
          * Process attention sink as a virtual K chunk.
@@ -2386,9 +2806,13 @@ void sdpa_inner_loop(
             }
         } else {
             /* cb_cur_sum = 1.0 / cb_cur_sum */
+            {
+            TZONE("TA_RECIP");
             recip_block_inplace(alias_prev_sum, Sq_chunk_t);
+            }
 
             /* cb_out_accumulate_im *= cb_cur_sum */
+            TZONE("TA_NORM");  // to the end of the iteration: normalise, pack out, pops
             pack_reconfig_data_format(cb_out);
 #ifdef GATE_EPILOGUE
             // ...and *= sigmoid(gate) in the same DST acquire. c_12 is the gate CB the reader
