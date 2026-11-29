@@ -32,7 +32,8 @@ void kernel_main() {
     // 0: metal's bf16 sigmoid, 1 / 2: sigmoid_poly.hpp's degree-8 / degree-6 polynomial, 3: metal's fp32 sigmoid,
     // 4: none (time attribution only).
     constexpr uint32_t SIG = get_compile_time_arg_val(4);
-    // Round to nearest even before a pack (the pack truncates): bit 0 the output, bit 1 x.
+    // Round DST to bf16, nearest even: bit 0 the output and bit 1 x before their packs, bit 2 the sigmoid before the
+    // multiply (the FPU reads its DST operand through SrcA, which keeps bf16's mantissa and drops the rest).
     constexpr uint32_t RNE = get_compile_time_arg_val(5);
     const uint32_t count = get_arg_val<uint32_t>(1);
     constexpr uint32_t cb_m = 0, cb_o = 1, cb_w0 = 2, cb_w1 = 3, cb_x = 4, cb_out = 16;
@@ -74,6 +75,11 @@ void kernel_main() {
                         sigmoid_poly_tile<SIG>(j);
                     } else if constexpr (SIG == 3) {
                         sigmoid_tile(j);
+                    }
+                }
+                if constexpr (RNE & 4) {
+                    for (uint32_t j = 0; j < G; ++j) {
+                        round_bf16_rne_tile(j);
                     }
                 }
                 binary_dest_reuse_tiles_init<MUL, TO_A>(cb_o);
