@@ -29,10 +29,14 @@ a constant matrix is zero, so padding never reaches a real output column.
 
 from __future__ import annotations
 
+import logging
+
 import torch
 from torch import Tensor
 
 from tt_bio.diffdock.tensor_product import FullyConnectedTensorProduct
+
+log = logging.getLogger(__name__)
 
 TILE = 32
 
@@ -453,6 +457,11 @@ class GraphCache:
             _free(self.entries.popitem(last=False)[1][1])
         return hit[1]
 
+    def clear(self) -> None:
+        """Free every graph on the card."""
+        while self.entries:
+            _free(self.entries.popitem()[1][1])
+
     def nbytes(self) -> int:
         """Card bytes held: per graph the bf16 scatter, its uint32 index and any per-group
         ``(src, dst)`` indices :meth:`DeviceConvLayer._group_index` added."""
@@ -693,8 +702,24 @@ class DeviceScoreNetwork:
         return score
 
     def confidence(self, graph, poses: Tensor):
-        """The host ranking pass with its interaction layers in :class:`DeviceConfidence`."""
-        return self.host.confidence(graph, poses, convolve=self._confidence)
+        """The host ranking pass with its interaction layers in :class:`DeviceConfidence`.
+
+        The rollout's graphs stay on the card for the next ligand of the receptor. When the card
+        refuses the ranking pass beside them, every cached graph is freed and the pass runs
+        again, outside the handler so the refused attempt's tensors are gone too.
+        """
+        from tt_bio.size_limits import is_alloc_refusal
+        run = lambda: self.host.confidence(graph, poses, convolve=self._confidence)
+        try:
+            return run()
+        except Exception as exc:  # noqa: BLE001 -- anything but a refusal is re-raised
+            if not is_alloc_refusal(exc):
+                raise
+        log.warning("the card refused the ranking pass beside the cached graphs; freeing them "
+                    "and ranking again")
+        for mod in (*self.convs.values(), *self.confidence_convs.values()):
+            mod.graphs.clear()
+        return run()
 
 
 #: The confidence edge sets a pose changes: the ligand's radius graph and its two cross sets.
