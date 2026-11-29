@@ -23,6 +23,7 @@ from . import triatt_sdpa as _triatt_sdpa
 from . import dest_guard as _dest_guard
 from . import trimul_tail as _trimul_tail
 from . import mm_generic as _mm_generic
+from . import adaln_m5 as _adaln_m5
 from . import fp32_ln as _fp32_ln
 from . import bmm_res as _bmm_res
 from .addcmul_at import addcmul_at as _addcmul_at
@@ -835,6 +836,12 @@ _FAST_MODE = False
 #                   core to core along the samples (`sdpa_generic._MASK_READ_CHAIN`), from 512 tokens. Bit-exact. p150a,
 #                   5 samples, ms a call: 1024 1.495 -> 1.168 with dit_qbox (1.449 without), 512 0.432 -> 0.410,
 #                   256 0.126 -> 0.155 (the per-chunk hand-off costs more than the read it saves).
+#   dit_mask_mcast  packs each sample span of `dit_mask_chain` into a contiguous grid strip and multicasts each mask
+#                   chunk from its injector in one hop (`sdpa_generic`; 4-tile read barrier for bf16 masks to match
+#                   fp32's 8 KB burst cadence, stock 2-tile barrier for fp32). Bit-identical to `dit_mask_chain`.
+#   dit_mask_dest   `_sdpa32_fused` copies each k chunk's pair bias into the dest its QK matmul accumulates onto
+#                   (`sdpa_generic` mask_preload), so the mask-add pass over the packed scores does not run and the
+#                   scores round to the score CB once. Not bit-identical (GATED). Off where dit_kl1 swaps the kernel.
 #   dit_cond_jit    under adaln_mod, Boltz-2's token DiT projects each layer's six conditioning terms just before
 #                   the layer, one [768, 768] linear each off the shared normed s, instead of three [768, 36864]
 #                   linears for all 24 layers and 144 slices a step to cut them back out.
@@ -1062,7 +1069,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
           "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine", "ef2_relpos_lookup",
-          "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
+          "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_adaln_m5", "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
           "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
@@ -1098,7 +1105,7 @@ UNGRADED_LEVERS = frozenset({"atom_ws", "atom_gres", "trunk_trace", "triatt_tail
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
-                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain",
+                             "ef2_relpos_lookup", "ef2_atom_ffn_split", "dit_hifi2", "dit_qsplit", "dit_qbox", "dit_mask_bf16", "dit_mask_chain", "dit_mask_mcast", "dit_mask_dest", "dit_adaln_m5",
                              "trimul_t1b8", "trimul_t1_c256", "trimul_t1_c384", "trimul_t1_c320", "trimul_t1_c448", "trimul_t1_c512",
                              "dit_shoist", "triatt_ln", "apb_ln", "ws_lofi", "ws_chain", "ws_resid2", "ws_hsplit", "dit_kc", "dit_mask16", "trimul_sig6", "trimul_gin_fuse",
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
@@ -3738,9 +3745,11 @@ def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, c
     # `out_w`: heads * DH when the row carries more than q, k, v (apb_qkvg's gate columns after them).
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([S, 1, n, out_w or w // 3]), out_dtype,
                                          ttnn.TILE_LAYOUT, dev, memory_config or ttnn.DRAM_MEMORY_CONFIG)
+    l1acc = _sdpa32_pv_l1acc(dev, k_chunk)
     SG.sdpa(dev, qkv, qkv, qkv, mask, out, chunk, k_chunk, grid, ckc or _SDPA32_CKC, scale,
             qkv_fused=heads, boxes=boxes, mask_chain=n >= 512 and lever("dit_mask_chain"),
-            pv_l1acc=_sdpa32_pv_l1acc(dev, k_chunk))
+            mask_mcast=n >= 512 and lever("dit_mask_mcast"),
+            pv_l1acc=l1acc, mask_preload=lever("dit_mask_dest") and not l1acc)
     return out
 
 
@@ -3763,14 +3772,42 @@ def fused_sdpa(q, k, v, attn_mask=None, *, scale: float, **kw):
     """
     if attn_mask is None:
         dev = q.device()
-        key = (id(dev), int(q.shape[2]), int(k.shape[2]))
+        dkey = (("mesh", tuple(dev.get_device_ids())) if hasattr(dev, "get_device_ids")
+                else ("dev", int(dev.id())) if hasattr(dev, "id") else id(dev))
+        key = (dkey, int(q.shape[2]), int(k.shape[2]))
         hit = _ZERO_MASKS.get(key)
-        if hit is None:  # the device is kept in the entry so its id cannot be reused
+        if hit is None or not hit[1].is_allocated():
             hit = _ZERO_MASKS[key] = (dev, ttnn.zeros([1, 1, key[1], key[2]], dtype=ttnn.bfloat16,
                                                       layout=ttnn.TILE_LAYOUT, device=dev))
         attn_mask = hit[1]
+    if q.dtype == ttnn.float32:
+        return _sdpa_fp32(q, k, v, attn_mask, scale)
     return ttnn.transformer.scaled_dot_product_attention(
         q, k, v, attn_mask=attn_mask, is_causal=False, scale=scale, **kw)
+
+
+def _sdpa_fp32(q, k, v, mask, scale):
+    """`fused_sdpa` for float32 operands, which the fused kernel refuses (TT_FATAL in
+    `sdpa_device_operation`). The same attention, softmax((q k^T + mask) * scale) v with the mask
+    before the scale, with the scores materialised and each row reduced in one pass at HiFi4, fp32
+    destination and an exact exp. Every verb is one the tape follows, so a taped call needs no rule
+    of its own. Only a float32 trunk reaches it: RFD4 training under `attn_fp32` and the float32
+    gradient controls. No served model hands this function float32."""
+    cfg = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                           fp32_dest_acc_en=True, packer_l1_acc=True)
+    s = ttnn.matmul(q, k, transpose_b=True, compute_kernel_config=cfg)
+    m = mask if mask.dtype == ttnn.float32 else ttnn.typecast(mask, ttnn.float32)
+    sm = ttnn.add(s, m)
+    ttnn.deallocate(s)
+    if m is not mask:
+        ttnn.deallocate(m)
+    ss = ttnn.multiply(sm, scale)
+    ttnn.deallocate(sm)
+    p = ttnn.softmax(ss, dim=-1, compute_kernel_config=cfg)
+    ttnn.deallocate(ss)
+    o = ttnn.matmul(p, v, compute_kernel_config=cfg)
+    ttnn.deallocate(p)
+    return o
 
 
 def _sdpa_masked(fn, q, k, v, bias, *args, site: str, pad: bool = False, **kw):
@@ -11377,8 +11414,8 @@ class TriangleMultiplication(Module):
             TT1.T1_WHY["route"] = TT1.T1_WHY.get("route", 0) + 1
             return None
         if (w8, gx) not in self._t1_w:
-            wpT, wgT, wgo = TT1.t1_host_weights(self._g_in_t, self._p_in_t,
-                                                self.weights["g_out.weight"].t())
+            wpT, wgT, wgo = TT1.t1_host_weights(self._g_in_t.detach(), self._p_in_t.detach(),
+                                                self.weights["g_out.weight"].detach().t())
             if gx:
                 wpT, wgT = TT1.t1_pair_rows(wpT, gx), TT1.t1_pair_rows(wgT, gx)
             up = lambda t: ttnn.from_torch(  # noqa: E731
@@ -12058,7 +12095,7 @@ class TriangleMultiplication(Module):
             one_pass = not _TRIMUL_RAW_CHANNEL_MOVES and (
                 large_seq or (_TRIMUL_BACK_ONE_PASS_L1 and _reblock.eligible_back(xc, back_mc)))
             into = (one_pass and _TRIMUL_BACK_INTO and large_seq and not host_acc and not keep_chunks
-                    and _reblock.eligible_back(xc, back_mc))
+                    and _reblock.eligible_back(xc, back_mc, into=True))
             return back_mc, one_pass, into
 
         def x8(out_mc):
@@ -17635,6 +17672,11 @@ class AdaLN(Module):
             out = _ln_split.adaln(a, s_terms[0], s_terms[1])
             if out is not None:
                 return out
+        if (not self.atom_level and lever("dit_adaln_m5") and a.dtype == ttnn.float32 and isinstance(s_terms, _SigTerms)
+                and isinstance(s_terms[0], _ColWin) and isinstance(s_terms[1], _ColWin)):
+            out = _adaln_m5.adaln(a, s_terms[0], s_terms[1], 1e-5, dtype or ttnn.float32)
+            if out is not None:
+                return out
         if (not self.atom_level and lever("adaln32") and a.dtype == ttnn.float32 and isinstance(s_terms, _SigTerms)
                 and isinstance(s_terms[0], _ColWin) and isinstance(s_terms[1], _ColWin)):
             out = _fp32_ln.adaln(a, s_terms[0], s_terms[1], 1e-5, dtype or ttnn.float32)
@@ -18411,15 +18453,21 @@ class PairWeightedAveraging(Module):
         lin = dict(compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
         if (_PWA_CMAJOR and self.head_dim == S
                 and 3 * blk * H * S * int(mc.shape[-1]) * 2 <= PWA_DEPTH_BUDGET_BYTES):
+            w_cat = ws if isinstance(ws, ttnn.Tensor) else ttnn.concat(list(ws), dim=0)
             reps = [ttnn.repeat(ttnn.unsqueeze(ttnn.transpose(w, -2, -1), 0), (blk, 1, 1))
                     for w in packed]
-            parts = [self._heads_cmajor(mc[r:min(r + blk, rows)], ws, reps, lin)
+            parts = [self._heads_cmajor(mc[r:min(r + blk, rows)], w_cat, reps, lin)
                      for r in range(0, rows, blk)]
             for w in reps:
                 ttnn.deallocate(w)
+            if w_cat is not ws:
+                ttnn.deallocate(w_cat)
         elif rows > blk:
-            parts = [self._heads_fused(mc[r:min(r + blk, rows)], ws, packed)
+            w_cat = ws if isinstance(ws, ttnn.Tensor) else ttnn.concat(list(ws), dim=0)
+            parts = [self._heads_fused(mc[r:min(r + blk, rows)], w_cat, packed)
                      for r in range(0, rows, blk)]
+            if w_cat is not ws:
+                ttnn.deallocate(w_cat)
         else:
             parts = None
         if parts is not None:
@@ -18486,10 +18534,12 @@ class PairWeightedAveraging(Module):
     @staticmethod
     def _head_contract(vh, ws, H, M, T, lin):
         """`vh` [H, M, T] against every head's token weights: [H, M, T], vh freed."""
-        w = ttnn.concat(list(ws), dim=0)                         # [H, T, T]
+        owned = not isinstance(ws, ttnn.Tensor)
+        w = ttnn.concat(list(ws), dim=0) if owned else ws        # [H, T, T]
         o = ttnn.matmul(vh, w, transpose_b=True, **lin)
         ttnn.deallocate(vh)
-        ttnn.deallocate(w)
+        if owned:
+            ttnn.deallocate(w)
         return o
 
     def _heads_unpadded(self, mc, ws):
@@ -19411,12 +19461,20 @@ class MSALayer(Module):
             # what blocks the large targets is the pair representation, not MSA occupancy.
             parts = []
             N = m.shape[1]
-            for s in range(0, N, MSA_CHUNK_SIZE):
-                mc = m[:, s:min(s + MSA_CHUNK_SIZE, N), :]
-                mc = ttnn.add_(mc, self.pair_weighted_averaging(mc, z, attn_mask))
-                mc = ttnn.add_(mc, self.msa_transition(mc))
-                parts.append(mc)
-                dram_peak("msalayer chunked: row loop")
+            # Head weights depend only on `z` and `attn_mask`, not on the MSA rows: compute
+            # them once before the row-chunk loop instead of repeating z layer_norm + proj_z +
+            # softmax for every 512-row chunk.
+            pwa_ws = self.pair_weighted_averaging.head_weights(z, attn_mask)
+            try:
+                for s in range(0, N, MSA_CHUNK_SIZE):
+                    mc = m[:, s:min(s + MSA_CHUNK_SIZE, N), :]
+                    mc = ttnn.add_(mc, self.pair_weighted_averaging(mc, None, weights=pwa_ws))
+                    mc = ttnn.add_(mc, self.msa_transition(mc))
+                    parts.append(mc)
+                    dram_peak("msalayer chunked: row loop")
+            finally:
+                for w in pwa_ws:
+                    ttnn.deallocate(w)
             if len(parts) == 1:
                 # One chunk means the slice above spanned the whole tensor, and a full-span
                 # ttnn.slice hands back the input's OWN buffer: `parts[0]` and `m` are two
@@ -19468,6 +19526,23 @@ class MSA(Module):
         super().__init__(state_dict, compute_kernel_config)
         self.s_weight = self.torch_to_tt("s_proj.weight")
         self.msa_weight = self.torch_to_tt("msa_proj.weight")
+        # Split msa_proj.weight [36, c_m] into a 34-row embedding table (33 amino-acid classes +
+        # 1 zero sentinel for padded positions) and a 4-row scalar weight (has_deletion,
+        # deletion_value, msa_paired + 1 zero pad for even ROW_MAJOR width). Lets _build_static
+        # upload integer indices + 3 scalars (~50 MB) instead of a 1.1 GB CPU one_hot + 302 MB
+        # tiled upload at 8192 rows.
+        msa_w_t = self.weights["msa_proj.weight"].t().detach().contiguous()
+        c_m = int(msa_w_t.shape[1])
+        embed_tbl = torch.zeros(34, c_m, dtype=torch.bfloat16)
+        embed_tbl[:33] = msa_w_t[:33].to(torch.bfloat16)
+        self.msa_embed_table = ttnn.from_torch(
+            embed_tbl, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device, dtype=ttnn.bfloat16
+        )
+        scalar_w = torch.zeros(4, c_m, dtype=msa_w_t.dtype)
+        scalar_w[:3] = msa_w_t[33:36]
+        self.msa_scalar_weight = ttnn.from_torch(
+            scalar_w, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=_dtype(ttnn.bfloat16)
+        )
         self.blocks = [
             MSALayer(
                 avg_head_dim,
@@ -19495,13 +19570,31 @@ class MSA(Module):
         # z + the one-hot input, before the c_m projection exists) so a measured peak can be
         # decomposed into floor + k*m_feat rather than guessed at. No-op unless
         # TT_BIO_DRAM_PEAK is set.
-        dram_peak(f"msa floor [depth={m.shape[1]} tokens={m.shape[2]}]")
-        m = ttnn.linear(
-            m,
-            self.msa_weight,
-            compute_kernel_config=self.compute_kernel_config,
-            core_grid=CORE_GRID_MAIN,
-        )
+        if isinstance(m, tuple):
+            msa_idx_tt, msa_scalars_rm, n_msa_pad, seq_pad_len = m
+            dram_peak(f"msa floor [depth={n_msa_pad} tokens={seq_pad_len}]")
+            m_emb = ttnn.embedding(
+                msa_idx_tt, self.msa_embed_table, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16
+            )
+            m = ttnn.reshape(m_emb, (1, n_msa_pad, seq_pad_len, -1))
+            scalars_tile = ttnn.to_layout(msa_scalars_rm, ttnn.TILE_LAYOUT)
+            m_sc = ttnn.linear(
+                scalars_tile,
+                self.msa_scalar_weight,
+                compute_kernel_config=self.compute_kernel_config,
+                core_grid=CORE_GRID_MAIN,
+            )
+            ttnn.deallocate(scalars_tile)
+            m = ttnn.add_(m, m_sc)
+            ttnn.deallocate(m_sc)
+        else:
+            dram_peak(f"msa floor [depth={m.shape[1]} tokens={m.shape[2]}]")
+            m = ttnn.linear(
+                m,
+                self.msa_weight,
+                compute_kernel_config=self.compute_kernel_config,
+                core_grid=CORE_GRID_MAIN,
+            )
         m = ttnn.add_(
             m,
             ttnn.linear(
@@ -22060,26 +22153,33 @@ class TrunkModule(TorchWrapper):
         seq_pad = pad_amount(seq_len, PAIRFORMER_PAD_MULTIPLE) if bucket_enabled() else 0
         padded_seq = seq_len + seq_pad
 
-        # ---- MSA feature tensor (host), mirrors MSAModule.forward ----
-        m = torch.cat(
-            [
-                torch.nn.functional.one_hot(feats["msa"], num_classes=33),
-                feats["has_deletion"].unsqueeze(-1),
-                feats["deletion_value"].unsqueeze(-1),
-                feats["msa_paired"].unsqueeze(-1),
-            ],
-            dim=-1,
-        )
-        n_msa = m.shape[1]
+        # ---- MSA feature tensor (compact index + 3 scalars, mirrors MSAModule.forward) ----
+        msa_raw = feats["msa"]
+        n_msa = int(msa_raw.shape[1])
         msa_pad = msa_pad_amount(n_msa)
+        padded_msa = n_msa + msa_pad
+        pad = torch.nn.functional.pad
+
+        # Sentinel 33 indexes the zero row of MSA.msa_embed_table, matching zero-padded one_hot.
+        msa_idx = msa_raw.reshape(n_msa, seq_len).to(torch.int32)
+        if seq_pad or msa_pad:
+            msa_idx = pad(msa_idx, (0, seq_pad, 0, msa_pad), value=33)
+        msa_idx_tt = ttnn.from_torch(
+            msa_idx.contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, device=get_device(), dtype=ttnn.uint32
+        )
+        msa_scalars = torch.zeros(1, padded_msa, padded_seq, 4, dtype=torch.bfloat16)
+        msa_scalars[:, :n_msa, :seq_len, 0] = feats["has_deletion"]
+        msa_scalars[:, :n_msa, :seq_len, 1] = feats["deletion_value"]
+        msa_scalars[:, :n_msa, :seq_len, 2] = feats["msa_paired"]
+        msa_scalars_rm = ttnn.from_torch(
+            msa_scalars, layout=ttnn.ROW_MAJOR_LAYOUT, device=get_device(), dtype=ttnn.bfloat16
+        )
 
         # ---- pad the per-protein constants ----
-        pad = torch.nn.functional.pad
         s_init_p = pad(s_init, (0, 0, 0, seq_pad)) if seq_pad else s_init
         z_init_p = None if z_init is None else (
             pad(z_init, (0, 0, 0, seq_pad, 0, seq_pad)) if seq_pad else z_init)
         s_inputs_p = pad(s_inputs, (0, 0, 0, seq_pad)) if seq_pad else s_inputs
-        m_p = pad(m, (0, 0, 0, seq_pad, 0, msa_pad)) if (seq_pad or msa_pad) else m
 
         # ---- Pairformer masks (mirror PairformerModule.forward, non-affinity) ----
         # One recipe for the whole resident trunk: the template and token-distance
@@ -22173,7 +22273,10 @@ class TrunkModule(TorchWrapper):
             "z_init_tt": (self._from_torch(z_init_p) if z_init_p is not None
                           else z_init_build(s_inputs, feats, seq_len, seq_pad)),
             "emb_tt": self._from_torch(s_inputs_p),
-            "m_tt": self._from_torch(m_p),
+            "msa_idx_tt": msa_idx_tt,
+            "msa_scalars_rm": msa_scalars_rm,
+            "padded_msa": padded_msa,
+            "padded_seq": padded_seq,
             "pf_mask_tt": pf_mask_tt,
             "pf_attn_tt": pf_attn_tt,
             "msa_mask_tt": msa_mask_tt,
@@ -22262,7 +22365,7 @@ class TrunkModule(TorchWrapper):
         z_for_msa = ttnn.clone(z_rec)
         z_msa = self.msa(
             z_for_msa,
-            st["m_tt"],
+            (st["msa_idx_tt"], st["msa_scalars_rm"], st["padded_msa"], st["padded_seq"]),
             st["emb_tt"],
             st["msa_mask_tt"],
             st["msa_attn_tt"],

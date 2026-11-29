@@ -219,21 +219,27 @@ class _StructureHeadAdapter(_Adapter):
             # the caller asked for.)
             seed = torch.initial_seed()
         n = max(1, num_diffusion_samples)
-        L = int(s_inputs.shape[1])  # residue (token) count
+        L = nb = int(s_inputs.shape[1])  # residue (token) count
+        relpos = relative_position_encoding
         if isinstance(z_trunk, _DevPair):  # the device tail: prepare consumes (and frees) the device pair
-            if _device_conf():  # the confidence head reads its own copy on the device
+            nb = int(z_trunk.t.shape[1])
+            if _device_conf():  # the confidence head reads its own copy on the device, still at the bucket
                 import ttnn
                 z_trunk.keep = ttnn.clone(z_trunk.t)
             else:
                 z_trunk.host = self.m._to_torch(z_trunk.t)[:, :L, :L].float()  # for the confidence head
             z_trunk = z_trunk.t
-        args = (z_trunk.float() if torch.is_tensor(z_trunk) else z_trunk, s_inputs.float(), relative_position_encoding.float(),
+        if nb != L:  # a pair at the token bucket: the conditioning joins it there, so no program is built per length
+            s_inputs = _pad_tokens(s_inputs, (1,), nb)
+            relpos = (E.PairLookup(_pad_tokens(relpos.codes, (1, 2), nb), relpos.rows) if isinstance(relpos, E.PairLookup)
+                      else _pad_tokens(relpos, (1, 2), nb))
+        args = (z_trunk.float() if torch.is_tensor(z_trunk) else z_trunk, s_inputs.float(), relpos.float(),
                 ref_pos.float(), ref_charge.float(), ref_mask.float(), ref_element.float(),
                 ref_atom_name_chars.float(), ref_space_uid, tok_idx)
         budget = _diffusion_budget()
         chunk = max(1, min(n, budget // (L * L)))
         out, done = [], 0
-        self.m.prepare(*args)  # the conditioning is the molecule's, shared by every chunk
+        self.m.prepare(*args, n_real=L)  # the conditioning is the molecule's, shared by every chunk
         try:
             while done < n:
                 k = min(chunk, n - done)
@@ -288,6 +294,11 @@ def set_device_lm_handoff(on: bool) -> None:
 
 class _DevPair:
     """A pair tensor left on the device, carried through code that only stores it.
+
+    `t` holds `seq_len` real rows and columns and may be padded behind them to the trunk's
+    bucket (`_bucket_len`). The pad is never read as data: the trunks mask it, everything else
+    is per position, and `_unpad` cuts it. A pair built at the bucket (`_ShimAdapter`,
+    `_pair_init`) runs the same device programs for every length of that bucket.
 
     The device tail (`_device_tail()`) also runs the vendored forward's own pair glue on it:
     `.float()` / `.detach()` are no-ops, `z + z.transpose(-2, -3)` is a device permute and add,
@@ -347,6 +358,18 @@ def _aliases(a, b) -> bool:
     return a is b or (a.is_allocated() and b.is_allocated() and a.buffer_address() == b.buffer_address())
 
 
+def _bucket_len(seq_len):
+    return seq_len + pad_amount(seq_len, E.PAD_MULTIPLE)
+
+
+def _pad_tokens(t, dims, n):
+    """A host tensor zero-padded along each token axis in `dims` to `n`."""
+    pad = [0, 0] * t.dim()
+    for d in dims:
+        pad[2 * (t.dim() - 1 - d) + 1] = n - t.shape[d]
+    return F.pad(t, pad) if any(pad) else t
+
+
 def _unpad(t, seq_len):
     import ttnn
     if int(t.shape[1]) == seq_len:
@@ -367,7 +390,7 @@ def _dev_forward(m, x):
     r = _trunk_on_device(m, x, to_host=False)
     if not _aliases(r, x.t):
         ttnn.deallocate(x.t)
-    return _DevPair(_unpad(r, x.seq_len), x.seq_len)
+    return _DevPair(r, x.seq_len)  # still at the bucket: every reader goes by seq_len
 
 
 # The confidence head's L^2 part (ConfidenceHead._pair_outputs) on the device: z_norm, the pair sum, the outer
@@ -430,12 +453,17 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
     The sample-independent part (z_norm, the [L,c] broadcasts, relpos, bonds, the outer product) is built once; each
     of the n samples adds its own distance-bin embedding and runs the trunk and heads (the host path batches the same
     n pairs as B=n).
+
+    A device `z` may be padded to the token bucket (`_bucket_len`). Everything then runs at the bucket, so no program
+    is built per length: host inputs are zero-padded, the trunk masks the pad, the row pooling gives pad keys weight
+    0, and every result is cut to L on the host.
     """
     import ttnn
     if not _device_conf():
         DEVICE_CONF_STATS[1] += 1
         if isinstance(z, ttnn.Tensor):
-            z = ftw._to_torch(z).float()
+            L = int(bins.shape[-1])
+            z = ftw._to_torch(z)[:, :L, :L].float()
         return type(head)._pair_outputs(head, z, s_n, _host(relpos), _host(bonds), bins, mask, n, tm_per_bin)
     DEVICE_CONF_STATS[0] += 1
     w, ck, L = _conf_weights(head, ftw), ftw.compute_kernel_config, int(bins.shape[-1])
@@ -449,21 +477,25 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         return new
 
     zt = z if isinstance(z, ttnn.Tensor) else ftw._from_torch(z.float())
+    nb = int(zt.shape[1])  # L, or the token bucket
+    pad = lambda t, *dims: _pad_tokens(t, dims, nb)  # noqa: E731
     p0 = ln(zt, w["zn"], head.z_norm)
     if zt is not z:
         ttnn.deallocate(zt)
     if E.gate(_PAIR_INIT, "ef2_pair_init"):  # the [L,c] broadcasts and the lookups added on the device, as z_init
-        for t in (head.s_to_z(s_n).unsqueeze(2), head.s_to_z_transpose(s_n).unsqueeze(1), relpos, bonds):
+        for t in (pad(head.s_to_z(s_n).unsqueeze(2), 1), pad(head.s_to_z_transpose(s_n).unsqueeze(1), 2)):
+            p0 = _add_pair(p0, t, ftw)
+        for t in (relpos, bonds):
             if t is not None:
-                p0 = _add_pair(p0, t, ftw)
+                p0 = _add_pair(p0, t, ftw, nb)
     else:
         host = head.s_to_z(s_n).unsqueeze(2) + head.s_to_z_transpose(s_n).unsqueeze(1)
         for t in (relpos, bonds):
             if t is not None:
                 host = host + _host(t)
-        p0 = _add_pair(p0, host, ftw)
-    a = ftw._from_torch(head.s_to_z_prod_in1(s_n)[:, :, None, :].float())
-    b = ftw._from_torch(head.s_to_z_prod_in2(s_n)[:, None, :, :].float())
+        p0 = _add_pair(p0, host, ftw, nb)
+    a = ftw._from_torch(pad(head.s_to_z_prod_in1(s_n)[:, :, None, :].float(), 1))
+    b = ftw._from_torch(pad(head.s_to_z_prod_in2(s_n)[:, None, :, :].float(), 2))
     op = ttnn.multiply(a, b)  # [1,L,1,c] x [1,1,L,c] -> the outer product [1,L,L,c]
     for t in (a, b):
         ttnn.deallocate(t)
@@ -478,11 +510,13 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
     one = torch.ones_like(centres)
     v_pde = up(centres, one)
     for k in range(int(bins.shape[0])):
-        et = pair_lookup_device(bins[k], head.dist_bin_pairwise_embed.weight.detach(), ftw.tt_device)
+        et = pair_lookup_device(pad(bins[k], 0, 1), head.dist_bin_pairwise_embed.weight.detach(), ftw.tt_device)
         p = ttnn.add(p0, et)
         ttnn.deallocate(et)
         x = ttnn.clone(p)  # the trunk consumes its input; the residual needs p
-        delta = _unpad(_trunk_on_device(ftw, _DevPair(x, L), to_host=False), L)
+        delta = _trunk_on_device(ftw, _DevPair(x, L), to_host=False)
+        if nb == L:  # an unpadded pair: the trunk padded its own copy
+            delta = _unpad(delta, L)
         pair = ttnn.add(p, delta)
         for t in (x, p, delta):
             if t.is_allocated():
@@ -492,7 +526,7 @@ def _conf_pair_dev(head, ftw, z, s_n, relpos, bonds, bins, mask, n, tm_per_bin):
         ttnn.deallocate(sc)
         mk = mask[k:k + 1]
         scores = scores + torch.where(mk[:, None, :].bool(), torch.zeros_like(scores), torch.full_like(scores, -1e9))
-        wt = ftw._from_torch(torch.softmax(scores, dim=-1).reshape(1, L, 1, L))
+        wt = ftw._from_torch(pad(torch.softmax(scores, dim=-1).reshape(1, L, 1, L), 1, 3))
         pooled = ttnn.matmul(wt, pair, compute_kernel_config=ck)  # per row i: weights[i] @ pair[i]
         ttnn.deallocate(wt)
         singles.append(head.row_attention_pooling.out_proj(ftw._to_torch(pooled)[:, :L, 0, :].float()))
@@ -540,11 +574,12 @@ def _trunk_on_device(ftw, dev, to_host=True):
     import ttnn
 
     seq_len = dev.seq_len
-    pad = pad_amount(seq_len, E.PAD_MULTIPLE)
+    n = _bucket_len(seq_len)
+    pad = n - int(dev.t.shape[1])  # 0 for a pair already at the bucket: the trunk takes it as it is
     z, mask = dev.t, None
     if pad:
-        n = seq_len + pad
         z = ttnn.pad(dev.t, [(0, 0), (0, pad), (0, pad), (0, 0)], value=0.0)
+    if n != seq_len:
         real = torch.zeros(1, n, n)
         real[:, :seq_len, :seq_len] = 1.0
         mask = ftw._from_torch(real)
@@ -573,8 +608,9 @@ class _ShimAdapter(_Adapter):
         pre = m.is_precombined(hs)
         if pre:
             hs = m.fill_absent(hs)
-        return _DevPair(m.module(m._from_torch(E.flat_layers(hs)), torch.softmax(m._combine, 0), precombined=pre),
-                        int(hs.shape[1]))
+        L = int(hs.shape[1])
+        hs = _pad_tokens(hs, (1,), _bucket_len(L))
+        return _DevPair(m.module(m._from_torch(E.flat_layers(hs)), torch.softmax(m._combine, 0), precombined=pre), L)
 
 
 # reference attribute -> (ttnn wrapper, state-dict prefix, reference kwarg order).
@@ -738,8 +774,9 @@ def _packed_keep(keep):
     return _fold_words(_pack_keep(keep))
 
 
-def _unpack_keep_dev(w, device, rows):
+def _unpack_keep_dev(w, device, rows, drawn=None):
     """`_pack_keep`'s words (or `_fold_words`' pairs of them) to the bf16 0/1 mask of `rows` rows on the device.
+    `drawn` is the row count the words were packed for when `rows` asks for more: the rows past the words are 0.
 
     Slab i is bit j + 16 k of every word (j, k = divmod(i, halves)), rows i * W to (i + 1) * W of the mask for W word
     rows: in row order, so `_keep_rows`' padding is the tail of the last slabs and is never built."""
@@ -748,7 +785,7 @@ def _unpack_keep_dev(w, device, rows):
 
     wt = upload(w, dtype=ttnn.int32, device=device)
     W = int(w.shape[1])
-    halves = _keep_rows(rows) // (_KEEP_BITS * W)
+    halves = _keep_rows(drawn or rows) // (_KEEP_BITS * W)
     out = []
     for i in range(-(-rows // W)):
         j, k = divmod(i, halves)
@@ -791,14 +828,16 @@ def _lm_dropout(lm_z, p, keep=None):
         return lm_z * torch.empty(lm_z.shape).bernoulli_(1.0 - p).to(lm_z.dtype) / (1.0 - p)
     import ttnn
 
-    t = lm_z.t
+    t, n = lm_z.t, int(lm_z.t.shape[1])
     if keep is None:
-        keep = torch.empty(tuple(t.shape)).bernoulli_(1.0 - p).to(torch.bfloat16)
+        keep = torch.empty(lm_z.shape).bernoulli_(1.0 - p).to(torch.bfloat16)
         if _packable(keep.shape):
             keep = _packed_keep(keep.bool())
+    # The mask is drawn for the real pair and padded to the resident one: the draw does not depend on the bucket.
     if keep.dtype == torch.int32:
-        m = _unpack_keep_dev(keep, t.device(), int(t.shape[1]))
+        m = _unpack_keep_dev(_pad_tokens(keep, (2,), n), t.device(), n, lm_z.seq_len)
     else:
+        keep = _pad_tokens(keep, (1, 2), n)
         # Uploaded row-major and tiled on the device: a tile-layout from_torch tilizes the pair-sized
         # mask on the host, 0.24 s a loop at 512 aa (cProfile, p300c), with the device waiting.
         rm = ttnn.from_torch(keep, device=t.device(), layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
@@ -953,21 +992,28 @@ def _install_pair_init(model):
         PAIR_INIT_STATS[0] += 1
         relpos = rel.rows(residue_index, asym_id, sym_id, entity_id, token_index)
         bonds = self.token_bonds(token_bonds.float()) if bool(token_bonds.any()) else None
-        zi, zj = (ftw._from_torch(t.float()) for t in (self.z_init_1(x).unsqueeze(2), self.z_init_2(x).unsqueeze(1)))
-        z = ttnn.add(zi, zj)  # [1,L,1,c] + [1,1,L,c] -> [1,L,L,c]
+        L = x.shape[1]
+        n = _bucket_len(L)
+        zi, zj = (ftw._from_torch(_pad_tokens(t.float(), (d,), n))
+                  for t, d in ((self.z_init_1(x).unsqueeze(2), 1), (self.z_init_2(x).unsqueeze(1), 2)))
+        z = ttnn.add(zi, zj)  # [1,n,1,c] + [1,1,n,c] -> [1,n,n,c]
         ttnn.deallocate(zi)
         ttnn.deallocate(zj)
         for t in (relpos, bonds):
             if t is not None:
-                z = _add_pair(z, t, ftw)
-        return _DevPair(z, x.shape[1]), relpos, bonds
+                z = _add_pair(z, t, ftw, n)
+        return _DevPair(z, L), relpos, bonds
 
     model._pair_init = types.MethodType(_pair_init, model)
 
 
-def _add_pair(z, t, ftw):
-    """`z + t` on the device for a host pair or a PairLookup; frees `z`'s old buffer and the upload."""
+def _add_pair(z, t, ftw, n=None):
+    """`z + t` on the device for a host pair or a PairLookup; frees `z`'s old buffer and the upload.
+    `n` pads `t` to a `z` held at the bucket."""
     import ttnn
+    if n is not None:
+        t = (E.PairLookup(_pad_tokens(t.codes, (1, 2), n), t.rows) if isinstance(t, E.PairLookup)
+             else _pad_tokens(t, (1, 2), n))
     tt = t.device(ftw.tt_device) if isinstance(t, E.PairLookup) else ftw._from_torch(t.float())
     out = ttnn.add(z, tt)
     ttnn.deallocate(z)
@@ -995,6 +1041,40 @@ def _install_pair_state_draw(model):
 
     model.forward = forward
     model._init_pair_state = types.MethodType(lambda self, ref: draw.take(ref), model)
+
+
+_ATOM_INPUTS = ("ref_pos", "ref_element", "ref_charge", "ref_atom_name_chars", "ref_space_uid",
+                "atom_attention_mask", "atom_to_token")
+_ATOM_OUTPUTS = {"sample_atom_coords": 1, "plddt_logits": 1, "plddt_per_atom": 1, "resolved_logits": 1,
+                 "atom_pad_mask": -1}
+
+
+def _install_atom_bucket(model):
+    """Run the fold at `E.ATOM_BUCKET` atoms: pad every atom input behind the real atoms with the atom mask
+    false, which the reference and the device modules already honour, and cut the atom outputs back."""
+    import functools
+    import inspect
+
+    fwd = model.forward
+    sig = inspect.signature(fwd)
+
+    @functools.wraps(fwd)
+    def forward(*args, **kwargs):
+        b = sig.bind(*args, **kwargs)
+        n = b.arguments["atom_attention_mask"].shape[1]
+        pad = pad_amount(n, E.ATOM_BUCKET) if E.ATOM_BUCKET else 0
+        if not pad:
+            return fwd(*args, **kwargs)
+        for k in _ATOM_INPUTS:
+            t = b.arguments[k]
+            b.arguments[k] = F.pad(t, (0, 0) * (t.dim() - 2) + (0, pad))
+        out = fwd(*b.args, **b.kwargs)
+        for k, dim in _ATOM_OUTPUTS.items():
+            if out.get(k) is not None:
+                out[k] = out[k].narrow(dim, 0, n)
+        return out
+
+    model.forward = forward
 
 
 def _install_resident_trunk_loop(model):
@@ -1043,6 +1123,8 @@ def _install_resident_trunk_loop(model):
         msa_loops = None
         if self.msa_encoder is not None and _msa_kwargs is not None:
             msa_loops = _msa_per_loop(_msa_kwargs, total_steps, max_depth, col_rate)
+            if isinstance(z_init, _DevPair):  # the MSA encoder reads the pair at its own length
+                z_init.t = _unpad(z_init.t, z_init.seq_len)
 
         def msa_inject(msa_kw):
             # reference passes x_pair (the current pair state) separately from _msa_kwargs
@@ -1099,12 +1181,13 @@ def _install_resident_trunk_loop(model):
             real = torch.zeros(1, Lp + pad, Lp + pad)
             real[:, :Lp, :Lp] = 1.0
             mask = ftw._from_torch(real)
+            real4 = ftw._from_torch(real.unsqueeze(-1))  # zeroes the pad of a pair built at the bucket
         # A per-loop MSA draw is encoded on the device each loop (overwrite: the MSA pair IS the base).
         msa_dev = msa_loops is not None and msa_fixed is None
         on_dev = (_DEVICE_INJECTION and per_loop and isinstance(lm_z, _DevPair)
                   and (not msa_dev or overwrite))
         # The first keep mask draws on its thread while the uploads below run (no RNG use in between).
-        draws = _KeepDraws(tuple(lm_z.t.shape), lm_p, total_steps) if on_dev else None
+        draws = _KeepDraws(lm_z.shape, lm_p, total_steps) if on_dev else None
         zt = up(padz(z).float())
         ipt = None if per_loop else up(
             padz(inject_proj(msa_loops[0] if msa_loops else None)).float())
@@ -1114,7 +1197,7 @@ def _install_resident_trunk_loop(model):
             base = None if msa_dev else msa_fixed if msa_fixed is not None else z_init
             if base is None:
                 pass
-            elif isinstance(base, _DevPair) and pad:
+            elif isinstance(base, _DevPair) and int(base.t.shape[1]) != Lp + pad:
                 # Nothing reads the unpadded pair past this point (the caller drops z_init after the loop), and
                 # keeping it beside the padded copy is a second [L,L,c] for the whole trunk: on a 12 GiB Wormhole
                 # chip that OOMed ESMFold2-Fast --fast at ~800 tokens.
@@ -1122,7 +1205,7 @@ def _install_resident_trunk_loop(model):
                 base = ttnn.pad(src, [(0, 0), (0, pad), (0, pad), (0, 0)], value=0.0)
                 ttnn.deallocate(src)
             elif isinstance(base, _DevPair):
-                base = base.t
+                base = ttnn.multiply_(base.t, real4) if pad else base.t
             else:
                 base = up(padz(base).float())
             norm = self.parcae_input_norm
@@ -1157,12 +1240,9 @@ def _install_resident_trunk_loop(model):
             ttnn.deallocate(s)
             out = ttnn.linear(n, b_t, compute_kernel_config=ck)
             ttnn.deallocate(n)
-            if pad:  # the host path pads the projection with zeros; LN(0) @ b is not zero
-                real = ttnn.slice(out, [0, 0, 0, 0], [1, Lp, Lp, out.shape[-1]])
-                ttnn.deallocate(out)
-                out = ttnn.pad(real, [(0, 0), (0, pad), (0, pad), (0, 0)], value=0.0)
-                ttnn.deallocate(real)
-            return out
+            # The host path pads the projection with zeros and LN(0) @ b is not zero. One multiply at the bucket
+            # zeroes it; the slice and pad it replaces compiled for every length.
+            return ttnn.multiply_(out, real4) if pad else out
 
         for _step in range(total_steps):
             E.report_progress("trunk", _step, total_steps)
@@ -1185,10 +1265,10 @@ def _install_resident_trunk_loop(model):
         tail = _device_tail()
         DEVICE_TAIL_STATS[not tail] += 1
         if tail:
-            z_out, zt = _DevPair(_unpad(zt, Lp), Lp), None
+            z_out, zt = _DevPair(zt, Lp), None  # still at the bucket: the readout is per position, the coda masks
         else:
             z_out = (T.download(zt) if DEVICE_UPLOAD else ftw._to_torch(zt))[:, :Lp, :Lp, :].to(z.dtype)
-        for t in (zt, ipt, at, mask) + ((base, ln_w, ln_b, b_t) if on_dev else ()):
+        for t in (zt, ipt, at, mask, real4 if pad else None) + ((base, ln_w, ln_b, b_t) if on_dev else ()):
             if t is not None:
                 try:
                     ttnn.deallocate(t)
@@ -1308,6 +1388,7 @@ def patch_esmfold2(model, esmc_repo: str = "biohub/ESMC-6B", persistent_lm: bool
     _install_resident_trunk_loop(model)
     _install_pair_state_draw(model)
     _install_pair_init(model)
+    _install_atom_bucket(model)
     dram_peak("esmfold2/head-built")
     return model
 

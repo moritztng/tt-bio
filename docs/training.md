@@ -49,8 +49,9 @@ the loop it was on one chip.
 
 **Adapters or weights is `train=`, and nothing else moves either.** `adapters` puts a LoRA
 factor pair beside each site and freezes the trunk; `weights` trains the model's own weights at
-those same sites. `tt-bio train` refuses `--train adapters` for OpenFold3, the one model it
-trains today: LoRA has no measured run on it, and `predict` loads full weights only. The loop, the objective, the optimizer, the checkpointer and the data-parallel
+those same sites. `tt-bio train` refuses `--train adapters` for both models it trains today
+(OpenFold3 and RFD4-Proteina): neither has a measured LoRA run, and both train their own
+weights. The loop, the objective, the optimizer, the checkpointer and the data-parallel
 axis are the same code, and the escape-hatch test below compares them instruction for
 instruction rather than taking the claim on trust. What does change is the memory arithmetic, so
 `--train weights` is a name a flag can carry and `plan()` answers differently for it.
@@ -203,6 +204,13 @@ Measured, and each carries its source:
   The 7.8 % that does not scale is host torch; the exchange is 127.87 MB in 0.293 s, 3.8 % of the
   step. It holds only with the host's cores divided across the ranks, which `launcher.py` now does
   by default: at torch's own width the same step takes 931 s.
+- **RFD4-Proteina at 256 tokens on Blackhole**: a full 558-parameter device-resident step peaks at
+  **15.83 GB** (14.75 GiB: 3.50 GB resident state plus 12.34 GB retained tape) of 34.23 GB and
+  runs in **1.69 s/step** mean (**1.45 s/step** at fixed depth 2) on one Blackhole Galaxy chip at
+  1350 MHz (`k=4`, upstream Poisson(3) recycle schedule with mean depth 2.75). Blackhole Galaxy
+  SPMD (`1x4`, `2x4`, `4x4`, `8x4`) is measured at 1.42, 1.40, 1.45 s/step (depth 2) and
+  **1.75 s/step** (Poisson(3); 1.62 s/step at depth 2) with 18.89 to 20.48 GB per chip. Crops
+  above 256 tokens and Wormhole return `UNMEASURED`.
 
 Refused rather than estimated. **A memory wall belongs to a model, not to a token count**, so
 these are per model and `plan()` applies only the one you asked for:
@@ -278,6 +286,8 @@ A wide axis needs one process per chip, and `tt_bio/train/launcher.py` is what m
 for it and it happens: `tt-bio train ... --chips 2`, or `train.finetune(..., mesh=Mesh({"dp":
 [0, 1]}))`. The Tier-1 recipe is a single process, so when it sees a wide axis and nothing
 launched it as a rank, it hands the run to `launcher.drive`.
+
+**A count picks the chips for you.** `--chips 8` takes eight chips round-robin across the box's PCIe root complexes (`launcher.spread`): 0,1,8,9,16,17,24,25 on a Galaxy, whose 32 chips sit on four complexes of eight, and the first N on a QuietBox, which has one. Every rank moves weights and activations over PCIe each step and ranks on one complex share its bandwidth; measured on a Blackhole Galaxy, eight ranks step in 10.9 s on chips 0-7 and 9.1 s on 0-3 + 8-11, with identical digests. Name the chips, `--chips 0,2`, to place them yourself.
 
 **It re-runs your program, it does not ship objects to it.** `TT_VISIBLE_DEVICES` is read at
 `import ttnn`, so a fork cannot give a child a different chip than its parent, and an unpinned
@@ -378,6 +388,85 @@ Without DATA the run uses upstream's own 8-structure sample (the subset its
 `openfold3-data` public bucket into the tt-bio cache and checked against the sha256 list in
 `tt_bio/data/openfold3_train_sample_files.json`. It is for trying the command, not for
 training a model.
+
+## RFD4-Proteina: a model whose step is its own
+
+RFD4 does not train through `train.loop`, and the reason is the step rather than the stack.
+Upstream's recipe runs `k` noise candidates through the trunk with gradients off, picks the
+winner the way inference does, and tapes only that candidate's LAST recycle; a generic loop
+that taped the whole forward would train a different model. So the step body lives in
+`tt_bio/train/rfd4_run.py` and `tt_bio/train/rfd4_tier0.py` puts the Tier-0 surface over it.
+Everything around the step is the shared stack: `Folds`, `AdamW` (with Muon on the 2-D weights
+outside `MUON_EXCLUDE`), `Checkpointer`, data-parallel gradient sync and `GradientCoverage` for
+the every-parameter-trains guard.
+
+```bash
+tt-bio train --model rfd4 --dry-run
+tt-bio train batches/ --model rfd4 --steps 2000
+tt-bio train batches/ --model rfd4 --steps 2000 --chips 4
+tt-bio train batches/ --model rfd4 --steps 2000 --mesh 8x4
+```
+
+DATA is a directory of batches as `perf/r4t/loss_parity_reference.py` dumps them: one `.npz`
+per example carrying the features, `x_1`/`x_t`/`t`, the candidate noise, and upstream's own
+winners and losses beside them. Step `i` trains on batch `i % len(DATA)`. DATA is required: the
+`rfd4_train_16.npz` fixture that ships with the package is upstream's collated features, which
+the objective and the parity tests read, and it carries none of what a step replays, so the
+command refuses by name rather than defaulting to it. All the batch files must agree on token
+length, because the length fixes the trimul prewarm: a crop narrower than `--tokens` leaves
+the in-projection weights without gradients.
+
+**Device-resident training is the default on Blackhole.** With `--optimizer muon` (the default),
+`tt-bio train --model rfd4` passes `--resident`, keeping weights, fp32 masters, Muon and Adam
+moments, and EMA weights on the card. Pass `--no-resident` to keep optimizer state on the host,
+or `--optimizer adamw` to fall back to the host AdamW path automatically.
+
+**Multi-chip Galaxy SPMD uses `--mesh`.** On a 32-chip Blackhole Galaxy, passing `--mesh` with
+`1x4`, `2x4`, `4x4` or `8x4` (or passing `--chips 4|8|16|32` with resident training active) runs
+single-process 2D Ring CCL SPMD data parallelism over the Galaxy Ethernet fabric, sharding the
+Muon optimizer across rows and synchronizing gradients on device. Non-Galaxy multi-chip boxes
+(such as a 4-chip QuietBox), chip counts outside `{4, 8, 16, 32}`, and `--no-resident` runs fall
+back cleanly to `--dp-cards` multi-process data parallelism.
+
+**A flag the step does not honour is refused, not ignored.** `--lr` and `--warmup-steps`
+(upstream's rule is 1e-4 with no warmup), `--train adapters`, `--rank`/`--alpha`/`--target`,
+`--objective` and `--seed` all refuse by name, before the run directory is claimed. Invalid
+`--mesh` shapes, mismatched `--mesh` and `--chips` counts, and `--mesh` combined with
+`--no-resident` or `--optimizer adamw` refuse on `--dry-run` too. Untouched defaults never trip
+a refusal.
+
+**Accuracy and parity.** The float64 flow-matching objective matches upstream at relative error
+`8.2e-6` across all 5 loss terms and 8/8 candidate winners. Training runs the trunk's attention
+in float32, which tracks upstream's 2,000-step loss curve within 3.2 % running mean (tail-200
+gap 0.507 against the 0.928 bar); bf16 attention is not validated for training
+([why](#training-runs-on-the-device-float64-is-a-diagnostic)). Inference and design outputs are
+bit-identical (`0.000 A`) when gradients are off.
+
+Resume works as it does for OpenFold3 (run the same command again). Single-chip and `--mesh`
+SPMD runs checkpoint directly under `OUT`; multi-process `--dp-cards` runs checkpoint under
+`OUT/rank0` and write per-rank rows to `OUT/rank<r>.log`, with `status.json` and
+`progress.jsonl` following rank 0. A checkpoint saves the fp32 masters together with Adam
+moments and Muon momentum, so a resumed step matches an uninterrupted run bit for bit on the
+same chip.
+
+**Measured Blackhole vs DGX B200 performance** (crop 256, `k=4`, all 558 parameters, 1300-1350 MHz
+median 1350 MHz sampled during every Blackhole run; list-price basis $160,000 per 32-chip BH
+Galaxy vs $562,154 per 8-GPU DGX B200; DGX B200 runs upstream's compiled `bf16-mixed` mode at
+**0.1907 s/step**, 5.24 examples/s per GPU at 1965 MHz):
+
+- **Single Blackhole chip** (identical Poisson(3) recycle schedule, mean depth 2.75, 40 timed
+  steps, `anx-glx` chip 10): **1.69 s/step** mean (**1.59 s/step** median, **1.58x throughput per
+  dollar** vs DGX B200; **1.45 s/step** median at fixed depth 2), **15.83 GB** peak DRAM
+  (14.75 GiB), 26.0 MB/step host transfer.
+- **Full 32-chip Blackhole Galaxy SPMD** (`--mesh 8x4`, identical Poisson(3) schedule, 40 timed
+  steps, `anx-glx` chips 0-31): **1.75 s/step** mean (**18.30 examples/s**, **1.53x throughput per
+  dollar** vs a whole DGX B200, 69.1 ms 2D Ring all-reduce, 19.06 GB per chip with 0 B steady-state
+  DRAM drift, 558/558 bit-identical parameter consensus across all 32 ranks, and bit-exact 32-chip
+  checkpoint resume). On fixed depth 2, 1, 4, 8, 16 and 32 chips run in 1.36, 1.42, 1.40, 1.45 and
+  1.62 s/step (95.8 %, 97.1 %, 93.5 % and 83.7 % scaling efficiency; 19.74 examples/s on 32 chips).
+- **Protocol note:** upstream back-propagates through all 4 candidates' batched graph on GPU, while
+  tt-bio runs the 4 candidates with gradients off and tapes the selected winner (proven equal
+  selected loss at `8.2e-6` relative error).
 
 ## What a run writes
 
@@ -691,6 +780,13 @@ the model-frame gradient against upstream OpenFold3 0.4.3 reads 0.99736x its acc
 where the same device kernels with a bf16 softmax backward read 2.168x
 (`perf/of3t_p10exact`). A crop-384 step on a p150a at 1350 MHz takes 54.3 s, 7.1x an H200's 7.620 s
 (`perf/of3t_p10default`).
+
+RFD4-Proteina's trunk trains with its attention in float32: the q/k/v projections, the q/k norms
+and the attention itself (`load_trunk(..., training=True, attn_fp32=True)`, the default of
+`tt-bio train --model rfd4` and `perf/r4t_step/trunk_step.py`, where `--attn-fp32 off` opts out). With bf16 attention a 2,000-step
+run against upstream's loss curve spikes at step 823 (loss 20362) and fails the curve bar; in
+float32 the same step reads 127.5 and the run passes. Inference is unchanged: `attn_fp32` is off
+unless a caller asks for it, and off builds the serving trunk, output for output.
 
 The device path keeps the attention probabilities on the card for the backward, so on one card it
 fits OpenFold3 up to 512 aa (26.0 GB of 34.2 GB at 512). 544 and 576 fit only with `--exact`, and

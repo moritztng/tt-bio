@@ -358,7 +358,7 @@ def test_run_stream_one_line_per_chip(monkeypatch):
         for i in range(5):
             q.put({"chip": c, "seed": i, "t0": t0 + per * i, "t1": t0 + per * (i + 1), "tokens": 512,
                    "err": "boom" if (c, i) == (7, 2) else None, "finite": True, "samples": 5, "coords_sha256": "x",
-                   "plddt": 0.9, "ptm": None, "iptm": None, "struct_dir": "d"})
+                   "plddt": 0.9, "ptm": None, "iptm": None, "struct_dir": "d", "finish": "overlap"})
 
     class Clk:
         load = [0.5]
