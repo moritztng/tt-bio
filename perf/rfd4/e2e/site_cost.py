@@ -172,6 +172,7 @@ def main():
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--depth", type=int, default=3, help="recycles in the call (thinking_medium runs 1..6)")
     ap.add_argument("--reps", type=int, default=3, help="paired (plain, doubled) calls a site")
+    ap.add_argument("--walls-only", action="store_true", help="the call's wall at this depth, no site doubled")
     a = ap.parse_args()
 
     from tt_bio import tenstorrent as T
@@ -237,7 +238,7 @@ def main():
     order = ["pair_update", "attn_adaln", "attn", "attn_scale", "transition_adaln", "transition", "transition_scale",
              "token_residual", "bias_read", "bias_mask", "recycle"]
     for key in order:
-        if not calls.get(key):
+        if a.walls_only or not calls.get(key):
             continue
         try:
             med, diffs = gain(key)
@@ -251,7 +252,7 @@ def main():
     ops = {}
     for name in ("linear", "rms_norm", "multiply", "add", "typecast", "concat", "sdpa", "merge_heads"):
         key = "op:" + name
-        if not calls.get(key):
+        if a.walls_only or not calls.get(key):
             continue
         try:
             med, diffs = gain(key)

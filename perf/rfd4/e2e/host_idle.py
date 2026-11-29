@@ -65,6 +65,7 @@ def main():
     dev = engine._device
 
     acc = defaultdict(float)
+    by_depth = defaultdict(list)
     mark = {"collect": None, "sync": False}
     now = time.perf_counter
 
@@ -117,6 +118,8 @@ def main():
         r = call(self, *x, **k)
         acc["trunk_dispatch_s"] += now() - t
         synced("trunk_device_s")()
+        if mark["sync"]:   # the synced design also splits the trunk's seconds by the call's recycle depth
+            by_depth[len(x[2])].append(round(now() - t, 4))
         return r
 
     T.Trunk.__call__ = trunk_call
@@ -152,6 +155,7 @@ def main():
                 g.pair_split._kept = None
                 engine.pair.release()
         acc.clear()
+        by_depth.clear()
         mark.update(collect=None, sync=sync)
         load0 = os.getloadavg()[0]
         with clocksample.during(period=1.0) as clk:
@@ -164,6 +168,8 @@ def main():
         rec = {"kind": kind, "i": i, "tag": a.tag, "size": int(features["padding_mask"].shape[-1]), "batch": a.batch,
                "design_s": round(t_design, 3), **{k: round(v, 4) for k, v in sorted(acc.items())},
                "digest": output.digest(), "featurize_s": round(t_feat, 3),
+               **({"trunk_call_s_by_depth": {d: [len(v), round(sum(v) / len(v), 4)] for d, v in sorted(by_depth.items())}}
+                  if by_depth else {}),
                "threads": torch.get_num_threads(), "aiclk_mhz": mhz, "aiclk": summ,
                "clock_artifact": clocksample.is_clock_artifact(mhz),
                "load1": round(load0, 2), "load1_end": round(os.getloadavg()[0], 2), "nproc": os.cpu_count(),
