@@ -32,7 +32,7 @@ from . import pair_add as _pair_add
 from . import pair_swiglu_ws as _pair_ws
 from . import pair_transpose_add as _pair_tr_add
 from .envflags import env_flag, env_int
-from .device_lease import device_init_lock, exit_if_stuck
+from .device_lease import device_init_lock, dispatch_probe_record, exit_if_stuck
 from .eltwise_fusion import scale_add
 
 TRIANGLE_MULT_CHUNK_SIZE = 32
@@ -9202,6 +9202,16 @@ def _probe_deadline(seconds):
         signal.signal(signal.SIGALRM, prev)
 
 
+def _probe_node():
+    """The `/dev/tenstorrent` node of the chip this open computes on, or None if it has none."""
+    try:
+        from .device_lease import physical_card
+        from .runtime import umd_index_to_dev_node
+        return umd_index_to_dev_node().get(int(physical_card()))
+    except Exception:
+        return None
+
+
 def _assert_local_dispatch(dev, timeout_s=None):
     """Verify a freshly-opened chip can actually dispatch a program.
 
@@ -9224,13 +9234,20 @@ def _assert_local_dispatch(dev, timeout_s=None):
     A timeout now expires into the SAME `RuntimeError` path a throw takes, closing the device
     on the way, so a wedge and a throw are one outcome for every caller. That SIGALRM cannot
     reach a `synchronize_device` blocked in native code (qb2 card 3, 2026-10-17: 57 min here),
-    so `exit_if_stuck` ends the process at twice the timeout, which is the one bound that does."""
+    so `exit_if_stuck` ends the process at twice the timeout, which is the one bound that does.
+
+    Nothing can run after that exit, so the chip's node carries a record for as long as the
+    probe is unanswered (`device_lease.dispatch_probe_record`). A process that dies in here
+    leaves it behind, and that is how the host learns the chip opened and would not dispatch."""
     import torch
     if timeout_s is None:
         timeout_s = _DISPATCH_PROBE_TIMEOUT_S
     try:
-        with (exit_if_stuck(2 * timeout_s) if timeout_s and timeout_s > 0
-              else contextlib.nullcontext()), _probe_deadline(timeout_s):
+        with contextlib.ExitStack() as probe:
+            probe.enter_context(dispatch_probe_record(_probe_node(), wedged=_DispatchProbeTimeout))
+            if timeout_s and timeout_s > 0:
+                probe.enter_context(exit_if_stuck(2 * timeout_s))
+            probe.enter_context(_probe_deadline(timeout_s))
             t = ttnn.from_torch(torch.zeros((32, 32), dtype=torch.bfloat16),
                                 layout=ttnn.TILE_LAYOUT, device=dev)
             ttnn.add(t, t)

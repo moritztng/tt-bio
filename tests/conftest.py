@@ -103,6 +103,13 @@ def _private_host_claims(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _private_dispatch_probe_records(monkeypatch, tmp_path):
+    # The bring-up probe's record is what tells a host's guard a chip opened and would not
+    # dispatch. A test that fakes a wedge must not say that about a real chip on this box.
+    monkeypatch.setattr("tt_bio.device_lease.DISPATCH_PROBE_RECORD", str(tmp_path / "dispatch-probe.{node}"))
+
+
+@pytest.fixture(autouse=True)
 def _restore_device_env():
     before = {k: os.environ.get(k) for k in _DEVICE_ENV}
     try:
