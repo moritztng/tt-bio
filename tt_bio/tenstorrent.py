@@ -1257,7 +1257,7 @@ def bfp8_fidelity(ckc, a: ttnn.Tensor, b: ttnn.Tensor):
 def parse_levers(spec, own=()) -> frozenset:
     """A lever set from names (iterable or comma string); `fast`/`normal` expand to the mode sets.
     A string may add or drop names after its first term: `fast-lofi`, `normal+opm_b8`. One that opens
-    with a sign edits `own`, the set of the model being built: `+pwa_heads`, `-opm_jd+opm_b8`."""
+    with a sign edits `own`, the set of the model being built: `+opm_b8`, `-opm_jd+opm_b8`."""
     if isinstance(spec, str):
         terms = re.findall(r"([+,-]?)([^+,-]+)", spec.replace(" ", ""))
     else:
@@ -1292,7 +1292,7 @@ def model_levers(normal=None, fast=None, spec=None) -> frozenset:
     """The lever set a model builds and folds under: `spec` when its caller names one, else
     TT_BIO_LEVERS when a harness grades a set through the serving path (no user sets it), else the
     model's graded set for the current mode (NORMAL_LEVERS / FAST_LEVERS when it names none). A spec that
-    opens with a sign (`+pwa_heads`) edits that graded set, so an A/B arm differs from the served fold by the
+    opens with a sign (`+opm_b8`) edits that graded set, so an A/B arm differs from the served fold by the
     named levers only; `normal+x` is the shared set plus x, which no model with its own set serves."""
     own = (FAST_LEVERS if fast is None else fast) if _FAST_MODE else (NORMAL_LEVERS if normal is None else normal)
     if spec is None:
