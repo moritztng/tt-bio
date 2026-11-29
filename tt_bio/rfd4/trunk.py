@@ -48,6 +48,10 @@ NEG_INF = -1e4
 #: `trunk_masks` hands back None for the masks of a call with no padded token. Bit-identical: every
 #: one of them multiplies by 1.0 or adds 0.0. `TT_BIO_RFD4_ELIDE_MASKS=0` builds them anyway.
 ELIDE_FULL_MASKS = env_flag("TT_BIO_RFD4_ELIDE_MASKS", True)
+#: A block's last residual write also makes the `dtype` copy the next block's sublayers read (`_residual` with
+#: `low`), instead of a cast, an add and a second cast, and the pair update between them reads that copy instead
+#: of casting its own. Bit-identical: the same sum, cast once either way.
+CARRY_LOW = env_flag("TT_BIO_RFD4_CARRY_LOW", True)
 
 def _rms(x, w, ckc):
     """RMSNorm, with or without the elementwise weight (`elementwise_affine=False` upstream)."""
@@ -418,28 +422,30 @@ class TrunkBlock(Module):
         self.mhba = AttnADALN(self.scope("mhba"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype)
         self.transition = TransitionADALN(self.scope("transition"), ckc, dtype=self.dtype)
 
-    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None, hoist=(None, None)):
+    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None, hoist=(None, None),
+                 low=None, carry=False):
         """`x` is the masked residual stream in `residual_dtype`; the sublayers read a `dtype` copy
         of it, as autocast hands a matmul bf16 inputs. Both sublayers mask their own output, so the
         residual adds need no mask (`res_mask` is accepted for the old call shape and unused).
         `cn` (rms0(cond)) and `bias` (this block's pre-scaled pair bias) are the trunk's per-pass
         shares; without them the block builds its own. `hoist` is `Trunk._windows` for this block, one entry a
-        sublayer. Does not free `x`."""
-        given, h = x, _as(x, self.dtype)
+        sublayer. `low` is x's `dtype` copy when the block before made it (consumed here); with `carry` the block
+        returns `(x, its dtype copy)` for the next one. Does not free `x`."""
+        given, h = x, _as(x, self.dtype) if low is None else low
         subs = (lambda h: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias, hoist[0]),
                 lambda h: self.transition(h, cond, mask, cn, hoist[1]))
         for k, sub in enumerate(subs):
             u = sub(h)
             if h is not x:
                 ttnn.deallocate(h)
-            if k + 1 < len(subs):
+            if k + 1 < len(subs) or carry:
                 x_new, h = _residual(x, u, self.residual_dtype, low=self.dtype)
             else:
                 x_new = _residual(x, u, self.residual_dtype)
             if x is not given:
                 ttnn.deallocate(x)
             x = x_new
-        return x
+        return (x, h) if carry else x
 
 
 
@@ -615,13 +621,15 @@ class PairUpdate(Module):
             ttnn.deallocate(zb)
         return z
 
-    def run(self, x, z, mask, pair_mask, pair_mask_c, pb=None):
+    def run(self, x, z, mask, pair_mask, pair_mask_c, pb=None, xs=None):
         """`__call__`, returning `(z, zb)`: the new pair and its `dtype` copy, which every residual
         write produces alongside the pair and the trunk's next pair bias reads. `pb` = (W^T, eps, heads, n_out) of
         the next bias group (`pair_bias_fuse`): `self.biases` is then that group's biases if the transition made
-        them, else None."""
+        them, else None. `xs` is x's `dtype` copy when the caller has it (not freed here)."""
         self.biases = None
-        xs = _as(x, self.dtype)
+        own_xs = xs is None
+        if own_xs:
+            xs = _as(x, self.dtype)
         rd = z.dtype if self.residual_dtype == ttnn.bfloat8_b else self.residual_dtype   # `Trunk.pair_dtype`
         both, stats = None, None
         if (lever("pair_write_res") and self.pair_write == "hadamard" and mask is None
@@ -639,7 +647,7 @@ class PairUpdate(Module):
             write, write_masked = self._write(xs, mask)
             z, zb = _residual(z, write, rd, None if write_masked else pair_mask_c,
                               low=self.dtype)
-        if xs is not x:
+        if own_xs and xs is not x:
             ttnn.deallocate(xs)
         # pair_batch: the triangle multiplication takes the sample batch whole and picks its route on the batch's rows
         whole = int(z.shape[0]) == 1 or lever("pair_batch")
@@ -1057,7 +1065,7 @@ class Trunk(Module):
         mask_scaled = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
         if zb is None:
             zb = _as(z, self.dtype)  # the attention's pair bias reads z; cast once per pair update
-        biases, made = [], None
+        biases, made, low = [], None, None
         fuse = (self.bias_wts is not None and lever("pair_bias_fuse")
                 and (mask_scaled is None or lever("mask_at_mix")))
         for i, block in enumerate(self.blocks):
@@ -1069,7 +1077,9 @@ class Trunk(Module):
                     biases = self._group_biases(self._group_at[i], zb, mask_scaled)
             bias = biases.pop(0)
             hoist = (None, None) if wide is None else self._windows(wide, i)
-            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias, hoist=hoist)
+            carry = CARRY_LOW and i + 1 < len(self.blocks)
+            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias, hoist=hoist, low=low, carry=carry)
+            s_new, low = s_new if carry else (s_new, None)
             self._ran = (self._ran[0], self._ran[1] + 1)
             ttnn.deallocate(bias)
             ttnn.deallocate(s)
@@ -1078,7 +1088,7 @@ class Trunk(Module):
             if pu is not None:
                 k = self._group_at.get(i + 1)
                 pb = None if not fuse or k is None else (self.bias_wts[k], EPS, self.n_heads, len(self.bias_groups[k]))
-                z_new, zb_new = pu.run(s, z, mask, pair_mask, pair_mask_c, pb=pb)
+                z_new, zb_new = pu.run(s, z, mask, pair_mask, pair_mask_c, pb=pb, xs=low)
                 made = pu.biases
                 if zb is not z:
                     ttnn.deallocate(zb)
