@@ -169,8 +169,8 @@ class PairSplit:
     #: tokens). A campaign designs against one target for hours, and every design after the first then skips
     #: the projection, the float64 scales and the upload: 0.39 s of 0.43 s before the first trunk call at 352
     #: tokens on a serving Wormhole. Above it a constant is rebuilt, so a large design holds no memory for the next.
-    #: The key is the constant's own features, not the batch: every design of a job is featurized on its own
-    #: seed, which moves features the constant never reads, and those designs share one constant.
+    #: The key is the constant's own features, not the batch: featurization is seeded, and the seed moves
+    #: features the constant never reads, so jobs against one target on other seeds share one constant.
     KEEP_BYTES = 512 << 20
 
     @property
