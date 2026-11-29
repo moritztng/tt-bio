@@ -392,10 +392,10 @@ def test_signed_spec_edits_the_models_own_set(monkeypatch):
     from tt_bio import tenstorrent as T
     own = T.NORMAL_LEVERS | {"transition_ws"}
     monkeypatch.setattr(T, "_FAST_MODE", False)
-    monkeypatch.setenv("TT_BIO_LEVERS", "+pwa_heads-opm_jd")
-    assert T.model_levers(normal=own) == own - {"opm_jd"} | {"pwa_heads"}
-    monkeypatch.setenv("TT_BIO_LEVERS", "normal+pwa_heads")
-    assert T.model_levers(normal=own) == T.NORMAL_LEVERS | {"pwa_heads"}
+    monkeypatch.setenv("TT_BIO_LEVERS", "+opm_b8-opm_jd")
+    assert T.model_levers(normal=own) == own - {"opm_jd"} | {"opm_b8"}
+    monkeypatch.setenv("TT_BIO_LEVERS", "normal+opm_b8")
+    assert T.model_levers(normal=own) == T.NORMAL_LEVERS | {"opm_b8"}
     monkeypatch.delenv("TT_BIO_LEVERS")
     assert T.model_levers(normal=own) == own
-    assert T.parse_levers("+pwa_heads") == {"pwa_heads"}
+    assert T.parse_levers("+opm_b8") == {"opm_b8"}
