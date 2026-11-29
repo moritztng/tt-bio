@@ -18,8 +18,11 @@ run, no noise on the final step.
 A receptor above 3000 residues is refused, as upstream refuses it, before any weights load.
 Below that the cost is time rather than memory: on one CPU box a 1712-residue receptor docks in
 639 s against 129 s for 87 residues, with peak memory 5.1 GB against 3.3 GB. In a 64-ligand
-screen against one receptor, one Blackhole chip docks a ligand in about 25 s at the default
-recipe (1350 MHz); the first run after a new install also compiles its kernels once.
+screen against one receptor, one Blackhole chip docks a ligand in about 19 s at the default
+recipe (1350 MHz); the first run after a new install also compiles its kernels once. The card
+runs the whole reverse diffusion for a ligand's poses in one piece. `--max_parallel_samples`
+below the pose count and `--save_trajectory` step it from the host instead, which gives the
+same poses for the same seed and takes longer.
 
 On a host with a Tenstorrent card `tt-bio dock` pins a card and runs the convolutions of both
 networks on it; with no card both run on host torch, so a dock never requires one. The score
@@ -32,9 +35,9 @@ baseline, which needs no checkpoint.
 Docking accuracy matches upstream on the PoseBusters set. With the default recipe the top pose is
 within 2 A of the crystal ligand on 24.1 % of 424 complexes against upstream's 24.5 % (paired
 95 % interval -4.0 to +3.1 points). On an 85-complex subset the card gives the same rate as host
-torch, 24.7 %. On Blackhole the score network's convolutions use a fused kernel by default, about
-3.6x faster per diffusion step, which scored 23.5 % on that subset: one complex of 85 differs,
-inside the interval. Wormhole runs the unfused form.
+torch, 24.7 %. On Blackhole both networks' convolutions use a fused kernel by default, and that
+default also scores 24.7 % on the subset (paired 95 % interval -3.5 to +3.5 points). Wormhole
+runs the unfused form.
 
 One deliberate difference from upstream: where upstream keeps at most 32 neighbours per ligand
 atom, this port keeps every neighbour inside the radius, because the subset upstream's cap keeps
