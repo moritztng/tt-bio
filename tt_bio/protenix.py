@@ -33,6 +33,7 @@ import sys
 import torch
 import ttnn
 
+from . import account_state
 from . import protenix_weights as PW
 from . import hostlane
 from .envflags import env_flag
@@ -324,6 +325,14 @@ TRIATT_Q10_WH = frozenset({"triatt_q10"})
 # every interval covers 0 bar pLDDT -0.0006 (fast) / -0.0001 (normal). Same folds, 1000 MHz: median -0.72 s fast,
 # -0.64 s normal, 33 of 33 warm pairs faster in each mode.
 APB_SDPA_WH = frozenset({"apb_sdpa", "apb_qkvf"})
+# PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head contraction
+# (tt_bio/pwa_heads.py; the Boltz-2 Wormhole sets carry the float64 evidence). Wormhole 512-token grades vs the shipped
+# Protenix-v2 Wormhole set of each mode, 44 paired folds over 4 seeds (spd-m-protenix-9 acc6, 2026-11-29), PASS: normal
+# top pose median 0.156 A (1.317 A floor), ipTM -0.0044 [-0.0090, -0.0004], docking 36 -> 36; fast 0.531 A (1.414 A
+# floor), ipTM +0.0034 [-0.0047, +0.0158], docking 36 -> 36. Deep-MSA cell (c730 x 9,947 rows, 5 samples, 1000 MHz,
+# 3 warm pairs): normal 186.80 -> 184.12 s, fast 157.84 -> 156.24 s. Not in mode_levers yet: the 2048 x 16,384 ceiling leg
+# has not completed with it (TT_BIO_LEVERS=+pwa_heads turns it on).
+PWA_HEADS_WH = frozenset({"pwa_heads"})
 # Protenix-v2's Blackhole --fast takes the same pair-biased read plus apb_ln, the LayerNorm fused into the bias projection
 # that normal mode already runs (TRIATT_LN). Blackhole 512-token fast grade vs the shipped Protenix-v2 Blackhole fast
 # set, the three as one stack, 44 paired folds over 4 seeds (spd-m-protenix-8 gs, 2026-11-28), PASS: same-seed top pose
@@ -1682,6 +1691,7 @@ class DiffusionModule(_KeyedWeights):
         diffusion_fp32: explicit override; None falls back to PROTENIX_DIFFUSION_FP32_DEVICE."""
         import torch.nn.functional as F  # noqa: F401  (used in DiT)
         self._w = dict(diffusion_state_dict)
+        account_state.register(self._release_trace)   # its input buffers hold the last fold's coordinates
         self.dev = device
         self.compute_kernel_config = compute_kernel_config
         self._diffusion_fp32 = (env_flag("PROTENIX_DIFFUSION_FP32_DEVICE", True)
