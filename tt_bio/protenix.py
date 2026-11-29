@@ -324,6 +324,13 @@ TRIATT_Q10_WH = frozenset({"triatt_q10"})
 # every interval covers 0 bar pLDDT -0.0006 (fast) / -0.0001 (normal). Same folds, 1000 MHz: median -0.72 s fast,
 # -0.64 s normal, 33 of 33 warm pairs faster in each mode.
 APB_SDPA_WH = frozenset({"apb_sdpa", "apb_qkvf"})
+# PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head contraction
+# (tt_bio/pwa_heads.py; the Boltz-2 Wormhole sets carry the float64 evidence). Wormhole 512-token grades vs the shipped
+# Protenix-v2 Wormhole set of each mode, 44 paired folds over 4 seeds (spd-m-protenix-9 acc6, 2026-11-29), PASS: normal
+# top pose median 0.156 A (1.317 A floor), ipTM -0.0044 [-0.0090, -0.0004], docking 36 -> 36; fast 0.531 A (1.414 A
+# floor), ipTM +0.0034 [-0.0047, +0.0158], docking 36 -> 36. Deep-MSA cell (c730 x 9,947 rows, 5 samples, 1000 MHz,
+# 3 warm pairs): normal 186.80 -> 184.12 s, fast 157.84 -> 156.24 s.
+PWA_HEADS_WH = frozenset({"pwa_heads"})
 # Protenix-v2's Blackhole --fast takes the same pair-biased read plus apb_ln, the LayerNorm fused into the bias projection
 # that normal mode already runs (TRIATT_LN). Blackhole 512-token fast grade vs the shipped Protenix-v2 Blackhole fast
 # set, the three as one stack, 44 paired folds over 4 seeds (spd-m-protenix-8 gs, 2026-11-28), PASS: same-seed top pose
@@ -466,7 +473,7 @@ def _gated_residual(res, x, gate):
 def mode_levers(state_dict):
     """The mode's lever set for a Protenix checkpoint: `FAST_LEVERS` under --fast, else `NORMAL_LEVERS`,
     plus `T2_TAIL`, `WS_CHAIN` and `QSPLIT_NORMAL` for Protenix-v2 (c_z 256), the one width their normal grades cover; Wormhole --fast takes
-    `WH_FAST_LEVERS`, and Wormhole adds `TRIATT_LN`, `DIT_MM_WH`, `TRIATT_Q10_WH`, `X8_WH` and `APB_SDPA_WH` to both Protenix-v2 modes and `WS_FAST`, `TRIATT_LN_B8_FAST`, `GIN_W8_FAST`, `T1W8_FAST`,
+    `WH_FAST_LEVERS`, and Wormhole adds `TRIATT_LN`, `DIT_MM_WH`, `TRIATT_Q10_WH`, `X8_WH`, `APB_SDPA_WH` and `PWA_HEADS_WH` to both Protenix-v2 modes and `WS_FAST`, `TRIATT_LN_B8_FAST`, `GIN_W8_FAST`, `T1W8_FAST`,
     `OPM_B8CFG_FAST`, `WH_PAIR_FAST` to its --fast and `WH_V2_NORMAL`, `WH_PAIR_NORMAL` to its normal mode; Blackhole adds `BH_V2_FAST` and `APB_BH_FAST` to Protenix-v2's --fast and `BH_V2_NORMAL`, `BH_PAIR_NORMAL` to its normal mode, which drops `BH_NORMAL_DROP`. Protenix-v2 takes `BRES_NORMAL`, `TRIATT_LN` and `WS_RESID_NORMAL` in normal mode, `SHOIST_FAST` and `DIT_SEAM_FAST` under --fast and `T1_PSIG` and `TRIATT_K1` in both modes on both chips.
     Mol-1 (pair widths 448 and 320) adds `WIDE_NORMAL` to its normal mode, plus `MOL1_BH` on Blackhole and `MOL1_WH` on Wormhole;
     its --fast is that normal set plus `MOL1_BH_FAST` or `MOL1_WH_FAST`."""
@@ -477,7 +484,7 @@ def mode_levers(state_dict):
     # graded at: Mol-1 (448 and 320) takes WIDE_NORMAL in normal mode, and the trimul set graded on each chip.
     ws = WIDE_NORMAL if widths and widths <= WS_NORMAL_WIDTHS and not v2 else frozenset()
     m1 = (MOL1_WH if wh else MOL1_BH) if ws and 448 in widths else frozenset()
-    wh_both = TRIATT_LN | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | APB_SDPA_WH if v2 and wh else frozenset()
+    wh_both = TRIATT_LN | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | APB_SDPA_WH | PWA_HEADS_WH if v2 and wh else frozenset()
     wh_v2 = WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST
     fast = WH_FAST_LEVERS | wh_both | (wh_v2 if v2 else frozenset()) if wh else FAST_LEVERS | (BH_V2_FAST | APB_BH_FAST if v2 else frozenset())
     if m1:
