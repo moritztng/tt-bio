@@ -90,7 +90,8 @@ The Mol-1, BindCraft 2 and RFD4-Proteina rows come instead from the PNR cell fil
 `~/.coworker/state/pnr/TT-CELLS.json` and `GPU-CELLS.json`, through `python3 perf/pnr/cells_to_page.py
 --gate <release gate dir> [--rows ...] --write`, which refuses a cell under 5 runs, below 1200 MHz AICLK, or
 whose GPU arm is not the fastest one measured 5 times. A design cell is seconds per design: wall time
-divided by designs. RFD4-Proteina runs each processor at its own best batch, so its cells carry a `batch`
+divided by designs. RFD4-Proteina runs the Tenstorrent side at its best batch and takes its GPU cells from the table NVIDIA publishes
+for its NIM (`"ref": "nim"`, batch 4, stated in `provenance`), so its cells carry a `batch`
 and the page prints it. `python3 perf/pnr/per_dollar.py` prints each row's Galaxy vs DGX B200 ratio.
 
 Every Tenstorrent cell states which parity it holds in `parity`, and Methods lists them:
