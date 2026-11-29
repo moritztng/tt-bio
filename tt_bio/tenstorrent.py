@@ -8846,6 +8846,36 @@ def program_cache_for(shapes, dev=None) -> None:
     elif shapes is None or shapes != _PROGRAM_CACHE_SHAPES[0]:
         _clear_programs(dev or get_device())
     _PROGRAM_CACHE_SHAPES[0] = shapes
+    settle_shape_keyed()
+
+
+def _resettled(v):
+    """`v` with every device tensor in it re-uploaded: same bytes, at the lowest free DRAM address."""
+    if isinstance(v, ttnn.Tensor):
+        dev, host = v.device(), v.cpu()
+        ttnn.deallocate(v)
+        return host.to(dev)
+    if isinstance(v, (list, tuple)):
+        return type(v)(_resettled(x) for x in v)
+    return v
+
+
+def settle_shape_keyed() -> int:
+    """Move the weight copies the last fold built on first use down beside the weights; how many sets.
+
+    A triangle multiplication builds its in-projection copy for a chunk width the first time a call
+    asks for it, which is mid-trunk, so the allocator puts it in the first hole above whatever
+    activations are live. It then stays there. Boltz-2 at 1920 tokens on a Wormhole chip left 516
+    tensors of 128 x 128 at 183, 223, 298 and 449 MiB of every 1024 MiB bank: 1.5 MiB in all, and the
+    second fold in the process started with 350 MiB largest free where the first had 691, and was
+    refused 150 MiB (state/spd-b2ceil.md). Between folds nothing else is live, so a re-upload lands
+    each copy at the bottom of the heap, once; a settled copy is not touched again.
+
+    Skipped on a device with a trace region: a captured trace has the old addresses baked in.
+    """
+    if _trace_region_size:
+        return 0
+    return sum(t.settle_width_variants() for t in list(_TRIMULS))
 
 
 def _clear_programs(dev) -> None:
@@ -10867,6 +10897,7 @@ class TriangleMultiplication(Module):
         self._gp_gout_cache: dict[tuple[int, int], ttnn.Tensor] = {}
         self._gp_gated_cache: dict = {}
         self._t1_w = {}       # trimul_t1w8 -> T1's (wpT, wgT, bfp8 g_out or None), built on first use
+        self._settled: set = set()   # (cache, key) of the copies `settle_width_variants` has moved
         _TRIMULS.add(self)
         # The in-projection as device leaves, set only by `train_in_proj`. Inference never
         # sets them and reads the caches above.
@@ -10907,6 +10938,16 @@ class TriangleMultiplication(Module):
         needs from the host weights."""
         for c in self.width_variants():
             c.clear()
+        self._settled.clear()
+
+    def settle_width_variants(self) -> int:
+        """Re-upload every lazily built copy not yet settled (`settle_shape_keyed`); how many."""
+        fresh = [(i, c, k) for i, c in enumerate((*self.width_variants(), self._t1_w))
+                 for k in c if (i, k) not in self._settled]
+        for i, c, k in fresh:
+            c[k] = _resettled(c[k])
+            self._settled.add((i, k))
+        return len(fresh)
 
     def _gp_in_chunks(self, C: int, group: int = 1) -> list[ttnn.Tensor]:
         """Fused [g_a | g_b | p_a | p_b] input weights, `group` consecutive chunks per weight.
