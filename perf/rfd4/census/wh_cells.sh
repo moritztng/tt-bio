@@ -23,3 +23,9 @@ bt() { mk "$1" "b$3${4:+l$4}-$2" 90 "$5" "$2 tokens batch $3${4:+ lanes of $4}, 
 hs 01 352 1500; bt 02 352 4 "" 2400; bt 03 352 4 1 2400
 hs 04 128 900; hs 05 256 1200; hs 06 512 2400
 bt 07 128 4 "" 1200; bt 08 256 4 "" 1800; bt 09 512 4 1 3600
+# Second set, the batch floor rfn-batchserve asked for: the widths a prod worker runs at 352 (auto_width 2), and where
+# a batch stops being nearly free (128 at 2/8/16, 192 and 224 alone and at 4). Short caps: 352 at width 4 in one call
+# ran 40 min without a warm batch.
+bt 10 352 2 "" 900; bt 11 352 4 2 1200
+bt 12 128 2 "" 900; bt 13 128 8 "" 900; bt 14 128 16 "" 900
+hs 15 192 900; bt 16 192 4 "" 900; hs 17 224 900; bt 18 224 4 "" 900
