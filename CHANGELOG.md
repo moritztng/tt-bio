@@ -10,8 +10,9 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
   on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
   24.68 to 22.90 s in normal mode and from 23.21 to 21.29 s with `--fast`. Accuracy grades pass in both modes and
-  the 1920-token ceiling still folds. Protenix-v2 can opt in with `TT_BIO_LEVERS=+pwa_heads`; see
-  `docs/tuning-flags.md`.
+  the 1920-token ceiling still folds. Protenix-v2 on Wormhole takes it in both modes too: about 1 % on a deep-MSA
+  fold (730 tokens, 9,947 rows: 186.80 to 184.12 s normal, 157.84 to 156.24 s with `--fast`), grades pass and the
+  2048-token ceiling still folds. See `docs/tuning-flags.md`.
 - **A host that serves several accounts from one worker can have the engine drop what it kept of the last
   input.** Some models keep state from one run for the next (RFD4-Proteina keeps a design's pair constant, on
   the host and on the card, for the next design of the same input). `tt_bio.account_state.drop_all()` frees
