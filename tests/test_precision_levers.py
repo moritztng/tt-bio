@@ -281,7 +281,7 @@ def test_protenix_family_normal_set():
 
     assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "trimul_t1_c512", "apb_cat", "dit_z16", "dit_mask16", "dit_qbox", "dit_qkvf", "dit_rec_k"} | WH_S2 and DDE <= set(T.LEVERS) | T.UNGRADED_LEVERS
     assert WH_S2 == {"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"} and WH_S2 - {"dit_kc"} <= BH_DIT
-    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16", "dit_kc"}) | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc", "triatt_tail_t_pipe"} | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM
+    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16", "dit_kc"}) | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"} | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM
     assert BH_S3 == {"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_groups", "ws_hsplit"}
     assert BH_S5 == BH_S3 | {"small_mm"}
     assert BH_S6 == BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32"}
@@ -299,7 +299,7 @@ def test_protenix_v2_normal_takes_t2_tail(monkeypatch):
     import torch
     from tt_bio.protenix import (BH_NORMAL_DROP, BH_PAIR_NORMAL, BH_V2_FAST, BH_V2_NORMAL, BRES_NORMAL, DIT_SEAM_FAST, FAST_LEVERS, GIN_W8_FAST, NORMAL_LEVERS, OPM_B8CFG_FAST, QSPLIT_NORMAL, T1W8_FAST, WH_PAIR_FAST, WH_PAIR_NORMAL,
                                  T2_TAIL, SHOIST_FAST, DIT_MM_WH, T1_PSIG, TRIATT_Q10_WH, TRIATT_K1, TRIATT_LN, TRIATT_LN_B8_FAST, WH_V2_NORMAL, WS_CHAIN, WS_FAST, WS_RESID_NORMAL,
-                                 WS_NORMAL, X8_WH, APB_SDPA_WH, mode_levers)
+                                 WS_NORMAL, X8_WH, APB_BH_FAST, APB_SDPA_WH, mode_levers)
 
     def ck(c_z):
         return {"layernorm_z_cycle.weight": torch.zeros(c_z)}
@@ -319,7 +319,7 @@ def test_protenix_v2_normal_takes_t2_tail(monkeypatch):
     assert mode_levers(ck(128)) == NORMAL_LEVERS
     monkeypatch.setattr(T, "_FAST_MODE", True)
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
-    assert mode_levers(ck(256)) == FAST_LEVERS | BH_V2_FAST | SHOIST_FAST | DIT_SEAM_FAST | T1_PSIG | TRIATT_K1
+    assert mode_levers(ck(256)) == FAST_LEVERS | BH_V2_FAST | APB_BH_FAST | SHOIST_FAST | DIT_SEAM_FAST | T1_PSIG | TRIATT_K1
     assert mode_levers(ck(128)) == FAST_LEVERS
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
     assert (mode_levers(ck(256)) == FAST_LEVERS - {"trimul_t1_c256"} | TRIATT_LN | TRIATT_K1 | WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST

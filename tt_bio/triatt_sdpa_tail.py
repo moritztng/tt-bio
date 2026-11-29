@@ -42,6 +42,9 @@ TAIL_ABL = 0
 # Optional bench overrides (0 = auto: z^T R=16 up to 512 and 8 above; k_buf=2 on plain / <=512, 1 on 1024 z^T)
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
+# Largest S the lever serves. At 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
+# of the fold than this kernel does (state/kestrel/WC/ZPASS.md), so the site falls through to it.
+MAX_S = 512
 # Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
 GATE_PACK_THREAD_EN = True
 _UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
@@ -275,7 +278,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         "QK_MASK_PRELOAD": "1",
     }
     reader_defs = dict(common_defs)
-    reader_defs["FAST_READ_BARRIER"] = "64"
+    reader_defs["TRIATT_FAST_READ"] = "1"
     if rows is not None:
         reader_defs["QKV_PITCH_T"] = "1"
     chained = q_pf > 1
@@ -382,7 +385,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         return None
     B, H, S_raw, DH = (int(d) for d in q.shape)
     S = int(rows) if rows is not None else S_raw
-    if H != 16 or DH != 32 or plan_chunks(S, B) is None:
+    if H != 16 or DH != 32 or S > MAX_S or plan_chunks(S, B) is None:
         STATS[1] += 1
         return None
     if int(wo.shape[-2]) != 512 or int(wo.shape[-1]) != 512:

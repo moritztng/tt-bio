@@ -25,7 +25,9 @@ uint32_t kv_read(const ReaderType&, const uint32_t cb_id, uint32_t, const uint32
 // KV_CHAIN_EVERY_BATCH (`sdpa_generic.build(kv_chain=True)`): the cores of one head's chain walk the
 // same batch range with one q chunk each, so they stay in lockstep and forward K/V for every batch,
 // not only the chain's own one. Triangle attention batches the pair rows (B = S per head).
-#ifdef KV_CHAIN_EVERY_BATCH
+#if defined(TRIATT_LINEAR_WORK) && defined(KV_CHAIN_EVERY_BATCH)
+#define CHAIN_MATCH true
+#elif defined(KV_CHAIN_EVERY_BATCH)
 #define CHAIN_MATCH (nq == chain_head)
 #else
 #define CHAIN_MATCH (nb == chain_batch && nq == chain_head)
@@ -277,8 +279,10 @@ void kernel_main() {
     constexpr uint32_t q_num_subblocks = Sq_chunk_t / qk_subblock_h;
     constexpr bool use_q_subblock_push = (q_num_subblocks > 1);
 
-#ifdef FAST_READ_BARRIER
-    constexpr uint32_t barrier_threshold = FAST_READ_BARRIER;
+#ifdef TRIATT_FAST_READ
+    // BH 110-core get_barrier_read_threshold() truncates to 2 tiles, serializing K/V into 8-16 barriers.
+    // 64 tiles matches read_chunk_for_forwarding's single-barrier K/V reads while bounding mask preload.
+    constexpr uint32_t barrier_threshold = 64;
 #else
     constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();
 #endif
@@ -358,7 +362,7 @@ void kernel_main() {
             valid_Skt_bound = valid_Skt + chunked_q_chunk_offset * Sq_chunk_t;
         }
 
-#ifdef PERSISTENT_MASK
+#if defined(PERSISTENT_MASK) && !defined(TRIATT_LINEAR_WORK)
     // K2: the mask depends only on (head, q_chunk, k_chunk), and this core owns exactly one of
     // each, so read all PERSISTENT_MASK k-chunk blocks once here and never refill. Blocks are laid
     // out k-chunk-major, so block kc starts at tile kc * mask_chunk_tiles and the compute side
@@ -447,6 +451,63 @@ void kernel_main() {
             }
         }
 #else
+#ifdef TRIATT_LINEAR_WORK
+        (void)local_nh_start;
+        (void)local_nh_end;
+        (void)attention_sink_reader;
+        (void)attention_sink_tile_shape;
+        uint32_t lin_nb = (local_batch_start < local_batch_end) ? (local_batch_start % B) : 0;
+        uint32_t lin_nq = (local_batch_start < local_batch_end) ? (local_batch_start / B) : 0;
+        uint32_t loaded_nq = 0xFFFFFFFF;
+        for (uint32_t lin_u = local_batch_start; lin_u < local_batch_end; ++lin_u) {
+            const uint32_t nb = lin_nb;
+            const uint32_t nq = lin_nq;
+            if (++lin_nb == B) {
+                lin_nb = 0;
+                ++lin_nq;
+            }
+            const uint32_t mask_batch_offset = 0;
+            (void)mask_batch_offset;
+#ifdef PERSISTENT_MASK
+            if (nq != loaded_nq) {
+                constexpr uint32_t persistent_mask_tiles = PERSISTENT_MASK * mask_chunk_tiles;
+                cb_reserve_back(cb_mask_in, persistent_mask_tiles);
+                uint32_t pm_write_ptr = get_write_ptr(cb_mask_in);
+                uint32_t pm_barrier = 0;
+                uint32_t pm_tile = 0;
+                for (uint32_t kc = 0; kc < PERSISTENT_MASK; ++kc) {
+                    uint32_t pm_row_start = local_q_start * Sq_chunk_t * valid_Skt;
+                    if constexpr (!broadcast_provided_mask_heads) {
+                        pm_row_start += nq * valid_Sqt * valid_Skt;
+                    }
+                    for (uint32_t row = 0; row < Sq_chunk_t; ++row) {
+                        const bool q_valid = !use_padded_mask || (local_q_start * Sq_chunk_t + row < valid_Sqt);
+                        for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                            const uint32_t k_tile = kc * Sk_chunk_t + col;
+                            if (q_valid && (!use_padded_mask || k_tile < valid_Skt)) {
+                                noc_async_read_tile(pm_row_start + k_tile, mask_reader, pm_write_ptr);
+                            } else {
+                                fill_neginf_tile<mask_tile_bytes>(cb_mask_in, pm_tile);
+                            }
+                            pm_write_ptr += mask_tile_bytes;
+                            pm_tile++;
+                            if (++pm_barrier == barrier_threshold) {
+                                noc_async_read_barrier();
+                                pm_barrier = 0;
+                            }
+                        }
+                        if (q_valid) {
+                            pm_row_start += valid_Skt;
+                        }
+                    }
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_mask_in, persistent_mask_tiles);
+                loaded_nq = nq;
+            }
+#endif
+            {
+#else
         for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
             if constexpr (is_chunked) {
                 // Chunked means that we have paged attention
@@ -489,6 +550,7 @@ void kernel_main() {
 
                     cb_push_back(cb_attention_sink, Sq_chunk_t);
                 }
+#endif
                 for (uint32_t q_iter = 0; q_iter < q_chunks_per_core; ++q_iter) {
                     /*
                     Read a chunk of Q. BALANCED_Q_PARALLEL evenly distributes Q chunks
@@ -714,6 +776,32 @@ void kernel_main() {
                         // when NOC writes are in-flight).
                         if constexpr (use_q_subblock_push) {
                             if (k_chunk == 0) {
+#ifdef TRIATT_FAST_READ
+                                // Push the first Q subblock so compute starts row 0 immediately, then burst
+                                // the remaining rows in one pipelined read (1 barrier instead of q_num_subblocks-1).
+                                read_q_subblock<q_tile_bytes>(
+                                    q_reader,
+                                    cb_q_in,
+                                    q_read_tile_id,
+                                    0,
+                                    qk_subblock_h,
+                                    q_row_tile_count,
+                                    DHt,
+                                    DHt,
+                                    barrier_threshold);
+                                if constexpr (Sq_chunk_t > qk_subblock_h) {
+                                    read_q_subblock<q_tile_bytes>(
+                                        q_reader,
+                                        cb_q_in,
+                                        q_read_tile_id,
+                                        qk_subblock_h,
+                                        Sq_chunk_t - qk_subblock_h,
+                                        q_row_tile_count,
+                                        DHt,
+                                        DHt,
+                                        barrier_threshold);
+                                }
+#else
                                 for (uint32_t q_sub = 0; q_sub < q_num_subblocks; ++q_sub) {
                                     read_q_subblock<q_tile_bytes>(
                                         q_reader,
@@ -726,6 +814,7 @@ void kernel_main() {
                                         DHt,
                                         barrier_threshold);
                                 }
+#endif
                             }
                         }
 

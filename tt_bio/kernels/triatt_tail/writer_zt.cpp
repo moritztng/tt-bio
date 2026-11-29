@@ -13,6 +13,9 @@
 // belongs to one unit, so units that share a tile (R < 32) never write each other's rows. A copy: the values
 // written are compute's, bit for bit.
 #include "api/dataflow/dataflow_api.h"
+#ifndef TAIL_ABL
+#define TAIL_ABL 0   // bench-only stage skips (triatt_qkv.TAIL_ABL), 0 in production
+#endif
 
 void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
@@ -38,7 +41,7 @@ void kernel_main() {
             const uint32_t row = ((bg * R + r) * St + st) * Nt;
             cb_reserve_back(z_cb, Nt);
             uint32_t zp = get_write_ptr(z_cb);
-            for (uint32_t n = 0; n < Nt; ++n, zp += tb) noc_async_read_page(row + n, z, zp);
+            for (uint32_t n = 0; n < Nt && !(TAIL_ABL & 32); ++n, zp += tb) noc_async_read_page(row + n, z, zp);
             noc_async_read_barrier();
             cb_push_back(z_cb, Nt);
         }
@@ -47,12 +50,12 @@ void kernel_main() {
         uint32_t sp = stage;
         for (uint32_t r = 0; r < R; ++r) {
             const uint32_t row = ((bg * R + r) * St + st) * Nt;
-            for (uint32_t n = 0; n < Nt; ++n, sp += tb) noc_async_write_page(row + n, z, sp);
+            for (uint32_t n = 0; n < Nt && !(TAIL_ABL & 4); ++n, sp += tb) noc_async_write_page(row + n, z, sp);
         }
         for (uint32_t n = 0; n < Nt; ++n) {
             cb_reserve_back(t_cb, 32);
             const uint32_t slot = get_write_ptr(t_cb);
-            for (uint32_t r = 0; r < R; ++r) {
+            for (uint32_t r = 0; r < R && !(TAIL_ABL & 64); ++r) {
                 const uint32_t src_tile = stage + (r * Nt + n) * tb, rr = r0 + r;
                 const uint32_t dst_row = ((rr >> 4) * 2) * FACE + (rr & 15) * ROW;
                 for (uint32_t q = 0; q < 32; ++q) {
@@ -64,7 +67,7 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             uint32_t l1 = slot;
-            for (uint32_t q = 0; q < 32; ++q, l1 += tb) {
+            for (uint32_t q = 0; q < 32 && !(TAIL_ABL & 4); ++q, l1 += tb) {
                 const uint64_t far = zt.get_noc_addr(((st * 32 + q) * Bt + bt) * Nt + n);
                 if constexpr (SEG == 0) {
                     noc_async_write(l1, far, 4 * FACE);

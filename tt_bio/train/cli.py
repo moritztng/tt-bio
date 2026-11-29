@@ -54,11 +54,19 @@ RECIPE_NAMES = ("default",)
 # duplicated, and pinned by the same test: validating `--train` must not import the tape.
 TRAIN_MODES = ("adapters", "weights")
 
-#: Models with a shipped featuriser, so `tt-bio train` can read their data. Pinned equal to
-#: `catalogue.SHIPPED` by a test; kept literal so `--help` imports nothing.
-TRAINABLE = ("openfold3",)
+#: Models `tt-bio train` can read data for. `catalogue.SHIPPED` plus the models whose step is
+#: their own (`OWN_STEP`); pinned equal to that union by a test, and kept literal so `--help`
+#: imports nothing.
+TRAINABLE = ("openfold3", "rfd4")
 
-__all__ = ["train", "ADAPTABLE", "TRAINABLE", "RECIPE_NAMES", "TRAIN_MODES", "WEIGHTS_ONLY"]
+#: Models whose training step is not `train.loop`'s, with the module that runs it. RFD4 picks a
+#: winner among k noise candidates grad-off and trains only the winner's last recycle, so the
+#: step body is `train.rfd4_run`; everything around it (folds, optimizer, checkpointer,
+#: data-parallel axis, gradient coverage) is the shared stack, which is what G6 asks for.
+OWN_STEP = {"rfd4": "tt_bio.train.rfd4_tier0"}
+
+__all__ = ["train", "ADAPTABLE", "TRAINABLE", "OWN_STEP", "RECIPE_NAMES", "TRAIN_MODES",
+           "WEIGHTS_ONLY"]
 
 
 def _echo_objectives(ctx, param, value):
@@ -76,9 +84,10 @@ def _echo_objectives(ctx, param, value):
 def _chips(ctx, param, value):
     """`--chips` as a count or as the chips themselves. A flag either way, so `--dry-run` decides.
 
-    A count is the first N chips, which is the right default on an idle box and the wrong one on
-    every shared box: chip 0 is routinely the busy one, and a count gives no way to say so. The
-    list form takes tt-smi ids, which are NOT `/dev/tenstorrent` node numbers -- the mesh takes
+    A count takes N chips spread across the box's PCIe root complexes (`launcher.spread`): the
+    first N on a QuietBox, 0,1,8,9,16,17,24,25 for eight on a Galaxy. That is the right default
+    on an idle box and the wrong one on a shared box, where a count gives no way to avoid the
+    busy chips. The list form takes tt-smi ids, which are NOT `/dev/tenstorrent` node numbers -- the mesh takes
     the same ids, and the launcher reads back which node each rank actually got.
     """
     if isinstance(value, (tuple, list)):
@@ -91,7 +100,8 @@ def _chips(ctx, param, value):
             n = int(text)
             if n < 1:
                 raise ValueError
-            ids = tuple(range(n))
+            from .launcher import spread
+            ids = spread(n)
     except ValueError:
         raise click.BadParameter(f"{value!r}; pass a count like 2 or chips like 0,2",
                                  param_hint="--chips") from None
@@ -191,8 +201,8 @@ def _expert(*a, **kw):
 @click.option("--checkpoint-every", default=100, show_default=True, type=int,
               help="Steps between checkpoints. The last step is always saved.")
 @click.option("--tokens", default=None, type=int,
-              help="Crop size in tokens. Default: the model's first training stage, 384 for "
-                   "OpenFold3.")
+              help="Crop size in tokens. Default: the model's first training stage (384 for "
+                   "OpenFold3, 256 for RFD4).")
 @click.option("--seed", default=0, show_default=True, type=int,
               help="Fixes the sample order and the crops.")
 @click.option("--help-all", is_flag=True, is_eager=True, expose_value=False,
@@ -202,6 +212,16 @@ def _expert(*a, **kw):
               "reference many times slower. --device-ops keeps them on the device, which "
               "clears the same accuracy bar. Neither: the device path, unless the crop fits "
               "only with --exact.")
+@_expert("--resident/--no-resident", default=None,
+         help="Keep weights, masters and optimizer state on device (RFD4). Default: on on "
+              "Blackhole with Muon; --no-resident uses the host optimizer.")
+@_expert("--optimizer", "optimizer", type=click.Choice(("muon", "adamw")), default=None,
+         help="Optimizer for RFD4 (default: muon). Passing adamw falls back to the host "
+              "optimizer without --resident.")
+@_expert("--mesh", default=None,
+         help="Blackhole Galaxy Ethernet SPMD mesh for RFD4: 1x4, 2x4, 4x4 or 8x4 "
+              "(implies --resident). Auto-selected on a Blackhole Galaxy when --chips matches "
+              "a Galaxy mesh.")
 @_expert("--objective", default="af3", show_default=True,
          help="A named objective row. `--list-objectives` prints them.")
 @_expert("--recipe", default="default", show_default=True,
@@ -220,17 +240,20 @@ def _expert(*a, **kw):
          help="Print a Tier-1 body as Tier-2 source and exit.")
 @_expert("--list-objectives", is_flag=True, is_eager=True, expose_value=False,
          callback=_echo_objectives, help="Print the objective rows and exit.")
-def train(data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warmup_steps,
-          checkpoint_every, tokens, seed, train_mode, exact, objective, recipe, rank, alpha,
-          targets):
+@click.pass_context
+def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warmup_steps,
+          checkpoint_every, tokens, seed, train_mode, exact, resident, optimizer, mesh,
+          objective, recipe, rank, alpha, targets):
     """Train a model on the chips of this machine.
 
     \b
         tt-bio train --model openfold3
         tt-bio train data/ --model openfold3
         tt-bio train data/ --model openfold3 --steps 1000 --chips 4
+        tt-bio train batches/ --model rfd4 --steps 2000 --chips 4
 
-    DATA for OpenFold3 is upstream's training-set directory (pdb_training_set/ plus a
+    DATA for RFD4 is required: a directory of training batches, as
+    perf/r4t/loss_parity_reference.py dumps them. DATA for OpenFold3 is upstream's training-set directory (pdb_training_set/ plus a
     training_cache*.json). Without DATA the run fetches upstream's 8-structure sample
     (73 MB) and trains on that. The run writes OUT/status.json, whose `status` is running,
     succeeded or failed, and OUT/progress.jsonl, one JSON line per step. Run the same
@@ -244,6 +267,29 @@ def train(data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warm
                                "openfold3`")
     if train_mode == "adapters" and model in WEIGHTS_ONLY:
         raise click.UsageError(WEIGHTS_ONLY[model])
+
+    typed = {n for n in ctx.params
+             if (src := ctx.get_parameter_source(n)) is not None
+             and src.name != "DEFAULT"}
+
+    rfd4_opt, rfd4_resident, rfd4_mesh = None, None, None
+    if model in OWN_STEP:
+        from .rfd4_tier0 import refuse_unhonoured, resolve_execution
+        # Before dry-run and before anything is written: a flag the step does not honour or an
+        # invalid mesh/chip combination is refused even on `--dry-run`, leaving no run dir.
+        refuse_unhonoured(typed)
+        chip_ids, rfd4_opt, rfd4_resident, rfd4_mesh = resolve_execution(
+            chip_ids=chip_ids, chips_typed="chip_ids" in typed,
+            resident=resident, optimizer=optimizer, mesh=mesh)
+    else:
+        for name, flag in (("resident", "--resident/--no-resident"),
+                           ("optimizer", "--optimizer"),
+                           ("mesh", "--mesh")):
+            if name in typed:
+                raise click.UsageError(
+                    f"{flag} is only supported for --model rfd4, not --model {model}. "
+                    f"Drop the flag.")
+
     chips = len(chip_ids)
     global_batch = chips if global_batch is None else global_batch
     out_dir = Path(out_dir or Path("runs") / model)
@@ -269,6 +315,32 @@ def train(data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warm
         raise click.ClickException("refusing to start on a configuration measured not to "
                                    "fit. Lower --tokens")
     if dry_run:
+        return
+
+    if model in OWN_STEP:
+        import os
+        from .rfd4_tier0 import batches, train_rfd4
+        files = batches(data)
+        if rfd4_mesh is None and len(chip_ids) == 1 and chip_ids[0] != 0:
+            os.environ["TT_VISIBLE_DEVICES"] = str(chip_ids[0])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        status = _Status(out_dir)
+        config = {"model": model, "data": str(Path(data).resolve()),
+                  "train": train_mode, "global_batch": global_batch, "tokens": crop,
+                  "optimizer": rfd4_opt, "resident": rfd4_resident, "mesh": rfd4_mesh}
+        status.claim(config, chips=list(chip_ids))
+        try:
+            train_rfd4(files=files, out_dir=out_dir, steps=steps, chip_ids=chip_ids,
+                       checkpoint_every=checkpoint_every, tokens=tokens, status=status,
+                       resident=rfd4_resident, optimizer=rfd4_opt, mesh=rfd4_mesh)
+        except Exception as exc:                                       # noqa: BLE001
+            status.fail(exc)
+            raise
+        last = status.read()
+        click.echo(f"trained {last.get('step')} steps, loss {last.get('loss')}")
+        status.update(status="succeeded",
+                      latest=str(_latest_file(out_dir, chip_ids, mesh=rfd4_mesh) or ""))
+        click.echo(f"wrote {status.path}")
         return
 
     from . import launcher
@@ -316,7 +388,7 @@ def train(data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warm
 
 
 #: The crop a run uses when --tokens is not given: each model's first training stage.
-_DEFAULT_CROP = {"openfold3": 384}
+_DEFAULT_CROP = {"openfold3": 384, "rfd4": 256}
 
 
 class _Status:
@@ -418,6 +490,11 @@ class _Status:
                     dp=_dp_summary(run.dp), weights=self.weights,
                     checkpoint=str(best["path"]) if best else None,
                     latest=str(latest) if latest else None, record=str(self.dir / "run.json"))
+
+
+def _latest_file(out_dir, chip_ids, mesh=None):
+    from .rfd4_tier0 import latest_checkpoint
+    return latest_checkpoint(out_dir, chip_ids, mesh=mesh)
 
 
 def _dp_summary(dp):

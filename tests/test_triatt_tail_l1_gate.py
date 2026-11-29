@@ -32,3 +32,21 @@ def test_gate_reads_free_l1(monkeypatch, free, ok):
     o, g = _t([1, 16, S, 32]), _t([1, 16, S + 32, 32])   # g head-pitched, as triatt_ln writes it
     w = _t([512, 512])
     assert Q._tail_ok(o, g, w, None) is ok
+
+
+@pytest.mark.parametrize("S,zt,ok", [
+    (256, 0, True), (512, 0, True), (1024, 0, True),   # plain start and end stay on at every N
+    (512, 16, True), (1024, 16, False),                # startzt gated off above 512*512 rows
+])
+def test_tail_pg_gate(monkeypatch, S, zt, ok):
+    import tt_bio.tenstorrent as T
+    monkeypatch.setattr(T, "arch_name", lambda: "blackhole")
+    o, g, w = _t([S, 16, S, 32]), _t([S, 16, S + 32, 32]), _t([512, 512])
+    with T.levers(frozenset()):
+        assert Q._tail_pg(o, g, w, None, zt_rows=zt) is False
+    with T.levers(frozenset({"triatt_tail_pg"})):
+        assert Q._tail_pg(o, g, w, None, zt_rows=zt) is ok
+        assert Q._tail_pg(_t([S, 16, S, 32]), _t([S, 16, S + 32, 32]), _t([512, 128]), None) is False  # kt > 2*nt
+    monkeypatch.setattr(T, "arch_name", lambda: "wormhole")
+    with T.levers(frozenset({"triatt_tail_pg"})):
+        assert Q._tail_pg(o, g, w, None, zt_rows=0) is False

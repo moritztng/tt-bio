@@ -132,6 +132,7 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--zt", action="store_true", help="z^T output arms instead of the plain stage arms")
     args = ap.parse_args()
+    ST.MAX_S = 1024  # the bench times the kernel at every size, the site serves it up to 512
     card = int(os.environ.get("TT_VISIBLE_DEVICES", "0").split(",")[0])
     dev = TT.get_device()
     levers = TT.model_levers(opendde.BH_NORMAL_LEVERS)

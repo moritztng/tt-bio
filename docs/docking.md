@@ -17,16 +17,24 @@ run, no noise on the final step.
 
 A receptor above 3000 residues is refused, as upstream refuses it, before any weights load.
 Below that the cost is time rather than memory: on one CPU box a 1712-residue receptor docks in
-639 s against 129 s for 87 residues, with peak memory 5.1 GB against 3.3 GB. On a p300 card a
-PoseBusters-sized complex takes 54 s at the default recipe; the first run after a new install
-adds about 70 s of one-off kernel compilation.
+639 s against 129 s for 87 residues, with peak memory 5.1 GB against 3.3 GB. In a 64-ligand
+screen against one receptor, one Blackhole chip docks a ligand in about 25 s at the default
+recipe (1350 MHz); the first run after a new install also compiles its kernels once.
 
-On a host with a Tenstorrent card `tt-bio dock` pins a card and runs the score network's
-convolutions on it; with no card both networks run on host torch, so a dock never requires
-one. The confidence network stays on the host either way. The score network is graded
-against upstream's own at PCC 0.9999999999984 or better on every output, over three complexes
-at five points of the schedule. `--no_model` still runs upstream's randomized seed-conformer
+On a host with a Tenstorrent card `tt-bio dock` pins a card and runs the convolutions of both
+networks on it; with no card both run on host torch, so a dock never requires one. The score
+network is graded against upstream's own at PCC 0.9999999999984 or better on every output, over
+three complexes at five points of the schedule. The confidence network on the card orders the
+poses exactly as upstream's does on every complex graded (same top pose, same full ranking,
+scores at PCC 0.99998), and scores ten poses in 0.54 s against 1.54 s on host torch. `--no_model` still runs upstream's randomized seed-conformer
 baseline, which needs no checkpoint.
+
+Docking accuracy matches upstream on the PoseBusters set. With the default recipe the top pose is
+within 2 A of the crystal ligand on 24.1 % of 424 complexes against upstream's 24.5 % (paired
+95 % interval -4.0 to +3.1 points). On an 85-complex subset the card gives the same rate as host
+torch, 24.7 %. On Blackhole the score network's convolutions use a fused kernel by default, about
+3.6x faster per diffusion step, which scored 23.5 % on that subset: one complex of 85 differs,
+inside the interval. Wormhole runs the unfused form.
 
 One deliberate difference from upstream: where upstream keeps at most 32 neighbours per ligand
 atom, this port keeps every neighbour inside the radius, because the subset upstream's cap keeps
@@ -86,9 +94,13 @@ In a screen one bad ligand does not stop the run. The failures land in `failures
 the error for each, and `--limit_failures` (default 5) decides when to give up. A single
 complex on the command line fails immediately instead, with the reason.
 
-A pose whose coordinates go non-finite during sampling is kept at its last finite position,
-logged with a warning and given a confidence of -1000, so it ranks last instead of above a
-real pose. The complex itself only fails if every one of its poses does.
+Occasionally one sample of a complex cannot be advanced: the score network returns a
+non-finite number, or a finite one far beyond anything the noise schedule can produce. That
+sample is stopped where it stood and is not written, so a complex can come back with fewer
+than `--samples_per_complex` poses. The ranks stay contiguous. `tt-bio dock` says so on
+stderr and reports the count per complex under `failed_samples` in the JSON it prints. The
+other samples are unaffected, bit for bit. If every sample of a complex fails, the complex
+fails by name and no pose is written for it.
 
 ## Several cards and the fleet
 
