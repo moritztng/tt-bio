@@ -41,6 +41,9 @@ def main():
     ap.add_argument("--seed", type=int, default=1010)
     ap.add_argument("--designs", type=int, default=4, help="the first compiles")
     ap.add_argument("--sync", action="store_true", help="one more design with syncs, for the device times")
+    ap.add_argument("--keep-ab", type=int, default=0, metavar="ROUNDS",
+                    help="after the warm designs, ROUNDS of [rebuilt, prime, kept]: the pair constant built for "
+                         "every design (KEEP_BYTES 0), then twice with keeping on, the second of which reuses it")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
@@ -139,7 +142,13 @@ def main():
     N.FlowNetwork.prepare = timed("prepare_s", net_prepare)
     N.FlowNetwork.complete = timed("complete_s", net_complete)
 
-    def one(i, kind, sync=False):
+    def one(i, kind, sync=False, keep=None):
+        if keep is not None:  # the pair constant: rebuilt for this design, or kept from the last one
+            split = type(g.pair_split)
+            split.KEEP_BYTES = keep_bytes if keep else 0
+            if not keep:
+                g.pair_split._kept = None
+                engine.pair.release()
         acc.clear()
         mark.update(collect=None, sync=sync)
         load0 = os.getloadavg()[0]
@@ -162,8 +171,13 @@ def main():
         log.flush()
         print(json.dumps({k: v for k, v in rec.items() if k != "aiclk"}), flush=True)
 
+    keep_bytes = getattr(type(g.pair_split), "KEEP_BYTES", 0) if g.pair_split is not None else 0
     for i in range(a.designs):
         one(i, "compile" if i == 0 else "warm")
+    for r in range(a.keep_ab):
+        one(r, "rebuilt", keep=False)
+        one(r, "prime", keep=True)
+        one(r, "kept", keep=True)
     if a.sync:
         one(0, "synced", sync=True)
 
