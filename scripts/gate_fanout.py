@@ -273,6 +273,14 @@ LEND_MODE = (LENDING + '{ systemctl is-active -q "japanfold-agent@$USER" || { [ 
              'sed -n \'s/.*"reserved_until": \\([0-9][0-9]*\\).*/RESERVED \\1/p\' ~/japanfold/state/agent/lend/*.lent '
              '2>/dev/null; } || :')
 LEND_READ_S = 300
+#: A feed window that books every card of a box is a timed whole-box run, and the box's CPU is part of its instrument:
+#: release legs on qb2's other cards voided 10 h of a timed whole-box run on 11-29. From QUIET_LEAD_S before such a window to
+#: its end no leg starts on that host, and none starts earlier that is expected to still run then. The feed's
+#: windows.tsv is the one booking record (spd_backfill.py reads it the same way), so a window that slides takes the
+#: quiet with it.
+QUIET_LEAD_S = 900
+QUIET = ("awk -F'\\t' -v n=$(date +%s) -v k=$(ls /dev/tenstorrent 2>/dev/null | grep -c '^[0-9]') "
+         "'k && n<$2 && split($4,c,\",\")>=k {print \"QUIET\", $1, $2}' ~/spd/feed/windows.tsv 2>/dev/null")
 NONE_LENT_S = 1800
 REQUEUED = "requeued"     # run_in_pool's note for an attempt the pool put back after a chip recall
 REQUEUE_GRACE_S = 3       # the pool requeues right after the job exits; give it that long before reading rc
@@ -1037,30 +1045,42 @@ class Host:
     outputs: set = field(default_factory=set)
     # (read at, LEND-AT epoch, pool PAUSEd, lend mode's skip regex, first read with no chip lent, latest reserved_until)
     lend: tuple = (float("-inf"), None, False, None, None, None)
+    quiet: tuple = ()      # (start, end) of each whole-box window not yet over, read with `lend`
 
     def read_lend(self) -> None:
-        """Refresh `lend` from the host's pool at most every LEND_READ_S."""
-        if "pool" not in self.cfg or time.time() - self.lend[0] < LEND_READ_S:
+        """Refresh `lend` from the host's pool and `quiet` from its feed at most every LEND_READ_S."""
+        if time.time() - self.lend[0] < LEND_READ_S:
             return
-        pause = shlex.quote(str(Path(self.cfg["pool"]["queue"]).parent / "PAUSE"))
-        r = self.ssh(f"cat {LEND_AT} 2>/dev/null; echo; test -e {pause} && echo PAUSE; {SERVING_NONE_LENT} && echo NONELENT; "
-                     f"{LEND_MODE}", capture_output=True, timeout=120)
-        if r.returncode in (0, 1):
+        if "pool" not in self.cfg:
+            r = self.ssh(f"{QUIET}; true", capture_output=True, timeout=120)
+            if r.returncode == 0:
+                self.lend = (time.time(),) + self.lend[1:]
+        else:
+            pause = shlex.quote(str(Path(self.cfg["pool"]["queue"]).parent / "PAUSE"))
+            r = self.ssh(f"{QUIET}; cat {LEND_AT} 2>/dev/null; echo; test -e {pause} && echo PAUSE; "
+                         f"{SERVING_NONE_LENT} && echo NONELENT; {LEND_MODE}", capture_output=True, timeout=120)
+            if r.returncode not in (0, 1):
+                return
             lines = r.stdout.splitlines()
             skip = next((ln.split(" ", 1)[1] for ln in lines if ln.startswith("LENDSKIP ")), None)
             reserved = max((int(ln.split()[1]) for ln in lines if ln.startswith("RESERVED ")), default=None)
-            words = [w for ln in lines if not ln.startswith(("LENDSKIP ", "RESERVED ")) for w in ln.split()]
+            words = [w for ln in lines if not ln.startswith(("LENDSKIP ", "RESERVED ", "QUIET ")) for w in ln.split()]
             at = next((int(w) for w in words if w.isdigit()), None)
             now = time.time()
             none = (self.lend[4] or now) if "NONELENT" in words else None
             self.lend = (now, at, "PAUSE" in words, skip, none, reserved)
+        if self.lend[0] > time.time() - LEND_READ_S:    # the read answered
+            self.quiet = tuple((int(a), int(b)) for ln in r.stdout.splitlines() if ln.startswith("QUIET ")
+                               for a, b in [ln.split()[1:3]])
 
     def lent(self, leg: "Leg") -> bool:
-        """True while this host's pool would not start `leg` (from `lend`): paused, no chip lent for NONE_LENT_S,
+        """True while `leg` must not start here: it would reach a whole-box window's quiet (from `quiet`), or the
+        host's pool would not start it (from `lend`): paused, no chip lent for NONE_LENT_S,
         a lend window its cap reaches, or lend mode with the leg's job name in pool.sh's LEND_SKIP and no reserved chip
         whose reservation outlasts the leg's cap."""
         _, at, paused, skip, none, reserved = self.lend
-        return paused or (none is not None and time.time() - none >= NONE_LENT_S) \
+        now = time.time()
+        return any(now + leg.expect_s >= start - QUIET_LEAD_S and now < end for start, end in self.quiet) or paused or (none is not None and time.time() - none >= NONE_LENT_S) \
             or (at is not None and time.time() + leg.budget >= at) \
             or (skip is not None and re.search(skip, leg.tag) is not None
                 and not (reserved is not None and time.time() + leg.expect_s <= reserved))

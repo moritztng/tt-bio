@@ -35,6 +35,12 @@ network does not implement it and is run step by step;
 `tests/test_diffdock_trace.py::test_traced_rollout_matches_untraced` is what says the two
 agree, and it skips until a device network offers this member.
 
+`network.rollout(graph, start, cfg, bounds, noise) -> sampling.Rollout` runs that body eagerly
+and reads once, and `tt-bio dock` calls it when the network has it (`run._roll_out`). It holds
+a pose whose score leaves the schedule the way `sampling.sample` does and reports it failed.
+On a 287k-edge complex at one seed its poses sit 0.59 A median from the stepped rollout
+(`state/dfd/PERF.md` section 17), in 11.8 s where the stepped form takes 17.1 s.
+
 `load` returns the host implementation, `score_model.HostScoreNetwork`, around the released
 v1.1 weights, or with ``DockOptions(device="tt")`` `device.DeviceScoreNetwork`, the same
 weights with every convolution on the card. The dock path above it (graph, ESM-2 embeddings,
