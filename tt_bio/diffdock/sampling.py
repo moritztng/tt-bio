@@ -42,6 +42,7 @@ from torch import Tensor
 
 from tt_bio.diffdock.harmonics import unit
 from tt_bio.diffdock.job import RECIPE
+from tt_bio.diffdock.kabsch import finite_correlation
 
 
 def recipe() -> dict:
@@ -106,6 +107,22 @@ class SigmaBounds:
         """The diffusion coefficient ``sigma * sqrt(2 log(max/min))`` for one head."""
         lo, hi = getattr(self, f"{kind}_sigma_min"), getattr(self, f"{kind}_sigma_max")
         return float(sigma * np.sqrt(2 * np.log(hi / lo)))
+
+    def score_limit(self, kind: str, sigma: float) -> float:
+        """The largest score one head can return at ``sigma`` and still be on the schedule.
+
+        A step's drift is ``g^2 dt score`` and ``g^2 = sigma^2 * 2 log(max/min)``, so it moves
+        the pose by ``2 log(max/min) dt * sigma * (score * sigma)``: ``score * sigma`` is how
+        many sigmas the network says the pose is from the data. The forward process puts a
+        pose a few sigmas out; upstream's own rollouts of the four complexes this was written
+        for peak at 3.6 (tr), 2.0 (rot) and 2.9 (tor). The limit is ``max/min`` sigmas, the
+        schedule's whole dynamic range: even at ``sigma_min`` that is a claim to be further
+        from the data than ``sigma_max``, the widest noise the schedule ever applies. That is
+        190, 52 and 100 for the three heads, and the overflow it exists for (a finite 1e8 to
+        1e18 on one call, `tests/test_diffdock_runaway.py`) is 1e5 times past it or more.
+        """
+        lo, hi = getattr(self, f"{kind}_sigma_min"), getattr(self, f"{kind}_sigma_max")
+        return float(hi / lo / sigma)
 
 
 @dataclass(frozen=True)
@@ -251,19 +268,24 @@ def axis_angle_to_matrix(axis_angle: Tensor) -> Tensor:
 def kabsch_batch(a: Tensor, b: Tensor) -> tuple[Tensor, Tensor]:
     """Upstream's batched Kabsch: the rigid map taking ``a`` onto ``b``, both ``[B, N, 3]``.
 
-    Returns ``(R [B,3,3], t [B,3,1])`` with ``b ~ a @ R.T + t.T``. ``tt_bio.align`` is the
-    shipped fp64 single-pair implementation and stays the one for scoring and output; this one
-    is batched, fp32 and inside the step loop, where it must be upstream's arithmetic.
+    Returns ``(R [B,3,3], t [B,3,1], bad [B])`` with ``b ~ a @ R.T + t.T``. ``tt_bio.align``
+    is the shipped fp64 single-pair implementation and stays the one for scoring and output;
+    this one is batched, fp32 and inside the step loop, where it must be upstream's arithmetic.
+
+    ``bad`` is :func:`~tt_bio.diffdock.kabsch.finite_correlation`'s mask of poses whose
+    correlation matrix overflowed fp32. The SVD is batched and raises on a non-finite input,
+    so those rows are sanitised before the call and reported instead; the rotation returned
+    for them is meaningless and the rollout freezes the pose.
     """
     a, b = a.permute(0, 2, 1), b.permute(0, 2, 1)
     ca, cb = a.mean(dim=2, keepdim=True), b.mean(dim=2, keepdim=True)
-    h = torch.bmm(a - ca, (b - cb).transpose(1, 2))
+    h, bad = finite_correlation(torch.bmm(a - ca, (b - cb).transpose(1, 2)))
     u, _, vt = torch.linalg.svd(h)
     rot = torch.bmm(vt.transpose(1, 2), u.transpose(1, 2))
     flip = torch.diag(torch.tensor([1.0, 1.0, -1.0], dtype=a.dtype, device=a.device))
     mirrored = torch.bmm(vt.transpose(1, 2) @ flip, u.transpose(1, 2))
     rot = torch.where(torch.linalg.det(rot)[:, None, None] < 0, mirrored, rot)
-    return rot, torch.bmm(-rot, ca) + cb
+    return rot, torch.bmm(-rot, ca) + cb, bad
 
 
 def torsion_update_batch(pos: Tensor, edge_index: Tensor, mask_rotate, updates: Tensor) -> Tensor:
@@ -326,16 +348,20 @@ def modify_conformer(pos: Tensor, tr_update: Tensor, rot_update: Tensor,
     the rigid pose, so the rigid-body part of the update is exactly the tr/rot heads' and the
     torsion head only changes the internal geometry. That alignment is upstream's, and it is
     why the three heads do not fight each other.
+
+    Returns ``(pos, bad [B])``: ``bad`` names the poses whose Kabsch correlation matrix
+    overflowed fp32, whose returned coordinates are therefore meaningless. On a step where
+    nothing overflows it is all false and the coordinates are upstream's, value for value.
     """
     centre = pos.mean(dim=1, keepdim=True)
     rot_mat = axis_angle_to_matrix(rot_update)
     rigid = torch.bmm(pos - centre, rot_mat.permute(0, 2, 1)) + tr_update.unsqueeze(1) + centre
     if torsion_updates is None:
-        return rigid
+        return rigid, torch.zeros(pos.shape[0], dtype=torch.bool, device=pos.device)
     flexible = torsion_update_batch(rigid, edge_index, mask_rotate,
                                     torsion_updates.reshape(rigid.shape[0], -1))
-    rot, t = kabsch_batch(flexible, rigid)
-    return torch.bmm(flexible, rot.transpose(1, 2)) + t.transpose(1, 2)
+    rot, t, bad = kabsch_batch(flexible, rigid)
+    return torch.bmm(flexible, rot.transpose(1, 2)) + t.transpose(1, 2), bad
 
 
 # ---------------------------------------------------------------------------
@@ -469,9 +495,10 @@ class StepInput:
 class Rollout:
     """The result: ``poses [B, N, 3]``, and the trajectory when it was asked for.
 
-    ``failed`` is a ``[B]`` bool mask of poses that went non-finite during the rollout and
-    were frozen at their last finite coordinates. Such a pose is a result the caller must
-    not rank, not a reason to lose the complex: see :func:`sample`.
+    ``failed`` is a ``[B]`` bool mask of poses whose update was non-finite or off the
+    schedule at some step and that were frozen where they stood. Such a pose is not a pose
+    the model produced, so the caller must neither rank nor write it; it is also not a
+    reason to lose the complex: see :func:`sample`.
     """
 
     poses: Tensor
@@ -507,10 +534,11 @@ def sample(score_fn, lig_pos: Tensor, *, cfg: SamplingConfig, bounds: SigmaBound
     thing the rollout knows about the model.
 
     One pose going bad does not take the complex down. The scores are repaired by
-    :func:`guard_scores`, and if a pose still goes non-finite -- its update overflows, or the
-    model hands back a number no repair can scale -- that pose is frozen where it last was
-    and recorded in ``Rollout.failed`` for the caller to exclude from the ranking, while the
-    other poses carry on. All of this is a no-op, value for value, on a rollout whose numbers
+    :func:`guard_scores`, and if a pose still cannot be advanced -- its score is finite but
+    :func:`off_schedule`, its update overflows, or the model hands back a number no repair
+    can scale -- that pose is frozen where it last was for the rest of the rollout and
+    recorded in ``Rollout.failed`` for the caller to leave out, while the other poses carry
+    on. All of this is a no-op, value for value, on a rollout whose numbers
     stay finite: the freezing branch is not taken at all.
     """
     noise = Noise() if noise is None else noise
@@ -555,6 +583,10 @@ def sample(score_fn, lig_pos: Tensor, *, cfg: SamplingConfig, bounds: SigmaBound
             )
             tr_score, rot_score, tor_score = score_fn(step)[:3]
             tr_score, rot_score, tor_score = _repair_nans(tr_score, rot_score, tor_score)
+            runaway = off_schedule(
+                (tr_score, rot_score, tor_score if torsion else None),
+                [bounds.score_limit(k, s) for k, s in
+                 (("tr", tr_sigma), ("rot", rot_sigma), ("tor", tor_sigma))])
 
             tr_g, rot_g = bounds.g("tr", tr_sigma), bounds.g("rot", rot_sigma)
             tor_g = bounds.g("tor", tor_sigma) if torsion else None
@@ -582,7 +614,8 @@ def sample(score_fn, lig_pos: Tensor, *, cfg: SamplingConfig, bounds: SigmaBound
                 else:
                     tor_perturb = None
 
-            lig_pos, failed = _move(lig_pos, tr_perturb, rot_perturb, tor_perturb, failed,
+            lig_pos, failed = _move(lig_pos, tr_perturb, rot_perturb, tor_perturb,
+                                    failed | runaway,
                                     edge_index=edge_index, mask_rotate=mask_rotate)
             if trajectory:
                 traj.append(lig_pos.clone())
@@ -597,18 +630,30 @@ def _move(pos: Tensor, tr_perturb: Tensor, rot_perturb: Tensor, tor_perturb: Ten
     for every pose at once ("input matrix contained non-finite values") and the complex is
     lost. Zeroing that row's update first keeps the batch finite, and reverting its position
     afterwards keeps it at the last coordinates it actually had.
+
+    A finite update is not enough on its own. The score heads reach ~1e15 on real complexes
+    (upstream's own network does too, `state/dfd/BLOWUP-2026-11-27.md`), and a pose displaced
+    that far is still finite while its Kabsch *covariance* is not. That case is caught inside
+    the SVD's input, by :func:`~tt_bio.diffdock.kabsch.finite_correlation`, and comes back as
+    ``modify_conformer``'s second return value; it is frozen and recorded exactly like the
+    rest (D-dfd-sampling-10).
+
+    *failed* comes in carrying this step's :func:`off_schedule` samples as well as every
+    earlier failure, and a failed sample never moves again: its update is zeroed here on
+    every later step, so the pose a caller sees for it is the last one it held in good
+    standing and no later score can bring it back into the ranking.
     """
     batch = pos.shape[0]
-    bad = _nonfinite_rows(pos, batch)
+    bad = failed | _nonfinite_rows(pos, batch)
     for perturb in (tr_perturb, rot_perturb, tor_perturb):
         if perturb is not None:
             bad = bad | _nonfinite_rows(perturb, batch)
     if bool(bad.any()):
         tr_perturb, rot_perturb, tor_perturb = (
             _zero_rows(p, bad) for p in (tr_perturb, rot_perturb, tor_perturb))
-    moved = modify_conformer(pos, tr_perturb, rot_perturb, tor_perturb,
-                             edge_index=edge_index, mask_rotate=mask_rotate)
-    bad = bad | _nonfinite_rows(moved, batch)
+    moved, overflowed = modify_conformer(pos, tr_perturb, rot_perturb, tor_perturb,
+                                         edge_index=edge_index, mask_rotate=mask_rotate)
+    bad = bad | overflowed | _nonfinite_rows(moved, batch)
     if not bool(bad.any()):
         return moved, failed
     return torch.where(bad[:, None, None], pos, moved), failed | bad
@@ -656,6 +701,34 @@ def guard_scores(score: Tensor) -> tuple[Tensor, Tensor]:
     repaired = torch.where(finite, score, eps * sign)
     n_bad = (~torch.isfinite(score.reshape(score.shape[0], -1).sum(dim=-1))).sum()
     return repaired, n_bad
+
+
+def off_schedule(scores, limits) -> Tensor:
+    """``[B]`` bool: the samples whose score no pose on the schedule could have produced.
+
+    *scores* is the ``(tr, rot, tor)`` triple after :func:`guard_scores`, the torsion head
+    ``None`` or empty for a rigid ligand; *limits* the three :meth:`SigmaBounds.score_limit`
+    values for this step. This is the campaign's one runaway check, shared with the traced
+    driver (:func:`tt_bio.diffdock.loop.diffusion_step`).
+
+    The score network returns a finite 1e9 to 1e18 on one isolated call at an ordinary pose,
+    about one sample in ten on four of 428 PoseBusters complexes, and is back at O(0.1) on
+    the next call. Upstream's network returns the same number on the same input
+    (`tests/test_diffdock_overflow_parity.py`), so it is not clamped here either. Upstream
+    has no answer to it: its repair keys on ``isnan`` (``utils/sampling.py:124``), the update
+    goes into ``modify_conformer_batch`` as it is, the Kabsch SVD or the determinant assert
+    behind it raises (``utils/geometry.py:266-273``) and ``inference.py:301`` drops the whole
+    complex. Here the one sample is frozen and marked failed and the others carry on.
+
+    A comparison and a reduction, no host branch, so the traced program keeps its shapes; on
+    a rollout whose scores stay on the schedule it selects nothing and changes no value.
+    """
+    batch = scores[0].shape[0]
+    out = torch.zeros(batch, dtype=torch.bool, device=scores[0].device)
+    for score, limit in zip(scores, limits):
+        if score is not None and score.numel():
+            out = out | (score.reshape(batch, -1).abs() > limit).any(dim=1)
+    return out
 
 
 def _repair_nans(tr_score: Tensor, rot_score: Tensor, tor_score: Tensor):

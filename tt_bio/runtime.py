@@ -11,6 +11,7 @@ import contextlib
 import glob
 import os
 import subprocess
+import sys
 import re
 import socket
 import time
@@ -346,6 +347,26 @@ def tt_bdf_to_index() -> dict[str, int]:
     """
     return {bdf: i for i, bdf in enumerate(sorted(tt_dev_node_bdfs().values(),
                                                   key=_bdf_sort_key))}
+
+
+def tt_root_complexes() -> dict[int, str]:
+    """UMD device index -> the PCIe root complex (host bridge, ``pci0000:40``) the chip sits on.
+
+    Read from the sysfs device path, whose first ``pciDDDD:BB`` component is the host bridge.
+    A Galaxy puts its 32 chips on four complexes of eight (UMD 0-7, 8-15, 16-23, 24-31), and
+    ranks that share a complex share its host<->device bandwidth: measured on a BH Galaxy,
+    eight data-parallel ranks on one complex step in 10.9 s and the same eight spread over two
+    in 9.1 s, same digests.
+    """
+    by_bdf = tt_bdf_to_index()
+    out: dict[int, str] = {}
+    for entry in glob.glob("/sys/class/tenstorrent/tenstorrent!*/device"):
+        path = os.path.realpath(entry)
+        bdf = os.path.basename(path).lower()
+        bridge = next((part for part in path.split(os.sep) if part.startswith("pci")), "")
+        if bdf in by_bdf:
+            out[by_bdf[bdf]] = bridge
+    return out
 
 
 def umd_index_to_dev_node() -> dict[int, int]:
@@ -731,6 +752,28 @@ def cap_malloc_arenas(arenas: int) -> bool:
     if arenas <= 0 or libc is None:
         return False
     return libc.mallopt(M_ARENA_MAX, int(arenas)) == 1
+
+
+def drop_numpy_hugepage_hint() -> None:
+    """Stop numpy asking the kernel for huge pages behind every array of 4 MB or more.
+
+    With transparent huge pages on ``madvise`` (the Ubuntu default) a hinted page fault compacts
+    memory in the faulting thread when no 2 MB block is free. On a host that has served for a day
+    there is none, every such fault fails after the compaction, and a fold stalls in the kernel
+    while it writes its result: a 127 MB array took 1.1 to 1.4 s to fill against 0.06 s unhinted on a
+    serving Galaxy, and Boltz-2 folds of 640 tokens and up lost 10 to 30 s there one time in
+    five. On a freshly booted host the hint saves about 0.05 s per array, which is not worth it.
+    The hint also sticks to the heap range, so torch tensors that later reuse it stall the same
+    way. numpy reads the variable at import; if numpy is already loaded the switch is flipped.
+    A user's own NUMPY_MADVISE_HUGEPAGE wins.
+    """
+    if os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0") != "0":
+        return
+    for name in ("numpy._core.multiarray", "numpy.core.multiarray"):  # numpy 2, numpy 1
+        flip = getattr(sys.modules.get(name), "_set_madvise_hugepage", None)
+        if flip is not None:
+            flip(False)
+            return
 
 
 def reuse_freed_heap(trim_bytes: int = 1 << 30) -> bool:

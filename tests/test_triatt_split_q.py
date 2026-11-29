@@ -77,3 +77,9 @@ def test_off_switch(monkeypatch):
         assert _pick(1024, 10) == 0
     finally:
         TS.split_q_chunk.cache_clear()
+
+
+@pytest.mark.parametrize("seq, want", [(256, False), (512, True), (1024, True)])
+def test_streaming_beside_the_pack_grid_serves_only_where_measured(seq, want):
+    # module A/B a0ec00a837 on qb2: the pair is +11 % at 256 (each alone -7..-8 %) and stacks at 512 and 1024
+    assert TS.stream_beside_pack_grid(seq // 32) is want

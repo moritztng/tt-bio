@@ -76,7 +76,7 @@ On a host without a Tenstorrent card, plain `pip install tt-bio` is enough: the 
 ### From GitHub / source
 Pin to a tagged release, track nightly `main` (may be untested), or work from an editable clone:
 ```bash
-pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@v0.45.2"   # pinned release, see Releases for the latest
+pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@v0.48.0"   # pinned release, see Releases for the latest
 pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@main"     # nightly
 # or
 git clone https://github.com/moritztng/tt-bio.git
@@ -425,7 +425,9 @@ Poses are written in upstream DiffDock's layout (`rank1.sdf`,
 `rank1_confidence-0.42.sdf`, ...) plus a `confidence.json` listing the ranking, so an
 existing pipeline reads them unchanged. Defaults are DiffDock-L's published recipe, and
 the weights are fetched on first use with `tt-bio weights --download diffdock`. On a host
-with a Tenstorrent card the score network runs on the card, otherwise on CPU. See [`docs/docking.md`](docs/docking.md) for the input forms, pocket docking and the
+with a Tenstorrent card both networks run on the card, otherwise on CPU. On the PoseBusters
+set the top pose is within 2 A of the crystal ligand as often as upstream's (24.1 % against
+24.5 % of 424 complexes). See [`docs/docking.md`](docs/docking.md) for the input forms, pocket docking and the
 full flag map.
 
 ## Design
@@ -1086,7 +1088,7 @@ model tt-bio does not ship, and what it took for the ones it does: [`docs/portin
 
 ## Training
 
-Train OpenFold3 with the same forward the inference path uses:
+Train OpenFold3 or RFD4-Proteina with the same forward the inference path uses:
 
 ```bash
 pip install 'tt-bio[tenstorrent,train]'
@@ -1119,11 +1121,38 @@ tt-bio predict target.yaml --model openfold3 --checkpoint runs/openfold3/weights
 
 Without `--checkpoint`, `predict` folds with the shipped weights exactly as before.
 
+### RFD4-Proteina
+
+```bash
+tt-bio train --model rfd4 --dry-run
+tt-bio train batches/ --model rfd4 --steps 2000
+tt-bio train batches/ --model rfd4 --steps 2000 --chips 4
+tt-bio train batches/ --model rfd4 --steps 2000 --mesh 8x4
+```
+
+Trains RFD4-Proteina's release trunk weights on upstream's flow-matching objective (8.2e-6 loss
+parity, tracks upstream's 2,000-step curve within 3.2 % in float32 attention; inference and design
+stay bit-identical at 0.000 A when gradients are off). DATA is a directory of `.npz` training
+batches.
+
+On Blackhole, `--resident` and `--optimizer muon` are on by default (`--no-resident` or
+`--optimizer adamw` falls back to host state). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`,
+`2x4`, `4x4`, `8x4`, auto-selected for matching `--chips`) runs 2D Ring CCL SPMD over the Ethernet
+fabric, while non-Galaxy multi-chip boxes use process-per-chip data parallelism. At 256 tokens
+(`k=4`, upstream Poisson(3) schedule, 1350 MHz), one Blackhole chip runs at 1.69 s/step (1.58x
+throughput per dollar vs NVIDIA DGX B200, 15.83 GB peak DRAM) and a full 32-chip Galaxy
+(`--mesh 8x4`) runs at 1.75 s/step (18.30 examples/s, 1.53x throughput per dollar vs DGX B200,
+558/558 bit-identical consensus). Unhonoured flags and invalid mesh or chip combinations refuse by
+name before a device opens. See
+[`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own) for the full
+protocol, scaling curve, and data format.
+
 `--help` lists the next layer: `--steps`, `--chips`, `--global-batch`, `--lr`,
 `--warmup-steps`, `--checkpoint-every`, `--tokens`, `--seed`. `--help-all` adds the expert
-ones: precision (`--exact`), the objective, the recipe, and `--train` with the LoRA shape.
-OpenFold3 trains its own weights only; `--train adapters` is refused for it with what to do
-instead. [`docs/training.md`](docs/training.md#data) has the data layout and the rest.
+ones: precision (`--exact`), RFD4 device placement and mesh (`--resident`/`--no-resident`,
+`--optimizer`, `--mesh`), the objective, the recipe, and `--train` with the LoRA shape.
+OpenFold3 and RFD4 train their own weights only; `--train adapters` is refused for both.
+[`docs/training.md`](docs/training.md#data) has the data layout and the rest.
 
 **For an agent**, everything a run says it also writes, in JapanFold's vocabulary:
 
@@ -1156,12 +1185,13 @@ and the hook becomes public. More chips is `mesh=train.Mesh({"dp": [1, 2]})` one
 and adapters instead of weights is `train="adapters"`; one loop body serves both, which the
 escape-hatch test checks instruction for instruction.
 
-**What works today:** OpenFold3 end to end from the command line (data, featurisation, the
-weights, training its weights, checkpoints, resume, the agent files, folding with the result), the dry run, gradient
-checking, and data parallelism across the chips in one box. **What does not:** OpenFold3 is the
-only model that ships a training featuriser; `--model` offers only it, and another model
-registers its own with `tt_bio.train.catalogue.register`. LoRA adapters are not offered for
-OpenFold3: they have never been measured on it, and `predict` loads full weights only.
+**What works today:** OpenFold3 and RFD4-Proteina end to end from the command line (weights
+training, checkpoints, resume, the agent files, plus on-the-fly featurisation and `weights.pt`
+export for OpenFold3), the dry run, gradient checking, and data parallelism across the chips in
+one box. **What does not:** OpenFold3 is the only model that ships a training featuriser; RFD4
+takes pre-dumped batches, and other models register a featuriser with
+`tt_bio.train.catalogue.register`. LoRA adapters are not offered for OpenFold3 or RFD4: both
+train their own weights.
 
 `tt-bio train` follows OpenFold3's optimizer setup rather than Adam's library defaults, which
 differ in three places that no loss curve shows: `betas=(0.9, 0.95)`, no weight decay, and the
@@ -1185,8 +1215,7 @@ Four things the API enforces rather than documents, because each is a bug we hit
 
 - `plan()` answers from measured numbers or returns `UNMEASURED`. It refuses a crop size whose
   forward is measured to run out of memory instead of estimating one, and it will not report a
-  4-chip step time from a 2-chip measurement. Protenix's own 384-token crop is one of the
-  refusals.
+  4-chip step time from a 2-chip measurement. OpenFold3's 640-token crop is one of the refusals.
 - The optimizer refuses a bfloat16 master copy of the weights. An update accumulated at
   bfloat16 stops moving the weight while the gradient still looks healthy.
 - `opt.step()` raises if you spread training over several chips and never gave it a way to
@@ -1198,7 +1227,7 @@ Global batch is always yours to set and is never derived from how many chips you
 recipe means the same thing on a bigger box.
 
 Training on several chips is one flag, `--chips 2`, or one argument,
-`mesh=train.Mesh({"dp": [0, 1]})`. Under it a launcher runs your program once per chip and sums
+`mesh=train.Mesh({"dp": [0, 1]})`. A count spreads the chips across the box's PCIe root complexes, because ranks on one complex share its bandwidth: eight ranks on a Blackhole Galaxy step in 9.1 s spread over two complexes against 10.9 s on one. Under it a launcher runs your program once per chip and sums
 the gradients between them, the way `torchrun` does, so the program has to be re-runnable and
 must not open a card before the `finetune` call. Both are checked before anything starts. Two
 p150a chips on a QuietBox measured **1.96x** at a 0.33 MB adapter gradient and **1.70x** at 5.24
