@@ -127,9 +127,12 @@ def test_batch_norm_is_inference_only():
         bn(torch.zeros(2, 3))
 
 
-def test_bucket():
-    assert [bucket(n) for n in (0, 1, 32, 33, 640, 641)] == [0, 32, 32, 64, 640, 672]
+def test_bucket(monkeypatch):
+    from tt_bio.diffdock import conv
+    assert [bucket(n) for n in (0, 1, 32, 33, 640, 641, 33 * 32)] == [0, 32, 32, 64, 1024, 1024, 48 * 32]
     assert bucket(5, 8) == 8
+    monkeypatch.setattr(conv, "MIN_BLOCK", 1)
+    assert [bucket(n) for n in (0, 1, 32, 33, 640, 641)] == [0, 32, 32, 64, 640, 672]
 
 
 def test_padding_does_not_change_a_real_row():

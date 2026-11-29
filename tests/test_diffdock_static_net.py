@@ -98,14 +98,20 @@ def test_the_shape_does_not_move_when_the_poses_do():
     assert len(set(shapes)) == 1, shapes
 
 
-def test_the_row_grid_is_tile_aligned_geometric_and_exact_when_small():
+def test_the_row_grid_is_tile_aligned_geometric_and_has_a_smallest_step(monkeypatch):
+    from tt_bio.diffdock import conv
     from tt_bio.diffdock.conv import bucket
-    assert all(bucket(n) == -(-n // 32) * 32 for n in range(1, 1025))
+    low = conv.MIN_BLOCK * 32
+    for n in range(1, low + 1):
+        b = bucket(n)
+        assert n <= b < 2 * max(n, 32) and b & (b - 1) == 0, "a short axis is one power of two"
     sizes = sorted({bucket(n) for n in range(1, 1_500_000, 5)})
     assert len(sizes) < 210, "the grid has to be small enough to compile once"
-    for n in range(1025, 400_000, 37):
+    for n in range(low + 1, 400_000, 37):
         b = bucket(n)
-        assert b % 32 == 0 and n <= b <= n * 1.0625 + 32 and bucket(b) == b
+        assert b % low == 0 and n <= b <= max(n * 1.0625 + 32, n + low) and bucket(b) == b
+    monkeypatch.setattr(conv, "MIN_BLOCK", 1)
+    assert all(bucket(n) == -(-n // 32) * 32 for n in range(1, 1025))
 
 
 def test_rows_padded_to_the_grid_contribute_nothing():

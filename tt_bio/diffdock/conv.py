@@ -127,7 +127,7 @@ class IrrepBatchNorm(nn.Module):
 
 
 GRID_BITS = 5
-MIN_BLOCK = 1
+MIN_BLOCK = 16
 
 
 def bucket(n: int, multiple: int = 32, bits: int | None = None) -> int:

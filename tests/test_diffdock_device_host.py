@@ -41,8 +41,10 @@ def host_ttnn(monkeypatch):
 
 
 @pytest.mark.parametrize("groups", [1, 2])
-def test_card_layer_in_row_blocks_matches_the_host_layer(host_ttnn, groups):
+def test_card_layer_in_row_blocks_matches_the_host_layer(host_ttnn, monkeypatch, groups):
+    from tt_bio.diffdock import conv
     from tt_bio.diffdock.device import DeviceConvModule
+    monkeypatch.setattr(conv, "MIN_BLOCK", 1)      # several blocks per axis at a size float64 runs fast
     torch.manual_seed(0)
     layer = TensorProductConvLayer(IN, SH, OUT, NEF, edge_groups=groups).eval()
     N, sizes = 150, [1500, 700][:groups]
@@ -58,9 +60,10 @@ def test_card_layer_in_row_blocks_matches_the_host_layer(host_ttnn, groups):
     assert mod.log[0]["rel_frobenius"] < 1e-5, mod.log[0]
 
 
-def test_card_stack_in_row_blocks_matches_the_host_stack(host_ttnn):
+def test_card_stack_in_row_blocks_matches_the_host_stack(host_ttnn, monkeypatch):
     """The resident form: edge input built on the card from node rows, two FC groups."""
-    from tt_bio.diffdock import static_net
+    from tt_bio.diffdock import conv, static_net
+    monkeypatch.setattr(conv, "MIN_BLOCK", 1)
     from tt_bio.diffdock.device import DeviceConvModule
     torch.manual_seed(1)
     ns, a, N, sizes = 16, 8, 150, [1500, 700]
