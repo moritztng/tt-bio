@@ -65,6 +65,14 @@ def checked(self, mc, ws, packed):
         far = dict(row=r, token=t, ch=c, kernel=float(k[r, t, c]), stock=float(s[r, t, c]), ref=float(rr[0, t, c]),
                    row_kernel=grade(k[r:r + 1], rr), row_stock=grade(s[r:r + 1], rr), ref_abs_max=float(rr.abs().max()),
                    n_far=int(((k - s).abs() > 0.25 * (k - s).abs().max()).sum()))
+        if not state.get("dumped") and abs(far["kernel"] - far["ref"]) > 8 * abs(far["stock"] - far["ref"]) + 0.1:
+            # The kernel's row block around its worst element, for perf/spd_b2deep/pwa32_split.py data=<file>.
+            blk = max(32, T.PWA_DEPTH_BUDGET_BYTES // (Tn * H * hd * 2) // 32 * 32)
+            b0 = r // blk * blk
+            bf = torch.bfloat16
+            torch.save(dict(m=m[b0:b0 + blk].to(bf), w=wh.to(bf), wv=wm.to(bf), wg=wg.to(bf), wo=wo.to(bf),
+                            far=dict(far, row_in_block=r - b0, call=state["n"])), OUT / "pwa_block.pt")
+            state["dumped"] = True
         rec = dict(call=state["n"], fidelity=str(self.compute_kernel_config.math_fidelity), fp32_acc=bool(self.compute_kernel_config.fp32_dest_acc_en),
                    mm_hifi3=T.lever("pwa_mm_hifi3"), rows=rows, tokens=Tn, heads=H, head_dim=hd, kernel_served=served,
                    kernel=grade(k[idx], ref), stock=grade(s[idx], ref),
