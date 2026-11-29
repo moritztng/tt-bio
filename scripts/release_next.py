@@ -527,11 +527,20 @@ def _decide(repo: Path = REPO, gates: Path | None = None, ref: str = "origin/mai
             try:
                 target = patched(base, fl, repo)
             except subprocess.CalledProcessError as e:
-                return {**out, "do": "FIX", "sha": base, "gate": str(fd),
-                        "why": f"{fd}/FIXES does not apply on {base[:9]}: {(e.stderr or '').strip()[-300:]}"}
-            what = f"{base[:9]} + {len(fl)} fix(es) from {fd}/FIXES"
-            out["fixes"] = {"base": base, "gate": str(fd), "commits": fl}
-        if not releasable(target, tsha, repo):
+                # A fix main already carries, behind commits it does not apply without, has one
+                # commit to be gated on: main's head (rel-a532ec9ac, 11-29: the ESMFold2 back-out
+                # landed after a DiffDock CHANGELOG entry and the train printed FIX every tick).
+                if any(subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", f, ref],
+                                      capture_output=True).returncode for f in fl):
+                    return {**out, "do": "FIX", "sha": base, "gate": str(fd),
+                            "why": f"{fd}/FIXES does not apply on {base[:9]}: {(e.stderr or '').strip()[-300:]}"}
+                fl = []
+            else:
+                what = f"{base[:9]} + {len(fl)} fix(es) from {fd}/FIXES"
+                out["fixes"] = {"base": base, "gate": str(fd), "commits": fl}
+        if fz[2] and not fl:
+            target, what = head, "main's head"
+        elif not releasable(target, tsha, repo):
             target, what = head, "main's head"
             out.pop("fixes", None)
     state, d = gate_state(gates, content_hash(target, repo))
