@@ -36,7 +36,7 @@ DEPTH = 2              # units in flight per core
 L1_BUDGET = 1200 * 1024
 #: The gate's sigmoid: the degree-8 polynomial the trimul and triatt gates ship (trimul_tail.SIGPOLY).
 SIG = 1
-RNE = 0
+RNE = 4
 _CACHE: dict = {}
 STATS = [0, 0]         # calls served, calls declined
 
