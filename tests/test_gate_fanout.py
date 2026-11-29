@@ -1881,3 +1881,46 @@ def test_no_leg_starts_into_a_whole_box_window(tmp_path, monkeypatch):
     pool.lend = (float("-inf"),) + pool.lend[1:]
     pool.read_lend()
     assert pool.quiet == ((now + 3600, now + 7200),) and pool.lend[1] is None
+
+
+def _timed_gate(tmp_path, monkeypatch, loads, execute, benched=()):
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.01)
+    hosts = [_host(n, "wh", tmp_path) for n in loads]
+    for h in hosts:
+        h.read_lend = lambda h=h: setattr(h, "lend", (time.time(),) + h.lend[1:]) or setattr(h, "load", loads[h.name])
+        h.marked_bad = lambda card, h=h: "mark" if h.name in benched else None
+    workers = [(h, c) for h in hosts for c in (0, 1)]
+    todo = {"wh": [gf.Leg("rg:boltz2", [], "rg"), gf.Leg("perf", [], "perf", timed=True)]}
+    return gf.Gate(todo, workers, {(h.name, 1) for h in hosts}, execute, tmp_path).run()
+
+
+def test_the_timed_leg_runs_on_the_least_loaded_timed_host(tmp_path, monkeypatch):
+    # rel-69dab5fb8 (11-29): perf wh went to g112 at 24/64 and read boltz2 -20.9 % with g107 at 11/64
+    res = _timed_gate(tmp_path, monkeypatch, {"g103": 0.63, "g107": 0.17, "g112": 0.41}, lambda host, card, leg: {
+        "leg": leg.name, "arch": "wh", "verdict": "PASS", "worker": f"{host.name}:{card}"})
+    assert [r["worker"] for r in res if r["leg"] == "perf"] == ["g107:1"]
+
+
+def test_a_timed_leg_does_not_wait_for_a_quieter_host_whose_chip_is_benched(tmp_path, monkeypatch):
+    res = _timed_gate(tmp_path, monkeypatch, {"g103": 0.63, "g107": 0.17}, lambda host, card, leg: {
+        "leg": leg.name, "arch": "wh", "verdict": "PASS", "worker": f"{host.name}:{card}"}, benched={"g107"})
+    assert [r["worker"] for r in res if r["leg"] == "perf"] == ["g103:1"]
+
+
+@pytest.mark.parametrize("second", ["PASS", "FAIL"])
+def test_a_timed_fail_runs_once_more_before_it_is_recorded(tmp_path, monkeypatch, capsys, second):
+    loads = {"g107": 0.17, "g112": 0.41}
+    ran = []
+
+    def execute(host, card, leg):
+        if leg.timed:
+            ran.append(host.name)
+            loads["g107"], loads["g112"] = 0.5, 0.1     # the first host fills up, the rerun moves
+            host.lend = (float("-inf"),) + host.lend[1:]
+        return {"leg": leg.name, "arch": "wh", "worker": f"{host.name}:{card}", "log": "perf.log",
+                "verdict": "PASS" if not leg.timed else ("FAIL", second)[len(ran) - 1]}
+
+    res = _timed_gate(tmp_path, monkeypatch, loads, execute)
+    assert ran == ["g107", "g112"]
+    assert [(r["verdict"], r["worker"]) for r in res if r["leg"] == "perf"] == [(second, "g112:1")]
+    assert "perf wh read FAIL on g107:1 at load 0.17 per core" in capsys.readouterr().out
