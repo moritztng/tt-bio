@@ -41,3 +41,12 @@ _keep_mpi_local()
 from tt_bio.metal_overlay import ensure_bh_dram_read_split as _ensure_bh_dram_read_split  # noqa: E402
 
 _ensure_bh_dram_read_split()
+
+# A chip that stops answering must end as an error, not as a spin. tt-metal bounds its two device waits (the
+# completion queue and fetch-queue space) only when this is set, and reads it once, before the first device opens;
+# unset, a stalled core leaves the process in the wait for ever (RFD4 batched calls on Wormhole, 2026-11-29: with
+# the bound at 60 s the same stall raised after 60 s). The bound is on a single wait, and a wait can cover a whole
+# queued pass, so the default sits far above the longest pass served. A user's own value wins.
+import os as _os  # noqa: E402
+
+_os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "1800")
