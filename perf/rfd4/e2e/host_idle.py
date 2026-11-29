@@ -44,6 +44,7 @@ def main():
     ap.add_argument("--keep-ab", type=int, default=0, metavar="ROUNDS",
                     help="after the warm designs, ROUNDS of [rebuilt, prime, kept]: the pair constant built for "
                          "every design (KEEP_BYTES 0), then twice with keeping on, the second of which reuses it")
+    ap.add_argument("--batch", type=int, default=1, help="designs in one call, as one lane of that width")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
@@ -59,7 +60,8 @@ def main():
     t0 = time.perf_counter()
     features, atom_array = rfd4.featurize(designs[0].cif, seed=a.seed)
     t_feat = time.perf_counter() - t0
-    engine = E.DesignEngine(a.weights, recipe="thinking_medium")
+    engine = E.DesignEngine(a.weights, recipe="thinking_medium",
+                            **({"max_parallel_samples": a.batch} if a.batch > 1 else {}))
     dev = engine._device
 
     acc = defaultdict(float)
@@ -154,11 +156,12 @@ def main():
         load0 = os.getloadavg()[0]
         with clocksample.during(period=1.0) as clk:
             mark["start"] = t0 = now()
-            output = engine.design(features, num_designs=1, nsteps=engine.spec.nsteps, seed=a.seed, rng="upstream")
+            output = engine.design(features, num_designs=a.batch, nsteps=engine.spec.nsteps, seed=a.seed,
+                                   rng="upstream" if a.batch == 1 else "per_design")
             t_design = now() - t0
         summ = clk.summary()
         mhz = (summ.get(0) or summ.get("0") or next(iter(summ.values()), {}) or {}).get("median") if summ else None
-        rec = {"kind": kind, "i": i, "tag": a.tag, "size": int(features["padding_mask"].shape[-1]),
+        rec = {"kind": kind, "i": i, "tag": a.tag, "size": int(features["padding_mask"].shape[-1]), "batch": a.batch,
                "design_s": round(t_design, 3), **{k: round(v, 4) for k, v in sorted(acc.items())},
                "digest": output.digest(), "featurize_s": round(t_feat, 3),
                "threads": torch.get_num_threads(), "aiclk_mhz": mhz, "aiclk": summ,
