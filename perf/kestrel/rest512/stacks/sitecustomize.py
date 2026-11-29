@@ -19,9 +19,12 @@ if os.environ.get("REST512_STACKS"):
             log.write(f"confidences enter {t0:.3f} return {t1:.3f} took {t1 - t0:.3f}\n")
             if not callable(r):
                 return r
-            reads = r.__closure__[r.__code__.co_freevars.index("reads")].cell_contents
-            reads[-1].add_done_callback(
-                lambda _: log.write(f"lane last sample done {time.time():.3f} tail {time.time() - t1:.3f}\n"))
+            try:
+                reads = r.__closure__[r.__code__.co_freevars.index("reads")].cell_contents
+                reads[-1].add_done_callback(
+                    lambda _: log.write(f"lane last sample done {time.time():.3f} tail {time.time() - t1:.3f}\n"))
+            except Exception as exc:   # a probe never fails the fold
+                log.write(f"no lane tail: {exc!r}\n")
 
             def collect():
                 c0 = time.time()
@@ -41,8 +44,11 @@ if os.environ.get("REST512_STACKS"):
             time.sleep(max(0.0, due - time.time()))
             mod = sys.modules.get("tt_bio.protenix")
             if not hooked and hasattr(mod, "_conf_shape"):
-                _time_confidences(mod, os.path.join(d, f"conf-{pid}.txt"))
                 hooked = True
+                try:
+                    _time_confidences(mod, os.path.join(d, f"conf-{pid}.txt"))
+                except Exception as exc:
+                    out.write(f"confidence timing not hooked: {exc!r}\n")
             out.write(f"\n=== {time.time():.3f} late {time.time() - due:.3f}\n")
             out.flush()
             faulthandler.dump_traceback(out, all_threads=True)
