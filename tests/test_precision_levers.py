@@ -11,6 +11,8 @@ def test_fast_set_never_holds_the_grid_dependent_lever_or_an_ungraded_one():
     assert T.FAST_LEVERS <= frozenset(T.LEVERS) and "triatt_b8" not in T.FAST_LEVERS
     assert not T.UNGRADED_LEVERS & (T.FAST_LEVERS | T.NORMAL_LEVERS)
     assert T.NORMAL_LEVERS <= T.FAST_LEVERS
+    # graded and ceiling-tested for Boltz-2 on Wormhole only: a model takes it by naming it, never through the shared set
+    assert "pwa_heads" not in T.FAST_LEVERS
 
 
 def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatch):

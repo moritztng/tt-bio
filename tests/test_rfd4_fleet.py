@@ -25,7 +25,7 @@ class FakeClient:
         self.payload = payload
         return {"run_id": "run-1"}
 
-    def events(self, run_id, after):
+    def events(self, run_id, after, wait=0.0):
         jobs = self.payload["jobs"]
         events = [{"seq": 1, "event": "start"}] + [
             {"seq": 2 + i, "event": "done",
@@ -170,7 +170,7 @@ def test_a_worker_too_old_to_batch_is_named_rather_than_silently_short(submitted
     monkeypatch.setattr(fleet, "_names", None, raising=False)
     orig = FakeClient.events
 
-    def events(self, run_id, after):
+    def events(self, run_id, after, wait=0.0):
         snap = orig(self, run_id, after)
         for ev in snap["events"]:
             ev.get("row", {}).pop("names", None)
@@ -219,7 +219,7 @@ def test_only_selects_which_designs_are_dispatched(submitted):
 
 def test_a_run_where_every_design_failed_raises_with_the_first_error(submitted, monkeypatch):
     client, spec, out = submitted
-    monkeypatch.setattr(client, "events", lambda run_id, after: {
+    monkeypatch.setattr(client, "events", lambda run_id, after, wait=0.0: {
         "status": "failed",
         "events": [{"seq": 1, "event": "done",
                     "row": {"id": "rfd4_a", "name": "a", "status": "failed",
