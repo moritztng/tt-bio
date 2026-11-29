@@ -814,9 +814,16 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
     },
     "esmfold2": {
         "wormhole_b0": Ceiling(
-            residues=1664, pass_at=1664, fail_at=1792, binds=MEMORY, mechanism=DRAM,
+            residues=1536, pass_at=1536, fail_at=1664, binds=MEMORY, mechanism=DRAM,
             msa_rows=16384, ladder_ligand_atoms=0,
-            evidence="walked 2026-09-23 on origin/main 1b423e9e4 (esmfold2 folds its MSA, a "
+            evidence="WALKED DOWN 2026-11-29 on c0507ac479 (scripts/ceiling_gate.py run_leg, two folds in "
+                     "one worker, Wormhole Galaxy .103, AICLK median 1000 MHz during the folds): 1536 x "
+                     "16384 rows PASS twice (cold 573.6 s, warm 563.8 s, chip 19). 1664 no longer "
+                     "folds: with 8192 rows the cold fold dies, single-sequence the cold fold passes and "
+                     "the warm one dies, both on a DRAM refusal that survives the cache eviction "
+                     "(bank_manager.cpp:439 from worker._predict_esmfold2_one). The 1664 passes below "
+                     "predate that and stand as history. "
+                     "walked 2026-09-23 on origin/main 1b423e9e4 (esmfold2 folds its MSA, a "
                      "fresh <=1024-row subsample per trunk loop), j10glx02, guard off, "
                      "--host_threads 2, --fast as Wormhole forces, apo CDK2 tiled "
                      "(ws:mgx-ceilings, perf/mgxceil), AICLK median 1000 MHz sampled during "

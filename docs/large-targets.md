@@ -148,10 +148,11 @@ single pair-sized allocation that no free block on the chip can hold:
   1664-residue fold with three or four of their ten recycles still to run, so the limit stays at
   1536 because of run time, not a crash. At 1920 the fold fails outright on the trunk's pair.
 
-`esmfold2` and `esmfold2-fast` both fold 1664 and fail at 1792 in the pair feed-forward, whose
+`esmfold2-fast` folds 1664 and fails at 1792 in the pair feed-forward, whose
 1.5 GiB output needs 130.7 MiB in every DRAM bank. The largest free block is about 122 MiB by then,
-with 86 % of the chip in use. `esmfold2` lands in the same place with its alignment
-and single-sequence, because its MSA encoder sees at most 1024 rows per trunk loop.
+with 86 % of the chip in use. `esmfold2` folds 1536. At 1664 it runs out of DRAM, on the first
+fold with an alignment and on the second fold single-sequence, so the limit is the size that
+folds twice in a row on one chip.
 
 `openfold3` and `openbind` fold 1536 residues at 14190 alignment rows now that the MSA
 representation streams through the chip a depth chunk at a time. Both fold 1664 and fail at 1792
