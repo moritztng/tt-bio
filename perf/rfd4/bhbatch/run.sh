@@ -8,6 +8,8 @@
 #   abN-bB   paired traced trunk at batch B, base against l1, interleaved reps (a loaded host does not move it)
 #   dN-wW    whole designs at width W, l1 / base / l1 / base, AICLK sampled during every call
 #   mN-wW    one design in two different batches at width W must come out the same (mates.py), each arm
+#   fN       the fused route for ONE design below T1's floor: paired traced trunk at N tokens b1, base arm with
+#            trimul_tail.MIN_N = N (T1, DRAM route, pair_tail), stack arm main's chain. Speedup < 1 means fused wins.
 #   bash perf/rfd4/bhbatch/run.sh <chip> <outdir> [legs]      (run from a snapshot tree with .sha)
 set -u
 N=$1; R=$2; WT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -29,7 +31,7 @@ L1=$($PY -c "from tt_bio.rfd4.trunk import NORMAL_LEVERS as L; print(','.join(so
 BASE=$($PY -c "from tt_bio.rfd4.trunk import NORMAL_LEVERS as L; print(','.join(sorted(L - {'trimul_bres'})))")
 levers() { [ $1 = l1 ] && echo $L1 || echo $BASE; }
 for leg in ${3:-test oc256-b4 oc128-b32 ab256-b4 ab128-b32 ab256-b8 ab128-b16 oc256-b8 oc256-b1 oc128-b1 \
-                 d256-w4 d128-w32 m256-w4 m128-w32}; do
+                 f128 d256-w4 d128-w32 m256-w4 m128-w32}; do
   [ -e $R/$leg.rc ] && continue
   n=${leg%%-*}; n=${n#[a-z]}; n=${n#[a-z]}; b=${leg##*-[bw]}
   case $leg in
@@ -41,6 +43,9 @@ for leg in ${3:-test oc256-b4 oc128-b32 ab256-b4 ab128-b32 ab256-b8 ab128-b16 oc
          done ;;
     ab*) TT_BIO_TRACE_REGION_MB=1024 timeout 1200 $PY perf/rfd4/bfp8/stack_ab.py --weights $W --out $R/$leg.json \
            --n $n --batch $b --reps ${REPS:-20} --base $BASE --levers $L1 ;;
+    f*) n=${leg#f}
+        TT_BIO_TRACE_REGION_MB=512 timeout 900 $PY perf/rfd4/bfp8/stack_ab.py --weights $W --out $R/$leg.json \
+          --n $n --reps ${REPS:-20} --base $L1 --levers $L1 --base-set "trimul_tail.MIN_N=$n" ;;
     d*) d=$(( b < 8 ? 4 * b : b ))
         for arm in l1 base l1 base; do
           k=$(ls -d $R/$leg-$arm-* 2>/dev/null | wc -l)
