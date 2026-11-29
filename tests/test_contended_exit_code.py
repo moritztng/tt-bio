@@ -130,7 +130,7 @@ def test_predict_reports_a_contended_fan_out_as_contention_not_a_run_failure():
     from tt_bio.main import _stream_run
 
     class _Client:
-        def events(self, run_id, after):
+        def events(self, run_id, after, wait=0.0):
             return {"events": [], "status": "running"}
 
     def run(procs):

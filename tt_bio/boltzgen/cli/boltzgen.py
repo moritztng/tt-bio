@@ -945,7 +945,7 @@ def _run_via_controller(args: argparse.Namespace, controller_url: str) -> None:
     after = 0
     seen_stage = None
     while True:
-        snap = client.events(run_id, after)
+        snap = client.events(run_id, after, wait=0.5)
         for ev in snap.get("events", []):
             after = max(after, int(ev.get("seq", after)))
             etype = ev.get("event")
@@ -968,7 +968,6 @@ def _run_via_controller(args: argparse.Namespace, controller_url: str) -> None:
             return
         if st in ("ok", "failed"):
             break
-        time.sleep(0.5)
 
     # A shard can legitimately yield nothing (e.g. a thin shard whose designs all
     # fail refolding) — one bad shard must not throw away the others. Report what
