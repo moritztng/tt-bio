@@ -126,9 +126,49 @@ class IrrepBatchNorm(nn.Module):
         return f"{self.irreps}, eps={self.eps}"
 
 
-def bucket(n: int, multiple: int = 32) -> int:
-    """The next multiple of *multiple* at or above *n*. PLAYBOOKS 2b: tile-aligned axes."""
-    return ((n + multiple - 1) // multiple) * multiple
+GRID_BITS = 5
+MIN_BLOCK = 16
+
+
+def bucket(n: int, multiple: int = 32, bits: int | None = None) -> int:
+    """Padded length of an *n*-row axis: a whole number of tiles, on a geometric grid.
+
+    A matmul kernel is compiled per row-tile count, so an axis padded only to the next tile
+    brings new kernels with every ligand, and with every pose where the graph is per pose.
+    The grid keeps the top ``GRID_BITS`` bits of the tile count, so above 32 tiles the step is
+    1/32 to 1/16 of the length. Its step is also at least ``MIN_BLOCK`` tiles (an axis shorter
+    than that is one power of two): the axis runs as one call per set bit (:func:`blocks`), and
+    a short block costs more in dispatch than the rows it saves. Pad rows are dead edges or pad
+    nodes (mask 0), so the grid changes no result. This is the one ladder for every row axis of
+    both networks; both constants are read per call, so an A/B sets them for a whole process.
+    *bits* coarsens one axis: at one bit the grid is the powers of two.
+    """
+    tiles = -(-n // multiple)
+    top = tiles.bit_length()
+    shift = max(top - (bits or GRID_BITS), min(MIN_BLOCK.bit_length(), top) - 1, 0)
+    return (-(-tiles >> shift) << shift) * multiple
+
+
+BLOCK_CAP = 512
+
+
+def blocks(n: int, multiple: int = 32) -> list[tuple[int, int]]:
+    """``(start, rows)`` ranges cutting an *n*-row axis into power-of-two tile counts, largest
+    first.
+
+    A matmul run per block is keyed on a power of two whatever the axis length, so the kernels
+    any complex needs are one small closed set. On the :func:`bucket` grid an axis has at most
+    ``GRID_BITS`` blocks. ``BLOCK_CAP`` tiles, when set, is the largest block: a longer axis
+    repeats it, so the set stops growing with the complex.
+    """
+    tiles, lo, out = n // multiple, 0, []
+    while tiles:
+        size = 1 << tiles.bit_length() - 1
+        if BLOCK_CAP:
+            size = min(size, BLOCK_CAP)
+        out.append((lo, size * multiple))
+        lo, tiles = lo + size * multiple, tiles - size
+    return out
 
 
 def pad_nodes(x: Tensor, n_padded: int) -> Tensor:

@@ -1078,7 +1078,7 @@ class ResidentStack:
         for mod, graph, (cut, edges) in zip(self.mods, self.graphs, self.groups):
             mask = rows(edge_mask, 0, cut)
             if cut not in inv:  # layers over the same cut share the graph and the mask
-                inv[cut] = mod.dev.inv_degree(graph, mask)
+                inv[cut] = mod.dev.inv_degree(graph, mask, tuple(b - a for a, b in edges))
             x = mod.dev(x, graph, [rows(edge_attr, a, b) for a, b in edges],
                         rows(edge_sh, 0, cut), mask, ns=ns, inv_degree=inv[cut])
         return x

@@ -10,6 +10,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tt_bio.diffdock.conv import bucket  # noqa: E402
 from tt_bio.diffdock.device import pad32, stack_layout  # noqa: E402
 
 N_P = 256
@@ -29,7 +30,7 @@ def test_blocks_are_32_aligned_and_in_order(e, plan):
     ei, pos, blocks = stack_layout(_ei(e), N_P, plan)
     assert pos[0] == 0 and pos[e] == ei.shape[1]
     for lo, hi, extra in blocks:
-        assert pad32(hi - lo) == (hi - lo) + extra
+        assert bucket(hi - lo) == (hi - lo) + extra, "each block is padded onto the row grid"
         assert pos[lo] % 32 == 0
         assert torch.equal(ei[:, pos[lo]:pos[lo] + hi - lo], _ei(e)[:, lo:hi])
         dead = ei[:, pos[lo] + hi - lo:pos[lo] + hi - lo + extra]

@@ -127,9 +127,12 @@ def test_batch_norm_is_inference_only():
         bn(torch.zeros(2, 3))
 
 
-def test_bucket():
-    assert [bucket(n) for n in (0, 1, 32, 33, 640, 641)] == [0, 32, 32, 64, 640, 672]
+def test_bucket(monkeypatch):
+    from tt_bio.diffdock import conv
+    assert [bucket(n) for n in (0, 1, 32, 33, 640, 641, 33 * 32)] == [0, 32, 32, 64, 1024, 1024, 48 * 32]
     assert bucket(5, 8) == 8
+    monkeypatch.setattr(conv, "MIN_BLOCK", 1)
+    assert [bucket(n) for n in (0, 1, 32, 33, 640, 641)] == [0, 32, 32, 64, 640, 672]
 
 
 def test_padding_does_not_change_a_real_row():
@@ -228,3 +231,23 @@ def test_an_all_masked_edge_set_is_zero_not_nan():
         out = layer(node_attr, edge_index, [edge_attr], edge_sh, edge_mask=mask)
     assert torch.isfinite(out).all()
     assert torch.equal(out, torch.zeros_like(out))
+
+
+def test_blocks_cut_a_grid_axis_into_few_powers_of_two(monkeypatch):
+    from tt_bio.diffdock import conv
+    monkeypatch.setattr(conv, "BLOCK_CAP", None)
+    for n in (1, 31, 33, 1000, 9_999, 287_000, 1_500_000):
+        cut = conv.blocks(conv.bucket(n))
+        assert len(cut) <= conv.GRID_BITS
+        assert [a for a, _ in cut] == [sum(k for _, k in cut[:i]) for i in range(len(cut))]
+        assert sum(k for _, k in cut) == conv.bucket(n)
+        assert all((k // 32) & (k // 32 - 1) == 0 for _, k in cut)
+
+
+def test_a_block_cap_repeats_the_largest_block(monkeypatch):
+    from tt_bio.diffdock import conv
+    monkeypatch.setattr(conv, "BLOCK_CAP", 16)
+    cut = conv.blocks(32 * 0b10110111)
+    assert [a for a, _ in cut] == [sum(k for _, k in cut[:i]) for i in range(len(cut))]
+    assert sum(k for _, k in cut) == 32 * 0b10110111
+    assert {k // 32 for _, k in cut} == {16, 4, 2, 1} and len(cut) == 11 + 3
