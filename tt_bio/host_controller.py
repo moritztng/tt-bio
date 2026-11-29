@@ -846,6 +846,24 @@ def connect_controller(url: str) -> tuple[ControllerClient, int]:
     return client, online
 
 
+def designs_per_job(num_designs: int, workers: int, *, floor: int = 1, cap: int | None = None) -> int:
+    """How many designs of a run one job carries, for every design model with a batch axis.
+
+    A job is what one chip leases, so this is the batch a chip runs. The run spreads over the
+    workers the controller has, ``ceil(num_designs / workers)`` a job: a run with no more designs
+    than workers gets a chip a design and finishes soonest, and one with more would queue the
+    rest anyway, so its chips batch them and the batch's shared passes come off the bill.
+
+    ``floor`` is the batch a model says is nearly free at this shape (a chip is launch-bound and
+    a second design barely moves its time); below it a job fills a chip before it takes another.
+    ``cap`` bounds a job's lease, so a long run hands its chips back between jobs and the fair
+    scheduler can give one to somebody else.
+    """
+    n = max(1, int(num_designs))
+    per_job = max(int(floor), -(-n // max(1, int(workers))))
+    return max(1, min(per_job, n, int(cap) if cap else n))
+
+
 class HttpProgressQueue:
     """Queue-like adapter that forwards worker progress to the controller."""
 

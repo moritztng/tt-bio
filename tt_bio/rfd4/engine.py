@@ -83,6 +83,24 @@ def auto_width(n_tokens: int) -> int:
     return min(16, max(1, 512 ** 2 * (2 if n < 256 else 1) // n ** 2))
 
 
+def job_batch(n_tokens: int) -> tuple[int, int]:
+    """``(floor, cap)``: the fewest and the most designs one fleet job carries at `n_tokens`
+    (`host_controller.designs_per_job`).
+
+    A design's time follows the pair rows the card moves, and under one 256-token design's rows the card is
+    launch-bound: on a Wormhole chip 4 designs at 128 tokens take 14.7 s against 10.8 s for one, the time of one
+    256-token design (14.7 s). So the floor is the designs that fit those rows, 4 at 128, 2 to 181, 1 above: a
+    job that small costs a chip a third longer and bills 2.9x fewer chip-seconds a design at 128. Above it a
+    wider batch buys little (1.14x at 256 for 4, 1.07x at 352) and costs the run its other chips, so a job
+    only batches the designs the fleet has no chip for.
+
+    The cap is four `auto_width` batches, which run as lanes of one trajectory and hold a chip about as long
+    at every size (four lanes of 512-token pair rows, 200 s on Wormhole).
+    """
+    n = max(1, int(n_tokens))
+    return max(1, 256 ** 2 // n ** 2), 4 * auto_width(n)
+
+
 @runtime_checkable
 class Engine(Protocol):
     """Generate designs from one featurized example."""
