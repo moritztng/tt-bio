@@ -30,13 +30,17 @@ from . import core_split
 from . import mm_generic as MG
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "pwa_heads"
-M_CB, O_CB, W0_CB, W1_CB, X_CB, OUT_CB = 0, 1, 2, 3, 4, 16
+M_CB, O_CB, W0_CB, W1_CB, X_CB, ACC_CB, OUT_CB = 0, 1, 2, 3, 4, 5, 16
+ACC_SLOT = 4           # fp32 tiles of the accumulator CB: one dest half
 DEPTH = 2              # units in flight per core
 #: L1 a core may spend on CBs; the weights are the bulk (2 * heads * RG * c_m / 32 tiles for the tail).
 L1_BUDGET = 1200 * 1024
 #: The gate's sigmoid: the degree-8 polynomial the trimul and triatt gates ship (trimul_tail.SIGPOLY).
 SIG = 1
 RNE = 4
+#: One K tile a dest pass, the passes added by the packer in the fp32 ACC_CB. All of K in an fp32 dest is the Wormhole
+#: fault of dest_guard.py: on real MSA rows it wrote 1 to 4 outputs a call low by 8 or 16 (perf/spd/pwa_fold_check.py).
+ACC = 1
 _CACHE: dict = {}
 STATS = [0, 0]         # calls served, calls declined
 
@@ -60,7 +64,7 @@ def _g(*ns):
     return next(g for g in (4, 2, 1) if all(n % g == 0 for n in ns))
 
 
-def _build(tensors, out, rows, qr, tt, km, ht, rg, tail_, fidelity, max_cores, sig, rne):
+def _build(tensors, out, rows, qr, tt, km, ht, rg, tail_, fidelity, max_cores, sig, rne, acc):
     dev = out.device()
     _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(dev.compute_with_storage_grid_size(), qr * tt,
                                                                      max_cores)
@@ -68,9 +72,10 @@ def _build(tensors, out, rows, qr, tt, km, ht, rg, tail_, fidelity, max_cores, s
     rk = rg * km
     g = _g(ht, rk) if tail_ else _g(ht)
 
-    def cb(idx, tiles):
-        fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=tile)
-        return ttnn.CBDescriptor(total_size=tiles * tile, core_ranges=grid, format_descriptors=[fmt])
+    def cb(idx, tiles, dtype=ttnn.bfloat16):
+        page = MG.tile_bytes(dtype)
+        fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=page)
+        return ttnn.CBDescriptor(total_size=tiles * page, core_ranges=grid, format_descriptors=[fmt])
 
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first = 0
@@ -95,9 +100,11 @@ def _build(tensors, out, rows, qr, tt, km, ht, rg, tail_, fidelity, max_cores, s
                                    config=ttnn.WriterConfigDescriptor())
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=path, core_ranges=grid,
-        compile_time_args=[rk, ht, g, int(tail_), sig, rne], runtime_args=cp,
+        compile_time_args=[rk, ht, g, int(tail_), sig, rne, acc], runtime_args=cp,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True))
     cbs = [cb(M_CB, DEPTH * rk), cb(W0_CB, ht * rk), cb(OUT_CB, DEPTH * (rk if tail_ else ht))]
+    if acc:
+        cbs.append(cb(ACC_CB, ACC_SLOT, ttnn.float32))
     if tail_:
         cbs += [cb(O_CB, DEPTH * ht), cb(W1_CB, ht * rk), cb(X_CB, ht)]
     return [reader, writer, compute], cbs
@@ -110,6 +117,7 @@ def _plain(t, nd):
 
 
 def _run(m, w0, o, w1, compute_kernel_config, max_cores, sig, rne):
+    acc = int(ACC)
     tail_ = o is not None
     # fp32 accumulation always, and never below HiFi3 (the unpacker-transpose matmul below it is bmm_res's Wormhole
     # hang family): a mode that asks for less (acc_off, HiFi2 in --fast) gets the more exact kernel, not the stock path.
@@ -126,8 +134,8 @@ def _run(m, w0, o, w1, compute_kernel_config, max_cores, sig, rne):
     qr, km, tt = -(-rows // rg), cm // 32, T // 32
     tile = MG.tile_bytes(ttnn.bfloat16)
     rk = rg * km
-    if ((2 * DEPTH * rk + (2 * heads * rk + (DEPTH + 1) * heads if tail_ else heads * rk + DEPTH * heads)) * tile
-            > L1_BUDGET):
+    if ((2 * DEPTH * rk + (2 * heads * rk + (DEPTH + 1) * heads if tail_ else heads * rk + DEPTH * heads)
+         + 2 * ACC_SLOT * acc) * tile > L1_BUDGET):
         return None
     if tail_ and ([int(d) for d in o.shape] != [heads, qr * 32, T]
                   or [int(d) for d in w1.shape] != [rk32, heads * 32]):
@@ -136,10 +144,10 @@ def _run(m, w0, o, w1, compute_kernel_config, max_cores, sig, rne):
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([rows, cm, T] if tail_ else [heads, qr * 32, T]), ttnn.bfloat16,
                                          ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     tensors = [m, w0, o, w1] if tail_ else [m, w0]
-    key = (dev.id(), rows, T, cm, heads, rg, tail_, fidelity, max_cores, sig, rne,
+    key = (dev.id(), rows, T, cm, heads, rg, tail_, fidelity, max_cores, sig, rne, acc,
            tuple(t.memory_config().buffer_type for t in tensors))
     if key not in _CACHE:
-        _CACHE[key] = _build(tensors, out, rows, qr, tt, km, heads, rg, tail_, fidelity, max_cores, sig, rne)
+        _CACHE[key] = _build(tensors, out, rows, qr, tt, km, heads, rg, tail_, fidelity, max_cores, sig, rne, acc)
     kernels, cbs = _CACHE[key]
     kernels[0].common_runtime_args = [t.buffer_address() for t in tensors] + [0] * (4 - len(tensors))
     kernels[1].common_runtime_args = [out.buffer_address()]
