@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-11-29
+
 ### Added
 - **Device-resident RFD4-Proteina training (`--resident`, `--mesh`, `--dry-run`) beats NVIDIA DGX B200 on throughput per dollar on both one Blackhole chip and a full 32-chip Blackhole Galaxy.** On Blackhole, `--resident` is on by default with `--optimizer muon` (1.69 s/step mean and 1.58x throughput per dollar vs DGX B200 under upstream's Poisson(3) recycle schedule, 1.45 s/step at depth 2, 15.83 GB peak DRAM at crop 256, 1350 MHz; opt out with `--no-resident` or fall back to host AdamW with `--optimizer adamw`). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`, `2x4`, `4x4`, `8x4`, auto-selected when `--chips` matches a Galaxy mesh, with `--dp-cards` fallback on non-Galaxy boxes) runs 2D Ring CCL SPMD data parallelism at 1.75 s/step (18.30 examples/s, 1.53x throughput per dollar vs DGX B200, 69.1 ms sync, 0 B DRAM drift, 558/558 bit-identical consensus; 83.7 % scaling efficiency at depth 2). `--dry-run` reports measured Blackhole memory and timing tables without opening a device, invalid flag/mesh combinations refuse before launch, training tracks upstream's 2,000-step loss curve within 3.2 % running mean in float32 attention (exact loss parity at `8.2e-6` relative error), and inference/design outputs stay bit-identical (`0.000 A`) when gradients are off. See [`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own).
 
