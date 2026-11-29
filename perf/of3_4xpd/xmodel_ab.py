@@ -34,6 +34,8 @@ def main():
     ap.add_argument("--target", default="cdk2x2",
                     help="fixture stem under perf/size512/fixtures: <stem>_<size>.yaml + .a3m "
                          "(cdk2x2 = the page cell; cdk2x2dimer = two copies of the half-size chain)")
+    ap.add_argument("--fixtures", type=Path, default=None,
+                    help="directory holding the fixture pair, default <tree>/perf/size512/fixtures")
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--label", default="arm")
     ap.add_argument("--census", action="store_true")
@@ -162,7 +164,7 @@ def main():
                 owner = getattr(owner, c)
             setattr(owner, meth, _timed(path, getattr(owner, meth)))
 
-    fixdir = tree / "perf" / "size512" / "fixtures"
+    fixdir = a.fixtures or tree / "perf" / "size512" / "fixtures"
     tgt, a3m = fixdir / f"{a.target}_{a.size}.yaml", fixdir / f"{a.target}_{a.size}.a3m"
     msa_dir = tree / f".msa_xmodel_{a.model}_{a.size}"
     # The recycle count is build_fold's argument, not a tt_baseline global: setting B.RECYCLING_STEPS

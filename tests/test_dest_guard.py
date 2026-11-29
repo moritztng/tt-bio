@@ -97,6 +97,18 @@ def test_unconfigured_call_falls_back_to_a_smaller_block_and_remembers_it(guard)
     assert len(calls) == n + 1 and calls[-1]["program_config"].out_block_h == ok.out_block_h
 
 
+def test_unconfigured_batched_matmul_runs_with_a_bf16_dest(guard):
+    op, calls = _recorder()
+    f = guard._wrap("matmul", op, _MM)
+    grid = ttnn.CoreGrid(y=9, x=8)
+    for _ in range(2):        # the first call picks the rewrite, the second replays it
+        f(_T(8, 10240, 512), _T(8, 512, 512), transpose_b=True, compute_kernel_config=_ckc(), core_grid=grid)
+        ck = calls[-1]["compute_kernel_config"]
+        assert not ck.fp32_dest_acc_en and ck.math_fidelity == ttnn.MathFidelity.HiFi3
+        assert calls[-1]["transpose_b"] and calls[-1]["core_grid"] is grid and "program_config" not in calls[-1]
+    assert guard.STATS["rewritten"] == 2
+
+
 def test_every_rewrite_refused_runs_the_call_as_written(guard):
     op, calls = _recorder(refuse=lambda kw: kw.get("program_config") is not None)
     f = guard._wrap("linear", op, _MM)

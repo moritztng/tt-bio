@@ -764,7 +764,21 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
         "wormhole_b0": Ceiling(
             residues=1920, pass_at=1920, fail_at=2048, binds=MEMORY, mechanism=FRAGMENTATION,
             msa_rows=8192,
-            evidence="re-walked 2026-09-23 after the combos merge freed the trunk's staged inputs "
+            evidence="1920 x 8192 rows folds twice in one process again, 2026-11-29 on 7ab730de94, one WH "
+                     "chip on .111/.107, AICLK 1000 MHz in every fold (ws:spd-b2ceil): 541.7 s cold and "
+                     "540.9 s warm in normal mode (z-dn), 457.0 and 442.5 s under --fast (z-df), the "
+                     "same structure file from both folds of an arm. Single-sequence 1920: 491.7 s "
+                     "warm in normal mode (z-sn2), 407.7 and 401.9 s under --fast (z-sf2). 2048 x 8192 "
+                     "fails in the cold fold at the MSA module's scalar linear, 170.7 MiB a bank asked "
+                     "against a 158.3 MiB largest block with 351.3 MiB free (z-2048n). "
+                     "Tag 0.48.0 (92611ef18f) failed 1920 x 8192 in normal mode in the cold fold: the "
+                     "token-bias staging permute (tenstorrent.py _stage_token_bias) asked 225.0 MiB "
+                     "per bank against a 201.7 MiB largest block with 595.7 MiB free, and with that "
+                     "fixed the warm fold was refused 150-160 MiB because the triangle "
+                     "multiplications' lazily built weight copies sat in the middle of the heap. "
+                     "Staging now permutes two layers at a time (18.8 MiB a bank) and each fold "
+                     "starts with those copies settled beside the weights (settle_shape_keyed). "
+                     "Before that: re-walked 2026-09-23 after the combos merge freed the trunk's staged inputs "
                      "before diffusion (ws:mgx-ceilings, perf/mgxceil, j10glx02 card 16, guard off, "
                      "--host_threads 2, apo CDK2 tiled with 8192 alignment rows). On a2a70b160 1792 "
                      "folds in 813.6 s (pLDDT 0.77, no CA-CA gap over 4.2 A), 1920 in 880.7 s, and "

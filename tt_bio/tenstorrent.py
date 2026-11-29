@@ -1259,7 +1259,7 @@ def bfp8_fidelity(ckc, a: ttnn.Tensor, b: ttnn.Tensor):
 def parse_levers(spec, own=()) -> frozenset:
     """A lever set from names (iterable or comma string); `fast`/`normal` expand to the mode sets.
     A string may add or drop names after its first term: `fast-lofi`, `normal+opm_b8`. One that opens
-    with a sign edits `own`, the set of the model being built: `+pwa_heads`, `-opm_jd+opm_b8`."""
+    with a sign edits `own`, the set of the model being built: `+opm_b8`, `-opm_jd+opm_b8`."""
     if isinstance(spec, str):
         terms = re.findall(r"([+,-]?)([^+,-]+)", spec.replace(" ", ""))
     else:
@@ -1294,7 +1294,7 @@ def model_levers(normal=None, fast=None, spec=None) -> frozenset:
     """The lever set a model builds and folds under: `spec` when its caller names one, else
     TT_BIO_LEVERS when a harness grades a set through the serving path (no user sets it), else the
     model's graded set for the current mode (NORMAL_LEVERS / FAST_LEVERS when it names none). A spec that
-    opens with a sign (`+pwa_heads`) edits that graded set, so an A/B arm differs from the served fold by the
+    opens with a sign (`+opm_b8`) edits that graded set, so an A/B arm differs from the served fold by the
     named levers only; `normal+x` is the shared set plus x, which no model with its own set serves."""
     own = (FAST_LEVERS if fast is None else fast) if _FAST_MODE else (NORMAL_LEVERS if normal is None else normal)
     if spec is None:
@@ -8852,6 +8852,36 @@ def program_cache_for(shapes, dev=None) -> None:
     elif shapes is None or shapes != _PROGRAM_CACHE_SHAPES[0]:
         _clear_programs(dev or get_device())
     _PROGRAM_CACHE_SHAPES[0] = shapes
+    settle_shape_keyed()
+
+
+def _resettled(v):
+    """`v` with every device tensor in it re-uploaded: same bytes, at the lowest free DRAM address."""
+    if isinstance(v, ttnn.Tensor):
+        dev, host = v.device(), v.cpu()
+        ttnn.deallocate(v)
+        return host.to(dev)
+    if isinstance(v, (list, tuple)):
+        return type(v)(_resettled(x) for x in v)
+    return v
+
+
+def settle_shape_keyed() -> int:
+    """Move the weight copies the last fold built on first use down beside the weights; how many sets.
+
+    A triangle multiplication builds its in-projection copy for a chunk width the first time a call
+    asks for it, which is mid-trunk, so the allocator puts it in the first hole above whatever
+    activations are live. It then stays there. Boltz-2 at 1920 tokens on a Wormhole chip left 516
+    tensors of 128 x 128 at 183, 223, 298 and 449 MiB of every 1024 MiB bank: 1.5 MiB in all, and the
+    second fold in the process started with 350 MiB largest free where the first had 691, and was
+    refused 150 MiB (state/spd-b2ceil.md). Between folds nothing else is live, so a re-upload lands
+    each copy at the bottom of the heap, once; a settled copy is not touched again.
+
+    Skipped on a device with a trace region: a captured trace has the old addresses baked in.
+    """
+    if _trace_region_size:
+        return 0
+    return sum(t.settle_width_variants() for t in list(_TRIMULS))
 
 
 def _clear_programs(dev) -> None:
@@ -10873,6 +10903,7 @@ class TriangleMultiplication(Module):
         self._gp_gout_cache: dict[tuple[int, int], ttnn.Tensor] = {}
         self._gp_gated_cache: dict = {}
         self._t1_w = {}       # trimul_t1w8 -> T1's (wpT, wgT, bfp8 g_out or None), built on first use
+        self._settled: set = set()   # (cache, key) of the copies `settle_width_variants` has moved
         _TRIMULS.add(self)
         # The in-projection as device leaves, set only by `train_in_proj`. Inference never
         # sets them and reads the caches above.
@@ -10913,6 +10944,16 @@ class TriangleMultiplication(Module):
         needs from the host weights."""
         for c in self.width_variants():
             c.clear()
+        self._settled.clear()
+
+    def settle_width_variants(self) -> int:
+        """Re-upload every lazily built copy not yet settled (`settle_shape_keyed`); how many."""
+        fresh = [(i, c, k) for i, c in enumerate((*self.width_variants(), self._t1_w))
+                 for k in c if (i, k) not in self._settled]
+        for i, c, k in fresh:
+            c[k] = _resettled(c[k])
+            self._settled.add((i, k))
+        return len(fresh)
 
     def _gp_in_chunks(self, C: int, group: int = 1) -> list[ttnn.Tensor]:
         """Fused [g_a | g_b | p_a | p_b] input weights, `group` consecutive chunks per weight.
@@ -19954,21 +19995,44 @@ class DiffusionModule(TorchWrapper):
         bias = ttnn.multiply_(
             bias, (TOKEN_DIM / TOKEN_N_HEADS) ** 0.5
         )
-        bias_token_tt = ttnn.permute(bias, (0, 3, 1, 2))
-        if isinstance(bias_token, ttnn.Tensor):
-            # The device conditioning hands its tensor over (the multiply_ above already
-            # scaled it in place) and nothing reads it after this permute. Kept, it was a
-            # second [n, n, heads * layers] copy through the whole sampler: 2.14 GiB at
-            # 1728 tokens. Nothing may re-stage from it, hence reset_sample_width.
-            ttnn.deallocate(bias)
+        # Cut the bias into layers before permuting it: the whole-tensor permute wants one block the
+        # size of the bias (225 MiB a bank at 1920 tokens) beside the source, and after a deep-MSA
+        # trunk the free space is there but not in one piece. The channel cut is a whole number of
+        # tiles (two 16-head layers), because ttnn.slice untilizes its entire input for any other
+        # cut and that copy is the same 225 MiB block. Each group is permuted (18.8 MiB a bank) and
+        # then cut per layer on the head axis. Same values as slicing the permuted tensor.
+        # The fp32 token path typecasts the whole tensor and has no list form.
+        hoist = _B2_BIAS_SLICE_HOIST and not self.module.token_transformer_fp32
+        n_layers = len(self.module.token_transformer.layers) if hoist else 1
+        dim = bias.shape[-1] // n_layers
+        group = 32 // gcd(dim, 32) if hoist else 1
+        # Additive padding mask, fused into the bias (bfloat16 for -1e9)
+        seq_mask = None
         if token_pad:
-            # Fuse additive padding mask into token bias (bfloat16 for -1e9)
             seq_mask = torch.zeros(1, 1, 1, padded_seq)
             seq_mask[..., seq_len:] = -1e9
-            bias_token_tt = ttnn.add_(bias_token_tt, self._from_torch(seq_mask))
-        parts = self._hoist_layer_bias(
-            bias_token_tt,
-            None if self.module.token_transformer_fp32 else self.module.token_transformer)
+            seq_mask = self._from_torch(seq_mask)
+        parts = []
+        for g in range(0, n_layers, group):
+            n = min(group, n_layers - g)
+            cut = bias if not hoist else bias[:, :, :, g * dim : (g + n) * dim]
+            heads = ttnn.permute(cut, (0, 3, 1, 2))
+            if hoist:
+                ttnn.deallocate(cut)
+            if seq_mask is not None:
+                heads = ttnn.add_(heads, seq_mask)
+            if n == 1:
+                parts.append(heads)
+                continue
+            parts += [heads[:, i * dim : (i + 1) * dim, :, :] for i in range(n)]
+            ttnn.deallocate(heads)
+        # Nothing reads the source after this: the device conditioning hands its tensor over (the
+        # multiply_ above scaled it in place). Kept, it was a second [n, n, heads * layers] copy
+        # through the whole sampler: 2.14 GiB at 1728 tokens. Nothing may re-stage from it, hence
+        # reset_sample_width.
+        ttnn.deallocate(bias)
+        if not hoist:
+            parts = parts[0]
         # Stock SDPA only: `dit_sdpa_pm` picks its own chunks and read slower padded on a p150a
         # (BoltzGen fast, 52 -> 56-62 ms a step), so it keeps the unpadded bias.
         to = 0
