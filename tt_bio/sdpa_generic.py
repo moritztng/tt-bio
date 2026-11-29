@@ -510,6 +510,19 @@ _MASK_PUSH_CHAIN = ("                            noc_async_read_barrier();\n#if 
                     "                            cb_push_back(cb_mask_in, mask_chunk_tiles);")
 
 
+# KV_RESIDENT (`build(kv_resident=True)`): cb_k_in and cb_v_in hold a head's whole K and V (`k_num_chunks` chunks, so
+# the ring brings chunk c back to the address it was first written at) and the reader fetches them from DRAM on a
+# core's first q chunk of that head only. Every later q chunk pushes the pages the CB already holds; the compute
+# kernel only reads them. Same tiles in the same order, a head's K and V leave DRAM once a core instead of once a q chunk.
+_KV_READ_ORIG = tuple("                        if (should_receive) {\n"
+                      f"                            // Receive forwarded {x} chunk from previous core" for x in "KV")
+_KV_READ_RESIDENT = tuple("#ifdef KV_RESIDENT\n"
+                          "                        if (q_iter > 0) {\n"
+                          f"                            cb_reserve_back(cb_{x}_in, {x}_chunk_tiles);\n"
+                          f"                            cb_push_back(cb_{x}_in, {x}_chunk_tiles);\n"
+                          "                        } else\n#endif\n" + o for x, o in zip("kv", _KV_READ_ORIG))
+
+
 def qkv_fused_kernel_dir(frame=False) -> Path:
     """The wheel's SDPA reader and writer reading q, k and v straight out of one fused projection.
 
@@ -534,8 +547,9 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     rows = "(nb * QKV_ROWS_T + {r}) * QKV_FUSED_W"
     kv_rows = "(nb * QKV_ROWS_T + {r}) * AF_KV_W"
     reader = (_kdir() / "dataflow/reader_interleaved.cpp").read_text()
-    for orig, alt in ((_BARRIER_ORIG, _BARRIER_ALT), (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN)):
-        assert reader.count(orig) == 1, ("mask_chain: the wheel's reader changed", orig)
+    for orig, alt in ((_BARRIER_ORIG, _BARRIER_ALT), (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN),
+                      *zip(_KV_READ_ORIG, _KV_READ_RESIDENT)):
+        assert reader.count(orig) == 1, ("mask_chain / kv_resident: the wheel's reader changed", orig)
         reader = reader.replace(orig, alt, 1)
     if frame:
         q_id = rows.format(r="AF_LEAD_T + nq % AF_NB + read_offset + q_row_start_tile") + " + (nq / AF_NB) * DHt;"
@@ -789,6 +803,8 @@ def note_l1_refusal(message: str) -> None:
 
 #: programs built with the K/V chain on (`build(kv_chain=True)` where the plan allows it)
 CHAIN_BUILDS = [0]
+#: `build(kv_resident=True)` calls: [whole-head K/V CBs fit L1 and the reader keeps them, did not fit]
+KV_RESIDENT_BUILDS = [0, 0]
 
 
 def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale,
@@ -797,7 +813,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
           out_im_dtype=None, stats_dtype=None, kv_window=None, qkv_fused=None, css=None,
           keypad=None, merged_out=False, rows=None, kv_chain=False, boxes=None,
           mask_chain=False, mask_mcast=False, pv_l1acc=False, atom_frame=None, mask_preload=False,
-          streaming=False, linear_work=False):
+          streaming=False, linear_work=False, kv_resident=False):
     """The ProgramDescriptor for the fold's SDPA call.
 
     `rows` is the real sequence length when q, k and v are head-pitched `[B, H, rows + 32, DH]`
@@ -811,6 +827,9 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     `mask_chain` reads a batch-broadcast mask once per (head, q range) and forwards it along the cores
     that walk the same heads and q chunks for other samples (`_MASK_READ_CHAIN`); the qkv_fused reader
     only, and not with `kv_chain`.
+
+    `kv_resident` keeps a head's K and V in L1 over the q chunks a core runs for it (`_KV_READ_RESIDENT`): the
+    qkv_fused reader only, not with `kv_chain`, and only where the whole-head CBs fit L1 (the stock program otherwise).
 
     `mask_cb_tiles` overrides the size of `cb_mask_in` (K2 makes it the whole head's grid instead of
     a double-buffered chunk; at the shipped config those are the same 256 tiles). `kernel_dir` swaps
@@ -905,6 +924,15 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         assert not (merged_out or qkv_fused or kv_window or fuse_qkv or gate or css or keypad), "plain reads only"
     p = plan(q, kp, vp, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split,
              kv_buffer_factor, rows, boxes, streaming=streaming)
+    if kv_resident:
+        assert qkv_fused is not None and not (kv_chain or streaming), "kv_resident: the qkv_fused reader, no K/V chain"
+        whole = plan(q, kp, vp, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split, p["k_num_chunks"],
+                     rows, boxes)
+        kv_resident = cb_fits_l1(whole, q_dtype=q.dtype, k_dtype=kp.dtype, v_dtype=vp.dtype, mask_dtype=mask.dtype,
+                                 out_dtype=out.dtype, mask_cb_tiles=mask_cb_tiles, im_dtype=im_dtype,
+                                 out_im_dtype=out_im_dtype, stats_dtype=stats_dtype, one_k_trim=True)
+        p = whole if kv_resident else p
+        KV_RESIDENT_BUILDS[0 if kv_resident else 1] += 1
     if css is not None:
         assert kv_window is None and qkv_fused is None and fuse_qkv is None and gate is None
         css_w = css_width(p["k_num_chunks"])
@@ -1107,6 +1135,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         assert fuse_qkv is None and gate is None and css is None
         defines.update(KEYPAD="1", KEYPAD_ACC=str(kp_acc), KEYPAD_ADDR_ARG="31", KEYPAD_CB=str(CB_CSS),
                        KEYPAD_W=str(kp_w))
+    if kv_resident:
+        defines["KV_RESIDENT"] = "1"
     if defines_extra:
         defines.update({str(a): str(b) for a, b in dict(defines_extra).items()})
     if linear_work:
@@ -1327,7 +1357,7 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            kw.get("kv_window"), kw.get("qkv_fused"), kw.get("css") is not None, bool(kw.get("merged_out")),
            kw.get("atom_frame"),
            kw.get("rows"), bool(kw.get("kv_chain")), kw.get("boxes"), bool(kw.get("mask_chain")),
-           bool(kw.get("mask_mcast")),
+           bool(kw.get("mask_mcast")), bool(kw.get("kv_resident")),
            bool(kw.get("pv_l1acc")), kw.get("mask_preload") or False,   # True and "kernel" build different defines
            bool(kw.get("streaming")),
            bool(kw.get("linear_work")),
