@@ -1,6 +1,8 @@
 """Fold the Wormhole pool cells of the whole-design split into one JSON per size.
 
-    python perf/rfd4/census/wh_fold.py <raw dir with hs<S>/, b<B>[l<W>]-<S>/> <out dir>
+    python perf/rfd4/census/wh_fold.py <raw dir with hs<S>/, b<B>[l<W>]-<S>/> <out dir> [wh|bh] [host text]
+
+Blackhole's stage_a.sh writes host_split-<S>/ and batch-<S>/: link them into a raw dir under the names above.
 
 b1 comes from host_split.py (median of the warm designs), the batch cells from fair/run.py (median
 of the warm batches). A cell with no warm line is recorded as such, never filled in.
@@ -11,6 +13,8 @@ import sys
 from pathlib import Path
 
 raw, out = Path(sys.argv[1]), Path(sys.argv[2])
+tag = sys.argv[3] if len(sys.argv) > 3 else "wh"
+host = sys.argv[4] if len(sys.argv) > 4 else "172.16.102.108 (lent Galaxy chip, loaded host)"
 B1 = ["wall_s", "design_s", "device_s", "prep_s", "glue_s", "glue_cond_s", "glue_heads_s", "glue_pair_s",
       "sampler_s", "decode_s", "write_s", "featurize_s", "host_s"]
 
@@ -24,7 +28,7 @@ def med(rows, k):
 
 
 for size in sorted({int(d.name.rsplit('-', 1)[-1].lstrip('hs')) for d in raw.iterdir() if d.name[0] in 'hb'}):
-    doc = {"arch": "wormhole", "host": "172.16.102.108 (lent Galaxy chip, loaded host)", "tree": "7b891f9817",
+    doc = {"arch": {"wh": "wormhole", "bh": "blackhole"}[tag], "host": host, "tree": "7b891f9817",
            "size": size, "recipe": "thinking_medium", "steps": 60}
     rows = lines(raw / f"hs{size}" / "split.jsonl")
     warm = [r for r in rows if r["kind"] == "warm"]
@@ -59,5 +63,5 @@ for size in sorted({int(d.name.rsplit('-', 1)[-1].lstrip('hs')) for d in raw.ite
         else:
             c["result"] = "no warm batch before the wall cap"
         doc[cell.rsplit("-", 1)[0]] = c
-    (out / f"wh-split-{size}.json").write_text(json.dumps(doc, indent=1) + "\n")
+    (out / f"{tag}-split-{size}.json").write_text(json.dumps(doc, indent=1) + "\n")
     print(size, {k: (v.get("wall_s") or v.get("s_per_design") or v.get("result")) for k, v in doc.items() if k[0] == "b"})
