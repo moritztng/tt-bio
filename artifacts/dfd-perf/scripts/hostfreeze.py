@@ -9,7 +9,7 @@ per freeze, the step and the per-head max |score| that tripped it.
 Note on "the same seed": WORKLOAD-S runs UNSEEDED (`workload_s5.py` builds DockOptions with
 no seed, default None), so the glx_wls5 draws cannot be replayed. Seeds here are a sweep.
 """
-import argparse, json, time, sys
+import argparse, dataclasses, json, time, sys
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
@@ -18,6 +18,8 @@ ap.add_argument("--unseeded", type=int, default=3)
 ap.add_argument("--out", default="/home/ttuser/scratch/dfd/host/freeze1.json")
 ap.add_argument("--only", help="one ligand name, for a second process beside a running sweep")
 ap.add_argument("--seed0", type=int, default=0, help="first seed of the sweep")
+ap.add_argument("--device", default="cpu", help="tt runs the same seeds on a card, tile form")
+ap.add_argument("--dir", default="/home/ttuser/scratch/dfd/host/freeze1", help="pose output")
 args = ap.parse_args()
 
 import torch
@@ -60,9 +62,9 @@ def guard_scores(score):
 sampling.off_schedule = off_schedule
 sampling.guard_scores = guard_scores
 
-opts0 = DockOptions(device="cpu")
+opts0 = DockOptions(device=args.device, **({"edge_tp": "tile"} if args.device == "tt" else {}))
 model = dock_run.load_model(opts0)
-OUT = Path("/home/ttuser/scratch/dfd/host/freeze1")
+OUT = Path(args.dir)
 rows = []
 runs = [(n, s) for n in LIG if args.only in (None, n)
         for s in list(range(args.seed0, args.seed0 + args.seeds)) + [None] * args.unseeded]
@@ -73,7 +75,7 @@ for name, seed in runs:
     d = OUT / f"{name}_{seed}"
     t = time.time()
     try:
-        res = dock_run.dock([job], DockOptions(device="cpu", seed=seed), d, isolate=True,
+        res = dock_run.dock([job], dataclasses.replace(opts0, seed=seed), d, isolate=True,
                             model=model)
         nf = sum(int(c.get("failed_samples", 0)) for c in res["docked"] if isinstance(c, dict))
         row = {"name": name, "seed": seed, "docked": len(res["docked"]),
@@ -85,7 +87,7 @@ for name, seed in runs:
     rows.append(row)
     print(json.dumps(row), flush=True)
     Path(args.out).write_text(json.dumps(
-        {"host": "tt-quietbox2", "device": "cpu (host torch fp32 score network)",
+        {"host": "tt-quietbox2", "device": args.device,
          "receptor": "5SAK_ZRY", "runs": rows, "events": EVENTS,
          "note": "WORKLOAD-S is unseeded; these seeds are a sweep, not a replay."}, indent=1))
 print("done", flush=True)
