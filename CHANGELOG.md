@@ -6,13 +6,79 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Added
+- **Device-resident RFD4-Proteina training (`--resident`, `--mesh`, `--dry-run`) beats NVIDIA DGX B200 on throughput per dollar on both one Blackhole chip and a full 32-chip Blackhole Galaxy.** On Blackhole, `--resident` is on by default with `--optimizer muon` (1.69 s/step mean and 1.58x throughput per dollar vs DGX B200 under upstream's Poisson(3) recycle schedule, 1.45 s/step at depth 2, 15.83 GB peak DRAM at crop 256, 1350 MHz; opt out with `--no-resident` or fall back to host AdamW with `--optimizer adamw`). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`, `2x4`, `4x4`, `8x4`, auto-selected when `--chips` matches a Galaxy mesh, with `--dp-cards` fallback on non-Galaxy boxes) runs 2D Ring CCL SPMD data parallelism at 1.75 s/step (18.30 examples/s, 1.53x throughput per dollar vs DGX B200, 69.1 ms sync, 0 B DRAM drift, 558/558 bit-identical consensus; 83.7 % scaling efficiency at depth 2). `--dry-run` reports measured Blackhole memory and timing tables without opening a device, invalid flag/mesh combinations refuse before launch, training tracks upstream's 2,000-step loss curve within 3.2 % running mean in float32 attention (exact loss parity at `8.2e-6` relative error), and inference/design outputs stay bit-identical (`0.000 A`) when gradients are off. See [`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own).
+
+### Changed
+- **Boltz-2 deep-MSA folds are 5 to 7 % faster on Wormhole.** `process_msa_features` computes the MSA profile with `torch.bincount`, `TrunkModule` uploads compact MSA indices and scalars for an on-chip embedding gather instead of a 1.1 GB one-hot tensor, and `MSALayer` reuses pair-weighted averaging head weights across row chunks. On a Wormhole Galaxy chip at 1000 MHz (normal mode, 8,192 MSA rows), plain folds drop from 26.6 to 25.3 s at 506 tokens (-1.3 s) and from 43.2 to 41.0 s at 690 tokens (-2.2 s). Graded on 506 and 690 tokens within the seed floor (tensor parity within 1 bf16 ULP, `pcc=1.0`; bincount bit-exact).
+- **ESMFold2 avoids kernel recompilation on new sequence lengths.** The atom axis pads to 256-atom buckets and the
+  trunk, structure head and confidence head run at the token bucket with padded keys masked out, reusing compiled
+  programs across lengths. On a served Wormhole Galaxy chip at 1000 MHz (`--fast`), folding an unseen ~680-residue
+  sequence drops from 85.9 s to 50.8 s (1.69x). Graded on Wormhole and Blackhole (`--fast` CA RMSD 0.069 A on WH
+  and 0.086 A on BH for T4L, 0.000 A on BH for 681 aa and custom MSA).
+- **BindCraft 2 MSA row attention uses the fused triangle-attention SDPA on Blackhole.** Folding the two MSA rows into the head axis removes 1,158 programs and 918 calls per gradient iteration (-0.066 s/it synced, -0.032 s/it derived device at the row-attention sites on Blackhole at 1350 MHz). Graded PASS on 27 PD-L1 trajectories (13/27 accepted vs 8/30 TT-REF and 10/34 GPU, 17/27 completed vs 16/30). See [`docs/tuning-flags.md`](docs/tuning-flags.md#bindcraft-2-round-kernels).
+- **`tt-bio dock` runs on the card.** On a host with a Tenstorrent card the convolutions of both the score and the
+  confidence network run on the card, otherwise on CPU. The card's confidence network ranks poses exactly as
+  upstream's does. See [`docs/docking.md`](docs/docking.md).
+- **Ranking docked poses on the card no longer recompiles for every ligand.** The confidence network pads its
+  pose-dependent edge sets to a small set of sizes, so a new ligand or pose set reuses the programs the first one
+  compiled: an unseen pose set took 7.5 to 130 s on three test ligands and now takes 0.9 to 1.4 s (one Galaxy
+  chip at 1350 MHz). The receptor's all-atom graph is also built once per structure file instead of once per
+  ligand. Ranking is unchanged on those ligands.
+- **Ranking docked poses on the card is about 14 % faster per pose.** The receptor-only convolutions of the
+  confidence network's first layer run once per receptor instead of once per pose: 0.047 / 0.090 / 0.086 s ->
+  0.040 / 0.078 / 0.074 s of card time per pose on three test ligands (one Galaxy chip at 1350 MHz). Scores are
+  bit-identical.
+- **Protenix-v2 `--fast` is about 1 s faster on Blackhole.** It takes the attention read Wormhole got in 0.46.0. A warm
+  512-token fold is a median 1.0 s faster at 1312-1343 MHz, faster on 11 of 11 complexes. Graded on 11 complexes x 4
+  seeds inside the fast-mode accuracy bar (CA-lDDT -0.002, docking success 37 -> 36 of 44).
+
+### Fixed
+- **`tt-bio dock` no longer writes a pose far outside the receptor.** On a few inputs the score network returns a
+  huge finite number for one sample at one step, and that sample could end up 1e8 A or more away and still be
+  ranked first. Such a sample is now stopped and left out, so a complex can return fewer than
+  `--samples_per_complex` poses. The count is printed on stderr and reported as `failed_samples` in the JSON.
+  The other samples are unchanged. See [`docs/docking.md`](docs/docking.md).
+- **Writing a result no longer stalls on a host that has been serving for a day.** numpy asks the kernel for huge
+  pages behind every large array, and once the host has no free 2 MB block each such write waits on memory
+  compaction: filling four 127 MB arrays took 4.5 to 5.8 s on a Galaxy up 26 hours and 0.24 s without the request.
+  tt-bio now turns the request off at import. Set `NUMPY_MADVISE_HUGEPAGE=1` to keep it. Results are unchanged.
+
+## [0.47.0] - 2026-11-28
+
+### Added
+- **`tt-bio train batches/ --model rfd4` trains RFD4-Proteina's release trunk weights on Tenstorrent cards.** Each
+  step runs `k` noise candidates through the production trunk with gradients off, picks the winner on upstream's
+  flow-matching objective, and tapes the winner's last recycle using upstream's Muon + Adam update rule. Supports
+  single-chip and multi-chip data parallel (`--chips`), checkpoint and bit-identical resume from the same `--out`,
+  `status.json` / `progress.jsonl`, and refuses unhonoured flags by name. Inference and design outputs are
+  byte-identical when gradients are off. See [`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own).
 - **`tt-bio dock --model diffdock` places a ligand in a receptor and ranks the poses.** DiffDock-L, end to end:
   upstream's four-column CSV or a tt-bio job YAML in, upstream's `rank1.sdf` / `rank1_confidence-0.42.sdf` layout
   out, plus a `confidence.json` with the ranking. Defaults are the published inference recipe, so a plain command
   reproduces the paper's settings, and `tt-bio weights --download diffdock` fetches the v1.1 release. The score
   network is graded against upstream's own at PCC 0.9999999999984 or better across three complexes at five points
-  of the schedule. On a host with a Tenstorrent card the score network runs on the card, otherwise on CPU;
-the confidence network stays on the host. Every upstream inference option has a
+  of the schedule. On a host with a Tenstorrent card the convolutions of both the score and the confidence network
+  run on the card, otherwise on CPU; the card's confidence network ranks poses exactly as upstream's does. Every
+  upstream inference option has a flag: `--ligand`, `--name`, `--weights`, `--confidence_checkpoint`, `--no_confidence`, `--actual_steps`,
+  `--initial_noise_std`, `--init_at_residue`, `--sampler`, `--deterministic`, `--no_model`, `--pocket`,
+  `--pocket_radius`, `--minimize`, `--gnina_path` and `--limit_failures`. See
+  [`docs/docking.md`](docs/docking.md).
+
+### Changed
+- **ESMFold2 and ESMFold2-Fast fold about 4 % faster on Wormhole**, in both normal and `--fast` mode. A 512-residue
+  fold on a Galaxy chip at 1000 MHz: ESMFold2 22.9 -> 21.8 s (normal) and 22.2 -> 21.3 s (`--fast`), ESMFold2-Fast
+  13.5 -> 13.0 s and 13.4 -> 12.9 s. The triangle update keeps one pair tensor in 8-bit block floating point across
+  two kernels; structures change slightly and pass each mode's accuracy bar on 11 complexes x 4 seeds.
+
+## [0.46.0] - 2026-11-27
+
+### Added
+- **`tt-bio dock --model diffdock` places a ligand in a receptor and ranks the poses.** DiffDock-L, end to end:
+  upstream's four-column CSV or a tt-bio job YAML in, upstream's `rank1.sdf` / `rank1_confidence-0.42.sdf` layout
+  out, plus a `confidence.json` with the ranking. Defaults are the published inference recipe, so a plain command
+  reproduces the paper's settings, and `tt-bio weights --download diffdock` fetches the v1.1 release. The score
+  network is graded against upstream's own at PCC 0.9999999999984 or better across three complexes at five points
+  of the schedule. It runs on CPU for now; the card path comes next. Every upstream inference option has a
   flag: `--ligand`, `--name`, `--weights`, `--confidence_checkpoint`, `--no_confidence`, `--actual_steps`,
   `--initial_noise_std`, `--init_at_residue`, `--sampler`, `--deterministic`, `--no_model`, `--pocket`,
   `--pocket_radius`, `--minimize`, `--gnina_path` and `--limit_failures`. See
@@ -24,10 +90,6 @@ the confidence network stays on the host. Every upstream inference option has a
 - **Protenix-v2 is about 2 % faster on Wormhole.** The pair-biased token attention now runs as one fp32 program read
   straight out of the fused projection, in both modes: 512 tokens at 1000 MHz go 40.2 -> 39.4 s (`--fast`) and
   46.2 -> 45.6 s. Graded on 11 complexes x 4 seeds with no accuracy loss; Blackhole is unchanged.
-- **ESMFold2 and ESMFold2-Fast fold about 4 % faster on Wormhole**, in both normal and `--fast` mode. A 512-residue
-  fold on a Galaxy chip at 1000 MHz: ESMFold2 22.9 -> 21.8 s (normal) and 22.2 -> 21.3 s (`--fast`), ESMFold2-Fast
-  13.5 -> 13.0 s and 13.4 -> 12.9 s. The triangle update keeps one pair tensor in 8-bit block floating point across
-  two kernels; structures change slightly and pass each mode's accuracy bar on 11 complexes x 4 seeds.
 
 ## [0.45.2] - 2026-11-25
 

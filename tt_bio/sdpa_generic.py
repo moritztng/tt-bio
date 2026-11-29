@@ -458,14 +458,23 @@ def _twin(src, orig, alt):
     return src.replace(orig, f"#ifdef QKV_FUSED_W\n{alt}\n#else\n{orig}\n#endif", 1)
 
 
+_BARRIER_ORIG = "    constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();"
+_BARRIER_ALT = ("#ifdef READER_BARRIER_T\n"
+                "    constexpr uint32_t barrier_threshold = READER_BARRIER_T;\n"
+                "#else\n"
+                "    constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();\n"
+                "#endif")
+
 # MASK_CHAIN (`build(mask_chain=True)`): a batch-broadcast mask is read from DRAM once per (head, q range) instead
 # of once per sample. The cores that walk the same heads and q chunks for different samples form a unicast chain on
 # the K/V chain's semaphores and coordinates (the K/V chain itself never fires: its batch is out of range): the first
 # reads each mask chunk and writes it into the next core's cb_mask_in at the same L1 address, which waits for it in
-# place of its own read. Same tiles, so the arithmetic is unchanged.
+# place of its own read. With MASK_MCAST (`build(mask_mcast=True)`), the samples of each span occupy one contiguous
+# strip on the grid and the injector multicasts each chunk to all receivers in one hop. Same tiles, same arithmetic.
 _MASK_READ_ORIG = ("                            uint32_t tile_idx = 0;\n"
                    "                            for (uint32_t row = 0; row < Sq_chunk_t; ++row) {")
-_MASK_READ_CHAIN = ("                            uint32_t tile_idx = 0;\n#ifdef MASK_CHAIN\n"
+_MASK_READ_CHAIN = ("                            uint32_t tile_idx = 0;\n#ifdef ABLATE_MASK_READ\n"
+                    "                            if (false)\n#elif defined(MASK_CHAIN)\n"
                     "                            if (is_chain_participant && !is_injector) {\n"
                     "                                noc_semaphore_set(receiver_semaphore_addr_ptr, INVALID);\n"
                     "                                noc_semaphore_inc(sender_semaphore_noc_addr, 1);\n"
@@ -474,7 +483,20 @@ _MASK_READ_CHAIN = ("                            uint32_t tile_idx = 0;\n#ifdef 
                     "                            for (uint32_t row = 0; row < Sq_chunk_t; ++row) {")
 _MASK_PUSH_ORIG = ("                            noc_async_read_barrier();\n"
                    "                            cb_push_back(cb_mask_in, mask_chunk_tiles);")
-_MASK_PUSH_CHAIN = ("                            noc_async_read_barrier();\n#ifdef MASK_CHAIN\n"
+_MASK_PUSH_CHAIN = ("                            noc_async_read_barrier();\n#if defined(MASK_CHAIN) && !defined(ABLATE_MASK_READ)\n"
+                    "#ifdef MASK_MCAST\n"
+                    "                            if (is_chain_participant && is_injector) {\n"
+                    "                                const uint32_t m0 = get_write_ptr(cb_mask_in);\n"
+                    "                                noc_semaphore_wait(sender_semaphore_addr_ptr, sender_wait_count);\n"
+                    "                                noc_semaphore_set(sender_semaphore_addr_ptr, 0);\n"
+                    "                                const uint64_t m_base = noc_index == 0\n"
+                    "                                    ? get_noc_multicast_addr(prev_physical_x, prev_physical_y, next_physical_x, next_physical_y, 0)\n"
+                    "                                    : get_noc_multicast_addr(next_physical_x, next_physical_y, prev_physical_x, prev_physical_y, 0);\n"
+                    "                                noc_async_write_multicast(m0, m_base | m0, mask_chunk_tiles * mask_tile_bytes, mcast_num_dests, true);\n"
+                    "                                noc_semaphore_set_multicast(valid_semaphore_addr, m_base | receiver_semaphore_l1_addr, mcast_num_dests);\n"
+                    "                                noc_async_write_barrier();\n"
+                    "                            }\n"
+                    "#else\n"
                     "                            if (is_chain_participant && !is_sink) {\n"
                     "                                const uint32_t m0 = get_write_ptr(cb_mask_in);\n"
                     "                                noc_semaphore_wait(sender_semaphore_addr_ptr, 1);\n"
@@ -483,7 +505,8 @@ _MASK_PUSH_CHAIN = ("                            noc_async_read_barrier();\n#ifd
                     "                                                mask_chunk_tiles * mask_tile_bytes);\n"
                     "                                noc_async_writes_flushed();\n"
                     "                                noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);\n"
-                    "                            }\n#endif\n"
+                    "                            }\n"
+                    "#endif\n#endif\n"
                     "                            cb_push_back(cb_mask_in, mask_chunk_tiles);")
 
 
@@ -511,7 +534,7 @@ def qkv_fused_kernel_dir(frame=False) -> Path:
     rows = "(nb * QKV_ROWS_T + {r}) * QKV_FUSED_W"
     kv_rows = "(nb * QKV_ROWS_T + {r}) * AF_KV_W"
     reader = (_kdir() / "dataflow/reader_interleaved.cpp").read_text()
-    for orig, alt in ((_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN)):
+    for orig, alt in ((_BARRIER_ORIG, _BARRIER_ALT), (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN)):
         assert reader.count(orig) == 1, ("mask_chain: the wheel's reader changed", orig)
         reader = reader.replace(orig, alt, 1)
     if frame:
@@ -575,6 +598,58 @@ def box_split(B: int, H: int, Q: int, cores: int):
         best = (cub[0], tuple((b, min(b + tb, B), h, min(h + th, H), q, min(q + tq, Q))
                               for b in range(0, B, tb) for h in range(0, H, th) for q in range(0, Q, tq)))
     return best
+
+
+def _mcast_pack(boxes, gx: int, gy: int, device):
+    """Pack every multi-sample span sharing (b_cnt, h, h_end, q, q_end) into a disjoint 1D strip on the
+    (gx, gy) grid, verifying physical bounding-box exclusivity on `device`. Returns (placed_boxes, mcast_info)
+    or None if the grid cannot pack every span cleanly (caller falls back to unicast MASK_CHAIN)."""
+    groups = {}
+    for b in boxes:
+        groups.setdefault((b[1] - b[0],) + tuple(b[2:]), []).append(b)
+    multi = [g for g in groups.values() if len(g) > 1]
+    singles = [g[0] for g in groups.values() if len(g) == 1]
+    if not multi:
+        return None
+    L = len(multi[0])
+    if any(len(g) != L for g in multi) or L > max(gx, gy):
+        return None
+    slots = []
+    hx = (gx // L) * L
+    for y in range(gy):
+        for x0 in range(0, hx, L):
+            slots.append([y * gx + x0 + k for k in range(L)])
+    vy = (gy // L) * L
+    for x in range(hx, gx):
+        for y0 in range(0, vy, L):
+            slots.append([(y0 + k) * gx + x for k in range(L)])
+    if len(multi) > len(slots):
+        return None
+    phys = {i: device.worker_core_from_logical_core(ttnn.CoreCoord(i % gx, i // gx)) for i in range(gx * gy)}
+    placed = [None] * (gx * gy)
+    info = {}
+    used = set()
+    for grp, slot in zip(multi, slots):
+        inj = phys[slot[0]]
+        recs = [phys[ci] for ci in slot[1:]]
+        rx0, ry0 = min(c.x for c in recs), min(c.y for c in recs)
+        rx1, ry1 = max(c.x for c in recs), max(c.y for c in recs)
+        inside = {i for i, c in phys.items() if rx0 <= c.x <= rx1 and ry0 <= c.y <= ry1}
+        if inside != set(slot[1:]):
+            return None
+        placed[slot[0]] = grp[0]
+        info[slot[0]] = (True, rx0, ry0, rx1, ry1, L - 1)
+        used.add(slot[0])
+        for box, ci in zip(grp[1:], slot[1:]):
+            placed[ci] = box
+            info[ci] = (False, inj.x, inj.y, 0, 0, 0)
+            used.add(ci)
+    free = [i for i in range(gx * gy) if i not in used]
+    if len(singles) > len(free):
+        return None
+    for box, ci in zip(singles, free):
+        placed[ci] = box
+    return placed, info
 
 
 def plan_for_shape(seq, heads, head_dim, q_chunk, k_chunk, grid=(11, 10), split=None,
@@ -721,8 +796,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
           split=None, kv_buffer_factor=2, fuse_qkv=None, gate=None, im_dtype=None,
           out_im_dtype=None, stats_dtype=None, kv_window=None, qkv_fused=None, css=None,
           keypad=None, merged_out=False, rows=None, kv_chain=False, boxes=None,
-          mask_chain=False, pv_l1acc=False, atom_frame=None, streaming=False,
-          linear_work=False):
+          mask_chain=False, mask_mcast=False, pv_l1acc=False, atom_frame=None, mask_preload=False,
+          streaming=False, linear_work=False):
     """The ProgramDescriptor for the fold's SDPA call.
 
     `rows` is the real sequence length when q, k and v are head-pitched `[B, H, rows + 32, DH]`
@@ -746,6 +821,11 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     that multiply as its own program. Head-major and DHt == 1, so gate tile i is output tile i.
 
     `pv_l1acc` runs the compute kernel of `pv_l1acc_kernel_dir` (not with `css`, which patches its own).
+    `mask_preload` runs tt_bio's own compute kernel (`kernels/triatt_sdpa`, the wheel's plus guarded blocks) with
+    `QK_MASK_PRELOAD`: each k chunk's mask tiles are copied into the dest the QK matmul then accumulates onto, and
+    the separate mask-add pass over the packed scores (two unpacks, an add, a pack) does not run. The scores are
+    rounded to the score CB once instead of twice. "kernel" compiles that kernel without the define (a probe's
+    control: same arithmetic as the wheel's).
 
     `css` is `(lists, counts)` from `css_lists` (lists on device, ROW_MAJOR uint32): q chunk i visits
     only the key chunks its row lists (`css_kernel_dir`).
@@ -990,6 +1070,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         # kernel's other granularities use.
         defines["GATE_GRANULARITY"] = str(
             valid_granularity(p["Sq_chunk_t"], max(p["dst_size"] // 2, 1)))
+    if mask_preload and mask_preload != "kernel":
+        defines["QK_MASK_PRELOAD"] = "1"
     if im_dtype not in (None, ttnn.bfloat16):
         # The block row-max LLK streams the score tiles at bf16's tile stride (its own header says
         # the operand must be bfloat16_b), so a narrower score CB takes the per-tile reduce.
@@ -1042,9 +1124,10 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         defines["KV_CHAIN_EVERY_BATCH"] = "1"
         CHAIN_BUILDS[0] += 1
     links = {}
+    mcast_info = {}
     if mask_chain and qkv_fused is not None and p["bcast_batch"] and not chained:
         # core -> (position, chain); a chain is the cores with one (head, q) range and one sample count
-        spans = {}
+        raw_boxes = []
         for i in range(num_cores):
             b = boxes[i] if boxes is not None and i < len(boxes) else None
             if boxes is None and i < used:
@@ -1055,12 +1138,27 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
                 b = (b[0], b[1], b[2], min(b[2] + p["nh_per_core"], p["NQH"]),
                      b[4], min(b[4] + p["q_per_core"], p["q_num_chunks"]))
             if b and b[0] < b[1] and b[2] < b[3] and b[4] < b[5]:
-                spans.setdefault((b[1] - b[0],) + tuple(b[2:]), []).append(i)
-        for chain in spans.values():
-            for pos, i in enumerate(chain):
-                links[i] = (pos, chain)
-        if any(len(c) > 1 for c in spans.values()):
+                raw_boxes.append((i, b))
+        packed = _mcast_pack([b for _, b in raw_boxes], gx, gy, device) if mask_mcast else None
+        if packed is not None:
+            empty = (p["B"], p["B"], p["NQH"], p["NQH"], 0, 0)
+            placed, mcast_info = packed
+            boxes = tuple(b if b is not None else empty for b in placed)
+            reader_ct[30] = 1
             defines["MASK_CHAIN"] = "1"
+            defines["MASK_MCAST"] = "1"
+            if mask.dtype == ttnn.bfloat16 and "READER_BARRIER_T" not in defines:
+                # Match fp32's 8 KB DRAM burst cadence (2 * 4 KB = 4 * 2 KB); beats bar=2 at all 3 Kestrel sizes.
+                defines["READER_BARRIER_T"] = "4"
+        else:
+            spans = {}
+            for i, b in raw_boxes:
+                spans.setdefault((b[1] - b[0],) + tuple(b[2:]), []).append(i)
+            for chain in spans.values():
+                for pos, i in enumerate(chain):
+                    links[i] = (pos, chain)
+            if any(len(c) > 1 for c in spans.values()):
+                defines["MASK_CHAIN"] = "1"
     dlist = sorted(defines.items())
 
     kd = kernel_dir or _kdir()
@@ -1079,6 +1177,10 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     if pv_l1acc:
         assert css is None, "pv_l1acc and css both patch the compute kernel"
         compute_src = str(pv_l1acc_kernel_dir() / "compute/sdpa.cpp")
+    if mask_preload:
+        assert css is None and not pv_l1acc, "mask_preload runs tt_bio's own compute kernel"
+        assert not (streaming or linear_work), "mask_preload is not built with streaming or the pack grid"
+        compute_src = str(Path(__file__).resolve().parent / "kernels/triatt_sdpa/compute/sdpa.cpp")
 
     q_a, k_a, v_a = q.buffer_address(), k.buffer_address(), v.buffer_address()
     m_a, o_a = mask.buffer_address(), out.buffer_address()
@@ -1094,6 +1196,10 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     def chain_args(i, lb, lbe, ln, lq, lqe):
         # reader_interleaved.cpp chain block: participant, injector, sink, batch, head, q start, q count,
         # prev x, y, next x, y, next core's q chunks, mcast dests, mcast wait (unicast: mcast_enabled 0)
+        if i in mcast_info:
+            is_inj, x0, y0, x1, y1, nd = mcast_info[i]
+            return [1, int(is_inj), int(not is_inj), 0xFFFFFFFF, 0xFFFFFFFF, 0, 0,
+                    x0, y0, x1, y1, 0, nd, nd]
         if i in links and len(links[i][1]) > 1:
             # the K/V chain's batch and head are out of range, so only the mask moves
             pos, chain = links[i]
@@ -1221,7 +1327,8 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            kw.get("kv_window"), kw.get("qkv_fused"), kw.get("css") is not None, bool(kw.get("merged_out")),
            kw.get("atom_frame"),
            kw.get("rows"), bool(kw.get("kv_chain")), kw.get("boxes"), bool(kw.get("mask_chain")),
-           bool(kw.get("pv_l1acc")),
+           bool(kw.get("mask_mcast")),
+           bool(kw.get("pv_l1acc")), kw.get("mask_preload") or False,   # True and "kernel" build different defines
            bool(kw.get("streaming")),
            bool(kw.get("linear_work")),
            # compiled in as EXP_APPROX_MODE: without it a same-shape approx call gets the exact program, or the reverse

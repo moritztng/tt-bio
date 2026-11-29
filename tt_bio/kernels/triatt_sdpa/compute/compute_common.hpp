@@ -1711,8 +1711,9 @@ ALWI void matmul_blocks(
     cb_reserve_back(out_cb, output_num_tiles);
 #ifdef QK_MASK_PRELOAD
     if (preload_mask) {
-        // The persistent mask block for this k chunk is tiles [mask_base, mask_base + M*N), laid
-        // out like the output; it is never popped.
+        // The mask block for this k chunk is tiles [mask_base, mask_base + M*N), laid out like the
+        // output. PERSISTENT_MASK never pops it; without it the caller pops the chunk at the front
+        // (mask_base 0) once the scores are packed.
         cb_wait_front(mask_cb, mask_base + output_num_tiles);
     }
 #endif
@@ -2424,7 +2425,7 @@ void sdpa_inner_loop(
              *
              * matmul_blocks internally waits on both inputs
              */
-#if defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD)
+#ifdef QK_MASK_PRELOAD
             // Only where the add below would run on every k chunk: a provided mask, nothing causal,
             // windowed, ring or lightweight.
             const bool qk_mask_preload = use_provided_mask && !is_causal && sliding_window_size == 0 &&
@@ -2454,13 +2455,22 @@ void sdpa_inner_loop(
                 qk_subblock_h,
                 qk_subblock_w,
                 true /*transpose*/
-#if defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD)
+#ifdef QK_MASK_PRELOAD
                 ,
                 false,
                 cb_mask_in,
                 0,
+#ifdef ABLATE_MASK_PRELOAD
+                // Attribution only: neither the copy nor the add runs, the scores come back unbiased.
+                false,
+#else
                 qk_mask_preload,
+#endif
+#ifdef PERSISTENT_MASK
                 k_chunk * qk_chunk_tiles
+#else
+                0
+#endif
 #endif
             );
             }
@@ -2522,6 +2532,15 @@ void sdpa_inner_loop(
                     if (!qk_mask_preload) {
                         add_block_inplace<false>(
                             cb_qk_im, cb_mask_in, qk_chunk_tiles, k_chunk * qk_chunk_tiles);
+                    }
+#elif defined(QK_MASK_PRELOAD)
+                    // The stock double-buffered mask chunk, already in the scores: consume it. The
+                    // add it replaces pops and re-pushes in0 with no net effect, so only the mask
+                    // pop is left of it.
+                    if (qk_mask_preload) {
+                        cb_pop_front(cb_mask_in, qk_chunk_tiles);
+                    } else {
+                        add_block_inplace(cb_qk_im, cb_mask_in, qk_chunk_tiles);
                     }
 #elif defined(PERSISTENT_MASK) && defined(ABLATE_MASKADD)
                     // Instrument arm: the reader still fills the whole fronted mask, so this
