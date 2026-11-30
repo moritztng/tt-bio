@@ -5,7 +5,7 @@
 #       "42 66 101 2024 8888" CHIP [CHIP ...]
 # --model / --args: another model and the CLI flags its upstream recipe needs (Kestrel: --model opendde-v2
 # --args "--diffusion_samples 5 --checkpoint ..."). $TT_BIO names the CLI (default: tt-bio on PATH).
-# Chip workers take case+seed folds by claim file, so several invocations on one host can share OUT. --reverse walks
+# Chip workers take cases by claim file, so several invocations on one host can share OUT. --reverse walks
 # the case list from the end (a second host starts there; its finished .runs are copied back and skipped). --book
 # --lock-wait S: wait up to S s for the card flock (default 0: give up at once).
 # OWNER: a chip folds only while the box's arbiter (~/spd/feed/book.py) gives its card to OWNER, and stops when not.
@@ -57,6 +57,13 @@ worker() {  # chip
   local chip=$1 me=$BASHPID
   for job in "${JOBS[@]}"; do
     read -r f flags <<< "$job"; name=${f%.json}
+    # one worker per case: predict resumes every unfinished seed in OUT's results.json, so workers sharing a case
+    # refolded each other's seeds (11-30: 14 folds for 5 seeds on four lanes). A claim whose owner died is taken over.
+    c=$OUT/.runs/$name/claim; mkdir -p "${c%/*}"
+    if ! ( set -o noclobber; echo "$me" > "$c" ) 2>/dev/null; then
+      kill -0 "$(cat "$c" 2>/dev/null)" 2>/dev/null && continue
+      echo "$me" > "$c"
+    fi
     for s in $SEEDS; do
       d=$OUT/.runs/$name/seed_$s; [ -f "$d/rc" ] && grep -q "rc=0" "$d/rc" && continue
       # the window opened before the flock was taken (await_window); once it closes this runner stops
@@ -64,18 +71,15 @@ worker() {  # chip
       # release legs keep absolute priority (book.py): a gate queued on this card's flock gets it at the fold boundary
       gate_waiting "$chip" && { echo "$(date -u +%FT%TZ) TT-STOP chip=$chip gate waiting"; return 0; }
       mkdir -p "$d"
-      if ! ( set -o noclobber; echo "$me" > "$d/claim" ) 2>/dev/null; then  # held, unless its owner died
-        kill -0 "$(cat "$d/claim" 2>/dev/null)" 2>/dev/null && continue
-        echo "$me" > "$d/claim"
-      fi
       # own process group: timeout kills only tt-bio, and an orphaned spawn worker kept card 3's lease for 7 h (11-03),
       # so every later fold on that chip exited 75. The group kill after the fold takes whatever is left.
       ( cd "$IN" && TT_VISIBLE_DEVICES=$chip TT_BIO_LEASE_CARDS=$chip TT_BIO_LEASE_HOLDER=$HOLDER \
           exec setsid timeout 5400 $TT_BIO predict "$f" --model "$MODEL" --seed "$s" \
           --out_dir "$OUT" $flags $EXTRA ) > "$d/log" 2>&1 &
       pg=$!; wait $pg; rc=$?; kill -KILL -- -$pg 2>/dev/null
-      echo "rc=$rc" > "$d/rc"; rm -f "$d/claim"; echo "$(date -u +%FT%TZ) TT-DONE chip=$chip $name $s $(cat "$d/rc")"
+      echo "rc=$rc" > "$d/rc"; echo "$(date -u +%FT%TZ) TT-DONE chip=$chip $name $s $(cat "$d/rc")"
     done
+    rm -f "$c"
   done
 }
 # each chip worker holds the fleet's card flock for its whole run: the gate and spd take ~/spd_qb2_chip<N>.lock on
