@@ -253,8 +253,8 @@ def test_protenix_family_normal_set():
     from tt_bio.opendde import BH_DIT, BH_NORMAL_LEVERS, BH_TRUNK, NORMAL_LEVERS as DDE, WH_APB
     from tt_bio.protenix import BRES_NORMAL, NORMAL_LEVERS, T2_TAIL, TRIATT_LN, WS_CHAIN
 
-    assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "apb_cat"} and DDE <= set(T.LEVERS)
-    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+    assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "apb_cat", "trimul_t1_3g"} and DDE <= set(T.LEVERS)
+    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"trimul_t1_3g"}) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
     assert BH_NORMAL_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
     assert NORMAL_LEVERS - T.NORMAL_LEVERS == {"transition_ws", "ws_l1acc", "trimul_t1_c256", "trimul_t1_c384"}
 
@@ -314,10 +314,10 @@ def test_opendde_fast_set_names_only_known_levers():
 
     assert FAST_LEVERS <= set(T.LEVERS) and {"trimul_b8in", "trimul_t2w"} | WS_CHAIN <= FAST_LEVERS and "dit_b8" not in FAST_LEVERS
     assert WH_FAST_LEVERS - FAST_LEVERS == {"trimul_t1_c384", "triatt_ln", "apb_ln", "triatt_k1", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "pz_device", "dit_mod16", "triatt_q10", "trunk_hifi2", "bres_ta_hifi3",
-                                                "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8
+                                                "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig", "trimul_t1_3g"} | WH_DIT | WH_X8
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
-    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - {"trimul_t1_3g"}) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
 
 
