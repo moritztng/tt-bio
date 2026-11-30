@@ -8,8 +8,8 @@ passes, or the DRAM traffic.
 The three kernels pipeline, so the program runs at its slowest stage and a stage's cost only shows when the
 others are cut below it. Each variant is the shipped kernel source with lines removed (its output is wrong and
 is never read): `copy` packs the constant alone, `unpack5` keeps the five unpacks and drops the four SFPU
-passes, `nogather` leaves the gathered and scale tiles unwritten. `floor` is nogather + copy: one read and one
-write of z. Synced around `reps` launches, AICLK sampled during the cell.
+passes, `nogather` leaves the gathered and scale tiles unwritten, `ghalf` gathers half the rows. `floor` is nogather +
+copy: one read and one write of z. `plain` is the shipped reader without `volatile` (same output). Synced around `reps` launches, AICLK sampled during the cell.
 """
 from __future__ import annotations
 
@@ -54,14 +54,23 @@ def compute_src(src: str, mode: str) -> str:
     return "\n".join(out) + "\n"
 
 
-def reader_src(src: str) -> str:
+def reader_src(src: str, mode: str) -> str:
+    if mode == "plain":   # the same reader through plain pointers: the output is the shipped one
+        assert "volatile " in src
+        return src.replace("volatile ", "")
+    if mode == "ghalf":   # the gather writes rows 0..15 only: what the reader costs with half the gather elsewhere
+        head = "for (uint32_t r = 0; r < 32; ++r) {"
+        assert src.count(head) == 2
+        i = src.rindex(head)
+        return src[:i] + head.replace("r < 32", "r < 16") + src[i + len(head):]
     out = [ln for ln in src.splitlines() if not any(k in ln for k in GATHER)]
     assert len(out) == len(src.splitlines()) - 3
     return "\n".join(out) + "\n"
 
 
-VARIANTS = {"full": (None, False), "unpack5": ("unpack5", False), "copy": ("copy", False),
-            "nogather": (None, True), "floor": ("copy", True)}
+VARIANTS = {"full": (None, None), "unpack5": ("unpack5", None), "copy": ("copy", None),
+            "plain": (None, "plain"), "ghalf": (None, "ghalf"), "nogather": (None, "nogather"),
+            "floor": ("copy", "nogather")}
 
 
 def main():
@@ -89,14 +98,14 @@ def main():
     shipped = PB.KERNEL_DIR
     res = {}
     with clocksample.during(period=1.0) as clk:
-        for name, (cmode, nogather) in VARIANTS.items():
+        for name, (cmode, rmode) in VARIANTS.items():
             with tempfile.TemporaryDirectory() as tmp:
                 for f in ("reader.cpp", "writer.cpp", "compute.cpp"):
                     s = (shipped / f).read_text()
                     if f == "compute.cpp" and cmode:
                         s = compute_src(s, cmode)
-                    if f == "reader.cpp" and nogather:
-                        s = reader_src(s)
+                    if f == "reader.cpp" and rmode:
+                        s = reader_src(s, rmode)
                     (Path(tmp) / f).write_text(s)
                 PB.KERNEL_DIR = Path(tmp)
                 PB._CACHE.clear()

@@ -49,6 +49,9 @@ def main():
                     help="after the warm designs, one design that compiles the off arm, then ROUNDS of "
                          "[ARM_off, ARM_on] on the one build. choist: tok_choist's wide conditioning (build "
                          "with TT_BIO_LEVERS=+tok_choist). carry: trunk.CARRY_LOW")
+    ap.add_argument("--double", nargs="+", default=[], metavar="SITE",
+                    help="one design per trunk site with that site run twice (site_cost.py's doubler, inside the "
+                         "engine): design_s minus the double_none design is what the site costs a design")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
@@ -203,6 +206,15 @@ def main():
             for on in (False, True):
                 arms[name](on)
                 one(r, f"{name}_{'on' if on else 'off'}")
+    if a.double:
+        import site_cost as SC
+        d = SC.Doubler()
+        SC.install(d, T, tenstorrent)
+        for site in ["none", "none"] + a.double:   # the first compiles nothing but allocates
+            d.target = None if site == "none" else site
+            one(0, f"double_{site}")
+        d.target = None
+        d.restore()
     if a.sync:
         one(0, "synced", sync=True)
 
