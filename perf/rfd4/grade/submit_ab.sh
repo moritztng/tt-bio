@@ -28,6 +28,8 @@
 #   n448 / nb448     same, SIZE=448
 #   n256b4 / nb256b4 tstk52f9693934 "--batch 4" +trimul_t1b8_near SIZE=256 PARTS=a BATCHES=2
 #   n224b4 / nb224b4 same, SIZE=224
+#   rpk{1,2} / rpkb{1,2}, rpn{1,2} / rpnb{1,2}, rpr{1,2} / rprb{1,2}  tstk52f9693934 "--batch 4" PARTS=b: both levers, +trimul_t1b8_near and
+#   +pair_recycle alone, twice each on seeds 1110-1113, to see which repeats byte for byte (one stkb4 design did not)
 # A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
 set -eu
 larm=$1 barm=$2 tree=$3 width=$4 lev=$5
