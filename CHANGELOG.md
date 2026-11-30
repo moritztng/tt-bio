@@ -13,6 +13,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 - **RFD4-Proteina builds its initial pair about four times faster on the card.** The gather of the distance-bin
   rows now runs as memory reads instead of a copy loop, about 0.42 s less per design at 352 tokens on one Wormhole
   chip at 1000 MHz (24.46 s to 24.05 s). Designs are bit-identical on Wormhole and Blackhole.
+- **OpenDDE folds of 704 to 1088 tokens are 1.10x to 1.19x faster on Wormhole.** From 704 tokens up the
+  triangle multiplication had fallen off its fused kernel onto a slower per-channel path; it now stays on the
+  kernel up to 1088 tokens (lever `trimul_t1_3g`, normal mode, Wormhole only). One chip at 1000 MHz, three
+  recycles: 704 tokens 101.6 to 87.2 s, 1024 tokens 240.9 to 218.1 s. Folds in that range differ from 0.49.0's
+  for the same seed by a median 0.41 A, against 1.37 A between two seeds, and pass the accuracy grade (5
+  complexes, 16 seeds). `--fast` and Blackhole are unchanged.
 - **A fleet design run batches its designs instead of queueing them, and `tt-bio design` takes `--chips N`.**
   An RFD4-Proteina or PXDesign run on a controller is cut by the cards it was given (`--chips`, else the workers
   online), and a card batches the designs the run has no card for. RFD4 designs of up to 181 tokens share a card
