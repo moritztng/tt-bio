@@ -21,6 +21,12 @@
 # FAST=1 runs both arms under the CLI's --fast: set_fast_mode(True) before the runner builds anything, so the
 # trunk takes WH_FAST_LEVERS and a signed TT_BIO_LEVERS edits that set.
 # BOX, CACHE and SPEC default to .108's (the weights cache and the reference tree's spec there).
+# SIZE=<tokens> derives the spec from the 336 one on the box (binder length = tokens - 115, same target and
+# conditions). PARTS=a BATCHES=2 makes a one-cell smoke of a shape: one cold and two warm batches an arm.
+#   n512 / nb512     tstk52f9693934 "--batch 1" +trimul_t1b8_near SIZE=512 PARTS=a BATCHES=2 (rfn-land's shape smoke)
+#   n448 / nb448     same, SIZE=448
+#   n256b4 / nb256b4 tstk52f9693934 "--batch 4" +trimul_t1b8_near SIZE=256 PARTS=a BATCHES=2
+#   n224b4 / nb224b4 same, SIZE=224
 # A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
 set -eu
 larm=$1 barm=$2 tree=$3 width=$4 lev=$5
@@ -30,6 +36,13 @@ QNAME=${QNAME:-1-rfn-a-grade2}
 R=spd/$ROW
 CACHE=${CACHE:-/home/ubuntu/spd/bat-lever/cache}
 SPEC=${SPEC:-/home/ubuntu/spd/rfn-grade/trees/t00d10f67a9/perf/dsfix/fixtures/rfd4_S336.yaml}
+REF=$SPEC
+if [ -n "${SIZE:-}" ]; then
+  SPEC=/home/ubuntu/$R/specs/rfd4_S$SIZE.yaml
+  ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/specs && grep -q '\"221-221, ' $REF &&
+    sed -e 's|\"221-221, |\"$((SIZE-115))-$((SIZE-115)), |' -e 's|input: \.\./\.\./|input: $(dirname $(dirname $(dirname $REF)))/|' $REF > $SPEC"
+fi
+BATCHES=${BATCHES:-4}
 PY=python
 [ "${FAST:-}" = 1 ] && PY="python -c 'import os, runpy, sys; from tt_bio.tenstorrent import set_fast_mode; set_fast_mode(True); sys.argv = sys.argv[1:]; sys.path.insert(0, os.path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0], run_name=\"__main__\")'"
 
@@ -39,9 +52,10 @@ ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/out ~/$R/leases
 
 for part in a:1000:L:B b:1100:B:L; do
   IFS=: read -r p seed first second <<< "$part"
+  case "${PARTS:-a b}" in *$p*) ;; *) continue ;; esac
   name=ab-$larm-$p
   cat > /tmp/$ROW-$name.sh <<CELL
-# $ROW: RFD4 336 lever/base pair on one chip ($width, $lev), seed base $seed, order $first$second
+# $ROW: RFD4 ${SIZE:-336} lever/base pair on one chip ($width, $lev), seed base $seed, order $first$second
 # mem: 24
 # cap: 2700
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
@@ -54,7 +68,7 @@ one() {  # one <L|B>
     env TT_BIO_CACHE=$CACHE BOLTZ_CACHE=$CACHE HF_HOME=$CACHE/huggingface \$LEV \\
     $PY \$T/perf/rfd4/fair/run.py --spec $SPEC --weights nvidia/RFD4-Proteina \\
       --out \$O --part wh --shared-box --max-foreign-cores 60 $width \\
-      --batches 4 --max-attempts 4 --seed $seed || exit \$?
+      --batches $BATCHES --max-attempts $BATCHES --seed $seed || exit \$?
   echo \$CHIP > \$O/chip
   touch \$O/done
 }
