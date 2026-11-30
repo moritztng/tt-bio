@@ -2666,8 +2666,8 @@ def run_bc2_stack(keep: bool) -> dict:
 
 
 # DiffDock-L's parity leg: the pose a user receives, on the card, against upstream's own pose.
-# Three PoseBusters complexes spanning ligand size (10, 16 and 26 heavy atoms; 0, 3 and 6
-# rotatable bonds), docked at the shipped default recipe at seed 42, and each rank-1 pose
+# Two PoseBusters complexes spanning ligand size (10 and 31 heavy atoms; 0 and 7 rotatable
+# bonds), docked at the shipped default recipe at seed 42, and each rank-1 pose
 # compared with upstream DiffDock-L's rank-1 pose at the same seed by the symmetry-corrected
 # RMSD `scripts/diffdock_port/pose_eval.py` grades the whole PoseBusters set with.
 #
@@ -2682,7 +2682,11 @@ def run_bc2_stack(keep: bool) -> dict:
 # generative sampler, so an absolute Angstrom bar would grade the sampler's own spread; this
 # grades drift against it. The rank-1 distance to the crystal ligand rides along in the detail
 # next to upstream's, as the number a reader actually recognises -- it is reported, not gated,
-# because at n=3 it is the sampler's variance, not an accuracy measurement.
+# because at n=2 it is the sampler's variance, not an accuracy measurement.
+#
+# Two and not more because the bar needs a complex whose pocket upstream itself reproduces across
+# seeds, and most do not at this recipe: four further candidates were docked at both seeds and all
+# four moved pocket (gate_reference.py::MAX_FLOOR_A).
 DIFFDOCK_GATE_DATA = REPO_ROOT / "tests" / "data" / "diffdock_gate"
 DIFFDOCK_GATE_SEED = 42
 DIFFDOCK_GATE_TIMEOUT_S = 2400
@@ -2706,7 +2710,7 @@ def _diffdock_gate_rmsd(pose: Path, refs: Path) -> float:
 
 
 def _diffdock_gate_receptor(cid: str, work: Path) -> Path:
-    """The committed receptor is gzipped (2.4 MB of PDB for the three, 0.6 MB compressed)."""
+    """The committed receptor is gzipped (1.4 MB of PDB for the two, 0.4 MB compressed)."""
     import gzip
     out = work / f"{cid}_protein.pdb"
     with gzip.open(DIFFDOCK_GATE_DATA / cid / f"{cid}_protein.pdb.gz", "rb") as f:
@@ -2724,7 +2728,7 @@ def _diffdock_gate_smiles(cid: str) -> str:
 
 
 def run_diffdock_pose(keep: bool) -> dict:
-    """Dock the gate's three complexes on the card and grade each rank-1 pose against upstream's
+    """Dock the gate's complexes on the card and grade each rank-1 pose against upstream's
     committed pose, under that complex's upstream seed floor. Returns a row."""
     ref_path = DIFFDOCK_GATE_DATA / "reference.json"
     row = {"model": "diffdock", "seconds": None, "complexes": {}, "n_docked": 0,

@@ -45,7 +45,7 @@ def test_every_gate_complex_carries_its_fixture_and_its_floor(reference):
 
 def test_the_leg_is_registered_everywhere_the_page_reads():
     fpg = _module("dfd_full_parity_gate", "scripts/full_parity_gate.py")
-    leg = fpg.LEGS_BY_ID["diffdock-pb3"]
+    leg = fpg.LEGS_BY_ID["diffdock-pb2"]
     assert leg.kind == "diffdock_pose" and leg.kind in fpg.DELEGATED_KINDS
     gp = _module("dfd_gate_parity", "perf/bmk/gate_parity.py")
     assert any(leg.id.startswith(p) for p in gp.LEGS["diffdock"])

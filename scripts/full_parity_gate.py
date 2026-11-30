@@ -653,14 +653,14 @@ LEGS += [
     Leg("bindcraft2-afgrad-stack", "bindcraft2", "bc2_grad", "", seeds=(0,),
         note="BindCraft 2 design-gradient round vs float64 autograd, torch bf16 as the envelope "
              "(perf/spd/bc2_stack_grade.py)"),
-    # DiffDock-L docks three PoseBusters complexes on the card at the shipped default recipe and
+    # DiffDock-L docks two PoseBusters complexes on the card at the shipped default recipe and
     # grades each rank-1 pose against upstream DiffDock-L's own pose at the same seed, committed
     # under tests/data/diffdock_gate/. The bar is that complex's upstream seed floor, measured
     # beside the pose. seeds=(0,) because the card rollout is bit-identical run to run
     # (D-dfd-perf-24) and the recipe's own seed is pinned at 42 inside the leg.
-    Leg("diffdock-pb3", "diffdock", "diffdock_pose", "", seeds=(0,),
-        note="DiffDock-L rank-1 pose vs upstream's at seed 42 on 3 PoseBusters complexes "
-             "(10/16/26 heavy atoms), each under its own upstream seed floor; crystal RMSD "
+    Leg("diffdock-pb2", "diffdock", "diffdock_pose", "", seeds=(0,),
+        note="DiffDock-L rank-1 pose vs upstream's at seed 42 on 2 PoseBusters complexes "
+             "(10 and 31 heavy atoms), each under its own upstream seed floor; crystal RMSD "
              "reported beside it"),
 ]
 
@@ -2028,7 +2028,7 @@ def _bc2_grad_verdict(report: dict) -> tuple[str, str]:
 def _diffdock_pose_verdict(report: dict) -> tuple[str, str]:
     """DiffDock-L: every complex docked and every rank-1 pose inside that complex's upstream seed
     floor. A complex that did not dock is NO-DATA for that cell and so a miss for the leg: the
-    pose is the product, and a leg that grades two of three grades a different thing each run."""
+    pose is the product, and a leg that grades one of two grades a different thing each run."""
     cells = report.get("complexes") or {}
     if not cells:
         return "ERROR", str(report.get("error") or "no complex graded")
