@@ -210,7 +210,7 @@ def main():
         import site_cost as SC
         d = SC.Doubler()
         SC.install(d, T, tenstorrent)
-        for site in ["none", "none"] + a.double:   # the first compiles nothing but allocates
+        for site in ["none"] + a.double:   # none: the doubler installed, no site doubled
             d.target = None if site == "none" else site
             one(0, f"double_{site}")
         d.target = None
