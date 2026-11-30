@@ -19,6 +19,15 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   even when others are free, four to a card at 128 tokens: four take 14.7 s on a Wormhole chip against 10.8 s for
   one. No RFD4 job is longer than four batches, so a long run hands its cards back between jobs. A batched design
   is not bit-identical to the same design run alone. See `docs/rfd4-design.md`.
+- **A chip that stops answering now ends the run with an error instead of hanging it.** tt-bio sets tt-metal's
+  device timeout to 120 s by default: when the chip completes nothing for that long, the call raises a
+  `RuntimeError` naming the timeout and the process exits non-zero about two minutes later, where it used to
+  wait for ever. The timeout watches progress, not duration, so long folds are unaffected: no healthy run of any
+  served model went even 2 s without progress at its largest Wormhole size on a cold kernel cache. A
+  `tt-bio worker` whose chip timed out exits with code 76 instead of taking the next job onto a dead chip; reset
+  the chip before restarting it. Set `TT_METAL_OPERATION_TIMEOUT_SECONDS` yourself to change the limit, `0` for
+  the old behaviour. On Blackhole, RFD4-Proteina at 512 and Boltz-2, Protenix-v2 and ESMFold-2 at 1024 each ran
+  clean on a cold kernel cache with the limit at 2 s (one chip, 1350 MHz median during every run).
 - **Batched RFD4-Proteina designs are 1.29x faster on Wormhole.** At batch sizes above one the triangle
   contraction fell back to `ttnn.matmul`; it now runs on the same L1-resident kernel a single design uses. Four
   336-token designs on one Wormhole chip at 1000 MHz take 23.3 s each instead of 30.1 s, so a batch of four is
