@@ -33,10 +33,10 @@ import sys
 
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
-ARM_BOX = dict.fromkeys(("t1b8", "t1b8b4", "wb", "wbb4"), "ubuntu@172.16.102.103")  # arms run on another box (.108's pool gave out nothing, 11-30)
+REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
+ARM_BOX = {}  # arm -> box, for an arm run on another box than BOX
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -127,7 +127,11 @@ ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": 
            "wstack": "59322df176", "wstackb4": "59322df176",
            "main2": "3a0c4e0b18", "main2b4": "3a0c4e0b18",
            "t1b8": "4f36fa9f73+trimul_t1b8_near", "t1b8b4": "4f36fa9f73+trimul_t1b8_near",
-           "wb": "4f36fa9f73", "wbb4": "4f36fa9f73"}
+           "wb": "4f36fa9f73", "wbb4": "4f36fa9f73",
+           # prc / prcb4: wk/rfn-wh-rest 9dcd610461 (base main e61c3496fd) with TT_BIO_LEVERS=+pair_recycle; prb / prbb4
+           # the same tree with the lever off, same chip (submit_ab.sh).
+           "prc": "9dcd610461+pair_recycle", "prcb4": "9dcd610461+pair_recycle",
+           "prb": "9dcd610461", "prbb4": "9dcd610461"}
 
 
 def on_main(sha):

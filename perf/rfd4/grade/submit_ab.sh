@@ -8,17 +8,20 @@
 # Two cells: `a` runs lever then base on seeds 1010-1013, `b` runs base then lever on 1110-1113,
 # so the order is counterbalanced. Out dirs are <arm>-a and <arm>-b, the layout grade_wh.py reads.
 # Arms run so far:
-#   t1b8   / wb    t4f36fa9f73  "--batch 4 --lane-width 1"  +trimul_t1b8_near  (rfn-wh-bytes, on .103)
+#   t1b8   / wb    t4f36fa9f73  "--batch 4 --lane-width 1"  +trimul_t1b8_near  (rfn-wh-bytes)
 #   t1b8b4 / wbb4  t4f36fa9f73  "--batch 4"                 +trimul_t1b8_near
+#   prc    / prb   t9dcd610461  "--batch 4 --lane-width 1"  +pair_recycle       (rfn-wh-rest)
+#   prcb4  / prbb4 t9dcd610461  "--batch 4"                 +pair_recycle
+# BOX, CACHE and SPEC default to .108's (the weights cache and the reference tree's spec there).
 # A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
 set -eu
 larm=$1 barm=$2 tree=$3 width=$4 lev=$5
-BOX=${BOX:-ubuntu@172.16.102.103}
+BOX=${BOX:-ubuntu@172.16.102.108}
 ROW=${ROW:-rfn-grade2}
 QNAME=${QNAME:-1-rfn-a-grade2}
 R=spd/$ROW
-CACHE=${CACHE:-/home/ubuntu/$R/cache}
-SPEC=${SPEC:-/home/ubuntu/$R/spec/rfd4_S336.yaml}
+CACHE=${CACHE:-/home/ubuntu/spd/bat-lever/cache}
+SPEC=${SPEC:-/home/ubuntu/spd/rfn-grade/trees/t00d10f67a9/perf/dsfix/fixtures/rfd4_S336.yaml}
 
 ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/out ~/$R/leases
   ln -sfn ~/spd/spd-orchestrator/run_cell.sh ~/$R/run_cell.sh
