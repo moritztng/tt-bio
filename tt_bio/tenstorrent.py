@@ -723,8 +723,7 @@ _FAST_MODE = False
 #                   RFD4 at 512 tokens on a p300c: trunk 1.015x)
 #   trimul_t1b8_near with trimul_t1b8, 8-row items are paired also where that gives the busiest core one more item of
 #                   seven or more (trimul_tail.t1_pair_free `near`): a and b bfp8 at RFD4's 352 bucket on a Wormhole
-#                   chip, where the contraction otherwise reads bf16. Rounds a and b as trimul_t1b8 does. RFD4's
-#                   Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS).
+#                   chip, where the contraction otherwise reads bf16. Rounds a and b as trimul_t1b8 does. Ungraded
 #   trimul_t1_c256  with trimul_t1, T1 also takes c_z = hidden = 256 (Protenix, ESMFold2) as two channel-group launches
 #                   of 16-row units (trimul_tail.T1_PLANS)
 #   trimul_t1_c384  with trimul_t1, T1 also takes c_z = hidden = 384 (OpenDDE) as three channel-group launches
@@ -1006,8 +1005,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # RFD4's own set (rfd4.trunk.NORMAL_LEVERS) names pair_block, pair_tail, pair_tail_small, pair_bias_rms, pair_write_res,
 # trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2 and
 # pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs; its Wormhole normal set
-# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, pair_bias_fuse, trimul_t1_fgmask, trimul_t2_psig and
-# trimul_t1b8_near.
+# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, pair_bias_fuse, trimul_t1_fgmask and trimul_t2_psig.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
