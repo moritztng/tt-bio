@@ -2665,24 +2665,30 @@ def run_bc2_stack(keep: bool) -> dict:
     return row
 
 
-# DiffDock-L's parity leg: the pose a user receives, on the card, against upstream's own pose.
-# Two PoseBusters complexes spanning ligand size (10 and 31 heavy atoms; 0 and 7 rotatable
-# bonds), docked at the shipped default recipe at seed 42, and each rank-1 pose
-# compared with upstream DiffDock-L's rank-1 pose at the same seed by the symmetry-corrected
-# RMSD `scripts/diffdock_port/pose_eval.py` grades the whole PoseBusters set with.
+# DiffDock-L's parity leg: the poses a user receives, on the card, against upstream's own poses.
+# Two PoseBusters complexes spanning ligand size (10 and 31 heavy atoms; 0 and 7 rotatable bonds),
+# docked at the shipped default recipe at seed 42, and each 10-pose ensemble compared with
+# upstream DiffDock-L's ensembles by the symmetry-corrected RMSD
+# `scripts/diffdock_port/pose_eval.py` grades the whole PoseBusters set with.
 #
 # The reference is upstream's float run, committed (tests/data/diffdock_gate/, produced once by
 # scripts/diffdock_port/gate_reference.py on pc CPU), never another port form: a CPU dock is
 # ~20 minutes a complex, so the gate cannot re-run it and must not substitute the port's own
 # host path for it.
 #
-# The bar is the one QUALITY.md states for a pose-level reading: the device must sit no further
-# from upstream's pose than upstream sits from ITSELF when only its seed changes (seed 42 vs 43,
-# same recipe, same box, measured per complex and committed beside the pose). DiffDock is a
-# generative sampler, so an absolute Angstrom bar would grade the sampler's own spread; this
-# grades drift against it. The rank-1 distance to the crystal ligand rides along in the detail
-# next to upstream's, as the number a reader actually recognises -- it is reported, not gated,
-# because at n=2 it is the sampler's variance, not an accuracy measurement.
+# Ensembles and not rank-1 poses, because the two sides do not share an RNG. tt-bio's --seed seeds
+# numpy, torch and random; upstream has none and is seeded by a wrapper around its own stream, so
+# the same seed number draws different noise and the rank-1 poses were never paired. Measured on
+# the card 2026-11-30: rank-1 gaps of 2.69 and 5.55 A, which is the size of upstream's own
+# seed-to-seed spread, while a genuinely paired comparison on this port reads 0.13-0.18 A. An
+# ensemble covers the sampler's spread instead of sampling it once.
+#
+# The bar: the device's ensemble sits no further from upstream's ensembles than an upstream seed
+# sits from the other upstream seeds, per complex, both sides read by the same statistic
+# (_diffdock_gate_set_distance, median over the other seeds). The floor is built from four
+# upstream seeds so it is not one noisy draw. The rank-1 distance to the crystal ligand rides
+# along in the detail next to upstream's, as the number a reader actually recognises -- reported,
+# not gated, because at n=2 it is the sampler's variance, not an accuracy measurement.
 #
 # Two and not more because the bar needs a complex whose pocket upstream itself reproduces across
 # seeds, and most do not at this recipe: four further candidates were docked at both seeds and all
@@ -2727,9 +2733,49 @@ def _diffdock_gate_smiles(cid: str) -> str:
     return Chem.MolToSmiles(Chem.RemoveHs(m))
 
 
+def _diffdock_gate_ensemble(d: Path) -> list:
+    """The 10 ranked poses a DiffDock run writes, as RDKit molecules."""
+    from rdkit import Chem
+    out = []
+    for f in sorted(d.glob("rank*_confidence*.sdf")):
+        m = next(Chem.SDMolSupplier(str(f), sanitize=True, removeHs=True))
+        if m is not None:
+            out.append(m)
+    return out
+
+
+def _diffdock_gate_set_distance(a: list, b: list) -> tuple[float, float]:
+    """How far one 10-pose ensemble sits from another, in Angstrom.
+
+    For every pose in one set, the distance to the nearest pose in the other; the statistic is
+    the larger of the two one-way means (and the same on medians, reported beside it). Symmetric,
+    so neither set can hide a missing basin by being the smaller one.
+
+    DiffDock is a generative sampler with no shared RNG between a port and upstream, so poses do
+    NOT pair at a seed and a rank-1-vs-rank-1 reading grades the sampler's own spread. The
+    ensemble does not: it covers that spread, and it is floored by the same statistic between two
+    upstream seeds, which is exactly the noise the gate has to tolerate.
+    """
+    from tt_bio.diffdock.evaluate import best_symmetry_rmsd
+    m = []
+    for x in a:
+        row = []
+        for y in b:
+            r, naive = best_symmetry_rmsd([y], x)
+            if naive:
+                raise RuntimeError("spyrmsd fell back to the naive RMSD grading a gate ensemble")
+            row.append(r)
+        m.append(row)
+    arr = __import__("numpy").asarray(m)
+    nn_a, nn_b = arr.min(axis=1), arr.min(axis=0)
+    import numpy as _np
+    return (float(max(nn_a.mean(), nn_b.mean())),
+            float(max(_np.median(nn_a), _np.median(nn_b))))
+
+
 def run_diffdock_pose(keep: bool) -> dict:
-    """Dock the gate's complexes on the card and grade each rank-1 pose against upstream's
-    committed pose, under that complex's upstream seed floor. Returns a row."""
+    """Dock the gate's complexes on the card and grade each 10-pose ensemble against upstream's
+    committed ensembles, under that complex's upstream seed floor. Returns a row."""
     ref_path = DIFFDOCK_GATE_DATA / "reference.json"
     row = {"model": "diffdock", "seconds": None, "complexes": {}, "n_docked": 0,
            "worst_over_floor": None, "gate": False, "error": None}
@@ -2742,9 +2788,10 @@ def run_diffdock_pose(keep: bool) -> dict:
         shutil.rmtree(work)   # a previous run's poses here would be graded as this one's
     work.mkdir(parents=True, exist_ok=True)
     ids = sorted(ref["complexes"])
-    print(f"\n{'='*70}\n[diffdock] rank-1 pose vs upstream DiffDock-L at seed "
+    print(f"\n{'='*70}\n[diffdock] 10-pose ensemble vs upstream DiffDock-L at seed "
           f"{DIFFDOCK_GATE_SEED}, {len(ids)} PoseBusters complexes, bar: each within that "
           f"complex's upstream seed floor\n{'='*70}", flush=True)
+    import numpy as np
     t0 = time.monotonic()
     for cid in ids:
         meta = ref["complexes"][cid]
@@ -2753,16 +2800,26 @@ def run_diffdock_pose(keep: bool) -> dict:
                "--ligand", _diffdock_gate_smiles(cid), "--name", cid, "--out_dir", str(out),
                "--seed", str(DIFFDOCK_GATE_SEED)]
         rc, timed_out = _run_fold(cmd, DIFFDOCK_GATE_TIMEOUT_S, cwd=REPO_ROOT)
-        cell = {"floor_A": meta["upstream_seed_floor_A"],
+        cell = {"floor_A": meta["ensemble_floor_A"],
                 "upstream_crystal_A": meta["upstream_rank1_crystal_A"]}
         pose = out / cid / "rank1.sdf"
-        if timed_out or not pose.is_file() or pose.stat().st_size == 0:
+        got = _diffdock_gate_ensemble(out / cid) if out.is_dir() else []
+        if timed_out or not pose.is_file() or len(got) != meta["n_poses"]:
             cell["error"] = (f"dock timed out after {DIFFDOCK_GATE_TIMEOUT_S}s" if timed_out
-                             else f"dock exited {rc} and wrote no rank-1 pose")
+                             else f"dock exited {rc} and wrote {len(got)} of "
+                                  f"{meta['n_poses']} poses")
             row["complexes"][cid] = cell
             continue
-        cell["vs_upstream_A"] = round(_diffdock_gate_rmsd(
-            pose, DIFFDOCK_GATE_DATA / meta["pose"]), 4)
+        means, meds = [], []
+        for seed in meta["seeds"]:
+            up = _diffdock_gate_ensemble(DIFFDOCK_GATE_DATA / cid / f"upstream_seed{seed}")
+            mean_nn, med_nn = _diffdock_gate_set_distance(got, up)
+            means.append(mean_nn)
+            meds.append(med_nn)
+        # Read against the upstream seeds exactly as an upstream seed is read against the others
+        # (gate_reference.py builds the floor as the median over the other seeds, worst seed).
+        cell["vs_upstream_A"] = round(float(np.median(means)), 4)
+        cell["vs_upstream_median_nn_A"] = round(float(np.median(meds)), 4)
         cell["crystal_A"] = round(_diffdock_gate_rmsd(
             pose, DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf"), 4)
         cell["over_floor"] = round(cell["vs_upstream_A"] / cell["floor_A"], 3)

@@ -2026,15 +2026,16 @@ def _bc2_grad_verdict(report: dict) -> tuple[str, str]:
 
 
 def _diffdock_pose_verdict(report: dict) -> tuple[str, str]:
-    """DiffDock-L: every complex docked and every rank-1 pose inside that complex's upstream seed
-    floor. A complex that did not dock is NO-DATA for that cell and so a miss for the leg: the
-    pose is the product, and a leg that grades one of two grades a different thing each run."""
+    """DiffDock-L: every complex docked its full pose ensemble, and every ensemble sits no
+    further from upstream's ensembles than upstream's own seeds sit from each other. A complex
+    that did not dock is NO-DATA for that cell and so a miss for the leg: the pose is the
+    product, and a leg that grades one of two grades a different thing each run."""
     cells = report.get("complexes") or {}
     if not cells:
         return "ERROR", str(report.get("error") or "no complex graded")
     detail = "; ".join(
         f"{i} " + (c["error"] if c.get("error") else
-                   f"{c['vs_upstream_A']} A vs upstream (floor {c['floor_A']} A, "
+                   f"{c['vs_upstream_A']} A vs upstream ensembles (floor {c['floor_A']} A, "
                    f"{c['over_floor']}x), crystal {c['crystal_A']} A vs "
                    f"{c['upstream_crystal_A']} A")
         for i, c in sorted(cells.items()))
