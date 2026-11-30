@@ -225,10 +225,12 @@ _FAST_READ = env_int("TT_BIO_TRIATT_FAST_READ", 0)
 # qb2: 1024 42.88 -> 34.69 ms, 512 5.116 -> 4.676, 256 0.7706 -> 0.7167).
 _PACK_GRID = env_flag("TT_BIO_TRIATT_PACK_GRID", False)
 # Beside the pack grid the streaming kernel serves from this many key tiles up, the sizes where the pair is measured
-# to pay (a0ec00a837, qb2): 512 -16.8 % and 1024 -30.2 % against the stock kernel. At 256 the pair is +11 % while
-# each alone is -7..-8 %: either one already moves q, k, v and the output at ~380 GB/s there, which reads as the
-# DRAM rate limit (not verified), so the second has nothing left to take. Below the bound the pack grid serves alone.
-_STREAM_PACK_MIN_KT = 16
+# to beat either lever alone (size sweep 4f9b155f9, qb2 c1: -7.0 % at 320, -5.1 % at 384, -7.5 % at 448, -8.9 % at
+# 512 against the better single; a0ec00a837: -30.2 % against the stock kernel at 1024). At 256 the pair is +13 %
+# while each alone is -7 %: either one already moves q, k, v and the output at ~380 GB/s there, which reads as the
+# DRAM rate limit (not verified), so the second has nothing left to take. 288 is not measured and stays below the
+# bound, where the pack grid serves alone.
+_STREAM_PACK_MIN_KT = 10
 
 
 def pack_grid() -> bool:
