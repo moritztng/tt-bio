@@ -966,6 +966,10 @@ class OpenDDE:
         if trace:
             import tt_bio.tenstorrent as _TTd
             _TTd.require_trace_region("fold(trace=True)")
+        # Same fold entry as Protenix.fold: settle the weights the last fold built on first use
+        # down to the bottom of the heap (or evict them after a refused fold). Without it a
+        # warm l1536 --fast fold found them inside the hole its 589 MiB/bank z_struct needs.
+        _T.program_cache_for(_T.input_shapes(feats), self.dev)
         P = self._protenix
         # The fold-start hook Protenix.fold runs: a new shape signature starts on an empty program
         # cache (ttnn 0.68's colliding program hash), and a fold after one DRAM refused starts on an

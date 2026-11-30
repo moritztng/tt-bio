@@ -38,6 +38,7 @@ RES_CB = 20               # bf16, 2 row tiles of the residual fc3 adds into (`re
 B1_CB, B3_CB = 21, 22     # bf16, `pair_relu`'s biases as row-replicated tiles
 DY_CB = 23                # bf16, 2 row tiles of `pair_relu_bw`'s cotangent
 ZB_CB, PW_CB, ONE_CB, SQ_CB, PB_CB = 6, 7, 15, 28, 30   # `pb`: z', W^T, ones, z'^2, the head-row tiles
+PB_STAGE_CB = 29   # `pb` on Blackhole: the writer's half-written 64 B bias rows
 RES2_CB = 24              # bf16, the second residual (`resid2`), as deep as RES_CB
 OUTB_CB = 25              # bf16, `pair_relu`'s copy of its float32 residual sum (`resid` float32)
 GRES_CB = 31              # fp32, one row tile of `pair_swiglu`'s residual gate (`gres`); c_30 is `pb`'s
@@ -205,7 +206,9 @@ def _l1_bytes(kt, nh, ct, wdtype, xdtype=ttnn.bfloat16) -> int:
 def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly, ln, bias=None, bw=False,
            resid2=None, rows=None, pb=None, gres=None):
     g = device.compute_with_storage_grid_size()
-    num_cores, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, mt, 0)
+    unit = 2 if ("WS_PB_PAIR", "1") in defines else 1   # a core takes both rows of a pair
+    num_cores, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, mt // unit, 0)
+    work1, work2 = work1 * unit, work2 * unit
 
     def cb(idx, tiles, dtype=ttnn.bfloat16):
         size = _tile_bytes(dtype)
@@ -283,6 +286,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     if pb is not None:
         # WS_PB: z' again in c_16's format, W^T, ones, z'^2, a row tile's [heads, 32] tile for the writer to scatter
         cbs += [cb(ZB_CB, ct, out.dtype), cb(PW_CB, kt), cb(ONE_CB, 1), cb(SQ_CB, kt), cb(PB_CB, 2)]
+        if unit == 2:   # 32 heads x 2 face rows x 64 B, and 64 B to align it
+            cbs.append(cb(PB_STAGE_CB, 3))
         dd = dict(defines)
         rdef = rdef + [("WS_PB_ARGS", str(len(rct))), ("WS_PB_WSLOT", str(9 + len(mc_args)))]
         rct = rct + list(ttnn.TensorAccessorArgs(pb[0]).get_compile_time_args())
@@ -428,7 +433,8 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
     multiple, no padding): the program
     also returns `dit_pair_bias.rms_pair_bias(z', wt, eps, heads, n_out)` of the z' it writes, computed on the core
     from the tiles it just made, so that call's read of z' goes. Each row tile's 32 head values land as 32 B rows of
-    the bias tiles, so the core split and row order stay the default. Returns `(x, x, biases)`, biases a list of n_out [B, heads, n, n].
+    the bias tiles, so the core split and row order stay the default. Blackhole's DRAM takes 64 B writes, so there
+    (`WS_PB_PAIR`) a core walks pair rows two at a time and writes both rows of a bias tile at once. Returns `(x, x, biases)`, biases a list of n_out [B, heads, n, n].
 
     Under a tape it runs only through its entry in `taped_ttnn` (`pair_relu`), which needs `bw_weights`
     (`relu_bw_weights`) and `ln`, and takes a residual only with `keep_x`; otherwise it returns None and the caller's composed ops run."""
@@ -445,6 +451,9 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
                                                x.device(), ttnn.DRAM_MEMORY_CONFIG) for _ in range(n_out)]
         pbd = (("WS_PB", "1"), ("WS_PB_NT", str(n // 32)), ("WS_PB_HO", str(ho)), ("WS_PB_HV", str(heads)),
                      ("WS_PB_INVC", bits(1.0 / int(x.padded_shape[-1]))), ("WS_PB_EPS", bits(float(eps))))
+        from .tenstorrent import is_wormhole
+        if not is_wormhole():
+            pbd += (("WS_PB_PAIR", "1"),)
         defines = (("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")) + (
             (("WS_Z8", "1"),) if x.dtype == ttnn.bfloat8_b else ()) + pbd
         _run(x, w1, w2, fidelity, defines, SILU_POLY, ln, resid, (b1, b2), pb=(wt, outs))
@@ -465,11 +474,9 @@ def pair_relu(x, w1, b1, w2, b2, fidelity=ttnn.MathFidelity.HiFi4, ln=None, bw_w
 
 
 def pb_eligible(x) -> bool:
-    """`pair_relu(pb=...)` takes x: [B, n, n, C] with n a tile multiple and no padding, on Wormhole only: its writer
-    places 32 B rows in DRAM, which Wormhole's 32 B DRAM alignment allows and Blackhole's 64 B does not."""
-    from .tenstorrent import is_wormhole
+    """`pair_relu(pb=...)` takes x: [B, n, n, C] with n a tile multiple and no padding."""
     ps, ls = [int(d) for d in x.padded_shape], [int(d) for d in x.shape]
-    return is_wormhole() and len(ps) == 4 and ps == ls and ps[1] == ps[2] and ps[2] % 32 == 0
+    return len(ps) == 4 and ps == ls and ps[1] == ps[2] and ps[2] % 32 == 0
 
 
 def relu_weights(w1: torch.Tensor, b1: torch.Tensor, w2: torch.Tensor, b2: torch.Tensor, device,

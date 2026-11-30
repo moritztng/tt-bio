@@ -1019,7 +1019,8 @@ _FAST_MODE = False
 #   pair_bias_rms   RFD4's pair biases (RMSNorm of the pair, the stacked bias projection, head-first layout, the split per
 #                   block) as one `dit_pair_bias.rms_pair_bias` program, with no padded token (state/rfd4/bets/pairbias.md)
 #   pair_bias_fuse  with pair_bias_rms: the pair transition (`pair_relu`) also computes the next blocks' pair biases from
-#                   the z' it writes (`pb`), so the bias call's read of z' goes. Off by default, ungraded.
+#                   the z' it writes (`pb`), so the bias call's read of z' goes. RFD4's Blackhole sets (normal and
+#                   --fast) and Wormhole normal set (rfd4.trunk.NORMAL_LEVERS, WH_NORMAL_LEVERS).
 #   pair_recycle    RFD4's recycled pair input (RMSNorm of the last z, the projection, the add into z_init rounded to
 #                   even) as one `pair_recycle` program on a bfloat16 or bfloat8_b pair stream. Not bit-identical to the three it
 #                   replaces: the norm follows the projection and neither is rounded before the add. RFD4's
@@ -1122,10 +1123,11 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # model's matching op. BoltzGen's own --fast set names dit_cond_hifi2 and its Wormhole sets triatt_ln, graded on
 # BoltzGen's designs, and its normal sets dit_pad_short.
 # RFD4's own set (rfd4.trunk.NORMAL_LEVERS) names pair_block, pair_tail, pair_tail_small, pair_bias_rms, pair_write_res,
-# trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2 and
-# pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs; its Wormhole normal set
-# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, pair_bias_fuse, trimul_t1_fgmask, trimul_t2_psig,
-# trimul_t1b8_near and pair_recycle; its Wormhole --fast set (WH_FAST_LEVERS) adds mask_at_mix_z8 and pair_recycle.
+# trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2,
+# pair_bfp8z (that pair stream as bfloat8_b), trimul_t1_fgate, pair_recycle and pair_bias_fuse, graded on RFD4's
+# designs; its Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, trimul_t1_fgmask,
+# trimul_t2_psig and trimul_t1b8_near; its Wormhole --fast set (WH_FAST_LEVERS) drops pair_bias_fuse and adds
+# mask_at_mix_z8.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type

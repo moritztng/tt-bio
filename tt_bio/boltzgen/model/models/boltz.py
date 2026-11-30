@@ -180,8 +180,11 @@ WH_LEVERS_FAST = LEVERS_FAST | HOST_LEVERS | {"atom_l1", "trimul_bres", "trimul_
 # can afford the trunk time. The levers themselves still work: TT_BIO_LEVERS=...+trimul_t1+trimul_t2+trimul_t2cm+
 # trimul_bres+triatt_ln+apb_ln+transition_ws+ws_l1dest+ws_resid+opm_jd puts them back (fast also had trimul_l1x2 and
 # triatt_ln_b8/triatt_ln_b8g, which only act on the kernels this drop removes).
+# opm_jd and trimul_bres left with the trunk group but move no arithmetic on their own: on today's normal set the CIFs
+# are byte-identical with and without them (20 of 20 designs, bg_R3 seed 0, p300 chip, 2026-11-29) and a design reads
+# 18.56 -> 18.23 s (-1.8 %, 4 b/j pairs, 3 faster and one tied, AICLK median 1337-1343 MHz, host load1 5-13).
 BH_LEVERS_NORMAL = LEVERS_NORMAL | HOST_LEVERS | {"dit_qkvf", "dit_pad_short", "dit_bpad", "dit_shard", "dit_fc123g",
-                                     "adaln_mod", "dit_shoist", "atom_l1"}
+                                     "adaln_mod", "dit_shoist", "atom_l1", "opm_jd", "trimul_bres"}
 # Blackhole fast also chunks the token DiT's fused SDPA and stages its bias at 576 (dit_chunk + dit_pad_short, the
 # pair normal already runs). On a p300 chip (AICLK mean 1321 MHz, 56 of 1152 samples below 1300): 18.28/18.46 -> 17.64/17.77
 # s/design (-0.6, -3.4 %), 19.9 -> 18.8 ms/diffusion step. Fast grade vs exact BH normal (bg_grade.py, bg_R3, seeds 0-3 x 8 designs,
@@ -213,8 +216,9 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | HOST_LEVERS | {"dit_qkvf", "dit_pad_short", "
 # chip under the trace: 17.35 -> 16.29 s/design (qb2, ~1332 MHz) and 18.91/19.59 -> 18.48/17.80 (qb1, 1350 MHz, loaded
 # host); adaln_mod alone reads as noise. Normal grade vs exact BH normal (seeds 0-7, 2026-10-31): PASS, design_ptm
 # +0.022 [+0.003, +0.044], iptm -0.005, complex_plddt +0.002, filter 64/64.
-# opm_jd in both sets, and trimul_bres + atom_l1 in normal (fast had them), leave the CIFs byte-identical in both modes
-# (bpl, qb2 p300 chip at ~1330 MHz, 2026-11-01): trunk 6.70 -> 6.26 s normal, 6.25 -> 6.00 fast.
+# With the trunk group still on, opm_jd in both sets and trimul_bres + atom_l1 in normal (fast had them) left the CIFs
+# byte-identical in both modes (bpl, qb2 p300 chip at ~1330 MHz, 2026-11-01): trunk 6.70 -> 6.26 s normal, 6.25 -> 6.00
+# fast. Fast is byte-identical with opm_jd + trimul_bres on today's set too (6 of 6 designs, 2026-11-29) but untimed.
 # Fast also reads the windowed atom attention's key windows in place (atom_kvw, as both Wormhole sets do). On a p300 chip
 # at 1350 MHz modal in both arms (kvwbh, 2026-11-19): 18.32 -> 17.45 s/design; normal reads -1.3 % and stays off. Fast
 # grade of the set vs TT_BIO_LEVERS=none (bg_R3, 5 seeds x 8 designs, 2026-11-19): PASS, median paired design CA 4.36 A
