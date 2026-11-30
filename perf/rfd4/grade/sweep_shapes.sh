@@ -16,7 +16,7 @@ set -eu
 tree=$1; shift
 BOX=${BOX:-ubuntu@172.16.102.108}
 ROW=${ROW:-rfn-grade2}
-QNAME=${QNAME:-1-rfn-b-grade2}
+QNAME=${QNAME:-3-rfn-grade2}
 PER=${PER:-4}
 R=spd/$ROW
 CACHE=${CACHE:-/home/ubuntu/spd/bat-lever/cache}
