@@ -135,6 +135,38 @@ def _trimul_ibw(n):
     return f"ibw {w}", nt / w, False
 
 
+class _Pair:
+    """Stands in for a bf16 device tensor where a planner reads only the shape and the dtype."""
+    dtype = ttnn.bfloat16
+
+    def __init__(self, *shape):
+        self.shape = self.padded_shape = list(shape)
+
+
+def _pair_proj(c):
+    """A pair projection [1, n, n, c] x [c, c] with a DRAM result. Proxy: K blocks an output tile is built in."""
+    def f(n):
+        cfg = T._pair_proj_dram_config(_Pair(1, n, n, c), _Pair(c, c))
+        if cfg is None:       # below one tile row a core a 1D split has nothing to give; anywhere else it is a finding
+            gx, gy = T.COMPUTE_GRID_MAIN
+            return "ttnn's plan", None, n * n // 32 >= gx * gy
+        return f"{cfg.per_core_M} rows/core, drain {cfg.out_block_h}x{cfg.out_block_w}, K block {cfg.in0_block_w}", \
+            (c // 32) / cfg.in0_block_w, False
+    return f
+
+
+def _ttnn_drain(c):
+    """What `ttnn.linear(core_grid=...)` plans for the same projection: ceil(m_tiles / cores) rows a core, drained in
+    the largest divisor pair that fits. Proxy: column blocks of the output row (each one more pass over the rows)."""
+    def f(n):
+        gx, gy = T.COMPUTE_GRID_MAIN
+        rows, nt = -(-(n * n // 32) // (gx * gy)), c // 32
+        h, w = T._ttnn_1d_drain(rows, nt, lambda h, w: 2 * h * BF16 + 2 * w * BF16 + h * w * (BF16 + 2 * BF16),
+                                T._matmul_cb_budget())
+        return f"{rows} rows/core, drain {h}x{w}", nt / w, False
+    return f
+
+
 def _t2cm16(n):
     """`pair_tail_cm` (RFD4): on only where halving the units lifts the core-round balance."""
     gx, gy = T.COMPUTE_GRID_MAIN
@@ -208,6 +240,8 @@ PLANNERS = {
     "trimul_chunk_c128": _trimul_chunk(128),
     "trimul_chunk_c384": _trimul_chunk(384),
     "t2cm16": _t2cm16,
+    **{f"pair_proj_c{c}": (_pair_proj(c), 2048) for c in (128, 256, 320, 384, 448)},
+    **{f"ttnn_drain_c{c}": _ttnn_drain(c) for c in (128, 256, 320, 384, 448)},
     "triatt_h4_d32_bf16": _triatt(4, 32, ttnn.bfloat16),
     "triatt_h12_d32_bf16": _triatt(12, 32, ttnn.bfloat16),
     "triatt_bw_h4_d32": _triatt_bw(4, 32),
