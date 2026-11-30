@@ -982,6 +982,10 @@ The input kernel also writes its two projections in block-fp8 so the
 contraction reads half the bytes (`trimul_t1b8`, RFD4's set only): 26.48 to 25.76 s a 512-token design on the trunk
 (1.028x, 1350 MHz, paired), 1.018x at 384, 256 unchanged; the designed chain moves 2.24 A median against a 38.8 A
 seed-to-seed spread and the binder grade passes.
+On Wormhole, RFD4's normal set also takes block-fp8 projections where the pairing costs the busiest core one work
+item in seven or more (`trimul_t1b8_near`): single designs in the 352 bucket and from 448 tokens up, most batched
+shapes from 224. Four 336-token designs drop from 22.22 to 21.01 s each on one chip at 1000 MHz, a 512-token design
+from 48.2 to 44.8 s, and the binder grade passes at batch 1 and batch 4.
 With several designs a step (`pair_batch`), the triangle multiplication takes the whole sample batch in one call and
 picks its route on the batch's pair rows, so 16 designs of 128 tokens run the route one 512-token design runs, where
 they ran one call per design. At one design a step nothing changes. 128 tokens at width 16 goes from 4.34 to 2.27 s a

@@ -62,13 +62,13 @@ def test_mask_at_mix_z8_is_wormhole_fast_only(monkeypatch, wormhole):
 
 @pytest.mark.parametrize("wormhole", [True, False])
 def test_pair_stream_fusions_are_wormhole_normal_only(monkeypatch, wormhole):
-    """Wormhole normal's own levers (the pair-stream fusions, the masked T1 gate, the tail's packer sigmoid) are
-    graded there; Blackhole and --fast run without them."""
+    """Wormhole normal's own levers (the pair-stream fusions, the masked T1 gate, the tail's packer sigmoid, the
+    near-balanced bfp8 T1 pairing) are graded there; Blackhole and --fast run without them."""
     from tt_bio.rfd4 import trunk as TR
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
     monkeypatch.setattr(T, "_FAST_MODE", False)
-    fused = {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig"}
+    fused = {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near"}
     assert (fused <= TR.mode_levers()) == wormhole
     assert TR.mode_levers() - fused == TR.NORMAL_LEVERS
     monkeypatch.setattr(T, "_FAST_MODE", True)
