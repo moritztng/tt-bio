@@ -36,9 +36,10 @@ BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
 REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t"), "spd/rfn-grade2/out")
 REMOTE.update(dict.fromkeys(("bpr", "bprb"), "rfn-grade2/out"))  # the Blackhole legs on qb2  # arm -> out dir on the box, where it is not rfn-grade's
 REMOTE.update(dict.fromkeys(("fus", "fusb"), "rfn-grade2/out-fuseh"))  # the fused-bias legs on qb2
-ARM_BOX = dict.fromkeys(("bpr", "bprb", "fus", "fusb"), "qb2")  # arm -> box, for an arm run on another box than BOX
+REMOTE.update(dict.fromkeys(("prd", "prdb"), "rfn-grade2/out-prd"))  # the Blackhole pair_recycle flip at 256 b8
+ARM_BOX = dict.fromkeys(("bpr", "bprb", "fus", "fusb", "prd", "prdb"), "qb2")  # arm -> box, for an arm run on another box than BOX
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "bpr", "bprb", "fus", "fusb")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "bpr", "bprb", "fus", "fusb", "prd", "prdb")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -135,6 +136,9 @@ ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": 
            "bpr": "414e47d8ce+pair_recycle", "bprb": "414e47d8ce",
            # fus / fusb: the Blackhole 512 legs on qb2 chip 1, main 7b20a865da + 95a510921b (wk/rfn-grade2-fuseh)
            "fus": "8f9b330b5c+pair_bias_fuse", "fusb": "8f9b330b5c",
+           # prd / prdb: Blackhole 256 b8 lane 4, rfn-land's candidate 253a548132 (pair_recycle in NORMAL_LEVERS)
+           # on its defaults against itself with the lever signed off (= main 7b20a865da's default set)
+           "prd": "253a548132", "prdb": "253a548132-pair_recycle",
            # prc / prcb4: wk/rfn-wh-rest 9dcd610461 (base main e61c3496fd) with TT_BIO_LEVERS=+pair_recycle; prb / prbb4
            # the same tree with the lever off, same chip (submit_ab.sh).
            "prc": "9dcd610461+pair_recycle", "prcb4": "9dcd610461+pair_recycle",
