@@ -939,7 +939,8 @@ _FAST_MODE = False
 #                   (state/rfd4/bets/t1c.md)
 #   trimul_t1_fgmask a masked call keeps trimul_t1_fgate where the module's owner says its masks are 0/1 (`mask01`,
 #                   RFD4): compute runs unmasked and T1's gathers zero `a` where the mask does. A padded call then
-#                   computes what the unpadded one does, so a padded design's digest moves to that recipe. In no set.
+#                   computes what the unpadded one does, so a padded design's digest moves to that recipe. RFD4's
+#                   Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS).
 #   trimul_tail_hifi2 the trimul tail's p GEMM at HiFi2; its LayerNorm and epilogue multiplies keep the trunk's
 #                   fidelity, so the one bit dropped is layer_norm(x)'s last, in srcB (Wp, bf16, sits in srcA)
 #   pair_block_hifi2 pair_block's two matmuls at HiFi2 instead of the trunk's fidelity. The bfp8 weights sit in srcA and
@@ -997,7 +998,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # RFD4's own set (rfd4.trunk.NORMAL_LEVERS) names pair_block, pair_tail, pair_tail_small, pair_bias_rms, pair_write_res,
 # trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2 and
 # pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs; its Wormhole normal set
-# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats and pair_bias_fuse.
+# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, pair_bias_fuse and trimul_t1_fgmask.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
