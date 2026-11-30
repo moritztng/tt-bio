@@ -48,7 +48,9 @@ def main():
     ap.add_argument("--ab", nargs=2, action="append", default=[], metavar=("ARM", "ROUNDS"),
                     help="after the warm designs, one design that compiles the off arm, then ROUNDS of "
                          "[ARM_off, ARM_on] on the one build. choist: tok_choist's wide conditioning (build "
-                         "with TT_BIO_LEVERS=+tok_choist). carry: trunk.CARRY_LOW")
+                         "with TT_BIO_LEVERS=+tok_choist). carry: trunk.CARRY_LOW. gather: this tree's pair_build "
+                         "kernels against --old-kernels")
+    ap.add_argument("--old-kernels", type=Path, help="another tree's tt_bio/kernels/pair_build, the gather arm's off")
     ap.add_argument("--double", nargs="+", default=[], metavar="SITE",
                     help="one design per trunk site with that site run twice (site_cost.py's doubler, inside the "
                          "engine): design_s minus the double_none design is what the site costs a design")
@@ -196,10 +198,14 @@ def main():
         one(r, "kept", keep=True)
     # One build holds both arms of each lever: off is main's path, bit for bit.
     stacked = engine.trunk.choist
+    from tt_bio import pair_build as PB
+    new_kernels = PB.KERNEL_DIR
     arms = {"choist": lambda on: setattr(engine.trunk, "choist", stacked if on else None),
-            "carry": lambda on: setattr(T, "CARRY_LOW", on)}
+            "carry": lambda on: setattr(T, "CARRY_LOW", on),
+            "gather": lambda on: (setattr(PB, "KERNEL_DIR", new_kernels if on else a.old_kernels), PB._CACHE.clear())}
     for name, rounds in a.ab:
         assert name != "choist" or stacked is not None, "build with TT_BIO_LEVERS=+tok_choist"
+        assert name != "gather" or a.old_kernels.is_dir(), "--old-kernels"
         arms[name](False)
         one(0, f"{name}_off_compile")
         for r in range(int(rounds)):
