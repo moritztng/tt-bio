@@ -123,8 +123,8 @@ def counts(client):
     (160, 4, [2, 2]),
     # More designs than chips at 336: each chip batches what would have queued.
     (336, 90, [3] * 30),
-    # A long run is cut at four engine batches a job (2 designs a batch at 336, 16 at 128).
-    (336, 1000, [8] * 125),
+    # A long run is cut at four engine batches a job (4 designs a batch at 336, 16 at 128).
+    (336, 1000, [16] * 62 + [8]),
     (128, 100, [4] * 25),
     (128, 3000, [64] * 46 + [56]),
 ])

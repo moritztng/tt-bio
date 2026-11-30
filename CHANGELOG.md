@@ -6,6 +6,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **RFD4-Proteina runs more designs per call from 224 to 512 tokens, 1.04x to 1.12x faster a design on
+  Blackhole.** The default batch is now the widest the triangle multiplication takes on its fused kernel (9 at
+  256 tokens, was 4; 4 at 384, was 1; 2 at 512, was 1). Paired on one p300c chip at about 1240 MHz: 256 tokens
+  1.042x, 320 1.071x, 384 1.120x, 512 1.048x; one Wormhole chip at 1000 MHz 1.016x at 256. A design can differ
+  from the same seed run at another width by about a seed change and passes the binder accuracy grade.
 - **DiffDock-L docking is now part of the release gate.** Leg `diffdock-pb2` docks two PoseBusters complexes
   on a Blackhole card at four seeds with the default recipe and compares each ten-pose set with upstream
   DiffDock-L's poses for the same complexes. It passes while the card's poses are no further from upstream's
@@ -67,13 +72,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   from 48.2 to 44.8 s; a single 336-token design gains under 1 %. Designs at those sizes can differ from
   0.49.0's for the same seed and pass the design quality grade, 32 designs a side at batch 1 and batch 4. No
   other model changes.
-- **An RFD4-Proteina recycle starts on one program on Wormhole.** The recycled pair input (the norm of the last
+- **An RFD4-Proteina recycle starts on one program.** The recycled pair input (the norm of the last
   pair, its projection and the add) is one kernel instead of three (lever `pair_recycle`, on by default for
-  RFD4-Proteina on Wormhole, normal and `--fast`). With the entry above, four 336-token designs on one Wormhole
+  RFD4-Proteina on Wormhole and Blackhole, normal and `--fast`). With the entry above, four 336-token designs on one Wormhole
   chip at 1000 MHz drop from 21.5 to 20.0 s each and a single one from 25.3 to 24.9 s; under `--fast` a design
   gains 0.3 s. Designs can differ from 0.49.0's for the same seed. The two entries pass the design quality grade
-  as one set, 32 designs a side at batch 1 and batch 4, and `--fast` passes with the lever on its own. No other
-  model changes.
+  as one set, 32 designs a side at batch 1 and batch 4, and `--fast` passes with the lever on its own. On one
+  Blackhole card a 512-token design drops from 20.8 to 20.5 s at 1200 MHz and passes the grade, 32 designs a side.
+  No other model changes.
 - **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
   value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
   on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
