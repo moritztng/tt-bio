@@ -70,6 +70,7 @@ def bucket(dev, S, H, D, top, extra, iters, acc_rows, bias_dtype=None, max_kchun
                 if not it:
                     print(f"  arm {name}", flush=True)                      # a hang names its pair
                 T.SDPA_CHUNK_PICKS.clear()
+                TS.REJECTS.clear()
                 ttnn.synchronize_device(dev)
                 t0 = time.perf_counter()
                 try:
@@ -78,8 +79,8 @@ def bucket(dev, S, H, D, top, extra, iters, acc_rows, bias_dtype=None, max_kchun
                     res[name]["note"] = str(exc).splitlines()[0][:160]
                     del arms[name]
                     continue
-                if o is None:
-                    res[name]["note"] = "declined"
+                if o is None:                                               # name the gate that said no
+                    res[name]["note"] = "declined " + ",".join(sorted({r for r, _s in TS.REJECTS})) if TS.REJECTS else "declined"
                     del arms[name]
                     continue
                 ttnn.synchronize_device(dev)
