@@ -723,6 +723,27 @@ void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_
         for (uint32_t j = 0; j < G; ++j) {
             copy_tile(gate_cb, i + j, G + j);
         }
+#ifdef GATE_PACK_THREAD
+        tile_regs_commit();
+        PACK(TTI_SEMWAIT(
+            p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
+            semaphore::t6_sem(semaphore::MATH_PACK),
+            p_stall::STALL_ON_ZERO));
+        PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+        for (uint32_t j = 0; j < G; ++j) {
+            gate_poly_tile_pack_nostall<GATE_POLY, G>(j);
+        }
+        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+        for (uint32_t j = 0; j < G; ++j) {
+            pack_tile(j, out_cb);
+        }
+        tile_regs_release();
+#else
+#ifdef GATE_POLY
+        for (uint32_t j = 0; j < G; ++j) {
+            gate_poly_tile<GATE_POLY, G>(j);
+        }
+#else
         sigmoid_tile_init();
         for (uint32_t j = 0; j < G; ++j) {
             sigmoid_tile(G + j);
@@ -731,12 +752,14 @@ void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_
         for (uint32_t j = 0; j < G; ++j) {
             mul_binary_tile(j, G + j, j);
         }
+#endif
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t j = 0; j < G; ++j) {
             pack_tile(j, out_cb);
         }
         tile_regs_release();
+#endif
     }
     cb_pop_front(in1_cb, rows);
     cb_pop_front(in0_cb, num_tiles);
