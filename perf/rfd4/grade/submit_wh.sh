@@ -1,54 +1,52 @@
 #!/bin/bash
-# rfn-grade: queue the Wormhole b4 quality arms on the .108 pool (prio 1).
+# Queue one Wormhole quality arm on the .108 pool (prio 1): two cells, seeds 1010-1013 and
+# 1110-1113, four designs a seed -> 32 designs, the n the RFD4 gate used.
 #
-# Three arms, same seeds, same spec (336 tokens in the 352 bucket, PD-L1 binder, thinking_medium):
-#   ref   main 00d10f67a9 at --batch 4 --lane-width 1: four designs a batch, each its own B=1 trunk
-#         call, which is the shipped b1 recipe. It pairs design for design with the b4 arms, because
-#         per_design noise is design_seed(seed, i) and does not depend on the width (sampler.py:364).
-#   l1    candidate 0391dd574a at --batch 4: the batched contraction (bmm_res at B>1).
-#   psig  5fa5509e63 (contains L1) at --batch 4 with TT_BIO_LEVERS=+trimul_t2_psig.
-# Two cells an arm, seeds 1010-1013 and 1110-1113 -> 32 designs an arm, the n the RFD4 gate used.
-# Each cell is idempotent: it exits 0 if its out dir carries `done`, so a JapanFold recall requeue
-# does not double-append to runs.jsonl.
+#   submit_wh.sh <arm> <tree dir on the box> "<width args>" [TT_BIO_LEVERS value]
+#
+# Spec: 336 tokens in the 352 bucket, PD-L1 binder, thinking_medium. The arms graded so far:
+#   ref   t00d10f67a9 (main)  "--batch 4 --lane-width 1"  four designs a batch, each its own B=1
+#         trunk call: the shipped b1 recipe. It pairs design for design with a b4 arm, because
+#         per_design noise is design_seed(seed, i) whatever the width (sampler.py, DesignRng).
+#   l1    t0391dd574a         "--batch 4"                 the batched contraction (bmm_res at B>1)
+#   psig  t5fa5509e63         "--batch 4" +trimul_t2_psig
+#   fx    tb80f6d2c64         "--batch 4 --lane-width 1"  the HiFi2 hang fix at b1 (rfn-grade2)
+#   fxb4  tb80f6d2c64         "--batch 4"                 the fix on top of L1
+# ROW names the dir under ~/spd and the queue prefix; a cell is idempotent (exits 0 on `done`), so
+# a JapanFold recall requeue does not double-append to runs.jsonl.
 set -eu
+arm=$1 tree=$2 width=$3 lev=${4:+TT_BIO_LEVERS=$4 }
 BOX=${BOX:-ubuntu@172.16.102.108}
-R=spd/rfn-grade
+ROW=${ROW:-rfn-grade}
+QNAME=${QNAME:-1-$ROW}
+R=spd/$ROW
 CACHE=/home/ubuntu/spd/bat-lever/cache
-SPEC=perf/dsfix/fixtures/rfd4_S336.yaml
+# The spec comes from the reference tree: a candidate tree on the box may carry tt_bio and
+# perf/rfd4 only.
+SPEC=/home/ubuntu/spd/rfn-grade/trees/t00d10f67a9/perf/dsfix/fixtures/rfd4_S336.yaml
 
-ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/out ~/$R/cells ~/$R/leases ~/$R/trees
+ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/out ~/$R/leases
   ln -sfn ~/spd/spd-orchestrator/run_cell.sh ~/$R/run_cell.sh
-  for t in ~/spd/rfn-wh-pair/trees/t00d10f67a9 ~/spd/rfn-wh-pair/trees/t0391dd574a ~/spd/rfn-wh-tail/trees/t5fa5509e63; do
-    ln -sfn \$t ~/$R/trees/\$(basename \$t); done
-  ls -l ~/$R/trees/"
+  test -f $tree/perf/rfd4/fair/run.py && test -f $SPEC"
 
-mk() {  # mk <name> <tree> <seed base> <width args>
-  local name=$1 tree=$2 seed=$3 width=$4
-  local lev=""
-  case $name in psig*) lev="TT_BIO_LEVERS=+trimul_t2_psig ";; esac
-  cat > /tmp/rfn-grade-$name.sh <<EOF
-# rfn-grade: RFD4 336 b4 quality arm $name, seed base $seed
+for part in a:1000 b:1100; do
+  name=$arm-${part%:*} seed=${part#*:}
+  cat > /tmp/$ROW-$name.sh <<CELL
+# $ROW: RFD4 336 quality arm $name ($width), seed base $seed
 # mem: 24
 # cap: 1500
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 O=\$HOME/$R/out/$name
 [ -f \$O/done ] && exit 0
-T=\$HOME/$R/trees/$tree
+T=$tree
 TREE=\$T bash \$HOME/$R/run_cell.sh \$CHIP \$O/cell 1500 -- \\
   env TT_BIO_CACHE=$CACHE BOLTZ_CACHE=$CACHE HF_HOME=$CACHE/huggingface ${lev}\\
-  python \$T/perf/rfd4/fair/run.py --spec \$T/$SPEC --weights nvidia/RFD4-Proteina \\
+  python \$T/perf/rfd4/fair/run.py --spec $SPEC --weights nvidia/RFD4-Proteina \\
     --out \$O --part wh --shared-box --max-foreign-cores 60 $width \\
     --batches 4 --max-attempts 4 --seed $seed || exit \$?
 touch \$O/done
-EOF
-  scp -q /tmp/rfn-grade-$name.sh $BOX:/tmp/
-  ssh -o BatchMode=yes $BOX "mv /tmp/rfn-grade-$name.sh ~/spd/pool/queue/1-rfn-grade-$name.sh"
-  echo "queued 1-rfn-grade-$name.sh"
-}
-
-mk ref-a  t00d10f67a9 1000 "--batch 4 --lane-width 1"
-mk ref-b  t00d10f67a9 1100 "--batch 4 --lane-width 1"
-mk l1-a   t0391dd574a 1000 "--batch 4"
-mk l1-b   t0391dd574a 1100 "--batch 4"
-mk psig-a t5fa5509e63 1000 "--batch 4"
-mk psig-b t5fa5509e63 1100 "--batch 4"
+CELL
+  scp -q /tmp/$ROW-$name.sh $BOX:/tmp/
+  ssh -o BatchMode=yes $BOX "mv /tmp/$ROW-$name.sh ~/spd/pool/queue/$QNAME-$name.sh"
+  echo "queued $QNAME-$name.sh"
+done
