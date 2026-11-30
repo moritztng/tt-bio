@@ -25,7 +25,7 @@ class FakeClient:
         self.payload = payload
         return {"run_id": "run-1"}
 
-    def events(self, run_id, after):
+    def events(self, run_id, after, wait=0.0):
         jobs = self.payload["jobs"]
         events = [{"seq": 1, "event": "start"}] + [
             {"seq": 2 + i, "event": "done",
@@ -59,6 +59,7 @@ def submitted(monkeypatch, tmp_path):
         return made
 
     monkeypatch.setattr(rfd4_io, "prepare_examples", prepare_examples)
+    monkeypatch.setattr(fleet, "_tokens", lambda cif, seed: 512)
     spec = tmp_path / "spec.yaml"
     spec.write_text("a: {}\nb: {}\n")
     return client, spec, tmp_path / "out"
@@ -108,12 +109,68 @@ def test_designs_are_batched_one_job_per_card(submitted):
     assert [r["name"] for r in rows] == [f"a_{i}" for i in range(8)]
 
 
+def counts(client):
+    return [p["count"] for p in payloads(client)]
+
+
+@pytest.mark.parametrize("tokens, num_designs, expected", [
+    # 336 tokens, the fleet has a chip for every design: one each, as before, so nothing waits.
+    (336, 4, [1, 1, 1, 1]),
+    # 128 tokens: four designs cost a chip little more than one, so they share it.
+    (128, 4, [4]),
+    (128, 6, [4, 2]),
+    # 160 tokens fits two designs in a 256-token design's pair rows.
+    (160, 4, [2, 2]),
+    # More designs than chips at 336: each chip batches what would have queued.
+    (336, 90, [3] * 30),
+    # A long run is cut at four engine batches a job (2 designs a batch at 336, 16 at 128).
+    (336, 1000, [8] * 125),
+    (128, 100, [4] * 25),
+    (128, 3000, [64] * 46 + [56]),
+])
+def test_a_shared_fleet_sizes_jobs_by_the_design(submitted, monkeypatch, tokens, num_designs, expected):
+    """On a shared fleet (no `shards`) the engine's floor and cap apply (`engine.job_batch`)."""
+    client, spec, out = submitted
+    monkeypatch.setattr(fleet, "_tokens", lambda cif, seed: tokens)
+    monkeypatch.setattr("tt_bio.host_controller.connect_controller", lambda url: (client, 30))
+    rows = fleet.design_via_controller(spec, out, controller_url="http://c", num_designs=num_designs,
+                                       only=["a"], verbose=False)
+    assert counts(client) == expected
+    assert [p["first"] for p in payloads(client)] == [sum(expected[:i]) for i in range(len(expected))]
+    assert len(rows) == num_designs
+
+
+@pytest.mark.parametrize("tokens, chips, expected", [
+    (336, 4, [1, 1, 1, 1]),   # a chip a design was granted: nothing changes, nothing waits
+    (336, 2, [2, 2]),         # two chips for four designs: each batches two instead of queueing two
+    (336, 1, [4]),
+    (128, 4, [4]),            # small designs share a chip whatever was granted
+])
+def test_a_run_given_fewer_chips_than_designs_batches_them(submitted, monkeypatch, tokens, chips, expected):
+    """`chips` is what the fleet's owner gave the run (a JapanFold lease's grant), not what is online."""
+    client, spec, out = submitted
+    monkeypatch.setattr(fleet, "_tokens", lambda cif, seed: tokens)
+    monkeypatch.setattr("tt_bio.host_controller.connect_controller", lambda url: (client, 30))
+    fleet.design_via_controller(spec, out, controller_url="http://c", num_designs=4, chips=chips,
+                                only=["a"], verbose=False)
+    assert counts(client) == expected
+
+
+def test_a_caller_that_names_its_cards_keeps_one_slice_a_card(submitted, monkeypatch):
+    """A local pool's wall time is its own: 4 small designs on 4 cards stay one a card."""
+    client, spec, out = submitted
+    monkeypatch.setattr(fleet, "_tokens", lambda cif, seed: 128)
+    fleet.design_via_controller(spec, out, controller_url="http://c", num_designs=4, shards=4,
+                                only=["a"], verbose=False)
+    assert counts(client) == [1, 1, 1, 1]
+
+
 def test_a_worker_too_old_to_batch_is_named_rather_than_silently_short(submitted, monkeypatch):
     client, spec, out = submitted
     monkeypatch.setattr(fleet, "_names", None, raising=False)
     orig = FakeClient.events
 
-    def events(self, run_id, after):
+    def events(self, run_id, after, wait=0.0):
         snap = orig(self, run_id, after)
         for ev in snap["events"]:
             ev.get("row", {}).pop("names", None)
@@ -162,7 +219,7 @@ def test_only_selects_which_designs_are_dispatched(submitted):
 
 def test_a_run_where_every_design_failed_raises_with_the_first_error(submitted, monkeypatch):
     client, spec, out = submitted
-    monkeypatch.setattr(client, "events", lambda run_id, after: {
+    monkeypatch.setattr(client, "events", lambda run_id, after, wait=0.0: {
         "status": "failed",
         "events": [{"seq": 1, "event": "done",
                     "row": {"id": "rfd4_a", "name": "a", "status": "failed",
@@ -329,9 +386,10 @@ def test_the_cli_submits_rather_than_designing_locally(monkeypatch, tmp_path):
                                       "--out_dir", str(tmp_path / "out"), "--num_designs", "4",
                                       "--seed", "3", "--recipe", "high/flat",
                                       "--controller", "http://c", "--run-id", "job-9",
-                                      "--owner", "abc"])
+                                      "--owner", "abc", "--chips", "2"])
     assert result.exit_code == 0, result.output
     assert seen["controller_url"] == "http://c" and seen["num_designs"] == 4
+    assert (seen["chips"], seen["shards"]) == (2, None)
     assert (seen["seed"], seen["recipe"], seen["run_id"], seen["owner"]) == (3, "high/flat",
                                                                             "job-9", "abc")
 

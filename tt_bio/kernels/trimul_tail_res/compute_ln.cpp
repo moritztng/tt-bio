@@ -26,6 +26,9 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/transpose_wh.h"
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
+#if defined(T2_PSIG) && defined(TRISC_PACK)
+#include "llk_math_eltwise_unary_sfpu_silu.h"   // the packer-side SFPU init, as trimul_in_t1's T1_PSIG
+#endif
 #include "../common/ln_prologue.hpp"
 #include "../common/mm_fid.hpp"
 
@@ -91,6 +94,17 @@ constexpr uint32_t cb_prev = tt::CBIndex::c_18;  // MOVED: the CP earlier channe
 constexpr uint32_t cb_bias = tt::CBIndex::c_19;  // EXTRA 1 / 2: row-replicated bias tiles, resident
 constexpr uint32_t cb_mask = tt::CBIndex::c_20;  // EXTRA 4: the block's Nt mask tiles
 constexpr uint32_t NBIAS = (EXTRA & 1) + ((EXTRA >> 1) & 1);
+// T2_PSIG (trimul_tail.T2_PSIG, the plain form): the gate sigmoid leaves the math thread. After each GEMM section the
+// same g tiles are copied to DST and the packer thread runs the polynomial on the dest half it holds and packs the
+// result float32 to c_26, while the FPU computes the next GEMM section (trimul_in_t1's T1_PSIG pattern). The epilogue
+// multiplies p by c_26 instead of copying g and running the sigmoid itself.
+#ifdef T2_PSIG
+constexpr bool PSIG = true;
+constexpr uint32_t cb_sg = tt::CBIndex::c_26;    // sigmoid(g), float32, Mb * Nt
+static_assert(!GATE && !FOLD && !EXTRA && !RNE && SIGPOLY, "T2_PSIG is the plain form with the polynomial sigmoid");
+#else
+constexpr bool PSIG = false;
+#endif
 // T2_RES32 (RFD4's float32 pair stream; not with FOLD or EXTRA): z (c_7) is float32, unpacked straight to DST
 // (UnpackToDestFp32, set by the host) beside the update and added by the SFPU, so z + update is one float32
 // rounding; the sum is packed float32 to c_2 (written over z) and bfloat16 to c_21 (over the trimul's input, the
@@ -289,24 +303,55 @@ void kernel_main() {
         pack_reconfig_data_format(cb_p);
         cb_wait_front(cb_a, Mb * Kt);
         cb_reserve_back(cb_p, blk);
-        for (uint32_t mi = 0; mi < ((ABL & 2) ? 0 : Mb); ++mi) {
+#ifdef T2_PSIG
+        cb_wait_front(cb_g, blk);
+        cb_reserve_back(cb_sg, blk);
+#endif
+        for (uint32_t mi = 0; mi < ((ABL & 2) && !PSIG ? 0 : Mb); ++mi) {
             for (uint32_t n0 = 0; n0 < Nt; n0 += SBW) {
-                tile_regs_acquire();
-                if constexpr (EXTRA & 1) bias_to_dst(n0, cb_ln);
-                uint32_t i0 = mi * Kt;
-                uint32_t i1 = n0;
-                for (uint32_t k = 0; k < Kt; ++k) {
-                    mm_fid::block<MM_FID>(cb_a, cb_w, i0, i1, 0, SBW, 1, Kt);
-                    i0++;
-                    i1 += Nt;
+                if constexpr (!(ABL & 2)) {
+                    tile_regs_acquire();
+                    if constexpr (EXTRA & 1) bias_to_dst(n0, cb_ln);
+                    uint32_t i0 = mi * Kt;
+                    uint32_t i1 = n0;
+                    for (uint32_t k = 0; k < Kt; ++k) {
+                        mm_fid::block<MM_FID>(cb_a, cb_w, i0, i1, 0, SBW, 1, Kt);
+                        i0++;
+                        i1 += Nt;
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, cb_p, mi * Nt + n0 + i);
+                    tile_regs_release();
                 }
+#ifdef T2_PSIG
+                // g of the same tiles to DST; the packer's SFPU runs the sigmoid there beside the next GEMM section.
+                tile_regs_acquire();
+                reconfig_data_format_srca(cb_g);
+                copy_tile_to_dst_init_short(cb_g);
+                for (uint32_t i = 0; i < SBW; ++i) copy_tile(cb_g, mi * Nt + n0 + i, i);
                 tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, cb_p, mi * Nt + n0 + i);
+                PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG,
+                                 semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+                PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                if constexpr (!(ABL & 16)) {
+                    for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack<SIGPOLY>(i);
+                }
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+                pack_reconfig_data_format(cb_sg);
+                for (uint32_t i = 0; i < SBW; ++i) pack_tile<true>(i, cb_sg, mi * Nt + n0 + i);
                 tile_regs_release();
+                mm_fid::block_init_short<MM_FID>(cb_a, cb_w, SBW, 1, Kt);
+                reconfig_data_format(cb_w, cb_a);
+                pack_reconfig_data_format(cb_p);
+#endif
             }
         }
         cb_push_back(cb_p, blk);
+#ifdef T2_PSIG
+        cb_push_back(cb_sg, blk);
+        cb_wait_front(cb_sg, blk);
+#endif
         cb_pop_front(cb_a, Mb * Kt);
 
         // 2b (GATE). g = sigmoid(xb @ Wg), the sigmoid in DST before the pack. Its init follows the
@@ -362,7 +407,8 @@ void kernel_main() {
 #if T2STATS
         cb_reserve_back(StCbs::x, blk);
 #endif
-        sigmoid_tile_init();
+        // Under T2_PSIG the math thread leaves the SFPU alone here: the packer may still be on the block's last sigmoid.
+        if constexpr (!PSIG) sigmoid_tile_init();
         pack_reconfig_data_format(cb_out);
         if constexpr (FOLD) cb_wait_front(cb_rstd, Mb);
         for (uint32_t t0 = 0; t0 < ((ABL & 8) ? 0 : blk); t0 += G) {
@@ -388,6 +434,12 @@ void kernel_main() {
                     binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                         cb_g, t0 + i, i);
             } else {
+#ifdef T2_PSIG
+            reconfig_data_format(cb_p, cb_sg);
+            mul_tiles_init(cb_p, cb_sg);
+            for (uint32_t i = 0; i < G; ++i) mul_tiles(cb_p, cb_sg, t0 + i, t0 + i, i);
+            reconfig_data_format_srcb(cb_z);
+#else
             reconfig_data_format_srca(cb_g);
             copy_tile_to_dst_init_short(cb_g);
             for (uint32_t i = 0; i < G; ++i) copy_tile(cb_g, t0 + i, i);
@@ -403,6 +455,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < G; ++i)
                 binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                     cb_p, t0 + i, i);
+#endif
             }
             if constexpr (FOLD) reconfig_data_format(cb_z, cb_z);
             if constexpr (RNE & 4) {
@@ -459,6 +512,9 @@ void kernel_main() {
         cb_pop_front(cb_p, blk);
         cb_pop_front(cb_g, blk);
         cb_pop_front(cb_z, blk);
+#ifdef T2_PSIG
+        cb_pop_front(cb_sg, blk);
+#endif
         if constexpr (EXTRA & 4) cb_pop_front(cb_mask, Nt);
         if constexpr (FOLD) cb_pop_front(cb_rstd, Mb);
 #if T2STATS

@@ -155,7 +155,9 @@ def test_cb_plan_covers_every_cb_the_kernels_use():
     assert len(bfh) == len({i for i, _ in bfh}) and {i for i, _ in bfh} - {i for i, _ in bfs} == {26, 27}
     bft, _ = TTL.t1_cb_plan(KT, CT2, NTG, True, stats=True)   # T1STATS stages forwarded stats pages in c_22
     assert {i for i, _ in bft} - set(planned) == {22}
-    assert used == set(planned) | {i for i, _ in bfg} | {i for i, _ in bfh} | {22}
+    bfm, _ = TTL.t1_cb_plan(KT, CT2, NTG, "gather")   # a mask folded by the gathers: each gathering core's mask tile
+    assert {i for i, _ in bfm} - set(planned) == {28} and {3, 6, 15}.isdisjoint(i for i, _ in bfm)
+    assert used == set(planned) | {i for i, _ in bfg} | {i for i, _ in bfh} | {22, 28}
     bf0, _ = TTL.t1_cb_plan(KT, CT2, NTG, False)
     assert {3, 6, 15}.isdisjoint(i for i, _ in bf0)
 
@@ -476,3 +478,9 @@ def test_t1_pairs_only_where_balance_is_free():
     assert not TTL.t1_pair_free(items(256), 110)                    # 3 items -> 4 on the busiest p300c core
     assert TTL.t1_pair_free(items(256), 130) and TTL.t1_pair_free(items(512), 130)
     assert not TTL.t1_pair_free(items(384), 130)                    # 5 -> 6 on a p150a
+    # `near` (trimul_t1b8_near) adds one item on a core that runs seven or more, and nothing below that
+    assert not TTL.t1_pair_free(items(352), 72) and TTL.t1_pair_free(items(352), 72, near=True)           # 7 -> 8
+    assert not TTL.t1_pair_free(4 * items(352), 72) and TTL.t1_pair_free(4 * items(352), 72, near=True)   # 27 -> 28
+    assert not TTL.t1_pair_free(items(256), 110, near=True) and not TTL.t1_pair_free(items(384), 130, near=True)
+    assert all(TTL.t1_pair_free(nu, c, near=True) for nu in range(2, 4000, 2) for c in (72, 110, 130)
+               if TTL.t1_pair_free(nu, c))
