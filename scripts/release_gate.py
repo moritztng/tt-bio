@@ -2667,8 +2667,8 @@ def run_bc2_stack(keep: bool) -> dict:
 
 # DiffDock-L's parity leg: the poses a user receives, on the card, against upstream's own poses.
 # Two PoseBusters complexes spanning ligand size (10 and 31 heavy atoms; 0 and 7 rotatable bonds),
-# docked at the shipped default recipe at seed 42, and each 10-pose ensemble compared with
-# upstream DiffDock-L's ensembles by the symmetry-corrected RMSD
+# docked at the shipped default recipe at the reference's four seeds, and each 10-pose ensemble
+# compared with upstream DiffDock-L's ensembles by the symmetry-corrected RMSD
 # `scripts/diffdock_port/pose_eval.py` grades the whole PoseBusters set with.
 #
 # The reference is upstream's float run, committed (tests/data/diffdock_gate/, produced once by
@@ -2685,16 +2685,19 @@ def run_bc2_stack(keep: bool) -> dict:
 #
 # The bar: the device's ensemble sits no further from upstream's ensembles than an upstream seed
 # sits from the other upstream seeds, per complex, both sides read by the same statistic
-# (_diffdock_gate_set_distance, median over the other seeds). The floor is built from four
-# upstream seeds so it is not one noisy draw. The rank-1 distance to the crystal ligand rides
-# along in the detail next to upstream's, as the number a reader actually recognises -- reported,
-# not gated, because at n=2 it is the sampler's variance, not an accuracy measurement.
+# (_diffdock_gate_set_distance, median over the other seeds). The floor is the worst of four
+# upstream seeds, and the device is read as the median of its own four: one device seed against a
+# max-of-four is a coin with a one-in-five miss built in, and it was measured to be one. On the
+# card 2026-11-30 the four device seeds read 0.58-1.20x the floor on 7BJJ_TVW and 0.83-1.26x on
+# 7NB4_U6Q, scattered on both sides of it, medians 0.86x and 0.97x. The rank-1 distance to the
+# crystal ligand rides along in the detail next to upstream's, both as medians over the seeds, as
+# the number a reader actually recognises -- reported, not gated, because at n=2 it is the
+# sampler's variance, not an accuracy measurement.
 #
 # Two and not more because the bar needs a complex whose pocket upstream itself reproduces across
 # seeds, and most do not at this recipe: four further candidates were docked at both seeds and all
 # four moved pocket (gate_reference.py::MAX_FLOOR_A).
 DIFFDOCK_GATE_DATA = REPO_ROOT / "tests" / "data" / "diffdock_gate"
-DIFFDOCK_GATE_SEED = 42
 DIFFDOCK_GATE_TIMEOUT_S = 2400
 
 
@@ -2776,24 +2779,41 @@ def _diffdock_gate_set_distance(a: list, b: list) -> tuple[float, float]:
 def _diffdock_gate_grade(ref: dict, cid: str, pose_dir: Path) -> dict:
     """One docked ensemble read against every committed upstream seed, exactly as an upstream
     seed is read against the others (gate_reference.py builds the floor as the median over the
-    other seeds, worst seed). The crystal RMSD of the rank-1 pose is reported beside it."""
+    other seeds, worst seed), with the crystal RMSD of its rank-1 pose."""
     import numpy as np
     got = _diffdock_gate_ensemble(pose_dir)
     dists = [_diffdock_gate_set_distance(
         got, _diffdock_gate_ensemble(DIFFDOCK_GATE_DATA / cid / f"upstream_seed{seed}"))
         for seed in ref["seeds"]]
-    vs = round(float(np.median([d[0] for d in dists])), 4)
-    return {"vs_upstream_A": vs,
+    return {"vs_upstream_A": round(float(np.median([d[0] for d in dists])), 4),
             "vs_upstream_median_nn_A": round(float(np.median([d[1] for d in dists])), 4),
             "crystal_A": round(_diffdock_gate_rmsd(
                 next(pose_dir.glob("rank1_confidence*.sdf")),
-                DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf"), 4),
-            "over_floor": round(vs / ref["complexes"][cid]["ensemble_floor_A"], 3)}
+                DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf"), 4)}
+
+
+def _diffdock_gate_cell(ref: dict, cid: str, pose_dirs: dict) -> dict:
+    """A complex's gate cell from its docked ensembles, one per seed: the median over the seeds
+    of each reading, against the upstream floor. Upstream's crystal RMSD is the same median over
+    its committed seeds, so the two crystal numbers in the detail are read alike."""
+    import numpy as np
+    per_seed = {str(s): _diffdock_gate_grade(ref, cid, d) for s, d in pose_dirs.items()}
+    cell = {k: round(float(np.median([g[k] for g in per_seed.values()])), 4)
+            for k in ("vs_upstream_A", "vs_upstream_median_nn_A", "crystal_A")}
+    floor = ref["complexes"][cid]["ensemble_floor_A"]
+    cell.update(
+        floor_A=floor, over_floor=round(cell["vs_upstream_A"] / floor, 3),
+        upstream_crystal_A=round(float(np.median([_diffdock_gate_rmsd(
+            next((DIFFDOCK_GATE_DATA / cid / f"upstream_seed{s}").glob("rank1_confidence*.sdf")),
+            DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf") for s in ref["seeds"]])), 4),
+        per_seed=per_seed)
+    return cell
 
 
 def run_diffdock_pose(keep: bool) -> dict:
-    """Dock the gate's complexes on the card and grade each 10-pose ensemble against upstream's
-    committed ensembles, under that complex's upstream seed floor. Returns a row."""
+    """Dock the gate's complexes on the card at each reference seed and grade the 10-pose
+    ensembles against upstream's committed ones, under that complex's upstream seed floor.
+    Returns a row."""
     ref_path = DIFFDOCK_GATE_DATA / "reference.json"
     row = {"model": "diffdock", "seconds": None, "complexes": {}, "n_docked": 0,
            "worst_over_floor": None, "gate": False, "error": None}
@@ -2805,35 +2825,36 @@ def run_diffdock_pose(keep: bool) -> dict:
     if work.exists():
         shutil.rmtree(work)   # a previous run's poses here would be graded as this one's
     work.mkdir(parents=True, exist_ok=True)
-    ids = sorted(ref["complexes"])
-    print(f"\n{'='*70}\n[diffdock] 10-pose ensemble vs upstream DiffDock-L at seed "
-          f"{DIFFDOCK_GATE_SEED}, {len(ids)} PoseBusters complexes, bar: each within that "
-          f"complex's upstream seed floor\n{'='*70}", flush=True)
+    ids, seeds = sorted(ref["complexes"]), ref["seeds"]
+    print(f"\n{'='*70}\n[diffdock] 10-pose ensembles vs upstream DiffDock-L at seeds "
+          f"{seeds}, {len(ids)} PoseBusters complexes, bar: each complex's median over the "
+          f"seeds within its upstream seed floor\n{'='*70}", flush=True)
     t0 = time.monotonic()
     for cid in ids:
         meta = ref["complexes"][cid]
-        out = work / cid
-        cmd = [sys.executable, "-m", "tt_bio.main", "dock", str(_diffdock_gate_receptor(cid, work)),
-               "--ligand", _diffdock_gate_smiles(cid), "--name", cid, "--out_dir", str(out),
-               "--seed", str(DIFFDOCK_GATE_SEED)]
-        rc, timed_out = _run_fold(cmd, DIFFDOCK_GATE_TIMEOUT_S, cwd=REPO_ROOT)
-        cell = {"floor_A": meta["ensemble_floor_A"],
-                "upstream_crystal_A": meta["upstream_rank1_crystal_A"]}
-        pose = out / cid / "rank1.sdf"
-        got = _diffdock_gate_ensemble(out / cid) if out.is_dir() else []
-        if timed_out or not pose.is_file() or len(got) != meta["n_poses"]:
-            cell["error"] = (f"dock timed out after {DIFFDOCK_GATE_TIMEOUT_S}s" if timed_out
-                             else f"dock exited {rc} and wrote {len(got)} of "
-                                  f"{meta['n_poses']} poses")
-            row["complexes"][cid] = cell
+        receptor, smiles = _diffdock_gate_receptor(cid, work), _diffdock_gate_smiles(cid)
+        dirs, error = {}, None
+        for seed in seeds:
+            out = work / cid / f"seed{seed}"
+            cmd = [sys.executable, "-m", "tt_bio.main", "dock", str(receptor),
+                   "--ligand", smiles, "--name", cid, "--out_dir", str(out), "--seed", str(seed)]
+            rc, timed_out = _run_fold(cmd, DIFFDOCK_GATE_TIMEOUT_S, cwd=REPO_ROOT)
+            got = _diffdock_gate_ensemble(out / cid) if out.is_dir() else []
+            if timed_out or len(got) != meta["n_poses"]:
+                error = (f"seed {seed}: dock timed out after {DIFFDOCK_GATE_TIMEOUT_S}s"
+                         if timed_out else f"seed {seed}: dock exited {rc} and wrote "
+                                           f"{len(got)} of {meta['n_poses']} poses")
+                break
+            dirs[seed] = out / cid
+        if error:
+            row["complexes"][cid] = {"floor_A": meta["ensemble_floor_A"], "error": error}
             continue
-        cell.update(_diffdock_gate_grade(ref, cid, out / cid))
-        row["complexes"][cid] = cell
+        row["complexes"][cid] = _diffdock_gate_cell(ref, cid, dirs)
         row["n_docked"] += 1
     row["seconds"] = time.monotonic() - t0
     over = [c["over_floor"] for c in row["complexes"].values() if "over_floor" in c]
     row["worst_over_floor"] = max(over) if over else None
-    row["gate"] = row["n_docked"] == len(ids) and over and max(over) <= 1.0
+    row["gate"] = bool(row["n_docked"] == len(ids) and over and max(over) <= 1.0)
     if not row["gate"]:
         bad = [
             f"{i}: {c['error']}" if c.get("error")
