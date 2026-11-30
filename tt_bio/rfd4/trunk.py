@@ -816,7 +816,10 @@ FAST_LEVERS = NORMAL_LEVERS
 #: ratio 0.236 against the 0.5 kill line, no oracle-free column failed; with the 35-seed 620-token grade above it
 #: clears the fast bar. It fails the normal trunk parity suite (above), so normal does not take it, and Blackhole
 #: is ungraded (state/spd-m-rfd4.md).
-WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
+#: `pair_recycle` (also in Wormhole normal, below) runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip
+#: at 1000 MHz, 25.37 -> 25.08 s a design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a
+#: side at both (state/rfn/GRADE2.md 7).
+WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8", "pair_recycle"}
 #: Wormhole normal adds two pair-stream fusions. `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`:
 #: the pair transition also computes the next group's pair biases from the z it writes (Wormhole only, its 32 B
@@ -835,7 +838,19 @@ WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
 #: `trimul_t2_psig`: the triangle tail's gate sigmoid runs on the packer thread beside the p GEMM. 336 tokens at
 #: batch 4 on one Galaxy chip at 1000 MHz: 23.25 -> 22.52 s a design, tail kernel 7.32 -> 6.26 ms a call. Not
 #: bit-identical; the tail's update against float64 moves from 0.0094 to 0.0070 rel RMS (state/rfn/WH-TAIL.md).
-WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig"}
+#: `trimul_t1b8_near`: T1 pairs its 8-row items, so a and b are bfp8, also where that costs the busiest core one item
+#: in seven or more. On a Wormhole chip that is batch 1 at 352 and from 448 up, and most batched shapes from 224.
+#: One Galaxy chip at 1000 MHz, same chip A/B: 336 tokens 22.22 -> 21.01 s a design at batch 4 and 25.81 -> 25.65 at
+#: batch 1; one-seed smokes at 512 b1 (48.2 -> 44.8 s), 448 b1, 256 b4 and 224 b4 all run and win. Rounds a and b as
+#: `trimul_t1b8` does. Binder grade PASS at 336, 32 designs a side at batch 1 and batch 4 (state/rfn/GRADE2.md 5, 6,
+#: 8). Blackhole is unmeasured.
+#: `pair_recycle`: a recycle's pair input (RMSNorm of the last z, its projection, the add into z_init) is one
+#: program. Not bit-identical: nothing is rounded before the add. Graded as a stack with `trimul_t1b8_near`, 336
+#: tokens, 32 designs a side: binder grade PASS at batch 1 and batch 4. Same chip at 1000 MHz, both levers: 25.29 ->
+#: 24.89 s a design at batch 1, 21.43-21.62 -> 19.95-20.17 at batch 4 in four pairs (state/rfn/GRADE2.md 7, 9).
+#: Blackhole is unmeasured.
+WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig",
+                                    "trimul_t1b8_near", "pair_recycle"}
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
