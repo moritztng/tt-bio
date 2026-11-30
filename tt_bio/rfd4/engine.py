@@ -26,10 +26,19 @@ from pathlib import Path
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
+from tt_bio.runtime import card_share_threads, host_threads
+
 logger = logging.getLogger(__name__)
 
 #: The released bundle, as `tt_bio.weights` resolves it.
 DEFAULT_WEIGHTS = "nvidia/RFD4-Proteina"
+
+#: Torch threads a design's host work runs on at most: this card's share of the host. Between
+#: trunk calls the card waits on token-sized host math (heads, bins, uploads), and torch's own
+#: pool is sized to the machine, so it stalls the card whenever the other cards' processes are
+#: busy too. At 512 tokens on a 16-core, four-card host at load 11-15 a design took 22.8-31.3 s
+#: on torch's 8 threads and 21.0-21.6 s on 2 or 4, same designs.
+HOST_THREADS = card_share_threads()
 
 
 @dataclass(frozen=True)
@@ -218,6 +227,7 @@ class DesignEngine:
         ``rfd4.Proteina.from_pretrained``; the arguments and the default checkpoint are the same."""
         return cls(weights, **kwargs)
 
+    @host_threads(HOST_THREADS)
     def design(self, features: dict, *, num_designs: int, nsteps: int, seed: int,
                first: int = 0,
                rng: str = "per_design", partial_t_backbone: float | None = None,
