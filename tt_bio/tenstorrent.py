@@ -1068,7 +1068,10 @@ UNGRADED_LEVERS = frozenset({"pwa_mm_hifi3", "trunk_trace", "dit_bf16", "atom_kv
 # +0.0020 [-0.0004, +0.0051], docking 24 -> 24 of 44.
 # pwa_heads is graded and ceiling-tested for Boltz-2 and Protenix-v2 on Wormhole only, whose sets name it themselves.
 # It stays out of the shared set until the other models have their own grade and top-rung leg.
-FAST_LEVERS = (frozenset(LEVERS) - {"lofi", "triatt_b8", "triatt_bias_b8", "trimul_t1_dram", "trimul_t2g", "pwa_heads"}
+# trimul_t1_fgmask and trimul_t2_psig are graded for RFD4 on Wormhole only (rfd4.trunk.WH_NORMAL_LEVERS names them).
+# trimul_t2_psig moves the tail output, so both stay out of the shared set on the same rule.
+FAST_LEVERS = (frozenset(LEVERS) - {"lofi", "triatt_b8", "triatt_bias_b8", "trimul_t1_dram", "trimul_t2g", "pwa_heads",
+                                    "trimul_t1_fgmask", "trimul_t2_psig"}
                - UNGRADED_LEVERS)
 # trimul_ibw + trimul_tail: Wormhole 11-set grade PASS, 44 paired folds, same-seed top pose median
 # 0.204 A against the 0.60 A bar (A/A seed floor 0.807 A), every paired CI covers 0 or sits on the
