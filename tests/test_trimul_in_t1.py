@@ -499,6 +499,12 @@ def test_t1_pairs_only_where_balance_is_free():
     assert not TTL.t1_pair_free(items(256), 110)                    # 3 items -> 4 on the busiest p300c core
     assert TTL.t1_pair_free(items(256), 130) and TTL.t1_pair_free(items(512), 130)
     assert not TTL.t1_pair_free(items(384), 130)                    # 5 -> 6 on a p150a
+    # `near` (trimul_t1b8_near) adds one item on a core that runs seven or more, and nothing below that
+    assert not TTL.t1_pair_free(items(352), 72) and TTL.t1_pair_free(items(352), 72, near=True)           # 7 -> 8
+    assert not TTL.t1_pair_free(4 * items(352), 72) and TTL.t1_pair_free(4 * items(352), 72, near=True)   # 27 -> 28
+    assert not TTL.t1_pair_free(items(256), 110, near=True) and not TTL.t1_pair_free(items(384), 130, near=True)
+    assert all(TTL.t1_pair_free(nu, c, near=True) for nu in range(2, 4000, 2) for c in (72, 110, 130)
+               if TTL.t1_pair_free(nu, c))
 
 
 TILE = 32
