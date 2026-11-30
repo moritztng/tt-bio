@@ -1,7 +1,8 @@
 #!/bin/bash
 # smallsites on one booked qb2 chip: the stage probe, the pass-start cast (trunk.BIAS_Z8) paired against the same
 # tree with it off (ab), and the fused pair bias against the graded set (fuse): traced trunk, 30 reps. choist and
-# carry are rfn-wh-token's token-track lever and its bf16 carry of s: copy this script into a snapshot of that branch.
+# carry are rfn-wh-token's token-track lever and its bf16 carry of s, pbuild is its pair build gather against the
+# kernels in $OLDK (a main tree's tt_bio/kernels/pair_build): copy this script into a snapshot of that branch.
 # Run it from a snapshot of the tree (git archive into ~/scratch), never the live worktree.
 #   bash perf/rfd4/smallsites/run1.sh <chip> <outdir> [legs] [booking owner]
 set -u
@@ -24,6 +25,13 @@ ab() {   # leg n batch levers [base-set]: the paired traced trunk, `levers` agai
   TT_BIO_TRACE_REGION_MB=512 timeout 900 $PY perf/rfd4/bfp8/stack_ab.py --weights $HOME/rfd4-bundle \
     --out $R/$1.json --n $2 --batch $3 --reps 30 --base $B --levers "$4" ${5:+--base-set "$5"}
 }
+pbuild() {   # leg n batch: the pair build program by stage on this tree's kernels and on $OLDK's, then whole designs
+  S="$PY perf/rfd4/e2e/pair_build_stages.py --n $2 --batch $3"
+  timeout 600 $S --only full nogather floor --out $R/$1-new.json &&
+  timeout 600 $S --only full --kernels $OLDK --out $R/$1-old.json &&
+  timeout 1500 $PY perf/rfd4/e2e/host_idle.py --spec $HOME/rfd4-inputs/pdl1-$2.yaml --weights $HOME/rfd4-bundle \
+    --out $R/$1-designs --designs 2 --batch $3 --ab gather 3 --old-kernels $OLDK
+}
 Z8="rfd4.trunk.BIAS_Z8=False"; F="$B,pair_bias_fuse"
 for leg in ${3:-probe ab512b1 ab256b8 ab128b32}; do   # a leg is <kind><n>b<batch>, or probe
   # the arbiter is reread before every leg: a booking that was moved or has run out gives the chip back here
@@ -35,10 +43,11 @@ for leg in ${3:-probe ab512b1 ab256b8 ab128b32}; do   # a leg is <kind><n>b<batc
     fuse) ab $leg $n $b "$F" ;;   # the bias fused into the pair transition (Blackhole: WS_PB_PAIR)
     choist) ab $leg $n $b "$B,tok_choist" ;;
     carry) ab $leg $n $b "$B" "rfd4.trunk.CARRY_LOW=False" ;;
+    pbuild) pbuild $leg $n $b ;;
     *) echo "unknown leg $leg"; false ;;
   esac > $R/$leg.log 2>&1
   rc=$?; stamp "$leg rc=$rc"
-  [ $rc = 0 ] || case $leg in fuse*|choist*) break ;; esac   # a new kernel that failed once is not retried on a shared chip
+  [ $rc = 0 ] || case $leg in fuse*|choist*|pbuild*) break ;; esac   # a new kernel that failed once is not retried on a shared chip
 done
 exec 9>&-; $BOOK rm $OWN
 stamp ALLDONE
