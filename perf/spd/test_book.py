@@ -114,6 +114,17 @@ os.rename(bd + "/cardblock-qb2-3", bd + "/cardblock-qb2-3.cleared-x-verified")  
 with contextlib.redirect_stdout(io.StringIO()):
     assert book.main(["add", "fold-c3", "3", "3600"]) == 0
 assert "fold-c3" in open(book.F).read()
+# a scoped block: `allow: PREFIX` lets that owner book, keeps everyone else off; chipN.BAD is never scoped
+open(bd + "/cardblock-qb2-2", "w").write("# holder: chs\n# allow: grade-\n")
+assert book.blocked(2) == book.blocked(2, "fold-c2") == "cardblock-qb2-2" and book.blocked(2, "grade-c2") is None
+with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+    assert book.main(["add", "fold-c2", "2", "3600"]) == 3 and book.main(["add", "grade-c2", "2", "3600"]) == 0
+    assert book.main(["active", "2"]) == 0
+out = io.StringIO()
+with contextlib.redirect_stdout(out):
+    book.main(["active", "2", "--except", "grade-c2"])
+assert "blocked" not in out.getvalue()
+assert book.blocked(1, "grade-c1") == "chip1.BAD"
 os.environ.pop("TT_SYSFS")
 print("blocked ok")
 
