@@ -127,6 +127,10 @@ this. On an older kernel that has the driver but does not default to it, add
 `amd_pstate=active` to the kernel command line. Kernels before 6.3 (RHEL 8, Oracle UEK 6,
 anything 4.18 or 5.4) have no amd-pstate at all.
 
+**A run that ends with `TIMEOUT: device timeout`.** The chip completed nothing for 120 s, so tt-bio stopped
+instead of waiting for ever. Reset the chip (`tt-smi -r <id>`) and run again. A healthy run never comes near the
+limit, whatever its length; `TT_METAL_OPERATION_TIMEOUT_SECONDS` changes it.
+
 Single-host prediction needs no MPI setup of yours. tt-metal ships the OpenMPI it wants, and a
 system OpenMPI on the environment breaks that build instead of replacing it: with `OMPI_MCA_*` or
 `OPAL_PREFIX` set, or a foreign `libmpi` on `LD_LIBRARY_PATH`, `MPI_Init` aborts before the fold
