@@ -207,8 +207,12 @@ details.disclose > div{ padding-top:var(--s-4); }
         <tr><td>diffdock</td><td>DiffDock-L</td><td>one small molecule in a receptor, ranked poses</td><td>receptor structure plus a SMILES or molecule file</td></tr>
       </tbody>
     </table></div>
-    <p class="mnote">DiffDock-L runs under <code>tt-bio dock</code>. It runs on the CPU today, so it is
-    not in the performance figures below.</p>
+    <p class="mnote">DiffDock-L runs under <code>tt-bio dock</code>, on the card by default. In a 64-ligand
+    screen against one receptor at the default recipe of 10 poses, one Blackhole AI Processor docks a
+    ligand in <span class="num">18.7 s</span>, measured with its clock at 1350 MHz. One B200 running four
+    docks at once takes <span class="num">4.2 s</span> a ligand, so a Galaxy Blackhole docks
+    <span class="num">3.1x</span> the ligands of a DGX B200 per dollar of purchase price. A screen is its
+    own workload, so it is not in the charts below.</p>
   </div>
 
   <div class="mgroup">
@@ -478,7 +482,7 @@ details.disclose > div{ padding-top:var(--s-4); }
    * sample count, the clock it ran at and the date. */
   function tip(m, key, headline) {
     var c = m.cells[key], p = plat(key), bits = [m.name + " on " + p.name, headline];
-    if (c.ref) bits.push(c.ref === "kit" ? "Anthropic kit, exact mode" : "authors' release");
+    if (c.ref) bits.push({ kit: "Anthropic kit, exact mode", nim: "published by NVIDIA" }[c.ref] || "authors' release");
     var run = [];
     if (c.n) run.push("median of " + c.n);
     if (c.batch !== undefined) run.push("batch " + c.batch);

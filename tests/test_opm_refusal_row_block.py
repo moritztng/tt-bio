@@ -12,8 +12,11 @@ row i depends only on a[i] and b, so tiling i partitions independent rows and re
 nothing. The fallback still fires only AFTER a refusal, so every size that fits keeps its
 single pass.
 
-Host-only: no device, no weights. `_rows` and the ttnn slicing are stubbed, so what runs is the
-routing.
+Each block is added into its rows of the pair as it is produced, so a block re-run after a
+refusal resumes at the first row not yet added and no row is added twice.
+
+Host-only: no device, no weights. `_rows`, the ttnn slicing and the in-place row add are stubbed,
+so what runs is the routing.
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ class _OPM:
     def __init__(self, refuse_first: int = 0):
         self.refuse_first = refuse_first
         self.row_calls: list[int] = []      # Bl of each _rows call
+        self.added: list[int] = []          # first pair row of each block added in place
 
     def _rows(self, a_blk, b2, recip_blk, L, M):
         self.row_calls.append(a_blk.shape[1] if hasattr(a_blk, "shape") else -1)
@@ -62,7 +66,11 @@ class _OPM:
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     E._OPM_ROWS_REFUSED.clear()
-    monkeypatch.setattr(E.ttnn, "concat", lambda parts, dim=1: f"concat:{len(parts)}")
+    from tt_bio import pair_add
+    monkeypatch.setattr(pair_add, "ok", lambda *a: True)
+    monkeypatch.setattr(pair_add, "add_rows", lambda pair, u, s: pair.added.append(s))
+    monkeypatch.setattr(E.ttnn, "add_", lambda pair, u: pair.added.append(0))
+    monkeypatch.setattr(E.ttnn, "deallocate", lambda t: None)
     yield
     E._OPM_ROWS_REFUSED.clear()
 
@@ -81,14 +89,13 @@ def test_the_block_scales_with_L_and_is_tile_aligned():
 
 def test_a_refused_single_pass_is_re_run_in_row_blocks():
     """The path __call__ takes after the refusal: one block per chunk of L, each asking `_rows`
-    for the full L on the second axis, concatenated back."""
+    for the full L on the second axis, added into its own rows of the pair."""
     L = 1536
     opm = _OPM()
     rows = E._opm_fallback_rows(L)
-    result = opm._row_blocked(_Slice(L), object(), _Slice(L), L, 8192, rows, opm._rows)
-    nblk = -(-L // rows)
-    assert result == f"concat:{nblk}", result
-    assert len(opm.row_calls) == nblk, opm.row_calls
+    opm._row_blocked(opm, _Slice(L), object(), _Slice(L), L, 8192, rows, opm._rows, [0])
+    assert opm.added == list(range(0, L, rows)), opm.added
+    assert len(opm.row_calls) == len(opm.added), opm.row_calls
 
 
 def _through_the_helper(opm, L, rows=None):
@@ -97,10 +104,14 @@ def _through_the_helper(opm, L, rows=None):
     so this is where the shrink is exercised."""
     from tt_bio import tenstorrent
 
+    done = [0]
+
+    def single():
+        E.ttnn.add_(opm, opm._rows(_Slice(L), object(), _Slice(L), L, 8192))
+
     return tenstorrent.row_block_after_refusal(
-        E._OPM_ROWS_REFUSED, L,
-        lambda: opm._rows(_Slice(L), object(), _Slice(L), L, 8192),
-        lambda r: opm._row_blocked(_Slice(L), object(), _Slice(L), L, 8192, r, opm._rows),
+        E._OPM_ROWS_REFUSED, L, single,
+        lambda r: opm._row_blocked(opm, _Slice(L), object(), _Slice(L), L, 8192, r, opm._rows, done),
         rows=rows if rows is not None else E._opm_fallback_rows(L), tag="opm")
 
 
@@ -108,9 +119,25 @@ def test_the_block_halves_on_a_further_refusal_and_stops_at_one_tile():
     L = 1024
     rows = E._opm_fallback_rows(L)              # 256
     opm = _OPM(refuse_first=2)                  # single pass refuses, first block refuses
-    result = _through_the_helper(opm, L)
+    _through_the_helper(opm, L)
     assert E._OPM_ROWS_REFUSED[L] == rows // 2, E._OPM_ROWS_REFUSED
-    assert result == f"concat:{-(-L // (rows // 2))}", result
+    assert opm.added == list(range(0, L, rows // 2)), opm.added
+
+
+def test_a_block_refused_midway_resumes_and_adds_no_row_twice():
+    L = 1024
+    rows = E._opm_fallback_rows(L)              # 256
+
+    class _Third(_OPM):
+        def _rows(self, a_blk, b2, recip_blk, L, M):
+            self.row_calls.append(0)
+            if len(self.row_calls) in (1, 3):   # the single pass, then the second block
+                raise RuntimeError(REFUSAL)
+            return "block"
+
+    opm = _Third()
+    _through_the_helper(opm, L)
+    assert opm.added == [0] + list(range(rows, L, rows // 2)), opm.added
 
 
 def test_a_refusal_that_never_clears_is_raised_and_not_looped_forever():
@@ -128,7 +155,8 @@ def test_a_size_that_already_refused_skips_straight_to_the_block():
     L = 1024
     E._OPM_ROWS_REFUSED[L] = 128
     opm = _OPM()
-    assert _through_the_helper(opm, L) == f"concat:{-(-L // 128)}"
+    _through_the_helper(opm, L)
+    assert opm.added == list(range(0, L, 128)), opm.added
     assert len(opm.row_calls) == -(-L // 128), opm.row_calls
 
 
@@ -143,6 +171,6 @@ def test_anything_that_is_not_an_allocator_refusal_propagates_untouched():
 
     opm = _Boom()
     with pytest.raises(RuntimeError) as info:
-        opm._row_blocked(_Slice(L), object(), _Slice(L), L, 8192, E._opm_fallback_rows(L), opm._rows)
+        opm._row_blocked(opm, _Slice(L), object(), _Slice(L), L, 8192, E._opm_fallback_rows(L), opm._rows, [0])
     assert "circular buffer clash" in str(info.value)
     assert L not in E._OPM_ROWS_REFUSED, "a non-refusal must not be remembered as one"

@@ -8,6 +8,9 @@ The cells come from state/pnr/TT-CELLS.json (pnr-tt, qb1 p150a) and state/pnr/GP
 one rented box per GPU), measured to state/pnr/PROTOCOL.md. Nothing here is typed by hand: the row's
 fixed facts (target, steps, batch rule) restate the protocol, every number is read from the two files.
 A GPU cell publishes the arm the file marks `chosen`, which must be the fastest arm measured n >= 5 times.
+When the file's `published` block holds timings a vendor published for its own build (perf/pnr/nim_cells.py)
+and they beat our measured arms, the row shows those instead, labelled as the vendor's, so regenerating a
+row cannot bring back a slower GPU base.
 A Tenstorrent cell's parity is the release-gate claim perf/bmk/gate_parity.py builds, or none.
 
 --fake writes clearly fake cells (versions "FAKE", "fake": true) to --out so the render can be developed
@@ -55,8 +58,8 @@ IMPL = {
 
 # What the design block and the timed-region line say, written from the design rows actually placed, never
 # before them: "one design at a time" stays true until RFD4-Proteina, batched on both sides, lands.
-def design_prose(ids) -> OrderedDict:
-    bc2, rfd4 = "bindcraft2" in ids, "rfd4" in ids
+def design_prose(ids, vendor=frozenset()) -> OrderedDict:
+    bc2, rfd4, theirs = "bindcraft2" in ids, "rfd4" in ids, "rfd4" in vendor
     targets = ["BoltzGen at 514 tokens", "PXDesign at 592"] + (["BindCraft 2 an 80-residue binder to PD-L1"] if bc2
                                                               else []) + (["RFD4-Proteina at 224 tokens"] if rfd4 else [])
     methods = "One fixed target per row at shipped defaults. BoltzGen (500 sampling steps) and PXDesign (400) run " \
@@ -64,13 +67,19 @@ def design_prose(ids) -> OrderedDict:
     if bc2:
         methods += " A BindCraft 2 design is one 140-iteration design trajectory, one at a time on both sides; the " \
                    "sequence redesign and AlphaFold2 validation after it are not timed."
-    if rfd4:
+    if theirs:
+        methods += " RFD4-Proteina (60 steps) grows the Tenstorrent batch until it stops paying and reports wall " \
+                   f"time divided by designs; its GPU figures are {vendor['rfd4']}."
+    elif rfd4:
         methods += " RFD4-Proteina (60 steps) grows the batch on each side until it stops paying, prints that " \
                    "batch in its cell and reports wall time divided by designs."
-    methods += " Figures are warm medians, with the run count on hover; GPU figures use the same protocol on " \
-               "rented single-GPU nodes."
+    methods += " Figures are warm medians, with the run count on hover; " + (
+        "the other rows' GPU" if theirs else "GPU") + " figures use the same protocol on rented single-GPU nodes."
     return OrderedDict(
         cond="Seconds per binder design on one AI Processor, warm, at shipped defaults. Shorter is better. " + (
+            "Each row runs one design at a time except RFD4-Proteina, which runs a batch on each side and divides "
+            "the batch's time by its designs: Tenstorrent at its best batch, the GPUs at batch 4, the largest "
+            "NVIDIA publishes." if theirs else
             "Each row runs one design at a time except RFD4-Proteina, which runs a batch on each side at that "
             "side's best batch size and divides the batch's wall time by its designs." if rfd4
             else "Each row runs one design at a time."),
@@ -79,8 +88,8 @@ def design_prose(ids) -> OrderedDict:
         methods=methods)
 
 
-TIMED_RFD4 = (" RFD4-Proteina's Tenstorrent cell times featurisation, design, decoding and file writing for each "
-              "batch, its GPU cells the generate call alone.")
+TIMED_RFD4 = " RFD4-Proteina's Tenstorrent cell times featurisation, design, decoding and file writing for each batch, "
+TIMED_RFD4_GPU = {False: "its GPU cells the generate call alone.", True: "its GPU cells, published by NVIDIA, the model alone."}
 
 
 def need(d: dict, keys, where: str) -> None:
@@ -152,6 +161,22 @@ def gpu_cell(gpu: str, mid: str, m: dict, unit: str) -> tuple[OrderedDict, str]:
     return out, m["chosen"]
 
 
+def vendor_cell(gpu: str, mid: str, pub: dict, unit: str) -> OrderedDict:
+    """A timing the vendor published for its own build. No run of ours stands behind it, so instead of a run
+    count and a clock it states where it comes from, and the page labels it as the vendor's."""
+    where = f"GPU-CELLS published/{mid}/{gpu}"
+    c = pub["cells"].get(gpu) or {}
+    need(c, [unit, "when", "provenance"], where)
+    out = OrderedDict(status="measured")
+    out[unit] = round(float(c[unit]), 4)
+    if c.get("batch") is not None:
+        out["batch"] = int(c["batch"])
+    out["when"] = c["when"]
+    out["ref"] = pub["ref"]
+    out["provenance"] = c["provenance"]
+    return out
+
+
 def build(tt: dict, gpu: dict, parity: dict, rows=tuple(ROWS)) -> list[tuple[str, OrderedDict]]:
     out = []
     for mid in rows:
@@ -169,12 +194,26 @@ def build(tt: dict, gpu: dict, parity: dict, rows=tuple(ROWS)) -> list[tuple[str
             chosen.append(f"{arm} on the {g.upper()}" +
                           (f" at batch {cells[g]['batch']}" if mid == "rfd4" else ""))
         row["nvidia_impl"] = IMPL[mid].format(arms=", ".join(chosen))
+        pub = gpu.get("published", {}).get(mid)
+        if pub:
+            need(pub, ["ref", "build", "impl", "note", "summary", "source", "cells"], f"GPU-CELLS published/{mid}")
+            theirs = OrderedDict((g, vendor_cell(g, mid, pub, unit)) for g in GPUS)
+            faster = [g for g in GPUS if theirs[g][unit] < cells[g][unit]]
+            if faster and len(faster) < len(GPUS):
+                raise SystemExit(f"GPU-CELLS published/{mid}: {pub['build']} beats our measured arm on "
+                                 f"{', '.join(faster)} only; a row shows one GPU protocol, decide which")
+            if faster:  # the GPU at its best is the vendor's own build
+                cells.update(theirs)
+                row["nvidia_impl"] = pub["impl"]
         row["cells"] = cells
+        if pub and cells[GPUS[0]]["ref"] == pub["ref"]:
+            row["note"] = pub["note"]
         out.append((spec["cat"], row))
     return out
 
 
-def place(doc: dict, built: list) -> list[str]:
+def place(doc: dict, built: list, published: dict | None = None) -> list[str]:
+    published = published or {}
     changes = []
     for cat, row in built:
         rows = doc[cat] if isinstance(doc[cat], list) else doc[cat]["models"]
@@ -186,11 +225,20 @@ def place(doc: dict, built: list) -> list[str]:
         changes.append(f"{cat}/{row['id']}: " + ", ".join(
             f"{k} {c.get('s_per_fold', c.get('s_per_design'))}" + (f" b{c['batch']}" if "batch" in c else "")
             for k, c in row["cells"].items()))
+    # Rows now on the page whose GPU cells are the vendor's published timings, with the phrase that names them.
+    vendor = {}
+    for r in doc["models"] + doc["design"]["models"]:
+        pub = published.get(r["id"])
+        if pub and r["cells"].get(GPUS[0], {}).get("ref") == pub["ref"]:
+            vendor[r["id"]] = pub["summary"]
+            doc.setdefault("sources", OrderedDict())[pub["source"]["key"]] = OrderedDict(
+                (k, pub["source"][k]) for k in ("label", "url", "accessed", "detail"))
     ids = {r["id"] for r in doc["design"]["models"]}
     if ids & {"bindcraft2", "rfd4"}:
-        doc["design"].update(design_prose(ids))
-    if "rfd4" in ids and TIMED_RFD4.strip() not in doc["scope"]["timed_region"]:
-        doc["scope"]["timed_region"] += TIMED_RFD4
+        doc["design"].update(design_prose(ids, vendor))
+    if "rfd4" in ids:
+        head, _, _ = doc["scope"]["timed_region"].partition(TIMED_RFD4)
+        doc["scope"]["timed_region"] = head + TIMED_RFD4 + TIMED_RFD4_GPU["rfd4" in vendor]
     return changes
 
 
@@ -236,7 +284,7 @@ def main() -> int:
         tt, gpu = json.loads(a.tt.read_text()), json.loads(a.gpu.read_text())
         parity = gate_parity.claims(a.gate.expanduser(), a.extra)
     doc = json.loads(DATA.read_text(), object_pairs_hook=OrderedDict)
-    print("\n".join(place(doc, build(tt, gpu, parity, rows))))
+    print("\n".join(place(doc, build(tt, gpu, parity, rows), gpu.get("published"))))
     missing = [m for m in rows if m not in parity]
     if missing:
         print(f"no release-gate parity claim for {', '.join(missing)}: render_check will refuse the landing "

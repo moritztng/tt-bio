@@ -41,6 +41,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .. import account_state
+
 #: The pair features a sampler step changes. Everything else in `feats_pair_repr` is read off the
 #: featurized input, which is the same on every step of a design.
 STEP_FEATURE = "XtBBCAPairwiseDistancesPairFeat"
@@ -60,6 +62,33 @@ def split_bf16(w: torch.Tensor) -> torch.Tensor:
     mid = top8(w - hi)
     lo = w - hi - mid
     return torch.stack([hi, mid, lo]).bfloat16()
+
+
+def _snapshot(value):
+    """A private copy of a feature batch, so a later in-place edit of the caller's cannot pass for it."""
+    if torch.is_tensor(value):
+        return value.clone()
+    if isinstance(value, dict):
+        return {k: _snapshot(v) for k, v in value.items()}
+    return value
+
+
+def _same(a, b) -> bool:
+    """Whether two feature batches are the same input, bit for bit (so a NaN coordinate equals itself)."""
+    if torch.is_tensor(a) or torch.is_tensor(b):
+        if not (torch.is_tensor(a) and torch.is_tensor(b)) or a.dtype != b.dtype or a.shape != b.shape:
+            return False
+        if a.is_floating_point():
+            bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[a.element_size()]
+            a, b = a.contiguous().view(bits), b.contiguous().view(bits)
+        return torch.equal(a, b)
+    if isinstance(a, dict) or isinstance(b, dict):
+        return (isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys()
+                and all(_same(a[k], b[k]) for k in a))
+    try:
+        return type(a) is type(b) and bool(a == b)
+    except Exception:  # noqa: BLE001 -- a value that cannot be compared is not known to be the same
+        return False
 
 
 @dataclass
@@ -122,9 +151,25 @@ class PairSplit:
         self._cross = torch.cat([w, w * w2]).t().contiguous()  # [pair, 2 nbins]
         self._sq = torch.stack([torch.ones_like(w2), w2], 1)  # [pair, 2]
         self._wsq = torch.stack([(w * w).sum(-1), (w * w * w2).sum(-1)])  # [2, nbins]
+        self._kept = None  # (the batch it was built from, its PairConstant)
+        account_state.register(self.drop)
+
+    def drop(self):
+        """Forget the kept design: its input belongs to one account (`tt_bio.account_state`)."""
+        self._kept = None
 
     #: Project and scale a batch of identical constant rows once (`constant`).
     DEDUP = True
+    #: The last design's constant is kept for the next one while its projection is at most this large (590
+    #: tokens). A campaign designs against one target for hours, and every design after the first then skips
+    #: the projection, the float64 scales and the upload: 0.39 s of 0.43 s before the first trunk call at 352
+    #: tokens on a serving Wormhole. Above it a constant is rebuilt, so a large design holds no memory for the next.
+    KEEP_BYTES = 512 << 20
+
+    @property
+    def kept(self):
+        """The constant `constant` would hand the next design of the same input, or None."""
+        return None if self._kept is None else self._kept[1]
 
     def _weight_versions(self) -> tuple:
         return tuple(p._version for p in self.builder.parameters())
@@ -139,6 +184,15 @@ class PairSplit:
             raise RuntimeError("the pair builder's weights changed since this PairSplit copied them (an optimizer "
                                "step?): build a new PairSplit. Training builds z_init on the host through the "
                                "builder itself and `train.bridge.Bridge.up`, never through a split.")
+        if self._kept is not None and _same(self._kept[0], batch):
+            return self._kept[1]  # the same features give the same constant: every creator is a function of them
+        self._kept = None
+        const = self._build_constant(batch)
+        if const.proj.untyped_storage().nbytes() <= self.KEEP_BYTES:
+            self._kept = (_snapshot(batch), const)
+        return const
+
+    def _build_constant(self, batch: dict) -> PairConstant:
         n = batch["padding_mask"].shape[-1]
         parts = []
         for creator in self.const_creators:
@@ -236,6 +290,7 @@ class PairOnCard:
         self.table = ttnn.from_torch(split.w_step.float().contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
                                      dtype=ttnn.float32)
         self._const = None  # (host PairConstant, npad, its padded projection on the card)
+        account_state.register(self.release)
 
     def _constant(self, c: PairConstant, npad: int):
         """The design's constant projection on the card, uploaded on its first step only."""
@@ -343,7 +398,10 @@ class PairOnCard:
         ttnn.deallocate(onehot)
         return ttnn.reshape(rows, (b, n, n, rows.shape[-1]))
 
-    def release(self):
+    def release(self, keep: PairConstant | None = None):
+        """Free the design's constant projection, unless it is `keep`: the one the next design would reuse."""
+        if self._const is not None and self._const[0] is keep:
+            return
         if self._const is not None and self._const[2].is_allocated():
             import ttnn
 

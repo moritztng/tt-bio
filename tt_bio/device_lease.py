@@ -256,6 +256,71 @@ def exit_if_stuck(seconds):
         faulthandler.cancel_dump_traceback_later()
 
 
+#: Where the bring-up dispatch probe leaves its record, one file per ``/dev/tenstorrent`` node.
+#: Beside the bring-up lock and for the same reason: every tt-bio process on the host has to
+#: land on one path whatever ``TT_BIO_LEASE_DIR`` its runner chose. /tmp also empties on a
+#: reboot, which resets the chips.
+DISPATCH_PROBE_RECORD = "/tmp/tt-bio-dispatch-probe.{node}"
+
+
+@contextlib.contextmanager
+def dispatch_probe_record(node, wedged=()):
+    """Leave a record that ``node`` was asked to dispatch and has not answered yet.
+
+    A chip whose ARC runs but whose cores are wedged opens, then never returns from the first
+    dispatch, and ``exit_if_stuck`` ends the process from a C thread. Nothing runs after that,
+    so the opener, the only witness, has to write its evidence before the probe and withdraw
+    it afterwards (qb2 chip 1, 2026-11-29: eight opens died this way over 3.4 h while the
+    chip's heartbeat, clock and power all read healthy).
+
+    The file exists exactly while the chip owes an answer. A probe that passes removes it. A
+    probe that raises anything but ``wedged`` restores what was there before: the chip did
+    answer, so a remote-only bring-up marks nothing. What stays behind is ``{"pid", "since",
+    ...}`` from a process that is gone, or a record carrying ``dead`` (the probe timed out, or
+    an earlier opener died in it and nobody has passed since, so a retry loop cannot hide the
+    first death behind its own live pid). Whoever watches the host reads either as "this chip
+    opened and would not dispatch"; tt-bio itself only reports. ``node=None`` records nothing.
+    """
+    if node is None:
+        yield
+        return
+    path = DISPATCH_PROBE_RECORD.format(node=node)
+
+    def put(rec):
+        try:
+            if rec is None:
+                os.unlink(path)
+            else:
+                with open(path, "w") as f:
+                    f.write(json.dumps(rec) + "\n")
+        except Exception:
+            pass                 # a report; the open does not depend on it
+
+    try:
+        with open(path) as f:
+            prev = json.load(f)
+        if not prev.get("dead") and _pid_alive(prev.get("pid")):
+            prev = None          # a live opener mid-probe convicts nobody
+    except Exception:
+        prev = None
+    rec = {"node": node, "pid": os.getpid(), "since": time.time(), "holder": _holder_label(),
+           "cmd": " ".join(sys.argv)[:200]}
+    if prev:
+        rec["dead"] = prev.get("dead") or (
+            f"pid {prev.get('pid')} ({prev.get('holder')}) died in the probe it started "
+            + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(prev.get("since") or 0)))
+    put(rec)
+    try:
+        yield
+    except wedged as e:
+        put({**rec, "dead": str(e)})
+        raise
+    except BaseException:
+        put(rec if prev else None)
+        raise
+    put(None)
+
+
 def _record_holder(f, purpose):
     """Write who holds the bring-up lock into the lock file, for the next waiter to print."""
     try:
