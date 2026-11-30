@@ -887,7 +887,7 @@ T2 = False
 T2_STATS = [0, 0]       # served, declined
 # T2's stage ablation: compute_ln.cpp's bits 1 LN, 2 p GEMM, 4 gate GEMM + sigmoid, 8 epilogue (the reader and
 # writer still move every byte); 16 the reader skips its per-block DRAM reads, 32 the writer its writes (non-moved
-# T2 only). Diagnostic only, 0 in every model path.
+# T2 only); 64 the p GEMM runs twice (same output). Diagnostic only, 0 in every model path.
 T2_ABL = 0
 # T2m / T2CM data-movement ablation (bench only, 0 in every model path): reader_moved.cpp bits 1 skip the gather's
 # L1 reads, 2 skip the stage's DRAM reads; writer_moved.cpp 4 skips the g / z reads, 8 the writes.
@@ -1824,6 +1824,7 @@ T1_WIDE_LEVERS = ("trimul_t1_c256", "trimul_t1_c320", "trimul_t1_c384", "trimul_
 T1_RB = 8                         # z row tiles per reader barrier
 T1_SBW = 4                        # DST tiles per matmul block (half-sync fp32 DST holds 4)
 T1_ABL = 0                        # bench-only stage-skip bits (kernels/trimul_in_t1 ABL); 0 = the real T1
+T1_NOG = 0                        # bench-only: no launch computes or writes g_out (NG 0), the price of T1 without it
 T1_LN_BLK = 1                     # channel tiles per dest acquire in T1's LayerNorm (ln_prologue.hpp LN_BLK), bit-identical
 T1_PSIG = 0                       # bench knob for lever trimul_t1_psig (kernels/trimul_in_t1 T1_PSIG)
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
@@ -2275,6 +2276,8 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
            T1_LN_BLK, T1_WFL, pair, stats is not None, T1_STATS_RND)
     lay = t1_layout(pkey, w8, not pair and (T1_LNPASS or _lever("trimul_t1_lnpass")), il, mask is not None, nb,
                     None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
+    if T1_NOG:
+        lay = [tuple(l[:3]) + (0,) for l in lay]
     groups = len(lay)
     xn = alloc(shp) if T1_LN1 and groups > 1 else None
     for g in range(groups):
