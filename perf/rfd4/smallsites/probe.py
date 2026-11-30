@@ -89,9 +89,9 @@ def main():
                 "add": lambda: [ttnn.add(init8, p, dtype=ttnn.bfloat8_b)],
                 "bias_z8": lambda: bias(prev8),
                 "bias_z16": lambda: bias(zb16),
-                "outer": lambda: list({id(t): t for t in outer_residual.outer_residual(prev8, pi, pj)}.values()),
+                "outer": lambda: list({id(t): t for t in outer_residual.outer_residual(prev8, pi, pj) or ()}.values()),
             }
-            r = {"shape": sh, "mm_declined": p is None, "us": {}}
+            r = {"shape": sh, "mm_declined": p is None, "outer_declined": not outer_residual.eligible(prev8, pi, pj), "us": {}}
             # variants: do they run, and do they give the shipped bits
             y = attempt(mm8)
             if isinstance(y, str):

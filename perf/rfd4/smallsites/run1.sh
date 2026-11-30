@@ -1,8 +1,7 @@
 #!/bin/bash
 # smallsites on one booked qb2 chip: the stage probe, the pass-start cast (trunk.BIAS_Z8) paired against the same
-# tree with it off (ab*), and the fused pair bias against the graded set (fuse*): traced trunk, 30 reps, at 512 b1,
-# 256 b8 and 128 b32. choist512 and carry512 are rfn-wh-token's token-track lever and its bf16 carry of s at 512 b1:
-# copy this script into a snapshot of that branch.
+# tree with it off (ab), and the fused pair bias against the graded set (fuse): traced trunk, 30 reps. choist and
+# carry are rfn-wh-token's token-track lever and its bf16 carry of s: copy this script into a snapshot of that branch.
 # Run it from a snapshot of the tree (git archive into ~/scratch), never the live worktree.
 #   bash perf/rfd4/smallsites/run1.sh <chip> <outdir> [legs] [booking owner]
 set -u
@@ -23,17 +22,15 @@ ab() {   # leg n batch levers [base-set]: the paired traced trunk, `levers` agai
     --out $R/$1.json --n $2 --batch $3 --reps 30 --base $B --levers "$4" ${5:+--base-set "$5"}
 }
 Z8="rfd4.trunk.BIAS_Z8=False"; F="$B,pair_bias_fuse"
-for leg in ${3:-probe ab512 ab256 ab128}; do
-  case $leg in
+for leg in ${3:-probe ab512b1 ab256b8 ab128b32}; do   # a leg is <kind><n>b<batch>, or probe
+  kind=${leg%%[0-9]*}; nb=${leg#$kind}; n=${nb%b*}; b=${nb#*b}
+  case $kind in
     probe) timeout 600 $PY perf/rfd4/smallsites/probe.py --out $R/probe.json ;;
-    ab512) ab $leg 512 1 "$B" $Z8 ;;
-    ab256) ab $leg 256 8 "$B" $Z8 ;;
-    ab128) ab $leg 128 32 "$B" $Z8 ;;
-    fuse512) ab $leg 512 1 "$F" ;;   # the bias fused into the pair transition (Blackhole: WS_PB_PAIR)
-    fuse256) ab $leg 256 8 "$F" ;;
-    fuse128) ab $leg 128 32 "$F" ;;
-    choist512) ab $leg 512 1 "$B,tok_choist" ;;
-    carry512) ab $leg 512 1 "$B" "rfd4.trunk.CARRY_LOW=False" ;;
+    ab) ab $leg $n $b "$B" $Z8 ;;
+    fuse) ab $leg $n $b "$F" ;;   # the bias fused into the pair transition (Blackhole: WS_PB_PAIR)
+    choist) ab $leg $n $b "$B,tok_choist" ;;
+    carry) ab $leg $n $b "$B" "rfd4.trunk.CARRY_LOW=False" ;;
+    *) echo "unknown leg $leg"; false ;;
   esac > $R/$leg.log 2>&1
   rc=$?; stamp "$leg rc=$rc"
   [ $rc = 0 ] || case $leg in fuse*|choist*) break ;; esac   # a new kernel that failed once is not retried on a shared chip
