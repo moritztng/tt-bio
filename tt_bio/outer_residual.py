@@ -33,6 +33,7 @@ KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "outer_residual"
 Z_CB, I_CB, J_CB, OUT_CB, LO_CB = 0, 1, 2, 16, 17
 GRAN = 4
 # Bench knob (0 in every model path): bits that skip DM work, 1 z reads, 2 pj4 row reads, 4 writes.
+# 8 skips the reader's per-tile pj row copy (PJ_TILES), 16 the writer's statistics page build (stats_eps).
 DM = 0
 # pj as [B, n, C] tiles, read a block of 32 rows at a time and row i copied in L1 (kernels/outer_residual/reader.cpp
 # OR_PJT), instead of pj4 [B, n, 1, C] and two 64 B DRAM reads a work tile. Bit-identical. False: the pj4 reads (bench

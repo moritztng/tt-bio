@@ -74,7 +74,7 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_st));
             volatile tt_l1_ptr uint32_t* r = m + 1024;
             // column 0 of a 32 x 32 fp32 tile: rows 0..15 in face 0, rows 16..31 in face 2, 16 values a face row
-            for (uint32_t row = 0; row < 32; ++row) {
+            for (uint32_t row = 0; row < 32 && !(OR_DM & 16); ++row) {
                 const uint32_t at = (row >> 4) * 512 + (row & 15) * 16;
                 page[row] = m[at];
                 page[32 + row] = r[at];
