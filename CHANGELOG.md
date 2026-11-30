@@ -6,6 +6,9 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **BoltzGen normal mode is about 2 % faster on Blackhole, with identical designs.** The trunk's outer-product
+  mean and triangle-multiplication products take the layouts Wormhole already uses. One Blackhole chip at about
+  1340 MHz: 18.56 to 18.23 s a design (414-residue target, 100-residue binder); the output files are byte-identical.
 - **RFD4-Proteina runs more designs per call from 224 to 512 tokens, 1.04x to 1.12x faster a design on
   Blackhole.** The default batch is now the widest the triangle multiplication takes on its fused kernel (9 at
   256 tokens, was 4; 4 at 384, was 1; 2 at 512, was 1). Paired on one p300c chip at about 1240 MHz: 256 tokens
@@ -139,9 +142,6 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   (paired 95 % interval -4.0 to +3.1 points); on an 85-complex subset the card's fp32 form matches host at 24.7 %
   and the new default reads 23.5 % (one complex differs). Poses can differ from 0.48.0's on Blackhole for the same
   seed.
-- **BoltzGen normal mode is about 2 % faster on Blackhole, with identical designs.** The trunk's outer-product
-  mean and triangle-multiplication products take the layouts Wormhole already uses. One Blackhole chip at about
-  1340 MHz: 18.56 to 18.23 s a design (414-residue target, 100-residue binder); the output files are byte-identical.
 - **Boltz-2 deep-MSA folds are 5 to 7 % faster on Wormhole.** `process_msa_features` computes the MSA profile with `torch.bincount`, `TrunkModule` uploads compact MSA indices and scalars for an on-chip embedding gather instead of a 1.1 GB one-hot tensor, and `MSALayer` reuses pair-weighted averaging head weights across row chunks. On a Wormhole Galaxy chip at 1000 MHz (normal mode, 8,192 MSA rows), plain folds drop from 26.6 to 25.3 s at 506 tokens (-1.3 s) and from 43.2 to 41.0 s at 690 tokens (-2.2 s). Graded on 506 and 690 tokens within the seed floor (tensor parity within 1 bf16 ULP, `pcc=1.0`; bincount bit-exact).
 - **ESMFold2 avoids kernel recompilation on new sequence lengths.** The atom axis pads to 256-atom buckets and the
   trunk, structure head and confidence head run at the token bucket with padded keys masked out, reusing compiled
