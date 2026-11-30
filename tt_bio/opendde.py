@@ -536,7 +536,8 @@ WH_APB = frozenset({"apb_cat"})
 WH_X8 = frozenset({"trimul_x8", "pair_x8t"})
 # Wormhole normal lets T1 hold 3 GiB of outputs (trimul_t1_3g). At c_z 384 T1's a, b and g_out pass the 1 GiB cap at 682
 # tokens, so from the 704 bucket up every trimul call declined to the channel loop (T1 served 0 of 1056). The cap now
-# covers the pair to 1182 tokens. .110 Galaxy chip, cdk2x2, 3 recycles, in-process on/off x2, AICLK median 1000 MHz in
+# covers the pair to 1182 tokens, and T1 itself stops at 1088 on a 12 GiB chip (chunked pair above), so the lever
+# reaches the 704-1088 buckets. .110 Galaxy chip, cdk2x2, 3 recycles, in-process on/off x2, AICLK median 1000 MHz in
 # every fold (spd-bet-plancliff t1g, 2026-11-29), best warm fold off -> on: 704 101.6 -> 87.2 s, 768 139.3 -> 116.9 s,
 # 896 174.4 -> 156.9 s, 1024 240.9 -> 218.1 s, 1088 294.1 -> 255.0 s; the trimul phase 1.6-1.9x. Same kernel that
 # serves below 704, not graded above it. Blackhole already has trimul_t1_part, so BH_NORMAL_LEVERS drops this one.
