@@ -11,10 +11,13 @@ mkdir -p $R; R=$(cd $R && pwd); cd $WT
 export TT_VISIBLE_DEVICES=$N TT_BIO_LEASE_CARDS=$N TT_BIO_LEASE_HOLDER=worker:rfn-smallsites PYTHONPATH=$WT:$WT/perf
 stamp() { echo "$1 $(date -u +%FT%TZ) load $(cut -d' ' -f1 /proc/loadavg)" >> $R/done; }
 NOTE="rfn-smallsites RFD4 small-site probe + cast A/B 128-512, timing, one chip"
-stamp "booked $($BOOK add $OWN $N ${HOLD_S:-2400} --note "$NOTE")"
-until [ "$($BOOK active $N 2>/dev/null)" = $OWN ]; do $BOOK add $OWN $N ${HOLD_S:-2400} --note "$NOTE" > /dev/null; sleep 60; done
-exec 9>"$HOME/spd_qb2_chip$N.lock"; flock -w 7200 9 || { stamp "flock timeout"; exit 3; }
-while fuser "/dev/tenstorrent/$N" > /dev/null 2>&1; do sleep 20; done
+LOCK="$HOME/spd_qb2_chip$N.lock"
+hold() {   # wait for our window on the chip, then its flock. `add` while waiting only ever moves the start earlier
+  until [ "$($BOOK active $N 2>/dev/null)" = $OWN ]; do $BOOK add $OWN $N ${HOLD_S:-2400} --note "$NOTE" > /dev/null; sleep 60; done
+  exec 9>"$LOCK"; flock -w 7200 9 || { stamp "flock timeout"; exit 3; }
+  while fuser "/dev/tenstorrent/$N" > /dev/null 2>&1; do sleep 20; done
+}
+hold
 stamp "start chip $N tree $(cat TREE 2>/dev/null)"
 B=$($PY -c "from tt_bio.rfd4.trunk import NORMAL_LEVERS as L; print(','.join(sorted(L)))" 2>/dev/null | tail -1)
 ab() {   # leg n batch levers [base-set]: the paired traced trunk, `levers` against the graded set
@@ -23,6 +26,8 @@ ab() {   # leg n batch levers [base-set]: the paired traced trunk, `levers` agai
 }
 Z8="rfd4.trunk.BIAS_Z8=False"; F="$B,pair_bias_fuse"
 for leg in ${3:-probe ab512b1 ab256b8 ab128b32}; do   # a leg is <kind><n>b<batch>, or probe
+  # the arbiter is reread before every leg: a booking that was moved or has run out gives the chip back here
+  [ "$($BOOK active $N 2>/dev/null)" = $OWN ] || { exec 9>&-; stamp "window gone before $leg, rebooking"; hold; stamp "resume $leg"; }
   kind=${leg%%[0-9]*}; nb=${leg#$kind}; n=${nb%b*}; b=${nb#*b}
   case $kind in
     probe) timeout 600 $PY perf/rfd4/smallsites/probe.py --out $R/probe.json ;;

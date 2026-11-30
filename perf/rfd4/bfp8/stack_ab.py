@@ -119,11 +119,13 @@ def main():
                 traces[k] = T.capture_trace(dev, fn)
             sync()
         ms = {k: [] for k in arms}
+        burst = clk.mark()
         for _ in range(a.reps):
             for k in arms:
                 t = time.perf_counter()
                 ttnn.execute_trace(dev, traces[k][0], cq_id=0, blocking=True)
                 ms[k].append(1e3 * (time.perf_counter() - t))
+        rec["aiclk_burst"] = clk.summary(since=burst)   # the timed reps only
         for tid, res in traces.values():
             ttnn.release_trace(dev, tid)
             free(res)

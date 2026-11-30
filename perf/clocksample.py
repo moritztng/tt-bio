@@ -150,13 +150,25 @@ class during:
         self._t.join(timeout=30)
         return False
 
-    def summary(self):
+    def mark(self):
+        """Samples taken so far per device: pass it to ``summary(since=)`` to stamp only what follows.
+
+        A run median covers compile and setup, where the chip idles at its top clock; under the board's
+        power cap the timed burst itself can run well below that (a 512 run, 11-30: 1350 against 1106-1300).
+        """
+        return {i: len(xs) for i, xs in self.clocks.items()}
+
+    def summary(self, since=None):
         out = {}
         for i, xs in self.clocks.items():
-            if xs:
-                s = sorted(xs)
+            k = (since or {}).get(i, 0)
+            if xs[k:]:
+                s = sorted(xs[k:])
                 out[i] = {"min": s[0], "max": s[-1], "median": s[len(s) // 2],
                           "n": len(s)}
+                w = sorted(self.power.get(i, [])[k:])   # sampled with the clock, so the same index
+                if len(w) == len(s):
+                    out[i]["watts_median"], out[i]["watts_max"] = round(w[len(w) // 2], 1), round(w[-1], 1)
         return out
 
     def line(self, dev=0):
