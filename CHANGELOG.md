@@ -59,6 +59,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   previous default on Blackhole for the same seed.
 
 ### Fixed
+- **A fleet RFD4-Proteina run lists its designs in run order.** The returned rows and `metrics.json` followed
+  the order the cards finished, so the same run could list its designs differently from one time to the next.
 - **A concatenation below rank 4 no longer picks up another call's cached program.** ttnn 0.68 could hand a
   rank-2 concatenation the program of a rank-4 one at the same `dim` (or the reverse), and whichever ran second
   in a process returned wrong values. TT-Bio now lifts such parts to rank 4 itself, at the real axis. No served
