@@ -8,16 +8,18 @@
 #   submit_bh.sh <lever arm> <base arm> <tree> <chip> <out> <TT_BIO_LEVERS value> [SIZE] [SECONDS]
 #
 # BATCH and LANE (default 4 and 1) set --batch / --lane-width, a leg is 16 designs whatever the batch.
+# BLANE is the base arm's --lane-width (default LANE), for grading a width against a width.
 # BLEV is the base arm's TT_BIO_LEVERS (default none): a default flip is graded as the tree's own defaults
 # (lever value "") against the same tree with the flipped lever signed off (BLEV=-<lever>).
 #
 # Arms run so far:
 #   bpr / bprb  t414e47d8ce chip 1 +pair_recycle 512   (rfn-wh-rest's third arm: the bfp8 pair stream on Blackhole)
 #   fus / fusb  t8f9b330b5c chip 1 +pair_bias_fuse 512 (D-rfn-119: the fused pair bias at the Blackhole set's HiFi2, main 7b20a865da + 95a510921b)
+#   bw / bwb    tb45c84b16e chip 0 "" 352, LANE=4 BLANE=2 (D-rfn-124: the auto_width rule's width 4 against main's 2)
 #   prd / prdb  t253a548132 chip 0 "" 256, BATCH=8 LANE=4 BLEV=-pair_recycle (D-rfn-121: rfn-land's flip candidate vs main's default set)
 set -u
 larm=$1 barm=$2 TREE=$(realpath "$3") N=$4 OUT=$(realpath -m "$5") lev=$6 SIZE=${7:-512} SECS=${8:-2700}
-BATCH=${BATCH:-4} LANE=${LANE:-1} BLEV=${BLEV:-}
+BATCH=${BATCH:-4} LANE=${LANE:-1} BLANE=${BLANE:-${LANE:-1}} BLEV=${BLEV:-}
 PY=${PY:-$HOME/scratch/shipflow/venv312-69dab5fb807c/bin/python}
 W=${W:-$HOME/rfd4-bundle}; SPEC=${SPEC:-$HOME/rfn-census/inputs/pdl1-$SIZE.yaml}
 BOOK="python3 $HOME/spd/feed/book.py"; OWN=${OWN:-rfn-grade2}  # book.py keeps one booking an owner: a second chain needs its own OWN
@@ -36,13 +38,13 @@ exec 9>"$HOME/spd_qb2_chip$N.lock"; flock -w 600 9 || { stamp "lock timeout"; $B
 stamp "window open, ends $(date -u -d @"$E" +%TZ)"
 export TT_VISIBLE_DEVICES=$N TT_BIO_LEASE_CARDS=$N TT_BIO_LEASE_HOLDER=worker:$OWN
 one() {  # one <L|B> <part> <seed base>
-  local arm l; if [ "$1" = L ]; then arm=$larm l=$lev; else arm=$barm l=$BLEV; fi
+  local arm l w; if [ "$1" = L ]; then arm=$larm l=$lev w=$LANE; else arm=$barm l=$BLEV w=$BLANE; fi
   local O=$OUT/$arm-$2
   [ -f "$O/done" ] && return 0
   [ $(( E - $(date +%s) )) -lt 660 ] && { stamp "window short, skip $arm-$2"; return 1; }
   rm -rf "$O"
   TT_BIO_LEVERS=$l PYTHONPATH=$TREE timeout 900 "$PY" "$TREE/perf/rfd4/fair/run.py" --spec "$SPEC" --weights "$W" \
-    --out "$O" --part bh-grade --shared-box --max-foreign-cores 60 --batch $BATCH --lane-width $LANE \
+    --out "$O" --part bh-grade --shared-box --max-foreign-cores 60 --batch $BATCH --lane-width $w \
     --batches $(( 16 / BATCH )) --max-attempts 4 --seed "$3" > "$O.log" 2>&1
   local rc=$?; stamp "$arm-$2 rc=$rc"
   [ $rc = 0 ] && { echo "$N" > "$O/chip"; touch "$O/done"; }
