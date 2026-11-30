@@ -312,6 +312,10 @@ waiters on that card (never the job holding it) and resumes them a few minutes a
 last leg there, also when a leg is killed. Another gate's wait is never paused, so two gates on one card queue in order.
 A leg still waits for the job already running on its card.
 
+When a row has been given a box's cards for a deadline, set `"yield": true` on that host instead of
+taking the cards out of `--workers`: a leg then starts on a card only if it is expected to end before
+the card's next booked window (`perf/spd/book.py list`), and the gate fills the gaps between windows.
+
 On an SPD pool Galaxy (`.114`, `.107`) use the same `gate_host_prep.sh` venvs as any other host,
 under a root of your own (`~/spd/<row>`), and give the legs a private lease dir, `XDG_CACHE_HOME`,
 `TT_METAL_CACHE` and `MPLCONFIGDIR` so nothing collides with the JapanFold agent's. The pool's chip

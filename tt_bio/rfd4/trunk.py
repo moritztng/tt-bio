@@ -32,6 +32,7 @@ from .. import account_state
 from .. import dit_pair_bias
 from .. import ops
 from .. import outer_residual
+from .. import pair_recycle
 from .. import rne_add
 from ..envflags import env_flag
 from ..tenstorrent import (CORE_GRID_MAIN, Module, TriangleMultiplication, WeightScope, _pair_proj_minimal_matmul,
@@ -915,6 +916,9 @@ class Trunk(Module):
         self.s_proj = self.torch_to_tt("s_cycle_proj.weight", dtype=self.dtype)
         self.z_norm = self.torch_to_tt("z_cycle_norm.weight", transform=ident, dtype=self.dtype)
         self.z_proj = self.torch_to_tt("z_cycle_proj.weight", dtype=self.dtype)
+        #: `pair_recycle`: the z norm weight folded into the z projection, for the one-program recycle
+        self.z_fused = (pair_recycle.weight(self.weights["z_cycle_norm.weight"], self.weights["z_cycle_proj.weight"],
+                                            self.device) if "pair_recycle" in self._levers else None)
         # The blocks between two pair updates read the same z, so their pair biases are one
         # stacked projection: [[0], [1, 2], [3, 4], ..., [23]] at every_n 2.
         self.bias_groups, group = [], []
@@ -966,6 +970,9 @@ class Trunk(Module):
     def _recycle(self, init, prev, norm_w, proj_w, res_dtype, low=None):
         """init + proj(norm(prev)) in `res_dtype`. With `low` (a float32 stream) it returns `(out, out in low)`
         from one residual write, the copy the next pass's pair bias reads, instead of an add and a cast."""
+        if (proj_w is self.z_proj and self.z_fused is not None and low is None and prev.dtype == res_dtype
+                and lever("pair_recycle") and pair_recycle.eligible(prev, init, self.z_fused)):
+            return pair_recycle.pair_recycle(prev, init, self.z_fused, EPS, self.compute_kernel_config.math_fidelity)
         pv = ttnn.typecast(prev, self.dtype) if (ops.taping() and prev.dtype == ttnn.bfloat8_b) else prev
         h = _rms(pv, norm_w, self.compute_kernel_config)
         if pv is not prev:
