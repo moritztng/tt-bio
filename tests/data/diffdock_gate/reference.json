@@ -1,0 +1,55 @@
+{
+  "source": "upstream DiffDock-L, unmodified inference.py, default_inference_args.yaml",
+  "host": "pc CPU, venv-ref (fp32 torch, no TF32 path on CPU)",
+  "recipe": {
+    "inference_steps": 20,
+    "actual_steps": 19,
+    "samples_per_complex": 10,
+    "confidence": true
+  },
+  "seeds": [
+    42,
+    43,
+    44,
+    45
+  ],
+  "metric": "spyrmsd symmetry-corrected heavy-atom RMSD, no minimisation; the ensemble statistic is the larger of the two one-way mean nearest-neighbour distances between two 10-pose sets; crystal RMSD is the minimum over every conformer in <id>_ligands.sdf",
+  "complexes": {
+    "7BJJ_TVW": {
+      "heavy_atoms": 10,
+      "n_poses": 10,
+      "upstream_rank1_crystal_A": 0.52,
+      "ensemble_floor_A": 0.548,
+      "per_seed_A": {
+        "42": 0.4677,
+        "43": 0.4041,
+        "44": 0.4041,
+        "45": 0.548
+      },
+      "poses": {
+        "42": "7BJJ_TVW/upstream_seed42",
+        "43": "7BJJ_TVW/upstream_seed43",
+        "44": "7BJJ_TVW/upstream_seed44",
+        "45": "7BJJ_TVW/upstream_seed45"
+      }
+    },
+    "7NB4_U6Q": {
+      "heavy_atoms": 31,
+      "n_poses": 10,
+      "upstream_rank1_crystal_A": 3.4833,
+      "ensemble_floor_A": 3.2885,
+      "per_seed_A": {
+        "42": 3.2885,
+        "43": 3.096,
+        "44": 2.9668,
+        "45": 3.096
+      },
+      "poses": {
+        "42": "7NB4_U6Q/upstream_seed42",
+        "43": "7NB4_U6Q/upstream_seed43",
+        "44": "7NB4_U6Q/upstream_seed44",
+        "45": "7NB4_U6Q/upstream_seed45"
+      }
+    }
+  }
+}

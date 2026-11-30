@@ -66,38 +66,7 @@
 
 #include "../genq/genq_split.h"
 
-#ifdef TRISC_MATH
-#include "ckernel.h"
-#include "ckernel_defs.h"
-#include "llk_math_eltwise_unary_sfpu_macros.h"
-#include "sfpi.h"
-
-namespace ckernel {
-namespace sfpu {
-
-// Round a float32 DEST tile to bfloat16 precision, ties to even, in place and still float32.
-//
-// Add 0x7fff plus the result's own bfloat16 mantissa LSB, then clear everything below that
-// mantissa. The bias makes a strict majority round up and a strict minority round down; the LSB
-// term is what sends an exact midpoint to the even neighbour instead of always upwards. Sign is
-// bit 31 and the magnitude is sign-and-magnitude below it, so the integer add is correct for
-// negatives too, and the only carry that reaches the exponent is the intended overflow of the
-// largest finite bfloat16 to infinity.
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
-inline void rne_bf16_in_place() {
-#pragma GCC unroll 0
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vInt v = sfpi::dst_reg[0];
-        sfpi::vInt lsb = (v >> 16) & 1;
-        v = v + 0x7fff + lsb;
-        sfpi::dst_reg[0] = v & static_cast<int>(0xFFFF0000);
-        sfpi::dst_reg++;
-    }
-}
-
-}  // namespace sfpu
-}  // namespace ckernel
-#endif
+#include "../common/rne_bf16.hpp"
 
 static_assert(DST_ACCUM_MODE == 1, "rne_add needs a 32-bit DEST (fp32_dest_acc_en)");
 

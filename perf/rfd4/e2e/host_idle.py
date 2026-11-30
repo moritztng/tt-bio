@@ -57,6 +57,16 @@ def main():
                     help="every design on its own seed, featurized again, as a gate batch and a served design are; "
                          "a --keep-ab round is then [rebuilt on s, prime on s + 1, kept on s], so the kept design "
                          "reuses another seed's constant and its digest is the rebuilt one's")
+    ap.add_argument("--ab", nargs=2, action="append", default=[], metavar=("ARM", "ROUNDS"),
+                    help="after the warm designs, one design that compiles the off arm, then ROUNDS of "
+                         "[ARM_off, ARM_on] on the one build. choist: tok_choist's wide conditioning (build "
+                         "with TT_BIO_LEVERS=+tok_choist). carry: trunk.CARRY_LOW. recycle: the one-program pair "
+                         "recycle (build with TT_BIO_LEVERS=+pair_recycle). gather: this tree's pair_build "
+                         "kernels against --old-kernels")
+    ap.add_argument("--old-kernels", type=Path, help="another tree's tt_bio/kernels/pair_build, the gather arm's off")
+    ap.add_argument("--double", nargs="+", default=[], metavar="SITE",
+                    help="one design per trunk site with that site run twice (site_cost.py's doubler, inside the "
+                         "engine): design_s minus the double_none design is what the site costs a design")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
@@ -80,6 +90,7 @@ def main():
         engine.max_parallel_samples = lane
 
     acc = defaultdict(float)
+    by_depth = defaultdict(list)
     mark = {"collect": None, "sync": False}
     now = time.perf_counter
 
@@ -135,6 +146,8 @@ def main():
         r = call(self, *x, **k)
         acc["trunk_dispatch_s"] += now() - t
         synced("trunk_device_s")()
+        if mark["sync"]:   # the synced design also splits the trunk's seconds by the call's recycle depth
+            by_depth[len(x[2])].append(round(now() - t, 4))
         return r
 
     T.Trunk.__call__ = trunk_call
@@ -169,6 +182,18 @@ def main():
     # collect returns -> heads -> the sampler's update -> the next step's host prepare -> its uploads
     # and the pair build -> the trunk's first op.
     net_prepare, net_complete = N.FlowNetwork.prepare, N.FlowNetwork.complete
+    fused_calls = {}
+    try:   # a tt_bio from before the lever (main's, for the lever-off digest) has no such module
+        from tt_bio import pair_recycle as PR
+    except ImportError:
+        PR = None
+    if PR is not None:
+        fused_op = PR.pair_recycle
+
+        def counted(*args, **kw):   # a design's fused recycles: 0 means the lever did not serve it
+            fused_calls["n"] = fused_calls.get("n", 0) + 1
+            return fused_op(*args, **kw)
+        PR.pair_recycle = counted
 
     def stamped_complete(self, collected):
         r = net_complete(self, collected)
@@ -205,6 +230,7 @@ def main():
                 g.pair_split._kept = None
                 engine.pair.release()
         acc.clear()
+        by_depth.clear()
         mark.update(collect=None, complete=None, launch=None, sync=sync)
         load0 = os.getloadavg()[0]
         with clocksample.during(period=1.0) as clk:
@@ -224,6 +250,9 @@ def main():
                "batch": a.batch, "lane_width": lane, "design_s": round(t_design, 3), "write_s": round(t_write, 3),
                **{k: round(v, 4) for k, v in sorted(acc.items())},
                "seed": seed, "digest": output.digest(), "featurize_s": round(t_feat, 3),
+               "pair_recycle_calls": fused_calls.pop("n", 0),
+               **({"trunk_call_s_by_depth": {d: [len(v), round(sum(v) / len(v), 4)] for d, v in sorted(by_depth.items())}}
+                  if by_depth else {}),
                "threads": torch.get_num_threads(), "aiclk_mhz": mhz, "aiclk": summ,
                "watts": {"median": watts[len(watts) // 2], "max": watts[-1]} if watts else None,
                "clock_artifact": clocksample.is_clock_artifact(mhz),
@@ -244,6 +273,34 @@ def main():
         one(r, "rebuilt", keep=False, seed=s)
         one(r, "prime", keep=True, seed=s + step)
         one(r, "kept", keep=True, seed=s)
+    # One build holds both arms of each lever: off is main's path, bit for bit.
+    stacked = getattr(engine.trunk, "choist", None)  # main has no tok_choist
+    fused = getattr(engine.trunk, "z_fused", None)   # pair_recycle's folded weight
+    from tt_bio import pair_build as PB
+    new_kernels = PB.KERNEL_DIR
+    arms = {"choist": lambda on: setattr(engine.trunk, "choist", stacked if on else None),
+            "carry": lambda on: setattr(T, "CARRY_LOW", on),
+            "recycle": lambda on: setattr(engine.trunk, "z_fused", fused if on else None),
+            "gather": lambda on: (setattr(PB, "KERNEL_DIR", new_kernels if on else a.old_kernels), PB._CACHE.clear())}
+    for name, rounds in a.ab:
+        assert name != "choist" or stacked is not None, "build with TT_BIO_LEVERS=+tok_choist"
+        assert name != "recycle" or fused is not None, "build with TT_BIO_LEVERS=+pair_recycle"
+        assert name != "gather" or a.old_kernels.is_dir(), "--old-kernels"
+        arms[name](False)
+        one(0, f"{name}_off_compile")
+        for r in range(int(rounds)):
+            for on in (False, True):
+                arms[name](on)
+                one(r, f"{name}_{'on' if on else 'off'}")
+    if a.double:
+        import site_cost as SC
+        d = SC.Doubler()
+        SC.install(d, T, tenstorrent)
+        for site in ["none"] + a.double:   # none: the doubler installed, no site doubled
+            d.target = None if site == "none" else site
+            one(0, f"double_{site}")
+        d.target = None
+        d.restore()
     if a.sync:
         one(0, "synced", sync=True)
 
