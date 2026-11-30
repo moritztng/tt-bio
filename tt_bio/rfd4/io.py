@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import sys
+import threading
+import time
 from collections import namedtuple
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -31,9 +34,9 @@ logger = logging.getLogger(__name__)
 
 #: The token length a design is padded to is decided by the engine, not here;
 #: prepare_cif pads to the example's own length and fills absent schema keys.
-__all__ = ["DesignInput", "featurize", "load_spec", "prepare_examples", "resolve_inputs",
-           "start_writer", "write_design", "write_designs",
-           "writer_count", "writer_pool"]
+__all__ = ["DesignInput", "close_writers", "featurize", "load_spec", "prepare_examples",
+           "resolve_inputs", "start_writer", "write_design", "write_designs",
+           "writer_count", "writer_pool", "writer_scope"]
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,7 @@ MAX_WRITERS = 8
 SERVER_MIB = 1800
 WRITER_MIB = 128
 _POOL = None
+_SERVER_STARTED = False
 
 
 def _available_mib() -> int:
@@ -220,7 +224,10 @@ def start_writer(n_designs: int) -> None:
     """
     from multiprocessing import forkserver
 
+    global _SERVER_STARTED
     if writer_count(n_designs) > 1:
+        if forkserver._forkserver._forkserver_pid is None:
+            _SERVER_STARTED = True
         _context()
         with _main_hidden():
             forkserver.ensure_running()
@@ -239,17 +246,83 @@ def writer_pool(n_designs: int):
     """
     import importlib
     from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import forkserver
 
-    global _POOL
+    global _POOL, _SERVER_STARTED
     n = writer_count(n_designs)
     if n == 1:
         return None
     if _POOL is None or _POOL._broken or _POOL._max_workers < n:
         if _POOL is not None:
             _POOL.shutdown(wait=False)
+        if forkserver._forkserver._forkserver_pid is None:
+            _SERVER_STARTED = True
         _POOL = ProcessPoolExecutor(n, mp_context=_context(), initializer=importlib.import_module,
                                     initargs=(_PRELOAD,))  # writers start as tasks arrive
     return _POOL
+
+
+def close_writers(*, force: bool = False) -> None:
+    """Shut down the CIF writer pool and, when this module started it, its forkserver.
+
+    With ``force=True`` (an exception or SIGTERM), live writers are terminated and joined so a
+    crashed or timed-out run never leaves writer processes behind.
+    """
+    global _POOL, _SERVER_STARTED
+    pool, _POOL = _POOL, None
+    if pool is not None:
+        if force:
+            procs = list((getattr(pool, "_processes", None) or {}).values())
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+            deadline = time.monotonic() + 2.0
+            for p in procs:
+                p.join(max(0.0, deadline - time.monotonic()))
+            for p in procs:
+                if p.is_alive():
+                    p.kill()
+                    p.join(1.0)
+            pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            pool.shutdown(wait=True)
+    if _SERVER_STARTED:
+        _SERVER_STARTED = False
+        from multiprocessing import forkserver
+        try:
+            forkserver._forkserver._stop()
+        except OSError:
+            pass
+
+
+@contextmanager
+def writer_scope():
+    """Tear down the CIF writer pool on every exit of a run: return, exception, or SIGTERM."""
+    installed = False
+    prev = None
+    if threading.current_thread() is threading.main_thread():
+        prev = signal.getsignal(signal.SIGTERM)
+
+        def _on_term(signum, frame):
+            signal.signal(signal.SIGTERM, prev)
+            close_writers(force=True)
+            if callable(prev):
+                prev(signum, frame)
+            elif prev == signal.SIG_DFL:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, _on_term)
+        installed = True
+    try:
+        yield
+    except BaseException:
+        close_writers(force=True)
+        raise
+    else:
+        close_writers(force=False)
+    finally:
+        if installed:
+            signal.signal(signal.SIGTERM, prev)
 
 
 class Written:

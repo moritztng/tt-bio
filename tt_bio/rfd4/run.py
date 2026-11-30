@@ -78,7 +78,7 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
     ``on_write(path)`` as each output lands; the CLI prints its progress from both.
     """
     from tt_bio.rfd4.engine import get_engine
-    from tt_bio.rfd4.io import featurize, resolve_inputs, start_writer, write_designs
+    from tt_bio.rfd4.io import featurize, resolve_inputs, start_writer, write_designs, writer_scope
 
     check_backend(backend)
     if engine is not None and (recipe is not None or adapter is not None or tsr_k is not None):
@@ -138,22 +138,23 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
                 if on_write is not None:
                     on_write(frames)
 
-    for design_input in inputs:
-        features, atom_array = featurize(design_input.cif, seed=seed)
-        if on_design is not None:
-            on_design(design_input.example_id, int(features["padding_mask"].shape[-1]),
-                      design_input.cif)
-        # Only what was asked for: an engine that offers neither steering nor trajectories is
-        # still a valid engine for a default run.
-        steering = {k: v for k, v in (("transforms", transforms), ("guidance", guidance),
-                                      ("save_trajectory_every", save_trajectory_every)) if v}
-        start_writer(num_designs)  # its start-up runs while the card designs
-        output = engine.design(features, num_designs=num_designs, nsteps=nsteps, seed=seed,
-                               first=first_index, **steering, **sampling)
+    with writer_scope():
+        for design_input in inputs:
+            features, atom_array = featurize(design_input.cif, seed=seed)
+            if on_design is not None:
+                on_design(design_input.example_id, int(features["padding_mask"].shape[-1]),
+                          design_input.cif)
+            # Only what was asked for: an engine that offers neither steering nor trajectories is
+            # still a valid engine for a default run.
+            steering = {k: v for k, v in (("transforms", transforms), ("guidance", guidance),
+                                          ("save_trajectory_every", save_trajectory_every)) if v}
+            start_writer(num_designs)  # its start-up runs while the card designs
+            output = engine.design(features, num_designs=num_designs, nsteps=nsteps, seed=seed,
+                                   first=first_index, **steering, **sampling)
+            if pending is not None:
+                finish(pending)
+            pending = output, features, design_input, write_designs(
+                output, features, atom_array, design_paths(design_input), wait=False)
         if pending is not None:
             finish(pending)
-        pending = output, features, design_input, write_designs(
-            output, features, atom_array, design_paths(design_input), wait=False)
-    if pending is not None:
-        finish(pending)
     return written

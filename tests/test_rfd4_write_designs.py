@@ -128,3 +128,128 @@ print(io.writer_pool(2).submit(relprobe.threads_after_torch).result())
                          env=env, cwd=Path(__file__).resolve().parents[1])
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.split()[-1] == "1"
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1][0]
+        return state != "Z"
+    except OSError:
+        return False
+
+
+def _wait_gone(pids: list[int], timeout: float = 5.0) -> list[int]:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        alive = [p for p in pids if _pid_alive(p)]
+        if not alive:
+            return []
+        time.sleep(0.05)
+    return [p for p in pids if _pid_alive(p)]
+
+
+def test_writer_scope_tears_down_pool_and_forkserver_on_exception_and_normal_return():
+    """A forced exception mid-batch (and normal return) leaves neither writer workers nor
+    the forkserver alive within 5 s. Runs in a subprocess so it owns its forkserver."""
+    import json
+    import subprocess
+    import sys
+
+    script = '''
+import json, multiprocessing.forkserver as fs, os, time
+from tt_bio.rfd4 import io
+
+io._available_mib = lambda: 1 << 20
+os.cpu_count = lambda: 4
+out = {}
+
+with io.writer_scope():
+    pool = io.writer_pool(2)
+    wpids = [pool.submit(os.getpid).result() for _ in range(2)]
+    out["normal"] = sorted(set(wpids) | {fs._forkserver._forkserver_pid})
+
+try:
+    with io.writer_scope():
+        pool = io.writer_pool(2)
+        wpids = [pool.submit(os.getpid).result() for _ in range(2)]
+        # Keep writers busy when the exception hits
+        futs = [pool.submit(time.sleep, 30) for _ in range(2)]
+        out["exc"] = sorted(set(wpids) | {fs._forkserver._forkserver_pid})
+        raise RuntimeError("mid-batch boom")
+except RuntimeError:
+    pass
+
+# Check from inside this still-alive parent (like a long-lived JapanFold worker)
+def alive(pids):
+    res = []
+    for p in pids:
+        try:
+            os.kill(p, 0)
+            res.append(p)
+        except ProcessLookupError:
+            pass
+    return res
+
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if not alive(out["normal"]) and not alive(out["exc"]):
+        break
+    time.sleep(0.05)
+out["alive_normal"] = alive(out["normal"])
+out["alive_exc"] = alive(out["exc"])
+print(json.dumps(out))
+'''
+    res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60,
+                         cwd=Path(__file__).resolve().parents[1])
+    assert res.returncode == 0, res.stderr[-2000:]
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    assert len(data["normal"]) >= 2 and len(data["exc"]) >= 2
+    assert data["alive_normal"] == [], f"leaked on normal return: {data}"
+    assert data["alive_exc"] == [], f"leaked on exception: {data}"
+
+
+def test_writer_scope_tears_down_pool_and_forkserver_on_sigterm():
+    """SIGTERM mid-batch (worker timeout) tears down the writer pool and forkserver within 5 s."""
+    import json
+    import signal
+    import subprocess
+    import sys
+
+    script = '''
+import json, multiprocessing.forkserver as fs, os, time
+from tt_bio.rfd4 import io
+
+io._available_mib = lambda: 1 << 20
+os.cpu_count = lambda: 4
+with io.writer_scope():
+    pool = io.writer_pool(2)
+    wpids = [pool.submit(os.getpid).result() for _ in range(2)]
+    futs = [pool.submit(time.sleep, 30) for _ in range(2)]
+    pids = sorted(set(wpids) | {fs._forkserver._forkserver_pid})
+    print(json.dumps(pids), flush=True)
+    time.sleep(30)
+'''
+    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, cwd=Path(__file__).resolve().parents[1])
+    try:
+        line = proc.stdout.readline()
+        assert line, f"child died early: {proc.stderr.read()}"
+        pids = json.loads(line)
+        assert len(pids) >= 2
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=10)
+        assert rc == -signal.SIGTERM, f"expected -SIGTERM, got {rc}; stderr={proc.stderr.read()}"
+        still = _wait_gone(pids, timeout=5.0)
+        assert still == [], f"writer/forkserver pids survived SIGTERM: {still}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
