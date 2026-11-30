@@ -47,9 +47,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   engine now reports it to the controller, so a design shard no longer lands on a card that has to rebuild the
   engine first (2.9 to 7.9 s on a Wormhole chip). `metrics.json` rows split that build (`load_s`) from the design
   (`runtime_s`) and name the card (`chip`) and controller job (`job`).
-- **RFD4-Proteina designs after the first against the same input skip rebuilding the pair constant.** Its host
-  projection and card copy are kept for the next design while the input is bit-identical, about 0.5 s less per
-  design at 352 tokens on one Wormhole chip at 1000 MHz (25.00 s to 24.45 s). Designs are unchanged.
+- **RFD4-Proteina designs after the first against the same target skip rebuilding the pair constant.** Its host
+  projection and card copy are kept for the next design while the features it is built from are bit-identical,
+  on any seed, about 0.5 s less per design at 352 tokens on one Wormhole chip at 1000 MHz (25.00 s to 24.45 s,
+  read on a repeated seed). Designs are unchanged.
 - **`tt-bio dock` keeps a ligand's whole reverse diffusion on the card, and the confidence network joins the fused kernel on Blackhole.**
   A ligand in a 64-ligand screen against one receptor takes about 19 s on one Blackhole chip (1350 MHz, 10 poses),
   where it took about 25 s. Top pose within 2 A of the crystal ligand on the 85-complex PoseBusters subset: 24.7 %,

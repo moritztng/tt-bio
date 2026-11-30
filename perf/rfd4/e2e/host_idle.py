@@ -1,7 +1,7 @@
 """How long the card waits on the host inside one RFD4 design, measured without stopping the card.
 
     TT_VISIBLE_DEVICES=<card> python perf/rfd4/e2e/host_idle.py --spec <spec.yaml> --weights <bundle> \
-        --out <dir> [--designs 4] [--seed 1010] [--sync] [--tag x]
+        --out <dir> [--designs 4] [--seed 1010] [--batch 16 --lane-width 1] [--sync] [--tag x]
 
 `host_split.py` syncs around every trunk call, which serialises work the shipped path overlaps (the next
 step's conditioning runs behind the trunk), so its host seconds are an upper bound on what the card waits
@@ -14,7 +14,14 @@ and uploads, the pair build's dispatch. The card is idle through that gap except
 itself, which is device work; `--sync` (a separate, slower design) puts a sync after the pair build and
 after the trunk so those two device times can be read, and its wall is not a measurement.
 
-Every row carries the AICLK sampled during the design, the host load and the design's digest.
+`--batch N [--lane-width L]` times what a gate cell times (`perf/rfd4/fair/run.py`): N designs of one
+input in lanes of L, per-design seeds, with the featurisation and the CIF writes in the row. With more
+than one lane the host tail of a step runs behind the next lane's trunk, so only the stamps that do not
+depend on the order survive: lead, gap, launch, tail, decode. Every row also times the CIF write, which
+the gate window and a JapanFold lease both contain.
+
+Every row carries the AICLK and board watts sampled inside `engine.design` only (min, median, max), the host
+load and the design's digest.
 """
 import argparse
 import json
@@ -44,6 +51,12 @@ def main():
     ap.add_argument("--keep-ab", type=int, default=0, metavar="ROUNDS",
                     help="after the warm designs, ROUNDS of [rebuilt, prime, kept]: the pair constant built for "
                          "every design (KEEP_BYTES 0), then twice with keeping on, the second of which reuses it")
+    ap.add_argument("--batch", type=int, default=1, help="designs a call, per-design seeds when over 1")
+    ap.add_argument("--lane-width", type=int, help="designs a trunk call; default the whole batch")
+    ap.add_argument("--reseed", action="store_true",
+                    help="every design on its own seed, featurized again, as a gate batch and a served design are; "
+                         "a --keep-ab round is then [rebuilt on s, prime on s + 1, kept on s], so the kept design "
+                         "reuses another seed's constant and its digest is the rebuilt one's")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
@@ -61,6 +74,10 @@ def main():
     t_feat = time.perf_counter() - t0
     engine = E.DesignEngine(a.weights, recipe="thinking_medium")
     dev = engine._device
+    lane = min(a.batch, a.lane_width or a.batch)
+    one_lane = lane == a.batch  # the heads / update / prepare split needs the steps in order
+    if a.batch > 1:
+        engine.max_parallel_samples = lane
 
     acc = defaultdict(float)
     mark = {"collect": None, "sync": False}
@@ -107,9 +124,9 @@ def main():
 
     def trunk_call(self, *x, **k):
         t = now()
-        if mark.get("prepared") is not None:
-            acc["g4_launch_s"] += t - mark["prepared"]  # pads, uploads, the pair build's dispatch
-            mark["prepared"] = None
+        if mark.get("launch") is not None:
+            acc["g4_launch_s"] += t - mark["launch"]  # pads, uploads, the pair build's dispatch
+            mark["launch"] = None
         if mark["collect"] is not None:
             acc["gap_s"] += t - mark["collect"]  # card finished the last step -> this step's trunk starts
             acc["gaps"] += 1
@@ -121,6 +138,13 @@ def main():
         return r
 
     T.Trunk.__call__ = trunk_call
+    card_launch = E._CardTrunk.launch
+
+    def stamped_launch(self, *x, **k):
+        mark["launch"] = now()
+        return card_launch(self, *x, **k)
+
+    E._CardTrunk.launch = stamped_launch
     collect = engine.trunk.collect
 
     def trunk_collect(pending):
@@ -149,25 +173,31 @@ def main():
     def stamped_complete(self, collected):
         r = net_complete(self, collected)
         t = now()
-        if mark["collect"] is not None:
+        if one_lane and mark["collect"] is not None:
             acc["g1_heads_s"] += t - mark["collect"]
         mark["complete"] = t
         return r
 
     def stamped_prepare(self, *x, **k):
         t = now()
-        if mark.get("complete") is not None:
+        if one_lane and mark.get("complete") is not None:
             acc["g2_update_s"] += t - mark["complete"]
-            mark["complete"] = None
+        mark["complete"] = None
         r = net_prepare(self, *x, **k)
-        mark["prepared"] = now()
-        acc["g3_prepare_s"] += mark["prepared"] - t
+        if one_lane:
+            acc["g3_prepare_s"] += now() - t
         return r
 
     N.FlowNetwork.prepare = stamped_prepare
     N.FlowNetwork.complete = stamped_complete
 
-    def one(i, kind, sync=False, keep=None):
+    def one(i, kind, sync=False, keep=None, seed=None):
+        nonlocal features, atom_array, t_feat
+        seed = a.seed if seed is None else seed
+        if a.reseed:
+            t = now()
+            features, atom_array = rfd4.featurize(designs[0].cif, seed=seed)
+            t_feat = now() - t
         if keep is not None:  # the pair constant: rebuilt for this design, or kept from the last one
             split = type(g.pair_split)
             split.KEEP_BYTES = keep_bytes if keep else 0
@@ -175,18 +205,27 @@ def main():
                 g.pair_split._kept = None
                 engine.pair.release()
         acc.clear()
-        mark.update(collect=None, complete=None, prepared=None, sync=sync)
+        mark.update(collect=None, complete=None, launch=None, sync=sync)
         load0 = os.getloadavg()[0]
         with clocksample.during(period=1.0) as clk:
             mark["start"] = t0 = now()
-            output = engine.design(features, num_designs=1, nsteps=engine.spec.nsteps, seed=a.seed, rng="upstream")
+            output = engine.design(features, num_designs=a.batch, nsteps=engine.spec.nsteps, seed=seed,
+                                   rng="upstream" if a.batch == 1 else "per_design")
             t_design = now() - t0
+        rfd4.write_designs(output, features, atom_array,  # outside the sampler: the clock is the burst's
+                           [out / "cif" / f"{kind}{i}_d{k}.cif" for k in range(a.batch)])
+        t_write = now() - t0 - t_design
+        for f in (out / "cif").glob("*.cif"):  # the writer never overwrites; the next design reuses the names
+            f.unlink()
         summ = clk.summary()
         mhz = (summ.get(0) or summ.get("0") or next(iter(summ.values()), {}) or {}).get("median") if summ else None
+        watts = sorted(next(iter(clk.power.values()), []))
         rec = {"kind": kind, "i": i, "tag": a.tag, "size": int(features["padding_mask"].shape[-1]),
-               "design_s": round(t_design, 3), **{k: round(v, 4) for k, v in sorted(acc.items())},
-               "digest": output.digest(), "featurize_s": round(t_feat, 3),
+               "batch": a.batch, "lane_width": lane, "design_s": round(t_design, 3), "write_s": round(t_write, 3),
+               **{k: round(v, 4) for k, v in sorted(acc.items())},
+               "seed": seed, "digest": output.digest(), "featurize_s": round(t_feat, 3),
                "threads": torch.get_num_threads(), "aiclk_mhz": mhz, "aiclk": summ,
+               "watts": {"median": watts[len(watts) // 2], "max": watts[-1]} if watts else None,
                "clock_artifact": clocksample.is_clock_artifact(mhz),
                "load1": round(load0, 2), "load1_end": round(os.getloadavg()[0], 2), "nproc": os.cpu_count(),
                "card": os.environ.get("TT_VISIBLE_DEVICES"),
@@ -197,12 +236,14 @@ def main():
         print(json.dumps({k: v for k, v in rec.items() if k != "aiclk"}), flush=True)
 
     keep_bytes = getattr(type(g.pair_split), "KEEP_BYTES", 0) if g.pair_split is not None else 0
+    step = 1 if a.reseed else 0
     for i in range(a.designs):
-        one(i, "compile" if i == 0 else "warm")
+        one(i, "compile" if i == 0 else "warm", seed=a.seed + step * i)
     for r in range(a.keep_ab):
-        one(r, "rebuilt", keep=False)
-        one(r, "prime", keep=True)
-        one(r, "kept", keep=True)
+        s = a.seed + step * (a.designs + 2 * r)
+        one(r, "rebuilt", keep=False, seed=s)
+        one(r, "prime", keep=True, seed=s + step)
+        one(r, "kept", keep=True, seed=s)
     if a.sync:
         one(0, "synced", sync=True)
 
