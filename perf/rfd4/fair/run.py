@@ -227,61 +227,62 @@ def main():
             raise SystemExit(f"rfd4 fair: {short} (seed {seed}, width {width}); the cell is invalid")
         return rec
 
-    # Width 1 pays the first compile of everything; it is reported, never amortised.
-    first = batch(1, a.seed, "cold", "compile")
-    ceiling = a.ceiling or CEILING.get(size, 32)
+    with rfd4.io.writer_scope():
+        # Width 1 pays the first compile of everything; it is reported, never amortised.
+        first = batch(1, a.seed, "cold", "compile")
+        ceiling = a.ceiling or CEILING.get(size, 32)
 
-    if a.batch:
-        best = a.batch
-        if a.batch != 1:
-            batch(best, a.seed, "cold", "compile")
-    else:
-        rungs, best, top, flat = [], 1, 0.0, 0
-        width = a.ladder_start
-        while width <= ceiling:
-            try:
-                if width != 1:
-                    batch(width, a.seed, "cold", "compile")
-                r = batch(width, a.seed + 1, "warm", "screen")
-            except Exception as exc:  # noqa: BLE001 -- the climb records why a rung failed, then stops
-                emit({"kind": "error", "phase": "screen", "batch": width, "size": size,
-                      "error": f"{type(exc).__name__}: {str(exc)[:600]}"})
-                break
-            rungs.append(r)
-            if r["width_achieved"] < r["lane_width"]:
-                break  # DRAM refused this width
-            dps = r["designs_per_s"]
-            flat = flat + 1 if dps < top * (1 + MIN_GAIN) else 0
-            if dps > top:
-                best, top = width, dps
-            if flat >= 2:
-                break
-            width = width + a.ladder_step if a.ladder_step else width * 2
-        stop = ("ceiling" if width > ceiling else "pushback")
-        emit({"kind": "climb", "size": size, "best_batch": best, "stopped": stop, "ceiling": ceiling,
-              "rungs": [{k: r.get(k) for k in ("batch", "width_achieved", "designs_per_s", "aiclk_mhz",
-                                               "foreign_cores_median", "discard")} for r in rungs]})
+        if a.batch:
+            best = a.batch
+            if a.batch != 1:
+                batch(best, a.seed, "cold", "compile")
+        else:
+            rungs, best, top, flat = [], 1, 0.0, 0
+            width = a.ladder_start
+            while width <= ceiling:
+                try:
+                    if width != 1:
+                        batch(width, a.seed, "cold", "compile")
+                    r = batch(width, a.seed + 1, "warm", "screen")
+                except Exception as exc:  # noqa: BLE001 -- the climb records why a rung failed, then stops
+                    emit({"kind": "error", "phase": "screen", "batch": width, "size": size,
+                          "error": f"{type(exc).__name__}: {str(exc)[:600]}"})
+                    break
+                rungs.append(r)
+                if r["width_achieved"] < r["lane_width"]:
+                    break  # DRAM refused this width
+                dps = r["designs_per_s"]
+                flat = flat + 1 if dps < top * (1 + MIN_GAIN) else 0
+                if dps > top:
+                    best, top = width, dps
+                if flat >= 2:
+                    break
+                width = width + a.ladder_step if a.ladder_step else width * 2
+            stop = ("ceiling" if width > ceiling else "pushback")
+            emit({"kind": "climb", "size": size, "best_batch": best, "stopped": stop, "ceiling": ceiling,
+                  "rungs": [{k: r.get(k) for k in ("batch", "width_achieved", "designs_per_s", "aiclk_mhz",
+                                                   "foreign_cores_median", "discard")} for r in rungs]})
 
-    lines, good = [], []
-    while len(good) < a.batches and len(lines) < (a.max_attempts or 3 * a.batches):
-        r = batch(best, a.seed + 10 + len(lines), "warm", "measure", overlap=a.overlap_writes)
-        lines.append(r)
-        if "discard" not in r:
-            good.append(r["designs_per_s"])
-    stream = {}
-    if pending is not None:  # the last batch is done when its last CIF is on disk
-        t0 = time.perf_counter()
-        pending.result()
-        flush = time.perf_counter() - t0
-        emit({"kind": "flush", "phase": "measure", "size": size, "batch": best, "seed": lines[-1]["seed"],
-              "wall_s": round(flush, 3)})
-        total = sum(r["wall_s"] for r in lines) + flush
-        stream = {"overlap_writes": True, "stream_wall_s": round(total, 3), "flush_s": round(flush, 3),
-                  "designs_per_s_stream": round(best * len(lines) / total, 5)}
-    emit({"kind": "summary", "size": size, "batch": best, "batches": len(lines), "clean": len(good), **stream,
-          "designs_per_s_median": round(statistics.median(good), 5) if good else None,
-          "designs_per_s_min": min(good, default=None), "designs_per_s_max": max(good, default=None),
-          "compile_wall_s": first["wall_s"]})
+        lines, good = [], []
+        while len(good) < a.batches and len(lines) < (a.max_attempts or 3 * a.batches):
+            r = batch(best, a.seed + 10 + len(lines), "warm", "measure", overlap=a.overlap_writes)
+            lines.append(r)
+            if "discard" not in r:
+                good.append(r["designs_per_s"])
+        stream = {}
+        if pending is not None:  # the last batch is done when its last CIF is on disk
+            t0 = time.perf_counter()
+            pending.result()
+            flush = time.perf_counter() - t0
+            emit({"kind": "flush", "phase": "measure", "size": size, "batch": best, "seed": lines[-1]["seed"],
+                  "wall_s": round(flush, 3)})
+            total = sum(r["wall_s"] for r in lines) + flush
+            stream = {"overlap_writes": True, "stream_wall_s": round(total, 3), "flush_s": round(flush, 3),
+                      "designs_per_s_stream": round(best * len(lines) / total, 5)}
+        emit({"kind": "summary", "size": size, "batch": best, "batches": len(lines), "clean": len(good), **stream,
+              "designs_per_s_median": round(statistics.median(good), 5) if good else None,
+              "designs_per_s_min": min(good, default=None), "designs_per_s_max": max(good, default=None),
+              "compile_wall_s": first["wall_s"]})
 
 
 if __name__ == "__main__":
