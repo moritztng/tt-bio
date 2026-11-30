@@ -45,15 +45,20 @@ leg() {  # leg NAME NEED_S TIMEOUT_S SIZE ARGS...   (PP: the tree tt_bio is impo
   done
 }
 stamp "pid $$ tree $(cat "$TREE/.sha") cards $CARDS"
-leg idle512 420 600 512 --designs 4 --keep-ab 2                 # b1 on one seed, the WH-HOST cell
-leg reseed512 420 600 512 --designs 3 --keep-ab 3 --reseed       # every design on its own seed, as served
-leg idle352 300 600 352 --designs 4 --keep-ab 2
-leg reseed352 300 600 352 --designs 3 --keep-ab 3 --reseed
-leg gate512-b16l1 840 1200 512 --batch 16 --lane-width 1 --designs 2 --reseed   # the gate rungs: a batch a seed
-leg idle256 240 480 256 --designs 4 --keep-ab 2
-leg idle128 240 480 128 --designs 4 --keep-ab 2
-leg gate256-b8l4 330 480 256 --batch 8 --lane-width 4 --designs 3 --keep-ab 1 --reseed
-leg gate128-b32 330 480 128 --batch 32 --designs 3 --keep-ab 1 --reseed
-[ -n "$OLD" ] && PP=$(realpath "$OLD") leg mainkey512 360 480 512 --designs 2 --keep-ab 2 --reseed   # kept constant keyed on the whole batch
+if [ "${SET:-cells}" = threads ]; then   # SET=threads: the host thread count, there and back in one process
+  leg threads512 420 600 512 --designs 3 --threads-ab 1,2,4,8
+  leg threads352 300 600 352 --designs 3 --threads-ab 1,2,4,8
+else
+  leg idle512 420 600 512 --designs 4 --keep-ab 2                 # b1 on one seed, the WH-HOST cell
+  leg reseed512 420 600 512 --designs 3 --keep-ab 3 --reseed       # every design on its own seed, as served
+  leg idle352 300 600 352 --designs 4 --keep-ab 2
+  leg reseed352 300 600 352 --designs 3 --keep-ab 3 --reseed
+  leg gate512-b16l1 840 1200 512 --batch 16 --lane-width 1 --designs 2 --reseed   # the gate rungs: a batch a seed
+  leg idle256 240 480 256 --designs 4 --keep-ab 2
+  leg idle128 240 480 128 --designs 4 --keep-ab 2
+  leg gate256-b8l4 330 480 256 --batch 8 --lane-width 4 --designs 3 --keep-ab 1 --reseed
+  leg gate128-b32 330 480 128 --batch 32 --designs 3 --keep-ab 1 --reseed
+  [ -n "$OLD" ] && PP=$(realpath "$OLD") leg mainkey512 360 480 512 --designs 2 --keep-ab 2 --reseed   # kept constant keyed on the whole batch
+fi
 $BOOK rm $OWNER
 stamp ALLDONE
