@@ -21,9 +21,9 @@ hold() {   # wait for our window on the chip, then its flock. `add` while waitin
 hold
 stamp "start chip $N tree $(cat TREE 2>/dev/null)"
 B=$($PY -c "from tt_bio.rfd4.trunk import NORMAL_LEVERS as L; print(','.join(sorted(L)))" 2>/dev/null | tail -1)
-ab() {   # leg n batch levers [base-set]: the paired traced trunk, `levers` against the graded set
+ab() {   # leg n batch levers [base-set] [base levers]: the paired traced trunk, `levers` against the graded set
   TT_BIO_TRACE_REGION_MB=512 timeout 900 $PY perf/rfd4/bfp8/stack_ab.py --weights $HOME/rfd4-bundle \
-    --out $R/$1.json --n $2 --batch $3 --reps 30 --base $B --levers "$4" ${5:+--base-set "$5"}
+    --out $R/$1.json --n $2 --batch $3 --reps 30 --base ${6:-$B} --levers "$4" ${5:+--base-set "$5"}
 }
 pbuild() {   # leg n batch: the pair build program by stage on this tree's kernels and on $OLDK's, then whole designs
   S="$PY perf/rfd4/e2e/pair_build_stages.py --n $2 --batch $3"
@@ -33,6 +33,7 @@ pbuild() {   # leg n batch: the pair build program by stage on this tree's kerne
     --out $R/$1-designs --designs 2 --batch $3 --ab gather 3 --old-kernels $OLDK
 }
 Z8="rfd4.trunk.BIAS_Z8=False"; F="$B,pair_bias_fuse"
+H4=$(echo "$B" | sed 's/pair_block_hifi2,//')   # the transition at the trunk's fidelity, which the bias program runs at
 for leg in ${3:-probe ab512b1 ab256b8 ab128b32}; do   # a leg is <kind><n>b<batch>, or probe
   # the arbiter is reread before every leg: a booking that was moved or has run out gives the chip back here
   [ "$($BOOK active $N 2>/dev/null)" = $OWN ] || { exec 9>&-; stamp "window gone before $leg, rebooking"; hold; stamp "resume $leg"; }
@@ -43,6 +44,8 @@ for leg in ${3:-probe ab512b1 ab256b8 ab128b32}; do   # a leg is <kind><n>b<batc
     fuse) ab $leg $n $b "$F" ;;   # the bias fused into the pair transition (Blackhole: WS_PB_PAIR)
     choist) ab $leg $n $b "$B,tok_choist" ;;
     carry) ab $leg $n $b "$B" "rfd4.trunk.CARRY_LOW=False" ;;
+    rz) ab $leg $n $b "$B" "rfd4.trunk.RECYCLE_Z8=False" ;;   # the recycle projection reading the bfp8 norm output
+    fuseh) ab $leg $n $b "$H4,pair_bias_fuse" "" "$H4" ;;   # the bias fusion alone: both arms' bias at one fidelity
     pbuild) pbuild $leg $n $b ;;
     *) echo "unknown leg $leg"; false ;;
   esac > $R/$leg.log 2>&1
