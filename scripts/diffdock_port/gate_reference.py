@@ -4,14 +4,15 @@ Run ONCE, on a host with the upstream DiffDock-L checkout and its CPU venv (pc:
 `~/scratch/dfd/upstream`, `~/scratch/dfd/venv-ref`). It docks each gate complex with upstream's
 unmodified `inference.py` at the default recipe, at two seeds, and writes
 
-    tests/data/diffdock_gate/<id>/upstream_seed42_rank1.sdf   the reference pose
-    tests/data/diffdock_gate/reference.json                   crystal RMSDs + the seed floor
+    tests/data/diffdock_gate/<id>/upstream_seed<NN>/rank*.sdf  the reference pose ensembles
+    tests/data/diffdock_gate/reference.json                    crystal RMSDs + the ensemble floor
 
 The gate leg never runs upstream: a CPU dock is ~20 minutes a complex. It docks on the card and
-compares its rank-1 pose with the committed pose, against the floor in the same file — how far
-upstream's own rank-1 moves when only its seed changes (seed 42 vs 43, same recipe, same box).
-That floor is the bar QUALITY.md states for a pose-level reading, measured on these complexes
-rather than borrowed from another three.
+compares its 10-pose ensemble with the committed ensembles, against the floor in the same file:
+how far one upstream seed's ensemble sits from the other seeds'. The two sides share no RNG, so
+poses do not pair at a seed and a rank-1-vs-rank-1 reading grades the sampler's own spread -
+measured, 2.69 and 5.55 A on the card against a 0.13-0.18 A paired reading. The ensemble covers
+that spread and the floor is calibrated on four upstream seeds.
 
     dock:  python3 gate_reference.py dock --id 7BJJ_TVW --seed 42 --out <dir>
     build: python3 gate_reference.py build --runs <dir> --data tests/data/diffdock_gate
@@ -35,12 +36,12 @@ UPSTREAM = Path(os.environ.get("DFD_UPSTREAM", str(Path.home() / "scratch/dfd/up
 #: past 6 rotatable bonds, and none of the four complexes whose score head overflows (7AVI_S2Q,
 #: 7TBU_S3P, 7X5N_5M5, 7ZCC_OGA) or of the two the neighbour cap splits (7F8T_FAD, 8AEU_M0L).
 COMPLEXES = ("7BJJ_TVW", "7NB4_U6Q")   # 10 and 31 heavy atoms; 0 and 7 rotatable bonds
-SEEDS = (42, 43)
+SEEDS = (42, 43, 44, 45)
 
-#: A complex is only usable in the gate if upstream's two seeds land in the same pocket. When they
-#: do, the rank-1 pose moves a few Angstrom; when they do not, the floor is tens of Angstrom and
-#: `vs_upstream_A <= upstream_seed_floor_A` passes whatever the device does, so that complex
-#: detects nothing. `build` refuses such a complex rather than committing a vacuous bar.
+#: A complex is only usable in the gate if upstream's seeds land in the same pocket. When they do,
+#: the ensembles sit a few Angstrom apart; when they do not, the floor is tens of Angstrom and
+#: `vs_upstream_A <= ensemble_floor_A` passes whatever the device does, so that complex detects
+#: nothing. `build` refuses such a complex rather than committing a vacuous bar.
 MAX_FLOOR_A = 5.0
 
 
@@ -99,32 +100,66 @@ def rmsd(pose: Path, refs: Path) -> float:
     return value
 
 
+def ensemble(run: Path, cid: str) -> list[Path]:
+    """The 10 ranked poses one upstream run wrote, in rank order."""
+    poses = sorted((run / cid).glob("rank*_confidence*.sdf"),
+                   key=lambda p: int(p.name.split("_")[0][4:]))
+    if not poses:
+        raise SystemExit(f"{cid}: no poses under {run / cid}")
+    return poses
+
+
+def set_distance(a: list[Path], b: list[Path]) -> float:
+    """`release_gate.py::_diffdock_gate_set_distance` on two directories of poses: the larger of
+    the two one-way mean nearest-neighbour distances. One function would be better than two, but
+    this script runs in the upstream venv, which does not import tt_bio's gate module."""
+    import numpy as np
+    m = np.asarray([[rmsd(x, y) for y in b] for x in a])
+    return float(max(m.min(axis=1).mean(), m.min(axis=0).mean()))
+
+
 def build(runs: Path, data: Path) -> int:
+    import numpy as np
     from rdkit import Chem
     rec = {"source": "upstream DiffDock-L, unmodified inference.py, default_inference_args.yaml",
            "host": "pc CPU, venv-ref (fp32 torch, no TF32 path on CPU)",
            "recipe": {"inference_steps": 20, "actual_steps": 19, "samples_per_complex": 10,
                       "confidence": True},
            "seeds": list(SEEDS), "metric": "spyrmsd symmetry-corrected heavy-atom RMSD, "
-           "no minimisation; crystal RMSD is the minimum over every conformer in <id>_ligands.sdf",
+           "no minimisation; the ensemble statistic is the larger of the two one-way mean "
+           "nearest-neighbour distances between two 10-pose sets; crystal RMSD is the minimum "
+           "over every conformer in <id>_ligands.sdf",
            "complexes": {}}
     for cid in COMPLEXES:
-        a, b = (rank1(runs / f"{cid}_s{s}", cid) for s in SEEDS)
-        floor = round(rmsd(b, a), 4)
+        ens = {s: ensemble(runs / f"{cid}_s{s}", cid) for s in SEEDS}
+        # Read each seed the way the device is read: its distance to the other seeds, taking the
+        # median. The floor is the worst seed, so a device ensemble passes exactly when it is no
+        # stranger to upstream than upstream's own worst seed is.
+        per_seed = {s: float(np.median([set_distance(ens[s], ens[o]) for o in SEEDS if o != s]))
+                    for s in SEEDS}
+        floor = round(max(per_seed.values()), 4)
         if floor > MAX_FLOOR_A:
-            raise SystemExit(f"{cid}: upstream seed floor {floor} A > {MAX_FLOOR_A} A, the two "
+            raise SystemExit(f"{cid}: upstream ensemble floor {floor} A > {MAX_FLOOR_A} A, the "
                              "seeds found different pockets. Its bar would pass anything; pick "
                              "another complex instead of committing it.")
         d = data / cid
         d.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(a, d / f"upstream_seed{SEEDS[0]}_rank1.sdf")
+        for s in SEEDS:
+            sd = d / f"upstream_seed{s}"
+            shutil.rmtree(sd, ignore_errors=True)
+            sd.mkdir()
+            for pose in ens[s]:
+                shutil.copyfile(pose, sd / pose.name)
         lig = next(Chem.SDMolSupplier(str(PB / cid / f"{cid}_ligand.sdf"), sanitize=True,
                                       removeHs=True))
         rec["complexes"][cid] = {
             "heavy_atoms": Chem.RemoveHs(lig).GetNumHeavyAtoms(),
-            "upstream_rank1_crystal_A": round(rmsd(a, PB / cid / f"{cid}_ligands.sdf"), 4),
-            "upstream_seed_floor_A": floor,
-            "pose": f"{cid}/upstream_seed{SEEDS[0]}_rank1.sdf",
+            "n_poses": len(ens[SEEDS[0]]),
+            "upstream_rank1_crystal_A": round(rmsd(rank1(runs / f"{cid}_s{SEEDS[0]}", cid),
+                                                   PB / cid / f"{cid}_ligands.sdf"), 4),
+            "ensemble_floor_A": floor,
+            "per_seed_A": {str(s): round(v, 4) for s, v in per_seed.items()},
+            "poses": {str(s): f"{cid}/upstream_seed{s}" for s in SEEDS},
         }
     (data / "reference.json").write_text(json.dumps(rec, indent=2) + "\n")
     print(json.dumps(rec["complexes"], indent=2))
