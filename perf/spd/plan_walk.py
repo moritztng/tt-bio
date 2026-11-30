@@ -26,7 +26,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 import ttnn  # noqa: E402
-from tt_bio import bmm_res, opendde, protenix, shsdpa, triatt_bw  # noqa: E402
+from tt_bio import bmm_res, opendde, openfold3_fold, protenix, shsdpa, triatt_bw  # noqa: E402
 from tt_bio import sdpa_generic as SG  # noqa: E402
 from tt_bio import tenstorrent as T  # noqa: E402
 from tt_bio import trimul_tail  # noqa: E402
@@ -128,17 +128,16 @@ def _trimul_chunk(hidden):
     return f
 
 
-def _t1_cap(c_z, sets):
+def _t1_cap(c_z, sets, extra=()):
     def f(n):
-        """T1's output cap (a, b and g_out, 3 * c_z channels of bf16) under the model's served lever set for this
-        part. Over the cap every trimul call declines to the channel loop. Proxy: none, the plan is serve or decline."""
-        with T.levers(sets[T._sysfs_arch()]):
-            cap = T._trimul_inproj_budget(n, c_z, 1) * (
-                3 if T.lever("trimul_t1_3g") else 2 if T.lever("trimul_t1_2g") else 1)
-            if T.lever("trimul_t1_part"):
-                cap = T._single_shot_budget(cap, T._dram_total_bytes())
+        """T1's route under the model's served lever set for this part (plus `extra`): its outputs (a, b and g_out,
+        3 * c_z channels of bf16) against `tenstorrent._t1_cap`, and the chunking threshold `_t1_in` reads before
+        it. Either one sends every trimul call to the channel loop. Proxy: none, the plan is serve or decline."""
+        with T.levers(sets[T._sysfs_arch()] | frozenset(extra)):
+            cap = T._t1_cap(n, c_z, 1)
         need = 3 * c_z * n * n * 2
-        return f"{need / GIB:.2f} of {cap / GIB:.2f} GiB" + ("" if need <= cap else " declines"), None, need > cap
+        why = "chunking" if n > T.SEQ_LEN_MORE_CHUNKING else "cap" if need > cap else ""
+        return f"{need / GIB:.2f} of {cap / GIB:.2f} GiB" + (f" declines ({why})" if why else ""), None, bool(why)
     return f
 
 
@@ -236,9 +235,13 @@ PLANNERS = {
     "transition_shard_c128": _transition_shard(512, 128),
     "msa_rows_m2048": _msa_rows(2048),
     # Fallbacks the whole ladder is held to: (planner, top served bucket). A decline below the top is flagged.
-    "t1_cap_opendde": (_t1_cap(384, {"wormhole_b0": opendde.NORMAL_LEVERS, "blackhole": opendde.BH_NORMAL_LEVERS}), 1536),
-    "t1_cap_mol1": (_t1_cap(448, {"wormhole_b0": protenix.MOL1_WH, "blackhole": protenix.MOL1_BH}), 1536),
-    "t1_cap_protenix_v2": (_t1_cap(256, {"wormhole_b0": protenix.WH_V2_NORMAL, "blackhole": protenix.BH_V2_NORMAL}), 1536),
+    **{f"t1_{m}{'_fit' if x else ''}": (_t1_cap(c, {"wormhole_b0": wh, "blackhole": bh}, x), 1536)
+       for m, c, wh, bh in (("opendde", 384, opendde.NORMAL_LEVERS, opendde.BH_NORMAL_LEVERS),
+                            ("mol1_448", 448, protenix.MOL1_WH, protenix.MOL1_BH),
+                            ("mol1_320", 320, protenix.MOL1_WH, protenix.MOL1_BH),
+                            ("protenix_v2", 256, protenix.WH_V2_NORMAL, protenix.BH_V2_NORMAL),
+                            ("openfold3", 128, openfold3_fold.WH_NORMAL_LEVERS, openfold3_fold.NORMAL_LEVERS))
+       for x in ((), ("trimul_t1_fit",))},
 }
 
 
