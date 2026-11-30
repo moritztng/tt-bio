@@ -30,6 +30,8 @@
 #   n224b4 / nb224b4 same, SIZE=224
 #   rpk{1,2} / rpkb{1,2}, rpn{1,2} / rpnb{1,2}, rpr{1,2} / rprb{1,2}  tstk52f9693934 "--batch 4" PARTS=b: both levers, +trimul_t1b8_near and
 #   +pair_recycle alone, twice each on seeds 1110-1113, to see which repeats byte for byte (one stkb4 design did not)
+#   rpc{2,3} / rpcb{2,3}  the same both-lever pair pinned with CHIPS=2 and CHIPS=3, the two chips whose runs differed (D-rfn-104)
+# CHIPS="<n ...>" pins the cell to those chips (the pool's `# chips:` line); unset, it takes the next lent chip.
 # A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
 set -eu
 larm=$1 barm=$2 tree=$3 width=$4 lev=$5
@@ -61,6 +63,7 @@ for part in a:1000:L:B b:1100:B:L; do
 # $ROW: RFD4 ${SIZE:-336} lever/base pair on one chip ($width, $lev), seed base $seed, order $first$second
 # mem: 24
 # cap: 2700
+${CHIPS:+# chips: $CHIPS}
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 T=$tree
 one() {  # one <L|B>
