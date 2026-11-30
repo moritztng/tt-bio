@@ -33,10 +33,10 @@ import sys
 
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
+REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
 ARM_BOX = {}  # arm -> box, for an arm run on another box than BOX
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -144,7 +144,9 @@ ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": 
            "stk": "52f9693934+trimul_t1b8_near+pair_recycle", "stkb4": "52f9693934+trimul_t1b8_near+pair_recycle",
            "stkb": "52f9693934", "stkbb4": "52f9693934",
            "stf": "52f9693934 --fast +pair_recycle", "stfb4": "52f9693934 --fast +pair_recycle",
-           "stfb": "52f9693934 --fast", "stfbb4": "52f9693934 --fast"}
+           "stfb": "52f9693934 --fast", "stfbb4": "52f9693934 --fast",
+           # stk4t / stkb4t: stkb4 / stkbb4 again, for the same-chip wall only (a recall split both first cells).
+           "stk4t": "52f9693934+trimul_t1b8_near+pair_recycle", "stkb4t": "52f9693934"}
 
 
 def on_main(sha):

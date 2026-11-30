@@ -18,6 +18,7 @@
 #   stkb4  / stkbb4 tstk52f9693934 "--batch 4"                +trimul_t1b8_near+pair_recycle
 #   stf    / stfb   tstk52f9693934 "--batch 4 --lane-width 1" +pair_recycle  FAST=1
 #   stfb4  / stfbb4 tstk52f9693934 "--batch 4"                +pair_recycle  FAST=1
+#   stk4t  / stkb4t tstk52f9693934 "--batch 4"                +trimul_t1b8_near+pair_recycle (stkb4 again for the wall: a recall split both cells across chips)
 # FAST=1 runs both arms under the CLI's --fast: set_fast_mode(True) before the runner builds anything, so the
 # trunk takes WH_FAST_LEVERS and a signed TT_BIO_LEVERS edits that set.
 # BOX, CACHE and SPEC default to .108's (the weights cache and the reference tree's spec there).
