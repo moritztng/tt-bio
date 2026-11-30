@@ -36,10 +36,14 @@ def test_every_gate_complex_carries_its_fixture_and_its_floor(reference):
     for cid, cell in reference["complexes"].items():
         for name in (f"{cid}_ligand.sdf", f"{cid}_ligands.sdf", f"{cid}_protein.pdb.gz"):
             assert (DATA / cid / name).is_file(), f"{cid}: {name} missing, the gate host has no PoseBusters"
-        assert (DATA / cell["pose"]).is_file(), f"{cid}: upstream's rank-1 pose is the reference"
+        assert set(cell["poses"]) == {str(s) for s in gr.SEEDS}
+        for rel in cell["poses"].values():
+            poses = sorted((DATA / rel).glob("rank*_confidence*.sdf"))
+            assert len(poses) == cell["n_poses"], f"{cid}: {rel} is not a full upstream ensemble"
         # A floor at 0 would make the bar unsatisfiable, and one past MAX_FLOOR_A means upstream's
-        # two seeds found different pockets, which makes it vacuous (7NUT_GLP: 37.6 A).
-        assert 0.1 <= cell["upstream_seed_floor_A"] <= gr.MAX_FLOOR_A
+        # seeds found different pockets, which makes it vacuous (7NUT_GLP: 37.6 A).
+        assert 0.1 <= cell["ensemble_floor_A"] <= gr.MAX_FLOOR_A
+        assert cell["ensemble_floor_A"] == max(cell["per_seed_A"].values())
         assert cell["upstream_rank1_crystal_A"] >= 0.0
 
 
@@ -51,10 +55,24 @@ def test_the_leg_is_registered_everywhere_the_page_reads():
     assert any(leg.id.startswith(p) for p in gp.LEGS["diffdock"])
 
 
+def test_the_ensemble_statistic_is_symmetric_and_zero_on_a_set_against_itself():
+    """The bar is read by this one function on both sides, so its two properties matter: it is
+    symmetric, and a set compared with itself reads 0 (anything else would be a floor of its own).
+    """
+    rg = _module("dfd_release_gate", "scripts/release_gate.py")
+    cid = "7BJJ_TVW"
+    a = rg._diffdock_gate_ensemble(DATA / cid / "upstream_seed42")
+    b = rg._diffdock_gate_ensemble(DATA / cid / "upstream_seed43")
+    assert rg._diffdock_gate_set_distance(a, a) == (pytest.approx(0.0, abs=1e-6),
+                                                    pytest.approx(0.0, abs=1e-6))
+    assert rg._diffdock_gate_set_distance(a, b) == pytest.approx(
+        rg._diffdock_gate_set_distance(b, a), abs=1e-6)
+
+
 def test_the_verdict_reads_a_miss_as_a_gap_and_no_data_as_an_error():
     fpg = _module("dfd_full_parity_gate", "scripts/full_parity_gate.py")
     cell = {"floor_A": 2.0, "upstream_crystal_A": 1.0, "vs_upstream_A": 0.5,
-            "crystal_A": 1.1, "over_floor": 0.25}
+            "vs_upstream_median_nn_A": 0.4, "crystal_A": 1.1, "over_floor": 0.25}
     v, detail = fpg._diffdock_pose_verdict({"gate": True, "complexes": {"7BJJ_TVW": cell}})
     assert v == "PASS" and "floor 2.0" in detail
     miss = dict(cell, vs_upstream_A=9.0, over_floor=4.5)
