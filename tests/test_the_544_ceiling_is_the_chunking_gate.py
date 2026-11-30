@@ -75,8 +75,8 @@ def _pair_axis(residues):
 
 
 def test_the_gate_resolves_to_the_measured_unchunked_size_on_a_12_gib_wormhole(restore_globals):
-    assert _gate(WH_DRAM) == T._UNCHUNKED_MEASURED[0] == 1280      # measured there, so not scaled
-    assert _gate(WH_DRAM // 2) == 896                               # half the DRAM: 1280 / sqrt(2), snapped down
+    assert _gate(WH_DRAM) == T._UNCHUNKED_MEASURED[0] == 1536      # measured there, so not scaled
+    assert _gate(WH_DRAM // 2) == 1056                              # half the DRAM: 1536 / sqrt(2), snapped down
     assert _gate(BH_DRAM) == 1536      # and to the Blackhole baseline on a 32 GiB part
 
 
@@ -94,7 +94,7 @@ def test_the_old_544_boundary_straddled_the_gate(restore_globals):
     What still matters is the gate value, because anything that moves it moves which sizes take the
     chunked path.
     """
-    gate = 1088                                 # the gate from 2026-08 until it was re-anchored at 1280 (2026-11-30)
+    gate = 1088                                 # the gate from 2026-08 until it was re-anchored at 1536 (2026-11-30)
     assert _pair_axis(544) == gate              # the last rung on the whole-tensor path then
     assert _pair_axis(576) == 1120 > gate       # the first rung over it
     assert _gate(WH_DRAM) >= 1120               # both sit on the whole-tensor path now

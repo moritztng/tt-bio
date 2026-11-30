@@ -374,7 +374,7 @@ TRANSITION_W_CHUNK_SIZE = 1024
 SEQ_LEN_MORE_CHUNKING = 1536
 # (tokens, DRAM bytes) of the largest fold measured with the pair unchunked on a small-grid part, at the widest
 # served pair. `_apply_grid_thresholds` scales it to the open part's DRAM.
-_UNCHUNKED_MEASURED = (1280, 12 * 2 ** 30)
+_UNCHUNKED_MEASURED = (1536, 12 * 2 ** 30)
 # Row-block height for the trimul's row-local projections. One number so the input and output
 # projections cannot drift apart; a tile multiple, so a block boundary never splits a tile and the
 # blocks stay bit-exact against the whole-tensor result.
@@ -8087,12 +8087,15 @@ def _apply_grid_thresholds(grid: tuple[int, int], device=None) -> None:
     # tensors dominate the peak and scale as L^2, so the threshold is the largest size measured unchunked on a
     # part, scaled by the square root of this part's DRAM over that part's (`_UNCHUNKED_MEASURED`). The first
     # anchor was the 1024 aa Boltz-2 fold above taken at a third of DRAM, which gave 1088 and left 1120-1536 on
-    # the chunked path unmeasured, as 640-1024 had been. Measured since on a 12 GiB chip at the widest served
-    # pair (Mol-1, c_z 448) and on Protenix-v2, 1152 and 1280 tokens, 3 recycles, AICLK median 1000 MHz
-    # (spd-bet-t1upper, 2026-11-30): Mol-1 294.5 -> 205.0 s and 330.1 -> 248.3 s, Protenix-v2 184.2 -> 115.5 s
-    # and 215.1 -> 167.6 s, no trimul refusal, tri-att's one refused single pass at 1280 x 448 running in row
-    # blocks as it does anywhere. `max` keeps it from landing below the L1-scaled value and `min` from exceeding
-    # the Blackhole baseline. Blackhole does not reach this code: the function returns early on a full-size grid.
+    # the chunked path unmeasured, as 640-1024 had been. Measured since on a 12 GiB chip, 3 recycles, AICLK median
+    # 1000 MHz, chunked -> unchunked warm fold (spd-bet-t1upper, 2026-11-30): Mol-1 (c_z 448, the widest served
+    # pair) 294.5 -> 205.0 s at 1152, 330.1 -> 248.3 at 1280, 476.1 -> 396.1 at 1408, 586.7 -> 564.7 at 1536;
+    # Protenix-v2 184.2 -> 115.5, 215.1 -> 167.6, 284.7 -> 221.4, 360.2 -> 289.1; OpenDDE at 1536 953.9 -> 819.3.
+    # Boltz-2 folds 1536 unchunked too. No fold crashed and trimul was refused nothing it is not refused chunked;
+    # tri-att's single pass is refused at c_z >= 320 from 1280 up and runs in 512-row blocks, as it does anywhere.
+    # So the threshold on a 12 GiB chip is the Blackhole baseline. `max` keeps it from landing below the L1-scaled
+    # value and `min` from exceeding that baseline. Blackhole does not reach this code: the function returns early
+    # on a full-size grid.
     _dram = _dram_total_bytes(device)
     if _dram:
         _l = int(_UNCHUNKED_MEASURED[0] * (_dram / _UNCHUNKED_MEASURED[1]) ** 0.5)
