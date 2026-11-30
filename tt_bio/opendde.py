@@ -540,7 +540,9 @@ WH_X8 = frozenset({"trimul_x8", "pair_x8t"})
 # reaches the 704-1088 buckets. .110 Galaxy chip, cdk2x2, 3 recycles, in-process on/off x2, AICLK median 1000 MHz in
 # every fold (spd-bet-plancliff t1g, 2026-11-29), best warm fold off -> on: 704 101.6 -> 87.2 s, 768 139.3 -> 116.9 s,
 # 896 174.4 -> 156.9 s, 1024 240.9 -> 218.1 s, 1088 294.1 -> 255.0 s; the trimul phase 1.6-1.9x. Same kernel that
-# serves below 704, not graded above it. Blackhole already has trimul_t1_part, so BH_NORMAL_LEVERS drops this one.
+# serves below 704. WH normal grade at the 704 and 800 buckets (spd-integrate gt13g, 2026-11-30, 5 complexes x 16
+# seeds, 80 paired folds): PASS, DockQ +0.011 [-0.002, +0.033], ipTM +0.0055 [-0.0074, +0.0224], pLDDT +0.0001, top pose
+# 0.409 A against a 1.374 A seed floor. Blackhole already has trimul_t1_part, so BH_NORMAL_LEVERS drops this one.
 WH_T1_3G = frozenset({"trimul_t1_3g"})
 NORMAL_LEVERS = (_FAMILY_NORMAL | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2",
