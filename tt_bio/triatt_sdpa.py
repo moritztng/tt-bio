@@ -324,14 +324,58 @@ def _fused_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, q10, w=
     return lead + tuple(p for p in ranked if p not in lead)
 
 
-fused_pairs.cache_clear = _fused_pairs.cache_clear
+
+
+def _clear():
+    _fused_pairs.cache_clear()
+    _large_s_pairs.cache_clear()
+
+
+fused_pairs.cache_clear = _clear
+
+
+def large_s_pairs(seq: int, heads: int, head_dim: int, cores: int, mask_dtype=None, arch: str = "") -> tuple:
+    """`(q_chunk, k_chunk, padded)` for triangle attention above the q-split cap, best first.
+
+    On Wormhole the dividing and padded pairs are ranked in ONE list on the fitted weights; elsewhere only
+    the dividing pairs, as before. Dividing first was a cliff wherever the dividing pairs that fit are
+    degenerate: 1248 tokens (39 tiles) with 10 heads served q416 k96, 13 k chunks, 211.7 ms, where the
+    padded q192 k256 runs 127.0 ms; 1408 with 4 heads q128 k1408 79.7 ms against padded q256 k512 63.9
+    (sw5/sw6, 8x9 Wormhole, bf16, 1000 MHz). On the sw6 cells the merged cost ranks every measured pair
+    the way the clock does. The k chunk and the padded flag come from the 8x9 ranking, as in `fused_pairs`,
+    so the bits do not depend on the card.
+    """
+    w = LARGE_S_COST_WEIGHTS.get(arch, (1, 1))
+    if w == (1, 1):
+        return tuple((qc, kc, False) for qc, kc in fused_pairs(seq, heads, head_dim, cores, mask_dtype, arch=arch))
+    return _large_s_pairs(seq, heads, head_dim, cores, mask_dtype, w)
 
 
 @lru_cache(maxsize=None)
+def _large_s_pairs(seq, heads, head_dim, cores, mask_dtype, w) -> tuple:
+    def merged(c):
+        return [(cost, qc, kc, pad) for pad in (False, True)
+                for cost, qc, kc in _costed_pairs(seq, heads, head_dim, c, mask_dtype, pad, 0, weights=w)]
+    ranked = [(qc, kc, pad) for _c, qc, kc, pad in sorted(merged(cores))]
+    ref = min(merged(REF_CORES_WH), default=None)
+    if ref is None:
+        return tuple(ranked)
+    lead = [p for p in ranked if p[1:] == ref[2:]]
+    return tuple(lead + [p for p in ranked if p[1:] != ref[2:]])
+
+
 def _ranked_pairs(seq: int, heads: int, head_dim: int, cores: int, mask_dtype=None,
                   padded: bool = False, batch: int = 0, q_tiles: tuple = _PADDED_CHUNK_TILES,
                   weights: tuple = (1, 1)) -> tuple:
-    """(q_chunk, k_chunk) pairs this kernel can serve at padded length `seq` on `cores`, cheapest first.
+    return tuple((qc, kc) for _c, qc, kc in _costed_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch,
+                                                          q_tiles, weights))
+
+
+@lru_cache(maxsize=None)
+def _costed_pairs(seq: int, heads: int, head_dim: int, cores: int, mask_dtype=None,
+                  padded: bool = False, batch: int = 0, q_tiles: tuple = _PADDED_CHUNK_TILES,
+                  weights: tuple = (1, 1)) -> tuple:
+    """`(cost, q_chunk, k_chunk)`, cheapest first: the pairs this kernel can serve at padded length `seq` on `cores`, cheapest first.
 
     Its two constraints pull in opposite directions, and neither is on the stock op's ladder:
 
@@ -391,7 +435,7 @@ def _ranked_pairs(seq: int, heads: int, head_dim: int, cores: int, mask_dtype=No
                 f"{o}_dtype": mask_dtype for o in ("q", "k", "v", "mask", "out")}
             if SG.cb_fits_l1(p, mask_cb_tiles=pers, **dts):
                 out.append((per_core_cost(p, qc, p["k_num_chunks"] * kc, weights), qc, kc))
-    return tuple((qc, kc) for _c, qc, kc in sorted(out))
+    return tuple(sorted(out))
 
 
 # A padded q chunk ahead of the dividing ladder when it lights enough more cores. ON; bit-exact.
