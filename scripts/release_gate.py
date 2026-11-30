@@ -2665,6 +2665,208 @@ def run_bc2_stack(keep: bool) -> dict:
     return row
 
 
+# DiffDock-L's parity leg: the poses a user receives, on the card, against upstream's own poses.
+# Two PoseBusters complexes spanning ligand size (10 and 31 heavy atoms; 0 and 7 rotatable bonds),
+# docked at the shipped default recipe at the reference's four seeds, and each 10-pose ensemble
+# compared with upstream DiffDock-L's ensembles by the symmetry-corrected RMSD
+# `scripts/diffdock_port/pose_eval.py` grades the whole PoseBusters set with.
+#
+# The reference is upstream's float run, committed (tests/data/diffdock_gate/, produced once by
+# scripts/diffdock_port/gate_reference.py on pc CPU), never another port form: a CPU dock is
+# ~20 minutes a complex, so the gate cannot re-run it and must not substitute the port's own
+# host path for it.
+#
+# Ensembles and not rank-1 poses, because the two sides do not share an RNG. tt-bio's --seed seeds
+# numpy, torch and random; upstream has none and is seeded by a wrapper around its own stream, so
+# the same seed number draws different noise and the rank-1 poses were never paired. Measured on
+# the card 2026-11-30: rank-1 gaps of 2.69 and 5.55 A, which is the size of upstream's own
+# seed-to-seed spread, while a genuinely paired comparison on this port reads 0.13-0.18 A. An
+# ensemble covers the sampler's spread instead of sampling it once.
+#
+# The bar: the device's ensemble sits no further from upstream's ensembles than an upstream seed
+# sits from the other upstream seeds, per complex, both sides read by the same statistic
+# (_diffdock_gate_set_distance, median over the other seeds). The floor is the worst of four
+# upstream seeds, and the device is read as the median of its own four: one device seed against a
+# max-of-four is a coin with a one-in-five miss built in, and it was measured to be one. On the
+# card 2026-11-30 the four device seeds read 0.58-1.20x the floor on 7BJJ_TVW and 0.83-1.26x on
+# 7NB4_U6Q, scattered on both sides of it, medians 0.86x and 0.97x. The rank-1 distance to the
+# crystal ligand rides along in the detail next to upstream's, both as medians over the seeds, as
+# the number a reader actually recognises -- reported, not gated, because at n=2 it is the
+# sampler's variance, not an accuracy measurement.
+#
+# Two and not more because the bar needs a complex whose pocket upstream itself reproduces across
+# seeds, and most do not at this recipe: four further candidates were docked at both seeds and all
+# four moved pocket (gate_reference.py::MAX_FLOOR_A).
+DIFFDOCK_GATE_DATA = REPO_ROOT / "tests" / "data" / "diffdock_gate"
+DIFFDOCK_GATE_TIMEOUT_S = 2400
+
+
+def _diffdock_gate_mols(path: Path) -> list:
+    from rdkit import Chem
+    return [m for m in Chem.SDMolSupplier(str(path), sanitize=True, removeHs=True) if m is not None]
+
+
+def _diffdock_gate_rmsd(pose: Path, refs: Path) -> float:
+    """Symmetry-corrected heavy-atom RMSD, minimum over every molecule in `refs`: the grader
+    `pose_eval.py` runs over the whole PoseBusters set. `<id>_ligands.sdf` carries every crystal
+    copy and upstream's evaluator takes the minimum (datasets/pdbbind.py:392-402). A naive
+    atom-order fallback is an error here, it would grade the atom numbering."""
+    from tt_bio.diffdock.evaluate import best_symmetry_rmsd
+    rmsd, naive = best_symmetry_rmsd(_diffdock_gate_mols(refs), _diffdock_gate_mols(pose)[0])
+    if naive:
+        raise RuntimeError(f"spyrmsd fell back to the naive RMSD on {pose.name} vs {refs.name}")
+    return rmsd
+
+
+def _diffdock_gate_receptor(cid: str, work: Path) -> Path:
+    """The committed receptor is gzipped (1.4 MB of PDB for the two, 0.4 MB compressed)."""
+    import gzip
+    out = work / f"{cid}_protein.pdb"
+    with gzip.open(DIFFDOCK_GATE_DATA / cid / f"{cid}_protein.pdb.gz", "rb") as f:
+        out.write_bytes(f.read())
+    return out
+
+
+def _diffdock_gate_smiles(cid: str) -> str:
+    """Upstream's own input for the PoseBusters set is the ligand's SMILES, re-embedded by RDKit;
+    both sides start from the crystal SDF's SMILES, so the ligand input is shared (D-dfd-7)."""
+    from rdkit import Chem
+    m = next(Chem.SDMolSupplier(str(DIFFDOCK_GATE_DATA / cid / f"{cid}_ligand.sdf"),
+                                sanitize=True, removeHs=True))
+    return Chem.MolToSmiles(Chem.RemoveHs(m))
+
+
+def _diffdock_gate_ensemble(d: Path) -> list:
+    """The 10 ranked poses a DiffDock run writes, as RDKit molecules."""
+    from rdkit import Chem
+    out = []
+    for f in sorted(d.glob("rank*_confidence*.sdf")):
+        m = next(Chem.SDMolSupplier(str(f), sanitize=True, removeHs=True))
+        if m is not None:
+            out.append(m)
+    return out
+
+
+def _diffdock_gate_set_distance(a: list, b: list) -> tuple[float, float]:
+    """How far one 10-pose ensemble sits from another, in Angstrom.
+
+    For every pose in one set, the distance to the nearest pose in the other; the statistic is
+    the larger of the two one-way means (and the same on medians, reported beside it). Symmetric,
+    so neither set can hide a missing basin by being the smaller one.
+
+    DiffDock is a generative sampler with no shared RNG between a port and upstream, so poses do
+    NOT pair at a seed and a rank-1-vs-rank-1 reading grades the sampler's own spread. The
+    ensemble does not: it covers that spread, and it is floored by the same statistic between two
+    upstream seeds, which is exactly the noise the gate has to tolerate.
+    """
+    from tt_bio.diffdock.evaluate import best_symmetry_rmsd
+    m = []
+    for x in a:
+        row = []
+        for y in b:
+            r, naive = best_symmetry_rmsd([y], x)
+            if naive:
+                raise RuntimeError("spyrmsd fell back to the naive RMSD grading a gate ensemble")
+            row.append(r)
+        m.append(row)
+    arr = __import__("numpy").asarray(m)
+    nn_a, nn_b = arr.min(axis=1), arr.min(axis=0)
+    import numpy as _np
+    return (float(max(nn_a.mean(), nn_b.mean())),
+            float(max(_np.median(nn_a), _np.median(nn_b))))
+
+
+def _diffdock_gate_grade(ref: dict, cid: str, pose_dir: Path) -> dict:
+    """One docked ensemble read against every committed upstream seed, exactly as an upstream
+    seed is read against the others (gate_reference.py builds the floor as the median over the
+    other seeds, worst seed), with the crystal RMSD of its rank-1 pose."""
+    import numpy as np
+    got = _diffdock_gate_ensemble(pose_dir)
+    dists = [_diffdock_gate_set_distance(
+        got, _diffdock_gate_ensemble(DIFFDOCK_GATE_DATA / cid / f"upstream_seed{seed}"))
+        for seed in ref["seeds"]]
+    return {"vs_upstream_A": round(float(np.median([d[0] for d in dists])), 4),
+            "vs_upstream_median_nn_A": round(float(np.median([d[1] for d in dists])), 4),
+            "crystal_A": round(_diffdock_gate_rmsd(
+                next(pose_dir.glob("rank1_confidence*.sdf")),
+                DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf"), 4)}
+
+
+def _diffdock_gate_cell(ref: dict, cid: str, pose_dirs: dict) -> dict:
+    """A complex's gate cell from its docked ensembles, one per seed: the median over the seeds
+    of each reading, against the upstream floor. Upstream's crystal RMSD is the same median over
+    its committed seeds, so the two crystal numbers in the detail are read alike."""
+    import numpy as np
+    per_seed = {str(s): _diffdock_gate_grade(ref, cid, d) for s, d in pose_dirs.items()}
+    cell = {k: round(float(np.median([g[k] for g in per_seed.values()])), 4)
+            for k in ("vs_upstream_A", "vs_upstream_median_nn_A", "crystal_A")}
+    floor = ref["complexes"][cid]["ensemble_floor_A"]
+    cell.update(
+        floor_A=floor, over_floor=round(cell["vs_upstream_A"] / floor, 3),
+        upstream_crystal_A=round(float(np.median([_diffdock_gate_rmsd(
+            next((DIFFDOCK_GATE_DATA / cid / f"upstream_seed{s}").glob("rank1_confidence*.sdf")),
+            DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf") for s in ref["seeds"]])), 4),
+        per_seed=per_seed)
+    return cell
+
+
+def run_diffdock_pose(keep: bool) -> dict:
+    """Dock the gate's complexes on the card at each reference seed and grade the 10-pose
+    ensembles against upstream's committed ones, under that complex's upstream seed floor.
+    Returns a row."""
+    ref_path = DIFFDOCK_GATE_DATA / "reference.json"
+    row = {"model": "diffdock", "seconds": None, "complexes": {}, "n_docked": 0,
+           "worst_over_floor": None, "gate": False, "error": None}
+    if not ref_path.is_file():
+        row["error"] = f"no committed upstream reference at {_rel_to_repo(ref_path)}"
+        return row
+    ref = json.loads(ref_path.read_text())
+    work = RUN_DIR / "perf" / "diffdock" / "gate_parity"
+    if work.exists():
+        shutil.rmtree(work)   # a previous run's poses here would be graded as this one's
+    work.mkdir(parents=True, exist_ok=True)
+    ids, seeds = sorted(ref["complexes"]), ref["seeds"]
+    print(f"\n{'='*70}\n[diffdock] 10-pose ensembles vs upstream DiffDock-L at seeds "
+          f"{seeds}, {len(ids)} PoseBusters complexes, bar: each complex's median over the "
+          f"seeds within its upstream seed floor\n{'='*70}", flush=True)
+    t0 = time.monotonic()
+    for cid in ids:
+        meta = ref["complexes"][cid]
+        receptor, smiles = _diffdock_gate_receptor(cid, work), _diffdock_gate_smiles(cid)
+        dirs, error = {}, None
+        for seed in seeds:
+            out = work / cid / f"seed{seed}"
+            cmd = [sys.executable, "-m", "tt_bio.main", "dock", str(receptor),
+                   "--ligand", smiles, "--name", cid, "--out_dir", str(out), "--seed", str(seed)]
+            rc, timed_out = _run_fold(cmd, DIFFDOCK_GATE_TIMEOUT_S, cwd=REPO_ROOT)
+            got = _diffdock_gate_ensemble(out / cid) if out.is_dir() else []
+            if timed_out or len(got) != meta["n_poses"]:
+                error = (f"seed {seed}: dock timed out after {DIFFDOCK_GATE_TIMEOUT_S}s"
+                         if timed_out else f"seed {seed}: dock exited {rc} and wrote "
+                                           f"{len(got)} of {meta['n_poses']} poses")
+                break
+            dirs[seed] = out / cid
+        if error:
+            row["complexes"][cid] = {"floor_A": meta["ensemble_floor_A"], "error": error}
+            continue
+        row["complexes"][cid] = _diffdock_gate_cell(ref, cid, dirs)
+        row["n_docked"] += 1
+    row["seconds"] = time.monotonic() - t0
+    over = [c["over_floor"] for c in row["complexes"].values() if "over_floor" in c]
+    row["worst_over_floor"] = max(over) if over else None
+    row["gate"] = bool(row["n_docked"] == len(ids) and over and max(over) <= 1.0)
+    if not row["gate"]:
+        bad = [
+            f"{i}: {c['error']}" if c.get("error")
+            else f"{i} {c['vs_upstream_A']} A vs floor {c['floor_A']} A"
+            for i, c in row["complexes"].items()
+            if c.get("error") or c.get("over_floor", 0) > 1.0]
+        row["error"] = "; ".join(bad) or "no complex graded"
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    return row
+
+
 def run_capacity(keep: bool, leg) -> dict:
     """Fold one capacity leg (large target, campaign-scale sample count) and check the
     peak device DRAM against its budget. Also checks the per-sample output contract,

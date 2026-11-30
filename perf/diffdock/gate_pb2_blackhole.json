@@ -1,0 +1,74 @@
+{
+  "row": {
+    "model": "diffdock",
+    "seconds": 432.8410100080073,
+    "complexes": {
+      "7BJJ_TVW": {
+        "vs_upstream_A": 0.4734,
+        "vs_upstream_median_nn_A": 0.2165,
+        "crystal_A": 1.5779,
+        "floor_A": 0.548,
+        "over_floor": 0.864,
+        "upstream_crystal_A": 0.5001,
+        "per_seed": {
+          "42": {
+            "vs_upstream_A": 0.5088,
+            "vs_upstream_median_nn_A": 0.3805,
+            "crystal_A": 2.633
+          },
+          "43": {
+            "vs_upstream_A": 0.438,
+            "vs_upstream_median_nn_A": 0.1278,
+            "crystal_A": 0.5228
+          },
+          "44": {
+            "vs_upstream_A": 0.3201,
+            "vs_upstream_median_nn_A": 0.1788,
+            "crystal_A": 0.4169
+          },
+          "45": {
+            "vs_upstream_A": 0.6554,
+            "vs_upstream_median_nn_A": 0.2542,
+            "crystal_A": 2.7709
+          }
+        }
+      },
+      "7NB4_U6Q": {
+        "vs_upstream_A": 3.1879,
+        "vs_upstream_median_nn_A": 2.4117,
+        "crystal_A": 4.0875,
+        "floor_A": 3.2885,
+        "over_floor": 0.969,
+        "upstream_crystal_A": 3.3611,
+        "per_seed": {
+          "42": {
+            "vs_upstream_A": 4.1359,
+            "vs_upstream_median_nn_A": 4.2626,
+            "crystal_A": 6.582
+          },
+          "43": {
+            "vs_upstream_A": 3.1229,
+            "vs_upstream_median_nn_A": 2.1877,
+            "crystal_A": 2.79
+          },
+          "44": {
+            "vs_upstream_A": 2.7138,
+            "vs_upstream_median_nn_A": 2.2302,
+            "crystal_A": 2.1661
+          },
+          "45": {
+            "vs_upstream_A": 3.2528,
+            "vs_upstream_median_nn_A": 2.5932,
+            "crystal_A": 5.385
+          }
+        }
+      }
+    },
+    "n_docked": 2,
+    "worst_over_floor": 0.969,
+    "gate": true,
+    "error": null
+  },
+  "verdict": "PASS",
+  "detail": "7BJJ_TVW 0.4734 A vs upstream ensembles (floor 0.548 A, 0.864x), rank-1 to crystal 1.5779 A vs upstream's 0.5001 A; 7NB4_U6Q 3.1879 A vs upstream ensembles (floor 3.2885 A, 0.969x), rank-1 to crystal 4.0875 A vs upstream's 3.3611 A"
+}

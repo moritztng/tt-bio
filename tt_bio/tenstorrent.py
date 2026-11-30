@@ -921,6 +921,9 @@ _FAST_MODE = False
 #                   block) as one `dit_pair_bias.rms_pair_bias` program, with no padded token (state/rfd4/bets/pairbias.md)
 #   pair_bias_fuse  with pair_bias_rms: the pair transition (`pair_relu`) also computes the next blocks' pair biases from
 #                   the z' it writes (`pb`), so the bias call's read of z' goes. Off by default, ungraded.
+#   pair_recycle    RFD4's recycled pair input (RMSNorm of the last z, the projection, the add into z_init rounded to
+#                   even) as one `pair_recycle` program on a bfloat16 or bfloat8_b pair stream. Not bit-identical to the three it
+#                   replaces: the norm follows the projection and neither is rounded before the add. Ungraded.
 #   apb_sdpa        the accurate-softmax token attention (Protenix-v2's pairformer and confidence head) as one fp32
 #                   `_sdpa32` program instead of matmul, the fp32 softmax chain and matmul. Closer to float64 than the chain.
 #   apb_qkvf        the same attention read straight out of the fused qkv projection (`_sdpa32_fused`), heads written
@@ -996,7 +999,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_qkvf_h4",
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "apb_sdpa", "apb_qkvf",
-           "pwa_heads", "pwa_mm_hifi3")
+           "pwa_heads", "pwa_mm_hifi3", "pair_recycle")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1030,7 +1033,8 @@ UNGRADED_LEVERS = frozenset({"trimul_t1b8_near", "pwa_mm_hifi3", "trunk_trace", 
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
                              "trimul_t1_3g", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
-                             "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "apb_sdpa", "apb_qkvf"})
+                             "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "apb_sdpa", "apb_qkvf",
+                             "pair_recycle"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
 # (23 paired folds) FAIL on dockq, lddt_ca and irmsd. The loss is two 9W8A cold folds, where stack6 lands
