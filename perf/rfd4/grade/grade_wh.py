@@ -33,20 +33,22 @@ import sys
 
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
+REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
+ARM_BOX = {}  # arm -> box, for an arm run on another box than BOX
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
 def pull(work: pathlib.Path, cells):
     for c in cells:
-        remote = REMOTE.get(c.rsplit("-", 1)[0], "spd/rfn-grade/out")
+        arm = c.rsplit("-", 1)[0]
+        remote = REMOTE.get(arm, "spd/rfn-grade/out")
         (work / c).mkdir(parents=True, exist_ok=True)
         subprocess.run(["rsync", "-a", "--prune-empty-dirs", "--include=*/", "--include=*.cif",
                         "--include=runs.jsonl", "--include=done", "--include=aiclk.tsv",
-                        "--include=nodes.txt", "--exclude=*",
-                        f"{BOX}:{remote}/{c}/", f"{work}/{c}/"], check=True)
+                        "--include=nodes.txt", "--include=chip", "--exclude=*",
+                        f"{ARM_BOX.get(arm, BOX)}:{remote}/{c}/", f"{work}/{c}/"], check=True)
 
 
 def lines(work: pathlib.Path, arm):
@@ -115,11 +117,36 @@ def pair_grade(ours, ref, floor, out):
 # normal set, at the b1 recipe and at --batch 4.
 # main2 / main2b4: main 3a0c4e0b18, the stack as landed; `--base wstack --arms main2` and
 # `--base wstackb4 --arms main2b4` read its digests against the graded candidate.
+# t1b8 / t1b8b4: wk/rfn-wh-bytes 4f36fa9f73 (base main 617f840ef0) with TT_BIO_LEVERS=+trimul_t1b8_near, at the
+# b1 recipe and at --batch 4. wb / wbb4: the same tree with the lever off, run on the same chip as the lever
+# arm in the same cell (submit_ab.sh), so their s a design is the whole-design A/B;
+# `--base main2 --arms wb` and `--base main2b4 --arms wbb4` read its digests against the graded stack.
 # mfx: main 457498adbd (L1 landed) merged with the fix, --batch 4; `--base fxb4 --arms mfx` reads its digests.
 ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": "b80f6d2c64",
            "fxb4": "b80f6d2c64", "mfx": "457498adbd+b80f6d2c64", "mainb4": "b2938a23b2",
            "wstack": "59322df176", "wstackb4": "59322df176",
-           "main2": "3a0c4e0b18", "main2b4": "3a0c4e0b18"}
+           "main2": "3a0c4e0b18", "main2b4": "3a0c4e0b18",
+           "t1b8": "4f36fa9f73+trimul_t1b8_near", "t1b8b4": "4f36fa9f73+trimul_t1b8_near",
+           "wb": "4f36fa9f73", "wbb4": "4f36fa9f73",
+           # prc / prcb4: wk/rfn-wh-rest 9dcd610461 (base main e61c3496fd) with TT_BIO_LEVERS=+pair_recycle; prb / prbb4
+           # the same tree with the lever off, same chip (submit_ab.sh).
+           "prc": "9dcd610461+pair_recycle", "prcb4": "9dcd610461+pair_recycle",
+           "prb": "9dcd610461", "prbb4": "9dcd610461",
+           # rfn-wh-rest's later tip 07f1f924f3 (the program also serves the bfp8 pair stream). prt / prtb4: +pair_recycle
+           # at seeds 1010-1013, digests against prc / prcb4. prf / prfb4: +pair_recycle under --fast (submit_ab.sh FAST=1),
+           # pfb / pfbb4 the same tree under --fast with the lever off, same chip.
+           "prt": "07f1f924f3+pair_recycle", "prtb4": "07f1f924f3+pair_recycle",
+           "prf": "07f1f924f3 --fast +pair_recycle", "prfb4": "07f1f924f3 --fast +pair_recycle",
+           "pfb": "07f1f924f3 --fast", "pfbb4": "07f1f924f3 --fast",
+           # The two levers as one stack on today's main: wk/rfn-grade2-stack 52f9693934 = main 9aba84cfd3 merged with
+           # 4f36fa9f73 and 07f1f924f3. stk / stkb4: +trimul_t1b8_near+pair_recycle; stkb / stkbb4 the tree with both off
+           # (digests against main2 / main2b4). stf / stfb4: --fast +pair_recycle; stfb / stfbb4 --fast, lever off.
+           "stk": "52f9693934+trimul_t1b8_near+pair_recycle", "stkb4": "52f9693934+trimul_t1b8_near+pair_recycle",
+           "stkb": "52f9693934", "stkbb4": "52f9693934",
+           "stf": "52f9693934 --fast +pair_recycle", "stfb4": "52f9693934 --fast +pair_recycle",
+           "stfb": "52f9693934 --fast", "stfbb4": "52f9693934 --fast",
+           # stk4t / stkb4t: stkb4 / stkbb4 again, for the same-chip wall only (a recall split both first cells).
+           "stk4t": "52f9693934+trimul_t1b8_near+pair_recycle", "stkb4t": "52f9693934"}
 
 
 def on_main(sha):
