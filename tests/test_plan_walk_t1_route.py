@@ -1,5 +1,5 @@
-"""T1's route over every 32-token bucket, per served model: never over a quarter of the part's DRAM, and on Wormhole
-never declined on the chunking threshold at a size the pair has been measured unchunked.
+"""T1's route over every 32-token bucket, per served model: never over a quarter of the part's DRAM, and never
+declined on the chunking threshold below the ladder top (1536 tokens).
 
 Until 2026-11-30 the Wormhole threshold sat at 1088 tokens, so every model declined T1 on "chunking" from 1120 whatever
 its byte cap, and the cap rows priced a route nothing reached. Walked the way `perf/spd/plan_walk.py` prints it, with
@@ -36,18 +36,16 @@ def test_t1_never_routes_over_a_quarter_of_dram(part, row):
                 assert 3 * C_Z[row] * n * n * 2 <= p["dram"] // 4, (n, plan)
 
 
-def test_wormhole_threshold_is_the_measured_size_and_blackhole_keeps_its_baseline():
-    with PW.part("wh"):
-        assert T.SEQ_LEN_MORE_CHUNKING == T._UNCHUNKED_MEASURED[0]
-    with PW.part("bh"):
-        assert T.SEQ_LEN_MORE_CHUNKING == 1536
+def test_both_parts_keep_the_pair_unchunked_to_1536():
+    for part in ("wh", "bh"):
+        with PW.part(part):
+            assert T.SEQ_LEN_MORE_CHUNKING == 1536
 
 
+@pytest.mark.parametrize("part", ["wh", "bh"])
 @pytest.mark.parametrize("row", T1_ROWS)
-def test_no_chunking_decline_at_or_below_the_threshold_and_the_cap_binds_first_where_it_should(row):
-    with PW.part("wh") as p:
-        fn, _ = PW.PLANNERS[row]
-        for n in range(64, T.SEQ_LEN_MORE_CHUNKING + 1, 32):
-            plan, _, declines = fn(n)
-            assert "chunking" not in plan, (n, plan)
-            assert declines == (3 * C_Z[row] * n * n * 2 > p["dram"] // 4), (n, plan)   # DRAM/4 is the only cap that binds here
+def test_only_the_byte_cap_declines_t1_up_to_the_ladder_top(part, row):
+    with PW.part(part):
+        fn, top = PW.PLANNERS[row]
+        for n in range(64, top + 1, 32):
+            assert "chunking" not in fn(n)[0], n

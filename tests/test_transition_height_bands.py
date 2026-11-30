@@ -1,6 +1,6 @@
 """The Transition row height at OpenDDE's c_z=384 on a Wormhole Galaxy, as a step function of width.
 
-Through 1280 tokens the height is the element raise, SMALL_GRID_TRANSITION_ELEMS // (W * c), capped
+Through 1536 tokens the height is the element raise, SMALL_GRID_TRANSITION_ELEMS // (W * c), capped
 by per-core L1; above it the ratio budget takes over. The raise used to stop at the 608-token chunking
 threshold, which left h=2 from 608 to 896 and h=1 from 928 up. The heights it picks now are the ones
 measured torch.equal against h=1 (state/spd-opendde.md, th1). Host-only.
@@ -55,11 +55,11 @@ def _height(W):
 
 def test_the_band_edges(wormhole):
     assert T.TRANSITION_H_CHUNK_SIZE == 16                     # the base the bands scale from
-    assert T.SEQ_LEN_MORE_CHUNKING == 1280                     # the raise's upper bound on this part
-    # Up to 1280 the element raise sets the height (1179648 // (W * 384)); above it the ratio does,
+    assert T.SEQ_LEN_MORE_CHUNKING == 1536                     # the raise's upper bound on this part
+    # Up to 1536 the element raise sets the height (1179648 // (W * 384)); above it the ratio does,
     # and h jumps back to 3 above 1792 where w_chunked flips on and w_eff drops to 512.
-    bands = [(480, 512, 6), (544, 608, 5), (640, 768, 4), (800, 1024, 3), (1056, 1280, 2),
-             (1312, 1792, 1), (1824, 2080, 3)]
+    bands = [(480, 512, 6), (544, 608, 5), (640, 768, 4), (800, 1024, 3), (1056, 1536, 2),
+             (1568, 1792, 1), (1824, 2080, 3)]
     for lo, hi, h in bands:
         assert _height(lo) == h and _height(hi) == h, (lo, hi, h)
         if lo > 480:
