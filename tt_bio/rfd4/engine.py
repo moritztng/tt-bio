@@ -292,7 +292,8 @@ class DesignEngine:
                     f", from t={start.t}" if start.is_partial else "")
 
         if self.pair is not None:
-            self.pair.release()  # the design's constant pair projection
+            # the design's constant pair projection, unless the next design of this input reuses it
+            self.pair.release(keep=self.glue.pair_split.kept)
         decoded = self.decode(batch, out, num_designs=num_designs)
         return DesignOutput(coords_nm=decoded["coors_nm"], residue_type=decoded["residue_type"],
                             atom_mask=decoded["atom_mask"],

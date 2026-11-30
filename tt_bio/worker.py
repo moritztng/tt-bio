@@ -28,8 +28,8 @@ from typing import Any
 import torch
 
 from tt_bio.device_lease import CONTENDED_EXIT_CODE, DeviceInUseError, install_parent_death_guard
-from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, ControllerClient,
-                                    HttpProgressQueue, diffusion_precision,
+from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, LONG_POLL_S,
+                                    ControllerClient, HttpProgressQueue, diffusion_precision,
                                     run_config_hash)
 from tt_bio.envflags import env_flag
 from tt_bio import ranking as rank
@@ -2546,18 +2546,25 @@ def run_worker_loop(
             # blip): retry leasing instead of crashing the worker. This makes the
             # fleet self-healing — a worker reconnects on its own when the
             # controller comes back, with no manual restart.
+            asked = time.monotonic()
             try:
                 # Tell the scheduler which model we already have resident so it
                 # can keep us on it (affinity) and avoid a reload.
+                # A worker holding a design engine holds no predict model, and says so
+                # the same way: without it every design shard went to the first free chip
+                # and each chip coming from another model rebuilt the engine inside the lease.
                 worker_info["model"] = state.model_id
-                worker_info["warm"] = state.config_hash
-                lease = client.lease(worker_info, batch_size=1)
+                worker_info["warm"] = state.config_hash or _RFD4_ENGINE[0]
+                # The controller holds an empty answer until work arrives, so a job
+                # starts when it is submitted, not at this loop's next turn.
+                lease = client.lease(worker_info, batch_size=1, wait=LONG_POLL_S)
             except Exception:
-                time.sleep(idle_poll)
-                continue
+                lease = {}
             jobs = lease.get("jobs") or []
             if not jobs:
-                time.sleep(idle_poll)
+                # Nothing held the request (a failure, a controller too old to hold):
+                # this is the pace the loop had before, and it never spins.
+                time.sleep(max(0.0, idle_poll - (time.monotonic() - asked)))
                 continue
 
             run_id = lease["run_id"]
@@ -2582,9 +2589,14 @@ def run_worker_loop(
 
             if cfg.get("kind") == "design":
                 state.free_model()
+                if cfg.get("engine") == "rfd4":
+                    for job in jobs:
+                        _execute_rfd4_job_inprocess(client, run_id, worker_id, worker_info,
+                                                    meta, job, cfg, leased_at)
+                        leased_at = time.time()
+                    continue
                 shard = {"rfd3": _execute_rfd3_job_inprocess,
-                         "pxdesign": _execute_pxdesign_job_inprocess,
-                         "rfd4": _execute_rfd4_job_inprocess}.get(
+                         "pxdesign": _execute_pxdesign_job_inprocess}.get(
                              cfg.get("engine"), _execute_design_job_inprocess)
                 for job in jobs:
                     shard(client, run_id, worker_id, worker_info, meta, job, cfg)
@@ -2685,7 +2697,7 @@ def _execute_job(
     t0 = time.time()
     # runtime_s is the job; load_s is the lease before it, the model load on a
     # cold worker and ~0 on a warm one. Their sum is what this attempt held.
-    row: dict[str, Any] = {"id": job_id, "status": "failed",
+    row: dict[str, Any] = {"id": job_id, "status": "failed", "chip": meta.get("dev"),
                            "load_s": round(t0 - (leased_at or t0), 1)}
 
     def emit(event: str, **kw):
@@ -3089,6 +3101,7 @@ def _execute_rfd4_job_inprocess(
     meta: dict[str, Any],
     job: dict[str, Any],
     cfg: dict[str, Any],
+    leased_at: float | None = None,
 ) -> None:
     """Run one RFD4 design IN-PROCESS on this worker's persistent device.
 
@@ -3113,7 +3126,7 @@ def _execute_rfd4_job_inprocess(
 
     workdir = Path(tempfile.mkdtemp(prefix=f"tt-bio-rfd4-{job_id}-"))
     out_dir = workdir / "out"
-    row: dict[str, Any] = {"id": job_id, "status": "failed"}
+    row: dict[str, Any] = {"id": job_id, "status": "failed", "chip": meta.get("dev")}
     outputs: dict[str, str] = {}
     emit("start", name=job.get("name") or job_id)
 
@@ -3142,6 +3155,11 @@ def _execute_rfd4_job_inprocess(
         cif.write_text(str(data["cif"]))
 
         engine = _rfd4_engine(cfg)
+        # load_s is this attempt's lease before the design itself: the wait since the lease
+        # plus the engine build, ~0 on a worker that already holds the engine. runtime_s is
+        # the design. Same split as a predict job's row, so a bill can say which was which.
+        t_design = time.time()
+        row["load_s"] = round(t_design - (leased_at or t0), 1)
         tokens: list[int] = []
         count = int(data.get("count") or 1)
         first = int(data.get("first") or 0)
@@ -3152,7 +3170,7 @@ def _execute_rfd4_job_inprocess(
                               on_design=lambda _id, n, _cif: tokens.append(n))
         row.update({"status": "ok", "tokens": tokens[0] if tokens else None,
                     "names": [p.name[:-len("_generated.cif")] for p in written],
-                    "runtime_s": round(time.time() - t0, 1)})
+                    "runtime_s": round(time.time() - t_design, 1)})
         outputs = _read_outputs(out_dir, _shared_outputs_dir(cfg))
     except Exception as exc:
         traceback.print_exc()
@@ -3174,7 +3192,8 @@ def _execute_rfd4_job_inprocess(
         traceback.print_exc()
 
 
-#: ((recipe, fast), engine) — the RFD4 engine this worker holds, reused across shards of a run.
+#: (run_config_hash, engine): the RFD4 engine this worker holds, kept across shards and runs. The
+#: hash is also what the worker reports as ``warm``, so the controller keeps RFD4 work on it.
 _RFD4_ENGINE: tuple[Any, Any] = (None, None)
 
 
@@ -3190,17 +3209,18 @@ def _rfd4_engine(cfg: dict[str, Any]):
     """This worker's RFD4 engine, loading it on first use and on a recipe or `--fast` change.
 
     The recipe and the lever set (`--fast`) are what a run can change that the loaded engine
-    carries, so they key the cache; everything else per design (seed, steps, the input) is an argument.
+    carries, and run_config_hash keeps both, so it keys the cache; everything else per design
+    (seed, steps, the input) is an argument.
     """
     global _RFD4_ENGINE
-    recipe, fast = cfg.get("recipe"), bool(cfg.get("fast"))
-    if _RFD4_ENGINE[0] != (recipe, fast) or _RFD4_ENGINE[1] is None:
+    key, recipe = run_config_hash(cfg), cfg.get("recipe")
+    if _RFD4_ENGINE[0] != key or _RFD4_ENGINE[1] is None:
         from tt_bio.rfd4 import get_engine
         from tt_bio.tenstorrent import set_fast_mode
 
         _RFD4_ENGINE = (None, None)
-        set_fast_mode(fast)   # read once, when the trunk picks its lever set
-        _RFD4_ENGINE = ((recipe, fast), get_engine(**({"recipe": recipe} if recipe else {})))
+        set_fast_mode(bool(cfg.get("fast")))   # read once, when the trunk picks its lever set
+        _RFD4_ENGINE = (key, get_engine(**({"recipe": recipe} if recipe else {})))
     return _RFD4_ENGINE[1]
 
 

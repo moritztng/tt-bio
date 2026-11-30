@@ -1,0 +1,256 @@
+"""rfn-grade: grade the Wormhole b4 arms against the shipped b1 recipe, on the CPU (pc).
+
+    python3 perf/rfd4/grade/grade_wh.py [--arms l1 psig] [--no-pull]
+
+Reads what `perf/rfd4/grade/submit_wh.sh` ran on the .108 pool: three arms over the same eight
+seeds (1010-1013, 1110-1113), four designs a seed. The reference arm is main at lane width 1, so
+every design is a B=1 trunk call, the shipped b1 recipe; an arm's design (seed, k) pairs with the
+reference's (seed, k) because per_design noise is design_seed(seed, k) whatever the width
+(tt_bio/rfd4/sampler.py, DesignRng).
+
+Two instruments, the ones LAND9-12 and the Wormhole bring-up used:
+
+* per design, `perf/rfd4/e2e/grade.py`: designed-chain CA RMSD arm vs reference at the same
+  (seed, k), against the reference's own seed floor (reference (seed, k) vs (seed, k+1), two
+  independent draws of the same input);
+* per arm, `perf/rfd4/quality.py grade --feature binder`, the population KS grade against the
+  calibrated binder floor in state/rfd4/QUALITY.json.
+
+Before either, the digests: a batched arm whose design digests equal the reference's is
+bit-identical and needs no grade at all.
+
+Writes `<work>/grade.json` (or `grade-vs-<base>.json`), the per-pair `g-*.json` and `quality-*.json`, and prints one table.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import statistics as st
+import subprocess
+import sys
+
+WT = pathlib.Path(__file__).resolve().parents[3]
+BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
+REMOTE = "spd/rfn-grade/out"
+PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
+CELLS = {"ref": ("ref-a", "ref-b"), "l1": ("l1-a", "l1-b"), "psig": ("psig-a", "psig-b")}
+CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
+
+
+def pull(work: pathlib.Path, cells):
+    for c in cells:
+        (work / c).mkdir(parents=True, exist_ok=True)
+        subprocess.run(["rsync", "-a", "--prune-empty-dirs", "--include=*/", "--include=*.cif",
+                        "--include=runs.jsonl", "--include=done", "--include=aiclk.tsv",
+                        "--include=nodes.txt", "--exclude=*",
+                        f"{BOX}:{REMOTE}/{c}/", f"{work}/{c}/"], check=True)
+
+
+def lines(work: pathlib.Path, arm):
+    """The warm measure batches of an arm, seed -> line, across its two cells."""
+    out = {}
+    for c in CELLS[arm]:
+        p = work / c / "runs.jsonl"
+        if not p.exists():
+            continue
+        for ln in p.read_text().splitlines():
+            r = json.loads(ln)
+            if r.get("kind") == "warm" and r.get("phase") == "measure":
+                out[r["seed"]] = r  # a requeued cell reruns a seed; the last line is the one that finished
+    return out
+
+
+def clock(work: pathlib.Path, arm):
+    """AICLK sampled DURING the cell, per arm: the device node run_cell.sh opened, 0.5 s samples.
+
+    The measure lines in runs.jsonl carry no clock of their own on this path (only the cold load
+    line does), so a number quoted without this is a number without a clock. Wormhole on .108 runs
+    at 1000 MHz; the host is shared, so the loadavg beside each sample is reported too.
+    """
+    out = {}
+    for c in CELLS[arm]:
+        tsv, nodes = work / c / "cell/aiclk.tsv", work / c / "cell/nodes.txt"
+        if not tsv.exists() or not nodes.exists():
+            continue
+        want = {n.strip().split("/")[-1] for n in nodes.read_text().split() if n.strip()}
+        mhz, load = [], []
+        for ln in tsv.read_text().splitlines():
+            f = ln.split("\t")
+            if len(f) == 4 and f[1] in want and f[2].isdigit():
+                mhz.append(int(f[2]))
+                load.append(float(f[3]))
+        if mhz:
+            out[c] = {"node": sorted(want), "n_samples": len(mhz), "mhz_median": st.median(mhz),
+                      "mhz_min": min(mhz), "mhz_max": max(mhz),
+                      "host_loadavg_median": round(st.median(load), 2)}
+    return out
+
+
+def designs(work: pathlib.Path, arm, seed):
+    """CIF paths by design index for one seed, newest batch dir wins."""
+    hits = {}
+    for c in CELLS[arm]:
+        for d in sorted((work / c).glob(f"b4*/measure-s{seed}")):
+            for f in sorted(d.glob(f"*_s{seed}_d*.cif")):
+                hits[int(f.stem.rsplit("_d", 1)[1])] = f
+    return hits
+
+
+def pair_grade(ours, ref, floor, out):
+    r = subprocess.run([PY, str(WT / "perf/rfd4/e2e/grade.py"), "--ours", str(ours),
+                        "--upstream", str(ref), "--floor", str(floor), "--out", str(out)],
+                       capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(WT)})
+    if r.returncode:
+        print(f"  grade failed for {ours.name}: {r.stderr.strip().splitlines()[-1:]}")
+        return None
+    return json.loads(out.read_text())
+
+
+ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63"}
+
+
+def on_main(sha):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"],
+                          cwd=str(WT), capture_output=True).returncode == 0
+
+
+def population(work: pathlib.Path, arm, ref_cifs, arm_cifs, label, base, base_sha):
+    """quality.py's binder grade over the two pools, against the campaign's calibrated seed floor."""
+    pool = work / f"pool-{arm}-vs-{base}"
+    for side, cifs in (("tt", arm_cifs), ("ref", ref_cifs)):
+        d = pool / side
+        d.mkdir(parents=True, exist_ok=True)
+        for f in d.glob("*"):
+            f.unlink()
+        for f in cifs:
+            (d / f"{f.stem}_generated.cif").symlink_to(f)  # quality.py reads *_generated.cif
+    qj = work / f"quality-{arm}-vs-{base}.json"
+    qj.write_text(json.dumps({"seed_floor": json.loads(CAMPAIGN_QUALITY.read_text())["seed_floor"]}))
+    # rebind.check_arm fails an arm whose sha exists but is not an ancestor of origin/main, and
+    # --allow-unbound excuses only a MISSING sha (perf/rfd4/rebind.py:190). A candidate is graded
+    # before it is merged, by definition, so naming its branch sha here would make every pre-merge
+    # grade come back REBIND_FAILED whatever the metrics said. The sha is named in the label and in
+    # grade.json instead, and the gate still re-derives every number from the CIFs and counts each
+    # design once. The reference arm is on main, so it is bound properly.
+    cmd = [PY, str(WT / "perf/rfd4/quality.py"), "grade", "--feature", "binder",
+           "--tt", str(pool / "tt"), "--ref", str(pool / "ref"), "--allow-no-oracle",
+           "--repo", str(WT), "--label", f"{label} [tt sha {ARM_SHA.get(arm, '?')}]", "--out", str(qj)]
+    sha = ARM_SHA.get(arm)
+    cmd += ["--tt-sha", sha] if sha and on_main(sha) else ["--allow-unbound"]
+    if base_sha and on_main(base_sha):
+        cmd += ["--ref-sha", base_sha]
+    r = subprocess.run(cmd, capture_output=True, text=True,
+                       env={**os.environ, "PYTHONPATH": str(WT)})
+    (work / f"quality-{arm}-vs-{base}.log").write_text(r.stdout + r.stderr)
+    return json.loads(qj.read_text()), r.returncode
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--arms", nargs="+", default=["l1", "psig"])
+    ap.add_argument("--base", default="ref",
+                    help="the arm every other arm is graded against. Default ref (main at lane "
+                         "width 1, the shipped b1 recipe). `--base l1 --arms psig` grades the psig "
+                         "lever alone, against its own tree without the lever.")
+    ap.add_argument("--work", default=os.path.expanduser("~/scratch/rfn-grade"))
+    ap.add_argument("--no-pull", action="store_true")
+    ap.add_argument("--bar", type=float, default=0.60)
+    a = ap.parse_args()
+    work = pathlib.Path(a.work)
+    work.mkdir(parents=True, exist_ok=True)
+    cells = [c for arm in dict.fromkeys([a.base, *a.arms]) for c in CELLS[arm]]
+    arms = [x for x in a.arms if x != a.base]
+    if not a.no_pull:
+        pull(work, cells)
+
+    ref_lines = lines(work, a.base)
+    seeds = sorted(ref_lines)
+    if not seeds:
+        sys.exit(f"no {a.base} batches pulled yet")
+    report = {"base": a.base, "base_sha": ARM_SHA.get(a.base), "seeds": seeds, "arms": {}}
+    report["ref_aiclk"] = clock(work, a.base)
+    print(f"base {a.base} ({ARM_SHA.get(a.base)}), seeds {seeds}, AICLK {report['ref_aiclk']}")
+
+    for arm in arms:
+        arm_lines = lines(work, arm)
+        shared = [s for s in seeds if s in arm_lines]
+        same = [s for s in shared if arm_lines[s]["design_digests"] == ref_lines[s]["design_digests"]]
+        rows, ref_pool, arm_pool = [], [], []
+        for s in shared:
+            rc, ac = designs(work, a.base, s), designs(work, arm, s)
+            for k in sorted(set(rc) & set(ac)):
+                fl = rc.get((k + 1) % len(rc))
+                if fl is None:
+                    continue
+                g = pair_grade(ac[k], rc[k], fl,
+                               work / f"g-{arm}-vs-{a.base}-s{s}-d{k}.json")
+                if g:
+                    rows.append({"seed": s, "k": k,
+                                 **{x: g[x] for x in ("rmsd_a", "seed_floor_a", "cross_a", "verdict")},
+                                 "identity": round(g["pair"]["sequence_identity"], 4),
+                                 "identity_floor": round(g["floor"]["sequence_identity"], 4)})
+                ref_pool.append(rc[k])
+                arm_pool.append(ac[k])
+        r = [x["rmsd_a"] for x in rows]
+        fl = [x["seed_floor_a"] for x in rows]
+        ident = [x["identity"] for x in rows]
+        ident_fl = [x["identity_floor"] for x in rows]
+        entry = {"n_designs": len(arm_pool), "seeds": shared,
+                 "digest_identical_seeds": f"{len(same)}/{len(shared)}",
+                 "bit_identical": len(same) == len(shared) and bool(shared),
+                 "rmsd_median_a": round(st.median(r), 3) if r else None,
+                 "rmsd_mean_a": round(st.mean(r), 3) if r else None,
+                 "rmsd_max_a": round(max(r), 3) if r else None,
+                 "seed_floor_median_a": round(st.median(fl), 3) if fl else None,
+                 "ratio_to_floor": round(st.median(r) / st.median(fl), 4) if r and st.median(fl) else None,
+                 "under_floor": f"{sum(x < y for x, y in zip(r, fl))}/{len(r)}",
+                 f"per_design_le_{a.bar}": f"{sum(x <= a.bar for x in r)}/{len(r)}",
+                 "identity_median": round(st.median(ident), 4) if ident else None,
+                 "identity_floor_median": round(st.median(ident_fl), 4) if ident_fl else None,
+                 "s_per_design": [round(arm_lines[s]["wall_s"] / arm_lines[s]["designs"], 3) for s in shared],
+                 "aiclk": clock(work, arm),
+                 "rows": rows}
+        # How to read the per-design numbers. RFD4 decides a discrete sequence as it denoises, so a
+        # lever that moves numerics at all can flip those decisions: the pair is then the same draw
+        # that took a different branch, not a perturbed copy. Two independent designs of this input
+        # share about 9 % of their residues (measured, 336-token PD-L1, rfn-grade 2026-11-29), so an
+        # identity near that is a full re-roll and anything short of ~1.0 means the 0.60 A bar
+        # cannot pass or fail the pair. The population grade is the verdict whenever that holds.
+        if ident:
+            im, fm = st.median(ident), st.median(ident_fl)
+            entry["pairing"] = ("identical" if im > 0.995 else
+                                "re-rolled" if im <= 1.5 * fm else "partial")
+            entry["per_design_is_descriptive"] = entry["pairing"] != "identical"
+        if entry["bit_identical"]:
+            entry["verdict"] = f"BIT-IDENTICAL to {a.base}: no grade owed"
+        elif arm_pool:
+            q, rc_q = population(work, arm, ref_pool, arm_pool,
+                                 f"rfn-grade: {arm} b4 vs {a.base} ({ARM_SHA.get(a.base)}), "
+                                 f"336-token PD-L1 binder", a.base, ARM_SHA.get(a.base))
+            b = q.get("features", {}).get("binder", {})
+            entry["binder_grade"] = b.get("verdict", f"quality.py rc={rc_q}")
+            entry["binder_metrics"] = {k: v.get("p") for k, v in (b.get("metrics") or {}).items()
+                                       if not v.get("missing")}
+            entry["metrics_missing"] = sorted(k for k, v in (b.get("metrics") or {}).items()
+                                              if v.get("missing"))
+            entry["verdict"] = (f"{entry['binder_grade']} (population grade; per-design pairing "
+                                f"{entry.get('pairing')})")
+        report["arms"][arm] = entry
+        print(f"\n{arm}: n {entry['n_designs']} | digests equal {entry['digest_identical_seeds']} seeds | "
+              f"RMSD median {entry['rmsd_median_a']} A (max {entry['rmsd_max_a']}) | floor median "
+              f"{entry['seed_floor_median_a']} A | pairing {entry.get('pairing')} "
+              f"(identity {entry.get('identity_median')} vs {entry.get('identity_floor_median')} "
+              f"independent) | binder {entry.get('binder_grade', '-')} | "
+              f"{entry['s_per_design']} s a design at "
+              f"{[ (c, v['mhz_median'], v['mhz_min'], v['host_loadavg_median']) for c, v in entry['aiclk'].items() ]} "
+              f"(cell, median MHz, min MHz, host loadavg, sampled during the run)")
+
+    out = work / ("grade.json" if a.base == "ref" else f"grade-vs-{a.base}.json")
+    out.write_text(json.dumps(report, indent=1))
+    print(f"\nwrote {out}")
+
+
+if __name__ == "__main__":
+    main()

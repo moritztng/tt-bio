@@ -5,16 +5,51 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
-### Added
-- **Device-resident RFD4-Proteina training (`--resident`, `--mesh`, `--dry-run`) beats NVIDIA DGX B200 on throughput per dollar on both one Blackhole chip and a full 32-chip Blackhole Galaxy.** On Blackhole, `--resident` is on by default with `--optimizer muon` (1.69 s/step mean and 1.58x throughput per dollar vs DGX B200 under upstream's Poisson(3) recycle schedule, 1.45 s/step at depth 2, 15.83 GB peak DRAM at crop 256, 1350 MHz; opt out with `--no-resident` or fall back to host AdamW with `--optimizer adamw`). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`, `2x4`, `4x4`, `8x4`, auto-selected when `--chips` matches a Galaxy mesh, with `--dp-cards` fallback on non-Galaxy boxes) runs 2D Ring CCL SPMD data parallelism at 1.75 s/step (18.30 examples/s, 1.53x throughput per dollar vs DGX B200, 69.1 ms sync, 0 B DRAM drift, 558/558 bit-identical consensus; 83.7 % scaling efficiency at depth 2). `--dry-run` reports measured Blackhole memory and timing tables without opening a device, invalid flag/mesh combinations refuse before launch, training tracks upstream's 2,000-step loss curve within 3.2 % running mean in float32 attention (exact loss parity at `8.2e-6` relative error), and inference/design outputs stay bit-identical (`0.000 A`) when gradients are off. See [`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own).
-
 ### Changed
+- **Batched RFD4-Proteina designs are 1.29x faster on Wormhole.** At batch sizes above one the triangle
+  contraction fell back to `ttnn.matmul`; it now runs on the same L1-resident kernel a single design uses. Four
+  336-token designs on one Wormhole chip at 1000 MHz take 23.3 s each instead of 30.1 s, so a batch of four is
+  now cheaper per design than one alone (28.0 s). Batched designs can differ from 0.49.0's for the same seed;
+  single designs are unchanged. A batched call below 256 tokens on Wormhole can still hang until the next fix lands; single
+  designs and Blackhole are not affected.
+- **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
+  value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
+  on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
+  24.68 to 22.90 s in normal mode and from 23.21 to 21.29 s with `--fast`. Accuracy grades pass in both modes and
+  the 1920-token ceiling still folds. Protenix-v2 on Wormhole takes it in both modes too: about 1 % on a deep-MSA
+  fold (730 tokens, 9,947 rows: 186.80 to 184.12 s normal, 157.84 to 156.24 s with `--fast`), grades pass and the
+  2048-token ceiling still folds. See `docs/tuning-flags.md`.
+- **A host that serves several accounts from one worker can have the engine drop what it kept of the last
+  input.** Some models keep state from one run for the next (RFD4-Proteina keeps a design's pair constant, on
+  the host and on the card, for the next design of the same input). `tt_bio.account_state.drop_all()` frees
+  all of it, device tensors included; the next run of the same input rebuilds it and gives the same result.
+- **A fleet keeps RFD4-Proteina designs on the cards that already hold the engine.** A worker holding the
+  engine now reports it to the controller, so a design shard no longer lands on a card that has to rebuild the
+  engine first (2.9 to 7.9 s on a Wormhole chip). `metrics.json` rows split that build (`load_s`) from the design
+  (`runtime_s`) and name the card (`chip`) and controller job (`job`).
+- **RFD4-Proteina designs after the first against the same input skip rebuilding the pair constant.** Its host
+  projection and card copy are kept for the next design while the input is bit-identical, about 0.5 s less per
+  design at 352 tokens on one Wormhole chip at 1000 MHz (25.00 s to 24.45 s). Designs are unchanged.
 - **`tt-bio dock` keeps a ligand's whole reverse diffusion on the card, and the confidence network joins the fused kernel on Blackhole.**
   A ligand in a 64-ligand screen against one receptor takes about 19 s on one Blackhole chip (1350 MHz, 10 poses),
   where it took about 25 s. Top pose within 2 A of the crystal ligand on the 85-complex PoseBusters subset: 24.7 %,
   the same as the card's fp32 form (paired 95 % interval -3.5 to +3.5 points). `--max_parallel_samples` below the
   pose count and `--save_trajectory` step the diffusion from the host as before. Poses can differ from the
   previous default on Blackhole for the same seed.
+
+### Fixed
+- **A concatenation below rank 4 no longer picks up another call's cached program.** ttnn 0.68 could hand a
+  rank-2 concatenation the program of a rank-4 one at the same `dim` (or the reverse), and whichever ran second
+  in a process returned wrong values. TT-Bio now lifts such parts to rank 4 itself, at the real axis. No served
+  predict model hit the pair at the release smoke size and outputs are unchanged (ESMFold2 and Protenix-v2
+  digests identical on Wormhole).
+
+## [0.49.0] - 2026-11-29
+
+### Added
+- **Device-resident RFD4-Proteina training (`--resident`, `--mesh`, `--dry-run`) beats NVIDIA DGX B200 on throughput per dollar on both one Blackhole chip and a full 32-chip Blackhole Galaxy.** On Blackhole, `--resident` is on by default with `--optimizer muon` (1.69 s/step mean and 1.58x throughput per dollar vs DGX B200 under upstream's Poisson(3) recycle schedule, 1.45 s/step at depth 2, 15.83 GB peak DRAM at crop 256, 1350 MHz; opt out with `--no-resident` or fall back to host AdamW with `--optimizer adamw`). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`, `2x4`, `4x4`, `8x4`, auto-selected when `--chips` matches a Galaxy mesh, with `--dp-cards` fallback on non-Galaxy boxes) runs 2D Ring CCL SPMD data parallelism at 1.75 s/step (18.30 examples/s, 1.53x throughput per dollar vs DGX B200, 69.1 ms sync, 0 B DRAM drift, 558/558 bit-identical consensus; 83.7 % scaling efficiency at depth 2). `--dry-run` reports measured Blackhole memory and timing tables without opening a device, invalid flag/mesh combinations refuse before launch, training tracks upstream's 2,000-step loss curve within 3.2 % running mean in float32 attention (exact loss parity at `8.2e-6` relative error), and inference/design outputs stay bit-identical (`0.000 A`) when gradients are off. See [`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own).
+
+### Changed
 - **`tt-bio dock` uses the fused edge kernel on Blackhole by default, and its accuracy is graded on PoseBusters.**
   The score network's convolutions run about 3.6x faster per diffusion step (0.91 s to about 0.25 s, 10 poses, one
   Blackhole chip at 1350 MHz); the torsion head and the confidence network keep the fp32 form, and Wormhole is
