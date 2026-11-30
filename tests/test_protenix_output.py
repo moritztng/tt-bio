@@ -86,7 +86,8 @@ class _LogitStub:
             for c in confs:
                 c.update(pae_logits=torch.randn(nt, nt, 64, generator=g), pde_logits=torch.randn(nt, nt, 64, generator=g),
                          plddt_logits=torch.randn(na, 50, generator=g), contact_probs=contact)
-        return [torch.randn(na, 3, generator=g) * 10 for _ in range(n_sample)], confs
+        coords = [torch.randn(na, 3, generator=g) * 10 for _ in range(n_sample)]
+        return coords, ((lambda: confs) if _kw.get("confidence_later") else confs)
 
 
 @pytest.mark.parametrize("model", ["mol1", "opendde"])
