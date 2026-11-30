@@ -12,8 +12,16 @@
 #   psig  t5fa5509e63         "--batch 4" +trimul_t2_psig
 #   fx    tb80f6d2c64         "--batch 4 --lane-width 1"  the HiFi2 hang fix at b1 (rfn-grade2)
 #   fxb4  tb80f6d2c64         "--batch 4"                 the fix on top of L1
-# ROW names the dir under ~/spd and the queue prefix; a cell is idempotent (exits 0 on `done`), so
-# a JapanFold recall requeue does not double-append to runs.jsonl.
+#   mfx    t457498adbd-fx     "--batch 4"                 main with L1, merged with the fix branch
+#   mainb4 tb2938a23b2        "--batch 4"                 main itself after the fix landed
+#   wstack   t59322df176      "--batch 4 --lane-width 1"  the Wormhole default candidate (L1 + fix +
+#   wstackb4 t59322df176      "--batch 4"                 trimul_t1_fgmask + trimul_t2_psig in the set)
+#   main2    t3a0c4e0b18      "--batch 4 --lane-width 1"  main with the stack landed
+#   main2b4  t3a0c4e0b18      "--batch 4"
+# ROW names the dir under ~/spd and the queue prefix. A cell is idempotent: it exits 0 on `done`
+# and otherwise starts from an empty out dir, because a JapanFold recall can stop a run between
+# staging a CIF and linking it, and the requeued run then dies on the leftover (mfx-b, 11-30).
+# PARTS="b:1100" requeues one half.
 set -eu
 arm=$1 tree=$2 width=$3 lev=${4:+TT_BIO_LEVERS=$4 }
 BOX=${BOX:-ubuntu@172.16.102.108}
@@ -29,7 +37,7 @@ ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/out ~/$R/leases
   ln -sfn ~/spd/spd-orchestrator/run_cell.sh ~/$R/run_cell.sh
   test -f $tree/perf/rfd4/fair/run.py && test -f $SPEC"
 
-for part in a:1000 b:1100; do
+for part in ${PARTS:-a:1000 b:1100}; do
   name=$arm-${part%:*} seed=${part#*:}
   cat > /tmp/$ROW-$name.sh <<CELL
 # $ROW: RFD4 336 quality arm $name ($width), seed base $seed
@@ -38,6 +46,7 @@ for part in a:1000 b:1100; do
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 O=\$HOME/$R/out/$name
 [ -f \$O/done ] && exit 0
+rm -rf \$O
 T=$tree
 TREE=\$T bash \$HOME/$R/run_cell.sh \$CHIP \$O/cell 1500 -- \\
   env TT_BIO_CACHE=$CACHE BOLTZ_CACHE=$CACHE HF_HOME=$CACHE/huggingface ${lev}\\

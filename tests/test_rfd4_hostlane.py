@@ -150,8 +150,8 @@ def test_the_insertion_head_runs_once_per_design(case, n_designs, width):
 
 @needs_bundle
 def test_the_pair_constant_is_kept_for_the_next_design_of_the_same_input(case):
-    """`PairSplit.constant` hands a second design of the same features the first one's constant, the tensors a
-    fresh build gives bit for bit, and builds again for any other input, a NaN coordinate included."""
+    """`PairSplit.constant` hands a second design of the same constant features the first one's constant, the
+    tensors a fresh build gives bit for bit, and builds again when a feature it reads differs."""
     from tt_bio.rfd4.pair import _snapshot
 
     glue, batch = case
@@ -163,18 +163,21 @@ def test_the_pair_constant_is_kept_for_the_next_design_of_the_same_input(case):
     fresh = split._build_constant(batch)
     assert torch.equal(first.proj, fresh.proj) and torch.equal(first.scales, fresh.scales)
 
+    # a design on another seed: featurization moves features the constant never reads
+    reseeded = _snapshot(batch)
+    reseeded["condition_InternalCoordinate_1_atom"] = reseeded["condition_InternalCoordinate_1_atom"] + 1
+    assert split.constant(reseeded) is first
+
     other = _snapshot(batch)
-    key = next(k for k, v in other.items() if torch.is_tensor(v) and v.is_floating_point() and v.numel())
-    other[key].view(-1)[0] = float("nan")
+    other["token_bond_path_length"][0, 0, 1] += 1
     rebuilt = split.constant(other)
     assert rebuilt is not first
-    assert split.constant(_snapshot(other)) is rebuilt  # bitwise, so the NaN equals itself
+    assert split.constant(_snapshot(other)) is rebuilt
 
     # the caller editing its batch in place after the build must not pass for the kept input
     mine = _snapshot(batch)
     kept = split.constant(mine)
-    index = next(k for k, v in mine.items() if torch.is_tensor(v) and v.dtype == torch.long and v.numel())
-    mine[index].view(-1)[0] += 1
+    mine["molecule_iid"].view(-1)[0] += 1
     assert split.constant(mine) is not kept
 
 

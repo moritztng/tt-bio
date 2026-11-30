@@ -1,6 +1,6 @@
 """The host half of one RFD4 design, card-free: every step's glue and sampler work with the trunk stubbed.
 
-    python perf/rfd4/e2e/host_step.py --spec <spec.yaml> --weights <bundle> [--designs 2] [--out x.jsonl]
+    python perf/rfd4/e2e/host_step.py --spec <spec.yaml> --weights <bundle> [--designs 2] [--batch 32] [--out x.jsonl]
 
 The trunk is replaced by a stub that returns a fixed `s`, so what is timed is exactly the host
 work the device path does around a trunk call (pair-on-card form: the host sends bins, scales and
@@ -34,10 +34,15 @@ def main():
     ap.add_argument("--spec", required=True)
     ap.add_argument("--weights", required=True)
     ap.add_argument("--designs", type=int, default=2, help="the first is a warm-up")
+    ap.add_argument("--batch", type=int, default=1, help="designs a trunk call (one lane of a gate cell)")
+    ap.add_argument("--threads", type=int, help="torch host threads; default torch's own")
+    ap.add_argument("--no-plan", action="store_true", help="every readout on every step, as before the plan")
     ap.add_argument("--out")
     ap.add_argument("--profile", help="cProfile the last design's loop and write its pstats here")
     a = ap.parse_args()
 
+    if a.threads:
+        torch.set_num_threads(a.threads)
     from tt_bio import rfd4
     from tt_bio._vendor.rfd4_prep._cif.model_masks import compute_flow_emit_masks
     from tt_bio.rfd4 import engine as E, network as N, sampler as S
@@ -87,7 +92,8 @@ def main():
     rows = []
     for i in range(a.designs):
         acc.clear()
-        net = N.FlowNetwork(glue, StubTrunk(), batch)
+        # with the plan, as the engine builds it: the insertion head runs on the last step only
+        net = N.FlowNetwork(glue, StubTrunk(), batch, plan=None if a.no_plan else S.step_plan(spec))
         for stage in ("prepare", "launch", "finish"):
             setattr(net, stage, timed(f"{stage}_total_s", getattr(net, stage)))
         load0 = os.getloadavg()[0]
@@ -97,7 +103,7 @@ def main():
             prof = cProfile.Profile()
             prof.enable()
         t0 = time.perf_counter()
-        out = S.generate(spec, net, n_designs=1, n_tokens=n, seed=i, rng_mode="per_design",
+        out = S.generate(spec, net, n_designs=a.batch, n_tokens=n, seed=i, rng_mode="per_design",
                          emit_masks=compute_flow_emit_masks(batch), groups=E._groups(batch),
                          coord_cond_mask=batch.get("coord_cond_mask"))
         loop_s = time.perf_counter() - t0
@@ -107,11 +113,11 @@ def main():
         # The CIF writer on a stand-in output with the real shapes (CA at the sampled positions).
         o = Out()
         o.coords_nm = torch.zeros(1, n, 37, 3)
-        o.coords_nm[:, :, 1] = out.x["bb_ca"]
+        o.coords_nm[:, :, 1] = out.x["bb_ca"][:1]
         o.residue_type = torch.zeros(1, n, dtype=torch.long)
         o.atom_mask = torch.zeros(1, n, 37, dtype=torch.bool)
         o.atom_mask[:, :, :4] = True
-        o.insertion_logits = out.insertion_logits
+        o.insertion_logits = out.insertion_logits[:1]
         t1 = time.perf_counter()
         try:
             rfd4.write_design(o, features, atom_array, tmp / f"d{i}.cif")
@@ -121,7 +127,7 @@ def main():
             print("write skipped:", exc, file=sys.stderr)
         pieces = {k: round(v, 3) for k, v in sorted(acc.items())}
         sampler_s = loop_s - acc["prepare_total_s"] - acc["launch_total_s"] - acc["finish_total_s"]
-        rec = {"size": n, "design": i, "kind": "warmup" if i == 0 else "warm", "steps": spec.nsteps,
+        rec = {"size": n, "batch": a.batch, "design": i, "kind": "warmup" if i == 0 else "warm", "steps": spec.nsteps,
                "loop_s": round(loop_s, 3), **pieces, "sampler_s": round(sampler_s, 3),
                "x_independent_s": round(acc["cond_s"] + acc["pair_mod_s"], 3),
                "featurize_s": round(featurize_s, 3), "write_s": None if write_s is None else round(write_s, 3),
