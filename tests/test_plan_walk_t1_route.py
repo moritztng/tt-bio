@@ -1,4 +1,4 @@
-"""T1's route over every 32-token bucket, per served model: never over a quarter of the part's DRAM, and never
+"""T1's route over every 32-token bucket, per served model: never over its share of the part's DRAM, and never
 declined on the chunking threshold below the ladder top (1536 tokens).
 
 Until 2026-11-30 the Wormhole threshold sat at 1088 tokens, so every model declined T1 on "chunking" from 1120 whatever
@@ -28,13 +28,13 @@ def test_every_served_model_has_a_row():
 
 @pytest.mark.parametrize("part", ["wh", "bh"])
 @pytest.mark.parametrize("row", T1_ROWS)
-def test_t1_never_routes_over_a_quarter_of_dram(part, row):
+def test_t1_never_routes_over_its_dram_share(part, row):
     with PW.part(part) as p:
         fn, _ = PW.PLANNERS[row]
         for n in range(64, 2048 + 1, 32):
             plan, _, declines = fn(n)
             if not declines:
-                assert 3 * C_Z[row] * n * n * 2 <= p["dram"] // 4, (n, plan)
+                assert 3 * C_Z[row] * n * n * 2 <= p["dram"] // T.T1_DRAM_DEN, (n, plan)
 
 
 def test_both_parts_keep_the_pair_unchunked_to_1536():
@@ -50,3 +50,13 @@ def test_only_the_byte_cap_declines_t1_up_to_the_ladder_top(part, row):
         fn, top = PW.PLANNERS[row]
         for n in range(64, top + 1, 32):
             assert "chunking" not in fn(n)[0], n
+
+
+# The rule's whole point, read off the WH falsifier: c_z 256 and c_z 128 keep T1 to the ladder top on both parts, and on
+# Blackhole every served model does.
+@pytest.mark.parametrize("part,row", [(p, r) for p in ("wh", "bh") for r in T1_ROWS
+                                      if p == "bh" or C_Z[r] <= 256])
+def test_t1_serves_to_the_ladder_top(part, row):
+    with PW.part(part):
+        fn, top = PW.PLANNERS[row]
+        assert not [n for n in range(1120, top + 1, 32) if fn(n)[2]]
