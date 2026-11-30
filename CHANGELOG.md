@@ -6,6 +6,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **RFD4-Proteina runs more designs per call from 224 to 512 tokens, 1.04x to 1.12x faster a design on
+  Blackhole.** The default batch is now the widest the triangle multiplication takes on its fused kernel (9 at
+  256 tokens, was 4; 4 at 384, was 1; 2 at 512, was 1). Paired on one p300c chip at about 1240 MHz: 256 tokens
+  1.042x, 320 1.071x, 384 1.120x, 512 1.048x; one Wormhole chip at 1000 MHz 1.016x at 256. A design can differ
+  from the same seed run at another width by about a seed change and passes the binder accuracy grade.
 - **DiffDock-L docking is now part of the release gate.** Leg `diffdock-pb2` docks two PoseBusters complexes
   on a Blackhole card at four seeds with the default recipe and compares each ten-pose set with upstream
   DiffDock-L's poses for the same complexes. It passes while the card's poses are no further from upstream's
