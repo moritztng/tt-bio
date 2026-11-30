@@ -62,7 +62,8 @@ Each design is first built into an annotated CIF under `<out_dir>/inputs/`. That
 model's actual input, and it is kept rather than hidden in a temp directory because a design that
 comes out wrong is almost always a selection that matched the wrong atoms, which is visible there
 and nowhere else. Designs land beside it as `<design-id>_generated.cif`, in the input structure's
-own frame, so they open alongside your target.
+own frame, so they open alongside your target. A design is never overwritten: a run on one card whose output directory
+already holds one of its designs stops before it starts and names the file.
 
 An annotated CIF you already have (one from an earlier run, or one written by upstream) is an input
 on its own:
