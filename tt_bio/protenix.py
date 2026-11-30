@@ -2483,11 +2483,12 @@ class DiffusionModule(_KeyedWeights):
         # dit_gres: with the gates hoisted, both gated residuals run in their projection's epilogue (mm_gres), the
         # attention's through apb's gres, the transition's here; where it declines the addcmul below serves.
         gres = wide is not None and _T.lever("dit_gres")
+        gate16 = wide is not None and wide[2].dtype != a_t.dtype   # dit_lean: only mm_gres reads a bf16 gate
         ckc_b = lp.ckc if lp else ckc
         k1_b = lp.k1 if lp else bool(getattr(ckc, "fp32_dest_acc_en", False))
 
         def gated(x, y, j, wk, bk):
-            out = _T._win_addcmul(x, y, W(wide[2], j)) if wide else None
+            out = _T._win_addcmul(x, y, W(wide[2], j)) if wide and not gate16 else None
             if out is None and _T.lever("dit_mod16") and x.dtype == ttnn.bfloat16:
                 g = ttnn.sigmoid(linb(s_t, wk, bk))
                 out = ttnn.addcmul(x, y, g, value=1.0)
@@ -2534,9 +2535,10 @@ class DiffusionModule(_KeyedWeights):
         dt = s_t.dtype
         ckc = self._dit_ckc
         s_hat = ttnn.layer_norm(s_t, epsilon=1e-5, compute_kernel_config=ckc)
-        lin = lambda x, w, b=None, act=None: ttnn.linear(  # noqa: E731
-            x, w, bias=b, activation=act, compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN)
+        lin = lambda x, w, b=None, act=None, dt=None: ttnn.linear(  # noqa: E731
+            x, w, bias=b, activation=act, compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN, dtype=dt)
         sig = _T.mm_sigmoid(ckc)
+        gate_dt = dt
         if _T.lever("dit_shoist_mm") and sig == "sigmoid":
             # ttnn.linear's own schedule reads these [N, 384] x [384, 36864] at ~57 GB/s; a 2 x 16 tile block per core
             # runs 2.2x (fp32) / 2.0x (bf16) faster at the same fidelity and the same float64 error (shm2, WH). K block 1
@@ -2545,10 +2547,12 @@ class DiffusionModule(_KeyedWeights):
             cfg = ttnn.MinimalMatmulConfig(M_block_size=2, K_block_size=1,
                                            N_block_size=16, subblock_h=1, subblock_w=4,
                                            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
-            lin = lambda x, w, b=None, act=None: ttnn.experimental.minimal_matmul(  # noqa: E731
+            lin = lambda x, w, b=None, act=None, dt=dt: ttnn.experimental.minimal_matmul(  # noqa: E731
                 x, w, bias_tensor=b, compute_kernel_config=ckc, dtype=dt, config=cfg,
                 fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID) if act else None)
-        out = (lin(s_hat, w_sc, b_sc, sig), lin(s_hat, w_sb), lin(s_t, w_g, b_g, sig))
+            if _T.lever("dit_lean") and _T.lever("dit_gres") and not _T.is_wormhole():
+                gate_dt = ttnn.bfloat16   # the gates' only readers are then mm_gres's two epilogues
+        out = (lin(s_hat, w_sc, b_sc, sig), lin(s_hat, w_sb), lin(s_t, w_g, b_g, sig, gate_dt))
         ttnn.deallocate(s_hat)
         return out
 
