@@ -10,6 +10,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   on a Blackhole card at four seeds with the default recipe and compares each ten-pose set with upstream
   DiffDock-L's poses for the same complexes. It passes while the card's poses are no further from upstream's
   than upstream's own seeds are from each other. See `docs/implementation-parity.md`.
+- **An RFD4-Proteina design keeps its speed on a busy host.** The host work between trunk calls now runs on
+  the card's share of the CPUs (cores divided by cards on the machine) instead of a thread for every core.
+  With other jobs on a 16-core, four-card Blackhole box a 512-token design took 22.8 to 31.3 s before and
+  21.0 to 21.6 s on four threads or fewer (AICLK 1256 to 1306 MHz median). Designs are identical; a served
+  worker already ran this way.
 - **RFD4-Proteina builds its initial pair about four times faster on the card.** The gather of the distance-bin
   rows now runs as memory reads instead of a copy loop, about 0.42 s less per design at 352 tokens on one Wormhole
   chip at 1000 MHz (24.46 s to 24.05 s). Designs are bit-identical on Wormhole and Blackhole.
