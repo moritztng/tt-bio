@@ -55,6 +55,8 @@ def test_the_leg_is_registered_everywhere_the_page_reads():
     assert any(leg.id.startswith(p) for p in gp.LEGS["diffdock"])
 
 
+@pytest.mark.skipif(importlib.util.find_spec("spyrmsd") is None,
+                    reason="spyrmsd not installed (tt-bio[eval])")
 def test_the_ensemble_statistic_is_symmetric_and_zero_on_a_set_against_itself():
     """The bar is read by this one function on both sides, so its two properties matter: it is
     symmetric, and a set compared with itself reads 0 (anything else would be a floor of its own).
