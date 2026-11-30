@@ -45,7 +45,7 @@ def bucket(dev, S, H, D, top, extra, iters, acc_rows):
     arms = {"served": lambda: T._tri_att_sdpa_at(q, k, v, bias, scale)}
     for tag, padded in (("div", False), ("pad", True)):
         pairs = list(TS.fused_pairs(S, H, D, cores, bias.dtype, padded=padded)[:top])
-        pairs += [(a, b) for a, b in extra if (S % a or S % b) == padded and (a, b) not in pairs]
+        pairs += [(a, b) for a, b in extra if a <= S and b <= S and bool(S % a or S % b) == padded and (a, b) not in pairs]
         for qc, kc in pairs:
             arms[f"{tag}:q{qc}k{kc}"] = fused(qc, kc, padded)
     res = {n: {"ms": []} for n in arms}
