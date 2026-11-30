@@ -31,6 +31,11 @@
 #ifndef T1SPLIT
 #define T1SPLIT 0
 #endif
+// T1GMASK (trimul_tail.t1_fgate with a mask): the gather folds the 0/1 pair mask into `a` (gather.hpp GM) from the
+// unit's mask tile, read into c_28.
+#ifndef T1GMASK
+#define T1GMASK 0
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "gather.hpp"
 #include "unit.hpp"
@@ -58,6 +63,12 @@ void kernel_main() {
     const auto oxn = TensorAccessor(xn_args, get_common_arg_val<uint32_t>(3));
     constexpr uint32_t xo_cb = tt::CBIndex::c_20;
 #endif
+#if T1GMASK
+    static_assert(!T1XOUT, "T1GMASK: one channel group");
+    constexpr auto m_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
+    const auto mk = TensorAccessor(m_args, get_common_arg_val<uint32_t>(3));
+    const uint32_t mscratch = get_write_ptr(tt::CBIndex::c_28);
+#endif
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t nunits = get_arg_val<uint32_t>(1);
 
@@ -68,7 +79,7 @@ void kernel_main() {
     constexpr uint32_t SS = St * St;
     constexpr uint32_t S = St * 32;
     constexpr uint32_t TB = t1_gather::TB;
-    t1_gather::Gather<NB, IL, ABL, T1B8> gather;
+    t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
     gather.init(stage_cb, tt::CBIndex::c_26);
 
     for (uint32_t u = u0; u < u0 + nunits; ++u) {
@@ -99,10 +110,15 @@ void kernel_main() {
                 cb_pop_front(go_cb, NG);
             }
         }
+#if T1GMASK
+        noc_async_read_page((b * St + xt) * St + yt, mk, mscratch);
+        noc_async_read_barrier();
+        gather.mask(mscratch, h * IL);
+#endif
         for (uint32_t q = Q0 + T1SPLIT; q < Q0 + QN; q += 1 + T1SPLIT) {
             const uint32_t page = (b * CT + (q < CT ? q : q - CT)) * 32 * SS + cube;
             const uint32_t slot = (q - Q0) / (1 + T1SPLIT);
-            if (q < CT) gather.tile(out_cb, oa, page, h * IL, SS, slot);
+            if (q < CT) gather.tile(out_cb, oa, page, h * IL, SS, slot, true);
             else gather.tile(out_cb, ob, page, h * IL, SS, slot);
         }
     }

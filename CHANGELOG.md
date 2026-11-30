@@ -6,6 +6,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **A fleet design run batches its designs instead of queueing them, and `tt-bio design` takes `--chips N`.**
+  An RFD4-Proteina or PXDesign run on a controller is cut by the cards it was given (`--chips`, else the workers
+  online), and a card batches the designs the run has no card for. RFD4 designs of up to 181 tokens share a card
+  even when others are free, four to a card at 128 tokens: four take 14.7 s on a Wormhole chip against 10.8 s for
+  one. No RFD4 job is longer than four batches, so a long run hands its cards back between jobs. A batched design
+  is not bit-identical to the same design run alone. See `docs/rfd4-design.md`.
 - **Batched RFD4-Proteina designs are 1.29x faster on Wormhole.** At batch sizes above one the triangle
   contraction fell back to `ttnn.matmul`; it now runs on the same L1-resident kernel a single design uses. Four
   336-token designs on one Wormhole chip at 1000 MHz take 23.3 s each instead of 30.1 s, so a batch of four is
@@ -17,6 +23,15 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   336-token design costs 0.3 % more (26.92 to 26.99 s at 1000 MHz). RFD4 designs on Wormhole, single and
   batched, differ from 0.49.0's for the same seed and pass the design quality gate against it (32 designs a
   side). Blackhole is unchanged.
+- **RFD4-Proteina designs whose length is not a multiple of 32 are about 1.5 % faster on Wormhole.** A padded
+  design now runs the same fused triangle gate an unpadded one does (lever `trimul_t1_fgmask`, on by default for
+  RFD4-Proteina on Wormhole). A 336-token design on one Wormhole chip at 1000 MHz drops from 27.75 to 27.32 s.
+  Such designs can differ from 0.49.0's for the same seed; the design quality grade passes.
+- **RFD4-Proteina's triangle update is about 3 % faster a design on Wormhole.** The gate sigmoid of the triangle
+  tail runs beside the projection instead of after it (lever `trimul_t2_psig`, on by default for RFD4-Proteina on
+  Wormhole). Four 336-token designs on one Wormhole chip at 1000 MHz drop from 23.25 to 22.52 s each. Designs can
+  differ from 0.49.0's for the same seed; with the entry above it passes the design quality grade as one set, 32
+  designs a side at batch 1 and batch 4. Boltz-2 and Protenix-v2 folds are bit-identical.
 - **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
   value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
   on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
@@ -32,9 +47,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   engine now reports it to the controller, so a design shard no longer lands on a card that has to rebuild the
   engine first (2.9 to 7.9 s on a Wormhole chip). `metrics.json` rows split that build (`load_s`) from the design
   (`runtime_s`) and name the card (`chip`) and controller job (`job`).
-- **RFD4-Proteina designs after the first against the same input skip rebuilding the pair constant.** Its host
-  projection and card copy are kept for the next design while the input is bit-identical, about 0.5 s less per
-  design at 352 tokens on one Wormhole chip at 1000 MHz (25.00 s to 24.45 s). Designs are unchanged.
+- **RFD4-Proteina designs after the first against the same target skip rebuilding the pair constant.** Its host
+  projection and card copy are kept for the next design while the features it is built from are bit-identical,
+  on any seed, about 0.5 s less per design at 352 tokens on one Wormhole chip at 1000 MHz (25.00 s to 24.45 s,
+  read on a repeated seed). Designs are unchanged.
 - **`tt-bio dock` keeps a ligand's whole reverse diffusion on the card, and the confidence network joins the fused kernel on Blackhole.**
   A ligand in a 64-ligand screen against one receptor takes about 19 s on one Blackhole chip (1350 MHz, 10 poses),
   where it took about 25 s. Top pose within 2 A of the crystal ligand on the 85-complex PoseBusters subset: 24.7 %,
@@ -43,6 +59,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   previous default on Blackhole for the same seed.
 
 ### Fixed
+- **A fleet RFD4-Proteina run lists its designs in run order.** The returned rows and `metrics.json` followed
+  the order the cards finished, so the same run could list its designs differently from one time to the next.
 - **A concatenation below rank 4 no longer picks up another call's cached program.** ttnn 0.68 could hand a
   rank-2 concatenation the program of a rank-4 one at the same `dim` (or the reverse), and whichever ran second
   in a process returned wrong values. TT-Bio now lifts such parts to rank 4 itself, at the real axis. No served
