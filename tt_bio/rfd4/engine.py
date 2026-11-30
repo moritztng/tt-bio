@@ -81,15 +81,22 @@ class DesignOutput:
         return hashlib.sha256("".join(self.digests()).encode()).hexdigest()
 
 
+#: The bytes T1, the trimul's fused in-projection, may write in one call (`tenstorrent._TRIMUL_INPROJ_FUSED_BYTES`),
+#: and what one design costs it a pair row: a and b (256 hidden channels each) and g_out (c_z 384), bf16.
+T1_BUDGET_BYTES = 1024 * 2 ** 20
+T1_BYTES_PER_PAIR_ROW = (2 * 256 + 384) * 2
+
+
 def auto_width(n_tokens: int) -> int:
-    """The default sample width at `n_tokens`: the most designs whose pair rows together fit in one 512-token
-    design's, twice that below 256 tokens, and at most 16, the widest graded (128 tokens). That is 10 at 224, 4 at
-    256, 1 from 363. The trunk's triangle multiplication takes such a batch as one call on the 512-token route
-    (`pair_batch`): at 128 tokens a design costs 2.27 s at width 16 against 4.86 s alone (p300c, ~1330 MHz). Below
-    256 a call still pays per launch, so the doubled budget buys 1.056x a design at 224 and 1.024x at 192; from 384
-    a wider call is slower (traced trunk, p300c, 1275-1350 MHz). A width DRAM refuses narrows by itself."""
-    n = max(1, int(n_tokens))
-    return min(16, max(1, 512 ** 2 * (2 if n < 256 else 1) // n ** 2))
+    """The default sample width at `n_tokens`: the most designs whose T1 outputs fit T1's byte budget, at most 16,
+    the widest graded (128 tokens). That is 16 to 192 tokens, 9 at 256, 5 at 320, 2 at 512, 1 from 545. The trunk
+    takes the batch as one triangle call (`pair_batch`); a wider batch would fall off T1 onto the channel loop, the
+    slow path at every size. Up to that bound wider is faster on Blackhole, in whole designs, paired: 256 tokens at
+    8 against 4 1.042x, 320 at 5 against 2 1.071x, 352 at 4 against 2 1.072x (p300c, ~1240 MHz). The width does not
+    change a design's numerics: with the a / b dtype held, 256 tokens at 8 and at 4 give the same digests. A width
+    DRAM refuses narrows by itself."""
+    n = -(-max(1, int(n_tokens)) // 32) * 32
+    return min(16, max(1, T1_BUDGET_BYTES // (T1_BYTES_PER_PAIR_ROW * n * n)))
 
 
 def job_batch(n_tokens: int) -> tuple[int, int]:
@@ -103,8 +110,7 @@ def job_batch(n_tokens: int) -> tuple[int, int]:
     wider batch buys little (1.14x at 256 for 4, 1.07x at 352) and costs the run its other chips, so a job
     only batches the designs the fleet has no chip for.
 
-    The cap is four `auto_width` batches, which run as lanes of one trajectory and hold a chip about as long
-    at every size (four lanes of 512-token pair rows, 200 s on Wormhole).
+    The cap is four `auto_width` batches, which run as lanes of one trajectory.
     """
     n = max(1, int(n_tokens))
     return max(1, 256 ** 2 // n ** 2), 4 * auto_width(n)
