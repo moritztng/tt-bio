@@ -69,7 +69,7 @@ accuracy (does the fold match the native structure) is out of scope.
 | DiffDock-L | 7BJJ_TVW (PoseBusters), 10 heavy atoms, rigid ligand | PASS | Default recipe, ten poses a seed. The median over four card seeds of the card ensemble's distance to upstream's four seed ensembles is 0.473 A against a 0.548 A floor (0.86x); the floor is upstream's own worst seed read the same way against its other three. Rank-1 to crystal, median of four seeds: 1.58 A, upstream 0.50 A (reported, not gated) |
 | DiffDock-L | 7NB4_U6Q (PoseBusters), 31 heavy atoms, 7 rotatable bonds | PASS | Same statistic: 3.188 A against a 3.289 A floor (0.97x). Rank-1 to crystal 4.09 A, upstream 3.36 A. Upstream does not dock this complex within 2 A either, so the leg checks that the card's poses fall where upstream's do. The accuracy claim is the 424-complex PoseBusters grade in `docs/docking.md` |
 
-**Tally: 37 PASS, 7 PASS-caveated, 2 GAP-evidenced.** The two GAP-evidenced legs are
+**Tally: 38 PASS, 7 PASS-caveated, 2 GAP-evidenced.** The two GAP-evidenced legs are
 `boltz2-9ncy-nomsa`, root-caused in [the details](implementation-parity-details.md#envelope-gate-history-and-root-causes), and `af2ig-trunk-device`, a
 measured bfloat16 floor the leg gates as such. Rows that read "GAP-evidenced under the envelope
 gate" pass the legacy R/D/X test and fail the tighter envelope test described below; each has its
