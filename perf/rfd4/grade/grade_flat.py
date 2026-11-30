@@ -6,7 +6,7 @@
 Same two instruments and the same bar as grade_wh.py, which it imports: design k of an arm pairs
 with design k of the reference (designs.py draws per_design noise from one seed at every width),
 and the population goes through `quality.py grade --feature binder`. designs.py records no
-digests, so "identical" here is the CIF bytes.
+digests, so "identical" here is the CIF bytes without the `_entry.` header (author, date, time).
 """
 from __future__ import annotations
 
@@ -28,6 +28,10 @@ def pull(work: pathlib.Path, name, remote):
     cifs = {int(f.stem.rsplit("_d", 1)[1]): f for f in d.glob("*_d*.cif")}
     rows = json.loads((d / "designs.json").read_text()) if (d / "designs.json").exists() else []
     return cifs, [r for r in rows if r.get("kind") == "timed"]
+
+
+def body(cif):
+    return [l for l in cif.read_text().splitlines()[1:] if not l.startswith("_entry.")]
 
 
 def spec(s):
@@ -60,7 +64,7 @@ def main():
                              "identity": round(g["pair"]["sequence_identity"], 4),
                              "identity_floor": round(g["floor"]["sequence_identity"], 4)})
         r, fl = [x["rmsd_a"] for x in rows], [x["seed_floor_a"] for x in rows]
-        same = sum(ac[k].read_bytes() == rc[k].read_bytes() for k in ks)
+        same = sum(body(ac[k]) == body(rc[k]) for k in ks)
         entry = {"sha": sha, "n_designs": len(ks), "cif_identical": f"{same}/{len(ks)}",
                  "rmsd_median_a": round(st.median(r), 3), "rmsd_max_a": round(max(r), 3),
                  "seed_floor_median_a": round(st.median(fl), 3),
