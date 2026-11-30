@@ -6,6 +6,9 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Large folds keep the fused triangle-multiplication kernel up to 1536 tokens.** Its outputs may now use a third of the
+  chip's memory on every model, replacing three per-model levers (`trimul_t1_2g`, `trimul_t1_3g`, `trimul_t1_part`).
+  On a Wormhole chip at 1536 tokens a Protenix-v2 fold goes 293 -> 215 s and Boltz-2 233 -> 144 s.
 - **Wormhole folds of 1120 to 1536 tokens are faster.** The pair stack now runs unchunked up to 1536 tokens on a
   12 GiB chip, as it already did on Blackhole. Warm folds at 1000 MHz, 3 recycles, 1 sample: Protenix-v2 211.7 s to
   136.1 s at 1280 tokens and 283.9 s to 186.7 s at 1408, Boltz-2 286.1 s to 231.3 s at 1536, OpenDDE 511.7 s to
