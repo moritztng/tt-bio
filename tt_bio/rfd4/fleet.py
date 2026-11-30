@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import base64
 import json
-import time
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +68,9 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
     it defaults to the workers online right now. A local pool passes its card count, because a
     worker that is still opening its chip is not online yet and would otherwise get no designs.
 
-    A row is ``{"cif", "name", "example_id", "tokens", "runtime_s"}``. The CIFs land under
+    A row is ``{"cif", "name", "example_id", "tokens", "runtime_s", "load_s", "chip", "job"}``:
+    ``runtime_s`` is the design's job on its card, ``load_s`` what that card spent on the engine
+    before it, and ``job`` the controller job that made it. The CIFs land under
     ``out_dir`` exactly as the local path names them, and ``out_dir/metrics.json`` collects the
     rows, which is this fleet's answer to upstream's concatenated per-job metrics CSVs.
     """
@@ -111,7 +112,7 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
     failures: dict[str, str] = {}
     after, announced = 0, False
     while True:
-        snap = client.events(run_id, after)
+        snap = client.events(run_id, after, wait=0.5)
         for ev in snap.get("events", []):
             after = max(after, int(ev.get("seq", after)))
             if ev.get("event") == "start" and not announced:
@@ -135,7 +136,9 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
                         rows.append({"cif": str(out_dir / f"{one}_generated.cif"), "name": one,
                                      "example_id": row.get("example_id"),
                                      "tokens": row.get("tokens"),
-                                     "runtime_s": row.get("runtime_s")})
+                                     "runtime_s": row.get("runtime_s"),
+                                     "load_s": row.get("load_s"), "chip": row.get("chip"),
+                                     "job": row.get("id")})
                     if verbose:
                         print(f"[design:{name}] {len(names)} design(s) done "
                               f"({row.get('runtime_s', '?')}s)", flush=True)
@@ -147,7 +150,6 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
             return []
         if status in ("ok", "failed"):
             break
-        time.sleep(0.5)
 
     for name, err in failures.items():
         print(f"  ✗ {name}: {(err.splitlines() or ['failed'])[0]}", flush=True)

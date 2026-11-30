@@ -75,3 +75,55 @@ def test_a_row_subset_replaces_only_those_rows(tmp_path):
     prose = " ".join(d["design"][k] for k in ("cond", "note", "methods"))
     assert "RFD4-Proteina" in prose and "BindCraft 2" in prose
     assert "RFD4-Proteina" in d["scope"]["timed_region"]
+
+
+def vendor_block(scale):
+    """A vendor-published block in GPU-CELLS' shape, each cell `scale` times the fake measured arm."""
+    _, gpu = c2p.fake_cells()
+    return {"ref": "nim", "build": "Vendor build 9", "impl": "the vendor's build", "note": "theirs, not ours",
+            "summary": "the vendor's published timings",
+            "source": {"key": "vendor-table", "label": "Vendor table", "url": "https://example.com", "accessed":
+                       "1970-01-01", "detail": "published table"},
+            "cells": {g: {"s_per_design": gpu[g]["rfd4"]["arms"]["fake-arm"]["s_per_design"] * scale[g], "batch": 4,
+                          "when": "1970-01-01", "provenance": f"published by the vendor, {g}"} for g in c2p.GPUS}}
+
+
+def test_a_faster_vendor_published_build_replaces_our_measured_gpu_arms():
+    """The GPU at its best: regenerating a row cannot bring back our slower timing of the open release."""
+    tt, gpu = copy.deepcopy(c2p.fake_cells())
+    gpu["published"] = {"rfd4": vendor_block(dict.fromkeys(c2p.GPUS, 0.5))}
+    rows = dict((r["id"], r) for _, r in c2p.build(tt, gpu, {}))
+    cells = rows["rfd4"]["cells"]
+    assert all(cells[g]["ref"] == "nim" and cells[g]["provenance"] and "n" not in cells[g] for g in c2p.GPUS)
+    assert rows["rfd4"]["nvidia_impl"] == "the vendor's build" and rows["rfd4"]["note"] == "theirs, not ours"
+    assert all(c["ref"] == "stock" for k, c in rows["bindcraft2"]["cells"].items() if k != "p150a")
+    doc = json.loads((REPO / "site/data/perf-512aa.json").read_text())
+    c2p.place(doc, c2p.build(tt, gpu, {}), gpu["published"])
+    assert doc["sources"]["vendor-table"]["url"] == "https://example.com"
+    assert "the vendor's published timings" in doc["design"]["methods"]
+    assert doc["scope"]["timed_region"].count("RFD4-Proteina's Tenstorrent cell") == 1
+
+
+def test_a_slower_vendor_build_leaves_our_arms_and_a_split_verdict_is_refused():
+    tt, gpu = copy.deepcopy(c2p.fake_cells())
+    gpu["published"] = {"rfd4": vendor_block(dict.fromkeys(c2p.GPUS, 2.0))}
+    rows = dict((r["id"], r) for _, r in c2p.build(tt, gpu, {}))
+    assert all(rows["rfd4"]["cells"][g]["ref"] == "stock" for g in c2p.GPUS) and "note" not in rows["rfd4"]
+    gpu["published"] = {"rfd4": vendor_block({"h200": 0.5, "b200": 2.0, "a100": 0.5})}
+    with pytest.raises(SystemExit, match="one GPU protocol"):
+        c2p.build(tt, gpu, {})
+    gpu["published"] = {"rfd4": vendor_block(dict.fromkeys(c2p.GPUS, 0.5))}
+    del gpu["published"]["rfd4"]["cells"]["b200"]["provenance"]
+    with pytest.raises(SystemExit, match="provenance"):
+        c2p.build(tt, gpu, {})
+
+
+def test_the_published_rfd4_row_is_what_the_generator_writes():
+    """The page's RFD4-Proteina prose and the generator's agree, so a regeneration changes numbers only."""
+    doc = json.loads((REPO / "site/data/perf-512aa.json").read_text())
+    row = next(m for m in doc["design"]["models"] if m["id"] == "rfd4")
+    assert row["cells"]["b200"]["ref"] == "nim"
+    prose = c2p.design_prose({m["id"] for m in doc["design"]["models"]},
+                             {"rfd4": row["note"].split(", not our")[0].removeprefix("GPU figures are ")})
+    assert {k: doc["design"][k] for k in prose} == prose
+    assert doc["scope"]["timed_region"].endswith(c2p.TIMED_RFD4 + c2p.TIMED_RFD4_GPU[True])

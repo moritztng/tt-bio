@@ -136,7 +136,7 @@ def test_a_signal_between_leases_is_still_a_clean_stop(monkeypatch):
         try:
             # No run exists, so the worker is between leases. Signal it from inside
             # the lease call itself rather than from a timer, so there is no race.
-            def signal_instead_of_leasing(self, worker, batch_size):
+            def signal_instead_of_leasing(self, worker, batch_size, wait=0.0):
                 signal.raise_signal(signal.SIGINT)
                 raise AssertionError("the handler did not raise")
 
@@ -173,7 +173,7 @@ def test_each_job_reports_the_lease_it_held_before_its_clock(monkeypatch):
                          for i in (1, 2)]})["run_id"]
             real_lease, leases = ControllerClient.lease, []
 
-            def lease_twice_then_stop(self, worker, batch_size):
+            def lease_twice_then_stop(self, worker, batch_size, wait=0.0):
                 leases.append(1)
                 if len(leases) > 2:
                     signal.raise_signal(signal.SIGINT)

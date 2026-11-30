@@ -146,3 +146,42 @@ def test_the_insertion_head_runs_once_per_design(case, n_designs, width):
     lanes = len(range(0, n_designs, width or n_designs))
     assert len(base_calls) == 60 * lanes
     assert len(plan_calls) == lanes
+
+
+@needs_bundle
+def test_the_pair_constant_is_kept_for_the_next_design_of_the_same_input(case):
+    """`PairSplit.constant` hands a second design of the same features the first one's constant, the tensors a
+    fresh build gives bit for bit, and builds again for any other input, a NaN coordinate included."""
+    from tt_bio.rfd4.pair import _snapshot
+
+    glue, batch = case
+    split = glue.pair_split
+    split._kept = None
+    first = split.constant(batch)
+    again = split.constant(_snapshot(batch))  # a second job featurizes the same CIF into new tensors
+    assert again is first and split.kept is first
+    fresh = split._build_constant(batch)
+    assert torch.equal(first.proj, fresh.proj) and torch.equal(first.scales, fresh.scales)
+
+    other = _snapshot(batch)
+    key = next(k for k, v in other.items() if torch.is_tensor(v) and v.is_floating_point() and v.numel())
+    other[key].view(-1)[0] = float("nan")
+    rebuilt = split.constant(other)
+    assert rebuilt is not first
+    assert split.constant(_snapshot(other)) is rebuilt  # bitwise, so the NaN equals itself
+
+    # the caller editing its batch in place after the build must not pass for the kept input
+    mine = _snapshot(batch)
+    kept = split.constant(mine)
+    index = next(k for k, v in mine.items() if torch.is_tensor(v) and v.dtype == torch.long and v.numel())
+    mine[index].view(-1)[0] += 1
+    assert split.constant(mine) is not kept
+
+
+@needs_bundle
+def test_a_constant_over_the_keep_budget_is_not_held(case, monkeypatch):
+    glue, batch = case
+    split = glue.pair_split
+    split._kept = None
+    monkeypatch.setattr(type(split), "KEEP_BYTES", 0)
+    assert split.constant(batch) is not split.constant(batch) and split.kept is None

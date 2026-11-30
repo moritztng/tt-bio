@@ -136,7 +136,7 @@ if A["kind"] == "galaxy":
         out["healthy"] = len([n for n in os.listdir("/dev/tenstorrent") if n.isdigit()]) - bad
     q = [os.path.basename(f) for f in glob.glob(P + "/queue/*.sh")]
     out["queued"] = sum(1 for n in q if n[0] in "012345678")
-    out["qprio"] = [sum(1 for n in q if n[0] == str(d)) for d in range(9)]
+    out["qprio"] = [sum(1 for n in q if n[0] == str(d)) for d in range(10)]
     out["paused"] = os.path.exists(P + "/PAUSE") or not A.get("lend") and os.path.exists(P + "/RETURNED")
     # the agent lends only while its pool holds queued work (lend/want), so a lend box with an empty pool reads 0 chips
     # and the feed never gave it any: 11-23 .107/.108/.110 lent nothing for 3 h while .111 held 149 queued and ~170
@@ -198,7 +198,7 @@ else:
             out["arc"].append({"card": c, "at": int(b.rsplit(".", 1)[1]), "result": open(b + ".result").read().strip()})
         elif os.path.exists("/proc/" + open(f).read().strip()):
             out["arc_busy"].append(c)
-    out["healthy"] = len(cards); out["cards"] = cards; queued = 0; held = set(); out["qprio"] = [0] * 9
+    out["healthy"] = len(cards); out["cards"] = cards; queued = 0; held = set(); out["qprio"] = [0] * 10
     # an ended job older than a day was accounted long ago (the feed reads every 10 min); tailing every one of them
     # each tick timed the qb2 probe out at 120 s on 10-25 with 3357 records, and the box got no work. Archive them.
     JA = H + "/spd/feed/archive/" + time.strftime("%Y%m%d") + "/jobs"
@@ -875,7 +875,7 @@ def main(argv=None):
     weight = lambda k: min(1.0, max(0.1, est[exp(k)] / TICK_S)) if exp(k) in est else 1.0
     key_of = {L["name"]: k for k, L in ledger.items() if L.get("name")}
     slot = lambda n, p: p if st[n].get("qprio") else 0
-    qp = {n: list(s.get("qprio") or [s["queued"]] + [0] * 8) for n, s in st.items()}
+    qp = {n: list(s.get("qprio") or [s["queued"]] + [0] * 9) for n, s in st.items()}
     for n, s in st.items():
         for m, j in s.get("jobs", {}).items():
             if j["state"] == "queued" and m in key_of and m[0].isdigit():
