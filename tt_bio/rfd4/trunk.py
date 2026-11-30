@@ -811,13 +811,17 @@ NORMAL_LEVERS = frozenset({"trimul_t1", "pair_mm", "pair_mm_tr", "transition_b8"
                            "trimul_bres", "trimul_bres_hifi2", "pair_bf16z",
                            "pair_tail_cm", "trimul_t1b8", "pair_batch", "pair_block_hifi2",
                            "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
-                           "tok_recycle_mm", "dit_sigf32", "tok_w8", "mask_at_mix", "trimul_sig6", "pair_recycle"})
+                           "tok_recycle_mm", "dit_sigf32", "tok_w8", "mask_at_mix", "trimul_sig6", "pair_recycle",
+                           "pair_bias_fuse"})
 #: `pair_recycle` (graded on Wormhole below) on Blackhole: 512 tokens on one card, the default set with and without it,
 #: 32 designs a side: binder grade PASS (Rg KS p 1.00), 20.75-20.83 -> 20.49 s a design at 1200-1206 MHz, 1.013x
 #: (state/rfn/GRADE2.md 11).
+#: `pair_bias_fuse` on Blackhole (`WS_PB_PAIR`, 64 B bias rows): 512 tokens batch 4 on one card, 32 designs a side:
+#: binder grade PASS (Rg KS p 0.999), 20.046 -> 19.857 s a design (1.010x) at 1212-1225 vs 1231-1237 MHz
+#: (state/rfn/GRADE2.md 14).
 #: `--fast` on Blackhole runs the same set: its two extra levers were graded into the default (bet 23).
 FAST_LEVERS = NORMAL_LEVERS
-#: Wormhole `--fast` adds `mask_at_mix_z8`. At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
+#: Wormhole `--fast` adds `mask_at_mix_z8` and leaves `pair_bias_fuse` out (ungraded under Wormhole `--fast`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
 #: it is -1.31 / -1.46 s on a 28.56 s design (-4.9 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of
 #: 6 per arm. Grade at that shape, 12 paired seeds: designed-chain CA RMSD median 6.73 A against a 28.51 A seed floor,
 #: ratio 0.236 against the 0.5 kill line, no oracle-free column failed; with the 35-seed 620-token grade above it
@@ -825,16 +829,16 @@ FAST_LEVERS = NORMAL_LEVERS
 #: is ungraded (state/spd-m-rfd4.md).
 #: `pair_recycle` runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip at 1000 MHz, 25.37 -> 25.08 s a
 #: design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a side at both (state/rfn/GRADE2.md 7).
-WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
-#: Wormhole normal adds two pair-stream fusions. `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
-#: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`:
-#: the pair transition also computes the next group's pair biases from the z it writes (Wormhole only, its 32 B
-#: DRAM rows; `pair_swiglu_ws.pb_eligible`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium,
+WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"}
+#: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
+#: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
+#: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
+#: group's pair biases from the z it writes (`pair_swiglu_ws.pb_eligible`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium,
 #: b1): 28.505 -> 27.706 s a design (-2.8 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of 6 per
 #: arm, every pair -0.76 to -0.78 s. T1's g vs float64: rel RMS 0.0129 against 0.0131 computing the stats in place.
 #: The bias fusion is bit-equal to the separate bias program. 12 paired seeds: designed-chain CA RMSD median 2.33 A
 #: against a 28.51 A seed floor, ratio 0.082 against the 0.5 kill line, no oracle-free column failed
-#: (state/spd-m-rfd4-2.md). Blackhole is unmeasured.
+#: (state/spd-m-rfd4-2.md).
 #: `trimul_t1_fgmask`: a padded T1 keeps the folded gate, its gathers zero `a` where the 0/1 mask does. 336 tokens in
 #: the 352 bucket on one Galaxy chip at 1000 MHz, same chip A/B: 27.75 -> 27.32 s a design at batch 1, trunk call
 #: 1444.4 -> 1421.9 ms at batch 4. Masked `a` equals the unpadded fold with the mask's zeros, bit for bit. Graded as
@@ -855,7 +859,7 @@ WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
 #: tokens, 32 designs a side: binder grade PASS at batch 1 and batch 4. Same chip at 1000 MHz, both levers: 25.29 ->
 #: 24.89 s a design at batch 1, 21.43-21.62 -> 19.95-20.17 at batch 4 in four pairs (state/rfn/GRADE2.md 7, 9).
 #: It is in `NORMAL_LEVERS`, so every set here carries it.
-WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig",
+WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig",
                                     "trimul_t1b8_near"}
 
 

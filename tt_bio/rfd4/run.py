@@ -78,7 +78,7 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
     ``on_write(path)`` as each output lands; the CLI prints its progress from both.
     """
     from tt_bio.rfd4.engine import get_engine
-    from tt_bio.rfd4.io import featurize, resolve_inputs, start_writer, write_designs
+    from tt_bio.rfd4.io import featurize, resolve_inputs, start_writer, write_designs, writer_scope
 
     check_backend(backend)
     if engine is not None and (recipe is not None or adapter is not None or tsr_k is not None):
@@ -121,29 +121,30 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
         nsteps = getattr(getattr(engine, "spec", None), "nsteps", 60)
 
     written: list[Path] = []
-    for design_input in inputs:
-        features, atom_array = featurize(design_input.cif, seed=seed)
-        if on_design is not None:
-            on_design(design_input.example_id, int(features["padding_mask"].shape[-1]),
-                      design_input.cif)
-        # Only what was asked for: an engine that offers neither steering nor trajectories is
-        # still a valid engine for a default run.
-        steering = {k: v for k, v in (("transforms", transforms), ("guidance", guidance),
-                                      ("save_trajectory_every", save_trajectory_every)) if v}
-        start_writer(num_designs)  # its start-up runs while the card designs
-        output = engine.design(features, num_designs=num_designs, nsteps=nsteps, seed=seed,
-                               first=first_index, **steering, **sampling)
-        paths = write_designs(output, features, atom_array, design_paths(design_input))
-        for row, (suffix, path) in enumerate(zip(suffixes, paths)):
-            if on_write is not None:
-                on_write(path)
-            written.append(path)
-            if getattr(output, "trajectory", None):
-                from tt_bio.rfd4.trajectory import write_trajectory
-
-                frames = write_trajectory(
-                    output.trajectory, features,
-                    out_dir / f"{design_input.example_id}{suffix}_trajectory.cif", row=row)
+    with writer_scope():
+        for design_input in inputs:
+            features, atom_array = featurize(design_input.cif, seed=seed)
+            if on_design is not None:
+                on_design(design_input.example_id, int(features["padding_mask"].shape[-1]),
+                          design_input.cif)
+            # Only what was asked for: an engine that offers neither steering nor trajectories is
+            # still a valid engine for a default run.
+            steering = {k: v for k, v in (("transforms", transforms), ("guidance", guidance),
+                                          ("save_trajectory_every", save_trajectory_every)) if v}
+            start_writer(num_designs)  # its start-up runs while the card designs
+            output = engine.design(features, num_designs=num_designs, nsteps=nsteps, seed=seed,
+                                   first=first_index, **steering, **sampling)
+            paths = write_designs(output, features, atom_array, design_paths(design_input))
+            for row, (suffix, path) in enumerate(zip(suffixes, paths)):
                 if on_write is not None:
-                    on_write(frames)
+                    on_write(path)
+                written.append(path)
+                if getattr(output, "trajectory", None):
+                    from tt_bio.rfd4.trajectory import write_trajectory
+
+                    frames = write_trajectory(
+                        output.trajectory, features,
+                        out_dir / f"{design_input.example_id}{suffix}_trajectory.cif", row=row)
+                    if on_write is not None:
+                        on_write(frames)
     return written

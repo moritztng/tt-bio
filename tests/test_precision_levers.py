@@ -247,7 +247,8 @@ def test_boltzgen_mode_sets_name_only_known_levers():
     # design_iptm 0.041 normal / 0.040 fast, and the trunk group is the group both the seed-cluster bootstrap and the
     # refold-only re-run convict. Wormhole keeps its own, separately graded, trunk levers.
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL - B.HOST_LEVERS == {"dit_qkvf", "dit_pad_short", "dit_bpad",
-                                                  "dit_shard", "dit_fc123g", "adaln_mod", "dit_shoist", "atom_l1"}
+                                                  "dit_shard", "dit_fc123g", "adaln_mod", "dit_shoist", "atom_l1",
+                                                  "opm_jd", "trimul_bres"}
     assert B.BH_LEVERS_NORMAL <= set(T.LEVERS) | T.UNGRADED_LEVERS
     assert B.WH_LEVERS_FAST - B.LEVERS_FAST - B.HOST_LEVERS == {"atom_l1", "trimul_bres", "trimul_t1", "trimul_t2", "transition_ws",
                                                 "triatt_ln", "dit_cond_steps", "dit_qkvf", "dit_chunk", "dit_pad_short",
