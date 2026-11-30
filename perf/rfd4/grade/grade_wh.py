@@ -1,8 +1,8 @@
-"""rfn-grade: grade the Wormhole b4 arms against the shipped b1 recipe, on the CPU (pc).
+"""rfn-grade: grade Wormhole arms against the shipped b1 recipe, on the CPU (pc).
 
     python3 perf/rfd4/grade/grade_wh.py [--arms l1 psig] [--no-pull]
 
-Reads what `perf/rfd4/grade/submit_wh.sh` ran on the .108 pool: three arms over the same eight
+Reads what `perf/rfd4/grade/submit_wh.sh` ran on the .108 pool: every arm over the same eight
 seeds (1010-1013, 1110-1113), four designs a seed. The reference arm is main at lane width 1, so
 every design is a B=1 trunk call, the shipped b1 recipe; an arm's design (seed, k) pairs with the
 reference's (seed, k) because per_design noise is design_seed(seed, k) whatever the width
@@ -33,19 +33,20 @@ import sys
 
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = "spd/rfn-grade/out"
+REMOTE = {"fx": "spd/rfn-grade2/out"}  # arm -> out dir on the box, where it is not rfn-grade's
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {"ref": ("ref-a", "ref-b"), "l1": ("l1-a", "l1-b"), "psig": ("psig-a", "psig-b")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
 def pull(work: pathlib.Path, cells):
     for c in cells:
+        remote = REMOTE.get(c.rsplit("-", 1)[0], "spd/rfn-grade/out")
         (work / c).mkdir(parents=True, exist_ok=True)
         subprocess.run(["rsync", "-a", "--prune-empty-dirs", "--include=*/", "--include=*.cif",
                         "--include=runs.jsonl", "--include=done", "--include=aiclk.tsv",
                         "--include=nodes.txt", "--exclude=*",
-                        f"{BOX}:{REMOTE}/{c}/", f"{work}/{c}/"], check=True)
+                        f"{BOX}:{remote}/{c}/", f"{work}/{c}/"], check=True)
 
 
 def lines(work: pathlib.Path, arm):
@@ -108,7 +109,8 @@ def pair_grade(ours, ref, floor, out):
     return json.loads(out.read_text())
 
 
-ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63"}
+# fx: the Wormhole HiFi2 hang fix (rfn-batchhang) at --batch 4 --lane-width 1, the b1 recipe.
+ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": "b80f6d2c64"}
 
 
 def on_main(sha):
@@ -227,7 +229,7 @@ def main():
             entry["verdict"] = f"BIT-IDENTICAL to {a.base}: no grade owed"
         elif arm_pool:
             q, rc_q = population(work, arm, ref_pool, arm_pool,
-                                 f"rfn-grade: {arm} b4 vs {a.base} ({ARM_SHA.get(a.base)}), "
+                                 f"rfn-grade: {arm} vs {a.base} ({ARM_SHA.get(a.base)}), "
                                  f"336-token PD-L1 binder", a.base, ARM_SHA.get(a.base))
             b = q.get("features", {}).get("binder", {})
             entry["binder_grade"] = b.get("verdict", f"quality.py rc={rc_q}")
