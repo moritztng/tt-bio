@@ -11,7 +11,7 @@ set -u
 TREE=$(realpath "${1:?tree}"); CARDS=${2:?cards, e.g. "1 0 2"}; OUT=$(realpath -m "${3:?out}"); OLD=${4:-}
 PY=${PY:-$HOME/scratch/shipflow/venv312-69dab5fb807c/bin/python}
 W=${W:-$HOME/rfd4-bundle}; IN=${IN:-$HOME/rfn-census/inputs}; BOOK="python3 $HOME/spd/feed/book.py"; OWNER=rfn-bh-host
-SET=${SET:-cells}; YIELD=${YIELD:-}; BOX=${BOX:-qb2}; BENCH=$HOME/.coworker/scripts/benchlock.sh; TSV=$HOME/spd/feed/windows.tsv; LOADMAX=${LOADMAX:-16}; TRIES=${TRIES:-3}; DEADLINE=$(( $(date +%s) + ${HOURS:-20} * 3600 ))
+SET=${SET:-cells}; YIELD=${YIELD:-}; BOX=${BOX:-qb2}; BENCH=$HOME/.coworker/scripts/benchlock.sh; TSV=$HOME/spd/feed/windows.tsv; LOADMAX=${LOADMAX:-16}; TRIES=${TRIES:-3}; THREADS=${THREADS:-1,2,4,8}; DEADLINE=$(( $(date +%s) + ${HOURS:-20} * 3600 ))
 NOTE="rfn-bh-host RFD4 unsynced host-idle b1 + K paired + gate rung stamps, timing, one chip, one leg"
 mkdir -p "$OUT"; exec >>"$OUT/chain.log" 2>&1
 load() { cut -d' ' -f1 /proc/loadavg; }
@@ -48,13 +48,13 @@ leg() {  # leg NAME NEED_S TIMEOUT_S SIZE ARGS...   (PP: the tree tt_bio is impo
 }
 stamp "pid $$ tree $(cat "$TREE/.sha") cards $CARDS"
 if [ "$SET" = threads ]; then   # SET=threads: the host thread count, there and back in one process
-  leg threads512 420 600 512 --designs 3 --threads-ab 1,2,4,8
-  leg threads352 300 600 352 --designs 3 --threads-ab 1,2,4,8
+  leg threads512 480 660 512 --designs 3 --threads-ab $THREADS
+  leg threads352 360 600 352 --designs 3 --threads-ab $THREADS
 elif [ "$SET" = record ]; then          # the cells of record: 10 kept designs a size, each on its own seed, then K paired
   leg rec512 660 900 512 --designs 11 --keep-ab 2 --reseed
   leg rec352 480 720 352 --designs 11 --keep-ab 2 --reseed
-  leg threads512 420 600 512 --designs 3 --threads-ab 1,2,4,8
-  leg threads352 300 600 352 --designs 3 --threads-ab 1,2,4,8
+  leg threads512 480 660 512 --designs 3 --threads-ab $THREADS
+  leg threads352 360 600 352 --designs 3 --threads-ab $THREADS
   leg gate512-b16l1 840 1200 512 --batch 16 --lane-width 1 --designs 2 --reseed
   leg gate256-b8l4 330 480 256 --batch 8 --lane-width 4 --designs 3 --keep-ab 1 --reseed
   leg gate128-b32 330 480 128 --batch 32 --designs 3 --keep-ab 1 --reseed
