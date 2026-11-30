@@ -654,14 +654,14 @@ LEGS += [
         note="BindCraft 2 design-gradient round vs float64 autograd, torch bf16 as the envelope "
              "(perf/spd/bc2_stack_grade.py)"),
     # DiffDock-L docks two PoseBusters complexes on the card at the shipped default recipe and
-    # grades each rank-1 pose against upstream DiffDock-L's own pose at the same seed, committed
-    # under tests/data/diffdock_gate/. The bar is that complex's upstream seed floor, measured
-    # beside the pose. seeds=(0,) because the card rollout is bit-identical run to run
-    # (D-dfd-perf-24) and the recipe's own seed is pinned at 42 inside the leg.
+    # grades each 10-pose ensemble against upstream DiffDock-L's own ensembles, committed under
+    # tests/data/diffdock_gate/. The bar is that complex's upstream seed floor, measured beside
+    # the poses. seeds=(0,) because the card rollout is bit-identical run to run (D-dfd-perf-24)
+    # and the leg docks at the reference's own four seeds itself.
     Leg("diffdock-pb2", "diffdock", "diffdock_pose", "", seeds=(0,),
-        note="DiffDock-L rank-1 pose vs upstream's at seed 42 on 2 PoseBusters complexes "
-             "(10 and 31 heavy atoms), each under its own upstream seed floor; crystal RMSD "
-             "reported beside it"),
+        note="DiffDock-L 10-pose ensembles vs upstream's at four seeds on 2 PoseBusters "
+             "complexes (10 and 31 heavy atoms), each complex's median under its own upstream "
+             "seed floor; crystal RMSD reported beside it"),
 ]
 
 LEGS_BY_ID = {l.id: l for l in LEGS}
@@ -2036,7 +2036,7 @@ def _diffdock_pose_verdict(report: dict) -> tuple[str, str]:
     detail = "; ".join(
         f"{i} " + (c["error"] if c.get("error") else
                    f"{c['vs_upstream_A']} A vs upstream ensembles (floor {c['floor_A']} A, "
-                   f"{c['over_floor']}x), crystal {c['crystal_A']} A vs "
+                   f"{c['over_floor']}x), rank-1 to crystal {c['crystal_A']} A vs upstream's "
                    f"{c['upstream_crystal_A']} A")
         for i, c in sorted(cells.items()))
     return ("PASS" if report.get("gate") else "GAP"), detail

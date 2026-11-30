@@ -73,16 +73,20 @@ def test_the_ensemble_statistic_is_symmetric_and_zero_on_a_set_against_itself():
 
 @pytest.mark.skipif(importlib.util.find_spec("spyrmsd") is None,
                     reason="spyrmsd not installed (tt-bio[eval])")
-def test_an_upstream_seed_graded_as_the_device_lands_inside_its_own_floor(reference):
+def test_upstream_graded_as_the_device_lands_inside_its_own_floor(reference):
     """The grading path the card run takes, end to end on committed poses. An upstream seed read
     against all four (itself included) can only sit at or under the floor built from the other
-    three, so this also pins the reference.json keys the grader reads."""
+    three, and so can the median of four of them. This also pins the reference.json keys the
+    grader reads."""
     rg = _module("dfd_release_gate", "scripts/release_gate.py")
-    for cid in reference["complexes"]:
-        cell = rg._diffdock_gate_grade(reference, cid, DATA / cid / "upstream_seed42")
+    for cid, meta in reference["complexes"].items():
+        dirs = {s: DATA / cid / f"upstream_seed{s}" for s in reference["seeds"]}
+        cell = rg._diffdock_gate_cell(reference, cid, dirs)
         assert 0.0 < cell["vs_upstream_A"] and cell["over_floor"] <= 1.0
-        assert cell["crystal_A"] == pytest.approx(
-            reference["complexes"][cid]["upstream_rank1_crystal_A"], abs=0.01)
+        assert set(cell["per_seed"]) == {str(s) for s in reference["seeds"]}
+        assert cell["crystal_A"] == cell["upstream_crystal_A"]
+        assert cell["per_seed"]["42"]["crystal_A"] == pytest.approx(
+            meta["upstream_rank1_crystal_A"], abs=0.01)
 
 
 def test_the_verdict_reads_a_miss_as_a_gap_and_no_data_as_an_error():
