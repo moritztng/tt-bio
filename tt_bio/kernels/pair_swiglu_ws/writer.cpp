@@ -32,6 +32,11 @@ void kernel_main() {
     constexpr uint32_t PB_NT = get_compile_time_arg_val(WS_PB_ARGS), PB_HO = get_compile_time_arg_val(WS_PB_ARGS + 1),
                        PB_HV = get_compile_time_arg_val(WS_PB_ARGS + 2), cb_pb = 30;
     constexpr auto pb_args = TensorAccessorArgs<WS_PB_ARGS + 3>();
+#ifdef WS_PB_PAIR
+    // WS_PB_PAIR (Blackhole, whose DRAM takes 64 B writes): the core walks its row tiles as (pair row i / 2, jb, i & 1),
+    // as the reader, and c_29 holds the even row's 32 B per head half until the odd row completes the 64 B
+    const uint32_t stage = (get_write_ptr(29) + 63) & ~63u;
+#endif
 #endif
 #ifdef WS_ROWLIST
     const auto rows = row_list_read<WS_ROWLIST, WS_LIST_BYTES>(first, get_common_arg_val<uint32_t>(2),
@@ -41,7 +46,11 @@ void kernel_main() {
         const uint32_t r = rows[i];
 #else
     for (uint32_t q = first; q < first + count; ++q) {
+#ifdef WS_PB_PAIR
+        const uint32_t r = (((q >> 1) / PB_NT) * 2 + (q & 1)) * PB_NT + (q >> 1) % PB_NT;
+#else
         const uint32_t r = q;
+#endif
 #endif
         cb_wait_front(cb_out, CT);
         uint32_t rd = get_read_ptr(cb_out);
@@ -74,8 +83,18 @@ void kernel_main() {
                     const auto sp = TensorAccessor(pb_args, get_common_arg_val<uint32_t>(2 + h / PB_HO));
                     const uint64_t dst = sp.get_noc_addr(((b * PB_HV + h % PB_HO) * PB_NT + ib) * PB_NT + jb, doff);
                     const uint32_t s0 = src + (h >> 4) * 1024 + (h & 15) * 32;
+#ifdef WS_PB_PAIR
+                    const uint32_t st = stage + h * 128 + (ii & 1) * 32;
+                    __builtin_memcpy(reinterpret_cast<void*>(st), reinterpret_cast<const void*>(s0), 32);
+                    __builtin_memcpy(reinterpret_cast<void*>(st + 64), reinterpret_cast<const void*>(s0 + 512), 32);
+                    if (ii & 1) {   // dst is the odd row: its pair starts 32 B below
+                        noc_async_write(st - 32, dst - 32, 64);
+                        noc_async_write(st + 32, dst + 480, 64);
+                    }
+#else
                     noc_async_write(s0, dst, 32);
                     noc_async_write(s0 + 512, dst + 512, 32);
+#endif
                 }
             }
             noc_async_writes_flushed();

@@ -6,6 +6,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **RFD4-Proteina fuses pair bias into the pair transition on Blackhole, about 1 % faster at 512 tokens.**
+  The pair transition now writes the next attention group's pair biases directly in 64 B rows (`pair_bias_fuse`,
+  already on by default on Wormhole, now also on Blackhole normal and `--fast`). On one p300c chip at 1212 to
+  1225 MHz (base 1231 to 1237 MHz), 512-token designs drop from 20.05 to 19.86 s each (1.010x) and pass the
+  binder accuracy grade (32 designs a side, Rg KS p 0.999). Designs can differ from 0.49.0's for the same seed.
 - **RFD4-Proteina runs more designs per call from 224 to 512 tokens, 1.04x to 1.12x faster a design on
   Blackhole.** The default batch is now the widest the triangle multiplication takes on its fused kernel (9 at
   256 tokens, was 4; 4 at 384, was 1; 2 at 512, was 1). Paired on one p300c chip at about 1240 MHz: 256 tokens
