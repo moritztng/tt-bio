@@ -12,6 +12,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   now cheaper per design than one alone (28.0 s). Batched designs can differ from 0.49.0's for the same seed;
   single designs are unchanged. A batched call below 256 tokens on Wormhole can still hang until the next fix lands; single
   designs and Blackhole are not affected.
+- **RFD4-Proteina designs whose length is not a multiple of 32 are about 1.5 % faster on Wormhole.** A padded
+  design now runs the same fused triangle gate an unpadded one does (lever `trimul_t1_fgmask`, on by default for
+  RFD4-Proteina on Wormhole). A 336-token design on one Wormhole chip at 1000 MHz drops from 27.75 to 27.32 s.
+  Such designs can differ from 0.49.0's for the same seed; the design quality grade passes.
 - **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
   value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
   on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
