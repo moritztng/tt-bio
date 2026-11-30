@@ -62,7 +62,8 @@
 // T1FGATE (trimul_tail.t1_fgate, lever trimul_t1_fgate): step 3 as one 2 x 2 matmul block per two row tiles, w_cb rows
 // q (p) and QN + q (g) against xn rows il, il + 1, so DST holds p0 p1 g0 g1; the packer thread computes
 // p * sigmoid(g) into tiles 0 and 1 on its own dest half and packs them. p and g stay fp32 into the product, and
-// nothing goes through p_cb / g_cb. Unmasked, packer sigmoid (T1_PSIG), no RNE: the host gates it.
+// nothing goes through p_cb / g_cb. Unmasked here (a 0/1 mask is folded by the gathers, T1GMASK), packer sigmoid
+// (T1_PSIG), no RNE: the host gates it.
 #ifndef T1FGATE
 #define T1FGATE 0
 #endif
