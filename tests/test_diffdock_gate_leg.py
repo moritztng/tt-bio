@@ -71,6 +71,20 @@ def test_the_ensemble_statistic_is_symmetric_and_zero_on_a_set_against_itself():
         rg._diffdock_gate_set_distance(b, a), abs=1e-6)
 
 
+@pytest.mark.skipif(importlib.util.find_spec("spyrmsd") is None,
+                    reason="spyrmsd not installed (tt-bio[eval])")
+def test_an_upstream_seed_graded_as_the_device_lands_inside_its_own_floor(reference):
+    """The grading path the card run takes, end to end on committed poses. An upstream seed read
+    against all four (itself included) can only sit at or under the floor built from the other
+    three, so this also pins the reference.json keys the grader reads."""
+    rg = _module("dfd_release_gate", "scripts/release_gate.py")
+    for cid in reference["complexes"]:
+        cell = rg._diffdock_gate_grade(reference, cid, DATA / cid / "upstream_seed42")
+        assert 0.0 < cell["vs_upstream_A"] and cell["over_floor"] <= 1.0
+        assert cell["crystal_A"] == pytest.approx(
+            reference["complexes"][cid]["upstream_rank1_crystal_A"], abs=0.01)
+
+
 def test_the_verdict_reads_a_miss_as_a_gap_and_no_data_as_an_error():
     fpg = _module("dfd_full_parity_gate", "scripts/full_parity_gate.py")
     cell = {"floor_A": 2.0, "upstream_crystal_A": 1.0, "vs_upstream_A": 0.5,

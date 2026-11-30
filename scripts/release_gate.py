@@ -2773,6 +2773,24 @@ def _diffdock_gate_set_distance(a: list, b: list) -> tuple[float, float]:
             float(max(_np.median(nn_a), _np.median(nn_b))))
 
 
+def _diffdock_gate_grade(ref: dict, cid: str, pose_dir: Path) -> dict:
+    """One docked ensemble read against every committed upstream seed, exactly as an upstream
+    seed is read against the others (gate_reference.py builds the floor as the median over the
+    other seeds, worst seed). The crystal RMSD of the rank-1 pose is reported beside it."""
+    import numpy as np
+    got = _diffdock_gate_ensemble(pose_dir)
+    dists = [_diffdock_gate_set_distance(
+        got, _diffdock_gate_ensemble(DIFFDOCK_GATE_DATA / cid / f"upstream_seed{seed}"))
+        for seed in ref["seeds"]]
+    vs = round(float(np.median([d[0] for d in dists])), 4)
+    return {"vs_upstream_A": vs,
+            "vs_upstream_median_nn_A": round(float(np.median([d[1] for d in dists])), 4),
+            "crystal_A": round(_diffdock_gate_rmsd(
+                next(pose_dir.glob("rank1_confidence*.sdf")),
+                DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf"), 4),
+            "over_floor": round(vs / ref["complexes"][cid]["ensemble_floor_A"], 3)}
+
+
 def run_diffdock_pose(keep: bool) -> dict:
     """Dock the gate's complexes on the card and grade each 10-pose ensemble against upstream's
     committed ensembles, under that complex's upstream seed floor. Returns a row."""
@@ -2791,7 +2809,6 @@ def run_diffdock_pose(keep: bool) -> dict:
     print(f"\n{'='*70}\n[diffdock] 10-pose ensemble vs upstream DiffDock-L at seed "
           f"{DIFFDOCK_GATE_SEED}, {len(ids)} PoseBusters complexes, bar: each within that "
           f"complex's upstream seed floor\n{'='*70}", flush=True)
-    import numpy as np
     t0 = time.monotonic()
     for cid in ids:
         meta = ref["complexes"][cid]
@@ -2810,19 +2827,7 @@ def run_diffdock_pose(keep: bool) -> dict:
                                   f"{meta['n_poses']} poses")
             row["complexes"][cid] = cell
             continue
-        means, meds = [], []
-        for seed in meta["seeds"]:
-            up = _diffdock_gate_ensemble(DIFFDOCK_GATE_DATA / cid / f"upstream_seed{seed}")
-            mean_nn, med_nn = _diffdock_gate_set_distance(got, up)
-            means.append(mean_nn)
-            meds.append(med_nn)
-        # Read against the upstream seeds exactly as an upstream seed is read against the others
-        # (gate_reference.py builds the floor as the median over the other seeds, worst seed).
-        cell["vs_upstream_A"] = round(float(np.median(means)), 4)
-        cell["vs_upstream_median_nn_A"] = round(float(np.median(meds)), 4)
-        cell["crystal_A"] = round(_diffdock_gate_rmsd(
-            pose, DIFFDOCK_GATE_DATA / cid / f"{cid}_ligands.sdf"), 4)
-        cell["over_floor"] = round(cell["vs_upstream_A"] / cell["floor_A"], 3)
+        cell.update(_diffdock_gate_grade(ref, cid, out / cid))
         row["complexes"][cid] = cell
         row["n_docked"] += 1
     row["seconds"] = time.monotonic() - t0
