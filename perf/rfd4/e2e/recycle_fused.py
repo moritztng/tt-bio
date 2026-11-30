@@ -96,6 +96,14 @@ if A.probe:
                 ttnn.deallocate(o)
                 rec["probe"][f"z{fz}_i{fi}_o{fo}"] = [float(((oh - ih - u).pow(2).mean() / u.pow(2).mean()).sqrt()),
                                                       bool(torch.isfinite(oh).all())]
+            if fz == "8" and fi == "16":   # is it the fidelity's phases on a bfp8 srcA
+                for fid in ("HiFi3", "HiFi2", "LoFi"):
+                    o = PR.pair_recycle(zz, ii, wf, TR.EPS, fidelity=getattr(ttnn.MathFidelity, fid))
+                    oh = ttnn.to_torch(o).double()
+                    ttnn.deallocate(o)
+                    rec["probe"][f"z8_i16_o8_{fid}"] = [float(((oh - ih - u).pow(2).mean() / u.pow(2).mean()).sqrt()),
+                                                         bool(torch.isfinite(oh).all()),
+                                                         float(torch.isfinite(oh).double().mean())]
             ttnn.deallocate(zz)
             ttnn.deallocate(ii)
     line = json.dumps(rec)
