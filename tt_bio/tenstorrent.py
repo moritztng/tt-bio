@@ -7071,7 +7071,7 @@ def _bres_ckc(cfg):
 
 def _trimul_bres_ckc(base):
     """The einsum's config as bmm_res takes it: HiFi2 under `trimul_bres_hifi2` unless the harness pins a fidelity."""
-    hifi2 = lever("trimul_bres_hifi2") and not _TRIMUL_EINSUM_FID
+    hifi2 = lever("trimul_bres_hifi2") and hifi2_allowed() and not _TRIMUL_EINSUM_FID
     return _bres_ckc(_trimul_einsum_ckc(base, "hifi2" if hifi2 else None))
 
 
@@ -8236,12 +8236,16 @@ def lofi_allowed() -> bool:
 
 
 def hifi2_allowed() -> bool:
-    """Whether `trunk_hifi2` may take effect: Blackhole only. On Wormhole the LoFi stall of `lofi_allowed` recurs one
+    """Whether a HiFi2 lever on bmm_res or the triangle tail (`trunk_hifi2`, `trimul_bres_hifi2`,
+    `trimul_tail_hifi2`) may take effect: Blackhole only. On Wormhole the LoFi stall of `lofi_allowed` recurs one
     step up: a HiFi2 fp32-dest matmul leaves one core's unpacker spinning in wait_for_next_context and the chip hangs.
     tt-triage of prod OpenDDE-abag hangs on four Galaxies (~4 % of leases under load; jf-abag-hang, 2026-11-07,
     state/jf-service/ENGINE-HANG-opendde-abag-VERDICT.md) named a HiFi2 trunk matmul on the one stuck core: bmm_res
-    (trimul_bres) and trimul_tail_res compute_ln, both untransposed. On Wormhole the lever is a no-op and the trunk
-    runs at HiFi3, its graded fidelity before 10-21."""
+    (trimul_bres) and trimul_tail_res compute_ln, both untransposed. On Wormhole `trunk_hifi2` is a no-op and the
+    trunk runs at HiFi3, its graded fidelity before 10-21. RFD4 reached the same two kernels through its own levers:
+    a batched design call (4 at 224 tokens) hung 12 of 15 processes on a Galaxy and 0 of 3 with the levers off, and
+    triage named compute_ln with its GEMM at HiFi2 on one core (rfn-batchhang, 2026-11-29). There they are no-ops
+    too and the two kernels run at the trunk's fidelity."""
     return not is_wormhole()
 
 
@@ -8813,6 +8817,32 @@ def _close_device_locked(dev):
     with device_init_lock("close"):
         ttnn.close_device(dev)
         _release_ownership_fn()()
+
+
+_ttnn_concat = getattr(ttnn.concat, "__wrapped__", ttnn.concat)
+
+
+@wraps(_ttnn_concat)
+def _concat_rank4(tensors, dim=0, **kw):
+    """`ttnn.concat`, with parts below rank 4 lifted here instead of inside ttnn.
+
+    ttnn 0.68.0 lifts such parts to rank 4 itself, but its program cache keys the lifted call
+    on the dim it was given. Three [N, U] parts at dim 1 and three [1, 1, N, U] parts at dim 1
+    then share one entry although the first concatenates the last axis and the second axis 1:
+    whichever spelling runs second in a process gets the other's program and returns garbage
+    (relative rms 1.40 against torch.cat, fp32 and bf16, both orders, Wormhole and Blackhole)
+    on every call for the life of the device. Two rank-4 calls at different dims never share
+    an entry, so making every call rank 4 with its real axis removes the pair. The lift is the
+    one ttnn does (a view), so the program and its output are unchanged.
+    """
+    rank = len(tensors[0].shape)
+    if rank >= 4:
+        return _ttnn_concat(tensors, dim, **kw)
+    out = _ttnn_concat([ttnn.unsqueeze_to_4D(t) for t in tensors], dim % rank + 4 - rank, **kw)
+    return ttnn.reshape(out, tuple(out.shape)[4 - rank:])
+
+
+ttnn.concat = _concat_rank4
 
 
 CAPTURING = [0]   # open trace captures: nothing may upload to the device inside one

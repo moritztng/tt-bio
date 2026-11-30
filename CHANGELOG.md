@@ -6,6 +6,17 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Batched RFD4-Proteina designs are 1.29x faster on Wormhole.** At batch sizes above one the triangle
+  contraction fell back to `ttnn.matmul`; it now runs on the same L1-resident kernel a single design uses. Four
+  336-token designs on one Wormhole chip at 1000 MHz take 23.3 s each instead of 30.1 s, so a batch of four is
+  now cheaper per design than one alone (28.0 s). Batched designs can differ from 0.49.0's for the same seed.
+- **A batched RFD4-Proteina call on Wormhole no longer hangs.** Two of RFD4's triangle kernels ran at a math
+  fidelity that can stall a Wormhole chip, the same stall the fold models were taken off earlier. A batched call
+  hit it often (13 of 22 test processes hung) and a single design rarely. On Wormhole both kernels now run at
+  the fidelity the fold models use: 73 batched calls from 128 to 352 tokens returned with none hung, and a
+  336-token design costs 0.3 % more (26.92 to 26.99 s at 1000 MHz). RFD4 designs on Wormhole, single and
+  batched, differ from 0.49.0's for the same seed and pass the design quality gate against it (32 designs a
+  side). Blackhole is unchanged.
 - **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
   value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
   on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
@@ -30,6 +41,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   the same as the card's fp32 form (paired 95 % interval -3.5 to +3.5 points). `--max_parallel_samples` below the
   pose count and `--save_trajectory` step the diffusion from the host as before. Poses can differ from the
   previous default on Blackhole for the same seed.
+
+### Fixed
+- **A concatenation below rank 4 no longer picks up another call's cached program.** ttnn 0.68 could hand a
+  rank-2 concatenation the program of a rank-4 one at the same `dim` (or the reverse), and whichever ran second
+  in a process returned wrong values. TT-Bio now lifts such parts to rank 4 itself, at the real axis. No served
+  predict model hit the pair at the release smoke size and outputs are unchanged (ESMFold2 and Protenix-v2
+  digests identical on Wormhole).
 
 ## [0.49.0] - 2026-11-29
 

@@ -1,4 +1,4 @@
-"""``a [1, C, M, K] @ b [1, C, K, N]`` per channel with ``b[c]`` resident in L1, for the trimul einsum on Wormhole.
+"""``a [B, C, M, K] @ b [B, C, K, N]`` per channel with ``b[c]`` resident in L1, for the trimul einsum on Wormhole.
 
 The production plan (`tenstorrent._triangle_mul_program_config`, a 2D multicast with a 2x2-tile block per core at
 512 tokens) runs the [1, 256, 512, 512] einsum at 3.39 ms on a Wormhole chip at 1000 MHz, 2.5x its ~1.4 ms DRAM floor
@@ -211,17 +211,17 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     for t in (a, b):
         mc = t.memory_config()
         if (t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or t.layout != ttnn.TILE_LAYOUT
-                or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or len(t.shape) != 4
-                or int(t.shape[0]) != 1):
+                or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or len(t.shape) != 4):
             return None
     sa, sb = [int(d) for d in a.padded_shape], [int(d) for d in b.padded_shape]
     if (transpose_a or transpose_b) and (sa != [int(d) for d in a.shape] or sb != [int(d) for d in b.shape]):
         return None
     M, K = (sa[3], sa[2]) if transpose_a else (sa[2], sa[3])
     K2, N = (sb[3], sb[2]) if transpose_b else (sb[2], sb[3])
-    if sa[1] != sb[1] or K != K2:
+    if sa[:2] != sb[:2] or K != K2:
         return None
-    C, mt, kt, nt = sa[1], M // 32, K // 32, N // 32
+    # A batch is more channels: [B, C, .., ..] pages are those of [1, B * C, .., ..], and no core reads past its own.
+    C, mt, kt, nt = sa[0] * sa[1], M // 32, K // 32, N // 32
     ns, fit = _plan(kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(b.dtype), budget, transpose_a, split)
     b8 = bool(b8) and b.dtype == ttnn.bfloat16 and ns != 1
     if b8:
