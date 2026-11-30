@@ -19,6 +19,8 @@ ap.add_argument("--c", type=int, default=384)
 ap.add_argument("--rounds", type=int, default=5)
 ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--mu", type=float, default=3.0, help="per-(i, j) offset of z in std units, as real pair rows have")
+ap.add_argument("--z8", action="store_true", help="the bfloat8_b pair stream (`pair_bfp8z`): z, init and the sum "
+                                                  "bfp8, against rms_norm, the projection and ttnn.add(dtype=bfp8)")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -34,8 +36,10 @@ ckc = TR.compute_kernel_config()
 gen = torch.Generator().manual_seed(0)
 n, c = A.n, A.c
 put = lambda t: ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)  # noqa: E731
-z = put(torch.randn(1, n, n, c, generator=gen) + A.mu * torch.randn(1, n, n, 1, generator=gen))
-init = put(torch.randn(1, n, n, c, generator=gen))
+zdt = ttnn.bfloat8_b if A.z8 else ttnn.bfloat16
+putz = lambda t: ttnn.from_torch(t, dtype=zdt, layout=ttnn.TILE_LAYOUT, device=dev)  # noqa: E731
+z = putz(torch.randn(1, n, n, c, generator=gen) + A.mu * torch.randn(1, n, n, 1, generator=gen))
+init = putz(torch.randn(1, n, n, c, generator=gen))
 g_h = 1 + 0.2 * torch.randn(c, generator=gen)
 w_h = torch.randn(c, c, generator=gen) / c ** 0.5          # torch layout [out, in]
 g_t, w_t = put(g_h), put(w_h.t().contiguous())
@@ -46,11 +50,14 @@ assert PR.eligible(z, init, wf), "pair_recycle declined"
 
 def composed():
     h = ttnn.rms_norm(z, weight=g_t, epsilon=TR.EPS, compute_kernel_config=ckc)
+    if h.dtype != ttnn.bfloat16:
+        h8, h = h, ttnn.typecast(h, ttnn.bfloat16)
+        ttnn.deallocate(h8)
     p = T._pair_proj_minimal_matmul(h, w_t, ckc, ttnn.bfloat16)
     if p is None:
         p = ttnn.linear(h, w_t, dtype=ttnn.bfloat16, compute_kernel_config=ckc)
     ttnn.deallocate(h)
-    out = rne_add.rne_add(init, p)
+    out = ttnn.add(init, p, dtype=zdt) if A.z8 else rne_add.rne_add(init, p)   # Trunk._recycle's two arms
     ttnn.deallocate(p)
     return out
 
@@ -74,7 +81,7 @@ zd, idd = ttnn.to_torch(z).double(), ttnn.to_torch(init).double()
 upd = (zd * (zd.pow(2).mean(-1, keepdim=True) + TR.EPS).rsqrt() * g_h) @ w_h.t()
 ref = idd + upd
 ref16 = ref.float().to(torch.bfloat16).double()   # torch rounds to nearest even
-rec = {"n": n, "c": c, "mb_composed": round(7 * n * n * c * 2 / 1e6, 1), "mb_fused": round(3 * n * n * c * 2 / 1e6, 1)}
+rec = {"n": n, "c": c, "stream": "bfp8" if A.z8 else "bf16", "mb_composed": round(7 * n * n * c * 2 / 1e6, 1), "mb_fused": round(3 * n * n * c * 2 / 1e6, 1)}
 for name, f in (("composed", composed), ("fused", fused)):
     o = f()   # compile
     od = ttnn.to_torch(o).double()

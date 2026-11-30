@@ -4,7 +4,8 @@ The composed path is rms_norm, a projection and `rne_add`, three programs that e
 tensor. This one reads z and init once and writes the sum (kernels/pair_recycle/compute.cpp): the norm weight g
 folds into the projection on the host, the norm's scale follows the projection, and the add is rounded to even
 once, as `rne_add` does. Not bit-identical to the composed path, which rounds the norm and the projection to
-bfloat16 on the way; both are graded against float64 by perf/rfd4/e2e/recycle_fused.py.
+bfloat16 on the way; both are graded against float64 by perf/rfd4/e2e/recycle_fused.py. z and init are each
+bfloat16 or bfloat8_b; the output takes z's dtype, and a bfloat8_b output is packed from the float32 sum.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from . import ops as _ops
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "pair_recycle"
 W_CB, Z_CB, ONE_CB, I_CB, SQ_CB, S_CB, OUT_CB = 0, 1, 2, 3, 4, 5, 16
 _TILE = 32 * 32 * 2
+_PAGE = {ttnn.bfloat16: _TILE, ttnn.bfloat8_b: 32 * 32 + 64, ttnn.float32: 2 * _TILE}
 _DEPTH = 2            # units of z, init and out in flight per core
 _L1_BUDGET = 1100 * 1024
 _NUM_CBS = 64         # `unpack_to_dest_mode` is indexed by CB id
@@ -37,10 +39,12 @@ def _l1(kt: int) -> int:
 
 
 def eligible(z, init, wt) -> bool:
-    """z and init [B, n, n, C] bf16 TILE in DRAM with n and C tile multiples and no padding, W' [1, 1, C, C]."""
+    """z and init [B, n, n, C] bf16 or bfp8 TILE in DRAM, n and C tile multiples, no padding; W' [1, 1, C, C] bf16."""
     if _ops.declines_under_tape("pair_recycle", z, init, wt):
         return False
-    if any(t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT
+    if wt.dtype != ttnn.bfloat16 or any(t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) for t in (z, init)):
+        return False
+    if any(t.layout != ttnn.TILE_LAYOUT
            or t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
            or t.memory_config().buffer_type != ttnn.BufferType.DRAM for t in (z, init, wt)):
         return False
@@ -51,25 +55,26 @@ def eligible(z, init, wt) -> bool:
 
 
 def pair_recycle(z, init, wt, eps, fidelity=ttnn.MathFidelity.HiFi4):
-    """`rne_bf16(init + rms0(z) @ W')` as a new bf16 tensor shaped like z. Check `eligible` first."""
+    """`init + rms0(z) @ W'` rounded once into a new tensor of z's dtype and shape. Check `eligible` first."""
     device = z.device()
     B, rows, n, c = (int(d) for d in z.padded_shape)
     kt, nt = c // 32, n // 32
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, rows, n, c]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+    zd, idt = z.dtype, init.dtype
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, rows, n, c]), zd, ttnn.TILE_LAYOUT, device,
                                          ttnn.DRAM_MEMORY_CONFIG)
-    key = (device.id(), B, rows, n, c, float(eps), fidelity)
+    key = (device.id(), B, rows, n, c, float(eps), fidelity, zd, idt)
     if key not in _CACHE:
         g = device.compute_with_storage_grid_size()
         units = B * rows * nt
         _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, units, 0)
 
         def cb(idx, tiles, dt=ttnn.bfloat16):
-            size = _TILE if dt == ttnn.bfloat16 else 2 * _TILE
+            size = _PAGE[dt]
             fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=size)
             return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=grid, format_descriptors=[fmt])
 
-        cbs = [cb(W_CB, kt * kt), cb(Z_CB, _DEPTH * kt), cb(ONE_CB, 1), cb(I_CB, _DEPTH * kt), cb(SQ_CB, kt),
-               cb(S_CB, 1, ttnn.float32), cb(OUT_CB, _DEPTH * kt)]
+        cbs = [cb(W_CB, kt * kt), cb(Z_CB, _DEPTH * kt, zd), cb(ONE_CB, 1), cb(I_CB, _DEPTH * kt, idt), cb(SQ_CB, kt),
+               cb(S_CB, 1, ttnn.float32), cb(OUT_CB, _DEPTH * kt, zd)]
         rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         first = 0
         for group, per in ((cg1, work1), (cg2, work2)):
@@ -95,7 +100,7 @@ def pair_recycle(z, init, wt, eps, fidelity=ttnn.MathFidelity.HiFi4):
                                        common_runtime_args=[0], config=ttnn.WriterConfigDescriptor())
         compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
                                         compile_time_args=[kt, bits(1.0 / c), bits(float(eps))], runtime_args=cp,
-                                        config=cfg)
+                                        defines=[("PR_RNE", str(int(zd == ttnn.bfloat16)))], config=cfg)
         _CACHE[key] = [reader, writer, compute], cbs
     kernels, cbs = _CACHE[key]
     kernels[0].common_runtime_args = [z.buffer_address(), init.buffer_address(), wt.buffer_address()]
