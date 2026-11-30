@@ -54,8 +54,9 @@ than silently running on the wrong chip.
 
 ## When a chip stops answering
 
-A wedge after bring-up blocks inside a device call that has no timeout of its own, so nothing
-raises and the log just stops. A campaign watches for that: when no gradient round has started and
+A chip that completes nothing for 120 s raises a `RuntimeError` (tt-metal's device timeout, which
+tt-bio sets by default; `TT_METAL_OPERATION_TIMEOUT_SECONDS` changes it). A stall the timeout does
+not see raises nothing and the log just stops. A campaign watches for that too: when no gradient round has started and
 nothing under the project folder has changed for 45 minutes, it prints the pid and what to do,
 once per silent stretch. It only prints. A campaign folder is resumable, so stop the run yourself,
 reset the chip if it stays unresponsive, and start again on the same folder with `resume=true`.
