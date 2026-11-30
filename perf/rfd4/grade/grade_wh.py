@@ -98,7 +98,7 @@ def designs(work: pathlib.Path, arm, seed):
     """CIF paths by design index for one seed, newest batch dir wins."""
     hits = {}
     for c in CELLS[arm]:
-        for d in sorted((work / c).glob(f"b4*/measure-s{seed}")):
+        for d in sorted((work / c).glob(f"b[0-9]*/measure-s{seed}")):
             for f in sorted(d.glob(f"*_s{seed}_d*.cif")):
                 hits[int(f.stem.rsplit("_d", 1)[1])] = f
     return hits
