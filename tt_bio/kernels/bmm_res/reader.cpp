@@ -52,7 +52,9 @@ void kernel_main() {
                     cb_reserve_back(cb_b, G);
                     w = get_write_ptr(cb_b);
                 }
+#ifndef BRES_NO_B  // time attribution only, as BRES_NO_A
                 noc_async_read_page(c * KT * NT + (TB ? n * KT + k : k * NT + n), sb, w);
+#endif
                 if (++i == G) {
                     noc_async_read_barrier();
                     cb_push_back(cb_b, G);
