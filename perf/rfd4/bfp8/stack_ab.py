@@ -37,12 +37,23 @@ PASSES_PER_DESIGN = 180
 
 @contextlib.contextmanager
 def held(spec):
-    """`MODULE.NAME=EXPR[;MODULE.NAME=EXPR...]` set on tt_bio.MODULE for the duration; nothing when empty."""
+    """`MODULE.NAME=EXPR[;MODULE.NAME=EXPR...]` set on tt_bio.MODULE for the duration; nothing when empty.
+    NAME may be `Class.attr`: the base arm with `rfd4.trunk.TrunkBlock.__call__` replaced by a clone of its input
+    is the pass without its token track, and stack - base is what the token track costs inside the traced pass."""
     prev = []
     for one in [v for v in spec.split(";") if v]:
         name, expr = one.split("=", 1)
-        mod = importlib.import_module("tt_bio." + name.rsplit(".", 1)[0])
-        attr = name.rsplit(".", 1)[1]
+        *path, attr = name.split(".")
+        for cut in range(len(path), 0, -1):   # the longest prefix that is a module; the rest are attributes
+            try:
+                mod = importlib.import_module("tt_bio." + ".".join(path[:cut]))
+                break
+            except ModuleNotFoundError:
+                continue
+        else:
+            raise ModuleNotFoundError(name)
+        for part in path[cut:]:
+            mod = getattr(mod, part)
         prev.append((mod, attr, getattr(mod, attr)))
         setattr(mod, attr, eval(expr))
     try:

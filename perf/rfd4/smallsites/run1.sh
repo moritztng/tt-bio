@@ -45,6 +45,7 @@ for leg in ${3:-probe ab512b1 ab256b8 ab128b32}; do   # a leg is <kind><n>b<batc
     choist) ab $leg $n $b "$B,tok_choist" ;;
     carry) ab $leg $n $b "$B" "rfd4.trunk.CARRY_LOW=False" ;;
     rz) ab $leg $n $b "$B" "rfd4.trunk.RECYCLE_Z8=False" ;;   # the recycle projection reading the bfp8 norm output
+    tokskip) ab $leg $n $b "$B" "rfd4.trunk.TrunkBlock.__call__=lambda self, x, *a, **k: ttnn.clone(x)" ;;   # stack - base = the token track (z differs by design)
     fuseh) ab $leg $n $b "$H4,pair_bias_fuse" "" "$H4" ;;   # the bias fusion alone: both arms' bias at one fidelity
     pbuild) pbuild $leg $n $b ;;
     *) echo "unknown leg $leg"; false ;;
