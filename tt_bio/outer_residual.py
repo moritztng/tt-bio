@@ -33,8 +33,11 @@ KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "outer_residual"
 Z_CB, I_CB, J_CB, OUT_CB, LO_CB = 0, 1, 2, 16, 17
 GRAN = 4
 # Bench knob (0 in every model path): bits that skip DM work, 1 z reads, 2 pj4 row reads, 4 writes.
-# 8 skips the reader's per-tile pj row copy (PJ_TILES), 16 the writer's statistics page build (stats_eps).
+# 8 skips the reader's per-tile pj row copy (PJ_TILES), 16 the writer's statistics page build (stats_eps), 32 the
+# arithmetic (compute copies z to the output: the program's plumbing alone).
 DM = 0
+# Groups of GRAN tiles a core holds of z, the pj rows and the output (bench knob; 2 in every model path).
+DEPTH = 2
 # pj as [B, n, C] tiles, read a block of 32 rows at a time and row i copied in L1 (kernels/outer_residual/reader.cpp
 # OR_PJT), instead of pj4 [B, n, 1, C] and two 64 B DRAM reads a work tile. Bit-identical. False: the pj4 reads (bench
 # base arm).
@@ -79,7 +82,7 @@ def _build(z, pi, pj4, out, lo, device, stats=None, eps=None):
     _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, pages // unit, 0)
     work1, work2 = work1 * unit, work2 * unit
 
-    def cb(idx, dtype, size, tiles=2 * GRAN):
+    def cb(idx, dtype, size, tiles=DEPTH * GRAN):
         fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=size)
         return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=grid, format_descriptors=[fmt])
 
@@ -159,7 +162,7 @@ def outer_residual(z, pi, pj, stats_eps=None):
         B, n = int(z.shape[0]), int(z.shape[1])
         stats = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT,
                                                device, ttnn.DRAM_MEMORY_CONFIG)
-    key = (device.id(), tuple(int(d) for d in z.shape), str(z.dtype), GRAN, DM, len(pj4.shape), stats_eps)
+    key = (device.id(), tuple(int(d) for d in z.shape), str(z.dtype), GRAN, DM, DEPTH, len(pj4.shape), stats_eps)
     if key not in _CACHE:
         _CACHE[key] = _build(z, pi, pj4, out, lo, device, stats, stats_eps)
     kernels, cbs = _CACHE[key]
