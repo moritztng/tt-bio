@@ -34,7 +34,8 @@ Z_CB, I_CB, J_CB, OUT_CB, LO_CB = 0, 1, 2, 16, 17
 GRAN = 4
 # Bench knob (0 in every model path): bits that skip DM work, 1 z reads, 2 pj4 row reads, 4 writes.
 # 8 skips the reader's per-tile pj row copy (PJ_TILES), 16 the writer's statistics page build (stats_eps), 32 the
-# arithmetic (compute copies z to the output: the program's plumbing alone).
+# arithmetic (compute copies z to the output: the program's plumbing alone), 64 walks z's pages in sequence (wrong
+# tiles meet, same bytes: the cost of the (b, jt, i, ct) walk alone).
 DM = 0
 # Groups of GRAN tiles a core holds of z, the pj rows and the output (bench knob; 2 in every model path).
 DEPTH = 2
