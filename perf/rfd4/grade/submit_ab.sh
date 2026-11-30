@@ -1,0 +1,54 @@
+#!/bin/bash
+# Queue one lever's quality arm and its whole-design A/B in the same cells: each cell runs the
+# lever and the base (the same tree, lever off) back to back on ONE chip, so s a design per arm
+# is a same-chip pair and the lever's 32 designs are the n the RFD4 gate used.
+#
+#   submit_ab.sh <lever arm> <base arm> <tree dir on the box> "<width args>" <TT_BIO_LEVERS value>
+#
+# Two cells: `a` runs lever then base on seeds 1010-1013, `b` runs base then lever on 1110-1113,
+# so the order is counterbalanced. Out dirs are <arm>-a and <arm>-b, the layout grade_wh.py reads.
+# Arms run so far:
+#   t1b8   / wb    t4f36fa9f73  "--batch 4 --lane-width 1"  +trimul_t1b8_near  (rfn-wh-bytes, on .103)
+#   t1b8b4 / wbb4  t4f36fa9f73  "--batch 4"                 +trimul_t1b8_near
+# A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
+set -eu
+larm=$1 barm=$2 tree=$3 width=$4 lev=$5
+BOX=${BOX:-ubuntu@172.16.102.103}
+ROW=${ROW:-rfn-grade2}
+QNAME=${QNAME:-1-rfn-a-grade2}
+R=spd/$ROW
+CACHE=${CACHE:-/home/ubuntu/$R/cache}
+SPEC=${SPEC:-/home/ubuntu/$R/spec/rfd4_S336.yaml}
+
+ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/out ~/$R/leases
+  ln -sfn ~/spd/spd-orchestrator/run_cell.sh ~/$R/run_cell.sh
+  test -f $tree/perf/rfd4/fair/run.py && test -f $SPEC && test -d $CACHE/huggingface"
+
+for part in a:1000:L:B b:1100:B:L; do
+  IFS=: read -r p seed first second <<< "$part"
+  name=ab-$larm-$p
+  cat > /tmp/$ROW-$name.sh <<CELL
+# $ROW: RFD4 336 lever/base pair on one chip ($width, $lev), seed base $seed, order $first$second
+# mem: 24
+# cap: 2700
+[ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
+T=$tree
+one() {  # one <L|B>
+  if [ \$1 = L ]; then O=\$HOME/$R/out/$larm-$p; LEV="TT_BIO_LEVERS=$lev"; else O=\$HOME/$R/out/$barm-$p; LEV="TT_BIO_ROW=$ROW"; fi
+  [ -f \$O/done ] && return 0
+  rm -rf \$O
+  TREE=\$T bash \$HOME/$R/run_cell.sh \$CHIP \$O/cell 1300 -- \\
+    env TT_BIO_CACHE=$CACHE BOLTZ_CACHE=$CACHE HF_HOME=$CACHE/huggingface \$LEV \\
+    python \$T/perf/rfd4/fair/run.py --spec $SPEC --weights nvidia/RFD4-Proteina \\
+      --out \$O --part wh --shared-box --max-foreign-cores 60 $width \\
+      --batches 4 --max-attempts 4 --seed $seed || exit \$?
+  echo \$CHIP > \$O/chip
+  touch \$O/done
+}
+one $first
+one $second
+CELL
+  scp -q /tmp/$ROW-$name.sh $BOX:/tmp/
+  ssh -o BatchMode=yes $BOX "mv /tmp/$ROW-$name.sh ~/spd/pool/queue/$QNAME-$name.sh"
+  echo "queued $QNAME-$name.sh"
+done
