@@ -4,6 +4,8 @@
 #   xN-D-A,B[,C]   lanes.py at N tokens: D designs a call as lanes of A against lanes of B (the last is the base)
 #   dN-D-A,B       the same call with T1's a / b held bf16 at every width (lever trimul_t1b8 out), 2 reps: whether the
 #                  digest moves with the lane itself or with the dtype the lane picks (t1_pair_free reads B x cores)
+#   bN-D-A         lanes of A only, 2 reps, every design's digest written: the same leg on a p300c and a p150a from one
+#                  tree says whether a design depends on the board (the board question, D-rfn-113)
 #   sN-bB          stage skips of the tail inside the traced trunk pass at N tokens, batch B (stack_ab.py, one stage of
 #                  compute_ln.cpp compiled out in the base arm, alternated with the real pass): T2_ABL bits 1 layer_norm,
 #                  2 p GEMM, 8 epilogue, 16 sigmoid, 91 all compute. (real - skipped) / 14 calls is the stage, a call.
@@ -38,7 +40,7 @@ for leg in ${3:-x256-8-8,4 s256-b4 s256-b8 x352-4-4,2,1 x320-10-5,2 x288-21-7,3 
   case $leg in
     x*) reps=${REPS:-$(case $n in 256) echo 20 ;; 288) echo 3 ;; 320) echo 4 ;; 352) echo 5 ;; *) echo 4 ;; esac)}
         hold=$(case $n in 256) echo 2400 ;; 288) echo 1500 ;; 320) echo 1300 ;; 352) echo 1300 ;; *) echo 900 ;; esac) ;;
-    d*) reps=2; hold=600 ;;
+    d*|b*) reps=2; hold=600 ;;
     s*) hold=1800 ;;
   esac
   window $hold $leg || { stamp "no window by the deadline at $leg"; break; }
@@ -47,7 +49,7 @@ for leg in ${3:-x256-8-8,4 s256-b4 s256-b8 x352-4-4,2,1 x320-10-5,2 x288-21-7,3 
   case $leg in
     d*) TT_BIO_LEVERS=${B//trimul_t1b8,/} timeout $hold $PY perf/rfd4/bhlane/lanes.py --spec $(spec $n) --weights $W \
           --out $R/$leg.json --designs $d --widths $w --reps $reps ;;
-    x*) timeout $hold $PY perf/rfd4/bhlane/lanes.py --spec $(spec $n) --weights $W --out $R/$leg.json \
+    x*|b*) timeout $hold $PY perf/rfd4/bhlane/lanes.py --spec $(spec $n) --weights $W --out $R/$leg.json \
           --designs $d --widths $w --reps $reps ;;
     s*) b=${d#b}; mkdir -p $R/$leg
         while read -r tag abl; do
