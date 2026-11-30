@@ -33,6 +33,10 @@
 #   rpc{2,3} / rpcb{2,3}  the same both-lever pair pinned with CHIPS=2 and CHIPS=3, the two chips whose runs differed (D-rfn-104)
 #   rq01..rq20 / rqb01..rqb10  t414e47d8ce "--batch 4" PARTS=b ONLY=L or ONLY=B QNAME=5-rfn-grade2: the repeat set
 #   that classifies the one 0.021 A event (D-rfn-115), 20 runs both levers on and 10 off, digests only
+#   cnd / cndb  t8a65d2c452 "--batch 4" PARTS=b lever "" BLEV=-trimul_t1b8_near-pair_recycle: rfn-land's flip
+#   candidate, where the two levers are ON by default, so the lever arm takes no TT_BIO_LEVERS (an empty value
+#   is falsy in `model_levers`, which then uses the tree's own set) and the base arm signs them off.
+# BLEV=<lever string> gives the base arm a TT_BIO_LEVERS of its own; unset, the base arm runs the tree's defaults.
 # ONLY=L or ONLY=B runs one arm in the cell (no pair, so no timing claim).
 # CHIPS="<n ...>" pins the cell to those chips (the pool's `# chips:` line); unset, it takes the next lent chip.
 # A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
@@ -70,7 +74,7 @@ ${CHIPS:+# chips: $CHIPS}
 [ -f ~/japanfold/env.sh ] && . ~/japanfold/env.sh > /dev/null 2>&1
 T=$tree
 one() {  # one <L|B>
-  if [ \$1 = L ]; then O=\$HOME/$R/out/$larm-$p; LEV="TT_BIO_LEVERS=$lev"; else O=\$HOME/$R/out/$barm-$p; LEV="TT_BIO_ROW=$ROW"; fi
+  if [ \$1 = L ]; then O=\$HOME/$R/out/$larm-$p; LEV="TT_BIO_LEVERS=$lev"; else O=\$HOME/$R/out/$barm-$p; LEV="${BLEV:+TT_BIO_LEVERS=$BLEV }TT_BIO_ROW=$ROW"; fi
   [ -f \$O/done ] && return 0
   rm -rf \$O
   TREE=\$T bash \$HOME/$R/run_cell.sh \$CHIP \$O/cell 1300 -- \\
