@@ -33,6 +33,7 @@ from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, LONG_POLL_S,
                                     ControllerClient, HttpProgressQueue, diffusion_precision,
                                     run_config_hash)
 from tt_bio.envflags import env_flag
+from tt_bio import hostlane
 from tt_bio import ranking as rank
 from tt_bio.cache import EMPTY_MSA, cached, msa_cache_dir, msa_pinned, seq_hash, single_flight, staged
 from tt_bio.capabilities import check_capabilities
@@ -892,6 +893,14 @@ def _protenix_family() -> tuple[str, ...]:
     from tt_bio.main import PROTENIX_FAMILY
 
     return PROTENIX_FAMILY
+
+
+def _conf_list(conf):
+    """The per-sample confidence list of a fold run with confidence_later: the fold returned once the chip was
+    done, and this waits for the host lane's post-processing. Called from ``finish``, so in the worker loop it
+    waits on the finisher thread while the chip folds the next job."""
+    conf = conf()
+    return conf if isinstance(conf, list) else [conf]
 
 
 def _finishes_on_host(cfg: dict[str, Any]) -> bool:
@@ -1874,12 +1883,11 @@ class _WorkerState:
                 n_cycles=cfg.get("recycling_steps"), trace=_protenix_trace(cfg) and _protenix_region_reserved(),
                 return_confidence=True, max_parallel_samples=cfg.get("max_parallel_samples"),
                 distogram=bool(cfg.get("write_pae")), guidance=guidance, trunk_cache=trunk_cache,
-                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS)
-        confs = conf if isinstance(conf, list) else [conf]
+                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS, confidence_later=True)
 
         # Rank, write and emit through the Protenix-v2 builder: OpenDDE rides that trunk, sampler
         # and ConfidenceHead, so it gets the same structure names and the same metrics row.
-        return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, confs)
+        return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, _conf_list(conf))
 
     def _protenix_inputs(self, path: Path, cfg: dict[str, Any]):
         """Sequences -> (optional per-chain MSA) -> model-ready features for one target.
@@ -2039,10 +2047,9 @@ class _WorkerState:
                 # every protenix fold ran the untraced per-step dispatch. The OpenDDE branch
                 # above forwards it, which is why the flag looked plumbed.
                 trace=_protenix_trace(cfg) and _protenix_region_reserved(),
-                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS,
+                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS, confidence_later=True,
             )
-        confs = conf if isinstance(conf, list) else [conf]
-        return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, confs)
+        return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, _conf_list(conf))
 
     def predict_many(self, paths: list, cfg: dict[str, Any]):
         """Fold several targets in one batched diffusion trajectory. Returns one
@@ -2751,7 +2758,7 @@ def run_worker_loop(
                 settle = _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
                 drain()                        # at most one finish in flight
                 if host_finish:
-                    pending = (job["id"], finisher.submit(settle))
+                    pending = (job["id"], finisher.submit(hostlane.beside(settle)))
                 else:
                     settle()
                 inflight = None
