@@ -1,0 +1,252 @@
+
+## wh t1_opendde: 6 flagged of 16 buckets
+   1088   2x17  2.54 of 4.00 GiB                             
+   1120         2.69 of 4.00 GiB                             
+   1152         2.85 of 4.00 GiB                             
+   1184  prime  3.01 of 4.00 GiB                             
+   1216   2x19  3.17 of 4.00 GiB                             
+   1248   3x13  3.34 of 4.00 GiB                             
+   1280         3.52 of 4.00 GiB                             
+   1312  prime  3.69 of 4.00 GiB                             
+   1344         3.88 of 4.00 GiB                             
+   1376  prime  4.06 of 4.00 GiB declines (cap)              FALLBACK
+   1408   4x11  4.25 of 4.00 GiB declines (cap)              FALLBACK
+   1440         4.45 of 4.00 GiB declines (cap)              FALLBACK
+   1472   2x23  4.65 of 4.00 GiB declines (cap)              FALLBACK
+   1504  prime  4.85 of 4.00 GiB declines (cap)              FALLBACK
+   1536         5.06 of 4.00 GiB declines (cap)              FALLBACK
+   1568         5.28 of 4.00 GiB declines (chunking)           
+
+## wh t1_mol1_448: 9 flagged of 16 buckets
+   1088   2x17  2.96 of 4.00 GiB                             
+   1120         3.14 of 4.00 GiB                             
+   1152         3.32 of 4.00 GiB                             
+   1184  prime  3.51 of 4.00 GiB                             
+   1216   2x19  3.70 of 4.00 GiB                             
+   1248   3x13  3.90 of 4.00 GiB                             
+   1280         4.10 of 4.00 GiB declines (cap)              FALLBACK
+   1312  prime  4.31 of 4.00 GiB declines (cap)              FALLBACK
+   1344         4.52 of 4.00 GiB declines (cap)              FALLBACK
+   1376  prime  4.74 of 4.00 GiB declines (cap)              FALLBACK
+   1408   4x11  4.96 of 4.00 GiB declines (cap)              FALLBACK
+   1440         5.19 of 4.00 GiB declines (cap)              FALLBACK
+   1472   2x23  5.42 of 4.00 GiB declines (cap)              FALLBACK
+   1504  prime  5.66 of 4.00 GiB declines (cap)              FALLBACK
+   1536         5.91 of 4.00 GiB declines (cap)              FALLBACK
+   1568         6.15 of 4.00 GiB declines (chunking)           
+
+## wh t1_mol1_320: 2 flagged of 16 buckets
+   1088   2x17  2.12 of 4.00 GiB                             
+   1120         2.24 of 4.00 GiB                             
+   1152         2.37 of 4.00 GiB                             
+   1184  prime  2.51 of 4.00 GiB                             
+   1216   2x19  2.64 of 4.00 GiB                             
+   1248   3x13  2.79 of 4.00 GiB                             
+   1280         2.93 of 4.00 GiB                             
+   1312  prime  3.08 of 4.00 GiB                             
+   1344         3.23 of 4.00 GiB                             
+   1376  prime  3.39 of 4.00 GiB                             
+   1408   4x11  3.54 of 4.00 GiB                             
+   1440         3.71 of 4.00 GiB                             
+   1472   2x23  3.87 of 4.00 GiB                             
+   1504  prime  4.04 of 4.00 GiB declines (cap)              FALLBACK
+   1536         4.22 of 4.00 GiB declines (cap)              FALLBACK
+   1568         4.40 of 4.00 GiB declines (chunking)           
+
+## wh t1_protenix_v2: 0 flagged of 16 buckets
+   1088   2x17  1.69 of 4.00 GiB                             
+   1120         1.79 of 4.00 GiB                             
+   1152         1.90 of 4.00 GiB                             
+   1184  prime  2.01 of 4.00 GiB                             
+   1216   2x19  2.12 of 4.00 GiB                             
+   1248   3x13  2.23 of 4.00 GiB                             
+   1280         2.34 of 4.00 GiB                             
+   1312  prime  2.46 of 4.00 GiB                             
+   1344         2.58 of 4.00 GiB                             
+   1376  prime  2.71 of 4.00 GiB                             
+   1408   4x11  2.84 of 4.00 GiB                             
+   1440         2.97 of 4.00 GiB                             
+   1472   2x23  3.10 of 4.00 GiB                             
+   1504  prime  3.24 of 4.00 GiB                             
+   1536         3.38 of 4.00 GiB                             
+   1568         3.52 of 4.00 GiB declines (chunking)           
+
+## wh t1_openfold3: 0 flagged of 16 buckets
+   1088   2x17  0.85 of 4.00 GiB                             
+   1120         0.90 of 4.00 GiB                             
+   1152         0.95 of 4.00 GiB                             
+   1184  prime  1.00 of 4.00 GiB                             
+   1216   2x19  1.06 of 4.00 GiB                             
+   1248   3x13  1.11 of 4.00 GiB                             
+   1280         1.17 of 4.00 GiB                             
+   1312  prime  1.23 of 4.00 GiB                             
+   1344         1.29 of 4.00 GiB                             
+   1376  prime  1.35 of 4.00 GiB                             
+   1408   4x11  1.42 of 4.00 GiB                             
+   1440         1.48 of 4.00 GiB                             
+   1472   2x23  1.55 of 4.00 GiB                             
+   1504  prime  1.62 of 4.00 GiB                             
+   1536         1.69 of 4.00 GiB                             
+   1568         1.76 of 4.00 GiB declines (chunking)           
+
+## wh t1_boltz2: 0 flagged of 16 buckets
+   1088   2x17  0.85 of 4.00 GiB                             
+   1120         0.90 of 4.00 GiB                             
+   1152         0.95 of 4.00 GiB                             
+   1184  prime  1.00 of 4.00 GiB                             
+   1216   2x19  1.06 of 4.00 GiB                             
+   1248   3x13  1.11 of 4.00 GiB                             
+   1280         1.17 of 4.00 GiB                             
+   1312  prime  1.23 of 4.00 GiB                             
+   1344         1.29 of 4.00 GiB                             
+   1376  prime  1.35 of 4.00 GiB                             
+   1408   4x11  1.42 of 4.00 GiB                             
+   1440         1.48 of 4.00 GiB                             
+   1472   2x23  1.55 of 4.00 GiB                             
+   1504  prime  1.62 of 4.00 GiB                             
+   1536         1.69 of 4.00 GiB                             
+   1568         1.76 of 4.00 GiB declines (chunking)           
+
+## wh t1_rf3: 0 flagged of 16 buckets
+   1088   2x17  0.85 of 4.00 GiB                             
+   1120         0.90 of 4.00 GiB                             
+   1152         0.95 of 4.00 GiB                             
+   1184  prime  1.00 of 4.00 GiB                             
+   1216   2x19  1.06 of 4.00 GiB                             
+   1248   3x13  1.11 of 4.00 GiB                             
+   1280         1.17 of 4.00 GiB                             
+   1312  prime  1.23 of 4.00 GiB                             
+   1344         1.29 of 4.00 GiB                             
+   1376  prime  1.35 of 4.00 GiB                             
+   1408   4x11  1.42 of 4.00 GiB                             
+   1440         1.48 of 4.00 GiB                             
+   1472   2x23  1.55 of 4.00 GiB                             
+   1504  prime  1.62 of 4.00 GiB                             
+   1536         1.69 of 4.00 GiB                             
+   1568         1.76 of 4.00 GiB declines (chunking)           
+
+## bh t1_opendde: 0 flagged of 16 buckets
+   1088   2x17  2.54 of 10.67 GiB                            
+   1120         2.69 of 10.67 GiB                            
+   1152         2.85 of 10.67 GiB                            
+   1184  prime  3.01 of 10.67 GiB                            
+   1216   2x19  3.17 of 10.67 GiB                            
+   1248   3x13  3.34 of 10.67 GiB                            
+   1280         3.52 of 10.67 GiB                            
+   1312  prime  3.69 of 10.67 GiB                            
+   1344         3.88 of 10.67 GiB                            
+   1376  prime  4.06 of 10.67 GiB                            
+   1408   4x11  4.25 of 10.67 GiB                            
+   1440         4.45 of 10.67 GiB                            
+   1472   2x23  4.65 of 10.67 GiB                            
+   1504  prime  4.85 of 10.67 GiB                            
+   1536         5.06 of 10.67 GiB                            
+   1568         5.28 of 10.67 GiB declines (chunking)           
+
+## bh t1_mol1_448: 0 flagged of 16 buckets
+   1088   2x17  2.96 of 10.67 GiB                            
+   1120         3.14 of 10.67 GiB                            
+   1152         3.32 of 10.67 GiB                            
+   1184  prime  3.51 of 10.67 GiB                            
+   1216   2x19  3.70 of 10.67 GiB                            
+   1248   3x13  3.90 of 10.67 GiB                            
+   1280         4.10 of 10.67 GiB                            
+   1312  prime  4.31 of 10.67 GiB                            
+   1344         4.52 of 10.67 GiB                            
+   1376  prime  4.74 of 10.67 GiB                            
+   1408   4x11  4.96 of 10.67 GiB                            
+   1440         5.19 of 10.67 GiB                            
+   1472   2x23  5.42 of 10.67 GiB                            
+   1504  prime  5.66 of 10.67 GiB                            
+   1536         5.91 of 10.67 GiB                            
+   1568         6.15 of 10.67 GiB declines (chunking)           
+
+## bh t1_mol1_320: 0 flagged of 16 buckets
+   1088   2x17  2.12 of 10.67 GiB                            
+   1120         2.24 of 10.67 GiB                            
+   1152         2.37 of 10.67 GiB                            
+   1184  prime  2.51 of 10.67 GiB                            
+   1216   2x19  2.64 of 10.67 GiB                            
+   1248   3x13  2.79 of 10.67 GiB                            
+   1280         2.93 of 10.67 GiB                            
+   1312  prime  3.08 of 10.67 GiB                            
+   1344         3.23 of 10.67 GiB                            
+   1376  prime  3.39 of 10.67 GiB                            
+   1408   4x11  3.54 of 10.67 GiB                            
+   1440         3.71 of 10.67 GiB                            
+   1472   2x23  3.87 of 10.67 GiB                            
+   1504  prime  4.04 of 10.67 GiB                            
+   1536         4.22 of 10.67 GiB                            
+   1568         4.40 of 10.67 GiB declines (chunking)           
+
+## bh t1_protenix_v2: 0 flagged of 16 buckets
+   1088   2x17  1.69 of 10.67 GiB                            
+   1120         1.79 of 10.67 GiB                            
+   1152         1.90 of 10.67 GiB                            
+   1184  prime  2.01 of 10.67 GiB                            
+   1216   2x19  2.12 of 10.67 GiB                            
+   1248   3x13  2.23 of 10.67 GiB                            
+   1280         2.34 of 10.67 GiB                            
+   1312  prime  2.46 of 10.67 GiB                            
+   1344         2.58 of 10.67 GiB                            
+   1376  prime  2.71 of 10.67 GiB                            
+   1408   4x11  2.84 of 10.67 GiB                            
+   1440         2.97 of 10.67 GiB                            
+   1472   2x23  3.10 of 10.67 GiB                            
+   1504  prime  3.24 of 10.67 GiB                            
+   1536         3.38 of 10.67 GiB                            
+   1568         3.52 of 10.67 GiB declines (chunking)           
+
+## bh t1_openfold3: 0 flagged of 16 buckets
+   1088   2x17  0.85 of 10.67 GiB                            
+   1120         0.90 of 10.67 GiB                            
+   1152         0.95 of 10.67 GiB                            
+   1184  prime  1.00 of 10.67 GiB                            
+   1216   2x19  1.06 of 10.67 GiB                            
+   1248   3x13  1.11 of 10.67 GiB                            
+   1280         1.17 of 10.67 GiB                            
+   1312  prime  1.23 of 10.67 GiB                            
+   1344         1.29 of 10.67 GiB                            
+   1376  prime  1.35 of 10.67 GiB                            
+   1408   4x11  1.42 of 10.67 GiB                            
+   1440         1.48 of 10.67 GiB                            
+   1472   2x23  1.55 of 10.67 GiB                            
+   1504  prime  1.62 of 10.67 GiB                            
+   1536         1.69 of 10.67 GiB                            
+   1568         1.76 of 10.67 GiB declines (chunking)           
+
+## bh t1_boltz2: 0 flagged of 16 buckets
+   1088   2x17  0.85 of 10.67 GiB                            
+   1120         0.90 of 10.67 GiB                            
+   1152         0.95 of 10.67 GiB                            
+   1184  prime  1.00 of 10.67 GiB                            
+   1216   2x19  1.06 of 10.67 GiB                            
+   1248   3x13  1.11 of 10.67 GiB                            
+   1280         1.17 of 10.67 GiB                            
+   1312  prime  1.23 of 10.67 GiB                            
+   1344         1.29 of 10.67 GiB                            
+   1376  prime  1.35 of 10.67 GiB                            
+   1408   4x11  1.42 of 10.67 GiB                            
+   1440         1.48 of 10.67 GiB                            
+   1472   2x23  1.55 of 10.67 GiB                            
+   1504  prime  1.62 of 10.67 GiB                            
+   1536         1.69 of 10.67 GiB                            
+   1568         1.76 of 10.67 GiB declines (chunking)           
+
+## bh t1_rf3: 0 flagged of 16 buckets
+   1088   2x17  0.85 of 10.67 GiB                            
+   1120         0.90 of 10.67 GiB                            
+   1152         0.95 of 10.67 GiB                            
+   1184  prime  1.00 of 10.67 GiB                            
+   1216   2x19  1.06 of 10.67 GiB                            
+   1248   3x13  1.11 of 10.67 GiB                            
+   1280         1.17 of 10.67 GiB                            
+   1312  prime  1.23 of 10.67 GiB                            
+   1344         1.29 of 10.67 GiB                            
+   1376  prime  1.35 of 10.67 GiB                            
+   1408   4x11  1.42 of 10.67 GiB                            
+   1440         1.48 of 10.67 GiB                            
+   1472   2x23  1.55 of 10.67 GiB                            
+   1504  prime  1.62 of 10.67 GiB                            
+   1536         1.69 of 10.67 GiB                            
+   1568         1.76 of 10.67 GiB declines (chunking)           

@@ -1956,18 +1956,18 @@ def forget_trimul_inproj_refusals() -> None:
     _trimul_tail.T1_REFUSED.clear()
 
 
+# T1's outputs (a, b, g_out) may hold a third of the part's DRAM: 4 GiB on a 12 GiB Wormhole chip, which serves
+# Protenix-v2's c_z 256 and Boltz-2's c_z 128 up to 1536 tokens (warm fold 1.36x and 1.63x on WH at 1536,
+# state/spd-bet-t1reach.md). 5 GiB on the same chip served OpenDDE's c_z 384 at 1504 tokens and tripled its trimul time,
+# so the share stops at a third. Never below the fused projection's measured cap, so a part that reports no DRAM keeps it.
+T1_DRAM_DEN = 3
+
+
 def _t1_cap(seq_len: int, hidden: int, batch: int) -> int:
-    """Bytes T1's outputs (a, b, g_out) may occupy at this shape under the levers in force."""
-    # Screen hook for spd-bet-t1reach: the cap forced, so a fold can be read with T1 serving a shape the levers
-    # decline. Read per call because a harness arm sets it after import. Goes when the cap becomes one rule.
-    screen = os.environ.get("TT_BIO_T1_CAP_BYTES")
-    if screen:
-        return int(screen)
-    cap = _trimul_inproj_budget(seq_len, hidden, batch) * (
-        3 if lever("trimul_t1_3g") else 2 if lever("trimul_t1_2g") else 1)
-    if lever("trimul_t1_part"):
-        cap = _single_shot_budget(cap, _dram_total_bytes())
-    return cap
+    """Bytes T1's outputs (a, b, g_out) may occupy at this shape: the part's T1 share of DRAM, halved with the
+    shape's fused budget each time the device refused that shape."""
+    share = max(_TRIMUL_INPROJ_FUSED_BYTES, _dram_total_bytes() // T1_DRAM_DEN)
+    return share * _trimul_inproj_budget(seq_len, hidden, batch) // _TRIMUL_INPROJ_FUSED_BYTES
 
 
 # Narrowest channel chunk the in-projection may take. The channel loop consumes the fused
