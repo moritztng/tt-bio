@@ -47,6 +47,7 @@ def _run(monkeypatch, recycle_z8, mm_serves=True, h_dtype=ttnn.bfloat8_b):
 
     tr = object.__new__(T.Trunk)
     tr.dtype, tr.compute_kernel_config, tr._lin = ttnn.bfloat16, types.SimpleNamespace(), lin
+    tr.z_proj, tr.z_fused = object(), None   # the one-program recycle stays off
     init, prev = _Tensor("init", ttnn.bfloat8_b), _Tensor("prev", ttnn.bfloat8_b)
     out = tr._recycle(init, prev, None, None, ttnn.bfloat8_b)
     assert out.name == "out" and not (out.freed or init.freed or prev.freed)
