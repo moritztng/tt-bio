@@ -185,28 +185,39 @@ SERIAL_HOST = True
 
 
 @contextlib.contextmanager
+def host_threads(cap: int):
+    """Run a block of host tensor math on at most ``cap`` torch threads.
+
+    A sampler's per-step host work is token- or atom-sized. A pool wider than the cores the
+    process really gets costs far more than the work, and torch sizes its pool to the machine,
+    not to what is free on it. The thread count changes the summation order of the reductions,
+    so a CIF digest can move with it (it already depends on the host's core count); the
+    accuracy does not.
+    """
+    import torch
+
+    n = torch.get_num_threads()
+    if not SERIAL_HOST or n <= cap:
+        yield
+        return
+    torch.set_num_threads(cap)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(n)
+
+
 def serial_host():
-    """Run a block of tiny host tensor math on one torch thread.
+    """Run a block of tiny host tensor math on one torch thread (:func:`host_threads`).
 
     A diffusion sampler does a few atom-sized ops on the host every step (the random
     augmentation, Boltz-2's rigid alignment). At 4117 atoms each is microseconds of work, and
     fanning it out to every core costs more than the work: measured per step on a loaded qb1
     (loadavg 11-16, 16 threads) 10-12 ms against 1.1 ms on one thread, and on qb2 at loadavg 6
     0.9 ms against 0.4 ms. Two hundred steps a fold make that 2 s of a 15 s Boltz-2 fold on a
-    busy host. The thread count changes the summation order of the reductions, so the CIF
-    digest can move (it already depends on the host's core count); the accuracy does not.
+    busy host.
     """
-    import torch
-
-    n = torch.get_num_threads()
-    if not SERIAL_HOST or n == 1:
-        yield
-        return
-    torch.set_num_threads(1)
-    try:
-        yield
-    finally:
-        torch.set_num_threads(n)
+    return host_threads(1)
 
 
 def bind_host_threads() -> None:
