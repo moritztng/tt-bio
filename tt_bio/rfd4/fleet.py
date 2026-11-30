@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import base64
 import json
-import time
 from pathlib import Path
 from typing import Any
 
@@ -113,7 +112,7 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
     failures: dict[str, str] = {}
     after, announced = 0, False
     while True:
-        snap = client.events(run_id, after)
+        snap = client.events(run_id, after, wait=0.5)
         for ev in snap.get("events", []):
             after = max(after, int(ev.get("seq", after)))
             if ev.get("event") == "start" and not announced:
@@ -151,7 +150,6 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
             return []
         if status in ("ok", "failed"):
             break
-        time.sleep(0.5)
 
     for name, err in failures.items():
         print(f"  ✗ {name}: {(err.splitlines() or ['failed'])[0]}", flush=True)

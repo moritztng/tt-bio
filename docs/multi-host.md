@@ -65,7 +65,7 @@ While the command runs, these reads are free to poll:
 | `GET /cluster` | what the host advertises (below) |
 | `GET /runs/<run>/jobs` | `{"jobs": [{"id", "status", "stage"}]}`, one per input; `stage` is `prepare`, `msa`, `fold`, `score` or `save` |
 | `GET /runs/<run>/status` | `{"status": "running" \| "ok" \| "failed" \| "canceled" \| "missing"}` |
-| `GET /runs/<run>/events?after=<seq>` | up to 500 progress events after `seq`, plus the run's totals |
+| `GET /runs/<run>/events?after=<seq>` | up to 500 progress events after `seq`, plus the run's totals. Add `&wait=<s>` (2.5 at most) and the answer is held that long or until the run ends, so a loop on it sees the end at once without polling faster |
 | `GET /runs/<run>/results` | the result row of every finished job |
 | `POST /runs/<run>/cancel` | stops new leases and marks unfinished jobs canceled; a job already on a chip runs to its end and its result is dropped |
 | `GET /healthz` | `{"ok": true}` |
@@ -110,8 +110,11 @@ workers unchanged; it is the model configuration the submitting command built.
 
 **`POST /lease`** `{"worker": {...}, "batch_size": 1}` answers
 `{"run_id", "config", "jobs": [{"id", "name", "input_b64"}], "lease_s"}`, or
-`{"jobs": [], "lease_s"}` when there is nothing to do. Every job in one answer belongs to
-one run. `worker` is the advertisement above: `worker_id`, `host`, `accelerator`,
+`{"jobs": [], "lease_s"}` when there is nothing to do. With `"wait_s"` in the request the
+empty answer is held until a run is created or that many seconds pass (2.5 at most), so
+an idle worker starts a job as it is submitted. tt-bio's workers send it; a scheduler that
+ignores it and answers at once is polled once a second instead. Every job in one answer
+belongs to one run. `worker` is the advertisement above: `worker_id`, `host`, `accelerator`,
 `device_id`, `label` and `model`, plus `warm`: `run_config_hash(config)` of the weights it
 has resident, or null. Among the owners with the fewest chips in use, the controller gives
 a worker a job whose run hashes to its `warm` before an older one that would make it reload,
