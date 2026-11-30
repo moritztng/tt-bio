@@ -11,7 +11,8 @@
 #include "api/dataflow/dataflow_api.h"
 
 // Bench knob outer_residual.DM (0 in every model path): 1 skip z reads, 2 skip pj4 reads, 4 skip writes (writer),
-// 8 skip the OR_PJT row copy, 16 skip the OR_STATS page build (writer).
+// 8 skip the OR_PJT row copy, 16 skip the OR_STATS page build (writer), 64 read and write z's pages in sequence
+// (work item w is page w: the wrong tiles meet, the same bytes move, only the walk over DRAM differs).
 #ifndef OR_DM
 #define OR_DM 0
 #endif
@@ -91,7 +92,7 @@ void kernel_main() {
             const uint32_t i = (w / KT) % N;
             const uint32_t bj = w / RUN;
             const uint32_t bi = (bj / NT) * N + i;   // b * N + i
-            if constexpr (!(OR_DM & 1)) noc_async_read_page((bi * NT + bj % NT) * KT + ct, sz, wz);
+            if constexpr (!(OR_DM & 1)) noc_async_read_page(OR_DM & 64 ? w : (bi * NT + bj % NT) * KT + ct, sz, wz);
 #if OR_PJT
             // row i of pj's tile (b, i / 32, ct) from the block read below, into the slot's row 0 by core stores
             if (bi / 32 != pblk) {

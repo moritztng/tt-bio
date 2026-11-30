@@ -30,6 +30,9 @@ ap.add_argument("--ddm", default="0")
 ap.add_argument("--wfl", type=int, default=0, metavar="ROUNDS",
                 help="ROUNDS of [barrier, flush] (outer_residual.WRITE_FLUSH) at DM 0, with and without statistics, "
                      "and whether the two write the same tensors")
+ap.add_argument("--walk", type=int, default=0, metavar="ROUNDS",
+                help="ROUNDS of DM [0, 64, 32, 96]: the program and its copy-only form on the model's walk and on "
+                     "z's pages in sequence (walk_dm<d>_ms, a list)")
 ap.add_argument("--stock", action="store_true", help="ttnn.clone of z beside it: a stock op moving the same bytes")
 ap.add_argument("--stats", action="store_true")
 ap.add_argument("--sdm", default="", help="DM values timed on the stats producer too (stats_dm<d>_ms), e.g. 8,16,24")
@@ -112,6 +115,18 @@ for n in (int(v) for v in A.ns.split(",")):
                 rec[f"{tag}{on}_ms"] = ms[on]
             rec[f"{tag}_equal"] = all(bool(torch.equal(a, b)) for a, b in zip(host[0], host[1]))
         OR.WRITE_FLUSH = False
+    if A.walk:
+        ms = {0: [], 64: [], 32: [], 96: []}
+        for _ in range(A.walk):
+            for dm in ms:
+                OR.DM = dm
+                outs = []
+                ms[dm].append(timed(f, A.reps))
+                for t in outs:
+                    ttnn.deallocate(t)
+        OR.DM = 0
+        for dm, v in ms.items():
+            rec[f"walk_dm{dm}_ms"] = v
     if A.stock:
         outs = []
 

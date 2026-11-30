@@ -63,7 +63,7 @@ void kernel_main() {
         for (uint32_t k = 0; k < n; ++k, r += os) {
             const uint32_t w = p + k;
             const uint32_t bj = w / RUN;
-            const uint32_t q = (((bj / NT) * N + (w / KT) % N) * NT + bj % NT) * KT + w % KT;
+            const uint32_t q = OR_DM & 64 ? w : (((bj / NT) * N + (w / KT) % N) * NT + bj % NT) * KT + w % KT;
             if constexpr (!(OR_DM & 4)) noc_async_write_page(q, so, r);
 #ifndef OR_BF16
             noc_async_write_page(q, sl, rl);
