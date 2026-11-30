@@ -26,7 +26,8 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 import ttnn  # noqa: E402
-from tt_bio import bmm_res, opendde, openfold3_fold, protenix, shsdpa, triatt_bw  # noqa: E402
+from tt_bio import bmm_res, boltz2, opendde, openfold3_fold, protenix, shsdpa, triatt_bw  # noqa: E402
+from tt_bio.rf3 import model as rf3_model  # noqa: E402
 from tt_bio import sdpa_generic as SG  # noqa: E402
 from tt_bio import tenstorrent as T  # noqa: E402
 from tt_bio import trimul_tail  # noqa: E402
@@ -240,7 +241,9 @@ PLANNERS = {
                             ("mol1_448", 448, protenix.MOL1_WH, protenix.MOL1_BH),
                             ("mol1_320", 320, protenix.MOL1_WH, protenix.MOL1_BH),
                             ("protenix_v2", 256, protenix.WH_V2_NORMAL, protenix.BH_V2_NORMAL),
-                            ("openfold3", 128, openfold3_fold.WH_NORMAL_LEVERS, openfold3_fold.NORMAL_LEVERS))},
+                            ("openfold3", 128, openfold3_fold.WH_NORMAL_LEVERS, openfold3_fold.NORMAL_LEVERS),
+                            ("boltz2", 128, boltz2.WH_LEVERS_NORMAL, boltz2.BH_LEVERS_NORMAL),
+                            ("rf3", 128, rf3_model.WH_LEVERS_NORMAL, rf3_model.LEVERS_NORMAL))},
 }
 
 
