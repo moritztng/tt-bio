@@ -19,8 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tt_bio import main as M  # noqa: E402
 
 
-def _slow_to_stop(ready):
+def _slow_to_stop(ready, heard):
     def _bye(*_):
+        heard.put(time.monotonic())
         time.sleep(2.0)
         sys.exit(0)
 
@@ -30,7 +31,7 @@ def _slow_to_stop(ready):
         time.sleep(0.1)
 
 
-def _deaf(ready):
+def _deaf(ready, _heard):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     ready.release()
@@ -40,27 +41,29 @@ def _deaf(ready):
 
 def _start(target, n):
     ctx = mp.get_context("spawn")
-    ready = ctx.Semaphore(0)
-    procs = [ctx.Process(target=target, args=(ready,)) for _ in range(n)]
+    ready, heard = ctx.Semaphore(0), ctx.Queue()
+    procs = [ctx.Process(target=target, args=(ready, heard)) for _ in range(n)]
     for p in procs:
         p.start()
     for _ in procs:  # every child has its handler in place
         assert ready.acquire(timeout=120)
-    return procs
+    return procs, heard
 
 
 def test_four_workers_stop_in_one_workers_time():
-    procs = _start(_slow_to_stop, 4)
-    t0 = time.monotonic()
+    procs, heard = _start(_slow_to_stop, 4)
     M._stop_worker_processes(procs)
-    took = time.monotonic() - t0
     assert not any(p.is_alive() for p in procs)
     assert all(p.exitcode == 0 for p in procs), [p.exitcode for p in procs]
-    assert took < 5.0, f"stopping 4 workers took {took:.1f} s; serial would be ~8 s"
+    # When each worker heard its SIGINT, on the shared monotonic clock. Stopped one after
+    # another the last hears it ~6 s after the first; total wall time says the same on an
+    # idle host but read 6.9 s for a concurrent stop on a loaded one.
+    at = [heard.get(timeout=10) for _ in procs]
+    assert max(at) - min(at) < 2.0, f"workers heard the stop {max(at) - min(at):.1f} s apart; serial would be ~6 s"
 
 
 def test_a_worker_deaf_to_signals_is_still_killed():
-    procs = _start(_deaf, 2)
+    procs, _ = _start(_deaf, 2)
     t0 = time.monotonic()
     M._stop_worker_processes(procs)
     assert not any(p.is_alive() for p in procs)
