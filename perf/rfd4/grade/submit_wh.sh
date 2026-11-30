@@ -12,7 +12,8 @@
 #   psig  t5fa5509e63         "--batch 4" +trimul_t2_psig
 #   fx    tb80f6d2c64         "--batch 4 --lane-width 1"  the HiFi2 hang fix at b1 (rfn-grade2)
 #   fxb4  tb80f6d2c64         "--batch 4"                 the fix on top of L1
-#   mfx    t457498adbd-fx     "--batch 4"                 main with L1, merged with the fix
+#   mfx    t457498adbd-fx     "--batch 4"                 main with L1, merged with the fix branch
+#   mainb4 tb2938a23b2        "--batch 4"                 main itself after the fix landed
 #   wstack   t59322df176      "--batch 4 --lane-width 1"  the Wormhole default candidate (L1 + fix +
 #   wstackb4 t59322df176      "--batch 4"                 trimul_t1_fgmask + trimul_t2_psig in the set)
 # ROW names the dir under ~/spd and the queue prefix. A cell is idempotent: it exits 0 on `done`

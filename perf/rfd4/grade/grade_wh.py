@@ -33,9 +33,9 @@ import sys
 
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "wstack", "wstackb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
+REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "wstack", "wstackb4")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -115,7 +115,7 @@ def pair_grade(ours, ref, floor, out):
 # normal set, at the b1 recipe and at --batch 4.
 # mfx: main 457498adbd (L1 landed) merged with the fix, --batch 4; `--base fxb4 --arms mfx` reads its digests.
 ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": "b80f6d2c64",
-           "fxb4": "b80f6d2c64", "mfx": "457498adbd+b80f6d2c64",
+           "fxb4": "b80f6d2c64", "mfx": "457498adbd+b80f6d2c64", "mainb4": "b2938a23b2",
            "wstack": "59322df176", "wstackb4": "59322df176"}
 
 
