@@ -128,12 +128,12 @@ def _trimul_chunk(hidden):
     return f
 
 
-def _t1_cap(c_z, sets, extra=()):
+def _t1_cap(c_z, sets):
     def f(n):
-        """T1's route under the model's served lever set for this part (plus `extra`): its outputs (a, b and g_out,
+        """T1's route under the model's served lever set for this part: its outputs (a, b and g_out,
         3 * c_z channels of bf16) against `tenstorrent._t1_cap`, and the chunking threshold `_t1_in` reads before
         it. Either one sends every trimul call to the channel loop. Proxy: none, the plan is serve or decline."""
-        with T.levers(sets[T._sysfs_arch()] | frozenset(extra)):
+        with T.levers(sets[T._sysfs_arch()]):
             cap = T._t1_cap(n, c_z, 1)
         need = 3 * c_z * n * n * 2
         why = "chunking" if n > T.SEQ_LEN_MORE_CHUNKING else "cap" if need > cap else ""
@@ -235,13 +235,12 @@ PLANNERS = {
     "transition_shard_c128": _transition_shard(512, 128),
     "msa_rows_m2048": _msa_rows(2048),
     # Fallbacks the whole ladder is held to: (planner, top served bucket). A decline below the top is flagged.
-    **{f"t1_{m}{'_fit' if x else ''}": (_t1_cap(c, {"wormhole_b0": wh, "blackhole": bh}, x), 1536)
+    **{f"t1_{m}": (_t1_cap(c, {"wormhole_b0": wh, "blackhole": bh}), 1536)
        for m, c, wh, bh in (("opendde", 384, opendde.NORMAL_LEVERS, opendde.BH_NORMAL_LEVERS),
                             ("mol1_448", 448, protenix.MOL1_WH, protenix.MOL1_BH),
                             ("mol1_320", 320, protenix.MOL1_WH, protenix.MOL1_BH),
                             ("protenix_v2", 256, protenix.WH_V2_NORMAL, protenix.BH_V2_NORMAL),
-                            ("openfold3", 128, openfold3_fold.WH_NORMAL_LEVERS, openfold3_fold.NORMAL_LEVERS))
-       for x in ((), ("trimul_t1_fit",))},
+                            ("openfold3", 128, openfold3_fold.WH_NORMAL_LEVERS, openfold3_fold.NORMAL_LEVERS))},
 }
 
 
