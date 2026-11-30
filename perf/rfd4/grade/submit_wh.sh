@@ -11,6 +11,7 @@
 #   l1    t0391dd574a         "--batch 4"                 the batched contraction (bmm_res at B>1)
 #   psig  t5fa5509e63         "--batch 4" +trimul_t2_psig
 #   fx    tb80f6d2c64         "--batch 4 --lane-width 1"  the HiFi2 hang fix at b1 (rfn-grade2)
+#   fxb4  tb80f6d2c64         "--batch 4"                 the fix on top of L1
 # ROW names the dir under ~/spd and the queue prefix; a cell is idempotent (exits 0 on `done`), so
 # a JapanFold recall requeue does not double-append to runs.jsonl.
 set -eu

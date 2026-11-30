@@ -33,9 +33,9 @@ import sys
 
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = {"fx": "spd/rfn-grade2/out"}  # arm -> out dir on the box, where it is not rfn-grade's
+REMOTE = dict.fromkeys(("fx", "fxb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -110,7 +110,9 @@ def pair_grade(ours, ref, floor, out):
 
 
 # fx: the Wormhole HiFi2 hang fix (rfn-batchhang) at --batch 4 --lane-width 1, the b1 recipe.
-ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": "b80f6d2c64"}
+# fxb4: the same tree at --batch 4, the fix on top of L1.
+ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": "b80f6d2c64",
+           "fxb4": "b80f6d2c64"}
 
 
 def on_main(sha):
