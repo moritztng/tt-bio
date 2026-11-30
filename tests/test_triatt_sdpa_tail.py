@@ -41,8 +41,8 @@ def test_plan_chunks_and_batch_split():
     assert ST.plan_chunks(1056, 1056) is None
     assert ST.plan_chunks(250, 250) is None
 
-    for B, pf in ((256, 6), (512, 3), (1024, 1)):
-        for align in (8, 16):
+    for B, pf in ((64, 6), (256, 6), (512, 3), (1024, 1)):
+        for align in ((8, 16) if B >= pf * 16 else (8,)):
             ranges = ST._split_mult(B, pf, align)
             assert len(ranges) == pf
             assert ranges[0][0] == 0 and ranges[-1][1] == B
