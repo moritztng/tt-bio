@@ -4008,6 +4008,13 @@ _SDPA_QK_OVER_L1: set = set()
 # green run: `perf/ttx_a3/gate5/REPORT.md` records the arms that were green earlier; the run that
 # cleared the last blocker (main's stale p300c size-ladder baseline) is `perf/ttx_a3/gate6/REPORT.md`.
 _SDPA_FUSED_LARGE_S = env_flag("TT_BIO_SDPA_FUSED_LARGE_S", True)
+# Wormhole's fitted large-S plan (`triatt_sdpa.LARGE_S_COST_WEIGHTS`, dividing and padded pairs in one list). ON;
+# `TT_BIO_TRIATT_WH_FIT=0` restores the unit-weight, dividing-first plan, the grade's base arm.
+_TRIATT_WH_FIT = env_flag("TT_BIO_TRIATT_WH_FIT", True)
+
+
+def _triatt_plan_arch() -> str:
+    return ("wormhole" if is_wormhole() else "blackhole") if _TRIATT_WH_FIT else ""
 
 
 def _tri_att_fused_large_s(q, k, v, bias, scale: float, ckc=None, gate=None, rows=None):
@@ -4027,7 +4034,7 @@ def _tri_att_fused_large_s(q, k, v, bias, scale: float, ckc=None, gate=None, row
     cores = COMPUTE_GRID_MAIN[0] * COMPUTE_GRID_MAIN[1]
     for q_chunk, k_chunk, pad in _triatt_sdpa.large_s_pairs(
             q_len, int(q.shape[1]), int(q.shape[3]), cores, bias.dtype,
-            arch="wormhole" if is_wormhole() else "blackhole"):
+            arch=_triatt_plan_arch()):
         o = _triatt_sdpa.sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=ckc,
                               q_split_cap=0, gate=gate, padded_mask=pad, rows=rows)
         if o is not None:
@@ -4066,7 +4073,7 @@ def _tri_att_fused_padded(q, k, v, bias, scale: float, ckc=None, gate=None, rows
     cores = COMPUTE_GRID_MAIN[0] * COMPUTE_GRID_MAIN[1]
     for q_chunk, k_chunk in _triatt_sdpa.fused_pairs(
             q_len, int(q.shape[1]), int(q.shape[3]), cores, bias.dtype, padded=True,
-            arch="wormhole" if is_wormhole() else "blackhole"):
+            arch=_triatt_plan_arch()):
         o = _triatt_sdpa.sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=ckc,
                               q_split_cap=0, gate=gate, padded_mask=True, rows=rows)
         if o is not None:
