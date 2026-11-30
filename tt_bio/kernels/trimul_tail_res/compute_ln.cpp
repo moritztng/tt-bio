@@ -51,6 +51,7 @@ constexpr uint32_t CP = get_compile_time_arg_val(8);
 // ABL (bench-only, trimul_tail.T2_ABL; 0 in every model path): bits that skip one stage's compute and
 // push its CB as is, so the stage's time drops out while the reader and writer move the same bytes.
 // 1 LayerNorm, 2 the p GEMM, 4 the gate GEMM + sigmoid (GATE), 8 the epilogue, 16 the epilogue's sigmoid (not GATE).
+// 64 runs the p GEMM twice into the same tiles (same output): the price of one more K x N GEMM in this kernel.
 constexpr uint32_t ABL = get_compile_time_arg_val(9);
 // EXTRA (MOVED only, 0 for every caller before AF2): 1 a bias on p, 2 a bias on the GATE g, each as Nt
 // tiles with the bias row in all 32 rows (c_19, p first), copied into DST before the K accumulation;
@@ -312,7 +313,7 @@ void kernel_main() {
         cb_wait_front(cb_g, blk);
         cb_reserve_back(cb_sg, blk);
 #endif
-        for (uint32_t mi = 0; mi < ((ABL & 2) && !PSIG ? 0 : Mb); ++mi) {
+        for (uint32_t pm = 0, mi = 0; pm < ((ABL & 2) && !PSIG ? 0 : (ABL & 64) ? 2 * Mb : Mb); ++pm, mi = pm % Mb) {
             for (uint32_t n0 = 0; n0 < Nt; n0 += SBW) {
                 if constexpr (!(ABL & 2)) {
                     tile_regs_acquire();

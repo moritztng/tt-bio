@@ -15,6 +15,7 @@ from types import BuiltinFunctionType, FunctionType, MappingProxyType, MethodTyp
 
 from . import ops
 from . import account_state
+from . import hostlane as _hostlane
 from . import back_ln as _back_ln
 from . import reblock_permute as _reblock
 from . import triatt_qkv as _triatt_qkv
@@ -22,6 +23,7 @@ from . import triatt_ln as _triatt_ln
 from . import pwa_heads as _pwa_heads
 from . import pair_transpose as _pair_tr
 from . import triatt_sdpa as _triatt_sdpa
+from . import triatt_sdpa_tail as _triatt_sdpa_tail
 from . import dest_guard as _dest_guard
 from . import trimul_tail as _trimul_tail
 from . import mm_generic as _mm_generic
@@ -861,6 +863,12 @@ _FAST_MODE = False
 #   dit_mask_dest   `_sdpa32_fused` copies each k chunk's pair bias into the dest its QK matmul accumulates onto
 #                   (`sdpa_generic` mask_preload), so the mask-add pass over the packed scores does not run and the
 #                   scores round to the score CB once. Not bit-identical (GATED). Off where dit_kl1 swaps the kernel.
+#   dit_lean        on Blackhole, the token DiT's DRAM-bound projections on blocks that re-read less: dit_gres's two on
+#                   one that reads W once per 8 row tiles at a core's own 3-tile output width, apb_qkvg's at N block 8
+#                   from 1024 rows up (`_DIT_LEAN_BH`), and the Protenix family's hoisted gates written bf16 (the shared
+#                   gate is half the bytes each of the 5 samples reads). Not bit-identical (GATED).
+#   dit_gres_n3     on Blackhole, dit_gres's attention-out and transition-b block at N block 3 (`_DIT_GRES_N3_BH`).
+#                   Bit-identical to dit_gres. dit_lean's block wins where both are on.
 #   dit_cond_jit    under adaln_mod, Boltz-2's token DiT projects each layer's six conditioning terms just before
 #                   the layer, one [768, 768] linear each off the shared normed s, instead of three [768, 36864]
 #                   linears for all 24 layers and 144 slices a step to cut them back out.
@@ -876,6 +884,10 @@ _FAST_MODE = False
 #                   (Blackhole; `triatt_sdpa.pack_grid`). Moves rows between cores only: torch.equal at the module.
 #   triatt_stream   the same SDPA with the streaming compute kernel (`triatt_sdpa._STREAMING` value 8): row-pipelined
 #                   QK / exp, row sums accumulated in DST. Not torch.equal (rel_rms 0.0095 a call, closer to float64).
+#   triatt_sdpa_tail  triangle attention's SDPA, gated out-projection and residual add in one program up to 512
+#                   tokens (`triatt_sdpa_tail`, Blackhole, c_z 512): o never goes to DRAM and the starting block
+#                   writes z^T itself. Not torch.equal (f64 rel_rms 0.00173 against 0.00169); above 512 the site
+#                   falls through to the unfused SDPA.
 #   triatt_tail_zt  the starting tri-att tail (residual in place) also writes the sum transposed into a fresh z^T,
 #                   which the ending block reads instead of running its own pair_transpose (Blackhole, square bf16
 #                   pair, no output bias). A copy of the same values: owes a digest comparison, not a grade.
@@ -1112,11 +1124,11 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
-           "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
+           "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
-           "pwa_heads", "pwa_mm_hifi3", "pair_recycle")
+           "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1135,7 +1147,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1151,7 +1163,7 @@ UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
+                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle"})
@@ -3431,6 +3443,15 @@ _DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
 # shape but one (within 2 %), 0.081 -> 0.053 ms (o24), 0.093 -> 0.066 (b48) at 256, 0.324 -> 0.228 (b48) at 1024, against
 # today's projection + addcmul_at; float64 error 0.998-1.008x today's.
 _DIT_GRES_MM_BH = {(24, 24): (4, 4, 4, 1, 4), (32, 24): (4, 4, 4, 1, 4), (48, 24): (4, 4, 4, 1, 4)}
+# `dit_lean`: the gres sites are DRAM-bound, not math-bound (326-359 GB/s of a 446 GB/s roof), and (4, 4, 4, 1, 4)
+# re-reads W: once per 4-row block and at N block 4 where a core owns 3 of the 24 output tiles. M block 8 at the real
+# 3-tile width with K block 8 runs 8-12 % under it at 5 x 512 / 1024 / 2048 rows, 15-19 % with the gate bf16; float64
+# error 1.000x and 1.014x today's (qb2 unit-1129T1122, AICLK 1350).
+_DIT_LEAN_BH = {(32, 24): (8, 8, 3, 1, 3), (48, 24): (8, 8, 3, 1, 3)}
+# `dit_gres_n3`: the served block at N block 3, a core's own share of the 24 output tiles, so W is not read a
+# fourth tile wide. torch.equal to (4, 4, 4, 1, 4) at 5 x 512 / 1024 / 2048 rows on both sites, 2.6-8.1 % under it a
+# call (qb2 uniteq-5fed08e6a6, AICLK 1350 at 512 / 1024 rows, 1244-1287 at 2048).
+_DIT_GRES_N3_BH = {(32, 24): (4, 4, 3, 1, 3), (48, 24): (4, 4, 3, 1, 3)}
 
 
 DIT_MMGATE_STATS = [0, 0]   # served, declined
@@ -3464,7 +3485,9 @@ def dit_gres_mm(x, w, gate, resid, ckc, k1):
     if not lever("dit_gres"):
         return None
     kt, nt = int(w.padded_shape[-2]) // 32, int(w.padded_shape[-1]) // 32
-    blk = _DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (_DIT_GRES_MM_BH.get((kt, nt)) if k1 else None)
+    blk = _DIT_GRES_MM.get((bool(k1), kt, nt)) if is_wormhole() else (
+        ((lever("dit_lean") and _DIT_LEAN_BH.get((kt, nt))) or (lever("dit_gres_n3") and _DIT_GRES_N3_BH.get((kt, nt)))
+         or _DIT_GRES_MM_BH.get((kt, nt))) if k1 else None)
     if blk is None:
         return None
     from tt_bio import mm_gres
@@ -3486,13 +3509,17 @@ _DIT_STEP_MM_BH = {(24, 96): ((0, (4, 2, 16, 2, 2)), (160, (8, 2, 4, 2, 2))), (2
 
 # apb_qkvg's q|k|v|g projection on Blackhole: (24, 96)'s blocks until an arm of its own is measured. Only under the lever.
 _DIT_STEP_MM_BH_QKVG = {(24, 128): _DIT_STEP_MM_BH[24, 96]}
+# `dit_lean`: its own arm from 1024 rows up, where (8, 2, 4, 2, 2) reads x four times: 3.8 % / 5.4 % under it at
+# 5 x 1024 / 2048 rows, same float64 error (unit-1129T1122). At 512 rows no arm beat (4, 2, 16, 2, 2).
+_DIT_STEP_MM_BH_QKVG_LEAN = {(24, 128): (_DIT_STEP_MM_BH[24, 96][0], (160, (8, 2, 8, 2, 2)))}
 
 
 def _dit_step_mm_block(k1, mt, kt, nt):
     if is_wormhole():
         return _DIT_STEP_MM.get((k1, kt, nt))
     blk = None
-    rows = _DIT_STEP_MM_BH.get((kt, nt)) or (_DIT_STEP_MM_BH_QKVG.get((kt, nt)) if lever("apb_qkvg") else None)
+    qkvg = (_DIT_STEP_MM_BH_QKVG_LEAN if lever("dit_lean") else _DIT_STEP_MM_BH_QKVG) if lever("apb_qkvg") else {}
+    rows = _DIT_STEP_MM_BH.get((kt, nt)) or qkvg.get((kt, nt))
     for floor, b in (rows or ()) if k1 else ():
         if mt >= floor:
             blk = b
@@ -9790,12 +9817,14 @@ def upload(t, dtype=ttnn.bfloat16, device=None):
 
 
 def download(t):
-    """`ttnn.to_torch(t)` of a TILE device tensor, untilized on the chip when that pays."""
+    """`ttnn.to_torch(t)` of a TILE device tensor, untilized on the chip when that pays. The read waits
+    for the chip without the GIL (`hostlane.read`): after a trunk is enqueued the chip is tens of seconds
+    behind, and through `ttnn.to_torch` that wait stopped the thread finishing the previous fold."""
     if t.layout != ttnn.TILE_LAYOUT or t.dtype not in _TORCH_DT or \
             not _device_tilize(t.volume() * _TORCH_DT[t.dtype].itemsize):
-        return ttnn.to_torch(t)
+        return ttnn.to_torch(_hostlane.read(t))
     rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
-    h = ttnn.to_torch(rm)
+    h = ttnn.to_torch(_hostlane.read(rm))
     ttnn.deallocate(rm)
     return h
 
@@ -13798,15 +13827,24 @@ class TriangleAttention(Module):
             self._zt = None
             if self.ending and zt:
                 for t in zt:
-                    if t.is_allocated():
+                    if isinstance(t, ttnn.Tensor) and t.is_allocated():
                         ttnn.deallocate(t)
                 zt.clear()
         return _add_input(x, u) if add_to_input else u
+
+    def _materialize_zt_only(self, x):
+        zt = getattr(self, "_zt", None)
+        if self.ending and zt and len(zt) > 1 and zt[1] == "zt_only":
+            tmp = _pair_transpose(zt[0], ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.copy(ttnn.reshape(tmp, x.shape), x)
+            ttnn.deallocate(tmp)
+            zt[1] = "materialized"
 
     def _update(self, x, attn_mask, add_to_input):
         S = x.shape[1]
 
         def blocked(rows):
+            self._materialize_zt_only(x)
             return host_acc_after_refusal(
                 ("tri_att", tuple(x.padded_shape), self.ending), x,
                 lambda: _inplace_guarded("triangle attention", lambda: self._attend_pair(
@@ -13906,11 +13944,14 @@ class TriangleAttention(Module):
             bias_heads = not (self.ending and not self.transpose_bias)
             # triatt_ln TR: the ending variant norms x^T straight out of x, no transpose pass (x is square,
             # so x^T has x's shape and the L1-qkv test above reads the same).
+            # Not after a starting `triatt_sdpa_tail`, which wrote its sum only to z^T ("zt_only"): x is stale then.
+            zt = getattr(self, "_zt", None)
+            zt_only = bool(zt) and len(zt) > 1 and zt[1] == "zt_only"
             fused = (_triatt_ln.ln_qkvgb_heads(
                 x, self.layer_norm_weight, self.layer_norm_bias, self.qkvgb_weight,
                 _mm_generic.ckc_args(self.compute_kernel_config), self.n_heads, self.head_dim,
                 int(self.bias_weight.shape[-1]), tuple(COMPUTE_GRID_MAIN), transposed=True, pitch=pitch_ok,
-                bias_heads=bias_heads) if self.ending and fusable else None)
+                bias_heads=bias_heads) if self.ending and fusable and not zt_only else None)
             if self.ending and fused is None:
                 # The destination is L1 only where the layer_norm below still fits beside it
                 # (`_ln_transpose_memory_config`): its static circular buffers are 274 944 B per
@@ -13919,7 +13960,6 @@ class TriangleAttention(Module):
                 # (it requires a DRAM operand), so the projection falls back to `minimal_matmul`,
                 # which inherits L1 for its own 432 MB output and dies. What DOES apply is the L1
                 # staging route inside `_pair_transpose`: same DRAM result, 1.887x.
-                zt = getattr(self, "_zt", None)
                 if zt:
                     # the starting block's tail already wrote x^T (`triatt_tail_zt`). The list keeps it: freed
                     # below like a transpose of our own, or by `__call__` if a refusal ends this path first.
@@ -14408,8 +14448,62 @@ class TriangleAttention(Module):
             if self.g_bias is not None and not g_in_mm:
                 g = ttnn.add_(g, self.g_bias)
                 _pair_bias_stat("g_add")
-            if x_owned:
+            zt = getattr(self, "_zt", None)
+            sdpa_tail_ok = (lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
+                            and not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE
+                                     or self.subtile or self.o_bias is not None)
+                            and fold_o is None and isinstance(qkv, tuple) and len(g.shape) == 4
+                            and (pitch_rows or int(qkv[0].shape[2])) <= _triatt_sdpa_tail.MAX_S
+                            and (not self.ending or (transposed and fused is not None)))
+            keep_x = (sdpa_tail_ok and self.ending and transposed) or (
+                self.ending and zt and len(zt) > 1 and zt[1] == "zt_only" and x is zt[0])
+            if x_owned and not keep_x:
                 ttnn.deallocate(x)
+            if sdpa_tail_ok:
+                q_t, k_t, v_t = qkv
+                b_t = triangle_bias
+                if self._bias_scale != self.scale:
+                    b_t = ttnn.multiply(triangle_bias, self.scale / self._bias_scale)
+                fused_z = None
+                if not self.ending:
+                    use_zt = zt is not None and not zt and not os.environ.get("TT_BIO_TRUNK_TAP")
+                    t_zt = None
+                    if use_zt:
+                        try:
+                            t_zt = _triatt_qkv.tail_zt_alloc(x_in)
+                        except RuntimeError:
+                            t_zt = None
+                    if t_zt is not None:
+                        fused_z = _triatt_sdpa_tail.sdpa_tail(
+                            q_t, k_t, v_t, b_t, g, self.o_weight, x_in, t_zt,
+                            self.scale ** -1, rows=pitch_rows, out_t=True)
+                        if fused_z is not None:
+                            zt.append(t_zt)
+                            zt.append("zt_only")
+                        else:
+                            ttnn.deallocate(t_zt)
+                    if fused_z is None:
+                        fused_z = _triatt_sdpa_tail.sdpa_tail(
+                            q_t, k_t, v_t, b_t, g, self.o_weight, x_in, x_in,
+                            self.scale ** -1, rows=pitch_rows, out_t=False)
+                else:
+                    fused_z = _triatt_sdpa_tail.sdpa_tail(
+                        q_t, k_t, v_t, b_t, g, self.o_weight, x, x_in,
+                        self.scale ** -1, rows=pitch_rows, out_t=True)
+                if b_t is not triangle_bias:
+                    ttnn.deallocate(b_t)
+                if fused_z is not None:
+                    ttnn.deallocate(q_t)
+                    ttnn.deallocate(k_t)
+                    ttnn.deallocate(v_t)
+                    ttnn.deallocate(g)
+                    ttnn.deallocate(triangle_bias)
+                    if keep_x and (not zt or x is not zt[0]):
+                        ttnn.deallocate(x)
+                    return x_in
+                if keep_x and (not zt or x is not zt[0]):
+                    ttnn.deallocate(x)
+            self._materialize_zt_only(x_in)
             if fold_o is not None:
                 o = fold_o
                 if len(g.shape) != 4:
