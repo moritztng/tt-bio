@@ -534,9 +534,16 @@ WH_APB = frozenset({"apb_cat"})
 # -0.0002 [-0.0006, +0.0001], ipTM +0.0133, docking 26 -> 26. Normal stays off: 75.94 vs 77.03 s (-1.4 %), but its g2
 # grade (42 pairs) FAILs on ipTM -0.0078 [-0.0174, -0.0002] (top pose 0.328 A). Not graded on Blackhole.
 WH_X8 = frozenset({"trimul_x8", "pair_x8t"})
+# Wormhole normal lets T1 hold 3 GiB of outputs (trimul_t1_3g). At c_z 384 T1's a, b and g_out pass the 1 GiB cap at 682
+# tokens, so from the 704 bucket up every trimul call declined to the channel loop (T1 served 0 of 1056). The cap now
+# covers the pair to 1182 tokens. .110 Galaxy chip, cdk2x2, 3 recycles, in-process on/off x2, AICLK median 1000 MHz in
+# every fold (spd-bet-plancliff t1g, 2026-11-29), best warm fold off -> on: 704 101.6 -> 87.2 s, 768 139.3 -> 116.9 s,
+# 896 174.4 -> 156.9 s, 1024 240.9 -> 218.1 s, 1088 294.1 -> 255.0 s; the trimul phase 1.6-1.9x. Same kernel that
+# serves below 704, not graded above it. Blackhole already has trimul_t1_part, so BH_NORMAL_LEVERS drops this one.
+WH_T1_3G = frozenset({"trimul_t1_3g"})
 NORMAL_LEVERS = (_FAMILY_NORMAL | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2",
-                    "transition_b8", "ws_b8_plain"} | WH_APB)
+                    "transition_b8", "ws_b8_plain"} | WH_APB | WH_T1_3G)
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # routes (trimul_bres_bh, trimul_t1_2g), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
@@ -560,7 +567,7 @@ BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1"}
 BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
 # triatt_ln_b8 stays fast-only on Blackhole: ~-0.8 s on this set (arms6), but the BH 11-set normal grade vs
 # TT_BIO_LEVERS=none (glg, 44 paired folds, 2026-11-06) FAILs, pLDDT -0.0070 [-0.0130, -0.0013] and top pose 0.634 A.
-BH_NORMAL_LEVERS = (NORMAL_LEVERS - WS_CHAIN - WH_APB) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+BH_NORMAL_LEVERS = (NORMAL_LEVERS - WS_CHAIN - WH_APB - WH_T1_3G) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
