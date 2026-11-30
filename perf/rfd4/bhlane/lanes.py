@@ -78,6 +78,7 @@ def main():
         for r in rows[-len(widths):]:
             o = outs[r["width"]]
             dx = (o.coords_nm.float() - ref.coords_nm.float()) * 10.0
+            r["digests"] = o.digests()
             r["digests_equal_base"] = sum(x == y for x, y in zip(o.digests(), ref.digests()))
             r["max_abs_A_vs_base"] = round(float(dx.abs().max()), 5)
             r["rms_A_vs_base"] = round(float(dx.pow(2).mean().sqrt()), 5)
