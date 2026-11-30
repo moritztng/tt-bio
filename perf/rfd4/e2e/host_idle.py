@@ -20,7 +20,8 @@ than one lane the host tail of a step runs behind the next lane's trunk, so only
 depend on the order survive: lead, gap, launch, tail, decode. Every row also times the CIF write, which
 the gate window and a JapanFold lease both contain.
 
-Every row carries the AICLK sampled during the design, the host load and the design's digest.
+Every row carries the AICLK and board watts sampled inside `engine.design` only (min, median, max), the host
+load and the design's digest.
 """
 import argparse
 import json
@@ -211,18 +212,20 @@ def main():
             output = engine.design(features, num_designs=a.batch, nsteps=engine.spec.nsteps, seed=seed,
                                    rng="upstream" if a.batch == 1 else "per_design")
             t_design = now() - t0
-            rfd4.write_designs(output, features, atom_array,
-                               [out / "cif" / f"{kind}{i}_d{k}.cif" for k in range(a.batch)])
-            t_write = now() - t0 - t_design
+        rfd4.write_designs(output, features, atom_array,  # outside the sampler: the clock is the burst's
+                           [out / "cif" / f"{kind}{i}_d{k}.cif" for k in range(a.batch)])
+        t_write = now() - t0 - t_design
         for f in (out / "cif").glob("*.cif"):  # the writer never overwrites; the next design reuses the names
             f.unlink()
         summ = clk.summary()
         mhz = (summ.get(0) or summ.get("0") or next(iter(summ.values()), {}) or {}).get("median") if summ else None
+        watts = sorted(next(iter(clk.power.values()), []))
         rec = {"kind": kind, "i": i, "tag": a.tag, "size": int(features["padding_mask"].shape[-1]),
                "batch": a.batch, "lane_width": lane, "design_s": round(t_design, 3), "write_s": round(t_write, 3),
                **{k: round(v, 4) for k, v in sorted(acc.items())},
                "seed": seed, "digest": output.digest(), "featurize_s": round(t_feat, 3),
                "threads": torch.get_num_threads(), "aiclk_mhz": mhz, "aiclk": summ,
+               "watts": {"median": watts[len(watts) // 2], "max": watts[-1]} if watts else None,
                "clock_artifact": clocksample.is_clock_artifact(mhz),
                "load1": round(load0, 2), "load1_end": round(os.getloadavg()[0], 2), "nproc": os.cpu_count(),
                "card": os.environ.get("TT_VISIBLE_DEVICES"),
