@@ -3,17 +3,19 @@
 passes, or the DRAM traffic.
 
     TT_VISIBLE_DEVICES=<chip> PYTHONPATH=<tree> python perf/rfd4/e2e/pair_build_stages.py --n 352 --batch 4 \\
-        --out <dir>/stages.json
+        --out <dir>/stages.json [--kernels <another tree>/tt_bio/kernels/pair_build --only full]
 
 The three kernels pipeline, so the program runs at its slowest stage and a stage's cost only shows when the
 others are cut below it. Each variant is the shipped kernel source with lines removed (its output is wrong and
 is never read): `copy` packs the constant alone, `unpack5` keeps the five unpacks and drops the four SFPU
 passes, `nogather` leaves the gathered and scale tiles unwritten, `ghalf` gathers half the rows. `floor` is nogather +
-copy: one read and one write of z. `plain` is the shipped reader without `volatile` (same output). Synced around `reps` launches, AICLK sampled during the cell.
+copy: one read and one write of z. `plain` is the shipped reader without `volatile` (same output). `--kernels` times another tree's kernels in the same
+process and `z_sha` is the hash of `full`'s output, so two trees are paired on speed and on bits. Synced around `reps` launches, AICLK sampled during the cell.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -36,7 +38,7 @@ import ttnn  # noqa: E402
 import clocksample  # noqa: E402
 
 SFPU = ("_binary_tile_init();", "_binary_tile(0, 1, 0);")
-GATHER = ("d[c] = v;", "d0[c] = src[c];", "d1[c] = src[16 + c];")
+GATHER = ("d[c] = v;", "face_row(r, 0) * 4);", "face_row(r, 1) * 4);")
 
 
 def compute_src(src: str, mode: str) -> str:
@@ -80,6 +82,8 @@ def main():
     ap.add_argument("--c", type=int, default=384)
     ap.add_argument("--batch", type=int, default=4)
     ap.add_argument("--reps", type=int, default=10)
+    ap.add_argument("--kernels", type=Path, help="kernel directory to time instead of this tree's")
+    ap.add_argument("--only", nargs="+", choices=list(VARIANTS), default=list(VARIANTS))
     a = ap.parse_args()
 
     from tt_bio import pair_build as PB
@@ -95,10 +99,11 @@ def main():
     bins = ttnn.from_torch(torch.randint(0, nb, (b * n, n), generator=g).to(torch.int32), dtype=ttnn.uint32, **rm)
     scale = ttnn.from_torch(torch.rand(b * n, n, generator=g), dtype=ttnn.float32, **rm)
     wg, beta = (ttnn.from_torch(torch.randn(b, 1, c, generator=g).expand(b, 32, c).contiguous(), **tl) for _ in range(2))
-    shipped = PB.KERNEL_DIR
-    res = {}
+    shipped = a.kernels or PB.KERNEL_DIR
+    res, sha = {}, None
     with clocksample.during(period=1.0) as clk:
-        for name, (cmode, rmode) in VARIANTS.items():
+        for name in a.only:
+            cmode, rmode = VARIANTS[name]
             with tempfile.TemporaryDirectory() as tmp:
                 for f in ("reader.cpp", "writer.cpp", "compute.cpp"):
                     s = (shipped / f).read_text()
@@ -109,7 +114,10 @@ def main():
                     (Path(tmp) / f).write_text(s)
                 PB.KERNEL_DIR = Path(tmp)
                 PB._CACHE.clear()
-                ttnn.deallocate(PB.pair_build(const, table, bins, scale, wg, beta))   # compiles
+                z = PB.pair_build(const, table, bins, scale, wg, beta)   # compiles
+                if name == "full":
+                    sha = hashlib.sha256(ttnn.to_torch(z).contiguous().numpy().tobytes()).hexdigest()
+                ttnn.deallocate(z)
                 ms = []
                 for _ in range(3):
                     ttnn.synchronize_device(dev)
@@ -120,11 +128,11 @@ def main():
                     ms.append(1e3 * (time.perf_counter() - t) / a.reps)
                 res[name] = {"ms": round(statistics.median(ms), 3), "runs": [round(x, 3) for x in ms]}
                 print(name, res[name], flush=True)
-    PB.KERNEL_DIR = shipped
     PB._CACHE.clear()
     summ = clk.summary()
     tiles = b * n * (n // 32) * (c // 32)
-    out = {"n": n, "c": c, "batch": b, "reps": a.reps, "tiles": tiles, "variants": res,
+    out = {"n": n, "c": c, "batch": b, "reps": a.reps, "tiles": tiles, "variants": res, "z_sha": sha,
+           "kernels": str(shipped),
            "us_a_tile_core": {k: round(v["ms"] * 1e3 * 64 / tiles, 2) for k, v in res.items()},
            "aiclk": summ, "load1": round(os.getloadavg()[0], 2), "nproc": os.cpu_count(),
            "card": os.environ.get("TT_VISIBLE_DEVICES"), "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
