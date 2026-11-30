@@ -182,13 +182,18 @@ def main():
     # collect returns -> heads -> the sampler's update -> the next step's host prepare -> its uploads
     # and the pair build -> the trunk's first op.
     net_prepare, net_complete = N.FlowNetwork.prepare, N.FlowNetwork.complete
-    from tt_bio import pair_recycle as PR
-    fused_calls, fused_op = {}, PR.pair_recycle
+    fused_calls = {}
+    try:   # a tt_bio from before the lever (main's, for the lever-off digest) has no such module
+        from tt_bio import pair_recycle as PR
+    except ImportError:
+        PR = None
+    if PR is not None:
+        fused_op = PR.pair_recycle
 
-    def counted(*args, **kw):   # a design's fused recycles: 0 means the lever did not serve it
-        fused_calls["n"] = fused_calls.get("n", 0) + 1
-        return fused_op(*args, **kw)
-    PR.pair_recycle = counted
+        def counted(*args, **kw):   # a design's fused recycles: 0 means the lever did not serve it
+            fused_calls["n"] = fused_calls.get("n", 0) + 1
+            return fused_op(*args, **kw)
+        PR.pair_recycle = counted
 
     def stamped_complete(self, collected):
         r = net_complete(self, collected)
