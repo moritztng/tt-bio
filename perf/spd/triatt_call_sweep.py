@@ -5,6 +5,8 @@
 Per bucket S the operands are the fold's own shapes (q, k, v [S, H, S, 32] bf16, bias [1, H, S, S]). Arms:
 `served` is `_tri_att_sdpa_at`, so the pair it reports is the pair a fold runs; `div:qAkB` and `pad:qAkB` are the
 first --top entries of `triatt_sdpa.fused_pairs` without and with a padded tail, plus any pair named in --extra.
+`stk:qAkB` is the stock ttnn SDPA (the route a fold serves above 1088 tokens) at every dividing q in the served
+ladder against every dividing k of at most --max-kchunks chunks, plus --extra.
 Arms run round-robin, the first pass is discarded, every timed region ends on a device sync, and the AICLK is sampled
 during each bucket. `err` is the output against an fp32 softmax of the same bf16 operands on the first rows.
 """
@@ -26,7 +28,7 @@ from tt_bio import triatt_sdpa as TS          # noqa: E402
 from tt_bio.main import ensure_p300_mesh_descriptor   # noqa: E402
 
 
-def bucket(dev, S, H, D, top, extra, iters, acc_rows, bias_dtype=None):
+def bucket(dev, S, H, D, top, extra, iters, acc_rows, bias_dtype=None, max_kchunks=6):
     torch.manual_seed(S)
     scale = D ** -0.5
 
@@ -54,10 +56,19 @@ def bucket(dev, S, H, D, top, extra, iters, acc_rows, bias_dtype=None):
         pairs += [(a, b) for a, b in extra if a <= S and b <= S and bool(S % a or S % b) == padded and (a, b) not in pairs]
         for qc, kc in pairs:
             arms[f"{tag}:q{qc}k{kc}"] = fused(qc, kc, padded)
+    P = T._padded_sdpa_len(S)
+    qs = [qc for qc in T._tri_att_q_chunks(S, S) if P % qc == 0]
+    ks = [kc for kc in range(P, 31, -32) if P % kc == 0 and P // kc <= max_kchunks]
+    stock = {(qc, kc) for qc in qs for kc in ks} | {(a, b) for a, b in extra if a <= P and b <= P}
+    for qc, kc in sorted(stock, reverse=True):
+        arms[f"stk:q{qc}k{kc}"] = (lambda qc=qc, kc=kc: T.fused_sdpa(
+            q, k, v, attn_mask=bias, scale=scale, program_config=T._sdpa_program_config(qc, kc)))
     res = {n: {"ms": []} for n in arms}
     with clocksample.during(period=1.0) as clk:
         for it in range(iters + 1):
             for name, fn in list(arms.items()):
+                if not it:
+                    print(f"  arm {name}", flush=True)                      # a hang names its pair
                 T.SDPA_CHUNK_PICKS.clear()
                 ttnn.synchronize_device(dev)
                 t0 = time.perf_counter()
@@ -103,6 +114,7 @@ def main():
     ap.add_argument("--head-dim", type=int, default=32)
     ap.add_argument("--top", type=int, default=3, help="pairs taken from each of the dividing and padded orders")
     ap.add_argument("--extra", default="", help="more pairs, QxK comma-separated, tried at every bucket")
+    ap.add_argument("--max-kchunks", type=int, default=6, help="widest k-chunk count the stock arms try")
     ap.add_argument("--iters", type=int, default=3)
     ap.add_argument("--bias-dtype", choices=("bf16", "bfp8"), default="bf16")
     ap.add_argument("--acc-rows", type=int, default=2)
@@ -117,7 +129,7 @@ def main():
     for S in (int(x) for x in a.sizes.split(",")):
         print(f"bucket {S} start {time.strftime('%H:%M:%S')}", flush=True)
         b = bucket(dev, S, a.heads, a.head_dim, a.top, extra, a.iters, a.acc_rows,
-                   ttnn.bfloat8_b if a.bias_dtype == "bfp8" else None)
+                   ttnn.bfloat8_b if a.bias_dtype == "bfp8" else None, a.max_kchunks)
         out["buckets"].append(b)
         a.out.write_text(json.dumps(out, indent=1))
         print(f"## {S} tokens, AICLK {b['aiclk']}", flush=True)
