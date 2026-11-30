@@ -1,8 +1,8 @@
 #!/bin/bash
 # bh_cells.sh TREE CARD OUT [SECONDS]   the device-timeout cells on one booked QuietBox chip (Blackhole), detached.
 # Books CARD through the box's book.py, waits for the window, then on a cold kernel cache each runs with
-# TT_METAL_OPERATION_TIMEOUT_SECONDS=2: RFD4 512 b1 (three designs, so the trunk's trace replays), Boltz-2 1024,
-# Protenix-v2 1024, ESMFold-2 1024. A cell that prints "TIMEOUT: device" is run again at 8 s, then at 30 s.
+# TT_METAL_OPERATION_TIMEOUT_SECONDS=2: RFD4 512 b1 as served (eager trunk) and with +trunk_trace (four designs, so
+# every recycle depth captures and replays), Boltz-2 1024, Protenix-v2 1024, ESMFold-2 1024. CELLS names a subset. A cell that prints "TIMEOUT: device" is run again at 8 s, then at 30 s.
 # rc 0 with no such line means no device wait went that long without dispatch progress. OUT/summary.tsv has one
 # line a cell: name, timeout, rc, timeout lines, wall, AICLK median/min/max of the node the cell opened, host load,
 # trace captures taken and refused (RFD4's trunk replays only what it captured).
@@ -62,10 +62,14 @@ ladder() {  # ladder NAME CAP_S CMD...   2 s, then 8 and 30 s only while the cel
 }
 fold() { exec "$PY" perf/of3_4xpd/xmodel_ab.py --model "$1" --tree "$TREE" --size 1024 --repeat 1 --label "bh-$1" --out "$O/result.json"; }
 rfd4() { exec "$PY" perf/rfd4/e2e/host_idle.py --spec "$IN/pdl1-512.yaml" --weights "$W" --out "$O/rows" --tag rfd4-512 --designs 3; }
-export -f fold rfd4; export PY TREE IN W
-ladder rfd4-512b1 600 bash -c rfd4
-ladder boltz2-1024 900 bash -c 'fold boltz2'
-ladder protenix-v2-1024 1500 bash -c 'fold protenix-v2'
-ladder esmfold2-1024 1200 bash -c 'fold esmfold2'
+rfd4t() { TT_BIO_LEVERS=+trunk_trace exec "$PY" perf/rfd4/e2e/host_idle.py --spec "$IN/pdl1-512.yaml" --weights "$W" --out "$O/rows" --tag rfd4-512-traced --designs 4; }
+export -f fold rfd4 rfd4t; export PY TREE IN W
+for c in ${CELLS:-rfd4-512b1 rfd4-512b1-traced boltz2-1024 protenix-v2-1024 esmfold2-1024}; do case $c in
+  rfd4-512b1) ladder $c 600 bash -c rfd4;;
+  rfd4-512b1-traced) ladder $c 700 bash -c rfd4t;;
+  boltz2-1024) ladder $c 900 bash -c 'fold boltz2';;
+  protenix-v2-1024) ladder $c 1500 bash -c 'fold protenix-v2';;
+  esmfold2-1024) ladder $c 1200 bash -c 'fold esmfold2';;
+esac; done
 $BOOK rm $OWNER
 stamp ALLDONE
