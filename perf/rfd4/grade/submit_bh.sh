@@ -17,6 +17,7 @@
 #   fus / fusb  t8f9b330b5c chip 1 +pair_bias_fuse 512 (D-rfn-119: the fused pair bias at the Blackhole set's HiFi2, main 7b20a865da + 95a510921b)
 #   bw / bwb    tb45c84b16e chip 0 "" 352, LANE=4 BLANE=2 (D-rfn-124: the auto_width rule's width 4 against main's 2)
 #   prd / prdb  t253a548132 chip 0 "" 256, BATCH=8 LANE=4 BLEV=-pair_recycle (D-rfn-121: rfn-land's flip candidate vs main's default set)
+#   pbf / pbfb  t5c94d7ce96 chip 0 "" 256, BATCH=8 LANE=4 BLEV=-pair_bias_fuse (D-rfn-133: pair_bias_fuse flip candidate vs main e012a44058)
 set -u
 larm=$1 barm=$2 TREE=$(realpath "$3") N=$4 OUT=$(realpath -m "$5") lev=$6 SIZE=${7:-512} SECS=${8:-2700}
 BATCH=${BATCH:-4} LANE=${LANE:-1} BLANE=${BLANE:-${LANE:-1}} BLEV=${BLEV:-}

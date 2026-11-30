@@ -37,10 +37,11 @@ REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "ma
 REMOTE.update(dict.fromkeys(("bpr", "bprb"), "rfn-grade2/out"))  # the Blackhole legs on qb2  # arm -> out dir on the box, where it is not rfn-grade's
 REMOTE.update(dict.fromkeys(("fus", "fusb"), "rfn-grade2/out-fuseh"))  # the fused-bias legs on qb2
 REMOTE.update(dict.fromkeys(("prd", "prdb"), "rfn-grade2/out-prd"))
-REMOTE.update(dict.fromkeys(("bw", "bwb"), "rfn-grade2/out-aw"))  # auto_width at 352 on qb2  # the Blackhole pair_recycle flip at 256 b8
-ARM_BOX = dict.fromkeys(("bpr", "bprb", "fus", "fusb", "prd", "prdb", "bw", "bwb"), "qb2")  # arm -> box, for an arm run on another box than BOX
+REMOTE.update(dict.fromkeys(("bw", "bwb"), "rfn-grade2/out-aw"))  # auto_width at 352 on qb2
+REMOTE.update(dict.fromkeys(("pbf", "pbfb"), "rfn-grade2/out-pbf"))  # D-rfn-133 pair_bias_fuse flip at 256 b8 on qb2
+ARM_BOX = dict.fromkeys(("bpr", "bprb", "fus", "fusb", "prd", "prdb", "bw", "bwb", "pbf", "pbfb"), "qb2")  # arm -> box, for an arm run on another box than BOX
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "bpr", "bprb", "fus", "fusb", "prd", "prdb", "aw", "awb", "bw", "bwb")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "bpr", "bprb", "fus", "fusb", "prd", "prdb", "aw", "awb", "bw", "bwb", "pbf", "pbfb")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -140,6 +141,9 @@ ARM_SHA = {"ref": "00d10f67a9", "aw": "b45c84b16e", "awb": "7b20a865da", "bw": "
            # prd / prdb: Blackhole 256 b8 lane 4, rfn-land's candidate 253a548132 (pair_recycle in NORMAL_LEVERS)
            # on its defaults against itself with the lever signed off (= main 7b20a865da's default set)
            "prd": "253a548132", "prdb": "253a548132-pair_recycle",
+           # pbf / pbfb: Blackhole 256 b8 lane 4, rfn-land's candidate 5c94d7ce96 (pair_bias_fuse in NORMAL_LEVERS, D-rfn-133)
+           # on its defaults against itself with the lever signed off (= main e012a44058's default set)
+           "pbf": "5c94d7ce96", "pbfb": "5c94d7ce96-pair_bias_fuse",
            # prc / prcb4: wk/rfn-wh-rest 9dcd610461 (base main e61c3496fd) with TT_BIO_LEVERS=+pair_recycle; prb / prbb4
            # the same tree with the lever off, same chip (submit_ab.sh).
            "prc": "9dcd610461+pair_recycle", "prcb4": "9dcd610461+pair_recycle",
