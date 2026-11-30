@@ -1947,15 +1947,13 @@ def forget_trimul_inproj_refusals() -> None:
     _trimul_tail.T1_REFUSED.clear()
 
 
-# Screen hook for spd-bet-t1reach: T1's byte cap forced, so a fold can be read with T1 serving a shape the levers
-# decline. Unset in production; goes when the cap becomes one rule.
-_T1_CAP_SCREEN = int(os.environ.get("TT_BIO_T1_CAP_BYTES", "") or 0)
-
-
 def _t1_cap(seq_len: int, hidden: int, batch: int) -> int:
     """Bytes T1's outputs (a, b, g_out) may occupy at this shape under the levers in force."""
-    if _T1_CAP_SCREEN:
-        return _T1_CAP_SCREEN
+    # Screen hook for spd-bet-t1reach: the cap forced, so a fold can be read with T1 serving a shape the levers
+    # decline. Read per call because a harness arm sets it after import. Goes when the cap becomes one rule.
+    screen = os.environ.get("TT_BIO_T1_CAP_BYTES")
+    if screen:
+        return int(screen)
     cap = _trimul_inproj_budget(seq_len, hidden, batch) * (
         3 if lever("trimul_t1_3g") else 2 if lever("trimul_t1_2g") else 1)
     if lever("trimul_t1_part"):
