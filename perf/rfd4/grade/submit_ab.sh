@@ -12,6 +12,10 @@
 #   t1b8b4 / wbb4  t4f36fa9f73  "--batch 4"                 +trimul_t1b8_near
 #   prc    / prb   t9dcd610461  "--batch 4 --lane-width 1"  +pair_recycle       (rfn-wh-rest)
 #   prcb4  / prbb4 t9dcd610461  "--batch 4"                 +pair_recycle
+#   prf    / pfb   t07f1f924f3  "--batch 4 --lane-width 1"  +pair_recycle  FAST=1 (the bfp8 pair stream)
+#   prfb4  / pfbb4 t07f1f924f3  "--batch 4"                 +pair_recycle  FAST=1
+# FAST=1 runs both arms under the CLI's --fast: set_fast_mode(True) before the runner builds anything, so the
+# trunk takes WH_FAST_LEVERS and a signed TT_BIO_LEVERS edits that set.
 # BOX, CACHE and SPEC default to .108's (the weights cache and the reference tree's spec there).
 # A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
 set -eu
@@ -22,6 +26,8 @@ QNAME=${QNAME:-1-rfn-a-grade2}
 R=spd/$ROW
 CACHE=${CACHE:-/home/ubuntu/spd/bat-lever/cache}
 SPEC=${SPEC:-/home/ubuntu/spd/rfn-grade/trees/t00d10f67a9/perf/dsfix/fixtures/rfd4_S336.yaml}
+PY=python
+[ "${FAST:-}" = 1 ] && PY="python -c 'import os, runpy, sys; from tt_bio.tenstorrent import set_fast_mode; set_fast_mode(True); sys.argv = sys.argv[1:]; sys.path.insert(0, os.path.dirname(sys.argv[0])); runpy.run_path(sys.argv[0], run_name=\"__main__\")'"
 
 ssh -o BatchMode=yes $BOX "mkdir -p ~/$R/out ~/$R/leases
   ln -sfn ~/spd/spd-orchestrator/run_cell.sh ~/$R/run_cell.sh
@@ -42,7 +48,7 @@ one() {  # one <L|B>
   rm -rf \$O
   TREE=\$T bash \$HOME/$R/run_cell.sh \$CHIP \$O/cell 1300 -- \\
     env TT_BIO_CACHE=$CACHE BOLTZ_CACHE=$CACHE HF_HOME=$CACHE/huggingface \$LEV \\
-    python \$T/perf/rfd4/fair/run.py --spec $SPEC --weights nvidia/RFD4-Proteina \\
+    $PY \$T/perf/rfd4/fair/run.py --spec $SPEC --weights nvidia/RFD4-Proteina \\
       --out \$O --part wh --shared-box --max-foreign-cores 60 $width \\
       --batches 4 --max-attempts 4 --seed $seed || exit \$?
   echo \$CHIP > \$O/chip
