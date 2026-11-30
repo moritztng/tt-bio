@@ -75,7 +75,7 @@ def main():
 
     import torch
     import ttnn
-    from tt_bio import rfd4, tenstorrent
+    from tt_bio import rfd4, runtime, tenstorrent
     from tt_bio.rfd4 import engine as E, network as N, pair as P, trunk as T
 
     out = Path(a.out)
@@ -256,7 +256,9 @@ def main():
                "pair_recycle_calls": fused_calls.pop("n", 0),
                **({"trunk_call_s_by_depth": {d: [len(v), round(sum(v) / len(v), 4)] for d, v in sorted(by_depth.items())}}
                   if by_depth else {}),
-               "threads": torch.get_num_threads(), "aiclk_mhz": mhz, "aiclk": summ,
+               # what the design ran on: the pool, under the engine's cap where this tt_bio has one
+               "threads": min(torch.get_num_threads(), getattr(E, "HOST_THREADS", 1 << 30) if runtime.SERIAL_HOST else 1 << 30),
+               "aiclk_mhz": mhz, "aiclk": summ,
                "watts": {"median": watts[len(watts) // 2], "max": watts[-1]} if watts else None,
                "clock_artifact": clocksample.is_clock_artifact(mhz),
                "load1": round(load0, 2), "load1_end": round(os.getloadavg()[0], 2), "nproc": os.cpu_count(),
@@ -278,7 +280,6 @@ def main():
         one(r, "kept", keep=True, seed=s)
     counts = [int(n) for n in a.threads_ab.split(",") if n]
     if counts:
-        from tt_bio import runtime
         runtime.SERIAL_HOST = False  # the engine's own cap off, so each arm runs at its count
     for r in range(2):
         for n in counts if r == 0 else reversed(counts):  # there and back, so a drifting host load cancels
