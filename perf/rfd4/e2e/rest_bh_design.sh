@@ -1,11 +1,12 @@
 #!/bin/bash
 # rfn-wh-rest on one booked Blackhole chip: whole RFD4 designs at 512 b1 with and without `pair_recycle`.
 # The trunk is traced on Blackhole and a trace holds the arm it was captured with, so each arm is its own
-# process, ordered off, on, on, off; a last leg runs main's tt_bio, whose digest must equal the off arm's
-# (`rne_add`'s rounding moved into a shared header). Every row carries AICLK and the host load.
+# process, ordered off, on, on, off, ROUNDS times with DESIGNS designs a leg (the first compiles); the first
+# leg runs main's tt_bio, whose digest must equal the off arm's (`rne_add`'s rounding moved into a shared
+# header). Every row carries AICLK and the host load.
 #   rest_bh_design.sh TREE CHIP OUT [SECONDS] [MAIN_TREE]     detach it; it books the chip and logs to OUT/chain.log
 set -u
-TREE=$(realpath "${1:?tree}"); N=${2:?chip}; OUT=$(realpath -m "${3:?out}"); SECS=${4:-1500}; MAIN=${5:-}
+TREE=$(realpath "${1:?tree}"); N=${2:?chip}; OUT=$(realpath -m "${3:?out}"); SECS=${4:-1500}; MAIN=${5:+$(realpath "$5")}
 PY=${PY:-$HOME/scratch/shipflow/venv312-69dab5fb807c/bin/python}
 W=${W:-$HOME/rfd4-bundle}; SPEC=${SPEC:-$HOME/rfn-census/inputs/pdl1-512.yaml}
 BOOK="python3 $HOME/spd/feed/book.py"; OWN=rfn-wh-rest
@@ -28,10 +29,12 @@ run() {  # run NAME LEVERS [TREE_OF_TT_BIO]
   [ -s "$OUT/$name/idle.jsonl" ] && return
   [ $(( E - $(date +%s) )) -lt 240 ] && { stamp "window short, skip $name"; return; }
   TT_BIO_LEVERS=$2 PYTHONPATH=$pp:$TREE/perf timeout 420 "$PY" perf/rfd4/e2e/host_idle.py --spec "$SPEC" --weights "$W" \
-    --out "$OUT/$name" --tag "$name" --designs 4 > "$OUT/$name.log" 2>&1
+    --out "$OUT/$name" --tag "$name" --designs "${DESIGNS:-4}" > "$OUT/$name.log" 2>&1
   stamp "$name rc=$? (tt_bio from $(cat "$pp/.sha"))"
 }
-run off1 ""; run on1 +pair_recycle; run on2 +pair_recycle; run off2 ""
-[ -n "$MAIN" ] && run main "" "$(realpath "$MAIN")"
+[ -n "$MAIN" ] && run main "" "$MAIN"   # first: the digest holds the code's landing, the timing does not
+for r in $(seq 1 "${ROUNDS:-1}"); do   # off on on off a round cancels a host load that drifts
+  run off${r}a ""; run on${r}a +pair_recycle; run on${r}b +pair_recycle; run off${r}b ""
+done
 $BOOK rm $OWN
 stamp ALLDONE
