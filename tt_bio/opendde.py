@@ -365,12 +365,19 @@ class StructuralTokenExpander(_KeyedWeights):
                 ttnn.deallocate(z_tile)
             else:
                 z_chunks.append(z_tile)
-            ab_chunks.append(self._attn_bias(pf))
+            ab = self._attn_bias(pf)
+            if host_z:
+                # Host-stage attn_bias chunks too so they do not fragment DRAM between
+                # z_tile transients before z_struct's single 7.1 GB upload lands.
+                ab_chunks.append(ttnn.to_torch(ab))
+                ttnn.deallocate(ab)
+            else:
+                ab_chunks.append(ab)
         dram_peak("expander row loop done")
         ttnn.deallocate(z_flat)
         z_struct = _acc_concat(z_chunks, -3, host_z)
         dram_peak("expander z_struct assembled")
-        attn_bias = ab_chunks[0] if len(ab_chunks) == 1 else ttnn.concat(ab_chunks, dim=0)
+        attn_bias = _acc_concat(ab_chunks, 0, host_z)
         return s_inputs_struct, s_struct, z_struct, attn_bias
 
 
