@@ -177,5 +177,8 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
     if not rows and failures:
         raise RuntimeError("Every design failed — nothing was produced. First error:\n"
                            + next(iter(failures.values()), "unknown (see worker logs)"))
+    # Chips finish in any order; the result lists the designs in the order the run names them.
+    order = {job["id"]: i for i, job in enumerate(jobs)}
+    rows.sort(key=lambda r: order[r["job"]])
     (out_dir / "metrics.json").write_text(json.dumps(rows, indent=2) + "\n")
     return rows
