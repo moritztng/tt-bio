@@ -863,6 +863,9 @@ def mode_levers(training: bool = False) -> frozenset:
 #: A pass that starts on a bfloat8_b pair hands it to the first pair-bias program as it is. Off, the pass makes a
 #: bfloat16 copy first (0.9 ms at 512 tokens), which only the composed bias path needs. Same bits either way.
 BIAS_Z8 = True
+#: The pair recycle's projection reads the bfloat8_b norm output as it is. Off, it reads a bfloat16 copy made first
+#: (0.9 ms at 512 tokens, 120 times a design). Same bits either way.
+RECYCLE_Z8 = True
 
 
 class Trunk(Module):
@@ -977,15 +980,19 @@ class Trunk(Module):
         h = _rms(pv, norm_w, self.compute_kernel_config)
         if pv is not prev:
             ttnn.deallocate(pv)
-        hb = _as(h, self.dtype)
-        if hb is not h:
-            ttnn.deallocate(h)
+        mm = lever("tok_recycle_mm")   # None where the contraction is not one K block (the 768-wide single recycle)
         p = None
-        if lever("tok_recycle_mm"):   # None where the contraction is not one K block (the 768-wide single recycle)
-            p = _pair_proj_minimal_matmul(hb, proj_w, self.compute_kernel_config, self.dtype)
+        if mm and RECYCLE_Z8 and h.dtype == ttnn.bfloat8_b:   # the projection unpacks the norm output itself
+            p = _pair_proj_minimal_matmul(h, proj_w, self.compute_kernel_config, self.dtype, x8=True)
         if p is None:
-            p = self._lin(hb, proj_w, dtype=self.dtype)
-        ttnn.deallocate(hb)
+            hb = _as(h, self.dtype)
+            if hb is not h:
+                ttnn.deallocate(h)
+            h = hb
+            p = _pair_proj_minimal_matmul(h, proj_w, self.compute_kernel_config, self.dtype) if mm else None
+            if p is None:
+                p = self._lin(h, proj_w, dtype=self.dtype)
+        ttnn.deallocate(h)
         if low is not None or (res_dtype == ttnn.bfloat16 and lever("pair_bf16z")):   # rounded to even
             return _residual(init, p, res_dtype, low=low)
         if res_dtype == ttnn.bfloat8_b:   # pair_bfp8z: the sum rounded once into the blocks, not p first
