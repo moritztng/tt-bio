@@ -4,12 +4,12 @@
 # later pass can change them: "board" = lanes.py at 256 tokens, 8 designs in lanes of 4, 2 reps, every digest written
 # (the same leg runs on a qb2 p300c from the same tree); "S:B[:L]" = run.py at S tokens, batch B, lanes of L.
 #
-#     CHIP=3 g3.sh OUT ARMS_FILE      on qb1, detached; log OUT/g3.log, OUT/done when every arm has ended
+#     CHIP=3 CARDS=1,2,3 g3.sh OUT ARMS_FILE     on qb1, detached; log OUT/g3.log, OUT/done when every arm has ended
 #
 # run.py refuses a p150a line while another pid holds a TT device, so the window is the whole box (all four chips
 # booked). Nothing here resets a chip, reloads the driver or touches the BMC. A wedged arm ends on its timeout.
 set -u
-OUT=$1; ARMS_FILE=$2; CHIP=${CHIP:-3}
+OUT=$1; ARMS_FILE=$2; CHIP=${CHIP:-3}; CARDS=${CARDS:-0,1,2,3}  # leave a cardblocked chip out: it has no holder
 TREE=$(cd "$(dirname "$0")/../../.." && pwd); ROOT=~/rfd4-fair; IN=$ROOT/inputs; PY=$ROOT/env/bin/python
 BOOK="python3 $HOME/spd/feed/book.py"; OWNER=rfn-bh-lane; WINDOW_S=${WINDOW_S:-6000}; WAIT_S=${WAIT_S:-43200}
 PCDST=moritz@pc:.coworker/state/rfn/bh-lane/g3/
@@ -22,7 +22,7 @@ window() {  # hold until our booking has started, nobody else is booked on a chi
     local n=0 se start h other c
     while :; do
         [ $(($(date +%s) - T0)) -lt "$WAIT_S" ] || { echo "GIVEUP: no window in ${WAIT_S}s $(now)"; return 1; }
-        se=$($BOOK add $OWNER 0,1,2,3 "$WINDOW_S" --note "rfn-bh-lane RFD4 gate cells 256 b8 lane 8 / 4, 128 b32, 512 b16, board leg, timing, chip $CHIP, whole box") || { echo "book refused: $se"; sleep 60; continue; }
+        se=$($BOOK add $OWNER $CARDS "$WINDOW_S" --note "rfn-bh-lane RFD4 gate cells 256 b8 lane 8 / 4, 128 b32, 512 b16, board leg, timing, chip $CHIP, whole box") || { echo "book refused: $se"; sleep 60; continue; }
         start=${se%% *}; h=$(holders); other=
         for c in 0 1 2 3; do other+=$($BOOK active $c --except $OWNER 2>/dev/null | tr "\n" " "); done
         [ "$(date +%s)" -ge "$start" ] && [ -z "$h" ] && [ -z "${other// /}" ] && { echo "window open $(now) booking $se"; return 0; }
