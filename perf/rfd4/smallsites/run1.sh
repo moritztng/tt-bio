@@ -22,7 +22,10 @@ hold
 stamp "start chip $N tree $(cat TREE 2>/dev/null)"
 B=$($PY -c "from tt_bio.rfd4.trunk import NORMAL_LEVERS as L; print(','.join(sorted(L)))" 2>/dev/null | tail -1)
 ab() {   # leg n batch levers [base-set] [base levers]: the paired traced trunk, `levers` against the graded set
-  TT_BIO_TRACE_REGION_MB=512 timeout 900 $PY perf/rfd4/bfp8/stack_ab.py --weights $HOME/rfd4-bundle \
+  # timed: under the box's benchlock so RFN rows do not time against each other. qb2 is never quiet (grades on the
+  # other chips), so the quiet wait is short and the leg log and the load stamp carry what it ran beside
+  TT_BIO_TRACE_REGION_MB=512 BENCHLOCK_WAIT_S=1200 BENCHLOCK_LOAD_WAIT_S=30 \
+    $HOME/.coworker/scripts/benchlock.sh $OWN -- timeout 900 $PY perf/rfd4/bfp8/stack_ab.py --weights $HOME/rfd4-bundle \
     --out $R/$1.json --n $2 --batch $3 --reps 30 --base ${6:-$B} --levers "$4" ${5:+--base-set "$5"}
 }
 pbuild() {   # leg n batch: the pair build program by stage on this tree's kernels and on $OLDK's, then whole designs
