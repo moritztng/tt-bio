@@ -19,17 +19,17 @@ void kernel_main() {
     const uint32_t u0 = get_arg_val<uint32_t>(0);
     const uint32_t nunits = get_arg_val<uint32_t>(1);
     constexpr uint32_t cb_w = 0, cb_z = 1, cb_one = 2, cb_i = 3;
-    const uint32_t ts = get_tile_size(cb_z);
+    const uint32_t zs = get_tile_size(cb_z), is = get_tile_size(cb_i), ws = get_tile_size(cb_w);
 
     cb_reserve_back(cb_one, 1);
     volatile tt_l1_ptr uint32_t* one = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_one));
-    for (uint32_t w = 0; w < ts / 4; ++w) {
+    for (uint32_t w = 0; w < ws / 4; ++w) {
         one[w] = 0x3F803F80u;   // two bf16 1.0
     }
     cb_push_back(cb_one, 1);
     cb_reserve_back(cb_w, KT * KT);
     uint32_t wp = get_write_ptr(cb_w);
-    for (uint32_t p = 0; p < KT * KT; ++p, wp += ts) {
+    for (uint32_t p = 0; p < KT * KT; ++p, wp += ws) {
         noc_async_read_page(p, sw, wp);
     }
     noc_async_read_barrier();
@@ -39,7 +39,7 @@ void kernel_main() {
         cb_reserve_back(cb_z, KT);
         cb_reserve_back(cb_i, KT);
         uint32_t zp = get_write_ptr(cb_z), ip = get_write_ptr(cb_i);
-        for (uint32_t c = 0; c < KT; ++c, zp += ts, ip += ts) {
+        for (uint32_t c = 0; c < KT; ++c, zp += zs, ip += is) {
             noc_async_read_page(u * KT + c, sz, zp);
             noc_async_read_page(u * KT + c, si, ip);
         }

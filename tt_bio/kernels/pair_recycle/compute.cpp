@@ -12,6 +12,9 @@
 //   2. Out tiles two at a time in the float32 DEST: P = sum_c z[c] @ W'[c, co] in slots 0 and 1, s copied to slot 2,
 //      P *= s on the SFPU, init copied to slots 2 and 3, the SFPU add (exact in float32, as rne_add's ADD_MODE 1),
 //      then rounded to even in place so the pack to bfloat16 has no tie left to break.
+// z, init and the output are each bfloat16 or bfloat8_b (the `pair_bfp8z` stream), read from their CBs' formats. A
+// bfloat8_b output (PR_RNE 0) takes the float32 sum straight to the packer, which rounds it into its 16-value
+// blocks: no bfloat16 rounding first, as outer_residual's OR_BFP8.
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
@@ -24,6 +27,10 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 
 #include "../common/rne_bf16.hpp"
+
+#ifndef PR_RNE
+#define PR_RNE 1
+#endif
 
 static_assert(DST_ACCUM_MODE == 1, "pair_recycle needs a 32-bit DEST (fp32_dest_acc_en)");
 
@@ -42,6 +49,8 @@ void kernel_main() {
         cb_wait_front(cb_z, KT);
         cb_wait_front(cb_i, KT);
         // 1. squares, then the norm's scale
+        reconfig_data_format(cb_z, cb_z);
+        pack_reconfig_data_format(cb_out, cb_sq);
         mul_tiles_init(cb_z, cb_z);
         cb_reserve_back(cb_sq, KT);
         for (uint32_t t0 = 0; t0 < KT; t0 += 4) {
@@ -60,6 +69,7 @@ void kernel_main() {
         cb_push_back(cb_sq, KT);
         cb_wait_front(cb_sq, KT);
         tile_regs_acquire();
+        reconfig_data_format(cb_sq, cb_one);
         mm_init_short(cb_sq, cb_one, 0);
         for (uint32_t c = 0; c < KT; ++c) {
             matmul_tiles(cb_sq, cb_one, c, 0, 0);
@@ -72,7 +82,7 @@ void kernel_main() {
         tile_regs_commit();
         tile_regs_wait();
         cb_reserve_back(cb_s, 1);
-        pack_reconfig_data_format(cb_out, cb_s);
+        pack_reconfig_data_format(cb_sq, cb_s);
         pack_tile(0, cb_s);
         pack_reconfig_data_format(cb_s, cb_out);
         tile_regs_release();
@@ -84,6 +94,7 @@ void kernel_main() {
         for (uint32_t co = 0; co < KT; co += G) {
             const uint32_t m = KT - co < G ? KT - co : G;
             tile_regs_acquire();
+            reconfig_data_format(cb_z, cb_w);
             mm_init_short(cb_z, cb_w, 0);
             for (uint32_t t = 0; t < m; ++t) {
                 for (uint32_t c = 0; c < KT; ++c) {
@@ -104,11 +115,13 @@ void kernel_main() {
             for (uint32_t t = 0; t < m; ++t) {
                 add_binary_tile(t, G + t, t);
             }
+#if PR_RNE
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
             for (uint32_t t = 0; t < m; ++t) {
                 MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ckernel::sfpu::rne_bf16_in_place<false>, t,
                                                                   static_cast<int>(VectorMode::RC))));
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t t = 0; t < m; ++t) {

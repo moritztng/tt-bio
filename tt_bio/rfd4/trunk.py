@@ -951,7 +951,7 @@ class Trunk(Module):
     def _recycle(self, init, prev, norm_w, proj_w, res_dtype, low=None):
         """init + proj(norm(prev)) in `res_dtype`. With `low` (a float32 stream) it returns `(out, out in low)`
         from one residual write, the copy the next pass's pair bias reads, instead of an add and a cast."""
-        if (proj_w is self.z_proj and self.z_fused is not None and low is None and res_dtype == ttnn.bfloat16
+        if (proj_w is self.z_proj and self.z_fused is not None and low is None and prev.dtype == res_dtype
                 and lever("pair_recycle") and pair_recycle.eligible(prev, init, self.z_fused)):
             return pair_recycle.pair_recycle(prev, init, self.z_fused, EPS, self.compute_kernel_config.math_fidelity)
         pv = ttnn.typecast(prev, self.dtype) if (ops.taping() and prev.dtype == ttnn.bfloat8_b) else prev
