@@ -80,6 +80,9 @@ def main():
     # The syncs cost overlap, so a --phases fold is slower than a plain one: read it as a split,
     # never as a wall.
     ap.add_argument("--phases", default=None, metavar="MODULE:[Class.]name,...")
+    # Every call of every --phases stage in ms, per fold, in call order: a per-call census (which call is slow, not
+    # only what the stage sums to).
+    ap.add_argument("--phase-calls", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
 
@@ -138,7 +141,7 @@ def main():
                 return _terms(self, *args, **kw)
             AdaLN.s_terms = counted_terms
 
-    phase_s = {}
+    phase_s, phase_ms = {}, {}
     if a.phases:
         import ttnn
 
@@ -154,7 +157,9 @@ def main():
                     return fn(*args, **kw)
                 finally:
                     _sync()
-                    phase_s[key] = phase_s.get(key, 0.0) + time.perf_counter() - t0
+                    dt = time.perf_counter() - t0
+                    phase_s[key] = phase_s.get(key, 0.0) + dt
+                    phase_ms.setdefault(key, []).append(round(dt * 1e3, 2))
             return w
         for spec in a.phases.split(","):
             mod, path = spec.split(":")
@@ -196,6 +201,7 @@ def main():
     # its clock is not a measurement.
     def one(tag):
         phase_s.clear()
+        phase_ms.clear()
         with clocksample.during(period=1.0) as clk:
             fold_s, m = one_fold()
         cs = clk.summary().get(0) or {}
@@ -212,7 +218,8 @@ def main():
                                for p in sorted(struct_dir.glob("*")) if p.is_file()},
                 "loadavg": open("/proc/loadavg").read().split()[:3],
                 "aiclk": {k: cs.get(k) for k in ("median", "min", "max", "n")},
-                **({"phases": {k: round(v, 3) for k, v in phase_s.items()}} if a.phases else {})}
+                **({"phases": {k: round(v, 3) for k, v in phase_s.items()}} if a.phases else {}),
+                **({"phase_calls_ms": {k: list(v) for k, v in phase_ms.items()}} if a.phase_calls else {})}
 
     def flush():
         a.out.write_text(json.dumps(res, indent=1))
@@ -370,6 +377,12 @@ def main():
         "SMALL_GRID_SEQ_TILE", "SMALL_GRID_PAIR_TILE_AREA", "SDPA_CHUNK_MAX",
         "PAIRFORMER_PAD_MULTIPLE", "TRIANGLE_MULT_CHUNK_SIZE")}
     res["fp32_softmax_stats"] = dict(T.FP32_SOFTMAX_STATS)
+    # Triangle attention's SDPA: the (q_chunk, k_chunk, route) served per shape and how the calls split.
+    res["sdpa"] = {"picks": {f"{k[0]}x{k[1]}": v for k, v in T.SDPA_CHUNK_PICKS.items()},
+                   "routes": dict(T.SDPA_ROUTE_COUNTS), "wide_k": list(T.SDPA_K_CHUNK_STATS),
+                   "fused_large_s": list(T.SDPA_FUSED_LARGE_S_STATS), "fused_padded": list(T.SDPA_FUSED_PADDED_STATS),
+                   "whole_refused": sorted(str(k) for k in T._TRIATT_WHOLE_REFUSED),
+                   "block_refused": sorted(str(k) for k in T._TRIATT_BLOCK_REFUSED)}
     from tt_bio import addcmul_at as _aca
     res["addcmul_at_stats"] = list(_aca.STATS)   # (served, declined): dit_shoist windows
     res["atom_l1_stats"] = list(getattr(T, "ATOM_L1_STATS", ()))   # (L1, DRAM): atom transformer intermediates

@@ -1,0 +1,119 @@
+"""One triangle-attention SDPA call per token bucket: the pair the fold serves against the fused kernel's other pairs.
+
+    python perf/spd/triatt_call_sweep.py --sizes 1024,1280,1408,1536 --out sweep.json
+
+Per bucket S the operands are the fold's own shapes (q, k, v [S, H, S, 32] bf16, bias [1, H, S, S]). Arms:
+`served` is `_tri_att_sdpa_at`, so the pair it reports is the pair a fold runs; `div:qAkB` and `pad:qAkB` are the
+first --top entries of `triatt_sdpa.fused_pairs` without and with a padded tail, plus any pair named in --extra.
+Arms run round-robin, the first pass is discarded, every timed region ends on a device sync, and the AICLK is sampled
+during each bucket. `err` is the output against an fp32 softmax of the same bf16 operands on the first rows.
+"""
+import argparse
+import json
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ttnn                                   # noqa: E402
+import clocksample                            # noqa: E402
+from tt_bio import tenstorrent as T           # noqa: E402
+from tt_bio import triatt_sdpa as TS          # noqa: E402
+from tt_bio.main import ensure_p300_mesh_descriptor   # noqa: E402
+
+
+def bucket(dev, S, H, D, top, extra, iters, acc_rows):
+    torch.manual_seed(S)
+    scale = D ** -0.5
+
+    def mk(shape):
+        h = (torch.randn(shape) * 0.5).to(torch.bfloat16)
+        return h[:acc_rows].float(), ttnn.from_torch(h, device=dev, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+
+    (qh, q), (kh, k), (vh, v) = mk([S, H, S, D]), mk([S, H, S, D]), mk([S, H, S, D])
+    bh, bias = mk([1, H, S, S])
+    ref = torch.softmax(qh @ kh.transpose(-1, -2) * scale + bh, dim=-1) @ vh
+    cores = T.COMPUTE_GRID_MAIN[0] * T.COMPUTE_GRID_MAIN[1]
+
+    def fused(qc, kc, padded):
+        return lambda: TS.sdpa(q, k, v, bias, scale, qc, kc, q_split_cap=0, padded_mask=padded)
+
+    arms = {"served": lambda: T._tri_att_sdpa_at(q, k, v, bias, scale)}
+    for tag, padded in (("div", False), ("pad", True)):
+        pairs = list(TS.fused_pairs(S, H, D, cores, bias.dtype, padded=padded)[:top])
+        pairs += [(a, b) for a, b in extra if (S % a or S % b) == padded and (a, b) not in pairs]
+        for qc, kc in pairs:
+            arms[f"{tag}:q{qc}k{kc}"] = fused(qc, kc, padded)
+    res = {n: {"ms": []} for n in arms}
+    with clocksample.during(period=1.0) as clk:
+        for it in range(iters + 1):
+            for name, fn in list(arms.items()):
+                T.SDPA_CHUNK_PICKS.clear()
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter()
+                try:
+                    o = fn()
+                except Exception as exc:                                    # noqa: BLE001  a refusal is a result
+                    res[name]["note"] = str(exc).splitlines()[0][:160]
+                    del arms[name]
+                    continue
+                if o is None:
+                    res[name]["note"] = "declined"
+                    del arms[name]
+                    continue
+                ttnn.synchronize_device(dev)
+                dt = (time.perf_counter() - t0) * 1e3
+                if it:
+                    res[name]["ms"].append(round(dt, 3))
+                elif name == "served":
+                    res[name]["pick"] = next(iter(T.SDPA_CHUNK_PICKS.values()), None)
+                if "err" not in res[name]:
+                    got = ttnn.to_torch(o)[:acc_rows].float()
+                    res[name]["err"] = round(float(((got - ref) ** 2).mean().sqrt() / ref.std()), 6)
+                ttnn.deallocate(o)
+    for t in (q, k, v, bias):
+        ttnn.deallocate(t)
+    cs = clk.summary().get(0) or {}
+    for r in res.values():
+        if r["ms"]:
+            r["med_ms"] = round(statistics.median(r["ms"]), 3)
+    base = res["served"].get("med_ms")
+    for r in res.values():
+        if base and r.get("med_ms"):
+            r["x"] = round(base / r["med_ms"], 3)
+    return {"tokens": S, "heads": H, "arms": res, "aiclk": {x: cs.get(x) for x in ("median", "min", "max", "n")}}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--sizes", required=True, help="comma-separated token buckets")
+    ap.add_argument("--heads", type=int, default=4)
+    ap.add_argument("--head-dim", type=int, default=32)
+    ap.add_argument("--top", type=int, default=3, help="pairs taken from each of the dividing and padded orders")
+    ap.add_argument("--extra", default="", help="more pairs, QxK comma-separated, tried at every bucket")
+    ap.add_argument("--iters", type=int, default=3)
+    ap.add_argument("--acc-rows", type=int, default=2)
+    ap.add_argument("--out", type=Path, required=True)
+    a = ap.parse_args()
+    extra = [tuple(int(x) for x in p.split("x")) for p in a.extra.split(",") if p]
+    ensure_p300_mesh_descriptor()
+    dev = T.get_device()
+    out = {"grid": list(T.COMPUTE_GRID_MAIN), "ttnn": ttnn.__version__ if hasattr(ttnn, "__version__") else None,
+           "buckets": []}
+    for S in (int(x) for x in a.sizes.split(",")):
+        b = bucket(dev, S, a.heads, a.head_dim, a.top, extra, a.iters, a.acc_rows)
+        out["buckets"].append(b)
+        a.out.write_text(json.dumps(out, indent=1))
+        print(f"## {S} tokens, AICLK {b['aiclk']}", flush=True)
+        for n, r in sorted(b["arms"].items(), key=lambda kv: kv[1].get("med_ms") or 1e9):
+            print(f"  {n:18s} {str(r.get('med_ms')):>9} ms  x{str(r.get('x')):>6}  err {r.get('err')}  "
+                  f"{r.get('pick') or ''} {r.get('note') or ''}", flush=True)
+    T.cleanup()
+
+
+if __name__ == "__main__":
+    main()
