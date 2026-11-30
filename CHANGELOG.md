@@ -6,6 +6,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Wormhole folds of 1120 to 1536 tokens are faster.** The pair stack now runs unchunked up to 1536 tokens on a
+  12 GiB chip, as it already did on Blackhole. Warm folds at 1000 MHz, 3 recycles, 1 sample: Protenix-v2 211.7 s to
+  136.1 s at 1280 tokens and 283.9 s to 186.7 s at 1408, Boltz-2 286.1 s to 231.3 s at 1536, OpenDDE 511.7 s to
+  456.6 s at 1280 residues. Results at these sizes are not bit-identical to the previous release; smaller folds are
+  unchanged except OpenDDE from 576 residues, which stays within 0.2 A (median) of its previous pose on the same seed.
 - **RFD4-Proteina fuses pair bias into the pair transition on Blackhole, about 1 % faster at 512 tokens.**
   The pair transition now writes the next attention group's pair biases directly in 64 B rows (`pair_bias_fuse`,
   already on by default on Wormhole, now also on Blackhole normal and `--fast`). On one p300c chip at 1212 to
