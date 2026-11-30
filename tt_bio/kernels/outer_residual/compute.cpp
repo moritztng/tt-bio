@@ -20,6 +20,10 @@
 #ifndef OR_STATS
 #define OR_STATS 0
 #endif
+// Bench knob outer_residual.DM (0 in every model path): 32 skips the arithmetic, z goes to the output as read.
+#ifndef OR_DM
+#define OR_DM 0
+#endif
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -126,6 +130,7 @@ void kernel_main() {
             copy_tile_to_dst_init_short_with_dt(cb_i, cb_z);
             copy_tile(cb_z, k, 0);
             reconfig_data_format(cb_i, cb_j);
+#if !(OR_DM & 32)
             mul_bcast_rows_init_short(cb_i, cb_j);
             mul_tiles_bcast_rows(cb_i, cb_j, (p + k) % KT, k, 1);
             add_binary_tile_init();
@@ -137,6 +142,7 @@ void kernel_main() {
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
             MATH((_llk_math_eltwise_unary_sfpu_params_<false>(ckernel::sfpu::orz_rne_bf16_in_place<false>, 0,
                                                              static_cast<int>(VectorMode::RC))));
+#endif
 #endif
             tile_regs_commit();
             tile_regs_wait();
