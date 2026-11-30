@@ -33,10 +33,10 @@ import sys
 
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
+REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
 ARM_BOX = {}  # arm -> box, for an arm run on another box than BOX
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -131,7 +131,13 @@ ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": 
            # prc / prcb4: wk/rfn-wh-rest 9dcd610461 (base main e61c3496fd) with TT_BIO_LEVERS=+pair_recycle; prb / prbb4
            # the same tree with the lever off, same chip (submit_ab.sh).
            "prc": "9dcd610461+pair_recycle", "prcb4": "9dcd610461+pair_recycle",
-           "prb": "9dcd610461", "prbb4": "9dcd610461"}
+           "prb": "9dcd610461", "prbb4": "9dcd610461",
+           # rfn-wh-rest's later tip 07f1f924f3 (the program also serves the bfp8 pair stream). prt / prtb4: +pair_recycle
+           # at seeds 1010-1013, digests against prc / prcb4. prf / prfb4: +pair_recycle under --fast (submit_ab.sh FAST=1),
+           # pfb / pfbb4 the same tree under --fast with the lever off, same chip.
+           "prt": "07f1f924f3+pair_recycle", "prtb4": "07f1f924f3+pair_recycle",
+           "prf": "07f1f924f3 --fast +pair_recycle", "prfb4": "07f1f924f3 --fast +pair_recycle",
+           "pfb": "07f1f924f3 --fast", "pfbb4": "07f1f924f3 --fast"}
 
 
 def on_main(sha):
