@@ -972,6 +972,38 @@ class HttpProgressQueue:
             pass
 
 
+def _input_bytes(path: Path) -> bytes:
+    """An input file's bytes as they leave for a worker, with every relative ``file:`` made absolute.
+
+    ``file:`` in an input (a ligand's 3D file, af2ig's ``target.file``) is relative to the input, and the worker
+    reads a copy of the input in a directory of its own, where a relative path names nothing. An input without
+    one leaves byte for byte as it is.
+    """
+    raw = path.read_bytes()
+    if path.suffix.lower() not in (".yaml", ".yml") or b"file" not in raw:
+        return raw
+    import yaml
+
+    try:
+        doc = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        return raw      # the model's reader says what is wrong with it
+    moved = False
+
+    def walk(node):
+        nonlocal moved
+        if isinstance(node, dict):
+            ref = node.get("file")
+            if isinstance(ref, str) and ref.strip() and not Path(ref).expanduser().is_absolute():
+                node["file"], moved = str((path.parent / ref).resolve()), True
+            node = list(node.values())
+        for child in node if isinstance(node, list) else ():
+            walk(child)
+
+    walk(doc)
+    return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True).encode() if moved else raw
+
+
 def job_payloads(jobs: list[Any]) -> list[dict[str, str]]:
     """Build self-contained job dicts that carry the input file bytes.
 
@@ -989,7 +1021,7 @@ def job_payloads(jobs: list[Any]) -> list[dict[str, str]]:
         payloads.append({
             "id": job.id,
             "name": path.name,
-            "input_b64": base64.b64encode(path.read_bytes()).decode("ascii"),
+            "input_b64": base64.b64encode(_input_bytes(path)).decode("ascii"),
             **({"sidecar_b64": base64.b64encode(side.read_bytes()).decode("ascii")}
                if side is not None and side.exists() else {}),
         })

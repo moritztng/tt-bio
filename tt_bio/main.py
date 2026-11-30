@@ -5266,7 +5266,7 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
                               on_design=lambda example_id, tokens, cif: click.echo(
                                   f"  {example_id}: {tokens} tokens <- {cif}"),
                               on_write=lambda path: click.echo(f"    -> {path}"))
-    except NotImplementedError as e:
+    except (NotImplementedError, FileExistsError) as e:
         raise click.ClickException(str(e))
     except (ValueError, KeyError, FileNotFoundError) as e:
         raise click.ClickException(f"{type(e).__name__}: {e}")
