@@ -1301,3 +1301,18 @@ def test_galaxy_probe_reports_queue_age_and_idle_chips(tmp_path):
     assert out["jobs"]["3-b-f-2.sh"]["state"] == "queued" and 990 <= out["jobs"]["3-b-f-2.sh"]["age"] <= 1100, out
     q.unlink(); (P / "PAUSE").write_text("")
     assert run_probe()["free"] == 0
+
+
+def test_a_cell_done_on_a_galaxy_that_went_back_to_japanfold_is_not_run_again(tmp_path, monkeypatch):
+    # 11-30 08:53Z: .111 returned and 103 cells whose done files lived only there were placed again on three other pools
+    box = make_pool(tmp_path, monkeypatch, healthy=4)
+    c = feed.cells(tmp_path / "state/spd/grids")[0]
+    (tmp_path / "state/spd/feed").mkdir(parents=True)
+    led = tmp_path / "state/spd/feed/ledger.json"
+    led.write_text(json.dumps({c["key"]: {"host": "8", "name": c["name"], "state": "done", "hash": c["hash"], "fails": []}}))
+    run(tmp_path)
+    assert c["name"] not in box.queue and len(box.queue) == 3
+    assert json.loads(led.read_text())[c["key"]]["state"] == "done"
+    L = json.loads(led.read_text()); L[c["key"]]["hash"] = "changed"; led.write_text(json.dumps(L)); box.queue.clear()
+    run(tmp_path)   # the row changed the cell: the old result no longer counts
+    assert c["name"] in box.queue
