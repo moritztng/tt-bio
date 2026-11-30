@@ -21,7 +21,7 @@ mine() { awk -v o=$OWNER '$3 == o {print $1, $2, $4}' "$TSV" | tail -1; }
 held() { [ -n "$YIELD" ] && awk -v n="$(date +%s)" -v y="$YIELD" '$3 == y && $1 <= n && n < $2 {f = 1} END {exit !f}' "$TSV"; }
 book() {  # book NEED_S: the chip of CARDS that is free first
   local best= bs= c s e
-  for c in $CARDS; do read -r s e < <($BOOK add $OWNER "$c" "$1" --note "$NOTE"); [ -z "$bs" ] || [ "$s" -lt "$bs" ] && { bs=$s; best=$c; }; done
+  for c in $CARDS; do read -r s e < <($BOOK add $OWNER "$c" "$1" --note "$NOTE"); [[ ${s:-} =~ ^[0-9]+$ ]] || continue; [ -z "$bs" ] || [ "$s" -lt "$bs" ] && { bs=$s; best=$c; }; done
   $BOOK add $OWNER "$best" "$1" --note "$NOTE" >/dev/null
 }
 leg() {  # leg NAME NEED_S TIMEOUT_S SIZE ARGS...   (PP: the tree tt_bio is imported from, default TREE)
