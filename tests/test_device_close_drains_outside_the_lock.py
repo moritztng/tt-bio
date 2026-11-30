@@ -8,6 +8,7 @@ behind it. The drain now runs first, outside the lock, and a chip that fails it 
 
 Host-only. No card: the ttnn calls and the lock are replaced.
 """
+import os
 import contextlib
 
 import pytest
@@ -79,7 +80,14 @@ def test_a_chip_that_timed_out_in_an_op_is_not_drained_again(calls, monkeypatch)
     monkeypatch.setattr(T, "_device", None)
 
 
-def test_the_op_timeout_has_a_default_a_user_can_override():
-    import os
-    import tt_bio  # noqa: F401
-    assert float(os.environ["TT_METAL_OPERATION_TIMEOUT_SECONDS"]) > 0
+def test_the_op_timeout_default_is_live_and_a_user_can_override_it():
+    """The default has to fire before the shortest stall watchdog a served job runs under (240 s, JapanFold's
+    embed window) and stay far above the 2 s no healthy run of a served model reached; a user's value wins."""
+    import subprocess
+    import sys
+    code = "import os, tt_bio; print(os.environ['TT_METAL_OPERATION_TIMEOUT_SECONDS'])"
+    env = {k: v for k, v in os.environ.items() if k != "TT_METAL_OPERATION_TIMEOUT_SECONDS"}
+    run = lambda e: subprocess.run([sys.executable, "-c", code], env=e, capture_output=True, text=True,
+                                   check=True).stdout.split()[-1]
+    assert 20 <= float(run(env)) < 240
+    assert run({**env, "TT_METAL_OPERATION_TIMEOUT_SECONDS": "7"}) == "7"
