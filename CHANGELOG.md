@@ -6,6 +6,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **A fleet design run batches its designs instead of queueing them, and `tt-bio design` takes `--chips N`.**
+  An RFD4-Proteina or PXDesign run on a controller is cut by the cards it was given (`--chips`, else the workers
+  online), and a card batches the designs the run has no card for. RFD4 designs of up to 181 tokens share a card
+  even when others are free, four to a card at 128 tokens: four take 14.7 s on a Wormhole chip against 10.8 s for
+  one. No RFD4 job is longer than four batches, so a long run hands its cards back between jobs. A batched design
+  is not bit-identical to the same design run alone. See `docs/rfd4-design.md`.
 - **Batched RFD4-Proteina designs are 1.29x faster on Wormhole.** At batch sizes above one the triangle
   contraction fell back to `ttnn.matmul`; it now runs on the same L1-resident kernel a single design uses. Four
   336-token designs on one Wormhole chip at 1000 MHz take 23.3 s each instead of 30.1 s, so a batch of four is
