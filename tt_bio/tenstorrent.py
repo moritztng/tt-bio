@@ -741,6 +741,10 @@ _FAST_MODE = False
 #   trimul_t1_psig  T1's gate sigmoid runs on the packer thread's SFPU, overlapping the next [a|b] matmul block on the
 #                   FPU. Same instructions on the same values: bit-identical outputs. N 512 c_z 256 on a Galaxy chip at
 #                   1000 MHz (t1sig): 6.84 -> 6.41 ms/call bf16 weights, 6.27 -> 5.86 bfp8, equal to skipping the sigmoid
+#   trimul_t2_psig  the plain tail's gate sigmoid on the packer thread's SFPU, beside the p GEMM's next section
+#                   (trimul_tail.T2_PSIG). sigmoid(g) reaches the multiply through a bf16 buffer, so outputs move:
+#                   closer to float64 than the plain tail at RFD4's key (0.0070 vs 0.0094 update rel rms). RFD4's Wormhole
+#                   normal set (rfd4.trunk.WH_NORMAL_LEVERS).
 #   trimul_bres     the trimul einsum by `bmm_res` (b[c] resident in L1, whole channels per core) where it fits:
 #                   a, b and out cross DRAM once. Bit-exact with ttnn.matmul in ESMFold2 folds (byte-identical coords
 #                   on both archs); declines to ttnn.matmul where b[c] does not fit L1 (above 704 tokens bf16, 960 bfp8).
@@ -937,6 +941,10 @@ _FAST_MODE = False
 #   trimul_t1_fgate T1's gate a = p * sigmoid(g) fused in DST: p and g of a channel tile in one 2 x 2 matmul block, the
 #                   product on the packer's SFPU, p and g never rounded to bf16. Unmasked calls at RFD4's c_z 384 key
 #                   (state/rfd4/bets/t1c.md)
+#   trimul_t1_fgmask a masked call keeps trimul_t1_fgate where the module's owner says its masks are 0/1 (`mask01`,
+#                   RFD4): compute runs unmasked and T1's gathers zero `a` where the mask does. A padded call then
+#                   computes what the unpadded one does, so a padded design's digest moves to that recipe. RFD4's
+#                   Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS).
 #   trimul_tail_hifi2 the trimul tail's p GEMM at HiFi2; its LayerNorm and epilogue multiplies keep the trunk's
 #                   fidelity, so the one bit dropped is layer_norm(x)'s last, in srcB (Wp, bf16, sits in srcA)
 #   pair_block_hifi2 pair_block's two matmuls at HiFi2 instead of the trunk's fidelity. The bfp8 weights sit in srcA and
@@ -979,10 +987,10 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
-          "trimul_t1_2g", "trimul_t1_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
+          "trimul_t1_2g", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
-           "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
+           "trimul_t1_fgate", "trimul_t1_fgmask", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_qkvf_h4",
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "apb_sdpa", "apb_qkvf",
            "pwa_heads", "pwa_mm_hifi3")
@@ -994,7 +1002,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # RFD4's own set (rfd4.trunk.NORMAL_LEVERS) names pair_block, pair_tail, pair_tail_small, pair_bias_rms, pair_write_res,
 # trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2 and
 # pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs; its Wormhole normal set
-# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats and pair_bias_fuse.
+# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, pair_bias_fuse, trimul_t1_fgmask and trimul_t2_psig.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
@@ -1058,7 +1066,12 @@ UNGRADED_LEVERS = frozenset({"pwa_mm_hifi3", "trunk_trace", "dit_bf16", "atom_kv
 # fold, paired: Galaxy chip (1000 MHz) OpenDDE -3.8 s, Protenix-v2 -0.9 s; p150a (1350 MHz) -1.6 / -0.5 s.
 # Protenix-v1 (shared set) graded the same way, PASS (spd-fastmode wr1): top pose 0.744 A vs a 2.366 A floor, CA-lDDT
 # +0.0020 [-0.0004, +0.0051], docking 24 -> 24 of 44.
-FAST_LEVERS = (frozenset(LEVERS) - {"lofi", "triatt_b8", "triatt_bias_b8", "trimul_t1_dram", "trimul_t2g"}
+# pwa_heads is graded and ceiling-tested for Boltz-2 and Protenix-v2 on Wormhole only, whose sets name it themselves.
+# It stays out of the shared set until the other models have their own grade and top-rung leg.
+# trimul_t1_fgmask and trimul_t2_psig are graded for RFD4 on Wormhole only (rfd4.trunk.WH_NORMAL_LEVERS names them).
+# trimul_t2_psig moves the tail output, so both stay out of the shared set on the same rule.
+FAST_LEVERS = (frozenset(LEVERS) - {"lofi", "triatt_b8", "triatt_bias_b8", "trimul_t1_dram", "trimul_t2g", "pwa_heads",
+                                    "trimul_t1_fgmask", "trimul_t2_psig"}
                - UNGRADED_LEVERS)
 # trimul_ibw + trimul_tail: Wormhole 11-set grade PASS, 44 paired folds, same-seed top pose median
 # 0.204 A against the 0.60 A bar (A/A seed floor 0.807 A), every paired CI covers 0 or sits on the
@@ -7069,7 +7082,7 @@ def _bres_ckc(cfg):
 
 def _trimul_bres_ckc(base):
     """The einsum's config as bmm_res takes it: HiFi2 under `trimul_bres_hifi2` unless the harness pins a fidelity."""
-    hifi2 = lever("trimul_bres_hifi2") and not _TRIMUL_EINSUM_FID
+    hifi2 = lever("trimul_bres_hifi2") and hifi2_allowed() and not _TRIMUL_EINSUM_FID
     return _bres_ckc(_trimul_einsum_ckc(base, "hifi2" if hifi2 else None))
 
 
@@ -8234,12 +8247,16 @@ def lofi_allowed() -> bool:
 
 
 def hifi2_allowed() -> bool:
-    """Whether `trunk_hifi2` may take effect: Blackhole only. On Wormhole the LoFi stall of `lofi_allowed` recurs one
+    """Whether a HiFi2 lever on bmm_res or the triangle tail (`trunk_hifi2`, `trimul_bres_hifi2`,
+    `trimul_tail_hifi2`) may take effect: Blackhole only. On Wormhole the LoFi stall of `lofi_allowed` recurs one
     step up: a HiFi2 fp32-dest matmul leaves one core's unpacker spinning in wait_for_next_context and the chip hangs.
     tt-triage of prod OpenDDE-abag hangs on four Galaxies (~4 % of leases under load; jf-abag-hang, 2026-11-07,
     state/jf-service/ENGINE-HANG-opendde-abag-VERDICT.md) named a HiFi2 trunk matmul on the one stuck core: bmm_res
-    (trimul_bres) and trimul_tail_res compute_ln, both untransposed. On Wormhole the lever is a no-op and the trunk
-    runs at HiFi3, its graded fidelity before 10-21."""
+    (trimul_bres) and trimul_tail_res compute_ln, both untransposed. On Wormhole `trunk_hifi2` is a no-op and the
+    trunk runs at HiFi3, its graded fidelity before 10-21. RFD4 reached the same two kernels through its own levers:
+    a batched design call (4 at 224 tokens) hung 12 of 15 processes on a Galaxy and 0 of 3 with the levers off, and
+    triage named compute_ln with its GEMM at HiFi2 on one core (rfn-batchhang, 2026-11-29). There they are no-ops
+    too and the two kernels run at the trunk's fidelity."""
     return not is_wormhole()
 
 
@@ -8811,6 +8828,32 @@ def _close_device_locked(dev):
     with device_init_lock("close"):
         ttnn.close_device(dev)
         _release_ownership_fn()()
+
+
+_ttnn_concat = getattr(ttnn.concat, "__wrapped__", ttnn.concat)
+
+
+@wraps(_ttnn_concat)
+def _concat_rank4(tensors, dim=0, **kw):
+    """`ttnn.concat`, with parts below rank 4 lifted here instead of inside ttnn.
+
+    ttnn 0.68.0 lifts such parts to rank 4 itself, but its program cache keys the lifted call
+    on the dim it was given. Three [N, U] parts at dim 1 and three [1, 1, N, U] parts at dim 1
+    then share one entry although the first concatenates the last axis and the second axis 1:
+    whichever spelling runs second in a process gets the other's program and returns garbage
+    (relative rms 1.40 against torch.cat, fp32 and bf16, both orders, Wormhole and Blackhole)
+    on every call for the life of the device. Two rank-4 calls at different dims never share
+    an entry, so making every call rank 4 with its real axis removes the pair. The lift is the
+    one ttnn does (a view), so the program and its output are unchanged.
+    """
+    rank = len(tensors[0].shape)
+    if rank >= 4:
+        return _ttnn_concat(tensors, dim, **kw)
+    out = _ttnn_concat([ttnn.unsqueeze_to_4D(t) for t in tensors], dim % rank + 4 - rank, **kw)
+    return ttnn.reshape(out, tuple(out.shape)[4 - rank:])
+
+
+ttnn.concat = _concat_rank4
 
 
 CAPTURING = [0]   # open trace captures: nothing may upload to the device inside one
@@ -10949,6 +10992,7 @@ class TriangleMultiplication(Module):
         # lever ever takes a call at this width.
         self._gp_gout_cache: dict[tuple[int, int], ttnn.Tensor] = {}
         self._gp_gated_cache: dict = {}
+        self.mask01 = False   # the owner's word that every mask it passes holds only 0 and 1 (trimul_tail.t1_fgate)
         self._t1_w = {}       # trimul_t1w8 -> T1's (wpT, wgT, bfp8 g_out or None), built on first use
         self._settled: set = set()   # (cache, key) of the copies `settle_width_variants` has moved
         _TRIMULS.add(self)
@@ -11149,7 +11193,8 @@ class TriangleMultiplication(Module):
             x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
             ckc, tuple(COMPUTE_GRID_MAIN),
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
-            fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats)
+            fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
+            mask01=self.mask01 and lever("trimul_t1_fgmask"))
         return None if outs is None else (outs[0], outs[1], outs[2], fold)
 
     def _gout_eligible(self, x_norm_in, H, n_pairs, group, memory_config, row_norm) -> bool:

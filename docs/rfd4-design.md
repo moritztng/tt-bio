@@ -235,7 +235,7 @@ card time instead of 4.9 s one at a time (Blackhole p300, 1318-1337 MHz median d
 faster on the card than the old width of 5, and a 192-token one 1.024x.
 A batched design is not bit-identical to the same design run alone: on 31 seeds at 128 tokens the
 designed chain moves 0.08 A median against 5.4 A between seeds, and the binder grade passes. At 224 and 192 tokens
-the wider batch passes the same binder grade on 31 seeds. Across a fleet, each design becomes its own job:
+the wider batch passes the same binder grade on 31 seeds. Across a fleet the designs are cut into jobs, one job a card:
 
 ```bash
 tt-bio design specs.yaml --model rfd4 --num_designs 32 --controller http://127.0.0.1:8765
@@ -247,6 +247,14 @@ every worker. Design *k* gets seed `seed + k`, so a single design out of a 32-de
 reproduces on its own. `<out_dir>/metrics.json` lists every design that landed with its token
 count, its runtime, the seconds its card spent building the engine first (`load_s`, about zero on
 a card that already held it) and the card (`chip`).
+
+A run spreads over the workers the controller has online, and with more designs than workers each card
+batches its share. Designs of up to 181 tokens share a card even when others are free, four to a card at
+128 tokens: on a Wormhole card four such designs take 14.7 s against 10.8 s for one, so the run waits a
+few seconds longer and uses a third of the card time. No job is longer than four batches, so a long run
+hands its cards back every few minutes and other users get a turn. `--chips N` tells a run it was given
+N of the controller's cards; a service that schedules jobs itself passes what it granted, and a run given
+fewer cards than designs batches them instead of queueing.
 
 Without a controller, a local run uses one card. `--devices N` makes card N the only one the
 process opens, so a scheduler can pack a multi-card host with one process per card:

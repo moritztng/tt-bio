@@ -6,12 +6,39 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **A fleet design run batches its designs instead of queueing them, and `tt-bio design` takes `--chips N`.**
+  An RFD4-Proteina or PXDesign run on a controller is cut by the cards it was given (`--chips`, else the workers
+  online), and a card batches the designs the run has no card for. RFD4 designs of up to 181 tokens share a card
+  even when others are free, four to a card at 128 tokens: four take 14.7 s on a Wormhole chip against 10.8 s for
+  one. No RFD4 job is longer than four batches, so a long run hands its cards back between jobs. A batched design
+  is not bit-identical to the same design run alone. See `docs/rfd4-design.md`.
+- **Batched RFD4-Proteina designs are 1.29x faster on Wormhole.** At batch sizes above one the triangle
+  contraction fell back to `ttnn.matmul`; it now runs on the same L1-resident kernel a single design uses. Four
+  336-token designs on one Wormhole chip at 1000 MHz take 23.3 s each instead of 30.1 s, so a batch of four is
+  now cheaper per design than one alone (28.0 s). Batched designs can differ from 0.49.0's for the same seed.
+- **A batched RFD4-Proteina call on Wormhole no longer hangs.** Two of RFD4's triangle kernels ran at a math
+  fidelity that can stall a Wormhole chip, the same stall the fold models were taken off earlier. A batched call
+  hit it often (13 of 22 test processes hung) and a single design rarely. On Wormhole both kernels now run at
+  the fidelity the fold models use: 73 batched calls from 128 to 352 tokens returned with none hung, and a
+  336-token design costs 0.3 % more (26.92 to 26.99 s at 1000 MHz). RFD4 designs on Wormhole, single and
+  batched, differ from 0.49.0's for the same seed and pass the design quality gate against it (32 designs a
+  side). Blackhole is unchanged.
+- **RFD4-Proteina designs whose length is not a multiple of 32 are about 1.5 % faster on Wormhole.** A padded
+  design now runs the same fused triangle gate an unpadded one does (lever `trimul_t1_fgmask`, on by default for
+  RFD4-Proteina on Wormhole). A 336-token design on one Wormhole chip at 1000 MHz drops from 27.75 to 27.32 s.
+  Such designs can differ from 0.49.0's for the same seed; the design quality grade passes.
+- **RFD4-Proteina's triangle update is about 3 % faster a design on Wormhole.** The gate sigmoid of the triangle
+  tail runs beside the projection instead of after it (lever `trimul_t2_psig`, on by default for RFD4-Proteina on
+  Wormhole). Four 336-token designs on one Wormhole chip at 1000 MHz drop from 23.25 to 22.52 s each. Designs can
+  differ from 0.49.0's for the same seed; with the entry above it passes the design quality grade as one set, 32
+  designs a side at batch 1 and batch 4. Boltz-2 and Protenix-v2 folds are bit-identical.
 - **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
   value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
   on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
   24.68 to 22.90 s in normal mode and from 23.21 to 21.29 s with `--fast`. Accuracy grades pass in both modes and
-  the 1920-token ceiling still folds. Protenix-v2 can opt in with `TT_BIO_LEVERS=+pwa_heads`; see
-  `docs/tuning-flags.md`.
+  the 1920-token ceiling still folds. Protenix-v2 on Wormhole takes it in both modes too: about 1 % on a deep-MSA
+  fold (730 tokens, 9,947 rows: 186.80 to 184.12 s normal, 157.84 to 156.24 s with `--fast`), grades pass and the
+  2048-token ceiling still folds. See `docs/tuning-flags.md`.
 - **A host that serves several accounts from one worker can have the engine drop what it kept of the last
   input.** Some models keep state from one run for the next (RFD4-Proteina keeps a design's pair constant, on
   the host and on the card, for the next design of the same input). `tt_bio.account_state.drop_all()` frees
@@ -29,6 +56,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   the same as the card's fp32 form (paired 95 % interval -3.5 to +3.5 points). `--max_parallel_samples` below the
   pose count and `--save_trajectory` step the diffusion from the host as before. Poses can differ from the
   previous default on Blackhole for the same seed.
+
+### Fixed
+- **A concatenation below rank 4 no longer picks up another call's cached program.** ttnn 0.68 could hand a
+  rank-2 concatenation the program of a rank-4 one at the same `dim` (or the reverse), and whichever ran second
+  in a process returned wrong values. TT-Bio now lifts such parts to rank 4 itself, at the real axis. No served
+  predict model hit the pair at the release smoke size and outputs are unchanged (ESMFold2 and Protenix-v2
+  digests identical on Wormhole).
 
 ## [0.49.0] - 2026-11-29
 

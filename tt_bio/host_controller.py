@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,8 +44,30 @@ HEARTBEAT_PER_LEASE = 12
 #: on 10-19 before one was failed. Two leases still cover a single chip dying.
 MAX_LEASES = 2
 #: How recently an idle worker must have polled to be left a job it has the weights for. An
-#: idle worker polls every second, so five seconds is a live one that missed a poll or two.
+#: idle worker asks again at least every ``LONG_POLL_S``, so five seconds is a live one that
+#: missed an ask.
 IDLE_WARM_S = 5.0
+#: The longest the controller holds a request that asked to wait (``wait_s`` on a lease,
+#: ``wait`` on a run's events). Half of ``IDLE_WARM_S``, so a worker waiting for work is
+#: always seen as live by the rule above.
+LONG_POLL_S = IDLE_WARM_S / 2
+
+
+class _Bell:
+    """A counter requests sleep on: ``ring`` wakes every one that read an older count."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self.count = 0
+
+    def ring(self) -> None:
+        with self._cond:
+            self.count += 1
+            self._cond.notify_all()
+
+    def wait(self, heard: int, timeout: float) -> None:
+        with self._cond:
+            self._cond.wait_for(lambda: self.count != heard, timeout)
 
 
 def diffusion_precision(cfg: dict[str, Any]) -> str | None:
@@ -130,6 +153,9 @@ class ControllerStore:
         self.max_leases = int(max_leases)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        # What a held request sleeps on: a run was created, a run ended.
+        self._work, self._ended = _Bell(), _Bell()
+        self._rung: set[_Bell] = set()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -211,12 +237,36 @@ class ControllerStore:
                 except sqlite3.OperationalError:
                     pass  # column already present
 
+    @contextmanager
+    def _write(self):
+        """One write transaction under the lock. A bell added to ``_rung`` inside it sounds
+        after the commit, so the request it wakes finds the change."""
+        with self._lock:
+            with self._connect() as conn:
+                yield conn
+            rung, self._rung = self._rung, set()
+        for bell in rung:
+            bell.ring()
+
+    @staticmethod
+    def _hold(bell: _Bell, wait: float, ask, done):
+        """``ask()`` until ``done(answer)`` or ``wait`` seconds pass, sleeping on ``bell``
+        between asks. Returns the last answer; ``wait`` 0 asks once."""
+        deadline = time.monotonic() + min(max(wait, 0.0), LONG_POLL_S)
+        while True:
+            heard = bell.count
+            answer = ask()
+            left = deadline - time.monotonic()
+            if done(answer) or left <= 0:
+                return answer
+            bell.wait(heard, left)
+
     def create_run(self, payload: dict[str, Any]) -> dict[str, Any]:
         run_id = payload.get("run_id") or uuid.uuid4().hex[:12]
         now = time.time()
         jobs = payload["jobs"]
         config = payload["config"]
-        with self._lock, self._connect() as conn:
+        with self._write() as conn:
             # A run created again under its id (JapanFold's retry of a job on the same host) starts
             # over: the earlier attempt's job rows and events would otherwise answer for it.
             conn.execute("DELETE FROM jobs WHERE run_id = ?", (run_id,))
@@ -257,6 +307,7 @@ class ControllerStore:
                     ),
                 )
             self.add_event(conn, run_id, None, {"event": "run", "run_id": run_id, "total": len(jobs)})
+            self._rung.add(self._work)
         return {"run_id": run_id, "total": len(jobs)}
 
     def add_event(self, conn: sqlite3.Connection, run_id: str, worker_id: str | None, event: dict[str, Any]) -> None:
@@ -268,6 +319,15 @@ class ControllerStore:
     def lease(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Hand a worker its next jobs, all from one run.
 
+        With ``wait_s`` an empty answer is held until a run is created or that long has
+        passed (``LONG_POLL_S`` at most), so an idle worker starts a job when it arrives
+        instead of at its next poll."""
+        return self._hold(self._work, float(payload.get("wait_s") or 0),
+                          lambda: self._lease(payload), lambda answer: answer["jobs"])
+
+    def _lease(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """One pass of ``lease``.
+
         A worker that asks for work is holding none, so any job still leased to it is
         one it abandoned (a respawned process under the same id, a completion that
         never arrived) and goes back in the queue now. Otherwise its heartbeats would
@@ -278,7 +338,7 @@ class ControllerStore:
         batch_size = max(1, int(payload.get("batch_size") or 1))
         now = time.time()
         lease_until = now + self.lease_s
-        with self._lock, self._connect() as conn:
+        with self._write() as conn:
             self._upsert_worker(conn, worker, now)
             conn.execute("UPDATE jobs SET lease_until=0 WHERE worker_id=? AND status='running'",
                          (worker_id,))
@@ -317,7 +377,7 @@ class ControllerStore:
             # the asking worker alone never did that: on a quiet fleet the first of 31 idle
             # chips to poll took every job, whatever it had loaded, and production reloaded
             # esmfold2-fast on 31 of 35 folds, 125 s of load for an 11 s fold. The warm
-            # worker polls within a second, and one that is busy or silent is not counted,
+            # worker is woken by the same new run, and one that is busy or silent is not counted,
             # so no job waits on a chip that cannot take it now.
             idle_warm = {r["warm"] for r in conn.execute(
                 "SELECT w.warm FROM workers w WHERE w.warm IS NOT NULL AND w.worker_id != ? "
@@ -397,7 +457,7 @@ class ControllerStore:
         controller's lease rather than to a constant of its own."""
         now = time.time()
         worker = payload["worker"]
-        with self._lock, self._connect() as conn:
+        with self._write() as conn:
             self._upsert_worker(conn, worker, now)
             conn.execute(
                 "UPDATE jobs SET lease_until=? WHERE worker_id=? AND status='running'",
@@ -409,12 +469,13 @@ class ControllerStore:
         and mark its unfinished jobs canceled. A job already on a chip runs to its
         end, and ``complete_job`` then drops its result."""
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._write() as conn:
             conn.execute("UPDATE runs SET status='canceled', updated_at=? WHERE run_id=?", (now, run_id))
             conn.execute(
                 "UPDATE jobs SET status='canceled', lease_until=NULL, updated_at=? "
                 "WHERE run_id=? AND status IN ('pending','running')", (now, run_id))
             self.add_event(conn, run_id, None, {"event": "run_done", "status": "canceled", "failed": 0})
+            self._rung.add(self._ended)
         return {"ok": True}
 
     def run_status(self, run_id: str) -> dict[str, Any]:
@@ -436,7 +497,7 @@ class ControllerStore:
         run_id = payload["run_id"]
         worker_id = payload.get("worker_id")
         event = payload["event"]
-        with self._lock, self._connect() as conn:
+        with self._write() as conn:
             self.add_event(conn, run_id, worker_id, event)
             if worker_id:
                 now = time.time()
@@ -460,7 +521,7 @@ class ControllerStore:
         outputs = payload.get("outputs") or None
         status = row.get("status", "failed")
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._write() as conn:
             # Scope the completion to the worker that still holds the lease. If this
             # worker's lease had expired and the job was re-dispatched to another
             # worker, a late completion matches nothing and is ignored — so it can't
@@ -528,6 +589,7 @@ class ControllerStore:
         ).rowcount
         if changed:
             self.add_event(conn, run_id, None, {"event": "run_done", "status": run_status, "failed": failed})
+            self._rung.add(self._ended)
 
     def results(self, run_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -608,7 +670,14 @@ class ControllerStore:
             "jobs": {row["status"]: row["n"] for row in job_rows},
         }
 
-    def events(self, run_id: str, after: int) -> dict[str, Any]:
+    def events(self, run_id: str, after: int, wait: float = 0.0) -> dict[str, Any]:
+        """A run's events after ``after``. With ``wait`` the answer is held that long
+        (``LONG_POLL_S`` at most) or until the run ends, so a reader that polls with it
+        learns of the end at once and of progress at its usual pace."""
+        return self._hold(self._ended, wait, lambda: self._events(run_id, after),
+                          lambda answer: answer["status"] != "running")
+
+    def _events(self, run_id: str, after: int) -> dict[str, Any]:
         with self._connect() as conn:
             events = [
                 {"seq": row["seq"], **json.loads(row["event_json"])}
@@ -683,7 +752,8 @@ class ControllerServer:
                         run_id = parsed.path.split("/")[2]
                         query = urllib.parse.parse_qs(parsed.query)
                         after = int((query.get("after") or ["0"])[0])
-                        _json_response(self, 200, store.events(run_id, after))
+                        wait = float((query.get("wait") or ["0"])[0])
+                        _json_response(self, 200, store.events(run_id, after, wait))
                     elif parsed.path.startswith("/runs/") and parsed.path.endswith("/results"):
                         run_id = parsed.path.split("/")[2]
                         _json_response(self, 200, {"results": store.results(run_id)})
@@ -773,8 +843,11 @@ class ControllerClient:
     def create_run(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", "/runs", payload)
 
-    def lease(self, worker: dict[str, Any], batch_size: int) -> dict[str, Any]:
-        return self._request("POST", "/lease", {"worker": worker, "batch_size": batch_size})
+    def lease(self, worker: dict[str, Any], batch_size: int, wait: float = 0.0) -> dict[str, Any]:
+        """Lease work. With ``wait`` the controller holds an empty answer that long, or
+        until a run is created."""
+        payload = {"worker": worker, "batch_size": batch_size, **({"wait_s": wait} if wait else {})}
+        return self._request("POST", "/lease", payload)
 
     def event(self, run_id: str, worker_id: str, event: dict[str, Any]) -> None:
         self._request("POST", "/events", {"run_id": run_id, "worker_id": worker_id, "event": event})
@@ -810,8 +883,18 @@ class ControllerClient:
     def cluster(self) -> dict[str, Any]:
         return self._request("GET", "/cluster")
 
-    def events(self, run_id: str, after: int) -> dict[str, Any]:
-        return self._request("GET", f"/runs/{run_id}/events?after={after}")
+    def events(self, run_id: str, after: int, wait: float = 0.0) -> dict[str, Any]:
+        """A run's events after ``after``. With ``wait`` the answer for a running run takes
+        that long and the answer that ends the run comes at once, so the reader's loop is
+        ``while running: events(..., wait=0.5)`` with no sleep of its own. A controller that
+        holds the request has spent the wait already; one too old to hold answers at once,
+        and the rest is slept here so it is polled no faster than before."""
+        start = time.monotonic()
+        answer = self._request("GET", f"/runs/{run_id}/events?after={after}"
+                               + (f"&wait={wait}" if wait else ""))
+        if answer.get("status") == "running":
+            time.sleep(max(0.0, wait - (time.monotonic() - start)))
+        return answer
 
     def results(self, run_id: str) -> list[dict[str, Any]]:
         return self._request("GET", f"/runs/{run_id}/results").get("results", [])
@@ -847,6 +930,24 @@ def connect_controller(url: str) -> tuple[ControllerClient, int]:
             f"or start workers against it with `tt-bio worker --connect {url}`.")
     client.read_attempts = ControllerClient.READ_ATTEMPTS
     return client, online
+
+
+def designs_per_job(num_designs: int, workers: int, *, floor: int = 1, cap: int | None = None) -> int:
+    """How many designs of a run one job carries, for every design model with a batch axis.
+
+    A job is what one chip leases, so this is the batch a chip runs. The run spreads over the
+    workers the controller has, ``ceil(num_designs / workers)`` a job: a run with no more designs
+    than workers gets a chip a design and finishes soonest, and one with more would queue the
+    rest anyway, so its chips batch them and the batch's shared passes come off the bill.
+
+    ``floor`` is the batch a model says is nearly free at this shape (a chip is launch-bound and
+    a second design barely moves its time); below it a job fills a chip before it takes another.
+    ``cap`` bounds a job's lease, so a long run hands its chips back between jobs and the fair
+    scheduler can give one to somebody else.
+    """
+    n = max(1, int(num_designs))
+    per_job = max(int(floor), -(-n // max(1, int(workers))))
+    return max(1, min(per_job, n, int(cap) if cap else n))
 
 
 class HttpProgressQueue:
