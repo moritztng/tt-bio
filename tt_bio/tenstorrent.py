@@ -14,10 +14,12 @@ from functools import lru_cache, partial, wraps
 from types import BuiltinFunctionType, FunctionType, MappingProxyType, MethodType, ModuleType
 
 from . import ops
+from . import account_state
 from . import back_ln as _back_ln
 from . import reblock_permute as _reblock
 from . import triatt_qkv as _triatt_qkv
 from . import triatt_ln as _triatt_ln
+from . import pwa_heads as _pwa_heads
 from . import pair_transpose as _pair_tr
 from . import triatt_sdpa as _triatt_sdpa
 from . import dest_guard as _dest_guard
@@ -35,7 +37,7 @@ from . import rne_add as _rne_add
 from . import pair_swiglu_ws as _pair_ws
 from . import pair_transpose_add as _pair_tr_add
 from .envflags import env_flag, env_int
-from .device_lease import device_init_lock, exit_if_stuck
+from .device_lease import device_init_lock, dispatch_probe_record, exit_if_stuck
 from .eltwise_fusion import scale_add
 
 TRIANGLE_MULT_CHUNK_SIZE = 32
@@ -722,6 +724,9 @@ _FAST_MODE = False
 #                   (Boltz-2 WH fast census: T1 1.0 s + einsum 0.86 s per fold, both DRAM-bound). Whole-tile items, or
 #                   8-row items in face-pair pairs where that keeps the core balance (trimul_tail.t1_pair_free;
 #                   RFD4 at 512 tokens on a p300c: trunk 1.015x)
+#   trimul_t1b8_near with trimul_t1b8, 8-row items are paired also where that gives the busiest core one more item of
+#                   seven or more (trimul_tail.t1_pair_free `near`): a and b bfp8 at RFD4's 352 bucket on a Wormhole
+#                   chip, where the contraction otherwise reads bf16. Rounds a and b as trimul_t1b8 does. Ungraded
 #   trimul_t1_c256  with trimul_t1, T1 also takes c_z = hidden = 256 (Protenix, ESMFold2) as two channel-group launches
 #                   of 16-row units (trimul_tail.T1_PLANS)
 #   trimul_t1_c384  with trimul_t1, T1 also takes c_z = hidden = 384 (OpenDDE) as three channel-group launches
@@ -755,6 +760,10 @@ _FAST_MODE = False
 #   trimul_t1_psig  T1's gate sigmoid runs on the packer thread's SFPU, overlapping the next [a|b] matmul block on the
 #                   FPU. Same instructions on the same values: bit-identical outputs. N 512 c_z 256 on a Galaxy chip at
 #                   1000 MHz (t1sig): 6.84 -> 6.41 ms/call bf16 weights, 6.27 -> 5.86 bfp8, equal to skipping the sigmoid
+#   trimul_t2_psig  the plain tail's gate sigmoid on the packer thread's SFPU, beside the p GEMM's next section
+#                   (trimul_tail.T2_PSIG). sigmoid(g) reaches the multiply through a bf16 buffer, so outputs move:
+#                   closer to float64 than the plain tail at RFD4's key (0.0070 vs 0.0094 update rel rms). RFD4's Wormhole
+#                   normal set (rfd4.trunk.WH_NORMAL_LEVERS).
 #   trimul_bres     the trimul einsum by `bmm_res` (b[c] resident in L1, whole channels per core) where it fits:
 #                   a, b and out cross DRAM once. Bit-exact with ttnn.matmul in ESMFold2 folds (byte-identical coords
 #                   on both archs); declines to ttnn.matmul where b[c] does not fit L1 (above 704 tokens bf16, 960 bfp8).
@@ -1033,6 +1042,10 @@ _FAST_MODE = False
 #   trimul_t1_fgate T1's gate a = p * sigmoid(g) fused in DST: p and g of a channel tile in one 2 x 2 matmul block, the
 #                   product on the packer's SFPU, p and g never rounded to bf16. Unmasked calls at RFD4's c_z 384 key
 #                   (state/rfd4/bets/t1c.md)
+#   trimul_t1_fgmask a masked call keeps trimul_t1_fgate where the module's owner says its masks are 0/1 (`mask01`,
+#                   RFD4): compute runs unmasked and T1's gathers zero `a` where the mask does. A padded call then
+#                   computes what the unpadded one does, so a padded design's digest moves to that recipe. RFD4's
+#                   Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS).
 #   trimul_tail_hifi2 the trimul tail's p GEMM at HiFi2; its LayerNorm and epilogue multiplies keep the trunk's
 #                   fidelity, so the one bit dropped is layer_norm(x)'s last, in srcB (Wp, bf16, sits in srcA)
 #   pair_block_hifi2 pair_block's two matmuls at HiFi2 instead of the trunk's fidelity. The bfp8 weights sit in srcA and
@@ -1087,16 +1100,17 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
-          "trimul_t1_2g", "trimul_t1_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
+          "trimul_t1_2g", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
-           "trimul_t1_fgate", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
+           "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
            "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
-           "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg")
+           "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
+           "pwa_heads", "pwa_mm_hifi3")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1105,7 +1119,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # RFD4's own set (rfd4.trunk.NORMAL_LEVERS) names pair_block, pair_tail, pair_tail_small, pair_bias_rms, pair_write_res,
 # trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2 and
 # pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs; its Wormhole normal set
-# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats and pair_bias_fuse.
+# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, pair_bias_fuse, trimul_t1_fgmask and trimul_t2_psig.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
@@ -1113,7 +1127,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -1171,7 +1185,12 @@ UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "atom_ws", "atom_gres", "trunk_tr
 # fold, paired: Galaxy chip (1000 MHz) OpenDDE -3.8 s, Protenix-v2 -0.9 s; p150a (1350 MHz) -1.6 / -0.5 s.
 # Protenix-v1 (shared set) graded the same way, PASS (spd-fastmode wr1): top pose 0.744 A vs a 2.366 A floor, CA-lDDT
 # +0.0020 [-0.0004, +0.0051], docking 24 -> 24 of 44.
-FAST_LEVERS = (frozenset(LEVERS) - {"lofi", "triatt_b8", "triatt_bias_b8", "trimul_t1_dram", "trimul_t2g"}
+# pwa_heads is graded and ceiling-tested for Boltz-2 and Protenix-v2 on Wormhole only, whose sets name it themselves.
+# It stays out of the shared set until the other models have their own grade and top-rung leg.
+# trimul_t1_fgmask and trimul_t2_psig are graded for RFD4 on Wormhole only (rfd4.trunk.WH_NORMAL_LEVERS names them).
+# trimul_t2_psig moves the tail output, so both stay out of the shared set on the same rule.
+FAST_LEVERS = (frozenset(LEVERS) - {"lofi", "triatt_b8", "triatt_bias_b8", "trimul_t1_dram", "trimul_t2g", "pwa_heads",
+                                    "trimul_t1_fgmask", "trimul_t2_psig"}
                - UNGRADED_LEVERS)
 # trimul_ibw + trimul_tail: Wormhole 11-set grade PASS, 44 paired folds, same-seed top pose median
 # 0.204 A against the 0.60 A bar (A/A seed floor 0.807 A), every paired CI covers 0 or sits on the
@@ -1714,6 +1733,7 @@ _PWA_CMAJOR = env_flag("TT_BIO_PWA_CMAJOR", True)
 # 19.3 -> 17.9 ms a call on p150a, bit-identical (perf/spd/rf3_pwa_ab.py). False = core_grid as before.
 _PWA_PROJ = True
 PWA_UNPADDED_STATS = [0, 0]             # [unpadded, padded fused]
+PWA_KERNEL_STATS = [0]                  # head-path calls served by pwa_heads (lever `pwa_heads`)
 _SHIPPED_TTNN = ttnn                    # the tape rebinds the name `ttnn`, never this one
 # Bytes per core that must stay free when a pair tensor is left L1-resident for a narrow
 # projection. The wall is per core, and an aggregate multiple of the tensor cannot see it: the
@@ -7376,7 +7396,7 @@ def _bres_ckc(cfg):
 
 def _trimul_bres_ckc(base):
     """The einsum's config as bmm_res takes it: HiFi2 under `trimul_bres_hifi2` unless the harness pins a fidelity."""
-    hifi2 = lever("trimul_bres_hifi2") and not _TRIMUL_EINSUM_FID
+    hifi2 = lever("trimul_bres_hifi2") and hifi2_allowed() and not _TRIMUL_EINSUM_FID
     return _bres_ckc(_trimul_einsum_ckc(base, "hifi2" if hifi2 else None))
 
 
@@ -8564,12 +8584,16 @@ def lofi_allowed() -> bool:
 
 
 def hifi2_allowed() -> bool:
-    """Whether `trunk_hifi2` may take effect: Blackhole only. On Wormhole the LoFi stall of `lofi_allowed` recurs one
+    """Whether a HiFi2 lever on bmm_res or the triangle tail (`trunk_hifi2`, `trimul_bres_hifi2`,
+    `trimul_tail_hifi2`) may take effect: Blackhole only. On Wormhole the LoFi stall of `lofi_allowed` recurs one
     step up: a HiFi2 fp32-dest matmul leaves one core's unpacker spinning in wait_for_next_context and the chip hangs.
     tt-triage of prod OpenDDE-abag hangs on four Galaxies (~4 % of leases under load; jf-abag-hang, 2026-11-07,
     state/jf-service/ENGINE-HANG-opendde-abag-VERDICT.md) named a HiFi2 trunk matmul on the one stuck core: bmm_res
-    (trimul_bres) and trimul_tail_res compute_ln, both untransposed. On Wormhole the lever is a no-op and the trunk
-    runs at HiFi3, its graded fidelity before 10-21."""
+    (trimul_bres) and trimul_tail_res compute_ln, both untransposed. On Wormhole `trunk_hifi2` is a no-op and the
+    trunk runs at HiFi3, its graded fidelity before 10-21. RFD4 reached the same two kernels through its own levers:
+    a batched design call (4 at 224 tokens) hung 12 of 15 processes on a Galaxy and 0 of 3 with the levers off, and
+    triage named compute_ln with its GEMM at HiFi2 on one core (rfn-batchhang, 2026-11-29). There they are no-ops
+    too and the two kernels run at the trunk's fidelity."""
     return not is_wormhole()
 
 
@@ -9143,6 +9167,32 @@ def _close_device_locked(dev):
         _release_ownership_fn()()
 
 
+_ttnn_concat = getattr(ttnn.concat, "__wrapped__", ttnn.concat)
+
+
+@wraps(_ttnn_concat)
+def _concat_rank4(tensors, dim=0, **kw):
+    """`ttnn.concat`, with parts below rank 4 lifted here instead of inside ttnn.
+
+    ttnn 0.68.0 lifts such parts to rank 4 itself, but its program cache keys the lifted call
+    on the dim it was given. Three [N, U] parts at dim 1 and three [1, 1, N, U] parts at dim 1
+    then share one entry although the first concatenates the last axis and the second axis 1:
+    whichever spelling runs second in a process gets the other's program and returns garbage
+    (relative rms 1.40 against torch.cat, fp32 and bf16, both orders, Wormhole and Blackhole)
+    on every call for the life of the device. Two rank-4 calls at different dims never share
+    an entry, so making every call rank 4 with its real axis removes the pair. The lift is the
+    one ttnn does (a view), so the program and its output are unchanged.
+    """
+    rank = len(tensors[0].shape)
+    if rank >= 4:
+        return _ttnn_concat(tensors, dim, **kw)
+    out = _ttnn_concat([ttnn.unsqueeze_to_4D(t) for t in tensors], dim % rank + 4 - rank, **kw)
+    return ttnn.reshape(out, tuple(out.shape)[4 - rank:])
+
+
+ttnn.concat = _concat_rank4
+
+
 CAPTURING = [0]   # open trace captures: nothing may upload to the device inside one
 
 
@@ -9536,6 +9586,16 @@ def _probe_deadline(seconds):
         signal.signal(signal.SIGALRM, prev)
 
 
+def _probe_node():
+    """The `/dev/tenstorrent` node of the chip this open computes on, or None if it has none."""
+    try:
+        from .device_lease import physical_card
+        from .runtime import umd_index_to_dev_node
+        return umd_index_to_dev_node().get(int(physical_card()))
+    except Exception:
+        return None
+
+
 def _assert_local_dispatch(dev, timeout_s=None):
     """Verify a freshly-opened chip can actually dispatch a program.
 
@@ -9558,13 +9618,20 @@ def _assert_local_dispatch(dev, timeout_s=None):
     A timeout now expires into the SAME `RuntimeError` path a throw takes, closing the device
     on the way, so a wedge and a throw are one outcome for every caller. That SIGALRM cannot
     reach a `synchronize_device` blocked in native code (qb2 card 3, 2026-10-17: 57 min here),
-    so `exit_if_stuck` ends the process at twice the timeout, which is the one bound that does."""
+    so `exit_if_stuck` ends the process at twice the timeout, which is the one bound that does.
+
+    Nothing can run after that exit, so the chip's node carries a record for as long as the
+    probe is unanswered (`device_lease.dispatch_probe_record`). A process that dies in here
+    leaves it behind, and that is how the host learns the chip opened and would not dispatch."""
     import torch
     if timeout_s is None:
         timeout_s = _DISPATCH_PROBE_TIMEOUT_S
     try:
-        with (exit_if_stuck(2 * timeout_s) if timeout_s and timeout_s > 0
-              else contextlib.nullcontext()), _probe_deadline(timeout_s):
+        with contextlib.ExitStack() as probe:
+            probe.enter_context(dispatch_probe_record(_probe_node(), wedged=_DispatchProbeTimeout))
+            if timeout_s and timeout_s > 0:
+                probe.enter_context(exit_if_stuck(2 * timeout_s))
+            probe.enter_context(_probe_deadline(timeout_s))
             t = ttnn.from_torch(torch.zeros((32, 32), dtype=torch.bfloat16),
                                 layout=ttnn.TILE_LAYOUT, device=dev)
             ttnn.add(t, t)
@@ -11308,6 +11375,7 @@ class TriangleMultiplication(Module):
         # lever ever takes a call at this width.
         self._gp_gout_cache: dict[tuple[int, int], ttnn.Tensor] = {}
         self._gp_gated_cache: dict = {}
+        self.mask01 = False   # the owner's word that every mask it passes holds only 0 and 1 (trimul_tail.t1_fgate)
         self._t1_w = {}       # (trimul_t1w8, trimul_t1_gx groups or 0) -> T1's (wpT, wgT, bfp8 g_out or None), built on first use
         self._settled: set = set()   # (cache, key) of the copies `settle_width_variants` has moved
         _TRIMULS.add(self)
@@ -11524,7 +11592,8 @@ class TriangleMultiplication(Module):
             x, self.in_norm_weight, self.in_norm_bias, *wts[:2], wts[2] or self.g_out_weight,
             ckc, tuple(COMPUTE_GRID_MAIN),
             mask=mask if fold else None, b8=lever("trimul_t1b8") and (mask is None or fold), g8=lever("trimul_t1g8"),
-            fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats)
+            fg=lever("trimul_t1_fgate"), sp=lever("trimul_t1split"), stats=stats,
+            mask01=self.mask01 and lever("trimul_t1_fgmask"), b8_near=lever("trimul_t1b8_near"))
         if outs is None:
             return None
         if gx:   # (None, None, g_out, fold, groups, the generator yielding each group's (a, b))
@@ -17709,10 +17778,16 @@ class AdaLN(Module):
         # Kept apart so a reset can free the pair without touching the caller's `s`.
         self._s_memo = None
         self._s_memo_src = None
+        account_state.register(self.drop)
         self.s_norm_weight = self.torch_to_tt("s_norm.weight", dtype=dtype)
         self.s_scale_weight = self.torch_to_tt("s_scale.weight", dtype=dtype)
         self.s_scale_bias = self.torch_to_tt("s_scale.bias", dtype=dtype)
         self.s_bias_weight = self.torch_to_tt("s_bias.weight", dtype=dtype)
+
+    def drop(self):
+        """Free the memo, a projection of the last input's conditioning (`tt_bio.account_state`)."""
+        account_state.free(*(self._s_memo or ()))
+        self._s_memo = self._s_memo_src = None
 
     def s_terms(self, s: ttnn.Tensor, large_seq_len: bool = False):
         """``(s_scale, s_bias)``: the conditioning half, a pure function of ``s``.
@@ -18011,6 +18086,7 @@ class DiffusionTransformerLayer(Module):
         # before. tt-bio's wrapper path clears this in `reset_static_cache`; RF3 uses the
         # raw modules and never reaches it.
         self._s_o_src = None
+        account_state.register(self.drop)
         self.adaln = AdaLN(
             atom_level, self.scope("adaln"), compute_kernel_config
         )
@@ -18035,6 +18111,11 @@ class DiffusionTransformerLayer(Module):
             compute_kernel_config,
             a_to_b_gate=a_to_b_gate,
         )
+
+    def drop(self):
+        """Free the kept output gate, a projection of the last input's conditioning (`tt_bio.account_state`)."""
+        account_state.free(self.s_o)
+        self.s_o = self._s_o_src = None
 
     def __call__(
         self,
@@ -18423,6 +18504,14 @@ class PairWeightedAveraging(Module):
         self.g_weight = self.torch_to_tt("proj_g.weight")
         self.z_weight = self.torch_to_tt("proj_z.weight")
         self.o_weight = self.torch_to_tt("proj_o.weight")
+        # pwa_heads' weights, uploaded with the build: a tensor first uploaded inside a fold lands between the fold's
+        # tensors and stays there, and the second Boltz-2 1920 x 8,192 fold was refused a 2.0 GB MSA buffer with
+        # 4.7 GB free in pieces (largest free block 153 MB a bank against 168 MB needed).
+        self._kern_w = None
+        if lever_built("pwa_heads") and 32 % head_dim == 0:
+            w = _pwa_heads.expand(*(self.weights[f"proj_{k}.weight"].t() for k in "mgo"), n_heads, head_dim)
+            self._kern_w = tuple(ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=self.device,
+                                                 dtype=_dtype(ttnn.bfloat16)) for x in w)
 
     def _z_heads(self, z, attn_mask):
         """PWA's pair half: `(release, token_weight, token_weights)`, the per-head and all-head
@@ -18553,6 +18642,10 @@ class PairWeightedAveraging(Module):
         H, S = self.n_heads, 32
         rows, T = int(mc.shape[0]), int(mc.shape[1])
         hd = self.head_dim
+        if lever("pwa_heads"):
+            out = self._heads_kernel(mc, ws)
+            if out is not None:
+                return out
         if (_PWA_UNPADDED and (H * hd) % 32 == 0 and T % 32 == 0
                 and not (_PWA_FULL_HEADS_FUSED and hd == S)
                 and rows * T * H * hd * 2 <= PWA_DEPTH_BUDGET_BYTES):
@@ -18613,6 +18706,47 @@ class PairWeightedAveraging(Module):
         ttnn.deallocate(o)
         return out
 
+    def _heads_kernel(self, mc, ws):
+        """`_heads_fused` on `pwa_heads` (lever `pwa_heads`): value projection written in the head contraction's
+        layout, the stock contraction, then gate, head sum and output projection in one kernel. None where the
+        kernels decline (the first block decides, so a block list is all or nothing)."""
+        H, hd = self.n_heads, self.head_dim
+        rows, T, cm = (int(d) for d in mc.shape)
+        if self._kern_w is None or T % 32 or cm % 32:
+            return None
+        wv, wg, wo = self._kern_w
+        lin = dict(compute_kernel_config=self.compute_kernel_config, core_grid=CORE_GRID_MAIN)
+        # Row blocks keep the contraction's operand, [heads, rows*head_dim, T], under the depth budget.
+        blk = max(32, PWA_DEPTH_BUDGET_BYTES // (T * H * hd * 2) // 32 * 32)
+        w_cat = ws if isinstance(ws, ttnn.Tensor) else ttnn.concat(list(ws), dim=0)
+        parts = []
+        for r in range(0, rows, blk):
+            mb = mc if blk >= rows else mc[r:min(r + blk, rows)]
+            n = int(mb.shape[0])
+            v = _pwa_heads.head(mb, wv, self.compute_kernel_config)
+            if v is None:
+                assert not parts, "pwa_heads declined after its first block"
+                break
+            o = self._head_contract(v, w_cat, H, int(v.shape[1]), T, lin)
+            ot = _pwa_heads.tail(mb, o, wg, wo, self.compute_kernel_config)
+            ttnn.deallocate(o)
+            if mb is not mc:
+                ttnn.deallocate(mb)
+            assert ot is not None, "pwa_heads.tail declined a block its head took"
+            parts.append(ttnn.transpose(ot, -2, -1))                 # [n, T, c_m]
+            ttnn.deallocate(ot)
+        if w_cat is not ws:
+            ttnn.deallocate(w_cat)
+        if not parts:
+            return None
+        PWA_KERNEL_STATS[0] += 1
+        if len(parts) == 1:
+            return parts[0]
+        out = ttnn.concat(parts, dim=0)
+        for p in parts:
+            ttnn.deallocate(p)
+        return out
+
     def _heads_cmajor(self, mc, ws, reps, lin):
         """`_heads_fused` for one row block in channel-major form (see `_PWA_CMAJOR`). `reps` are
         w_v^T, w_g^T, w_o^T repeated over at least `mc`'s rows."""
@@ -18650,6 +18784,15 @@ class PairWeightedAveraging(Module):
         """`vh` [H, M, T] against every head's token weights: [H, M, T], vh freed."""
         owned = not isinstance(ws, ttnn.Tensor)
         w = ttnn.concat(list(ws), dim=0) if owned else ws        # [H, T, T]
+        if lever("pwa_mm_hifi3"):
+            # HiFi4 with fp32 accumulation returns rare elements of this contraction low by 2^-k (0.125 to 0.5 on
+            # values of rms 0.05: 0 to 8 of 42 M elements a block, perf/spd_b2deep/pwa32_split.py mmdefect, WH);
+            # HiFi3 returns none and the same rms.
+            base = lin["compute_kernel_config"]
+            cfg = type(base)(math_fidelity=ttnn.MathFidelity.HiFi3, math_approx_mode=base.math_approx_mode,
+                             fp32_dest_acc_en=base.fp32_dest_acc_en, packer_l1_acc=base.packer_l1_acc)
+            cfg.dst_full_sync_en, cfg.throttle_level = base.dst_full_sync_en, base.throttle_level
+            lin = dict(lin, compute_kernel_config=cfg)
         o = ttnn.matmul(vh, w, transpose_b=True, **lin)
         ttnn.deallocate(vh)
         if owned:
@@ -20079,6 +20222,8 @@ class TorchWrapper(nn.Module):
         self.tt_device = get_device()
         self._runtime_cache = {}
         self._first_forward_pass = True
+        # What a model keeps between forwards (static caches, a capture's input buffers) is the last input's.
+        account_state.register(self.reset_static_cache)
         kernel_cls = (
             ttnn.types.WormholeComputeKernelConfig
             if self.tt_device.arch() == ttnn.Arch.WORMHOLE_B0

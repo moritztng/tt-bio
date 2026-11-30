@@ -29,8 +29,8 @@ from typing import Any
 import torch
 
 from tt_bio.device_lease import CONTENDED_EXIT_CODE, DeviceInUseError, install_parent_death_guard
-from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, ControllerClient,
-                                    HttpProgressQueue, diffusion_precision,
+from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, LONG_POLL_S,
+                                    ControllerClient, HttpProgressQueue, diffusion_precision,
                                     run_config_hash)
 from tt_bio.envflags import env_flag
 from tt_bio import ranking as rank
@@ -2629,6 +2629,7 @@ def run_worker_loop(
             # blip): retry leasing instead of crashing the worker. This makes the
             # fleet self-healing — a worker reconnects on its own when the
             # controller comes back, with no manual restart.
+            asked = time.monotonic()
             try:
                 # Tell the scheduler which model we already have resident so it
                 # can keep us on it (affinity) and avoid a reload.
@@ -2637,14 +2638,17 @@ def run_worker_loop(
                 # and each chip coming from another model rebuilt the engine inside the lease.
                 worker_info["model"] = state.model_id
                 worker_info["warm"] = state.config_hash or _RFD4_ENGINE[0]
-                lease = client.lease(worker_info, batch_size=1,
+                # The controller holds an empty answer until work arrives, so a job
+                # starts when it is submitted, not at this loop's next turn.
+                lease = client.lease(worker_info, batch_size=1, wait=LONG_POLL_S,
                                      finishing=[pending[0]] if pending else ())
             except Exception:
-                time.sleep(idle_poll)
-                continue
+                lease = {}
             jobs = lease.get("jobs") or []
             if not jobs:
-                time.sleep(idle_poll)
+                # Nothing held the request (a failure, a controller too old to hold):
+                # this is the pace the loop had before, and it never spins.
+                time.sleep(max(0.0, idle_poll - (time.monotonic() - asked)))
                 continue
 
             run_id = lease["run_id"]

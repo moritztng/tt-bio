@@ -28,6 +28,7 @@ import ttnn
 
 import torch
 
+from .. import account_state
 from .. import dit_pair_bias
 from .. import ops
 from .. import outer_residual
@@ -506,6 +507,7 @@ class PairUpdate(Module):
         self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=self.dtype)
         self.tri_out = TriangleMultiplication(False, _trimul_weights(self.scope("tri_mult_out")), ckc)
         self.tri_in = TriangleMultiplication(True, _trimul_weights(self.scope("tri_mult_in")), ckc)
+        self.tri_out.mask01 = self.tri_in.mask01 = True   # the pair mask is the outer product of a 0/1 token mask
         t = "transition_out"
         # transition_b8: both weights and the hidden activation in bfp8. The linears write their
         # output, so the hidden's bytes are most of their time (fc1 at 128 tokens 0.407 -> 0.240 ms,
@@ -823,7 +825,16 @@ WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
 #: The bias fusion is bit-equal to the separate bias program. 12 paired seeds: designed-chain CA RMSD median 2.33 A
 #: against a 28.51 A seed floor, ratio 0.082 against the 0.5 kill line, no oracle-free column failed
 #: (state/spd-m-rfd4-2.md). Blackhole is unmeasured.
-WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse"}
+#: `trimul_t1_fgmask`: a padded T1 keeps the folded gate, its gathers zero `a` where the 0/1 mask does. 336 tokens in
+#: the 352 bucket on one Galaxy chip at 1000 MHz, same chip A/B: 27.75 -> 27.32 s a design at batch 1, trunk call
+#: 1444.4 -> 1421.9 ms at batch 4. Masked `a` equals the unpadded fold with the mask's zeros, bit for bit. Graded as
+#: a stack with the batched contraction, 32 designs at batch 4 against the batch 1 recipe: binder grade PASS, radius
+#: of gyration KS p 0.97, CA RMSD median 2.51 A against a 28.1 A seed floor (state/rfn/WH-PAIR.md). Blackhole is
+#: unmeasured.
+#: `trimul_t2_psig`: the triangle tail's gate sigmoid runs on the packer thread beside the p GEMM. 336 tokens at
+#: batch 4 on one Galaxy chip at 1000 MHz: 23.25 -> 22.52 s a design, tail kernel 7.32 -> 6.26 ms a call. Not
+#: bit-identical; the tail's update against float64 moves from 0.0094 to 0.0070 rel RMS (state/rfn/WH-TAIL.md).
+WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig"}
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
@@ -846,6 +857,11 @@ def mode_levers(training: bool = False) -> frozenset:
     if training:
         normal, fast = normal - TRAIN_DROPS, fast - TRAIN_DROPS
     return model_levers(normal=normal, fast=fast)
+
+
+#: A pass that starts on a bfloat8_b pair hands it to the first pair-bias program as it is. Off, the pass makes a
+#: bfloat16 copy first (0.9 ms at 512 tokens), which only the composed bias path needs. Same bits either way.
+BIAS_Z8 = True
 
 
 class Trunk(Module):
@@ -881,6 +897,7 @@ class Trunk(Module):
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype
         self.nlayers = nlayers
+        account_state.register(self.drop)
         self._levers = mode_levers(training)
         self.pair_residual_dtype = pair_residual_dtype or (
             (ttnn.bfloat8_b if "pair_bfp8z" in self._levers else ttnn.bfloat16) if "pair_bf16z" in self._levers
@@ -925,11 +942,15 @@ class Trunk(Module):
             ttnn.deallocate(t)
         return masked
 
+    def _bias_fused(self, k, zb, mask_scaled) -> bool:
+        """Whether group `k`'s biases come from `zb` as one `rms_pair_bias` program."""
+        return (self.bias_wts is not None and (mask_scaled is None or lever("mask_at_mix"))
+                and dit_pair_bias.rms_eligible(zb, self.bias_wts[k]))
+
     def _group_biases(self, k, zb, mask_scaled):
         """The pre-scaled [b, heads, n, n] pair bias of every block in `bias_groups[k]`."""
         g = self.bias_groups[k]
-        if (self.bias_wts is not None and (mask_scaled is None or lever("mask_at_mix"))
-                and dit_pair_bias.rms_eligible(zb, self.bias_wts[k])):
+        if self._bias_fused(k, zb, mask_scaled):
             out = dit_pair_bias.rms_pair_bias(zb, self.bias_wts[k], EPS, self.n_heads, n_out=len(g),
                                               fidelity=self.compute_kernel_config.math_fidelity)
             return out if mask_scaled is None else self._masked(out, mask_scaled)
@@ -984,7 +1005,10 @@ class Trunk(Module):
         cn = _rms(cond, None, ckc)  # every adaptive norm of the pass reads rms0(cond)
         mask_scaled = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
         if zb is None:
-            zb = _as(z, self.dtype)  # the attention's pair bias reads z; cast once per pair update
+            # The first group's pair bias reads z. The fused bias program unpacks a bfloat8_b pair (`pair_bfp8z`)
+            # itself, as it does for every later group, so only the composed path needs the `dtype` copy.
+            direct = BIAS_Z8 and z.dtype == ttnn.bfloat8_b and self._bias_fused(0, z, mask_scaled)
+            zb = z if direct else _as(z, self.dtype)
         biases, made = [], None
         fuse = (self.bias_wts is not None and lever("pair_bias_fuse")
                 and (mask_scaled is None or lever("mask_at_mix")))
@@ -1149,16 +1173,20 @@ class Trunk(Module):
         if cached is not None and cached[0] is device and torch.equal(cached[1], mask):
             return cached[2]
         if cached is not None and cached[0] is device:
-            # A capture reads these mask tensors at the addresses they had when it was taken, and a
-            # trace key is shapes and dtypes, which a different mask of the same shape matches. So
-            # the captures go with the masks they were taken against, before the masks are freed.
-            self.release_traces(device)
-            for t in {id(t): t for t in cached[2] if t is not None}.values():
-                if t.is_allocated():
-                    ttnn.deallocate(t)
+            self.drop()
         masks = trunk_masks(mask, device, dtype=self.dtype, residual_dtype=self.residual_dtype)
         self._masks = (device, mask.clone(), masks)
         return masks
+
+    def drop(self):
+        """Free the kept masks and every capture: a capture's buffers hold the last design's activations
+        (`tt_bio.account_state`), and it reads the mask tensors at the addresses they had when it was taken.
+        A trace key is shapes and dtypes, which a different mask of the same shape matches, so the captures
+        go with the masks they were taken against, before the masks are freed."""
+        cached = self.__dict__.pop("_masks", None)
+        self.release_traces(cached[0] if cached is not None else self.device)
+        if cached is not None:
+            account_state.free(*{id(t): t for t in cached[2] if t is not None}.values())
 
     @property
     def counted(self) -> dict:
