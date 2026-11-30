@@ -26,8 +26,15 @@ from typing import Any
 __all__ = ["design_via_controller"]
 
 
-def _jobs(inputs, num_designs: int, seed: int, workers: int) -> list[dict[str, Any]]:
-    """One job per worker per design id, each carrying a BATCH of designs and its input CIF.
+def _tokens(cif: Path, seed: int) -> int:
+    """The token count the engine will see for one annotated CIF."""
+    from tt_bio.rfd4.io import featurize
+
+    return int(featurize(cif, seed=seed)[0]["padding_mask"].shape[-1])
+
+
+def _jobs(inputs, num_designs: int, seed: int, workers: int, sized: bool = True) -> list[dict[str, Any]]:
+    """The run cut into jobs, each a BATCH of designs of one spec entry carrying its input CIF.
 
     ``num_designs`` is RFD4's batch axis: one trajectory of 32 designs costs far less than 32
     trajectories of one, because the trunk passes are shared across the batch. Shipping one
@@ -37,10 +44,19 @@ def _jobs(inputs, num_designs: int, seed: int, workers: int) -> list[dict[str, A
     design: ``first .. first + count - 1`` are named by their index in the whole run and take
     that index's per-design noise, so a slice is the same slice whatever card runs it. Designs
     are samples, so a run split four ways is not the same set a single batch of 32 produces.
+
+    How many designs a job carries is `host_controller.designs_per_job`, the rule every design
+    model shares. ``sized`` adds what the engine knows about this design's token count
+    (`engine.job_batch`): small designs fill a chip before the run takes another, and no job
+    holds a chip for more than four batches. A caller that names its own cards is not sized.
     """
+    from tt_bio.host_controller import designs_per_job
+    from tt_bio.rfd4.engine import job_batch
+
     jobs = []
-    per_job = max(1, -(-int(num_designs) // max(1, int(workers))))
     for design_input in inputs:
+        floor, cap = job_batch(_tokens(design_input.cif, seed)) if sized else (1, None)
+        per_job = designs_per_job(num_designs, workers, floor=floor, cap=cap)
         cif = design_input.cif.read_text()
         for first in range(0, num_designs, per_job):
             count = min(per_job, num_designs - first)
@@ -61,12 +77,16 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
                           only: list[str] | None = None, validate: bool = True,
                           annotated_cif: bool = False, fast: bool = False, run_id: str | None = None,
                           owner: str | None = None, shards: int | None = None,
-                          verbose: bool = True) -> list[dict]:
+                          chips: int | None = None, verbose: bool = True) -> list[dict]:
     """Fleet twin of :func:`tt_bio.rfd4.design`. Returns one row per design written.
 
-    ``shards`` is how many slices the designs are split into, one per card the run should use;
-    it defaults to the workers online right now. A local pool passes its card count, because a
-    worker that is still opening its chip is not online yet and would otherwise get no designs.
+    ``shards`` is how many slices the designs are split into, one per card the run should use.
+    A local pool passes its card count, because a worker that is still opening its chip is not
+    online yet and would otherwise get no designs. Without it the run is on a shared fleet: it
+    spreads over ``chips``, what the fleet's owner gave this run, or the workers online right now;
+    a small design fills a chip before the run takes the next one, and a long run is cut into
+    jobs short enough to share the chips (`_jobs`). So a run given fewer chips than it has
+    designs batches them instead of queueing one design a job behind everybody else's.
 
     A row is ``{"cif", "name", "example_id", "tokens", "runtime_s", "load_s", "chip", "job"}``:
     ``runtime_s`` is the design's job on its card, ``load_s`` what that card spent on the engine
@@ -98,15 +118,16 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
     if fast:
         config["fast"] = True
 
-    jobs = _jobs(inputs, int(num_designs), int(seed), int(shards or online or 1))
+    jobs = _jobs(inputs, int(num_designs), int(seed), int(shards or chips or online or 1),
+                 sized=not shards)
     run_payload = {"data": "rfd4-design", "out_dir": str(out_dir), "result_dir": str(out_dir),
                    "jobs": jobs, "config": config, "owner": owner}
     if run_id:
         run_payload["run_id"] = run_id
     run_id = client.create_run(run_payload)["run_id"]
     if verbose:
-        print(f"Dispatched {len(jobs)} design(s) across {online} worker(s) on the fleet at "
-              f"{controller_url}", flush=True)
+        print(f"Dispatched {len(inputs) * int(num_designs)} design(s) in {len(jobs)} job(s) across "
+              f"{online} worker(s) on the fleet at {controller_url}", flush=True)
 
     rows: list[dict] = []
     failures: dict[str, str] = {}

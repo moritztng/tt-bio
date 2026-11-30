@@ -1907,6 +1907,16 @@ def test_a_timed_leg_does_not_wait_for_a_quieter_host_whose_chip_is_benched(tmp_
     assert [r["worker"] for r in res if r["leg"] == "perf"] == ["g103:1"]
 
 
+def test_a_timed_card_stays_for_a_leg_refused_just_before_its_rival_was_benched(tmp_path, monkeypatch):
+    # rel-e84edcc7f (11-29): _take read g107 as quieter, g107's card was benched, the next read said
+    # nobody was quieter and nothing was held back, so g103:1 left and perf wh was recorded UNRUN
+    reads = iter([False])
+    monkeypatch.setattr(gf.Gate, "_quietest", lambda self, host, rivals, lg: next(reads, True))
+    res = _timed_gate(tmp_path, monkeypatch, {"g103": 0.63}, lambda host, card, leg: {
+        "leg": leg.name, "arch": "wh", "verdict": "PASS", "worker": f"{host.name}:{card}"})
+    assert [r["worker"] for r in res if r["leg"] == "perf"] == ["g103:1"]
+
+
 @pytest.mark.parametrize("second", ["PASS", "FAIL"])
 def test_a_timed_fail_runs_once_more_before_it_is_recorded(tmp_path, monkeypatch, capsys, second):
     loads = {"g107": 0.17, "g112": 0.41}

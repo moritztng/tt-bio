@@ -1018,7 +1018,8 @@ T2_HIFI2_KEYS = {(8, 12), (16, 16)}
 
 def t2_mm_fid(kt, nt, gate):
     """The p GEMM's own fidelity when it is not the caller's, else None."""
-    on = T2_HIFI2 or _lever("trimul_tail_hifi2")
+    from .tenstorrent import hifi2_allowed
+    on = T2_HIFI2 or (_lever("trimul_tail_hifi2") and hifi2_allowed())  # HiFi2 here hangs Wormhole chips
     return ttnn.MathFidelity.HiFi2 if on and not gate and (kt, nt) in T2_HIFI2_KEYS else None
 
 
