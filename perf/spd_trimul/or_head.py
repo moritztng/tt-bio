@@ -24,6 +24,10 @@ ap.add_argument("--ns", default="352,256")
 ap.add_argument("--c", type=int, default=384)
 ap.add_argument("--reps", type=int, default=30)
 ap.add_argument("--dm", default="0,1,4,7")
+ap.add_argument("--depths", default="", help="outer_residual.DEPTH values (groups a core holds in flight), each timed "
+                                              "at every --ddm value: depth<d>_dm<m>_ms")
+ap.add_argument("--ddm", default="0")
+ap.add_argument("--stock", action="store_true", help="ttnn.clone of z beside it: a stock op moving the same bytes")
 ap.add_argument("--stats", action="store_true")
 ap.add_argument("--sdm", default="", help="DM values timed on the stats producer too (stats_dm<d>_ms), e.g. 8,16,24")
 ap.add_argument("--eps", type=float, default=1e-5)
@@ -72,6 +76,25 @@ for n in (int(v) for v in A.ns.split(",")):
         for t in outs:
             ttnn.deallocate(t)
     OR.DM = 0
+    for depth in (int(v) for v in A.depths.split(",") if v):
+        OR.DEPTH = depth
+        for dm in (int(v) for v in A.ddm.split(",")):
+            OR.DM = dm
+            outs = []
+            rec[f"depth{depth}_dm{dm}_ms"] = timed(f, A.reps)
+            for t in outs:
+                ttnn.deallocate(t)
+    OR.DM, OR.DEPTH = 0, 2
+    if A.stock:
+        outs = []
+
+        def h():
+            outs.append(ttnn.clone(z))
+            while len(outs) > 1:
+                ttnn.deallocate(outs.pop(0))
+        rec["stock_clone_ms"] = timed(h, A.reps)
+        for t in outs:
+            ttnn.deallocate(t)
     if A.stats:
         outs = []
 
