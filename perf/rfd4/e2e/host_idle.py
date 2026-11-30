@@ -48,7 +48,8 @@ def main():
     ap.add_argument("--ab", nargs=2, action="append", default=[], metavar=("ARM", "ROUNDS"),
                     help="after the warm designs, one design that compiles the off arm, then ROUNDS of "
                          "[ARM_off, ARM_on] on the one build. choist: tok_choist's wide conditioning (build "
-                         "with TT_BIO_LEVERS=+tok_choist). carry: trunk.CARRY_LOW. gather: this tree's pair_build "
+                         "with TT_BIO_LEVERS=+tok_choist). carry: trunk.CARRY_LOW. recycle: the one-program pair "
+                         "recycle (build with TT_BIO_LEVERS=+pair_recycle). gather: this tree's pair_build "
                          "kernels against --old-kernels")
     ap.add_argument("--old-kernels", type=Path, help="another tree's tt_bio/kernels/pair_build, the gather arm's off")
     ap.add_argument("--double", nargs="+", default=[], metavar="SITE",
@@ -198,13 +199,16 @@ def main():
         one(r, "kept", keep=True)
     # One build holds both arms of each lever: off is main's path, bit for bit.
     stacked = getattr(engine.trunk, "choist", None)  # main has no tok_choist
+    fused = getattr(engine.trunk, "z_fused", None)   # pair_recycle's folded weight
     from tt_bio import pair_build as PB
     new_kernels = PB.KERNEL_DIR
     arms = {"choist": lambda on: setattr(engine.trunk, "choist", stacked if on else None),
             "carry": lambda on: setattr(T, "CARRY_LOW", on),
+            "recycle": lambda on: setattr(engine.trunk, "z_fused", fused if on else None),
             "gather": lambda on: (setattr(PB, "KERNEL_DIR", new_kernels if on else a.old_kernels), PB._CACHE.clear())}
     for name, rounds in a.ab:
         assert name != "choist" or stacked is not None, "build with TT_BIO_LEVERS=+tok_choist"
+        assert name != "recycle" or fused is not None, "build with TT_BIO_LEVERS=+pair_recycle"
         assert name != "gather" or a.old_kernels.is_dir(), "--old-kernels"
         arms[name](False)
         one(0, f"{name}_off_compile")
