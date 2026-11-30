@@ -37,8 +37,9 @@ def test_every_gate_complex_carries_its_fixture_and_its_floor(reference):
         for name in (f"{cid}_ligand.sdf", f"{cid}_ligands.sdf", f"{cid}_protein.pdb.gz"):
             assert (DATA / cid / name).is_file(), f"{cid}: {name} missing, the gate host has no PoseBusters"
         assert (DATA / cell["pose"]).is_file(), f"{cid}: upstream's rank-1 pose is the reference"
-        # A floor at 0 would make the bar unsatisfiable and a huge one would make it vacuous.
-        assert 0.1 <= cell["upstream_seed_floor_A"] <= 25.0
+        # A floor at 0 would make the bar unsatisfiable, and one past MAX_FLOOR_A means upstream's
+        # two seeds found different pockets, which makes it vacuous (7NUT_GLP: 37.6 A).
+        assert 0.1 <= cell["upstream_seed_floor_A"] <= gr.MAX_FLOOR_A
         assert cell["upstream_rank1_crystal_A"] >= 0.0
 
 
