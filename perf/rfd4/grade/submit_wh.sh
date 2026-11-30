@@ -18,6 +18,9 @@
 #   wstackb4 t59322df176      "--batch 4"                 trimul_t1_fgmask + trimul_t2_psig in the set)
 #   main2    t3a0c4e0b18      "--batch 4 --lane-width 1"  main with the stack landed
 #   main2b4  t3a0c4e0b18      "--batch 4"
+#   t1b8     t4f36fa9f73      "--batch 4 --lane-width 1" +trimul_t1b8_near  (rfn-wh-bytes' lever)
+#   t1b8b4   t4f36fa9f73      "--batch 4" +trimul_t1b8_near
+#   wb, wbb4 t4f36fa9f73      the same tree with the lever off, PARTS="a:1000" (digests against main2)
 # ROW names the dir under ~/spd and the queue prefix. A cell is idempotent: it exits 0 on `done`
 # and otherwise starts from an empty out dir, because a JapanFold recall can stop a run between
 # staging a CIF and linking it, and the requeued run then dies on the leftover (mfx-b, 11-30).

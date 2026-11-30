@@ -33,9 +33,9 @@ import sys
 
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
+REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -115,11 +115,16 @@ def pair_grade(ours, ref, floor, out):
 # normal set, at the b1 recipe and at --batch 4.
 # main2 / main2b4: main 3a0c4e0b18, the stack as landed; `--base wstack --arms main2` and
 # `--base wstackb4 --arms main2b4` read its digests against the graded candidate.
+# t1b8 / t1b8b4: wk/rfn-wh-bytes 4f36fa9f73 (base main 617f840ef0) with TT_BIO_LEVERS=+trimul_t1b8_near, at the
+# b1 recipe and at --batch 4. wb / wbb4: the same tree with the lever off, seeds 1010-1013 only;
+# `--base main2 --arms wb` and `--base main2b4 --arms wbb4` read its digests against the graded stack.
 # mfx: main 457498adbd (L1 landed) merged with the fix, --batch 4; `--base fxb4 --arms mfx` reads its digests.
 ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": "b80f6d2c64",
            "fxb4": "b80f6d2c64", "mfx": "457498adbd+b80f6d2c64", "mainb4": "b2938a23b2",
            "wstack": "59322df176", "wstackb4": "59322df176",
-           "main2": "3a0c4e0b18", "main2b4": "3a0c4e0b18"}
+           "main2": "3a0c4e0b18", "main2b4": "3a0c4e0b18",
+           "t1b8": "4f36fa9f73+trimul_t1b8_near", "t1b8b4": "4f36fa9f73+trimul_t1b8_near",
+           "wb": "4f36fa9f73", "wbb4": "4f36fa9f73"}
 
 
 def on_main(sha):
