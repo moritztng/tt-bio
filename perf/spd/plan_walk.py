@@ -34,7 +34,7 @@ from tt_bio import trimul_tail  # noqa: E402
 GIB = 2 ** 30
 # What each part reports with a device open (tt_bio/tenstorrent.py::_l1_total_bytes, _l1_bank_bytes).
 PARTS = {
-    "wh": dict(arch="wormhole_b0", grid=(8, 9), l1_unreserved=1466080, l1_bank=1395424, dram=12 * GIB),
+    "wh": dict(arch="wormhole_b0", grid=(8, 9), l1_unreserved=1466080, l1_bank=1395424, dram=12 * (GIB - 32)),
     "bh": dict(arch="blackhole", grid=(13, 10), l1_unreserved=1532416, l1_bank=1461760, dram=32 * GIB),
 }
 _GRID_GLOBALS = ("_IS_SMALL_GRID", "SEQ_LEN_MORE_CHUNKING", "TRANSITION_BATCH_CHUNKING_THRESHOLD",

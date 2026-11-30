@@ -34,7 +34,7 @@ from tt_bio.token_axis import TOKEN_BUCKET, bucketed_width
 
 GIB = 2 ** 30
 WH_GRID = (8, 9)          # the Galaxy chip this task's wall was measured on
-WH_DRAM = 12 * GIB        # 12 banks x ~1 GiB
+WH_DRAM = 12 * (GIB - 32)   # what a Galaxy chip's allocator reports: 12 banks, 32 B under a GiB each
 BH_DRAM = 32 * GIB        # p150a
 
 # Structural tokens per rung, MEASURED host-only with the real feature builder on 2026-09-08
