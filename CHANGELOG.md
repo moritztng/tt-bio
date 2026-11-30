@@ -32,6 +32,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   Wormhole). Four 336-token designs on one Wormhole chip at 1000 MHz drop from 23.25 to 22.52 s each. Designs can
   differ from 0.49.0's for the same seed; with the entry above it passes the design quality grade as one set, 32
   designs a side at batch 1 and batch 4. Boltz-2 and Protenix-v2 folds are bit-identical.
+- **Batched and large RFD4-Proteina designs are 3 to 8 % faster on Wormhole.** The triangle contraction reads its
+  two inputs at half the bytes at more sizes (lever `trimul_t1b8_near`, on by default for RFD4-Proteina on
+  Wormhole): single designs in the 352-token bucket and from 448 tokens up, and most batched designs from 224.
+  On one Wormhole chip at 1000 MHz four 336-token designs drop from 22.22 to 21.01 s each and a 512-token design
+  from 48.2 to 44.8 s; a single 336-token design gains under 1 %. Designs at those sizes can differ from
+  0.49.0's for the same seed and pass the design quality grade, 32 designs a side at batch 1 and batch 4. No
+  other model changes.
 - **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
   value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
   on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
