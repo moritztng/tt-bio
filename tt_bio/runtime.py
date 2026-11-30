@@ -153,6 +153,12 @@ def host_thread_cap(n_workers: int, host_threads: int | None = None) -> int:
     return max(1, budget // max(1, n_workers))
 
 
+def card_share_threads() -> int:
+    """The host threads one card's process gets when every card on this box runs its own:
+    the CPUs this process may use over the box's cards. What ``serve`` hands each worker."""
+    return host_thread_cap(len(glob.glob("/dev/tenstorrent/[0-9]*")), len(os.sched_getaffinity(0)))
+
+
 def host_thread_cap_env(n_workers: int, host_threads: int | None = None) -> dict[str, str]:
     """Thread-cap environment for a spawned per-card child.
 

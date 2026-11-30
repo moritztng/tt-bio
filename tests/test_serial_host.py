@@ -35,3 +35,11 @@ def test_host_threads_caps_and_never_widens():
     with runtime.host_threads(8):
         assert torch.get_num_threads() == 4
     assert torch.get_num_threads() == 4
+
+
+def test_card_share_is_the_cpus_over_the_cards(monkeypatch):
+    monkeypatch.setattr(runtime.os, "sched_getaffinity", lambda pid: set(range(16)))
+    monkeypatch.setattr(runtime.glob, "glob", lambda pattern: ["/dev/tenstorrent/%d" % i for i in range(4)])
+    assert runtime.card_share_threads() == 4
+    monkeypatch.setattr(runtime.glob, "glob", lambda pattern: [])  # no card: the whole host
+    assert runtime.card_share_threads() == 16
