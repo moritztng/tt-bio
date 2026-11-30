@@ -507,6 +507,7 @@ class PairUpdate(Module):
         self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=self.dtype)
         self.tri_out = TriangleMultiplication(False, _trimul_weights(self.scope("tri_mult_out")), ckc)
         self.tri_in = TriangleMultiplication(True, _trimul_weights(self.scope("tri_mult_in")), ckc)
+        self.tri_out.mask01 = self.tri_in.mask01 = True   # the pair mask is the outer product of a 0/1 token mask
         t = "transition_out"
         # transition_b8: both weights and the hidden activation in bfp8. The linears write their
         # output, so the hidden's bytes are most of their time (fc1 at 128 tokens 0.407 -> 0.240 ms,
@@ -824,7 +825,13 @@ WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
 #: The bias fusion is bit-equal to the separate bias program. 12 paired seeds: designed-chain CA RMSD median 2.33 A
 #: against a 28.51 A seed floor, ratio 0.082 against the 0.5 kill line, no oracle-free column failed
 #: (state/spd-m-rfd4-2.md). Blackhole is unmeasured.
-WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse"}
+#: `trimul_t1_fgmask`: a padded T1 keeps the folded gate, its gathers zero `a` where the 0/1 mask does. 336 tokens in
+#: the 352 bucket on one Galaxy chip at 1000 MHz, same chip A/B: 27.75 -> 27.32 s a design at batch 1, trunk call
+#: 1444.4 -> 1421.9 ms at batch 4. Masked `a` equals the unpadded fold with the mask's zeros, bit for bit. Graded as
+#: a stack with the batched contraction, 32 designs at batch 4 against the batch 1 recipe: binder grade PASS, radius
+#: of gyration KS p 0.97, CA RMSD median 2.51 A against a 28.1 A seed floor (state/rfn/WH-PAIR.md). Blackhole is
+#: unmeasured.
+WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask"}
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
