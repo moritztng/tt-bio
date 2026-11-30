@@ -145,6 +145,7 @@ def main():
     with clocksample.during(period=1.0) as clk:
         t0 = time.perf_counter()
         engine = E.DesignEngine(a.weights, recipe="thinking_medium")
+        engine.heads_on_card = a.heads_on_card
         t_build = time.perf_counter() - t0
     emit({"kind": "cold", "phase": "load", "what": "device open + weight upload", "wall_s": round(t_build, 2),
           "aiclk": clk.summary()})
@@ -190,7 +191,8 @@ def main():
         rec = {"kind": kind, "phase": phase, "size": size, "batch": width, "lane_width": lane, "width_achieved": engine.chunk_width,
                "designs": width, "wall_s": round(wall, 3), "designs_per_s": round(width / wall, 5),
                "featurize_s": round(t_feat, 3), "design_s": round(t_design, 3),
-               "write_s": round(wall - t_feat - t_design, 3), "overlap_writes": overlap, "recipe": "thinking_medium",
+               "write_s": round(wall - t_feat - t_design, 3), "overlap_writes": overlap,
+               "heads_on_card": engine.heads_on_card, "recipe": "thinking_medium",
                "steps": engine.spec.nsteps, "trunk_passes": passes, "seed": seed, "rng": "per_design",
                "trunk_passes_counted": per_design(ran["trunk_passes"], width),
                "trunk_blocks_counted": per_design(ran["trunk_blocks"], width),

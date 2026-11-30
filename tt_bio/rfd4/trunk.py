@@ -1388,13 +1388,17 @@ class Trunk(Module):
         self.__dict__.pop("_trace_rise", None)
         self.__dict__.pop("_trace_warm", None)
 
-    def collect(self, pending):
-        """The `(s, z)` of a `launch`, back on the host, and its device tensors freed."""
+    def collect(self, pending, readout=None):
+        """The `(s, z)` of a `launch`, back on the host, and its device tensors freed.
+
+        `readout(s_out, n)` replaces s's download with whatever it reads off the card from it
+        (`FlowNetwork` runs the heads there)."""
         n, pair, (s_out, z_out), inputs, (passes, blocks) = pending
         b = int(s_out.shape[0])
         self.counted["passes"] += passes * b
         self.counted["blocks"] += blocks * b
-        out = download(s_out)[:, :n], download(z_out)[:, :n, :n] if pair else None
+        s = readout(s_out, n) if readout is not None else download(s_out)[:, :n]
+        out = s, download(z_out)[:, :n, :n] if pair else None
         # `inputs is None` is a replayed call: its tensors are the capture's own and the next
         # replay writes them again, so freeing them here would free the program's buffers.
         for t in (*inputs, s_out, z_out) if inputs is not None else ():
