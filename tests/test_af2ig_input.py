@@ -272,3 +272,31 @@ def test_the_reader_imports_without_the_model():
             "assert spec.binder_sequence and spec.structure.startswith('ATOM')\n")
     r = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[-2000:]
+
+
+def test_a_relative_file_survives_the_trip_to_a_worker(tmp_path, monkeypatch):
+    """A worker reads a copy of the input in a directory of its own. `file:` is relative to the input, so
+    it has to leave resolved, for af2ig's target and for a ligand alike; an input without one leaves as is."""
+    import shutil
+    from types import SimpleNamespace
+
+    from tt_bio import host_controller as H
+    from tt_bio import worker as W
+    from tt_bio.main import _read_bio_chains
+
+    src = tmp_path / "inputs"
+    src.mkdir()
+    shutil.copy(FIXTURE, src / "complex.pdb")
+    (src / "lig.sdf").write_text("")
+    job = _job(src, target="  file: complex.pdb\n")
+    fold = _yaml(src, "sequences:\n  - protein:\n      id: A\n      sequence: MKCG\n"
+                      "  - ligand:\n      id: L\n      file: lig.sdf\n", name="fold.yaml")
+    plain = _yaml(src, "# kept\nsequences:\n  - protein:\n      id: A\n      sequence: MKCG\n", name="plain.yaml")
+    payloads = H.job_payloads([SimpleNamespace(id=p.stem, path=p) for p in (job, fold, plain)])
+    monkeypatch.chdir(tmp_path)
+    away = tmp_path / "worker"
+    away.mkdir()
+    staged = [W.stage_input(p, away / p["name"]) for p in payloads]
+    assert af2ig.read_af2ig_input(staged[0]) == af2ig.read_af2ig_input(job)
+    assert _read_bio_chains(staged[1])[1][1] == f"FILE_{src / 'lig.sdf'}"
+    assert staged[2].read_bytes() == plain.read_bytes()
