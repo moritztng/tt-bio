@@ -157,6 +157,14 @@ def main():
     N.FlowNetwork.prepare = timed("prepare_s", net_prepare)
     N.FlowNetwork.complete = timed("complete_s", net_complete)
 
+    from tt_bio import pair_recycle as PR
+    fused_calls, fused_op = {}, PR.pair_recycle
+
+    def counted(*args, **kw):   # a design's fused recycles: 0 means the lever did not serve it
+        fused_calls["n"] = fused_calls.get("n", 0) + 1
+        return fused_op(*args, **kw)
+    PR.pair_recycle = counted
+
     def one(i, kind, sync=False, keep=None):
         if keep is not None:  # the pair constant: rebuilt for this design, or kept from the last one
             split = type(g.pair_split)
@@ -178,6 +186,7 @@ def main():
         rec = {"kind": kind, "i": i, "tag": a.tag, "size": int(features["padding_mask"].shape[-1]), "batch": a.batch,
                "design_s": round(t_design, 3), **{k: round(v, 4) for k, v in sorted(acc.items())},
                "digest": output.digest(), "featurize_s": round(t_feat, 3),
+               "pair_recycle_calls": fused_calls.pop("n", 0),
                **({"trunk_call_s_by_depth": {d: [len(v), round(sum(v) / len(v), 4)] for d, v in sorted(by_depth.items())}}
                   if by_depth else {}),
                "threads": torch.get_num_threads(), "aiclk_mhz": mhz, "aiclk": summ,
