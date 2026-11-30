@@ -14,6 +14,10 @@
 #   prcb4  / prbb4 t9dcd610461  "--batch 4"                 +pair_recycle
 #   prf    / pfb   t07f1f924f3  "--batch 4 --lane-width 1"  +pair_recycle  FAST=1 (the bfp8 pair stream)
 #   prfb4  / pfbb4 t07f1f924f3  "--batch 4"                 +pair_recycle  FAST=1
+#   stk    / stkb   tstk52f9693934 "--batch 4 --lane-width 1" +trimul_t1b8_near+pair_recycle (both, on main 9aba84cfd3)
+#   stkb4  / stkbb4 tstk52f9693934 "--batch 4"                +trimul_t1b8_near+pair_recycle
+#   stf    / stfb   tstk52f9693934 "--batch 4 --lane-width 1" +pair_recycle  FAST=1
+#   stfb4  / stfbb4 tstk52f9693934 "--batch 4"                +pair_recycle  FAST=1
 # FAST=1 runs both arms under the CLI's --fast: set_fast_mode(True) before the runner builds anything, so the
 # trunk takes WH_FAST_LEVERS and a signed TT_BIO_LEVERS edits that set.
 # BOX, CACHE and SPEC default to .108's (the weights cache and the reference tree's spec there).
