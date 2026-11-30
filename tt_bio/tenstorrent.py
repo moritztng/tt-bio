@@ -7638,6 +7638,34 @@ def _ttnn_1d_drain(per_core_M: int, per_core_N: int, price, budget: int) -> tupl
     return 1, 1
 
 
+def _ttnn_1d_tall(rows: int, n: int) -> bool:
+    """ttnn plans `rows x K @ K x n` as a 1D tall matmul (`is_narrow_shape` and `is_tall` in
+    matmul_program_config.cpp), in0_block_w = ceil(k_tiles / cores)."""
+    return rows // n > 8 and rows // 32 > n // 32
+
+
+def _pair_proj_dram_config(x, w, silu: bool = False):
+    """The DRAM plan for a pair projection: the tuned K block, else ttnn's K order on a 5-row drain.
+
+    A width whose tuned K block does not fit a bank (Mol-1's c_z 448 on Wormhole, 14 K tiles) used
+    to go to `ttnn.linear(core_grid=...)`. ttnn takes ceil(m_tiles / cores) rows a core and drains
+    them in the largest pair of divisors of (rows, n_tiles) that fits, so a row count with no small
+    factor gets a column of 1-tile-wide blocks: 129 x 1 at 544 tokens, 89 x 1 at 640, 107 x 1 at
+    992. One [1,S,S,320] x [320,320] call on a Galaxy chip reads 5.7 ms at 512, 28.6 at 544 and
+    7.0 at 576, and at 640 the plan does not build (perf/spd/pair_proj_sweep.py). The second plan
+    here keeps ttnn's in0_block_w of 1, so every output tile folds K in the same order and the
+    result is ttnn's bit for bit; only the rows per core (a multiple of 5) and the drain block move.
+    """
+    cfg = _pair_proj_config(x, w, silu=silu)
+    if cfg is not None:
+        return cfg
+    rows = prod(int(d) for d in tuple(x.padded_shape)[:-1])
+    gx, gy = COMPUTE_GRID_MAIN
+    if not _ttnn_1d_tall(rows, int(w.shape[-1])) or -(-int(w.shape[-2]) // 32) > gx * gy:
+        return None
+    return _pair_proj_config(x, w, bw_cap=1, silu=silu)
+
+
 def _core_grid_1d_plan(x, w, ckc, dtype, bias=None, silu: bool = False):
     """The plan `ttnn.linear(core_grid=CORE_GRID_MAIN)` builds for a tall projection, re-blocked to
     fit L1 when ttnn's own one does not. None leaves the call to ttnn.
@@ -7658,8 +7686,7 @@ def _core_grid_1d_plan(x, w, ckc, dtype, bias=None, silu: bool = False):
         return None
     rows = prod(int(d) for d in xs[:-1])
     m_tiles, k_tiles, n_tiles = rows // 32, int(ws[0]) // 32, int(ws[1]) // 32
-    # ttnn's 1D tall plan: `is_narrow_shape` and `is_tall` in matmul_program_config.cpp.
-    if rows // int(ws[1]) <= 8 or m_tiles <= n_tiles:
+    if not _ttnn_1d_tall(rows, int(ws[1])):
         return None
     per_core_M = -(-m_tiles // cores)
     bw = -(-k_tiles // cores)
@@ -7772,7 +7799,7 @@ def _pair_proj_linear(x, w, ckc, dtype, l1_out: bool = False,
         mm = pair_mm.matmul(x, w, bias, ckc, dtype)
         if mm is not None:
             return mm
-    cfg = _pair_proj_config(x, w, silu=silu)
+    cfg = _pair_proj_dram_config(x, w, silu)
     if cfg is not None:
         out = ttnn.linear(
             x, w, bias=bias, memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=dtype,
