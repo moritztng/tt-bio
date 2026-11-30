@@ -34,7 +34,7 @@ UPSTREAM = Path(os.environ.get("DFD_UPSTREAM", str(Path.home() / "scratch/dfd/up
 #: The gate's complexes. Chosen off the 85 `dfd-eval-ship` graded, spanning ligand size with one
 #: past 6 rotatable bonds, and none of the four complexes whose score head overflows (7AVI_S2Q,
 #: 7TBU_S3P, 7X5N_5M5, 7ZCC_OGA) or of the two the neighbour cap splits (7F8T_FAD, 8AEU_M0L).
-COMPLEXES = ("7BJJ_TVW", "7NUT_GLP", "7NB4_U6Q")   # 10, 16, 31 heavy atoms; 0, 3, 7 rot. bonds
+COMPLEXES = ("7BJJ_TVW", "7NB4_U6Q")   # 10 and 31 heavy atoms; 0 and 7 rotatable bonds
 SEEDS = (42, 43)
 
 #: A complex is only usable in the gate if upstream's two seeds land in the same pocket. When they

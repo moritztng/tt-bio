@@ -1,0 +1,29 @@
+{
+  "source": "upstream DiffDock-L, unmodified inference.py, default_inference_args.yaml",
+  "host": "pc CPU, venv-ref (fp32 torch, no TF32 path on CPU)",
+  "recipe": {
+    "inference_steps": 20,
+    "actual_steps": 19,
+    "samples_per_complex": 10,
+    "confidence": true
+  },
+  "seeds": [
+    42,
+    43
+  ],
+  "metric": "spyrmsd symmetry-corrected heavy-atom RMSD, no minimisation; crystal RMSD is the minimum over every conformer in <id>_ligands.sdf",
+  "complexes": {
+    "7BJJ_TVW": {
+      "heavy_atoms": 10,
+      "upstream_rank1_crystal_A": 0.52,
+      "upstream_seed_floor_A": 2.7259,
+      "pose": "7BJJ_TVW/upstream_seed42_rank1.sdf"
+    },
+    "7NB4_U6Q": {
+      "heavy_atoms": 31,
+      "upstream_rank1_crystal_A": 3.4833,
+      "upstream_seed_floor_A": 2.5629,
+      "pose": "7NB4_U6Q/upstream_seed42_rank1.sdf"
+    }
+  }
+}
