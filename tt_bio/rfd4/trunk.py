@@ -811,7 +811,10 @@ NORMAL_LEVERS = frozenset({"trimul_t1", "pair_mm", "pair_mm_tr", "transition_b8"
                            "trimul_bres", "trimul_bres_hifi2", "pair_bf16z",
                            "pair_tail_cm", "trimul_t1b8", "pair_batch", "pair_block_hifi2",
                            "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
-                           "tok_recycle_mm", "dit_sigf32", "tok_w8", "mask_at_mix", "trimul_sig6"})
+                           "tok_recycle_mm", "dit_sigf32", "tok_w8", "mask_at_mix", "trimul_sig6", "pair_recycle"})
+#: `pair_recycle` (graded on Wormhole below) on Blackhole: 512 tokens on one card, the default set with and without it,
+#: 32 designs a side: binder grade PASS (Rg KS p 1.00), 20.75-20.83 -> 20.49 s a design at 1200-1206 MHz, 1.013x
+#: (state/rfn/GRADE2.md 11).
 #: `--fast` on Blackhole runs the same set: its two extra levers were graded into the default (bet 23).
 FAST_LEVERS = NORMAL_LEVERS
 #: Wormhole `--fast` adds `mask_at_mix_z8`. At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
@@ -820,10 +823,9 @@ FAST_LEVERS = NORMAL_LEVERS
 #: ratio 0.236 against the 0.5 kill line, no oracle-free column failed; with the 35-seed 620-token grade above it
 #: clears the fast bar. It fails the normal trunk parity suite (above), so normal does not take it, and Blackhole
 #: is ungraded (state/spd-m-rfd4.md).
-#: `pair_recycle` (also in Wormhole normal, below) runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip
-#: at 1000 MHz, 25.37 -> 25.08 s a design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a
-#: side at both (state/rfn/GRADE2.md 7).
-WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8", "pair_recycle"}
+#: `pair_recycle` runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip at 1000 MHz, 25.37 -> 25.08 s a
+#: design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a side at both (state/rfn/GRADE2.md 7).
+WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
 #: Wormhole normal adds two pair-stream fusions. `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`:
 #: the pair transition also computes the next group's pair biases from the z it writes (Wormhole only, its 32 B
@@ -852,9 +854,9 @@ WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8", "pair_recycle"}
 #: program. Not bit-identical: nothing is rounded before the add. Graded as a stack with `trimul_t1b8_near`, 336
 #: tokens, 32 designs a side: binder grade PASS at batch 1 and batch 4. Same chip at 1000 MHz, both levers: 25.29 ->
 #: 24.89 s a design at batch 1, 21.43-21.62 -> 19.95-20.17 at batch 4 in four pairs (state/rfn/GRADE2.md 7, 9).
-#: Blackhole is unmeasured.
+#: It is in `NORMAL_LEVERS`, so every set here carries it.
 WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig",
-                                    "trimul_t1b8_near", "pair_recycle"}
+                                    "trimul_t1b8_near"}
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
