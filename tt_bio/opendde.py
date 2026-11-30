@@ -697,7 +697,10 @@ BH_S15B = frozenset({"dit_kv_res"})
 # S16, graded as one stack on top of S15b. dit_lean moves the digest (CA RMSD 0.075 A median, 0.139 max at 512 against
 # the 0.60 A bar): the token DiT's DRAM-bound projections on blocks that re-read less, -1.65 s a fold at 512 (one ABBA,
 # 1206-1218 MHz). Its block wins over dit_gres_n3's at every site, so that lever stays off.
-BH_S16 = frozenset({"dit_lean"})
+# triatt_sdpa_tail moves the digest too (CA RMSD 0.09 A median, 1.04 max at 512, seed floor 1.84): triangle attention's
+# SDPA, gated out-projection and residual add in one program up to 512 tokens, -1.44 s a fold at 512 (ABBA,
+# 1200-1206 MHz). Above 512 the S15 site (pack grid + streaming SDPA) serves unchanged.
+BH_S16 = frozenset({"dit_lean", "triatt_sdpa_tail"})
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"})
                     | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"}
