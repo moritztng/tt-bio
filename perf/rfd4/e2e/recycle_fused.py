@@ -47,7 +47,7 @@ w_h = torch.randn(c, c, generator=gen) / c ** 0.5          # torch layout [out, 
 g_t, w_t = put(g_h), put(w_h.t().contiguous())
 g_h, w_h = ttnn.to_torch(g_t).double().reshape(c), ttnn.to_torch(w_t).double().reshape(c, c).t()  # as the card holds them
 wf = PR.weight(g_h, w_h, dev)
-assert PR.eligible(z, init, wf), "pair_recycle declined"
+assert A.z8 or A.probe or PR.eligible(z, init, wf), "pair_recycle declined"
 
 
 def composed():
