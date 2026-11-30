@@ -915,7 +915,7 @@ _FAST_MODE = False
 #   pair_bias_fuse  with pair_bias_rms: the pair transition (`pair_relu`) also computes the next blocks' pair biases from
 #                   the z' it writes (`pb`), so the bias call's read of z' goes. Off by default, ungraded.
 #   pair_recycle    RFD4's recycled pair input (RMSNorm of the last z, the projection, the add into z_init rounded to
-#                   even) as one `pair_recycle` program on a bfloat16 pair stream. Not bit-identical to the three it
+#                   even) as one `pair_recycle` program on a bfloat16 or bfloat8_b pair stream. Not bit-identical to the three it
 #                   replaces: the norm follows the projection and neither is rounded before the add. Ungraded.
 #   apb_sdpa        the accurate-softmax token attention (Protenix-v2's pairformer and confidence head) as one fp32
 #                   `_sdpa32` program instead of matmul, the fp32 softmax chain and matmul. Closer to float64 than the chain.
