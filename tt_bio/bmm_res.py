@@ -159,7 +159,7 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0] * 2,
-                                   defines=[("BRES_NO_A", "1")] if abl & 4 else [], config=ttnn.ReaderConfigDescriptor())
+                                   defines=[("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8), config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=wct, runtime_args=wr, common_runtime_args=[0],
                                    defines=([("BRES_NO_WRITE", "1")] if abl & 2 else []) + ([("BRES_ROT", "1")] if rot else []),
@@ -189,7 +189,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
     `max_cores` caps the channel split (0 = the whole grid) and `depth` forces b's channel depth; both are bench
     knobs that move scheduling, never a number, and so is `split` (see `_plan`). `b8` (None: BRES_B8) rounds a bf16 b
     to bfp8 in L1 where that plans fewer column blocks than bf16 does, and changes the result as that rounding does. `abl` is a bench-only stage mask that does change the result:
-    1 skips the matmuls, 2 the output writes, 4 the reads of a (time attribution, af2_trimul_bmm_sweep --abl).
+    1 skips the matmuls, 2 the output writes, 4 the reads of a, 8 the reads of b (time attribution, af2_trimul_bmm_sweep --abl,
+    perf/rfd4/whbytes/bres_stage.py).
     `rot` (bool, or a callable asked with the allocated output) writes the output page-rotated (module doc).
     `out_dtype` bfloat8_b packs the fp32 dest straight to bfp8 (`trimul_x8`, `pair_x8`).
     """
