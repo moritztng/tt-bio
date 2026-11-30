@@ -16,6 +16,8 @@
 #   mainb4 tb2938a23b2        "--batch 4"                 main itself after the fix landed
 #   wstack   t59322df176      "--batch 4 --lane-width 1"  the Wormhole default candidate (L1 + fix +
 #   wstackb4 t59322df176      "--batch 4"                 trimul_t1_fgmask + trimul_t2_psig in the set)
+#   main2    t3a0c4e0b18      "--batch 4 --lane-width 1"  main with the stack landed
+#   main2b4  t3a0c4e0b18      "--batch 4"
 # ROW names the dir under ~/spd and the queue prefix. A cell is idempotent: it exits 0 on `done`
 # and otherwise starts from an empty out dir, because a JapanFold recall can stop a run between
 # staging a CIF and linking it, and the requeued run then dies on the leftover (mfx-b, 11-30).
