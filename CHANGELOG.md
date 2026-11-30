@@ -107,6 +107,9 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   previous default on Blackhole for the same seed.
 
 ### Fixed
+- **RFD4-Proteina tears down its CIF writer pool on every exit.** A crashed or timed-out `rfd4.design()` run
+  could leave the CIF writer pool and its forkserver alive behind it. `rfd4.design()` now shuts both down on
+  normal return, exception and SIGTERM. Design outputs are unchanged.
 - **`tt-bio design --model rfd4` into a directory that already holds the design stops before designing.** The
   writer never overwrites a design, so a re-run on one card spent the whole design and then died at the write
   with `FileExistsError`. The run is now refused first, with the file named; `rfd4.design()` raises the same
