@@ -54,9 +54,12 @@ for a free card read busy cards as free.
 A blocked card (blocked(): a fleet cardblock ~/.coworker/state/cardblock-<box>-<node> or the feed's ~/spd/locks/chipN.BAD)
 takes no new booking: `add` refuses it (rc 3), `next` prints now, `active` prints blocked:<marker>. Recovery uses the same
 marker (scripts/chip_recover.py in the coworker repo: a dirty chip, its draining p300 sibling, a fenced slot), so a chip
-comes back to every booker at the moment its block is renamed. `take` (a release leg already holding the card flock) only
-warns. Why: on 11-15 a fold booked qb2 chip 3 through `add` while cardblock-qb2-3 (fault since 11-12) stood, and
-hung 30 min; the block was visible only to fleet.sh.
+comes back to every booker at the moment its block is renamed. A cardblock line `allow: PREFIX` scopes the block:
+an owner whose name starts with PREFIX (`add OWNER`, `--except OWNER`) books the card as if unblocked, everyone else stays
+off. Why: on 11-30 qb1's hold was released to one grade campaign in prose only and its lanes could never book.
+`active` still names an allowed owner behind the marker. `take` (a release leg already holding the card flock) only
+warns. Why: on 11-15 a fold booked qb2 chip 3 through `add` while cardblock-qb2-3 (fault since 11-12) stood, and hung
+30 min; the block was visible only to fleet.sh.
 """
 import fcntl
 import glob
@@ -131,12 +134,13 @@ def nodes():
         return []
 
 
-def blocked(card):
-    """Why `card` must take no new work (the marker's name), or None. The one availability check of the box."""
+def blocked(card, owner=None):
+    """Why `card` takes no new work from `owner` (the marker's name), or None. The one availability check of the box."""
     ns = nodes()
     node = ns[card] if card < len(ns) else str(card)
     for f in ("%s/cardblock-%s-%s" % (BLOCKS, BOX, node), "%s/chip%d.BAD" % (BAD, card)):
-        if os.path.isfile(f):
+        if os.path.isfile(f) and not (owner and "cardblock" in f and any(
+                owner.startswith(p) for p in re.findall(r"^#?\s*allow:\s*(\S+)", open(f).read(), re.M))):
             return os.path.basename(f)
     return None
 
@@ -284,7 +288,7 @@ def main(a):
         opt = lambda k: a[a.index(k) + 1] if k in a else None
         if a[0] == "add":
             owner, cards, dur = a[1], {int(c) for c in a[2].split(",")}, int(a[3])
-            why = {c: b for c in sorted(cards) if (b := blocked(c))}
+            why = {c: b for c in sorted(cards) if (b := blocked(c, owner))}
             if why:
                 print(" ".join("card %d blocked: %s" % kv for kv in why.items()), file=sys.stderr)
                 return 3
@@ -307,10 +311,11 @@ def main(a):
         elif a[0] in ("next", "active"):
             c, x = int(a[1]), opt("--except")
             if a[0] == "next":
-                print(now if blocked(c) or "--pull" in a and pull(rows, c, now, x) else
+                print(now if blocked(c, x) or "--pull" in a and pull(rows, c, now, x) else
                       min([r[0] for r in rows if c in r[3] and r[2] != x], default=NEVER))
             else:
-                on = ["blocked:" + blocked(c)] if blocked(c) else holders(rows, c, now, x)
+                b = blocked(c, x)   # a scoped block still names the allowed owners that hold the card
+                on = (["blocked:" + b] if b else []) + [h for h in holders(rows, c, now, x) if not blocked(c, h)]
                 print(" ".join(on))
                 return 0 if on else 1
         elif a[0] == "list":
