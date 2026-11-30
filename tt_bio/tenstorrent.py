@@ -4299,11 +4299,11 @@ def _tri_att_fused_large_s(q, k, v, bias, scale: float, ckc=None, gate=None, row
             and q_len > _triatt_sdpa._Q_SPLIT_MAX_S):
         return None
     cores = COMPUTE_GRID_MAIN[0] * COMPUTE_GRID_MAIN[1]
-    for q_chunk, k_chunk in _triatt_sdpa.fused_pairs(
+    for q_chunk, k_chunk, pad in _triatt_sdpa.large_s_pairs(
             q_len, int(q.shape[1]), int(q.shape[3]), cores, bias.dtype,
             arch="wormhole" if is_wormhole() else "blackhole"):
         o = _triatt_sdpa.sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=ckc,
-                              q_split_cap=0, gate=gate, rows=rows)
+                              q_split_cap=0, gate=gate, padded_mask=pad, rows=rows)
         if o is not None:
             SDPA_FUSED_LARGE_S_STATS[0] += 1
             return o, q_chunk, k_chunk
