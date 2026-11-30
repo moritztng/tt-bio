@@ -218,7 +218,11 @@ void kernel_main() {
         const uint32_t r = rows[i];
 #else
     for (uint32_t q = first; q < first + count; ++q) {
+#ifdef WS_PB_PAIR   // the writer's order: the two pair rows of a 64 B bias write are consecutive
+        const uint32_t r = (((q >> 1) / WS_PB_NT) * 2 + (q & 1)) * WS_PB_NT + (q >> 1) % WS_PB_NT;
+#else
         const uint32_t r = q;
+#endif
 #endif
         cb_reserve_back(cb_x, KT);
         w = get_write_ptr(cb_x);
