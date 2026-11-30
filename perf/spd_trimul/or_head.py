@@ -27,6 +27,9 @@ ap.add_argument("--dm", default="0,1,4,7")
 ap.add_argument("--depths", default="", help="outer_residual.DEPTH values (groups a core holds in flight), each timed "
                                               "at every --ddm value: depth<d>_dm<m>_ms")
 ap.add_argument("--ddm", default="0")
+ap.add_argument("--wfl", type=int, default=0, metavar="ROUNDS",
+                help="ROUNDS of [barrier, flush] (outer_residual.WRITE_FLUSH) at DM 0, with and without statistics, "
+                     "and whether the two write the same tensors")
 ap.add_argument("--stock", action="store_true", help="ttnn.clone of z beside it: a stock op moving the same bytes")
 ap.add_argument("--stats", action="store_true")
 ap.add_argument("--sdm", default="", help="DM values timed on the stats producer too (stats_dm<d>_ms), e.g. 8,16,24")
@@ -85,6 +88,30 @@ for n in (int(v) for v in A.ns.split(",")):
             for t in outs:
                 ttnn.deallocate(t)
     OR.DM, OR.DEPTH = 0, 2
+    if A.wfl:
+        def run(stats):
+            r = OR.outer_residual(z, pi, pj, stats_eps=A.eps if stats else None)
+            assert r is not None, "outer_residual declined"
+            return [r[0]] + ([r[2]] if stats else [])
+
+        def once(stats):
+            for t in run(stats):
+                ttnn.deallocate(t)
+        for stats in (False, True):
+            tag, ms, host = "wfl_stats" if stats else "wfl", {0: [], 1: []}, {}
+            for _ in range(A.wfl):
+                for on in (0, 1):
+                    OR.WRITE_FLUSH = bool(on)
+                    ms[on].append(timed(lambda: once(stats), A.reps))
+            for on in (0, 1):
+                OR.WRITE_FLUSH = bool(on)
+                r = run(stats)
+                host[on] = [ttnn.to_torch(t) for t in r]
+                for t in r:
+                    ttnn.deallocate(t)
+                rec[f"{tag}{on}_ms"] = ms[on]
+            rec[f"{tag}_equal"] = all(bool(torch.equal(a, b)) for a, b in zip(host[0], host[1]))
+        OR.WRITE_FLUSH = False
     if A.stock:
         outs = []
 

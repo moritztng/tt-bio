@@ -54,15 +54,16 @@ def eligible(z, init, wt) -> bool:
     return zs[2] % 32 == 0 and zs[3] % 32 == 0 and ws[-2:] == [zs[3], zs[3]] and _l1(zs[3] // 32) <= _L1_BUDGET
 
 
-def pair_recycle(z, init, wt, eps, fidelity=ttnn.MathFidelity.HiFi4):
-    """`init + rms0(z) @ W'` rounded once into a new tensor of z's dtype and shape. Check `eligible` first."""
+def pair_recycle(z, init, wt, eps, fidelity=ttnn.MathFidelity.HiFi4, out_dtype=None):
+    """`init + rms0(z) @ W'` rounded once into a new tensor shaped like z, in z's dtype unless `out_dtype` (bfloat16 or
+    bfloat8_b) says otherwise. Check `eligible` first."""
     device = z.device()
     B, rows, n, c = (int(d) for d in z.padded_shape)
     kt, nt = c // 32, n // 32
-    zd, idt = z.dtype, init.dtype
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, rows, n, c]), zd, ttnn.TILE_LAYOUT, device,
+    zd, idt, od = z.dtype, init.dtype, out_dtype or z.dtype
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, rows, n, c]), od, ttnn.TILE_LAYOUT, device,
                                          ttnn.DRAM_MEMORY_CONFIG)
-    key = (device.id(), B, rows, n, c, float(eps), fidelity, zd, idt)
+    key = (device.id(), B, rows, n, c, float(eps), fidelity, zd, idt, od)
     if key not in _CACHE:
         g = device.compute_with_storage_grid_size()
         units = B * rows * nt
@@ -74,7 +75,7 @@ def pair_recycle(z, init, wt, eps, fidelity=ttnn.MathFidelity.HiFi4):
             return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=grid, format_descriptors=[fmt])
 
         cbs = [cb(W_CB, kt * kt), cb(Z_CB, _DEPTH * kt, zd), cb(ONE_CB, 1), cb(I_CB, _DEPTH * kt, idt), cb(SQ_CB, kt),
-               cb(S_CB, 1, ttnn.float32), cb(OUT_CB, _DEPTH * kt, zd)]
+               cb(S_CB, 1, ttnn.float32), cb(OUT_CB, _DEPTH * kt, od)]
         rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         first = 0
         for group, per in ((cg1, work1), (cg2, work2)):
@@ -100,7 +101,7 @@ def pair_recycle(z, init, wt, eps, fidelity=ttnn.MathFidelity.HiFi4):
                                        common_runtime_args=[0], config=ttnn.WriterConfigDescriptor())
         compute = ttnn.KernelDescriptor(kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid,
                                         compile_time_args=[kt, bits(1.0 / c), bits(float(eps))], runtime_args=cp,
-                                        defines=[("PR_RNE", str(int(zd == ttnn.bfloat16)))], config=cfg)
+                                        defines=[("PR_RNE", str(int(od == ttnn.bfloat16)))], config=cfg)
         _CACHE[key] = [reader, writer, compute], cbs
     kernels, cbs = _CACHE[key]
     kernels[0].common_runtime_args = [z.buffer_address(), init.buffer_address(), wt.buffer_address()]

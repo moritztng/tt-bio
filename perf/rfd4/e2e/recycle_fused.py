@@ -21,6 +21,8 @@ ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--mu", type=float, default=3.0, help="per-(i, j) offset of z in std units, as real pair rows have")
 ap.add_argument("--z8", action="store_true", help="the bfloat8_b pair stream (`pair_bfp8z`): z, init and the sum "
                                                   "bfp8, against rms_norm, the projection and ttnn.add(dtype=bfp8)")
+ap.add_argument("--probe", action="store_true", help="no timing: the fused program at every mix of bf16 / bfp8 for z, "
+                                                     "init and the output, each against float64 (which format breaks)")
 ap.add_argument("--out")
 A = ap.parse_args()
 
@@ -77,6 +79,31 @@ def timed(f):
     return ms
 
 
+if A.probe:
+    rec = {"n": n, "c": c, "probe": {}}
+    zt = torch.randn(1, n, n, c, generator=gen) + A.mu * torch.randn(1, n, n, 1, generator=gen)
+    it = torch.randn(1, n, n, c, generator=gen)
+    dts = {"16": ttnn.bfloat16, "8": ttnn.bfloat8_b}
+    for fz in dts:
+        for fi in dts:
+            zz = ttnn.from_torch(zt, dtype=dts[fz], layout=ttnn.TILE_LAYOUT, device=dev)
+            ii = ttnn.from_torch(it, dtype=dts[fi], layout=ttnn.TILE_LAYOUT, device=dev)
+            zh, ih = ttnn.to_torch(zz).double(), ttnn.to_torch(ii).double()
+            u = (zh * (zh.pow(2).mean(-1, keepdim=True) + TR.EPS).rsqrt() * g_h) @ w_h.t()
+            for fo in dts:
+                o = PR.pair_recycle(zz, ii, wf, TR.EPS, out_dtype=dts[fo])
+                oh = ttnn.to_torch(o).double()
+                ttnn.deallocate(o)
+                rec["probe"][f"z{fz}_i{fi}_o{fo}"] = [float(((oh - ih - u).pow(2).mean() / u.pow(2).mean()).sqrt()),
+                                                      bool(torch.isfinite(oh).all())]
+            ttnn.deallocate(zz)
+            ttnn.deallocate(ii)
+    line = json.dumps(rec)
+    print(line, flush=True)
+    if A.out:
+        with open(A.out, "a") as fh:
+            fh.write(line + "\n")
+    sys.exit(0)
 zd, idd = ttnn.to_torch(z).double(), ttnn.to_torch(init).double()
 upd = (zd * (zd.pow(2).mean(-1, keepdim=True) + TR.EPS).rsqrt() * g_h) @ w_h.t()
 ref = idd + upd

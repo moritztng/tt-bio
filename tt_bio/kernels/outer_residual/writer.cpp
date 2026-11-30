@@ -16,6 +16,12 @@
 #ifndef OR_STATS
 #define OR_STATS 0
 #endif
+// OR_WFL (outer_residual.WRITE_FLUSH): a group's CB pages are released once its writes have left the core
+// (`noc_async_writes_flushed`), not once DRAM has acknowledged them, so a core's next group does not wait on the
+// DRAM's service of its last; one barrier ends the kernel. Same bytes to the same pages.
+#ifndef OR_WFL
+#define OR_WFL 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t GRAN = get_compile_time_arg_val(0);
@@ -64,7 +70,8 @@ void kernel_main() {
             rl += ls;
 #endif
         }
-        noc_async_write_barrier();
+        if constexpr (OR_WFL) noc_async_writes_flushed();
+        else noc_async_write_barrier();
 #if OR_STATS
         for (uint32_t k = 0; k < n; ++k) {
             const uint32_t w = p + k;
@@ -80,7 +87,8 @@ void kernel_main() {
                 page[32 + row] = r[at];
             }
             noc_async_write_page(((bj / NT) * N + (w / KT) % N) * NT + bj % NT, st, reinterpret_cast<uint32_t>(page));
-            noc_async_write_barrier();
+            if constexpr (OR_WFL) noc_async_writes_flushed();   // the staging page is rebuilt for the next row tile
+            else noc_async_write_barrier();
             cb_pop_front(cb_st, 2);
         }
 #endif
@@ -89,4 +97,5 @@ void kernel_main() {
         cb_pop_front(cb_lo, GRAN);
 #endif
     }
+    noc_async_write_barrier();
 }
