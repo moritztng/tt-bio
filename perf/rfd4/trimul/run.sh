@@ -14,6 +14,7 @@
 #           (abl 91), no sigmoid and no g / z reads (abl 16, dm 4), 512 / 384
 #   bmm     bmm_res at 512 x 256 channels, bfp8 a / b, HiFi2, plain and transpose_a: real, no matmul (1), no write (2)
 #   abN     paired traced trunk at N, RFD4's served set against the set plus trimul_t1_stats, 30 interleaved reps
+#   psigN   the same pair for trimul_t2_psig (the tail's gate sigmoid on the packer thread; needs wk/rfn-wh-tail in the tree)
 #   bash perf/rfd4/trimul/run.sh <chip> <outdir> [legs]      (run from a snapshot tree with .sha)
 set -u
 N=$1; R=$2; WT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -69,9 +70,9 @@ tail_no_sigmoid_no_gz trimul_tail.T2_ABL=16;trimul_tail.T2_DMABL=4
 both_compute_only trimul_tail.T1_ABL=112;trimul_tail.T2_DMABL=15
 CELLS
       ;;
-    ab*) n=${leg#ab}
+    ab*|psig*) n=${leg#ab}; n=${n#psig}; lever=trimul_t1_stats; [ $leg = psig$n ] && lever=trimul_t2_psig
       TT_BIO_TRACE_REGION_MB=512 timeout 900 $PY perf/rfd4/bfp8/stack_ab.py --weights $HOME/rfd4-bundle \
-        --out $R/$leg.json --n $n --reps 30 --base $B --levers +trimul_t1_stats ;;
+        --out $R/$leg.json --n $n --reps 30 --base $B --levers +$lever ;;
   esac > $R/$leg.log 2>&1
   stamp "$leg rc=$?"
 done
