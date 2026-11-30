@@ -26,3 +26,12 @@ def test_the_switch_leaves_the_pool_alone(monkeypatch):
     torch.set_num_threads(4)
     with runtime.serial_host():
         assert torch.get_num_threads() == 4
+
+
+def test_host_threads_caps_and_never_widens():
+    torch.set_num_threads(4)
+    with runtime.host_threads(2):
+        assert torch.get_num_threads() == 2
+    with runtime.host_threads(8):
+        assert torch.get_num_threads() == 4
+    assert torch.get_num_threads() == 4
