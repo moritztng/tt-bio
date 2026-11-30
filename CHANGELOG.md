@@ -10,7 +10,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   contraction fell back to `ttnn.matmul`; it now runs on the same L1-resident kernel a single design uses. Four
   336-token designs on one Wormhole chip at 1000 MHz take 23.3 s each instead of 30.1 s, so a batch of four is
   now cheaper per design than one alone (28.0 s). Batched designs can differ from 0.49.0's for the same seed;
-  single designs are unchanged.
+  single designs are unchanged. A batched call below 256 tokens on Wormhole can still hang until the next fix lands; single
+  designs and Blackhole are not affected.
 - **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
   value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
   on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
