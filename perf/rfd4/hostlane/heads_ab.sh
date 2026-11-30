@@ -22,7 +22,9 @@ book() {  # the chip of CARDS that is free first
   $BOOK add $OWNER "$best" "$1" --note "$NOTE" >/dev/null
 }
 leg() {  # leg NAME TREE SIZE BATCH LANE [run.py args]
-  local name=$1 tree=$2 size=$3 b=$4 lane=$5 need=720 S E CARD now rc; shift 5
+  # The window must cover the wait for the box's benchlock AND the leg's own 1000 s, or the leg starts
+  # unbooked on a chip somebody else has since booked (Bov256-1, 19:00Z 11-30).
+  local name=$1 tree=$2 size=$3 b=$4 lane=$5 need=1800 S E CARD now rc; shift 5
   while [ ! -e "$OUT/$name.done" ] && [ "$(date +%s)" -lt "$DEADLINE" ]; do
     read -r S E CARD < <(mine); now=$(date +%s)
     if [ -z "${S:-}" ] || [ $(( E - now )) -lt "$need" ]; then book $(( need + 120 )); read -r S E CARD < <(mine); stamp "$name booked chip $CARD $(date -u -d @"$S" +%H:%MZ)"; fi
@@ -30,7 +32,11 @@ leg() {  # leg NAME TREE SIZE BATCH LANE [run.py args]
     if $BOOK active "$CARD" --except $OWNER >/dev/null; then stamp "$name waits, chip $CARD taken"; sleep 60; continue; fi
     ( flock -n 9 || exit 75
       export TT_VISIBLE_DEVICES=$CARD TT_BIO_LEASE_CARDS=$CARD TT_BIO_LEASE_HOLDER=worker:rfn-bh-heads
-      export BENCHLOCK_MAXLOAD=$LOADMAX BENCHLOCK_WAIT_S=600 BENCHLOCK_LOAD_WAIT_S=60
+      export BENCHLOCK_MAXLOAD=$LOADMAX BENCHLOCK_LOAD_WAIT_S=60
+      # wait for the box only as long as the booking still leaves room for the run itself
+      export BENCHLOCK_WAIT_S=$(( E - $(date +%s) - 1050 ))
+      [ "$BENCHLOCK_WAIT_S" -gt 0 ] || exit 75
+      [ "$BENCHLOCK_WAIT_S" -gt 600 ] && export BENCHLOCK_WAIT_S=600
       cd "$tree" && PYTHONPATH=$tree "$BENCH" $OWNER -- timeout 1000 "$PY" perf/rfd4/fair/run.py --spec "$IN/pdl1-$size.yaml" \
         --weights "$W" --out "$OUT/$name" --part dev --shared-box --batch "$b" --lane-width "$lane" --batches "$BATCHES" \
         --max-attempts "$BATCHES" --max-foreign-cores 64 --quiet-timeout 0 --seed 2000 "$@" > "$OUT/$name.log" 2>&1 ) 9>"$HOME/spd_qb1_chip$CARD.lock"
