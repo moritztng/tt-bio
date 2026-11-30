@@ -39,7 +39,10 @@ def test_pk_at_an_untiled_length_equals_the_tile_path(L, M, monkeypatch):
     out = {}
     for path in ("tile", "pk"):
         monkeypatch.setattr(E, "_OPM_PATH", path)
-        out[path] = ttnn.to_torch(opm(m, recip)).float()
+        # The outer product adds into the pair; a zero pair reads the update back exactly.
+        pair = ttnn.from_torch(torch.zeros(1, L, L, 256), layout=ttnn.TILE_LAYOUT, device=dev, dtype=ttnn.bfloat16)
+        opm(m, pair, recip)
+        out[path] = ttnn.to_torch(pair).float()
     assert out["pk"].shape == out["tile"].shape == (1, L, L, 256)
     assert served, "tile_rows did not serve the pk path"
     assert torch.equal(out["pk"], out["tile"])
