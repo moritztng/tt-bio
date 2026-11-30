@@ -200,6 +200,17 @@ class DesignEngine:
                      else PairOnCard(self.glue.pair_split, self._device))
         self._weights = path
         self._encoder = None
+        #: The heads on the card where they would sit between trunk calls (`FlowNetwork.device_heads`).
+        #: Off until graded: float32 on the card is not the host's float32 bit for bit.
+        self.heads_on_card = False
+        self._device_heads = None
+
+    def _card_heads(self):
+        if self._device_heads is None:
+            from tt_bio.rfd4.heads import DeviceHeads
+
+            self._device_heads = DeviceHeads(self.glue, self._device)
+        return self._device_heads
 
     @property
     def encoder(self):
@@ -314,6 +325,8 @@ class DesignEngine:
                 self.trunk.counted = ran  # an abandoned trajectory produced nothing; the chunker reruns it whole
                 gc.collect()
         if out is None:
+            # No lanes: the host heads would sit between trunk calls, so they run on the card.
+            network.device_heads = self._card_heads() if self.heads_on_card else None
             if rng == "upstream":
                 torch.manual_seed(seed)
             chunked = _sampler.ChunkedNetwork(network, spec, max_parallel_samples=cap)
@@ -325,6 +338,7 @@ class DesignEngine:
                     start.nsteps or nsteps, out.trunk_passes, self.chunk_width,
                     f", from t={start.t}" if start.is_partial else "")
 
+        network.release()
         if self.pair is not None:
             # the design's constant pair projection, unless the next design of this input reuses it
             self.pair.release(keep=self.glue.pair_split.kept)
@@ -416,8 +430,8 @@ class _CardTrunk:
         return self.trunk.launch(s_init, z_init, conds, mask, self.device, pair=False,
                                  z_builder=self.pair)
 
-    def collect(self, pending):
-        return self.trunk.collect(pending)
+    def collect(self, pending, readout=None):
+        return self.trunk.collect(pending, readout)
 
 
 def preprocess(features: dict) -> dict:
