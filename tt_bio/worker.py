@@ -33,6 +33,7 @@ from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, ControllerClie
                                     HttpProgressQueue, diffusion_precision,
                                     run_config_hash)
 from tt_bio.envflags import env_flag
+from tt_bio import hostlane
 from tt_bio import ranking as rank
 from tt_bio.cache import EMPTY_MSA, cached, msa_cache_dir, msa_pinned, seq_hash, single_flight, staged
 from tt_bio.capabilities import check_capabilities
@@ -2725,7 +2726,7 @@ def run_worker_loop(
                 settle = _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
                 drain()                        # at most one finish in flight
                 if host_finish:
-                    pending = (job["id"], finisher.submit(settle))
+                    pending = (job["id"], finisher.submit(hostlane.beside(settle)))
                 else:
                     settle()
                 inflight = None

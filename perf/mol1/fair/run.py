@@ -144,6 +144,7 @@ def rounds(state, a, chip, cfg, job, out, coords, barrier, results, overlap):
     """The chip's folds, one per round. A streamed chip folds the way the worker loop serves back-to-back jobs: with
     ``overlap`` (the model finishes on the host: rank, structure files, confidence write-out) fold N's finish runs on
     one finisher thread while the chip folds N+1, at most one in flight. A fold's t1 is still its written output."""
+    from tt_bio import hostlane
     finisher, pending = ThreadPoolExecutor(1, thread_name_prefix="finish"), None
     for i in range(1 + (a.rounds if a.stream else a.max_attempts)):
         seed = a.seed + 1000 * a.chips.index(chip) + i
@@ -165,7 +166,7 @@ def rounds(state, a, chip, cfg, job, out, coords, barrier, results, overlap):
         settle = partial(_settle, results, finish, err, coords.get("c"),
                          {"chip": chip, "phase": "round", "round": i, "seed": seed, "t0": t0, "struct_dir": str(sdir),
                           "finish": "overlap" if overlap and i >= 1 else "inline"})
-        pending = finisher.submit(settle) if overlap and i >= 1 else settle()
+        pending = finisher.submit(hostlane.beside(settle)) if overlap and i >= 1 else settle()
     if pending is not None:
         pending.result()
 

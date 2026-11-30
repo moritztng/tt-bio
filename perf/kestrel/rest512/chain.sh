@@ -3,15 +3,16 @@
 #   1. stream of ON with thread stacks and lane timing: does each fold's finish land with its fold?
 #   2. stream of ZP (zpass tree + the fix) with triatt_sdpa_tail on: same question for zpass's late finish
 #   3. only if 1 passes: stream ABBA of BASE vs ON (base on on base)
-#   chain.sh CHIP ON ZP BASE SIZE:INPUT WINDOW_S  -> ~/conf/kestrel/wc-rest512/chain-<on>-c<chip>-<size>/
+#   chain.sh CHIP ON ZP BASE SIZE:INPUT WINDOW_S [MAX_LATE_S]  ->  (ZP "-" skips read 2; read 3 runs when read 1 is
+#   at most MAX_LATE_S late, default 5) ~/conf/kestrel/wc-rest512/chain-<on>-c<chip>-<size>/
 # Waits for its book.py window and the chip lock, never starts on a cardblocked chip, drops the booking at the end.
 set -u
-C=$1 ON=$2 ZP=$3 BASE=$4 SZ=${5%%:*} IN=${5#*:} WIN=$6
+C=$1 ON=$2 ZP=$3 BASE=$4 SZ=${5%%:*} IN=${5#*:} WIN=$6 MAXLATE=${7:-5}
 K=/home/ttuser/conf/kestrel; W=$K/wc-rest512; O=$W/chain-$ON-c$C-$SZ
 PY=$K/ttbio-venv/bin/python; CK=$K/drop/opendde_v2_rc_bf16.pt; OWNER=kestrel-wc-rest512
 export TT_BIO_KESTREL_CONFORMERS=$K/fair/ccd_table.npz
 mkdir -p "$O"; exec >> "$O/chain.log" 2>&1
-for s in $ON $ZP $BASE; do
+for s in $ON ${ZP#-} $BASE; do
   [ -d "$W/src-$s" ] || { mkdir -p "$W/src-$s" && git --git-dir=/home/ttuser/conf-git/tt-bio-kestrel.git archive "$s" | tar -x -C "$W/src-$s" && echo "$s" > "$W/src-$s/.sha"; } || { echo "no tree $s"; exit 2; }
 done
 HOOK=$W/src-$ON/perf/kestrel/rest512/stacks
@@ -47,9 +48,11 @@ PY
 }
 stream diag $ON 4 "$HOOK"
 LATE=$(late diag); echo "diag finish late by ${LATE:-unread} s"
-TT_BIO_LEVERS=normal+triatt_sdpa_tail stream zp $ZP 4 "$HOOK"
-echo "zp finish late by $(late zp) s"
-if python3 -c "import sys; sys.exit(0 if float('${LATE:-99}') <= 5 else 1)"; then
+if [ "$ZP" != - ]; then
+  TT_BIO_LEVERS=normal+triatt_sdpa_tail stream zp $ZP 4 "$HOOK"
+  echo "zp finish late by $(late zp) s"
+fi
+if python3 -c "import sys; sys.exit(0 if float('${LATE:-999}') <= $MAXLATE else 1)"; then
   i=0
   for arm in base on on base; do
     i=$((i+1)); T=$ON; [ $arm = base ] && T=$BASE
