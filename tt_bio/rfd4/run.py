@@ -100,6 +100,20 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
     inputs = resolve_inputs(spec, out_dir / "inputs", only=only, validate=validate,
                             annotated_cif=annotated_cif)
 
+    total = num_designs if total_designs is None else int(total_designs)
+    suffixes = [""] if total == 1 else [f"_{first_index + row}" for row in range(num_designs)]
+
+    def design_paths(design_input):
+        return [out_dir / f"{design_input.example_id}{x}_generated.cif" for x in suffixes]
+
+    # write_design never overwrites, so a file in the way is refused here, before the card runs the design.
+    taken = [p for design_input in inputs for p in design_paths(design_input) if p.exists()]
+    if taken:
+        raise FileExistsError(
+            f"{taken[0]} already exists" + (f" (and {len(taken) - 1} more of this run's designs)"
+                                            if len(taken) > 1 else "")
+            + "; a design is never overwritten. Move it, or give another output directory.")
+
     loaded = {k: v for k, v in (("recipe", recipe), ("adapter", adapter), ("tsr_k", tsr_k))
               if v is not None}
     engine = engine if engine is not None else get_engine(**loaded)
@@ -119,10 +133,7 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
         start_writer(num_designs)  # its start-up runs while the card designs
         output = engine.design(features, num_designs=num_designs, nsteps=nsteps, seed=seed,
                                first=first_index, **steering, **sampling)
-        total = num_designs if total_designs is None else int(total_designs)
-        suffixes = [""] if total == 1 else [f"_{first_index + row}" for row in range(num_designs)]
-        paths = write_designs(output, features, atom_array,
-                              [out_dir / f"{design_input.example_id}{x}_generated.cif" for x in suffixes])
+        paths = write_designs(output, features, atom_array, design_paths(design_input))
         for row, (suffix, path) in enumerate(zip(suffixes, paths)):
             if on_write is not None:
                 on_write(path)
