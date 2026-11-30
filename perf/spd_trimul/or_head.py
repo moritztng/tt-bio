@@ -25,6 +25,7 @@ ap.add_argument("--c", type=int, default=384)
 ap.add_argument("--reps", type=int, default=30)
 ap.add_argument("--dm", default="0,1,4,7")
 ap.add_argument("--stats", action="store_true")
+ap.add_argument("--sdm", default="", help="DM values timed on the stats producer too (stats_dm<d>_ms), e.g. 8,16,24")
 ap.add_argument("--eps", type=float, default=1e-5)
 ap.add_argument("--mu", type=float, default=3.0)
 ap.add_argument("--out")
@@ -82,6 +83,14 @@ for n in (int(v) for v in A.ns.split(",")):
                 o = outs.pop(0)
                 ttnn.deallocate(o[0]); ttnn.deallocate(o[2])
         rec["stats_ms"] = timed(g, A.reps)
+        for d in (int(v) for v in A.sdm.split(",") if v):   # the producer with one stage's core stores skipped
+            OR.DM = d
+            rec[f"stats_dm{d}_ms"] = timed(g, A.reps)
+            while outs:
+                o = outs.pop(0)
+                ttnn.deallocate(o[0]); ttnn.deallocate(o[2])
+        OR.DM = 0
+        rec["stats_ms_again"] = timed(g, A.reps)
         zo, _, st = outs.pop()
         x = ttnn.to_torch(zo).double().reshape(n, n, A.c)                  # [i, j, c], the bf16 z T1 reads
         s = ttnn.to_torch(st).double().reshape(n, n // 32, 64)              # [i, jt, 32 means | 32 rstd]

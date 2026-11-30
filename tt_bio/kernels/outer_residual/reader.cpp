@@ -10,8 +10,10 @@
 // pi, pj4 addresses. Per-core: first work item, count.
 #include "api/dataflow/dataflow_api.h"
 
+// Bench knob outer_residual.DM (0 in every model path): 1 skip z reads, 2 skip pj4 reads, 4 skip writes (writer),
+// 8 skip the OR_PJT row copy, 16 skip the OR_STATS page build (writer).
 #ifndef OR_DM
-#define OR_DM 0   // bench knob outer_residual.DM: 1 skip z reads, 2 skip pj4 reads, 4 skip writes (writer)
+#define OR_DM 0
 #endif
 // OR_PJT (outer_residual.PJ_TILES): pj comes as [B, n, C] tiles, as pi. The reader keeps the KT tiles of the current 32 rows
 // i in c_3, read once per 32 rows, and copies row i into each slot's row 0 by core stores instead of two 64 B DRAM reads
@@ -100,7 +102,7 @@ void kernel_main() {
                 }
                 noc_async_read_barrier();
             }
-            {
+            if constexpr (!(OR_DM & 8)) {
                 const uint32_t r = bi % 32;
                 const uint32_t src = pt + ct * bs + (r >> 4) * 2 * FACE + (r & 15) * PROW;
                 volatile tt_l1_ptr uint32_t* s0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
