@@ -62,7 +62,7 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     # trimul_x8 failed Wormhole's normal bar alone (gx8en); with pair_x8t it passes both bars there (gs).
     assert all((n in s) is wormhole for s in (fast_set, normal_set) for n in ("trimul_x8", "pair_x8t"))
     # The T1/T2 trimul stack passed both bars on Blackhole (bt1g, bt1ng) and loses time on Wormhole.
-    t12 = ("trimul_t1", "trimul_t1_c256", "trimul_t1w8", "trimul_t1_2g", "trimul_t2", "trimul_t2cm")
+    t12 = ("trimul_t1", "trimul_t1_c256", "trimul_t1w8", "trimul_t2", "trimul_t2cm")
     assert all((n in s) is not wormhole for s in (fast_set, normal_set) for n in t12)
     # trimul_t1g8 rides T1 on Blackhole and passed only the fast bar (t1gfg, t1gng).
     assert ("trimul_t1g8" in fast_set) is not wormhole and "trimul_t1g8" not in normal_set

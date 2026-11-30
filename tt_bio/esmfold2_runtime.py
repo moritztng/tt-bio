@@ -1671,7 +1671,7 @@ LM_COMBINE = env_flag("TT_BIO_ESMFOLD2_LM_COMBINE", None)
 # ESMFold2 30.36 -> 29.24 s, ESMFold2-Fast 18.25 -> 17.65 s (1000 MHz, wbx).
 LEVERS_NORMAL = ("normal-trunk_hifi3+trimul_gin+trimul_t2g+trimul_gin_hifi2"
                  "+ef2_bit_draw+ef2_pair_init+ef2_relpos_lookup+ef2_atom_ffn_split+trimul_bres+transition_ws+ws_resid"
-                 "+trimul_t1+trimul_t1_c256+trimul_t1w8+trimul_t1_2g+trimul_t1_psig+trimul_t2+trimul_t2cm+ws_ln_resid+dit_qkvf+ef2_opm_proj")
+                 "+trimul_t1+trimul_t1_c256+trimul_t1w8+trimul_t1_psig+trimul_t2+trimul_t2cm+ws_ln_resid+dit_qkvf+ef2_opm_proj")
 # ws_ln_resid (described above _BH_ONLY) passes the normal bar on Blackhole against the set without it, 11 complexes x
 # 4 seeds, 44 paired folds per model (qb2, bwlng): ESMFold2 CA-lDDT +0.0034 [+0.0006, +0.0065], top-pose median 0.41 A
 # vs 1.17 A seed floor, docking 31 -> 31 of 44; ESMFold2-Fast +0.0011 [+0.0002, +0.0022], 0.89 A vs 1.50 A, 24 -> 24.
@@ -1735,7 +1735,7 @@ LEVERS_NORMAL = ("normal-trunk_hifi3+trimul_gin+trimul_t2g+trimul_gin_hifi2"
 # ESMFold2-Fast 9.56 -> 9.31 s. Wormhole loses 2.4 s with them, so it drops them (_BH_ONLY).
 LEVERS_FAST = ("normal+trimul_b8in+transition_ws+trimul_gin+trimul_t2g+trimul_gin_hifi2+ws_resid+ws_lofi"
                "+ef2_bit_draw+ef2_pair_init+ef2_lm_combine+ef2_relpos_lookup+ef2_atom_ffn_split"
-               "+trimul_t1+trimul_t1_c256+trimul_t2+trimul_t2cm+trimul_bres+trimul_t1w8+trimul_t1_2g+trimul_t1_psig+dit_qkvf+ws_ln_resid+ef2_msa_ffn+ef2_opm_proj+trimul_t1g8")
+               "+trimul_t1+trimul_t1_c256+trimul_t2+trimul_t2cm+trimul_bres+trimul_t1w8+trimul_t1_psig+dit_qkvf+ws_ln_resid+ef2_msa_ffn+ef2_opm_proj+trimul_t1g8")
 # ef2_msa_ffn runs the MSA encoder's two transitions a block through the trunk's pair SwiGLU kernel with the residual
 # folded in (SwiGLUFFN.residual), wherever its row block serves; it pays only when the encoder runs every recycle (MSA
 # deeper than max_depth 1024). In-process A/B, 4096-row MSA, repeat 3: p150a at ~1300 MHz (fab2) ESMFold2 --fast 512 aa
@@ -1757,7 +1757,7 @@ LEVERS_FAST = ("normal+trimul_b8in+transition_ws+trimul_gin+trimul_t2g+trimul_gi
 # both models fold 1024 and ESMFold2 1536 with it. Same chip, 512 aa, 1000 MHz: ESMFold2 34.0 -> 32.5 s, ESMFold2-Fast
 # 21.8 -> 20.1 s (wpi). Its normal-bar grade on Wormhole is above _WH_NORMAL_EXTRA.
 # trimul_t1w8 holds T1's resident weights bfp8, so c_z 256 runs in one launch and reads the pair once instead of per
-# 128-channel half; trimul_t1_2g lets T1 hold 2 GiB of outputs, so it serves c_z 256 up to ~1152 tokens instead of
+# 128-channel half; T1's DRAM-share cap (was trimul_t1_2g) lets it serve c_z 256 up to ~1152 tokens instead of
 # declining above ~900. In-process A/B on the Blackhole --fast set, repeat 4, p150a at 1350 MHz, T1 served in both arms
 # (bt1w): t1w8 ESMFold2 512 aa 13.63 -> 12.59 s, ESMFold2-Fast 512 aa 8.75 -> 8.00 s (4 of 4 rounds faster each);
 # t1_2g ESMFold2-Fast 1024 aa 30.06 -> 29.54 s, no-op at 512.
@@ -1792,7 +1792,7 @@ LEVERS_FAST = ("normal+trimul_b8in+transition_ws+trimul_gin+trimul_t2g+trimul_gi
 # median 0.94 A vs 1.60 A seed floor). Normal bar (t1gng, 44 paired folds per model): ESMFold2 passes (top-pose median
 # 0.50 A vs 1.60 A seed floor, docking 33 -> 31), ESMFold2-Fast fails (CA-lDDT -0.0011, CI [-0.0023, -0.0001] excludes 0).
 # Both models fold under one set per mode, so it is fast-only.
-_BH_ONLY = ("trimul_t1", "trimul_t1_c256", "trimul_t2", "trimul_t2cm", "trimul_t1w8", "trimul_t1_2g", "trimul_t1_psig", "ws_ln_resid",
+_BH_ONLY = ("trimul_t1", "trimul_t1_c256", "trimul_t2", "trimul_t2cm", "trimul_t1w8", "trimul_t1_psig", "ws_ln_resid",
             "ef2_opm_proj", "trimul_t1g8")
 # Wormhole's normal mode folds with the LM in bfp8 (load_ttnn_esmfold2) and adds ef2_lm_combine to LEVERS_NORMAL.
 # The pair SwiGLU kernel was Wormhole-only in normal mode until bnwg (above); its Wormhole grade:

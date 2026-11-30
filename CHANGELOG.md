@@ -6,6 +6,9 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Large folds keep the fused triangle-multiplication kernel up to 1536 tokens.** Its outputs may now use a third of the
+  chip's memory on every model, replacing three per-model levers (`trimul_t1_2g`, `trimul_t1_3g`, `trimul_t1_part`).
+  On a Wormhole chip at 1536 tokens a Protenix-v2 fold goes 293 -> 215 s and Boltz-2 233 -> 144 s.
 - **DiffDock-L docking is now part of the release gate.** Leg `diffdock-pb2` docks two PoseBusters complexes
   on a Blackhole card at four seeds with the default recipe and compares each ten-pose set with upstream
   DiffDock-L's poses for the same complexes. It passes while the card's poses are no further from upstream's
