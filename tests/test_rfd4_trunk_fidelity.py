@@ -57,19 +57,21 @@ def test_mask_at_mix_z8_is_wormhole_fast_only(monkeypatch, wormhole):
     assert "mask_at_mix_z8" not in TR.mode_levers()
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert ("mask_at_mix_z8" in TR.mode_levers()) == wormhole
-    assert TR.mode_levers() - {"mask_at_mix_z8"} == TR.NORMAL_LEVERS
+    assert TR.mode_levers() - {"mask_at_mix_z8", "pair_recycle"} == TR.NORMAL_LEVERS
 
 
 @pytest.mark.parametrize("wormhole", [True, False])
 def test_pair_stream_fusions_are_wormhole_normal_only(monkeypatch, wormhole):
-    """Wormhole normal's own levers (the pair-stream fusions, the masked T1 gate, the tail's packer sigmoid) are
-    graded there; Blackhole and --fast run without them."""
+    """Wormhole normal's own levers (the pair-stream fusions, the masked T1 gate, the tail's packer sigmoid, the
+    near-balanced bfp8 T1 pairing, the one-program recycle) are graded there; Blackhole runs without them, and of
+    these Wormhole --fast takes only the recycle program, graded there on its bfp8 pair stream."""
     from tt_bio.rfd4 import trunk as TR
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "is_wormhole", lambda: wormhole)
     monkeypatch.setattr(T, "_FAST_MODE", False)
-    fused = {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig"}
+    fused = {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig", "trimul_t1b8_near",
+             "pair_recycle"}
     assert (fused <= TR.mode_levers()) == wormhole
     assert TR.mode_levers() - fused == TR.NORMAL_LEVERS
     monkeypatch.setattr(T, "_FAST_MODE", True)
-    assert not fused & TR.mode_levers()
+    assert fused & TR.mode_levers() == ({"pair_recycle"} if wormhole else set())
