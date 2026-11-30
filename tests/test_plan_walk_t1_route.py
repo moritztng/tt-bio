@@ -18,7 +18,8 @@ _spec.loader.exec_module(PW)
 T = PW.T
 
 T1_ROWS = sorted(k for k in PW.PLANNERS if k.startswith("t1_"))
-C_Z = {"t1_opendde": 384, "t1_mol1_448": 448, "t1_mol1_320": 320, "t1_protenix_v2": 256, "t1_openfold3": 128}
+C_Z = {"t1_opendde": 384, "t1_mol1_448": 448, "t1_mol1_320": 320, "t1_protenix_v2": 256, "t1_openfold3": 128,
+       "t1_boltz2": 128, "t1_rf3": 128}
 
 
 def test_every_served_model_has_a_row():
