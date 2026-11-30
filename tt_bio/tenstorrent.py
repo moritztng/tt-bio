@@ -372,6 +372,9 @@ ATOM_PAIR_BUDGET_FRACTION = 4
 L1_TOTAL_BYTES_WORMHOLE = 100_470_528
 TRANSITION_W_CHUNK_SIZE = 1024
 SEQ_LEN_MORE_CHUNKING = 1536
+# (tokens, DRAM bytes) of the largest fold measured with the pair unchunked on a small-grid part, at the widest
+# served pair. `_apply_grid_thresholds` scales it to the open part's DRAM.
+_UNCHUNKED_MEASURED = (1280, 12 * 2 ** 30)
 # Row-block height for the trimul's row-local projections. One number so the input and output
 # projections cannot drift apart; a tile multiple, so a block boundary never splits a tile and the
 # blocks stay bit-exact against the whole-tensor result.
@@ -738,9 +741,6 @@ _FAST_MODE = False
 #                   lower than the cap; a 12 GiB Wormhole part reads 1.12 GiB and keeps 2 GiB under trimul_t1_2g
 #   trimul_t1_3g    T1 may hold 3 GiB of outputs, the Wormhole form of trimul_t1_part: Mol-1's c_z 448 needs 2.63 GiB
 #                   at 1024 tokens and otherwise runs the chunk-32 channel loop at 3.6x the c_z 320 call's time
-#   trimul_t1_fit   T1 may hold T1_FIT_DRAM_NUM / _DEN of the part's DRAM in outputs (4.5 GiB on a 12 GiB Wormhole
-#                   chip) when that is more than its byte cap; a refused output sends the call, and every later call
-#                   of that shape, to the channel loop (trimul_tail.T1_REFUSED)
 #   trimul_t1_psig  T1's gate sigmoid runs on the packer thread's SFPU, overlapping the next [a|b] matmul block on the
 #                   FPU. Same instructions on the same values: bit-identical outputs. N 512 c_z 256 on a Galaxy chip at
 #                   1000 MHz (t1sig): 6.84 -> 6.41 ms/call bf16 weights, 6.27 -> 5.86 bfp8, equal to skipping the sigmoid
@@ -994,7 +994,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
            "trimul_t1_fgate", "trimul_t1_fgmask", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-           "trimul_t1_3g", "trimul_t1_fit", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_qkvf_h4",
+           "trimul_t1_3g", "trimul_t1split", "adaln_at", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_qkvf_h4",
            "ws_ln_t1l1", "dit_gres", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "apb_sdpa", "apb_qkvf",
            "pwa_heads", "pwa_mm_hifi3")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
@@ -1029,7 +1029,7 @@ UNGRADED_LEVERS = frozenset({"pwa_mm_hifi3", "trunk_trace", "dit_bf16", "atom_kv
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
                              "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1_fit", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
+                             "trimul_t1_3g", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "apb_sdpa", "apb_qkvf"})
 # trimul_gin is fast-only. Fast grade (fast vs fast+trimul_gin, Wormhole, 9DBP/9W89/9W8A, 21 paired folds)
 # PASS: docking 5/21 -> 9/21, every CI covers 0 or sits on the better side. Normal grade against stack6
@@ -1426,9 +1426,6 @@ _TRIMUL_INPROJ_FUSED_BYTES = 1024 * 2 ** 20
 # T1 priced on its own outputs (a, b, g_out) rather than on the fused projection it never builds (`_t1_in`).
 # A/B knob; True is production.
 T1_OWN_BUDGET = True
-# trimul_t1_fit: the share of the part's DRAM T1's three outputs (a, b, g_out) may take. With the pair it reads and the
-# output it is moved into, a served call holds 5/3 of that at once.
-T1_FIT_DRAM_NUM, T1_FIT_DRAM_DEN = 3, 8
 
 
 def _trimul_inproj_group(seq_len: int, chunk: int, batch: int, n_pairs: int) -> int:
@@ -1951,8 +1948,6 @@ def _t1_cap(seq_len: int, hidden: int, batch: int) -> int:
         3 if lever("trimul_t1_3g") else 2 if lever("trimul_t1_2g") else 1)
     if lever("trimul_t1_part"):
         cap = _single_shot_budget(cap, _dram_total_bytes())
-    if lever("trimul_t1_fit"):
-        cap = max(cap, _dram_total_bytes() * T1_FIT_DRAM_NUM // T1_FIT_DRAM_DEN)
     return cap
 
 
@@ -8088,18 +8083,19 @@ def _apply_grid_thresholds(grid: tuple[int, int], device=None) -> None:
     # 4.2 % of the part's DRAM, and costs 28.161 s, 15 % of the wall, on a chip with 8.5 GiB spare.
     # It was protecting nothing in this range.
     #
-    # Re-expressed against DRAM and anchored on that measurement rather than on a chosen safety
-    # margin: the pair tensors dominate the peak and scale as L^2, so the largest L whose unchunked
-    # trunk sits at the same fraction of DRAM that L=1024 was actually validated at (3.461/12.0 =
-    # 28.8 %, taken as 1/3) is 1024 * sqrt((dram/3) / 3.461 GiB). On this part that is 1088, which
-    # covers every size the service serves with the 640 and 1024 aa points directly measured.
-    # `max` keeps it from ever landing below today's value and `min` from exceeding the Blackhole
-    # baseline. Blackhole does not reach this code at all -- the function returns early on a
-    # full-size grid -- so its neutrality is by construction, not by clamp.
-    _GIB = 2 ** 30
+    # Re-expressed against DRAM and anchored on a measurement rather than on a chosen safety margin: the pair
+    # tensors dominate the peak and scale as L^2, so the threshold is the largest size measured unchunked on a
+    # part, scaled by the square root of this part's DRAM over that part's (`_UNCHUNKED_MEASURED`). The first
+    # anchor was the 1024 aa Boltz-2 fold above taken at a third of DRAM, which gave 1088 and left 1120-1536 on
+    # the chunked path unmeasured, as 640-1024 had been. Measured since on a 12 GiB chip at the widest served
+    # pair (Mol-1, c_z 448) and on Protenix-v2, 1152 and 1280 tokens, 3 recycles, AICLK median 1000 MHz
+    # (spd-bet-t1upper, 2026-11-30): Mol-1 294.5 -> 205.0 s and 330.1 -> 248.3 s, Protenix-v2 184.2 -> 115.5 s
+    # and 215.1 -> 167.6 s, no trimul refusal, tri-att's one refused single pass at 1280 x 448 running in row
+    # blocks as it does anywhere. `max` keeps it from landing below the L1-scaled value and `min` from exceeding
+    # the Blackhole baseline. Blackhole does not reach this code: the function returns early on a full-size grid.
     _dram = _dram_total_bytes(device)
     if _dram:
-        _l = int(1024 * ((_dram / 3.0) / (3.461 * _GIB)) ** 0.5)
+        _l = int(_UNCHUNKED_MEASURED[0] * (_dram / _UNCHUNKED_MEASURED[1]) ** 0.5)
         SEQ_LEN_MORE_CHUNKING = min(1536, max(SEQ_LEN_MORE_CHUNKING, (_l // 32) * 32))
 
     # Lever C's screen hook. Every budget above is scaled by this part's per-core L1, which is the
