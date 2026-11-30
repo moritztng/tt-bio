@@ -6,6 +6,9 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **RFD4-Proteina builds its initial pair about four times faster on the card.** The gather of the distance-bin
+  rows now runs as memory reads instead of a copy loop, about 0.42 s less per design at 352 tokens on one Wormhole
+  chip at 1000 MHz (24.46 s to 24.05 s). Designs are bit-identical on Wormhole and Blackhole.
 - **A fleet design run batches its designs instead of queueing them, and `tt-bio design` takes `--chips N`.**
   An RFD4-Proteina or PXDesign run on a controller is cut by the cards it was given (`--chips`, else the workers
   online), and a card batches the designs the run has no card for. RFD4 designs of up to 181 tokens share a card
@@ -47,9 +50,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   engine now reports it to the controller, so a design shard no longer lands on a card that has to rebuild the
   engine first (2.9 to 7.9 s on a Wormhole chip). `metrics.json` rows split that build (`load_s`) from the design
   (`runtime_s`) and name the card (`chip`) and controller job (`job`).
-- **RFD4-Proteina designs after the first against the same input skip rebuilding the pair constant.** Its host
-  projection and card copy are kept for the next design while the input is bit-identical, about 0.5 s less per
-  design at 352 tokens on one Wormhole chip at 1000 MHz (25.00 s to 24.45 s). Designs are unchanged.
+- **RFD4-Proteina designs after the first against the same target skip rebuilding the pair constant.** Its host
+  projection and card copy are kept for the next design while the features it is built from are bit-identical,
+  on any seed, about 0.5 s less per design at 352 tokens on one Wormhole chip at 1000 MHz (25.00 s to 24.45 s,
+  read on a repeated seed). Designs are unchanged.
 - **`tt-bio dock` keeps a ligand's whole reverse diffusion on the card, and the confidence network joins the fused kernel on Blackhole.**
   A ligand in a 64-ligand screen against one receptor takes about 19 s on one Blackhole chip (1350 MHz, 10 poses),
   where it took about 25 s. Top pose within 2 A of the crystal ligand on the 85-complex PoseBusters subset: 24.7 %,
@@ -58,6 +62,16 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   previous default on Blackhole for the same seed.
 
 ### Fixed
+- **`tt-bio design --model rfd4` into a directory that already holds the design stops before designing.** The
+  writer never overwrites a design, so a re-run on one card spent the whole design and then died at the write
+  with `FileExistsError`. The run is now refused first, with the file named; `rfd4.design()` raises the same
+  error. JapanFold was not affected: every job attempt there writes into a fresh directory.
+- **A relative `file:` in a predict input works.** `tt-bio predict --model af2ig` with a relative `target.file`,
+  and a fold whose ligand names a relative `file:`, failed with "does not exist": the worker reads a copy of the
+  input in a directory of its own and looked for the file there. The path is now resolved against the input
+  file's directory before the input leaves for a worker. An input without a relative `file:` is sent unchanged.
+- **A fleet RFD4-Proteina run lists its designs in run order.** The returned rows and `metrics.json` followed
+  the order the cards finished, so the same run could list its designs differently from one time to the next.
 - **A concatenation below rank 4 no longer picks up another call's cached program.** ttnn 0.68 could hand a
   rank-2 concatenation the program of a rank-4 one at the same `dim` (or the reverse), and whichever ran second
   in a process returned wrong values. TT-Bio now lifts such parts to rank 4 itself, at the real axis. No served

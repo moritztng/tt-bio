@@ -1804,6 +1804,7 @@ class Gate:
                 return
             dead = None
             try:
+                load = host.load    # what the leg was placed at; a sibling's lend read moves host.load under it
                 res = self.execute(host, card, leg)
             except CardDead as e:
                 res, dead = e.res, e.why
@@ -1843,7 +1844,7 @@ class Gate:
                     self.retimed.add((leg.name, queue))
                     self.todo.setdefault(queue, []).insert(0, leg)
                     self.inflight[queue] -= 1
-                print(f"{leg.name} {queue} read FAIL on {host.name}:{card} at load {host.load:.2f} per core "
+                print(f"{leg.name} {queue} read FAIL on {host.name}:{card} at load {load:.2f} per core "
                       f"({res.get('log')}); it runs once more before that is recorded", flush=True)
                 continue
             self._record(res)
