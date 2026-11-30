@@ -9,6 +9,7 @@
 #
 # Arms run so far:
 #   bpr / bprb  t414e47d8ce chip 1 +pair_recycle 512   (rfn-wh-rest's third arm: the bfp8 pair stream on Blackhole)
+#   fus / fusb  t8f9b330b5c chip 1 +pair_bias_fuse 512 (D-rfn-119: the fused pair bias at the Blackhole set's HiFi2, main 7b20a865da + 95a510921b)
 set -u
 larm=$1 barm=$2 TREE=$(realpath "$3") N=$4 OUT=$(realpath -m "$5") lev=$6 SIZE=${7:-512} SECS=${8:-2700}
 PY=${PY:-$HOME/scratch/shipflow/venv312-69dab5fb807c/bin/python}

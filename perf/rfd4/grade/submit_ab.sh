@@ -36,6 +36,7 @@
 #   cnd / cndb  t8a65d2c452 "--batch 4" PARTS=b lever "" BLEV=-trimul_t1b8_near-pair_recycle: rfn-land's flip
 #   candidate, where the two levers are ON by default, so the lever arm takes no TT_BIO_LEVERS (an empty value
 #   is falsy in `model_levers`, which then uses the tree's own set) and the base arm signs them off.
+#   mn / mnb  t7b20a865da (main after the flip) "--batch 4" PARTS=b, same pair: rfn-land's 336 b4 cell of record on main
 # BLEV=<lever string> gives the base arm a TT_BIO_LEVERS of its own; unset, the base arm runs the tree's defaults.
 # ONLY=L or ONLY=B runs one arm in the cell (no pair, so no timing claim).
 # CHIPS="<n ...>" pins the cell to those chips (the pool's `# chips:` line); unset, it takes the next lent chip.
