@@ -6,6 +6,9 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **RFD4-Proteina builds its initial pair about four times faster on the card.** The gather of the distance-bin
+  rows now runs as memory reads instead of a copy loop, about 0.42 s less per design at 352 tokens on one Wormhole
+  chip at 1000 MHz (24.46 s to 24.05 s). Designs are bit-identical on Wormhole and Blackhole.
 - **A fleet design run batches its designs instead of queueing them, and `tt-bio design` takes `--chips N`.**
   An RFD4-Proteina or PXDesign run on a controller is cut by the cards it was given (`--chips`, else the workers
   online), and a card batches the designs the run has no card for. RFD4 designs of up to 181 tokens share a card
