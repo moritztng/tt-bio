@@ -69,7 +69,7 @@ void kernel_main() {
         cb_push_back(cb_sq, KT);
         cb_wait_front(cb_sq, KT);
         tile_regs_acquire();
-        reconfig_data_format(cb_sq, cb_one);
+        reconfig_data_format(cb_one, cb_sq);
         mm_init_short(cb_sq, cb_one, 0);
         for (uint32_t c = 0; c < KT; ++c) {
             matmul_tiles(cb_sq, cb_one, c, 0, 0);
@@ -94,14 +94,14 @@ void kernel_main() {
         for (uint32_t co = 0; co < KT; co += G) {
             const uint32_t m = KT - co < G ? KT - co : G;
             tile_regs_acquire();
-            reconfig_data_format(cb_z, cb_w);
+            reconfig_data_format(cb_w, cb_z);   // a matmul reads its second operand through srcA
             mm_init_short(cb_z, cb_w, 0);
             for (uint32_t t = 0; t < m; ++t) {
                 for (uint32_t c = 0; c < KT; ++c) {
                     matmul_tiles(cb_z, cb_w, c, c * KT + co + t, t);
                 }
             }
-            copy_tile_to_dst_init_short_with_dt(cb_z, cb_s);
+            copy_tile_to_dst_init_short_with_dt(cb_w, cb_s);   // srcA held W'
             copy_tile(cb_s, 0, G);
             mul_binary_tile_init();
             for (uint32_t t = 0; t < m; ++t) {
