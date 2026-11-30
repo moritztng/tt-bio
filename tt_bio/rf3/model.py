@@ -56,7 +56,7 @@ from tt_bio.tenstorrent import (CORE_GRID_MAIN, Module, Pairformer, WeightScope,
 # Every arch and mode runs the trunk kernels OpenFold3 graded (same shared Pairformer, c_z 128). On
 # Blackhole the trimul output tail also reads the einsum's channel-major output itself (trimul_t2cm);
 # on Wormhole the einsum keeps b resident in L1 (trimul_bres), as each arch graded.
-_TRUNK = frozenset({"atom_l1", "triatt_ln", "opm_jd", "dit_qsplit", "trimul_t1", "trimul_t2", "trimul_t1_2g",
+_TRUNK = frozenset({"atom_l1", "triatt_ln", "opm_jd", "dit_qsplit", "trimul_t1", "trimul_t2",
                     "transition_ws", "ws_l1dest", "triatt_k1"})
 _NORMAL_EXTRA = frozenset({"trimul_ibw", "trimul_tail", "trunk_hifi3", "triatt_tail", "silu_f32", "dit_sdpa32"})
 # Blackhole normal, grade against exact on p150a at 1350 MHz, 32 paired folds of 8 complexes: same-seed top
