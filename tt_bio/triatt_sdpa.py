@@ -233,7 +233,7 @@ def q_parallel_factor(S: int, H: int, q_chunk: int, cores: int, cap: int = -1) -
     return qnc if qnc > 1 and cores // (H * qnc) >= 1 else 1
 
 
-def per_core_cost(p, q_chunk: int, seq: int) -> int:
+def per_core_cost(p, q_chunk: int, seq: int, weights: tuple = (1, 1)) -> int:
     """What one core pays for this (q_chunk, k_chunk), in tensor elements, ranked not absolute.
 
     Three terms, and only the first is fixed by the shape:
@@ -249,9 +249,22 @@ def per_core_cost(p, q_chunk: int, seq: int) -> int:
     Everything is divided through by head_dim, which multiplies all three. Ranked against the
     measured surface in `fused_pairs`; its top pick is the measured optimum at padded 1920 and
     2208 and 4.4 % off it at 1536.
+
+    `weights` prices the rescale and the K/V re-read in q rows of matmul (see `LARGE_S_COST_WEIGHTS`).
     """
-    return (p["batch_per_core"] * q_chunk * (2 * seq + p["k_num_chunks"] - 1)
-            + p["batch_per_core"] * 2 * seq)
+    rescale, kv = weights
+    return (p["batch_per_core"] * q_chunk * (2 * seq + rescale * (p["k_num_chunks"] - 1))
+            + p["batch_per_core"] * kv * 2 * seq)
+
+
+# Above the q-split cap on Wormhole the unit weights rank the k chunk wrongly: they price a rescale
+# at one q row, so 11 k chunks of 4 tiles cost nothing next to 2*seq and Protenix-v2's 1408-token call
+# took q352 k128 at 96.4 ms where q128 k1408 runs 79.7 ms. Least squares over the 30 fused arms
+# measured at 1280 and 1408 (sw5, .108 chip 15, bf16, 4 heads, 1000 MHz; perf/spd/triatt_cost_fit.py)
+# gives a rescale worth 393 q rows and a K/V re-read worth 72, every arm within 12 % of its fit, and
+# with them the fit's first dividing pick is the measured fastest at both sizes. Wormhole only, above
+# the cap only: Blackhole's 1536-2208 picks were measured against the unit weights and stay on them.
+LARGE_S_COST_WEIGHTS = {"wormhole": (393, 72), "blackhole": (1, 1)}
 
 
 # Chunk widths, in tiles, that `fused_pairs(padded=True)` offers. A padded chunk is free to be any
@@ -286,23 +299,27 @@ REF_CORES_WH = 72
 
 
 def fused_pairs(seq: int, heads: int, head_dim: int, cores: int, mask_dtype=None,
-                padded: bool = False, batch: int = 0) -> tuple:
+                padded: bool = False, batch: int = 0, arch: str = "") -> tuple:
     """(q_chunk, k_chunk) pairs this kernel can serve at padded length `seq`, best first: the pairs at
     the Wormhole reference grid's first k chunk lead (see `REF_CORES_WH`), the rest follow in cost order.
+    `arch` picks `LARGE_S_COST_WEIGHTS` above the q-split cap; unnamed keeps the unit weights.
     """
     from .tenstorrent import lever
-    return _fused_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, padded and lever("triatt_q10"))
+    w = LARGE_S_COST_WEIGHTS.get(arch, (1, 1)) if seq > _Q_SPLIT_MAX_S else (1, 1)
+    return _fused_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, padded and lever("triatt_q10"), w)
 
 
 @lru_cache(maxsize=None)
-def _fused_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, q10) -> tuple:
-    ranked = _ranked_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch)
+def _fused_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, q10, w=(1, 1)) -> tuple:
+    ranked = _ranked_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, weights=w)
     if cores < REF_CORES_WH and ranked:
-        kref = next(iter(_ranked_pairs(seq, heads, head_dim, REF_CORES_WH, mask_dtype, padded, batch)), (0, 0))[1]
+        kref = next(iter(_ranked_pairs(seq, heads, head_dim, REF_CORES_WH, mask_dtype, padded, batch,
+                                       weights=w)), (0, 0))[1]
         ranked = tuple(p for p in ranked if p[1] == kref) + tuple(p for p in ranked if p[1] != kref)
     if not (q10 and ranked):
         return ranked
-    lead = tuple(p for p in _ranked_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, _PADDED_Q_TILES)
+    lead = tuple(p for p in _ranked_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, _PADDED_Q_TILES,
+                                          weights=w)
                  if p[1] == ranked[0][1])
     return lead + tuple(p for p in ranked if p not in lead)
 
@@ -312,7 +329,8 @@ fused_pairs.cache_clear = _fused_pairs.cache_clear
 
 @lru_cache(maxsize=None)
 def _ranked_pairs(seq: int, heads: int, head_dim: int, cores: int, mask_dtype=None,
-                  padded: bool = False, batch: int = 0, q_tiles: tuple = _PADDED_CHUNK_TILES) -> tuple:
+                  padded: bool = False, batch: int = 0, q_tiles: tuple = _PADDED_CHUNK_TILES,
+                  weights: tuple = (1, 1)) -> tuple:
     """(q_chunk, k_chunk) pairs this kernel can serve at padded length `seq` on `cores`, cheapest first.
 
     Its two constraints pull in opposite directions, and neither is on the stock op's ladder:
@@ -372,7 +390,7 @@ def _ranked_pairs(seq: int, heads: int, head_dim: int, cores: int, mask_dtype=No
             dts = {} if mask_dtype is None else {
                 f"{o}_dtype": mask_dtype for o in ("q", "k", "v", "mask", "out")}
             if SG.cb_fits_l1(p, mask_cb_tiles=pers, **dts):
-                out.append((per_core_cost(p, qc, p["k_num_chunks"] * kc), qc, kc))
+                out.append((per_core_cost(p, qc, p["k_num_chunks"] * kc, weights), qc, kc))
     return tuple((qc, kc) for _c, qc, kc in sorted(out))
 
 
