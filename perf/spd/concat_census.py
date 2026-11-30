@@ -72,6 +72,8 @@ def hook(log):
                 return None
             sys.meta_path.remove(self)
             spec = importlib.util.find_spec(name)
+            if spec is None:                        # no ttnn here: the import fails as it would unhooked
+                return None
             exec_module = spec.loader.exec_module
 
             def patched(module):
