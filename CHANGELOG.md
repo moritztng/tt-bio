@@ -19,6 +19,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   recycles: 704 tokens 101.6 to 87.2 s, 1024 tokens 240.9 to 218.1 s. Folds in that range differ from 0.49.0's
   for the same seed by a median 0.41 A, against 1.37 A between two seeds, and pass the accuracy grade (5
   complexes, 16 seeds). `--fast` and Blackhole are unchanged.
+- **Wormhole folds of 1120 to 1536 tokens are faster.** The pair stack now runs unchunked up to 1536 tokens on a
+  12 GiB chip, as it already did on Blackhole. Warm folds at 1000 MHz, 3 recycles, 1 sample: Protenix-v2 211.7 s to
+  136.1 s at 1280 tokens and 283.9 s to 186.7 s at 1408, Boltz-2 286.1 s to 231.3 s at 1536, OpenDDE 511.7 s to
+  456.6 s at 1280 residues. Results at these sizes are not bit-identical to the previous release; smaller folds are
+  unchanged except OpenDDE from 576 residues, which stays within 0.2 A (median) of its previous pose on the same seed.
 - **A fleet design run batches its designs instead of queueing them, and `tt-bio design` takes `--chips N`.**
   An RFD4-Proteina or PXDesign run on a controller is cut by the cards it was given (`--chips`, else the workers
   online), and a card batches the designs the run has no card for. RFD4 designs of up to 181 tokens share a card

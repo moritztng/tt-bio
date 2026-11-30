@@ -372,6 +372,11 @@ ATOM_PAIR_BUDGET_FRACTION = 4
 L1_TOTAL_BYTES_WORMHOLE = 100_470_528
 TRANSITION_W_CHUNK_SIZE = 1024
 SEQ_LEN_MORE_CHUNKING = 1536
+# (tokens, DRAM bytes) of the largest fold measured with the pair unchunked on a small-grid part, at the widest
+# served pair. `_apply_grid_thresholds` scales it to the open part's DRAM.
+# The DRAM figure is what that chip's allocator reports, 32 B under a GiB on each of 12 banks. Written as a
+# round 12 GiB it put the measured chip itself one bucket down, at 1504.
+_UNCHUNKED_MEASURED = (1536, 12 * (2 ** 30 - 32))
 # Row-block height for the trimul's row-local projections. One number so the input and output
 # projections cannot drift apart; a tile multiple, so a block boundary never splits a tile and the
 # blocks stay bit-exact against the whole-tensor result.
@@ -1939,6 +1944,16 @@ def forget_trimul_inproj_refusals() -> None:
     next refusal, if there is one, records again.
     """
     _TRIMUL_INPROJ_FUSED_CAP.clear()
+    _trimul_tail.T1_REFUSED.clear()
+
+
+def _t1_cap(seq_len: int, hidden: int, batch: int) -> int:
+    """Bytes T1's outputs (a, b, g_out) may occupy at this shape under the levers in force."""
+    cap = _trimul_inproj_budget(seq_len, hidden, batch) * (
+        3 if lever("trimul_t1_3g") else 2 if lever("trimul_t1_2g") else 1)
+    if lever("trimul_t1_part"):
+        cap = _single_shot_budget(cap, _dram_total_bytes())
+    return cap
 
 
 # Narrowest channel chunk the in-projection may take. The channel loop consumes the fused
@@ -8073,18 +8088,22 @@ def _apply_grid_thresholds(grid: tuple[int, int], device=None) -> None:
     # 4.2 % of the part's DRAM, and costs 28.161 s, 15 % of the wall, on a chip with 8.5 GiB spare.
     # It was protecting nothing in this range.
     #
-    # Re-expressed against DRAM and anchored on that measurement rather than on a chosen safety
-    # margin: the pair tensors dominate the peak and scale as L^2, so the largest L whose unchunked
-    # trunk sits at the same fraction of DRAM that L=1024 was actually validated at (3.461/12.0 =
-    # 28.8 %, taken as 1/3) is 1024 * sqrt((dram/3) / 3.461 GiB). On this part that is 1088, which
-    # covers every size the service serves with the 640 and 1024 aa points directly measured.
-    # `max` keeps it from ever landing below today's value and `min` from exceeding the Blackhole
-    # baseline. Blackhole does not reach this code at all -- the function returns early on a
-    # full-size grid -- so its neutrality is by construction, not by clamp.
-    _GIB = 2 ** 30
+    # Re-expressed against DRAM and anchored on a measurement rather than on a chosen safety margin: the pair
+    # tensors dominate the peak and scale as L^2, so the threshold is the largest size measured unchunked on a
+    # part, scaled by the square root of this part's DRAM over that part's (`_UNCHUNKED_MEASURED`). The first
+    # anchor was the 1024 aa Boltz-2 fold above taken at a third of DRAM, which gave 1088 and left 1120-1536 on
+    # the chunked path unmeasured, as 640-1024 had been. Measured since on a 12 GiB chip, 3 recycles, AICLK median
+    # 1000 MHz, chunked -> unchunked warm fold (spd-bet-t1upper, 2026-11-30): Mol-1 (c_z 448, the widest served
+    # pair) 294.5 -> 205.0 s at 1152, 330.1 -> 248.3 at 1280, 476.1 -> 396.1 at 1408, 586.7 -> 564.7 at 1536;
+    # Protenix-v2 184.2 -> 115.5, 215.1 -> 167.6, 284.7 -> 221.4, 360.2 -> 289.1; OpenDDE at 1536 953.9 -> 819.3.
+    # Boltz-2 folds 1536 unchunked too. No fold crashed and trimul was refused nothing it is not refused chunked;
+    # tri-att's single pass is refused at c_z >= 320 from 1280 up and runs in 512-row blocks, as it does anywhere.
+    # So the threshold on a 12 GiB chip is the Blackhole baseline. `max` keeps it from landing below the L1-scaled
+    # value and `min` from exceeding that baseline. Blackhole does not reach this code: the function returns early
+    # on a full-size grid.
     _dram = _dram_total_bytes(device)
     if _dram:
-        _l = int(1024 * ((_dram / 3.0) / (3.461 * _GIB)) ** 0.5)
+        _l = int(_UNCHUNKED_MEASURED[0] * (_dram / _UNCHUNKED_MEASURED[1]) ** 0.5)
         SEQ_LEN_MORE_CHUNKING = min(1536, max(SEQ_LEN_MORE_CHUNKING, (_l // 32) * 32))
 
     # Lever C's screen hook. Every budget above is scaled by this part's per-core L1, which is the
@@ -11166,11 +11185,7 @@ class TriangleMultiplication(Module):
         t1_bytes = (2 * self._hidden + shp[-1]) * H * H * batch * 2
         # This route is refused above unless the chunk memory is DRAM, so the operands are not L1.
         pc = _triangle_mul_program_config((H + 31) // 32, _trimul_ibw_full(), _trimul_subblock(), False)
-        t1_cap = _trimul_inproj_budget(H, self._hidden, batch) * (
-            3 if lever("trimul_t1_3g") else 2 if lever("trimul_t1_2g") else 1)
-        if lever("trimul_t1_part"):
-            t1_cap = _single_shot_budget(t1_cap, _dram_total_bytes())
-        if (t1_bytes > t1_cap
+        if (t1_bytes > _t1_cap(H, self._hidden, batch)
                 or (not T1_OWN_BUDGET and self._hidden * 4 * H * H * batch * 2 > _trimul_inproj_budget(
                     H, self._hidden, batch))
                 or not _mm_transpose_deferred(pc)):

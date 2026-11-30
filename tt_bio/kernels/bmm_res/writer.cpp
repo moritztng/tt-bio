@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // bmm_res writer (tt_bio/bmm_res.py): drains c_16 W tiles at a time (W divides NB). Work unit u is channel u / NS, output columns
-// [j*NB, (j+1)*NB) with j = u % NS; row tile r of it is pages (c*MT + r)*NT + j*NB + [0, NB) of out. Unsplit
+// [j*NB, (j+1)*NB) with j = u % NS (the last block starts at NT - NB where NB does not divide NT, and rewrites the
+// shared columns with the same bytes); row tile r of it is pages (c*MT + r)*NT + j*NB + [0, NB) of out. Unsplit
 // (NB = NT = W) that is one contiguous row of NT pages per wait, pair_swiglu_ws's writer.
 //
 // BRES_ROT (bmm_res.matmul(rot=)): channel c's page q goes to c*MT*NT + (q + c) % (MT*NT), so a channel's tile (i, j)
@@ -20,14 +21,14 @@ void kernel_main() {
     constexpr uint32_t NT = get_compile_time_arg_val(1);
     constexpr uint32_t NB = get_compile_time_arg_val(2);
     constexpr uint32_t W = get_compile_time_arg_val(3);
-    constexpr uint32_t NS = NT / NB;
+    constexpr uint32_t NS = (NT + NB - 1) / NB;
     constexpr uint32_t cb_out = 16;
     constexpr auto o_args = TensorAccessorArgs<4>();
     const auto so = TensorAccessor(o_args, out_addr);
     const uint32_t to = get_tile_size(cb_out);
     constexpr uint32_t CH = MT * NT;
     for (uint32_t u = first; u < first + count; ++u) {
-        const uint32_t row0 = (u / NS) * MT, n0 = (u % NS) * NB;
+        const uint32_t row0 = (u / NS) * MT, j = u % NS, n0 = j * NB + NB > NT ? NT - NB : j * NB;
 #ifdef BRES_ROT
         const uint32_t rot = (u / NS) % CH;
 #endif

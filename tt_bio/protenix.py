@@ -266,8 +266,11 @@ BH_V2_FAST = frozenset({"triatt_ln", "ws_ln", "ws_lofi", "trimul_sig6", "trimul_
 # 512-token normal grade vs the set above (spd-m-protenix gpzn, 2026-10-25), 44 paired folds over 4 seeds, PASS: same-seed
 # top pose median 0.057 A vs the 0.6 A bar (1.296 A A/A floor), every interval covers 0, ipTM +0.0001, docking 36 -> 36.
 # cdk2x2 512 x 1 on a Galaxy chip at 1000 MHz, in-process A/B x3 (pzn): warm -0.89 / -1.02 s on ~50.9 s.
+# trimul_t1_3g: T1 may hold 3 GiB of outputs, a quarter of a 12 GiB chip, so it keeps serving c_z 256 from 1184 tokens
+# (2.03 GiB) up. 1280 tokens (2.34 GiB) on a Galaxy chip at 1000 MHz, 3 recycles, pair unchunked in both arms: trimul
+# 58.3 -> 29.8 s, warm fold 167.6 -> 139.0 s, T1 served in every fold, no DRAM refusal (spd-bet-t1upper, 2026-11-30).
 WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_plain", "ws_psilu", "trimul_t1_dram",
-                          "trimul_t1_2g", "pz_device"})
+                          "trimul_t1_2g", "trimul_t1_3g", "pz_device"})
 # transition_b8 + ws_b8_plain stay out of Protenix-v2's Blackhole normal set. Its fold is the same on every shipped BH
 # grid (p150a and p300 native, forced 10x10; only a forced 8x8 moves it, spd-m-protenix gridclass2/3), and it saves ~1.2 s
 # at 512, but it lowers confidence: Blackhole 512-token normal grade (gtbbh, 2026-10-25, 44 paired folds) ipTM -0.019
