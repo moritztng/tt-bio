@@ -16,7 +16,7 @@ case $kind in
         cmd="env TT_METAL_OPERATION_TIMEOUT_SECONDS=$tmo TT_METAL_CACHE=\$o/jit TT_BIO_CACHE=\$P/cache BOLTZ_CACHE=\$P/cache HF_HOME=\$P/cache/huggingface PYTHONPATH=\$T:\$T/perf python \$B/soak.py --spec \$B/inputs/pdl1-$1.yaml --weights nvidia/RFD4-Proteina --batch $2 --budget-s 60 --out \$o";;
   stall) cell=stall-$1b$2-t$tmo-$4 cap=$3 mem=16   # a tree that still hangs (L1 c58b695bea + the backstop): batched calls for 240 s
         cmd="env TT_METAL_OPERATION_TIMEOUT_SECONDS=$tmo TT_BIO_CACHE=\$P/cache BOLTZ_CACHE=\$P/cache HF_HOME=\$P/cache/huggingface PYTHONPATH=\$T:\$T/perf python \$B/soak.py --spec \$B/inputs/pdl1-$1.yaml --weights nvidia/RFD4-Proteina --batch $2 --budget-s 240 --out \$o";;
-  cmd)  cell=$1-t$tmo cap=$2 mem=32; shift 2      # any harness of the tree; write \$T and \$o escaped
+  cmd)  cell=$1-t$tmo cap=$2 mem=32; shift 2      # any harness of the tree; pass $T and $o single-quoted
         cmd="env TT_METAL_OPERATION_TIMEOUT_SECONDS=$tmo TT_METAL_CACHE=\$o/jit $*";;
   *) echo "unknown kind $kind" >&2; exit 2;;
 esac
