@@ -1681,11 +1681,12 @@ class Gate:
 
     def _lent_out(self, host: Host, card) -> bool:
         """True when a leg this card could take is held back only by its host's lend, or is a timed
-        leg waiting for a less loaded host."""
+        leg it fits: one waiting for a less loaded host, or one `_take` refused a moment before that
+        host's timed cards were benched. Asking `_quietest` again here let the card leave in that
+        gap with the leg UNRUN (rel-e84edcc7f, 11-29)."""
         is_timed = (host.name, card) in self.timed
-        rivals = self._rivals(host, card) if is_timed else []
         with self.mu:
-            return any((is_timed or not lg.timed) and (host.lent(lg) or lg.timed and not self._quietest(host, rivals, lg))
+            return any((is_timed or not lg.timed) and (host.lent(lg) or lg.timed and self._fits(host, lg))
                        for lg in self.todo.get(self._queue(host, card), []))
 
     def _blocked(self, host: Host, card) -> bool:
