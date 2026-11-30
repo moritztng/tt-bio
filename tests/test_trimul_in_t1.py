@@ -155,7 +155,9 @@ def test_cb_plan_covers_every_cb_the_kernels_use():
     assert len(bfh) == len({i for i, _ in bfh}) and {i for i, _ in bfh} - {i for i, _ in bfs} == {26, 27}
     bft, _ = TTL.t1_cb_plan(KT, CT2, NTG, True, stats=True)   # T1STATS stages forwarded stats pages in c_22
     assert {i for i, _ in bft} - set(planned) == {22}
-    assert used == set(planned) | {i for i, _ in bfg} | {i for i, _ in bfh} | {22}
+    bfm, _ = TTL.t1_cb_plan(KT, CT2, NTG, "gather")   # a mask folded by the gathers: each gathering core's mask tile
+    assert {i for i, _ in bfm} - set(planned) == {28} and {3, 6, 15}.isdisjoint(i for i, _ in bfm)
+    assert used == set(planned) | {i for i, _ in bfg} | {i for i, _ in bfh} | {22, 28}
     bf0, _ = TTL.t1_cb_plan(KT, CT2, NTG, False)
     assert {3, 6, 15}.isdisjoint(i for i, _ in bf0)
 
