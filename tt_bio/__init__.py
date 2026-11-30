@@ -47,7 +47,7 @@ _ensure_bh_dram_read_split()
 # unset, a stalled core leaves the process in the wait for ever (RFD4 batched calls on Wormhole, 2026-11-29).
 # The bound is not on the length of a wait: it fires when the chip's dispatcher has completed no command for
 # this long, so a 25 minute cold fold passes under a 2 s bound. No healthy run of any served model went 2 s
-# without progress at its Wormhole ceiling size on a cold kernel cache (2026-11-30, 13 models, AICLK 1000 MHz;
+# without progress at its Wormhole ceiling size on a cold kernel cache (2026-11-30, 14 models, AICLK 1000 MHz;
 # RFD4 512 and Boltz-2 1024 not 0.5 s). 120 s is 60x that, and half of the shortest stall window a JapanFold job
 # gets, so the job has its error before a watchdog has to kill it. A user's own value wins.
 import os as _os  # noqa: E402
