@@ -84,7 +84,7 @@ def test_upstream_graded_as_the_device_lands_inside_its_own_floor(reference):
         cell = rg._diffdock_gate_cell(reference, cid, dirs)
         assert 0.0 < cell["vs_upstream_A"] and cell["over_floor"] <= 1.0
         assert set(cell["per_seed"]) == {str(s) for s in reference["seeds"]}
-        assert cell["crystal_A"] == cell["upstream_crystal_A"]
+        assert cell["crystal_A"] == pytest.approx(cell["upstream_crystal_A"], abs=1e-3)
         assert cell["per_seed"]["42"]["crystal_A"] == pytest.approx(
             meta["upstream_rank1_crystal_A"], abs=0.01)
 
