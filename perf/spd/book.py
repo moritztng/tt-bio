@@ -57,8 +57,9 @@ marker (scripts/chip_recover.py in the coworker repo: a dirty chip, its draining
 comes back to every booker at the moment its block is renamed. A cardblock line `allow: PREFIX` scopes the block:
 an owner whose name starts with PREFIX (`add OWNER`, `--except OWNER`) books the card as if unblocked, everyone else stays
 off. Why: on 11-30 qb1's hold was released to one grade campaign in prose only and its lanes could never book.
-`take` (a release leg already holding the card flock) only warns. Why: on 11-15 a fold booked qb2 chip 3 through `add` while cardblock-qb2-3 (fault since 11-12) stood, and
-hung 30 min; the block was visible only to fleet.sh.
+`active` still names an allowed owner behind the marker. `take` (a release leg already holding the card flock) only
+warns. Why: on 11-15 a fold booked qb2 chip 3 through `add` while cardblock-qb2-3 (fault since 11-12) stood, and hung
+30 min; the block was visible only to fleet.sh.
 """
 import fcntl
 import glob
@@ -313,7 +314,8 @@ def main(a):
                 print(now if blocked(c, x) or "--pull" in a and pull(rows, c, now, x) else
                       min([r[0] for r in rows if c in r[3] and r[2] != x], default=NEVER))
             else:
-                on = ["blocked:" + blocked(c, x)] if blocked(c, x) else holders(rows, c, now, x)
+                b = blocked(c, x)   # a scoped block still names the allowed owners that hold the card
+                on = (["blocked:" + b] if b else []) + [h for h in holders(rows, c, now, x) if not blocked(c, h)]
                 print(" ".join(on))
                 return 0 if on else 1
         elif a[0] == "list":

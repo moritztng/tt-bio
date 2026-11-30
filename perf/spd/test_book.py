@@ -119,7 +119,10 @@ open(bd + "/cardblock-qb2-2", "w").write("# holder: chs\n# allow: grade-\n")
 assert book.blocked(2) == book.blocked(2, "fold-c2") == "cardblock-qb2-2" and book.blocked(2, "grade-c2") is None
 with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
     assert book.main(["add", "fold-c2", "2", "3600"]) == 3 and book.main(["add", "grade-c2", "2", "3600"]) == 0
+out = io.StringIO()
+with contextlib.redirect_stdout(out):                  # the allowed owner sees its own window through the block
     assert book.main(["active", "2"]) == 0
+assert out.getvalue().split() == ["blocked:cardblock-qb2-2", "grade-c2"]
 out = io.StringIO()
 with contextlib.redirect_stdout(out):
     book.main(["active", "2", "--except", "grade-c2"])
