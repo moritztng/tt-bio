@@ -78,7 +78,7 @@ def bucket(dev, S, H, D, top, extra, iters, acc_rows, bias_dtype=None):
                 elif name == "served":
                     res[name]["pick"] = next(iter(T.SDPA_CHUNK_PICKS.values()), None)
                 if "err" not in res[name]:
-                    head = ttnn.slice(o, [0, 0, 0, 0], [acc_rows, *o.shape[1:]])
+                    head = ttnn.slice(o, [0, 0, 0, 0], [acc_rows] + [o.shape[i] for i in range(1, 4)])
                     got = ttnn.to_torch(head).float()
                     ttnn.deallocate(head)
                     res[name]["err"] = round(float(((got - ref) ** 2).mean().sqrt() / ref.std()), 6)
