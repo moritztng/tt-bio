@@ -4300,7 +4300,8 @@ def _tri_att_fused_large_s(q, k, v, bias, scale: float, ckc=None, gate=None, row
         return None
     cores = COMPUTE_GRID_MAIN[0] * COMPUTE_GRID_MAIN[1]
     for q_chunk, k_chunk in _triatt_sdpa.fused_pairs(
-            q_len, int(q.shape[1]), int(q.shape[3]), cores, bias.dtype):
+            q_len, int(q.shape[1]), int(q.shape[3]), cores, bias.dtype,
+            arch="wormhole" if is_wormhole() else "blackhole"):
         o = _triatt_sdpa.sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=ckc,
                               q_split_cap=0, gate=gate, rows=rows)
         if o is not None:
@@ -4338,7 +4339,8 @@ def _tri_att_fused_padded(q, k, v, bias, scale: float, ckc=None, gate=None, rows
         return None
     cores = COMPUTE_GRID_MAIN[0] * COMPUTE_GRID_MAIN[1]
     for q_chunk, k_chunk in _triatt_sdpa.fused_pairs(
-            q_len, int(q.shape[1]), int(q.shape[3]), cores, bias.dtype, padded=True):
+            q_len, int(q.shape[1]), int(q.shape[3]), cores, bias.dtype, padded=True,
+            arch="wormhole" if is_wormhole() else "blackhole"):
         o = _triatt_sdpa.sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=ckc,
                               q_split_cap=0, gate=gate, padded_mask=True, rows=rows)
         if o is not None:
