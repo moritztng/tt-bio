@@ -37,6 +37,12 @@ UPSTREAM = Path(os.environ.get("DFD_UPSTREAM", str(Path.home() / "scratch/dfd/up
 COMPLEXES = ("7BJJ_TVW", "7NUT_GLP", "7NB4_U6Q")   # 10, 16, 31 heavy atoms; 0, 3, 7 rot. bonds
 SEEDS = (42, 43)
 
+#: A complex is only usable in the gate if upstream's two seeds land in the same pocket. When they
+#: do, the rank-1 pose moves a few Angstrom; when they do not, the floor is tens of Angstrom and
+#: `vs_upstream_A <= upstream_seed_floor_A` passes whatever the device does, so that complex
+#: detects nothing. `build` refuses such a complex rather than committing a vacuous bar.
+MAX_FLOOR_A = 5.0
+
 
 def smiles(cid: str) -> str:
     from rdkit import Chem
@@ -104,6 +110,11 @@ def build(runs: Path, data: Path) -> int:
            "complexes": {}}
     for cid in COMPLEXES:
         a, b = (rank1(runs / f"{cid}_s{s}", cid) for s in SEEDS)
+        floor = round(rmsd(b, a), 4)
+        if floor > MAX_FLOOR_A:
+            raise SystemExit(f"{cid}: upstream seed floor {floor} A > {MAX_FLOOR_A} A, the two "
+                             "seeds found different pockets. Its bar would pass anything; pick "
+                             "another complex instead of committing it.")
         d = data / cid
         d.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(a, d / f"upstream_seed{SEEDS[0]}_rank1.sdf")
@@ -112,7 +123,7 @@ def build(runs: Path, data: Path) -> int:
         rec["complexes"][cid] = {
             "heavy_atoms": Chem.RemoveHs(lig).GetNumHeavyAtoms(),
             "upstream_rank1_crystal_A": round(rmsd(a, PB / cid / f"{cid}_ligands.sdf"), 4),
-            "upstream_seed_floor_A": round(rmsd(b, a), 4),
+            "upstream_seed_floor_A": floor,
             "pose": f"{cid}/upstream_seed{SEEDS[0]}_rank1.sdf",
         }
     (data / "reference.json").write_text(json.dumps(rec, indent=2) + "\n")
