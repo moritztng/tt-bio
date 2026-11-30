@@ -113,6 +113,8 @@ def main():
                     help="measure batches back to back, each batch's CIFs written while the next one designs "
                          "(a served stream): a line's write_s is the wait on the previous batch's writes, the "
                          "last batch's flush is its own line and the summary's stream rate counts it")
+    ap.add_argument("--heads-on-card", action="store_true",
+                    help="run the readout heads on the card (`DesignEngine.heads_on_card`); moves numerics, a dev line")
     a = ap.parse_args()
     if a.shared_box and a.part == "p150a":
         ap.error("--shared-box is a dev line; the gated p150a number needs the box to itself")
