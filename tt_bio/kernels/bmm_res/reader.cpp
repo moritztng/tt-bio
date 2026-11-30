@@ -13,7 +13,8 @@
 //
 // Split (NB < NT): a work unit is channel u / NS with output columns [j*NB, (j+1)*NB), j = u % NS; c_1 holds that
 // column block of b[c], and a[c] streams once per block. The transposed a moves in AG-tile groups (compute's own
-// grouping), so c_2 needs only A_DEPTH groups; unsplit, AG = KT.
+// grouping), so c_2 needs only A_DEPTH groups; unsplit, AG = KT. Where NB does not divide NT the last block starts at
+// NT - NB and shares its first columns with the block before it.
 //
 // B8 (BG > 0): b moves through c_3 in BG-tile groups, in the same (k, n) order, for compute to repack into c_1 as
 // bfp8 (bmm_res.BRES_B8).
@@ -34,7 +35,7 @@ void kernel_main() {
     constexpr uint32_t NB = get_compile_time_arg_val(5);
     constexpr uint32_t AG = get_compile_time_arg_val(6);
     constexpr uint32_t BG = get_compile_time_arg_val(7);
-    constexpr uint32_t NS = NT / NB;
+    constexpr uint32_t NS = (NT + NB - 1) / NB;
     constexpr uint32_t cb_a = TA ? 2 : 0, cb_b = BG ? 3 : 1;
     constexpr auto a_args = TensorAccessorArgs<8>();
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
@@ -43,7 +44,7 @@ void kernel_main() {
     const uint32_t ta = get_tile_size(cb_a), tb = get_tile_size(cb_b);
 
     for (uint32_t u = first; u < first + count; ++u) {
-        const uint32_t c = u / NS, n0 = (u % NS) * NB;
+        const uint32_t c = u / NS, j = u % NS, n0 = j * NB + NB > NT ? NT - NB : j * NB;
         constexpr uint32_t G = BG ? BG : KT * NB;
         uint32_t w = 0, i = 0;
         for (uint32_t k = 0; k < KT; ++k) {

@@ -1686,6 +1686,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
 T1 = False
 MIN_N = 160
 T1_STATS = [0, 0]                 # served, declined
+T1_REFUSED = set()                # padded x shapes whose outputs DRAM refused (fused_in_ln)
 T1_WHY = {}                       # decline reason -> calls (tenstorrent._t1_in)
 # (kt, ct2, ntg) -> (channel groups, row tiles per unit). c_z 128 (openfold3, boltz2) is one launch of
 # whole 32-row units. c_z 256 (protenix-v2, opendde, esmfold2) holds twice the weights and twice the
@@ -2163,7 +2164,8 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     if ops.taping() or dest_guard.exposed_args((fid, approx, True, full)):
         T1_STATS[1] += 1
         return None
-    why = t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask)
+    rkey = "x".join(str(int(d)) for d in x.padded_shape)
+    why = "dram" if rkey in T1_REFUSED else t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask)
     if why is not None:
         T1_STATS[1] += 1
         if why != "off":
@@ -2188,13 +2190,27 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
         ttnn.Shape(s), dt, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
     ab = ttnn.bfloat8_b if b8 else ttnn.bfloat16
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
-    outs = [alloc([B, C, S, S], ab), alloc([B, C, S, S], ab),
-            alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16)]
+    from .size_limits import is_alloc_refusal
+    outs, xn = [], None
+    try:
+        outs += [alloc([B, C, S, S], ab), alloc([B, C, S, S], ab),
+                 alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16)]
+        xn = alloc(shp) if T1_LN1 and groups > 1 else None
+    except RuntimeError as exc:
+        # DRAM has no room for the outputs: nothing has run, so the channel loop takes this call and every later
+        # one of this shape (a byte cap cannot see what else the fold holds or how the free space is cut up)
+        if not is_alloc_refusal(exc):
+            raise
+        for o in outs:
+            ttnn.deallocate(o)
+        T1_REFUSED.add(rkey)
+        T1_STATS[1] += 1
+        REJECTS[("t1:dram", rkey)] = REJECTS.get(("t1:dram", rkey), 0) + 1
+        return None
     key = ("t1", str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), b8, il, w8, split, mcast, g8, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, stats is not None, T1_STATS_RND)
-    xn = alloc(shp) if T1_LN1 and groups > 1 else None
     for g in range(groups):
         ln1 = 0 if xn is None else 1 if g == 0 else 2
         entry = _CACHE.get(key + (g, ln1))
