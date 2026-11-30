@@ -56,8 +56,8 @@ takes no new booking: `add` refuses it (rc 3), `next` prints now, `active` print
 marker (scripts/chip_recover.py in the coworker repo: a dirty chip, its draining p300 sibling, a fenced slot), so a chip
 comes back to every booker at the moment its block is renamed. A cardblock line `allow: PREFIX` scopes the block:
 an owner whose name starts with PREFIX (`add OWNER`, `--except OWNER`) books the card as if unblocked, everyone else stays
-off. Why: on 11-30 qb1's hold was released to one grade campaign in prose only and its lanes could never book. `take` (a release leg already holding the card flock) only
-warns. Why: on 11-15 a fold booked qb2 chip 3 through `add` while cardblock-qb2-3 (fault since 11-12) stood, and
+off. Why: on 11-30 qb1's hold was released to one grade campaign in prose only and its lanes could never book.
+`take` (a release leg already holding the card flock) only warns. Why: on 11-15 a fold booked qb2 chip 3 through `add` while cardblock-qb2-3 (fault since 11-12) stood, and
 hung 30 min; the block was visible only to fleet.sh.
 """
 import fcntl
