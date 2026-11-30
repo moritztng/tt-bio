@@ -1,11 +1,13 @@
 #!/bin/bash
 # rfn-bh-heads paired A/B: main (A) against the branch (B, --overlap-writes) at the small G2 rungs, ABAB on one
 # booked chip, the same seeds in every arm, so the design digests must match line for line.
-#   heads_ab.sh A_TREE B_TREE OUT [CARDS]     detach it; logs to OUT/chain.log, ends with ALLDONE
+#   heads_ab.sh A_TREE B_TREE OUT [CARDS] [ab|split]     detach it; logs to OUT/chain.log, ends with ALLDONE
+# `split` runs only the branch tree at 256 b8l4, with and without --overlap-writes, to tell a crash of the branch
+# from one of the box.
 # Trees are `git archive` exports with a .sha file. Every leg runs inside its own started booking on a chip no
 # one else has booked, under the box's benchlock, with --shared-box (a development line: ratios, not of record).
 set -u
-A=$(realpath "${1:?main tree}"); B=$(realpath "${2:?branch tree}"); OUT=$(realpath -m "${3:?out}"); CARDS=${4:-"3 0"}
+A=$(realpath "${1:?main tree}"); B=$(realpath "${2:?branch tree}"); OUT=$(realpath -m "${3:?out}"); CARDS=${4:-"3 0"}; MODE=${5:-ab}
 PY=${PY:-$HOME/rfd4-fair/env/bin/python}; W=${W:-$HOME/rfd4-fair/bundle}; IN=${IN:-$HOME/rfd4-fair/inputs}
 BOOK="python3 $HOME/spd/feed/book.py"; OWNER=rfn-bh-heads; BENCH=$HOME/.coworker/scripts/benchlock.sh
 TSV=$HOME/spd/feed/windows.tsv; LOADMAX=${LOADMAX:-16}; BATCHES=${BATCHES:-3}; DEADLINE=$(( $(date +%s) + ${HOURS:-20} * 3600 ))
@@ -38,6 +40,11 @@ leg() {  # leg NAME TREE SIZE BATCH LANE [run.py args]
 }
 stamp "pid $$ A $(cat "$A/.sha") B $(cat "$B/.sha") cards $CARDS"
 for r in 1 2; do
+  if [ "$MODE" = split ]; then
+    leg Bsq256-$r "$B" 256 8 4
+    leg Bov256-$r "$B" 256 8 4 --overlap-writes
+    continue
+  fi
   leg A128-$r "$A" 128 32 32
   leg B128-$r "$B" 128 32 32 --overlap-writes
   leg A256-$r "$A" 256 8 4
