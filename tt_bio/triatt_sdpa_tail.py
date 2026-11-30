@@ -184,7 +184,8 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
                 for idx, n, page, df in spec if idx not in _UNUSED_ONE_K_CBS]
 
     # z^T stages R rows in each of two alternating L1 buffers: the largest R the budget takes.
-    for R in ((ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (8, 16) else (16, 8) if out_t and B % 16 == 0 else (8,)):
+    for R in ((ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (8, 16)
+              else (16, 8) if out_t and B % 16 == 0 and B >= batch_pf * 16 else (8,)):
         cb_spec = cb_spec_for(R)
         cb_bytes = sum(n * page for _, n, page, _ in cb_spec)
         if cb_bytes <= SG.cb_budget(wormhole=False):
