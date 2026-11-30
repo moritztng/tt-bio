@@ -31,6 +31,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   pose count and `--save_trajectory` step the diffusion from the host as before. Poses can differ from the
   previous default on Blackhole for the same seed.
 
+### Fixed
+- **A concatenation below rank 4 no longer picks up another call's cached program.** ttnn 0.68 could hand a
+  rank-2 concatenation the program of a rank-4 one at the same `dim` (or the reverse), and whichever ran second
+  in a process returned wrong values. TT-Bio now lifts such parts to rank 4 itself, at the real axis. No served
+  predict model hit the pair at the release smoke size and outputs are unchanged (ESMFold2 and Protenix-v2
+  digests identical on Wormhole).
+
 ## [0.49.0] - 2026-11-29
 
 ### Added
