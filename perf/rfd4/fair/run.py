@@ -109,6 +109,10 @@ def main():
                     help="run a batch as interleaved lanes of at most this many designs a trunk call "
                          "(`sampler.run_lanes`), so one lane's host work hides behind another's trunk; "
                          "default: the whole batch in one trunk call")
+    ap.add_argument("--overlap-writes", action="store_true",
+                    help="measure batches back to back, each batch's CIFs written while the next one designs "
+                         "(a served stream): a line's write_s is the wait on the previous batch's writes, the "
+                         "last batch's flush is its own line and the summary's stream rate counts it")
     a = ap.parse_args()
     if a.shared_box and a.part == "p150a":
         ap.error("--shared-box is a dev line; the gated p150a number needs the box to itself")
@@ -146,13 +150,19 @@ def main():
           "aiclk": clk.summary()})
     passes = int(sum(sampler.recycle_depths(engine.spec, engine.spec.nsteps)))
     size = None
+    pending = None  # --overlap-writes: the previous measured batch's writes, still running
 
-    def batch(width, seed, kind, phase):
-        """One full batch of `width` finished designs on `seed`, timed end to end."""
-        nonlocal size
+    def batch(width, seed, kind, phase, overlap=False):
+        """One full batch of `width` finished designs on `seed`, timed end to end. With `overlap` its
+        writes are left running and the next batch's line waits for them instead (no quiet wait in
+        between: the writes must overlap timed work, never an untimed pause)."""
+        nonlocal size, pending
         engine.max_parallel_samples = lane = min(width, a.lane_width or width)
         d = out / (f"b{width}" if lane == width else f"b{width}l{lane}") / f"{phase}-s{seed}"
-        waited, loud, wait_con = Contention.wait_quiet(a.max_foreign_cores, timeout=a.quiet_timeout)
+        if pending is None:
+            waited, loud, wait_con = Contention.wait_quiet(a.max_foreign_cores, timeout=a.quiet_timeout)
+        else:
+            waited = 0
         with clocksample.during(period=1.0) as clk, Contention() as con:
             t0 = time.perf_counter()
             ex = rfd4.prepare_examples(a.spec, d / "inputs")[0]
@@ -161,7 +171,15 @@ def main():
             c0 = engine.counted()
             o = engine.design(features, num_designs=width, nsteps=engine.spec.nsteps, seed=seed, rng="per_design")
             t_design = time.perf_counter() - t0 - t_feat
-            rfd4.write_designs(o, features, atom_array, [d / f"{ex.example_id}_s{seed}_d{k}.cif" for k in range(width)])
+            if pending is not None:
+                pending.result()
+                pending = None
+            writes = rfd4.write_designs(o, features, atom_array,
+                                        [d / f"{ex.example_id}_s{seed}_d{k}.cif" for k in range(width)], wait=False)
+            if overlap:
+                pending = writes
+            else:
+                writes.result()
             wall = time.perf_counter() - t0
         c1 = engine.counted()
         size = int(features["padding_mask"].shape[-1])
@@ -172,7 +190,7 @@ def main():
         rec = {"kind": kind, "phase": phase, "size": size, "batch": width, "lane_width": lane, "width_achieved": engine.chunk_width,
                "designs": width, "wall_s": round(wall, 3), "designs_per_s": round(width / wall, 5),
                "featurize_s": round(t_feat, 3), "design_s": round(t_design, 3),
-               "write_s": round(wall - t_feat - t_design, 3), "recipe": "thinking_medium",
+               "write_s": round(wall - t_feat - t_design, 3), "overlap_writes": overlap, "recipe": "thinking_medium",
                "steps": engine.spec.nsteps, "trunk_passes": passes, "seed": seed, "rng": "per_design",
                "trunk_passes_counted": per_design(ran["trunk_passes"], width),
                "trunk_blocks_counted": per_design(ran["trunk_blocks"], width),
@@ -242,11 +260,21 @@ def main():
 
     lines, good = [], []
     while len(good) < a.batches and len(lines) < (a.max_attempts or 3 * a.batches):
-        r = batch(best, a.seed + 10 + len(lines), "warm", "measure")
+        r = batch(best, a.seed + 10 + len(lines), "warm", "measure", overlap=a.overlap_writes)
         lines.append(r)
         if "discard" not in r:
             good.append(r["designs_per_s"])
-    emit({"kind": "summary", "size": size, "batch": best, "batches": len(lines), "clean": len(good),
+    stream = {}
+    if pending is not None:  # the last batch is done when its last CIF is on disk
+        t0 = time.perf_counter()
+        pending.result()
+        flush = time.perf_counter() - t0
+        emit({"kind": "flush", "phase": "measure", "size": size, "batch": best, "seed": lines[-1]["seed"],
+              "wall_s": round(flush, 3)})
+        total = sum(r["wall_s"] for r in lines) + flush
+        stream = {"overlap_writes": True, "stream_wall_s": round(total, 3), "flush_s": round(flush, 3),
+                  "designs_per_s_stream": round(best * len(lines) / total, 5)}
+    emit({"kind": "summary", "size": size, "batch": best, "batches": len(lines), "clean": len(good), **stream,
           "designs_per_s_median": round(statistics.median(good), 5) if good else None,
           "designs_per_s_min": min(good, default=None), "designs_per_s_max": max(good, default=None),
           "compile_wall_s": first["wall_s"]})

@@ -56,6 +56,25 @@ def test_a_pooled_batch_writes_the_same_files_as_a_serial_one(tmp_path, monkeypa
     assert len(io.writer_pool(3).submit(os.listdir, "/proc/self/task").result()) == 1
 
 
+@needs_spec
+@pytest.mark.parametrize("available_mib", [1 << 20, 0])  # writer processes, and none
+def test_writes_left_running_give_the_same_files(tmp_path, monkeypatch, available_mib):
+    from tt_bio import rfd4
+    from tt_bio.rfd4 import io
+
+    monkeypatch.setattr(io, "_available_mib", lambda: available_mib)
+    ex = rfd4.prepare_examples(str(SPEC), str(tmp_path / "inputs"))[0]
+    features, atom_array = rfd4.featurize(ex.cif, seed=0)
+    output = _stand_in(features, 3)
+    waited = rfd4.write_designs(output, features, atom_array, [tmp_path / "a" / f"d{k}.cif" for k in range(3)])
+    running = rfd4.write_designs(output, features, atom_array, [tmp_path / "b" / f"d{k}.cif" for k in range(3)],
+                                 wait=False)
+    del output  # the rows were handed over at submit
+    later = running.result()
+    assert [p.name for p in later] == ["d0.cif", "d1.cif", "d2.cif"]
+    assert [_body(p) for p in later] == [_body(p) for p in waited]
+
+
 @pytest.mark.parametrize("n_designs, cpus, available_mib, expected", [
     (1, 12, 1 << 20, 1),      # one design is written here, no pool
     (3, 12, 1 << 20, 3),      # never more writers than designs

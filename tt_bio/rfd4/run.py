@@ -121,6 +121,23 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
         nsteps = getattr(getattr(engine, "spec", None), "nsteps", 60)
 
     written: list[Path] = []
+    pending = None  # the previous input's CIFs, written while the card runs this one
+
+    def finish(pending):
+        output, features, design_input, writes = pending
+        for row, (suffix, path) in enumerate(zip(suffixes, writes.result())):
+            if on_write is not None:
+                on_write(path)
+            written.append(path)
+            if getattr(output, "trajectory", None):
+                from tt_bio.rfd4.trajectory import write_trajectory
+
+                frames = write_trajectory(
+                    output.trajectory, features,
+                    out_dir / f"{design_input.example_id}{suffix}_trajectory.cif", row=row)
+                if on_write is not None:
+                    on_write(frames)
+
     for design_input in inputs:
         features, atom_array = featurize(design_input.cif, seed=seed)
         if on_design is not None:
@@ -133,17 +150,10 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
         start_writer(num_designs)  # its start-up runs while the card designs
         output = engine.design(features, num_designs=num_designs, nsteps=nsteps, seed=seed,
                                first=first_index, **steering, **sampling)
-        paths = write_designs(output, features, atom_array, design_paths(design_input))
-        for row, (suffix, path) in enumerate(zip(suffixes, paths)):
-            if on_write is not None:
-                on_write(path)
-            written.append(path)
-            if getattr(output, "trajectory", None):
-                from tt_bio.rfd4.trajectory import write_trajectory
-
-                frames = write_trajectory(
-                    output.trajectory, features,
-                    out_dir / f"{design_input.example_id}{suffix}_trajectory.cif", row=row)
-                if on_write is not None:
-                    on_write(frames)
+        if pending is not None:
+            finish(pending)
+        pending = output, features, design_input, write_designs(
+            output, features, atom_array, design_paths(design_input), wait=False)
+    if pending is not None:
+        finish(pending)
     return written

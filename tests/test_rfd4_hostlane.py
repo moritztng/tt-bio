@@ -188,3 +188,26 @@ def test_a_constant_over_the_keep_budget_is_not_held(case, monkeypatch):
     split._kept = None
     monkeypatch.setattr(type(split), "KEEP_BYTES", 0)
     assert split.constant(batch) is not split.constant(batch) and split.kept is None
+
+
+@needs_bundle
+@pytest.mark.parametrize("n_designs", [4, 32])
+def test_the_conditioning_is_one_row_broadcast_and_equals_the_wide_one(case, n_designs):
+    """A call's designs share t, so its conditioning is computed once and broadcast (the card's
+    trunk then uploads one row); it must equal what the wide computation gives, bit for bit."""
+    from tt_bio.rfd4 import network as N
+
+    glue, batch = case
+    spec = S.recycle_strategy("thinking_medium")
+    net = N.FlowNetwork(glue, _StubTrunk(), batch, plan=None)
+    for t, depth in S.step_plan(spec)[::11]:
+        net._like = torch.zeros(n_designs, 0, 3)
+        conds, _ = net._conditioning(t, depth, n_designs)
+        wide = net._step_batch(t, n_designs)
+        wide["x_t"] = {"bb_ca": net._like}
+        with torch.no_grad():
+            want = [glue.conditioning(wide, None)] + [glue.conditioning(wide, depth - c - 1) for c in range(1, depth)]
+        assert len(conds) == depth
+        for got, ref in zip(conds, want):
+            assert got.shape == ref.shape and got.stride(0) == 0
+            assert torch.equal(got, ref)

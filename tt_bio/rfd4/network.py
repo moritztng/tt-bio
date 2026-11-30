@@ -376,11 +376,18 @@ class FlowNetwork:
             # feature that read the state itself would fail on the empty stand-in, not differ.
             batch["x_t"] = {"bb_ca": like}
             condition = self.condition_on_recycle_remaining and self.glue.condition_on_recycle_remaining
+            # Every design of a call has the same t, so its conditioning is one row: computed at
+            # width 1 (bit-equal to each row of the wide one) and broadcast, which the card's
+            # trunk uploads once (`trunk.Trunk.launch`). The modulation stays wide: at width 1 its
+            # matmul rounds differently.
+            one = self._step_batch(t, 1)
+            one["x_t"] = {"bb_ca": like[:1]}
             with torch.no_grad():
-                conds = [self.glue.conditioning(batch, None)]
+                conds = [self.glue.conditioning(one, None)]
                 for cycle in range(1, depth):
-                    conds.append(self.glue.conditioning(batch, depth - cycle - 1) if condition
+                    conds.append(self.glue.conditioning(one, depth - cycle - 1) if condition
                                  else conds[0])
+                conds = [c.expand(n_designs, *c.shape[1:]) for c in conds]
                 modulation = self.glue.pair_split.modulation(batch) if self.pair_on_card else None
             hit = conds, modulation
         self._conditioned[key] = hit  # most recent last; a few steps of lanes, never the whole plan

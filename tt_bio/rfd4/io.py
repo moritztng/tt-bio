@@ -252,7 +252,17 @@ def writer_pool(n_designs: int):
     return _POOL
 
 
-def write_designs(output, features: dict, atom_array, paths) -> list[Path]:
+class Written:
+    """CIF writes in flight: `result()` waits for them and returns the paths, in order."""
+
+    def __init__(self, jobs):
+        self._jobs = jobs
+
+    def result(self) -> list[Path]:
+        return [j.result() if hasattr(j, "result") else j for j in self._jobs]
+
+
+def write_designs(output, features: dict, atom_array, paths, *, wait: bool = True):
     """`write_design` for rows 0..len(paths)-1 of `output`, several at a time.
 
     A write is ~0.2 s of single-threaded Python at 224 tokens and starts only once the card has
@@ -260,14 +270,20 @@ def write_designs(output, features: dict, atom_array, paths) -> list[Path]:
     The batch goes to `writer_pool`. Each writer gets its own row (copied, so a view does not ship
     the whole batch) and the padding mask, which is all `write_cif` reads from `features`. The
     files are identical to a serial write.
+
+    `wait=False` returns a `Written` as soon as the rows are handed over, so the card can run the
+    next batch while this one is written; its `result()` is the paths once they are on disk. Without
+    writer processes the rows are written here first, as with `wait=True`.
     """
     paths = list(paths)
     pool = writer_pool(len(paths))
     if pool is None:
-        return [write_design(output, features, atom_array, p, row=k) for k, p in enumerate(paths)]
+        done = [write_design(output, features, atom_array, p, row=k) for k, p in enumerate(paths)]
+        return done if wait else Written(done)
     mask = {"padding_mask": features["padding_mask"].clone()}
     with _main_hidden():  # writers start inside submit
         jobs = [pool.submit(write_design, _Row(*(getattr(output, f)[k:k + 1].detach().cpu().clone()
                                                   for f in _Row._fields)), mask, atom_array, p)
                 for k, p in enumerate(paths)]
-    return [j.result() for j in jobs]
+    written = Written(jobs)
+    return written.result() if wait else written

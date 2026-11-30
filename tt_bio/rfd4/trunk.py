@@ -1231,6 +1231,14 @@ class Trunk(Module):
         def up(t, dtype):
             return upload(t.to(torch.float32).contiguous(), dtype=dtype, device=device)
 
+        def up_rows(c):  # a conditioning broadcast over the designs goes up as one row
+            if c.shape[0] == 1 or c.stride(0) != 0:
+                return up(pad(c.float(), [1]), self.dtype)
+            row = up(pad(c[:1].float(), [1]), self.dtype)
+            wide = ttnn.repeat(row, [c.shape[0], 1, 1])
+            ttnn.deallocate(row)
+            return wide
+
         m = pad(mask.to(torch.float32), [1])
         masks = self.masks_for(m, device)
         mc = m[..., None]
@@ -1239,7 +1247,7 @@ class Trunk(Module):
             z = z_builder(z_init, npad)  # masked on entry to the trunk, like the uploaded one
         else:
             z = up(pad(z_init.float(), [1, 2]) * (mc[:, :, None] * mc[:, None, :]), self.pair_dtype(masks))
-        cs = [up(pad(c.float(), [1]), self.dtype) for c in conds]
+        cs = [up_rows(c) for c in conds]
         # A call during which a device refusal taught the process a new plan ran part of itself
         # on the old one; run it again, so a process's first design equals its repeats. Every
         # refusal site remembers its plan, so the count settles; the cap only bounds a site that
