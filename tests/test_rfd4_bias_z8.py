@@ -23,14 +23,16 @@ class _PairUpdate:
     def __init__(self, made):
         self.biases, self._made = None, made
 
-    def run(self, s, z, mask, pair_mask, pair_mask_c, pb=None):
+    def run(self, s, z, mask, pair_mask, pair_mask_c, pb=None, xs=None):
         assert not z.freed, "the pair update read a freed z"
+        assert xs is None or not xs.freed, "the pair update read a freed copy of s"
+        self.xs = xs
         z_new = _Tensor("z1", ttnn.bfloat8_b)
         self._made.append(z_new)
         return z_new, z_new
 
 
-def _run(monkeypatch, bias_z8, z_dtype=ttnn.bfloat8_b):
+def _run(monkeypatch, bias_z8, z_dtype=ttnn.bfloat8_b, carry_low=True):
     made, read = [], []
 
     def new(name, dtype=ttnn.bfloat16):
@@ -45,11 +47,15 @@ def _run(monkeypatch, bias_z8, z_dtype=ttnn.bfloat8_b):
         read.append(zb)
         return [new(f"bias{j}") for j in range(n_out)]
 
-    def block(s, zb, cond, mask, bias_mask, res_mask, cn, bias):
+    def block(s, zb, cond, mask, bias_mask, res_mask, cn, bias, low=None, carry=False):
         assert not (s.freed or zb.freed or bias.freed)
-        return new("s")
+        if low is not None:   # the block before made this block's copy of s; a block frees the copy it reads
+            assert not low.freed
+            free(low)
+        return (new("s"), new("low")) if carry else new("s")
 
     monkeypatch.setattr(T, "BIAS_Z8", bias_z8)
+    monkeypatch.setattr(T, "CARRY_LOW", carry_low)
     monkeypatch.setattr(T, "lever", lambda name: False)
     monkeypatch.setattr(T, "_rms", lambda x, w, ckc: new("cn"))
     monkeypatch.setattr(T, "_as", lambda x, dtype: x if x.dtype == dtype else new("zb", dtype))
@@ -82,3 +88,13 @@ def test_the_pass_frees_every_tensor_once_and_returns_a_live_pair(monkeypatch, b
 def test_a_bf16_pair_is_read_as_it_is_either_way(monkeypatch):
     z, _, _, made, read = _run(monkeypatch, True, z_dtype=ttnn.bfloat16)
     assert read[0] is z and z.freed == 1 and not [t for t in made if t.name == "zb"]
+
+
+@pytest.mark.parametrize("carry_low", [True, False])
+def test_a_block_hands_its_copy_of_s_to_the_pair_update_and_the_next_block(monkeypatch, carry_low):
+    """`trunk.CARRY_LOW`: three of the four blocks make the next one's copy, the pair update reads the second's
+    without freeing it, and every copy is freed once."""
+    _, s_out, z_out, made, _ = _run(monkeypatch, True, carry_low=carry_low)
+    lows = [t for t in made if t.name == "low"]
+    assert len(lows) == (3 if carry_low else 0) and all(t.freed == 1 for t in lows)
+    assert not s_out.freed and not z_out.freed
