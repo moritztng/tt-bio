@@ -26,16 +26,22 @@ from tt_bio import triatt_sdpa as TS          # noqa: E402
 from tt_bio.main import ensure_p300_mesh_descriptor   # noqa: E402
 
 
-def bucket(dev, S, H, D, top, extra, iters, acc_rows):
+def bucket(dev, S, H, D, top, extra, iters, acc_rows, bias_dtype=None):
     torch.manual_seed(S)
     scale = D ** -0.5
 
     def mk(shape):
         h = (torch.randn(shape) * 0.5).to(torch.bfloat16)
-        return h[:acc_rows].float(), ttnn.from_torch(h, device=dev, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        # Row-major upload and an on-device tilize: host tilize of a [S, H, S, 32] tensor spun for 50 min.
+        t = ttnn.from_torch(h, device=dev, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16)
+        return h[:acc_rows].float(), ttnn.to_layout(t, ttnn.TILE_LAYOUT)
 
     (qh, q), (kh, k), (vh, v) = mk([S, H, S, D]), mk([S, H, S, D]), mk([S, H, S, D])
     bh, bias = mk([1, H, S, S])
+    if bias_dtype is not None:                   # Boltz-2 serves a bfp8 bias, which moves the pair order
+        b8 = ttnn.typecast(bias, bias_dtype)
+        ttnn.deallocate(bias)
+        bias = b8
     ref = torch.softmax(qh @ kh.transpose(-1, -2) * scale + bh, dim=-1) @ vh
     cores = T.COMPUTE_GRID_MAIN[0] * T.COMPUTE_GRID_MAIN[1]
 
@@ -72,7 +78,9 @@ def bucket(dev, S, H, D, top, extra, iters, acc_rows):
                 elif name == "served":
                     res[name]["pick"] = next(iter(T.SDPA_CHUNK_PICKS.values()), None)
                 if "err" not in res[name]:
-                    got = ttnn.to_torch(o)[:acc_rows].float()
+                    head = ttnn.slice(o, [0, 0, 0, 0], [acc_rows, *o.shape[1:]])
+                    got = ttnn.to_torch(head).float()
+                    ttnn.deallocate(head)
                     res[name]["err"] = round(float(((got - ref) ** 2).mean().sqrt() / ref.std()), 6)
                 ttnn.deallocate(o)
     for t in (q, k, v, bias):
@@ -96,16 +104,20 @@ def main():
     ap.add_argument("--top", type=int, default=3, help="pairs taken from each of the dividing and padded orders")
     ap.add_argument("--extra", default="", help="more pairs, QxK comma-separated, tried at every bucket")
     ap.add_argument("--iters", type=int, default=3)
+    ap.add_argument("--bias-dtype", choices=("bf16", "bfp8"), default="bf16")
     ap.add_argument("--acc-rows", type=int, default=2)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     extra = [tuple(int(x) for x in p.split("x")) for p in a.extra.split(",") if p]
     ensure_p300_mesh_descriptor()
+    print("device open", flush=True)
     dev = T.get_device()
     out = {"grid": list(T.COMPUTE_GRID_MAIN), "ttnn": ttnn.__version__ if hasattr(ttnn, "__version__") else None,
            "buckets": []}
     for S in (int(x) for x in a.sizes.split(",")):
-        b = bucket(dev, S, a.heads, a.head_dim, a.top, extra, a.iters, a.acc_rows)
+        print(f"bucket {S} start {time.strftime('%H:%M:%S')}", flush=True)
+        b = bucket(dev, S, a.heads, a.head_dim, a.top, extra, a.iters, a.acc_rows,
+                   ttnn.bfloat8_b if a.bias_dtype == "bfp8" else None)
         out["buckets"].append(b)
         a.out.write_text(json.dumps(out, indent=1))
         print(f"## {S} tokens, AICLK {b['aiclk']}", flush=True)
