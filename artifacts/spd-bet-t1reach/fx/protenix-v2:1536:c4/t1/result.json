@@ -1,0 +1,287 @@
+{
+ "label": "t1-protenix-v2-1536",
+ "model": "protenix-v2",
+ "tree": "/home/ubuntu/spd/spd-bet-t1reach/trees/t6cf5cbc9b5",
+ "size": 1536,
+ "target": "cdk2x2",
+ "census": false,
+ "fast": false,
+ "write_pae": false,
+ "trace": null,
+ "ab_trace": false,
+ "ab_attr": null,
+ "ab_lever": null,
+ "ttnn": "0.68.0",
+ "host": "UF-EV-A2-GWH01",
+ "card": "31",
+ "grid": [
+  8,
+  9
+ ],
+ "recycling_steps": 3,
+ "sampling_steps": 200,
+ "samples": 1,
+ "flags": {
+  "ADALN_S_HOIST": true,
+  "FP32_SOFTMAX_BIAS_HOIST": true,
+  "TRIMUL_TAIL_F1": true,
+  "TRANSPOSE_L1_HEADROOM": 1.25
+ },
+ "started": "2026-11-30T14:02:19+0000",
+ "loadavg": [
+  "36.22",
+  "34.43",
+  "32.79"
+ ],
+ "folds": [
+  {
+   "tag": "warm0",
+   "fold_s": 215.375,
+   "plddt": 0.472842,
+   "conf": {
+    "confidence_score": 0.430553,
+    "ptm": 0.261396,
+    "iptm": 0.0,
+    "complex_plddt": 0.472842
+   },
+   "n_tokens": 1536,
+   "n_atoms": 12345,
+   "cif_sha256": {
+    "cdk2x2_1536.cif": "8013c4b7cc2344f9"
+   },
+   "loadavg": [
+    "36.05",
+    "35.58",
+    "33.92"
+   ],
+   "aiclk": {
+    "median": 1000,
+    "min": 970,
+    "max": 1000,
+    "n": 40
+   },
+   "phases": {
+    "TriangleMultiplication.__call__": 47.543,
+    "TriangleAttention.__call__": 81.718,
+    "Transition.__call__": 11.77
+   }
+  },
+  {
+   "tag": "warm1",
+   "fold_s": 214.957,
+   "plddt": 0.472842,
+   "conf": {
+    "confidence_score": 0.430553,
+    "ptm": 0.261396,
+    "iptm": 0.0,
+    "complex_plddt": 0.472842
+   },
+   "n_tokens": 1536,
+   "n_atoms": 12345,
+   "cif_sha256": {
+    "cdk2x2_1536.cif": "8013c4b7cc2344f9"
+   },
+   "loadavg": [
+    "36.97",
+    "35.90",
+    "34.36"
+   ],
+   "aiclk": {
+    "median": 1000,
+    "min": 991,
+    "max": 1000,
+    "n": 40
+   },
+   "phases": {
+    "TriangleMultiplication.__call__": 47.548,
+    "TriangleAttention.__call__": 81.826,
+    "Transition.__call__": 11.763
+   }
+  }
+ ],
+ "cold": {
+  "tag": "cold",
+  "fold_s": 224.306,
+  "plddt": 0.472842,
+  "conf": {
+   "confidence_score": 0.430553,
+   "ptm": 0.261396,
+   "iptm": 0.0,
+   "complex_plddt": 0.472842
+  },
+  "n_tokens": 1536,
+  "n_atoms": 12345,
+  "cif_sha256": {
+   "cdk2x2_1536.cif": "8013c4b7cc2344f9"
+  },
+  "loadavg": [
+   "36.66",
+   "34.97",
+   "33.32"
+  ],
+  "aiclk": {
+   "median": 1000,
+   "min": 1000,
+   "max": 1000,
+   "n": 50
+  },
+  "phases": {
+   "TriangleMultiplication.__call__": 52.341,
+   "TriangleAttention.__call__": 81.643,
+   "Transition.__call__": 12.784
+  }
+ },
+ "trace_region_bytes": 0,
+ "median_s": 215.166,
+ "spread_s": 0.418,
+ "aiclk_mhz": 1000.0,
+ "aiclk_min": 970,
+ "reach": {
+  "adaln_calls": 0,
+  "adaln_with_s_terms": 0,
+  "adaln_s_terms_calls": 0
+ },
+ "kernels": {
+  "triatt_sdpa": {
+   "fwd": {
+    "served": 1032,
+    "declined": 0
+   },
+   "pm_over_l1": []
+  },
+  "trimul_tail": {
+   "fwd": {
+    "served": 0,
+    "declined": 72
+   },
+   "rejects": {
+    "('t1:key=2x4x2', '1x1536x1536x64')": 72,
+    "('k_tiles=2', '1x1536x1536x64@64x64')": 72
+   }
+  },
+  "reblock_permute": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   },
+   "back": {
+    "served": 1104,
+    "declined": 0
+   },
+   "gated": {
+    "served": 288,
+    "declined": 0
+   }
+  },
+  "rfd3_bias": {
+   "fwd": {
+    "served": 0,
+    "declined": 0
+   }
+  },
+  "triatt_ln": {
+   "fwd": {
+    "served": 1491,
+    "declined": 0
+   }
+  }
+ },
+ "trimul_routes": {
+  "gated-move|defer": 144,
+  "t1|defer": 960
+ },
+ "bmm_res": [
+  1104,
+  0
+ ],
+ "trimul_gout": {
+  "stats": [
+   960,
+   72
+  ],
+  "rejects": {
+   "multi_chunk_channel_loop": 72
+  }
+ },
+ "trimul_tail_sub": {
+  "GIN_MOVE_STATS": [
+   0,
+   0
+  ],
+  "RES_STATS": [
+   0,
+   0
+  ],
+  "T1_STATS": [
+   960,
+   72
+  ],
+  "T2_STATS": [
+   960,
+   0
+  ],
+  "T2CM_STATS": [
+   0,
+   0
+  ],
+  "MASK_STATS": [
+   0
+  ]
+ },
+ "latches": {
+  "l1_out": {
+   "served": 0,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 144,
+   "why": []
+  },
+  "bmm_cfg": {
+   "served": 18,
+   "refused": 0,
+   "blocked": 0,
+   "declined": 0,
+   "why": []
+  }
+ },
+ "thresholds": {
+  "_IS_SMALL_GRID": true,
+  "SEQ_LEN_MORE_CHUNKING": 1536,
+  "TRANSITION_BATCH_CHUNKING_THRESHOLD": 608,
+  "TRANSITION_W_CHUNKING_THRESHOLD": 608,
+  "TRIANGLE_ATT_CHUNK_SIZE_FAST": 480,
+  "TRANSITION_W_CHUNK_SIZE": 480,
+  "TRIANGLE_MULT_L1_MAX_SEQ_FAST": 288,
+  "TRIANGLE_MULT_L1_MAX_SEQ": 256,
+  "SMALL_GRID_SEQ_TILE": 224,
+  "SMALL_GRID_PAIR_TILE_AREA": 61440,
+  "SDPA_CHUNK_MAX": 256,
+  "PAIRFORMER_PAD_MULTIPLE": 32,
+  "TRIANGLE_MULT_CHUNK_SIZE": 32
+ },
+ "fp32_softmax_stats": {
+  "calls": 0,
+  "blocked": 0,
+  "blocks": 0,
+  "fused": 0,
+  "unfused": 0,
+  "l1": 0,
+  "l1_blocks": 0,
+  "l1_refused": 0,
+  "l1_cores": 0,
+  "l1_free_retired": 0,
+  "l1_free_walked": 0,
+  "l1_padded_diverged": 0,
+  "dram_narrowed": 0
+ },
+ "addcmul_at_stats": [
+  57600,
+  0
+ ],
+ "atom_l1_stats": [
+  0,
+  0
+ ],
+ "fp32_softmax_l1_row_caps": {},
+ "transpose_l1_refused_keys": []
+}
