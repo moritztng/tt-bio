@@ -21,16 +21,20 @@ ap.add_argument("--real", type=int, default=336)
 ap.add_argument("--batch", type=int, default=1)
 ap.add_argument("--depth", type=int, default=3)
 ap.add_argument("--reps", type=int, default=20)
+ap.add_argument("--pair-any", action="store_true",
+                help="T1 writes a and b as bfp8 even where pairing 8-row items raises the busiest core's count")
 ap.add_argument("--out")
 A = ap.parse_args()
 
 from tt_bio.main import ensure_p300_mesh_descriptor
 ensure_p300_mesh_descriptor()
 import torch, ttnn
-from tt_bio import tenstorrent as T, bmm_res as B
+from tt_bio import tenstorrent as T, bmm_res as B, trimul_tail as TT1
 from tt_bio.rfd4 import network as N, trunk as TR
 import clocksample
 
+if A.pair_any:
+    TT1.t1_pair_free = lambda nu, ncores: True
 dev = T.get_device(trace=None)
 state, config = N.load_checkpoint(A.weights)
 cfg = config["nn"]
@@ -90,10 +94,22 @@ def probe(a, b_, **kw):
     return y
 
 
-B.matmul = probe
+t1_orig, t1_ms = TT1.fused_in_ln, []
+
+
+def t1_probe(*a, **kw):
+    if not on[0]:
+        return t1_orig(*a, **kw)
+    ms, y = sync_ms(lambda: t1_orig(*a, **kw))
+    if y is not None:
+        t1_ms.append(ms)
+    return y
+
+
+B.matmul, TT1.fused_in_ln = probe, t1_probe
 for _ in range(2):
     call()
-untimed, _ = sync_ms(call)
+untimed = statistics.median(sync_ms(call)[0] for _ in range(5))
 with clocksample.during(period=0.5) as clk:
     on[0] = True
     call()
@@ -115,7 +131,8 @@ done = [r for r in rows if not r.get("declined")]
 med = lambda k: round(statistics.median(r[k] for r in done), 4) if done else None  # noqa: E731
 out = {"cell": "bres_trunk", "n": n, "real": A.real, "batch": b, "calls": len(rows), "declined": len(rows) - len(done),
        "call_ms_untimed": round(untimed, 3), "trunk_ms": med("trunk_ms"), "live_ms": med("live_ms"),
-       "fresh_ms": med("fresh_ms"), "trunk_sum_ms": round(sum(r["trunk_ms"] for r in done), 3),
+       "fresh_ms": med("fresh_ms"), "pair_any": A.pair_any, "t1_calls": len(t1_ms),
+       "t1_ms": round(statistics.median(t1_ms), 4) if t1_ms else None, "trunk_sum_ms": round(sum(r["trunk_ms"] for r in done), 3),
        "levers": sorted(getattr(trunk, "_levers", ())), "aiclk": clk.summary(), "rows": rows}
 line = json.dumps(out)
 print(json.dumps({k: v for k, v in out.items() if k not in ("rows", "levers")}), flush=True)
