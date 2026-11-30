@@ -61,6 +61,12 @@
 #ifndef T1MCAST
 #define T1MCAST 0
 #endif
+// T1GMASK (trimul_tail.t1_fgate with a mask): compute runs unmasked (MASK 0) and the gathers fold the 0/1 pair mask
+// into `a` (gather.hpp GM). This reader reads the unit's mask tile into c_3 for its own gathers (T1SPLIT); the writer
+// reads its own copy.
+#ifndef T1GMASK
+#define T1GMASK 0
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "unit.hpp"
 #if T1MCAST
@@ -110,7 +116,7 @@ void kernel_main() {
     constexpr auto b_args = TensorAccessorArgs<a_args.next_compile_time_args_offset()>();
     const auto oa = TensorAccessor(a_args, get_common_arg_val<uint32_t>(7));
     const auto ob = TensorAccessor(b_args, get_common_arg_val<uint32_t>(8));
-    t1_gather::Gather<NB, IL, ABL, T1B8> gather;
+    t1_gather::Gather<NB, IL, ABL, T1B8, T1GMASK> gather;
     gather.init(tt::CBIndex::c_25, tt::CBIndex::c_27);
 #endif
 #if T1STATS
@@ -265,6 +271,12 @@ void kernel_main() {
             cb_push_back(m_cb, IL);
         }
 #if T1SPLIT
+        if constexpr (T1GMASK) {
+            const uint32_t scratch = get_write_ptr(mscratch_cb);
+            noc_async_read_page((b * St + xt) * St + yt, mk, scratch);
+            noc_async_read_barrier();
+            gather.mask(scratch, h * IL);
+        }
         const bool next = u + 1 < u0 + nunits;
         pre = next ? PRE : 0;
         if (next) read_rows(z_page(u + 1), 0, PRE * RB);
@@ -272,7 +284,7 @@ void kernel_main() {
         for (uint32_t q = Q0; q < Q0 + QN; q += 2) {
             using R = t1_q::Route<2 * CT, Q0, QN>;
             const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;
-            if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, (q - Q0) / 2);
+            if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, (q - Q0) / 2, true);
             else gather.tile(tt::CBIndex::c_21, ob, pg, h * IL, St * St, (q - Q0) / 2);
             if constexpr (T1ZIL && !T1PRE) {
                 if (next && pre < NBAR && cb_pages_reservable_at_back(x_cb, RB * Kt)) {

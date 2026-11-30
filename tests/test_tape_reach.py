@@ -46,6 +46,10 @@ ALLOWED = {
     # `duotraj.free_device_bytes` reads the card's DRAM view before any trajectory starts, to
     # refuse an interleave that will not fit. A memory query, not device work under a tape.
     "duotraj.py",
+    # `account_state.free` only deallocates tensors a holder is dropping between accounts. It
+    # produces nothing a tape could follow, and the serving host imports the module to call
+    # `drop_all` where the wheel may be absent.
+    "account_state.py",
     # The OpenFold3 training forward builds its inputs with the raw `from_torch` and wraps each
     # one in `ag.Tensor` itself, so they enter the tape as constants. A module-scope import
     # would hand it the shim and change what the gradient-parity result was measured on.
@@ -80,8 +84,11 @@ ALLOWED = {
     "rfd4/engine.py", "rfd4/pair.py",
     # DiffDock-L is inference only and nothing tapes it either. `device.py`, `capture.py` and
     # `edge_tile.py` (whose plan the CPU tests build) defer the import so `tt-bio dock` and the
-    # CPU reference path import without the wheel.
+    # CPU reference path import without the wheel. `device_loop.py` is the resident rollout:
+    # its host halves (crop, column concat, pose update) are graded by card-free tests that
+    # import the module with no wheel installed.
     "diffdock/device.py", "diffdock/capture.py", "diffdock/edge_tile.py",
+    "diffdock/device_loop.py",
     # A kernel-source patcher, not a model path.
     "kernels/trimul_tail/patch_trimul_tail.py",
     # `bindcraft2.py` defers the import because `pin_card()` has to set TT_VISIBLE_DEVICES
