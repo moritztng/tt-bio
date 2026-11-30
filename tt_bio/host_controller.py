@@ -932,6 +932,24 @@ def connect_controller(url: str) -> tuple[ControllerClient, int]:
     return client, online
 
 
+def designs_per_job(num_designs: int, workers: int, *, floor: int = 1, cap: int | None = None) -> int:
+    """How many designs of a run one job carries, for every design model with a batch axis.
+
+    A job is what one chip leases, so this is the batch a chip runs. The run spreads over the
+    workers the controller has, ``ceil(num_designs / workers)`` a job: a run with no more designs
+    than workers gets a chip a design and finishes soonest, and one with more would queue the
+    rest anyway, so its chips batch them and the batch's shared passes come off the bill.
+
+    ``floor`` is the batch a model says is nearly free at this shape (a chip is launch-bound and
+    a second design barely moves its time); below it a job fills a chip before it takes another.
+    ``cap`` bounds a job's lease, so a long run hands its chips back between jobs and the fair
+    scheduler can give one to somebody else.
+    """
+    n = max(1, int(num_designs))
+    per_job = max(int(floor), -(-n // max(1, int(workers))))
+    return max(1, min(per_job, n, int(cap) if cap else n))
+
+
 class HttpProgressQueue:
     """Queue-like adapter that forwards worker progress to the controller."""
 
@@ -945,6 +963,38 @@ class HttpProgressQueue:
             self.client.event(self.run_id, self.worker_id, event)
         except Exception:
             pass
+
+
+def _input_bytes(path: Path) -> bytes:
+    """An input file's bytes as they leave for a worker, with every relative ``file:`` made absolute.
+
+    ``file:`` in an input (a ligand's 3D file, af2ig's ``target.file``) is relative to the input, and the worker
+    reads a copy of the input in a directory of its own, where a relative path names nothing. An input without
+    one leaves byte for byte as it is.
+    """
+    raw = path.read_bytes()
+    if path.suffix.lower() not in (".yaml", ".yml") or b"file" not in raw:
+        return raw
+    import yaml
+
+    try:
+        doc = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        return raw      # the model's reader says what is wrong with it
+    moved = False
+
+    def walk(node):
+        nonlocal moved
+        if isinstance(node, dict):
+            ref = node.get("file")
+            if isinstance(ref, str) and ref.strip() and not Path(ref).expanduser().is_absolute():
+                node["file"], moved = str((path.parent / ref).resolve()), True
+            node = list(node.values())
+        for child in node if isinstance(node, list) else ():
+            walk(child)
+
+    walk(doc)
+    return yaml.safe_dump(doc, sort_keys=False, allow_unicode=True).encode() if moved else raw
 
 
 def job_payloads(jobs: list[Any]) -> list[dict[str, str]]:
@@ -964,7 +1014,7 @@ def job_payloads(jobs: list[Any]) -> list[dict[str, str]]:
         payloads.append({
             "id": job.id,
             "name": path.name,
-            "input_b64": base64.b64encode(path.read_bytes()).decode("ascii"),
+            "input_b64": base64.b64encode(_input_bytes(path)).decode("ascii"),
             **({"sidecar_b64": base64.b64encode(side.read_bytes()).decode("ascii")}
                if side is not None and side.exists() else {}),
         })

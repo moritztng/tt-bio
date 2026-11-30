@@ -9,7 +9,8 @@ A design runs 180 passes (60 network calls x 3), so `trunk_s_per_design` is 180 
 `--levers +X,Y` is the base set plus X and Y.
 Inputs are seeded normals at the released widths (pass time does not depend on values); the two
 arms' outputs on the same input are compared too (rel RMS of z), as a sanity check, not the grade.
-AICLK is sampled for the life of the run (`perf/clocksample.py`).
+AICLK is sampled for the life of the run (`aiclk`) and again inside the timed replays only, with card
+watts (`aiclk_burst`, `watts_burst`): a run median covers idle setup, where the chip sits at its burst clock.
 """
 import argparse
 import contextlib
@@ -130,13 +131,12 @@ def main():
                 traces[k] = T.capture_trace(dev, fn)
             sync()
         ms = {k: [] for k in arms}
-        burst = clk.mark()
-        for _ in range(a.reps):
-            for k in arms:
-                t = time.perf_counter()
-                ttnn.execute_trace(dev, traces[k][0], cq_id=0, blocking=True)
-                ms[k].append(1e3 * (time.perf_counter() - t))
-        rec["aiclk_burst"] = clk.summary(since=burst)   # the timed reps only
+        with clocksample.during(period=0.1) as burst:   # the timed replays only: no compile, no idle setup
+            for _ in range(a.reps):
+                for k in arms:
+                    t = time.perf_counter()
+                    ttnn.execute_trace(dev, traces[k][0], cq_id=0, blocking=True)
+                    ms[k].append(1e3 * (time.perf_counter() - t))
         for tid, res in traces.values():
             ttnn.release_trace(dev, tid)
             free(res)
@@ -154,6 +154,9 @@ def main():
     rec["reps"] = a.reps
     rec["load_end"] = os.getloadavg()[0]
     rec["aiclk"] = clk.summary()
+    rec["aiclk_burst"] = burst.summary()
+    rec["watts_burst"] = {i: {"min": round(min(w), 1), "median": round(statistics.median(w), 1),
+                              "max": round(max(w), 1)} for i, w in burst.power.items() if w}
     Path(a.out).write_text(json.dumps(rec, indent=1))
     print(json.dumps(rec, indent=1), flush=True)
 

@@ -879,9 +879,9 @@ def gin_ragged(x, wpT, wgT, bias, ckc, grid, S, mask=None, memory_config=None):
 # The model path takes it under the `trimul_t2` lever; T2 here only forces it on for the benches.
 T2 = False
 T2_STATS = [0, 0]       # served, declined
-# T2's stage ablation: compute_ln.cpp's bits 1 LN, 2 p GEMM, 4 gate GEMM + sigmoid, 8 epilogue (the reader and
-# writer still move every byte); 16 the reader skips its per-block DRAM reads, 32 the writer its writes (non-moved
-# T2 only). Diagnostic only, 0 in every model path.
+# T2's stage ablation: compute_ln.cpp's bits 1 LN, 2 p GEMM, 4 gate GEMM + sigmoid, 8 epilogue, 16 the plain form's
+# sigmoid alone (the reader and writer still move every byte); 64 the reader skips its per-block DRAM reads, 32 the
+# writer its writes (non-moved T2 only). Diagnostic only, 0 in every model path.
 T2_ABL = 0
 # T2m / T2CM data-movement ablation (bench only, 0 in every model path): reader_moved.cpp bits 1 skip the gather's
 # L1 reads, 2 skip the stage's DRAM reads; writer_moved.cpp 4 skips the g / z reads, 8 the writes.
@@ -900,6 +900,22 @@ T2_GROW = True
 # whole faces side by side, so reader_moved.cpp reads them as one 1 KB read instead of two 512 B ones. Same bytes,
 # same places, bit-identical; RFD4's tail 1.99 -> 1.91 ms at 512, 1.25 -> 1.20 at 384 (state/rfd4/bets/tri512.md).
 T2_S1K = True
+# trimul_t2_psig: the plain form's gate sigmoid on the packer thread's SFPU, interleaved with the p GEMM's sections
+# (compute_ln.cpp T2_PSIG). One more block in L1 (c_26) holds sigmoid(g) for the epilogue's multiply: 1 float32, 2 bf16
+# (the lever's form). Not with GATE, FOLD, the float32 stream, EXTRA or RNE; those callers build the program they built
+# before. The hand-off rounds sigmoid(g) where the in-DST form did not, so outputs differ from the plain tail's: RFD4's
+# tail at 352 on a Galaxy chip at 1000 MHz (rfn-wh-tail psigf352), update rel rms vs float64 0.00936 plain, 0.00724
+# float32, 0.00703 bf16; T2 7.32 -> 6.26 ms a call at batch 4 (bf16), 2.05 -> 1.78 at batch 1. T2_PSIG forces a form on
+# for the benches.
+T2_PSIG = 0
+
+
+def _t2_psig(gate=False, fold=False, res32=False, extra=0):
+    """0, or the hand-off form (1 float32, 2 bf16) the call's program takes."""
+    mode = T2_PSIG or (2 if _lever("trimul_t2_psig") else 0)
+    return mode if not (gate or fold or res32 or extra or RNE) and _sigpoly() else 0
+
+
 T2_KEYS = {(4, 4), (8, 8)}   # (kt, nt): c_z 128 and 256 (ESMFold2)
 # T2_FOLD (off): fold the LN's centring and gamma into Wp, LN(x) @ Wp = rstd * (x @ Wc) + beta @ Wp with
 # Wc = (I - 11^T / K) diag(gamma) Wp, so compute_ln.cpp only needs rstd and skips four of the LN's five Kt-tile
@@ -1003,7 +1019,8 @@ T2_HIFI2_KEYS = {(8, 12)}
 
 def t2_mm_fid(kt, nt, gate):
     """The p GEMM's own fidelity when it is not the caller's, else None."""
-    on = T2_HIFI2 or _lever("trimul_tail_hifi2")
+    from .tenstorrent import hifi2_allowed
+    on = T2_HIFI2 or (_lever("trimul_tail_hifi2") and hifi2_allowed())  # HiFi2 here hangs Wormhole chips
     return ttnn.MathFidelity.HiFi2 if on and not gate and (kt, nt) in T2_HIFI2_KEYS else None
 
 
@@ -1275,6 +1292,9 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     mmfid = t2_mm_fid(kt, nt, gate)
     if mmfid is not None:
         defines = defines + [("T2_MM_FID", str(mmfid.value))]
+    psig = _t2_psig(gate, fold, res32, EXTRA)
+    if psig:
+        defines = defines + [("T2_PSIG", "1")]
     if res32:   # the float32 z straight to DST: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[7] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -1301,6 +1321,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
            _cb_fmt(13, core_grid, 1, f32), _cb_fmt(14, core_grid, Mb if fold else 1, f32),
            _cb_fmt(16, core_grid, max(kt, nt) if stats is not None else kt, f32),
            _cb_fmt(17, core_grid, max(kt, nt) if stats is not None else kt, f32)]
+    if psig:
+        cbs.append(_cb_fmt(26, core_grid, blk, ttnn.bfloat16 if psig == 2 else f32))
     if stats is not None:
         cbs += [_cb_fmt(22, core_grid, blk, resid.dtype), _cb(23, core_grid, 1), _cb_fmt(24, core_grid, 2 * Mb, f32)]
         fmt = ttnn.CBFormatDescriptor(buffer_index=25, data_format=f32, page_size=256)
@@ -1425,7 +1447,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), str(g.dtype), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
-           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
+           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
            None if moved is None else (spec(moved[0]), moved[1], P), fold, copy is not None,
            _t2_mcast(kt, nt, wg is not None, 0, grid), str(t2_mm_fid(kt, nt, wg is not None)), stats is not None)
     entry = _CACHE.get(key)
@@ -1630,7 +1652,7 @@ def fused_tail_ln_cm(xcm, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None
     P = parts(T2CM_MIN_P or balance_split(_tiles(xcm.shape[2]) ** 2, grid[0] * grid[1])) or parts(1)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2cm", spec(xcm), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), tuple(grid),
-           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, T2_ABL, T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
+           tuple(str(c) for c in ckc), float(eps), _sigpoly(), RNE, T2_ABL, _t2_psig(), T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, T2_ZW, tuple(block), P, gate,
            tuple(None if t is None else spec(t) for t in ex), c_off, _t2_mcast(kt, nt, gate, extra, grid),
            str(t2_mm_fid(kt, nt, gate)), bool(rot))
     entry = _CACHE.get(key)
@@ -1823,6 +1845,7 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     (kernels/trimul_in_t1/gather.hpp), 1 KB per channel tile a core gathers. `fg` (t1_fgate) has no p / g CBs and
     spends part of their L1 on a second channel tile in each a / b CB, so the gathers keep running through the next
     item's layer_norm instead of idling on an empty CB. `plan`: this (groups, il) instead of `t1_plan`'s (t1_fit's search).
+    `mask`: True the mask goes through compute, "gather" the gathers fold it (t1_fgate).
     `ng`: one launch's g_out tiles (`t1_group`), else the largest group's. The g_out CBs must hold whole pushes of
     exactly the launch's NG: a 2 x 4 tile c_19 taking 3-tile pushes wraps inside a push and corrupts g_out.
     `stats` (fused_in_ln's forwarded row statistics): the mean and rstd CBs hold as many row tiles as the z CB, and c_22
@@ -1853,7 +1876,9 @@ def t1_cb_plan(kt, ct2, ntg, mask, rb=None, nb=None, il=None, w8=False, split=Fa
     if ng:
         bf += [(18, kt * ng),    # Wg_out [K, N] of the group, resident
                (19, 2 * ng)]     # g_out of one row tile, double buffered
-    if mask:
+    if mask == "gather":         # t1_fgate with a mask: the mask tile of each gathering core, nothing in compute
+        bf += [(28, 1)] + ([(3, 1)] if split else [])
+    elif mask:
         bf += [(3, 1), (6, il),  # the mask tile and its row-broadcast cuts
                (15, 4)]          # g * m of one block
     if T1_LN1 and groups > 1:
@@ -1874,8 +1899,10 @@ T1_B8_CBS = (2, 21, 24, 25)       # a / b on their way out and the gather stagin
 T1_G8 = False
 T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8)}
 # trimul_t1_fgate: p and g of a channel tile in one 2 x 2 matmul block and a = p * sigmoid(g) on the packer's SFPU in
-# DST, no p / g round trip through L1 and no FPU gate multiply (kernels/trimul_in_t1 T1FGATE). Unmasked calls with the
-# packer sigmoid only: the mask multiply has no room in a 4-tile fp32 DST half. T1_FG forces it on for the benches.
+# DST, no p / g round trip through L1 and no FPU gate multiply (kernels/trimul_in_t1 T1FGATE). Packer sigmoid only.
+# The mask multiply has no room in a 4-tile fp32 DST half, so a masked call qualifies only when the caller says its
+# mask is 0/1 (`mask01`): compute then runs unmasked and the gathers zero `a` where the mask does (T1GMASK), which is
+# the unmasked result times the mask, value for value. T1_FG forces it on for the benches.
 T1_FG = False
 T1_FG_KEYS = {(12, 16, 12)}
 T1_FGD = 2                        # channel tiles in each a / b CB under t1_fgate
@@ -1891,8 +1918,9 @@ T1_WFL = 0
 T1_STATS_RND = 2
 
 
-def t1_fgate(key, mask, fg=False):
-    return bool(fg or T1_FG) and key in T1_FG_KEYS and mask is None and _t1_psig() and not RNE & 1
+def t1_fgate(key, mask, fg=False, mask01=False):
+    return (bool(fg or T1_FG) and key in T1_FG_KEYS and (mask is None or mask01) and _t1_psig()
+            and not RNE & 1)
 
 
 def t1_cb_b8(i, w8, b8):
@@ -1916,11 +1944,15 @@ def t1_host_weights(g_in_t, p_in_t, g_out_t):
     return p_in_t.t().contiguous(), g_in_t.t().contiguous(), g_out_t.contiguous()
 
 
-def t1_pair_free(nu, ncores):
+def t1_pair_free(nu, ncores, near=False):
     """Whether running `nu` 8-row items in face-pair pairs (bfp8 a / b, t1_unit) keeps the busiest core's item count.
     Where it does not (256 tokens on a 110-core p300c: 4 items instead of 3, the trunk 0.987x in t1s run5), a and b
-    stay bf16. On a 130-core p150a it is free at 256 and 512 tokens, not at 384 (5 items -> 6)."""
-    return 2 * -(-nu // (2 * ncores)) == -(-nu // ncores)
+    stay bf16. On a 130-core p150a it is free at 256 and 512 tokens, not at 384 (5 items -> 6).
+    `near` also pairs where the busiest core goes from seven or more items to one more: the contraction then reads
+    half the bytes and T1 writes half, which outweighs the item (352 tokens on a 72-core Wormhole chip, 7 -> 8 at
+    batch 1 and 27 -> 28 at batch 4: trunk call 408.4 -> 405.5 and 1379.5 -> 1297.7 ms, state/rfn/WH-BYTES.md)."""
+    one, two = -(-nu // ncores), 2 * -(-nu // (2 * ncores))
+    return two == one or (near and two - one <= one // 7)
 
 
 def t1_split(nu, ncores, pair=False):
@@ -2064,6 +2096,9 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     d = KERNEL_DIR.parent / "trimul_in_t1"
     m = mask if mask is not None else x
+    gm = fg and mask is not None            # the gathers fold the mask, compute and the reader's cuts run unmasked
+    cmask = int(mask is not None and not gm)
+    gmd = [("T1GMASK", "1")] if gm else []
     abl = [("ABL", str(T1_ABL))] if T1_ABL else []
     if T1_WFL:
         abl.append(("T1WFL", "1"))
@@ -2074,23 +2109,23 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
     st = [("T1STATS", "1"), ("T1STATS_RND", str(T1_STATS_RND))] if stats is not None else []
     reader = ttnn.KernelDescriptor(
         kernel_source=str(d / "reader.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, qn, St, int(mask is not None), ng, rb, (inv << 16) | inv,
+        compile_time_args=[kt, qn, St, cmask, ng, rb, (inv << 16) | inv,
                            eps_bits, q0, n0, ntg, il]
         + acc(xn if ln1 == 2 else x) + acc(wpT) + acc(wgT) + acc(wgo) + acc(ln_w) + acc(ln_b) + acc(m)
         + ([ct2, nb] + acc(outs[0]) + acc(outs[1]) if split else []) + (acc(stats) if st else []),
-        defines=abl + pre + sp + st + ([("T1B8", "1")] if b8 else []) + ([("T1MCAST", "1")] if mcast else []),
+        defines=abl + pre + sp + st + gmd + ([("T1B8", "1")] if b8 else []) + ([("T1MCAST", "1")] if mcast else []),
         runtime_args=rd, common_runtime_args=[0] * ((9 if split else 7) + bool(st) + len(mc)),
         config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(d / "writer.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[ct2, St, nb, ng, q0, qn, n0, ntg, il] + acc(outs[0]) + acc(outs[1]) + acc(outs[2])
-        + ([kt] + acc(xn) if ln1 == 1 else []),
-        defines=abl + xout + sp + ([("T1B8", "1")] if b8 else []), runtime_args=wr,
-        common_runtime_args=[0] * (4 if ln1 == 1 else 3), config=ttnn.WriterConfigDescriptor())
+        + ([kt] + acc(xn) if ln1 == 1 else []) + (acc(mask) if gm else []),
+        defines=abl + xout + sp + gmd + ([("T1B8", "1")] if b8 else []), runtime_args=wr,
+        common_runtime_args=[0] * (4 if ln1 == 1 or gm else 3), config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
         kernel_source=str(d / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, qn, T1_SBW, int(mask is not None), _sigpoly(), RNE, ng, q0, ct2, il],
+        compile_time_args=[kt, qn, T1_SBW, cmask, _sigpoly(), RNE, ng, q0, ct2, il],
         defines=abl + xout + pre + sp + st + ([("T1FGATE", "1")] if fg else [])
         + ([("LN_BLK", str(T1_LN_BLK))] if T1_LN_BLK != 1 else []), runtime_args=cp,
         # fp32 DEST always, as T2: the LayerNorm statistics live in fp32 CBs. The fidelity stays
@@ -2098,7 +2133,8 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=fid, math_approx_mode=approx, fp32_dest_acc_en=True,
             dst_full_sync_en=full))
-    bf, f32 = t1_cb_plan(kt, ct2, ntg, mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8, fg=fg, ng=ng,
+    bf, f32 = t1_cb_plan(kt, ct2, ntg, "gather" if gm else mask is not None, nb=nb, il=il, w8=w8, split=split, b8=b8,
+                         fg=fg, ng=ng,
                          stats=bool(st))
     g8 = outs[2].dtype == ttnn.bfloat8_b
     cbs = ([_cb_fmt(i, core_grid, t, ttnn.bfloat8_b)
@@ -2109,14 +2145,16 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
 
 
 def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8=False, g8=False, fg=False,
-                sp=False, stats=None):
+                sp=False, stats=None, mask01=False, b8_near=False):
     """`[a, b, g_out]` of the trimul input side from the raw pair `x`, one kernel:
     xn = layer_norm(x; ln_w, ln_b, eps), [a | b] = (xn @ wpT^T) * sigmoid(xn @ wgT^T), `a` times
     the pair mask when `mask` is given, both [B, C, S, S] (gin_moved's layout), and
     g_out = xn @ wgo as [*x.shape[:-1], N]. None when T1 is off or does not cover the call;
-    nothing is allocated then. `x` is not touched. `b8` (or T1_B8) writes a and b as bfp8, `g8` (or T1_G8) g_out
+    nothing is allocated then. `x` is not touched. `b8` (or T1_B8) writes a and b as bfp8 (8-row items only where
+    `t1_pair_free` says so, `b8_near` its wider form), `g8` (or T1_G8) g_out
     at the T1_G8_KEYS (whole tiles: compute packs c_19 as bfp8, the writer moves 1088-byte pages), `fg` (or T1_FG)
-    the gate fused in DST (t1_fgate), `sp` both data-movement cores gathering wherever it fits (T1_SPLIT).
+    the gate fused in DST (t1_fgate; with a mask only under `mask01`, the caller's word that the mask holds nothing
+    but 0 and 1), `sp` both data-movement cores gathering wherever it fits (T1_SPLIT).
     `stats`: x's row statistics from the kernel that wrote it, ROW_MAJOR float32 [B, S, S/32, 64] (per 32-row tile of
     x the 32 row means, then the 32 rsqrt(var + eps), biased variance at this `eps`); the layer_norm then only centres
     and scales."""
@@ -2140,15 +2178,16 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
     pkey = (int(x.shape[-1]) // TILE, 2 * C // TILE, int(wgo.shape[-1]) // TILE)
     groups, il = t1_plan(pkey, w8)
     il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
-    b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1]))
-    nb, split = t1_dm(pkey, mask is not None, w8, b8, sp)
+    b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
+    fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
+    # the fgate plan's mask is one tile a gathering core, not compute's mask CBs
+    nb, split = t1_dm(pkey, mask is not None and not fg, w8, b8, sp)
     mc = _t1_knob(T1_MCAST, pkey, 0)
     mcast = bool(mc) and (mc != 2 or split) and grid[0] * grid[1] > 1
     alloc = lambda s, dt=ttnn.bfloat16: ttnn.allocate_tensor_on_device(  # noqa: E731
         ttnn.Shape(s), dt, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
     ab = ttnn.bfloat8_b if b8 else ttnn.bfloat16
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
-    fg = t1_fgate(pkey, mask, fg) and groups == 1
     outs = [alloc([B, C, S, S], ab), alloc([B, C, S, S], ab),
             alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16)]
     key = ("t1", str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
@@ -2171,7 +2210,8 @@ def fused_in_ln(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask=None, eps=1e-5, b8
                                       (mask if mask is not None else x).buffer_address()] + (
                                      [outs[0].buffer_address(), outs[1].buffer_address()] if split else []) + (
                                      [stats.buffer_address()] if stats is not None and ln1 != 2 else []) + entry["mc"]
-        writer.common_runtime_args = [o.buffer_address() for o in outs] + ([xn.buffer_address()] if ln1 == 1 else [])
+        writer.common_runtime_args = [o.buffer_address() for o in outs] + (
+            [xn.buffer_address()] if ln1 == 1 else [mask.buffer_address()] if fg and mask is not None else [])
         pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
         ttnn.generic_op([src, wpT, wgT, wgo, ln_w, ln_b] + ([mask] if mask is not None else []) + outs
                         + ([xn] if ln1 == 1 else []) + ([stats] if stats is not None and ln1 != 2 else []), pd)

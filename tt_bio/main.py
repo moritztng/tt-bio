@@ -5152,7 +5152,8 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
                   spec_subset, annotated_cif: bool, validate: bool, fast: bool = False,
                   controller: str | None = None, run_id: str | None = None, owner: str | None = None,
                   sampling: dict | None = None, tsr_k: float | None = None,
-                  save_trajectory_every: int = 0, shards: int | None = None) -> None:
+                  save_trajectory_every: int = 0, shards: int | None = None,
+                  chips: int | None = None) -> None:
     """`tt-bio design --model rfd4`: a design spec to annotated-CIF designs.
 
     The host path is RFD4's own (tt_bio/_vendor/rfd4_prep): the spec is built into an
@@ -5186,7 +5187,7 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
         try:
             design_via_controller(inputs, out_dir,
                                   controller_url=controller, num_designs=num_designs,
-                                  shards=shards,
+                                  shards=shards, chips=chips,
                                   backend=backend,
                                   recipe=recipe, nsteps=nsteps, seed=seed, only=only,
                                   validate=validate, annotated_cif=annotated_cif, fast=fast,
@@ -5209,7 +5210,7 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
                               on_design=lambda example_id, tokens, cif: click.echo(
                                   f"  {example_id}: {tokens} tokens <- {cif}"),
                               on_write=lambda path: click.echo(f"    -> {path}"))
-    except NotImplementedError as e:
+    except (NotImplementedError, FileExistsError) as e:
         raise click.ClickException(str(e))
     except (ValueError, KeyError, FileNotFoundError) as e:
         raise click.ClickException(f"{type(e).__name__}: {e}")
@@ -5378,14 +5379,18 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
                    "running locally; compute comes from that cluster's workers. boltzgen: the "
                    "pipeline's own fleet path (merge + filter here). rfd3: one shard per spec, "
                    "each worker runs its shard in-process on its own card and ships CIFs back. "
-                   "rfd4: one job per design (spec entries times --num_designs), each carrying "
-                   "its own prepared input, with a metrics.json collecting what landed.")
+                   "rfd4: the designs of each spec entry are cut into batched jobs, a chip a job, "
+                   "each carrying its own prepared input, with a metrics.json collecting what landed.")
 @click.option("--run-id", "run_id", default=None,
               help="Use this run id on the controller (lets the submitter cancel the run later). "
                    "Requires --controller.")
 @click.option("--owner", default=None,
               help="Opaque fairness key (e.g. a hashed session id) the controller uses to "
                    "fair-share devices across users. Requires --controller.")
+@click.option("--chips", type=click.IntRange(min=1), default=None,
+              help="rfd4, pxdesign with --controller: how many of the controller's chips this run "
+                   "was given. Its designs are split over that many and a chip batches the rest. "
+                   "Default: the workers online.")
 @torch.no_grad()
 def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                checkpoint, golden_dir, num_timesteps, seed, partial_t, fp32_residual,
@@ -5394,7 +5399,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                partial_t_latent, couple_partial_t, inverse_folding, save_trajectory_every,
                host_threads,
                protocol, steps, configs, budget, reuse, fast, diffusion_trace, debug, log,
-               controller, run_id, owner):
+               controller, run_id, owner, chips):
     """Run structure design on Tenstorrent: generate new protein binders, scaffolds,
     or sequences from a specification instead of folding an existing one.
 
@@ -5577,7 +5582,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                     Path(inputs), out_dir or "./designs", controller_url=controller,
                     num_designs=num_designs if num_designs is not None else 1,
                     n_step=n_step, seed=seed, run_id=run_id, owner=owner,
-                    shards=len(cards) or None)
+                    shards=len(cards) or None, chips=chips)
             except (ValueError, FileNotFoundError) as e:
                 raise click.ClickException(str(e))
             click.echo(f"Done — {len(rows)} design(s) → {out_dir or './designs'}")
@@ -5612,7 +5617,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                                               partial_t_latent, couple_partial_t,
                                               inverse_folding),
                       tsr_k=tsr_k, save_trajectory_every=save_trajectory_every,
-                      shards=len(cards) or None)
+                      shards=len(cards) or None, chips=chips)
         return
 
     # --model rfd3

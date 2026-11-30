@@ -772,16 +772,16 @@ def main(argv=None):
                                              "concluded": concluded, "lock": p.get("lock", ""), "lend": p.get("lend", False), "sweep": not a.dry_run, "outdirs": outdirs})
         except Exception as e:  # an unreachable box is skipped, never fatal
             log(f"{name}: probe failed: {e}")
-    # a box whose probe failed hides its done files, so its ledger counts as for a dark box: 10-25 13:44Z a qb2 probe timeout
-    # turned 825 qb2-done cells undone and feed queued 29 of them, graded days before, on qb1's four chips
-    dark |= set(P) - set(st)
+    # a box not probed this pass hides its done files, so its ledger `done` stands: 10-25 13:44Z a qb2 probe timeout turned
+    # 825 qb2-done cells undone and feed queued 29 of them, graded days before, on qb1's four chips; 11-30 08:53Z .111 went
+    # back to JapanFold and 103 cells done only there were placed again on three other Galaxies
     # 1. account every ledger entry: done, pending, or a failed attempt
     before = {k: L.get("state") for k, L in ledger.items()}
     for c in cs:
         L = ledger.get(c["key"])
         hosts = [n for n in st if P[n]["arch"] == c["arch"]]
         c["is_done"] = (any(all(st[n]["exists"].get(x) for x in c["done"]) for n in hosts)
-                        or bool(L) and L.get("state") == "done" and L.get("host") in dark and L.get("hash") == c["hash"])
+                        or bool(L) and L.get("state") == "done" and L.get("host") not in st and L.get("hash") == c["hash"])
         if not L:
             continue
         if L.get("hash") != c["hash"]:          # the row changed the cell: fresh start
