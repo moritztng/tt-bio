@@ -8,6 +8,8 @@
 #   abN-bB   paired traced trunk at batch B, base against l1, interleaved reps (a loaded host does not move it)
 #   dN-wW    whole designs at width W, l1 / base / l1 / base, AICLK sampled during every call
 #   mN-wW    one design in two different batches at width W must come out the same (mates.py), each arm
+#   xN-AvB   whole designs at width A against width B on main's route (base arm), B / A / B / A, 16 designs a call:
+#            the lane question (256 b8 as two lanes of 4 or one lane of 8), self-contained on whatever chip runs it
 #   fN       the fused route for ONE design below T1's floor: paired traced trunk at N tokens b1, base arm with
 #            trimul_tail.MIN_N = N (T1, DRAM route, pair_tail), stack arm main's chain. Speedup < 1 means fused wins.
 #   bash perf/rfd4/bhbatch/run.sh <chip> <outdir> [legs]      (run from a snapshot tree with .sha)
@@ -51,6 +53,12 @@ for leg in ${3:-test oc256-b4 oc128-b32 ab256-b4 ab128-b32 ab256-b8 ab128-b16 oc
           k=$(ls -d $R/$leg-$arm-* 2>/dev/null | wc -l)
           TT_BIO_LEVERS=$(levers $arm) timeout 1500 $PY perf/rfd4/b128/designs.py --spec $HOME/rfd4-inputs/pdl1-$n.yaml \
             --weights $W --out $R/$leg-$arm-$k --width $b --designs $d || break
+        done ;;
+    x*) w=${leg#*-}
+        for b in ${w#*v} ${w%v*} ${w#*v} ${w%v*}; do
+          k=$(ls -d $R/$leg-w$b-* 2>/dev/null | wc -l)
+          TT_BIO_LEVERS=$BASE timeout 1500 $PY perf/rfd4/b128/designs.py --spec $HOME/rfd4-inputs/pdl1-$n.yaml \
+            --weights $W --out $R/$leg-w$b-$k --width $b --designs 16 || break
         done ;;
     m*) for arm in base l1; do
           TT_BIO_LEVERS=$(levers $arm) timeout 1200 $PY perf/rfd4/bhbatch/mates.py --spec $HOME/rfd4-inputs/pdl1-$n.yaml \
