@@ -322,6 +322,12 @@ class FlowNetwork:
         self.plan = plan
         self._conditioned: dict = {}
         self._like = None
+        #: A `heads.DeviceHeads` runs the heads on the card, on s before it is read back, and
+        #: only their outputs come down. Pays where the host heads sit between trunk calls (one
+        #: lane, or chunks); with lanes they already run under the next lane's trunk. Needs a
+        #: trunk whose `collect` takes a readout.
+        self.device_heads = None
+        self._head_masks: dict = {}
 
     def __call__(self, x_t: dict[str, Any], t: dict[str, float], *, recycle_depth: int,
                  step: int) -> dict[str, dict[str, Any]]:
@@ -394,15 +400,52 @@ class FlowNetwork:
     def collect(self, launched):
         """Wait for the trunk and read s back. The card is free from here on."""
         batch, depth, step, pending = launched
-        s, _z = self.trunk.collect(pending) if hasattr(self.trunk, "collect") else pending
+        if not hasattr(self.trunk, "collect"):
+            s, _z = pending
+        elif self.device_heads is not None:
+            s, _z = self.trunk.collect(pending, lambda s_out, n: self._card_heads(s_out, n, batch, step))
+        else:
+            s, _z = self.trunk.collect(pending)
         self.passes += depth
         return s, batch, step
+
+    def _card_heads(self, s_out, n: int, batch: dict, step: int) -> dict[str, dict[str, Any]]:
+        """`FlowGlue.heads` on the trunk's s while it is still on the card, read back."""
+        import ttnn
+
+        from ..tenstorrent import download
+
+        dh = self.device_heads
+        key = (int(s_out.shape[0]), int(s_out.shape[1]))
+        if key not in self._head_masks:  # the emit masks read the features only, never the state
+            self._head_masks[key] = dh._upload_masks(batch, key[1])
+        out = dh(s_out, batch, insertion=self.keeps_insertion(step), masks_dev=self._head_masks[key])
+        host = {}
+        for head, fields in out.items():
+            host[head] = {}
+            for name, t in fields.items():
+                h = download(t)
+                host[head][name] = h[:, :n, :n] if head == "insertion" else h[:, :n]
+                ttnn.deallocate(t)
+        return host
 
     def complete(self, collected) -> dict[str, dict[str, Any]]:
         """The heads on a collected s, host work `sampler.run_lanes` runs under the next lane's trunk."""
         s, batch, step = collected
+        if not torch.is_tensor(s):  # the card ran them (`device_heads`)
+            return s
         with torch.no_grad():
             return self.glue.heads(s, batch, insertion=self.keeps_insertion(step))
+
+    def release(self) -> None:
+        """Free the emit masks the card's heads read; the heads' weights belong to the engine."""
+        import ttnn
+
+        for masks in self._head_masks.values():
+            for t in masks:
+                if t is not None and t.is_allocated():
+                    ttnn.deallocate(t)
+        self._head_masks.clear()
 
     def keeps_insertion(self, step: int) -> bool:
         """Whether this step's insertion logits can still be read. The sampler keeps them from its
