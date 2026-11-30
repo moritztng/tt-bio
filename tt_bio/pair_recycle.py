@@ -39,12 +39,10 @@ def _l1(kt: int) -> int:
 
 
 def eligible(z, init, wt) -> bool:
-    """z [B, n, n, C] bf16 and init bf16 or bfp8, TILE in DRAM, n and C tile multiples, no padding; W' [1, 1, C, C] bf16."""
+    """z and init [B, n, n, C] bf16 or bfp8 TILE in DRAM, n and C tile multiples, no padding; W' [1, 1, C, C] bf16."""
     if _ops.declines_under_tape("pair_recycle", z, init, wt):
         return False
-    # A bfloat8_b z returns non-finite values on Wormhole (recycle_fused.py --probe; init and the output as
-    # bfloat8_b are right), so the bfp8 pair stream keeps the composed path until that is found.
-    if wt.dtype != ttnn.bfloat16 or z.dtype != ttnn.bfloat16 or init.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
+    if wt.dtype != ttnn.bfloat16 or any(t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) for t in (z, init)):
         return False
     if any(t.layout != ttnn.TILE_LAYOUT
            or t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
