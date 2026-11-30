@@ -67,13 +67,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   from 48.2 to 44.8 s; a single 336-token design gains under 1 %. Designs at those sizes can differ from
   0.49.0's for the same seed and pass the design quality grade, 32 designs a side at batch 1 and batch 4. No
   other model changes.
-- **An RFD4-Proteina recycle starts on one program on Wormhole.** The recycled pair input (the norm of the last
+- **An RFD4-Proteina recycle starts on one program.** The recycled pair input (the norm of the last
   pair, its projection and the add) is one kernel instead of three (lever `pair_recycle`, on by default for
-  RFD4-Proteina on Wormhole, normal and `--fast`). With the entry above, four 336-token designs on one Wormhole
+  RFD4-Proteina on Wormhole and Blackhole, normal and `--fast`). With the entry above, four 336-token designs on one Wormhole
   chip at 1000 MHz drop from 21.5 to 20.0 s each and a single one from 25.3 to 24.9 s; under `--fast` a design
   gains 0.3 s. Designs can differ from 0.49.0's for the same seed. The two entries pass the design quality grade
-  as one set, 32 designs a side at batch 1 and batch 4, and `--fast` passes with the lever on its own. No other
-  model changes.
+  as one set, 32 designs a side at batch 1 and batch 4, and `--fast` passes with the lever on its own. On one
+  Blackhole card a 512-token design drops from 20.8 to 20.5 s at 1200 MHz and passes the grade, 32 designs a side.
+  No other model changes.
 - **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
   value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
   on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
