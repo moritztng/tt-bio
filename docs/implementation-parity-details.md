@@ -744,7 +744,7 @@ Moved here verbatim from [Implementation parity](implementation-parity.md) on 20
 summary page carries the verdicts and the method and this page carries the dated record behind
 them. The net-tally narrative that opened the summary's verdict section is first.
 
-Net: 37 PASS, 7 PASS-caveated, 2 GAP-evidenced (boltz2-9ncy-nomsa, root-caused below; af2ig-trunk-device, a measured bfloat16 floor the leg gates as such). The three Boltz-2 affinity
+Net: 38 PASS, 7 PASS-caveated, 2 GAP-evidenced (boltz2-9ncy-nomsa, root-caused below; af2ig-trunk-device, a measured bfloat16 floor the leg gates as such). The three Boltz-2 affinity
 legs were re-run with MSA (Boltz-2's production default — a pharma user folds a
 target whose homologs are known, so the MSA is fed); the earlier single-sequence
 rows are retained and relabeled `non-default`. The MSA legs score 9 PASS / 3 GAP

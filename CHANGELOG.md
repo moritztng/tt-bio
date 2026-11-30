@@ -6,6 +6,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **DiffDock-L docking is now part of the release gate.** Leg `diffdock-pb2` docks two PoseBusters complexes
+  on a Blackhole card at four seeds with the default recipe and compares each ten-pose set with upstream
+  DiffDock-L's poses for the same complexes. It passes while the card's poses are no further from upstream's
+  than upstream's own seeds are from each other. See `docs/implementation-parity.md`.
 - **RFD4-Proteina builds its initial pair about four times faster on the card.** The gather of the distance-bin
   rows now runs as memory reads instead of a copy loop, about 0.42 s less per design at 352 tokens on one Wormhole
   chip at 1000 MHz (24.46 s to 24.05 s). Designs are bit-identical on Wormhole and Blackhole.

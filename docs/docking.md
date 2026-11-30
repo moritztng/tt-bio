@@ -39,6 +39,10 @@ torch, 24.7 %. On Blackhole both networks' convolutions use a fused kernel by de
 default also scores 24.7 % on the subset (paired 95 % interval -3.5 to +3.5 points). Wormhole
 runs the unfused form.
 
+Every release re-checks this on a Blackhole card: two PoseBusters complexes are docked at four
+seeds and the poses must sit as close to upstream's as upstream's own seeds sit to each other.
+The numbers are in [implementation-parity.md](implementation-parity.md).
+
 One deliberate difference from upstream: where upstream keeps at most 32 neighbours per ligand
 atom, this port keeps every neighbour inside the radius, because the subset upstream's cap keeps
 changes when you rotate the same molecule and a pose should not depend on the frame its input

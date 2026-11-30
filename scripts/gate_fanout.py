@@ -281,13 +281,18 @@ LEND_READ_S = 300
 #: windows.tsv is the one booking record (spd_backfill.py reads it the same way), so a window that slides takes the
 #: quiet with it.
 QUIET_LEAD_S = 900
+#: `"yield": true` on a host makes each of its cards wait for the windows other rows booked on it: a leg starts on a
+#: card only if it is expected to end before the card's next booking, the feed's own rule. Without it a leg's
+#: `book.py take` moves every booking behind it later, and on 11-29 a tier-B grade given qb2's chips 0-2 sat 14-19 h
+#: behind back-to-back legs. A gate's own bookings (owner release:*) hold nothing.
 #: The host's 1-min loadavg per core, read with QUIET. The timed leg's folds are host-dispatch-bound, and a pool
 #: host carries other tenants the gate's own quiet hold does not reach: on 11-29 `perf wh` read esmfold2-fast
 #: -16.2 % on g103 at 40/64 and boltz2 -20.9 % on g112 at 24/64, both on trees that had touched neither model,
 #: and +1.3 % on g107 at 9/64. So a timed leg goes to the least loaded of its --timed hosts (`Gate._quietest`).
 LOAD = "awk -v n=$(nproc) '{print \"LOAD\", $1/n}' /proc/loadavg"
 QUIET = ("awk -F'\\t' -v n=$(date +%s) -v k=$(ls /dev/tenstorrent 2>/dev/null | grep -c '^[0-9]') "
-         "'k && n<$2 && split($4,c,\",\")>=k {print \"QUIET\", $1, $2}' ~/spd/feed/windows.tsv 2>/dev/null")
+         "'n<$2 && $3 !~ /^release:/ {print \"BOOKED\", $1, $2, $4} "
+         "k && n<$2 && split($4,c,\",\")>=k {print \"QUIET\", $1, $2}' ~/spd/feed/windows.tsv 2>/dev/null")
 NONE_LENT_S = 1800
 REQUEUED = "requeued"     # run_in_pool's note for an attempt the pool put back after a chip recall
 REQUEUE_GRACE_S = 3       # the pool requeues right after the job exits; give it that long before reading rc
@@ -1053,6 +1058,7 @@ class Host:
     # (read at, LEND-AT epoch, pool PAUSEd, lend mode's skip regex, first read with no chip lent, latest reserved_until)
     lend: tuple = (float("-inf"), None, False, None, None, None)
     quiet: tuple = ()      # (start, end) of each whole-box window not yet over, read with `lend`
+    booked: tuple = ()     # (start, end, cards) of each window another row holds, read with `lend`
     load: float = 0.0      # 1-min loadavg per core, read with `lend`
 
     def read_lend(self) -> None:
@@ -1072,7 +1078,7 @@ class Host:
             lines = r.stdout.splitlines()
             skip = next((ln.split(" ", 1)[1] for ln in lines if ln.startswith("LENDSKIP ")), None)
             reserved = max((int(ln.split()[1]) for ln in lines if ln.startswith("RESERVED ")), default=None)
-            words = [w for ln in lines if not ln.startswith(("LENDSKIP ", "RESERVED ", "QUIET ", "LOAD ")) for w in ln.split()]
+            words = [w for ln in lines if not ln.startswith(("LENDSKIP ", "RESERVED ", "QUIET ", "BOOKED ", "LOAD ")) for w in ln.split()]
             at = next((int(w) for w in words if w.isdigit()), None)
             now = time.time()
             none = (self.lend[4] or now) if "NONELENT" in words else None
@@ -1080,16 +1086,22 @@ class Host:
         if self.lend[0] > time.time() - LEND_READ_S:    # the read answered
             self.quiet = tuple((int(a), int(b)) for ln in r.stdout.splitlines() if ln.startswith("QUIET ")
                                for a, b in [ln.split()[1:3]])
+            self.booked = tuple((int(a), int(b), frozenset(map(int, cs.split(","))))
+                                for ln in r.stdout.splitlines() if ln.startswith("BOOKED ")
+                                for a, b, cs in [ln.split()[1:4]])
             self.load = next((float(ln.split()[1]) for ln in r.stdout.splitlines() if ln.startswith("LOAD ")), self.load)
 
-    def lent(self, leg: "Leg") -> bool:
-        """True while `leg` must not start here: it would reach a whole-box window's quiet (from `quiet`), or the
+    def lent(self, leg: "Leg", card=None) -> bool:
+        """True while `leg` must not start here: it would reach a whole-box window's quiet (from `quiet`), on a
+        `"yield"` host it would reach a window another row booked on `card` (from `booked`), or the
         host's pool would not start it (from `lend`): paused, no chip lent for NONE_LENT_S,
         a lend window its cap reaches, or lend mode with the leg's job name in pool.sh's LEND_SKIP and no reserved chip
         whose reservation outlasts the leg's cap."""
         _, at, paused, skip, none, reserved = self.lend
         now = time.time()
-        return any(now + leg.expect_s >= start - QUIET_LEAD_S and now < end for start, end in self.quiet) or paused or (none is not None and time.time() - none >= NONE_LENT_S) \
+        return any(now + leg.expect_s >= start - QUIET_LEAD_S and now < end for start, end in self.quiet) \
+            or (self.cfg.get("yield") and any(card in cs and now + leg.expect_s >= start and now < end
+                                              for start, end, cs in self.booked)) or paused or (none is not None and time.time() - none >= NONE_LENT_S) \
             or (at is not None and time.time() + leg.budget >= at) \
             or (skip is not None and re.search(skip, leg.tag) is not None
                 and not (reserved is not None and time.time() + leg.expect_s <= reserved))
@@ -1640,8 +1652,8 @@ class Gate:
             with self.mu:
                 self.sitting[host.name] = self.sitting.get(host.name, 0) + n
 
-    def _fits(self, host: Host, lg: Leg) -> bool:
-        return not host.lent(lg) and cap_fits(self.roster, host, lg) and rungs_fit(self.roster, host, lg) \
+    def _fits(self, host: Host, lg: Leg, card=None) -> bool:
+        return not host.lent(lg, card) and cap_fits(self.roster, host, lg) and rungs_fit(self.roster, host, lg) \
             and type_fits(host, lg)
 
     def _rivals(self, host: Host, card) -> list:
@@ -1674,7 +1686,7 @@ class Gate:
             for timed in (False, True):
                 for i, lg in enumerate(q):
                     if lg.timed == timed and (is_timed or not timed) \
-                            and out_group(lg.name) not in host.outputs and self._fits(host, lg) \
+                            and out_group(lg.name) not in host.outputs and self._fits(host, lg, card) \
                             and (not timed or self._quietest(host, rivals, lg)):
                         return q.pop(i)
         return None
@@ -1686,7 +1698,7 @@ class Gate:
         gap with the leg UNRUN (rel-e84edcc7f, 11-29)."""
         is_timed = (host.name, card) in self.timed
         with self.mu:
-            return any((is_timed or not lg.timed) and (host.lent(lg) or lg.timed and self._fits(host, lg))
+            return any((is_timed or not lg.timed) and (host.lent(lg, card) or lg.timed and self._fits(host, lg, card))
                        for lg in self.todo.get(self._queue(host, card), []))
 
     def _blocked(self, host: Host, card) -> bool:
