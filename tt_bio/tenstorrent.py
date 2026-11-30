@@ -8790,11 +8790,31 @@ def _release_ownership_fn():
     return fn
 
 
+#: tt-metal's words when a device wait outlives TT_METAL_OPERATION_TIMEOUT_SECONDS (set in tt_bio/__init__.py).
+_DEVICE_TIMEOUT = "TIMEOUT: device timeout"
+_DEVICE_HUNG = [False]
+
+
+def device_hung(e=None) -> bool:
+    """Whether this process has seen its chip stop answering: ``e``, the exception being handled or the uncaught
+    one that is ending the process is tt-metal's device timeout. Sticky, because a chip that timed out once times
+    out on every later wait, and each of those costs the full timeout again."""
+    seen = (e, sys.exc_info()[1], getattr(sys, "last_value", None))
+    if any(x is not None and _DEVICE_TIMEOUT in str(x) for x in seen):
+        _DEVICE_HUNG[0] = True
+    return _DEVICE_HUNG[0]
+
+
 def _drain_or_raise(dev):
-    """Finish the queued work on ``dev``, or raise: a chip that cannot drain must not be closed."""
+    """Finish the queued work on ``dev``, or raise: a chip that cannot drain must not be closed. A chip already
+    known to be hung is not asked again."""
+    if device_hung():
+        raise RuntimeError("device did not drain, not closed (process exit releases it): the chip stopped "
+                           "answering earlier in this process and needs a reset (tt-smi -r) before its next use")
     try:
         ttnn.synchronize_device(dev)
     except Exception as e:
+        device_hung(e)
         raise RuntimeError(f"device did not drain, not closed (process exit releases it): {e}") from e
 
 

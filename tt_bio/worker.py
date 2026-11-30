@@ -387,6 +387,7 @@ def _err_text(exc: BaseException, limit: int = 2000) -> str:
     circular-buffer clash in the AbAg-XM campaign was recorded unattributably. 2000 keeps
     the OOM parenthetical, the TT_THROW payload and the first backtrace frames.
     """
+    _chip_hung(exc)  # every failed job's exception passes through here, so this is where a device timeout is seen
     s = str(exc)
     if len(s) > limit:
         keep = limit - 5                   # room for the " ... " elision marker
@@ -394,6 +395,18 @@ def _err_text(exc: BaseException, limit: int = 2000) -> str:
         s = s[:head] + " ... " + s[-(keep - head):]
     origin = _origin_frame(exc)
     return f"{s}\n[tt_bio origin: {origin}]" if origin else s
+
+
+#: Exit code of a worker whose chip stopped answering. Any non-zero exit tells a supervisor the chip was not left
+#: clean (JapanFold's agent marks it dirty and resets it before it serves again); this one says why.
+HUNG_CHIP_EXIT_CODE = 76
+
+
+def _chip_hung(exc: BaseException | None = None) -> bool:
+    """Whether this worker's chip has timed out in a device wait (`tenstorrent.device_hung`), now or earlier.
+    False in a process that never loaded the device module."""
+    device = sys.modules.get("tt_bio.tenstorrent")
+    return device is not None and device.device_hung(exc)
 
 
 def _origin_frame(exc: BaseException) -> str | None:
@@ -2542,6 +2555,13 @@ def run_worker_loop(
         while True:
             if _dispatcher_pid and os.getppid() != _dispatcher_pid:
                 return
+            # A chip that timed out once times out on every later wait, so the job that met the timeout has
+            # failed and the next one must not be leased onto it. Exiting non-zero hands the chip to whoever
+            # resets chips; staying would fail a job per timeout until someone noticed.
+            if _chip_hung():
+                _report_fatal(f"tt-bio worker {worker_info['label']}: its chip stopped answering (device "
+                              "timeout) and needs a reset (tt-smi -r) before its next use; exiting\n")
+                raise SystemExit(HUNG_CHIP_EXIT_CODE)
             # Tolerate a controller that's briefly unreachable (restart, network
             # blip): retry leasing instead of crashing the worker. This makes the
             # fleet self-healing — a worker reconnects on its own when the
@@ -2669,6 +2689,8 @@ def run_worker_loop(
             _complete_failure(client, run_id, worker_id, meta, [inflight], text)
             _report_fatal(f"tt-bio {text}\n")
             raise SystemExit(128 + signum if signum else 1) from None
+    except SystemExit:
+        raise  # said its reason where it was raised
     except BaseException:
         # Anything escaping the per-job handling above kills this worker, and with
         # stdout/stderr on /dev/null the traceback would otherwise vanish — the
