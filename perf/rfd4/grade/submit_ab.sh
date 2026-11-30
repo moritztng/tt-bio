@@ -31,6 +31,9 @@
 #   rpk{1,2} / rpkb{1,2}, rpn{1,2} / rpnb{1,2}, rpr{1,2} / rprb{1,2}  tstk52f9693934 "--batch 4" PARTS=b: both levers, +trimul_t1b8_near and
 #   +pair_recycle alone, twice each on seeds 1110-1113, to see which repeats byte for byte (one stkb4 design did not)
 #   rpc{2,3} / rpcb{2,3}  the same both-lever pair pinned with CHIPS=2 and CHIPS=3, the two chips whose runs differed (D-rfn-104)
+#   rq01..rq20 / rqb01..rqb10  t414e47d8ce "--batch 4" PARTS=b ONLY=L or ONLY=B QNAME=5-rfn-grade2: the repeat set
+#   that classifies the one 0.021 A event (D-rfn-115), 20 runs both levers on and 10 off, digests only
+# ONLY=L or ONLY=B runs one arm in the cell (no pair, so no timing claim).
 # CHIPS="<n ...>" pins the cell to those chips (the pool's `# chips:` line); unset, it takes the next lent chip.
 # A sub-run is idempotent as in submit_wh.sh: it is skipped on `done`, else starts from an empty dir.
 set -eu
@@ -78,8 +81,9 @@ one() {  # one <L|B>
   echo \$CHIP > \$O/chip
   touch \$O/done
 }
-one $first
-one $second
+${ONLY:+: }one $first
+${ONLY:+: }one $second
+${ONLY:+one $ONLY}
 CELL
   scp -q /tmp/$ROW-$name.sh $BOX:/tmp/
   ssh -o BatchMode=yes $BOX "mv /tmp/$ROW-$name.sh ~/spd/pool/queue/$QNAME-$name.sh"
