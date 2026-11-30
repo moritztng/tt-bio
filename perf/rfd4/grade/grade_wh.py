@@ -34,6 +34,7 @@ import sys
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
 REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4"), "spd/rfn-grade2/out")  # arm -> out dir on the box, where it is not rfn-grade's
+ARM_BOX = dict.fromkeys(("t1b8", "t1b8b4", "wb", "wbb4"), "ubuntu@172.16.102.103")  # arms run on another box (.108's pool gave out nothing, 11-30)
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
 CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
@@ -41,12 +42,13 @@ CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json"
 
 def pull(work: pathlib.Path, cells):
     for c in cells:
-        remote = REMOTE.get(c.rsplit("-", 1)[0], "spd/rfn-grade/out")
+        arm = c.rsplit("-", 1)[0]
+        remote = REMOTE.get(arm, "spd/rfn-grade/out")
         (work / c).mkdir(parents=True, exist_ok=True)
         subprocess.run(["rsync", "-a", "--prune-empty-dirs", "--include=*/", "--include=*.cif",
                         "--include=runs.jsonl", "--include=done", "--include=aiclk.tsv",
-                        "--include=nodes.txt", "--exclude=*",
-                        f"{BOX}:{remote}/{c}/", f"{work}/{c}/"], check=True)
+                        "--include=nodes.txt", "--include=chip", "--exclude=*",
+                        f"{ARM_BOX.get(arm, BOX)}:{remote}/{c}/", f"{work}/{c}/"], check=True)
 
 
 def lines(work: pathlib.Path, arm):
@@ -116,7 +118,8 @@ def pair_grade(ours, ref, floor, out):
 # main2 / main2b4: main 3a0c4e0b18, the stack as landed; `--base wstack --arms main2` and
 # `--base wstackb4 --arms main2b4` read its digests against the graded candidate.
 # t1b8 / t1b8b4: wk/rfn-wh-bytes 4f36fa9f73 (base main 617f840ef0) with TT_BIO_LEVERS=+trimul_t1b8_near, at the
-# b1 recipe and at --batch 4. wb / wbb4: the same tree with the lever off, seeds 1010-1013 only;
+# b1 recipe and at --batch 4. wb / wbb4: the same tree with the lever off, run on the same chip as the lever
+# arm in the same cell (submit_ab.sh), so their s a design is the whole-design A/B;
 # `--base main2 --arms wb` and `--base main2b4 --arms wbb4` read its digests against the graded stack.
 # mfx: main 457498adbd (L1 landed) merged with the fix, --batch 4; `--base fxb4 --arms mfx` reads its digests.
 ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": "b80f6d2c64",
