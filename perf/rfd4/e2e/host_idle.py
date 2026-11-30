@@ -57,6 +57,9 @@ def main():
                     help="every design on its own seed, featurized again, as a gate batch and a served design are; "
                          "a --keep-ab round is then [rebuilt on s, prime on s + 1, kept on s], so the kept design "
                          "reuses another seed's constant and its digest is the rebuilt one's")
+    ap.add_argument("--threads-ab", default="", metavar="N,N,...",
+                    help="after everything else, two rounds of one design at each torch thread count (the constant "
+                         "kept): the step's host work is many small ops, and a served worker gets cores // chips")
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
@@ -244,6 +247,11 @@ def main():
         one(r, "rebuilt", keep=False, seed=s)
         one(r, "prime", keep=True, seed=s + step)
         one(r, "kept", keep=True, seed=s)
+    counts = [int(n) for n in a.threads_ab.split(",") if n]
+    for r in range(2):
+        for n in counts if r == 0 else reversed(counts):  # there and back, so a drifting host load cancels
+            torch.set_num_threads(n)
+            one(r, f"threads{n}", seed=a.seed)
     if a.sync:
         one(0, "synced", sync=True)
 
