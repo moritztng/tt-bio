@@ -7580,9 +7580,11 @@ def _pair_bias_stat(key: str) -> None:
     PAIR_BIAS_STATS[key] = PAIR_BIAS_STATS.get(key, 0) + 1
 
 
-def _pair_proj_minimal_matmul(x, w, ckc, dtype, bias=None):
-    """`minimal_matmul` for a pair projection whose contraction fits one K block, else None."""
-    if not _PAIR_PROJ_MM or x.dtype != ttnn.bfloat16 or w.dtype != ttnn.bfloat16:
+def _pair_proj_minimal_matmul(x, w, ckc, dtype, bias=None, x8=False):
+    """`minimal_matmul` for a pair projection whose contraction fits one K block, else None. `x8`: a bfloat8_b x is
+    taken as it is (the program unpacks it to the bits of its bfloat16 copy)."""
+    if not _PAIR_PROJ_MM or w.dtype != ttnn.bfloat16 or not (
+            x.dtype == ttnn.bfloat16 or x8 and x.dtype == ttnn.bfloat8_b):
         return None
     if len(w.shape) != 2 or -(-int(w.shape[-2]) // 32) not in _PAIR_PROJ_MM_KT:
         return None
