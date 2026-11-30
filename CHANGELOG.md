@@ -23,7 +23,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   kernel up to 1088 tokens (lever `trimul_t1_3g`, normal mode, Wormhole only). One chip at 1000 MHz, three
   recycles: 704 tokens 101.6 to 87.2 s, 1024 tokens 240.9 to 218.1 s. Folds in that range differ from 0.49.0's
   for the same seed by a median 0.41 A, against 1.37 A between two seeds, and pass the accuracy grade (5
-  complexes, 16 seeds). `--fast` and Blackhole are unchanged.
+  complexes, 16 seeds). `--fast` gets the same lever (768 tokens 107.6 to 90.9 s, 1088 tokens 273.4 to 234.0 s) and
+  passes the fast grade. Blackhole is unchanged.
 - **A fleet design run batches its designs instead of queueing them, and `tt-bio design` takes `--chips N`.**
   An RFD4-Proteina or PXDesign run on a controller is cut by the cards it was given (`--chips`, else the workers
   online), and a card batches the designs the run has no card for. RFD4 designs of up to 181 tokens share a card
