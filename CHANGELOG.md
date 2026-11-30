@@ -59,6 +59,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   previous default on Blackhole for the same seed.
 
 ### Fixed
+- **`tt-bio design --model rfd4` into a directory that already holds the design stops before designing.** The
+  writer never overwrites a design, so a re-run on one card spent the whole design and then died at the write
+  with `FileExistsError`. The run is now refused first, with the file named; `rfd4.design()` raises the same
+  error. JapanFold was not affected: every job attempt there writes into a fresh directory.
+- **A relative `file:` in a predict input works.** `tt-bio predict --model af2ig` with a relative `target.file`,
+  and a fold whose ligand names a relative `file:`, failed with "does not exist": the worker reads a copy of the
+  input in a directory of its own and looked for the file there. The path is now resolved against the input
+  file's directory before the input leaves for a worker. An input without a relative `file:` is sent unchanged.
 - **A fleet RFD4-Proteina run lists its designs in run order.** The returned rows and `metrics.json` followed
   the order the cards finished, so the same run could list its designs differently from one time to the next.
 - **A concatenation below rank 4 no longer picks up another call's cached program.** ttnn 0.68 could hand a
