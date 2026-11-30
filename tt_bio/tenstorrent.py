@@ -723,7 +723,8 @@ _FAST_MODE = False
 #                   RFD4 at 512 tokens on a p300c: trunk 1.015x)
 #   trimul_t1b8_near with trimul_t1b8, 8-row items are paired also where that gives the busiest core one more item of
 #                   seven or more (trimul_tail.t1_pair_free `near`): a and b bfp8 at RFD4's 352 bucket on a Wormhole
-#                   chip, where the contraction otherwise reads bf16. Rounds a and b as trimul_t1b8 does. Ungraded
+#                   chip, where the contraction otherwise reads bf16. Rounds a and b as trimul_t1b8 does. RFD4's
+#                   Wormhole normal set (rfd4.trunk.WH_NORMAL_LEVERS).
 #   trimul_t1_c256  with trimul_t1, T1 also takes c_z = hidden = 256 (Protenix, ESMFold2) as two channel-group launches
 #                   of 16-row units (trimul_tail.T1_PLANS)
 #   trimul_t1_c384  with trimul_t1, T1 also takes c_z = hidden = 384 (OpenDDE) as three channel-group launches
@@ -923,7 +924,8 @@ _FAST_MODE = False
 #                   the z' it writes (`pb`), so the bias call's read of z' goes. Off by default, ungraded.
 #   pair_recycle    RFD4's recycled pair input (RMSNorm of the last z, the projection, the add into z_init rounded to
 #                   even) as one `pair_recycle` program on a bfloat16 or bfloat8_b pair stream. Not bit-identical to the three it
-#                   replaces: the norm follows the projection and neither is rounded before the add. Ungraded.
+#                   replaces: the norm follows the projection and neither is rounded before the add. RFD4's
+#                   Wormhole sets, normal and --fast (rfd4.trunk.WH_NORMAL_LEVERS, WH_FAST_LEVERS).
 #   apb_sdpa        the accurate-softmax token attention (Protenix-v2's pairformer and confidence head) as one fp32
 #                   `_sdpa32` program instead of matmul, the fp32 softmax chain and matmul. Closer to float64 than the chain.
 #   apb_qkvf        the same attention read straight out of the fused qkv projection (`_sdpa32_fused`), heads written
@@ -1008,7 +1010,8 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # RFD4's own set (rfd4.trunk.NORMAL_LEVERS) names pair_block, pair_tail, pair_tail_small, pair_bias_rms, pair_write_res,
 # trimul_bres_hifi2, pair_bf16z, pair_tail_cm, trimul_t1b8, pair_block_hifi2, trimul_t1g8, trimul_tail_hifi2 and
 # pair_bfp8z (that pair stream as bfloat8_b) and trimul_t1_fgate, graded on RFD4's designs; its Wormhole normal set
-# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, pair_bias_fuse, trimul_t1_fgmask and trimul_t2_psig.
+# (rfd4.trunk.WH_NORMAL_LEVERS) adds trimul_t1_stats, pair_bias_fuse, trimul_t1_fgmask, trimul_t2_psig,
+# trimul_t1b8_near and pair_recycle; its Wormhole --fast set (WH_FAST_LEVERS) adds mask_at_mix_z8 and pair_recycle.
 # OpenFold3's own --fast set names dit_fuse, edm_device, ws_l1dest, and dit_kc, dit_mask16, triatt_hifi2, ws_psilu and dit_mask8 (Wormhole),
 # graded on OpenFold3 / OpenBind-0, and the bit-exact triatt_ln (openfold3_fold.FAST_LEVERS).
 # ref_memo is host featurisation, OpenFold3 / OpenBind-0 only: one reference conformer per residue type
@@ -7577,9 +7580,11 @@ def _pair_bias_stat(key: str) -> None:
     PAIR_BIAS_STATS[key] = PAIR_BIAS_STATS.get(key, 0) + 1
 
 
-def _pair_proj_minimal_matmul(x, w, ckc, dtype, bias=None):
-    """`minimal_matmul` for a pair projection whose contraction fits one K block, else None."""
-    if not _PAIR_PROJ_MM or x.dtype != ttnn.bfloat16 or w.dtype != ttnn.bfloat16:
+def _pair_proj_minimal_matmul(x, w, ckc, dtype, bias=None, x8=False):
+    """`minimal_matmul` for a pair projection whose contraction fits one K block, else None. `x8`: a bfloat8_b x is
+    taken as it is (the program unpacks it to the bits of its bfloat16 copy)."""
+    if not _PAIR_PROJ_MM or w.dtype != ttnn.bfloat16 or not (
+            x.dtype == ttnn.bfloat16 or x8 and x.dtype == ttnn.bfloat8_b):
         return None
     if len(w.shape) != 2 or -(-int(w.shape[-2]) // 32) not in _PAIR_PROJ_MM_KT:
         return None
@@ -8797,11 +8802,31 @@ def _release_ownership_fn():
     return fn
 
 
+#: tt-metal's words when a device wait outlives TT_METAL_OPERATION_TIMEOUT_SECONDS (set in tt_bio/__init__.py).
+_DEVICE_TIMEOUT = "TIMEOUT: device timeout"
+_DEVICE_HUNG = [False]
+
+
+def device_hung(e=None) -> bool:
+    """Whether this process has seen its chip stop answering: ``e``, the exception being handled or the uncaught
+    one that is ending the process is tt-metal's device timeout. Sticky, because a chip that timed out once times
+    out on every later wait, and each of those costs the full timeout again."""
+    seen = (e, sys.exc_info()[1], getattr(sys, "last_value", None))
+    if any(x is not None and _DEVICE_TIMEOUT in str(x) for x in seen):
+        _DEVICE_HUNG[0] = True
+    return _DEVICE_HUNG[0]
+
+
 def _drain_or_raise(dev):
-    """Finish the queued work on ``dev``, or raise: a chip that cannot drain must not be closed."""
+    """Finish the queued work on ``dev``, or raise: a chip that cannot drain must not be closed. A chip already
+    known to be hung is not asked again."""
+    if device_hung():
+        raise RuntimeError("device did not drain, not closed (process exit releases it): the chip stopped "
+                           "answering earlier in this process and needs a reset (tt-smi -r) before its next use")
     try:
         ttnn.synchronize_device(dev)
     except Exception as e:
+        device_hung(e)
         raise RuntimeError(f"device did not drain, not closed (process exit releases it): {e}") from e
 
 

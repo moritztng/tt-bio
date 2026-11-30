@@ -396,27 +396,29 @@ class TrunkBlock(Module):
         self.mhba = AttnADALN(self.scope("mhba"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype)
         self.transition = TransitionADALN(self.scope("transition"), ckc, dtype=self.dtype)
 
-    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None):
+    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None, low=None, carry=False):
         """`x` is the masked residual stream in `residual_dtype`; the sublayers read a `dtype` copy
         of it, as autocast hands a matmul bf16 inputs. Both sublayers mask their own output, so the
         residual adds need no mask (`res_mask` is accepted for the old call shape and unused).
         `cn` (rms0(cond)) and `bias` (this block's pre-scaled pair bias) are the trunk's per-pass
-        shares; without them the block builds its own. Does not free `x`."""
-        given, h = x, _as(x, self.dtype)
+        shares; without them the block builds its own. `low` is x's `dtype` copy when the block before
+        made it (consumed here); with `carry` the block returns `(x, its dtype copy)` for the next one.
+        Does not free `x`."""
+        given, h = x, _as(x, self.dtype) if low is None else low
         subs = (lambda h: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias),
                 lambda h: self.transition(h, cond, mask, cn))
         for k, sub in enumerate(subs):
             u = sub(h)
             if h is not x:
                 ttnn.deallocate(h)
-            if k + 1 < len(subs):
+            if k + 1 < len(subs) or carry:
                 x_new, h = _residual(x, u, self.residual_dtype, low=self.dtype)
             else:
                 x_new = _residual(x, u, self.residual_dtype)
             if x is not given:
                 ttnn.deallocate(x)
             x = x_new
-        return x
+        return (x, h) if carry else x
 
 
 
@@ -593,13 +595,15 @@ class PairUpdate(Module):
             ttnn.deallocate(zb)
         return z
 
-    def run(self, x, z, mask, pair_mask, pair_mask_c, pb=None):
+    def run(self, x, z, mask, pair_mask, pair_mask_c, pb=None, xs=None):
         """`__call__`, returning `(z, zb)`: the new pair and its `dtype` copy, which every residual
         write produces alongside the pair and the trunk's next pair bias reads. `pb` = (W^T, eps, heads, n_out) of
         the next bias group (`pair_bias_fuse`): `self.biases` is then that group's biases if the transition made
         them, else None."""
         self.biases = None
-        xs = _as(x, self.dtype)
+        own_xs = xs is None
+        if own_xs:
+            xs = _as(x, self.dtype)
         rd = z.dtype if self.residual_dtype == ttnn.bfloat8_b else self.residual_dtype   # `Trunk.pair_dtype`
         both, stats = None, None
         if (lever("pair_write_res") and self.pair_write == "hadamard" and mask is None
@@ -617,7 +621,7 @@ class PairUpdate(Module):
             write, write_masked = self._write(xs, mask)
             z, zb = _residual(z, write, rd, None if write_masked else pair_mask_c,
                               low=self.dtype)
-        if xs is not x:
+        if own_xs and xs is not x:
             ttnn.deallocate(xs)
         # pair_batch: the triangle multiplication takes the sample batch whole and picks its route on the batch's rows
         whole = int(z.shape[0]) == 1 or lever("pair_batch")
@@ -807,7 +811,10 @@ NORMAL_LEVERS = frozenset({"trimul_t1", "pair_mm", "pair_mm_tr", "transition_b8"
                            "trimul_bres", "trimul_bres_hifi2", "pair_bf16z",
                            "pair_tail_cm", "trimul_t1b8", "pair_batch", "pair_block_hifi2",
                            "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
-                           "tok_recycle_mm", "dit_sigf32", "tok_w8", "mask_at_mix", "trimul_sig6"})
+                           "tok_recycle_mm", "dit_sigf32", "tok_w8", "mask_at_mix", "trimul_sig6", "pair_recycle"})
+#: `pair_recycle` (graded on Wormhole below) on Blackhole: 512 tokens on one card, the default set with and without it,
+#: 32 designs a side: binder grade PASS (Rg KS p 1.00), 20.75-20.83 -> 20.49 s a design at 1200-1206 MHz, 1.013x
+#: (state/rfn/GRADE2.md 11).
 #: `--fast` on Blackhole runs the same set: its two extra levers were graded into the default (bet 23).
 FAST_LEVERS = NORMAL_LEVERS
 #: Wormhole `--fast` adds `mask_at_mix_z8`. At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
@@ -816,6 +823,8 @@ FAST_LEVERS = NORMAL_LEVERS
 #: ratio 0.236 against the 0.5 kill line, no oracle-free column failed; with the 35-seed 620-token grade above it
 #: clears the fast bar. It fails the normal trunk parity suite (above), so normal does not take it, and Blackhole
 #: is ungraded (state/spd-m-rfd4.md).
+#: `pair_recycle` runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip at 1000 MHz, 25.37 -> 25.08 s a
+#: design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a side at both (state/rfn/GRADE2.md 7).
 WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
 #: Wormhole normal adds two pair-stream fusions. `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
 #: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`:
@@ -835,7 +844,19 @@ WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
 #: `trimul_t2_psig`: the triangle tail's gate sigmoid runs on the packer thread beside the p GEMM. 336 tokens at
 #: batch 4 on one Galaxy chip at 1000 MHz: 23.25 -> 22.52 s a design, tail kernel 7.32 -> 6.26 ms a call. Not
 #: bit-identical; the tail's update against float64 moves from 0.0094 to 0.0070 rel RMS (state/rfn/WH-TAIL.md).
-WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig"}
+#: `trimul_t1b8_near`: T1 pairs its 8-row items, so a and b are bfp8, also where that costs the busiest core one item
+#: in seven or more. On a Wormhole chip that is batch 1 at 352 and from 448 up, and most batched shapes from 224.
+#: One Galaxy chip at 1000 MHz, same chip A/B: 336 tokens 22.22 -> 21.01 s a design at batch 4 and 25.81 -> 25.65 at
+#: batch 1; one-seed smokes at 512 b1 (48.2 -> 44.8 s), 448 b1, 256 b4 and 224 b4 all run and win. Rounds a and b as
+#: `trimul_t1b8` does. Binder grade PASS at 336, 32 designs a side at batch 1 and batch 4 (state/rfn/GRADE2.md 5, 6,
+#: 8). Blackhole is unmeasured.
+#: `pair_recycle`: a recycle's pair input (RMSNorm of the last z, its projection, the add into z_init) is one
+#: program. Not bit-identical: nothing is rounded before the add. Graded as a stack with `trimul_t1b8_near`, 336
+#: tokens, 32 designs a side: binder grade PASS at batch 1 and batch 4. Same chip at 1000 MHz, both levers: 25.29 ->
+#: 24.89 s a design at batch 1, 21.43-21.62 -> 19.95-20.17 at batch 4 in four pairs (state/rfn/GRADE2.md 7, 9).
+#: It is in `NORMAL_LEVERS`, so every set here carries it.
+WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig",
+                                    "trimul_t1b8_near"}
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
@@ -863,6 +884,13 @@ def mode_levers(training: bool = False) -> frozenset:
 #: A pass that starts on a bfloat8_b pair hands it to the first pair-bias program as it is. Off, the pass makes a
 #: bfloat16 copy first (0.9 ms at 512 tokens), which only the composed bias path needs. Same bits either way.
 BIAS_Z8 = True
+#: A block's last residual write also makes the `dtype` copy the next block's sublayers read (`_residual` with
+#: `low`), instead of a cast, an add and a second cast, and the pair update between them reads that copy instead
+#: of casting its own: 33 programs fewer a pass. Same bits either way: the same sum, cast once.
+CARRY_LOW = True
+#: The pair recycle's projection reads the bfloat8_b norm output as it is. Off, it reads a bfloat16 copy made first
+#: (0.9 ms at 512 tokens, 120 times a design). Same bits either way.
+RECYCLE_Z8 = True
 
 
 class Trunk(Module):
@@ -977,15 +1005,19 @@ class Trunk(Module):
         h = _rms(pv, norm_w, self.compute_kernel_config)
         if pv is not prev:
             ttnn.deallocate(pv)
-        hb = _as(h, self.dtype)
-        if hb is not h:
-            ttnn.deallocate(h)
+        mm = lever("tok_recycle_mm")   # None where the contraction is not one K block (the 768-wide single recycle)
         p = None
-        if lever("tok_recycle_mm"):   # None where the contraction is not one K block (the 768-wide single recycle)
-            p = _pair_proj_minimal_matmul(hb, proj_w, self.compute_kernel_config, self.dtype)
+        if mm and RECYCLE_Z8 and h.dtype == ttnn.bfloat8_b:   # the projection unpacks the norm output itself
+            p = _pair_proj_minimal_matmul(h, proj_w, self.compute_kernel_config, self.dtype, x8=True)
         if p is None:
-            p = self._lin(hb, proj_w, dtype=self.dtype)
-        ttnn.deallocate(hb)
+            hb = _as(h, self.dtype)
+            if hb is not h:
+                ttnn.deallocate(h)
+            h = hb
+            p = _pair_proj_minimal_matmul(h, proj_w, self.compute_kernel_config, self.dtype) if mm else None
+            if p is None:
+                p = self._lin(h, proj_w, dtype=self.dtype)
+        ttnn.deallocate(h)
         if low is not None or (res_dtype == ttnn.bfloat16 and lever("pair_bf16z")):   # rounded to even
             return _residual(init, p, res_dtype, low=low)
         if res_dtype == ttnn.bfloat8_b:   # pair_bfp8z: the sum rounded once into the blocks, not p first
@@ -1016,7 +1048,7 @@ class Trunk(Module):
             # itself, as it does for every later group, so only the composed path needs the `dtype` copy.
             direct = BIAS_Z8 and z.dtype == ttnn.bfloat8_b and self._bias_fused(0, z, mask_scaled)
             zb = z if direct else _as(z, self.dtype)
-        biases, made = [], None
+        biases, made, low = [], None, None
         fuse = (self.bias_wts is not None and lever("pair_bias_fuse")
                 and (mask_scaled is None or lever("mask_at_mix")))
         for i, block in enumerate(self.blocks):
@@ -1027,7 +1059,9 @@ class Trunk(Module):
                 else:
                     biases = self._group_biases(self._group_at[i], zb, mask_scaled)
             bias = biases.pop(0)
-            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias)
+            carry = CARRY_LOW and i + 1 < len(self.blocks)
+            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias, low=low, carry=carry)
+            s_new, low = s_new if carry else (s_new, None)
             self._ran = (self._ran[0], self._ran[1] + 1)
             ttnn.deallocate(bias)
             ttnn.deallocate(s)
@@ -1036,7 +1070,7 @@ class Trunk(Module):
             if pu is not None:
                 k = self._group_at.get(i + 1)
                 pb = None if not fuse or k is None else (self.bias_wts[k], EPS, self.n_heads, len(self.bias_groups[k]))
-                z_new, zb_new = pu.run(s, z, mask, pair_mask, pair_mask_c, pb=pb)
+                z_new, zb_new = pu.run(s, z, mask, pair_mask, pair_mask_c, pb=pb, xs=low)
                 made = pu.biases
                 if zb is not z:
                     ttnn.deallocate(zb)
