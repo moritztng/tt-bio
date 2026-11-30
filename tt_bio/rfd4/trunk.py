@@ -831,7 +831,10 @@ WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
 #: a stack with the batched contraction, 32 designs at batch 4 against the batch 1 recipe: binder grade PASS, radius
 #: of gyration KS p 0.97, CA RMSD median 2.51 A against a 28.1 A seed floor (state/rfn/WH-PAIR.md). Blackhole is
 #: unmeasured.
-WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask"}
+#: `trimul_t2_psig`: the triangle tail's gate sigmoid runs on the packer thread beside the p GEMM. 336 tokens at
+#: batch 4 on one Galaxy chip at 1000 MHz: 23.25 -> 22.52 s a design, tail kernel 7.32 -> 6.26 ms a call. Not
+#: bit-identical; the tail's update against float64 moves from 0.0094 to 0.0070 rel RMS (state/rfn/WH-TAIL.md).
+WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse", "trimul_t1_fgmask", "trimul_t2_psig"}
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
