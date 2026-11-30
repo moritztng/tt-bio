@@ -22,6 +22,8 @@
 #   t1b8b4   t4f36fa9f73      "--batch 4" +trimul_t1b8_near
 #   wb, wbb4 t4f36fa9f73      the same tree with the lever off, PARTS="a:1000" (digests against main2)
 #   prt, prtb4 t07f1f924f3    +pair_recycle, PARTS="a:1000" (digests of rfn-wh-rest's later tip against prc, prcb4)
+#   aw    tb45c84b16e        "--batch 4"                 the auto_width rule, width 4 at 336 (rfn-bh-lane)
+#   awb   t7b20a865da        "--batch 4 --lane-width 2"  main at its served width 2
 # ROW names the dir under ~/spd and the queue prefix. A cell is idempotent: it exits 0 on `done`
 # and otherwise starts from an empty out dir, because a JapanFold recall can stop a run between
 # staging a CIF and linking it, and the requeued run then dies on the leftover (mfx-b, 11-30).

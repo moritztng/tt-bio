@@ -33,13 +33,13 @@ import sys
 
 WT = pathlib.Path(__file__).resolve().parents[3]
 BOX = os.environ.get("BOX", "ubuntu@172.16.102.108")
-REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t"), "spd/rfn-grade2/out")
+REMOTE = dict.fromkeys(("fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "aw", "awb"), "spd/rfn-grade2/out")
 REMOTE.update(dict.fromkeys(("bpr", "bprb"), "rfn-grade2/out"))  # the Blackhole legs on qb2  # arm -> out dir on the box, where it is not rfn-grade's
 REMOTE.update(dict.fromkeys(("fus", "fusb"), "rfn-grade2/out-fuseh"))  # the fused-bias legs on qb2
 REMOTE.update(dict.fromkeys(("prd", "prdb"), "rfn-grade2/out-prd"))  # the Blackhole pair_recycle flip at 256 b8
 ARM_BOX = dict.fromkeys(("bpr", "bprb", "fus", "fusb", "prd", "prdb"), "qb2")  # arm -> box, for an arm run on another box than BOX
 PY = os.environ.get("PY", "/home/moritz/rfd4-cpu-venv/bin/python")
-CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "bpr", "bprb", "fus", "fusb", "prd", "prdb")}
+CELLS = {a: (f"{a}-a", f"{a}-b") for a in ("ref", "l1", "psig", "fx", "fxb4", "mfx", "mainb4", "wstack", "wstackb4", "main2", "main2b4", "t1b8", "t1b8b4", "wb", "wbb4", "prc", "prcb4", "prb", "prbb4", "prf", "prfb4", "pfb", "pfbb4", "prt", "prtb4", "stk", "stkb4", "stkb", "stkbb4", "stf", "stfb4", "stfb", "stfbb4", "stk4t", "stkb4t", "bpr", "bprb", "fus", "fusb", "prd", "prdb", "aw", "awb")}
 CAMPAIGN_QUALITY = pathlib.Path("/home/moritz/.coworker/state/rfd4/QUALITY.json")
 
 
@@ -125,7 +125,7 @@ def pair_grade(ours, ref, floor, out):
 # arm in the same cell (submit_ab.sh), so their s a design is the whole-design A/B;
 # `--base main2 --arms wb` and `--base main2b4 --arms wbb4` read its digests against the graded stack.
 # mfx: main 457498adbd (L1 landed) merged with the fix, --batch 4; `--base fxb4 --arms mfx` reads its digests.
-ARM_SHA = {"ref": "00d10f67a9", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": "b80f6d2c64",
+ARM_SHA = {"ref": "00d10f67a9", "aw": "b45c84b16e", "awb": "7b20a865da", "l1": "0391dd574a", "psig": "5fa5509e63", "fx": "b80f6d2c64",
            "fxb4": "b80f6d2c64", "mfx": "457498adbd+b80f6d2c64", "mainb4": "b2938a23b2",
            "wstack": "59322df176", "wstackb4": "59322df176",
            "main2": "3a0c4e0b18", "main2b4": "3a0c4e0b18",
