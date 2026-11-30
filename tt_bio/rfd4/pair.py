@@ -156,7 +156,7 @@ class PairSplit:
         self._cross = torch.cat([w, w * w2]).t().contiguous()  # [pair, 2 nbins]
         self._sq = torch.stack([torch.ones_like(w2), w2], 1)  # [pair, 2]
         self._wsq = torch.stack([(w * w).sum(-1), (w * w * w2).sum(-1)])  # [2, nbins]
-        self._kept = None  # (the constant features it was built from, its PairConstant)
+        self._kept = None  # (the pair width and constant features it was built from, its PairConstant)
         account_state.register(self.drop)
 
     def drop(self):
@@ -192,12 +192,13 @@ class PairSplit:
                                "step?): build a new PairSplit. Training builds z_init on the host through the "
                                "builder itself and `train.bridge.Bridge.up`, never through a split.")
         parts = self._constant_features(batch)
-        if self._kept is not None and _same(self._kept[0], parts):
-            return self._kept[1]  # the constant is a function of these features and the weights checked above
+        key = [batch["padding_mask"].shape[-1], parts]  # per-example features carry no pair width of their own
+        if self._kept is not None and _same(self._kept[0], key):
+            return self._kept[1]  # the constant is a function of the key and the weights checked above
         self._kept = None
         const = self._build_constant(batch, parts)
         if const.proj.untyped_storage().nbytes() <= self.KEEP_BYTES:
-            self._kept = (_snapshot(parts), const)
+            self._kept = (_snapshot(key), const)
         return const
 
     def _constant_features(self, batch: dict) -> list:
