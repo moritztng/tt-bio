@@ -87,6 +87,18 @@ def test_four_designs_on_two_granted_chips_are_two_leases(box):
     assert all((out / f"a_{i}_generated.cif").exists() for i in range(4))
 
 
+def test_designs_are_listed_in_run_order_whichever_chip_finishes_first(box, monkeypatch):
+    start, spec, out, leases = box
+    nap = time.sleep
+    # The batch holding designs 0 and 1 is the slow one, so it completes last.
+    monkeypatch.setattr(time, "sleep", lambda s: nap(1.0 if s == 0.3 and leases[-1][2] == 0 else s))
+    rows = fleet.design_via_controller(spec, out, controller_url=start(), num_designs=4, chips=2,
+                                       verbose=False)
+    assert [r["name"] for r in rows] == ["a_0", "a_1", "a_2", "a_3"]
+    assert [r["name"] for r in json.loads((out / "metrics.json").read_text())] == \
+        ["a_0", "a_1", "a_2", "a_3"]
+
+
 def test_four_designs_on_four_granted_chips_stay_one_a_chip(box):
     start, spec, out, leases = box
     fleet.design_via_controller(spec, out, controller_url=start(), num_designs=4, chips=4,
