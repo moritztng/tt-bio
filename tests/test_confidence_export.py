@@ -72,3 +72,16 @@ def test_write_refuses_matrices_on_different_axes(tmp_path):
 def test_every_model_with_a_distogram_head_has_its_grid():
     from tt_bio.capabilities import FLAG_READERS
     assert set(FLAG_READERS["--contact_cutoff"]) <= set(ce.DISTOGRAM_GRID)
+
+
+def test_opendde_v2_exports_contacts_and_sidecar_edges(tmp_path):
+    rng = np.random.default_rng(3)
+    pae, pde = rng.random((5, 5)) * 20, rng.random((5, 5)) * 20
+    side = ce.write(tmp_path, "v2", "opendde-v2", pae=pae, pde=pde,
+                    distogram=rng.normal(size=(5, 5, 96)))
+    z = np.load(tmp_path / "v2_pae.npz")
+    assert sorted(z.files) == ["contact_cutoff_A", "contact_probs", "pae", "pde"]
+    assert z["contact_probs"].shape == (5, 5)
+    assert side["contact_cutoff_A"] == pytest.approx(8.0)
+    assert len(side["distogram_bin_upper_edges_A"]) == 95
+    assert side["absent"] == {}
