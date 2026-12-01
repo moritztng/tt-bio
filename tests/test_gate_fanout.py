@@ -222,6 +222,29 @@ def test_a_commit_with_the_same_dependencies_installs_the_last_gated_resolution(
     assert not led.shas()                                       # the pins are not ledger rows
 
 
+def test_dep_spec_changes_when_gate_host_prep_changes(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    git = lambda *a: subprocess.run(["git", "-C", str(r), *a], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.name", "t")
+    git("config", "user.email", "t@t")
+    (r / "pyproject.toml").write_text('name = "tt-bio"\nversion = "0.1.0"\n')
+    (r / "scripts").mkdir()
+    (r / "scripts" / "gate_host_prep.sh").write_text('"$UV" pip install "$WHL[tenstorrent,test]"\n')
+    git("add", ".")
+    git("commit", "-q", "-m", "a")
+    s1 = git("rev-parse", "HEAD")
+    (r / "pyproject.toml").write_text('name = "tt-bio"\nversion = "0.2.0"\n')
+    git("commit", "-q", "-am", "bump version only")
+    s2 = git("rev-parse", "HEAD")
+    (r / "scripts" / "gate_host_prep.sh").write_text('"$UV" pip install "$WHL[tenstorrent,test,eval]"\n')
+    git("commit", "-q", "-am", "add eval extra")
+    s3 = git("rev-parse", "HEAD")
+    assert gf.dep_spec(s1, r) == gf.dep_spec(s2, r)
+    assert gf.dep_spec(s2, r) != gf.dep_spec(s3, r)
+
+
 def test_env_hash_ignores_order_only():
     a = {"python": "3.12.1", "dists": ["ttnn==0.68.0", "torch==2.13.0"]}
     b = {"python": "3.12.1", "dists": ["ttnn==0.68.0", "torch==2.13.0"]}
