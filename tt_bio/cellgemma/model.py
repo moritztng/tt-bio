@@ -109,16 +109,16 @@ def _apply_rope_tt(x: Any, cos: Any, sin: Any, head_dim: int) -> Any:
 
 
 
-def _kv_shard_config(bsz: int, head_dim: int) -> Any:
+def _kv_shard_config(bsz: int, head_dim: int, max_x: int = 10) -> Any:
     # Height-shard [1, B, Hkv, head_dim] onto B cores (each core holds [32, head_dim])
-    if bsz <= 8:
+    if bsz <= max_x:
         grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(bsz - 1, 0))})
     else:
-        full_rows = bsz // 8
-        rem = bsz % 8
+        full_rows = bsz // max_x
+        rem = bsz % max_x
         ranges = set()
         if full_rows > 0:
-            ranges.add(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, full_rows - 1)))
+            ranges.add(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(max_x - 1, full_rows - 1)))
         if rem > 0:
             ranges.add(ttnn.CoreRange(ttnn.CoreCoord(0, full_rows), ttnn.CoreCoord(rem - 1, full_rows)))
         grid = ttnn.CoreRangeSet(ranges)
@@ -175,7 +175,7 @@ class _TTLayerWeights:
         layer_idx: int,
         state: dict[str, torch.Tensor],
         device: Any,
-        weight_dtype: Any = ttnn.bfloat16,
+        weight_dtype: Any = ttnn.bfloat8_b,
     ):
         self.layer_idx = layer_idx
         self.layer_type = cfg.layer_type(layer_idx)
@@ -227,7 +227,7 @@ class CellGemmaTTNN:
         cfg: CellGemmaConfig,
         state: dict[str, torch.Tensor],
         device: Any,
-        weight_dtype: Any = ttnn.bfloat16,
+        weight_dtype: Any = ttnn.bfloat8_b,
         kv_cache_dtype: Any = ttnn.bfloat8_b,
         math_fidelity: Any = ttnn.MathFidelity.HiFi4,
         lm_head_dtype: Any | None = None,
@@ -306,7 +306,7 @@ class CellGemmaTTNN:
         cls,
         model_dir: str | Path,
         device: Any,
-        weight_dtype: Any = ttnn.bfloat16,
+        weight_dtype: Any = ttnn.bfloat8_b,
         kv_cache_dtype: Any = ttnn.bfloat8_b,
         math_fidelity: Any = ttnn.MathFidelity.HiFi4,
         lm_head_dtype: Any | None = None,
@@ -1002,7 +1002,7 @@ class CellGemmaTTNN:
 
         ttnn.execute_trace(self.device, trace_state["trace_id"], cq_id=0, blocking=True)
         static_cache.cur_pos = cur_pos + 1
-        return _to_torch(trace_state["logits_out"], (1, 1, bsz, cfg.vocab_size))[0, 0].unsqueeze(1).float()
+        return _to_torch(trace_state["logits_out"], (1, 1, bsz, cfg.vocab_size))[0, 0].unsqueeze(1)
 
     def release_decode_trace(self, trace_state: dict[str, Any]) -> None:
         ttnn.release_trace(self.device, trace_state["trace_id"])
@@ -1078,14 +1078,20 @@ class CellGemmaTTNN:
         finished = torch.zeros(bsz, dtype=torch.bool)
         eos_set = set(eos_token_ids)
 
+        trace_state: dict[str, Any] | None = None
         try:
             logits = self.prefill(input_ids, static_cache=static_cache, last_token_only=True)
+            if bsz % PAD_MULTIPLE == 0 and max_new_tokens > 1:
+                try:
+                    trace_state = self.capture_decode_trace(static_cache)
+                except Exception:
+                    trace_state = None
             for _ in range(max_new_tokens):
                 next_logits = logits[:, -1, :]
                 if temperature <= 0.0:
                     next_tok = torch.argmax(next_logits, dim=-1, keepdim=True)
                 else:
-                    probs = F.softmax(next_logits / temperature, dim=-1)
+                    probs = F.softmax(next_logits.float() / temperature, dim=-1)
                     next_tok = torch.multinomial(probs, num_samples=1, generator=gen)
                 generated = torch.cat([generated, next_tok], dim=1)
                 for b in range(bsz):
@@ -1093,7 +1099,12 @@ class CellGemmaTTNN:
                         finished[b] = True
                 if bool(finished.all()):
                     break
-                logits = self.decode_step(next_tok, static_cache)
+                if trace_state is not None:
+                    logits = self.execute_decode_trace(trace_state, next_tok, static_cache)
+                else:
+                    logits = self.decode_step(next_tok, static_cache)
         finally:
+            if trace_state is not None:
+                self.release_decode_trace(trace_state)
             static_cache.deallocate()
         return generated
