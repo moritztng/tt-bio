@@ -200,19 +200,23 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
         cfg["mol_dir"] = str(weights.fetch("mols"))
         _own_conformers(cfg)
         return
-    # OpenDDE v2 has no public download yet: --checkpoint or $TT_BIO_OPENDDE_V2 names a local copy. Its reference
-    # conformers are upstream's own, as Mol-1 reads its own: `ccd_table.npz` beside the checkpoint (written
-    # from upstream's CCD pickle by protenix_data.write_conformer_table), or $TT_BIO_OPENDDE_V2_CONFORMERS.
+    # OpenDDE v2 auto-downloads from aurekaresearch/OpenDDE on Hugging Face (or takes
+    # --checkpoint / $TT_BIO_OPENDDE_V2). Reference conformers come from $TT_BIO_OPENDDE_V2_CONFORMERS,
+    # a sibling ccd_table.npz beside a local checkpoint, or the opendde-ccd weight artifact.
     if cfg.get("model") == "opendde-v2":
-        cfg["opendde_ckpt"] = cfg.get("checkpoint") or os.environ.get("TT_BIO_OPENDDE_V2")
-        if not cfg["opendde_ckpt"]:
-            raise RuntimeError("--model opendde-v2 needs its checkpoint: pass --checkpoint or set TT_BIO_OPENDDE_V2")
-        table = os.environ.get("TT_BIO_OPENDDE_V2_CONFORMERS") or Path(cfg["opendde_ckpt"]).with_name("ccd_table.npz")
-        if not Path(table).is_file():
-            raise RuntimeError(f"--model opendde-v2 reads upstream's reference conformers from {table}, which is missing; "
-                               "write it with tt_bio.protenix_data.write_conformer_table from upstream's "
-                               "components.cif.rdkit_mol.pkl")
-        cfg["conformer_table"] = str(table)
+        cfg["opendde_ckpt"] = (
+            cfg.get("checkpoint")
+            or os.environ.get("TT_BIO_OPENDDE_V2")
+            or str(weights.fetch("opendde-v2"))
+        )
+        env_table = os.environ.get("TT_BIO_OPENDDE_V2_CONFORMERS")
+        beside = Path(cfg["opendde_ckpt"]).with_name("ccd_table.npz")
+        if env_table:
+            cfg["conformer_table"] = env_table
+        elif beside.is_file():
+            cfg["conformer_table"] = str(beside)
+        else:
+            _own_conformers(cfg)
         cfg["mol_dir"] = str(weights.fetch("mols"))
         return
     # AF2-IG reads one member out of DeepMind's 4 GB parameter archive (weights.py:
