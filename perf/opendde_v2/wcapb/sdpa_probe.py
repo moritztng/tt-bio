@@ -1,4 +1,4 @@
-"""The token DiT's `_sdpa32_fused` at OpenDDE-v2's served shapes, served config against knob arms.
+"""The token DiT's `_sdpa32_fused` at OpenDDE v2's served shapes, served config against knob arms.
 
 Shapes: 5 samples, 16 heads of 48 lanes padded to 64, qkv [5, 1, N, 3072] bf16 as served (dit_qkv16) at N = 2048 (1924 tokens, BH 1024) and
 512 (462 tokens, BH 256); the mask is the finish_bias form, [1, 16, N, N] fp32 already divided by scale, keys past the

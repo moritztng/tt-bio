@@ -17,6 +17,6 @@ exec 8> /home/ttuser/spd_qb2_chip2.lock 7> /home/ttuser/spd_qb2_chip3.lock
 flock -w 3600 8 && flock -w 3600 7 || { echo "$(date -u +%FT%TZ) chip flock busy: $(fuser /home/ttuser/spd_qb2_chip[23].lock 2>&1)"; exit 75; }
 echo "$(date -u +%FT%TZ) window open, flocks held, walking on chip 2 tree $(git -C $T rev-parse --short HEAD)"
 cd $C && PYTHONPATH=$T TT_BIO_OPENDDE_V2_CONFORMERS=$K/fair/ccd_table.npz \
-  $K/ttbio-venv/bin/python $T/perf/opendde-v2/ceiling/walk.py --card 2 --checkpoint $K/drop/opendde_v2_rc_bf16.pt \
+  $K/ttbio-venv/bin/python $T/perf/opendde_v2/ceiling/walk.py --card 2 --checkpoint $K/drop/opendde_v2_rc_bf16.pt \
   --python $K/ttbio-venv/bin/python --out $O 7>&- 8>&-
 echo "$(date -u +%FT%TZ) walk rc $?"

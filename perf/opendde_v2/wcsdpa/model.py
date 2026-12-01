@@ -19,7 +19,7 @@ into the resident bias by two ttnn ops a call (0.1 ms assumed: SOL.md prices dis
 is launching two programs over the bias; not measured). A bound
 from the weights alone (LayerNorm radius x operator norm) would be free and is 44..10023 against a needed 32.
 
-    python3 perf/opendde-v2/wcsdpa/model.py
+    python3 perf/opendde_v2/wcsdpa/model.py
 """
 F, A, C = 1000.0, 950.0, 225.0
 EXP_WH = 88.0

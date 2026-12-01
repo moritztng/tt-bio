@@ -6,7 +6,7 @@ thread, so fold i+1 starts as soon as fold i's coordinates are on the host. Same
 digests must match per seed (the lever moves no number). Blocks alternate (serial, overlap, serial, overlap ...)
 after one warm fold; a block's rate is N / (last finish - first fold start). AICLK sampled at 1 Hz during each block.
 
-    TT_VISIBLE_DEVICES=<chip> PYTHONPATH=<tree> python perf/opendde-v2/batch/stream.py --model opendde-v2 \
+    TT_VISIBLE_DEVICES=<chip> PYTHONPATH=<tree> python perf/opendde_v2/batch/stream.py --model opendde-v2 \
         --input k256_5sak.json --checkpoint <ckpt> --out <dir> [--folds 6 --blocks 4]
 """
 import argparse

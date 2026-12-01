@@ -10,9 +10,9 @@ mkdir -p "$OUT"; echo "$(date -u +%FT%TZ) chip $CHIP pass" >> "$OUT/passes.log"
 export K=$HOME/conf/opendde-v2/fair-tt/gate TT_BIO_LEASE_HOLDER=opendde-v2-whperf2
 if ! done_ "$OUT/base/L-1024" 1; then
   rm -rf "$OUT/base/L-1024" "$OUT/base/L-1024.log"
-  SIZES_L="1024:k1024_7wux.json" ARM=whperf2-base bash "$TREE/perf/opendde-v2/census/wh_pool.sh" "$OUT/base" L
+  SIZES_L="1024:k1024_7wux.json" ARM=whperf2-base bash "$TREE/perf/opendde_v2/census/wh_pool.sh" "$OUT/base" L
 fi
 if ! grep -q "B 1024 census rc=0" "$OUT/census/run.log" 2>/dev/null; then
   rm -rf "$OUT/census"
-  SIZES="1024:k1024_7wux.json" ARM=whperf2-census bash "$TREE/perf/opendde-v2/census/wh_pool.sh" "$OUT/census" B
+  SIZES="1024:k1024_7wux.json" ARM=whperf2-census bash "$TREE/perf/opendde_v2/census/wh_pool.sh" "$OUT/census" B
 fi

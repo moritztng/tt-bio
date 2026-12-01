@@ -37,8 +37,8 @@ fw=$(cat "/sys/class/tenstorrent/tenstorrent!$C/tt_fw_bundle_ver" 2>/dev/null ||
     echo "rc $? $n $(date -u +%FT%TZ)"
   done
 ) 9> "$L"
-bash "$T/perf/opendde-v2/diffprec/ab.sh" "$O/s7zj4" "$C" $OWN 7zj4-assembly1 42 "fix=${LV[fix]}" "z16=${LV[z16]}"
+bash "$T/perf/opendde_v2/diffprec/ab.sh" "$O/s7zj4" "$C" $OWN 7zj4-assembly1 42 "fix=${LV[fix]}" "z16=${LV[z16]}"
 $B rm $OWN
-bash "$T/perf/opendde-v2/diffprec/grade.sh" "$O/s7zj4/fix" "$O/s7zj4/z16"
-(cd $HOME/mol1-quality && env/fb/bin/python "$T/perf/opendde-v2/diffprec/lddt.py" 7zj4-assembly1 fix="$O/s7zj4/fix" z16="$O/s7zj4/z16")
+bash "$T/perf/opendde_v2/diffprec/grade.sh" "$O/s7zj4/fix" "$O/s7zj4/z16"
+(cd $HOME/mol1-quality && env/fb/bin/python "$T/perf/opendde_v2/diffprec/lddt.py" 7zj4-assembly1 fix="$O/s7zj4/fix" z16="$O/s7zj4/z16")
 echo "BH512-DONE $(date -u +%FT%TZ)"

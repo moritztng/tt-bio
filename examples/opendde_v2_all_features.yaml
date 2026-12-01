@@ -1,6 +1,6 @@
 version: 1
-# Every OpenDDE-v2 input feature in one job (card-free featurization: tests/test_opendde-v2_io.py). Fold with:
-#   tt-bio predict examples/opendde-v2_all_features.yaml --model opendde-v2 --single_sequence
+# Every OpenDDE v2 input feature in one job (card-free featurization: tests/test_opendde_v2_io.py). Fold with:
+#   tt-bio predict examples/opendde_v2_all_features.yaml --model opendde-v2 --single_sequence
 sequences:
   - protein:
       id: [A, B]                  # homodimer: entity 1, copies 1 and 2

@@ -1,4 +1,4 @@
-"""Time the OpenDDE-v2 drop on one NVIDIA GPU under state/opendde-v2/PROTOCOL.md (derived from pvo_fold.py).
+"""Time the OpenDDE v2 drop on one NVIDIA GPU under state/opendde-v2/PROTOCOL.md (derived from pvo_fold.py).
 
 K resident processes share the GPU (the drop predicts one job per process; K is the same-work concurrency knob).
 Each process builds the drop's InferenceRunner once ("load" line). For every input, rounds 0..warm: all K processes

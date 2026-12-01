@@ -1,4 +1,4 @@
-"""Golden capture library for the upstream OpenDDE-v2 reference (row opendde-v2-ref). CONFIDENTIAL.
+"""Golden capture library for the upstream OpenDDE v2 reference (row opendde-v2-ref). CONFIDENTIAL.
 
 Model-agnostic: hooks modules by class or qualified-name suffix and writes one .pt per
 capture (args, kwargs, output, optional float64 output) plus a JSONL record. The

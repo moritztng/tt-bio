@@ -1,6 +1,6 @@
-"""OpenDDE-v2 technical-report tables, figure, methods and evidence index for the model's paper.
+"""OpenDDE v2 technical-report tables, figure, methods and evidence index for the model's paper.
 
-    python3 perf/opendde-v2/techreport/build.py [--state ~/.coworker/state/opendde-v2] [--out <state>/TECH-REPORT]
+    python3 perf/opendde_v2/techreport/build.py [--state ~/.coworker/state/opendde-v2] [--out <state>/TECH-REPORT]
 
 Reads only VERDICT.json, evidence/*.jsonl, PROTOCOL.md, PRICES.json (and QUALITY.json with its case list
 quality/CASES.json when the quality row has written it). Every number in the output is computed from those files; nothing is typed here. A cell the verdict

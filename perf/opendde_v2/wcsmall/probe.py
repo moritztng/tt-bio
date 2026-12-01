@@ -1,4 +1,4 @@
-"""OpenDDE-v2 small-family op probe (row opendde-v2-wc-small): the shipped call against alternative programs, per shape.
+"""OpenDDE v2 small-family op probe (row opendde-v2-wc-small): the shipped call against alternative programs, per shape.
 
 Cases (shapes from the BH Tracy census, state/opendde-v2/WC/SMALL.md):
   atom   the atom transformer's k1_linear calls, [5, M, K] x [K, N] bf16, out bf16 or fp32, DiT ckc
@@ -11,7 +11,7 @@ Every arm is checked torch.equal against the shipped call on the same inputs; on
 bit-identical lever. Timing: 2 warm calls per arm, then --reps rounds, arms interleaved inside each round,
 ttnn.synchronize_device around every call; AICLK sampled every 0.2 s during the timed rounds. One JSON line per case.
 
-usage: TT_VISIBLE_DEVICES=<chip> timeout 2400 python perf/opendde-v2/wcsmall/probe.py --cases atom,bias,opmo,opmc --out x.jsonl
+usage: TT_VISIBLE_DEVICES=<chip> timeout 2400 python perf/opendde_v2/wcsmall/probe.py --cases atom,bias,opmo,opmc --out x.jsonl
 """
 import argparse, glob, itertools, json, statistics, sys, threading, time
 from pathlib import Path

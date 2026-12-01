@@ -1,5 +1,5 @@
 #!/bin/bash
-# opendde-v2-wc-sdpa: module A/B of the trunk tri-att SDPA (ab.py) on one qb2 chip, OpenDDE-v2 venv (stock ttnn, no profiler).
+# opendde-v2-wc-sdpa: module A/B of the trunk tri-att SDPA (ab.py) on one qb2 chip, OpenDDE v2 venv (stock ttnn, no profiler).
 # usage: ab.sh CARD TREE TIMEOUT TAG [ab.py args], the tree at ~/conf/opendde-v2/wc-sdpa/tree-TREE.
 # book.py add, never take: grade lanes and re-times outrank us. The booking is dropped when the run ends.
 set -u
@@ -20,7 +20,7 @@ export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:op
 say "start load $(cut -d' ' -f1-3 /proc/loadavg) aiclk $(cat /sys/class/tenstorrent/tenstorrent!$C/tt_aiclk 2>/dev/null)"
 T0=$(date +%s)
 ( export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT/tt-logs TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
-  cd "$OUT" && timeout -s TERM $TO timeout -s INT $((TO-30)) $PY $T/perf/opendde-v2/wcsdpa/ab.py "$OUT" "$@" ) > "$OUT/ab.log" 2>&1
+  cd "$OUT" && timeout -s TERM $TO timeout -s INT $((TO-30)) $PY $T/perf/opendde_v2/wcsdpa/ab.py "$OUT" "$@" ) > "$OUT/ab.log" 2>&1
 rc=$?; say "ab rc=$rc rows $(wc -l < "$OUT/ab.jsonl" 2>/dev/null)"
 # A kernel that hung (ab.py --hang-s exits through faulthandler, or the timeout fired) leaves the cores waiting.
 # Rerun inside the same booking without the hung arm (ab.py --after-hang): the other arms keep their read, and a
@@ -31,14 +31,14 @@ if [ $rc -ne 0 ] && { grep -q "Timeout (" "$OUT/ab.log" || [ $rc -ge 124 ]; }; t
   left=$(( T0 + TO + 120 - $(date +%s) - 20 )); rr=1
   if [ $left -ge 75 ]; then
     ( export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT/tt-logs TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
-      cd "$OUT" && timeout -s TERM $left $PY $T/perf/opendde-v2/wcsdpa/ab.py "$OUT/rerun" "$@" \
+      cd "$OUT" && timeout -s TERM $left $PY $T/perf/opendde_v2/wcsdpa/ab.py "$OUT/rerun" "$@" \
         --after-hang "$OUT/ab.log" ) > "$OUT/rerun.log" 2>&1
     rr=$?; say "rerun rc=$rr rows $(wc -l < "$OUT/rerun/ab.jsonl" 2>/dev/null): $(grep "^# after-hang" "$OUT/rerun.log" | tail -1)"
   fi
   left=$(( T0 + TO + 120 - $(date +%s) - 10 ))
   if [ $rr -ne 0 ] && [ $left -ge 30 ]; then
     ( export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT/tt-logs TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
-      cd "$OUT" && timeout -s TERM $(( left < 90 ? left : 90 )) $PY $T/perf/opendde-v2/wcsdpa/ab.py "$OUT/recover" --sizes 256 \
+      cd "$OUT" && timeout -s TERM $(( left < 90 ? left : 90 )) $PY $T/perf/opendde_v2/wcsdpa/ab.py "$OUT/recover" --sizes 256 \
         --rounds 1 --target-s 0.2 --arms base ) > "$OUT/recover.log" 2>&1
     say "recover rc=$? rows $(wc -l < "$OUT/recover/ab.jsonl" 2>/dev/null) (0 and 1 row = the chip runs the stock kernel again)"
   fi

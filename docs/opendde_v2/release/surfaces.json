@@ -1,6 +1,5 @@
 {
-  "_": "Every public surface of the OpenDDE-v2 release, as data. apply_surfaces.py applies it on release day (opendde-v2_release.sh step 6) and checks it with --check on every dry run. Text here is the public text: it names the real model and goes live only through that script.",
-  "codename_id": "opendde-v2",
+  "_": "Every public surface of the OpenDDE v2 release, as data. apply_surfaces.py applies it on release day and checks it with --check on every dry run.",
   "model_id": "opendde-v2",
   "display": "OpenDDE v2",
   "author": "Aureka Biotechnologies",
@@ -34,12 +33,12 @@
       "id": "notice",
       "file": "NOTICE",
       "marker": "OpenDDE and OpenDDE v2 (tt_bio/opendde.py",
-      "text": "{n}. OpenDDE and OpenDDE v2 (tt_bio/opendde.py, opendde_data.py, tt_bio/opendde-v2/,\n   tt_bio/tfg/). An independent ttnn reimplementation for Tenstorrent; no upstream\n   OpenDDE source is vendored. The architecture, the input format and the\n   checkpoints are by {author}; tt-bio downloads the checkpoints upstream publishes on\n   Hugging Face.\n   Source:        {upstream_url}\n   License:       {code_licence} (code); checkpoints under the terms upstream\n                  publishes with them{weights_terms}\n   Credit:        {author}, who gave us early access to OpenDDE v2"
+      "text": "{n}. OpenDDE and OpenDDE v2 (tt_bio/opendde.py, opendde_data.py, tt_bio/opendde_v2/,\n   tt_bio/tfg/). An independent ttnn reimplementation for Tenstorrent; no upstream\n   OpenDDE source is vendored. The architecture, the input format and the\n   checkpoints are by {author}; tt-bio downloads the checkpoints upstream publishes on\n   Hugging Face.\n   Source:        {upstream_url}\n   License:       {code_licence} (code); checkpoints under the terms upstream\n                  publishes with them{weights_terms}\n   Credit:        {author}, who gave us early access to OpenDDE v2"
     },
     {
       "id": "model_page",
       "file": "docs/opendde-v2.md",
-      "template": "docs/opendde-v2/release/opendde-v2.md"
+      "template": "docs/opendde_v2/release/opendde-v2.md"
     },
     {
       "id": "capabilities",

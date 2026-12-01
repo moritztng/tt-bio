@@ -1,5 +1,5 @@
 #!/bin/bash
-# apb lever fold A/B on one qb2 chip, wc-idle's harness (perf/opendde-v2/idle/run.sh + split.py, staged into the same
+# apb lever fold A/B on one qb2 chip, wc-idle's harness (perf/opendde_v2/idle/run.sh + split.py, staged into the same
 # tree from conf wk/opendde-v2-wc-idle): one process per arm, cold + warm timed folds, AICLK in-fold, coords sha256 per
 # seed. Arm "on" = TT_BIO_LEVERS=+LEVER, "base" = the model's normal set. Books CHIP via book.py add (never take).
 # usage: fold_ab.sh CHIP OUT LEVER "SIZE:INPUT:ARMS ..."  e.g. "256:k256_5sak.json:base,on,on,base"
@@ -9,7 +9,7 @@ set -u
 CHIP=$1; OUT=$2; LEVER=$3; SPECS=$4; OWNER=${FOLD_OWNER:-fleet-opendde-v2-wc-apb-fold}; B=$HOME/spd/feed/book.py
 TREE=$(cd "$(dirname "$0")/../../.." && pwd)
 case $CHIP in 0|2) ;; *) echo "chip $CHIP refused (1 sags under load, 3 is the faulty board)" >&2; exit 2;; esac
-[ -x "$TREE/perf/opendde-v2/idle/run.sh" ] || { echo "stage perf/opendde-v2/idle from wk/opendde-v2-wc-idle into $TREE" >&2; exit 2; }
+[ -x "$TREE/perf/opendde_v2/idle/run.sh" ] || { echo "stage perf/opendde_v2/idle from wk/opendde-v2-wc-idle into $TREE" >&2; exit 2; }
 umask 077; mkdir -p "$OUT"
 say(){ echo "$(date -u +%FT%TZ) $*" >> "$OUT/run.log"; }
 for i in $(seq 1 900); do
@@ -31,7 +31,7 @@ for spec in $SPECS; do
     elif [ -n "${BASE_LEVERS:-}" ]; then export TT_BIO_LEVERS=$BASE_LEVERS; else unset TT_BIO_LEVERS; fi
     W=${WARM:-2}; [ "$S" -ge 1024 ] && W=${WARM1024:-1}
     say "$S $i $arm start"
-    WARM_OVERRIDE=$W PROBE=0 bash "$TREE/perf/opendde-v2/idle/run.sh" "$CHIP" "$R" "$S:$J" >> "$OUT/run.log" 2>&1
+    WARM_OVERRIDE=$W PROBE=0 bash "$TREE/perf/opendde_v2/idle/run.sh" "$CHIP" "$R" "$S:$J" >> "$OUT/run.log" 2>&1
     say "$S $i $arm rc=$?"
   done
 done

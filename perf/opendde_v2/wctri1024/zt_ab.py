@@ -3,7 +3,7 @@ ending block's pair_transpose.
 
 Today: gated_out_proj(resid=z) writes z + u in place, then the ending block runs pair_transpose(z) (read P, write P).
 With out_t the tail writes the same sums to z and, transposed, to a fresh z^T. z and z^T must come out torch.equal.
-Times both, interleaved, AICLK sampled during each arm. OpenDDE-v2's shape: c_z 512, 16 heads, head-pitched g.
+Times both, interleaved, AICLK sampled during each arm. OpenDDE v2's shape: c_z 512, 16 heads, head-pitched g.
 
     python zt_ab.py OUT [--n 1024] [--cz 512] [--heads 16]
 """

@@ -1,5 +1,5 @@
 #!/bin/bash
-# OpenDDE-v2 upstream CPU fp32 reference venv (row opendde-v2-ref). CONFIDENTIAL.
+# OpenDDE v2 upstream CPU fp32 reference venv (row opendde-v2-ref). CONFIDENTIAL.
 set -euo pipefail
 R=$HOME/conf/opendde-v2/ref
 SRC=$HOME/conf/opendde-v2/upstream/OpenDDE-beta-opendde-v2-release-rc

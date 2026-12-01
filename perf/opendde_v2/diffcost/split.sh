@@ -31,7 +31,7 @@ for arm in $ARMS; do
   i=$((i+1)); n=$arm$i
   TA=$T; case $arm in A) LV=$LA;; B) LV=;; N) LV=; TA=${TN:?arm N needs --new TREE};; esac
   echo "arm $n tree $(git -C $TA rev-parse --short HEAD) levers=${LV:-shipping} lock=$L $(date -u +%FT%TZ)"
-  (cd $IN && env TT_BIO_LEVERS=$LV ${SITE:+SPLIT_OUT=$O/split.jsonl SPLIT_ARM=$n} PYTHONPATH=${SITE:+$TA/perf/opendde-v2/diffcost/$SITE:}$TA \
+  (cd $IN && env TT_BIO_LEVERS=$LV ${SITE:+SPLIT_OUT=$O/split.jsonl SPLIT_ARM=$n} PYTHONPATH=${SITE:+$TA/perf/opendde_v2/diffcost/$SITE:}$TA \
     TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$OWN timeout 3600 \
     $PY $HARN --model opendde-v2 --input k512_9fm7.json --size 512 --chips $C --part dev --firmware "$fw" --rounds $R \
     --out $O/$n --frozen-msa --checkpoint $CK --arm normal \

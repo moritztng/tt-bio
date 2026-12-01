@@ -1,5 +1,5 @@
 """dit_shoist_mm (minimal_matmul, 2 x 16 tile blocks, K block 1) against the shipped ttnn.linear for the hoisted DiT
-conditioning linears, on one device at the OpenDDE-v2 DiT's shape: s fp32 [N, 384] x W fp32 [384, 36864] (+ bias, sigmoid
+conditioning linears, on one device at the OpenDDE v2 DiT's shape: s fp32 [N, 384] x W fp32 [384, 36864] (+ bias, sigmoid
 on the scale and gate linears), the three calls `_dit_shoist` makes a step.
 
 Reports bit equality against the shipped output, max and RMS error of each against a float64 linear of the same device

@@ -3,7 +3,7 @@
 # (TT_BIO_TRIATT_SDPA_HIFI_AB=all, tree ef1b14c3c + 8f0a78ac8 = qb2 hifitree), levers none and ship, plus a ship
 # control; then the upstream fp32 head on upstream coords per trunk (mix6.json) and z distance (zdist_kcs2.log).
 set -u
-C=$HOME/conf/opendde-v2/confshift; W=/home/moritz/.coworker/wt/opendde-v2-confshift/perf/opendde-v2/confshift
+C=$HOME/conf/opendde-v2/confshift; W=/home/moritz/.coworker/wt/opendde-v2-confshift/perf/opendde_v2/confshift
 CHIP=${1:-2}; OWNER=fleet-opendde-v2-confshift; Q=/home/ttuser/conf/opendde-v2/confshift; A="hifi ship ship_hifi"
 log(){ echo "$(date -u +%FT%TZ) $*" >> $C/pc_arms.log; }
 scp -q $W/run_kcs.sh $W/plan_kcs2.txt qb2:$Q/bin/ || { log "kcs2: ship failed"; exit 1; }

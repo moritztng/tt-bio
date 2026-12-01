@@ -1,5 +1,5 @@
 """adaln32 (`fp32_ln.adaln`) against the shipped fp32 token DiT AdaLN (ttnn.layer_norm, then addcmul_at reading the
-dit_shoist windows), on one device at the OpenDDE-v2 DiT's shapes.
+dit_shoist windows), on one device at the OpenDDE v2 DiT's shapes.
 
 x fp32 [5, N, 768] shaped like the DiT residual (a per-token offset several times the per-channel spread, which is
 what an fp32 statistic must resolve), scale / shift windows of fp32 [1, N, 36864] tensors at block 7's columns.

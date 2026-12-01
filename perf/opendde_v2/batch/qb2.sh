@@ -26,7 +26,7 @@ for sz in "$@"; do
   f=$(ls $K/fairgpu/inputs/inputs/k${sz}_*.json | head -1)
   echo "size $sz input $(basename $f) start $(date -u +%FT%TZ)"
   (cd $K/fairgpu/inputs/inputs && PYTHONPATH=$T TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C \
-     TT_BIO_LEASE_HOLDER=worker:opendde-v2-wc-batch timeout 10800 $PY $T/perf/opendde-v2/batch/stream.py \
+     TT_BIO_LEASE_HOLDER=worker:opendde-v2-wc-batch timeout 10800 $PY $T/perf/opendde_v2/batch/stream.py \
      --model opendde-v2 --input "$f" --checkpoint $CK --out "$O/k$sz-c$C" ${STREAM_ARGS} 9>&-)
   echo "size $sz rc $? $(date -u +%FT%TZ)"
 done

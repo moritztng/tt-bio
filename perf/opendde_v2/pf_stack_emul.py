@@ -1,4 +1,4 @@
-"""Upstream's trunk stack in float64 with z stored at reduced precision after every op (perf/opendde-v2, card-free).
+"""Upstream's trunk stack in float64 with z stored at reduced precision after every op (perf/opendde_v2, card-free).
 
 usage (opendde-v2 ref venv): python pf_stack_emul.py <checkpoint> <PairformerStack golden.pt> [arm ...]
 arms: f64 (no rounding), rne (z rounded to bf16 after every op, round-to-nearest-even, as the device stores it),

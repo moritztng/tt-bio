@@ -1,4 +1,4 @@
-"""Module A/B of lever `triatt_tail_pg` on the tri-att tail (gated_out_proj) at OpenDDE-v2's shapes, three forms: `start`
+"""Module A/B of lever `triatt_tail_pg` on the tri-att tail (gated_out_proj) at OpenDDE v2's shapes, three forms: `start`
 (resid=z, writer.cpp), `startzt` (resid=z and the transposed copy, writer_zt.cpp, 512 tokens up) and `end` (resid_t=z^T,
 writer_t.cpp). An arm is site:b|p|s:mask, b the base stack, p the base plus triatt_tail_pg, s the same with each row's
 gate before its own strips (the base handshake order, bench only), mask a TAIL_ABL (1 gate,

@@ -1,5 +1,5 @@
-"""Paired equivalence statistics for the OpenDDE-v2 structure-level grade (rule frozen in state/opendde-v2/QUALITY-PLAN.md
-before any OpenDDE-v2 number existed).
+"""Paired equivalence statistics for the OpenDDE v2 structure-level grade (rule frozen in state/opendde-v2/QUALITY-PLAN.md
+before any OpenDDE v2 number existed).
 
 Rows are the Mol-1 grader's rows ({arm, case, set, seed, <metric>}; perf/mol1_quality/grade.py evaluate()). Per
 target, mean over its seeds; per metric, the paired difference mean(test - base) over targets with a percentile

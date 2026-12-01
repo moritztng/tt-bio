@@ -1,4 +1,4 @@
-"""OpenDDE-v2 input features: one input file -> the feature dict the model reads, built by the OpenDDE path
+"""OpenDDE v2 input features: one input file -> the feature dict the model reads, built by the OpenDDE path
 (protenix_data residue tokens + opendde_data structural tokens) plus the ``distance_constraint`` pair tensor.
 Card-free, so parity against upstream's featurizer runs on CPU."""
 from __future__ import annotations
@@ -21,9 +21,9 @@ def read_distance_constraint(path):
 _UPSTREAM_INT = ("ref_element", "ref_charge", "ref_atom_name_chars", "ref_mask", "distogram_rep_atom_mask")
 
 
-def opendde-v2_features(feats: dict, *, upstream_dtypes: bool = False) -> dict:
-    """OpenDDE-v2's additions to a build_complex_features dict, in place: the unknown-residue rule
-    (tt_bio.opendde-v2.unknown) and, with dummy templates, the template provenance keys its template
+def opendde_v2_features(feats: dict, *, upstream_dtypes: bool = False) -> dict:
+    """OpenDDE v2's additions to a build_complex_features dict, in place: the unknown-residue rule
+    (tt_bio.opendde_v2.unknown) and, with dummy templates, the template provenance keys its template
     embedder reads (distinct negative visibility ids, no visible token: no two dummy slots share a
     frame). ``upstream_dtypes`` casts the integer-valued atom features to upstream's int64."""
     from .unknown import sanitize_unknown_residues
@@ -84,7 +84,7 @@ def features_from_yaml(path, *, mol_dir=None, conformer_table=None, msa_dir=None
         from tt_bio import protenix_templates_json as ptj
         feats.update(ptj.features_from_sidecar(feats, chains, side, True,
                                                featurizer=ptj.hit_featurizer(str(template_root), fetch_remote=False)))
-    opendde-v2_features(feats, upstream_dtypes=True)
+    opendde_v2_features(feats, upstream_dtypes=True)
     spec = read_distance_constraint(path)
     if spec is not None:
         feats["constraint_feature.distance"] = distance_constraint_feature(spec, feats, chains, entity_groups(path))

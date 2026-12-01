@@ -6,7 +6,7 @@ ROWS.json: grader rows with two upstream arms on disjoint seeds (Mol-1's qb2 ~/m
 42/66/101/2024/8888, gpu_self on 7/13/77/1234/9999, same bf16 upstream). Per draw, each case's ten upstream seeds are
 shuffled into three disjoint arms (base, test, self) of --seeds each, relabelled 0..s-1, optionally on a random subset
 of --targets cases. Every arm is upstream, so any FAIL is a false fail. Reports the rate for the Mol-1 rule
-(perf/mol1_quality/mol1_stats.verdict, its per-set verdicts included) and the OpenDDE-v2 rule (kq_stats.grade).
+(perf/mol1_quality/mol1_stats.verdict, its per-set verdicts included) and the OpenDDE v2 rule (kq_stats.grade).
 """
 import argparse, json, sys
 from collections import Counter, defaultdict
@@ -43,7 +43,7 @@ def main():
     mol1_stats.N_BOOT = a.boot
     g = kq_stats.Grader(n_boot=a.boot)
     rng = np.random.default_rng(1)
-    res = {"mol1": Counter(), "opendde-v2": Counter(), "opendde-v2_checks": Counter()}
+    res = {"mol1": Counter(), "opendde-v2": Counter(), "opendde_v2_checks": Counter()}
     for i in range(a.draws):
         cs = list(rng.choice(cases, a.targets, replace=False)) if a.targets else cases
         sim = []
@@ -67,7 +67,7 @@ def main():
                  g.compare(sim, "tt_x", "gpu")))
         res["opendde-v2"][k["verdict"]] += 1
         for m, st in k["status"].items():
-            res["opendde-v2_checks"][f"{m}:{st}"] += 1
+            res["opendde_v2_checks"][f"{m}:{st}"] += 1
         print(i, dict(res["mol1"]), dict(res["opendde-v2"]), flush=True, file=sys.stderr)
     out = {"draws": a.draws, "seeds_per_arm": a.seeds, "targets": a.targets or len(cases), "boot": a.boot,
            **{k: dict(v) for k, v in res.items()}}

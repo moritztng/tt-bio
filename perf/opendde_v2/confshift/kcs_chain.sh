@@ -2,7 +2,7 @@
 # pc, detached: wait for the upstream rows capture, ship its taps + injsite to qb2, run the matched-draw TT arms on one
 # booked chip, pull the trunks back and score them with the upstream fp32 head on upstream coords (mix5.json).
 set -u
-C=$HOME/conf/opendde-v2/confshift; W=/home/moritz/.coworker/wt/opendde-v2-confshift/perf/opendde-v2/confshift
+C=$HOME/conf/opendde-v2/confshift; W=/home/moritz/.coworker/wt/opendde-v2-confshift/perf/opendde_v2/confshift
 CHIP=${1:-2}; OWNER=fleet-opendde-v2-confshift; Q=/home/ttuser/conf/opendde-v2/confshift
 log(){ echo "$(date -u +%FT%TZ) $*" >> $C/pc_arms.log; }
 until grep -q "rows rc=" $C/pc_arms.log; do sleep 60; done

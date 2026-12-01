@@ -2,7 +2,7 @@
 # pc, detached: the fix tree with ship levers and the fused tails' RNE switches on (plan_kcs7.txt), mix12.json + zdist_kcs7.log.
 #   bash kcs7_chain.sh [CHIP]
 set -u
-K=$HOME/conf/opendde-v2; C=$K/confshift; W=/home/moritz/.coworker/wt/opendde-v2-confshift/perf/opendde-v2/confshift
+K=$HOME/conf/opendde-v2; C=$K/confshift; W=/home/moritz/.coworker/wt/opendde-v2-confshift/perf/opendde_v2/confshift
 CHIP=${1:-2}; OWNER=fleet-opendde-v2-confshift; Q=/home/ttuser/conf/opendde-v2/confshift; O=$C/up_8c5h_s42_cyc
 log(){ echo "$(date -u +%FT%TZ) $*" >> $C/pc_arms.log; }
 cp $W/up_capture.py $C/bin/up_capture.py

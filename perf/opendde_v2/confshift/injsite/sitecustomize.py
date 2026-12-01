@@ -1,4 +1,4 @@
-# opendde-v2-confshift test arm (CONFIDENTIAL, perf/opendde-v2): matched-draw stage bisect of the TT trunk against upstream.
+# opendde-v2-confshift test arm (CONFIDENTIAL, perf/opendde_v2): matched-draw stage bisect of the TT trunk against upstream.
 #   KCS_TAPS=<upstream taps_seed<S>.pt from up_capture --record_rows --taps pf_in,msa_in,-1>
 #   KCS_REPLAY=1        every cycle reads upstream's recorded MSA rows instead of its own draw
 #   KCS_INJECT=pf_in|msa_in   on the last cycle, overwrite the real block of that stage's input with upstream's
@@ -217,7 +217,7 @@ if os.environ.get("KCS_TAPS"):
 
     sys.meta_path.insert(0, _Hook())
 
-# OPENDDE_V2_RNE_ADD=1 (OPENDDE_V2_RNE_DIR=<tree>/perf/opendde-v2): every bf16 ttnn.add/add_ through fp32 + SFPU typecast (RNE),
+# OPENDDE_V2_RNE_ADD=1 (OPENDDE_V2_RNE_DIR=<tree>/perf/opendde_v2): every bf16 ttnn.add/add_ through fp32 + SFPU typecast (RNE),
 # the rnesite arm, so a matched-draw replay can carry it (one sitecustomize per process).
 if os.environ.get("OPENDDE_V2_RNE_ADD") == "1":
     import atexit

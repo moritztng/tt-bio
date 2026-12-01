@@ -1,6 +1,6 @@
 #!/bin/bash
 # dit_gres end-to-end smoke on one qb2 chip (numerics, hit count; no timing claim): smoke.sh CARD OUT [SIZE:INPUT].
-# Books CARD through book.py add, runs perf/opendde-v2/idle/run.sh (cold + 1 warm) for base (normal) then on
+# Books CARD through book.py add, runs perf/opendde_v2/idle/run.sh (cold + 1 warm) for base (normal) then on
 # (+dit_gres), drops the booking. folds.jsonl per arm carries coords sha256 and dit_gres [served, declined].
 set -u
 C=$1; OUT=$2; SZ=${3:-256:k256_5sak.json}; T=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -17,6 +17,6 @@ done
 export TT_BIO_LEASE_HOLDER=worker:opendde-v2-wc-dres
 for arm in base on; do
   if [ $arm = on ]; then export TT_BIO_LEVERS=+dit_gres; else unset TT_BIO_LEVERS; fi
-  WARM_OVERRIDE=1 PROBE=0 bash "$T/perf/opendde-v2/idle/run.sh" "$C" "$OUT/$arm" "$SZ"; echo "$arm rc=$? $(date -u +%FT%TZ)"
+  WARM_OVERRIDE=1 PROBE=0 bash "$T/perf/opendde_v2/idle/run.sh" "$C" "$OUT/$arm" "$SZ"; echo "$arm rc=$? $(date -u +%FT%TZ)"
 done
 $B rm $O_; echo "smoke done $(date -u +%FT%TZ)"

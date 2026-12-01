@@ -1,6 +1,6 @@
 """Which ttnn.concat hangs Wormhole: N row-major [r, 512] bf16 pieces on dim 0, r cycling through the row counts the
-structural-token expander's pair_block_proj groups produce (perf/opendde-v2, card-bound).
-usage: TT_METAL_OPERATION_TIMEOUT_SECONDS=60 python perf/opendde-v2/concat_fanin_repro.py N {rm|tile} [rows,...]
+structural-token expander's pair_block_proj groups produce (perf/opendde_v2, card-bound).
+usage: TT_METAL_OPERATION_TIMEOUT_SECONDS=60 python perf/opendde_v2/concat_fanin_repro.py N {rm|tile} [rows,...]
 One N per process: a hung concat leaves the device unrecoverable. Prints the result's rel error vs torch.cat."""
 import sys
 import time

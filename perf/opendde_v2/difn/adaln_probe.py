@@ -1,4 +1,4 @@
-"""Token DiT AdaLN module probe at OpenDDE-v2's served Blackhole shapes: `dit_adaln_m5` vs shipped `layer_norm + addcmul_at`.
+"""Token DiT AdaLN module probe at OpenDDE v2's served Blackhole shapes: `dit_adaln_m5` vs shipped `layer_norm + addcmul_at`.
 
 Shapes as served: a [5, N, 768] fp32, scale / shift column windows at offset 768 of [1, N, 48*768] fp32
 (the exact `dit_shoist` wide conditioning stride), bf16 output, at N = 512 / 1024 / 2048 (BH 256 / 512 / 1024).

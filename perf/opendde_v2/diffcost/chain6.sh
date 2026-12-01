@@ -12,8 +12,8 @@ done
 L=$(readlink -f $(ls $HOME/spd_*_card$C.lock $HOME/spd_*_chip$C.lock 2>/dev/null | head -1))
 ( flock -w 1800 9 || exit 75
   cd tree-f && TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$OWN PYTHONPATH=$PWD \
-    timeout 600 $K/ttbio-venv/bin/python perf/opendde-v2/diffcost/addcmul_probe.py ) 9> "$L" > probe.log 2>&1
+    timeout 600 $K/ttbio-venv/bin/python perf/opendde_v2/diffcost/addcmul_probe.py ) 9> "$L" > probe.log 2>&1
 echo "probe rc $? $(date -u +%FT%TZ)"; $B rm $OWN
-bash tree-f/perf/opendde-v2/diffcost/split.sh ab5 $C --new tree-c --rounds 3 N B N B
-bash tree-f/perf/opendde-v2/diffcost/acc.sh tree-f $C
+bash tree-f/perf/opendde_v2/diffcost/split.sh ab5 $C --new tree-c --rounds 3 N B N B
+bash tree-f/perf/opendde_v2/diffcost/acc.sh tree-f $C
 echo "CHAIN6-DONE $(date -u +%FT%TZ)"

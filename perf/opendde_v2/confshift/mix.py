@@ -1,5 +1,5 @@
-"""Upstream OpenDDE-v2 confidence head (fp32, CPU) on upstream trunk tensors with coordinates from other runs.
-CONFIDENTIAL (perf/opendde-v2). Card-free stage split for the confidence shift: the head is a function of
+"""Upstream OpenDDE v2 confidence head (fp32, CPU) on upstream trunk tensors with coordinates from other runs.
+CONFIDENTIAL (perf/opendde_v2). Card-free stage split for the confidence shift: the head is a function of
 (s_inputs, s_trunk, z_trunk, coords); holding upstream's trunk fixed and swapping in TT / GPU coordinates says whether
 the coordinates carry the shift.
 

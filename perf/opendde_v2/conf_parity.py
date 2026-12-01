@@ -1,6 +1,6 @@
-"""The confidence head on the device vs an upstream golden (perf/opendde-v2, card-bound).
+"""The confidence head on the device vs an upstream golden (perf/opendde_v2, card-bound).
 
-usage: python perf/opendde-v2/conf_parity.py <checkpoint> <golden.pt>
+usage: python perf/opendde_v2/conf_parity.py <checkpoint> <golden.pt>
 The golden is a opendde-v2-ref capture of `confidence_head` (kwargs input_feature_dict, s_inputs, s_trunk, z_trunk,
 x_pred_coords [M, N_atom, 3]; output [plddt, pae, pde, resolved] logits, CPU fp32). It runs through the fold's own
 path (`z_base_host` -> `z_base_upload` -> `confidence_device_samples`, keep_logits) on a ConfidenceHead built the way

@@ -1,6 +1,6 @@
-"""OpenDDE-v2's rule for unknown polymer residues (protein X, RNA N, DNA DN).
+"""OpenDDE v2's rule for unknown polymer residues (protein X, RNA N, DNA DN).
 
-OpenDDE-v2's featurizer reduces an unknown residue to its backbone and hides its identity
+OpenDDE v2's featurizer reduces an unknown residue to its backbone and hides its identity
 from the sequence-side inputs: the residue keeps only the backbone atoms (protein N, CA,
 C, O; nucleic P..C1'), in that order, on a fixed idealized reference with zero charge and
 the backbone atom (CA / C1') as its distogram representative. Its MSA columns become gap

@@ -1,7 +1,7 @@
-"""OpenDDE-v2 trimul module A/B at c_z 512: T1's weight multicast (trimul_tail.T1_MCAST key) and `trimul_t1_3g`.
+"""OpenDDE v2 trimul module A/B at c_z 512: T1's weight multicast (trimul_tail.T1_MCAST key) and `trimul_t1_3g`.
 
 One TriangleMultiplication (random weights, c_z = hidden = --c) called as the pairformer calls it (add_to_input,
-pair mask), levers = opendde.BH_NORMAL_LEVERS (OpenDDE-v2's Blackhole normal set) minus trimul_t1_3g. Arms (--arms):
+pair mask), levers = opendde.BH_NORMAL_LEVERS (OpenDDE v2's Blackhole normal set) minus trimul_t1_3g. Arms (--arms):
 base, t1mc (T1_MCAST holds this key), 3g (+trimul_t1_3g: T1 may hold 3 GiB of outputs, which c_z 512 needs at 1024
 tokens), 3g_mc (both), gx (+trimul_t1_gx: T1 one channel group at a time where whole T1 declines; must equal 3g
 where both serve), h2 (+opendde.TRIMUL_HIFI2, the S0 canary set tmh2: T1 and the einsum at HiFi2), h2t (h2 + the
@@ -12,7 +12,7 @@ the timed loop), served counters (t1mc == t1[0] when the
 multicast engaged), T1 decline reasons, AICLK sampled during the timed loop, and the median ms of interleaved warm
 synchronized calls. One JSON line per (N, variant).
 
-usage: TT_VISIBLE_DEVICES=<chip> timeout 1800 python perf/opendde-v2/wcfuse/t1mc.py --ns 256,512,1024 --out x.jsonl
+usage: TT_VISIBLE_DEVICES=<chip> timeout 1800 python perf/opendde_v2/wcfuse/t1mc.py --ns 256,512,1024 --out x.jsonl
 """
 import argparse, glob, json, os, statistics, sys, threading, time
 from pathlib import Path

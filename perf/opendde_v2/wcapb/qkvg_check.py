@@ -1,4 +1,4 @@
-"""apb_qkvg against the shipped token-DiT attention block, op for op, at OpenDDE-v2's served shapes (BH normal levers).
+"""apb_qkvg against the shipped token-DiT attention block, op for op, at OpenDDE v2's served shapes (BH normal levers).
 
 Shipped: qkv = lp.linear(s, W_qkv, b) at lp.qkv, `_sdpa32_fused`, the recentre program, g = lp.linear(s, W_g) fp32,
 multiply(o, g, sigmoid) -> lp.mid, lp.linear(., W_o) -> lp.out. apb_qkvg: one lp.linear(s, [W_qkv | W_g]), the same

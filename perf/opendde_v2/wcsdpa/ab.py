@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Module A/B of the trunk tri-att SDPA at OpenDDE-v2's served shapes, arms in one process on one chip.
+"""Module A/B of the trunk tri-att SDPA at OpenDDE v2's served shapes, arms in one process on one chip.
 
 Each arm is `name` or `name=ATTR:VALUE[+ATTR:VALUE]`: attributes set on tt_bio.triatt_sdpa for that arm (a lever's
 module switch; the bare name is the tree as shipped). The call is the served one: head-pitched [S, 16, S+32, 32] bf16
-q, k, v and a [1, 16, S, S] bias under OpenDDE-v2 BH normal, through `_tri_att_sdpa_at(rows=S)`.
+q, k, v and a [1, 16, S, S] bias under OpenDDE v2 BH normal, through `_tri_att_sdpa_at(rows=S)`.
 Timing: --reps calls back to back, one synchronize, ms a call = total / reps; arms run ABBA per round and the row
 reports the median and min over rounds, AICLK sampled in-call (min, median, max).
 Numerics: every arm's output against the first arm (torch.equal, else rel_rms and max abs), and against a float64

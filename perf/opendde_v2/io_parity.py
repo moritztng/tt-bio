@@ -1,9 +1,9 @@
-"""OpenDDE-v2 I/O parity: tt-bio's features for each upstream JSON job vs the drop's own (io_upstream_dump.py output).
+"""OpenDDE v2 I/O parity: tt-bio's features for each upstream JSON job vs the drop's own (io_upstream_dump.py output).
 
 Every upstream feature key is compared by shape, dtype and value; a key tt-bio does not build is reported as such.
 ref_pos is a random-rotated conformer upstream, so it is compared through intra-residue distances only.
 
-  python -I perf/opendde-v2/io_parity.py CASES.json GOLD_DIR [--table ccd_table.npz] [--json OUT]
+  python -I perf/opendde_v2/io_parity.py CASES.json GOLD_DIR [--table ccd_table.npz] [--json OUT]
 """
 import json
 import sys
@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import torch  # noqa: E402
 
-from tt_bio.opendde-v2.io import features_from_yaml  # noqa: E402
+from tt_bio.opendde_v2.io import features_from_yaml  # noqa: E402
 from tt_bio import protenix_json  # noqa: E402
 from tt_bio.protenix_data import load_conformer_table  # noqa: E402
 

@@ -1,7 +1,7 @@
-"""Card-free precision map for the OpenDDE-v2 model: per op family, the error a weight/activation format and a math
+"""Card-free precision map for the OpenDDE v2 model: per op family, the error a weight/activation format and a math
 fidelity add to a module, emulated on the CPU against the upstream float64 golden. CONFIDENTIAL (row opendde-v2-wc-precision).
 
-    venv/bin/python -I perf/opendde-v2/wcprec/prec_emu.py --golden ~/conf/opendde-v2/wcprec/goldens/<module>__call0.pt [--arms A,B] --out <json>
+    venv/bin/python -I perf/opendde_v2/wcprec/prec_emu.py --golden ~/conf/opendde-v2/wcprec/goldens/<module>__call0.pt [--arms A,B] --out <json>
 
 Every nn.Linear inside the module is replaced by a float64 matmul whose operands are first cast to the arm's formats
 and truncated as the arm's fidelity truncates them; everything else (LN, softmax, the triangle einsum, attention)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OpenDDE-v2 confidence-shift device arms: one fold per plan line, sequential on one qb2 chip, under a book.py window.
+# OpenDDE v2 confidence-shift device arms: one fold per plan line, sequential on one qb2 chip, under a book.py window.
 #   bash run.sh PLAN OUT CHIP OWNER
 # PLAN lines: "LABEL CASE SEED LEVERS CACHE" (LEVERS: TT_BIO_LEVERS spec, "ship" = the model's own set; CACHE: a
 # --trunk_cache dir, "-" for none). A cache dir holding an entry for the fold's key makes the fold read that trunk

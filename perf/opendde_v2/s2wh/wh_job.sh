@@ -1,5 +1,5 @@
 #!/bin/bash
-# OPENDDE_V2-WC stack S2 on one lent Wormhole chip (pool.sh sets CHIP, holds its flock): warm fold ABBA, S2 vs conf/opendde-v2,
+# OpenDDE-v2-WC stack S2 on one lent Wormhole chip (pool.sh sets CHIP, holds its flock): warm fold ABBA, S2 vs conf/opendde-v2,
 # at 512, 256 and 1024 (in that order, so a short lend still reads 512), plus K arms at 512 (S2 without dit_kc) to price
 # dit_kc inside the stack. Through the fair harness: AICLK sampled in-fold, coords sha per round.
 #   B  $TD/tree-base (conf/opendde-v2)     S  $TD/tree-s2 (wk/opendde-v2-wc-stack-2), served set

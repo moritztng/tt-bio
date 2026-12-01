@@ -13,4 +13,4 @@ F=$P/tt_bio/protenix.py
 grep -q '^        self.device_dit = True$' "$F"
 sed -i 's/^        self.device_dit = True$/        self.device_dit = False/' "$F"
 grep -q '^        self.device_dit = False$' "$F"
-exec bash "$P/perf/opendde-v2/diffprec/ab.sh" "$OUT" "$CHIP" "$OWNER" "$CASE" "$SEED" "h=$LEV"
+exec bash "$P/perf/opendde_v2/diffprec/ab.sh" "$OUT" "$CHIP" "$OWNER" "$CASE" "$SEED" "h=$LEV"

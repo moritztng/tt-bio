@@ -1,8 +1,8 @@
-"""Card-free: OpenDDE-v2's distance constraint reaches z_init (it was built by the worker and then dropped)."""
+"""Card-free: OpenDDE v2's distance constraint reaches z_init (it was built by the worker and then dropped)."""
 import pytest
 import torch
 
-from tt_bio.opendde-v2 import ConstraintEmbedder
+from tt_bio.opendde_v2 import ConstraintEmbedder
 from tt_bio.protenix import constraint_pair_term
 
 

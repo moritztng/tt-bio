@@ -1,8 +1,8 @@
 #!/bin/bash
-# First end-to-end OpenDDE-v2 fold on one card through the OpenDDE serving path, with the
+# First end-to-end OpenDDE v2 fold on one card through the OpenDDE serving path, with the
 # public OpenDDE checkpoint on the same input as the control. AICLK of the card sampled
 # every 2 s for the whole run. Outputs stay under ~/conf/opendde-v2 (700).
-# usage: perf/opendde-v2/e2e_smoke.sh <umd_card> <sysfs_node> <input.yaml> <out_dir>
+# usage: perf/opendde_v2/e2e_smoke.sh <umd_card> <sysfs_node> <input.yaml> <out_dir>
 set -u
 CARD=$1; NODE=$2; INP=$3; OUT=$4
 PY=${PY:-$HOME/tt-bio-dev/env/bin/python}

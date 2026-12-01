@@ -1,4 +1,4 @@
-"""Ungated OpenDDE-v2 inputs at the sizes users submit (PROTOCOL.md section 10, "Sizes users submit"): the same
+"""Ungated OpenDDE v2 inputs at the sizes users submit (PROTOCOL.md section 10, "Sizes users submit"): the same
 pocket-keeping crops of the drop's own MSA-carrying examples as the gated inputs, at other token counts.
 Usage: python3 user_inputs.py <drop_src> <rcsb_dir> <out_dir>
 192/224/320/384: 5sak protein crop + ZRY (18 heavy atoms), the k256 recipe. 768: the k1024 recipe (7wux) with entity 2

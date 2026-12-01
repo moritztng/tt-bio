@@ -7,7 +7,7 @@ first read when two zones of one build collide. So the same kernel passes under 
 every arm under another: tree-92ba03aee put Softmax(Q@KT) and TA_RSUM on one hash and zone run 2 lost its window.
 Exit 1 names the pair; export the tree under another directory name and run again.
 
-    python3 perf/opendde-v2/wcsdpa/zonehash.py TREE
+    python3 perf/opendde_v2/wcsdpa/zonehash.py TREE
 """
 import re, sys
 from pathlib import Path

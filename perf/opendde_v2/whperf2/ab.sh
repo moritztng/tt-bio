@@ -25,7 +25,7 @@ with open(sys.argv[2],'a') as o:
     "$OUT/$name/$ph-$S/runs.jsonl" "$OUT/$name/ledger-$ph-$S.jsonl" "$(date -u +%FT%TZ)"
   rm -rf "$OUT/$name/$ph-$S" "$OUT/$name/$ph-$S.log"
   if [ $ph = L ]; then e="SIZES_L=$S:$J"; else e="SIZES=$S:$J"; fi
-  env "$e" ARM=whperf2-$name CLI_EXTRA="${flags//,/ }" ARM_ENV="$aenv" bash "$TREE/perf/opendde-v2/census/wh_pool.sh" "$OUT/$name" $ph
+  env "$e" ARM=whperf2-$name CLI_EXTRA="${flags//,/ }" ARM_ENV="$aenv" bash "$TREE/perf/opendde_v2/census/wh_pool.sh" "$OUT/$name" $ph
 }
 for a in $fwd; do run "$a" 1024 L 1; done
 for a in $rev; do run "$a" 512 A 2; done

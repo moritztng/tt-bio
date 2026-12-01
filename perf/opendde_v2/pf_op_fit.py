@@ -1,4 +1,4 @@
-"""Which bf16 rounding or softmax temperature reproduces the device's per-op update (perf/opendde-v2, card-free).
+"""Which bf16 rounding or softmax temperature reproduces the device's per-op update (perf/opendde_v2, card-free).
 
 usage (opendde-v2 ref venv): python -I pf_op_fit.py <checkpoint> <capture.pt> <block.op> [<block.op> ...]
 For each op from a pf_op_capture dump, upstream's op runs in float64 on the device's input under one emulation arm at

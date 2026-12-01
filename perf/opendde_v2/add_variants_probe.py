@@ -1,6 +1,6 @@
-"""Which device bf16 add rounds to nearest-even, and what it costs (perf/opendde-v2, card-bound, ~1 min).
+"""Which device bf16 add rounds to nearest-even, and what it costs (perf/opendde_v2, card-bound, ~1 min).
 
-usage: TT_VISIBLE_DEVICES=<card> python perf/opendde-v2/add_variants_probe.py <pf_op_capture dump.pt> [block.op] [tokens]
+usage: TT_VISIBLE_DEVICES=<card> python perf/opendde_v2/add_variants_probe.py <pf_op_capture dump.pt> [block.op] [tokens]
 Same real z + u as add_round_probe.py; every variant is scored against torch RNE (differ, bias_ulp) and timed on a
 [1, T, T, 512] bf16 pair (T = tokens, default 512) after a warm call, device-synchronised."""
 import sys

@@ -1,6 +1,6 @@
 #!/bin/bash
 # dit_mmgate BH unit: unit.sh CARD OUT [gate_unit.py args]. Books CARD through book.py add (never take), waits for the
-# window and the card to be free, runs perf/opendde-v2/c256/gate_unit.py from this script's tree, drops the booking.
+# window and the card to be free, runs perf/opendde_v2/c256/gate_unit.py from this script's tree, drops the booking.
 # "unit rc" = done.
 set -u
 C=$1; OUT=$2; shift 2; T=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -19,6 +19,6 @@ echo "start $(date -u +%FT%TZ)"
 ( export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:opendde-v2-wc-c256
   export TT_METAL_HOME=$METAL PYTHONPATH=$T:$METAL/ttnn:$METAL/tools:$METAL
   export LD_LIBRARY_PATH=$METAL/build_Release/lib TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
-  cd "$OUT" && timeout -s INT ${TMO:-1000} $PY "$T/perf/opendde-v2/c256/gate_unit.py" --out "$OUT/unit.jsonl" "$@" )
+  cd "$OUT" && timeout -s INT ${TMO:-1000} $PY "$T/perf/opendde_v2/c256/gate_unit.py" --out "$OUT/unit.jsonl" "$@" )
 echo "unit rc=$? $(date -u +%FT%TZ)"
 $B rm $O_

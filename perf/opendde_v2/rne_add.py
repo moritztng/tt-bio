@@ -1,4 +1,4 @@
-"""Test arm only (perf/opendde-v2): route every bf16-output ttnn.add / ttnn.add_ through an fp32 add and an SFPU typecast,
+"""Test arm only (perf/opendde_v2): route every bf16-output ttnn.add / ttnn.add_ through an fp32 add and an SFPU typecast,
 which round to nearest-even, instead of the packer's ties-away-from-zero. Pair with TT_BIO_PAIR_INPLACE=0 and
 TT_BIO_TRANSITION_ADD_ROWS=0 so the pair residuals reach ttnn.add_ instead of the row-block pack kernels."""
 import ttnn

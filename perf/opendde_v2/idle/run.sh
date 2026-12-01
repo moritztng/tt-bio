@@ -1,5 +1,5 @@
 #!/bin/bash
-# Unprofiled stage split of warm OpenDDE-v2 folds, one chip: split.py per size (cold + warm timed + sync-probe folds).
+# Unprofiled stage split of warm OpenDDE v2 folds, one chip: split.py per size (cold + warm timed + sync-probe folds).
 # usage: run.sh CHIP OUT [SIZES]   SIZES default "256:k256_5sak.json 1024:<1024 input>"; inputs from $INP
 set -u
 CHIP=$1; OUT=$2; SIZES=${3:-"256:k256_5sak.json"}
@@ -19,7 +19,7 @@ for sz in $SIZES; do
   S=${sz%%:*}; J=${sz#*:}; R=$OUT/$S
   W=${WARM_OVERRIDE:-2}; [ -z "${WARM_OVERRIDE:-}" ] && [ "$S" -ge 1024 ] && W=1
   say "$S start load $(cut -d' ' -f1-3 /proc/loadavg)"
-  PYTHONPATH=$TREE timeout 7200 "$PY" "$TREE/perf/opendde-v2/idle/split.py" "$R" --model opendde-v2 --input "$J" \
+  PYTHONPATH=$TREE timeout 7200 "$PY" "$TREE/perf/opendde_v2/idle/split.py" "$R" --model opendde-v2 --input "$J" \
     --chip "$CHIP" --checkpoint "$CKPT" --warm $W --probe ${PROBE:-1} > "$R.log" 2>&1
   say "$S rc=$?"
 done

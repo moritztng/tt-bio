@@ -1,4 +1,4 @@
-"""OpenDDE-v2 pair transition (`pair_swiglu_hsplit`) on Blackhole: where the group's time goes, and the ws_hsplit_seed A/B.
+"""OpenDDE v2 pair transition (`pair_swiglu_hsplit`) on Blackhole: where the group's time goes, and the ws_hsplit_seed A/B.
 
 One pair Transition (random weights, c_z --c, hidden 4 c_z, bfp8 chunks, HiFi2, packer silu) under
 opendde.BH_NORMAL_LEVERS, called as `pair_swiglu_hsplit` the way `ws_swiglu` serves it. Arms:
@@ -21,7 +21,7 @@ Timing: interleaved warm synchronized calls, arm order reversed every rep, each 
 timed region), AICLK of every node sampled every 0.2 s during the loop (read the leased chip's). `roof1350` = the
 matmul flops over the busy cores' HiFi2 peak (2048 flop a cycle a core) at 1350 MHz. One JSON line per N.
 
-usage: TT_VISIBLE_DEVICES=<chip> timeout 1500 python perf/opendde-v2/hsplit2/attr.py --ns 256,512,1024 --attr --out x.jsonl
+usage: TT_VISIBLE_DEVICES=<chip> timeout 1500 python perf/opendde_v2/hsplit2/attr.py --ns 256,512,1024 --attr --out x.jsonl
 """
 import argparse, glob, json, os, statistics, sys, threading, time
 from pathlib import Path

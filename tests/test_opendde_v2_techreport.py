@@ -1,4 +1,4 @@
-"""Card-free test of perf/opendde-v2/techreport/build.py on a synthetic state tree."""
+"""Card-free test of perf/opendde_v2/techreport/build.py on a synthetic state tree."""
 import importlib.util
 import json
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 spec = importlib.util.spec_from_file_location(
-    "techreport_build", Path(__file__).resolve().parents[1] / "perf/opendde-v2/techreport/build.py")
+    "techreport_build", Path(__file__).resolve().parents[1] / "perf/opendde_v2/techreport/build.py")
 build = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(build)
 

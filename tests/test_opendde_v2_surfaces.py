@@ -1,11 +1,11 @@
-"""The staged OpenDDE-v2 release surfaces apply cleanly to this tree, once, and name only measured numbers. Card-free."""
+"""The staged OpenDDE v2 release surfaces apply cleanly to this tree, once, and name only measured numbers. Card-free."""
 import importlib.util
 import json
 import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REL = ROOT / "docs/opendde-v2/release"
+REL = ROOT / "docs/opendde_v2/release"
 spec = importlib.util.spec_from_file_location("apply_surfaces", REL / "apply_surfaces.py")
 aps = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(aps)

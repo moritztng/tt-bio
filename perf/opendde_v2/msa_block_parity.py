@@ -1,6 +1,6 @@
-"""One MSA module block on the device vs an upstream float64 golden (perf/opendde-v2, card-bound).
+"""One MSA module block on the device vs an upstream float64 golden (perf/opendde_v2, card-bound).
 
-usage: python perf/opendde-v2/msa_block_parity.py <checkpoint> <golden.pt>
+usage: python perf/opendde_v2/msa_block_parity.py <checkpoint> <golden.pt>
 The golden is a opendde-v2-ref capture of `MSABlock` (args m [D, N, c_m], z [N, N, c_z]; output_f64 [m, z]).
 The block runs through the trunk's own `_msa` on a Trunk built the way the model builds it, at the token
 bucket with the trunk's pad masks and poison padding, under the serving lever set of this arch. Only z is

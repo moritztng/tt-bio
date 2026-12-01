@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OpenDDE-v2 TT arm for the quality grade: perf/mol1_quality/run_tt.sh with OpenDDE-v2's upstream recipe (base checkpoint,
+# OpenDDE v2 TT arm for the quality grade: perf/mol1_quality/run_tt.sh with OpenDDE v2's upstream recipe (base checkpoint,
 # 10 cycles and 200 steps by tt-bio's opendde-v2 defaults, 5 samples). Runs on the host that holds the inputs (qb2).
 #   bash tt_arm.sh A|G|B OUT "SEEDS" CHIP [CHIP ...]
 # A: the 14 opendde-v2-ref feature jobs (~/conf/opendde-v2/ref/inputs, recipe from its flags.json), graded by featpair.py

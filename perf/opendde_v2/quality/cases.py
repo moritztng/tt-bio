@@ -1,5 +1,5 @@
-"""OpenDDE-v2's held-out case list: the fleet's FoldBench set (Mol-1's frozen CASES.json, same truths, same ColabFold
-MSAs, already built on qb2 ~/mol1-quality/inputs) re-recipe'd for OpenDDE-v2, plus constraint cases without a truth.
+"""OpenDDE v2's held-out case list: the fleet's FoldBench set (Mol-1's frozen CASES.json, same truths, same ColabFold
+MSAs, already built on qb2 ~/mol1-quality/inputs) re-recipe'd for OpenDDE v2, plus constraint cases without a truth.
 
     python3 cases.py MOL1_CASES.json OUT.json
 
@@ -9,7 +9,7 @@ GPU or TT arm cut short is still a stratified sample and the cheap cases land fi
 import json, sys
 from itertools import zip_longest
 
-RECIPE = {"model": "opendde_v2 (OpenDDE-v2) base checkpoint", "N_cycle": 10, "N_step": 200, "N_sample": 5,
+RECIPE = {"model": "opendde_v2 (OpenDDE v2) base checkpoint", "N_cycle": 10, "N_step": 200, "N_sample": 5,
           "use_msa": True, "use_template": False, "dtype": "fp32 (upstream default, model_base.py)"}
 SEEDS = [42, 66, 101, 2024, 8888]
 SEEDS_SELF = [7, 13, 77, 1234, 9999]

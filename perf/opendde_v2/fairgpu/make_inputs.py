@@ -1,11 +1,11 @@
-"""Build the three gated OpenDDE-v2 timing inputs (256/512/1024 tokens) as pocket-keeping crops of the drop's own
+"""Build the three gated OpenDDE v2 timing inputs (256/512/1024 tokens) as pocket-keeping crops of the drop's own
 MSA-carrying examples. Deterministic: same drop + same RCSB cif -> same bytes. Usage:
   python3 make_inputs.py <drop_src> <rcsb_dir> <out_dir>
 Token target = cropped residues + ligand heavy atoms (CCD); the featuriser's N_token on the box is the record."""
 import json, sys, hashlib, os
 from pathlib import Path
 
-SRC = RCSB = OUT = EX = None   # set by main() or a caller (perf/opendde-v2/fair/user_inputs.py)
+SRC = RCSB = OUT = EX = None   # set by main() or a caller (perf/opendde_v2/fair/user_inputs.py)
 
 def crop_a3m(text, a, b):
     """Keep match columns [a, b) (0-based) of every row; insertions (lowercase) kept only strictly inside."""

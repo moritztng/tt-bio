@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Apply (or check) every public surface of the OpenDDE-v2 release, from surfaces.json.
+"""Apply (or check) every public surface of the OpenDDE v2 release, from surfaces.json.
 
-Run by scripts/opendde-v2_release.sh step 6 on release day, after conf/opendde-v2 is merged into main:
+Run on release day after merging into main:
 
     apply_surfaces.py --check  --ttbio T --aiand A --coworker C [--state S]   report, change nothing
     apply_surfaces.py --apply  --ttbio T --aiand A --coworker C [--state S]   edit the three trees
@@ -169,12 +169,12 @@ def main():
     a.add_argument("--ttbio", type=Path, required=True)
     a.add_argument("--aiand", type=Path, required=True)
     a.add_argument("--coworker", type=Path, required=True)
-    a.add_argument("--state", type=Path, default=Path.home() / ".coworker/state/opendde-v2")
+    a.add_argument("--state", type=Path, default=Path.home() / ".coworker/state/opendde_v2")
     a.add_argument("--config", type=Path, default=HERE / "surfaces.json")
     o = a.parse_args()
     cfg = json.loads(o.config.read_text())
     changed, blocked, notes = run(cfg, {"ttbio": o.ttbio, "japanfold": o.aiand, "coworker": o.coworker}, o.state,
-                           o.apply, root=o.ttbio if (o.ttbio / "docs/opendde-v2/release").exists() else HERE.parents[2])
+                           o.apply, root=o.ttbio if (o.ttbio / "docs/opendde_v2/release").exists() else HERE.parents[2])
     verb = "applied" if o.apply else "would apply"
     for c in changed:
         print(f"{verb} {c}")

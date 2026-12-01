@@ -1,4 +1,4 @@
-"""OpenDDE-v2 census: perf/spd_census/analyze.py's per-signature rows reduced to the campaign's op families, beside the
+"""OpenDDE v2 census: perf/spd_census/analyze.py's per-signature rows reduced to the campaign's op families, beside the
 unprofiled warm wall of the same arm, so host time = warm wall - device kernel time (the profiler slows the host, not
 the kernels). Also the engine's served/declined counters (census.py `stats`) and the top signatures per family.
 

@@ -1,8 +1,8 @@
 #!/bin/bash
-# Interim OpenDDE-v2 grade on qb2: gpu vs gpu_self self-test plus whatever tt_bh cases have landed.
+# Interim OpenDDE v2 grade on qb2: gpu vs gpu_self self-test plus whatever tt_bh cases have landed.
 # Pinned to 4 cores at nice 19: OST spawns 64 threads and qb2 carries live perf rows whose AICLK a CPU flood clamps.
 set -uo pipefail
-Q=$HOME/conf/opendde-v2/quality; P=/home/ttuser/.coworker/wt/opendde-v2-quality/perf/opendde-v2/quality
+Q=$HOME/conf/opendde-v2/quality; P=/home/ttuser/.coworker/wt/opendde-v2-quality/perf/opendde_v2/quality
 out=${1:-$Q/grade/interim}; mkdir -p "$out"
 # WH tier B folds run on the .107 pool; a copy synced to qb2 is graded too when present.
 WH=$Q/wh-copy/ttB_wh; [ -d $WH ] || WH=

@@ -1,6 +1,6 @@
-"""Does the device round bf16 results to nearest-even? (perf/opendde-v2, card-bound, seconds)
+"""Does the device round bf16 results to nearest-even? (perf/opendde_v2, card-bound, seconds)
 
-usage: TT_VISIBLE_DEVICES=<card> python perf/opendde-v2/add_round_probe.py <pf_op_capture dump.pt> [block.op]
+usage: TT_VISIBLE_DEVICES=<card> python perf/opendde_v2/add_round_probe.py <pf_op_capture dump.pt> [block.op]
 Takes a real trunk z (bf16) and that op's real update from the capture, and forms z + u on the device several ways.
 Each result is compared with torch's round-to-nearest-even of the exact fp32 result:
   differ   fraction of elements that differ from RNE

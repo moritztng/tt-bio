@@ -1,6 +1,6 @@
 """Price of moving the trimul's out-gate GEMM from T1 into the tail T2, before any kernel is written (opendde-v2-wc-zpass).
 
-One TriangleMultiplication at c_z 512 called as the pairformer calls it (perf/opendde-v2/wcfuse/t1mc.py's module, mask
+One TriangleMultiplication at c_z 512 called as the pairformer calls it (perf/opendde_v2/wcfuse/t1mc.py's module, mask
 and weights) under opendde.BH_NORMAL_LEVERS. Arms, all timing-only bench knobs of the shipped kernels:
   base  the module as served
   nog   trimul_tail.T1_NOG = 1: no T1 launch computes, packs or writes g_out (NG 0, same launches; T2 reads stale g)
@@ -13,7 +13,7 @@ t2x2 - base what one more GEMM costs inside T2. Skipping T2's p GEMM (T2_ABL 2, 
 T2 is bound on its reader, so a skipped GEMM reads free whether or not a second one would be. One JSON line per N:
 median and min ms of interleaved warm synchronized calls, served counters, AICLK sampled during the timed loop.
 
-usage: TT_VISIBLE_DEVICES=<chip> timeout 900 python perf/opendde-v2/zpass/t2g_price.py --ns 256,512,1024 --out x.jsonl
+usage: TT_VISIBLE_DEVICES=<chip> timeout 900 python perf/opendde_v2/zpass/t2g_price.py --ns 256,512,1024 --out x.jsonl
 """
 import argparse, json, os, statistics, sys, time
 from pathlib import Path

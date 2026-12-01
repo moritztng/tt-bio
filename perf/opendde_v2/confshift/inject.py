@@ -1,5 +1,5 @@
 """Write a tt-bio trunk-cache entry whose trunk tensors are upstream's: the TT fold then runs its own diffusion and
-confidence head on upstream's fp32 trunk. CONFIDENTIAL (perf/opendde-v2).
+confidence head on upstream's fp32 trunk. CONFIDENTIAL (perf/opendde_v2).
 
     python inject.py --entry cache_tt/<key>.pt --gold up_8c5h_s42/conf_seed42.pt --out cache_up/ [--keys s_trunk,z_trunk]
 

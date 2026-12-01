@@ -1,7 +1,7 @@
 """The trimul's 512 x 512 pair linears at 1024 tokens (p_out and g_out, 2 x 34 s a WH fold at 0.24 of roof):
 tt-bio's shipped `_pair_proj_linear` against `minimal_matmul` block configs, timed and graded against float64.
 
-    TT_VISIBLE_DEVICES=<chip> python perf/opendde-v2/pp512_sweep.py --out <json> [--n 1024] [--reps 10]
+    TT_VISIBLE_DEVICES=<chip> python perf/opendde_v2/pp512_sweep.py --out <json> [--n 1024] [--reps 10]
 
 `shipped` is `_pair_proj_linear` with this width kept out of the minimal_matmul gate (K tiles 16 joined it in
 1d0ca68f1), `gated` the same call with it admitted.

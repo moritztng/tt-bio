@@ -1,10 +1,10 @@
 """False-fail rate of the pooled fold bar at n seeds a side: upstream graded against itself on disjoint seed subsets.
-   python perf/opendde-v2/features_selfnull.py GOLDENS_DIR JOB N"""
+   python perf/opendde_v2/features_selfnull.py GOLDENS_DIR JOB N"""
 import sys, os, itertools, numpy as np
 from pathlib import Path
 wt = str(Path(__file__).resolve().parents[2]); sys.path[:0] = [wt + "/tests", wt + "/perf/mol1_quality"]
 os.environ.setdefault("OPENDDE_V2_FEATURE_RUNS", "x"); os.environ.setdefault("OPENDDE_V2_FEATURE_REF", "x")
-import test_opendde-v2_features as T
+import test_opendde_v2_features as T
 from grade import atoms, rmsd
 ref, job, n = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 f = T._folds(ref, job); seeds = sorted(f)

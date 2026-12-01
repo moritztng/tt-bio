@@ -1,4 +1,4 @@
-"""OpenDDE-v2 weights map + config, card-free.
+"""OpenDDE v2 weights map + config, card-free.
 
 The synthetic tests build a state dict with the trained checkpoint's head shapes (no device, no file). The
 trained-checkpoint test runs where a custody copy exists (OPENDDE_V2_CKPT, default ~/conf/opendde-v2/drop/...)."""
@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from tt_bio.opendde-v2 import ConstraintEmbedder, opendde_config, route_opendde_weights
+from tt_bio.opendde_v2 import ConstraintEmbedder, opendde_config, route_opendde_weights
 from tt_bio.opendde import OPENDDE_CONFIG
 
 
@@ -51,10 +51,10 @@ def test_constraint_embedder_matches_a_float64_linear():
 CKPT = Path(os.environ.get("OPENDDE_V2_CKPT", Path.home() / "conf/opendde-v2/drop/opendde_v2_rc_bf16.pt"))
 
 
-@pytest.mark.skipif(not CKPT.exists(), reason="no OpenDDE-v2 checkpoint on this host")
+@pytest.mark.skipif(not CKPT.exists(), reason="no OpenDDE v2 checkpoint on this host")
 def test_trained_checkpoint_routes_every_key_and_reads_its_widths():
-    from tt_bio.opendde-v2 import load_opendde-v2_checkpoint
-    sd = load_opendde-v2_checkpoint(CKPT)
+    from tt_bio.opendde_v2 import load_opendde_v2_checkpoint
+    sd = load_opendde_v2_checkpoint(CKPT)
     c = opendde_config(sd)
     assert (c["c_s"], c["c_z"], c["c_s_inputs"], c["pairformer_tri_heads"], c["refiner_tri_heads"], c["refiner_att_heads"]) \
         == (512, 512, 449, 16, 16, 8)

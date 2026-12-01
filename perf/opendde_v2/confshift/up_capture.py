@@ -1,5 +1,5 @@
-"""Upstream OpenDDE-v2 fp32 on CPU for one quality case, capturing the confidence head's inputs and logits.
-CONFIDENTIAL (perf/opendde-v2). Runs inside the opendde-v2-ref venv on qb2:
+"""Upstream OpenDDE v2 fp32 on CPU for one quality case, capturing the confidence head's inputs and logits.
+CONFIDENTIAL (perf/opendde_v2). Runs inside the opendde-v2-ref venv on qb2:
 
     cd ~/conf/opendde-v2/ref && OPENDDE_ROOT_DIR=$PWD/root nice -n 19 venv/bin/python -I \
         <this> --job <case.json> --seed 42 --out <dir> [--threads 8]

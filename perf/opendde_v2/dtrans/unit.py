@@ -7,7 +7,7 @@ The first block of each list is the served one. Every arm against float64 of the
 the model computes it (fp32), so a bf16 gate's rounding is in its error. ms a call = median of --reps rounds of
 --calls calls between two synchronizes, arms interleaved, AICLK sampled every 0.2 s during the timed rounds.
 
-    TT_VISIBLE_DEVICES=N timeout 1500 python perf/opendde-v2/dtrans/unit.py --out unit.jsonl [--rows 512,1024,2048]
+    TT_VISIBLE_DEVICES=N timeout 1500 python perf/opendde_v2/dtrans/unit.py --out unit.jsonl [--rows 512,1024,2048]
 """
 import argparse
 import glob

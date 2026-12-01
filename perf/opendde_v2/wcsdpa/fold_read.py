@@ -8,7 +8,7 @@ Timing: a lever's seconds a fold = mean over its arms of the warm per-fold wall,
 base arms. The clocks are printed beside it; an arm whose in-fold median is under 1200 MHz is starred.
 Numerics: an arm with the base arm's coords sha256 at every seed is bit-identical. Otherwise every sample of every
 seed is compared with the base arm's sample of the same name (CA RMSD, Kabsch, interchangeable chains matched,
-perf/opendde-v2/fairgpu/seed_floor.py), next to the base arm's own seed floor (its top file, seed against seed).
+perf/opendde_v2/fairgpu/seed_floor.py), next to the base arm's own seed floor (its top file, seed against seed).
 BH folds are not always run-to-run deterministic on one chip, tree and seed. When the base arms differ from each
 other, their sample-against-sample deviation is printed as the rerun floor: a lever inside it has not moved the fold.
 """

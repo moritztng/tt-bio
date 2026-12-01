@@ -79,10 +79,10 @@ def main():
     from tt_bio import worker as W
     from tt_bio import protenix_data as PD
     from tt_bio import protenix_output as PO
-    from tt_bio.opendde-v2 import io as KIO
+    from tt_bio.opendde_v2 import io as KIO
 
     timed(PD, "build_complex_features")
-    timed(KIO, "opendde-v2_features")
+    timed(KIO, "opendde_v2_features")
     timed(W, "_write_upstream_layout")
     timed(W, "_conformer_table")
     timed(PO, "summarize", "upstream.summarize")

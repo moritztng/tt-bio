@@ -1,6 +1,6 @@
 #!/bin/bash
 # dit_gres BH unit: unit.sh CARD OUT [unit.py args]. Books CARD through book.py add (never take), waits for the window
-# and the card to be free, runs perf/opendde-v2/wcdres/unit.py from this script's tree, drops the booking. "unit rc" = done.
+# and the card to be free, runs perf/opendde_v2/wcdres/unit.py from this script's tree, drops the booking. "unit rc" = done.
 set -u
 C=$1; OUT=$2; shift 2; T=$(cd "$(dirname "$0")/../../.." && pwd)
 PY=$HOME/tt-bio-dev/env/bin/python; METAL=$HOME/tt-metal-b2z
@@ -18,6 +18,6 @@ echo "start $(date -u +%FT%TZ)"
 ( export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:opendde-v2-wc-dres
   export TT_METAL_HOME=$METAL PYTHONPATH=$T:$METAL/ttnn:$METAL/tools:$METAL
   export LD_LIBRARY_PATH=$METAL/build_Release/lib TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
-  cd "$OUT" && timeout -s INT ${TMO:-1500} $PY "$T/perf/opendde-v2/wcdres/unit.py" --out "$OUT/unit.jsonl" "$@" )
+  cd "$OUT" && timeout -s INT ${TMO:-1500} $PY "$T/perf/opendde_v2/wcdres/unit.py" --out "$OUT/unit.jsonl" "$@" )
 echo "unit rc=$? $(date -u +%FT%TZ)"
 $B rm $O_

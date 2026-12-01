@@ -1,10 +1,10 @@
-"""OpenDDE-v2 structure-level grade -> QUALITY.json (rule: state/opendde-v2/QUALITY-PLAN.md, frozen before any number).
+"""OpenDDE v2 structure-level grade -> QUALITY.json (rule: state/opendde-v2/QUALITY-PLAN.md, frozen before any number).
 
     <ost env>/bin/python kq_grade.py --inputs INPUTS --cases CASES.json --work WORK --out QUALITY.json \
         --arm gpu=DIR --arm gpu_self=DIR [--arm tt_bh=DIR] [--arm tt_wh=DIR]
 
 Scoring is the fleet's one FoldBench grader (perf/mol1_quality/grade.py: FoldBench postprocess + OpenStructure
-compare-structures / compare-ligand-structures + DockQv2), unchanged; only the statistics are OpenDDE-v2's
+compare-structures / compare-ligand-structures + DockQv2), unchanged; only the statistics are OpenDDE v2's
 (kq_stats.py). Arms hold upstream's layout <case>/seed_<s>/predictions/ (tt-bio writes it under
 <model>_results_<stem>/). gpu runs CASES seeds, gpu_self the self-test seeds, every tt_* arm the CASES seeds.
 """

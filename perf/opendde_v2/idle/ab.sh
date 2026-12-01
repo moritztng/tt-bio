@@ -23,7 +23,7 @@ for spec in $SPECS; do
     W=${WARM:-2}; [ "$S" -ge 1024 ] && W=${WARM1024:-1}
     say "$S $i $arm start"
     PY=${PY:-$HOME/conf/opendde-v2/ttbio-venv/bin/python} WARM_OVERRIDE=$W PROBE=${PROBE:-0} \
-      bash "$TREE/perf/opendde-v2/idle/run.sh" "$CHIP" "$R" "$S:$J" >> "$OUT/run.log" 2>&1
+      bash "$TREE/perf/opendde_v2/idle/run.sh" "$CHIP" "$R" "$S:$J" >> "$OUT/run.log" 2>&1
     say "$S $i $arm rc=$?"
   done
 done

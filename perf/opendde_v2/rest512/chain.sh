@@ -15,7 +15,7 @@ mkdir -p "$O"; exec >> "$O/chain.log" 2>&1
 for s in $ON ${ZP#-} $BASE; do
   [ -d "$W/src-$s" ] || { mkdir -p "$W/src-$s" && git --git-dir=/home/ttuser/conf-git/tt-bio-opendde-v2.git archive "$s" | tar -x -C "$W/src-$s" && echo "$s" > "$W/src-$s/.sha"; } || { echo "no tree $s"; exit 2; }
 done
-HOOK=$W/src-$ON/perf/opendde-v2/rest512/stacks
+HOOK=$W/src-$ON/perf/opendde_v2/rest512/stacks
 echo "wait $(date -u +%FT%TZ) chip $C on $ON zp $ZP base $BASE size $SZ pid $$"
 while :; do
   [ -e "$O/STOP" ] && { python3 ~/spd/feed/book.py rm $OWNER; echo "stopped"; exit 0; }

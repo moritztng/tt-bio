@@ -9,6 +9,6 @@ mkdir -p "$OUT"
 ( export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:opendde-v2-wc-apb
   export TT_METAL_HOME=$METAL PYTHONPATH=$T:$METAL/ttnn:$METAL/tools:$METAL
   export LD_LIBRARY_PATH=$METAL/build_Release/lib TT_METAL_CACHE=$OUT/cache XDG_CACHE_HOME=$OUT/xdg
-  cd "$OUT" && timeout -s INT 840 $PY "$T/perf/opendde-v2/wcapb/qkvg_check.py" "$OUT/check.jsonl" 512 2048 ) > "$OUT/probe.log" 2>&1
+  cd "$OUT" && timeout -s INT 840 $PY "$T/perf/opendde_v2/wcapb/qkvg_check.py" "$OUT/check.jsonl" 512 2048 ) > "$OUT/probe.log" 2>&1
 echo "check rc=$?"
-python3 "$T/perf/opendde-v2/wcapb/qkvg_gate.py" "$OUT/check.jsonl" 512 2048
+python3 "$T/perf/opendde_v2/wcapb/qkvg_gate.py" "$OUT/check.jsonl" 512 2048

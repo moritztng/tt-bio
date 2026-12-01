@@ -8,7 +8,7 @@ CK=$K/drop/opendde_v2_rc_bf16.pt; IN=$K/fair-tt/inputs; [ -d $IN ] || IN=$K/fair
 OWN=fleet-opendde-v2-wc-diffusion; B="python3 $HOME/spd/feed/book.py"
 export TT_BIO_OPENDDE_V2_CONFORMERS=$K/fair/ccd_table.npz WCDIFF_VARIANTS=${WCDIFF_VARIANTS:-"dit_mask_bf16:+"}
 mkdir -p $O; exec >> $O/arm.log 2>&1
-. "$T/perf/opendde-v2/diffcost/cardok.sh"
+. "$T/perf/opendde_v2/diffcost/cardok.sh"
 echo "tree $(git -C $T rev-parse --short HEAD) card $C $(date -u +%FT%TZ)"
 while :; do
   read s e < <($B add $OWN $C 3000 --note "opendde-v2-wc-diffusion diffusion census 512+256")
@@ -22,7 +22,7 @@ fw=$(cat /sys/class/tenstorrent/tenstorrent!$C/tt_fw_bundle_ver 2>/dev/null || e
 for sz in 512:k512_9fm7.json 256:k256_5sak.json; do
   S=${sz%%:*}; J=${sz#*:}
   echo "P-$S start $(date -u +%FT%TZ) load $(cut -d' ' -f1-3 /proc/loadavg)"
-  (cd $IN && env SPLIT_OUT=$O/wcdiff.jsonl SPLIT_ARM=P-$S PYTHONPATH=$T/perf/opendde-v2/wcdiff/site:$T \
+  (cd $IN && env SPLIT_OUT=$O/wcdiff.jsonl SPLIT_ARM=P-$S PYTHONPATH=$T/perf/opendde_v2/wcdiff/site:$T \
     TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$OWN timeout 3000 \
     $PY $T/perf/mol1/fair/run.py --model opendde-v2 --input $J --size $S --chips $C --part p300c --firmware "$fw" --rounds 1 \
     --out $O/P-$S --frozen-msa --checkpoint $CK --arm wcdiff \

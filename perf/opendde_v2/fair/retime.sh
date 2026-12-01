@@ -5,7 +5,7 @@
 # conf/opendde-v2 as it then is, logs to retime_TAG.log ("arm rc" line = done, read by tick.d/collect_on_done.sh on pc)
 # and drops the booking. Jobs may pin a conf commit (model:input@sha); WT= picks the harness.
 # WAITFIX=1: do not book until conf/opendde-v2 carries FIX (polled every 5 min, gives up after WAITFIX_S, default 24 h).
-# Clean rule (D-wc-99): a OpenDDE-v2 leg whose warm rounds dip below MINCLK MHz (default 1200) or carry more than MAXFOREIGN
+# Clean rule (D-wc-99): a OpenDDE v2 leg whose warm rounds dip below MINCLK MHz (default 1200) or carry more than MAXFOREIGN
 # foreign cores (default 1) is an artifact. It moves to $F/artifact-<session>/ so the verdict never reads it, and the
 # leg reruns with a trailing control, at most RERUN times (default 2); a leg still dirty after that is not written.
 C=$1 FIX=$2 TAG=$3; shift 3
@@ -45,7 +45,7 @@ if [[ " ${J[*]}" == *@* ]]; then  # jobs pin their own conf commit (@sha): FIX o
 else carries || { echo "conf/opendde-v2 $(git -C $WT rev-parse --short conf/opendde-v2) lacks $FIX, abort"; exit 3; }; fi
 O=$F/gate-p300c-c$C-$(date -u +%Y%m%dT%H%MZ); echo "launch $O on conf/opendde-v2 $(git -C $WT rev-parse --short conf/opendde-v2) $(date -u +%FT%TZ)"
 bash $F/qb2arm.sh $C $O "${J[@]}"; rc=$?
-# dirty LEG: prints "<job> <why>" for each OpenDDE-v2 leg dir in $O whose warm rounds break the clean rule
+# dirty LEG: prints "<job> <why>" for each OpenDDE v2 leg dir in $O whose warm rounds break the clean rule
 dirty() { python3 - "$O" ${MINCLK:-1200} ${MAXFOREIGN:-1} <<'EOF'
 import json, pathlib, sys
 o, lo, hi = pathlib.Path(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])

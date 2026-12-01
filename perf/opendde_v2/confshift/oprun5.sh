@@ -15,12 +15,12 @@ for arm in f_ship f_notmul f_off; do
   ex=(); case $arm in f_notmul) ex=(TT_BIO_LEVERS=adaln_mod,apb_ln,atom_k1,atom_l1,atom_mm16,conf_bins,dit_bpad,dit_chunk,dit_mask16,dit_mask_chain,dit_mm16,dit_mod16,dit_qbox,dit_qkv16,dit_qkvf,dit_sdpa,dit_sdpa32,dit_shoist,dit_z16,edm_device,inproj_split,msa_sample,opm_jd,pz_device,silu_f32,transition_b8,transition_ws,triatt_k1,triatt_ln,triatt_q10,triatt_tail,trunk_hifi3,ws_b8_plain,ws_l1acc,ws_l1dest,ws_psilu,ws_resid,ws_resid2);; f_off) ex=(TT_BIO_LEVERS=msa_sample);; esac
   ( while :; do echo "$(date -u +%T) $(cat /sys/class/tenstorrent/tenstorrent!$CHIP/tt_aiclk)"; sleep 1; done ) > $OUT/$arm.aiclk & clk=$!
   (cd $T && env "${ex[@]}" PYTHONPATH=$T TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:opendde-v2-confshift \
-    timeout 1200 $K/ttbio-venv/bin/python perf/opendde-v2/pf_op_capture.py $K/drop/opendde_v2_rc_bf16.pt $G $OUT/$arm.pt 0,12,24,47 > $OUT/$arm.log 2>&1)
+    timeout 1200 $K/ttbio-venv/bin/python perf/opendde_v2/pf_op_capture.py $K/drop/opendde_v2_rc_bf16.pt $G $OUT/$arm.pt 0,12,24,47 > $OUT/$arm.log 2>&1)
   echo "rc=$? $(date -u +%FT%TZ)" >> $OUT/$arm.log; kill $clk
 done
 python3 ~/spd/feed/book.py rm "$OWNER" 2>/dev/null; exec 9>&-
 cd $K/ref
 for arm in f_ship f_notmul f_off; do
-  OPENDDE_ROOT_DIR=$PWD/root nice -n 10 timeout 3600 venv/bin/python -I $T/perf/opendde-v2/pf_op_error.py $K/drop/opendde_v2_rc_bf16.pt $OUT/$arm.pt --threads 8 --out $OUT/$arm.err.json > $OUT/$arm.err.log 2>&1
+  OPENDDE_ROOT_DIR=$PWD/root nice -n 10 timeout 3600 venv/bin/python -I $T/perf/opendde_v2/pf_op_error.py $K/drop/opendde_v2_rc_bf16.pt $OUT/$arm.pt --threads 8 --out $OUT/$arm.err.json > $OUT/$arm.err.log 2>&1
 done
 echo OPRUN5-DONE >> $OUT/done

@@ -1,6 +1,6 @@
 #!/bin/bash
 # opendde-v2-fair-tt galaxy_wh gated leader, runs inside ~/spd/galaxy/gang.sh on 8 lent chips of this box ($CHIPS).
-# One gang = one short session = one size: one OpenDDE v1 512 control round, OpenDDE-v2 at the first of 256 512 1024
+# One gang = one short session = one size: one OpenDDE v1 512 control round, OpenDDE v2 at the first of 256 512 1024
 # without out/DONE-<s> for KR rounds into opendde-v2-<s>-pool, one control round again (PROTOCOL s10). A lent gang lasts
 # ~26 min between recalls, shorter than 5 rounds at 1024, so verdict.py pools the sessions, each charged the drift of
 # its own two controls (D-ko-100). DONE-<s> once the sessions on this tree with both controls hold NEED clean rounds.
@@ -9,7 +9,7 @@
 # `wh.sh <G> solo` is for a chip set JapanFold will not recall (a reserve, or chips flocked by hand): each session runs
 # all NEED rounds between its two controls and the leader runs the next size itself instead of queueing a gang. WH_SIZES
 # limits which sizes this box runs (default all three).
-# TIMING=stream (D-ko-327, PROTOCOL s10 "Free-running rate") times the OpenDDE-v2 leg free-running: run.py --stream, each
+# TIMING=stream (D-ko-327, PROTOCOL s10 "Free-running rate") times the OpenDDE v2 leg free-running: run.py --stream, each
 # chip folds >= 5 predictions back to back, one line per chip; a size is DONE-<s>[-solo]-stream once one session on this
 # tree has every chip clean. The controls stay lockstep rounds; they only measure the box's drift.
 # `wh.sh <G> requeue` only queues gang G+1: job.tmpl calls it once when gang G gave up short of chips (gang.sh rc 4),
@@ -50,11 +50,11 @@ next_gang() {
     else [ "${left# }" = 1024 ] && { [ $h -ge 23 ] || [ $h -lt 9 ]; } && wait=$(( $(date -u -d "$([ $h -ge 23 ] && echo tomorrow) 09:00" +%s) - $(date +%s) )); fi
     [ $wait -gt 0 ] && q=$K/held && mkdir -p $q
     for k in 1 2 3 4 5 6 7 8; do
-      sed -e "s/@ID@/opendde-v2wh-g$n/" -e "s/@G@/$n/g" -e "s/@MEM@/$mem/" -e "s/@CAP@/$cap/" $K/job.tmpl \
-        > $q/1-opendde-v2-fair-tt-opendde-v2wh-g$n-k$k.sh
+      sed -e "s/@ID@/opendde_v2wh-g$n/" -e "s/@G@/$n/g" -e "s/@MEM@/$mem/" -e "s/@CAP@/$cap/" $K/job.tmpl \
+        > $q/1-opendde-v2-fair-tt-opendde_v2wh-g$n-k$k.sh
     done
     if [ $wait -gt 0 ]; then
-      setsid nohup bash -c "sleep $wait; mv $q/1-opendde-v2-fair-tt-opendde-v2wh-g$n-k*.sh $HOME/spd/pool/queue/" >/dev/null 2>&1 &
+      setsid nohup bash -c "sleep $wait; mv $q/1-opendde-v2-fair-tt-opendde_v2wh-g$n-k*.sh $HOME/spd/pool/queue/" >/dev/null 2>&1 &
       say "held g$n for$left until $(date -u -d "+$wait sec" +%FT%TZ), timer pid $!"
     else
       say "queued g$n for$left"

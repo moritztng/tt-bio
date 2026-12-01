@@ -1,6 +1,6 @@
-"""The 24-block token DiT on the device vs an upstream float64 golden (perf/opendde-v2, card-bound).
+"""The 24-block token DiT on the device vs an upstream float64 golden (perf/opendde_v2, card-bound).
 
-usage: python perf/opendde-v2/dit_parity.py <checkpoint> <golden.pt> [fp32]
+usage: python perf/opendde_v2/dit_parity.py <checkpoint> <golden.pt> [fp32]
 The golden is a opendde-v2-ref capture of `diffusion_module.diffusion_transformer` (kwargs a [M, N, 768],
 s [M, N, c_s], z = LN(pair_z) channel-first [c_z, N, N], extra_attn_bias [N, N]; output_f64 a).
 It runs through the model's own per-fold bias path (_dit_z_device, _dit_block_biases) and _token_dit_device,

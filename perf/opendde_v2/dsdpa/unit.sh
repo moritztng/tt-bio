@@ -1,5 +1,5 @@
 #!/bin/bash
-# One device probe under perf/opendde-v2 on one qb2 chip: unit.sh CARD OUT DIR/SCRIPT.py [ARGS ...]. Books CARD through
+# One device probe under perf/opendde_v2 on one qb2 chip: unit.sh CARD OUT DIR/SCRIPT.py [ARGS ...]. Books CARD through
 # book.py add (never take), waits for the window and a free card, runs the probe from this tree with OUT/<script>.jsonl
 # as its first argument, drops the booking. Launch detached (setsid nohup). Env: OWNER, DUR (s), TMO (s), NOTE.
 set -u
@@ -19,6 +19,6 @@ echo "start $(date -u +%FT%TZ)"
 L=$(readlink -f $(ls $HOME/spd_qb*_chip$C.lock | head -1)); exec 9> "$L"
 flock -w 300 9 || { echo "lock busy $(date -u +%FT%TZ)"; $B rm $O_; exit 75; }
 export TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$O_
-cd "$OUT" && PYTHONPATH=$T timeout -s INT ${TMO:-540} $PY "$T/perf/opendde-v2/$SCR" "$OUT/$N_.jsonl" "$@" > "$OUT/$N_.log" 2>&1 9>&-
+cd "$OUT" && PYTHONPATH=$T timeout -s INT ${TMO:-540} $PY "$T/perf/opendde_v2/$SCR" "$OUT/$N_.jsonl" "$@" > "$OUT/$N_.log" 2>&1 9>&-
 echo "unit rc=$? $(date -u +%FT%TZ)"
 $B rm $O_

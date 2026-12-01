@@ -1,6 +1,6 @@
-"""The input embedder (atom attention encoder -> s_inputs) on the device vs an upstream golden (perf/opendde-v2, card-bound).
+"""The input embedder (atom attention encoder -> s_inputs) on the device vs an upstream golden (perf/opendde_v2, card-bound).
 
-usage: python perf/opendde-v2/inputemb_parity.py <checkpoint> <golden.pt>
+usage: python perf/opendde_v2/inputemb_parity.py <checkpoint> <golden.pt>
 The golden is a opendde-v2-ref capture of `input_embedder` (args [input_feature_dict]; output_f64 s_inputs [N, 449]).
 It runs the fold's own first stage (`_atom_feat_inputs` + `input_aae`, as `_trunk_stage` calls them) on the model
 OpenDDE builds, under the serving lever set of this arch, with upstream's own features (its rotated ref_pos too)."""

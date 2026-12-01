@@ -1,6 +1,6 @@
 # triangle attention block, add_to_input as the Pairformer calls it: triatt_ln LN_SHARE_WIDE (arm 1, the G column
 # groups of a row block read and norm every G-th row and copy the rest over the NOC) vs today (arm 0, every group
-# reads and norms every row). OpenDDE-v2 c 512 / 16 heads plans G = 3 on Blackhole, so x is read once instead of 3x.
+# reads and norms every row). OpenDDE v2 c 512 / 16 heads plans G = 3 on Blackhole, so x is read once instead of 3x.
 # Output must be torch.equal. lns_ab.py OUT.jsonl S:c:H:ending ...  (on a p300 through p300run.py)
 import json, sys, time
 from pathlib import Path

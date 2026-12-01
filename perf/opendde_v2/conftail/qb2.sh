@@ -25,7 +25,7 @@ for spec in "$@"; do
   f=$(ls $K/fairgpu/inputs/inputs/k${sz}_*.json | head -1)
   echo "size $sz input $(basename $f) folds $folds blocks $blocks start $(date -u +%FT%TZ)"
   (cd $K/fairgpu/inputs/inputs && PYTHONPATH=$T TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C \
-     TT_BIO_LEASE_HOLDER=worker:opendde-v2-wc-conftail timeout 10800 $PY $T/perf/opendde-v2/conftail/ab.py \
+     TT_BIO_LEASE_HOLDER=worker:opendde-v2-wc-conftail timeout 10800 $PY $T/perf/opendde_v2/conftail/ab.py \
      --model opendde-v2 --input "$f" --checkpoint $CK --out "$O/k$sz-c$C" --folds $folds --blocks $blocks 9>&-)
   echo "size $sz rc $? $(date -u +%FT%TZ)"
 done

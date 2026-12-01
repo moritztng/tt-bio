@@ -1,5 +1,5 @@
 #!/bin/bash
-# OpenDDE-v2 census on one Wormhole Galaxy chip, run as a pool job (pool.sh sets CHIP and takes the chip's flock).
+# OpenDDE v2 census on one Wormhole Galaxy chip, run as a pool job (pool.sh sets CHIP and takes the chip's flock).
 # Phase A: unprofiled warm walls through the fair harness (1 cold + 2 warm, AICLK sampled during each round).
 # Phase B: one profiled fold per size through perf/spd_census/census.py with the box's Tracy build (v0.68.0, the serving
 # wheel, built for the Galaxies' python 3.10), then analyze.py on the WH roofline and families.py.
@@ -53,6 +53,6 @@ for ph in $PHASES; do
 done
 if [[ " $PHASES " == *" B "* ]]; then
   spec=""; for sz in $SIZES; do S=${sz%%:*}; spec="$spec k$S=$OUT/an-$S:$OUT/B-$S/census:$OUT/A-$S/runs.jsonl"; done
-  python $TREE/perf/opendde-v2/census/families.py $OUT/families.json $spec > $OUT/families.log 2>&1; say "families rc=$?"
+  python $TREE/perf/opendde_v2/census/families.py $OUT/families.json $spec > $OUT/families.log 2>&1; say "families rc=$?"
 fi
 say DONE

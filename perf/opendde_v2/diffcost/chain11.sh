@@ -11,7 +11,7 @@ while kill -0 $P 2>/dev/null; do sleep 30; done
 O=acc-$(git -C $T rev-parse --short HEAD)/n; R=seeds-b14/ship
 for f in $(cd $O && find . -path '*seed_42*' -name '*_sample_*.cif' | sort); do
   cmp -s $O/$f $R/$f && echo "same-as-ship $f" || echo "diff-from-ship $f"; done
-bash $H/perf/opendde-v2/diffcost/seeds.sh c767 $C d767=$Q ship=$R
+bash $H/perf/opendde_v2/diffcost/seeds.sh c767 $C d767=$Q ship=$R
 echo "SEEDS c767 $(date -u +%FT%TZ)"
-bash $T/perf/opendde-v2/diffcost/split.sh abfold10 $C --fold --new $S --rounds 3 N B B N
+bash $T/perf/opendde_v2/diffcost/split.sh abfold10 $C --fold --new $S --rounds 3 N B B N
 echo "CHAIN11-DONE $(date -u +%FT%TZ)"

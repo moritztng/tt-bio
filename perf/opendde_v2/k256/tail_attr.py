@@ -1,4 +1,4 @@
-"""Stage attribution of the tri-att tail (gated_out_proj) at OpenDDE-v2's 256 / 512 shapes, both forms: `start` (resid=z,
+"""Stage attribution of the tri-att tail (gated_out_proj) at OpenDDE v2's 256 / 512 shapes, both forms: `start` (resid=z,
 writer.cpp) and `end` (resid_t=z^T, writer_t.cpp, the TRANS form). Each arm = (site, TAIL_ABL mask, R) where R forces the
 z^T unit's b rows (0 = the rule); an optional 4th field sets the z^T ring depth (triatt_tail_t_pipe: 0 off, 1, 2). Masks: 1 gate, 2 projection, 4 writes, 8 o/g reads, 16 residual add, 32 z reads,
 64 z^T shuffle, 128 z^T adds. Output is wrong under a mask, so timing only, except `--check`: every R arm with mask 0

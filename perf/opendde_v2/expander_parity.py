@@ -1,6 +1,6 @@
-"""The structural-token expander on the device vs an upstream golden (perf/opendde-v2, card-bound).
+"""The structural-token expander on the device vs an upstream golden (perf/opendde_v2, card-bound).
 
-usage: python perf/opendde-v2/expander_parity.py <checkpoint> <golden.pt>
+usage: python perf/opendde_v2/expander_parity.py <checkpoint> <golden.pt>
 The golden is a opendde-v2-ref capture of `structural_token_expander` (kwargs input_feature_dict, s_inputs_res,
 s_res, z_res; output_f64 [s_inputs, s, z, aux]) from a real fold. It runs through `StructuralTokenExpander` on the
 model OpenDDE builds, under the serving lever set of this arch, with upstream's own structural-token features."""

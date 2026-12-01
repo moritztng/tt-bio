@@ -1,4 +1,4 @@
-"""OpenDDE-v2's ``distance_constraint``: the job-level block resolved to the [N_token, N_token, 5] float32 pair tensor
+"""OpenDDE v2's ``distance_constraint``: the job-level block resolved to the [N_token, N_token, 5] float32 pair tensor
 the constraint embedder projects into the pair representation.
 
 Port of upstream opendde/data/constraint/distance_constraint.py (builder + validator, error messages verbatim) and

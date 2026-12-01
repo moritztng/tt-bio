@@ -8,7 +8,7 @@
 #   LEVERS  comma list, the shipped set the census recorded (arm E runs exactly this)
 #   RUNS    space list of SIZE:ARM, e.g. "512:P 512:E 512:G 512:E2 512:G2 256:E 256:G"
 #   env ARM_<X>=lever[,lever]  levers added to LEVERS for arm X (and X2, X3: the trailing digit is the repeat)
-#       CHECK="script.py [args]"  unit check under perf/opendde-v2/wcdiff, run first with OUT/<name>.jsonl
+#       CHECK="script.py [args]"  unit check under perf/opendde_v2/wcdiff, run first with OUT/<name>.jsonl
 #       WCDIFF_VARIANTS, MINUTES (booking length, default 70)
 O=$(readlink -f ${1:?out}); C=${2:?card}; OWN=${3:?owner}; LEV_E=${4:?levers}; RUNS=${5:?runs}
 T=$(cd "$(dirname "$0")/../../.." && pwd); K=$HOME/conf/opendde-v2; PY=$K/ttbio-venv/bin/python
@@ -16,7 +16,7 @@ CK=$K/drop/opendde_v2_rc_bf16.pt; IN=$K/fair-tt/inputs; [ -d $IN ] || IN=$K/fair
 B="python3 $HOME/spd/feed/book.py"
 export TT_BIO_OPENDDE_V2_CONFORMERS=$K/fair/ccd_table.npz
 mkdir -p $O; exec >> $O/arm.log 2>&1
-. "$T/perf/opendde-v2/diffcost/cardok.sh"
+. "$T/perf/opendde_v2/diffcost/cardok.sh"
 echo "tree $(git -C $T rev-parse --short HEAD) card $C owner $OWN $(date -u +%FT%TZ) runs: $RUNS"
 while :; do
   read s e < <($B add $OWN $C $((${MINUTES:-70} * 60)) --note "opendde-v2-wc-diffusion A/B $(basename $O)")
@@ -31,7 +31,7 @@ DEV="TT_VISIBLE_DEVICES=$C TT_BIO_LEASE_CARDS=$C TT_BIO_LEASE_HOLDER=worker:$OWN
 if [ -n "$CHECK" ]; then
   set -- $CHECK; n=$(basename $1 .py); shift
   echo "$n start $(date -u +%FT%TZ)"
-  env PYTHONPATH=$T $DEV timeout 900 $PY $T/perf/opendde-v2/wcdiff/$n.py $O/$n.jsonl "$@" > $O/$n.log 2>&1 9>&-
+  env PYTHONPATH=$T $DEV timeout 900 $PY $T/perf/opendde_v2/wcdiff/$n.py $O/$n.jsonl "$@" > $O/$n.log 2>&1 9>&-
   echo "rc $? $n $(date -u +%FT%TZ)"
 fi
 for run in $RUNS; do
@@ -40,7 +40,7 @@ for run in $RUNS; do
   v=ARM_$X; LV=$LEV_E${!v:+,${!v}}
   echo "$A-$S start $(date -u +%FT%TZ) load $(cut -d' ' -f1-3 /proc/loadavg) levers +${!v:-none}"
   (cd $IN && env SPLIT_OUT=$O/wcdiff.jsonl SPLIT_ARM=$A-$S WCDIFF_PROBE=$P TT_BIO_LEVERS=$LV \
-    PYTHONPATH=$T/perf/opendde-v2/wcdiff/site:$T $DEV timeout ${FOLD_TIMEOUT:-3000} \
+    PYTHONPATH=$T/perf/opendde_v2/wcdiff/site:$T $DEV timeout ${FOLD_TIMEOUT:-3000} \
     $PY $T/perf/mol1/fair/run.py --model opendde-v2 --input $J --size $S --chips $C --part p300c --firmware "$fw" --rounds 1 \
     --out $O/$A-$S --frozen-msa --checkpoint $CK --arm wcdiff-$A \
     --work recycling_steps=10,sampling_steps=200,diffusion_samples=5 > $O/$A-$S.log 2>&1 9>&-)

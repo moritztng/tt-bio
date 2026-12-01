@@ -8,7 +8,7 @@ emulates it and compares, on scores with the census's statistics, a softmax take
 against an upper bound s of it (one pass), each to the float64 softmax. Rounding of the int16 conversion is taken
 as nearest; that moves a term by under one mantissa step (0.27 %) either way.
 
-    python3 perf/opendde-v2/wcsdpa/onepass_emu.py
+    python3 perf/opendde_v2/wcsdpa/onepass_emu.py
 """
 import numpy as np
 

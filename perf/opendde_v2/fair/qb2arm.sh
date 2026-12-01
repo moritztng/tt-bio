@@ -1,7 +1,7 @@
 #!/bin/bash
 # opendde-v2-fair-tt gated BH arm on qb2 p300c (D-ko-19: qb1's p150a is out). One chip, the box's other chips keep
 # working; run.py --part $PART records their load. Measured code = conf/opendde-v2 at start (detached worktree MEAS),
-# harness = this row's branch (WT). Jobs are model:input; the opendde v1 control brackets the OpenDDE-v2 lines.
+# harness = this row's branch (WT). Jobs are model:input; the opendde v1 control brackets the OpenDDE v2 lines.
 # The chip flock (~/spd_qb2_chip$C.lock, the box's shared convention) is held for the whole session, not per job,
 # so no other row opens the card between the bracketed arms and spoils the timing. Jobs run with fd 9 closed so a
 # stray child cannot keep the lock past the session.

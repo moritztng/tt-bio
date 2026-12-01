@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read census.py output: per stack, how often the one-pass shift proof holds and how far the exponent really goes.
 
-    python3 perf/opendde-v2/wcsdpa/census_read.py census_k256_5sak.json [census_k512_9fm7.json ...]
+    python3 perf/opendde_v2/wcsdpa/census_read.py census_k256_5sak.json [census_k512_9fm7.json ...]
 """
 import json, sys
 from collections import defaultdict

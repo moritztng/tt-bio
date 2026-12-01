@@ -1,5 +1,5 @@
 #!/bin/bash
-# OpenDDE-v2-only host excess at 256: warm folds of OpenDDE-v2 and the v1 control on ONE chip, back to back, in the order
+# OpenDDE v2-only host excess at 256: warm folds of OpenDDE v2 and the v1 control on ONE chip, back to back, in the order
 # opendde-v2, v1, opendde-v2 (the last is the load control the first must agree with), py-spy over warm fold 2 of each.
 # usage: run.sh CHIP OUT [SIZES]   SIZES default "256:k256_5sak.json"; inputs from $INP
 set -u
@@ -24,9 +24,9 @@ for sz in $SIZES; do for arm in $ARMS; do
   S=${sz%%:*}; J=${sz#*:}; n=$((n + 1)); R=$OUT/$S-$n-$arm
   ck=(); [ "$arm" = opendde-v2 ] && ck=(--checkpoint "$CKPT")
   say "$S $arm start load $(cut -d' ' -f1-3 /proc/loadavg)"
-  PYTHONPATH=$TREE timeout 3600 "$PY" "$TREE/perf/opendde-v2/host256/warm_profile.py" "$R" --model $arm --input "$J" \
+  PYTHONPATH=$TREE timeout 3600 "$PY" "$TREE/perf/opendde_v2/host256/warm_profile.py" "$R" --model $arm --input "$J" \
     --chip $CHIP --pyspy "$SPY" "${ck[@]}" > "$R.log" 2>&1
   say "$S $arm rc=$?"
 done; done
-PYTHONPATH=$TREE python3 "$TREE/perf/opendde-v2/host256/reduce.py" "$OUT" > "$OUT/reduce.log" 2>&1
+PYTHONPATH=$TREE python3 "$TREE/perf/opendde_v2/host256/reduce.py" "$OUT" > "$OUT/reduce.log" 2>&1
 say "DONE reduce rc=$?"

@@ -118,7 +118,7 @@ fi
 # Quality tier B (PHASES=quality, opendde-v2-quality QUALITY-PLAN.md): the same CLI and recipe as the references on the
 # FoldBench cases, arm gpu on CASES seeds and gpu_self on the self-test seeds, one process per GPU taking (case, arm)
 # jobs in CASES order (interleaved sets, cheap first) through claim dirs. Needs $Q/quality = qb2 ~/mol1-quality/inputs
-# + KCASES.json (OpenDDE-v2 CASES.json); an optional DONE.txt ("<arm> <case>" lines) skips jobs already landed. SHARD=i/n keeps every n-th job for a split across boxes. Output is upstream's
+# + KCASES.json (OpenDDE v2 CASES.json); an optional DONE.txt ("<arm> <case>" lines) skips jobs already landed. SHARD=i/n keeps every n-th job for a split across boxes. Output is upstream's
 # layout quality/arms/<arm>/<case>/seed_<s>/predictions/, which kq_grade.py reads.
 if [ $PHASES = quality ]; then
   QI=$Q/quality; QB=$B/quality; mkdir -p $QB/arms; rm -rf $QB/.claim

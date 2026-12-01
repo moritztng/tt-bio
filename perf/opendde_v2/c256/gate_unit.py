@@ -1,12 +1,12 @@
 """dit_mmgate on Blackhole: the token DiT transition's hidden `silu(x @ a1) * (x @ a2)` as one gated minimal_matmul
 (tt_bio/mm_gate, [a1 | a2] interleaved) against today's path under BH_NORMAL_LEVERS (DitLowp.linear a1 with silu and
-a2, both bf16 out, then a bf16 multiply to lp.mid). OpenDDE-v2's formats: bf16 operands, HiFi2, fp32 accumulation.
+a2, both bf16 out, then a bf16 multiply to lp.mid). OpenDDE v2's formats: bf16 operands, HiFi2, fp32 accumulation.
 
 Rows per sample are the DiT's padded token axis: 512 (256-token cell), 1024 (512), 2048 (1024); M = 5 samples.
 Every arm against float64 of the same device operands (rel_rms, max_err), then ms a call (median of --reps rounds of
 --calls calls between two synchronizes), arms interleaved, AICLK sampled every 0.2 s during the timed rounds.
 
-    TT_VISIBLE_DEVICES=N timeout 1200 python perf/opendde-v2/c256/gate_unit.py --out unit.jsonl [--rows 512,1024,2048]
+    TT_VISIBLE_DEVICES=N timeout 1200 python perf/opendde_v2/c256/gate_unit.py --out unit.jsonl [--rows 512,1024,2048]
 """
 import argparse
 import glob

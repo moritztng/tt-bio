@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Is a tree's OpenDDE-v2 output identical to the graded arm's? Compare every CIF (rank 0 and model_1..4) per case+seed.
+"""Is a tree's OpenDDE v2 output identical to the graded arm's? Compare every CIF (rank 0 and model_1..4) per case+seed.
 
     digest_cmp.py REF_ARM TEST_ARM [TEST_ARM ...] [--json OUT]
 

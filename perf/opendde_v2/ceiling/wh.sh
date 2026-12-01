@@ -1,6 +1,6 @@
 #!/bin/bash
 # Detached WH walk on one JapanFold Galaxy: take a 2-chip reserved lend (agent lend/reserve, never recalled early, at
-# most 5 h), flock both chips the way opendde-v2_private_agent.sh serve does, and walk opendde-v2 on them in parallel:
+# most 5 h), flock both chips the way opendde_v2_private_agent.sh serve does, and walk opendde-v2 on them in parallel:
 # chip A the rungs 1088 1216 1344 1472, chip B 1152 1280 1408 1536. The ceiling is the largest rung with every rung at
 # or below it clean. The reserve is dropped at the end. Files stay under ~/conf/opendde-v2 (700, embargo).
 # usage on the box: setsid nohup bash wh.sh > /dev/null 2>&1 < /dev/null &
@@ -36,7 +36,7 @@ drop() { grep -q "\"by\": \"$BY\"" $L/reserve 2>/dev/null && rm -f $L/reserve; s
 say "chips ${got[*]} held, tree $(git -C $T rev-parse --short HEAD)"
 walk() {  # chip rungs
   cd $C && PYTHONPATH=$T TT_BIO_OPENDDE_V2_CONFORMERS=$K/fair-tt/ccd_table.npz timeout 17000 \
-    python $T/perf/opendde-v2/ceiling/walk.py --card $1 --checkpoint $K/fair-tt/opendde_v2_rc_bf16.pt \
+    python $T/perf/opendde_v2/ceiling/walk.py --card $1 --checkpoint $K/fair-tt/opendde_v2_rc_bf16.pt \
     --python "$(command -v python)" --out $O/c$1 --rungs $2 > $O/c$1.out 2>&1
   say "chip $1 walk rc $?"
 }

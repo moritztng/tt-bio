@@ -5,7 +5,7 @@ fold_s, the confidence stage wall (progress "confidence" -> fold return), AICLK 
 digest and every confidence output of every sample compared with torch.equal against the other arm's fold of
 the same seed. A lever that moves any value is a bug.
 
-    TT_VISIBLE_DEVICES=<chip> PYTHONPATH=<tree> python perf/opendde-v2/conftail/ab.py --input k512_9fm7.json \
+    TT_VISIBLE_DEVICES=<chip> PYTHONPATH=<tree> python perf/opendde_v2/conftail/ab.py --input k512_9fm7.json \
         --checkpoint <ckpt> --out <dir> [--folds 3 --blocks 4]
 """
 import argparse

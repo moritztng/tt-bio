@@ -1,7 +1,7 @@
 #!/bin/bash
 # structure_to_json parity (row opendde-v2-features): upstream `opendde json` vs tt-bio `json` (mol1_json.convert) on the
 # same files, three option sets, with upstream's CCD (ttccd/) and tt-bio's shipped one (tt/). Runs on qb2 at nice 19,
-# cores 12-15. Needs ./in (cif), ./tree (tt_bio of the sha under test). Graded by tests/test_opendde-v2_features.py
+# cores 12-15. Needs ./in (cif), ./tree (tt_bio of the sha under test). Graded by tests/test_opendde_v2_features.py
 # (OPENDDE_V2_S2J=<this dir>).
 set -u; cd ~/conf/opendde-v2/work/features/s2j; K=~/conf/opendde-v2
 UCOMP=$K/ref/root/common/components.cif

@@ -1,12 +1,12 @@
-"""Card-free checks of OpenDDE-v2's input path: the distance_constraint tensor and its selectors, and the JSON -> YAML
-staging that carries it. Feature parity against upstream's own featurizer is perf/opendde-v2/io_parity.py."""
+"""Card-free checks of OpenDDE v2's input path: the distance_constraint tensor and its selectors, and the JSON -> YAML
+staging that carries it. Feature parity against upstream's own featurizer is perf/opendde_v2/io_parity.py."""
 import json
 import os
 
 import pytest
 import torch
 
-from tt_bio.opendde-v2.constraint import (MAX_DISTANCE_ANGSTROM, ConstraintInputError, build_distance_constraint_tensor,
+from tt_bio.opendde_v2.constraint import (MAX_DISTANCE_ANGSTROM, ConstraintInputError, build_distance_constraint_tensor,
                                        distance_constraint_feature)
 
 
@@ -49,7 +49,7 @@ _MOL_DIR = os.path.expanduser("~/.boltz/mols")
 def test_selectors_follow_entity_copy_position(tmp_path):
     """A JSON job with a homodimer and a ligand, staged to YAML: entity/copy/positions pick upstream's tokens."""
     from tt_bio import protenix_json
-    from tt_bio.opendde-v2.io import features_from_yaml
+    from tt_bio.opendde_v2.io import features_from_yaml
 
     job = {"name": "dc", "sequences": [{"proteinChain": {"sequence": "MKTAYIAK", "count": 2}},
                                        {"ligand": {"ligand": "CCD_ATP", "count": 1}}],
@@ -79,8 +79,8 @@ def test_unknown_residues_reduce_to_backbone_with_identity_hidden(tmp_path):
     """Protein X / RNA N / DNA DN keep only their backbone atoms on the fixed reference, CA / C1' as the
     distogram atom, no charge; template identity of X is UNK, as the drop's featurizer builds them."""
     from tt_bio import protenix_json
-    from tt_bio.opendde-v2.io import features_from_yaml
-    from tt_bio.opendde-v2.unknown import BACKBONE, UNK_DNA, UNK_PROTEIN, UNK_RNA, atom_names
+    from tt_bio.opendde_v2.io import features_from_yaml
+    from tt_bio.opendde_v2.unknown import BACKBONE, UNK_DNA, UNK_PROTEIN, UNK_RNA, atom_names
 
     job = {"name": "unk", "sequences": [{"proteinChain": {"sequence": "MKXAY", "count": 1}},
                                         {"rnaSequence": {"sequence": "AUNG", "count": 1}},
@@ -111,8 +111,8 @@ def test_one_atom_cap_without_parent_is_not_an_unknown_residue(tmp_path):
     """An NH2 C-terminal cap has no CCD parent, so its single atom token is restype UNK; upstream keys the rule on the
     residue name and leaves it alone (FoldBench 7y37 was refused with 'lacks backbone atom(s)')."""
     from tt_bio import protenix_json
-    from tt_bio.opendde-v2.io import features_from_yaml
-    from tt_bio.opendde-v2.unknown import UNK_PROTEIN, atom_names, unknown_token_mask
+    from tt_bio.opendde_v2.io import features_from_yaml
+    from tt_bio.opendde_v2.unknown import UNK_PROTEIN, atom_names, unknown_token_mask
 
     job = {"name": "cap", "sequences": [{"proteinChain": {
         "sequence": "XPPGXPGX", "count": 1,
@@ -132,13 +132,13 @@ def test_one_atom_cap_without_parent_is_not_an_unknown_residue(tmp_path):
 
 @pytest.mark.skipif(not os.path.exists(_MOL_DIR), reason="needs bundled CCD mol library (~/.boltz/mols)")
 def test_the_all_features_example_featurizes():
-    """examples/opendde-v2_all_features.yaml reaches every input feature and builds the full opendde-v2 dict card-free."""
+    """examples/opendde_v2_all_features.yaml reaches every input feature and builds the full opendde-v2 dict card-free."""
     from pathlib import Path
 
-    from tt_bio.opendde-v2.io import features_from_yaml
-    from tt_bio.opendde-v2.unknown import UNK_DNA, UNK_PROTEIN, UNK_RNA
+    from tt_bio.opendde_v2.io import features_from_yaml
+    from tt_bio.opendde_v2.unknown import UNK_DNA, UNK_PROTEIN, UNK_RNA
 
-    f = features_from_yaml(Path(__file__).parents[1] / "examples" / "opendde-v2_all_features.yaml", mol_dir=_MOL_DIR)
+    f = features_from_yaml(Path(__file__).parents[1] / "examples" / "opendde_v2_all_features.yaml", mol_dir=_MOL_DIR)
     rt = f["restype"].argmax(-1)
     assert int((rt == UNK_PROTEIN).sum()) >= 2 and (rt == UNK_RNA).any() and (rt == UNK_DNA).any()
     t = f["constraint_feature.distance"]

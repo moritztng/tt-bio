@@ -14,7 +14,7 @@ CK=/home/ttuser/conf/opendde-v2/drop/opendde_v2_rc_bf16.pt
 OUT=/home/ttuser/conf/opendde-v2/work/trimul512/e2e-$(git -C $WT rev-parse --short HEAD)
 mkdir -p $OUT
 if [ -n "$after" ]; then while ! grep -q ALLDONE "$after" 2>/dev/null; do sleep 30; done; fi
-(while :; do ~/.local/bin/tt-smi -s 2>/dev/null | python3 $WT/perf/opendde-v2/tele_line.py >> $OUT/telemetry.tsv; sleep 5; done) &
+(while :; do ~/.local/bin/tt-smi -s 2>/dev/null | python3 $WT/perf/opendde_v2/tele_line.py >> $OUT/telemetry.tsv; sleep 5; done) &
 tele=$!
 export TT_BIO_OPENDDE_V2_CONFORMERS=/home/ttuser/conf/opendde-v2/fair/ccd_table.npz PYTHONPATH=$WT
 BH=$(cd $WT && $PY -c "from tt_bio import opendde as o; print(','.join(sorted(o.BH_NORMAL_LEVERS)))")

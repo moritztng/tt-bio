@@ -66,7 +66,7 @@ rm -f "$OUT_AB/ab.jsonl" "$OUT_AB/ab.log" "$OUT_AB/STEP1_DONE"
 (
   export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT_AB/tt-logs TT_METAL_CACHE=$OUT_AB/cache XDG_CACHE_HOME=$OUT_AB/xdg
   cd "$OUT_AB" && timeout -s TERM $TO_AB timeout -s INT $((TO_AB-30)) \
-    "$PY" "$T/perf/opendde-v2/wcsdpa/ab.py" "$OUT_AB" "$@" 9>&-
+    "$PY" "$T/perf/opendde_v2/wcsdpa/ab.py" "$OUT_AB" "$@" 9>&-
 ) > "$OUT_AB/ab.log" 2>&1
 rc=$?
 say "step1 ab rc=$rc rows $(wc -l < "$OUT_AB/ab.jsonl" 2>/dev/null || echo 0)"
@@ -76,7 +76,7 @@ if [ $rc -ne 0 ] && { grep -q "Timeout (" "$OUT_AB/ab.log" || [ $rc -ge 124 ]; }
   (
     export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT_AB/tt-logs TT_METAL_CACHE=$OUT_AB/cache XDG_CACHE_HOME=$OUT_AB/xdg
     cd "$OUT_AB" && timeout -s TERM 480 \
-      "$PY" "$T/perf/opendde-v2/wcsdpa/ab.py" "$OUT_AB/rerun" "$@" --after-hang "$OUT_AB/ab.log" 9>&-
+      "$PY" "$T/perf/opendde_v2/wcsdpa/ab.py" "$OUT_AB/rerun" "$@" --after-hang "$OUT_AB/ab.log" 9>&-
   ) > "$OUT_AB/rerun.log" 2>&1
   rr=$?
   say "step1 rerun rc=$rr rows $(wc -l < "$OUT_AB/rerun/ab.jsonl" 2>/dev/null || echo 0): $(grep '^# after-hang' "$OUT_AB/rerun.log" | tail -1)"
@@ -84,7 +84,7 @@ if [ $rc -ne 0 ] && { grep -q "Timeout (" "$OUT_AB/ab.log" || [ $rc -ge 124 ]; }
     (
       export PYTHONPATH=$T TT_METAL_LOGS_PATH=$OUT_AB/tt-logs TT_METAL_CACHE=$OUT_AB/cache XDG_CACHE_HOME=$OUT_AB/xdg
       cd "$OUT_AB" && timeout -s TERM 90 \
-        "$PY" "$T/perf/opendde-v2/wcsdpa/ab.py" "$OUT_AB/recover" --sizes 256 --rounds 1 --target-s 0.2 --arms base 9>&-
+        "$PY" "$T/perf/opendde_v2/wcsdpa/ab.py" "$OUT_AB/recover" --sizes 256 --rounds 1 --target-s 0.2 --arms base 9>&-
     ) > "$OUT_AB/recover.log" 2>&1
     say "step1 recover rc=$?"
   fi

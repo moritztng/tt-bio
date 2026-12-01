@@ -3,7 +3,7 @@
 # modes (fidelity suffix b in prec_emu.py). Block 24 golden, today's map as base, the trimul group (T1 a/b proj,
 # gates incl. g_out, bmm_res einsum; tail linear_z stays HiFi3 fp32) switched as one set. ~1 GB, pc is fine.
 cd ~/conf/opendde-v2/wcprec
-cp /home/moritz/.coworker/wt/opendde-v2-wc-precision/perf/opendde-v2/wcprec/prec_emu.py .
+cp /home/moritz/.coworker/wt/opendde-v2-wc-precision/perf/opendde_v2/wcprec/prec_emu.py .
 REST='tri_mul_.*linear_z$=bf16:bf16:HiFi3;transition=bfp8:bf16:HiFi2;.=bf16:bf16:HiFi3'
 T1='tri_mul_.*linear_([ab]_[pg]|g)$'
 run() {  # name t1_fid einsum_fid

@@ -1,4 +1,4 @@
-"""The token DiT's `_sdpa32_fused` at OpenDDE-v2's served Blackhole shapes: what the mask-add pass costs, and `dit_mask_dest`.
+"""The token DiT's `_sdpa32_fused` at OpenDDE v2's served Blackhole shapes: what the mask-add pass costs, and `dit_mask_dest`.
 
 Shapes as served: 5 samples, 16 heads of 48 lanes padded to 64, the apb_qkvg row [5, 1, N, 4096] bf16 (q, k, v, then the
 gate columns the SDPA does not read) at N = 512 / 1024 / 2048 (462 / 926 / 1924 tokens), mask [1, 16, N, N] fp32 in

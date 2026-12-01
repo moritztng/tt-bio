@@ -1,5 +1,5 @@
 #!/bin/bash
-# opendde-v2-wc-skel: module A/B of lever triatt_tail_pg (perf/opendde-v2/skel/tail_pg.py) on one qb2 chip behind book.py
+# opendde-v2-wc-skel: module A/B of lever triatt_tail_pg (perf/opendde_v2/skel/tail_pg.py) on one qb2 chip behind book.py
 # windows, one waiter and one booking a mode:
 #   tail   owner opendde-v2-wc-skel-tail  1500 s  tail at 256/512/1024, base vs pg ABBA plus stage masks
 #   attr   owner opendde-v2-wc-skel-attr  600 s   tail at 512 and 1024, each DM stream off in turn (the block forms lose
@@ -64,7 +64,7 @@ run(){   # run LOG TIMEOUT script args...
 }
 smoke(){   # one 256 pass of the lever, writes smoke_tail.ok or .fail
   local rc
-  run "$OUT/smoke_tail.log" 270 "$T/perf/opendde-v2/skel/tail_pg.py" "$OUT/smoke_tail" --n 256 \
+  run "$OUT/smoke_tail.log" 270 "$T/perf/opendde_v2/skel/tail_pg.py" "$OUT/smoke_tail" --n 256 \
       --arms start:b:0,start:p:0,end:b:0,end:p:0
   rc=$?; [ $rc -eq 0 ] && grep -q '"arm": "p".*"pg": true.*"finite": true' "$OUT/smoke_tail/tail_pg.jsonl" || rc=9$rc
   say "smoke rc=$rc"
@@ -77,7 +77,7 @@ tail)
   ARMS=$ARMS,startzt:b:0,startzt:p:0,startzt:p:0,startzt:b:0,end:b:0,end:p:0,end:p:0,end:b:0,end:b:108,end:p:108
   win 1500 "wc-skel tail module A/B triatt_tail_pg 256,512,1024 ($(basename "$OUT")), one chip"
   if [ -e "$OUT/smoke_tail.ok" ] || smoke; then
-    run "$OUT/full_tail.log" 1080 "$T/perf/opendde-v2/skel/tail_pg.py" "$OUT/full_tail" --n 256,512,1024 --arms "$ARMS"
+    run "$OUT/full_tail.log" 1080 "$T/perf/opendde_v2/skel/tail_pg.py" "$OUT/full_tail" --n 256,512,1024 --arms "$ARMS"
     say "full tail rc=$?"
   else
     say "tail smoke did not pass: no full tail run"
@@ -88,7 +88,7 @@ attr)   # where the 1024 block forms lose under pg and the 512 ones do not: ever
   for s in startzt end; do for m in $M 108; do ARMS=$ARMS,$s:b:$m,$s:p:$m; done; done
   ARMS=${ARMS#,},startzt:s:0,end:s:0,start:s:0,startzt:s:108,end:s:108,start:s:44,end:b:128,end:p:128,end:b:236,end:p:236,start:b:0,start:p:0,start:b:8,start:p:8,start:b:32,start:p:32,start:b:4,start:p:4,start:b:44,start:p:44
   win 600 "wc-skel tail_pg DM attribution 512,1024 ($(basename "$OUT")), one chip, ~5 min"
-  run "$OUT/attr_tail.log" 540 "$T/perf/opendde-v2/skel/tail_pg.py" "$OUT/attr_tail" --n 512,1024 --rounds 3 --arms "$ARMS"
+  run "$OUT/attr_tail.log" 540 "$T/perf/opendde_v2/skel/tail_pg.py" "$OUT/attr_tail" --n 512,1024 --rounds 3 --arms "$ARMS"
   say "attr tail rc=$?"
   done_win;;
 pipe)   # bank stagger (nb), startzt pipeline (zp), end half-tile z_cb + 2-deep s_cb/t_cb (th), base and pg at 512,1024
@@ -96,7 +96,7 @@ pipe)   # bank stagger (nb), startzt pipeline (zp), end half-tile z_cb + 2-deep 
   ARMS=$ARMS,end:b:0,end:b+nb:0,end:b+th:0,end:b+nb+th:0,end:p:0,end:p+nb:0,end:p+th:0,end:p+nb+th:0,end:b+nb+th:0,end:b:0
   ARMS=$ARMS,start:b:0,start:p:0
   win 420 "wc-skel tail nbank+ztpipe+tpipeh A/B 512,1024 ($(basename "$OUT")), one chip, ~4 min"
-  run "$OUT/pipe_tail.log" 380 "$T/perf/opendde-v2/skel/tail_pg.py" "$OUT/pipe_tail" --n 512,1024 --rounds 3 --arms "$ARMS"
+  run "$OUT/pipe_tail.log" 380 "$T/perf/opendde_v2/skel/tail_pg.py" "$OUT/pipe_tail" --n 512,1024 --rounds 3 --arms "$ARMS"
   say "pipe tail rc=$?"
   done_win;;
 esac

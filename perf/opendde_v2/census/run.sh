@@ -1,5 +1,5 @@
 #!/bin/bash
-# OpenDDE-v2 census on one BH chip: the frozen 256/512 inputs, 10 cycles / 200 steps / 5 samples, OpenDDE-v2 and the v1
+# OpenDDE v2 census on one BH chip: the frozen 256/512 inputs, 10 cycles / 200 steps / 5 samples, OpenDDE v2 and the v1
 # control. Phase A: unprofiled warm walls through the fair harness (perf/mol1/fair/run.py, 1 cold + 2 warm rounds).
 # Phase B: one profiled fold each through perf/spd_census/census.py, read by perf/spd_census/analyze.py. METAL is a
 # Tracy build of the serving tt-metal compiled against THIS box's python: ~/spd/spd-census was built for a Galaxy's

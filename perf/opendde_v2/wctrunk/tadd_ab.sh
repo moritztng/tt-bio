@@ -24,7 +24,7 @@ timeout -s INT 1080 $PY -c "
 import sys, runpy
 from tt_bio.main import ensure_p300_mesh_descriptor; ensure_p300_mesh_descriptor()
 sys.argv = ['tadd_ab.py', '$OUT/tadd.jsonl', '256:512', '512:512', '1024:512']
-runpy.run_path('$T/perf/opendde-v2/wctrunk/tadd_ab.py', run_name='__main__')
+runpy.run_path('$T/perf/opendde_v2/wctrunk/tadd_ab.py', run_name='__main__')
 " > "$OUT/bench.log" 2>&1
 say "rc=$?"
 $BOOK rm $OWNER >/dev/null 2>&1

@@ -1,6 +1,6 @@
-"""OpenDDE-v2's fair ratio against one B200, from the evidence on both sides. CPU only.
+"""OpenDDE v2's fair ratio against one B200, from the evidence on both sides. CPU only.
 
-    python perf/opendde-v2/fair/verdict.py --runs <dir>/runs.jsonl [...] --state <coworker>/state/opendde-v2 \
+    python perf/opendde_v2/fair/verdict.py --runs <dir>/runs.jsonl [...] --state <coworker>/state/opendde-v2 \
         --repo <tt-bio clone with remote conf> [--dry]
 
 The TT runs come from `perf/mol1/fair/run.py --model opendde-v2 --work recycling_steps=10,sampling_steps=200,
@@ -96,7 +96,7 @@ def grade_check(quality, repo):
 
 
 def check(r, arch):
-    """OpenDDE-v2's rules on top of Mol-1's admission."""
+    """OpenDDE v2's rules on top of Mol-1's admission."""
     if r.get("msa") != "frozen":
         return f"msa {r.get('msa')}: run.py --frozen-msa keeps the frozen MSAs the only source"
     if r.get("work") != WORK:
@@ -192,7 +192,7 @@ def concurrent_lines(path, ok):
     No WH Galaxy that serves users stays recall-free for a 1024 session on 8 chips, so the cell may instead run as solo
     sessions of fewer chips on several boxes at once. The cell is data-parallel single-chip folds, so eight chips on
     four loaded boxes measure the same per-chip throughput as eight on one. Sessions of one size and sha, one per box,
-    are summed only when their OpenDDE-v2 legs share a common stretch of wall time and their chips reach MIN_WH_CHIPS:
+    are summed only when their OpenDDE v2 legs share a common stretch of wall time and their chips reach MIN_WH_CHIPS:
     round k of the cell is round k of every session, its rate the sum of their rates, each charged by its own
     controls (no control is pooled across boxes). `ok(r)` judges a session's round by every rule but the chip count.
     """
@@ -463,7 +463,7 @@ def ungraded_gpu(paths):
 def fair_md(v):
     u = v["usd_per_chip"]
     L = ["# OPENDDE_V2 fair number: Wormhole Galaxy and Blackhole against one B200", "",
-         f"Written by `perf/opendde-v2/fair/verdict.py` at {v['written']}. Protocol {v['protocol']}; work "
+         f"Written by `perf/opendde_v2/fair/verdict.py` at {v['written']}. Protocol {v['protocol']}; work "
          f"{v['work']}; TT sha must be on {v['main_ref']}.",
          f"Ratio per size = {v['formula']}; $ per chip: " + ", ".join(f"{k} {x:.2f}" for k, x in sorted(u.items())), "",
          f"**Verdict: {v['verdict']}** against the {v['bar']:.2f}x per-dollar bar on every size and platform."

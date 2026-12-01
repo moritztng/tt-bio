@@ -1,13 +1,13 @@
 """dit_gres on Blackhole: the token DiT's two gated residuals `resid + gate * (x @ w)` in the projection's epilogue
 (tt_bio/mm_gres, fp32 SFPU epilogue), against today's path (DitLowp.linear writing its out format, fp32 here, then addcmul_at reading the
-hoisted gate window in place). OpenDDE-v2's formats under BH_NORMAL_LEVERS: bf16 operands, HiFi2, fp32 accumulation, an
+hoisted gate window in place). OpenDDE v2's formats under BH_NORMAL_LEVERS: bf16 operands, HiFi2, fp32 accumulation, an
 fp32 stream, the gate a 768-column window of the hoisted [1, NP, 36864] fp32 gates shared by the M samples.
 
 Sites: o24 (attention output projection, K 768), o32 (on padded head lanes, K 1024), b48 (transition b, K 1536).
 Every arm against float64 of the same device operands (rel_rms, max_err), then ms a call (median of --reps rounds of
 --calls calls between two synchronizes), arms interleaved, AICLK sampled every 0.2 s during the timed rounds.
 
-    TT_VISIBLE_DEVICES=N timeout 1200 python perf/opendde-v2/wcdres/unit.py --out unit.jsonl [--tokens 256,512,1024]
+    TT_VISIBLE_DEVICES=N timeout 1200 python perf/opendde_v2/wcdres/unit.py --out unit.jsonl [--tokens 256,512,1024]
 """
 import argparse
 import glob

@@ -1,6 +1,6 @@
-"""Record each z op's (input, output) inside chosen trunk pairformer blocks on the device (perf/opendde-v2, card-bound).
+"""Record each z op's (input, output) inside chosen trunk pairformer blocks on the device (perf/opendde_v2, card-bound).
 
-usage: python perf/opendde-v2/pf_op_capture.py <checkpoint> <PairformerStack golden.pt> <out.pt> [blocks, default 0,12,24,47] [sdpa_hifi]
+usage: python perf/opendde_v2/pf_op_capture.py <checkpoint> <PairformerStack golden.pt> <out.pt> [blocks, default 0,12,24,47] [sdpa_hifi]
 sdpa_hifi builds the stack with tri_att_sdpa_hifi=True (fp32 softmax route, one k chunk).
 Runs the main-trunk stack the way pf_block_parity does (serving lever set, bucketed_pairformer) on the golden's input.
 For each listed block it stores z before and after tri_mul_out, tri_mul_in, tri_att_start, tri_att_end and transition_z
@@ -24,7 +24,7 @@ def main():
     ckpt, gold, out = sys.argv[1], torch.load(sys.argv[2], weights_only=False), sys.argv[3]
     want = [int(b) for b in (sys.argv[4] if len(sys.argv) > 4 else "0,12,24,47").split(",")]
     hifi = "sdpa_hifi" in sys.argv[5:]
-    if "rne_add" in sys.argv[5:]:  # test arm: residual adds rounded to nearest-even (perf/opendde-v2/rne_add.py)
+    if "rne_add" in sys.argv[5:]:  # test arm: residual adds rounded to nearest-even (perf/opendde_v2/rne_add.py)
         import rne_add
         rne_add.install()
     sd = OD.load_opendde_checkpoint(ckpt)

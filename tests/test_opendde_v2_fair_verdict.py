@@ -1,4 +1,4 @@
-"""Card-free: perf/opendde-v2/fair/verdict.py turns runs into the VERDICT.json and evidence the bring-up gate reads."""
+"""Card-free: perf/opendde_v2/fair/verdict.py turns runs into the VERDICT.json and evidence the bring-up gate reads."""
 import importlib.util
 import json
 import subprocess
@@ -11,7 +11,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def load():
-    spec = importlib.util.spec_from_file_location("opendde-v2_verdict", REPO / "perf/opendde-v2/fair/verdict.py")
+    spec = importlib.util.spec_from_file_location("opendde_v2_verdict", REPO / "perf/opendde_v2/fair/verdict.py")
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m
@@ -27,7 +27,7 @@ def tt_round(sha, size, wall, mhz, part="p150a", chips=1, **kw):
 
 
 def controls(sha, a=60.0, b=60.5, spread=2.0):
-    """OpenDDE v1 512 control runs at 00:00 and 02:00 around the 01:00 OpenDDE-v2 rounds in /r."""
+    """OpenDDE v1 512 control runs at 00:00 and 02:00 around the 01:00 OpenDDE v2 rounds in /r."""
     return [tt_round(sha, 512, w, 1350, model="opendde", raw=f"/r/ctl-{n}", t=f"2026-11-11T0{h}:00:0{i}Z")
             for n, h, m in (("a", 0, a), ("b", 2, b)) for i, w in enumerate((m - spread / 2, m, m + spread / 2))]
 
@@ -92,7 +92,7 @@ def test_ratio_and_gate_shape(tmp_path, monkeypatch):
 
 
 def test_bh_board_admission(monkeypatch):
-    """OpenDDE-v2 admits a qb2 p300c chip as galaxy_bh while qb1 is out (D-ko-19); Mol-1 still admits only p150a, and a
+    """OpenDDE v2 admits a qb2 p300c chip as galaxy_bh while qb1 is out (D-ko-19); Mol-1 still admits only p150a, and a
     line whose board is not the part it claims, or a dev line, is never evidence."""
     V = load()
     monkeypatch.setattr(V.M, "on_main", lambda sha, repo, ref: True)
@@ -266,7 +266,7 @@ def test_pooled_short_sessions(tmp_path, monkeypatch):
 
 
 def test_concurrent_boxes(tmp_path, monkeypatch):
-    """D-ko-214: four 2-chip solo sessions on four boxes sum to one 8-chip cell only while their OpenDDE-v2 legs overlap;
+    """D-ko-214: four 2-chip solo sessions on four boxes sum to one 8-chip cell only while their OpenDDE v2 legs overlap;
     each keeps its own control charge, and a box whose leg misses the common stretch stays out."""
     V = load()
     monkeypatch.setattr(V.M, "on_main", lambda sha, repo, ref: True)

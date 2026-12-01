@@ -1,7 +1,7 @@
-"""OpenDDE-v2 pair transition module A/B: the shipped chunked path against `pair_swiglu_hsplit`, both graded against float64.
+"""OpenDDE v2 pair transition module A/B: the shipped chunked path against `pair_swiglu_hsplit`, both graded against float64.
 
 One pair Transition (random weights, c_z --c, hidden 4 c_z) called as the pairformer calls it (add_to_input), levers =
-opendde.BH_NORMAL_LEVERS (OpenDDE-v2's Blackhole normal set: bfp8 weights, HiFi2, packer silu). Arms:
+opendde.BH_NORMAL_LEVERS (OpenDDE v2's Blackhole normal set: bfp8 weights, HiFi2, packer silu). Arms:
   base    `Transition(x, add_to_input=True)`: LN, the hidden chunks, their bf16 sums and the residual add, as served;
   hsplit  `pair_swiglu_hsplit` on the same bfp8 chunks, the same fidelity and silu;
   hsplit_wmc  (--wmc-arm) the same under lever ws_hsplit_wmc (band layout, chunk multicast); `wmc_equal` is torch.equal
@@ -11,7 +11,7 @@ rel_rms and max_err of the output and of the update (out - x) against it, and ma
 warm synchronized calls, each on a fresh copy of x (the copy is outside the timed region), AICLK sampled during the
 loop. One JSON line per N.
 
-usage: TT_VISIBLE_DEVICES=<chip> timeout 1500 python perf/opendde-v2/transos/ab.py --ns 256,512 --out x.jsonl
+usage: TT_VISIBLE_DEVICES=<chip> timeout 1500 python perf/opendde_v2/transos/ab.py --ns 256,512 --out x.jsonl
 """
 import argparse, glob, json, os, statistics, sys, threading, time
 from pathlib import Path

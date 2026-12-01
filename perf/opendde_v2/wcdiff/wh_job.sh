@@ -27,7 +27,7 @@ for sz in $SIZES; do
     case $arm in E*) L=$LEV_E;; Q*) L=$LEV_E,dit_qkvf;; esac
     say "$arm $S start levers ${L:-shipped} load $(cut -d' ' -f1-3 /proc/loadavg)"
     TT_BIO_LEVERS=$L SPLIT_OUT=$OUT/wcdiff.jsonl SPLIT_ARM=$arm-$S WCDIFF_PROBE=$P \
-    PYTHONPATH=$TREE/perf/opendde-v2/wcdiff/site:$TREE timeout 5000 python $TREE/perf/mol1/fair/run.py --model opendde-v2 \
+    PYTHONPATH=$TREE/perf/opendde_v2/wcdiff/site:$TREE timeout 5000 python $TREE/perf/mol1/fair/run.py --model opendde-v2 \
       --input $J --size $S --chips $CHIP --part dev --out $OUT/$arm-$S --rounds 1 --max-attempts 2 --firmware $fw \
       --checkpoint $CKPT --frozen-msa --arm wcdiff-$arm --work $WORK $X > $OUT/$arm-$S.log 2>&1
     say "$arm $S end rc=$?"

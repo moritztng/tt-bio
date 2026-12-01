@@ -1,5 +1,5 @@
 """gated_out_proj (the tri-attention tail) with Wo multicast from core 0 (lever triatt_tail_wmc) against every core
-reading it, at OpenDDE-v2's c_z 512 / 16 heads. Both forms the trunk runs: z += tail (starting node) and the tail into
+reading it, at OpenDDE v2's c_z 512 / 16 heads. Both forms the trunk runs: z += tail (starting node) and the tail into
 z^T (ending node, `resid_t`). Per N: torch.equal of z between the arms, then interleaved timing with the AICLK
 sampled during each arm. TAIL_WMC_MAX_ROWS is lifted so every N runs the multicast.
 

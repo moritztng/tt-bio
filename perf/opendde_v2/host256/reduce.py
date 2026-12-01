@@ -3,7 +3,7 @@
 py-spy raw lines are `frame;frame;...;leaf count` (with --threads the first frame names the thread). The main thread is
 the one whose stacks reach `predict_one`. Its samples split into WAIT (a native frame that blocks on the device or a
 lock: finish, wait, read-back, futex) and HOST (everything else, i.e. the Python and C++ work of issuing ops). Each
-tt_bio function gets its inclusive seconds (samples / rate). The OpenDDE-v2-minus-v1 table is the excess by function.
+tt_bio function gets its inclusive seconds (samples / rate). The OpenDDE v2-minus-v1 table is the excess by function.
 
 usage: python reduce.py OUT [--rate 200]   writes OUT/summary.json and prints the tables
 """
@@ -83,7 +83,7 @@ def main():
     if ks and vs:
         K, V = arms[ks[0]]["pyspy"]["incl_s"], arms[vs[0]]["pyspy"]["incl_s"]
         diff = {f: round(K.get(f, 0) - V.get(f, 0), 3) for f in set(K) | set(V)}
-        print("\nOpenDDE-v2 - v1, inclusive main-thread seconds by tt_bio function (top 30 by |diff|)")
+        print("\nOpenDDE v2 - v1, inclusive main-thread seconds by tt_bio function (top 30 by |diff|)")
         for f, dv in sorted(diff.items(), key=lambda x: -abs(x[1]))[:30]:
             print(f"{dv:+8.2f}  K {K.get(f, 0):7.2f}  v1 {V.get(f, 0):7.2f}  {f}")
     walls = {m: [w for a in arms.values() if a["model"] == m for w in a["warm_walls"]] for m in ("opendde-v2", "opendde")}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Where one iteration of the trunk tri-att SDPA goes on Blackhole, at OpenDDE-v2's served shapes.
+"""Where one iteration of the trunk tri-att SDPA goes on Blackhole, at OpenDDE v2's served shapes.
 
 model.py splits a call into iterations x (F + tiles x c) and calibrates F from one number. This reads F directly: the
 kernel is compiled with TRIATT_ZONES (values unchanged) under a profiler build, and every (batch row, q chunk)

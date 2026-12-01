@@ -1,7 +1,7 @@
-"""Upstream input features for OpenDDE-v2 I/O parity. Runs in a venv that has the drop's deps, with the drop first on
+"""Upstream input features for OpenDDE v2 I/O parity. Runs in a venv that has the drop's deps, with the drop first on
 sys.path; writes one <job>.pt per job: {"feats": {name: tensor}, "dtypes": {...}} for tt-bio's side to compare.
 
-  <venv>/bin/python -I perf/opendde-v2/io_upstream_dump.py DROP CASES.json OUTDIR [--use_msa] [--use_template]
+  <venv>/bin/python -I perf/opendde_v2/io_upstream_dump.py DROP CASES.json OUTDIR [--use_msa] [--use_template]
 """
 import json
 import sys

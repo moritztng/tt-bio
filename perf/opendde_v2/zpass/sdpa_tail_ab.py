@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Module A/B + float64 parity check for `triatt_sdpa_tail` at OpenDDE-v2 c_z 512 (256 / 512 / 1024).
+"""Module A/B + float64 parity check for `triatt_sdpa_tail` at OpenDDE v2 c_z 512 (256 / 512 / 1024).
 
 Compares:
   base      : served triatt_sdpa.sdpa (bf16 DST) + triatt_qkv.gated_out_proj (plain OR start+end z^T pair)

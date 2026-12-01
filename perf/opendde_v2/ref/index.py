@@ -30,7 +30,7 @@ def main() -> None:
             dev = r["device"] if r["dtype"] == "float32" else f'{r["device"]}-{r["dtype"]}'
             e2e_dev.setdefault(r["feature"], {}).setdefault(dev, []).append(r["seed"])
     index = {
-        "_note": "Upstream OpenDDE-v2 goldens (CONFIDENTIAL, never in a public repo). Tensors live at "
+        "_note": "Upstream OpenDDE v2 goldens (CONFIDENTIAL, never in a public repo). Tensors live at "
                  f"{ROOT} (cpu) and {ROOTS[1]} (cuda e2e); this index carries paths and hashes.",
         "upstream_sha": shas[0] if shas else None,
         "env": "cpu: qb2:~/conf/opendde-v2/ref/venv; cuda: rented box venv, freeze in goldens-cuda (see REF.md)",

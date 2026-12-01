@@ -1,4 +1,4 @@
-"""Per-feature golden input jobs for the upstream OpenDDE-v2 reference (row opendde-v2-ref). CONFIDENTIAL.
+"""Per-feature golden input jobs for the upstream OpenDDE v2 reference (row opendde-v2-ref). CONFIDENTIAL.
 Usage: python3 mkinputs.py <upstream_tree> <out_dir>. Writes <out_dir>/<feature>.json and flags.json."""
 import json, sys
 from pathlib import Path

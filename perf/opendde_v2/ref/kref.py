@@ -1,4 +1,4 @@
-"""Upstream OpenDDE-v2 driver for golden capture (row opendde-v2-ref). CONFIDENTIAL.
+"""Upstream OpenDDE v2 driver for golden capture (row opendde-v2-ref). CONFIDENTIAL.
 
 Runs the drop's own InferenceRunner (featurizer, model, dumper) on one feature job at one seed,
 fp32 on CPU (or CUDA with --device cuda), upstream defaults (N_cycle 10, N_step 200, N_sample 5)

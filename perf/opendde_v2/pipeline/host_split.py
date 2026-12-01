@@ -1,11 +1,11 @@
-"""Card-free: how many seconds of one OpenDDE / OpenDDE-v2 prediction are host work outside the fold.
+"""Card-free: how many seconds of one OpenDDE / OpenDDE v2 prediction are host work outside the fold.
 
 The fold is replaced by a stub that returns tensors of the fold's real shapes (5 samples, the input's atom and token
 counts), so everything `predict_one` does before `model.fold` (parse, MSA resolve, featurise) and after it (rank,
 CIF + upstream-layout confidence write-out) runs exactly as served. Those two spans are the work a pipelined
 serving loop can hide behind the next prediction's device time; the fold's own host dispatch cannot be hidden.
 
-    PYTHONPATH=. python perf/opendde-v2/pipeline/host_split.py --input <k256_5sak.json> --model opendde-v2 --out /tmp/hs
+    PYTHONPATH=. python perf/opendde_v2/pipeline/host_split.py --input <k256_5sak.json> --model opendde-v2 --out /tmp/hs
 """
 import argparse
 import json

@@ -1,10 +1,10 @@
-"""Per-feature proof for OpenDDE-v2 (tt-bio predict --model opendde-v2), one test id per FEATURES.json feature.
+"""Per-feature proof for OpenDDE v2 (tt-bio predict --model opendde-v2), one test id per FEATURES.json feature.
 
 Card-free part: a small YAML that uses the feature, featurized the way the worker builds it, and the feature's own
-signal asserted in the model inputs. Exactness against the drop's featurizer is perf/opendde-v2/io_parity.py
-(tests/test_opendde-v2_io.py covers the selectors and the unknown-residue rule).
+signal asserted in the model inputs. Exactness against the drop's featurizer is perf/opendde_v2/io_parity.py
+(tests/test_opendde_v2_io.py covers the selectors and the unknown-residue rule).
 
-Fold part: grades one arm's folds of the opendde-v2-ref feature jobs (perf/opendde-v2/quality/tt_arm.sh A, one batched
+Fold part: grades one arm's folds of the opendde-v2-ref feature jobs (perf/opendde_v2/quality/tt_arm.sh A, one batched
 run per arch, upstream defaults: 10 cycles, 200 steps, 5 samples, seeds 0 and 1) against upstream's own folds of
 the same jobs (opendde-v2-ref's CPU goldens). Per job: every seed folded, upstream's file layout, every confidence the
 golden reports present, finite and in range, and the folds distributed like upstream's (see SPREAD_SLACK). Set
@@ -27,7 +27,7 @@ _needs_mols = pytest.mark.skipif(not os.path.exists(_MOL_DIR), reason="needs the
 
 def _feats(tmp_path, body):
     """features of a YAML body (after `version: 1`), or of an existing YAML file named by a Path"""
-    from tt_bio.opendde-v2.io import features_from_yaml
+    from tt_bio.opendde_v2.io import features_from_yaml
     p = body
     if not isinstance(body, Path):
         p = tmp_path / "in.yaml"
@@ -69,7 +69,7 @@ CARD_FREE = {
                             "      max_distance: 8.0\n",
                             lambda f: bool(f["constraint_feature.distance"][10:, 2:4, 3].eq(1).all())),
     "msa_free": (_PROT, lambda f: f["msa"].shape[0] == 1),
-    "cli_yaml": (_REPO / "examples" / "opendde-v2_all_features.yaml",
+    "cli_yaml": (_REPO / "examples" / "opendde_v2_all_features.yaml",
                  lambda f: f["constraint_feature.distance"][..., 0].sum() == 2 and f["token_bonds"].sum() > 0),
 }
 
@@ -81,8 +81,8 @@ def test_feature_reaches_the_model_inputs(tmp_path, feature):
     assert check(_feats(tmp_path, body)), feature
 
 
-def test_opendde_v2_honours_every_opendde-v2_input():
-    """The CLI's capability gate lets every OpenDDE-v2 input through to the featurizer (tier A's ligand_file job
+def test_opendde_v2_honours_every_opendde_v2_input():
+    """The CLI's capability gate lets every OpenDDE v2 input through to the featurizer (tier A's ligand_file job
     exited 1 on the refusal before the table row honoured it)."""
     from tt_bio.capabilities import CAPABILITY, HONOURED
     row = CAPABILITY["opendde-v2"]
@@ -227,7 +227,7 @@ def test_ligand_file_formats(tmp_path, ext):
 _RUNS, _REF = os.environ.get("OPENDDE_V2_FEATURE_RUNS"), os.environ.get("OPENDDE_V2_FEATURE_REF")
 _needs_runs = pytest.mark.skipif(not (_RUNS and _REF), reason="set OPENDDE_V2_FEATURE_RUNS and OPENDDE_V2_FEATURE_REF")
 
-#: feature -> the opendde-v2-ref job whose folds prove it (perf/opendde-v2/ref/mkinputs.py). The output-level features
+#: feature -> the opendde-v2-ref job whose folds prove it (perf/opendde_v2/ref/mkinputs.py). The output-level features
 #: (sampler_options, confidence_heads, output_format, cli_yaml) are proved on every job.
 JOB = {"protein": "msa_free", "msa": "msa", "msa_free": "msa_free", "rna_msa": "rna_msa", "template": "template",
        "dna": "dna", "rna": "rna", "ion": "ion", "ligand_ccd": "ligand_ccd", "ligand_smiles": "ligand_smiles",
@@ -359,7 +359,7 @@ def test_outputs_follow_upstreams_contract(job):
 def test_upstream_json_jobs_match_yaml(tmp_path):
     """An upstream JSON job list (two jobs in one file, `count`, `modelSeeds`) stages one input per job and seed,
     and each featurizes to the same model inputs as the equivalent YAML. Every tier-A fold on both arches read its
-    job this way (perf/opendde-v2/quality/tierA/*.json)."""
+    job this way (perf/opendde_v2/quality/tierA/*.json)."""
     from tt_bio import protenix_json
     jobs = [{"name": "homo", "modelSeeds": [3, 7],
              "sequences": [{"proteinChain": {"sequence": "MKTAYIAKQR", "count": 2}},
@@ -386,7 +386,7 @@ def test_upstream_json_jobs_match_yaml(tmp_path):
 _S2J = os.environ.get("OPENDDE_V2_S2J")
 
 
-@pytest.mark.skipif(not _S2J, reason="set OPENDDE_V2_S2J to a perf/opendde-v2/features_s2j.sh output dir")
+@pytest.mark.skipif(not _S2J, reason="set OPENDDE_V2_S2J to a perf/opendde_v2/features_s2j.sh output dir")
 def test_structure_to_json_matches_upstream():
     """`tt-bio json` writes the JSON upstream's `opendde json` writes, for every input and option set, with
     upstream's CCD and with tt-bio's shipped one."""
@@ -403,7 +403,7 @@ def test_structure_to_json_matches_upstream():
 _MT = os.environ.get("OPENDDE_V2_MT")
 
 
-@pytest.mark.skipif(not _MT, reason="set OPENDDE_V2_MT to a dir holding perf/opendde-v2/features_mt.py runs up/ and tt/")
+@pytest.mark.skipif(not _MT, reason="set OPENDDE_V2_MT to a dir holding perf/opendde_v2/features_mt.py runs up/ and tt/")
 def test_template_and_rna_msa_search_match_upstream():
     """`tt-bio prep --use_template --use_rna_msa` (protenix_json.search) writes the template hits and RNA MSA that
     upstream's mt/prep steps write from the same MSAs: byte-identical files, and the hashed name for non-standard
@@ -427,7 +427,7 @@ def test_template_and_rna_msa_search_match_upstream():
 _MD = os.environ.get("OPENDDE_V2_MD")
 
 
-@pytest.mark.skipif(not _MD, reason="set OPENDDE_V2_MD to perf/opendde-v2/features_multidev.sh output dirs (os.pathsep-separated)")
+@pytest.mark.skipif(not _MD, reason="set OPENDDE_V2_MD to perf/opendde_v2/features_multidev.sh output dirs (os.pathsep-separated)")
 def test_multi_device_fan_equals_solo():
     """`--devices A,B` hands whole jobs to one worker per chip and changes no byte: every CIF and confidence JSON of
     the fanned run equals the one-chip run at the same host threads per worker, for all four tier-A jobs."""

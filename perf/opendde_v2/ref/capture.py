@@ -1,4 +1,4 @@
-"""Capture goldens for one OpenDDE-v2 feature at one seed (row opendde-v2-ref). CONFIDENTIAL.
+"""Capture goldens for one OpenDDE v2 feature at one seed (row opendde-v2-ref). CONFIDENTIAL.
 
     cd ~/conf/opendde-v2/ref && venv/bin/python -I harness/capture.py --feature msa --seed 0 [--f64] [--no-modules]
 """

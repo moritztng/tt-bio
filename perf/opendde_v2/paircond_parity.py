@@ -1,6 +1,6 @@
-"""Diffusion pair conditioning on the device vs an upstream golden (perf/opendde-v2, card-bound).
+"""Diffusion pair conditioning on the device vs an upstream golden (perf/opendde_v2, card-bound).
 
-usage: python perf/opendde-v2/paircond_parity.py <checkpoint> <refiner_golden.pt> <conditioning_golden.pt>
+usage: python perf/opendde_v2/paircond_parity.py <checkpoint> <refiner_golden.pt> <conditioning_golden.pt>
 Upstream compresses the refined structural pair (layernorm_z_trunk + linear_no_bias_z_trunk) and then conditions it
 (concat relpe, LN, linear_no_bias_z, two transitions). The input is the opendde-v2-ref capture of
 `structural_token_refiner` (output z [Ns, Ns, c_z]) and the reference is the same fold's capture of

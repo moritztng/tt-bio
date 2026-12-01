@@ -1,5 +1,5 @@
 """Card-free float64 model of the radial bond error: one rounding of the scaled coordinates r = x / sigma to a
-k-bit significand, against exact float64 geometry (perf/opendde-v2/diffprec/quant_model.py).
+k-bit significand, against exact float64 geometry (perf/opendde_v2/diffprec/quant_model.py).
 
 The measured Blackhole curve (state/opendde-v2/quality/grade/bond_radial.json) is this model at bf16 plus the A100's own
 ~0.015 A floor, bin for bin; fp32 leaves the geometry exact to 1e-5 A at 120 A."""
@@ -10,14 +10,14 @@ import numpy as np
 import pytest
 
 _spec = importlib.util.spec_from_file_location(
-    "quant_model", Path(__file__).resolve().parents[1] / "perf/opendde-v2/diffprec/quant_model.py")
+    "quant_model", Path(__file__).resolve().parents[1] / "perf/opendde_v2/diffprec/quant_model.py")
 qm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(qm)
 
 
 def _load(name):
     spec = importlib.util.spec_from_file_location(
-        name, Path(__file__).resolve().parents[1] / f"perf/opendde-v2/diffprec/{name}.py")
+        name, Path(__file__).resolve().parents[1] / f"perf/opendde_v2/diffprec/{name}.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

@@ -1,4 +1,4 @@
-"""Unprofiled stage split of warm OpenDDE-v2 folds on one chip: where the served fold's wall goes, segment by segment.
+"""Unprofiled stage split of warm OpenDDE v2 folds on one chip: where the served fold's wall goes, segment by segment.
 
 One process: load, one cold fold, then --warm timed folds, then --probe folds. Every fold records host timestamps at
 the fold's segment boundaries (input embed + trunk, each trunk cycle, refiner, pair conditioning, seam, sampler,

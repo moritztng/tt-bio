@@ -1,4 +1,4 @@
-"""dit_rec_at / dit_rec_k against the shipped recentre, on one device, at the OpenDDE-v2 DiT's shapes.
+"""dit_rec_at / dit_rec_k against the shipped recentre, on one device, at the OpenDDE v2 DiT's shapes.
 
 For each (tokens, qkv dtype): o fp32 [5, 1, N, H*P] shaped like a softmax output with the ones lane d carrying
 sum_j w ~ 1 - 1e-3, qkv [5, 1, N, 3*H*P]. Runs the shipped composition (`AttentionPairBias._recentre`'s ops), the

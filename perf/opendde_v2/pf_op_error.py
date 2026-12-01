@@ -1,4 +1,4 @@
-"""Per-op local error of the device trunk vs upstream float64, from a pf_op_capture dump (perf/opendde-v2, card-free).
+"""Per-op local error of the device trunk vs upstream float64, from a pf_op_capture dump (perf/opendde_v2, card-free).
 
 usage (opendde-v2 ref venv): python -I pf_op_error.py <checkpoint> <capture.pt> [--threads 8] [--out op_error.json]
 For each captured (block, op): upstream's op runs in float64 on the device's own input z, so the reading is that op's
