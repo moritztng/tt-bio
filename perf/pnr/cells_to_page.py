@@ -172,7 +172,7 @@ def vendor_cell(gpu: str, mid: str, pub: dict, unit: str) -> OrderedDict:
     if c.get("batch") is not None:
         out["batch"] = int(c["batch"])
     out["when"] = c["when"]
-    out["ref"] = pub["ref"]
+    out["ref"] = c.get("ref", pub["ref"])
     out["provenance"] = c["provenance"]
     return out
 

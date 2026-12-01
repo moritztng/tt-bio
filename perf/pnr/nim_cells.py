@@ -44,6 +44,7 @@ def published(rebase: dict, table: dict, released: str, checked: str) -> dict:
                 "s_per_design": meas_b200["s_per_design"],
                 "batch": meas_b200["batch"],
                 "when": meas_b200["when"],
+                "ref": "bioir",
                 "provenance": (
                     f"Our measurement of upstream bionemo-ir=={v['bionemo_ir']} (the {build} backend), "
                     f"{meas_b200['tokens']}-token bucket (conservative upper bound for {tokens}), "

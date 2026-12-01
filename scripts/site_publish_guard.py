@@ -83,10 +83,12 @@ def unlabelled(doc: dict) -> list[str]:
                 where = f"{cat}/{row['id']}/{k}"
                 if c.get("fake") or "FAKE" in str(c.get("versions", "")):
                     bad.append(f"{where} is a fake render fixture (perf/pnr/cells_to_page.py --fake)")
-                if vendor.get(k) == "nvidia" and c.get("ref") not in ("kit", "stock", "nim"):
-                    bad.append(f"{where} has no ref (kit, stock or nim)")
+                if vendor.get(k) == "nvidia" and c.get("ref") not in ("kit", "stock", "nim", "bioir"):
+                    bad.append(f"{where} has no ref (kit, stock, nim or bioir)")
                 if c.get("ref") == "nim" and not c.get("provenance"):
                     bad.append(f"{where} is a vendor-published cell without provenance")
+                if c.get("ref") == "bioir" and not c.get("provenance"):
+                    bad.append(f"{where} is a bioir cell without provenance")
                 if not c.get("provenance"):
                     clock = "aiclk_mhz" if vendor.get(k) == "tenstorrent" else "clock_mhz"
                     gone = [f for f in ("n", clock, "versions", "when") if not c.get(f)]
