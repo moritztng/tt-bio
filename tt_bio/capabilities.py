@@ -158,6 +158,10 @@ CAPABILITY: dict[str, dict[str, str]] = {
                      modifications=NOTED, templates=REFUSED, template_structure=REFUSED,
                      bond=NOTED, polymer_bond=NOTED, pocket=REFUSED, affinity=NOTED,
                      ligand_file=HONOURED),
+    # `tt-bio perturb --model cellgemma`, not predict. CellGemma predicts single-cell
+    # transcriptional responses (ranked residual DEGs and optional ExpressionDecoder outputs)
+    # from cell-sentence inputs and perturbation prompts, not 3D structure chain YAMLs.
+    "cellgemma": dict.fromkeys(FEATURES, REFUSED),
 }
 
 #: Molecule-type features: they come from the parsed chain list, not from a yaml key.
@@ -165,13 +169,15 @@ CHAIN_FEATURES = frozenset({"ligand", "rna", "dna", "protein_free", "ligand_file
 
 #: Models whose molecule types their own reader enforces, so check_capabilities is called
 #: with no chain list and the chain columns are a record rather than an enforcement. Only
-#: nesso1, whose vendored parser refuses a third entity type by name, and af2ig, whose reader
-#: takes a structure plus a binder sequence and never sees a chain list at all.
-CHAINS_ELSEWHERE = frozenset({"nesso1", "af2ig"})
+#: nesso1, whose vendored parser refuses a third entity type by name, af2ig, whose reader
+#: takes a structure plus a binder sequence and never sees a chain list at all, and cellgemma,
+#: whose perturb CLI reads cell-sentence inputs rather than structure chain YAMLs.
+CHAINS_ELSEWHERE = frozenset({"nesso1", "af2ig", "cellgemma"})
 
 #: How a user reaches a model, for the "somewhere else to go" hint. predict is the default.
 COMMAND: dict[str, str] = {"nesso1": "tt-bio affinity --model nesso1",
-                           "diffdock": "tt-bio dock --model diffdock"}
+                           "diffdock": "tt-bio dock --model diffdock",
+                           "cellgemma": "tt-bio perturb --model cellgemma"}
 
 
 def how(model: str) -> str:
@@ -222,6 +228,8 @@ WHY: dict[tuple[str, str], str] = {
                  "polymer_bond")},
     ("af2ig", "cyclic"): "AF2-IG folds a linear chain from a backbone it is handed; there is "
                          "no ring encoding in its features",
+    ("cellgemma", "cyclic"): "CellGemma is a virtual-cell transcriptional perturbation model "
+                             "(tt-bio perturb --model cellgemma), not a 3D structure predictor",
     **{("af2ig", f): "AF2-IG already templates on the complex you submit -- that is the "
        "initial guess -- and reads no second template"
        for f in ("templates", "template_structure")},
