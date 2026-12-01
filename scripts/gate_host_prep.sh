@@ -6,7 +6,7 @@
 #
 # Expects the tree at <root>/trees/<sha12> (gate_fanout.py creates it). Writes, once per commit:
 #   <root>/dist-<sha12>/tt_bio-*.whl
-#   <root>/venv-<sha12>      the wheel [tenstorrent,test] on $GATE_PYTHON (default python3)
+#   <root>/venv-<sha12>      the wheel [tenstorrent,test,eval] on $GATE_PYTHON (default python3)
 #   <root>/venv312-<sha12>   the same on Python 3.12, plus BindCraft 2 from the checkout $BC2 if set (pytest and
 #                            the BindCraft 2 leg need it; BindCraft 2 requires Python >= 3.12). It
 #                            goes in as a second install: its jax needs numpy >= 2 while ttnn pins
@@ -39,7 +39,7 @@ venv() {  # venv <dir> <python> [package installed after the wheel]
         "$UV" pip install -q -p "$v/bin/python" --no-deps "$WHL"
         [ -z "${3:-}" ] || "$UV" pip install -q -p "$v/bin/python" --no-deps -e "$3"
     else
-        "$UV" pip install -q -p "$v/bin/python" "$WHL[tenstorrent,test]"
+        "$UV" pip install -q -p "$v/bin/python" "$WHL[tenstorrent,test,eval]"
         # Editable, as BindCraft 2's own install.sh does: its settings/ sit beside the package.
         [ -z "${3:-}" ] || "$UV" pip install -q -p "$v/bin/python" -e "$3"
     fi
