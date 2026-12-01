@@ -14,8 +14,8 @@ if [ "$PROFILE" = "h100" ]; then
   Q=${3:-'gpu_name=H100_SXM num_gpus=1 cuda_max_good>=13.0 disk_space>=120 reliability>=0.97 inet_down>=300 dph<=4.2'}
   MINW=600 MAXW=800
 elif [ "$PROFILE" = "b200" ]; then
-  CAP_H=${2:-2.5}
-  Q=${3:-'gpu_name=B200 num_gpus=1 cuda_max_good>=13.0 disk_space>=120 reliability>=0.90 inet_down>=300 dph<=9.0'}
+  CAP_H=${2:-2.0}
+  Q=${3:-'gpu_name=B200 num_gpus=1 cuda_max_good>=13.0 disk_space>=120 reliability>=0.90 inet_down>=300 dph<=10.5'}
   MINW=950 MAXW=1050
 else
   echo "Unknown profile: $PROFILE" >&2
