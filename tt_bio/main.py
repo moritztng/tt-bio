@@ -4030,6 +4030,8 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
                    "tuned for protein-ligand co-folding; weights via TT_BIO_OPENBIND. "
                    "opendde / opendde-abag: AF3-family co-folding (Protenix-v2 stack + structural-token expander); "
                    "opendde-abag selects the antibody-antigen checkpoint. "
+                   "opendde-v2: wider OpenDDE (512 single/pair channels, 1.02 B params) for protein, DNA, RNA, "
+                   "ligand and ion complexes, with covalent bonds, modified residues and distance_constraint. "
                    "rf3: RoseTTAFold3 (AF3-family; MSA + template embedder + 48-block Pairformer "
                    "+ atom diffusion), MSA on by default; proteins, nucleic acids and ligands. "
                    "af2ig: AlphaFold2 initial-guess, the binder-design selection filter. It takes a "

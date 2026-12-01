@@ -78,14 +78,15 @@ def test_refuses_verdict_that_disagrees_with_evidence(tmp_path):
         build.build(s, tmp_path / "out")
 
 
-def test_refuses_a_real_name(tmp_path):
+def test_refuses_a_real_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(build, "FORBIDDEN", ("secret-model",))
     s, _ = state(tmp_path)
     v = json.loads((s / "VERDICT.json").read_text())
-    v["sizes"]["256"]["b200"]["arm"] = "opendde-arm"
+    v["sizes"]["256"]["b200"]["arm"] = "secret-model-arm"
     for f in ("gpu-b200.jsonl",):
         p = s / "evidence" / f
-        p.write_text(p.read_text().replace("fp32-tf32-cueq", "opendde-arm"))
-    (s / "VERDICT.json").write_text(json.dumps(v).replace("fp32-tf32-cueq", "opendde-arm"))
+        p.write_text(p.read_text().replace("fp32-tf32-cueq", "secret-model-arm"))
+    (s / "VERDICT.json").write_text(json.dumps(v).replace("fp32-tf32-cueq", "secret-model-arm"))
     with pytest.raises(SystemExit, match="codename"):
         build.build(s, tmp_path / "out")
 

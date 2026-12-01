@@ -1,6 +1,6 @@
-# OpenDDE v2 input (conf-only)
+# OpenDDE v2 input
 
-`tt-bio predict <input> --model opendde-v2` (alias `opendde-v2`) rides the OpenDDE worker path with OpenDDE v2's checkpoint
+`tt-bio predict <input> --model opendde-v2` rides the OpenDDE worker path with OpenDDE v2's checkpoint
 (`--checkpoint` or `$TT_BIO_OPENDDE_V2`; reference conformers from `ccd_table.npz` beside it or
 `$TT_BIO_OPENDDE_V2_CONFORMERS`). It reads the tt-bio YAML below, or upstream's JSON job list unchanged
 (staged to YAML plus a sidecar that carries the JSON's alignments and template hits).
@@ -29,5 +29,4 @@
 embedder reads (pair present, pair min/32, pair max/32, site present, site max/32). Any model other
 than opendde-v2 refuses an input that carries it.
 
-Parity: every key OpenDDE v2's model reads is exact against upstream's featurizer on 11 cases
-(`perf/opendde_v2/io_parity.py`; state/opendde-v2/parity/io.json).
+Parity: every key OpenDDE v2's model reads is exact against upstream's featurizer (`perf/opendde_v2/io_parity.py`).
