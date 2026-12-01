@@ -287,6 +287,14 @@ TOKEN_AXIS = {
     # DiffDock-L has no token trunk. Its axes are the nodes and the edges of a radius graph over
     # residues and ligand atoms, and both are padded to 32 by the graph builder, so it takes the
     # fleet multiple like everyone else rather than an exemption.
+    "cellgemma": (
+        BUCKETED, TOKEN_BUCKET,
+        "tt_bio/cellgemma/model.py::CellGemmaTTNN.forward pads the prefill token axis to "
+        "PAD_MULTIPLE = 32, masks padded key columns with -1e9 in _build_prefill_masks_tt and "
+        "_build_decode_masks_tt, and slices back to seq_len before logits",
+        "tests/test_cellgemma_parity.py::test_non_multiple_of_32_prompt_length_parity verifies "
+        "PCC > 0.999 against fp32 reference on a ragged S=19 prompt length",
+    ),
     "diffdock": (
         BUCKETED, TOKEN_BUCKET,
         "tt_bio/diffdock/graph.py::pad_count and the pad_edge_index calls beside it pad the node "

@@ -242,6 +242,7 @@ DOCK_MODELS = ("diffdock",)
 # because these fold nothing — no coordinates, no PAE, no confidence — so they do not
 # ride the structure-writing scheduler path predict uses.
 AFFINITY_MODELS = ("nesso1",)
+PERTURB_MODELS = ("cellgemma",)
 
 
 def predict_results_dir_name(model: str, stem: str) -> str:
@@ -5779,5 +5780,88 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
         click.echo(f"  {r.spec_id}#{r.design_idx}: {r.out_path} ({r.n_atoms} atoms)")
 
 
+
+@cli.command("perturb")
+@click.option("--model", type=click.Choice(PERTURB_MODELS), default="cellgemma", show_default=True,
+              help="Virtual-cell perturbation model.")
+@click.option("--drug-name", default=None, help="Small-molecule drug name.")
+@click.option("--smiles", default=None, help="Small-molecule SMILES string.")
+@click.option("--concentration", default=None, help="Small-molecule concentration with units (e.g. '0.5 uM').")
+@click.option("--gene-knockdown", multiple=True, help="Gene symbol(s) for single or combinatorial CRISPR knockdown.")
+@click.option("--cytokine", multiple=True, help="Cytokine gene symbol(s) for single or combinatorial stimulation.")
+@click.option("--treatment", default=None, help="Clinical / patient tumor treatment text.")
+@click.option("--control-dataset", default=None, help="Bundled control dataset from controls_sample.json (e.g. tahoe, k562).")
+@click.option("--cell-idx", type=int, default=0, show_default=True, help="Control cell index.")
+@click.option("--cell-input", type=click.Path(exists=True), default=None, help="Cell expression file (.json, .csv, or .h5ad).")
+@click.option("--decoder", default=None, help="Pretrained ExpressionDecoder dataset name (one of 13).")
+@click.option("--no-decoder", is_flag=True, default=False, help="Output raw ranked +GENE/-GENE residuals without ExpressionDecoder.")
+@click.option("--batch", "batch_manifest", type=click.Path(exists=True), default=None, help="Batch virtual-screening manifest (.json or .csv).")
+@click.option("--temperature", type=float, default=0.7, show_default=True, help="Sampling temperature (0 for greedy).")
+@click.option("--max-new-tokens", type=int, default=8192, show_default=True, help="Maximum generated tokens.")
+@click.option("--seed", type=int, default=None, help="Random seed for deterministic sampling.")
+@click.option("--batch-size", type=int, default=1, show_default=True, help="Batch size (auto-shrinks on OOM).")
+@click.option("--output-dir", type=click.Path(), default=None, help="Directory to write perturb_results.json.")
+@click.option("--model-dir", type=click.Path(exists=True), default=None, help="Local google/cellgemma-e4b directory.")
+@click.option("--backend", type=click.Choice(("ttnn", "torch")), default="ttnn", show_default=True, help="Execution backend.")
+def perturb(
+    model, drug_name, smiles, concentration, gene_knockdown, cytokine, treatment,
+    control_dataset, cell_idx, cell_input, decoder, no_decoder, batch_manifest,
+    temperature, max_new_tokens, seed, batch_size, output_dir, model_dir, backend,
+):
+    """Predict single-cell transcriptional perturbation responses with CellGemma."""
+    from tt_bio.cellgemma.runner import (
+        PerturbRequest,
+        build_perturbation_text,
+        load_batch_manifest,
+        resolve_model_dir,
+        run_perturb_batch,
+    )
+
+    resolved_dir = resolve_model_dir(model_dir)
+    if batch_manifest:
+        requests = load_batch_manifest(
+            batch_manifest,
+            default_control_dataset=control_dataset,
+            default_decoder=None if no_decoder else decoder,
+            model_dir=resolved_dir,
+        )
+    else:
+        ptext = build_perturbation_text(
+            drug_name=drug_name,
+            smiles=smiles,
+            concentration=concentration,
+            gene_knockdown=gene_knockdown or None,
+            cytokine=cytokine or None,
+            treatment=treatment,
+            model_dir=resolved_dir,
+        )
+        requests = [
+            PerturbRequest(
+                perturbation_text=ptext,
+                control_dataset=control_dataset,
+                cell_idx=cell_idx,
+                cell_input=cell_input,
+                decoder=None if no_decoder else (decoder or control_dataset),
+            )
+        ]
+
+    results = run_perturb_batch(
+        requests,
+        model_dir=resolved_dir,
+        backend=backend,
+        temperature=temperature,
+        max_new_tokens=max_new_tokens,
+        seed=seed,
+        batch_size=batch_size,
+        output_dir=output_dir,
+        use_decoder=not no_decoder,
+    )
+    for r in results:
+        click.echo(f"{r['id']}: +{len(r['upregulated'])} / -{len(r['downregulated'])} DEGs")
+    if output_dir:
+        click.echo(f"Done — {len(results)} perturbation(s) -> {output_dir}")
+
+
 if __name__ == "__main__":
+
     cli()
