@@ -216,6 +216,15 @@ MIT-licensed and credited in the top-level LICENSE.
                   publishes with them
    Credit:        Aureka Biotechnologies, who gave us early access to OpenDDE v2
 
+18. CellGemma (tt_bio/cellgemma/). An independent ttnn reimplementation of
+   Google DeepMind's CellGemma (Gemma 4 E4B virtual-cell perturbation model)
+   for Tenstorrent; no upstream CellGemma source is vendored. tt-bio downloads
+   the weights, tokenizer, knowledge-graph sentences, and ExpressionDecoders
+   directly from Hugging Face on first use.
+   Source:        https://huggingface.co/google/cellgemma-e4b
+   License:       Apache-2.0 — Copyright Google DeepMind (model weights and
+                  ExpressionDecoders, for research use per upstream model card)
+
 Not included
 
 12. BindCraft 2 — tt-bio contains none of its code and does not distribute or serve it.
