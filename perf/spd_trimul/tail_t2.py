@@ -38,8 +38,12 @@ ap.add_argument("--abl", default="",
                 help="comma list of T2_ABL stage-ablation masks also timed after the full T2 (bench only)")
 ap.add_argument("--fold", action="store_true",
                 help="also run T2_FOLD (LN centring + gamma folded into Wp; needs --gate) vs float64 and its ms")
+ap.add_argument("--mcast", action="store_true",
+                help="shorthand for --ab T2_MCAST=on (core (0, 0) reads Wp, gamma, beta and multicasts them)")
 ap.add_argument("--out", help="also append each JSON line here (the qb runner passes it)")
 A = ap.parse_args()
+if A.mcast:
+    A.ab = ",".join(filter(None, [A.ab, "T2_MCAST=on"]))
 
 from tt_bio.main import ensure_p300_mesh_descriptor
 ensure_p300_mesh_descriptor()

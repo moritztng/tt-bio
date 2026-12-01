@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import math
 import struct
 
 import torch
@@ -40,6 +41,7 @@ ZB_CB, PW_CB, ONE_CB, SQ_CB, PB_CB = 6, 7, 15, 28, 30   # `pb`: z', W^T, ones, z
 PB_STAGE_CB = 29   # `pb` on Blackhole: the writer's half-written 64 B bias rows
 RES2_CB = 24              # bf16, the second residual (`resid2`), as deep as RES_CB
 OUTB_CB = 25              # bf16, `pair_relu`'s copy of its float32 residual sum (`resid` float32)
+GRES_CB = 31              # fp32, one row tile of `pair_swiglu`'s residual gate (`gres`); c_30 is `pb`'s
 LIST_CB_R, LIST_CB_W = 26, 27   # uint32, a core's page of the `rows` work list (reader, writer)
 _NUM_CBS = 64             # unpack_to_dest_mode is indexed by CB id
 _TILE = 32 * 32 * 2
@@ -49,14 +51,15 @@ _SW = 4                   # hidden tiles per dest pass (one fp32 dest half)
 _L1_BUDGET = 1100 * 1024
 
 
-def _ln_budget() -> int:
+def _ln_budget(t1=False) -> int:
     """The budget a plan with the LayerNorm prologue checks against. On Blackhole it is T1's rule, 0.85 of the
     allocator's bank (1242496 B on a p150a), which T1 holds in the same trunk: ESMFold2's c_z 256 bfp8 transition
     with the prologue and its residual takes 1230848 B. Wormhole takes the same rule under `ws_ln_t1l1` (1186110 B of
     a Galaxy chip's 1395424 B bank), where Protenix-v2's --fast c_z 256 bfp8 plan takes 1181696 B; else it keeps
-    `_L1_BUDGET`. Plans without the prologue keep `_L1_BUDGET` on both arches, so no other chunking or routing moves."""
+    `_L1_BUDGET`. Plans without the prologue keep `_L1_BUDGET` on both arches, so no other chunking or routing moves.
+    `t1`: T1's rule on Wormhole too (`pair_swiglu_hsplit`'s roles, a plan no shipped set runs)."""
     from .tenstorrent import _l1_bank_bytes, is_wormhole, lever
-    if is_wormhole() and not lever("ws_ln_t1l1"):
+    if is_wormhole() and not (t1 or lever("ws_ln_t1l1")):
         return _L1_BUDGET
     return max(_L1_BUDGET, int(0.85 * _l1_bank_bytes()))
 
@@ -135,12 +138,41 @@ def _res_x(x, ln, resid, resid2) -> bool:
     return RES_X and bool(ln) and resid is x and resid2 is None
 
 
-def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None) -> bool:
+def gres_eligible(x, w12, w3, resid, gate, l1acc=False) -> bool:
+    """`pair_swiglu(..., resid=resid, gres=gate)`: `eligible` without `ln`, `resid` and `gate` float32 TILE interleaved
+    DRAM tensors, `resid` of the output's padded shape and `gate` of it or broadcast over its leading dims (the atom
+    transformer's gate is one sample's, shared by all M). Budgeted as `out32` (the res32 CBs are single-buffered, so
+    they fit where its double-buffered fp32 output does)."""
+    if not eligible(x, w12, w3, l1acc=l1acc, out32=True) or gate is None:
+        return False
+    ct = int(w3.shape[-1]) // 32
+    shape = [int(d) for d in x.padded_shape][:-1] + [32 * ct]
+    gs = [int(d) for d in gate.padded_shape]
+    return (all(t is not None and t.dtype == ttnn.float32 and t.layout == ttnn.TILE_LAYOUT
+                and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+                and t.memory_config().buffer_type == ttnn.BufferType.DRAM for t in (resid, gate))
+            and [int(d) for d in resid.padded_shape] == shape
+            and (gs == shape or (gs[-2:] == shape[-2:] and math.prod(gs[:-2]) == 1)))
+
+
+def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None, out32=False) -> bool:
     """bfloat16 TILE interleaved x, bf16/bfp8 TILE interleaved weights, hidden a multiple of 4 tiles, output
     width at most 4 tiles or a multiple of 2, and the weights plus the streaming CBs inside `_L1_BUDGET`. With
     `ln` = (gamma, beta) also the LayerNorm prologue (beta None: RMSNorm): bf16 x, bf16 [1, C] gamma / beta, and its
     CBs in budget. `l1acc` adds its fp32 accumulator CB; `resid` (bf16, TILE, interleaved DRAM, the output's padded
-    shape) its two row tiles; `resid2` (same form, needs `resid`) one or two row tiles beside it."""
+    shape) its two row tiles; `resid2` (same form, needs `resid`) one or two row tiles beside it. `out32` (no
+    `resid`) doubles the output CB's tile size."""
+    if not _form_ok(x, w12, w3, ln, resid, resid2) or (out32 and resid is not None):
+        return False
+    kt, ct, nh = int(x.padded_shape[-1]) // 32, int(w3.shape[-1]) // 32, int(w3.shape[0]) // 32
+    base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln else 0)
+            + (_SW * 2 * _TILE if l1acc else 0) + (2 * ct * _TILE if out32 else 0))
+    n_res = (resid is not None and not _res_x(x, ln, resid, resid2)) + (resid2 is not None)
+    return base + n_res * _res_depth(base, ct, n_res) * ct * _TILE <= (_ln_budget() if ln else _L1_BUDGET)
+
+
+def _form_ok(x, w12, w3, ln=(), resid=None, resid2=None) -> bool:
+    """`eligible` without the L1 budget: dtypes, layouts and shapes only (`hsplit_eligible` budgets its own roles)."""
     if resid2 is not None and resid is None:
         return False
     if x.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or w12.dtype != w3.dtype \
@@ -163,10 +195,7 @@ def eligible(x, w12, w3, ln=(), l1acc=False, resid=None, resid2=None) -> bool:
                 and r.memory_config().buffer_type == ttnn.BufferType.DRAM
                 and [int(d) for d in r.padded_shape] == [int(d) for d in x.padded_shape][:-1] + [32 * ct]):
             return False
-    base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln else 0)
-            + (_SW * 2 * _TILE if l1acc else 0))
-    n_res = (resid is not None and not _res_x(x, ln, resid, resid2)) + (resid2 is not None)
-    return base + n_res * _res_depth(base, ct, n_res) * ct * _TILE <= (_ln_budget() if ln else _L1_BUDGET)
+    return True
 
 
 def _l1_bytes(kt, nh, ct, wdtype, xdtype=ttnn.bfloat16) -> int:
@@ -175,7 +204,7 @@ def _l1_bytes(kt, nh, ct, wdtype, xdtype=ttnn.bfloat16) -> int:
 
 
 def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly, ln, bias=None, bw=False,
-           resid2=None, rows=None, pb=None):
+           resid2=None, rows=None, pb=None, gres=None):
     g = device.compute_with_storage_grid_size()
     unit = 2 if ("WS_PB_PAIR", "1") in defines else 1   # a core takes both rows of a pair
     num_cores, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, mt // unit, 0)
@@ -186,7 +215,7 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=size)
         return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=grid, format_descriptors=[fmt])
 
-    cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, 2 * nh), cb(OUT_CB, 2 * ct)]
+    cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, 2 * nh), cb(OUT_CB, 2 * ct, out.dtype)]
     if bias is None or bw:
         cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, 2 * _SW)]
     if bw:
@@ -202,10 +231,11 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     if res32:
         # One row tile deep each: the float32 residual, the float32 sum and its bf16 copy. The normed x and the hidden,
         # which compute alone fills and drains, go single-buffered to pay for them (same L1 as without). NOCOPY: the
-        # residual is x and the sum bf16, no copy.
+        # residual is x and the sum bf16, no copy. `gres`: the float32 gate beside the residual, the sum over z only.
         rd = x.dtype if nocopy else ttnn.float32       # bfloat8_b under pair_bfp8z (WS_Z8)
         cbs = ([cb(X_CB, kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, nh), cb(OUT_CB, ct, rd)]
-               + ([] if nocopy else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)] + cbs[4:])
+               + ([] if nocopy or gres is not None else [cb(OUTB_CB, ct)]) + [cb(RES_CB, ct, rd)]
+               + ([] if gres is None else [cb(GRES_CB, ct, ttnn.float32)]) + cbs[4:])
     elif ("WS_RESID", "1") in defines and ("WS_RES_X", "1") not in defines:
         base = (_l1_bytes(kt, nh, ct, w12.dtype, x.dtype) + (ln_bytes(kt) if ln is not None else 0)
                 + (_SW * 2 * _TILE if ("WS_L1ACC", "1") in defines else 0))
@@ -246,10 +276,11 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
         defines = tuple(defines) + (("WS_MCAST", "1"),)
     rct = [kt, nh, ct, scaler, eps_bits]
     for t in ((x, w12, w3) + (() if ln is None else ln[:2]) + ((out,) if ("WS_RESID", "1") in defines else ())
-              + (() if resid2 is None else (resid2,)) + (() if bias is None else bias)):
+              + (() if resid2 is None else (resid2,)) + (() if gres is None else (gres,))
+              + (() if bias is None else bias)):
         rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     wct = [ct] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-    if res32 and not nocopy:
+    if res32 and not nocopy and gres is None:
         wct += list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
     rdef = wdef = cdef = list(defines)
     if pb is not None:
@@ -289,6 +320,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
     if res32 and not nocopy:   # the float32 residual straight to dest: through srcA it would lose 13 mantissa bits
         modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
         modes[RES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if gres is not None:
+            modes[GRES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
         ccfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(
         kernel_source=src("compute.cpp"), source_type=path, core_ranges=grid, compile_time_args=[kt, nh, ct, silu_poly],
@@ -297,8 +330,9 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
 
 
 def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_poly=None, ln=None, l1acc=False,
-                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None):
-    """`fc3(silu(x @ w1) * (x @ w2))` for a TILE `x` [..., C]; a new bfloat16 DRAM tensor [..., C_out].
+                resid=None, resid2=None, pack_silu=False, rows=None, resid_src=None, out32=False, rne=False, gres=None):
+    """`fc3(silu(x @ w1) * (x @ w2))` for a TILE `x` [..., C]; a new bfloat16 DRAM tensor [..., C_out], float32
+    with `out32` (fc3's fp32 dest packed unrounded, WS_HS_OUT32's pack; not with `resid`).
 
     Accumulation is fp32 in dest at every fidelity; `fidelity` is the caller's matmul fidelity. `defines` are
     the kernels' WS_NO_* time-attribution switches (perf/spd_fastmode/ws_attr.py), empty in production.
@@ -323,7 +357,13 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
     `rows` = `row_list(...)`: only those row tiles are computed and written, every other row tile of the output keeps
     what it held. Each row tile's result is the one the full call writes, bit for bit.
     `resid_src` (with `resid`): the residual is read from `resid_src`, a tensor of `resid`'s form, and `resid` is only
-    written: `resid = resid_src + f(x)` out of place."""
+    written: `resid = resid_src + f(x)` out of place.
+    `rne`: fc2's result is rounded to bf16 nearest-even before the gate multiply, which reads it truncated otherwise
+    (WS_RNE); not with `pack_silu`. Off by default, so every existing caller is unchanged.
+    `gres` (with a float32 `resid` of the output's padded shape, the gate of it or broadcast over its leading dims,
+    `gres_eligible`): the gated residual
+    `resid + f(x) * gres`, the product and the sum each one float32 rounding on the SFPU (WS_GRES), written over
+    `resid`, which is returned. Not with `ln`, `resid2`, `rows`, `resid_src` or `out32`."""
     if resid is not None:
         defines = tuple(defines) + (("WS_RESID", "1"),)
     if resid2 is not None:
@@ -338,9 +378,21 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         ln = (ln[0], ln[0], ln[2])   # the reader loads a beta either way; the RMS prologue never reads it
         defines = tuple(defines) + (("WS_RMS", "1"),)
     assert resid_src is None or resid is not None
-    if resid_src is None and _res_x(x, ln, resid, resid2):
+    if rne:
+        assert not pack_silu, "WS_RNE needs the math thread's SFPU"
+        defines = tuple(defines) + (("WS_RNE", "1"),)
+    if out32:
+        assert resid is None
+        defines = tuple(defines) + (("WS_HS_OUT32", "1"),)
+    if gres is not None:
+        assert resid is not None and resid.dtype == ttnn.float32 and ln is None and resid2 is None \
+            and rows is None and resid_src is None and not out32
+        rows_g = math.prod([int(d) for d in gres.padded_shape][:-1]) // 32
+        defines = tuple(defines) + (("WS_RES32", "1"), ("WS_GRES", "1"), ("WS_GRES_ROWS", str(rows_g)))
+    elif resid_src is None and _res_x(x, ln, resid, resid2):
         defines = tuple(defines) + (("WS_RES_X", "1"),)
-    return _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, resid2=resid2, rows=rows, resid_src=resid_src)
+    return _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, resid2=resid2, rows=rows, resid_src=resid_src,
+                gres=gres)
 
 
 def row_list(device, x, rows):
@@ -479,7 +531,7 @@ def relu_bw_weights(w1: torch.Tensor, w2: torch.Tensor, device):
 
 
 def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=False, resid2=None, rows=None,
-         resid_src=None, pb=None):
+         resid_src=None, pb=None, gres=None):
     device = x.device()
     xs = [int(d) for d in x.padded_shape]
     mt = 1
@@ -488,14 +540,15 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
     mt //= 32
     kt, nh, ct = xs[-1] // 32, int(w3.shape[0]) // 32, int(w3.shape[-1]) // 32
     out = resid if resid is not None else ttnn.allocate_tensor_on_device(
-        ttnn.Shape([int(d) for d in x.shape][:-1] + [int(w3.shape[-1])]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
+        ttnn.Shape([int(d) for d in x.shape][:-1] + [int(w3.shape[-1])]),
+        ttnn.float32 if ("WS_HS_OUT32", "1") in defines else ttnn.bfloat16, ttnn.TILE_LAYOUT, device,
         ttnn.DRAM_MEMORY_CONFIG)
     key = (device.id(), tuple(xs), nh, ct, x.memory_config().buffer_type, fidelity, w12.dtype, x.dtype,
            tuple(defines), silu_poly, None if ln is None else float(ln[2]), bias is not None, bw, WEIGHTS_MCAST,
            None if rows is None else tuple(rows[0].shape))
     if key not in _CACHE:
         _CACHE[key] = _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly, ln, bias, bw,
-                             resid2, None if rows is None else rows[0], pb)
+                             resid2, None if rows is None else rows[0], pb, gres)
     kernels, cbs, sems, mc_args = _CACHE[key]
     g, b = (0, 0) if ln is None else (ln[0].buffer_address(), ln[1].buffer_address())
     b1, b3 = (0, 0) if bias is None else (bias[0].buffer_address(), bias[1].buffer_address())
@@ -508,7 +561,9 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
         kernels[2].common_runtime_args = tail[1:]
         extra.append(lst)
     kernels[0].common_runtime_args = [x.buffer_address(), w12.buffer_address(), w3.buffer_address(), g, b,
-                                      src.buffer_address(), b1, b3, 0 if resid2 is None else resid2.buffer_address()
+                                      src.buffer_address(), b1, b3,
+                                      (resid2 if gres is None else gres).buffer_address() if resid2 is not None
+                                      or gres is not None else 0
                                       ] + mc_args + tail + ([] if pb is None else [pb[0].buffer_address()])
     kernels[1].common_runtime_args = [out.buffer_address(), x.buffer_address()] + tail + (
         [] if pb is None else [o.buffer_address() for o in pb[1]])
@@ -516,4 +571,238 @@ def _run(x, w12, w3, fidelity, defines, silu_poly, ln, resid, bias=None, bw=Fals
         extra += [pb[0]] + list(pb[1])
     pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
     return ttnn.generic_op([x, w12, w3] + ([] if ln is None else list(ln[:2])) + ([] if bias is None else list(bias))
-                           + ([] if resid2 is None else [resid2]) + extra + [out], pd)
+                           + ([] if resid2 is None else [resid2]) + ([] if gres is None else [gres]) + extra + [out], pd)
+
+
+# `pair_swiglu_hsplit`: the whole hidden width of a chunked transition as ONE program. Groups of n cores (n = the
+# chunk count `weights` returns), core j holding chunk j for the call; per row tile the first core reads and LayerNorms
+# x, the normed row is relayed core to core, and fc3's float32 partial is passed on to the next core's dest, the
+# residual x seeding the first and the last packing bf16 over x. x is read once and z written once, where the chunked
+# path reads LN(x) n times and adds the partials and the residual in n bf16 passes over the pair; and the transition is
+# rounded once instead of n times, so the lever moves numerics (GATED). Kernels: hs_reader.cpp, hs_writer.cpp and
+# compute.cpp's WS_HS_* paths.
+_HS_SEMS = 6          # x ready / valid, partial ready / valid, the next core's c_0 and c_20 addresses
+_HS_TOK_CB = 29
+
+
+def _hs_role_bytes(role, kt, h, ct, wdtype, dx, dp, dr=2, seed=False) -> int:
+    """L1 a core of `role` ("first", "mid", "last") takes in a hidden-split group (`seed`: ws_hsplit_seed's 4-tile
+    fc3 pass, a mid core's float32 out two passes deep)."""
+    tw, T = _tile_bytes(wdtype), _TILE
+    b = (kt * 2 * h + h * ct) * tw + 2 * _SW * T                     # weights, gate
+    if role == "first":   # hidden one row deep (compute fills and drains it), c_0 one row, LN (c_5 dr rows), out, token
+        return b + h * T + kt * T + ln_bytes(kt) + (dr - 1) * kt * T + 4 * 2 * T + T
+    b += 2 * h * T + dx * kt * T + dp * ct * 2 * T                    # hidden, c_0 ring, float32 partial ring
+    return b + (4 * 2 * T * (1 + seed) if role == "mid" else 2 * ct * T)   # float32 out, or the bf16 row drained
+
+
+def _hs_plan(kt, h, ct, wdtype, seed=False):
+    """(dx, dp, dr): the c_0 and partial ring depths and the first core's raw x depth, in rows; 2 where it fits the
+    LayerNorm budget, else 1 (the first core's raw x read ahead goes first). None if nothing fits."""
+    budget = _ln_budget(t1=True)      # ws_hsplit is its own lever: T1's rule moves no other plan
+    for dr in (2, 1):
+        if _hs_role_bytes("first", kt, h, ct, wdtype, 1, 1, dr) <= budget:
+            break
+    else:
+        return None
+    for dx, dp in ((2, 2), (1, 2), (2, 1), (1, 1)):
+        if all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp, seed=seed) <= budget for r in ("mid", "last")):
+            return dx, dp, dr
+    return None
+
+
+def hsplit_eligible(x, parts, ln) -> bool:
+    """bf16 TILE interleaved DRAM x [..., C], a c -> c transition in 2..ncores equal hidden chunks of one weight dtype,
+    a LayerNorm (gamma, beta[, eps]) the prologue takes, and every role inside the budget."""
+    if len(parts) < 2 or ln is None or ln[1] is None or x.dtype != ttnn.bfloat16:
+        return False
+    if (x.layout != ttnn.TILE_LAYOUT or x.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+            or x.memory_config().buffer_type != ttnn.BufferType.DRAM):
+        return False
+    shapes = {(tuple(w12.shape), tuple(w3.shape), w12.dtype, w3.dtype) for w12, w3 in parts}
+    if len(shapes) != 1:
+        return False
+    w12, w3 = parts[0]
+    kt, ct, h = int(x.padded_shape[-1]) // 32, int(w3.shape[-1]) // 32, int(w3.shape[0]) // 32
+    # The single-chunk kernel's budget does not apply: each role holds one chunk, budgeted by `_hs_plan`.
+    if kt != ct or not _form_ok(x, w12, w3, ln=ln[:2], resid=x):
+        return False
+    from .tenstorrent import lever
+    g = x.device().compute_with_storage_grid_size()
+    return g.x * g.y >= len(parts) and _hs_plan(kt, h, ct, w12.dtype, lever("ws_hsplit_seed")) is not None
+
+
+def hs_layout(gx, gy, n, wmc=False):
+    """Logical (x, y) cores of `pair_swiglu_hsplit`: (groups, idle). Groups of n cores, core j holding chunk j. Raster
+    order by default. Under `wmc` the grid's first n * (gy // n) rows are bands of n rows, each column of a band one
+    group, so band b's row b * n + j holds chunk j on every core and takes it as one multicast; the remaining rows
+    group in raster order. Where that would lose a group, the raster layout."""
+    raster = [(cx, cy) for cy in range(gy) for cx in range(gx)]
+    total = len(raster) // n
+    if wmc and gy >= n:
+        nb = gy // n
+        tail = [(cx, cy) for cy in range(nb * n, gy) for cx in range(gx)]
+        groups = [[(cx, b * n + j) for j in range(n)] for b in range(nb) for cx in range(gx)]
+        groups += [tail[k * n:(k + 1) * n] for k in range(len(tail) // n)]
+        if len(groups) == total:
+            return groups, tail[len(tail) // n * n:]
+    return [raster[k * n:(k + 1) * n] for k in range(total)], raster[total * n:]
+
+
+def _hs_wmc_args(device, c, gx, n, nb):
+    """hs_reader.cpp's WS_HS_WMC args for logical core c: [1, 1, x0, y0, x1, y1, gx - 1] for the first core of a band
+    row (it reads the chunk and multicasts it along the row), [2, sender] for the row's other cores, [0] (read
+    alone) outside the bands. All seven long: the program cache holds every core of a kernel at its longest args."""
+    if c[1] >= nb * n or gx == 1:
+        return [0] * 7
+    phys = lambda x, y: device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))  # noqa: E731
+    s = phys(0, c[1])
+    if c[0]:
+        return [2, (s.x << 16) | s.y] + [0] * 5
+    e = phys(gx - 1, c[1])
+    return [1, 1, s.x, s.y, e.x, e.y, gx - 1]
+
+
+def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc=False, seed=False, defines=(),
+              rings=None, mmred=False):
+    import struct
+    n = len(parts)
+    wdtype = parts[0][0].dtype
+    dx, dp, dr = _hs_plan(kt, h, ct, wdtype, seed)
+    if rings is not None:   # attribution: deeper relay rings, same ops (perf/opendde_v2/hsplit2/attr.py --ring)
+        dx, dp = rings
+        assert all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp, seed=seed) <= _ln_budget(t1=True)
+                   for r in ("mid", "last")), f"rings {rings} over the L1 budget"
+    g = device.compute_with_storage_grid_size()
+    layout, idle = hs_layout(g.x, g.y, n, wmc)
+    groups = len(layout)
+    # Every band core must reach the multicast handshake: a group without rows returns early, so wmc needs rows for all.
+    wmc = wmc and mt >= groups and layout[0][1] == (0, 1)
+    nb = g.y // n if wmc else 0
+    cores = [ttnn.CoreCoord(cx, cy) for cy in range(g.y) for cx in range(g.x)]
+    per, extra = divmod(mt, groups)
+    noc = lambda c: (lambda p: (p.x << 16) | p.y)(device.worker_core_from_logical_core(c))  # noqa: E731
+    roles = {"first": [], "mid": [], "last": []}
+    args = {r: (ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()) for r in roles}   # reader, compute, writer
+    first = 0
+    for k in range(groups):
+        cnt = per + (k < extra)
+        grp = [ttnn.CoreCoord(*c) for c in layout[k]]
+        for j, c in enumerate(grp):
+            role = "first" if j == 0 else "last" if j == n - 1 else "mid"
+            roles[role].append(c)
+            prev = noc(grp[j - 1]) if j else 0
+            nxt = noc(grp[j + 1]) if j < n - 1 else 0
+            rd, cp, wr = args[role]
+            rd[c.x][c.y] = [first, cnt, j, prev, nxt] + (_hs_wmc_args(device, layout[k][j], g.x, n, nb) if wmc else [])
+            cp[c.x][c.y] = [first, cnt]
+            wr[c.x][c.y] = [first, cnt, nxt]
+        first += cnt
+    assert first == mt, (first, mt)
+    rd, cp, wr = args["mid"]
+    for c in [ttnn.CoreCoord(*c) for c in idle]:      # idle cores: the kernels return on count 0
+        roles["mid"].append(c)
+        rd[c.x][c.y] = [0, 0, 0, 0, 0] + ([0] * 7 if wmc else [])
+        cp[c.x][c.y] = [0, 0]
+        wr[c.x][c.y] = [0, 0, 0]
+    crs = {r: ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cs]) for r, cs in roles.items() if cs}
+    allc = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+
+    def cb(idx, tiles, dtype, where):
+        size = _tile_bytes(dtype)
+        fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=size)
+        return ttnn.CBDescriptor(total_size=tiles * size, core_ranges=where, format_descriptors=[fmt])
+
+    f32, b16 = ttnn.float32, ttnn.bfloat16
+    cbs = [cb(W12_CB, kt * 2 * h, wdtype, allc), cb(W3_CB, h * ct, wdtype, allc), cb(GATE_CB, 2 * _SW, b16, allc)]
+    fr = crs["first"]
+    cbs += [cb(X_CB, kt, b16, fr), cb(XRAW_CB, dr * kt, b16, fr), cb(GAMMA_CB, kt, b16, fr), cb(BETA_CB, kt, b16, fr),
+            cb(SCALER_CB, 1, b16, fr), cb(OUT_CB, 4, f32, fr), cb(_HS_TOK_CB, 1, b16, fr), cb(HID_CB, h, b16, fr)]
+    cbs += [cb(i, kt if m is None else m, f32, fr) for i, m in LN_F32_CBS]
+    for r in ("mid", "last"):
+        if r in crs:
+            cbs += [cb(HID_CB, 2 * h, b16, crs[r]), cb(X_CB, dx * kt, b16, crs[r]), cb(RES_CB, dp * ct, f32, crs[r]),
+                    cb(OUT_CB, 4 * (1 + seed), f32, crs[r]) if r == "mid" else cb(OUT_CB, 2 * ct, b16, crs[r])]
+    inv = struct.unpack("<I", struct.pack("<f", 1.0 / (32 * kt)))[0] >> 16
+    scaler = (inv << 16) | inv
+    eps_bits = struct.unpack("<I", struct.pack("<f", float(ln[2])))[0]
+    w12, w3 = parts[0]
+    acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
+    rct = [kt, ct, scaler, eps_bits, dx, h] + acc(x) + acc(w12) + acc(w3)
+    wct = [kt, ct, dx, dp] + acc(x)
+    src = lambda name: str(KERNEL_DIR / name)  # noqa: E731
+    path = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    base = ([] if not pack_silu else [("WS_PACK_SILU", "1")]) + list(defines)
+    # LN_FIDELITY: the prologue's multiplies at HiFi4 whatever the matmuls run at (ln_prologue.hpp); at HiFi2 the
+    # hsplit's update error vs float64 was 1.6x the separate ttnn.layer_norm's, at HiFi4 below it. The two row
+    # reductions run at HiFi2 (LN_RFID): their srcB is the 1/K scaler, a power of two, so the low passes add zero and
+    # the output is torch.equal at 256/512/1024 tokens, 3 % faster a call. LN_BLK 4 is the same ops in other dest slots.
+    # ws_hsplit_mmred (GATED) computes the two means as x @ a whole 1/K tile instead: another summation order.
+    cdefs = {"first": [("WS_LN", "1"), ("WS_RESID", "1"), ("WS_RES_X", "1"), ("WS_HS_FIRST", "1"), ("WS_HS_OUT32", "1"),
+                       ("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2"), ("LN_BLK", "4")]
+                      + ([("LN_MMRED", "1")] if mmred else []),
+             "mid": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1"), ("WS_HS_OUT32", "1")],
+             "last": [("WS_RESID", "1"), ("WS_RES32", "1"), ("WS_RES_NOCOPY", "1")]}
+    over = {k for k, _ in defines}   # a caller's define (attribution: LN_FIDELITY) replaces the role default
+    cdefs = {r: [d for d in v if d[0] not in over] for r, v in cdefs.items()}
+    if seed:   # the partial seeds fc3's dest (one fp32 copy), so fc3 runs four output tiles a pass and no SFPU add
+        for r in ("mid", "last"):
+            cdefs[r] = [d for d in cdefs[r] if d[0] != "WS_RES32"] + [("WS_HS_SEED", "1")]
+    kernels = []
+    for r, where in crs.items():
+        tag = [("WS_HS_" + r.upper(), "1")] + ([("WS_HS_WMC", "1")] if wmc else [])
+        tag += [d for d in defines if d[0] == "LN_MMRED"] + ([("LN_MMRED", "1")] if mmred else [])   # whole 1/K tile
+        rd, cp, wr = args[r]
+        rct_r = rct + (acc(ln[0]) + acc(ln[1]) if r == "first" else [])
+        kernels.append(ttnn.KernelDescriptor(
+            kernel_source=src("hs_reader.cpp"), source_type=path, core_ranges=where, compile_time_args=rct_r,
+            runtime_args=rd, common_runtime_args=[0] * (3 + 2 * n), defines=tag,
+            config=ttnn.ReaderConfigDescriptor()))
+        kernels.append(ttnn.KernelDescriptor(
+            kernel_source=src("hs_writer.cpp"), source_type=path, core_ranges=where, compile_time_args=wct,
+            runtime_args=wr, common_runtime_args=[0], defines=tag, config=ttnn.WriterConfigDescriptor()))
+        ccfg = ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True)
+        if r != "first":
+            modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
+            modes[RES_CB] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            ccfg.unpack_to_dest_mode = modes
+        kernels.append(ttnn.KernelDescriptor(
+            kernel_source=src("compute.cpp"), source_type=path, core_ranges=where,
+            compile_time_args=[kt, h, ct, silu_poly], runtime_args=cp, defines=cdefs[r] + base, config=ccfg))
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=allc, initial_value=0) for i in range(_HS_SEMS + 2 * wmc)]
+    return kernels, cbs, sems
+
+
+def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly=None, pack_silu=False, defines=(),
+                       rings=None):
+    """`x + fc3(silu(LN(x) w1) * (LN(x) w2))` over all hidden chunks `parts` (`weights`) as one program, written over x
+    and returned (x itself). `ln` = (gamma, beta, eps) as `pair_swiglu`'s. Check `hsplit_eligible` first.
+    The partial sums and the residual stay float32 until the one bf16 rounding at the end. `defines`: extra compute
+    defines for every role (the WS_NO_* phase drops of perf/opendde_v2/hsplit2/attr.py); no production call sets them.
+    `rings`: (dx, dp) relay ring depths in rows in place of `_hs_plan`'s (attribution only)."""
+    device = x.device()
+    xs = [int(d) for d in x.padded_shape]
+    mt = 1
+    for d in xs[:-1]:
+        mt *= d
+    mt //= 32
+    w12, w3 = parts[0]
+    kt, h, ct = xs[-1] // 32, int(w3.shape[0]) // 32, int(w3.shape[-1]) // 32
+    silu_poly = SILU_POLY if silu_poly is None else silu_poly
+    pack_silu = pack_silu and silu_poly in (1, 2)
+    from .tenstorrent import lever
+    wmc, seed, mmred = lever("ws_hsplit_wmc"), lever("ws_hsplit_seed"), lever("ws_hsplit_mmred")
+    key = ("hs", device.id(), tuple(xs), len(parts), h, ct, fidelity, w12.dtype, silu_poly, float(ln[2]), pack_silu, wmc,
+           seed, tuple(defines), rings, mmred)
+    if key not in _CACHE:
+        _CACHE[key] = _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_silu, wmc, seed,
+                                defines, rings, mmred)
+    kernels, cbs, sems = _CACHE[key]
+    waddr = [t.buffer_address() for pair in parts for t in pair]
+    for k in kernels[0::3]:
+        k.common_runtime_args = [x.buffer_address(), ln[0].buffer_address(), ln[1].buffer_address()] + waddr
+    for k in kernels[1::3]:
+        k.common_runtime_args = [x.buffer_address()]
+    pd = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
+    ttnn.generic_op([x] + [t for pair in parts for t in pair] + list(ln[:2]) + [x], pd)
+    return x

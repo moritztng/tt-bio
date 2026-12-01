@@ -90,8 +90,11 @@ def _packed_identity_scalar():
     return (0x3F80 << 16) | 0x3F80
 
 
+Q_BUFFER_FLOOR = 1
+
+
 def plan(q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split=None,
-         kv_buffer_factor=2, rows=None, boxes=None):
+         kv_buffer_factor=2, rows=None, boxes=None, streaming=False):
     """Everything the descriptor needs, derived exactly as the factory derives it.
 
     `boxes` (`box_split`) gives each core its own (batch, head, q chunk) ranges instead of the factored split.
@@ -139,12 +142,15 @@ def plan(q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split
     if boxes is not None:
         assert len(boxes) <= num_cores, (len(boxes), num_cores)
         q_per_core = max(b[5] - b[4] for b in boxes)
-    q_buffer_factor = 2 if q_per_core > 1 else 1
+    # Q_BUFFER_FLOOR = 2 (set by tt_bio.triatt_sdpa._Q_BUF2, an A/B switch) double-buffers Q even when a core has
+    # one q chunk per (batch, head): the core still iterates over many of those, and with room for one chunk the
+    # reader cannot fetch the next Q until the compute kernel pops this one, so every iteration opens on a wait.
+    q_buffer_factor = 2 if (q_per_core > 1 or Q_BUFFER_FLOOR > 1) else 1
 
     math_fidelity, math_approx, fp32_dest_acc, dst_full_sync = ckc
     dst_size = 4 if fp32_dest_acc else 8
     qk_in0_block_w = DHt
-    qk_sb_h, qk_sb_w = largest_subblock(Sq_chunk_t, Sk_chunk_t, dst_size)
+    qk_sb_h, qk_sb_w = largest_subblock(Sq_chunk_t, Sk_chunk_t, dst_size, max_h=1 if streaming else None)
     qk_in0_ns, qk_in1_ns = Sq_chunk_t // qk_sb_h, Sk_chunk_t // qk_sb_w
     qk_num_blocks = DHt // qk_in0_block_w
     out_in0_block_w = Sk_chunk_t
@@ -452,14 +458,23 @@ def _twin(src, orig, alt):
     return src.replace(orig, f"#ifdef QKV_FUSED_W\n{alt}\n#else\n{orig}\n#endif", 1)
 
 
+_BARRIER_ORIG = "    constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();"
+_BARRIER_ALT = ("#ifdef READER_BARRIER_T\n"
+                "    constexpr uint32_t barrier_threshold = READER_BARRIER_T;\n"
+                "#else\n"
+                "    constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();\n"
+                "#endif")
+
 # MASK_CHAIN (`build(mask_chain=True)`): a batch-broadcast mask is read from DRAM once per (head, q range) instead
 # of once per sample. The cores that walk the same heads and q chunks for different samples form a unicast chain on
 # the K/V chain's semaphores and coordinates (the K/V chain itself never fires: its batch is out of range): the first
 # reads each mask chunk and writes it into the next core's cb_mask_in at the same L1 address, which waits for it in
-# place of its own read. Same tiles, so the arithmetic is unchanged.
+# place of its own read. With MASK_MCAST (`build(mask_mcast=True)`), the samples of each span occupy one contiguous
+# strip on the grid and the injector multicasts each chunk to all receivers in one hop. Same tiles, same arithmetic.
 _MASK_READ_ORIG = ("                            uint32_t tile_idx = 0;\n"
                    "                            for (uint32_t row = 0; row < Sq_chunk_t; ++row) {")
-_MASK_READ_CHAIN = ("                            uint32_t tile_idx = 0;\n#ifdef MASK_CHAIN\n"
+_MASK_READ_CHAIN = ("                            uint32_t tile_idx = 0;\n#ifdef ABLATE_MASK_READ\n"
+                    "                            if (false)\n#elif defined(MASK_CHAIN)\n"
                     "                            if (is_chain_participant && !is_injector) {\n"
                     "                                noc_semaphore_set(receiver_semaphore_addr_ptr, INVALID);\n"
                     "                                noc_semaphore_inc(sender_semaphore_noc_addr, 1);\n"
@@ -468,7 +483,20 @@ _MASK_READ_CHAIN = ("                            uint32_t tile_idx = 0;\n#ifdef 
                     "                            for (uint32_t row = 0; row < Sq_chunk_t; ++row) {")
 _MASK_PUSH_ORIG = ("                            noc_async_read_barrier();\n"
                    "                            cb_push_back(cb_mask_in, mask_chunk_tiles);")
-_MASK_PUSH_CHAIN = ("                            noc_async_read_barrier();\n#ifdef MASK_CHAIN\n"
+_MASK_PUSH_CHAIN = ("                            noc_async_read_barrier();\n#if defined(MASK_CHAIN) && !defined(ABLATE_MASK_READ)\n"
+                    "#ifdef MASK_MCAST\n"
+                    "                            if (is_chain_participant && is_injector) {\n"
+                    "                                const uint32_t m0 = get_write_ptr(cb_mask_in);\n"
+                    "                                noc_semaphore_wait(sender_semaphore_addr_ptr, sender_wait_count);\n"
+                    "                                noc_semaphore_set(sender_semaphore_addr_ptr, 0);\n"
+                    "                                const uint64_t m_base = noc_index == 0\n"
+                    "                                    ? get_noc_multicast_addr(prev_physical_x, prev_physical_y, next_physical_x, next_physical_y, 0)\n"
+                    "                                    : get_noc_multicast_addr(next_physical_x, next_physical_y, prev_physical_x, prev_physical_y, 0);\n"
+                    "                                noc_async_write_multicast(m0, m_base | m0, mask_chunk_tiles * mask_tile_bytes, mcast_num_dests, true);\n"
+                    "                                noc_semaphore_set_multicast(valid_semaphore_addr, m_base | receiver_semaphore_l1_addr, mcast_num_dests);\n"
+                    "                                noc_async_write_barrier();\n"
+                    "                            }\n"
+                    "#else\n"
                     "                            if (is_chain_participant && !is_sink) {\n"
                     "                                const uint32_t m0 = get_write_ptr(cb_mask_in);\n"
                     "                                noc_semaphore_wait(sender_semaphore_addr_ptr, 1);\n"
@@ -477,38 +505,71 @@ _MASK_PUSH_CHAIN = ("                            noc_async_read_barrier();\n#ifd
                     "                                                mask_chunk_tiles * mask_tile_bytes);\n"
                     "                                noc_async_writes_flushed();\n"
                     "                                noc_semaphore_set_remote(valid_semaphore_addr, receiver_semaphore_noc_addr);\n"
-                    "                            }\n#endif\n"
+                    "                            }\n"
+                    "#endif\n#endif\n"
                     "                            cb_push_back(cb_mask_in, mask_chunk_tiles);")
 
 
-def qkv_fused_kernel_dir() -> Path:
+# KV_RESIDENT (`build(kv_resident=True)`): cb_k_in and cb_v_in hold a head's whole K and V (`k_num_chunks` chunks, so
+# the ring brings chunk c back to the address it was first written at) and the reader fetches them from DRAM on a
+# core's first q chunk of that head only. Every later q chunk pushes the pages the CB already holds; the compute
+# kernel only reads them. Same tiles in the same order, a head's K and V leave DRAM once a core instead of once a q chunk.
+_KV_READ_ORIG = tuple("                        if (should_receive) {\n"
+                      f"                            // Receive forwarded {x} chunk from previous core" for x in "KV")
+_KV_READ_RESIDENT = tuple("#ifdef KV_RESIDENT\n"
+                          "                        if (q_iter > 0) {\n"
+                          f"                            cb_reserve_back(cb_{x}_in, {x}_chunk_tiles);\n"
+                          f"                            cb_push_back(cb_{x}_in, {x}_chunk_tiles);\n"
+                          "                        } else\n#endif\n" + o for x, o in zip("kv", _KV_READ_ORIG))
+
+
+def qkv_fused_kernel_dir(frame=False) -> Path:
     """The wheel's SDPA reader and writer reading q, k and v straight out of one fused projection.
 
     `qkv_fused`: the tensor is `[B, 1, S, 3 * NH * DH]` (q heads, then k, then v, DH-wide each, the
     layout a fused qkv linear writes) and the output is written `[B, 1, S, NH * DH]`, the layout
     `nlp_concat_heads` gives. Only tile ADDRESSES change: head `n`'s chunk starts at column tile
     `n * DHt` of its row and every row skips the other heads' columns. The arithmetic is the stock
-    program's, so the result is bit-identical to create-heads, SDPA, concat-heads."""
+    program's, so the result is bit-identical to create-heads, SDPA, concat-heads.
+
+    `frame` (`build(atom_frame=...)`): q, k, v and the output are four `[B, 1, F, NH * DH]` frames,
+    and virtual head `n = h * AF_NB + i` is column tile `h * DHt`, rows starting at frame tile row `i`
+    (k, v: a `W`-row window) or `AF_LEAD_T + i` (q and the output: one tile row). That is
+    `kv_window`'s sliding windows read in place, with the head split and join of `qkv_fused`.
+    K and V rows are `AF_KV_W` tiles wide and V starts at column tile `AF_V_OFF_T`, so they may be
+    one `[K | V]` projection (`atom_kvcat`)."""
     common = (_kdir() / "dataflow/dataflow_common.hpp").read_text()
     for orig, alt in _QKV_ROW_SKIPS:
         assert common.count(orig) == 1, ("qkv_fused: the wheel's dataflow_common changed", orig)
+        if frame:                                        # K and V rows may be [K | V] (AF_KV_W wide)
+            alt = alt.replace("QKV_FUSED_W - DHT_FUSED; }", "(cb_id == 0 ? QKV_FUSED_W : AF_KV_W) - DHT_FUSED; }")
         common = common.replace(orig, alt, 1)
     rows = "(nb * QKV_ROWS_T + {r}) * QKV_FUSED_W"
+    kv_rows = "(nb * QKV_ROWS_T + {r}) * AF_KV_W"
     reader = (_kdir() / "dataflow/reader_interleaved.cpp").read_text()
-    for orig, alt in ((_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN)):
-        assert reader.count(orig) == 1, ("mask_chain: the wheel's reader changed", orig)
+    for orig, alt in ((_BARRIER_ORIG, _BARRIER_ALT), (_MASK_READ_ORIG, _MASK_READ_CHAIN), (_MASK_PUSH_ORIG, _MASK_PUSH_CHAIN),
+                      *zip(_KV_READ_ORIG, _KV_READ_RESIDENT)):
+        assert reader.count(orig) == 1, ("mask_chain / kv_resident: the wheel's reader changed", orig)
         reader = reader.replace(orig, alt, 1)
-    reader = _twin(reader, _Q_WINDOW_ORIG, "                    uint32_t q_read_tile_id = "
-                   + rows.format(r="read_offset + q_row_start_tile") + " + nq * DHt;")
-    reader = _twin(reader, _KV_WINDOW_ORIG[0], "                        const uint32_t k_start_tile_id = "
-                   + rows.format(r="kv_row_start_tile") + " + (NQH + k_head) * DHt;")
-    reader = _twin(reader, _KV_WINDOW_ORIG[1], "                        const uint32_t v_start_tile_id = "
-                   + rows.format(r="kv_row_start_tile") + " + (2 * NQH + v_head) * DHt;")
+    if frame:
+        q_id = rows.format(r="AF_LEAD_T + nq % AF_NB + read_offset + q_row_start_tile") + " + (nq / AF_NB) * DHt;"
+        k_id = kv_rows.format(r="k_head % AF_NB + kv_row_start_tile") + " + (k_head / AF_NB) * DHt;"
+        v_id = kv_rows.format(r="v_head % AF_NB + kv_row_start_tile") + " + AF_V_OFF_T + (v_head / AF_NB) * DHt;"
+        o_id = ("(nb * QKV_ROWS_T + AF_LEAD_T + nq % AF_NB + write_offset + out_row_start_tile) * OUT_FUSED_W"
+                " + (nq / AF_NB) * vDHt;")
+    else:
+        q_id = rows.format(r="read_offset + q_row_start_tile") + " + nq * DHt;"
+        k_id = rows.format(r="kv_row_start_tile") + " + (NQH + k_head) * DHt;"
+        v_id = rows.format(r="kv_row_start_tile") + " + (2 * NQH + v_head) * DHt;"
+        o_id = "(nb * QKV_ROWS_T + write_offset + out_row_start_tile) * OUT_FUSED_W + nq * vDHt;"
+    reader = _twin(reader, _Q_WINDOW_ORIG, "                    uint32_t q_read_tile_id = " + q_id)
+    reader = _twin(reader, _KV_WINDOW_ORIG[0], "                        const uint32_t k_start_tile_id = " + k_id)
+    reader = _twin(reader, _KV_WINDOW_ORIG[1], "                        const uint32_t v_start_tile_id = " + v_id)
     writer = _twin((_kdir() / "dataflow/writer_interleaved.cpp").read_text(), _OUT_ID_ORIG,
-                   "                    uint32_t out_tile_id = (nb * QKV_ROWS_T + write_offset + "
-                   "out_row_start_tile) * OUT_FUSED_W + nq * vDHt;")
+                   "                    uint32_t out_tile_id = " + o_id)
     import hashlib
-    d = (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tt_bio" / "sdpa_qkv_fused"
+    d = (Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "tt_bio"
+         / ("sdpa_atom_frame" if frame else "sdpa_qkv_fused")
          / hashlib.sha1((reader + writer + common).encode()).hexdigest()[:12])
     if not (d / "dataflow/writer_interleaved.cpp").exists():
         (d / "dataflow").mkdir(parents=True, exist_ok=True)
@@ -525,8 +586,12 @@ def box_split(B: int, H: int, Q: int, cores: int):
 
     The factored split (`plan`) hands every core the same box, so at 5 samples and 16 heads it fills 80 cores and
     leaves the rest of a 110-core grid idle. Here each (batch, head) is cut into runs of `t` q chunks and each batch's
-    remainders are grouped `t // r` heads a core, for the smallest `t` that fits the grid. A box is
-    `(b, b_end, h, h_end, q, q_end)`, the kernels' own runtime ranges, so each row's arithmetic is unchanged."""
+    remainders are grouped `t // r` heads a core, for the smallest `t` that fits the grid. When a regular grid of
+    (samples, heads, q chunks) cuboids leaves fewer units on the busiest core, that wins instead: at 5 x 16 x 8 on
+    Wormhole's 72 cores the runs above cannot split q (t starts at 9 > 8) and fall back to whole heads, 16 units a
+    core, where 5-sample x 1-head x 2-chunk cuboids give 10. A box is `(b, b_end, h, h_end, q, q_end)`, the kernels'
+    own runtime ranges, so each row's arithmetic is unchanged."""
+    best = None
     for t in range(max(1, -(-B * H * Q // cores)), H * Q + 1):
         if t >= Q:
             g = t // Q
@@ -538,8 +603,67 @@ def box_split(B: int, H: int, Q: int, cores: int):
                 g = t // r
                 boxes += [(b, b + 1, h, min(h + g, H), full * t, Q) for b in range(B) for h in range(0, H, g)]
         if len(boxes) <= cores:
-            return t, tuple(boxes)
-    return None
+            best = (t, tuple(boxes))
+            break
+    cub = min(((tb * th * tq, tb, th, tq) for tb in range(1, B + 1) for th in range(1, H + 1) for tq in range(1, Q + 1)
+               if -(-B // tb) * -(-H // th) * -(-Q // tq) <= cores), default=None)
+    if cub and (best is None or cub[0] < best[0]):
+        _, tb, th, tq = cub
+        best = (cub[0], tuple((b, min(b + tb, B), h, min(h + th, H), q, min(q + tq, Q))
+                              for b in range(0, B, tb) for h in range(0, H, th) for q in range(0, Q, tq)))
+    return best
+
+
+def _mcast_pack(boxes, gx: int, gy: int, device):
+    """Pack every multi-sample span sharing (b_cnt, h, h_end, q, q_end) into a disjoint 1D strip on the
+    (gx, gy) grid, verifying physical bounding-box exclusivity on `device`. Returns (placed_boxes, mcast_info)
+    or None if the grid cannot pack every span cleanly (caller falls back to unicast MASK_CHAIN)."""
+    groups = {}
+    for b in boxes:
+        groups.setdefault((b[1] - b[0],) + tuple(b[2:]), []).append(b)
+    multi = [g for g in groups.values() if len(g) > 1]
+    singles = [g[0] for g in groups.values() if len(g) == 1]
+    if not multi:
+        return None
+    L = len(multi[0])
+    if any(len(g) != L for g in multi) or L > max(gx, gy):
+        return None
+    slots = []
+    hx = (gx // L) * L
+    for y in range(gy):
+        for x0 in range(0, hx, L):
+            slots.append([y * gx + x0 + k for k in range(L)])
+    vy = (gy // L) * L
+    for x in range(hx, gx):
+        for y0 in range(0, vy, L):
+            slots.append([(y0 + k) * gx + x for k in range(L)])
+    if len(multi) > len(slots):
+        return None
+    phys = {i: device.worker_core_from_logical_core(ttnn.CoreCoord(i % gx, i // gx)) for i in range(gx * gy)}
+    placed = [None] * (gx * gy)
+    info = {}
+    used = set()
+    for grp, slot in zip(multi, slots):
+        inj = phys[slot[0]]
+        recs = [phys[ci] for ci in slot[1:]]
+        rx0, ry0 = min(c.x for c in recs), min(c.y for c in recs)
+        rx1, ry1 = max(c.x for c in recs), max(c.y for c in recs)
+        inside = {i for i, c in phys.items() if rx0 <= c.x <= rx1 and ry0 <= c.y <= ry1}
+        if inside != set(slot[1:]):
+            return None
+        placed[slot[0]] = grp[0]
+        info[slot[0]] = (True, rx0, ry0, rx1, ry1, L - 1)
+        used.add(slot[0])
+        for box, ci in zip(grp[1:], slot[1:]):
+            placed[ci] = box
+            info[ci] = (False, inj.x, inj.y, 0, 0, 0)
+            used.add(ci)
+    free = [i for i in range(gx * gy) if i not in used]
+    if len(singles) > len(free):
+        return None
+    for box, ci in zip(singles, free):
+        placed[ci] = box
+    return placed, info
 
 
 def plan_for_shape(seq, heads, head_dim, q_chunk, k_chunk, grid=(11, 10), split=None,
@@ -679,6 +803,8 @@ def note_l1_refusal(message: str) -> None:
 
 #: programs built with the K/V chain on (`build(kv_chain=True)` where the plan allows it)
 CHAIN_BUILDS = [0]
+#: `build(kv_resident=True)` calls: [whole-head K/V CBs fit L1 and the reader keeps them, did not fit]
+KV_RESIDENT_BUILDS = [0, 0]
 
 
 def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale,
@@ -686,7 +812,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
           split=None, kv_buffer_factor=2, fuse_qkv=None, gate=None, im_dtype=None,
           out_im_dtype=None, stats_dtype=None, kv_window=None, qkv_fused=None, css=None,
           keypad=None, merged_out=False, rows=None, kv_chain=False, boxes=None,
-          mask_chain=False, pv_l1acc=False):
+          mask_chain=False, mask_mcast=False, pv_l1acc=False, atom_frame=None, mask_preload=False,
+          streaming=False, linear_work=False, kv_resident=False):
     """The ProgramDescriptor for the fold's SDPA call.
 
     `rows` is the real sequence length when q, k and v are head-pitched `[B, H, rows + 32, DH]`
@@ -701,6 +828,9 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     that walk the same heads and q chunks for other samples (`_MASK_READ_CHAIN`); the qkv_fused reader
     only, and not with `kv_chain`.
 
+    `kv_resident` keeps a head's K and V in L1 over the q chunks a core runs for it (`_KV_READ_RESIDENT`): the
+    qkv_fused reader only, not with `kv_chain`, and only where the whole-head CBs fit L1 (the stock program otherwise).
+
     `mask_cb_tiles` overrides the size of `cb_mask_in` (K2 makes it the whole head's grid instead of
     a double-buffered chunk; at the shipped config those are the same 256 tiles). `kernel_dir` swaps
     in patched kernel sources. With both left alone this is the wheel's own program.
@@ -710,9 +840,20 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     that multiply as its own program. Head-major and DHt == 1, so gate tile i is output tile i.
 
     `pv_l1acc` runs the compute kernel of `pv_l1acc_kernel_dir` (not with `css`, which patches its own).
+    `mask_preload` runs tt_bio's own compute kernel (`kernels/triatt_sdpa`, the wheel's plus guarded blocks) with
+    `QK_MASK_PRELOAD`: each k chunk's mask tiles are copied into the dest the QK matmul then accumulates onto, and
+    the separate mask-add pass over the packed scores (two unpacks, an add, a pack) does not run. The scores are
+    rounded to the score CB once instead of twice. "kernel" compiles that kernel without the define (a probe's
+    control: same arithmetic as the wheel's).
 
     `css` is `(lists, counts)` from `css_lists` (lists on device, ROW_MAJOR uint32): q chunk i visits
     only the key chunks its row lists (`css_kernel_dir`).
+
+    `atom_frame` is `(nb, W, lead, NH)`: q, k, v and `out` are `[B, 1, F, NH * DH]` frames (a projection
+    over the whole key frame, F rows; k and v may instead be one `[B, 1, F, 2 * NH * DH]` [K | V] frame) and the attention runs as `kv_window=(nb, W, lead, 32)` on their
+    head-split forms, writing the merged `out` rows `lead .. lead + 32 * nb` (the other rows are not
+    touched). Addresses only (`qkv_fused_kernel_dir(frame=True)`), so it is bit-identical to building
+    the head-split frames and concatenating the heads back.
 
     `qkv_fused` is the head count NH: `q` is a fused `[B, 1, S, 3*NH*DH]` projection (`k` and `v`
     are the same tensor) and `out` is `[B, 1, S, NH*DH]` (`qkv_fused_kernel_dir`).
@@ -735,13 +876,31 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     if qkv_fused is not None:
         assert kv_window is None and fuse_qkv is None and gate is None
         B_, one, S_, W_ = (int(d) for d in q.padded_shape)
-        DH_ = W_ // (3 * qkv_fused)
-        assert one == 1 and W_ == 3 * qkv_fused * DH_ and DH_ % TILE == 0, (q.shape, qkv_fused)
+        # DH from the output row: the fused row may carry columns after q|k|v (apb_qkvg's gate); the
+        # reader steps rows by the tensor width (QKV_FUSED_W), so only the head width is needed here.
+        DH_ = int(out.padded_shape[-1]) // qkv_fused
+        assert one == 1 and W_ >= 3 * qkv_fused * DH_ and DH_ % TILE == 0, (q.shape, qkv_fused)
         assert [int(d) for d in out.padded_shape] == [B_, 1, S_, qkv_fused * DH_], (out.shape, q.shape)
         q_fused, out_fused = q, out
         q = kp = vp = _ShapeOnly([B_, qkv_fused, S_, DH_], q.dtype)
         out = _ShapeOnly([B_, qkv_fused, S_, DH_], out.dtype)
         kernel_dir = kernel_dir or qkv_fused_kernel_dir()
+    if atom_frame is not None:
+        assert not (kv_window or qkv_fused or fuse_qkv or gate or merged_out or css or keypad or rows)
+        nbw, W, lead, NH = atom_frame
+        B_, one, F_, C_ = (int(d) for d in q.padded_shape)
+        DH_ = C_ // NH
+        assert one == 1 and C_ == NH * DH_ and DH_ % TILE == 0 and F_ % TILE == 0 and W % TILE == 0, (q.shape, atom_frame)
+        # k and v are two frames, or the same [K | V] frame twice (`atom_kvcat`).
+        kvcat = k is v and int(k.padded_shape[-1]) == 2 * C_
+        kv_shape = [B_, 1, F_, 2 * C_ if kvcat else C_]
+        assert all([int(d) for d in t.padded_shape] == [B_, 1, F_, C_] for t in (q, out)), (q.shape, out.shape)
+        assert all([int(d) for d in t.padded_shape] == kv_shape for t in (k, v)), (k.shape, v.shape)
+        assert lead % TILE == 0 and lead + nbw * TILE <= F_ and (nbw - 1) * TILE + W <= F_, (q.shape, atom_frame)
+        af_real = (q, k, v, out)
+        q, out = _ShapeOnly([B_, NH * nbw, TILE, DH_], q.dtype), _ShapeOnly([B_, NH * nbw, TILE, DH_], out.dtype)
+        kp, vp = _ShapeOnly([B_, NH * nbw, W, DH_], k.dtype), _ShapeOnly([B_, NH * nbw, W, DH_], v.dtype)
+        kernel_dir = kernel_dir or qkv_fused_kernel_dir(frame=True)
     if kv_window is not None:
         # `kv_window` is `(nb, W)`: k and v are FRAMES [B, NKH, F, DH], and the attention runs as if
         # K/V were [B, NKH * nb, W, DH] with head h * nb + i = frame head h, rows i*32 .. i*32 + W.
@@ -764,7 +923,16 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     if rows is not None:
         assert not (merged_out or qkv_fused or kv_window or fuse_qkv or gate or css or keypad), "plain reads only"
     p = plan(q, kp, vp, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split,
-             kv_buffer_factor, rows, boxes)
+             kv_buffer_factor, rows, boxes, streaming=streaming)
+    if kv_resident:
+        assert qkv_fused is not None and not (kv_chain or streaming), "kv_resident: the qkv_fused reader, no K/V chain"
+        whole = plan(q, kp, vp, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split, p["k_num_chunks"],
+                     rows, boxes)
+        kv_resident = cb_fits_l1(whole, q_dtype=q.dtype, k_dtype=kp.dtype, v_dtype=vp.dtype, mask_dtype=mask.dtype,
+                                 out_dtype=out.dtype, mask_cb_tiles=mask_cb_tiles, im_dtype=im_dtype,
+                                 out_im_dtype=out_im_dtype, stats_dtype=stats_dtype, one_k_trim=True)
+        p = whole if kv_resident else p
+        KV_RESIDENT_BUILDS[0 if kv_resident else 1] += 1
     if css is not None:
         assert kv_window is None and qkv_fused is None and fuse_qkv is None and gate is None
         css_w = css_width(p["k_num_chunks"])
@@ -775,6 +943,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         q = q_frame
     if qkv_fused is not None:
         q, kp, vp, out = q_fused, q_fused, q_fused, out_fused
+    if atom_frame is not None:
+        q, kp, vp, out = af_real
     if out_merged is not None:
         out = out_merged
     gx, gy, num_cores = p["gx"], p["gy"], p["num_cores"]
@@ -894,7 +1064,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         _f32_bits(p["scale"]),
         0,                                   # sliding_window_size
         0,                                   # use_attention_sink
-        0,                                   # use_streaming_compute
+        int(streaming),                      # use_streaming_compute
         p["valid_Skt"],
         int(_uniform_dataformat(q, k, v, out, mask)),
     ] + acc(out)
@@ -928,6 +1098,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         # kernel's other granularities use.
         defines["GATE_GRANULARITY"] = str(
             valid_granularity(p["Sq_chunk_t"], max(p["dst_size"] // 2, 1)))
+    if mask_preload and mask_preload != "kernel":
+        defines["QK_MASK_PRELOAD"] = "1"
     if im_dtype not in (None, ttnn.bfloat16):
         # The block row-max LLK streams the score tiles at bf16's tile stride (its own header says
         # the operand must be bfloat16_b), so a narrower score CB takes the per-tile reduce.
@@ -941,6 +1113,13 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         defines.update(QKV_FUSED_W=str(int(q.padded_shape[-1]) // TILE), DHT_FUSED=str(p["DHt"]),
                        OUT_FUSED_W=str(int(out.padded_shape[-1]) // TILE),
                        QKV_ROWS_T=str(int(q.padded_shape[2]) // TILE))
+    if atom_frame is not None:
+        defines.update(QKV_FUSED_W=str(int(q.padded_shape[-1]) // TILE), DHT_FUSED=str(p["DHt"]),
+                       OUT_FUSED_W=str(int(out.padded_shape[-1]) // TILE),
+                       QKV_ROWS_T=str(int(q.padded_shape[2]) // TILE),
+                       AF_NB=str(atom_frame[0]), AF_LEAD_T=str(atom_frame[2] // TILE),
+                       AF_KV_W=str(int(kp.padded_shape[-1]) // TILE),
+                       AF_V_OFF_T=str(C_ // TILE if kvcat else 0))
     if out_merged is not None:
         # QKV_FUSED_W = DHT_FUSED leaves every read-side skip of the twin at zero; only the writer moves.
         defines.update(QKV_FUSED_W=str(p["DHt"]), DHT_FUSED=str(p["DHt"]),
@@ -956,18 +1135,29 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         assert fuse_qkv is None and gate is None and css is None
         defines.update(KEYPAD="1", KEYPAD_ACC=str(kp_acc), KEYPAD_ADDR_ARG="31", KEYPAD_CB=str(CB_CSS),
                        KEYPAD_W=str(kp_w))
+    if kv_resident:
+        defines["KV_RESIDENT"] = "1"
     if defines_extra:
         defines.update({str(a): str(b) for a, b in dict(defines_extra).items()})
-    chained = bool(kv_chain and boxes is None and p["q_pf"] > 1 and p["nh_per_core"] == 1 and p["q_per_core"] == 1
+    if linear_work:
+        assert boxes is None and fuse_qkv is None and css is None and keypad is None and gate is None and not mask_chain
+        assert p["bcast_batch"] and p["NKH"] == p["NQH"] and p["NVH"] == p["NQH"]
+        assert p["q_per_core"] == 1 and p["q_num_chunks"] <= num_cores
+        defines["TRIATT_LINEAR_WORK"] = "1"
+    chained = bool(kv_chain and boxes is None and p["q_pf"] > 1
+                   and (linear_work or p["nh_per_core"] == 1) and p["q_per_core"] == 1
                    and fuse_qkv is None and css is None and keypad is None)
-    used = p["batch_pf"] * p["nh_pf"] * p["q_pf"]
+    lin_chains = (num_cores // p["q_pf"]) if linear_work else 0
+    lin_total = (p["B"] * p["NQH"]) if linear_work else 0
+    used = (lin_chains * p["q_pf"]) if linear_work else (p["batch_pf"] * p["nh_pf"] * p["q_pf"])
     if chained:
         defines["KV_CHAIN_EVERY_BATCH"] = "1"
         CHAIN_BUILDS[0] += 1
     links = {}
+    mcast_info = {}
     if mask_chain and qkv_fused is not None and p["bcast_batch"] and not chained:
         # core -> (position, chain); a chain is the cores with one (head, q) range and one sample count
-        spans = {}
+        raw_boxes = []
         for i in range(num_cores):
             b = boxes[i] if boxes is not None and i < len(boxes) else None
             if boxes is None and i < used:
@@ -978,12 +1168,27 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
                 b = (b[0], b[1], b[2], min(b[2] + p["nh_per_core"], p["NQH"]),
                      b[4], min(b[4] + p["q_per_core"], p["q_num_chunks"]))
             if b and b[0] < b[1] and b[2] < b[3] and b[4] < b[5]:
-                spans.setdefault((b[1] - b[0],) + tuple(b[2:]), []).append(i)
-        for chain in spans.values():
-            for pos, i in enumerate(chain):
-                links[i] = (pos, chain)
-        if any(len(c) > 1 for c in spans.values()):
+                raw_boxes.append((i, b))
+        packed = _mcast_pack([b for _, b in raw_boxes], gx, gy, device) if mask_mcast else None
+        if packed is not None:
+            empty = (p["B"], p["B"], p["NQH"], p["NQH"], 0, 0)
+            placed, mcast_info = packed
+            boxes = tuple(b if b is not None else empty for b in placed)
+            reader_ct[30] = 1
             defines["MASK_CHAIN"] = "1"
+            defines["MASK_MCAST"] = "1"
+            if mask.dtype == ttnn.bfloat16 and "READER_BARRIER_T" not in defines:
+                # Match fp32's 8 KB DRAM burst cadence (2 * 4 KB = 4 * 2 KB); beats bar=2 at all 3 OpenDDE v2 sizes.
+                defines["READER_BARRIER_T"] = "4"
+        else:
+            spans = {}
+            for i, b in raw_boxes:
+                spans.setdefault((b[1] - b[0],) + tuple(b[2:]), []).append(i)
+            for chain in spans.values():
+                for pos, i in enumerate(chain):
+                    links[i] = (pos, chain)
+            if any(len(c) > 1 for c in spans.values()):
+                defines["MASK_CHAIN"] = "1"
     dlist = sorted(defines.items())
 
     kd = kernel_dir or _kdir()
@@ -1002,6 +1207,10 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     if pv_l1acc:
         assert css is None, "pv_l1acc and css both patch the compute kernel"
         compute_src = str(pv_l1acc_kernel_dir() / "compute/sdpa.cpp")
+    if mask_preload:
+        assert css is None and not pv_l1acc, "mask_preload runs tt_bio's own compute kernel"
+        assert not (streaming or linear_work), "mask_preload is not built with streaming or the pack grid"
+        compute_src = str(Path(__file__).resolve().parent / "kernels/triatt_sdpa/compute/sdpa.cpp")
 
     q_a, k_a, v_a = q.buffer_address(), k.buffer_address(), v.buffer_address()
     m_a, o_a = mask.buffer_address(), out.buffer_address()
@@ -1014,9 +1223,13 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
 
     kp_tail = [] if keypad is None else [keypad.buffer_address()]
 
-    def chain_args(i, lb, ln, lq, lqe):
+    def chain_args(i, lb, lbe, ln, lq, lqe):
         # reader_interleaved.cpp chain block: participant, injector, sink, batch, head, q start, q count,
         # prev x, y, next x, y, next core's q chunks, mcast dests, mcast wait (unicast: mcast_enabled 0)
+        if i in mcast_info:
+            is_inj, x0, y0, x1, y1, nd = mcast_info[i]
+            return [1, int(is_inj), int(not is_inj), 0xFFFFFFFF, 0xFFFFFFFF, 0, 0,
+                    x0, y0, x1, y1, 0, nd, nd]
         if i in links and len(links[i][1]) > 1:
             # the K/V chain's batch and head are out of range, so only the mask moves
             pos, chain = links[i]
@@ -1025,7 +1238,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
                    if pos < len(chain) - 1 else None)
             return [1, int(pos == 0), int(pos == len(chain) - 1), 0xFFFFFFFF, 0xFFFFFFFF, 0, 0,
                     prv.x if prv else 0, prv.y if prv else 0, nxt.x if nxt else 0, nxt.y if nxt else 0, 0, 0, 0]
-        if not chained or i >= used or lb >= p["B"] or lq >= lqe:
+        if not chained or i >= used or lb >= lbe or lq >= lqe:
             return [0] * 14
         pos, last = i % p["q_pf"], p["q_pf"] - 1
         prv = device.worker_core_from_logical_core(ttnn.CoreCoord((i - 1) % gx, (i - 1) // gx)) if pos else None
@@ -1037,17 +1250,26 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     rr, wr, cr = [], [], []
     for i in range(num_cores):
         core = ttnn.CoreCoord(i % gx, i // gx)
-        lb = min((i // (p["nh_pf"] * p["q_pf"])) * p["batch_per_core"], p["B"])
-        lbe = min(lb + p["batch_per_core"], p["B"])
-        ln = min(((i // p["q_pf"]) % p["nh_pf"]) * p["nh_per_core"], p["NQH"])
-        lne = min(ln + p["nh_per_core"], p["NQH"])
-        lq = min((i % p["q_pf"]) * p["q_per_core"], p["q_num_chunks"])
-        lqe = min(lq + p["q_per_core"], p["q_num_chunks"])
-        if boxes is not None:
-            lb, lbe, ln, lne, lq, lqe = boxes[i] if i < len(boxes) else (p["B"],) * 2 + (p["NQH"],) * 2 + (0, 0)
+        if linear_work:
+            c, q_idx = divmod(i, p["q_pf"])
+            if c < lin_chains:
+                u0 = (c * lin_total) // lin_chains
+                u1 = ((c + 1) * lin_total) // lin_chains
+                lb, lbe, ln, lne, lq, lqe = (u0, u1, 0, 1, q_idx, q_idx + 1) if u0 < u1 else (0, 0, 0, 0, 0, 0)
+            else:
+                lb, lbe, ln, lne, lq, lqe = 0, 0, 0, 0, 0, 0
+        else:
+            lb = min((i // (p["nh_pf"] * p["q_pf"])) * p["batch_per_core"], p["B"])
+            lbe = min(lb + p["batch_per_core"], p["B"])
+            ln = min(((i // p["q_pf"]) % p["nh_pf"]) * p["nh_per_core"], p["NQH"])
+            lne = min(ln + p["nh_per_core"], p["NQH"])
+            lq = min((i % p["q_pf"]) * p["q_per_core"], p["q_num_chunks"])
+            lqe = min(lq + p["q_per_core"], p["q_num_chunks"])
+            if boxes is not None:
+                lb, lbe, ln, lne, lq, lqe = boxes[i] if i < len(boxes) else (p["B"],) * 2 + (p["NQH"],) * 2 + (0, 0)
         # num_phases=1, chunked_q_chunk_offset=0, read/write_offset=0 (:807-809)
         rr.append((core, [q_a, k_a, v_a, m_a, 0, 0, 0, i, lb, lbe, ln, lne, lq, lqe, 1, 0, 0]
-                   + chain_args(i, lb, ln, lq, lqe)    # chain metadata, no-chain zeros unless kv_chain
+                   + chain_args(i, lb, lbe, ln, lq, lqe)    # chain metadata, no-chain zeros unless kv_chain
                    + ([] if fuse_qkv is None else [x_a, w_a])
                    + ([] if gate is None else [g_a]) + css_tail[0] + kp_tail))
         wr.append((core, [o_a, i, lb, lbe, ln, lne, lq, lqe, 1, 0, 0, 0]))
@@ -1133,8 +1355,14 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            os.environ.get("TT_BIO_SDPA_ADD_GRANULARITY"),
            str(kw.get("im_dtype")), str(kw.get("out_im_dtype")), str(kw.get("stats_dtype")),
            kw.get("kv_window"), kw.get("qkv_fused"), kw.get("css") is not None, bool(kw.get("merged_out")),
+           kw.get("atom_frame"),
            kw.get("rows"), bool(kw.get("kv_chain")), kw.get("boxes"), bool(kw.get("mask_chain")),
-           bool(kw.get("pv_l1acc")),
+           bool(kw.get("mask_mcast")), bool(kw.get("kv_resident")),
+           bool(kw.get("pv_l1acc")), kw.get("mask_preload") or False,   # True and "kernel" build different defines
+           bool(kw.get("streaming")),
+           bool(kw.get("linear_work")),
+           # compiled in as EXP_APPROX_MODE: without it a same-shape approx call gets the exact program, or the reverse
+           bool(kw.get("exp_approx_mode")),
            None if kw.get("keypad") is None else str(kw["keypad"].padded_shape))
     e = _CACHE.get(key)
     if e is None:

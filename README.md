@@ -948,7 +948,7 @@ Model-specific options are labelled below.
 | `--msa_db_path` | auto-detect | Path to local ColabFold database (`~/.boltz/msa_db` if present), e.g. `--msa_db_path /data/colabfold_db` |
 | `--msa_dir` | `<out_dir>/msa` | MSA cache directory. Point it at a shared persistent path to reuse `{seq_hash}.a3m` across runs |
 | `--msa_cache_only` | `False` | Treat `--msa_dir` as the only MSA source: never search, and fail rather than quietly fold a chain single-sequence |
-| `--use_envdb` | `False` | Also search environmental database |
+| `--use_envdb` / `--no_use_envdb` | the model's upstream (off for most) | Also search the ColabFold environmental database. Those MSAs are cached under `<msa_dir>/env`, so they never stand in for a plain search |
 | `--use_msa_server` | auto | Use ColabFold API for MSA (auto-enabled when no local DB is found) |
 | `--single_sequence` | `False` | Fold without an MSA (Boltz-2/Protenix-v1/Protenix-v2/OpenFold3/OpenDDE) |
 | `--msa_server_url` | `https://api.colabfold.com` | MSA server URL |

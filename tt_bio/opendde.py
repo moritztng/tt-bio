@@ -20,8 +20,9 @@ import ttnn
 from .protenix import (NORMAL_LEVERS as _FAMILY_NORMAL, BRES_NORMAL, T1_PSIG, T2_TAIL, TRIATT_K1, TRIATT_LN, TRIATT_LN_B8_FAST,
                        WS_CHAIN, WS_FAST, _KeyedWeights)
 from . import hostlane
-from .envflags import env_flag
 from .opendde_data import STRUCTURAL_TOKEN_ROLES
+from .confidence_export import DISTOGRAM_GRID
+from . import page_copy as _page_copy
 from .token_axis import bounded_rows as _group_rows
 from . import tenstorrent as _T
 from .tenstorrent import _acc_concat, concat_host_bytes, dram_peak, get_device, under_levers
@@ -36,6 +37,27 @@ _BASE = (STRUCTURAL_TOKEN_ROLES["dna_base"], STRUCTURAL_TOKEN_ROLES["rna_base"])
 # Keep the OpenDDE trunk->structural z_trunk host copy in the bf16 the device held instead of
 # upcasting it to fp32 that both consumers immediately undo. Bit-exact; ON by default.
 _SEAM_BF16 = True
+
+
+
+def _padded_group_order(key: torch.Tensor, tile: int):
+    """Rows grouped by `key` (stable), each group padded to `_group_rows(count, tile)` rows
+    (a multiple of `tile` from a bounded set of widths).
+
+    Returns (uniq, starts, padded, gather, inv): group g holds rows starts[g]:starts[g]+padded[g]
+    of the grouped order, `gather[p]` is the source row of grouped row p (padding rows read row 0)
+    and `inv[i]` is the grouped row of source row i, so `grouped[inv] == source`."""
+    perm = torch.argsort(key, stable=True)
+    uniq, counts = torch.unique_consecutive(key.index_select(0, perm), return_counts=True)
+    padded = torch.tensor([_group_rows(c, tile) for c in counts.tolist()], dtype=torch.int64)
+    starts = torch.cumsum(padded, 0) - padded
+    slot = (torch.arange(perm.numel()) - torch.repeat_interleave(torch.cumsum(counts, 0) - counts, counts)
+            + torch.repeat_interleave(starts, counts))
+    gather = torch.zeros(int(padded.sum()), dtype=torch.int64)
+    gather[slot] = perm
+    inv = torch.empty_like(perm)
+    inv[perm] = slot
+    return uniq, starts, padded, gather, inv
 
 
 class StructuralTokenExpander(_KeyedWeights):
@@ -236,15 +258,16 @@ class StructuralTokenExpander(_KeyedWeights):
         role-pair grouping is a device gather by the host-computed permutation,
         each group is one device matmul, then scattered back via a second
         device gather -- numerically identical to OpenDDE's per-(role_i,role_j)
-        masked projection, reordered. Bit-exact vs the old host gather +
-        per-group upload: both gathers move the same bf16 values.
+        masked projection, reordered.
 
-        Each group's row count is a property of the protein, and a matmul compiles
-        its kernels per row count, so an unrounded count compiles ~37 new matmul
-        programs for every protein the host has not folded before (~6-10 s of a
-        fold on WH). Each group therefore runs at _group_rows(count), a bounded
-        set of widths; its extra rows are the next group's rows or a gathered tail
-        and are dropped. Rows of a matmul are independent, so this is exact."""
+        Each group owns a tile-aligned run of the sorted rows, its count rounded up to
+        `_group_rows(count)` (a multiple of 32 from a bounded set of widths), the padding
+        rows gathering row 0 and never read back. Whole tiles let each group's output be
+        written into one preallocated tensor by `page_copy` (a ttnn.concat of the ~49
+        row-major group outputs hung Wormhole on the all-features job), and the bounded
+        widths keep a matmul from compiling new kernels for every new protein (~37
+        programs, ~6-10 s of a fold on WH, at the raw counts). A matmul row depends on
+        its own row alone, so the values are unchanged."""
         clen = row_index.numel()
         Ns = role.shape[0]
         C = self.c_z
@@ -253,36 +276,25 @@ class StructuralTokenExpander(_KeyedWeights):
         role_j = role[None, :].expand(clen, Ns).reshape(-1)
         pidx = role_i * self.n_roles + role_j
 
-        perm = torch.argsort(pidx, stable=True)
-        inv = torch.empty_like(perm)
-        inv[perm] = torch.arange(perm.numel())
-        uniq, counts = torch.unique_consecutive(pidx.index_select(0, perm), return_counts=True)
-        counts = counts.tolist()
-        starts = [0]
-        for c in counts[:-1]:
-            starts.append(starts[-1] + c)
-        tail = max(o + _group_rows(c) for o, c in zip(starts, counts)) - perm.numel()
+        uniq, starts, padded, gather, inv = _padded_group_order(pidx, _page_copy.TILE)
+        P = int(padded.sum())
 
         dev = get_device()
-        gather = torch.cat([perm, perm.new_zeros(tail)]) if tail else perm
         sorted_dev = ttnn.embedding(
             ttnn.from_torch(gather.reshape(1, -1).to(torch.int32),
                             layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, dtype=ttnn.uint32),
-            z_chunk_dev, layout=ttnn.ROW_MAJOR_LAYOUT,
+            z_chunk_dev, layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        sorted_dev = ttnn.reshape(sorted_dev, (gather.numel(), C))
+        sorted_dev = ttnn.reshape(sorted_dev, (1, 1, P, C))
 
-        pieces = []
-        off = 0
-        for g, c in zip(uniq.tolist(), counts):
-            seg = ttnn.to_layout(ttnn.slice(sorted_dev, [off, 0], [off + _group_rows(c), C]),
-                                 ttnn.TILE_LAYOUT)
-            out = ttnn.to_layout(self._lin(seg, "pair_block_proj.%d.weight" % g),
-                                 ttnn.ROW_MAJOR_LAYOUT)
-            pieces.append(ttnn.slice(out, [0, 0], [c, C]))
-            off += c
+        sorted_delta = ttnn.empty((1, 1, P, C), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+        for g, off, c in zip(uniq.tolist(), starts.tolist(), padded.tolist()):
+            out = self._lin(ttnn.slice(sorted_dev, [0, 0, off, 0], [1, 1, off + c, C]),
+                            "pair_block_proj.%d.weight" % g)
+            _page_copy.write_cols(sorted_delta, out, off)
+            ttnn.deallocate(out)
         ttnn.deallocate(sorted_dev)
-        sorted_delta = pieces[0] if len(pieces) == 1 else ttnn.concat(pieces, dim=0)
+        sorted_delta = ttnn.to_layout(ttnn.reshape(sorted_delta, (P, C)), ttnn.ROW_MAJOR_LAYOUT)
 
         inv_idx = ttnn.from_torch(inv.reshape(1, -1).to(torch.int32),
                                   layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
@@ -402,6 +414,24 @@ OPENDDE_CONFIG = dict(
 )
 
 
+def opendde_config(state_dict):
+    """The widths and head counts of an OpenDDE-family checkpoint, read off its weights.
+
+    OPENDDE_CONFIG is what opendde.pt reads as. Wider checkpoints of the same graph change
+    c_s, c_z and the head counts that follow from them; reading them here means a width the
+    caller passes can never disagree with the weights it passes alongside."""
+    sinit = state_dict["linear_no_bias_sinit.weight"]
+    rb0 = "structural_token_refiner.blocks.0."
+    return dict(
+        OPENDDE_CONFIG,
+        c_s=int(sinit.shape[0]), c_s_inputs=int(sinit.shape[1]),
+        c_z=int(state_dict["layernorm_z_cycle.weight"].shape[0]),
+        pairformer_tri_heads=int(state_dict["pairformer_stack.blocks.0.tri_att_start.linear.weight"].shape[0]),
+        refiner_tri_heads=int(state_dict[rb0 + "tri_att_start.linear.weight"].shape[0]),
+        refiner_att_heads=int(state_dict[rb0 + "attention_pair_bias.linear_nobias_z.weight"].shape[0]),
+    )
+
+
 def load_opendde_checkpoint(path=None, *, abag=False):
     """Load an OpenDDE checkpoint to a flat ``{name: tensor}`` state_dict (``module.``
     prefix stripped, untrusted weights read with ``weights_only=True``). ``path=None``
@@ -424,19 +454,26 @@ def route_opendde_weights(state_dict):
         (the names match ``StructuralTokenExpander``'s consumed keys 1:1).
       - ``refiner``  : ``structural_token_refiner.*`` -> N x ``remap_pairformer_block``
         (the reused Protenix-v2 pairformer-block remap; the refiner IS a PairformerStack).
+      - ``constraint``: ``constraint_embedder.*`` (prefix stripped), empty on checkpoints
+        without a constraint embedder.
+      - ``design_condition_embedder.*`` is dropped: upstream builds it for training only, and
+        inference never reads it.
       - ``shared``   : everything else -> the Protenix-v2-family graph, keys byte-identical
         to protenix-v2.pt, so it feeds the existing ``protenix.Protenix`` stack unchanged.
 
-    Returns ``dict(expander=..., refiner=..., refiner_blocks=int, shared=...)``.
+    Returns ``dict(expander=..., refiner=..., refiner_blocks=int, constraint=..., shared=...)``.
     """
     import re
     import tt_bio.protenix_weights as PW
-    EP, RP = "structural_token_expander.", "structural_token_refiner."
+    EP, RP, CP = "structural_token_expander.", "structural_token_refiner.", "constraint_embedder."
+    TRAINING_ONLY = "design_condition_embedder."
+    state_dict = {k: v for k, v in state_dict.items() if not k.startswith(TRAINING_ONLY)}
     exp = {k[len(EP):]: v for k, v in state_dict.items() if k.startswith(EP)}
     ref_raw = {k: v for k, v in state_dict.items() if k.startswith(RP)}
+    con = {k[len(CP):]: v for k, v in state_dict.items() if k.startswith(CP)}
     shared = {k: v for k, v in state_dict.items()
-              if not k.startswith(EP) and not k.startswith(RP)}
-    assert len(exp) + len(ref_raw) + len(shared) == len(state_dict), "routing dropped keys"
+              if not k.startswith((EP, RP, CP))}
+    assert len(exp) + len(ref_raw) + len(con) + len(shared) == len(state_dict), "routing dropped keys"
 
     nb = 1 + max(int(re.search(r"blocks\.(\d+)\.", k).group(1)) for k in ref_raw if "blocks." in k)
     refiner = {}
@@ -445,7 +482,7 @@ def route_opendde_weights(state_dict):
         blk = {k[len(pfx):]: v for k, v in ref_raw.items() if k.startswith(pfx)}
         for k, v in PW.remap_pairformer_block(blk).items():
             refiner[f"layers.{i}.{k}"] = v
-    return dict(expander=exp, refiner=refiner, refiner_blocks=nb, shared=shared)
+    return dict(expander=exp, refiner=refiner, refiner_blocks=nb, constraint=con, shared=shared)
 
 
 # --fast: the shared fast set (transition_ws included: OpenDDE fast grade PASS on Wormhole and Blackhole, 11-set)
@@ -480,12 +517,12 @@ def route_opendde_weights(state_dict):
 # 101-104, 44 paired folds each (t1h): normal PASS, same-seed top pose median 0.572 A (A/A floor 1.907 A), CA-lDDT
 # -0.0013 [-0.0032, +0.0001], docking 25 -> 24; fast PASS, top pose median 0.624 A (floor 2.240 A), CA-lDDT -0.0001
 # [-0.0010, +0.0007], docking 26 -> 26. The 11-set (515-791 tokens) never reaches it.
-# Wormhole normal runs the trunk's matmuls at HiFi2 (trunk_hifi2, over the family's trunk_hifi3); it reaches the pair
-# transition too, whose ws_swiglu takes the caller's fidelity. Galaxy chip, 1000 MHz, separate-process ABBA, 4 warm folds
-# per arm (spd-m-opendde th2p, 2026-10-21): normal 608 127.1 -> 124.6 s, 288 -0.33 s. WH 11-set normal grade, shipped set
-# vs + trunk_hifi2, seeds 109-112, 44 paired folds (th2g): PASS, same-seed top pose median 0.216 A (A/A floor 1.330 A),
-# CA-lDDT +0.0006 [+0.0002, +0.0013], DockQ +0.0033 [+0.0004, +0.0068], docking 26 -> 26; the confidence head reads ipTM
-# -0.018 [-0.048, -0.002] and pLDDT -0.0014. Wormhole fast takes it too. It was dropped 10-22 because the 608 fast set
+# Normal runs the trunk's matmuls at HiFi3 (the family's trunk_hifi3), not HiFi2. trunk_hifi2 took 2.5 s off WH 608
+# (spd-m-opendde th2p) but moved the confidence head: WH 11-set grade th2g ipTM -0.018 [-0.048, -0.002]. Once it went
+# Blackhole-only (`hifi2_allowed`, 11-07) Blackhole normal was the one arm still running it, and there it put 9W3L seeds
+# 42 and 2024 in a low-ipTM mode (ipTM 0.20 vs 0.79 at HiFi3, pTM 0.61 vs 0.75) and failed a graded subset
+# (2026-11-13).
+# Fast takes trunk_hifi2. It was dropped 10-22 because the 608 fast set
 # hung 15 of 54 processes with it; the hang was bmm_res's transposed-a call at HiFi2, which fast now runs at HiFi3
 # (bres_ta_hifi3). With both, 0 of 12 processes hung (cold + 6 warm each) and fast 608 read 111.7 s against 114.2 s for
 # the set without them (Galaxy chips, 1000 MHz, spd-m-opendde bta, 2026-10-24). WH 11-set fast grade, shipped set vs +
@@ -525,7 +562,9 @@ PACKER = frozenset({"ws_psilu"}) | T1_PSIG
 # Wormhole normal takes apb_cat (the token attention's heads re-assembled by one concat). Galaxy chip at 1000 MHz, warm
 # fold A/B (spd-integrate apbcat, 2026-11-12): l384 77.52 -> 75.87 s, l448 90.47 -> 88.70 s (-2 %). WH 11-set normal grade
 # (gapb, 43 paired folds): PASS, same-seed top pose median 0.114 A (A/A floor 1.409 A), ipTM -0.0013, docking 24 -> 24.
-# Not graded on Blackhole, so BH_NORMAL_LEVERS drops it.
+# Not graded on Blackhole, so BH_NORMAL_LEVERS drops it; BH normal's dit_qkvf takes the same path anyway. On the c_z 512
+# model (WH Galaxy chip, 1000 MHz, 2026-11-12): 256 tokens 50.75 -> 49.93 s, 512 tokens 143.54 -> 143.15 s, every sample
+# 0.05-0.18 A CA from its same-seed counterpart (seed floor 0.23 A at 256, 0.44 A at 512).
 WH_APB = frozenset({"apb_cat"})
 # Wormhole fast: the triangle contraction writes x bfp8 into the one-pass move back (trimul_x8) and the T2 tail reads
 # the moved x bfp8 (pair_x8t), as Protenix-v2 ships on Wormhole (protenix.X8_WH). Galaxy chip, cdk2x2 512, AICLK 1000 MHz,
@@ -542,11 +581,33 @@ WH_X8 = frozenset({"trimul_x8", "pair_x8t"})
 # 896 174.4 -> 156.9 s, 1024 240.9 -> 218.1 s, 1088 294.1 -> 255.0 s; the trimul phase 1.6-1.9x. Same kernel that
 # serves below 704. WH normal grade at the 704 and 800 buckets (spd-integrate gt13g, 2026-11-30, 5 complexes x 16
 # seeds, 80 paired folds): PASS, DockQ +0.011 [-0.002, +0.033], ipTM +0.0055 [-0.0074, +0.0224], pLDDT +0.0001, top pose
-# 0.409 A against a 1.374 A seed floor. Blackhole already has trimul_t1_part, so BH_NORMAL_LEVERS drops this one.
+# 0.409 A against a 1.374 A seed floor. Blackhole takes it through BH_TRUNK (below).
 WH_T1_3G = frozenset({"trimul_t1_3g"})
-NORMAL_LEVERS = (_FAMILY_NORMAL | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
-                 | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2",
-                    "transition_b8", "ws_b8_plain"} | WH_APB | WH_T1_3G)
+# Both chips store the fp32 diffusion's conditioned pair bf16 (dit_z16) and Wormhole reads the DiT's cached pair-bias
+# masks bf16 (dit_mask16; Blackhole ignores it). At 1924 structural tokens (1024 residues) the fp32 pair, its LN and 24
+# fp32 masks pushed trunk and DiT tensors to row blocks and the host. Float64 replay of the 7zj4 DiT (dit_narrow.py),
+# rel |a_out error| at 80-120 A: shipping 1.88e-2, both 1.8e-2. c_z 512 model, same chip, 1000 MHz (
+# 2026-11-12/13): WH 1024 warm 1288.7 -> 1187.5 s, top sample 0.17-0.29 A CA from base (floor 1.43 A); BH 512 warm
+# 79.37 -> 79.23 s, 7zj4 top sample 0.29 A. WH 11-set normal grade (44 paired folds): every metric's shift inside its A/A
+# floor (dockq -0.0020 vs 0.0142), top pose median 0.115 A, docking 25 -> 25.
+PAIR16 = frozenset({"dit_z16", "dit_mask16"})
+# Both chips take dit_qbox (Blackhole through BH_DIT): the DiT's fp32 attention as per-core (sample, head, q chunk)
+# boxes. On Wormhole's 72 cores the cuboid split (`sdpa_generic.box_split`) puts 10 q-chunk units on the busiest core
+# at 1024 tokens where the factored split left 16, and 5 where it left 8 at 512. Same Galaxy chip, 1000 MHz mean,
+# coords identical on every seed: 512 warm 174.2/174.5 -> 168.3/168.3 s.
+# Wormhole normal takes dit_qkvf and dit_rec_k, both coordinate-identical to the set before them on WH (.103 Galaxy, chip 0,
+# 2026-11-21, AICLK median 1000 MHz, 4 folds an arm): DiT loop 256 -1.34 s (qkvf) and -3.61 s (rec_k), 512 -1.99 / -5.42 s,
+# coords sha256 equal per arm (rec_check max_vs_shipped 0.0 at N 512/1024, bf16 and fp32). Blackhole already had both.
+# OpenDDE-v2-WC stack S2 (GATED, Wormhole normal, graded as one stack): the rest of WH_DIT (below). dit_shoist (every DiT block's
+# conditioning as three wide linears a step) moves the output; atom_mm16 and dit_mask_chain did not on the .103 probe.
+# .103 Galaxy, AICLK median 1000 MHz, 4 folds an arm (2026-11-21): DiT loop 512 -3.52 s, 256 -1.66 s beyond dit_qkvf.
+# Blackhole normal already carries all three through BH_DIT. Plus dit_kc, the fp32 DiT attention's full k chunk on
+# Wormhole: -24.9 ms a 512 denoise step on the same probe, float64 error 1.00-1.01x today's in emulation (s2wh/kchunk_f64).
+WH_S2 = frozenset({"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"})
+NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
+                 | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram",
+                    "transition_b8", "ws_b8_plain", "trimul_t1_c512", "dit_qbox", "dit_qkvf",
+                    "dit_rec_k"} | WH_APB | WH_S2 | WH_T1_3G)
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # routes (trimul_bres_bh, trimul_t1_2g), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
@@ -566,11 +627,95 @@ NORMAL_LEVERS = (_FAMILY_NORMAL | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL |
 # (gdf, 2026-11-07): PASS, same-seed top pose median 0.358 A (A/A floor 1.483 A), CA-lDDT +0.0019 [+0.0008, +0.0029],
 # pLDDT -0.0000, DockQ +0.0005, docking 26 -> 26 of 44. Normal with adaln_mod and atom_l1 read -0.14 s, inside noise.
 WH_DIT = frozenset({"dit_shoist", "atom_mm16", "dit_qbox", "dit_mask_chain", "dit_qkvf"})
-BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1"}
-BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest"})
+# Blackhole runs the fp32 DiT's recentre as one program (dit_rec_k): bit-identical to the six-op composition (rec_check
+# max_vs_shipped 0 at 512 and 1024 tokens, bf16 and fp32 qkv; OpenDDE v2 512 fold coords sha256 equal on 3 of 3 seeds) and
+# 13.1 ms off a 108.5 ms denoise step at 1350 MHz, -2.6 s a 512 fold (qb2 p300c c2, 2026-11-18, opendde-v2-wc-diffusion).
+# dit_q128: dit_qbox's attention in 128-row q chunks where that leaves the busiest core fewer rows (512 padded tokens:
+# 384 against 512), outputs equal; qbox boxes at q 128 read 0.285 ms a call against 0.308-0.319 at q 256, 1350 MHz
+# (qb2 p300c c2, 2026-11-21, opendde-v2-wc-apb sdpa_probe and the 11-20 census).
+BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k", "dit_q128"}
+# trimul_t1_3g: a c_z 512 pair needs exactly 3 GiB of T1 outputs (a, b, g_out) at 1024 tokens, and trimul_t1_part's
+# 3/32 of a Blackhole chip's DRAM is 2.99 GiB, so without it every 1024 trimul ran the unfused channel loop (BH 1024
+# census: 98 s of pairformer trimul against 13.4 s at 512). Narrower pairs already serve T1 at 1024; for them it only
+# moves the cap from 2.99 to 3 GiB.
+BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest", "trimul_t1_3g"})
 # triatt_ln_b8 stays fast-only on Blackhole: ~-0.8 s on this set (arms6), but the BH 11-set normal grade vs
 # TT_BIO_LEVERS=none (glg, 44 paired folds, 2026-11-06) FAILs, pLDDT -0.0070 [-0.0130, -0.0013] and top pose 0.634 A.
-BH_NORMAL_LEVERS = (NORMAL_LEVERS - WS_CHAIN - WH_APB - WH_T1_3G) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+# Both chips take trimul_t1_c512 (NORMAL_LEVERS): it fuses both trimul halves at a c_z 512 pair and is a no-op at
+# narrower ones. Graded on a c_z 512 model, same sha +/- the lever (2026-11-11). BH p150a, 5 warm
+# folds per size, AICLK 1268-1343 MHz: 256 tokens 43.8 -> 30.1 s, same-seed RMSD 0.137 A vs a 0.399 A seed floor;
+# 512 tokens 89.3 -> 74.0 s, 0.141 A vs 0.988 A. WH Galaxy chip, 2 warm folds per size at 1000 MHz: 256 tokens
+# 64.5 -> 51.4 s, 0.141 A vs 0.362 A; 512 tokens 193.8 -> 147.8 s, 0.186 A vs 0.877 A. lDDT >= 0.997 everywhere.
+# Blackhole normal also drops PAIR16. It buys BH nothing at 512 and costs bond precision at fixed conditioning: on 7zj4
+# (shipping 35b6df357 +/- dit_z16, same trunk, 10 paired seeds x 5 samples, qb2 p150a, 2026-11-14) the 40-60 A
+# inter-bond rms reads 0.024 A without it and 0.026 A with it, worse at all 10 seeds; the 80-120 A rim 0.042 vs 0.043 A.
+# TRIMUL_HIFI2: the triangle multiplication's T1 kernel (a/b projections and gates) and its bmm_res einsum at HiFi2,
+# the tail's output projection kept at the trunk's HiFi3. Blackhole only: a HiFi2 fp32-dest bmm_res hangs Wormhole
+# (`tenstorrent.hifi2_allowed`). In no set. Emulated on the PairformerBlock 24 golden against float64 it reads block z
+# error 1.03x today's map; the whole pair stack at HiFi2 (trunk_hifi2) read 1.36x and failed the BH grade on 9W3L.
+TRIMUL_HIFI2 = frozenset({"trimul_gin_hifi2", "trimul_bres_hifi2"})
+# TRIMUL_HIFI2T: TRIMUL_HIFI2 plus the tail's p GEMM at HiFi2 (trimul_tail_hifi2 at the c_z 512 key), so every
+# matmul of the triangle multiplication's fused kernels runs HiFi2. Blackhole only, in no set (GATED, stack grade).
+TRIMUL_HIFI2T = TRIMUL_HIFI2 | {"trimul_tail_hifi2"}
+# OpenDDE-v2-WC stack S3 (GATED, Blackhole normal only, graded as one stack): the DiT's bf16-operand linears at HiFi2,
+# dit_step_mm's BH blocks, the tri-att tail priced against free L1, tri-att SDPA in head groups at the 1024 refiner,
+# the c_z 512 transition as one hidden-split program. Fold A/Bs on qb2 p300c (state/opendde-v2/WC/LEDGER.md).
+BH_S3 = frozenset({"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_groups", "ws_hsplit"})
+# Stack S5 (GATED, Blackhole normal only): S3 on top of trimul_t1_3g, plus small_mm (the atom k1 linears, the
+# pair-bias projection and the OPM output on measured minimal_matmul blocks).
+BH_S5 = BH_S3 | {"small_mm"}
+# Stack S6 candidate (GATED, Blackhole normal only, graded as one stack): S5 plus the conditioned pair kept on the chip
+# row-blocked (pz_rows_dev), the DiT gate on the fused q|k|v projection (apb_qkvg), the fp32 atom AdaLN as one program
+# (atom_adaln32). dit_q128 rides BH_DIT (outputs equal). atom_ws is out: 1.51x today's error vs float64 (rule 1.1x).
+BH_S6 = BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32"}
+# Stack S7 candidate (GATED, Blackhole normal only, graded as one stack): S6 plus the hoisted DiT conditioning linears
+# on minimal_matmul (dit_shoist_mm, closer to float64 than ttnn.linear) and the DiT gated residual in the matmul
+# epilogue (dit_gres, same-seed CA 0.03-0.06 A).
+BH_S7 = BH_S6 | {"dit_shoist_mm", "dit_gres"}
+# The atom transformer in its key frame (bit-identical by construction: masked keys, dropped queries; opendde-v2-wc-atomtx).
+BH_ATOM = frozenset({"atom_frame"})
+# Stack S8 candidate (GATED, Blackhole normal only, graded as one stack): S7 plus the atom transition as one program
+# with a2 rounded before the gate (atom_ws, f64 rel_rms 3.124e-3 vs 3.131e-3 today at F 1888), the atom K and V as one
+# linear read by the frame SDPA (atom_kvcat, 1.69e-3 vs 1.82e-3), the hsplit LN row means as a 1/K matmul
+# (ws_hsplit_mmred, 0.949x today's error vs float64) and triatt_tail_zt: the starting tri-att tail writes z^T for the
+# ending block, which skips its pair_transpose (>= 512 rows; a copy of the same values, torch.equal at every N).
+BH_S8 = BH_S7 | {"atom_ws", "atom_kvcat", "ws_hsplit_mmred", "triatt_tail_zt"}
+# Stack S8' (GATED, Blackhole normal only): S8 plus the DiT transition hidden silu(x a1) * (x a2) as one mm_gate program
+# (dit_mmgate; unit qb2 c1: 512 rows 0.207 -> 0.150 ms a call, rel_rms vs float64 0.97-1.00x today's).
+BH_S8P = BH_S8 | {"dit_mmgate"}
+# Stack S9 (GATED, Blackhole normal only): S8' plus the atom transition's gated residual inside the atom_ws program
+# (atom_gres; float64 unit test_atom_gres_against_float64, rel_rms 1.00x today's).
+BH_S9 = BH_S8P | {"atom_gres"}
+# Bit-identical, 256 tokens only: trimul_t1_il4 moves T1 rows between cores (balance_split's 10 % rule fires it at 256,
+# not at 512+; module A/B on qb2 p300c, 1350 MHz: 3.63 -> 3.13 ms a call, torch.equal at 256/512/1024) and
+# trimul_t2_wmc multicasts the T2 weights (1.30 -> 1.08 ms a call, torch.equal; gated off above 256 where it loses).
+# Together, fold ABBA at 256 (qb2 c0): trunk 12.35 -> 11.99 s, coords sha256 equal per seed at 256 and 512.
+# ws_hsplit_wmc (bit-identical, every size): one hsplit call 3.51 -> 3.32 ms at 256, 11.81 -> 11.68 at 512.
+# triatt_tail_wmc (bit-identical, 256 tokens only): gated_out_proj 1.27 -> 1.13 ms (plain), 2.53 -> 2.28 ms (z^T form)
+# a call at 256, torch.equal at 256/512/1024; neutral at 512 and 2.6 % slower at 1024, so TAIL_WMC_MAX_ROWS stops it.
+# triatt_tail_t_pipe (bit-identical, every size): the z^T ending tail's shuffle moves to the reader RISC, z/shuffle rings
+# deepen; 2.26 -> 1.61 ms a call at 256, 5.82 -> 5.36 at 512, 20.4 -> 19.2 at 1024, torch.equal (triatt_qkv.py).
+# dit_mask_mcast (bit-identical, n >= 512): contiguous sample-span strip packing + 1-hop mask multicast in DiT SDPA;
+# fold ABBA BH 512 (qb2 c1, 1168-1175 MHz) -0.40 s/fold, coords sha256 equal per seed; module -4.7..-5.8 s/fold at 1024.
+# S15, one stack, one fold grade. triatt_pack_grid is bit-identical (torch.equal 256/512/1024); the rest move the
+# digest: triatt_stream (serves from 512 tokens up), trimul_t1_big (1024), triatt_tail_pg, dit_mask_bf16 + dit_adaln_m5.
+BH_S15 = frozenset({"triatt_pack_grid", "triatt_stream", "trimul_t1_big", "triatt_tail_pg", "dit_mask_bf16",
+                    "dit_adaln_m5"})
+# S15b, bit-identical levers on top of S15 (fold coords sha256 equal per seed, so the S15 grade carries them).
+# dit_kv_res: the token DiT SDPA keeps a head's K and V in L1 over a core's q chunks, -0.34 s a fold at 512.
+BH_S15B = frozenset({"dit_kv_res"})
+# S16, graded as one stack on top of S15b. dit_lean moves the digest (CA RMSD 0.075 A median, 0.139 max at 512 against
+# the 0.60 A bar): the token DiT's DRAM-bound projections on blocks that re-read less, -1.65 s a fold at 512 (one ABBA,
+# 1206-1218 MHz). Its block wins over dit_gres_n3's at every site, so that lever stays off.
+# triatt_sdpa_tail moves the digest too (CA RMSD 0.09 A median, 1.04 max at 512, seed floor 1.84): triangle attention's
+# SDPA, gated out-projection and residual add in one program up to 512 tokens, -1.44 s a fold at 512 (ABBA,
+# 1200-1206 MHz). Above 512 the S15 site (pack grid + streaming SDPA) serves unchanged.
+BH_S16 = frozenset({"dit_lean", "triatt_sdpa_tail"})
+BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"})
+                    | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
+                       "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"}
+                    | BH_S15 | BH_S15B | BH_S16
+                    | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
@@ -646,8 +791,8 @@ class OpenDDE:
     axis. Ships co-folding only (no design/affinity)."""
 
     def __init__(self, state_dict, compute_kernel_config, device=None, diffusion_fp32=None, levers=None):
-        """diffusion_fp32: the diffusion module's precision; None keeps the bf16 pin below
-        (OPENDDE_DIFFUSION_FP32=1 lifts it). Guided runs pass True (host_controller.diffusion_precision).
+        """diffusion_fp32: the diffusion module's precision; None resolves it as Protenix-v2 does (fp32,
+        bf16 under the `diffusion_bf16` lever). Guided runs pass True (host_controller.diffusion_precision).
         levers: the precision levers this model builds and folds under, the same switches
         Protenix-v2 runs (`tenstorrent.LEVERS`); None takes the mode's set
         (`tenstorrent.model_levers`): `NORMAL_LEVERS` (Protenix family set + ws_chain + T2 tail; `BH_NORMAL_LEVERS` on
@@ -664,7 +809,7 @@ class OpenDDE:
         from .protenix import Protenix
         self.dev = device or get_device()
         self.compute_kernel_config = compute_kernel_config
-        C = OPENDDE_CONFIG
+        C = self.config = opendde_config(state_dict)
         routed = route_opendde_weights(state_dict)
         self._shared = routed["shared"]         # Protenix-v2-family graph (for step-2 trunk/diffusion)
         # Content fingerprint of the checkpoint (opendde vs opendde_abag), for the trunk cache key.
@@ -672,23 +817,22 @@ class OpenDDE:
         self._weights_tag = hashlib.sha256(
             self._shared["distogram_head.linear.weight"].float().numpy().tobytes()).hexdigest()[:16]
         # Shared Protenix-v2-family stack (input embedder, trunk, diffusion, confidence),
-        # built at OpenDDE's c_z=384.
-        # Reused verbatim -- no duplicated orchestration class. diffusion_fp32=False pins
-        # OpenDDE to its own validated bf16 diffusion config regardless of Protenix-v2's
-        # PROTENIX_DIFFUSION_FP32_DEVICE default (fp32 diffusion is >60x slower on OpenDDE's
-        # atom-level tensors, see tt-bio-shared-diffusion-global-env-default-regression).
+        # built at the checkpoint's c_z.
+        # Reused verbatim -- no duplicated orchestration class. The diffusion stack runs fp32 like
+        # Protenix-v2 and upstream: in bf16 the atom stack and the token DiT's attention carry absolute
+        # position on a ~|x|/256 grid, and inter-residue bonds came out 0.40 A off at 80-120 A from the
+        # centroid (A100 0.02 A).
         # gated_move=True: E6 fires on 1048 of the fold's 1216 trimul channel moves at c_z=384
         # and is torch.equal to the sequence it replaces at both slice widths.
-        #
-        # OPENDDE_DIFFUSION_FP32=1 lifts the bf16 pin for an A/B. The pin is a perf decision,
-        # so it needs an opt-out that does not also flip Protenix-v2 (which is what
-        # PROTENIX_DIFFUSION_FP32_DEVICE would do -- tt-bio-shared-diffusion-global-env-default-regression).
-        # Diagnostic only: fp32 here is >60x slower on OpenDDE's atom-level tensors.
         self._protenix = Protenix(
             self._shared, compute_kernel_config, self.dev, c_z=C["c_z"], msa_update_first=True,
-            diffusion_fp32=(env_flag("OPENDDE_DIFFUSION_FP32", False) if diffusion_fp32 is None
-                            else diffusion_fp32), gated_move=True,
-            softmax_scope="opendde", levers=self._levers)
+            diffusion_fp32=diffusion_fp32, gated_move=True,
+            softmax_scope="opendde", levers=self._levers, distogram_grid=DISTOGRAM_GRID["opendde"])
+        # OpenDDE v2's constraint embedder (none on the earlier checkpoints): the trunk reads
+        # feats["constraint_feature.distance"] through it, and refuses that feature without it.
+        from .opendde_v2 import ConstraintEmbedder
+        self._protenix.trunk.constraint = (ConstraintEmbedder(routed["constraint"])
+                                           if routed["constraint"] else None)
         self.expander = StructuralTokenExpander(
             routed["expander"], compute_kernel_config, c_s=C["c_s"], c_z=C["c_z"],
             c_s_inputs=C["c_s_inputs"], n_roles=C["n_roles"], pair_chunk_size=C["pair_chunk_size"])
@@ -785,7 +929,7 @@ class OpenDDE:
     def fold(self, feats, *, n_step=20, n_cycles=2, seed=None, n_sample=1,
              return_confidence=False, progress_fn=None, trace=False, dump_fn=None,
              max_parallel_samples=None, distogram=False, guidance=None, trunk_cache=None,
-             return_logits=False):
+             return_logits=False, confidence_later=False):
         """End-to-end residue-to-structure co-fold. feats: a tt_bio.protenix_data-style
         residue-token feature dict (as tt_bio.protenix.Protenix.fold consumes -- e.g.
         tt_bio.protenix_data.build_complex_features for a single protein chain).
@@ -815,8 +959,7 @@ class OpenDDE:
         coords (n_sample, N_atom, 3) host tensor; if
         return_confidence, returns (coords, conf) where conf is a dict (n_sample==1) or a
         list of dicts (n_sample>1), same shape as tt_bio.protenix.Protenix.fold.
-        return_logits adds pae_logits / pde_logits / plddt_logits and contact_probs to each conf,
-        as Protenix.fold(return_logits=) does: what upstream's per-sample output writer reads.
+        confidence_later: as in Protenix.fold, conf comes back as a zero-argument callable.
 
         guidance (tt_bio.tfg.Guidance) applies constraint guidance inside the sampler
         (OpenDDE 1.2.0's ``--use_tfg_guidance``); None samples exactly as before.
@@ -825,7 +968,7 @@ class OpenDDE:
         """
         import torch
         from .opendde_data import build_structural_token_features
-        from .protenix import DEFAULT_MAX_PARALLEL_SAMPLES, edm_sample
+        from .protenix import DEFAULT_MAX_PARALLEL_SAMPLES, _conf_shape, edm_sample
         from .protenix_data import place_ref_conformers
 
         if trace:
@@ -836,6 +979,12 @@ class OpenDDE:
         # warm l1536 --fast fold found them inside the hole its 589 MiB/bank z_struct needs.
         _T.program_cache_for(_T.input_shapes(feats), self.dev)
         P = self._protenix
+        # The fold-start hook Protenix.fold runs: a new shape signature starts on an empty program
+        # cache (ttnn 0.68's colliding program hash), and a fold after one DRAM refused starts on an
+        # evicted heap. Without it a warm 1024 repeat on Wormhole entered the trunk with 0.82 GiB
+        # more resident than the cold fold (round 0's kernel binaries and trimul width copies) and
+        # ran ~90 s slower.
+        _T.program_cache_for(_T.input_shapes(feats), P.dev)
         # Upstream centres every reference conformer and turns it by a seeded random rotation.
         feats = place_ref_conformers(feats, seed)
         ifd = build_structural_token_features(feats)
@@ -861,6 +1010,18 @@ class OpenDDE:
         z_base = (P._confidence_start(s_inputs, hostlane.done(z_trunk), NT)
                   if return_confidence else None)
 
+        # The diffusion's structural relative-position one-hot reads only the features, so the lane
+        # builds it while the chip runs the refiner below (on the main thread the chip idled through
+        # it: 45 ms at 256 tokens, 0.63 s at 1024 on one 8-thread host).
+        parent = ifd["parent_residue_idx"]
+        relp_struct = hostlane.submit(P._generate_relp, {
+            "asym_id": feats["asym_id"].index_select(0, parent),
+            "residue_index": feats["residue_index"].index_select(0, parent),
+            "entity_id": feats["entity_id"].index_select(0, parent),
+            "sym_id": feats["sym_id"].index_select(0, parent),
+            "token_index": ifd["structural_token_index"],
+        })
+
         # 2) the novel seam: residue -> structural-token axis
         # The diffusion stage runs the structural axis at the refiner's bucketed width Nw, not Ns:
         # Ns = 2 * residues - glycines differs between proteins of one token bucket (981..1008 at
@@ -869,24 +1030,19 @@ class OpenDDE:
         # in the structural bias), map to no atom (zero S columns) and carry zero inputs.
         s_inputs_st, s_st, z_st, structural_attn_bias = self.expand_and_refine(
             ifd, s_inputs, s_trunk, z_trunk, return_attn_bias=True, keep_padded=True)
+        # The chip is still running the refiner: the confidence head's z_base goes up behind it.
+        z_base = P._confidence_upload_early(z_base)
         Nw = int(s_st.shape[0])
         pad = Nw - Ns
         dram_peak(f"refiner done [Ns={Ns}, Nw={Nw}]")
         F = torch.nn.functional
+        relp_struct = hostlane.submit(lambda r: F.pad(r.result(), (0, 0, 0, pad, 0, pad)), relp_struct)
         s_inputs_struct = F.pad(P._to_host(s_inputs_st, (Ns, self.expander.c_s_inputs)), (0, 0, 0, pad))
         s_struct = P._to_host(s_st, (Nw, self.expander.c_s))
         structural_attn_bias = F.pad(P._to_host(structural_attn_bias, (Ns, Ns)), (0, pad, 0, pad), value=-1e9)
 
         # 3) diffusion pair conditioning + EDM sampler, structural-token axis
-        parent = ifd["parent_residue_idx"]
-        relp_struct = P._generate_relp({
-            "asym_id": feats["asym_id"].index_select(0, parent),
-            "residue_index": feats["residue_index"].index_select(0, parent),
-            "entity_id": feats["entity_id"].index_select(0, parent),
-            "sym_id": feats["sym_id"].index_select(0, parent),
-            "token_index": ifd["structural_token_index"],
-        })
-        relp_struct = F.pad(relp_struct, (0, 0, 0, pad, 0, pad))
+        relp_struct = relp_struct.result()
         # The structural pair's only consumer, so the conditioning frees it (confidence runs
         # on the residue axis): at Ns=2113 it is 3.2 GiB the confidence pairformer needs back.
         pz = P._diffusion_pair_cond(z_st, relp_struct, device=P._pz_device())
@@ -896,6 +1052,7 @@ class OpenDDE:
         z_term, pz_cond = P._pair_z_seam(pz, Nw, a2s, nb, nq, nk)
         p_lm = p_lm + z_term
 
+        z_base = P._confidence_upload_early(z_base)  # if the lane had not finished it above
         cond = {"s_trunk": s_struct, "s_inputs": s_inputs_struct, "c_l": c_l,
                 "p_lm": p_lm, "S": S_struct, "mask_trunked": mt.float(),
                 "structural_pair_attn_bias": structural_attn_bias, **pz_cond}
@@ -927,13 +1084,12 @@ class OpenDDE:
             # Residue-axis confidence (select_pair_output_branch(pair_output_space="residue")):
             # s_inputs/s_trunk/z_trunk are the step-1 pre-expansion tensors, `feats` the
             # original residue-level dict -- identical call shape to Protenix.fold's.
+            # distogram: upstream's DistogramHead on the same residue-axis trunk pair
+            # (compute_distogram_contact_probs reads select_pair_output_branch's pair_z), one
+            # [N, N, 96] for every sample, the same logits the contact probabilities read. It reads
+            # the trunk and writes nothing back, so no coordinate depends on whether it ran.
             confs = P._confidences(s_inputs, s_trunk, hostlane.done(z_trunk), z_base, list(coords), feats,
-                                   keep_logits=return_logits)
-            if distogram:
-                # Upstream's DistogramHead on the same residue-axis trunk pair
-                # (compute_distogram_contact_probs reads select_pair_output_branch's pair_z).
-                d = P.distogram_logits(z_trunk)
-                for c in confs:
-                    c["distogram"] = d
-            return coords, (confs[0] if n_sample == 1 else confs)
+                                   keep_logits=return_logits,  # upstream's output layout reads these
+                                   distogram=distogram, later=confidence_later)
+            return coords, _conf_shape(confs, n_sample)
         return coords

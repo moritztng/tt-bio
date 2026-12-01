@@ -75,3 +75,40 @@ def test_rna_msa_is_read_only_under_use_rna_msa():
     on = upstream_msa_features(chains, asym, res, use_rna_msa=True)
     assert on["msa"].shape[0] == off["msa"].shape[0] + 2
     assert (on["msa"][0] == off["msa"][0]).all()
+
+
+def test_opendde_json_input_folds_its_own_msa_and_searches_nothing(tmp_path, monkeypatch):
+    """OpenDDE once ignored a JSON input's alignments: every chain was searched online, and --msa_cache_only refused."""
+    import json
+
+    from tt_bio import protenix_json, worker as W
+
+    (tmp_path / "msa").mkdir()
+    u = f">q\n{A}\n>h1\nMKTAYIAKQW\n"
+    (tmp_path / "msa" / "non_pairing.a3m").write_text(u)
+    (tmp_path / "msa" / "pairing.a3m").write_text(f">q\n{A}\n")
+    job = [{"name": "dimer", "sequences": [{"proteinChain": {"sequence": A, "count": 2,
+                                                             "msa": {"precomputed_msa_dir": str(tmp_path / "msa")}}}]}]
+    (tmp_path / "in.json").write_text(json.dumps(job))
+    staged = next(protenix_json.stage(tmp_path / "in.json", tmp_path / "jobs").glob("*.yaml"))
+
+    searched, got = [], {}
+    monkeypatch.setattr(W, "search_msas", lambda path, chains, *a, **k: searched.extend(chains))
+    monkeypatch.setattr(W, "_paired_a3ms", lambda *a, **k: searched.append("paired"))
+    monkeypatch.setattr(W, "_sidecar_msa_features", lambda side, feats, *a, **k: got.update(side=side) or {})
+
+    class Stop(Exception):
+        pass
+
+    class Fake:
+        def _maybe_ref_bf16(self):
+            raise Stop
+
+    cfg = {"model": "opendde", "msa_dir": str(tmp_path / "cache"), "msa_cache_only": True,
+           "template_structures": str(tmp_path / "tmpl"), "diffusion_samples": 1, "output_format": "cif"}
+    try:
+        W._WorkerState._fold_opendde(Fake(), staged, cfg)
+    except Stop:
+        pass
+    assert searched == []                                  # nothing searched, no paired search, no cache-only refusal
+    assert got["side"]["unpaired_msa"] == {"A": u, "B": u}  # the JSON's own alignments reach the features

@@ -92,8 +92,8 @@ from tt_bio.diffdock.job import RECIPE as _DOCK_RECIPE
 from tt_bio.data import const
 from tt_bio.data.mol import load_molecules
 from tt_bio.data.msa import run_mmseqs2
-from tt_bio.cache import (EMPTY_MSA, cached, paired_msa_dir, publish_file, publish_text, seq_hash,
-                          single_flight)
+from tt_bio.cache import (EMPTY_MSA, cached, msa_cache_dir, paired_msa_dir, publish_file, publish_text,
+                          seq_hash, single_flight)
 from tt_bio.data.parse import parse_a3m, parse_csv, parse_fasta, parse_yaml
 from tt_bio.data.pdb import write_atom_array
 from tt_bio.data.types import Coords, Input, Interface
@@ -152,6 +152,7 @@ _MODEL_RESULTS_PREFIX = {
     "openbind": "openbind_results",
     "opendde": "opendde_results",
     "opendde-abag": "opendde_results",
+    "opendde-v2": "opendde_v2_results",
     "rf3": "rf3_results",
     "af2ig": "af2ig_results",
 }
@@ -167,6 +168,16 @@ PREDICT_MODELS = tuple(_MODEL_RESULTS_PREFIX)
 # cannot be applied to preview2 without shifting the input distribution its
 # weights were trained on. Anything that means "either OF3 checkpoint" reads this.
 OF3_FAMILY = ("openfold3", "openbind")
+
+# The OpenDDE engine (tt_bio.opendde): OpenDDE, OpenDDE-AbAg, and OpenDDE v2 (wider variant with a
+# distance-constraint input). Anything that means "rides the OpenDDE worker path" reads this.
+OPENDDE_FAMILY = ("opendde", "opendde-abag", "opendde-v2")
+MODEL_ALIASES = {}
+
+
+def canonical_model(model):
+    """The model id a possibly aliased id names."""
+    return MODEL_ALIASES.get(model, model)
 
 # Protenix: two ByteDance releases, one implementation. protenix-v1 is upstream's v0.5.0
 # base checkpoint (c_z 128, 4 MSA blocks, no template pairformer stack, N_cycle 4);
@@ -184,7 +195,8 @@ def _upstream_search_options(f):
     helps = {"hmmsearch_binary_path": "hmmsearch for template search (default: PATH)",
              "hmmbuild_binary_path": "hmmbuild for template search (default: PATH)",
              "seqres_database_path": "template search database (default: $MOL_ROOT_DIR/search_database/"
-                                     "pdb_seqres_20261001.fasta)",
+                                     "pdb_seqres_20261001.fasta; opendde-v2: pdb_seqres_2022_09_28.fasta, "
+                                     "as upstream)",
              "nhmmer_binary_path": "nhmmer for RNA MSA search (default: PATH)",
              "hmmalign_binary_path": "hmmalign for RNA MSA search (default: PATH)",
              "hmmbuild_rna_binary_path": "RNA hmmbuild (default: --hmmbuild_binary_path)",
@@ -238,7 +250,7 @@ def predict_results_dir_name(model: str, stem: str) -> str:
     every consumer (CLI, release gate, parity harness) derives the results-folder
     name from here so a new model gets a correct, model-named folder automatically
     and no generic output path ever hardcodes boltz_."""
-    return f"{_MODEL_RESULTS_PREFIX.get(model, 'results')}_{stem}"
+    return f"{_MODEL_RESULTS_PREFIX.get(canonical_model(model), 'results')}_{stem}"
 
 
 def ensure_rfd3_weights(cache: Path) -> Path:
@@ -3055,7 +3067,8 @@ _NA_HEADER_TYPES = {"rna": "rna", "rnasequence": "rna", "dna": "dna", "dnasequen
 #: complex one chain short, `constrains:` folded without the covalent bond, both status=ok.
 #: What a MODEL does with a key it cannot honour is a separate question, answered by the one
 #: table in tt_bio/capabilities.py.
-_DOC_KEYS = frozenset({"version", "sequences", "constraints", "properties", "templates", "constraint"})
+_DOC_KEYS = frozenset({"version", "sequences", "constraints", "properties", "templates", "constraint",
+                        "distance_constraint"})
 _ENTRY_KEYS = frozenset({"protein", "rna", "dna", "ligand"})
 _POLYMER_KEYS = frozenset({"id", "sequence", "msa", "modifications", "cyclic", "templates"})
 _LIGAND_KEYS = frozenset({"id", "ccd", "smiles", "file"})
@@ -3626,6 +3639,7 @@ RECYCLING_STEPS = {
     "mol1": 20,
     "opendde": 10,
     "opendde-abag": 10,
+    "opendde-v2": 10,
     "esmfold2": 10,
     "esmfold2-fast": 10,
     "rf3": 10,
@@ -3660,10 +3674,46 @@ SAMPLING_STEPS = {"esmfold2": 100, "esmfold2-fast": 100, "rf3": 50}
 SAMPLING_STEPS_DEFAULT = 200
 SAMPLING_STEPS_EXECUTED = {100: 68, 50: 49}
 
-#: Structures per fold when --diffusion_samples is unset. mol1 is 5, `mol pred -e`'s default, so a
-#: plain `tt-bio predict --model mol1` writes the same five ranked samples upstream does.
-DIFFUSION_SAMPLES = {"mol1": 5}
+#: Structures per fold when --diffusion_samples is unset. mol1 and opendde-v2 are 5, their upstream CLIs'
+#: default (`mol pred -e`, `batch_inference.py pred -e`), so a plain `tt-bio predict` writes the same five
+#: ranked samples upstream does.
+DIFFUSION_SAMPLES = {"mol1": 5, "opendde-v2": 5}
 DIFFUSION_SAMPLES_DEFAULT = 1
+
+#: Models whose upstream unpaired MSA search also reads the ColabFold environmental DB, used when
+#: --use_envdb/--no_use_envdb is left unset. Every other model searches without it.
+#: opendde-v2: upstream msa_service_client.py:381 (run_mmseqs2(..., use_env=True, use_pairing=False)).
+MSA_USE_ENV = {"opendde-v2": True}
+
+#: Models whose upstream template search defaults to another PDB seqres snapshot than Mol-1's
+#: pdb_seqres_20261001.fasta, used when --use_template searches and --seqres_database_path is unset.
+#: opendde-v2: upstream runner/template_search.py:110 (pdb_seqres_2022_09_28.fasta under the root dir).
+SEQRES_DEFAULT = {"opendde-v2": "pdb_seqres_2022_09_28.fasta"}
+
+
+def _default_seqres(model, search_tools):
+    """``search_tools`` with --seqres_database_path filled from :data:`SEQRES_DEFAULT` when unset;
+    the file sits where the vendored search looks for its own default ($MOL_ROOT_DIR/search_database)."""
+    if search_tools.get("seqres_database_path") is not None or model not in SEQRES_DEFAULT:
+        return search_tools
+    root = Path(os.environ.get("MOL_ROOT_DIR", str(Path.home()))) / "search_database"
+    return {**search_tools, "seqres_database_path": str(root / SEQRES_DEFAULT[model])}
+
+
+def _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server=False):
+    """--use_envdb as given, else the model's upstream default (:data:`MSA_USE_ENV`). The default
+    only steers a search this run makes (ColabFold API or local DB): with --msa_cache_only, an
+    --msa_endpoint or no source it would just move the cache lookup to ``env/`` and miss the
+    plain cache. A local DB without the environmental DB cannot honour it either, so it searches
+    without it and says so."""
+    if use_envdb is not None:
+        return use_envdb
+    want = MSA_USE_ENV.get(model, False) and bool(use_msa_server or msa_db_path)
+    if want and msa_db_path and not (Path(msa_db_path) / "COLABDB_READY").exists():
+        click.secho(f"Note: {model}'s upstream also searches the ColabFold environmental DB, which {msa_db_path} "
+                    "lacks; its MSAs will be shallower (`tt-bio msa --db all` adds it).", fg="yellow")
+        return False
+    return want
 
 
 def _grouped_defaults(table, default, models):
@@ -3717,18 +3767,18 @@ def _resolve_sampling_steps(sampling_steps, model):
 # single-sequence with an OPTIONAL MSA and esmfold2-fast ships no MSA encoder at all.
 # scripts/release_gate.py reads this so the accuracy gate folds each model the way it is
 # actually used, instead of hand-listing the same set a second time.
-MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3", "openbind", "opendde", "opendde-abag",
+MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3", "openbind", *OPENDDE_FAMILY,
                      "rf3")
 
 # The models whose worker path actually passes --msa_endpoint to its MSA search
-# (grep msa_endpoint in worker.py: _predict_esmfold2_one, _predict_opendde_one,
+# (grep msa_endpoint in worker.py: _predict_esmfold2_one, _fold_opendde,
 # _protenix_inputs, _predict_rf3_one, _predict_openfold3_one). boltz2 resolves
 # MSAs through main.py's own path, which has no endpoint client. The option help
 # is built from this tuple so the two cannot drift: the help used to omit rf3,
 # and passing the flag with --model boltz2 was accepted and then died mid-run
 # with "Missing MSAs", blaming the user for supplying no source.
 MSA_ENDPOINT_MODELS = ("esmfold2", "esmfold2-fast", "protenix-v1", "protenix-v2", "mol1",
-                       "openfold3", "openbind", "opendde", "opendde-abag", "rf3")
+                       "openfold3", "openbind", *OPENDDE_FAMILY, "rf3")
 
 
 def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
@@ -3821,7 +3871,8 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
 @click.option("--cache", default=lambda: os.environ.get("BOLTZ_CACHE", str(Path("~/.boltz").expanduser())))
 @click.option("--checkpoint", type=click.Path(exists=True, dir_okay=False), default=None,
               help="Weights to fold with instead of the shipped ones (boltz2, openfold3, "
-                   "openbind, protenix-v1/v2, mol1). For openfold3 this can be a checkpoint "
+                   "openbind, protenix-v1/v2, mol1, opendde-v2). opendde-v2 needs it (or "
+                   "$TT_BIO_OPENDDE_V2) until public weights are wired. For openfold3 this can be a checkpoint "
                    "`tt-bio train` wrote.")
 @click.option("--accelerator", type=click.Choice(["gpu", "cpu", "tenstorrent"]), default="tenstorrent")
 @click.option("--recycling_steps", default=None, type=int,
@@ -3887,7 +3938,9 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
               help="Treat --msa_dir as the ONLY MSA source: never search (online or local), and "
                    "fail rather than fold a chain single-sequence when its a3m is not cached. Use "
                    "for reproducible benchmark runs, where an unnoticed search changes MSA depth.")
-@click.option("--use_envdb", is_flag=True, help="Also search ColabFold environmental database (requires envdb)")
+@click.option("--use_envdb/--no_use_envdb", default=None,
+              help="Also search the ColabFold environmental database (offline: requires envdb). "
+                   "Default: as the model's upstream does, on for opendde-v2, off otherwise.")
 @click.option("--single_sequence", is_flag=True,
               help="Fold single-sequence: skip MSA entirely for boltz2/protenix-v1/protenix-v2/openfold3/"
                    "opendde (no local DB, no online server). Explicit opt-out for batch-screening "
@@ -3914,7 +3967,7 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
                    "stream (lossless; collapses per-step host dispatch). boltz2 only. "
                    "Default on for Blackhole, off elsewhere; reserves 0.2 GB of device memory.")
 @click.option("--use_tfg_guidance", is_flag=True,
-              help="opendde and opendde-abag. Guided sampling (OpenDDE 1.2.0): apply the input's "
+              help="opendde, opendde-abag and opendde-v2. Guided sampling (OpenDDE 1.2.0): apply the input's "
                    "`constraint:` block (contact pairs or an epitope) by moving the movable "
                    "chains as a rigid body during diffusion, plus physics restraints on every "
                    "step. See docs/constraint-guidance.md.")
@@ -3965,7 +4018,7 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
 @click.option("--controller", default=None, help="Submit to a running `tt-bio controller` at URL (e.g. http://127.0.0.1:8765) instead of starting a scheduler for this run. Compute comes from its workers.")
 @click.option("--run-id", "run_id", default=None, help="Use this run id on the controller (lets the submitter cancel the run later). Requires --controller.")
 @click.option("--owner", "owner", default=None, help="Opaque fairness key (e.g. a hashed session id) the controller uses to fair-share devices across users. Requires --controller.")
-@click.option("--model", type=click.Choice(list(PREDICT_MODELS)), default="boltz2", show_default=True,
+@click.option("--model", type=click.Choice(list(PREDICT_MODELS) + list(MODEL_ALIASES)), default="boltz2", show_default=True,
               help="Structure model. boltz2: MSA + Pairformer (MSA-dependent; MSA on by default). "
                    "esmfold2: ESMC-6B + 48-block trunk + diffusion (single-sequence; optional MSA). "
                    "esmfold2-fast: lighter 24-block checkpoint (single-sequence, no MSA encoder). "
@@ -3977,6 +4030,8 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
                    "tuned for protein-ligand co-folding; weights via TT_BIO_OPENBIND. "
                    "opendde / opendde-abag: AF3-family co-folding (Protenix-v2 stack + structural-token expander); "
                    "opendde-abag selects the antibody-antigen checkpoint. "
+                   "opendde-v2: wider OpenDDE (512 single/pair channels, 1.02 B params) for protein, DNA, RNA, "
+                   "ligand and ion complexes, with covalent bonds, modified residues and distance_constraint. "
                    "rf3: RoseTTAFold3 (AF3-family; MSA + template embedder + 48-block Pairformer "
                    "+ atom diffusion), MSA on by default; proteins, nucleic acids and ligands. "
                    "af2ig: AlphaFold2 initial-guess, the binder-design selection filter. It takes a "
@@ -4024,6 +4079,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
         1   every target failed
         2   some targets failed, some folded
     """
+    model = canonical_model(model)
     # Refuse a size this model is MEASURED not to fold, before anything opens a device. Placed
     # ahead of the model branch so both routes are covered by one call: past this point predict
     # forks into the scheduler path and the Boltz-2 path, and guarding each separately is how one
@@ -4044,7 +4100,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 if names & seen:
                     raise ValueError(f"job names {sorted(names & seen)} repeat across the directory's JSON files")
                 seen |= names
-                f = protenix_json.search(f, staged, use_template, use_rna_msa, **search_tools)
+                f = protenix_json.search(f, staged, use_template, use_rna_msa, **_default_seqres(model, search_tools))
                 if use_template:
                     protenix_json.check_template_tools(f)
                 protenix_json.stage(f, staged, seeds=[seed] if seed is not None else None,
@@ -4133,11 +4189,12 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     use_msa_server, msa_db_path = _resolve_msa_default(
         model, use_msa_server, msa_db_path, msa_endpoint, single_sequence, cache,
         controller, msa_server_url, msa_cache_only, msa_dir_opt)
+    use_envdb = _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server)
 
     from tt_bio.capabilities import unread_flags
 
-    if model in ("esmfold2", "esmfold2-fast", *PROTENIX_FAMILY, "openfold3", "openbind", "opendde",
-                 "opendde-abag", "rf3", "af2ig"):
+    if model in ("esmfold2", "esmfold2-fast", *PROTENIX_FAMILY, "openfold3", "openbind", *OPENDDE_FAMILY,
+                 "rf3", "af2ig"):
         # ESMFold2, Protenix, OpenFold3, OpenDDE and RF3 ride the SAME scheduler / worker /
         # progress path as Boltz-2: build a run config, then fan jobs across devices via
         # _local_workers + _dispatch_run (or submit to a running --controller). Only the
@@ -4159,7 +4216,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 f"on the card; --model boltz2 is the one model with a CPU/GPU path."
             )
         for n, on in [("--use_potentials", use_potentials),
-                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY))]:
+                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY, "opendde-v2"))]:
             if on:
                 click.secho(f"Note: --model {model} does not read {n}; ignoring it", fg="yellow")
         # --max_msa_seqs left at its default means "the depth this model already uses", not
@@ -4212,7 +4269,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
         data = Path(data).expanduser()
         out_dir_path = Path(out_dir).expanduser()
         out = out_dir_path / predict_results_dir_name(model, data.stem)
-        msa_dir = Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa"
+        msa_dir = msa_cache_dir(Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa", use_envdb)
         struct_dir = out / "structures"
         msa_dir.mkdir(parents=True, exist_ok=True)
         struct_dir.mkdir(parents=True, exist_ok=True)
@@ -4325,7 +4382,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     data = Path(data).expanduser()
     out_dir_path = Path(out_dir).expanduser()
     out = out_dir_path / predict_results_dir_name(model, data.stem)
-    msa_dir = Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa"
+    msa_dir = msa_cache_dir(Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa", use_envdb)
     struct_dir = out / "structures"
     msa_dir.mkdir(parents=True, exist_ok=True)
     struct_dir.mkdir(parents=True, exist_ok=True)

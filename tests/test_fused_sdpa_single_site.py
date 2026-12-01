@@ -201,7 +201,7 @@ def test_the_generic_op_route_is_only_reached_masked(monkeypatch):
     calls = [n for n in ast.walk(ast.parse((PKG / "protenix.py").read_text()))
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "sdpa"
              and isinstance(n.func.value, ast.Name) and n.func.value.id == "SG"]
-    assert len(calls) == 1 and isinstance(calls[0].args[4], ast.Name) and calls[0].args[4].id == "zs"
+    assert calls and all(isinstance(c.args[4], ast.Name) and c.args[4].id == "zs" for c in calls)
     pytest.importorskip("ttnn")
     tri = pytest.importorskip("tt_bio.triatt_sdpa")
     monkeypatch.setattr(tri, "_ENABLED", True)  # else both entries decline everything

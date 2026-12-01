@@ -51,6 +51,7 @@ constexpr uint32_t CP = get_compile_time_arg_val(8);
 // ABL (bench-only, trimul_tail.T2_ABL; 0 in every model path): bits that skip one stage's compute and
 // push its CB as is, so the stage's time drops out while the reader and writer move the same bytes.
 // 1 LayerNorm, 2 the p GEMM, 4 the gate GEMM + sigmoid (GATE), 8 the epilogue, 16 the epilogue's sigmoid (not GATE).
+// 64 runs the p GEMM twice into the same tiles (same output): the price of one more K x N GEMM in this kernel.
 constexpr uint32_t ABL = get_compile_time_arg_val(9);
 // EXTRA (MOVED only, 0 for every caller before AF2): 1 a bias on p, 2 a bias on the GATE g, each as Nt
 // tiles with the bias row in all 32 rows (c_19, p first), copied into DST before the K accumulation;
@@ -109,10 +110,15 @@ constexpr bool PSIG = false;
 // (UnpackToDestFp32, set by the host) beside the update and added by the SFPU, so z + update is one float32
 // rounding; the sum is packed float32 to c_2 (written over z) and bfloat16 to c_21 (over the trimul's input, the
 // copy the next sublayer reads). Two tiles a group, the update in DST 0-1 and z in 2-3.
+// T2_RNE (bfloat16 z, plain or GATE form; trimul_tail.RES_RNE): the same SFPU add with z unpacked from bfloat16 (exact),
+// then one round to nearest-even before the pack. The FPU add (DEST_TO_SRCA) instead truncates the update into srcA
+// and its bf16 sum breaks ties away from zero, an outward bias on every residual (state/opendde-v2/evidence/confshift.md).
 #ifdef T2_RES32
 constexpr uint32_t cb_copy = tt::CBIndex::c_21;
+#endif
+#if defined(T2_RES32) || defined(T2_RNE)
 constexpr uint32_t G = 2;
-static_assert(!FOLD && !EXTRA, "T2_RES32 is the plain or GATE form");
+static_assert(!FOLD && !EXTRA, "the SFPU residual add is the plain or GATE form");
 #else
 constexpr uint32_t G = 4;
 #endif
@@ -307,7 +313,7 @@ void kernel_main() {
         cb_wait_front(cb_g, blk);
         cb_reserve_back(cb_sg, blk);
 #endif
-        for (uint32_t mi = 0; mi < ((ABL & 2) && !PSIG ? 0 : Mb); ++mi) {
+        for (uint32_t pm = 0, mi = 0; pm < ((ABL & 2) && !PSIG ? 0 : (ABL & 64) ? 2 * Mb : Mb); ++pm, mi = pm % Mb) {
             for (uint32_t n0 = 0; n0 < Nt; n0 += SBW) {
                 if constexpr (!(ABL & 2)) {
                     tile_regs_acquire();
@@ -413,7 +419,7 @@ void kernel_main() {
         if constexpr (FOLD) cb_wait_front(cb_rstd, Mb);
         for (uint32_t t0 = 0; t0 < ((ABL & 8) ? 0 : blk); t0 += G) {
             tile_regs_acquire();
-#ifdef T2_RES32
+#if defined(T2_RES32) || defined(T2_RNE)
             sigmoid_tile_init();    // the SFPU add below reprograms it
 #endif
             if constexpr (FOLD) {
@@ -471,12 +477,15 @@ void kernel_main() {
                     for (uint32_t i = 0; i < G; ++i) round_bf16_rne_tile(i);
                 }
             }
-#ifdef T2_RES32
+#if defined(T2_RES32) || defined(T2_RNE)
             reconfig_data_format_srca(cb_z);
             copy_tile_to_dst_init_short(cb_z);
             for (uint32_t i = 0; i < G; ++i) copy_tile(cb_z, t0 + i, G + i);
             add_binary_tile_init();
             for (uint32_t i = 0; i < G; ++i) add_binary_tile(i, G + i, i);
+#ifdef T2_RNE
+            for (uint32_t i = 0; i < G; ++i) round_bf16_rne_tile(i);
+#endif
 #else
 #ifdef T2_Z8
             reconfig_data_format_srcb(cb_z);    // a bfp8 z (pair_bfp8z) unpacks into srcB in its own format
@@ -498,9 +507,9 @@ void kernel_main() {
             pack_reconfig_data_format(cb_copy);
             for (uint32_t i = 0; i < G; ++i) pack_tile(i, cb_copy);
 #else
-            for (uint32_t i = 0; i < 4; ++i) pack_tile(i, cb_out);
+            for (uint32_t i = 0; i < G; ++i) pack_tile(i, cb_out);
 #if T2STATS
-            for (uint32_t i = 0; i < 4; ++i) pack_tile(i, StCbs::x);   // c_22 has c_2's format
+            for (uint32_t i = 0; i < G; ++i) pack_tile(i, StCbs::x);   // c_22 has c_2's format
 #endif
 #endif
             tile_regs_release();

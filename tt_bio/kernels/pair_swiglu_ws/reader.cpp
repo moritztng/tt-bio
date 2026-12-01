@@ -13,6 +13,9 @@
 // is x, which compute keeps in c_5), and under WS_RESID2 the second
 // residual's into c_24 (common runtime arg 8).
 //
+// Under WS_GRES the float32 gate's row tile follows the residual's into c_31. The gate may broadcast over the
+// residual's leading dims (one sample's gate for every sample): WS_GRES_ROWS is its tile-row count, row r reads
+// gate row r % WS_GRES_ROWS.
 // Under WS_RES32 the residual is float32 (its pages are 4 KB; `tr` is c_20's page size either way).
 //
 // Under WS_RELU c_1 holds w1 alone ([KT, NH] tiles) and the row-replicated biases are read once into c_21 (b1, NH
@@ -75,6 +78,11 @@ void kernel_main() {
     constexpr auto r2_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
     const auto sr2 = TensorAccessor(r2_args, get_common_arg_val<uint32_t>(8));
     constexpr uint32_t cb_res2 = 24;
+#endif
+#ifdef WS_GRES   // the gate of `z + t * g`, z's form and float32; its address takes resid2's slot (never both)
+    constexpr auto gr_args = TensorAccessorArgs<r_args.next_compile_time_args_offset()>();
+    const auto sgr = TensorAccessor(gr_args, get_common_arg_val<uint32_t>(8));
+    constexpr uint32_t cb_gres = 31;
 #endif
 #endif
 #if defined(WS_RELU) || defined(WS_RELU_BW)
@@ -253,6 +261,13 @@ void kernel_main() {
             noc_async_read_page(r * CT + c, sr2, wr2);
         }
 #endif
+#ifdef WS_GRES
+        cb_reserve_back(cb_gres, CT);
+        uint32_t wg = get_write_ptr(cb_gres);
+        for (uint32_t c = 0; c < CT; ++c, wg += tr) {
+            noc_async_read_page((r % WS_GRES_ROWS) * CT + c, sgr, wg);
+        }
+#endif
 #endif
         noc_async_read_barrier();
 #if !defined(WS_RESID) || defined(WS_RES_X)
@@ -265,6 +280,9 @@ void kernel_main() {
         cb_push_back(cb_res, CT);
 #ifdef WS_RESID2
         cb_push_back(cb_res2, CT);
+#endif
+#ifdef WS_GRES
+        cb_push_back(cb_gres, CT);
 #endif
 #endif
     }

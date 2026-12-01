@@ -55,6 +55,14 @@ _DST_TILES = 4
 #: away from zero (both ROUND_MODE=0 rows are ~50 % wrong on ties and agree with `ttnn.add`), and
 #: the FPU's `add_tiles` is not the exact sum even into a 32-bit DEST (exact on 92.2 % of random
 #: pairs where the SFPU add is exact on 100 %). Moving either is a silent precision change.
+#: Pair residual sums round to nearest-even. z + update of two bfloat16 values lands on an exact tie
+#: often (0.3-1 % of a trunk z's elements per add), and the packer breaks every tie away from zero, so
+#: each residual pushes z outward along itself. Over OpenDDE's 48-block trunk that grew |z| by 4 %
+#: against float64, doubled its error and cost pTM ~0.015 on WH and BH alike with every lever off
+#: (state/opendde-v2/evidence/confshift.md). One switch for every pair residual: `_pair_sum` and add_rows
+#: (tenstorrent.py), the fused trimul tails (trimul_tail.RES_RNE) and the triangle-attention tail
+#: (triatt_qkv). `TT_BIO_PAIR_RNE_ADD=0` restores the packer's rounding everywhere.
+PAIR = env_flag("TT_BIO_PAIR_RNE_ADD", True)
 ADD_MODE = int(os.environ.get("TT_BIO_RNE_ADD_MODE", "1"))      # 0 FPU add_tiles, 1 SFPU
 ROUND_MODE = int(os.environ.get("TT_BIO_RNE_ROUND_MODE", "1"))  # 0 packer, 1 SFPU round-to-even
 GRAN = int(os.environ.get("TT_BIO_RNE_GRAN", "0")) or None

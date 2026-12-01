@@ -11,7 +11,7 @@ against the resident [K, 4c + 32] weight, written straight to the head-major q, 
 
 Not bit-exact with the two calls it replaces: the statistics are ln_prologue's (two-pass, fp32
 CBs) and the normed tile is packed to bf16 before the matmul, as T1 does. Lever `triatt_ln`.
-Declines (None) on anything but bf16 TILE DRAM operands with 32-channel heads and K <= 8 tiles.
+Declines (None) on anything but bf16 TILE interleaved operands (DRAM, or L1 where the CBs still fit beside it) with 32-channel heads and K <= 8 tiles.
 `transposed=True` norms x^T for the ending variant without writing it: the reader gathers each row
 tile of x^T from the 32 x tiles that hold it and shuffles rows in L1 (reader.cpp TR), so the
 `_pair_transpose` before the norm, a full read and write of the pair, is gone. Same arithmetic on the
@@ -85,6 +85,17 @@ LN_BLK = 1
 #: OpenDDE WH fast fold, same chip, 2 paired warm, CIFs identical, 1000 MHz (spd-m-opendde lnf): 512 75.40 -> 74.25 s,
 #: 640 117.96 -> 115.72 s, 288 null.
 LN_SHARE = True
+#: parts where `_plan` may take a column-group count that does not divide the core count, idling the remainder
+#: (at most G - 1 cores). Fewer groups read x fewer times; each output tile is still one core's full-K dot
+#: product, so the values do not change.
+IDLE_CORES = {"wormhole": False, "blackhole": True}
+#: LN_SHARE across G >= 3 column groups (plain read, any output dtype): the G cores of a row block read and norm
+#: every G-th row each and copy the rest from their partners, so x is read once instead of G times. Bit-identical
+#: by the LN_SHARE argument. OpenDDE v2's c_z 512 plans G = 3 on Blackhole (w 65 tiles): torch.equal, tri-att block
+#: 4.31 -> 3.83 ms at 256, 16.2 -> 14.4 at 512, 88.3 -> 82.1 at 1024 (lns-1118T1828, qb2). Wormhole (its own plan's G),
+#: OpenDDE v2 512 fold on a .103 Galaxy chip, AICLK median 1000 MHz, 2 ABBA pairs (2026-11-21): 168.69 -> 166.15 s, coords
+#: sha256 equal.
+LN_SHARE_WIDE = {"wormhole": True, "blackhole": True}
 _CACHE: dict = {}
 #: (served, declined, served with bfp8 q/k/v, served head-pitched, served with a head-major bias)
 STATS = [0, 0, 0, 0, 0]
@@ -109,10 +120,6 @@ def _check(x, w, ln_w, ln_b, ckc):
             return "dtype"
         if t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
             return "memcfg"
-    if x.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
-        # The ending variant's transposed pair is L1-resident: its ~0.6 MB a core beside these CBs
-        # is unmeasured, so it keeps the two-call path until a device run says it fits.
-        return "memcfg"
     shp, pad = [int(d) for d in x.shape], [int(d) for d in x.padded_shape]
     K = shp[-1]
     if len(shp) != 3 or shp != pad or K % TILE or K > 16 * TILE:
@@ -167,12 +174,13 @@ def _plan(kt, nw, tr, dev, ncores):
     they may take. At 8 heads x 32 (w 33 tiles wide, Protenix-v2) and K 256 one unit needs 1.12 MB
     of a 1.40 MB Wormhole bank, which a fixed fraction of the bank refused.
 
-    Groups are the divisors of the core count in increasing order (a core's group is c % G and its
-    rows c // G of an even split, so G must divide it), so any shape that fits at 1, 2 or 4 groups
-    plans exactly as before. Blackhole's 130 cores have no 4; Mol-1's c_z 448 (14 heads, w 57 tiles)
-    fits there at 5."""
+    A core's group is c % G and its rows c // G of an even split over the first ncores - ncores % G
+    cores; the rest idle. Where `IDLE_CORES` is off G must divide the core count: Blackhole's 130 cores
+    then skip 3 and 4, and OpenDDE v2's c_z 512 (w 65 tiles) plans at 5, reading x five times."""
+    from .tenstorrent import is_wormhole
     lcf = _lcf(dev)
-    for g in (d for d in range(1, min(ncores, nw) + 1) if ncores % d == 0):
+    idle = IDLE_CORES["wormhole" if is_wormhole() else "blackhole"]
+    for g in (d for d in range(1, min(ncores, nw) + 1) if idle or ncores % d == 0):
         nwg = -(-nw // g)
         for nb in ((2, 1) if tr else (0,)):
             if _cb_bytes(kt, nwg, nb, _share(g, tr, 1)) <= lcf:
@@ -184,7 +192,10 @@ def _share(g, tr, H, b8=True):
     """LN_SHARE applies: two column groups, plain read, head outputs, bfp8 q|k|v. With bf16 outputs the call is
     bound by its DRAM writes and sharing is slower (512 x c384: HiFi3 7.93 -> 8.72 ms, HiFi2 8.71 -> 9.12), with
     bfp8 it is not (HiFi3 8.02 -> 6.45, HiFi2 7.21 -> 5.66; lnsh3, .103, 1000 MHz)."""
-    return LN_SHARE and g == 2 and not tr and H > 0 and b8
+    from .tenstorrent import is_wormhole
+    if tr or H <= 0:
+        return False
+    return (LN_SHARE and g == 2 and b8) or (g >= 3 and LN_SHARE_WIDE["wormhole" if is_wormhole() else "blackhole"])
 
 
 def _nq(nq):
@@ -224,7 +235,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     # TR and HM split 16-row units (2 per row-tile pair (bt, jt)), the rest splits row tiles. Core c is in
     # column group c % g, and every group splits the same rows.
     units = tr or hm
-    split = split_rows(m // 16 if units else m, gx * gy // g)
+    split = split_rows(m // 16 if units else m, gx * gy // g) + [(0, 0)] * (g - 1)   # the idle remainder
     nq = max(q for _, q, _ in cols) if cols else 0
     lns = _share(g, tr, H, bool(nq))
     phys = lambda c: x.device().worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))  # noqa: E731
@@ -236,11 +247,12 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         n0, q, end = cols[c % g] if cols else ((c % g) * nw, 0, nwf)
         s = (c // g) % n if STAGGER and not units and n else 0
         bi = 4 * H - n0 if hm and 0 <= 4 * H - n0 < nw else 0xFFFF   # the bias tile's place in this group, if any
-        own = 2 + c % 2 if lns else 0
-        p = phys(c ^ 1) if lns else ttnn.CoreCoord(0, 0)
-        rd[cx][cy] = [r0, n if tr else rows, int(bool(tr)), MT, n0, s, own, p.x, p.y]   # TR reads units, plain rows
+        own = 2 + c % g if lns else 0
+        part = [phys(c - c % g + j) for j in range(g) if j != c % g] if lns and n else []   # partners, group order
+        rd[cx][cy] = [r0, n if tr else rows, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
+            + [0, 0] * (g - 1 - len(part))   # TR reads units, plain rows
         wr[cx][cy] = [r0, rows, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
-        cp[cx][cy] = [rows, q, c % 2, bi]
+        cp[cx][cy] = [rows, q, c % g, bi]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -258,7 +270,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk() + [("LNS", "1")] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
+        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, 2 * kt), _cb(2, core_grid, c2, outs[0].dtype),
@@ -347,8 +359,10 @@ def _hp(outs, H, MT):
 
 def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0):
     g, nw, tr = plan
-    key = (x.device().id(), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
-           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, LN_SHARE, tuple(cols or ()),
+    # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
+    # block's transpose) must not reuse a DRAM pair's program.
+    key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
+           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm)
     entry = _CACHE.get(key)
     if entry is None:
@@ -358,7 +372,16 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
                                   ln_b.buffer_address()]
     writer.common_runtime_args = [o.buffer_address() for o in outs]
     pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
-    ttnn.generic_op([x, w, ln_w, ln_b] + outs, pd)
+    try:
+        ttnn.generic_op([x, w, ln_w, ln_b] + outs, pd)
+    except RuntimeError as exc:
+        # `_plan` priced the CBs against the largest free L1 block. Where that block is a hole above a live
+        # buffer (an L1 pair) rather than the bottom region the CBs take, the launch refuses: decline.
+        if "circular buffers" not in str(exc):
+            raise
+        for o in outs:
+            ttnn.deallocate(o)
+        return _reject("cb_clash", x)
     STATS[0] += 1
     if H:
         return tuple(outs[:3]), outs[3], outs[4]

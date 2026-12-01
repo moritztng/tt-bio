@@ -92,6 +92,18 @@ def test_dit_lowp_formats_follow_the_dit_dtype_and_the_levers():
     assert T.dit_lowp(ttnn.float32, ckc) is None
 
 
+def test_dit_hifi2_drops_the_fp32_dits_bf16_linears_to_hifi2_and_keeps_fp32_accumulation():
+    ttnn = T.ttnn
+    ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                           fp32_dest_acc_en=True, packer_l1_acc=True)
+    with T.levers("dit_mm16+dit_hifi2"):
+        h2 = T.dit_lowp(ttnn.float32, ckc).ckc
+    with T.levers("dit_mm16"):
+        assert T.dit_lowp(ttnn.float32, ckc).ckc is ckc
+    assert (h2.math_fidelity, h2.fp32_dest_acc_en, h2.packer_l1_acc) == (ttnn.MathFidelity.HiFi2, True, True)
+    assert ckc.math_fidelity == ttnn.MathFidelity.HiFi4
+
+
 @pytest.mark.parametrize("fast", [False, True])
 def test_checkpoint_entry_takes_the_modes_set(monkeypatch, tmp_path, fast):
     import torch
@@ -161,7 +173,7 @@ def test_model_levers_take_the_mode_set_unless_a_harness_names_one(monkeypatch):
     monkeypatch.setenv("TT_BIO_LEVERS", "none")
     assert T.model_levers({"silu_f32"}, {"opm_b8"}) == frozenset()
     monkeypatch.setenv("TT_BIO_LEVERS", "normal-trimul_ibw")
-    assert T.model_levers((), ()) == T.NORMAL_LEVERS - {"trimul_ibw"}
+    assert T.model_levers() == T.NORMAL_LEVERS - {"trimul_ibw"}
 
 
 def test_trimul_levers_reach_their_kernels_only_inside_the_set():
@@ -251,11 +263,24 @@ def test_boltzgen_mode_sets_name_only_known_levers():
 
 
 def test_protenix_family_normal_set():
-    from tt_bio.opendde import BH_DIT, BH_NORMAL_LEVERS, BH_TRUNK, NORMAL_LEVERS as DDE, WH_APB
+    from tt_bio.opendde import BH_ATOM, BH_DIT, BH_NORMAL_LEVERS, BH_S15, BH_S15B, BH_S16, BH_S3, BH_S5, BH_S6, BH_S7, BH_S8, BH_S8P, BH_S9, BH_TRUNK, NORMAL_LEVERS as DDE, WH_APB, WH_S2
     from tt_bio.protenix import BRES_NORMAL, NORMAL_LEVERS, T2_TAIL, TRIATT_LN, WS_CHAIN
 
-    assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "apb_cat", "trimul_t1_3g"} and DDE <= set(T.LEVERS)
-    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"trimul_t1_3g"}) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+    assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "trimul_t1_c512", "apb_cat", "dit_z16", "dit_mask16", "dit_qbox", "dit_qkvf", "dit_rec_k", "trimul_t1_3g"} | WH_S2 and DDE <= set(T.LEVERS) | T.UNGRADED_LEVERS
+    assert WH_S2 == {"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"} and WH_S2 - {"dit_kc"} <= BH_DIT
+    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16", "dit_kc"}) | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"} | BH_S15 | BH_S15B | BH_S16 | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM
+    assert BH_S15B == {"dit_kv_res"}
+    assert BH_S16 == {"dit_lean", "triatt_sdpa_tail"}
+    assert BH_S15 == {"triatt_pack_grid", "triatt_stream", "trimul_t1_big", "triatt_tail_pg", "dit_mask_bf16", "dit_adaln_m5"}
+    assert BH_S3 == {"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_groups", "ws_hsplit"}
+    assert BH_S5 == BH_S3 | {"small_mm"}
+    assert BH_S6 == BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32"}
+    assert BH_S7 == BH_S6 | {"dit_shoist_mm", "dit_gres"}
+    assert BH_S8 == BH_S7 | {"atom_ws", "atom_kvcat", "ws_hsplit_mmred", "triatt_tail_zt"}
+    assert BH_S8P == BH_S8 | {"dit_mmgate"}
+    assert BH_S9 == BH_S8P | {"atom_gres"}
+    # Normal trunk at HiFi3 on both chips: HiFi2 put BH 9W3L in a low-ipTM mode.
+    assert "trunk_hifi3" in BH_NORMAL_LEVERS and "trunk_hifi2" not in BH_NORMAL_LEVERS | DDE
     assert BH_NORMAL_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
     assert NORMAL_LEVERS - T.NORMAL_LEVERS == {"transition_ws", "ws_l1acc", "trimul_t1_c256", "trimul_t1_c384"}
 

@@ -1,0 +1,79 @@
+{
+  "_": "Every public surface of the OpenDDE v2 release, as data. apply_surfaces.py applies it on release day and checks it with --check on every dry run.",
+  "model_id": "opendde-v2",
+  "display": "OpenDDE v2",
+  "author": "Aureka Biotechnologies",
+  "code_licence": "Apache-2.0",
+  "weights_licence": null,
+  "upstream_url": "https://github.com/aurekaresearch/OpenDDE",
+  "verdict_platform": "galaxy_wh",
+  "ttbio": [
+    {
+      "id": "readme_table",
+      "file": "README.md",
+      "after": "^\\| OpenDDE \\| Antibody-antigen co-folding \\|.*$",
+      "marker": "| `opendde-v2` |",
+      "text": "| [OpenDDE v2]({upstream_url}) | Wider OpenDDE from {author}: complexes of protein, DNA, RNA, ligands and ions, with distance constraints | [`predict`](#structure-prediction) | `opendde-v2` |"
+    },
+    {
+      "id": "readme_bullet",
+      "file": "README.md",
+      "after": "^- \\*\\*`opendde`\\*\\* / \\*\\*`opendde-abag`\\*\\*.*$",
+      "marker": "- **`opendde-v2`**",
+      "text": "- **`opendde-v2`**: [OpenDDE v2]({upstream_url}) from {author}, the OpenDDE network widened to 512 single and pair channels (1.02 B parameters against 0.66 B) with one new input, `distance_constraint`, which adds known distances to the pair representation before the first recycle. It runs on the same engine as `opendde` and takes the same chains, MSAs, templates, covalent bonds, modified residues and `constraint:` block; see [`docs/opendde-v2.md`](docs/opendde-v2.md).{perf_sentence}"
+    },
+    {
+      "id": "changelog",
+      "file": "CHANGELOG.md",
+      "section": "Added",
+      "marker": "**OpenDDE v2 (`--model opendde-v2`).**",
+      "text": "- **OpenDDE v2 (`--model opendde-v2`).** The new OpenDDE from {short_author} runs on Tenstorrent from its release day, on Wormhole and Blackhole, with every input upstream ships, including the new `distance_constraint`. See [`docs/opendde-v2.md`](docs/opendde-v2.md).{perf_sentence}"
+    },
+    {
+      "id": "notice",
+      "file": "NOTICE",
+      "marker": "OpenDDE and OpenDDE v2 (tt_bio/opendde.py",
+      "text": "{n}. OpenDDE and OpenDDE v2 (tt_bio/opendde.py, opendde_data.py, tt_bio/opendde_v2/,\n   tt_bio/tfg/). An independent ttnn reimplementation for Tenstorrent; no upstream\n   OpenDDE source is vendored. The architecture, the input format and the\n   checkpoints are by {author}; tt-bio downloads the checkpoints upstream publishes on\n   Hugging Face.\n   Source:        {upstream_url}\n   License:       {code_licence} (code); checkpoints under the terms upstream\n                  publishes with them{weights_terms}\n   Credit:        {author}, who gave us early access to OpenDDE v2"
+    },
+    {
+      "id": "model_page",
+      "file": "docs/opendde-v2.md",
+      "template": "docs/opendde_v2/release/opendde-v2.md"
+    },
+    {
+      "id": "capabilities",
+      "file": "tt_bio/capabilities.py",
+      "require": "\"opendde-v2\":",
+      "why": "the CLI must register the public id; while it registers only the codename every surface above names a model the CLI refuses"
+    }
+  ],
+  "japanfold": [
+    {
+      "id": "jf_changelog",
+      "file": "pages/docs/changelog.md",
+      "before": "^## ",
+      "marker": "OpenDDE v2 is available",
+      "text": "## {date}: OpenDDE v2\n\n- **OpenDDE v2 is available as `opendde-v2`.** The new OpenDDE from {short_author} co-folds\n  protein, DNA, RNA, ligand and ion complexes with covalent bonds, modified residues and the\n  new `distance_constraint`. Existing models and requests are unchanged.\n"
+    }
+  ],
+  "coworker": [
+    {
+      "id": "surface_watch",
+      "file": "scripts/surface_watch.py",
+      "replace": "\"opendde\": \\(\"OpenDDE\", r\"OpenDDE\"\\),",
+      "marker": "\"opendde-v2\": (\"OpenDDE v2\"",
+      "text": "\"opendde\": (\"OpenDDE\", r\"OpenDDE\"), \"opendde-v2\": (\"OpenDDE v2\", r\"OpenDDE[ -]?v2\"),"
+    },
+    {
+      "id": "deck_cell",
+      "file": "state/biodeck/src/extra_cells.json",
+      "cell": "opendde-v2.galaxy_wh",
+      "from": "VERDICT.json"
+    }
+  ],
+  "github_about": {
+    "require": "structure prediction",
+    "why": "the About names what the engine does, not models; a new fold model needs no About edit, only the check that it still says structure prediction"
+  },
+  "short_author": "Aureka"
+}

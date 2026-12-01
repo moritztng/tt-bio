@@ -10,8 +10,11 @@
 // The gate, the hidden and the output are bf16; x and the weights are bf16 or bfp8, each CB in its own format, and
 // srcA / srcB are reconfigured at every phase change. SW = 4 hidden tiles per fc1/fc2 pass, fc3 in groups of 4 output tiles
 // (one fp32 dest half each), so c_z = 256 (CT = 8) runs two fc3 groups per row tile.
-// WS_NO_{FC12,SILU,GATE,FC3} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py); the output
-// is then wrong by design. No production call sets them.
+// WS_NO_{FC12,SILU,GATE,FC3,LN} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py,
+// perf/opendde_v2/hsplit2/attr.py), on the math-thread and the WS_PACK_SILU paths alike; the output is then wrong by design. No production call sets them.
+// WS_RNE (not with WS_PACK_SILU): fc2's fp32 result is rounded to bf16 nearest-even in dest before the gate multiply
+// moves it to srcB, where the FPU reads it truncated. ttnn's linear rounds a2 before its multiply, so this matches the
+// four-program path (atom_ws; float64 test). The packs already round on Blackhole: rounding before them changed nothing.
 // WS_LN (the `ws_ln` lever): the caller's LayerNorm runs here instead, per row tile, from the raw x in c_5 into
 // c_0 (kernels/common/ln_prologue.hpp, shared with trimul T1/T2), so the normalised x never goes to DRAM.
 // WS_RMS with it: the norm is an RMSNorm (RFdiffusion3's pair Transition); the beta CB is loaded and unused.
@@ -44,6 +47,18 @@
 // z'^T, S = ONES @ sq^T, P *= rsqrt(S / C + eps), packed to c_30: row h of P is row i of head h's bias tile, which the
 // writer scatters there. W^T is c_7, the ones tile c_15. Same ops in the same order as pair_bias_rms with ROWS = 1, so
 // the biases equal rms_pair_bias(z') bit for bit.
+// WS_HS_FIRST / WS_HS_OUT32 (`pair_swiglu_hsplit`: a group of cores, one hidden chunk each, the float32 partial passed
+// core to core; dataflow in hs_reader.cpp / hs_writer.cpp). OUT32 packs fc3's fp32 dest unrounded into a float32 c_16
+// for the next core. The first core (WS_LN + WS_RES_X: seeded with the raw x) pops each normed row only after its
+// writer's token in c_29 says the row was relayed. Later cores take the partial as WS_RESID + WS_RES32 + WS_RES_NOCOPY
+// (float32 c_20 unpacked to dest, SFPU add); the last one packs bf16, the transition's only rounding.
+// WS_HS_SEED (`ws_hsplit_seed`, in place of WS_RES32 on the later cores): the float32 partial is unpacked into dest
+// first and fc3 accumulates on it, so fc3 runs four output tiles a pass (RES32 needs four dest slots for two) and
+// there is no SFPU add. The same float32 sum in another order: not bit-identical.
+// WS_GRES (with WS_RESID + WS_RES32; Protenix's atom transition, `atom_gres`): the gated residual `z + t * g`. fc3
+// runs from zero, the float32 gate row tiles of c_31 (unpacked to dest, as the residual) multiply its unrounded fp32
+// result on the SFPU, then the residual is added as under WS_RES32: one float32 rounding each, as ttnn's fp32
+// addcmul. The sum is written over z only (no bf16 copy). The FPU multiply would read t through srcB truncated.
 // WS_RELU_BW (that Transition's backward to its normed input): ((x @ w1 + b1 > 0) * (dy @ w2t)) @ w3 with w12 =
 // [w1 | w2^T] and w3 = w1^T, the SwiGLU program with b1 seeding fc1, a step function for the silu, and fc2 reading
 // the cotangent dy (c_23, KT tiles a row) instead of x. The hidden pre-activation is recomputed, never stored.
@@ -163,9 +178,11 @@ void fc1_gate(uint32_t j) {
     mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
     reconfig_data_format(cb_w12, cb_x);
     tile_regs_acquire();
+#ifndef WS_NO_FC12
     for (uint32_t k = 0; k < KT; ++k) {
         matmul_block(cb_x, cb_w12, k, k * 2 * NH + j, 0, false, SW, 1, KT);
     }
+#endif
 #endif
     tile_regs_commit();
     cb_reserve_back(cb_gate, SW);
@@ -277,6 +294,9 @@ void kernel_main() {
     constexpr uint32_t cb_res = 20;
 #endif
     constexpr uint32_t cb_x = 0, cb_w12 = 1, cb_w3 = 2, cb_gate = 3, cb_hid = 4, cb_out = 16;
+#ifdef WS_GRES
+    constexpr uint32_t cb_gres = 31;
+#endif
 #ifdef WS_RELU
     constexpr uint32_t cb_b1 = 21, cb_b3 = 22, W12 = NH;   // c_1 is w1 alone, [KT, NH]
 #else
@@ -325,7 +345,11 @@ void kernel_main() {
         constexpr bool keep_x = false;
 #endif
         auto pack_x = [](uint32_t i) { pack_tile<true>(0, cb_x, i); };
-#ifdef WS_RMS
+#if defined(WS_NO_LN)   // attribution only: the raw row is consumed, c_0 is pushed unwritten
+        cb_wait_front(LnCbs::x, LnCbs::Kt);
+        if constexpr (!keep_x) cb_pop_front(LnCbs::x, LnCbs::Kt);
+        (void)pack_x;
+#elif defined(WS_RMS)
         ln_prologue::rms_norm_row<LnCbs, decltype(pack_x), keep_x>(cb_x, pack_x);
 #else
         ln_prologue::layer_norm_row<LnCbs, decltype(pack_x), keep_x>(cb_x, pack_x);
@@ -337,6 +361,9 @@ void kernel_main() {
         cb_wait_front(cb_dy, KT);
 #endif
 #ifdef WS_PACK_SILU
+#ifdef WS_RNE
+#error "WS_RNE runs on the math thread's SFPU, which the packer-thread silu holds"
+#endif
         static_assert(SILU_POLY == 1 || SILU_POLY == 2);
         fc1_gate<KT, NH, SW, SILU_POLY>(0);
         for (uint32_t j = 0; j < NH; j += SW) {
@@ -354,12 +381,15 @@ void kernel_main() {
             mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
             reconfig_data_format(cb_w12, cb_x);
             tile_regs_acquire();
+#ifndef WS_NO_FC12
             for (uint32_t k = 0; k < KT; ++k) {
                 matmul_block(cb_x, cb_w12, k, k * 2 * NH + NH + j, 0, false, SW, 1, KT);
             }
+#endif
             cb_wait_front(cb_gate, SW);
             reconfig_data_format_srca(cb_w12, cb_gate);
 #endif
+#ifndef WS_NO_GATE
             UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                 false, false, cb_gate)));
             MATH((llk_math_eltwise_binary_init<ELWMUL, NONE, mul_fidelity, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
@@ -369,6 +399,7 @@ void kernel_main() {
                 MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, mul_fidelity,
                                               EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gate, cb_gate, i, true)));
             }
+#endif
             cb_pop_front(cb_gate, SW);
             tile_regs_commit();
             cb_reserve_back(cb_hid, SW);
@@ -476,6 +507,11 @@ void kernel_main() {
             reconfig_data_format_srca(cb_w12, cb_gate);  // bfp8 weights leave srcA in their format
 #endif
 #ifndef WS_NO_GATE
+#ifdef WS_RNE
+            for (uint32_t i = 0; i < SW; ++i) {
+                round_bf16_rne_tile(i);
+            }
+#endif
             UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
                 false, false, cb_gate)));
             MATH((llk_math_eltwise_binary_init<ELWMUL, NONE, mul_fidelity, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
@@ -496,7 +532,13 @@ void kernel_main() {
 #endif
         }
 #endif  // WS_PACK_SILU
+#ifdef WS_HS_FIRST
+        cb_wait_front(29, 1);    // the writer has relayed this normed row to the next core
         cb_pop_front(cb_x, KT);
+        cb_pop_front(29, 1);     // after c_0: a free token slot tells the writer row r has left c_0
+#else
+        cb_pop_front(cb_x, KT);
+#endif
 #ifdef WS_RELU_BW
         cb_pop_front(cb_dy, KT);
 #endif
@@ -519,7 +561,7 @@ void kernel_main() {
 #endif
 #endif
 #ifdef WS_L1ACC
-#ifdef WS_RESID
+#if defined(WS_RESID) && !defined(WS_GRES)
             mm_acc<NH, OG>(cb_hid, cb_w3, CT, c, cb_res, ri);
 #else
             mm_acc<NH, OG>(cb_hid, cb_w3, CT, c);
@@ -529,6 +571,11 @@ void kernel_main() {
             pack_reconfig_data_format(cb_out);
 #else
             tile_regs_acquire();
+#if defined(WS_RES32) && !defined(WS_RELU)
+            // the previous group's float32 copy re-pointed the unpacker; WS_RELU re-arms after its bias copy below
+            mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
+            reconfig_data_format(cb_w3, cb_hid);
+#endif
 #ifdef WS_RELU
             copy_tile_to_dst_init_short(cb_b3);
             reconfig_data_format_srca(cb_b3);
@@ -538,7 +585,15 @@ void kernel_main() {
             mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
             reconfig_data_format(cb_w3, cb_hid);
 #endif
-#if defined(WS_RESID) && !defined(WS_RES32)
+#if defined(WS_HS_SEED)
+            // the previous cores' float32 partial straight into dest (c_20 is UnpackToDestFp32), fc3 accumulating on it
+            copy_tile_to_dst_init_short_with_dt(cb_w3, cb_res);
+            for (uint32_t i = 0; i < OG; ++i) {
+                copy_tile(cb_res, i, i);
+            }
+            mm_block_init_short(cb_hid, cb_w3, false, OG, 1, NH);
+            reconfig_data_format(cb_w3, cb_hid);
+#elif defined(WS_RESID) && !defined(WS_RES32)
             seed_res<OG>(cb_res, cb_hid, cb_w3, NH, ri);
 #endif
 #ifndef WS_NO_FC3
@@ -547,8 +602,24 @@ void kernel_main() {
             }
 #endif
 #endif
-#ifdef WS_RES32
+#ifdef WS_GRES
+            cb_wait_front(cb_gres, OG);
+            copy_tile_to_dst_init_short(cb_gres);
+            reconfig_data_format_srca(cb_gres);
+            for (uint32_t i = 0; i < OG; ++i) {
+                copy_tile(cb_gres, i, OG + i);
+            }
+            mul_binary_tile_init();
+            for (uint32_t i = 0; i < OG; ++i) {
+                mul_binary_tile(i, OG + i, i);
+            }
+            cb_pop_front(cb_gres, OG);
+            copy_tile_to_dst_init_short(cb_res);
+            reconfig_data_format_srca(cb_res);
+#elif defined(WS_RES32)
             copy_tile_to_dst_init_short_with_dt(cb_w3, cb_res);
+#endif
+#ifdef WS_RES32
             for (uint32_t i = 0; i < OG; ++i) {
                 copy_tile(cb_res, i, OG + i);
             }
@@ -565,30 +636,30 @@ void kernel_main() {
 #endif
             tile_regs_commit();
             cb_reserve_back(cb_out, OG);
-#if defined(WS_RES32) && !defined(WS_RES_NOCOPY)
+#if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
             cb_reserve_back(cb_outb, OG);
 #endif
 #ifdef WS_PB
             cb_reserve_back(cb_zb, OG);
 #endif
             tile_regs_wait();
-#ifdef WS_RES32
+#if defined(WS_RES32) || defined(WS_HS_OUT32)
             pack_reconfig_data_format(cb_out);
 #endif
             pack_tile_block(0, cb_out, OG);
 #ifdef WS_PB
             pack_tile_block(0, cb_zb, OG);   // c_6 has c_16's format
 #endif
-#ifdef WS_Z8
+#if defined(WS_Z8) || defined(WS_HS_OUT32)
             pack_reconfig_data_format(cb_hid);
 #endif
-#if defined(WS_RES32) && !defined(WS_RES_NOCOPY)
+#if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
             pack_reconfig_data_format(cb_outb);
             pack_tile_block(0, cb_outb, OG);
 #endif
             tile_regs_release();
             cb_push_back(cb_out, OG);
-#if defined(WS_RES32) && !defined(WS_RES_NOCOPY)
+#if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
             cb_push_back(cb_outb, OG);
 #endif
 #ifdef WS_PB

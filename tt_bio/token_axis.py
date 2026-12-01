@@ -162,6 +162,10 @@ TOKEN_AXIS = {
         BUCKETED, TOKEN_BUCKET, "same trunk, confidence head and refiner as opendde",
         "same helper, same flag, same counters",
     ),
+    "opendde-v2": (
+        BUCKETED, TOKEN_BUCKET, "same trunk, confidence head and refiner as opendde",
+        "same helper, same flag, same counters",
+    ),
     "openfold3": (
         BUCKETED, TOKEN_BUCKET,
         "openfold3_fold.py OF3Fold.fold pads every trunk-side host feature to n_tok_trunk before "

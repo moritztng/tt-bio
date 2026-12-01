@@ -174,8 +174,13 @@ def test_kernel_page_expressions_match_the_python_mirror():
     assert "const uint32_t off0 = IL == 32 ? 0 : (r0 >> 4) * 2 * FB + (r0 & 15) * RB;" in gather
     assert "get_noc_addr(page, off0)" in gather
     assert "page += SS" in gather
-    assert "const uint32_t page = (b * CT + (q < CT ? q : q - CT)) * 32 * SS + cube;" in writer
-    assert "const uint32_t pg = (b * CT + (q < CT ? q : q - CT)) * 32 * St * St + cube;" in reader
+    assert "const uint32_t page = (b * R::CT + R::ch(q)) * 32 * SS + cube;" in writer
+    assert "const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;" in reader
+    unit = (KDIR / "unit.hpp").read_text()
+    assert "static constexpr uint32_t CT = T1PAIR ? QN / 2 : CT2 / 2;" in unit
+    assert "return T1PAIR ? q - Q0 < QN / 2 : q < CT2 / 2;" in unit
+    assert "return T1PAIR ? (q - Q0) % (QN / 2) : (q < CT ? q : q - CT);" in unit
+    assert "t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q)" in (KDIR / "compute.cpp").read_text()
     # T1_SPLIT: compute's even channel tiles (from the launch's first) go to the reader, the odd ones to the writer.
     assert "for (uint32_t q = Q0 + T1SPLIT; q < Q0 + QN; q += 1 + T1SPLIT)" in writer
     assert "for (uint32_t q = Q0; q < Q0 + QN; q += 2)" in reader
@@ -258,14 +263,14 @@ def _gather(src_tiles_faces, c, il=32, r0=0):
         st[d + FB:d + FB + RB] = src[s0 + i * TB + FB:s0 + i * TB + FB + RB]
     off0 = 0 if il == 32 else (r0 >> 4) * 2 * FB + (r0 & 15) * RB
     wlen = TB if il == 32 else (2 * FB if il == 16 else il * RB)
-    writes = [(off0, wlen)] + ([(off0 + FB, wlen)] if il == 8 else [])
+    writes = [(off0, wlen)] + ([(off0 + FB, wlen)] if il < 16 else [])
     return st, writes
 
 
 @pytest.mark.parametrize("S,masked,K,rows", [(64, True, 128, 32), (96, False, 128, 32), (64, True, 128, 16),
                                              (96, False, 128, 16), (64, True, 256, 16), (96, False, 256, 16),
                                              (64, True, 384, 8), (96, False, 384, 8), (64, True, 320, 8),
-                                             (96, False, 448, 8)])
+                                             (96, False, 448, 8), (64, True, 384, 4), (96, False, 128, 4)])
 def test_emulated_data_flow_matches_the_model(S, masked, K, rows):
     """The kernels' loops, page for page, against float64 torch: one launch of 32-row units at
     c_z 128 (or of 16-row halves, t1_rows), two channel groups of 16-row units writing half tiles
@@ -455,6 +460,22 @@ def test_t1_rows(plan_il, units, ncores, want, monkeypatch):
     assert TTL.t1_rows(plan_il, units, ncores) == min(plan_il, 16)
 
 
+@pytest.mark.parametrize("plan_il,units,ncores,want", [
+    (8, 64, 110, 4),      # OpenDDE v2 c_z 512 at 256 tokens on a p300c: 256 items 78 % -> 512 items 93 %
+    (8, 256, 110, 8),     # 512 tokens: 1024 items already 93 %
+    (8, 1024, 110, 8),    # 1024 tokens
+    (8, 64, 130, 8),      # 256 tokens on a p150a: 256 items 98 %
+    (16, 64, 110, 4),     # a 16-row plan halves twice where each step pays
+    (32, 256, 110, 16),   # whole units keep balance_split's single halving
+])
+def test_t1_rows_il4(plan_il, units, ncores, want, monkeypatch):
+    monkeypatch.setattr(TTL, "T1_ROWS", 0)
+    with T.levers({"trimul_t1_il4"}):
+        assert TTL.t1_rows(plan_il, units, ncores) == want
+    assert TTL.t1_rows(plan_il, units, ncores) == (plan_il // TTL.balance_split(units, ncores) if plan_il == 32
+                                                   else plan_il)
+
+
 @pytest.mark.parametrize("St,cores", [(16, 110), (16, 130), (8, 110), (12, 7)])
 def test_t1_pair_items_cover_each_face_pair_on_one_core(St, cores):
     """bfp8 at 8-row items (kernels/trimul_in_t1/unit.hpp): every (b, xt, h, yt) once, items 2k and 2k + 1 the two
@@ -484,3 +505,35 @@ def test_t1_pairs_only_where_balance_is_free():
     assert not TTL.t1_pair_free(items(256), 110, near=True) and not TTL.t1_pair_free(items(384), 130, near=True)
     assert all(TTL.t1_pair_free(nu, c, near=True) for nu in range(2, 4000, 2) for c in (72, 110, 130)
                if TTL.t1_pair_free(nu, c))
+
+
+TILE = 32
+
+
+def _route(q, ct2, q0, qn, pair):
+    """unit.hpp t1_q::Route: (is a, channel tile in the launch's own output)."""
+    if pair:
+        return q - q0 < qn // 2, (q - q0) % (qn // 2)
+    return q < ct2 // 2, q if q < ct2 // 2 else q - ct2 // 2
+
+
+def test_t1_pair_rows_put_each_groups_a_and_b_on_the_same_channels():
+    """trimul_t1_gx: with the weight rows in t1_pair_rows order, every T1PAIR launch writes a and b of the same
+    channels, and each output channel tile gets the weight rows the whole-hidden launch would give it."""
+    import torch
+    for ct2, groups in ((32, 8), (32, 4), (24, 3), (16, 2)):
+        h = ct2 * TILE // 2
+        w = torch.arange(2 * h, dtype=torch.float32)[:, None].expand(2 * h, 3)
+        wp = TTL.t1_pair_rows(w, groups)
+        assert sorted(wp[:, 0].tolist()) == w[:, 0].tolist()      # a permutation of the rows
+        for g in range(groups):
+            q0, qn, _, _ = TTL.t1_group(ct2, ct2 // 2, groups, g)
+            for q in range(q0, q0 + qn):
+                is_a, ch = _route(q, ct2, q0, qn, True)
+                row = int(wp[q * TILE, 0])                         # the stored row tile q reads
+                want = (g * (qn // 2) + ch) * TILE + (0 if is_a else h)
+                assert row == want, (ct2, groups, g, q)
+        # default routing unchanged: tile q is row q of [a | b]
+        for q in range(ct2):
+            is_a, ch = _route(q, ct2, 0, ct2, False)
+            assert (ch + (0 if is_a else ct2 // 2)) == q

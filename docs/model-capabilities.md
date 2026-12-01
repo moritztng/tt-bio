@@ -21,6 +21,7 @@ changing the structure. That prints a warning and the fold runs.
 | `openbind` | yes | refused | yes | yes | yes | yes | yes | yes | yes | yes | refused | refused | ignored, warns | refused | refused |
 | `opendde` | yes | refused | yes | yes | yes | yes | yes | yes | yes | yes | yes | refused | ignored, warns | yes | refused |
 | `opendde-abag` | yes | refused | yes | yes | yes | yes | yes | yes | yes | yes | yes | refused | ignored, warns | yes | refused |
+| `opendde-v2` | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | yes | refused | ignored, warns | yes | refused |
 | `rf3` | yes | refused | yes | yes | yes | refused | yes | yes | yes | yes | refused | refused | ignored, warns | refused | refused |
 | `af2ig` | refused | refused | refused | refused | refused | refused | refused | refused | refused | refused | refused | refused | ignored, warns | refused | refused |
 <!-- END CAPABILITY TABLE -->

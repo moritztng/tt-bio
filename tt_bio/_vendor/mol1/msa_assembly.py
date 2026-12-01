@@ -7,7 +7,8 @@ from typing import Any, Dict, Mapping, Optional
 import numpy as np
 
 from .constants import PROTEIN_CHAIN, RNA_CHAIN, STANDARD_POLYMER_CHAIN_TYPES, STD_RESIDUES_WITH_GAP
-from .msa_utils import MSA_GAP_IDX, MSAPairingEngine, NUM_SEQ_NUM_RES_MSA_FEATURES, RawMsa, map_to_standard
+from .msa_utils import (MSA_GAP_IDX, MSAPairingEngine, NUM_SEQ_NUM_RES_MSA_FEATURES, RawMsa, map_to_standard,
+                        residue_counts)
 
 
 class FeatureAssemblyLine:
@@ -90,9 +91,7 @@ class FeatureAssemblyLine:
             )
             # Compute Profile
             msa = chain_feat["msa"]
-            prof = (msa[..., None] == np.arange(len(STD_RESIDUES_WITH_GAP))).sum(
-                axis=0
-            ) / msa.shape[0]
+            prof = residue_counts(msa, len(STD_RESIDUES_WITH_GAP)) / msa.shape[0]
             chain_feat.update(
                 {
                     "profile": prof.astype(np.float32),
