@@ -139,4 +139,24 @@ def test_ranked_residual_deg_generation():
 
 
 def test_wormhole_smoke_if_available():
-    pytest.skip("Wormhole smoke runs on WH host when available; Blackhole primary verified")
+    ttnn = pytest.importorskip("ttnn")
+    arch = str(ttnn.get_arch_name()).lower()
+    if "wormhole" not in arch:
+        pytest.skip(f"Wormhole device not available (detected arch={arch})")
+
+    from tt_bio.cellgemma.model import CellGemmaTTNN
+
+    torch.manual_seed(42)
+    cfg = _tiny_cfg()
+    ref = CellGemmaReference(cfg).eval()
+    device = ttnn.open_device(device_id=0)
+    try:
+        tt_model = CellGemmaTTNN(cfg, ref.state_dict(), device)
+        ids = torch.randint(3, 250, (1, 16))
+        with torch.no_grad():
+            ref_logits = ref(ids)
+            tt_logits = tt_model.forward(ids)
+        assert torch.isfinite(tt_logits).all()
+        assert _pcc(ref_logits, tt_logits) > 0.99
+    finally:
+        ttnn.close_device(device)
