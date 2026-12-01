@@ -6,6 +6,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **BoltzGen `--fast` is about 3 % faster on Blackhole.** Token-DiT AdaLN now runs as one fused `ln_split` program
+  (`adaln_at`, already on by default on Wormhole). On one Blackhole chip at 1343 MHz median, 514-token designs drop
+  from 18.38 to 17.83 s each and pass the 40-design fast accuracy grade (`design_iptm` -0.021 [-0.055, +0.013],
+  `design_ptm` +0.022, filter 40/40). Normal mode is unchanged.
 - **RFD4-Proteina fuses pair bias into the pair transition on Blackhole, about 1 % faster at 512 tokens.**
   The pair transition now writes the next attention group's pair biases directly in 64 B rows (`pair_bias_fuse`,
   already on by default on Wormhole, now also on Blackhole normal and `--fast`). On one p300c chip at 1212 to
