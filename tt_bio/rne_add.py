@@ -59,7 +59,7 @@ _DST_TILES = 4
 #: often (0.3-1 % of a trunk z's elements per add), and the packer breaks every tie away from zero, so
 #: each residual pushes z outward along itself. Over OpenDDE's 48-block trunk that grew |z| by 4 %
 #: against float64, doubled its error and cost pTM ~0.015 on WH and BH alike with every lever off
-#: (state/kestrel/evidence/confshift.md). One switch for every pair residual: `_pair_sum` and add_rows
+#: (state/opendde-v2/evidence/confshift.md). One switch for every pair residual: `_pair_sum` and add_rows
 #: (tenstorrent.py), the fused trimul tails (trimul_tail.RES_RNE) and the triangle-attention tail
 #: (triatt_qkv). `TT_BIO_PAIR_RNE_ADD=0` restores the packer's rounding everywhere.
 PAIR = env_flag("TT_BIO_PAIR_RNE_ADD", True)

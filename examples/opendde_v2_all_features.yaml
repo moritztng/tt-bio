@@ -1,0 +1,27 @@
+version: 1
+# Every OpenDDE v2 input feature in one job (card-free featurization: tests/test_opendde_v2_io.py). Fold with:
+#   tt-bio predict examples/opendde_v2_all_features.yaml --model opendde-v2 --single_sequence
+sequences:
+  - protein:
+      id: [A, B]                  # homodimer: entity 1, copies 1 and 2
+      sequence: MKTAYIAKQRXGLNC   # X = unknown residue, reduced to its backbone
+      modifications:
+        - {position: 5, ccd: PTR}
+  - rna: {id: R, sequence: GGAUNC}   # N = unknown nucleotide
+  - dna: {id: D, sequence: GATNC}    # N = unknown deoxynucleotide (DN)
+  - ligand: {id: L, ccd: ATP}
+  - ligand: {id: S, smiles: CC(=O)Oc1ccccc1C(=O)O}
+  - ligand: {id: F, file: ../tests/data/mol1_io/inputs/caffeine.sdf}
+  - ligand: {id: G, ccd: [NAG, NAG]} # glycan chain, linked to Asn below
+  - ligand: {id: M, ccd: MG}         # ion
+constraints:
+  - bond: {atom1: [A, 14, ND2], atom2: [G, 1, C1]}
+distance_constraint:              # upstream JSON field, unchanged; entity = 1-based `sequences` entry
+  pair:
+    - left: [{entity: 1, copy: 1, positions: [3]}]
+      right: [{entity: 1, copy: 2, positions: [3]}]
+      max_distance: 12.0
+  site:
+    - source: [{entity: 4}]
+      site: [{entity: 1, copy: 1, positions: [5, 6]}]
+      max_distance: 8.0

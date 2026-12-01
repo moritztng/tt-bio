@@ -389,12 +389,12 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
     # opendde-v2 shares opendde's trunk, and opendde FREEZES that trunk at 1536 on Blackhole and
     # takes the chip with it. Both rows below are set from opendde-v2's OWN walks, not inherited:
     # Blackhole folds every rung to 1536 with the chip opening clean after each; Wormhole folds
-    # to 1280 and fails cleanly (DRAM fragmentation) at 1344. Evidence: state/kestrel/evidence/ on pc.
+    # to 1280 and fails cleanly (DRAM fragmentation) at 1344. Evidence: state/opendde-v2/evidence/ on pc.
     "opendde-v2": {
         "blackhole": Ceiling(
             residues=1536, pass_at=1536, fail_at=None, binds=LADDER_TOP, mechanism=NO_FAILURE,
             ladder_ligand_atoms=0,
-            evidence="its OWN walk, not inherited from opendde. perf/kestrel/ceiling/walk.py on qb2 "
+            evidence="its OWN walk, not inherited from opendde. perf/opendde_v2/ceiling/walk.py on qb2 "
                      "p300c chip 2 with its pair chip 3 booked and held idle, tt-bio 51afb8e6e, "
                      "2026-11-16 09:20-11:24Z, scripts/capacity_fixture.py's all-protein tandem "
                      "chain with its alignment, 10 recycles, 200 steps, 5 samples, guard off, "
@@ -406,16 +406,16 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
                      "of 10 at 1536 on the same board type; opendde-v2 ran through it. LADDER_TOP "
                      "because 1536 is the top of the walk, nothing above it has run, so 1537 and "
                      "up stay refused. Below the walk, the fair-protocol gate folded k1024_7wux "
-                     "(perf/kestrel/fair/qb2arm.sh, 976 residues plus ligands, 1024 TOKENS) five "
+                     "(perf/opendde_v2/fair/qb2arm.sh, 976 residues plus ligands, 1024 TOKENS) five "
                      "times on qb2 p300c chip 1, "
                      "2026-11-14, tt-bio 50fc41ac6, warm 366.4-374.3 s at 1200-1212 MHz "
-                     "(state/kestrel/evidence/tt-galaxy_bh.jsonl). The wall is on TOKENS and "
+                     "(state/opendde-v2/evidence/tt-galaxy_bh.jsonl). The wall is on TOKENS and "
                      "ladder_ligand_atoms=0 leaves no room for a ligand on top of 1536 residues",
         ),
         "wormhole_b0": Ceiling(
             residues=1280, pass_at=1280, fail_at=1344, binds=MEMORY, mechanism=FRAGMENTATION,
             ladder_ligand_atoms=0,
-            evidence="its OWN walk, not inherited from opendde. perf/kestrel/ceiling/wh.sh on the "
+            evidence="its OWN walk, not inherited from opendde. perf/opendde_v2/ceiling/wh.sh on the "
                      "UF-EV-A6-GWH02 Galaxy (.112), two reserved-lend chips, tt-bio 0a5bc6964, "
                      "2026-11-15 22:35Z-11-16 00:12Z, all-protein fixtures with alignment, 10 "
                      "recycles, 200 steps, 5 samples, guard off, AICLK median 1000 MHz sampled "
@@ -425,7 +425,7 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
                      "2027 s: 6.54 GiB requested, 826.7 MiB free but the largest block 512.6 MiB "
                      "(fragmentation); 1408 fails the same way at trunk recycle 1 on chip 28. "
                      "Both failures are clean refusals and the chip opened healthy after each "
-                     "(state/kestrel/evidence/ceiling.md). Below the walk, the fair-protocol gate "
+                     "(state/opendde-v2/evidence/ceiling.md). Below the walk, the fair-protocol gate "
                      "folded k1024_7wux (976 residues plus ligands, 1024 TOKENS) 40 times on 20 "
                      "GWH01 chips at 839.8-861.7 s, 1000 MHz (evidence/tt-galaxy_wh.jsonl). The "
                      "wall is on TOKENS and ladder_ligand_atoms=0 leaves no room for a ligand on "

@@ -47,7 +47,7 @@
 // LN_FIDELITY: the math fidelity of the prologue's multiplies and row reductions (default the kernel's own, so every
 // kernel that does not set it compiles to the same instructions). pair_swiglu_hsplit runs its matmuls at HiFi2 for bfp8
 // weights and sets HiFi4 here: at HiFi2 the full-precision LN operands lose low bits (update rel_rms vs float64 0.030
-// against 0.019 for ttnn.layer_norm, BH c_z 512, perf/kestrel/transos/ab.py).
+// against 0.019 for ttnn.layer_norm, BH c_z 512, perf/opendde_v2/transos/ab.py).
 #ifndef LN_FIDELITY
 #ifdef UCK_CHLKC_MATH
 #define LN_FIDELITY MATH_FIDELITY

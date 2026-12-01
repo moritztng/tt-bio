@@ -28,7 +28,7 @@ def test_c512_takes_five_launches():
 
 
 def test_regroup_at_il4_takes_wider_groups(monkeypatch):
-    """trimul_t1_il4g: Kestrel's c_z 512 key at 4-row items fits 4 groups (8 + 8 + 8 + 8 launches); at the plan's
+    """trimul_t1_il4g: OpenDDE v2's c_z 512 key at 4-row items fits 4 groups (8 + 8 + 8 + 8 launches); at the plan's
     own rows, or with the lever off, the plan's 8 groups and the lnpass layout stand."""
     from tt_bio import tenstorrent as T
     key = (16, 32, 16)

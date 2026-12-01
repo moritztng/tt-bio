@@ -43,7 +43,7 @@ TAIL_ABL = 0
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
 # Largest S the lever serves. At 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
-# of the fold than this kernel does (state/kestrel/WC/ZPASS.md), so the site falls through to it.
+# of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so the site falls through to it.
 MAX_S = 512
 # Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
 GATE_PACK_THREAD_EN = True

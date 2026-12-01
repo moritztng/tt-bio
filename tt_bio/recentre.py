@@ -1,7 +1,7 @@
 """`AttentionPairBias._recentre` on the concatenated heads as one Tensix program: o + (1 - o[.., d]) v per head.
 
 The ttnn composition is six programs a call, each a full fp32 pass over [S, N, H * P] (rsub, two ones-lane
-matmuls, a v slice copy, multiply, add); on the 512-token Kestrel DiT that is 15.8 ms of a 108 ms Blackhole step.
+matmuls, a v slice copy, multiply, add); on the 512-token OpenDDE v2 DiT that is 15.8 ms of a 108 ms Blackhole step.
 Here o and v are read once and the output written once. The arithmetic is the composition's: 1 - x on the SFPU,
 the complement broadcast over the head's first d lanes by a matmul against selector tiles at the caller's fidelity
 (rounding only the complement, as the host path does, and summing exact zeros), then an fp32 multiply and add on

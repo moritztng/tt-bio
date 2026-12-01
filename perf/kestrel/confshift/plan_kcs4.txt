@@ -1,2 +1,0 @@
-k_rne 8c5h-assembly1 42 none /home/ttuser/conf/kestrel/confshift/cache_k_rne replay_rne
-k_rne_hifi 8c5h-assembly1 42 none /home/ttuser/conf/kestrel/confshift/cache_k_rne_hifi replay_rne_hifi

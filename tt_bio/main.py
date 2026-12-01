@@ -169,11 +169,10 @@ PREDICT_MODELS = tuple(_MODEL_RESULTS_PREFIX)
 # weights were trained on. Anything that means "either OF3 checkpoint" reads this.
 OF3_FAMILY = ("openfold3", "openbind")
 
-# The OpenDDE engine (tt_bio.opendde): the public checkpoints and Kestrel, its wider variant with a
-# distance-constraint input. Anything that means "rides the OpenDDE worker path" reads this.
+# The OpenDDE engine (tt_bio.opendde): OpenDDE, OpenDDE-AbAg, and OpenDDE v2 (wider variant with a
+# distance-constraint input). Anything that means "rides the OpenDDE worker path" reads this.
 OPENDDE_FAMILY = ("opendde", "opendde-abag", "opendde-v2")
-# Pre-release codename of `opendde-v2`, accepted wherever a model id enters so runs written against it keep working.
-MODEL_ALIASES = {"kestrel": "opendde-v2"}
+MODEL_ALIASES = {}
 
 
 def canonical_model(model):
@@ -3872,8 +3871,8 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
 @click.option("--cache", default=lambda: os.environ.get("BOLTZ_CACHE", str(Path("~/.boltz").expanduser())))
 @click.option("--checkpoint", type=click.Path(exists=True, dir_okay=False), default=None,
               help="Weights to fold with instead of the shipped ones (boltz2, openfold3, "
-                   "openbind, protenix-v1/v2, mol1, kestrel). kestrel has no shipped weights and needs it (or "
-                   "$TT_BIO_KESTREL). For openfold3 this can be a checkpoint "
+                   "openbind, protenix-v1/v2, mol1, opendde-v2). opendde-v2 needs it (or "
+                   "$TT_BIO_OPENDDE_V2) until public weights are wired. For openfold3 this can be a checkpoint "
                    "`tt-bio train` wrote.")
 @click.option("--accelerator", type=click.Choice(["gpu", "cpu", "tenstorrent"]), default="tenstorrent")
 @click.option("--recycling_steps", default=None, type=int,

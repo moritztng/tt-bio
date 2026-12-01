@@ -7,7 +7,7 @@
 // RNE=0: FPU add_tiles, then the pack. That is the arithmetic `ttnn.add` does on two bfloat16
 // operands (rne_add/compute_rne_add.cpp measures the two equal element for element), so the
 // in-place sum writes the bytes `add_` would -- including the packer's ties-AWAY-from-zero
-// rounding, which on a residual stream is an outward bias on every add (state/kestrel/evidence/
+// rounding, which on a residual stream is an outward bias on every add (state/opendde-v2/evidence/
 // confshift.md: +4 % |z| over a 48-block trunk).
 // RNE=1: rne_add's exact arm -- SFPU add (exact in fp32) and `rne_bf16_in_place`, so the pack is a
 // pure format change and the sum is round-half-to-even, the bytes `rne_add` writes. Two DEST

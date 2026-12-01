@@ -1014,7 +1014,7 @@ def _t2_zw(kt, nt, x):
     return T2_ZW or ((kt, nt) in T2_ZW_KEYS and _rows(x) <= T2_ZW_MAX_ROWS)
 
 
-# trimul_t2_wmc: the plain-form T2 also multicasts at these keys, up to the given row count. Kestrel's c_z 512 (16, 16)
+# trimul_t2_wmc: the plain-form T2 also multicasts at these keys, up to the given row count. OpenDDE v2's c_z 512 (16, 16)
 # at 256 tokens: 1.30 -> 1.08 ms a call, torch.equal (tail_t2.py --mcast, qb2 p300c c0, 11-21); at 512 it loses
 # (3.64 -> 3.87 ms), so the gate stops at 256 x 256 rows.
 T2_WMC_MAX_ROWS = {(16, 16): 256 * 256}
@@ -1025,7 +1025,7 @@ def _t2_mcast(kt, nt, gate, extra, grid, rows):
     return on and not gate and not extra and grid[0] * grid[1] > 1
 
 
-# trimul_tail_hifi2: the plain-form tail's p GEMM at HiFi2 at these (kt, nt) keys, RFD4's (8, 12) and Kestrel's c_z 512
+# trimul_tail_hifi2: the plain-form tail's p GEMM at HiFi2 at these (kt, nt) keys, RFD4's (8, 12) and OpenDDE v2's c_z 512
 # (16, 16); the LayerNorm and epilogue multiplies keep the caller's fidelity (compute_ln.cpp T2_MM_FID). T2_HIFI2 forces
 # it on for the benches.
 T2_HIFI2 = False
@@ -1781,7 +1781,7 @@ def t1_group(ct2, ntg, groups, g):
 
 # trimul_t1_lnpass: under T1_LN1 the launches after the first read xn and run no layer_norm, so their circular buffers
 # are ~320 KB a core smaller at c_z 512 (t1_cb_plan `pre`) and fit wider channel groups. The first launch keeps the
-# plan's group; the rest take the widest multiple of it that fits. Kestrel's c_z 512: 4 + 8 + 8 + 8 + 4 tiles, five
+# plan's group; the rest take the widest multiple of it that fits. OpenDDE v2's c_z 512: 4 + 8 + 8 + 8 + 4 tiles, five
 # launches instead of eight, so xn is read back four times instead of seven (T1 is data-movement-bound there: the
 # stage ablation reads 11.35 of 11.93 ms with every compute stage skipped). Every channel tile is computed as before,
 # so it is on by default: torch.equal with the eight-launch plan at 256 and 512 tokens on BH, T1 512 12.35 -> 11.02 ms.
@@ -1795,7 +1795,7 @@ def t1_regroup(key, w8, il, mask=True, nb=None):
     """The plan's channel groups, or under `trimul_t1_il4g` (T1_REGROUP forces it), where t1_rows cut the items below
     the plan's rows, the fewest groups (a divisor of the plan's) whose first launch fits L1 at those rows: the row
     CBs shrink with il, so wider groups fit and T1 runs fewer launches, each reading xn once. Every channel tile is
-    computed as before (bit-identical). Kestrel's c_z 512 at 256 tokens: IL 4 takes 4 groups, 4 launches, not 5."""
+    computed as before (bit-identical). OpenDDE v2's c_z 512 at 256 tokens: IL 4 takes 4 groups, 4 launches, not 5."""
     groups, plan_il = t1_plan(key, w8)
     if il >= plan_il or not (T1_REGROUP or _lever("trimul_t1_il4g")):
         return groups
@@ -1870,7 +1870,7 @@ T1_LN1 = True
 # 512 halves is 5 rounds against 4.65 (93 %). Bit-exact (same digest at 64/128/512, identical CIFs);
 # the op runs 2.07 -> 1.78 ms at 512 on a p150a. A/B knob; 0 = balance_split's choice (production).
 T1_ROWS = 0
-# T1_IL4 (lever trimul_t1_il4): a plan that already runs 16- or 8-row items (Kestrel's c_z 512 plans 8) halves them
+# T1_IL4 (lever trimul_t1_il4): a plan that already runs 16- or 8-row items (OpenDDE v2's c_z 512 plans 8) halves them
 # again while balance_split lifts the core-round fill by >= 10 %, down to the kernel's 4-row items. 256 tokens on a
 # 110-core p300c chip: 256 items fill 78 % of the rounds (busiest core 3, mean 2.33), 512 items 93 %. At 512 tokens
 # 8-row items are already at 93 %, so the rule leaves 512 and up alone. Rows only move between cores (same LN, same
@@ -1899,7 +1899,7 @@ T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1}
 # rel_rms against float64 identical to every digit across arms (state/spd-m-esmfold-3.md, t1k, t1pb).
 # c512 (four channel-group launches): the whole module (T1 + einsum + tail) under OpenDDE's Blackhole
 # normal set, qb2 p300 chip at 1118-1318 MHz in-loop, output torch.equal: 5.44 -> 4.76 ms at 256 tokens,
-# 15.7 -> 15.5 at 512, both orientations (perf/kestrel/wcfuse/t1mc.py).
+# 15.7 -> 15.5 at 512, both orientations (perf/opendde_v2/wcfuse/t1mc.py).
 T1_MCAST = {(12, 16, 12): 1, (10, 20, 10): 1, (14, 28, 14): 1, (8, 16, 8): 2, (16, 32, 16): 1}
 # Largest token count a key multicasts at. c512 at 1024 tokens (trimul_t1_3g, one process, interleaved, qb2 c1 at
 # 1093-1150 MHz, output torch.equal): 62.4 -> 63.7 ms and 63.4 -> 64.8 ms with the multicast, so it stops at 512.

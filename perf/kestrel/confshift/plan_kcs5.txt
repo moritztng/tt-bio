@@ -1,6 +1,0 @@
-k_fix 8c5h-assembly1 42 none /home/ttuser/conf/kestrel/confshift/cache_k_fix fixrows
-k_fix_ship 8c5h-assembly1 42 ship /home/ttuser/conf/kestrel/confshift/cache_k_fix_ship fixrows
-k_host_all 8c5h-assembly1 42 none /home/ttuser/conf/kestrel/confshift/cache_k_host_all host:all
-k_host_tmul 8c5h-assembly1 42 none /home/ttuser/conf/kestrel/confshift/cache_k_host_tmul host:tmul_out,tmul_in
-k_host_tatt 8c5h-assembly1 42 none /home/ttuser/conf/kestrel/confshift/cache_k_host_tatt host:tatt_start,tatt_end
-k_host_trans 8c5h-assembly1 42 none /home/ttuser/conf/kestrel/confshift/cache_k_host_trans host:trans_z

@@ -30,7 +30,7 @@ PAIR_TRANSPOSE_ADD = env_flag("TT_BIO_PAIR_TRANSPOSE_ADD", True)
 GRAN = 4                  # sums per DEST batch: a 32-bit DEST holds four tiles
 #: Output tiles the reader shuffles; the writer shuffles the rest and also carries the z traffic, so this
 #: kernel wants a larger reader share than pair_transpose. Blackhole at C 512, every arm torch.equal to
-#: pair_transpose + add_ (perf/kestrel/wctrunk/tadd_ab.py, 1337-1350 MHz): QR 8 / 12 / 16 / 20 at S 256
+#: pair_transpose + add_ (perf/opendde_v2/wctrunk/tadd_ab.py, 1337-1350 MHz): QR 8 / 12 / 16 / 20 at S 256
 #: 0.792 / 0.776 / 0.748 / 0.746 ms, S 512 3.065 / 3.000 / 2.863 / 2.930, S 1024 15.00 / 14.58 / 13.96 / 14.36.
 #: Wormhole and narrower pairs were not measured and keep 8. None picks per arch and width.
 QR = None

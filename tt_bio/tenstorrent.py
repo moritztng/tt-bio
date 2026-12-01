@@ -755,7 +755,7 @@ _FAST_MODE = False
 #                   T1 (3 GiB) costs the trunk tri_att its single pass
 #   trimul_t1_big   T1 by channel group (as trimul_t1_gx) and T2 for a pair past SEQ_LEN_MORE_CHUNKING or past
 #                   TRIMUL_IN_NORM_ROWBLOCK_BYTES, where the trimul otherwise norms, projects and tails in 128-row
-#                   blocks: Kestrel's refiner at 1024 aa (1952 structural tokens, a 3.9 GB pair). T1 never holds the
+#                   blocks: OpenDDE v2's refiner at 1024 aa (1952 structural tokens, a 3.9 GB pair). T1 never holds the
 #                   normed pair the byte gate protects; it may hold a quarter of the part's DRAM, so a 12 GiB
 #                   Wormhole chip declines and keeps the row blocks. A refusal falls back to them
 #   trimul_t1_lnpass under T1_LN1, T1's xn-reading launches (no layer_norm, smaller buffers) take wider channel
@@ -971,17 +971,17 @@ _FAST_MODE = False
 #                   Blackhole (`_DIT_STEP_MM_BH`, fp32 accumulation only, picked per M): a 768-wide token DiT's
 #                   linears, -6..-29 % a call where an arm beat ttnn's program. In no Blackhole set (GATED).
 #   trimul_t1_il4   T1's 16- or 8-row work items halve down to 4 rows where that lifts the core-round fill >= 10 %
-#                   (`trimul_tail.T1_IL4`: Kestrel 256 tokens on 110 cores, 78 -> 93 %). Bit-identical.
+#                   (`trimul_tail.T1_IL4`: OpenDDE v2 256 tokens on 110 cores, 78 -> 93 %). Bit-identical.
 #   trimul_t1_il4g  where trimul_t1_il4 cut the rows, the freed L1 takes wider channel groups (`trimul_tail.t1_regroup`):
-#                   fewer launches, xn read fewer times. Kestrel 256: 4 launches instead of 5. NOT bit-identical: the a
+#                   fewer launches, xn read fewer times. OpenDDE v2 256: 4 launches instead of 5. NOT bit-identical: the a
 #                   output differs from the plan's groups at 256 and 512 (b and g equal), 3.22 -> 3.13 ms a T1 call.
 #   dit_mmgate      the fp32 token DiT's transition hidden silu(x a1) * (x a2) as one gated minimal_matmul (`mm_gate`,
 #                   [a1 | a2] interleaved per half N block), in place of two linears and a multiply: the product comes
 #                   from the fp32 accumulator and is rounded to bf16 once. Not bit-identical (GATED), in no set.
 #   trimul_t2_wmc   the plain-form T2 reads Wp, gamma and beta on one core and multicasts them at `trimul_tail.T2_WMC_MAX_ROWS`
-#                   (Kestrel's c_z 512 up to 256 tokens: 1.30 -> 1.08 ms a call). Bit-identical.
+#                   (OpenDDE v2's c_z 512 up to 256 tokens: 1.30 -> 1.08 ms a call). Bit-identical.
 #   ws_hsplit_wmc   ws_hsplit's groups laid out as columns of n-row bands, so every core of a band row holds the same hidden
-#                   chunk and the row's first core reads it once and multicasts it (`pair_swiglu_ws.hs_layout`): Kestrel
+#                   chunk and the row's first core reads it once and multicasts it (`pair_swiglu_ws.hs_layout`): OpenDDE v2
 #                   otherwise reads each 835 KB chunk on 27 cores, ~90 MB a call. Same rows per group. Bit-identical; one hsplit
 #                   call 3.51 -> 3.32 ms at 256 tokens, 11.81 -> 11.68 at 512, 46.37 -> 46.16 at 1024.
 #   ws_hsplit_seed  ws_hsplit's later cores unpack the float32 partial into dest and fc3 accumulates on it, four output
@@ -993,8 +993,8 @@ _FAST_MODE = False
 #                   row before, and the residual is seeded into the projection's fp32 dest (Blackhole). Not
 #                   bit-identical: ungraded, off in every mode.
 #   triatt_tail_wmc gated_out_proj (the tri-attention tail) reads Wo on core 0 and multicasts it, up to
-#                   `triatt_qkv.TAIL_WMC_MAX_ROWS` output rows (Kestrel 256: ~56 MB of weight reads a call). Bit-identical.
-#   small_mm        Blackhole: three narrow-N linears on minimal_matmul with blocks measured at Kestrel's shapes
+#                   `triatt_qkv.TAIL_WMC_MAX_ROWS` output rows (OpenDDE v2 256: ~56 MB of weight reads a call). Bit-identical.
+#   small_mm        Blackhole: three narrow-N linears on minimal_matmul with blocks measured at OpenDDE v2's shapes
 #                   (`small_mm`): the atom transformer's bf16-operand fp32-accumulated linears, the pair-bias projection
 #                   ([S*S, c] x [c, 16] fp32) and the OPM output linear ([rows*J, 1024] x [1024, 512]). ttnn's programs
 #                   ran them at 0.3-0.45 of roof. Float64 error at or below today's program, not torch.equal to it.
@@ -1011,14 +1011,14 @@ _FAST_MODE = False
 #                   that is downloaded, instead of an fp32 download, two host LNs and a re-upload. Device LN and W_z
 #                   in the DiT's dtype, so outputs move.
 #   pz_rows_dev     under pz_device, a conditioned pair that DRAM refused as one pass (`_diffusion_pair_cond`'s row
-#                   blocks; 1024-residue Kestrel at 1924 structural tokens, fp32) stays on the chip and goes down
+#                   blocks; 1024-residue OpenDDE v2 at 1924 structural tokens, fp32) stays on the chip and goes down
 #                   pz_device's path instead of the host's fp32 download, host LNs and re-upload. Outputs move as
 #                   pz_device's do at the sizes that fit.
 #   dit_z16         an fp32 diffusion stores its conditioned pair (`Protenix._diffusion_pair_cond`) and the token DiT's
 #                   LN(pair) bf16, accumulating fp32; each block's pair-bias projection still writes the DiT's dtype
 #                   (the cached mask's format is `dit_mask*`'s). At 1924 structural tokens the two fp32 pairs are
 #                   3.8 GB each. The pair carries no absolute position: float64 replay of the 7zj4 DiT moves a_out
-#                   1.78e-2 vs shipping's 1.88e-2 at 80-120 A (perf/kestrel/diffcost/dit_narrow.py ship+z16).
+#                   1.78e-2 vs shipping's 1.88e-2 at 80-120 A (perf/opendde_v2/diffcost/dit_narrow.py ship+z16).
 #   pair_block      RFD4's pair transition (LayerNorm, fc1 + bias, ReLU, fc2 + bias) as one `pair_relu` program with
 #                   bfp8 weights, the only form whose weights fit L1 at c_z 384 / hidden 768; the hidden never leaves
 #                   the core. 512 tokens 6.20 -> 3.85 ms a call against the fast set's composed path, error vs
@@ -1085,12 +1085,12 @@ _FAST_MODE = False
 #   atom_frame      Protenix-family atom transformer (superset SDPA path, precomputed cond terms): the activations stay
 #                   in the attention's key frame (lead + padded atoms + tail rows) for the whole call, so Q, K and V
 #                   feed the SDPA straight from their linears and it writes the heads merged (`sdpa_generic`
-#                   `atom_frame`): no pad, frame concat, head split, head join or slice per block (state/kestrel/WC/ATOMTX.md)
+#                   `atom_frame`): no pad, frame concat, head split, head join or slice per block (state/opendde-v2/WC/ATOMTX.md)
 #   atom_adaln32    with atom_frame on an fp32 atom stack: each atom AdaLN as `fp32_ln.adaln` (one program for layer_norm
-#                   then addcmul; exact fp32 statistics, so not bit-exact: GATED, state/kestrel/WC/ATOMTX.md)
+#                   then addcmul; exact fp32 statistics, so not bit-exact: GATED, state/opendde-v2/WC/ATOMTX.md)
 #   atom_ws         the atom transformer's conditioned transition, linear_b(silu(an a1) * (an a2)), as one
 #                   `pair_swiglu_ws` program (weights in L1, the hidden never leaves the core) where a1, a2, the
-#                   multiply and b ran; bf16 out, cast back to the stream: GATED, state/kestrel/WC/ATOMTX.md
+#                   multiply and b ran; bf16 out, cast back to the stream: GATED, state/opendde-v2/WC/ATOMTX.md
 #   adaln_at        a bf16 token DiT AdaLN whose scale and shift are windows (`dit_shoist` / `dit_cond_steps`) as one
 #                   kernel, `shift + layer_norm(a) * scale` (`ln_split.adaln`): the normalised activation is never
 #                   written and re-read, and each row tile is split over several cores. The norm stays fp32 into the
@@ -3439,7 +3439,7 @@ _DIT_STEP_MM = {(True, 24, 96): (4, 1, 16, 1, 4), (True, 24, 48): (4, 1, 8, 1, 4
 _DIT_GRES_MM = {**_DIT_STEP_MM, (True, 32, 24): (2, 1, 4, 1, 4)}
 # Blackhole, fp32 accumulation only (the fp32 stream's SFPU epilogue): (K tiles, N tiles) -> block. The attention's
 # output projection (K 24 plain, 32 on padded head lanes) and the transition's b (K 48) at c_a 768; K block 2 as
-# 8 blocks swept (perf/kestrel/wcdres/unit.py, qb2 c1, 5 samples x 256/512/1024 tokens): (4, 4, 4, 1, 4) fastest at every
+# 8 blocks swept (perf/opendde_v2/wcdres/unit.py, qb2 c1, 5 samples x 256/512/1024 tokens): (4, 4, 4, 1, 4) fastest at every
 # shape but one (within 2 %), 0.081 -> 0.053 ms (o24), 0.093 -> 0.066 (b48) at 256, 0.324 -> 0.228 (b48) at 1024, against
 # today's projection + addcmul_at; float64 error 0.998-1.008x today's.
 _DIT_GRES_MM_BH = {(24, 24): (4, 4, 4, 1, 4), (32, 24): (4, 4, 4, 1, 4), (48, 24): (4, 4, 4, 1, 4)}
@@ -3542,9 +3542,9 @@ def _dit_step_mm(x, w, bias, lp, dtype, activation):
 
 # small_mm on Blackhole: (site, K tiles, N tiles, fp32 out) -> ((min M tiles, (M, K, N, subblock h, w) block), ...), the
 # last row whose M floor the call reaches serves; below the first floor the call keeps its program. Fastest arm per
-# shape on qb2 (perf/kestrel/wcsmall/probe.py, p1-1118T1830-c1, AICLK 1187-1350): atom k1 linears -26..-55 %, the
+# shape on qb2 (perf/opendde_v2/wcsmall/probe.py, p1-1118T1830-c1, AICLK 1187-1350): atom k1 linears -26..-55 %, the
 # pair-bias projection -28..-56 %, the OPM output -51..-53 % a call. Every arm's float64 error is at or below the
-# shipped program's where the host could hold the float64 product (state/kestrel/WC/SMALL.md).
+# shipped program's where the host could hold the float64 product (state/opendde-v2/WC/SMALL.md).
 _SMALL_MM_BH = {
     ("atom", 8, 4, False): ((0, (4, 4, 1, 4, 1)), (500, (4, 8, 1, 4, 1))),
     ("atom", 8, 4, True): ((0, (4, 4, 1, 4, 1)), (1000, (4, 8, 1, 4, 1))),
@@ -3586,7 +3586,7 @@ def dit_lowp(dit_dtype, ckc):
     accumulation (qkv 609 -> 481 us, gate/out 180 -> 135, a1/a2 289 -> 230, b 273 -> 187)."""
     if dit_dtype == ttnn.float32 and lever("dit_mm16"):
         # dit_hifi2: those bf16-operand linears at HiFi2, fp32 accumulation kept (the fp32 DiT's k1_linear
-        # family, math-bound at HiFi4 on Blackhole 512: state/kestrel/WC/SOL.md).
+        # family, math-bound at HiFi4 on Blackhole 512: state/opendde-v2/WC/SOL.md).
         ckc = _with_fidelity(ckc, "hifi2") if lever("dit_hifi2") else ckc
         return DitLowp(ttnn.bfloat16, ttnn.bfloat16, ttnn.bfloat16, ttnn.float32, ckc, True,
                        ttnn.bfloat16 if lever("dit_qkv16") else ttnn.float32)
@@ -4355,7 +4355,7 @@ HEAD_GROUP_STATS = [0, 0]  # (calls served in head groups, calls offered and dec
 def _tri_att_head_groups(q, k, v, bias, scale: float, ckc, gate, rows, cores):
     """`(o, q_chunk, k_chunk)` from the padded fused kernel run once per head group, or None.
 
-    The kernel wants one (head, q chunk) per core, so heads x q chunks must fit the grid. At the Kestrel
+    The kernel wants one (head, q chunk) per core, so heads x q chunks must fit the grid. At the OpenDDE v2
     1024 refiner's 1952 rows (61 tiles, prime) 16 heads fit no pair on 110 or 64 cores and the call went
     to the stock op at a tenth of its DRAM roof; 8 heads a group fit (q192 on 110 cores, q256 on 64).
     Groups are the largest that fit; every group runs the same pair into the same output."""
@@ -7067,11 +7067,11 @@ def _pair_bias_ln_reserve() -> int:
 
 
 # Static circular buffers per core of the pair `ttnn.layer_norm` that reads a transposed pair tensor,
-# by channel tiles. MEASURED on a Blackhole p300c with `perf/kestrel/ln_cb_need.py` (a known L1 filler
+# by channel tiles. MEASURED on a Blackhole p300c with `perf/opendde_v2/ln_cb_need.py` (a known L1 filler
 # per bank, the largest that still lets the program be created), worst of bf16 gamma, fp32 gamma and
 # fp32 dest accumulation: 214 528 B at c 128 and 337 408 B at c 512; a c_z 512 fold's own throw read
 # 335 872. Linear in channel tiles between the two. The multiplicative gate above leaves at least
-# 292 352 B per core on this part, which covers c <= 256 and not c 512: a Kestrel refiner at 352 pair
+# 292 352 B per core on this part, which covers c <= 256 and not c 512: a OpenDDE v2 refiner at 352 pair
 # tokens was admitted with 306 688 B free and its layer_norm threw.
 LN_CB_BASE = 173568
 LN_CB_PER_TILE = 10240
@@ -7882,7 +7882,7 @@ def _l1_out_narrow(key) -> None:
 # kt == 16 is the c_z 512 trimul output projection, where the DRAM linear runs at a quarter of roof
 # at 1024 tokens. NOT bit-exact (K_block 8 folds the contraction in two), and no closer to or
 # further from float64: on a Wormhole chip at 1000 MHz, [1,1024,1024,512] x [512,512] HiFi4,
-# 36.49 -> 14.15 ms at rel RMS 0.00291 -> 0.00289 against float64 (perf/kestrel/pp512_sweep.py).
+# 36.49 -> 14.15 ms at rel RMS 0.00291 -> 0.00289 against float64 (perf/opendde_v2/pp512_sweep.py).
 PAIR_PROJ_MINIMAL_MATMUL = True
 _PAIR_PROJ_MM_KT = frozenset({8, 12, 16})
 _PAIR_PROJ_MM = os.environ.get(
@@ -8602,7 +8602,7 @@ def is_wormhole() -> bool:
 #: Architectures where a fused kernel may unpack a float32 CB straight into DEST (`UnpackToDestFp32`). On a Wormhole
 #: Galaxy chip that form is wrong, not imprecise, in both kernels that used it: trimul T2_RES32's update landed at 0.56x
 #: plus noise (rel_rms 1.38 vs float64, perf/rfd4/wh/pair_tail_forms.py, .103 chip 26, 2026-10-23), and the triangle-
-#: attention tail's exact pair-RNE sum (KB1, c_6) cut Kestrel's WH ipTM on 7zj4 from 0.69 to 0.36 (2026-11-15).
+#: attention tail's exact pair-RNE sum (KB1, c_6) cut OpenDDE v2's WH ipTM on 7zj4 from 0.69 to 0.36 (2026-11-15).
 #: Until the cause is found those paths decline on Wormhole and take their bfloat16-operand arithmetic.
 UNPACK_TO_DEST_FP32_ARCHS = ("blackhole",)
 
@@ -14769,7 +14769,7 @@ class AttentionPairBias(Module):
         the same matmul against a ones lane, leaves sum_j dw_ij (v_j - v_i), which depends only on how far
         apart the attended tokens are. The ones lane is V's first pad lane (bias 1, weight 0); the gate and
         output projection read pad lanes against zero weights. Float64 replay on captured DiT inputs:
-        perf/kestrel/diffprec/dit_emul.py. Call before `enable_lowp`."""
+        perf/opendde_v2/diffprec/dit_emul.py. Call before `enable_lowp`."""
         assert not self.atom_level and self.padded_head_dim > self.head_dim and self._lp is None
         P, H, d = self.padded_head_dim, self.n_heads, self.head_dim
         b = ttnn.to_torch(self.qkv_bias).float().reshape(-1)
@@ -16149,7 +16149,7 @@ class Transition(Module):
         self.norm_bias = self.torch_to_tt("norm.bias", dtype=weight_dtype)
         # Uploaded on first read, per weight set: a pair transition that `transition_ws` serves reads only its
         # own `_ws` copy, so eager originals were a second device copy of every weight it holds (OpenDDE WH
-        # normal at c_z 512: ~3.3 MiB bfp8 per transition, ~16 MiB/bank over a Kestrel fold, enough to push the
+        # normal at c_z 512: ~3.3 MiB bfp8 per transition, ~16 MiB/bank over a OpenDDE v2 fold, enough to push the
         # second 1024 fold's refiner trimul onto the host). Only the row-blocked fallback and the single track
         # read them.
         self._fc = dict.fromkeys({lever("transition_b8"), lever_built("transition_b8")} if b8 else {False})

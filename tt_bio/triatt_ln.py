@@ -91,9 +91,9 @@ LN_SHARE = True
 IDLE_CORES = {"wormhole": False, "blackhole": True}
 #: LN_SHARE across G >= 3 column groups (plain read, any output dtype): the G cores of a row block read and norm
 #: every G-th row each and copy the rest from their partners, so x is read once instead of G times. Bit-identical
-#: by the LN_SHARE argument. Kestrel's c_z 512 plans G = 3 on Blackhole (w 65 tiles): torch.equal, tri-att block
+#: by the LN_SHARE argument. OpenDDE v2's c_z 512 plans G = 3 on Blackhole (w 65 tiles): torch.equal, tri-att block
 #: 4.31 -> 3.83 ms at 256, 16.2 -> 14.4 at 512, 88.3 -> 82.1 at 1024 (lns-1118T1828, qb2). Wormhole (its own plan's G),
-#: Kestrel 512 fold on a .103 Galaxy chip, AICLK median 1000 MHz, 2 ABBA pairs (2026-11-21): 168.69 -> 166.15 s, coords
+#: OpenDDE v2 512 fold on a .103 Galaxy chip, AICLK median 1000 MHz, 2 ABBA pairs (2026-11-21): 168.69 -> 166.15 s, coords
 #: sha256 equal.
 LN_SHARE_WIDE = {"wormhole": True, "blackhole": True}
 _CACHE: dict = {}
@@ -176,7 +176,7 @@ def _plan(kt, nw, tr, dev, ncores):
 
     A core's group is c % G and its rows c // G of an even split over the first ncores - ncores % G
     cores; the rest idle. Where `IDLE_CORES` is off G must divide the core count: Blackhole's 130 cores
-    then skip 3 and 4, and Kestrel's c_z 512 (w 65 tiles) plans at 5, reading x five times."""
+    then skip 3 and 4, and OpenDDE v2's c_z 512 (w 65 tiles) plans at 5, reading x five times."""
     from .tenstorrent import is_wormhole
     lcf = _lcf(dev)
     idle = IDLE_CORES["wormhole" if is_wormhole() else "blackhole"]

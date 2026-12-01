@@ -69,7 +69,7 @@ def timing(r):
 
 
 def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150a",), scale=None):
-    """scale(line) -> factor applied to a line's rate before runs are compared (Kestrel's control charge)."""
+    """scale(line) -> factor applied to a line's rate before runs are compared (OpenDDE v2's control charge)."""
     rate = (lambda r: r["predictions_per_s"] * scale(r)) if scale else (lambda r: r["predictions_per_s"])
     lines, rejected = defaultdict(list), defaultdict(int)
     for p in paths:

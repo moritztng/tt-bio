@@ -11,7 +11,7 @@
 // the output. RNE bit 2 (the pair-RNE switch, rne_add.PAIR) makes each residual sum exact: z and the update
 // unpacked into DST, added by the SFPU in float32 and rounded once to nearest-even (`exact_sum_rne`). The FPU
 // add_tiles follows its narrowest operand and breaks ties away from zero, so bit 1 after it changes nothing and
-// every tri-att residual pushed z outward (state/kestrel/evidence/confshift.md). KB1 takes K one tile per DST pass and sums the passes in the packer (fp32 L1
+// every tri-att residual pushed z outward (state/opendde-v2/evidence/confshift.md). KB1 takes K one tile per DST pass and sums the passes in the packer (fp32 L1
 // accumulate into c_6), the order ttnn's matmul uses at in0_block_w 1: on Wormhole, fp32 DST
 // accumulation across a multi-tile K block writes rare elements off by exactly 1, 2 or 4.
 // OBIAS (KB1 only) seeds that fp32 sum with the out projection's bias: c_7 holds Nt bias tiles with

@@ -1892,7 +1892,7 @@ class DiffusionModule(_KeyedWeights):
         """The token DiT's linears that `_token_dit_device` would otherwise upload on the first denoise step, uploaded
         with the module, as AdaLN and AttentionPairBias already are. Uploaded at step 0 they land among that fold's
         transients (the conditioning, dit_shoist's ~1 GB of wide terms at 2k tokens) and stay there as islands once
-        those are freed: Kestrel's 7wux on Wormhole then had 388 MiB a bank free but no 127 MiB block for the
+        those are freed: OpenDDE v2's 7wux on Wormhole then had 388 MiB a bank free but no 127 MiB block for the
         confidence head. Same tensors, same caches, so no output moves; only their addresses do."""
         lp = self._dit_lp
         wtt = self._w_tt_dit if self._dit_fp32 else self._w_tt
@@ -4198,7 +4198,7 @@ def trunk_recycles(state_dict):
 def constraint_pair_term(embedder, feat, pad):
     """(1, N + pad, N + pad, c_z) fp32 host term for z_init from feat["constraint_feature.distance"], or None.
 
-    Kestrel's distance constraint: upstream adds constraint_embedder(distance) to z_init beside relpos
+    OpenDDE v2's distance constraint: upstream adds constraint_embedder(distance) to z_init beside relpos
     and token_bond, before the first recycle. One (N, N, 5) x (5, c_z) product per fold, so it is built
     on the host lane in fp32; padded rows and columns get 0, an additive no-op. A distance feature on a
     checkpoint without the embedder is refused, as upstream refuses it on opendde_v1.
@@ -4629,7 +4629,7 @@ class Trunk(_KeyedWeights):
         relp_g = (self.trunk_input.relp_index(relp)
                   if _T.lever("relp_gather") and getattr(self.trunk_input, "dtype", ttnn.bfloat16) == ttnn.bfloat16
                   else None)
-        # Kestrel's distance constraint: upstream adds constraint_embedder(distance) to z_init beside
+        # OpenDDE v2's distance constraint: upstream adds constraint_embedder(distance) to z_init beside
         # relpos and token_bond, before the first recycle. One (N, N, 5) x (5, c_z) product per fold,
         # so it is built here on the host lane in fp32; padded rows get 0, an additive no-op.
         z_constraint = constraint_pair_term(getattr(self, "constraint", None), feat, pad)

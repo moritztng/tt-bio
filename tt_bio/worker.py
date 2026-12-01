@@ -200,14 +200,14 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
         cfg["mol_dir"] = str(weights.fetch("mols"))
         _own_conformers(cfg)
         return
-    # Kestrel has no public download: --checkpoint or $TT_BIO_KESTREL names a local copy. Its reference
+    # OpenDDE v2 has no public download yet: --checkpoint or $TT_BIO_OPENDDE_V2 names a local copy. Its reference
     # conformers are upstream's own, as Mol-1 reads its own: `ccd_table.npz` beside the checkpoint (written
-    # from upstream's CCD pickle by protenix_data.write_conformer_table), or $TT_BIO_KESTREL_CONFORMERS.
+    # from upstream's CCD pickle by protenix_data.write_conformer_table), or $TT_BIO_OPENDDE_V2_CONFORMERS.
     if cfg.get("model") == "opendde-v2":
-        cfg["opendde_ckpt"] = cfg.get("checkpoint") or os.environ.get("TT_BIO_KESTREL")
+        cfg["opendde_ckpt"] = cfg.get("checkpoint") or os.environ.get("TT_BIO_OPENDDE_V2")
         if not cfg["opendde_ckpt"]:
-            raise RuntimeError("--model opendde-v2 needs its checkpoint: pass --checkpoint or set TT_BIO_KESTREL")
-        table = os.environ.get("TT_BIO_KESTREL_CONFORMERS") or Path(cfg["opendde_ckpt"]).with_name("ccd_table.npz")
+            raise RuntimeError("--model opendde-v2 needs its checkpoint: pass --checkpoint or set TT_BIO_OPENDDE_V2")
+        table = os.environ.get("TT_BIO_OPENDDE_V2_CONFORMERS") or Path(cfg["opendde_ckpt"]).with_name("ccd_table.npz")
         if not Path(table).is_file():
             raise RuntimeError(f"--model opendde-v2 reads upstream's reference conformers from {table}, which is missing; "
                                "write it with tt_bio.protenix_data.write_conformer_table from upstream's "
@@ -904,7 +904,7 @@ def _conf_list(conf):
 
 
 def _finishes_on_host(cfg: dict[str, Any]) -> bool:
-    """Whether ``fold_one``'s ``finish`` for this run is host work only (OpenDDE, Kestrel, Protenix), so the
+    """Whether ``fold_one``'s ``finish`` for this run is host work only (OpenDDE, OpenDDE v2, Protenix), so the
     worker loop may write job N's outputs on its finisher thread while the chip folds job N+1. Boltz-2's
     affinity leg runs on the chip after the structure, so it and every other model finish in line."""
     return cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2", *_protenix_family())
@@ -1553,7 +1553,7 @@ class _WorkerState:
 
     def fold_one(self, path: Path, cfg: dict[str, Any]):
         """Fold ``path`` and return ``finish``, a zero-argument callable giving predict_one's
-        (metrics, best, feats). For OpenDDE, Kestrel and Protenix the fold ends with the
+        (metrics, best, feats). For OpenDDE, OpenDDE v2 and Protenix the fold ends with the
         coordinates on the host and ``finish`` (rank, structure files, confidence write-out)
         touches no device, so a caller may run it on another thread while the next fold starts.
         Every other model folds and finishes here, and its ``finish`` only returns the result."""
@@ -1850,16 +1850,16 @@ class _WorkerState:
             from tt_bio import protenix_templates_json as ptj
             feats.update(ptj.features_from_sidecar(feats, chains, side, True))
         if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
-            from tt_bio.kestrel.io import kestrel_features
-            kestrel_features(feats)
-        # Kestrel's trunk input (tt_bio.kestrel.constraint); the public checkpoints have no embedder for it.
-        from tt_bio.kestrel.io import read_distance_constraint
+            from tt_bio.opendde_v2.io import opendde_v2_features
+            opendde_v2_features(feats)
+        # OpenDDE v2's trunk input (tt_bio.opendde_v2.constraint); the earlier checkpoints have no embedder for it.
+        from tt_bio.opendde_v2.io import read_distance_constraint
         spec = read_distance_constraint(path)
         if spec is not None:
             if model != "opendde-v2":
                 raise RuntimeError(f"distance_constraint needs a checkpoint with a constraint embedder (--model opendde-v2); "
                                    f"{model} has none")
-            from tt_bio.kestrel.constraint import distance_constraint_feature
+            from tt_bio.opendde_v2.constraint import distance_constraint_feature
             from tt_bio.tfg.features import entity_groups
             feats["constraint_feature.distance"] = distance_constraint_feature(spec, feats, chains, entity_groups(path))
 

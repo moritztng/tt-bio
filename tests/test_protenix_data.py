@@ -200,7 +200,7 @@ _MET = 12  # M in the AF residue order
 
 def test_selenomethionine_folds_as_one_met_token_on_the_mse_conformer():
     """AF3 SI 2.1 and upstream's mse_to_met: an MSE modification is a standard MET residue, one
-    token with SE read as SD, not nine atom tokens. Tokenized per atom, Kestrel's modified-residue
+    token with SE read as SD, not nine atom tokens. Tokenized per atom, OpenDDE v2's modified-residue
     job had 134 tokens to upstream's 127. Upstream keeps the MSE component's coordinates."""
     from tt_bio.protenix_data import _mse_as_met, ccd_mols
     plain, mse = _feats(), _feats([{"position": 1, "ccd": "MSE"}])

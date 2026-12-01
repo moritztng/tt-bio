@@ -112,7 +112,7 @@ constexpr bool PSIG = false;
 // copy the next sublayer reads). Two tiles a group, the update in DST 0-1 and z in 2-3.
 // T2_RNE (bfloat16 z, plain or GATE form; trimul_tail.RES_RNE): the same SFPU add with z unpacked from bfloat16 (exact),
 // then one round to nearest-even before the pack. The FPU add (DEST_TO_SRCA) instead truncates the update into srcA
-// and its bf16 sum breaks ties away from zero, an outward bias on every residual (state/kestrel/evidence/confshift.md).
+// and its bf16 sum breaks ties away from zero, an outward bias on every residual (state/opendde-v2/evidence/confshift.md).
 #ifdef T2_RES32
 constexpr uint32_t cb_copy = tt::CBIndex::c_21;
 #endif

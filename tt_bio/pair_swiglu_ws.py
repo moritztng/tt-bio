@@ -669,7 +669,7 @@ def _build_hs(x, parts, device, mt, kt, h, ct, fidelity, silu_poly, ln, pack_sil
     n = len(parts)
     wdtype = parts[0][0].dtype
     dx, dp, dr = _hs_plan(kt, h, ct, wdtype, seed)
-    if rings is not None:   # attribution: deeper relay rings, same ops (perf/kestrel/hsplit2/attr.py --ring)
+    if rings is not None:   # attribution: deeper relay rings, same ops (perf/opendde_v2/hsplit2/attr.py --ring)
         dx, dp = rings
         assert all(_hs_role_bytes(r, kt, h, ct, wdtype, dx, dp, seed=seed) <= _ln_budget(t1=True)
                    for r in ("mid", "last")), f"rings {rings} over the L1 budget"
@@ -778,7 +778,7 @@ def pair_swiglu_hsplit(x, parts, ln, fidelity=ttnn.MathFidelity.HiFi4, silu_poly
     """`x + fc3(silu(LN(x) w1) * (LN(x) w2))` over all hidden chunks `parts` (`weights`) as one program, written over x
     and returned (x itself). `ln` = (gamma, beta, eps) as `pair_swiglu`'s. Check `hsplit_eligible` first.
     The partial sums and the residual stay float32 until the one bf16 rounding at the end. `defines`: extra compute
-    defines for every role (the WS_NO_* phase drops of perf/kestrel/hsplit2/attr.py); no production call sets them.
+    defines for every role (the WS_NO_* phase drops of perf/opendde_v2/hsplit2/attr.py); no production call sets them.
     `rings`: (dx, dp) relay ring depths in rows in place of `_hs_plan`'s (attribution only)."""
     device = x.device()
     xs = [int(d) for d in x.padded_shape]

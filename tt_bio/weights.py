@@ -413,10 +413,10 @@ _ROWS: tuple[Artifact, ...] = (
     Artifact("opendde-abag", ("opendde-abag",), "hf-repo", "Apache-2.0 (Aureka Research)",
              repo=OPENDDE_REPO, filename="opendde_abag.pt", approx_bytes=2625271509,
              legacy_env=("OPENDDE_CKPT",)),
-    # OpenDDE v2 has no download yet: --checkpoint or $TT_BIO_KESTREL names a local copy.
+    # OpenDDE v2 has no download yet: --checkpoint or $TT_BIO_OPENDDE_V2 names a local copy.
     Artifact("opendde-v2", ("opendde-v2",), "manual", "Apache-2.0 code (Aureka Research); weights not public",
-             filename="opendde-v2.pt", approx_bytes=2043741899, legacy_env=("TT_BIO_KESTREL",),
-             note="Pass the checkpoint with --checkpoint, or set $TT_BIO_KESTREL to its path."),
+             filename="opendde-v2.pt", approx_bytes=2043741899, legacy_env=("TT_BIO_OPENDDE_V2",),
+             note="Pass the checkpoint with --checkpoint, or set $TT_BIO_OPENDDE_V2 to its path."),
     # Upstream reads every CCD reference conformer from its own RDKit pickle (mol.ref_conf_id),
     # not the CCD ideal coordinates, the same mechanism as mol1-ccd but OpenDDE's own pickle.
     Artifact("opendde-ccd", ("opendde", "opendde-abag"), "file", "Apache-2.0 (Aureka Research); CCD data PDB terms",

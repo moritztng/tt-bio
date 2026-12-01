@@ -179,12 +179,12 @@ if _ABLATE:
 # (TA_QK, TA_MAX, TA_SUBEXP, TA_PV, TA_CORR). Values are unchanged; read them under a profiler build.
 _ZONES = bool(os.environ.get("TT_BIO_TRIATT_ZONES"))
 
-# PROBE, never a shipped knob (perf/kestrel/wcsdpa/ab.py arm `pvdst=_PV_DST:1`): the P @ V stage takes its
+# PROBE, never a shipped knob (perf/opendde_v2/wcsdpa/ab.py arm `pvdst=_PV_DST:1`): the P @ V stage takes its
 # P tile from DST (MOVD2B into SrcB) instead of from the unpacker. Bit-identical to the stock stage by
 # construction and several times slower; it exists to prove the data path a fused one-pass softmax needs.
 _PV_DST = env_int("TT_BIO_TRIATT_PV_DST", 0)
 
-# LEVER under A/B, off until it is measured (perf/kestrel/wcsdpa/ab.py arm `seedb=_SEED_SRCB:1`): the QK^T mask
+# LEVER under A/B, off until it is measured (perf/opendde_v2/wcsdpa/ab.py arm `seedb=_SEED_SRCB:1`): the QK^T mask
 # seed goes through SrcB with no per-subblock re-init (compute_common.hpp QK_SEED_SRCB). Bit-identical by
 # construction; only taken when the mask shares Q's data format, since it rides the matmul's SrcB unpack config.
 # Value 2 (arm `s2=_SEED_SRCB:2`) issues a tile's 16 moves from the replay buffer instead of pushing them one by one.

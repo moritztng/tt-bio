@@ -3,7 +3,7 @@
 # layout, which grade.py reads. Default model mol1 at upstream defaults (20 cycles, 200 steps, 5 samples).
 #   bash run_tt.sh [--reverse] [--book OWNER] [--cases CASES.json] [--model M] [--args "EXTRA"] INPUTS OUT \
 #       "42 66 101 2024 8888" CHIP [CHIP ...]
-# --model / --args: another model and the CLI flags its upstream recipe needs (Kestrel: --model opendde-v2
+# --model / --args: another model and the CLI flags its upstream recipe needs (OpenDDE v2: --model opendde-v2
 # --args "--diffusion_samples 5 --checkpoint ..."). $TT_BIO names the CLI (default: tt-bio on PATH).
 # Chip workers take cases by claim file, so several invocations on one host can share OUT. --reverse walks
 # the case list from the end (a second host starts there; its finished .runs are copied back and skipped). --book

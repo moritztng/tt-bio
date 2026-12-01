@@ -1,0 +1,5 @@
+k_t2rne 8c5h-assembly1 42 ship /home/ttuser/conf/opendde-v2/confshift/cache_k_t2rne tree:t2tree
+p_t2rne_9lv4 pfm__9LV4 101 ship - plain:t2tree
+p_t2rne_28vj pfm__28VJ 42 ship - plain:t2tree
+p_off_9lv4 pfm__9LV4 101 ship - plainoff:t2tree
+p_off_28vj pfm__28VJ 42 ship - plainoff:t2tree

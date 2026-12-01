@@ -13,13 +13,13 @@ A round: every chip starts one prediction (the input on its own seed) at one bar
 predictions / wall_s and the gate divides it by `chips`. The first round per process compiles and is
 `"kind":"cold"`; then `--rounds` warm rounds (protocol: >= 5), up to `--max-attempts` to get that many clean.
 
-`--stream` times the chips free-running instead, the way the B200's K>1 rungs are timed (Kestrel PROTOCOL section 10,
+`--stream` times the chips free-running instead, the way the B200's K>1 rungs are timed (OpenDDE v2 PROTOCOL section 10,
 D-ko-327): after the cold round, one start for all chips, then each chip folds `--rounds` warm predictions back to back
 with no barrier. Each chip gets one line, its rate = folds / (its last output - the start), and its clock is read over
 its own stretch only. `predictions_per_s` on that line is chips x that rate, so dividing by `chips` gives the chip, as
 for a round. Every line says `timing: lockstep|stream`; a verdict never mixes the two in one cell.
 A streamed chip serves back-to-back folds the way the worker loop does (`worker._finishes_on_host`): for OpenDDE,
-Kestrel and Protenix the finish of fold N (rank, structure files, confidence write-out, host only) runs on one finisher
+OpenDDE v2 and Protenix the finish of fold N (rank, structure files, confidence write-out, host only) runs on one finisher
 thread while the chip folds N+1. The line says `finish: overlap|inline`; `--inline-finish` gives the serial order.
 
 Sampled during each round, never at a boundary: AICLK per chip at 1 Hz (`perf/clocksample.py`; a chip under its
@@ -239,7 +239,7 @@ def main():
                          "diffusion_samples=..; default Mol-1's for --model mol1, unchecked otherwise")
     ap.add_argument("--checkpoint", help="weights other than the shipped ones; named on every line")
     ap.add_argument("--frozen-msa", action="store_true",
-                    help="the input JSON's precomputed MSAs are the only source; nothing is searched (Kestrel PROTOCOL)")
+                    help="the input JSON's precomputed MSAs are the only source; nothing is searched (OpenDDE v2 PROTOCOL)")
     ap.add_argument("--size", type=int, help="the protocol's size label; default the number ending --input's name")
     ap.add_argument("--hang-s", type=float, default=900,
                     help="a chip that has not reported this long after another chip's last fold (lockstep), or after "

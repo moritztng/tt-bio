@@ -461,7 +461,7 @@ def test_t1_rows(plan_il, units, ncores, want, monkeypatch):
 
 
 @pytest.mark.parametrize("plan_il,units,ncores,want", [
-    (8, 64, 110, 4),      # Kestrel c_z 512 at 256 tokens on a p300c: 256 items 78 % -> 512 items 93 %
+    (8, 64, 110, 4),      # OpenDDE v2 c_z 512 at 256 tokens on a p300c: 256 items 78 % -> 512 items 93 %
     (8, 256, 110, 8),     # 512 tokens: 1024 items already 93 %
     (8, 1024, 110, 8),    # 1024 tokens
     (8, 64, 130, 8),      # 256 tokens on a p150a: 256 items 98 %

@@ -115,7 +115,7 @@ CAPABILITY: dict[str, dict[str, str]] = {
     "opendde": _row(pocket=REFUSED, affinity=NOTED, constraint=HONOURED),
     "opendde-abag": _row(pocket=REFUSED, affinity=NOTED, constraint=HONOURED),
     # opendde-v2 builds its features through the same protenix_data path, FILE_ ligands included
-    # (featurization exact vs the drop, perf/kestrel/io_parity.py ligand_file case).
+    # (featurization exact vs the drop, perf/opendde_v2/io_parity.py ligand_file case).
     "opendde-v2": _row(pocket=REFUSED, affinity=NOTED, constraint=HONOURED, ligand_file=HONOURED),
     # Ligands stay refused for OF3-preview2 and honoured for OpenBind, the checkpoint
     # upstream trained for co-folding. Templates are opt-in, in either form; there is no

@@ -11,7 +11,7 @@
 // srcA / srcB are reconfigured at every phase change. SW = 4 hidden tiles per fc1/fc2 pass, fc3 in groups of 4 output tiles
 // (one fp32 dest half each), so c_z = 256 (CT = 8) runs two fc3 groups per row tile.
 // WS_NO_{FC12,SILU,GATE,FC3,LN} drop one phase for time attribution only (perf/spd_fastmode/ws_attr.py,
-// perf/kestrel/hsplit2/attr.py), on the math-thread and the WS_PACK_SILU paths alike; the output is then wrong by design. No production call sets them.
+// perf/opendde_v2/hsplit2/attr.py), on the math-thread and the WS_PACK_SILU paths alike; the output is then wrong by design. No production call sets them.
 // WS_RNE (not with WS_PACK_SILU): fc2's fp32 result is rounded to bf16 nearest-even in dest before the gate multiply
 // moves it to srcB, where the FPU reads it truncated. ttnn's linear rounds a2 before its multiply, so this matches the
 // four-program path (atom_ws; float64 test). The packs already round on Blackhole: rounding before them changed nothing.

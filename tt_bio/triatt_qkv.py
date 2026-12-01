@@ -399,7 +399,7 @@ TAIL_KB1 = int(os.environ.get("TT_BIO_TRIATT_TAIL_KB1", "1"))
 # Wormhole +0.31 ms with a bfp8 gate at 512 (the unit's shuffle does not overlap its matmul), so Blackhole only.
 TAIL_T = os.environ.get("TT_BIO_TRIATT_TAIL_T")   # "1" / "0" overrides the per-arch default
 TAIL_T_GRAN = 4   # sums per DEST batch, as pair_transpose_add
-#: bench-only stage skips in the tail kernels (kernels/triatt_tail TAIL_ABL; perf/kestrel/k256/tail_attr.py): 1 gate,
+#: bench-only stage skips in the tail kernels (kernels/triatt_tail TAIL_ABL; perf/opendde_v2/k256/tail_attr.py): 1 gate,
 #: 2 projection, 4 writes, 8 o/g reads, 16 residual add, 32 z reads, 64 the z^T shuffle, 128 the z^T adds. Output is
 #: wrong under any skip. 0 in production (no define, kernels compile byte-identical).
 TAIL_ABL = 0
@@ -407,7 +407,7 @@ TAIL_ABL = 0
 TAIL_T_R = 0
 # triatt_tail_t_pipe: in the z^T tail the writer RISC read z rows, shuffled the stage into z^T's orientation (64 32-byte
 # NOC moves a row tile a channel tile) and wrote the sums, one channel tile at a time, serial with compute's adds: at 256
-# that chain alone is 1.79 of the call's 2.25 ms (perf/kestrel/k256/tail_attr.py, state/kestrel/WC/K256.md). The lever
+# that chain alone is 1.79 of the call's 2.25 ms (perf/opendde_v2/k256/tail_attr.py, state/opendde-v2/WC/K256.md). The lever
 # gives the shuffle to the reader RISC, which idles once o and g are in, and makes the z-rows and shuffle rings
 # two channel tiles deep up to TAIL_T_PIPE2_MAX_ROWS output rows (shuffle and read z n+1 while compute adds n), one
 # above. Same bytes, same adds: torch.equal. Module ms, c_z 512, BH p300c c2 at 1350 MHz (run-1125T1539-c2):
@@ -417,7 +417,7 @@ TAIL_T_PIPE2_MAX_ROWS = 256 * 256
 TAIL_T_PIPE = None   # bench-only override of the ring depth (0 off, 1, 2); None = the lever
 TAIL_FORCE = os.environ.get("TT_BIO_TRIATT_TAIL")   # "1" / "0" overrides the `triatt_tail` lever
 # triatt_tail_wmc: core 0 reads Wo (and the bias rows) and multicasts them instead of every core reading them from
-# DRAM (Kestrel's c_z 512: 512 KB a core, ~56 MB a call on 110 cores), up to TAIL_WMC_MAX_ROWS output rows (B * S).
+# DRAM (OpenDDE v2's c_z 512: 512 KB a core, ~56 MB a call on 110 cores), up to TAIL_WMC_MAX_ROWS output rows (B * S).
 TAIL_WMC_MAX_ROWS = 256 * 256
 GOP_STATS = [0, 0]   # gated_out_proj served, declined (TAIL_STATS above is the head-major tail's)
 _TAIL_DIR = Path(__file__).resolve().parent / "kernels" / "triatt_tail"
@@ -561,7 +561,7 @@ def _abl():
     return [("TAIL_ABL", str(TAIL_ABL))] if TAIL_ABL else []
 
 
-#: bench only (perf/kestrel/skel/tail_pg.py arm `s`): under triatt_tail_pg a row's gate runs before its own strips
+#: bench only (perf/opendde_v2/skel/tail_pg.py arm `s`): under triatt_tail_pg a row's gate runs before its own strips
 #: instead of beside the row before's, the base tail's handshake order. Splits the lever's block-form cost at 1024
 #: into what the packer-side gate does and what the cross-row interleave does.
 TAIL_PG_SEQ = 0

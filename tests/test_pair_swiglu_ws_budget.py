@@ -122,7 +122,7 @@ def test_wh_ln_prologue_fits_c256_bfp8_under_t1_rule(monkeypatch, on):
 
 
 @pytest.mark.parametrize("budget,dr", [(1242496, 2), (1186110, 1)])   # BH p150a LN budget; WH under ws_ln_t1l1
-def test_hsplit_plan_fits_kestrel_transition(monkeypatch, budget, dr):
+def test_hsplit_plan_fits_opendde_v2_transition(monkeypatch, budget, dr):
     # c_z 512, hidden 2048 in bfp8: four chunks of 16 tiles. The first core carries the LayerNorm prologue beside its
     # chunk; on Wormhole it fits only with the raw x row single-buffered.
     assert W.hidden_chunks(16, 64, 16, ttnn.bfloat8_b) == [16] * 4
@@ -145,7 +145,7 @@ def test_hsplit_seed_plan_keeps_both_rings_double(monkeypatch, budget):
             - W._hs_role_bytes("mid", 16, 16, 16, ttnn.bfloat8_b, 2, 2)) == 4 * 4096
 
 
-def test_hsplit_eligible_on_kestrel_transition(monkeypatch):
+def test_hsplit_eligible_on_opendde_v2_transition(monkeypatch):
     # hsplit_eligible budgets its own roles: the single-chunk kernel's LN budget (a 16-tile chunk plus the prologue,
     # over budget) must not veto it. The 2026-11-18 module A/B declined at every N on exactly that.
     monkeypatch.setattr(W, "_ln_budget", lambda t1=False: 1242496)
@@ -158,7 +158,7 @@ def test_hsplit_eligible_on_kestrel_transition(monkeypatch):
 
 
 def test_hsplit_budgets_under_t1_on_wormhole(monkeypatch):
-    # Kestrel's WH normal set has no ws_ln_t1l1; hsplit's own plan still budgets under T1's rule (1186110 B on a Galaxy
+    # OpenDDE v2's WH normal set has no ws_ln_t1l1; hsplit's own plan still budgets under T1's rule (1186110 B on a Galaxy
     # chip), where the first core fits with the raw x row single-buffered. Other prologue plans keep _L1_BUDGET.
     from tt_bio import tenstorrent as T
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
@@ -172,7 +172,7 @@ def test_hsplit_budgets_under_t1_on_wormhole(monkeypatch):
 @pytest.mark.parametrize("gx,gy,n", [(11, 10, 4), (8, 8, 4), (13, 10, 4), (11, 10, 3), (8, 8, 2), (11, 3, 4)])
 def test_hs_layout_wmc_bands_hold_one_chunk_a_row(gx, gy, n):
     """ws_hsplit_wmc: as many groups as the raster layout, every core once, and in the band rows every core of row
-    b * n + j holds chunk j (one multicast a row). Kestrel on a 110-core Blackhole: 22 band groups + 5 raster ones."""
+    b * n + j holds chunk j (one multicast a row). OpenDDE v2 on a 110-core Blackhole: 22 band groups + 5 raster ones."""
     raster, ridle = W.hs_layout(gx, gy, n)
     bands, bidle = W.hs_layout(gx, gy, n, wmc=True)
     assert len(bands) == len(raster) == gx * gy // n

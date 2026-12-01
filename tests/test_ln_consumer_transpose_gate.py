@@ -2,8 +2,8 @@
 
 The multiplicative gate (`_transpose_memory_config`, 1.25x) prices the layer_norm's static circular buffers
 as a fraction of the tensor, so at the top of its range it leaves 292 352 B per core on a Blackhole p300c.
-That covers c <= 256 and not c 512, where the layer_norm needs 337 408 B (perf/kestrel/ln_cb_need.py, qb2
-card 0). A Kestrel refiner at 352 pair tokens (c_z 512) was admitted with 306 688 B free and threw
+That covers c <= 256 and not c 512, where the layer_norm needs 337 408 B (perf/opendde_v2/ln_cb_need.py, qb2
+card 0). A OpenDDE v2 refiner at 352 pair tokens (c_z 512) was admitted with 306 688 B free and threw
 "Statically allocated circular buffers ... clash with L1 buffers".
 """
 from types import SimpleNamespace

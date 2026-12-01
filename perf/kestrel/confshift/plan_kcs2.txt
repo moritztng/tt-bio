@@ -1,3 +1,0 @@
-k_hifi 8c5h-assembly1 42 none /home/ttuser/conf/kestrel/confshift/cache_k_hifi replay_hifi
-k_ship 8c5h-assembly1 42 ship /home/ttuser/conf/kestrel/confshift/cache_k_ship replay
-k_ship_hifi 8c5h-assembly1 42 ship /home/ttuser/conf/kestrel/confshift/cache_k_ship_hifi replay_hifi

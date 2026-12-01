@@ -598,7 +598,7 @@ PAIR16 = frozenset({"dit_z16", "dit_mask16"})
 # Wormhole normal takes dit_qkvf and dit_rec_k, both coordinate-identical to the set before them on WH (.103 Galaxy, chip 0,
 # 2026-11-21, AICLK median 1000 MHz, 4 folds an arm): DiT loop 256 -1.34 s (qkvf) and -3.61 s (rec_k), 512 -1.99 / -5.42 s,
 # coords sha256 equal per arm (rec_check max_vs_shipped 0.0 at N 512/1024, bf16 and fp32). Blackhole already had both.
-# KESTREL-WC stack S2 (GATED, Wormhole normal, graded as one stack): the rest of WH_DIT (below). dit_shoist (every DiT block's
+# OpenDDE-v2-WC stack S2 (GATED, Wormhole normal, graded as one stack): the rest of WH_DIT (below). dit_shoist (every DiT block's
 # conditioning as three wide linears a step) moves the output; atom_mm16 and dit_mask_chain did not on the .103 probe.
 # .103 Galaxy, AICLK median 1000 MHz, 4 folds an arm (2026-11-21): DiT loop 512 -3.52 s, 256 -1.66 s beyond dit_qkvf.
 # Blackhole normal already carries all three through BH_DIT. Plus dit_kc, the fp32 DiT attention's full k chunk on
@@ -628,11 +628,11 @@ NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES
 # pLDDT -0.0000, DockQ +0.0005, docking 26 -> 26 of 44. Normal with adaln_mod and atom_l1 read -0.14 s, inside noise.
 WH_DIT = frozenset({"dit_shoist", "atom_mm16", "dit_qbox", "dit_mask_chain", "dit_qkvf"})
 # Blackhole runs the fp32 DiT's recentre as one program (dit_rec_k): bit-identical to the six-op composition (rec_check
-# max_vs_shipped 0 at 512 and 1024 tokens, bf16 and fp32 qkv; Kestrel 512 fold coords sha256 equal on 3 of 3 seeds) and
-# 13.1 ms off a 108.5 ms denoise step at 1350 MHz, -2.6 s a 512 fold (qb2 p300c c2, 2026-11-18, kestrel-wc-diffusion).
+# max_vs_shipped 0 at 512 and 1024 tokens, bf16 and fp32 qkv; OpenDDE v2 512 fold coords sha256 equal on 3 of 3 seeds) and
+# 13.1 ms off a 108.5 ms denoise step at 1350 MHz, -2.6 s a 512 fold (qb2 p300c c2, 2026-11-18, opendde-v2-wc-diffusion).
 # dit_q128: dit_qbox's attention in 128-row q chunks where that leaves the busiest core fewer rows (512 padded tokens:
 # 384 against 512), outputs equal; qbox boxes at q 128 read 0.285 ms a call against 0.308-0.319 at q 256, 1350 MHz
-# (qb2 p300c c2, 2026-11-21, kestrel-wc-apb sdpa_probe and the 11-20 census).
+# (qb2 p300c c2, 2026-11-21, opendde-v2-wc-apb sdpa_probe and the 11-20 census).
 BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k", "dit_q128"}
 # trimul_t1_3g: a c_z 512 pair needs exactly 3 GiB of T1 outputs (a, b, g_out) at 1024 tokens, and trimul_t1_part's
 # 3/32 of a Blackhole chip's DRAM is 2.99 GiB, so without it every 1024 trimul ran the unfused channel loop (BH 1024
@@ -657,9 +657,9 @@ TRIMUL_HIFI2 = frozenset({"trimul_gin_hifi2", "trimul_bres_hifi2"})
 # TRIMUL_HIFI2T: TRIMUL_HIFI2 plus the tail's p GEMM at HiFi2 (trimul_tail_hifi2 at the c_z 512 key), so every
 # matmul of the triangle multiplication's fused kernels runs HiFi2. Blackhole only, in no set (GATED, stack grade).
 TRIMUL_HIFI2T = TRIMUL_HIFI2 | {"trimul_tail_hifi2"}
-# KESTREL-WC stack S3 (GATED, Blackhole normal only, graded as one stack): the DiT's bf16-operand linears at HiFi2,
+# OpenDDE-v2-WC stack S3 (GATED, Blackhole normal only, graded as one stack): the DiT's bf16-operand linears at HiFi2,
 # dit_step_mm's BH blocks, the tri-att tail priced against free L1, tri-att SDPA in head groups at the 1024 refiner,
-# the c_z 512 transition as one hidden-split program. Fold A/Bs on qb2 p300c (state/kestrel/WC/LEDGER.md).
+# the c_z 512 transition as one hidden-split program. Fold A/Bs on qb2 p300c (state/opendde-v2/WC/LEDGER.md).
 BH_S3 = frozenset({"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_groups", "ws_hsplit"})
 # Stack S5 (GATED, Blackhole normal only): S3 on top of trimul_t1_3g, plus small_mm (the atom k1 linears, the
 # pair-bias projection and the OPM output on measured minimal_matmul blocks).
@@ -672,7 +672,7 @@ BH_S6 = BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32"}
 # on minimal_matmul (dit_shoist_mm, closer to float64 than ttnn.linear) and the DiT gated residual in the matmul
 # epilogue (dit_gres, same-seed CA 0.03-0.06 A).
 BH_S7 = BH_S6 | {"dit_shoist_mm", "dit_gres"}
-# The atom transformer in its key frame (bit-identical by construction: masked keys, dropped queries; kestrel-wc-atomtx).
+# The atom transformer in its key frame (bit-identical by construction: masked keys, dropped queries; opendde-v2-wc-atomtx).
 BH_ATOM = frozenset({"atom_frame"})
 # Stack S8 candidate (GATED, Blackhole normal only, graded as one stack): S7 plus the atom transition as one program
 # with a2 rounded before the gate (atom_ws, f64 rel_rms 3.124e-3 vs 3.131e-3 today at F 1888), the atom K and V as one
@@ -828,9 +828,9 @@ class OpenDDE:
             self._shared, compute_kernel_config, self.dev, c_z=C["c_z"], msa_update_first=True,
             diffusion_fp32=diffusion_fp32, gated_move=True,
             softmax_scope="opendde", levers=self._levers, distogram_grid=DISTOGRAM_GRID["opendde"])
-        # Kestrel's constraint embedder (none on the public checkpoints): the trunk reads
+        # OpenDDE v2's constraint embedder (none on the earlier checkpoints): the trunk reads
         # feats["constraint_feature.distance"] through it, and refuses that feature without it.
-        from .kestrel import ConstraintEmbedder
+        from .opendde_v2 import ConstraintEmbedder
         self._protenix.trunk.constraint = (ConstraintEmbedder(routed["constraint"])
                                            if routed["constraint"] else None)
         self.expander = StructuralTokenExpander(

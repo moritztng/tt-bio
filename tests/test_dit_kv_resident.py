@@ -9,7 +9,7 @@ CKC = (ttnn.MathFidelity.HiFi4, False, True, False)
 
 
 def _plan(n, q_chunk, factor):
-    """Kestrel's Blackhole token DiT attention: 5 samples, 16 heads of 64 lanes, k chunk 256, `dit_qbox` boxes."""
+    """OpenDDE v2's Blackhole token DiT attention: 5 samples, 16 heads of 64 lanes, k chunk 256, `dit_qbox` boxes."""
     qkv = SG._ShapeOnly([5, 16, n, 64], ttnn.bfloat16)
     mask = SG._ShapeOnly([1, 16, n, n], ttnn.float32)
     boxes = SG.box_split(5, 16, n // q_chunk, 110)[1]
