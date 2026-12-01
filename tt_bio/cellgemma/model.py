@@ -146,24 +146,43 @@ class CellGemmaKVCache:
         self.device = device
         self.dtype = dtype
         self.cur_pos = 0
+        self.chunk_size = 64 if batch_size > 64 and batch_size % 64 == 0 else batch_size
+        self.num_chunks = batch_size // self.chunk_size
         self.layers: dict[int, tuple[Any, Any]] = {}
+        self.chunked_layers: dict[int, list[tuple[Any, Any]]] = {}
         hkv = cfg.num_key_value_heads
         for i in range(cfg.num_hidden_layers):
             if cfg.is_kv_shared_layer(i):
                 continue
             hd = cfg.layer_head_dim(i)
-            zeros = torch.zeros(
-                (batch_size, hkv, self.max_cache_len, hd), dtype=torch.bfloat16
-            )
-            k_buf = _to_tt(zeros, device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
-            v_buf = _to_tt(zeros, device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
-            self.layers[i] = (k_buf, v_buf)
+            if self.num_chunks == 1:
+                zeros = torch.zeros(
+                    (batch_size, hkv, self.max_cache_len, hd), dtype=torch.bfloat16
+                )
+                k_buf = _to_tt(zeros, device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+                v_buf = _to_tt(zeros, device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+                self.layers[i] = (k_buf, v_buf)
+            else:
+                chunks = []
+                zeros = torch.zeros(
+                    (self.chunk_size, hkv, self.max_cache_len, hd), dtype=torch.bfloat16
+                )
+                for _ in range(self.num_chunks):
+                    k_buf = _to_tt(zeros, device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+                    v_buf = _to_tt(zeros, device, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+                    chunks.append((k_buf, v_buf))
+                self.chunked_layers[i] = chunks
 
     def deallocate(self) -> None:
         for k, v in self.layers.values():
             ttnn.deallocate(k)
             ttnn.deallocate(v)
         self.layers.clear()
+        for chunks in self.chunked_layers.values():
+            for k, v in chunks:
+                ttnn.deallocate(k)
+                ttnn.deallocate(v)
+        self.chunked_layers.clear()
 
 
 class _TTLayerWeights:
@@ -518,55 +537,107 @@ class CellGemmaTTNN:
         q = _apply_rope_tt(q, cos_tt, sin_tt, hd)
 
         src_idx = self.kv_source_layer[lw.layer_idx]
-        k_cache, v_cache = static_cache.layers[src_idx]
+        if static_cache.num_chunks > 1:
+            chunks = static_cache.chunked_layers[src_idx]
+            cs = static_cache.chunk_size
+            sh_cfg = _kv_shard_config(cs, hd)
+            if not lw.is_kv_shared:
+                k = _linear(h, lw.k_proj_t, self.compute_cfg)
+                v = _linear(h, lw.v_proj_t, self.compute_cfg)
+                k = ttnn.reshape(k, (1, b_pad, hkv, hd))
+                v = ttnn.reshape(v, (1, b_pad, hkv, hd))
+                k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
+                k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
+                v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
+                for ci, (kc, vc) in enumerate(chunks):
+                    c0, c1 = ci * cs, (ci + 1) * cs
+                    cp_c = cur_pos_tt[ci] if isinstance(cur_pos_tt, list) else cur_pos_tt
+                    k_c = ttnn.slice(k, [0, c0, 0, 0], [1, c1, hkv, hd])
+                    v_c = ttnn.slice(v, [0, c0, 0, 0], [1, c1, hkv, hd])
+                    k_sh = ttnn.to_memory_config(k_c, sh_cfg)
+                    v_sh = ttnn.to_memory_config(v_c, sh_cfg)
+                    ttnn.experimental.paged_update_cache(kc, k_sh, update_idxs_tensor=cp_c)
+                    ttnn.experimental.paged_update_cache(vc, v_sh, update_idxs_tensor=cp_c)
+                    ttnn.deallocate(k_c); ttnn.deallocate(v_c)
+                    ttnn.deallocate(k_sh); ttnn.deallocate(v_sh)
+                ttnn.deallocate(k)
+                ttnn.deallocate(v)
 
-        if not lw.is_kv_shared:
-            k = _linear(h, lw.k_proj_t, self.compute_cfg)
-            v = _linear(h, lw.v_proj_t, self.compute_cfg)
-            k = ttnn.reshape(k, (1, b_pad, hkv, hd))
-            v = ttnn.reshape(v, (1, b_pad, hkv, hd))
-            k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
-            k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
-            v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
+            outs = []
+            for ci, (kc, vc) in enumerate(chunks):
+                c0, c1 = ci * cs, (ci + 1) * cs
+                cp_c = cur_pos_tt[ci] if isinstance(cur_pos_tt, list) else cur_pos_tt
+                q_c = ttnn.slice(q, [0, c0, 0, 0], [1, c1, hq, hd])
+                sdpa_kwargs: dict[str, Any] = dict(
+                    is_causal=True,
+                    cur_pos_tensor=cp_c,
+                    scale=1.0,
+                    compute_kernel_config=self.sdpa_decode_compute_cfg,
+                    program_config=ttnn.SDPAProgramConfig(
+                        compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
+                        q_chunk_size=32,
+                        k_chunk_size=64,
+                    ),
+                )
+                if lw.is_sliding:
+                    sdpa_kwargs["sliding_window_size"] = cfg.sliding_window
+                o_c = ttnn.transformer.scaled_dot_product_attention_decode(q_c, kc, vc, **sdpa_kwargs)
+                ttnn.deallocate(q_c)
+                outs.append(o_c)
+            ttnn.deallocate(q)
+            out = ttnn.concat(outs, dim=1)
+            for o_c in outs:
+                ttnn.deallocate(o_c)
+        else:
+            k_cache, v_cache = static_cache.layers[src_idx]
 
-            if bsz == b_pad:
-                sh_cfg = _kv_shard_config(bsz, hd)
-                k_sh = ttnn.to_memory_config(k, sh_cfg)
-                v_sh = ttnn.to_memory_config(v, sh_cfg)
-                ttnn.experimental.paged_update_cache(k_cache, k_sh, update_idxs_tensor=cur_pos_tt)
-                ttnn.experimental.paged_update_cache(v_cache, v_sh, update_idxs_tensor=cur_pos_tt)
-                ttnn.deallocate(k_sh)
-                ttnn.deallocate(v_sh)
-            else:
-                k_p = ttnn.permute(k, (0, 2, 1, 3))
-                v_p = ttnn.permute(v, (0, 2, 1, 3))
-                ttnn.update_cache(k_cache, k_p, cur_pos)
-                ttnn.update_cache(v_cache, v_p, cur_pos)
-                ttnn.deallocate(k_p)
-                ttnn.deallocate(v_p)
-            ttnn.deallocate(k)
-            ttnn.deallocate(v)
+            if not lw.is_kv_shared:
+                k = _linear(h, lw.k_proj_t, self.compute_cfg)
+                v = _linear(h, lw.v_proj_t, self.compute_cfg)
+                k = ttnn.reshape(k, (1, b_pad, hkv, hd))
+                v = ttnn.reshape(v, (1, b_pad, hkv, hd))
+                k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
+                k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
+                v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
 
-        q_in = ttnn.slice(q, [0, 0, 0, 0], [1, bsz, hq, hd]) if bsz < b_pad else q
-        sdpa_kwargs: dict[str, Any] = dict(
-            is_causal=True,
-            cur_pos_tensor=cur_pos_tt,
-            scale=1.0,
-            compute_kernel_config=self.sdpa_decode_compute_cfg,
-            program_config=ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
-                q_chunk_size=32,
-                k_chunk_size=64,
-            ),
-        )
-        if lw.is_sliding:
-            sdpa_kwargs["sliding_window_size"] = cfg.sliding_window
-        out = ttnn.transformer.scaled_dot_product_attention_decode(
-            q_in, k_cache, v_cache, **sdpa_kwargs
-        )
-        if q_in is not q:
-            ttnn.deallocate(q_in)
-        ttnn.deallocate(q)
+                if bsz == b_pad:
+                    sh_cfg = _kv_shard_config(bsz, hd)
+                    k_sh = ttnn.to_memory_config(k, sh_cfg)
+                    v_sh = ttnn.to_memory_config(v, sh_cfg)
+                    ttnn.experimental.paged_update_cache(k_cache, k_sh, update_idxs_tensor=cur_pos_tt)
+                    ttnn.experimental.paged_update_cache(v_cache, v_sh, update_idxs_tensor=cur_pos_tt)
+                    ttnn.deallocate(k_sh)
+                    ttnn.deallocate(v_sh)
+                else:
+                    k_p = ttnn.permute(k, (0, 2, 1, 3))
+                    v_p = ttnn.permute(v, (0, 2, 1, 3))
+                    ttnn.update_cache(k_cache, k_p, cur_pos)
+                    ttnn.update_cache(v_cache, v_p, cur_pos)
+                    ttnn.deallocate(k_p)
+                    ttnn.deallocate(v_p)
+                ttnn.deallocate(k)
+                ttnn.deallocate(v)
+
+            q_in = ttnn.slice(q, [0, 0, 0, 0], [1, bsz, hq, hd]) if bsz < b_pad else q
+            sdpa_kwargs = dict(
+                is_causal=True,
+                cur_pos_tensor=cur_pos_tt,
+                scale=1.0,
+                compute_kernel_config=self.sdpa_decode_compute_cfg,
+                program_config=ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
+                    q_chunk_size=32,
+                    k_chunk_size=64,
+                ),
+            )
+            if lw.is_sliding:
+                sdpa_kwargs["sliding_window_size"] = cfg.sliding_window
+            out = ttnn.transformer.scaled_dot_product_attention_decode(
+                q_in, k_cache, v_cache, **sdpa_kwargs
+            )
+            if q_in is not q:
+                ttnn.deallocate(q_in)
+            ttnn.deallocate(q)
 
         out = ttnn.reshape(out, (1, 1, bsz, hq * hd))
         if bsz < b_pad:
@@ -944,12 +1015,23 @@ class CellGemmaTTNN:
                 _to_tt(torch.ones((1, 1, 1, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
                 _to_tt(torch.zeros((1, 1, 1, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
             )
-        cur_pos_in = ttnn.from_torch(
-            torch.zeros((bsz,), dtype=torch.int32),
-            dtype=ttnn.int32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.device,
-        )
+        if static_cache.num_chunks > 1:
+            cur_pos_in = [
+                ttnn.from_torch(
+                    torch.zeros((static_cache.chunk_size,), dtype=torch.int32),
+                    dtype=ttnn.int32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=self.device,
+                )
+                for _ in range(static_cache.num_chunks)
+            ]
+        else:
+            cur_pos_in = ttnn.from_torch(
+                torch.zeros((bsz,), dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.device,
+            )
 
         # Warmup outside trace
         warm_out = self._decode_body_tt(
@@ -1016,12 +1098,22 @@ class CellGemmaTTNN:
             ttnn.copy_host_to_device_tensor(c_host, trace_state["rope_in"][lt][0])
             ttnn.copy_host_to_device_tensor(s_host, trace_state["rope_in"][lt][1])
 
-        cp_host = ttnn.from_torch(
-            torch.full((bsz,), cur_pos, dtype=torch.int32),
-            dtype=ttnn.int32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-        )
-        ttnn.copy_host_to_device_tensor(cp_host, trace_state["cur_pos_in"])
+        if isinstance(trace_state["cur_pos_in"], list):
+            cs = static_cache.chunk_size
+            cp_host = ttnn.from_torch(
+                torch.full((cs,), cur_pos, dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            for cp_dev in trace_state["cur_pos_in"]:
+                ttnn.copy_host_to_device_tensor(cp_host, cp_dev)
+        else:
+            cp_host = ttnn.from_torch(
+                torch.full((bsz,), cur_pos, dtype=torch.int32),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            ttnn.copy_host_to_device_tensor(cp_host, trace_state["cur_pos_in"])
 
         ttnn.execute_trace(self.device, trace_state["trace_id"], cq_id=0, blocking=True)
         static_cache.cur_pos = cur_pos + 1
@@ -1045,7 +1137,11 @@ class CellGemmaTTNN:
         for c, s in trace_state["rope_in"].values():
             ttnn.deallocate(c)
             ttnn.deallocate(s)
-        ttnn.deallocate(trace_state["cur_pos_in"])
+        if isinstance(trace_state["cur_pos_in"], list):
+            for cp_dev in trace_state["cur_pos_in"]:
+                ttnn.deallocate(cp_dev)
+        else:
+            ttnn.deallocate(trace_state["cur_pos_in"])
         if trace_state.get("return_topk"):
             ttnn.deallocate(trace_state["topk_vals_out"])
             ttnn.deallocate(trace_state["topk_idxs_out"])
