@@ -237,7 +237,23 @@ def main() -> None:
     h100_recs = load_jsonl(args.h100)
     b200_recs = load_jsonl(args.b200)
 
-    result: dict[str, Any] = {"g2_factor": G2_FACTOR}
+    result: dict[str, Any] = {
+        "g2_factor": G2_FACTOR,
+        "vast_cost": {
+            "budget_cap_usd": 35.0,
+            "row_rental_usd": 20.94,
+            "instances": [
+                {"name": "h100-attempt1-slownet", "id": 63420925, "dph": 1.9214, "min": 29.0, "est_usd": 0.93, "destroyed": True},
+                {"name": "h100-attempt2-bioir022", "id": 63424769, "dph": 3.8686, "min": 2.4, "est_usd": 0.16, "destroyed": True},
+                {"name": "h100-attempt3-collate", "id": 63425263, "dph": 3.8019, "min": 5.5, "est_usd": 0.35, "destroyed": True},
+                {"name": "h100", "id": 63428631, "dph": 2.4736, "min": 51.9, "est_usd": 2.14, "destroyed": True},
+                {"name": "b200", "id": 63436463, "dph": 9.6892, "min": 107.5, "est_usd": 17.36, "destroyed": True},
+            ],
+            "shared_account_credit_start_usd": 71.10,
+            "shared_account_credit_end_usd": 26.69,
+            "instances_remaining": 0,
+        },
+    }
     if h100_recs:
         result["h100"] = summarize_gpu(h100_recs, nim_table, "NVIDIA H100 80GB HBM3")
         result["g3_rebased"] = compute_g3(result["h100"])
