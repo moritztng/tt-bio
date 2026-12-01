@@ -176,18 +176,36 @@ def compute_g3(h100_summary: dict[str, Any]) -> dict[str, Any]:
     b4_180 = [r for r in sz["all_bioir_cells"] if r["batch"] == 4 and r["schedule"] == "180"]
     if b4_180:
         r = b4_180[0]
-        e2e_s = r["e2e_s_per_design"] or (r["fwd_s_per_design"] * 1.05)
-        out["h100_b4_180"] = _modal_bill(e2e_s)
+        out["h100_b4_180_fwd_105x"] = {
+            "fwd_s_per_design": r["fwd_s_per_design"],
+            **_modal_bill(r["fwd_s_per_design"] * 1.05),
+        }
+        if r.get("e2e_s_per_design"):
+            out["h100_b4_180_upstream_e2e"] = {
+                "fwd_s_per_design": r["fwd_s_per_design"],
+                "e2e_over_fwd": r.get("e2e_over_fwd"),
+                **_modal_bill(r["e2e_s_per_design"]),
+            }
     best = sz.get("best_single_180")
     if best:
-        e2e_s = best.get("e2e_s_per_design") or (best["fwd_s_per_design"] * 1.05)
-        out["h100_best_single_180"] = {
+        out["h100_best_single_180_fwd_105x"] = {
             "batch": best["batch"],
             "fwd_s_per_design": best["fwd_s_per_design"],
-            **_modal_bill(e2e_s),
+            **_modal_bill(best["fwd_s_per_design"] * 1.05),
         }
+        if best.get("e2e_s_per_design"):
+            out["h100_best_single_180_upstream_e2e"] = {
+                "batch": best["batch"],
+                "fwd_s_per_design": best["fwd_s_per_design"],
+                "e2e_over_fwd": best.get("e2e_over_fwd"),
+                **_modal_bill(best["e2e_s_per_design"]),
+            }
     if sz.get("peak_180_s_per_design"):
-        # Apply measured e2e/fwd factor from b4 (or 1.05 fallback) to packed peak if MPS won
+        out["h100_peak_packed_180_fwd_105x"] = {
+            "source": sz["peak_180_source"],
+            "fwd_s_per_design": sz["peak_180_s_per_design"],
+            **_modal_bill(sz["peak_180_s_per_design"] * 1.05),
+        }
         e2e_mult = 1.05
         if b4_180 and b4_180[0].get("e2e_over_fwd"):
             e2e_mult = b4_180[0]["e2e_over_fwd"]
@@ -198,7 +216,7 @@ def compute_g3(h100_summary: dict[str, Any]) -> dict[str, Any]:
             if (best and sz["peak_180_dps"] == best["fwd_dps"] and best.get("e2e_s_per_design"))
             else sz["peak_180_s_per_design"] * e2e_mult
         )
-        out["h100_peak_packed_180"] = {
+        out["h100_peak_packed_180_upstream_e2e"] = {
             "source": sz["peak_180_source"],
             "fwd_s_per_design": sz["peak_180_s_per_design"],
             **_modal_bill(peak_e2e),
