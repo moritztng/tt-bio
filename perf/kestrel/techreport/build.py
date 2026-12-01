@@ -90,7 +90,9 @@ def control_factor(label, raw, c, charges):
     lo, hi = sorted((c["before_s"], c["after_s"]))
     factor = lo / hi
     # The ledger stores seconds to 0.01 s and the factor (computed unrounded) to 1e-4: allow exactly that rounding.
-    if abs(factor - c["factor"]) > 0.005 * (1 / hi + lo / hi ** 2) + 5e-5 or charges.get(raw) != c:
+    ch = charges.get(raw)
+    keys = ("before_s", "after_s", "factor")
+    if abs(factor - c["factor"]) > 0.005 * (1 / hi + lo / hi ** 2) + 5e-5 or not ch or any(ch.get(k) != c.get(k) for k in keys):
         raise SystemExit(f"{label}: control factor {factor:.4f} for {raw} does not match VERDICT {c}; refusing to build")
     return c["factor"]
 
