@@ -848,11 +848,14 @@ def reads_match(a: str, b: str, reads: list, repo: Path = REPO) -> bool:
 
 
 def dep_spec(sha: str, repo: Path = REPO) -> str:
-    """pyproject.toml at `sha` without its `version =` line: what a resolution depends on."""
+    """pyproject.toml (without its `version =` line) and scripts/gate_host_prep.sh at `sha`:
+    what a resolution depends on (including which extras the prep script installs)."""
     body = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:pyproject.toml"], check=True,
                           capture_output=True, text=True).stdout
-    return hashlib.sha256("".join(x for x in body.splitlines(True)
-                                  if not x.startswith("version =")).encode()).hexdigest()
+    prep = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:scripts/gate_host_prep.sh"],
+                          capture_output=True, text=True).stdout
+    return hashlib.sha256(("".join(x for x in body.splitlines(True)
+                                   if not x.startswith("version =")) + "\n" + prep).encode()).hexdigest()
 
 
 def env_hash(probe: dict) -> str:
