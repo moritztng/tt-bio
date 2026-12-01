@@ -27,16 +27,17 @@ if [ ! -f "$B/SETUP-DONE" ]; then
     git -C /root/rfd4 rev-parse HEAD > "$B/rfd4_sha.txt"
 
     command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
-    export PATH="$PATH:/root/.local/bin:/root/.cargo/bin"
-    uv venv --python 3.12 --seed /opt/rfd4-venv || {
+    export PATH="/root/.local/bin:/root/.cargo/bin:$PATH"
+    if command -v uv >/dev/null; then
+      uv venv --python 3.12 --seed /opt/rfd4-venv
+      # Install upstream with CUDA 13 extras (carries bionemo-ir + cuEquivariance cu13) via parallel uv pip
+      uv pip install --python /opt/rfd4-venv/bin/python -e "/root/rfd4[all-cuda13]" "bionemo-ir>=0.2.2,<0.3"
+    else
       apt-get update -qq && apt-get install -y -qq python3.12-venv
       python3 -m venv /opt/rfd4-venv
-    }
-    /opt/rfd4-venv/bin/python -m pip install -U pip
-    # Install upstream with CUDA 13 extras (carries bionemo-ir + cuEquivariance cu13)
-    /opt/rfd4-venv/bin/python -m pip install -e "/root/rfd4[all-cuda13]"
-    # Ensure bionemo-ir >= 0.2.2 (latest 0.2.x on PyPI)
-    /opt/rfd4-venv/bin/python -m pip install -U "bionemo-ir>=0.2.2,<0.3"
+      /opt/rfd4-venv/bin/python -m pip install -U pip
+      /opt/rfd4-venv/bin/python -m pip install -e "/root/rfd4[all-cuda13]" "bionemo-ir>=0.2.2,<0.3"
+    fi
   } > "$B/setup.log" 2>&1 || {
     say "setup FAILED"
     tail -40 "$B/setup.log"

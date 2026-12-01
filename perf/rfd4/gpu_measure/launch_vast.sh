@@ -11,11 +11,11 @@ set -u
 PROFILE=${1:?usage: launch_vast.sh <h100|b200> [cap_h] [query]}
 if [ "$PROFILE" = "h100" ]; then
   CAP_H=${2:-1.5}
-  Q=${3:-'gpu_name=H100_SXM num_gpus=1 cuda_max_good>=13.0 disk_space>=120 reliability>=0.97 dph<=2.8'}
+  Q=${3:-'gpu_name=H100_SXM num_gpus=1 cuda_max_good>=13.0 disk_space>=120 reliability>=0.97 inet_down>=300 dph<=2.8'}
   MINW=600 MAXW=800
 elif [ "$PROFILE" = "b200" ]; then
   CAP_H=${2:-2.5}
-  Q=${3:-'gpu_name=B200 num_gpus=1 cuda_max_good>=13.0 disk_space>=120 reliability>=0.90 dph<=9.0'}
+  Q=${3:-'gpu_name=B200 num_gpus=1 cuda_max_good>=13.0 disk_space>=120 reliability>=0.90 inet_down>=300 dph<=9.0'}
   MINW=950 MAXW=1050
 else
   echo "Unknown profile: $PROFILE" >&2
@@ -67,6 +67,15 @@ for attempt in 1 2 3 4; do
   vl_rent nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04 140 || { log "offer $O create failed"; continue; }
   vl_ssh || { destroy "$I" "no ssh: intended_status=$(vl_state "$I")"; continue; }
   vl_power_ok "$MINW" "$MAXW" || { destroy "$I" "power limit ${W:-?} W outside $MINW-$MAXW"; continue; }
+
+  # 5-second PyPI download speed gate (>= 5 MB/s) so we never burn rental time on a 200 KB/s link
+  SPD=$(timeout 20 $S "curl -sL --max-time 6 -o /dev/null -w '%{speed_download}' https://files.pythonhosted.org/packages/source/s/scipy/scipy-1.15.0.tar.gz 2>/dev/null || echo 0" 2>/dev/null | cut -d. -f1)
+  SPD=${SPD:-0}
+  log "$I PyPI download speed: ${SPD} B/s"
+  if [ "$SPD" -lt 5000000 ]; then
+    destroy "$I" "download ${SPD} B/s < 5000000 B/s"
+    continue
+  fi
 
   echo "$S" > "$OUT/ssh"
   echo "$I $O $ODPH" > "$OUT/instance"
