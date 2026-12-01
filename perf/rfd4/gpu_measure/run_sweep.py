@@ -276,7 +276,7 @@ def build_batch(
 ) -> dict[str, Any]:
     from torch.utils.data import DataLoader
 
-    from rfproteina.datapipes.utils.collation import collate_batch
+    from rfproteina.datapipes.collate import collate_batch
     from rfproteina.generate import get_dataset_from_cfg
 
     dataset = get_dataset_from_cfg(cfg, 0)

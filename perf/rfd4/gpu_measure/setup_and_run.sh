@@ -56,9 +56,17 @@ PY=/opt/rfd4-venv/bin/python
 if ! $PY - > "$B/import-gate.log" 2>&1 <<'PY'; then
 import importlib.metadata
 import torch
+from atomworks.io.utils.io_utils import to_cif_file
 from openbabel import pybel
 import rfd4_proteina
-from rfproteina.nn.bioir_full import require_bioir
+from rfproteina.datapipes.collate import collate_batch
+from rfproteina.generate import (
+    _adopt_train_path_length_search_cutoff,
+    get_dataset_from_cfg,
+    load_ckpt_n_configure_inference,
+    setup_run_compile,
+)
+from rfproteina.nn.bioir_full import _features, initialize_full_bioir, require_bioir
 
 assert len(pybel.informats) > 10, f"openbabel loaded only {len(pybel.informats)} formats"
 assert torch.cuda.is_available(), "no CUDA device"
