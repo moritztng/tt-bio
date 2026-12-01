@@ -254,6 +254,13 @@ class CellGemmaTTNN:
         self.cfg = cfg
         self.device = device
         self.compute_cfg = _compute_config(device, math_fidelity=math_fidelity)
+        self.prefill_mm_cfg = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
         self.sdpa_decode_compute_cfg = ttnn.init_device_compute_kernel_config(
             device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -409,12 +416,13 @@ class CellGemmaTTNN:
         ttnn.deallocate(combined)
         return out
 
-    def _mlp(self, lw: _TTLayerWeights, h: Any) -> Any:
-        gate = _linear(h, lw.gate_proj_t, self.compute_cfg)
+    def _mlp(self, lw: _TTLayerWeights, h: Any, mm_cfg: Any | None = None) -> Any:
+        cfg = mm_cfg if mm_cfg is not None else self.compute_cfg
+        gate = _linear(h, lw.gate_proj_t, cfg)
         gate = ttnn.gelu(gate, fast_and_approximate_mode=True)
-        up = _linear(h, lw.up_proj_t, self.compute_cfg)
+        up = _linear(h, lw.up_proj_t, cfg)
         prod = ttnn.mul(gate, up)
-        out = _linear(prod, lw.down_proj_t, self.compute_cfg)
+        out = _linear(prod, lw.down_proj_t, cfg)
         ttnn.deallocate(gate)
         ttnn.deallocate(up)
         ttnn.deallocate(prod)
@@ -706,7 +714,7 @@ class CellGemmaTTNN:
             hidden_states = h_next
 
             h = _rms_norm(hidden_states, lw.pre_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
-            mlp_out = self._mlp(lw, h)
+            mlp_out = self._mlp(lw, h, mm_cfg=self.prefill_mm_cfg)
             ttnn.deallocate(h)
             mlp_out = _rms_norm(mlp_out, lw.post_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
             h_next = ttnn.add(hidden_states, mlp_out)
