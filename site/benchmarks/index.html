@@ -483,7 +483,7 @@ details.disclose > div{ padding-top:var(--s-4); }
    * sample count, the clock it ran at and the date. */
   function tip(m, key, headline) {
     var c = m.cells[key], p = plat(key), bits = [m.name + " on " + p.name, headline];
-    if (c.ref) bits.push({ kit: "Anthropic kit, exact mode", nim: "published by NVIDIA" }[c.ref] || "authors' release");
+    if (c.ref) bits.push({ kit: "Anthropic kit, exact mode", nim: "published by NVIDIA", bioir: "NVIDIA bioir, measured" }[c.ref] || "authors' release");
     var run = [];
     if (c.n) run.push("median of " + c.n);
     if (c.batch !== undefined) run.push("batch " + c.batch);

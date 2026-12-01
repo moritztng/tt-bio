@@ -1266,7 +1266,7 @@
             "s_per_design": 0.7206,
             "batch": 32,
             "when": "2026-12-01",
-            "ref": "nim",
+            "ref": "bioir",
             "provenance": "Our measurement of upstream bionemo-ir==0.2.1 (the RFD4-Proteina NIM 1.1.0 backend), 256-token bucket (conservative upper bound for 224), batch 32, 180 trunk passes, SM 1567 MHz, NVIDIA B200 (0.7206 s/design)"
           },
           "a100": {
