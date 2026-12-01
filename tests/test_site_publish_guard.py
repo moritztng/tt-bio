@@ -160,12 +160,12 @@ def test_a_drifted_meta_description_fails_the_guard(sandbox: Path):
 
 
 def test_a_vendor_published_cell_must_state_its_provenance(sandbox: Path):
-    """RFD4-Proteina's GPU cells are NVIDIA's published NIM timings: no run count or clock of ours exists."""
+    """RFD4-Proteina's H200/A100 GPU cells are NVIDIA's published NIM timings: no run count or clock of ours exists."""
     data = sandbox / "site" / "data" / "perf-512aa.json"
     doc = json.loads(data.read_text())
-    cell = next(m for m in doc["design"]["models"] if m["id"] == "rfd4")["cells"]["b200"]
+    cell = next(m for m in doc["design"]["models"] if m["id"] == "rfd4")["cells"]["h200"]
     assert cell["ref"] == "nim" and cell["provenance"]
     del cell["provenance"]
     data.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
     out = guard(sandbox)
-    assert out.returncode == 1 and "design/rfd4/b200 is a vendor-published cell without provenance" in out.stdout + out.stderr
+    assert out.returncode == 1 and "design/rfd4/h200 is a vendor-published cell without provenance" in out.stdout + out.stderr
