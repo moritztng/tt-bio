@@ -10,8 +10,8 @@ set -u
 
 PROFILE=${1:?usage: launch_vast.sh <h100|b200> [cap_h] [query]}
 if [ "$PROFILE" = "h100" ]; then
-  CAP_H=${2:-1.5}
-  Q=${3:-'gpu_name=H100_SXM num_gpus=1 cuda_max_good>=13.0 disk_space>=120 reliability>=0.97 inet_down>=300 dph<=2.8'}
+  CAP_H=${2:-1.0}
+  Q=${3:-'gpu_name=H100_SXM num_gpus=1 cuda_max_good>=13.0 disk_space>=120 reliability>=0.97 inet_down>=300 dph<=4.2'}
   MINW=600 MAXW=800
 elif [ "$PROFILE" = "b200" ]; then
   CAP_H=${2:-2.5}
