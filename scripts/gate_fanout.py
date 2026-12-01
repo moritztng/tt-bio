@@ -1688,6 +1688,7 @@ class Gate:
                     if lg.timed == timed and (is_timed or not timed) \
                             and out_group(lg.name) not in host.outputs and self._fits(host, lg, card) \
                             and (not timed or self._quietest(host, rivals, lg)):
+                        self.inflight[self._queue(host, card)] = self.inflight.get(self._queue(host, card), 0) + 1
                         return q.pop(i)
         return None
 
@@ -1789,10 +1790,10 @@ class Gate:
                     host.lock.wait()
                     leg = self._take(host, card)
                 if leg is not None and self._joined(leg, queue):
+                    with self.mu:
+                        self.inflight[queue] -= 1
                     continue
                 if leg is not None:
-                    with self.mu:
-                        self.inflight[queue] = self.inflight.get(queue, 0) + 1
                     host.outputs.add(out_group(leg.name))
                     if leg.timed:
                         host.timed_running = True
