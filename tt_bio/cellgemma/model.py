@@ -108,6 +108,23 @@ def _apply_rope_tt(x: Any, cos: Any, sin: Any, head_dim: int) -> Any:
     return out
 
 
+
+def _kv_shard_config(bsz: int, head_dim: int) -> Any:
+    # Height-shard [1, B, Hkv, head_dim] onto B cores (each core holds [32, head_dim])
+    if bsz <= 8:
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(bsz - 1, 0))})
+    else:
+        full_rows = bsz // 8
+        rem = bsz % 8
+        ranges = set()
+        if full_rows > 0:
+            ranges.add(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, full_rows - 1)))
+        if rem > 0:
+            ranges.add(ttnn.CoreRange(ttnn.CoreCoord(0, full_rows), ttnn.CoreCoord(rem - 1, full_rows)))
+        grid = ttnn.CoreRangeSet(ranges)
+    shard_spec = ttnn.ShardSpec(grid, (32, head_dim), ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
 def _pad_to_multiple(n: int, multiple: int = PAD_MULTIPLE) -> int:
     return ((n + multiple - 1) // multiple) * multiple
 
@@ -218,6 +235,13 @@ class CellGemmaTTNN:
         self.cfg = cfg
         self.device = device
         self.compute_cfg = _compute_config(device, math_fidelity=math_fidelity)
+        self.sdpa_decode_compute_cfg = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
         self.weight_dtype = weight_dtype
         self.kv_cache_dtype = kv_cache_dtype
 
@@ -503,13 +527,23 @@ class CellGemmaTTNN:
             v = ttnn.reshape(v, (1, b_pad, hkv, hd))
             k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
             k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
-            k = ttnn.permute(k, (0, 2, 1, 3))  # [1, Hkv, B_pad, hd]
-
             v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
-            v = ttnn.permute(v, (0, 2, 1, 3))  # [1, Hkv, B_pad, hd]
 
-            ttnn.update_cache(k_cache, k, cur_pos)
-            ttnn.update_cache(v_cache, v, cur_pos)
+            if bsz == b_pad:
+                sh_cfg = _kv_shard_config(bsz, hd)
+                k_sh = ttnn.to_memory_config(k, sh_cfg)
+                v_sh = ttnn.to_memory_config(v, sh_cfg)
+                ttnn.experimental.paged_update_cache(k_cache, k_sh, update_idxs_tensor=cur_pos_tt)
+                ttnn.experimental.paged_update_cache(v_cache, v_sh, update_idxs_tensor=cur_pos_tt)
+                ttnn.deallocate(k_sh)
+                ttnn.deallocate(v_sh)
+            else:
+                k_p = ttnn.permute(k, (0, 2, 1, 3))
+                v_p = ttnn.permute(v, (0, 2, 1, 3))
+                ttnn.update_cache(k_cache, k_p, cur_pos)
+                ttnn.update_cache(v_cache, v_p, cur_pos)
+                ttnn.deallocate(k_p)
+                ttnn.deallocate(v_p)
             ttnn.deallocate(k)
             ttnn.deallocate(v)
 
@@ -518,7 +552,7 @@ class CellGemmaTTNN:
             is_causal=True,
             cur_pos_tensor=cur_pos_tt,
             scale=1.0,
-            compute_kernel_config=self.compute_cfg,
+            compute_kernel_config=self.sdpa_decode_compute_cfg,
             program_config=ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=self.device.compute_with_storage_grid_size(),
                 q_chunk_size=32,
@@ -784,6 +818,202 @@ class CellGemmaTTNN:
             ttnn.deallocate(s)
 
         return logits
+
+
+    def _decode_body_tt(
+        self,
+        hidden_states: Any,
+        ple_tok_tt: Any | None,
+        rope_tt: dict[str, tuple[Any, Any]],
+        cur_pos_tt: Any,
+        static_cache: CellGemmaKVCache,
+        cur_pos: int,
+        bsz: int,
+        b_pad: int,
+    ) -> Any:
+        cfg = self.cfg
+        if ple_tok_tt is not None:
+            ple_proj = _linear(hidden_states, self.per_layer_model_projection_t, self.compute_cfg)
+            ple_proj = ttnn.mul(ple_proj, self.ple_proj_scale)
+            ple_proj = ttnn.reshape(
+                ple_proj,
+                (1, b_pad, cfg.num_hidden_layers, cfg.hidden_size_per_layer_input),
+            )
+            ple_proj = _rms_norm(ple_proj, self.per_layer_projection_norm, cfg.rms_norm_eps, self.compute_cfg)
+            combined = ttnn.add(ple_proj, ple_tok_tt)
+            ple_tt = ttnn.mul(combined, self.ple_combine_scale)
+            ttnn.deallocate(ple_proj)
+            ttnn.deallocate(combined)
+        else:
+            ple_tt = None
+
+        hs = hidden_states
+        for i, lw in enumerate(self.layers):
+            cos_tt, sin_tt = rope_tt[lw.layer_type]
+
+            h = _rms_norm(hs, lw.input_layernorm, cfg.rms_norm_eps, self.compute_cfg)
+            attn_out = self._attention_decode(
+                lw, h, cos_tt, sin_tt, static_cache, cur_pos, cur_pos_tt, bsz, b_pad
+            )
+            ttnn.deallocate(h)
+            attn_out = _rms_norm(attn_out, lw.post_attention_layernorm, cfg.rms_norm_eps, self.compute_cfg)
+            h_next = ttnn.add(hs, attn_out)
+            if hs is not hidden_states:
+                ttnn.deallocate(hs)
+            ttnn.deallocate(attn_out)
+            hs = h_next
+
+            h = _rms_norm(hs, lw.pre_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
+            mlp_out = self._mlp(lw, h)
+            ttnn.deallocate(h)
+            mlp_out = _rms_norm(mlp_out, lw.post_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
+            h_next = ttnn.add(hs, mlp_out)
+            ttnn.deallocate(hs)
+            ttnn.deallocate(mlp_out)
+            hs = h_next
+
+            if ple_tt is not None:
+                ple_i = ttnn.slice(
+                    ple_tt,
+                    [0, 0, i, 0],
+                    [1, b_pad, i + 1, cfg.hidden_size_per_layer_input],
+                )
+                ple_i = ttnn.reshape(ple_i, (1, 1, b_pad, cfg.hidden_size_per_layer_input))
+                gate = _linear(hs, lw.per_layer_input_gate_t, self.compute_cfg)
+                gate = ttnn.gelu(gate, fast_and_approximate_mode=True)
+                gated = ttnn.mul(gate, ple_i)
+                proj = _linear(gated, lw.per_layer_projection_t, self.compute_cfg)
+                proj = _rms_norm(proj, lw.post_per_layer_input_norm, cfg.rms_norm_eps, self.compute_cfg)
+                h_next = ttnn.add(hs, proj)
+                ttnn.deallocate(ple_i)
+                ttnn.deallocate(gate)
+                ttnn.deallocate(gated)
+                ttnn.deallocate(proj)
+                ttnn.deallocate(hs)
+                hs = h_next
+
+            if lw.layer_scalar != 1.0:
+                h_scaled = ttnn.mul(hs, lw.layer_scalar)
+                ttnn.deallocate(hs)
+                hs = h_scaled
+
+        if ple_tt is not None:
+            ttnn.deallocate(ple_tt)
+
+        hs_norm = _rms_norm(hs, self.norm, cfg.rms_norm_eps, self.compute_cfg)
+        ttnn.deallocate(hs)
+        logits_tt = self._lm_head_and_softcap(hs_norm)
+        ttnn.deallocate(hs_norm)
+        return logits_tt
+
+    def capture_decode_trace(
+        self,
+        static_cache: CellGemmaKVCache,
+    ) -> dict[str, Any]:
+        cfg = self.cfg
+        bsz = static_cache.batch_size
+        b_pad = _pad_to_multiple(bsz, PAD_MULTIPLE)
+        assert bsz == b_pad, f"Traced decode requires batch_size multiple of 32, got {bsz}"
+
+        hs_in = _to_tt(torch.zeros((1, 1, b_pad, cfg.hidden_size), dtype=torch.bfloat16), self.device, ttnn.bfloat16)
+        ple_tok_in = (
+            _to_tt(
+                torch.zeros((1, b_pad, cfg.num_hidden_layers, cfg.hidden_size_per_layer_input), dtype=torch.bfloat16),
+                self.device,
+                ttnn.bfloat16,
+            )
+            if cfg.hidden_size_per_layer_input
+            else None
+        )
+        rope_in: dict[str, tuple[Any, Any]] = {}
+        for lt, inv_f in self.inv_freq.items():
+            hd = inv_f.shape[0] * 2
+            rope_in[lt] = (
+                _to_tt(torch.ones((1, 1, 1, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
+                _to_tt(torch.zeros((1, 1, 1, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
+            )
+        cur_pos_in = ttnn.from_torch(
+            torch.zeros((bsz,), dtype=torch.int32),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+        )
+
+        # Warmup outside trace
+        warm_out = self._decode_body_tt(hs_in, ple_tok_in, rope_in, cur_pos_in, static_cache, 0, bsz, b_pad)
+        ttnn.deallocate(warm_out)
+        ttnn.synchronize_device(self.device)
+
+        # Capture trace
+        trace_id = ttnn.begin_trace_capture(self.device, cq_id=0)
+        logits_out = self._decode_body_tt(hs_in, ple_tok_in, rope_in, cur_pos_in, static_cache, 0, bsz, b_pad)
+        ttnn.end_trace_capture(self.device, trace_id, cq_id=0)
+
+        return {
+            "trace_id": trace_id,
+            "hs_in": hs_in,
+            "ple_tok_in": ple_tok_in,
+            "rope_in": rope_in,
+            "cur_pos_in": cur_pos_in,
+            "logits_out": logits_out,
+            "bsz": bsz,
+            "b_pad": b_pad,
+        }
+
+    def execute_decode_trace(
+        self,
+        trace_state: dict[str, Any],
+        token_ids: torch.Tensor,
+        static_cache: CellGemmaKVCache,
+    ) -> torch.Tensor:
+        cfg = self.cfg
+        bsz = trace_state["bsz"]
+        b_pad = trace_state["b_pad"]
+        cur_pos = static_cache.cur_pos
+        tok_1d = token_ids[:, 0]
+
+        embeds = (F.embedding(tok_1d, self.embed_tokens_weight) * self.embed_scale).view(
+            1, 1, b_pad, cfg.hidden_size
+        ).contiguous()
+        hs_host = ttnn.from_torch(embeds, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        ttnn.copy_host_to_device_tensor(hs_host, trace_state["hs_in"])
+
+        if trace_state["ple_tok_in"] is not None:
+            ple_tok = (F.embedding(tok_1d, self.embed_tokens_per_layer_weight) * self.ple_embed_scale).view(
+                1, b_pad, cfg.num_hidden_layers, cfg.hidden_size_per_layer_input
+            ).contiguous()
+            ple_host = ttnn.from_torch(ple_tok, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            ttnn.copy_host_to_device_tensor(ple_host, trace_state["ple_tok_in"])
+
+        pos_ids = torch.full((1, 1), cur_pos, dtype=torch.long)
+        for lt, inv_f in self.inv_freq.items():
+            c, s = build_rope_cos_sin(inv_f, pos_ids, torch.bfloat16)
+            c_host = ttnn.from_torch(c.view(1, 1, 1, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            s_host = ttnn.from_torch(s.view(1, 1, 1, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            ttnn.copy_host_to_device_tensor(c_host, trace_state["rope_in"][lt][0])
+            ttnn.copy_host_to_device_tensor(s_host, trace_state["rope_in"][lt][1])
+
+        cp_host = ttnn.from_torch(
+            torch.full((bsz,), cur_pos, dtype=torch.int32),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        ttnn.copy_host_to_device_tensor(cp_host, trace_state["cur_pos_in"])
+
+        ttnn.execute_trace(self.device, trace_state["trace_id"], cq_id=0, blocking=True)
+        static_cache.cur_pos = cur_pos + 1
+        return _to_torch(trace_state["logits_out"], (1, 1, bsz, cfg.vocab_size))[0, 0].unsqueeze(1).float()
+
+    def release_decode_trace(self, trace_state: dict[str, Any]) -> None:
+        ttnn.release_trace(self.device, trace_state["trace_id"])
+        ttnn.deallocate(trace_state["hs_in"])
+        if trace_state["ple_tok_in"] is not None:
+            ttnn.deallocate(trace_state["ple_tok_in"])
+        for c, s in trace_state["rope_in"].values():
+            ttnn.deallocate(c)
+            ttnn.deallocate(s)
+        ttnn.deallocate(trace_state["cur_pos_in"])
+        ttnn.deallocate(trace_state["logits_out"])
 
     def forward(
         self,
