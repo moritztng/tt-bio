@@ -122,6 +122,11 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   previous default on Blackhole for the same seed.
 
 ### Fixed
+- **Bond lengths far from the centre of large complexes.** OpenDDE, Protenix-v2, Mol-1 and the rest of the
+  Protenix family placed residues far from the centroid slightly off against their neighbours: inter-residue bonds
+  were up to 0.4 A long or short at 80-120 A out, against 0.02 A on a GPU. Two places carried absolute positions in
+  too narrow a format. The diffusion transformer's attention now adds back each token's own value for the weight its
+  rounding lost, and OpenDDE runs its diffusion in fp32 like Protenix-v2. `OPENDDE_DIFFUSION_FP32` is gone.
 - **RFD4-Proteina tears down its CIF writer pool on every exit.** A crashed or timed-out `rfd4.design()` run
   could leave the CIF writer pool and its forkserver alive behind it. `rfd4.design()` now shuts both down on
   normal return, exception and SIGTERM. Design outputs are unchanged.
@@ -466,13 +471,6 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   ([docs/mol1.md](docs/mol1.md#guiding-a-prediction-mol-1-constraint)). The weights download on first use, and only
   for a job that names a condition; a job without one folds on the base weights exactly as before. Thanks to
   [Molence Bio](https://github.com/molence/Mol-1) for releasing the model and the weights under Apache-2.0.
-
-### Fixed
-- **Bond lengths far from the centre of large complexes.** OpenDDE, Protenix-v2, Mol-1 and the rest of the
-  Protenix family placed residues far from the centroid slightly off against their neighbours: inter-residue bonds
-  were up to 0.4 A long or short at 80-120 A out, against 0.02 A on a GPU. Two places carried absolute positions in
-  too narrow a format. The diffusion transformer's attention now adds back each token's own value for the weight its
-  rounding lost, and OpenDDE runs its diffusion in fp32 like Protenix-v2. `OPENDDE_DIFFUSION_FP32` is gone.
 
 ## [0.31.0] - 2026-11-12
 
