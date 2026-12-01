@@ -436,6 +436,20 @@ set the top pose is within 2 A of the crystal ligand as often as upstream's (24.
 24.5 % of 424 complexes). See [`docs/docking.md`](docs/docking.md) for the input forms, pocket docking and the
 full flag map.
 
+## Perturbation prediction
+
+`tt-bio perturb` predicts single-cell transcriptional perturbation responses with CellGemma
+(`google/cellgemma-e4b`) for small molecules, CRISPR gene knockdowns, cytokines and clinical
+treatments:
+
+```bash
+tt-bio perturb --drug-name trametinib --concentration "0.5 uM" --control-dataset tahoe --output-dir out/
+tt-bio perturb --batch screen.csv --control-dataset tahoe --batch-size 4 --output-dir out/
+```
+
+See [`docs/cellgemma.md`](docs/cellgemma.md) for all perturbation inputs, `ExpressionDecoder`
+options and the full CLI flag reference.
+
 ## Design
 
 Design new binders and protein structures from a target or motif specification, with one command:
