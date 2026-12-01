@@ -224,8 +224,13 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | HOST_LEVERS | {"dit_qkvf", "dit_pad_short", "
 # grade of the set vs TT_BIO_LEVERS=none (bg_R3, 5 seeds x 8 designs, 2026-11-19): PASS, median paired design CA 4.36 A
 # vs a 9.55 A seed floor, design_iptm -0.010 [-0.048, +0.026], design_ptm +0.032 [+0.012, +0.057], complex_plddt
 # +0.001 [-0.005, +0.007], filter 40/40.
+# Fast also fuses the token DiT's AdaLN into one ln_split program (adaln_at, already on in both Wormhole sets). On a
+# p300 chip at 1343 MHz median (bht2_fast, 2026-12-01): 18.38 -> 17.83 s/design (-3.0 %). Normal fails the grade
+# (design_iptm -0.030 [-0.060, -0.002]) and stays off. Fast grade vs TT_BIO_LEVERS=none (bg_R3, 5 seeds x 8 designs,
+# 2026-12-01): PASS, median paired design CA 3.99 A vs an 8.87 A seed floor, design_iptm -0.021 [-0.055, +0.013],
+# design_ptm +0.022 [+0.003, +0.046], complex_plddt +0.003 [-0.002, +0.009], filter 40/40.
 BH_LEVERS_FAST = LEVERS_FAST | HOST_LEVERS | {"atom_l1", "dit_qkvf", "dit_chunk", "dit_pad_short",
-                                "dit_bpad", "dit_shard", "dit_fc123g", "dit_shoist", "atom_kvw"}
+                                "dit_bpad", "dit_shard", "dit_fc123g", "dit_shoist", "atom_kvw", "adaln_at"}
 
 
 def design_levers() -> frozenset:
