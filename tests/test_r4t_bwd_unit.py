@@ -195,6 +195,8 @@ def test_recycle_bfp8_typecast_only_when_taping(monkeypatch):
     t = object.__new__(TR.Trunk)
     t.dtype = ttnn.bfloat16
     t.compute_kernel_config = None
+    t.z_proj = object()
+    t.z_fused = None
     t._lin = lambda x, w, dtype=None: FakeT(dtype or ttnn.bfloat16)
 
     prev_bfp8 = FakeT(ttnn.bfloat8_b)
