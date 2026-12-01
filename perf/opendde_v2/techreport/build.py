@@ -24,7 +24,7 @@ PLATFORMS = {  # verdict key -> (label, PRICES key)
 TT = ("galaxy_wh", "galaxy_bh")
 REF_ARM = "fp32-tf32-cueq"  # the drop's own defaults, PROTOCOL.md section 8
 PER_USD = 1e5  # predictions per hour per $100k of list price
-FORBIDDEN = ("opendde", "aureka")  # the report travels over Telegram: codename only (charter EMBARGO 1)
+FORBIDDEN = ()  # optional embargo terms; empty once released as OpenDDE v2
 
 
 def load(state):

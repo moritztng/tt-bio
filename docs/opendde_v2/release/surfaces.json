@@ -53,7 +53,7 @@
       "file": "pages/docs/changelog.md",
       "before": "^## ",
       "marker": "OpenDDE v2 is available",
-      "text": "## {date}: OpenDDE v2\n\n- **OpenDDE v2 is available as `opendde-v2`.** The new OpenDDE from {short_author} takes the\n  same input as `opendde` plus a `distance_constraint`. Existing models and requests\n  are unchanged.\n"
+      "text": "## {date}: OpenDDE v2\n\n- **OpenDDE v2 is available as `opendde-v2`.** The new OpenDDE from {short_author} co-folds\n  protein, DNA, RNA, ligand and ion complexes with covalent bonds, modified residues and the\n  new `distance_constraint`. Existing models and requests are unchanged.\n"
     }
   ],
   "coworker": [
