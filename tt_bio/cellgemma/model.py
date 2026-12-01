@@ -830,6 +830,7 @@ class CellGemmaTTNN:
         cur_pos: int,
         bsz: int,
         b_pad: int,
+        return_topk: bool = False,
     ) -> Any:
         cfg = self.cfg
         if ple_tok_tt is not None:
@@ -902,6 +903,16 @@ class CellGemmaTTNN:
 
         hs_norm = _rms_norm(hs, self.norm, cfg.rms_norm_eps, self.compute_cfg)
         ttnn.deallocate(hs)
+        if return_topk and cfg.vocab_size == 282240:
+            # 282240 = 63 * 4480 (4480 = 140 * 32, tile-aligned).
+            # Softcap (30 * tanh(x/30)) is strictly monotonic, so topk before softcap
+            # is mathematically identical and avoids softcap + 36 MB readback on full vocab.
+            logits_tt = _linear(hs_norm, self.lm_head_t, self.compute_cfg)
+            ttnn.deallocate(hs_norm)
+            logits_chunked = ttnn.reshape(logits_tt, (1, b_pad, 63, 4480))
+            vals_tt, idxs_tt = ttnn.topk(logits_chunked, k=32, dim=-1)
+            ttnn.deallocate(logits_tt)
+            return vals_tt, idxs_tt
         logits_tt = self._lm_head_and_softcap(hs_norm)
         ttnn.deallocate(hs_norm)
         return logits_tt
@@ -909,6 +920,7 @@ class CellGemmaTTNN:
     def capture_decode_trace(
         self,
         static_cache: CellGemmaKVCache,
+        return_topk: bool = False,
     ) -> dict[str, Any]:
         cfg = self.cfg
         bsz = static_cache.batch_size
@@ -940,13 +952,21 @@ class CellGemmaTTNN:
         )
 
         # Warmup outside trace
-        warm_out = self._decode_body_tt(hs_in, ple_tok_in, rope_in, cur_pos_in, static_cache, 0, bsz, b_pad)
-        ttnn.deallocate(warm_out)
+        warm_out = self._decode_body_tt(
+            hs_in, ple_tok_in, rope_in, cur_pos_in, static_cache, 0, bsz, b_pad, return_topk=return_topk
+        )
+        if return_topk:
+            ttnn.deallocate(warm_out[0])
+            ttnn.deallocate(warm_out[1])
+        else:
+            ttnn.deallocate(warm_out)
         ttnn.synchronize_device(self.device)
 
         # Capture trace
         trace_id = ttnn.begin_trace_capture(self.device, cq_id=0)
-        logits_out = self._decode_body_tt(hs_in, ple_tok_in, rope_in, cur_pos_in, static_cache, 0, bsz, b_pad)
+        out = self._decode_body_tt(
+            hs_in, ple_tok_in, rope_in, cur_pos_in, static_cache, 0, bsz, b_pad, return_topk=return_topk
+        )
         ttnn.end_trace_capture(self.device, trace_id, cq_id=0)
 
         return {
@@ -955,7 +975,10 @@ class CellGemmaTTNN:
             "ple_tok_in": ple_tok_in,
             "rope_in": rope_in,
             "cur_pos_in": cur_pos_in,
-            "logits_out": logits_out,
+            "logits_out": None if return_topk else out,
+            "topk_vals_out": out[0] if return_topk else None,
+            "topk_idxs_out": out[1] if return_topk else None,
+            "return_topk": return_topk,
             "bsz": bsz,
             "b_pad": b_pad,
         }
@@ -1002,6 +1025,16 @@ class CellGemmaTTNN:
 
         ttnn.execute_trace(self.device, trace_state["trace_id"], cq_id=0, blocking=True)
         static_cache.cur_pos = cur_pos + 1
+        if trace_state.get("return_topk"):
+            vals = _to_torch(trace_state["topk_vals_out"], (1, bsz, 63, 32))[0]
+            idxs = _to_torch(trace_state["topk_idxs_out"], (1, bsz, 63, 32))[0].to(torch.int64)
+            chunk_offsets = torch.arange(63, dtype=torch.int64).view(1, 63, 1) * 4480
+            global_idxs = (idxs + chunk_offsets).reshape(bsz, 63 * 32)
+            vals_flat = vals.reshape(bsz, 63 * 32).float()
+            if cfg.final_logit_softcapping:
+                cap = float(cfg.final_logit_softcapping)
+                vals_flat = torch.tanh(vals_flat / cap) * cap
+            return vals_flat, global_idxs
         return _to_torch(trace_state["logits_out"], (1, 1, bsz, cfg.vocab_size))[0, 0].unsqueeze(1)
 
     def release_decode_trace(self, trace_state: dict[str, Any]) -> None:
@@ -1013,7 +1046,11 @@ class CellGemmaTTNN:
             ttnn.deallocate(c)
             ttnn.deallocate(s)
         ttnn.deallocate(trace_state["cur_pos_in"])
-        ttnn.deallocate(trace_state["logits_out"])
+        if trace_state.get("return_topk"):
+            ttnn.deallocate(trace_state["topk_vals_out"])
+            ttnn.deallocate(trace_state["topk_idxs_out"])
+        elif trace_state["logits_out"] is not None:
+            ttnn.deallocate(trace_state["logits_out"])
 
     def forward(
         self,
@@ -1081,18 +1118,29 @@ class CellGemmaTTNN:
         trace_state: dict[str, Any] | None = None
         try:
             logits = self.prefill(input_ids, static_cache=static_cache, last_token_only=True)
+            use_topk_trace = bsz % PAD_MULTIPLE == 0 and max_new_tokens > 1 and self.cfg.vocab_size == 282240
             if bsz % PAD_MULTIPLE == 0 and max_new_tokens > 1:
                 try:
-                    trace_state = self.capture_decode_trace(static_cache)
+                    trace_state = self.capture_decode_trace(static_cache, return_topk=use_topk_trace)
                 except Exception:
                     trace_state = None
+            topk_cand: tuple[torch.Tensor, torch.Tensor] | None = None
             for _ in range(max_new_tokens):
-                next_logits = logits[:, -1, :]
-                if temperature <= 0.0:
-                    next_tok = torch.argmax(next_logits, dim=-1, keepdim=True)
+                if topk_cand is not None:
+                    cand_vals, cand_idxs = topk_cand
+                    if temperature <= 0.0:
+                        sel = torch.argmax(cand_vals, dim=-1, keepdim=True)
+                    else:
+                        probs = F.softmax(cand_vals / temperature, dim=-1)
+                        sel = torch.multinomial(probs, num_samples=1, generator=gen)
+                    next_tok = cand_idxs.gather(1, sel)
                 else:
-                    probs = F.softmax(next_logits.float() / temperature, dim=-1)
-                    next_tok = torch.multinomial(probs, num_samples=1, generator=gen)
+                    next_logits = logits[:, -1, :]
+                    if temperature <= 0.0:
+                        next_tok = torch.argmax(next_logits, dim=-1, keepdim=True)
+                    else:
+                        probs = F.softmax(next_logits.float() / temperature, dim=-1)
+                        next_tok = torch.multinomial(probs, num_samples=1, generator=gen)
                 generated = torch.cat([generated, next_tok], dim=1)
                 for b in range(bsz):
                     if int(next_tok[b, 0].item()) in eos_set:
@@ -1100,9 +1148,15 @@ class CellGemmaTTNN:
                 if bool(finished.all()):
                     break
                 if trace_state is not None:
-                    logits = self.execute_decode_trace(trace_state, next_tok, static_cache)
+                    res = self.execute_decode_trace(trace_state, next_tok, static_cache)
+                    if trace_state.get("return_topk"):
+                        topk_cand = res
+                    else:
+                        logits = res
+                        topk_cand = None
                 else:
                     logits = self.decode_step(next_tok, static_cache)
+                    topk_cand = None
         finally:
             if trace_state is not None:
                 self.release_decode_trace(trace_state)
