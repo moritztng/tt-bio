@@ -26,20 +26,21 @@ DATA = REPO / "site" / "data" / "perf-512aa.json"
 PAGE = REPO / "site" / "benchmarks" / "index.html"
 PENDING = REPO / "perf" / "page_rows_pending.json"
 
-CATEGORIES = ("models", "design", "affinity", "embed")
+CATEGORIES = ("models", "design", "affinity", "docking", "embed")
 WORDS = {0: "no", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
          7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve",
          13: "thirteen", 14: "fourteen", 15: "fifteen", 16: "sixteen", 17: "seventeen",
          18: "eighteen", 19: "nineteen", 20: "twenty"}
 NOUNS = {"models": "structure-prediction model", "design": "binder-design model",
-         "affinity": "binding-affinity model", "embed": "protein-embedding model"}
+         "affinity": "binding-affinity model", "docking": "molecular-docking model",
+         "embed": "protein-embedding model"}
 # What the meta description calls each category. Shorter than NOUNS because the sentence
 # already says "models", and it is a search result, not a caption.
 SHORT = {"models": "folding", "design": "binder design", "affinity": "binding affinity",
-         "embed": "protein embedding"}
+         "docking": "molecular docking", "embed": "protein embedding"}
 # What the page title calls each category. The title names the work, not the row count.
 TOPIC = {"models": "structure prediction", "design": "design", "affinity": "binding affinity",
-         "embed": "embeddings"}
+         "docking": "docking", "embed": "embeddings"}
 META_RE = re.compile(r'(<meta name="description" content=")([^"]*)(">)')
 TITLE_RE = re.compile(r"(<title>)([^<]*)(</title>)")
 
