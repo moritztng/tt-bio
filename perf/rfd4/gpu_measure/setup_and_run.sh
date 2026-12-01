@@ -151,7 +151,7 @@ elif [ "$PROFILE" = "b200" ]; then
   if check_deadline; then
     say "Phase 2: B200 bioir 512 with cuda_graph_max_tokens=512 (test CUDA graphs at 512)"
     $PY "$RUN" --mode bioir --cif "$CIF" --out "$B" \
-      --sizes 512 --batches 1,2,4,8,16,32,64 \
+      --sizes 512 --batches 1,2,4,8,16 \
       --both-schedules-batches 4 --e2e-batches 4 \
       --cuda-graph-max-tokens 512 --warm 5 --e2e-warm 3 --stop-on-plateau \
       > "$B/phase2_bioir_512_graph.log" 2>&1 || true

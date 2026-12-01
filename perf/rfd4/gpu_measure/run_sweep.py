@@ -385,7 +385,7 @@ def time_bioir_cell(
     e2e_times: list[float] = []
     e2e_cifs = 0
     if measure_e2e:
-        n_e2e = 3 if fwd_med > 12.0 else e2e_reps
+        n_e2e = 2 if fwd_med > 45.0 else (3 if fwd_med > 12.0 else e2e_reps)
         with tempfile.TemporaryDirectory(prefix="rfn_cif_") as tmpd:
             tmp_path = Path(tmpd)
             # One warmup e2e pass so AtomArray/biotite caches are warm
@@ -482,15 +482,14 @@ def run_bioir_sweep(args: argparse.Namespace) -> None:
                 from rfproteina.generate import _adopt_train_path_length_search_cutoff
 
                 _adopt_train_path_length_search_cutoff(cfg, native.cfg_exp)
-                # Clear prior batch's CUDA graphs so VRAM is fully reclaimed before climbing
+                # Clear prior batch's CUDA graphs so VRAM is fully reclaimed before climbing,
+                # then re-configure graphs (reset_graphs() zeroes capacity inside BioIR).
                 adapter.model.reset_graphs()
                 gc.collect()
                 torch.cuda.empty_cache()
-                # Update max_tokens if changed
-                if args.cuda_graph_max_tokens != adapter.options.get("cuda_graph_max_tokens"):
-                    adapter.options["cuda_graph_max_tokens"] = args.cuda_graph_max_tokens
-                    adapter.graph_capacity = 0
-                    adapter.configure_graphs()
+                adapter.options["cuda_graph_max_tokens"] = args.cuda_graph_max_tokens
+                adapter.graph_capacity = 0
+                adapter.configure_graphs()
             batch = build_batch(cfg, batch_size=b)
 
             try:
@@ -595,6 +594,9 @@ def run_bioir_sweep(args: argparse.Namespace) -> None:
                 adapter.model.reset_graphs()
                 gc.collect()
                 torch.cuda.empty_cache()
+                adapter.options["cuda_graph_max_tokens"] = args.cuda_graph_max_tokens
+                adapter.graph_capacity = 0
+                adapter.configure_graphs()
                 cfg_peak = build_cfg(
                     spec_path,
                     batch_size=best_batch,
