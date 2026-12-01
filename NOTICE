@@ -206,6 +206,16 @@ MIT-licensed and credited in the top-level LICENSE.
                   restriction of ProDy's residue map to the residues upstream's C-alpha
                   selection can admit.
 
+17. OpenDDE and OpenDDE v2 (tt_bio/opendde.py, opendde_data.py, tt_bio/opendde_v2/,
+   tt_bio/tfg/). An independent ttnn reimplementation for Tenstorrent; no upstream
+   OpenDDE source is vendored. The architecture, the input format and the
+   checkpoints are by Aureka Biotechnologies; tt-bio downloads the checkpoints upstream publishes on
+   Hugging Face.
+   Source:        https://github.com/aurekaresearch/OpenDDE
+   License:       Apache-2.0 (code); checkpoints under the terms upstream
+                  publishes with them
+   Credit:        Aureka Biotechnologies, who gave us early access to OpenDDE v2
+
 Not included
 
 12. BindCraft 2 — tt-bio contains none of its code and does not distribute or serve it.
