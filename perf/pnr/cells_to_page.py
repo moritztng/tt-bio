@@ -78,8 +78,8 @@ def design_prose(ids, vendor=frozenset()) -> OrderedDict:
     return OrderedDict(
         cond="Seconds per binder design on one AI Processor, warm, at shipped defaults. Shorter is better. " + (
             "Each row runs one design at a time except RFD4-Proteina, which runs a batch on each side and divides "
-            "the batch's time by its designs: Tenstorrent at its best batch, the GPUs at batch 4, the largest "
-            "NVIDIA publishes." if theirs else
+            "the batch's time by its designs: Tenstorrent at its best batch, and the GPUs at their fastest available "
+            "NIM/bioir batch." if theirs else
             "Each row runs one design at a time except RFD4-Proteina, which runs a batch on each side at that "
             "side's best batch size and divides the batch's wall time by its designs." if rfd4
             else "Each row runs one design at a time."),
@@ -89,7 +89,7 @@ def design_prose(ids, vendor=frozenset()) -> OrderedDict:
 
 
 TIMED_RFD4 = " RFD4-Proteina's Tenstorrent cell times featurisation, design, decoding and file writing for each batch, "
-TIMED_RFD4_GPU = {False: "its GPU cells the generate call alone.", True: "its GPU cells, published by NVIDIA, the model alone."}
+TIMED_RFD4_GPU = {False: "its GPU cells the generate call alone.", True: "its GPU cells (NIM/bioir) the model alone."}
 
 
 def need(d: dict, keys, where: str) -> None:
@@ -172,7 +172,7 @@ def vendor_cell(gpu: str, mid: str, pub: dict, unit: str) -> OrderedDict:
     if c.get("batch") is not None:
         out["batch"] = int(c["batch"])
     out["when"] = c["when"]
-    out["ref"] = pub["ref"]
+    out["ref"] = c.get("ref", pub["ref"])
     out["provenance"] = c["provenance"]
     return out
 

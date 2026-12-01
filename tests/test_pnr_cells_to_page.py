@@ -122,8 +122,12 @@ def test_the_published_rfd4_row_is_what_the_generator_writes():
     """The page's RFD4-Proteina prose and the generator's agree, so a regeneration changes numbers only."""
     doc = json.loads((REPO / "site/data/perf-512aa.json").read_text())
     row = next(m for m in doc["design"]["models"] if m["id"] == "rfd4")
-    assert row["cells"]["b200"]["ref"] == "nim"
-    prose = c2p.design_prose({m["id"] for m in doc["design"]["models"]},
-                             {"rfd4": row["note"].split(", not our")[0].removeprefix("GPU figures are ")})
+    assert row["cells"]["h200"]["ref"] == "nim"
+    assert row["cells"]["b200"]["ref"] in ("nim", "bioir")
+    marker = "its GPU figures are "
+    assert marker in doc["design"]["methods"]
+    summary = doc["design"]["methods"].split(marker, 1)[1].split(". Figures are warm medians", 1)[0]
+    assert summary and ("NIM" in summary or "bionemo-ir" in summary)
+    prose = c2p.design_prose({m["id"] for m in doc["design"]["models"]}, {"rfd4": summary})
     assert {k: doc["design"][k] for k in prose} == prose
     assert doc["scope"]["timed_region"].endswith(c2p.TIMED_RFD4 + c2p.TIMED_RFD4_GPU[True])
