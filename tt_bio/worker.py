@@ -2693,10 +2693,19 @@ def run_worker_loop(
             if cfg.get("kind") == "dock":
                 state.free_model()
                 _free_rfd4_engine()
+                _free_perturb_model()
                 for job in jobs:
                     _execute_dock_job_inprocess(client, run_id, worker_id, meta, job, cfg)
                 continue
             _free_dock_model()
+
+            if cfg.get("kind") == "perturb":
+                state.free_model()
+                _free_rfd4_engine()
+                for job in jobs:
+                    _execute_perturb_job_inprocess(client, run_id, worker_id, meta, job, cfg)
+                continue
+            _free_perturb_model()
 
             if cfg.get("kind") == "design":
                 drain()
@@ -3440,6 +3449,121 @@ def _free_dock_model() -> None:
     if _DOCK_MODEL[1] is not None:
         _DOCK_MODEL = (None, None)
         gc.collect()
+
+
+#: (key, engine) — the CellGemma perturbation engine this worker holds.
+_PERTURB_MODEL: tuple[Any, Any] = (None, None)
+
+
+def _free_perturb_model() -> None:
+    """Drop this worker's CellGemma engine, if it holds one, before another model loads."""
+    global _PERTURB_MODEL
+    if _PERTURB_MODEL[1] is not None:
+        _PERTURB_MODEL = (None, None)
+        gc.collect()
+
+
+def _perturb_requests_from_payload(
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+) -> list[Any]:
+    """Decode a worker perturb job payload into one or more PerturbRequest instances."""
+    from tt_bio.cellgemma.runner import PerturbRequest, build_perturbation_text
+
+    raw_items = payload.get("requests")
+    if isinstance(raw_items, list):
+        items = raw_items
+    else:
+        items = [payload]
+
+    default_ds = cfg.get("control_dataset")
+    default_dec = cfg.get("decoder")
+    model_dir = Path(cfg["model_dir"]) if cfg.get("model_dir") else None
+    reqs: list[PerturbRequest] = []
+    for idx, item in enumerate(items):
+        ptext = item.get("perturbation_text")
+        if not ptext:
+            ptext = build_perturbation_text(
+                drug_name=item.get("drug_name"),
+                smiles=item.get("smiles"),
+                concentration=item.get("concentration"),
+                gene_knockdown=item.get("gene_knockdown"),
+                cytokine=item.get("cytokine"),
+                treatment=item.get("treatment"),
+                model_dir=model_dir,
+            )
+        reqs.append(
+            PerturbRequest(
+                perturbation_text=ptext,
+                control_dataset=item.get("control_dataset") or default_ds,
+                cell_idx=int(item.get("cell_idx", 0) or 0),
+                cell_input=item.get("cell_input"),
+                decoder=item.get("decoder", default_dec),
+                request_id=str(item.get("id", f"pert_{idx:04d}")),
+            )
+        )
+    return reqs
+
+
+def _execute_perturb_job_inprocess(
+    client: ControllerClient,
+    run_id: str,
+    worker_id: str,
+    meta: dict[str, Any],
+    job: dict[str, Any],
+    cfg: dict[str, Any],
+) -> None:
+    """Run one CellGemma perturbation shard IN-PROCESS on this worker's chip (TP=1, DP fanout)."""
+    from tt_bio.cellgemma.runner import run_perturb_batch
+
+    job_id = job["id"]
+    t0 = time.time()
+    row: dict[str, Any] = {"id": job_id, "name": job.get("name") or job_id, "status": "failed"}
+    outputs: dict[str, str] = {}
+    workdir = Path(tempfile.mkdtemp(prefix=f"tt-bio-perturb-{job_id}-"))
+    try:
+        client.event(run_id, worker_id, {"event": "start", **meta, "name": row["name"]})
+    except Exception:
+        pass
+    try:
+        if job.get("input_b64"):
+            payload = json.loads(base64.b64decode(job["input_b64"]).decode("utf-8"))
+        else:
+            payload = dict(job.get("payload") or {})
+        reqs = _perturb_requests_from_payload(payload, cfg)
+        out_dir = workdir / "out"
+        results = run_perturb_batch(
+            reqs,
+            model_dir=cfg.get("model_dir"),
+            backend=cfg.get("backend", "ttnn"),
+            temperature=float(cfg.get("temperature", 0.7)),
+            max_new_tokens=int(cfg.get("max_new_tokens", 8192)),
+            seed=cfg.get("seed"),
+            batch_size=int(cfg.get("batch_size", 1)),
+            output_dir=out_dir,
+            use_decoder=bool(cfg.get("use_decoder", True)),
+        )
+        row.update({
+            "status": "ok",
+            "results_count": len(results),
+            "runtime_s": round(time.time() - t0, 1),
+        })
+        outputs = _read_outputs(out_dir, _shared_outputs_dir(cfg))
+    except Exception as exc:
+        traceback.print_exc()
+        row["error"] = _err_text(exc)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    try:
+        client.complete(
+            run_id, worker_id, row,
+            {**meta, "event": "done", "name": row["name"], "status": row["status"],
+             "time": round(time.time() - t0, 1), "error": row.get("error", ""), "row": row},
+            outputs=outputs or None,
+        )
+    except Exception:
+        traceback.print_exc()
 
 
 def _forward_design_progress(path: Path, pos: int, emit) -> int:
