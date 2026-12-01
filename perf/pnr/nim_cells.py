@@ -31,30 +31,68 @@ def published(rebase: dict, table: dict, released: str, checked: str) -> dict:
     build, proto = f"RFD4-Proteina NIM {version}", table["protocol"]
     ours = round(proto["trunk_passes"] / rebase["pass_norm"])
     cells = {}
+    meas_b200 = site.get("b200_measured_256_packed")
+    use_meas_b200 = bool(meas_b200 and meas_b200["s_per_design"] < site["b200"]["per_design_b4_s"])
     for g, card in CARDS.items():
         rows = {r["batch"]: r["bioir_s"] for r in table["cards"][card] if r["tokens"] == tokens}
         batch = max(rows)
         c = site[g]
         assert abs(c[f"b{batch}_s"] - rows[batch]) < 1e-9, (g, c, rows)   # rebase.json and the table agree
-        cells[g] = {"s_per_design": c[f"per_design_b{batch}_s"], "batch": batch, "when": table["measured_by_nvidia_on"],
-                    "provenance": f"NVIDIA's published timing, not ours: {build}, bioir backend, {tokens}-token "
-                                  f"bucket, {rows[batch]:g} s for a batch of {batch}, {card}"}
-    batch, = {c["batch"] for c in cells.values()}
-    return {
-        "ref": "nim", "build": build, "released": released, "checked_newest": checked,
-        "table_sha256": table["source_sha256"],
-        "summary": f"NVIDIA's published NIM {version} timings at batch {batch}",
-        "impl": f"NVIDIA's {build} on its default bioir backend, from NVIDIA's published performance table at the "
+        if g == "b200" and use_meas_b200:
+            v = meas_b200["versions"]
+            cells[g] = {
+                "s_per_design": meas_b200["s_per_design"],
+                "batch": meas_b200["batch"],
+                "when": meas_b200["when"],
+                "provenance": (
+                    f"Our measurement of upstream bionemo-ir=={v['bionemo_ir']} (the {build} backend), "
+                    f"{meas_b200['tokens']}-token bucket (conservative upper bound for {tokens}), "
+                    f"batch {meas_b200['batch']}, {ours} trunk passes, SM {int(round(meas_b200['sm_mhz_med']))} MHz, "
+                    f"{card} ({meas_b200['s_per_design']:.4f} s/design)"
+                ),
+            }
+        else:
+            cells[g] = {"s_per_design": c[f"per_design_b{batch}_s"], "batch": batch, "when": table["measured_by_nvidia_on"],
+                        "provenance": f"NVIDIA's published timing, not ours: {build}, bioir backend, {tokens}-token "
+                                      f"bucket, {rows[batch]:g} s for a batch of {batch}, {card}"}
+    if use_meas_b200:
+        v = meas_b200["versions"]
+        summary = (f"our B200 measurement of bionemo-ir=={v['bionemo_ir']} at {meas_b200['tokens']} tokens "
+                   f"(batch {meas_b200['batch']}, conservative upper bound for {tokens}) and NVIDIA's published "
+                   f"NIM {version} batch-4 timings on H200 and A100")
+        impl = (f"NVIDIA's {build} bioir backend: on B200, our own measurement of upstream bionemo-ir=={v['bionemo_ir']} "
+                f"(rfd4-proteina=={v['rfd4_proteina']}, torch {v['torch']}, CUDA {v['cuda']}) at the "
+                f"{meas_b200['tokens']}-token bucket and batch {meas_b200['batch']} ({ours} trunk passes, model forward "
+                f"alone), used as a conservative upper bound for {tokens} tokens; on H200 and A100, NVIDIA's published "
+                f"NIM {version} table at {tokens} tokens and batch 4 ({proto['trunk_passes']} trunk passes, model alone). "
+                f"Until {OPEN_UNTIL} this row showed our own timings of the open release at commit {OPEN_COMMIT}, which "
+                f"bioir beats.")
+        note = (f"B200 is our own measurement of bionemo-ir=={v['bionemo_ir']} at {meas_b200['tokens']} tokens, "
+                f"batch {meas_b200['batch']} ({ours} passes, conservative upper bound for {tokens} tokens). "
+                f"H200 and A100 are NVIDIA's published NIM {version} timings at batch 4.")
+    else:
+        batch, = {c["batch"] for c in cells.values()}
+        summary = f"NVIDIA's published NIM {version} timings at batch {batch}"
+        impl = (f"NVIDIA's {build} on its default bioir backend, from NVIDIA's published performance table at the "
                 f"{tokens}-token bucket and batch {batch}, the largest batch NVIDIA publishes. These GPU figures are "
                 f"NVIDIA's measurements on a synthetic backbone, timing the model alone, and its default recipe runs "
                 f"{proto['trunk_passes']} trunk passes to the {ours} of the open release that Tenstorrent runs. Until "
                 f"{OPEN_UNTIL} this row showed our own timings of the open release at commit {OPEN_COMMIT}, which "
-                f"the NIM beats.",
-        "note": f"GPU figures are NVIDIA's published NIM {version} timings at batch {batch}, not our measurements. "
-                "A full GPU may run a larger batch faster; NVIDIA publishes none.",
+                f"the NIM beats.")
+        note = (f"GPU figures are NVIDIA's published NIM {version} timings at batch {batch}, not our measurements. "
+                "A full GPU may run a larger batch faster; NVIDIA publishes none.")
+    return {
+        "ref": "nim", "build": build, "released": released, "checked_newest": checked,
+        "table_sha256": table["source_sha256"],
+        "summary": summary,
+        "impl": impl,
+        "note": note,
         "source": {"key": "nvidia-nim-rfd4", "label": f"NVIDIA, {build} performance benchmarks",
                    "url": table["source_url"].removesuffix(".md"), "accessed": table["fetched_at"][:10],
-                   "detail": "The published table the RFD4-Proteina GPU cells are taken from, measured by NVIDIA on "
+                   "detail": "The published table the RFD4-Proteina H200 and A100 GPU cells are taken from, measured by NVIDIA on "
+                             f"{table['measured_by_nvidia_on']} (B200 measured directly on upstream bionemo-ir=={meas_b200['versions']['bionemo_ir']} on {meas_b200['when']})."
+                             if use_meas_b200 else
+                             "The published table the RFD4-Proteina GPU cells are taken from, measured by NVIDIA on "
                              f"{table['measured_by_nvidia_on']}."},
         "cells": cells,
     }
