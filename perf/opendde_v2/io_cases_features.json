@@ -1,0 +1,198 @@
+[
+ {
+  "name": "ligand_smiles",
+  "sequences": [
+   {
+    "proteinChain": {
+     "sequence": "MAEVIRSSAFWRSFPIFEEFDSETLCELSGIASYRKWSAGTVIFQRGDQGDYMIVVVSGRIK",
+     "count": 1,
+     "id": [
+      "A"
+     ]
+    }
+   },
+   {
+    "ligand": {
+     "ligand": "Nc1ncnc2c1ncn2[C@@H]1O[C@H](CO[P@@](=O)(O)O[P@](=O)(O)OP(=O)(O)O)[C@@H](O)[C@H]1O",
+     "count": 1,
+     "id": [
+      "L"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "ligand_file",
+  "sequences": [
+   {
+    "proteinChain": {
+     "sequence": "MAEVIRSSAFWRSFPIFEEFDSETLCELSGIASYRKWSAGTVIFQRGDQGDYMIVVVSGRIK",
+     "count": 1,
+     "id": [
+      "A"
+     ]
+    }
+   },
+   {
+    "ligand": {
+     "ligand": "FILE_${DROP}/examples/ligands/compounds-3d-R.sdf",
+     "count": 1,
+     "id": [
+      "L"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "ion",
+  "sequences": [
+   {
+    "proteinChain": {
+     "sequence": "MAEVIRSSAFWRSFPIFEEFDSETLCELSGIASYRKWSAGTVIFQRGDQGDYMIVVVSGRIK",
+     "count": 1,
+     "id": [
+      "A"
+     ]
+    }
+   },
+   {
+    "ion": {
+     "ion": "MG",
+     "count": 2,
+     "id": [
+      "M",
+      "N"
+     ]
+    }
+   },
+   {
+    "ion": {
+     "ion": "ZN",
+     "count": 1,
+     "id": [
+      "Z"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "modified_residue",
+  "sequences": [
+   {
+    "proteinChain": {
+     "sequence": "MAEVIRSSAFWRSFPIFEEFDSETLCELSGIASYRKWSAGTVIFQRGDQGDYMIVVVSGRIK",
+     "count": 1,
+     "id": [
+      "A"
+     ],
+     "modifications": [
+      {
+       "ptmType": "CCD_MSE",
+       "ptmPosition": 1
+      }
+     ]
+    }
+   },
+   {
+    "dnaSequence": {
+     "sequence": "CTAGGTAACATT",
+     "count": 1,
+     "id": [
+      "B"
+     ],
+     "modifications": [
+      {
+       "modificationType": "CCD_6MA",
+       "basePosition": 5
+      }
+     ]
+    }
+   },
+   {
+    "rnaSequence": {
+     "sequence": "GGACUUCGGUCC",
+     "count": 1,
+     "id": [
+      "R"
+     ],
+     "modifications": [
+      {
+       "modificationType": "CCD_5MC",
+       "basePosition": 11
+      }
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "ligand_ccd",
+  "sequences": [
+   {
+    "proteinChain": {
+     "sequence": "MAEVIRSSAFWRSFPIFEEFDSETLCELSGIASYRKWSAGTVIFQRGDQGDYMIVVVSGRIK",
+     "count": 1,
+     "id": [
+      "A"
+     ]
+    }
+   },
+   {
+    "ligand": {
+     "ligand": "CCD_ATP",
+     "count": 1,
+     "id": [
+      "L"
+     ]
+    }
+   },
+   {
+    "ligand": {
+     "ligand": "CCD_NAG_BMA_BGC",
+     "count": 1,
+     "id": [
+      "G"
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "name": "covalent_bond",
+  "sequences": [
+   {
+    "proteinChain": {
+     "sequence": "EVKLVESGGGLVQPGGSLRLSCAASGSIFSINTMGWYRQTPGKQRDLVADISSGGSTKYGDSVKGRFTISRDNTKNTVYLQMNSLKPEDTAVYYCYGLSYSNDDYWGQGTQVTVSS",
+     "count": 1,
+     "id": [
+      "A"
+     ]
+    }
+   },
+   {
+    "ligand": {
+     "ligand": "CCD_NAG",
+     "count": 1,
+     "id": [
+      "G"
+     ]
+    }
+   }
+  ],
+  "covalent_bonds": [
+   {
+    "entity1": "1",
+    "copy1": 1,
+    "position1": "32",
+    "atom1": "ND2",
+    "entity2": "2",
+    "copy2": 1,
+    "position2": "1",
+    "atom2": "C1"
+   }
+  ]
+ }
+]

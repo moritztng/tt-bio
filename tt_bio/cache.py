@@ -8,7 +8,8 @@ Every model shares these caches, so the rules have to agree across all of them:
 * a cache hit requires a non-empty file, so a zero-byte artifact from a failed
   producer is redone instead of being accepted forever,
 * the MSA cache key is ``sha256(sequence)[:16]``, so the same sequence is searched
-  once no matter which model asked for it,
+  once no matter which model asked for it, and an environmental-DB search lives in its
+  own directory (:func:`msa_cache_dir`), so it never answers a plain one,
 * a key is searched by one process at a time (:func:`single_flight`), so jobs that
   start together and share a chain wait for one search instead of each running it.
 
@@ -34,6 +35,18 @@ from pathlib import Path
 def seq_hash(seq: str) -> str:
     """The MSA cache key for one sequence."""
     return hashlib.sha256(seq.encode()).hexdigest()[:16]
+
+
+def msa_cache_dir(msa_dir, use_env) -> Path:
+    """The MSA cache directory for one search mode: ``msa_dir`` for a plain search,
+    ``msa_dir/env`` when the ColabFold environmental DB is searched too.
+
+    The file name is the sequence hash alone, so without this an env-depth ``{hash}.a3m``
+    written by one model (opendde-v2 searches with env by default) would be read back by
+    every other model sharing the ``--msa_dir``, which would then fold on deeper MSAs than
+    its upstream. Plain searches keep the top-level path, so no existing cache moves.
+    """
+    return Path(msa_dir) / "env" if use_env else Path(msa_dir)
 
 
 def paired_msa_dir(msa_dir, seqs) -> Path | None:

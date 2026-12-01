@@ -1,0 +1,4 @@
+k_fs_rne 8c5h-assembly1 42 ship /home/ttuser/conf/opendde-v2/confshift/cache_k_fs_rne fixenv:TT_BIO_TRIMUL_RNE=5,TT_BIO_TRIATT_TAIL_RNE=2
+k_fs_rne1 8c5h-assembly1 42 ship /home/ttuser/conf/opendde-v2/confshift/cache_k_fs_rne1 fixenv:TT_BIO_TRIMUL_RNE=1,TT_BIO_TRIATT_TAIL_RNE=2
+k_fs_tm 8c5h-assembly1 42 ship /home/ttuser/conf/opendde-v2/confshift/cache_k_fs_tm fixenv:TT_BIO_TRIMUL_RNE=5
+k_fs_ta 8c5h-assembly1 42 ship /home/ttuser/conf/opendde-v2/confshift/cache_k_fs_ta fixenv:TT_BIO_TRIATT_TAIL_RNE=2

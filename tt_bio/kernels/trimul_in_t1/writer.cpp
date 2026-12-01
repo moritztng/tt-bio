@@ -75,7 +75,6 @@ void kernel_main() {
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
     constexpr uint32_t go_cb = tt::CBIndex::c_19;
     constexpr uint32_t stage_cb = tt::CBIndex::c_24;
-    constexpr uint32_t CT = CT2 / 2;
     constexpr uint32_t SS = St * St;
     constexpr uint32_t S = St * 32;
     constexpr uint32_t TB = t1_gather::TB;
@@ -116,9 +115,10 @@ void kernel_main() {
         gather.mask(mscratch, h * IL);
 #endif
         for (uint32_t q = Q0 + T1SPLIT; q < Q0 + QN; q += 1 + T1SPLIT) {
-            const uint32_t page = (b * CT + (q < CT ? q : q - CT)) * 32 * SS + cube;
+            using R = t1_q::Route<CT2, Q0, QN>;
+            const uint32_t page = (b * R::CT + R::ch(q)) * 32 * SS + cube;
             const uint32_t slot = (q - Q0) / (1 + T1SPLIT);
-            if (q < CT) gather.tile(out_cb, oa, page, h * IL, SS, slot, true);
+            if (R::is_a(q)) gather.tile(out_cb, oa, page, h * IL, SS, slot, true);
             else gather.tile(out_cb, ob, page, h * IL, SS, slot);
         }
     }

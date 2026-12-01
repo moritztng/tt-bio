@@ -195,6 +195,52 @@ def test_the_modified_residue_carries_the_ccd_element_and_bonds_but_no_backbone_
     assert tb[tok["N"] - 1, max(tok.values()) + 1] == 0.0, "residues 12 and 14 bonded directly"
 
 
+_MET = 12  # M in the AF residue order
+
+
+def test_selenomethionine_folds_as_one_met_token_on_the_mse_conformer():
+    """AF3 SI 2.1 and upstream's mse_to_met: an MSE modification is a standard MET residue, one
+    token with SE read as SD, not nine atom tokens. Tokenized per atom, OpenDDE v2's modified-residue
+    job had 134 tokens to upstream's 127. Upstream keeps the MSE component's coordinates."""
+    from tt_bio.protenix_data import _mse_as_met, ccd_mols
+    plain, mse = _feats(), _feats([{"position": 1, "ccd": "MSE"}])
+    assert mse["restype"].shape == plain["restype"].shape
+    assert torch.equal(mse["restype"], plain["restype"]) and mse["restype"][0].argmax() == _MET
+    for k in ("ref_element", "ref_atom_name_chars", "atom_to_token_idx", "ref_space_uid"):
+        assert torch.equal(mse[k], plain[k]), k
+    n0 = int((mse["atom_to_token_idx"] == 0).sum())
+    assert torch.allclose(mse["ref_pos"][:n0], _mse_as_met(ccd_mols(["MSE"])["MSE"])[:n0])
+    assert not torch.allclose(mse["ref_pos"][:n0], plain["ref_pos"][:n0])
+    assert torch.equal(mse["ref_pos"][n0:], plain["ref_pos"][n0:])
+
+
+def test_mse_on_a_non_met_letter_still_becomes_met():
+    """Upstream builds the CCD component at the position whatever letter the sequence carries."""
+    from tt_bio.protenix_data import build_complex_features
+    f = build_complex_features([("AKTAY", None, "protein")], chain_ids=["A"],
+                               modifications=[[{"position": 1, "ccd": "MSE"}]])
+    assert f["restype"].shape[0] == 5 and f["restype"][0].argmax() == _MET
+
+
+def test_a_smiles_conformer_is_upstreams_unseeded_embedding():
+    """Upstream embeds a SMILES ligand with RDKit's default EmbedMolecule, unseeded (so its first
+    embedding in a process runs on RDKit's initial seed, 42), and no force field. tt-bio's
+    ETKDG + MMFF conformer compacted SMILES ATP to a radius of gyration of 4.68 A, the 5th
+    percentile of upstream's embeddings (5.10 mean)."""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    from tt_bio.protenix_data import _smiles_to_mol
+    smi = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](CO[P@@](=O)(O)O[P@](=O)(O)OP(=O)(O)O)[C@@H](O)[C@H]1O"
+    ref = Chem.AddHs(Chem.MolFromSmiles(smi))
+    assert AllChem.EmbedMolecule(ref, randomSeed=42) == 0
+    ref = torch.tensor(Chem.RemoveHs(ref).GetConformer().GetPositions())
+    a, b = (torch.tensor(_smiles_to_mol(smi).GetConformer().GetPositions()) for _ in range(2))
+    assert torch.equal(a, b), "the conformer must not depend on the call"
+    assert torch.allclose(a, ref, atol=1e-6)
+    rg = float(((a - a.mean(0)) ** 2).sum(1).mean().sqrt())
+    assert 4.9 < rg < 5.8, rg  # upstream, 200 embeddings: 4.47-5.64; this one 5.11 on RDKit 2025.09, 5.61 on 2026.03
+
+
 def test_the_alignment_follows_the_tokens():
     """The MSA is per residue and the chain is now per token in one place, so the columns
     have to be re-placed or every column after the modification reads the wrong residue."""

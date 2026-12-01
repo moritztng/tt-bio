@@ -123,31 +123,37 @@ void kernel_main() {
         for (uint32_t i = 0; i < nrows; i += RB) read_rows(i, (nrows - i < RB) ? (nrows - i) : RB, 1);
         return;
     }
-    // LN_SHARE (runtime arg 6 = 2 + own): this core reads and norms row 2p + own of each pair p, its partner (NOC x, y
-    // in runtime args 7, 8, same rows) the other. Compute pushes an empty page to c_6 once an own xn is in c_1; this
-    // core then bumps the partner's semaphore 0, waits for the partner's bump and copies the partner's xn out of its
-    // c_1 slot (the k-th row a core norms sits in slot k % 2 of the 2 x Kt ring, at the same L1 address on every
-    // core) into c_5. The partner norms into that slot again two pairs later, after projecting a row this core
-    // bumped for only once this copy had landed. x for the next pair is read before the handshake, so the norm of
-    // pair p + 1 never waits on it. Here and not in the writer: bf16 outputs are bound by the writer's DRAM writes.
-    const uint32_t own = lns - 2;
-    const uint64_t sem_far = get_noc_addr(get_arg_val<uint32_t>(7), get_arg_val<uint32_t>(8), get_semaphore(0));
-    const uint64_t xn_far = get_noc_addr(get_arg_val<uint32_t>(7), get_arg_val<uint32_t>(8), get_read_ptr(tt::CBIndex::c_1));
+    // LN_SHARE (runtime arg 6 = 2 + own, arg 7 = G column groups, args 8.. = the G - 1 partners' NOC x, y in group
+    // order): the G cores of a row block each read and norm row G p + own of each group of G rows p, the partners
+    // (same rows) the others. Compute pushes an empty page to c_6 once an own xn is in c_1; this core then bumps every
+    // partner's semaphore 0, waits until all partners with a row in p have bumped it and copies their xn, in row order,
+    // out of their c_1 slot (the k-th row a core norms sits in slot k % 2 of the 2 x Kt ring, at the same L1 address
+    // on every core) into c_5. A partner norms into that slot again two groups later, after projecting the rows of
+    // p + 1, whose xn it had only once every core had bumped for p + 1, i.e. had finished copying p. x for the next
+    // group is read before the handshake, so the norm of p + 1 never waits on it. Here and not in the writer: bf16
+    // outputs are bound by the writer's DRAM writes.
+    const uint32_t own = lns - 2, G = get_arg_val<uint32_t>(7);
     const uint32_t bytes = Kt * get_tile_size(tt::CBIndex::c_1);
     volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
-    uint32_t got = 0;
-    if (own < nrows) read_rows(own, 1, 2);
-    for (uint32_t p = 0; 2 * p < nrows; ++p) {
-        if (2 * p + 2 + own < nrows) read_rows(2 * p + 2 + own, 1, 2);
-        if (2 * p + own < nrows) {
+    uint32_t want = 0;
+    if (own < nrows) read_rows(own, 1, G);
+    for (uint32_t p = 0; G * p < nrows; ++p) {
+        if (G * p + G + own < nrows) read_rows(G * p + G + own, 1, G);
+        if (G * p + own < nrows) {
             cb_wait_front(tt::CBIndex::c_6, 1);
             cb_pop_front(tt::CBIndex::c_6, 1);
-            noc_semaphore_inc(sem_far, 1);
+            for (uint32_t j = 0; j + 1 < G; ++j)
+                noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(8 + 2 * j), get_arg_val<uint32_t>(9 + 2 * j),
+                                               get_semaphore(0)), 1);
         }
-        if (2 * p + 1 - own < nrows) {
-            noc_semaphore_wait_min(sem, ++got);
+        for (uint32_t j = 0; j + 1 < G; ++j) want += G * p + j + (j >= own) < nrows;
+        noc_semaphore_wait_min(sem, want);
+        for (uint32_t j = 0; j + 1 < G; ++j) {
+            if (G * p + j + (j >= own) >= nrows) continue;
+            const uint64_t xn_far = get_noc_addr(get_arg_val<uint32_t>(8 + 2 * j), get_arg_val<uint32_t>(9 + 2 * j),
+                                                 get_read_ptr(tt::CBIndex::c_1));
             cb_reserve_back(tt::CBIndex::c_5, Kt);
-            noc_async_read(xn_far + ((got - 1) & 1) * bytes, get_write_ptr(tt::CBIndex::c_5), bytes);
+            noc_async_read(xn_far + (p & 1) * bytes, get_write_ptr(tt::CBIndex::c_5), bytes);
             noc_async_read_barrier();
             cb_push_back(tt::CBIndex::c_5, Kt);
         }

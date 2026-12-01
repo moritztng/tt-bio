@@ -11,7 +11,8 @@ A window is described by the operand's own tile width (compile time) and a colum
 common runtime arg), so one cached program serves all 24 blocks' windows of the same tensor and a
 call costs the dispatch of a cached descriptor with seven rewritten scalars.
 
-Declines (returns None) on anything but bfloat16 or float32 (all alike) TILE interleaved operands whose row tiles match;
+Declines (returns None) on anything but bfloat16 or float32 (all alike, except that a float32 x and y may take a
+bfloat16 z) TILE interleaved operands whose row tiles match;
 the caller then runs the ttnn ops. x and z may instead be one sample of y's rows (leading dims 1, same row count),
 which every sample of y reads: the DiT's conditioning is one row block for all diffusion samples. Such an x or z may
 also be row block `x_row` / `z_row` of a tensor that stacks several (leading dims G): `dit_cond_steps` keeps G
@@ -92,15 +93,16 @@ def _build(x, y, z, out, device, ht, wt, x_row, z_row, fx, fy, fz):
     if f32:
         from .rne_add import _NUM_CBS
         modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
-        for i in (X_CB, Y_CB, Z_CB):
-            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        for i, t in ((X_CB, x), (Y_CB, y), (Z_CB, z)):
+            if t.dtype == ttnn.float32:   # a bf16 z goes through SrcA, exact
+                modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_addcmul_at.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=core_grid,
         compile_time_args=[_GRAN], defines=[("ADDCMUL_SFPU", "1")] if f32 else [],
         runtime_args=compute_rt, config=cfg)
-    cbs = [cb(X_CB), cb(Y_CB), cb(Z_CB), cb(OUT_CB, out.dtype)]
+    cbs = [cb(X_CB), cb(Y_CB), cb(Z_CB, z.dtype), cb(OUT_CB, out.dtype)]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
 
     global ADDR_WRITE_MODE
@@ -117,11 +119,13 @@ def _rows(f, ht, row=None):
     return ht if f[1] == ht and row is None else -(-f[0][-2] // TILE)
 
 
-def _ok(f, fy, is_y, ht, row=None):
+def _ok(f, fy, is_y, ht, row=None, is_z=False):
     """An operand (its `_facts`) has y's row tiles, or (when it is not y) holds blocks of one sample's rows (y's row
-    count a block): one (leading dims 1), which every sample of y reads, or several, of which it is read at block `row`."""
+    count a block): one (leading dims 1), which every sample of y reads, or several, of which it is read at block `row`.
+    Its dtype is y's, or bfloat16 for z beside a float32 y."""
     rows = (f[1] == ht and row is None) or (not is_y and f[0][-2] == fy[0][-2] and 0 <= (row or 0) < f[3])
-    return (f[4] == fy[4] and f[5] == ttnn.TILE_LAYOUT and rows
+    dt = f[4] == fy[4] or (is_z and f[4] == ttnn.bfloat16 and fy[4] == ttnn.float32)
+    return (dt and f[5] == ttnn.TILE_LAYOUT and rows
             and f[6].memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED)
 
 
@@ -140,7 +144,7 @@ def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=
     if (width % TILE or any(o % TILE for o in (x_off, y_off, z_off))
             or fy[4] not in (ttnn.bfloat16, ttnn.float32)
             or (out_dtype or fy[4]) not in _TILE_BYTES
-            or not all(_ok(f, fy, t is y, ht, r) for t, f, r in ((x, fx, x_row), (y, fy, None), (z, fz, z_row)))
+            or not all(_ok(f, fy, t is y, ht, r, t is z) for t, f, r in ((x, fx, x_row), (y, fy, None), (z, fz, z_row)))
             or any(o + width > f[0][-1] for f, o in ((fx, x_off), (fy, y_off), (fz, z_off)))
             or _ops.declines_under_tape("addcmul_at")):
         STATS[1] += 1
@@ -153,7 +157,7 @@ def addcmul_at(x, y, z, width, x_off=0, y_off=0, z_off=0, out_dtype=None, x_row=
                                          ttnn.DRAM_MEMORY_CONFIG)
     rx, rz = _rows(fx, ht, x_row), _rows(fz, ht, z_row)
     # The buffer types are compile-time args of the TensorAccessors: an L1 operand must not reuse a DRAM program.
-    key = (device.id(), ht, wt, fx[1:3], fy[2], fz[1:3], rx, rz, fy[4], out_dtype, *(f[6].buffer_type for f in (fx, fy, fz)))
+    key = (device.id(), ht, wt, fx[1:3], fy[2], fz[1:3], rx, rz, fy[4], fz[4], out_dtype, *(f[6].buffer_type for f in (fx, fy, fz)))
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, y, z, out, device, ht, wt, x_row, z_row, fx, fy, fz)

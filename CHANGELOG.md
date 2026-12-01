@@ -464,6 +464,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   for a job that names a condition; a job without one folds on the base weights exactly as before. Thanks to
   [Molence Bio](https://github.com/molence/Mol-1) for releasing the model and the weights under Apache-2.0.
 
+### Fixed
+- **Bond lengths far from the centre of large complexes.** OpenDDE, Protenix-v2, Mol-1 and the rest of the
+  Protenix family placed residues far from the centroid slightly off against their neighbours: inter-residue bonds
+  were up to 0.4 A long or short at 80-120 A out, against 0.02 A on a GPU. Two places carried absolute positions in
+  too narrow a format. The diffusion transformer's attention now adds back each token's own value for the weight its
+  rounding lost, and OpenDDE runs its diffusion in fp32 like Protenix-v2. `OPENDDE_DIFFUSION_FP32` is gone.
+
 ## [0.31.0] - 2026-11-12
 
 ### Changed

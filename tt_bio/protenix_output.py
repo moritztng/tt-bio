@@ -42,11 +42,19 @@ def logits_to_score(logits, bins, return_prob=False):
     return (score, prob) if return_prob else score
 
 
-def contact_probs(distogram_logits, thres=8.0):
-    """[N_tok, N_tok, 64] distogram logits -> P(distance < 8 A) (upstream ``compute_contact_prob``)."""
+def contact_probs(distogram_logits, thres=8.0, grid=None):
+    """[N_tok, N_tok, n_bins] distogram logits -> P(distance < 8 A), upstream ``compute_contact_prob``.
+
+    grid None: Protenix / Mol-1, bins whose centre on DISTOGRAM_BINS is below thres. grid (first, last, n):
+    OpenDDE's rule on its own grid, bins whose top edge (n - 1 breaks, then +inf) is at most thres
+    (opendde/model/sample_confidence.py, utils.py distogram_bin_tops)."""
     prob = torch.softmax(distogram_logits, dim=-1)
-    k = int((bin_centers(*DISTOGRAM_BINS) < thres).sum())
-    return prob[..., :k].sum(-1)
+    if grid is None:
+        return prob[..., :int((bin_centers(*DISTOGRAM_BINS) < thres).sum())].sum(-1)
+    if prob.shape[-1] != grid[2]:
+        raise ValueError(f"distogram has {prob.shape[-1]} bins, its grid {grid[2]}")
+    tops = torch.cat([torch.linspace(grid[0], grid[1], grid[2] - 1), torch.tensor([float("inf")])])
+    return prob[..., tops.to(prob.device) <= thres].sum(-1)
 
 
 def _norm(n):

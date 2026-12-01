@@ -282,8 +282,9 @@ void kernel_main() {
         if (next) read_rows(z_page(u + 1), 0, PRE * RB);
         const uint32_t cube = xt * St + yt;
         for (uint32_t q = Q0; q < Q0 + QN; q += 2) {
-            const uint32_t pg = (b * CT + (q < CT ? q : q - CT)) * 32 * St * St + cube;
-            if (q < CT) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, (q - Q0) / 2, true);
+            using R = t1_q::Route<2 * CT, Q0, QN>;
+            const uint32_t pg = (b * R::CT + R::ch(q)) * 32 * St * St + cube;
+            if (R::is_a(q)) gather.tile(tt::CBIndex::c_21, oa, pg, h * IL, St * St, (q - Q0) / 2, true);
             else gather.tile(tt::CBIndex::c_21, ob, pg, h * IL, St * St, (q - Q0) / 2);
             if constexpr (T1ZIL && !T1PRE) {
                 if (next && pre < NBAR && cb_pages_reservable_at_back(x_cb, RB * Kt)) {

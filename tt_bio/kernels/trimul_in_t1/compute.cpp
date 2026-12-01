@@ -27,6 +27,7 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
+#include "unit.hpp"
 #if defined(T1_PSIG) && defined(TRISC_PACK)
 #include "llk_math_eltwise_unary_sfpu_silu.h"   // the packer-side SFPU init, as pair_swiglu_ws's WS_PACK_SILU
 #endif
@@ -277,7 +278,7 @@ void kernel_main() {
             reconfig_data_format(p_cb, g_cb);
             pack_reconfig_data_format(ocb);
             for (uint32_t t0 = 0; t0 < IL && !(ABL & 8); t0 += 4) {
-                const bool masked = MASK && Q0 + q < CT2 / 2;
+                const bool masked = MASK && t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q);
                 if (masked) {
                     cb_reserve_back(gm_cb, 4);
                     tile_regs_acquire();

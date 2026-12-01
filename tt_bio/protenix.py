@@ -42,15 +42,17 @@ from .sample_chunks import denoise_in_chunks, resolve_sample_chunk_width
 from .token_axis import bucket_multiple as _bucket_multiple, bounded_rows
 from .protenix_weights import remap_adaln  # single source of all v2->tt-bio weight remaps
 from . import ops
+from . import pair_transpose as PT
 from .tenstorrent import (Module, CORE_GRID_MAIN, get_device, dram_peak,
                           MSA_CHUNK_SIZE, batched_matmul, dram_bytes, msa_depth_chunks, host_park,
                           host_unpark, msa_embed, msa_row_bucket, msa_rows_host, msa_rows_mask, msa_rows_table,
                           msa_rows_device, msa_upload_whole, msa_update_chunks, msa_embed_chunks,
                           MSA_JOIN_MAX_BYTES,
                           pair_row_blocks,
-                          row_block_after_refusal, device_generation, accurate_softmax_site,
+                          row_block_after_refusal, device_generation, accurate_softmax_site, triatt_sdpa_hifi_site,
                           softmax_ckc, host_f64_softmax_site, site_softmax, stack_samples)
 from . import tenstorrent as _T   # for the module-level A/B toggles, which must be read live
+from . import pair_swiglu_ws as _pair_ws
 
 # The Protenix family's normal set (Protenix-v2, Protenix-v1, OpenDDE): the shared one plus transition_ws with
 # ws_l1acc, which keeps each matmul's fp32 dest sum to 2 K tiles so bf16 weights at c_z 256 / 384 take the fused
@@ -1042,6 +1044,10 @@ class AtomTransformer(_KeyedWeights, Module):
     def _lin(self, x, wkey, bkey=None, activation=None, dtype=None):
         """`dtype`: what an `atom_mm16` linear (a bf16 `x`) writes, bf16 unless given."""
         if self._mm16 and x.dtype == ttnn.bfloat16:
+            y = (_T.small_mm("atom", x, self._w16(wkey), None, self.compute_kernel_config, dtype or ttnn.bfloat16)
+                 if bkey is None and activation is None else None)
+            if y is not None:
+                return y
             return _T.k1_linear(x, self._w16(wkey), self._w16(bkey, False) if bkey else None,
                                 dtype=dtype or ttnn.bfloat16, activation=activation,
                                 compute_kernel_config=self.compute_kernel_config)
@@ -1188,14 +1194,20 @@ class AtomTransformer(_KeyedWeights, Module):
         return ttnn.from_torch(zz.reshape(B, H * nb, nq, W).contiguous(), dtype=dtype,
                                layout=ttnn.TILE_LAYOUT, device=self.device)
 
-    def _attention_superset(self, q_norm, kv_norm, apb, N, NP, zs):
+    def _attention_superset(self, q_norm, kv_norm, apb, N, NP, zs, frame=False):
         """Windowed attention for (M, N, c) inputs over the superset key window. Q is
         (M, H*nb, nq, dh); K/V are (M, H*nb, W, dh), built from the padded key rows as W/nq
-        block-shifted slices of one (M*H, nb + W/nq - 1, nq, dh) tensor."""
+        block-shifted slices of one (M*H, nb + W/nq - 1, nq, dh) tensor.
+
+        `frame` (lever atom_frame): q_norm and kv_norm are already (M, F, c) key frames
+        (`_to_frame`), so the three projections are the frames the SDPA reads in place and
+        the output comes back as an (M, F, c) frame whose non-query rows are zero."""
         H, dh, nq = self.N_HEADS, self.HEAD_DIM, self.N_QUERIES
         lead, W = self._superset()
         M, nb, S = q_norm.shape[0], NP // nq, W // nq
         nbk = nb + S - 1
+        if frame:
+            return self._attention_frame(q_norm, kv_norm, apb, zs, M, nb, nbk * nq, lead, W)
 
         def heads(x, front, rows):                       # (M, N, H*dh) -> (M, H, rows, dh)
             x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
@@ -1211,12 +1223,7 @@ class AtomTransformer(_KeyedWeights, Module):
 
         Q = self._lin(q_norm, apb + "attention.linear_q.weight", apb + "attention.linear_q.bias")
         if self._tile_heads and _T.lever("atom_kvcat"):
-            # K and V read the same kv_norm: one linear over their stacked weights writes [K | V].
-            kv = apb + "attention.linear_kv.weight"
-            if kv not in self._w:
-                self._w[kv] = torch.cat([self._w[apb + "attention.linear_k.weight"],
-                                         self._w[apb + "attention.linear_v.weight"]], 0)
-            KV = (self._lin(kv_norm, kv),)
+            KV = (self._lin(kv_norm, self._kv_weight(apb)),)
         else:
             KV = (self._lin(kv_norm, apb + "attention.linear_k.weight"),
                   self._lin(kv_norm, apb + "attention.linear_v.weight"))
@@ -1279,6 +1286,68 @@ class AtomTransformer(_KeyedWeights, Module):
             z = self._zeros[key] = ttnn.zeros((M, rows, like.shape[-1]), dtype=like.dtype,
                                                layout=ttnn.TILE_LAYOUT, device=self.device)
         return z
+
+    def _kv_weight(self, apb):
+        """K and V read the same kv_norm: their stacked weights, so one linear writes [K | V] (`atom_kvcat`)."""
+        kv = apb + "attention.linear_kv.weight"
+        if kv not in self._w:
+            self._w[kv] = torch.cat([self._w[apb + "attention.linear_k.weight"],
+                                     self._w[apb + "attention.linear_v.weight"]], 0)
+        return kv
+
+    def _attention_frame(self, q_norm, kv_norm, apb, zs, M, nb, F, lead, W):
+        from . import sdpa_generic as SG
+        H, dh = self.N_HEADS, self.HEAD_DIM
+        fr = lambda t: ttnn.reshape(t, (M, 1, F, t.shape[-1]))
+        q = self._lin(q_norm, apb + "attention.linear_q.weight", apb + "attention.linear_q.bias")
+        if _T.lever("atom_kvcat"):
+            k = v = fr(self._lin(kv_norm, self._kv_weight(apb)))          # the SDPA reads V at column H * dh
+        else:
+            k, v = (fr(self._lin(kv_norm, apb + f"attention.linear_{n}.weight")) for n in "kv")
+        if self._sdpa32:
+            g = self.device.compute_with_storage_grid_size()
+            grid, ckc = (g.x, g.y), _ATOM_SDPA32_CKC
+            kc = 32 if self.device.arch() == ttnn.Arch.WORMHOLE_B0 else W     # see _attention_superset
+        else:
+            grid, ckc, kc = tuple(_T.COMPUTE_GRID_MAIN), _ATOM_SDPA_CKC, W
+        # The kernel writes only the query rows lead .. lead + NP; the rest of this cached buffer
+        # stays the zeros it was made with, so the frame's outer rows never pick up garbage.
+        key = ("frame_out", M, F, H * dh, q.dtype)
+        o = self._zeros.get(key)
+        if o is None:
+            o = self._zeros[key] = ttnn.zeros((M, 1, F, H * dh), dtype=q.dtype, layout=ttnn.TILE_LAYOUT,
+                                               device=self.device)
+        SG.sdpa(self.device, fr(q), k, v, zs, o, self.N_QUERIES, kc, grid, ckc, dh ** -0.5,
+                atom_frame=(nb, W, lead, H))
+        ATOM_SUPERSET_STATS[0] += 1
+        return ttnn.reshape(o, (M, F, H * dh))
+
+    def _to_frame(self, x, N, NP):
+        """(M, N, c) -> the (M, F, c) key frame of `_attention_superset`: `lead` zero rows, the
+        atoms, zeros to NP, then the tail's zero rows."""
+        lead, W = self._superset()
+        M, F = x.shape[0], NP + W - self.N_QUERIES
+        x = ttnn.pad(x, [[0, 0], [0, NP - N], [0, 0]], 0.0)
+        return ttnn.concat([self._zero_rows(M, lead, x), x, self._zero_rows(M, F - lead - NP, x)], dim=1)
+
+    def _frame_terms(self, terms, N, NP):
+        """`cond_terms` with every tensor moved to the key frame, once per terms list (they are
+        built once a fold)."""
+        memo = self.__dict__.setdefault("_frame_memo", {})
+        hit = memo.get(id(terms))
+        if hit is not None and hit[0] is terms:
+            return hit[1]
+
+        def mv(t):
+            if isinstance(t, ttnn.Tensor):
+                return self._to_frame(t, N, NP)
+            if isinstance(t, tuple):
+                return type(t)(mv(u) for u in t)
+            return t
+        out = [{k: mv(t) for k, t in tb.items()} for tb in terms]
+        memo.clear()
+        memo[id(terms)] = (terms, out)
+        return out
 
     def _pair_bias(self, p, apb):
         """Atom-pair attention bias: LayerNorm(p, weight only) -> linear_nobias_z -> permute
@@ -1456,7 +1525,7 @@ class AtomTransformer(_KeyedWeights, Module):
         o = ttnn.slice(ttnn.to_layout(o, ttnn.ROW_MAJOR_LAYOUT), [0, 0, 0], [M, N, H * dh])  # (M, N, H*dh)
         return ttnn.to_layout(o, ttnn.TILE_LAYOUT)
 
-    def _block_m(self, a, s, p, b, N, NP, M, pad_bias, z_pre=None, terms=None, zs=None):
+    def _block_m(self, a, s, p, b, N, NP, M, pad_bias, z_pre=None, terms=None, zs=None, frame=False):
         apb, ctb = self._prefixes(b)
         t = terms or {}
         # atom_mm16: the kv adaLN reads the fp32 q_norm and writes bf16; q/g read one bf16 copy of it.
@@ -1466,7 +1535,7 @@ class AtomTransformer(_KeyedWeights, Module):
         if lo is not None:
             q_norm = ttnn.typecast(q_norm, lo)
         if zs is not None:
-            o = self._attention_superset(q_norm, kv_norm, apb, N, NP, zs)
+            o = self._attention_superset(q_norm, kv_norm, apb, N, NP, zs, frame=frame)
         else:
             o = self._attention_m(q_norm, kv_norm, p, apb, N, NP, M, pad_bias, z_pre=z_pre)
         g = self._lin_g(q_norm, apb)
@@ -1475,11 +1544,55 @@ class AtomTransformer(_KeyedWeights, Module):
         gate = t["gate"] if t else self._lin(s, apb + "linear_a_last.weight", apb + "linear_a_last.bias")
         a1 = _gated_residual(a, attn, gate)
         an = self._adaln(a1, s, ctb + "adaln.", t.get("ctb"), dtype=lo)
+        cg = t["cg"] if t else self._lin(s, ctb + "linear_s.weight", ctb + "linear_s.bias")
+        if isinstance(cg, _Sig):
+            a2 = self._transition(an, ctb, gres=(a1, cg[0]))
+            if a2 is not None:
+                return a2
+        return _gated_residual(a1, self._transition(an, ctb), cg)
+
+    def _transition(self, an, ctb, gres=None):
+        """`linear_b(silu(an a1) * (an a2))`. `atom_ws` (GATED): one `pair_swiglu_ws` program, [a1 | a2] and b
+        resident in L1, where four programs (a1, a2, the multiply, b) run otherwise. It writes the stream's dtype
+        (fp32 straight from the dest, as linear_b does), so a block runs one program where it ran four. a2 rounds to
+        bf16 before the gate multiply as linear_a2 does (rne): the multiply's truncated read graded 1.50x today's error.
+        The silu stays on the math thread (no ws_psilu here), which the rounding needs.
+        `gres` = (a1, gate) (`atom_gres`, GATED, with atom_ws): the block's gated residual `a1 + t * gate` runs in the
+        same program (WS_GRES: fp32 SFPU multiply and add, as the fp32 addcmul), written over a1, which is returned;
+        None when the fused program cannot serve, before anything ran, and the caller composes it."""
+        if gres is not None:
+            if not (_T.lever("atom_gres") and _T.lever("atom_ws") and an.dtype == ttnn.bfloat16
+                    and self.dtype == ttnn.float32):
+                return None
+            parts = self._ws_parts(ctb)
+            acc = _T.lever("ws_l1acc")
+            if len(parts) != 1 or not _pair_ws.gres_eligible(an, *parts[0], *gres, l1acc=acc):
+                _T._latch("atom_gres", "declined")
+                return None
+            _T._latch("atom_gres", "served")
+            return _pair_ws.pair_swiglu(an, *parts[0], self.compute_kernel_config.math_fidelity, l1acc=acc,
+                                        rne=True, resid=gres[0], gres=gres[1])
+        if _T.lever("atom_ws") and an.dtype == ttnn.bfloat16:
+            parts = self._ws_parts(ctb)
+            acc = _T.lever("ws_l1acc")
+            o32 = self.dtype == ttnn.float32
+            if len(parts) == 1 and _pair_ws.eligible(an, *parts[0], l1acc=acc, out32=o32):
+                out = _pair_ws.pair_swiglu(an, *parts[0], self.compute_kernel_config.math_fidelity, l1acc=acc,
+                                           out32=o32, rne=True)
+                _T._latch("atom_ws", "served")
+                return out
+            _T._latch("atom_ws", "declined")
         b1 = self._lin(an, ctb + "linear_nobias_a1.weight", activation="silu")
         b2 = self._lin(an, ctb + "linear_nobias_a2.weight")
-        out = self._lin(ttnn.multiply(b1, b2), ctb + "linear_nobias_b.weight", dtype=self.dtype)
-        cg = t["cg"] if t else self._lin(s, ctb + "linear_s.weight", ctb + "linear_s.bias")
-        return _gated_residual(a1, out, cg)
+        return self._lin(ttnn.multiply(b1, b2), ctb + "linear_nobias_b.weight", dtype=self.dtype)
+
+    def _ws_parts(self, ctb):
+        """`pair_swiglu_ws.weights` of one transition block, built once."""
+        memo = self.__dict__.setdefault("_ws_memo", {})
+        if ctb not in memo:
+            w = lambda n: self._w[ctb + f"linear_nobias_{n}.weight"].float().t()     # noqa: E731  [in, out]
+            memo[ctb] = _pair_ws.weights(w("a1"), w("a2"), w("b"), self.device)
+        return memo[ctb]
 
     def __call__(self, a, s, p, mask_trunked, bias_cache=None, multiplicity=1, terms=None):
         """a,s: (1,N,c_atom) at M=1, (M,N,c_atom) at M>1; p: (nb,nq,nk,c_atompair) shared;
@@ -1497,12 +1610,20 @@ class AtomTransformer(_KeyedWeights, Module):
             # over the samples in the score add, and only s needs a real M dim (AdaLN).
             s_m = s if (terms is not None or s.shape[0] == multiplicity) else ttnn.to_layout(
                 ttnn.concat([s] * multiplicity, dim=0), ttnn.TILE_LAYOUT)
-            x = a
+            frame = (terms is not None and _T.lever("atom_frame") and self._tile_heads and self._kvwin
+                     and (self._sdpa or self._sdpa32))
+            if frame:
+                terms = self._frame_terms(terms, N, NP)
+                tb = lambda b: terms[b]
+            x = self._to_frame(a, N, NP) if frame else a
             for b in range(self.n_blocks):
                 zs = bias_cache[0][b] if bias_cache is not None else self._superset_bias(
                     self._pair_bias(p, f"diffusion_transformer.blocks.{b}.attention_pair_bias."),
                     mask_trunked, NP // self.N_QUERIES)
-                x = self._block_m(x, s_m, None, b, N, NP, multiplicity, None, terms=tb(b), zs=zs)
+                x = self._block_m(x, s_m, None, b, N, NP, multiplicity, None, terms=tb(b), zs=zs, frame=frame)
+            if frame:
+                lead = self._superset()[0]
+                x = ttnn.slice(x, [0, lead, 0], [x.shape[0], lead + N, x.shape[-1]])
             return x
         ATOM_SUPERSET_STATS[1] += self.n_blocks
         if multiplicity == 1:
@@ -1755,12 +1876,35 @@ class DiffusionModule(_KeyedWeights):
             # rather than the explicit matmul/softmax/matmul chain.
             self._dit[-1][1].token_dit = _T.lever("dit_sdpa") and self._dit_dtype == ttnn.bfloat16
             self._dit[-1][1].sdpa32 = self._dit_sdpa32
+            if self._dit_dtype == ttnn.float32:
+                # Rounded attention weights times position-carrying values shift tokens in proportion to
+                # their radius; recentring leaves only their distances (`AttentionPairBias.enable_recentre`).
+                self._dit[-1][1].enable_recentre()
             if self._dit_lp is not None:
                 self._dit[-1][1].enable_lowp(self._dit_lp)
         # dit_bpad: the bf16 fused-SDPA DiT runs its whole token axis at `dit_bias_pad_len` (rows are
         # independent everywhere but the attention, whose staged bias masks the new keys).
         self._dit_bpad = (_T.lever("dit_bpad") and not self._dit_sdpa32
                           and all(apb.token_dit for (_, apb, _, _, _) in self._dit))
+        self._upload_dit_weights()
+
+    def _upload_dit_weights(self):
+        """The token DiT's linears that `_token_dit_device` would otherwise upload on the first denoise step, uploaded
+        with the module, as AdaLN and AttentionPairBias already are. Uploaded at step 0 they land among that fold's
+        transients (the conditioning, dit_shoist's ~1 GB of wide terms at 2k tokens) and stay there as islands once
+        those are freed: OpenDDE v2's 7wux on Wormhole then had 388 MiB a bank free but no 127 MiB block for the
+        confidence head. Same tensors, same caches, so no output moves; only their addresses do."""
+        lp = self._dit_lp
+        wtt = self._w_tt_dit if self._dit_fp32 else self._w_tt
+        shoist = _T.lever("dit_shoist")
+        if shoist:
+            self._dit_shoist_weights(self._dit_dtype)
+        for _, _, _, A, Cc in self._dit:
+            if not shoist:
+                for pre in (A + "linear_a_last.", Cc + "linear_s."):
+                    wtt(pre + "weight"); wtt(pre + "bias", False)
+            for k in ("linear_nobias_a1.weight", "linear_nobias_a2.weight", "linear_nobias_b.weight"):
+                self._w_tt_lp(Cc + k) if lp else wtt(Cc + k)
 
 
     def _up_dit(self, t):
@@ -1787,6 +1931,19 @@ class DiffusionModule(_KeyedWeights):
             v = ttnn.from_torch(self._w[key].t().contiguous().float().to(torch.bfloat16),
                                 layout=ttnn.TILE_LAYOUT, device=get_device(), dtype=self._dit_lp.w)
             cache[key] = v
+        return v
+
+    def _w_tt_lp_gate(self, Cc, group):
+        """`dit_mmgate`'s weight: the transition's a1 and a2 as `_w_tt_lp` rounds them, interleaved in column groups of
+        `group` (`mm_gate.interleave`), cached per block and group."""
+        from tt_bio import mm_gate
+        cache = self.__dict__.setdefault("_wc_dit_gate", {})
+        v = cache.get((Cc, group))
+        if v is None:
+            rd = lambda k: self._w[k].t().contiguous().float().to(torch.bfloat16)  # noqa: E731
+            v = ttnn.from_torch(mm_gate.interleave(rd(Cc + "linear_nobias_a1.weight"), rd(Cc + "linear_nobias_a2.weight"),
+                                                   group), layout=ttnn.TILE_LAYOUT, device=get_device(), dtype=self._dit_lp.w)
+            cache[(Cc, group)] = v
         return v
 
     def _ln_dit(self, x, wkey, bkey=None):
@@ -2234,7 +2391,7 @@ class DiffusionModule(_KeyedWeights):
         the validated trunk-pairformer convention, incl. the head-dim scaling)."""
         import torch.nn.functional as F
         z_h = F.layer_norm(pair_z, (pair_z.shape[-1],)).unsqueeze(0).contiguous()
-        return _T.upload(z_h, self._dit_dtype, self.dev)
+        return _T.upload(z_h, ttnn.bfloat16 if _T.lever("dit_z16") else self._dit_dtype, self.dev)
 
     def _dit_block_biases(self, z_dev, extra_attn_bias=None):
         """Per-block DiT attention pair biases, computed ONCE per fold from z_dev=LN(pair_z).
@@ -2323,8 +2480,15 @@ class DiffusionModule(_KeyedWeights):
         wide = self._dit_shoist(s_t) if _T.lever("dit_shoist") else None
         W = lambda t, j: _T._ColWin(t, j * 768, 768)  # noqa: E731
 
+        # dit_gres: with the gates hoisted, both gated residuals run in their projection's epilogue (mm_gres), the
+        # attention's through apb's gres, the transition's here; where it declines the addcmul below serves.
+        gres = wide is not None and _T.lever("dit_gres")
+        gate16 = wide is not None and wide[2].dtype != a_t.dtype   # dit_lean: only mm_gres reads a bf16 gate
+        ckc_b = lp.ckc if lp else ckc
+        k1_b = lp.k1 if lp else bool(getattr(ckc, "fp32_dest_acc_en", False))
+
         def gated(x, y, j, wk, bk):
-            out = _T._win_addcmul(x, y, W(wide[2], j)) if wide else None
+            out = _T._win_addcmul(x, y, W(wide[2], j)) if wide and not gate16 else None
             if out is None and _T.lever("dit_mod16") and x.dtype == ttnn.bfloat16:
                 g = ttnn.sigmoid(linb(s_t, wk, bk))
                 out = ttnn.addcmul(x, y, g, value=1.0)
@@ -2336,21 +2500,26 @@ class DiffusionModule(_KeyedWeights):
             terms = (lambda j: _T._SigTerms((W(wide[0], j), W(wide[1], j)))) if wide else (lambda j: None)
             b = adaln_a(a_t, s_t, dtype=ln_dt, s_terms=terms(2 * _bi))
             bias_dev = _T.host_unpark(bias)
-            attn = apb(b, bias_dev, bias_precomputed=True)
+            attn = apb(b, bias_dev, bias_precomputed=True, gres=(a_t, W(wide[2], 2 * _bi)) if gres else None)
             if bias_dev is not bias:
                 ttnn.deallocate(bias_dev)
             dram_peak(f"dit[M={a_t.shape[0]}] block {_bi}")
-            ao = gated(a_t, attn, 2 * _bi, A + "linear_a_last.weight", A + "linear_a_last.bias")
+            ao = (attn if gres and apb.gres_hit else
+                  gated(a_t, attn, 2 * _bi, A + "linear_a_last.weight", A + "linear_a_last.bias"))
             an2 = ctb_adaln(ao, s_t, dtype=ln_dt, s_terms=terms(2 * _bi + 1))
-            if lp:
+            bb = _T.dit_mmgate(an2, int(self._w[Cc + "linear_nobias_a1.weight"].shape[0]),
+                               lambda group, Cc=Cc: self._w_tt_lp_gate(Cc, group), lp) if lp else None
+            if bb is None and lp:
                 bb = ttnn.multiply(linlp(an2, Cc + "linear_nobias_a1.weight", ttnn.bfloat16, "silu"),
                                    linlp(an2, Cc + "linear_nobias_a2.weight", ttnn.bfloat16), dtype=lp.mid)
-            else:
+            elif bb is None:
                 bb = ttnn.multiply(linb(an2, Cc + "linear_nobias_a1.weight", act="silu"),
                                    linb(an2, Cc + "linear_nobias_a2.weight"))
-            a_t = gated(ao, linlp(bb, Cc + "linear_nobias_b.weight", lp.out) if lp
-                        else linb(bb, Cc + "linear_nobias_b.weight"), 2 * _bi + 1,
-                        Cc + "linear_s.weight", Cc + "linear_s.bias")
+            w_b = self._w_tt_lp(Cc + "linear_nobias_b.weight") if lp else wtt(Cc + "linear_nobias_b.weight")
+            a_t = _T.dit_gres_mm(bb, w_b, W(wide[2], 2 * _bi + 1), ao, ckc_b, k1_b) if gres else None
+            if a_t is None:
+                a_t = gated(ao, lp.linear(bb, w_b, dtype=lp.out) if lp else linb(bb, Cc + "linear_nobias_b.weight"),
+                            2 * _bi + 1, Cc + "linear_s.weight", Cc + "linear_s.bias")
         if wide:
             for t in wide:
                 ttnn.deallocate(t)
@@ -2362,7 +2531,33 @@ class DiffusionModule(_KeyedWeights):
         linears off this step's `s_t`, two 768-column windows a block in order (attention, transition).
         The adaLN terms take the s-norm's gamma folded into their weights (`AdaLN.folded_weights`),
         as Boltz-2's hoisted conditioning does."""
+        w_sc, b_sc, w_sb, w_g, b_g = self._dit_shoist_weights(s_t.dtype)
         dt = s_t.dtype
+        ckc = self._dit_ckc
+        s_hat = ttnn.layer_norm(s_t, epsilon=1e-5, compute_kernel_config=ckc)
+        lin = lambda x, w, b=None, act=None, dt=None: ttnn.linear(  # noqa: E731
+            x, w, bias=b, activation=act, compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN, dtype=dt)
+        sig = _T.mm_sigmoid(ckc)
+        gate_dt = dt
+        if _T.lever("dit_shoist_mm") and sig == "sigmoid":
+            # ttnn.linear's own schedule reads these [N, 384] x [384, 36864] at ~57 GB/s; a 2 x 16 tile block per core
+            # runs 2.2x (fp32) / 2.0x (bf16) faster at the same fidelity and the same float64 error (shm2, WH). K block 1
+            # only: minimal_matmul returned elements off by 4-8 at fp32 with K block >= 2 and at bf16 with K block 12.
+            gx, gy = _T.COMPUTE_GRID_MAIN
+            cfg = ttnn.MinimalMatmulConfig(M_block_size=2, K_block_size=1,
+                                           N_block_size=16, subblock_h=1, subblock_w=4,
+                                           compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
+            lin = lambda x, w, b=None, act=None, dt=dt: ttnn.experimental.minimal_matmul(  # noqa: E731
+                x, w, bias_tensor=b, compute_kernel_config=ckc, dtype=dt, config=cfg,
+                fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID) if act else None)
+            if _T.lever("dit_lean") and _T.lever("dit_gres") and not _T.is_wormhole():
+                gate_dt = ttnn.bfloat16   # the gates' only readers are then mm_gres's two epilogues
+        out = (lin(s_hat, w_sc, b_sc, sig), lin(s_hat, w_sb), lin(s_t, w_g, b_g, sig, gate_dt))
+        ttnn.deallocate(s_hat)
+        return out
+
+    def _dit_shoist_weights(self, dt):
+        """`_dit_shoist`'s five device weights at `dt`, uploaded once (with the module, `_upload_dit_weights`)."""
         ws = self.__dict__.setdefault("_dit_shoist_w", _T.LazyWeights())
         if dt not in ws:
             sw, sb, bw, gw, gb = [], [], [], [], []
@@ -2376,26 +2571,7 @@ class DiffusionModule(_KeyedWeights):
                                            device=self.dev)
             ws[dt] = (up(torch.cat(sw, 1)), up(torch.cat(sb, 0).reshape(1, -1)), up(torch.cat(bw, 1)),
                       up(torch.cat(gw, 1)), up(torch.cat(gb, 0).reshape(1, -1)))
-        w_sc, b_sc, w_sb, w_g, b_g = ws[dt]
-        ckc = self._dit_ckc
-        s_hat = ttnn.layer_norm(s_t, epsilon=1e-5, compute_kernel_config=ckc)
-        lin = lambda x, w, b=None, act=None: ttnn.linear(  # noqa: E731
-            x, w, bias=b, activation=act, compute_kernel_config=ckc, core_grid=CORE_GRID_MAIN)
-        sig = _T.mm_sigmoid(ckc)
-        if _T.lever("dit_shoist_mm") and sig == "sigmoid":
-            # ttnn.linear's own schedule reads these [N, 384] x [384, 36864] at ~57 GB/s; a 2 x 16 tile block per core
-            # runs 2.2x (fp32) / 2.0x (bf16) faster at the same fidelity and the same float64 error (shm2, WH). K block 1
-            # only: minimal_matmul returned elements off by 4-8 at fp32 with K block >= 2 and at bf16 with K block 12.
-            gx, gy = _T.COMPUTE_GRID_MAIN
-            cfg = ttnn.MinimalMatmulConfig(M_block_size=2, K_block_size=1,
-                                           N_block_size=16, subblock_h=1, subblock_w=4,
-                                           compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
-            lin = lambda x, w, b=None, act=None: ttnn.experimental.minimal_matmul(  # noqa: E731
-                x, w, bias_tensor=b, compute_kernel_config=ckc, dtype=dt, config=cfg,
-                fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID) if act else None)
-        out = (lin(s_hat, w_sc, b_sc, sig), lin(s_hat, w_sb), lin(s_t, w_g, b_g, sig))
-        ttnn.deallocate(s_hat)
-        return out
+        return ws[dt]
 
 
     def _denoise_multiplicity(self, x_noisy, t_hat, cond):
@@ -2535,6 +2711,7 @@ class ConfidenceHead:
         import re
         from .tenstorrent import Pairformer
         self._w = dict(conf_state_dict)
+        self._gf = {}                                                    # `_g`'s fp32 copies
         self.dev = device
         self.compute_kernel_config = compute_kernel_config
         nb = 1 + max(int(re.search(r"pairformer_stack\.blocks\.(\d+)\.", k).group(1))
@@ -2549,7 +2726,9 @@ class ConfidenceHead:
         nhp = self._w[b0 + "tri_att_start.linear.weight"].shape[0]
         chpa = self._w[b0 + "tri_att_start.mha.linear_q.weight"].shape[0] // nhp
         apb_nh = self._w[b0 + "attention_pair_bias.linear_nobias_z.weight"].shape[0]
-        self.pf = Pairformer(nb, chpa, nhp, 384 // apb_nh, apb_nh, True, comb,
+        # Single width off the weights: 384 for Protenix-v2 and OpenDDE, wider checkpoints carry their own.
+        self._c_s = self._w["input_strunk_ln.weight"].shape[0]
+        self.pf = Pairformer(nb, chpa, nhp, self._c_s // apb_nh, apb_nh, True, comb,
                              compute_kernel_config, gated_move=gated_move,
                              accurate_softmax=accurate_softmax_site(f"{softmax_scope}.confidence", default=True))
         # The single track runs on the host in fp32 (`_s_path`); the device runs the pair track and hands back each
@@ -2561,7 +2740,12 @@ class ConfidenceHead:
         self._bias_scale = [b.attention_pair_bias._bias_scale for b in self.pf.blocks]
 
     def _g(self, k):
-        return self._w[k].float()
+        """Host weight `k` in fp32, converted once: the host lane reads the single track's ~17 M weights
+        every confidence sample, and a bf16 checkpoint paid their conversion each time."""
+        w = self._gf.get(k)
+        if w is None:
+            w = self._gf[k] = self._w[k].float()
+        return w
 
     def _bias(self, k):
         return self._w[k].float() if k in self._w else 0.0
@@ -2587,7 +2771,7 @@ class ConfidenceHead:
         # Tilized on the host, off the device's critical path, and cast to bf16 by torch first (the
         # same round-to-nearest-even ttnn applies, ~4x faster to tilize); only the copy waits.
         H = lambda x: ttnn.from_torch(x.to(torch.bfloat16), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
-        s_t = F.layer_norm(torch.clamp(s_trunk, -512, 512), (384,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
+        s_t = F.layer_norm(torch.clamp(s_trunk, -512, 512), (self._c_s,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
         z_base = (z_trunk + F.linear(s_inputs, self._g("linear_no_bias_s1.weight")).unsqueeze(1)
                   + F.linear(s_inputs, self._g("linear_no_bias_s2.weight")).unsqueeze(0))
         mask = feats["distogram_rep_atom_mask"].bool()
@@ -2634,7 +2818,7 @@ class ConfidenceHead:
         for i, b in enumerate(biases):
             p = f"pairformer_stack.blocks.{i}."
             a, t = p + "attention_pair_bias.", p + "single_transition."
-            b = torch.as_tensor(b).float().reshape(-1, *b.shape[-3:])[0, :, :N, :N] / self._bias_scale[i]
+            b = torch.as_tensor(b).reshape(-1, *b.shape[-3:])[0, :, :N, :N].float() / self._bias_scale[i]
             H = b.shape[0]
             x = F.layer_norm(s, (C,), self._g(a + "layernorm_a.weight"), self._g(a + "layernorm_a.bias"))
             heads = lambda w, bias=None: F.linear(x, self._g(a + w), bias).reshape(N, H, -1).transpose(0, 1)  # noqa: E731
@@ -2659,13 +2843,23 @@ class ConfidenceHead:
         return self._postprocess(pae_logits, pde_logits, self._plddt_logits(s_single, feats), feats, keep_logits)
 
     def _plddt_logits(self, s_single, feats):
-        """The plddt head on the host in fp32, from the pairformer's (N, 384) single track: it reads the per-token
+        """The plddt head on the host in fp32, from the pairformer's (N, c_s) single track: it reads the per-token
         part of the small channels, which a bf16 gather or layer norm on the device erases."""
         import torch
         import torch.nn.functional as F
         a2t = feats["atom_to_token_idx"].long(); a2ta = feats["atom_to_tokatom_idx"].long()
-        aln = F.layer_norm(s_single[a2t], (384,)) * self._g("plddt_ln.weight") + self._bias("plddt_ln.bias")
-        return torch.einsum("nc,ncb->nb", aln, self._g("plddt_weight")[a2ta])                # (N_atom, n_bins)
+        # The layer norm is per row, so it runs on the N tokens before the atom gather; then one GEMM gives every
+        # token its logits for all atom slots, and each atom picks its (token, slot). Gathering a weight per atom
+        # instead wrote 100 KB per atom (205 MB a sample at 2048 atoms) and took ~100 ms of the host lane per
+        # sample on one thread, against ~3 ms for this. Closer to an f64 reference, not bit-equal (sum order).
+        aln = F.layer_norm(s_single, (self._c_s,)) * self._g("plddt_ln.weight") + self._bias("plddt_ln.bias")
+        w = self._g("plddt_weight")                                                          # (slots, c_s, n_bins)
+        S, C, B = w.shape
+        wt = self._gf.get("plddt_weight/cs-major")
+        if wt is None:
+            wt = self._gf["plddt_weight/cs-major"] = w.permute(1, 0, 2).reshape(C, S * B).contiguous()
+        logits = aln @ wt
+        return logits.view(-1, S, B)[a2t, a2ta]                                              # (N_atom, n_bins)
 
     # ---------------------------------------------------------------------------
     # Device-resident confidence path (opt-in). The host path (confidence())
@@ -2728,9 +2922,9 @@ class ConfidenceHead:
             return cache
         T = lambda x: ttnn.from_torch(x.float(), layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.bfloat16)
         N = s_trunk.shape[0]
-        s_t_h = F.layer_norm(torch.clamp(s_trunk, -512, 512), (384,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
+        s_t_h = F.layer_norm(torch.clamp(s_trunk, -512, 512), (self._c_s,)) * self._g("input_strunk_ln.weight") + self._bias("input_strunk_ln.bias")
         s_t = ttnn.from_torch(s_t_h.unsqueeze(0).float(), layout=ttnn.TILE_LAYOUT, device=self.dev,
-                              dtype=ttnn.float32)                         # (1,N,384), fp32 like the head's track
+                              dtype=ttnn.float32)                         # (1,N,c_s), fp32 like the head's track
         # Distance bins in fp32, so the bin of every pair is the host path's (the edges are bf16-exact).
         F32 = lambda k: ttnn.from_torch(self._g(k).reshape(1, 1, 1, -1), layout=ttnn.TILE_LAYOUT,
                                         device=self.dev, dtype=ttnn.float32)
@@ -2771,8 +2965,8 @@ class ConfidenceHead:
         2 GiB z_base of protenix-v2 at 2048 tokens left no single block for the distance embed's
         2 GiB sum on a 12 GiB Wormhole chip in any mode."""
         import ttnn
-        if z_base.numel() * 2 > _T.concat_host_bytes():
-            return z_base
+        if not isinstance(z_base, torch.Tensor) or z_base.numel() * 2 > _T.concat_host_bytes():
+            return z_base  # on the chip already (`_confidence_upload_early`), or kept on the host
         return _T.upload(z_base, ttnn.bfloat16, self.dev)
 
     def confidence_device(self, s_inputs, s_trunk, z_base_dev, coords, feats):
@@ -2786,18 +2980,45 @@ class ConfidenceHead:
         return self.confidence_device_samples(s_inputs, s_trunk, z_base_dev, [coords], feats)[0]
 
     def confidence_device_samples(self, s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits=False):
-        """`confidence_device` for each of `coords`. Each sample's logits are read off the chip as
-        soon as it has them, and their untilize and post-processing (softmaxes, pTM/ipTM) run on
-        the host lane while the chip computes the next sample instead of between them. Same values
-        in the same order; only the host work moves."""
-        confs = []
-        for c in coords:
-            logits = self._confidence_device_logits(s_inputs, s_trunk, z_base_dev, c, feats)
+        """`confidence_device` for each of `coords`."""
+        return [f.result() for f in self.confidence_device_reads(s_inputs, s_trunk, z_base_dev, coords, feats,
+                                                                 keep_logits)]
+
+    def confidence_device_reads(self, s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits=False):
+        """One host-lane Future of `confidence_device`'s dict for each of `coords`. On return every sample is
+        read off the chip and the device is free; the lane may still be post-processing.
+        Sample k+1 is enqueued before sample k is read,
+        so the chip computes the next sample while the host waits for, and copies off, this one's
+        logits (the read blocks until the chip reaches it); their untilize and post-processing
+        (softmaxes, pTM/ipTM) run on the host lane. The chip runs the same ops in the same order,
+        so every value is unchanged. The held sample's logits (384 bytes per token pair at 64 bins
+        and 4 x 16 heads) sit beside the next sample's pairformer, so this only happens when z_base
+        is on the chip and they fit an eighth of `concat_host_bytes()` (~1450 tokens on a p150a,
+        ~720 on Wormhole); otherwise each sample is read before the next starts."""
+        confs, held = [], None
+        N = int(s_trunk.shape[0])
+        per_pair = 2 * self._w["linear_no_bias_pae.weight"].shape[0] + len(self._bias_scale) * \
+            self._w["pairformer_stack.blocks.0.attention_pair_bias.linear_nobias_z.weight"].shape[0]
+        overlap = (not isinstance(z_base_dev, torch.Tensor)
+                   and 2 * N * N * per_pair <= _T.concat_host_bytes() // 8)   # bf16 pae, pde, block biases
+
+        def collect(logits):
             reads = [hostlane.read(t) for t in logits]
             for t in logits:
                 ttnn.deallocate(t)
             confs.append(hostlane.submit(self._postprocess_read, reads, self._dev_res["s_t_h"], feats, keep_logits))
-        return [f.result() for f in confs]
+
+        for c in coords:
+            logits = self._confidence_device_logits(s_inputs, s_trunk, z_base_dev, c, feats)
+            if held is not None:
+                collect(held)
+            held = logits
+            if not overlap:
+                collect(held)
+                held = None
+        if held is not None:
+            collect(held)
+        return confs
 
     def _pair_embed(self, z_base, rc, dist):
         """z_base + linear_no_bias_d(onehot bins of dist) + linear_no_bias_d_wo_onehot(dist), a new
@@ -2866,7 +3087,9 @@ class ConfidenceHead:
                                  epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
         pae_logits = self._dev_lin(pae_ln, "linear_no_bias_pae.weight")      # (1,N,N,64)
         ttnn.deallocate(pae_ln)
-        zot = ttnn.permute(zof, (0, 2, 1, 3))                                # transpose token axes
+        # Transpose the token axes. ttnn.permute moves each C-row on its own (1024 tokens, c_z 512: 58.5 ms a call
+        # at 0.08 of the DRAM roof, five calls a fold); pair_transpose moves whole tiles and is the same copy.
+        zot = PT.pair_transpose(zof) if PT.eligible(zof) else ttnn.permute(zof, (0, 2, 1, 3))
         # The symmetrising add feeds nothing but this norm, so it folds into the norm's
         # own kernel (tt_bio/eltwise_fusion.py).
         pde_ln = norm_residual(zof, zot, weight=self._wtt("pde_ln.weight", False),
@@ -3145,7 +3368,7 @@ class Protenix:
 
     def __init__(self, model_state_dict, compute_kernel_config, device=None, c_z=None,
                  msa_update_first=False, diffusion_fp32=None, gated_move=False,
-                 softmax_scope="protenix", levers=None, size_levers=()):
+                 softmax_scope="protenix", levers=None, size_levers=(), distogram_grid=None):
         """diffusion_fp32: explicit per-instantiation override for the coordinate-sensitive
         diffusion stack's precision; None falls back to PROTENIX_DIFFUSION_FP32_DEVICE (default
         fp32). Callers that share this class across models (e.g. OpenDDE) should pass this
@@ -3159,8 +3382,11 @@ class Protenix:
         levers: the precision levers (`tenstorrent.LEVERS`) this model builds and folds under,
         active only inside its own build and fold. `load_from_checkpoint` passes the mode's set,
         and then `--fast` means those levers and nothing else. None is the empty set.
-        size_levers: added to them for a target that pads to `SIZE_LEVERS_MIN_TOKENS` or more (`size_levers`)."""
+        size_levers: added to them for a target that pads to `SIZE_LEVERS_MIN_TOKENS` or more (`size_levers`).
+        distogram_grid: the distogram head's (first, last, n_bins) when it is not Protenix's 64-bin grid (OpenDDE);
+        it picks the contact-probability rule (`protenix_output.contact_probs`)."""
         import tt_bio.tenstorrent as _TT
+        self.distogram_grid = distogram_grid
         self._levers = _TT.parse_levers(levers or ())
         self._size_levers = frozenset(size_levers) - self._levers
         with _TT.levers(self._levers, also=self._size_levers):
@@ -3233,6 +3459,12 @@ class Protenix:
 
     def _tt(self, x):
         return _T.upload(x, ttnn.bfloat16, self.dev)
+
+    @staticmethod
+    def _lane_host(t, shape):
+        """`_to_host(t, shape)` as a Future: the device read here, in command-queue order, the
+        untilize on the host lane. The host untilize is the same permutation as the chip's."""
+        return hostlane.to_torch(hostlane.read(t), lambda h: h.float().reshape(shape))
 
     @staticmethod
     def _to_host(t, shape=None, fp32=True):
@@ -3398,22 +3630,24 @@ class Protenix:
         z_trunk_tt = ttnn.reshape(z_trunk_tt, (N, W, -1))
         cz = int(z_trunk_tt.shape[-1])
         compress = C + "linear_no_bias_z_trunk.weight" in self._w
+        # `dit_z16`: an fp32 diffusion's conditioned pair is stored bf16 (fp32 accumulation, ckc).
+        pdt = ttnn.bfloat16 if _T.lever("dit_z16") else self.diffusion.dtype
         transitions = []
         for nm in ("transition_z1", "transition_z2"):
             sub = {k[len(C + nm + "."):]: v for k, v in self._w.items() if k.startswith(C + nm + ".")}
             transitions.append((nm, Transition(PW.remap_transition(sub), self.compute_kernel_config,
-                                               dtype=self.diffusion.dtype)))
+                                               dtype=pdt)))
 
         def _relpe(rp):
             out = ttnn.linear(T(rp), w_relpe,
-                              **paircond_mm_kw(self.compute_kernel_config, self.diffusion.dtype))
+                              **paircond_mm_kw(self.compute_kernel_config, pdt))
             _sync("relpe linear")
             return out
 
         def _cast(zt):
-            if not self.diffusion._diffusion_fp32 or zt.dtype == self.diffusion.dtype:
+            if not self.diffusion._diffusion_fp32 or zt.dtype == pdt:
                 return zt
-            out = ttnn.typecast(zt, self.diffusion.dtype)
+            out = ttnn.typecast(zt, pdt)
             _sync("typecast")
             return out
 
@@ -3423,7 +3657,7 @@ class Protenix:
                                  epsilon=1e-5, compute_kernel_config=self.compute_kernel_config)
             _w_zt = self._w[C + "linear_no_bias_z_trunk.weight"]
             out = ttnn.linear(zn, T(_w_zt.t().contiguous()),
-                              **paircond_mm_kw(self.compute_kernel_config, self.diffusion.dtype))
+                              **paircond_mm_kw(self.compute_kernel_config, pdt))
             ttnn.deallocate(zn)
             return out
 
@@ -3436,7 +3670,7 @@ class Protenix:
             # No forced core grid: see paircond_mm_kw for the multicast deadlock this avoids.
             _w_z = self._w[C + "linear_no_bias_z.weight"]
             pb = ttnn.linear(zc, T(_w_z.t().contiguous()),
-                             **paircond_mm_kw(self.compute_kernel_config, self.diffusion.dtype))
+                             **paircond_mm_kw(self.compute_kernel_config, pdt))
             ttnn.deallocate(zc)
             _sync("linear_z")
             return pb
@@ -3472,6 +3706,9 @@ class Protenix:
             # channel concat or transition ever materializes. Each finished block goes to the
             # host, which is where the conditioned pair is returned. OpenDDE's structural pair
             # at 1536 residues (2987 tokens) wanted a 2300133376 B fp32 relpe before any block.
+            # `pz_rows_dev`: under pz_device the blocks stay on the chip and are joined there, so a
+            # pair too big for the single pass still reaches `_pair_z_seam`'s device path.
+            keep = device and _z_sha is None and _T.lever("pz_rows_dev")
             blocks = []
             for s in range(0, N, rb):
                 e = min(s + rb, N)
@@ -3479,9 +3716,17 @@ class Protenix:
                 pb = _chain(zt, relp[s:e])
                 if zt is not z_trunk_tt:
                     ttnn.deallocate(zt)
+                if keep:
+                    blocks.append(pb)
+                    continue
                 blocks.append(Protenix._to_host(pb).reshape(e - s, N, -1))
                 ttnn.deallocate(pb)
-            return torch.cat(blocks, dim=0)
+            if not keep:
+                return torch.cat(blocks, dim=0)
+            pz = ttnn.concat(blocks, dim=1) if len(blocks) > 1 else blocks[0]
+            for b in blocks if len(blocks) > 1 else ():
+                ttnn.deallocate(b)
+            return pz
 
         rb = max(32, (256 * 2 ** 20) // (W * cz * 2) // 32 * 32)
         if N * W * cz * 2 > PAIRCOND_BLOCK_BYTES and self.diffusion.dtype == ttnn.bfloat16:
@@ -3491,7 +3736,7 @@ class Protenix:
             # whole chain runs until DRAM refuses it: protenix-v2 at 1300 tokens on a Wormhole
             # chip was refused the 3.25 GiB fp32 layernorm_z of the [N,N,512] concat.
             pz = _T.row_block_after_refusal(
-                self._paircond_rows_refused, (N, W, cz, str(self.diffusion.dtype)),
+                self._paircond_rows_refused, (N, W, cz, str(pdt)),
                 _whole, _rows, rows=rb, tag="protenix pair conditioning")
         # The input pair's only reader was this chain.
         ttnn.deallocate(z_in)
@@ -3503,8 +3748,11 @@ class Protenix:
         trunk-pair-z term (reference transformer.py prepare_cache, r_l path)."""
         import torch.nn.functional as F
         E = "diffusion_module.atom_attention_encoder."
-        lnz = F.layer_norm(pair_z, (pair_z.shape[-1],)) * self._w[E + "layernorm_z.weight"]
-        return self._plm_gather(F.linear(lnz, self._w[E + "linear_no_bias_z.weight"]), a2t, nb)
+        # fp32 on the host like every other host weight read: a bf16 checkpoint (opendde-v2) keeps bf16
+        # weights in _w, and the row-blocked conditioning hands over an fp32 pair (1024 tokens).
+        z = pair_z.float()
+        lnz = F.layer_norm(z, (z.shape[-1],)) * self._w[E + "layernorm_z.weight"].float()
+        return self._plm_gather(F.linear(lnz, self._w[E + "linear_no_bias_z.weight"].float()), a2t, nb)
 
     @staticmethod
     def _plm_gather(ztok, a2t, nb):
@@ -3652,13 +3900,16 @@ class Protenix:
         OpenDDE (which diffuses on its own token axis) both start here. Returns a dict with fi,
         s_inputs, c_l, p_lm, relp and the resident s_trunk_tt, z_tt. msa_sample: the trunk's
         per-cycle alignment draw when the caller has its own rule (OpenDDE), else the lever's."""
+        # The trunk's host-only inputs (relp, padding, template and MSA features) are built on the
+        # host lane while the main thread builds the atom features and the chip runs the input
+        # embedder and the diffusion atom cache below. The lane is the longer of the two, so it
+        # starts first; NT as `_atom_feat_inputs` derives it.
+        trunk_host = hostlane.submit(self._trunk_host_inputs, feats,
+                                     int(feats["atom_to_token_idx"].max()) + 1)
         fi = self._atom_feat_inputs(feats)
         N, NT, nb, nq, nk = fi["N"], fi["NT"], fi["nb"], fi["nq"], fi["nk"]
         mt = fi["mt"]
         tt = self._tt
-        # The trunk's host-only inputs (relp, padding, template and MSA features) are built on the
-        # host lane while the chip runs the input embedder and the diffusion atom cache below.
-        trunk_host = hostlane.submit(self._trunk_host_inputs, feats, NT)
         # 1) s_inputs (input embedder atom encoder)
         atoms, emb_mt, Mmat = self._embedder_atoms(feats, fi)
         dm = feats["deletion_mean"]; dm = dm.reshape(-1, 1) if dm.dim() == 1 else dm
@@ -3668,10 +3919,12 @@ class Protenix:
         # 2) diffusion atom cache (c_l, p_lm) -- t-independent and gate-controlled
         dtt = self.diffusion._up
         mt_dev = dtt(mt.reshape(-1, 1).float())
-        c_l = self._to_host(self.diff_feat.c_l(dtt(feats["ref_pos"]), dtt(fi["ref_charge_asinh"]),
-                                               dtt(feats["ref_mask"].reshape(N, 1)), dtt(fi["f_in"])), (N, 128))
-        p_lm = self._to_host(self.diff_feat.p_lm(dtt(fi["d"]), dtt(fi["v"]), dtt(fi["invd"]), mt_dev),
-                             (nb, nq, nk, 16))
+        # Only the sampler reads c_l and p_lm, so they are untilized on the lane while the trunk runs
+        # (`_lane_host`); the main thread goes straight on to dispatch it.
+        c_l = self._lane_host(self.diff_feat.c_l(dtt(feats["ref_pos"]), dtt(fi["ref_charge_asinh"]),
+                                                 dtt(feats["ref_mask"].reshape(N, 1)), dtt(fi["f_in"])), (N, 128))
+        p_lm = self._lane_host(self.diff_feat.p_lm(dtt(fi["d"]), dtt(fi["v"]), dtt(fi["invd"]), mt_dev),
+                               (nb, nq, nk, 16))
         # 3) trunk
         import tt_bio.tenstorrent as _TT
         relp, host = trunk_host.result()
@@ -3686,7 +3939,7 @@ class Protenix:
         s_trunk_tt, z_tt = self.trunk(feats, s_inputs, relp, feats["token_bonds"],
                                       progress_fn=progress_fn, n_cycles=n_cycles, host=host,
                                       msa_sample=msa_sample)
-        return dict(fi=fi, s_inputs=s_inputs, c_l=c_l, p_lm=p_lm, relp=relp,
+        return dict(fi=fi, s_inputs=s_inputs, c_l=c_l.result(), p_lm=p_lm.result(), relp=relp,
                     s_trunk_tt=s_trunk_tt, z_tt=z_tt)
 
     def _confidence_start(self, s_inputs, z_trunk, NT):
@@ -3699,29 +3952,58 @@ class Protenix:
             return None
         return hostlane.submit(lambda: ch.z_base_host(s_inputs, z_trunk.result()))
 
-    def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False):
+    def _confidence_upload_early(self, z_base):
+        """Put z_base on the chip now if the lane has it ready, while the chip still has queued work
+        to hide the upload behind; else leave it for the confidence head's entry, where the chip
+        idles through it (~55 ms at 256 tokens, ~0.22 s at 500). The same upload either way, only
+        earlier. It then stays resident through the sampler, so only a z_base within 1/64 of the
+        part's DRAM goes early (192 MiB on a 12 GiB Wormhole, ~510 MiB on a p150a)."""
+        if z_base is None or not z_base.done():
+            return z_base
+        z = z_base.result()
+        if not isinstance(z, torch.Tensor) or z.numel() * z.element_size() * 8 > _T.concat_host_bytes():
+            return z_base
+        return hostlane.done(self.confidence_head.z_base_upload(z))
+
+    def _confidences(self, s_inputs, s_trunk, z_trunk, z_base, coords, feats, keep_logits=False, distogram=False,
+                     later=False):
         """One confidence dict per sample in `coords`: on the device when `_confidence_start` gave
         a z_base, else the host heads. `z_trunk` is a host-lane Future of the trunk pair.
         keep_logits adds each sample's pae/pde/plddt logits and the fold's distogram contact
-        probabilities, everything the upstream output writer needs."""
+        probabilities, everything the upstream output writer needs; distogram adds the distogram
+        logits themselves. Both read one distogram, computed on the host lane ahead of the samples'
+        post-processing, so it runs while the chip computes them.
+        later: return a zero-argument callable giving that list instead. The device is done when
+        this returns; the callable waits for the lane (`fold(confidence_later=True)`)."""
         ch = self.confidence_head
+        dist = None
+        if keep_logits or distogram:
+            dist = hostlane.submit(lambda: self.distogram_logits(z_trunk.result()))
+            if keep_logits:
+                from .protenix_output import contact_probs
+                contact = hostlane.submit(lambda: contact_probs(dist.result(), grid=self.distogram_grid))
         if z_base is None:
-            confs = ch.confidence_samples(s_inputs, s_trunk, z_trunk.result(), coords, feats, keep_logits)
+            reads = [hostlane.done(c) for c in
+                     ch.confidence_samples(s_inputs, s_trunk, z_trunk.result(), coords, feats, keep_logits)]
         else:
             z_base_dev = ch.z_base_upload(z_base.result())
             try:
-                confs = ch.confidence_device_samples(s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits)
+                reads = ch.confidence_device_reads(s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits)
             finally:
                 ch.drop_device_resident()
-        if keep_logits:
-            from .protenix_output import contact_probs
-            contact = contact_probs(self.distogram_logits(z_trunk.result()))
+
+        def collect():
+            confs = [f.result() for f in reads]
             for c in confs:
-                c["contact_probs"] = contact
-        return confs
+                if keep_logits:
+                    c["contact_probs"] = contact.result()
+                if distogram:
+                    c["distogram"] = dist.result()
+            return confs
+        return collect if later else collect()
 
     def distogram_logits(self, z_trunk):
-        """Upstream's DistogramHead on the host trunk pair (N,N,c_z): L(z) + L(z)^T, (N,N,64).
+        """Upstream's DistogramHead on the host trunk pair (N,N,c_z): L(z) + L(z)^T, (N,N,n_bins).
         It reads the trunk and feeds nothing back, so no coordinate depends on it."""
         import torch.nn.functional as F
         d = F.linear(z_trunk.float(), self._w["distogram_head.linear.weight"].float(),
@@ -3731,14 +4013,18 @@ class Protenix:
     @_under_size_levers
     def fold(self, feats, *, n_step=200, n_sample=1, seed=None, progress_fn=None,
              return_confidence=False, n_cycles=None, trace=False,
-             max_parallel_samples=None, gamma0=None, step_scale=None, return_logits=False, draws=None):
+             max_parallel_samples=None, gamma0=None, step_scale=None, return_logits=False, draws=None,
+             confidence_later=False):
         """Run the full pipeline. feats: model-ready tensor dict. n_cycles = trunk recycling
         iterations (default 10, protenix-v2's spec; fewer trades accuracy for speed). Returns
         coords (n_sample, N, 3) host tensor; if return_confidence, returns (coords, conf) where
         conf is a dict {plddt (mean, float), plddt_atom (N_atom,), pae (N,N), pde (N,N),
         ptm, iptm} for n_sample==1, or a list of such dicts (one per sample) for n_sample>1.
         return_logits adds pae_logits / pde_logits / plddt_logits and contact_probs to each conf
-        (`_confidences`), the input of the upstream output layout. draws: one iterator of upstream
+        (`_confidences`), the input of the upstream output layout. confidence_later: conf comes back as
+        a zero-argument callable instead. The fold returns when the last sample is read off the chip,
+        and the callable waits for the host lane's post-processing, so a caller that finishes on
+        another thread can start the next fold meanwhile. draws: one iterator of upstream
         sampler draws per sample (`edm_sample`), for grading against an upstream trajectory.
         trace=True replays a captured ttnn trace of the denoise stream (lossless; faster on
         dispatch-bound diffusion, e.g. -22% warm at L256). Requires the device to have been
@@ -3829,9 +4115,16 @@ class Protenix:
             # report pTM/ipTM/pLDDT per sample. n_sample==1 returns a single dict
             # (back-compat); n_sample>1 returns a list aligned with coords.
             confs = self._confidences(s_inputs, s_trunk, z_trunk, z_base, list(coords), feats,
-                                      keep_logits=return_logits)
-            return coords, (confs[0] if n_sample == 1 else confs)
+                                      keep_logits=return_logits, later=confidence_later)
+            return coords, _conf_shape(confs, n_sample)
         return coords
+
+
+def _conf_shape(confs, n_sample):
+    """`fold`'s confidence return: one dict for a single sample, else the list. `confs` is the list, or with
+    confidence_later the callable giving it, and then so is the result."""
+    one = lambda c: c[0] if n_sample == 1 else c
+    return (lambda: one(confs())) if callable(confs) else one(confs)
 
 
 def msa_cycle_rows(msa, n_cycles, depth, generator):
@@ -3900,6 +4193,27 @@ def trunk_recycles(state_dict):
     if any(k.startswith("pairformer_stack.adapters.") for k in state_dict):
         return 20
     return 4 if n_blocks(state_dict, "template_embedder.pairformer_stack") == 0 else 10
+
+
+def constraint_pair_term(embedder, feat, pad):
+    """(1, N + pad, N + pad, c_z) fp32 host term for z_init from feat["constraint_feature.distance"], or None.
+
+    OpenDDE v2's distance constraint: upstream adds constraint_embedder(distance) to z_init beside relpos
+    and token_bond, before the first recycle. One (N, N, 5) x (5, c_z) product per fold, so it is built
+    on the host lane in fp32; padded rows and columns get 0, an additive no-op. A distance feature on a
+    checkpoint without the embedder is refused, as upstream refuses it on opendde_v1.
+    """
+    dist = feat.get("constraint_feature.distance")
+    if dist is None:
+        return None
+    if embedder is None:
+        raise RuntimeError("distance_constraint needs a checkpoint with a constraint embedder "
+                           "(--model opendde-v2); this one has none")
+    import torch.nn.functional as F
+    z = embedder(dist)
+    if pad:
+        z = F.pad(z, (0, 0, 0, pad, 0, pad))
+    return z.unsqueeze(0)
 
 
 def unique_slots(xs):
@@ -3971,10 +4285,12 @@ class Trunk(_KeyedWeights):
         # confidence head reads the small channels' per-token part, which a bf16 store erases. One-width trunks keep
         # the bf16 track they shipped with; on them fp32 cost 12-21 % a call at the perf gate's sizes
         # (state/mol1/evidence/confperf/ROOT.md).
-        self.PF = Pairformer(nb_pf, self.TRI_HEAD_DIM, pf_heads, 384 // 16, 16, True, comb,
+        self.C_S = self._w["linear_no_bias_sinit.weight"].shape[0]  # single width off the weights
+        self.PF = Pairformer(nb_pf, self.TRI_HEAD_DIM, pf_heads, self.C_S // 16, 16, True, comb,
                              compute_kernel_config, gated_move=gated_move,
                              s_fp32=len(self._pair_widths(model_state_dict)) > 1,
-                             accurate_softmax=accurate_softmax_site(f"{softmax_scope}.trunk", default=True))
+                             accurate_softmax=accurate_softmax_site(f"{softmax_scope}.trunk", default=True),
+                             tri_att_sdpa_hifi=triatt_sdpa_hifi_site(f"{softmax_scope}.trunk"))
         # Template embedder: pair-only PairformerLayers, count from the weights. Protenix-v2
         # has 2. Every PXDesign-pinned Protenix variant ships a template embedder that is only
         # its five projections (layernorm_v, layernorm_z, linear_no_bias_{a,u,z}) with NO
@@ -3986,7 +4302,8 @@ class Trunk(_KeyedWeights):
                     PW.remap_msa_pair_stack({k[len(f"template_embedder.pairformer_stack.blocks.{b}."):]: v
                                              for k, v in self._w.items()
                                              if k.startswith(f"template_embedder.pairformer_stack.blocks.{b}.")}),
-                    compute_kernel_config, gated_move=gated_move) for b in range(nb_tpl)]
+                    compute_kernel_config, gated_move=gated_move,
+                    tri_att_sdpa_hifi=triatt_sdpa_hifi_site(f"{softmax_scope}.template")) for b in range(nb_tpl)]
         # Noisy structure embedder: `protenix_mini_tmpl_v0.5.0` and nothing else on this
         # branch. It is the entire difference between `mini_tmpl` and `mini_default` -- eleven
         # tensors, same 1612 elsewhere -- and it is what the "tmpl" in the name means: the
@@ -4020,7 +4337,8 @@ class Trunk(_KeyedWeights):
                                    scale_bias=True)
             pl = PairformerLayer(self.TRI_HEAD_DIM, n_tri_heads, None, None, False,
                                  PW.remap_msa_pair_stack(sub(P + "pair_stack.")),
-                                 compute_kernel_config, gated_move=gated_move)
+                                 compute_kernel_config, gated_move=gated_move,
+                                 tri_att_sdpa_hifi=triatt_sdpa_hifi_site(f"{softmax_scope}.msa"))
             has = any(k.startswith(P + "msa_stack.") for k in self._w)
             pwa = tm = None
             if has:
@@ -4311,8 +4629,14 @@ class Trunk(_KeyedWeights):
         relp_g = (self.trunk_input.relp_index(relp)
                   if _T.lever("relp_gather") and getattr(self.trunk_input, "dtype", ttnn.bfloat16) == ttnn.bfloat16
                   else None)
+        # OpenDDE v2's distance constraint: upstream adds constraint_embedder(distance) to z_init beside
+        # relpos and token_bond, before the first recycle. One (N, N, 5) x (5, c_z) product per fold,
+        # so it is built here on the host lane in fp32; padded rows get 0, an additive no-op.
+        z_constraint = constraint_pair_term(getattr(self, "constraint", None), feat, pad)
+        if z_constraint is not None:
+            z_constraint = self._host_cast(z_constraint)
         return dict(N=N, pad=pad, feat=feat, relp=self._host_cast(relp), relp_g=relp_g,
-                    token_bonds=self._host_cast(token_bonds),
+                    token_bonds=self._host_cast(token_bonds), z_constraint=z_constraint,
                     pm_pad=pm_pad, at_pad=at_pad, nt=nt, tslot=tslot,
                     te_at=[self._host_cast(t.unsqueeze(0)) for t in te_at], ms=ms)
 
@@ -4328,7 +4652,7 @@ class Trunk(_KeyedWeights):
         `host` is `host_inputs` of the
         same feat, relp and token_bonds, already built (fold() builds it on the host lane while
         the chip runs the input embedder); None builds it here. Returns
-        (s_trunk (N,384), z_trunk (1,N,N,256)) as ttnn tensors."""
+        (s_trunk (N,c_s), z_trunk (1,N,N,c_z)) as ttnn tensors."""
         import torch
         import torch.nn.functional as F
         n_real = s_inputs.shape[0]
@@ -4343,6 +4667,13 @@ class Trunk(_KeyedWeights):
         s_init, z_init = self.trunk_input(self._up(s_inputs),
                                           relp_g if relp_g is not None else self._up(host["relp"]),
                                           self._up(host["token_bonds"]))
+        z_constraint = host.pop("z_constraint", None)
+        if z_constraint is not None:
+            zc = self._up(z_constraint)
+            if tuple(zc.shape) != tuple(z_init.shape):
+                zc = ttnn.reshape(zc, z_init.shape)
+            z_init = ttnn.add(z_init, zc)
+            ttnn.deallocate(zc)
         # te_at is cycle-invariant: upload + project it once here instead of re-uploading
         # ~57 MB x nt on every recycle cycle inside _template. Per-fold local on purpose:
         # N varies between targets, so never cache this on self.
@@ -4464,8 +4795,8 @@ class Trunk(_KeyedWeights):
                 del m_feat, rows
             sc = self._lin(self._ln(s, "layernorm_s.weight", "layernorm_s.bias"), "linear_no_bias_s.weight")
             s = ttnn.add(s_init, sc, dtype=ttnn.float32)
-            s, z3 = self.PF(ttnn.reshape(s, (1, N, 384)), z3, pmask_tt, attn_tt, attn_tt)
-            s = ttnn.reshape(s, (N, 384))
+            s, z3 = self.PF(ttnn.reshape(s, (1, N, self.C_S)), z3, pmask_tt, attn_tt, attn_tt)
+            s = ttnn.reshape(s, (N, self.C_S))
             # The one region cycle 0's MSA taps did not cover: the s update and the trunk-level
             # Pairformer. Cheap to tap every cycle -- z3 is ~62 MB here, not m_feat's ~0.7 GiB --
             # so this both tests cycle 0 and, if cycle 0 matches, names the first cycle that does not.

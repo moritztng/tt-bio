@@ -6,7 +6,9 @@
 // with DEST reused as srcA (the trimul_tail_res idiom). Same function as `ttnn.addcmul(x, y, z)`;
 // the product is truncated to x's format on its way back into srcA, so it is not bit-exact with it.
 // ADDCMUL_SFPU (fp32 operands): the FPU reads fp32 at tf32, so the three tiles are unpacked to DEST at
-// fp32 and multiplied and added on the SFPU, one tile at a time, as ttnn's fp32 binary ops do.
+// fp32 and multiplied and added on the SFPU, one tile at a time, as ttnn's fp32 binary ops do. z may be
+// bfloat16 there (a bf16 projection read beside fp32 x and y): it goes to DEST through SrcA, which holds
+// bf16 exactly, so DEST sees the same fp32 value a typecast would give.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -14,6 +16,7 @@
 #include "api/compute/eltwise_binary.h"
 #ifdef ADDCMUL_SFPU
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #endif
 
@@ -32,11 +35,12 @@ void kernel_main() {
 #ifdef ADDCMUL_SFPU
         for (uint32_t j = 0; j < n; ++j) {
             tile_regs_acquire();
-            copy_tile_to_dst_init_short(cb_x);
+            // `_with_dt` reconfigures the unpacker only where the formats differ (a bf16 z).
+            copy_tile_to_dst_init_short_with_dt(cb_z, cb_x);
             copy_tile(cb_x, j, 0);
-            copy_tile_to_dst_init_short(cb_y);
+            copy_tile_to_dst_init_short_with_dt(cb_x, cb_y);
             copy_tile(cb_y, j, 1);
-            copy_tile_to_dst_init_short(cb_z);
+            copy_tile_to_dst_init_short_with_dt(cb_y, cb_z);
             copy_tile(cb_z, j, 2);
             mul_binary_tile_init();
             mul_binary_tile(1, 2, 1);

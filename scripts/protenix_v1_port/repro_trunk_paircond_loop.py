@@ -81,7 +81,7 @@ def _work(target, iters):
         t0 = time.time()
         try:
             if full:
-                # REPRO_REFEAT=1: rebuild feats every iteration, as _predict_protenix_one does
+                # REPRO_REFEAT=1: rebuild feats every iteration, as _fold_protenix does
                 # per job. The worker therefore uploads FRESHLY allocated host buffers each
                 # fold while this loop otherwise re-uploads one long-lived dict.
                 if _os.environ.get("REPRO_REFEAT") == "1":

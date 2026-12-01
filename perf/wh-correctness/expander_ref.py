@@ -4,7 +4,8 @@ The expander is a pure function of (ifd, s_inputs_res, s_res, z_res) and the rou
 it can be graded without paying for a trunk run. Everything host-side (_pair_features_rows) is
 shared with the reference on purpose: what is under test is the device path.
 
-Usage:  python -m perf.wh-correctness.expander_ref <fasta>   (or run the file directly)
+Usage:  python -m perf.wh-correctness.expander_ref <fasta> [checkpoint]   (or run the file directly)
+Widths come off the checkpoint (opendde.pt when none is given).
 """
 import sys
 import torch
@@ -19,7 +20,7 @@ def build_ifd(seq):
 
 def host_reference(exp, ifd, s_inputs_res, s_res, z_res):
     """Everything the device expander computes, in torch fp32."""
-    w = exp._w
+    w = {k: v.float() for k, v in exp._w.items()}  # fp32 reference, whatever the checkpoint dtype
     parent = ifd["parent_residue_idx"].long()
     role = ifd["subtoken_role_id"].long()
     Ns = role.shape[0]
@@ -89,7 +90,7 @@ def report(name, dev, ref):
 def main():
     import ttnn
     from tt_bio.tenstorrent import get_device
-    from tt_bio.opendde import StructuralTokenExpander, OPENDDE_CONFIG, load_opendde_checkpoint, route_opendde_weights
+    from tt_bio.opendde import StructuralTokenExpander, load_opendde_checkpoint, opendde_config, route_opendde_weights
 
     fasta = sys.argv[1] if len(sys.argv) > 1 else "state/cdk2_128.fasta"
     seq = "".join(l.strip() for l in open(fasta) if not l.startswith(">"))
@@ -102,8 +103,8 @@ def main():
     dev = get_device()
     ckc = ttnn.init_device_compute_kernel_config(
         dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True)
-    routed = route_opendde_weights(load_opendde_checkpoint())
-    C = OPENDDE_CONFIG
+    sd = load_opendde_checkpoint(sys.argv[2] if len(sys.argv) > 2 else None)
+    routed, C = route_opendde_weights(sd), opendde_config(sd)
     exp = StructuralTokenExpander(routed["expander"], ckc, c_s=C["c_s"], c_z=C["c_z"],
                                   c_s_inputs=C["c_s_inputs"], n_roles=C["n_roles"],
                                   pair_chunk_size=C["pair_chunk_size"])

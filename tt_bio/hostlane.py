@@ -11,6 +11,7 @@ constructor) does not, so uploads stay on the main thread.
 One worker, so jobs run in submission order. Set TT_BIO_HOST_LANE=0 to run every job inline
 at submit time, which is the same arithmetic in the old order.
 """
+import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 
 from .envflags import env_flag
@@ -51,6 +52,24 @@ def to_torch(host, then=None):
     the host half of ``ttnn.to_torch``. Returns a Future of ``then(torch tensor)``."""
     import torch
     return submit(lambda: (then or (lambda x: x))(torch.Tensor(host.to_torch())))
+
+
+def beside(fn, switch_s=2e-5):
+    """``fn`` wrapped for a thread that works beside a main thread dispatching the next fold.
+
+    Every torch op drops the GIL and has to win it back from the dispatch, which hands it over only
+    after one switch interval (5 ms) and then takes it straight back: a fold's finish, 0.8 s of
+    host work in a few thousand small ops, landed about 40 s after its fold, at the end of the
+    next trunk. With a short interval the wait is the rest of the dispatch's current call instead.
+    The interval is the interpreter's, so it is shortened only while ``fn`` runs."""
+    def run(*args, **kwargs):
+        old = sys.getswitchinterval()
+        sys.setswitchinterval(switch_s)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            sys.setswitchinterval(old)
+    return run
 
 
 def done(value):

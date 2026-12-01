@@ -6,7 +6,7 @@
 // round-to-nearest-even of DST to bf16 ahead of a pack.
 #pragma once
 
-#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(WS_PACK_SILU) || defined(T1_PSIG) || defined(T2_PSIG)))
+#if defined(TRISC_MATH) || (defined(TRISC_PACK) && (defined(WS_PACK_SILU) || defined(T1_PSIG) || defined(T2_PSIG) || defined(TAIL_PG) || defined(GATE_PACK_THREAD)))
 #include "llk_math_eltwise_unary_sfpu_params.h"
 #include "sfpi.h"
 
@@ -122,7 +122,7 @@ inline void _round_bf16_rne_() {
 }
 }  // namespace sfpu
 }  // namespace ckernel
-#endif  // TRISC_MATH, or TRISC_PACK under WS_PACK_SILU / T1_PSIG / T2_PSIG
+#endif  // TRISC_MATH, or TRISC_PACK under WS_PACK_SILU / T1_PSIG / T2_PSIG / TAIL_PG
 
 // V is the kernels' SIGPOLY compile-time arg: 1 the degree-8 polynomial, 2 the degree-6 one.
 template <uint32_t V = 1>
@@ -143,7 +143,7 @@ ALWI void silu_poly6_tile(uint32_t idst) { silu_poly_v_tile<2>(idst); }
 
 // silu_poly_v_tile issued by the packer thread, on the dest half the packer holds; the caller points the SFPU at that
 // half first (pair_swiglu_ws's WS_PACK_SILU, as kernels/fc12g). Same instructions on the same values: bit-identical.
-#if defined(WS_PACK_SILU) || defined(T1_PSIG) || defined(T2_PSIG)
+#if defined(WS_PACK_SILU) || defined(T1_PSIG) || defined(T2_PSIG) || defined(TAIL_PG) || defined(GATE_PACK_THREAD)
 template <uint32_t V = 1>
 ALWI void sigmoid_poly_tile_pack(uint32_t idst) {
     PACK((ckernel::sfpu::_sig_init_<V>()));
@@ -159,11 +159,49 @@ ALWI void gate_poly_tile_pack(uint32_t ip) {
         []() __attribute__((always_inline)) { ckernel::sfpu::_sig_rows_<V, true, GAP * 32>(); }, ip, (int)VectorMode::RC)));
 }
 
+// Same as gate_poly_tile_pack without _llk_math_eltwise_unary_sfpu_start_'s STALLWAIT(STALL_SFPU, MATH),
+// which serializes TRISC_PACK SFPU behind TRISC_MATH FPU on the opposite DST half. Caller must have already
+// waited on MATH_PACK with STALL_SFPU | STALL_CFG before invoking.
+#if defined(TRISC_PACK) && defined(GATE_PACK_THREAD)
+namespace ckernel {
+namespace sfpu {
+template <uint32_t V, uint32_t GAP>
+ALWI void _gate_poly_pack_nostall_(uint32_t ip) {
+    _sig_init_<V>();
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+#pragma GCC unroll 0
+    for (int face = 0; face < 4; face++) {
+        _sig_rows_<V, true, GAP * 32>();
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+    }
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    math::clear_dst_reg_addr();
+}
+}  // namespace sfpu
+}  // namespace ckernel
+#endif
+
+#ifdef GATE_PACK_THREAD
+template <uint32_t V, uint32_t GAP>
+ALWI void gate_poly_tile_pack_nostall(uint32_t ip) {
+    PACK((ckernel::sfpu::_gate_poly_pack_nostall_<V, GAP>(ip)));
+}
+#endif
+
 template <uint32_t V = 2>
 ALWI void silu_poly_v_tile_pack(uint32_t idst) {
     PACK((ckernel::sfpu::_sig_init_<V>()));
     PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_sig_rows_<V, true>(); }, idst, (int)VectorMode::RC)));
+}
+#endif
+#ifdef TAIL_PG
+// round_bf16_rne_tile issued by the packer thread on the dest half it holds (triatt_tail's TAIL_PG).
+ALWI void round_bf16_rne_tile_pack(uint32_t idst) {
+    PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
+        []() __attribute__((always_inline)) { ckernel::sfpu::_round_bf16_rne_(); }, idst, (int)VectorMode::RC)));
 }
 #endif
 

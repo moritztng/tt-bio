@@ -71,8 +71,13 @@ def _drive_loop(monkeypatch, url, *, on_predict, load=_stub_load):
     installs is the one that fires, and restore the suite's handlers afterwards."""
     monkeypatch.delenv("TT_BIO_PARENT_PID", raising=False)
     monkeypatch.setattr(W._WorkerState, "load_model", load)
-    monkeypatch.setattr(W._WorkerState, "predict_one",
-                        lambda self, path, cfg: on_predict())
+    # The loop folds through fold_one, whose return value is the host-only finish; the
+    # stub runs on_predict inside the fold, where the real signal landed.
+    def fold_one(self, path, cfg):
+        result = on_predict()
+        return lambda: result
+
+    monkeypatch.setattr(W._WorkerState, "fold_one", fold_one)
     # Neither belongs in a host test: one downloads weights, one is a heavy import.
     monkeypatch.setattr(W, "_ensure_local_artifacts", lambda cfg: None)
     monkeypatch.setattr("tt_bio.esmfold2.set_progress", lambda pfn: None, raising=False)
@@ -136,7 +141,7 @@ def test_a_signal_between_leases_is_still_a_clean_stop(monkeypatch):
         try:
             # No run exists, so the worker is between leases. Signal it from inside
             # the lease call itself rather than from a timer, so there is no race.
-            def signal_instead_of_leasing(self, worker, batch_size, wait=0.0):
+            def signal_instead_of_leasing(self, worker, batch_size, **kw):
                 signal.raise_signal(signal.SIGINT)
                 raise AssertionError("the handler did not raise")
 
@@ -173,11 +178,11 @@ def test_each_job_reports_the_lease_it_held_before_its_clock(monkeypatch):
                          for i in (1, 2)]})["run_id"]
             real_lease, leases = ControllerClient.lease, []
 
-            def lease_twice_then_stop(self, worker, batch_size, wait=0.0):
+            def lease_twice_then_stop(self, worker, batch_size, **kw):
                 leases.append(1)
                 if len(leases) > 2:
                     signal.raise_signal(signal.SIGINT)
-                return real_lease(self, worker, batch_size=batch_size)
+                return real_lease(self, worker, batch_size=batch_size, **kw)
 
             monkeypatch.setattr(ControllerClient, "lease", lease_twice_then_stop)
             _drive_loop(monkeypatch, url, load=slow_load, on_predict=lambda: (

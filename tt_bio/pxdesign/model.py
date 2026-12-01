@@ -97,6 +97,7 @@ class ProtenixDesign(Protenix):
         resolved_fp32 = (env_flag("PROTENIX_DIFFUSION_FP32_DEVICE", True)
                          if diffusion_fp32 is None else diffusion_fp32)
         self._fast = _TT._FAST_MODE
+        self.distogram_grid = None   # Protenix.__init__ state read by the inherited full-data path
         _TT.set_fast_mode(False)     # --fast is a trunk lever, and there is no trunk here
         # The diffusion module is Protenix's, so it builds and samples under the family's
         # normal lever set, plus WH_DESIGN_LEVERS on Wormhole (`levers` / TT_BIO_LEVERS

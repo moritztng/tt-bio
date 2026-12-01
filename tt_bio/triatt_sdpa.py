@@ -52,11 +52,10 @@ from . import sdpa_generic as SG
 from .mm_generic import fast_dtypes_ok
 from .envflags import env_flag, env_int
 
-# Five files, not the fifteen the stock kernel directory holds. Three carry our edits:
-# `compute/sdpa.cpp`, `compute/compute_common.hpp`, `dataflow/reader_interleaved.cpp`. The other
-# two, `compute/compute_streaming.hpp` and `dataflow/dataflow_common.hpp`, are byte-identical to
-# the wheel and stay only because those two entry points include them by bare name, which the
-# kernel compiler resolves against the directory the including kernel lives in. The rest of the
+# Five files, not the fifteen the stock kernel directory holds. Four carry our edits:
+# `compute/sdpa.cpp`, `compute/compute_common.hpp`, `compute/compute_streaming.hpp`,
+# `dataflow/reader_interleaved.cpp`. `dataflow/dataflow_common.hpp` stays byte-identical to the
+# wheel because the reader includes it by bare name. The rest of the
 # original copy -- the joint and ring-joint kernels with their headers, and
 # `dataflow/writer_interleaved.cpp`, since `sdpa_generic.sdpa` takes the writer from the wheel --
 # was reachable from nothing and was deleted.
@@ -179,6 +178,68 @@ if _ABLATE:
 # INSTRUMENT: `TT_BIO_TRIATT_ZONES=1` compiles per-stage device-profiler zones into the standard loop
 # (TA_QK, TA_MAX, TA_SUBEXP, TA_PV, TA_CORR). Values are unchanged; read them under a profiler build.
 _ZONES = bool(os.environ.get("TT_BIO_TRIATT_ZONES"))
+
+# PROBE, never a shipped knob (perf/opendde_v2/wcsdpa/ab.py arm `pvdst=_PV_DST:1`): the P @ V stage takes its
+# P tile from DST (MOVD2B into SrcB) instead of from the unpacker. Bit-identical to the stock stage by
+# construction and several times slower; it exists to prove the data path a fused one-pass softmax needs.
+_PV_DST = env_int("TT_BIO_TRIATT_PV_DST", 0)
+
+# LEVER under A/B, off until it is measured (perf/opendde_v2/wcsdpa/ab.py arm `seedb=_SEED_SRCB:1`): the QK^T mask
+# seed goes through SrcB with no per-subblock re-init (compute_common.hpp QK_SEED_SRCB). Bit-identical by
+# construction; only taken when the mask shares Q's data format, since it rides the matmul's SrcB unpack config.
+# Value 2 (arm `s2=_SEED_SRCB:2`) issues a tile's 16 moves from the replay buffer instead of pushing them one by one.
+# Value 3 (arm `s4=_SEED_SRCB:3`) steps the mask tiles of a subblock row inside the Tensix, one TRISC round trip
+# a row instead of one a tile; value 4 is 2 and 3 together.
+_SEED_SRCB = env_int("TT_BIO_TRIATT_SEED_SRCB", 0)
+
+# PROBE, never a shipped knob (ab.py arm `subpt=_SUBEXP_PT:1`): the SUBEXP stage's exponential issued by the
+# pack thread instead of the math thread. Asks one thing: is it bit-identical to the stock stage.
+_SUBEXP_PT = env_int("TT_BIO_TRIATT_SUBEXP_PT", 0)
+
+# LEVER under A/B, off until it is measured (ab.py arm `qbuf=_Q_BUF2:1`): the Q circular buffer holds two chunks
+# even when a core has one q chunk per (row, head), so the reader fetches the next Q under this iteration's
+# compute (sdpa_generic.Q_BUFFER_FLOOR). Dataflow only, bit-identical; costs one q chunk of L1 a core.
+_Q_BUF2 = env_int("TT_BIO_TRIATT_Q_BUF2", 0)
+
+# LEVER under A/B, off until it is measured (ab.py arm `xs=_SUBEXP_SPLIT:2`): the pack thread issues the SUBEXP
+# exponential for the last N tiles of each 8-tile group, under the math thread's subtraction of the next group
+# (compute_common.hpp SUBEXP_SPLIT). Bit-identical by construction; 2 balances the two threads at 1024.
+_SUBEXP_SPLIT = env_int("TT_BIO_TRIATT_SUBEXP_SPLIT", 0)
+
+# Lever `triatt_stream` (= value 8, the fastest measured; or `TT_BIO_TRIATT_STREAMING` / ab.py arm
+# `st8=_STREAMING:8`), off until a fold grade names it, not torch.equal: Blackhole streaming compute with
+# persistent-mask SrcB seeding, row-pipelined QK/SUBEXP overlap, full-row PV overlap in Phase 2 and batched fused
+# normalization (compute_streaming.hpp `sdpa_triatt_streaming`). Value 2 adds `mm_no_mop_reinit_after_sub` and
+# `reduce_trigger` (when kt_blocks >= 4). Values 3/4 (STX) split 3/4 of the 8 exponentials onto TRISC_MATH.
+# Values 5/6/7 drop PACK's L1-acc sum packs (FPU P@col_identity in Phase 3) with 0/2/1 math-thread exps and fast
+# Q/K/V reads. Values 8/9/10 take the row sums by ELWADD into DST instead (8 = no math-thread exp). Values 11/12
+# run the exponential on the pack thread without the per-tile SFPU stall: measured no faster than 8.
+# Combines with `_SEED_SRCB` (defaults to 1) and `_FAST_READ`.
+_STREAMING = env_int("TT_BIO_TRIATT_STREAMING", 0)
+_FAST_READ = env_int("TT_BIO_TRIATT_FAST_READ", 0)
+# Lever `triatt_pack_grid` (or `TT_BIO_TRIATT_PACK_GRID=1` / ab.py arm `pg=_PACK_GRID:1`), Blackhole, off until a
+# fold set names it: the (head, batch) work units are laid linearly over `cores // q_pf` K/V chains
+# (`TRIATT_LINEAR_WORK`) instead of a fixed 16-head split. The 14 cores the head split leaves idle on p300c work
+# (96 -> 108/110), and 1024 serves q256 unpadded on 27 x 4 cores where it served a padded q192. A core reloads
+# cb_mask_in when its range crosses a head. torch.equal to the head split at 256/512/1024 (module A/B a0ec00a837,
+# qb2: 1024 42.88 -> 34.69 ms, 512 5.116 -> 4.676, 256 0.7706 -> 0.7167).
+_PACK_GRID = env_flag("TT_BIO_TRIATT_PACK_GRID", False)
+# Beside the pack grid the streaming kernel serves from this many key tiles up, the sizes where the pair is measured
+# to beat either lever alone (size sweep 4f9b155f9, qb2 c1: -7.0 % at 320, -5.1 % at 384, -7.5 % at 448, -8.9 % at
+# 512 against the better single; a0ec00a837: -30.2 % against the stock kernel at 1024). At 256 the pair is +13 %
+# while each alone is -7 %: either one already moves q, k, v and the output at ~380 GB/s there, which reads as the
+# DRAM rate limit (not verified), so the second has nothing left to take. 288 is not measured and stays below the
+# bound, where the pack grid serves alone.
+_STREAM_PACK_MIN_KT = 10
+
+
+def pack_grid() -> bool:
+    from .tenstorrent import lever
+    return bool(_PACK_GRID or lever("triatt_pack_grid"))
+
+
+def stream_beside_pack_grid(k_tiles: int) -> bool:
+    return k_tiles >= _STREAM_PACK_MIN_KT
 
 _FIDELITY = {"LoFi": ttnn.MathFidelity.LoFi, "HiFi2": ttnn.MathFidelity.HiFi2,
              "HiFi4": ttnn.MathFidelity.HiFi4}
@@ -406,7 +467,6 @@ SPLIT_Q_ITER_ROWS = {"wormhole": 0, "blackhole": 80}
 SPLIT_Q_STATS = [0, 0]   # (served, offered and declined)
 
 
-@lru_cache(maxsize=None)
 def split_q_chunk(seq: int, heads: int, head_dim: int, cores: int, k_chunk: int, mask_dtype,
                   dividing: tuple, iter_rows: int = 0, margin: float = 0.12) -> int:
     """A padded q chunk for `sdpa(..., padded_mask=True)` at `k_chunk`, or 0 for the dividing ladder.
@@ -416,11 +476,33 @@ def split_q_chunk(seq: int, heads: int, head_dim: int, cores: int, k_chunk: int,
     and one wins only if `per_core_cost` puts it `margin` under that pick (SPLIT_Q_MARGIN). Within the cap only:
     above it `q_parallel_factor` gives no split and the large-S route ranks its own pairs. `iter_rows` is the
     fixed cost of one (batch row, q chunk) iteration in q rows on top of the model's own (SPLIT_Q_ITER_ROWS)."""
+    return _split_q_chunk(seq, heads, head_dim, cores, k_chunk, mask_dtype, dividing, iter_rows, margin,
+                          pack_grid())
+
+
+@lru_cache(maxsize=None)
+def _split_q_chunk(seq: int, heads: int, head_dim: int, cores: int, k_chunk: int, mask_dtype,
+                   dividing: tuple, iter_rows: int = 0, margin: float = 0.12, pack_grid: bool = False) -> int:
     if not SPLIT_Q or seq > _Q_SPLIT_MAX_S or seq % k_chunk:
         return 0
     dts = {} if mask_dtype is None else {f"{o}_dtype": mask_dtype for o in ("q", "k", "v", "mask", "out")}
 
     def cost(qc):
+        if pack_grid:
+            q_pf = -(-seq // qc)
+            if q_pf > cores:
+                return None
+            p = SG.plan_for_shape(seq, heads, head_dim, qc, k_chunk, grid=(cores, 1),
+                                  split=(1, 1, q_pf), dtype=mask_dtype)
+            if p["q_per_core"] != 1:
+                return None
+            if not SG.cb_fits_l1(p, mask_cb_tiles=p["k_num_chunks"] * p["Sq_chunk_t"] * p["Sk_chunk_t"], one_k_trim=True,
+                                 **dts):
+                return None
+            chains = cores // q_pf
+            iters = -(-(seq * heads) // chains)
+            kv = p["k_num_chunks"] * k_chunk
+            return iters * (qc * (2 * kv + p["k_num_chunks"] - 1) + 2 * kv + iter_rows * 2 * kv)
         q_pf = q_parallel_factor(seq, heads, qc, cores)
         p = SG.plan_for_shape(seq, heads, head_dim, qc, k_chunk, grid=(cores, 1),
                               split=(max(cores // (heads * q_pf), 1), heads, q_pf), dtype=mask_dtype)
@@ -435,9 +517,13 @@ def split_q_chunk(seq: int, heads: int, head_dim: int, cores: int, k_chunk: int,
     base = next((c for c in (cost(qc) for qc in dividing if seq % qc == 0) if c is not None), None)
     if base is None:
         return 0
-    pads = {-(-seq // (n * SG.TILE)) * SG.TILE for n in range(2, cores // heads + 1)}
+    max_n = min(cores, -(-seq // (4 * SG.TILE))) if pack_grid else (cores // heads)
+    pads = {-(-seq // (n * SG.TILE)) * SG.TILE for n in range(2, max_n + 1)}
     best = min(((c, qc) for qc in pads if seq % qc and (c := cost(qc)) is not None), default=None)
     return best[1] if best and best[0] < (1 - margin) * base else 0
+
+
+split_q_chunk.cache_clear = _split_q_chunk.cache_clear
 
 
 # The gate multiply folded into this kernel's pack stage. `gate_and_project` runs
@@ -509,8 +595,17 @@ def _out_dtype(q):
 KV_CHAIN = {"wormhole": False, "blackhole": True}
 
 
+def head_boxes(B: int, q_num: int, split: tuple, h0: int) -> tuple:
+    """`sdpa_generic` boxes for the factored `split = (batch_pf, nh_pf, q_pf)` with the heads moved to
+    h0..h0+nh_pf: the per-core work of a call on those heads alone, addressed in the full tensors."""
+    batch_pf, nh_pf, q_pf = split
+    bpc, q_pc = -(-B // batch_pf), -(-q_num // q_pf)
+    return tuple((b, min(b + bpc, B), h0 + h, h0 + h + 1, j * q_pc, min((j + 1) * q_pc, q_num))
+                 for b in range(0, B, bpc) for h in range(nh_pf) for j in range(q_pf))
+
+
 def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_factor=2,
-         q_split_cap: int = -1, gate=None, padded_mask: bool = False, rows=None):
+         q_split_cap: int = -1, gate=None, padded_mask: bool = False, rows=None, heads=None, out=None):
     """The fold's SDPA with the mask read once per head, or `None` to leave the call alone.
 
     `rows` is the real sequence length when q, k and v are head-pitched `[B, H, rows + 32, 32]`
@@ -526,7 +621,12 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     `padded_mask` admits a q or k chunk that does not divide the sequence: the persistent-mask
     reader fills the padded tiles with -inf exactly as the per-chunk read does. Taken from
     `fused_pairs(..., padded=True)` at lengths with no dividing pair, and by the LPX prototype.
+
+    `heads=(h0, h1)` runs heads h0..h1-1 only, writing their rows of `out` (allocated here when None) and
+    leaving the rest alone: `_tri_att_head_groups` calls it once per group where all heads at once need
+    more cores than the grid has. Each core still holds one head and one q chunk, as the hoisted fill needs.
     """
+    SG.Q_BUFFER_FLOOR = 2 if _Q_BUF2 else 1   # read by SG.plan, for the L1 fit check and the build alike
     from . import ops
     if ops.taping():
         return None   # generic_op has no backward; the stock fused SDPA verb is taped
@@ -566,9 +666,12 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         return _reject("q_chunk_over_l1", shape)
     if pm_key in _PM_OVER_L1:
         return _reject("pm_over_l1", shape)
-    H = shape[1]
+    h0, h1 = heads or (0, shape[1])
+    H = h1 - h0
     cores = grid[0] * grid[1]
-    if cores // H < 1:
+    qnc = -(-shape[2] // q_chunk)
+    use_linear = bool(pack_grid() and not is_wormhole() and gate is None and heads is None and qnc <= cores)
+    if not use_linear and cores // H < 1:
         return _reject("grid_too_small", shape)
     # One q chunk per core is a precondition of the hoisted fill, and `q_pf = 1` hands a core every
     # q chunk there is. That is free while the widest q_chunk spans the sequence, which is true up to
@@ -576,24 +679,41 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     # gate then declines the whole fold (0 of 2424 calls served at 768, 0 of 2528 at 1024, all
     # `fill_preconditions`, all on this one term). Give the q chunks their own factor instead. Tiles
     # per core are unchanged: the batch factor shrinks by exactly the amount the q factor grows.
-    q_pf = q_parallel_factor(shape[2], H, q_chunk, cores, cap=q_split_cap)
-    split = (cores // (H * q_pf), H, q_pf)
+    if use_linear:
+        q_pf = qnc
+        split = (1, 1, q_pf)
+        boxes = None
+    else:
+        q_pf = q_parallel_factor(shape[2], H, q_chunk, cores, cap=q_split_cap)
+        split = (cores // (H * q_pf), H, q_pf)
+        boxes = None if heads is None else head_boxes(shape[0], qnc, split, h0)
 
     dev = q.device()
     # The destination follows the operands rather than being pinned to bf16: the CB page sizes
     # come from `tile_bytes(out.dtype)` and the writer takes its tile bytes from the CB, so a
     # narrower destination is a page-size change and not a kernel change. Byte-identical while the
     # gate above only admits bf16 operands.
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape(shape), OUT_DTYPE or _out_dtype(q), ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    own_out = out is None
+    if own_out:
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(shape), OUT_DTYPE or _out_dtype(q), ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+
+    def drop():
+        # a declined call frees only an output it allocated; a caller's `out` keeps its other heads
+        if own_out:
+            ttnn.deallocate(out)
     # The op's own default compute kernel config, not the trunk's -- see perf/triatt_fused/s4_gate.py
     ckc = _ckc(ckc_default)
 
-    p = SG.plan(q, k, v, bias, out, q_chunk, k_chunk, grid, ckc, scale, split, kv_buffer_factor, rows)
+    p = SG.plan(q, k, v, bias, out, q_chunk, k_chunk, grid, ckc, scale, None if boxes else split,
+                kv_buffer_factor, rows, boxes)
+    one_box = (p["q_per_core"] == 1 if use_linear
+               else all(b[3] - b[2] == 1 and b[5] - b[4] == 1 for b in boxes) if boxes
+               else p["nh_per_core"] == 1 and p["q_per_core"] == 1)
     # everything the hoisted fill assumes
-    if not (p["nh_per_core"] == 1 and p["q_per_core"] == 1 and p["bcast_batch"]
-            and (padded_mask or not p["use_padded_mask"]) and p["NKH"] == H and p["NVH"] == H):
-        ttnn.deallocate(out)
+    if not (one_box and p["bcast_batch"] and (padded_mask or not p["use_padded_mask"])
+            and p["NKH"] == p["NQH"] and p["NVH"] == p["NQH"]):
+        drop()
         return _reject("fill_preconditions", shape)
 
     persistent = p["k_num_chunks"] * p["Sq_chunk_t"] * p["Sk_chunk_t"]
@@ -604,7 +724,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     if gate is None and not SG.cb_fits_l1(p, q_dtype=q.dtype, k_dtype=k.dtype, v_dtype=v.dtype,
                                           mask_dtype=bias.dtype, out_dtype=out.dtype,
                                           mask_cb_tiles=persistent, one_k_trim=True):
-        ttnn.deallocate(out)
+        drop()
         _PM_OVER_L1.add(pm_key)
         return _reject("l1_budget", shape)
 
@@ -613,18 +733,18 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
         gmc = gate.memory_config()
         if (p["DHt"] != 1 or p["vDHt"] != 1):
             # head_dim 32 is one tile, which is what makes gate tile i the output's tile i.
-            ttnn.deallocate(out)
+            drop()
             return _gate_reject("head_dim", shape)
         if (len(gate.shape) != 4 or str(gate.padded_shape) != str(q.padded_shape)
                 or gate.dtype != q.dtype or gate.layout != ttnn.TILE_LAYOUT
                 or gmc.buffer_type != ttnn.BufferType.DRAM
                 or gmc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
-            ttnn.deallocate(out)
+            drop()
             return _gate_reject("gate_operand", shape)
         # The gate CB is priced with everything else rather than left to a device throw:
         # `fused_pairs` chose this (q, k) without it, so a pair that fits ungated can refuse here.
         if pm_key in _GATE_OVER_L1:
-            ttnn.deallocate(out)
+            drop()
             return _gate_reject("gate_over_l1", shape)
         for gbf in (2, 1):
             extra = SG.gate_cbs(p, gbf, gate.dtype)
@@ -633,18 +753,48 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
                 gate_arg = (gate, gbf)
                 break
         if gate_arg is None:
-            ttnn.deallocate(out)
+            drop()
             return _gate_reject("l1_budget", shape)
+    from .tenstorrent import lever
+    streaming_mode = int(_STREAMING) or (8 if lever("triatt_stream") else 0)
+    use_streaming = (
+        bool(streaming_mode)
+        and not is_wormhole()
+        and QK_MASK_PRELOAD
+        and gate is None
+        and p["k_num_chunks"] == 1
+        and p["Sq_chunk_t"] >= 2
+        and p["valid_Skt"] == p["Skt"]
+        and (not use_linear or stream_beside_pack_grid(p["Skt"]))
+        and q.dtype == k.dtype == v.dtype == bias.dtype == out.dtype == ttnn.bfloat16
+        and p["Sk_chunk_t"] % SG.largest_subblock(p["Sq_chunk_t"], p["Sk_chunk_t"], p["dst_size"], max_h=1)[1] == 0
+    )
+    seed_srcb = int(_SEED_SRCB) or (1 if use_streaming else 0)
+    if use_streaming and streaming_mode in (3, 4, 6, 7, 9, 10) and seed_srcb in (2, 4):
+        # STX owns TRISC_MATH replay slots 0..15 for exp; keep S4 tile stepping (3) without S2 move replay.
+        seed_srcb -= 1
+    fast_read = bool(_FAST_READ) or (use_streaming and streaming_mode >= 5)
     try:
         SG.sdpa(dev, q, k, v, bias, out, q_chunk, k_chunk, grid, ckc, scale, split=split,
                 kernel_dir=KERNEL_DIR, mask_cb_tiles=persistent,
-                kv_buffer_factor=kv_buffer_factor, gate=gate_arg, rows=rows,
+                kv_buffer_factor=kv_buffer_factor, gate=gate_arg, rows=rows, boxes=boxes,
                 kv_chain=KV_CHAIN["wormhole" if is_wormhole() else "blackhole"],
+                streaming=use_streaming,
+                linear_work=use_linear,
                 defines_extra={**_mask_defines(p["k_num_chunks"]),
                                **{f"ABLATE_{a}": 1 for a in _ABLATE},
-                               **({"TRIATT_ZONES": 1} if _ZONES else {})})
+                               **({"TRIATT_ZONES": 1} if _ZONES else {}),
+                               **({"PV_FROM_DST": 1} if _PV_DST else {}),
+                               **({"QK_SEED_SRCB": seed_srcb} if seed_srcb and QK_MASK_PRELOAD
+                                  and bias.dtype == q.dtype else {}),
+                               **({"TRIATT_STREAMING": streaming_mode} if use_streaming else {}),
+                               **({"TRIATT_FAST_READ": 1} if fast_read else {}),
+                               **({"SUBEXP_PT": 1} if _SUBEXP_PT else {}),
+                               **({"Q_BUF2": 1} if _Q_BUF2 else {}),
+                               **({"SUBEXP_SPLIT": int(_SUBEXP_SPLIT)} if _SUBEXP_SPLIT and not _SUBEXP_PT
+                                  else {})})
     except Exception as exc:  # noqa: BLE001 -- an L1 refusal must reach the stock op, not the caller
-        ttnn.deallocate(out)
+        drop()
         if "circular buffers" not in str(exc):
             raise
         # Remember it here only, so the next call declines instead of re-throwing while the stock

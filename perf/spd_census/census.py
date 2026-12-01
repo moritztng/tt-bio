@@ -32,7 +32,10 @@ ap.add_argument("--out", required=True, type=Path)
 ap.add_argument("--chip", required=True, type=int, help="UMD index handed to TT_VISIBLE_DEVICES")
 ap.add_argument("--arm", default="exact", help="bench.py arm grammar: NAME[:K=V,...][:L=<set>][:fast]")
 ap.add_argument("--input", default="c730")
-ap.add_argument("--model", default="protenix-v2", choices=("protenix-v2", "opendde", "openfold3", "boltz2"))
+ap.add_argument("--job", type=Path, default=None, help="fold this job file instead of --input from --data: a YAML, or an "
+                "upstream JSON job list run with cwd beside its MSAs (its MSA paths are relative)")
+ap.add_argument("--model", default="protenix-v2", choices=("protenix-v2", "opendde", "opendde-v2", "openfold3", "boltz2"))
+ap.add_argument("--checkpoint", default=None, help="local checkpoint for a model without a download (opendde-v2)")
 ap.add_argument("--folds", default=None, help="name:cycles:steps,...; default warm:1:2,full:10:200 for Protenix-v2, "
                 "warm:1:2,full:-:- otherwise")
 ap.add_argument("--data", type=Path, default=Path("~/spd-data").expanduser())
@@ -65,9 +68,11 @@ def parse_arm(spec):
     return parts[0], env, fast, lv
 ARM, ARM_ENV, FAST, LEVER_SPEC = parse_arm(a.arm)
 os.environ.update(ARM_ENV)
-YAML = a.data / "inputs" / f"{a.input}.yaml"
+YAML = a.job.resolve() if a.job else a.data / "inputs" / f"{a.input}.yaml"
 if not YAML.exists():
     sys.exit(f"no input {YAML}; run perf/spd/make_inputs.py")
+if a.job:
+    a.input = YAML.stem
 
 from tt_bio import runtime
 import tt_bio
@@ -95,6 +100,7 @@ def _sampler():
 threading.Thread(target=_sampler, daemon=True).start()
 
 from tt_bio import main as M
+M.ensure_p300_mesh_descriptor()  # a lone p300 chip is a CUSTOM topology without it
 captured = {}
 class _Stop(Exception): pass
 def _grab(*args, **kw):
@@ -102,19 +108,34 @@ def _grab(*args, **kw):
 M._dispatch_run = _grab; M._dispatch_to_controller = _grab
 argv = ["predict", str(YAML), "--model", a.model, "--diffusion_samples", str(a.samples),
         *(["--recycling_steps", "10"] if PV2 else []), "--accelerator", "tenstorrent", "--output_format", "cif",
-        "--msa_dir", str(a.data / "msa"), "--msa_cache_only", "--out_dir", str(OUT / "cli")]
+        # cache-only always: a job file's own MSAs are the source; without the flag the CLI turns the online
+        # paired search on for a multi-chain job, which deepens the frozen MSA and sends the sequences out
+        "--msa_dir", str(OUT / "msa" if a.job else a.data / "msa"), "--msa_cache_only", "--out_dir", str(OUT / "cli"),
+        *(["--checkpoint", a.checkpoint] if a.checkpoint else [])]
+if a.job:
+    (OUT / "msa").mkdir(exist_ok=True)
 if FAST:
     argv.append("--fast")
-if a.model == "boltz2":
-    # A traced fold replays the DiT steps with no Python op calls, so the per-op hook cannot
-    # attribute them (kernel times are the same untraced). Off also keeps load_model from closing
-    # and reopening the chip to reserve the trace region under the census's device handle.
-    argv.append("--no_diffusion_trace")
+# A traced fold replays the diffusion steps with no Python op calls, so the per-op hook cannot
+# attribute them (kernel times are the same untraced). Off also keeps load_model from closing
+# and reopening the chip to reserve the trace region under the census's device handle. Both
+# traces default on for Blackhole: boltz2 has its own flag, the Protenix family and OpenDDE --trace.
+argv.append("--no_diffusion_trace" if a.model == "boltz2" else "--no_trace")
 try:
     M.cli.main(argv, standalone_mode=False)
 except _Stop:
     pass
 cfg0 = dict(captured["payload"]["config"])
+if a.job:  # the job as the worker stages it (worker.run_job), seeded as the fair harness does
+    from tt_bio.worker import stage_input
+    from tt_bio.protenix_json import SEED_SEP, split_stem
+    j = captured["payload"]["jobs"][0]
+    if isinstance(j, dict):
+        (OUT / "jobs").mkdir(exist_ok=True); j = stage_input(j, OUT / "jobs" / j["name"])
+    YAML = Path(j); stem, s_ = split_stem(YAML.stem)
+    if s_ is not None:
+        YAML = YAML.with_name(f"{stem}{SEED_SEP}{a.seed}{YAML.suffix}")
+        if not YAML.exists(): YAML.write_bytes(Path(j).read_bytes())
 log(ev="cfg", sha=git("rev-parse", "HEAD"), dirty=bool(git("status", "--porcelain", "--untracked-files=no")),
     engine=str(REPO), arm=a.arm, fast=FAST, share=a.share, input=a.input,
     cfg={k: v for k, v in cfg0.items() if "pass" not in k and "key" not in k})
@@ -353,5 +374,24 @@ for name, cyc, steps in FOLDS:
         aiclk_n=len(clk), aiclk_median=clk[len(clk) // 2] if clk else None, aiclk_min=clk[0] if clk else None,
         aiclk_max=clk[-1] if clk else None, maxrss_gb=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 1),
         metrics={k: metrics.get(k) for k in ("plddt", "ptm", "iptm", "n_residues", "msa_depth") if k in metrics})
+def _plain(v, depth=0):
+    """A stats container as JSON: tuple keys as strings, nested one level deep."""
+    if isinstance(v, dict):
+        return {str(k): (_plain(x, depth + 1) if depth < 2 else str(x)) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x, depth + 1) if depth < 2 else str(x) for x in v]
+    return v if isinstance(v, (int, float, bool, str)) or v is None else str(v)
+# Every module-level served/declined counter of the engine after the folds (warm + full): which fused kernels took
+# this model's shapes and which fell back, keyed by the clause that refused them where the counter records it.
+STATS = {}
+for mn, mod in list(sys.modules.items()):
+    if not mn.startswith("tt_bio.") or mod is None:
+        continue
+    for k, v in list(vars(mod).items()):
+        if k.isupper() and any(t in k for t in ("STATS", "REJECT", "DECLIN", "SERVED")) and isinstance(v, (dict, list)) and v:
+            pv = _plain(v)
+            if any(x not in (0, None, [], {}, "0") for x in (pv.values() if isinstance(pv, dict) else pv)):
+                STATS[f"{mn[7:]}.{k}"] = pv
+log(ev="stats", stats=STATS)
 log(ev="end")
 os._exit(0)

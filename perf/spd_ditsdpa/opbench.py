@@ -6,7 +6,7 @@ Arms: the shipped stock call, stock q/k chunk variants, `token_dit_sdpa_pm` (the
 `fused_pairs` offers plus fixed ones on `triatt_sdpa.sdpa`, with and without the mask preload.
 Accuracy: rel_rms of each arm against float64 on samples 0 and 4. Timing: back-to-back slope (NCALL calls, one
 sync) x REPS, arms interleaved, AICLK sampled out of process during the timed calls.
-usage: opbench.py OUT CHIP [--reps N] [--seq 736] [--batch 5]
+usage: opbench.py OUT CHIP [--reps N] [--seq 736] [--batch 5] [--ship QC,KC]
 """
 import argparse, json, os, statistics, subprocess, sys, time
 from pathlib import Path
@@ -15,6 +15,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("out"); ap.add_argument("chip", type=int)
 ap.add_argument("--reps", type=int, default=10); ap.add_argument("--seq", type=int, default=730)
 ap.add_argument("--batch", type=int, default=5, help="DiT samples (Boltz-2 page cell: 1)")
+ap.add_argument("--ship", default=None, help="QC,KC: the shipped stock pair when the fold pins one (dit_chunk), "
+                "else the length rule's pick")
 a = ap.parse_args()
 OUT = Path(a.out).resolve(); OUT.mkdir(parents=True, exist_ok=True)
 LOG = open(OUT / "bench.jsonl", "a")
@@ -88,8 +90,9 @@ def preload(fn, on):
     return call
 
 
-ARMS["stock shipped"] = lambda: T.fused_sdpa(q, k, v, attn_mask=b, scale=sc, program_config=T._sdpa_program_config_for_lengths(
-    q.shape[2], k.shape[2], q.shape[0] * q.shape[1], site="token_dit", d=q.shape[3]))
+ARMS["stock shipped"] = stock(*map(int, a.ship.split(","))) if a.ship else lambda: T.fused_sdpa(
+    q, k, v, attn_mask=b, scale=sc, program_config=T._sdpa_program_config_for_lengths(
+        q.shape[2], k.shape[2], q.shape[0] * q.shape[1], site="token_dit", d=q.shape[3]))
 for qc, kc in ((128, 256), (64, 256), (256, 128), (128, 128), (64, 128), (256, 64), (32, 256), (128, 512), (64, 512)):
     ARMS[f"stock q{qc} k{kc}"] = stock(qc, kc)
 for qc, kc in ((128, 256), (64, 256), (128, 512)):

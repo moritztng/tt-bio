@@ -44,19 +44,89 @@
 #define LN_BLK 1
 #endif
 
+// LN_FIDELITY: the math fidelity of the prologue's multiplies and row reductions (default the kernel's own, so every
+// kernel that does not set it compiles to the same instructions). pair_swiglu_hsplit runs its matmuls at HiFi2 for bfp8
+// weights and sets HiFi4 here: at HiFi2 the full-precision LN operands lose low bits (update rel_rms vs float64 0.030
+// against 0.019 for ttnn.layer_norm, BH c_z 512, perf/opendde_v2/transos/ab.py).
+#ifndef LN_FIDELITY
+#ifdef UCK_CHLKC_MATH
+#define LN_FIDELITY MATH_FIDELITY
+#else
+// MATH_FIDELITY exists only on the math TRISC (jit_build genfiles); unpack and pack see the fidelity only in template
+// arguments whose MATH() bodies compile away, so any value works there.
+#define LN_FIDELITY MathFidelity::HiFi4
+#endif
+#endif
+// Per stage, each defaulting to LN_FIDELITY (same instructions unless a kernel sets one): LN_RFID the two row
+// reductions, whose srcB operand is the 1/K scaler (a power of two for K = 32 Kt, so its low mantissa bits are zero),
+// LN_QFID the square of x - mean, LN_CFID the * rstd, LN_GFID the * gamma.
+#ifndef LN_RFID
+#define LN_RFID LN_FIDELITY
+#endif
+#ifndef LN_QFID
+#define LN_QFID LN_FIDELITY
+#endif
+#ifndef LN_CFID
+#define LN_CFID LN_FIDELITY
+#endif
+#ifndef LN_GFID
+#define LN_GFID LN_FIDELITY
+#endif
+
 namespace ln_prologue {
+
+// The compute API's binary mul / reduce calls bake MATH_FIDELITY in; these issue the same LLK calls at LN_FIDELITY.
+// Each follows the API init (unpacker, state), whose math init it replaces.
+template <BroadcastType B, MathFidelity F = LN_FIDELITY>
+ALWI void mul_math_init(uint32_t a, uint32_t b) {
+    MATH((llk_math_eltwise_binary_init_with_operands<ELWMUL, B, F>(a, b)));
+}
+
+template <BroadcastType B, MathFidelity F = LN_FIDELITY>
+ALWI void mul(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
+    MATH((llk_math_eltwise_binary<ELWMUL, B, DST_ACCUM_MODE, F, EltwiseBinaryReuseDestType::NONE>(
+        a, b, d, true)));
+    UNPACK((llk_unpack_AB<B>(a, b, ia, ib)));
+}
+
+// LN_MMRED (pair_swiglu_hsplit under ws_hsplit_mmred, GATED): the row reductions as matmuls, in @ a tile whose
+// every element is 1/K (the reader fills C::scaler whole), accumulated over the Kt tiles in one fp32 dest tile, so
+// every column holds the row mean. Same sum in a different order: not bit-identical, graded against float64.
+#ifndef LN_MMRED
+#define LN_MMRED 0
+#endif
+#if LN_MMRED
+#include "api/compute/matmul.h"
+#endif
 
 // Sum of each row of the Kt tiles at the front of `in`, times the 1/K scaler, into one tile.
 template <class C>
 ALWI void row_mean(uint32_t in, uint32_t out, bool pop) {
+#if LN_MMRED
+    reconfig_data_format(C::scaler, in);   // srcA = the 1/K tile, srcB = the rows
+#else
     reconfig_data_format(in, C::scaler);
+#endif
     pack_reconfig_data_format(out);
     cb_wait_front(in, C::Kt);
     cb_reserve_back(out, 1);
     tile_regs_acquire();
+#if LN_MMRED
+    UNPACK((llk_unpack_AB_matmul_init(in, C::scaler, 0)));
+    MATH((llk_math_matmul_init<LN_RFID, MM_THROTTLE>(in, C::scaler, 0)));
+    for (uint32_t i = 0; i < C::Kt; ++i) {
+        UNPACK((llk_unpack_AB_matmul(in, C::scaler, i, 0)));
+        MATH((llk_math_matmul<LN_RFID, MM_THROTTLE>(0)));
+    }
+#else
     reduce_init<REDUCE_OP, REDUCE_DIM, true>(in, C::scaler, out);
-    for (uint32_t i = 0; i < C::Kt; ++i) reduce_tile<REDUCE_OP, REDUCE_DIM, true>(in, C::scaler, i, 0, 0);
+    MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, true>()));
+    for (uint32_t i = 0; i < C::Kt; ++i) {
+        MATH((llk_math_reduce<REDUCE_OP, REDUCE_DIM, DST_ACCUM_MODE, LN_RFID, false, true>(in, C::scaler, 0)));
+        UNPACK((llk_unpack_AB_reduce<REDUCE_OP, REDUCE_DIM>(in, C::scaler, i, 0)));
+    }
     reduce_uninit<true>();
+#endif
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, out);
@@ -74,9 +144,9 @@ ALWI void stage(uint32_t a, uint32_t b, uint32_t out) {
     reconfig_data_format(a, b);
     pack_reconfig_data_format(out);
     if constexpr (OP == SUB_COL) sub_bcast_cols_init_short(a, b);
-    if constexpr (OP == MUL_COL) mul_bcast_cols_init_short(a, b);
-    if constexpr (OP == MUL_ROW) mul_bcast_rows_init_short(a, b);
-    if constexpr (OP == MUL) mul_tiles_init(a, b);
+    if constexpr (OP == MUL_COL) { mul_bcast_cols_init_short(a, b); mul_math_init<BroadcastType::COL, LN_CFID>(a, b); }
+    if constexpr (OP == MUL_ROW) { mul_bcast_rows_init_short(a, b); mul_math_init<BroadcastType::ROW, LN_GFID>(a, b); }
+    if constexpr (OP == MUL) { mul_tiles_init(a, b); mul_math_init<BroadcastType::NONE, LN_QFID>(a, b); }
     cb_reserve_back(out, C::Kt);
     for (uint32_t i0 = 0; i0 < C::Kt; i0 += BLK) {
         const uint32_t n = C::Kt - i0 < BLK ? C::Kt - i0 : BLK;
@@ -84,9 +154,9 @@ ALWI void stage(uint32_t a, uint32_t b, uint32_t out) {
         for (uint32_t j = 0; j < n; ++j) {
             const uint32_t i = i0 + j;
             if constexpr (OP == SUB_COL) sub_tiles_bcast_cols(a, b, i, 0, j);
-            if constexpr (OP == MUL_COL) mul_tiles_bcast_cols(a, b, i, 0, j);
-            if constexpr (OP == MUL_ROW) mul_tiles_bcast_rows(a, b, i, i, j);
-            if constexpr (OP == MUL) mul_tiles(a, b, i, i, j);
+            if constexpr (OP == MUL_COL) mul<BroadcastType::COL, LN_CFID>(a, b, i, 0, j);
+            if constexpr (OP == MUL_ROW) mul<BroadcastType::ROW, LN_GFID>(a, b, i, i, j);
+            if constexpr (OP == MUL) mul<BroadcastType::NONE, LN_QFID>(a, b, i, i, j);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -223,9 +293,10 @@ ALWI void rms_norm_row(uint32_t out, Pack pack) {
     reconfig_data_format(C::tmp, C::gamma);               // * gamma, packed by the caller's hook
     pack_reconfig_data_format(out);
     mul_bcast_rows_init_short(C::tmp, C::gamma);
+    mul_math_init<BroadcastType::ROW>(C::tmp, C::gamma);
     for (uint32_t i = 0; i < C::Kt; ++i) {
         tile_regs_acquire();
-        mul_tiles_bcast_rows(C::tmp, C::gamma, i, i, 0);
+        mul<BroadcastType::ROW>(C::tmp, C::gamma, i, i, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack(i);

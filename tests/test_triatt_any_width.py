@@ -2,7 +2,7 @@
 
 `_mm_block_at` gives `_MM_DEFAULT` (byte-identical to no config) to a contraction of 8+ tiles that the swept table
 has no row for, and leaves every tabled kt exactly as it was. `triatt_ln._plan` takes column groups from the divisors
-of the core count, so a plan found at 1, 2 or 4 groups is unchanged. Op timings and parity: perf/mol1_triattn/."""
+of the core count, so a plan found at 1, 2 or 4 groups is unchanged; with IDLE_CORES any count, never more groups. Op timings and parity: perf/mol1_triattn/."""
 import pytest
 
 pytest.importorskip("ttnn")
@@ -26,8 +26,10 @@ def test_untabled_wide_kt_gets_the_default(monkeypatch):
     assert T._mm_block_at(10, 30) is None
 
 
+@pytest.mark.parametrize("idle", [False, True])
 @pytest.mark.parametrize("ncores", [130, 64, 56, 110])
-def test_plan_groups_divide_the_grid_and_keep_old_plans(monkeypatch, ncores):
+def test_plan_groups_divide_the_grid_and_keep_old_plans(monkeypatch, ncores, idle):
+    monkeypatch.setattr(TL, "IDLE_CORES", {"wormhole": idle, "blackhole": idle})
     for lcf in (2 ** 18, 2 ** 19, 700_000, 2 ** 20, 1_400_000):
         monkeypatch.setattr(TL, "_lcf", lambda dev, lcf=lcf: lcf)
         for kt, nw, tr in ((8, 33, False), (8, 33, True), (12, 49, False), (10, 41, False), (14, 57, False),
@@ -36,7 +38,9 @@ def test_plan_groups_divide_the_grid_and_keep_old_plans(monkeypatch, ncores):
             old = next(((g, -(-nw // g), nb) for g in (1, 2, 4) if not ncores % g
                         for nb in ((2, 1) if tr else (0,))
                         if TL._cb_bytes(kt, -(-nw // g), nb, TL._share(g, tr, 1)) <= lcf), None)
-            if old is not None:
+            if old is not None and not idle:
                 assert plan == old
+            if old is not None and idle:
+                assert plan is not None and plan[0] <= old[0]
             if plan is not None:
-                assert ncores % plan[0] == 0 and plan[0] <= nw
+                assert (idle or ncores % plan[0] == 0) and plan[0] <= nw

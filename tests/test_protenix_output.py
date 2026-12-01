@@ -86,7 +86,8 @@ class _LogitStub:
             for c in confs:
                 c.update(pae_logits=torch.randn(nt, nt, 64, generator=g), pde_logits=torch.randn(nt, nt, 64, generator=g),
                          plddt_logits=torch.randn(na, 50, generator=g), contact_probs=contact)
-        return [torch.randn(na, 3, generator=g) * 10 for _ in range(n_sample)], confs
+        coords = [torch.randn(na, 3, generator=g) * 10 for _ in range(n_sample)]
+        return coords, ((lambda: confs) if _kw.get("confidence_later") else confs)
 
 
 @pytest.mark.parametrize("model", ["mol1", "opendde"])
@@ -156,3 +157,21 @@ def test_engine_heads_hand_the_writer_its_logits():
                                                       "distogram_head.linear.bias": b}), z)
     ref = z @ w.T + b
     assert torch.allclose(d.double(), ref + ref.transpose(0, 1), atol=1e-4)
+
+
+def test_opendde_contact_probs_use_opendde_grid_and_rule():
+    """OpenDDE's full_data contact_probs: bins whose top edge on 2.25/25.75/96 is <= 8 A (24 bins, upstream
+    opendde/model/sample_confidence.py), the same numbers the _pae.npz writer gives. Protenix's 64-bin centre rule
+    on these logits sums 19 bins and read 33 % low against upstream on the BH dna fold."""
+    from tt_bio.confidence_export import DISTOGRAM_GRID, bin_upper_edges, contact_probs as npz_contact
+    grid = DISTOGRAM_GRID["opendde-v2"]
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(12, 12, grid[2], generator=g)
+    x = x + x.transpose(0, 1)
+    p = po.contact_probs(x, grid=grid)
+    ref, edge = npz_contact(x.numpy(), bin_upper_edges(*grid))
+    off = ~torch.eye(12, dtype=torch.bool)
+    assert edge == 8.0 and int((torch.as_tensor(bin_upper_edges(*grid)) <= 8.0).sum()) == 24
+    assert torch.allclose(p[off], torch.as_tensor(ref)[off], atol=1e-6)
+    with pytest.raises(ValueError):
+        po.contact_probs(x[..., :64], grid=grid)

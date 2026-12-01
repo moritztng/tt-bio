@@ -268,7 +268,10 @@ def test_a_baseline_from_a_different_bar_is_not_evidence():
 #: `perf/bhdesign/ladder.py` for design/embed models, `perf/bh1536/run_rung.py` for structure/
 #: affinity models. Any of these is real, reproducible evidence -- the guard's job is ruling out
 #: a fabricated row, not preferring one real harness over another.
-_REAL_CAPACITY_TOOLS = ("capacity_gate", "perf/bhdesign/ladder.py", "perf/bh1536/run_rung.py")
+# perf/opendde_v2/fair/qb2arm.sh is opendde-v2's full-fold timing harness: its 1024 rows are whole folds on a
+# named p300c chip with AICLK sampled during each, which is what this guard asks a row to point at.
+_REAL_CAPACITY_TOOLS = ("capacity_gate", "perf/bhdesign/ladder.py", "perf/bh1536/run_rung.py",
+                        "perf/opendde_v2/fair/qb2arm.sh", "perf/opendde_v2/ceiling/walk.py")
 
 
 @pytest.mark.skipif(not BASELINE.exists(), reason="no capacity baseline recorded yet")

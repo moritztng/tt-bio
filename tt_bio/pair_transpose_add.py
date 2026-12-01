@@ -28,7 +28,12 @@ from .rne_add import _split_plan
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "pair_transpose_add"
 PAIR_TRANSPOSE_ADD = env_flag("TT_BIO_PAIR_TRANSPOSE_ADD", True)
 GRAN = 4                  # sums per DEST batch: a 32-bit DEST holds four tiles
-QR = 8                    # output tiles the reader shuffles; the writer also carries the z traffic
+#: Output tiles the reader shuffles; the writer shuffles the rest and also carries the z traffic, so this
+#: kernel wants a larger reader share than pair_transpose. Blackhole at C 512, every arm torch.equal to
+#: pair_transpose + add_ (perf/opendde_v2/wctrunk/tadd_ab.py, 1337-1350 MHz): QR 8 / 12 / 16 / 20 at S 256
+#: 0.792 / 0.776 / 0.748 / 0.746 ms, S 512 3.065 / 3.000 / 2.863 / 2.930, S 1024 15.00 / 14.58 / 13.96 / 14.36.
+#: Wormhole and narrower pairs were not measured and keep 8. None picks per arch and width.
+QR = None
 
 # (calls served, calls declined)
 STATS = [0, 0]
@@ -48,7 +53,14 @@ def eligible(u, z) -> bool:
     return ok
 
 
-def _build(u, z, device, S1t, S2t, Ct):
+def _qr(C):
+    if QR is not None:
+        return QR
+    from .tenstorrent import is_wormhole
+    return 16 if C >= 512 and not is_wormhole() else 8
+
+
+def _build(u, z, device, S1t, S2t, Ct, qr):
     U = S1t * S2t * Ct
     num_cores, core_grid, cg1, cg2, work1, work2 = _split_plan(device, U)
     rt = ttnn.RuntimeArgs()
@@ -65,11 +77,11 @@ def _build(u, z, device, S1t, S2t, Ct):
     reader = ttnn.KernelDescriptor(
         kernel_source=str(PT.KERNEL_DIR / "reader_pair_transpose_split.cpp"), source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[S1t, S2t, Ct, row, QR] + list(ttnn.TensorAccessorArgs(u).get_compile_time_args()),
+        compile_time_args=[S1t, S2t, Ct, row, qr] + list(ttnn.TensorAccessorArgs(u).get_compile_time_args()),
         runtime_args=rt, common_runtime_args=[0], config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[S1t, S2t, Ct, row, QR, GRAN] + list(ttnn.TensorAccessorArgs(z).get_compile_time_args()),
+        compile_time_args=[S1t, S2t, Ct, row, qr, GRAN] + list(ttnn.TensorAccessorArgs(z).get_compile_time_args()),
         runtime_args=rt, common_runtime_args=[0], config=ttnn.WriterConfigDescriptor())
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
@@ -88,10 +100,11 @@ def transpose_add(u, z):
     device = u.device()
     S1, S2, C = PT._dims(u)
     g_ = device.compute_with_storage_grid_size()
-    key = (device.id(), S1, S2, C, g_.x, g_.y, QR, GRAN)
+    qr = _qr(C)
+    key = (device.id(), S1, S2, C, g_.x, g_.y, qr, GRAN)
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(u, z, device, S1 // 32, S2 // 32, C // 32)
+        entry = _CACHE[key] = _build(u, z, device, S1 // 32, S2 // 32, C // 32, qr)
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [u.buffer_address()]
     writer.common_runtime_args = [z.buffer_address()]

@@ -65,6 +65,7 @@ put = lambda t, dt=ttnn.bfloat16: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, de
 ckc = ttnn.init_device_compute_kernel_config(dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4,
                                              fp32_dest_acc_en=True, packer_l1_acc=True)
 od, wd = put(o_h), put(w_h)
+log(ev="plan", R=TQ._tail_t_rows(od, wd, put(z_h), None), free_l1=TQ._free_l1(dev))
 
 
 def two(g, z):
