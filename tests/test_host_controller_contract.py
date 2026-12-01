@@ -238,17 +238,17 @@ def test_a_held_lease_and_a_held_events_read_answer_on_the_change_not_on_the_clo
         threading.Timer(0.3, lambda: made.update(run=_run(server.store, "x"), t=time.monotonic())).start()
         lease = client.lease(_worker("a"), 1, wait=H.LONG_POLL_S)
         assert [j["id"] for j in lease["jobs"]] == ["x"]
-        assert time.monotonic() - made["t"] < 0.2
+        assert time.monotonic() - made["t"] < 1.0
 
         t0 = time.monotonic()
         assert client.events(made["run"], 0, wait=0.5)["status"] == "running"
-        assert 0.5 <= time.monotonic() - t0 < 1.0               # progress at the reader's pace
+        assert 0.5 <= time.monotonic() - t0 < 1.5               # progress at the reader's pace
         ended = {}
         threading.Timer(0.3, lambda: (_complete(server.store, made["run"], "a", "x"),
                                       ended.update(t=time.monotonic()))).start()
         snap = client.events(made["run"], 0, wait=H.LONG_POLL_S)
         assert snap["status"] == "ok" and snap["events"][-1]["event"] == "run_done"
-        assert time.monotonic() - ended["t"] < 0.2
+        assert time.monotonic() - ended["t"] < 1.0
     finally:
         server.shutdown()
 

@@ -1,8 +1,8 @@
 {
   "schema": 3,
-  "updated": "2026-11-30",
-  "title": "TT-Bio benchmarks: biomolecular structure prediction, design and binding affinity on Tenstorrent hardware",
-  "subtitle": "Nine structure-prediction models, four binder-design models and one binding-affinity model at 512 residues, measured on Tenstorrent Blackhole and on NVIDIA H200, B200 and A100.",
+  "updated": "2026-12-01",
+  "title": "TT-Bio benchmarks: biomolecular structure prediction, design, binding affinity and docking on Tenstorrent hardware",
+  "subtitle": "Nine structure-prediction models, four binder-design models, one binding-affinity model and one molecular-docking model at 512 residues, measured on Tenstorrent Blackhole and on NVIDIA H200, B200 and A100.",
   "notes": [
     "This file is the only place numbers are edited. index.html reads it and derives everything else.",
     "Never write a derived value here. Server throughput, cost per hour and both throughput-per-dollar charts are computed in the page from s_per_fold, accelerators, price and power.",
@@ -268,12 +268,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 13.912,
+          "s_per_fold": 12.134,
           "n": 4,
-          "spread_pct": 6.04,
+          "spread_pct": 3.23,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main 523820c6d, ttnn 0.68.0, qb1 p150a card 0",
-          "when": "2026-11-15T23:27:02Z",
+          "versions": "tt-bio main e50719090, ttnn 0.68.0, qb1 p150a card 1",
+          "when": "2026-11-30T22:36:27Z",
           "parity": "Passes both release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio acbce1322)",
           "fast": {
             "s_per_fold": 10.032,
@@ -461,20 +461,20 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 25.377,
+          "s_per_fold": 23.722,
           "n": 4,
-          "spread_pct": 2.62,
+          "spread_pct": 0.47,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main 523820c6d, ttnn 0.68.0, qb1 p150a card 0",
-          "when": "2026-11-15T23:30:01Z",
+          "versions": "tt-bio main e50719090, ttnn 0.68.0, qb1 p150a card 1",
+          "when": "2026-11-30T22:39:16Z",
           "parity": "Passes all 4 release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 21.107,
+            "s_per_fold": 18.855,
             "n": 4,
-            "spread_pct": 5.95,
+            "spread_pct": 1.2,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 523820c6d, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-11-15T23:32:50Z"
+            "versions": "tt-bio main e50719090, ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-11-30T22:41:42Z"
           }
         },
         "h200": {
@@ -654,12 +654,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 12.036,
+          "s_per_fold": 11.171,
           "n": 4,
-          "spread_pct": 2.42,
+          "spread_pct": 3.06,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main 523820c6d, ttnn 0.68.0, qb1 p150a card 0",
-          "when": "2026-11-15T22:55:47Z",
+          "versions": "tt-bio main e50719090, ttnn 0.68.0, qb1 p150a card 1",
+          "when": "2026-11-30T22:43:03Z",
           "parity": "Passes both release-gate accuracy checks against the reference implementation on Blackhole (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 9.745,
@@ -759,12 +759,12 @@
           "when": "2026-11-15T22:57:46Z",
           "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 6.778,
+            "s_per_fold": 6.473,
             "n": 4,
-            "spread_pct": 1.09,
+            "spread_pct": 0.73,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 523820c6d, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-11-15T23:49:30Z"
+            "versions": "tt-bio main e50719090, ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-11-30T22:44:49Z"
           }
         },
         "h200": {
@@ -1099,12 +1099,12 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_design": 20.608,
+            "s_per_design": 19.349,
             "n": 4,
-            "spread_pct": 13.17,
+            "spread_pct": 3.99,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 523820c6d + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-11-15T23:03:09Z",
+            "versions": "tt-bio main e50719090 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-11-30T22:47:34Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_design": 18.968,
@@ -1387,6 +1387,64 @@
       }
     ]
   },
+  "docking": {
+    "cond": "Seconds per ligand on one AI Processor in a 64-ligand screen, warm, at shipped defaults (10 poses, 19 of 20 steps). Shorter is better.",
+    "note": "DiffDock-L docks small molecules into a receptor, so it runs a 64-ligand screen against one receptor (5SAK_ZRY) rather than a 512-residue fold.",
+    "methods": "64 PoseBusters ligands docked against receptor 5SAK_ZRY at shipped defaults (10 poses, 19 of 20 steps, confidence ranking included), warm. Tenstorrent times the whole screen on one Blackhole AI Processor. Each GPU runs upstream DiffDock-L at its fastest measured precision and concurrency (B200 at four concurrent docks in bf16 autocast; H200 NVL at K=1 in TF32; A100 at K=1 in bf16 autocast).",
+    "models": [
+      {
+        "id": "diffdock",
+        "name": "DiffDock-L",
+        "target": "64 PoseBusters ligands against receptor 5SAK_ZRY, 10 poses, 19 steps",
+        "sampling_steps": 19,
+        "batch": 10,
+        "nvidia_impl": "upstream DiffDock-L (gcorso/DiffDock v1.1) on torch 2.7.1+cu128 at each GPU's fastest measured precision and concurrency",
+        "cells": {
+          "p150a": {
+            "status": "measured",
+            "s_per_fold": 18.66,
+            "n": 3,
+            "spread_pct": 1.61,
+            "aiclk_mhz": 1350,
+            "measured_on": "Measured on one Blackhole AI Processor in a Galaxy Blackhole (anx-glx chip 25), same 32 GB GDDR6 per chip as p150a.",
+            "versions": "tt-bio main 1ca3b23e9c, ttnn 0.68.0, anx-glx chip 25",
+            "when": "2026-11-29T21:35:26Z",
+            "parity": "Passes its release-gate accuracy check against upstream DiffDock-L on Blackhole (tt-bio 7d8de01681)"
+          },
+          "h200": {
+            "status": "measured",
+            "s_per_fold": 4.717,
+            "n": 2,
+            "spread_pct": 1.0,
+            "clock_mhz": 1785,
+            "versions": "torch 2.7.1+cu128, DiffDock v1.1 (torch2-tf32, K=1), driver 620.70.06, H200 NVL",
+            "when": "2026-11-30",
+            "ref": "stock"
+          },
+          "b200": {
+            "status": "measured",
+            "s_per_fold": 4.159,
+            "n": 2,
+            "spread_pct": 1.1,
+            "clock_mhz": 1965,
+            "versions": "torch 2.7.1+cu128, DiffDock v1.1 (torch2-amp-bf16, K=4), driver 595.91.07",
+            "when": "2026-11-26",
+            "ref": "stock"
+          },
+          "a100": {
+            "status": "measured",
+            "s_per_fold": 7.016,
+            "n": 2,
+            "spread_pct": 1.8,
+            "clock_mhz": 1410,
+            "versions": "torch 2.7.1+cu128, DiffDock v1.1 (torch2-amp-bf16, K=1), driver 580.178.04",
+            "when": "2026-12-01",
+            "ref": "stock"
+          }
+        }
+      }
+    ]
+  },
   "embed": {
     "unit": "sequences per second",
     "methods": "Six encoders at the shipped defaults, --fast off, mean pooling, no masked-LM logits. bfloat16 on both sides. attn_implementation sdpa is requested on the NVIDIA side and the harness counts the calls rather than trusting the flag. The input is one 512-residue sequence from scripts/gpu_vs_tt/fixtures/prot512.seq (sha256 141f7d47...), copied to fill the batch; both sides assert that digest before timing. Tenstorrent figures are warm medians of n=7 on one Blackhole AI Processor under benchlock with the loadavg recorded; NVIDIA figures are warm medians of n=15 on rented single-GPU nodes with the cold rep discarded. Every cell carries its own accuracy check: on Tenstorrent an all-finite pooled digest with the batch rows asserted identical, on NVIDIA the cosine of the bf16 output against an fp32 recomputation of the same forward, 0.999956 to 0.999996 against a 0.999 bar.",
@@ -1586,13 +1644,13 @@
             "versions": "tt-bio main 7b20a865d, ttnn None, qb1 p150a card 0",
             "when": "2026-11-30T14:30:58Z",
             "fast": {
-              "s_per_batch": 0.09822,
+              "s_per_batch": 0.11765,
               "n": 7,
-              "spread_pct": 26.16,
+              "spread_pct": 31.86,
               "batch": 1,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 7b20a865d, ttnn None, qb1 p150a card 0",
-              "when": "2026-11-30T14:24:19Z"
+              "versions": "tt-bio main e50719090, ttnn None, qb1 p150a card 1",
+              "when": "2026-11-30T22:55:53Z"
             }
           },
           "h200": {
@@ -1665,13 +1723,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.01813,
+            "s_per_batch": 0.01732,
             "n": 7,
-            "spread_pct": 92.22,
+            "spread_pct": 41.97,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 023a42071, ttnn None, qb1 p150a card 2",
-            "when": "2026-11-13T09:58:26Z",
+            "versions": "tt-bio main e50719090, ttnn None, qb1 p150a card 1",
+            "when": "2026-11-30T23:02:16Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.01634,
@@ -1728,22 +1786,22 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.0766,
+            "s_per_batch": 0.0785,
             "n": 7,
-            "spread_pct": 31.88,
+            "spread_pct": 25.8,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 2fd61c730, ttnn None, qb1 p150a card 0",
-            "when": "2026-11-13T15:12:08Z",
+            "versions": "tt-bio main e50719090, ttnn None, qb1 p150a card 1",
+            "when": "2026-11-30T23:03:30Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
-              "s_per_batch": 0.06017,
+              "s_per_batch": 0.05872,
               "n": 7,
-              "spread_pct": 9.12,
+              "spread_pct": 25.49,
               "batch": 7,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 0d80648dd, ttnn None, qb1 p150a card 0",
-              "when": "2026-11-30T19:51:50Z"
+              "versions": "tt-bio main e50719090, ttnn None, qb1 p150a card 1",
+              "when": "2026-11-30T23:04:32Z"
             }
           },
           "h200": {
@@ -1799,13 +1857,13 @@
             "versions": "tt-bio main 7b20a865d, ttnn None, qb1 p150a card 0",
             "when": "2026-11-30T14:36:00Z",
             "fast": {
-              "s_per_batch": 0.11239,
+              "s_per_batch": 0.10864,
               "n": 7,
-              "spread_pct": 37.17,
+              "spread_pct": 12.8,
               "batch": 7,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 730f010b9, ttnn None, qb1 p150a card 2",
-              "when": "2026-11-14T02:05:11Z"
+              "versions": "tt-bio main e50719090, ttnn None, qb1 p150a card 1",
+              "when": "2026-11-30T23:06:41Z"
             }
           },
           "h200": {

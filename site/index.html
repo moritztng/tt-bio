@@ -275,6 +275,8 @@ h2{font-size:clamp(1.9rem,3.6vw,2.7rem);margin:0 0 18px;max-width:24ch}
         <div class="ientry"><span class="nm">AF2-IG</span><span class="ds">Scores the binders you designed</span></div>
         <p class="ctitle more">Binding affinity</p>
         <div class="ientry"><span class="nm">Nesso-1</span><span class="ds">Affinity scalars, no structure</span></div>
+        <p class="ctitle more">Docking</p>
+        <div class="ientry"><span class="nm">DiffDock-L</span><span class="ds">Small-molecule docking, ranked poses</span></div>
         <p class="ctitle more">Embeddings</p>
         <div class="ientry"><span class="nm">ESM-C</span><span class="ds">Sequence embeddings, to 6B</span></div>
         <div class="ientry"><span class="nm">SaProt</span><span class="ds">Structure-aware embeddings</span></div>
@@ -387,7 +389,7 @@ function build(D){
   /* Folding, design and affinity rows: they share the per-server axis. The embed block is in the
    * data file but published nowhere, and this chart's unit is predictions per hour, which an
    * embedding forward has no server price for anyway. */
-  const rows = [...D.models, ...(D.design?.models ?? []), ...(D.affinity?.models ?? [])]
+  const rows = [...D.models, ...(D.design?.models ?? []), ...(D.affinity?.models ?? []), ...(D.docking?.models ?? [])]
     .filter(x => !x.hidden);
   CH = {};
   for (const mod of rows){
