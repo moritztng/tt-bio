@@ -1,8 +1,8 @@
 {
   "schema": 3,
-  "updated": "2026-11-30",
-  "title": "TT-Bio benchmarks: biomolecular structure prediction, design and binding affinity on Tenstorrent hardware",
-  "subtitle": "Nine structure-prediction models, four binder-design models and one binding-affinity model at 512 residues, measured on Tenstorrent Blackhole and on NVIDIA H200, B200 and A100.",
+  "updated": "2026-12-01",
+  "title": "TT-Bio benchmarks: biomolecular structure prediction, design, binding affinity and docking on Tenstorrent hardware",
+  "subtitle": "Nine structure-prediction models, four binder-design models, one binding-affinity model and one molecular-docking model at 512 residues, measured on Tenstorrent Blackhole and on NVIDIA H200, B200 and A100.",
   "notes": [
     "This file is the only place numbers are edited. index.html reads it and derives everything else.",
     "Never write a derived value here. Server throughput, cost per hour and both throughput-per-dollar charts are computed in the page from s_per_fold, accelerators, price and power.",
@@ -1381,6 +1381,64 @@
             "clock_mhz": 1410,
             "versions": "torch 2.11.0+cu128, nesso f0156e9a2, driver 580.159.03",
             "when": "2026-10-14",
+            "ref": "stock"
+          }
+        }
+      }
+    ]
+  },
+  "docking": {
+    "cond": "Seconds per ligand on one AI Processor in a 64-ligand screen, warm, at shipped defaults (10 poses, 19 of 20 steps). Shorter is better.",
+    "note": "DiffDock-L docks small molecules into a receptor, so it runs a 64-ligand screen against one receptor (5SAK_ZRY) rather than a 512-residue fold.",
+    "methods": "64 PoseBusters ligands docked against receptor 5SAK_ZRY at shipped defaults (10 poses, 19 of 20 steps, confidence ranking included), warm. Tenstorrent times the whole screen on one Blackhole AI Processor. Each GPU runs upstream DiffDock-L at its fastest measured precision and concurrency (B200 at four concurrent docks in bf16 autocast; H200 NVL at K=1 in TF32; A100 at K=1 in bf16 autocast).",
+    "models": [
+      {
+        "id": "diffdock",
+        "name": "DiffDock-L",
+        "target": "64 PoseBusters ligands against receptor 5SAK_ZRY, 10 poses, 19 steps",
+        "sampling_steps": 19,
+        "batch": 10,
+        "nvidia_impl": "upstream DiffDock-L (gcorso/DiffDock v1.1) on torch 2.7.1+cu128 at each GPU's fastest measured precision and concurrency",
+        "cells": {
+          "p150a": {
+            "status": "measured",
+            "s_per_fold": 18.66,
+            "n": 3,
+            "spread_pct": 1.61,
+            "aiclk_mhz": 1350,
+            "measured_on": "Measured on one Blackhole AI Processor in a Galaxy Blackhole (anx-glx chip 25), same 32 GB GDDR6 per chip as p150a.",
+            "versions": "tt-bio main 1ca3b23e9c, ttnn 0.68.0, anx-glx chip 25",
+            "when": "2026-11-29T21:35:26Z",
+            "parity": "Passes its release-gate accuracy check against upstream DiffDock-L on Blackhole (tt-bio 7d8de01681)"
+          },
+          "h200": {
+            "status": "measured",
+            "s_per_fold": 4.717,
+            "n": 2,
+            "spread_pct": 1.0,
+            "clock_mhz": 1785,
+            "versions": "torch 2.7.1+cu128, DiffDock v1.1 (torch2-tf32, K=1), driver 620.70.06, H200 NVL",
+            "when": "2026-11-30",
+            "ref": "stock"
+          },
+          "b200": {
+            "status": "measured",
+            "s_per_fold": 4.159,
+            "n": 2,
+            "spread_pct": 1.1,
+            "clock_mhz": 1965,
+            "versions": "torch 2.7.1+cu128, DiffDock v1.1 (torch2-amp-bf16, K=4), driver 595.91.07",
+            "when": "2026-11-26",
+            "ref": "stock"
+          },
+          "a100": {
+            "status": "measured",
+            "s_per_fold": 7.016,
+            "n": 2,
+            "spread_pct": 1.8,
+            "clock_mhz": 1410,
+            "versions": "torch 2.7.1+cu128, DiffDock v1.1 (torch2-amp-bf16, K=1), driver 580.178.04",
+            "when": "2026-12-01",
             "ref": "stock"
           }
         }

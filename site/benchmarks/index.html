@@ -9,8 +9,8 @@
 <link rel="icon" href="../assets/favicon.ico?v=efa39745" sizes="32x32" type="image/x-icon">
 <link rel="icon" href="../assets/icon-500.png?v=c70df9a5" sizes="500x500" type="image/png">
 <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png?v=b63e0473" sizes="180x180">
-<title>TT-Bio benchmarks: biomolecular structure prediction, design and binding affinity on Tenstorrent hardware</title>
-<meta name="description" content="Fourteen open biomolecular models measured on Tenstorrent hardware: nine folding, four binder design and one binding affinity. Seconds per prediction and throughput per dollar against NVIDIA H200, B200 and A100 at 512 residues, with every number's provenance on the page.">
+<title>TT-Bio benchmarks: biomolecular structure prediction, design, binding affinity and docking on Tenstorrent hardware</title>
+<meta name="description" content="Fifteen open biomolecular models measured on Tenstorrent hardware: nine folding, four binder design, one binding affinity and one molecular docking. Seconds per prediction and throughput per dollar against NVIDIA H200, B200 and A100 at 512 residues, with every number's provenance on the page.">
 <link rel="preload" href="../assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="../assets/site.css?v=12112f56?v=rf1">
 <style>
@@ -211,8 +211,7 @@ details.disclose > div{ padding-top:var(--s-4); }
     screen against one receptor at the default recipe of 10 poses, one Blackhole AI Processor docks a
     ligand in <span class="num">18.7 s</span>, measured with its clock at 1350 MHz. One B200 running four
     docks at once takes <span class="num">4.2 s</span> a ligand, so a Galaxy Blackhole docks
-    <span class="num">3.1x</span> the ligands of a DGX B200 per dollar of purchase price. A screen is its
-    own workload, so it is not in the charts below.</p>
+    <span class="num">3.1x</span> the ligands of a DGX B200 per dollar of purchase price.</p>
   </div>
 
   <div class="mgroup">
@@ -426,7 +425,9 @@ details.disclose > div{ padding-top:var(--s-4); }
     { key: "design", label: "Design", methodsLabel: "Binder design",
       one: "design", many: "designs", sub: "binder design" },
     { key: "affinity", label: "Affinity", methodsLabel: "Binding affinity",
-      one: "prediction", many: "predictions", sub: "binding affinity, no structure" }
+      one: "prediction", many: "predictions", sub: "binding affinity, no structure" },
+    { key: "docking", label: "Docking", methodsLabel: "Molecular docking",
+      one: "ligand", many: "ligands", sub: "small-molecule docking, 64-ligand screen" }
   ];
   function catModels(k) { return ((D[k] && D[k].models) || []).filter(shown); }
   function catRows() {
