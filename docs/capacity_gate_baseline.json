@@ -4,9 +4,9 @@
  "note": "CAPACITY ONLY: allocates and completes. Not a correctness record. Per board type, because p150a and p300c do not have the same L1 and a cell filed under no card is a cell about no card.",
  "cards": {
   "p150a": {
-   "recorded": "2026-11-02T16:36:55Z",
+   "recorded": "2026-12-02T08:13:15Z",
    "host": "tt-quietbox",
-   "tree": "1cf560aa6cade818a8cd264105d6417ed6e2e721",
+   "tree": "2f7781e3f690438738540864a4265c92253f439b",
    "dirty_tree": false,
    "geometry": {
     "arch": "blackhole",
@@ -25,7 +25,7 @@
     },
     "board_type": "p150a",
     "host": "tt-quietbox",
-    "card": 0
+    "card": 3
    },
    "reductions": [
     "diffusion_samples=1. Samples are independent and add no peak, so this costs no coverage.",
@@ -352,6 +352,25 @@
      "ceilings_fingerprint": "7a69c6f8c8589c16",
      "tree": "1cf560aa6cade818a8cd264105d6417ed6e2e721",
      "measured_on": "tt-quietbox:0"
+    },
+    "opendde-v2": {
+     "verdict": "FAIL",
+     "tokens_requested": 1536,
+     "tokens_padded": 1536,
+     "residues": 1536,
+     "msa_rows_effective": 8832,
+     "dram_peak_bytes": 11815560192,
+     "dram_total_bytes": 33923530240,
+     "wall_s": 790.9,
+     "mechanism": null,
+     "decided_by": "residency",
+     "ceiling_tokens": 1504,
+     "alloc_ceiling_tokens": 1504,
+     "alloc_ceiling_note": "1504 is the largest bucket-aligned size whose shapes ALLOCATE (screen); 1536 is the smallest that does not. A clean screen cannot rule out a Class B failure, so this is an upper bound on the completing ceiling, not a pass.",
+     "reason": null,
+     "ceilings_fingerprint": "a1ec44cf5d591c7f",
+     "tree": "2f7781e3f690438738540864a4265c92253f439b",
+     "measured_on": "tt-quietbox:3"
     }
    }
   },
