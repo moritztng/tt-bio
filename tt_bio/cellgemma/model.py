@@ -33,8 +33,11 @@ def _compute_config(
     device: Any = None,
     math_fidelity: Any = ttnn.MathFidelity.HiFi4,
 ) -> Any:
+    arch = device.arch()
+    if arch == ttnn.device.Arch.WORMHOLE_B0 and math_fidelity == ttnn.MathFidelity.HiFi4:
+        math_fidelity = ttnn.MathFidelity.HiFi3
     return ttnn.init_device_compute_kernel_config(
-        device.arch(),
+        arch,
         math_fidelity=math_fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
@@ -584,7 +587,7 @@ class CellGemmaTTNN:
         if static_cache.num_chunks > 1:
             chunks = static_cache.chunked_layers[src_idx]
             cs = static_cache.chunk_size
-            sh_cfg = _kv_shard_config(cs, hd)
+            sh_cfg = _kv_shard_config(cs, hd, max_x=self.device.compute_with_storage_grid_size().x)
             if not lw.is_kv_shared:
                 k = _linear(h, lw.k_proj_t, self.decode_mm_cfg)
                 v = _linear(h, lw.v_proj_t, self.decode_mm_cfg)
@@ -655,7 +658,7 @@ class CellGemmaTTNN:
                 v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
 
                 if bsz == b_pad:
-                    sh_cfg = _kv_shard_config(bsz, hd)
+                    sh_cfg = _kv_shard_config(bsz, hd, max_x=self.device.compute_with_storage_grid_size().x)
                     k_sh = ttnn.to_memory_config(k, sh_cfg)
                     v_sh = ttnn.to_memory_config(v, sh_cfg)
                     ttnn.experimental.paged_update_cache(k_cache, k_sh, update_idxs_tensor=cur_pos_tt)
