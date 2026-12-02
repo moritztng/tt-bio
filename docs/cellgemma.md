@@ -11,7 +11,9 @@ expressed genes, optionally reconstructed into full expression vectors with one 
 
 ```bash
 # Small-molecule perturbation on a bundled control cell
-tt-bio perturb --drug-name trametinib --concentration "0.5 uM" --control-dataset tahoe --output-dir out/
+tt-bio perturb --drug-name trametinib \
+  --smiles "CC1=C2C(=C(N(C1=O)C)NC3=C(C=C(C=C3)I)F)C(=O)N(C(=O)N2C4=CC(=CC=C4)NC(=O)C)C5CC5" \
+  --concentration "0.5 uM" --control-dataset tahoe --output-dir out/
 
 # Single or combinatorial CRISPR gene knockdown
 tt-bio perturb --gene-knockdown TP53 --gene-knockdown MDM2 --control-dataset k562 --output-dir out/
@@ -23,7 +25,9 @@ tt-bio perturb --cytokine IFNG --cell-input cell.h5ad --decoder tahoe --output-d
 tt-bio perturb --batch screen.csv --control-dataset tahoe --batch-size 4 --output-dir out/
 ```
 
-Results are written to `<output-dir>/perturb_results.json` when `--output-dir` is set.
+When `--output-dir` is set, results are written to `<output-dir>/perturb_results.json` (full
+predictions and decoded expression vectors) and `<output-dir>/perturb_summary.csv` (ranked DEG
+counts and top genes per perturbation).
 
 ## CLI options
 
@@ -46,7 +50,7 @@ Results are written to `<output-dir>/perturb_results.json` when `--output-dir` i
 | `--max-new-tokens` | `8192` | Maximum generated tokens. |
 | `--seed` | `None` | Random seed for deterministic sampling. |
 | `--batch-size` | `1` | Batch size (auto-shrinks on OOM). |
-| `--output-dir` | `None` | Directory to write `perturb_results.json`. |
+| `--output-dir` | `None` | Directory to write `perturb_results.json` and `perturb_summary.csv`. |
 | `--model-dir` | `None` | Local `google/cellgemma-e4b` checkpoint directory. |
 | `--backend` | `ttnn` | Execution backend (`ttnn` or `torch`). |
 

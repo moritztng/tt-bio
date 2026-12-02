@@ -6,7 +6,7 @@ import csv
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 import torch
@@ -40,7 +40,18 @@ class PerturbRequest:
 
 def resolve_model_dir(model_dir: str | Path | None = None) -> Path:
     if model_dir is not None:
-        return Path(model_dir)
+        p = Path(model_dir)
+        if not p.is_dir():
+            raise FileNotFoundError(
+                f"Model directory not found: {p}. Pass a valid --model-dir containing "
+                f"google/cellgemma-e4b weights, or omit --model-dir to download from Hugging Face."
+            )
+        if not (p / "config.json").is_file():
+            raise FileNotFoundError(
+                f"Model directory {p} is missing config.json. Pass a complete "
+                f"google/cellgemma-e4b checkpoint directory or omit --model-dir to download."
+            )
+        return p
     from huggingface_hub import snapshot_download
 
     return Path(snapshot_download(MODEL_ID))
@@ -105,6 +116,9 @@ def load_batch_manifest(
     else:
         raise ValueError(f"Unsupported batch manifest format: {p.suffix!r} (expected .json or .csv)")
 
+    if not rows:
+        raise ValueError(f"Batch manifest {p} contains no perturbation rows.")
+
     requests: list[PerturbRequest] = []
     for idx, row in enumerate(rows):
         gk = row.get("gene_knockdown")
@@ -113,20 +127,28 @@ def load_batch_manifest(
         cyt = row.get("cytokine")
         if isinstance(cyt, str) and cyt.strip():
             cyt = [c.strip() for c in cyt.replace(",", " ").split() if c.strip()]
-        ptext = build_perturbation_text(
-            drug_name=row.get("drug_name") or None,
-            smiles=row.get("smiles") or None,
-            concentration=row.get("concentration") or None,
-            gene_knockdown=gk or None,
-            cytokine=cyt or None,
-            treatment=row.get("treatment") or None,
-            perturbation_text=row.get("perturbation_text") or None,
-            kg_sentences=kg_sentences,
-            model_dir=model_dir,
-        )
+        try:
+            ptext = build_perturbation_text(
+                drug_name=row.get("drug_name") or None,
+                smiles=row.get("smiles") or None,
+                concentration=row.get("concentration") or None,
+                gene_knockdown=gk or None,
+                cytokine=cyt or None,
+                treatment=row.get("treatment") or None,
+                perturbation_text=row.get("perturbation_text") or None,
+                kg_sentences=kg_sentences,
+                model_dir=model_dir,
+            )
+        except ValueError as exc:
+            raise ValueError(f"Row {idx} in {p.name}: {exc}") from exc
         dec = row.get("decoder", default_decoder)
         if dec == "":
             dec = default_decoder
+        if dec is not None and str(dec).lower().strip() not in DECODER_NAMES:
+            raise ValueError(
+                f"Row {idx} in {p.name}: unknown decoder {dec!r}. "
+                f"Valid decoders: {', '.join(DECODER_NAMES)}"
+            )
         requests.append(
             PerturbRequest(
                 perturbation_text=ptext,
@@ -138,6 +160,45 @@ def load_batch_manifest(
             )
         )
     return requests
+
+
+def write_perturb_outputs(results: Sequence[dict[str, Any]], output_dir: str | Path) -> tuple[Path, Path]:
+    """Write perturb_results.json and perturb_summary.csv to output_dir."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    json_path = out_path / "perturb_results.json"
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(list(results), f, indent=2)
+
+    csv_path = out_path / "perturb_summary.csv"
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "id",
+                "decoder",
+                "n_upregulated",
+                "n_downregulated",
+                "top_upregulated",
+                "top_downregulated",
+                "perturbation_text",
+            ]
+        )
+        for r in results:
+            up = r.get("upregulated") or []
+            down = r.get("downregulated") or []
+            writer.writerow(
+                [
+                    r.get("id", ""),
+                    r.get("decoder") or "",
+                    len(up),
+                    len(down),
+                    " ".join(up[:10]),
+                    " ".join(down[:10]),
+                    str(r.get("perturbation_text", "")).replace("\n", " | "),
+                ]
+            )
+    return json_path, csv_path
 
 
 def run_perturb_batch(
@@ -152,8 +213,25 @@ def run_perturb_batch(
     batch_size: int = 1,
     output_dir: str | Path | None = None,
     use_decoder: bool = True,
+    progress_cb: Callable[[int, int, dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run one or more CellGemma perturbation predictions with OOM-safe chunking."""
+    if not requests:
+        raise ValueError("No perturbation requests provided.")
+    if temperature < 0:
+        raise ValueError(f"temperature must be >= 0, got {temperature}")
+    if max_new_tokens <= 0:
+        raise ValueError(f"max_new_tokens must be > 0, got {max_new_tokens}")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if use_decoder:
+        for req in requests:
+            if req.decoder is not None and req.decoder.lower().strip() not in DECODER_NAMES:
+                raise ValueError(
+                    f"Unknown CellGemma decoder {req.decoder!r}. "
+                    f"Valid decoders: {', '.join(DECODER_NAMES)}"
+                )
+
     from transformers import AutoTokenizer
 
     resolved_dir = resolve_model_dir(model_dir)
@@ -259,11 +337,18 @@ def run_perturb_batch(
                         rec["predicted_lfc"] = pred_lfc.tolist()
                         rec["genes"] = genes
                     results.append(rec)
+                    if progress_cb is not None:
+                        progress_cb(len(results), len(requests), rec)
                 idx += len(chunk)
             except RuntimeError as exc:
-                if "out of memory" in str(exc).lower() and cur_bs > 1:
-                    cur_bs = max(1, cur_bs // 2)
-                    continue
+                if "out of memory" in str(exc).lower():
+                    if cur_bs > 1:
+                        cur_bs = max(1, cur_bs // 2)
+                        continue
+                    raise RuntimeError(
+                        f"{exc} — Out of memory even at batch_size=1. "
+                        "Try lowering --max-new-tokens or freeing device memory."
+                    ) from exc
                 raise
     finally:
         if owns_device and device is not None:
@@ -272,10 +357,7 @@ def run_perturb_batch(
             ttnn.close_device(device)
 
     if output_dir is not None:
-        out_path = Path(output_dir)
-        out_path.mkdir(parents=True, exist_ok=True)
-        with open(out_path / "perturb_results.json", "w", encoding="utf-8") as f:
-            json.dump(results, f, indent=2)
+        write_perturb_outputs(results, output_dir)
 
     return results
 
