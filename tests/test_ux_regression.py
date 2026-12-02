@@ -724,6 +724,7 @@ def test_an_exemption_is_a_free_pass_only_with_a_reason(mod, monkeypatch):
     monkeypatch.setattr(mod.tt_bio_main, "SCREEN_MODELS", ("brand-new-model",),
                         raising=False)
     monkeypatch.setattr(mod, "LEGS_EXEMPT", {
+        **mod.LEGS_EXEMPT,
         "brand-new-model": "scored through the predict verb, which has its own leg"})
     mod._assert_full_model_coverage()
 
