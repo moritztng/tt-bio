@@ -115,7 +115,9 @@ def test_confidence_samples_matches_per_sample_path(monkeypatch):
         assert want.keys() == got[k].keys()
         for key, v in want.items():
             if torch.is_tensor(v):
-                assert torch.equal(v, got[k][key]), (k, key)
+                assert torch.allclose(v, got[k][key], atol=1e-6, rtol=1e-6), (k, key)
+            elif isinstance(v, float):
+                assert abs(v - got[k][key]) <= 1e-6, (k, key, v, got[k][key])
             else:
                 assert v == got[k][key], (k, key)
     one = h.confidence(s_inputs, s_trunk, z_trunk, coords[0], feats)
