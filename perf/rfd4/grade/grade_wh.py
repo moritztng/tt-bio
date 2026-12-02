@@ -145,9 +145,9 @@ ARM_SHA = {"ref": "00d10f67a9", "aw": "b45c84b16e", "awb": "7b20a865da", "bw": "
            # pbf / pbfb: Blackhole 256 b8 lane 4, rfn-land's candidate 5c94d7ce96 (pair_bias_fuse in NORMAL_LEVERS, D-rfn-133)
            # on its defaults against itself with the lever signed off (= main e012a44058's default set)
            "pbf": "5c94d7ce96", "pbfb": "5c94d7ce96-pair_bias_fuse",
-           # hoc / hocb: Blackhole 128 b32 lane 32, wk/rfn-grade2-hoc@63f6ef9cee (main 14c9353132 + 5c2b464fdc heads_on_card)
+           # hoc / hocb: Blackhole 128 b32 lane 32, wk/rfn-grade2-hoc@f7616f8e38 (main 14c9353132 + 5c2b464fdc heads_on_card)
            # --heads-on-card vs default off (= main 14c9353132)
-           "hoc": "63f6ef9cee+heads_on_card", "hocb": "63f6ef9cee",
+           "hoc": "f7616f8e38+heads_on_card", "hocb": "f7616f8e38",
            # prc / prcb4: wk/rfn-wh-rest 9dcd610461 (base main e61c3496fd) with TT_BIO_LEVERS=+pair_recycle; prb / prbb4
            # the same tree with the lever off, same chip (submit_ab.sh).
            "prc": "9dcd610461+pair_recycle", "prcb4": "9dcd610461+pair_recycle",
