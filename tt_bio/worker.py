@@ -3401,8 +3401,16 @@ def _execute_dock_job_inprocess(
         row["name"] = dock_job.name
         options = DockOptions.from_dict(cfg.get("options") or {})
         out_dir = workdir / "out"
+
+        def _emit_stage(stage: str) -> None:
+            try:
+                client.event(run_id, worker_id,
+                             {"event": "stage", "stage": stage, **meta, "name": row["name"]})
+            except Exception:
+                pass
+
         summary = dock_run.dock([dock_job], options, out_dir, download=True,
-                                model=_dock_model(options))
+                                model=_dock_model(options), progress=_emit_stage)
         row.update({"status": "ok", "files": summary["docked"][0]["files"],
                     "failed_samples": summary["docked"][0]["failed_samples"],
                     "runtime_s": round(time.time() - t0, 1)})
