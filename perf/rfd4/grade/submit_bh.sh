@@ -18,9 +18,12 @@
 #   bw / bwb    tb45c84b16e chip 0 "" 352, LANE=4 BLANE=2 (D-rfn-124: the auto_width rule's width 4 against main's 2)
 #   prd / prdb  t253a548132 chip 0 "" 256, BATCH=8 LANE=4 BLEV=-pair_recycle (D-rfn-121: rfn-land's flip candidate vs main's default set)
 #   pbf / pbfb  t5c94d7ce96 chip 0 "" 256, BATCH=8 LANE=4 BLEV=-pair_bias_fuse (D-rfn-133: pair_bias_fuse flip candidate vs main e012a44058)
+#   hoc / hocb  tc5eaa8de88 chip 3 "" 128, BATCH=32 LANE=32 BATCHES=1 LEXTRA=--heads-on-card (rfn-bh-heads: heads_on_card at 128 b32)
 set -u
 larm=$1 barm=$2 TREE=$(realpath "$3") N=$4 OUT=$(realpath -m "$5") lev=$6 SIZE=${7:-512} SECS=${8:-2700}
 BATCH=${BATCH:-4} LANE=${LANE:-1} BLANE=${BLANE:-${LANE:-1}} BLEV=${BLEV:-}
+BATCHES=${BATCHES:-$(( 16 / BATCH > 0 ? 16 / BATCH : 1 ))}
+LEXTRA=${LEXTRA:-} BEXTRA=${BEXTRA:-}
 PY=${PY:-$HOME/scratch/shipflow/venv312-69dab5fb807c/bin/python}
 W=${W:-$HOME/rfd4-bundle}; SPEC=${SPEC:-$HOME/rfn-census/inputs/pdl1-$SIZE.yaml}
 BOOK="python3 $HOME/spd/feed/book.py"; OWN=${OWN:-rfn-grade2}  # book.py keeps one booking an owner: a second chain needs its own OWN
@@ -39,14 +42,15 @@ exec 9>"$HOME/spd_qb2_chip$N.lock"; flock -w 600 9 || { stamp "lock timeout"; $B
 stamp "window open, ends $(date -u -d @"$E" +%TZ)"
 export TT_VISIBLE_DEVICES=$N TT_BIO_LEASE_CARDS=$N TT_BIO_LEASE_HOLDER=worker:$OWN
 one() {  # one <L|B> <part> <seed base>
-  local arm l w; if [ "$1" = L ]; then arm=$larm l=$lev w=$LANE; else arm=$barm l=$BLEV w=$BLANE; fi
+  local arm l w ex; if [ "$1" = L ]; then arm=$larm l=$lev w=$LANE ex=$LEXTRA; else arm=$barm l=$BLEV w=$BLANE ex=$BEXTRA; fi
   local O=$OUT/$arm-$2
   [ -f "$O/done" ] && return 0
-  [ $(( E - $(date +%s) )) -lt 660 ] && { stamp "window short, skip $arm-$2"; return 1; }
+  [ $(( E - $(date +%s) )) -lt 300 ] && { stamp "window short, skip $arm-$2"; return 1; }
   rm -rf "$O"
+  # shellcheck disable=SC2086
   TT_BIO_LEVERS=$l PYTHONPATH=$TREE timeout 900 "$PY" "$TREE/perf/rfd4/fair/run.py" --spec "$SPEC" --weights "$W" \
     --out "$O" --part bh-grade --shared-box --max-foreign-cores 60 --batch $BATCH --lane-width $w \
-    --batches $(( 16 / BATCH )) --max-attempts 4 --seed "$3" > "$O.log" 2>&1
+    --batches $BATCHES --max-attempts 4 --seed "$3" $ex > "$O.log" 2>&1
   local rc=$?; stamp "$arm-$2 rc=$rc"
   [ $rc = 0 ] && { echo "$N" > "$O/chip"; touch "$O/done"; }
   return $rc
