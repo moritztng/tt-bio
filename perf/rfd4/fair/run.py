@@ -109,6 +109,8 @@ def main():
                     help="run a batch as interleaved lanes of at most this many designs a trunk call "
                          "(`sampler.run_lanes`), so one lane's host work hides behind another's trunk; "
                          "default: the whole batch in one trunk call")
+    ap.add_argument("--heads-on-card", action="store_true",
+                    help="run the RFD4 readout heads on the Tenstorrent device")
     a = ap.parse_args()
     if a.shared_box and a.part == "p150a":
         ap.error("--shared-box is a dev line; the gated p150a number needs the box to itself")
