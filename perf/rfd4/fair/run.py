@@ -173,12 +173,7 @@ def main():
         rec = {"kind": kind, "phase": phase, "size": size, "batch": width, "lane_width": lane, "width_achieved": engine.chunk_width,
                "designs": width, "wall_s": round(wall, 3), "designs_per_s": round(width / wall, 5),
                "featurize_s": round(t_feat, 3), "design_s": round(t_design, 3),
-<<<<<<< HEAD
-               "write_s": round(wall - t_feat - t_design, 3), "recipe": "thinking_medium",
-=======
-               "write_s": round(wall - t_feat - t_design, 3), "overlap_writes": overlap,
-               "heads_on_card": engine.heads_on_card, "recipe": "thinking_medium",
->>>>>>> 5c2b464fdc (rfd4: the heads can run on the card where they sit between trunk calls (off by default, ungraded))
+               "write_s": round(wall - t_feat - t_design, 3), "heads_on_card": engine.heads_on_card, "recipe": "thinking_medium",
                "steps": engine.spec.nsteps, "trunk_passes": passes, "seed": seed, "rng": "per_design",
                "trunk_passes_counted": per_design(ran["trunk_passes"], width),
                "trunk_blocks_counted": per_design(ran["trunk_blocks"], width),
