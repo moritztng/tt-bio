@@ -235,6 +235,9 @@ EXEMPT = {
                 "network is a radius graph over residues and ligand atoms, not a token trunk, so "
                 "the polymer-sequence fixture is not a valid input and a token bar does not "
                 "describe its memory. Needs a receptor-plus-ligand cell walked up in residues.",
+    "cellgemma": "single-cell perturbation LLM (tt-bio perturb): its input is an AnnData .h5ad "
+                 "gene-expression matrix rather than a polymer sequence, and its memory scales "
+                 "with batch size and LLM context length rather than 1536 polymer tokens.",
     "saprot-1.3b": "structure-aware embeddings, and the checkpoint is not in the local weights "
                    "cache on this host. saprot-35m and saprot-650m carry the same code path at "
                    "the bar; this one is a weights gap, not a code gap.",

@@ -1348,6 +1348,10 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
                 "fill it in: nobody walked this ladder on a Galaxy chip.",
         ),
     },
+    "cellgemma": {
+        "wh": _unmeasured("single-cell perturbation LLM (tt-bio perturb); context/batch ceiling not walked on Wormhole"),
+        "bh": _unmeasured("single-cell perturbation LLM (tt-bio perturb); context/batch ceiling not walked on Blackhole"),
+    },
 }
 
 _NO_ROW = _unmeasured("no row for this architecture: nothing has been measured on it")

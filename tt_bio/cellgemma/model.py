@@ -539,7 +539,8 @@ class CellGemmaTTNN:
         )
         if lw.is_sliding:
             sdpa_kwargs["sliding_window_size"] = cfg.sliding_window
-        out = ttnn.transformer.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
+        from tt_bio.tenstorrent import fused_sdpa
+        out = fused_sdpa(q, k, v, **sdpa_kwargs)
 
         out = ttnn.transformer.concatenate_heads(out)
         out = ttnn.reshape(out, (bsz, seq_pad, hq * hd))

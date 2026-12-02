@@ -747,6 +747,7 @@ SIZE_LADDER_EXEMPT.update({
         ("saprot-35m",  "structure-aware embeddings, no fold path"),
         ("saprot-650m", "structure-aware embeddings, no fold path"),
         ("saprot-1.3b", "structure-aware embeddings, no fold path"),
+        ("cellgemma",   "single-cell perturbation LLM (tt-bio perturb), no fold path"),
     )
 })
 # The ladder is every predict and affinity model not exempted above, read off tt_bio.main's own

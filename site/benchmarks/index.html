@@ -216,6 +216,17 @@ details.disclose > div{ padding-top:var(--s-4); }
   </div>
 
   <div class="mgroup">
+    <h3>Single-cell perturbation</h3>
+    <div class="tablewrap"><table class="mtable">
+      <thead><tr><th>--model</th><th>Model</th><th>Predicts</th><th>Input</th></tr></thead>
+      <tbody>
+        <tr><td>cellgemma</td><td>CellGemma E4B</td><td>post-perturbation single-cell gene expression</td><td>AnnData <code>.h5ad</code> plus drug or genetic perturbation</td></tr>
+      </tbody>
+    </table></div>
+    <p class="mnote">CellGemma runs under <code>tt-bio perturb</code>, on the card by default.</p>
+  </div>
+
+  <div class="mgroup">
     <h3>Protein design</h3>
     <div class="tablewrap"><table class="mtable">
       <thead><tr><th>--model</th><th>Model</th><th>Designs</th><th>Input</th></tr></thead>

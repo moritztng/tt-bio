@@ -53,8 +53,9 @@ def resolve_model_dir(model_dir: str | Path | None = None) -> Path:
             )
         return p
     from huggingface_hub import snapshot_download
+    from tt_bio.weights import hf_revision
 
-    return Path(snapshot_download(MODEL_ID))
+    return Path(snapshot_download(MODEL_ID, revision=hf_revision(MODEL_ID)))
 
 
 def build_perturbation_text(
