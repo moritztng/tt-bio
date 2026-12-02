@@ -410,7 +410,7 @@ def test_template_and_rna_msa_search_match_upstream():
     MSA names follows upstream's formula."""
     import hashlib
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "perf" / "opendde-v2"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "perf" / "opendde_v2"))
     from features_mt import CASES, RNA
 
     root = Path(_MT)

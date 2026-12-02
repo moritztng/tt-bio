@@ -48,7 +48,7 @@ def _head(N, n_atom, c_s=449, c_z=32, nb=50, g=None):
     g = g or torch.Generator().manual_seed(0)
     r = lambda *s: torch.randn(*s, generator=g)
     h = P.ConfidenceHead.__new__(P.ConfidenceHead)
-    h.dev, h.pf = None, None
+    h.dev, h.pf, h._c_s = None, None, 384
     h._w = {
         "input_strunk_ln.weight": r(384), "input_strunk_ln.bias": r(384),
         "linear_no_bias_s1.weight": r(c_z, c_s), "linear_no_bias_s2.weight": r(c_z, c_s),

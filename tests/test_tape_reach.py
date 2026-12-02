@@ -35,6 +35,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent / "tt_bio"
 ALLOWED = {
     "esmfold2_runtime.py", "main.py", "mm_generic.py", "opendde.py", "protenix.py",
     "token_axis.py", "worker.py",
+    # `cellgemma/runner.py` is the CLI/worker entry point for `tt-bio perturb`, not device work
+    # under a tape, and imports ttnn lazily so the module imports without the wheel.
+    "cellgemma/runner.py",
     # `train/` reaches ttnn from outside any forward: `tensors.py` is the host-transfer pair
     # and says in its own docstring that the import is deferred so the module imports without
     # the wheel, and `mesh.py` all-reduces GRADIENTS between chips, after the backward has

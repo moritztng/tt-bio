@@ -203,6 +203,7 @@ MOL1_REPO = "RUIMA294264/Mol-1"
 #: The ESM-2 650M Nesso-1 conditions on (tt_bio/nesso1_input.py). The hub now redirects it to
 #: biohub/, but transformers caches it under the name asked for, so this name is the key.
 ESM2_650M_REPO = "facebook/esm2_t33_650M_UR50D"
+CELLGEMMA_REPO = "google/cellgemma-e4b"
 
 HF_REVISIONS = {
     ESMFOLD2_REPO: "8fc3ff471022fdce52c77030685eb775de0c00a3",
@@ -218,6 +219,7 @@ HF_REVISIONS = {
     NESSO_REPO: NESSO_REVISION,
     RFD4_REPO: "48377e45eb25a4fce8d2aff56c1a659b726d2106",
     ESM2_650M_REPO: "08e4846e537177426273712802403f7ba8261b6c",
+    CELLGEMMA_REPO: "6212145e0131d3744171739ea5232afc6aaa7c76",
 }
 
 # Repo owners whose pushes we control, so their rows track the default branch.
@@ -554,6 +556,9 @@ _ROWS: tuple[Artifact, ...] = (
              filename="of3-ob-2025-06-30-174k.pt",
              url=f"{OF3_BASE}/of3-ob-2025-06-30-174k.pt", approx_bytes=2287872989,
              note="OpenBind-0, upstream openfold-3 v0.5.0"),
+    Artifact("cellgemma", ("cellgemma",), "hf-repo", "Apache-2.0 (Google)",
+             repo=CELLGEMMA_REPO, approx_bytes=16000000000,
+             note="CellGemma E4B single-cell perturbation model"),
 )
 
 ARTIFACTS: dict[str, Artifact] = {a.key: a for a in _ROWS}

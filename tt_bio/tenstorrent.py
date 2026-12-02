@@ -3819,7 +3819,7 @@ def _sdpa32_fused(qkv, mask, scale: float, heads: int, out_dtype=ttnn.float32, c
     return out
 
 
-def fused_sdpa(q, k, v, attn_mask=None, *, scale: float, **kw):
+def fused_sdpa(q, k, v, attn_mask=None, *, scale: float, is_causal: bool = False, **kw):
     """`ttnn.transformer.scaled_dot_product_attention`, never unmasked. Every tt_bio call of the
     fused op goes through here; `tests/test_fused_sdpa_single_site.py` fails on one that does not.
 
@@ -3836,7 +3836,7 @@ def fused_sdpa(q, k, v, attn_mask=None, *, scale: float, **kw):
     already on the device and the replay reads a buffer that stays alive. Only lengths that reach
     here unmasked are cached, one [Lq, Lk] bf16 tile grid each.
     """
-    if attn_mask is None:
+    if attn_mask is None and not is_causal:
         dev = q.device()
         dkey = (("mesh", tuple(dev.get_device_ids())) if hasattr(dev, "get_device_ids")
                 else ("dev", int(dev.id())) if hasattr(dev, "id") else id(dev))
@@ -3849,7 +3849,7 @@ def fused_sdpa(q, k, v, attn_mask=None, *, scale: float, **kw):
     if q.dtype == ttnn.float32:
         return _sdpa_fp32(q, k, v, attn_mask, scale)
     return ttnn.transformer.scaled_dot_product_attention(
-        q, k, v, attn_mask=attn_mask, is_causal=False, scale=scale, **kw)
+        q, k, v, attn_mask=attn_mask, is_causal=is_causal, scale=scale, **kw)
 
 
 def _sdpa_fp32(q, k, v, mask, scale):
@@ -9741,6 +9741,7 @@ TRACE_REGIONS = {
     # Blackhole only, `tt-bio train --mesh` refuses a Wormhole host, and sized against Blackhole's
     # 3.984 GiB bank; it is more than a whole Wormhole bank would survive.
     "rfd4_spmd": {"blackhole": 768 << 20},
+    "cellgemma": {"wormhole_b0": 32 << 20, "blackhole": 32 << 20},    # CellGemma decode trace, PROVISIONAL
 }
 
 

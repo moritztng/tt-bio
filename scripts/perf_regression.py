@@ -451,6 +451,9 @@ SPECS_EXEMPT: dict[str, str] = {
                 "from its card run, not from main",
     "rfd4": "not yet seeded -- TODO: measure and add a SPECS entry (design kind, "
             "same designs/s protocol as rfd3) once the port is graded on card",
+    "cellgemma": "single-cell perturbation LLM (tt-bio perturb): benchmarked in tokens/s on "
+                 "AnnData expression inputs (tests/test_cellgemma_perf.py), not protein-length "
+                 "fold wall-time",
 }
 
 

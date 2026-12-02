@@ -107,4 +107,5 @@ def test_batched_traced_decode_parity_and_throughput():
                 tt_model.release_decode_trace(trace_state)
             traced_cache.deallocate()
     finally:
-        ttnn.close_device(device)
+        from tt_bio import tenstorrent
+        tenstorrent._close_device_locked(device)

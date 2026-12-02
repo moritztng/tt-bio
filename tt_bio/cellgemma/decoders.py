@@ -55,8 +55,9 @@ def _resolve_repo_file(filename: str, model_dir: str | Path | None = None) -> Pa
         if p.exists():
             return p
     from huggingface_hub import hf_hub_download
+    from tt_bio.weights import hf_revision
 
-    return Path(hf_hub_download(MODEL_ID, filename))
+    return Path(hf_hub_download(MODEL_ID, filename, revision=hf_revision(MODEL_ID)))
 
 
 def load_decoder(

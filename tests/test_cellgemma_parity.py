@@ -122,7 +122,8 @@ def test_non_multiple_of_32_prompt_length_parity():
             tt_dec = tt_model.forward(ids[:, -1:], kv_cache=tt_kv, last_token_only=True)
         assert _pcc(ref_dec, tt_dec) > 0.999
     finally:
-        ttnn.close_device(device)
+        from tt_bio import tenstorrent
+        tenstorrent._close_device_locked(device)
 
 
 def test_ttnn_component_and_end_to_end_parity():
@@ -159,4 +160,5 @@ def test_wormhole_smoke_if_available():
         assert torch.isfinite(tt_logits).all()
         assert _pcc(ref_logits, tt_logits) > 0.99
     finally:
-        ttnn.close_device(device)
+        from tt_bio import tenstorrent
+        tenstorrent._close_device_locked(device)

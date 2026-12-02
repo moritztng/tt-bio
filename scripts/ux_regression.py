@@ -235,7 +235,9 @@ CKPT_POLICY: dict[str, tuple[str, str]] = {
 # purpose: every shipped model is gated. An entry here needs a specific,
 # mechanical reason — never "it shares a code path with a covered model", which is
 # the exact reasoning that let opendde-abag ship with zero perf coverage.
-LEGS_EXEMPT: dict[str, str] = {}
+LEGS_EXEMPT: dict[str, str] = {
+    "cellgemma": "single-cell perturbation LLM (tt-bio perturb): takes AnnData .h5ad expression matrices and the google/cellgemma-e4b checkpoint rather than protein sequences or structure inputs, so the sequence/structure UX legs cannot drive it; covered by its own perturb CLI and parity tests",
+}
 
 # Nothing ever revisits an entry that carries a reason, so a transient one ("the box was
 # down in September") makes the gap permanent. An entry is structural or it is not an
