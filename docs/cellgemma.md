@@ -54,4 +54,8 @@ counts and top genes per perturbation).
 | `--model-dir` | `None` | Local `google/cellgemma-e4b` checkpoint directory. |
 | `--backend` | `ttnn` | Execution backend (`ttnn` or `torch`). |
 
+## Performance
+
+On a 32-chip Blackhole Galaxy (32x p150a, TP=1 data-parallel, live AICLK 1281-1350 MHz), CellGemma runs at **12.58 simulations/s** (0.393 simulations/s per chip), **5.18x** simulations per hardware dollar compared to a DGX B200 running vLLM with prefix caching and FP8 KV cache (**6.42x** vs cold-prompt BF16).
+
 Code: Apache-2.0.
