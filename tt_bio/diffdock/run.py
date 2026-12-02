@@ -45,7 +45,8 @@ class PoseRolloutFailed(RuntimeError):
 
 
 def dock(jobs: list[DockJob], options: DockOptions, out_dir, *, cache=None,
-         isolate: bool = False, download: bool = False, model=None) -> dict:
+         isolate: bool = False, download: bool = False, model=None,
+         progress=None) -> dict:
     """Dock every job, writing upstream's layout under ``out_dir``. Returns a summary.
 
     Each docked complex carries ``failed_samples``: how many of its samples the rollout
@@ -63,7 +64,7 @@ def dock(jobs: list[DockJob], options: DockOptions, out_dir, *, cache=None,
     for job in jobs:
         try:
             written, n_failed = _dock_one(job, options, out_dir / job.name, cache=cache,
-                                          model=model)
+                                          model=model, progress=progress)
             done.append({"name": job.name, "files": [p.name for p in written],
                          "failed_samples": n_failed})
         except Exception as e:                       # noqa: BLE001 - reported, not swallowed
@@ -95,9 +96,12 @@ def load_model(options: DockOptions, *, cache=None, download: bool = False):
 
 
 def _dock_one(job: DockJob, options: DockOptions, write_dir: Path, *, cache=None,
-              model=None):
+              model=None, progress=None):
+    emit = progress or (lambda _stage: None)
+    emit("prepare")
     receptor = _receptor_structure(job, write_dir)
     if options.no_model:
+        emit("sample")
         mol = seed_pose.load_ligand(job.ligand)
         centre = seed_pose.receptor_centre(receptor)
         poses = seed_pose.seed_poses(mol, centre, options, n=options.diffusion_samples)
@@ -109,14 +113,19 @@ def _dock_one(job: DockJob, options: DockOptions, write_dir: Path, *, cache=None
         # is the confidence model's real output, not a docking result.
         confidences = None
         if options.confidence_checkpoint is not None:
+            emit("score")
             poses, confidences = rank_poses(poses, mol, receptor, options, cache=cache,
                                             name=job.name)
+        emit("save")
         return output.write_poses(write_dir, mol, poses, confidences=confidences), 0
+    if progress is not None:
+        return _sample_one(job, options, write_dir, receptor, model, cache=cache,
+                           progress=emit)
     return _sample_one(job, options, write_dir, receptor, model, cache=cache)
 
 
 def _sample_one(job: DockJob, options: DockOptions, write_dir: Path, receptor: Path,
-                model, *, cache=None):
+                model, *, cache=None, progress=None):
     """The real path: build the graph, roll the diffusion out, rank, write.
 
     The score network arrives through :mod:`tt_bio.diffdock.network`, the rollout's only
@@ -126,6 +135,8 @@ def _sample_one(job: DockJob, options: DockOptions, write_dir: Path, receptor: P
 
     from tt_bio.diffdock import (confidence_model, esm, input as dfd_input, neighbour_cap,
                                  sampling)
+
+    emit = progress or (lambda _stage: None)
 
     spec = dfd_input.ComplexSpec(name=job.name, protein_path=str(receptor),
                                  ligand_description=job.ligand)
@@ -159,6 +170,7 @@ def _sample_one(job: DockJob, options: DockOptions, write_dir: Path, receptor: P
             no_torsion=model.config.no_torsion, centre=centre)
         return start, noise
 
+    emit("sample")
     rollout = _roll_out(model, graph, draw, cfg, bounds, options, rot_edges)
 
     from rdkit import Chem
@@ -183,6 +195,8 @@ def _sample_one(job: DockJob, options: DockOptions, write_dir: Path, receptor: P
         log.warning("%s: %d of %d samples failed during the rollout and are not written",
                     job.name, n_failed, len(rollout.failed))
     poses = (rollout.poses + graph.original_center).numpy()[kept]
+    if not options.no_confidence:
+        emit("score")
     confidences = None if options.no_confidence else model.confidence(graph, rollout.poses)
     order = kept
     if confidences is not None:
@@ -202,6 +216,7 @@ def _sample_one(job: DockJob, options: DockOptions, write_dir: Path, receptor: P
     if options.save_trajectory and rollout.trajectory:
         frames = [(f + graph.original_center).numpy() for f in rollout.trajectory]
         trajectories = [output.trajectory_pdb(mol, [f[b] for f in frames]) for b in order]
+    emit("save")
     return output.write_poses(write_dir, mol, poses, confidences=confidences,
                               trajectories=trajectories), n_failed
 
