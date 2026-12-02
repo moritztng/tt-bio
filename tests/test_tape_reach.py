@@ -82,9 +82,9 @@ ALLOWED = {
     "af2_structure.py",
     # RFD4 is inference only and nothing tapes it. The engine defers the import so the package
     # imports without the wheel, and reads only `ttnn.float32` from it. `pair.py` holds the
-    # host-side `PairSplit` that the ttnn-free `network.py` imports beside the card's
-    # `PairOnCard`, so it defers for the same reason.
-    "rfd4/engine.py", "rfd4/pair.py",
+    # host-side `PairSplit` that `network.py` imports beside the card's `PairOnCard`, and
+    # `network.py` defers the import in `_card_heads` / `release` for the same reason.
+    "rfd4/engine.py", "rfd4/pair.py", "rfd4/network.py",
     # DiffDock-L is inference only and nothing tapes it either. `device.py`, `capture.py` and
     # `edge_tile.py` (whose plan the CPU tests build) defer the import so `tt-bio dock` and the
     # CPU reference path import without the wheel. `device_loop.py` is the resident rollout:
