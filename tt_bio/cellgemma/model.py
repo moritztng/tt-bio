@@ -509,16 +509,24 @@ class CellGemmaTTNN:
                 shared_kv[lw.layer_type] = (k, v)
 
         # FlashAttention-2 prefill (handles GQA, causal mask, and sliding window natively)
+        grid = self.device.compute_with_storage_grid_size()
+        qcs = 128 if hd <= 256 and seq_pad >= 128 else (64 if seq_pad >= 64 else 32)
+        kcs = 128 if hd <= 256 and seq_pad >= 128 else (64 if seq_pad >= 64 else 32)
         sdpa_kwargs: dict[str, Any] = dict(
             is_causal=True,
             scale=1.0,
             compute_kernel_config=self.sdpa_prefill_compute_cfg,
+            program_config=ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=grid,
+                q_chunk_size=qcs,
+                k_chunk_size=kcs,
+            ),
         )
         if lw.is_sliding:
             sdpa_kwargs["sliding_window_size"] = cfg.sliding_window
         out = ttnn.transformer.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
 
-        out = ttnn.permute(out, (0, 2, 1, 3))
+        out = ttnn.transformer.concatenate_heads(out)
         out = ttnn.reshape(out, (bsz, seq_pad, hq * hd))
         out = _linear(out, lw.o_proj_t, self.prefill_mm_cfg)
 
