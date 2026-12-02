@@ -439,6 +439,8 @@ class FlowNetwork:
 
     def release(self) -> None:
         """Free the emit masks the card's heads read; the heads' weights belong to the engine."""
+        if not self._head_masks:
+            return
         import ttnn
 
         for masks in self._head_masks.values():
