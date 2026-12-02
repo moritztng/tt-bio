@@ -31,6 +31,7 @@ def test_regroup_at_il4_takes_wider_groups(monkeypatch):
     """trimul_t1_il4g: OpenDDE v2's c_z 512 key at 4-row items fits 4 groups (8 + 8 + 8 + 8 launches); at the plan's
     own rows, or with the lever off, the plan's 8 groups and the lnpass layout stand."""
     from tt_bio import tenstorrent as T
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: 1461760)
     key = (16, 32, 16)
     assert TT.t1_regroup(key, False, 4) == 8 and TT.t1_regroup(key, False, 8) == 8
     with T.levers({"trimul_t1_il4g"}):

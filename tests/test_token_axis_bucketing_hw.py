@@ -100,6 +100,10 @@ NO_SHARED_INPUT = {
     "diffdock": "`tt-bio dock` takes a receptor and a ligand, not a fasta, and its only reduce is "
                 "the masked scatter; censused by tests/test_diffdock_conv.py::"
                 "test_padding_does_not_change_a_real_row, real rows bit-identical to the unpadded layer",
+    "cellgemma": "`tt-bio perturb` takes an AnnData .h5ad expression matrix, not a protein fasta; "
+                 "covered by tests/test_cellgemma_parity.py and tests/test_cellgemma_perf.py",
+    "opendde-v2": "non-public checkpoint (Aureka Research); public gate trees do not carry its "
+                  "weights, and its trunk shares OpenDDE's bucketed path censused by opendde",
 }
 _RFD3_TARGET = os.path.join(REPO, "perf", "wh-correctness", "results", "payloads",
                             "des_rfd3_binder.json")

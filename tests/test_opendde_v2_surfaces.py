@@ -20,7 +20,7 @@ def trees(tmp, registered=True):
     t, j, c = tmp / "tt", tmp / "jf", tmp / "cw"
     for f in ("README.md", "CHANGELOG.md", "NOTICE", "tt_bio/capabilities.py"):
         (t / f).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(ROOT / f, t / f)
+        shutil.copyfile(ROOT / f, t / f)
     cap = t / "tt_bio/capabilities.py"
     if registered:
         with open(cap, "a") as fh:
