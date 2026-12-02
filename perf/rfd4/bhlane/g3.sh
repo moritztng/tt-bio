@@ -72,13 +72,16 @@ for a in $ARMS; do
     if [ "$a" = board ]; then
         timeout 900 "$PY" "$TREE/perf/rfd4/bhlane/lanes.py" --spec "$IN/pdl1-256.yaml" --weights "$ROOT/bundle" \
             --out "$OUT/board.json" --designs 8 --widths 4 --reps 2 > "$OUT/board.log" 2>&1
+        rc=$?
     else
         IFS=: read -r s b lw <<< "$a"
         timeout "$([ "$s" = 512 ] && echo 4200 || echo 1500)" "$PY" "$TREE/perf/rfd4/fair/run.py" \
             --spec "$IN/pdl1-$s.yaml" --weights "$ROOT/bundle" --out "$OUT/main-$s-b$b${lw:+l$lw}" --part p150a \
-            --batch "$b" ${lw:+--lane-width "$lw"} | grep -E '"kind": "(cold|summary|error|abort)"|Error'
+            --batch "$b" ${lw:+--lane-width "$lw"} > "$OUT/arm-$a.log" 2>&1
+        rc=$?
+        grep -E '"kind": "(cold|summary|error|abort)"|Error' "$OUT/arm-$a.log" || true
     fi
-    rc=${PIPESTATUS[0]}; echo "$rc" > "$OUT/$a.rc"; echo "arm $a rc=$rc $(now) load $(cut -d' ' -f1 /proc/loadavg)"
+    echo "$rc" > "$OUT/$a.rc"; echo "arm $a rc=$rc $(now) load $(cut -d' ' -f1 /proc/loadavg)"
     timeout 300 rsync -a --exclude="*.cif" "$OUT/" "$PCDST" || echo "rsync to pc failed"
 done
 $BOOK rm $OWNER
