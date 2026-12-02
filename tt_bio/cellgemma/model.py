@@ -214,12 +214,16 @@ class _TTLayerWeights:
         self.q_proj_t = _to_tt(state[p + "self_attn.q_proj.weight"].t(), device, weight_dtype)
         self.q_norm = _to_tt(state[p + "self_attn.q_norm.weight"], device, ttnn.bfloat16)
         if not self.is_kv_shared:
-            self.k_proj_t = _to_tt(state[p + "self_attn.k_proj.weight"].t(), device, weight_dtype)
-            self.v_proj_t = _to_tt(state[p + "self_attn.v_proj.weight"].t(), device, weight_dtype)
+            k_t = state[p + "self_attn.k_proj.weight"].t()
+            v_t = state[p + "self_attn.v_proj.weight"].t()
+            self.k_proj_t = _to_tt(k_t, device, weight_dtype)
+            self.v_proj_t = _to_tt(v_t, device, weight_dtype)
+            self.kv_proj_t = _to_tt(torch.cat([k_t, v_t], dim=-1), device, weight_dtype)
             self.k_norm = _to_tt(state[p + "self_attn.k_norm.weight"], device, ttnn.bfloat16)
         else:
             self.k_proj_t = None
             self.v_proj_t = None
+            self.kv_proj_t = None
             self.k_norm = None
         self.o_proj_t = _to_tt(state[p + "self_attn.o_proj.weight"].t(), device, weight_dtype)
 
@@ -264,7 +268,14 @@ class CellGemmaTTNN:
         )
         self.sdpa_decode_compute_cfg = ttnn.init_device_compute_kernel_config(
             device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
+        self.decode_mm_cfg = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.LoFi,
             math_approx_mode=False,
             fp32_dest_acc_en=False,
             packer_l1_acc=True,
@@ -464,26 +475,30 @@ class CellGemmaTTNN:
         hkv = cfg.num_key_value_heads
         hd = lw.head_dim
 
-        q = _linear(h, lw.q_proj_t, self.prefill_mm_cfg)
-        q = ttnn.reshape(q, (bsz, seq_pad, hq, hd))
-        q = _rms_norm(q, lw.q_norm, cfg.rms_norm_eps, self.compute_cfg)
-        q = ttnn.permute(q, (0, 2, 1, 3))  # [B, Hq, S, D]
-        q = ttnn.experimental.rotary_embedding(q, cos_tt, sin_tt)
-
+        q_raw = _linear(h, lw.q_proj_t, self.prefill_mm_cfg)
+        q_4d = ttnn.reshape(q_raw, (bsz, 1, seq_pad, hq * hd))
         if lw.is_kv_shared:
+            q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                q_4d, None, num_heads=hq, num_kv_heads=0, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            ttnn.deallocate(q_raw)
+            q = _rms_norm(q, lw.q_norm, cfg.rms_norm_eps, self.compute_cfg)
+            q = ttnn.experimental.rotary_embedding(q, cos_tt, sin_tt)
             k, v = shared_kv[lw.layer_type]
             k_owned = False
         else:
-            k = _linear(h, lw.k_proj_t, self.prefill_mm_cfg)
-            v = _linear(h, lw.v_proj_t, self.prefill_mm_cfg)
-            k = ttnn.reshape(k, (bsz, seq_pad, hkv, hd))
-            v = ttnn.reshape(v, (bsz, seq_pad, hkv, hd))
+            kv_raw = _linear(h, lw.kv_proj_t, self.prefill_mm_cfg)
+            kv_4d = ttnn.reshape(kv_raw, (bsz, 1, seq_pad, 2 * hkv * hd))
+            q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+                q_4d, kv_4d, num_heads=hq, num_kv_heads=hkv, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            ttnn.deallocate(q_raw)
+            ttnn.deallocate(kv_raw)
+            q = _rms_norm(q, lw.q_norm, cfg.rms_norm_eps, self.compute_cfg)
+            q = ttnn.experimental.rotary_embedding(q, cos_tt, sin_tt)
             k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
-            k = ttnn.permute(k, (0, 2, 1, 3))  # [B, Hkv, S, D]
             k = ttnn.experimental.rotary_embedding(k, cos_tt, sin_tt)
-
             v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
-            v = ttnn.permute(v, (0, 2, 1, 3))  # [B, Hkv, S, D]
             k_owned = not lw.stores_shared_kv
 
             if static_cache is not None:
@@ -554,7 +569,7 @@ class CellGemmaTTNN:
         hkv = cfg.num_key_value_heads
         hd = lw.head_dim
 
-        q = _linear(h, lw.q_proj_t, self.compute_cfg)
+        q = _linear(h, lw.q_proj_t, self.decode_mm_cfg)
         q = ttnn.reshape(q, (1, b_pad, hq, hd))
         q = _rms_norm(q, lw.q_norm, cfg.rms_norm_eps, self.compute_cfg)
         if isinstance(cos_tt, tuple):
@@ -570,8 +585,8 @@ class CellGemmaTTNN:
             cs = static_cache.chunk_size
             sh_cfg = _kv_shard_config(cs, hd)
             if not lw.is_kv_shared:
-                k = _linear(h, lw.k_proj_t, self.compute_cfg)
-                v = _linear(h, lw.v_proj_t, self.compute_cfg)
+                k = _linear(h, lw.k_proj_t, self.decode_mm_cfg)
+                v = _linear(h, lw.v_proj_t, self.decode_mm_cfg)
                 k = ttnn.reshape(k, (1, b_pad, hkv, hd))
                 v = ttnn.reshape(v, (1, b_pad, hkv, hd))
                 k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
@@ -625,8 +640,8 @@ class CellGemmaTTNN:
             k_cache, v_cache = static_cache.layers[src_idx]
 
             if not lw.is_kv_shared:
-                k = _linear(h, lw.k_proj_t, self.compute_cfg)
-                v = _linear(h, lw.v_proj_t, self.compute_cfg)
+                k = _linear(h, lw.k_proj_t, self.decode_mm_cfg)
+                v = _linear(h, lw.v_proj_t, self.decode_mm_cfg)
                 k = ttnn.reshape(k, (1, b_pad, hkv, hd))
                 v = ttnn.reshape(v, (1, b_pad, hkv, hd))
                 k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
@@ -677,12 +692,18 @@ class CellGemmaTTNN:
                 ttnn.deallocate(q_in)
             ttnn.deallocate(q)
 
-        out = ttnn.reshape(out, (1, 1, bsz, hq * hd))
+        if bsz == b_pad:
+            out_t = ttnn.transpose(out, 1, 2)
+            ttnn.deallocate(out)
+            out = ttnn.transformer.concatenate_heads(out_t)
+            ttnn.deallocate(out_t)
+        else:
+            out = ttnn.reshape(out, (1, 1, bsz, hq * hd))
         if bsz < b_pad:
             out_pad = ttnn.pad(out, [(0, 0), (0, 0), (0, b_pad - bsz), (0, 0)], 0.0)
             ttnn.deallocate(out)
             out = out_pad
-        out = _linear(out, lw.o_proj_t, self.compute_cfg)
+        out = _linear(out, lw.o_proj_t, self.decode_mm_cfg)
         return out
 
     def prefill(
@@ -877,7 +898,7 @@ class CellGemmaTTNN:
             hidden_states = h_next
 
             h = _rms_norm(hidden_states, lw.pre_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
-            mlp_out = self._mlp(lw, h)
+            mlp_out = self._mlp(lw, h, mm_cfg=self.decode_mm_cfg)
             ttnn.deallocate(h)
             mlp_out = _rms_norm(mlp_out, lw.post_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
             h_next = ttnn.add(hidden_states, mlp_out)
@@ -895,7 +916,7 @@ class CellGemmaTTNN:
                 gate = _linear(hidden_states, lw.per_layer_input_gate_t, self.compute_cfg)
                 gate = ttnn.gelu(gate, fast_and_approximate_mode=True)
                 gated = ttnn.mul(gate, ple_i)
-                proj = _linear(gated, lw.per_layer_projection_t, self.compute_cfg)
+                proj = _linear(gated, lw.per_layer_projection_t, self.decode_mm_cfg)
                 proj = _rms_norm(proj, lw.post_per_layer_input_norm, cfg.rms_norm_eps, self.compute_cfg)
                 h_next = ttnn.add(hidden_states, proj)
                 ttnn.deallocate(ple_i)
@@ -973,7 +994,7 @@ class CellGemmaTTNN:
             hs = h_next
 
             h = _rms_norm(hs, lw.pre_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
-            mlp_out = self._mlp(lw, h)
+            mlp_out = self._mlp(lw, h, mm_cfg=self.decode_mm_cfg)
             ttnn.deallocate(h)
             mlp_out = _rms_norm(mlp_out, lw.post_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
             h_next = ttnn.add(hs, mlp_out)
@@ -988,9 +1009,9 @@ class CellGemmaTTNN:
                     [1, b_pad, i + 1, cfg.hidden_size_per_layer_input],
                 )
                 ple_i = ttnn.reshape(ple_i, (1, 1, b_pad, cfg.hidden_size_per_layer_input))
-                gate = _linear(hs, lw.per_layer_input_gate_t, self.compute_cfg, activation="gelu")
+                gate = _linear(hs, lw.per_layer_input_gate_t, self.decode_mm_cfg, activation="gelu")
                 gated = ttnn.mul(gate, ple_i)
-                proj = _linear(gated, lw.per_layer_projection_t, self.compute_cfg)
+                proj = _linear(gated, lw.per_layer_projection_t, self.decode_mm_cfg)
                 proj = _rms_norm(proj, lw.post_per_layer_input_norm, cfg.rms_norm_eps, self.compute_cfg)
                 h_next = ttnn.add(hs, proj)
                 ttnn.deallocate(ple_i)
@@ -1014,7 +1035,7 @@ class CellGemmaTTNN:
             # 282240 = 63 * 4480 (4480 = 140 * 32, tile-aligned).
             # Softcap (30 * tanh(x/30)) is strictly monotonic, so topk before softcap
             # is mathematically identical and avoids softcap + 36 MB readback on full vocab.
-            logits_tt = _linear(hs_norm, self.lm_head_t, self.compute_cfg)
+            logits_tt = _linear(hs_norm, self.lm_head_t, self.decode_mm_cfg)
             ttnn.deallocate(hs_norm)
             logits_chunked = ttnn.reshape(logits_tt, (1, b_pad, 63, 4480))
             vals_tt, idxs_tt = ttnn.topk(logits_chunked, k=32, dim=-1)
