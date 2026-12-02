@@ -65,13 +65,14 @@ def _to_torch(t: Any, shape: tuple[int, ...] | None = None) -> torch.Tensor:
     return out
 
 
-def _linear(x: Any, w_t: Any, compute_cfg: Any) -> Any:
-    return ttnn.matmul(
-        x,
-        w_t,
+def _linear(x: Any, w_t: Any, compute_cfg: Any, activation: str | None = None) -> Any:
+    kwargs: dict[str, Any] = dict(
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         compute_kernel_config=compute_cfg,
     )
+    if activation is not None:
+        kwargs["activation"] = activation
+    return ttnn.matmul(x, w_t, **kwargs)
 
 
 def _rms_norm(x: Any, weight: Any | None, eps: float, compute_cfg: Any) -> Any:
@@ -268,6 +269,13 @@ class CellGemmaTTNN:
             fp32_dest_acc_en=False,
             packer_l1_acc=True,
         )
+        self.sdpa_prefill_compute_cfg = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=True,
+        )
         self.weight_dtype = weight_dtype
         self.kv_cache_dtype = kv_cache_dtype
 
@@ -418,8 +426,7 @@ class CellGemmaTTNN:
 
     def _mlp(self, lw: _TTLayerWeights, h: Any, mm_cfg: Any | None = None) -> Any:
         cfg = mm_cfg if mm_cfg is not None else self.compute_cfg
-        gate = _linear(h, lw.gate_proj_t, cfg)
-        gate = ttnn.gelu(gate, fast_and_approximate_mode=True)
+        gate = _linear(h, lw.gate_proj_t, cfg, activation="gelu")
         up = _linear(h, lw.up_proj_t, cfg)
         prod = ttnn.mul(gate, up)
         out = _linear(prod, lw.down_proj_t, cfg)
@@ -457,23 +464,23 @@ class CellGemmaTTNN:
         hkv = cfg.num_key_value_heads
         hd = lw.head_dim
 
-        q = _linear(h, lw.q_proj_t, self.compute_cfg)
+        q = _linear(h, lw.q_proj_t, self.prefill_mm_cfg)
         q = ttnn.reshape(q, (bsz, seq_pad, hq, hd))
         q = _rms_norm(q, lw.q_norm, cfg.rms_norm_eps, self.compute_cfg)
         q = ttnn.permute(q, (0, 2, 1, 3))  # [B, Hq, S, D]
-        q = _apply_rope_tt(q, cos_tt, sin_tt, hd)
+        q = ttnn.experimental.rotary_embedding(q, cos_tt, sin_tt)
 
         if lw.is_kv_shared:
             k, v = shared_kv[lw.layer_type]
             k_owned = False
         else:
-            k = _linear(h, lw.k_proj_t, self.compute_cfg)
-            v = _linear(h, lw.v_proj_t, self.compute_cfg)
+            k = _linear(h, lw.k_proj_t, self.prefill_mm_cfg)
+            v = _linear(h, lw.v_proj_t, self.prefill_mm_cfg)
             k = ttnn.reshape(k, (bsz, seq_pad, hkv, hd))
             v = ttnn.reshape(v, (bsz, seq_pad, hkv, hd))
             k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
             k = ttnn.permute(k, (0, 2, 1, 3))  # [B, Hkv, S, D]
-            k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
+            k = ttnn.experimental.rotary_embedding(k, cos_tt, sin_tt)
 
             v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
             v = ttnn.permute(v, (0, 2, 1, 3))  # [B, Hkv, S, D]
@@ -505,7 +512,7 @@ class CellGemmaTTNN:
         sdpa_kwargs: dict[str, Any] = dict(
             is_causal=True,
             scale=1.0,
-            compute_kernel_config=self.compute_cfg,
+            compute_kernel_config=self.sdpa_prefill_compute_cfg,
         )
         if lw.is_sliding:
             sdpa_kwargs["sliding_window_size"] = cfg.sliding_window
@@ -513,7 +520,7 @@ class CellGemmaTTNN:
 
         out = ttnn.permute(out, (0, 2, 1, 3))
         out = ttnn.reshape(out, (bsz, seq_pad, hq * hd))
-        out = _linear(out, lw.o_proj_t, self.compute_cfg)
+        out = _linear(out, lw.o_proj_t, self.prefill_mm_cfg)
 
         ttnn.deallocate(q)
         if k_owned:
@@ -542,7 +549,12 @@ class CellGemmaTTNN:
         q = _linear(h, lw.q_proj_t, self.compute_cfg)
         q = ttnn.reshape(q, (1, b_pad, hq, hd))
         q = _rms_norm(q, lw.q_norm, cfg.rms_norm_eps, self.compute_cfg)
-        q = _apply_rope_tt(q, cos_tt, sin_tt, hd)
+        if isinstance(cos_tt, tuple):
+            q = ttnn.experimental.rotary_embedding(q, cos_tt[0], sin_tt[0])
+            if q.shape[2] != hq:
+                q = ttnn.slice(q, [0, 0, 0, 0], [1, b_pad, hq, hd])
+        else:
+            q = _apply_rope_tt(q, cos_tt, sin_tt, hd)
 
         src_idx = self.kv_source_layer[lw.layer_idx]
         if static_cache.num_chunks > 1:
@@ -555,7 +567,12 @@ class CellGemmaTTNN:
                 k = ttnn.reshape(k, (1, b_pad, hkv, hd))
                 v = ttnn.reshape(v, (1, b_pad, hkv, hd))
                 k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
-                k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
+                if isinstance(cos_tt, tuple):
+                    k = ttnn.experimental.rotary_embedding(k, cos_tt[1], sin_tt[1])
+                    if k.shape[2] != hkv:
+                        k = ttnn.slice(k, [0, 0, 0, 0], [1, b_pad, hkv, hd])
+                else:
+                    k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
                 v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
                 for ci, (kc, vc) in enumerate(chunks):
                     c0, c1 = ci * cs, (ci + 1) * cs
@@ -605,7 +622,12 @@ class CellGemmaTTNN:
                 k = ttnn.reshape(k, (1, b_pad, hkv, hd))
                 v = ttnn.reshape(v, (1, b_pad, hkv, hd))
                 k = _rms_norm(k, lw.k_norm, cfg.rms_norm_eps, self.compute_cfg)
-                k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
+                if isinstance(cos_tt, tuple):
+                    k = ttnn.experimental.rotary_embedding(k, cos_tt[1], sin_tt[1])
+                    if k.shape[2] != hkv:
+                        k = ttnn.slice(k, [0, 0, 0, 0], [1, b_pad, hkv, hd])
+                else:
+                    k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
                 v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
 
                 if bsz == b_pad:
@@ -672,7 +694,7 @@ class CellGemmaTTNN:
         else:
             input_ids_pad = input_ids
 
-        position_ids = torch.arange(0, seq_pad, dtype=torch.long).unsqueeze(0).expand(bsz, -1)
+        position_ids = torch.arange(0, seq_pad, dtype=torch.long).unsqueeze(0)
         embeds = F.embedding(input_ids_pad, self.embed_tokens_weight) * self.embed_scale
         hidden_states = _to_tt(embeds, self.device, ttnn.bfloat16)
 
@@ -729,10 +751,9 @@ class CellGemmaTTNN:
                     [bsz, seq_pad, i + 1, cfg.hidden_size_per_layer_input],
                 )
                 ple_i = ttnn.reshape(ple_i, (bsz, seq_pad, cfg.hidden_size_per_layer_input))
-                gate = _linear(hidden_states, lw.per_layer_input_gate_t, self.compute_cfg)
-                gate = ttnn.gelu(gate, fast_and_approximate_mode=True)
+                gate = _linear(hidden_states, lw.per_layer_input_gate_t, self.prefill_mm_cfg, activation="gelu")
                 gated = ttnn.mul(gate, ple_i)
-                proj = _linear(gated, lw.per_layer_projection_t, self.compute_cfg)
+                proj = _linear(gated, lw.per_layer_projection_t, self.prefill_mm_cfg)
                 proj = _rms_norm(proj, lw.post_per_layer_input_norm, cfg.rms_norm_eps, self.compute_cfg)
                 h_next = ttnn.add(hidden_states, proj)
                 ttnn.deallocate(ple_i)
@@ -959,8 +980,7 @@ class CellGemmaTTNN:
                     [1, b_pad, i + 1, cfg.hidden_size_per_layer_input],
                 )
                 ple_i = ttnn.reshape(ple_i, (1, 1, b_pad, cfg.hidden_size_per_layer_input))
-                gate = _linear(hs, lw.per_layer_input_gate_t, self.compute_cfg)
-                gate = ttnn.gelu(gate, fast_and_approximate_mode=True)
+                gate = _linear(hs, lw.per_layer_input_gate_t, self.compute_cfg, activation="gelu")
                 gated = ttnn.mul(gate, ple_i)
                 proj = _linear(gated, lw.per_layer_projection_t, self.compute_cfg)
                 proj = _rms_norm(proj, lw.post_per_layer_input_norm, cfg.rms_norm_eps, self.compute_cfg)
@@ -1016,12 +1036,20 @@ class CellGemmaTTNN:
             if cfg.hidden_size_per_layer_input
             else None
         )
+        hq = cfg.num_attention_heads
+        hkv = cfg.num_key_value_heads
         rope_in: dict[str, tuple[Any, Any]] = {}
         for lt, inv_f in self.inv_freq.items():
             hd = inv_f.shape[0] * 2
             rope_in[lt] = (
-                _to_tt(torch.ones((1, 1, 1, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
-                _to_tt(torch.zeros((1, 1, 1, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
+                (
+                    _to_tt(torch.ones((1, 1, hq, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
+                    _to_tt(torch.ones((1, 1, hkv, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
+                ),
+                (
+                    _to_tt(torch.zeros((1, 1, hq, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
+                    _to_tt(torch.zeros((1, 1, hkv, hd), dtype=torch.bfloat16), self.device, ttnn.bfloat16),
+                ),
             )
         if static_cache.num_chunks > 1:
             cur_pos_in = [
@@ -1098,13 +1126,19 @@ class CellGemmaTTNN:
             ple_host = ttnn.from_torch(ple_tok, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
             ttnn.copy_host_to_device_tensor(ple_host, trace_state["ple_tok_in"])
 
+        hq = cfg.num_attention_heads
+        hkv = cfg.num_key_value_heads
         pos_ids = torch.full((1, 1), cur_pos, dtype=torch.long)
         for lt, inv_f in self.inv_freq.items():
             c, s = build_rope_cos_sin(inv_f, pos_ids, torch.bfloat16)
-            c_host = ttnn.from_torch(c.view(1, 1, 1, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
-            s_host = ttnn.from_torch(s.view(1, 1, 1, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
-            ttnn.copy_host_to_device_tensor(c_host, trace_state["rope_in"][lt][0])
-            ttnn.copy_host_to_device_tensor(s_host, trace_state["rope_in"][lt][1])
+            c_q = ttnn.from_torch(c.view(1, 1, 1, -1).expand(1, 1, hq, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            c_k = ttnn.from_torch(c.view(1, 1, 1, -1).expand(1, 1, hkv, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            s_q = ttnn.from_torch(s.view(1, 1, 1, -1).expand(1, 1, hq, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            s_k = ttnn.from_torch(s.view(1, 1, 1, -1).expand(1, 1, hkv, -1).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+            ttnn.copy_host_to_device_tensor(c_q, trace_state["rope_in"][lt][0][0])
+            ttnn.copy_host_to_device_tensor(c_k, trace_state["rope_in"][lt][0][1])
+            ttnn.copy_host_to_device_tensor(s_q, trace_state["rope_in"][lt][1][0])
+            ttnn.copy_host_to_device_tensor(s_k, trace_state["rope_in"][lt][1][1])
 
         if isinstance(trace_state["cur_pos_in"], list):
             cs = static_cache.chunk_size
@@ -1143,8 +1177,12 @@ class CellGemmaTTNN:
         if trace_state["ple_tok_in"] is not None:
             ttnn.deallocate(trace_state["ple_tok_in"])
         for c, s in trace_state["rope_in"].values():
-            ttnn.deallocate(c)
-            ttnn.deallocate(s)
+            if isinstance(c, tuple):
+                for t in c: ttnn.deallocate(t)
+                for t in s: ttnn.deallocate(t)
+            else:
+                ttnn.deallocate(c)
+                ttnn.deallocate(s)
         if isinstance(trace_state["cur_pos_in"], list):
             for cp_dev in trace_state["cur_pos_in"]:
                 ttnn.deallocate(cp_dev)
