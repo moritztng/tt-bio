@@ -443,7 +443,7 @@ full flag map.
 treatments:
 
 ```bash
-tt-bio perturb --drug-name trametinib --concentration "0.5 uM" --control-dataset tahoe --output-dir out/
+tt-bio perturb --drug-name trametinib --smiles "CC1=C2C(=C(N(C1=O)C)NC3=C(C=C(C=C3)I)F)C(=O)N(C(=O)N2C4=CC(=CC=C4)NC(=O)C)C5CC5" --concentration "0.5 uM" --control-dataset tahoe --output-dir out/
 tt-bio perturb --batch screen.csv --control-dataset tahoe --batch-size 4 --output-dir out/
 ```
 

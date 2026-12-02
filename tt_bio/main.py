@@ -5800,7 +5800,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
 @click.option("--max-new-tokens", type=int, default=8192, show_default=True, help="Maximum generated tokens.")
 @click.option("--seed", type=int, default=None, help="Random seed for deterministic sampling.")
 @click.option("--batch-size", type=int, default=1, show_default=True, help="Batch size (auto-shrinks on OOM).")
-@click.option("--output-dir", type=click.Path(), default=None, help="Directory to write perturb_results.json.")
+@click.option("--output-dir", type=click.Path(), default=None, help="Directory to write perturb_results.json and perturb_summary.csv.")
 @click.option("--model-dir", type=click.Path(exists=True), default=None, help="Local google/cellgemma-e4b directory.")
 @click.option("--backend", type=click.Choice(("ttnn", "torch")), default="ttnn", show_default=True, help="Execution backend.")
 def perturb(
@@ -5809,6 +5809,8 @@ def perturb(
     temperature, max_new_tokens, seed, batch_size, output_dir, model_dir, backend,
 ):
     """Predict single-cell transcriptional perturbation responses with CellGemma."""
+    from tt_bio.cellgemma.config import DECODER_NAMES
+    from tt_bio.cellgemma.io import validate_smiles
     from tt_bio.cellgemma.runner import (
         PerturbRequest,
         build_perturbation_text,
@@ -5817,49 +5819,102 @@ def perturb(
         run_perturb_batch,
     )
 
-    resolved_dir = resolve_model_dir(model_dir)
-    if batch_manifest:
-        requests = load_batch_manifest(
-            batch_manifest,
-            default_control_dataset=control_dataset,
-            default_decoder=None if no_decoder else decoder,
-            model_dir=resolved_dir,
+    # Validate CLI arguments BEFORE triggering any Hugging Face download or device init.
+    if temperature < 0:
+        raise click.BadParameter(f"must be >= 0 (got {temperature})", param_hint="--temperature")
+    if max_new_tokens <= 0:
+        raise click.BadParameter(f"must be > 0 (got {max_new_tokens})", param_hint="--max-new-tokens")
+    if batch_size <= 0:
+        raise click.BadParameter(f"must be >= 1 (got {batch_size})", param_hint="--batch-size")
+    if cell_idx < 0:
+        raise click.BadParameter(f"must be >= 0 (got {cell_idx})", param_hint="--cell-idx")
+    if decoder is not None and not no_decoder and decoder.lower().strip() not in DECODER_NAMES:
+        raise click.BadParameter(
+            f"unknown decoder {decoder!r}. Valid decoders: {', '.join(DECODER_NAMES)}",
+            param_hint="--decoder",
         )
-    else:
-        ptext = build_perturbation_text(
-            drug_name=drug_name,
-            smiles=smiles,
-            concentration=concentration,
-            gene_knockdown=gene_knockdown or None,
-            cytokine=cytokine or None,
-            treatment=treatment,
-            model_dir=resolved_dir,
-        )
-        requests = [
-            PerturbRequest(
-                perturbation_text=ptext,
-                control_dataset=control_dataset,
-                cell_idx=cell_idx,
-                cell_input=cell_input,
-                decoder=None if no_decoder else (decoder or control_dataset),
+    if not batch_manifest:
+        if not (drug_name or smiles or concentration or gene_knockdown or cytokine or treatment):
+            raise click.UsageError(
+                "Specify a perturbation via --drug-name/--smiles/--concentration, "
+                "--gene-knockdown, --cytokine, --treatment, or --batch."
             )
-        ]
+        if drug_name or smiles or concentration:
+            if not (drug_name and smiles and concentration):
+                raise click.UsageError(
+                    "Small-molecule perturbations require --drug-name, --smiles, and --concentration."
+                )
+            try:
+                validate_smiles(smiles)
+            except ValueError as exc:
+                raise click.BadParameter(str(exc), param_hint="--smiles") from exc
 
-    results = run_perturb_batch(
-        requests,
-        model_dir=resolved_dir,
-        backend=backend,
-        temperature=temperature,
-        max_new_tokens=max_new_tokens,
-        seed=seed,
-        batch_size=batch_size,
-        output_dir=output_dir,
-        use_decoder=not no_decoder,
-    )
+    try:
+        resolved_dir = resolve_model_dir(model_dir)
+        if batch_manifest:
+            requests = load_batch_manifest(
+                batch_manifest,
+                default_control_dataset=control_dataset,
+                default_decoder=None if no_decoder else decoder,
+                model_dir=resolved_dir,
+            )
+        else:
+            ptext = build_perturbation_text(
+                drug_name=drug_name,
+                smiles=smiles,
+                concentration=concentration,
+                gene_knockdown=gene_knockdown or None,
+                cytokine=cytokine or None,
+                treatment=treatment,
+                model_dir=resolved_dir,
+            )
+            requests = [
+                PerturbRequest(
+                    perturbation_text=ptext,
+                    control_dataset=control_dataset,
+                    cell_idx=cell_idx,
+                    cell_input=cell_input,
+                    decoder=None if no_decoder else (decoder or control_dataset),
+                )
+            ]
+
+        def _on_progress(done: int, total: int, rec: dict) -> None:
+            if total > 1:
+                click.echo(
+                    f"[{done}/{total}] {rec['id']}: +{len(rec['upregulated'])} / -{len(rec['downregulated'])} DEGs",
+                    err=True,
+                )
+
+        results = run_perturb_batch(
+            requests,
+            model_dir=resolved_dir,
+            backend=backend,
+            temperature=temperature,
+            max_new_tokens=max_new_tokens,
+            seed=seed,
+            batch_size=batch_size,
+            output_dir=output_dir,
+            use_decoder=not no_decoder,
+            progress_cb=_on_progress,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
     for r in results:
-        click.echo(f"{r['id']}: +{len(r['upregulated'])} / -{len(r['downregulated'])} DEGs")
+        up = r["upregulated"]
+        down = r["downregulated"]
+        preview_parts = []
+        if up:
+            preview_parts.append("top up: " + ", ".join(up[:3]))
+        if down:
+            preview_parts.append("top down: " + ", ".join(down[:3]))
+        suffix = f" ({'; '.join(preview_parts)})" if preview_parts else ""
+        click.echo(f"{r['id']}: +{len(up)} / -{len(down)} DEGs{suffix}")
     if output_dir:
-        click.echo(f"Done — {len(results)} perturbation(s) -> {output_dir}")
+        click.echo(
+            f"Done: {len(results)} perturbation(s) -> {output_dir}/perturb_results.json, "
+            f"{output_dir}/perturb_summary.csv"
+        )
 
 
 if __name__ == "__main__":

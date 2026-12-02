@@ -44,13 +44,45 @@ def load_kg_sentences(model_dir: str | Path | None = None) -> dict[str, str]:
     return {k.upper(): v.strip() for k, v in raw.items()}
 
 
+def validate_smiles(smiles: str) -> str:
+    """Validate basic SMILES syntax (non-empty, no whitespace, balanced brackets)."""
+    s = smiles.strip()
+    if not s:
+        raise ValueError("Invalid SMILES: string is empty.")
+    if any(ch.isspace() for ch in s):
+        raise ValueError(
+            f"Invalid SMILES {smiles!r}: SMILES strings cannot contain whitespace."
+        )
+    parens = 0
+    brackets = 0
+    for ch in s:
+        if ch == "(":
+            parens += 1
+        elif ch == ")":
+            parens -= 1
+            if parens < 0:
+                raise ValueError(f"Invalid SMILES {smiles!r}: unbalanced parentheses.")
+        elif ch == "[":
+            brackets += 1
+        elif ch == "]":
+            brackets -= 1
+            if brackets < 0:
+                raise ValueError(f"Invalid SMILES {smiles!r}: unbalanced square brackets.")
+    if parens != 0:
+        raise ValueError(f"Invalid SMILES {smiles!r}: unbalanced parentheses.")
+    if brackets != 0:
+        raise ValueError(f"Invalid SMILES {smiles!r}: unbalanced square brackets.")
+    return s
+
+
 def format_small_molecule(
     drug_name: str, smiles: str, concentration: str
 ) -> str:
     """Format a small-molecule perturbation matching upstream CellGemma prompt spec."""
+    clean_smiles = validate_smiles(smiles)
     return (
         f"Drug name: {drug_name.strip()}\n"
-        f"Drug SMILES: {smiles.strip()}\n"
+        f"Drug SMILES: {clean_smiles}\n"
         f"Concentration: {concentration.strip()}"
     )
 
@@ -163,7 +195,13 @@ def load_control_cell(
         )
     controls = controls_all[dataset]
     genes = [g.upper() for g in controls["genes"]]
-    cell = controls["cells"][cell_idx]
+    cells = controls["cells"]
+    if cell_idx < 0 or cell_idx >= len(cells):
+        raise ValueError(
+            f"cell_idx {cell_idx} out of range for dataset {dataset!r} "
+            f"(has {len(cells)} cells, valid 0..{len(cells) - 1})."
+        )
+    cell = cells[cell_idx]
     ctrl_expr = np.array(cell["expression"], dtype=np.float32)
     baseline = compute_baseline(genes, ctrl_expr, mean_deltas)
     return genes, ctrl_expr, baseline
@@ -182,7 +220,13 @@ def load_cell_from_json(
         ctrl_expr = np.asarray(data["expression"], dtype=np.float32)
     elif isinstance(data, dict) and "genes" in data and "cells" in data:
         genes = [g.upper() for g in data["genes"]]
-        ctrl_expr = np.asarray(data["cells"][cell_idx]["expression"], dtype=np.float32)
+        cells = data["cells"]
+        if cell_idx < 0 or cell_idx >= len(cells):
+            raise ValueError(
+                f"cell_idx {cell_idx} out of range for {path} "
+                f"(has {len(cells)} cells, valid 0..{len(cells) - 1})."
+            )
+        ctrl_expr = np.asarray(cells[cell_idx]["expression"], dtype=np.float32)
     elif isinstance(data, dict):
         genes = [k.upper() for k in data.keys()]
         ctrl_expr = np.asarray([float(v) for v in data.values()], dtype=np.float32)
@@ -207,6 +251,12 @@ def load_cell_from_csv(
         ctrl_expr = np.asarray([float(r[1]) for r in rows[1:] if r], dtype=np.float32)
     else:
         # Wide matrix: header is gene names (optional leading cell_id column if non-numeric)
+        n_cells = len(rows) - 1
+        if cell_idx < 0 or cell_idx >= n_cells:
+            raise ValueError(
+                f"cell_idx {cell_idx} out of range for {path} "
+                f"(has {n_cells} cells, valid 0..{max(0, n_cells - 1)})."
+            )
         data_row = rows[1 + cell_idx]
         start_col = 0
         try:
