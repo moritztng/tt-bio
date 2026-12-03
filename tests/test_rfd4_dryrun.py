@@ -73,10 +73,15 @@ def test_rfd4_plan_galaxy_spmd_widths_return_measured_numbers(chips, want_step, 
 
 
 def test_rfd4_unmeasured_crop_arch_and_chip_width_are_honest():
-    """Crops > 256, Wormhole, and unmeasured chip counts never fabricate numbers."""
+    """Crops > 384, Wormhole, and unmeasured chip counts never fabricate numbers."""
     from tt_bio.train.dryrun import UNMEASURED, plan
 
-    for big_crop in (384, 512):
+    p384 = plan(tokens=384, model="rfd4", chips=1, frozen_trunk=False)
+    assert p384.verdict == "fits" and p384.fits is True
+    assert p384.seconds_per_step == pytest.approx(2.40)
+    assert p384.replica_gb == pytest.approx(31.303)
+
+    for big_crop in (512, 640):
         p = plan(tokens=big_crop, model="rfd4", chips=1, frozen_trunk=False)
         assert p.verdict == UNMEASURED
         assert p.measured is False and p.fits is None and p.seconds_per_step is None

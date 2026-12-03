@@ -131,6 +131,11 @@ FORWARD_FITS_BY_MODEL = {
                       "11.700 GB (10.90 GiB: 0.384 GB base + 11.316 GB tape) on qb2 "
                       "p300c chip 1 (wk/r4t-step 2e3380ec0, AICLK 1350 MHz med / 1281 "
                       "min, state/r4t/rows/step.md)"),
+        384: (31.303, "r4t2-crop384-scale measured 31.303 GB (29.15 GiB: 3.473 GB resident "
+                      "base + 27.830 GB retained tape) at crop 384, k=4, Poisson(3) "
+                      "mean_depth=2.700 on anx-glx BH-Galaxy-120c chip 4 "
+                      "(wk/r4t2-crop384-scale 46e48d5c35, AICLK 1293-1350 med 1350 MHz, "
+                      "state/r4t2/rows/crop384-scale.md)"),
     },
 }
 
@@ -165,6 +170,10 @@ TRAINED_TRUNK_BOUND_BY_MODEL = {
                       "(17.75 GiB) per chip with 0 B drift on anx-glx chips 0-31 "
                       "(origin/main 960a7c5053 / cdcc886521, AICLK 1300-1350 med 1350 MHz, "
                       "state/r4t/rows/scale.md)"),
+        384: (31.303, "3.473 GB resident base + 27.830 GB retained tape = 31.303 GB "
+                      "(29.15 GiB) measured on anx-glx BH-Galaxy-120c chip 4 "
+                      "(wk/r4t2-crop384-scale 46e48d5c35, AICLK 1293-1350 med 1350 MHz, "
+                      "0 B drift steps 10..25, state/r4t2/rows/crop384-scale.md)"),
     },
 }
 
@@ -242,11 +251,11 @@ LARGEST_MEASURED_TO_FIT = {
                      "at bs=32 (1.4513 s/step = 22.05 ex/s, 2.79x/$ vs DGX B200), qb2 p300c "
                      "card 1, wk/r4t2-ae-perf 5faffddd0, AICLK 1318-1350 med 1350 MHz "
                      "(state/r4t2/rows/ae-perf.md)"),
-    "rfd4": (256, "r4t-land -- 256 is the largest RFD4 crop measured to complete a full "
-                  "558-parameter training step on Blackhole (15.833 GB / 14.75 GiB resident "
-                  "peak on anx-glx BH-Galaxy-120c chip 12, origin/main 4e31c35c74, AICLK "
-                  "1312-1350 med 1350 MHz, state/r4t/rows/land.md); crops above 256 and "
-                  "Wormhole are not yet measured"),
+    "rfd4": (384, "r4t2-crop384-scale -- 384 is the largest RFD4 crop measured to complete a full "
+                  "558-parameter training step on Blackhole (31.303 GB / 29.15 GiB resident "
+                  "peak on anx-glx BH-Galaxy-120c chip 4, wk/r4t2-crop384-scale 46e48d5c35, "
+                  "AICLK 1293-1350 med 1350 MHz, state/r4t2/rows/crop384-scale.md); crops above "
+                  "384 and Wormhole are not yet measured"),
 }
 
 # The largest crop the DEVICE path (float64 instrument off, the default) is measured to complete,
@@ -261,12 +270,12 @@ DEVICE_PATH_LARGEST_FIT = {
                      "Blackhole chip: 12.03 GB peak DRAM inside backward at bs=16 (19.55 GB "
                      "at bs=32) of 34.23 GB, qb2 p300c card 1, wk/r4t2-ae-perf 5faffddd0, "
                      "AICLK 1318-1350 med 1350 MHz (state/r4t2/rows/ae-perf.md)"),
-    "rfd4": (256, "r4t-land -- 256 completes device-resident on one Blackhole chip, peak "
-                  "15.833 GB (14.75 GiB) of 34.23 GB (46.3 %), anx-glx BH-Galaxy-120c chip 12, "
-                  "origin/main 4e31c35c74, AICLK 1312-1350 med 1350 MHz "
-                  "(state/r4t/rows/land.md); host-optim baseline completes at 11.700 GB "
-                  "(10.90 GiB) on qb2 p300c chip 1, wk/r4t-step 2e3380ec0, AICLK 1350 MHz "
-                  "(state/r4t/rows/step.md). Crops above 256 and Wormhole are not yet measured"),
+    "rfd4": (384, "r4t2-crop384-scale -- 384 completes device-resident on one Blackhole chip, "
+                  "peak 31.303 GB (29.15 GiB) of 34.23 GB (91.4 %), anx-glx BH-Galaxy-120c chip 4, "
+                  "wk/r4t2-crop384-scale 46e48d5c35, AICLK 1293-1350 med 1350 MHz "
+                  "(state/r4t2/rows/crop384-scale.md); crop 256 peak is 15.833 GB (14.75 GiB) on "
+                  "anx-glx chip 12 (origin/main 4e31c35c74, state/r4t/rows/land.md). Crops above "
+                  "384 and Wormhole are not yet measured"),
 }
 
 
@@ -291,6 +300,12 @@ WEIGHTS_STEP_S = {
                     "fixed depth 2: 1.4486 s/step med), --resident --win-pre suspend, "
                     "anx-glx BH-Galaxy-120c chip 10, AICLK 1306-1350 med 1350 MHz "
                     "(state/r4t/rows/perf.md)"),
+        384: (2.40, "r4t2-crop384-scale -- 2.4034 s/step mean (2.4974 s med, 0.4161 ex/s, "
+                    "2.374x/$ vs DGX B200 c384-mat-nocg 3.6107 ex/s) on wk/r4t2-crop384-scale "
+                    "46e48d5c35, crop 384, k=4, matched Poisson(3) mean_depth=2.700 (n=20 warm "
+                    "steps 6..25; fixed depth 2: 2.172 s/step), --resident, anx-glx "
+                    "BH-Galaxy-120c chip 4, AICLK 1293-1350 med 1350 MHz "
+                    "(state/r4t2/rows/crop384-scale.md)"),
     },
 }
 
