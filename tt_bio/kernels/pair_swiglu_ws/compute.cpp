@@ -604,8 +604,7 @@ void kernel_main() {
 #endif
 #ifdef WS_GRES
             cb_wait_front(cb_gres, OG);
-            copy_tile_to_dst_init_short(cb_gres);
-            reconfig_data_format_srca(cb_gres);
+            copy_tile_to_dst_init_short_with_dt(cb_w3, cb_gres);
             for (uint32_t i = 0; i < OG; ++i) {
                 copy_tile(cb_gres, i, OG + i);
             }
@@ -614,8 +613,7 @@ void kernel_main() {
                 mul_binary_tile(i, OG + i, i);
             }
             cb_pop_front(cb_gres, OG);
-            copy_tile_to_dst_init_short(cb_res);
-            reconfig_data_format_srca(cb_res);
+            copy_tile_to_dst_init_short_with_dt(cb_gres, cb_res);
 #elif defined(WS_RES32)
             copy_tile_to_dst_init_short_with_dt(cb_w3, cb_res);
 #endif
