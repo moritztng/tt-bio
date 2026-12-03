@@ -102,6 +102,9 @@ ALLOWED = {
     # `to_torch` to bring results and gradients back, and `synchronize_device`. The taped work
     # itself is `tt_bio/af2.py`'s device Evoformer blocks, which import ttnn at module scope.
     "bindcraft2.py",
+    # Training driver CLI: defers `import ttnn` so CPU-only callers can import `DEVICE_PARAM_KEYS`
+    # without loading ttnn; all taped device work lives in `tt_bio/rfd4/autoencoder.py` (module scope).
+    "train/rfd4_ae_run.py",
 }
 
 
