@@ -5781,6 +5781,76 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
 
 
 
+
+def _dispatch_perturb_to_controller(
+    controller_url: str,
+    requests: list,
+    *,
+    model: str,
+    out: Path,
+    temperature: float,
+    max_new_tokens: int,
+    seed: int | None,
+    use_decoder: bool,
+    model_dir: str | None,
+    run_id: str | None,
+    owner: str | None,
+) -> list[dict]:
+    """Dispatch CellGemma perturbation requests to a running `tt-bio controller`."""
+    from dataclasses import asdict
+    from tt_bio.cellgemma.runner import write_perturb_outputs
+
+    out.mkdir(parents=True, exist_ok=True)
+    client, online = connect_controller(controller_url)
+    jobs = []
+    for i, req in enumerate(requests):
+        req_dict = asdict(req)
+        if not req_dict.get("request_id"):
+            req_dict["request_id"] = f"pert_{i:04d}"
+        job_id = f"perturb_{i}"
+        jobs.append({
+            "id": job_id,
+            "name": f"{job_id}.json",
+            "input_b64": base64.b64encode(json.dumps(req_dict).encode("utf-8")).decode("ascii"),
+        })
+    worker_cfg = {
+        "model": model,
+        "temperature": temperature,
+        "max_new_tokens": max_new_tokens,
+        "seed": seed,
+        "use_decoder": use_decoder,
+        "model_dir": model_dir,
+    }
+    results_path = out / "results.json"
+    run_payload = {
+        "data": f"{len(requests)} perturbation(s)",
+        "out_dir": str(out),
+        "result_dir": str(out),
+        "jobs": jobs,
+        "config": worker_cfg,
+        "owner": owner,
+    }
+    if run_id:
+        run_payload["run_id"] = run_id
+    click.echo(f"Dispatching {len(jobs)} perturbation(s) to {online} worker(s) at {controller_url}")
+    _dispatch_to_controller(
+        controller_url, run_payload, total=len(jobs),
+        results_path=results_path, struct_dir=out,
+        model=model, debug=False, log=False,
+    )
+    rows = [r for r in _load_results_resilient(results_path) if r.get("status") == "ok"]
+    if not rows:
+        raise click.ClickException("Every perturbation job failed -- see the errors above.")
+    all_results: list[dict] = []
+    for j in jobs:
+        shard_path = out / f"{j['id']}.json"
+        if shard_path.is_file():
+            all_results.extend(json.loads(shard_path.read_text(encoding="utf-8")))
+            shard_path.unlink(missing_ok=True)
+    write_perturb_outputs(all_results, out)
+    return all_results
+
+
 @cli.command("perturb")
 @click.option("--model", type=click.Choice(PERTURB_MODELS), default="cellgemma", show_default=True,
               help="Virtual-cell perturbation model.")
@@ -5803,10 +5873,17 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
 @click.option("--output-dir", type=click.Path(), default=None, help="Directory to write perturb_results.json and perturb_summary.csv.")
 @click.option("--model-dir", type=click.Path(exists=True), default=None, help="Local google/cellgemma-e4b directory.")
 @click.option("--backend", type=click.Choice(("ttnn", "torch")), default="ttnn", show_default=True, help="Execution backend.")
+@click.option("--controller", default=None,
+              help="Submit to a running `tt-bio controller` at URL instead of opening a local device.")
+@click.option("--run-id", "run_id", default=None,
+              help="Use this run id on the controller (lets the submitter cancel the run later). Requires --controller.")
+@click.option("--owner", "owner", default=None,
+              help="Opaque fairness key the controller uses to fair-share devices across users. Requires --controller.")
 def perturb(
     model, drug_name, smiles, concentration, gene_knockdown, cytokine, treatment,
     control_dataset, cell_idx, cell_input, decoder, no_decoder, batch_manifest,
     temperature, max_new_tokens, seed, batch_size, output_dir, model_dir, backend,
+    controller, run_id, owner,
 ):
     """Predict single-cell transcriptional perturbation responses with CellGemma."""
     from tt_bio.cellgemma.config import DECODER_NAMES
@@ -5885,18 +5962,35 @@ def perturb(
                     err=True,
                 )
 
-        results = run_perturb_batch(
-            requests,
-            model_dir=resolved_dir,
-            backend=backend,
-            temperature=temperature,
-            max_new_tokens=max_new_tokens,
-            seed=seed,
-            batch_size=batch_size,
-            output_dir=output_dir,
-            use_decoder=not no_decoder,
-            progress_cb=_on_progress,
-        )
+        if controller:
+            if backend != "ttnn":
+                raise click.UsageError("--controller only supports --backend ttnn.")
+            results = _dispatch_perturb_to_controller(
+                controller,
+                requests,
+                model=model,
+                out=Path(output_dir) if output_dir else Path("."),
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+                seed=seed,
+                use_decoder=not no_decoder,
+                model_dir=str(model_dir) if model_dir else None,
+                run_id=run_id,
+                owner=owner,
+            )
+        else:
+            results = run_perturb_batch(
+                requests,
+                model_dir=resolved_dir,
+                backend=backend,
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+                seed=seed,
+                batch_size=batch_size,
+                output_dir=output_dir,
+                use_decoder=not no_decoder,
+                progress_cb=_on_progress,
+            )
     except (ValueError, FileNotFoundError) as exc:
         raise click.ClickException(str(exc)) from exc
 

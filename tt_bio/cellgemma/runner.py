@@ -208,6 +208,8 @@ def run_perturb_batch(
     model_dir: str | Path | None = None,
     backend: str = "ttnn",
     device: Any = None,
+    engine: Any = None,
+    tokenizer: Any = None,
     temperature: float = 0.7,
     max_new_tokens: int = 8192,
     seed: int | None = None,
@@ -233,32 +235,34 @@ def run_perturb_batch(
                     f"Valid decoders: {', '.join(DECODER_NAMES)}"
                 )
 
-    from transformers import AutoTokenizer
-
     resolved_dir = resolve_model_dir(model_dir)
-    tokenizer = AutoTokenizer.from_pretrained(str(resolved_dir))
+    if tokenizer is None:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(str(resolved_dir))
     eot_id = tokenizer.convert_tokens_to_ids("<turn|>")
     eos_ids = (int(tokenizer.eos_token_id), int(eot_id))
 
-    # Load engine once
+    # Load engine once (unless caller passed a resident worker engine)
     owns_device = False
-    if backend == "ttnn":
-        from tt_bio.main import ensure_p300_mesh_descriptor
-        from tt_bio.cellgemma.model import CellGemmaTTNN
+    if engine is None:
+        if backend == "ttnn":
+            from tt_bio.main import ensure_p300_mesh_descriptor
+            from tt_bio.cellgemma.model import CellGemmaTTNN
 
-        ensure_p300_mesh_descriptor()
-        import ttnn
+            ensure_p300_mesh_descriptor()
+            import ttnn
 
-        if device is None:
-            device = ttnn.open_device(device_id=0)
-            owns_device = True
-        engine: Any = CellGemmaTTNN.from_checkpoint_dir(resolved_dir, device)
-    elif backend == "torch":
-        from tt_bio.cellgemma.reference import CellGemmaReference
+            if device is None:
+                device = ttnn.open_device(device_id=0)
+                owns_device = True
+            engine = CellGemmaTTNN.from_checkpoint_dir(resolved_dir, device)
+        elif backend == "torch":
+            from tt_bio.cellgemma.reference import CellGemmaReference
 
-        engine = CellGemmaReference.from_checkpoint_dir(resolved_dir, dtype=torch.float32)
-    else:
-        raise ValueError(f"Unknown backend {backend!r} (expected ttnn or torch)")
+            engine = CellGemmaReference.from_checkpoint_dir(resolved_dir, dtype=torch.float32)
+        else:
+            raise ValueError(f"Unknown backend {backend!r} (expected ttnn or torch)")
 
     decoder_cache: dict[str, tuple[ExpressionDecoder, dict[str, float]]] = {}
     results: list[dict[str, Any]] = []
