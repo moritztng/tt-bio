@@ -1461,13 +1461,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.06487,
+            "s_per_batch": 0.06218,
             "n": 7,
-            "spread_pct": 61.11,
+            "spread_pct": 40.64,
             "batch": 7,
             "aiclk_mhz": 1350,
             "versions": "tt-bio main 4fdeb3aba, ttnn None, qb1 p150a card 1",
-            "when": "2026-12-03T11:33:43Z",
+            "when": "2026-12-03T11:37:28Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.06549,
@@ -1557,13 +1557,13 @@
             "when": "2026-11-30T19:55:10Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
-              "s_per_batch": 0.07843,
+              "s_per_batch": 0.07678,
               "n": 7,
-              "spread_pct": 57.54,
+              "spread_pct": 39.62,
               "batch": 7,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 523820c6d, ttnn None, qb1 p150a card 0",
-              "when": "2026-11-15T23:16:25Z"
+              "versions": "tt-bio main 4fdeb3aba, ttnn None, qb1 p150a card 1",
+              "when": "2026-12-03T11:40:00Z"
             }
           },
           "h200": {
@@ -1849,13 +1849,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.14313,
+            "s_per_batch": 0.15393,
             "n": 7,
-            "spread_pct": 2.78,
+            "spread_pct": 14.23,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 7b20a865d, ttnn None, qb1 p150a card 0",
-            "when": "2026-11-30T14:36:00Z",
+            "versions": "tt-bio main 4fdeb3aba, ttnn None, qb1 p150a card 1",
+            "when": "2026-12-03T11:36:51Z",
             "fast": {
               "s_per_batch": 0.10864,
               "n": 7,
