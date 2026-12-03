@@ -720,6 +720,9 @@ SIZE_LADDER_EXEMPT = {
                      "chain list is refused by its reader at every rung. Its perf cell is "
                      "perf_regression.py's own af2ig SPECS entry on the committed example; a "
                      "ladder needs a designed complex walked up in size, a fixture of its own.",
+    "opendde-v2":    "Non-public checkpoint (Aureka Research); public gate trees do not carry "
+                     "its weights (TT_BIO_OPENDDE_V2 is unset on shared gate hosts), matching "
+                     "its exemption in perf_regression.py, ux_regression.py, and capacity_gate.py.",
 }
 # A model ON the ladder (SIZE_LADDER_MODELS, not SIZE_LADDER_EXEMPT) can still ship with no
 # recorded rungs on a given card because the hardware to record them was unavailable, not
