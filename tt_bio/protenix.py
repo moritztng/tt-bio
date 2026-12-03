@@ -291,7 +291,11 @@ WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_p
 # A/A floor), CA-lDDT +0.0006 [+0.0001, +0.0010], iRMSD -0.02 [-0.07, +0.02], docking 12/16 -> 12/16. Same folds, p300
 # chips at 1306-1331 MHz median: paired warm fold -0.39 s median, -1.08 s mean, 9 of 12 faster; diffusion stage 5.65 ->
 # 5.15 s on cdk2x2 (sp).
-BH_V2_NORMAL = frozenset({"trimul_t1_2g", "trimul_t1w8", "ws_psilu", "pz_device", "edm_device"})
+# triatt_pack_grid, triatt_tail_t_pipe, dit_mask_mcast, dit_kv_res (bit-identical stack from OpenDDE S15/S15b/S16):
+# paired in-process A/B x4 on cdk2x2_512 (qb1 p150a card 0, AICLK 1350 MHz median in-run, spd-m-protenix-10 s16_bh,
+# 2026-12-03): identical CIF sha256 on all 4 warm pairs; warm reps 1..3 median 25.367 -> 24.580 s (-0.816 s, -3.22%).
+BH_V2_NORMAL = frozenset({"trimul_t1_2g", "trimul_t1w8", "ws_psilu", "pz_device", "edm_device",
+                          "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast", "dit_kv_res"})
 # Protenix-v2's Blackhole normal pair stack: T1 writes g_out bfp8 (trimul_t1g8), the contraction writes x bfp8 for the move
 # back (trimul_x8) and the plain T2 tail reads that moved x as bfp8 (pair_x8t). x8 needs the row-major tail, so this mode
 # drops T2CM (BH_NORMAL_DROP). Device kernel seconds from a Tracy census of cdk2x2 512 x 1 on a p300 chip, AICLK 1350 MHz
