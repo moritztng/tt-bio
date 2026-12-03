@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import safetensors.torch
 import torch
@@ -1276,6 +1276,7 @@ class CellGemmaTTNN:
         temperature: float = 0.7,
         eos_token_ids: tuple[int, ...] = (1,),
         seed: int | None = None,
+        step_cb: Callable[[int, int], None] | None = None,
     ) -> torch.Tensor:
         """Autoregressive batched generation with static KV cache and deterministic seed."""
         gen = torch.Generator(device="cpu")
@@ -1300,7 +1301,8 @@ class CellGemmaTTNN:
                 except Exception:
                     trace_state = None
             topk_cand: tuple[torch.Tensor, torch.Tensor] | None = None
-            for _ in range(max_new_tokens):
+            last_cb_t = time.monotonic()
+            for step in range(max_new_tokens):
                 if topk_cand is not None:
                     cand_vals, cand_idxs = topk_cand
                     if temperature <= 0.0:
@@ -1320,7 +1322,13 @@ class CellGemmaTTNN:
                 for b in range(bsz):
                     if int(next_tok[b, 0].item()) in eos_set:
                         finished[b] = True
-                if bool(finished.all()):
+                done_now = bool(finished.all())
+                if step_cb is not None:
+                    now = time.monotonic()
+                    if step == 0 or done_now or (step + 1) == max_new_tokens or (now - last_cb_t) >= 5.0:
+                        step_cb(step + 1, max_new_tokens)
+                        last_cb_t = now
+                if done_now:
                     break
                 if trace_state is not None:
                     res = self.execute_decode_trace(trace_state, next_tok, static_cache)
