@@ -563,9 +563,22 @@ def main(argv=None, on_step=None, conditioning=None):
                     help="write final fp32 host master weights dict to PATH.npz for serial-sum vs SPMD parity checks")
     ap.add_argument("--serial-accum", type=int, default=1,
                     help="accumulate gradients over M consecutive batches on 1 chip before stepping (exact serial-sum reference)")
+    ap.add_argument("--host-ring", default="",
+                    help="multi-Galaxy TCP ring endpoints: 'host0:port0,host1:port1,...' (use with --host-rank)")
+    ap.add_argument("--host-rank", type=int, default=-1,
+                    help="this host's 0-based rank in --host-ring (0..H-1)")
+    ap.add_argument("--ring-timeout", type=float, default=120.0,
+                    help="per-step TCP ring timeout in seconds (default: 120)")
     a = ap.parse_args(argv)
     spmd_mesh_shape = None
     full_mesh_shape = None
+    host_ring = None
+    if a.host_ring:
+        from tt_bio.train.xhost import TcpRingAllReduce, parse_host_ring
+        ring_hosts = parse_host_ring(a.host_ring)
+        if not (0 <= a.host_rank < len(ring_hosts)):
+            raise SystemExit(f"--host-rank {a.host_rank} outside 0..{len(ring_hosts) - 1} for --host-ring")
+        host_ring = TcpRingAllReduce(a.host_rank, ring_hosts, timeout=a.ring_timeout)
     if a.mesh:
         from tt_bio.train.spmd_rfd4 import parse_mesh_arg
         spmd_mesh_shape = parse_mesh_arg(a.mesh)
@@ -2167,6 +2180,42 @@ def main(argv=None, on_step=None, conditioning=None):
                         gp.grad = None
                 ttnn.synchronize_device(dev)
                 t2b = time.time()
+                xhost_sync_s = 0.0
+                if host_ring is not None and not a.break_spmd_reduce and dev_grads:
+                    import numpy as _np
+                    _xh_t0 = time.time()
+                    _xh_keys = sorted(dev_grads)
+                    _xh_arrs = []
+                    _xh_shapes = []
+                    for _k in _xh_keys:
+                        _g = dev_grads[_k]
+                        if spmd_mesh_shape is not None:
+                            from tt_bio.train.mesh_dp import read_rep0
+                            _arr = read_rep0(_g).detach().to(torch.float32).contiguous().numpy()
+                        else:
+                            _arr = ttnn.to_torch(_g).detach().to(torch.float32).contiguous().numpy()
+                        _xh_shapes.append(_arr.shape)
+                        _xh_arrs.append(_arr.ravel())
+                    _flat_in = _np.concatenate(_xh_arrs)
+                    _flat_out = host_ring.allreduce_sum(_flat_in)
+                    _off = 0
+                    for _k, _shp in zip(_xh_keys, _xh_shapes):
+                        _sz = int(math.prod(_shp))
+                        _t_cpu = torch.from_numpy(_flat_out[_off:_off + _sz].reshape(_shp).copy())
+                        _off += _sz
+                        _old = dev_grads[_k]
+                        if spmd_mesh_shape is not None:
+                            from tt_bio.train.mesh_dp import put_replicated
+                            dev_grads[_k] = put_replicated(_t_cpu, dev, dtype=ttnn.float32)
+                        else:
+                            dev_grads[_k] = ttnn.from_torch(
+                                _t_cpu, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
+                        try:
+                            ttnn.deallocate(_old)
+                        except Exception:
+                            pass
+                    ttnn.synchronize_device(dev)
+                    xhost_sync_s = round(time.time() - _xh_t0, 5)
                 mark("opt")
                 if spmd_opt is not None:
                     opt_info = spmd_opt.step(
@@ -2251,6 +2300,12 @@ def main(argv=None, on_step=None, conditioning=None):
                 step_d_log = (cur["depth"] if real else
                               (int(depths_seq[step % len(depths_seq)]) if depths_seq else
                                (int(a.depth_override) if a.depth_override > 0 else a.depth)))
+                if host_ring is not None:
+                    spmd_fields["host_rank"] = host_ring.rank
+                    spmd_fields["host_world"] = host_ring.world
+                    spmd_fields["xhost_sync_s"] = xhost_sync_s
+                    if md not in ("resident", "DIVERGED"):
+                        host_ring.check_equal(bytes.fromhex(md))
                 row = dict(step=step + 1, rank=rank, world=world, resident=True, ns_mode=a.ns_mode,
                            loss=loss, lr=opt_info["lr"], grad_norm=gnorm,
                            fwd_s=round(t1 - t0, 4), bwd_s=round(t2 - t1, 4),
@@ -2361,6 +2416,11 @@ def main(argv=None, on_step=None, conditioning=None):
         stop.set()
         if clog is not None:
             clog.close()
+        if host_ring is not None:
+            try:
+                host_ring.close()
+            except Exception:
+                pass
         if spmd_mesh_shape is not None:
             if locals().get("spmd_prefetcher") is not None:
                 try:
