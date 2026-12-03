@@ -428,6 +428,23 @@ Muon optimizer across rows and synchronizing gradients on device. Non-Galaxy mul
 (such as a 4-chip QuietBox), chip counts outside `{4, 8, 16, 32}`, and `--no-resident` runs fall
 back cleanly to `--dp-cards` multi-process data parallelism.
 
+**Multi-Galaxy data parallelism (4 to 8 Blackhole Galaxies) uses `--host-ring` and `--host-rank`.**
+Each Galaxy runs one `--mesh 8x4` process and synchronizes gradients across hosts over a
+bandwidth-optimal TCP ring (`tt_bio/train/xhost.py`, `2*(H-1)/H` wire traffic per step,
+bit-identical fp32 sums, and per-step cross-host consensus digest checks). Launch the same
+command on each Galaxy host `r` in `0..H-1` (for example with `pdsh`, `srun`, or parallel `ssh`):
+
+```bash
+RING="glx0:29500,glx1:29500,glx2:29500,glx3:29500"   # 4..8 Galaxy hosts
+tt-bio train batches/ --model rfd4 --crop 384 --steps 2000 \
+  --mesh 8x4 --checkpoint-every 50 --out /shared/rfd4-run \
+  --host-ring "$RING" --host-rank "$RANK"
+```
+
+If any Galaxy drops mid-step, the remaining hosts detect the closed ring socket and exit cleanly
+instead of hanging. Re-running the same command resumes every Galaxy from the newest atomic
+checkpoint in `--out` with bit-identical masters, optimizer moments, and EMA state.
+
 **A flag the step does not honour is refused, not ignored.** `--lr` and `--warmup-steps`
 (upstream's rule is 1e-4 with no warmup), `--train adapters`, `--rank`/`--alpha`/`--target`,
 `--objective` and `--seed` all refuse by name, before the run directory is claimed. Invalid
