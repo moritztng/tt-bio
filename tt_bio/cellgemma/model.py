@@ -17,6 +17,7 @@ Implements:
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -51,6 +52,26 @@ def _to_tt(
     dtype: Any = ttnn.bfloat16,
     layout: Any = ttnn.TILE_LAYOUT,
 ) -> Any:
+    if (
+        dtype == ttnn.bfloat8_b
+        and layout == ttnn.TILE_LAYOUT
+        and t.ndim >= 2
+        and t.shape[-2] % 32 == 0
+        and t.shape[-1] % 32 == 0
+        and t.numel() >= 65536
+    ):
+        rm = ttnn.from_torch(
+            t.to(torch.bfloat16).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        tl = ttnn.to_layout(
+            rm, ttnn.TILE_LAYOUT, dtype=dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        ttnn.deallocate(rm)
+        return tl
     return ttnn.from_torch(
         t.contiguous(),
         dtype=dtype,
@@ -68,9 +89,15 @@ def _to_torch(t: Any, shape: tuple[int, ...] | None = None) -> torch.Tensor:
     return out
 
 
-def _linear(x: Any, w_t: Any, compute_cfg: Any, activation: str | None = None) -> Any:
+def _linear(
+    x: Any,
+    w_t: Any,
+    compute_cfg: Any,
+    activation: str | None = None,
+    memory_config: Any = ttnn.DRAM_MEMORY_CONFIG,
+) -> Any:
     kwargs: dict[str, Any] = dict(
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=memory_config,
         compute_kernel_config=compute_cfg,
     )
     if activation is not None:
@@ -78,12 +105,18 @@ def _linear(x: Any, w_t: Any, compute_cfg: Any, activation: str | None = None) -
     return ttnn.matmul(x, w_t, **kwargs)
 
 
-def _rms_norm(x: Any, weight: Any | None, eps: float, compute_cfg: Any) -> Any:
+def _rms_norm(
+    x: Any,
+    weight: Any | None,
+    eps: float,
+    compute_cfg: Any,
+    memory_config: Any = ttnn.DRAM_MEMORY_CONFIG,
+) -> Any:
     return ttnn.rms_norm(
         x,
         epsilon=eps,
         weight=weight,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=memory_config,
         compute_kernel_config=compute_cfg,
     )
 
@@ -438,14 +471,20 @@ class CellGemmaTTNN:
         ttnn.deallocate(combined)
         return out
 
-    def _mlp(self, lw: _TTLayerWeights, h: Any, mm_cfg: Any | None = None) -> Any:
+    def _mlp(
+        self,
+        lw: _TTLayerWeights,
+        h: Any,
+        mm_cfg: Any | None = None,
+        memory_config: Any = ttnn.DRAM_MEMORY_CONFIG,
+    ) -> Any:
         cfg = mm_cfg if mm_cfg is not None else self.compute_cfg
-        gate = _linear(h, lw.gate_proj_t, cfg, activation="gelu")
-        up = _linear(h, lw.up_proj_t, cfg)
-        prod = ttnn.mul(gate, up)
-        out = _linear(prod, lw.down_proj_t, cfg)
+        gate = _linear(h, lw.gate_proj_t, cfg, activation="gelu", memory_config=memory_config)
+        up = _linear(h, lw.up_proj_t, cfg, memory_config=memory_config)
+        prod = ttnn.mul(gate, up, memory_config=memory_config)
         ttnn.deallocate(gate)
         ttnn.deallocate(up)
+        out = _linear(prod, lw.down_proj_t, cfg, memory_config=memory_config)
         ttnn.deallocate(prod)
         return out
 
@@ -657,21 +696,18 @@ class CellGemmaTTNN:
                     k = _apply_rope_tt(k, cos_tt, sin_tt, hd)
                 v = _rms_norm(v, None, cfg.rms_norm_eps, self.compute_cfg)
 
-                if bsz == b_pad:
-                    sh_cfg = _kv_shard_config(bsz, hd, max_x=self.device.compute_with_storage_grid_size().x)
-                    k_sh = ttnn.to_memory_config(k, sh_cfg)
-                    v_sh = ttnn.to_memory_config(v, sh_cfg)
-                    ttnn.experimental.paged_update_cache(k_cache, k_sh, update_idxs_tensor=cur_pos_tt)
-                    ttnn.experimental.paged_update_cache(v_cache, v_sh, update_idxs_tensor=cur_pos_tt)
-                    ttnn.deallocate(k_sh)
-                    ttnn.deallocate(v_sh)
-                else:
-                    k_p = ttnn.permute(k, (0, 2, 1, 3))
-                    v_p = ttnn.permute(v, (0, 2, 1, 3))
-                    ttnn.update_cache(k_cache, k_p, cur_pos)
-                    ttnn.update_cache(v_cache, v_p, cur_pos)
-                    ttnn.deallocate(k_p)
-                    ttnn.deallocate(v_p)
+                k_b = ttnn.slice(k, [0, 0, 0, 0], [1, bsz, hkv, hd]) if bsz < b_pad else k
+                v_b = ttnn.slice(v, [0, 0, 0, 0], [1, bsz, hkv, hd]) if bsz < b_pad else v
+                sh_cfg = _kv_shard_config(bsz, hd, max_x=self.device.compute_with_storage_grid_size().x)
+                k_sh = ttnn.to_memory_config(k_b, sh_cfg)
+                v_sh = ttnn.to_memory_config(v_b, sh_cfg)
+                ttnn.experimental.paged_update_cache(k_cache, k_sh, update_idxs_tensor=cur_pos_tt)
+                ttnn.experimental.paged_update_cache(v_cache, v_sh, update_idxs_tensor=cur_pos_tt)
+                ttnn.deallocate(k_sh)
+                ttnn.deallocate(v_sh)
+                if k_b is not k:
+                    ttnn.deallocate(k_b)
+                    ttnn.deallocate(v_b)
                 ttnn.deallocate(k)
                 ttnn.deallocate(v)
 
@@ -981,27 +1017,28 @@ class CellGemmaTTNN:
         else:
             ple_tt = None
 
+        act_mem = ttnn.L1_MEMORY_CONFIG if b_pad <= 32 else ttnn.DRAM_MEMORY_CONFIG
         hs = hidden_states
         for i, lw in enumerate(self.layers):
             cos_tt, sin_tt = rope_tt[lw.layer_type]
 
-            h = _rms_norm(hs, lw.input_layernorm, cfg.rms_norm_eps, self.compute_cfg)
+            h = _rms_norm(hs, lw.input_layernorm, cfg.rms_norm_eps, self.compute_cfg, memory_config=act_mem)
             attn_out = self._attention_decode(
                 lw, h, cos_tt, sin_tt, static_cache, cur_pos, cur_pos_tt, bsz, b_pad
             )
             ttnn.deallocate(h)
-            attn_out = _rms_norm(attn_out, lw.post_attention_layernorm, cfg.rms_norm_eps, self.compute_cfg)
-            h_next = ttnn.add(hs, attn_out)
+            attn_out = _rms_norm(attn_out, lw.post_attention_layernorm, cfg.rms_norm_eps, self.compute_cfg, memory_config=act_mem)
+            h_next = ttnn.add(hs, attn_out, memory_config=act_mem)
             if hs is not hidden_states:
                 ttnn.deallocate(hs)
             ttnn.deallocate(attn_out)
             hs = h_next
 
-            h = _rms_norm(hs, lw.pre_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
-            mlp_out = self._mlp(lw, h, mm_cfg=self.decode_mm_cfg)
+            h = _rms_norm(hs, lw.pre_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg, memory_config=act_mem)
+            mlp_out = self._mlp(lw, h, mm_cfg=self.decode_mm_cfg, memory_config=act_mem)
             ttnn.deallocate(h)
-            mlp_out = _rms_norm(mlp_out, lw.post_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg)
-            h_next = ttnn.add(hs, mlp_out)
+            mlp_out = _rms_norm(mlp_out, lw.post_feedforward_layernorm, cfg.rms_norm_eps, self.compute_cfg, memory_config=act_mem)
+            h_next = ttnn.add(hs, mlp_out, memory_config=act_mem)
             ttnn.deallocate(hs)
             ttnn.deallocate(mlp_out)
             hs = h_next
@@ -1013,11 +1050,11 @@ class CellGemmaTTNN:
                     [1, b_pad, i + 1, cfg.hidden_size_per_layer_input],
                 )
                 ple_i = ttnn.reshape(ple_i, (1, 1, b_pad, cfg.hidden_size_per_layer_input))
-                gate = _linear(hs, lw.per_layer_input_gate_t, self.decode_mm_cfg, activation="gelu")
-                gated = ttnn.mul(gate, ple_i)
-                proj = _linear(gated, lw.per_layer_projection_t, self.decode_mm_cfg)
-                proj = _rms_norm(proj, lw.post_per_layer_input_norm, cfg.rms_norm_eps, self.compute_cfg)
-                h_next = ttnn.add(hs, proj)
+                gate = _linear(hs, lw.per_layer_input_gate_t, self.decode_mm_cfg, activation="gelu", memory_config=act_mem)
+                gated = ttnn.mul(gate, ple_i, memory_config=act_mem)
+                proj = _linear(gated, lw.per_layer_projection_t, self.decode_mm_cfg, memory_config=act_mem)
+                proj = _rms_norm(proj, lw.post_per_layer_input_norm, cfg.rms_norm_eps, self.compute_cfg, memory_config=act_mem)
+                h_next = ttnn.add(hs, proj, memory_config=act_mem)
                 ttnn.deallocate(ple_i)
                 ttnn.deallocate(gate)
                 ttnn.deallocate(gated)
@@ -1026,7 +1063,7 @@ class CellGemmaTTNN:
                 hs = h_next
 
             if lw.layer_scalar != 1.0:
-                h_scaled = ttnn.mul(hs, lw.layer_scalar)
+                h_scaled = ttnn.mul(hs, lw.layer_scalar, memory_config=act_mem)
                 ttnn.deallocate(hs)
                 hs = h_scaled
 
@@ -1057,7 +1094,6 @@ class CellGemmaTTNN:
         cfg = self.cfg
         bsz = static_cache.batch_size
         b_pad = _pad_to_multiple(bsz, PAD_MULTIPLE)
-        assert bsz == b_pad, f"Traced decode requires batch_size multiple of 32, got {bsz}"
 
         hs_in = _to_tt(torch.zeros((1, 1, b_pad, cfg.hidden_size), dtype=torch.bfloat16), self.device, ttnn.bfloat16)
         ple_tok_in = (
@@ -1145,15 +1181,21 @@ class CellGemmaTTNN:
         b_pad = trace_state["b_pad"]
         cur_pos = static_cache.cur_pos
         tok_1d = token_ids[:, 0]
+        if b_pad > bsz:
+            tok_pad = torch.cat(
+                [tok_1d, torch.full((b_pad - bsz,), cfg.pad_token_id, dtype=tok_1d.dtype)], dim=0
+            )
+        else:
+            tok_pad = tok_1d
 
-        embeds = (F.embedding(tok_1d, self.embed_tokens_weight) * self.embed_scale).view(
+        embeds = (F.embedding(tok_pad, self.embed_tokens_weight) * self.embed_scale).view(
             1, 1, b_pad, cfg.hidden_size
         ).contiguous()
         hs_host = ttnn.from_torch(embeds, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         ttnn.copy_host_to_device_tensor(hs_host, trace_state["hs_in"])
 
         if trace_state["ple_tok_in"] is not None:
-            ple_tok = (F.embedding(tok_1d, self.embed_tokens_per_layer_weight) * self.ple_embed_scale).view(
+            ple_tok = (F.embedding(tok_pad, self.embed_tokens_per_layer_weight) * self.ple_embed_scale).view(
                 1, b_pad, cfg.num_hidden_layers, cfg.hidden_size_per_layer_input
             ).contiguous()
             ple_host = ttnn.from_torch(ple_tok, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
@@ -1294,8 +1336,8 @@ class CellGemmaTTNN:
         trace_state: dict[str, Any] | None = None
         try:
             logits = self.prefill(input_ids, static_cache=static_cache, last_token_only=True)
-            use_topk_trace = bsz % PAD_MULTIPLE == 0 and max_new_tokens > 1 and self.cfg.vocab_size == 282240
-            if bsz % PAD_MULTIPLE == 0 and max_new_tokens > 1:
+            use_topk_trace = max_new_tokens > 1 and self.cfg.vocab_size == 282240
+            if max_new_tokens > 1:
                 try:
                     trace_state = self.capture_decode_trace(static_cache, return_topk=use_topk_trace)
                 except Exception:

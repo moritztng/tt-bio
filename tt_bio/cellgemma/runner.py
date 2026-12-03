@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -255,7 +256,7 @@ def run_perturb_batch(
             import ttnn
 
             if device is None:
-                device = ttnn.open_device(device_id=0)
+                device = ttnn.open_device(device_id=0, trace_region_size=64 * 1024 * 1024)
                 owns_device = True
             engine = CellGemmaTTNN.from_checkpoint_dir(resolved_dir, device)
         elif backend == "torch":
