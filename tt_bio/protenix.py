@@ -272,6 +272,13 @@ BH_V2_FAST = frozenset({"triatt_ln", "ws_ln", "ws_lofi", "trimul_sig6", "trimul_
 # (2.03 GiB) up. 1280 tokens (2.34 GiB) on a Galaxy chip at 1000 MHz, 3 recycles, pair unchunked in both arms: trimul
 # 58.3 -> 29.8 s, warm fold 167.6 -> 139.0 s, T1 served in every fold, no DRAM refusal (spd-bet-t1upper, 2026-11-30).
 WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_plain", "ws_psilu", "trimul_t1_dram", "pz_device"})
+# Wormhole --fast diffusion + S15/S15b/S16 bit-identical stack (dit_gres, atom_ws, atom_gres, atom_kvcat, edm_device,
+# triatt_pack_grid, triatt_tail_t_pipe, dit_mask_mcast): Wormhole 512-token fast grade (spd-m-protenix-10 wh_grade_512,
+# 2026-12-03, 11 complexes, 41 paired folds, PASS): same-seed top pose median 0.289 A vs 1.484 A A/A floor, docking
+# 36/41 -> 36/41 (87.8%), CA-lDDT +0.0000, pLDDT +0.0000, ipTM +0.0008. Paired warm fold median -1.77 s (-2.89%) across
+# set512 and -3.16 s (-2.14%, 147.49 -> 144.33 s) on c730 (protenix-v2-deep fast, AICLK 1000 MHz).
+WH_V2_FAST = frozenset({"dit_gres", "atom_ws", "atom_gres", "atom_kvcat", "edm_device",
+                        "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast"})
 # transition_b8 + ws_b8_plain stay out of Protenix-v2's Blackhole normal set. Its fold is the same on every shipped BH
 # grid (p150a and p300 native, forced 10x10; only a forced 8x8 moves it, spd-m-protenix gridclass2/3), and it saves ~1.2 s
 # at 512, but it lowers confidence: Blackhole 512-token normal grade (gtbbh, 2026-10-25, 44 paired folds) ipTM -0.019
@@ -495,7 +502,7 @@ def mode_levers(state_dict):
     ws = WIDE_NORMAL if widths and widths <= WS_NORMAL_WIDTHS and not v2 else frozenset()
     m1 = (MOL1_WH if wh else MOL1_BH) if ws and 448 in widths else frozenset()
     wh_both = TRIATT_LN | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | APB_SDPA_WH | PWA_HEADS_WH if v2 and wh else frozenset()
-    wh_v2 = WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST
+    wh_v2 = WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST | WH_V2_FAST
     fast = WH_FAST_LEVERS | wh_both | (wh_v2 if v2 else frozenset()) if wh else FAST_LEVERS | (BH_V2_FAST | APB_BH_FAST if v2 else frozenset())
     if m1:
         fast = NORMAL_LEVERS | ws | m1 | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
