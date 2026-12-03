@@ -200,7 +200,7 @@ def _expert(*a, **kw):
 @click.option("--warmup-steps", default=1000, show_default=True, type=int)
 @click.option("--checkpoint-every", default=100, show_default=True, type=int,
               help="Steps between checkpoints. The last step is always saved.")
-@click.option("--tokens", default=None, type=int,
+@click.option("--tokens", "--crop", "tokens", default=None, type=int,
               help="Crop size in tokens. Default: the model's first training stage (384 for "
                    "OpenFold3, 256 for RFD4).")
 @click.option("--seed", default=0, show_default=True, type=int,
@@ -222,6 +222,11 @@ def _expert(*a, **kw):
          help="Blackhole Galaxy Ethernet SPMD mesh for RFD4: 1x4, 2x4, 4x4 or 8x4 "
               "(implies --resident). Auto-selected on a Blackhole Galaxy when --chips matches "
               "a Galaxy mesh.")
+@_expert("--host-ring", "host_ring", default=None,
+         help="Multi-Galaxy TCP ring endpoints for RFD4 cross-host DP: "
+              "'host0:port0,host1:port1,...' (use with --host-rank).")
+@_expert("--host-rank", "host_rank", default=None, type=int,
+         help="This host's 0-based rank in --host-ring (0..H-1).")
 @_expert("--objective", default="af3", show_default=True,
          help="A named objective row. `--list-objectives` prints them.")
 @_expert("--recipe", default="default", show_default=True,
@@ -243,6 +248,7 @@ def _expert(*a, **kw):
 @click.pass_context
 def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warmup_steps,
           checkpoint_every, tokens, seed, train_mode, exact, resident, optimizer, mesh,
+          host_ring, host_rank,
           objective, recipe, rank, alpha, targets):
     """Train a model on the chips of this machine.
 
@@ -286,7 +292,9 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
     else:
         for name, flag in (("resident", "--resident/--no-resident"),
                            ("optimizer", "--optimizer"),
-                           ("mesh", "--mesh")):
+                           ("mesh", "--mesh"),
+                           ("host_ring", "--host-ring"),
+                           ("host_rank", "--host-rank")):
             if name in typed:
                 raise click.UsageError(
                     f"{flag} is only supported for --model rfd4, not --model {model}. "
@@ -336,7 +344,8 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
         try:
             train_fn(files=files, out_dir=out_dir, steps=steps, chip_ids=chip_ids,
                        checkpoint_every=checkpoint_every, tokens=tokens, status=status,
-                       resident=rfd4_resident, optimizer=rfd4_opt, mesh=rfd4_mesh)
+                       resident=rfd4_resident, optimizer=rfd4_opt, mesh=rfd4_mesh,
+                       host_ring=host_ring, host_rank=host_rank)
         except Exception as exc:                                       # noqa: BLE001
             status.fail(exc)
             raise
