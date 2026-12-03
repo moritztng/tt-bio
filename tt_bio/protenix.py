@@ -271,7 +271,16 @@ BH_V2_FAST = frozenset({"triatt_ln", "ws_ln", "ws_lofi", "trimul_sig6", "trimul_
 # At 3 GiB it kept serving c_z 256 from 1184 tokens
 # (2.03 GiB) up. 1280 tokens (2.34 GiB) on a Galaxy chip at 1000 MHz, 3 recycles, pair unchunked in both arms: trimul
 # 58.3 -> 29.8 s, warm fold 167.6 -> 139.0 s, T1 served in every fold, no DRAM refusal (spd-bet-t1upper, 2026-11-30).
-WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_plain", "ws_psilu", "trimul_t1_dram", "pz_device"})
+# Wormhole normal fp32 diffusion + S15/S15b/S16 bit-identical stack (adaln32, adaln_mod, atom_adaln32, atom_frame,
+# atom_kvcat, atom_l1, dit_gres, dit_kv_res, triatt_pack_grid, triatt_tail_t_pipe, dit_mask_mcast): Wormhole 512-token
+# normal grade (spd-m-protenix-10 wh_grade_512, 2026-12-03, 11 complexes, 43 paired folds, PASS): same-seed top pose
+# median 0.080 A vs 0.6 A bar (1.420 A A/A floor), docking 35/43 -> 35/43 (81.4%), DockQ +0.0022, CA-lDDT +0.0007,
+# pLDDT +0.0000, ipTM -0.0003. Paired warm fold median -1.44 s (-1.76%) across set512 and -4.53 s (-2.55%,
+# 177.93 -> 173.40 s) on c730 (protenix-v2-deep normal, AICLK 1000 MHz).
+WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_plain", "ws_psilu", "trimul_t1_dram",
+                          "pz_device",
+                          "adaln32", "adaln_mod", "atom_adaln32", "atom_frame", "atom_kvcat", "atom_l1",
+                          "dit_gres", "dit_kv_res", "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast"})
 # Wormhole --fast diffusion + S15/S15b/S16 bit-identical stack (dit_gres, atom_ws, atom_gres, atom_kvcat, edm_device,
 # triatt_pack_grid, triatt_tail_t_pipe, dit_mask_mcast): Wormhole 512-token fast grade (spd-m-protenix-10 wh_grade_512,
 # 2026-12-03, 11 complexes, 41 paired folds, PASS): same-seed top pose median 0.289 A vs 1.484 A A/A floor, docking
