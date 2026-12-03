@@ -1221,7 +1221,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
     res32 = copy is not None
     assert not (res32 and (moved is not None or fold)), "T2_RES32 is the plain or GATE form"
     defines = ([("T2_RES32", "1")] if res32 else []) + ([("T2STATS", "1")] if stats is not None else [])
-    if RES_RNE and not (gate or res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
+    from .tenstorrent import is_wormhole
+    if RES_RNE and not is_wormhole() and not (gate or res32 or fold or EXTRA) and resid.dtype == ttnn.bfloat16:
         defines.append(("T2_RNE", "1"))
     if _t2_zw(kt, nt, x) and moved is None:
         defines.append(("T2_ZW", "1"))
