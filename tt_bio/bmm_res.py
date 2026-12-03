@@ -11,7 +11,10 @@ per channel. One fp32 dest pass over all of K.
 Where b[c] does not fit (above 704 tokens bf16), BRES_SPLIT (Wormhole; TT_BIO_BRES_SPLIT=0/1 forces it) splits N: a work
 unit is (channel, a block of NB of the NT output tile columns), so b[c] is resident one column block at a time and
 a[c] is read once per block. At 1024 tokens that is two blocks, a read twice: 8 MB of DRAM traffic a channel against
-the 6 MB floor. A split call streams the transposed a in 4-tile groups and drains the output one dest group (compute's
+the 6 MB floor. The blocks are the fewest that fit, all NB = ceil(NT / blocks) wide; where NB does not divide NT the
+last block starts at NT - NB and recomputes the columns it shares with the one before it (one of 23 at 736 tokens),
+the same bytes written twice. Blocks that had to divide NT gave a prime NT one block per column: 23 reads of a[c] at
+736 tokens. A split call streams the transposed a in 4-tile groups and drains the output one dest group (compute's
 OG) at a time, so b's block fits L1 beside them. The accumulation order over K is unchanged, so a split call returns
 exactly what an unsplit one would.
 
@@ -90,20 +93,26 @@ def _bg(kt, nb):
     return 2 if kt * nb % 2 == 0 else 1
 
 
+def _nb(nt, ns):
+    """Width in tiles of each of `ns` column blocks over `nt` columns (the last overlaps where it does not divide)."""
+    return -(-nt // ns) if ns else 0
+
+
 def _plan(kt, nt, a_bytes, b_bytes, budget=L1_BUDGET, transpose_a=False, split=None, b8=False):
     """(column blocks ns, b units in flight 2 or 1) for the fewest blocks that fit, or (0, 0). `split` None takes
-    BRES_SPLIT; False allows only ns = 1, an int forces that ns."""
+    BRES_SPLIT; False allows only ns = 1, an int asks for that many (fewer where the same width covers NT in fewer)."""
     if split is None:
         from .tenstorrent import arch_name     # ttnn.get_arch_name() would open the card to plan
         split = BRES_SPLIT if BRES_SPLIT is not None else arch_name() == "wormhole_b0"
     if split is False:
         cands = (1,)
     elif split is True:
-        cands = tuple(n for n in range(1, nt + 1) if nt % n == 0)
+        cands = range(1, nt + 1)
     else:
-        cands = (split,) if nt % split == 0 else ()
+        cands = (split,)
     for ns in cands:
-        nb = nt // ns
+        nb = _nb(nt, ns)
+        ns = _nb(nt, nb)
         rest = _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8)
         for depth in (2, 1):
             if depth * kt * nb * b_bytes + rest <= budget:
@@ -122,7 +131,7 @@ def cb_bytes(kt, nt, a_dtype, b_dtype, transpose_a=False, compute_kernel_config=
         return 0
     a_bytes, b_bytes = MG.tile_bytes(a_dtype), MG.tile_bytes(b_dtype)
     ns, depth = _plan(kt, nt, a_bytes, b_bytes, budget, transpose_a)
-    nb = nt // ns if ns else 0
+    nb = _nb(nt, ns)
     return depth and depth * kt * nb * b_bytes + _rest_bytes(kt, nb, ns, a_bytes, transpose_a)
 
 
@@ -134,7 +143,7 @@ def rot_pays(device, n) -> bool:
 def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl=0, b8=False, rot=False):
     g = a.device().compute_with_storage_grid_size()
     _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, C * ns, max_cores)
-    nb = nt // ns
+    nb = _nb(nt, ns)
     ag, w = _groups(kt, nb, ns, ta, b8)
 
     def cb(idx, tiles, dtype):
