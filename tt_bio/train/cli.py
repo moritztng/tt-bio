@@ -57,13 +57,13 @@ TRAIN_MODES = ("adapters", "weights")
 #: Models `tt-bio train` can read data for. `catalogue.SHIPPED` plus the models whose step is
 #: their own (`OWN_STEP`); pinned equal to that union by a test, and kept literal so `--help`
 #: imports nothing.
-TRAINABLE = ("openfold3", "rfd4")
+TRAINABLE = ("openfold3", "rfd4", "rfd4-ae")
 
 #: Models whose training step is not `train.loop`'s, with the module that runs it. RFD4 picks a
 #: winner among k noise candidates grad-off and trains only the winner's last recycle, so the
 #: step body is `train.rfd4_run`; everything around it (folds, optimizer, checkpointer,
 #: data-parallel axis, gradient coverage) is the shared stack, which is what G6 asks for.
-OWN_STEP = {"rfd4": "tt_bio.train.rfd4_tier0"}
+OWN_STEP = {"rfd4": "tt_bio.train.rfd4_tier0", "rfd4-ae": "tt_bio.train.rfd4_ae_tier0"}
 
 __all__ = ["train", "ADAPTABLE", "TRAINABLE", "OWN_STEP", "RECIPE_NAMES", "TRAIN_MODES",
            "WEIGHTS_ONLY"]
@@ -274,7 +274,9 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
 
     rfd4_opt, rfd4_resident, rfd4_mesh = None, None, None
     if model in OWN_STEP:
-        from .rfd4_tier0 import refuse_unhonoured, resolve_execution
+        import importlib
+        _step_mod = importlib.import_module(OWN_STEP[model])
+        refuse_unhonoured, resolve_execution = _step_mod.refuse_unhonoured, _step_mod.resolve_execution
         # Before dry-run and before anything is written: a flag the step does not honour or an
         # invalid mesh/chip combination is refused even on `--dry-run`, leaving no run dir.
         refuse_unhonoured(typed)
@@ -318,8 +320,10 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
         return
 
     if model in OWN_STEP:
-        import os
-        from .rfd4_tier0 import batches, train_rfd4
+        import importlib, os
+        _step_mod = importlib.import_module(OWN_STEP[model])
+        batches = _step_mod.batches
+        train_fn = getattr(_step_mod, "train_rfd4", None) or _step_mod.train_rfd4_ae
         files = batches(data)
         if rfd4_mesh is None and len(chip_ids) == 1 and chip_ids[0] != 0:
             os.environ["TT_VISIBLE_DEVICES"] = str(chip_ids[0])
@@ -330,7 +334,7 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                   "optimizer": rfd4_opt, "resident": rfd4_resident, "mesh": rfd4_mesh}
         status.claim(config, chips=list(chip_ids))
         try:
-            train_rfd4(files=files, out_dir=out_dir, steps=steps, chip_ids=chip_ids,
+            train_fn(files=files, out_dir=out_dir, steps=steps, chip_ids=chip_ids,
                        checkpoint_every=checkpoint_every, tokens=tokens, status=status,
                        resident=rfd4_resident, optimizer=rfd4_opt, mesh=rfd4_mesh)
         except Exception as exc:                                       # noqa: BLE001
@@ -388,7 +392,7 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
 
 
 #: The crop a run uses when --tokens is not given: each model's first training stage.
-_DEFAULT_CROP = {"openfold3": 384, "rfd4": 256}
+_DEFAULT_CROP = {"openfold3": 384, "rfd4": 256, "rfd4-ae": 256}
 
 
 class _Status:

@@ -222,6 +222,7 @@ FORWARD_OOM_BY_MODEL = {
     # Empty: crop 256 fits at 15.833 GB (14.75 GiB) resident peak on Blackhole. Crops above 256
     # have no device OOM measurement yet, so plan() answers UNMEASURED rather than guessing.
     "rfd4": {},
+    "rfd4-ae": {},
 }
 
 # The largest crop a model's forward+backward is measured to COMPLETE, per model. This is a
@@ -235,6 +236,7 @@ LARGEST_MEASURED_TO_FIT = {
                        "split_576_fix2_card3.json, and again at 63b51514d in split_576_post"
                        ".json. 640 still refuses. 544 is unmeasured post-fix -- it sits below "
                        "a crop that runs, so it is not claimed as a refusal either"),
+    "rfd4-ae": (256, "r4t2-ae-train -- 256 is the upstream AE crop size (nn_130m_unified)."),
     "rfd4": (256, "r4t-land -- 256 is the largest RFD4 crop measured to complete a full "
                   "558-parameter training step on Blackhole (15.833 GB / 14.75 GiB resident "
                   "peak on anx-glx BH-Galaxy-120c chip 12, origin/main 4e31c35c74, AICLK "
@@ -250,6 +252,7 @@ LARGEST_MEASURED_TO_FIT = {
 # instrument fits, so `needs_exact` turns it on there rather than refusing a crop that runs.
 DEVICE_PATH_LARGEST_FIT = {
     "openfold3": (512, "of3t-p10default -- 512 completes, backward DRAM high-water 25,983,800,320 B of 34,225,520,128 B (75.9 %), qb1 p150a card 0, median 1350 MHz polled DURING: perf/of3t_p10default/out/split_512_default.json. 576 runs out of memory on a 3,057,647,616 B request: split_576_default.json, split_576_fp32off.json"),
+    "rfd4-ae": (256, "r4t2-ae-train -- 256 fits comfortably in 32 GB BH DRAM (~0.51 GB bf16 weights)."),
     "rfd4": (256, "r4t-land -- 256 completes device-resident on one Blackhole chip, peak "
                   "15.833 GB (14.75 GiB) of 34.23 GB (46.3 %), anx-glx BH-Galaxy-120c chip 12, "
                   "origin/main 4e31c35c74, AICLK 1312-1350 med 1350 MHz "
