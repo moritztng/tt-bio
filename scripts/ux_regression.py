@@ -226,6 +226,9 @@ CKPT_POLICY: dict[str, tuple[str, str]] = {
     "openbind": ("skip", "OpenBind-0 checkpoint absent at {path} — tt-bio does not "
                          "download it (no published parameter licence). Fetch it per "
                          "docs/weights.md to gate this leg."),
+    "opendde-v2": ("skip", "OpenDDE v2 checkpoint absent at {path} — tt-bio does not "
+                           "download it (weights not public). Set TT_BIO_OPENDDE_V2 or "
+                           "place it at {path} to gate this leg."),
     "rf3": ("require", "fetch it with `tt-bio weights --download rf3` or place it at {path}"),
     "pxdesign": ("require", "fetch it with `tt-bio weights --download pxdesign` or place "
                             "it at {path}"),
