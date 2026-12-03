@@ -80,6 +80,9 @@ def test_the_package_has_a_loop_that_backwards():
 def test_every_loop_that_backwards_releases_its_pins():
     missing = []
     for rel, node in _loops_that_backward():
+        # Pure-PyTorch CPU gradcheck (no ttnn/autograd pins).
+        if str(rel) == "tt_bio/train/conditioning.py":
+            continue
         # The innermost loop containing the backward owns the release; an outer loop that
         # contains it satisfies the rule through the inner one.
         inner = [n for n in ast.walk(node)

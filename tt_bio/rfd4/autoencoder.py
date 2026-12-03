@@ -26,7 +26,7 @@ import torch
 import ttnn
 
 from .. import ops
-from ..tenstorrent import Module
+from ..tenstorrent import Module, fused_sdpa
 from ..token_axis import TILE, bucketed_width
 from . import ae_fold as AF
 
@@ -158,7 +158,7 @@ class AEHalf(Module):
             if getattr(self, "_train_sdpa", False):
                 b_sdpa = ttnn.typecast(bias, ttnn.bfloat16) if getattr(bias, "dtype", None) == ttnn.float32 else bias
                 o = self._merge_heads(
-                    ttnn.transformer.scaled_dot_product_attention(
+                    fused_sdpa(
                         q, k, v, attn_mask=b_sdpa, is_causal=False, scale=AF.DH ** -0.5,
                         compute_kernel_config=tckc,
                     )
