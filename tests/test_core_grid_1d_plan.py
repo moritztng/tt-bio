@@ -79,3 +79,17 @@ def test_not_a_tall_1d_plan_is_left_alone():
     x = _t((1, 32, 64, 384), ttnn.bfloat8_b)       # 2048 rows over 384 columns: ratio 5, ttnn goes 2D
     w = _t((384, 384), ttnn.bfloat16)
     assert T._core_grid_1d_plan(x, w, _ckc(), ttnn.bfloat16) is None
+
+
+def test_resident_l1_narrows_a_plan_ttnn_sized_for_an_idle_bank(monkeypatch):
+    """A bf16 projection ttnn prices correctly still clashes when part of the bank is taken."""
+    monkeypatch.setattr(T, "COMPUTE_GRID_MAIN", (8, 9))
+    x = _t((1, 1728, 1728, 128), ttnn.bfloat16)
+    w = _t((128, 128), ttnn.bfloat16)
+    assert T._core_grid_1d_plan(x, w, _ckc(), ttnn.bfloat16) is None      # idle: ttnn's own plan
+    free = BANK // 2
+    monkeypatch.setattr(T, "_l1_free_per_bank", lambda: free)
+    cfg = T._core_grid_1d_plan(x, w, _ckc(), ttnn.bfloat16)
+    assert cfg is not None and cfg.in0_block_w == 1
+    assert cfg.per_core_M % cfg.out_block_h == 0 and 4 % cfg.out_block_w == 0
+    assert _true_bytes(cfg, t0=2048) <= free
