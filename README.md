@@ -1146,26 +1146,33 @@ Without `--checkpoint`, `predict` folds with the shipped weights exactly as befo
 ```bash
 tt-bio train --model rfd4 --dry-run
 tt-bio train batches/ --model rfd4 --steps 2000
-tt-bio train batches/ --model rfd4 --steps 2000 --chips 4
-tt-bio train batches/ --model rfd4 --steps 2000 --mesh 8x4
+tt-bio train batches/ --model rfd4 --crop 384 --steps 2000 --mesh 8x4
+tt-bio train batches/ --model rfd4-ae --steps 2000
 ```
 
-Trains RFD4-Proteina's release trunk weights on upstream's flow-matching objective (8.2e-6 loss
-parity, tracks upstream's 2,000-step curve within 3.2 % in float32 attention; inference and design
-stay bit-identical at 0.000 A when gradients are off). DATA is a directory of `.npz` training
-batches.
+Trains RFD4-Proteina's release flow-matching trunk (`--model rfd4`, 8.2e-6 loss parity, inference
+and design stay bit-identical at 0.000 A when gradients are off) or its 130M all-atom autoencoder
+(`--model rfd4-ae`). DATA is a directory of `.npz` training batches.
 
 On Blackhole, `--resident` and `--optimizer muon` are on by default (`--no-resident` or
 `--optimizer adamw` falls back to host state). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`,
 `2x4`, `4x4`, `8x4`, auto-selected for matching `--chips`) runs 2D Ring CCL SPMD over the Ethernet
-fabric, while non-Galaxy multi-chip boxes use process-per-chip data parallelism. At 256 tokens
-(`k=4`, upstream Poisson(3) schedule, 1350 MHz), one Blackhole chip runs at 1.69 s/step (1.58x
-throughput per dollar vs NVIDIA DGX B200, 15.83 GB peak DRAM) and a full 32-chip Galaxy
-(`--mesh 8x4`) runs at 1.75 s/step (18.30 examples/s, 1.53x throughput per dollar vs DGX B200,
-558/558 bit-identical consensus). Unhonoured flags and invalid mesh or chip combinations refuse by
-name before a device opens. See
+fabric, `--host-ring` extends data-parallel training across 4 to 8 Galaxies over TCP, and
+`--cond-spec` / `tt_bio.train.ConditioningRegistry` attaches custom sequence, pair, or global
+conditioning channels with automatic VJP and checkpoint support. Measured on Blackhole at 1350 MHz
+against NVIDIA DGX B200 under the same protocol:
+
+- **Flow-matching, crop 256** (`k=4`, Poisson(3)): 1.69 s/step on 1 chip (1.58x/$ vs DGX B200,
+  15.83 GB peak DRAM) and 1.75 s/step on a 32-chip Galaxy (`--mesh 8x4`, 18.30 examples/s, 1.53x/$,
+  558/558 bit-identical consensus).
+- **Flow-matching, crop 384** (`--crop 384`, `k=4`, Poisson(3)): 2.40 s/step on 1 chip (2.37x/$ vs
+  DGX B200, 31.30 GB peak DRAM) and 1.99x/$ on a 32-chip Galaxy.
+- **Autoencoder (`--model rfd4-ae`, crop 256)**: 1.45 s/step at batch 32 on 1 chip (22.05
+  examples/s, 2.79x/$ vs DGX B200, 19.55 GB peak DRAM) and 2.34x/$ on a 32-chip Galaxy.
+
+Unhonoured flags and invalid mesh or chip combinations refuse by name before a device opens. See
 [`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own) for the full
-protocol, scaling curve, and data format.
+protocol, custom conditioning API, multi-Galaxy launch recipe, and data format.
 
 `--help` lists the next layer: `--steps`, `--chips`, `--global-batch`, `--lr`,
 `--warmup-steps`, `--checkpoint-every`, `--tokens`, `--seed`. `--help-all` adds the expert
