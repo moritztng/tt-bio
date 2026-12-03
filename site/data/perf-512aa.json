@@ -1000,12 +1000,12 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_design": 18.279,
+            "s_per_design": 19.038,
             "n": 4,
-            "spread_pct": 10.02,
+            "spread_pct": 14.88,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 7b20a865d + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-11-30T15:19:06Z",
+            "versions": "tt-bio main b5710e1f2 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-03T18:42:43Z",
             "fast": {
               "s_per_design": 18.308,
               "n": 4,
@@ -1548,13 +1548,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.06938,
+            "s_per_batch": 0.07879,
             "n": 7,
-            "spread_pct": 27.52,
+            "spread_pct": 18.92,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 0d80648dd, ttnn None, qb1 p150a card 0",
-            "when": "2026-11-30T19:55:10Z",
+            "versions": "tt-bio main b5710e1f2, ttnn None, qb1 p150a card 0",
+            "when": "2026-12-03T18:48:53Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.07678,
