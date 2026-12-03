@@ -1307,7 +1307,7 @@ def _uniform_dataformat(q, k, v, out, mask):
 
 
 def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, **kw):
-    key = (str(q.padded_shape), str(k.padded_shape), str(mask.padded_shape), str(out.padded_shape),
+    key = (tuple(q.padded_shape), tuple(k.padded_shape), tuple(mask.padded_shape), tuple(out.padded_shape),
            # EVERY operand's dtype, not just q's. `build` compiles
            # `int(_uniform_dataformat(q, k, v, out, mask))` in as `check_uniform_dataformat`
            # (:440) and sizes each operand CB from `tile_bytes(that operand's dtype)`, so a key
@@ -1324,17 +1324,18 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            # Cost, stated precisely because `fast_dtypes_ok(dest=...)` now exempts the destination
            # from uniformity: with every bfp8 region OFF -- the shipped default -- the read
            # operands are uniform and both callers allocate `out` with the query's own dtype
-           # (`triatt_sdpa.py:382` takes `q.dtype`, `:511` takes `x.dtype`), so all five strings
+           # (`triatt_sdpa.py:382` takes `q.dtype`, `:511` takes `x.dtype`), so all five values
            # below are equal and this key partitions calls exactly as the q-only key did: same
            # entry count, same program-compile count, no perf risk on the default path. With a
            # region ON and only the DESTINATION narrowed, `out.dtype` differs from the reads and
            # this key correctly issues a second program for it -- that extra compile is the point,
            # since it is what stops the narrowed destination from colliding with the bf16 one.
-           str(q.dtype), str(k.dtype), str(v.dtype), str(mask.dtype), str(out.dtype),
+           q.dtype, k.dtype, v.dtype, mask.dtype, out.dtype,
            # Each operand's accessor compiles in whether it is DRAM or L1, so a program built for DRAM q/k
            # reads the wrong memory when handed L1 ones (SaProt's RoPE leaves q, k in L1).
-           tuple(str(t.memory_config().buffer_type) for t in (q, k, v, mask, out)),
-           q_chunk_size, k_chunk_size, grid, tuple(str(c) for c in ckc),
+           (q.memory_config().buffer_type, k.memory_config().buffer_type, v.memory_config().buffer_type,
+            mask.memory_config().buffer_type, out.memory_config().buffer_type),
+           q_chunk_size, k_chunk_size, grid, ckc,
            # `build` compiles the softmax scale into the writer and compute kernels. Without it
            # here two sites with equal padded shapes and different head dims share a program:
            # OpenFold3's template triangle attention (head_dim 16, padded to 32) ran first and
@@ -1342,18 +1343,18 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            # where the same call alone reads 0.022 (perf/spd/triatt_headdim.py).
            float(scale),
            tuple(sorted((kw.get("defines_extra") or {}).items())),
-           kw.get("mask_cb_tiles"), str(kw.get("kernel_dir")), kw.get("split"),
+           kw.get("mask_cb_tiles"), kw.get("kernel_dir"), kw.get("split"),
            kw.get("kv_buffer_factor"),
            None if kw.get("fuse_qkv") is None else (
-               str(kw["fuse_qkv"][0].padded_shape), str(kw["fuse_qkv"][1].padded_shape),
+               tuple(kw["fuse_qkv"][0].padded_shape), tuple(kw["fuse_qkv"][1].padded_shape),
                kw["fuse_qkv"][2]),
            None if kw.get("gate") is None else (
-               str(kw["gate"][0].padded_shape), kw["gate"][1]),
+               tuple(kw["gate"][0].padded_shape), kw["gate"][1]),
            # `build` reads this one define from the environment, and the cache is keyed on what
            # `build` was given -- so without it here an A/B that flips the env gets the FIRST arm's
            # compiled program back for both legs and reads a 1.000x that means nothing.
            os.environ.get("TT_BIO_SDPA_ADD_GRANULARITY"),
-           str(kw.get("im_dtype")), str(kw.get("out_im_dtype")), str(kw.get("stats_dtype")),
+           kw.get("im_dtype"), kw.get("out_im_dtype"), kw.get("stats_dtype"),
            kw.get("kv_window"), kw.get("qkv_fused"), kw.get("css") is not None, bool(kw.get("merged_out")),
            kw.get("atom_frame"),
            kw.get("rows"), bool(kw.get("kv_chain")), kw.get("boxes"), bool(kw.get("mask_chain")),
@@ -1363,7 +1364,7 @@ def sdpa(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scal
            bool(kw.get("linear_work")),
            # compiled in as EXP_APPROX_MODE: without it a same-shape approx call gets the exact program, or the reverse
            bool(kw.get("exp_approx_mode")),
-           None if kw.get("keypad") is None else str(kw["keypad"].padded_shape))
+           None if kw.get("keypad") is None else tuple(kw["keypad"].padded_shape))
     e = _CACHE.get(key)
     if e is None:
         e = _CACHE[key] = build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid,

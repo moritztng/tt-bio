@@ -108,7 +108,7 @@ def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=Fa
     dev = x.device()
     shape = [int(d) for d in x.shape][:-1] + [n2 // 2]
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
-    spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
+    spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config().buffer_type, t.memory_config().memory_layout)
     ck = MG.ckc_args(ckc)
     key = (spec(x), spec(w12), spec(out), tuple(cfg), tuple(grid), tuple(str(c) for c in ck), probe, pack_sfpu)
     entry = _CACHE.get(key)
@@ -124,7 +124,13 @@ def gated(x, w12, cfg, ckc, grid, out_dtype=ttnn.bfloat16, probe=0, pack_sfpu=Fa
         _CACHE[key] = entry
     addrs = (x.buffer_address(), w12.buffer_address(), (out.buffer_address(),))
     if addrs != entry["addrs"]:
-        MG.rebind(entry, *addrs)
+        pd = MG.bound_descriptor(entry, addrs)
+        if pd is None:
+            MG.remember_bound(entry, entry["addrs"], entry["pd"])
+            MG.rebind(entry, *addrs)
+            MG.remember_bound(entry, entry["addrs"], entry["pd"])
+        else:
+            entry["pd"], entry["addrs"] = pd, addrs
     ttnn.generic_op([x, w12, out], entry["pd"])
     STATS[0] += 1
     return out
