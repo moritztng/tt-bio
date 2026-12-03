@@ -827,3 +827,38 @@ every public name resolves lazily, so `plan()`, `batches()`, `Mesh`, `AdamW` and
 all work with no wheel and no card. That is Tier 0's cut line holding one level down: a dry run
 answers on a laptop. The `train` verb is registered on the CLI group by dotted path and
 loaded only when named, so `tt-bio predict` and `tt-bio --help` never pay for any of it.
+
+## Custom conditioning channels
+
+Any training loop can inject custom sequence (`[B, L, C]`), pair (`[B, L, L, C]`), or global
+(`[B, C]`) conditioning features into the trunk via `tt_bio.train.ConditioningRegistry`:
+
+```python
+from tt_bio.train import ConditioningRegistry
+
+reg = ConditioningRegistry()
+reg.register("res_charge", kind="sequence", in_dim=3, target="seq")
+reg.register("contact_patch", kind="pair", in_dim=2, target="pair")
+reg.register("solubility_tm", kind="global", in_dim=2, target="cond")
+```
+
+Or pass a factory on the command line for RFD4 flow-matching training:
+
+```bash
+python -m tt_bio.train.rfd4_run --batch batch01.npz --steps 5 \
+    --cond-spec tt_bio.train.conditioning:developability_channels
+```
+
+Key properties:
+
+- **Zero overhead when empty.** When no channels are registered, `apply_sequence`, `apply_pair`,
+  and `apply_cond` return the input tensor unchanged and `rfd4_run` skips all conditioning hooks.
+- **No silent zero-fill.** A channel reads `batch[name]` (or `batch["cond"][name]`) unless an
+  `extractor` callable is given; a missing feature raises `KeyError` naming the channel.
+- **Automatic VJP, optimizer, coverage, and checkpointing.** `reg.host_params("cond.")` exposes
+  every projection parameter as a `HostParam` leaf, so gradients flow through `Bridge.backward`,
+  `AdamW`/`Muon` steps them, `GradientCoverage` verifies none stay dead, and `Checkpointer`
+  saves and restores them bit-exact.
+- **L1 gradcheck.** `reg.gradcheck_fp64(batch, seq_len=L, mask=mask)` validates every channel's
+  projection gradients against central finite differences in float64 (`break_arm=True` provides
+  the failing control).
