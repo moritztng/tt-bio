@@ -24,18 +24,23 @@ def load():
 class State:
     """fold_one takes 50 ms of 'chip', its finish 30 ms of host; every start and end is logged."""
 
-    def __init__(self, coords):
-        self.coords, self.log = coords, []
+    def __init__(self, coords, overlap=False):
+        self.coords, self.log, self.overlap = coords, [], overlap
+        self._fold_started = {s: threading.Event() for s in (101, 102, 103, 104)}
 
     def fold_one(self, path, cfg):
         seed = cfg["seed"]
         self.log.append(("fold>", seed))
+        if seed in self._fold_started:
+            self._fold_started[seed].set()
         time.sleep(0.05)
         self.coords["c"] = torch.full((5, 4, 3), float(seed))
         self.log.append(("fold<", seed))
 
         def finish():
             self.log.append(("finish>", seed))
+            if self.overlap and (seed + 1) in self._fold_started and seed > 101:
+                self._fold_started[seed + 1].wait(0.25)
             time.sleep(0.03)
             self.log.append(("finish<", seed))
             return {"n_tokens": 4, "plddt": seed / 1000}, None, None
@@ -46,7 +51,7 @@ class State:
 def run(tmp_path, stream, inline, overlap):
     R = load()
     coords, results = {}, queue.Queue()
-    state = State(coords)
+    state = State(coords, overlap=overlap)
     a = types.SimpleNamespace(stream=stream, inline_finish=inline, rounds=3, max_attempts=3, seed=101, chips=[0])
     job = tmp_path / "x.yaml"
     job.write_text("x")
