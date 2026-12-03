@@ -25,6 +25,7 @@ from __future__ import annotations
 import torch
 import ttnn
 
+from .. import ops
 from ..tenstorrent import Module
 from ..token_axis import TILE, bucketed_width
 from . import ae_fold as AF
@@ -69,6 +70,8 @@ class AEHalf(Module):
             }
             for n, (wt, bt) in mats.items():
                 layer[n] = w(wt.T)
+                if bt is not None:
+                    layer[n + "_b"] = row(bt)
                 layer[n + "_h"] = (hw(wt), None if bt is None else bt.float())
             self.layers.append(layer)
         self.head_w = folded["head_w"].float().T.contiguous()  # host fp32, see the module docstring
@@ -135,6 +138,25 @@ class AEHalf(Module):
 
     def _block(self, L, x, bias, kmean):
         ckc = self.compute_kernel_config
+        if ops.taping():
+            h1 = ttnn.layer_norm(x, weight=L["ln1_w"], bias=L["ln1_b"], epsilon=AF.LN_EPS)
+            h = ttnn.layer_norm(h1, weight=L["node_w"], bias=L["node_b"], epsilon=AF.LN_EPS)
+            q = ttnn.layer_norm(self._lin32(h, L["q"], L["q_b"]), weight=L["q_ln_w"], bias=L["q_ln_b"], epsilon=AF.LN_EPS)
+            k = ttnn.layer_norm(self._lin32(h, L["k"], L["k_b"]), weight=L["k_ln_w"], bias=L["k_ln_b"], epsilon=AF.LN_EPS)
+            v = self._lin32(h, L["v"], L["v_b"])
+            qkv = ttnn.concat([q, k, v], dim=-1)
+            q, k, v = self._split_heads(qkv, AF.HEADS)
+            kt = ttnn.permute(k, (0, 1, 3, 2))
+            s = ttnn.matmul(q, kt, dtype=ttnn.float32, compute_kernel_config=ckc)
+            s = ttnn.add(ttnn.multiply(s, AF.DH ** -0.5), bias)
+            p = ttnn.softmax(s, dim=-1, numeric_stable=True, compute_kernel_config=ckc)
+            o = self._merge_heads(ttnn.matmul(p, v, dtype=ttnn.float32, compute_kernel_config=ckc))
+            g = ttnn.sigmoid(self._lin32(h, L["g"], L["g_b"]))
+            x2 = ttnn.add(x, self._lin32(ttnn.multiply(o, g), L["o"], L["o_b"]))
+            t = ttnn.layer_norm(x2, weight=L["ln2_w"], bias=L["ln2_b"], epsilon=AF.LN_EPS)
+            u = self._lin32(t, L["w1a"])
+            gate = ttnn.silu(self._lin32(t, L["w1g"]))
+            return ttnn.add(x2, self._lin32(ttnn.multiply(u, gate), L["w2"]))
         h1 = self._ln(x, L["ln1_w"], L["ln1_b"])  # the folded adaLN
         h0 = self._ln(h1, L["node_w"], L["node_b"])
         ttnn.deallocate(h1)
@@ -190,6 +212,12 @@ class AEHalf(Module):
         ttnn.deallocate(ug); ttnn.deallocate(x2)
         return out
 
+    def forward_blocks(self, x, bias, kmean=None):
+        """Run the 12 transformer blocks on a device tensor x [B, Np, D]."""
+        for L in self.layers:
+            x = self._block(L, x, bias, kmean)
+        return x
+
     def __call__(self, feats: torch.Tensor, attend: torch.Tensor) -> torch.Tensor:
         """`feats` [B, N, n_feat], `attend` [B, N] bool -> raw head output [B, N, n_head] fp32 (host).
 
@@ -208,8 +236,7 @@ class AEHalf(Module):
         kmean = (att / att.sum(-1, keepdim=True).clamp_min(1)).float()[:, None, :]  # [B, 1, Np]
         kmean = ttnn.from_torch(kmean, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
         x = ttnn.from_torch(f, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
-        for L in self.layers:
-            x = self._block(L, x, bias, kmean)
+        x = self.forward_blocks(x, bias, kmean)
         ttnn.deallocate(bias)
         ttnn.deallocate(kmean)
         out = ttnn.to_torch(x).float()[:, :N]
