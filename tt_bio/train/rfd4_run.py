@@ -444,7 +444,7 @@ def _device_cand_init_repr(glue, bt, master: dict, mk, dev):
     return s0_dev
 
 
-def main(argv=None, on_step=None):
+def main(argv=None, on_step=None, conditioning=None):
     """``on_step(row)`` is called with each step's row, the same dict that is printed. Tier 0
     (`rfd4_tier0`) hands it the status writer; a bare run hands nothing and only prints."""
     ap = argparse.ArgumentParser(prog="trunk_step")
@@ -461,6 +461,8 @@ def main(argv=None, on_step=None):
     ap.add_argument("--freeze", default="")
     ap.add_argument("--batch", default="")
     ap.add_argument("--exempt", default="")
+    ap.add_argument("--cond-spec", default="",
+                    help="optional custom conditioning registry factory (module:callable)")
     ap.add_argument("--out", default=os.path.expanduser("~/r4t/step/tck"))
     ap.add_argument("--curve-dump", default="", help="the G3 curve leg: a directory of plan-step "
                     "inputs from `curve_upstream.py --dump-dir` (plan.json beside them). Step i "
@@ -812,6 +814,14 @@ def main(argv=None, on_step=None):
 
     levers = trunk._levers
     n, D, P, C_ = a.n, cfg["token_dim"], cfg["pair_repr_dim"], cfg["dim_cond"]
+    cond_reg = conditioning
+    if cond_reg is None and a.cond_spec:
+        from tt_bio.train.conditioning import load_registry
+        cond_reg = load_registry(a.cond_spec)
+    if cond_reg is not None and len(cond_reg):
+        cond_reg.resolve_dims(seq_dim=D, pair_dim=P, cond_dim=C_)
+    else:
+        cond_reg = None
     g = torch.Generator().manual_seed(3)
     cond = torch.randn(1, n, C_, generator=g)
     Cs = torch.randn(1, n, D, generator=g)
@@ -1003,6 +1013,30 @@ def main(argv=None, on_step=None):
             win = None
             penult_k = (None, None)
             cand_outside = a.cand_levers in ("serve", "serve_train")
+            if cond_reg is not None:
+                with torch.no_grad():
+                    if s0 is not None:
+                        s0 = cond_reg.apply_sequence(s0, bt, mask=bt["padding_mask"])
+                    elif s0_in is not None and cond_reg.has_target("seq"):
+                        ds0 = cond_reg.delta_sequence(bt, seq_len=int(bt["padding_mask"].shape[1]), mask=bt["padding_mask"])
+                        ds0_dev = put(ds0, s0_in.dtype)
+                        s0_in_new = ttnn.add(s0_in, ds0_dev)
+                        ttnn.deallocate(ds0_dev); ttnn.deallocate(s0_in)
+                        s0_in = s0_in_new
+                    if ck is not None:
+                        ck = [cond_reg.apply_cond(c, bt, mask=bt["padding_mask"]) for c in ck]
+                    elif ck_in is not None and cond_reg.has_target("cond"):
+                        dc0 = cond_reg.delta_cond(bt, seq_len=int(bt["padding_mask"].shape[1]), mask=bt["padding_mask"])
+                        dc0_dev = put(dc0, trunk.dtype)
+                        ck_in_new = []
+                        for _c in ck_in:
+                            _cn = ttnn.add(_c, dc0_dev)
+                            ttnn.deallocate(_c)
+                            ck_in_new.append(_cn)
+                        ttnn.deallocate(dc0_dev)
+                        ck_in = ck_in_new
+                    if z0 is not None and not pc and cond_reg.has_target("pair"):
+                        z0 = cond_reg.apply_pair(z0, bt, mask=bt["padding_mask"])
             if s0_in is None:
                 s0_in = put(s0)
             if ck_in is None:
@@ -1016,6 +1050,13 @@ def main(argv=None, on_step=None):
                         zk0, pair_cache = res_pair.candidates(enc_p, trunk.pair_dtype(mk))
                     else:
                         zk0 = pc(z0, 0) if pc else put(z0, trunk.pair_dtype(mk))
+                    if cond_reg is not None and (use_res_pair or pc) and cond_reg.has_target("pair"):
+                        with torch.no_grad():
+                            dz0 = cond_reg.delta_pair(bt, mask=bt["padding_mask"])
+                        dz0_dev = put(dz0, zk0.dtype)
+                        zk0_new = ttnn.add(zk0, dz0_dev)
+                        ttnn.deallocate(dz0_dev); ttnn.deallocate(zk0)
+                        zk0 = zk0_new
                     if want_penult:
                         sk, zk, penult_k = trunk(s0_in, zk0, ck_in, mk, return_penultimate=True)
                     else:
@@ -1107,6 +1148,14 @@ def main(argv=None, on_step=None):
             else:
                 s_i, z_i = glue.initial_states(bw)
                 zw = None
+            dz_win = None
+            if cond_reg is not None:
+                s_i = cond_reg.apply_sequence(s_i, bw, mask=bw["padding_mask"])
+                cs = [cond_reg.apply_cond(c, bw, mask=bw["padding_mask"]) for c in cs]
+                if cond_reg.has_target("pair"):
+                    dz_win = cond_reg.delta_pair(bw, mask=bw["padding_mask"])
+                    if z_i is not None:
+                        z_i = z_i + dz_win.to(dtype=z_i.dtype, device=z_i.device)
             prev = None
             keep = ()
             if a.phase_timing:
@@ -1161,8 +1210,12 @@ def main(argv=None, on_step=None):
                 walk_register()
                 if use_res_pair:
                     z_in = z_in_pre
+                    if dz_win is not None:
+                        z_in = ag.add(z_in, br.up(dz_win, z_in.value.dtype))
                 elif use_card_pair:
                     z_in = pair_taped(pc, zw, br, bw, trunk.pair_dtype(m1))
+                    if dz_win is not None:
+                        z_in = ag.add(z_in, br.up(dz_win, z_in.value.dtype))
                 else:
                     z_in = br.up(z_i, trunk.pair_dtype(m1))
                 c_arg = [br.up(cs[-1])] if prev is not None else [br.up(c) for c in cs]
@@ -1805,6 +1858,9 @@ def main(argv=None, on_step=None):
                 if gp.requires_grad and f"glue.{gn}" not in folded_set
             }
         init_w = {nm: dfolds.leaves[nm].detach() for nm in folded_names}
+        if cond_reg is not None:
+            for nm, cp in cond_reg.named_parameters("cond."):
+                host_glue_params[nm] = cp
         init_w.update({nm: p.detach() for nm, p in host_glue_params.items()})
         params = init_w
         if a.freeze:
@@ -1900,6 +1956,8 @@ def main(argv=None, on_step=None):
         params = {nm: p for nm, p in every.items() if nm not in unreached}
         if real:
             params.update(host_params(glue, "glue."))
+        if cond_reg is not None:
+            params.update(cond_reg.host_params("cond."))
         if a.freeze:
             fz = next(nm for nm in sorted(params) if a.freeze in nm)
             folds.leaves[fz].requires_grad_(False)
