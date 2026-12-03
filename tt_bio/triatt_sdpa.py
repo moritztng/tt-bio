@@ -366,7 +366,7 @@ def fused_pairs(seq: int, heads: int, head_dim: int, cores: int, mask_dtype=None
     `arch` picks `LARGE_S_COST_WEIGHTS` above the q-split cap; unnamed keeps the unit weights.
     """
     from .tenstorrent import lever
-    w = LARGE_S_COST_WEIGHTS.get(arch, (1, 1)) if seq > _Q_SPLIT_MAX_S else (1, 1)
+    w = LARGE_S_COST_WEIGHTS.get(arch, (1, 1)) if (seq > _Q_SPLIT_MAX_S or lever("triatt_wh_cost")) else (1, 1)
     return _fused_pairs(seq, heads, head_dim, cores, mask_dtype, padded, batch, padded and lever("triatt_q10"), w)
 
 
