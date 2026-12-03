@@ -139,24 +139,42 @@ class AEHalf(Module):
     def _block(self, L, x, bias, kmean):
         ckc = self.compute_kernel_config
         if ops.taping():
+            dt = getattr(self, "_train_dtype", ttnn.float32)
+            tckc = getattr(self, "_train_ckc", ckc)
+            if dt == ttnn.float32:
+                lin = self._lin32
+            else:
+                lin = lambda a, w, b=None: ttnn.linear(a, w, bias=b, dtype=dt, compute_kernel_config=tckc)  # noqa: E731
             h1 = ttnn.layer_norm(x, weight=L["ln1_w"], bias=L["ln1_b"], epsilon=AF.LN_EPS)
             h = ttnn.layer_norm(h1, weight=L["node_w"], bias=L["node_b"], epsilon=AF.LN_EPS)
             q = ttnn.layer_norm(self._lin32(h, L["q"], L["q_b"]), weight=L["q_ln_w"], bias=L["q_ln_b"], epsilon=AF.LN_EPS)
             k = ttnn.layer_norm(self._lin32(h, L["k"], L["k_b"]), weight=L["k_ln_w"], bias=L["k_ln_b"], epsilon=AF.LN_EPS)
-            v = self._lin32(h, L["v"], L["v_b"])
+            if dt != ttnn.float32:
+                q = ttnn.typecast(q, dt)
+                k = ttnn.typecast(k, dt)
+            v = lin(h, L["v"], L["v_b"])
             qkv = ttnn.concat([q, k, v], dim=-1)
             q, k, v = self._split_heads(qkv, AF.HEADS)
-            kt = ttnn.permute(k, (0, 1, 3, 2))
-            s = ttnn.matmul(q, kt, dtype=ttnn.float32, compute_kernel_config=ckc)
-            s = ttnn.add(ttnn.multiply(s, AF.DH ** -0.5), bias)
-            p = ttnn.softmax(s, dim=-1, numeric_stable=True, compute_kernel_config=ckc)
-            o = self._merge_heads(ttnn.matmul(p, v, dtype=ttnn.float32, compute_kernel_config=ckc))
-            g = ttnn.sigmoid(self._lin32(h, L["g"], L["g_b"]))
-            x2 = ttnn.add(x, self._lin32(ttnn.multiply(o, g), L["o"], L["o_b"]))
+            if getattr(self, "_train_sdpa", False):
+                b_sdpa = ttnn.typecast(bias, ttnn.bfloat16) if getattr(bias, "dtype", None) == ttnn.float32 else bias
+                o = self._merge_heads(
+                    ttnn.transformer.scaled_dot_product_attention(
+                        q, k, v, attn_mask=b_sdpa, is_causal=False, scale=AF.DH ** -0.5,
+                        compute_kernel_config=tckc,
+                    )
+                )
+            else:
+                kt = ttnn.permute(k, (0, 1, 3, 2))
+                s = ttnn.matmul(q, kt, dtype=dt, compute_kernel_config=tckc)
+                s = ttnn.add(ttnn.multiply(s, AF.DH ** -0.5), bias)
+                p = ttnn.softmax(s, dim=-1, numeric_stable=True, compute_kernel_config=tckc)
+                o = self._merge_heads(ttnn.matmul(p, v, dtype=dt, compute_kernel_config=tckc))
+            g = ttnn.sigmoid(lin(h, L["g"], L["g_b"]))
+            x2 = ttnn.add(x, lin(ttnn.multiply(o, g), L["o"], L["o_b"]))
             t = ttnn.layer_norm(x2, weight=L["ln2_w"], bias=L["ln2_b"], epsilon=AF.LN_EPS)
-            u = self._lin32(t, L["w1a"])
-            gate = ttnn.silu(self._lin32(t, L["w1g"]))
-            return ttnn.add(x2, self._lin32(ttnn.multiply(u, gate), L["w2"]))
+            u = lin(t, L["w1a"])
+            gate = ttnn.silu(lin(t, L["w1g"]))
+            return ttnn.add(x2, lin(ttnn.multiply(u, gate), L["w2"]))
         h1 = self._ln(x, L["ln1_w"], L["ln1_b"])  # the folded adaLN
         h0 = self._ln(h1, L["node_w"], L["node_b"])
         ttnn.deallocate(h1)
@@ -217,6 +235,13 @@ class AEHalf(Module):
         for L in self.layers:
             x = self._block(L, x, bias, kmean)
         return x
+
+    def forward_full_taped(self, feats, in_w, att_dev, bias, head_w, head_b, dt):
+        """Run in_w -> blocks -> final LN -> head_w+head_b wholly on device under tape."""
+        x = ttnn.multiply(self._lin(feats, in_w, dtype=dt), att_dev)
+        out = self.forward_blocks(x, bias)
+        out_ln = ttnn.layer_norm(out, epsilon=AF.LN_EPS)
+        return self._lin(out_ln, head_w, bias=head_b, dtype=ttnn.float32)
 
     def __call__(self, feats: torch.Tensor, attend: torch.Tensor) -> torch.Tensor:
         """`feats` [B, N, n_feat], `attend` [B, N] bool -> raw head output [B, N, n_head] fp32 (host).
