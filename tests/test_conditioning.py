@@ -91,7 +91,12 @@ class TestConditioningRegistry(unittest.TestCase):
         self.assertEqual(set(reg.names), {"res_developability", "pair_developability", "global_developability"})
 
     def test_no_ttnn_import_on_conditioning(self):
-        self.assertNotIn("ttnn", sys.modules)
+        import subprocess
+        r = subprocess.run(
+            [sys.executable, "-c", "import tt_bio.train.conditioning, sys; assert 'ttnn' not in sys.modules"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":
