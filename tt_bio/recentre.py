@@ -102,7 +102,8 @@ def _build(o, qkv, sel, gate, out, device, units, PT, H, ZW, DT, fidelity, GW):
     f32 = ttnn.float32
     cbs = [cb(O_CB, f32, 2 * PT), cb(S_CB, f32, PT), cb(V_CB, qkv.dtype, 2 * PT), cb(D_CB, f32, 1),
            cb(C_CB, f32, PT), cb(OUT_CB, out.dtype, 2 * PT)] + ([cb(G_CB, gate.dtype, 2 * PT)] if GATE else [])
-    return {"kernels": [reader, writer, compute], "cbs": cbs}
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "pd": pd}
 
 
 def recentre_at(o, qkv, v_off: int, n_heads: int, padded_head_dim: int, head_dim: int, fidelity, gate=None,
@@ -140,9 +141,8 @@ def recentre_at(o, qkv, v_off: int, n_heads: int, padded_head_dim: int, head_dim
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(o, qkv, sel, gate, out, device, units, PT, H, ZW, DT, fidelity, GW)
-    reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [o.buffer_address(), qkv.buffer_address(), v_off // TILE, sel.buffer_address(),
-                                  gate.buffer_address() if gate is not None else 0, (g_off or 0) // TILE]
-    writer.common_runtime_args = [out.buffer_address()]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    pd = entry["pd"]
+    pd.kernels[0].common_runtime_args = [o.buffer_address(), qkv.buffer_address(), v_off // TILE, sel.buffer_address(),
+                                         gate.buffer_address() if gate is not None else 0, (g_off or 0) // TILE]
+    pd.kernels[1].common_runtime_args = [out.buffer_address()]
     return ttnn.generic_op([o, qkv, sel] + ([gate] if gate is not None and g_off is None else []) + [out], pd)

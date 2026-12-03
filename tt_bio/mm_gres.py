@@ -95,7 +95,7 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
     shape = [int(d) for d in x.shape][:-1] + [int(w.shape[-1])]
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype or resid.dtype, ttnn.TILE_LAYOUT, dev,
                                          memory_config)
-    spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
+    spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config().buffer_type, t.memory_config().memory_layout)
     key = (spec(x), spec(w), spec(b), spec(resid), spec(g), wt, spec(out), tuple(cfg), tuple(grid),
            tuple(str(c) for c in ck), fp32, gmt)
     entry = _CACHE.get(key)
@@ -130,8 +130,15 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
     addrs = (x.buffer_address(), w.buffer_address(), (out.buffer_address(),), b.buffer_address())
     extra = (resid.buffer_address(), g.buffer_address(), page0)
     if addrs != entry["addrs"] or extra != entry["extra"]:
-        MG.rebind(entry, *addrs, extra_addrs=extra)
-        entry["extra"] = extra
+        full = (addrs, extra)
+        pd = MG.bound_descriptor(entry, full)
+        if pd is None:
+            MG.remember_bound(entry, (entry["addrs"], entry["extra"]), entry["pd"])
+            MG.rebind(entry, *addrs, extra_addrs=extra)
+            entry["extra"] = extra
+            MG.remember_bound(entry, full, entry["pd"])
+        else:
+            entry["pd"], entry["addrs"], entry["extra"] = pd, addrs, extra
     ttnn.generic_op([x, w, resid, g, out], entry["pd"])
     STATS[0] += 1
     return out
