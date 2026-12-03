@@ -31,12 +31,19 @@ from __future__ import annotations
 import queue
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
+from typing import Dict, Optional, Sequence
 
-__all__ = ["parse_rendezvous", "SshPeers", "PEER_SEP"]
+import numpy as np
+
+__all__ = ["parse_rendezvous", "SshPeers", "PEER_SEP", "local_clean",
+           "TcpRingAllReduce", "AsyncRingReducer", "parse_host_ring"]
 
 #: Separates the rendezvous directory from the peer hosts that mirror it:
 #: ``/dev/shm/abb3-dp+ttuser@tt-quietbox2``. In the argument rather than the environment, and
@@ -244,3 +251,309 @@ def local_clean(spec) -> None:
     """
     root, _ = parse_rendezvous(spec)
     shutil.rmtree(root, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ TCP Ring All-Reduce (multi-Galaxy)
+
+_RING_HDR = struct.Struct("!IIQ")  # (seq, chunk_idx, nbytes)
+_SOCK_BUF = 16 * 1024 * 1024       # 16 MiB SO_SNDBUF / SO_RCVBUF for 100GbE / RoCE LANs
+
+
+def parse_host_ring(spec: str) -> list[tuple[str, int]]:
+    """Parse ``host0:port0,host1:port1,...`` into a list of ``(host, port)`` pairs."""
+    out: list[tuple[str, int]] = []
+    for raw in str(spec).split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"host ring entry must be 'host:port', got {item!r}")
+        host, port_s = item.rsplit(":", 1)
+        port = int(port_s)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"invalid port {port} in {item!r}")
+        out.append((host.strip(), port))
+    if not out:
+        raise ValueError("empty host ring spec")
+    return out
+
+
+def _tune_socket(sock: socket.socket, timeout: float) -> None:
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, _SOCK_BUF)
+        except OSError:
+            pass
+    sock.settimeout(timeout)
+
+
+def _recv_exact(sock: socket.socket, buf: memoryview) -> None:
+    view = buf
+    while len(view):
+        n = sock.recv_into(view)
+        if n == 0:
+            raise ConnectionError("peer closed TCP ring connection mid-frame")
+        view = view[n:]
+
+
+class TcpRingAllReduce:
+    """Bandwidth-optimal, bit-exact TCP ring all-reduce across ``world`` Galaxy hosts.
+
+    Each host connects to its right neighbour ``(rank + 1) % world`` (send) and accepts from
+    its left neighbour ``(rank - 1) % world`` (recv). For a float32 vector of ``M`` bytes across
+    ``H`` hosts, each host sends ``2 * (H - 1) / H * M`` bytes (4x less wire traffic than
+    all-to-all SSH at ``H = 8``) with zero SSH cipher overhead and zero ``/dev/shm`` copies.
+
+    **Bit-exactness across all hosts:** Reduce-scatter accumulates each chunk in a deterministic
+    cyclic order, and all-gather broadcasts the exact reduced chunk to every host, so every host
+    holds bit-identical float32 sums after every call.
+    """
+
+    def __init__(self, rank: int, hosts: Sequence[tuple[str, int]], *,
+                 timeout: float = 120.0, connect_timeout: float = 60.0):
+        self.world = len(hosts)
+        if not (0 <= rank < self.world):
+            raise ValueError(f"rank {rank} outside world {self.world}")
+        self.rank = int(rank)
+        self.hosts = [(str(h), int(p)) for h, p in hosts]
+        self.timeout = float(timeout)
+        self.bytes_sent = 0
+        self.bytes_recv = 0
+        self.reduce_s = 0.0
+        self._seq = 0
+        self._send_sock: Optional[socket.socket] = None
+        self._recv_sock: Optional[socket.socket] = None
+        self._closed = False
+        if self.world > 1:
+            self._establish(connect_timeout)
+
+    def _establish(self, connect_timeout: float) -> None:
+        my_host, my_port = self.hosts[self.rank]
+        nxt_host, nxt_port = self.hosts[(self.rank + 1) % self.world]
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        bind_host = my_host if my_host not in ("", "*") else "0.0.0.0"
+        srv.bind((bind_host, my_port))
+        srv.listen(4)
+        srv.settimeout(connect_timeout)
+
+        accepted: list[Optional[socket.socket]] = [None]
+        acc_err: list[Optional[BaseException]] = [None]
+
+        def _accept():
+            try:
+                conn, _ = srv.accept()
+                _tune_socket(conn, self.timeout)
+                accepted[0] = conn
+            except BaseException as e:
+                acc_err[0] = e
+            finally:
+                srv.close()
+
+        t_acc = threading.Thread(target=_accept, daemon=True)
+        t_acc.start()
+
+        deadline = time.monotonic() + connect_timeout
+        send_sock: Optional[socket.socket] = None
+        last_err: Optional[BaseException] = None
+        while time.monotonic() < deadline:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.settimeout(min(2.0, max(0.2, deadline - time.monotonic())))
+                s.connect((nxt_host, nxt_port))
+                _tune_socket(s, self.timeout)
+                send_sock = s
+                break
+            except OSError as e:
+                last_err = e
+                s.close()
+                time.sleep(0.05)
+
+        t_acc.join(timeout=max(1.0, deadline - time.monotonic()))
+        if send_sock is None:
+            if accepted[0] is not None:
+                accepted[0].close()
+            raise ConnectionError(
+                f"rank {self.rank} could not connect to right peer {nxt_host}:{nxt_port} "
+                f"within {connect_timeout:.1f}s ({last_err})")
+        if acc_err[0] is not None or accepted[0] is None:
+            send_sock.close()
+            raise ConnectionError(
+                f"rank {self.rank} did not receive left peer connection on {my_host}:{my_port} "
+                f"within {connect_timeout:.1f}s ({acc_err[0]})")
+        self._send_sock = send_sock
+        self._recv_sock = accepted[0]
+
+    def _exchange(self, seq: int, send_chunk_idx: int, send_bytes: memoryview,
+                  recv_buf: bytearray) -> int:
+        """Simultaneously send ``send_bytes`` to right neighbour and receive into ``recv_buf``."""
+        assert self._send_sock is not None and self._recv_sock is not None
+        send_err: list[Optional[BaseException]] = [None]
+        hdr = _RING_HDR.pack(seq, send_chunk_idx, len(send_bytes))
+
+        def _do_send():
+            try:
+                self._send_sock.sendall(hdr)
+                if len(send_bytes):
+                    self._send_sock.sendall(send_bytes)
+            except BaseException as e:
+                send_err[0] = e
+
+        t = threading.Thread(target=_do_send, daemon=True)
+        t.start()
+
+        rhdr = bytearray(_RING_HDR.size)
+        _recv_exact(self._recv_sock, memoryview(rhdr))
+        rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
+        if rseq != seq:
+            raise RuntimeError(
+                f"TCP ring sequence mismatch on rank {self.rank}: expected {seq}, got {rseq}")
+        if rlen > len(recv_buf):
+            raise RuntimeError(
+                f"TCP ring frame too large on rank {self.rank}: {rlen} > {len(recv_buf)}")
+        if rlen:
+            _recv_exact(self._recv_sock, memoryview(recv_buf)[:rlen])
+
+        t.join()
+        if send_err[0] is not None:
+            raise ConnectionError(
+                f"TCP ring send failed on rank {self.rank} (seq={seq}): {send_err[0]}") from send_err[0]
+
+        self.bytes_sent += _RING_HDR.size + len(send_bytes)
+        self.bytes_recv += _RING_HDR.size + rlen
+        return rchunk
+
+    def allreduce_sum(self, arr: np.ndarray) -> np.ndarray:
+        """Sum float32 array ``arr`` across all hosts in the ring. Returns a contiguous float32 array."""
+        out = np.ascontiguousarray(arr, dtype=np.float32).copy()
+        if self.world <= 1 or out.size == 0:
+            return out
+        t0 = time.perf_counter()
+        flat = out.ravel()
+        n = flat.size
+        H = self.world
+        # Partition into H contiguous chunks (lengths differ by at most 1).
+        base, rem = divmod(n, H)
+        offsets = [0]
+        for i in range(H):
+            offsets.append(offsets[-1] + base + (1 if i < rem else 0))
+        max_chunk_bytes = (base + (1 if rem else 0)) * 4
+        recv_buf = bytearray(max_chunk_bytes)
+
+        # Phase 1: Reduce-scatter (H - 1 steps)
+        for step in range(H - 1):
+            send_idx = (self.rank - step) % H
+            recv_idx = (self.rank - step - 1) % H
+            s0, s1 = offsets[send_idx], offsets[send_idx + 1]
+            r0, r1 = offsets[recv_idx], offsets[recv_idx + 1]
+            send_mv = memoryview(flat[s0:s1]).cast("B")
+            self._seq += 1
+            got_idx = self._exchange(self._seq, send_idx, send_mv, recv_buf)
+            if got_idx != recv_idx:
+                raise RuntimeError(
+                    f"TCP ring chunk mismatch on rank {self.rank}: expected {recv_idx}, got {got_idx}")
+            rlen = r1 - r0
+            if rlen:
+                incoming = np.frombuffer(recv_buf, dtype=np.float32, count=rlen)
+                flat[r0:r1] += incoming
+
+        # Phase 2: All-gather (H - 1 steps)
+        for step in range(H - 1):
+            send_idx = (self.rank + 1 - step) % H
+            recv_idx = (self.rank - step) % H
+            s0, s1 = offsets[send_idx], offsets[send_idx + 1]
+            r0, r1 = offsets[recv_idx], offsets[recv_idx + 1]
+            send_mv = memoryview(flat[s0:s1]).cast("B")
+            self._seq += 1
+            got_idx = self._exchange(self._seq, send_idx, send_mv, recv_buf)
+            if got_idx != recv_idx:
+                raise RuntimeError(
+                    f"TCP ring allgather chunk mismatch on rank {self.rank}: "
+                    f"expected {recv_idx}, got {got_idx}")
+            rlen = r1 - r0
+            if rlen:
+                flat[r0:r1] = np.frombuffer(recv_buf, dtype=np.float32, count=rlen)
+
+        self.reduce_s += time.perf_counter() - t0
+        return out
+
+    def check_equal(self, digest: bytes) -> None:
+        """Verify all hosts hold the exact same consensus ``digest`` bytes."""
+        if self.world <= 1:
+            return
+        cur = bytearray(digest)
+        recv_buf = bytearray(len(digest))
+        for _ in range(self.world - 1):
+            self._seq += 1
+            self._exchange(self._seq, self.rank, memoryview(cur), recv_buf)
+            if bytes(recv_buf) != digest:
+                raise RuntimeError(
+                    f"multi-Galaxy consensus diverged on rank {self.rank}: "
+                    f"local={digest.hex()} != peer={bytes(recv_buf).hex()}")
+            cur[:] = recv_buf
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for s in (self._send_sock, self._recv_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        self._send_sock = None
+        self._recv_sock = None
+
+
+class AsyncRingReducer:
+    """Overlaps cross-Galaxy :class:`TcpRingAllReduce` with device compute on a background thread.
+
+    Callers :meth:`submit` parameter gradient buckets as soon as intra-Galaxy CCL finishes,
+    continue computing subsequent buckets, and :meth:`wait` to collect the bit-identical reduced
+    arrays in deterministic order.
+    """
+
+    def __init__(self, ring: TcpRingAllReduce, *, max_inflight: int = 8):
+        self.ring = ring
+        self._q: queue.Queue = queue.Queue(maxsize=max_inflight)
+        self._results: Dict[str, np.ndarray] = {}
+        self._errors: Dict[str, BaseException] = {}
+        self._cv = threading.Condition()
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    def _worker(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            key, arr = item
+            try:
+                res = self.ring.allreduce_sum(arr)
+                with self._cv:
+                    self._results[key] = res
+                    self._cv.notify_all()
+            except BaseException as e:
+                with self._cv:
+                    self._errors[key] = e
+                    self._cv.notify_all()
+
+    def submit(self, key: str, arr: np.ndarray) -> None:
+        self._q.put((key, arr))
+
+    def wait(self, key: str) -> np.ndarray:
+        with self._cv:
+            while key not in self._results and key not in self._errors:
+                self._cv.wait()
+            if key in self._errors:
+                raise self._errors.pop(key)
+            return self._results.pop(key)
+
+    def close(self) -> None:
+        self._q.put(None)
+        self._thread.join(timeout=10.0)
+        self.ring.close()
+
