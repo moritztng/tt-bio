@@ -211,6 +211,9 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
 
 def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split, b8, rot,
             out_dtype=ttnn.bfloat16):
+    from . import ops
+    if ops.declines_under_tape("bmm_res", a, b):
+        return None
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
         return None
     fidelity = ttnn.MathFidelity.HiFi4 if compute_kernel_config is None else compute_kernel_config.math_fidelity

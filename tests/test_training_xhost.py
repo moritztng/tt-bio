@@ -127,3 +127,159 @@ def test_two_disjoint_rendezvous_reduce_to_the_same_bits(tmp_path):
             assert not d.exists() or not list(d.iterdir()), f"{d} was not retired"
     for comm in comms.values():
         comm.transport.close()
+
+
+def _free_ports(n: int) -> list[int]:
+    import socket
+    socks = []
+    ports = []
+    for _ in range(n):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        ports.append(s.getsockname()[1])
+        socks.append(s)
+    for s in socks:
+        s.close()
+    return ports
+
+
+def test_parse_host_ring():
+    from tt_bio.train.xhost import parse_host_ring
+    assert parse_host_ring("10.0.0.1:29500, 10.0.0.2:29501") == [
+        ("10.0.0.1", 29500), ("10.0.0.2", 29501)]
+    with pytest.raises(ValueError):
+        parse_host_ring("bad-entry-no-port")
+    with pytest.raises(ValueError):
+        parse_host_ring("")
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_tcp_ring_allreduce_bit_exact_and_consensus(world):
+    """2/4/8-host TCP ring all-reduce produces bit-identical fp32 sums across all hosts."""
+    from tt_bio.train.xhost import TcpRingAllReduce
+    ports = _free_ports(world)
+    hosts = [("127.0.0.1", p) for p in ports]
+    rng = np.random.default_rng(1234 + world)
+    # Uneven length (not divisible by 2, 4, or 8)
+    inputs = [rng.standard_normal(4099).astype(np.float32) for _ in range(world)]
+    expected = sum(x.astype(np.float64) for x in inputs).astype(np.float32)
+
+    outputs: dict[int, np.ndarray] = {}
+    digests: dict[int, str] = {}
+    errs: list[BaseException] = []
+
+    def worker(rank: int):
+        ring = TcpRingAllReduce(rank, hosts, timeout=15.0, connect_timeout=15.0)
+        try:
+            out = ring.allreduce_sum(inputs[rank])
+            d = master_hash([out])
+            ring.check_equal(d)
+            outputs[rank] = out
+            digests[rank] = d.hex()
+        except BaseException as e:
+            errs.append(e)
+        finally:
+            ring.close()
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+        assert not t.is_alive()
+    assert not errs, f"ring worker errors: {errs}"
+    # Every host holds bit-identical fp32 output
+    assert len(set(digests.values())) == 1
+    for r in range(world):
+        np.testing.assert_allclose(outputs[r], expected, rtol=1e-5, atol=1e-5)
+
+
+def test_tcp_ring_broken_arm_consensus_fails():
+    """A diverged host is caught immediately by TcpRingAllReduce.check_equal."""
+    from tt_bio.train.xhost import TcpRingAllReduce
+    ports = _free_ports(2)
+    hosts = [("127.0.0.1", p) for p in ports]
+    errs: dict[int, BaseException] = {}
+
+    def worker(rank: int):
+        ring = TcpRingAllReduce(rank, hosts, timeout=10.0, connect_timeout=10.0)
+        try:
+            d = b"\x01" * 16 if rank == 0 else b"\x02" * 16
+            ring.check_equal(d)
+        except BaseException as e:
+            errs[rank] = e
+        finally:
+            ring.close()
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+    assert len(errs) == 2
+    assert all("diverged" in str(e) for e in errs.values())
+
+
+def test_async_ring_reducer_overlapped_buckets():
+    """AsyncRingReducer pipelines multiple parameter buckets and returns bit-identical sums."""
+    from tt_bio.train.xhost import AsyncRingReducer, TcpRingAllReduce
+    ports = _free_ports(4)
+    hosts = [("127.0.0.1", p) for p in ports]
+    rng = np.random.default_rng(99)
+    buckets = {f"b{i}": [rng.standard_normal(1027 + i * 13).astype(np.float32) for _ in range(4)]
+               for i in range(6)}
+    results: dict[int, dict[str, bytes]] = {}
+    errs: list[BaseException] = []
+
+    def worker(rank: int):
+        ring = TcpRingAllReduce(rank, hosts, timeout=15.0, connect_timeout=15.0)
+        ar = AsyncRingReducer(ring, max_inflight=4)
+        try:
+            for k, arrs in buckets.items():
+                ar.submit(k, arrs[rank])
+            results[rank] = {k: master_hash([ar.wait(k)]) for k in buckets}
+        except BaseException as e:
+            errs.append(e)
+        finally:
+            ar.close()
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30.0)
+        assert not t.is_alive()
+    assert not errs, f"async ring errors: {errs}"
+    for k in buckets:
+        assert len({results[r][k] for r in range(4)}) == 1
+
+
+def test_tcp_ring_peer_disconnect_fails_cleanly():
+    """If a peer host dies mid-step, the survivor raises ConnectionError rather than hanging."""
+    from tt_bio.train.xhost import TcpRingAllReduce
+    ports = _free_ports(2)
+    hosts = [("127.0.0.1", p) for p in ports]
+    err0: list[BaseException] = []
+
+    def worker(rank: int):
+        ring = TcpRingAllReduce(rank, hosts, timeout=5.0, connect_timeout=10.0)
+        try:
+            if rank == 1:
+                ring.close()
+                return
+            ring.allreduce_sum(np.ones(1024, dtype=np.float32))
+        except BaseException as e:
+            if rank == 0:
+                err0.append(e)
+        finally:
+            ring.close()
+
+    threads = [threading.Thread(target=worker, args=(r,)) for r in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+        assert not t.is_alive()
+    assert len(err0) == 1
+    assert isinstance(err0[0], (ConnectionError, OSError))
+
