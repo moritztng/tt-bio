@@ -91,6 +91,12 @@ def load_batch(path, dtype=None):
     z = np.load(path, allow_pickle=False)
     batch = {}
     for key in z.files:
+        if key.startswith("cond/"):
+            v = torch.as_tensor(z[key])
+            if dtype is not None and v.is_floating_point():
+                v = v.to(dtype)
+            batch.setdefault("cond", {})[key[5:]] = v
+            continue
         if not key.startswith("in/"):
             continue
         parts = key[3:].split("/")
