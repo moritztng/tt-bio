@@ -1294,7 +1294,7 @@ def run_cell(worker: Worker, cell: Cell, work: Path, hookdir: Path, *, depth,
 _NO_WEIGHTS = re.compile(
     r"could not (be )?(download|fetch)|No such file or directory.*\.(pt|safetensors|ckpt)"
     r"|HFValidationError|RepositoryNotFound|GatedRepo|401 Client Error|Connection error"
-    r"|Weights .* not found|missing weights"
+    r"|Weights .* not found|checkpoint not found|missing weights"
     # An UNUSABLE checkpoint is the same non-result as an absent one: the model was never
     # constructed, so nothing was ever asked of the device. Measured on nesso1, whose artifact on
     # this host carries atom-encoder layers the module does not declare, so from_pretrained dies
