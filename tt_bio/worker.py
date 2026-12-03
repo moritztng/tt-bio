@@ -232,7 +232,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
         return
     # Embedding models (ESMC, SaProt): weights come straight from the HF cache,
     # no Boltz-2 checkpoints/molecule library/MSA dir needed.
-    if _is_embed_model(cfg.get("model", "boltz2")):
+    if _is_embed_model(cfg.get("model", "boltz2")) or _is_perturb_model(cfg.get("model", "boltz2")):
         return
     cfg["conf_ckpt"] = str(weights.fetch("boltz2-conf"))
     cfg["aff_ckpt"] = str(weights.fetch("boltz2-aff"))
@@ -753,7 +753,7 @@ def prefetch_msas(model: str, paths, cfg) -> None:
     worker searches, and fails, exactly as it did before this existed."""
     from tt_bio.main import _read_bio_chains, search_boltz2_msas
 
-    if (model in _NO_MSA or _is_embed_model(model) or cfg.get("single_sequence")
+    if (model in _NO_MSA or _is_embed_model(model) or _is_perturb_model(model) or cfg.get("single_sequence")
             or not _msa_source(cfg)):
         return
     t0 = time.time()
@@ -977,6 +977,11 @@ def _is_embed_model(model_id: str) -> bool:
     checkpoints.
     """
     return _is_esmc_model(model_id) or _is_saprot_model(model_id)
+
+
+def _is_perturb_model(model_id: str) -> bool:
+    """True for CellGemma perturbation models served through the perturb path."""
+    return model_id in ("cellgemma", "cellgemma-e4b")
 
 
 @contextlib.contextmanager
@@ -1465,6 +1470,19 @@ class _WorkerState:
             if trace_region_size() <= 0:
                 _tt_cleanup()
             self.model = load_saprot(model_id, fast=cfg.get("fast", False))
+        elif _is_perturb_model(model_id):
+            from transformers import AutoTokenizer
+            from tt_bio.cellgemma.model import CellGemmaTTNN
+            from tt_bio.cellgemma.runner import resolve_model_dir
+            from tt_bio.tenstorrent import get_device
+
+            resolved_dir = resolve_model_dir(cfg.get("model_dir"))
+            device = get_device()
+            self.model = {
+                "engine": CellGemmaTTNN.from_checkpoint_dir(resolved_dir, device),
+                "tokenizer": AutoTokenizer.from_pretrained(str(resolved_dir)),
+                "model_dir": resolved_dir,
+            }
         else:
             from tt_bio.boltz2 import Boltz2
             from tt_bio.data.featurizer import Boltz2Featurizer
@@ -1575,6 +1593,8 @@ class _WorkerState:
             return self._predict_esmfold2_one(path, cfg)
         if _is_embed_model(cfg.get("model", "boltz2")):
             return self._predict_embed_one(path, cfg)
+        if _is_perturb_model(cfg.get("model", "boltz2")):
+            return self._predict_perturb_one(path, cfg)
 
         from tt_bio.main import to_batch, write_result
 
@@ -2407,6 +2427,44 @@ class _WorkerState:
             # which times embed_sequences alone.
             "device_s": round(device_s, 4),
             "write_s": round(write_s, 4),
+        }
+        return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
+
+    def _predict_perturb_one(self, path: Path, cfg: dict[str, Any]):
+        """Run one CellGemma perturbation request with the resident model."""
+        import json
+        import types
+
+        from tt_bio.cellgemma.runner import PerturbRequest, run_perturb_batch
+
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        req = PerturbRequest(
+            perturbation_text=raw["perturbation_text"],
+            control_dataset=raw.get("control_dataset"),
+            cell_idx=int(raw.get("cell_idx", 0)),
+            cell_input=raw.get("cell_input"),
+            decoder=raw.get("decoder"),
+            request_id=raw.get("request_id"),
+        )
+        t0 = time.perf_counter()
+        results = run_perturb_batch(
+            [req],
+            model_dir=self.model["model_dir"],
+            backend="ttnn",
+            engine=self.model["engine"],
+            tokenizer=self.model["tokenizer"],
+            temperature=float(cfg.get("temperature", 0.7)),
+            max_new_tokens=int(cfg.get("max_new_tokens", 8192)),
+            seed=cfg.get("seed"),
+            use_decoder=bool(cfg.get("use_decoder", True)),
+        )
+        device_s = time.perf_counter() - t0
+        struct_dir = Path(cfg["struct_dir"])
+        out_file = struct_dir / f"{cfg['job_id']}.json"
+        out_file.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        metrics = {
+            "n_perturbations": len(results),
+            "device_s": round(device_s, 4),
         }
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
