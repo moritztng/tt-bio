@@ -206,6 +206,10 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     if cfg.get("model") == "opendde-v2":
         cfg["opendde_ckpt"] = cfg.get("checkpoint") or os.environ.get("TT_BIO_OPENDDE_V2")
         if not cfg["opendde_ckpt"]:
+            p = weights.fetch("opendde-v2", root=cache)
+            if p and Path(p).is_file():
+                cfg["opendde_ckpt"] = str(p)
+        if not cfg["opendde_ckpt"]:
             raise RuntimeError("--model opendde-v2 needs its checkpoint: pass --checkpoint or set TT_BIO_OPENDDE_V2")
         table = os.environ.get("TT_BIO_OPENDDE_V2_CONFORMERS") or Path(cfg["opendde_ckpt"]).with_name("ccd_table.npz")
         if not Path(table).is_file():
