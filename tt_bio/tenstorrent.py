@@ -7984,6 +7984,16 @@ _PAIR_FFN_FC1_BLOCK_W = 16
 PAIR_PROJ_L1_FIT = True
 
 
+def _l1_free_per_bank(mv=None) -> int:
+    """The largest free L1 block of the fullest bank, now. Without a device, the idle budget."""
+    if mv is None:
+        if _device is None:
+            return _matmul_cb_budget()
+        mv = ttnn.get_memory_view(_device, ttnn.BufferType.L1)
+    lcf = mv.largest_contiguous_bytes_free_per_bank
+    return int(min(lcf) if isinstance(lcf, (list, tuple)) else lcf)
+
+
 def _l1_out_placeable(x, w, dtype) -> bool:
     """The interleaved L1 output of `x @ w` fits the largest free block of every bank now.
 
@@ -8004,9 +8014,7 @@ def _l1_placeable_now(device, shape, dtype) -> bool:
     dims = [int(d) for d in shape]
     pages = prod(dims[:-2]) * -(-dims[-2] // 32) * -(-dims[-1] // 32)
     mv = ttnn.get_memory_view(device, ttnn.BufferType.L1)
-    lcf = mv.largest_contiguous_bytes_free_per_bank
-    lcf = min(lcf) if isinstance(lcf, (list, tuple)) else lcf
-    return -(-pages // int(mv.num_banks)) * _mm_generic.tile_bytes(dtype) <= lcf
+    return -(-pages // int(mv.num_banks)) * _mm_generic.tile_bytes(dtype) <= _l1_free_per_bank(mv)
 
 
 def _ttnn_1d_drain(per_core_M: int, per_core_N: int, price, budget: int) -> tuple[int, int]:
@@ -8076,8 +8084,12 @@ def _core_grid_1d_plan(x, w, ckc, dtype, bias=None, silu: bool = False):
     def true_price(h, wd):
         return n0 * h * bw * t0 + 2 * wd * bw * t1 + h * wd * t_cb_out + wd * t_bias
 
-    budget = _matmul_cb_budget()
-    if true_price(*_ttnn_1d_drain(per_core_M, n_tiles, ttnn_price, budget)) <= budget:
+    # ttnn chooses against the idle bank; the plan has to fit what is free now. Boltz-2 at 1677
+    # tokens on a Wormhole Galaxy reaches this leg with 81920 B a bank resident and ttnn's plan
+    # is refused at program build ("circular buffers ... clash with L1 buffers").
+    idle = _matmul_cb_budget()
+    budget = min(idle, _l1_free_per_bank())
+    if true_price(*_ttnn_1d_drain(per_core_M, n_tiles, ttnn_price, idle)) <= budget:
         return None
     obh, obw = _ttnn_1d_drain(per_core_M, n_tiles, true_price, budget)
     if true_price(obh, obw) > budget:
