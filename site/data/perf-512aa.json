@@ -1723,13 +1723,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.01732,
+            "s_per_batch": 0.0179,
             "n": 7,
-            "spread_pct": 41.97,
+            "spread_pct": 23.91,
             "batch": 7,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main e50719090, ttnn None, qb1 p150a card 1",
-            "when": "2026-11-30T23:02:16Z",
+            "versions": "tt-bio main b5710e1f2, ttnn None, qb1 p150a card 0",
+            "when": "2026-12-03T18:54:29Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
               "s_per_batch": 0.01634,
