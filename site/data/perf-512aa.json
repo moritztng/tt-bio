@@ -276,12 +276,12 @@
           "when": "2026-11-30T22:36:27Z",
           "parity": "Passes both release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio acbce1322)",
           "fast": {
-            "s_per_fold": 10.032,
+            "s_per_fold": 10.246,
             "n": 4,
-            "spread_pct": 15.43,
+            "spread_pct": 2.31,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 0d80648dd, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-11-30T19:03:47Z"
+            "versions": "tt-bio main 4fdeb3aba, ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-12-03T11:52:41Z"
           }
         },
         "h200": {
@@ -1795,13 +1795,13 @@
             "when": "2026-12-02T16:42:08Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
-              "s_per_batch": 0.05872,
+              "s_per_batch": 0.06091,
               "n": 7,
-              "spread_pct": 25.49,
+              "spread_pct": 16.81,
               "batch": 7,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main e50719090, ttnn None, qb1 p150a card 1",
-              "when": "2026-11-30T23:04:32Z"
+              "versions": "tt-bio main 4fdeb3aba, ttnn None, qb1 p150a card 1",
+              "when": "2026-12-03T11:47:57Z"
             }
           },
           "h200": {
@@ -1849,13 +1849,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.15393,
+            "s_per_batch": 0.15015,
             "n": 7,
-            "spread_pct": 14.23,
+            "spread_pct": 17.04,
             "batch": 7,
             "aiclk_mhz": 1350,
             "versions": "tt-bio main 4fdeb3aba, ttnn None, qb1 p150a card 1",
-            "when": "2026-12-03T11:36:51Z",
+            "when": "2026-12-03T11:48:54Z",
             "fast": {
               "s_per_batch": 0.10864,
               "n": 7,
