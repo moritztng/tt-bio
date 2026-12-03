@@ -109,3 +109,35 @@ def test_perturb_worker_job_and_dp_fanout(monkeypatch, tmp_path):
         assert comp["row"]["results_count"] == 2
         assert comp["outputs"] is not None
         assert "perturb_results.json" in comp["outputs"]
+
+
+def test_predict_perturb_one_streams_progress(monkeypatch, tmp_path):
+    """_predict_perturb_one emits prep/decode/saving progress heartbeats."""
+    events: list[tuple] = []
+
+    def _fake_run_perturb_batch(requests, **kwargs):
+        cb = kwargs.get("step_cb")
+        assert cb is not None
+        cb(1, 64)
+        cb(32, 64)
+        cb(64, 64)
+        return [{"id": requests[0].request_id, "perturbation_text": requests[0].perturbation_text}]
+
+    monkeypatch.setattr("tt_bio.cellgemma.runner.run_perturb_batch", _fake_run_perturb_batch)
+
+    inst = object.__new__(worker._WorkerState)
+    inst.model = {"model_dir": str(tmp_path), "engine": object(), "tokenizer": object()}
+    inst.pfn = lambda stage, step=0, total=0: events.append((stage, step, total))
+    req_path = tmp_path / "req.json"
+    req_path.write_text(json.dumps({"perturbation_text": "Trametinib 0.05 uM", "request_id": "p0"}))
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    metrics, _, _ = inst._predict_perturb_one(
+        req_path, {"job_id": "perturb_0", "struct_dir": str(out_dir), "max_new_tokens": 64}
+    )
+
+    assert metrics["n_perturbations"] == 1
+    assert ("prep", 0, 0) in events
+    assert ("decode", 1, 64) in events
+    assert ("decode", 64, 64) in events
+    assert ("saving", 0, 0) in events

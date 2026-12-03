@@ -217,6 +217,7 @@ def run_perturb_batch(
     output_dir: str | Path | None = None,
     use_decoder: bool = True,
     progress_cb: Callable[[int, int, dict[str, Any]], None] | None = None,
+    step_cb: Callable[[int, int], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run one or more CellGemma perturbation predictions with OOM-safe chunking."""
     if not requests:
@@ -310,6 +311,7 @@ def run_perturb_batch(
                             temperature=temperature,
                             eos_token_ids=eos_ids,
                             seed=req_seed,
+                            step_cb=step_cb,
                         )
                     else:
                         out_ids = _generate_torch(
@@ -319,6 +321,7 @@ def run_perturb_batch(
                             temperature=temperature,
                             eos_token_ids=eos_ids,
                             seed=req_seed,
+                            step_cb=step_cb,
                         )
 
                     gen_ids = out_ids[0, input_ids.shape[1] :]
@@ -375,6 +378,7 @@ def _generate_torch(
     temperature: float = 0.7,
     eos_token_ids: tuple[int, ...] = (1,),
     seed: int | None = None,
+    step_cb: Callable[[int, int], None] | None = None,
 ) -> torch.Tensor:
     gen = torch.Generator(device="cpu")
     if seed is not None:
@@ -383,7 +387,8 @@ def _generate_torch(
     generated = input_ids.clone()
     eos_set = set(eos_token_ids)
     logits = ref_model(input_ids, kv_cache=kv_cache)
-    for _ in range(max_new_tokens):
+    last_cb_t = time.monotonic()
+    for step in range(max_new_tokens):
         next_logits = logits[:, -1, :]
         if temperature <= 0.0:
             next_tok = torch.argmax(next_logits, dim=-1, keepdim=True)
@@ -391,7 +396,13 @@ def _generate_torch(
             probs = torch.softmax(next_logits / temperature, dim=-1)
             next_tok = torch.multinomial(probs, num_samples=1, generator=gen)
         generated = torch.cat([generated, next_tok], dim=1)
-        if int(next_tok[0, 0].item()) in eos_set:
+        done_now = int(next_tok[0, 0].item()) in eos_set
+        if step_cb is not None:
+            now = time.monotonic()
+            if step == 0 or done_now or (step + 1) == max_new_tokens or (now - last_cb_t) >= 5.0:
+                step_cb(step + 1, max_new_tokens)
+                last_cb_t = now
+        if done_now:
             break
         logits = ref_model(next_tok, kv_cache=kv_cache)
     return generated

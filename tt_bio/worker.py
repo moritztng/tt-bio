@@ -2437,6 +2437,9 @@ class _WorkerState:
 
         from tt_bio.cellgemma.runner import PerturbRequest, run_perturb_batch
 
+        pfn = getattr(self, "pfn", None)
+        if pfn is not None:
+            pfn("prep")
         raw = json.loads(path.read_text(encoding="utf-8"))
         req = PerturbRequest(
             perturbation_text=raw["perturbation_text"],
@@ -2457,8 +2460,11 @@ class _WorkerState:
             max_new_tokens=int(cfg.get("max_new_tokens", 8192)),
             seed=cfg.get("seed"),
             use_decoder=bool(cfg.get("use_decoder", True)),
+            step_cb=(lambda step, total: pfn("decode", step, total)) if pfn is not None else None,
         )
         device_s = time.perf_counter() - t0
+        if pfn is not None:
+            pfn("saving")
         struct_dir = Path(cfg["struct_dir"])
         out_file = struct_dir / f"{cfg['job_id']}.json"
         out_file.write_text(json.dumps(results, indent=2), encoding="utf-8")
