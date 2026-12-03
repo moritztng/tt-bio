@@ -377,6 +377,11 @@ ATOM_PAIR_BUDGET_FRACTION = 4
 L1_TOTAL_BYTES_WORMHOLE = 100_470_528
 TRANSITION_W_CHUNK_SIZE = 1024
 SEQ_LEN_MORE_CHUNKING = 1536
+# (tokens, DRAM bytes) of the largest fold measured with the pair unchunked on a small-grid part, at the widest
+# served pair. `_apply_grid_thresholds` scales it to the open part's DRAM.
+# The DRAM figure is what that chip's allocator reports, 32 B under a GiB on each of 12 banks. Written as a
+# round 12 GiB it put the measured chip itself one bucket down, at 1504.
+_UNCHUNKED_MEASURED = (1536, 12 * (2 ** 30 - 32))
 # Row-block height for the trimul's row-local projections. One number so the input and output
 # projections cannot drift apart; a tile multiple, so a block boundary never splits a tile and the
 # blocks stay bit-exact against the whole-tensor result.
@@ -742,13 +747,6 @@ _FAST_MODE = False
 #                   reblock_permute_back never writes the moved x (kernels/trimul_tail_res/reader_moved.cpp)
 #   trimul_t1_dram  every trimul T1 / T2 can take (N >= 160) runs on the DRAM path, so they also serve the sizes
 #                   that would otherwise stay in L1 (Nesso-1's 256-token crop passes: 0.70 -> 0.36 s each on WH)
-#   trimul_t1_2g    T1 may hold 2 GiB of outputs (a, b, g_out) instead of the fused projection's 1 GiB cap, so it
-#                   serves c_z 256 above ~900 tokens (1.5 GiB at 1024), where every call declined on "route"
-#   trimul_t1_part  T1 may hold the part's single-shot share of DRAM (3/32: 2.99 GiB on a p150a) when that is more than
-#                   its byte cap, so c_z 448 keeps T1 at 1024 tokens (2.63 GiB) instead of the chunk-32 channel loop. Never
-#                   lower than the cap; a 12 GiB Wormhole part reads 1.12 GiB and keeps 2 GiB under trimul_t1_2g
-#   trimul_t1_3g    T1 may hold 3 GiB of outputs, the Wormhole form of trimul_t1_part: Mol-1's c_z 448 needs 2.63 GiB
-#                   at 1024 tokens and otherwise runs the chunk-32 channel loop at 3.6x the c_z 320 call's time
 #   trimul_t1_gx    where T1's whole outputs exceed the cap, T1 runs one channel group at a time with each group's
 #                   a and b on the same channels (T1PAIR) and the channel loop takes them as they land, so only
 #                   g_out and one group's a and b are held: c_z 512 at 1024 tokens on a Wormhole chip, where whole
@@ -1117,12 +1115,11 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "trimul_bres", "atomp_dev", "ie_dev", "lm_qk_chain",
           "lm_gate_ng", "lm_sdpa_stock", "lm_ln_stock", "lm_k64", "lm_linear", "triatt_hifi2", "dit_cond_jcat", "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32",
           "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8", "atom_l1", "trimul_gin_w8", "dit_l1", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
-            "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
-          "trimul_t1_2g", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
+            "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shard", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "trimul_t1_psig", "trimul_t2_psig", "pz_device", "dit_mod16", "pair_mm_tr", "triatt_q10", "bres_ta_hifi3", "pair_block", "pair_tail",
            "pair_bias_rms", "pair_write_res", "dit_cond_steps", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
            "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z",
-           "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-           "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
+           "trimul_t1_fgate", "trimul_t1_fgmask", "trimul_t1b8_near", "pair_x8", "pair_x8t", "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
+           "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "adaln_at", "adaln32", "dit_kl1", "mask_at_mix", "mask_at_mix_z8", "trunk_trace", "dit_z16",
            "dit_qkvf_h4", "dit_rec_at", "dit_rec_k", "dit_rec_g",
            "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw", "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse",
            "triatt_head_groups", "triatt_tail_free", "small_mm",
@@ -1157,13 +1154,13 @@ UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3
                              "dit_cond_jit", "relp_gather", "apb_cat", "dit_qkvf", "triatt_hifi2", "dit_cond_jcat",
                              "triatt_lofi", "triatt_k1", "ef2_atom_rope", "trunk_hifi2", "dit_sigf32", "triatt_ln_b8",
                              "triatt_ln_b8g", "trimul_t1w8", "trimul_gin_w8", "opm_b8cfg", "trimul_bres_bh", "ws_psilu",
-                             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shoist_mm", "dit_step_mm", "dit_fc123g", "trimul_t1_2g",
+                             "trimul_t2fold", "dit_mask8", "trimul_bres_b8", "ws_b8_plain", "dit_shoist_mm", "dit_step_mm", "dit_fc123g",
                              "trimul_t1_psig", "dit_mod16", "pair_mm_tr", "triatt_q10", "pair_block", "pair_tail",
                              "pair_bias_rms", "pair_write_res", "trimul_bres_hifi2", "pair_tail_small", "pair_bf16z",
                              "pair_tail_cm", "pair_batch", "pair_block_hifi2", "trimul_t1g8",
                              "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
-                             "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj", "trimul_t1_part",
-                             "trimul_t1_3g", "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw",
+                             "tok_recycle_mm", "tok_w8", "trimul_x8", "ws_ln_resid", "dit_pad_short", "bg_featproc", "ef2_msa_ffn", "ef2_opm_proj",
+                             "trimul_t1_gx", "trimul_t1_big", "trimul_t1_lnpass", "trimul_t1split", "ws_ln_t1l1", "dit_gres", "dit_lean", "dit_gres_n3", "atom_kvw",
                              "trimul_t1_stats", "trimul_t1_stats2", "pair_bias_fuse", "small_mm",
                              "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc",
                              "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "pair_recycle"})
@@ -2079,6 +2076,21 @@ def forget_trimul_inproj_refusals() -> None:
     next refusal, if there is one, records again.
     """
     _TRIMUL_INPROJ_FUSED_CAP.clear()
+    _trimul_tail.T1_REFUSED.clear()
+
+
+# T1's outputs (a, b, g_out) may hold a third of the part's DRAM: 4 GiB on a 12 GiB Wormhole chip, which serves
+# Protenix-v2's c_z 256 and Boltz-2's c_z 128 up to 1536 tokens (warm fold 1.36x and 1.63x on WH at 1536,
+# state/spd-bet-t1reach.md). 5 GiB on the same chip served OpenDDE's c_z 384 at 1504 tokens and tripled its trimul time,
+# so the share stops at a third. Never below the fused projection's measured cap, so a part that reports no DRAM keeps it.
+T1_DRAM_DEN = 3
+
+
+def _t1_cap(seq_len: int, hidden: int, batch: int) -> int:
+    """Bytes T1's outputs (a, b, g_out) may occupy at this shape: the part's T1 share of DRAM, halved with the
+    shape's fused budget each time the device refused that shape."""
+    share = max(_TRIMUL_INPROJ_FUSED_BYTES, _dram_total_bytes() // T1_DRAM_DEN)
+    return share * _trimul_inproj_budget(seq_len, hidden, batch) // _TRIMUL_INPROJ_FUSED_BYTES
 
 
 # Narrowest channel chunk the in-projection may take. The channel loop consumes the fused
@@ -8434,18 +8446,22 @@ def _apply_grid_thresholds(grid: tuple[int, int], device=None) -> None:
     # 4.2 % of the part's DRAM, and costs 28.161 s, 15 % of the wall, on a chip with 8.5 GiB spare.
     # It was protecting nothing in this range.
     #
-    # Re-expressed against DRAM and anchored on that measurement rather than on a chosen safety
-    # margin: the pair tensors dominate the peak and scale as L^2, so the largest L whose unchunked
-    # trunk sits at the same fraction of DRAM that L=1024 was actually validated at (3.461/12.0 =
-    # 28.8 %, taken as 1/3) is 1024 * sqrt((dram/3) / 3.461 GiB). On this part that is 1088, which
-    # covers every size the service serves with the 640 and 1024 aa points directly measured.
-    # `max` keeps it from ever landing below today's value and `min` from exceeding the Blackhole
-    # baseline. Blackhole does not reach this code at all -- the function returns early on a
-    # full-size grid -- so its neutrality is by construction, not by clamp.
-    _GIB = 2 ** 30
+    # Re-expressed against DRAM and anchored on a measurement rather than on a chosen safety margin: the pair
+    # tensors dominate the peak and scale as L^2, so the threshold is the largest size measured unchunked on a
+    # part, scaled by the square root of this part's DRAM over that part's (`_UNCHUNKED_MEASURED`). The first
+    # anchor was the 1024 aa Boltz-2 fold above taken at a third of DRAM, which gave 1088 and left 1120-1536 on
+    # the chunked path unmeasured, as 640-1024 had been. Measured since on a 12 GiB chip, 3 recycles, AICLK median
+    # 1000 MHz, chunked -> unchunked warm fold (spd-bet-t1upper, 2026-11-30): Mol-1 (c_z 448, the widest served
+    # pair) 294.5 -> 205.0 s at 1152, 330.1 -> 248.3 at 1280, 476.1 -> 396.1 at 1408, 586.7 -> 564.7 at 1536;
+    # Protenix-v2 184.2 -> 115.5, 215.1 -> 167.6, 284.7 -> 221.4, 360.2 -> 289.1; OpenDDE at 1536 953.9 -> 819.3.
+    # Boltz-2 folds 1536 unchunked too. No fold crashed and trimul was refused nothing it is not refused chunked;
+    # tri-att's single pass is refused at c_z >= 320 from 1280 up and runs in 512-row blocks, as it does anywhere.
+    # So the threshold on a 12 GiB chip is the Blackhole baseline. `max` keeps it from landing below the L1-scaled
+    # value and `min` from exceeding that baseline. Blackhole does not reach this code: the function returns early
+    # on a full-size grid.
     _dram = _dram_total_bytes(device)
     if _dram:
-        _l = int(1024 * ((_dram / 3.0) / (3.461 * _GIB)) ** 0.5)
+        _l = int(_UNCHUNKED_MEASURED[0] * (_dram / _UNCHUNKED_MEASURED[1]) ** 0.5)
         SEQ_LEN_MORE_CHUNKING = min(1536, max(SEQ_LEN_MORE_CHUNKING, (_l // 32) * 32))
 
     # Lever C's screen hook. Every budget above is scaled by this part's per-core L1, which is the
@@ -11611,12 +11627,7 @@ class TriangleMultiplication(Module):
         t1_bytes = (2 * self._hidden + shp[-1]) * H * H * batch * 2
         # This route is refused above unless the chunk memory is DRAM, so the operands are not L1.
         pc = _triangle_mul_program_config((H + 31) // 32, _trimul_ibw_full(), _trimul_subblock(), False)
-        t1_cap = _trimul_inproj_budget(H, self._hidden, batch) * (
-            3 if lever("trimul_t1_3g") else 2 if lever("trimul_t1_2g") else 1)
-        if lever("trimul_t1_part"):
-            t1_cap = _single_shot_budget(t1_cap, _dram_total_bytes())
-        if big:
-            t1_cap = max(t1_cap, _dram_total_bytes() // 4)
+        t1_cap = _t1_cap(H, self._hidden, batch)
         # trimul_t1w8: all three resident weights as bfp8, so c_z 384 runs two channel groups, not three,
         # and c_z 256 one
         w8 = lever("trimul_t1w8")

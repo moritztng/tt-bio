@@ -260,7 +260,7 @@ BH_V2_FAST = frozenset({"triatt_ln", "ws_ln", "ws_lofi", "trimul_sig6", "trimul_
 # too. Never fires at 512. Wormhole 256-token normal grade vs the set above (spd-m-protenix t1p, 2026-10-21), 44 paired folds
 # over 4 seeds, PASS: same-seed top pose median 0.306 A vs the 0.6 A bar (3.271 A A/A floor), CA-lDDT -0.0010 [-0.0030,
 # +0.0008], ipTM -0.0035, docking 23/44 -> 24/44. Same grid, 5 samples, two Galaxy chips at 1000 MHz: warm median 42.02 -> 35.45 s.
-# trimul_t1_2g: T1 may hold 2 GiB of outputs, so it also serves c_z 256 from ~900 to 1152 tokens, where every call declined.
+# T1's output cap (was trimul_t1_2g / _3g, now `tenstorrent._t1_cap`'s DRAM share). At 2 GiB it serves c_z 256 from ~900 to 1152 tokens, where every call declined.
 # Never fires at 512. 1024 tokens, warm, in-process A/B x2: Wormhole (1000 MHz) 257.8 / 259.1 -> 218.9 / 217.2 s, pLDDT 0.786 ->
 # 0.788; Blackhole p300 (1275-1350 MHz) 124.7 / 121.7 -> 116.9 / 102.9 s. Op error at 768 and 1024 vs float64 matches the
 # incumbent path (a rel-RMS 0.0037-0.0039 vs 0.0037 at HiFi4). No OOM at 1152 on a 12 GiB Wormhole chip.
@@ -268,8 +268,10 @@ BH_V2_FAST = frozenset({"triatt_ln", "ws_ln", "ws_lofi", "trimul_sig6", "trimul_
 # 512-token normal grade vs the set above (spd-m-protenix gpzn, 2026-10-25), 44 paired folds over 4 seeds, PASS: same-seed
 # top pose median 0.057 A vs the 0.6 A bar (1.296 A A/A floor), every interval covers 0, ipTM +0.0001, docking 36 -> 36.
 # cdk2x2 512 x 1 on a Galaxy chip at 1000 MHz, in-process A/B x3 (pzn): warm -0.89 / -1.02 s on ~50.9 s.
-WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_plain", "ws_psilu", "trimul_t1_dram",
-                          "trimul_t1_2g", "pz_device"})
+# At 3 GiB it kept serving c_z 256 from 1184 tokens
+# (2.03 GiB) up. 1280 tokens (2.34 GiB) on a Galaxy chip at 1000 MHz, 3 recycles, pair unchunked in both arms: trimul
+# 58.3 -> 29.8 s, warm fold 167.6 -> 139.0 s, T1 served in every fold, no DRAM refusal (spd-bet-t1upper, 2026-11-30).
+WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_plain", "ws_psilu", "trimul_t1_dram", "pz_device"})
 # transition_b8 + ws_b8_plain stay out of Protenix-v2's Blackhole normal set. Its fold is the same on every shipped BH
 # grid (p150a and p300 native, forced 10x10; only a forced 8x8 moves it, spd-m-protenix gridclass2/3), and it saves ~1.2 s
 # at 512, but it lowers confidence: Blackhole 512-token normal grade (gtbbh, 2026-10-25, 44 paired folds) ipTM -0.019
@@ -294,7 +296,7 @@ WH_V2_NORMAL = frozenset({"dit_shoist", "trimul_t1w8", "transition_b8", "ws_b8_p
 # triatt_pack_grid, triatt_tail_t_pipe, dit_mask_mcast, dit_kv_res (bit-identical stack from OpenDDE S15/S15b/S16):
 # paired in-process A/B x4 on cdk2x2_512 (qb1 p150a card 0, AICLK 1350 MHz median in-run, spd-m-protenix-10 s16_bh,
 # 2026-12-03): identical CIF sha256 on all 4 warm pairs; warm reps 1..3 median 25.367 -> 24.580 s (-0.816 s, -3.22%).
-BH_V2_NORMAL = frozenset({"trimul_t1_2g", "trimul_t1w8", "ws_psilu", "pz_device", "edm_device",
+BH_V2_NORMAL = frozenset({"trimul_t1w8", "ws_psilu", "pz_device", "edm_device",
                           "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast", "dit_kv_res"})
 # Protenix-v2's Blackhole normal pair stack: T1 writes g_out bfp8 (trimul_t1g8), the contraction writes x bfp8 for the move
 # back (trimul_x8) and the plain T2 tail reads that moved x as bfp8 (pair_x8t). x8 needs the row-major tail, so this mode
@@ -365,11 +367,11 @@ DIT_SEAM_FAST = frozenset({"pz_device", "dit_mod16"})
 # Plus the T2 output tail (t2w plan) and trimul_bres: module rel_rms 0.0092 (c_z 320) / 0.0096 (448). 5sak with its 4449-row
 # MSA, 448 tokens, real weights, p150a 1325-1343 MHz median, graded stack vs + these, seeds 101-103: same-seed lDDT
 # 0.996-1.000 vs the 0.970-0.991 seed floor, warm median 68.71 -> 63.94 s.
-MOL1_T1 = frozenset({"trimul_t1_c320", "trimul_t1_c448", "trimul_t1_dram", "trimul_t1_2g"})
+MOL1_T1 = frozenset({"trimul_t1_c320", "trimul_t1_c448", "trimul_t1_dram"})
 # Plus trunk_hifi2 (the trunk matmuls at HiFi2 over trunk_hifi3): 8cnh 509 tokens, p150a at AICLK 1350 (min 1343), 4 warm
 # folds per arm interleaved: 85.9 -> 84.8 s; samples matched to the base fold at 0.218 A median (max 0.387) vs the 0.60 A bar
 # and the 1.37 A sample floor, lDDT 0.996 (state/mol1/evidence/bh-trunk/ab512).
-# Plus trimul_t1_part, which keeps c_z 448 on T1 at 1024 tokens instead of the chunk-32 channel loop and changes nothing
+# T1's DRAM-share cap (was trimul_t1_part) keeps c_z 448 on T1 at 1024 tokens instead of the chunk-32 channel loop and changes nothing
 # below ~900 tokens: mol1-1024 (1000 tokens), p300 chip, warm 380.6 -> 344.1 s at AICLK 1262-1287 (min 1093); samples matched
 # to the base fold at 0.088 A median vs the 0.60 A bar and the 1.27 A sample floor (state/mol1/evidence/bh-trunk/ab1024).
 # Plus the fp32 diffusion stack, graded as one stack: dit_shoist (every DiT block's s-terms as three wide linears a step),
@@ -401,7 +403,7 @@ MOL1_DIT_BH = frozenset({"dit_shoist", "atom_mm16", "adaln_mod"})
 # that hand the sample-broadcast mask core to core from 512 tokens. One call, 5 samples: 1024 1.495 -> 1.168 ms, 512
 # 0.432 -> 0.410. qb1 p150a at AICLK 1350, 3 warm folds per arm, coords identical: 512 74.93 -> 74.23 s, 1024 294.28 ->
 # 291.84 s (state/mol1/evidence/bh/diffstep.md).
-MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2", "trimul_t1_part",
+MOL1_BH = MOL1_T1 | MOL1_DIT_BH | T1_PSIG | {"trimul_t2", "trimul_t2w", "trimul_bres", "trunk_hifi2",
                                             "ws_l1dest", "edm_device", "atom_l1", "inproj_split", "trimul_t2cm",
                                             "dit_qkvf", "trimul_t1split", "dit_qbox", "dit_mask_chain"}
 # Mol-1 on Blackhole from 512 padded tokens (`size_levers`): bfp8 pair-transition weights in one chunk on the plain SwiGLU
@@ -447,9 +449,9 @@ def _under_size_levers(method):
 # 20 cycles / 200 steps / 5 samples, warm 272.4 -> 194.1 s per prediction (-29 %; WIDE_NORMAL alone 227.1, + MOL1_T1
 # 206.9); samples matched to the base fold's 0.269 A median (max 0.937) vs the 0.60 A bar and the 1.442 A sample floor,
 # all-atom lDDT 0.996 vs 0.965. T2 (trimul_t2, t2w) is not graded on Wormhole at 320/448 and stays out.
-# Plus trimul_t1_3g, which keeps c_z 448 on T1 at 1024 tokens (2.63 GiB of outputs, over trimul_t1_2g's 2 GiB) instead
+# T1's DRAM-share cap (was trimul_t1_3g) keeps c_z 448 on T1 at 1024 tokens (2.63 GiB of outputs) instead
 # of the chunk-32 channel loop, and changes nothing below ~900 tokens. Its A/B: state/mol1/evidence/wh1024-host.
-MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG | {"trimul_t1_3g"}
+MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG
 # Mol-1 --fast: its tuned normal set plus the levers that pay at Mol-1 widths on that chip. Wormhole takes the bfp8
 # weights Blackhole normal takes from 512 tokens, plus trimul_gin_w8 and opm_b8cfg; Blackhole takes the shared
 # FAST_LEVERS, which cost Wormhole +12.5 s on 9DBP. Of the bfp8 pair stack Protenix-v2 grades into its --fast sets,

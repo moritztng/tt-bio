@@ -1722,6 +1722,7 @@ T1 = False
 MIN_N = 160
 T1_STATS = [0, 0]                 # served, declined
 T1_MC_STATS = [0]                 # served calls that multicast their weights (T1_MCAST)
+T1_REFUSED = set()                # padded x shapes whose outputs DRAM refused (fused_in_ln)
 T1_WHY = {}                       # decline reason -> calls (tenstorrent._t1_in)
 # (kt, ct2, ntg) -> (channel groups, row tiles per unit). c_z 128 (openfold3, boltz2) is one launch of
 # whole 32-row units. c_z 256 (protenix-v2, opendde, esmfold2) holds twice the weights and twice the
@@ -2276,11 +2277,12 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     if ops.taping() or dest_guard.exposed_args((fid, approx, True, full)):
         T1_STATS[1] += 1
         return
-    why = t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask)
+    rkey = "x".join(str(int(d)) for d in x.padded_shape)
+    why = "dram" if rkey in T1_REFUSED else t1_eligible(x, ln_w, ln_b, wpT, wgT, wgo, mask)
     if why is not None:
         T1_STATS[1] += 1
         if why != "off":
-            k = ("t1:" + why, "x".join(str(int(d)) for d in x.padded_shape))
+            k = ("t1:" + why, rkey)
             REJECTS[k] = REJECTS.get(k, 0) + 1
         return
     shp = [int(d) for d in x.shape]
@@ -2303,8 +2305,20 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
     cg = C // groups if pair else C
     a_b = lambda: [alloc([B, cg, S, S], ab), alloc([B, cg, S, S], ab)]  # noqa: E731
-    whole = None if pair else a_b()   # the incumbent's allocation order: a, b, then g_out
-    gout = alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16)
+    from .size_limits import is_alloc_refusal
+    whole, gout = None, None
+    try:
+        whole = None if pair else a_b()   # the incumbent's allocation order: a, b, then g_out
+        gout = alloc(shp[:-1] + [int(wgo.shape[-1])], ttnn.bfloat8_b if g8 else ttnn.bfloat16)
+    except RuntimeError as exc:
+        if not is_alloc_refusal(exc):
+            raise
+        for o in (whole or []) + ([gout] if gout is not None else []):
+            ttnn.deallocate(o)
+        T1_REFUSED.add(rkey)
+        T1_STATS[1] += 1
+        REJECTS[("t1:dram", rkey)] = REJECTS.get(("t1:dram", rkey), 0) + 1
+        return
     yield gout
     outs = (whole or a_b()) + [gout]
     key = ("t1", str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),

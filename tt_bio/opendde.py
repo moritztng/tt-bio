@@ -573,7 +573,7 @@ WH_APB = frozenset({"apb_cat"})
 # -0.0002 [-0.0006, +0.0001], ipTM +0.0133, docking 26 -> 26. Normal stays off: 75.94 vs 77.03 s (-1.4 %), but its g2
 # grade (42 pairs) FAILs on ipTM -0.0078 [-0.0174, -0.0002] (top pose 0.328 A). Not graded on Blackhole.
 WH_X8 = frozenset({"trimul_x8", "pair_x8t"})
-# Wormhole normal lets T1 hold 3 GiB of outputs (trimul_t1_3g). At c_z 384 T1's a, b and g_out pass the 1 GiB cap at 682
+# T1's output cap (was trimul_t1_3g, now `tenstorrent._t1_cap`'s DRAM share) is what this evidence read. At c_z 384 T1's a, b and g_out pass the 1 GiB cap at 682
 # tokens, so from the 704 bucket up every trimul call declined to the channel loop (T1 served 0 of 1056). The cap now
 # covers the pair to 1182 tokens, and T1 itself stops at 1088 on a 12 GiB chip (chunked pair above), so the lever
 # reaches the 704-1088 buckets. .110 Galaxy chip, cdk2x2, 3 recycles, in-process on/off x2, AICLK median 1000 MHz in
@@ -581,8 +581,7 @@ WH_X8 = frozenset({"trimul_x8", "pair_x8t"})
 # 896 174.4 -> 156.9 s, 1024 240.9 -> 218.1 s, 1088 294.1 -> 255.0 s; the trimul phase 1.6-1.9x. Same kernel that
 # serves below 704. WH normal grade at the 704 and 800 buckets (spd-integrate gt13g, 2026-11-30, 5 complexes x 16
 # seeds, 80 paired folds): PASS, DockQ +0.011 [-0.002, +0.033], ipTM +0.0055 [-0.0074, +0.0224], pLDDT +0.0001, top pose
-# 0.409 A against a 1.374 A seed floor. Blackhole takes it through BH_TRUNK (below).
-WH_T1_3G = frozenset({"trimul_t1_3g"})
+# 0.409 A against a 1.374 A seed floor.
 # Both chips store the fp32 diffusion's conditioned pair bf16 (dit_z16) and Wormhole reads the DiT's cached pair-bias
 # masks bf16 (dit_mask16; Blackhole ignores it). At 1924 structural tokens (1024 residues) the fp32 pair, its LN and 24
 # fp32 masks pushed trunk and DiT tensors to row blocks and the host. Float64 replay of the 7zj4 DiT (dit_narrow.py),
@@ -607,9 +606,9 @@ WH_S2 = frozenset({"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"})
 NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram",
                     "transition_b8", "ws_b8_plain", "trimul_t1_c512", "dit_qbox", "dit_qkvf",
-                    "dit_rec_k"} | WH_APB | WH_S2 | WH_T1_3G)
+                    "dit_rec_k"} | WH_APB | WH_S2)
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
-# routes (trimul_bres_bh, trimul_t1_2g), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
+# route (trimul_bres_bh), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
 # BH 11-set normal grade vs TT_BIO_LEVERS=none, seed 101 + 3 warm, 44 paired folds (spd-m-opendde-2, 2026-11-05):
 # PASS, same-seed top pose median 0.465 A (bar 0.60 A, A/A floor 1.241 A), CA-lDDT +0.0041 [+0.0017, +0.0068], DockQ
@@ -634,11 +633,7 @@ WH_DIT = frozenset({"dit_shoist", "atom_mm16", "dit_qbox", "dit_mask_chain", "di
 # 384 against 512), outputs equal; qbox boxes at q 128 read 0.285 ms a call against 0.308-0.319 at q 256, 1350 MHz
 # (qb2 p300c c2, 2026-11-21, opendde-v2-wc-apb sdpa_probe and the 11-20 census).
 BH_DIT = WH_DIT | {"adaln_mod", "edm_device", "atom_l1", "dit_rec_k", "dit_q128"}
-# trimul_t1_3g: a c_z 512 pair needs exactly 3 GiB of T1 outputs (a, b, g_out) at 1024 tokens, and trimul_t1_part's
-# 3/32 of a Blackhole chip's DRAM is 2.99 GiB, so without it every 1024 trimul ran the unfused channel loop (BH 1024
-# census: 98 s of pairformer trimul against 13.4 s at 512). Narrower pairs already serve T1 at 1024; for them it only
-# moves the cap from 2.99 to 3 GiB.
-BH_TRUNK = frozenset({"trimul_t1_part", "trimul_t1split", "ws_l1dest", "trimul_t1_3g"})
+BH_TRUNK = frozenset({"trimul_t1split", "ws_l1dest"})
 # triatt_ln_b8 stays fast-only on Blackhole: ~-0.8 s on this set (arms6), but the BH 11-set normal grade vs
 # TT_BIO_LEVERS=none (glg, 44 paired folds, 2026-11-06) FAILs, pLDDT -0.0070 [-0.0130, -0.0013] and top pose 0.634 A.
 # Both chips take trimul_t1_c512 (NORMAL_LEVERS): it fuses both trimul halves at a c_z 512 pair and is a no-op at
@@ -712,7 +707,7 @@ BH_S15B = frozenset({"dit_kv_res"})
 # 1200-1206 MHz). Above 512 the S15 site (pack grid + streaming SDPA) serves unchanged.
 BH_S16 = frozenset({"dit_lean", "triatt_sdpa_tail"})
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"})
-                    | {"trimul_bres_bh", "trimul_t1_2g", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
+                    | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"}
                     | BH_S15 | BH_S15B | BH_S16
                     | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM)
@@ -725,14 +720,13 @@ FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS
 # 768 107.6 -> 90.9 s, 1088 273.4 -> 234.0 s; pLDDT +0.005 and +0.001. Not graded above 704, as normal.
 WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split",
                                    "trimul_t1_dram", "trunk_hifi2", "bres_ta_hifi3"}
-                  | TRIATT_LN | TRIATT_K1 | DIT_SEAM | TRIATT_Q10 | TRIATT_LN_B8_FAST | PACKER | WH_DIT | WH_X8
-                  | WH_T1_3G)
+                  | TRIATT_LN | TRIATT_K1 | DIT_SEAM | TRIATT_Q10 | TRIATT_LN_B8_FAST | PACKER | WH_DIT | WH_X8)
 # Blackhole fast takes the Wormhole fast set plus WS_FAST, ws_lofi, the BH trimul routes and T1_PSIG. p150a, cdk2x2 512,
 # one process per arm, 1 cold + 3 warm folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1,
 # 2026-11-04): 47.20 -> 36.32 s (-23.1 %).
 # Graded vs TT_BIO_LEVERS=none on the BH 11-set, 44 paired folds: PASS on the fast bar, same-seed top pose median 1.092 A
 # (A/A floor 1.241 A), pLDDT -0.0148 [-0.0212, -0.0091] (tolerance 0.03), CA-lDDT +0.0016, docking 24 -> 24 of 44.
-BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8 - WH_T1_3G) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
 # c384 15.76 -> 11.05 ms per call (1000 MHz, spd-m-opendde lbg). Galaxy chip, separate-process ABBA, 2 warm folds per
