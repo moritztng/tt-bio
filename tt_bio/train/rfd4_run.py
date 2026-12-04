@@ -1518,7 +1518,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 step_depth = int(depths_seq[step % len(depths_seq)])
             elif a.depth_override > 0:
                 step_depth = int(a.depth_override)
-            elif host_world > 1:
+            elif host_world > 1 and batches:
                 step_depth = max(1, int(batches[(step * world * host_world) % len(batches)][2]["depth"]))
             else:
                 step_depth = max(1, int(rank_metas[0]["depth"]))

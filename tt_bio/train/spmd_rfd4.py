@@ -1045,9 +1045,15 @@ class SPMDZero1Step:
                 if isinstance(host_ring, AsyncRingReducer):
                     # Overlap cross-Galaxy TCP reduction of sharded Muon buckets (~90% of bytes)
                     # with intra-Galaxy CCL reduction of the remaining Adam/head/glue/cond params.
+                    if not hasattr(self, "_xh_f32_bufs"):
+                        self._xh_f32_bufs = {}
                     for _si, _slot in enumerate(_ordered_slots_xh):
-                        _arr_sh = read_axis0_shards(grad_shards[_slot.shape], self.mshape, self.device)
-                        host_ring.submit(f"spmd_sh:{_si}", _arr_sh)
+                        _arr_sh = read_axis0_shards(
+                            grad_shards[_slot.shape], self.mshape, self.device,
+                            out_buf=self._xh_f32_bufs.get(_si),
+                        )
+                        self._xh_f32_bufs[_si] = _arr_sh
+                        host_ring.submit(f"spmd_sh:{_si}", _arr_sh, in_place=True)
                     rem_grads = self.reducer(rem_in)
                     ttnn.synchronize_device(self.device)
                     _rem_keys = sorted(nm for nm in opt.shapes if nm not in sh_names)
@@ -1062,7 +1068,7 @@ class SPMDZero1Step:
                         else:
                             _rem_arrs.append(np.zeros(int(math.prod(_shp)), dtype=np.float32))
                     if _rem_keys:
-                        host_ring.submit("spmd_rem", np.concatenate(_rem_arrs) if len(_rem_arrs) > 1 else _rem_arrs[0].copy())
+                        host_ring.submit("spmd_rem", np.concatenate(_rem_arrs) if len(_rem_arrs) > 1 else _rem_arrs[0].copy(), in_place=True)
                     for _si, _slot in enumerate(_ordered_slots_xh):
                         _out_sh = host_ring.wait(f"spmd_sh:{_si}")
                         _old_sh = grad_shards[_slot.shape]
