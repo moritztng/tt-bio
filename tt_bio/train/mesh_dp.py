@@ -330,7 +330,13 @@ def _get_d2h_pool():
     return _D2H_POOL
 
 
-def read_axis0_shards(tt_tensor, shape_2d: Tuple[int, int] | None = None, device=None):
+def read_axis0_shards(
+    tt_tensor,
+    shape_2d: Tuple[int, int] | None = None,
+    device=None,
+    *,
+    out_buf=None,
+):
     """Read axis-0 sharded (axis-1 replicated) ``[k_shard, ...]`` tensors from rows ``0..rm-1``
     and concatenate along axis 0 into one contiguous float32 numpy array ``[rm * k_shard, ...]``."""
     import numpy as np
@@ -357,7 +363,17 @@ def read_axis0_shards(tt_tensor, shape_2d: Tuple[int, int] | None = None, device
         if rm == 1:
             return np.ascontiguousarray(ttnn.to_torch(row_shards[0]).float().numpy(), dtype=np.float32)
         p0 = ttnn.to_torch(row_shards[0]).float().numpy()
-        out = np.empty((rm * p0.shape[0],) + p0.shape[1:], dtype=np.float32)
+        want_shape = (rm * p0.shape[0],) + p0.shape[1:]
+        if (
+            out_buf is not None
+            and isinstance(out_buf, np.ndarray)
+            and out_buf.shape == want_shape
+            and out_buf.dtype == np.float32
+            and out_buf.flags.c_contiguous
+        ):
+            out = out_buf
+        else:
+            out = np.empty(want_shape, dtype=np.float32)
         k_sh = p0.shape[0]
         out[:k_sh] = p0
 
