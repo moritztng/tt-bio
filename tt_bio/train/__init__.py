@@ -64,7 +64,8 @@ _WHERE = {
     "CARD_DRAM_BYTES": "dryrun",
     "batches": "sharding", "Batch": "sharding",
     "Mesh": "mesh", "Axis": "mesh", "UnreducedGradients": "mesh",
-    "AdamW": "optim", "af3_lr": "optim", "DISPLACEMENT_BAND": "optim",
+    "AdamW": "optim", "EMA": "optim", "af3_lr": "optim", "make_lr_schedule": "optim",
+    "LR_SCHEDULES": "optim", "DISPLACEMENT_BAND": "optim",
     "LoraConfig": "lora", "LoraSite": "lora", "lora_factors": "lora",
     "lora_factors_for": "lora", "lora_linear": "lora", "census": "lora", "select": "lora",
     "attach": "lora", "trainable": "lora", "weights_for": "lora",
@@ -79,6 +80,10 @@ _WHERE = {
     "ChannelSpec": "conditioning", "ConditioningChannel": "conditioning",
     "ConditioningRegistry": "conditioning", "load_registry": "conditioning",
     "developability_channels": "conditioning",
+    "RFD4BatchBridge": "rfd4_data", "PyTorchBatchAdapter": "rfd4_data",
+    "FrozenAEEncoder": "rfd4_data", "MetricsLogger": "rfd4_data",
+    "load_dataloader_factory": "rfd4_data", "validate_raw_batch": "rfd4_data",
+    "train_rfd4": "rfd4_run",
 }
 # Submodules exposed as attributes. No entry here shares a name with a public FUNCTION, which
 # is why `plan()` lives in `dryrun.py`, `batches()` in `sharding.py` and `gradcheck()` in

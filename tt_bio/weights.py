@@ -415,10 +415,14 @@ _ROWS: tuple[Artifact, ...] = (
     Artifact("opendde-abag", ("opendde-abag",), "hf-repo", "Apache-2.0 (Aureka Research)",
              repo=OPENDDE_REPO, filename="opendde_abag.pt", approx_bytes=2625271509,
              legacy_env=("OPENDDE_CKPT",)),
-    # OpenDDE v2 has no download yet: --checkpoint or $TT_BIO_OPENDDE_V2 names a local copy.
+    # OpenDDE v2 has no download yet: --checkpoint, $TT_BIO_OPENDDE_V2, or staged under <cache>/opendde-v2/.
     Artifact("opendde-v2", ("opendde-v2",), "manual", "Apache-2.0 code (Aureka Research); weights not public",
-             filename="opendde-v2.pt", approx_bytes=2043741899, legacy_env=("TT_BIO_OPENDDE_V2",),
-             note="Pass the checkpoint with --checkpoint, or set $TT_BIO_OPENDDE_V2 to its path."),
+             filename="opendde-v2/opendde_v2_rc_bf16.pt", approx_bytes=2043741899, legacy_env=("TT_BIO_OPENDDE_V2",),
+             note="Pass the checkpoint with --checkpoint, set $TT_BIO_OPENDDE_V2, or stage under <cache>/opendde-v2/."),
+    Artifact("opendde-v2-ccd", ("opendde-v2",), "manual", "Apache-2.0 code (Aureka Research); CCD data PDB terms",
+             filename="opendde-v2/ccd_table.npz", approx_bytes=142498117,
+             legacy_env=("TT_BIO_OPENDDE_V2_CONFORMERS",),
+             note="Reference conformers beside the opendde-v2 checkpoint, or set $TT_BIO_OPENDDE_V2_CONFORMERS."),
     # Upstream reads every CCD reference conformer from its own RDKit pickle (mol.ref_conf_id),
     # not the CCD ideal coordinates, the same mechanism as mol1-ccd but OpenDDE's own pickle.
     Artifact("opendde-ccd", ("opendde", "opendde-abag"), "file", "Apache-2.0 (Aureka Research); CCD data PDB terms",
@@ -1335,7 +1339,16 @@ def resolve(key: str, root: str | Path | None = None) -> Path | None:
             return Path(hit) if isinstance(hit, str) else None
         return _snapshot_dir(art.repo, art.revision)
     if art.source == "manual":
-        return cache_root(root) / art.filename
+        if art.key == "opendde-v2-ccd":
+            ckpt = resolve("opendde-v2", root)
+            if ckpt is not None:
+                return ckpt.with_name("ccd_table.npz")
+        primary = cache_root(root) / art.filename
+        if art.key == "opendde-v2" and not primary.exists():
+            legacy = cache_root(root) / "opendde-v2.pt"
+            if legacy.exists():
+                return legacy
+        return primary
     return art.dest(root)
 
 
@@ -1418,9 +1431,12 @@ def status(key: str, root: str | Path | None = None) -> Status:
 
     if path is None or not path.exists():
         return Status(art, "missing", path, override=override)
+    if not os.access(path, os.R_OK):
+        return Status(art, "corrupt", path, 0, override, "not readable")
     size = _tree_bytes(path)
-    if path.is_file() and not artifact_intact(path):
-        return Status(art, "corrupt", path, size, override, "failed integrity check")
+    if path.is_file() and (size == 0 or not artifact_intact(path)):
+        return Status(art, "corrupt", path, size, override,
+                      "empty file" if size == 0 else "failed integrity check")
     return Status(art, "present", path, size, override)
 
 

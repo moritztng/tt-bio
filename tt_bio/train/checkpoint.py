@@ -113,6 +113,8 @@ def load_adapter(path, params: Dict[str, ag.Tensor], device, *, opt: Optional[Ad
                 for fam in ("exp_avg", "exp_avg_sq", "momentum_buffer"):
                     if f"{fam}{_SPLIT}{name}" in blob:
                         getattr(opt, fam)[name] = blob[f"{fam}{_SPLIT}{name}"].astype(np.float32).copy()
+                if getattr(opt, "ema", None) is not None and f"ema_shadow{_SPLIT}{name}" in blob:
+                    opt.ema.shadow[name] = blob[f"ema_shadow{_SPLIT}{name}"].astype(np.float32).copy()
         if opt is not None:
             # A Muon resume from a file without momentum would restart Muon at zero and quietly
             # take a different step than the unbroken run.

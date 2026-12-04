@@ -1,0 +1,474 @@
+"""CPU unit tests for the RFD4 live PyTorch DataLoader bridge and training ergonomics (Gate G1).
+
+Covers:
+  1. Standard PyTorch ``DataLoader`` iteration (batch_size=1 and batch_size>1, epoch cycling).
+  2. Frozen AE on-the-fly ``encode()`` (cached once, ``torch.no_grad()``, zero redundant reloads)
+     vs precomputed latents (``local_latents`` / ``z_latent`` / ``x_1['local_latents']``).
+  3. Dynamic noise (``eps``), time (``t``), offsets, and recycle depth (``n_recycle``) seeded
+     reproducibility across independent runs and across checkpoint/resume via ``advance_to()``.
+  4. Zero silent zero-fills: missing required keys, missing AE keys, wrong shapes, non-finite
+     values, and missing encoder/latents all raise actionable ``KeyError`` / ``ValueError``.
+  5. LR schedule override (``constant``, ``cosine``, ``linear`` with warmup & min_lr).
+  6. EMA update + safetensors checkpoint save/reload bit-exactness on host ``AdamW``.
+  7. Structured JSONL ``MetricsLogger`` output fields.
+  8. CLI ``--data-loader`` / ``--lr-schedule`` / ``--ema-decay`` / ``--metrics-jsonl`` forwarding
+     and ``train_rfd4()`` Python API argv wiring.
+  9. Lazy opt-in: importing ``tt_bio.train`` and ``tt_bio.train.rfd4_data`` pulls no ``ttnn``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+
+def _make_raw_example(n: int = 32, seed: int = 0, *, with_ae_inputs: bool = True,
+                      with_latents: bool = False, latent_dim: int = 32) -> dict:
+    """Build one synthetic RFD4 raw structure example (no leading batch dim, for PyTorch Dataset)."""
+    rng = np.random.default_rng(seed)
+    pad = np.ones((n,), dtype=bool)
+    pad[-4:] = False
+    ex = {
+        "padding_mask": torch.from_numpy(pad),
+        "is_in_context_conditioning": torch.zeros((n,), dtype=torch.bool),
+        "supports_local_latent": torch.from_numpy(pad.copy()),
+        "is_resolved_mask": torch.from_numpy(pad.copy()),
+        "coord_cond_mask": torch.zeros((n,), dtype=torch.bool),
+        "molecule_iid": torch.ones((n,), dtype=torch.int16),
+        "chain_iid": torch.ones((n,), dtype=torch.int16),
+        "residue_type": torch.from_numpy(rng.integers(0, 20, size=(n,), dtype=np.int64)),
+        "token_type": torch.zeros((n,), dtype=torch.int32),
+        "tetrahedral_vertices": torch.full((n, 4), -1, dtype=torch.int64),
+        "coords": torch.from_numpy(rng.standard_normal((n, 37, 3)).astype(np.float32) * 5.0),
+    }
+    if with_ae_inputs:
+        ex["atom37_mask"] = torch.ones((n, 37), dtype=torch.bool)
+        ex["incident_bond_type_counts"] = torch.zeros((n, 37, 10), dtype=torch.int16)
+        ex["ground_truth_element"] = torch.ones((n, 37), dtype=torch.int16) * 6
+        ex["charge"] = torch.zeros((n, 37), dtype=torch.int16)
+    if with_latents:
+        ex["local_latents"] = torch.from_numpy(rng.standard_normal((n, latent_dim)).astype(np.float32))
+    return ex
+
+
+class _SynthRFD4Dataset(Dataset):
+    def __init__(self, count: int = 4, n: int = 32, *, with_ae_inputs: bool = True,
+                 with_latents: bool = False):
+        self.items = [
+            _make_raw_example(n=n, seed=100 + i, with_ae_inputs=with_ae_inputs, with_latents=with_latents)
+            for i in range(count)
+        ]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> dict:
+        return self.items[idx]
+
+
+class _CountingMockAE:
+    """Mock frozen AE encoder verifying torch.no_grad() and counting invocations."""
+
+    def __init__(self, latent_dim: int = 32):
+        self.latent_dim = latent_dim
+        self.calls = 0
+        self.grad_enabled_seen = []
+
+    def __call__(self, batch: dict, noise=None) -> dict:
+        self.calls += 1
+        self.grad_enabled_seen.append(torch.is_grad_enabled())
+        coords_nm = batch["coords_nm"]
+        b, n = coords_nm.shape[:2]
+        # Deterministic function of CA coordinates so different examples yield distinct latents.
+        ca = coords_nm[:, :, 1, :]  # [b, n, 3]
+        base = ca.repeat(1, 1, (self.latent_dim + 2) // 3)[..., :self.latent_dim]
+        z = base if noise is None else base + 0.01 * noise
+        emit = batch["padding_mask"] & ~batch["is_in_context_conditioning"] & batch["supports_local_latent"]
+        return {"z_latent": z * emit[..., None], "mean": base, "emit_mask": emit}
+
+
+def test_pytorch_dataloader_iteration_batch_sizes_and_cycling():
+    """RFD4BatchBridge consumes standard PyTorch DataLoader at batch_size=1 and batch_size>1."""
+    from tt_bio.train import PyTorchBatchAdapter, RFD4BatchBridge
+
+    assert PyTorchBatchAdapter is RFD4BatchBridge
+    ds = _SynthRFD4Dataset(count=3, n=32, with_latents=True)
+
+    # batch_size=2 splits cleanly into per-example [K, N, ...] dicts and cycles across epochs.
+    dl = DataLoader(ds, batch_size=2, shuffle=False)
+    bridge = RFD4BatchBridge(dl, exploration_k=4, seed=11)
+    first = bridge.peek_first()
+    assert tuple(first["padding_mask"].shape) == (1, 32)
+
+    seen_ca = []
+    for step in range(5):  # 5 > len(ds)=3 -> verifies epoch cycling
+        name, bt, meta, _rec, ref = bridge.next_example(step=step, example_idx=step)
+        assert name.startswith("live_")
+        assert ref == {}
+        assert bt["strict_feats"] is True
+        assert tuple(bt["padding_mask"].shape) == (4, 32)
+        assert tuple(bt["x_1"]["bb_ca"].shape) == (4, 32, 3)
+        assert tuple(bt["x_1"]["local_latents"].shape) == (4, 32, 32)
+        assert tuple(bt["x_t"]["bb_ca"].shape) == (4, 32, 3)
+        assert tuple(bt["x_t"]["local_latents"].shape) == (4, 32, 32)
+        assert tuple(bt["t"]["bb_ca"].shape) == (4,)
+        assert tuple(bt["t"]["local_latents"].shape) == (4,)
+        # Upstream invariant: t is shared across the K candidates of one example.
+        assert torch.equal(bt["t"]["bb_ca"], bt["t"]["bb_ca"][:1].expand(4))
+        assert torch.equal(bt["t"]["local_latents"], bt["t"]["local_latents"][:1].expand(4))
+        # Different candidates get distinct noise draws.
+        assert not torch.equal(bt["x_0"]["bb_ca"][0], bt["x_0"]["bb_ca"][1])
+        assert 1 <= int(meta["depth"]) <= 9
+        seen_ca.append(bt["x_1"]["bb_ca"][0].clone())
+
+    # Epoch 2 example 0 matches epoch 1 example 0 clean coordinates.
+    assert torch.allclose(seen_ca[0], seen_ca[3])
+
+
+def test_frozen_ae_on_the_fly_vs_precomputed_latents():
+    """Raw structures call frozen AE under torch.no_grad(); precomputed latents skip AE."""
+    from tt_bio.train.rfd4_data import RFD4BatchBridge
+
+    # Case 1: Raw structure inputs -> AE runs under torch.no_grad()
+    ds_raw = _SynthRFD4Dataset(count=2, n=32, with_ae_inputs=True, with_latents=False)
+    ae = _CountingMockAE(latent_dim=32)
+    bridge_raw = RFD4BatchBridge(DataLoader(ds_raw, batch_size=1), ae_encoder=ae, exploration_k=4, seed=5)
+    with torch.enable_grad():
+        _, bt0, _, _, _ = bridge_raw.next_example(step=0, example_idx=0)
+        _, bt1, _, _, _ = bridge_raw.next_example(step=1, example_idx=1)
+    assert ae.calls == 2
+    assert ae.grad_enabled_seen == [False, False], "AE encode must always run under torch.no_grad()"
+    assert not torch.allclose(bt0["x_1"]["local_latents"], bt1["x_1"]["local_latents"])
+
+    # Case 2: Precomputed latents (local_latents or z_latent) -> AE is NOT called
+    ds_pre = _SynthRFD4Dataset(count=2, n=32, with_ae_inputs=False, with_latents=True)
+    ae_unused = _CountingMockAE(latent_dim=32)
+    bridge_pre = RFD4BatchBridge(DataLoader(ds_pre, batch_size=1), ae_encoder=ae_unused, exploration_k=4, seed=5)
+    _, bt_pre, _, _, _ = bridge_pre.next_example(step=0, example_idx=0)
+    assert ae_unused.calls == 0, "Precomputed latents must bypass AE encode"
+    assert torch.allclose(
+        bt_pre["x_1"]["local_latents"][0][:28],
+        ds_pre[0]["local_latents"][:28],
+    )
+
+    # Case 3: z_latent alias also works without AE
+    item_z = _make_raw_example(n=32, seed=9, with_ae_inputs=False, with_latents=False)
+    item_z["z_latent"] = torch.randn(32, 32)
+    bridge_z = RFD4BatchBridge([{"padding_mask": item_z["padding_mask"][None],
+                                 **{k: v[None] for k, v in item_z.items() if k != "padding_mask"}}],
+                               ae_encoder=ae_unused, exploration_k=2, seed=3)
+    _, bt_z, _, _, _ = bridge_z.next_example(step=0, example_idx=0)
+    assert ae_unused.calls == 0
+    assert tuple(bt_z["x_1"]["local_latents"].shape) == (2, 32, 32)
+
+
+def test_frozen_ae_encoder_caches_single_load(monkeypatch):
+    """FrozenAEEncoder loads/folds weights exactly once across many encode() calls."""
+    from tt_bio.rfd4 import ae_fold as AF
+    from tt_bio.train.rfd4_data import FrozenAEEncoder
+
+    fold_calls = []
+
+    def fake_fold(sd, part, dtype):
+        fold_calls.append((part, dtype))
+        return {"fake": True}
+
+    def fake_encode(folded, batch, noise=None):
+        b, n = batch["padding_mask"].shape
+        return {"z_latent": torch.ones((b, n, 32), dtype=torch.float32)}
+
+    monkeypatch.setattr(AF, "fold", fake_fold)
+    monkeypatch.setattr(AF, "encode", fake_encode)
+
+    enc = FrozenAEEncoder({"autoencoder.encoder.dummy": torch.zeros(1)}, backend="torch")
+    assert enc.load_count == 0
+    ds = _SynthRFD4Dataset(count=2, n=32, with_ae_inputs=True, with_latents=False)
+    for raw in DataLoader(ds, batch_size=1):
+        out = enc.encode(raw)
+        assert tuple(out["z_latent"].shape) == (1, 32, 32)
+    assert enc.load_count == 1
+    assert len(fold_calls) == 1, "AE weights must be folded once, never reloaded per step"
+
+
+def test_dynamic_noise_time_recycle_reproducible_across_resume():
+    """Unbroken run and resumed run (via advance_to) produce bit-identical t, eps, x_t, and depth."""
+    from tt_bio.train.rfd4_data import RFD4BatchBridge
+
+    ds = _SynthRFD4Dataset(count=4, n=32, with_ae_inputs=True, with_latents=False)
+    ae_full = _CountingMockAE(latent_dim=32)
+    full = RFD4BatchBridge(DataLoader(ds, batch_size=2, shuffle=False), ae_encoder=ae_full, exploration_k=4, seed=42)
+    full_steps = [full.next_example(step=s, example_idx=s) for s in range(6)]
+
+    # Resume from step 3 on a fresh bridge + fresh DataLoader
+    ae_res = _CountingMockAE(latent_dim=32)
+    resumed = RFD4BatchBridge(DataLoader(ds, batch_size=2, shuffle=False), ae_encoder=ae_res, exploration_k=4, seed=42)
+    resumed.advance_to(step=3, world=1)
+    assert ae_res.calls == 0, "advance_to() must skip earlier examples without running AE encode"
+
+    for s in range(3, 6):
+        _, bt_f, meta_f, _, _ = full_steps[s]
+        _, bt_r, meta_r, _, _ = resumed.next_example(step=s, example_idx=s)
+        assert meta_f["depth"] == meta_r["depth"]
+        for m in ("bb_ca", "local_latents"):
+            assert torch.equal(bt_f["t"][m], bt_r["t"][m])
+            assert torch.equal(bt_f["x_0"][m], bt_r["x_0"][m])
+            assert torch.equal(bt_f["x_1"][m], bt_r["x_1"][m])
+            assert torch.equal(bt_f["x_t"][m], bt_r["x_t"][m])
+
+    # Different seed produces different noise/times.
+    other = RFD4BatchBridge(DataLoader(ds, batch_size=2, shuffle=False), ae_encoder=_CountingMockAE(), exploration_k=4, seed=99)
+    _, bt_o, _, _, _ = other.next_example(step=0, example_idx=0)
+    assert not torch.equal(full_steps[0][1]["x_t"]["bb_ca"], bt_o["x_t"]["bb_ca"])
+
+
+def test_zero_silent_zero_fills_actionable_errors():
+    """Every missing required key, missing AE input, bad shape, or NaN raises loudly by name."""
+    from tt_bio.train.rfd4_data import RFD4BatchBridge, validate_raw_batch
+
+    good = {k: v[None] for k, v in _make_raw_example(n=32, with_ae_inputs=True, with_latents=True).items()}
+    assert validate_raw_batch(good, require_ae_inputs=True) == (1, 32)
+
+    # Missing required key
+    for missing in ("padding_mask", "molecule_iid", "residue_type", "tetrahedral_vertices"):
+        bad = dict(good)
+        del bad[missing]
+        with pytest.raises(KeyError, match=missing):
+            validate_raw_batch(bad)
+
+    # Missing coordinates
+    no_coords = dict(good)
+    del no_coords["coords"]
+    with pytest.raises(KeyError, match="coords"):
+        validate_raw_batch(no_coords)
+
+    # Wrong shape
+    bad_shape = dict(good)
+    bad_shape["residue_type"] = torch.zeros((1, 16), dtype=torch.int64)
+    with pytest.raises(ValueError, match="residue_type.*\\(1, 16\\).*\\(1, 32\\)"):
+        validate_raw_batch(bad_shape)
+
+    # Wrong latent width
+    bad_lat = dict(good)
+    bad_lat["local_latents"] = torch.zeros((1, 32, 16), dtype=torch.float32)
+    with pytest.raises(ValueError, match="local_latents.*\\(1, 32, 16\\).*\\(1, 32, 32\\)"):
+        validate_raw_batch(bad_lat)
+
+    # NaN in coordinates
+    nan_coords = dict(good)
+    c = good["coords"].clone()
+    c[0, 0, 1, 0] = float("nan")
+    nan_coords["coords"] = c
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        validate_raw_batch(nan_coords)
+
+    # Raw batch without precomputed latents AND without AE encoder -> KeyError naming AE encoder
+    raw_only = {k: v[None] for k, v in _make_raw_example(n=32, with_ae_inputs=True, with_latents=False).items()}
+    bridge_no_ae = RFD4BatchBridge([raw_only], ae_encoder=None, exploration_k=2)
+    with pytest.raises(KeyError, match="ae_encoder|local_latents"):
+        bridge_no_ae.next_example(step=0)
+
+    # Raw batch missing an AE input key (e.g. charge) -> KeyError naming 'charge'
+    no_charge = dict(raw_only)
+    del no_charge["charge"]
+    bridge_ae = RFD4BatchBridge([no_charge], ae_encoder=_CountingMockAE(), exploration_k=2)
+    with pytest.raises(KeyError, match="charge"):
+        bridge_ae.next_example(step=0)
+
+
+def test_lr_schedules_constant_cosine_linear_with_warmup():
+    """make_lr_schedule supports constant, cosine, and linear decay with linear warmup."""
+    from tt_bio.train.optim import make_lr_schedule
+
+    # Constant with warmup
+    s_const = make_lr_schedule(1e-3, schedule="constant", warmup_steps=4)
+    assert math.isclose(s_const(0), 2.5e-4)
+    assert math.isclose(s_const(3), 1e-3)
+    assert math.isclose(s_const(100), 1e-3)
+
+    # Cosine with warmup + min_lr
+    s_cos = make_lr_schedule(1e-3, schedule="cosine", warmup_steps=2, total_steps=10, min_lr=1e-4)
+    assert math.isclose(s_cos(0), 5e-4)
+    assert math.isclose(s_cos(1), 1e-3)
+    assert math.isclose(s_cos(2), 1e-3)
+    assert math.isclose(s_cos(6), 5.5e-4, rel_tol=1e-6)  # midpoint of 8 decay steps
+    assert math.isclose(s_cos(10), 1e-4, rel_tol=1e-6)
+
+    # Linear with warmup + min_lr
+    s_lin = make_lr_schedule(1e-3, schedule="linear", warmup_steps=0, total_steps=4, min_lr=2e-4)
+    assert math.isclose(s_lin(0), 1e-3)
+    assert math.isclose(s_lin(2), 6e-4)
+    assert math.isclose(s_lin(4), 2e-4)
+
+    # Invalid arguments refuse loudly
+    with pytest.raises(ValueError, match="total_steps"):
+        make_lr_schedule(1e-3, schedule="cosine", total_steps=None)
+    with pytest.raises(ValueError, match="min_lr"):
+        make_lr_schedule(1e-3, schedule="cosine", total_steps=10, min_lr=2e-3)
+
+
+def test_host_adamw_ema_checkpoint_and_resume_bit_exact(tmp_path):
+    """Host AdamW tracks EMA shadow, saves it in safetensors, and resumes bit-identically."""
+    from tt_bio.train.bridge import HostParam
+    from tt_bio.train.checkpoint import load_adapter, save_adapter
+    from tt_bio.train.optim import AdamW, make_lr_schedule
+
+    def _run(steps, *, resume_from=None):
+        p = torch.nn.Parameter(torch.tensor([[1.0, -0.5], [0.25, 0.75]], dtype=torch.float32))
+        hp = HostParam(p)
+        params = {"w": hp}
+        sched = make_lr_schedule(1e-2, schedule="cosine", warmup_steps=2, total_steps=6, min_lr=1e-3)
+        opt = AdamW(params, lr=1e-2, schedule=sched, weight_decay=0.0, clip_norm=1.0, ema_decay=0.9)
+        start = 0
+        if resume_from is not None:
+            meta = load_adapter(resume_from, params, device=None, opt=opt)
+            start = int(meta["step"])
+        for s in range(start, steps):
+            g = torch.tensor([[0.1 * (s + 1), -0.2], [0.05, 0.3 * (s + 1)]], dtype=torch.float32)
+            hp.grad = g
+            opt.step()
+            hp.grad = None
+        return opt
+
+    # Unbroken 6-step run
+    opt_full = _run(6)
+    assert opt_full.ema is not None and opt_full.ema.n_averaged == 6
+
+    # Split: 3 steps -> save -> reload -> 3 more steps
+    opt_a = _run(3)
+    ckpt = tmp_path / "ema_step3.safetensors"
+    save_adapter(ckpt, opt_a, meta={"step": 3})
+
+    opt_b = _run(6, resume_from=ckpt)
+    assert opt_b.steps == 6
+    assert opt_b.ema.n_averaged == 6
+    assert np.array_equal(opt_full.master["w"], opt_b.master["w"])
+    assert np.array_equal(opt_full.ema.shadow["w"], opt_b.ema.shadow["w"])
+
+
+def test_metrics_logger_writes_structured_jsonl(tmp_path):
+    """MetricsLogger writes valid JSONL with loss components, grad_norm, lr, throughput, AICLK."""
+    from tt_bio.train.rfd4_data import MetricsLogger
+
+    out = tmp_path / "logs" / "metrics.jsonl"
+    with MetricsLogger(out) as mlog:
+        mlog.log({
+            "step": 1, "loss": 2.5, "terms": {"bb_ca": 1.2, "local_latents": 1.3},
+            "grad_norm": 0.85, "grad_norm_adam": 0.4, "grad_norm_muon": 0.75,
+            "lr": 1e-4, "step_s": 2.0, "world": 4, "rank": 0, "n": 256,
+            "aiclk": [1325, 1350], "aiclk_med": 1350, "depth": 3,
+            "ema_n_averaged": 1, "master_digest": "abcdef0123456789",
+        })
+        mlog.log({
+            "step": 2, "loss": 2.1, "terms": {"bb_ca": 1.0, "local_latents": 1.1},
+            "grad_norm": 0.72, "lr": 9e-5, "step_s": 1.0, "world": 4, "rank": 0, "n": 256,
+            "aiclk": [1350, 1350], "aiclk_med": 1350, "depth": 2,
+            "ema_n_averaged": 2, "master_digest": "0123456789abcdef",
+        })
+    lines = [json.loads(ln) for ln in out.read_text().splitlines()]
+    assert len(lines) == 2
+    assert lines[0]["step"] == 1
+    assert lines[0]["loss_components"] == {"bb_ca": 1.2, "local_latents": 1.3}
+    assert lines[0]["examples_per_s"] == 2.0
+    assert lines[0]["aiclk_med"] == 1350
+    assert lines[0]["ema_n_averaged"] == 1
+    assert lines[1]["examples_per_s"] == 4.0
+    assert lines[1]["lr"] == 9e-5
+
+
+def test_cli_and_python_api_wire_dataloader_and_ergonomics(tmp_path, monkeypatch):
+    """CLI --data-loader and Python train_rfd4(dataloader=...) forward all G1 flags cleanly."""
+    from tt_bio.train import rfd4_run, rfd4_tier0, train_rfd4
+
+    seen = {}
+
+    def fake_main(argv, on_step=None, conditioning=None, dataloader=None, ae_encoder=None):
+        seen["argv"] = list(argv)
+        seen["dataloader"] = dataloader
+        seen["ae_encoder"] = ae_encoder
+        if on_step is not None:
+            on_step({"step": 1, "loss": 1.5, "lr": 5e-5, "grad_norm": 0.4, "step_s": 1.2})
+        return 0
+
+    monkeypatch.setattr(rfd4_run, "main", fake_main)
+
+    # 1) Python API: train_rfd4(dataloader=...)
+    ds = _SynthRFD4Dataset(count=2, n=32, with_latents=True)
+    dl = DataLoader(ds, batch_size=1)
+    res = train_rfd4(
+        dataloader=dl,
+        out_dir=tmp_path / "py_run",
+        steps=5,
+        lr=5e-5,
+        lr_schedule="cosine",
+        warmup_steps=2,
+        min_lr=1e-5,
+        ema_decay=0.995,
+        seed=17,
+        metrics_jsonl=tmp_path / "py_run" / "metrics.jsonl",
+    )
+    assert res["exit_code"] == 0
+    assert res["last"]["step"] == 1
+    assert seen["dataloader"] is dl
+    argv = seen["argv"]
+    assert argv[argv.index("--lr") + 1] == "5e-05"
+    assert argv[argv.index("--lr-schedule") + 1] == "cosine"
+    assert argv[argv.index("--warmup-steps") + 1] == "2"
+    assert argv[argv.index("--ema-decay") + 1] == "0.995"
+    assert argv[argv.index("--seed") + 1] == "17"
+    assert argv[argv.index("--metrics-jsonl") + 1].endswith("metrics.jsonl")
+
+    # 2) Tier-0 CLI forwarding with --data-loader (no DATA arg required)
+    class _Status:
+        rows = []
+
+        def step(self, row):
+            self.rows.append(row)
+
+    st = _Status()
+    rfd4_tier0.train_rfd4(
+        files=None,
+        out_dir=tmp_path / "cli_run",
+        steps=4,
+        chip_ids=(0,),
+        checkpoint_every=2,
+        tokens=None,
+        status=st,
+        data_loader="my_pkg.data:make_loader",
+        lr=2e-4,
+        lr_schedule="cosine",
+        warmup_steps=1,
+        min_lr=1e-5,
+        ema_decay=0.99,
+        seed=9,
+        metrics_jsonl=str(tmp_path / "cli_run" / "m.jsonl"),
+        ae_backend="torch",
+        topology=("blackhole", 1),
+    )
+    argv2 = seen["argv"]
+    assert argv2[argv2.index("--data-loader") + 1] == "my_pkg.data:make_loader"
+    assert "--batch" not in argv2
+    assert argv2[argv2.index("--lr") + 1] == "0.0002"
+    assert argv2[argv2.index("--lr-schedule") + 1] == "cosine"
+    assert argv2[argv2.index("--ema-decay") + 1] == "0.99"
+    assert argv2[argv2.index("--ae-backend") + 1] == "torch"
+
+
+def test_rfd4_data_and_train_init_do_not_import_ttnn():
+    """Importing tt_bio.train and RFD4BatchBridge must never pull in ttnn."""
+    import subprocess
+
+    out = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; import tt_bio.train as T; "
+         "_ = (T.RFD4BatchBridge, T.PyTorchBatchAdapter, T.FrozenAEEncoder, T.MetricsLogger, T.make_lr_schedule, T.train_rfd4); "
+         "assert 'ttnn' not in sys.modules, 'ttnn leaked!'; print('OK')"],
+        capture_output=True, text=True, check=True,
+    )
+    assert out.stdout.strip() == "OK"

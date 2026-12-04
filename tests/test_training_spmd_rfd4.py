@@ -1457,13 +1457,13 @@ def test_make_rfd4_refold_hook_in_place_refreshes_t1_wgo16(monkeypatch):
     hook = F.make_rfd4_refold_hook(trunk, host_glue_params={"glue.x": host_p}, in_place=True, sync_host=False)
     m1 = _masters(1.0)
     hook(m1)
-    wp0, wg0, wgo0 = tri._t1_w[True]
+    wp0, wg0, wgo0 = tri._t1_w[(True, 0)]
     assert torch.allclose(wgo0._buf.shards[0], (torch.arange(16, dtype=torch.float32).reshape(4, 4) + 1.0).t())
     assert torch.equal(host_p, torch.zeros(4, 4)), "sync_host=False must not sync host_glue_params"
 
     m2 = _masters(5.0)
     hook(m2)
-    wp1, wg1, wgo1 = tri._t1_w[True]
+    wp1, wg1, wgo1 = tri._t1_w[(True, 0)]
     assert wp1 is wp0 and wg1 is wg0 and wgo1 is wgo0, "in_place=True must preserve _t1_w tensor buffers"
     assert torch.allclose(wp1._buf.shards[0][:4], torch.full((4, 4), 5.0))
     assert torch.allclose(wgo1._buf.shards[0], (torch.arange(16, dtype=torch.float32).reshape(4, 4) + 5.0).t())

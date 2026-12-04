@@ -444,11 +444,11 @@ def _device_cand_init_repr(glue, bt, master: dict, mk, dev):
     return s0_dev
 
 
-def main(argv=None, on_step=None, conditioning=None):
+def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder=None):
     """``on_step(row)`` is called with each step's row, the same dict that is printed. Tier 0
     (`rfd4_tier0`) hands it the status writer; a bare run hands nothing and only prints."""
     ap = argparse.ArgumentParser(prog="trunk_step")
-    ap.add_argument("--n", type=int, default=256, help="token length; taken from --batch when one is given")
+    ap.add_argument("--n", type=int, default=256, help="token length; taken from --batch or --data-loader when given")
     ap.add_argument("--k", type=int, default=4)
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--depths", default="",
@@ -460,9 +460,24 @@ def main(argv=None, on_step=None, conditioning=None):
     ap.add_argument("--resume", default="")
     ap.add_argument("--freeze", default="")
     ap.add_argument("--batch", default="")
+    ap.add_argument("--data-loader", default="",
+                    help="live PyTorch DataLoader / iterable factory as 'module:factory' (no .npz pre-dump required)")
+    ap.add_argument("--ae-backend", choices=("auto", "device", "torch", "none"), default="auto",
+                    help="backend for frozen RFD4 autoencoder encode() on raw structure batches (default: auto)")
     ap.add_argument("--exempt", default="")
     ap.add_argument("--cond-spec", default="",
                     help="optional custom conditioning registry factory (module:callable)")
+    ap.add_argument("--lr", type=float, default=1e-4, help="peak learning rate (default: 1e-4)")
+    ap.add_argument("--lr-schedule", choices=("constant", "cosine", "linear"), default="constant",
+                    help="learning-rate schedule (default: constant)")
+    ap.add_argument("--warmup-steps", type=int, default=0,
+                    help="linear LR warmup steps (default: 0)")
+    ap.add_argument("--min-lr", type=float, default=0.0,
+                    help="minimum learning rate for cosine/linear decay (default: 0.0)")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="base seed for dynamic noise/time/recycle sampling (default: 0)")
+    ap.add_argument("--metrics-jsonl", default="",
+                    help="optional path to write structured per-step JSONL metrics")
     ap.add_argument("--out", default=os.path.expanduser("~/r4t/step/tck"))
     ap.add_argument("--curve-dump", default="", help="the G3 curve leg: a directory of plan-step "
                     "inputs from `curve_upstream.py --dump-dir` (plan.json beside them). Step i "
@@ -628,6 +643,25 @@ def main(argv=None, on_step=None, conditioning=None):
             raise SystemExit("--curve-out is required with --curve-dump")
         a.batch = ",".join(str(f) for f in cfiles)
         a.steps = min(a.steps, len(cfiles)) if a.steps != 6 else len(cfiles)
+    if a.batch and (a.data_loader or dataloader is not None):
+        raise SystemExit("Pass either --batch (.npz) or --data-loader/dataloader, not both")
+    if a.data_loader and dataloader is None:
+        from tt_bio.train.rfd4_data import load_dataloader_factory
+        dataloader = load_dataloader_factory(a.data_loader)
+    live_bridge = None
+    if dataloader is not None:
+        from tt_bio.train.rfd4_data import RFD4BatchBridge
+        live_bridge = RFD4BatchBridge(
+            dataloader,
+            ae_encoder=ae_encoder,
+            exploration_k=a.k,
+            seed=a.seed,
+            depth_override=a.depth_override,
+        )
+        first_ex = live_bridge.peek_first()
+        a.n = int(first_ex["padding_mask"].shape[1])
+        if a.n % 32 != 0:
+            raise SystemExit(f"RFD4 token length must be a multiple of 32, got {a.n} from live DataLoader")
     if a.batch:
         # A real batch fixes the token length. The trimul prewarm below fills the in-projection entry at
         # a.n; at any other width the winner uploads it inside its taped verb and those weights get no
@@ -713,6 +747,10 @@ def main(argv=None, on_step=None, conditioning=None):
 
     state, config = N.load_checkpoint(E._resolve_weights(E.DEFAULT_WEIGHTS))
     cfg = config["nn"]
+    if live_bridge is not None and live_bridge.ae_encoder is None and a.ae_backend != "none":
+        from tt_bio.train.rfd4_data import FrozenAEEncoder
+        eff_ae_backend = "torch" if (a.ae_backend == "auto" and spmd_mesh_shape is not None) else a.ae_backend
+        live_bridge.ae_encoder = FrozenAEEncoder(state, backend=eff_ae_backend)
     glue = N.FlowGlue(state, config)
     folds = Folds(state)
     card_pair = []   # r4t-perf P1 (--cand-pair card): the candidate pass builds its pair as serving does
@@ -916,17 +954,22 @@ def main(argv=None, on_step=None, conditioning=None):
 
     opt = None
     real = None
-    if a.batch:
+    batches = []
+    if a.batch or live_bridge is not None:
         import numpy as np
         from tt_bio.train.rfd4_data import load_batch
         from tt_bio.train import rfd4_objective as RO
         from tt_bio.train.bridge import Bridge, host_params
-        batches = [(os.path.basename(f),) + load_batch(f) for f in a.batch.split(",")]
+        if a.batch:
+            batches = [(os.path.basename(f),) + load_batch(f) for f in a.batch.split(",")]
         cur = {}
 
         def use(step, *, depth_step=None):
-            nm, b, m, _rec, rl = batches[step if a.curve_dump else step % len(batches)]
             ds = step if depth_step is None else depth_step
+            if live_bridge is not None:
+                nm, b, m, _rec, rl = live_bridge.next_example(step=ds, example_idx=step)
+            else:
+                nm, b, m, _rec, rl = batches[step if a.curve_dump else step % len(batches)]
             if depths_seq:
                 d_use = int(depths_seq[ds % len(depths_seq)])
             elif a.depth_override > 0:
@@ -936,7 +979,11 @@ def main(argv=None, on_step=None, conditioning=None):
             else:
                 d_use = max(1, int(m["depth"]))
             cur.update(name=nm, bt=b, meta=m, ref=rl, K=int(b["padding_mask"].shape[0]), depth=d_use)
-        use(0)
+        if live_bridge is not None:
+            cur.update(name="init", bt=None, meta={"depth": live_bridge.recycle_depth(0), "winners": np.array([-1])},
+                       ref={}, K=live_bridge.exploration_k, depth=live_bridge.recycle_depth(0))
+        else:
+            use(0)
         glue.requires_grad_(True)
 
         def take(d, i):
@@ -1352,23 +1399,39 @@ def main(argv=None, on_step=None, conditioning=None):
                 raise RuntimeError("--mesh real-batch path requires ResidentPairBuilder (--cand-pair card --win-pair card)")
             use_dev_prep = bool(a.spmd_dev_prep and can_offload_cond_init(glue))
             use_dev_win = bool(dev_win_glue is not None)
-            batch_pool = [it[1] for it in batches]
-            batch_indices, rank_bts, stacked_bt = select_rank_batches(
-                batch_pool, step * host_world + host_rank, world, stack=not use_dev_prep,
-            )
-            pref = spmd_prefetcher.get(step, rank_bts) if spmd_prefetcher is not None else None
-            # Defer submitting step+1 prefetch until replay_win_pair_bwd_fold launches (~337 ms pure C++
-            # trace + ~170 ms opt/refold), preventing 4-thread GIL contention against cand_pair / cand_prep.
-            _prefetch_submitted = [False]
-
-            def _submit_next_prefetch():
-                if not _prefetch_submitted[0] and spmd_prefetcher is not None and (step + 1) < a.steps:
-                    _prefetch_submitted[0] = True
-                    _, next_rank_bts, _ = select_rank_batches(
-                        batch_pool, (step + 1) * host_world + host_rank, world, stack=False
+            if live_bridge is not None:
+                from tt_bio.train.mesh_dp import stack_batches
+                rank_items = [
+                    live_bridge.next_example(
+                        step=step, example_idx=(step * host_world + host_rank) * world + r
                     )
-                    spmd_prefetcher.submit(step + 1, next_rank_bts)
-            rank_items = [batches[i] for i in batch_indices]
+                    for r in range(world)
+                ]
+                rank_bts = [it[1] for it in rank_items]
+                stacked_bt = None if (use_dev_prep and cond_reg is None) else stack_batches(rank_bts)
+                pref = None
+                _submit_next_prefetch = lambda: None
+            else:
+                batch_pool = [it[1] for it in batches]
+                batch_indices, rank_bts, stacked_bt = select_rank_batches(
+                    batch_pool,
+                    step * host_world + host_rank,
+                    world,
+                    stack=not (use_dev_prep and cond_reg is None),
+                )
+                pref = spmd_prefetcher.get(step, rank_bts) if spmd_prefetcher is not None else None
+                # Defer submitting step+1 prefetch until replay_win_pair_bwd_fold launches (~337 ms pure C++
+                # trace + ~170 ms opt/refold), preventing 4-thread GIL contention against cand_pair / cand_prep.
+                _prefetch_submitted = [False]
+
+                def _submit_next_prefetch():
+                    if not _prefetch_submitted[0] and spmd_prefetcher is not None and (step + 1) < a.steps:
+                        _prefetch_submitted[0] = True
+                        _, next_rank_bts, _ = select_rank_batches(
+                            batch_pool, (step + 1) * host_world + host_rank, world, stack=False
+                        )
+                        spmd_prefetcher.submit(step + 1, next_rank_bts)
+                rank_items = [batches[i] for i in batch_indices]
             rank_names = [it[0] for it in rank_items]
             rank_metas = [it[2] for it in rank_items]
             rank_refs = [it[4] for it in rank_items]
@@ -1424,6 +1487,37 @@ def main(argv=None, on_step=None, conditioning=None):
             if a.phase_timing:
                 ttnn.synchronize_device(dev)
                 _tc0 = time.time()
+            def _apply_cond_cand_spmd(s0_t, zk0_t, ck_t):
+                if cond_reg is None:
+                    return s0_t, zk0_t, ck_t
+                with torch.no_grad():
+                    seq_l = int(mask_cand.shape[1])
+                    if cond_reg.has_target("seq"):
+                        ds0 = cond_reg.delta_sequence(stacked_bt, seq_len=seq_l, mask=mask_cand)
+                        ds0_dev = put_sharded(ds0, dev, dtype=s0_t.dtype)
+                        s0_new = ttnn.add(s0_t, ds0_dev)
+                        ttnn.deallocate(ds0_dev)
+                        ttnn.deallocate(s0_t)
+                        s0_t = s0_new
+                    if cond_reg.has_target("cond"):
+                        dc0 = cond_reg.delta_cond(stacked_bt, seq_len=seq_l, mask=mask_cand)
+                        dc0_dev = put_sharded(dc0, dev, dtype=trunk.dtype)
+                        ck_new = []
+                        for _c in ck_t:
+                            _cn = ttnn.add(_c, dc0_dev)
+                            ttnn.deallocate(_c)
+                            ck_new.append(_cn)
+                        ttnn.deallocate(dc0_dev)
+                        ck_t = ck_new
+                    if cond_reg.has_target("pair"):
+                        dz0 = cond_reg.delta_pair(stacked_bt, mask=mask_cand)
+                        dz0_dev = put_sharded(dz0, dev, dtype=zk0_t.dtype)
+                        zk0_new = ttnn.add(zk0_t, dz0_dev)
+                        ttnn.deallocate(dz0_dev)
+                        ttnn.deallocate(zk0_t)
+                        zk0_t = zk0_new
+                return s0_t, zk0_t, ck_t
+
             pair_st = pref.pair_stacked if pref is not None else None
             if cand_outside:
                 with ag.suspended(), cand_scope():
@@ -1441,6 +1535,7 @@ def main(argv=None, on_step=None, conditioning=None):
                     else:
                         s0_tt = put_sharded(s0, dev, dtype=ttnn.float32)
                         ck_tt = [put_sharded(c, dev, dtype=trunk.dtype) for c in ck]
+                    s0_tt, zk0, ck_tt = _apply_cond_cand_spmd(s0_tt, zk0, ck_tt)
                     if a.phase_timing:
                         ttnn.synchronize_device(dev)
                         phase["cand_prep_s"] = round(time.time() - _tp0, 5)
@@ -1487,6 +1582,7 @@ def main(argv=None, on_step=None, conditioning=None):
                     else:
                         s0_tt = put_sharded(s0, dev, dtype=ttnn.float32)
                         ck_tt = [put_sharded(c, dev, dtype=trunk.dtype) for c in ck]
+                    s0_tt, zk0, ck_tt = _apply_cond_cand_spmd(s0_tt, zk0, ck_tt)
                     if want_penult:
                         sk, zk, penult_k = trunk(s0_tt, zk0, ck_tt, mk, return_penultimate=True)
                     else:
@@ -1506,7 +1602,7 @@ def main(argv=None, on_step=None, conditioning=None):
 
             if a.phase_timing:
                 _twp0 = time.time()
-            win_keys = WINNER_SMALL_KEYS if (use_dev_win and pref is not None) else None
+            win_keys = None if cond_reg is not None else (WINNER_SMALL_KEYS if (use_dev_win and pref is not None) else None)
             rank_bws, stacked_bw = gather_winner_batches(rank_bts, win_indices, keys=win_keys)
             br = MeshBridge(dev, trunk.dtype)
             m1 = _trunk_masks_spmd(stacked_bw["padding_mask"])
@@ -1534,6 +1630,9 @@ def main(argv=None, on_step=None, conditioning=None):
                 else:
                     cs = conds_for(stacked_bw, step_depth)
                 s_i = glue.init_repr_factory(stacked_bw) * stacked_bw["padding_mask"][..., None]
+                if cond_reg is not None:
+                    s_i = cond_reg.apply_sequence(s_i, stacked_bw, mask=stacked_bw["padding_mask"])
+                    cs = [cond_reg.apply_cond(c, stacked_bw, mask=stacked_bw["padding_mask"]) for c in cs]
                 s_i_dev = None
                 c_last_dev = None
 
@@ -1560,6 +1659,38 @@ def main(argv=None, on_step=None, conditioning=None):
                 ttnn.synchronize_device(dev)
                 phase["win_pair_s"] = round(time.time() - _twz0, 5)
 
+            cond_br = None
+            ds_win_br = None
+            dc_win_br = None
+            dz_win_br = None
+            cond_dealloc = []
+            s_i_cond_val = s_i_dev
+            z_in_cond_val = z_in_pre.value
+            c_last_cond_val = c_last_dev
+            if cond_reg is not None:
+                cond_br = MeshBridge(dev, trunk.dtype)
+                bw_mask = stacked_bw["padding_mask"]
+                bw_seq_len = int(bw_mask.shape[1])
+                if use_dev_win and cond_reg.has_target("seq"):
+                    ds_win = cond_reg.delta_sequence(stacked_bw, seq_len=bw_seq_len, mask=bw_mask)
+                    ds_win_br = cond_br.up(ds_win, ttnn.float32)
+                    cond_dealloc.append(ds_win_br.value)
+                    s_i_cond_val = ttnn.add(s_i_dev, ds_win_br.value)
+                    cond_dealloc.append(s_i_cond_val)
+                if use_dev_win and cond_reg.has_target("cond"):
+                    dc_win = cond_reg.delta_cond(stacked_bw, seq_len=bw_seq_len, mask=bw_mask)
+                    dc_win_br = cond_br.up(dc_win, trunk.dtype)
+                    cond_dealloc.append(dc_win_br.value)
+                    c_last_cond_val = ttnn.add(c_last_dev, dc_win_br.value)
+                    cond_dealloc.append(c_last_cond_val)
+                if cond_reg.has_target("pair"):
+                    dz_win = cond_reg.delta_pair(stacked_bw, mask=bw_mask)
+                    dz_win_br = cond_br.up(dz_win, z_in_pre.value.dtype)
+                    cond_dealloc.append(dz_win_br.value)
+                    if spmd_tracer is not None or (a.win_pre == "suspend" and step_depth > 1):
+                        z_in_cond_val = ttnn.add(z_in_pre.value, dz_win_br.value)
+                        cond_dealloc.append(z_in_cond_val)
+
             prev = None
             keep = ()
             if a.phase_timing:
@@ -1578,12 +1709,12 @@ def main(argv=None, on_step=None, conditioning=None):
                 keep = prev
             elif a.win_pre == "suspend" and step_depth > 1:
                 with ag.suspended(), cand_scope():
-                    sp_in = s_i_dev if use_dev_win else put_sharded(s_i.detach(), dev, dtype=ttnn.float32)
+                    sp_in = s_i_cond_val if use_dev_win else put_sharded(s_i.detach(), dev, dtype=ttnn.float32)
                     sp_in_owned = not use_dev_win
                     want_dt = trunk.pair_dtype(m1)
-                    zp_in = (z_in_pre.value if z_in_pre.value.dtype == want_dt
-                             else ttnn.typecast(z_in_pre.value, want_dt))
-                    zp_owned = (zp_in is not z_in_pre.value)
+                    zp_in = (z_in_cond_val if z_in_cond_val.dtype == want_dt
+                             else ttnn.typecast(z_in_cond_val, want_dt))
+                    zp_owned = (zp_in is not z_in_cond_val)
                     cp_in = (
                         cp_in_sliced if cp_in_sliced is not None
                         else [put_sharded(c.detach(), dev, dtype=trunk.dtype) for c in cs[:-1]]
@@ -1606,14 +1737,20 @@ def main(argv=None, on_step=None, conditioning=None):
                 keep = prev
 
             if use_dev_win:
-                s_i_br = ag.Tensor(s_i_dev, requires_grad=True)
-                c_br = [ag.Tensor(c_last_dev, requires_grad=True)]
+                s_i_br = ag.Tensor(s_i_cond_val, requires_grad=True)
+                c_br = [ag.Tensor(c_last_cond_val, requires_grad=True)]
+                if ds_win_br is not None:
+                    cond_dealloc.append(s_i_dev)
+                if dc_win_br is not None:
+                    cond_dealloc.append(c_last_dev)
             else:
                 s_i_br = br.up(s_i, ttnn.float32)
                 c_br = [br.up(cs[-1])] if prev is not None else [br.up(c) for c in cs]
-            c_vals = [cb.value for cb in c_br]
+            s_val_tr = s_i_br.value
+            z_val_tr = z_in_cond_val if dz_win_br is not None else z_in_pre.value
+            c_vals_tr = [cb.value for cb in c_br]
             win_key = (
-                spmd_tracer.win_pair_key(s_i_br.value, z_in_pre.value, c_vals, m1, prev)
+                spmd_tracer.win_pair_key(s_val_tr, z_val_tr, c_vals_tr, m1, prev)
                 if spmd_tracer is not None else None
             )
             win_extra = {}
@@ -1627,37 +1764,45 @@ def main(argv=None, on_step=None, conditioning=None):
                         winner=winner,
                         dfolds=dfolds,
                         dev_masters=opt.master,
-                        s_i_val=s_i_br.value,
-                        z_in_val=z_in_pre.value,
-                        c_vals=c_vals,
+                        s_i_val=s_val_tr,
+                        z_in_val=z_val_tr,
+                        c_vals=c_vals_tr,
                         m1=m1,
                         prev=prev,
                     )
             if spmd_tracer is not None and spmd_tracer.has_win_pair(win_key):
                 s = spmd_tracer.replay_win_pair_fwd(
-                    win_key, s_i_br.value, z_in_pre.value, c_vals, m1, prev,
+                    win_key, s_val_tr, z_val_tr, c_vals_tr, m1, prev,
                 )
                 z = None
                 win_extra = dict(
                     win_mode="replay", win_key=win_key, s_i_br=s_i_br, z_in_pre=z_in_pre,
                     c_br=c_br, m1=m1, prev=prev, glue_saved=glue_saved,
+                    cond_br=cond_br, ds_win_br=ds_win_br, dc_win_br=dc_win_br, dz_win_br=dz_win_br,
+                    cond_dealloc=cond_dealloc,
                 )
             elif spmd_tracer is not None and spmd_tracer.win_pair_should_capture(win_key):
-                s_leaf = ag.Tensor(s_i_br.value, requires_grad=True)
-                z_leaf = ag.Tensor(z_in_pre.value, requires_grad=True)
-                c_leaves = [ag.Tensor(cb.value, requires_grad=True) for cb in c_br]
+                s_leaf = ag.Tensor(s_val_tr, requires_grad=True)
+                z_leaf = ag.Tensor(z_val_tr, requires_grad=True)
+                c_leaves = [ag.Tensor(cv, requires_grad=True) for cv in c_vals_tr]
                 with T.lever_scope(levers), ag.tape():
                     s, z = winner(s_leaf, z_leaf, c_leaves, m1, prev=prev)
                 win_extra = dict(
                     win_mode="capture", win_key=win_key, s_leaf=s_leaf, z_leaf=z_leaf,
                     c_leaves=c_leaves, s_i_br=s_i_br, z_in_pre=z_in_pre, c_br=c_br,
+                    s_val_tr=s_val_tr, z_val_tr=z_val_tr, c_vals_tr=c_vals_tr,
                     m1=m1, prev=prev, z_out=z, glue_saved=glue_saved,
+                    cond_br=cond_br, ds_win_br=ds_win_br, dc_win_br=dc_win_br, dz_win_br=dz_win_br,
+                    cond_dealloc=cond_dealloc,
                 )
             else:
                 with T.lever_scope(levers), ag.tape():
-                    s, z = winner(s_i_br, z_in_pre, c_br, m1, prev=prev)
+                    z_in_e = ag.add(z_in_pre, dz_win_br) if dz_win_br is not None else z_in_pre
+                    s, z = winner(s_i_br, z_in_e, c_br, m1, prev=prev)
                 win_extra = dict(
                     win_mode="eager", m1=m1, s_i_br=s_i_br, c_br=c_br, glue_saved=glue_saved,
+                    cond_br=cond_br, ds_win_br=ds_win_br, dc_win_br=dc_win_br, dz_win_br=dz_win_br,
+                    cond_dealloc=cond_dealloc,
                 )
             if a.phase_timing:
                 ttnn.synchronize_device(dev)
@@ -1726,7 +1871,15 @@ def main(argv=None, on_step=None, conditioning=None):
                 dz_c = ttnn.clone(d_z_in)
                 ag.backward([ctx["z_in_pre"]], [dz_c])
                 ttnn.deallocate(dz_c)
+                if ctx.get("ds_win_br") is not None:
+                    ctx["ds_win_br"].add_grad(ttnn.clone(d_s_i))
+                if ctx.get("dc_win_br") is not None:
+                    ctx["dc_win_br"].add_grad(ttnn.clone(d_c[0]))
+                if ctx.get("dz_win_br") is not None:
+                    ctx["dz_win_br"].add_grad(ttnn.clone(d_z_in))
                 ctx["br"].backward_ups()
+                if ctx.get("cond_br") is not None:
+                    ctx["cond_br"].backward_ups()
                 merged_g, merged_skip = _merge_trunk_head_grads(
                     trunk_grads, head_grads, set(trunk_grads), head_skip=head_skip_box,
                 )
@@ -1737,6 +1890,7 @@ def main(argv=None, on_step=None, conditioning=None):
                 ctx["traced_idle"] = trunk_idle
                 _dealloc_unique([
                     *ctx.get("keep", ()), *ctx.get("m1", ()),
+                    *ctx.get("cond_dealloc", ()),
                     ctx["s_i_br"].value, ctx["z_in_pre"].value,
                     *[cb.value for cb in ctx["c_br"]],
                 ])
@@ -1769,9 +1923,9 @@ def main(argv=None, on_step=None, conditioning=None):
                     winner=winner,
                     dfolds=dfolds,
                     dev_masters=opt.master,
-                    s_i_val=ctx["s_i_br"].value,
-                    z_in_val=ctx["z_in_pre"].value,
-                    c_vals=[cb.value for cb in ctx["c_br"]],
+                    s_i_val=ctx["s_val_tr"],
+                    z_in_val=ctx["z_val_tr"],
+                    c_vals=ctx["c_vals_tr"],
                     m1=ctx["m1"],
                     prev=ctx["prev"],
                     s_out_ref=s_out_ref,
@@ -1785,6 +1939,12 @@ def main(argv=None, on_step=None, conditioning=None):
                 ttnn.deallocate(s_out_ref)
                 ttnn.deallocate(ds_out)
                 ctx["submit_next_prefetch"]()
+                if ctx.get("ds_win_br") is not None:
+                    ctx["ds_win_br"].add_grad(ttnn.clone(d_s_i))
+                if ctx.get("dc_win_br") is not None:
+                    ctx["dc_win_br"].add_grad(ttnn.clone(d_c[0]))
+                if ctx.get("dz_win_br") is not None:
+                    ctx["dz_win_br"].add_grad(ttnn.clone(d_z_in))
                 glue_grads = {}
                 if glue_saved is not None and dev_win_glue is not None:
                     glue_grads = dev_win_glue.backward(d_s_i, d_c[0], glue_saved, opt.master)
@@ -1798,6 +1958,8 @@ def main(argv=None, on_step=None, conditioning=None):
                 ag.backward([ctx["z_in_pre"]], [d_z_in])
                 ttnn.deallocate(d_z_in)
                 ctx["br"].backward_ups()
+                if ctx.get("cond_br") is not None:
+                    ctx["cond_br"].backward_ups()
                 merged_g, merged_skip = _merge_trunk_head_grads(trunk_grads, head_grads, ())
                 if glue_grads:
                     merged_g, merged_skip = _merge_trunk_head_grads(merged_g, glue_grads, merged_skip)
@@ -1806,6 +1968,7 @@ def main(argv=None, on_step=None, conditioning=None):
                 ctx["traced_idle"] = trunk_idle
                 _dealloc_unique([
                     *ctx.get("keep", ()), *ctx.get("m1", ()),
+                    *ctx.get("cond_dealloc", ()),
                     ctx["s_i_br"].value, ctx["z_in_pre"].value,
                     *[cb.value for cb in ctx["c_br"]],
                 ])
@@ -1825,9 +1988,17 @@ def main(argv=None, on_step=None, conditioning=None):
                     ctx["s_i_br"].grad = None
                     d_c0 = ctx["c_br"][0].grad
                     ctx["c_br"][0].grad = None
+                    if ctx.get("ds_win_br") is not None:
+                        ctx["ds_win_br"].add_grad(ttnn.clone(d_s_i))
+                    if ctx.get("dc_win_br") is not None:
+                        ctx["dc_win_br"].add_grad(ttnn.clone(d_c0))
+                    if ctx.get("cond_br") is not None:
+                        ctx["cond_br"].backward_ups()
                     ctx["extra_dev_grads"] = dev_win_glue.backward(d_s_i, d_c0, glue_saved, opt.master)
                     _dealloc_unique([d_s_i, d_c0, ctx["s_i_br"].value, *[cb.value for cb in ctx["c_br"]]])
-                _dealloc_unique([*ctx.get("keep", ()), *ctx.get("m1", ())])
+                elif ctx.get("cond_br") is not None:
+                    ctx["cond_br"].backward_ups()
+                _dealloc_unique([*ctx.get("keep", ()), *ctx.get("m1", ()), *ctx.get("cond_dealloc", ())])
                 ctx["submit_next_prefetch"]()
             if a.phase_timing:
                 ttnn.synchronize_device(dev)
@@ -1916,7 +2087,9 @@ def main(argv=None, on_step=None, conditioning=None):
         names = list(params)
         max_depth = (max(depths_seq) if depths_seq else
                      (a.depth_override if a.depth_override > 0 else
-                      (max(int(b[2]["depth"]) for b in batches) if a.batch else a.depth)))
+                      (max(int(b[2]["depth"]) for b in batches) if a.batch else
+                       (max(live_bridge.recycle_depth(s) for s in range(max(1, a.steps)))
+                        if live_bridge is not None else a.depth))))
         cyc = {nm: "depth-1 draws feed a zero state into the cycle projection; trains at depth >= 2"
                for nm in names if "cycle" in nm and max_depth < 2}
         ax = None
@@ -1924,11 +2097,18 @@ def main(argv=None, on_step=None, conditioning=None):
             from tt_bio.train.launcher import ProcessAxis
             ax = ProcessAxis(name="dp", device_ids=tuple(range(world)), dp_rank=rank, run=a.dp_run)
         ema_d = None if a.ema_decay < 0 else a.ema_decay
+        from tt_bio.train.optim import make_lr_schedule
+        lr_sched = (
+            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=a.warmup_steps,
+                             total_steps=a.steps, min_lr=a.min_lr)
+            if (a.lr_schedule != "constant" or a.warmup_steps > 0) else None
+        )
         if a.optimizer == "adamw":
-            opt = DeviceOptimizer(init_w, dev, lr=1e-4, clip_norm=1.0, weight_decay=0.0,
-                                  muon=None, ema_decay=ema_d, ns_mode=a.ns_mode)
+            opt = DeviceOptimizer(init_w, dev, lr=a.lr, clip_norm=1.0, weight_decay=0.0,
+                                  schedule=lr_sched, muon=None, ema_decay=ema_d, ns_mode=a.ns_mode)
         else:
-            opt = rfd4_device_optimizer(init_w, dev, lr=1e-4, ema_decay=ema_d, ns_mode=a.ns_mode)
+            opt = rfd4_device_optimizer(init_w, dev, lr=a.lr, schedule=lr_sched,
+                                        ema_decay=ema_d, ns_mode=a.ns_mode)
         spmd_opt = None
         if spmd_mesh_shape is not None:
             from tt_bio.train.spmd_rfd4 import SPMDZero1Step
@@ -1945,7 +2125,8 @@ def main(argv=None, on_step=None, conditioning=None):
             factory_split = FactoryStaticSplit(glue)
             if use_dev_win_glue:
                 dev_win_glue = DeviceWinnerGlue(glue, factory_split, dev, tracer=spmd_tracer)
-            spmd_prefetcher = SPMDPrefetcher(factory_split, res_pair=res_pair)
+            if live_bridge is None:
+                spmd_prefetcher = SPMDPrefetcher(factory_split, res_pair=res_pair)
         refold_hook = make_rfd4_refold_hook(
             trunk, glue if real else None,
             host_glue_params=host_glue_params,
@@ -1997,25 +2178,38 @@ def main(argv=None, on_step=None, conditioning=None):
         names = list(params)
         max_depth = (max(depths_seq) if depths_seq else
                      (a.depth_override if a.depth_override > 0 else
-                      (max(int(b[2]["depth"]) for b in batches) if a.batch else a.depth)))
+                      (max(int(b[2]["depth"]) for b in batches) if a.batch else
+                       (max(live_bridge.recycle_depth(s) for s in range(max(1, a.steps)))
+                        if live_bridge is not None else a.depth))))
         cyc = {nm: "depth-1 draws feed a zero state into the cycle projection; trains at depth >= 2"
                for nm in names if "cycle" in nm and max_depth < 2}
         ax = None
         if world > 1:
             from tt_bio.train.launcher import ProcessAxis
             ax = ProcessAxis(name="dp", device_ids=tuple(range(world)), dp_rank=rank, run=a.dp_run)
+        ema_d = None if a.ema_decay < 0 else a.ema_decay
+        from tt_bio.train.optim import make_lr_schedule
+        lr_sched = (
+            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=a.warmup_steps,
+                             total_steps=a.steps, min_lr=a.min_lr)
+            if (a.lr_schedule != "constant" or a.warmup_steps > 0) else None
+        )
         use_muon = a.optimizer == "muon" or (a.optimizer == "auto" and bool(a.curve_dump))
         if use_muon:
             # Upstream's step: Muon + Adam, per-group clip 1.0 (rfd4_objective.update_rule). Plain
             # AdamW read 11 % above upstream from step 7 on the first graded leg; that gap was the optimizer.
             from tt_bio.train.rfd4_objective import update_rule
-            opt = update_rule(dict(params), data_parallel=ax, shard=a.shard)
+            opt = update_rule(dict(params), lr=a.lr, schedule=lr_sched,
+                              data_parallel=ax, shard=a.shard, ema_decay=ema_d)
         else:
-            opt = AdamW(dict(params), lr=1e-4, clip_norm=1.0, weight_decay=0.0, data_parallel=ax, shard=a.shard)
+            opt = AdamW(dict(params), lr=a.lr, schedule=lr_sched, clip_norm=1.0, weight_decay=0.0,
+                        data_parallel=ax, shard=a.shard, ema_decay=ema_d)
     ckpt_opt = spmd_opt if (a.resident and spmd_opt is not None) else opt
     start = 0
     if a.resume:
         start = int(load_adapter(a.resume, dict(params), dev, opt=ckpt_opt)["step"])
+        if live_bridge is not None and start > 0:
+            live_bridge.advance_to(start, world=world)
         if a.resident:
             dfolds.refold(opt.master, on_refold=refold_hook)
         else:
@@ -2051,6 +2245,10 @@ def main(argv=None, on_step=None, conditioning=None):
                               "levers": sorted(levers) if isinstance(levers, (set, list, tuple))
                               else str(levers), "device": "tenstorrent", "k": a.k, "n": a.n},
                         start=start)
+    mlog = None
+    if a.metrics_jsonl:
+        from tt_bio.train.rfd4_data import MetricsLogger
+        mlog = MetricsLogger(os.path.expanduser(a.metrics_jsonl))
     exit_code = 0
     try:
         for step in range(start, a.steps):
@@ -2122,10 +2320,11 @@ def main(argv=None, on_step=None, conditioning=None):
                 ttnn.synchronize_device(dev)
                 extra_mem = used()
                 st = s
+                _up_w0 = int(ctx["rank_metas"][0]["winners"][0]) if len(ctx["rank_metas"][0].get("winners", ())) else -1
                 extra = dict(
                     dev_after_heads_B=extra_mem, batch=ctx["rank_names"][0],
                     winner=ctx["win_indices"][0], winners=ctx["win_indices"],
-                    upstream_winner=int(ctx["rank_metas"][0]["winners"][0]),
+                    upstream_winner=(None if _up_w0 < 0 else _up_w0),
                     depth_upstream=ctx["step_depth"], depth_used=ctx["step_depth"],
                     per_rank_losses=[round(x, 6) for x in per_rank_losses],
                     terms=terms, upstream_terms=ref,
@@ -2143,8 +2342,9 @@ def main(argv=None, on_step=None, conditioning=None):
                 ttnn.synchronize_device(dev)
                 extra_mem = used()
                 st = s
+                _up_w = int(cur["meta"]["winners"][0]) if len(cur["meta"].get("winners", ())) else -1
                 extra = dict(dev_after_heads_B=extra_mem, batch=cur["name"], winner=ctx["win"],
-                             upstream_winner=(None if a.curve_dump else int(cur["meta"]["winners"][0])),
+                             upstream_winner=(None if (a.curve_dump or _up_w < 0) else _up_w),
                              depth_upstream=cur["depth"], depth_used=cur["depth"],
                              terms=terms, upstream_terms=ref, **({"phase": ctx["phase"]} if a.phase_timing else {}))
             else:
@@ -2193,19 +2393,26 @@ def main(argv=None, on_step=None, conditioning=None):
                                 dev_grads[kg] = sg
                             else:
                                 dev_grads[kg] = gg
+
                 xhost_sync_s = 0.0
                 if spmd_opt is not None or host_ring is None or host_ring.world <= 1 or a.break_spmd_reduce:
                     # Upload only the tiny non-pair host-glue + cond.* grads (~1.87 M elems = 7.5 MB).
                     # Under --mesh, MeshBridge.backward_ups() already summed host-glue grads across
                     # all `world` chips, and SPMDZero1Step passes `replicated_names=host_glue_params`
                     # so intra-Galaxy CCL does not re-sum them before cross-Galaxy host_ring reduction.
+                    cond_grad_norms = {} if cond_reg is not None else None
                     for gn, gp in host_glue_params.items():
                         if gp.grad is not None:
+                            g_f32 = gp.grad.detach().to(torch.float32).contiguous()
+                            if cond_grad_norms is not None and gn.startswith("cond."):
+                                cond_grad_norms[gn] = round(float(g_f32.norm().item()), 6)
                             dev_grads[gn] = ttnn.from_torch(
-                                gp.grad.detach().to(torch.float32).contiguous(),
+                                g_f32,
                                 dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev,
                             )
                             gp.grad = None
+                    if cond_grad_norms is not None:
+                        extra["cond_grad_norms"] = cond_grad_norms
                     ttnn.synchronize_device(dev)
                     t2b = time.time()
                 else:
@@ -2433,6 +2640,7 @@ def main(argv=None, on_step=None, conditioning=None):
                         host_ring.check_equal(bytes.fromhex(md))
                 row = dict(step=step + 1, rank=rank, world=world, resident=True, ns_mode=a.ns_mode,
                            loss=loss, lr=opt_info["lr"], grad_norm=gnorm,
+                           ema_n_averaged=(opt.ema.n_averaged if getattr(opt, "ema", None) is not None else None),
                            fwd_s=round(t1 - t0, 4), bwd_s=round(t2 - t1, 4),
                            fold_bwd_s=round(t2b - t2, 4), opt_s=round(t2c - t2b, 4),
                            rebuild_s=round(t3 - t2c, 4), rebuild_split=dict(RB), idle_dev_w=len(idle),
@@ -2531,6 +2739,7 @@ def main(argv=None, on_step=None, conditioning=None):
                               (int(depths_seq[step % len(depths_seq)]) if depths_seq else
                                (int(a.depth_override) if a.depth_override > 0 else a.depth)))
                 row = dict(step=step + 1, rank=rank, world=world, loss=loss, lr=opt.last_lr, grad_norm=gnorm,
+                           ema_n_averaged=(opt.ema.n_averaged if getattr(opt, "ema", None) is not None else None),
                            fwd_s=round(t1 - t0, 4), bwd_s=round(t2 - t1, 4),
                            fold_bwd_s=round(t2b - t2, 4), opt_s=round(t2c - t2b, 4), rebuild_s=round(t3 - t2c, 4), rebuild_split=dict(RB), idle_dev_w=len(idle), step_s=round(t3 - t0, 4), retained_B=retained,
                            dead=len(dead), dead_names=sorted(dead)[:20], dev_base_B=base, dev_after_bwd_B=after_bwd, params=len(params), n_elems=int(sum(v.size for v in opt.master.values())),
@@ -2538,6 +2747,8 @@ def main(argv=None, on_step=None, conditioning=None):
                            k=a.k, depth=step_d_log, n=n, lnbw_reach=dict(lnbw.REACH), gate_bw=list(gate_bw.STATS), mmvjp=dict(ag.MMVJP_STATS), dw_2d=dict(ag._mm_layout.DW_2D_REACH), split_k=dict(ag.SPLIT_K_STATS), sum_leading=dict(ag.SUM_LEADING_STATS), widen_reach=dict(ag._rne_add.WIDEN_REACH), kernels={k: list(v) for k, v in __import__("tt_bio.taped_ttnn", fromlist=["x"]).KERNEL_STATS.items()}, **extra,
                            **({"pcie": PM.take()} if PM else {}), host_maxrss_GiB=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 3))
             print(json.dumps(row), flush=True)
+            if mlog is not None:
+                mlog.log(row)
             if on_step is not None:
                 on_step({**row, "s": row["step_s"]})
             if a.resident and spmd_mesh_shape is not None and cons_ok is False:
@@ -2580,6 +2791,8 @@ def main(argv=None, on_step=None, conditioning=None):
             _np.savez(a.dump_master_np, **hm)
     finally:
         stop.set()
+        if mlog is not None:
+            mlog.close()
         if clog is not None:
             clog.close()
         if host_ring is not None:
@@ -2645,6 +2858,97 @@ def launch(a, argv=None):
     subprocess.run(["rm", "-rf", str(run)])
     print(json.dumps(dict(world=len(cards), cards=cards, rcs=rcs)), flush=True)
     return 0 if not any(rcs) else 1
+
+
+def train_rfd4(
+    *,
+    dataloader=None,
+    batch_files=None,
+    out_dir: str | os.PathLike = "runs/rfd4",
+    steps: int = 10,
+    lr: float = 1e-4,
+    lr_schedule: str = "constant",
+    warmup_steps: int = 0,
+    min_lr: float = 0.0,
+    ema_decay: float | None = 0.999,
+    seed: int = 0,
+    exploration_k: int = 4,
+    depth_override: int = 0,
+    optimizer: str = "muon",
+    resident: bool = True,
+    mesh: str | None = None,
+    conditioning=None,
+    ae_encoder=None,
+    ae_backend: str = "auto",
+    metrics_jsonl: str | os.PathLike | None = None,
+    save_every: int = 0,
+    save_at: int = 0,
+    resume: str | os.PathLike | None = None,
+    exempt: str = "default",
+    on_step=None,
+    extra_args: list[str] | None = None,
+) -> dict:
+    """Universal Python entry point for RFD4 flow-matching training.
+
+    Accepts any standard PyTorch ``DataLoader`` (or iterable of batch dicts) via ``dataloader=``
+    or pre-dumped ``.npz`` batch paths via ``batch_files=``. Runs the frozen RFD4 autoencoder
+    ``encode()`` on-the-fly for raw structure batches (or consumes precomputed ``local_latents``),
+    samples noise/time/recycle depth dynamically from ``seed``, tracks EMA weights, and optionally
+    writes structured JSONL metrics.
+    """
+    if dataloader is None and not batch_files:
+        raise ValueError("train_rfd4() requires either dataloader=... or batch_files=...")
+    if dataloader is not None and batch_files:
+        raise ValueError("train_rfd4() accepts either dataloader=... or batch_files=..., not both")
+
+    argv = [
+        "--out", str(out_dir),
+        "--steps", str(int(steps)),
+        "--lr", str(float(lr)),
+        "--lr-schedule", str(lr_schedule),
+        "--warmup-steps", str(int(warmup_steps)),
+        "--min-lr", str(float(min_lr)),
+        "--ema-decay", str(-1.0 if ema_decay is None else float(ema_decay)),
+        "--seed", str(int(seed)),
+        "--k", str(int(exploration_k)),
+        "--optimizer", str(optimizer),
+        "--ae-backend", str(ae_backend),
+    ]
+    if exempt:
+        argv += ["--exempt", str(exempt)]
+    if batch_files:
+        argv += ["--batch", ",".join(str(p) for p in batch_files)]
+    if resident:
+        argv.append("--resident")
+    if mesh:
+        argv += ["--mesh", str(mesh)]
+    if depth_override:
+        argv += ["--depth-override", str(int(depth_override))]
+    if metrics_jsonl:
+        argv += ["--metrics-jsonl", str(metrics_jsonl)]
+    if save_every:
+        argv += ["--save-every", str(int(save_every))]
+    if save_at:
+        argv += ["--save-at", str(int(save_at))]
+    if resume:
+        argv += ["--resume", str(resume)]
+    if extra_args:
+        argv.extend(str(x) for x in extra_args)
+
+    rows: list[dict] = []
+
+    def _collect(row: dict) -> None:
+        rows.append(dict(row))
+        if on_step is not None:
+            on_step(row)
+
+    rc = main(argv, on_step=_collect, conditioning=conditioning, dataloader=dataloader, ae_encoder=ae_encoder)
+    return {
+        "exit_code": int(rc),
+        "steps": rows,
+        "last": rows[-1] if rows else None,
+        "out_dir": str(out_dir),
+    }
 
 
 if __name__ == "__main__":

@@ -307,6 +307,30 @@ are refused rather than quietly dropping the fine-tune. Training a LoRA adapter 
 tt-bio does (it runs one you already have); for full-weight RFD4-Proteina training, see
 [`docs/training.md`](training.md#rfd4-proteina-a-model-whose-step-is-its-own).
 
+### Trained and conditioned checkpoints
+
+A checkpoint written by `tt-bio train --model rfd4` (either a `.safetensors` file or a
+`Checkpointer` directory, which picks the latest checkpoint) overlays onto the base RFD4 trunk
+weights while keeping the frozen autoencoder:
+
+```bash
+tt-bio design binder.yaml --model rfd4 \
+  --checkpoint runs/rfd4/ \
+  --cond-spec tt_bio.train.conditioning:developability_channels \
+  --cond-values '{"solubility_tm": [0.8, 0.5]}'
+```
+
+- `--checkpoint PATH` loads EMA weights by default when present; pass `--no-ema` to load the raw
+  master weights instead.
+- `--cond-spec MOD:FN` supplies the `ConditioningRegistry` factory matching a conditioned training
+  checkpoint.
+- `--cond-values PATH_OR_JSON` supplies the conditioning values as a `.npz` or `.json` file or an
+  inline JSON object mapping channel names to values.
+
+From Python, pass `checkpoint=`, `conditioning=`, `cond_values=`, and `use_ema=False` to
+`rfd4.design(...)`. Custom checkpoints are not shipped to fleet workers, so `--checkpoint`,
+`--cond-spec`, and `--cond-values` are refused with `--controller`.
+
 ## Checkpoint
 
 The `nvidia/RFD4-Proteina` bundle downloads from HuggingFace on first use and carries both the flow
