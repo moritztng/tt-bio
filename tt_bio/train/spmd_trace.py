@@ -387,6 +387,8 @@ class SPMDPrefetcher:
         self._inner = ThreadPoolExecutor(max_workers=n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
         self._pending: Optional[Tuple[int, Future]] = None
+        self._ir_bufs: Optional[list[torch.Tensor]] = None
+        self._ir_buf_shape: Optional[tuple] = None
 
     def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
         import time as _time
@@ -404,8 +406,16 @@ class SPMDPrefetcher:
         world = len(rank_bts)
         k_local = int(rank_bts[0]["padding_mask"].shape[0])
         n_tok = int(rank_bts[0]["padding_mask"].shape[1])
-        # Pre-allocate one contiguous ir_static buffer (eliminates 122 MB torch.cat copy + page faults).
-        ir_static = torch.zeros((world * k_local, n_tok, ir_pad_in), dtype=torch.float32)
+        # Double-buffer contiguous ir_static across steps (eliminates ~100 MB mmap/page-fault churn per step).
+        ir_shape = (world * k_local, n_tok, ir_pad_in)
+        if self._ir_bufs is None or self._ir_buf_shape != ir_shape:
+            self._ir_bufs = [
+                torch.zeros(ir_shape, dtype=torch.float32),
+                torch.zeros(ir_shape, dtype=torch.float32),
+            ]
+            self._ir_buf_shape = ir_shape
+        ir_static = self._ir_bufs[step_idx & 1]
+        ir_static.zero_()
 
         def _one_rank(item):
             r_idx, b = item
