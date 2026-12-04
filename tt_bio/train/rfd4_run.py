@@ -460,7 +460,8 @@ def _device_cand_init_repr(glue, bt, master: dict, mk, dev):
     return s0_dev
 
 
-def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder=None):
+def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder=None,
+         init_state=None, init_config=None):
     """``on_step(row)`` is called with each step's row, the same dict that is printed. Tier 0
     (`rfd4_tier0`) hands it the status writer; a bare run hands nothing and only prints."""
     ap = argparse.ArgumentParser(prog="trunk_step")
@@ -474,6 +475,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     ap.add_argument("--steps", type=int, default=6)
     ap.add_argument("--save-at", type=int, default=0)
     ap.add_argument("--resume", default="")
+    ap.add_argument("--init-ckpt", default="",
+                    help="optional initial checkpoint (.pt/.ckpt with state_dict + config) overriding DEFAULT_WEIGHTS")
+    ap.add_argument("--ae-ckpt", default="",
+                    help="optional separate autoencoder checkpoint path when --init-ckpt omits ae.* weights")
     ap.add_argument("--freeze", default="")
     ap.add_argument("--batch", default="")
     ap.add_argument("--data-loader", default="",
@@ -487,7 +492,15 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     ap.add_argument("--lr-schedule", choices=("constant", "cosine", "linear"), default="constant",
                     help="learning-rate schedule (default: constant)")
     ap.add_argument("--warmup-steps", type=int, default=0,
-                    help="linear LR warmup steps (default: 0)")
+                    help="linear LR warmup steps for both optimizers (default: 0)")
+    ap.add_argument("--adam-warmup-steps", type=int, default=-1,
+                    help="independent linear LR warmup steps for Adam (-1 uses --warmup-steps)")
+    ap.add_argument("--muon-warmup-steps", type=int, default=-1,
+                    help="independent linear LR warmup steps for Muon (-1 uses --warmup-steps)")
+    ap.add_argument("--muon-exclude-extra", default="",
+                    help="comma-separated extra regex patterns excluded from Muon (routed to Adam)")
+    ap.add_argument("--signed-volume-weight", type=float, default=2.5,
+                    help="weight on signed-volume chirality loss (default: 2.5; 0.0 disables)")
     ap.add_argument("--min-lr", type=float, default=0.0,
                     help="minimum learning rate for cosine/linear decay (default: 0.0)")
     ap.add_argument("--seed", type=int, default=0,
@@ -761,12 +774,34 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         return ttnn.from_torch(t.to(torch.float32).contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT,
                                device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
-    state, config = N.load_checkpoint(E._resolve_weights(E.DEFAULT_WEIGHTS))
+    if init_state is not None and init_config is not None:
+        state, config = dict(init_state), dict(init_config)
+    elif a.init_ckpt:
+        ckpt_obj = torch.load(os.path.expanduser(a.init_ckpt), map_location="cpu", weights_only=False)
+        if isinstance(ckpt_obj, dict) and "state_dict" in ckpt_obj:
+            state = dict(ckpt_obj["state_dict"])
+            config = dict(ckpt_obj.get("config") or ckpt_obj.get("model_config") or {})
+        else:
+            state, config = N.load_checkpoint(os.path.expanduser(a.init_ckpt))
+        if not config:
+            _, config = N.load_checkpoint(E._resolve_weights(E.DEFAULT_WEIGHTS))
+    else:
+        state, config = N.load_checkpoint(E._resolve_weights(E.DEFAULT_WEIGHTS))
     cfg = config["nn"]
     if live_bridge is not None and live_bridge.ae_encoder is None and a.ae_backend != "none":
         from tt_bio.train.rfd4_data import FrozenAEEncoder
         eff_ae_backend = "torch" if (a.ae_backend == "auto" and spmd_mesh_shape is not None) else a.ae_backend
-        live_bridge.ae_encoder = FrozenAEEncoder(state, backend=eff_ae_backend)
+        ae_state = state
+        if not any(k.startswith("ae.") for k in ae_state):
+            if a.ae_ckpt:
+                ae_obj = torch.load(os.path.expanduser(a.ae_ckpt), map_location="cpu", weights_only=False)
+                raw_ae = ae_obj.get("state_dict", ae_obj) if isinstance(ae_obj, dict) else ae_obj
+                ae_state = {
+                    (k if k.startswith("ae.") else f"ae.{k}"): v for k, v in raw_ae.items()
+                }
+            else:
+                ae_state, _ = N.load_checkpoint(E._resolve_weights(E.DEFAULT_WEIGHTS))
+        live_bridge.ae_encoder = FrozenAEEncoder(ae_state, backend=eff_ae_backend)
     glue = N.FlowGlue(state, config)
     folds = Folds(state)
     card_pair = []   # r4t-perf P1 (--cand-pair card): the candidate pass builds its pair as serving does
@@ -975,6 +1010,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         import numpy as np
         from tt_bio.train.rfd4_data import load_batch
         from tt_bio.train import rfd4_objective as RO
+        loss_weights = {**RO.WEIGHTS, "signed_volume": float(a.signed_volume_weight)}
         from tt_bio.train.bridge import Bridge, host_params
         if a.batch:
             batches = [(os.path.basename(f),) + load_batch(f) for f in a.batch.split(",")]
@@ -1156,7 +1192,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         sk, zk = trunk(s0_in, zk0, ck_in, mk)
                     if a.resident:
                         from tt_bio.train.rfd4_heads import device_candidate_scores
-                        win = device_candidate_scores(glue, sk, bt, K)
+                        win = device_candidate_scores(glue, sk, bt, K, weights=loss_weights)
                     else:
                         sh = ttnn.to_torch(sk).float().reshape(s0.shape)
                 for t in (sk, zk):
@@ -1179,7 +1215,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         sk, zk = trunk(s0_in, zk0, ck_in, mk)
                     if a.resident:
                         from tt_bio.train.rfd4_heads import device_candidate_scores
-                        win = device_candidate_scores(glue, getattr(sk, "value", sk), bt, K)
+                        win = device_candidate_scores(glue, getattr(sk, "value", sk), bt, K, weights=loss_weights)
                     else:
                         sh = ttnn.to_torch(getattr(sk, "value", sk)).float().reshape(s0.shape)
                     for t in (sk, zk):
@@ -1196,7 +1232,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             if win is None:
                 with torch.no_grad():
                     ok = {k: v.double().numpy() for k, v in flat(glue.heads(sh, bt)).items()}
-                _t, bd, _s = RO.rfd4_loss({**npy(bt), "exploration_k": K}, ok, RO.WEIGHTS)
+                _t, bd, _s = RO.rfd4_loss({**npy(bt), "exploration_k": K}, ok, loss_weights)
                 win = int(bd["winners"][0])
             bw = take(bt, win)
             br = Bridge(dev, trunk.dtype)
@@ -1326,13 +1362,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 out = device_winner_loss(
                     glue, s if isinstance(s, ag.Tensor) else ag.Tensor(s, requires_grad=True),
                     bw, bridge=br, ref_terms=cur["ref"], win_idx=ctx["win"],
+                    weights=loss_weights,
                 )
                 _dealloc_unique(ctx.get("keep", ()))
                 return out
             sh = br.down(s if isinstance(s, ag.Tensor) else ag.Tensor(s, requires_grad=True)).reshape(ctx["shape"])
             o = flat(glue.heads(sh, bw))
             total, bd, seeds = RO.rfd4_loss({**npy(bw), "exploration_k": 1},
-                                            {k: v.detach().double().numpy() for k, v in o.items()}, RO.WEIGHTS)
+                                            {k: v.detach().double().numpy() for k, v in o.items()}, loss_weights)
             sur = sum((o[k] * torch.from_numpy(np.asarray(g)).to(o[k].dtype)).sum() for k, g in seeds.items())
             if a.phase_timing:
                 _orig_bwd = ag.backward
@@ -2112,6 +2149,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 mean_total, per_rank_totals, per_rank_terms, per_rank_refs, ds_out = device_winner_loss_spmd(
                     glue, s, ctx["rank_bws"], bridge=ctx["br"], ref_terms_list=ctx["rank_refs"],
                     win_indices=ctx["win_indices"], stacked_bw=ctx["stacked_bw"], stop_at_s=True,
+                    weights=loss_weights,
                     pool=_get_spmd_pool(),
                     head_tracer=spmd_tracer, dfolds=dfolds, dev_masters=opt.master,
                     head_grads_out=head_grads_box, head_skip_out=head_skip_box,
@@ -2169,6 +2207,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 mean_total, per_rank_totals, per_rank_terms, per_rank_refs, ds_out = device_winner_loss_spmd(
                     glue, s, ctx["rank_bws"], bridge=ctx["br"], ref_terms_list=ctx["rank_refs"],
                     win_indices=ctx["win_indices"], stacked_bw=ctx["stacked_bw"], stop_at_s=True,
+                    weights=loss_weights,
                     pool=_get_spmd_pool(),
                 )
                 head_grads, _ = dfolds.tape_backward(opt.master)
@@ -2259,6 +2298,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     ref_terms_list=ctx["rank_refs"],
                     win_indices=ctx["win_indices"],
                     stacked_bw=ctx["stacked_bw"],
+                    weights=loss_weights,
                     pool=_get_spmd_pool(),
                 )
                 if ctx.get("pair_cond_state") is not None and ctx.get("dz_win_br") is not None and ctx["dz_win_br"].grad is not None:
@@ -2386,16 +2426,27 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             ax = ProcessAxis(name="dp", device_ids=tuple(range(world)), dp_rank=rank, run=a.dp_run)
         ema_d = None if a.ema_decay < 0 else a.ema_decay
         from tt_bio.train.optim import make_lr_schedule
+        from tt_bio.train.rfd4_objective import MUON_EXCLUDE as _MUON_EXCL_BASE
+        adam_wu = a.warmup_steps if a.adam_warmup_steps < 0 else a.adam_warmup_steps
+        muon_wu = a.warmup_steps if a.muon_warmup_steps < 0 else a.muon_warmup_steps
         lr_sched = (
-            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=a.warmup_steps,
+            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=adam_wu,
                              total_steps=a.steps, min_lr=a.min_lr)
-            if (a.lr_schedule != "constant" or a.warmup_steps > 0) else None
+            if (a.lr_schedule != "constant" or adam_wu > 0) else None
         )
+        muon_sched = (
+            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=muon_wu,
+                             total_steps=a.steps, min_lr=a.min_lr)
+            if (a.lr_schedule != "constant" or muon_wu > 0 or adam_wu != muon_wu) else None
+        )
+        extra_excl = tuple(p.strip() for p in a.muon_exclude_extra.split(",") if p.strip())
+        muon_excl = _MUON_EXCL_BASE + extra_excl if extra_excl else None
         if a.optimizer == "adamw":
             opt = DeviceOptimizer(init_w, dev, lr=a.lr, clip_norm=1.0, weight_decay=0.0,
                                   schedule=lr_sched, muon=None, ema_decay=ema_d, ns_mode=a.ns_mode)
         else:
             opt = rfd4_device_optimizer(init_w, dev, lr=a.lr, schedule=lr_sched,
+                                        muon_schedule=muon_sched, muon_exclude=muon_excl,
                                         ema_decay=ema_d, ns_mode=a.ns_mode)
         spmd_opt = None
         if spmd_mesh_shape is not None:
@@ -2481,17 +2532,28 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             ax = ProcessAxis(name="dp", device_ids=tuple(range(world)), dp_rank=rank, run=a.dp_run)
         ema_d = None if a.ema_decay < 0 else a.ema_decay
         from tt_bio.train.optim import make_lr_schedule
+        from tt_bio.train.rfd4_objective import MUON_EXCLUDE as _MUON_EXCL_BASE
+        adam_wu = a.warmup_steps if a.adam_warmup_steps < 0 else a.adam_warmup_steps
+        muon_wu = a.warmup_steps if a.muon_warmup_steps < 0 else a.muon_warmup_steps
         lr_sched = (
-            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=a.warmup_steps,
+            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=adam_wu,
                              total_steps=a.steps, min_lr=a.min_lr)
-            if (a.lr_schedule != "constant" or a.warmup_steps > 0) else None
+            if (a.lr_schedule != "constant" or adam_wu > 0) else None
         )
+        muon_sched = (
+            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=muon_wu,
+                             total_steps=a.steps, min_lr=a.min_lr)
+            if (a.lr_schedule != "constant" or muon_wu > 0 or adam_wu != muon_wu) else None
+        )
+        extra_excl = tuple(p.strip() for p in a.muon_exclude_extra.split(",") if p.strip())
+        muon_excl = _MUON_EXCL_BASE + extra_excl if extra_excl else None
         use_muon = a.optimizer == "muon" or (a.optimizer == "auto" and bool(a.curve_dump))
         if use_muon:
             # Upstream's step: Muon + Adam, per-group clip 1.0 (rfd4_objective.update_rule). Plain
             # AdamW read 11 % above upstream from step 7 on the first graded leg; that gap was the optimizer.
             from tt_bio.train.rfd4_objective import update_rule
             opt = update_rule(dict(params), lr=a.lr, schedule=lr_sched,
+                              muon_schedule=muon_sched, muon_exclude=muon_excl,
                               data_parallel=ax, shard=a.shard, ema_decay=ema_d)
         else:
             opt = AdamW(dict(params), lr=a.lr, schedule=lr_sched, clip_norm=1.0, weight_decay=0.0,
