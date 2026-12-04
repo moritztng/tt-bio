@@ -428,22 +428,47 @@ Muon optimizer across rows and synchronizing gradients on device. Non-Galaxy mul
 (such as a 4-chip QuietBox), chip counts outside `{4, 8, 16, 32}`, and `--no-resident` runs fall
 back cleanly to `--dp-cards` multi-process data parallelism.
 
-**Multi-Galaxy data parallelism (4 to 8 Blackhole Galaxies) uses `--host-ring` and `--host-rank`.**
-Each Galaxy runs one `--mesh 8x4` process and synchronizes gradients across hosts over a
-bandwidth-optimal TCP ring (`tt_bio/train/xhost.py`, `2*(H-1)/H` wire traffic per step,
-bit-identical fp32 sums, and per-step cross-host consensus digest checks). Launch the same
-command on each Galaxy host `r` in `0..H-1` (for example with `pdsh`, `srun`, or parallel `ssh`):
+**Multi-Galaxy data parallelism (2 to 8 Blackhole Galaxies) uses `--host-ring` and `--host-rank`.**
+Each Galaxy runs one `--mesh 8x4` process: intra-Galaxy 2D Ring CCL reduces gradients across the
+32 local chips first, then the cross-Galaxy TCP ring (`tt_bio/train/xhost.py`, `2*(H-1)/H` wire
+traffic per step) reduces both the device trunk gradients and all host-side gradients (`cond.*`,
+heads, and glue) in deterministic key order. Async ring overlap (`AsyncRingReducer`, enabled by
+default) pipelines cross-host TCP reduction against intra-Galaxy collectives and PCIe transfers,
+reducing cross-host sync time by 32 % in 2-rank Blackhole measurements with bit-identical output.
+
+Launch the same command on each Galaxy host `RANK` in `0..H-1` (for example with `pdsh`, `srun`,
+or parallel `ssh`):
 
 ```bash
-RING="glx0:29500,glx1:29500,glx2:29500,glx3:29500"   # 4..8 Galaxy hosts
-tt-bio train batches/ --model rfd4 --crop 384 --steps 2000 \
+# 2 to 8 Blackhole Galaxies (64 to 256 chips); list one host:port per Galaxy.
+RING="glx0:29500,glx1:29500"                                      # 2 Galaxies (64 chips)
+# RING="glx0:29500,glx1:29500,glx2:29500,glx3:29500"              # 4 Galaxies (128 chips)
+# RING="glx0:29500,glx1:29500,glx2:29500,glx3:29500,glx4:29500,glx5:29500,glx6:29500,glx7:29500"
+
+tt-bio train batches/ --model rfd4 --tokens 384 --steps 2000 \
   --mesh 8x4 --checkpoint-every 50 --out /shared/rfd4-run \
-  --host-ring "$RING" --host-rank "$RANK"
+  --host-ring "$RING" --host-rank "$RANK" --ring-bind "0.0.0.0:29500"
 ```
 
-If any Galaxy drops mid-step, the remaining hosts detect the closed ring socket and exit cleanly
-instead of hanging. Re-running the same command resumes every Galaxy from the newest atomic
-checkpoint in `--out` with bit-identical masters, optimizer moments, and EMA state.
+Add `--cond-spec my_pkg.cond:build_registry` or `--data-loader my_pkg.data:make_loader` on every
+rank to combine custom conditioning or live PyTorch data loading with multi-Galaxy training.
+
+**Networking, firewalls, and fault-tolerant resume:**
+- **Ports and bind address:** every rank listens on its ring port and connects to its right peer
+  `(rank + 1) % H`, so allow bidirectional TCP on the chosen port (for example `29500`) between
+  adjacent hosts in `--host-ring`. Pass `--ring-bind 0.0.0.0:29500` when the advertised endpoint
+  is a NAT address, VIP, or non-local hostname (if a direct bind hits `EADDRNOTAVAIL`, tt-bio
+  falls back to `0.0.0.0` automatically). Unreachable peers fail fast with the exact peer address
+  and port.
+- **Consensus and hardware homogeneity:** every step checks `cond_digest` and checkpoint/final
+  `master_digest` across all hosts via `check_equal`. Multi-Galaxy `--resident` runs assume
+  identical Blackhole Galaxy hardware on every rank; mixed board classes (for example a Galaxy
+  paired with a QuietBox) can use `--no-resident` for bit-identical host fp32 optimizer steps.
+- **Atomic checkpoint and resume:** rank 0 verifies cross-host consensus before saving, writes
+  each checkpoint atomically via a PID-unique temporary file, and syncs all ranks before moving
+  on. If a Galaxy drops mid-step, the remaining hosts detect the closed socket and exit cleanly
+  instead of hanging. Re-running the same command resumes every Galaxy from the newest checkpoint
+  in `--out` and verifies bit-identical post-resume consensus across ranks.
 
 **A flag the step does not honour is refused, not ignored.** `--lr` and `--warmup-steps`
 (upstream's rule is 1e-4 with no warmup), `--train adapters`, `--rank`/`--alpha`/`--target`,

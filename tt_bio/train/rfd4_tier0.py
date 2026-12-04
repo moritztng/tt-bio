@@ -26,9 +26,10 @@ from typing import Optional
 
 import click
 
-__all__ = ["train_rfd4", "refuse_unhonoured", "resolve_execution", "validate_cond_spec",
-           "host_topology", "latest_checkpoint", "batches", "last_row", "NOT_HONOURED",
-           "DATA_SUFFIX", "NO_DATA", "GALAXY_MESHES", "CHIPS_TO_GALAXY_MESH", "RFD4_OPTIMIZERS"]
+__all__ = ["train_rfd4", "refuse_unhonoured", "resolve_execution", "validate_host_ring",
+           "validate_cond_spec", "host_topology", "latest_checkpoint", "batches", "last_row",
+           "NOT_HONOURED", "DATA_SUFFIX", "NO_DATA", "GALAXY_MESHES", "CHIPS_TO_GALAXY_MESH",
+           "RFD4_OPTIMIZERS"]
 
 #: Tier-0 flags the RFD4 step does not honour, and what to do instead. Checked against the
 #: parameter SOURCE, so a default never trips one: only a flag the user actually typed.
@@ -189,6 +190,36 @@ def resolve_execution(*, chip_ids, chips_typed: bool = False,
     return ids, opt, use_resident, spmd_mesh
 
 
+def validate_host_ring(host_ring: Optional[str], host_rank: Optional[int],
+                       ring_bind: Optional[str] = None,
+                       ring_timeout: Optional[float] = None) -> Optional[list[tuple[str, int]]]:
+    """Validate ``--host-ring`` / ``--host-rank`` / ``--ring-bind`` / ``--ring-timeout`` before opening devices."""
+    if host_ring is not None:
+        from .xhost import parse_bind_addr, parse_host_ring
+        try:
+            ring_hosts = parse_host_ring(host_ring)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--host-ring") from e
+        if host_rank is None or not (0 <= host_rank < len(ring_hosts)):
+            raise click.UsageError(
+                f"--host-ring has {len(ring_hosts)} host(s); pass --host-rank in 0..{len(ring_hosts) - 1}.")
+        if ring_bind is not None:
+            try:
+                parse_bind_addr(ring_bind, ring_hosts[host_rank][1])
+            except ValueError as e:
+                raise click.BadParameter(str(e), param_hint="--ring-bind") from e
+        if ring_timeout is not None and float(ring_timeout) <= 0:
+            raise click.BadParameter("must be > 0", param_hint="--ring-timeout")
+        return ring_hosts
+    if host_rank is not None:
+        raise click.UsageError("--host-rank requires --host-ring.")
+    if ring_bind is not None:
+        raise click.UsageError("--ring-bind requires --host-ring.")
+    if ring_timeout is not None:
+        raise click.UsageError("--ring-timeout requires --host-ring.")
+    return None
+
+
 def validate_cond_spec(cond_spec: Optional[str]) -> Optional[str]:
     """Validate ``--cond-spec`` syntax ('module.path:factory_fn') without importing torch/ttnn."""
     if cond_spec is None:
@@ -209,7 +240,8 @@ def validate_cond_spec(cond_spec: Optional[str]) -> Optional[str]:
 def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, tokens,
                status, resident: Optional[bool] = None, optimizer: Optional[str] = None,
                mesh: Optional[str] = None, host_ring: Optional[str] = None,
-               host_rank: Optional[int] = None,
+               host_rank: Optional[int] = None, ring_bind: Optional[str] = None,
+               ring_timeout: Optional[float] = None,
                cond_spec: Optional[str] = None,
                data_loader: Optional[str] = None,
                lr: Optional[float] = None,
@@ -236,14 +268,7 @@ def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, 
     chip_ids, opt, use_resident, spmd_mesh = resolve_execution(
         chip_ids=chip_ids, chips_typed=len(chip_ids) > 1,
         resident=resident, optimizer=optimizer, mesh=mesh, topology=topology)
-    if host_ring is not None:
-        from .xhost import parse_host_ring
-        ring_hosts = parse_host_ring(host_ring)
-        if host_rank is None or not (0 <= host_rank < len(ring_hosts)):
-            raise click.UsageError(
-                f"--host-ring has {len(ring_hosts)} host(s); pass --host-rank in 0..{len(ring_hosts) - 1}.")
-    elif host_rank is not None:
-        raise click.UsageError("--host-rank requires --host-ring.")
+    validate_host_ring(host_ring, host_rank, ring_bind=ring_bind, ring_timeout=ring_timeout)
     is_dp_procs = spmd_mesh is None and len(chip_ids) > 1
 
     argv = ["--out", str(out_dir),
@@ -283,6 +308,10 @@ def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, 
         os.environ.setdefault("TT_VISIBLE_DEVICES", "0")
     if host_ring is not None:
         argv += ["--host-ring", host_ring, "--host-rank", str(host_rank)]
+        if ring_bind:
+            argv += ["--ring-bind", ring_bind]
+        if ring_timeout is not None:
+            argv += ["--ring-timeout", str(float(ring_timeout))]
     if cond_spec is not None:
         argv += ["--cond-spec", cond_spec]
     if tokens:

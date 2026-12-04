@@ -31,6 +31,9 @@ from .mesh_dp import (
     assert_mesh_consensus,
     mesh_shape,
     mesh_world,
+    put_replicated,
+    put_sharded_2d,
+    read_axis0_shards,
     read_axis0_vectors,
     read_rep0,
     stack_batches,
@@ -880,6 +883,50 @@ class SPMDZero1Step:
                 ttnn.deallocate(g_b)
         return True
 
+    def _xhost_reduce_replicated(
+        self,
+        grads: Mapping[str, object],
+        keys: Sequence[str],
+        host_ring,
+        *,
+        orig_grads: Mapping[str, object] = (),
+        buckets: int = 4,
+    ) -> Dict[str, object]:
+        """All-reduce replicated MeshDevice gradients across ``host_ring`` in deterministic key order.
+
+        Keys missing from ``grads`` (or ``None``) are zero-filled before reduction so every host
+        exchanges identical byte lengths even when a parameter had no local gradient on one Galaxy.
+        """
+        import numpy as np
+        import torch
+        import ttnn
+        from .device_optim import _safe_dealloc
+        from .xhost import AsyncRingReducer, reduce_named_arrays
+
+        if not keys or host_ring is None or host_ring.world <= 1:
+            return dict(grads)
+        opt = self.base_opt
+        orig = orig_grads if isinstance(orig_grads, Mapping) else {}
+        host_arrs: Dict[str, Optional[np.ndarray]] = {}
+        shapes: Dict[str, tuple[int, ...]] = {}
+        for nm in keys:
+            shapes[nm] = tuple(int(d) for d in opt.shapes[nm])
+            g = grads.get(nm)
+            if g is not None:
+                host_arrs[nm] = read_rep0(g, self.device).detach().to(torch.float32).contiguous().numpy()
+            else:
+                host_arrs[nm] = None
+        n_b = buckets if isinstance(host_ring, AsyncRingReducer) else 1
+        reduced = reduce_named_arrays(host_ring, host_arrs, shapes, keys=keys, buckets=n_b)
+        out = dict(grads)
+        for nm in keys:
+            old = out.get(nm)
+            t_cpu = torch.from_numpy(reduced[nm])
+            out[nm] = put_replicated(t_cpu, self.device, dtype=ttnn.float32)
+            if old is not None and old is not orig.get(nm):
+                _safe_dealloc(old)
+        return out
+
     def step(
         self,
         dev_grads: Mapping[str, object],
@@ -891,6 +938,7 @@ class SPMDZero1Step:
         in_place_masters: bool = False,
         free_skip: Optional[set] = None,
         tracer=None,
+        host_ring=None,
     ) -> dict:
         """Run one synchronized SPMD optimizer step on ``MeshDevice``."""
         import time as _time
@@ -900,16 +948,27 @@ class SPMDZero1Step:
 
         if not self.use_zero1_muon:
             sync_s = 0.0
+            xhost_sync_s = 0.0
+            use_xh = host_ring is not None and host_ring.world > 1 and not skip_reduce_for_broken_arm
             if skip_reduce_for_broken_arm:
                 rfn = None
-            elif profile_sync:
+            elif profile_sync or use_xh:
                 def rfn(g):
-                    nonlocal sync_s
-                    ttnn.synchronize_device(self.device)
-                    _ts0 = _time.time()
+                    nonlocal sync_s, xhost_sync_s
+                    if profile_sync:
+                        ttnn.synchronize_device(self.device)
+                        _ts0 = _time.time()
                     out = self.reducer(g)
-                    ttnn.synchronize_device(self.device)
-                    sync_s += _time.time() - _ts0
+                    if profile_sync:
+                        ttnn.synchronize_device(self.device)
+                        sync_s += _time.time() - _ts0
+                    if use_xh:
+                        ttnn.synchronize_device(self.device)
+                        _xh0 = _time.time()
+                        all_keys = sorted(self.base_opt.shapes)
+                        out = self._xhost_reduce_replicated(out, all_keys, host_ring, orig_grads=g)
+                        ttnn.synchronize_device(self.device)
+                        xhost_sync_s += _time.time() - _xh0
                     return out
             else:
                 rfn = self.reducer
@@ -921,6 +980,8 @@ class SPMDZero1Step:
             info = self.base_opt.step(dev_grads, **step_kw)
             if profile_sync:
                 info["sync_s"] = round(sync_s, 5)
+            if use_xh:
+                info["xhost_sync_s"] = round(xhost_sync_s, 5)
             return info
 
         import numpy as np
@@ -937,6 +998,7 @@ class SPMDZero1Step:
         dis = set(disabled)
         sh_names = self.muon_plan.sharded_names
         sync_s = 0.0
+        xhost_sync_s = 0.0
 
         # 1. Phase A: RS_2D -> AG_ax1 for sharded Muon + exact 2D all-reduce for remaining params.
         if profile_sync:
@@ -972,7 +1034,76 @@ class SPMDZero1Step:
                 dev_grads, self.device, disabled=dis
             )
             rem_in = {nm: g for nm, g in dev_grads.items() if nm not in sh_names}
-            rem_grads = self.reducer(rem_in)
+            use_xh = host_ring is not None and host_ring.world > 1
+            xhost_sync_s = 0.0
+            if use_xh:
+                import torch as _torch
+                from .xhost import AsyncRingReducer
+                ttnn.synchronize_device(self.device)
+                _xh0 = _time.time()
+                _ordered_slots_xh = [slot for wg in self.muon_plan.width_groups for slot in wg.buckets]
+                if isinstance(host_ring, AsyncRingReducer):
+                    # Overlap cross-Galaxy TCP reduction of sharded Muon buckets (~90% of bytes)
+                    # with intra-Galaxy CCL reduction of the remaining Adam/head/glue/cond params.
+                    for _si, _slot in enumerate(_ordered_slots_xh):
+                        _arr_sh = read_axis0_shards(grad_shards[_slot.shape], self.mshape, self.device)
+                        host_ring.submit(f"spmd_sh:{_si}", _arr_sh)
+                    rem_grads = self.reducer(rem_in)
+                    ttnn.synchronize_device(self.device)
+                    _rem_keys = sorted(nm for nm in opt.shapes if nm not in sh_names)
+                    _rem_arrs = []
+                    _rem_shapes = []
+                    for _nm in _rem_keys:
+                        _shp = tuple(int(d) for d in opt.shapes[_nm])
+                        _rem_shapes.append(_shp)
+                        _g = rem_grads.get(_nm)
+                        if _g is not None:
+                            _rem_arrs.append(read_rep0(_g, self.device).detach().to(_torch.float32).contiguous().numpy().ravel())
+                        else:
+                            _rem_arrs.append(np.zeros(int(math.prod(_shp)), dtype=np.float32))
+                    if _rem_keys:
+                        host_ring.submit("spmd_rem", np.concatenate(_rem_arrs) if len(_rem_arrs) > 1 else _rem_arrs[0].copy())
+                    for _si, _slot in enumerate(_ordered_slots_xh):
+                        _out_sh = host_ring.wait(f"spmd_sh:{_si}")
+                        _old_sh = grad_shards[_slot.shape]
+                        grad_shards[_slot.shape] = put_sharded_2d(
+                            _torch.from_numpy(_out_sh), self.device,
+                            shape_2d=self.mshape, dims=(0, None), dtype=ttnn.float32,
+                        )
+                        _safe_dealloc(_old_sh)
+                    if _rem_keys:
+                        _flat_rem = host_ring.wait("spmd_rem")
+                        _off = 0
+                        for _nm, _shp in zip(_rem_keys, _rem_shapes):
+                            _sz = int(math.prod(_shp))
+                            _old_r = rem_grads.get(_nm)
+                            rem_grads[_nm] = put_replicated(
+                                _torch.from_numpy(_flat_rem[_off:_off + _sz].reshape(_shp).copy()),
+                                self.device, dtype=ttnn.float32,
+                            )
+                            if _old_r is not None and _old_r is not dev_grads.get(_nm):
+                                _safe_dealloc(_old_r)
+                            _off += _sz
+                else:
+                    rem_grads = self.reducer(rem_in)
+                    ttnn.synchronize_device(self.device)
+                    for _slot in _ordered_slots_xh:
+                        _arr_sh = read_axis0_shards(grad_shards[_slot.shape], self.mshape, self.device)
+                        _out_sh = host_ring.allreduce_sum(_arr_sh)
+                        _old_sh = grad_shards[_slot.shape]
+                        grad_shards[_slot.shape] = put_sharded_2d(
+                            _torch.from_numpy(_out_sh), self.device,
+                            shape_2d=self.mshape, dims=(0, None), dtype=ttnn.float32,
+                        )
+                        _safe_dealloc(_old_sh)
+                    _rem_keys = sorted(nm for nm in opt.shapes if nm not in sh_names)
+                    rem_grads = self._xhost_reduce_replicated(
+                        rem_grads, _rem_keys, host_ring, orig_grads=dev_grads, buckets=1,
+                    )
+                ttnn.synchronize_device(self.device)
+                xhost_sync_s = _time.time() - _xh0
+            else:
+                rem_grads = self.reducer(rem_in)
         if profile_sync:
             ttnn.synchronize_device(self.device)
             sync_s += _time.time() - _ts0
@@ -1012,7 +1143,7 @@ class SPMDZero1Step:
                     if idx >= slot.k:
                         continue
                     nm = slot.names[idx]
-                    if nm in dis or dev_grads.get(nm) is None:
+                    if nm in dis or (dev_grads.get(nm) is None and (host_ring is None or host_ring.world <= 1 or skip_reduce_for_broken_arm)):
                         dead.add(nm)
                     else:
                         p_sq = float(vec[slot_off + j])
@@ -1273,7 +1404,7 @@ class SPMDZero1Step:
 
         if not skip_reduce_for_broken_arm:
             for nm, g in rem_grads.items():
-                if g is not None and nm not in self.replicated_names and g is not dev_grads.get(nm):
+                if g is not None and g is not dev_grads.get(nm):
                     _safe_dealloc(g)
         if free_grads:
             for nm, g in dev_grads.items():
@@ -1293,6 +1424,8 @@ class SPMDZero1Step:
         }
         if profile_sync:
             out["sync_s"] = round(sync_s, 5)
+        if host_ring is not None and host_ring.world > 1 and not skip_reduce_for_broken_arm:
+            out["xhost_sync_s"] = round(xhost_sync_s, 5)
         return out
 
     def host_master(self) -> Dict[str, "np.ndarray"]:
