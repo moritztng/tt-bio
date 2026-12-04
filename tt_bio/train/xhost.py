@@ -259,6 +259,7 @@ def local_clean(spec) -> None:
 
 _RING_HDR = struct.Struct("!IIQ")  # (seq, chunk_idx, nbytes)
 _SOCK_BUF = 16 * 1024 * 1024       # 16 MiB SO_SNDBUF / SO_RCVBUF for 100GbE / RoCE LANs
+_SEND_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB slices so PEP 475 sendall timeout tracks progress
 
 
 def parse_host_ring(spec: str) -> list[tuple[str, int]]:
@@ -305,6 +306,23 @@ def _tune_socket(sock: socket.socket, timeout: float) -> None:
     sock.settimeout(timeout)
 
 
+def _send_all_chunked(sock: socket.socket, buf: memoryview,
+                      chunk_bytes: int = _SEND_CHUNK_BYTES) -> None:
+    """Send ``buf`` in bounded slices so ``sock.settimeout`` acts as a per-chunk progress timer.
+
+    Under CPython PEP 475, a single ``sock.sendall(huge_buf)`` enforces ``sock.gettimeout()``
+    as a total deadline across the entire buffer, causing large gradient buckets on slow links
+    to time out even while transferring steadily.
+    """
+    step = max(1, int(chunk_bytes))
+    n = len(buf)
+    off = 0
+    while off < n:
+        end = min(off + step, n)
+        sock.sendall(buf[off:end])
+        off = end
+
+
 def _recv_exact(sock: socket.socket, buf: memoryview) -> None:
     view = buf
     while len(view):
@@ -328,8 +346,9 @@ class TcpRingAllReduce:
     """
 
     def __init__(self, rank: int, hosts: Sequence[tuple[str, int]], *,
-                 timeout: float = 120.0, connect_timeout: float = 60.0,
-                 bind_addr: Optional[str] = None):
+                 timeout: float = 300.0, connect_timeout: float = 60.0,
+                 bind_addr: Optional[str] = None,
+                 send_chunk_bytes: int = _SEND_CHUNK_BYTES):
         self.world = len(hosts)
         if not (0 <= rank < self.world):
             raise ValueError(f"rank {rank} outside world {self.world}")
@@ -337,6 +356,7 @@ class TcpRingAllReduce:
         self.hosts = [(str(h), int(p)) for h, p in hosts]
         self.timeout = float(timeout)
         self.bind_addr = bind_addr
+        self._send_chunk_bytes = max(1, int(send_chunk_bytes))
         self.bound_endpoint: Optional[tuple[str, int]] = None
         self.bytes_sent = 0
         self.bytes_recv = 0
@@ -441,7 +461,7 @@ class TcpRingAllReduce:
             try:
                 self._send_sock.sendall(hdr)
                 if len(send_bytes):
-                    self._send_sock.sendall(send_bytes)
+                    _send_all_chunked(self._send_sock, send_bytes, self._send_chunk_bytes)
             except BaseException as e:
                 send_err[0] = e
 

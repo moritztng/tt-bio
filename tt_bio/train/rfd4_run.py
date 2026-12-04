@@ -582,8 +582,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="multi-Galaxy TCP ring endpoints: 'host0:port0,host1:port1,...' (use with --host-rank)")
     ap.add_argument("--host-rank", type=int, default=-1,
                     help="this host's 0-based rank in --host-ring (0..H-1)")
-    ap.add_argument("--ring-timeout", type=float, default=120.0,
-                    help="per-step TCP ring timeout in seconds (default: 120)")
+    ap.add_argument("--ring-timeout", type=float, default=300.0,
+                    help="per-chunk TCP ring I/O timeout in seconds (default: 300)")
     ap.add_argument("--ring-bind", default="",
                     help="optional local bind address for --host-ring (e.g. 0.0.0.0:29500 or 0.0.0.0)")
     ap.add_argument("--ring-async", dest="ring_async", action="store_true", default=True,

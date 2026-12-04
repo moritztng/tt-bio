@@ -191,8 +191,9 @@ def resolve_execution(*, chip_ids, chips_typed: bool = False,
 
 
 def validate_host_ring(host_ring: Optional[str], host_rank: Optional[int],
-                       ring_bind: Optional[str] = None) -> Optional[list[tuple[str, int]]]:
-    """Validate ``--host-ring`` / ``--host-rank`` / ``--ring-bind`` before opening devices."""
+                       ring_bind: Optional[str] = None,
+                       ring_timeout: Optional[float] = None) -> Optional[list[tuple[str, int]]]:
+    """Validate ``--host-ring`` / ``--host-rank`` / ``--ring-bind`` / ``--ring-timeout`` before opening devices."""
     if host_ring is not None:
         from .xhost import parse_bind_addr, parse_host_ring
         try:
@@ -207,11 +208,15 @@ def validate_host_ring(host_ring: Optional[str], host_rank: Optional[int],
                 parse_bind_addr(ring_bind, ring_hosts[host_rank][1])
             except ValueError as e:
                 raise click.BadParameter(str(e), param_hint="--ring-bind") from e
+        if ring_timeout is not None and float(ring_timeout) <= 0:
+            raise click.BadParameter("must be > 0", param_hint="--ring-timeout")
         return ring_hosts
     if host_rank is not None:
         raise click.UsageError("--host-rank requires --host-ring.")
     if ring_bind is not None:
         raise click.UsageError("--ring-bind requires --host-ring.")
+    if ring_timeout is not None:
+        raise click.UsageError("--ring-timeout requires --host-ring.")
     return None
 
 
@@ -236,6 +241,7 @@ def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, 
                status, resident: Optional[bool] = None, optimizer: Optional[str] = None,
                mesh: Optional[str] = None, host_ring: Optional[str] = None,
                host_rank: Optional[int] = None, ring_bind: Optional[str] = None,
+               ring_timeout: Optional[float] = None,
                cond_spec: Optional[str] = None,
                data_loader: Optional[str] = None,
                lr: Optional[float] = None,
@@ -262,7 +268,7 @@ def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, 
     chip_ids, opt, use_resident, spmd_mesh = resolve_execution(
         chip_ids=chip_ids, chips_typed=len(chip_ids) > 1,
         resident=resident, optimizer=optimizer, mesh=mesh, topology=topology)
-    validate_host_ring(host_ring, host_rank, ring_bind=ring_bind)
+    validate_host_ring(host_ring, host_rank, ring_bind=ring_bind, ring_timeout=ring_timeout)
     is_dp_procs = spmd_mesh is None and len(chip_ids) > 1
 
     argv = ["--out", str(out_dir),
@@ -304,6 +310,8 @@ def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, 
         argv += ["--host-ring", host_ring, "--host-rank", str(host_rank)]
         if ring_bind:
             argv += ["--ring-bind", ring_bind]
+        if ring_timeout is not None:
+            argv += ["--ring-timeout", str(float(ring_timeout))]
     if cond_spec is not None:
         argv += ["--cond-spec", cond_spec]
     if tokens:

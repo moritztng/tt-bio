@@ -507,3 +507,62 @@ def test_multihost_fault_tolerant_checkpoint_and_resume_bit_exact(tmp_path):
     assert ckpt_path is not None and ckpt_path.exists()
     resumed_digest, _ = run_world(range(2, 4), tmp_path / "split", resume_path=ckpt_path)
     assert resumed_digest == unbroken_digest
+
+
+def test_send_all_chunked_splits_large_buffers_and_preserves_bytes():
+    """_send_all_chunked splits large payloads into bounded slices so PEP 475 timeouts track progress."""
+    from tt_bio.train.xhost import TcpRingAllReduce, _send_all_chunked
+
+    sent_chunks: list[bytes] = []
+
+    class _FakeSock:
+        def sendall(self, data):
+            b = bytes(data)
+            sent_chunks.append(b)
+
+    payload = bytes(range(256)) * 50  # 12800 bytes
+    _send_all_chunked(_FakeSock(), memoryview(payload), chunk_bytes=4096)
+    assert [len(c) for c in sent_chunks] == [4096, 4096, 4096, 512]
+    assert b"".join(sent_chunks) == payload
+
+    # End-to-end 2-rank TCP ring with small send_chunk_bytes exercises multi-chunk wire framing.
+    ports = _free_ports(2)
+    hosts = [("127.0.0.1", p) for p in ports]
+    arrs = [
+        np.arange(10_000, dtype=np.float32) * 0.25,
+        np.arange(10_000, dtype=np.float32) * -0.75 + 3.0,
+    ]
+    out: dict[int, np.ndarray] = {}
+    errs: list[BaseException] = []
+
+    def worker(rank: int):
+        ring = TcpRingAllReduce(rank, hosts, timeout=15.0, connect_timeout=15.0,
+                                send_chunk_bytes=4096)
+        try:
+            out[rank] = ring.allreduce_sum(arrs[rank])
+        except BaseException as e:
+            errs.append(e)
+        finally:
+            ring.close()
+
+    ts = [threading.Thread(target=worker, args=(r,)) for r in (0, 1)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=20.0)
+        assert not t.is_alive()
+    assert not errs
+    np.testing.assert_array_equal(out[0], out[1])
+    np.testing.assert_allclose(out[0], arrs[0] + arrs[1], rtol=0, atol=0)
+
+
+def test_validate_host_ring_timeout():
+    """--ring-timeout requires --host-ring and must be positive."""
+    import click
+    from tt_bio.train.rfd4_tier0 import validate_host_ring
+
+    assert validate_host_ring("127.0.0.1:29500,127.0.0.1:29501", 0, ring_timeout=300.0)
+    with pytest.raises(click.BadParameter):
+        validate_host_ring("127.0.0.1:29500,127.0.0.1:29501", 0, ring_timeout=0.0)
+    with pytest.raises(click.UsageError):
+        validate_host_ring(None, None, ring_timeout=300.0)
