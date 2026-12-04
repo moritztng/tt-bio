@@ -171,7 +171,8 @@ def can_offload_cond_init(glue) -> bool:
             return False
         if len(cf.feat_creators) < 2:
             return False
-        if type(cf.feat_creators[-1]).__name__ != "RecycleRemainingBatchFeat":
+        rem_cnt = sum(1 for fc in cf.feat_creators if type(fc).__name__ == "RecycleRemainingBatchFeat")
+        if rem_cnt != 1:
             return False
         for tr in (t1, t2):
             if getattr(tr, "use_layer_norm", False):
@@ -215,9 +216,19 @@ class _OneFactorySplit:
     def __init__(self, factory, *, exclude_last_recycle: bool = False):
         self.factory = factory
         self.exclude_last_recycle = bool(exclude_last_recycle)
-        self.creators = list(factory.feat_creators[:-1] if exclude_last_recycle else factory.feat_creators)
-        self.rem_creator = factory.feat_creators[-1] if exclude_last_recycle else None
+        self.all_creators = list(factory.feat_creators)
+        self.rem_creator = None
+        if self.exclude_last_recycle:
+            for fc in self.all_creators:
+                if type(fc).__name__ == "RecycleRemainingBatchFeat":
+                    self.rem_creator = fc
+                    break
+            if self.rem_creator is None and self.all_creators:
+                self.rem_creator = self.all_creators[-1]
+        self.creators = [fc for fc in self.all_creators if fc is not self.rem_creator]
         self.total_dim: int = 0
+        self.rem_col0: int = 0
+        self.rem_dim: int = 0
         self.static_specs: list[Tuple[Any, int, int]] = []   # (fc, col0, col1)
         self.dynamic_specs: list[Tuple[Any, int, int]] = []  # (fc, col0, col1)
         self.dynamic_cols: list[int] = []
@@ -229,7 +240,13 @@ class _OneFactorySplit:
         n = int(sample_batch["padding_mask"].shape[-1])
         col = 0
         with torch.no_grad():
-            for fc in self.creators:
+            for fc in self.all_creators:
+                if fc is self.rem_creator:
+                    w = int(fc.get_dim()) if hasattr(fc, "get_dim") else int(fc.dim)
+                    self.rem_col0 = col
+                    self.rem_dim = w
+                    col += w
+                    continue
                 out = _fc_expand(fc(sample_batch), n)
                 w = int(out.shape[-1])
                 has_params = any(p.requires_grad for p in fc.parameters()) or (len(list(fc.parameters())) > 0)
@@ -660,7 +677,16 @@ def cand_conds_and_s0_device(
     ir = glue.init_repr_factory
     t1 = glue.transition_c_1
     t2 = glue.transition_c_2
-    rem_creator = cf.feat_creators[-1]
+    rem_idx = next(
+        (i for i, fc in enumerate(cf.feat_creators) if type(fc).__name__ == "RecycleRemainingBatchFeat"),
+        len(cf.feat_creators) - 1,
+    )
+    rem_creator = cf.feat_creators[rem_idx]
+    rem_dim = int(rem_creator.get_dim()) if hasattr(rem_creator, "get_dim") else int(rem_creator.dim)
+    rem_col0 = 0
+    if factory_split is not None:
+        factory_split.ensure_probed(rank_bts[0])
+        rem_col0 = factory_split.cf.rem_col0
 
     cf_full_dim = int(cf.linear_out.weight.shape[1])
     cf_pad_dim = ((cf_full_dim + 31) // 32) * 32
@@ -708,12 +734,19 @@ def cand_conds_and_s0_device(
         else:
             cf_base_h = _eval_dynamic_only(factory_split.cf, rank_bts, prefetched.cf_static, pool=pool, inplace=True)
     else:
-        base_creators = list(cf.feat_creators[:-1])
         ir_creators = list(ir.feat_creators)
 
         def _extract_rank(b: Mapping[str, Any]):
             with torch.no_grad():
-                cf_b = _eval_factory_feats(cf, b, base_creators).to(torch.float32)
+                n_b = int(b["padding_mask"].shape[-1])
+                b_sz = int(b["padding_mask"].shape[0])
+                parts = []
+                for idx_fc, fc in enumerate(cf.feat_creators):
+                    if idx_fc == rem_idx:
+                        parts.append(torch.zeros((b_sz, n_b, rem_dim), dtype=torch.float32))
+                    else:
+                        parts.append(_fc_expand(fc(b), n_b).to(torch.float32))
+                cf_b = cf.apply_padding_mask(torch.cat(parts, dim=-1), b["padding_mask"]).to(torch.float32)
                 ir_b = _eval_factory_feats(ir, b, ir_creators).to(torch.float32)
                 return cf_b, ir_b
 
@@ -725,8 +758,11 @@ def cand_conds_and_s0_device(
         cf_base_h = torch.cat([x[0] for x in extracted], dim=0)
         ir_feat_h = torch.cat([x[1] for x in extracted], dim=0)
         base_dim = int(cf_base_h.shape[-1])
+        if factory_split is None:
+            with torch.no_grad():
+                n0 = int(rank_bts[0]["padding_mask"].shape[-1])
+                rem_col0 = sum(int(_fc_expand(fc(rank_bts[0]), n0).shape[-1]) for fc in cf.feat_creators[:rem_idx])
 
-    rem_dim = cf_full_dim - base_dim
     ir_feat_pad = _pad_last_32(ir_feat_h)
 
     cfg = ag.precise_config()
@@ -802,7 +838,7 @@ def cand_conds_and_s0_device(
                 for ui, key in enumerate(uniq_keys):
                     if key is not None and rem_dim > 0:
                         rv = rem_creator({**dummy_b, "recycle_remaining": key}).to(torch.float32).reshape(1, 1, rem_dim)
-                        cf_u_h[:, ui, :, base_dim:base_dim + rem_dim] = rv * ones_all
+                        cf_u_h[:, ui, :, rem_col0:rem_col0 + rem_dim] = rv * ones_all
             cf_u_flat = cf_u_h.reshape(world * u_cnt * k_local, 1, cf_pad_dim).contiguous()
             cf_u_tt = put_sharded(cf_u_flat, device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
             c0_u = _exact_f32_mm(cf_u_tt, w_cf_tt, transpose_b=True, cfg=cfg)
@@ -917,7 +953,7 @@ def cand_conds_and_s0_device(
                     with torch.no_grad():
                         rv = rem_creator({**dummy_b, "recycle_remaining": key}).to(torch.float32).reshape(rem_dim)
                         e_rem = torch.zeros((1, 1, cf_pad_dim), dtype=torch.float32)
-                        e_rem[0, 0, base_dim:base_dim + rem_dim] = rv
+                        e_rem[0, 0, rem_col0:rem_col0 + rem_dim] = rv
                     e_rem_tt = _put_replicated_f32(e_rem, device)
                     bias_tt = _exact_f32_mm(e_rem_tt, w_cf_tt, transpose_b=True, cfg=cfg)
                     ttnn.deallocate(e_rem_tt)
@@ -1407,18 +1443,18 @@ class DeviceWinnerGlue:
             for feat, c0, c1 in cf_parts:
                 cf_buf[:, :, c0:c1] = feat.detach()
 
-            # Fill recycle_remaining column(s) at [base_dim : base_dim + rem_dim].
-            base_dim = self.split.cf.total_dim
-            rem_dim = self._cf_orig_in - base_dim
+            # Fill recycle_remaining column(s) at [rem_col0 : rem_col0 + rem_dim].
+            rem_col0 = self.split.cf.rem_col0
+            rem_dim = self.split.cf.rem_dim
             if rem_dim > 0:
                 if recycle_remaining is not None:
                     rem_creator = self.split.cf.rem_creator
                     rv = rem_creator({**stacked_bw, "recycle_remaining": recycle_remaining}).to(torch.float32)
                     rv = _fc_expand(rv, n_tok)
                     rv = self.glue.cond_factory.apply_padding_mask(rv, mask)
-                    cf_buf[:, :, base_dim:base_dim + rem_dim] = rv
+                    cf_buf[:, :, rem_col0:rem_col0 + rem_dim] = rv
                 else:
-                    cf_buf[:, :, base_dim:base_dim + rem_dim] = 0.0
+                    cf_buf[:, :, rem_col0:rem_col0 + rem_dim] = 0.0
 
         with ag.no_grad():
             ir_tt = put_sharded(ir_pad, self.device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)

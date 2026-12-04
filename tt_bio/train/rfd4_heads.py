@@ -503,7 +503,12 @@ def device_winner_loss_spmd(
     if seq_all is not None:
         ok_all["sequence_logits"] = seq_all
     bw_np_all = _small_npy_dict(stacked_bw)
-    per = RO.terms(bw_np_all, ok_all, sequence_weight=1.0, signed_volume_weight=1.0)
+    per = RO.terms(
+        bw_np_all,
+        ok_all,
+        sequence_weight=1.0,
+        signed_volume_weight=1.0 if float(w.get("signed_volume", 0.0)) > 0.0 else 0.0,
+    )
 
     seeds_all: dict[str, np.ndarray] = {}
     totals_non_ins = np.zeros(world, dtype=np.float64)
