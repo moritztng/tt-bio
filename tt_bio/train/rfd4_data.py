@@ -1,28 +1,51 @@
-"""The RFD4-Proteina training batch: upstream's crops, loaded with numpy alone.
+"""The RFD4-Proteina training batch: live PyTorch DataLoader bridge, frozen AE encode, and .npz replay.
 
-`perf/r4t/build_fixture.py` runs upstream's own pipeline (`build_design_train_pipeline` at the
-release pretraining settings: crop 256, spatial crops, random rotation, the three loss-weight
-predicates, centroid conditioning) over upstream's published `test_dataset` and collates with
-upstream's `collate_batch` at ``fixed_dimensions={I: 256}``. What it writes is the fixture this
-module reads: the arrays the objective and the network actually consume, and nothing else, so
-the tests need neither upstream nor atomworks nor 2 TB of PDB.
+Supports two input modes through one contract:
 
-The clean sample is two modalities. ``bb_ca`` is the fixture's own geometry -- upstream's
-``coords[:, :, 1, :] / 10``, the CA trace in nm (`proteina.py:745`). ``local_latents`` is the
-frozen autoencoder's ``encode(batch)["z_latent"]``, so it needs the AE: pass ``encode=`` and
-get upstream's target, or pass nothing and get a :class:`KeyError` naming the AE rather than a
-quiet zero. A zero latent is a different training target, not a missing feature, and upstream
-warns and returns zeros only when it has no autoencoder at all.
+1. **Live PyTorch ``DataLoader`` / batch iterator** (:class:`RFD4BatchBridge`, alias
+   :class:`PyTorchBatchAdapter`): accepts any standard PyTorch ``DataLoader`` or Python iterable
+   yielding batch dicts of tensors or numpy arrays. Consumes either precomputed latents
+   (``local_latents`` / ``z_latent``) or raw structure inputs encoded on-the-fly by the frozen RFD4
+   autoencoder (:class:`FrozenAEEncoder`, cached once with ``torch.no_grad()``). Samples noise
+   (``eps``), flow-matching times (``t``), stochastic centering offsets, and recycle depth
+   (``n_recycle``) dynamically from a step-indexed seeded generator (bit-exact across resume).
+2. **Pre-dumped ``.npz`` replay** (:func:`load_batch`, :func:`load`): 100% backward-compatible with
+   upstream parity fixtures (``perf/r4t/loss_parity_reference.py`` and ``rfd4_train_16.npz``).
+
+Zero silent zero-fills: missing required keys, wrong shapes, non-finite values, or missing AE
+encoder / latents raise actionable ``KeyError`` or ``ValueError`` messages naming the exact key,
+expected shape, and fix.
 """
 
 from __future__ import annotations
 
+import importlib
+import json
+import time
+from collections import deque
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-__all__ = ["FIXTURE", "FIXTURE_KEYS", "LATENT_PLACEHOLDER", "load", "clean_samples", "load_batch"]
+__all__ = [
+    "FIXTURE",
+    "FIXTURE_KEYS",
+    "LATENT_PLACEHOLDER",
+    "REQUIRED_BATCH_KEYS",
+    "AE_ENCODER_KEYS",
+    "load",
+    "clean_samples",
+    "load_batch",
+    "validate_raw_batch",
+    "validate_loader_spec",
+    "load_dataloader_factory",
+    "FrozenAEEncoder",
+    "RFD4BatchBridge",
+    "PyTorchBatchAdapter",
+    "MetricsLogger",
+]
 
 #: Shipped with the package; see `perf/r4t/build_fixture.py` for how it was built.
 FIXTURE = Path(__file__).with_name("fixtures") / "rfd4_train_16.npz"
@@ -38,6 +61,27 @@ FIXTURE_KEYS = (
 
 #: The release autoencoder's latent width (`hero_pretrain.yaml` -> AE checkpoint, 32).
 LATENT_PLACEHOLDER = 32
+
+#: Required per-example keys and their trailing shapes after `(B, N)`.
+REQUIRED_BATCH_KEYS: Dict[str, Tuple[int, ...]] = {
+    "padding_mask": (),
+    "is_in_context_conditioning": (),
+    "supports_local_latent": (),
+    "is_resolved_mask": (),
+    "molecule_iid": (),
+    "chain_iid": (),
+    "residue_type": (),
+    "token_type": (),
+    "tetrahedral_vertices": (4,),
+}
+
+#: Extra keys required when running the frozen RFD4 autoencoder `encode()` on-the-fly.
+AE_ENCODER_KEYS: Dict[str, Tuple[int, ...]] = {
+    "atom37_mask": (37,),
+    "incident_bond_type_counts": (37, 10),
+    "ground_truth_element": (37,),
+    "charge": (37,),
+}
 
 
 def load(path=FIXTURE) -> dict:
@@ -113,3 +157,722 @@ def load_batch(path, dtype=None):
     recorded = {k[4:]: z[k] for k in z.files if k.startswith("out/")}
     losses = {k[5:]: z[k] for k in z.files if k.startswith("loss/")}
     return batch, meta, recorded, losses
+
+
+# ------------------------------------------------------------------ live PyTorch DataLoader bridge
+
+
+def _shape_of(v: Any) -> Tuple[int, ...]:
+    if hasattr(v, "shape"):
+        return tuple(int(d) for d in v.shape)
+    return tuple(int(d) for d in np.asarray(v).shape)
+
+
+def _is_floating(v: Any) -> bool:
+    if hasattr(v, "is_floating_point"):
+        return bool(v.is_floating_point())
+    return bool(np.issubdtype(np.asarray(v).dtype, np.floating))
+
+
+def _all_finite(v: Any) -> bool:
+    if hasattr(v, "isfinite"):
+        return bool(v.isfinite().all())
+    return bool(np.isfinite(np.asarray(v)).all())
+
+
+def _to_torch_tree(obj: Any):
+    """Recursively convert numpy arrays in a batch dict to torch tensors (zero-copy when possible)."""
+    import torch
+
+    if isinstance(obj, Mapping):
+        return {k: _to_torch_tree(v) for k, v in obj.items()}
+    if torch.is_tensor(obj):
+        return obj
+    if isinstance(obj, np.ndarray):
+        return torch.as_tensor(obj)
+    return obj
+
+
+def _slice_tree(obj: Any, idx: int, batch_size: int):
+    """Extract example ``idx`` as a leading-dim-1 slice across nested batch dicts."""
+    import torch
+
+    if isinstance(obj, Mapping):
+        return {k: _slice_tree(v, idx, batch_size) for k, v in obj.items()}
+    if torch.is_tensor(obj) and obj.ndim >= 1 and int(obj.shape[0]) == batch_size:
+        return obj[idx:idx + 1]
+    if isinstance(obj, np.ndarray) and obj.ndim >= 1 and int(obj.shape[0]) == batch_size:
+        return obj[idx:idx + 1]
+    if isinstance(obj, (list, tuple)) and len(obj) == batch_size:
+        return [obj[idx]]
+    return obj
+
+
+def _repeat_tree(obj: Any, k: int):
+    """Repeat a leading-dim-1 batch dict ``k`` times along dim 0 for exploration candidates."""
+    import torch
+
+    if isinstance(obj, Mapping):
+        return {key: _repeat_tree(val, k) for key, val in obj.items()}
+    if torch.is_tensor(obj) and obj.ndim >= 1 and int(obj.shape[0]) == 1:
+        reps = (k,) + (1,) * (obj.ndim - 1)
+        return obj.repeat(*reps).contiguous()
+    if isinstance(obj, np.ndarray) and obj.ndim >= 1 and int(obj.shape[0]) == 1:
+        reps = (k,) + (1,) * (obj.ndim - 1)
+        return np.tile(obj, reps)
+    return obj
+
+
+def _extract_precomputed_latents(batch: Mapping[str, Any]):
+    """Return ``(source_name, tensor)`` if precomputed latents are present, else ``(None, None)``."""
+    x1 = batch.get("x_1")
+    if isinstance(x1, Mapping) and "local_latents" in x1 and x1["local_latents"] is not None:
+        return "x_1['local_latents']", x1["local_latents"]
+    for key in ("local_latents", "z_latent"):
+        if key in batch and batch[key] is not None:
+            return key, batch[key]
+    return None, None
+
+
+def validate_raw_batch(
+    batch: Mapping[str, Any],
+    *,
+    require_ae_inputs: bool = False,
+    latent_dim: int = LATENT_PLACEHOLDER,
+) -> Tuple[int, int]:
+    """Strictly validate a live RFD4 training batch dict. Zero silent zero-fills.
+
+    Returns ``(B, N)`` (batch size, token length). Raises ``KeyError`` with the exact missing key
+    and fix, or ``ValueError`` with the exact actual vs expected shape/dtype.
+    """
+    if not isinstance(batch, Mapping):
+        raise TypeError(
+            f"RFD4 training batch must be a dict/Mapping of tensors or arrays, got {type(batch).__name__}. "
+            f"Ensure your DataLoader collate_fn returns a dict keyed by RFD4 feature names."
+        )
+    if "padding_mask" not in batch or batch["padding_mask"] is None:
+        raise KeyError(
+            "Missing required key 'padding_mask' (expected shape [B, N], bool). "
+            "Include 'padding_mask' in every batch yielded by your DataLoader."
+        )
+    pad_shp = _shape_of(batch["padding_mask"])
+    if len(pad_shp) != 2 or pad_shp[0] < 1 or pad_shp[1] < 1:
+        raise ValueError(
+            f"Key 'padding_mask' has shape {pad_shp}, expected 2-D [B, N] with B >= 1 and N >= 1."
+        )
+    B, N = pad_shp
+
+    for key, tail in REQUIRED_BATCH_KEYS.items():
+        if key not in batch or batch[key] is None:
+            raise KeyError(
+                f"Missing required RFD4 batch key {key!r} (expected shape {(B, N) + tail}). "
+                f"Silent zero-fill is disabled; add {key!r} to your dataset/collate_fn."
+            )
+        got = _shape_of(batch[key])
+        want = (B, N) + tail
+        if got != want:
+            raise ValueError(
+                f"RFD4 batch key {key!r} has shape {got}, expected {want} "
+                f"(derived from padding_mask shape {(B, N)})."
+            )
+
+    # Coordinate source: coords [B, N, 37, 3] (Angstrom), coords_nm [B, N, 37, 3] (nm),
+    # or bb_ca / x_1['bb_ca'] [B, N, 3] (nm).
+    has_coords = batch.get("coords") is not None
+    has_coords_nm = batch.get("coords_nm") is not None
+    has_bb_ca = batch.get("bb_ca") is not None
+    x1 = batch.get("x_1")
+    has_x1_ca = isinstance(x1, Mapping) and x1.get("bb_ca") is not None
+    if not (has_coords or has_coords_nm or has_bb_ca or has_x1_ca):
+        raise KeyError(
+            f"Missing coordinate input: expected one of 'coords' [B, N, 37, 3] (Angstrom), "
+            f"'coords_nm' [B, N, 37, 3] (nm), 'bb_ca' [B, N, 3] (nm), or x_1['bb_ca'] [B, N, 3] "
+            f"(for B={B}, N={N}). Silent zero-fill is disabled."
+        )
+    for cname in ("coords", "coords_nm"):
+        if batch.get(cname) is not None:
+            v = batch[cname]
+            got, want = _shape_of(v), (B, N, 37, 3)
+            if got != want:
+                raise ValueError(f"RFD4 batch key {cname!r} has shape {got}, expected {want}.")
+            if not _is_floating(v):
+                raise ValueError(f"RFD4 batch key {cname!r} must be floating-point, got {getattr(v, 'dtype', type(v))}.")
+            if not _all_finite(v):
+                raise ValueError(f"RFD4 batch key {cname!r} contains NaN or Inf.")
+    if has_bb_ca:
+        v = batch["bb_ca"]
+        got, want = _shape_of(v), (B, N, 3)
+        if got != want:
+            raise ValueError(f"RFD4 batch key 'bb_ca' has shape {got}, expected {want}.")
+        if not _is_floating(v) or not _all_finite(v):
+            raise ValueError("RFD4 batch key 'bb_ca' must be finite floating-point.")
+    if has_x1_ca:
+        v = x1["bb_ca"]
+        got, want = _shape_of(v), (B, N, 3)
+        if got != want:
+            raise ValueError(f"RFD4 batch key x_1['bb_ca'] has shape {got}, expected {want}.")
+        if not _is_floating(v) or not _all_finite(v):
+            raise ValueError("RFD4 batch key x_1['bb_ca'] must be finite floating-point.")
+
+    # Precomputed latents validation if present.
+    lat_name, lat_val = _extract_precomputed_latents(batch)
+    if lat_val is not None:
+        got, want = _shape_of(lat_val), (B, N, int(latent_dim))
+        if got != want:
+            raise ValueError(
+                f"Precomputed latents {lat_name} has shape {got}, expected {want} "
+                f"(latent_dim={latent_dim})."
+            )
+        if not _is_floating(lat_val):
+            raise ValueError(f"Precomputed latents {lat_name} must be floating-point.")
+        if not _all_finite(lat_val):
+            raise ValueError(f"Precomputed latents {lat_name} contains NaN or Inf.")
+
+    # Frozen AE encoder inputs validation when encoding raw structures on-the-fly.
+    if require_ae_inputs:
+        if not (has_coords or has_coords_nm):
+            raise KeyError(
+                f"Frozen AE encode() requires atom37 coordinates: missing 'coords_nm' or 'coords' "
+                f"(expected shape {(B, N, 37, 3)}, float). Provide atom37 coordinates or precomputed "
+                f"'local_latents' [B, N, {latent_dim}]."
+            )
+        for key, tail in AE_ENCODER_KEYS.items():
+            if key not in batch or batch[key] is None:
+                raise KeyError(
+                    f"Frozen AE encode() requires key {key!r} (expected shape {(B, N) + tail}). "
+                    f"Silent zero-fill is disabled; add {key!r} to your batch or pass precomputed 'local_latents'."
+                )
+            got, want = _shape_of(batch[key]), (B, N) + tail
+            if got != want:
+                raise ValueError(
+                    f"Frozen AE input key {key!r} has shape {got}, expected {want}."
+                )
+
+    # Pre-corrupted x_t / t validation if supplied.
+    if "x_t" in batch and batch["x_t"] is not None:
+        xt = batch["x_t"]
+        if not isinstance(xt, Mapping):
+            raise ValueError(f"Key 'x_t' must be a dict with 'bb_ca' and 'local_latents', got {type(xt).__name__}.")
+        for m, dim in (("bb_ca", 3), ("local_latents", int(latent_dim))):
+            if m not in xt or xt[m] is None:
+                raise KeyError(f"Pre-corrupted 'x_t' is missing modality {m!r} (expected shape {(B, N, dim)}).")
+            got, want = _shape_of(xt[m]), (B, N, dim)
+            if got != want:
+                raise ValueError(f"x_t[{m!r}] has shape {got}, expected {want}.")
+            if not _is_floating(xt[m]) or not _all_finite(xt[m]):
+                raise ValueError(f"x_t[{m!r}] must be finite floating-point.")
+    if "t" in batch and batch["t"] is not None:
+        t_map = batch["t"]
+        if not isinstance(t_map, Mapping):
+            raise ValueError(f"Key 't' must be a dict with 'bb_ca' and 'local_latents', got {type(t_map).__name__}.")
+        for m in ("bb_ca", "local_latents"):
+            if m not in t_map or t_map[m] is None:
+                raise KeyError(f"Pre-corrupted 't' is missing modality {m!r} (expected shape {(B,)}).")
+            got, want = _shape_of(t_map[m]), (B,)
+            if got != want:
+                raise ValueError(f"t[{m!r}] has shape {got}, expected {want}.")
+            if not _is_floating(t_map[m]) or not _all_finite(t_map[m]):
+                raise ValueError(f"t[{m!r}] must be finite floating-point.")
+
+    return B, N
+
+
+def validate_loader_spec(spec: str) -> Tuple[str, str]:
+    """Validate a ``module:factory`` CLI spec without importing the module."""
+    text = str(spec).strip()
+    if ":" not in text:
+        raise ValueError(
+            f"--data-loader spec must be 'module:factory' (e.g. 'my_pkg.data:make_loader'), got {spec!r}"
+        )
+    mod_name, attr_name = text.split(":", 1)
+    mod_name, attr_name = mod_name.strip(), attr_name.strip()
+    if not mod_name or not attr_name:
+        raise ValueError(
+            f"--data-loader spec must be 'module:factory' with non-empty module and attribute, got {spec!r}"
+        )
+    return mod_name, attr_name
+
+
+def load_dataloader_factory(spec: str, **kwargs):
+    """Import and invoke a ``module:factory`` spec returning a PyTorch ``DataLoader`` or iterable."""
+    mod_name, attr_name = validate_loader_spec(spec)
+    mod = importlib.import_module(mod_name)
+    obj = getattr(mod, attr_name, None)
+    if obj is None:
+        raise AttributeError(f"Module {mod_name!r} has no attribute {attr_name!r} (from --data-loader {spec!r})")
+    if callable(obj):
+        try:
+            dl = obj(**kwargs) if kwargs else obj()
+        except TypeError:
+            # Zero-arg user factory that ignores optional kwargs.
+            dl = obj()
+    else:
+        dl = obj
+    if not isinstance(dl, Iterable):
+        raise TypeError(
+            f"--data-loader {spec!r} produced {type(dl).__name__}, expected a PyTorch DataLoader or iterable of batch dicts"
+        )
+    return dl
+
+
+class FrozenAEEncoder:
+    """Lazy, single-load cached wrapper around the frozen RFD4 autoencoder ``encode()``.
+
+    Zero redundant reloads: the AE weights are folded/uploaded once on first use and reused for
+    every subsequent batch under ``torch.no_grad()`` (and ``autograd.suspended()`` on TT devices so
+    the frozen AE never touches the training tape).
+
+    ``backend``:
+      * ``"auto"``: use TT device ``RFD4AutoEncoder`` when ``ttnn`` is active on a single chip,
+        otherwise pure-PyTorch ``ae_fold.encode`` on host.
+      * ``"device"``: force TT device ``RFD4AutoEncoder(..., parts=("encoder",))``.
+      * ``"torch"``: force pure-PyTorch ``ae_fold.fold(..., "encoder")`` + ``ae_fold.encode()``.
+    """
+
+    def __init__(
+        self,
+        state_dict: Optional[Mapping[str, Any]] = None,
+        *,
+        checkpoint_path: Optional[str | Path] = None,
+        backend: str = "auto",
+    ):
+        backend = str(backend).strip().lower()
+        if backend not in ("auto", "device", "torch"):
+            raise ValueError(f"FrozenAEEncoder backend must be 'auto', 'device', or 'torch', got {backend!r}")
+        if state_dict is None and checkpoint_path is None:
+            raise ValueError("FrozenAEEncoder requires state_dict or checkpoint_path")
+        self._state_dict = state_dict
+        self._checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
+        self._requested_backend = backend
+        self._active_backend: Optional[str] = None
+        self._encoder: Any = None
+        self._load_count = 0
+
+    @property
+    def load_count(self) -> int:
+        """How many times the AE weights were loaded/folded (must stay <= 1 across a run)."""
+        return self._load_count
+
+    @property
+    def active_backend(self) -> Optional[str]:
+        return self._active_backend
+
+    def _extract_ae_sd(self) -> dict:
+        if self._state_dict is not None:
+            sd = self._state_dict
+        else:
+            from tt_bio.rfd4 import network as N
+            sd, _ = N.load_checkpoint(str(self._checkpoint_path))
+        ae_sub = {k[len("autoencoder."):]: v for k, v in sd.items() if k.startswith("autoencoder.")}
+        if ae_sub:
+            return ae_sub
+        if any(k.startswith("encoder.") for k in sd):
+            return dict(sd)
+        raise KeyError(
+            "Checkpoint state_dict contains no 'autoencoder.*' or 'encoder.*' keys; "
+            "cannot build FrozenAEEncoder. Pass the RFD4 release bundle or AE checkpoint."
+        )
+
+    def _ensure_loaded(self) -> None:
+        if self._encoder is not None:
+            return
+        import torch
+        ae_sd = self._extract_ae_sd()
+        backend = self._requested_backend
+        if backend == "auto":
+            try:
+                import sys
+                if "ttnn" in sys.modules:
+                    from tt_bio import tenstorrent as T
+                    # Only use device AE when a single TT device is already open (not a MeshDevice).
+                    dev = getattr(T, "_DEVICE", None)
+                    backend = "device" if (dev is not None and not hasattr(dev, "get_device_ids")) else "torch"
+                else:
+                    backend = "torch"
+            except Exception:
+                backend = "torch"
+        if backend == "device":
+            import sys
+            from tt_bio.rfd4.autoencoder import RFD4AutoEncoder
+            if "tt_bio.autograd" in sys.modules:
+                from tt_bio import autograd as ag
+                with ag.suspended(), torch.no_grad():
+                    self._encoder = RFD4AutoEncoder(ae_sd, parts=("encoder",))
+            else:
+                with torch.no_grad():
+                    self._encoder = RFD4AutoEncoder(ae_sd, parts=("encoder",))
+        else:
+            from tt_bio.rfd4 import ae_fold as AF
+            with torch.no_grad():
+                self._encoder = AF.fold(ae_sd, "encoder", torch.float32)
+        self._active_backend = backend
+        self._load_count += 1
+
+    def encode(self, batch: Mapping[str, Any], noise=None) -> dict:
+        """Run the frozen AE encoder under ``torch.no_grad()`` and return ``{z_latent, mean, ...}``."""
+        import sys
+        import torch
+
+        self._ensure_loaded()
+        bt = _to_torch_tree(batch)
+        if bt.get("coords_nm") is None and bt.get("coords") is not None:
+            bt = dict(bt)
+            bt["coords_nm"] = bt["coords"].float() / 10.0
+        validate_raw_batch(bt, require_ae_inputs=True)
+
+        with torch.no_grad():
+            if self._active_backend == "device":
+                if "tt_bio.autograd" in sys.modules:
+                    from tt_bio import autograd as ag
+                    with ag.suspended():
+                        return self._encoder.encode(bt, noise=noise)
+                return self._encoder.encode(bt, noise=noise)
+            from tt_bio.rfd4 import ae_fold as AF
+            return AF.encode(self._encoder, bt, noise=noise)
+
+    def __call__(self, batch: Mapping[str, Any], noise=None) -> dict:
+        return self.encode(batch, noise=noise)
+
+
+class RFD4BatchBridge:
+    """Universal PyTorch ``DataLoader`` / batch iterator bridge for RFD4 flow-matching training.
+
+    Accepts any standard PyTorch ``DataLoader`` (or Python iterable/iterator of batch dicts):
+      * Validates every required key and shape strictly (zero silent zero-fills).
+      * Supports both raw structure inputs (runs ``ae_encoder`` under ``torch.no_grad()``) and
+        precomputed latents (``local_latents`` / ``z_latent`` / ``x_1['local_latents']``).
+      * Expands each example to ``exploration_k`` candidates and dynamically samples ``t``,
+        ``eps``, stochastic centering offsets, and ``n_recycle`` from a step-indexed seeded
+        generator (bit-exact across checkpoint/resume via :meth:`advance_to`).
+      * Sets ``strict_feats = True`` on every adapted batch so upstream's feature factory cannot
+        silently zero-fill missing conditioning features.
+    """
+
+    def __init__(
+        self,
+        dataloader: Iterable[Mapping[str, Any]],
+        *,
+        ae_encoder: Optional[Callable] = None,
+        exploration_k: int = 4,
+        seed: int = 0,
+        latent_dim: int = LATENT_PLACEHOLDER,
+        sample_ae_noise: bool = False,
+        cycle: bool = True,
+        depth_override: int = 0,
+    ):
+        if not isinstance(dataloader, Iterable):
+            raise TypeError(
+                f"RFD4BatchBridge requires a PyTorch DataLoader or iterable of batch dicts, "
+                f"got {type(dataloader).__name__}"
+            )
+        if int(exploration_k) < 1:
+            raise ValueError(f"exploration_k must be >= 1, got {exploration_k}")
+        if int(latent_dim) < 1:
+            raise ValueError(f"latent_dim must be >= 1, got {latent_dim}")
+        self.dataloader = dataloader
+        self.ae_encoder = ae_encoder
+        self.exploration_k = int(exploration_k)
+        self.seed = int(seed)
+        self.latent_dim = int(latent_dim)
+        self.sample_ae_noise = bool(sample_ae_noise)
+        self.cycle = bool(cycle)
+        self.depth_override = int(depth_override)
+
+        self._iter: Optional[Iterator] = None
+        self._raw_queue: deque[Tuple[str, dict]] = deque()
+        self._consumed_examples = 0
+        self._step_counter = 0
+
+    def recycle_depth(self, step: int) -> int:
+        """Deterministic per-step recycle depth (reproducible across resume and ranks)."""
+        if self.depth_override > 0:
+            return self.depth_override
+        from .rfd4_objective import RECYCLE, recycle_depth as _upstream_depth
+        if self.seed == 0:
+            return _upstream_depth(int(step))
+        rng = np.random.default_rng(RECYCLE["seed_base"] + self.seed * 1_000_003 + int(step))
+        return int(np.clip(rng.poisson(RECYCLE["lam"]), 1, RECYCLE["max"]))
+
+    def _refill_queue(self) -> None:
+        if self._iter is None:
+            self._iter = iter(self.dataloader)
+        try:
+            raw = next(self._iter)
+        except StopIteration:
+            if not self.cycle:
+                raise
+            # Re-iterate DataLoader / iterable for the next epoch.
+            new_iter = iter(self.dataloader)
+            if new_iter is self._iter:
+                raise StopIteration(
+                    "RFD4BatchBridge exhausted a single-pass iterator; pass a re-iterable "
+                    "PyTorch DataLoader/Iterable or set steps <= dataset length."
+                ) from None
+            self._iter = new_iter
+            try:
+                raw = next(self._iter)
+            except StopIteration as exc:
+                raise ValueError("DataLoader yielded zero batches.") from exc
+
+        bt = _to_torch_tree(raw)
+        B, _N = validate_raw_batch(bt, require_ae_inputs=False, latent_dim=self.latent_dim)
+        # If the batch is already pre-corrupted with K candidates for a single example, keep whole.
+        is_precorrupted = (
+            isinstance(bt.get("x_1"), Mapping)
+            and isinstance(bt.get("x_t"), Mapping)
+            and isinstance(bt.get("t"), Mapping)
+        )
+        if is_precorrupted or B == 1:
+            ex_id = self._name_for(bt, 0)
+            self._raw_queue.append((ex_id, bt))
+        else:
+            for i in range(B):
+                ex_id = self._name_for(bt, i)
+                self._raw_queue.append((ex_id, _slice_tree(bt, i, B)))
+
+    def _name_for(self, bt: Mapping[str, Any], idx: int) -> str:
+        for key in ("example_id", "example_ids", "name", "id"):
+            val = bt.get(key)
+            if val is None:
+                continue
+            if isinstance(val, (list, tuple)) and idx < len(val):
+                return str(val[idx])
+            if isinstance(val, np.ndarray) and val.ndim >= 1 and idx < len(val):
+                return str(val[idx])
+            if isinstance(val, str):
+                return val
+        return f"live_{self._consumed_examples + len(self._raw_queue):06d}"
+
+    def peek_first(self) -> dict:
+        """Peek the first raw example without consuming it (used to infer token length ``n``)."""
+        if not self._raw_queue:
+            self._refill_queue()
+        return self._raw_queue[0][1]
+
+    def advance_to(self, step: int, world: int = 1) -> None:
+        """Skip the first ``step * world`` raw examples without running AE encode (for resume)."""
+        target = int(step) * int(world)
+        while self._consumed_examples < target:
+            if not self._raw_queue:
+                self._refill_queue()
+            self._raw_queue.popleft()
+            self._consumed_examples += 1
+        self._step_counter = int(step)
+
+    def adapt_batch(
+        self,
+        raw_batch: Mapping[str, Any],
+        *,
+        step: int = 0,
+        example_idx: int = 0,
+        name: Optional[str] = None,
+    ) -> Tuple[str, dict, dict, dict, dict]:
+        """Validate, encode (if needed), and dynamically corrupt one example into ``rfd4_run`` format.
+
+        Returns ``(name, batch_dict, meta, recorded, ref_losses)`` matching :func:`load_batch`.
+        """
+        import torch
+        from . import rfd4_objective as RO
+
+        bt = dict(_to_torch_tree(raw_batch))
+        ex_name = name or self._name_for(bt, 0)
+        depth = self.recycle_depth(step)
+        meta = {
+            "depth": int(depth),
+            "seed": self.seed,
+            "winners": np.array([-1], dtype=np.int64),
+        }
+
+        # Normalize coords / coords_nm so downstream glue & AE see both consistently.
+        if bt.get("coords_nm") is None and bt.get("coords") is not None:
+            bt["coords_nm"] = bt["coords"].float() / 10.0
+        elif bt.get("coords") is None and bt.get("coords_nm") is not None:
+            bt["coords"] = bt["coords_nm"].float() * 10.0
+
+        # Ensure padding_mask and boolean masks are bool tensors.
+        for bkey in ("padding_mask", "is_in_context_conditioning", "supports_local_latent", "is_resolved_mask"):
+            if bkey in bt and torch.is_tensor(bt[bkey]) and bt[bkey].dtype != torch.bool:
+                bt[bkey] = bt[bkey].bool()
+
+        # Pre-corrupted passthrough (after strict validation).
+        if (
+            isinstance(bt.get("x_1"), Mapping)
+            and isinstance(bt.get("x_t"), Mapping)
+            and isinstance(bt.get("t"), Mapping)
+        ):
+            validate_raw_batch(bt, require_ae_inputs=False, latent_dim=self.latent_dim)
+            bt["strict_feats"] = True
+            return ex_name, bt, meta, {}, {}
+
+        # Check whether latents are precomputed or must be encoded by the frozen AE.
+        _lat_name, pre_lat = _extract_precomputed_latents(bt)
+        need_ae = pre_lat is None
+        B, N = validate_raw_batch(bt, require_ae_inputs=need_ae, latent_dim=self.latent_dim)
+        if B != 1:
+            raise ValueError(
+                f"adapt_batch() expects a single-example batch (B=1) to expand to exploration_k={self.exploration_k}, "
+                f"got B={B}. Use next_example() to automatically split multi-example DataLoader batches."
+            )
+
+        # Deterministic step-indexed RNG (bit-exact across checkpoint/resume).
+        rng = np.random.default_rng(np.random.SeedSequence([self.seed, int(step), int(example_idx)]))
+
+        # 1) Clean bb_ca in nm: [1, N, 3]
+        x1_in = bt.get("x_1") if isinstance(bt.get("x_1"), Mapping) else {}
+        if "bb_ca" in x1_in and x1_in["bb_ca"] is not None:
+            ca_t = x1_in["bb_ca"].float()
+        elif bt.get("bb_ca") is not None:
+            ca_t = bt["bb_ca"].float()
+        else:
+            ca_t = bt["coords_nm"][:, :, 1, :].float()
+
+        # 2) Clean local_latents: [1, N, latent_dim]
+        if pre_lat is not None:
+            lat_t = pre_lat.float()
+        else:
+            if self.ae_encoder is None:
+                raise KeyError(
+                    f"Batch {ex_name!r} has no precomputed latents ('local_latents' / 'z_latent' / "
+                    f"x_1['local_latents']) and no frozen AE encoder was provided. Pass ae_encoder=... "
+                    f"(or --ae-backend device|torch) or include precomputed 'local_latents' [B, N, {self.latent_dim}]."
+                )
+            ae_noise = (
+                torch.from_numpy(rng.standard_normal((1, N, self.latent_dim)).astype(np.float32))
+                if self.sample_ae_noise else None
+            )
+            with torch.no_grad():
+                enc_out = self.ae_encoder(bt, noise=ae_noise) if ae_noise is not None else self.ae_encoder(bt)
+            raw_z = enc_out["z_latent"] if isinstance(enc_out, Mapping) else enc_out
+            lat_t = torch.as_tensor(raw_z, dtype=torch.float32)
+            want_lat = (1, N, self.latent_dim)
+            if tuple(int(d) for d in lat_t.shape) != want_lat:
+                raise ValueError(
+                    f"Frozen AE encoder returned z_latent with shape {tuple(lat_t.shape)}, expected {want_lat}."
+                )
+            if not bool(lat_t.isfinite().all()):
+                raise ValueError(f"Frozen AE encoder returned non-finite z_latent on example {ex_name!r}.")
+
+        # 3) Expand example to K exploration candidates along dim 0.
+        K = self.exploration_k
+        expanded = _repeat_tree(bt, K)
+        ca_k = ca_t.expand(K, -1, -1).contiguous().double().numpy()
+        lat_k = lat_t.expand(K, -1, -1).contiguous().double().numpy()
+
+        # 4) Sample t (shared across the K candidates of this example), eps, and molecule offsets.
+        t_bb = np.repeat(RO.sample_t(rng, (1,), "bb_ca"), K)
+        t_ll = np.repeat(RO.sample_t(rng, (1,), "local_latents"), K)
+        t_dict = {"bb_ca": t_bb, "local_latents": t_ll}
+        eps = {
+            "bb_ca": rng.standard_normal((K, N, 3)),
+            "local_latents": rng.standard_normal((K, N, self.latent_dim)),
+        }
+        gid_np = np.asarray(expanded["molecule_iid"].cpu().numpy(), np.int64)
+        offsets = {int(g): rng.standard_normal((K, 3)) for g in np.unique(gid_np)}
+
+        # 5) Run upstream's exact flow-matching corruption.
+        corrupt_in = {
+            "padding_mask": expanded["padding_mask"].cpu().numpy(),
+            "is_in_context_conditioning": expanded["is_in_context_conditioning"].cpu().numpy(),
+            "supports_local_latent": expanded["supports_local_latent"].cpu().numpy(),
+            "is_resolved_mask": expanded["is_resolved_mask"].cpu().numpy(),
+            "molecule_iid": gid_np,
+        }
+        if expanded.get("coord_cond_mask") is not None:
+            corrupt_in["coord_cond_mask"] = expanded["coord_cond_mask"].cpu().numpy()
+
+        corr = RO.corrupt(corrupt_in, {"bb_ca": ca_k, "local_latents": lat_k}, t_dict, eps, offsets)
+        expanded["x_0"] = {m: torch.from_numpy(corr["x_0"][m].astype(np.float32)) for m in RO.MODES}
+        expanded["x_1"] = {m: torch.from_numpy(corr["x_1"][m].astype(np.float32)) for m in RO.MODES}
+        expanded["x_t"] = {m: torch.from_numpy(corr["x_t"][m].astype(np.float32)) for m in RO.MODES}
+        expanded["t"] = {m: torch.from_numpy(t_dict[m].astype(np.float32)) for m in RO.MODES}
+        expanded["strict_feats"] = True
+
+        return ex_name, expanded, meta, {}, {}
+
+    def next_example(
+        self,
+        *,
+        step: Optional[int] = None,
+        example_idx: Optional[int] = None,
+    ) -> Tuple[str, dict, dict, dict, dict]:
+        """Fetch, validate, encode, and dynamically corrupt the next example."""
+        if not self._raw_queue:
+            self._refill_queue()
+        ex_name, raw = self._raw_queue.popleft()
+        cur_idx = self._consumed_examples if example_idx is None else int(example_idx)
+        cur_step = self._step_counter if step is None else int(step)
+        self._consumed_examples += 1
+        if step is None:
+            self._step_counter += 1
+        return self.adapt_batch(raw, step=cur_step, example_idx=cur_idx, name=ex_name)
+
+    def __iter__(self) -> Iterator[Tuple[str, dict, dict, dict, dict]]:
+        return self
+
+    def __next__(self) -> Tuple[str, dict, dict, dict, dict]:
+        return self.next_example()
+
+
+#: Alias for ergonomics (both names exported from ``tt_bio.train``).
+PyTorchBatchAdapter = RFD4BatchBridge
+
+
+class MetricsLogger:
+    """Structured JSONL metrics writer for RFD4 training runs.
+
+    Writes one self-contained JSON record per step: step, UTC timestamp, total loss, per-term loss
+    components, gradient norms, learning rate, wall-clock step_s, throughput (examples/s), AICLK
+    sampled during the step, recycle depth, EMA counter, and master weight digest.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = self.path.open("a", encoding="utf-8")
+
+    def log(self, row: Mapping[str, Any]) -> dict:
+        """Format and append one structured metrics record."""
+        step_s = float(row.get("step_s", 0.0) or 0.0)
+        world = int(row.get("world", 1) or 1)
+        aiclk = row.get("aiclk") or [0, 0]
+        rec = {
+            "step": int(row.get("step", 0)),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "loss": float(row["loss"]) if row.get("loss") is not None else None,
+            "loss_components": dict(row.get("terms") or {}),
+            "grad_norm": float(row["grad_norm"]) if row.get("grad_norm") is not None else None,
+            "grad_norm_adam": (
+                float(row["grad_norm_adam"]) if row.get("grad_norm_adam") is not None else None
+            ),
+            "grad_norm_muon": (
+                float(row["grad_norm_muon"]) if row.get("grad_norm_muon") is not None else None
+            ),
+            "lr": float(row["lr"]) if row.get("lr") is not None else None,
+            "step_s": round(step_s, 4),
+            "examples_per_s": round(world / step_s, 4) if step_s > 0 else 0.0,
+            "aiclk_med": int(row.get("aiclk_med", 0) or 0),
+            "aiclk_min": int(aiclk[0]) if len(aiclk) >= 1 else 0,
+            "aiclk_max": int(aiclk[1]) if len(aiclk) >= 2 else 0,
+            "depth": int(row.get("depth", 0) or 0),
+            "ema_n_averaged": (
+                int(row["ema_n_averaged"]) if row.get("ema_n_averaged") is not None else None
+            ),
+            "master_digest": row.get("master_digest"),
+            "world": world,
+            "rank": int(row.get("rank", 0) or 0),
+            "n": int(row.get("n", 0) or 0),
+        }
+        self._fh.write(json.dumps(rec, default=float) + "\n")
+        self._fh.flush()
+        return rec
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def __enter__(self) -> "MetricsLogger":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
