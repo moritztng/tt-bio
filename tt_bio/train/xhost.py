@@ -28,6 +28,7 @@ hash check exists to catch, arrived at deliberately.
 
 from __future__ import annotations
 
+import errno
 import queue
 import shlex
 import shutil
@@ -43,7 +44,8 @@ from typing import Dict, Optional, Sequence
 import numpy as np
 
 __all__ = ["parse_rendezvous", "SshPeers", "PEER_SEP", "local_clean",
-           "TcpRingAllReduce", "AsyncRingReducer", "parse_host_ring"]
+           "TcpRingAllReduce", "AsyncRingReducer", "parse_host_ring",
+           "parse_bind_addr", "reduce_named_arrays"]
 
 #: Separates the rendezvous directory from the peer hosts that mirror it:
 #: ``/dev/shm/abb3-dp+ttuser@tt-quietbox2``. In the argument rather than the environment, and
@@ -257,6 +259,7 @@ def local_clean(spec) -> None:
 
 _RING_HDR = struct.Struct("!IIQ")  # (seq, chunk_idx, nbytes)
 _SOCK_BUF = 16 * 1024 * 1024       # 16 MiB SO_SNDBUF / SO_RCVBUF for 100GbE / RoCE LANs
+_SEND_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB slices so PEP 475 sendall timeout tracks progress
 
 
 def parse_host_ring(spec: str) -> list[tuple[str, int]]:
@@ -278,6 +281,21 @@ def parse_host_ring(spec: str) -> list[tuple[str, int]]:
     return out
 
 
+def parse_bind_addr(spec: str, default_port: int) -> tuple[str, int]:
+    """Parse an optional local bind spec ``host``, ``host:port``, or ``:port``."""
+    raw = str(spec).strip()
+    if not raw or raw == "*":
+        return "0.0.0.0", int(default_port)
+    if ":" in raw:
+        host, port_s = raw.rsplit(":", 1)
+        port = int(port_s)
+        if not (1 <= port <= 65535):
+            raise ValueError(f"invalid bind port {port} in {spec!r}")
+        h = host.strip()
+        return ("0.0.0.0" if h in ("", "*") else h), port
+    return raw, int(default_port)
+
+
 def _tune_socket(sock: socket.socket, timeout: float) -> None:
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
@@ -286,6 +304,23 @@ def _tune_socket(sock: socket.socket, timeout: float) -> None:
         except OSError:
             pass
     sock.settimeout(timeout)
+
+
+def _send_all_chunked(sock: socket.socket, buf: memoryview,
+                      chunk_bytes: int = _SEND_CHUNK_BYTES) -> None:
+    """Send ``buf`` in bounded slices so ``sock.settimeout`` acts as a per-chunk progress timer.
+
+    Under CPython PEP 475, a single ``sock.sendall(huge_buf)`` enforces ``sock.gettimeout()``
+    as a total deadline across the entire buffer, causing large gradient buckets on slow links
+    to time out even while transferring steadily.
+    """
+    step = max(1, int(chunk_bytes))
+    n = len(buf)
+    off = 0
+    while off < n:
+        end = min(off + step, n)
+        sock.sendall(buf[off:end])
+        off = end
 
 
 def _recv_exact(sock: socket.socket, buf: memoryview) -> None:
@@ -311,13 +346,18 @@ class TcpRingAllReduce:
     """
 
     def __init__(self, rank: int, hosts: Sequence[tuple[str, int]], *,
-                 timeout: float = 120.0, connect_timeout: float = 60.0):
+                 timeout: float = 300.0, connect_timeout: float = 60.0,
+                 bind_addr: Optional[str] = None,
+                 send_chunk_bytes: int = _SEND_CHUNK_BYTES):
         self.world = len(hosts)
         if not (0 <= rank < self.world):
             raise ValueError(f"rank {rank} outside world {self.world}")
         self.rank = int(rank)
         self.hosts = [(str(h), int(p)) for h, p in hosts]
         self.timeout = float(timeout)
+        self.bind_addr = bind_addr
+        self._send_chunk_bytes = max(1, int(send_chunk_bytes))
+        self.bound_endpoint: Optional[tuple[str, int]] = None
         self.bytes_sent = 0
         self.bytes_recv = 0
         self.reduce_s = 0.0
@@ -330,12 +370,33 @@ class TcpRingAllReduce:
 
     def _establish(self, connect_timeout: float) -> None:
         my_host, my_port = self.hosts[self.rank]
-        nxt_host, nxt_port = self.hosts[(self.rank + 1) % self.world]
+        nxt_rank = (self.rank + 1) % self.world
+        prev_rank = (self.rank - 1) % self.world
+        nxt_host, nxt_port = self.hosts[nxt_rank]
+        prev_host, prev_port = self.hosts[prev_rank]
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        bind_host = my_host if my_host not in ("", "*") else "0.0.0.0"
-        srv.bind((bind_host, my_port))
+        if self.bind_addr is not None:
+            bind_host, bind_port = parse_bind_addr(self.bind_addr, my_port)
+        else:
+            bind_host = my_host if my_host not in ("", "*") else "0.0.0.0"
+            bind_port = my_port
+        try:
+            srv.bind((bind_host, bind_port))
+        except OSError as e:
+            if self.bind_addr is None and e.errno == errno.EADDRNOTAVAIL and bind_host != "0.0.0.0":
+                bind_host = "0.0.0.0"
+                srv.bind((bind_host, bind_port))
+            else:
+                srv.close()
+                raise OSError(
+                    e.errno,
+                    f"rank {self.rank} failed to bind TCP ring listener on {bind_host}:{bind_port} "
+                    f"({e.strerror or e}); pass --ring-bind 0.0.0.0:{bind_port} if the advertised "
+                    f"address {my_host} is behind NAT or not assigned to a local interface",
+                ) from e
+        self.bound_endpoint = (bind_host, bind_port)
         srv.listen(4)
         srv.settimeout(connect_timeout)
 
@@ -376,13 +437,16 @@ class TcpRingAllReduce:
             if accepted[0] is not None:
                 accepted[0].close()
             raise ConnectionError(
-                f"rank {self.rank} could not connect to right peer {nxt_host}:{nxt_port} "
-                f"within {connect_timeout:.1f}s ({last_err})")
+                f"rank {self.rank} could not connect to right peer rank {nxt_rank} "
+                f"({nxt_host}:{nxt_port}) within {connect_timeout:.1f}s ({last_err}). "
+                f"Check that rank {nxt_rank} is running and that firewalls allow TCP port {nxt_port}.")
         if acc_err[0] is not None or accepted[0] is None:
             send_sock.close()
             raise ConnectionError(
-                f"rank {self.rank} did not receive left peer connection on {my_host}:{my_port} "
-                f"within {connect_timeout:.1f}s ({acc_err[0]})")
+                f"rank {self.rank} did not receive connection from left peer rank {prev_rank} "
+                f"({prev_host}:{prev_port}) on {bind_host}:{bind_port} within {connect_timeout:.1f}s "
+                f"({acc_err[0]}). Check firewall rules for inbound TCP port {bind_port} or pass "
+                f"--ring-bind 0.0.0.0:{bind_port}.")
         self._send_sock = send_sock
         self._recv_sock = accepted[0]
 
@@ -397,7 +461,7 @@ class TcpRingAllReduce:
             try:
                 self._send_sock.sendall(hdr)
                 if len(send_bytes):
-                    self._send_sock.sendall(send_bytes)
+                    _send_all_chunked(self._send_sock, send_bytes, self._send_chunk_bytes)
             except BaseException as e:
                 send_err[0] = e
 
@@ -513,26 +577,55 @@ class AsyncRingReducer:
 
     Callers :meth:`submit` parameter gradient buckets as soon as intra-Galaxy CCL finishes,
     continue computing subsequent buckets, and :meth:`wait` to collect the bit-identical reduced
-    arrays in deterministic order.
+    arrays in deterministic order. :meth:`check_equal` and :meth:`barrier` serialize cleanly through
+    the same worker queue so consensus checks never race in-flight bucket transfers.
     """
 
     def __init__(self, ring: TcpRingAllReduce, *, max_inflight: int = 8):
         self.ring = ring
         self._q: queue.Queue = queue.Queue(maxsize=max_inflight)
-        self._results: Dict[str, np.ndarray] = {}
+        self._results: Dict[str, object] = {}
         self._errors: Dict[str, BaseException] = {}
         self._cv = threading.Condition()
+        self._op_seq = 0
+        self._closed = False
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
+
+    @property
+    def rank(self) -> int:
+        return self.ring.rank
+
+    @property
+    def world(self) -> int:
+        return self.ring.world
+
+    @property
+    def reduce_s(self) -> float:
+        return self.ring.reduce_s
+
+    @property
+    def bytes_sent(self) -> int:
+        return self.ring.bytes_sent
+
+    @property
+    def bytes_recv(self) -> int:
+        return self.ring.bytes_recv
 
     def _worker(self) -> None:
         while True:
             item = self._q.get()
             if item is None:
                 return
-            key, arr = item
+            op, key, payload = item
             try:
-                res = self.ring.allreduce_sum(arr)
+                if op == "reduce":
+                    res = self.ring.allreduce_sum(payload)
+                elif op == "check":
+                    self.ring.check_equal(payload)
+                    res = None
+                else:
+                    raise RuntimeError(f"unknown AsyncRingReducer op {op!r}")
                 with self._cv:
                     self._results[key] = res
                     self._cv.notify_all()
@@ -542,7 +635,7 @@ class AsyncRingReducer:
                     self._cv.notify_all()
 
     def submit(self, key: str, arr: np.ndarray) -> None:
-        self._q.put((key, arr))
+        self._q.put(("reduce", key, arr))
 
     def wait(self, key: str) -> np.ndarray:
         with self._cv:
@@ -552,8 +645,108 @@ class AsyncRingReducer:
                 raise self._errors.pop(key)
             return self._results.pop(key)
 
+    def allreduce_sum(self, arr: np.ndarray) -> np.ndarray:
+        self._op_seq += 1
+        k = f"__sync_{self._op_seq}"
+        self.submit(k, arr)
+        return self.wait(k)
+
+    def check_equal(self, digest: bytes) -> None:
+        self._op_seq += 1
+        k = f"__chk_{self._op_seq}"
+        self._q.put(("check", k, bytes(digest)))
+        self.wait(k)
+
+    def barrier(self, token: bytes = b"\x00" * 8) -> None:
+        self.check_equal(token)
+
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         self._q.put(None)
         self._thread.join(timeout=10.0)
         self.ring.close()
+
+
+def reduce_named_arrays(
+    ring,
+    arrays: Dict[str, Optional[np.ndarray]],
+    shapes: Dict[str, tuple[int, ...]],
+    *,
+    keys: Optional[Sequence[str]] = None,
+    buckets: int = 1,
+) -> Dict[str, np.ndarray]:
+    """All-reduce a named dict of float32 arrays across ``ring`` in deterministic key order.
+
+    Keys missing from ``arrays`` or mapped to ``None`` are zero-filled to ``shapes[k]`` so every
+    host sends identical byte lengths even when a parameter had no local gradient on one rank.
+    When ``ring`` is an :class:`AsyncRingReducer` and ``buckets > 1``, keys are partitioned into
+    roughly equal-element buckets and pipelined through ``submit``/``wait``.
+    """
+    import math as _math
+
+    ordered = sorted(shapes) if keys is None else list(keys)
+    if not ordered:
+        return {}
+    if ring.world <= 1:
+        out: Dict[str, np.ndarray] = {}
+        for k in ordered:
+            arr = arrays.get(k)
+            shp = tuple(int(d) for d in shapes[k])
+            if arr is None:
+                out[k] = np.zeros(shp, dtype=np.float32)
+            else:
+                out[k] = np.ascontiguousarray(arr, dtype=np.float32).reshape(shp).copy()
+        return out
+
+    sizes = [int(_math.prod(shapes[k])) for k in ordered]
+    n_buckets = max(1, min(int(buckets), len(ordered))) if isinstance(ring, AsyncRingReducer) else 1
+    groups: list[list[tuple[str, tuple[int, ...], int]]] = []
+    if n_buckets <= 1:
+        groups.append([(k, tuple(int(d) for d in shapes[k]), sz) for k, sz in zip(ordered, sizes)])
+    else:
+        total = sum(sizes)
+        target = max(1, (total + n_buckets - 1) // n_buckets)
+        cur: list[tuple[str, tuple[int, ...], int]] = []
+        cur_sz = 0
+        for k, sz in zip(ordered, sizes):
+            if cur and cur_sz >= target and len(groups) < n_buckets - 1:
+                groups.append(cur)
+                cur = []
+                cur_sz = 0
+            cur.append((k, tuple(int(d) for d in shapes[k]), sz))
+            cur_sz += sz
+        if cur:
+            groups.append(cur)
+
+    def _pack(grp):
+        parts = []
+        for k, shp, sz in grp:
+            arr = arrays.get(k)
+            if arr is None:
+                parts.append(np.zeros(sz, dtype=np.float32))
+            else:
+                parts.append(np.ascontiguousarray(arr, dtype=np.float32).ravel())
+        return np.concatenate(parts) if len(parts) > 1 else parts[0].copy()
+
+    def _unpack(grp, flat, dst):
+        off = 0
+        for k, shp, sz in grp:
+            dst[k] = flat[off:off + sz].reshape(shp).copy()
+            off += sz
+
+    out = {}
+    if isinstance(ring, AsyncRingReducer) and len(groups) > 1:
+        bkeys = []
+        for bi, grp in enumerate(groups):
+            bk = f"__rna_{bi}"
+            ring.submit(bk, _pack(grp))
+            bkeys.append((bk, grp))
+        for bk, grp in bkeys:
+            _unpack(grp, ring.wait(bk), out)
+    else:
+        for grp in groups:
+            _unpack(grp, ring.allreduce_sum(_pack(grp)), out)
+    return out
 

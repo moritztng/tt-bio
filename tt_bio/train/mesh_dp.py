@@ -22,10 +22,12 @@ __all__ = [
     "open_galaxy_submesh",
     "put_sharded",
     "put_sharded_2d",
+    "put_replicated",
     "read_sharded",
     "read_rep0",
     "read_axis0_sum",
     "read_axis0_vectors",
+    "read_axis0_shards",
     "assert_mesh_consensus",
     "stack_batches",
     "unstack_leading",
@@ -225,6 +227,21 @@ def put_sharded_2d(
     return ttnn.from_torch(tensor.contiguous(), **kw)
 
 
+def put_replicated(tensor, device, *, dtype=None, layout=None, memory_config=None):
+    """Upload a host torch tensor replicated identically across every chip of ``device``."""
+    import ttnn
+
+    kw: dict[str, Any] = {
+        "device": device,
+        "layout": ttnn.TILE_LAYOUT if layout is None else layout,
+    }
+    if dtype is not None:
+        kw["dtype"] = dtype
+    if memory_config is not None:
+        kw["memory_config"] = memory_config
+    return ttnn.from_torch(tensor.contiguous(), **kw)
+
+
 def read_sharded(tt_tensor, device=None):
     """Read a per-rank sharded device tensor to host torch concatenated along ``dim=0``."""
     import ttnn
@@ -281,6 +298,22 @@ def read_axis0_vectors(tt_tensor, shape_2d: Tuple[int, int] | None = None, devic
     rm, cm = mesh_shape(dev) if shape_2d is None else (int(shape_2d[0]), int(shape_2d[1]))
     shards = ttnn.get_device_tensors(tt_tensor)
     return [ttnn.to_torch(shards[r * cm]).float().numpy().reshape(-1) for r in range(rm)]
+
+
+def read_axis0_shards(tt_tensor, shape_2d: Tuple[int, int] | None = None, device=None):
+    """Read axis-0 sharded (axis-1 replicated) ``[k_shard, ...]`` tensors from rows ``0..rm-1``
+    and concatenate along axis 0 into one contiguous float32 numpy array ``[rm * k_shard, ...]``."""
+    import numpy as np
+    import ttnn
+
+    dev = tt_tensor.device() if device is None else device
+    if mesh_world(dev) <= 1:
+        return np.ascontiguousarray(ttnn.to_torch(tt_tensor).float().numpy(), dtype=np.float32)
+    rm, cm = mesh_shape(dev) if shape_2d is None else (int(shape_2d[0]), int(shape_2d[1]))
+    shards = ttnn.get_device_tensors(tt_tensor)
+    parts = [np.ascontiguousarray(ttnn.to_torch(shards[r * cm]).float().numpy(), dtype=np.float32)
+             for r in range(rm)]
+    return np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
 
 
 def assert_mesh_consensus(tt_tensor, device=None, *, name: str = "") -> str:
