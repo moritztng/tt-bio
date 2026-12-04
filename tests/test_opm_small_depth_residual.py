@@ -20,6 +20,9 @@ class _FakeTensor:
         self.shape = shape
         self.dtype = dtype
 
+    def device(self):
+        return None
+
 
 def _make_opm():
     opm = object.__new__(T.OuterProductMean)
