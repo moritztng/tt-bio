@@ -354,6 +354,7 @@ class PrefetchedStep:
     cand_meta: dict                       # compact candidate scoring metadata (~12 small arrays)
     cf_static_2d: Optional[torch.Tensor] = None    # [world*K, cf_pad] when cf is row-constant
     pair_stacked: Optional[dict] = None            # pre-stacked uint32 pair index tensors
+    cond_extracted: Optional[dict] = None          # pre-extracted raw conditioning tensors [world*K, ...]
 
 
 class SPMDPrefetcher:
@@ -370,11 +371,18 @@ class SPMDPrefetcher:
         factory_split: FactoryStaticSplit,
         *,
         res_pair=None,
-        max_workers: int = 4,
+        cond_reg=None,
+        max_workers: Optional[int] = None,
     ):
+        import os as _os
+
         self.factory_split = factory_split
         self.res_pair = res_pair
-        self._inner = ThreadPoolExecutor(max_workers=max(1, int(max_workers)))
+        self.cond_reg = cond_reg
+        n_workers = (
+            4 if max_workers is None else max(1, int(max_workers))
+        )
+        self._inner = ThreadPoolExecutor(max_workers=n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
         self._pending: Optional[Tuple[int, Future]] = None
 
@@ -403,7 +411,11 @@ class SPMDPrefetcher:
                 fs.ir.build_static_template_into(b, ir_static[r_idx * k_local:(r_idx + 1) * k_local])
                 st_enc = rp.encode_static(b) if rp is not None else None
                 pcf = rp.extract_pair_cond_feats(b) if rp is not None else None
-                return cf_2d, cf_3d, st_enc, pcf
+                ce = (
+                    {ch.spec.name: ch._extract(b).detach() for ch in self.cond_reg._channels.values()}
+                    if self.cond_reg is not None else None
+                )
+                return cf_2d, cf_3d, st_enc, pcf, ce
 
         indexed = list(enumerate(rank_bts))
         if world > 1:
@@ -468,6 +480,12 @@ class SPMDPrefetcher:
                     "bins": bins_stacked,
                 }
 
+        cond_extracted = None
+        if self.cond_reg is not None:
+            cond_extracted = {
+                name: torch.cat([r[4][name] for r in rows], dim=0)
+                for name in self.cond_reg.names
+            }
         cand_meta = extract_cand_score_meta(rank_bts)
         return PrefetchedStep(
             step_idx=step_idx,
@@ -478,6 +496,7 @@ class SPMDPrefetcher:
             cand_meta=cand_meta,
             cf_static_2d=cf_static_2d,
             pair_stacked=pair_stacked,
+            cond_extracted=cond_extracted,
         )
 
     def submit(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> None:
@@ -491,6 +510,23 @@ class SPMDPrefetcher:
             self._pending = None
             return fut.result()
         return self._compute(step_idx, rank_bts)
+
+    def _compute_live(self, step_idx: int, fetch_fn) -> Tuple[list, PrefetchedStep]:
+        rank_items = fetch_fn(self._inner)
+        rank_bts = [it[1] for it in rank_items]
+        return rank_items, self._compute(step_idx, rank_bts)
+
+    def submit_live(self, step_idx: int, fetch_fn) -> None:
+        if self._pending is not None and self._pending[0] == step_idx:
+            return
+        self._pending = (step_idx, self._bg.submit(self._compute_live, step_idx, fetch_fn))
+
+    def get_live(self, step_idx: int, fetch_fn) -> Tuple[list, PrefetchedStep]:
+        if self._pending is not None and self._pending[0] == step_idx:
+            _, fut = self._pending
+            self._pending = None
+            return fut.result()
+        return self._compute_live(step_idx, fetch_fn)
 
     def close(self) -> None:
         if self._pending is not None:

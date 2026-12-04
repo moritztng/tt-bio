@@ -339,20 +339,25 @@ def assert_mesh_consensus(tt_tensor, device=None, *, name: str = "") -> str:
     return hashlib.sha256(ref.numpy().tobytes()).hexdigest()[:16]
 
 
-def stack_batches(batches: Sequence[Mapping[str, Any]]) -> dict:
+def stack_batches(batches: Sequence[Mapping[str, Any]], *, keys: Optional[Sequence[str]] = None) -> dict:
     """Concatenate ``world`` per-rank batch dicts along ``dim=0`` (recursively for nested dicts).
 
     Each rank's batch has shape ``[B, ...]`` (e.g. ``B=K`` for candidates or ``B=1`` for winners);
     the stacked batch has shape ``[world * B, ...]`` so batched PyTorch glue runs in one call and
     ``ShardTensorToMesh(mesh, dim=0)`` delivers rank ``r``'s exact ``[B, ...]`` slice to chip ``r``.
+    When ``keys`` is given, only top-level keys in ``keys`` are stacked.
     """
     import torch
 
     if not batches:
         raise ValueError("stack_batches requires at least one batch")
-    keys = list(batches[0].keys())
+    if keys is not None:
+        key_set = set(keys)
+        iter_keys = [k for k in batches[0].keys() if k in key_set]
+    else:
+        iter_keys = list(batches[0].keys())
     out: dict[str, Any] = {}
-    for k in keys:
+    for k in iter_keys:
         vals = [b[k] for b in batches]
         v0 = vals[0]
         if isinstance(v0, Mapping):
@@ -496,4 +501,282 @@ def select_per_rank_candidate(t, win_indices: Sequence[int], device):
             ttnn.deallocate(part)
             acc = nxt
     return acc
+
+
+def can_project_target_on_device(cond_reg, target: str) -> bool:
+    """True when every conditioning channel for ``target`` (``seq`` or ``pair``) uses a plain ``nn.Linear``."""
+    import torch.nn as nn
+
+    if cond_reg is None or not cond_reg.has_target(target):
+        return False
+    want_kind = "pair" if target == "pair" else "sequence"
+    return all(
+        ch.spec.kind == want_kind and isinstance(ch.projector, nn.Linear)
+        for ch in cond_reg.channels_for(target)
+    )
+
+
+def can_project_pair_on_device(cond_reg) -> bool:
+    """True when every ``pair`` conditioning channel uses a plain ``nn.Linear`` projector."""
+    return can_project_target_on_device(cond_reg, "pair")
+
+
+class DevicePairCondState:
+    """Saved on-device inputs for SPMD linear conditioning backward (``pair`` or ``seq``)."""
+
+    def __init__(self, dev, saved_channels, *, m_col_dev=None, m_row_dev=None, m_3d_dev=None, is_pair: bool = True):
+        self.dev = dev
+        self.saved_channels = saved_channels
+        self.m_col_dev = m_col_dev
+        self.m_row_dev = m_row_dev
+        self.m_3d_dev = m_3d_dev
+        self.is_pair = is_pair
+
+    def deallocate(self) -> None:
+        import ttnn
+
+        for _, x_dev, _, _ in self.saved_channels:
+            if x_dev is not None and x_dev.is_allocated():
+                ttnn.deallocate(x_dev)
+        self.saved_channels = []
+        for t in (self.m_col_dev, self.m_row_dev, self.m_3d_dev):
+            if t is not None and t.is_allocated():
+                ttnn.deallocate(t)
+        self.m_col_dev = None
+        self.m_row_dev = None
+        self.m_3d_dev = None
+
+    def backward(self, d_out) -> None:
+        """Compute exact per-chip ``dW`` / ``db`` on device and accumulate into host ``nn.Linear`` grads."""
+        import ttnn
+        from .. import autograd as ag
+
+        if not self.saved_channels:
+            return
+        world = mesh_world(self.dev)
+        g_masked = d_out
+        g_masked_owned = False
+        if self.m_col_dev is not None and self.m_row_dev is not None:
+            g1 = ttnn.multiply(d_out, self.m_col_dev)
+            g_masked = ttnn.multiply(g1, self.m_row_dev)
+            ttnn.deallocate(g1)
+            g_masked_owned = True
+        elif self.m_3d_dev is not None:
+            g_masked = ttnn.multiply(d_out, self.m_3d_dev)
+            g_masked_owned = True
+
+        sh = [int(d) for d in g_masked.shape]
+        out_dim = sh[-1]
+        n_rows = 1
+        for d in sh[:-1]:
+            n_rows *= d
+        cfg = ag.precise_config()
+
+        for ch, x_dev, in_dim, in_even in self.saved_channels:
+            g = g_masked
+            g_owned = False
+            if ch.spec.scale != 1.0:
+                g = ttnn.multiply(g_masked, float(ch.spec.scale))
+                g_owned = True
+            g_2d = ttnn.reshape(g, [n_rows, out_dim])
+            if ch.projector.weight.requires_grad:
+                x_2d = ttnn.reshape(x_dev, [n_rows, in_even])
+                x_cast = None
+                if x_2d.dtype != g_2d.dtype:
+                    x_cast = ttnn.typecast(x_2d, g_2d.dtype)
+                dw_dev = ttnn.matmul(
+                    g_2d,
+                    x_cast if x_cast is not None else x_2d,
+                    transpose_a=True,
+                    dtype=ttnn.float32,
+                    compute_kernel_config=cfg,
+                )
+                dw_all = read_sharded(dw_dev, self.dev).float().reshape(world, out_dim, in_even)
+                ttnn.deallocate(dw_dev)
+                if x_cast is not None:
+                    ttnn.deallocate(x_cast)
+                ttnn.deallocate(x_2d)
+                dw = dw_all.sum(dim=0)[:, :in_dim].to(ch.projector.weight.dtype)
+                if ch.projector.weight.grad is None:
+                    ch.projector.weight.grad = dw
+                else:
+                    ch.projector.weight.grad = ch.projector.weight.grad + dw
+            if ch.projector.bias is not None and ch.projector.bias.requires_grad:
+                db_dev = ag._sum_leading(g, [1, out_dim])
+                db_all = read_sharded(db_dev, self.dev).float().reshape(world, out_dim)
+                ttnn.deallocate(db_dev)
+                db = db_all.sum(dim=0).to(ch.projector.bias.dtype)
+                if ch.projector.bias.grad is None:
+                    ch.projector.bias.grad = db
+                else:
+                    ch.projector.bias.grad = ch.projector.bias.grad + db
+            ttnn.deallocate(g_2d)
+            if g_owned:
+                ttnn.deallocate(g)
+
+        if g_masked_owned:
+            ttnn.deallocate(g_masked)
+        self.deallocate()
+
+
+def project_linear_conditioning_spmd(
+    cond_reg,
+    target: str,
+    batch: Optional[Mapping[str, Any]],
+    mask,
+    dev,
+    *,
+    out_dtype,
+    save_for_backward: bool = False,
+    extracted: Optional[Mapping[str, Any]] = None,
+):
+    """Project all ``nn.Linear`` conditioning channels for ``target`` (``seq`` or ``pair``) on-device."""
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    import ttnn
+
+    channels = cond_reg.channels_for(target)
+    if not channels:
+        return None, None
+    is_pair = (target == "pair")
+
+    m_col_dev = None
+    m_row_dev = None
+    m_3d_dev = None
+    if mask is not None:
+        m = mask if torch.is_tensor(mask) else torch.as_tensor(np.asarray(mask))
+        if not bool(torch.all(m == 1).item()):
+            m_bf16 = m.detach().to(torch.bfloat16).contiguous()
+            if is_pair and m_bf16.ndim == 2:
+                m_col_dev = put_sharded(
+                    m_bf16.unsqueeze(-1).unsqueeze(-1),
+                    dev,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                )
+                m_row_dev = put_sharded(
+                    m_bf16.unsqueeze(1).unsqueeze(-1),
+                    dev,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                )
+            else:
+                m_3d_dev = put_sharded(
+                    m_bf16.unsqueeze(-1),
+                    dev,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                )
+
+    total = None
+    saved_channels = []
+    for ch in channels:
+        if extracted is not None and ch.spec.name in extracted:
+            x = extracted[ch.spec.name].detach()
+        else:
+            x = ch._extract(batch).detach()
+        in_dim = int(x.shape[-1])
+        in_even = in_dim + (in_dim & 1)
+        x_bf16 = x.to(torch.bfloat16)
+        if in_even != in_dim:
+            x_bf16 = F.pad(x_bf16, (0, 1))
+        x_rm = put_sharded(
+            x_bf16.contiguous(),
+            dev,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        x_dev = ttnn.tilize_with_zero_padding(x_rm)
+        ttnn.deallocate(x_rm)
+
+        w_t = ch.projector.weight.detach().to(torch.float32)
+        if in_even != in_dim:
+            w_t = F.pad(w_t, (0, 1))
+        w_dev = ttnn.from_torch(
+            w_t.to(torch.bfloat16).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=dev,
+        )
+        b_dev = None
+        if ch.projector.bias is not None:
+            b_shape = (1, 1, 1, -1) if is_pair else (1, 1, -1)
+            b_dev = ttnn.from_torch(
+                ch.projector.bias.detach().to(torch.bfloat16).reshape(*b_shape).contiguous(),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=dev,
+            )
+
+        y = ttnn.linear(x_dev, w_dev, bias=b_dev, transpose_b=True, dtype=out_dtype)
+        ttnn.deallocate(w_dev)
+        if b_dev is not None:
+            ttnn.deallocate(b_dev)
+
+        if ch.spec.scale != 1.0:
+            y_s = ttnn.multiply(y, float(ch.spec.scale))
+            ttnn.deallocate(y)
+            y = y_s
+        if m_col_dev is not None and m_row_dev is not None:
+            y1 = ttnn.multiply(y, m_col_dev)
+            ttnn.deallocate(y)
+            y = ttnn.multiply(y1, m_row_dev)
+            ttnn.deallocate(y1)
+        elif m_3d_dev is not None:
+            y1 = ttnn.multiply(y, m_3d_dev)
+            ttnn.deallocate(y)
+            y = y1
+
+        if total is None:
+            total = y
+        else:
+            t_new = ttnn.add(total, y)
+            ttnn.deallocate(total)
+            ttnn.deallocate(y)
+            total = t_new
+
+        if save_for_backward:
+            saved_channels.append((ch, x_dev, in_dim, in_even))
+        else:
+            ttnn.deallocate(x_dev)
+
+    if save_for_backward:
+        return total, DevicePairCondState(
+            dev,
+            saved_channels,
+            m_col_dev=m_col_dev,
+            m_row_dev=m_row_dev,
+            m_3d_dev=m_3d_dev,
+            is_pair=is_pair,
+        )
+
+    for t in (m_col_dev, m_row_dev, m_3d_dev):
+        if t is not None and t.is_allocated():
+            ttnn.deallocate(t)
+    return total, None
+
+
+def project_pair_conditioning_spmd(
+    cond_reg,
+    batch: Optional[Mapping[str, Any]],
+    mask,
+    dev,
+    *,
+    out_dtype,
+    save_for_backward: bool = False,
+    extracted: Optional[Mapping[str, Any]] = None,
+):
+    """Backward-compatible wrapper for ``project_linear_conditioning_spmd(..., target='pair')``."""
+    return project_linear_conditioning_spmd(
+        cond_reg,
+        "pair",
+        batch,
+        mask,
+        dev,
+        out_dtype=out_dtype,
+        save_for_backward=save_for_backward,
+        extracted=extracted,
+    )
+
 
