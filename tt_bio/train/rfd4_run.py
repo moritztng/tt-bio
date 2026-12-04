@@ -1451,6 +1451,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         or getattr(live_bridge.ae_encoder, "backend", None) != "device"
                     )
                 )
+                _tpf0 = time.time()
                 if can_bg_live:
                     rank_items, pref = spmd_prefetcher.get_live(
                         step, lambda pool, s_idx=step: _fetch_live_step(s_idx, pool=pool),
@@ -1458,8 +1459,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 else:
                     rank_items = _fetch_live_step(step)
                     pref = None
+                _prefetch_wait_s = round(time.time() - _tpf0, 5)
                 rank_bts = [it[1] for it in rank_items]
                 cond_ext_cand = pref.cond_extracted if pref is not None else None
+                cond_ext_dedup = (pref.cond_extracted_dedup or {}) if pref is not None else {}
                 if use_dev_prep and (cond_reg is None or cond_ext_cand is not None):
                     stacked_bt = None
                 elif use_dev_prep and cond_only_keys is not None:
@@ -1486,6 +1489,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 )
                 pref = spmd_prefetcher.get(step, rank_bts) if spmd_prefetcher is not None else None
                 cond_ext_cand = pref.cond_extracted if pref is not None else None
+                cond_ext_dedup = (pref.cond_extracted_dedup or {}) if pref is not None else {}
                 if stacked_bt is None and cond_reg is not None and cond_ext_cand is None:
                     if cond_only_keys is not None:
                         stacked_bt = stack_batches(rank_bts, keys=cond_only_keys)
@@ -1523,6 +1527,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             )
             mk = _trunk_masks_spmd(mask_cand)
             phase = {}
+            if a.phase_timing and live_bridge is not None:
+                phase["prefetch_wait_s"] = _prefetch_wait_s
+                if pref is not None:
+                    phase["prefetch_bg_s"] = pref.bg_s
             want_penult = a.win_pre == "reuse" and step_depth > 1
             pool = _get_spmd_pool()
             if a.phase_timing:
@@ -1558,34 +1566,85 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             if a.phase_timing:
                 ttnn.synchronize_device(dev)
                 _tc0 = time.time()
+            cand_cond_cache = {"seq": None, "pair": None}
+
+            def _cond_ext_full_for(target: str):
+                if cond_ext_cand is None:
+                    return None
+                out = {}
+                for ch in cond_reg.channels_for(target):
+                    n_c = ch.spec.name
+                    if n_c in cond_ext_cand:
+                        t_c = cond_ext_cand[n_c]
+                        if cond_ext_dedup.get(n_c, False):
+                            t_c = t_c.repeat_interleave(K, dim=0)
+                        out[n_c] = t_c
+                return out
+
             def _apply_cond_cand_spmd(s0_t, zk0_t, ck_t):
                 if cond_reg is None:
                     return s0_t, zk0_t, ck_t
                 with torch.no_grad():
                     seq_l = int(mask_cand.shape[1])
+                    cand_mask_all_ones = (mk[0] is None)
+                    mask_k_const = (
+                        cand_mask_all_ones
+                        or K == 1
+                        or bool(torch.equal(
+                            mask_cand.reshape(world, K, seq_l),
+                            mask_cand[::K].unsqueeze(1).expand(world, K, seq_l),
+                        ))
+                    )
+                    mask_dedup = None if cand_mask_all_ones else mask_cand[::K]
+
                     if cond_reg.has_target("seq"):
+                        seq_chs = cond_reg.channels_for("seq")
+                        seq_all_dedup = (
+                            cond_ext_cand is not None
+                            and mask_k_const
+                            and all(cond_ext_dedup.get(ch.spec.name, False) for ch in seq_chs)
+                        )
                         if can_project_target_on_device(cond_reg, "seq"):
-                            ds0_dev, _ = project_linear_conditioning_spmd(
-                                cond_reg, "seq", stacked_bt, mask_cand, dev,
-                                out_dtype=s0_t.dtype, save_for_backward=False,
-                                extracted=cond_ext_cand,
-                            )
+                            if seq_all_dedup and use_dev_win:
+                                ds0_dev, seq_st = project_linear_conditioning_spmd(
+                                    cond_reg, "seq", stacked_bt, mask_dedup, dev,
+                                    out_dtype=s0_t.dtype, save_for_backward=True,
+                                    extracted=cond_ext_cand,
+                                )
+                                cand_cond_cache["seq"] = (ds0_dev, seq_st)
+                                s0_new = ttnn.add(s0_t, ds0_dev)
+                                ttnn.deallocate(s0_t)
+                                s0_t = s0_new
+                            else:
+                                ds0_dev, _ = project_linear_conditioning_spmd(
+                                    cond_reg, "seq", stacked_bt,
+                                    (mask_dedup if seq_all_dedup else mask_cand), dev,
+                                    out_dtype=s0_t.dtype, save_for_backward=False,
+                                    extracted=(cond_ext_cand if seq_all_dedup else _cond_ext_full_for("seq")),
+                                )
+                                s0_new = ttnn.add(s0_t, ds0_dev)
+                                ttnn.deallocate(ds0_dev)
+                                ttnn.deallocate(s0_t)
+                                s0_t = s0_new
                         else:
-                            ds0 = cond_reg.delta_sequence(stacked_bt, seq_len=seq_l, mask=mask_cand, extracted=cond_ext_cand)
+                            ds0 = cond_reg.delta_sequence(
+                                stacked_bt, seq_len=seq_l, mask=mask_cand, extracted=_cond_ext_full_for("seq"),
+                            )
                             ds0_dev = put_sharded(ds0, dev, dtype=s0_t.dtype)
-                        s0_new = ttnn.add(s0_t, ds0_dev)
-                        ttnn.deallocate(ds0_dev)
-                        ttnn.deallocate(s0_t)
-                        s0_t = s0_new
+                            s0_new = ttnn.add(s0_t, ds0_dev)
+                            ttnn.deallocate(ds0_dev)
+                            ttnn.deallocate(s0_t)
+                            s0_t = s0_new
                     if cond_reg.has_target("cond"):
+                        cond_ext_c = _cond_ext_full_for("cond")
                         all_global_unmasked = (
                             all(ch.spec.kind == "global" for ch in cond_reg.channels_for("cond"))
-                            and bool(torch.all(mask_cand == 1).item())
+                            and cand_mask_all_ones
                         )
                         if all_global_unmasked:
-                            dc0 = cond_reg.delta_cond(stacked_bt, seq_len=None, mask=None, extracted=cond_ext_cand)
+                            dc0 = cond_reg.delta_cond(stacked_bt, seq_len=None, mask=None, extracted=cond_ext_c)
                         else:
-                            dc0 = cond_reg.delta_cond(stacked_bt, seq_len=seq_l, mask=mask_cand, extracted=cond_ext_cand)
+                            dc0 = cond_reg.delta_cond(stacked_bt, seq_len=seq_l, mask=mask_cand, extracted=cond_ext_c)
                         dc0_dev = put_sharded(dc0, dev, dtype=trunk.dtype)
                         ck_new = []
                         for _c in ck_t:
@@ -1595,19 +1654,42 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         ttnn.deallocate(dc0_dev)
                         ck_t = ck_new
                     if cond_reg.has_target("pair"):
+                        pair_chs = cond_reg.channels_for("pair")
+                        pair_all_dedup = (
+                            cond_ext_cand is not None
+                            and mask_k_const
+                            and all(cond_ext_dedup.get(ch.spec.name, False) for ch in pair_chs)
+                        )
                         if can_project_pair_on_device(cond_reg):
-                            dz0_dev, _ = project_pair_conditioning_spmd(
-                                cond_reg, stacked_bt, mask_cand, dev,
-                                out_dtype=zk0_t.dtype, save_for_backward=False,
-                                extracted=cond_ext_cand,
-                            )
+                            if pair_all_dedup:
+                                dz0_dev, pair_st = project_pair_conditioning_spmd(
+                                    cond_reg, stacked_bt, mask_dedup, dev,
+                                    out_dtype=zk0_t.dtype, save_for_backward=True,
+                                    extracted=cond_ext_cand,
+                                )
+                                cand_cond_cache["pair"] = (dz0_dev, pair_st)
+                                zk0_new = ttnn.add(zk0_t, dz0_dev)
+                                ttnn.deallocate(zk0_t)
+                                zk0_t = zk0_new
+                            else:
+                                dz0_dev, _ = project_pair_conditioning_spmd(
+                                    cond_reg, stacked_bt, mask_cand, dev,
+                                    out_dtype=zk0_t.dtype, save_for_backward=False,
+                                    extracted=_cond_ext_full_for("pair"),
+                                )
+                                zk0_new = ttnn.add(zk0_t, dz0_dev)
+                                ttnn.deallocate(dz0_dev)
+                                ttnn.deallocate(zk0_t)
+                                zk0_t = zk0_new
                         else:
-                            dz0 = cond_reg.delta_pair(stacked_bt, mask=mask_cand, extracted=cond_ext_cand)
+                            dz0 = cond_reg.delta_pair(
+                                stacked_bt, mask=mask_cand, extracted=_cond_ext_full_for("pair"),
+                            )
                             dz0_dev = put_sharded(dz0, dev, dtype=zk0_t.dtype)
-                        zk0_new = ttnn.add(zk0_t, dz0_dev)
-                        ttnn.deallocate(dz0_dev)
-                        ttnn.deallocate(zk0_t)
-                        zk0_t = zk0_new
+                            zk0_new = ttnn.add(zk0_t, dz0_dev)
+                            ttnn.deallocate(dz0_dev)
+                            ttnn.deallocate(zk0_t)
+                            zk0_t = zk0_new
                 return s0_t, zk0_t, ck_t
 
             pair_st = pref.pair_stacked if pref is not None else None
@@ -1632,6 +1714,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         ttnn.synchronize_device(dev)
                         phase["cand_prep_s"] = round(time.time() - _tp0, 5)
                         _tk0 = time.time()
+                    # Launch step+1 weight-free CPU prefetch right before candidate trunk dispatch:
+                    # overlaps host work against the full pure-C++ device window
+                    # (cand_run + win_trunk + win_bwd + opt + refold) with zero GIL contention
+                    # against cand_pair / cand_prep.
+                    _submit_next_prefetch()
                     if spmd_tracer is not None:
                         res_cand = spmd_tracer.run_untaped_trunk(
                             "cand", trunk, s0_tt, zk0, ck_tt, mk, return_penultimate=want_penult,
@@ -1640,11 +1727,6 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         res_cand = trunk(s0_tt, zk0, ck_tt, mk, return_penultimate=True)
                     else:
                         res_cand = trunk(s0_tt, zk0, ck_tt, mk)
-                    # Launch step+1 weight-free CPU prefetch right after candidate trunk dispatch:
-                    # overlaps ~320 ms host work against ~1.0-1.8 s of pure-C++ device traces
-                    # (cand_run + win_trunk + win_bwd + opt + refold) with zero GIL contention
-                    # against cand_pair / cand_prep.
-                    _submit_next_prefetch()
                     if want_penult:
                         sk, zk, penult_k = res_cand
                     else:
@@ -1776,16 +1858,27 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 bw_seq_len = int(bw_mask.shape[1])
                 cond_ext_win = None
                 if cond_ext_cand is not None:
-                    win_idx_t = torch.tensor(
-                        [r * K + int(w) for r, w in enumerate(win_indices)],
-                        dtype=torch.long,
-                    )
-                    cond_ext_win = {
-                        name: t.index_select(0, win_idx_t)
-                        for name, t in cond_ext_cand.items()
-                    }
+                    win_idx_t = None
+                    cond_ext_win = {}
+                    for name, t in cond_ext_cand.items():
+                        if cond_ext_dedup.get(name, False):
+                            cond_ext_win[name] = t
+                        else:
+                            if win_idx_t is None:
+                                win_idx_t = torch.tensor(
+                                    [r * K + int(w) for r, w in enumerate(win_indices)],
+                                    dtype=torch.long,
+                                )
+                            cond_ext_win[name] = t.index_select(0, win_idx_t)
                 if use_dev_win and cond_reg.has_target("seq"):
-                    if can_project_target_on_device(cond_reg, "seq"):
+                    cached_seq = cand_cond_cache["seq"]
+                    if cached_seq is not None and cached_seq[0].dtype == ttnn.float32:
+                        ds_win_dev, seq_cond_state = cached_seq
+                        cand_cond_cache["seq"] = None
+                        cond_dealloc.append(ds_win_dev)
+                        s_i_cond_val = ttnn.add(s_i_dev, ds_win_dev)
+                        cond_dealloc.append(s_i_cond_val)
+                    elif can_project_target_on_device(cond_reg, "seq"):
                         ds_win_dev, seq_cond_state = project_linear_conditioning_spmd(
                             cond_reg, "seq", stacked_bw, bw_mask, dev,
                             out_dtype=ttnn.float32, save_for_backward=True,
@@ -1803,7 +1896,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 if use_dev_win and cond_reg.has_target("cond"):
                     dc_win_global_bcast = (
                         all(ch.spec.kind == "global" for ch in cond_reg.channels_for("cond"))
-                        and bool(torch.all(bw_mask == 1).item())
+                        and (m1[0] is None)
                     )
                     if dc_win_global_bcast:
                         dc_win = cond_reg.delta_cond(stacked_bw, seq_len=None, mask=None, extracted=cond_ext_win)
@@ -1814,7 +1907,17 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     c_last_cond_val = ttnn.add(c_last_dev, dc_win_br.value)
                     cond_dealloc.append(c_last_cond_val)
                 if cond_reg.has_target("pair"):
-                    if can_project_pair_on_device(cond_reg):
+                    cached_pair = cand_cond_cache["pair"]
+                    if cached_pair is not None and cached_pair[0].dtype == z_in_pre.value.dtype:
+                        dz_win_dev, pair_cond_state = cached_pair
+                        cand_cond_cache["pair"] = None
+                        cond_dealloc.append(dz_win_dev)
+                        if spmd_tracer is not None or (a.win_pre == "suspend" and step_depth > 1):
+                            z_in_cond_val = ttnn.add(z_in_pre.value, dz_win_dev)
+                            cond_dealloc.append(z_in_cond_val)
+                        if spmd_tracer is None:
+                            dz_win_br = ag.Tensor(dz_win_dev, requires_grad=True)
+                    elif can_project_pair_on_device(cond_reg):
                         dz_win_dev, pair_cond_state = project_pair_conditioning_spmd(
                             cond_reg, stacked_bw, bw_mask, dev,
                             out_dtype=z_in_pre.value.dtype, save_for_backward=True,
@@ -1833,6 +1936,15 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         if spmd_tracer is not None or (a.win_pre == "suspend" and step_depth > 1):
                             z_in_cond_val = ttnn.add(z_in_pre.value, dz_win_br.value)
                             cond_dealloc.append(z_in_cond_val)
+                for _ck in ("seq", "pair"):
+                    _left = cand_cond_cache[_ck]
+                    if _left is not None:
+                        _lt, _lst = _left
+                        if _lt is not None and _lt.is_allocated():
+                            ttnn.deallocate(_lt)
+                        if _lst is not None:
+                            _lst.deallocate()
+                        cand_cond_cache[_ck] = None
 
             prev = None
             keep = ()
@@ -2297,6 +2409,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 dev_win_glue = DeviceWinnerGlue(glue, factory_split, dev, tracer=spmd_tracer)
             if live_bridge is None or live_bridge.ae_encoder is None or getattr(live_bridge.ae_encoder, "backend", None) != "device":
                 spmd_prefetcher = SPMDPrefetcher(factory_split, res_pair=res_pair, cond_reg=cond_reg)
+                # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
+                # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
+                if torch.get_num_threads() > 4:
+                    torch.set_num_threads(2)
         refold_hook = make_rfd4_refold_hook(
             trunk, glue if real else None,
             host_glue_params=host_glue_params,

@@ -215,8 +215,7 @@ def _repeat_tree(obj: Any, k: int):
     if isinstance(obj, Mapping):
         return {key: _repeat_tree(val, k) for key, val in obj.items()}
     if torch.is_tensor(obj) and obj.ndim >= 1 and int(obj.shape[0]) == 1:
-        reps = (k,) + (1,) * (obj.ndim - 1)
-        return obj.repeat(*reps).contiguous()
+        return obj.expand(k, *obj.shape[1:])
     if isinstance(obj, np.ndarray) and obj.ndim >= 1 and int(obj.shape[0]) == 1:
         reps = (k,) + (1,) * (obj.ndim - 1)
         return np.tile(obj, reps)
