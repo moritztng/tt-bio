@@ -929,13 +929,15 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     levers = trunk._levers
     n, D, P, C_ = a.n, cfg["token_dim"], cfg["pair_repr_dim"], cfg["dim_cond"]
     cond_reg = conditioning
-    if cond_reg is None and a.cond_spec:
-        from tt_bio.train.conditioning import load_registry
-        cond_reg = load_registry(a.cond_spec)
-    if cond_reg is not None and len(cond_reg):
-        cond_reg.resolve_dims(seq_dim=D, pair_dim=P, cond_dim=C_)
-    else:
-        cond_reg = None
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(int(getattr(a, "seed", 0) or 0))
+        if cond_reg is None and a.cond_spec:
+            from tt_bio.train.conditioning import load_registry
+            cond_reg = load_registry(a.cond_spec)
+        if cond_reg is not None and len(cond_reg):
+            cond_reg.resolve_dims(seq_dim=D, pair_dim=P, cond_dim=C_)
+        else:
+            cond_reg = None
     g = torch.Generator().manual_seed(3)
     cond = torch.randn(1, n, C_, generator=g)
     Cs = torch.randn(1, n, D, generator=g)
