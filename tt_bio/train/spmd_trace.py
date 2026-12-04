@@ -354,6 +354,9 @@ class PrefetchedStep:
     cand_meta: dict                       # compact candidate scoring metadata (~12 small arrays)
     cf_static_2d: Optional[torch.Tensor] = None    # [world*K, cf_pad] when cf is row-constant
     pair_stacked: Optional[dict] = None            # pre-stacked uint32 pair index tensors
+    cond_extracted: Optional[dict] = None          # pre-extracted raw conditioning tensors ([world, ...] if dedup else [world*K, ...])
+    cond_extracted_dedup: Optional[dict] = None    # {name: bool} True when channel is K-invariant ([world, ...])
+    bg_s: float = 0.0                              # wall time spent inside background _compute / _compute_live
 
 
 class SPMDPrefetcher:
@@ -370,17 +373,28 @@ class SPMDPrefetcher:
         factory_split: FactoryStaticSplit,
         *,
         res_pair=None,
-        max_workers: int = 4,
+        cond_reg=None,
+        max_workers: Optional[int] = None,
     ):
+        import os as _os
+
         self.factory_split = factory_split
         self.res_pair = res_pair
-        self._inner = ThreadPoolExecutor(max_workers=max(1, int(max_workers)))
+        self.cond_reg = cond_reg
+        n_workers = (
+            4 if max_workers is None else max(1, int(max_workers))
+        )
+        self._inner = ThreadPoolExecutor(max_workers=n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
         self._pending: Optional[Tuple[int, Future]] = None
+        self._ir_bufs: Optional[list[torch.Tensor]] = None
+        self._ir_buf_shape: Optional[tuple] = None
 
     def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
+        import time as _time
         from .rfd4_heads import extract_cand_score_meta
 
+        _tc0 = _time.perf_counter()
         self.factory_split.ensure_probed(rank_bts[0])
         fs = self.factory_split
         rp = self.res_pair
@@ -392,8 +406,16 @@ class SPMDPrefetcher:
         world = len(rank_bts)
         k_local = int(rank_bts[0]["padding_mask"].shape[0])
         n_tok = int(rank_bts[0]["padding_mask"].shape[1])
-        # Pre-allocate one contiguous ir_static buffer (eliminates 122 MB torch.cat copy + page faults).
-        ir_static = torch.zeros((world * k_local, n_tok, ir_pad_in), dtype=torch.float32)
+        # Double-buffer contiguous ir_static across steps (eliminates ~100 MB mmap/page-fault churn per step).
+        ir_shape = (world * k_local, n_tok, ir_pad_in)
+        if self._ir_bufs is None or self._ir_buf_shape != ir_shape:
+            self._ir_bufs = [
+                torch.zeros(ir_shape, dtype=torch.float32),
+                torch.zeros(ir_shape, dtype=torch.float32),
+            ]
+            self._ir_buf_shape = ir_shape
+        ir_static = self._ir_bufs[step_idx & 1]
+        ir_static.zero_()
 
         def _one_rank(item):
             r_idx, b = item
@@ -403,13 +425,23 @@ class SPMDPrefetcher:
                 fs.ir.build_static_template_into(b, ir_static[r_idx * k_local:(r_idx + 1) * k_local])
                 st_enc = rp.encode_static(b) if rp is not None else None
                 pcf = rp.extract_pair_cond_feats(b) if rp is not None else None
-                return cf_2d, cf_3d, st_enc, pcf
+                ce = None
+                if self.cond_reg is not None:
+                    ce = {}
+                    for ch in self.cond_reg._channels.values():
+                        raw = ch._extract(b).detach()
+                        if k_local > 1 and int(raw.shape[0]) == k_local and torch.equal(raw, raw[:1].expand_as(raw)):
+                            ce[ch.spec.name] = (raw[:1], True)
+                        else:
+                            ce[ch.spec.name] = (raw, False)
+                return cf_2d, cf_3d, st_enc, pcf, ce
 
         indexed = list(enumerate(rank_bts))
         if world > 1:
             rows = list(self._inner.map(_one_rank, indexed))
         else:
             rows = [_one_rank(indexed[0])]
+        _tc1 = _time.perf_counter()
 
         if all(r[0] is not None for r in rows):
             cf_static_2d = torch.cat([r[0] for r in rows], dim=0)
@@ -468,7 +500,27 @@ class SPMDPrefetcher:
                     "bins": bins_stacked,
                 }
 
+        _tc2 = _time.perf_counter()
+        cond_extracted = None
+        cond_extracted_dedup = None
+        if self.cond_reg is not None:
+            cond_extracted = {}
+            cond_extracted_dedup = {}
+            for name in self.cond_reg.names:
+                all_d = all(r[4][name][1] for r in rows)
+                if all_d:
+                    cond_extracted[name] = torch.cat([r[4][name][0] for r in rows], dim=0)
+                    cond_extracted_dedup[name] = True
+                else:
+                    parts = [
+                        (r[4][name][0].expand(k_local, *r[4][name][0].shape[1:]) if r[4][name][1] else r[4][name][0])
+                        for r in rows
+                    ]
+                    cond_extracted[name] = torch.cat(parts, dim=0)
+                    cond_extracted_dedup[name] = False
+        _tc3 = _time.perf_counter()
         cand_meta = extract_cand_score_meta(rank_bts)
+        _tc4 = _time.perf_counter()
         return PrefetchedStep(
             step_idx=step_idx,
             cf_static=cf_static,
@@ -478,6 +530,9 @@ class SPMDPrefetcher:
             cand_meta=cand_meta,
             cf_static_2d=cf_static_2d,
             pair_stacked=pair_stacked,
+            cond_extracted=cond_extracted,
+            cond_extracted_dedup=cond_extracted_dedup,
+            bg_s=round(_tc4 - _tc0, 5),
         )
 
     def submit(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> None:
@@ -491,6 +546,27 @@ class SPMDPrefetcher:
             self._pending = None
             return fut.result()
         return self._compute(step_idx, rank_bts)
+
+    def _compute_live(self, step_idx: int, fetch_fn) -> Tuple[list, PrefetchedStep]:
+        import time as _time
+        t0 = _time.perf_counter()
+        rank_items = fetch_fn(self._inner)
+        rank_bts = [it[1] for it in rank_items]
+        pref = self._compute(step_idx, rank_bts)
+        pref.bg_s = round(_time.perf_counter() - t0, 5)
+        return rank_items, pref
+
+    def submit_live(self, step_idx: int, fetch_fn) -> None:
+        if self._pending is not None and self._pending[0] == step_idx:
+            return
+        self._pending = (step_idx, self._bg.submit(self._compute_live, step_idx, fetch_fn))
+
+    def get_live(self, step_idx: int, fetch_fn) -> Tuple[list, PrefetchedStep]:
+        if self._pending is not None and self._pending[0] == step_idx:
+            _, fut = self._pending
+            self._pending = None
+            return fut.result()
+        return self._compute_live(step_idx, fetch_fn)
 
     def close(self) -> None:
         if self._pending is not None:

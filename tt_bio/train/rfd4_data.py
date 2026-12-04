@@ -215,8 +215,7 @@ def _repeat_tree(obj: Any, k: int):
     if isinstance(obj, Mapping):
         return {key: _repeat_tree(val, k) for key, val in obj.items()}
     if torch.is_tensor(obj) and obj.ndim >= 1 and int(obj.shape[0]) == 1:
-        reps = (k,) + (1,) * (obj.ndim - 1)
-        return obj.repeat(*reps).contiguous()
+        return obj.expand(k, *obj.shape[1:])
     if isinstance(obj, np.ndarray) and obj.ndim >= 1 and int(obj.shape[0]) == 1:
         reps = (k,) + (1,) * (obj.ndim - 1)
         return np.tile(obj, reps)
@@ -789,13 +788,13 @@ class RFD4BatchBridge:
 
         return ex_name, expanded, meta, {}, {}
 
-    def next_example(
+    def next_raw(
         self,
         *,
         step: Optional[int] = None,
         example_idx: Optional[int] = None,
-    ) -> Tuple[str, dict, dict, dict, dict]:
-        """Fetch, validate, encode, and dynamically corrupt the next example."""
+    ) -> Tuple[str, dict, int, int]:
+        """Pop the next raw example sequentially (thread-safe prep before parallel ``adapt_batch``)."""
         if not self._raw_queue:
             self._refill_queue()
         ex_name, raw = self._raw_queue.popleft()
@@ -804,6 +803,16 @@ class RFD4BatchBridge:
         self._consumed_examples += 1
         if step is None:
             self._step_counter += 1
+        return ex_name, raw, cur_step, cur_idx
+
+    def next_example(
+        self,
+        *,
+        step: Optional[int] = None,
+        example_idx: Optional[int] = None,
+    ) -> Tuple[str, dict, dict, dict, dict]:
+        """Fetch, validate, encode, and dynamically corrupt the next example."""
+        ex_name, raw, cur_step, cur_idx = self.next_raw(step=step, example_idx=example_idx)
         return self.adapt_batch(raw, step=cur_step, example_idx=cur_idx, name=ex_name)
 
     def __iter__(self) -> Iterator[Tuple[str, dict, dict, dict, dict]]:
