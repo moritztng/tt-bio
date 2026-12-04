@@ -36,12 +36,28 @@ import time
 
 from tt_bio.envflags import env_flag
 
-#: Parameters whose upstream gradient is identically zero on unconditional batches (D29).
-#: Selected by ``--exempt default`` (used by Tier 0, which has no ``perf/`` tree in a wheel).
+#: Parameters whose upstream gradient is identically zero on standard protein/binder batches
+#: that omit optional auxiliary labels (secondary structure, formal charge/motif tokens,
+#: insertion targets, or masked-sequence targets). Selected by ``--exempt default`` (used by
+#: Tier 0 and ``train_rfd4()``); trunk weights and custom ``cond.*`` parameters are never exempt.
 UPSTREAM_EXEMPT = {
     "glue.init_repr_factory.feat_creators.7.ss_embedding.weight":
         "upstream Embedding(4, 16, padding_idx=0) and every unconditional token is NONE "
         "(index 0): upstream gradient is an exact zero (r4t-accuracy D29)",
+    "glue.init_repr_factory.feat_creators.16.embedding.weight":
+        "optional token-feature embedding (formal charge / motif flag): zero gradient when "
+        "batches omit non-zero entries in feature creator 16",
+    "glue.init_repr_factory.feat_creators.17.embedding.weight":
+        "optional token-feature embedding: zero gradient when batches omit non-zero entries "
+        "in feature creator 17",
+    "glue.insertion_q_proj.weight":
+        "insertion-prediction head: zero gradient when batches have no insertion loss term",
+    "glue.insertion_k_proj.weight":
+        "insertion-prediction head: zero gradient when batches have no insertion loss term",
+    "glue.sequence_readout.0.weight":
+        "sequence-prediction head: zero gradient when batches have no masked-sequence loss term",
+    "glue.sequence_readout.1.weight":
+        "sequence-prediction head: zero gradient when batches have no masked-sequence loss term",
 }
 
 
