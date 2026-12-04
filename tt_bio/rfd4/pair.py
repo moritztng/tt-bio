@@ -116,6 +116,7 @@ class PairInputs:
     scale: torch.Tensor  # [b, n, n] fp32
     gamma: torch.Tensor  # [b, pair] fp32
     beta: torch.Tensor  # [b, pair] fp32
+    delta: torch.Tensor | None = None  # optional [b, n, n, pair] custom pair conditioning
 
 
 class PairSplit:
@@ -272,7 +273,10 @@ class PairSplit:
         pair on entry."""
         x = p.constant.proj.double() + self.w_step.double()[p.bins]
         wg = self.ln_weight.double() * p.gamma.double()
-        return x * p.scale.double()[..., None] * wg[:, None, None] + p.beta.double()[:, None, None]
+        out = x * p.scale.double()[..., None] * wg[:, None, None] + p.beta.double()[:, None, None]
+        if p.delta is not None:
+            out = out + p.delta.double()
+        return out
 
 
 class PairOnCard:
@@ -332,7 +336,7 @@ class PairOnCard:
             scale = torch.nn.functional.pad(scale, [0, npad, 0, npad])
         z = self.one_program(const, bins, scale, p.gamma, p.beta)
         if z is not None:
-            return z
+            return self._add_delta(z, p.delta, npad)
         rows = self.rows(bins)
         full = const if int(const.shape[0]) == int(bins.shape[0]) else ttnn.concat([const] * int(bins.shape[0]), dim=0)
         x = ttnn.add(rows, full)
@@ -352,7 +356,22 @@ class PairOnCard:
         z = ttnn.add(x, beta)
         for t in (x, wg, beta):
             ttnn.deallocate(t)
-        return z
+        return self._add_delta(z, p.delta, npad)
+
+    def _add_delta(self, z, delta: torch.Tensor | None, npad: int):
+        if delta is None:
+            return z
+        import ttnn
+        from ..tenstorrent import upload
+
+        d = delta.float()
+        if npad:
+            d = torch.nn.functional.pad(d, [0, 0, 0, npad, 0, npad])
+        d_tt = upload(d.contiguous(), dtype=z.dtype, device=self.device)
+        out = ttnn.add(z, d_tt)
+        ttnn.deallocate(d_tt)
+        ttnn.deallocate(z)
+        return out
 
     def one_program(self, const, bins: torch.Tensor, scale: torch.Tensor, gamma, beta, unit: bool = False):
         """The same z as the ttnn ops below, as one program (`tt_bio.pair_build`), or None where it declines.
