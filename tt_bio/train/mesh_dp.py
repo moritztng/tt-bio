@@ -545,6 +545,8 @@ def select_per_rank_candidate(t, win_indices: Sequence[int], device):
     sh = [int(d) for d in t.shape]
     if len(set(win_indices)) == 1:
         w = int(win_indices[0])
+        if sh[0] == 1 and w == 0:
+            return ttnn.clone(t)
         return ttnn.slice(t, [w] + [0] * (len(sh) - 1), [w + 1] + sh[1:])
 
     k = sh[0]
