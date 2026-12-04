@@ -204,14 +204,22 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # conformers are upstream's own, as Mol-1 reads its own: `ccd_table.npz` beside the checkpoint (written
     # from upstream's CCD pickle by protenix_data.write_conformer_table), or $TT_BIO_OPENDDE_V2_CONFORMERS.
     if cfg.get("model") == "opendde-v2":
-        cfg["opendde_ckpt"] = cfg.get("checkpoint") or os.environ.get("TT_BIO_OPENDDE_V2")
-        if not cfg["opendde_ckpt"]:
-            raise RuntimeError("--model opendde-v2 needs its checkpoint: pass --checkpoint or set TT_BIO_OPENDDE_V2")
+        ckpt = cfg.get("checkpoint") or os.environ.get("TT_BIO_OPENDDE_V2")
+        if not ckpt:
+            staged_ckpt = Path(cache) / "opendde-v2" / "opendde_v2_rc_bf16.pt"
+            if staged_ckpt.is_file():
+                ckpt = str(staged_ckpt)
+        if not ckpt or not Path(ckpt).is_file():
+            raise FileNotFoundError(
+                f"--model opendde-v2 needs its checkpoint ({ckpt or Path(cache) / 'opendde-v2' / 'opendde_v2_rc_bf16.pt'}): "
+                "pass --checkpoint or set TT_BIO_OPENDDE_V2")
+        cfg["opendde_ckpt"] = ckpt
         table = os.environ.get("TT_BIO_OPENDDE_V2_CONFORMERS") or Path(cfg["opendde_ckpt"]).with_name("ccd_table.npz")
         if not Path(table).is_file():
-            raise RuntimeError(f"--model opendde-v2 reads upstream's reference conformers from {table}, which is missing; "
-                               "write it with tt_bio.protenix_data.write_conformer_table from upstream's "
-                               "components.cif.rdkit_mol.pkl")
+            raise FileNotFoundError(
+                f"--model opendde-v2 reads upstream's reference conformers from {table}, which is missing; "
+                "write it with tt_bio.protenix_data.write_conformer_table from upstream's "
+                "components.cif.rdkit_mol.pkl")
         cfg["conformer_table"] = str(table)
         cfg["mol_dir"] = str(weights.fetch("mols"))
         return
@@ -1862,7 +1870,7 @@ class _WorkerState:
                                        bonds=bonds, paired_a3ms=paired_a3ms,
                                        modifications=[mods for *_x, mods in chains],
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],
-                                       template_dir=tmpl_dir, template_all_gap=True,
+                                       template_dir=tmpl_dir, template_all_gap=(model == "opendde-v2"),
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
         feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
         if side and side.get("templates") and cfg.get("use_template"):
