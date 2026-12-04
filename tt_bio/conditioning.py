@@ -26,6 +26,7 @@ __all__ = [
     "ConditioningRegistry",
     "load_registry",
     "developability_channels",
+    "renal_clearance_channels",
 ]
 
 ChannelKind = Literal["sequence", "pair", "global"]
@@ -435,6 +436,26 @@ _AA_AGG = np.array(
      0.8, -0.7, 0.5, 0.9, -0.8, -0.2, 0.1, 0.7, 0.7, 0.8] + [0.0] * 12,
     dtype=np.float32,
 )
+# Oxidation susceptibility in standard 20-AA order (M=12, C=4, W=17, H=8, Y=18).
+_AA_OXIDATION = np.array(
+    [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.4, 0.0,
+     0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.3, 0.0] + [0.0] * 12,
+    dtype=np.float32,
+)
+
+
+def _lookup_explicit(batch: dict, *keys: str):
+    import torch
+
+    cond = batch.get("cond")
+    for k in keys:
+        if k in batch:
+            raw = batch[k]
+            return raw if isinstance(raw, torch.Tensor) else torch.as_tensor(np.asarray(raw), dtype=torch.float32)
+        if isinstance(cond, dict) and k in cond:
+            raw = cond[k]
+            return raw if isinstance(raw, torch.Tensor) else torch.as_tensor(np.asarray(raw), dtype=torch.float32)
+    return None
 
 
 def _extract_res_dev(batch: dict):
@@ -510,6 +531,119 @@ def developability_channels(init: InitMode = "zero") -> ConditioningRegistry:
         in_dim=2,
         target="cond",
         extractor=_extract_global_dev,
+        init=init,
+    )
+    return reg
+
+
+# Standard 20-AA indices for sequence-motif detection:
+# N=2, D=3, C=4, G=7, M=12, S=15, W=17.
+_DEAMID_PAIRS = ((2, 7), (2, 15), (3, 7), (3, 15))  # NG, NS, DG, DS
+_OX_CLUSTER_AA = (4, 12, 17)  # C, M, W
+
+
+def _extract_res_renal_clearance(batch: dict):
+    import torch
+
+    explicit = _lookup_explicit(batch, "res_renal_clearance")
+    if explicit is not None:
+        return explicit
+    rt = batch["residue_type"]
+    rt_np = rt.detach().cpu().numpy() if isinstance(rt, torch.Tensor) else np.asarray(rt)
+    idx = np.clip(rt_np.astype(np.int64), 0, len(_AA_CHARGE) - 1)
+    q = _AA_CHARGE[idx]
+    h = _AA_HYDRO[idx]
+    ox = _AA_OXIDATION[idx]
+    agg = _AA_AGG[idx]
+
+    motif = np.zeros_like(q, dtype=np.float32)
+    if idx.shape[1] >= 2:
+        left, right = idx[:, :-1], idx[:, 1:]
+        pair_hit = np.zeros(left.shape, dtype=bool)
+        for a, b in _DEAMID_PAIRS:
+            pair_hit |= (left == a) & (right == b)
+        ox_l = np.isin(left, _OX_CLUSTER_AA)
+        ox_r = np.isin(right, _OX_CLUSTER_AA)
+        pair_hit |= ox_l & ox_r
+        mask = batch.get("padding_mask")
+        if mask is not None:
+            m = (mask.detach().cpu().numpy() if isinstance(mask, torch.Tensor) else np.asarray(mask)) > 0
+            pair_hit &= m[:, :-1] & m[:, 1:]
+        motif[:, :-1] = np.where(pair_hit, 1.0, motif[:, :-1])
+        motif[:, 1:] = np.where(pair_hit, 1.0, motif[:, 1:])
+
+    feats = np.stack([q, h, ox, motif, agg], axis=-1).astype(np.float32)
+    return torch.from_numpy(feats)
+
+
+def _extract_pair_renal_clearance(batch: dict):
+    explicit = _lookup_explicit(batch, "pair_renal_clearance")
+    if explicit is not None:
+        return explicit
+    return _extract_pair_dev(batch)
+
+
+def _extract_global_energetics(batch: dict):
+    import torch
+
+    explicit = _lookup_explicit(batch, "global_energetics", "energetics")
+    if explicit is not None:
+        return explicit
+    rt = batch["residue_type"]
+    rt_np = rt.detach().cpu().numpy() if isinstance(rt, torch.Tensor) else np.asarray(rt)
+    idx = np.clip(rt_np.astype(np.int64), 0, len(_AA_CHARGE) - 1)
+    q = _AA_CHARGE[idx]
+    h = _AA_HYDRO[idx]
+    ox = _AA_OXIDATION[idx]
+    mask = batch.get("padding_mask")
+    if mask is not None:
+        m = (mask.detach().cpu().numpy() if isinstance(mask, torch.Tensor) else np.asarray(mask)).astype(np.float32)
+        valid = np.maximum(m.sum(axis=1, keepdims=True), 1.0)
+        mean_q = (q * m).sum(axis=1, keepdims=True) / valid
+        mean_h = (h * m).sum(axis=1, keepdims=True) / valid
+        mean_ox = (ox * m).sum(axis=1, keepdims=True) / valid
+        size_proxy = valid / 256.0
+    else:
+        mean_q = q.mean(axis=1, keepdims=True)
+        mean_h = h.mean(axis=1, keepdims=True)
+        mean_ox = ox.mean(axis=1, keepdims=True)
+        size_proxy = np.full((idx.shape[0], 1), float(idx.shape[1]) / 256.0, dtype=np.float32)
+    out = np.concatenate([mean_q, mean_h, mean_ox, size_proxy], axis=-1).astype(np.float32)
+    return torch.from_numpy(out)
+
+
+def renal_clearance_channels(init: InitMode = "zero") -> ConditioningRegistry:
+    """Biophysical renal-clearance & developability conditioning recipe.
+
+    Combines per-residue charge, hydrophobicity, oxidation susceptibility, local
+    oxidation/deamidation motifs, and aggregation propensity (sequence), electrostatic
+    and hydrophobic surface patches (pair), and global energetics / size clearance
+    targets (global). Consumes explicit ``cond/<channel>`` tensors when supplied in a
+    batch and falls back to sequence-derived biophysical descriptors otherwise.
+    """
+    reg = ConditioningRegistry()
+    reg.register(
+        "res_renal_clearance",
+        kind="sequence",
+        in_dim=5,
+        target="seq",
+        extractor=_extract_res_renal_clearance,
+        init=init,
+    )
+    reg.register(
+        "pair_renal_clearance",
+        kind="pair",
+        in_dim=2,
+        target="pair",
+        extractor=_extract_pair_renal_clearance,
+        init=init,
+    )
+    reg.register(
+        "global_energetics",
+        kind="global",
+        in_dim=4,
+        target="cond",
+        extractor=_extract_global_energetics,
         init=init,
     )
     return reg

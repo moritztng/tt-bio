@@ -23,6 +23,7 @@ NOT_HONOURED = {
     "alpha": "--alpha is a LoRA flag; rfd4-ae trains weights. Drop the flag.",
     "targets": "--target is a LoRA flag; rfd4-ae trains weights. Drop the flag.",
     "objective": "--objective is fixed for rfd4-ae (tt_bio.train.rfd4_ae_objective.rfd4_ae_loss). Drop the flag.",
+    "cond_spec": "--cond-spec is not supported for rfd4-ae. Drop the flag.",
 }
 
 DATA_SUFFIXES = (".pt", ".npz")

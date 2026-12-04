@@ -19,6 +19,7 @@ from tt_bio.conditioning import (
     TargetSlot,
     developability_channels,
     load_registry,
+    renal_clearance_channels,
 )
 
 __all__ = [
@@ -27,6 +28,7 @@ __all__ = [
     "ConditioningRegistry",
     "load_registry",
     "developability_channels",
+    "renal_clearance_channels",
 ]
 
 

@@ -109,6 +109,7 @@ WINNER_SMALL_KEYS = frozenset({
     "token_type",
     "charge",
     "element",
+    "cond",
 })
 
 
