@@ -554,13 +554,19 @@ def unpack(r):
     if hasattr(r, "samples"):  # OpenFold3
         return torch.stack(list(r.samples)), [{k: float(c[k]) for k in CONF if k in c} for c in r.confidence]
     coords, conf = r if isinstance(r, tuple) else (r, None)
+    if callable(conf):  # Protenix confidence_later=True returns a host-finish thunk
+        conf = conf()
     if conf is not None:
         conf = [{k: float(v) for k, v in c.items() if k in CONF} for c in (conf if isinstance(conf, list) else [conf])]
     return coords, conf
 
 
 def fold(*args, **kw):
-    t0 = time.monotonic(); r = orig(*args, **kw); LAST["fold_s"] = time.monotonic() - t0
+    t0 = time.monotonic(); r = orig(*args, **kw)
+    if isinstance(r, tuple) and len(r) == 2 and callable(r[1]):
+        _c = r[1]()
+        r = (r[0], (lambda _v=_c: _v))
+    LAST["fold_s"] = time.monotonic() - t0
     coords, conf = unpack(r)
     if coords is not None:
         LAST["coords"] = coords.detach().float().cpu().clone()
