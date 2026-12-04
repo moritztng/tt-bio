@@ -300,7 +300,12 @@ def rfd4_loss(batch, outputs, weights) -> tuple:
     zero seed (they are in upstream's graph too, and their gradient is zero there as well).
     ``weights`` rescales upstream's own weights per term: pass ``WEIGHTS`` for upstream.
     """
-    per = terms(batch, outputs, sequence_weight=1.0, signed_volume_weight=1.0)
+    per = terms(
+        batch,
+        outputs,
+        sequence_weight=1.0,
+        signed_volume_weight=1.0 if float(weights.get("signed_volume", 0.0)) > 0.0 else 0.0,
+    )
     k = int(batch.get("exploration_k", 1))
     b = next(iter(per.values()))[0].shape[0]
     win = select_winners({m: per[m][0] for m in EXPLORATION_LOSSES}, k) if k > 1 else np.arange(b)
@@ -348,7 +353,7 @@ MUON_EXCLUDE = (r"_factory\.",
 UPDATE_RULE = {"optimizers": ["GroupedMuon", "Adam"], "clip": 1.0}
 
 
-def update_rule(params, *, lr: float = 1e-4, **opt_kw):
+def update_rule(params, *, lr: float = 1e-4, muon_schedule=None, muon_exclude=None, **opt_kw):
     """Upstream's RFD4 step on our parameters: Muon on 2-D weights outside `MUON_EXCLUDE`
     (match_rms_adamw, torch's defaults: momentum 0.95, Nesterov, weight decay 0.1), Adam on the
     rest (weight decay 0), each group clipped to norm 1.0 on its own, no warmup
@@ -358,6 +363,8 @@ def update_rule(params, *, lr: float = 1e-4, **opt_kw):
     upstream from step 7: a matched-compute leg has to take upstream's step, not just its data.
     """
     from .optim import AdamW, Muon
+    excl = MUON_EXCLUDE if muon_exclude is None else tuple(muon_exclude)
     return AdamW(params, lr=lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0,
                  clip_norm=UPDATE_RULE["clip"],
-                 muon=Muon(exclude=MUON_EXCLUDE, adjust_lr_fn="match_rms_adamw"), **opt_kw)
+                 muon=Muon(exclude=excl, adjust_lr_fn="match_rms_adamw", schedule=muon_schedule),
+                 **opt_kw)

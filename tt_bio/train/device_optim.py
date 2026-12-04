@@ -1349,6 +1349,8 @@ def rfd4_device_optimizer(
     *,
     lr: float = 1e-4,
     schedule: Optional[Callable[[int], float]] = None,
+    muon_schedule: Optional[Callable[[int], float]] = None,
+    muon_exclude: Optional[Sequence[str]] = None,
     ema_decay: Optional[float] = 0.999,
     ns_mode: str = "fp32",
     ns_steps: int = 5,
@@ -1359,6 +1361,7 @@ def rfd4_device_optimizer(
     """Construct :class:`DeviceOptimizer` matching :func:`tt_bio.train.rfd4_objective.update_rule`."""
     from .rfd4_objective import MUON_EXCLUDE, UPDATE_RULE
 
+    excl = MUON_EXCLUDE if muon_exclude is None else tuple(muon_exclude)
     return DeviceOptimizer(
         initial_weights,
         device,
@@ -1368,7 +1371,7 @@ def rfd4_device_optimizer(
         weight_decay=0.0,
         clip_norm=float(UPDATE_RULE["clip"]),
         schedule=schedule,
-        muon=Muon(exclude=MUON_EXCLUDE, adjust_lr_fn="match_rms_adamw", ns_steps=ns_steps),
+        muon=Muon(exclude=excl, adjust_lr_fn="match_rms_adamw", ns_steps=ns_steps, schedule=muon_schedule),
         ema_decay=ema_decay,
         ns_mode=ns_mode,
         shard_rank=shard_rank,

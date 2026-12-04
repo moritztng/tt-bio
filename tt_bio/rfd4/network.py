@@ -28,6 +28,12 @@ from typing import Any, Callable
 
 import torch
 
+from tt_bio._vendor.rfd4_prep._cif.nn_feature_factory import (
+    Feature,
+    register_feature_resolver,
+    unregister_feature_resolver,
+)
+
 logger = logging.getLogger(__name__)
 
 #: PEFT LoRA on the trunk's `to_qkv` and `to_out_node`: W = base + (alpha / r) B A.
