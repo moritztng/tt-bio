@@ -141,3 +141,49 @@ def test_predict_perturb_one_streams_progress(monkeypatch, tmp_path):
     assert ("decode", 1, 64) in events
     assert ("decode", 64, 64) in events
     assert ("saving", 0, 0) in events
+
+
+def test_cellgemma_model_generate_step_cb():
+    """CellGemmaTTNN.generate invokes step_cb on step 1 and completion without NameError."""
+    import types
+    import torch
+    from tt_bio.cellgemma.model import CellGemmaTTNN
+
+    class _DummyCache:
+        def __init__(self):
+            self.deallocated = False
+        def deallocate(self):
+            self.deallocated = True
+
+    inst = object.__new__(CellGemmaTTNN)
+    inst.cfg = types.SimpleNamespace(vocab_size=16)
+    cache = _DummyCache()
+    inst.allocate_kv_cache = lambda batch_size, max_cache_len: cache
+
+    def _logits(tok_id: int) -> torch.Tensor:
+        out = torch.full((1, 1, 16), -10.0)
+        out[0, 0, tok_id] = 10.0
+        return out
+
+    step_tokens = [4, 5, 1]
+    idx = {"i": 0}
+    inst.prefill = lambda input_ids, static_cache=None, last_token_only=True: _logits(step_tokens[0])
+
+    def _decode_step(next_tok, static_cache):
+        idx["i"] += 1
+        return _logits(step_tokens[idx["i"]])
+
+    inst.decode_step = _decode_step
+
+    cb_calls: list[tuple[int, int]] = []
+    out = inst.generate(
+        torch.tensor([[2, 3]], dtype=torch.long),
+        max_new_tokens=6,
+        temperature=0.0,
+        eos_token_ids=(1,),
+        step_cb=lambda step, total: cb_calls.append((step, total)),
+    )
+    assert out.tolist() == [[2, 3, 4, 5, 1]]
+    assert cb_calls[0] == (1, 6)
+    assert cb_calls[-1] == (3, 6)
+    assert cache.deallocated
