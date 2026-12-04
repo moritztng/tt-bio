@@ -137,6 +137,204 @@ def _sub(state_dict: dict, prefix: str) -> dict:
     return {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)}
 
 
+_CKPT_SPLIT = "|"
+
+
+def resolve_conditioning(conditioning, config: dict):
+    """Resolve a ConditioningRegistry (or `module:factory` spec) against the RFD4 config dims."""
+    if conditioning is None:
+        return None
+    from tt_bio.train.conditioning import ConditioningRegistry, load_registry
+
+    if isinstance(conditioning, str):
+        reg = load_registry(conditioning)
+    elif isinstance(conditioning, ConditioningRegistry):
+        reg = conditioning
+    else:
+        raise TypeError(
+            f"conditioning must be a ConditioningRegistry or 'module:callable' spec, "
+            f"got {type(conditioning).__name__}"
+        )
+    if not len(reg):
+        return None
+    cfg = config["nn"]
+    reg.resolve_dims(
+        seq_dim=cfg["token_dim"],
+        pair_dim=cfg["pair_repr_dim"],
+        cond_dim=cfg["dim_cond"],
+    )
+    return reg
+
+
+def apply_training_checkpoint(
+    state_dict: dict[str, torch.Tensor],
+    config: dict,
+    checkpoint: str | Path,
+    *,
+    conditioning=None,
+    use_ema: bool = True,
+) -> tuple[dict[str, torch.Tensor], Any]:
+    """Overlay a tt-bio RFD4 training checkpoint (`save_adapter` / `Checkpointer`) onto base weights.
+
+    Zero manual weight conversion: reads `master|*` (preferring `ema_shadow|*` when `use_ema=True`
+    and present), maps `nn.*` and `glue.*` directly onto `state_dict["nn.*"]` while keeping the
+    frozen `autoencoder.*` untouched, and loads `cond.<channel>.<param>` into `conditioning`.
+    Refuses unknown keys, shape mismatches, or missing/mismatched conditioning specs.
+    """
+    from safetensors.torch import load_file
+
+    ckpt_path = Path(checkpoint).expanduser()
+    if ckpt_path.is_dir():
+        found = sorted(ckpt_path.glob("adapter-*.safetensors"))
+        if not found:
+            raise FileNotFoundError(
+                f"no training checkpoint (adapter-*.safetensors) found in {ckpt_path}"
+            )
+        ckpt_path = found[-1]
+    elif not ckpt_path.is_file():
+        raise FileNotFoundError(f"training checkpoint not found: {ckpt_path}")
+
+    blob = load_file(str(ckpt_path))
+    master_prefix = f"master{_CKPT_SPLIT}"
+    ema_prefix = f"ema_shadow{_CKPT_SPLIT}"
+    master_names = sorted(k[len(master_prefix):] for k in blob if k.startswith(master_prefix))
+    if not master_names:
+        raise ValueError(
+            f"{ckpt_path} is not a tt-bio training checkpoint (no 'master|*' tensors found)"
+        )
+
+    out_state = dict(state_dict)
+    cond_tensors: dict[str, dict[str, torch.Tensor]] = {}
+    unexpected: list[str] = []
+    n_ema = 0
+    n_nn = 0
+    n_glue = 0
+
+    for name in master_names:
+        ema_key = f"{ema_prefix}{name}"
+        if use_ema and ema_key in blob:
+            tensor = blob[ema_key]
+            n_ema += 1
+        else:
+            tensor = blob[f"{master_prefix}{name}"]
+
+        if name.startswith("nn."):
+            dst = name
+            if dst not in out_state:
+                raise KeyError(
+                    f"training checkpoint key {name!r} is not present in the base RFD4 checkpoint"
+                )
+            if tuple(tensor.shape) != tuple(out_state[dst].shape):
+                raise ValueError(
+                    f"shape mismatch for {name!r}: checkpoint has {tuple(tensor.shape)}, "
+                    f"base model expects {tuple(out_state[dst].shape)}"
+                )
+            out_state[dst] = tensor.to(dtype=torch.float32)
+            n_nn += 1
+        elif name.startswith("glue."):
+            dst = "nn." + name[len("glue."):]
+            if dst not in out_state:
+                raise KeyError(
+                    f"training checkpoint key {name!r} maps to {dst!r}, which is not in the "
+                    f"base RFD4 checkpoint"
+                )
+            if tuple(tensor.shape) != tuple(out_state[dst].shape):
+                raise ValueError(
+                    f"shape mismatch for {name!r} ({dst!r}): checkpoint has {tuple(tensor.shape)}, "
+                    f"base model expects {tuple(out_state[dst].shape)}"
+                )
+            out_state[dst] = tensor.to(dtype=torch.float32)
+            n_glue += 1
+        elif name.startswith("cond."):
+            rest = name[len("cond."):]
+            if "." not in rest:
+                unexpected.append(name)
+                continue
+            ch_name, param_name = rest.split(".", 1)
+            cond_tensors.setdefault(ch_name, {})[param_name] = tensor.to(dtype=torch.float32)
+        else:
+            unexpected.append(name)
+
+    if unexpected:
+        raise ValueError(
+            f"unexpected parameter key(s) in training checkpoint {ckpt_path.name}: "
+            f"{unexpected[:8]}" + (f" (+{len(unexpected) - 8} more)" if len(unexpected) > 8 else "")
+        )
+
+    cond_reg = resolve_conditioning(conditioning, config)
+    if cond_tensors:
+        if cond_reg is None:
+            raise ValueError(
+                f"training checkpoint {ckpt_path.name} contains custom conditioning channel(s) "
+                f"{sorted(cond_tensors)}, but no conditioning registry / --cond-spec was provided"
+            )
+        have_ch = set(cond_tensors)
+        want_ch = set(cond_reg.names)
+        if have_ch != want_ch:
+            raise ValueError(
+                f"conditioning channel mismatch for {ckpt_path.name}: "
+                f"missing {sorted(want_ch - have_ch)}, unexpected {sorted(have_ch - want_ch)}"
+            )
+        for ch_name in cond_reg.names:
+            ch = cond_reg._channels[ch_name]
+            expected_sd = ch.projector.state_dict()
+            loaded_sd = cond_tensors[ch_name]
+            if set(loaded_sd) != set(expected_sd):
+                raise ValueError(
+                    f"parameter mismatch for conditioning channel {ch_name!r}: "
+                    f"missing {sorted(set(expected_sd) - set(loaded_sd))}, "
+                    f"unexpected {sorted(set(loaded_sd) - set(expected_sd))}"
+                )
+            for pn, expected_t in expected_sd.items():
+                if tuple(loaded_sd[pn].shape) != tuple(expected_t.shape):
+                    raise ValueError(
+                        f"shape mismatch for conditioning param 'cond.{ch_name}.{pn}': "
+                        f"checkpoint has {tuple(loaded_sd[pn].shape)}, "
+                        f"registry expects {tuple(expected_t.shape)}"
+                    )
+            ch.projector.load_state_dict(loaded_sd, strict=True)
+            ch.projector.eval()
+            ch.projector.requires_grad_(False)
+    elif cond_reg is not None:
+        raise ValueError(
+            f"conditioning registry expects channel(s) {list(cond_reg.names)}, "
+            f"but training checkpoint {ckpt_path.name} contains no 'cond.*' weights"
+        )
+
+    logger.info(
+        "loaded RFD4 training checkpoint %s (nn=%d, glue=%d, cond_channels=%d, ema=%d)",
+        ckpt_path, n_nn, n_glue, len(cond_tensors), n_ema,
+    )
+    return out_state, cond_reg
+
+
+def merge_cond_values(batch: dict, cond_values: dict | None, conditioning=None) -> dict:
+    """Attach user-supplied conditioning tensors/values to `batch` for inference."""
+    if not cond_values:
+        return batch
+    out = dict(batch)
+    cond_dict = dict(out.get("cond") or {})
+    channels = getattr(conditioning, "_channels", {}) if conditioning is not None else {}
+    unbatched_ndim = {"sequence": 2, "pair": 3, "global": 1}
+
+    for key, val in cond_values.items():
+        if torch.is_tensor(val):
+            t = val.detach().clone()
+        else:
+            t = torch.as_tensor(val)
+            if t.is_floating_point() or not t.dtype.is_signed:
+                t = t.to(dtype=torch.float32)
+        ch = channels.get(key)
+        if ch is not None:
+            want_unbatched = unbatched_ndim[ch.spec.kind]
+            if t.ndim == want_unbatched and int(t.shape[-1]) == ch.spec.in_dim:
+                t = t.unsqueeze(0)
+        cond_dict[key] = t
+        out[key] = t
+    out["cond"] = cond_dict
+    return out
+
+
 def _names(keys, shown: int = 8) -> str:
     keys = sorted(keys)
     more = f" and {len(keys) - shown} more" if len(keys) > shown else ""
@@ -307,11 +505,13 @@ class FlowNetwork:
     """
 
     def __init__(self, glue: FlowGlue, trunk: Callable, batch: dict, *,
-                 condition_on_recycle_remaining: bool = True, plan: list | None = None):
+                 condition_on_recycle_remaining: bool = True, plan: list | None = None,
+                 conditioning=None):
         self.glue = glue
         self.trunk = trunk
         self.batch = batch
         self.condition_on_recycle_remaining = condition_on_recycle_remaining
+        self.conditioning = conditioning if (conditioning is not None and len(conditioning)) else None
         self.passes = 0
         #: A trunk with `builds_pair` builds z_init on the card; the host then only computes the
         #: design's constant pair projection, once (`tt_bio.rfd4.pair`).
@@ -352,6 +552,16 @@ class FlowNetwork:
                 self._seq_constant[n_designs] = self.glue.seq_split.constant(batch)
             s_init, z_init = self.glue.initial_states(batch, self._pair_constant, modulation,
                                                       self._seq_constant.get(n_designs))
+            if self.conditioning is not None:
+                mask = batch["padding_mask"]
+                s_init = self.conditioning.apply_sequence(s_init, batch, mask=mask)
+                if self.conditioning.has_target("cond"):
+                    conds = [self.conditioning.apply_cond(c, batch, mask=mask) for c in conds]
+                if self.conditioning.has_target("pair"):
+                    if self.pair_on_card:
+                        z_init.delta = self.conditioning.delta_pair(batch, mask=mask)
+                    else:
+                        z_init = self.conditioning.apply_pair(z_init, batch, mask=mask)
         return batch, depth, step, (s_init, z_init, conds, batch["padding_mask"].float())
 
     def launch(self, prepared):
