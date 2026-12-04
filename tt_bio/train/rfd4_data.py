@@ -862,6 +862,10 @@ class MetricsLogger:
             "rank": int(row.get("rank", 0) or 0),
             "n": int(row.get("n", 0) or 0),
         }
+        if row.get("cond_grad_norms"):
+            rec["cond_grad_norms"] = {
+                str(k): float(v) for k, v in dict(row["cond_grad_norms"]).items()
+            }
         self._fh.write(json.dumps(rec, default=float) + "\n")
         self._fh.flush()
         return rec

@@ -71,7 +71,7 @@ _WHERE = {
     "attach": "lora", "trainable": "lora", "weights_for": "lora",
     "walked_weights": "lora", "Parameters": "lora",
     "Checkpointer": "checkpoint", "save_adapter": "checkpoint",
-    "load_adapter": "checkpoint",
+    "load_adapter": "checkpoint", "export_ema_inference_checkpoint": "checkpoint",
     "to_host": "tensors", "to_device": "tensors",
     "gradcheck": "checks", "GradcheckReport": "checks", "BARS": "checks",
     "GradientCoverage": "parity", "zero_or_missing": "parity", "loss_parity": "parity",

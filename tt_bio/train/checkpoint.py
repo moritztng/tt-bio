@@ -23,7 +23,7 @@ from .tensors import to_device
 if TYPE_CHECKING:
     from .. import autograd as ag
 
-__all__ = ["Checkpointer", "save_adapter", "load_adapter"]
+__all__ = ["Checkpointer", "save_adapter", "load_adapter", "export_ema_inference_checkpoint"]
 
 
 _SPLIT = "|"
@@ -249,3 +249,137 @@ class Checkpointer:
             if id(w) not in keepset:
                 Path(w["path"]).unlink(missing_ok=True)
                 self.written.remove(w)
+
+
+def _read_safetensors_metadata(path: Path) -> dict:
+    """Read only the JSON ``__metadata__`` header from a safetensors file."""
+    with open(path, "rb") as fh:
+        n = int.from_bytes(fh.read(8), "little")
+        header = json.loads(fh.read(n))
+    return dict(header.get("__metadata__", {}) or {})
+
+
+def export_ema_inference_checkpoint(
+    src_path,
+    dst_path,
+    *,
+    dtype: str = "bf16",
+    prefer_ema: bool = True,
+    sanitize_meta: bool = True,
+    extra_meta: Optional[dict] = None,
+) -> dict:
+    """Strip optimizer state from a training checkpoint and write an inference-only EMA checkpoint.
+
+    Reads ``master|*`` (preferring ``ema_shadow|*`` when ``prefer_ema=True`` and present), drops all
+    optimizer state (``exp_avg|*``, ``exp_avg_sq|*``, ``momentum_buffer|*``), casts to ``bf16``
+    (~360 MB for RFD4) or ``fp32`` (~714 MB), and writes atomically (tmp + fsync + replace). The
+    resulting file is directly loadable by ``tt-bio design --model rfd4 --checkpoint <dst_path>``.
+
+    When ``sanitize_meta=True`` (default), provenance, optimizer config, and host paths are omitted
+    from the safetensors header; only safe scalar fields (``step``, ``metric``, ``score``) are kept.
+    """
+    import os
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    dtype_key = str(dtype).lower()
+    if dtype_key in ("bf16", "bfloat16"):
+        target_dtype = torch.bfloat16
+        dtype_label = "bf16"
+    elif dtype_key in ("fp32", "float32"):
+        target_dtype = torch.float32
+        dtype_label = "fp32"
+    else:
+        raise ValueError(f"unsupported export dtype {dtype!r}; expected 'bf16' or 'fp32'")
+
+    src = Path(src_path)
+    dst = Path(dst_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"training checkpoint not found: {src}")
+
+    blob = load_file(str(src))
+    master_prefix = f"master{_SPLIT}"
+    ema_prefix = f"ema_shadow{_SPLIT}"
+    master_names = sorted(k[len(master_prefix):] for k in blob if k.startswith(master_prefix))
+    if not master_names:
+        raise ValueError(f"{src} has no 'master|*' tensors; not a tt-bio training checkpoint")
+
+    out_tensors = {}
+    n_ema = 0
+    for name in master_names:
+        ema_key = f"{ema_prefix}{name}"
+        if prefer_ema and ema_key in blob:
+            tensor = blob[ema_key]
+            n_ema += 1
+        else:
+            tensor = blob[f"{master_prefix}{name}"]
+        out_tensors[f"{master_prefix}{name}"] = tensor.to(dtype=target_dtype).contiguous()
+
+    src_md = _read_safetensors_metadata(src)
+    src_meta = {}
+    if "meta" in src_md:
+        try:
+            src_meta = json.loads(src_md["meta"])
+        except (ValueError, TypeError):
+            src_meta = {}
+
+    header: Dict[str, str] = {
+        "tt_bio_adapter": "1",
+        "tt_bio_ema_infer": "1",
+        "dtype": dtype_label,
+        "ema_source": "ema_shadow" if n_ema > 0 else "master",
+        "n_tensors": str(len(out_tensors)),
+        "n_ema_tensors": str(n_ema),
+    }
+
+    safe_meta: Dict[str, object] = {}
+    if isinstance(src_meta, dict):
+        for k in ("step", "metric", "score"):
+            v = src_meta.get(k)
+            if v is None or isinstance(v, (int, float, bool)):
+                safe_meta[k] = v
+            elif isinstance(v, str) and not sanitize_meta:
+                safe_meta[k] = v
+            elif k == "metric" and isinstance(v, str) and len(v) <= 64 and "/" not in v and "\\" not in v:
+                safe_meta[k] = v
+        if not sanitize_meta and "metrics" in src_meta:
+            safe_meta["metrics"] = src_meta["metrics"]
+    if extra_meta:
+        for k, v in extra_meta.items():
+            if isinstance(v, (int, float, bool)) or v is None:
+                safe_meta[str(k)] = v
+            elif isinstance(v, str):
+                safe_meta[str(k)] = v
+    if safe_meta:
+        header["meta"] = json.dumps(safe_meta)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    try:
+        save_file(out_tensors, str(tmp), metadata=header)
+        with open(tmp, "rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    fd = os.open(dst.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    src_bytes = src.stat().st_size
+    dst_bytes = dst.stat().st_size
+    return {
+        "src_bytes": src_bytes,
+        "dst_bytes": dst_bytes,
+        "ratio": round(src_bytes / dst_bytes, 3) if dst_bytes > 0 else 0.0,
+        "dtype": dtype_label,
+        "n_tensors": len(out_tensors),
+        "n_ema_tensors": n_ema,
+        "step": safe_meta.get("step"),
+    }
