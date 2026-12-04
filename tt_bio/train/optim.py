@@ -49,8 +49,58 @@ from .tensors import to_device, to_host
 if TYPE_CHECKING:
     from .. import autograd as ag
 
-__all__ = ["AdamW", "Muon", "EMA", "linear_warmup", "af3_lr", "DISPLACEMENT_BAND",
-           "round_to_device_dtype", "unit_roundoff"]
+__all__ = ["AdamW", "Muon", "EMA", "linear_warmup", "af3_lr", "make_lr_schedule",
+           "LR_SCHEDULES", "DISPLACEMENT_BAND", "round_to_device_dtype", "unit_roundoff"]
+
+LR_SCHEDULES = ("constant", "cosine", "linear")
+
+
+def make_lr_schedule(
+    lr: float,
+    *,
+    schedule: str = "constant",
+    warmup_steps: int = 0,
+    total_steps: Optional[int] = None,
+    min_lr: float = 0.0,
+) -> Callable[[int], float]:
+    """Build a step-indexed learning-rate schedule (0-based completed steps -> lr).
+
+    Supports ``"constant"``, ``"cosine"``, and ``"linear"`` decay with optional linear warmup.
+    Step 0 with ``warmup_steps > 0`` evaluates to ``lr / warmup_steps`` (matching
+    :func:`linear_warmup`), reaching ``lr`` at ``step == warmup_steps - 1``.
+    """
+    lr = float(lr)
+    min_lr = float(min_lr)
+    warmup_steps = int(warmup_steps)
+    sched = str(schedule).strip().lower()
+    if lr <= 0.0:
+        raise ValueError(f"lr must be > 0, got {lr}")
+    if warmup_steps < 0:
+        raise ValueError(f"warmup_steps must be >= 0, got {warmup_steps}")
+    if min_lr < 0.0 or min_lr > lr:
+        raise ValueError(f"min_lr must satisfy 0 <= min_lr <= lr ({lr}), got {min_lr}")
+    if sched not in LR_SCHEDULES:
+        raise ValueError(f"unknown lr schedule {schedule!r}; expected one of {LR_SCHEDULES}")
+    if sched in ("cosine", "linear"):
+        if total_steps is None or int(total_steps) < 1:
+            raise ValueError(f"lr schedule {sched!r} requires total_steps >= 1, got {total_steps!r}")
+        total = int(total_steps)
+    else:
+        total = 0
+
+    def _fn(step: int) -> float:
+        s = max(0, int(step))
+        if warmup_steps > 0 and s < warmup_steps:
+            return lr * ((s + 1) / warmup_steps)
+        if sched == "constant":
+            return lr
+        decay_steps = max(1, total - warmup_steps)
+        progress = min(1.0, (s - warmup_steps) / decay_steps)
+        if sched == "cosine":
+            return min_lr + 0.5 * (lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+        return lr + (min_lr - lr) * progress
+
+    return _fn
 
 
 # The band the cumulative ratio has to stay inside. Wide enough that bf16 rounding of a
@@ -325,7 +375,8 @@ class AdamW:
                  betas=(0.9, 0.999), eps: float = 1e-8, weight_decay: float = 0.01,
                  clip_norm: float = 10.0, schedule=None,
                  data_parallel: Optional[Axis] = None, master_dtype="float32",
-                 muon: Optional[Muon] = None, shard: bool = False):
+                 muon: Optional[Muon] = None, shard: bool = False,
+                 ema_decay: Optional[float] = None):
         import numpy as np
         _require_fp32_master(master_dtype)
         # ZeRO-1 across the launcher's ranks: each rank steps only the parameters it owns
@@ -400,6 +451,7 @@ class AdamW:
         self.accum: Dict[str, "np.ndarray"] = {}
         self.participation: Dict[str, int] = {}
         self.accum_count = 0
+        self.ema: Optional[EMA] = EMA(ema_decay) if ema_decay is not None else None
 
     def hold(self, masks: dict) -> int:
         """Never move the masked elements of each named parameter; returns how many.
@@ -640,6 +692,8 @@ class AdamW:
         self.last_writes_skipped = writes_skipped
         self.last_report = report
         self.accum, self.participation, self.accum_count = {}, {}, 0
+        if self.ema is not None:
+            self.ema.update(self.master)
         return report
 
     def _step_sharded(self, replicas, disabled) -> dict:
@@ -768,6 +822,8 @@ class AdamW:
         self.last_per_sample = False
         self.last_writes_skipped = writes_skipped
         self.last_report = report
+        if self.ema is not None:
+            self.ema.update(self.master)
         return report
 
     def _sharded(self) -> bool:
@@ -814,7 +870,10 @@ class AdamW:
         if self.muon_names:
             fams["momentum_buffer"] = (self.momentum_buffer, sorted(self.muon_names))
         if not self._sharded():
-            return {f: {n: mom[n] for n in which} for f, (mom, which) in fams.items()}
+            out = {f: {n: mom[n] for n in which} for f, (mom, which) in fams.items()}
+            if self.ema is not None and self.ema.n_averaged > 0:
+                out["ema_shadow"] = {n: self.ema.shadow[n] for n in sorted(self.master) if n in self.ema.shadow}
+            return out
         import numpy as np
         names, _, _, owner = self._owners()
         rank_of = dict(zip(names, owner.tolist()))
@@ -835,6 +894,8 @@ class AdamW:
                 k = self.master[n].size
                 out[f][n] = full[o:o + k].reshape(self.master[n].shape)
                 o += k
+        if self.ema is not None and self.ema.n_averaged > 0:
+            out["ema_shadow"] = {n: self.ema.shadow[n] for n in sorted(self.master) if n in self.ema.shadow}
         return out
 
     def drop_unowned(self) -> None:
@@ -1077,15 +1138,21 @@ class AdamW:
         return {"grad_norm": gnorm, "clip": clip, "samples": self.accum_count}
 
     def state_dict(self) -> dict:
-        return {"steps": self.steps, "lr": self.lr, "beta1": self.beta1,
-                "beta2": self.beta2, "eps": self.eps,
-                "weight_decay": self.weight_decay, "clip_norm": self.clip_norm,
-                "beta1_pow": self.beta1_pow, "beta2_pow": self.beta2_pow,
-                "peak_lr": self.peak_lr}
+        d = {"steps": self.steps, "lr": self.lr, "beta1": self.beta1,
+             "beta2": self.beta2, "eps": self.eps,
+             "weight_decay": self.weight_decay, "clip_norm": self.clip_norm,
+             "beta1_pow": self.beta1_pow, "beta2_pow": self.beta2_pow,
+             "peak_lr": self.peak_lr}
+        if self.ema is not None:
+            d["ema_decay"] = self.ema.decay
+            d["ema_n_averaged"] = self.ema.n_averaged
+        return d
 
     def load_state_dict(self, d: dict) -> None:
         for k in ("steps", "lr", "beta1", "beta2", "eps", "weight_decay", "clip_norm",
                   "beta1_pow", "beta2_pow", "peak_lr"):
             if k in d:
                 setattr(self, k, d[k])
+        if self.ema is not None and "ema_n_averaged" in d:
+            self.ema.n_averaged = int(d["ema_n_averaged"])
 
