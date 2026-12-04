@@ -1775,7 +1775,7 @@ def make_rfd4_refold_hook(trunk, glue=None, *, host_glue_params: Mapping[str, to
         # populate the active `trimul_t1w8` key from `dev_masters` now so `_t1_in` never
         # lazily materialises stale step-0 host weights (`_g_in_t`/`_p_in_t`/`weights`).
         levers = getattr(trunk, "_levers", ())
-        default_t1_keys = (("trimul_t1w8" in levers),) if "trimul_t1" in levers else ()
+        default_t1_keys = ((("trimul_t1w8" in levers), 0),) if "trimul_t1" in levers else ()
         for idx, pu in trunk.pair_updates.items():
             for attr, tag in (("tri_out", "tri_mult_out"), ("tri_in", "tri_mult_in")):
                 tri = getattr(pu, attr, None)
@@ -1800,8 +1800,17 @@ def make_rfd4_refold_hook(trunk, glue=None, *, host_glue_params: Mapping[str, to
                 go16 = ttnn.typecast(go, ttnn.bfloat16)
                 wgo16 = ttnn.transpose(go16, -2, -1)
                 ttnn.deallocate(go16)
-                for w8 in keys:
-                    old_triple = t1_map.get(w8)
+                for key in keys:
+                    w8 = bool(key[0]) if isinstance(key, tuple) else bool(key)
+                    gx = int(key[1]) if isinstance(key, tuple) and len(key) > 1 else 0
+                    if gx != 0:
+                        old_triple = t1_map.pop(key, None)
+                        if old_triple is not None:
+                            for old_t in old_triple:
+                                if old_t is not None:
+                                    ttnn.deallocate(old_t)
+                        continue
+                    old_triple = t1_map.get(key)
                     dt = ttnn.bfloat8_b if w8 else ttnn.bfloat16
                     if in_place and old_triple is not None and old_triple[0] is not None and old_triple[1] is not None:
                         ttnn.typecast(wp_f32, dt, output_tensor=old_triple[0])
@@ -1812,7 +1821,7 @@ def make_rfd4_refold_hook(trunk, glue=None, *, host_glue_params: Mapping[str, to
                         wp_new = ttnn.typecast(wp_f32, dt)
                         wg_new = ttnn.typecast(wg_f32, dt)
                         wgo_new = ttnn.typecast(wgo16, ttnn.bfloat8_b) if w8 else None
-                        t1_map[w8] = (wp_new, wg_new, wgo_new)
+                        t1_map[key] = (wp_new, wg_new, wgo_new)
                         if old_triple is not None:
                             for old_t in old_triple:
                                 if old_t is not None:
