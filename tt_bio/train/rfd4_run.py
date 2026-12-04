@@ -1103,6 +1103,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
 
         def _slice_win(t, win):
             sh = [int(d) for d in t.shape]
+            if sh[0] == 1 and win == 0:
+                return ttnn.clone(t)
             return ttnn.slice(t, [win] + [0] * (len(sh) - 1), [win + 1] + sh[1:])
 
         def real_example(taped):
@@ -1318,7 +1320,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         zp_owned = True
                     if keep_ck_for_pre and ck_in is not None:
                         cp_in = [_slice_win(c, win) for c in ck_in[:-1]]
-                        _dealloc_unique(ck_in)
+                        _keep_ids = {id(t) for t in cp_in}
+                        _dealloc_unique([t for t in ck_in if id(t) not in _keep_ids])
                         ck_in = None
                     else:
                         cp_in = [put(c.detach(), trunk.dtype) for c in cs[:-1]]
