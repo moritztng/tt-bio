@@ -43,7 +43,6 @@ def test_small_depth_residual_uses_inplace_add_into_fresh_z(monkeypatch):
     residual = _FakeTensor("residual", (1, 64, 64, 384), "bf16")
     calls = []
 
-    monkeypatch.setattr(T, "_opm_small_depth_takes", lambda *_a, **_kw: True)
     monkeypatch.setattr(opm, "_small_depth", lambda a, b, n_msa: z_fresh)
     monkeypatch.setattr(T.ttnn, "add_", lambda a, b: (calls.append(("add_", a.name, b.name)), a)[1])
     monkeypatch.setattr(T.ttnn, "add", lambda a, b: (calls.append(("add", a.name, b.name)), _FakeTensor("sum"))[1])
@@ -64,7 +63,6 @@ def test_small_depth_residual_falls_back_on_dtype_mismatch(monkeypatch):
     residual = _FakeTensor("residual", (1, 64, 64, 384), "fp32")
     calls = []
 
-    monkeypatch.setattr(T, "_opm_small_depth_takes", lambda *_a, **_kw: True)
     monkeypatch.setattr(opm, "_small_depth", lambda a, b, n_msa: z_fresh)
     monkeypatch.setattr(T.ttnn, "add_", lambda a, b: (calls.append(("add_", a.name, b.name)), a)[1])
     monkeypatch.setattr(T.ttnn, "add", lambda a, b: (calls.append(("add", a.name, b.name)), _FakeTensor("sum"))[1])
