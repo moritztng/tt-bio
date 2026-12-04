@@ -546,19 +546,38 @@ class ResidentPairBuilder:
                     return torch.where(mx > 0.5, idx, d).reshape(b_c, n * n).to(torch.int32).contiguous()
                 return None
 
+            def _direct_onehot_idx(fc, d: int):
+                """Direct integer-index fast path avoiding [b, n, n, d] one-hot materialization."""
+                nm = type(fc).__name__
+                if nm == "TokenBondPathLengthPairFeat" and "token_bond_path_length" in cb and int(getattr(fc, "dim", -1)) == d:
+                    pl = cb["token_bond_path_length"]
+                    if pl.shape == (b_c, n, n) and bool((pl >= 0).all()):
+                        return pl.clamp(max=d - 1).to(torch.int32).reshape(b_c, n * n).contiguous()
+                elif nm == "BondOrderPairFeat" and int(getattr(fc, "num_bond_orders", -1)) == d:
+                    if "bond_order" not in cb:
+                        return torch.full((b_c, n * n), d, dtype=torch.int32)
+                    bo = cb["bond_order"]
+                    if bo.shape == (b_c, n, n) and bool(((bo >= 0) & (bo < d)).all()):
+                        return bo.to(torch.int32).reshape(b_c, n * n).contiguous()
+                return None
+
             idx_oh = []
             compact_ok = True
             for fc, cols, _boff, _bw in self.large_oh:
-                f = _eval_fc(fc)
-                idx_t = _fast_onehot_idx(f, len(cols))
+                idx_t = _direct_onehot_idx(fc, len(cols))
+                if idx_t is None:
+                    f = _eval_fc(fc)
+                    idx_t = _fast_onehot_idx(f, len(cols))
                 if idx_t is not None:
                     idx_oh.append(("large", idx_t))
                 else:
                     compact_ok = False
 
             for fc, cols, _moff in self.small_oh:
-                f = _eval_fc(fc)
-                idx_t = _fast_onehot_idx(f, len(cols))
+                idx_t = _direct_onehot_idx(fc, len(cols))
+                if idx_t is None:
+                    f = _eval_fc(fc)
+                    idx_t = _fast_onehot_idx(f, len(cols))
                 if idx_t is not None:
                     idx_oh.append(("small", idx_t))
                 else:
