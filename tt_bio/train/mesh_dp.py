@@ -210,12 +210,14 @@ def put_sharded_2d(
     memory_config=None,
 ):
     """Upload a host torch tensor with 2D mesh placement (e.g. ``dims=(0, None)`` for axis-0 sharding)."""
+    import torch
     import ttnn
 
     w = mesh_world(device)
+    target_layout = ttnn.TILE_LAYOUT if layout is None else layout
     kw: dict[str, Any] = {
         "device": device,
-        "layout": ttnn.TILE_LAYOUT if layout is None else layout,
+        "layout": target_layout,
     }
     if dtype is not None:
         kw["dtype"] = dtype
@@ -224,6 +226,23 @@ def put_sharded_2d(
     if w > 1:
         shp = mesh_shape(device) if shape_2d is None else tuple(int(v) for v in shape_2d)
         kw["mesh_mapper"] = ttnn.ShardTensor2dMesh(device, shp, dims=dims)
+    # Match put_sharded: upload ROW_MAJOR and tilize on-device (20x faster H2D on Galaxy).
+    eff_f32 = (dtype == ttnn.float32) or (dtype is None and tensor.dtype == torch.float32)
+    eff_bf16 = (dtype == ttnn.bfloat16) or (dtype is None and tensor.dtype == torch.bfloat16)
+    card_tilize = (
+        w > 1
+        and target_layout == ttnn.TILE_LAYOUT
+        and hasattr(ttnn, "to_layout")
+        and tensor.ndim >= 2
+        and (eff_f32 or (eff_bf16 and int(tensor.shape[-1]) % 32 == 0))
+    )
+    if card_tilize:
+        kw["layout"] = ttnn.ROW_MAJOR_LAYOUT
+        rm = ttnn.from_torch(tensor.contiguous(), **kw)
+        out = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
+        if out is not rm:
+            ttnn.deallocate(rm)
+        return out
     return ttnn.from_torch(tensor.contiguous(), **kw)
 
 
@@ -300,6 +319,17 @@ def read_axis0_vectors(tt_tensor, shape_2d: Tuple[int, int] | None = None, devic
     return [ttnn.to_torch(shards[r * cm]).float().numpy().reshape(-1) for r in range(rm)]
 
 
+_D2H_POOL = None
+
+
+def _get_d2h_pool():
+    global _D2H_POOL
+    if _D2H_POOL is None:
+        import concurrent.futures
+        _D2H_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="d2h")
+    return _D2H_POOL
+
+
 def read_axis0_shards(tt_tensor, shape_2d: Tuple[int, int] | None = None, device=None):
     """Read axis-0 sharded (axis-1 replicated) ``[k_shard, ...]`` tensors from rows ``0..rm-1``
     and concatenate along axis 0 into one contiguous float32 numpy array ``[rm * k_shard, ...]``."""
@@ -310,10 +340,35 @@ def read_axis0_shards(tt_tensor, shape_2d: Tuple[int, int] | None = None, device
     if mesh_world(dev) <= 1:
         return np.ascontiguousarray(ttnn.to_torch(tt_tensor).float().numpy(), dtype=np.float32)
     rm, cm = mesh_shape(dev) if shape_2d is None else (int(shape_2d[0]), int(shape_2d[1]))
-    shards = ttnn.get_device_tensors(tt_tensor)
-    parts = [np.ascontiguousarray(ttnn.to_torch(shards[r * cm]).float().numpy(), dtype=np.float32)
-             for r in range(rm)]
-    return np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+    # Untilize on-device to ROW_MAJOR and bulk-DMA to host via .cpu(), avoiding slow CPU untilize.
+    tmp_rm = None
+    src = tt_tensor
+    if (
+        hasattr(ttnn, "to_layout")
+        and getattr(tt_tensor, "layout", None) == ttnn.TILE_LAYOUT
+        and len(tt_tensor.shape) >= 2
+    ):
+        tmp_rm = ttnn.to_layout(tt_tensor, ttnn.ROW_MAJOR_LAYOUT)
+        src = tmp_rm
+    try:
+        host_t = src.cpu() if hasattr(src, "cpu") else src
+        shards = ttnn.get_device_tensors(host_t)
+        row_shards = [shards[r * cm] for r in range(rm)]
+        if rm == 1:
+            return np.ascontiguousarray(ttnn.to_torch(row_shards[0]).float().numpy(), dtype=np.float32)
+        p0 = ttnn.to_torch(row_shards[0]).float().numpy()
+        out = np.empty((rm * p0.shape[0],) + p0.shape[1:], dtype=np.float32)
+        k_sh = p0.shape[0]
+        out[:k_sh] = p0
+
+        def _copy_row(r: int) -> None:
+            out[r * k_sh:(r + 1) * k_sh] = ttnn.to_torch(row_shards[r]).float().numpy()
+
+        list(_get_d2h_pool().map(_copy_row, range(1, rm)))
+        return out
+    finally:
+        if tmp_rm is not None and tmp_rm is not tt_tensor:
+            ttnn.deallocate(tmp_rm)
 
 
 def assert_mesh_consensus(tt_tensor, device=None, *, name: str = "") -> str:
