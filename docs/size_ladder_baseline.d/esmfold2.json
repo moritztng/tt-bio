@@ -2,26 +2,26 @@
   "assembled_by": "scripts/release_gate.py --model size-ladder",
   "cards": {
     "tt-galaxy-wh-l": {
-      "recorded": "2026-11-28",
+      "recorded": "2026-12-04",
       "host": "UF-EV-A4-GWH01",
-      "commit": "e3c3a56c7",
+      "commit": "cb12519fe",
       "host_threads": 2,
       "models": {
         "esmfold2": {
           "grid": "8x9",
-          "recorded": "2026-11-28",
+          "recorded": "2026-12-04",
           "host": "UF-EV-A4-GWH01",
-          "commit": "e3c3a56c7",
+          "commit": "cb12519fe",
           "host_threads": 2,
           "runtime_s": {
-            "256": 11.0,
+            "256": 10.2,
             "512": 23.9,
-            "640": 32.7,
-            "768": 51.8,
-            "896": 63.1,
-            "1024": 83.2,
-            "1280": 258.4,
-            "1536": 460.4
+            "640": 34.3,
+            "768": 51.1,
+            "896": 64.2,
+            "1024": 83.9,
+            "1280": 165.0,
+            "1536": 319.0
           },
           "levers": {
             "256": {
@@ -128,10 +128,11 @@
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: F1 tail is guarded by g_out_fused is None, and under the unified DRAM-share T1 cap (ece283ec4b) trimul_t1 now covers 256 on Wormhole normal and fuses g_out, so trimul_t2 handles the tail."
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -437,10 +438,11 @@
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: since f1526e15b Blackhole's normal mode takes the --fast trimul route (trimul_t1 front with a fused g_out, trimul_t2 tail; _BH_ONLY in esmfold2_runtime.py), so every trimul output tail at this size goes to T2 (_t2_serves, tenstorrent.py:11880, from MIN_N=160 up) and F1's fused_tail is never called. Path-level and intended: the T2 tail is what made the 512 aa normal fold 14.46 -> 12.78 s on p150a. Wormhole drops those levers and still serves F1 [carried from p300c]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -746,10 +748,11 @@
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: since f1526e15b Blackhole's normal mode takes the --fast trimul route (trimul_t1 front with a fused g_out, trimul_t2 tail; _BH_ONLY in esmfold2_runtime.py), so every trimul output tail at this size goes to T2 (_t2_serves, tenstorrent.py:11880, from MIN_N=160 up) and F1's fused_tail is never called. Path-level and intended: the T2 tail is what made the 512 aa normal fold 14.46 -> 12.78 s on p150a. Wormhole drops those levers and still serves F1 [carried from p300c]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1055,10 +1058,11 @@
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: since f1526e15b Blackhole's normal mode takes the --fast trimul route (trimul_t1 front with a fused g_out, trimul_t2 tail; _BH_ONLY in esmfold2_runtime.py), so every trimul output tail at this size goes to T2 (_t2_serves, tenstorrent.py:11880, from MIN_N=160 up) and F1's fused_tail is never called. Path-level and intended: the T2 tail is what made the 512 aa normal fold 14.46 -> 12.78 s on p150a. Wormhole drops those levers and still serves F1 [carried from p300c]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1364,10 +1368,11 @@
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: since f1526e15b Blackhole's normal mode takes the --fast trimul route (trimul_t1 front with a fused g_out, trimul_t2 tail; _BH_ONLY in esmfold2_runtime.py), so every trimul output tail at this size goes to T2 (_t2_serves, tenstorrent.py:11880, from MIN_N=160 up) and F1's fused_tail is never called. Path-level and intended: the T2 tail is what made the 512 aa normal fold 14.46 -> 12.78 s on p150a. Wormhole drops those levers and still serves F1 [carried from p300c]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1673,10 +1678,11 @@
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: since f1526e15b Blackhole's normal mode takes the --fast trimul route (trimul_t1 front with a fused g_out, trimul_t2 tail; _BH_ONLY in esmfold2_runtime.py), so every trimul output tail at this size goes to T2 (_t2_serves, tenstorrent.py:11880, from MIN_N=160 up) and F1's fused_tail is never called. Path-level and intended: the T2 tail is what made the 512 aa normal fold 14.46 -> 12.78 s on p150a. Wormhole drops those levers and still serves F1 [carried from p300c]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1974,13 +1980,11 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 11640,
-                "declined": 11640,
-                "frac": 0.5,
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "dtype:(8,8)": 11640
-                }
+                "reason": "declines all 0 calls: above the row-blocked pair-FFN window: `_split_plan` plans that path only for 320 <= L <= 1024 (`PAIR_FFN_ROW_BLOCK_SEQ`, tt_bio/esmc.py:321, read at esmc.py:687), so past 1024 aa the unblocked FFN runs, the same state as 256 aa below the window. The row block is taken above the window only after a DRAM refusal (esmc.py:871), and none fired at this rung. This model reaches the projection only through the split fc1 inside `_row_blocked` (esmc.py:650), so it is never entered; inside the window it is called and refuses on `dtype:(8,32)` [carried from tt-galaxy-wh-l] [carried from p150a]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -1992,10 +1996,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 11640,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from rung 1024] [carried from tt-galaxy-wh-l] [carried from p150a]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -2285,13 +2290,11 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 13968,
-                "declined": 13968,
-                "frac": 0.5,
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "dtype:(8,8)": 13968
-                }
+                "reason": "declines all 0 calls: above the row-blocked pair-FFN window: `_split_plan` plans that path only for 320 <= L <= 1024 (`PAIR_FFN_ROW_BLOCK_SEQ`, tt_bio/esmc.py:321, read at esmc.py:687), so past 1024 aa the unblocked FFN runs, the same state as 256 aa below the window. The row block is taken above the window only after a DRAM refusal (esmc.py:871), and none fired at this rung. This model reaches the projection only through the split fc1 inside `_row_blocked` (esmc.py:650), so it is never entered; inside the window it is called and refuses on `dtype:(8,32)` [carried from tt-galaxy-wh-l] [carried from p150a]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -2303,10 +2306,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 13968,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from rung 1024] [carried from tt-galaxy-wh-l] [carried from p150a]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -2503,41 +2507,41 @@
           },
           "runtime_reps_s": {
             "256": [
-              11.4,
-              11.7,
-              11.0,
-              9.7,
-              9.8
+              10.9,
+              10.2,
+              10.2,
+              9.8,
+              9.7
             ],
             "512": [
-              24.1,
+              24.0,
               23.9,
-              23.3,
-              23.4,
-              23.9
+              23.8,
+              24.3,
+              23.2
             ],
             "640": [
-              32.7
+              34.3
             ],
             "768": [
-              51.8
+              51.1
             ],
             "896": [
-              63.1
+              64.2
             ],
             "1024": [
-              83.2
+              83.9
             ],
             "1280": [
-              258.4
+              165.0
             ],
             "1536": [
-              460.4
+              319.0
             ]
           },
           "aiclk": {
             "256": {
-              "card": "0",
+              "card": "5",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -2547,10 +2551,10 @@
                 1000,
                 1000
               ],
-              "n": 35
+              "n": 25
             },
             "512": {
-              "card": "0",
+              "card": "5",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -2558,39 +2562,39 @@
                 1000,
                 1000,
                 1000,
-                981
+                1000
               ],
-              "n": 46
+              "n": 40
             },
             "640": {
-              "card": "0",
+              "card": "5",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 11
+              "n": 10
             },
             "768": {
-              "card": "0",
+              "card": "5",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 15
+              "n": 13
             },
             "896": {
-              "card": "0",
+              "card": "5",
               "min": 500,
               "max": 1000,
               "rep_median": [
-                1000
+                985
               ],
               "n": 16
             },
             "1024": {
-              "card": "0",
+              "card": "5",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -2599,79 +2603,79 @@
               "n": 20
             },
             "1280": {
-              "card": "0",
+              "card": "5",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 55
+              "n": 36
             },
             "1536": {
-              "card": "0",
+              "card": "5",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 95
+              "n": 66
             }
           },
           "load": {
             "256": {
-              "max": 0.46,
+              "max": 0.94,
               "rep_median": [
+                0.15,
+                0.13,
                 0.11,
-                0.09,
-                0.16,
-                0.33,
-                0.43
+                0.44,
+                0.77
               ]
             },
             "512": {
-              "max": 0.71,
+              "max": 0.59,
               "rep_median": [
-                0.65,
-                0.62,
-                0.68,
-                0.66,
-                0.6
+                0.54,
+                0.42,
+                0.36,
+                0.33,
+                0.29
               ]
             },
             "640": {
-              "max": 1.1,
+              "max": 0.17,
               "rep_median": [
-                1.0
+                0.14
               ]
             },
             "768": {
-              "max": 1.26,
+              "max": 0.5,
               "rep_median": [
-                1.08
+                0.36
               ]
             },
             "896": {
-              "max": 0.65,
+              "max": 0.12,
               "rep_median": [
-                0.55
+                0.09
               ]
             },
             "1024": {
-              "max": 0.74,
+              "max": 0.08,
               "rep_median": [
-                0.58
+                0.07
               ]
             },
             "1280": {
-              "max": 0.96,
+              "max": 0.17,
               "rep_median": [
-                0.59
+                0.16
               ]
             },
             "1536": {
-              "max": 0.4,
+              "max": 0.29,
               "rep_median": [
-                0.12
+                0.24
               ]
             }
           },
@@ -2682,184 +2686,184 @@
               "n_ca": 256,
               "clash_frac": 0.0156,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 81.2319,
-              "radius_of_gyration_A": 68.071,
-              "plddt_mean": 0.283987,
+              "ca_ca_median_A": 80.9039,
+              "radius_of_gyration_A": 67.926,
+              "plddt_mean": 0.283745,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 81.232 A outside [3.6, 4.0]",
+                "median CA-CA 80.904 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 68.1 A outside [9.0, 45.2]"
+                "radius of gyration 67.9 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0117,
+              "clash_frac": 0.0195,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 78.2399,
-              "radius_of_gyration_A": 75.857,
-              "plddt_mean": 0.268377,
+              "ca_ca_median_A": 78.6152,
+              "radius_of_gyration_A": 75.654,
+              "plddt_mean": 0.26882,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 78.240 A outside [3.6, 4.0]",
+                "median CA-CA 78.615 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 75.9 A outside [11.8, 58.9]"
+                "radius of gyration 75.7 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.025,
+              "clash_frac": 0.0297,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 79.4805,
-              "radius_of_gyration_A": 78.222,
-              "plddt_mean": 0.278985,
+              "ca_ca_median_A": 79.649,
+              "radius_of_gyration_A": 78.325,
+              "plddt_mean": 0.278923,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 79.481 A outside [3.6, 4.0]",
+                "median CA-CA 79.649 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.5% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 78.2 A outside [12.8, 64.1]"
+                "3.0% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 78.3 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0365,
+              "clash_frac": 0.0404,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 80.9272,
-              "radius_of_gyration_A": 73.987,
-              "plddt_mean": 0.260594,
+              "ca_ca_median_A": 80.8786,
+              "radius_of_gyration_A": 74.205,
+              "plddt_mean": 0.260645,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 80.927 A outside [3.6, 4.0]",
+                "median CA-CA 80.879 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.6% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 74.0 A outside [13.7, 68.7]"
+                "4.0% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 74.2 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0379,
+              "clash_frac": 0.0357,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 79.4562,
-              "radius_of_gyration_A": 80.063,
-              "plddt_mean": 0.268696,
+              "ca_ca_median_A": 79.7419,
+              "radius_of_gyration_A": 79.962,
+              "plddt_mean": 0.269134,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 79.456 A outside [3.6, 4.0]",
+                "median CA-CA 79.742 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.8% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 80.1 A outside [14.6, 72.8]"
+                "3.6% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 80.0 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0488,
+              "clash_frac": 0.0381,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 80.1061,
-              "radius_of_gyration_A": 77.412,
-              "plddt_mean": 0.261694,
+              "ca_ca_median_A": 80.4924,
+              "radius_of_gyration_A": 77.273,
+              "plddt_mean": 0.261699,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 80.106 A outside [3.6, 4.0]",
+                "median CA-CA 80.492 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "4.9% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 77.4 A outside [15.3, 76.6]"
+                "3.8% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 77.3 A outside [15.3, 76.6]"
               ]
             },
             "1280": {
               "file": "cdk2x2_1280.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0641,
+              "clash_frac": 0.0609,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 78.1895,
-              "radius_of_gyration_A": 79.395,
-              "plddt_mean": 0.261393,
+              "ca_ca_median_A": 78.1121,
+              "radius_of_gyration_A": 79.378,
+              "plddt_mean": 0.263161,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 78.190 A outside [3.6, 4.0]",
+                "median CA-CA 78.112 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "6.4% of CA atoms sit under 3.5 A from a non-bonded CA"
+                "6.1% of CA atoms sit under 3.5 A from a non-bonded CA"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0553,
+              "clash_frac": 0.056,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 78.8687,
-              "radius_of_gyration_A": 81.773,
-              "plddt_mean": 0.267254,
+              "ca_ca_median_A": 78.7084,
+              "radius_of_gyration_A": 81.702,
+              "plddt_mean": 0.268853,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 78.869 A outside [3.6, 4.0]",
+                "median CA-CA 78.708 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "5.5% of CA atoms sit under 3.5 A from a non-bonded CA"
+                "5.6% of CA atoms sit under 3.5 A from a non-bonded CA"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0147,
+          "sigma_runtime_512": 0.0169,
           "exponents": {
             "256->512": {
-              "k": 1.12,
+              "k": 1.228,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.908,
+              "k": 1.874,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0859,
-            "512": 0.0147
+            "256": 0.0465,
+            "512": 0.0169
           },
           "exponents_measured": {
-            "256->512": 1.12,
-            "512->640": 1.405,
-            "640->768": 2.523,
-            "768->896": 1.28,
-            "896->1024": 2.071,
-            "1024->1280": 5.079,
-            "1280->1536": 3.168
+            "256->512": 1.228,
+            "512->640": 1.619,
+            "640->768": 2.186,
+            "768->896": 1.48,
+            "896->1024": 2.004,
+            "1024->1280": 3.031,
+            "1280->1536": 3.616
           }
         }
       }
     },
     "p150a": {
-      "recorded": "2026-11-05",
+      "recorded": "2026-12-04",
       "host": "tt-quietbox",
-      "commit": "b46cbc7c5",
+      "commit": "cb12519fe",
       "host_threads": 8,
       "models": {
         "esmfold2": {
           "grid": "11x10",
-          "recorded": "2026-11-05",
+          "recorded": "2026-12-04",
           "host": "tt-quietbox",
-          "commit": "b46cbc7c5",
+          "commit": "cb12519fe",
           "host_threads": 8,
           "runtime_s": {
-            "256": 8.4,
-            "512": 14.7,
-            "640": 19.6,
-            "768": 28.3,
-            "896": 35.5,
-            "1024": 47.6,
-            "1152": 56.8,
-            "1280": 88.3,
-            "1408": 104.8,
-            "1536": 151.5
+            "256": 8.3,
+            "512": 13.8,
+            "640": 18.9,
+            "768": 26.2,
+            "896": 32.9,
+            "1024": 44.2,
+            "1152": 53.7,
+            "1280": 65.9,
+            "1408": 79.2,
+            "1536": 99.4
           },
           "levers": {
             "256": {
@@ -2976,7 +2980,10 @@
                 "served": 1,
                 "declined": 0,
                 "frac": 1.0,
-                "how": "stats"
+                "how": "stats",
+                "rejects": {
+                  "t2:g_not_f1": 1
+                }
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -3006,7 +3013,7 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 1,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -3275,13 +3282,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -3293,10 +3301,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -3315,10 +3324,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -3586,13 +3596,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -3604,10 +3615,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -3626,10 +3638,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -3897,13 +3910,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -3915,10 +3929,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -3937,10 +3952,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -4208,13 +4224,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -4226,10 +4243,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -4248,10 +4266,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -4519,13 +4538,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from rung 896] [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -4537,10 +4557,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from rung 896] [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -4559,10 +4580,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -4830,13 +4852,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 12,
-                "frac": 0.4,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 12
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from tt-galaxy-wh-l] [carried from rung 896]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -4848,10 +4871,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from tt-galaxy-wh-l] [carried from rung 896]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -4870,10 +4894,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -5152,10 +5177,11 @@
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: not offered above SEQ_LEN_MORE_CHUNKING, which this part resolves to 1088 from its DRAM (tt_bio/tenstorrent.py:5103). Past it the trimul takes the row-blocked tail (`rows_tail`, tenstorrent.py:7498 -> `_tail_rows`), which recomputes both norms per 128-row block and makes no fused-tail call; `fused_tail`'s one call site (tenstorrent.py:7546) is on the whole-tensor branch. Path-level, set by the DRAM ceiling [carried from tt-galaxy-wh-l]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -5182,10 +5208,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 4656,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -5464,10 +5491,11 @@
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: not offered above SEQ_LEN_MORE_CHUNKING, which this part resolves to 1088 from its DRAM (tt_bio/tenstorrent.py:5103). Past it the trimul takes the row-blocked tail (`rows_tail`, tenstorrent.py:7498 -> `_tail_rows`), which recomputes both norms per 128-row block and makes no fused-tail call; `fused_tail`'s one call site (tenstorrent.py:7546) is on the whole-tensor branch. Path-level, set by the DRAM ceiling [carried from tt-galaxy-wh-l] [carried from rung 1280]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -5494,10 +5522,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 4656,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -5776,10 +5805,11 @@
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: not offered above SEQ_LEN_MORE_CHUNKING, which this part resolves to 1088 from its DRAM (tt_bio/tenstorrent.py:5103). Past it the trimul takes the row-blocked tail (`rows_tail`, tenstorrent.py:7498 -> `_tail_rows`), which recomputes both norms per 128-row block and makes no fused-tail call; `fused_tail`'s one call site (tenstorrent.py:7546) is on the whole-tensor branch. Path-level, set by the DRAM ceiling [carried from tt-galaxy-wh-l]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -5806,10 +5836,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 9312,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -5985,46 +6016,46 @@
           "runtime_reps_s": {
             "256": [
               8.6,
+              8.5,
               8.2,
               8.3,
-              8.4,
-              8.6
+              7.7
             ],
             "512": [
-              14.9,
-              14.3,
-              14.4,
-              14.7,
-              14.7
+              14.0,
+              13.8,
+              13.7,
+              13.9,
+              13.5
             ],
             "640": [
-              19.6
+              18.9
             ],
             "768": [
-              28.3
+              26.2
             ],
             "896": [
-              35.5
+              32.9
             ],
             "1024": [
-              47.6
+              44.2
             ],
             "1152": [
-              56.8
+              53.7
             ],
             "1280": [
-              88.3
+              65.9
             ],
             "1408": [
-              104.8
+              79.2
             ],
             "1536": [
-              151.5
+              99.4
             ]
           },
           "aiclk": {
             "256": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
@@ -6037,156 +6068,156 @@
               "n": 26
             },
             "512": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
                 1350,
                 1350,
                 1343,
-                1343,
+                1350,
                 1350
               ],
-              "n": 35
+              "n": 32
             },
             "640": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
                 1350
               ],
-              "n": 8
+              "n": 7
             },
             "768": {
-              "card": "1",
-              "min": 800,
-              "max": 1350,
-              "rep_median": [
-                1350
-              ],
-              "n": 9
-            },
-            "896": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
                 1343
               ],
-              "n": 11
+              "n": 9
+            },
+            "896": {
+              "card": "3",
+              "min": 800,
+              "max": 1350,
+              "rep_median": [
+                1287
+              ],
+              "n": 10
             },
             "1024": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
                 1337
               ],
-              "n": 14
+              "n": 13
             },
             "1152": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1331
+                1293
               ],
               "n": 15
             },
             "1280": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1350
+                1275
               ],
-              "n": 22
+              "n": 17
             },
             "1408": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1350
+                1243
               ],
-              "n": 25
+              "n": 20
             },
             "1536": {
-              "card": "1",
+              "card": "3",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1350
+                1231
               ],
-              "n": 34
+              "n": 24
             }
           },
           "load": {
             "256": {
-              "max": 0.25,
+              "max": 0.28,
               "rep_median": [
-                0.22,
-                0.22,
                 0.24,
-                0.21,
-                0.2
+                0.26,
+                0.28,
+                0.27,
+                0.26
               ]
             },
             "512": {
-              "max": 0.21,
+              "max": 0.3,
               "rep_median": [
-                0.19,
-                0.17,
-                0.16,
-                0.16,
-                0.19
+                0.25,
+                0.23,
+                0.27,
+                0.29,
+                0.26
               ]
             },
             "640": {
-              "max": 0.26,
+              "max": 0.24,
               "rep_median": [
                 0.23
               ]
             },
             "768": {
-              "max": 0.21,
+              "max": 0.32,
               "rep_median": [
-                0.19
+                0.31
               ]
             },
             "896": {
-              "max": 0.25,
-              "rep_median": [
-                0.24
-              ]
-            },
-            "1024": {
-              "max": 0.26,
+              "max": 0.31,
               "rep_median": [
                 0.25
               ]
             },
-            "1152": {
-              "max": 0.29,
+            "1024": {
+              "max": 0.31,
               "rep_median": [
-                0.23
+                0.28
+              ]
+            },
+            "1152": {
+              "max": 0.33,
+              "rep_median": [
+                0.27
               ]
             },
             "1280": {
-              "max": 0.28,
+              "max": 0.29,
               "rep_median": [
                 0.26
               ]
             },
             "1408": {
-              "max": 0.3,
+              "max": 0.33,
               "rep_median": [
-                0.28
+                0.29
               ]
             },
             "1536": {
-              "max": 0.28,
+              "max": 0.31,
               "rep_median": [
                 0.25
               ]
@@ -6199,12 +6230,12 @@
               "n_ca": 256,
               "clash_frac": 0.0234,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 80.8721,
-              "radius_of_gyration_A": 68.373,
-              "plddt_mean": 0.28525,
+              "ca_ca_median_A": 81.1871,
+              "radius_of_gyration_A": 68.449,
+              "plddt_mean": 0.28703,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 80.872 A outside [3.6, 4.0]",
+                "median CA-CA 81.187 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 68.4 A outside [9.0, 45.2]"
@@ -6216,47 +6247,47 @@
               "n_ca": 512,
               "clash_frac": 0.0195,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 78.5263,
-              "radius_of_gyration_A": 75.82,
-              "plddt_mean": 0.270819,
+              "ca_ca_median_A": 78.4287,
+              "radius_of_gyration_A": 75.999,
+              "plddt_mean": 0.273451,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 78.526 A outside [3.6, 4.0]",
+                "median CA-CA 78.429 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 75.8 A outside [11.8, 58.9]"
+                "radius of gyration 76.0 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0312,
+              "clash_frac": 0.0344,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 79.8745,
-              "radius_of_gyration_A": 78.503,
-              "plddt_mean": 0.280639,
+              "ca_ca_median_A": 79.6403,
+              "radius_of_gyration_A": 78.679,
+              "plddt_mean": 0.28349,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 79.874 A outside [3.6, 4.0]",
+                "median CA-CA 79.640 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 78.5 A outside [12.8, 64.1]"
+                "3.4% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 78.7 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0273,
+              "clash_frac": 0.0352,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 81.1345,
-              "radius_of_gyration_A": 73.955,
-              "plddt_mean": 0.262882,
+              "ca_ca_median_A": 80.8497,
+              "radius_of_gyration_A": 74.027,
+              "plddt_mean": 0.26647,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 81.134 A outside [3.6, 4.0]",
+                "median CA-CA 80.850 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.7% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "3.5% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 74.0 A outside [13.7, 68.7]"
               ]
             },
@@ -6264,16 +6295,16 @@
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0435,
+              "clash_frac": 0.0424,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 79.5543,
-              "radius_of_gyration_A": 80.175,
-              "plddt_mean": 0.271129,
+              "ca_ca_median_A": 79.5376,
+              "radius_of_gyration_A": 80.241,
+              "plddt_mean": 0.273616,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 79.554 A outside [3.6, 4.0]",
+                "median CA-CA 79.538 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "4.3% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "4.2% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 80.2 A outside [14.6, 72.8]"
               ]
             },
@@ -6281,134 +6312,134 @@
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.041,
+              "clash_frac": 0.0312,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 80.2028,
-              "radius_of_gyration_A": 77.758,
-              "plddt_mean": 0.263266,
+              "ca_ca_median_A": 80.0015,
+              "radius_of_gyration_A": 77.868,
+              "plddt_mean": 0.266452,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 80.203 A outside [3.6, 4.0]",
+                "median CA-CA 80.002 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "4.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 77.8 A outside [15.3, 76.6]"
+                "3.1% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 77.9 A outside [15.3, 76.6]"
               ]
             },
             "1152": {
               "file": "cdk2x2_1152.cif",
               "steps": 6,
               "n_ca": 1152,
-              "clash_frac": 0.033,
+              "clash_frac": 0.0304,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 79.9774,
-              "radius_of_gyration_A": 82.993,
-              "plddt_mean": 0.265862,
+              "ca_ca_median_A": 79.8078,
+              "radius_of_gyration_A": 82.947,
+              "plddt_mean": 0.269843,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 79.977 A outside [3.6, 4.0]",
+                "median CA-CA 79.808 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.3% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 83.0 A outside [16.0, 80.1]"
+                "3.0% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 82.9 A outside [16.0, 80.1]"
               ]
             },
             "1280": {
               "file": "cdk2x2_1280.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0586,
+              "clash_frac": 0.0602,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 78.2385,
-              "radius_of_gyration_A": 79.506,
-              "plddt_mean": 0.263628,
+              "ca_ca_median_A": 77.9929,
+              "radius_of_gyration_A": 79.791,
+              "plddt_mean": 0.266541,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 78.239 A outside [3.6, 4.0]",
+                "median CA-CA 77.993 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "5.9% of CA atoms sit under 3.5 A from a non-bonded CA"
+                "6.0% of CA atoms sit under 3.5 A from a non-bonded CA"
               ]
             },
             "1408": {
               "file": "cdk2x2_1408.cif",
               "steps": 6,
               "n_ca": 1408,
-              "clash_frac": 0.0426,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 80.0515,
-              "radius_of_gyration_A": 79.153,
-              "plddt_mean": 0.260277,
+              "clash_frac": 0.0582,
+              "chain_break_frac": 0.9993,
+              "ca_ca_median_A": 80.0274,
+              "radius_of_gyration_A": 79.34,
+              "plddt_mean": 0.263347,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 80.052 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
-                "4.3% of CA atoms sit under 3.5 A from a non-bonded CA"
+                "median CA-CA 80.027 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
+                "5.8% of CA atoms sit under 3.5 A from a non-bonded CA"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0514,
+              "clash_frac": 0.0456,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 78.8334,
-              "radius_of_gyration_A": 81.827,
-              "plddt_mean": 0.268627,
+              "ca_ca_median_A": 78.3493,
+              "radius_of_gyration_A": 81.964,
+              "plddt_mean": 0.27122,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 78.833 A outside [3.6, 4.0]",
+                "median CA-CA 78.349 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "5.1% of CA atoms sit under 3.5 A from a non-bonded CA"
+                "4.6% of CA atoms sit under 3.5 A from a non-bonded CA"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0168,
+          "sigma_runtime_512": 0.014,
           "exponents": {
             "256->512": {
-              "k": 0.807,
+              "k": 0.733,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.615,
+              "k": 1.581,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0212,
-            "512": 0.0168
+            "256": 0.0425,
+            "512": 0.014
           },
           "exponents_measured": {
-            "256->512": 0.807,
-            "512->640": 1.289,
-            "640->768": 2.015,
-            "768->896": 1.47,
-            "896->1024": 2.196,
-            "1024->1152": 1.5,
-            "1152->1280": 4.188,
-            "1280->1408": 1.797,
-            "1408->1536": 4.235
+            "256->512": 0.733,
+            "512->640": 1.409,
+            "640->768": 1.791,
+            "768->896": 1.477,
+            "896->1024": 2.211,
+            "1024->1152": 1.653,
+            "1152->1280": 1.943,
+            "1280->1408": 1.929,
+            "1408->1536": 2.611
           }
         }
       }
     },
     "p300c": {
-      "recorded": "2026-11-28",
+      "recorded": "2026-12-04",
       "host": "tt-quietbox2",
-      "commit": "e3c3a56c7",
+      "commit": "cb12519fe",
       "host_threads": 5,
       "models": {
         "esmfold2": {
           "grid": "11x10",
-          "recorded": "2026-11-28",
+          "recorded": "2026-12-04",
           "host": "tt-quietbox2",
-          "commit": "e3c3a56c7",
+          "commit": "cb12519fe",
           "host_threads": 5,
           "runtime_s": {
-            "256": 6.1,
-            "512": 12.7,
-            "640": 38.6,
-            "768": 62.9,
-            "896": 33.7,
-            "1024": 44.3
+            "256": 5.5,
+            "512": 11.8,
+            "640": 16.9,
+            "768": 26.3,
+            "896": 34.8,
+            "1024": 45.8
           },
           "levers": {
             "256": {
@@ -6525,7 +6556,10 @@
                 "served": 1,
                 "declined": 0,
                 "frac": 1.0,
-                "how": "stats"
+                "how": "stats",
+                "rejects": {
+                  "t2:g_not_f1": 1
+                }
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -6555,7 +6589,7 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 1,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -6824,13 +6858,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -6842,10 +6877,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -6864,10 +6900,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -7135,13 +7172,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -7153,10 +7191,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -7175,10 +7214,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -7446,13 +7486,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -7464,10 +7505,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -7486,10 +7528,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -7757,13 +7800,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -7775,10 +7819,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -7797,10 +7842,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -8068,13 +8114,14 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 4,
-                "frac": 0.6666666666666666,
+                "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=32:(32,8)": 4
-                }
+                },
+                "reason": "right shape, wrong dtype \u2014 the same forced --fast as TRIMUL_IN_PROJ_DUAL_NOC. The clause is `dtype:(8,32)`, and that 8 is `k_tiles`, which is exactly what this lever requires (it is scoped to a single K block; boltz-2 is permanently excluded because c_z=128 gives 4). So ESMFold2 is the one model whose pair projection fits this lever and it is refused only because Wormhole forces bf8 weights. Widening the guard is a PARITY decision, not an engineering one \u2014 the tuned config and the fallback accumulate K in different block orders, so it will not be torch.equal. Predicted from the code in wh-perf-esmfold2.md 4.2 on 2026-08-16 and left unmeasured; this clause count is the measurement it was missing. [carried from rung 896] [carried from tt-galaxy-wh-l]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -8086,10 +8133,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "no call site on this path: 0 served AND 0 declined at every rung \u2014 `_qkv_mm_config` is not reached by ESMFold2's attention, which builds its own padded q/kv projections (tt_bio/esmfold2.py:254-280). [carried from rung 896] [carried from tt-galaxy-wh-l]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "True",
@@ -8108,10 +8156,11 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 8,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "unreached, 0 offered and 0 declined: the move back only runs when a forward reblock_permute fired, and both REBLOCK_PERMUTE and REBLOCK_PERMUTE_GATED are 0/0 here because Blackhole normal routes trimul through T1/T2 (DRAM-share cap ece283ec4b) without calling reblock_permute."
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
@@ -8286,163 +8335,139 @@
           },
           "runtime_reps_s": {
             "256": [
-              5.6,
-              8.5,
-              5.7,
-              6.1,
-              6.2
+              5.5,
+              5.8,
+              5.3,
+              5.4,
+              6.6
             ],
             "512": [
-              12.1,
-              13.0,
-              11.9,
-              12.7,
-              15.6
+              11.6,
+              12.4,
+              11.8,
+              11.5,
+              12.3
             ],
             "640": [
-              21.8,
-              41.0,
-              38.6
+              16.9
             ],
             "768": [
-              55.5,
-              62.9,
-              77.5
+              26.3
             ],
             "896": [
-              33.6,
-              33.7,
-              34.1
+              34.8
             ],
             "1024": [
-              44.3,
-              44.6,
-              44.3
+              45.8
             ]
           },
           "aiclk": {
             "256": {
-              "card": "0",
+              "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
+                1350,
                 1350,
                 1343,
                 1350,
-                1318,
                 800
               ],
-              "n": 22
+              "n": 21
             },
             "512": {
-              "card": "0",
+              "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1281,
-                1325,
-                1275,
-                1306,
-                1306
-              ],
-              "n": 32
-            },
-            "640": {
-              "card": "0",
-              "min": 800,
-              "max": 1350,
-              "rep_median": [
-                1256,
-                1300,
-                1350
-              ],
-              "n": 45
-            },
-            "768": {
-              "card": "0",
-              "min": 800,
-              "max": 1350,
-              "rep_median": [
-                1268,
+                1181,
+                1193,
+                1337,
                 1350,
                 1350
               ],
-              "n": 62
+              "n": 25
+            },
+            "640": {
+              "card": "1",
+              "min": 800,
+              "max": 1350,
+              "rep_median": [
+                1300
+              ],
+              "n": 6
+            },
+            "768": {
+              "card": "1",
+              "min": 800,
+              "max": 1350,
+              "rep_median": [
+                1206
+              ],
+              "n": 8
             },
             "896": {
-              "card": "0",
+              "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1237,
-                1243,
-                1237
+                1156
               ],
-              "n": 30
+              "n": 10
             },
             "1024": {
-              "card": "0",
+              "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1225,
-                1231,
-                1243
+                1168
               ],
-              "n": 37
+              "n": 12
             }
           },
           "load": {
             "256": {
-              "max": 1.01,
+              "max": 0.43,
               "rep_median": [
-                0.84,
-                0.84,
-                0.96,
-                0.82,
-                0.74
+                0.4,
+                0.4,
+                0.42,
+                0.38,
+                0.38
               ]
             },
             "512": {
-              "max": 1.0,
+              "max": 0.46,
               "rep_median": [
-                0.77,
-                0.95,
-                0.83,
-                0.82,
-                0.86
+                0.44,
+                0.41,
+                0.4,
+                0.35,
+                0.33
               ]
             },
             "640": {
-              "max": 1.66,
+              "max": 0.32,
               "rep_median": [
-                1.03,
-                1.33,
-                1.61
+                0.31
               ]
             },
             "768": {
-              "max": 1.75,
+              "max": 0.41,
               "rep_median": [
-                1.62,
-                1.21,
-                1.23
+                0.39
               ]
             },
             "896": {
-              "max": 0.89,
+              "max": 0.43,
               "rep_median": [
-                0.72,
-                0.53,
-                0.44
+                0.41
               ]
             },
             "1024": {
-              "max": 1.02,
+              "max": 0.45,
               "rep_median": [
-                0.76,
-                0.52,
-                0.46
+                0.43
               ]
             }
           },
@@ -8453,12 +8478,12 @@
               "n_ca": 256,
               "clash_frac": 0.0234,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 80.8721,
-              "radius_of_gyration_A": 68.373,
-              "plddt_mean": 0.28525,
+              "ca_ca_median_A": 81.1871,
+              "radius_of_gyration_A": 68.449,
+              "plddt_mean": 0.28703,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 80.872 A outside [3.6, 4.0]",
+                "median CA-CA 81.187 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 68.4 A outside [9.0, 45.2]"
@@ -8470,47 +8495,47 @@
               "n_ca": 512,
               "clash_frac": 0.0195,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 78.5263,
-              "radius_of_gyration_A": 75.82,
-              "plddt_mean": 0.270819,
+              "ca_ca_median_A": 78.4287,
+              "radius_of_gyration_A": 75.999,
+              "plddt_mean": 0.273451,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 78.526 A outside [3.6, 4.0]",
+                "median CA-CA 78.429 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 75.8 A outside [11.8, 58.9]"
+                "radius of gyration 76.0 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0312,
+              "clash_frac": 0.0344,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 79.8745,
-              "radius_of_gyration_A": 78.503,
-              "plddt_mean": 0.280639,
+              "ca_ca_median_A": 79.6403,
+              "radius_of_gyration_A": 78.679,
+              "plddt_mean": 0.28349,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 79.874 A outside [3.6, 4.0]",
+                "median CA-CA 79.640 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 78.5 A outside [12.8, 64.1]"
+                "3.4% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 78.7 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0273,
+              "clash_frac": 0.0352,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 81.1345,
-              "radius_of_gyration_A": 73.955,
-              "plddt_mean": 0.262882,
+              "ca_ca_median_A": 80.8497,
+              "radius_of_gyration_A": 74.027,
+              "plddt_mean": 0.26647,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 81.134 A outside [3.6, 4.0]",
+                "median CA-CA 80.850 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.7% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "3.5% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 74.0 A outside [13.7, 68.7]"
               ]
             },
@@ -8518,16 +8543,16 @@
               "file": "cdk2x2_896.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0435,
+              "clash_frac": 0.0424,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 79.5543,
-              "radius_of_gyration_A": 80.175,
-              "plddt_mean": 0.271129,
+              "ca_ca_median_A": 79.5376,
+              "radius_of_gyration_A": 80.241,
+              "plddt_mean": 0.273616,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 79.554 A outside [3.6, 4.0]",
+                "median CA-CA 79.538 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "4.3% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "4.2% of CA atoms sit under 3.5 A from a non-bonded CA",
                 "radius of gyration 80.2 A outside [14.6, 72.8]"
               ]
             },
@@ -8535,27 +8560,42 @@
               "file": "cdk2x2_1024.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.041,
+              "clash_frac": 0.0312,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 80.2028,
-              "radius_of_gyration_A": 77.758,
-              "plddt_mean": 0.263266,
+              "ca_ca_median_A": 80.0015,
+              "radius_of_gyration_A": 77.868,
+              "plddt_mean": 0.266452,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 80.203 A outside [3.6, 4.0]",
+                "median CA-CA 80.002 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "4.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 77.8 A outside [15.3, 76.6]"
+                "3.1% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 77.9 A outside [15.3, 76.6]"
               ]
             }
           },
-          "exponents_skipped": "768 aa was timed at 1.8x nproc, above the 1.5x load ceiling: the runtimes are the host's, re-time on a quiet box",
+          "reps": 1,
+          "sigma_runtime_512": 0.0343,
+          "exponents": {
+            "256->512": {
+              "k": 1.101,
+              "tol": 0.5
+            },
+            "512->768": {
+              "k": 1.977,
+              "tol": 0.5
+            }
+          },
+          "sigma_runtime": {
+            "256": 0.092,
+            "512": 0.0343
+          },
           "exponents_measured": {
-            "256->512": 1.058,
-            "512->640": 4.982,
-            "640->768": 2.678,
-            "768->896": -4.048,
-            "896->1024": 2.048
+            "256->512": 1.101,
+            "512->640": 1.61,
+            "640->768": 2.426,
+            "768->896": 1.817,
+            "896->1024": 2.057
           }
         }
       }
