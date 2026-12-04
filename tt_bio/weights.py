@@ -1437,7 +1437,30 @@ def status(key: str, root: str | Path | None = None) -> Status:
     if path.is_file() and (size == 0 or not artifact_intact(path)):
         return Status(art, "corrupt", path, size, override,
                       "empty file" if size == 0 else "failed integrity check")
+    if path.is_dir() and art.source == "hf-repo":
+        why = _hf_snapshot_incomplete(path, art, size)
+        if why:
+            return Status(art, "partial", path, size, override, why)
     return Status(art, "present", path, size, override)
+
+
+def _hf_snapshot_incomplete(path: Path, art: Artifact, size: int) -> str | None:
+    """Return a short reason if an hf-repo snapshot directory is partial/incomplete."""
+    import json
+
+    idx_file = path / "model.safetensors.index.json"
+    if idx_file.is_file():
+        try:
+            weight_map = json.loads(idx_file.read_text(encoding="utf-8")).get("weight_map") or {}
+            shards = sorted(set(weight_map.values()))
+            missing = [s for s in shards if not (path / s).is_file() or (path / s).stat().st_size <= 0]
+            if missing:
+                return f"missing {len(missing)}/{len(shards)} weight shard(s)"
+        except (OSError, ValueError):
+            return "unreadable model.safetensors.index.json"
+    if art.approx_bytes > 0 and size < int(art.approx_bytes * 0.5):
+        return f"incomplete snapshot ({size // (1024 * 1024)} MB < expected ~{art.approx_bytes // (1024 * 1024)} MB)"
+    return None
 
 
 def fetch(key: str, *, root: str | Path | None = None, force: bool = False,
