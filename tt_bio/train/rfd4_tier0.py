@@ -26,7 +26,7 @@ from typing import Optional
 
 import click
 
-__all__ = ["train_rfd4", "refuse_unhonoured", "resolve_execution", "host_topology",
+__all__ = ["train_rfd4", "refuse_unhonoured", "resolve_execution", "validate_host_ring", "host_topology",
            "latest_checkpoint", "batches", "last_row", "NOT_HONOURED", "DATA_SUFFIX",
            "NO_DATA", "GALAXY_MESHES", "CHIPS_TO_GALAXY_MESH", "RFD4_OPTIMIZERS"]
 
@@ -195,23 +195,41 @@ def resolve_execution(*, chip_ids, chips_typed: bool = False,
     return ids, opt, use_resident, spmd_mesh
 
 
+def validate_host_ring(host_ring: Optional[str], host_rank: Optional[int],
+                       ring_bind: Optional[str] = None) -> Optional[list[tuple[str, int]]]:
+    """Validate ``--host-ring`` / ``--host-rank`` / ``--ring-bind`` before opening devices."""
+    if host_ring is not None:
+        from .xhost import parse_bind_addr, parse_host_ring
+        try:
+            ring_hosts = parse_host_ring(host_ring)
+        except ValueError as e:
+            raise click.BadParameter(str(e), param_hint="--host-ring") from e
+        if host_rank is None or not (0 <= host_rank < len(ring_hosts)):
+            raise click.UsageError(
+                f"--host-ring has {len(ring_hosts)} host(s); pass --host-rank in 0..{len(ring_hosts) - 1}.")
+        if ring_bind is not None:
+            try:
+                parse_bind_addr(ring_bind, ring_hosts[host_rank][1])
+            except ValueError as e:
+                raise click.BadParameter(str(e), param_hint="--ring-bind") from e
+        return ring_hosts
+    if host_rank is not None:
+        raise click.UsageError("--host-rank requires --host-ring.")
+    if ring_bind is not None:
+        raise click.UsageError("--ring-bind requires --host-ring.")
+    return None
+
+
 def train_rfd4(*, files, out_dir: Path, steps, chip_ids, checkpoint_every, tokens,
                status, resident: Optional[bool] = None, optimizer: Optional[str] = None,
                mesh: Optional[str] = None, host_ring: Optional[str] = None,
-               host_rank: Optional[int] = None,
+               host_rank: Optional[int] = None, ring_bind: Optional[str] = None,
                topology: Optional[tuple[Optional[str], int]] = None) -> None:
     """Run the RFD4 step loop on ``files`` under the Tier-0 contract."""
     chip_ids, opt, use_resident, spmd_mesh = resolve_execution(
         chip_ids=chip_ids, chips_typed=len(chip_ids) > 1,
         resident=resident, optimizer=optimizer, mesh=mesh, topology=topology)
-    if host_ring is not None:
-        from .xhost import parse_host_ring
-        ring_hosts = parse_host_ring(host_ring)
-        if host_rank is None or not (0 <= host_rank < len(ring_hosts)):
-            raise click.UsageError(
-                f"--host-ring has {len(ring_hosts)} host(s); pass --host-rank in 0..{len(ring_hosts) - 1}.")
-    elif host_rank is not None:
-        raise click.UsageError("--host-rank requires --host-ring.")
+    validate_host_ring(host_ring, host_rank, ring_bind=ring_bind)
     is_dp_procs = spmd_mesh is None and len(chip_ids) > 1
 
     argv = ["--batch", ",".join(str(f) for f in files), "--out", str(out_dir),
@@ -230,6 +248,8 @@ def train_rfd4(*, files, out_dir: Path, steps, chip_ids, checkpoint_every, token
         os.environ.setdefault("TT_VISIBLE_DEVICES", "0")
     if host_ring is not None:
         argv += ["--host-ring", host_ring, "--host-rank", str(host_rank)]
+        if ring_bind:
+            argv += ["--ring-bind", ring_bind]
     if tokens:
         argv += ["--n", str(tokens)]
     resume = latest_checkpoint(out_dir, chip_ids, mesh=spmd_mesh)
