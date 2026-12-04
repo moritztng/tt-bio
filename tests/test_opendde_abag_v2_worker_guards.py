@@ -19,6 +19,8 @@ def test_opendde_v2_auto_discovers_staged_cache_weights(tmp_path, monkeypatch):
     """_ensure_local_artifacts finds opendde-v2 weights under $TT_BIO_CACHE/opendde-v2/ without env var."""
     monkeypatch.delenv("TT_BIO_OPENDDE_V2", raising=False)
     monkeypatch.delenv("TT_BIO_OPENDDE_V2_CONFORMERS", raising=False)
+    monkeypatch.setenv("BOLTZ_CACHE", str(tmp_path))
+    monkeypatch.setenv("TT_BIO_CACHE", str(tmp_path))
     wdir = tmp_path / "opendde-v2"
     wdir.mkdir()
     ckpt = wdir / "opendde_v2_rc_bf16.pt"
@@ -27,7 +29,7 @@ def test_opendde_v2_auto_discovers_staged_cache_weights(tmp_path, monkeypatch):
     table.write_bytes(b"stub")
     monkeypatch.setattr("tt_bio.weights.fetch", lambda key, **kw: tmp_path / "mols")
 
-    cfg = {"model": "opendde-v2", "cache": str(tmp_path)}
+    cfg = {"model": "opendde-v2"}
     W._ensure_local_artifacts(cfg)
     assert cfg["opendde_ckpt"] == str(ckpt)
     assert cfg["conformer_table"] == str(table)
@@ -38,5 +40,7 @@ def test_opendde_v2_missing_weights_raises_file_not_found(tmp_path, monkeypatch)
     immediately instead of retrying 3 times on RuntimeError."""
     monkeypatch.delenv("TT_BIO_OPENDDE_V2", raising=False)
     monkeypatch.delenv("TT_BIO_OPENDDE_V2_CONFORMERS", raising=False)
+    monkeypatch.setenv("BOLTZ_CACHE", str(tmp_path))
+    monkeypatch.setenv("TT_BIO_CACHE", str(tmp_path))
     with pytest.raises(FileNotFoundError, match="opendde-v2"):
-        W._ensure_local_artifacts({"model": "opendde-v2", "cache": str(tmp_path)})
+        W._ensure_local_artifacts({"model": "opendde-v2"})
