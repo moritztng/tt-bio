@@ -146,13 +146,14 @@ class ConditioningChannel:
                 f"got shape {tuple(t.shape)}"
             )
 
-    def forward(self, batch: dict, *, seq_len: Optional[int] = None, mask=None):
+    def forward(self, batch: dict, *, seq_len: Optional[int] = None, mask=None, x=None):
         if self.projector is None:
             raise RuntimeError(
                 f"Conditioning channel {self.spec.name!r} has unresolved out_dim; "
                 f"call registry.resolve_dims(...) or specify out_dim at registration."
             )
-        x = self._extract(batch)
+        if x is None:
+            x = self._extract(batch)
         p0 = next(self.projector.parameters(), None)
         if p0 is not None and x.dtype != p0.dtype:
             x = x.to(dtype=p0.dtype)
@@ -258,24 +259,25 @@ class ConditioningRegistry:
     def has_target(self, target: TargetSlot) -> bool:
         return any(ch.target == target for ch in self._channels.values())
 
-    def _delta(self, target: TargetSlot, batch: dict, *, seq_len: Optional[int] = None, mask=None):
+    def _delta(self, target: TargetSlot, batch: dict, *, seq_len: Optional[int] = None, mask=None, extracted=None):
         chs = self.channels_for(target)
         if not chs:
             return None
         total = None
         for ch in chs:
-            term = ch.forward(batch, seq_len=seq_len, mask=mask)
+            x = None if extracted is None else extracted.get(ch.spec.name)
+            term = ch.forward(batch, seq_len=seq_len, mask=mask, x=x)
             total = term if total is None else (total + term)
         return total
 
-    def delta_sequence(self, batch: dict, *, seq_len: Optional[int] = None, mask=None):
-        return self._delta("seq", batch, seq_len=seq_len, mask=mask)
+    def delta_sequence(self, batch: dict, *, seq_len: Optional[int] = None, mask=None, extracted=None):
+        return self._delta("seq", batch, seq_len=seq_len, mask=mask, extracted=extracted)
 
-    def delta_pair(self, batch: dict, *, mask=None):
-        return self._delta("pair", batch, mask=mask)
+    def delta_pair(self, batch: dict, *, mask=None, extracted=None):
+        return self._delta("pair", batch, mask=mask, extracted=extracted)
 
-    def delta_cond(self, batch: dict, *, seq_len: Optional[int] = None, mask=None):
-        return self._delta("cond", batch, seq_len=seq_len, mask=mask)
+    def delta_cond(self, batch: dict, *, seq_len: Optional[int] = None, mask=None, extracted=None):
+        return self._delta("cond", batch, seq_len=seq_len, mask=mask, extracted=extracted)
 
     def apply_sequence(self, s, batch: dict, *, mask=None):
         """Add all channels targeting seq to s. Returns s unchanged if none."""

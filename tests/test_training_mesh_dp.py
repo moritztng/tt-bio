@@ -173,3 +173,35 @@ def test_mock_mesh_helpers_consensus_axis0_sum_and_bridge_up_replicated(monkeypa
     d_act.value.deallocate()
     d_wrep.value.deallocate()
     assert len(dev.live_bufs) == 0
+
+
+def test_stack_batches_keys_and_can_project_pair_on_device():
+    import torch
+    from tt_bio.conditioning import ConditioningRegistry, renal_clearance_channels
+    from tt_bio.train import mesh_dp
+
+    batches = [
+        {"a": torch.ones(2, 3), "b": torch.zeros(2, 4), "c": torch.full((2,), 7.0)},
+        {"a": torch.ones(2, 3) * 2, "b": torch.ones(2, 4), "c": torch.full((2,), 9.0)},
+    ]
+    sub = mesh_dp.stack_batches(batches, keys=("a", "c"))
+    assert set(sub.keys()) == {"a", "c"}
+    assert tuple(sub["a"].shape) == (4, 3)
+    assert tuple(sub["c"].shape) == (4,)
+
+    reg = renal_clearance_channels()
+    reg.resolve_dims(seq_dim=64, pair_dim=32, cond_dim=64)
+    assert mesh_dp.can_project_pair_on_device(reg) is True
+
+    # Custom non-Linear pair projector falls back to CPU path cleanly
+    reg_custom = ConditioningRegistry()
+    reg_custom.register(
+        "mlp_pair",
+        kind="pair",
+        in_dim=2,
+        out_dim=32,
+        projector=torch.nn.Sequential(torch.nn.Linear(2, 16), torch.nn.ReLU(), torch.nn.Linear(16, 32)),
+    )
+    assert mesh_dp.can_project_pair_on_device(reg_custom) is False
+    assert mesh_dp.can_project_pair_on_device(None) is False
+
