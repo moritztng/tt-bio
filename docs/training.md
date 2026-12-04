@@ -405,16 +405,63 @@ tt-bio train --model rfd4 --dry-run
 tt-bio train batches/ --model rfd4 --steps 2000
 tt-bio train batches/ --model rfd4 --steps 2000 --chips 4
 tt-bio train batches/ --model rfd4 --steps 2000 --mesh 8x4
+tt-bio train --model rfd4 --data-loader my_pkg.data:make_loader \
+  --cond-spec tt_bio.conditioning:renal_clearance_channels \
+  --steps 2000 --lr 1e-4 --lr-schedule cosine --warmup-steps 100 \
+  --ema-decay 0.999 --mesh 8x4 --out runs/rfd4-custom
 ```
 
-DATA is a directory of batches as `perf/r4t/loss_parity_reference.py` dumps them: one `.npz`
-per example carrying the features, `x_1`/`x_t`/`t`, the candidate noise, and upstream's own
-winners and losses beside them. Step `i` trains on batch `i % len(DATA)`. DATA is required: the
-`rfd4_train_16.npz` fixture that ships with the package is upstream's collated features, which
-the objective and the parity tests read, and it carries none of what a step replays, so the
-command refuses by name rather than defaulting to it. All the batch files must agree on token
-length, because the length fixes the trimul prewarm: a crop narrower than `--tokens` leaves
-the in-projection weights without gradients.
+`tt-bio train --model rfd4` accepts either a live PyTorch `DataLoader` (`--data-loader
+module:factory` on the CLI, or `dataloader=` in `tt_bio.train.train_rfd4`) or a directory of
+`.npz` batches dumped by `perf/r4t/loss_parity_reference.py`. With a live `DataLoader`, raw
+structure batches run through the frozen RFD4 autoencoder `encode()` on the fly (or reuse
+precomputed `local_latents` if present), sample noise, timestep `t`, and recycle depth
+dynamically, and raise explicit errors on missing keys or wrong shapes rather than zero-filling.
+When using a `.npz` directory, step `i` trains on batch `i % len(DATA)` and all batch files must
+agree on token length because that fixes the trimul prewarm.
+
+### Quickstart: PyTorch `DataLoader`, custom conditioning, and 1 to 8 Blackhole Galaxies
+
+Pass any standard PyTorch `DataLoader` yielding structure dicts (with `padding_mask`,
+`residue_type`, coordinates, and any custom conditioning tensors) directly to `train_rfd4`:
+
+```python
+from torch.utils.data import DataLoader
+from tt_bio.conditioning import ConditioningRegistry, renal_clearance_channels
+from tt_bio.train import train_rfd4
+
+# Built-in renal-clearance recipe (per-residue charge, hydrophobicity, oxidation motifs
+# + global energetics), or build your own ConditioningRegistry().
+cond = renal_clearance_channels(init="normal")
+loader = DataLoader(my_structure_dataset, batch_size=1, shuffle=True)
+
+res = train_rfd4(
+    dataloader=loader,
+    out_dir="runs/rfd4-binder",
+    steps=2000,
+    lr=1e-4,
+    lr_schedule="cosine",
+    warmup_steps=100,
+    min_lr=1e-5,
+    ema_decay=0.999,
+    mesh="8x4",                         # 32-chip Blackhole Galaxy SPMD
+    conditioning=cond,
+    ae_backend="auto",                  # frozen RFD4 AE encode() on-the-fly
+    metrics_jsonl="runs/rfd4-binder/metrics.jsonl",
+    checkpoint_every=50,
+)
+```
+
+To scale the same run across 2 to 8 Galaxies (64 to 256 chips), pass `host_ring` and `host_rank`
+(or `--host-ring` and `--host-rank` on the CLI below). When training finishes, sample binders
+directly from the checkpoint with zero weight conversion:
+
+```bash
+tt-bio design binder.json --model rfd4 \
+  --checkpoint runs/rfd4-binder \
+  --cond-spec tt_bio.conditioning:renal_clearance_channels \
+  --cond-values '{"global_energetics": [-0.2, -0.3, 0.05, 0.5]}'
+```
 
 **Device-resident training is the default on Blackhole.** With `--optimizer muon` (the default),
 `tt-bio train --model rfd4` passes `--resident`, keeping weights, fp32 masters, Muon and Adam
@@ -470,12 +517,13 @@ rank to combine custom conditioning or live PyTorch data loading with multi-Gala
   instead of hanging. Re-running the same command resumes every Galaxy from the newest checkpoint
   in `--out` and verifies bit-identical post-resume consensus across ranks.
 
-**A flag the step does not honour is refused, not ignored.** `--lr` and `--warmup-steps`
-(upstream's rule is 1e-4 with no warmup), `--train adapters`, `--rank`/`--alpha`/`--target`,
-`--objective` and `--seed` all refuse by name, before the run directory is claimed. Invalid
-`--mesh` shapes, mismatched `--mesh` and `--chips` counts, and `--mesh` combined with
-`--no-resident` or `--optimizer adamw` refuse on `--dry-run` too. Untouched defaults never trip
-a refusal.
+**A flag the step does not honour is refused, not ignored.** `--train adapters`,
+`--rank`/`--alpha`/`--target`, and `--objective` refuse by name before the run directory is
+claimed. `--lr`, `--lr-schedule`, `--warmup-steps`, `--min-lr`, `--ema-decay`, `--seed`,
+`--data-loader`, `--cond-spec`, `--metrics-jsonl`, `--mesh`, and `--host-ring` are all wired
+through to the RFD4 runner. Invalid `--mesh` shapes, mismatched `--mesh` and `--chips` counts,
+and `--mesh` combined with `--no-resident` or `--optimizer adamw` refuse on `--dry-run` too.
+Untouched defaults never trip a refusal.
 
 **Accuracy and parity.** The float64 flow-matching objective matches upstream at relative error
 `8.2e-6` across all 5 loss terms and 8/8 candidate winners. Training runs the trunk's attention

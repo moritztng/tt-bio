@@ -1146,20 +1146,28 @@ Without `--checkpoint`, `predict` folds with the shipped weights exactly as befo
 ```bash
 tt-bio train --model rfd4 --dry-run
 tt-bio train batches/ --model rfd4 --steps 2000
-tt-bio train batches/ --model rfd4 --crop 384 --steps 2000 --mesh 8x4
+tt-bio train --model rfd4 --data-loader my_pkg.data:make_loader \
+  --cond-spec tt_bio.conditioning:renal_clearance_channels \
+  --crop 384 --steps 2000 --mesh 8x4 --out runs/rfd4
+tt-bio design binder.json --model rfd4 --checkpoint runs/rfd4 \
+  --cond-spec tt_bio.conditioning:renal_clearance_channels \
+  --cond-values '{"global_energetics": [-0.2, -0.3, 0.05, 0.5]}'
 tt-bio train batches/ --model rfd4-ae --steps 2000
 ```
 
 Trains RFD4-Proteina's release flow-matching trunk (`--model rfd4`, 8.2e-6 loss parity, inference
 and design stay bit-identical at 0.000 A when gradients are off) or its 130M all-atom autoencoder
-(`--model rfd4-ae`). DATA is a directory of `.npz` training batches.
+(`--model rfd4-ae`). Pass either a live PyTorch `DataLoader` (`--data-loader module:factory` or
+`tt_bio.train.train_rfd4(dataloader=...)`, which runs the frozen autoencoder `encode()` on the
+fly and samples noise, timestep, and recycle depth dynamically) or a directory of `.npz` batches.
 
 On Blackhole, `--resident` and `--optimizer muon` are on by default (`--no-resident` or
 `--optimizer adamw` falls back to host state). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`,
 `2x4`, `4x4`, `8x4`, auto-selected for matching `--chips`) runs 2D Ring CCL SPMD over the Ethernet
-fabric, `--host-ring` extends data-parallel training across 4 to 8 Galaxies over TCP, and
-`--cond-spec` / `tt_bio.train.ConditioningRegistry` attaches custom sequence, pair, or global
-conditioning channels with automatic VJP and checkpoint support. Measured on Blackhole at 1350 MHz
+fabric, `--host-ring` extends data-parallel training across 2 to 8 Galaxies over TCP (reducing
+both trunk and custom conditioning gradients), and `--cond-spec` / `tt_bio.conditioning.ConditioningRegistry`
+attaches custom sequence, pair, or global conditioning channels with automatic VJP, EMA, and
+direct loading into `tt-bio design --model rfd4 --checkpoint`. Measured on Blackhole at 1350 MHz
 against NVIDIA DGX B200 under the same protocol:
 
 - **Flow-matching, crop 256** (`k=4`, Poisson(3)): 1.69 s/step on 1 chip (1.58x/$ vs DGX B200,
@@ -1212,13 +1220,13 @@ and the hook becomes public. More chips is `mesh=train.Mesh({"dp": [1, 2]})` one
 and adapters instead of weights is `train="adapters"`; one loop body serves both, which the
 escape-hatch test checks instruction for instruction.
 
-**What works today:** OpenFold3 and RFD4-Proteina end to end from the command line (weights
-training, checkpoints, resume, the agent files, plus on-the-fly featurisation and `weights.pt`
-export for OpenFold3), the dry run, gradient checking, and data parallelism across the chips in
-one box. **What does not:** OpenFold3 is the only model that ships a training featuriser; RFD4
-takes pre-dumped batches, and other models register a featuriser with
-`tt_bio.train.catalogue.register`. LoRA adapters are not offered for OpenFold3 or RFD4: both
-train their own weights.
+**What works today:** OpenFold3 and RFD4-Proteina end to end from the command line and Python
+API (weights training, checkpoints, resume, the agent files, on-the-fly featurisation and
+`weights.pt` export for OpenFold3, live PyTorch `DataLoader` + frozen AE + custom conditioning +
+32-chip Galaxy SPMD + multi-Galaxy `--host-ring` + direct checkpoint sampling for RFD4), the dry
+run, gradient checking, and data parallelism across one or more boxes. **What does not:** other
+models register a featuriser with `tt_bio.train.catalogue.register`. LoRA adapters are not
+offered for OpenFold3 or RFD4: both train their own weights.
 
 `tt-bio train` follows OpenFold3's optimizer setup rather than Adam's library defaults, which
 differ in three places that no loss curve shows: `betas=(0.9, 0.95)`, no weight decay, and the
