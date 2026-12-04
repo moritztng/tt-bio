@@ -229,6 +229,8 @@ def _expert(*a, **kw):
          help="This host's 0-based rank in --host-ring (0..H-1).")
 @_expert("--ring-bind", "ring_bind", default=None,
          help="Optional local bind address for --host-ring (e.g. '0.0.0.0:29500' or '0.0.0.0').")
+@_expert("--ring-timeout", "ring_timeout", default=None, type=float,
+         help="Per-chunk TCP ring I/O timeout in seconds for --host-ring (default: 300).")
 @_expert("--data-loader", "data_loader", default=None,
          help="Live PyTorch DataLoader factory for RFD4 as 'module:factory' (no .npz pre-dump).")
 @_expert("--ae-backend", "ae_backend", type=click.Choice(("auto", "device", "torch", "none")),
@@ -266,7 +268,7 @@ def _expert(*a, **kw):
 @click.pass_context
 def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warmup_steps,
           checkpoint_every, tokens, seed, train_mode, exact, resident, optimizer, mesh,
-          host_ring, host_rank, ring_bind, data_loader, ae_backend, lr_schedule, min_lr, ema_decay,
+          host_ring, host_rank, ring_bind, ring_timeout, data_loader, ae_backend, lr_schedule, min_lr, ema_decay,
           metrics_jsonl, cond_spec, objective, recipe, rank, alpha, targets):
     """Train a model on the chips of this machine.
 
@@ -323,7 +325,8 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
             chip_ids=chip_ids, chips_typed="chip_ids" in typed,
             resident=resident, optimizer=optimizer, mesh=mesh)
         if hasattr(_step_mod, "validate_host_ring"):
-            _step_mod.validate_host_ring(host_ring, host_rank, ring_bind=ring_bind)
+            _step_mod.validate_host_ring(host_ring, host_rank, ring_bind=ring_bind,
+                                         ring_timeout=ring_timeout)
     else:
         for name, flag in (("resident", "--resident/--no-resident"),
                            ("optimizer", "--optimizer"),
@@ -331,6 +334,7 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                            ("host_ring", "--host-ring"),
                            ("host_rank", "--host-rank"),
                            ("ring_bind", "--ring-bind"),
+                           ("ring_timeout", "--ring-timeout"),
                            ("data_loader", "--data-loader"),
                            ("ae_backend", "--ae-backend"),
                            ("lr_schedule", "--lr-schedule"),
@@ -407,6 +411,7 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                        resident=rfd4_resident, optimizer=rfd4_opt, mesh=rfd4_mesh,
                        host_ring=host_ring, host_rank=host_rank,
                        **({"ring_bind": ring_bind} if ring_bind is not None else {}),
+                       **({"ring_timeout": ring_timeout} if ring_timeout is not None else {}),
                        **extra_kw)
         except Exception as exc:                                       # noqa: BLE001
             status.fail(exc)
