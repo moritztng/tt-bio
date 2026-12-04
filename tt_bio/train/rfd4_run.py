@@ -1118,11 +1118,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     elif ck_in is not None and cond_reg.has_target("cond"):
                         dc0 = cond_reg.delta_cond(bt, seq_len=int(bt["padding_mask"].shape[1]), mask=bt["padding_mask"])
                         dc0_dev = put(dc0, trunk.dtype)
+                        _added_c: dict[int, object] = {}
                         ck_in_new = []
                         for _c in ck_in:
-                            _cn = ttnn.add(_c, dc0_dev)
-                            ttnn.deallocate(_c)
-                            ck_in_new.append(_cn)
+                            cid = id(_c)
+                            if cid not in _added_c:
+                                _added_c[cid] = ttnn.add(_c, dc0_dev)
+                            ck_in_new.append(_added_c[cid])
+                        _dealloc_unique(ck_in)
                         ttnn.deallocate(dc0_dev)
                         ck_in = ck_in_new
                     if z0 is not None and not pc and cond_reg.has_target("pair"):
