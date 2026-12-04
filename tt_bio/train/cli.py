@@ -227,6 +227,20 @@ def _expert(*a, **kw):
               "'host0:port0,host1:port1,...' (use with --host-rank).")
 @_expert("--host-rank", "host_rank", default=None, type=int,
          help="This host's 0-based rank in --host-ring (0..H-1).")
+@_expert("--data-loader", "data_loader", default=None,
+         help="Live PyTorch DataLoader factory for RFD4 as 'module:factory' (no .npz pre-dump).")
+@_expert("--ae-backend", "ae_backend", type=click.Choice(("auto", "device", "torch", "none")),
+         default=None,
+         help="Frozen RFD4 autoencoder encode() backend for raw structure batches (default: auto).")
+@_expert("--lr-schedule", "lr_schedule", type=click.Choice(("constant", "cosine", "linear")),
+         default=None,
+         help="Learning-rate schedule for RFD4 (constant, cosine, linear).")
+@_expert("--min-lr", "min_lr", default=None, type=float,
+         help="Minimum learning rate for cosine/linear schedule (RFD4).")
+@_expert("--ema-decay", "ema_decay", default=None, type=float,
+         help="Exponential moving average decay for RFD4 weights (default: 0.999; <0 disables).")
+@_expert("--metrics-jsonl", "metrics_jsonl", type=click.Path(), default=None,
+         help="Write structured per-step JSONL metrics to this path (RFD4).")
 @_expert("--objective", default="af3", show_default=True,
          help="A named objective row. `--list-objectives` prints them.")
 @_expert("--recipe", default="default", show_default=True,
@@ -248,8 +262,8 @@ def _expert(*a, **kw):
 @click.pass_context
 def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warmup_steps,
           checkpoint_every, tokens, seed, train_mode, exact, resident, optimizer, mesh,
-          host_ring, host_rank,
-          objective, recipe, rank, alpha, targets):
+          host_ring, host_rank, data_loader, ae_backend, lr_schedule, min_lr, ema_decay,
+          metrics_jsonl, objective, recipe, rank, alpha, targets):
     """Train a model on the chips of this machine.
 
     \b
@@ -257,9 +271,11 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
         tt-bio train data/ --model openfold3
         tt-bio train data/ --model openfold3 --steps 1000 --chips 4
         tt-bio train batches/ --model rfd4 --steps 2000 --chips 4
+        tt-bio train --model rfd4 --data-loader my_pkg.data:make_loader --steps 2000 --chips 4
 
-    DATA for RFD4 is required: a directory of training batches, as
-    perf/r4t/loss_parity_reference.py dumps them. DATA for OpenFold3 is upstream's training-set directory (pdb_training_set/ plus a
+    DATA for RFD4 is required (or pass --data-loader module:factory for a live PyTorch
+    DataLoader): a directory of training batches, as perf/r4t/loss_parity_reference.py dumps them.
+    DATA for OpenFold3 is upstream's training-set directory (pdb_training_set/ plus a
     training_cache*.json). Without DATA the run fetches upstream's 8-structure sample
     (73 MB) and trains on that. The run writes OUT/status.json, whose `status` is running,
     succeeded or failed, and OUT/progress.jsonl, one JSON line per step. Run the same
@@ -286,6 +302,16 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
         # Before dry-run and before anything is written: a flag the step does not honour or an
         # invalid mesh/chip combination is refused even on `--dry-run`, leaving no run dir.
         refuse_unhonoured(typed)
+        if data_loader is not None:
+            if model != "rfd4":
+                raise click.UsageError(f"--data-loader is only supported for --model rfd4, not --model {model}.")
+            if data is not None:
+                raise click.UsageError("Pass either DATA (.npz directory) or --data-loader, not both.")
+            from .rfd4_data import validate_loader_spec
+            try:
+                validate_loader_spec(data_loader)
+            except ValueError as exc:
+                raise click.BadParameter(str(exc), param_hint="--data-loader") from None
         chip_ids, rfd4_opt, rfd4_resident, rfd4_mesh = resolve_execution(
             chip_ids=chip_ids, chips_typed="chip_ids" in typed,
             resident=resident, optimizer=optimizer, mesh=mesh)
@@ -294,7 +320,13 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                            ("optimizer", "--optimizer"),
                            ("mesh", "--mesh"),
                            ("host_ring", "--host-ring"),
-                           ("host_rank", "--host-rank")):
+                           ("host_rank", "--host-rank"),
+                           ("data_loader", "--data-loader"),
+                           ("ae_backend", "--ae-backend"),
+                           ("lr_schedule", "--lr-schedule"),
+                           ("min_lr", "--min-lr"),
+                           ("ema_decay", "--ema-decay"),
+                           ("metrics_jsonl", "--metrics-jsonl")):
             if name in typed:
                 raise click.UsageError(
                     f"{flag} is only supported for --model rfd4, not --model {model}. "
@@ -332,20 +364,34 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
         _step_mod = importlib.import_module(OWN_STEP[model])
         batches = _step_mod.batches
         train_fn = getattr(_step_mod, "train_rfd4", None) or _step_mod.train_rfd4_ae
-        files = batches(data)
+        files = None if (model == "rfd4" and data_loader is not None) else batches(data)
         if rfd4_mesh is None and len(chip_ids) == 1 and chip_ids[0] != 0:
             os.environ["TT_VISIBLE_DEVICES"] = str(chip_ids[0])
         out_dir.mkdir(parents=True, exist_ok=True)
         status = _Status(out_dir)
-        config = {"model": model, "data": str(Path(data).resolve()),
+        config = {"model": model,
+                  "data": (f"loader:{data_loader}" if data_loader is not None else str(Path(data).resolve())),
                   "train": train_mode, "global_batch": global_batch, "tokens": crop,
                   "optimizer": rfd4_opt, "resident": rfd4_resident, "mesh": rfd4_mesh}
         status.claim(config, chips=list(chip_ids))
         try:
+            extra_kw = {}
+            if model == "rfd4":
+                extra_kw.update(
+                    data_loader=data_loader,
+                    lr=(lr if "lr" in typed else None),
+                    lr_schedule=lr_schedule,
+                    warmup_steps=(warmup_steps if "warmup_steps" in typed else None),
+                    min_lr=min_lr,
+                    ema_decay=ema_decay,
+                    seed=(seed if "seed" in typed else None),
+                    metrics_jsonl=metrics_jsonl,
+                    ae_backend=ae_backend,
+                )
             train_fn(files=files, out_dir=out_dir, steps=steps, chip_ids=chip_ids,
                        checkpoint_every=checkpoint_every, tokens=tokens, status=status,
                        resident=rfd4_resident, optimizer=rfd4_opt, mesh=rfd4_mesh,
-                       host_ring=host_ring, host_rank=host_rank)
+                       host_ring=host_ring, host_rank=host_rank, **extra_kw)
         except Exception as exc:                                       # noqa: BLE001
             status.fail(exc)
             raise
