@@ -444,11 +444,11 @@ def _device_cand_init_repr(glue, bt, master: dict, mk, dev):
     return s0_dev
 
 
-def main(argv=None, on_step=None, conditioning=None):
+def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder=None):
     """``on_step(row)`` is called with each step's row, the same dict that is printed. Tier 0
     (`rfd4_tier0`) hands it the status writer; a bare run hands nothing and only prints."""
     ap = argparse.ArgumentParser(prog="trunk_step")
-    ap.add_argument("--n", type=int, default=256, help="token length; taken from --batch when one is given")
+    ap.add_argument("--n", type=int, default=256, help="token length; taken from --batch or --data-loader when given")
     ap.add_argument("--k", type=int, default=4)
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--depths", default="",
@@ -460,9 +460,24 @@ def main(argv=None, on_step=None, conditioning=None):
     ap.add_argument("--resume", default="")
     ap.add_argument("--freeze", default="")
     ap.add_argument("--batch", default="")
+    ap.add_argument("--data-loader", default="",
+                    help="live PyTorch DataLoader / iterable factory as 'module:factory' (no .npz pre-dump required)")
+    ap.add_argument("--ae-backend", choices=("auto", "device", "torch", "none"), default="auto",
+                    help="backend for frozen RFD4 autoencoder encode() on raw structure batches (default: auto)")
     ap.add_argument("--exempt", default="")
     ap.add_argument("--cond-spec", default="",
                     help="optional custom conditioning registry factory (module:callable)")
+    ap.add_argument("--lr", type=float, default=1e-4, help="peak learning rate (default: 1e-4)")
+    ap.add_argument("--lr-schedule", choices=("constant", "cosine", "linear"), default="constant",
+                    help="learning-rate schedule (default: constant)")
+    ap.add_argument("--warmup-steps", type=int, default=0,
+                    help="linear LR warmup steps (default: 0)")
+    ap.add_argument("--min-lr", type=float, default=0.0,
+                    help="minimum learning rate for cosine/linear decay (default: 0.0)")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="base seed for dynamic noise/time/recycle sampling (default: 0)")
+    ap.add_argument("--metrics-jsonl", default="",
+                    help="optional path to write structured per-step JSONL metrics")
     ap.add_argument("--out", default=os.path.expanduser("~/r4t/step/tck"))
     ap.add_argument("--curve-dump", default="", help="the G3 curve leg: a directory of plan-step "
                     "inputs from `curve_upstream.py --dump-dir` (plan.json beside them). Step i "
@@ -616,6 +631,25 @@ def main(argv=None, on_step=None, conditioning=None):
             raise SystemExit("--curve-out is required with --curve-dump")
         a.batch = ",".join(str(f) for f in cfiles)
         a.steps = min(a.steps, len(cfiles)) if a.steps != 6 else len(cfiles)
+    if a.batch and (a.data_loader or dataloader is not None):
+        raise SystemExit("Pass either --batch (.npz) or --data-loader/dataloader, not both")
+    if a.data_loader and dataloader is None:
+        from tt_bio.train.rfd4_data import load_dataloader_factory
+        dataloader = load_dataloader_factory(a.data_loader)
+    live_bridge = None
+    if dataloader is not None:
+        from tt_bio.train.rfd4_data import RFD4BatchBridge
+        live_bridge = RFD4BatchBridge(
+            dataloader,
+            ae_encoder=ae_encoder,
+            exploration_k=a.k,
+            seed=a.seed,
+            depth_override=a.depth_override,
+        )
+        first_ex = live_bridge.peek_first()
+        a.n = int(first_ex["padding_mask"].shape[1])
+        if a.n % 32 != 0:
+            raise SystemExit(f"RFD4 token length must be a multiple of 32, got {a.n} from live DataLoader")
     if a.batch:
         # A real batch fixes the token length. The trimul prewarm below fills the in-projection entry at
         # a.n; at any other width the winner uploads it inside its taped verb and those weights get no
@@ -701,6 +735,10 @@ def main(argv=None, on_step=None, conditioning=None):
 
     state, config = N.load_checkpoint(E._resolve_weights(E.DEFAULT_WEIGHTS))
     cfg = config["nn"]
+    if live_bridge is not None and live_bridge.ae_encoder is None and a.ae_backend != "none":
+        from tt_bio.train.rfd4_data import FrozenAEEncoder
+        eff_ae_backend = "torch" if (a.ae_backend == "auto" and spmd_mesh_shape is not None) else a.ae_backend
+        live_bridge.ae_encoder = FrozenAEEncoder(state, backend=eff_ae_backend)
     glue = N.FlowGlue(state, config)
     folds = Folds(state)
     card_pair = []   # r4t-perf P1 (--cand-pair card): the candidate pass builds its pair as serving does
@@ -904,17 +942,22 @@ def main(argv=None, on_step=None, conditioning=None):
 
     opt = None
     real = None
-    if a.batch:
+    batches = []
+    if a.batch or live_bridge is not None:
         import numpy as np
         from tt_bio.train.rfd4_data import load_batch
         from tt_bio.train import rfd4_objective as RO
         from tt_bio.train.bridge import Bridge, host_params
-        batches = [(os.path.basename(f),) + load_batch(f) for f in a.batch.split(",")]
+        if a.batch:
+            batches = [(os.path.basename(f),) + load_batch(f) for f in a.batch.split(",")]
         cur = {}
 
         def use(step, *, depth_step=None):
-            nm, b, m, _rec, rl = batches[step if a.curve_dump else step % len(batches)]
             ds = step if depth_step is None else depth_step
+            if live_bridge is not None:
+                nm, b, m, _rec, rl = live_bridge.next_example(step=ds, example_idx=step)
+            else:
+                nm, b, m, _rec, rl = batches[step if a.curve_dump else step % len(batches)]
             if depths_seq:
                 d_use = int(depths_seq[ds % len(depths_seq)])
             elif a.depth_override > 0:
@@ -922,7 +965,11 @@ def main(argv=None, on_step=None, conditioning=None):
             else:
                 d_use = max(1, int(m["depth"]))
             cur.update(name=nm, bt=b, meta=m, ref=rl, K=int(b["padding_mask"].shape[0]), depth=d_use)
-        use(0)
+        if live_bridge is not None:
+            cur.update(name="init", bt=None, meta={"depth": live_bridge.recycle_depth(0), "winners": np.array([-1])},
+                       ref={}, K=live_bridge.exploration_k, depth=live_bridge.recycle_depth(0))
+        else:
+            use(0)
         glue.requires_grad_(True)
 
         def take(d, i):
@@ -1338,21 +1385,29 @@ def main(argv=None, on_step=None, conditioning=None):
                 raise RuntimeError("--mesh real-batch path requires ResidentPairBuilder (--cand-pair card --win-pair card)")
             use_dev_prep = bool(a.spmd_dev_prep and can_offload_cond_init(glue))
             use_dev_win = bool(dev_win_glue is not None)
-            batch_pool = [it[1] for it in batches]
-            batch_indices, rank_bts, stacked_bt = select_rank_batches(
-                batch_pool, step, world, stack=not use_dev_prep,
-            )
-            pref = spmd_prefetcher.get(step, rank_bts) if spmd_prefetcher is not None else None
-            # Defer submitting step+1 prefetch until replay_win_pair_bwd_fold launches (~337 ms pure C++
-            # trace + ~170 ms opt/refold), preventing 4-thread GIL contention against cand_pair / cand_prep.
-            _prefetch_submitted = [False]
+            if live_bridge is not None:
+                from tt_bio.train.mesh_dp import stack_batches
+                rank_items = [live_bridge.next_example(step=step, example_idx=step * world + r) for r in range(world)]
+                rank_bts = [it[1] for it in rank_items]
+                stacked_bt = None if use_dev_prep else stack_batches(rank_bts)
+                pref = None
+                _submit_next_prefetch = lambda: None
+            else:
+                batch_pool = [it[1] for it in batches]
+                batch_indices, rank_bts, stacked_bt = select_rank_batches(
+                    batch_pool, step, world, stack=not use_dev_prep,
+                )
+                pref = spmd_prefetcher.get(step, rank_bts) if spmd_prefetcher is not None else None
+                # Defer submitting step+1 prefetch until replay_win_pair_bwd_fold launches (~337 ms pure C++
+                # trace + ~170 ms opt/refold), preventing 4-thread GIL contention against cand_pair / cand_prep.
+                _prefetch_submitted = [False]
 
-            def _submit_next_prefetch():
-                if not _prefetch_submitted[0] and spmd_prefetcher is not None and (step + 1) < a.steps:
-                    _prefetch_submitted[0] = True
-                    _, next_rank_bts, _ = select_rank_batches(batch_pool, step + 1, world, stack=False)
-                    spmd_prefetcher.submit(step + 1, next_rank_bts)
-            rank_items = [batches[i] for i in batch_indices]
+                def _submit_next_prefetch():
+                    if not _prefetch_submitted[0] and spmd_prefetcher is not None and (step + 1) < a.steps:
+                        _prefetch_submitted[0] = True
+                        _, next_rank_bts, _ = select_rank_batches(batch_pool, step + 1, world, stack=False)
+                        spmd_prefetcher.submit(step + 1, next_rank_bts)
+                rank_items = [batches[i] for i in batch_indices]
             rank_names = [it[0] for it in rank_items]
             rank_metas = [it[2] for it in rank_items]
             rank_refs = [it[4] for it in rank_items]
@@ -1898,7 +1953,9 @@ def main(argv=None, on_step=None, conditioning=None):
         names = list(params)
         max_depth = (max(depths_seq) if depths_seq else
                      (a.depth_override if a.depth_override > 0 else
-                      (max(int(b[2]["depth"]) for b in batches) if a.batch else a.depth)))
+                      (max(int(b[2]["depth"]) for b in batches) if a.batch else
+                       (max(live_bridge.recycle_depth(s) for s in range(max(1, a.steps)))
+                        if live_bridge is not None else a.depth))))
         cyc = {nm: "depth-1 draws feed a zero state into the cycle projection; trains at depth >= 2"
                for nm in names if "cycle" in nm and max_depth < 2}
         ax = None
@@ -1906,11 +1963,18 @@ def main(argv=None, on_step=None, conditioning=None):
             from tt_bio.train.launcher import ProcessAxis
             ax = ProcessAxis(name="dp", device_ids=tuple(range(world)), dp_rank=rank, run=a.dp_run)
         ema_d = None if a.ema_decay < 0 else a.ema_decay
+        from tt_bio.train.optim import make_lr_schedule
+        lr_sched = (
+            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=a.warmup_steps,
+                             total_steps=a.steps, min_lr=a.min_lr)
+            if (a.lr_schedule != "constant" or a.warmup_steps > 0) else None
+        )
         if a.optimizer == "adamw":
-            opt = DeviceOptimizer(init_w, dev, lr=1e-4, clip_norm=1.0, weight_decay=0.0,
-                                  muon=None, ema_decay=ema_d, ns_mode=a.ns_mode)
+            opt = DeviceOptimizer(init_w, dev, lr=a.lr, clip_norm=1.0, weight_decay=0.0,
+                                  schedule=lr_sched, muon=None, ema_decay=ema_d, ns_mode=a.ns_mode)
         else:
-            opt = rfd4_device_optimizer(init_w, dev, lr=1e-4, ema_decay=ema_d, ns_mode=a.ns_mode)
+            opt = rfd4_device_optimizer(init_w, dev, lr=a.lr, schedule=lr_sched,
+                                        ema_decay=ema_d, ns_mode=a.ns_mode)
         spmd_opt = None
         if spmd_mesh_shape is not None:
             from tt_bio.train.spmd_rfd4 import SPMDZero1Step
@@ -1927,7 +1991,8 @@ def main(argv=None, on_step=None, conditioning=None):
             factory_split = FactoryStaticSplit(glue)
             if use_dev_win_glue:
                 dev_win_glue = DeviceWinnerGlue(glue, factory_split, dev, tracer=spmd_tracer)
-            spmd_prefetcher = SPMDPrefetcher(factory_split, res_pair=res_pair)
+            if live_bridge is None:
+                spmd_prefetcher = SPMDPrefetcher(factory_split, res_pair=res_pair)
         refold_hook = make_rfd4_refold_hook(
             trunk, glue if real else None,
             host_glue_params=host_glue_params,
@@ -1979,25 +2044,38 @@ def main(argv=None, on_step=None, conditioning=None):
         names = list(params)
         max_depth = (max(depths_seq) if depths_seq else
                      (a.depth_override if a.depth_override > 0 else
-                      (max(int(b[2]["depth"]) for b in batches) if a.batch else a.depth)))
+                      (max(int(b[2]["depth"]) for b in batches) if a.batch else
+                       (max(live_bridge.recycle_depth(s) for s in range(max(1, a.steps)))
+                        if live_bridge is not None else a.depth))))
         cyc = {nm: "depth-1 draws feed a zero state into the cycle projection; trains at depth >= 2"
                for nm in names if "cycle" in nm and max_depth < 2}
         ax = None
         if world > 1:
             from tt_bio.train.launcher import ProcessAxis
             ax = ProcessAxis(name="dp", device_ids=tuple(range(world)), dp_rank=rank, run=a.dp_run)
+        ema_d = None if a.ema_decay < 0 else a.ema_decay
+        from tt_bio.train.optim import make_lr_schedule
+        lr_sched = (
+            make_lr_schedule(a.lr, schedule=a.lr_schedule, warmup_steps=a.warmup_steps,
+                             total_steps=a.steps, min_lr=a.min_lr)
+            if (a.lr_schedule != "constant" or a.warmup_steps > 0) else None
+        )
         use_muon = a.optimizer == "muon" or (a.optimizer == "auto" and bool(a.curve_dump))
         if use_muon:
             # Upstream's step: Muon + Adam, per-group clip 1.0 (rfd4_objective.update_rule). Plain
             # AdamW read 11 % above upstream from step 7 on the first graded leg; that gap was the optimizer.
             from tt_bio.train.rfd4_objective import update_rule
-            opt = update_rule(dict(params), data_parallel=ax, shard=a.shard)
+            opt = update_rule(dict(params), lr=a.lr, schedule=lr_sched,
+                              data_parallel=ax, shard=a.shard, ema_decay=ema_d)
         else:
-            opt = AdamW(dict(params), lr=1e-4, clip_norm=1.0, weight_decay=0.0, data_parallel=ax, shard=a.shard)
+            opt = AdamW(dict(params), lr=a.lr, schedule=lr_sched, clip_norm=1.0, weight_decay=0.0,
+                        data_parallel=ax, shard=a.shard, ema_decay=ema_d)
     ckpt_opt = spmd_opt if (a.resident and spmd_opt is not None) else opt
     start = 0
     if a.resume:
         start = int(load_adapter(a.resume, dict(params), dev, opt=ckpt_opt)["step"])
+        if live_bridge is not None and start > 0:
+            live_bridge.advance_to(start, world=world)
         if a.resident:
             dfolds.refold(opt.master, on_refold=refold_hook)
         else:
@@ -2025,6 +2103,10 @@ def main(argv=None, on_step=None, conditioning=None):
                               "levers": sorted(levers) if isinstance(levers, (set, list, tuple))
                               else str(levers), "device": "tenstorrent", "k": a.k, "n": a.n},
                         start=start)
+    mlog = None
+    if a.metrics_jsonl:
+        from tt_bio.train.rfd4_data import MetricsLogger
+        mlog = MetricsLogger(os.path.expanduser(a.metrics_jsonl))
     exit_code = 0
     try:
         for step in range(start, a.steps):
@@ -2096,10 +2178,11 @@ def main(argv=None, on_step=None, conditioning=None):
                 ttnn.synchronize_device(dev)
                 extra_mem = used()
                 st = s
+                _up_w0 = int(ctx["rank_metas"][0]["winners"][0]) if len(ctx["rank_metas"][0].get("winners", ())) else -1
                 extra = dict(
                     dev_after_heads_B=extra_mem, batch=ctx["rank_names"][0],
                     winner=ctx["win_indices"][0], winners=ctx["win_indices"],
-                    upstream_winner=int(ctx["rank_metas"][0]["winners"][0]),
+                    upstream_winner=(None if _up_w0 < 0 else _up_w0),
                     depth_upstream=ctx["step_depth"], depth_used=ctx["step_depth"],
                     per_rank_losses=[round(x, 6) for x in per_rank_losses],
                     terms=terms, upstream_terms=ref,
@@ -2117,8 +2200,9 @@ def main(argv=None, on_step=None, conditioning=None):
                 ttnn.synchronize_device(dev)
                 extra_mem = used()
                 st = s
+                _up_w = int(cur["meta"]["winners"][0]) if len(cur["meta"].get("winners", ())) else -1
                 extra = dict(dev_after_heads_B=extra_mem, batch=cur["name"], winner=ctx["win"],
-                             upstream_winner=(None if a.curve_dump else int(cur["meta"]["winners"][0])),
+                             upstream_winner=(None if (a.curve_dump or _up_w < 0) else _up_w),
                              depth_upstream=cur["depth"], depth_used=cur["depth"],
                              terms=terms, upstream_terms=ref, **({"phase": ctx["phase"]} if a.phase_timing else {}))
             else:
@@ -2308,6 +2392,7 @@ def main(argv=None, on_step=None, conditioning=None):
                         host_ring.check_equal(bytes.fromhex(md))
                 row = dict(step=step + 1, rank=rank, world=world, resident=True, ns_mode=a.ns_mode,
                            loss=loss, lr=opt_info["lr"], grad_norm=gnorm,
+                           ema_n_averaged=(opt.ema.n_averaged if getattr(opt, "ema", None) is not None else None),
                            fwd_s=round(t1 - t0, 4), bwd_s=round(t2 - t1, 4),
                            fold_bwd_s=round(t2b - t2, 4), opt_s=round(t2c - t2b, 4),
                            rebuild_s=round(t3 - t2c, 4), rebuild_split=dict(RB), idle_dev_w=len(idle),
@@ -2372,6 +2457,7 @@ def main(argv=None, on_step=None, conditioning=None):
                               (int(depths_seq[step % len(depths_seq)]) if depths_seq else
                                (int(a.depth_override) if a.depth_override > 0 else a.depth)))
                 row = dict(step=step + 1, rank=rank, world=world, loss=loss, lr=opt.last_lr, grad_norm=gnorm,
+                           ema_n_averaged=(opt.ema.n_averaged if getattr(opt, "ema", None) is not None else None),
                            fwd_s=round(t1 - t0, 4), bwd_s=round(t2 - t1, 4),
                            fold_bwd_s=round(t2b - t2, 4), opt_s=round(t2c - t2b, 4), rebuild_s=round(t3 - t2c, 4), rebuild_split=dict(RB), idle_dev_w=len(idle), step_s=round(t3 - t0, 4), retained_B=retained,
                            dead=len(dead), dead_names=sorted(dead)[:20], dev_base_B=base, dev_after_bwd_B=after_bwd, params=len(params), n_elems=int(sum(v.size for v in opt.master.values())),
@@ -2379,6 +2465,8 @@ def main(argv=None, on_step=None, conditioning=None):
                            k=a.k, depth=step_d_log, n=n, lnbw_reach=dict(lnbw.REACH), gate_bw=list(gate_bw.STATS), mmvjp=dict(ag.MMVJP_STATS), dw_2d=dict(ag._mm_layout.DW_2D_REACH), split_k=dict(ag.SPLIT_K_STATS), sum_leading=dict(ag.SUM_LEADING_STATS), widen_reach=dict(ag._rne_add.WIDEN_REACH), kernels={k: list(v) for k, v in __import__("tt_bio.taped_ttnn", fromlist=["x"]).KERNEL_STATS.items()}, **extra,
                            **({"pcie": PM.take()} if PM else {}), host_maxrss_GiB=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 3))
             print(json.dumps(row), flush=True)
+            if mlog is not None:
+                mlog.log(row)
             if on_step is not None:
                 on_step({**row, "s": row["step_s"]})
             if a.resident and spmd_mesh_shape is not None and cons_ok is False:
@@ -2414,6 +2502,8 @@ def main(argv=None, on_step=None, conditioning=None):
             _np.savez(a.dump_master_np, **hm)
     finally:
         stop.set()
+        if mlog is not None:
+            mlog.close()
         if clog is not None:
             clog.close()
         if host_ring is not None:
@@ -2479,6 +2569,97 @@ def launch(a, argv=None):
     subprocess.run(["rm", "-rf", str(run)])
     print(json.dumps(dict(world=len(cards), cards=cards, rcs=rcs)), flush=True)
     return 0 if not any(rcs) else 1
+
+
+def train_rfd4(
+    *,
+    dataloader=None,
+    batch_files=None,
+    out_dir: str | os.PathLike = "runs/rfd4",
+    steps: int = 10,
+    lr: float = 1e-4,
+    lr_schedule: str = "constant",
+    warmup_steps: int = 0,
+    min_lr: float = 0.0,
+    ema_decay: float | None = 0.999,
+    seed: int = 0,
+    exploration_k: int = 4,
+    depth_override: int = 0,
+    optimizer: str = "muon",
+    resident: bool = True,
+    mesh: str | None = None,
+    conditioning=None,
+    ae_encoder=None,
+    ae_backend: str = "auto",
+    metrics_jsonl: str | os.PathLike | None = None,
+    save_every: int = 0,
+    save_at: int = 0,
+    resume: str | os.PathLike | None = None,
+    exempt: str = "default",
+    on_step=None,
+    extra_args: list[str] | None = None,
+) -> dict:
+    """Universal Python entry point for RFD4 flow-matching training.
+
+    Accepts any standard PyTorch ``DataLoader`` (or iterable of batch dicts) via ``dataloader=``
+    or pre-dumped ``.npz`` batch paths via ``batch_files=``. Runs the frozen RFD4 autoencoder
+    ``encode()`` on-the-fly for raw structure batches (or consumes precomputed ``local_latents``),
+    samples noise/time/recycle depth dynamically from ``seed``, tracks EMA weights, and optionally
+    writes structured JSONL metrics.
+    """
+    if dataloader is None and not batch_files:
+        raise ValueError("train_rfd4() requires either dataloader=... or batch_files=...")
+    if dataloader is not None and batch_files:
+        raise ValueError("train_rfd4() accepts either dataloader=... or batch_files=..., not both")
+
+    argv = [
+        "--out", str(out_dir),
+        "--steps", str(int(steps)),
+        "--lr", str(float(lr)),
+        "--lr-schedule", str(lr_schedule),
+        "--warmup-steps", str(int(warmup_steps)),
+        "--min-lr", str(float(min_lr)),
+        "--ema-decay", str(-1.0 if ema_decay is None else float(ema_decay)),
+        "--seed", str(int(seed)),
+        "--k", str(int(exploration_k)),
+        "--optimizer", str(optimizer),
+        "--ae-backend", str(ae_backend),
+    ]
+    if exempt:
+        argv += ["--exempt", str(exempt)]
+    if batch_files:
+        argv += ["--batch", ",".join(str(p) for p in batch_files)]
+    if resident:
+        argv.append("--resident")
+    if mesh:
+        argv += ["--mesh", str(mesh)]
+    if depth_override:
+        argv += ["--depth-override", str(int(depth_override))]
+    if metrics_jsonl:
+        argv += ["--metrics-jsonl", str(metrics_jsonl)]
+    if save_every:
+        argv += ["--save-every", str(int(save_every))]
+    if save_at:
+        argv += ["--save-at", str(int(save_at))]
+    if resume:
+        argv += ["--resume", str(resume)]
+    if extra_args:
+        argv.extend(str(x) for x in extra_args)
+
+    rows: list[dict] = []
+
+    def _collect(row: dict) -> None:
+        rows.append(dict(row))
+        if on_step is not None:
+            on_step(row)
+
+    rc = main(argv, on_step=_collect, conditioning=conditioning, dataloader=dataloader, ae_encoder=ae_encoder)
+    return {
+        "exit_code": int(rc),
+        "steps": rows,
+        "last": rows[-1] if rows else None,
+        "out_dir": str(out_dir),
+    }
 
 
 if __name__ == "__main__":

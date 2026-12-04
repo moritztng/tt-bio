@@ -27,22 +27,29 @@ def test_rfd4_is_offered_and_dry_runs_without_a_tape():
 
 
 def test_rfd4_refuses_a_flag_its_step_does_not_honour():
-    """`--lr` on an RFD4 run is refused, by name, before anything opens.
-
-    Upstream's rule runs at 1e-4 and the step does not read `--lr`; accepting it would write a
-    status file that disagreed with the run. The same `--lr` on openfold3 is honoured, which is
-    why the refusal is keyed on the flag the user TYPED rather than on its default.
+    """Flags RFD4 genuinely does not support (--train adapters, --rank, --objective) are refused
+    by name before anything opens, while newly supported ergonomics (--lr, --lr-schedule,
+    --warmup-steps, --ema-decay, --data-loader, --seed) are accepted cleanly on --dry-run.
     """
     from tt_bio.train.cli import train
 
-    res = CliRunner().invoke(train, ["--model", "rfd4", "--lr", "1e-3"])
-    assert res.exit_code == 2 and "--lr is not honoured" in res.output, res.output
-    res = CliRunner().invoke(train, ["--model", "rfd4", "--lr", "1e-3", "--dry-run"])
-    assert res.exit_code == 2 and "--lr is not honoured" in res.output, res.output
     res = CliRunner().invoke(train, ["--model", "rfd4", "--train", "adapters"])
     assert res.exit_code == 2 and "trains the trunk's own weights" in res.output, res.output
-    # The untyped default must not trip it: a plain dry run has lr=3e-4 in ctx.params.
-    assert CliRunner().invoke(train, ["--model", "rfd4", "--dry-run"]).exit_code == 0
+    res = CliRunner().invoke(train, ["--model", "rfd4", "--rank", "4", "--dry-run"])
+    assert res.exit_code == 2 and "--rank is a LoRA flag" in res.output, res.output
+    res = CliRunner().invoke(train, ["--model", "rfd4", "--objective", "af3", "--dry-run"])
+    assert res.exit_code == 2 and "--objective is fixed for rfd4" in res.output, res.output
+    # Ergonomic flags now honoured by RFD4 pass dry-run cleanly without importing torch/ttnn.
+    res = CliRunner().invoke(
+        train,
+        ["--model", "rfd4", "--data-loader", "my_pkg.data:make_loader",
+         "--lr", "2e-4", "--lr-schedule", "cosine", "--warmup-steps", "5",
+         "--ema-decay", "0.995", "--seed", "7", "--dry-run"],
+    )
+    assert res.exit_code == 0, res.output
+    # Invalid --data-loader format refuses loudly on dry-run.
+    res_bad = CliRunner().invoke(train, ["--model", "rfd4", "--data-loader", "no_colon_here", "--dry-run"])
+    assert res_bad.exit_code == 2 and "module:factory" in res_bad.output, res_bad.output
 
 
 def test_rfd4_help_says_data_is_required():
