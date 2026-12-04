@@ -1845,6 +1845,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             ds_win_br = None
             dc_win_br = None
             dz_win_br = None
+            dz_win_dev = None
             seq_cond_state = None
             pair_cond_state = None
             dc_win_global_bcast = False
@@ -2053,6 +2054,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     dc_win_global_bcast=dc_win_global_bcast, cond_dealloc=cond_dealloc,
                 )
             else:
+                if pair_cond_state is not None and dz_win_br is None and dz_win_dev is not None:
+                    dz_win_br = ag.Tensor(dz_win_dev, requires_grad=True)
                 with T.lever_scope(levers), ag.tape():
                     z_in_e = ag.add(z_in_pre, dz_win_br) if dz_win_br is not None else z_in_pre
                     s, z = winner(s_i_br, z_in_e, c_br, m1, prev=prev)
