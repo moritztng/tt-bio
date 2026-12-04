@@ -6,6 +6,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Added
+- **RFD4-Proteina trained and conditioned checkpoint inference (`--checkpoint`, `--cond-spec`, `--cond-values`,
+  `--no-ema`).** `tt-bio design --model rfd4` now loads `.safetensors` files or `Checkpointer` directories written
+  by `tt-bio train`, overlaying the trained trunk and custom conditioning weights onto the base model while keeping
+  the frozen autoencoder. EMA weights load by default when present (`--no-ema` selects raw master weights),
+  `--cond-spec` names the `ConditioningRegistry` factory, and `--cond-values` passes channel values from a `.npz`,
+  `.json`, or inline JSON object. See [`docs/rfd4-design.md`](docs/rfd4-design.md#trained-and-conditioned-checkpoints).
 - **CellGemma (`tt-bio perturb`).** Self-contained `google/cellgemma-e4b` ttnn port and `tt-bio perturb` CLI for
   single-cell transcriptional perturbation prediction, supporting small molecules (`--drug-name`, `--smiles`,
   `--concentration`), CRISPR knockdowns (`--gene-knockdown`), cytokines (`--cytokine`), clinical treatments

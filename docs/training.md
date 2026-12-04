@@ -879,3 +879,19 @@ Key properties:
 - **L1 gradcheck.** `reg.gradcheck_fp64(batch, seq_len=L, mask=mask)` validates every channel's
   projection gradients against central finite differences in float64 (`break_arm=True` provides
   the failing control).
+
+### Sampling from a conditioned checkpoint
+
+A trained checkpoint can be loaded directly in `tt-bio design --model rfd4` with the matching
+conditioning factory and values:
+
+```bash
+tt-bio design binder.yaml --model rfd4 \
+    --checkpoint runs/rfd4/ \
+    --cond-spec tt_bio.train.conditioning:developability_channels \
+    --cond-values cond.json
+```
+
+`--cond-values` accepts a `.npz` or `.json` file or an inline JSON object. EMA weights are loaded
+by default when present in the checkpoint; pass `--no-ema` to load the raw master weights instead.
+See [`docs/rfd4-design.md`](rfd4-design.md#trained-and-conditioned-checkpoints).

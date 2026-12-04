@@ -26,17 +26,14 @@ from typing import Optional
 
 import click
 
-__all__ = ["train_rfd4", "refuse_unhonoured", "resolve_execution", "validate_host_ring", "host_topology",
-           "latest_checkpoint", "batches", "last_row", "NOT_HONOURED", "DATA_SUFFIX",
-           "NO_DATA", "GALAXY_MESHES", "CHIPS_TO_GALAXY_MESH", "RFD4_OPTIMIZERS"]
+__all__ = ["train_rfd4", "refuse_unhonoured", "resolve_execution", "validate_host_ring",
+           "validate_cond_spec", "host_topology", "latest_checkpoint", "batches", "last_row",
+           "NOT_HONOURED", "DATA_SUFFIX", "NO_DATA", "GALAXY_MESHES", "CHIPS_TO_GALAXY_MESH",
+           "RFD4_OPTIMIZERS"]
 
 #: Tier-0 flags the RFD4 step does not honour, and what to do instead. Checked against the
 #: parameter SOURCE, so a default never trips one: only a flag the user actually typed.
 NOT_HONOURED = {
-    "lr": "--lr is not honoured by the RFD4 step, which takes upstream's rule at 1e-4 "
-          "(tt_bio.train.rfd4_objective.update_rule). Drop the flag.",
-    "warmup_steps": "--warmup-steps is not honoured: upstream's RFD4 recipe has none "
-                    "(muon_warmup_steps and adam_warmup_steps are 0). Drop the flag.",
     "train_mode": "--train adapters is not supported for rfd4: the run trains the trunk's own "
                   "weights. Drop the flag.",
     "rank": "--rank is a LoRA flag; rfd4 trains weights. Drop the flag.",
@@ -44,8 +41,6 @@ NOT_HONOURED = {
     "targets": "--target is a LoRA flag; rfd4 trains weights. Drop the flag.",
     "objective": "--objective is fixed for rfd4: the flow-matching objective "
                  "(tt_bio.train.rfd4_objective.rfd4_loss). Drop the flag.",
-    "seed": "--seed is not honoured: an RFD4 step seeds its noise per step from the step "
-            "index, so a run is reproducible without one. Drop the flag.",
 }
 
 #: Valid Blackhole Galaxy Ethernet SPMD mesh shapes and their chip counts, matching
@@ -71,10 +66,10 @@ DATA_SUFFIX = ".npz"
 #: upstream's collated features, which the objective and the parity tests read -- and it carries
 #: none of what a step replays (the candidate noise, the recycle depth, upstream's winners), so
 #: offering it as a default would hand back a KeyError instead of a run.
-NO_DATA = ("--model rfd4 needs DATA: a directory of training batches, one .npz per example. "
-           "Dump them from upstream's pipeline with perf/r4t/loss_parity_reference.py, which "
-           "writes the features, x_1/x_t/t, the candidate noise and upstream's own winners "
-           "and losses. docs/training.md has the recipe.")
+NO_DATA = ("--model rfd4 needs DATA (a directory of .npz batches) or --data-loader "
+           "module:factory (a live PyTorch DataLoader). Dump .npz batches with "
+           "perf/r4t/loss_parity_reference.py, or pass --data-loader to stream directly "
+           "from PyTorch. docs/training.md has the recipe.")
 
 
 def host_topology(sysfs: str = "/sys/class/tenstorrent") -> tuple[Optional[str], int]:
@@ -220,24 +215,83 @@ def validate_host_ring(host_ring: Optional[str], host_rank: Optional[int],
     return None
 
 
-def train_rfd4(*, files, out_dir: Path, steps, chip_ids, checkpoint_every, tokens,
+def validate_cond_spec(cond_spec: Optional[str]) -> Optional[str]:
+    """Validate ``--cond-spec`` syntax ('module.path:factory_fn') without importing torch/ttnn."""
+    if cond_spec is None:
+        return None
+    text = str(cond_spec).strip()
+    if ":" not in text:
+        raise click.BadParameter(
+            f"expected 'module.path:factory_fn', got {cond_spec!r}",
+            param_hint="--cond-spec")
+    mod_name, fn_name = text.split(":", 1)
+    if not mod_name.strip() or not fn_name.strip():
+        raise click.BadParameter(
+            f"expected non-empty 'module.path:factory_fn', got {cond_spec!r}",
+            param_hint="--cond-spec")
+    return f"{mod_name.strip()}:{fn_name.strip()}"
+
+
+def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, tokens,
                status, resident: Optional[bool] = None, optimizer: Optional[str] = None,
                mesh: Optional[str] = None, host_ring: Optional[str] = None,
                host_rank: Optional[int] = None, ring_bind: Optional[str] = None,
+               cond_spec: Optional[str] = None,
+               data_loader: Optional[str] = None,
+               lr: Optional[float] = None,
+               lr_schedule: Optional[str] = None,
+               warmup_steps: Optional[int] = None,
+               min_lr: Optional[float] = None,
+               ema_decay: Optional[float] = None,
+               seed: Optional[int] = None,
+               metrics_jsonl: Optional[str] = None,
+               ae_backend: Optional[str] = None,
                topology: Optional[tuple[Optional[str], int]] = None) -> None:
-    """Run the RFD4 step loop on ``files`` under the Tier-0 contract."""
+    """Run the RFD4 step loop on ``files`` or live ``data_loader`` under the Tier-0 contract."""
+    cond_spec = validate_cond_spec(cond_spec)
+    if data_loader is None and not files:
+        raise click.UsageError(NO_DATA)
+    if data_loader is not None and files:
+        raise click.UsageError("Pass either DATA (.npz directory) or --data-loader, not both.")
+    if data_loader is not None:
+        from .rfd4_data import validate_loader_spec
+        try:
+            validate_loader_spec(data_loader)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param_hint="--data-loader") from None
     chip_ids, opt, use_resident, spmd_mesh = resolve_execution(
         chip_ids=chip_ids, chips_typed=len(chip_ids) > 1,
         resident=resident, optimizer=optimizer, mesh=mesh, topology=topology)
     validate_host_ring(host_ring, host_rank, ring_bind=ring_bind)
     is_dp_procs = spmd_mesh is None and len(chip_ids) > 1
 
-    argv = ["--batch", ",".join(str(f) for f in files), "--out", str(out_dir),
-            "--steps", str(steps or len(files)), "--optimizer", opt, "--exempt", "default"]
+    argv = ["--out", str(out_dir),
+            "--steps", str(steps or (len(files) if files else 10)),
+            "--optimizer", opt, "--exempt", "default"]
+    if data_loader is not None:
+        argv += ["--data-loader", str(data_loader)]
+    else:
+        argv = ["--batch", ",".join(str(f) for f in files)] + argv
     if use_resident:
         argv.append("--resident")
     if checkpoint_every:
         argv += ["--save-every", str(checkpoint_every)]
+    if lr is not None:
+        argv += ["--lr", str(float(lr))]
+    if lr_schedule is not None:
+        argv += ["--lr-schedule", str(lr_schedule)]
+    if warmup_steps is not None:
+        argv += ["--warmup-steps", str(int(warmup_steps))]
+    if min_lr is not None:
+        argv += ["--min-lr", str(float(min_lr))]
+    if ema_decay is not None:
+        argv += ["--ema-decay", str(float(ema_decay))]
+    if seed is not None:
+        argv += ["--seed", str(int(seed))]
+    if metrics_jsonl is not None:
+        argv += ["--metrics-jsonl", str(metrics_jsonl)]
+    if ae_backend is not None:
+        argv += ["--ae-backend", str(ae_backend)]
     if spmd_mesh is not None:
         argv += ["--mesh", spmd_mesh]
     elif len(chip_ids) > 1:
@@ -250,6 +304,8 @@ def train_rfd4(*, files, out_dir: Path, steps, chip_ids, checkpoint_every, token
         argv += ["--host-ring", host_ring, "--host-rank", str(host_rank)]
         if ring_bind:
             argv += ["--ring-bind", ring_bind]
+    if cond_spec is not None:
+        argv += ["--cond-spec", cond_spec]
     if tokens:
         argv += ["--n", str(tokens)]
     resume = latest_checkpoint(out_dir, chip_ids, mesh=spmd_mesh)

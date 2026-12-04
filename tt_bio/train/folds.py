@@ -1772,7 +1772,7 @@ def make_rfd4_refold_hook(trunk, glue=None, *, host_glue_params: Mapping[str, to
 
         # 1. Refresh lazy TriangleMultiplication._t1_w on card (0 PCIe bytes).
         # If `_t1_w` is still empty (e.g. right after `--resume` before any forward pass),
-        # populate the active `trimul_t1w8` key from `dev_masters` now so `_t1_in` never
+        # populate the active `(w8, 0)` key from `dev_masters` now so `_t1_in` never
         # lazily materialises stale step-0 host weights (`_g_in_t`/`_p_in_t`/`weights`).
         levers = getattr(trunk, "_levers", ())
         default_t1_keys = ((("trimul_t1w8" in levers), 0),) if "trimul_t1" in levers else ()
@@ -1802,6 +1802,15 @@ def make_rfd4_refold_hook(trunk, glue=None, *, host_glue_params: Mapping[str, to
                 ttnn.deallocate(go16)
                 for key in keys:
                     w8 = bool(key[0]) if isinstance(key, tuple) else bool(key)
+                    gx = int(key[1]) if isinstance(key, tuple) and len(key) > 1 else 0
+                    if gx != 0:
+                        if not in_place:
+                            old_triple = t1_map.pop(key, None)
+                            if old_triple is not None:
+                                for old_t in old_triple:
+                                    if old_t is not None:
+                                        ttnn.deallocate(old_t)
+                        continue
                     old_triple = t1_map.get(key)
                     dt = ttnn.bfloat8_b if w8 else ttnn.bfloat16
                     if in_place and old_triple is not None and old_triple[0] is not None and old_triple[1] is not None:

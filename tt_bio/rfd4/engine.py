@@ -163,6 +163,8 @@ class DesignEngine:
 
     def __init__(self, weights: str | Path = DEFAULT_WEIGHTS, *, recipe: str = "thinking_medium",
                  tsr_k: float | None = None, adapter: str | Path | None = None,
+                 checkpoint: str | Path | None = None, conditioning: Any = None,
+                 use_ema: bool = True,
                  max_parallel_samples: int | None | str = "auto"):
         from tt_bio.rfd4 import network as _network
         from tt_bio.rfd4 import sampler as _sampler
@@ -177,6 +179,13 @@ class DesignEngine:
             get_device(trace="rfd4")
         path = _resolve_weights(weights)
         state, config = _network.load_checkpoint(path, adapter=adapter)
+        if checkpoint is not None:
+            state, cond_reg = _network.apply_training_checkpoint(
+                state, config, checkpoint, conditioning=conditioning, use_ema=use_ema
+            )
+        else:
+            cond_reg = _network.resolve_conditioning(conditioning, config)
+        self.conditioning = cond_reg
         cfg = config["nn"]
         self.spec = _sampler.recycle_strategy(recipe)
         if tsr_k is not None:
@@ -253,7 +262,8 @@ class DesignEngine:
                inverse_folding: bool = False,
                inverse_folding_method: str = "resampled_forward_marginal",
                transforms: "Sequence[Callable]" = (), guidance=None,
-               save_trajectory_every: int = 0) -> DesignOutput:
+               save_trajectory_every: int = 0,
+               cond_values: dict | None = None) -> DesignOutput:
         """`first` is the design index of row 0: designs `first .. first + num_designs - 1` of a
         larger run come out exactly as they would in it, which is how a run splits across cards.
 
@@ -286,6 +296,8 @@ class DesignEngine:
         if transforms:
             batch = apply_transforms(batch, num_designs=num_designs, transforms=transforms,
                                      seed=seed)
+        if cond_values:
+            batch = _network.merge_cond_values(batch, cond_values, self.conditioning)
         n_tokens = batch["padding_mask"].shape[1]
         spec = self.spec
         if nsteps != spec.nsteps:
@@ -301,7 +313,8 @@ class DesignEngine:
         x_1 = self.clean_sample(batch, num_designs=num_designs, seed=seed) if start.is_partial else None
 
         network = _network.FlowNetwork(self.glue, _CardTrunk(self.trunk, self._device, self.pair), batch,
-                                       plan=_sampler.step_plan(spec, start))
+                                       plan=_sampler.step_plan(spec, start),
+                                       conditioning=self.conditioning)
         args = dict(n_designs=num_designs, n_tokens=n_tokens, seed=seed, rng_mode=rng, first=first,
                     emit_masks=compute_flow_emit_masks(batch), groups=_groups(batch),
                     coord_cond_mask=batch.get("coord_cond_mask"), start=start, x_1=x_1,
