@@ -798,3 +798,11 @@ def test_hf_repo_partial_snapshot_is_reported_partial(tmp_path, monkeypatch):
     st2 = weights.status("cellgemma")
     assert st2.state == "partial", st2
     assert "incomplete snapshot" in st2.extra
+
+
+def test_saprot_1_3b_real_snapshot_size_is_not_flagged_incomplete(tmp_path):
+    """SaProt 1.3B ships only pytorch_model.bin (~5.20 GB); approx_bytes must match it
+    so _hf_snapshot_incomplete does not reject a complete snapshot as partial."""
+    art = weights.ARTIFACTS["saprot-1.3b"]
+    assert weights._hf_snapshot_incomplete(tmp_path, art, 5_204_102_744) is None
+    assert weights._hf_snapshot_incomplete(tmp_path, art, 1024) is not None

@@ -398,10 +398,9 @@ _ROWS: tuple[Artifact, ...] = (
              repo="westlake-repl/SaProt_35M_AF2", approx_bytes=408021893),
     Artifact("saprot-650m", ("saprot-650m",), "hf-repo", "MIT",
              repo="westlake-repl/SaProt_650M_AF2", approx_bytes=7816264089),
-    # The 1.3B is the one row no host has cached, so its size is scaled from the 650M's
-    # measured 7.28 GiB rather than measured. Nothing depends on it being exact.
+    # Measured on disk: pytorch_model.bin (5,204,098,228 B) + config/tokenizer files.
     Artifact("saprot-1.3b", ("saprot-1.3b",), "hf-repo", "MIT",
-             repo="westlake-repl/SaProt_1.3B_AF2", approx_bytes=15000000000),
+             repo="westlake-repl/SaProt_1.3B_AF2", approx_bytes=5204102744),
 
     # -- RFD4-Proteina: the repo also ships AF2, OpenFold3 and container images (~100 GB);
     # the engine reads the config and NVIDIA's adapter-folded export, nothing else.
