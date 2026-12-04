@@ -227,6 +227,8 @@ def _expert(*a, **kw):
               "'host0:port0,host1:port1,...' (use with --host-rank).")
 @_expert("--host-rank", "host_rank", default=None, type=int,
          help="This host's 0-based rank in --host-ring (0..H-1).")
+@_expert("--cond-spec", "cond_spec", default=None,
+         help="Custom conditioning registry factory for RFD4 ('module.path:factory_fn').")
 @_expert("--objective", default="af3", show_default=True,
          help="A named objective row. `--list-objectives` prints them.")
 @_expert("--recipe", default="default", show_default=True,
@@ -248,7 +250,7 @@ def _expert(*a, **kw):
 @click.pass_context
 def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warmup_steps,
           checkpoint_every, tokens, seed, train_mode, exact, resident, optimizer, mesh,
-          host_ring, host_rank,
+          host_ring, host_rank, cond_spec,
           objective, recipe, rank, alpha, targets):
     """Train a model on the chips of this machine.
 
@@ -286,6 +288,9 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
         # Before dry-run and before anything is written: a flag the step does not honour or an
         # invalid mesh/chip combination is refused even on `--dry-run`, leaving no run dir.
         refuse_unhonoured(typed)
+        validate_cond_spec = getattr(_step_mod, "validate_cond_spec", None)
+        if cond_spec is not None and validate_cond_spec is not None:
+            cond_spec = validate_cond_spec(cond_spec)
         chip_ids, rfd4_opt, rfd4_resident, rfd4_mesh = resolve_execution(
             chip_ids=chip_ids, chips_typed="chip_ids" in typed,
             resident=resident, optimizer=optimizer, mesh=mesh)
@@ -294,7 +299,8 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                            ("optimizer", "--optimizer"),
                            ("mesh", "--mesh"),
                            ("host_ring", "--host-ring"),
-                           ("host_rank", "--host-rank")):
+                           ("host_rank", "--host-rank"),
+                           ("cond_spec", "--cond-spec")):
             if name in typed:
                 raise click.UsageError(
                     f"{flag} is only supported for --model rfd4, not --model {model}. "
@@ -340,12 +346,15 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
         config = {"model": model, "data": str(Path(data).resolve()),
                   "train": train_mode, "global_batch": global_batch, "tokens": crop,
                   "optimizer": rfd4_opt, "resident": rfd4_resident, "mesh": rfd4_mesh}
+        if cond_spec is not None:
+            config["cond_spec"] = cond_spec
         status.claim(config, chips=list(chip_ids))
         try:
+            extra_kw = {"cond_spec": cond_spec} if model == "rfd4" else {}
             train_fn(files=files, out_dir=out_dir, steps=steps, chip_ids=chip_ids,
                        checkpoint_every=checkpoint_every, tokens=tokens, status=status,
                        resident=rfd4_resident, optimizer=rfd4_opt, mesh=rfd4_mesh,
-                       host_ring=host_ring, host_rank=host_rank)
+                       host_ring=host_ring, host_rank=host_rank, **extra_kw)
         except Exception as exc:                                       # noqa: BLE001
             status.fail(exc)
             raise
