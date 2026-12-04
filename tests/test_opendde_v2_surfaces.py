@@ -45,10 +45,10 @@ def test_applies_once_then_changes_nothing(tmp_path):
     ts = trees(tmp_path)
     state = tmp_path / "state"
     state.mkdir()
-    changed, blocked, _ = aps.run(CFG, ts, state, apply=True, root=ROOT)
+    first_changed, blocked, _ = aps.run(CFG, ts, state, apply=True, root=ROOT)
     assert not blocked, blocked
     # Pre-release trees apply all 7 surfaces; post-release trees already carry the 4 tt-bio files.
-    assert len(changed) in (3, 7), changed
+    assert len(first_changed) in (3, 7), first_changed
     first = snapshot(ts)
     changed, blocked, _ = aps.run(CFG, ts, state, apply=True, root=ROOT)
     assert changed == [] and not blocked
@@ -56,7 +56,10 @@ def test_applies_once_then_changes_nothing(tmp_path):
     readme = (ts["ttbio"] / "README.md").read_text()
     assert readme.count("`opendde-v2`") >= 2 and "{" not in (ts["ttbio"] / "docs/opendde-v2.md").read_text()
     changelog = (ts["ttbio"] / "CHANGELOG.md").read_text()
-    assert changelog.index("OpenDDE v2 (`--model opendde-v2`)") < changelog.index("## [0.")
+    if any(c.startswith("ttbio/changelog:") for c in first_changed):
+        assert changelog.index("OpenDDE v2 (`--model opendde-v2`)") < changelog.index("## [0.")
+    else:
+        assert "OpenDDE v2 (`--model opendde-v2`)" in changelog
     notice = (ts["ttbio"] / "NOTICE").read_text()
     assert notice.index("OpenDDE and OpenDDE v2") < notice.index("\nNot included")
     compile((ts["coworker"] / "scripts/surface_watch.py").read_text(), "surface_watch.py", "exec")
