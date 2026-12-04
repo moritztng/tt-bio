@@ -488,8 +488,8 @@ class ResidentPairBuilder:
         return ada.to_gamma(nc).float(), ada.to_beta(nc).float()
 
     def _bins_step(self, batch: dict) -> torch.Tensor:
-        x = batch["x_t"]["bb_ca"]
-        d = torch.norm(x[:, :, None, :] - x[:, None, :, :], dim=-1)
+        x = batch["x_t"]["bb_ca"].float()
+        d = torch.cdist(x, x, p=2.0, compute_mode="donot_use_mm_for_euclid_dist")
         grid = self._bins_grid.to(device=x.device, dtype=d.dtype)
         return torch.bucketize(d, grid).to(torch.int32)
 
@@ -530,54 +530,60 @@ class ResidentPairBuilder:
                 f = fc(cb)
                 if f.ndim == 2:
                     f = f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1)
-                return f.float()
+                return f
 
             def _fast_onehot_idx(f: torch.Tensor, d: int):
                 """Single-pass one-hot verification & index extraction (equivalent to exact {0,1} & sum<=1)."""
-                mx, idx = f.max(-1)
-                s = f.sum(-1)
-                if bool(((mx == 0) | (mx == 1)).all() and (s == mx).all() and (f.min() >= 0)):
+                if f.dtype == torch.bool:
+                    mx, idx = f.max(-1)
+                    if bool((f.sum(-1, dtype=torch.int32) <= 1).all()):
+                        return torch.where(mx, idx, d).reshape(b_c, n * n).to(torch.int32).contiguous()
+                    return None
+                ff = f if f.dtype == torch.float32 else f.float()
+                mx, idx = ff.max(-1)
+                s = ff.sum(-1)
+                if bool(((mx == 0) | (mx == 1)).all() and (s == mx).all() and (ff.min() >= 0)):
                     return torch.where(mx > 0.5, idx, d).reshape(b_c, n * n).to(torch.int32).contiguous()
                 return None
 
             idx_oh = []
             compact_ok = True
-            raw_large = []
-            for fc, cols, _boff, bw in self.large_oh:
+            for fc, cols, _boff, _bw in self.large_oh:
                 f = _eval_fc(fc)
                 idx_t = _fast_onehot_idx(f, len(cols))
                 if idx_t is not None:
                     idx_oh.append(("large", idx_t))
                 else:
                     compact_ok = False
-                raw_large.append((f, bw))
 
-            raw_small = []
-            for fc, cols, moff in self.small_oh:
+            for fc, cols, _moff in self.small_oh:
                 f = _eval_fc(fc)
                 idx_t = _fast_onehot_idx(f, len(cols))
                 if idx_t is not None:
                     idx_oh.append(("small", idx_t))
                 else:
                     compact_ok = False
-                raw_small.append((f, moff))
 
             idx_s = torch.zeros(b_c, n, n, dtype=torch.int32)
             bit_i = 0
-            raw_scalar = []
-            for fc, cols, is_tern, moff in self.scalar_meta:
+            for fc, cols, is_tern, _moff in self.scalar_meta:
                 f = _eval_fc(fc)
-                raw_scalar.append((f, moff))
+                is_bool = f.dtype == torch.bool
+                ff = f if (is_bool or f.dtype == torch.float32) else f.float()
                 for j in range(len(cols)):
-                    ch = f[..., j]
+                    ch = ff[..., j]
                     if is_tern:
-                        if not bool(((ch == 0) | (ch == 1) | (ch == -1)).all()):
+                        if is_bool:
+                            idx_s = idx_s + (ch.to(torch.int32) << self._n_bin)
+                        elif not bool(((ch == 0) | (ch == 1) | (ch == -1)).all()):
                             compact_ok = False
                         else:
                             tv = torch.where(ch > 0.5, 1, torch.where(ch < -0.5, 2, 0)).to(torch.int32)
                             idx_s = idx_s + (tv << self._n_bin)
                     else:
-                        if not bool(((ch == 0) | (ch == 1)).all()):
+                        if is_bool:
+                            idx_s = idx_s + (ch.to(torch.int32) << bit_i)
+                        elif not bool(((ch == 0) | (ch == 1)).all()):
                             compact_ok = False
                         else:
                             idx_s = idx_s + ((ch > 0.5).to(torch.int32) << bit_i)
@@ -587,12 +593,15 @@ class ResidentPairBuilder:
             if not compact_ok:
                 fb = torch.zeros(b_c, n, n, self.const_w, dtype=torch.float32)
                 off_c = 0
-                for f, bw in raw_large:
+                for fc, _cols, _boff, bw in self.large_oh:
+                    f = _eval_fc(fc).float()
                     fb[..., off_c:off_c + f.shape[-1]] = f
                     off_c += bw
-                for f, moff in raw_small:
+                for fc, _cols, moff in self.small_oh:
+                    f = _eval_fc(fc).float()
                     fb[..., off_c + moff:off_c + moff + f.shape[-1]] = f
-                for f, moff in raw_scalar:
+                for fc, _cols, _is_tern, moff in self.scalar_meta:
+                    f = _eval_fc(fc).float()
                     fb[..., off_c + moff:off_c + moff + f.shape[-1]] = f
                 fallback_const = fb.reshape(b_c, n * n, self.const_w).bfloat16().contiguous()
 
