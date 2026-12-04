@@ -227,6 +227,8 @@ def _expert(*a, **kw):
               "'host0:port0,host1:port1,...' (use with --host-rank).")
 @_expert("--host-rank", "host_rank", default=None, type=int,
          help="This host's 0-based rank in --host-ring (0..H-1).")
+@_expert("--ring-bind", "ring_bind", default=None,
+         help="Optional local bind address for --host-ring (e.g. '0.0.0.0:29500' or '0.0.0.0').")
 @_expert("--objective", default="af3", show_default=True,
          help="A named objective row. `--list-objectives` prints them.")
 @_expert("--recipe", default="default", show_default=True,
@@ -248,7 +250,7 @@ def _expert(*a, **kw):
 @click.pass_context
 def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warmup_steps,
           checkpoint_every, tokens, seed, train_mode, exact, resident, optimizer, mesh,
-          host_ring, host_rank,
+          host_ring, host_rank, ring_bind,
           objective, recipe, rank, alpha, targets):
     """Train a model on the chips of this machine.
 
@@ -289,12 +291,15 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
         chip_ids, rfd4_opt, rfd4_resident, rfd4_mesh = resolve_execution(
             chip_ids=chip_ids, chips_typed="chip_ids" in typed,
             resident=resident, optimizer=optimizer, mesh=mesh)
+        if hasattr(_step_mod, "validate_host_ring"):
+            _step_mod.validate_host_ring(host_ring, host_rank, ring_bind=ring_bind)
     else:
         for name, flag in (("resident", "--resident/--no-resident"),
                            ("optimizer", "--optimizer"),
                            ("mesh", "--mesh"),
                            ("host_ring", "--host-ring"),
-                           ("host_rank", "--host-rank")):
+                           ("host_rank", "--host-rank"),
+                           ("ring_bind", "--ring-bind")):
             if name in typed:
                 raise click.UsageError(
                     f"{flag} is only supported for --model rfd4, not --model {model}. "
@@ -345,7 +350,8 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
             train_fn(files=files, out_dir=out_dir, steps=steps, chip_ids=chip_ids,
                        checkpoint_every=checkpoint_every, tokens=tokens, status=status,
                        resident=rfd4_resident, optimizer=rfd4_opt, mesh=rfd4_mesh,
-                       host_ring=host_ring, host_rank=host_rank)
+                       host_ring=host_ring, host_rank=host_rank,
+                       **({"ring_bind": ring_bind} if ring_bind is not None else {}))
         except Exception as exc:                                       # noqa: BLE001
             status.fail(exc)
             raise
