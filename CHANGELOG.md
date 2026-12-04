@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.50.0] - 2026-12-04
+
 ### Added
 - **CellGemma (`tt-bio perturb`).** Self-contained `google/cellgemma-e4b` ttnn port and `tt-bio perturb` CLI for
   single-cell transcriptional perturbation prediction, supporting small molecules (`--drug-name`, `--smiles`,

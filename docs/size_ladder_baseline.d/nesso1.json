@@ -15,28 +15,28 @@
   ],
   "cards": {
     "p150a": {
-      "recorded": "2026-11-05",
+      "recorded": "2026-12-04",
       "host": "tt-quietbox",
-      "commit": "b46cbc7c5",
+      "commit": "cb12519fe",
       "host_threads": 8,
       "models": {
         "nesso1": {
           "grid": "11x10",
-          "recorded": "2026-11-05",
+          "recorded": "2026-12-04",
           "host": "tt-quietbox",
-          "commit": "b46cbc7c5",
+          "commit": "cb12519fe",
           "host_threads": 8,
           "runtime_s": {
-            "256": 2.75,
-            "512": 3.62,
-            "640": 4.33,
+            "256": 3.0,
+            "512": 3.83,
+            "640": 4.47,
             "768": 5.41,
-            "896": 6.32,
-            "1024": 8.14,
-            "1152": 12.92,
-            "1280": 15.79,
-            "1408": 16.04,
-            "1536": 27.27
+            "896": 7.11,
+            "1024": 8.25,
+            "1152": 10.34,
+            "1280": 12.32,
+            "1408": 12.41,
+            "1536": 27.62
           },
           "levers": {
             "256": {
@@ -1921,10 +1921,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 192,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -1962,24 +1962,18 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 192,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 192
-                },
-                "reason": "declines all 192 calls on k_tiles=4:(4,4) x192: it is scoped to an 8-tile weight K dim and Nesso-1's pair channel is 128, so every projection resolves 4 K tiles. That is a property of the checkpoint's c_z, not of N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 0 calls: it is scoped to an 8-tile weight K dim and Nesso-1's pair channel is 128, so every projection resolves 4 K tiles. That is a property of the checkpoint's c_z, not of N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 96,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "k_tiles=4": 96
-                },
-                "reason": "declines all 96 calls on k_tiles=4 x96: F1_BLOCK_KEYS allow-lists only (8, 8) and Nesso-1's trimul tail weight resolves 4 K tiles from c_hidden, not from N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and Nesso-1's trimul tail weight resolves 4 K tiles from c_hidden, not from N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -2006,24 +2000,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 672,
+                "served": 576,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 384,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: trimul_t1 + trimul_t1_dram serve every trimul in-projection at 256-896, and T1 replaces the gated channel move and the mask-after-move, so neither is called. From 1024 the channel loop splits, T1 declines and both serve 384. Same on BH and WH (gate rel-803db0fc1 reads these cells 0/0 on WH). Falsifier: a call here means T1 stopped taking the in-projection [carried from p300c] [carried from rung 896]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 384,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: trimul_t1 + trimul_t1_dram serve every trimul in-projection at 256-896, and T1 replaces the gated channel move and the mask-after-move, so neither is called. From 1024 the channel loop splits, T1 declines and both serve 384. Same on BH and WH (gate rel-803db0fc1 reads these cells 0/0 on WH). Falsifier: a call here means T1 stopped taking the in-projection [carried from p300c] [carried from rung 896]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -2232,10 +2228,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 192,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -2273,24 +2269,18 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 192,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 192
-                },
-                "reason": "declines all 192 calls on k_tiles=4:(4,4) x192: it is scoped to an 8-tile weight K dim and Nesso-1's pair channel is 128, so every projection resolves 4 K tiles. That is a property of the checkpoint's c_z, not of N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 0 calls: it is scoped to an 8-tile weight K dim and Nesso-1's pair channel is 128, so every projection resolves 4 K tiles. That is a property of the checkpoint's c_z, not of N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 96,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "k_tiles=4": 96
-                },
-                "reason": "declines all 96 calls on k_tiles=4 x96: F1_BLOCK_KEYS allow-lists only (8, 8) and Nesso-1's trimul tail weight resolves 4 K tiles from c_hidden, not from N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and Nesso-1's trimul tail weight resolves 4 K tiles from c_hidden, not from N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -2317,24 +2307,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 672,
+                "served": 576,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 384,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: trimul_t1 + trimul_t1_dram serve every trimul in-projection at 256-896, and T1 replaces the gated channel move and the mask-after-move, so neither is called. From 1024 the channel loop splits, T1 declines and both serve 384. Same on BH and WH (gate rel-803db0fc1 reads these cells 0/0 on WH). Falsifier: a call here means T1 stopped taking the in-projection [carried from p300c] [carried from rung 896]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 384,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: trimul_t1 + trimul_t1_dram serve every trimul in-projection at 256-896, and T1 replaces the gated channel move and the mask-after-move, so neither is called. From 1024 the channel loop splits, T1 declines and both serve 384. Same on BH and WH (gate rel-803db0fc1 reads these cells 0/0 on WH). Falsifier: a call here means T1 stopped taking the in-projection [carried from p300c] [carried from rung 896]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -2543,10 +2535,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 192,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -2584,24 +2576,18 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 192,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 192
-                },
-                "reason": "declines all 192 calls on k_tiles=4:(4,4) x192: it is scoped to an 8-tile weight K dim and Nesso-1's pair channel is 128, so every projection resolves 4 K tiles. That is a property of the checkpoint's c_z, not of N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 0 calls: it is scoped to an 8-tile weight K dim and Nesso-1's pair channel is 128, so every projection resolves 4 K tiles. That is a property of the checkpoint's c_z, not of N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 96,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "k_tiles=4": 96
-                },
-                "reason": "declines all 96 calls on k_tiles=4 x96: F1_BLOCK_KEYS allow-lists only (8, 8) and Nesso-1's trimul tail weight resolves 4 K tiles from c_hidden, not from N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
+                "reason": "declines all 0 calls: F1_BLOCK_KEYS allow-lists only (8, 8) and Nesso-1's trimul tail weight resolves 4 K tiles from c_hidden, not from N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -2628,24 +2614,26 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 672,
+                "served": 576,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 384,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: trimul_t1 + trimul_t1_dram serve every trimul in-projection at 256-896, and T1 replaces the gated channel move and the mask-after-move, so neither is called. From 1024 the channel loop splits, T1 declines and both serve 384. Same on BH and WH (gate rel-803db0fc1 reads these cells 0/0 on WH). Falsifier: a call here means T1 stopped taking the in-projection [carried from p300c] [carried from rung 896]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 384,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: trimul_t1 + trimul_t1_dram serve every trimul in-projection at 256-896, and T1 replaces the gated channel move and the mask-after-move, so neither is called. From 1024 the channel loop splits, T1 declines and both serve 384. Same on BH and WH (gate rel-803db0fc1 reads these cells 0/0 on WH). Falsifier: a call here means T1 stopped taking the in-projection [carried from p300c] [carried from rung 896]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
@@ -3102,42 +3090,42 @@
           },
           "runtime_reps_s": {
             "256": [
-              2.75,
-              2.8,
-              2.75,
-              2.73,
-              2.88
+              3.07,
+              3.0,
+              2.89,
+              3.0,
+              3.0
             ],
             "512": [
-              3.52,
-              3.58,
-              3.62,
-              3.65,
+              3.87,
+              3.82,
+              3.89,
+              3.83,
               3.74
             ],
             "640": [
-              4.33
+              4.47
             ],
             "768": [
               5.41
             ],
             "896": [
-              6.32
+              7.11
             ],
             "1024": [
-              8.14
+              8.25
             ],
             "1152": [
-              12.92
+              10.34
             ],
             "1280": [
-              15.79
+              12.32
             ],
             "1408": [
-              16.04
+              12.41
             ],
             "1536": [
-              27.27
+              27.62
             ]
           },
           "aiclk": {
@@ -3146,13 +3134,13 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1350,
-                1350,
-                1350,
                 800,
-                800
+                1350,
+                1350,
+                1350,
+                1350
               ],
-              "n": 12
+              "n": 11
             },
             "512": {
               "card": "1",
@@ -3208,9 +3196,9 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1343
+                1350
               ],
-              "n": 5
+              "n": 4
             },
             "1280": {
               "card": "1",
@@ -3226,7 +3214,7 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1350
+                1343
               ],
               "n": 5
             },
@@ -3242,123 +3230,123 @@
           },
           "load": {
             "256": {
-              "max": 0.38,
+              "max": 0.26,
               "rep_median": [
-                0.38,
-                0.36,
-                0.35,
-                0.32,
-                0.32
+                0.25,
+                0.25,
+                0.24,
+                0.23,
+                0.24
               ]
             },
             "512": {
-              "max": 0.36,
+              "max": 0.27,
               "rep_median": [
-                0.35,
-                0.35,
-                0.34,
-                0.33,
-                0.32
+                0.27,
+                0.25,
+                0.25,
+                0.25,
+                0.26
               ]
             },
             "640": {
-              "max": 0.3,
+              "max": 0.28,
               "rep_median": [
-                0.28
+                0.27
               ]
             },
             "768": {
-              "max": 0.37,
+              "max": 0.28,
               "rep_median": [
-                0.36
+                0.27
               ]
             },
             "896": {
-              "max": 0.38,
+              "max": 0.3,
               "rep_median": [
-                0.38
+                0.27
               ]
             },
             "1024": {
-              "max": 0.4,
+              "max": 0.34,
               "rep_median": [
-                0.4
+                0.33
               ]
             },
             "1152": {
-              "max": 0.43,
+              "max": 0.28,
               "rep_median": [
-                0.42
+                0.27
               ]
             },
             "1280": {
-              "max": 0.41,
+              "max": 0.27,
               "rep_median": [
-                0.4
+                0.26
               ]
             },
             "1408": {
-              "max": 0.37,
+              "max": 0.25,
               "rep_median": [
-                0.37
+                0.24
               ]
             },
             "1536": {
-              "max": 0.41,
+              "max": 0.21,
               "rep_median": [
-                0.4
+                0.2
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0222,
+          "sigma_runtime_512": 0.0158,
           "exponents": {
             "256->512": {
-              "k": 0.397,
+              "k": 0.352,
               "tol": 0.5
             },
             "512->768": {
-              "k": 0.991,
+              "k": 0.852,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0215,
-            "512": 0.0222
+            "256": 0.0209,
+            "512": 0.0158
           },
           "exponents_measured": {
-            "256->512": 0.397,
-            "512->640": 0.803,
-            "640->768": 1.221,
-            "768->896": 1.009,
-            "896->1024": 1.895,
-            "1024->1152": 3.922,
-            "1152->1280": 1.904,
-            "1280->1408": 0.165,
-            "1408->1536": 6.099
+            "256->512": 0.352,
+            "512->640": 0.692,
+            "640->768": 1.047,
+            "768->896": 1.773,
+            "896->1024": 1.114,
+            "1024->1152": 1.917,
+            "1152->1280": 1.663,
+            "1280->1408": 0.076,
+            "1408->1536": 9.195
           }
         }
       }
     },
     "p300c": {
-      "recorded": "2026-11-05",
+      "recorded": "2026-12-04",
       "host": "tt-quietbox2",
-      "commit": "b46cbc7c5",
+      "commit": "cb12519fe",
       "host_threads": 5,
       "models": {
         "nesso1": {
           "grid": "11x10",
-          "recorded": "2026-11-05",
+          "recorded": "2026-12-04",
           "host": "tt-quietbox2",
-          "commit": "b46cbc7c5",
+          "commit": "cb12519fe",
           "host_threads": 5,
           "runtime_s": {
-            "256": 2.1,
-            "512": 3.1,
-            "640": 3.87,
-            "768": 5.05,
-            "896": 6.06,
-            "1024": 7.85
+            "256": 2.2,
+            "512": 3.28,
+            "640": 4.08,
+            "768": 5.17,
+            "896": 6.92,
+            "1024": 8.33
           },
           "levers": {
             "256": {
@@ -5195,43 +5183,43 @@
           },
           "runtime_reps_s": {
             "256": [
-              2.1,
-              2.11,
-              2.08,
-              2.12,
-              2.09
+              2.17,
+              2.2,
+              2.22,
+              2.17,
+              2.23
             ],
             "512": [
-              3.06,
-              3.1,
-              3.14,
-              3.09,
-              3.12
+              3.28,
+              3.28,
+              3.2,
+              3.28,
+              3.22
             ],
             "640": [
-              3.87
+              4.08
             ],
             "768": [
-              5.05
+              5.17
             ],
             "896": [
-              6.06
+              6.92
             ],
             "1024": [
-              7.85
+              8.33
             ]
           },
           "aiclk": {
             "256": {
               "card": "0",
               "min": 800,
-              "max": 1350,
+              "max": 1343,
               "rep_median": [
-                1306,
+                1343,
                 1331,
                 1325,
-                1350,
-                1331
+                1325,
+                1237
               ],
               "n": 10
             },
@@ -5240,38 +5228,38 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1312,
-                1312,
+                1325,
+                1325,
                 1350,
-                1350,
-                1343
+                1300,
+                1318
               ],
               "n": 10
             },
             "640": {
               "card": "0",
               "min": 800,
-              "max": 1337,
+              "max": 1306,
               "rep_median": [
-                1337
+                1306
               ],
               "n": 2
             },
             "768": {
               "card": "0",
               "min": 800,
-              "max": 1287,
+              "max": 1318,
               "rep_median": [
-                1287
+                800
               ],
-              "n": 2
+              "n": 3
             },
             "896": {
               "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1350
+                1325
               ],
               "n": 3
             },
@@ -5280,104 +5268,104 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1331
+                1306
               ],
               "n": 3
             }
           },
           "load": {
             "256": {
-              "max": 0.32,
+              "max": 0.38,
               "rep_median": [
-                0.32,
-                0.3,
-                0.28,
-                0.28,
-                0.27
+                0.38,
+                0.37,
+                0.35,
+                0.34,
+                0.33
               ]
             },
             "512": {
-              "max": 0.29,
+              "max": 0.41,
               "rep_median": [
-                0.26,
-                0.25,
-                0.24,
-                0.25,
-                0.29
+                0.33,
+                0.34,
+                0.41,
+                0.41,
+                0.38
               ]
             },
             "640": {
-              "max": 0.28,
+              "max": 0.37,
               "rep_median": [
-                0.28
+                0.37
               ]
             },
             "768": {
-              "max": 0.36,
+              "max": 0.39,
               "rep_median": [
-                0.36
+                0.39
               ]
             },
             "896": {
-              "max": 0.35,
+              "max": 0.44,
               "rep_median": [
-                0.35
+                0.41
               ]
             },
             "1024": {
-              "max": 0.35,
+              "max": 0.45,
               "rep_median": [
-                0.35
+                0.44
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0109,
+          "sigma_runtime_512": 0.0125,
           "exponents": {
             "256->512": {
-              "k": 0.562,
+              "k": 0.576,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.204,
+              "k": 1.122,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0068,
-            "512": 0.0109
+            "256": 0.0129,
+            "512": 0.0125
           },
           "exponents_measured": {
-            "256->512": 0.562,
-            "512->640": 0.994,
-            "640->768": 1.46,
-            "768->896": 1.183,
-            "896->1024": 1.938
+            "256->512": 0.576,
+            "512->640": 0.978,
+            "640->768": 1.299,
+            "768->896": 1.891,
+            "896->1024": 1.389
           }
         }
       }
     },
     "tt-galaxy-wh-l": {
-      "recorded": "2026-11-05",
+      "recorded": "2026-12-04",
       "host": "UF-EV-A4-GWH01",
-      "commit": "b46cbc7c5",
+      "commit": "cb12519fe",
       "host_threads": 2,
       "models": {
         "nesso1": {
           "grid": "8x9",
-          "recorded": "2026-11-05",
+          "recorded": "2026-12-04",
           "host": "UF-EV-A4-GWH01",
-          "commit": "b46cbc7c5",
+          "commit": "cb12519fe",
           "host_threads": 2,
           "runtime_s": {
-            "256": 4.16,
-            "512": 5.97,
-            "640": 7.78,
-            "768": 10.01,
-            "896": 14.3,
-            "1024": 16.42,
-            "1280": 45.54,
-            "1536": 61.31
+            "256": 4.09,
+            "512": 5.98,
+            "640": 7.51,
+            "768": 9.51,
+            "896": 11.64,
+            "1024": 14.54,
+            "1280": 22.78,
+            "1536": 58.92
           },
           "levers": {
             "256": {
@@ -7262,10 +7250,10 @@
                 "how": "stats"
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
-                "resolved": "True",
-                "served": 192,
-                "declined": 0,
-                "frac": 1.0,
+                "resolved": "not-imported",
+                "served": null,
+                "declined": null,
+                "frac": null,
                 "how": "stats"
               },
               "ADALN_S_HOIST": {
@@ -7294,26 +7282,19 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 336,
-                "declined": 672,
-                "frac": 0.3333333333333333,
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "l1_dest_is_faster:1312x192x128": 576,
-                  "l1_dest_is_faster:1312x160x128": 96
-                }
+                "reason": "declines all 0 calls: triatt_ln's TR mode (Nesso-1 normal on both archs, 08efaf31b) norms x^T straight from x, so the ending triangle attention's pair transpose, the only one Nesso-1 runs, is never called. Graded on ground truth (davis_arms.py --gt, held-out SRC/MEK5/CLK1) on both archs. Falsifier: calls here mean triatt_ln declined the ending variant [carried from rung 1024] [carried from p150a]"
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 2592,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=4:(4,4)": 2112,
-                  "k_tiles=4:(4,1)": 480
-                },
-                "reason": "declines all 2592 calls on k_tiles=4:(4,4) x2112, k_tiles=4:(4,1) x480: it is scoped to an 8-tile weight K dim and Nesso-1's pair channel is 128, so every projection resolves 4 K tiles. That is a property of the checkpoint's c_z, not of N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768] [carried from p150a]"
+                "reason": "declines all 0 calls: it is scoped to an 8-tile weight K dim and Nesso-1's pair channel is 128, so every projection resolves 4 K tiles. That is a property of the checkpoint's c_z, not of N \u2014 inert on this model at every size, not dark at this one [carried from p300c] [carried from rung 768] [carried from p150a]"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -7325,10 +7306,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 1440,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: triatt_ln (Nesso-1 normal on both archs, 08efaf31b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called. Where triangle attention is chunked triatt_ln is not reached and these serve. Graded on ground truth (davis_arms.py --gt, held-out SRC/MEK5/CLK1) on both archs. Falsifier: calls served here mean triatt_ln declined [carried from rung 1024] [carried from p150a]"
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -7347,58 +7329,55 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 672,
+                "served": 576,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 384,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: trimul_t1 + trimul_t1_dram serve every trimul in-projection at 256-896, and T1 replaces the gated channel move and the mask-after-move, so neither is called. From 1024 the channel loop splits, T1 declines and both serve 384. Same on BH and WH (gate rel-803db0fc1 reads these cells 0/0 on WH). Falsifier: a call here means T1 stopped taking the in-projection [carried from rung 896]"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 384,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: trimul_t1 + trimul_t1_dram serve every trimul in-projection at 256-896, and T1 replaces the gated channel move and the mask-after-move, so neither is called. From 1024 the channel loop splits, T1 declines and both serve 384. Same on BH and WH (gate rel-803db0fc1 reads these cells 0/0 on WH). Falsifier: a call here means T1 stopped taking the in-projection [carried from rung 896]"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 960,
-                "declined": 480,
-                "frac": 0.6666666666666666,
-                "how": "stats",
-                "rejects": {
-                  "l1_budget": 1,
-                  "pm_over_l1": 479
-                }
-              },
-              "SDPA_WIDE_K": {
-                "resolved": "True",
-                "served": 0,
-                "declined": 0,
-                "frac": 0.0,
-                "how": "stats",
-                "reason": "the shipped k_chunk does not divide the padded length here, and no wider dividing (q, k) pair ran (the fused kernel declined and the stock op refused on L1, or no q_chunk divides the padded length), so every call took the shipped pick: the TT_BIO_SDPA_WIDE_K=0 path"
-              },
-              "SDPA_FUSED_LARGE_S": {
-                "resolved": "True",
-                "served": 0,
-                "declined": 480,
-                "frac": 0.0,
-                "how": "stats",
-                "reason": "entered and refused, not unreached: 96 calls at this rung are above the 1024-token cap and no fused (q_chunk, k_chunk) pair ran -- an L1 refusal or a token count with no 32-aligned divisor (tt_bio/tenstorrent.py:1855-1858). Each one falls through to the stock ladder, which is byte for byte the pre-flip path, so the refusal costs accuracy nothing. [carried from p300c] [carried from rung 1024] [carried from p150a]"
-              },
-              "SDPA_FUSED_PADDED": {
-                "resolved": "True",
-                "served": 480,
+                "served": 576,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
+              },
+              "SDPA_WIDE_K": {
+                "resolved": "True",
+                "served": 96,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "SDPA_FUSED_LARGE_S": {
+                "resolved": "True",
+                "served": 96,
+                "declined": 0,
+                "frac": 1.0,
+                "how": "stats"
+              },
+              "SDPA_FUSED_PADDED": {
+                "resolved": "True",
+                "served": 0,
+                "declined": 0,
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "structural, not size-specific: the padded pair is offered only right before the first stock rung, and served 0 declined 0 means every triangle-attention call at this rung already runs fused at a dividing pair, so the lever never fires and the numbers are unchanged [carried from p150a] [carried from p300c] [carried from rung 1024]"
               },
               "RFD3_SPARSE_BIAS": {
                 "resolved": "not-imported",
@@ -7416,24 +7395,27 @@
               },
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
-                "served": 480,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: triatt_ln (Nesso-1 normal on both archs, 08efaf31b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called. Where triangle attention is chunked triatt_ln is not reached and these serve. Graded on ground truth (davis_arms.py --gt, held-out SRC/MEK5/CLK1) on both archs. Falsifier: calls served here mean triatt_ln declined [carried from rung 1024] [carried from p150a]"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
-                "served": 480,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: triatt_ln (Nesso-1 normal on both archs, 08efaf31b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called. Where triangle attention is chunked triatt_ln is not reached and these serve. Graded on ground truth (davis_arms.py --gt, held-out SRC/MEK5/CLK1) on both archs. Falsifier: calls served here mean triatt_ln declined [carried from rung 1024] [carried from p150a]"
               },
               "TRIATT_TAIL_OVER_L1": {
                 "resolved": "True",
-                "served": 480,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats-shared"
+                "frac": 0.0,
+                "how": "stats-shared",
+                "reason": "declines all 0 calls: triatt_ln (Nesso-1 normal on both archs, 08efaf31b) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so `qkvgb_heads` and the head-major gate projection are never called. Where triangle attention is chunked triatt_ln is not reached and these serve. Graded on ground truth (davis_arms.py --gt, held-out SRC/MEK5/CLK1) on both archs. Falsifier: calls served here mean triatt_ln declined [carried from rung 1024] [carried from p150a]"
               },
               "B2_BIAS_SLICE_HOIST": {
                 "resolved": "True",
@@ -7476,10 +7458,11 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 336,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: triatt_ln's TR mode (Nesso-1 normal on both archs, 08efaf31b) norms x^T straight from x, so the ending triangle attention's pair transpose, the only one Nesso-1 runs, is never called. Graded on ground truth (davis_arms.py --gt, held-out SRC/MEK5/CLK1) on both archs. Falsifier: calls here mean triatt_ln declined the ending variant [carried from rung 1024] [carried from p150a]"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -7778,7 +7761,7 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 480,
+                "served": 960,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -7823,67 +7806,67 @@
           },
           "runtime_reps_s": {
             "256": [
-              3.92,
-              3.99,
-              4.16,
-              4.27,
-              4.4
+              4.19,
+              4.09,
+              4.14,
+              3.97,
+              3.91
             ],
             "512": [
-              5.92,
-              6.06,
-              5.97,
-              5.79,
-              6.2
+              6.05,
+              5.83,
+              6.0,
+              5.75,
+              5.98
             ],
             "640": [
-              7.78
+              7.51
             ],
             "768": [
-              10.01
+              9.51
             ],
             "896": [
-              14.3
+              11.64
             ],
             "1024": [
-              16.42
+              14.54
             ],
             "1280": [
-              45.54
+              22.78
             ],
             "1536": [
-              61.31
+              58.92
             ]
           },
           "aiclk": {
             "256": {
-              "card": "13",
+              "card": "6",
               "min": 500,
               "max": 1000,
               "rep_median": [
+                1000,
                 500,
                 500,
                 500,
+                1000
+              ],
+              "n": 13
+            },
+            "512": {
+              "card": "6",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000,
                 500,
+                1000,
+                1000,
                 500
               ],
               "n": 15
             },
-            "512": {
-              "card": "13",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                1000,
-                1000,
-                1000,
-                1000,
-                1000
-              ],
-              "n": 17
-            },
             "640": {
-              "card": "13",
+              "card": "6",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -7892,7 +7875,7 @@
               "n": 3
             },
             "768": {
-              "card": "13",
+              "card": "6",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -7901,7 +7884,16 @@
               "n": 4
             },
             "896": {
-              "card": "13",
+              "card": "6",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 4
+            },
+            "1024": {
+              "card": "6",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -7909,116 +7901,107 @@
               ],
               "n": 5
             },
-            "1024": {
-              "card": "13",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                500
-              ],
-              "n": 9
-            },
             "1280": {
-              "card": "13",
+              "card": "6",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 12
+              "n": 6
             },
             "1536": {
-              "card": "13",
+              "card": "6",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 15
+              "n": 14
             }
           },
           "load": {
             "256": {
-              "max": 0.48,
+              "max": 0.23,
               "rep_median": [
-                0.48,
-                0.42,
-                0.39,
-                0.34,
-                0.34
+                0.22,
+                0.21,
+                0.21,
+                0.21,
+                0.23
               ]
             },
             "512": {
-              "max": 0.58,
+              "max": 0.23,
               "rep_median": [
-                0.28,
-                0.5,
-                0.54,
-                0.51,
-                0.5
+                0.22,
+                0.22,
+                0.22,
+                0.22,
+                0.22
               ]
             },
             "640": {
-              "max": 0.37,
+              "max": 0.23,
               "rep_median": [
-                0.35
+                0.23
               ]
             },
             "768": {
-              "max": 0.36,
+              "max": 0.24,
               "rep_median": [
-                0.35
+                0.24
               ]
             },
             "896": {
-              "max": 0.25,
+              "max": 0.24,
               "rep_median": [
                 0.24
               ]
             },
             "1024": {
-              "max": 0.56,
+              "max": 0.23,
               "rep_median": [
-                0.55
+                0.23
               ]
             },
             "1280": {
-              "max": 1.2,
+              "max": 0.24,
               "rep_median": [
-                1.11
+                0.23
               ]
             },
             "1536": {
-              "max": 1.68,
+              "max": 0.28,
               "rep_median": [
-                1.3
+                0.26
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0256,
+          "sigma_runtime_512": 0.0216,
           "exponents": {
             "256->512": {
-              "k": 0.521,
+              "k": 0.548,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.275,
+              "k": 1.144,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0471,
-            "512": 0.0256
+            "256": 0.029,
+            "512": 0.0216
           },
           "exponents_measured": {
-            "256->512": 0.521,
-            "512->640": 1.187,
-            "640->768": 1.382,
-            "768->896": 2.314,
-            "896->1024": 1.035,
-            "1024->1280": 4.571,
-            "1280->1536": 1.631
+            "256->512": 0.548,
+            "512->640": 1.021,
+            "640->768": 1.295,
+            "768->896": 1.311,
+            "896->1024": 1.666,
+            "1024->1280": 2.012,
+            "1280->1536": 5.212
           }
         }
       }
