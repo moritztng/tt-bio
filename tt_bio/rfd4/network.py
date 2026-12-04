@@ -144,7 +144,7 @@ def resolve_conditioning(conditioning, config: dict):
     """Resolve a ConditioningRegistry (or `module:factory` spec) against the RFD4 config dims."""
     if conditioning is None:
         return None
-    from tt_bio.train.conditioning import ConditioningRegistry, load_registry
+    from tt_bio.conditioning import ConditioningRegistry, load_registry
 
     if isinstance(conditioning, str):
         reg = load_registry(conditioning)
