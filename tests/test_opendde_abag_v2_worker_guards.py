@@ -25,7 +25,7 @@ def test_opendde_v2_auto_discovers_staged_cache_weights(tmp_path, monkeypatch):
     table = wdir / "ccd_table.npz"
     ckpt.write_bytes(b"stub")
     table.write_bytes(b"stub")
-    monkeypatch.setattr(W.weights, "fetch", lambda key, **kw: tmp_path / "mols")
+    monkeypatch.setattr("tt_bio.weights.fetch", lambda key, **kw: tmp_path / "mols")
 
     cfg = {"model": "opendde-v2", "cache": str(tmp_path)}
     W._ensure_local_artifacts(cfg)
