@@ -241,6 +241,8 @@ def _expert(*a, **kw):
          help="Exponential moving average decay for RFD4 weights (default: 0.999; <0 disables).")
 @_expert("--metrics-jsonl", "metrics_jsonl", type=click.Path(), default=None,
          help="Write structured per-step JSONL metrics to this path (RFD4).")
+@_expert("--cond-spec", "cond_spec", default=None,
+         help="Custom conditioning registry factory for RFD4 ('module.path:factory_fn').")
 @_expert("--objective", default="af3", show_default=True,
          help="A named objective row. `--list-objectives` prints them.")
 @_expert("--recipe", default="default", show_default=True,
@@ -263,7 +265,7 @@ def _expert(*a, **kw):
 def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warmup_steps,
           checkpoint_every, tokens, seed, train_mode, exact, resident, optimizer, mesh,
           host_ring, host_rank, data_loader, ae_backend, lr_schedule, min_lr, ema_decay,
-          metrics_jsonl, objective, recipe, rank, alpha, targets):
+          metrics_jsonl, cond_spec, objective, recipe, rank, alpha, targets):
     """Train a model on the chips of this machine.
 
     \b
@@ -312,6 +314,9 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                 validate_loader_spec(data_loader)
             except ValueError as exc:
                 raise click.BadParameter(str(exc), param_hint="--data-loader") from None
+        validate_cond_spec = getattr(_step_mod, "validate_cond_spec", None)
+        if cond_spec is not None and validate_cond_spec is not None:
+            cond_spec = validate_cond_spec(cond_spec)
         chip_ids, rfd4_opt, rfd4_resident, rfd4_mesh = resolve_execution(
             chip_ids=chip_ids, chips_typed="chip_ids" in typed,
             resident=resident, optimizer=optimizer, mesh=mesh)
@@ -326,7 +331,8 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                            ("lr_schedule", "--lr-schedule"),
                            ("min_lr", "--min-lr"),
                            ("ema_decay", "--ema-decay"),
-                           ("metrics_jsonl", "--metrics-jsonl")):
+                           ("metrics_jsonl", "--metrics-jsonl"),
+                           ("cond_spec", "--cond-spec")):
             if name in typed:
                 raise click.UsageError(
                     f"{flag} is only supported for --model rfd4, not --model {model}. "
@@ -373,6 +379,8 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                   "data": (f"loader:{data_loader}" if data_loader is not None else str(Path(data).resolve())),
                   "train": train_mode, "global_batch": global_batch, "tokens": crop,
                   "optimizer": rfd4_opt, "resident": rfd4_resident, "mesh": rfd4_mesh}
+        if cond_spec is not None:
+            config["cond_spec"] = cond_spec
         status.claim(config, chips=list(chip_ids))
         try:
             extra_kw = {}
@@ -387,6 +395,7 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                     seed=(seed if "seed" in typed else None),
                     metrics_jsonl=metrics_jsonl,
                     ae_backend=ae_backend,
+                    cond_spec=cond_spec,
                 )
             train_fn(files=files, out_dir=out_dir, steps=steps, chip_ids=chip_ids,
                        checkpoint_every=checkpoint_every, tokens=tokens, status=status,

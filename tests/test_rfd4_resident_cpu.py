@@ -407,8 +407,8 @@ def test_refold_hook_populates_empty_t1_cache_on_resume(monkeypatch):
         pfx + "linear_g.weight": _FakeTensor(torch.full((4, 4), 6.0), "float32"),
     }
     hook(dev_masters)
-    assert True in tri._t1_w, "refold_hook left _t1_w empty on resume"
-    wp, wg, wgo = tri._t1_w[True]
+    assert (True, 0) in tri._t1_w, "refold_hook left _t1_w empty on resume"
+    wp, wg, wgo = tri._t1_w[(True, 0)]
     assert wp.shape == (8, 4) and torch.allclose(wp._data[:4], torch.full((4, 4), 2.0))
     assert torch.allclose(wp._data[4:], torch.full((4, 4), 3.0))
     assert wg.shape == (8, 4) and torch.allclose(wg._data[:4], torch.full((4, 4), 4.0))

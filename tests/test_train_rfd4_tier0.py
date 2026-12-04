@@ -335,9 +335,71 @@ def test_rfd4_cli_mesh_dry_run_and_help_layering(bh_galaxy):
 
     short = CliRunner().invoke(train, ["--help"]).output
     full = CliRunner().invoke(train, ["--help-all"]).output
-    for flag in ("--resident", "--optimizer", "--mesh"):
+    for flag in ("--resident", "--optimizer", "--mesh", "--cond-spec"):
         assert flag not in short, (flag, short)
         assert flag in full, (flag, full)
+
+
+def test_rfd4_cond_spec_cli_dry_run_validation_and_passthrough(tmp_path, monkeypatch, bh_galaxy):
+    """--cond-spec validates without importing torch/ttnn, passes through to rfd4_run, and refuses elsewhere."""
+    from tt_bio.train import rfd4_run, rfd4_tier0
+    from tt_bio.train.cli import train
+
+    before = set(sys.modules)
+    res = CliRunner().invoke(
+        train,
+        [
+            "--model", "rfd4",
+            "--mesh", "8x4",
+            "--cond-spec", "tt_bio.train.conditioning:renal_clearance_channels",
+            "--dry-run",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    new = {m.split(".")[0] for m in set(sys.modules) - before}
+    assert not new & {"ttnn", "torch"}, f"dry run with --cond-spec imported {new & {'ttnn', 'torch'}}"
+
+    for bad_spec in ("no_colon", ":factory", "module_only:"):
+        r_bad = CliRunner().invoke(train, ["--model", "rfd4", "--cond-spec", bad_spec, "--dry-run"])
+        assert r_bad.exit_code == 2 and "--cond-spec" in r_bad.output, (bad_spec, r_bad.output)
+
+    for bad_model in ("openfold3", "rfd4-ae"):
+        r_m = CliRunner().invoke(
+            train,
+            ["--model", bad_model, "--cond-spec", "tt_bio.train.conditioning:renal_clearance_channels", "--dry-run"],
+        )
+        assert r_m.exit_code == 2 and "--cond-spec" in r_m.output, (bad_model, r_m.output)
+
+    captured = []
+    monkeypatch.setattr(rfd4_run, "main", lambda argv, on_step=None: (captured.append(list(argv)), 0)[1])
+    data = tmp_path / "data"
+    data.mkdir()
+    f0 = data / "b0.npz"
+    f0.write_bytes(b"")
+    out = tmp_path / "run"
+    out.mkdir()
+
+    class _Status:
+        def step(self, row):
+            pass
+
+    rfd4_tier0.train_rfd4(
+        files=[f0], out_dir=out, steps=5, chip_ids=tuple(range(32)),
+        checkpoint_every=3, tokens=None, status=_Status(),
+        mesh="8x4", cond_spec="tt_bio.train.conditioning:renal_clearance_channels",
+        topology=("blackhole", 32),
+    )
+    argv = captured[-1]
+    assert argv[argv.index("--mesh") + 1] == "8x4"
+    assert argv[argv.index("--cond-spec") + 1] == "tt_bio.train.conditioning:renal_clearance_channels"
+
+    rfd4_tier0.train_rfd4(
+        files=[f0], out_dir=out, steps=5, chip_ids=tuple(range(32)),
+        checkpoint_every=3, tokens=None, status=_Status(),
+        mesh="8x4", cond_spec=None,
+        topology=("blackhole", 32),
+    )
+    assert "--cond-spec" not in captured[-1]
 
 
 @pytest.mark.parametrize("args,expect", [

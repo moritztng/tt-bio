@@ -26,9 +26,9 @@ from typing import Optional
 
 import click
 
-__all__ = ["train_rfd4", "refuse_unhonoured", "resolve_execution", "host_topology",
-           "latest_checkpoint", "batches", "last_row", "NOT_HONOURED", "DATA_SUFFIX",
-           "NO_DATA", "GALAXY_MESHES", "CHIPS_TO_GALAXY_MESH", "RFD4_OPTIMIZERS"]
+__all__ = ["train_rfd4", "refuse_unhonoured", "resolve_execution", "validate_cond_spec",
+           "host_topology", "latest_checkpoint", "batches", "last_row", "NOT_HONOURED",
+           "DATA_SUFFIX", "NO_DATA", "GALAXY_MESHES", "CHIPS_TO_GALAXY_MESH", "RFD4_OPTIMIZERS"]
 
 #: Tier-0 flags the RFD4 step does not honour, and what to do instead. Checked against the
 #: parameter SOURCE, so a default never trips one: only a flag the user actually typed.
@@ -189,10 +189,28 @@ def resolve_execution(*, chip_ids, chips_typed: bool = False,
     return ids, opt, use_resident, spmd_mesh
 
 
+def validate_cond_spec(cond_spec: Optional[str]) -> Optional[str]:
+    """Validate ``--cond-spec`` syntax ('module.path:factory_fn') without importing torch/ttnn."""
+    if cond_spec is None:
+        return None
+    text = str(cond_spec).strip()
+    if ":" not in text:
+        raise click.BadParameter(
+            f"expected 'module.path:factory_fn', got {cond_spec!r}",
+            param_hint="--cond-spec")
+    mod_name, fn_name = text.split(":", 1)
+    if not mod_name.strip() or not fn_name.strip():
+        raise click.BadParameter(
+            f"expected non-empty 'module.path:factory_fn', got {cond_spec!r}",
+            param_hint="--cond-spec")
+    return f"{mod_name.strip()}:{fn_name.strip()}"
+
+
 def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, tokens,
                status, resident: Optional[bool] = None, optimizer: Optional[str] = None,
                mesh: Optional[str] = None, host_ring: Optional[str] = None,
                host_rank: Optional[int] = None,
+               cond_spec: Optional[str] = None,
                data_loader: Optional[str] = None,
                lr: Optional[float] = None,
                lr_schedule: Optional[str] = None,
@@ -204,6 +222,7 @@ def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, 
                ae_backend: Optional[str] = None,
                topology: Optional[tuple[Optional[str], int]] = None) -> None:
     """Run the RFD4 step loop on ``files`` or live ``data_loader`` under the Tier-0 contract."""
+    cond_spec = validate_cond_spec(cond_spec)
     if data_loader is None and not files:
         raise click.UsageError(NO_DATA)
     if data_loader is not None and files:
@@ -264,6 +283,8 @@ def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, 
         os.environ.setdefault("TT_VISIBLE_DEVICES", "0")
     if host_ring is not None:
         argv += ["--host-ring", host_ring, "--host-rank", str(host_rank)]
+    if cond_spec is not None:
+        argv += ["--cond-spec", cond_spec]
     if tokens:
         argv += ["--n", str(tokens)]
     resume = latest_checkpoint(out_dir, chip_ids, mesh=spmd_mesh)
