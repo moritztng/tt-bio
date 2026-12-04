@@ -12,6 +12,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   the frozen autoencoder. EMA weights load by default when present (`--no-ema` selects raw master weights),
   `--cond-spec` names the `ConditioningRegistry` factory, and `--cond-values` passes channel values from a `.npz`,
   `.json`, or inline JSON object. See [`docs/rfd4-design.md`](docs/rfd4-design.md#trained-and-conditioned-checkpoints).
+
+## [0.50.0] - 2026-12-04
+
+### Added
 - **CellGemma (`tt-bio perturb`).** Self-contained `google/cellgemma-e4b` ttnn port and `tt-bio perturb` CLI for
   single-cell transcriptional perturbation prediction, supporting small molecules (`--drug-name`, `--smiles`,
   `--concentration`), CRISPR knockdowns (`--gene-knockdown`), cytokines (`--cytokine`), clinical treatments

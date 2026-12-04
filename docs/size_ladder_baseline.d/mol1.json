@@ -15,28 +15,28 @@
   ],
   "cards": {
     "p150a": {
-      "recorded": "2026-11-08",
+      "recorded": "2026-12-04",
       "host": "tt-quietbox",
-      "commit": "80a0147a5",
+      "commit": "cb12519fe",
       "host_threads": 8,
       "models": {
         "mol1": {
           "grid": "11x10",
-          "recorded": "2026-11-08",
+          "recorded": "2026-12-04",
           "host": "tt-quietbox",
-          "commit": "80a0147a5",
+          "commit": "cb12519fe",
           "host_threads": 8,
           "runtime_s": {
-            "256": 25.1,
-            "512": 55.5,
-            "640": 83.5,
-            "768": 116.6,
-            "896": 166.1,
-            "1024": 207.8,
-            "1152": 335.8,
-            "1280": 393.9,
-            "1408": 680.6,
-            "1536": 931.1
+            "256": 25.4,
+            "512": 55.6,
+            "640": 81.7,
+            "768": 113.6,
+            "896": 161.5,
+            "1024": 200.4,
+            "1152": 283.6,
+            "1280": 327.3,
+            "1408": 418.6,
+            "1536": 518.8
           },
           "levers": {
             "256": {
@@ -98,7 +98,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 320,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -140,14 +140,10 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 168,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=14:(14,1)": 84,
-                  "k_tiles=14:(14,14)": 84
-                },
-                "reason": "declines all 168 calls on k_tiles=14:(14,1) x84, k_tiles=14:(14,14) x84: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
+                "reason": "declines all 0 calls: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -156,17 +152,18 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "t2:key=2x2": 320
+                  "t1:key=2x4x2": 160,
+                  "t2:key=2x2": 160
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x320, t2:key=2x2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x160, t2:key=2x2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 420,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: TRIATT_LN norms the pair and projects q/k/v/gate/bias in one kernel, so _qkv_mm_config is never called; same code path and 0/0 as rungs 512-1536."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -185,28 +182,28 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 2408,
+                "served": 2248,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -251,29 +248,27 @@
               },
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
-                "served": 84,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: TRIATT_LN writes q/k/v/gate/bias head-major in its own kernel, so qkvgb_heads is never called; same code path and 0/0 as rungs 512-1536."
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 84,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "mm_default_entry_k1a_only": 84
-                },
-                "reason": "declines all 84 calls on mm_default_entry_k1a_only x84: c_z 448 has no swept `_MM_BLOCK` entry, only `_MM_DEFAULT`, and the tail refuses that by design: on opendde the same swap moved the digest and plDDT for a gain inside the A/A floor (tt_bio/triatt_qkv.py). Above 256 no call reaches the tail, as for protenix-v2"
+                "reason": "declines all 0 calls: c_z 448 has no swept `_MM_BLOCK` entry, only `_MM_DEFAULT`, and the tail refuses that by design: on opendde the same swap moved the digest and plDDT for a gain inside the A/A floor (tt_bio/triatt_qkv.py). Above 256 no call reaches the tail, as for protenix-v2"
               },
               "TRIATT_TAIL_OVER_L1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 84,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats-shared",
-                "reason": "declines all 84 calls: shares TAIL_STATS with TRIATT_HEAD_MAJOR_TAIL, which declines at 256 because c_z 448 has only the `_MM_DEFAULT` block entry"
+                "reason": "declines all 0 calls: shares TAIL_STATS with TRIATT_HEAD_MAJOR_TAIL, which declines at 256 because c_z 448 has only the `_MM_DEFAULT` block entry"
               },
               "B2_BIAS_SLICE_HOIST": {
                 "resolved": "True",
@@ -420,7 +415,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 320,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -470,10 +465,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "t2:key=2x2": 320
+                  "t1:key=2x4x2": 160,
+                  "t2:key=2x2": 160
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x320, t2:key=2x2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x160, t2:key=2x2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -500,35 +495,35 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 2408,
+                "served": 2248,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -733,7 +728,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 320,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -783,10 +778,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "t2:key=2x2": 320
+                  "t1:key=2x4x2": 160,
+                  "t2:key=2x2": 160
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x320, t2:key=2x2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x160, t2:key=2x2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -813,39 +808,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 2408,
+                "served": 2248,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
-                "declined": 2088,
+                "served": 1928,
+                "declined": 1928,
                 "frac": 0.5,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 1,
-                  "pm_over_l1": 2087
+                  "pm_over_l1": 1927
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1050,7 +1045,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 320,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1100,10 +1095,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "t2:key=2x2": 320
+                  "t1:key=2x4x2": 160,
+                  "t2:key=2x2": 160
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x320, t2:key=2x2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x160, t2:key=2x2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1130,39 +1125,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 2408,
+                "served": 2248,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
-                "declined": 4176,
+                "served": 1928,
+                "declined": 3856,
                 "frac": 0.3333333333333333,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 2,
-                  "pm_over_l1": 4174
+                  "pm_over_l1": 3854
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1367,7 +1362,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 320,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1417,10 +1412,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "t2:key=2x2": 320
+                  "t1:key=2x4x2": 160,
+                  "t2:key=2x2": 160
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x320, t2:key=2x2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x160, t2:key=2x2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1447,39 +1442,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 2408,
+                "served": 2248,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
-                "declined": 640,
-                "frac": 0.7653958944281525,
+                "served": 1928,
+                "declined": 320,
+                "frac": 0.8576512455516014,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 2,
-                  "pm_over_l1": 638
+                  "pm_over_l1": 318
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1684,7 +1679,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 320,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1722,13 +1717,13 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 320,
+                "declined": 160,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 320
+                  "k_tiles=2:(2,2)": 160
                 },
-                "reason": "declines all 320 calls on k_tiles=2:(2,2) x320: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
+                "reason": "declines all 160 calls on k_tiles=2:(2,2) x160: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -1737,10 +1732,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "t2:key=2x2": 320
+                  "t1:key=2x4x2": 160,
+                  "t2:key=2x2": 160
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x320, t2:key=2x2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x160, t2:key=2x2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1767,39 +1762,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 2408,
+                "served": 2248,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 640,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
-                "declined": 640,
-                "frac": 0.7653958944281525,
+                "served": 1928,
+                "declined": 320,
+                "frac": 0.8576512455516014,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 2,
-                  "pm_over_l1": 638
+                  "pm_over_l1": 318
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2004,7 +1999,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 3736,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2042,27 +2037,25 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1296,
+                "declined": 160,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 320,
-                  "k_tiles=14:(14,14)": 976
+                  "k_tiles=2:(2,2)": 160
                 },
-                "reason": "declines all 1296 calls on k_tiles=14:(14,14) x976, k_tiles=2:(2,2) x320: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
+                "reason": "declines all 160 calls on k_tiles=2:(2,2) x160: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 488,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "t2:key=2x2": 320,
-                  "k_tiles=14": 488
+                  "t1:key=2x4x2": 160,
+                  "t2:key=2x2": 160
                 },
-                "reason": "declines all 488 calls on k_tiles=14 x488, t1:key=2x4x2 x320, t2:key=2x2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x160, t2:key=2x2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -2089,42 +2082,42 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 5336,
+                "served": 2248,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 7472,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 7472,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_FUSED_LARGE_S": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2321,7 +2314,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 3736,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2359,27 +2352,25 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 1296,
+                "declined": 160,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 320,
-                  "k_tiles=14:(14,14)": 976
+                  "k_tiles=2:(2,2)": 160
                 },
-                "reason": "declines all 1296 calls on k_tiles=14:(14,14) x976, k_tiles=2:(2,2) x320: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
+                "reason": "declines all 160 calls on k_tiles=2:(2,2) x160: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 488,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "t2:key=2x2": 320,
-                  "k_tiles=14": 488
+                  "t1:key=2x4x2": 160,
+                  "t2:key=2x2": 160
                 },
-                "reason": "declines all 488 calls on k_tiles=14 x488, t1:key=2x4x2 x320, t2:key=2x2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x160, t2:key=2x2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -2406,42 +2397,42 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 5336,
+                "served": 2248,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 7472,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 7472,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_FUSED_LARGE_S": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2638,7 +2629,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 11736,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2676,29 +2667,25 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 4496,
+                "declined": 160,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 320,
-                  "k_tiles=14:(14,14)": 976,
-                  "k_tiles=10:(10,10)": 3200
+                  "k_tiles=2:(2,2)": 160
                 },
-                "reason": "declines all 4496 calls on k_tiles=10:(10,10) x3200, k_tiles=14:(14,14) x976, k_tiles=2:(2,2) x320: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
+                "reason": "declines all 160 calls on k_tiles=2:(2,2) x160: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 2088,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "t2:key=2x2": 320,
-                  "k_tiles=14": 488,
-                  "k_tiles=10": 1600
+                  "t1:key=2x4x2": 160,
+                  "t2:key=2x2": 160
                 },
-                "reason": "declines all 2088 calls on k_tiles=10 x1600, k_tiles=14 x488, t1:key=2x4x2 x320, t2:key=2x2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x160, t2:key=2x2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -2725,42 +2712,42 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 11736,
+                "served": 2248,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 23472,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 23472,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_FUSED_LARGE_S": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2957,7 +2944,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 23472,
+                "served": 320,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2995,29 +2982,25 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 4816,
+                "declined": 320,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 640,
-                  "k_tiles=14:(14,14)": 976,
-                  "k_tiles=10:(10,10)": 3200
+                  "k_tiles=2:(2,2)": 320
                 },
-                "reason": "declines all 4816 calls on k_tiles=10:(10,10) x3200, k_tiles=14:(14,14) x976, k_tiles=2:(2,2) x640: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
+                "reason": "declines all 320 calls on k_tiles=2:(2,2) x320: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 2408,
+                "declined": 160,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 320,
-                  "k_tiles=2": 320,
-                  "k_tiles=14": 488,
-                  "k_tiles=10": 1600
+                  "t1:key=2x4x2": 160,
+                  "k_tiles=2": 160
                 },
-                "reason": "declines all 2408 calls on k_tiles=10 x1600, k_tiles=14 x488, t1:key=2x4x2 x320, k_tiles=2 x320: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
+                "reason": "declines all 160 calls on t1:key=2x4x2 x160, k_tiles=2 x160: F1_BLOCK_KEYS allow-lists only (8, 8) (tt_bio/trimul_tail.py). Mol-1's trimul tails are c_z 448 and 320 (k_tiles 14 and 10) plus the narrow-hidden ones (k_tiles 2), so F1 is inert on this model at every size: a channel-width property, not a size one. Widening the key set is a kernel fix plus a multi-model gate, not a ladder exemption"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -3044,42 +3027,42 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 23472,
+                "served": 2408,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 46944,
+                "served": 640,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 46944,
+                "served": 640,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_FUSED_LARGE_S": {
                 "resolved": "True",
-                "served": 2088,
+                "served": 1928,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -3220,42 +3203,42 @@
           },
           "runtime_reps_s": {
             "256": [
-              24.9,
+              25.7,
               25.1,
-              24.7,
-              25.1,
-              25.3
+              24.6,
+              25.4,
+              25.4
             ],
             "512": [
-              55.8,
-              55.3,
+              55.6,
               55.5,
-              55.5,
-              55.8
+              55.9,
+              55.6,
+              55.6
             ],
             "640": [
-              83.5
+              81.7
             ],
             "768": [
-              116.6
+              113.6
             ],
             "896": [
-              166.1
+              161.5
             ],
             "1024": [
-              207.8
+              200.4
             ],
             "1152": [
-              335.8
+              283.6
             ],
             "1280": [
-              393.9
+              327.3
             ],
             "1408": [
-              680.6
+              418.6
             ],
             "1536": [
-              931.1
+              518.8
             ]
           },
           "aiclk": {
@@ -3270,7 +3253,7 @@
                 1350,
                 1350
               ],
-              "n": 45
+              "n": 41
             },
             "512": {
               "card": "0",
@@ -3283,7 +3266,7 @@
                 1350,
                 1350
               ],
-              "n": 75
+              "n": 72
             },
             "640": {
               "card": "0",
@@ -3292,7 +3275,7 @@
               "rep_median": [
                 1350
               ],
-              "n": 21
+              "n": 20
             },
             "768": {
               "card": "0",
@@ -3301,7 +3284,7 @@
               "rep_median": [
                 1350
               ],
-              "n": 27
+              "n": 26
             },
             "896": {
               "card": "0",
@@ -3310,7 +3293,7 @@
               "rep_median": [
                 1350
               ],
-              "n": 37
+              "n": 36
             },
             "1024": {
               "card": "0",
@@ -3319,7 +3302,7 @@
               "rep_median": [
                 1350
               ],
-              "n": 45
+              "n": 44
             },
             "1152": {
               "card": "0",
@@ -3328,25 +3311,25 @@
               "rep_median": [
                 1350
               ],
-              "n": 71
+              "n": 60
             },
             "1280": {
               "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1350
+                1343
               ],
-              "n": 82
+              "n": 69
             },
             "1408": {
               "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1350
+                1343
               ],
-              "n": 140
+              "n": 87
             },
             "1536": {
               "card": "0",
@@ -3355,74 +3338,74 @@
               "rep_median": [
                 1350
               ],
-              "n": 189
+              "n": 107
             }
           },
           "load": {
             "256": {
-              "max": 0.28,
+              "max": 0.31,
               "rep_median": [
-                0.24,
                 0.25,
-                0.26,
-                0.25,
-                0.26
+                0.28,
+                0.3,
+                0.3,
+                0.25
               ]
             },
             "512": {
-              "max": 0.33,
+              "max": 0.34,
               "rep_median": [
+                0.24,
                 0.27,
                 0.28,
-                0.26,
-                0.3,
-                0.24
+                0.24,
+                0.28
               ]
             },
             "640": {
-              "max": 0.31,
+              "max": 0.26,
               "rep_median": [
-                0.24
+                0.25
               ]
             },
             "768": {
-              "max": 0.28,
+              "max": 0.27,
               "rep_median": [
                 0.23
               ]
             },
             "896": {
-              "max": 0.29,
-              "rep_median": [
-                0.24
-              ]
-            },
-            "1024": {
               "max": 0.27,
-              "rep_median": [
-                0.21
-              ]
-            },
-            "1152": {
-              "max": 0.25,
-              "rep_median": [
-                0.21
-              ]
-            },
-            "1280": {
-              "max": 0.29,
-              "rep_median": [
-                0.24
-              ]
-            },
-            "1408": {
-              "max": 0.29,
               "rep_median": [
                 0.23
               ]
             },
+            "1024": {
+              "max": 0.28,
+              "rep_median": [
+                0.26
+              ]
+            },
+            "1152": {
+              "max": 0.33,
+              "rep_median": [
+                0.28
+              ]
+            },
+            "1280": {
+              "max": 0.33,
+              "rep_median": [
+                0.25
+              ]
+            },
+            "1408": {
+              "max": 0.33,
+              "rep_median": [
+                0.24
+              ]
+            },
             "1536": {
-              "max": 0.34,
+              "max": 0.27,
               "rep_median": [
                 0.23
               ]
@@ -3433,64 +3416,65 @@
               "file": "cdk2x2_256_sample_0.cif",
               "steps": 6,
               "n_ca": 256,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.8204,
-              "radius_of_gyration_A": 94.681,
-              "plddt_mean": 0.775854,
+              "ca_ca_median_A": 103.366,
+              "radius_of_gyration_A": 93.06,
+              "plddt_mean": 0.78275,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.820 A outside [3.6, 4.0]",
+                "median CA-CA 103.366 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 94.7 A outside [9.0, 45.2]"
+                "radius of gyration 93.1 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512_sample_0.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0117,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 102.6116,
-              "radius_of_gyration_A": 102.299,
-              "plddt_mean": 0.854127,
+              "ca_ca_median_A": 101.6622,
+              "radius_of_gyration_A": 100.919,
+              "plddt_mean": 0.863413,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 102.612 A outside [3.6, 4.0]",
+                "median CA-CA 101.662 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 102.3 A outside [11.8, 58.9]"
+                "radius of gyration 100.9 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640_sample_0.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0031,
+              "clash_frac": 0.0094,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 111.731,
-              "radius_of_gyration_A": 109.494,
-              "plddt_mean": 0.865696,
+              "ca_ca_median_A": 111.1863,
+              "radius_of_gyration_A": 107.657,
+              "plddt_mean": 0.8659,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 111.731 A outside [3.6, 4.0]",
+                "median CA-CA 111.186 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 109.5 A outside [12.8, 64.1]"
+                "radius of gyration 107.7 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768_sample_0.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0143,
+              "clash_frac": 0.0299,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 112.797,
-              "radius_of_gyration_A": 101.109,
-              "plddt_mean": 0.861003,
+              "ca_ca_median_A": 111.5282,
+              "radius_of_gyration_A": 104.386,
+              "plddt_mean": 0.864139,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 112.797 A outside [3.6, 4.0]",
+                "median CA-CA 111.528 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 101.1 A outside [13.7, 68.7]"
+                "3.0% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 104.4 A outside [13.7, 68.7]"
               ]
             },
             "896": {
@@ -3499,30 +3483,30 @@
               "n_ca": 896,
               "clash_frac": 0.0112,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.508,
-              "radius_of_gyration_A": 110.637,
-              "plddt_mean": 0.846218,
+              "ca_ca_median_A": 104.5278,
+              "radius_of_gyration_A": 109.848,
+              "plddt_mean": 0.846992,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.508 A outside [3.6, 4.0]",
+                "median CA-CA 104.528 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.6 A outside [14.6, 72.8]"
+                "radius of gyration 109.8 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024_sample_0.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0195,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.6644,
-              "radius_of_gyration_A": 112.281,
-              "plddt_mean": 0.845589,
+              "ca_ca_median_A": 104.2469,
+              "radius_of_gyration_A": 110.512,
+              "plddt_mean": 0.84526,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.664 A outside [3.6, 4.0]",
+                "median CA-CA 104.247 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 112.3 A outside [15.3, 76.6]"
+                "radius of gyration 110.5 A outside [15.3, 76.6]"
               ]
             },
             "1152": {
@@ -3531,117 +3515,114 @@
               "n_ca": 1152,
               "clash_frac": 0.0174,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.3545,
-              "radius_of_gyration_A": 115.611,
-              "plddt_mean": 0.860097,
+              "ca_ca_median_A": 104.1574,
+              "radius_of_gyration_A": 112.402,
+              "plddt_mean": 0.865255,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.355 A outside [3.6, 4.0]",
+                "median CA-CA 104.157 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 115.6 A outside [16.0, 80.1]"
+                "radius of gyration 112.4 A outside [16.0, 80.1]"
               ]
             },
             "1280": {
               "file": "cdk2x2_1280_sample_0.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0234,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.2,
-              "radius_of_gyration_A": 111.075,
-              "plddt_mean": 0.857463,
+              "clash_frac": 0.0156,
+              "chain_break_frac": 0.9992,
+              "ca_ca_median_A": 103.3927,
+              "radius_of_gyration_A": 110.334,
+              "plddt_mean": 0.861049,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.200 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 111.1 A outside [16.7, 83.4]"
+                "median CA-CA 103.393 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 110.3 A outside [16.7, 83.4]"
               ]
             },
             "1408": {
               "file": "cdk2x2_1408_sample_0.cif",
               "steps": 6,
               "n_ca": 1408,
-              "clash_frac": 0.0227,
+              "clash_frac": 0.0128,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 102.4598,
-              "radius_of_gyration_A": 113.774,
-              "plddt_mean": 0.857931,
+              "ca_ca_median_A": 102.4144,
+              "radius_of_gyration_A": 112.472,
+              "plddt_mean": 0.86241,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 102.460 A outside [3.6, 4.0]",
+                "median CA-CA 102.414 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 113.8 A outside [17.3, 86.5]"
+                "radius of gyration 112.5 A outside [17.3, 86.5]"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536_sample_0.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0267,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 106.8756,
-              "radius_of_gyration_A": 109.897,
-              "plddt_mean": 0.859999,
+              "clash_frac": 0.0195,
+              "chain_break_frac": 0.9993,
+              "ca_ca_median_A": 107.356,
+              "radius_of_gyration_A": 110.716,
+              "plddt_mean": 0.863946,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 106.876 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.7% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 109.9 A outside [17.9, 89.4]"
+                "median CA-CA 107.356 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 110.7 A outside [17.9, 89.4]"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0039,
+          "sigma_runtime_512": 0.0027,
           "exponents": {
             "256->512": {
-              "k": 1.145,
+              "k": 1.13,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.831,
+              "k": 1.762,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0091,
-            "512": 0.0039
+            "256": 0.0165,
+            "512": 0.0027
           },
           "exponents_measured": {
-            "256->512": 1.145,
-            "512->640": 1.83,
-            "640->768": 1.831,
-            "768->896": 2.295,
-            "896->1024": 1.677,
-            "1024->1152": 4.075,
-            "1152->1280": 1.515,
-            "1280->1408": 5.738,
-            "1408->1536": 3.602
+            "256->512": 1.13,
+            "512->640": 1.725,
+            "640->768": 1.808,
+            "768->896": 2.282,
+            "896->1024": 1.616,
+            "1024->1152": 2.948,
+            "1152->1280": 1.36,
+            "1280->1408": 2.581,
+            "1408->1536": 2.466
           }
         }
       }
     },
     "p300c": {
-      "recorded": "2026-11-20",
+      "recorded": "2026-12-04",
       "host": "tt-quietbox2",
-      "commit": "54bb3a810",
+      "commit": "cb12519fe",
       "host_threads": 5,
       "models": {
         "mol1": {
           "grid": "11x10",
-          "recorded": "2026-11-20",
+          "recorded": "2026-12-04",
           "host": "tt-quietbox2",
-          "commit": "54bb3a810",
+          "commit": "cb12519fe",
           "host_threads": 5,
           "runtime_s": {
-            "256": 19.3,
-            "512": 48.3,
-            "640": 78.4,
-            "768": 111.5,
-            "896": 161.6,
-            "1024": 329.8
+            "256": 19.0,
+            "512": 48.9,
+            "640": 76.4,
+            "768": 109.7,
+            "896": 158.3,
+            "1024": 200.1
           },
           "levers": {
             "256": {
@@ -3745,14 +3726,10 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 168,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "wrap",
-                "rejects": {
-                  "k_tiles=14:(14,1)": 84,
-                  "k_tiles=14:(14,14)": 84
-                },
-                "reason": "declines all 168 calls on k_tiles=14:(14,1) x84, k_tiles=14:(14,14) x84: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
+                "reason": "declines all 0 calls: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -3768,10 +3745,11 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 420,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "frac": 0.0,
+                "how": "wrap",
+                "reason": "declines all 0 calls: TRIATT_LN norms the pair and projects q/k/v/gate/bias in one kernel, so _qkv_mm_config is never called; same code path and 0/0 as rungs 512-1536."
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -3856,29 +3834,27 @@
               },
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
-                "served": 84,
+                "served": 0,
                 "declined": 0,
-                "frac": 1.0,
-                "how": "stats"
+                "frac": 0.0,
+                "how": "stats",
+                "reason": "declines all 0 calls: TRIATT_LN writes q/k/v/gate/bias head-major in its own kernel, so qkvgb_heads is never called; same code path and 0/0 as rungs 512-1536."
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 84,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "mm_default_entry_k1a_only": 84
-                },
-                "reason": "declines all 84 calls on mm_default_entry_k1a_only x84: c_z 448 has no swept `_MM_BLOCK` entry, only `_MM_DEFAULT`, and the tail refuses that by design: on opendde the same swap moved the digest and plDDT for a gain inside the A/A floor (tt_bio/triatt_qkv.py). Above 256 no call reaches the tail, as for protenix-v2"
+                "reason": "declines all 0 calls: c_z 448 has no swept `_MM_BLOCK` entry, only `_MM_DEFAULT`, and the tail refuses that by design: on opendde the same swap moved the digest and plDDT for a gain inside the A/A floor (tt_bio/triatt_qkv.py). Above 256 no call reaches the tail, as for protenix-v2"
               },
               "TRIATT_TAIL_OVER_L1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 84,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats-shared",
-                "reason": "declines all 84 calls: shares TAIL_STATS with TRIATT_HEAD_MAJOR_TAIL, which declines at 256 because c_z 448 has only the `_MM_DEFAULT` block entry"
+                "reason": "declines all 0 calls: shares TAIL_STATS with TRIATT_HEAD_MAJOR_TAIL, which declines at 256 because c_z 448 has only the `_MM_DEFAULT` block entry"
               },
               "B2_BIAS_SLICE_HOIST": {
                 "resolved": "True",
@@ -5553,139 +5529,139 @@
           },
           "runtime_reps_s": {
             "256": [
-              22.2,
-              19.5,
-              19.3,
-              18.7,
-              19.1
+              19.4,
+              18.9,
+              18.9,
+              19.0,
+              20.5
             ],
             "512": [
-              48.2,
-              48.7,
-              48.7,
-              48.2,
-              48.3
+              49.0,
+              48.9,
+              49.6,
+              48.9,
+              48.6
             ],
             "640": [
-              78.4
+              76.4
             ],
             "768": [
-              111.5
+              109.7
             ],
             "896": [
-              161.6
+              158.3
             ],
             "1024": [
-              329.8
+              200.1
             ]
           },
           "aiclk": {
             "256": {
-              "card": "2",
+              "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1331,
+                1318,
+                1318,
                 1325,
-                1343,
-                1331,
-                1343
+                1350,
+                1306
               ],
-              "n": 35
+              "n": 31
             },
             "512": {
-              "card": "2",
+              "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1287,
-                1262,
-                1281,
-                1275,
-                1250
+                1318,
+                1300,
+                1306,
+                1312,
+                1312
               ],
-              "n": 62
+              "n": 61
             },
             "640": {
-              "card": "2",
+              "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1262
+                1306
               ],
-              "n": 19
+              "n": 18
             },
             "768": {
-              "card": "2",
+              "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1237
+                1293
               ],
-              "n": 25
+              "n": 24
             },
             "896": {
-              "card": "2",
+              "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1250
+                1300
               ],
-              "n": 35
+              "n": 34
             },
             "1024": {
-              "card": "2",
+              "card": "0",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1256
+                1281
               ],
-              "n": 79
+              "n": 43
             }
           },
           "load": {
             "256": {
-              "max": 0.83,
+              "max": 0.51,
               "rep_median": [
-                0.75,
-                0.59,
-                0.5,
+                0.49,
                 0.44,
-                0.41
+                0.42,
+                0.38,
+                0.47
               ]
             },
             "512": {
-              "max": 0.36,
+              "max": 0.52,
               "rep_median": [
-                0.34,
-                0.27,
-                0.29,
-                0.31,
-                0.3
+                0.42,
+                0.38,
+                0.48,
+                0.42,
+                0.38
               ]
             },
             "640": {
-              "max": 0.32,
+              "max": 0.49,
               "rep_median": [
-                0.28
+                0.46
               ]
             },
             "768": {
-              "max": 0.28,
+              "max": 0.56,
               "rep_median": [
-                0.26
+                0.46
               ]
             },
             "896": {
-              "max": 0.28,
+              "max": 0.38,
               "rep_median": [
-                0.26
+                0.34
               ]
             },
             "1024": {
-              "max": 1.07,
+              "max": 0.51,
               "rep_median": [
-                0.94
+                0.39
               ]
             }
           },
@@ -5694,64 +5670,65 @@
               "file": "cdk2x2_256_sample_0.cif",
               "steps": 6,
               "n_ca": 256,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.8204,
-              "radius_of_gyration_A": 94.681,
-              "plddt_mean": 0.775854,
+              "ca_ca_median_A": 103.366,
+              "radius_of_gyration_A": 93.06,
+              "plddt_mean": 0.78275,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.820 A outside [3.6, 4.0]",
+                "median CA-CA 103.366 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 94.7 A outside [9.0, 45.2]"
+                "radius of gyration 93.1 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512_sample_0.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0117,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 102.6116,
-              "radius_of_gyration_A": 102.299,
-              "plddt_mean": 0.854127,
+              "ca_ca_median_A": 101.6622,
+              "radius_of_gyration_A": 100.919,
+              "plddt_mean": 0.863413,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 102.612 A outside [3.6, 4.0]",
+                "median CA-CA 101.662 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 102.3 A outside [11.8, 58.9]"
+                "radius of gyration 100.9 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640_sample_0.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0031,
+              "clash_frac": 0.0094,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 111.731,
-              "radius_of_gyration_A": 109.494,
-              "plddt_mean": 0.865696,
+              "ca_ca_median_A": 111.1863,
+              "radius_of_gyration_A": 107.657,
+              "plddt_mean": 0.8659,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 111.731 A outside [3.6, 4.0]",
+                "median CA-CA 111.186 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 109.5 A outside [12.8, 64.1]"
+                "radius of gyration 107.7 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768_sample_0.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0143,
+              "clash_frac": 0.0299,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 112.797,
-              "radius_of_gyration_A": 101.109,
-              "plddt_mean": 0.861003,
+              "ca_ca_median_A": 111.5282,
+              "radius_of_gyration_A": 104.386,
+              "plddt_mean": 0.864139,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 112.797 A outside [3.6, 4.0]",
+                "median CA-CA 111.528 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 101.1 A outside [13.7, 68.7]"
+                "3.0% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 104.4 A outside [13.7, 68.7]"
               ]
             },
             "896": {
@@ -5760,78 +5737,78 @@
               "n_ca": 896,
               "clash_frac": 0.0112,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.508,
-              "radius_of_gyration_A": 110.637,
-              "plddt_mean": 0.846218,
+              "ca_ca_median_A": 104.5278,
+              "radius_of_gyration_A": 109.848,
+              "plddt_mean": 0.846992,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.508 A outside [3.6, 4.0]",
+                "median CA-CA 104.528 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.6 A outside [14.6, 72.8]"
+                "radius of gyration 109.8 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024_sample_0.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0156,
+              "clash_frac": 0.0195,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 103.6644,
-              "radius_of_gyration_A": 112.281,
-              "plddt_mean": 0.845589,
+              "ca_ca_median_A": 104.2469,
+              "radius_of_gyration_A": 110.512,
+              "plddt_mean": 0.84526,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 103.664 A outside [3.6, 4.0]",
+                "median CA-CA 104.247 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 112.3 A outside [15.3, 76.6]"
+                "radius of gyration 110.5 A outside [15.3, 76.6]"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0053,
+          "sigma_runtime_512": 0.0075,
           "exponents": {
             "256->512": {
-              "k": 1.323,
+              "k": 1.364,
               "tol": 0.5
             },
             "512->768": {
-              "k": 2.063,
+              "k": 1.993,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0706,
-            "512": 0.0053
+            "256": 0.0352,
+            "512": 0.0075
           },
           "exponents_measured": {
-            "256->512": 1.323,
-            "512->640": 2.171,
-            "640->768": 1.932,
-            "768->896": 2.407,
-            "896->1024": 5.342
+            "256->512": 1.364,
+            "512->640": 2.0,
+            "640->768": 1.984,
+            "768->896": 2.379,
+            "896->1024": 1.755
           }
         }
       }
     },
     "tt-galaxy-wh-l": {
-      "recorded": "2026-11-20",
+      "recorded": "2026-12-04",
       "host": "UF-EV-A4-GWH01",
-      "commit": "54bb3a810",
+      "commit": "cb12519fe",
       "host_threads": 2,
       "models": {
         "mol1": {
           "grid": "8x9",
-          "recorded": "2026-11-20",
+          "recorded": "2026-12-04",
           "host": "UF-EV-A4-GWH01",
-          "commit": "54bb3a810",
+          "commit": "cb12519fe",
           "host_threads": 2,
           "runtime_s": {
-            "256": 53.0,
-            "512": 142.4,
-            "640": 250.8,
-            "768": 357.6,
-            "896": 462.7,
-            "1024": 625.7
+            "256": 48.1,
+            "512": 138.0,
+            "640": 246.3,
+            "768": 348.8,
+            "896": 444.4,
+            "1024": 608.2
           },
           "levers": {
             "256": {
@@ -5936,16 +5913,15 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 3856,
+                "declined": 2256,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
                   "k_tiles=14:(14,14)": 572,
                   "k_tiles=14:(14,1)": 84,
-                  "k_tiles=10:(10,10)": 2400,
-                  "k_tiles=10:(10,1)": 800
+                  "k_tiles=10:(10,10)": 1600
                 },
-                "reason": "declines all 3856 calls on k_tiles=10:(10,10) x2400, k_tiles=10:(10,1) x800, k_tiles=14:(14,14) x572, k_tiles=14:(14,1) x84: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
+                "reason": "declines all 2256 calls on k_tiles=10:(10,10) x1600, k_tiles=14:(14,14) x572, k_tiles=14:(14,1) x84: scoped to kt 8 and 12, the single-block contractions verified bit-exact (`_PAIR_PROJ_MM_KT`). Mol-1's pair projections are c_z 448 and 320 (kt 14 and 10) plus the narrow-hidden kt 2, so it never serves on this model; where it reads 0/0 the projections took the L1-output leg that sits above it. A channel-width property, not a size band"
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
@@ -5960,7 +5936,7 @@
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 4420,
+                "served": 420,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "wrap"
@@ -6048,7 +6024,7 @@
               },
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
-                "served": 884,
+                "served": 84,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -6056,21 +6032,21 @@
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 884,
+                "declined": 84,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "mm_default_entry_k1a_only": 884
+                  "mm_default_entry_k1a_only": 84
                 },
-                "reason": "declines all 884 calls on mm_default_entry_k1a_only x884: c_z 448 has no swept `_MM_BLOCK` entry, only `_MM_DEFAULT`, and the tail refuses that by design: on opendde the same swap moved the digest and plDDT for a gain inside the A/A floor (tt_bio/triatt_qkv.py). Above 256 no call reaches the tail, as for protenix-v2"
+                "reason": "declines all 84 calls on mm_default_entry_k1a_only x84: c_z 448 has no swept `_MM_BLOCK` entry, only `_MM_DEFAULT`, and the tail refuses that by design: on opendde the same swap moved the digest and plDDT for a gain inside the A/A floor (tt_bio/triatt_qkv.py). Above 256 no call reaches the tail, as for protenix-v2"
               },
               "TRIATT_TAIL_OVER_L1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 884,
+                "declined": 84,
                 "frac": 0.0,
                 "how": "stats-shared",
-                "reason": "declines all 884 calls: shares TAIL_STATS with TRIATT_HEAD_MAJOR_TAIL, which declines at 256 because c_z 448 has only the `_MM_DEFAULT` block entry"
+                "reason": "declines all 84 calls: shares TAIL_STATS with TRIATT_HEAD_MAJOR_TAIL, which declines at 256 because c_z 448 has only the `_MM_DEFAULT` block entry"
               },
               "B2_BIAS_SLICE_HOIST": {
                 "resolved": "True",
@@ -7420,13 +7396,13 @@
               "TRANSITION_H_CHUNK": {
                 "resolved": "16",
                 "served": 0,
-                "declined": 6,
+                "declined": 2,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "ratio-shrunk": 6
+                  "ratio-shrunk": 2
                 },
-                "reason": "declines all 6 calls on ratio-shrunk x6: only the 4-D Transition calls outside Mol-1's pair transition (that runs pair_swiglu_ws, WS_NORMAL, tt_bio/protenix.py) reach this guard, and their width puts the L1 row budget at or under the base height of 16, so the raise does not apply. The base height is the shipped default; the raise was verified only for W <= 384 (TRANSITION_H_CHUNK_BIG_MAX_W)"
+                "reason": "declines all 2 calls on ratio-shrunk x2: only the 4-D Transition calls outside Mol-1's pair transition (that runs pair_swiglu_ws, WS_NORMAL, tt_bio/protenix.py) reach this guard, and their width puts the L1 row budget at or under the base height of 16, so the raise does not apply. The base height is the shipped default; the raise was verified only for W <= 384 (TRANSITION_H_CHUNK_BIG_MAX_W)"
               },
               "TRIATT_SDPA_HIFI": {
                 "resolved": "none",
@@ -7761,35 +7737,35 @@
           },
           "runtime_reps_s": {
             "256": [
-              53.9,
-              53.4,
-              53.0,
-              52.7,
-              48.8
+              45.6,
+              48.3,
+              48.1,
+              48.1,
+              48.5
             ],
             "512": [
-              140.0,
-              139.1,
-              143.3,
-              142.4,
-              142.4
+              138.0,
+              138.2,
+              138.3,
+              137.2,
+              137.7
             ],
             "640": [
-              250.8
+              246.3
             ],
             "768": [
-              357.6
+              348.8
             ],
             "896": [
-              462.7
+              444.4
             ],
             "1024": [
-              625.7
+              608.2
             ]
           },
           "aiclk": {
             "256": {
-              "card": "28",
+              "card": "7",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -7797,43 +7773,43 @@
                 1000,
                 1000,
                 1000,
+                1000
+              ],
+              "n": 64
+            },
+            "512": {
+              "card": "7",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000,
+                1000,
+                1000,
+                1000,
+                1000
+              ],
+              "n": 154
+            },
+            "640": {
+              "card": "7",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 52
+            },
+            "768": {
+              "card": "7",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
                 1000
               ],
               "n": 73
             },
-            "512": {
-              "card": "28",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                1000,
-                1000,
-                1000,
-                1000,
-                1000
-              ],
-              "n": 160
-            },
-            "640": {
-              "card": "28",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                1000
-              ],
-              "n": 53
-            },
-            "768": {
-              "card": "28",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                1000
-              ],
-              "n": 74
-            },
             "896": {
-              "card": "28",
+              "card": "7",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -7842,58 +7818,58 @@
               "n": 95
             },
             "1024": {
-              "card": "28",
+              "card": "7",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 128
+              "n": 124
             }
           },
           "load": {
             "256": {
-              "max": 0.14,
+              "max": 0.36,
               "rep_median": [
-                0.07,
-                0.06,
-                0.05,
-                0.04,
-                0.11
+                0.32,
+                0.21,
+                0.12,
+                0.08,
+                0.06
               ]
             },
             "512": {
-              "max": 0.21,
+              "max": 1.34,
               "rep_median": [
-                0.14,
-                0.19,
-                0.19,
-                0.18,
-                0.2
-              ]
-            },
-            "640": {
-              "max": 0.41,
-              "rep_median": [
+                0.59,
+                0.16,
+                0.36,
+                0.22,
                 0.38
               ]
             },
-            "768": {
-              "max": 0.12,
+            "640": {
+              "max": 0.07,
               "rep_median": [
                 0.06
+              ]
+            },
+            "768": {
+              "max": 0.31,
+              "rep_median": [
+                0.16
               ]
             },
             "896": {
-              "max": 0.15,
+              "max": 0.5,
               "rep_median": [
-                0.06
+                0.08
               ]
             },
             "1024": {
-              "max": 0.39,
+              "max": 0.29,
               "rep_median": [
-                0.08
+                0.24
               ]
             }
           },
@@ -7903,63 +7879,63 @@
               "steps": 6,
               "n_ca": 256,
               "clash_frac": 0.0078,
-              "chain_break_frac": 0.9961,
-              "ca_ca_median_A": 102.7216,
-              "radius_of_gyration_A": 91.107,
-              "plddt_mean": 0.761581,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 105.2346,
+              "radius_of_gyration_A": 93.923,
+              "plddt_mean": 0.782904,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 102.722 A outside [3.6, 4.0]",
-                "99.6% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 91.1 A outside [9.0, 45.2]"
+                "median CA-CA 105.235 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 93.9 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512_sample_0.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0039,
+              "clash_frac": 0.0117,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 102.5568,
-              "radius_of_gyration_A": 100.898,
-              "plddt_mean": 0.791848,
+              "ca_ca_median_A": 101.7653,
+              "radius_of_gyration_A": 100.363,
+              "plddt_mean": 0.788131,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 102.557 A outside [3.6, 4.0]",
+                "median CA-CA 101.765 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 100.9 A outside [11.8, 58.9]"
+                "radius of gyration 100.4 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640_sample_0.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0031,
+              "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 112.9925,
-              "radius_of_gyration_A": 109.206,
-              "plddt_mean": 0.793492,
+              "ca_ca_median_A": 111.5804,
+              "radius_of_gyration_A": 107.434,
+              "plddt_mean": 0.794586,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 112.992 A outside [3.6, 4.0]",
+                "median CA-CA 111.580 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 109.2 A outside [12.8, 64.1]"
+                "radius of gyration 107.4 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768_sample_0.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0091,
-              "chain_break_frac": 0.9987,
-              "ca_ca_median_A": 113.0264,
-              "radius_of_gyration_A": 99.824,
-              "plddt_mean": 0.776411,
+              "clash_frac": 0.013,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 112.0951,
+              "radius_of_gyration_A": 101.957,
+              "plddt_mean": 0.77359,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 113.026 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 99.8 A outside [13.7, 68.7]"
+                "median CA-CA 112.095 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 102.0 A outside [13.7, 68.7]"
               ]
             },
             "896": {
@@ -7968,12 +7944,12 @@
               "n_ca": 896,
               "clash_frac": 0.0112,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 105.43,
-              "radius_of_gyration_A": 109.776,
-              "plddt_mean": 0.768866,
+              "ca_ca_median_A": 104.622,
+              "radius_of_gyration_A": 109.758,
+              "plddt_mean": 0.751617,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 105.430 A outside [3.6, 4.0]",
+                "median CA-CA 104.622 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "radius of gyration 109.8 A outside [14.6, 72.8]"
               ]
@@ -7982,46 +7958,45 @@
               "file": "cdk2x2_1024_sample_0.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0215,
+              "clash_frac": 0.0137,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 104.0176,
-              "radius_of_gyration_A": 111.68,
-              "plddt_mean": 0.742387,
+              "ca_ca_median_A": 104.6243,
+              "radius_of_gyration_A": 113.331,
+              "plddt_mean": 0.758648,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 104.018 A outside [3.6, 4.0]",
+                "median CA-CA 104.624 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.1% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 111.7 A outside [15.3, 76.6]"
+                "radius of gyration 113.3 A outside [15.3, 76.6]"
               ]
             }
           },
           "refused": {
-            "1280": "'cdk2x2_1280.yaml' has 1280 residues, and mol1 is measured to handle at most 1024 residues on wormhole_b0 (measured with alignments up to 16384 rows) -- the largest size below the first measured failure. Models with a measured ceiling above 1280 on this hardware: boltz2, esmc-300m, esmc-600m, esmc-6b, esmfold2, esmfold2-fast, openbind, opendde, opendde-abag, openfold3, protenix-v1, protenix-v2, px",
+            "1280": "'cdk2x2_1280.yaml' has 1280 residues, and mol1 is measured to handle at most 1024 residues on wormhole_b0 (measured with alignments up to 16384 rows) -- the largest size below the first measured failure. Models with a measured ceiling above 1280 on this hardware: boltz2, esmc-300m, esmc-600m, esmc-6b, esmfold2, esmfold2-fast, openbind, opendde, opendde-abag, opendde-v2, openfold3, protenix-v1, pro",
             "1536": "'cdk2x2_1536.yaml' has 1536 residues, and mol1 is measured to handle at most 1024 residues on wormhole_b0 (measured with alignments up to 16384 rows) -- the largest size below the first measured failure. Models with a measured ceiling above 1536 on this hardware: boltz2, esmc-300m, esmc-600m, esmc-6b, esmfold2, esmfold2-fast, openbind, opendde, opendde-abag, openfold3, protenix-v1, protenix-v2, px"
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0127,
+          "sigma_runtime_512": 0.0032,
           "exponents": {
             "256->512": {
-              "k": 1.426,
+              "k": 1.521,
               "tol": 0.5
             },
             "512->768": {
-              "k": 2.271,
+              "k": 2.287,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.039,
-            "512": 0.0127
+            "256": 0.0251,
+            "512": 0.0032
           },
           "exponents_measured": {
-            "256->512": 1.426,
-            "512->640": 2.537,
-            "640->768": 1.946,
-            "768->896": 1.672,
-            "896->1024": 2.26
+            "256->512": 1.521,
+            "512->640": 2.596,
+            "640->768": 1.908,
+            "768->896": 1.571,
+            "896->1024": 2.35
           }
         }
       }
