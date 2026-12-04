@@ -5206,12 +5206,40 @@ def _rfd4_sampling(partial_fraction, partial_t_backbone, partial_t_latent, coupl
     return args if any(v not in (None, False) for v in args.values()) else {}
 
 
+def _load_rfd4_cond_values(spec: str | None) -> dict | None:
+    if not spec:
+        return None
+    import json as _json
+    import numpy as _np
+
+    s = spec.strip()
+    if s.startswith("{"):
+        val = _json.loads(s)
+        if not isinstance(val, dict):
+            raise click.UsageError("--cond-values JSON must be an object mapping channel/feature names to values")
+        return val
+    path = Path(s).expanduser()
+    if not path.is_file():
+        raise click.UsageError(f"--cond-values file not found: {path}")
+    if path.suffix == ".npz":
+        with _np.load(path, allow_pickle=False) as z:
+            return {k: z[k] for k in z.files}
+    if path.suffix == ".json":
+        val = _json.loads(path.read_text())
+        if not isinstance(val, dict):
+            raise click.UsageError(f"--cond-values JSON file {path} must contain an object")
+        return val
+    raise click.UsageError(f"--cond-values expects inline JSON or a .npz/.json file, got {path.name}")
+
+
 def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nsteps, seed,
                   spec_subset, annotated_cif: bool, validate: bool, fast: bool = False,
                   controller: str | None = None, run_id: str | None = None, owner: str | None = None,
                   sampling: dict | None = None, tsr_k: float | None = None,
                   save_trajectory_every: int = 0, shards: int | None = None,
-                  chips: int | None = None) -> None:
+                  chips: int | None = None,
+                  checkpoint: str | None = None, cond_spec: str | None = None,
+                  cond_values: str | None = None, no_ema: bool = False) -> None:
     """`tt-bio design --model rfd4`: a design spec to annotated-CIF designs.
 
     The host path is RFD4's own (tt_bio/_vendor/rfd4_prep): the spec is built into an
@@ -5237,6 +5265,10 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
         raise click.UsageError(
             "--lora is a local run: the adapter is not shipped to fleet workers. Merge it into a "
             "checkpoint the workers can load, or drop --controller.")
+    if controller and (checkpoint or cond_spec or cond_values):
+        raise click.UsageError(
+            "--checkpoint / --cond-spec / --cond-values are local runs: custom checkpoints are not "
+            "shipped to fleet workers. Drop --controller.")
     if controller:
         # The designs are split into one batched slice per card; the inputs are built here so a
         # worker needs no view of this filesystem (tt_bio/rfd4/fleet.py).
@@ -5260,11 +5292,22 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
     set_fast_mode(fast)   # the trunk picks its lever set (rfd4.trunk.FAST_LEVERS) when it is built
     click.echo(f"Designing {Path(inputs).name} × {num_designs} design(s) → {out_dir} (seed {seed})")
     try:
+        parsed_cond_values = _load_rfd4_cond_values(cond_values)
+        extra_ckpt = {}
+        if checkpoint is not None:
+            extra_ckpt["checkpoint"] = checkpoint
+            if no_ema:
+                extra_ckpt["use_ema"] = False
+        if cond_spec is not None:
+            extra_ckpt["conditioning"] = cond_spec
+        if parsed_cond_values is not None:
+            extra_ckpt["cond_values"] = parsed_cond_values
         written = rfd4.design(inputs, out_dir, num_designs=num_designs, backend=backend,
                               recipe=recipe, adapter=lora, tsr_k=tsr_k, nsteps=nsteps, seed=seed,
                               only=only, validate=validate, annotated_cif=annotated_cif,
                               sampling=sampling,
                               save_trajectory_every=save_trajectory_every,
+                              **extra_ckpt,
                               on_design=lambda example_id, tokens, cif: click.echo(
                                   f"  {example_id}: {tokens} tokens <- {cif}"),
                               on_write=lambda path: click.echo(f"    -> {path}"))
@@ -5307,10 +5350,11 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
                    "'0,1,2,3' (data-parallel, the same pattern `tt-bio predict` uses). "
                    "Default: every card on this machine, never more cards than designs.")
 # ---- rfd3-scoped options ----
-@click.option("--checkpoint", "checkpoint", default=None, metavar="DIR",
-              help="rfd3 only. Directory of extracted RFD3 device weights. Default: "
-                   "auto-download the checkpoint and extract it into --cache on first "
-                   "run (~2.5 GiB download).")
+@click.option("--checkpoint", "checkpoint", default=None, metavar="PATH",
+              help="rfd3 and rfd4. For rfd3: directory of extracted RFD3 device weights. "
+                   "For rfd4: trained checkpoint (.safetensors or Checkpointer directory "
+                   "written by `tt-bio train`) overlaid onto the base RFD4 weights with "
+                   "the frozen autoencoder.")
 @click.option("--golden_dir", "golden_dir", default=None, hidden=True)
 @click.option("--num_timesteps", default=4, show_default=True,
               help="rfd3 only. Diffusion denoising timesteps (low for a fast smoke; "
@@ -5395,6 +5439,16 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
               help="rfd4 only. Write every Nth step of each design's trajectory to "
                    "<out_dir>/<design>_trajectory.cif, CA only, one model per saved step. "
                    "0 writes none.")
+@click.option("--cond-spec", "cond_spec", default=None, metavar="MOD:FN",
+              help="rfd4 only. Custom conditioning registry factory 'module:callable' "
+                   "(e.g. tt_bio.train.conditioning:developability_channels) matching a "
+                   "conditioned training --checkpoint.")
+@click.option("--cond-values", "cond_values", default=None, metavar="PATH_OR_JSON",
+              help="rfd4 only. Custom conditioning values as a .npz/.json file or inline "
+                   "JSON object mapping channel/feature names to values.")
+@click.option("--no-ema", "no_ema", is_flag=True,
+              help="rfd4 only. Load raw master weights instead of EMA weights from a "
+                   "training --checkpoint.")
 @click.option("--host_threads", default=None, type=int,
               help="rfd3 only. Total host CPU threads this process may use, split across its "
                    "cards. Defaults to every core, which is right when this is the only tt-bio "
@@ -5455,6 +5509,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                spec_subset, from_pdb, batch_size, n_step, backend, recipe, lora, nsteps,
                annotated_cif, no_validate, tsr_k, partial_fraction, partial_t_backbone,
                partial_t_latent, couple_partial_t, inverse_folding, save_trajectory_every,
+               cond_spec, cond_values, no_ema,
                host_threads,
                protocol, steps, configs, budget, reuse, fast, diffusion_trace, debug, log,
                controller, run_id, owner, chips):
@@ -5549,7 +5604,9 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                            ("--partial_t_latent", "partial_t_latent"),
                            ("--couple_partial_t", "couple_partial_t"),
                            ("--inverse_folding", "inverse_folding"),
-                           ("--save_trajectory_every", "save_trajectory_every")):
+                           ("--save_trajectory_every", "save_trajectory_every"),
+                           ("--cond-spec", "cond_spec"), ("--cond-values", "cond_values"),
+                           ("--no-ema", "no_ema")):
             if _explicit(name):
                 click.secho(f"Note: --model boltzgen does not use {flag}; ignoring.", fg="yellow")
         argv = ["run", str(inputs)]
@@ -5612,7 +5669,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                            ("--config", "configs"), ("--budget", "budget"),
                            ("--reuse", "reuse"), ("--fast", "fast"),
                            ("--diffusion_trace", "diffusion_trace"), ("--debug", "debug"),
-                           ("--log", "log"), ("--checkpoint", "checkpoint"),
+                           ("--log", "log"),
                            ("--golden_dir", "golden_dir"), ("--num_timesteps", "num_timesteps"),
                            ("--partial_t", "partial_t"), ("--fp32_residual", "fp32_residual"),
                            ("--spec", "spec_subset"), ("--from_pdb", "from_pdb"),
@@ -5625,7 +5682,9 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                            ("--partial_t_latent", "partial_t_latent"),
                            ("--couple_partial_t", "couple_partial_t"),
                            ("--inverse_folding", "inverse_folding"),
-                           ("--save_trajectory_every", "save_trajectory_every")):
+                           ("--save_trajectory_every", "save_trajectory_every"),
+                           ("--cond-spec", "cond_spec"), ("--cond-values", "cond_values"),
+                           ("--no-ema", "no_ema")):
             if _explicit(name):
                 click.secho(f"Note: --model pxdesign does not use {flag}; ignoring.", fg="yellow")
         if controller:
@@ -5675,7 +5734,9 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                                               partial_t_latent, couple_partial_t,
                                               inverse_folding),
                       tsr_k=tsr_k, save_trajectory_every=save_trajectory_every,
-                      shards=len(cards) or None, chips=chips)
+                      shards=len(cards) or None, chips=chips,
+                      checkpoint=checkpoint, cond_spec=cond_spec,
+                      cond_values=cond_values, no_ema=no_ema)
         return
 
     # --model rfd3
@@ -5692,7 +5753,9 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                        ("--partial_t_latent", "partial_t_latent"),
                        ("--couple_partial_t", "couple_partial_t"),
                        ("--inverse_folding", "inverse_folding"),
-                       ("--save_trajectory_every", "save_trajectory_every")):
+                       ("--save_trajectory_every", "save_trajectory_every"),
+                       ("--cond-spec", "cond_spec"), ("--cond-values", "cond_values"),
+                       ("--no-ema", "no_ema")):
         if _explicit(name):
             click.secho(f"Note: --model rfd3 does not use {flag}; ignoring.", fg="yellow")
     if golden_dir is not None:
