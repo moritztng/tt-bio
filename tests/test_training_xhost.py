@@ -566,3 +566,46 @@ def test_validate_host_ring_timeout():
         validate_host_ring("127.0.0.1:29500,127.0.0.1:29501", 0, ring_timeout=0.0)
     with pytest.raises(click.UsageError):
         validate_host_ring(None, None, ring_timeout=300.0)
+
+
+@pytest.mark.parametrize("world", [2, 3, 4])
+def test_tcp_ring_striped_matches_single_stream_bit_exact(world):
+    """Multi-stream striped ring all-reduce is bit-identical to streams=1 across small & large sizes."""
+    from tt_bio.train.xhost import TcpRingAllReduce
+
+    rng = np.random.default_rng(700 + world)
+    # Mix sizes below and above _STRIPE_THRESHOLD_ELEMS (65536), including prime/non-divisible shapes.
+    shapes = [(17,), (65535,), (65537,), (world * 90001 + 3,)]
+    inputs = [[rng.standard_normal(sh, dtype=np.float32) for sh in shapes] for _ in range(world)]
+
+    def _run(streams: int):
+        ports = _free_ports(world)
+        hosts = [("127.0.0.1", p) for p in ports]
+        outs = [None] * world
+        errs = []
+
+        def worker(rank: int):
+            ring = TcpRingAllReduce(rank, hosts, timeout=15.0, connect_timeout=10.0, streams=streams)
+            try:
+                outs[rank] = [ring.allreduce_sum(a) for a in inputs[rank]]
+                ring.check_equal(b"consensus-digest")
+            except BaseException as e:
+                errs.append(e)
+            finally:
+                ring.close()
+
+        ts = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=30.0)
+            assert not t.is_alive()
+        assert not errs, f"errors for streams={streams}: {errs}"
+        return outs
+
+    ref = _run(streams=1)
+    striped = _run(streams=4)
+    for si in range(len(shapes)):
+        for r in range(world):
+            np.testing.assert_array_equal(striped[r][si], striped[0][si])
+            np.testing.assert_array_equal(striped[r][si], ref[0][si])
