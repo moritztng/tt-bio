@@ -24,6 +24,7 @@ __all__ = [
     "put_sharded_2d",
     "put_replicated",
     "read_sharded",
+    "read_sharded_rm",
     "read_rep0",
     "read_axis0_sum",
     "read_axis0_vectors",
@@ -248,16 +249,35 @@ def put_sharded_2d(
 
 def put_replicated(tensor, device, *, dtype=None, layout=None, memory_config=None):
     """Upload a host torch tensor replicated identically across every chip of ``device``."""
+    import torch
     import ttnn
 
+    w = mesh_world(device)
+    target_layout = ttnn.TILE_LAYOUT if layout is None else layout
     kw: dict[str, Any] = {
         "device": device,
-        "layout": ttnn.TILE_LAYOUT if layout is None else layout,
+        "layout": target_layout,
     }
     if dtype is not None:
         kw["dtype"] = dtype
     if memory_config is not None:
         kw["memory_config"] = memory_config
+    eff_f32 = (dtype == ttnn.float32) or (dtype is None and tensor.dtype == torch.float32)
+    eff_bf16 = (dtype == ttnn.bfloat16) or (dtype is None and tensor.dtype == torch.bfloat16)
+    card_tilize = (
+        w > 1
+        and target_layout == ttnn.TILE_LAYOUT
+        and hasattr(ttnn, "to_layout")
+        and tensor.ndim >= 2
+        and (eff_f32 or (eff_bf16 and int(tensor.shape[-1]) % 32 == 0))
+    )
+    if card_tilize:
+        kw["layout"] = ttnn.ROW_MAJOR_LAYOUT
+        rm = ttnn.from_torch(tensor.contiguous(), **kw)
+        out = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
+        if out is not rm:
+            ttnn.deallocate(rm)
+        return out
     return ttnn.from_torch(tensor.contiguous(), **kw)
 
 
@@ -269,6 +289,81 @@ def read_sharded(tt_tensor, device=None):
     if mesh_world(dev) > 1:
         return ttnn.to_torch(tt_tensor, mesh_composer=ttnn.ConcatMeshToTensor(dev, dim=0))
     return ttnn.to_torch(tt_tensor)
+
+
+def read_sharded_rm(tt_tensor, device=None, *, as_bf16: bool = False, out_buf=None):
+    """Untilize on-device (optionally casting to bfloat16) and bulk-DMA a sharded MeshDevice tensor.
+
+    Transfers exactly 1x bytes across all chips (zero axis-1 redundancy) and copies shards in
+    parallel into a reusable preallocated CPU torch tensor (zero page faults on steady-state steps)
+    whose buffer can be reduced in-place over TCP and re-uploaded via :func:`put_sharded` with
+    zero extra host copies.
+    """
+    import torch
+    import ttnn
+
+    dev = tt_tensor.device() if device is None else device
+    tmp_cast = None
+    tmp_rm = None
+    src = tt_tensor
+    try:
+        if as_bf16 and getattr(tt_tensor, "dtype", None) != ttnn.bfloat16:
+            tmp_cast = ttnn.typecast(tt_tensor, ttnn.bfloat16)
+            src = tmp_cast
+        if (
+            hasattr(ttnn, "to_layout")
+            and getattr(src, "layout", None) == ttnn.TILE_LAYOUT
+            and len(src.shape) >= 2
+        ):
+            tmp_rm = ttnn.to_layout(src, ttnn.ROW_MAJOR_LAYOUT)
+            if tmp_cast is not None and tmp_cast is not tt_tensor:
+                ttnn.deallocate(tmp_cast)
+                tmp_cast = None
+            src = tmp_rm
+        host_t = src.cpu() if hasattr(src, "cpu") else src
+    finally:
+        if tmp_rm is not None and tmp_rm is not tt_tensor:
+            ttnn.deallocate(tmp_rm)
+        if tmp_cast is not None and tmp_cast is not tt_tensor:
+            ttnn.deallocate(tmp_cast)
+    want_dtype = torch.bfloat16 if as_bf16 else torch.float32
+    w = mesh_world(dev)
+    if w > 1:
+        def _shard_to_torch(s):
+            if (
+                hasattr(s, "to_torch_with_padded_shape")
+                and getattr(s, "shape", None) == getattr(s, "padded_shape", None)
+            ):
+                t = s.to_torch_with_padded_shape()
+            else:
+                t = ttnn.to_torch(s)
+            return t if t.dtype == want_dtype else t.to(want_dtype)
+
+        shards = ttnn.get_device_tensors(host_t)
+        s0 = _shard_to_torch(shards[0])
+        d0 = int(s0.shape[0])
+        want_shape = (w * d0,) + tuple(int(d) for d in s0.shape[1:])
+        if (
+            out_buf is not None
+            and isinstance(out_buf, torch.Tensor)
+            and tuple(out_buf.shape) == want_shape
+            and out_buf.dtype == want_dtype
+            and out_buf.is_contiguous()
+        ):
+            out = out_buf
+        else:
+            out = torch.empty(want_shape, dtype=want_dtype)
+        out[:d0].copy_(s0)
+
+        def _copy_shard(i: int) -> None:
+            out[i * d0:(i + 1) * d0].copy_(_shard_to_torch(shards[i]))
+
+        list(_get_d2h_pool().map(_copy_shard, range(1, w)))
+        return out
+    t = ttnn.to_torch(host_t)
+    if t.dtype != want_dtype:
+        t = t.to(want_dtype)
+    return t.contiguous()
 
 
 def read_rep0(tt_tensor, device=None):
@@ -326,7 +421,7 @@ def _get_d2h_pool():
     global _D2H_POOL
     if _D2H_POOL is None:
         import concurrent.futures
-        _D2H_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="d2h")
+        _D2H_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="d2h")
     return _D2H_POOL
 
 
