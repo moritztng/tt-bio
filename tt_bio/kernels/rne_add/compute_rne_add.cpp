@@ -68,6 +68,38 @@
 
 #include "../common/rne_bf16.hpp"
 
+#ifdef TRISC_MATH
+namespace ckernel {
+namespace sfpu {
+
+// Fused exact fp32 add + exact RNE bf16 rounding in a single SFPU pass.
+// Reads DST[0] (a) and DST[1] (b), computes exact fp32 s = a + b:
+//   - WRITE_F32_COPY=true (DUAL): stores fp32 s in DST[0] and RNE-rounded bf16(s) in DST[1].
+//   - WRITE_F32_COPY=false (rne_add / round_add): stores RNE-rounded bf16(s) in DST[0].
+// Uses only 2 DEST slots per tile and eliminates the duplicate add_binary_tile + separate RNE pass.
+template <bool WRITE_F32_COPY, int ITERATIONS = 8>
+inline void add_rne_bf16_fused() {
+    constexpr std::uint32_t dst_tile_size_sfpi = 32;
+#pragma GCC unroll 0
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat a = sfpi::dst_reg[0];
+        sfpi::vFloat b = sfpi::dst_reg[dst_tile_size_sfpi];
+        sfpi::vFloat s = a + b;
+        if constexpr (WRITE_F32_COPY) {
+            sfpi::dst_reg[0] = s;
+        }
+        sfpi::vInt v = sfpi::reinterpret<sfpi::vInt>(s);
+        sfpi::vInt lsb = (v >> 16) & 1;
+        v = v + 0x7fff + lsb;
+        sfpi::dst_reg[WRITE_F32_COPY ? dst_tile_size_sfpi : 0] = v & static_cast<int>(0xFFFF0000);
+        sfpi::dst_reg++;
+    }
+}
+
+}  // namespace sfpu
+}  // namespace ckernel
+#endif
+
 static_assert(DST_ACCUM_MODE == 1, "rne_add needs a 32-bit DEST (fp32_dest_acc_en)");
 
 void kernel_main() {
@@ -116,14 +148,15 @@ void kernel_main() {
     }
 
     // The SFPU add holds both operands in DEST, so it costs two slots a tile where the FPU add
-    // costs one. A 32-bit DEST is four tiles deep, which is where the host's GRAN cap comes from.
-    constexpr uint32_t SLOTS = (MASKED || DUAL) ? 3 : (ADD_MODE == 1) ? 2 : 1;
+    // costs one. Fused DUAL uses only 2 slots (DST[0]=fp32 sum, DST[1]=RNE bf16 sum).
+    constexpr uint32_t SLOTS = MASKED ? 3 : (ADD_MODE == 1) ? 2 : 1;
 
     binary_op_init_common(cb_a, cb_b, cb_out);
     if constexpr (MASKED) {
         cb_wait_front(cb_m, MT);
     }
 
+    bool flip = false;
     for (uint32_t i = 0; i < num_tiles; i += GRAN) {
         const uint32_t n = (num_tiles - i < GRAN) ? (num_tiles - i) : GRAN;
 
@@ -153,57 +186,91 @@ void kernel_main() {
                 add_binary_tile_init();
                 add_binary_tile(s0, s0 + 1, s0);
             }
-        } else if constexpr (DUAL) {
-            for (uint32_t j = 0; j < n; ++j) {
-                const uint32_t s0 = SLOTS * j;
-                copy_tile_to_dst_init_short_with_dt(cb_b, cb_a);
-                copy_tile(cb_a, j, s0);
-                copy_tile_to_dst_init_short_with_dt(cb_a, cb_b);
-                copy_tile(cb_b, j, s0 + 1);
-                add_binary_tile_init();
-                add_binary_tile(s0, s0 + 1, s0 + 2);  // the float32 result
-                add_binary_tile(s0, s0 + 1, s0);      // the same sum, rounded below
+            if constexpr (ROUND_MODE == 1) {
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
+                for (uint32_t j = 0; j < n; ++j) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
+                        ckernel::sfpu::rne_bf16_in_place<false>, SLOTS * j,
+                        static_cast<int>(VectorMode::RC))));
+                }
             }
         } else if constexpr (ADD_MODE == 1) {
-            for (uint32_t j = 0; j < n; ++j) {
-                // `_with_dt` reconfigures the unpacker only when the two CBs differ in format,
-                // which is `widen_add`'s float32 accumulator beside a bfloat16 contribution.
-                // For rne_add both are bfloat16 and the reconfig is a compare.
-                copy_tile_to_dst_init_short_with_dt(cb_b, cb_a);
-                copy_tile(cb_a, j, SLOTS * j);
+            // Batch all n tiles per CB and alternate CB order across iterations to halve
+            // unpacker data-format reconfigs when cb_a and cb_b differ in dtype.
+            if (!flip) {
+                copy_tile_to_dst_init_short(cb_a);
+                for (uint32_t j = 0; j < n; ++j) {
+                    copy_tile(cb_a, j, SLOTS * j);
+                }
                 copy_tile_to_dst_init_short_with_dt(cb_a, cb_b);
-                copy_tile(cb_b, j, SLOTS * j + 1);
+                for (uint32_t j = 0; j < n; ++j) {
+                    copy_tile(cb_b, j, SLOTS * j + 1);
+                }
+            } else {
+                copy_tile_to_dst_init_short(cb_b);
+                for (uint32_t j = 0; j < n; ++j) {
+                    copy_tile(cb_b, j, SLOTS * j + 1);
+                }
+                copy_tile_to_dst_init_short_with_dt(cb_b, cb_a);
+                for (uint32_t j = 0; j < n; ++j) {
+                    copy_tile(cb_a, j, SLOTS * j);
+                }
+            }
+            if constexpr (DUAL) {
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
+                for (uint32_t j = 0; j < n; ++j) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
+                        ckernel::sfpu::add_rne_bf16_fused<true>, SLOTS * j,
+                        static_cast<int>(VectorMode::RC))));
+                }
+            } else if constexpr (ROUND_MODE == 1) {
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
+                for (uint32_t j = 0; j < n; ++j) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
+                        ckernel::sfpu::add_rne_bf16_fused<false>, SLOTS * j,
+                        static_cast<int>(VectorMode::RC))));
+                }
+            } else {
                 add_binary_tile_init();
-                add_binary_tile(SLOTS * j, SLOTS * j + 1, SLOTS * j);
+                for (uint32_t j = 0; j < n; ++j) {
+                    add_binary_tile(SLOTS * j, SLOTS * j + 1, SLOTS * j);
+                }
             }
         } else {
             add_tiles_init(cb_a, cb_b);
             for (uint32_t j = 0; j < n; ++j) {
                 add_tiles(cb_a, cb_b, j, j, j);
             }
-        }
-        if constexpr (ROUND_MODE == 1) {
-            // `SfpuType::bitwise_and` only selects the generic SFPU init -- there is no callback
-            // and no parameter, and the functor below is the whole op.
-            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
-            for (uint32_t j = 0; j < n; ++j) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
-                    ckernel::sfpu::rne_bf16_in_place<false>, SLOTS * j,
-                    static_cast<int>(VectorMode::RC))));
+            if constexpr (ROUND_MODE == 1) {
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
+                for (uint32_t j = 0; j < n; ++j) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
+                        ckernel::sfpu::rne_bf16_in_place<false>, SLOTS * j,
+                        static_cast<int>(VectorMode::RC))));
+                }
             }
         }
         tile_regs_commit();
 
         tile_regs_wait();
         if constexpr (DUAL) {
-            for (uint32_t j = 0; j < n; ++j) {
-                pack_tile(SLOTS * j + 2, cb_out);
+            if (!flip) {
+                for (uint32_t j = 0; j < n; ++j) {
+                    pack_tile(SLOTS * j, cb_out);
+                }
+                pack_reconfig_data_format(cb_out, cb_out16);
+                for (uint32_t j = 0; j < n; ++j) {
+                    pack_tile(SLOTS * j + 1, cb_out16);
+                }
+            } else {
+                for (uint32_t j = 0; j < n; ++j) {
+                    pack_tile(SLOTS * j + 1, cb_out16);
+                }
+                pack_reconfig_data_format(cb_out16, cb_out);
+                for (uint32_t j = 0; j < n; ++j) {
+                    pack_tile(SLOTS * j, cb_out);
+                }
             }
-            pack_reconfig_data_format(cb_out, cb_out16);
-            for (uint32_t j = 0; j < n; ++j) {
-                pack_tile(SLOTS * j, cb_out16);
-            }
-            pack_reconfig_data_format(cb_out16, cb_out);
         } else {
             for (uint32_t j = 0; j < n; ++j) {
                 pack_tile(SLOTS * j, cb_out);
@@ -217,6 +284,7 @@ void kernel_main() {
         if constexpr (DUAL) {
             cb_push_back(cb_out16, n);
         }
+        flip = !flip;
     }
     if constexpr (MASKED) {
         cb_pop_front(cb_m, MT);
