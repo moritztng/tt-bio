@@ -171,7 +171,27 @@ def _with_fidelity(ckc, fidelity: str | None, *, fp32_acc: bool | None = None, a
     )
 
 
-class AdaptiveNorm(Module):
+class _SeqLinMixin:
+    """Routes eligible 3D token-sequence linears through BH 12x10 `seq_mm` (fwd/dX/dW+db)."""
+
+    def _lin(self, x, w, bias=None, dtype=None, **kw):
+        from . import trunk_bias_fused as _tbf
+        if _tbf.SEQ_MM_FUSED:
+            out = _tbf.seq_linear(
+                x,
+                w,
+                bias=bias,
+                dtype=dtype,
+                activation=kw.get("activation"),
+                memory_config=kw.get("memory_config"),
+                compute_kernel_config=kw.get("compute_kernel_config", self.compute_kernel_config),
+            )
+            if out is not None:
+                return out
+        return super()._lin(x, w, bias=bias, dtype=dtype, **kw)
+
+
+class AdaptiveNorm(_SeqLinMixin, Module):
     """`AdaptiveLayerNorm`: norm(x) * sigmoid(W_g norm_c(c) + b_g) + W_b norm_c(c), then mask.
 
     `self.norm` has no elementwise weight; `norm_cond` does, and it is folded into both
@@ -293,7 +313,7 @@ class AdaptiveNorm(Module):
         return _mul_mask(out, mask)
 
 
-class AdaptiveScale(Module):
+class AdaptiveScale(_SeqLinMixin, Module):
     """`AdaptiveOutputScale`: x * sigmoid(W c + b) * mask. The bias trains to -2, so this gates
     a freshly initialised block almost shut; at inference it is an ordinary per-channel gate. The
     sigmoid runs in the matmul's epilogue."""
@@ -337,7 +357,7 @@ def _token_weights(mod):
     return ttnn.bfloat8_b, w8
 
 
-class Transition(Module):
+class Transition(_SeqLinMixin, Module):
     """`Transition` with `layer_norm=False`: linear_out(silu(gates) * x), where x and gates
     are the two halves of one [dim -> 2 * dim_inner] projection. Upstream masks the output; here
     the adaptive scale after it does, which multiplies by the same 0/1 mask.
@@ -410,7 +430,7 @@ def pair_biases(zb, w, mask_scaled, ckc, dtype):
     return out
 
 
-class PairBiasAttention(Module):
+class PairBiasAttention(_SeqLinMixin, Module):
     """`PairBiasAttention`: RMSNorm, packed QKV with bias, optional QK norm over the packed head
     axis, pair-bias from RMSNorm(z), sigmoid gate, output projection.
 
@@ -1353,14 +1373,19 @@ class Trunk(Module):
     def _group_biases(self, k, zb, mask_scaled):
         """The pre-scaled [b, heads, n, n] pair bias of every block in `bias_groups[k]`."""
         g = self.bias_groups[k]
+        fid = self.compute_kernel_config.math_fidelity
+        if not ops.taping() and mask_scaled is None and self._bias_fused(k, zb, mask_scaled):
+            return dit_pair_bias.rms_pair_bias(zb, self.bias_wts[k], EPS, self.n_heads, n_out=len(g),
+                                               fidelity=fid)
         from . import trunk_bias_fused as _tbf
         if _tbf.GB_FUSED and getattr(self, "bias_ws", None) is not None and (BIAS_RMS_TAPED or not ops.taping()):
-            out = _tbf.group_biases(zb, self.bias_ws[k], self.n_heads, len(g), EPS, mask_scaled=mask_scaled)
+            out = _tbf.group_biases(zb, self.bias_ws[k], self.n_heads, len(g), EPS,
+                                    mask_scaled=mask_scaled, fidelity=fid)
             if out is not None:
                 return out
         if self._bias_fused(k, zb, mask_scaled):
             out = dit_pair_bias.rms_pair_bias(zb, self.bias_wts[k], EPS, self.n_heads, n_out=len(g),
-                                              fidelity=self.compute_kernel_config.math_fidelity)
+                                              fidelity=fid)
             return out if mask_scaled is None else self._masked(out, mask_scaled)
         if (BIAS_RMS_TAPED and ops.taping() and self.bias_wts is not None
                 and (mask_scaled is None or lever("mask_at_mix"))):

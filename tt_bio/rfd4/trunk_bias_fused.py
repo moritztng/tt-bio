@@ -17,7 +17,7 @@ except Exception:  # pragma: no cover - CPU-only unit test environments
 from ..envflags import env_flag
 
 #: Per-lever switches:
-#:   MRES_FUSED, GB_FUSED: ON by default (5/5 bit-exact loss + 0/558 < 0.995 on canonical RLT-1 grad-dump).
+#:   MRES_FUSED, GB_FUSED, SEQ_MM_FUSED: ON by default (verified bit-exact / PCC>=0.99999 vs fp64).
 #:   OPM_FUSED: opt-in via TT_BIO_RFD4_OPM_FUSED=1 (standalone bit-exact fwd, but RLT1_SINGLE_EX=15 shows
 #:              multi-mode step-1 loss drift under pair checkpointing; disabled by default for determinism).
 #:   ADALN_PACKED_FUSED: opt-in via TT_BIO_RFD4_ADALN_PACKED_FUSED=1 (uses exact fp32 sigmoid; untaped
@@ -25,6 +25,7 @@ from ..envflags import env_flag
 MRES_FUSED = env_flag("TT_BIO_RFD4_MRES_FUSED", True)
 OPM_FUSED = env_flag("TT_BIO_RFD4_OPM_FUSED", False)
 GB_FUSED = env_flag("TT_BIO_RFD4_GB_FUSED", True)
+SEQ_MM_FUSED = env_flag("TT_BIO_RFD4_SEQ_MM_FUSED", True)
 ADALN_PACKED_FUSED = env_flag("TT_BIO_RFD4_ADALN_PACKED_FUSED", False)
 
 _KDIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_trunk_bias"
@@ -1168,7 +1169,7 @@ def _build_gb_fwd_prog(
 
     cbs = [
         _cb_desc(0, kt, bf_dt, bf_tb, crs),          # cb_w_raw
-        _cb_desc(1, 4 * kt, bf_dt, bf_tb, crs),      # cb_z (double-buffered ROWS=2)
+        _cb_desc(1, 8 * kt, bf_dt, bf_tb, crs),      # cb_z (4-step deep pipeline, ROWS=2)
         _cb_desc(2, 1, bf_dt, bf_tb, crs),           # cb_one
         _cb_desc(3, 32, bf_dt, bf_tb, crs),          # cb_rm (pack_untilize)
         _cb_desc(4, 2 * kt, bf_dt, bf_tb, crs),      # cb_sq
@@ -1367,9 +1368,9 @@ def _build_gb_bw_prog(
 
     cbs = [
         _cb_desc(0, kt, bf_dt, bf_tb, crs),           # cb_w
-        _cb_desc(1, 2 * kt, bf_dt, bf_tb, crs),       # cb_z
+        _cb_desc(1, 4 * kt, bf_dt, bf_tb, crs),       # cb_z (4-row deep stream)
         _cb_desc(2, 1, bf_dt, bf_tb, crs),            # cb_one
-        _cb_desc(3, 2, bf_dt, bf_tb, crs),            # cb_ghj
+        _cb_desc(3, 4, bf_dt, bf_tb, crs),            # cb_ghj (4-row deep stream)
         _cb_desc(4, h_tot, bf_dt, bf_tb, crs),        # cb_gbuf (reader scratch)
         _cb_desc(6, kt, bf_dt, bf_tb, crs),           # cb_sq
         _cb_desc(7, 1, fp_dt, fp_tb, crs),            # cb_r
@@ -1383,7 +1384,7 @@ def _build_gb_bw_prog(
             _cb_desc(9, 1, fp_dt, fp_tb, crs),        # cb_gr_f32
             _cb_desc(12, 2, bf_dt, bf_tb, crs),       # cb_gp_hl
             _cb_desc(13, 1, fp_dt, fp_tb, crs),       # cb_beta
-            _cb_desc(16, 2 * kt, bf_dt, bf_tb, crs),  # cb_dz
+            _cb_desc(16, 4 * kt, bf_dt, bf_tb, crs),  # cb_dz (4-row deep stream)
         ])
         fp32_cbs.update({8, 9, 13})
     if need_dw:
@@ -1538,6 +1539,7 @@ def group_biases(
     mask_scaled=None,
     *,
     split_r: int = 8,
+    fidelity=None,
 ):
     """Taped/untaped single-pass RMSNorm + narrow bias projection + permute + optional mask_scaled.
 
@@ -1550,7 +1552,7 @@ def group_biases(
     if not ops.taping():
         if not can_fuse_gb_fwd(zb, w, n_heads, n_out, mask_scaled):
             return None
-        return group_biases_fwd(zb, w, eps, n_heads, n_out=n_out, mask_scaled=mask_scaled)
+        return group_biases_fwd(zb, w, eps, n_heads, n_out=n_out, mask_scaled=mask_scaled, fidelity=fidelity)
 
     from .. import autograd as ag, lnbw as _lnbw
 
@@ -1563,7 +1565,7 @@ def group_biases(
         return None
 
     with ops.suspend_tape():
-        outs_v = group_biases_fwd(zb_v, w_v, eps, n_heads, n_out=n_out, mask_scaled=ms_v)
+        outs_v = group_biases_fwd(zb_v, w_v, eps, n_heads, n_out=n_out, mask_scaled=ms_v, fidelity=fidelity)
 
     if not ag.is_grad_enabled() or not (zb_t.requires_grad or w_t.requires_grad):
         return [ag.Tensor(o, requires_grad=False) for o in outs_v]
@@ -2072,4 +2074,134 @@ def rms_adaln_packed(
         return bw
 
     return ag._tape(y_v, parents, make, reads=reads)
+
+
+# ---------------------------------------------------------------------------
+# 5. Sequence-Token Linear Wrapper (delegating to `tt_bio.rfd4.seq_mm` BH 12x10)
+# ---------------------------------------------------------------------------
+
+
+def seq_linear(
+    x,
+    w,
+    bias=None,
+    *,
+    dtype=None,
+    activation=None,
+    memory_config=None,
+    compute_kernel_config=None,
+):
+    """Taped/untaped BH 12x10 sequence linear (`seq_mm_fwd` + `seq_mm_dx` + `seq_mm_dw` (+ fused `db`)).
+
+    Returns ``None`` when ineligible so the caller falls back to `Module._lin`.
+    """
+    if not SEQ_MM_FUSED or activation is not None or memory_config is not None or _exact_fp32_active():
+        return None
+    if ttnn is None:
+        return None
+    if dtype is not None and dtype != ttnn.bfloat16:
+        return None
+
+    from .. import ops
+    from . import seq_mm as _seq_mm
+
+    if not _seq_mm.SEQ_MM_ENABLED:
+        return None
+
+    if not ops.taping():
+        if not _seq_mm.eligible(x, w, op="fwd"):
+            return None
+        if bias is not None and bias.dtype != ttnn.bfloat16:
+            return None
+        return _seq_mm.seq_mm_fwd(
+            x,
+            w,
+            bias=bias,
+            compute_kernel_config=compute_kernel_config,
+            dtype=dtype,
+        )
+
+    from .. import autograd as ag
+
+    tx, tw = ag._wrap(x), ag._wrap(w)
+    tb = ag._wrap(bias) if bias is not None else None
+    xv, wv = tx.value, tw.value
+    bv = tb.value if tb is not None else None
+    if not _seq_mm.eligible(xv, wv, op="fwd"):
+        return None
+    if bv is not None and bv.dtype != ttnn.bfloat16:
+        return None
+
+    with ops.suspend_tape():
+        out_v = _seq_mm.seq_mm_fwd(
+            xv,
+            wv,
+            bias=bv,
+            compute_kernel_config=compute_kernel_config,
+            dtype=dtype,
+        )
+
+    needs_grad = tx.requires_grad or tw.requires_grad or (tb is not None and tb.requires_grad)
+    if not ag.is_grad_enabled() or not needs_grad:
+        return ag.Tensor(out_v, requires_grad=False)
+
+    bwcfg = ag.bw_matmul_config(xv, wv)
+    parents = [t for t in (tx, tw, tb) if t is not None]
+    xshape, wshape = xv.shape, wv.shape
+
+    def make():
+        def bw(g):
+            if tx.requires_grad:
+                if _seq_mm.eligible(g, tw.value, op="dx"):
+                    dx = _seq_mm.seq_mm_dx(
+                        g,
+                        tw.value,
+                        compute_kernel_config=bwcfg,
+                        dtype=(tx.value.dtype if tx.value.dtype == ttnn.bfloat16 else None),
+                    )
+                else:
+                    dx = ag._via2d(
+                        g,
+                        lambda v: ag._matmul(v, tw.value, transpose_b=True, compute_kernel_config=bwcfg),
+                    )
+                tx.add_grad(ag._reduce_to(dx, xshape))
+
+            need_db = tb is not None and tb.requires_grad
+            if tw.requires_grad:
+                if need_db and _seq_mm.eligible(tx.value, g, op="dw", return_db=True):
+                    dw, db = _seq_mm.seq_mm_dw(
+                        tx.value,
+                        g,
+                        compute_kernel_config=bwcfg,
+                        return_db=True,
+                        bias_shape=tb.value.shape,
+                    )
+                    tw.add_grad(ag._reduce_to(dw, wshape))
+                    tb.add_grad(db)
+                elif _seq_mm.eligible(tx.value, g, op="dw", return_db=False):
+                    dw = _seq_mm.seq_mm_dw(
+                        tx.value,
+                        g,
+                        compute_kernel_config=bwcfg,
+                        return_db=False,
+                    )
+                    tw.add_grad(ag._reduce_to(dw, wshape))
+                    if need_db:
+                        tb.add_grad(ag._sum_leading(g, tb.value.shape))
+                else:
+                    xf, gf = ag._flat2d(tx.value), ag._flat2d(g)
+                    tw.add_grad(
+                        ag._reduce_to(
+                            ag._matmul(xf, gf, transpose_a=True, compute_kernel_config=bwcfg, dtype=ttnn.float32),
+                            wshape,
+                        )
+                    )
+                    if need_db:
+                        tb.add_grad(ag._sum_leading(g, tb.value.shape))
+            elif need_db:
+                tb.add_grad(ag._sum_leading(g, tb.value.shape))
+
+        return bw
+
+    return ag._tape(out_v, parents, make, reads=ag._cross_reads(tx, tw))
 
