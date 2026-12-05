@@ -2569,6 +2569,20 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 ctx["z_out"] = None
                 ag.release_pins()
                 _gc.collect()
+                if not spmd_tracer._hole_ready:
+                    from .spmd_trace import (
+                        compact_high_dram_dict as _compact_dram_dict,
+                        compact_high_dram_tensor as _compact_dram_tensor,
+                        dram_compact_threshold_bytes as _dram_compact_thr,
+                    )
+                    _thr = _dram_compact_thr(dev)
+                    s_out_ref = _compact_dram_tensor(dev, s_out_ref, threshold=_thr)
+                    ds_out = _compact_dram_tensor(dev, ds_out, threshold=_thr)
+                    d_z_in = _compact_dram_tensor(dev, d_z_in, threshold=_thr)
+                    d_s_i = _compact_dram_tensor(dev, d_s_i, threshold=_thr)
+                    d_c = [_compact_dram_tensor(dev, _dc_i, threshold=_thr) for _dc_i in d_c]
+                    _compact_dram_dict(dev, head_grads, threshold=_thr)
+                    _compact_dram_dict(dev, trunk_grads, threshold=_thr)
                 spmd_tracer.capture_win_pair(
                     ctx["win_key"],
                     levers=levers,
@@ -3136,6 +3150,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             # Clone trace-owned buffers so the next micro-step replay cannot overwrite them.
                             acc_dev_grads[k_g] = ttnn.clone(v_g) if k_g in free_skip_m else v_g
                     del s_m, z_m
+                    if (
+                        spmd_tracer is not None
+                        and spmd_tracer.enabled
+                        and not spmd_tracer._hole_ready
+                        and acc_dev_grads
+                    ):
+                        from .spmd_trace import compact_high_dram_dict as _compact_dram_dict
+                        _compact_dram_dict(dev, acc_dev_grads)
                 if a.phase_timing:
                     ttnn.synchronize_device(dev)
                 t1 = t0 + fwd_acc_s
