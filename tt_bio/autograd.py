@@ -1194,6 +1194,7 @@ def _matmul(a, b, **kw):
         if out is not None:
             return out
     kw = _mm_layout.plan(a, b, kw)
+    added_core_grid = False
     if (MM_SMALL_CORE_GRID and "program_config" not in kw and "core_grid" not in kw
             and len(a.shape) == 2 and len(b.shape) == 2
             and a.layout == ttnn.TILE_LAYOUT and b.layout == ttnn.TILE_LAYOUT
@@ -1204,6 +1205,7 @@ def _matmul(a, b, **kw):
         N = int(b.shape[0] if tb else b.shape[1])
         if M <= 4096 and N <= 4096 and K >= 256 and N >= 256:
             kw = {**kw, "core_grid": _mm_core_grid(a.device())}
+            added_core_grid = True
     if not kw.get("transpose_a") or a.dtype == b.dtype:
         return _split_k(a, b, kw) or ttnn.matmul(a, b, **kw)
     if {a.dtype, b.dtype} == {ttnn.bfloat8_b, ttnn.bfloat16}:
@@ -1217,7 +1219,11 @@ def _matmul(a, b, **kw):
         if b.dtype != ttnn.bfloat8_b:
             b = ttnn.typecast(b, ttnn.bfloat8_b)
             tmp.append(b)
+        if added_core_grid:
+            kw = {k: v for k, v in kw.items() if k != "core_grid"}
         kw = _mm_layout.plan(a, b, kw)
+        if added_core_grid and "program_config" not in kw and "core_grid" not in kw:
+            kw = {**kw, "core_grid": _mm_core_grid(a.device())}
         out = _split_k(a, b, kw) or ttnn.matmul(a, b, **kw)
         for t in tmp:
             ttnn.deallocate(t)
