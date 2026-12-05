@@ -1362,15 +1362,33 @@ def _mmvjp_config(M: int, K: int, N: int, table: dict, device, *, fill_small: bo
 
 
 def _mmvjp_dx(v, w, cfg, pre=False):
-    """dX = v @ w^T on minimal_matmul with w^T materialised (weight-sized), or None. `pre`: the forward was
-    a @ w^T, so dX = v @ w and w is already in the layout minimal_matmul wants."""
+    """dX = v @ w^T via `pair_wres_mm` (hardware transpose_b, zero transpose op) or minimal_matmul.
+
+    `pre`: the forward was a @ w^T, so dX = v @ w and w is already in the layout minimal_matmul wants."""
     if not MMVJP_MIN:
         return None
+    if not MMVJP_BROKEN:
+        from . import pair_mm as _pair_mm
+        out = _pair_mm.wres_matmul(
+            v, w, compute_kernel_config=cfg, dtype=v.dtype, transpose_b=(not pre),
+        )
+        if out is not None:
+            MMVJP_STATS["dx"] += 1
+            return out
     if not ((_mmvjp_ok(v, w) and int(v.shape[0]) >= MMVJP_MIN_ROWS) or _mmvjp_dx_narrow_ok(v, w, pre)):
         MMVJP_STATS["declined"] += 1
         return None
     wt = w if (pre or (MMVJP_BROKEN and int(w.shape[0]) == int(w.shape[1]))) else ttnn.transpose(w, -2, -1)
     mcfg = _mmvjp_config(int(v.shape[0]), int(v.shape[1]), int(wt.shape[1]), MMVJP_DX_CFG, v.device())
+    if (mcfg is None and int(v.shape[0]) >= 65536 and int(v.shape[1]) == 1408 and int(wt.shape[1]) == 384
+            and v.dtype == ttnn.bfloat16 and wt.dtype == ttnn.bfloat16
+            and cfg is not None and getattr(cfg, "math_fidelity", None) == ttnn.MathFidelity.HiFi2):
+        g = v.device().compute_with_storage_grid_size()
+        if int(g.x) >= 12 and int(g.y) >= 10:
+            mcfg = ttnn.MinimalMatmulConfig(
+                M_block_size=8, K_block_size=22, N_block_size=2,
+                subblock_h=2, subblock_w=2, compute_with_storage_grid_size=g,
+            )
     kw = {"config": mcfg} if mcfg is not None else {}
     try:
         out = ttnn.experimental.minimal_matmul(v, wt, compute_kernel_config=cfg, dtype=v.dtype, **kw)
@@ -1388,11 +1406,14 @@ def _mmvjp_xt_cached(x) -> bool:
 
 
 def _mmvjp_dw(x, g, cfg):
-    """dW = x^T @ g (fp32 out) on minimal_matmul with x^T materialised, or None.
+    """dW = x^T @ g (fp32 out) on split-K / swapped DW_2D / minimal_matmul, or None.
 
-    When `mm_layout.DW_2D` is armed and eligible, returns None so the caller routes straight to
-    `ttnn.matmul` with the 2D multicast program_config (zero transpose, zero extra DRAM, 42-62 TF/s,
-    equal or tighter float64 rel_L2)."""
+    Tries `mm_layout.dw_matmul` first (custom split-K 2D-multicast for mixed b8/bf16 and
+    tall-M/wide-N Blackhole shapes, plus symmetric swapped DW_2D for `Mt > Nt` and narrow
+    `PairBias`), then returns None when `mm_layout.DW_2D` will serve `ttnn.matmul` directly."""
+    out = _mm_layout.dw_matmul(x, g, compute_kernel_config=cfg)
+    if out is not None:
+        return out
     if not MMVJP_MIN:
         return None
     if _mm_layout.dw_2d_eligible(x, g, dtype=ttnn.float32):
