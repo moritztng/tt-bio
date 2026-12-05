@@ -84,7 +84,7 @@ _BLOCK_B8 = {
 _BLOCK_SWEEP = {
     (12, 24, False, True, True): (8, 4, 3, 4, 1, 11, 10),
     (12, 24, False, False, True): (16, 4, 4, 2, 2, 12, 10),
-    (12, 24, False, False, False): (8, 4, 4, 1, 4, 12, 10),
+    (12, 24, False, False, False): (8, 4, 4, 1, 4, 11, 10),
     (24, 12, True, False, True): (16, 8, 4, 1, 4, 11, 10),
     (24, 12, False, False, True): (16, 8, 4, 1, 4, 12, 10),
     (24, 12, False, False, False): (16, 6, 3, 4, 1, 12, 10),
@@ -1228,7 +1228,7 @@ def pair_ln_res_bw(
 # 4. Drop-in taped & untaped `pair_transition_fused(...)`
 # ---------------------------------------------------------------------------
 
-def _mm_config(x, w, *, out_dtype=None, ckc=None):
+def _mm_config(x, w, *, out_dtype=None, ckc=None, has_act: bool = False):
     """Return a `MinimalMatmulConfig` for `x @ w` if eligible, else `None`."""
     if ttnn is None:
         return None
@@ -1255,6 +1255,8 @@ def _mm_config(x, w, *, out_dtype=None, ckc=None):
     cap_gx = cap_gy = None
     if swept is not None:
         Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = swept
+        if has_act and (kt, nt, x_b8, out_b8, is_hifi2) == (12, 24, False, False, False):
+            cap_gx = 12
     else:
         blk = _BLOCK_BF16.get((kt, nt)) if bf16 else _BLOCK_B8.get((kt, nt))
         if blk is None:
@@ -1297,7 +1299,7 @@ def _mm_config(x, w, *, out_dtype=None, ckc=None):
 def _minimal_mm(x, w, *, bias=None, activation: str | None = None, ckc=None, dtype=None):
     """Run `x @ w (+ bias)` on `minimal_matmul` with fallback to `ttnn.linear`."""
     from ..tenstorrent import CORE_GRID_MAIN
-    cfg = _mm_config(x, w, out_dtype=dtype, ckc=ckc)
+    cfg = _mm_config(x, w, out_dtype=dtype, ckc=ckc, has_act=activation is not None)
     if cfg is not None:
         fused_act = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU) if activation == "relu" else None
         try:
@@ -1397,11 +1399,7 @@ def pair_transition_fused(
             taped = False
 
     with ag._no_param_scan():
-        from .ln_fwd_fused import eligible_ln_fwd, ln_fwd_fused
-        if eligible_ln_fwd(zv, weight=ln_wv, bias=ln_bv):
-            zn = ln_fwd_fused(zv, weight=ln_wv, bias=ln_bv, eps=eps)
-        else:
-            zn = ttnn.layer_norm(zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc)
+        zn = ttnn.layer_norm(zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc)
         h = _minimal_mm(zn, w1v, bias=b1v, activation="relu", ckc=w1_ckc, dtype=hid_dtype)
         if not taped:
             ttnn.deallocate(zn)

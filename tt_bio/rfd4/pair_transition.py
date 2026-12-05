@@ -44,14 +44,14 @@ _BLOCK_B8 = {
 _BLOCK_SWEEP = {
     (12, 24, False, True, True): (8, 4, 3, 4, 1, 11, 10),    # fc1 bf16->b8 hifi2: 1.502 ms
     (12, 24, False, False, True): (16, 4, 4, 2, 2, 12, 10),  # dh  bf16->bf16 hifi2: 2.141 ms
-    (12, 24, False, False, False): (8, 4, 4, 1, 4, 12, 10),  # fc1/dh bf16->bf16 hifi4: 2.386 ms
+    (12, 24, False, False, False): (8, 4, 4, 1, 4, 11, 10),  # dh  bf16->bf16 hifi4: 2.465 ms
     (24, 12, True, False, True): (16, 8, 4, 1, 4, 11, 10),   # fc2 b8->bf16 hifi2: 1.354 ms
     (24, 12, False, False, True): (16, 8, 4, 1, 4, 12, 10),  # dzn bf16->bf16 hifi2: 1.554 ms
     (24, 12, False, False, False): (16, 6, 3, 4, 1, 12, 10), # fc2/dzn bf16->bf16 hifi4: 2.028 ms
 }
 
 
-def _mm_config(x, w, *, out_dtype=None, ckc=None):
+def _mm_config(x, w, *, out_dtype=None, ckc=None, has_act: bool = False):
     """Return a `MinimalMatmulConfig` for `x @ w` if eligible, else `None`."""
     dts = (x.dtype, w.dtype)
     if (
@@ -78,6 +78,8 @@ def _mm_config(x, w, *, out_dtype=None, ckc=None):
     cap_gx = cap_gy = None
     if swept is not None:
         Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = swept
+        if has_act and (kt, nt, x_b8, out_b8, is_hifi2) == (12, 24, False, False, False):
+            cap_gx = 12  # fc1 bf16->bf16+relu hifi4 prefers full 12x10 (-0.052 ms)
     else:
         blk = _BLOCK_BF16.get((kt, nt)) if bf16 else _BLOCK_B8.get((kt, nt))
         if blk is None:
@@ -118,7 +120,7 @@ def _mm_config(x, w, *, out_dtype=None, ckc=None):
 
 def _minimal_mm(x, w, *, bias=None, activation: str | None = None, ckc=None, dtype=None):
     """Run `x @ w (+ bias)` on `minimal_matmul` with fallback to `ttnn.linear`."""
-    cfg = _mm_config(x, w, out_dtype=dtype, ckc=ckc)
+    cfg = _mm_config(x, w, out_dtype=dtype, ckc=ckc, has_act=activation is not None)
     if cfg is not None:
         fused_act = (
             ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
@@ -209,13 +211,9 @@ def pair_transition(
             taped = False
 
     with ag._no_param_scan():
-        from .ln_fwd_fused import eligible_ln_fwd, ln_fwd_fused
-        if eligible_ln_fwd(zv, weight=ln_wv, bias=ln_bv):
-            zn = ln_fwd_fused(zv, weight=ln_wv, bias=ln_bv, eps=eps)
-        else:
-            zn = ttnn.layer_norm(
-                zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc,
-            )
+        zn = ttnn.layer_norm(
+            zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc,
+        )
         h = _minimal_mm(
             zn, w1v, bias=b1v, activation="relu", ckc=w1_ckc, dtype=hidden_dtype,
         )

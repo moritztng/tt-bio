@@ -2,8 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Pipelined LayerNorm / RMSNorm backward writer with streaming CH4 tile writes and
-// exact 24-bit IEEE-754 fp32 in-kernel cross-core L1 semaphore reduction (tt_bio/lnbw.py).
+// Pipelined LayerNorm / RMSNorm backward writer with single-barrier row writes and
+// in-kernel cross-core L1 semaphore reduction (tt_bio/lnbw.py).
+// - EXACT_RED=0 (bf16 inputs): hardware REDUCE_COL in compute (zero soft-float BRISC loop).
+// - EXACT_RED=1 (fp32 inputs): exact 24-bit IEEE-754 fp32 fold on reducer cores.
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
@@ -29,7 +31,6 @@ FORCE_INLINE void zero_tail_rows(uint32_t base_addr, uint32_t num_cores, uint32_
 }
 
 FORCE_INLINE void fold_32_rows_exact_fp32(uint32_t tile_addr) {
-    // Sum all 32 rows of a 32x32 fp32 tile into row 0 in exact IEEE-754 fp32, then zero rows 1..31.
     volatile tt_l1_ptr float* p = reinterpret_cast<volatile tt_l1_ptr float*>(tile_addr);
     float acc0[16], acc1[16];
     for (uint32_t c = 0; c < 16; ++c) {
@@ -81,7 +82,7 @@ void kernel_main() {
     constexpr uint32_t N_RED_TILES = get_compile_time_arg_val(6);
     constexpr uint32_t ROUNDS = get_compile_time_arg_val(7);
     constexpr uint32_t SEM_ID = get_compile_time_arg_val(8);
-    constexpr uint32_t CH4 = (Wt % 4 == 0) ? 4 : ((Wt % 2 == 0) ? 2 : 1);
+    constexpr uint32_t EXACT_RED = get_compile_time_arg_val(9);
 
     constexpr uint32_t cb_out = 16;
     constexpr uint32_t cb_wo_gn = 20;
@@ -89,7 +90,7 @@ void kernel_main() {
     constexpr uint32_t cb_red_b = 22;
     constexpr uint32_t cb_red_out = 23;
 
-    constexpr auto d_args = TensorAccessorArgs<9>();
+    constexpr auto d_args = TensorAccessorArgs<10>();
     constexpr auto p_args = TensorAccessorArgs<d_args.next_compile_time_args_offset()>();
 
     const auto sd = TensorAccessor(d_args, dst_addr);
@@ -111,18 +112,15 @@ void kernel_main() {
         }
     }
 
-    // Stream CH4 tiles at a time so DRAM writes overlap compute's dx epilogue.
     for (uint32_t r = 0; r < num_rows; ++r) {
         const uint32_t page = (first_row + r) * Wt;
-        for (uint32_t i = 0; i < Wt; i += CH4) {
-            cb_wait_front(cb_out, CH4);
-            uint32_t rd = get_read_ptr(cb_out);
-            for (uint32_t k = 0; k < CH4; ++k, rd += tb) {
-                noc_async_write_page(page + i + k, sd, rd);
-            }
-            noc_async_writes_flushed();
-            cb_pop_front(cb_out, CH4);
+        cb_wait_front(cb_out, Wt);
+        uint32_t rd = get_read_ptr(cb_out);
+        for (uint32_t j = 0; j < Wt; ++j, rd += tb) {
+            noc_async_write_page(page + j, sd, rd);
         }
+        noc_async_writes_flushed();
+        cb_pop_front(cb_out, Wt);
     }
 
     if constexpr (DO_W) {
@@ -214,7 +212,9 @@ void kernel_main() {
                     if (j < Wt) {
                         cb_wait_front(cb_red_out, 1);
                         const uint32_t ptr = get_read_ptr(cb_red_out);
-                        fold_32_rows_exact_fp32(ptr);
+                        if constexpr (EXACT_RED) {
+                            fold_32_rows_exact_fp32(ptr);
+                        }
                         noc_async_write_page(j, sgn, ptr);
                         noc_async_writes_flushed();
                         cb_pop_front(cb_red_out, 1);
@@ -227,7 +227,9 @@ void kernel_main() {
                         if (j < Wt) {
                             cb_wait_front(cb_red_out, 1);
                             const uint32_t ptr = get_read_ptr(cb_red_out);
-                            fold_32_rows_exact_fp32(ptr);
+                            if constexpr (EXACT_RED) {
+                                fold_32_rows_exact_fp32(ptr);
+                            }
                             noc_async_write_page(j, sb, ptr);
                             noc_async_writes_flushed();
                             cb_pop_front(cb_red_out, 1);
