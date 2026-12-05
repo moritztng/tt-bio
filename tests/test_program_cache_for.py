@@ -192,3 +192,44 @@ def test_lazy_weights_settle_once_and_again_after_a_rebuild(evicting, monkeypatc
     del w
     T.settle_shape_keyed()
     assert not T._LAZY_WEIGHTS
+
+
+def test_resettled_invokes_settle_weights_hook(evicting, monkeypatch):
+    # Lazily constructed AdaLN modules in AtomAttention._adaln_cache settle their 4 weights once.
+    moved = []
+    monkeypatch.setattr(T, "_resettled", lambda v: (v._settle_weights() or v) if hasattr(v, "_settle_weights") else (moved.append(v) or ("low", v)))
+
+    class FakeAdaLN:
+        def __init__(self):
+            self.s_norm_weight = "nw"
+            self.s_scale_weight = "sw"
+            self.s_scale_bias = "sb"
+            self.s_bias_weight = "bw"
+
+        def _settle_weights(self):
+            for name in ("s_norm_weight", "s_scale_weight", "s_scale_bias", "s_bias_weight"):
+                setattr(self, name, T._resettled(getattr(self, name)))
+
+    w = T.LazyWeights()
+    ada = FakeAdaLN()
+    w["pre"] = ada
+    assert T.settle_shape_keyed() == 1
+    assert (ada.s_norm_weight, ada.s_scale_weight, ada.s_scale_bias, ada.s_bias_weight) == (
+        ("low", "nw"), ("low", "sw"), ("low", "sb"), ("low", "bw"),
+    )
+    assert T.settle_shape_keyed() == 0               # settled once, skipped on subsequent folds
+    del w
+
+
+def test_lazy_weights_skips_none_placeholders(evicting, monkeypatch):
+    # Transition._fc pre-populates None placeholders for its b8 modes; settle must ignore None
+    # and settle the tuple once populated.
+    moved = []
+    monkeypatch.setattr(T, "_resettled", lambda v: moved.append(v) or ("low", v))
+    w = T.LazyWeights()
+    w[False] = None
+    assert T.settle_shape_keyed() == 0 and moved == []
+    w[False] = ("fc1", "fc2", "fc3")
+    assert T.settle_shape_keyed() == 1 and w[False] == ("low", ("fc1", "fc2", "fc3"))
+    assert T.settle_shape_keyed() == 0
+    del w

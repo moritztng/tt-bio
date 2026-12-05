@@ -1095,7 +1095,7 @@ class AtomTransformer(_KeyedWeights, Module):
         # and replaying is bit-identical and cuts that dispatch (and is a prerequisite for
         # trace capture, which forbids writes). Keyed by prefix.
         from .tenstorrent import AdaLN
-        cache = self.__dict__.setdefault("_adaln_cache", {})
+        cache = self.__dict__.setdefault("_adaln_cache", _T.LazyWeights())
         ada = cache.get(pre)
         if ada is None:
             sub = {k[len(pre):]: v for k, v in self._w.items() if k.startswith(pre)}
@@ -1610,7 +1610,7 @@ class AtomTransformer(_KeyedWeights, Module):
 
     def _ws_parts(self, ctb):
         """`pair_swiglu_ws.weights` of one transition block, built once."""
-        memo = self.__dict__.setdefault("_ws_memo", {})
+        memo = self.__dict__.setdefault("_ws_memo", _T.LazyWeights())
         if ctb not in memo:
             w = lambda n: self._w[ctb + f"linear_nobias_{n}.weight"].float().t()     # noqa: E731  [in, out]
             memo[ctb] = _pair_ws.weights(w("a1"), w("a2"), w("b"), self.device)
@@ -1959,7 +1959,7 @@ class DiffusionModule(_KeyedWeights):
         """`dit_mmgate`'s weight: the transition's a1 and a2 as `_w_tt_lp` rounds them, interleaved in column groups of
         `group` (`mm_gate.interleave`), cached per block and group."""
         from tt_bio import mm_gate
-        cache = self.__dict__.setdefault("_wc_dit_gate", {})
+        cache = self.__dict__.setdefault("_wc_dit_gate", _T.LazyWeights())
         v = cache.get((Cc, group))
         if v is None:
             rd = lambda k: self._w[k].t().contiguous().float().to(torch.bfloat16)  # noqa: E731
@@ -2911,7 +2911,7 @@ class ConfidenceHead:
 
     def _wtt(self, key, transpose=True):
         """Upload a confidence weight once (TILE/bf16), cached on the instance."""
-        cache = self.__dict__.setdefault("_wtt_cache", {})
+        cache = self.__dict__.setdefault("_wtt_cache", _T.LazyWeights())
         v = cache.get(key)
         if v is None:
             import ttnn
