@@ -268,6 +268,11 @@ def test_device_trimul_fused_parity():
                     try:
                         with A.tape():
                             y = tm(x, mk)
+                            # Exercise caller-freed mask (e.g. `_per_design` deallocating `mk`
+                            # right after forward returns, before backward runs).
+                            if mk is not None:
+                                ttnn.deallocate(mk)
+                                mk = None
                             y.backward(g)
                     finally:
                         A._PARAMS = prev_params
@@ -286,5 +291,5 @@ def test_device_trimul_fused_parity():
         TF.FUSED = True
         TF.FUSED_GOUT = True
         TF.FUSED_BACK_LN = True
-        TF.FUSED_MASK = False
+        TF.FUSED_MASK = True
         ttnn.close_device(dev)
