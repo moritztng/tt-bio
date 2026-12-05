@@ -129,6 +129,10 @@ def test_eligibility_cpu_only(monkeypatch):
     assert not gr.eligible_fwd(x32, h, g, mask=m, dual=True)
     assert not gr.eligible_bw(x32, h, g, g_lo=x16, mask=m, write_dx=True)
 
+    # _dev_key supports both single Device (.id()) and MeshDevice (.get_device_ids())
+    assert gr._dev_key(SimpleNamespace(id=lambda: 7)) == 7
+    assert gr._dev_key(SimpleNamespace(get_device_ids=lambda: [0, 1, 2, 3])) == (0, 1, 2, 3)
+
 
 # ---------------------------------------------------------------------------
 # Blackhole device parity & autograd tests
@@ -136,8 +140,8 @@ def test_eligibility_cpu_only(monkeypatch):
 
 
 def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
-    af = a.double().reshape(-1)
-    bf = b.double().reshape(-1)
+    af = a.detach().double().reshape(-1)
+    bf = b.detach().double().reshape(-1)
     if af.std() == 0 and bf.std() == 0:
         return 1.0
     da = af - af.mean()
@@ -147,8 +151,8 @@ def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _rel_diff(got: torch.Tensor, ref: torch.Tensor) -> float:
-    g = got.double()
-    r = ref.double()
+    g = got.detach().double()
+    r = ref.detach().double()
     denom = r.norm()
     return float((g - r).norm() / denom) if denom > 0 else float((g - r).abs().max())
 
@@ -368,69 +372,101 @@ def test_device_adaptive_scale_trunk_hook(tt_dev):
     """Verify `AdaptiveScale.__call__(..., residual=...)` hook matches stock path in taped & untaped modes."""
     import ttnn
     from tt_bio import autograd as ag
+    from tt_bio import tenstorrent as tt_mod
     from tt_bio.rfd4 import gate_res_fused as gr
     from tt_bio.rfd4.trunk import AdaptiveScale
 
-    torch.manual_seed(7)
-    B, N, D = 4, 256, 768
-    sd = {
-        "to_adaln_zero_gamma.0.weight": torch.randn(D, D, dtype=torch.float32) * 0.05,
-        "to_adaln_zero_gamma.0.bias": torch.randn(D, dtype=torch.float32) * 0.2,
-    }
-    ckc = ttnn.WormholeComputeKernelConfig(
-        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
-        fp32_dest_acc_en=True, packer_l1_acc=True,
-    )
-    mod = AdaptiveScale(sd, ckc, dtype=ttnn.bfloat16)
+    prev_dev = tt_mod._device
+    tt_mod._device = tt_dev
+    try:
+        torch.manual_seed(7)
+        B, N, D = 4, 256, 768
+        sd = {
+            "to_adaln_zero_gamma.0.weight": torch.randn(D, D, dtype=torch.float32) * 0.05,
+            "to_adaln_zero_gamma.0.bias": torch.randn(D, dtype=torch.float32) * 0.2,
+        }
+        ckc = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+            fp32_dest_acc_en=True, packer_l1_acc=True,
+        )
+        mod = AdaptiveScale(sd, ckc, dtype=ttnn.bfloat16)
 
-    x_pt = torch.randn(B, N, D, dtype=torch.float32)
-    h_pt = torch.randn(B, N, D, dtype=torch.bfloat16)
-    c_pt = torch.randn(B, N, D, dtype=torch.bfloat16)
-    m_pt = _make_mask(B, N, [256, 200, 173, 128])
-    gy_pt = torch.randn(B, N, D, dtype=torch.float32)
-    glo_pt = torch.randn(B, N, D, dtype=torch.bfloat16)
+        x_pt = torch.randn(B, N, D, dtype=torch.float32)
+        h_pt = torch.randn(B, N, D, dtype=torch.bfloat16)
+        c_pt = torch.randn(B, N, D, dtype=torch.bfloat16)
+        m_pt = _make_mask(B, N, [256, 200, 173, 128])
+        gy_pt = torch.randn(B, N, D, dtype=torch.float32)
+        glo_pt = torch.randn(B, N, D, dtype=torch.bfloat16)
 
-    # 1) Untaped inference hook (residual + dual)
-    outs_untaped = {}
-    for flag in (False, True):
-        gr.GATE_RES_FUSED = flag
-        gr.reset_stats()
-        x_tt = _to_tt(x_pt, ttnn.float32, tt_dev)
-        h_tt = _to_tt(h_pt, ttnn.bfloat16, tt_dev)
-        c_tt = _to_tt(c_pt, ttnn.bfloat16, tt_dev)
-        m_tt = _to_tt(m_pt, ttnn.bfloat16, tt_dev)
-        y_tt, lo_tt = mod(h_tt, c_tt, m_tt, residual=x_tt, res_dtype=ttnn.float32, low_dtype=ttnn.bfloat16)
-        outs_untaped[flag] = (ttnn.to_torch(y_tt), ttnn.to_torch(lo_tt))
-        if flag:
-            assert gr.STATS["fwd"] == 1
-        for t in (x_tt, h_tt, c_tt, m_tt, y_tt, lo_tt):
-            ttnn.deallocate(t)
-    _check_parity("hook_untaped_y", outs_untaped[True][0], outs_untaped[False][0], max_rel=5e-4, min_pcc=0.99999)
-    _check_parity("hook_untaped_lo", outs_untaped[True][1], outs_untaped[False][1], max_rel=5e-4, min_pcc=0.99999)
+        # Float64 reference for the whole AdaptiveScale + Residual sublayer
+        w64 = sd["to_adaln_zero_gamma.0.weight"].to(torch.bfloat16).double()
+        b64 = sd["to_adaln_zero_gamma.0.bias"].to(torch.bfloat16).double()
+        x64 = x_pt.double().requires_grad_(True)
+        h64 = h_pt.double().requires_grad_(True)
+        c64 = c_pt.double().requires_grad_(True)
+        g64 = torch.sigmoid(c64 @ w64.t() + b64)
+        y64 = x64 + h64 * g64 * m_pt.double()
+        y64.backward(gy_pt.double() + glo_pt.double())
 
-    # 2) Taped training hook (residual + dual + backward)
-    outs_taped = {}
-    for flag in (False, True):
-        gr.GATE_RES_FUSED = flag
-        gr.reset_stats()
-        with ag.tape():
-            tx = ag.Tensor(_to_tt(x_pt, ttnn.float32, tt_dev), requires_grad=True)
-            th = ag.Tensor(_to_tt(h_pt, ttnn.bfloat16, tt_dev), requires_grad=True)
-            tc = ag.Tensor(_to_tt(c_pt, ttnn.bfloat16, tt_dev), requires_grad=True)
-            tm = ag.Tensor(_to_tt(m_pt, ttnn.bfloat16, tt_dev), requires_grad=False)
-            ty, tlo = mod(th, tc, tm, residual=tx, res_dtype=ttnn.float32, low_dtype=ttnn.bfloat16)
-            gy_tt = _to_tt(gy_pt, ttnn.float32, tt_dev)
-            glo_tt = _to_tt(glo_pt, ttnn.bfloat16, tt_dev)
-            ag.backward([ty, tlo], [gy_tt, glo_tt])
-            outs_taped[flag] = (
-                ttnn.to_torch(ty.value),
-                ttnn.to_torch(tlo.value),
-                ttnn.to_torch(tx.grad),
-                ttnn.to_torch(th.grad),
-                ttnn.to_torch(tc.grad),
-            )
+        # 1) Untaped inference hook (residual + dual)
+        outs_untaped = {}
+        for flag in (False, True):
+            gr.GATE_RES_FUSED = flag
+            gr.reset_stats()
+            x_tt = _to_tt(x_pt, ttnn.float32, tt_dev)
+            h_tt = _to_tt(h_pt, ttnn.bfloat16, tt_dev)
+            c_tt = _to_tt(c_pt, ttnn.bfloat16, tt_dev)
+            m_tt = _to_tt(m_pt, ttnn.bfloat16, tt_dev)
+            y_tt, lo_tt = mod(h_tt, c_tt, m_tt, residual=x_tt, res_dtype=ttnn.float32, low_dtype=ttnn.bfloat16)
+            outs_untaped[flag] = (ttnn.to_torch(y_tt), ttnn.to_torch(lo_tt))
             if flag:
-                assert gr.STATS["fwd"] == 1 and gr.STATS["bw"] == 1
-    for name, idx in (("y", 0), ("lo", 1), ("dx", 2), ("dh", 3), ("dcond", 4)):
-        _check_parity(f"hook_taped_{name}", outs_taped[True][idx], outs_taped[False][idx], max_rel=5e-4, min_pcc=0.99999)
-    gr.GATE_RES_FUSED = True
+                assert gr.STATS["fwd"] == 1
+            for t in (x_tt, h_tt, c_tt, m_tt, y_tt, lo_tt):
+                ttnn.deallocate(t)
+        # Fused keeps h*sigmoid(g) in fp32 DEST (more accurate vs f64 than stock's bf16 intermediate!)
+        _check_parity("hook_untaped_y_vs_f64", outs_untaped[True][0], y64, max_rel=1.5e-3, min_pcc=0.99999)
+        _check_parity("hook_untaped_y_vs_stock", outs_untaped[True][0], outs_untaped[False][0], max_rel=1.5e-3, min_pcc=0.99999)
+        assert torch.equal(outs_untaped[True][1], outs_untaped[True][0].to(torch.bfloat16))
+
+        # 2) Taped training hook (residual + dual + backward)
+        outs_taped = {}
+        for flag in (False, True):
+            gr.GATE_RES_FUSED = flag
+            gr.reset_stats()
+            with ag.tape():
+                tx = ag.Tensor(_to_tt(x_pt, ttnn.float32, tt_dev), requires_grad=True)
+                th = ag.Tensor(_to_tt(h_pt, ttnn.bfloat16, tt_dev), requires_grad=True)
+                tc = ag.Tensor(_to_tt(c_pt, ttnn.bfloat16, tt_dev), requires_grad=True)
+                tm = ag.Tensor(_to_tt(m_pt, ttnn.bfloat16, tt_dev), requires_grad=False)
+                ty, tlo = mod(th, tc, tm, residual=tx, res_dtype=ttnn.float32, low_dtype=ttnn.bfloat16)
+                gy_tt = _to_tt(gy_pt, ttnn.float32, tt_dev)
+                glo_tt = _to_tt(glo_pt, ttnn.bfloat16, tt_dev)
+                ag.backward([ty, tlo], [gy_tt, glo_tt])
+                outs_taped[flag] = (
+                    ttnn.to_torch(ty.value),
+                    ttnn.to_torch(tlo.value),
+                    ttnn.to_torch(tx.grad),
+                    ttnn.to_torch(th.grad),
+                    ttnn.to_torch(tc.grad),
+                )
+                if flag:
+                    assert gr.STATS["fwd"] == 1 and gr.STATS["bw"] == 1
+        # Verify fused vs float64 reference AND agreement with stock path
+        for name, idx, ref, tol in (
+            ("y", 0, y64, 1.5e-3),
+            ("dx", 2, x64.grad, 1e-5),
+            ("dh", 3, h64.grad, 3.5e-3),
+            ("dcond", 4, c64.grad, 5e-3),
+        ):
+            _check_parity(f"hook_taped_{name}_vs_f64", outs_taped[True][idx], ref, max_rel=tol, min_pcc=0.99999)
+        for name, idx, tol, pcc in (
+            ("y", 0, 1.5e-3, 0.99999),
+            ("lo", 1, 3.5e-3, 0.99999),
+            ("dx", 2, 1e-5, 0.999999),
+            ("dh", 3, 5e-3, 0.99999),
+            ("dcond", 4, 5e-3, 0.99998),
+        ):
+            _check_parity(f"hook_taped_{name}_vs_stock", outs_taped[True][idx], outs_taped[False][idx], max_rel=tol, min_pcc=pcc)
+    finally:
+        gr.GATE_RES_FUSED = True
+        tt_mod._device = prev_dev

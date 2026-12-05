@@ -82,6 +82,15 @@ def _set_addr_mode(pd) -> None:
         pd.kernels[0].common_runtime_args = [0] * nargs
 
 
+def _dev_key(device):
+    """Hashable key for both single `Device` and `MeshDevice`."""
+    get_ids = getattr(device, "get_device_ids", None)
+    if callable(get_ids):
+        return tuple(int(i) for i in get_ids())
+    did = getattr(device, "id", None)
+    return int(did()) if callable(did) else id(device)
+
+
 def _cb(idx: int, depth: int, dtype, core_grid):
     tb = TILE * TILE * _ELEM[dtype]
     fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=tb)
@@ -391,7 +400,7 @@ def gate_res_fwd(x, h, g, *, mask=None, use_sigmoid: bool = True, dual: bool = F
 
     gs = dev.compute_with_storage_grid_size()
     key = (
-        dev.id(), b, nt, wt, bcast_g, masked, bool(use_sigmoid),
+        _dev_key(dev), b, nt, wt, bcast_g, masked, bool(use_sigmoid),
         None if x is None else x.dtype, y_dtype, dual,
         h.memory_config().buffer_type, g.memory_config().buffer_type,
         None if x is None else x.memory_config().buffer_type,
@@ -449,7 +458,7 @@ def gate_res_bw(g_y, h, g, *, g_lo=None, mask=None, use_sigmoid: bool = True, wr
 
     gs = dev.compute_with_storage_grid_size()
     key = (
-        dev.id(), b, nt, wt, bcast_g, masked, bool(use_sigmoid),
+        _dev_key(dev), b, nt, wt, bcast_g, masked, bool(use_sigmoid),
         g_y.dtype, g_lo is not None, write_dx,
         g_y.memory_config().buffer_type, h.memory_config().buffer_type, g.memory_config().buffer_type,
         None if g_lo is None else g_lo.memory_config().buffer_type,
