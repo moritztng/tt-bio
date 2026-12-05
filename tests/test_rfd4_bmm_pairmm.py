@@ -70,14 +70,16 @@ def test_pair_mm_rfd4_shapes_and_narrow_bias(monkeypatch):
     monkeypatch.setattr(pm, "_wormhole", lambda: False)
 
     # PairTransition & TriMul shapes
-    for (M, K, N), expected in [
-        ((4, 256, 256, 384), (8, 4, 4, 1, 4)),   # (12, 24)
-        ((4, 256, 256, 768), (8, 6, 2, 4, 1)),   # (24, 12)
-        ((4, 256, 256, 256), (8, 8, 2, 2, 2)),   # (8, 12)
-        ((1, 256, 256, 384), (8, 2, 2, 2, 2)),   # (12, 12)
+    for (B, K, N_out), expected in [
+        ((4, 384, 768), (8, 4, 4, 1, 4)),    # (12, 24)
+        ((4, 768, 384), (8, 6, 2, 4, 1)),    # (24, 12)
+        ((4, 384, 1024), (8, 4, 4, 1, 4)),   # (12, 32)
+        ((4, 1024, 384), (8, 4, 2, 4, 1)),   # (32, 12)
+        ((4, 256, 384), (8, 8, 2, 2, 2)),    # (8, 12)
+        ((4, 384, 256), (8, 6, 4, 1, 4)),    # (12, 8)
+        ((1, 384, 384), (8, 2, 2, 2, 2)),    # (12, 12)
     ]:
-        N_out = {384: 768, 768: 384, 256: 384}[K] if M == 4 else 384
-        x = _FakeTensor((M, 256, 256, K), ft.bfloat16, ft.TILE_LAYOUT)
+        x = _FakeTensor((B, 256, 256, K), ft.bfloat16, ft.TILE_LAYOUT)
         w = _FakeTensor((K, N_out), ft.bfloat16, ft.TILE_LAYOUT)
         cfg = pm.config(x, w)
         assert cfg is not None
