@@ -635,3 +635,12 @@ def test_spmd_prefetcher_multi_step_ring_order_and_no_aliasing():
         pf.close()
 
 
+def test_metrics_logger_examples_per_s_accounts_for_micro_bs_and_serial_accum(tmp_path):
+    from tt_bio.train.rfd4_data import MetricsLogger
+
+    p = tmp_path / "metrics.jsonl"
+    with MetricsLogger(p) as mlog:
+        rec = mlog.log({"step": 1, "world": 32, "micro_bs": 4, "serial_accum": 4, "step_s": 10.0})
+    assert rec["examples_per_s"] == 51.2
+
+
