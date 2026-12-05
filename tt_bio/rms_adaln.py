@@ -26,7 +26,8 @@ BLK = 4
 _MAX_KT = 32
 
 #: Enable fused `rms_adaln` + `rms_adaln_bw` in taped RFD4 `AdaptiveNorm`.
-RMS_ADALN_FUSED = env_flag("TT_BIO_RMS_ADALN_FUSED", True)
+# Held default-off until rlt1p-opt-trace-fix fixes _try_traced_opt_body col-0 zeroing on live masked runs.
+RMS_ADALN_FUSED = env_flag("TT_BIO_RMS_ADALN_FUSED", False)
 
 #: (fwd_served, fwd_declined, bw_served, bw_declined)
 STATS = [0, 0, 0, 0]
