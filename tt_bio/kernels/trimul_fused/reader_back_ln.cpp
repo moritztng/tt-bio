@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Batched TriangleMultiplication fused move_back + out_norm (LayerNorm) reader (P=2, R=16 rows/unit).
-// Dual-NOC split pipeline:
+// Dual-NOC split pipeline with 2-slot overlapped DRAM prefetch:
 //   - BRISC reads x [B, C, N, N] half-tiles via NOC0-READ into double-buffered cb_stage (jt-fastest).
-//   - Immediately hands cb_stage to NCRISC, gathers rows [0..BRISC_ROWS-1] via non-posted NOC0-WRITE
-//     into cb_in0, and moves on to prefetch the next unit from DRAM while NCRISC gathers rows
-//     [BRISC_ROWS..15] into cb_in1 and drains cb_out to DRAM via NOC1.
+//   - When STAGE_SLOTS == 2, issues DRAM reads for unit ui+1 on NOC0-READ concurrently with
+//     non-posted NOC0-WRITE L1 gather of even rows of unit ui into cb_in0 (full-duplex NOC0).
+//   - NCRISC concurrently gathers odd rows into cb_in1 and drains cb_out to DRAM via NOC1.
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
@@ -28,6 +28,7 @@ void kernel_main() {
     constexpr uint32_t SCALER = get_compile_time_arg_val(3);
     constexpr uint32_t EPS = get_compile_time_arg_val(4);
     constexpr uint32_t BRISC_ROWS = get_compile_time_arg_val(5);
+    constexpr uint32_t STAGE_SLOTS = get_compile_time_arg_val(6);
 
     constexpr uint32_t TILE_BYTES = 2048;
     constexpr uint32_t HALF_BYTES = 1024;
@@ -39,7 +40,7 @@ void kernel_main() {
 
     constexpr uint32_t cb_in0 = 0, cb_gamma = 2, cb_beta = 3, cb_scaler = 4, cb_eps = 5, cb_stage = 24;
 
-    constexpr auto x_args = TensorAccessorArgs<6>();
+    constexpr auto x_args = TensorAccessorArgs<7>();
     constexpr auto g_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto b_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     const auto sx = TensorAccessor(x_args, x_addr);
@@ -72,42 +73,31 @@ void kernel_main() {
     cb_push_back(cb_gamma, Ct);
     cb_push_back(cb_beta, Ct);
 
-    for (uint32_t ui = 0; ui < num_units; ++ui) {
-        const uint32_t u = first_unit + ui;
+    auto start_read = [&](uint32_t u, uint32_t stage_ptr) {
         const uint32_t part = (u >= BNtNt) ? 1u : 0u;
         const uint32_t blk = u - part * BNtNt;
         const uint32_t b = blk / NtNt;
         const uint32_t rem = blk - b * NtNt;
         const uint32_t it = rem / Nt;
         const uint32_t jt = rem - it * Nt;
-
-        cb_reserve_back(cb_stage, 1);
-        const uint32_t stage = get_write_ptr(cb_stage);
         const uint32_t off = part * HALF_BYTES;
         uint32_t page = (b * C) * NtNt + it * Nt + jt;
-        uint32_t dst = stage;
+        uint32_t dst = stage_ptr;
         for (uint32_t c = 0; c < C; ++c) {
             noc_async_read(sx.get_noc_addr(page, off), dst, HALF_BYTES);
             page += NtNt;
             dst += HALF_BYTES;
         }
-        noc_async_read_barrier();
+    };
 
-        // Hand off stage to NCRISC for rows [BRISC_ROWS..15] ONLY AFTER we finish reading stage?
-        // NO! NCRISC won't pop cb_stage until it finishes rows [BRISC_ROWS..15], and we finish
-        // rows [0..BRISC_ROWS-1] BEFORE popping? Wait: if NCRISC finishes faster and pops cb_stage,
-        // our next cb_reserve_back(cb_stage, 1) happens AFTER our BRISC_ROWS loop finishes!
-        // So BRISC owns reading `stage` until the end of the BRISC_ROWS loop, AND NCRISC cannot
-        // overwrite `stage` (only BRISC writes `cb_stage`)! 100% race-free!
-        cb_push_back(cb_stage, 1);
-
+    auto gather_even = [&](uint32_t stage_ptr) {
         if constexpr (BRISC_ROWS > 0) {
             for (uint32_t il = 0; il < 16; il += 2) {
                 cb_reserve_back(cb_in0, Ct);
                 uint32_t d_tile = get_write_ptr(cb_in0);
                 noc_async_write_one_packet_set_state<false>(get_noc_addr(d_tile), FACE_ROW_BYTES);
                 for (uint32_t ct = 0; ct < Ct; ++ct) {
-                    uint32_t s0 = stage + ct * 32 * HALF_BYTES + il * FACE_ROW_BYTES;
+                    uint32_t s0 = stage_ptr + ct * 32 * HALF_BYTES + il * FACE_ROW_BYTES;
                     uint32_t s1 = s0 + FACE_BYTES;
                     uint32_t d0 = d_tile;
                     uint32_t d1 = d_tile + FACE_BYTES;
@@ -134,6 +124,38 @@ void kernel_main() {
                 noc_async_write_barrier();
                 cb_push_back(cb_in0, Ct);
             }
+        }
+    };
+
+    if constexpr (STAGE_SLOTS >= 2) {
+        cb_reserve_back(cb_stage, 1);
+        uint32_t cur_stage = get_write_ptr(cb_stage);
+        start_read(first_unit, cur_stage);
+        noc_async_read_barrier();
+        cb_push_back(cb_stage, 1);
+
+        for (uint32_t ui = 0; ui < num_units; ++ui) {
+            uint32_t next_stage = 0;
+            if (ui + 1 < num_units) {
+                cb_reserve_back(cb_stage, 1);
+                next_stage = get_write_ptr(cb_stage);
+                start_read(first_unit + ui + 1, next_stage);
+            }
+            gather_even(cur_stage);
+            if (ui + 1 < num_units) {
+                noc_async_read_barrier();
+                cb_push_back(cb_stage, 1);
+                cur_stage = next_stage;
+            }
+        }
+    } else {
+        for (uint32_t ui = 0; ui < num_units; ++ui) {
+            cb_reserve_back(cb_stage, 1);
+            const uint32_t cur_stage = get_write_ptr(cb_stage);
+            start_read(first_unit + ui, cur_stage);
+            noc_async_read_barrier();
+            cb_push_back(cb_stage, 1);
+            gather_even(cur_stage);
         }
     }
 }
