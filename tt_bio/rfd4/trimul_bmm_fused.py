@@ -64,6 +64,89 @@ _CACHE_PACK: dict = {}
 _CACHE_BACK: dict = {}
 _CACHE_BACK_LN: dict = {}
 _WEIGHT_ROWS: dict = {}
+_ADDR_WRITE_MODE: str | None = None
+
+
+def _row_major_ranges(start: int, count: int, width: int) -> list:
+    """Merge `count` row-major cores starting at linear index `start` into <= 3 `CoreRange`s."""
+    out = []
+    y, x = divmod(start, width)
+    if count > 0 and x != 0:
+        take = min(count, width - x)
+        out.append(ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x + take - 1, y)))
+        count -= take
+        y += 1
+    if count > 0:
+        full, count = divmod(count, width)
+        if full:
+            out.append(ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(width - 1, y + full - 1)))
+            y += full
+        if count:
+            out.append(ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(count - 1, y)))
+    return out
+
+
+def _row_major_split(grid_size, units: int):
+    """Row-major core split spreading work evenly across all columns of Blackhole 12x10.
+
+    Returns `(num_cores, all_cores_crs, core_list)` where each item is
+    `(cx, cy, first_unit, num_units, core_idx)`.
+    """
+    gx, gy = int(grid_size.x), int(grid_size.y)
+    total_cores = gx * gy
+    num_cores = min(units, total_cores)
+    if num_cores <= 0:
+        return 0, ttnn.CoreRangeSet([]), []
+    per, rem = divmod(units, num_cores)
+    n1 = rem if rem else num_cores
+    w1 = per + 1 if rem else per
+    w2 = per if rem else 0
+
+    all_crs = ttnn.CoreRangeSet(_row_major_ranges(0, num_cores, gx))
+    cores = []
+    first = 0
+    for idx in range(num_cores):
+        cy, cx = divmod(idx, gx)
+        n_u = w1 if idx < n1 else w2
+        cores.append((cx, cy, first, n_u, idx))
+        first += n_u
+    assert first == units, (first, units)
+    return num_cores, all_crs, cores
+
+
+def _set_addr_mode(pd) -> None:
+    global _ADDR_WRITE_MODE
+    if _ADDR_WRITE_MODE is None:
+        probe = 0xABCD1234
+        nargs = len(pd.kernels[0].common_runtime_args)
+        pd.kernels[0].common_runtime_args = [probe] + [0] * (nargs - 1)
+        _ADDR_WRITE_MODE = (
+            "in_place" if pd.kernels[0].common_runtime_args[0] == probe else "rebuild"
+        )
+
+
+def _dispatch_cached(io_tensors, entry, common_r, common_w):
+    if _ADDR_WRITE_MODE == "in_place":
+        pd = entry["pd"]
+        pd.kernels[0].common_runtime_args = common_r
+        pd.kernels[1].common_runtime_args = common_w
+    else:
+        rd, wr, cp = entry["kernels"]
+        rd.common_runtime_args = common_r
+        wr.common_runtime_args = common_w
+        pd = entry["pd"] = ttnn.ProgramDescriptor(
+            kernels=[rd, wr, cp], semaphores=entry.get("sems", []), cbs=entry["cbs"]
+        )
+    ttnn.generic_op(io_tensors, pd)
+
+
+def _sems(grid, count: int = 2):
+    return [
+        ttnn.SemaphoreDescriptor(
+            id=i, core_ranges=grid, initial_value=0, core_type=ttnn.CoreType.WORKER
+        )
+        for i in range(count)
+    ]
 
 
 def _cb(idx: int, tiles: int, dtype, grid):
@@ -103,10 +186,28 @@ def _fidelity(compute_kernel_config) -> ttnn.MathFidelity:
     return compute_kernel_config.math_fidelity
 
 
+def _fwd_mt_top(mt: int, sbh: int) -> int:
+    """Split output rows 50/50 (multiple of `sbh`) across NOC0 (`cb_out0`) and NOC1 (`cb_out1`)."""
+    return ((mt // sbh) // 2) * sbh
+
+
+def _bwd_db_top_rows(nt: int, sbh: int, dc_dt, ab_dt, out_dt) -> int:
+    """Choose `dB` rows drained by NOC0 (multiple of `sbh`) to balance NOC0/NOC1 traffic 50/50."""
+    dcb, abb, ob = _TILE_BYTES[dc_dt], _TILE_BYTES[ab_dt], _TILE_BYTES[out_dt]
+    best_r, best_max = 0, float("inf")
+    for r in range(0, nt + 1, sbh):
+        noc0 = dcb + abb + (r / nt) * ob
+        noc1 = abb + ob + ((nt - r) / nt) * ob
+        m = max(noc0, noc1)
+        if m < best_max:
+            best_max, best_r = m, r
+    return best_r
+
+
 def _fwd_l1_depth(mt: int, kt: int, nt: int, a_dt, b_dt, out_dt, ta: bool, sbh: int) -> int:
     """Return channel prefetch depth (3, 2, or 1), or 0 if whole-channel buffers exceed L1."""
     ab, bb, ob = _TILE_BYTES[a_dt], _TILE_BYTES[b_dt], _TILE_BYTES[out_dt]
-    out_bytes = 16 * ob
+    out_bytes = mt * nt * ob
     ta_stage = (mt * kt * _TILE_BYTES[ttnn.bfloat16]) if ta else 0
     for depth in (3, 2, 1):
         need = depth * (mt * kt * ab + kt * nt * bb) + ta_stage + out_bytes
@@ -116,14 +217,14 @@ def _fwd_l1_depth(mt: int, kt: int, nt: int, a_dt, b_dt, out_dt, ta: bool, sbh: 
 
 
 def _bwd_l1_depth(nt: int, dc_dt, ab_dt, out_dt, incoming: bool, sbh: int) -> tuple[int, int]:
-    """Return `(dc_depth, ab_depth)` in `{(2,3), (2,2), (1,2), (1,1)}` or `(0, 0)` if over L1."""
+    """Return `(dc_depth, b_depth)` in `{(2,2), (1,1)}` or `(0, 0)` if over L1."""
     ch = nt * nt
     dcb, abb, ob = _TILE_BYTES[dc_dt], _TILE_BYTES[ab_dt], _TILE_BYTES[out_dt]
-    out_bytes = 16 * ob
+    out_bytes = 2 * ch * ob
     t_stage = 0 if incoming else (ch * _TILE_BYTES[ttnn.bfloat16])
-    for dc_d, ab_d in ((2, 3), (2, 2), (1, 2), (1, 1)):
-        if dc_d * ch * dcb + ab_d * ch * abb + t_stage + out_bytes <= L1_BUDGET:
-            return dc_d, ab_d
+    for dc_d, b_d, a_d in ((2, 2, 1), (1, 1, 1)):
+        if dc_d * ch * dcb + (b_d + a_d) * ch * abb + t_stage + out_bytes <= L1_BUDGET:
+            return dc_d, b_d
     return 0, 0
 
 
@@ -258,7 +359,7 @@ def eligible_move_back_ln(x) -> bool:
     in_bfp8 = x.dtype == ttnn.bfloat8_b
     stage_bytes = c_tiles * 2048
     raw_bytes = (c_tiles * 1088) if in_bfp8 else 0
-    work_bytes = (2 * ct + 2 * ct + 2 * ct) * 2048 + (3 * ct + 4) * 4096 + 2048
+    work_bytes = (6 * ct) * 2048 + (3 * ct + 3) * 4096
     ok = (raw_bytes + stage_bytes + work_bytes) <= L1_BUDGET
     if not ok:
         STATS["move_back_ln"][1] += 1
@@ -272,31 +373,40 @@ def eligible_move_back_ln(x) -> bool:
 def _build_bmm_fwd(a, b, out, C_total, mt, kt, nt, ta, tb, sbh, sbw, depth, fidelity):
     dev = a.device()
     g = dev.compute_with_storage_grid_size()
-    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, C_total)
+    _, grid, core_list = _row_major_split(g, C_total)
+    mt_top = _fwd_mt_top(mt, sbh)
+    mt_bot = mt - mt_top
 
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    first = 0
-    for grp, per in ((cg1, w1), (cg2, w2)):
-        for cr in grp.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rd_rt[cx][cy] = cp_rt[cx][cy] = wr_rt[cx][cy] = [first, per]
-                    first += per
-    assert first == C_total
+    for cx, cy, first, per, cidx in core_list:
+        bank_shift = cidx & 7
+        rd_rt[cx][cy] = [first, per, bank_shift]
+        wr_rt[cx][cy] = [first, per, bank_shift]
+        cp_rt[cx][cy] = [first, per]
 
     a_tiles, b_tiles = mt * kt, kt * nt
+    ab, bb, ob = _TILE_BYTES[a.dtype], _TILE_BYTES[b.dtype], _TILE_BYTES[out.dtype]
+    ta_stage = (a_tiles * _TILE_BYTES[ttnn.bfloat16]) if ta else 0
+    out_d = 2 if (depth * (a_tiles * ab + b_tiles * bb) + ta_stage + 2 * mt * nt * ob <= L1_BUDGET) else 1
     cbs = [
         _cb(0, a_tiles if ta else depth * a_tiles, ttnn.bfloat16 if ta else a.dtype, grid),
         _cb(1, depth * b_tiles, b.dtype, grid),
-        _cb(16, 4 * sbh * sbw, out.dtype, grid),
+        _cb(17, out_d * mt_bot * nt, out.dtype, grid),
     ]
+    if mt_top > 0:
+        cbs.append(_cb(16, out_d * mt_top * nt, out.dtype, grid))
     if ta:
         cbs.append(_cb(2, depth * a_tiles, a.dtype, grid))
 
-    rct = [mt, kt, nt, int(ta), int(tb)]
-    for t in (a, b):
+    rct = [mt, kt, nt, int(ta), sbh, sbw, mt_top, depth]
+    for t in (a, out):
         rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    wct = [mt, nt, sbh, sbw] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    wct = [mt, kt, nt, int(tb), sbh, sbw, mt_top, depth]
+    for t in (b, out):
+        wct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+    reconfig_a = int(a.dtype != b.dtype)
+    reconfig_out = int(out.dtype != ttnn.bfloat16)
 
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
@@ -308,19 +418,21 @@ def _build_bmm_fwd(a, b, out, C_total, mt, kt, nt, ta, tb, sbh, sbw, depth, fide
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer_bmm_fwd.cpp"),
         source_type=src, core_ranges=grid, compile_time_args=wct,
-        runtime_args=wr_rt, common_runtime_args=[0],
+        runtime_args=wr_rt, common_runtime_args=[0, 0],
         config=ttnn.WriterConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_bmm_fwd.cpp"),
         source_type=src, core_ranges=grid,
-        compile_time_args=[mt, kt, nt, int(ta), int(tb), sbh, sbw],
+        compile_time_args=[mt, kt, nt, int(ta), int(tb), sbh, sbw, mt_top, reconfig_a, reconfig_out],
         runtime_args=cp_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=fidelity, fp32_dest_acc_en=True,
         ),
     )
-    return [reader, writer, compute], cbs
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    _set_addr_mode(pd)
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "pd": pd}
 
 
 def trimul_bmm_fwd(a, b, *, transpose_a: bool = False, transpose_b: bool = False,
@@ -351,11 +463,13 @@ def trimul_bmm_fwd(a, b, *, transpose_a: bool = False, transpose_b: bool = False
         entry = _CACHE_FWD[key] = _build_bmm_fwd(
             a, b, out, C_total, mt, kt, nt, transpose_a, transpose_b, sbh, sbw, depth, fidelity
         )
-    kernels, cbs = entry
-    kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
+    out_addr = out.buffer_address()
     STATS["bmm_fwd"][0] += 1
-    ttnn.generic_op([a, b, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    _dispatch_cached(
+        [a, b, out], entry,
+        [a.buffer_address(), out_addr],
+        [b.buffer_address(), out_addr],
+    )
     return out
 
 
@@ -363,37 +477,44 @@ def trimul_bmm_fwd(a, b, *, transpose_a: bool = False, transpose_b: bool = False
 # 2. Fused Single-Pass Backward BMM (`trimul_bmm_bwd`: dC read ONCE -> dA, dB)
 # ---------------------------------------------------------------------------
 
-def _build_bmm_bwd(dc, a, b, da, db, C_total, nt, incoming, sbh, sbw, dc_d, ab_d, fidelity):
+def _build_bmm_bwd(dc, a, b, da, db, C_total, nt, incoming, sbh, sbw, dc_d, b_d, fidelity):
     dev = dc.device()
     g = dev.compute_with_storage_grid_size()
-    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, C_total)
+    _, grid, core_list = _row_major_split(g, C_total)
+    db_top = _bwd_db_top_rows(nt, sbh, dc.dtype, a.dtype, da.dtype)
 
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    first = 0
-    for grp, per in ((cg1, w1), (cg2, w2)):
-        for cr in grp.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rd_rt[cx][cy] = cp_rt[cx][cy] = wr_rt[cx][cy] = [first, per]
-                    first += per
-    assert first == C_total
+    for cx, cy, first, per, cidx in core_list:
+        bank_shift = cidx & 7
+        rd_rt[cx][cy] = [first, per, bank_shift]
+        wr_rt[cx][cy] = [first, per, bank_shift]
+        cp_rt[cx][cy] = [first, per]
 
     ch_tiles = nt * nt
-    sbh_a = (4 if nt % 4 == 0 else (2 if nt % 2 == 0 else 1)) if incoming else sbh
+    db_bot = nt - db_top
     cbs = [
         _cb(0, dc_d * ch_tiles, dc.dtype, grid),
-        _cb(1, ab_d * ch_tiles, a.dtype, grid),
-        _cb(16, 4 * max(sbh * sbw, sbh_a), da.dtype, grid),
+        _cb(1, b_d * ch_tiles, b.dtype, grid),
+        _cb(3, ch_tiles, a.dtype, grid),
+        _cb(17, ch_tiles, da.dtype, grid),
     ]
+    if db_top > 0:
+        cbs.append(_cb(16, db_top * nt, db.dtype, grid))
+    if db_bot > 0:
+        cbs.append(_cb(18, db_bot * nt, db.dtype, grid))
     if not incoming:
         cbs.append(_cb(2, ch_tiles, ttnn.bfloat16, grid))
 
-    rct = [nt]
-    for t in (dc, a, b):
+    rct = [nt, sbh, sbw, db_top, dc_d]
+    for t in (dc, a, db):
         rct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    wct = [nt, int(incoming), sbh, sbw]
-    for t in (da, db):
+    wct = [nt, int(incoming), sbh, sbw, db_top, b_d]
+    for t in (b, da, db):
         wct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+    reconfig_dc_ab = int(dc.dtype != a.dtype)
+    reconfig_dc_t = int(dc.dtype != ttnn.bfloat16)
+    reconfig_out = int(da.dtype != ttnn.bfloat16)
 
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
@@ -405,19 +526,21 @@ def _build_bmm_bwd(dc, a, b, da, db, C_total, nt, incoming, sbh, sbw, dc_d, ab_d
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer_bmm_bwd.cpp"),
         source_type=src, core_ranges=grid, compile_time_args=wct,
-        runtime_args=wr_rt, common_runtime_args=[0, 0],
+        runtime_args=wr_rt, common_runtime_args=[0, 0, 0],
         config=ttnn.WriterConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_bmm_bwd.cpp"),
         source_type=src, core_ranges=grid,
-        compile_time_args=[nt, int(incoming), sbh, sbw],
+        compile_time_args=[nt, int(incoming), sbh, sbw, db_top, reconfig_dc_ab, reconfig_dc_t, reconfig_out],
         runtime_args=cp_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=fidelity, fp32_dest_acc_en=True,
         ),
     )
-    return [reader, writer, compute], cbs
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    _set_addr_mode(pd)
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "pd": pd}
 
 
 def trimul_bmm_bwd(dc, a, b, *, incoming: bool = False,
@@ -434,7 +557,7 @@ def trimul_bmm_bwd(dc, a, b, *, incoming: bool = False,
     C_total, nt = s[0] * s[1], s[2] // TILE
     odt = out_dtype or ttnn.bfloat16
     sbh, sbw = _subblock_2d(nt, nt)
-    dc_d, ab_d = _bwd_l1_depth(nt, dc.dtype, a.dtype, odt, incoming, sbh)
+    dc_d, b_d = _bwd_l1_depth(nt, dc.dtype, a.dtype, odt, incoming, sbh)
     fidelity = _fidelity(compute_kernel_config)
 
     dev = dc.device()
@@ -442,17 +565,19 @@ def trimul_bmm_bwd(dc, a, b, *, incoming: bool = False,
     db = ttnn.allocate_tensor_on_device(ttnn.Shape(s), odt, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     g = dev.compute_with_storage_grid_size()
     key = (_dev_key(dev), tuple(s), dc.dtype, a.dtype, odt, bool(incoming),
-           sbh, sbw, dc_d, ab_d, fidelity, g.x, g.y)
+           sbh, sbw, dc_d, b_d, fidelity, g.x, g.y)
     entry = _CACHE_BWD.get(key)
     if entry is None:
         entry = _CACHE_BWD[key] = _build_bmm_bwd(
-            dc, a, b, da, db, C_total, nt, incoming, sbh, sbw, dc_d, ab_d, fidelity
+            dc, a, b, da, db, C_total, nt, incoming, sbh, sbw, dc_d, b_d, fidelity
         )
-    kernels, cbs = entry
-    kernels[0].common_runtime_args = [dc.buffer_address(), a.buffer_address(), b.buffer_address()]
-    kernels[1].common_runtime_args = [da.buffer_address(), db.buffer_address()]
+    db_addr = db.buffer_address()
     STATS["bmm_bwd"][0] += 1
-    ttnn.generic_op([dc, a, b, da, db], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    _dispatch_cached(
+        [dc, a, b, da, db], entry,
+        [dc.buffer_address(), a.buffer_address(), db_addr],
+        [b.buffer_address(), da.buffer_address(), db_addr],
+    )
     return da, db
 
 
@@ -465,41 +590,52 @@ def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = F
     dev = src_t.device()
     nt, ct, ctw = N // TILE, C // TILE, Cw // TILE
     num_groups = (2 if dual_ab else 1) * B * nt * nt * ct
-    num_cores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(
-        dev.compute_with_storage_grid_size(), num_groups
-    )
+    if gated:
+        # Column-major core indexing keeps adjacent row hops on different GDDR6 banks for dual_ab
+        num_cores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(
+            dev.compute_with_storage_grid_size(), num_groups
+        )
+        core_list = []
+        cidx = 0
+        for grp, per in ((cg1, w1), (cg2, w2)):
+            for cr in grp.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        core_list.append((cx, cy, 0, per, cidx))
+                        cidx += 1
+    else:
+        num_cores, grid, core_list = _row_major_split(dev.compute_with_storage_grid_size(), num_groups)
     has_mask = mask is not None
 
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    core_idx = 0
     total_assigned = 0
-    for grp, per in ((cg1, w1), (cg2, w2)):
-        for cr in grp.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    assert per == (num_groups - 1 - core_idx) // num_cores + 1
-                    rd_rt[cx][cy] = [core_idx, per, nt, ct, ctw, num_cores]
-                    cp_rt[cx][cy] = [per, core_idx, num_cores] if (has_mask and dual_ab) else [per]
-                    wr_rt[cx][cy] = [core_idx, per, nt, ct, num_cores]
-                    core_idx += 1
-                    total_assigned += per
-    assert core_idx == num_cores and total_assigned == num_groups
+    for cx, cy, _first, per, core_idx in core_list:
+        assert per == (num_groups - 1 - core_idx) // num_cores + 1
+        rd_rt[cx][cy] = [core_idx, per, nt, ct, ctw, num_cores]
+        cp_rt[cx][cy] = [per, core_idx, num_cores] if (has_mask and dual_ab) else [per]
+        wr_rt[cx][cy] = [core_idx, per, nt, ct, num_cores]
+        total_assigned += per
+    assert total_assigned == num_groups
 
+    gather_split = 0 if gated else 16
+    second_count = TILE - gather_split
     cbs = [
-        _cb(0, 16, ttnn.bfloat16, grid),      # cb_p (4x GRAN prefetch)
-        _cb(3, 32, ttnn.bfloat16, grid),      # cb_gather (full group = 64 KB)
-        _cb(16, 64, ttnn.bfloat16, grid),     # cb_mid (double-buffered 2 groups = 128 KB)
-        _cb(17, 32, ttnn.bfloat8_b, grid),    # cb_out_bfp8 (4x GRAN_PACK = 34.8 KB)
+        _cb(0, 16, ttnn.bfloat16, grid),                   # cb_p (4x GRAN_READ)
+        _cb(4, second_count if gather_split == 0 else 2 * second_count, ttnn.bfloat16, grid),
+        _cb(16, 64, ttnn.bfloat16, grid),                  # cb_mid (double-buffered 2 groups)
+        _cb(17, 32, ttnn.bfloat8_b, grid),                 # cb_out_bfp8 (4x GRAN_PACK)
     ]
+    if gather_split > 0:
+        cbs.append(_cb(3, 2 * gather_split, ttnn.bfloat16, grid))  # cb_gather0 (BRISC NOC0)
     if gated:
-        cbs.append(_cb(1, 16, ttnn.bfloat16, grid))  # cb_g (no cb_sig: fused in 8 BF16 DEST regs)
+        cbs.append(_cb(1, 16, ttnn.bfloat16, grid))        # cb_g (4x GRAN_READ)
     if has_mask:
-        cbs.append(_cb(2, 4, ttnn.bfloat16, grid))   # cb_mask (depth 4 = 8 KB for 2-group pipeline)
+        cbs.append(_cb(2, 4, ttnn.bfloat16, grid))         # cb_mask (depth 4 for 2-group pipeline)
 
-    rct = list(ttnn.TensorAccessorArgs(src_t).get_compile_time_args())
+    rct = [gather_split, 0, 1] + list(ttnn.TensorAccessorArgs(src_t).get_compile_time_args())
     if has_mask:
         rct.extend(ttnn.TensorAccessorArgs(mask).get_compile_time_args())
-    wct = []
+    wct = [gather_split, 0, 1]
     for o in outs:
         wct.extend(ttnn.TensorAccessorArgs(o).get_compile_time_args())
     defs = []
@@ -529,7 +665,7 @@ def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = F
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_pack_bfp8.cpp"),
-        source_type=src, core_ranges=grid, compile_time_args=[],
+        source_type=src, core_ranges=grid, compile_time_args=[gather_split],
         runtime_args=cp_rt, defines=defs,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -537,7 +673,10 @@ def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = F
             math_approx_mode=bool(approx_sigmoid),
         ),
     )
-    return [reader, writer, compute], cbs
+    sems = _sems(grid, 2)
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+    _set_addr_mode(pd)
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
 def trimul_gated_move_bfp8(xw, p_slice: int, g_slice: int, slice_c: int, *,
@@ -560,16 +699,13 @@ def trimul_gated_move_bfp8(xw, p_slice: int, g_slice: int, slice_c: int, *,
             xw, [out], B, N, slice_c, Cw, gated=True, dual_ab=False,
             approx_sigmoid=approx_sigmoid, mask=mask,
         )
-    kernels, cbs = entry
     rd_args = [xw.buffer_address(), p_slice // TILE, g_slice // TILE]
     io_tensors = [xw, out]
     if has_mask:
         rd_args.append(mask.buffer_address())
         io_tensors = [xw, mask, out]
-    kernels[0].common_runtime_args = rd_args
-    kernels[1].common_runtime_args = [out.buffer_address()]
     STATS["gated_move_bfp8"][0] += 1
-    ttnn.generic_op(io_tensors, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    _dispatch_cached(io_tensors, entry, rd_args, [out.buffer_address()])
     return out
 
 
@@ -602,7 +738,6 @@ def trimul_gated_move_ab_bfp8(xw, a_p_slice: int, a_g_slice: int,
             xw, [out_a, out_b], B, N, slice_c, Cw,
             gated=True, dual_ab=True, approx_sigmoid=approx_sigmoid, mask=mask,
         )
-    kernels, cbs = entry
     rd_args = [
         xw.buffer_address(), a_p_slice // TILE, a_g_slice // TILE,
         b_p_slice // TILE, b_g_slice // TILE,
@@ -611,10 +746,8 @@ def trimul_gated_move_ab_bfp8(xw, a_p_slice: int, a_g_slice: int,
     if has_mask:
         rd_args.append(mask.buffer_address())
         io_tensors = [xw, mask, out_a, out_b]
-    kernels[0].common_runtime_args = rd_args
-    kernels[1].common_runtime_args = [out_a.buffer_address(), out_b.buffer_address()]
     STATS["gated_move_ab_bfp8"][0] += 1
-    ttnn.generic_op(io_tensors, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    _dispatch_cached(io_tensors, entry, rd_args, [out_a.buffer_address(), out_b.buffer_address()])
     return out_a, out_b
 
 
@@ -635,11 +768,8 @@ def trimul_move_fwd_bfp8(x):
         entry = _CACHE_PACK[key] = _build_pack_bfp8(
             x, [out], B, N, C, C, gated=False, dual_ab=False, approx_sigmoid=False
         )
-    kernels, cbs = entry
-    kernels[0].common_runtime_args = [x.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
     STATS["move_fwd_bfp8"][0] += 1
-    ttnn.generic_op([x, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    _dispatch_cached([x, out], entry, [x.buffer_address()], [out.buffer_address()])
     return out
 
 
@@ -651,30 +781,26 @@ def _build_move_back_bfp8(x, out, B, C, N, in_bfp8: bool):
     dev = x.device()
     nt, ct = N // TILE, C // TILE
     num_groups = B * nt * nt * ct
-    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(dev.compute_with_storage_grid_size(), num_groups)
+    num_cores, grid, core_list = _row_major_split(dev.compute_with_storage_grid_size(), num_groups)
 
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    first = 0
-    for grp, per in ((cg1, w1), (cg2, w2)):
-        for cr in grp.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rd_rt[cx][cy] = [first, per, nt, ct]
-                    cp_rt[cx][cy] = [per]
-                    wr_rt[cx][cy] = [first, per, nt, ct]
-                    first += per
-    assert first == num_groups
+    for cx, cy, _first, per, cidx in core_list:
+        assert per == (num_groups - 1 - cidx) // num_cores + 1
+        rd_rt[cx][cy] = [cidx, per, nt, ct, num_cores]
+        cp_rt[cx][cy] = [per]
+        wr_rt[cx][cy] = [cidx, per, nt, ct, num_cores]
 
     cbs = [
-        _cb(0, 64, x.dtype, grid),            # cb_raw (double-buffered)
-        _cb(1, 8, ttnn.bfloat16, grid),       # cb_in
-        _cb(16, 8, ttnn.bfloat16, grid),      # cb_out
+        _cb(0, 64, x.dtype, grid),            # cb_raw (double-buffered 2 groups)
+        _cb(1, 32, ttnn.bfloat16, grid),      # cb_in0 (BRISC NOC0 rows 0..15, double-buffered)
+        _cb(2, 32, ttnn.bfloat16, grid),      # cb_in1 (NCRISC NOC1 rows 16..31, double-buffered)
+        _cb(16, 64, ttnn.bfloat16, grid),     # cb_out (double-buffered 2 groups)
     ]
     if in_bfp8:
-        cbs.append(_cb(24, 32, ttnn.bfloat16, grid))  # cb_stage
+        cbs.append(_cb(24, 64, ttnn.bfloat16, grid))  # cb_stage (double-buffered 2 groups)
 
-    rct = list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
-    wct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    rct = [0, 1] + list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+    wct = [0, 1] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     defs = [("IN_BFP8", "1")] if in_bfp8 else []
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
@@ -682,7 +808,7 @@ def _build_move_back_bfp8(x, out, B, C, N, in_bfp8: bool):
         kernel_source=str(KERNEL_DIR / "reader_move_back_bfp8.cpp"),
         source_type=src, core_ranges=grid, compile_time_args=rct,
         runtime_args=rd_rt, common_runtime_args=[0],
-        config=ttnn.ReaderConfigDescriptor(),
+        defines=defs, config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer_move_back_bfp8.cpp"),
@@ -698,7 +824,10 @@ def _build_move_back_bfp8(x, out, B, C, N, in_bfp8: bool):
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
         ),
     )
-    return [reader, writer, compute], cbs
+    sems = _sems(grid, 2)
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+    _set_addr_mode(pd)
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
 def trimul_move_back_bfp8(x):
@@ -716,11 +845,8 @@ def trimul_move_back_bfp8(x):
     entry = _CACHE_BACK.get(key)
     if entry is None:
         entry = _CACHE_BACK[key] = _build_move_back_bfp8(x, out, B, C, N, in_bfp8)
-    kernels, cbs = entry
-    kernels[0].common_runtime_args = [x.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
     STATS["move_back_bfp8"][0] += 1
-    ttnn.generic_op([x, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    _dispatch_cached([x, out], entry, [x.buffer_address()], [out.buffer_address()])
     return out
 
 
@@ -758,21 +884,18 @@ def _build_move_back_ln(x, out, gamma, beta, B, C, N, eps, in_bfp8: bool):
     nt, ct = N // TILE, C // TILE
     c_tiles = ct * TILE
     num_units = B * nt * nt
-    _, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(dev.compute_with_storage_grid_size(), num_units)
+    num_cores, grid, core_list = _row_major_split(dev.compute_with_storage_grid_size(), num_units)
 
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    first = 0
-    for grp, per in ((cg1, w1), (cg2, w2)):
-        for cr in grp.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rd_rt[cx][cy] = cp_rt[cx][cy] = wr_rt[cx][cy] = [first, per]
-                    first += per
-    assert first == num_units
+    for cx, cy, _first, per, cidx in core_list:
+        assert per == (num_units - 1 - cidx) // num_cores + 1
+        rd_rt[cx][cy] = [cidx, per, num_cores]
+        cp_rt[cx][cy] = [cidx, per]
+        wr_rt[cx][cy] = [cidx, per, num_cores, cidx & 7]
 
     bf16, f32 = ttnn.bfloat16, ttnn.float32
-    # Double-buffer pillar staging when L1 allows (C=128)
-    work_bytes = (6 * ct) * 2048 + (3 * ct + 4) * 4096 + 2048
+    # Double-buffer pillar staging when L1 allows (both C=128 and C=256 fit!)
+    work_bytes = (6 * ct) * 2048 + (3 * ct + 3) * 4096
     if in_bfp8:
         raw_depth = 2 if (2 * c_tiles * 1088 + c_tiles * 2048 + work_bytes <= L1_BUDGET) else 1
         stage_depth = 1
@@ -781,13 +904,12 @@ def _build_move_back_ln(x, out, gamma, beta, B, C, N, eps, in_bfp8: bool):
         stage_depth = 2 if (2 * c_tiles * 2048 + work_bytes <= L1_BUDGET) else 1
 
     cbs = [
-        _cb(1, 2 * ct, bf16, grid),           # cb_in
-        _cb(2, ct, bf16, grid),               # cb_gamma
-        _cb(3, ct, bf16, grid),               # cb_beta
-        _cb(4, 1, bf16, grid),                # cb_scaler
-        _cb(5, 1, f32, grid),                 # cb_eps
+        _cb(1, ct, bf16, grid),               # cb_in0 (even rows from BRISC NOC0)
+        _cb(2, ct, bf16, grid),               # cb_gamma (pre-broadcast all 32 rows)
+        _cb(3, ct, bf16, grid),               # cb_beta (pre-broadcast all 32 rows)
+        _cb(4, 1, bf16, grid),                # cb_scaler (bf16 1/C for fp32 row reduction)
+        _cb(5, ct, bf16, grid),               # cb_in1 (odd rows from NCRISC NOC1)
         _cb(6, 1, f32, grid),                 # cb_mean
-        _cb(7, 1, f32, grid),                 # cb_var
         _cb(8, 1, f32, grid),                 # cb_rstd
         _cb(9, ct, f32, grid),                # cb_x
         _cb(10, ct, f32, grid),               # cb_xc
@@ -798,13 +920,13 @@ def _build_move_back_ln(x, out, gamma, beta, B, C, N, eps, in_bfp8: bool):
     if in_bfp8:
         cbs.append(_cb(0, raw_depth * c_tiles, ttnn.bfloat8_b, grid))  # cb_raw
 
-    inv = struct.unpack("<I", struct.pack("<f", 1.0 / C))[0] >> 16
-    scaler = (inv << 16) | inv
+    scaler_bf16 = struct.unpack("<I", struct.pack("<f", 1.0 / C))[0] >> 16
+    scaler_packed = scaler_bf16 | (scaler_bf16 << 16)
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
 
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    rct = [nt, ct, scaler, eps_bits] + acc(x) + acc(gamma) + acc(beta)
-    wct = [nt, ct] + acc(out)
+    rct = [nt, ct, scaler_packed, stage_depth, 0, 1] + acc(x) + acc(gamma) + acc(beta)
+    wct = [nt, ct, stage_depth, 0, 1] + acc(out)
     defs = [("IN_BFP8", "1")] if in_bfp8 else []
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
@@ -822,13 +944,16 @@ def _build_move_back_ln(x, out, gamma, beta, B, C, N, eps, in_bfp8: bool):
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_move_back_ln.cpp"),
-        source_type=src, core_ranges=grid, compile_time_args=[ct],
+        source_type=src, core_ranges=grid, compile_time_args=[ct, eps_bits],
         runtime_args=cp_rt, defines=defs,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True,
         ),
     )
-    return [reader, writer, compute], cbs
+    sems = _sems(grid, 2)
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+    _set_addr_mode(pd)
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
 def trimul_move_back_ln(x, gamma_row, beta_row, eps: float = 1e-5):
@@ -848,11 +973,12 @@ def trimul_move_back_ln(x, gamma_row, beta_row, eps: float = 1e-5):
         entry = _CACHE_BACK_LN[key] = _build_move_back_ln(
             x, out, gamma_row, beta_row, B, C, N, eps, in_bfp8
         )
-    kernels, cbs = entry
-    kernels[0].common_runtime_args = [x.buffer_address(), gamma_row.buffer_address(), beta_row.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
     STATS["move_back_ln"][0] += 1
-    ttnn.generic_op([x, gamma_row, beta_row, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    _dispatch_cached(
+        [x, gamma_row, beta_row, out], entry,
+        [x.buffer_address(), gamma_row.buffer_address(), beta_row.buffer_address()],
+        [out.buffer_address()],
+    )
     return out
 
 
