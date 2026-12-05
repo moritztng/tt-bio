@@ -1071,7 +1071,7 @@ class ResidentPairBuilder:
         dtype=None,
         *,
         pair_stacked: dict | None = None,
-        build_z: bool = True,
+        need_z: bool = True,
         allow_dedup: bool = True,
     ) -> tuple[object, _PairStepCache]:
         """SPMD ``candidates`` across a ``MeshDevice``: builds per-chip ``[K, n, n, c]`` on card."""
@@ -1108,7 +1108,7 @@ class ResidentPairBuilder:
             )
             ttnn.deallocate(bins_tt)
 
-            if not build_z:
+            if not need_z:
                 cache = _PairStepCache(k, n, dedup_all, C, F_const, F_step_k, ws_parts)
                 return None, cache
 
@@ -1201,45 +1201,44 @@ class ResidentPairBuilder:
             if all_candidates:
                 F_step_w = cache.F_step_k
                 cache.F_step_k = None
+            elif len(set(win_indices)) == 1:
+                w = int(win_indices[0])
+                if cache.k == 1 and w == 0:
+                    F_step_w = cache.F_step_k
+                    cache.F_step_k = None
+                else:
+                    F_step_w = ttnn.slice(cache.F_step_k, [0, w * nn2, 0], [1, (w + 1) * nn2, self.step_w])
+                    _safe_dealloc(cache.F_step_k, keep=F_step_w)
+                    cache.F_step_k = None
+            else:
+                if cache.F_step_k is not None and cache.F_step_k.is_allocated():
+                    ttnn.deallocate(cache.F_step_k)
+                cache.F_step_k = None
+                win_bins = torch.cat(
+                    [encs[r].bins_step[int(win_indices[r]):int(win_indices[r]) + 1].reshape(1, nn2)
+                     for r in range(world)],
+                    dim=0,
+                ).contiguous()
+                win_bins_tt = put_sharded(win_bins, self.device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                F_step_w = ttnn.embedding(
+                    win_bins_tt, self._tbl_step, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(win_bins_tt)
+
+            if all_candidates or cache.dedup:
                 F_const_w = cache.F_const
                 C_w = cache.C
                 cache.F_const = None
                 cache.C = None
             else:
-                if len(set(win_indices)) == 1:
-                    w = int(win_indices[0])
-                    F_step_w = ttnn.slice(cache.F_step_k, [0, w * nn2, 0], [1, (w + 1) * nn2, self.step_w])
-                    _safe_dealloc(cache.F_step_k, keep=F_step_w)
-                    cache.F_step_k = None
-                else:
-                    if cache.F_step_k is not None and cache.F_step_k.is_allocated():
-                        ttnn.deallocate(cache.F_step_k)
-                    cache.F_step_k = None
-                    win_bins = torch.cat(
-                        [encs[r].bins_step[int(win_indices[r]):int(win_indices[r]) + 1].reshape(1, nn2)
-                         for r in range(world)],
-                        dim=0,
-                    ).contiguous()
-                    win_bins_tt = put_sharded(win_bins, self.device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-                    F_step_w = ttnn.embedding(
-                        win_bins_tt, self._tbl_step, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                    ttnn.deallocate(win_bins_tt)
-
-                if cache.dedup:
-                    F_const_w = cache.F_const
-                    C_w = cache.C
-                    cache.F_const = None
-                    cache.C = None
-                else:
-                    fc_3d = ttnn.reshape(cache.F_const, (cache.k, nn2, self.const_w))
-                    F_const_w = select_per_rank_candidate(fc_3d, win_indices, self.device)
-                    _safe_dealloc(fc_3d, keep=cache.F_const)
-                    _safe_dealloc(cache.F_const, keep=F_const_w)
-                    cache.F_const = None
-                    C_w = select_per_rank_candidate(cache.C, win_indices, self.device)
-                    _safe_dealloc(cache.C, keep=C_w)
-                    cache.C = None
+                fc_3d = ttnn.reshape(cache.F_const, (cache.k, nn2, self.const_w))
+                F_const_w = select_per_rank_candidate(fc_3d, win_indices, self.device)
+                _safe_dealloc(fc_3d, keep=cache.F_const)
+                _safe_dealloc(cache.F_const, keep=F_const_w)
+                cache.F_const = None
+                C_w = select_per_rank_candidate(cache.C, win_indices, self.device)
+                _safe_dealloc(cache.C, keep=C_w)
+                cache.C = None
 
             rows_flat = self._mm_f_wt(F_step_w, cache.ws_parts, cfg)
             for t in cache.ws_parts:
