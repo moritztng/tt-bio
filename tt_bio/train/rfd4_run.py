@@ -2492,7 +2492,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         with dfolds.recording(device_pack=pack) as sd:
             trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on")
             trunk.grad_checkpoint = _grad_ckpt
-            RB["prewarmed"] = len([m.prewarm(a.n, a.micro_bs) for m in trimuls(trunk) if hasattr(m, "prewarm")])
+            RB["prewarmed"] = len([m.prewarm(a.n, 1) for m in trimuls(trunk) if hasattr(m, "prewarm")])
             if real:
                 dheads = DeviceHeads(glue, dev, state=sd)
                 glue._device_heads = dheads
