@@ -4,10 +4,11 @@
 
 // Single-pass fused RFD4 PairBuilder index-to-TILE_LAYOUT bf16 embedding packer reader
 // (tt_bio/rfd4/nontrunk_fused.py):
-//   Reads compact uint8-packed (PACK_BYTES=1, 4 fields/u32) or uint16-packed (PACK_BYTES=2,
-//   2 fields/u32) indices (1 DRAM page per 32-row tile-row!), decodes all one-hot
-//   (step + large_oh + small_oh) and scalar (binary + ternary) features directly into swizzled
-//   32x32 bf16 TILE_LAYOUT tiles in cb_out, eliminating ~20 eager ops and cutting PCIe H2D by up to 7x.
+//   Reads compact uint8-packed (PACK_BYTES=1, 4 fields/u32), uint16-packed (PACK_BYTES=2,
+//   2 fields/u32), or bit-packed 1-word (PACK_BYTES=3: [oh0:8][oh1:8][oh2:4][scalar:12])
+//   indices (1 DRAM page per 32-row tile-row!), decodes all one-hot (step + large_oh + small_oh)
+//   and scalar (binary + ternary) features directly into swizzled 32x32 bf16 TILE_LAYOUT tiles
+//   in cb_out, eliminating ~20 eager ops and cutting PCIe H2D by up to 7x.
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
@@ -97,7 +98,8 @@ void kernel_main() {
     constexpr uint32_t cb_idx = tt::CBIndex::c_0;
     constexpr uint32_t cb_out = tt::CBIndex::c_16;
     constexpr auto idx_args = TensorAccessorArgs<TA_OFF>();
-    const auto sidx = TensorAccessor(idx_args, idx_addr, 32u * W_FIELDS * PACK_BYTES);
+    constexpr uint32_t IDX_PAGE_BYTES = (PACK_BYTES == 3u) ? (32u * 4u) : (32u * W_FIELDS * PACK_BYTES);
+    const auto sidx = TensorAccessor(idx_args, idx_addr, IDX_PAGE_BYTES);
     const uint32_t out_u32_words = Wt * 512;  // 2048 B / 4 B = 512 uint32 per bf16 tile
 
     for (uint32_t tr = 0; tr < num_trs; ++tr) {
@@ -117,7 +119,43 @@ void kernel_main() {
         volatile tt_l1_ptr uint16_t* out16 =
             reinterpret_cast<volatile tt_l1_ptr uint16_t*>(out_l1);
 
-        if constexpr (PACK_BYTES == 1) {
+        if constexpr (PACK_BYTES == 3u) {
+            const volatile tt_l1_ptr uint32_t* row_u32 =
+                reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(idx_l1);
+            for (uint32_t r = 0; r < 32; ++r) {
+                const uint32_t w = row_u32[r];
+                const uint32_t v0 = w & 0xFFu;
+                if (v0 < oh_dim[0]) {
+                    set_bf16(out16, r, oh_off[0] + v0, BF16_POS1);
+                }
+                const uint32_t v1 = (w >> 8) & 0xFFu;
+                if (v1 < oh_dim[1]) {
+                    set_bf16(out16, r, oh_off[1] + v1, BF16_POS1);
+                }
+                const uint32_t v2 = (w >> 16) & 0xFu;
+                if (v2 < oh_dim[2]) {
+                    set_bf16(out16, r, oh_off[2] + v2, BF16_POS1);
+                }
+                if constexpr (HAS_SCALAR != 0) {
+                    const uint32_t st = w >> 20;
+                    if (st != 0) {
+                        for (uint32_t bi = 0; bi < N_BIN; ++bi) {
+                            if ((st >> bi) & 1u) {
+                                set_bf16(out16, r, MISC_OFF + bin_slot[bi], BF16_POS1);
+                            }
+                        }
+                        if constexpr (TERN_SLOT != 0xFFFFu) {
+                            const uint32_t tv = st >> N_BIN;
+                            if (tv == 1u) {
+                                set_bf16(out16, r, MISC_OFF + TERN_SLOT, BF16_POS1);
+                            } else if (tv == 2u) {
+                                set_bf16(out16, r, MISC_OFF + TERN_SLOT, BF16_NEG1);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if constexpr (PACK_BYTES == 1) {
             const volatile tt_l1_ptr uint8_t* row_u8 =
                 reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(idx_l1);
             for (uint32_t r = 0; r < 32; ++r) {
