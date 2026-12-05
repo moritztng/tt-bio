@@ -1194,10 +1194,26 @@ def _matmul(a, b, **kw):
         M = int(a.shape[1] if ta else a.shape[0])
         K = int(a.shape[0] if ta else a.shape[1])
         N = int(b.shape[0] if tb else b.shape[1])
-        if M <= 2048 and N <= 3072 and K >= 256 and N >= 256:
+        if M <= 4096 and N <= 4096 and K >= 256 and N >= 256:
             kw = {**kw, "core_grid": _mm_core_grid(a.device())}
     if not kw.get("transpose_a") or a.dtype == b.dtype:
         return _split_k(a, b, kw) or ttnn.matmul(a, b, **kw)
+    if {a.dtype, b.dtype} == {ttnn.bfloat8_b, ttnn.bfloat16}:
+        # Mixed bfp8/bf16 transpose_a=True hits the same ttnn mixed-dtype bug as fp32/bf16
+        # (rel_L2=inf), while same-dtype bfp8^T @ bfp8 -> fp32 is exact (cos=0.999934 vs fp64)
+        # and lets DW_2D serve without promoting a large bfp8 activation to fp32.
+        tmp = []
+        if a.dtype != ttnn.bfloat8_b:
+            a = ttnn.typecast(a, ttnn.bfloat8_b)
+            tmp.append(a)
+        if b.dtype != ttnn.bfloat8_b:
+            b = ttnn.typecast(b, ttnn.bfloat8_b)
+            tmp.append(b)
+        kw = _mm_layout.plan(a, b, kw)
+        out = _split_k(a, b, kw) or ttnn.matmul(a, b, **kw)
+        for t in tmp:
+            ttnn.deallocate(t)
+        return out
     MIXED_TRANSPOSE_A["promoted"] += 1
     tmp = []
     if a.dtype != ttnn.float32:
@@ -1245,7 +1261,8 @@ MMVJP_DX_CFG: dict = {}
 
 def _mmvjp_ok(*ts):
     for t in ts:
-        if (len(t.shape) != 2 or t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded()
+        if (len(t.shape) != 2 or t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
+                or t.layout != ttnn.TILE_LAYOUT or t.is_sharded()
                 or int(t.shape[0]) % ttnn.TILE_SIZE or int(t.shape[1]) % ttnn.TILE_SIZE):
             return False
     return True
@@ -1336,6 +1353,8 @@ def _mmvjp_dw(x, g, cfg):
     if not MMVJP_MIN:
         return None
     if _mm_layout.dw_2d_eligible(x, g, dtype=ttnn.float32):
+        return None
+    if x.dtype != ttnn.bfloat16 or g.dtype != ttnn.bfloat16:
         return None
     if not (_mmvjp_ok(x, g) and int(x.shape[0]) >= MMVJP_MIN_ROWS):
         MMVJP_STATS["declined"] += 1

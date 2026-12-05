@@ -222,8 +222,17 @@ def _v_matmul(shipped, args, kwargs):
     # operands by keyword and has no `core_grid`, so only the positional `ttnn.matmul` form
     # is in range; `mm_layout.plan` is the identity with the lever off.
     if shipped is ttnn.matmul and len(ra) > 1:
-        rk = _mm_layout.plan(ra[0], ra[1], rk)
-    out_v = shipped(*ra, **rk)
+        if not ta and not tb and len(ra[1].shape) == 2 and bias is None:
+            from . import pair_mm as _pmm
+            out_v = _pmm.matmul(ra[0], ra[1], None, cfg, rk.get("dtype"),
+                                memory_config=rk.get("memory_config"))
+        else:
+            out_v = None
+        if out_v is None:
+            rk = _mm_layout.plan(ra[0], ra[1], rk)
+            out_v = shipped(*ra, **rk)
+    else:
+        out_v = shipped(*ra, **rk)
     ashape, bshape = a.value.shape, b.value.shape
 
     def make():
