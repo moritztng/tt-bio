@@ -619,6 +619,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="overlap cross-host TCP ring all-reduce via AsyncRingReducer (default: on)")
     ap.add_argument("--no-ring-async", dest="ring_async", action="store_false",
                     help="run synchronous TcpRingAllReduce without background overlap (A/B reference)")
+    ap.add_argument("--ring-dtype", choices=("fp32", "bf16"), default="fp32",
+                    help="wire/PCIe dtype for sharded Muon cross-Galaxy ring sync (default: fp32; bf16 halves wire/PCIe volume with fp32 accumulation)")
+    ap.add_argument("--ring-streams", type=int, default=8,
+                    help="parallel TCP streams per hop for --host-ring (default: 8)")
     a = ap.parse_args(argv)
     spmd_mesh_shape = None
     full_mesh_shape = None
@@ -631,6 +635,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         _raw_ring = TcpRingAllReduce(
             a.host_rank, ring_hosts, timeout=a.ring_timeout,
             bind_addr=(a.ring_bind or None),
+            streams=max(1, int(a.ring_streams)),
         )
         host_ring = AsyncRingReducer(_raw_ring) if a.ring_async else _raw_ring
     host_rank = host_ring.rank if host_ring is not None else 0
@@ -2899,6 +2904,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         free_skip=free_skip,
                         tracer=spmd_tracer,
                         host_ring=host_ring,
+                        ring_dtype=a.ring_dtype,
                     )
                     if "xhost_sync_s" in opt_info:
                         xhost_sync_s = float(opt_info["xhost_sync_s"])
@@ -2995,6 +3001,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     spmd_fields["host_world"] = host_ring.world
                     spmd_fields["xhost_sync_s"] = xhost_sync_s
                     spmd_fields["ring_async"] = bool(a.ring_async)
+                    if "xhost_phase" in opt_info:
+                        spmd_fields["xhost_phase"] = opt_info["xhost_phase"]
                     if md not in ("resident", "DIVERGED"):
                         host_ring.check_equal(bytes.fromhex(md))
                 row = dict(step=step + 1, rank=rank, world=world, resident=True, ns_mode=a.ns_mode,
