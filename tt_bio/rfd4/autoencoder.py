@@ -440,6 +440,7 @@ class AEHalf(Module):
                 return read_sharded(tr["out"], dev).float()[:B, :N]
 
             if tr != "eager" and self._ae_seen.get(key, 0) >= 1:
+                tid = None
                 try:
                     fd_buf = put_sharded(feats_pad, dev, dtype=ttnn.float32)
                     ad_buf = put_sharded(att_f, dev, dtype=ttnn.float32)
@@ -449,6 +450,8 @@ class AEHalf(Module):
                     out_buf = put_sharded(
                         torch.zeros(B_pad, Np, n_head, dtype=torch.float32), dev, dtype=ttnn.float32
                     )
+                    # Warm ttnn.copy for out_buf's exact shape/dtype before trace capture.
+                    ttnn.copy(out_buf, out_buf)
                     ttnn.synchronize_device(dev)
                     tid = ttnn.begin_trace_capture(dev, cq_id=0)
                     raw_c = self._forward_on_device_cm(fd_buf, ad_buf, bd_buf, kd_buf)
@@ -466,6 +469,15 @@ class AEHalf(Module):
                     ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
                     return read_sharded(out_buf, dev).float()[:B, :N]
                 except Exception as exc:
+                    if tid is not None:
+                        try:
+                            ttnn.end_trace_capture(dev, tid, cq_id=0)
+                        except Exception:
+                            pass
+                        try:
+                            ttnn.release_trace(dev, tid)
+                        except Exception:
+                            pass
                     self._ae_traces[key] = "eager"
                     if hasattr(tracer, "refusal_reasons"):
                         tracer.refusal_reasons.append(f"ae_encode{key}: {type(exc).__name__}: {exc}")
