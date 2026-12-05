@@ -678,7 +678,8 @@ def _binary(grad_a, grad_b, scalar, out_of_place=None, needs=(True, True), both=
         # An operand is read in the backward if a rule reads it, or if a non-constant fused
         # unary sits on it. Everything else is dead the moment the shipped forward is done,
         # and naming it here is what lets `_tape` leave it unpinned.
-        gate_b = gate and fa is None and _is_sigmoid(kwargs.get("input_tensor_b_activations"))
+        gate_kind = _gate_kind(kwargs.get("input_tensor_b_activations")) if (gate and fa is None) else None
+        gate_b = gate_kind is not None
         if cross:
             need_a, need_b = b.requires_grad, a.requires_grad
         else:
@@ -712,7 +713,7 @@ def _binary(grad_a, grad_b, scalar, out_of_place=None, needs=(True, True), both=
                         and av.shape == bv.shape == g.shape):
                     from . import gate_bw as _gb
                     if _gb.eligible(g, av, bv):
-                        do, dg = _gb.gate_bw(g, av, bv)
+                        do, dg = _gb.gate_bw(g, av, bv, silu=(gate_kind == "silu")) if gate_kind == "silu" else _gb.gate_bw(g, av, bv)
                         a.add_grad(do)
                         b.add_grad(dg)
                         return
@@ -773,11 +774,23 @@ _VERBS["subtract"] = _binary(
 _MUL_BOTH = lambda g, av, bv: ttnn.mul_bw(g, av, bv)
 
 
-def _is_sigmoid(acts) -> bool:
+def _gate_kind(acts):
     acts = list(acts or ())
+    if len(acts) != 1:
+        return None
     u = getattr(ttnn, "UnaryOpType", None)
-    return (len(acts) == 1 and u is not None and hasattr(u, "SIGMOID")
-            and getattr(acts[0], "op_type", acts[0]) == u.SIGMOID)
+    if u is None:
+        return None
+    op = getattr(acts[0], "op_type", acts[0])
+    if hasattr(u, "SIGMOID") and op == u.SIGMOID:
+        return "sigmoid"
+    if hasattr(u, "SILU") and op == u.SILU:
+        return "silu"
+    return None
+
+
+def _is_sigmoid(acts) -> bool:
+    return _gate_kind(acts) == "sigmoid"
 
 
 _VERBS["multiply"] = _binary(*_MUL, both=_MUL_BOTH, gate=True, cross=True)
@@ -1277,7 +1290,10 @@ def _reblock_vjp(dims):
 
         def make():
             def bw(g):
-                x.add_grad(ttnn.permute(g, dims))
+                if hasattr(g, "memory_config"):
+                    x.add_grad(_permute_back(g, list(dims)))
+                else:
+                    x.add_grad(ttnn.permute(g, dims))
             return bw
 
         return ag._tape(out_v, [x], make, reads=())

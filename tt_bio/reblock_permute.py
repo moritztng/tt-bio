@@ -1199,12 +1199,12 @@ def eligible_gated(xw, slice_c, memory_config) -> bool:
 KERNEL_DIR_GATED_BW = Path(__file__).resolve().parent / "kernels" / "reblock_permute_gated_bw"
 # Whether the tape entry's backward runs this kernel or the composed chain. Default off like every
 # gradient lever; `bindcraft2.fast_round` arms it. Read live, so one process can A/B both arms.
-GATED_BW_FUSED = env_flag("TT_BIO_GATED_BW_FUSED", False)
+GATED_BW_FUSED = env_flag("TT_BIO_GATED_BW_FUSED", True)
 # Write dp and dg straight into the wide projection's gradient (`autograd.Tensor.grad_slab`) at the
 # channel offsets they were read from. The tape otherwise keeps the four slice gradients of a
 # triangle multiplication's in-projection and joins them with one concat into [1, N, N, 4C]
 # (0.446 ms at 288 tokens) before the projection's matmul VJP. Same tiles, new pages: bit-exact.
-GATED_GRAD_PACKED = env_flag("TT_BIO_GATED_GRAD_PACKED", False)
+GATED_GRAD_PACKED = env_flag("TT_BIO_GATED_GRAD_PACKED", True)
 P_BW_CB, G_BW_CB, DP_CB, DG_CB = 1, 2, 16, 17
 _CACHE_GATED_BW: dict = {}
 STATS_GATED_BW = [0, 0]
