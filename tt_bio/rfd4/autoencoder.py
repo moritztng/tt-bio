@@ -433,42 +433,40 @@ class AEHalf(Module):
                 return read_sharded(tr["out"], dev).float()[:B, :N]
 
             if tr != "eager" and self._ae_seen.get(key, 0) >= 1:
-                tid = None
+                bufs = []
                 try:
-                    fd_buf = put_sharded(feats_pad, dev, dtype=ttnn.float32)
-                    ad_buf = put_sharded(att_f, dev, dtype=ttnn.float32)
-                    bd_buf = put_sharded(bias_h, dev, dtype=ttnn.bfloat16)
-                    kd_buf = put_sharded(kmean_h, dev, dtype=ttnn.float32)
+                    fd_buf = put_sharded(feats_pad, dev, dtype=ttnn.float32); bufs.append(fd_buf)
+                    ad_buf = put_sharded(att_f, dev, dtype=ttnn.float32); bufs.append(ad_buf)
+                    bd_buf = put_sharded(bias_h, dev, dtype=ttnn.bfloat16); bufs.append(bd_buf)
+                    kd_buf = put_sharded(kmean_h, dev, dtype=ttnn.float32); bufs.append(kd_buf)
                     n_head = int(self.head_b.shape[-1])
                     out_buf = put_sharded(
                         torch.zeros(B_pad, Np, n_head, dtype=torch.float32), dev, dtype=ttnn.float32
-                    )
-                    # Warm ttnn.copy for out_buf's exact shape/dtype before trace capture.
+                    ); bufs.append(out_buf)
+                    # Warm ttnn.copy for out_buf's exact shape/dtype before fenced trace capture.
                     ttnn.copy(out_buf, out_buf)
                     ttnn.synchronize_device(dev)
-                    tid = ttnn.begin_trace_capture(dev, cq_id=0)
-                    raw_c = self._forward_on_device_cm(fd_buf, ad_buf, bd_buf, kd_buf)
-                    ttnn.copy(raw_c, out_buf)
-                    ttnn.deallocate(raw_c)
-                    ttnn.end_trace_capture(dev, tid, cq_id=0)
-                    tracer._tids.append(tid)
-                    for sl in (fd_buf, ad_buf, bd_buf, kd_buf, out_buf):
+
+                    def _cap_ae():
+                        raw_c = self._forward_on_device_cm(fd_buf, ad_buf, bd_buf, kd_buf)
+                        ttnn.copy(raw_c, out_buf)
+                        ttnn.deallocate(raw_c)
+
+                    # Capture inside SPMDTracer's fenced TraceScratch hole so replay
+                    # intermediates never overlap eager tensors (e.g. acc_dev_grads).
+                    tid = tracer._capture_runs([_cap_ae])[0]
+                    for sl in bufs:
                         tracer._owned_slots.append(sl)
                         tracer._owned_ids.add(id(sl))
-                    tracer.stats["captures"] = tracer.stats.get("captures", 0) + 1
                     self._ae_traces[key] = {
                         "tid": tid, "fd": fd_buf, "ad": ad_buf, "bd": bd_buf, "kd": kd_buf, "out": out_buf,
                     }
                     ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
                     return read_sharded(out_buf, dev).float()[:B, :N]
                 except Exception as exc:
-                    if tid is not None:
+                    for sl in bufs:
                         try:
-                            ttnn.end_trace_capture(dev, tid, cq_id=0)
-                        except Exception:
-                            pass
-                        try:
-                            ttnn.release_trace(dev, tid)
+                            ttnn.deallocate(sl)
                         except Exception:
                             pass
                     self._ae_traces[key] = "eager"
