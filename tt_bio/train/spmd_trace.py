@@ -769,6 +769,7 @@ class SPMDPrefetcher:
         )
         self._inner = ThreadPoolExecutor(max_workers=self._n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
+        self._buf_lock = __import__("threading").Lock()
         self._pending: dict[int, Future] = {}
         self._ir_bufs: Optional[list[torch.Tensor]] = None
         self._ir_buf_shape: Optional[tuple] = None
@@ -868,13 +869,14 @@ class SPMDPrefetcher:
         # while preventing aliasing across ``prefetch_depth`` queued steps + active step).
         ir_shape = (world * k_local, n_tok, ir_pad_in)
         n_slots = max(2, self.prefetch_depth + 2)
-        if self._ir_bufs is None or self._ir_buf_shape != ir_shape or len(self._ir_bufs) != n_slots:
-            self._ir_bufs = [
-                torch.zeros(ir_shape, dtype=torch.float32)
-                for _ in range(n_slots)
-            ]
-            self._ir_buf_shape = ir_shape
-        ir_static = self._ir_bufs[step_idx % len(self._ir_bufs)]
+        with self._buf_lock:
+            if self._ir_bufs is None or self._ir_buf_shape != ir_shape or len(self._ir_bufs) != n_slots:
+                self._ir_bufs = [
+                    torch.zeros(ir_shape, dtype=torch.float32)
+                    for _ in range(n_slots)
+                ]
+                self._ir_buf_shape = ir_shape
+            ir_static = self._ir_bufs[step_idx % len(self._ir_bufs)]
         ir_static.zero_()
 
         # Vectorized batched fast path across all `world` ranks (collapses 32x Python

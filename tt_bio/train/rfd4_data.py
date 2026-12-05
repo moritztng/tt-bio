@@ -185,6 +185,8 @@ def _to_torch_tree(obj: Any):
     import torch
 
     if isinstance(obj, Mapping):
+        if not any(isinstance(v, (np.ndarray, Mapping)) for v in obj.values()):
+            return dict(obj)
         return {k: _to_torch_tree(v) for k, v in obj.items()}
     if torch.is_tensor(obj):
         return obj
@@ -900,6 +902,275 @@ class RFD4BatchBridge:
         }
         return (ex_name, expanded, meta, {}, {}), ll_meta
 
+    def _try_prepare_many_batched_partial(
+        self,
+        raw_items: list[Tuple[str, Mapping[str, Any], int, int]],
+    ) -> Optional[dict]:
+        """Vectorized fast-path for ``prepare_many(..., partial_corrupt=True)``.
+
+        Validates and corrupts all ``M`` single-example (B=1), uniform-N, raw (unencoded) items
+        in one batched pass instead of ``M`` per-example Python loops, eliminating ~150x Python
+        GIL/torch-dispatch overhead when running in a background prefetch thread alongside device
+        execution. Bit-identical to the per-example path. Returns ``None`` to fall back on any
+        heterogeneous, pre-corrupted, or pre-encoded batch.
+        """
+        import torch
+        from . import rfd4_objective as RO
+
+        M = len(raw_items)
+        if M == 0:
+            return None
+
+        _tpm0 = time.perf_counter()
+        bts: list[dict] = []
+        names: list[str] = []
+        steps: list[int] = []
+        ex_idxs: list[int] = []
+        N_common: Optional[int] = None
+        has_coords_nm_all = True
+        has_coords_all = True
+        has_bb_ca_any = False
+        has_ccm_all = True
+        has_ccm_any = False
+
+        for ex_name, raw_batch, step, example_idx in raw_items:
+            if not isinstance(raw_batch, Mapping):
+                return None
+            # Fall back for pre-corrupted or pre-encoded items.
+            if (
+                isinstance(raw_batch.get("x_1"), Mapping)
+                or raw_batch.get("x_t") is not None
+                or raw_batch.get("t") is not None
+                or raw_batch.get("local_latents") is not None
+                or raw_batch.get("z_latent") is not None
+            ):
+                return None
+            pm = raw_batch.get("padding_mask")
+            if pm is None or not torch.is_tensor(pm) or pm.ndim != 2 or int(pm.shape[0]) != 1:
+                return None
+            n_i = int(pm.shape[1])
+            if n_i < 1:
+                return None
+            if N_common is None:
+                N_common = n_i
+            elif n_i != N_common:
+                return None
+            bt = dict(_to_torch_tree(raw_batch))
+            if bt.get("bb_ca") is not None:
+                has_bb_ca_any = True
+            if bt.get("coords_nm") is None:
+                has_coords_nm_all = False
+            if bt.get("coords") is None:
+                has_coords_all = False
+            if bt.get("coord_cond_mask") is not None:
+                has_ccm_any = True
+            else:
+                has_ccm_all = False
+            bts.append(bt)
+            names.append(ex_name or self._name_for(bt, 0))
+            steps.append(int(step))
+            ex_idxs.append(int(example_idx))
+
+        if (not has_coords_nm_all and not has_coords_all) or (has_ccm_any and not has_ccm_all) or has_bb_ca_any:
+            return None
+        assert N_common is not None
+        N = N_common
+
+        # Pure-Python shape validation across all M examples (0 torch ops / 0 GIL drops).
+        for bt in bts:
+            for key, tail in REQUIRED_BATCH_KEYS.items():
+                v = bt.get(key)
+                if v is None:
+                    return None
+                if not torch.is_tensor(v) or tuple(int(d) for d in v.shape) != (1, N) + tail:
+                    return None
+            for key, tail in AE_ENCODER_KEYS.items():
+                v = bt.get(key)
+                if v is None:
+                    return None
+                if not torch.is_tensor(v) or tuple(int(d) for d in v.shape) != (1, N) + tail:
+                    return None
+
+        # Stack only the keys needed for AE encoding + flow-matching corruption (~12 ops total).
+        _BATCH_KEYS = (
+            "atom37_mask",
+            "chain_iid",
+            "incident_bond_type_counts",
+            "ground_truth_element",
+            "charge",
+            "token_type",
+            "padding_mask",
+            "is_in_context_conditioning",
+            "supports_local_latent",
+            "is_resolved_mask",
+            "molecule_iid",
+        )
+        stacked_all: dict[str, Any] = {}
+        for k in _BATCH_KEYS:
+            stacked_all[k] = torch.cat([d[k] for d in bts], dim=0)
+        for bkey in ("padding_mask", "is_in_context_conditioning", "supports_local_latent", "is_resolved_mask"):
+            if stacked_all[bkey].dtype != torch.bool:
+                stacked_all[bkey] = stacked_all[bkey].bool()
+                for i, bt in enumerate(bts):
+                    bt[bkey] = stacked_all[bkey][i:i + 1]
+        if has_ccm_all:
+            stacked_all["coord_cond_mask"] = torch.cat([d["coord_cond_mask"] for d in bts], dim=0)
+        if has_coords_nm_all:
+            stacked_all["coords_nm"] = torch.cat([d["coords_nm"] for d in bts], dim=0)
+            if not stacked_all["coords_nm"].is_floating_point() or not bool(stacked_all["coords_nm"].isfinite().all()):
+                return None
+            if has_coords_all:
+                stacked_all["coords"] = torch.cat([d["coords"] for d in bts], dim=0)
+            else:
+                c_ang = stacked_all["coords_nm"].float() * 10.0
+                stacked_all["coords"] = c_ang
+                for i, bt in enumerate(bts):
+                    if bt.get("coords") is None:
+                        bt["coords"] = c_ang[i:i + 1]
+        else:
+            c_ang = torch.cat([d["coords"] for d in bts], dim=0)
+            if not c_ang.is_floating_point() or not bool(c_ang.isfinite().all()):
+                return None
+            stacked_all["coords"] = c_ang
+            stacked_all["coords_nm"] = c_ang.float() / 10.0
+            for i, bt in enumerate(bts):
+                if bt.get("coords_nm") is None:
+                    bt["coords_nm"] = stacked_all["coords_nm"][i:i + 1]
+
+        # Draw per-example RNG in the exact same order as the per-example path (bit-identical).
+        K = self.exploration_k
+        D = self.latent_dim
+        ae_noise_arr = np.empty((M, N, D), dtype=np.float32) if self.sample_ae_noise else None
+        t_bb_all = np.empty((M, K), dtype=np.float64)
+        t_ll_all = np.empty((M, K), dtype=np.float64)
+        eps_bb_all = np.empty((M, K, N, 3), dtype=np.float64)
+        eps_ll_all = np.empty((M, K, N, D), dtype=np.float64)
+
+        pad_np = stacked_all["padding_mask"].cpu().numpy()
+        icc_np = stacked_all["is_in_context_conditioning"].cpu().numpy()
+        sll_np = stacked_all["supports_local_latent"].cpu().numpy()
+        gid_np = stacked_all["molecule_iid"].cpu().numpy().astype(np.int64, copy=False)  # [M, N]
+
+        emit_bb = pad_np & ~icc_np              # [M, N] bool
+        emit_ll = emit_bb & sll_np              # [M, N] bool
+        if has_ccm_all:
+            ccm_np = stacked_all["coord_cond_mask"].cpu().numpy().astype(bool, copy=False)
+            off_bb = emit_bb & ~ccm_np
+        else:
+            off_bb = emit_bb
+
+        off_shift = np.zeros((M, K, N, 3), dtype=np.float64)
+        for i in range(M):
+            rng = np.random.default_rng(np.random.SeedSequence([self.seed, steps[i], ex_idxs[i]]))
+            if ae_noise_arr is not None:
+                ae_noise_arr[i] = rng.standard_normal((N, D)).astype(np.float32)
+            t_bb_all[i] = RO.sample_t(rng, (1,), "bb_ca")[0]
+            t_ll_all[i] = RO.sample_t(rng, (1,), "local_latents")[0]
+            eps_bb_all[i] = rng.standard_normal((K, N, 3))
+            eps_ll_all[i] = rng.standard_normal((K, N, D))
+            gid_i = gid_np[i]
+            off_i = off_bb[i]
+            uniq_all = np.unique(gid_i)
+            offsets_i = {int(g): rng.standard_normal((K, 3)) for g in uniq_all}
+            for g in np.unique(gid_i[off_i]):
+                gm = off_i & (gid_i == g)
+                off_shift[i, :, gm, :] += (RO.STOCHASTIC_CENTERING_SCALE * offsets_i[int(g)])[:, None, :]
+
+        # Vectorized float64 corruption over all [M, K, N, ...] (bit-identical to RO.corrupt).
+        e_bb = emit_bb[:, None, :, None].astype(np.float64)
+        x0_bb = eps_bb_all * e_bb
+        cnt_bb = np.maximum(e_bb.sum(-2, keepdims=True), 1e-12)
+        x0_bb = (x0_bb - (x0_bb * e_bb).sum(-2, keepdims=True) / cnt_bb) * e_bb
+        ca_all = stacked_all["coords_nm"][:, :, 1, :].float().cpu().numpy().astype(np.float64)  # [M, N, 3]
+        x1_bb = np.broadcast_to(ca_all[:, None, :, :], (M, K, N, 3)) * e_bb
+        x0_bb_off = (x0_bb + off_shift) * e_bb
+        t_bb_e = t_bb_all[:, :, None, None]
+        xt_bb = ((1.0 - t_bb_e) * x0_bb_off + t_bb_e * x1_bb) * e_bb
+
+        e_ll = emit_ll[:, None, :, None].astype(np.float64)
+        x0_ll = eps_ll_all * e_ll
+        x1_ll_zero = np.zeros((M, K, N, D), dtype=np.float32)
+        xt_ll_zero = np.zeros((M, K, N, D), dtype=np.float32)
+
+        x0_bb_t = torch.from_numpy(x0_bb.astype(np.float32))
+        x1_bb_t = torch.from_numpy(x1_bb.astype(np.float32))
+        xt_bb_t = torch.from_numpy(xt_bb.astype(np.float32))
+        x0_ll_t = torch.from_numpy(x0_ll.astype(np.float32))
+        x1_ll_t = torch.from_numpy(x1_ll_zero)
+        xt_ll_t = torch.from_numpy(xt_ll_zero)
+        t_bb_t = torch.from_numpy(t_bb_all.astype(np.float32))
+        t_ll_t = torch.from_numpy(t_ll_all.astype(np.float32))
+
+        entries: list[dict] = []
+        depth_cache: dict[int, int] = {}
+        for i in range(M):
+            st = steps[i]
+            d = depth_cache.get(st)
+            if d is None:
+                d = int(self.recycle_depth(st))
+                depth_cache[st] = d
+            meta = {"depth": d, "seed": self.seed, "winners": np.array([-1], dtype=np.int64)}
+            expanded = _repeat_tree(bts[i], K)
+            expanded["x_0"] = {"bb_ca": x0_bb_t[i], "local_latents": x0_ll_t[i]}
+            expanded["x_1"] = {"bb_ca": x1_bb_t[i], "local_latents": x1_ll_t[i]}
+            expanded["x_t"] = {"bb_ca": xt_bb_t[i], "local_latents": xt_ll_t[i]}
+            expanded["t"] = {"bb_ca": t_bb_t[i], "local_latents": t_ll_t[i]}
+            expanded["strict_feats"] = True
+            entries.append({
+                "kind": "need_ae_partial",
+                "ex_name": names[i],
+                "bt": bts[i],
+                "ae_noise": None,
+                "N": N,
+                "result": (names[i], expanded, meta, {}, {}),
+                "ll_meta": None,
+            })
+
+        _tpm1 = time.perf_counter()
+        _AE_KEYS = (
+            "atom37_mask",
+            "coords_nm",
+            "coords",
+            "chain_iid",
+            "incident_bond_type_counts",
+            "ground_truth_element",
+            "charge",
+            "token_type",
+            "padding_mask",
+            "is_in_context_conditioning",
+            "supports_local_latent",
+        )
+        ae_stacked = {k: stacked_all[k] for k in _AE_KEYS if k in stacked_all}
+        stacked_noise = torch.from_numpy(ae_noise_arr) if ae_noise_arr is not None else None
+        _tpm2 = time.perf_counter()
+        if isinstance(self.ae_encoder, FrozenAEEncoder) and getattr(self.ae_encoder, "_encoder", None) is not None:
+            ae_prepped = self.ae_encoder.prepare_encode(ae_stacked, validate=False)
+        elif hasattr(self.ae_encoder, "prepare_encode") and getattr(self.ae_encoder, "_encoder", None) is not None:
+            ae_prepped = self.ae_encoder.prepare_encode(ae_stacked)
+        else:
+            ae_prepped = None
+        _tpm3 = time.perf_counter()
+
+        emit_ll_k = np.broadcast_to(emit_ll[:, None, :].astype(np.float64), (M, K, N))
+        batched_ae = {
+            "indices": list(range(M)),
+            "N": N,
+            "stacked": None if ae_prepped is not None else ae_stacked,
+            "noise": stacked_noise,
+            "prepped": ae_prepped,
+            "ll_stacked": {
+                "emit_ll": emit_ll_k,
+                "t_ll": t_ll_all,
+                "x0_ll": x0_ll,
+            },
+        }
+        return {
+            "entries": entries,
+            "batched_ae": batched_ae,
+            "partial_corrupt": True,
+            "_pm_sub": (_tpm1 - _tpm0, _tpm2 - _tpm1, _tpm3 - _tpm2),
+        }
+
     def prepare_many(
         self,
         raw_items: list[Tuple[str, Mapping[str, Any], int, int]],
@@ -916,13 +1187,19 @@ class RFD4BatchBridge:
         """
         import torch
 
-        entries: list[dict] = []
-        ae_indices: list[int] = []
-        ae_ns: set[int] = set()
         can_batch_ae = bool(
             self.ae_encoder is not None
             and (isinstance(self.ae_encoder, FrozenAEEncoder) or getattr(self.ae_encoder, "supports_batch", False))
         )
+        if partial_corrupt and can_batch_ae:
+            fast = self._try_prepare_many_batched_partial(raw_items)
+            if fast is not None:
+                return fast
+
+        _tpm0 = time.perf_counter()
+        entries: list[dict] = []
+        ae_indices: list[int] = []
+        ae_ns: set[int] = set()
 
         for ex_name, raw_batch, step, example_idx in raw_items:
             bt = dict(_to_torch_tree(raw_batch))
@@ -1002,6 +1279,9 @@ class RFD4BatchBridge:
             ae_indices.append(idx)
             ae_ns.add(N)
 
+        _tpm1 = time.perf_counter()
+        _tpm2 = _tpm1
+        _tpm3 = _tpm1
         batched_ae = None
         if ae_indices and can_batch_ae and len(ae_ns) == 1:
             ae_bts = [entries[i]["bt"] for i in ae_indices]
@@ -1042,12 +1322,14 @@ class RFD4BatchBridge:
                 torch.cat([entries[i]["ae_noise"] for i in ae_indices], dim=0)
                 if self.sample_ae_noise else None
             )
+            _tpm2 = time.perf_counter()
             if isinstance(self.ae_encoder, FrozenAEEncoder) and getattr(self.ae_encoder, "_encoder", None) is not None:
                 ae_prepped = self.ae_encoder.prepare_encode(stacked, validate=False)
             elif hasattr(self.ae_encoder, "prepare_encode") and getattr(self.ae_encoder, "_encoder", None) is not None:
                 ae_prepped = self.ae_encoder.prepare_encode(stacked)
             else:
                 ae_prepped = None
+            _tpm3 = time.perf_counter()
             ll_stacked = None
             if partial_corrupt:
                 ll_stacked = {
@@ -1063,7 +1345,12 @@ class RFD4BatchBridge:
                 "prepped": ae_prepped,
                 "ll_stacked": ll_stacked,
             }
-        return {"entries": entries, "batched_ae": batched_ae, "partial_corrupt": partial_corrupt}
+        return {
+            "entries": entries,
+            "batched_ae": batched_ae,
+            "partial_corrupt": partial_corrupt,
+            "_pm_sub": (_tpm1 - _tpm0, _tpm2 - _tpm1, _tpm3 - _tpm2),
+        }
 
     def finish_many_inplace(
         self,
