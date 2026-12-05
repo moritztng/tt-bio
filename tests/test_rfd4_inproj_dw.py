@@ -12,11 +12,10 @@ Covers:
 """
 from __future__ import annotations
 
+from pathlib import Path
 import os
 import types
 import pytest
-
-from tt_bio import mm_layout, pair_mm
 
 
 def _has_tt_device() -> bool:
@@ -28,7 +27,7 @@ def _has_tt_device() -> bool:
 # ---------------------------------------------------------------------------
 
 def test_dw_splitk_kernel_sources_exist():
-    kdir = mm_layout._DW_SPLITK_DIR
+    kdir = Path(__file__).resolve().parents[1] / "tt_bio" / "kernels" / "dw_splitk"
     for fname in ("reader_in0.cpp", "writer_in1_out.cpp", "compute.cpp"):
         p = kdir / fname
         assert p.is_file(), f"Missing split-K kernel source: {p}"
@@ -36,6 +35,8 @@ def test_dw_splitk_kernel_sources_exist():
 
 
 def test_pair_mm_tables_have_12x44_and_bh_fidelity_overrides():
+    pytest.importorskip("ttnn")
+    from tt_bio import pair_mm
     for dt in ("bf16", "b8"):
         assert (12, 44) in pair_mm._BLOCK_TR[dt]
         assert (44, 12) in pair_mm._BLOCK_TR[dt]
@@ -54,7 +55,7 @@ def test_pair_mm_tables_have_12x44_and_bh_fidelity_overrides():
 
 def test_pair_mm_config_selects_fidelity_aware_bh_blocks(monkeypatch):
     ttnn = pytest.importorskip("ttnn")
-    from tt_bio import tenstorrent as TT
+    from tt_bio import pair_mm, tenstorrent as TT
 
     monkeypatch.setattr(TT, "COMPUTE_GRID_MAIN", (12, 10))
     monkeypatch.setattr(TT, "lever", lambda name: name in ("pair_mm", "pair_mm_tr"))
@@ -84,6 +85,8 @@ def test_pair_mm_config_selects_fidelity_aware_bh_blocks(monkeypatch):
 
 
 def test_dw_splitk_tables_divisibility():
+    pytest.importorskip("ttnn")
+    from tt_bio import mm_layout
     for tbl in (mm_layout._DW_SPLITK_MIXED, mm_layout._DW_SPLITK_BF16_H4, mm_layout._DW_SPLITK_BF16_H2):
         for (mt, nt), (swap, S, sx, sy, kb) in tbl.items():
             m_eff, n_eff = (nt, mt) if swap else (mt, nt)
@@ -104,8 +107,8 @@ def test_dw_splitk_tables_divisibility():
 def tt_dev():
     if not _has_tt_device():
         pytest.skip("No Tenstorrent device available")
-    import ttnn
-    from tt_bio import tenstorrent as TT
+    ttnn = pytest.importorskip("ttnn")
+    from tt_bio import mm_layout, pair_mm, tenstorrent as TT
 
     dev = ttnn.open_device(device_id=0)
     g = dev.compute_with_storage_grid_size()
@@ -156,6 +159,7 @@ def _dram_alloc_bytes(dev) -> int:
 def test_dw_matmul_parity_and_no_leak(tt_dev, K, M, N, dt_a_name, dt_b_name, fid_name):
     import torch
     import ttnn
+    from tt_bio import mm_layout
 
     dt_map = {"bf16": ttnn.bfloat16, "b8": ttnn.bfloat8_b}
     fid = ttnn.MathFidelity.HiFi4 if fid_name == "H4" else ttnn.MathFidelity.HiFi2
@@ -204,7 +208,7 @@ def test_dw_matmul_parity_and_no_leak(tt_dev, K, M, N, dt_a_name, dt_b_name, fid
 def test_pair_mm_inproj_12x44_parity_and_no_leak(tt_dev, monkeypatch):
     import torch
     import ttnn
-    from tt_bio import tenstorrent as TT
+    from tt_bio import pair_mm, tenstorrent as TT
 
     monkeypatch.setattr(TT, "lever", lambda name: name in ("pair_mm", "pair_mm_tr"))
     torch.manual_seed(23)
