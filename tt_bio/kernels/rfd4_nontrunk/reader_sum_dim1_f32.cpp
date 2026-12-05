@@ -35,7 +35,7 @@ void kernel_main() {
         for (uint32_t m0 = 0; m0 < Mt; m0 += RED_BATCH) {
             const uint32_t rem = Mt - m0;
             const uint32_t cnt = (rem < RED_BATCH) ? rem : RED_BATCH;
-            cb_reserve_back(cb_in, cnt);
+            cb_reserve_back(cb_in, RED_BATCH);
             uint32_t w = get_write_ptr(cb_in);
             for (uint32_t c = 0; c < cnt; ++c, w += tb) {
                 noc_async_read_page(k_base + m_idx * Wt, ssrc, w);
@@ -44,7 +44,7 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
-            cb_push_back(cb_in, cnt);
+            cb_push_back(cb_in, RED_BATCH);
         }
     }
 }

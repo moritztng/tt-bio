@@ -457,9 +457,9 @@ def test_all_six_blackhole_kernels_parity():
     try:
         torch.manual_seed(0)
 
-        # 1 & 2. pair_norm_adaln_fwd + pair_norm_adaln_bw
-        for B in (1, 4):
-            N, C = 64, 384
+        # 1 & 2. pair_norm_adaln_fwd + pair_norm_adaln_bw (incl. B=2, N=32 where cpb % 3 != 0)
+        for B, N in ((1, 64), (2, 32), (4, 64)):
+            C = 384
             eps1, eps2 = 1e-5, 1e-6
             x = torch.randn(B, N, N, C, dtype=torch.float32)
             lnw = torch.randn(C, dtype=torch.float32) * 0.2 + 1.0
@@ -561,12 +561,13 @@ def test_all_six_blackhole_kernels_parity():
             assert torch.equal(ttnn.to_torch(o_tt), t_in.transpose(-2, -1))
             ttnn.deallocate(t_tt); ttnn.deallocate(o_tt)
 
-        # 5. sum_dim1_batch3d_f32 exact fp32
-        t3 = torch.randn(14, 128, 64, dtype=torch.float32)
-        t3_tt = ttnn.from_torch(t3, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
-        s3_tt = sum_dim1_batch3d_f32(t3_tt)
-        assert rel(ttnn.to_torch(s3_tt).double(), t3.double().sum(dim=1, keepdim=True)) < 1e-6
-        ttnn.deallocate(t3_tt); ttnn.deallocate(s3_tt)
+        # 5. sum_dim1_batch3d_f32 exact fp32 (incl. non-multiple-of-3 Mt and multi-output cores)
+        for K, M, C_s3 in ((14, 128, 64), (32, 64, 384), (32, 160, 384)):
+            t3 = torch.randn(K, M, C_s3, dtype=torch.float32)
+            t3_tt = ttnn.from_torch(t3, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
+            s3_tt = sum_dim1_batch3d_f32(t3_tt)
+            assert rel(ttnn.to_torch(s3_tt).double(), t3.double().sum(dim=1, keepdim=True)) < 1e-6
+            ttnn.deallocate(t3_tt); ttnn.deallocate(s3_tt)
 
         # 6. heads_fm_seq_loss_grad exact fp32 (both small D_ll=8/C=21 and RFD4 D_ll=32/C=147)
         for B, N_s, D_ll, C_s in ((4, 128, 8, 21), (4, 256, 32, 147)):
