@@ -377,12 +377,13 @@ class PrefetchedStep:
 
 
 class SPMDPrefetcher:
-    """Single-slot background prefetcher computing step ``t+1``'s weight-free features during step ``t``.
+    """Multi-step ring-buffered background prefetcher for SPMD weight-free host features.
 
     Computes freshly from ``rank_bts`` on every step (zero cross-step batch caching), touches
-    zero trainable weights and zero ``ttnn`` handles, and hides host feature extraction behind
-    the pure-C++ ``replay_win_pair_bwd_fold`` + optimizer trace window (~500 ms) with zero GIL
-    contention against ``cand_pair`` / ``cand_prep``.
+    zero trainable weights and zero ``ttnn`` handles, and hides host DataLoader + feature
+    extraction behind the pure-C++ ``replay_win_pair_bwd_fold`` + optimizer trace window with
+    a configurable ``prefetch_depth`` ring buffer so rare DataLoader parse spikes never stall
+    the mesh. A single FIFO background worker preserves exact sequential ``DataLoader`` order.
     """
 
     def __init__(
@@ -392,18 +393,18 @@ class SPMDPrefetcher:
         res_pair=None,
         cond_reg=None,
         max_workers: Optional[int] = None,
+        prefetch_depth: int = 4,
     ):
-        import os as _os
-
         self.factory_split = factory_split
         self.res_pair = res_pair
         self.cond_reg = cond_reg
+        self.prefetch_depth = max(1, int(prefetch_depth))
         n_workers = (
             2 if max_workers is None else max(1, int(max_workers))
         )
         self._inner = ThreadPoolExecutor(max_workers=n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
-        self._pending: Optional[Tuple[int, Future]] = None
+        self._pending: dict[int, Future] = {}
         self._ir_bufs: Optional[list[torch.Tensor]] = None
         self._ir_buf_shape: Optional[tuple] = None
         self._cf_bufs: Optional[list[torch.Tensor]] = None
@@ -425,15 +426,17 @@ class SPMDPrefetcher:
         world = len(rank_bts)
         k_local = int(rank_bts[0]["padding_mask"].shape[0])
         n_tok = int(rank_bts[0]["padding_mask"].shape[1])
-        # Double-buffer contiguous ir_static across steps (eliminates ~100 MB mmap/page-fault churn per step).
+        # Ring-buffer contiguous ir_static across steps (eliminates ~100 MB mmap/page-fault churn per step
+        # while preventing aliasing across ``prefetch_depth`` queued steps + active step).
         ir_shape = (world * k_local, n_tok, ir_pad_in)
-        if self._ir_bufs is None or self._ir_buf_shape != ir_shape:
+        n_slots = max(2, self.prefetch_depth + 2)
+        if self._ir_bufs is None or self._ir_buf_shape != ir_shape or len(self._ir_bufs) != n_slots:
             self._ir_bufs = [
-                torch.zeros(ir_shape, dtype=torch.float32),
-                torch.zeros(ir_shape, dtype=torch.float32),
+                torch.zeros(ir_shape, dtype=torch.float32)
+                for _ in range(n_slots)
             ]
             self._ir_buf_shape = ir_shape
-        ir_static = self._ir_bufs[step_idx & 1]
+        ir_static = self._ir_bufs[step_idx % len(self._ir_bufs)]
         ir_static.zero_()
 
         def _one_rank(item):
@@ -555,14 +558,13 @@ class SPMDPrefetcher:
         )
 
     def submit(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> None:
-        if self._pending is not None and self._pending[0] == step_idx:
+        if step_idx in self._pending:
             return
-        self._pending = (step_idx, self._bg.submit(self._compute, step_idx, rank_bts))
+        self._pending[step_idx] = self._bg.submit(self._compute, step_idx, rank_bts)
 
     def get(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
-        if self._pending is not None and self._pending[0] == step_idx:
-            _, fut = self._pending
-            self._pending = None
+        fut = self._pending.pop(step_idx, None)
+        if fut is not None:
             return fut.result()
         return self._compute(step_idx, rank_bts)
 
@@ -576,36 +578,36 @@ class SPMDPrefetcher:
         return rank_items, pref
 
     def submit_live(self, step_idx: int, fetch_fn) -> None:
-        if self._pending is not None and self._pending[0] == step_idx:
+        if step_idx in self._pending:
             return
-        self._pending = (step_idx, self._bg.submit(self._compute_live, step_idx, fetch_fn))
+        self._pending[step_idx] = self._bg.submit(self._compute_live, step_idx, fetch_fn)
 
     def get_live(self, step_idx: int, fetch_fn) -> Tuple[list, PrefetchedStep]:
-        if self._pending is not None and self._pending[0] == step_idx:
-            _, fut = self._pending
-            self._pending = None
+        fut = self._pending.pop(step_idx, None)
+        if fut is not None:
             return fut.result()
         return self._compute_live(step_idx, fetch_fn)
 
     def submit_raw(self, step_idx: int, prep_fn) -> None:
-        if self._pending is not None and self._pending[0] == step_idx:
+        if step_idx in self._pending:
             return
-        self._pending = (step_idx, self._bg.submit(prep_fn))
+        self._pending[step_idx] = self._bg.submit(prep_fn)
 
     def get_raw(self, step_idx: int, prep_fn):
-        if self._pending is not None and self._pending[0] == step_idx:
-            _, fut = self._pending
-            self._pending = None
+        fut = self._pending.pop(step_idx, None)
+        if fut is not None:
             return fut.result()
         return prep_fn()
 
     def close(self) -> None:
-        if self._pending is not None:
+        for fut in list(self._pending.values()):
             try:
-                self._pending[1].result()
+                fut.cancel()
+                if not fut.cancelled():
+                    fut.result(timeout=5.0)
             except Exception:
                 pass
-            self._pending = None
+        self._pending.clear()
         self._bg.shutdown(wait=False)
         self._inner.shutdown(wait=False)
 
@@ -1050,11 +1052,14 @@ class DeviceWinnerGlue:
         self._cf_orig_in = int(glue.cond_factory.linear_out.weight.shape[1])
         self._traces: dict[tuple, Any] = {}
 
-    def _trace_key(self, n_tok: int, m1_tok, trunk_dtype, dev_masters: Mapping[str, Any]) -> tuple:
+    def _trace_key(
+        self, n_tok: int, m1_tok, trunk_dtype, dev_masters: Mapping[str, Any], b_local: int = 1,
+    ) -> tuple:
         def _addr(t):
             return t.buffer_address() if hasattr(t, "buffer_address") else id(t)
 
         return (
+            int(b_local),
             int(n_tok),
             m1_tok is not None,
             None if m1_tok is None else str(m1_tok.dtype),
@@ -1424,7 +1429,7 @@ class DeviceWinnerGlue:
     def forward(
         self,
         stacked_bw: Mapping[str, Any],
-        win_indices: Sequence[int],
+        win_indices: Optional[Sequence[int]],
         k_local: int,
         *,
         prefetched: Optional[PrefetchedStep],
@@ -1439,19 +1444,19 @@ class DeviceWinnerGlue:
         from .mesh_dp import put_sharded
 
         self._ensure_gather_mats(stacked_bw)
-        world = len(win_indices)
         mask = stacked_bw["padding_mask"]
+        n_ex = int(mask.shape[0])
         n_tok = int(mask.shape[1])
 
         if prefetched is not None:
-            is_k1_id = (k_local == 1 and all(int(w) == 0 for w in win_indices))
+            is_k1_id = (win_indices is None) or (k_local == 1 and all(int(w) == 0 for w in win_indices))
             if is_k1_id:
                 ir_pad = prefetched.ir_static
                 if prefetched.cf_static is not None:
                     cf_buf = prefetched.cf_static
                 else:
                     cf_row = prefetched.cf_static_2d
-                    cf_buf = cf_row.unsqueeze(1).expand(world, n_tok, int(cf_row.shape[-1])).clone()
+                    cf_buf = cf_row.unsqueeze(1).expand(n_ex, n_tok, int(cf_row.shape[-1])).clone()
                     cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
                         cf_buf[:, :, :self.split.cf.total_dim], mask,
                     )
@@ -1462,7 +1467,7 @@ class DeviceWinnerGlue:
                     cf_buf = prefetched.cf_static.index_select(0, flat_idx)
                 else:
                     cf_row = prefetched.cf_static_2d.index_select(0, flat_idx)
-                    cf_buf = cf_row.unsqueeze(1).expand(world, n_tok, int(cf_row.shape[-1])).clone()
+                    cf_buf = cf_row.unsqueeze(1).expand(n_ex, n_tok, int(cf_row.shape[-1])).clone()
                     cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
                         cf_buf[:, :, :self.split.cf.total_dim], mask,
                     )
@@ -1499,9 +1504,10 @@ class DeviceWinnerGlue:
         with ag.no_grad():
             ir_tt = put_sharded(ir_pad, self.device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
             cf_tt = put_sharded(cf_buf, self.device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            b_local = int(ir_tt.shape[0])
 
             tkey = (
-                self._trace_key(n_tok, m1_tok, trunk_dtype, dev_masters)
+                self._trace_key(n_tok, m1_tok, trunk_dtype, dev_masters, b_local=b_local)
                 if (self.tracer is not None and self.tracer.enabled) else None
             )
             tr = self._traces.get(tkey) if tkey is not None else None
@@ -1520,7 +1526,7 @@ class DeviceWinnerGlue:
                     "traced": tr,
                     "ir_dyn_cat": ir_dyn_cat,
                     "cf_dyn_cat": cf_dyn_cat,
-                    "world": world,
+                    "world": n_ex,
                     "n_tok": n_tok,
                 }
                 return s_i_dev, c_out_dev, saved
@@ -1554,7 +1560,7 @@ class DeviceWinnerGlue:
             "m_f32_owned": m_f32_owned,
             "ir_dyn_cat": ir_dyn_cat,
             "cf_dyn_cat": cf_dyn_cat,
-            "world": world,
+            "world": n_ex,
             "n_tok": n_tok,
         }
         if want_cap:
