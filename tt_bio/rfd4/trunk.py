@@ -456,32 +456,39 @@ class PairBiasAttention(Module):
             ttnn.deallocate(q)
             ttnn.deallocate(k)
             q, k = qn, kn
-        qkv = ttnn.concat([q, k, v], dim=-1)
-        for t in (q, k, v):
-            ttnn.deallocate(t)
-        q, k, v = self._split_heads(qkv, self.n_heads)
         own = bias is None
         if own:
             bias = self.pair_bias(z, pair_bias_mask)
-        # The kernel config and the exact exponential are worth 3.19e-2 -> 2.05e-2 rel_rms against
-        # float64 on the parity case: the default call runs the scores at a lower fidelity and an
-        # approximate exp, and this attention's output is a near-cancelling average over the whole
-        # token axis, which magnifies both.
-        # `work` (batch x heads, SDPA_FILL) lets the q chunk narrow until the grid is full.
-        n = int(q.shape[2])
-        work = int(q.shape[0]) * self.n_heads if SDPA_FILL else 0
-        sdpa_ckc = getattr(self, "_untaped_sdpa_ckc", None) if not ops.taping() else None
-        o = fused_sdpa(q, k, v, attn_mask=bias, scale=self.head_dim ** -0.5,
-                       compute_kernel_config=sdpa_ckc or ckc,
-                       program_config=_sdpa_program_config_for_lengths(n, n, work, site="rfd4_trunk",
-                                                                      d=self.head_dim))
-        for t in (q, k, v) + ((bias,) if own else ()):
-            ttnn.deallocate(t)
-        om = self._merge_heads(o)
-        ttnn.deallocate(o)
-        if om.dtype != self.dtype:
-            o32, om = om, ttnn.typecast(om, self.dtype)
-            ttnn.deallocate(o32)
+        from . import attn_fused as _AF
+        om = _AF.pair_bias_attn(q, k, v, bias, n_heads=self.n_heads,
+                                scale=self.head_dim ** -0.5, out_dtype=self.dtype)
+        if om is not None:
+            for t in (q, k, v) + ((bias,) if own else ()):
+                ttnn.deallocate(t)
+        else:
+            qkv = ttnn.concat([q, k, v], dim=-1)
+            for t in (q, k, v):
+                ttnn.deallocate(t)
+            q, k, v = self._split_heads(qkv, self.n_heads)
+            # The kernel config and the exact exponential are worth 3.19e-2 -> 2.05e-2 rel_rms against
+            # float64 on the parity case: the default call runs the scores at a lower fidelity and an
+            # approximate exp, and this attention's output is a near-cancelling average over the whole
+            # token axis, which magnifies both.
+            # `work` (batch x heads, SDPA_FILL) lets the q chunk narrow until the grid is full.
+            n = int(q.shape[2])
+            work = int(q.shape[0]) * self.n_heads if SDPA_FILL else 0
+            sdpa_ckc = getattr(self, "_untaped_sdpa_ckc", None) if not ops.taping() else None
+            o = fused_sdpa(q, k, v, attn_mask=bias, scale=self.head_dim ** -0.5,
+                           compute_kernel_config=sdpa_ckc or ckc,
+                           program_config=_sdpa_program_config_for_lengths(n, n, work, site="rfd4_trunk",
+                                                                          d=self.head_dim))
+            for t in (q, k, v) + ((bias,) if own else ()):
+                ttnn.deallocate(t)
+            om = self._merge_heads(o)
+            ttnn.deallocate(o)
+            if om.dtype != self.dtype:
+                o32, om = om, ttnn.typecast(om, self.dtype)
+                ttnn.deallocate(o32)
         gated = _mul_sigmoid(om, g) if fuse_g else ttnn.multiply(om, g)
         ttnn.deallocate(om)
         ttnn.deallocate(g)
