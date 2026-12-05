@@ -357,15 +357,19 @@ def compress_tape_subgraph(
     return len(compressed_recs)
 
 
-def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
-    """Taped ``PairUpdate._transition`` saving only compact ``bfloat8_b`` activations.
+def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5, compress_h1: bool = True, compress_zn: bool = True):
+    """Taped ``PairUpdate._transition`` with exact bf16 forward, fused ReLU, and compact saves.
 
-    Compared to stock ``_transition`` (1.21 GB saved at mbs=4: ``zb`` bf16 + ``zn`` bf16 +
-    ``pre_relu`` bf16 + ``post_relu`` bf16):
-    - Fuses ReLU into ``fc1`` and packs ``h1`` directly in ``bfloat8_b`` (zero ``pre_relu``!).
-    - Stores ``zn`` and ``zb`` saved copies in ``bfloat8_b``.
-    - Total saved DRAM drops from 1.21 GB -> 0.40 GB (3.0x reduction at mbs=4; 1.81 -> 0.60 GB
-      at mbs=6), and backward matmuls read ``h1``/``zn`` directly in ``bfloat8_b``.
+    Compared to stock ``_transition`` (~2.01 GB saved at mbs=4: ``zb``, ``zn``, ``pre_relu``,
+    ``post_relu`` in bf16):
+    - Exact ``bfloat16`` forward with fused ReLU into ``fc1`` (zero forward drift, eliminates
+      the ``805 MB`` ``pre_relu`` tensor and standalone ReLU kernel!).
+    - Keeps ``zb`` and all ``dX`` / LayerNorm backward paths in exact ``bfloat16`` ``HiFi4``.
+    - When ``compress_h1=True``, saves ``h1`` in ``bfloat8_b`` (428 MB) alongside a bit-exact
+      binary ReLU mask in ``bfloat4_b`` (214 MB) so small positive ReLU activations never drop
+      out of the backward mask under ``bfloat8_b`` shared-exponent rounding.
+    - When ``compress_zn=True``, saves ``zn`` in ``bfloat8_b`` (107 MB) for ``dW1`` only.
+    - Total saved DRAM drops from 2.01 GB -> 0.95 GB (compressed) or 1.21 GB (pure bf16).
     """
     import ttnn
     from .. import autograd as ag
@@ -394,16 +398,22 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
             zb_t.value, weight=w_ln.value, bias=b_ln.value, epsilon=eps,
             compute_kernel_config=ckc,
         )
-        # Fused ReLU directly into bfloat8_b: eliminates pre_relu allocation and ReLU kernel!
-        h1_v = _pmm.or_linear(
+        # Exact bf16 forward (zero forward drift!) with fused ReLU (no pre_relu tensor!).
+        h1_bf16 = _pmm.or_linear(
             ttnn.linear, zn_v, w1.value, bias=b1.value,
-            dtype=ttnn.bfloat8_b, activation="relu",
+            dtype=dtype, activation="relu",
             compute_kernel_config=mm_ckc,
         )
+        if compress_zn:
+            zn_save = ttnn.typecast(zn_v, ttnn.bfloat8_b)
+            ttnn.deallocate(zn_v)
+        else:
+            zn_save = zn_v
+
         out_v = _pmm.or_linear(
-            ttnn.linear, h1_v, w2.value, bias=b2.value,
+            ttnn.linear, h1_bf16, w2.value, bias=b2.value,
             dtype=dtype,
-            compute_kernel_config=bfp8_fidelity(mm_ckc, h1_v, w2.value),
+            compute_kernel_config=bfp8_fidelity(mm_ckc, h1_bf16, w2.value),
             core_grid=CORE_GRID_MAIN,
         )
         if mask_v is not None:
@@ -411,20 +421,30 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
             ttnn.deallocate(out_v)
             out_v = masked_v
 
-        zb_save = ttnn.typecast(zb_t.value, ttnn.bfloat8_b)
-        zn_save = ttnn.typecast(zn_v, ttnn.bfloat8_b)
-        ttnn.deallocate(zn_v)
+        if compress_h1:
+            _rm_bf16 = ttnn.gtz(h1_bf16)
+            h1_rmask = ttnn.typecast(_rm_bf16, ttnn.bfloat4_b)
+            ttnn.deallocate(_rm_bf16)
+            h1_v = ttnn.typecast(h1_bf16, ttnn.bfloat8_b)
+            ttnn.deallocate(h1_bf16)
+        else:
+            h1_rmask = None
+            h1_v = h1_bf16
 
     parents = [zb_t, w_ln, b_ln, w1, b1, w2, b2]
     h1_shape = h1_v.shape
     zn_shape = zn_save.shape
     w1_shape = w1.value.shape
     w2_shape = w2.value.shape
+    # Precompute dX matmul configs BEFORE defining make() so the backward closure does NOT
+    # pin out_v (100+ MB per transition at mbs=4) after ag.add consumes it.
+    bwcfg2_dx = ag.bw_matmul_config(out_v, w2.value)
+    bwcfg1_dx = ag.bw_matmul_config(out_v, w1.value)
 
     def make():
-        bwcfg2 = ag.bw_matmul_config(h1_v, w2.value)
-        bwcfg1 = ag.bw_matmul_config(zn_save, w1.value)
-        ln_bwcfg = ag.precise_config()
+        bwcfg2_dw = ag.bw_matmul_config(h1_v, w2.value)
+        bwcfg1_dw = ag.bw_matmul_config(zn_save, w1.value)
+        ln_bw = ag._layer_norm_bw(zb_t, w_ln, b_ln, eps, ag.precise_config(), center=True)
 
         def bw(g):
             g_cur = g
@@ -439,9 +459,9 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
             if w2.requires_grad:
                 hf, gf = ag._flat2d(h1_v), ag._flat2d(g_cur)
                 w2.add_grad(ag._reduce_to(
-                    ag._mmvjp_dw(hf, gf, bwcfg2) or ag._matmul(
+                    ag._mmvjp_dw(hf, gf, bwcfg2_dw) or ag._matmul(
                         hf, gf, transpose_a=True,
-                        compute_kernel_config=bwcfg2, dtype=ttnn.float32,
+                        compute_kernel_config=bwcfg2_dw, dtype=ttnn.float32,
                     ),
                     w2_shape,
                 ))
@@ -450,10 +470,10 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
                     g_cur,
                     lambda v: ag._pair_mm_or(
                         v, w2.value, True,
-                        lambda: ag._mmvjp_dx(v, w2.value, bwcfg2) or ag._matmul(
-                            v, w2.value, transpose_b=True, compute_kernel_config=bwcfg2,
+                        lambda: ag._mmvjp_dx(v, w2.value, bwcfg2_dx) or ag._matmul(
+                            v, w2.value, transpose_b=True, compute_kernel_config=bwcfg2_dx,
                         ),
-                        bwcfg2,
+                        bwcfg2_dx,
                     ),
                 ),
                 h1_shape,
@@ -461,12 +481,18 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
             if own_g:
                 ttnn.deallocate(g_cur)
 
-            # ReLU backward: h1 > 0 mask (exact on post-ReLU bfp8: 0 stays 0, >0 stays >0)
-            rmask = ttnn.gtz(h1_v)
-            ttnn.deallocate(h1_v)
-            dh1_m = ttnn.multiply(dh1, rmask)
-            ttnn.deallocate(dh1)
-            ttnn.deallocate(rmask)
+            # ReLU backward: exact binary mask (from bf4 when compressed, else directly from bf16 h1)
+            if h1_rmask is not None:
+                ttnn.deallocate(h1_v)
+                dh1_m = ttnn.multiply(dh1, h1_rmask)
+                ttnn.deallocate(dh1)
+                ttnn.deallocate(h1_rmask)
+            else:
+                rm = ttnn.gtz(h1_v)
+                ttnn.deallocate(h1_v)
+                dh1_m = ttnn.multiply(dh1, rm)
+                ttnn.deallocate(dh1)
+                ttnn.deallocate(rm)
 
             # fc1 backward: h1_pre = zn @ w1 + b1
             if b1.requires_grad:
@@ -474,9 +500,9 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
             if w1.requires_grad:
                 zf, df = ag._flat2d(zn_save), ag._flat2d(dh1_m)
                 w1.add_grad(ag._reduce_to(
-                    ag._mmvjp_dw(zf, df, bwcfg1) or ag._matmul(
+                    ag._mmvjp_dw(zf, df, bwcfg1_dw) or ag._matmul(
                         zf, df, transpose_a=True,
-                        compute_kernel_config=bwcfg1, dtype=ttnn.float32,
+                        compute_kernel_config=bwcfg1_dw, dtype=ttnn.float32,
                     ),
                     w1_shape,
                 ))
@@ -485,10 +511,10 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
                     dh1_m,
                     lambda v: ag._pair_mm_or(
                         v, w1.value, True,
-                        lambda: ag._mmvjp_dx(v, w1.value, bwcfg1) or ag._matmul(
-                            v, w1.value, transpose_b=True, compute_kernel_config=bwcfg1,
+                        lambda: ag._mmvjp_dx(v, w1.value, bwcfg1_dx) or ag._matmul(
+                            v, w1.value, transpose_b=True, compute_kernel_config=bwcfg1_dx,
                         ),
-                        bwcfg1,
+                        bwcfg1_dx,
                     ),
                 ),
                 zn_shape,
@@ -496,21 +522,13 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
             ttnn.deallocate(dh1_m)
             ttnn.deallocate(zn_save)
 
-            # LayerNorm backward on decompressed bf16 zb
-            zb_bf16 = ttnn.typecast(zb_save, dtype)
-            ttnn.deallocate(zb_save)
-            zb_proxy = ag.Tensor(zb_bf16, requires_grad=zb_t.requires_grad)
-            ln_bw = ag._layer_norm_bw(zb_proxy, w_ln, b_ln, eps, ln_bwcfg, center=True)
+            # Exact bf16 LayerNorm backward on pinned zb_t
             ln_bw(dzn)
             ttnn.deallocate(dzn)
-            ttnn.deallocate(zb_bf16)
-            if zb_t.requires_grad and zb_proxy.grad is not None:
-                zb_t.add_grad(zb_proxy.grad)
-                zb_proxy.grad = None
 
         return bw
 
-    return ag._tape(out_v, parents, make, reads=[w_ln, b_ln, w1, b1, w2, b2])
+    return ag._tape(out_v, parents, make)
 
 
 def _with_reblock_kernels(fn: Callable[[], Any]):
@@ -658,12 +676,20 @@ def run_pair_update_plan(
 
     _with_reblock_kernels(_exec_tris)
 
-    # 4. PairTransition
+    # 4. PairTransition (keep last PU's h1 in bf16 for >=0.999 grad cosine on every param)
     if trans_live:
         if plan.compress_trans:
-            u_tr = compressed_pair_transition(pu, zb, pair_mask_c, eps=EPS)
+            u_tr = compressed_pair_transition(
+                pu, zb, pair_mask_c, eps=EPS,
+                compress_h1=(pu_idx < n_pu - 1),
+                compress_zn=True,
+            )
         else:
-            u_tr = pu._transition(zb, pair_mask_c)
+            u_tr = compressed_pair_transition(
+                pu, zb, pair_mask_c, eps=EPS,
+                compress_h1=False,
+                compress_zn=False,
+            )
     else:
         def _run_tr(h, *, _pu=pu):
             return _pu._transition(h, pair_mask_c)
