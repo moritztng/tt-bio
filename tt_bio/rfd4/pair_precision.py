@@ -405,46 +405,49 @@ def _run_trimul_bmm_cycle(
     mask_v = mask.value if isinstance(mask, ag.Tensor) else mask
     mask_bwd = None
 
-    with ag._no_param_scan(), ops.untaped_kernel():
-        # 1. Gated move [B, N, N, Cw] -> (a_t, b_t) [B, C, N, N] + optional 0/1 pair mask on `a_t`
+    def _make_ab(src_v, mv):
         if use_bfp8:
-            fuse_mask = bool(mask_v is not None and TBF.eligible_pack_bfp8_mask(gp_v, mask_v))
+            fuse_m = bool(mv is not None and TBF.eligible_pack_bfp8_mask(src_v, mv))
             ab = TBF.trimul_gated_move_ab_bfp8(
-                gp_v, p_a, g_a, p_b, g_b, slice_c,
-                mask=(mask_v if fuse_mask else None),
+                src_v, p_a, g_a, p_b, g_b, slice_c,
+                mask=(mv if fuse_m else None),
             )
             if ab is None:
-                STATS["trimul_cycle_fallback"] += 1
-                return None, False
-            a_t, b_t = ab
-            if mask_v is not None:
-                if taped:
-                    mask_bwd = ttnn.clone(mask_v)
-                if not fuse_mask:
-                    m4_view = ttnn.unsqueeze(mask_v, 1)
-                    m4_b8 = ttnn.typecast(m4_view, ttnn.bfloat8_b)
-                    a_m = ttnn.multiply(a_t, m4_b8, dtype=ttnn.bfloat8_b)
-                    ttnn.deallocate(a_t)
-                    ttnn.deallocate(m4_b8)
-                    a_t = a_m
-        else:
-            fuse_mask = bool(
-                mask_v is not None
-                and TF.FUSED_MASK
-                and TF.eligible_gated_move(gp_v, slice_c, ttnn.DRAM_MEMORY_CONFIG, mask=mask_v)
-            )
-            a_t = TF.trimul_gated_move(
-                gp_v, p_a, g_a, slice_c,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mask=(mask_v if fuse_mask else None),
-            )
-            b_t = TF.trimul_gated_move(gp_v, p_b, g_b, slice_c, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            if mask_v is not None:
-                if taped:
-                    mask_bwd = ttnn.clone(mask_v)
-                if not fuse_mask:
-                    m4_view = ttnn.unsqueeze(mask_v, 1)
-                    a_t = ttnn.multiply_(a_t, m4_view)
+                return None
+            a_v, b_v = ab
+            if mv is not None and not fuse_m:
+                m4_view = ttnn.unsqueeze(mv, 1)
+                m4_b8 = ttnn.typecast(m4_view, ttnn.bfloat8_b)
+                a_m = ttnn.multiply(a_v, m4_b8, dtype=ttnn.bfloat8_b)
+                ttnn.deallocate(a_v)
+                ttnn.deallocate(m4_b8)
+                a_v = a_m
+            return a_v, b_v
+        fuse_m = bool(
+            mv is not None
+            and TF.FUSED_MASK
+            and TF.eligible_gated_move(src_v, slice_c, ttnn.DRAM_MEMORY_CONFIG, mask=mv)
+        )
+        a_v = TF.trimul_gated_move(
+            src_v, p_a, g_a, slice_c,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mask=(mv if fuse_m else None),
+        )
+        b_v = TF.trimul_gated_move(src_v, p_b, g_b, slice_c, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if mv is not None and not fuse_m:
+            m4_view = ttnn.unsqueeze(mv, 1)
+            a_v = ttnn.multiply_(a_v, m4_view)
+        return a_v, b_v
+
+    with ag._no_param_scan(), ops.untaped_kernel():
+        # 1. Gated move [B, N, N, Cw] -> (a_t, b_t) [B, C, N, N] + optional 0/1 pair mask on `a_t`
+        ab_fwd = _make_ab(gp_v, mask_v)
+        if ab_fwd is None:
+            STATS["trimul_cycle_fallback"] += 1
+            return None, False
+        a_t, b_t = ab_fwd
+        if mask_v is not None and taped:
+            mask_bwd = ttnn.clone(mask_v)
 
         # 2. Forward BMM contraction
         bmm_out_dt = ttnn.bfloat16 if (return_channel_major or not use_bfp8) else ttnn.bfloat8_b
@@ -507,16 +510,64 @@ def _run_trimul_bmm_cycle(
     if not taped:
         return (ag.Tensor(out_v) if isinstance(gp_in_fused, ag.Tensor) else out_v), out_normed
 
+    ab_box: list[Any] = [a_t, b_t]
     mask_box = [mask_bwd]
+    mask_shared: list[Any] = [None]
+
+    def _compact_ab(shared_mask_state: dict[str, Any] | None = None) -> tuple[int, int]:
+        evicted = 0
+        saved = 0
+        with ops.suspend_tape(), ag._no_param_scan():
+            for idx in (0, 1):
+                tv = ab_box[idx]
+                if tv is not None:
+                    try:
+                        if tv.is_allocated():
+                            el = 1
+                            for d in tv.shape:
+                                el *= int(d)
+                            bpe = 1.0625 if tv.dtype == ttnn.bfloat8_b else (4 if tv.dtype == ttnn.float32 else 2)
+                            saved += int(el * bpe)
+                            ttnn.deallocate(tv)
+                            evicted += 1
+                    except Exception:
+                        pass
+                    ab_box[idx] = None
+            if (
+                mask_box[0] is not None
+                and shared_mask_state is not None
+                and shared_mask_state.get("val") is not None
+            ):
+                smv = shared_mask_state["val"]
+                try:
+                    if mask_box[0].shape == smv.shape and mask_box[0].dtype == smv.dtype:
+                        if mask_box[0].is_allocated():
+                            ttnn.deallocate(mask_box[0])
+                        mask_box[0] = smv
+                        shared_mask_state["refs"] += 1
+                        mask_shared[0] = shared_mask_state
+                except Exception:
+                    pass
+        return evicted, saved
 
     def make():
         def bw(g):
             mv = mask_box[0]
             mask_box[0] = None
+            sms = mask_shared[0]
+            mask_shared[0] = None
+            a_cur, b_cur = ab_box[0], ab_box[1]
+            ab_box[0] = ab_box[1] = None
             dc_t = None
             own_dc = False
             try:
-                with ops.untaped_kernel():
+                with ag._no_param_scan(), ops.untaped_kernel():
+                    if a_cur is None or b_cur is None:
+                        ab_rec = _make_ab(gp_t.value, mv)
+                        if ab_rec is None:
+                            raise RuntimeError("trimul_bmm_cycle recompute_ab failed")
+                        a_cur, b_cur = ab_rec
+
                     # 1. Obtain channel-major dC [B, C, N, N]
                     if return_channel_major:
                         if use_dc_bfp8 and g.dtype != ttnn.bfloat8_b:
@@ -534,7 +585,7 @@ def _run_trimul_bmm_cycle(
 
                     # 2. Single-pass fused BMM backward computing BOTH (dA, dB) in BF16
                     dadb = TBF.trimul_bmm_bwd(
-                        dc_t, a_t, b_t,
+                        dc_t, a_cur, b_cur,
                         incoming=incoming,
                         compute_kernel_config=ckc_bwd,
                         out_dtype=ttnn.bfloat16,
@@ -544,15 +595,16 @@ def _run_trimul_bmm_cycle(
                         dc_t = None
                     if dadb is None:
                         if incoming:
-                            da_t = ag.bmm(b_t, g, False, True, compute_kernel_config=ckc_bwd)
-                            db_t = ag.bmm(a_t, g, False, False, compute_kernel_config=ckc_bwd)
+                            da_t = ag.bmm(b_cur, g, False, True, compute_kernel_config=ckc_bwd)
+                            db_t = ag.bmm(a_cur, g, False, False, compute_kernel_config=ckc_bwd)
                         else:
-                            da_t = ag.bmm(g, b_t, False, False, compute_kernel_config=ckc_bwd)
-                            db_t = ag.bmm(g, a_t, True, False, compute_kernel_config=ckc_bwd)
+                            da_t = ag.bmm(g, b_cur, False, False, compute_kernel_config=ckc_bwd)
+                            db_t = ag.bmm(g, a_cur, True, False, compute_kernel_config=ckc_bwd)
                     else:
                         da_t, db_t = dadb
-                    ttnn.deallocate(a_t)
-                    ttnn.deallocate(b_t)
+                    ttnn.deallocate(a_cur)
+                    ttnn.deallocate(b_cur)
+                    a_cur = b_cur = None
 
                     # 3. Gated-move backward directly into gp_t.grad_slab() with `#29` FUSED_MASK
                     xv = gp_t.value
@@ -583,14 +635,33 @@ def _run_trimul_bmm_cycle(
 
                     STATS["trimul_cycle_bfp8_bwd" if use_bfp8 else "trimul_cycle_bf16_bwd"] += 1
             finally:
+                for tv in (a_cur, b_cur):
+                    if tv is not None:
+                        try:
+                            if tv.is_allocated():
+                                ttnn.deallocate(tv)
+                        except Exception:
+                            pass
                 if own_dc and dc_t is not None:
                     ttnn.deallocate(dc_t)
-                if mv is not None:
+                if sms is not None:
+                    sms["refs"] -= 1
+                    if sms["refs"] <= 0 and sms["val"] is not None:
+                        try:
+                            if sms["val"].is_allocated():
+                                ttnn.deallocate(sms["val"])
+                        except Exception:
+                            pass
+                        sms["val"] = None
+                elif mv is not None:
                     ttnn.deallocate(mv)
 
         return bw
 
-    return ag._tape(out_v, [gp_t], make, reads=(0,)), False
+    out_t = ag._tape(out_v, [gp_t], make, reads=(0,))
+    if out_t.node is not None and out_t.node.fn is not None:
+        out_t.node.fn._trimul_cycle_compact = _compact_ab
+    return out_t, False
 
 
 # ---------------------------------------------------------------------------

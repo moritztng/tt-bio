@@ -5,6 +5,7 @@
 // Batched TriangleMultiplication fused (out_norm_bw + move_fwd) reader (P=2, R=16 rows/unit).
 // Reads ab [B, C, N, N] half-tiles into cb_stage_x, then for each row il overlaps DRAM read of
 // dy [B, N, N, C] (cb_g) with L1 gather of ab (cb_in) under a single barrier per row.
+// Prepares fp32 scaler, eps, and ones tiles once at startup to eliminate inner-loop reconfig stalls.
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
@@ -30,7 +31,8 @@ void kernel_main() {
     constexpr uint32_t C = Ct * 32;
     constexpr uint32_t NtNt = Nt * Nt;
 
-    constexpr uint32_t cb_in = 0, cb_g = 1, cb_gamma = 2, cb_scaler = 3, cb_eps = 4, cb_stage_x = 24;
+    constexpr uint32_t cb_in = 0, cb_g = 1, cb_gamma = 2, cb_scaler = 3, cb_eps = 4,
+                       cb_ones = 11, cb_stage_x = 24;
 
     constexpr auto x_args = TensorAccessorArgs<4>();
     constexpr auto g_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -41,9 +43,14 @@ void kernel_main() {
     generate_reduce_scaler(cb_scaler, SCALER);
     {
         cb_reserve_back(cb_eps, 1);
-        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));
-        for (uint32_t i = 0; i < 1024; ++i) p[i] = EPS;
+        volatile tt_l1_ptr uint32_t* pe = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_eps));
+        for (uint32_t i = 0; i < 1024; ++i) pe[i] = EPS;
         cb_push_back(cb_eps, 1);
+
+        cb_reserve_back(cb_ones, 1);
+        volatile tt_l1_ptr uint32_t* po = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ones));
+        for (uint32_t i = 0; i < 1024; ++i) po[i] = 0x3F800000u;  // 1.0f
+        cb_push_back(cb_ones, 1);
     }
     {
         const auto sgm = TensorAccessor(gm_args, gamma_addr);
