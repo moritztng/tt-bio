@@ -582,12 +582,13 @@ def compact_trimul_tape(
     elif (
         x_chunk is not None
         and x_chunk.node is not None
-        and getattr(x_chunk.node, "_trimul_cycle_compact", None) is not None
+        and x_chunk.node.fn is not None
+        and getattr(x_chunk.node.fn, "_trimul_cycle_compact", None) is not None
         and len(x_chunk.node.parents) == 1
         and x_chunk.node.parents[0] is xw
     ):
         bmm_node = x_chunk.node
-        cycle_compact = bmm_node._trimul_cycle_compact
+        cycle_compact = bmm_node.fn._trimul_cycle_compact
     if xw is not None and xw.node is not None and "trimul_in_proj_gout" in _qual(xw.node) and xw.node.parents:
         cand_xn = xw.node.parents[0]
         if (
