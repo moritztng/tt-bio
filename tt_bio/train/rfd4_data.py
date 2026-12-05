@@ -533,14 +533,15 @@ class FrozenAEEncoder:
         self._active_backend = backend
         self._load_count += 1
 
-    def prepare_encode(self, batch: Mapping[str, Any]):
+    def prepare_encode(self, batch: Mapping[str, Any], *, validate: bool = True):
         """Pure-CPU input validation + AE feature extraction (thread-safe once loaded)."""
         self._ensure_loaded()
         bt = _to_torch_tree(batch)
         if bt.get("coords_nm") is None and bt.get("coords") is not None:
             bt = dict(bt)
             bt["coords_nm"] = bt["coords"].float() / 10.0
-        validate_raw_batch(bt, require_ae_inputs=True)
+        if validate:
+            validate_raw_batch(bt, require_ae_inputs=True)
         if self._active_backend == "device" and hasattr(self._encoder, "prepare_encode"):
             return self._encoder.prepare_encode(bt)
         return bt
@@ -1007,6 +1008,23 @@ class RFD4BatchBridge:
             common_keys = set(ae_bts[0].keys())
             for d in ae_bts[1:]:
                 common_keys &= set(d.keys())
+            if getattr(self.ae_encoder, "backend", None) == "device":
+                # Device AE encoder_features only reads these 10 keys; avoid cat'ing huge
+                # unused [1, N, N, C] pair/RLT tensors (saves GBs of transient RAM & page faults).
+                _AE_DEVICE_KEYS = frozenset({
+                    "atom37_mask",
+                    "coords_nm",
+                    "coords",
+                    "chain_iid",
+                    "incident_bond_type_counts",
+                    "ground_truth_element",
+                    "charge",
+                    "token_type",
+                    "padding_mask",
+                    "is_in_context_conditioning",
+                    "supports_local_latent",
+                })
+                common_keys &= _AE_DEVICE_KEYS
             stacked: dict[str, Any] = {}
             for k in common_keys:
                 v0 = ae_bts[0][k]
@@ -1024,11 +1042,12 @@ class RFD4BatchBridge:
                 torch.cat([entries[i]["ae_noise"] for i in ae_indices], dim=0)
                 if self.sample_ae_noise else None
             )
-            ae_prepped = (
-                self.ae_encoder.prepare_encode(stacked)
-                if hasattr(self.ae_encoder, "prepare_encode") and getattr(self.ae_encoder, "_encoder", None) is not None
-                else None
-            )
+            if isinstance(self.ae_encoder, FrozenAEEncoder) and getattr(self.ae_encoder, "_encoder", None) is not None:
+                ae_prepped = self.ae_encoder.prepare_encode(stacked, validate=False)
+            elif hasattr(self.ae_encoder, "prepare_encode") and getattr(self.ae_encoder, "_encoder", None) is not None:
+                ae_prepped = self.ae_encoder.prepare_encode(stacked)
+            else:
+                ae_prepped = None
             ll_stacked = None
             if partial_corrupt:
                 ll_stacked = {
@@ -1039,7 +1058,7 @@ class RFD4BatchBridge:
             batched_ae = {
                 "indices": ae_indices,
                 "N": next(iter(ae_ns)),
-                "stacked": stacked,
+                "stacked": None if ae_prepped is not None else stacked,
                 "noise": stacked_noise,
                 "prepped": ae_prepped,
                 "ll_stacked": ll_stacked,
