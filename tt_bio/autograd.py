@@ -1268,20 +1268,45 @@ def _mmvjp_ok(*ts):
     return True
 
 
+def _mmvjp_dx_narrow_ok(v, w, pre: bool) -> bool:
+    """Narrow-K pair-bias dX: `[M, K] @ [K, N]` where K in 1..31, M >= 16384, N >= 128 tile-aligned."""
+    if (len(v.shape) != 2 or len(w.shape) != 2
+            or v.dtype != ttnn.bfloat16 or w.dtype != ttnn.bfloat16
+            or v.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
+            or v.is_sharded() or w.is_sharded()):
+        return False
+    M, K = int(v.shape[0]), int(v.shape[1])
+    N = int(w.shape[1] if pre else w.shape[0])
+    Kw = int(w.shape[0] if pre else w.shape[1])
+    return (K == Kw and 0 < K < ttnn.TILE_SIZE and M >= 16384 and M % ttnn.TILE_SIZE == 0
+            and N >= 128 and N % ttnn.TILE_SIZE == 0)
+
+
+#: BH 1350 MHz swept (Kt, Nt) -> (M_block, K_block, N_block, subblock_h, subblock_w) for long-M dX.
+_MMVJP_DX_KT_NT = {
+    (24, 12): (8, 6, 2, 4, 1),
+    (12, 24): (8, 4, 4, 1, 4),
+    (32, 12): (8, 4, 2, 4, 1),
+    (12, 12): (8, 2, 2, 2, 2),
+    (12, 8): (8, 6, 4, 1, 4),
+    (8, 12): (8, 8, 2, 2, 2),
+    (1, 12): (4, 1, 4, 2, 2),
+}
+
+
 def _mmvjp_config(M: int, K: int, N: int, table: dict, device, *, fill_small: bool = False):
     """Build a `MinimalMatmulConfig` for `[M, K] @ [K, N]` on `device`, or None for ttnn's default."""
     if not MMVJP_TUNE:
         return None
     T = ttnn.TILE_SIZE
-    Mt, Kt, Nt = M // T, K // T, N // T
+    Mt, Kt, Nt = -(-M // T), -(-K // T), -(-N // T)
     grid = device.compute_with_storage_grid_size()
     spec = table.get((Mt, Kt, Nt)) or table.get((Mt, Nt))
     if spec is None:
         if not fill_small:
-            # Unified dX rule for long-M pair/token projections (screened on BH Galaxy 120c:
-            # m8_k4_n2_s2x2 for Nt<=12 and m8_k4_n4_s1x4 for wider Nt beat default minimal_matmul
-            # by 1.05-1.22x across all 5 RFD4 dX shapes at strictly tighter float64 rel_L2).
-            if Mt >= 128 and Kt % 4 == 0 and Nt >= 8:
+            if Mt >= 128:
+                spec = _MMVJP_DX_KT_NT.get((Kt, Nt))
+            if spec is None and Mt >= 128 and Kt % 4 == 0 and Nt >= 8:
                 if Nt <= 12 and Nt % 2 == 0:
                     spec = (8, 4, 2, 2, 2)
                 elif Nt % 4 == 0:
@@ -1323,7 +1348,7 @@ def _mmvjp_dx(v, w, cfg, pre=False):
     a @ w^T, so dX = v @ w and w is already in the layout minimal_matmul wants."""
     if not MMVJP_MIN:
         return None
-    if not (_mmvjp_ok(v, w) and int(v.shape[0]) >= MMVJP_MIN_ROWS):
+    if not ((_mmvjp_ok(v, w) and int(v.shape[0]) >= MMVJP_MIN_ROWS) or _mmvjp_dx_narrow_ok(v, w, pre)):
         MMVJP_STATS["declined"] += 1
         return None
     wt = w if (pre or (MMVJP_BROKEN and int(w.shape[0]) == int(w.shape[1]))) else ttnn.transpose(w, -2, -1)
@@ -1688,7 +1713,10 @@ def bmm_program_config(a, b, transpose_a: bool = False, transpose_b: bool = Fals
         w = in0_block_w
     else:
         budget = _l1_bank(a.device())
-        asked = largest_divisor(Kt, 8)
+        # Swept on BH 1350 MHz: for TriMul dB (Mt=Nt=Kt=8, transpose_a=True), in0_block_w=2
+        # beats 8 by 5-9% (0.263 vs 0.289 ms B=1, 1.009 vs 1.063 ms B=4) at cos=0.999999.
+        max_w = 2 if (transpose_a and not transpose_b and Mt == 8 and Nt == 8 and Kt == 8) else 8
+        asked = largest_divisor(Kt, max_w)
         w = next((d for d in range(asked, 0, -1) if Kt % d == 0
                   and bmm_cb_bytes(Mt, Nt, d, transpose_a, *tiles, partials) <= budget), None)
         if w != asked:
