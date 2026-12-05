@@ -76,6 +76,9 @@ def _is_real_device(device) -> bool:
     return hasattr(ttnn, "generic_op") and hasattr(device, "compute_with_storage_grid_size")
 
 
+is_real_device = _is_real_device
+
+
 def _tile_bytes(dtype) -> int:
     if dtype == ttnn.bfloat16:
         return 2048
@@ -150,10 +153,15 @@ def _linear_core_split(total_units: int, n_cores: int) -> list[tuple[int, int]]:
 
 
 def _empty_like_dev(shape: Sequence[int], dtype, device, layout=None):
+    lay = ttnn.TILE_LAYOUT if layout is None else layout
+    if hasattr(ttnn, "allocate_tensor_on_device"):
+        return ttnn.allocate_tensor_on_device(
+            ttnn.Shape(list(shape)), dtype, lay, device, ttnn.DRAM_MEMORY_CONFIG,
+        )
     return ttnn.empty(
         list(shape),
         dtype=dtype,
-        layout=ttnn.TILE_LAYOUT if layout is None else layout,
+        layout=lay,
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
@@ -188,6 +196,8 @@ def pair_norm_adaln_fwd(
         raise ValueError(f"pair_norm_adaln_fwd unsupported shape {tuple(x.shape)}")
 
     dst_dt = x.dtype if out_dtype is None else out_dtype
+    if dst_dt not in (ttnn.float32, ttnn.bfloat16):
+        raise ValueError(f"pair_norm_adaln_fwd supports float32/bfloat16, got {dst_dt}")
     out_bf16 = 1 if dst_dt == ttnn.bfloat16 else 0
     z = _empty_like_dev((B, N1, N2, C), dst_dt, dev)
 

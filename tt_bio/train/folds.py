@@ -221,10 +221,18 @@ def _dev_clone_f32(x):
 
 
 def _dev_transpose_2d(x):
-    """Bit-exact 2-D transpose on Tenstorrent (direct for bf16, 3-part bf16 split for fp32)."""
+    """Bit-exact 2-D transpose on Tenstorrent (direct for bf16, fused uint32 C++ kernel or 3-part split for fp32)."""
     import ttnn
     if x.dtype == ttnn.bfloat16:
         return ttnn.transpose(x, -2, -1)
+    from ..rfd4 import nontrunk_fused as _ntf
+    if (
+        _ntf.TRANSPOSE_F32_FUSED
+        and x.dtype == ttnn.float32
+        and x.layout == ttnn.TILE_LAYOUT
+        and _ntf.is_real_device(x.device())
+    ):
+        return _ntf.transpose_f32_exact(x)
     from .device_optim import transpose_exact_f32
     return transpose_exact_f32(x)
 
@@ -671,6 +679,14 @@ def _transpose_grad_f32(t, mode: str = "direct"):
         ttnn.deallocate(hi_tf)
         ttnn.deallocate(lo_tf)
         return out
+    from ..rfd4 import nontrunk_fused as _ntf
+    if (
+        _ntf.TRANSPOSE_F32_FUSED
+        and t.dtype == ttnn.float32
+        and t.layout == ttnn.TILE_LAYOUT
+        and _ntf.is_real_device(t.device())
+    ):
+        return _ntf.transpose_f32_exact(t)
     return transpose_exact_f32(t)
 
 
@@ -741,7 +757,16 @@ def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False, gr
         st = _transpose_grad_f32(stacked, grad_mode)
         ttnn.deallocate(stacked)
     else:
-        st = transpose_exact_f32(stacked)
+        from ..rfd4 import nontrunk_fused as _ntf
+        if (
+            _ntf.TRANSPOSE_F32_FUSED
+            and stacked.dtype == ttnn.float32
+            and stacked.layout == ttnn.TILE_LAYOUT
+            and _ntf.is_real_device(stacked.device())
+        ):
+            st = _ntf.transpose_f32_exact(stacked)
+        else:
+            st = transpose_exact_f32(stacked)
         ttnn.deallocate(stacked)
 
     out = []
@@ -789,6 +814,17 @@ def _sum_dim1_batch3d_exact_f32(x3d):
     from .device_optim import _ckc, _core_grid, _mm_cg, _ones_row_bf16, _split2_bf16
 
     k, m, n = (int(d) for d in x3d.shape)
+    from ..rfd4 import nontrunk_fused as _ntf
+    if (
+        _ntf.SUM_DIM1_F32_FUSED
+        and m >= 32
+        and m % 32 == 0
+        and n % 32 == 0
+        and x3d.dtype == ttnn.float32
+        and x3d.layout == ttnn.TILE_LAYOUT
+        and _ntf.is_real_device(x3d.device())
+    ):
+        return _ntf.sum_dim1_batch3d_f32(x3d)
     cur = x3d
     owned = False
     while m >= 64:
@@ -877,6 +913,7 @@ class DeviceFolds:
         self.consts: dict[int, object] = {}
         self._tuple_bindings: list = []
         self._bound = False
+        self._bwd_plan_cache: dict[tuple[int, ...], tuple] = {}
 
     def _add_node(self, op: str, inputs: tuple[int, ...], attrs: dict, shape: tuple[int, ...]) -> int:
         nid = len(self.nodes)
@@ -900,6 +937,7 @@ class DeviceFolds:
         self.consts.clear()
         self._tuple_bindings.clear()
         self._bound = False
+        self._bwd_plan_cache.clear()
 
         keepalive: list[torch.Tensor] = []
         node_of: dict[int, int] = {}
@@ -1769,132 +1807,144 @@ class DeviceFolds:
         if not grads:
             return {}, idle
 
-        active: set[int] = set()
-        stack = list(grads.keys())
-        while stack:
-            nid = stack.pop()
-            if nid in active:
-                continue
-            active.add(nid)
-            stack.extend(self.nodes[nid].inputs)
+        plan_key = tuple(sorted(grads.keys()))
+        plan = self._bwd_plan_cache.get(plan_key)
+        if plan is None:
+            active: set[int] = set()
+            stack = list(plan_key)
+            while stack:
+                nid = stack.pop()
+                if nid in active:
+                    continue
+                active.add(nid)
+                stack.extend(self.nodes[nid].inputs)
 
-        need_fwd: set[int] = set()
-        for nid in active:
-            node = self.nodes[nid]
-            if node.op == "mul":
-                need_fwd.update(node.inputs)
-        if need_fwd:
-            fstack = list(need_fwd)
-            while fstack:
-                fnid = fstack.pop()
-                for inp in self.nodes[fnid].inputs:
-                    if inp not in need_fwd:
-                        need_fwd.add(inp)
-                        fstack.append(inp)
+            need_fwd: set[int] = set()
+            for nid in active:
+                node = self.nodes[nid]
+                if node.op == "mul":
+                    need_fwd.update(node.inputs)
+            if need_fwd:
+                fstack = list(need_fwd)
+                while fstack:
+                    fnid = fstack.pop()
+                    for inp in self.nodes[fnid].inputs:
+                        if inp not in need_fwd:
+                            need_fwd.add(inp)
+                            fstack.append(inp)
+
+            flevels_sorted: list[tuple[dict[tuple, list[int]], dict[int, list[int]], list[int], list[int]]] = []
+            if need_fwd:
+                fdepth: dict[int, int] = {}
+                flevels: dict[int, list[int]] = {}
+                for nid in sorted(need_fwd):
+                    inps = self.nodes[nid].inputs
+                    lv = 0 if not inps else 1 + max(fdepth[i] for i in inps)
+                    fdepth[nid] = lv
+                    flevels.setdefault(lv, []).append(nid)
+                for lv in sorted(flevels):
+                    t_grp: dict[tuple, list[int]] = {}
+                    v_col_grp: dict[int, list[int]] = {}
+                    m_nids: list[int] = []
+                    o_nids: list[int] = []
+                    for nid in flevels[lv]:
+                        nd = self.nodes[nid]
+                        if nd.op == "t" and len(nd.shape) == 2:
+                            t_grp.setdefault(self.nodes[nd.inputs[0]].shape, []).append(nid)
+                        elif (nd.op == "view" and len(nd.shape) == 2 and nd.shape[1] == 1
+                              and nd.shape[0] % 32 == 0 and self.nodes[nd.inputs[0]].shape == (nd.shape[0],)):
+                            v_col_grp.setdefault(nd.shape[0], []).append(nid)
+                        elif nd.op == "mul":
+                            m_nids.append(nid)
+                        else:
+                            o_nids.append(nid)
+                    for m_dim in list(v_col_grp):
+                        if len(v_col_grp[m_dim]) < 2:
+                            o_nids.extend(v_col_grp.pop(m_dim))
+                    flevels_sorted.append((t_grp, v_col_grp, m_nids, o_nids))
+
+            slice_consumers: dict[int, list[_FoldNode]] = {}
+            for nid in active:
+                node = self.nodes[nid]
+                if node.op == "slice":
+                    slice_consumers.setdefault(node.inputs[0], []).append(node)
+
+            fused_slice_parents: dict[int, tuple[int, list[_FoldNode]]] = {}
+            fused_slice_nids: set[int] = set()
+            for pid, snodes in slice_consumers.items():
+                dims = {sn.attrs["dim"] for sn in snodes}
+                if len(dims) != 1:
+                    continue
+                dim = next(iter(dims))
+                ordered = sorted(snodes, key=lambda sn: sn.attrs["start"])
+                dim_sz = self.nodes[pid].shape[dim]
+                cur = 0
+                ok = True
+                for sn in ordered:
+                    if sn.attrs["start"] != cur:
+                        ok = False
+                        break
+                    cur = sn.attrs["end"]
+                if ok and cur == dim_sz and len(ordered) >= 2:
+                    fused_slice_parents[pid] = (dim, ordered)
+                    for sn in ordered:
+                        fused_slice_nids.add(sn.nid)
+
+            children: dict[int, list[int]] = {nid: [] for nid in active}
+            for nid in active:
+                for inp in self.nodes[nid].inputs:
+                    if inp in active:
+                        children[inp].append(nid)
+            rdepth: dict[int, int] = {}
+            rlevels: dict[int, list[int]] = {}
+            for nid in sorted(active, reverse=True):
+                ch = children[nid]
+                rlv = 0 if not ch else 1 + max(rdepth[c] for c in ch)
+                rdepth[nid] = rlv
+                rlevels.setdefault(rlv, []).append(nid)
+            rlevels_sorted = [rlevels[rlv] for rlv in sorted(rlevels)]
+
+            plan = (flevels_sorted, fused_slice_parents, fused_slice_nids, rlevels_sorted)
+            self._bwd_plan_cache[plan_key] = plan
+        else:
+            flevels_sorted, fused_slice_parents, fused_slice_nids, rlevels_sorted = plan
 
         fvals: dict[int, object] = {}
         owned_fval: set[int] = set()
-        if need_fwd:
-            fdepth: dict[int, int] = {}
-            flevels: dict[int, list[int]] = {}
-            for nid in sorted(need_fwd):
-                inps = self.nodes[nid].inputs
-                lv = 0 if not inps else 1 + max(fdepth[i] for i in inps)
-                fdepth[nid] = lv
-                flevels.setdefault(lv, []).append(nid)
-            for lv in sorted(flevels):
-                t_grp: dict[tuple, list[int]] = {}
-                v_col_grp: dict[int, list[int]] = {}
-                m_nids: list[int] = []
-                o_nids: list[int] = []
-                for nid in flevels[lv]:
-                    nd = self.nodes[nid]
-                    if nd.op == "t" and len(nd.shape) == 2:
-                        t_grp.setdefault(self.nodes[nd.inputs[0]].shape, []).append(nid)
-                    elif (nd.op == "view" and len(nd.shape) == 2 and nd.shape[1] == 1
-                          and nd.shape[0] % 32 == 0 and self.nodes[nd.inputs[0]].shape == (nd.shape[0],)):
-                        v_col_grp.setdefault(nd.shape[0], []).append(nid)
-                    elif nd.op == "mul":
-                        m_nids.append(nid)
-                    else:
-                        o_nids.append(nid)
-                for _shp, nids in t_grp.items():
-                    xs = [fvals[self.nodes[nid].inputs[0]] for nid in nids]
-                    for nid, out_t in zip(nids, _dev_batch_transpose_2d(xs, pow2=True, grad_mode=gmode)):
-                        fvals[nid] = out_t
-                        owned_fval.add(nid)
-                for m_dim, nids in v_col_grp.items():
-                    if len(nids) < 2:
-                        o_nids.extend(nids)
-                        continue
-                    rows = [ttnn.reshape(fvals[self.nodes[nid].inputs[0]], [1, m_dim]) for nid in nids]
-                    cols = _dev_batch_transpose_2d(rows, pow2=True, grad_mode=gmode)
-                    for r, nid in zip(rows, nids):
-                        _safe_dealloc(r, keep=fvals[self.nodes[nid].inputs[0]])
-                    for nid, out_t in zip(nids, cols):
-                        fvals[nid] = out_t
-                        owned_fval.add(nid)
-                if m_nids:
-                    self._eval_batch_muls(m_nids, fvals)
-                    for nid in m_nids:
-                        owned_fval.add(nid)
-                for nid in o_nids:
-                    nd = self.nodes[nid]
-                    fvals[nid] = self._eval_node(nd, fvals, dev_masters)
-                    if nd.op != "leaf":
-                        owned_fval.add(nid)
-
-        slice_consumers: dict[int, list[_FoldNode]] = {}
-        for nid in active:
-            node = self.nodes[nid]
-            if node.op == "slice":
-                slice_consumers.setdefault(node.inputs[0], []).append(node)
-
-        fused_slice_parents: dict[int, tuple[int, list[_FoldNode]]] = {}
-        fused_slice_nids: set[int] = set()
-        for pid, snodes in slice_consumers.items():
-            dims = {sn.attrs["dim"] for sn in snodes}
-            if len(dims) != 1:
-                continue
-            dim = next(iter(dims))
-            ordered = sorted(snodes, key=lambda sn: sn.attrs["start"])
-            dim_sz = self.nodes[pid].shape[dim]
-            cur = 0
-            ok = True
-            for sn in ordered:
-                if sn.attrs["start"] != cur:
-                    ok = False
-                    break
-                cur = sn.attrs["end"]
-            if ok and cur == dim_sz and len(ordered) >= 2:
-                fused_slice_parents[pid] = (dim, ordered)
-                for sn in ordered:
-                    fused_slice_nids.add(sn.nid)
+        for t_grp, v_col_grp, m_nids, o_nids in flevels_sorted:
+            for _shp, nids in t_grp.items():
+                xs = [fvals[self.nodes[nid].inputs[0]] for nid in nids]
+                for nid, out_t in zip(nids, _dev_batch_transpose_2d(xs, pow2=True, grad_mode=gmode)):
+                    fvals[nid] = out_t
+                    owned_fval.add(nid)
+            for m_dim, nids in v_col_grp.items():
+                rows = [ttnn.reshape(fvals[self.nodes[nid].inputs[0]], [1, m_dim]) for nid in nids]
+                cols = _dev_batch_transpose_2d(rows, pow2=True, grad_mode=gmode)
+                for r, nid in zip(rows, nids):
+                    _safe_dealloc(r, keep=fvals[self.nodes[nid].inputs[0]])
+                for nid, out_t in zip(nids, cols):
+                    fvals[nid] = out_t
+                    owned_fval.add(nid)
+            if m_nids:
+                self._eval_batch_muls(m_nids, fvals)
+                for nid in m_nids:
+                    owned_fval.add(nid)
+            for nid in o_nids:
+                nd = self.nodes[nid]
+                fvals[nid] = self._eval_node(nd, fvals, dev_masters)
+                if nd.op != "leaf":
+                    owned_fval.add(nid)
 
         pending_slices: dict[int, dict[int, object]] = {pid: {} for pid in fused_slice_parents}
 
-        # Reverse topological depth: process rlevel 0, 1, 2... so all consumers finish before parents.
-        children: dict[int, list[int]] = {nid: [] for nid in active}
-        for nid in active:
-            for inp in self.nodes[nid].inputs:
-                if inp in active:
-                    children[inp].append(nid)
-        rdepth: dict[int, int] = {}
-        rlevels: dict[int, list[int]] = {}
-        for nid in sorted(active, reverse=True):
-            ch = children[nid]
-            rlv = 0 if not ch else 1 + max(rdepth[c] for c in ch)
-            rdepth[nid] = rlv
-            rlevels.setdefault(rlv, []).append(nid)
-
-        for rlv in sorted(rlevels):
+        for rlv_nids in rlevels_sorted:
             t_batch: dict[tuple, list[tuple[int, object]]] = {}
             mul_batch: dict[tuple, list[tuple[int, int, int, tuple, object]]] = {}
             mul_batch_col: dict[tuple, list[tuple[int, int, int, object]]] = {}
             view_col_batch: dict[int, list[tuple[int, object]]] = {}
             others: list[tuple[int, object]] = []
 
-            for nid in rlevels[rlv]:
+            for nid in rlv_nids:
                 g = grads.pop(nid, None)
                 if g is None:
                     continue
