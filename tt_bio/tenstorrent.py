@@ -19569,7 +19569,15 @@ class OuterProductMean(Module):
         if depth_parts is None and dims is None:
             OPM_SMALL_DEPTH_STATS[0] += 1
             z = self._small_depth(a, b, n_msa)
-            return z if residual is None else ttnn.add(residual, z)
+            if residual is None:
+                return z
+            # In-place into the freshly allocated `z` (never mutating `residual`): avoids holding
+            # residual + z + (residual + z) = 3 full pair tensors at once (3 x 1.69 GiB at 1536
+            # tokens c_z=384, where OpenDDE single-sequence hit DRAM fragmentation at trunk 1/10).
+            # Bit-exact (floating-point addition is commutative) and safe under taping.
+            if residual.dtype == z.dtype and tuple(residual.shape) == tuple(z.shape):
+                return ttnn.add_(z, residual)
+            return ttnn.add(residual, z)
         if depth_parts is None:
             OPM_SMALL_DEPTH_STATS[1] += 1
             S, I, C, D, J = dims
