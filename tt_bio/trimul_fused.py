@@ -31,7 +31,9 @@ _ELEM_BYTES = {ttnn.bfloat16: 2, ttnn.float32: 4}
 #: Master switch for batched fused TriangleMultiplication kernels under tape.
 FUSED = env_flag("TT_BIO_TRIMUL_FUSED", True)
 #: Fuse `g_out` into `in_proj` (`[128 -> 640]`) under tape + `trimul_out_gate` into `grad_slab`.
-FUSED_GOUT = env_flag("TT_BIO_TRIMUL_FUSED_GOUT", True)
+#: Opt-in (default off): concatenating `[gp_in, g_out]` makes the matmul weight non-leaf, bypassing
+#: `dw_2d`'s fp32 weight-grad accumulator across serial-accum (`A > 1`) micro-steps.
+FUSED_GOUT = env_flag("TT_BIO_TRIMUL_FUSED_GOUT", False)
 #: Write dp and dg directly into `xw.grad_slab()` in `trimul_gated_move_bw` (deletes concat).
 PACKED_GRAD = env_flag("TT_BIO_TRIMUL_PACKED_GRAD", True)
 #: Dual-NOC stage pipelining in `trimul_move_back`.

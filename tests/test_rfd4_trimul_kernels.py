@@ -92,9 +92,9 @@ def test_declines_under_tape_when_unarmed(monkeypatch):
     dram = SimpleNamespace(memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type=ttnn.BufferType.DRAM)
     monkeypatch.setattr(TF, "FUSED", True)
     monkeypatch.setattr(TF, "FUSED_GOUT", True)
-    xw = _fake_tensor((4, 256, 256, 640))
-    p = _fake_tensor((4, 256, 256, 128))
-    x_c = _fake_tensor((4, 128, 256, 256))
+    xw = A.Tensor(_fake_tensor((4, 256, 256, 640)), requires_grad=True)
+    p = A.Tensor(_fake_tensor((4, 256, 256, 128)), requires_grad=True)
+    x_c = A.Tensor(_fake_tensor((4, 128, 256, 256)), requires_grad=True)
     with A.tape():
         assert TT.enabled_kernels() == {}
         assert not TF.eligible_gated_move(xw, 128, dram)
@@ -133,13 +133,18 @@ def test_device_trimul_fused_parity():
 
         for ending in (False, True):
             res = {}
-            for fused in (False, True):
+            for mode, (fused, fgout) in (
+                ("base", (False, False)),
+                ("fused", (True, False)),
+                ("fused_gout", (True, True)),
+            ):
                 TF.FUSED = fused
-                TF.FUSED_GOUT = fused
+                TF.FUSED_GOUT = fgout
                 tm = TriangleMultiplication(ending, sd, ckc)
-                gp = tm._gp_in_chunks(C)[0]
-                tm._gp_cache[(C, 0)] = [A.Tensor(gp, requires_grad=True)]
-                params = [tm._gp_cache[(C, 0)][0]]
+                gp = tm._gp_in_chunks(C, 1)[0]
+                gp_key = next(iter(tm._gp_cache))
+                tm._gp_cache[gp_key] = [A.Tensor(gp, requires_grad=True)]
+                params = [tm._gp_cache[gp_key][0]]
                 for attr in ("in_norm_weight", "in_norm_bias", "out_norm_weight",
                              "out_norm_bias", "out_p_weight", "g_out_weight"):
                     t = A.Tensor(getattr(tm, attr), requires_grad=True)
@@ -152,17 +157,18 @@ def test_device_trimul_fused_parity():
                     y = tm(x)
                     y.backward(g)
                 assert TT.enabled_kernels() == {}
-                res[fused] = (
-                    ttnn.to_torch(y.data),
+                res[mode] = (
+                    ttnn.to_torch(y.value),
                     ttnn.to_torch(x.grad),
                     [ttnn.to_torch(p.grad) for p in params],
                 )
-            assert torch.equal(res[False][0], res[True][0])
-            assert pcc(res[False][1], res[True][1]) >= 0.9999
-            for g0, g1 in zip(res[False][2], res[True][2]):
-                assert not torch.isnan(g1).any()
-                assert pcc(g0, g1) >= 0.9999
+            for mode in ("fused", "fused_gout"):
+                assert torch.equal(res["base"][0], res[mode][0])
+                assert pcc(res["base"][1], res[mode][1]) >= 0.9999
+                for g0, g1 in zip(res["base"][2], res[mode][2]):
+                    assert not torch.isnan(g1).any()
+                    assert pcc(g0, g1) >= 0.9999
     finally:
         TF.FUSED = True
-        TF.FUSED_GOUT = True
+        TF.FUSED_GOUT = False
         ttnn.close_device(dev)
