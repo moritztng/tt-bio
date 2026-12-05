@@ -21,7 +21,7 @@ void kernel_main() {
     constexpr uint32_t cb_d = 0;
     constexpr uint32_t cb_p = 1;
     constexpr uint32_t cb_g = 2;
-    constexpr uint32_t GRAN = 4;
+    constexpr uint32_t GRAN = 8;
 
     constexpr auto d_args = TensorAccessorArgs<0>();
     constexpr auto p_args = TensorAccessorArgs<d_args.next_compile_time_args_offset()>();
