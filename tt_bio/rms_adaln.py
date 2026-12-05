@@ -15,6 +15,7 @@ from pathlib import Path
 
 import ttnn
 
+from . import core_split as _cs
 from . import mm_generic as MG
 from . import ops as _ops
 from .envflags import env_flag
@@ -22,11 +23,10 @@ from .envflags import env_flag
 KERNEL_DIR = Path(__file__).resolve().parent / "kernels" / "rms_adaln"
 TILE = 32
 BLK = 4
-_NUM_CBS = 64
-_MAX_KT = 64
+_MAX_KT = 32
 
 #: Enable fused `rms_adaln` + `rms_adaln_bw` in taped RFD4 `AdaptiveNorm`.
-#: Default False until masked-protein consensus divergence is fixed.
+# Held default-off until rlt1p-opt-trace-fix fixes _try_traced_opt_body col-0 zeroing on live masked runs.
 RMS_ADALN_FUSED = env_flag("TT_BIO_RMS_ADALN_FUSED", False)
 
 #: (fwd_served, fwd_declined, bw_served, bw_declined)
@@ -60,16 +60,16 @@ def _core_plan(dev, rh: int):
     gs = dev.compute_with_storage_grid_size()
     gx, gy = gs.x, gs.y
     ncores = min(rh, gx * gy)
-    cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(ncores)]
-    grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    grid = ttnn.CoreRangeSet(_cs.column_ranges(0, ncores, gy))
     base, extra = divmod(rh, ncores)
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     r0 = 0
-    for i, c in enumerate(cores):
+    for i in range(ncores):
+        cx, cy = divmod(i, gy)
         nr = base + (i < extra)
-        rd[c.x][c.y] = [r0, nr]
-        cp[c.x][c.y] = [nr]
-        wr[c.x][c.y] = [r0, nr]
+        rd[cx][cy] = [r0, nr]
+        cp[cx][cy] = [nr]
+        wr[cx][cy] = [r0, nr]
         r0 += nr
     return grid, rd, cp, wr
 
@@ -117,7 +117,7 @@ def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float):
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_fwd.cpp"), source_type=src, core_ranges=grid,
-        compile_time_args=[kt, blk] + acc(x) + acc(g_pre) + acc(beta),
+        compile_time_args=[kt] + acc(x) + acc(g_pre) + acc(beta),
         runtime_args=rd, common_runtime_args=[0, 0, 0],
         config=ttnn.ReaderConfigDescriptor(),
     )
@@ -138,11 +138,13 @@ def _build_fwd(x, g_pre, beta, out, rh: int, kt: int, eps: float):
     bf16, f32 = ttnn.bfloat16, ttnn.float32
     cbs = [
         _cb(0, grid, kt, bf16),        # cb_x
-        _cb(1, grid, 2 * blk, bf16),   # cb_g
-        _cb(2, grid, 2 * blk, bf16),   # cb_b
+        _cb(1, grid, kt, bf16),        # cb_g
+        _cb(2, grid, kt, bf16),        # cb_b
         _cb(3, grid, 1, bf16),         # cb_scaler
-        _cb(4, grid, kt, f32),         # cb_sq
+        _cb(4, grid, kt, f32),         # cb_sq / cb_norm
         _cb(5, grid, 1, f32),          # cb_rstd
+        _cb(6, grid, kt, f32),         # cb_s
+        _cb(7, grid, kt, f32),         # cb_prod
         _cb(16, grid, 2 * blk, bf16),  # cb_out
     ]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
@@ -172,10 +174,6 @@ def _build_bw(x, d, g_pre, dx, dg, rh: int, kt: int, eps: float):
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True,
     )
-    if d.dtype == ttnn.float32:
-        modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
-        modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_d
-        cfg.unpack_to_dest_mode = modes
 
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_bw.cpp"), source_type=src, core_ranges=grid,
@@ -193,6 +191,8 @@ def _build_bw(x, d, g_pre, dx, dg, rh: int, kt: int, eps: float):
         _cb(6, grid, kt, f32),         # cb_norm
         _cb(7, grid, kt, f32),         # cb_dxn
         _cb(8, grid, kt, f32),         # cb_tmp
+        _cb(9, grid, kt, f32),         # cb_s
+        _cb(10, grid, kt, f32),        # cb_prod
         _cb(16, grid, 2 * blk, bf16),  # cb_dx
         _cb(17, grid, 2 * blk, bf16),  # cb_dg
     ]

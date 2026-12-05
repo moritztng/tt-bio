@@ -227,7 +227,7 @@ def _v_matmul(shipped, args, kwargs):
         out_v = _pmm.matmul(a.value, b.value, None, cfg, rk.get("dtype"),
                             memory_config=rk.get("memory_config"))
     if out_v is None:
-        if len(ra) > 1 and "config" not in rk:
+        if shipped is ttnn.matmul and len(ra) > 1 and "config" not in rk:
             rk = _mm_layout.plan(ra[0], ra[1], rk)
         out_v = shipped(*ra, **rk)
     ashape, bshape = a.value.shape, b.value.shape
@@ -1846,23 +1846,30 @@ def _k_rms_adaln(shipped, args, kwargs):
             res = _RA.rms_adaln_bw(g, x.value, g_pre.value, eps)
             if res is not None:
                 dx, dg = res
+                if x.requires_grad:
+                    x.add_grad(dx)
+                else:
+                    ttnn.deallocate(dx)
+                if g_pre.requires_grad:
+                    g_pre.add_grad(dg)
+                else:
+                    ttnn.deallocate(dg)
             else:
-                xn = ttnn.rms_norm(x.value, epsilon=eps)
                 s = ttnn.sigmoid(g_pre.value)
                 dxn = ttnn.multiply(g, s)
-                dg = ttnn.multiply(ttnn.multiply(dxn, xn), ttnn.rsub(s, 1.0))
+                if g_pre.requires_grad:
+                    xn = ttnn.rms_norm(x.value, epsilon=eps)
+                    dxn_xn = ttnn.multiply(dxn, xn)
+                    one_m_s = ttnn.rsub(s, 1.0)
+                    dg = ttnn.multiply(dxn_xn, one_m_s)
+                    ttnn.deallocate(xn)
+                    ttnn.deallocate(dxn_xn)
+                    ttnn.deallocate(one_m_s)
+                    g_pre.add_grad(dg)
                 ttnn.deallocate(s)
-                ttnn.deallocate(xn)
-                dx = ag._layer_norm_bw(dxn, x.value, None, eps, center=False)
+                if x.requires_grad:
+                    ag._layer_norm_bw(x, None, None, eps, ag.precise_config(), center=False)(dxn)
                 ttnn.deallocate(dxn)
-            if x.requires_grad:
-                x.add_grad(dx)
-            else:
-                ttnn.deallocate(dx)
-            if g_pre.requires_grad:
-                g_pre.add_grad(dg)
-            else:
-                ttnn.deallocate(dg)
         return bw
 
     return ag._tape(out_v, [x, g_pre, beta], make, reads=(0, 1))
