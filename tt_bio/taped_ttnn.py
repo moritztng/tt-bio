@@ -1378,7 +1378,8 @@ def _k_trimul_gated_move(shipped, args, kwargs):
     xw = _wrap(args[0])
     p_off, g_off, slice_c = (int(v) for v in args[1:4])
     mask = args[5] if len(args) > 5 else kwargs.get("mask")
-    mask_v = mask.value if isinstance(mask, ag.Tensor) else mask
+    mask_t = _wrap(mask) if mask is not None else None
+    mask_v = mask_t.value if mask_t is not None else None
     ra, rk = _raw(args, kwargs)
     with ag._no_param_scan():
         out_v = shipped(*ra, **rk)
@@ -1407,6 +1408,8 @@ def _k_trimul_gated_move(shipped, args, kwargs):
             xw.add_grad_slice(dg, [0, 0, 0, g_off], [B, N, N, g_off + slice_c])
         return bw
 
+    if mask_t is not None:
+        return ag._tape(out_v, [xw, mask_t], make, reads=(0, 1))
     return ag._tape(out_v, [xw], make, reads=(0,))
 
 

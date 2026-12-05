@@ -12711,7 +12711,8 @@ class TriangleMultiplication(Module):
                                 else:
                                     OF3L1_STATS["tma"][1] += 1
                             fuse_mask_a = bool(
-                                batched_gated and mask is not None and mask_moved_ok
+                                batched_gated and _trimul_fused.FUSED_MASK
+                                and mask is not None and mask_moved_ok
                                 and _trimul_fused.eligible_gated_move(
                                     gp_in_fused, slice_c, a_mc, mask=mask)
                             )
