@@ -595,6 +595,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="offload candidate cond_factory/transition_c/init_repr matmuls onto MeshDevice (default: on)")
     ap.add_argument("--no-spmd-dev-prep", dest="spmd_dev_prep", action="store_false",
                     help="run candidate cond_factory/transition_c/init_repr on host CPU under --mesh")
+    ap.add_argument("--prefetch-depth", type=int, default=4,
+                    help="number of upcoming live SPMD steps buffered ahead in SPMDPrefetcher (default: 4)")
     ap.add_argument("--eth-dispatch", choices=("auto", "on", "off"), default="auto",
                     help="ETH dispatch cores under --mesh (auto=ETH on BH Galaxy for 12x10=120 Tensix cores)")
     ap.add_argument("--depth-override", type=int, default=0,
@@ -1544,17 +1546,20 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _prefetch_submitted = [False]
 
                 def _submit_next_prefetch():
-                    if not _prefetch_submitted[0] and (step + 1) < n_total_micro:
+                    if not _prefetch_submitted[0] and spmd_prefetcher is not None:
+                        _prefetch_submitted[0] = True
+                        depth = max(1, int(getattr(spmd_prefetcher, "prefetch_depth", 1)))
+                        end_s = min(step + 1 + depth, n_total_micro)
                         if can_bg_raw:
-                            _prefetch_submitted[0] = True
-                            spmd_prefetcher.submit_raw(
-                                step + 1, lambda s_idx=step + 1: _prep_live_step_cpu(s_idx),
-                            )
+                            for s_next in range(step + 1, end_s):
+                                spmd_prefetcher.submit_raw(
+                                    s_next, lambda s_idx=s_next: _prep_live_step_cpu(s_idx),
+                                )
                         elif can_bg_live:
-                            _prefetch_submitted[0] = True
-                            spmd_prefetcher.submit_live(
-                                step + 1, lambda pool, s_idx=step + 1: _fetch_live_step(s_idx, pool=pool),
-                            )
+                            for s_next in range(step + 1, end_s):
+                                spmd_prefetcher.submit_live(
+                                    s_next, lambda pool, s_idx=s_next: _fetch_live_step(s_idx, pool=pool),
+                                )
             else:
                 batch_pool = [it[1] for it in batches]
                 has_pref_cond = (spmd_prefetcher is not None and cond_reg is not None)
@@ -2562,7 +2567,12 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             factory_split = FactoryStaticSplit(glue)
             if use_dev_win_glue:
                 dev_win_glue = DeviceWinnerGlue(glue, factory_split, dev, tracer=spmd_tracer)
-            spmd_prefetcher = SPMDPrefetcher(factory_split, res_pair=res_pair, cond_reg=cond_reg)
+            spmd_prefetcher = SPMDPrefetcher(
+                factory_split,
+                res_pair=res_pair,
+                cond_reg=cond_reg,
+                prefetch_depth=max(1, int(a.prefetch_depth)),
+            )
             # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
             # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
             if torch.get_num_threads() > 4:
