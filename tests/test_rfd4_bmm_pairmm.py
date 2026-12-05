@@ -75,6 +75,7 @@ def test_pair_mm_rfd4_shapes_and_narrow_bias(monkeypatch):
         ((4, 768, 384), (8, 8, 2, 4, 1)),    # (24, 12)
         ((4, 384, 1024), (16, 6, 4, 1, 4)),  # (12, 32) BH m=16
         ((4, 1024, 384), (8, 8, 2, 2, 2)),   # (32, 12)
+        ((4, 1408, 384), (8, 11, 2, 2, 2)),  # (44, 12) fused in_proj+g_out dX
         ((4, 256, 384), (8, 8, 2, 1, 2)),    # (8, 12)
         ((4, 384, 256), (8, 6, 4, 1, 4)),    # (12, 8)
         ((1, 384, 384), (8, 4, 2, 2, 2)),    # (12, 12)
@@ -84,6 +85,11 @@ def test_pair_mm_rfd4_shapes_and_narrow_bias(monkeypatch):
         cfg = pm.config(x, w)
         assert cfg is not None
         assert (cfg.M_block_size, cfg.K_block_size, cfg.N_block_size, cfg.subblock_h, cfg.subblock_w) == expected
+
+    # BH bfloat8_b override for (44, 12) fused in_proj+g_out dX
+    cfg_44_b8 = pm.config(_FakeTensor((4, 256, 256, 1408), ft.bfloat8_b, ft.TILE_LAYOUT),
+                          _FakeTensor((1408, 384), ft.bfloat8_b, ft.TILE_LAYOUT))
+    assert (cfg_44_b8.M_block_size, cfg_44_b8.K_block_size, cfg_44_b8.N_block_size) == (16, 11, 2)
 
     # On Wormhole 8x8, (12, 32) stays on L1-safe Mb=8
     monkeypatch.setattr(tt_mod, "COMPUTE_GRID_MAIN", (8, 8))
@@ -141,6 +147,11 @@ def test_mm_layout_dw_2d_config_and_bmm_plan(monkeypatch):
     cfg_in = ml._dw_2d_config(12, 32, 2048, 12, 10)
     assert cfg_in.compute_with_storage_grid_size == (8, 6)
     assert (cfg_in.per_core_M, cfg_in.per_core_N, cfg_in.in0_block_w, cfg_in.transpose_mcast) == (2, 4, 32, False)
+
+    # Fused TriMul in_proj+g_out dW (Mt=12, Nt=44, Kt=8192) on BH 12x10 -> 11x6 pm=2 pn=4 bw=32 tr_m=False
+    cfg_in44 = ml._dw_2d_config(12, 44, 8192, 12, 10)
+    assert cfg_in44.compute_with_storage_grid_size == (11, 6)
+    assert (cfg_in44.per_core_M, cfg_in44.per_core_N, cfg_in44.in0_block_w, cfg_in44.transpose_mcast) == (2, 4, 32, False)
 
     # PairTransition fc1 dW (Mt=12, Nt=24, Kt=8192) on BH 12x10 -> prefers tr_m=False (12x6 72c, bw=32)
     cfg_fc1 = ml._dw_2d_config(12, 24, 8192, 12, 10)
