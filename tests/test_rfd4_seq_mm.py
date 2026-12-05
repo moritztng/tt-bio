@@ -41,7 +41,7 @@ ALL_M256_SHAPES = (
 
 # Real RFD4 14-layer TrunkBlock (A=4 => 56 block passes/step) call counts:
 #   (M, C_in, C_out, total_calls, biased_calls, is_mlp_act)
-RLT1_STEP_CALLS = (
+TRUNK_STEP_CALLS = (
     (1024, 256, 768, 336, 224, False),   # AdaLN gamma/beta + AdaScale
     (1024, 768, 768, 284, 280, False),   # PairBiasAttn q/k/v/g/out + s_proj
     (1024, 768, 4096, 56, 0, True),      # Packed SwiGLU fc_xg
@@ -590,7 +590,7 @@ def test_device_interleaved_2x2_ab_benchmark(bh_device):
         opt_step_us = {"fwd": 0.0, "dx": 0.0, "dw_db": 0.0}
         print(f"\n=== 2x2 INTERLEAVED A/B ({mode_name}) ===", flush=True)
 
-        # Benchmark all M=1024 shapes (real RLT1 step shapes + packed variants) + M=256 no-regression
+        # Benchmark all M=1024 shapes (real TrunkBlock step shapes + packed variants) + M=256 no-regression
         for m, c1, c2 in ALL_M1024_SHAPES + ALL_M256_SHAPES:
             b_dim = m // 256
             is_mlp_act = use_h2 and (c1, c2) in ((768, 4096), (2048, 768))
@@ -663,7 +663,7 @@ def test_device_interleaved_2x2_ab_benchmark(bh_device):
             )
 
             # Accumulate real 14-layer A=4 TrunkBlock step totals
-            for rm, rc1, rc2, n_tot, n_bias, _ in RLT1_STEP_CALLS:
+            for rm, rc1, rc2, n_tot, n_bias, _ in TRUNK_STEP_CALLS:
                 if (m, c1, c2) == (rm, rc1, rc2):
                     base_step_us["fwd"] += n_tot * fa
                     opt_step_us["fwd"] += n_tot * fb
