@@ -11,18 +11,23 @@ def test_parse_pair_ckpt_spec_defaults_and_explicit(monkeypatch):
 
     monkeypatch.delenv("TT_BIO_PAIR_CKPT", raising=False)
 
-    # mbs=4 default: sublayer-split + biases/write + 4 live pure-bf16 transitions + 3 live pure-bf16 TriMuls
+    # mbs=4 default: pure-bf16 multi-tier live scheduling (all 7 PairTransitions rzn=1 + all 14 TriMuls live)
     p4 = parse_pair_ckpt_spec("pair", n_groups=8, n_pu=7, micro_bs=4)
     assert isinstance(p4, PairCkptPlan)
     assert p4.split_pu is True
     assert p4.pair_full_groups == 0
     assert p4.biases_live is True
     assert p4.write_live is True
-    assert p4.trans_live == 4
-    assert p4.tri_live == 3
+    assert p4.trans_live == 7
+    assert p4.tri_live == 14
     assert p4.compress_trans is False
     assert p4.compress_tri is False
-    assert p4.recompute_zn is False
+    assert p4.recompute_zn is True
+    assert p4.compact_tri is True
+    assert p4.tri_evict_mask == 15
+    assert p4.tri_raw_live == 2
+    assert p4.tri_xw_live == 0
+    assert p4.mlp_act_tri_xw_live == 1
 
     # mbs=6 & mbs=8 defaults: full group checkpointing + nested sublayer-split PairUpdate recompute
     p6 = parse_pair_ckpt_spec("pair", n_groups=8, n_pu=7, micro_bs=6)
