@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Batched TriangleMultiplication fused (out_norm_bw + move_fwd) compute.
-// Exact fp32 LayerNorm backward (CH4/CH2 batched) on transposed gathered x, emitting dx^T -> cb_out
-// and per-core fp32 reduced dgamma/dbeta partials -> cb_wo_gn.
+// Exact fp32 LayerNorm backward with:
+//   - fused (xc = x - mean, sq = xc * xc) pass,
+//   - fused dx = ((dn - a) - norm * b) * rstd -> bf16 cb_dx pass (deletes cb_t),
+//   - aliased cb_x / cb_norm + fp32 cb_scaler/cb_ones eliminating redundant reconfig stalls.
 #include <cstdint>
 #define REDUCE_OP PoolType::SUM
 #define REDUCE_DIM ReduceDim::REDUCE_ROW
@@ -26,12 +28,13 @@ constexpr uint32_t P2_BITS = get_compile_time_arg_val(3);
 constexpr uint32_t CH4 = (Ct % 4 == 0) ? 4 : ((Ct % 2 == 0) ? 2 : 1);
 constexpr uint32_t CH2 = (Ct % 2 == 0) ? 2 : 1;
 
+// cb_norm (10) is reused as cb_x before norm is computed (strictly disjoint lifetimes).
 constexpr uint32_t cb_in = 0, cb_g = 1, cb_gamma = 2, cb_scaler = 3, cb_eps = 4,
                    cb_mean = 5, cb_xc = 6, cb_tmp = 7, cb_var = 8, cb_rstd = 9,
-                   cb_norm = 10, cb_x = 11, cb_a = 12, cb_b = 13, cb_t = 14, cb_dx = 15,
-                   cb_out = 16, cb_acc_gn = 17, cb_acc_b = 18, cb_wo_gn = 20;
+                   cb_norm = 10, cb_x = 10, cb_ones = 11, cb_a = 12, cb_b = 13,
+                   cb_dx = 15, cb_out = 16, cb_acc_gn = 17, cb_acc_b = 18, cb_wo_gn = 20;
 
-ALWI void row_mean(uint32_t in, uint32_t out, bool pop) {
+ALWI void row_mean_fp32(uint32_t in, uint32_t out, bool pop) {
     reconfig_data_format(in, cb_scaler);
     pack_reconfig_data_format(out);
     cb_wait_front(in, Ct);
@@ -52,13 +55,14 @@ ALWI void row_mean(uint32_t in, uint32_t out, bool pop) {
     if (pop) cb_pop_front(in, Ct);
 }
 
-enum Op { SUB_COL, MUL_COL, MUL_ROW, MUL, ADD, COPY };
+enum Op { MUL_COL, MUL_ROW, MUL, ADD, COPY };
 
-template <Op OP>
+template <Op OP, bool RECONFIG = true>
 ALWI void stage(uint32_t a, uint32_t b, uint32_t out) {
-    reconfig_data_format(a, b);
-    pack_reconfig_data_format(out);
-    if constexpr (OP == SUB_COL) sub_bcast_cols_init_short(a, b);
+    if constexpr (RECONFIG) {
+        reconfig_data_format(a, b);
+        pack_reconfig_data_format(out);
+    }
     if constexpr (OP == MUL_COL) mul_bcast_cols_init_short(a, b);
     if constexpr (OP == MUL_ROW) mul_bcast_rows_init_short(a, b);
     if constexpr (OP == MUL) mul_tiles_init(a, b);
@@ -68,7 +72,6 @@ ALWI void stage(uint32_t a, uint32_t b, uint32_t out) {
     for (uint32_t i = 0; i < Ct; i += CH4) {
         tile_regs_acquire();
         for (uint32_t k = 0; k < CH4; ++k) {
-            if constexpr (OP == SUB_COL) sub_tiles_bcast_cols(a, b, i + k, 0, k);
             if constexpr (OP == MUL_COL) mul_tiles_bcast_cols(a, b, i + k, 0, k);
             if constexpr (OP == MUL_ROW) mul_tiles_bcast_rows(a, b, i + k, i + k, k);
             if constexpr (OP == MUL) mul_tiles(a, b, i + k, i + k, k);
@@ -128,10 +131,11 @@ void kernel_main() {
     binary_op_init_common(cb_x, cb_scaler, cb_var);
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
+    cb_wait_front(cb_ones, 1);
     cb_wait_front(cb_gamma, Ct);
 
     for (uint32_t r = 0; r < num_rows; ++r) {
-        // x = transpose_wh(cb_in) -> fp32 cb_x
+        // 1. x = transpose_wh(cb_in [bf16]) -> fp32 cb_x (aliased with cb_norm)
         cb_wait_front(cb_in, Ct);
         reconfig_data_format_srca(cb_in);
         pack_reconfig_data_format(cb_x);
@@ -148,19 +152,35 @@ void kernel_main() {
         cb_push_back(cb_x, Ct);
         cb_pop_front(cb_in, Ct);
 
-        row_mean(cb_x, cb_mean, false);
+        // 2. mean = row_mean(x)
+        row_mean_fp32(cb_x, cb_mean, false);
+
+        // 3. Fused xc = x - mean -> cb_xc AND sq = xc * xc -> cb_tmp
         cb_wait_front(cb_mean, 1);
-        stage<SUB_COL>(cb_x, cb_mean, cb_xc);
+        reconfig_data_format(cb_x, cb_mean);
+        cb_reserve_back(cb_xc, Ct);
+        cb_reserve_back(cb_tmp, Ct);
+        for (uint32_t i = 0; i < Ct; i += CH2) {
+            tile_regs_acquire();
+            sub_bcast_cols_init_short(cb_x, cb_mean);
+            for (uint32_t k = 0; k < CH2; ++k) sub_tiles_bcast_cols(cb_x, cb_mean, i + k, 0, k);
+            mul_binary_tile_init();
+            for (uint32_t k = 0; k < CH2; ++k) mul_binary_tile(k, k, CH2 + k);
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t k = 0; k < CH2; ++k) pack_tile(k, cb_xc);
+            for (uint32_t k = 0; k < CH2; ++k) pack_tile(CH2 + k, cb_tmp);
+            tile_regs_release();
+        }
+        cb_push_back(cb_xc, Ct);
+        cb_push_back(cb_tmp, Ct);
         cb_pop_front(cb_x, Ct);
         cb_pop_front(cb_mean, 1);
 
-        cb_wait_front(cb_xc, Ct);
-        stage<MUL>(cb_xc, cb_xc, cb_tmp);
-        row_mean(cb_tmp, cb_var, true);
-
+        // 4. var = row_mean(sq), rstd = rsqrt(var + eps)
+        row_mean_fp32(cb_tmp, cb_var, true);
         cb_wait_front(cb_var, 1);
         reconfig_data_format(cb_var, cb_eps);
-        pack_reconfig_data_format(cb_rstd);
         add_tiles_init(cb_var, cb_eps);
         cb_reserve_back(cb_rstd, 1);
         tile_regs_acquire();
@@ -174,10 +194,13 @@ void kernel_main() {
         cb_push_back(cb_rstd, 1);
         cb_pop_front(cb_var, 1);
 
+        // 5. norm = xc * rstd -> cb_norm (reusing freed cb_x slot)
+        cb_wait_front(cb_xc, Ct);
         cb_wait_front(cb_rstd, 1);
-        stage<MUL_COL>(cb_xc, cb_rstd, cb_norm);
+        stage<MUL_COL, false>(cb_xc, cb_rstd, cb_norm);
         cb_pop_front(cb_xc, Ct);
 
+        // 6. Optional dgamma/dbeta accumulation + dn = g * gamma -> cb_xc
         cb_wait_front(cb_g, Ct);
         if constexpr (DO_W) {
             cb_wait_front(cb_norm, Ct);
@@ -193,50 +216,50 @@ void kernel_main() {
                 cb_pop_front(cb_acc_b, Ct);
             }
         }
-
-        // dn = g * gamma -> cb_xc (aliased)
         stage<MUL_ROW>(cb_g, cb_gamma, cb_xc);
         cb_pop_front(cb_g, Ct);
 
-        row_mean(cb_xc, cb_a, false);
+        // 7. a = row_mean(dn), b = row_mean(dn * norm)
+        row_mean_fp32(cb_xc, cb_a, false);
         cb_wait_front(cb_norm, Ct);
-        stage<MUL>(cb_xc, cb_norm, cb_tmp);
-        row_mean(cb_tmp, cb_b, true);
+        reconfig_data_format(cb_xc, cb_norm);
+        stage<MUL, false>(cb_xc, cb_norm, cb_tmp);
+        row_mean_fp32(cb_tmp, cb_b, true);
 
+        // 8. Fused dx = ((dn - a) - norm * b) * rstd -> bf16 cb_dx (deletes cb_t)
         cb_wait_front(cb_a, 1);
         cb_wait_front(cb_b, 1);
-        pack_reconfig_data_format(cb_t);
-        cb_reserve_back(cb_t, Ct);
+        reconfig_data_format(cb_xc, cb_a);
+        pack_reconfig_data_format(cb_dx);
+        cb_reserve_back(cb_dx, Ct);
         for (uint32_t i = 0; i < Ct; i += CH2) {
             tile_regs_acquire();
-            reconfig_data_format(cb_xc, cb_a);
             sub_bcast_cols_init_short(cb_xc, cb_a);
             for (uint32_t k = 0; k < CH2; ++k) sub_tiles_bcast_cols(cb_xc, cb_a, i + k, 0, k);
-            reconfig_data_format(cb_norm, cb_b);
             mul_bcast_cols_init_short(cb_norm, cb_b);
             for (uint32_t k = 0; k < CH2; ++k) mul_tiles_bcast_cols(cb_norm, cb_b, i + k, 0, CH2 + k);
             sub_binary_tile_init();
             for (uint32_t k = 0; k < CH2; ++k) sub_binary_tile(k, CH2 + k, k);
+            sub_binary_tile(CH2, CH2, CH2);  // zero DST[CH2] before fp32-acc ELWMUL
+            mul_bcast_cols_init_short(cb_ones, cb_rstd);
+            mul_tiles_bcast_cols(cb_ones, cb_rstd, 0, 0, CH2);
+            mul_binary_tile_init();
+            for (uint32_t k = 0; k < CH2; ++k) mul_binary_tile(k, CH2, k);
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t k = 0; k < CH2; ++k) pack_tile(k, cb_t);
+            for (uint32_t k = 0; k < CH2; ++k) pack_tile(k, cb_dx);
             tile_regs_release();
         }
-        cb_push_back(cb_t, Ct);
+        cb_push_back(cb_dx, Ct);
         cb_pop_front(cb_xc, Ct);
         cb_pop_front(cb_a, 1);
         cb_pop_front(cb_norm, Ct);
         cb_pop_front(cb_b, 1);
-
-        cb_wait_front(cb_t, Ct);
-        stage<MUL_COL>(cb_t, cb_rstd, cb_dx);
-        cb_pop_front(cb_t, Ct);
         cb_pop_front(cb_rstd, 1);
 
-        // Emit transpose_wh(dx) -> bf16 cb_out for writer half-tile scatter into [B, C, N, N]
+        // 9. Emit transpose_wh(dx) -> bf16 cb_out (packer already configured for bf16)
         cb_wait_front(cb_dx, Ct);
         reconfig_data_format_srca(cb_dx);
-        pack_reconfig_data_format(cb_out);
         transpose_wh_init_short(cb_dx);
         cb_reserve_back(cb_out, Ct);
         for (uint32_t i = 0; i < Ct; i += CH4) {
