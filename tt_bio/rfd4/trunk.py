@@ -296,22 +296,14 @@ class Transition(Module):
         else:
             wd, wckc = _token_weights(self)
             self.wckc = mm_ckc if (mm_ckc is not None and not lever("tok_w8")) else wckc
-        self.fc_x = self.torch_to_tt("swish_linear.0.weight", transform=lambda w: w[:inner].t(), dtype=wd)
-        self.fc_g = self.torch_to_tt("swish_linear.0.weight", transform=lambda w: w[inner:].t(), dtype=wd)
+        from . import swiglu_fused as _SW
+        _SW.init_transition_weights(self, inner, wd)
         self.out_w = self.torch_to_tt("linear_out.weight", dtype=wd)
 
     def __call__(self, x):
-        c = self.wckc
-        a = self._lin(x, self.fc_x, dtype=self.dtype, compute_kernel_config=c)
-        if GATE_FUSE_TAPED and ops.taping():
-            g = self._lin(x, self.fc_g, dtype=self.dtype, activation=None, compute_kernel_config=c)
-            h = _mul_silu(a, g)
-        else:
-            g = self._lin(x, self.fc_g, dtype=self.dtype, activation="silu", compute_kernel_config=c)
-            h = ttnn.multiply(g, a)
-        ttnn.deallocate(a)
-        ttnn.deallocate(g)
-        out = self._lin(h, self.out_w, dtype=self.dtype, compute_kernel_config=c)
+        from . import swiglu_fused as _SW
+        h = _SW.transition_hidden(self, x, GATE_FUSE_TAPED, _mul_silu)
+        out = self._lin(h, self.out_w, dtype=self.dtype, compute_kernel_config=self.wckc)
         ttnn.deallocate(h)
         return out
 
