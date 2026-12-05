@@ -554,6 +554,7 @@ def compact_trimul_tape(
     # Match fused TriMul topology structurally from u backwards.
     u_node = u.node
     p_out = xw = x_normed = x_chunk = a_chunk = b_chunk = bmm_node = x_norm_in = inproj_node = None
+    cycle_compact = None
     if "trimul_out_gate" in _qual(u_node) and len(u_node.parents) == 2:
         p_out, xw = u_node.parents[0], u_node.parents[1]
     if (
@@ -578,6 +579,15 @@ def compact_trimul_tape(
             and cand_b.node.parents[0] is xw
         ):
             a_chunk, b_chunk, bmm_node = cand_a, cand_b, x_chunk.node
+    elif (
+        x_chunk is not None
+        and x_chunk.node is not None
+        and getattr(x_chunk.node, "_trimul_cycle_compact", None) is not None
+        and len(x_chunk.node.parents) == 1
+        and x_chunk.node.parents[0] is xw
+    ):
+        bmm_node = x_chunk.node
+        cycle_compact = bmm_node._trimul_cycle_compact
     if xw is not None and xw.node is not None and "trimul_in_proj_gout" in _qual(xw.node) and xw.node.parents:
         cand_xn = xw.node.parents[0]
         if (
@@ -623,6 +633,14 @@ def compact_trimul_tape(
             and TF.eligible_gated_move(xw.value, slice_c, dram_mc, mask=mask_a_v)
             and TF.eligible_gated_move(xw.value, slice_c, dram_mc, mask=None)
         )
+        do_cycle_ab = bool(
+            (evict_mask & 2)
+            and not do_ab
+            and cycle_compact is not None
+            and bmm_node is not None
+            and xw is not None
+            and _is_dram_bf16(xw)
+        )
 
     def _raw_w(w):
         return w.value if isinstance(w, ag.Tensor) else w
@@ -665,7 +683,7 @@ def compact_trimul_tape(
     do_comp_xw = bool(compress_xw and not do_xw and xw is not None and _is_dram_bf16(xw))
     do_comp_x = bool(compress_x and x_chunk is not None and _is_dram_bf16(x_chunk))
 
-    if not (do_in_norm or do_ab or do_tail or do_xw or do_comp_xw or do_comp_x):
+    if not (do_in_norm or do_ab or do_cycle_ab or do_tail or do_xw or do_comp_xw or do_comp_x):
         return stats
 
     # Per-node hook lists executed in strict order:
@@ -759,7 +777,7 @@ def compact_trimul_tape(
         stats["evicted"] += 1
         stats["saved_bytes"] += nb
         xw_readers = list(_uniq_cons(xw))
-        if do_ab:
+        if do_ab or do_cycle_ab:
             xw_readers.append(bmm_node)
         uniq_xw_readers = list({id(n): n for n in xw_readers if n is not None}.values())
         mm_ckc_in = tri_mod.compute_kernel_config
@@ -846,6 +864,10 @@ def compact_trimul_tape(
         h = _hooks(bmm_node)
         h["before_recomp"].append(_recomp_ab)
         h["after_recomp"].append(_free_ab)
+    elif do_cycle_ab:
+        ev_n, ev_b = cycle_compact(shared_mask_state)
+        stats["evicted"] += ev_n
+        stats["saved_bytes"] += ev_b
 
     # 3. Evict x_normed + p_out -> recompute x_normed ONCE in out_gate.bw, reuse in out_p.bw
     if do_tail:
@@ -906,7 +928,7 @@ def compact_trimul_tape(
             x_readers.append(u_node)
             x_readers.append(p_out.node)
         _register_bfp8(x_chunk, x_readers)
-    elif do_ab and do_tail and do_in_norm and x_chunk is not None and _is_dram_bf16(x_chunk):
+    elif (do_ab or do_cycle_ab) and do_tail and do_in_norm and x_chunk is not None and _is_dram_bf16(x_chunk):
         with ops.suspend_tape(), ag._no_param_scan():
             x_reloc = ttnn.clone(x_chunk.value)
             ttnn.deallocate(x_chunk.value)
@@ -914,7 +936,7 @@ def compact_trimul_tape(
 
     if do_comp_xw:
         xw_readers = list(_uniq_cons(xw))
-        if do_ab:
+        if do_ab or do_cycle_ab:
             xw_readers.append(bmm_node)
         _register_bfp8(xw, xw_readers)
 
