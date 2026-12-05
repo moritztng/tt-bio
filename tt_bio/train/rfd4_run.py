@@ -660,7 +660,12 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="number of K=1 examples packed per chip in each SPMD micro-step (default: 1)")
     ap.add_argument("--grad-checkpoint", default="auto",
                     help="per-group trunk activation checkpointing: auto (all groups when --micro-bs > 1), "
-                         "on (all groups), off/0 (disabled), or integer K (checkpoint first K bias groups)")
+                         "on (all groups), off/0 (disabled), pair / pair:K (checkpoint first K bias groups "
+                         "fully and only PairUpdate+biases in remaining groups, keeping TrunkBlocks live), "
+                         "or integer K (checkpoint first K bias groups)")
+    ap.add_argument("--trace-hole-mib", type=int, default=0,
+                    help="SPMDMeshTracer fenced TraceScratch DRAM hole size in MiB/bank (0 = auto: "
+                         "1728 for --micro-bs >= 4, 1600 otherwise)")
     ap.add_argument("--host-ring", default="",
                     help="multi-Galaxy TCP ring endpoints: 'host0:port0,host1:port1,...' (use with --host-rank)")
     ap.add_argument("--host-rank", type=int, default=-1,
@@ -2703,7 +2708,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         )
         if use_spmd_trace:
             from tt_bio.train.spmd_trace import SPMDMeshTracer
-            spmd_tracer = SPMDMeshTracer(dev, enabled=True)
+            _hole_mib = int(getattr(a, "trace_hole_mib", 0) or 0)
+            if _hole_mib <= 0:
+                _mbs = int(getattr(a, "micro_bs", 1) or 1)
+                if _mbs >= 4:
+                    _hole_mib = 1850 if (isinstance(_grad_ckpt, str) and _grad_ckpt.startswith("pair")) else 1728
+                else:
+                    _hole_mib = 1600
+            spmd_tracer = SPMDMeshTracer(dev, enabled=True, hole_per_bank=_hole_mib << 20)
             if dev_win_glue is not None:
                 dev_win_glue.tracer = spmd_tracer
             refold_dev_hook = make_rfd4_refold_hook(
