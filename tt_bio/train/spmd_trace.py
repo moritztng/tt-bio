@@ -2242,6 +2242,7 @@ class SPMDMeshTracer:
         self.trace_win_pair = bool(trace_win_pair)
         self.trace_muon_ns = bool(trace_muon_ns)
         self.hole_per_bank = int(hole_per_bank)
+        self._hole_explicit = self.hole_per_bank not in (1600 << 20, 1850 << 20)
         self._hole_ready = not self.trace_win_pair
         self._scratch = None
         self._head_scratch = None
@@ -2815,6 +2816,44 @@ class SPMDMeshTracer:
         self.stats["win_pair_replay"] += 1
         return tr["d_s_i"], tr["d_z_in"], tr["d_c"], tr["dev_grads"], tr["idle"]
 
+    def _tune_hole_for_win_pair(self, z_in_val) -> None:
+        """Auto-size ``hole_per_bank`` before the first ``win_pair`` capture when not explicitly set.
+
+        Queries ``largest_contiguous_bytes_free_per_bank`` so ``mbs=4`` reclaims unused DRAM up to
+        2240 MiB/bank (unlocking partial un-checkpointing) while ``mbs=6/8`` leave enough outside-hole
+        headroom for eager ``PairBuilder`` backward and persistent trace slots.
+        """
+        import ttnn
+
+        if self._hole_explicit:
+            return
+        if self._scratch is not None and getattr(self._scratch, "hole", None) is not None:
+            return
+        try:
+            mbs = int(z_in_val.shape[0])
+        except Exception:
+            return
+        if mbs < 4:
+            return
+        try:
+            mv = ttnn.get_memory_view(self.device, ttnn.BufferType.DRAM)
+            lcf_pb = int(getattr(mv, "largest_contiguous_bytes_free_per_bank", 0))
+        except Exception:
+            return
+        if lcf_pb <= 0:
+            return
+        chunk = 64 << 20
+        if mbs <= 4:
+            reserve_pb, cap_pb = 224 << 20, 2240 << 20
+        elif mbs <= 6:
+            reserve_pb, cap_pb = 320 << 20, 2048 << 20
+        else:
+            reserve_pb, cap_pb = 384 << 20, 1920 << 20
+        avail = max(0, lcf_pb - reserve_pb)
+        tuned = min(cap_pb, (avail // chunk) * chunk)
+        if tuned >= (1024 << 20):
+            self.hole_per_bank = tuned
+
     def capture_win_pair(
         self,
         key: tuple,
@@ -2931,6 +2970,7 @@ class SPMDMeshTracer:
             gc.collect()
 
         try:
+            self._tune_hole_for_win_pair(z_in_val)
             tids = self._capture_runs([_run_fwd, _run_bwd_fold], settle=_settle)
             self._hole_ready = True
             self._track(
@@ -2969,6 +3009,8 @@ class SPMDMeshTracer:
                 except Exception:
                     pass
                 self._scratch = None
+                # Cap hole for subsequent small non-trunk traces so eager win_pair is not starved.
+                self.hole_per_bank = min(self.hole_per_bank, 512 << 20)
             self._hole_ready = True
             self._win_traces[key] = "eager"
             self.stats["refused"] += 1
