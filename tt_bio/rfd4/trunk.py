@@ -922,6 +922,10 @@ class Trunk(Module):
     #: path. Replaced, never mutated in place, so the class default serves a stand-in trunk that never runs
     #: `__call__` and a bench that calls `run_pass` directly.
     _ran = (0, 0)
+    #: Activation checkpointing under an autograd tape: ``None`` (auto) enables per-group
+    #: ``ops.checkpoint_segment`` whenever ``batch > 1`` so multi-example micro-batches fit inside
+    #: Blackhole 32 GB DRAM; ``True`` forces it at any batch size; ``False`` disables it.
+    grad_checkpoint: bool | None = None
 
     def __init__(self, state_dict, ckc, nlayers: int = 24, n_heads: int = 16, every_n: int = 2,
                  dtype=None, residual_dtype=None, pair_residual_dtype=None, training: bool = False,
@@ -1046,6 +1050,60 @@ class Trunk(Module):
             mask = pair_mask_c = res_mask = None
         ckc = self.compute_kernel_config
         cn = _rms(cond, None, ckc)  # every adaptive norm of the pass reads rms0(cond)
+        use_ckpt = ops.taping() and (
+            self.grad_checkpoint if self.grad_checkpoint is not None else int(s.shape[0]) > 1
+        )
+        if use_ckpt:
+            if zb is not None and zb is not z:
+                ttnn.deallocate(zb)
+            for k, g in enumerate(self.bias_groups):
+                pu = self.pair_updates.get(g[-1])
+
+                def _run_group(s_in, z_in, cond_in, cn_in, *, _k=k, _g=g, _pu=pu):
+                    ms_ = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
+                    direct_ = BIAS_Z8 and z_in.dtype == ttnn.bfloat8_b and self._bias_fused(_k, z_in, ms_)
+                    zb_ = z_in if direct_ else _as(z_in, self.dtype)
+                    biases_ = self._group_biases(_k, zb_, ms_)
+                    s_cur, low_ = s_in, None
+                    for j_idx, bi in enumerate(_g):
+                        bias_ = biases_.pop(0)
+                        carry_ = CARRY_LOW and (j_idx + 1 < len(_g) or _pu is not None)
+                        s_next = self.blocks[bi](
+                            s_cur, zb_, cond_in, mask, bias_mask, res_mask,
+                            cn=cn_in, bias=bias_, low=low_, carry=carry_,
+                        )
+                        s_next, low_ = s_next if carry_ else (s_next, None)
+                        ttnn.deallocate(bias_)
+                        if s_cur is not s_in:
+                            ttnn.deallocate(s_cur)
+                        s_cur = s_next
+                    if _pu is not None:
+                        z_next, zb_next = _pu.run(s_cur, z_in, mask, pair_mask, pair_mask_c, pb=None, xs=low_)
+                        if zb_next is not z_next:
+                            ttnn.deallocate(zb_next)
+                        if zb_ is not z_in:
+                            ttnn.deallocate(zb_)
+                        if low_ is not None:
+                            ttnn.deallocate(low_)
+                        if ms_ is not None:
+                            ttnn.deallocate(ms_)
+                        return s_cur, z_next
+                    if zb_ is not z_in:
+                        ttnn.deallocate(zb_)
+                    if low_ is not None:
+                        ttnn.deallocate(low_)
+                    if ms_ is not None:
+                        ttnn.deallocate(ms_)
+                    return s_cur
+
+                out_g = ops.checkpoint_segment(_run_group, s, z, cond, cn)
+                if pu is not None:
+                    s, z = out_g
+                else:
+                    s = out_g
+                self._ran = (self._ran[0], self._ran[1] + len(g))
+            self._ran = (self._ran[0] + 1, self._ran[1])
+            return s, z
         mask_scaled = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
         if zb is None:
             # The first group's pair bias reads z. The fused bias program unpacks a bfloat8_b pair (`pair_bfp8z`)
