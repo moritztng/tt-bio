@@ -81,7 +81,7 @@ void kernel_main() {
         cb_push_back(cb_rstd, 1);
         cb_pop_front(cb_sq, KT);
 
-        // 3. out = (x * rstd) * sigmoid(g_pre) + beta -> cb_out (bf16)
+        // 3. out = (x * rstd) * sigmoid(g_pre) + beta -> cb_out (bf16), 2 tiles per DEST acquire
         cb_wait_front(cb_rstd, 1);
         pack_reconfig_data_format(cb_out);
         for (uint32_t k0 = 0; k0 < KT; k0 += BLK) {
@@ -89,24 +89,39 @@ void kernel_main() {
             cb_wait_front(cb_g, n);
             cb_wait_front(cb_b, n);
             cb_reserve_back(cb_out, n);
-            for (uint32_t j = 0; j < n; ++j) {
+            for (uint32_t j = 0; j < n; j += 2) {
+                const uint32_t m = (n - j >= 2) ? 2 : 1;
                 tile_regs_acquire();
                 reconfig_data_format(cb_x, cb_rstd);
                 mul_bcast_cols_init_short(cb_x, cb_rstd);
-                mul_tiles_bcast_cols(cb_x, cb_rstd, k0 + j, 0, 0);
+                for (uint32_t t = 0; t < m; ++t) {
+                    mul_tiles_bcast_cols(cb_x, cb_rstd, k0 + j + t, 0, t);
+                }
                 copy_tile_to_dst_init_short_with_dt(cb_rstd, cb_g);
-                copy_tile(cb_g, j, 1);
+                for (uint32_t t = 0; t < m; ++t) {
+                    copy_tile(cb_g, j + t, 2 + t);
+                }
                 sigmoid_tile_init();
-                sigmoid_tile(1);
+                for (uint32_t t = 0; t < m; ++t) {
+                    sigmoid_tile(2 + t);
+                }
                 mul_binary_tile_init();
-                mul_binary_tile(0, 1, 0);
+                for (uint32_t t = 0; t < m; ++t) {
+                    mul_binary_tile(t, 2 + t, t);
+                }
                 copy_tile_to_dst_init_short(cb_b);
-                copy_tile(cb_b, j, 1);
+                for (uint32_t t = 0; t < m; ++t) {
+                    copy_tile(cb_b, j + t, 2 + t);
+                }
                 add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+                for (uint32_t t = 0; t < m; ++t) {
+                    add_binary_tile(t, 2 + t, t);
+                }
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile(0, cb_out);
+                for (uint32_t t = 0; t < m; ++t) {
+                    pack_tile(t, cb_out);
+                }
                 tile_regs_release();
             }
             cb_push_back(cb_out, n);
