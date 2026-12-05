@@ -578,6 +578,9 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="how win_trunk runs pre-final recycle cycles 0..depth-2 (r4t-bwd B1): tape (inside ag.tape() no_grad, "
                          "baseline), suspend (outside ag.tape() under ag.suspended() with serving fused kernels; passes D37 "
                          "loss parity on all 9 batches), or reuse (slice cand_trunk's penultimate (s_{d-1}[win], z_{d-1}[win]))")
+    ap.add_argument("--win-pre-fast", choices=("off", "hifi2", "lofi"), default="lofi",
+                    help="inference-only untaped win_pre speedups (pair_bfp8z + bf16 attn + LoFi/HiFi2 matmuls, "
+                         "strictly outside autograd tape; forced 'off' under --arm fp32-exact)")
     ap.add_argument("--break-win-pre", action="store_true",
                     help="B1 broken arm: negate the pre-final cycle-0 state s_prev entering cycle d-1 (must FAIL loss parity)")
     ap.add_argument("--phase-timing", action="store_true",
@@ -728,6 +731,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         a.cand_levers = "training"   # and the serving levers in the candidate pass (r4t-perf K2/K14)
         a.win_pair = "host"      # and the card pair-builder backward (r4t-perf P2)
         a.win_pre = "tape"       # exact control runs unmodified pre-final cycles
+        a.win_pre_fast = "off"
         a.train_fidelity = "hifi4"
         a.train_bfp8 = "none"
     if a.curve_dump and a.dp_cards:
@@ -1169,8 +1173,12 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             if a.cand_levers == "serve":
                 trunk._levers = cand_levs
             try:
-                with T.lever_scope(cand_levs):
-                    yield
+                if a.win_pre_fast != "off" and a.cand_levers == "serve":
+                    with TR.untaped_fast_scope(trunk, fidelity=a.win_pre_fast):
+                        yield
+                else:
+                    with T.lever_scope(cand_levs):
+                        yield
             finally:
                 trunk._levers = saved_levers
                 for m, d in saved:
