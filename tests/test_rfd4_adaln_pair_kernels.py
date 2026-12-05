@@ -78,31 +78,41 @@ def test_rms_adaln_eligibility_and_tape_contract():
     d_bf16 = _FakeTensor((4, 256, 768), bf16, tile)
     d_f32 = _FakeTensor((4, 256, 768), f32, tile)
 
-    assert rms_adaln.eligible_fwd(x, g, b) is True
-    assert rms_adaln.eligible_bw(d_bf16, x, g) is True
-    assert rms_adaln.eligible_bw(d_f32, x, g) is True
+    # Default-off safety contract until masked-protein consensus bug is fixed
+    assert rms_adaln.RMS_ADALN_FUSED is False
+    assert rms_adaln.eligible_fwd(x, g, b) is False
+    assert rms_adaln.eligible_bw(d_bf16, x, g) is False
 
-    # Reject wrong layout, sharded, mismatched shape, non-tile-multiple, oversized KT
-    assert rms_adaln.eligible_fwd(_FakeTensor((4, 256, 768), bf16, row), g, b) is False
-    assert rms_adaln.eligible_fwd(_FakeTensor((4, 256, 768), bf16, tile, sharded=True), g, b) is False
-    assert rms_adaln.eligible_fwd(x, _FakeTensor((1, 256, 768), bf16, tile), b) is False
-    assert rms_adaln.eligible_fwd(_FakeTensor((4, 256, 770), bf16, tile, padded_shape=(4, 256, 800)), g, b) is False
-    assert rms_adaln.eligible_fwd(_FakeTensor((1, 32, 4096), bf16, tile),
-                                  _FakeTensor((1, 32, 4096), bf16, tile),
-                                  _FakeTensor((1, 32, 4096), bf16, tile)) is False
-    assert rms_adaln.eligible_bw(_FakeTensor((4, 256, 768), ttnn.bfloat8_b, tile), x, g) is False
-
-    # Tape registration & default-off contract
-    assert "rms_adaln" in taped_ttnn.KERNELS
-    assert not taped_ttnn.enabled_kernels()
-
-    # Under an open tape without rms_adaln enabled, eligible_fwd must decline
-    orig_taping = ops.taping
-    orig_recording = ops.recording
+    orig_fused = rms_adaln.RMS_ADALN_FUSED
     try:
-        ops.taping = lambda: True
-        ops.recording = lambda: True
-        assert rms_adaln.eligible_fwd(x, g, b) is False
+        rms_adaln.RMS_ADALN_FUSED = True
+        assert rms_adaln.eligible_fwd(x, g, b) is True
+        assert rms_adaln.eligible_bw(d_bf16, x, g) is True
+        assert rms_adaln.eligible_bw(d_f32, x, g) is True
+
+        # Reject wrong layout, sharded, mismatched shape, non-tile-multiple, oversized KT
+        assert rms_adaln.eligible_fwd(_FakeTensor((4, 256, 768), bf16, row), g, b) is False
+        assert rms_adaln.eligible_fwd(_FakeTensor((4, 256, 768), bf16, tile, sharded=True), g, b) is False
+        assert rms_adaln.eligible_fwd(x, _FakeTensor((1, 256, 768), bf16, tile), b) is False
+        assert rms_adaln.eligible_fwd(_FakeTensor((4, 256, 770), bf16, tile, padded_shape=(4, 256, 800)), g, b) is False
+        assert rms_adaln.eligible_fwd(_FakeTensor((1, 32, 4096), bf16, tile),
+                                      _FakeTensor((1, 32, 4096), bf16, tile),
+                                      _FakeTensor((1, 32, 4096), bf16, tile)) is False
+        assert rms_adaln.eligible_bw(_FakeTensor((4, 256, 768), ttnn.bfloat8_b, tile), x, g) is False
+
+        # Tape registration & default-off contract
+        assert "rms_adaln" in taped_ttnn.KERNELS
+        assert not taped_ttnn.enabled_kernels()
+
+        # Under an open tape without rms_adaln enabled, eligible_fwd must decline
+        orig_taping = ops.taping
+        orig_recording = ops.recording
+        try:
+            ops.taping = lambda: True
+            ops.recording = lambda: True
+            assert rms_adaln.eligible_fwd(x, g, b) is False
+        finally:
+            ops.taping = orig_taping
+            ops.recording = orig_recording
     finally:
-        ops.taping = orig_taping
-        ops.recording = orig_recording
+        rms_adaln.RMS_ADALN_FUSED = orig_fused
