@@ -235,7 +235,9 @@ def pair_transition(
                 ttnn.deallocate(dy)
 
             # ReLU backward: relu(u) > 0 is bit-identical to u > 0.
-            if ag.RELU_BW_GATED:
+            # Guard: ttnn.multiply(..., input_tensor_b_activations=[GTZ]) silently corrupts
+            # bfloat8_b operand B (cos=0.507 vs fp64 on BH); use explicit ttnn.gtz for bfp8.
+            if ag.RELU_BW_GATED and h.dtype != ttnn.bfloat8_b:
                 dh_pre = ttnn.multiply(
                     dh, h, input_tensor_b_activations=[ttnn.UnaryOpType.GTZ],
                 )
