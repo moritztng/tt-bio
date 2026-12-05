@@ -84,14 +84,16 @@ def _dtype_to_cb(dt: ttnn.DataType) -> Tuple[ttnn.DataType, int]:
 
 
 def _choose_gran(wt: int, max_gran: int = 12) -> int:
-    for g in (12, 8, 6, 4, 3, 2, 1):
+    for g in (12, 8, 4, 2, 1):
         if g <= max_gran and wt % g == 0:
             return g
     return 1
 
 
-def _row_split(num_rows: int, gx: int, gy: int) -> Tuple[ttnn.CoreRangeSet, list]:
-    """Split num_rows evenly across up to gx * gy cores, tagging each core with its index."""
+def _row_split(
+    num_rows: int, gx: int, gy: int, *, include_cid: bool = False
+) -> Tuple[ttnn.CoreRangeSet, list]:
+    """Split num_rows evenly across up to gx * gy cores."""
     ncores = min(num_rows, gx * gy)
     base, rem = divmod(num_rows, ncores)
     coords = []
@@ -102,7 +104,7 @@ def _row_split(num_rows: int, gx: int, gy: int) -> Tuple[ttnn.CoreRangeSet, list
         cx, cy = idx % gx, idx // gx
         cc = ttnn.CoreCoord(cx, cy)
         coords.append(ttnn.CoreRange(cc, cc))
-        args.append((cc, [row, cnt, idx]))
+        args.append((cc, [row, cnt, idx] if include_cid else [row, cnt]))
         row += cnt
     return ttnn.CoreRangeSet(coords), args
 
@@ -223,7 +225,7 @@ def _build_mres_fwd_prog(
     device = x.device()
     gx, gy = _grid_dims(device)
     gran = _choose_gran(wt, 12 if dual else 4)
-    crs_exact, rt_args = _row_split(num_rows, gx, gy)
+    crs_exact, rt_args = _row_split(num_rows, gx, gy, include_cid=True)
     crs = _full_grid_crs(gx, gy, len(rt_args))
     x_dt, x_tb = _dtype_to_cb(x.dtype)
     y_dt, y_tb = _dtype_to_cb(y.dtype)
@@ -343,7 +345,7 @@ def _build_mres_bw_prog(
     need_ones = dual_in or write_dx or gy_fp32
     dx_bf16 = 1 if (dx is not None and dx.dtype == ttnn.bfloat16) else 0
     gran = _choose_gran(wt, 12 if (dual_in or write_dx) else 4)
-    _, rt_args = _row_split(num_rows, gx, gy_dim)
+    _, rt_args = _row_split(num_rows, gx, gy_dim, include_cid=True)
     crs = _full_grid_crs(gx, gy_dim, len(rt_args))
     buf_mult = 3
 
@@ -1192,7 +1194,7 @@ def _build_gb_fwd_prog(
     h_base, h_rem = divmod(h_tot, split_r)
     h_max = (h_tot + split_r - 1) // split_r
     if split_r > 1:
-        sw = _choose_gran(h_base, 4) if (h_rem == 0) else 1
+        sw = (3 if (h_base % 3 == 0 and h_base % 4 != 0) else _choose_gran(h_base, 4)) if (h_rem == 0) else 1
     else:
         sw = _choose_gran(h_tot, 4)
 
@@ -1395,8 +1397,10 @@ def _build_gb_bw_prog(
     dw: Optional[ttnn.Tensor],
     eps: float,
     split_r: int,
-    fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi3,
+    fidelity: Optional[ttnn.MathFidelity] = None,
 ) -> ttnn.ProgramDescriptor:
+    if fidelity is None:
+        fidelity = ttnn.MathFidelity.HiFi4
     device = zb.device()
     gx, gy = _grid_dims(device)
     b, n, _, c = [int(d) for d in zb.shape]
@@ -1408,10 +1412,9 @@ def _build_gb_bw_prog(
     need_dz = dzb is not None
     need_dw = dw is not None
 
-    # Auto-upgrade split_r=8 -> 16 on small B*NT*NT (e.g. B=1 N=256: 64*16=1024 -> 94.8% balance).
-    eff_split_r = split_r
-    if eff_split_r == 8 and b * nt * nt * eff_split_r < 1024:
-        eff_split_r = 16
+    # Auto-upgrade split_r=8 -> 16: with reader bij-caching, split_r=16 keeps G reads ~1x
+    # while improving 120-core balance on both B=4 (97.1% vs 94.8%) and B=1 (94.8% vs 85.3%).
+    eff_split_r = 16 if split_r == 8 else split_r
 
     total_units = b * nt * nt * eff_split_r
     ncores = min(total_units, gx * gy)
@@ -1585,7 +1588,7 @@ def group_biases_bw(
 ) -> Tuple[Optional[ttnn.Tensor], Optional[ttnn.Tensor]]:
     """Single-pass backward of RMSNorm + narrow projection + permute (0 intermediate DRAM round-trips)."""
     if fidelity is None:
-        fidelity = ttnn.MathFidelity.HiFi3
+        fidelity = ttnn.MathFidelity.HiFi4
     device = zb.device()
     b, n, _, c = [int(d) for d in zb.shape]
     hv = int(g0.shape[1])
@@ -2196,13 +2199,11 @@ def seq_linear(
     memory_config=None,
     compute_kernel_config=None,
 ):
-    """Taped BH 12x10 large-FFN sequence linear (`stock ttnn.linear` fwd + `seq_mm_dx`/`seq_mm_dw` bwd).
+    """Taped BH 12x10 large-FFN sequence linear (`seq_mm_fwd` + `seq_mm_dx` + `seq_mm_dw`).
 
-    Keeps the served `ttnn.linear(..., core_grid=CORE_GRID_MAIN)` forward path bit-exact and
-    routes only large FFN backward contractions (`max(K, N) >= 2048`, `bias is None`) where
-    `seq_mm_dx` / `seq_mm_dw` demonstrably beat stock `autograd._taped_linear` on BH `12x10`
-    (`768->6144` `dX`/`dW` and `3072->768` `dX` + `bfp8` C++ `seq_dw`, guarding against the
-    `bf16` `K=3072, N=768` 2D `fp32` `dW` L1-limit overflow in `seq_mm`).
+    Untaped inference returns ``None`` so served inference stays untouched; taped large-FFN
+    contractions (`max(K, N) >= 2048`, `bias is None`) use swept BH `12x10` `seq_mm_fwd`,
+    `seq_mm_dx`, and `seq_mm_dw` (`768->6144`, `3072->768`, `768->4096`, `2048->768`).
 
     Returns ``None`` when ineligible so the caller falls back to `Module._lin`.
     """
@@ -2236,11 +2237,10 @@ def seq_linear(
 
     out_dt = TT._dtype(ttnn.bfloat16) if dtype is None else dtype
     with ops.suspend_tape():
-        out_v = ttnn.linear(
+        out_v = _seq_mm.seq_mm_fwd(
             xv,
             wv,
             dtype=out_dt,
-            core_grid=TT.CORE_GRID_MAIN,
             compute_kernel_config=compute_kernel_config,
         )
 
@@ -2269,9 +2269,7 @@ def seq_linear(
                 tx.add_grad(ag._reduce_to(dx, xshape))
 
             if tw.requires_grad:
-                # Guard against seq_mm's synthesized 2D fp32 dW exceeding BH 1.5 MiB L1 for bf16 K > 2048.
-                dw_safe = (k <= 2048) or (tx.value.dtype == ttnn.bfloat8_b)
-                if dw_safe and _seq_mm.eligible(tx.value, g, op="dw", return_db=False):
+                if _seq_mm.eligible(tx.value, g, op="dw", return_db=False):
                     dw = _seq_mm.seq_mm_dw(
                         tx.value,
                         g,
