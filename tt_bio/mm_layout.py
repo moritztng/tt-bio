@@ -124,10 +124,11 @@ def _dw_2d_config(Mt: int, Nt: int, Kt: int, gx_dev: int, gy_dev: int):
             out_subblock_h=1, out_subblock_w=4, out_block_h=2, out_block_w=4,
             per_core_M=2, per_core_N=4, transpose_mcast=False, fused_activation=None)
     best_key, best_cfg = None, None
+    bh = gx_dev >= 12
     # On Blackhole (gx_dev >= 12, L1 bank 1.46 MB), allow in0_block_w=64 when transpose_a's
     # 4x in0 + 2x in1 + fp32 output CBs fit safely under 1.35 MB (checked to the byte on BH).
-    bw_cands = (64, 32, 16, 8, 4, 2, 1) if gx_dev >= 12 else (32, 16, 8, 4, 2, 1)
-    cb_cap = 1_350_000 if gx_dev >= 12 else 950_000
+    bw_cands = (64, 32, 16, 8, 4, 2, 1) if bh else (32, 16, 8, 4, 2, 1)
+    cb_cap = 1_350_000 if bh else 950_000
     for tr_m in (False, True):
         gx_max, gy_max = (gy_dev, gx_dev) if tr_m else (gx_dev, gy_dev)
         gy = min(Mt, gy_max)
@@ -137,9 +138,12 @@ def _dw_2d_config(Mt: int, Nt: int, Kt: int, gx_dev: int, gy_dev: int):
         gy = -(-Mt // pm)
         gx = -(-Nt // pn)
         sh, sw = _pick_subblock(pm, pn, 4)
+        # On Blackhole, tall per-core in0 (pm >= 3) stalls DRAM/NoC reads above in0_block_w=16
+        # (24x12 dW at K=262144: bw=16 2.57 ms vs bw=32 2.85 ms, float64 cos=0.9999999).
+        bw_cap = 16 if (bh and pm >= 3) else 64
         bw = 0
         for cand in bw_cands:
-            if Kt % cand:
+            if cand > bw_cap or Kt % cand:
                 continue
             # transpose_a=True double-buffers in0 twice (4x) + 2x in1 + fp32 output CB
             cb_bytes = (4 * pm * cand + 2 * pn * cand) * 2048 + pm * pn * 4096
@@ -148,7 +152,10 @@ def _dw_2d_config(Mt: int, Nt: int, Kt: int, gx_dev: int, gy_dev: int):
                 break
         if not bw:
             continue
-        key = (gx * gy, bw, -int(tr_m))
+        # On Blackhole (12x10), transpose_mcast=True on transpose_a=True dW is 1.28-1.51x slower
+        # across all RFD4 pair shapes even with more cores (12x24: 72c tr=0 2.466 ms vs 96c tr=1
+        # 3.734 ms; 12x12: 1.538 vs 2.297 ms; 12x32: 4.110 vs 5.281 ms), so prefer tr_m=False first.
+        key = (not tr_m, gx * gy, bw) if bh else (gx * gy, bw, -int(tr_m))
         if best_key is None or key > best_key:
             best_key = key
             cg = (gy, gx) if tr_m else (gx, gy)
