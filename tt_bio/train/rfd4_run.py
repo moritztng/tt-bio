@@ -1510,15 +1510,18 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 def _prep_live_step_cpu(s_idx: int):
                     opt_step = s_idx // a.serial_accum
                     n_ex_step = world * mbs
+                    _t0 = time.time()
                     raws = [
                         live_bridge.next_raw(
                             step=opt_step, example_idx=(s_idx * host_world + host_rank) * n_ex_step + idx
                         )
                         for idx in range(n_ex_step)
                     ]
+                    _t1 = time.time()
                     if not use_partial_bg:
                         return live_bridge.prepare_many(raws)
                     prepped = live_bridge.prepare_many(raws, partial_corrupt=True)
+                    _t2 = time.time()
                     raw_items = [e["result"] for e in prepped["entries"]]
                     if mbs > 1:
                         grouped = []
@@ -1530,7 +1533,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     else:
                         r_items = raw_items
                     r_bts = [it[1] for it in r_items]
+                    _t3 = time.time()
                     pref_bg = spmd_prefetcher._compute(s_idx, r_bts, skip_cand_meta=(a.k == 1))
+                    _t4 = time.time()
+                    prepped["_bg_timings"] = (_t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3)
                     return prepped, r_items, r_bts, pref_bg
 
                 def _fetch_live_step(s_idx: int, pool=None):
@@ -1569,14 +1575,23 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
 
                 can_bg_live = (spmd_prefetcher is not None and not use_dev_ae)
                 _tpf0 = time.time()
+                _pf_get_raw_s = 0.0
+                _pf_finish_s = 0.0
+                _pf_patch_s = 0.0
+                _pf_patched = 0
                 if use_dev_ae:
                     if use_partial_bg:
+                        _t_gr = time.time()
                         prepped_step, rank_items, rank_bts, pref = spmd_prefetcher.get_raw(
                             step, lambda s_idx=step: _prep_live_step_cpu(s_idx),
                         )
+                        _pf_get_raw_s = time.time() - _t_gr
+                        _t_fn = time.time()
                         xt_ll_all, _ae_encode_s = live_bridge.finish_many_inplace(
                             prepped_step, rank_bts, world=world, mbs=mbs,
                         )
+                        _pf_finish_s = time.time() - _t_fn
+                        _t_pt = time.time()
                         if (
                             pref is not None
                             and xt_ll_all is not None
@@ -1586,8 +1601,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             spmd_prefetcher.factory_split.ir.patch_local_latents_into(
                                 pref.ir_static, xt_ll_all, _m_all,
                             )
+                            _pf_patched = 1
                         elif spmd_prefetcher is not None:
                             pref = spmd_prefetcher._compute(step, rank_bts)
+                        _pf_patch_s = time.time() - _t_pt
                     else:
                         if can_bg_raw:
                             prepped_step = spmd_prefetcher.get_raw(
@@ -1704,6 +1721,16 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             phase = {}
             if a.phase_timing and live_bridge is not None:
                 phase["prefetch_wait_s"] = _prefetch_wait_s
+                phase["pf_get_raw_s"] = round(_pf_get_raw_s, 5)
+                phase["pf_finish_s"] = round(_pf_finish_s, 5)
+                phase["pf_patch_s"] = round(_pf_patch_s, 5)
+                phase["pf_patched"] = _pf_patched
+                if use_dev_ae and use_partial_bg and isinstance(prepped_step, dict) and "_bg_timings" in prepped_step:
+                    _bnr, _bpm, _bst, _bcmp = prepped_step["_bg_timings"]
+                    phase["bg_next_raw_s"] = round(_bnr, 5)
+                    phase["bg_prep_many_s"] = round(_bpm, 5)
+                    phase["bg_stack_s"] = round(_bst, 5)
+                    phase["bg_compute_s"] = round(_bcmp, 5)
                 if _ae_encode_s > 0.0:
                     phase["ae_encode_s"] = round(_ae_encode_s, 5)
                 if pref is not None:
