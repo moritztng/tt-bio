@@ -221,9 +221,15 @@ def _v_matmul(shipped, args, kwargs):
     # ones arrive here as the model wrote them. `experimental.minimal_matmul` takes its
     # operands by keyword and has no `core_grid`, so only the positional `ttnn.matmul` form
     # is in range; `mm_layout.plan` is the identity with the lever off.
-    if shipped is ttnn.matmul and len(ra) > 1:
-        rk = _mm_layout.plan(ra[0], ra[1], rk)
-    out_v = shipped(*ra, **rk)
+    out_v = None
+    if not ta and not tb and len(b.value.shape) == 2 and bias is None and "config" not in rk:
+        from . import pair_mm as _pmm
+        out_v = _pmm.matmul(a.value, b.value, None, cfg, rk.get("dtype"),
+                            memory_config=rk.get("memory_config"))
+    if out_v is None:
+        if len(ra) > 1 and "config" not in rk:
+            rk = _mm_layout.plan(ra[0], ra[1], rk)
+        out_v = shipped(*ra, **rk)
     ashape, bshape = a.value.shape, b.value.shape
 
     def make():
@@ -1359,6 +1365,108 @@ def _k_reblock_permute_gated(shipped, args, kwargs):
 
     return ag._tape(out_v, [xw], make, reads=(0,))
 
+
+@_kernel("trimul_gated_move")
+def _k_trimul_gated_move(shipped, args, kwargs):
+    """Batched (`B >= 1`) `trimul_fused.trimul_gated_move` tape entry.
+
+    Forward: `permute(p * sigmoid(g), (0, 3, 1, 2))` for `xw [B, N, N, 4C] -> [B, C, N, N]`.
+    Backward: `trimul_gated_move_bw` writing `dp, dg` straight into `xw.grad_slab()` (when
+    `PACKED_GRAD` is enabled), eliminating the four-way `concat`.
+    """
+    from . import trimul_fused as TF
+    xw = _wrap(args[0])
+    p_off, g_off, slice_c = (int(v) for v in args[1:4])
+    ra, rk = _raw(args, kwargs)
+    out_v = shipped(*ra, **rk)
+
+    def make():
+        def bw(g):
+            x = xw.value
+            B, N = int(x.shape[0]), int(x.shape[1])
+            if TF.eligible_gated_move_bw(g, x):
+                if TF.PACKED_GRAD and xw.requires_grad:
+                    slab = xw.grad_slab()
+                    TF.trimul_gated_move_bw(g, x, p_off, g_off, out=slab)
+                    xw.slab_written(p_off, p_off + slice_c)
+                    xw.slab_written(g_off, g_off + slice_c)
+                    return
+                dp, dg = TF.trimul_gated_move_bw(g, x, p_off, g_off)
+            else:
+                dap = ttnn.permute(g, (0, 2, 3, 1))
+                pv = ttnn.slice(x, [0, 0, 0, p_off], [B, N, N, p_off + slice_c])
+                s = ttnn.sigmoid(ttnn.slice(x, [0, 0, 0, g_off], [B, N, N, g_off + slice_c]))
+                dp = ttnn.multiply(dap, s)
+                dg = ttnn.multiply(ttnn.multiply(dap, pv), ttnn.multiply(s, ttnn.rsub(s, 1.0)))
+            xw.add_grad_slice(dp, [0, 0, 0, p_off], [B, N, N, p_off + slice_c])
+            xw.add_grad_slice(dg, [0, 0, 0, g_off], [B, N, N, g_off + slice_c])
+        return bw
+
+    return ag._tape(out_v, [xw], make, reads=(0,))
+
+
+@_kernel("trimul_move_back")
+def _k_trimul_move_back(shipped, args, kwargs):
+    """Batched (`B >= 1`) `trimul_fused.trimul_move_back` tape entry (`[B, C, N, N] -> [B, N, N, C]`).
+
+    VJP is the inverse move `permute(g, (0, 3, 1, 2))`, dispatched through `trimul_move_fwd`
+    where eligible (bit-exact). `reads=()` so the moved tensor is not pinned.
+    """
+    from . import trimul_fused as TF
+    x = _wrap(args[0])
+    ra, rk = _raw(args, kwargs)
+    out_v = shipped(*ra, **rk)
+
+    def make():
+        def bw(g):
+            mc = g.memory_config() if hasattr(g, "memory_config") else ttnn.DRAM_MEMORY_CONFIG
+            if TF.eligible_move_fwd(g, mc):
+                x.add_grad(TF.trimul_move_fwd(g, mc))
+            else:
+                x.add_grad(_permute_back(g, [0, 3, 1, 2]))
+        return bw
+
+    return ag._tape(out_v, [x], make, reads=())
+
+
+@_kernel("trimul_out_gate")
+def _k_trimul_out_gate(shipped, args, kwargs):
+    """Taped entry for `trimul_fused.trimul_out_gate(p_out, xw, g_off)`:
+    `out = p_out * sigmoid(xw[..., g_off:g_off+C])`, writing `dg_out` directly into
+    `xw.grad_slab()` at `[g_off, g_off + C)` so the fused `[gp_in | g_out]` projection
+    never slices or concatenates its gradient.
+    """
+    from . import trimul_fused as TF
+    p_out = _wrap(args[0])
+    xw = _wrap(args[1])
+    g_off = int(args[2])
+    ra, rk = _raw(args, kwargs)
+    out_v = shipped(*ra, **rk)
+
+    def make():
+        def bw(g):
+            pv, xv = p_out.value, xw.value
+            B, H, W, C = (int(d) for d in pv.shape)
+            if TF.eligible_out_gate_bw(g, pv, xv, g_off):
+                if TF.PACKED_GRAD and xw.requires_grad:
+                    slab = xw.grad_slab()
+                    dp, _ = TF.trimul_out_gate_bw(g, pv, xv, g_off, out_dg_slab=slab)
+                    p_out.add_grad(dp)
+                    xw.slab_written(g_off, g_off + C)
+                    return
+                dp, dg = TF.trimul_out_gate_bw(g, pv, xv, g_off)
+            else:
+                gv = ttnn.slice(xv, [0, 0, 0, g_off], [B, H, W, g_off + C])
+                s = ttnn.sigmoid(gv)
+                dp = ttnn.multiply(g, s)
+                dg = ttnn.multiply(ttnn.multiply(g, pv), ttnn.multiply(s, ttnn.rsub(s, 1.0)))
+            p_out.add_grad(dp)
+            xw.add_grad_slice(dg, [0, 0, 0, g_off], [B, H, W, g_off + C])
+        return bw
+
+    return ag._tape(out_v, [p_out, xw], make, reads=(0, 1))
+
+
 @_kernel("pair_transpose")
 def _k_pair_transpose(shipped, args, kwargs):
     """`tt_bio.pair_transpose`'s entry: a permutation of S1 and S2, so its VJP is the same swap of
@@ -1513,6 +1621,54 @@ def _k_rne_add_masked(shipped, args, kwargs):
         return bw
 
     return ag._tape(out_v, [a, b], make, reads=())
+
+
+@_kernel("rms_adaln")
+def _k_rms_adaln(shipped, args, kwargs):
+    """`tt_bio.rms_adaln.rms_adaln`'s entry: `rms_norm(x, eps) * sigmoid(g_pre) + beta`.
+
+    Forward fuses RMSNorm + sigmoid-gate + shift into one Tensix program and drops `xn`/`prod`.
+    Backward runs `rms_adaln_bw(g, x, g_pre, eps)` -> `(dx, dg_pre)` in one program, with
+    `dbeta = g` directly. `reads=(0, 1)` drops `beta` from the tape.
+    """
+    x, g_pre, beta = _wrap(args[0]), _wrap(args[1]), _wrap(args[2])
+    ra, rk = _raw(args, kwargs)
+    out_v = shipped(*ra, **rk)
+    if out_v is None:
+        return None
+    eps = float(ra[3]) if len(ra) > 3 else float(rk.get("eps", 1e-5))
+
+    def make():
+        from . import rms_adaln as _RA
+
+        def bw(g):
+            if beta.requires_grad:
+                beta.add_grad(g)
+            if not (x.requires_grad or g_pre.requires_grad):
+                return
+            res = _RA.rms_adaln_bw(g, x.value, g_pre.value, eps)
+            if res is not None:
+                dx, dg = res
+            else:
+                xn = ttnn.rms_norm(x.value, epsilon=eps)
+                s = ttnn.sigmoid(g_pre.value)
+                dxn = ttnn.multiply(g, s)
+                dg = ttnn.multiply(ttnn.multiply(dxn, xn), ttnn.rsub(s, 1.0))
+                ttnn.deallocate(s)
+                ttnn.deallocate(xn)
+                dx = ag._layer_norm_bw(dxn, x.value, None, eps, center=False)
+                ttnn.deallocate(dxn)
+            if x.requires_grad:
+                x.add_grad(dx)
+            else:
+                ttnn.deallocate(dx)
+            if g_pre.requires_grad:
+                g_pre.add_grad(dg)
+            else:
+                ttnn.deallocate(dg)
+        return bw
+
+    return ag._tape(out_v, [x, g_pre, beta], make, reads=(0, 1))
 
 
 @_kernel("pair_relu")
