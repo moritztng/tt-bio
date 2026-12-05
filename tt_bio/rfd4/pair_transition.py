@@ -234,24 +234,40 @@ def pair_transition(
             if dy_owned:
                 ttnn.deallocate(dy)
 
-            # ReLU backward: relu(u) > 0 is bit-identical to u > 0.
-            # Guard: ttnn.multiply(..., input_tensor_b_activations=[GTZ]) silently corrupts
-            # bfloat8_b operand B (cos=0.507 vs fp64 on BH); use explicit ttnn.gtz for bfp8.
-            if ag.RELU_BW_GATED and h.dtype != ttnn.bfloat8_b:
-                dh_pre = ttnn.multiply(
-                    dh, h, input_tensor_b_activations=[ttnn.UnaryOpType.GTZ],
-                )
-                ttnn.deallocate(h)
-                ttnn.deallocate(dh)
+            # ReLU backward (+ optional fused db1): single-pass C++ kernel when eligible
+            # (100% bit-exact on both bf16 and bfp8 h, in-place on dh saves 402 MB peak DRAM).
+            need_b1 = b1_t is not None and b1_t.requires_grad
+            from .pair_trans_fused import eligible_relu_bw, relu_bw_fused
+            if eligible_relu_bw(dh, h, return_bias_grad=need_b1):
+                if need_b1:
+                    dh_pre, db1 = relu_bw_fused(dh, h, return_bias_grad=True, in_place=True)
+                    ttnn.deallocate(h)
+                    if dh_pre is not dh:
+                        ttnn.deallocate(dh)
+                    b1_t.add_grad(ag._reduce_to(db1, b1_t.value.shape))
+                else:
+                    dh_pre = relu_bw_fused(dh, h, return_bias_grad=False, in_place=True)
+                    ttnn.deallocate(h)
+                    if dh_pre is not dh:
+                        ttnn.deallocate(dh)
             else:
-                mask = ttnn.gtz(h)
-                ttnn.deallocate(h)
-                dh_pre = ttnn.multiply(dh, mask)
-                ttnn.deallocate(mask)
-                ttnn.deallocate(dh)
+                # Guard: ttnn.multiply(..., input_tensor_b_activations=[GTZ]) silently corrupts
+                # bfloat8_b operand B (cos=0.507 vs fp64 on BH); use explicit ttnn.gtz for bfp8.
+                if ag.RELU_BW_GATED and h.dtype != ttnn.bfloat8_b:
+                    dh_pre = ttnn.multiply(
+                        dh, h, input_tensor_b_activations=[ttnn.UnaryOpType.GTZ],
+                    )
+                    ttnn.deallocate(h)
+                    ttnn.deallocate(dh)
+                else:
+                    mask = ttnn.gtz(h)
+                    ttnn.deallocate(h)
+                    dh_pre = ttnn.multiply(dh, mask)
+                    ttnn.deallocate(mask)
+                    ttnn.deallocate(dh)
 
-            if b1_t is not None and b1_t.requires_grad:
-                b1_t.add_grad(ag._sum_leading(dh_pre, b1_t.value.shape))
+                if need_b1:
+                    b1_t.add_grad(ag._sum_leading(dh_pre, b1_t.value.shape))
 
             if w1_t.requires_grad:
                 znf = ag._flat2d(zn)
