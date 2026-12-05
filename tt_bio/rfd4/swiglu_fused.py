@@ -1,0 +1,522 @@
+"""Fused Blackhole C++ kernels for RFD4 `Transition` SwiGLU forward and backward.
+
+Supports two layouts through the same compute kernels:
+  - Packed (`PACKED=1`, default for `Transition`): reads both halves `(a, g)` directly from a
+    single `[..., 2*H]` projection `xg = x @ W12^T` and writes `h = a * silu(g)` (`[..., H]`)
+    without `ttnn.split` / `ttnn.slice`. Backward reads `(dout, xg)` and writes `dxg = [da | dg]`
+    (`[..., 2*H]`) directly for a single `W12` `dX` + `dW` matmul (eliminating the second forward
+    linear, the second `dX` linear, the `dx1 + dx2` add, the second `dW` linear, and fold
+    slice/concat).
+  - Split (`PACKED=0`): takes separate `(a, g)` tensors (`[..., H]`) and returns `h` in forward,
+    `(da, dg)` in backward.
+
+Both compute kernels accumulate in fp32 DST using a single minimax-exp + 2-step Newton SFPU pass
+(relative error <= 6.5e-6 over [-88, 88]) with a cancellation-free `dsilu(g) = s + silu(g)*(1-s)`
+and nearest-even bf16 rounding before pack.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import ttnn
+
+from .. import genq, ops
+from ..envflags import env_flag
+from ..rne_add import _NUM_CBS, _split_plan, _tile_count, _tile_grid
+
+KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_swiglu"
+
+TILE = 32
+GRAN = 4
+_ELEM = {ttnn.bfloat16: 2, ttnn.float32: 4}
+
+#: Master switch for fused RFD4 SwiGLU C++ kernels (fwd + bwd, taped + untaped).
+SWIGLU_FUSED = env_flag("TT_BIO_RFD4_SWIGLU_FUSED", True)
+#: Fuse `fc_x` and `fc_g` into a single `fc_xg` (`[D, 2*H]`) projection in `Transition`.
+SWIGLU_PACKED_W12 = env_flag("TT_BIO_RFD4_SWIGLU_PACKED_W12", True)
+
+#: Cumulative stats: `[served, declined]` per path.
+STATS = {
+    "fwd_packed": [0, 0],
+    "bw_packed": [0, 0],
+    "fwd_split": [0, 0],
+    "bw_split": [0, 0],
+}
+REJECTS: dict = {}
+
+_CACHE_FWD: dict = {}
+_CACHE_BW: dict = {}
+
+
+def _reject(kind: str, reason: str, shape):
+    k = (kind, reason, tuple(int(x) for x in shape))
+    REJECTS[k] = REJECTS.get(k, 0) + 1
+    STATS[kind][1] += 1
+    return False
+
+
+def _cb(idx: int, dtype, core_grid):
+    tile_bytes = TILE * TILE * _ELEM[dtype]
+    fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=tile_bytes)
+    return ttnn.CBDescriptor(
+        total_size=2 * GRAN * tile_bytes,
+        core_ranges=core_grid,
+        format_descriptors=[fmt],
+    )
+
+
+def _assign_tiles(device, num_tiles: int):
+    num_cores, core_grid, cg1, cg2, work1, work2 = _split_plan(device, num_tiles)
+    assign, placed = {}, 0
+    for group, per_core in ((cg1, work1), (cg2, work2)):
+        for cr in group.ranges():
+            for cx in range(cr.start.x, cr.end.x + 1):
+                for cy in range(cr.start.y, cr.end.y + 1):
+                    assign[(cx, cy)] = (placed, per_core)
+                    placed += per_core
+    assert (len(assign), placed) == (num_cores, num_tiles), (len(assign), placed, num_tiles)
+    plan_ct = genq.compact_plan(assign, core_grid) if genq.compact() else None
+    genq_ct = [1] + plan_ct if plan_ct else [0] * 8
+    reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    if plan_ct is None:
+        for (cx, cy), (fst, per_core) in assign.items():
+            reader_rt[cx][cy] = [fst, per_core]
+            compute_rt[cx][cy] = [per_core]
+            writer_rt[cx][cy] = [fst, per_core]
+    return core_grid, genq_ct, reader_rt, compute_rt, writer_rt
+
+
+# ---------------------------------------------------------------------------
+# Eligibility gates
+# ---------------------------------------------------------------------------
+
+def packed_w12_eligible(dtype, inner: int) -> bool:
+    """Whether `Transition` should load a single `[D, 2*H]` weight `fc_xg`."""
+    return bool(
+        SWIGLU_FUSED
+        and SWIGLU_PACKED_W12
+        and dtype == ttnn.bfloat16
+        and int(inner) >= TILE
+        and int(inner) % TILE == 0
+    )
+
+
+def eligible_fwd_packed(xg) -> bool:
+    if not SWIGLU_FUSED:
+        return False
+    shape = [int(d) for d in xg.shape]
+    if len(shape) < 2 or shape[-1] < 2 * TILE or shape[-1] % (2 * TILE) != 0:
+        return _reject("fwd_packed", "shape", shape)
+    if xg.dtype != ttnn.bfloat16:
+        return _reject("fwd_packed", "dtype", shape)
+    if xg.layout != ttnn.TILE_LAYOUT:
+        return _reject("fwd_packed", "layout", shape)
+    if xg.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        return _reject("fwd_packed", "sharded", shape)
+    return True
+
+
+def eligible_bw_packed(d, xg) -> bool:
+    if not SWIGLU_FUSED:
+        return False
+    sd = [int(v) for v in d.shape]
+    sx = [int(v) for v in xg.shape]
+    if len(sd) < 2 or len(sd) != len(sx) or sd[:-1] != sx[:-1] or sx[-1] != 2 * sd[-1] or sd[-1] % TILE != 0:
+        return _reject("bw_packed", "shape", sd)
+    if xg.dtype != ttnn.bfloat16 or d.dtype not in _ELEM:
+        return _reject("bw_packed", "dtype", sd)
+    if d.layout != ttnn.TILE_LAYOUT or xg.layout != ttnn.TILE_LAYOUT:
+        return _reject("bw_packed", "layout", sd)
+    if (d.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+            or xg.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
+        return _reject("bw_packed", "sharded", sd)
+    return True
+
+
+def eligible_fwd_split(a, g) -> bool:
+    if not SWIGLU_FUSED:
+        return False
+    sa = [int(v) for v in a.shape]
+    sg = [int(v) for v in g.shape]
+    if len(sa) < 2 or sa != sg:
+        return _reject("fwd_split", "shape", sa)
+    if a.dtype != ttnn.bfloat16 or g.dtype != ttnn.bfloat16:
+        return _reject("fwd_split", "dtype", sa)
+    if a.layout != ttnn.TILE_LAYOUT or g.layout != ttnn.TILE_LAYOUT:
+        return _reject("fwd_split", "layout", sa)
+    if (a.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED
+            or g.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED):
+        return _reject("fwd_split", "sharded", sa)
+    return True
+
+
+def eligible_bw_split(d, a, g) -> bool:
+    if not SWIGLU_FUSED:
+        return False
+    sd = [int(v) for v in d.shape]
+    sa = [int(v) for v in a.shape]
+    sg = [int(v) for v in g.shape]
+    if len(sd) < 2 or not (sd == sa == sg):
+        return _reject("bw_split", "shape", sd)
+    if a.dtype != ttnn.bfloat16 or g.dtype != ttnn.bfloat16 or d.dtype not in _ELEM:
+        return _reject("bw_split", "dtype", sd)
+    if any(t.layout != ttnn.TILE_LAYOUT for t in (d, a, g)):
+        return _reject("bw_split", "layout", sd)
+    if any(t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED for t in (d, a, g)):
+        return _reject("bw_split", "sharded", sd)
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Program builders & raw kernel launchers
+# ---------------------------------------------------------------------------
+
+def _build_fwd(inputs, out, device, *, packed: bool, kt: int):
+    num_tiles = _tile_count(out)
+    core_grid, genq_ct, reader_rt, compute_rt, writer_rt = _assign_tiles(device, num_tiles)
+
+    reader_ct = [GRAN, int(packed), kt]
+    for t in inputs:
+        reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    writer_ct = [GRAN]
+    writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+
+    src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "reader_fwd.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=reader_ct + genq_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=[0] * len(inputs),
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "writer_fwd.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=writer_ct + genq_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=[0],
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    rne_bf16 = 1 if out.dtype == ttnn.bfloat16 else 0
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "compute_fwd.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[GRAN, rne_bf16] + genq_ct,
+        runtime_args=compute_rt,
+        config=ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+        ),
+    )
+    cbs = [
+        _cb(0, ttnn.bfloat16, core_grid),
+        _cb(1, ttnn.bfloat16, core_grid),
+        _cb(16, out.dtype, core_grid),
+    ]
+    return {"kernels": [reader, writer, compute], "cbs": cbs}
+
+
+def _build_bw(d, inputs, outs, device, *, packed: bool, kt: int):
+    num_tiles = _tile_count(d)
+    core_grid, genq_ct, reader_rt, compute_rt, writer_rt = _assign_tiles(device, num_tiles)
+
+    reader_ct = [GRAN, int(packed), kt]
+    for t in inputs:
+        reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    writer_ct = [GRAN, int(packed), kt]
+    for t in outs:
+        writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+    d_is_fp32 = 1 if d.dtype == ttnn.float32 else 0
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    if d_is_fp32:
+        modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
+        modes[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
+
+    src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "reader_bw.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=reader_ct + genq_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=[0] * len(inputs),
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "writer_bw.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=writer_ct + genq_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=[0] * len(outs),
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "compute_bw.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[GRAN, d_is_fp32] + genq_ct,
+        runtime_args=compute_rt,
+        config=cfg,
+    )
+    cbs = [
+        _cb(0, d.dtype, core_grid),
+        _cb(1, ttnn.bfloat16, core_grid),
+        _cb(2, ttnn.bfloat16, core_grid),
+        _cb(16, d.dtype, core_grid),
+        _cb(17, d.dtype, core_grid),
+    ]
+    return {"kernels": [reader, writer, compute], "cbs": cbs}
+
+
+def swiglu_fwd_packed(xg, memory_config=None):
+    """Raw single-pass fused SwiGLU forward: `xg [..., 2*H] -> h = a * silu(g) [..., H]`."""
+    device = xg.device()
+    mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
+    sx = [int(d) for d in xg.shape]
+    h_dim = sx[-1] // 2
+    kt = h_dim // TILE
+    out_shape = ttnn.Shape(sx[:-1] + [h_dim])
+    out = ttnn.allocate_tensor_on_device(out_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc)
+
+    g = device.compute_with_storage_grid_size()
+    key = ("packed", device.id(), _tile_grid(out), kt, xg.memory_config().buffer_type,
+           mc.buffer_type, g.x, g.y, genq.compact())
+    entry = _CACHE_FWD.get(key)
+    if entry is None:
+        entry = _CACHE_FWD[key] = _build_fwd([xg], out, device, packed=True, kt=kt)
+    reader, writer, compute = entry["kernels"]
+    reader.common_runtime_args = [xg.buffer_address()]
+    writer.common_runtime_args = [out.buffer_address()]
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    ttnn.generic_op([xg, out], pd)
+    STATS["fwd_packed"][0] += 1
+    return out
+
+
+def swiglu_bw_packed(d, xg, memory_config=None):
+    """Raw single-pass fused SwiGLU backward: `(d [..., H], xg [..., 2*H]) -> dxg [..., 2*H]`."""
+    device = d.device()
+    mc = memory_config or d.memory_config()
+    kt = int(d.shape[-1]) // TILE
+    dxg = ttnn.allocate_tensor_on_device(xg.shape, d.dtype, ttnn.TILE_LAYOUT, device, mc)
+
+    g = device.compute_with_storage_grid_size()
+    key = ("packed", device.id(), _tile_grid(d), kt, d.dtype, d.memory_config().buffer_type,
+           xg.memory_config().buffer_type, mc.buffer_type, g.x, g.y, genq.compact())
+    entry = _CACHE_BW.get(key)
+    if entry is None:
+        entry = _CACHE_BW[key] = _build_bw(d, [d, xg], [dxg], device, packed=True, kt=kt)
+    reader, writer, compute = entry["kernels"]
+    reader.common_runtime_args = [d.buffer_address(), xg.buffer_address()]
+    writer.common_runtime_args = [dxg.buffer_address()]
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    ttnn.generic_op([d, xg, dxg], pd)
+    STATS["bw_packed"][0] += 1
+    return dxg
+
+
+def swiglu_fwd_split(a, g, memory_config=None):
+    """Raw single-pass fused SwiGLU forward: `(a, g) [..., H] -> h = a * silu(g) [..., H]`."""
+    device = a.device()
+    mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
+    out = ttnn.allocate_tensor_on_device(a.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc)
+
+    gs = device.compute_with_storage_grid_size()
+    key = ("split", device.id(), _tile_grid(out), a.memory_config().buffer_type,
+           g.memory_config().buffer_type, mc.buffer_type, gs.x, gs.y, genq.compact())
+    entry = _CACHE_FWD.get(key)
+    if entry is None:
+        entry = _CACHE_FWD[key] = _build_fwd([a, g], out, device, packed=False, kt=0)
+    reader, writer, compute = entry["kernels"]
+    reader.common_runtime_args = [a.buffer_address(), g.buffer_address()]
+    writer.common_runtime_args = [out.buffer_address()]
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    ttnn.generic_op([a, g, out], pd)
+    STATS["fwd_split"][0] += 1
+    return out
+
+
+def swiglu_bw_split(d, a, g, memory_config=None):
+    """Raw single-pass fused SwiGLU backward: `(d, a, g) -> (da, dg)` in `d.dtype`."""
+    device = d.device()
+    mc = memory_config or d.memory_config()
+    da = ttnn.allocate_tensor_on_device(d.shape, d.dtype, ttnn.TILE_LAYOUT, device, mc)
+    dg = ttnn.allocate_tensor_on_device(d.shape, d.dtype, ttnn.TILE_LAYOUT, device, mc)
+
+    gs = device.compute_with_storage_grid_size()
+    key = ("split", device.id(), _tile_grid(d), d.dtype, d.memory_config().buffer_type,
+           a.memory_config().buffer_type, g.memory_config().buffer_type, mc.buffer_type,
+           gs.x, gs.y, genq.compact())
+    entry = _CACHE_BW.get(key)
+    if entry is None:
+        entry = _CACHE_BW[key] = _build_bw(d, [d, a, g], [da, dg], device, packed=False, kt=0)
+    reader, writer, compute = entry["kernels"]
+    reader.common_runtime_args = [d.buffer_address(), a.buffer_address(), g.buffer_address()]
+    writer.common_runtime_args = [da.buffer_address(), dg.buffer_address()]
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    ttnn.generic_op([d, a, g, da, dg], pd)
+    STATS["bw_split"][0] += 1
+    return da, dg
+
+
+# ---------------------------------------------------------------------------
+# Taped + untaped unified wrappers & `Transition` hooks
+# ---------------------------------------------------------------------------
+
+def swiglu_packed(xg):
+    """Fused SwiGLU `a * silu(g)` from packed `xg [..., 2*H] -> [..., H]`, taped or untaped."""
+    if not ops.taping():
+        if eligible_fwd_packed(xg):
+            return swiglu_fwd_packed(xg)
+        return _unfused_packed(xg)
+
+    from .. import autograd as ag
+    xg_t = ag._wrap(xg)
+    xg_v = xg_t.value
+    if not eligible_fwd_packed(xg_v):
+        return _unfused_packed(xg)
+
+    with ops.suspend_tape():
+        out_v = swiglu_fwd_packed(xg_v)
+    if not xg_t.requires_grad:
+        return ag.Tensor(out_v, requires_grad=False)
+
+    def make():
+        def bw(g_in):
+            xv = xg_t.value
+            if eligible_bw_packed(g_in, xv):
+                dxg = swiglu_bw_packed(g_in, xv)
+            else:
+                sx = [int(v) for v in xv.shape]
+                h = sx[-1] // 2
+                beg_a, end_a = [0] * len(sx), list(sx)
+                end_a[-1] = h
+                beg_g, end_g = [0] * len(sx), list(sx)
+                beg_g[-1] = h
+                av = ttnn.slice(xv, beg_a, end_a)
+                gv = ttnn.slice(xv, beg_g, end_g)
+                sg = ttnn.silu(gv)
+                da = ttnn.multiply(g_in, sg)
+                ttnn.deallocate(sg)
+                ga = ttnn.multiply(g_in, av)
+                dg = ttnn.silu_bw(ga, gv)[0]
+                ttnn.deallocate(ga)
+                ttnn.deallocate(av)
+                ttnn.deallocate(gv)
+                dxg = ttnn.concat([da, dg], dim=-1)
+                ttnn.deallocate(da)
+                ttnn.deallocate(dg)
+            xg_t.add_grad(dxg)
+        return bw
+
+    return ag._tape(out_v, [xg_t], make, reads=(0,))
+
+
+def swiglu_split(a, g):
+    """Fused SwiGLU `a * silu(g)` from separate `(a, g)`, taped or untaped."""
+    if not ops.taping():
+        if eligible_fwd_split(a, g):
+            return swiglu_fwd_split(a, g)
+        sg = ttnn.silu(g)
+        out = ttnn.multiply(a, sg)
+        ttnn.deallocate(sg)
+        return out
+
+    from .. import autograd as ag
+    a_t, g_t = ag._wrap(a), ag._wrap(g)
+    av, gv = a_t.value, g_t.value
+    if not eligible_fwd_split(av, gv):
+        sg = ttnn.silu(g)
+        out = ttnn.multiply(a, sg)
+        ttnn.deallocate(sg)
+        return out
+
+    with ops.suspend_tape():
+        out_v = swiglu_fwd_split(av, gv)
+    if not (a_t.requires_grad or g_t.requires_grad):
+        return ag.Tensor(out_v, requires_grad=False)
+
+    def make():
+        def bw(g_in):
+            a_cur, g_cur = a_t.value, g_t.value
+            if a_t.requires_grad and g_t.requires_grad and eligible_bw_split(g_in, a_cur, g_cur):
+                da, dg = swiglu_bw_split(g_in, a_cur, g_cur)
+                a_t.add_grad(da)
+                g_t.add_grad(dg)
+                return
+            if a_t.requires_grad:
+                sg = ttnn.silu(g_cur)
+                a_t.add_grad(ttnn.multiply(g_in, sg))
+                ttnn.deallocate(sg)
+            if g_t.requires_grad:
+                ga = ttnn.multiply(g_in, a_cur)
+                g_t.add_grad(ttnn.silu_bw(ga, g_cur)[0])
+                ttnn.deallocate(ga)
+        return bw
+
+    reads = tuple(i for i, need in ((0, g_t.requires_grad), (1, a_t.requires_grad or g_t.requires_grad)) if need)
+    return ag._tape(out_v, [a_t, g_t], make, reads=reads)
+
+
+def _unfused_packed(xg):
+    sx = [int(v) for v in xg.shape]
+    h = sx[-1] // 2
+    beg_a, end_a = [0] * len(sx), list(sx)
+    end_a[-1] = h
+    beg_g, end_g = [0] * len(sx), list(sx)
+    beg_g[-1] = h
+    a = ttnn.slice(xg, beg_a, end_a)
+    g = ttnn.slice(xg, beg_g, end_g)
+    sg = ttnn.silu(g)
+    out = ttnn.multiply(a, sg)
+    ttnn.deallocate(a)
+    ttnn.deallocate(g)
+    ttnn.deallocate(sg)
+    return out
+
+
+def init_transition_weights(mod, inner: int, wd) -> None:
+    """Attach either packed `fc_xg` (`[D, 2*H]`) or split `(fc_x, fc_g)` to `Transition`."""
+    if packed_w12_eligible(mod.dtype, inner):
+        mod.fc_xg = mod.torch_to_tt("swish_linear.0.weight", transform=lambda w: w.t(), dtype=wd)
+        mod.fc_x = None
+        mod.fc_g = None
+    else:
+        mod.fc_xg = None
+        mod.fc_x = mod.torch_to_tt("swish_linear.0.weight", transform=lambda w: w[:inner].t(), dtype=wd)
+        mod.fc_g = mod.torch_to_tt("swish_linear.0.weight", transform=lambda w: w[inner:].t(), dtype=wd)
+
+
+def transition_hidden(mod, x, gate_fuse_taped: bool, mul_silu_fn):
+    """Compute SwiGLU hidden activation `h` for `Transition` (packed W12 or split fallback)."""
+    c = mod.wckc
+    if getattr(mod, "fc_xg", None) is not None:
+        xg = mod._lin(x, mod.fc_xg, dtype=mod.dtype, compute_kernel_config=c)
+        h = swiglu_packed(xg)
+        ttnn.deallocate(xg)
+        return h
+    a = mod._lin(x, mod.fc_x, dtype=mod.dtype, compute_kernel_config=c)
+    if gate_fuse_taped and ops.taping():
+        g = mod._lin(x, mod.fc_g, dtype=mod.dtype, activation=None, compute_kernel_config=c)
+        if SWIGLU_FUSED and eligible_fwd_split(getattr(a, "value", a), getattr(g, "value", g)):
+            h = swiglu_split(a, g)
+        else:
+            h = mul_silu_fn(a, g)
+    else:
+        g = mod._lin(x, mod.fc_g, dtype=mod.dtype, activation="silu", compute_kernel_config=c)
+        h = ttnn.multiply(g, a)
+    ttnn.deallocate(a)
+    ttnn.deallocate(g)
+    return h
