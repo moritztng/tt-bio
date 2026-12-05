@@ -1816,15 +1816,25 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 return s0_t, zk0_t, ck_t
 
             pair_st = pref.pair_stacked if pref is not None else None
+            use_fused_k1_pair = bool(
+                skip_cand_k1
+                and mbs == 1
+                and pair_st is not None
+                and spmd_opt is not None
+                and not any(e.fallback_const is not None for e in encs)
+            )
             if skip_cand_k1:
                 # K == 1: single candidate per chip, winner is always index 0.
                 # Skip the redundant untaped candidate trunk pass, candidate pair z norm/adaLN,
                 # and candidate head scoring; build only pair_cache (+ pre-final conds if depth > 1).
                 with ag.suspended(), cand_scope():
-                    _, pair_cache = res_pair.candidates_spmd(
-                        encs, trunk.pair_dtype(mk), pair_stacked=pair_st,
-                        need_z=False, allow_dedup=(mbs == 1),
-                    )
+                    if use_fused_k1_pair:
+                        pair_cache = None
+                    else:
+                        _, pair_cache = res_pair.candidates_spmd(
+                            encs, trunk.pair_dtype(mk), pair_stacked=pair_st,
+                            need_z=False, allow_dedup=(mbs == 1),
+                        )
                     if a.phase_timing:
                         ttnn.synchronize_device(dev)
                         phase["cand_pair_s"] = round(time.time() - _tc0, 5)
@@ -1956,7 +1966,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 win_keys = None
             if skip_cand_k1:
                 rank_bws = rank_bts
-                stacked_bw = stack_batches(rank_bws, keys=win_keys)
+                stacked_bw = (
+                    pref.stacked_bt
+                    if (pref is not None and pref.stacked_bt is not None)
+                    else stack_batches(rank_bws, keys=win_keys)
+                )
                 br = MeshBridge(dev, trunk.dtype)
                 m1 = mk
                 slice_pre_conds = bool(
@@ -2023,11 +2037,17 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             with T.lever_scope(levers):
                 win_pair_dt = trunk.pair_dtype(m1)
             dev_pair_grads = {} if (spmd_opt is not None) else None
-            z_in_pre = res_pair.winner_taped_spmd(
-                pair_cache, encs, (None if skip_cand_k1 else win_indices),
-                gamma_w, beta_w, br, win_pair_dt,
-                dev_pair_grads=dev_pair_grads,
-            )
+            if use_fused_k1_pair:
+                z_in_pre = res_pair.pair_k1_taped_spmd(
+                    encs, pair_st, gamma_w, beta_w, br, win_pair_dt,
+                    dev_pair_grads=dev_pair_grads, tracer=spmd_tracer,
+                )
+            else:
+                z_in_pre = res_pair.winner_taped_spmd(
+                    pair_cache, encs, (None if skip_cand_k1 else win_indices),
+                    gamma_w, beta_w, br, win_pair_dt,
+                    dev_pair_grads=dev_pair_grads,
+                )
             if a.phase_timing:
                 ttnn.synchronize_device(dev)
                 phase["win_pair_s"] = round(time.time() - _twz0, 5)
@@ -2651,10 +2671,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 res_pair=res_pair,
                 cond_reg=cond_reg,
             )
-            # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
-            # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
-            if torch.get_num_threads() > 4:
-                torch.set_num_threads(2)
+            # Cap PyTorch intra-op OpenMP threads cleanly (vectorized SPMDPrefetcher runs on
+            # 1 background thread, so 16 OpenMP threads parallelize [32, 256, ...] without 4*32 explosion).
+            if torch.get_num_threads() > 16:
+                torch.set_num_threads(16)
         refold_hook = make_rfd4_refold_hook(
             trunk, glue if real else None,
             host_glue_params=host_glue_params,
@@ -3082,8 +3102,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             gp.grad = None
                     if cond_grad_norms is not None:
                         extra["cond_grad_norms"] = cond_grad_norms
-                    if a.phase_timing or spmd_opt is None:
-                        ttnn.synchronize_device(dev)
+                    ttnn.synchronize_device(dev)
                     t2b = time.time()
                 else:
                     # 1-chip --resident + --host-ring: reduce host_glue_params (glue.* + cond.*)
@@ -3221,8 +3240,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     order = sorted(names)
                     hits = ax.sum_scalars([float(nm not in dead) for nm in order])
                     dead = {nm for nm, h in zip(order, hits) if h == 0.0}
-                if a.phase_timing or spmd_opt is None:
-                    ttnn.synchronize_device(dev)
+                ttnn.synchronize_device(dev)
                 t2c = time.time()
                 mark("rebuild")
                 if spmd_tracer is not None:
