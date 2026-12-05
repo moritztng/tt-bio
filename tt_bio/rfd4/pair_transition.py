@@ -26,15 +26,18 @@ PAIR_TRANSITION_FAST = env_flag("TT_BIO_PAIR_TRANSITION_FAST", True)
 MIN_ROWS = 128 * 128
 
 #: (kt, nt) -> (M_block, K_block, N_block, subblock_h, subblock_w) for pair transitions.
+#: Blackhole 12x10 swept winners for [262144, 384 <-> 768] and [262144, 128 <-> 512].
 _BLOCK_BF16 = {
     (4, 16): (4, 4, 4, 1, 4),
     (16, 4): (8, 8, 1, 4, 1),
     (12, 24): (8, 4, 4, 1, 4),
-    (24, 12): (4, 4, 2, 2, 2),
+    (24, 12): (8, 8, 2, 2, 2),
 }
 _BLOCK_B8 = {
-    (12, 24): (8, 6, 4, 1, 4),
-    (24, 12): (4, 6, 2, 2, 2),
+    (4, 16): (4, 4, 4, 1, 4),
+    (16, 4): (8, 8, 1, 4, 1),
+    (12, 24): (16, 4, 4, 2, 2),
+    (24, 12): (16, 8, 4, 1, 4),
 }
 
 
@@ -63,8 +66,16 @@ def _mm_config(x, w):
         return None
     Mb, Kb, Nb, sh, sw = blk
     ragged = shape[-2] % 32 != 0
-    if (not ragged and (rows % 32 or (rows // 32) % Mb)) or (K // 32) % Kb or (N // 32) % Nb:
+    if (K // 32) % Kb or (N // 32) % Nb:
         return None
+    if not ragged:
+        if rows % 32:
+            return None
+        mt = rows // 32
+        while Mb > sh and mt % Mb:
+            Mb //= 2
+        if mt % Mb:
+            return None
     return ttnn.MinimalMatmulConfig(
         M_block_size=Mb,
         K_block_size=Kb,
@@ -156,7 +167,6 @@ def pair_transition(
     b2v = b2.value if isinstance(b2, ag.Tensor) else b2
 
     w1_ckc = bfp8_fidelity(mm_ckc, zv, w1v)
-    w2_ckc = bfp8_fidelity(mm_ckc, zv, w2v)
 
     taped = ops.taping() and ag.is_grad_enabled()
     if taped:
@@ -169,14 +179,19 @@ def pair_transition(
             taped = False
 
     with ag._no_param_scan():
-        zn = ttnn.layer_norm(
-            zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc,
-        )
+        from .pair_trans_fused import eligible_ln_res_fwd, pair_ln_res_fwd
+        if eligible_ln_res_fwd(zv, None, ln_wv, ln_bv):
+            zn = pair_ln_res_fwd(zv, None, ln_wv, ln_bv, eps=eps)
+        else:
+            zn = ttnn.layer_norm(
+                zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc,
+            )
         h = _minimal_mm(
             zn, w1v, bias=b1v, activation="relu", ckc=w1_ckc, dtype=hidden_dtype,
         )
         if not taped:
             ttnn.deallocate(zn)
+        w2_ckc = bfp8_fidelity(mm_ckc, h, w2v)
         out_v = _minimal_mm(
             h, w2v, bias=b2v, activation=None, ckc=w2_ckc, dtype=dtype,
         )
@@ -195,11 +210,22 @@ def pair_transition(
     def make():
         def bw(g):
             g_in = g
-            dy = g if g.dtype == dtype else ttnn.typecast(g, dtype)
-            dy_owned = dy is not g
-
-            if b2_t is not None and b2_t.requires_grad:
-                b2_t.add_grad(ag._sum_leading(g_in, b2_t.value.shape))
+            need_b2 = b2_t is not None and b2_t.requires_grad
+            from .pair_trans_fused import col_sum_fused, eligible_col_sum, eligible_relu_bw, relu_bw_fused
+            if need_b2 and eligible_col_sum(g_in, cast_dtype=dtype if g_in.dtype != dtype else None):
+                if g_in.dtype != dtype:
+                    db2, dy = col_sum_fused(g_in, cast_dtype=dtype)
+                    dy_owned = True
+                else:
+                    db2 = col_sum_fused(g_in)
+                    dy = g_in
+                    dy_owned = False
+                b2_t.add_grad(ag._reduce_to(db2, b2_t.value.shape))
+            else:
+                dy = g if g.dtype == dtype else ttnn.typecast(g, dtype)
+                dy_owned = dy is not g
+                if need_b2:
+                    b2_t.add_grad(ag._sum_leading(g_in, b2_t.value.shape))
 
             if w2_t.requires_grad:
                 hf = ag._flat2d(h)
@@ -237,7 +263,6 @@ def pair_transition(
             # ReLU backward (+ optional fused db1): single-pass C++ kernel when eligible
             # (100% bit-exact on both bf16 and bfp8 h, in-place on dh saves 402 MB peak DRAM).
             need_b1 = b1_t is not None and b1_t.requires_grad
-            from .pair_trans_fused import eligible_relu_bw, relu_bw_fused
             if eligible_relu_bw(dh, h, return_bias_grad=need_b1):
                 if need_b1:
                     dh_pre, db1 = relu_bw_fused(dh, h, return_bias_grad=True, in_place=True)
