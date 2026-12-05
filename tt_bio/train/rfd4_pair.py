@@ -1071,6 +1071,7 @@ class ResidentPairBuilder:
         dtype=None,
         *,
         pair_stacked: dict | None = None,
+        need_z: bool = True,
     ) -> tuple[object, _PairStepCache]:
         """SPMD ``candidates`` across a ``MeshDevice``: builds per-chip ``[K, n, n, c]`` on card."""
         from .device_optim import _core_grid, _mm_cg, _safe_dealloc
@@ -1102,6 +1103,10 @@ class ResidentPairBuilder:
                 bins_tt, self._tbl_step, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             ttnn.deallocate(bins_tt)
+
+            if not need_z:
+                cache = _PairStepCache(k, n, dedup_all, C, F_const, F_step_k, ws_parts)
+                return None, cache
 
             lnw = self.builder.init_repr_factory.ln_out.weight.detach().float()
             gam_all = torch.cat([e.gamma.detach().float().reshape(k, 1, 1, c) for e in encs], dim=0)
@@ -1184,9 +1189,13 @@ class ResidentPairBuilder:
         with ag.no_grad():
             if len(set(win_indices)) == 1:
                 w = int(win_indices[0])
-                F_step_w = ttnn.slice(cache.F_step_k, [0, w * nn2, 0], [1, (w + 1) * nn2, self.step_w])
-                _safe_dealloc(cache.F_step_k, keep=F_step_w)
-                cache.F_step_k = None
+                if cache.k == 1 and w == 0:
+                    F_step_w = cache.F_step_k
+                    cache.F_step_k = None
+                else:
+                    F_step_w = ttnn.slice(cache.F_step_k, [0, w * nn2, 0], [1, (w + 1) * nn2, self.step_w])
+                    _safe_dealloc(cache.F_step_k, keep=F_step_w)
+                    cache.F_step_k = None
             else:
                 if cache.F_step_k is not None and cache.F_step_k.is_allocated():
                     ttnn.deallocate(cache.F_step_k)
