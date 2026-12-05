@@ -585,6 +585,18 @@ class SPMDPrefetcher:
             return fut.result()
         return self._compute_live(step_idx, fetch_fn)
 
+    def submit_raw(self, step_idx: int, prep_fn) -> None:
+        if self._pending is not None and self._pending[0] == step_idx:
+            return
+        self._pending = (step_idx, self._bg.submit(prep_fn))
+
+    def get_raw(self, step_idx: int, prep_fn):
+        if self._pending is not None and self._pending[0] == step_idx:
+            _, fut = self._pending
+            self._pending = None
+            return fut.result()
+        return prep_fn()
+
     def close(self) -> None:
         if self._pending is not None:
             try:
