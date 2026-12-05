@@ -174,15 +174,16 @@ def default_pair_plan(*, micro_bs: int, n_pu: int, n_groups: int = 8) -> PairCkp
             compress_tri=False,
         )
     if micro_bs <= 4:
-        # Verified on 8x4 BH Galaxy (1350 MHz): 14.44 GB retained, fits in 1984 MiB/bank hole
-        # with 0 refusals, max |rel_dloss|=3.7e-4, +14.6% throughput (49.83 -> 57.10 ex/s/GLX).
+        # Verified on 8x4 BH Galaxy (1350 MHz): pure fused-ReLU bf16 (zero BFP8/BFP4),
+        # 16.08 GB retained, fits in 2048 MiB/bank hole with 0 refusals, 0/556 < 0.999
+        # gradient cosine (min=0.999998), and ~11-12% end-to-end throughput gain over stock.
         return PairCkptPlan(
             split_pu=True,
             biases_live=True,
             write_live=True,
-            trans_live=n_pu,
+            trans_live=min(3, n_pu),
             tri_live=0,
-            compress_trans=True,
+            compress_trans=False,
             compress_tri=False,
         )
     # mbs >= 6: full group checkpointing with nested sublayer-split PairUpdate during recompute

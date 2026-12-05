@@ -11,16 +11,16 @@ def test_parse_pair_ckpt_spec_defaults_and_explicit(monkeypatch):
 
     monkeypatch.delenv("TT_BIO_PAIR_CKPT", raising=False)
 
-    # mbs=4 default: sublayer-split + biases/write/7 compact bfp8 transitions live
+    # mbs=4 default: sublayer-split + biases/write + 3 fused-ReLU pure-bf16 transitions live
     p4 = parse_pair_ckpt_spec("pair", n_groups=8, n_pu=7, micro_bs=4)
     assert isinstance(p4, PairCkptPlan)
     assert p4.split_pu is True
     assert p4.pair_full_groups == 0
     assert p4.biases_live is True
     assert p4.write_live is True
-    assert p4.trans_live == 7
+    assert p4.trans_live == 3
     assert p4.tri_live == 0
-    assert p4.compress_trans is True
+    assert p4.compress_trans is False
     assert p4.compress_tri is False
 
     # mbs=6 & mbs=8 defaults: full group checkpointing + nested sublayer-split PairUpdate recompute
@@ -80,10 +80,10 @@ def test_spmd_tracer_auto_hole_sizing(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
 
-    # Default 1850 MiB/bank at mbs=4 expands up to 1984 MiB/bank (2518 - 512 = 2006 -> cap 1984)
+    # Default 1850 MiB/bank at mbs=4 expands up to 2048 MiB/bank (2518 - 448 = 2070 -> cap 2048)
     tr4 = SPMDMeshTracer(object(), enabled=True, hole_per_bank=1850 << 20)
     tr4._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 256, 256, 384)))
-    assert tr4.hole_per_bank == 1984 << 20
+    assert tr4.hole_per_bank == 2048 << 20
 
     # Default at mbs=6 leaves >= 768 MiB/bank outside -> cap 1664 MiB/bank
     tr6 = SPMDMeshTracer(object(), enabled=True, hole_per_bank=1850 << 20)
