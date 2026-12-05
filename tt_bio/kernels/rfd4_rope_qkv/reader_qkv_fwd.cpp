@@ -4,11 +4,21 @@
 
 // Fused QKV (+ optional QK-RMSNorm + optional NeoX RoPE) + Head-Split forward reader.
 // Disjoint core roles:
-//   role == 0 (Q): reads flat q, q_gamma (hardware unary_bcast<ROW> in compute — zero RISC-V loop),
-//                  optional cos/sin, plus broadcasts col-0 of 1-tile rstd when DO_RMS=1.
-//   role == 1 (K): reads flat k, k_gamma, optional cos/sin, plus broadcasts col-0 of 1-tile rstd.
+//   role == 0 (Q): reads flat q, q_gamma, optional cos/sin, fills 1-tile bf16 scaler for FPU
+//                  reduce_tile, plus broadcasts col-0 of 1-tile rstd when X_FP32=1.
+//   role == 1 (K): reads flat k, k_gamma, optional cos/sin, fills 1-tile bf16 scaler,
+//                  plus broadcasts col-0 of 1-tile rstd when X_FP32=1.
 //   role == 2 (V): streams flat v into cb_v (zero compute).
 #include "api/dataflow/dataflow_api.h"
+
+static inline void fill_tile_bf16(uint32_t cb, uint32_t packed_pair) {
+    cb_reserve_back(cb, 1);
+    auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb));
+    for (uint32_t i = 0; i < 512; ++i) {
+        p[i] = packed_pair;
+    }
+    cb_push_back(cb, 1);
+}
 
 static inline void broadcast_col0_fp32(uint32_t src_cb, uint32_t dst_cb) {
     cb_wait_front(src_cb, 1);
@@ -42,11 +52,13 @@ void kernel_main() {
     constexpr uint32_t TO = get_compile_time_arg_val(4);
     constexpr uint32_t DO_RMS = get_compile_time_arg_val(5);
     constexpr uint32_t DO_ROPE = get_compile_time_arg_val(6);
+    constexpr uint32_t SCALER = get_compile_time_arg_val(7);
+    constexpr uint32_t X_FP32 = get_compile_time_arg_val(8);
 
-    constexpr uint32_t cb_x = 0, cb_cos = 1, cb_sin = 2, cb_gamma = 3,
+    constexpr uint32_t cb_x = 0, cb_cos = 1, cb_sin = 2, cb_gamma = 3, cb_scaler = 4,
                        cb_rstd_raw = 8, cb_rstd = 9, cb_v = 21;
 
-    constexpr auto q_args = TensorAccessorArgs<8>();
+    constexpr auto q_args = TensorAccessorArgs<9>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto gq_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
@@ -83,6 +95,7 @@ void kernel_main() {
     }
 
     if constexpr (DO_RMS) {
+        fill_tile_bf16(cb_scaler, SCALER);
         const uint32_t tg = get_tile_size(cb_gamma);
         cb_reserve_back(cb_gamma, Kt);
         uint32_t w = get_write_ptr(cb_gamma);
@@ -124,7 +137,7 @@ void kernel_main() {
             cb_push_back(cb_cos, 1);
             cb_push_back(cb_sin, 1);
         }
-        if constexpr (DO_RMS) {
+        if constexpr (DO_RMS && (X_FP32 || DO_ROPE)) {
             broadcast_col0_fp32(cb_rstd_raw, cb_rstd);
         }
     }

@@ -3,9 +3,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Fused QKV Head-Merge (+ optional inverse NeoX RoPE + optional QK-RMSNorm backward) reader.
-// Hardware unary_bcast<ROW> handles gamma in compute (zero RISC-V broadcast loop on Kt tiles);
-// reader only broadcasts col-0 of 1-tile rstd and 1-tile b.
+// Fills 1-tile bf16 scaler for hardware FPU reduce_tile<REDUCE_ROW>; hardware unary_bcast<ROW>
+// handles gamma in compute; reader only broadcasts col-0 of 1-tile rstd and 1-tile b.
 #include "api/dataflow/dataflow_api.h"
+
+static inline void fill_tile_bf16(uint32_t cb, uint32_t packed_pair) {
+    cb_reserve_back(cb, 1);
+    auto* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb));
+    for (uint32_t i = 0; i < 512; ++i) {
+        p[i] = packed_pair;
+    }
+    cb_push_back(cb, 1);
+}
 
 static inline void broadcast_col0_fp32(uint32_t src_cb, uint32_t dst_cb) {
     cb_wait_front(src_cb, 1);
@@ -38,9 +47,10 @@ void kernel_main() {
     constexpr uint32_t VC = get_compile_time_arg_val(3);
     constexpr uint32_t DO_RMS = get_compile_time_arg_val(4);
     constexpr uint32_t DO_ROPE = get_compile_time_arg_val(5);
+    constexpr uint32_t SCALER = get_compile_time_arg_val(6);
     constexpr uint32_t H = Kt / DT;
 
-    constexpr uint32_t cb_x = 0, cb_g = 1, cb_gamma = 2,
+    constexpr uint32_t cb_x = 0, cb_g = 1, cb_gamma = 2, cb_scaler = 3,
                        cb_cos = 5, cb_sin = 6,
                        cb_rstd_raw = 8, cb_rstd = 9,
                        cb_b_raw = 11, cb_b = 12, cb_v = 21;
@@ -94,6 +104,7 @@ void kernel_main() {
     }
 
     if constexpr (DO_RMS) {
+        fill_tile_bf16(cb_scaler, SCALER);
         const uint32_t tg = get_tile_size(cb_gamma);
         cb_reserve_back(cb_gamma, Kt);
         uint32_t w = get_write_ptr(cb_gamma);
