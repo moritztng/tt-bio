@@ -460,6 +460,44 @@ def _device_cand_init_repr(glue, bt, master: dict, mk, dev):
     return s0_dev
 
 
+def _parse_grad_checkpoint(val: str | int | bool | None) -> bool | int | str | None:
+    """Parse ``--grad-checkpoint`` into ``Trunk.grad_checkpoint`` (None/bool/'pair'/int >= 0)."""
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val < 0:
+            raise SystemExit(f"--grad-checkpoint integer must be >= 0 (got {val})")
+        return val
+    s = str(val).strip().lower()
+    if s == "auto":
+        return None
+    if s == "on":
+        return True
+    if s == "off":
+        return False
+    if s == "pair":
+        return "pair"
+    if s.startswith("pair:"):
+        try:
+            k = int(s.split(":", 1)[1])
+        except ValueError as exc:
+            raise SystemExit(
+                f"--grad-checkpoint 'pair:K' requires non-negative integer K (got {val!r})"
+            ) from exc
+        if k < 0:
+            raise SystemExit(f"--grad-checkpoint 'pair:K' integer must be >= 0 (got {k})")
+        return f"pair:{k}"
+    try:
+        k = int(s)
+    except ValueError as exc:
+        raise SystemExit(
+            f"--grad-checkpoint must be 'auto', 'on', 'off', 'pair', or a non-negative integer (got {val!r})"
+        ) from exc
+    if k < 0:
+        raise SystemExit(f"--grad-checkpoint integer must be >= 0 (got {k})")
+    return k
+
+
 def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder=None,
          init_state=None, init_config=None):
     """``on_step(row)`` is called with each step's row, the same dict that is printed. Tier 0
@@ -620,8 +658,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="accumulate gradients over M consecutive batches on 1 chip or --mesh before stepping")
     ap.add_argument("--micro-bs", type=int, default=1,
                     help="number of K=1 examples packed per chip in each SPMD micro-step (default: 1)")
-    ap.add_argument("--grad-checkpoint", choices=("auto", "on", "off"), default="auto",
-                    help="per-group trunk activation checkpointing (auto: enabled when --micro-bs > 1)")
+    ap.add_argument("--grad-checkpoint", default="auto",
+                    help="per-group trunk activation checkpointing: auto (all groups when --micro-bs > 1), "
+                         "on (all groups), off/0 (disabled), pair / pair:K (checkpoint first K bias groups "
+                         "fully and only PairUpdate+biases in remaining groups, keeping TrunkBlocks live), "
+                         "or integer K (checkpoint first K bias groups)")
+    ap.add_argument("--trace-hole-mib", type=int, default=0,
+                    help="SPMDMeshTracer fenced TraceScratch DRAM hole size in MiB/bank (0 = auto: "
+                         "1728 for --micro-bs >= 4, 1600 otherwise)")
     ap.add_argument("--host-ring", default="",
                     help="multi-Galaxy TCP ring endpoints: 'host0:port0,host1:port1,...' (use with --host-rank)")
     ap.add_argument("--host-rank", type=int, default=-1,
@@ -670,6 +714,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         raise SystemExit("--serial-accum > 1 requires --resident")
     if a.micro_bs < 1:
         raise SystemExit("--micro-bs must be >= 1")
+    _grad_ckpt = _parse_grad_checkpoint(a.grad_checkpoint)
     if a.micro_bs > 1:
         if spmd_mesh_shape is None:
             raise SystemExit("--micro-bs > 1 requires --mesh")
@@ -1507,16 +1552,19 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 can_bg_raw = (spmd_prefetcher is not None and use_dev_ae)
                 use_partial_bg = bool(can_bg_raw and a.k == 1)
 
-                def _prep_live_step_cpu(s_idx: int):
+                def _fetch_raws_step(s_idx: int):
                     opt_step = s_idx // a.serial_accum
                     n_ex_step = world * mbs
-                    _t0 = time.time()
-                    raws = [
+                    return [
                         live_bridge.next_raw(
                             step=opt_step, example_idx=(s_idx * host_world + host_rank) * n_ex_step + idx
                         )
                         for idx in range(n_ex_step)
                     ]
+
+                def _prep_live_step_cpu(s_idx: int):
+                    _t0 = time.time()
+                    raws = _fetch_raws_step(s_idx)
                     _t1 = time.time()
                     if not use_partial_bg:
                         return live_bridge.prepare_many(raws)
@@ -1542,14 +1590,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     return prepped, r_items, r_bts, pref_bg
 
                 def _fetch_live_step(s_idx: int, pool=None):
-                    opt_step = s_idx // a.serial_accum
-                    n_ex_step = world * mbs
-                    raws = [
-                        live_bridge.next_raw(
-                            step=opt_step, example_idx=(s_idx * host_world + host_rank) * n_ex_step + idx
-                        )
-                        for idx in range(n_ex_step)
-                    ]
+                    raws = _fetch_raws_step(s_idx)
+                    n_ex_step = len(raws)
                     if pool is not None and n_ex_step > 1:
                         adapted = list(
                             pool.map(
@@ -1901,15 +1943,25 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 return s0_t, zk0_t, ck_t
 
             pair_st = pref.pair_stacked if pref is not None else None
+            use_fused_k1_pair = bool(
+                skip_cand_k1
+                and mbs == 1
+                and pair_st is not None
+                and spmd_opt is not None
+                and not any(e.fallback_const is not None for e in encs)
+            )
             if skip_cand_k1:
                 # K == 1: single candidate per chip, winner is always index 0.
                 # Skip the redundant untaped candidate trunk pass, candidate pair z norm/adaLN,
                 # and candidate head scoring; build only pair_cache (+ pre-final conds if depth > 1).
                 with ag.suspended(), cand_scope():
-                    _, pair_cache = res_pair.candidates_spmd(
-                        encs, trunk.pair_dtype(mk), pair_stacked=pair_st,
-                        need_z=False, allow_dedup=(mbs == 1),
-                    )
+                    if use_fused_k1_pair:
+                        pair_cache = None
+                    else:
+                        _, pair_cache = res_pair.candidates_spmd(
+                            encs, trunk.pair_dtype(mk), pair_stacked=pair_st,
+                            need_z=False, allow_dedup=(mbs == 1),
+                        )
                     if a.phase_timing:
                         ttnn.synchronize_device(dev)
                         phase["cand_pair_s"] = round(time.time() - _tc0, 5)
@@ -2041,7 +2093,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 win_keys = None
             if skip_cand_k1:
                 rank_bws = rank_bts
-                stacked_bw = stack_batches(rank_bws, keys=win_keys)
+                stacked_bw = (
+                    pref.stacked_bt
+                    if (pref is not None and pref.stacked_bt is not None)
+                    else stack_batches(rank_bws, keys=win_keys)
+                )
                 br = MeshBridge(dev, trunk.dtype)
                 m1 = mk
                 slice_pre_conds = bool(
@@ -2107,10 +2163,18 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _twz0 = time.time()
             with T.lever_scope(levers):
                 win_pair_dt = trunk.pair_dtype(m1)
-            z_in_pre = res_pair.winner_taped_spmd(
-                pair_cache, encs, (None if skip_cand_k1 else win_indices),
-                gamma_w, beta_w, br, win_pair_dt,
-            )
+            dev_pair_grads = {} if (spmd_opt is not None) else None
+            if use_fused_k1_pair:
+                z_in_pre = res_pair.pair_k1_taped_spmd(
+                    encs, pair_st, gamma_w, beta_w, br, win_pair_dt,
+                    dev_pair_grads=dev_pair_grads, tracer=spmd_tracer,
+                )
+            else:
+                z_in_pre = res_pair.winner_taped_spmd(
+                    pair_cache, encs, (None if skip_cand_k1 else win_indices),
+                    gamma_w, beta_w, br, win_pair_dt,
+                    dev_pair_grads=dev_pair_grads,
+                )
             if a.phase_timing:
                 ttnn.synchronize_device(dev)
                 phase["win_pair_s"] = round(time.time() - _twz0, 5)
@@ -2356,6 +2420,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 br=br, rank_bws=rank_bws, stacked_bw=stacked_bw, rank_names=rank_names,
                 rank_metas=rank_metas, rank_refs=rank_refs, win_indices=win_indices,
                 step_depth=step_depth, keep=keep, phase=phase,
+                dev_pair_grads=dev_pair_grads,
                 submit_next_prefetch=_submit_next_prefetch, **win_extra,
             )
 
@@ -2438,6 +2503,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 )
                 if glue_grads:
                     merged_g, merged_skip = _merge_trunk_head_grads(merged_g, glue_grads, merged_skip)
+                if ctx.get("dev_pair_grads"):
+                    merged_g, merged_skip = _merge_trunk_head_grads(merged_g, ctx["dev_pair_grads"], merged_skip)
                 ctx["traced_dev_grads"] = merged_g
                 ctx["traced_free_skip"] = merged_skip
                 ctx["traced_idle"] = trunk_idle
@@ -2524,6 +2591,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 merged_g, merged_skip = _merge_trunk_head_grads(trunk_grads, head_grads, ())
                 if glue_grads:
                     merged_g, merged_skip = _merge_trunk_head_grads(merged_g, glue_grads, merged_skip)
+                if ctx.get("dev_pair_grads"):
+                    merged_g, merged_skip = _merge_trunk_head_grads(merged_g, ctx["dev_pair_grads"], merged_skip)
                 ctx["traced_dev_grads"] = merged_g
                 ctx["traced_free_skip"] = merged_skip
                 ctx["traced_idle"] = trunk_idle
@@ -2567,9 +2636,15 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     if ctx.get("cond_br") is not None:
                         ctx["cond_br"].backward_ups()
                     ctx["extra_dev_grads"] = dev_win_glue.backward(d_s_i, d_c0, glue_saved, opt.master)
+                    if ctx.get("dev_pair_grads"):
+                        ctx["extra_dev_grads"].update(ctx["dev_pair_grads"])
                     _dealloc_unique([d_s_i, d_c0, ctx["s_i_br"].value, *[cb.value for cb in ctx["c_br"]]])
                 elif ctx.get("cond_br") is not None:
                     ctx["cond_br"].backward_ups()
+                    if ctx.get("dev_pair_grads"):
+                        ctx["extra_dev_grads"] = dict(ctx["dev_pair_grads"])
+                elif ctx.get("dev_pair_grads"):
+                    ctx["extra_dev_grads"] = dict(ctx["dev_pair_grads"])
                 _dealloc_unique([*ctx.get("keep", ()), *ctx.get("m1", ()), *ctx.get("cond_dealloc", ())])
                 ctx["submit_next_prefetch"]()
             if a.phase_timing:
@@ -2614,7 +2689,6 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 if gp.requires_grad:
                     state_res[f"glue.{gn}"] = gp.detach()
         dfolds = DeviceFolds(state_res, dev)
-        _grad_ckpt = True if a.grad_checkpoint == "on" else (False if a.grad_checkpoint == "off" else None)
         with dfolds.recording(device_pack=pack) as sd:
             trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on", **_trunk_prec_kw)
             trunk.grad_checkpoint = _grad_ckpt
@@ -2697,10 +2771,18 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         spmd_opt = None
         if spmd_mesh_shape is not None:
             from tt_bio.train.spmd_rfd4 import SPMDZero1Step
+            _pair_dev_grad_names = (
+                {
+                    "glue.pair_repr_builder.init_repr_factory.linear_out.weight",
+                    "glue.pair_repr_builder.init_repr_factory.ln_out.weight",
+                }
+                if (real and a.cand_pair == "card" and a.win_pair == "card")
+                else set()
+            )
             spmd_opt = SPMDZero1Step(
                 opt, init_w, dev,
                 full_shape=full_mesh_shape,
-                replicated_names=set(host_glue_params),
+                replicated_names=set(host_glue_params) - _pair_dev_grad_names,
                 use_zero1_muon=a.spmd_zero1,
                 num_links=max(1, int(a.ccl_num_links)),
             )
@@ -2717,10 +2799,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 cond_reg=cond_reg,
                 prefetch_depth=max(1, int(a.prefetch_depth)),
             )
-            # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
-            # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
-            if torch.get_num_threads() > 4:
-                torch.set_num_threads(2)
+            # Cap PyTorch intra-op OpenMP threads cleanly (vectorized SPMDPrefetcher runs on
+            # 1 background thread, so 16 OpenMP threads parallelize [32, 256, ...] without 4*32 explosion).
+            if torch.get_num_threads() > 16:
+                torch.set_num_threads(16)
         refold_hook = make_rfd4_refold_hook(
             trunk, glue if real else None,
             host_glue_params=host_glue_params,
@@ -2729,11 +2811,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         )
         if use_spmd_trace:
             from tt_bio.train.spmd_trace import SPMDMeshTracer
-            spmd_tracer = SPMDMeshTracer(
-                dev,
-                enabled=True,
-                hole_per_bank=(1850 if int(a.micro_bs) >= 4 else 1600) << 20,
-            )
+            _hole_mib = int(getattr(a, "trace_hole_mib", 0) or 0)
+            if _hole_mib <= 0:
+                _hole_mib = 1850 if int(a.micro_bs) >= 4 else 1600
+            spmd_tracer = SPMDMeshTracer(dev, enabled=True, hole_per_bank=_hole_mib << 20)
             if dev_win_glue is not None:
                 dev_win_glue.tracer = spmd_tracer
             refold_dev_hook = make_rfd4_refold_hook(
@@ -2868,7 +2949,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     exit_code = 0
     try:
         for step in range(start, a.steps):
-            ttnn.synchronize_device(dev)
+            # Only drain at step == start (or when phase-timing); subsequent steps already
+            # finish with an end-of-step synchronize_device(dev), avoiding a redundant GIL-holding barrier.
+            if step == start or a.phase_timing or not a.resident:
+                ttnn.synchronize_device(dev)
             base = used()
             c0 = len(clk)
             t0 = time.time()
@@ -2948,13 +3032,15 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             m_step, depth_step=step, total_micro_steps=total_micro,
                         )
                         close_rec()
-                        ttnn.synchronize_device(dev)
+                        if a.phase_timing:
+                            ttnn.synchronize_device(dev)
                         _tf1 = time.time()
                         fwd_acc_s += _tf1 - _tf0
                         if m_idx == 0:
                             retained = used() - base
                         l_m, tm_m, rf_m, pr_l_m = real_loss_spmd(s_m, ctx_m)
-                        ttnn.synchronize_device(dev)
+                        if a.phase_timing:
+                            ttnn.synchronize_device(dev)
                         extra_mem = max(extra_mem, used())
                         losses_acc.append(float(l_m))
                         per_rank_losses_acc.extend(round(x, 6) for x in pr_l_m)
@@ -2984,7 +3070,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                                         dg_m[kg] = sg
                                     else:
                                         dg_m[kg] = gg
-                        ttnn.synchronize_device(dev)
+                        if a.phase_timing:
+                            ttnn.synchronize_device(dev)
                         bwd_acc_s += time.time() - _tf1
                     else:
                         s_m, z_m = one_example(m_step, True)
@@ -3018,7 +3105,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             # Clone trace-owned buffers so the next micro-step replay cannot overwrite them.
                             acc_dev_grads[k_g] = ttnn.clone(v_g) if k_g in free_skip_m else v_g
                     del s_m, z_m
-                ttnn.synchronize_device(dev)
+                if a.phase_timing:
+                    ttnn.synchronize_device(dev)
                 t1 = t0 + fwd_acc_s
                 t2 = t1 + bwd_acc_s
                 after_bwd = used()
@@ -3041,12 +3129,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             elif spmd_mesh_shape is not None and real:
                 s, z, ctx = real_example_spmd(step)
                 close_rec()
-                ttnn.synchronize_device(dev)
+                if a.phase_timing:
+                    ttnn.synchronize_device(dev)
                 t1 = time.time()
                 mark("heads_bwd")
                 retained = used() - base
                 loss, terms, ref, per_rank_losses = real_loss_spmd(s, ctx)
-                ttnn.synchronize_device(dev)
+                if a.phase_timing:
+                    ttnn.synchronize_device(dev)
                 extra_mem = used()
                 st = s
                 _up_w0 = int(ctx["rank_metas"][0]["winners"][0]) if len(ctx["rank_metas"][0].get("winners", ())) else -1
@@ -3616,6 +3706,7 @@ def train_rfd4(
     mesh: str | None = None,
     serial_accum: int = 1,
     micro_bs: int = 1,
+    grad_checkpoint: str | int | None = None,
     conditioning=None,
     ae_encoder=None,
     ae_backend: str = "auto",
@@ -3665,6 +3756,8 @@ def train_rfd4(
         argv += ["--serial-accum", str(int(serial_accum))]
     if micro_bs and int(micro_bs) > 1:
         argv += ["--micro-bs", str(int(micro_bs))]
+    if grad_checkpoint is not None:
+        argv += ["--grad-checkpoint", str(grad_checkpoint)]
     if depth_override:
         argv += ["--depth-override", str(int(depth_override))]
     if metrics_jsonl:
