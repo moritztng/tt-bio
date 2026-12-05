@@ -119,12 +119,13 @@ def _tile_count(t) -> int:
 def _is_interleaved_tile(t, expected_dtype) -> bool:
     import ttnn
 
-    return (
-        t is not None
-        and t.dtype == expected_dtype
-        and t.layout == ttnn.TILE_LAYOUT
-        and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
-    )
+    if t is None or t.dtype != expected_dtype or t.layout != ttnn.TILE_LAYOUT:
+        return False
+    mc_fn = getattr(t, "memory_config", None)
+    tml = getattr(ttnn, "TensorMemoryLayout", None)
+    if mc_fn is None or tml is None:
+        return False
+    return mc_fn().memory_layout == tml.INTERLEAVED
 
 
 def _split_plan(device, units: int):
