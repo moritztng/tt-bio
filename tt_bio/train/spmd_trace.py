@@ -2850,7 +2850,7 @@ class SPMDMeshTracer:
             return
         chunk = 64 << 20
         if mbs <= 4:
-            reserve_pb, cap_pb = 512 << 20, 1984 << 20
+            reserve_pb, cap_pb = 448 << 20, 2048 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:
