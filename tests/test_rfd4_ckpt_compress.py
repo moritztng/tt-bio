@@ -11,17 +11,18 @@ def test_parse_pair_ckpt_spec_defaults_and_explicit(monkeypatch):
 
     monkeypatch.delenv("TT_BIO_PAIR_CKPT", raising=False)
 
-    # mbs=4 default: sublayer-split + biases/write + 3 fused-ReLU pure-bf16 transitions live
+    # mbs=4 default: sublayer-split + biases/write + 4 live pure-bf16 transitions + 3 live pure-bf16 TriMuls
     p4 = parse_pair_ckpt_spec("pair", n_groups=8, n_pu=7, micro_bs=4)
     assert isinstance(p4, PairCkptPlan)
     assert p4.split_pu is True
     assert p4.pair_full_groups == 0
     assert p4.biases_live is True
     assert p4.write_live is True
-    assert p4.trans_live == 3
-    assert p4.tri_live == 0
+    assert p4.trans_live == 4
+    assert p4.tri_live == 3
     assert p4.compress_trans is False
     assert p4.compress_tri is False
+    assert p4.recompute_zn is False
 
     # mbs=6 & mbs=8 defaults: full group checkpointing + nested sublayer-split PairUpdate recompute
     p6 = parse_pair_ckpt_spec("pair", n_groups=8, n_pu=7, micro_bs=6)
@@ -38,9 +39,9 @@ def test_parse_pair_ckpt_spec_defaults_and_explicit(monkeypatch):
     assert pk.pair_full_groups == 3
     assert pk.split_pu is True
 
-    # Explicit key=value spec
+    # Explicit key=value spec (including rzn, ctrimb, ctriskipln)
     pe = parse_pair_ckpt_spec(
-        "pair:biases=1,write=0,trans=5,tri=6,ctrans=1,ctri=1,splitfull=1",
+        "pair:biases=1,write=0,trans=5,tri=6,ctrans=1,ctri=1,splitfull=1,rzn=1,ctrimb=512,ctriskipln=1",
         n_groups=8, n_pu=7, micro_bs=4,
     )
     assert pe.biases_live is True
@@ -50,6 +51,14 @@ def test_parse_pair_ckpt_spec_defaults_and_explicit(monkeypatch):
     assert pe.compress_trans is True
     assert pe.compress_tri is True
     assert pe.split_full_groups is True
+    assert pe.recompute_zn is True
+    assert pe.tri_compress_min_mb == 512
+    assert pe.tri_compress_skip_ln is True
+
+    # Bare token flags for rzn / ctriskipln
+    pb = parse_pair_ckpt_spec("pair:rzn,ctriskipln", n_groups=8, n_pu=7, micro_bs=4)
+    assert pb.recompute_zn is True
+    assert pb.tri_compress_skip_ln is True
 
     # Low-watermark toggle
     assert is_low_watermark() is False
@@ -253,4 +262,28 @@ def test_prefetch_compute_binds_extract_cand_score_meta_before_use():
     ]
     assert len(import_lines) == 1
     assert all(import_lines[0] < u for u in use_lines)
+
+
+def test_unpin_ckpt_out(monkeypatch):
+    import sys
+    import types
+    from tt_bio.rfd4.trunk_ckpt import _unpin_ckpt_out
+
+    class _FakeTensor:
+        def __init__(self, pinned: bool = True):
+            self.pinned = pinned
+
+    fake_ag = types.SimpleNamespace(Tensor=_FakeTensor)
+    monkeypatch.setitem(sys.modules, "tt_bio.autograd", fake_ag)
+
+    t_single = _FakeTensor(True)
+    assert _unpin_ckpt_out(t_single) is t_single
+    assert t_single.pinned is False
+
+    t1, t2 = _FakeTensor(True), _FakeTensor(True)
+    out = _unpin_ckpt_out((t1, None, t2))
+    assert out == (t1, None, t2)
+    assert t1.pinned is False
+    assert t2.pinned is False
+
 
