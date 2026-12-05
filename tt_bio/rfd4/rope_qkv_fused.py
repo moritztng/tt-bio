@@ -54,6 +54,15 @@ _MG_BW_CACHE: dict = {}
 ADDR_WRITE_MODE: str | None = None
 
 
+def _dev_key(device):
+    """Hashable key for both single `Device` and `MeshDevice`."""
+    get_ids = getattr(device, "get_device_ids", None)
+    if callable(get_ids):
+        return tuple(int(i) for i in get_ids())
+    did = getattr(device, "id", None)
+    return int(did()) if callable(did) else id(device)
+
+
 def _get_ag():
     # Taping is only active when tt_bio.autograd is already imported by the caller;
     # look it up via sys.modules so importing this module never pulls the training stack.
@@ -260,31 +269,32 @@ def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps:
     grid, rd_rt, cp_rt, wr_rt, _, _, max_qk_rows = _disjoint_qkv_plan(
         dev, rows, compute_heavy_qk=bool(do_rms or do_rope)
     )
-    inv_k_bits = _bits(1.0 / C)
+    scaler, mean_fix, _ = _scaler_and_fix(C)
     eps_bits = _bits(eps)
 
     gq_t = q_gamma if do_rms else q
     gk_t = k_gamma if do_rms else q
     cos_t = cos if do_rope else q
     sin_t = sin if do_rope else q
-    g_fp32 = int(do_rms and q_gamma.dtype == ttnn.float32)
+    x_fp32 = int(q.dtype == ttnn.float32)
 
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
-    r_ct = [kt, lt, vc, rs, to, do_rms, do_rope, g_fp32]
+    r_ct = [kt, lt, vc, rs, to, do_rms, do_rope, scaler, x_fp32]
     for t in (q, k, v, gq_t, gk_t, cos_t, sin_t):
         r_ct.extend(acc(t))
     w_ct = [kt, lt, dt, vc, do_rms, do_rope, out_chunk]
     for t in outs:
         w_ct.extend(acc(t))
-    c_ct = [kt, do_rms, do_rope, inv_k_bits, eps_bits, out_chunk, g_fp32]
+    c_ct = [kt, do_rms, do_rope, mean_fix, eps_bits, out_chunk, x_fp32]
 
     f32 = ttnn.float32
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True,
     )
-    if do_rms or do_rope:
+    use_sfpu = bool(do_rope or (do_rms and x_fp32))
+    if use_sfpu:
         modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
         if q.dtype == f32:
             modes[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -293,7 +303,7 @@ def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps:
         if do_rope and sin.dtype == f32:
             modes[2] = ttnn.UnpackToDestMode.UnpackToDestFp32
         if do_rms:
-            modes[9] = ttnn.UnpackToDestMode.UnpackToDestFp32   # cb_rstd
+            modes[9] = ttnn.UnpackToDestMode.UnpackToDestFp32   # cb_rstd (cb_sq=7 stays Default)
             if do_rope:
                 modes[10] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_xc
         cfg.unpack_to_dest_mode = modes
@@ -314,10 +324,11 @@ def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps:
     )
 
     in_dt = q.dtype
+    sq_tiles = kt if (do_rms and not x_fp32 and not do_rope) else 1
     x_depth = 2 * kt if (max_qk_rows > 1 and (do_rms or do_rope)) else kt
     base_l1 = (2 * vc + 2 * out_chunk) * _BYTES[in_dt] + 20_000
     if do_rms:
-        base_l1 += kt * _BYTES[q_gamma.dtype] + (4 if do_rope else 2) * 4096
+        base_l1 += kt * _BYTES[q_gamma.dtype] + (sq_tiles + (4 if do_rope else 2)) * 4096 + 2048
     if base_l1 + x_depth * _BYTES[in_dt] > _L1_BUDGET:
         x_depth = kt
 
@@ -328,6 +339,8 @@ def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps:
     if do_rms:
         cbs += [
             _cb(3, grid, kt, q_gamma.dtype),
+            _cb(4, grid, 1, ttnn.bfloat16),
+            _cb(7, grid, sq_tiles, f32),
             _cb(8, grid, 1, f32),
             _cb(9, grid, 1, f32),
         ]
@@ -343,10 +356,12 @@ def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps:
 
 def qkv_heads_fwd_raw(
     q, k, v, q_gamma=None, k_gamma=None, cos=None, sin=None, *,
-    n_heads: int, eps: float = 1e-5, packed: bool = False,
+    n_heads: int, eps: float = 1e-5, packed: bool = False, _checked: bool = False,
 ):
     """Raw device fused QKV (+ optional QK-RMSNorm + optional RoPE) + Head-Split forward."""
-    if not eligible_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, n_heads=n_heads, packed=packed):
+    if not _checked and not eligible_qkv_fwd(
+        q, k, v, q_gamma, k_gamma, cos, sin, n_heads=n_heads, packed=packed
+    ):
         STATS[1] += 1
         return None
     dev = q.device()
@@ -367,7 +382,7 @@ def qkv_heads_fwd_raw(
     sin_t = sin if do_rope else q
 
     key = (
-        dev.id(), B, N, C, n_heads, q.dtype,
+        _dev_key(dev), B, N, C, n_heads, q.dtype,
         q_gamma.dtype if do_rms else None,
         cos.dtype if do_rope else None,
         sin.dtype if do_rope else None,
@@ -477,7 +492,7 @@ def _build_qkv_bw(
     grid, rd_rt, cp_rt, wr_rt, mq, mk, max_qk_rows = _disjoint_qkv_plan(
         dev, rows, compute_heavy_qk=bool(do_rms or do_rope)
     )
-    inv_k_bits = _bits(1.0 / C)
+    scaler, mean_fix, _ = _scaler_and_fix(C)
     eps_bits = _bits(eps)
 
     q_t = q if do_rms else dq_h
@@ -488,18 +503,17 @@ def _build_qkv_bw(
     sin_t = sin if do_rope else dq_h
     pq_t = parts[0] if do_w else outs[0]
     pk_t = parts[1] if do_w else outs[0]
-    g_fp32 = int(do_rms and q_gamma.dtype == ttnn.float32)
 
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
-    r_ct = [kt, lt, dt, vc, do_rms, do_rope, g_fp32]
+    r_ct = [kt, lt, dt, vc, do_rms, do_rope, scaler]
     for t in (dq_h, dk_h, dv_h, q_t, k_t, gq_t, gk_t, cos_t, sin_t):
         r_ct.extend(acc(t))
     w_ct = [kt, vc, rs, to, do_rms, do_rope, do_w]
     for t in (outs[0], outs[1], outs[2], pq_t, pk_t):
         w_ct.extend(acc(t))
-    c_ct = [kt, do_rms, do_rope, do_w, inv_k_bits, eps_bits]
+    c_ct = [kt, do_rms, do_rope, do_w, mean_fix, eps_bits]
 
     f32 = ttnn.float32
     cfg = ttnn.ComputeConfigDescriptor(
@@ -516,9 +530,11 @@ def _build_qkv_bw(
         if do_rope and sin.dtype == f32:
             modes[6] = ttnn.UnpackToDestMode.UnpackToDestFp32
         if do_rms:
+            # cb_red (7) stays Default for hardware FPU reduce_tile<REDUCE_ROW>.
             modes[9] = ttnn.UnpackToDestMode.UnpackToDestFp32   # cb_rstd
             modes[10] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_norm
             modes[12] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_b
+            modes[14] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_gg
             if do_rope:
                 modes[13] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_xc
             if do_w:
@@ -549,17 +565,20 @@ def _build_qkv_bw(
         cbs += [
             _cb(0, grid, kt, q.dtype),
             _cb(2, grid, kt, q_gamma.dtype),
+            _cb(3, grid, 1, ttnn.bfloat16),
+            _cb(7, grid, 1, f32),
             _cb(8, grid, 1, f32),
             _cb(9, grid, 1, f32),
             _cb(10, grid, kt, f32),
             _cb(11, grid, 1, f32),
             _cb(12, grid, 1, f32),
+            _cb(14, grid, kt, f32),
         ]
         if do_rope:
             cbs.append(_cb(13, grid, kt, f32))
         if do_w:
             acc_depth = 2 * kt if max_qk_rows > 1 else kt
-            cbs += [_cb(17, grid, acc_depth, f32), _cb(18, grid, kt, f32)]
+            cbs.append(_cb(17, grid, acc_depth, f32))
     if do_rope:
         cbs += [_cb(5, grid, 2, cos.dtype), _cb(6, grid, 2, sin.dtype)]
 
@@ -597,7 +616,10 @@ def _build_dual_sum(pq, pk, dq_g, dk_g, mq: int, mk: int):
         kernel_source=str(KERNEL_DIR / "compute_dual_sum.cpp"), source_type=src, core_ranges=grid,
         compile_time_args=[kt, mq, mk, blk], runtime_args=rd_rt, config=cfg,
     )
-    cbs = [_cb(0, grid, 2 * blk, ttnn.float32), _cb(16, grid, 2, ttnn.float32)]
+    cbs = [
+        _cb(0, grid, 2 * blk, ttnn.float32),
+        _cb(16, grid, 2, ttnn.float32),
+    ]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
     _set_addr_mode(pd, 2)
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs}
@@ -612,7 +634,7 @@ def _dual_sum_raw(pq, pk, mq: int, mk: int):
     dk_g = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, C]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
-    key = (dev.id(), C, mq, mk, pq.memory_config().buffer_type, pk.memory_config().buffer_type)
+    key = (_dev_key(dev), C, mq, mk, pq.memory_config().buffer_type, pk.memory_config().buffer_type)
     entry = _DUAL_SUM_CACHE.get(key)
     if entry is None:
         entry = _DUAL_SUM_CACHE[key] = _build_dual_sum(pq, pk, dq_g, dk_g, mq, mk)
@@ -690,7 +712,7 @@ def qkv_heads_bw_raw(
     pk_t = parts[1] if do_w else outs[0]
 
     key = (
-        dev.id(), B, H, N, D, dq_h.dtype,
+        _dev_key(dev), B, H, N, D, dq_h.dtype,
         q.dtype if do_rms else None,
         q_gamma.dtype if do_rms else None,
         cos.dtype if do_rope else None,
@@ -810,9 +832,11 @@ def _build_merge_gate_fwd(o, g, out, *, gate_sigmoid: bool):
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs}
 
 
-def merge_heads_gate_fwd_raw(o, g=None, *, gate_sigmoid: bool = True, out_dtype=None):
+def merge_heads_gate_fwd_raw(
+    o, g=None, *, gate_sigmoid: bool = True, out_dtype=None, _checked: bool = False
+):
     """Raw device fused Head-Merge (+ optional cast + optional sigmoid gate) forward."""
-    if not eligible_merge_gate_fwd(o, g, out_dtype=out_dtype):
+    if not _checked and not eligible_merge_gate_fwd(o, g, out_dtype=out_dtype):
         STATS[5] += 1
         return None
     dev = o.device()
@@ -823,7 +847,7 @@ def merge_heads_gate_fwd_raw(o, g=None, *, gate_sigmoid: bool = True, out_dtype=
     )
     g_t = g if g is not None else o
     key = (
-        dev.id(), B, H, N, D, o.dtype, g.dtype if g is not None else None, od,
+        _dev_key(dev), B, H, N, D, o.dtype, g.dtype if g is not None else None, od,
         bool(gate_sigmoid), o.memory_config().buffer_type, g_t.memory_config().buffer_type,
     )
     entry = _MG_FWD_CACHE.get(key)
@@ -921,7 +945,7 @@ def merge_heads_gate_bw_raw(d_gated, o, g, *, gate_sigmoid: bool = True):
         g.shape, g.dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     key = (
-        dev.id(), B, H, N, D, d_gated.dtype, o.dtype, g.dtype, bool(gate_sigmoid),
+        _dev_key(dev), B, H, N, D, d_gated.dtype, o.dtype, g.dtype, bool(gate_sigmoid),
         d_gated.memory_config().buffer_type, o.memory_config().buffer_type, g.memory_config().buffer_type,
     )
     entry = _MG_BW_CACHE.get(key)
@@ -978,7 +1002,8 @@ def qkv_qk_rms_heads(
 
     with ops.suspend_tape():
         outs_v = qkv_heads_fwd_raw(
-            q_v, k_v, v_v, gq_v, gk_v, cos_v, sin_v, n_heads=n_heads, eps=eps, packed=False
+            q_v, k_v, v_v, gq_v, gk_v, cos_v, sin_v,
+            n_heads=n_heads, eps=eps, packed=False, _checked=True,
         )
     if outs_v is None:
         return None
@@ -1035,6 +1060,8 @@ def qkv_qk_rms_heads(
             if gq_t.requires_grad:
                 with ops.suspend_tape():
                     dq_g_sh = ttnn.reshape(dq_g, list(gq_v.shape))
+                    if dq_g_sh.buffer_address() != dq_g.buffer_address():
+                        ttnn.deallocate(dq_g)
                 gq_t.add_grad(dq_g_sh)
             else:
                 ttnn.deallocate(dq_g)
@@ -1042,6 +1069,8 @@ def qkv_qk_rms_heads(
             if gk_t.requires_grad:
                 with ops.suspend_tape():
                     dk_g_sh = ttnn.reshape(dk_g, list(gk_v.shape))
+                    if dk_g_sh.buffer_address() != dk_g.buffer_address():
+                        ttnn.deallocate(dk_g)
                 gk_t.add_grad(dk_g_sh)
             else:
                 ttnn.deallocate(dk_g)
@@ -1084,7 +1113,8 @@ def rope_qkv_fwd_packed(qkv, cos, sin, n_heads: int):
         return None
     with ops.suspend_tape():
         outs_v = qkv_heads_fwd_raw(
-            qkv_v, qkv_v, qkv_v, None, None, cos_v, sin_v, n_heads=n_heads, eps=0.0, packed=True
+            qkv_v, qkv_v, qkv_v, None, None, cos_v, sin_v,
+            n_heads=n_heads, eps=0.0, packed=True, _checked=True,
         )
     if outs_v is None:
         return None
@@ -1154,7 +1184,9 @@ def merge_heads_gate(o, g, *, gate_sigmoid: bool = True, out_dtype=None):
         return None
 
     with ops.suspend_tape():
-        out_v = merge_heads_gate_fwd_raw(o_v, g_v, gate_sigmoid=gate_sigmoid, out_dtype=od)
+        out_v = merge_heads_gate_fwd_raw(
+            o_v, g_v, gate_sigmoid=gate_sigmoid, out_dtype=od, _checked=True
+        )
     if out_v is None:
         return None
     if not (o_t.requires_grad or g_t.requires_grad):

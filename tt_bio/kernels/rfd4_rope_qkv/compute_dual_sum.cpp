@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Dual leading-axis reduction compute: sums G fp32 tiles per output tile in IEEE fp32 DEST
-// (UnpackToDestFp32 + SFPU add_binary_tile).
+// Dual leading-axis reduction compute: sums all G fp32 partial tiles in IEEE fp32 DEST
+// (UnpackToDestFp32 + SFPU add_binary_tile), then runs a single sfpu_reduce<REDUCE_COL>
+// per core (48 cores in parallel -> 1 tile/core -> exact IEEE fp32 dgamma, rel_diff ~ 1e-7).
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -32,20 +33,19 @@ void kernel_main() {
         const uint32_t G = (u >= Kt) ? MK : MQ;
         cb_reserve_back(cb_out, 1);
         tile_regs_acquire();
+        copy_tile_to_dst_init_short(cb_in);
         bool init = false;
         for (uint32_t s0 = 0; s0 < G; s0 += BLK) {
             const uint32_t n = (G - s0 < BLK) ? (G - s0) : BLK;
             cb_wait_front(cb_in, n);
-            copy_tile_to_dst_init_short(cb_in);
             for (uint32_t j = 0; j < n; ++j) {
                 if (!init) {
                     copy_tile(cb_in, j, 0);
                     init = true;
+                    add_binary_tile_init();
                 } else {
                     copy_tile(cb_in, j, 1);
-                    add_binary_tile_init();
                     add_binary_tile(0, 1, 0);
-                    copy_tile_to_dst_init_short(cb_in);
                 }
             }
             cb_pop_front(cb_in, n);

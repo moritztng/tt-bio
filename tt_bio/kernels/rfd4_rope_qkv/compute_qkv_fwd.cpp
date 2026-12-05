@@ -3,10 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Fused QKV (+ optional QK-RMSNorm + optional NeoX RoPE) + Head-Split forward compute.
-// Uses hardware unary_bcast<BroadcastType::ROW> for gamma (zero RISC-V broadcast loop),
-// UnpackToDestFp32 + SFPU ops for full fp32 accuracy, and zero intermediate cb_tmp writes.
+// Hybrid FPU + SFPU design:
+//   - Uses hardware FPU reduce_tile<REDUCE_ROW> (~1 us vs ~110 us for sfpu_reduce) for rstd.
+//   - For fp32 inputs (X_FP32=1): sums x^2 in IEEE fp32 DST, runs 1-tile FPU reduce_tile, then
+//     UnpackToDestFp32 + unary_bcast<ROW>(gamma) + SFPU mul_binary_tile (< 5e-4 rel_diff).
+//   - For bf16 inputs without RoPE (X_FP32=0, DO_ROPE=0): pure FPU CH4 pipeline (mul_tiles,
+//     reduce_tile, mul_tiles_bcast_cols, mul_tiles_bcast_rows) — exact for 7-bit bf16.
 #include <cstdint>
 
+#define REDUCE_OP PoolType::SUM
+#define REDUCE_DIM ReduceDim::REDUCE_ROW
 #include "api/compute/bcast.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
@@ -16,18 +22,19 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/reconfig_data_format.h"
+#include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 
 constexpr uint32_t Kt = get_compile_time_arg_val(0);
 constexpr uint32_t DO_RMS = get_compile_time_arg_val(1);
 constexpr uint32_t DO_ROPE = get_compile_time_arg_val(2);
-constexpr uint32_t INV_K = get_compile_time_arg_val(3);     // fp32 bits of 1.0f / (Kt * 32)
+constexpr uint32_t MEAN_FIX = get_compile_time_arg_val(3);  // fp32 bits of p2/C, or 0 if power-of-2
 constexpr uint32_t EPS_BITS = get_compile_time_arg_val(4);  // fp32 bits of eps
 constexpr uint32_t OUT_CHUNK = get_compile_time_arg_val(5);
-constexpr uint32_t G_FP32 = get_compile_time_arg_val(6);
+constexpr uint32_t X_FP32 = get_compile_time_arg_val(6);
 
-constexpr uint32_t cb_x = 0, cb_cos = 1, cb_sin = 2, cb_gamma = 3,
-                   cb_rstd_raw = 8, cb_rstd = 9, cb_xc = 10, cb_out = 16;
+constexpr uint32_t cb_x = 0, cb_cos = 1, cb_sin = 2, cb_gamma = 3, cb_scaler = 4,
+                   cb_sq = 7, cb_rstd_raw = 8, cb_rstd = 9, cb_xc = 10, cb_out = 16;
 
 ALWI void load(uint32_t cb, uint32_t tile, uint32_t dst) {
     reconfig_data_format_srca(cb);
@@ -79,6 +86,7 @@ void kernel_main() {
 
     binary_op_init_common(cb_x, cb_x, cb_out);
     if constexpr (DO_RMS) {
+        cb_wait_front(cb_scaler, 1);
         cb_wait_front(cb_gamma, Kt);
     }
 
@@ -86,8 +94,87 @@ void kernel_main() {
         cb_wait_front(cb_x, Kt);
 
         if constexpr (DO_RMS) {
-            // 1. rstd = rsqrt(mean(x^2) + eps) in exact fp32 SFPU (hoisted init)
-            cb_reserve_back(cb_rstd_raw, 1);
+            if constexpr (!X_FP32 && !DO_ROPE) {
+                // Fast pure-FPU path for bf16 inputs (TF32 10-bit > bf16 7-bit -> exact).
+                constexpr uint32_t CH4 = (Kt % 4 == 0) ? 4 : ((Kt % 2 == 0) ? 2 : 1);
+                reconfig_data_format(cb_x, cb_x);
+                mul_tiles_init(cb_x, cb_x);
+                pack_reconfig_data_format(cb_sq);
+                cb_reserve_back(cb_sq, Kt);
+                for (uint32_t k = 0; k < Kt; k += CH4) {
+                    tile_regs_acquire();
+                    for (uint32_t j = 0; j < CH4; ++j) mul_tiles(cb_x, cb_x, k + j, k + j, j);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t j = 0; j < CH4; ++j) pack_tile(j, cb_sq);
+                    tile_regs_release();
+                }
+                cb_push_back(cb_sq, Kt);
+                cb_wait_front(cb_sq, Kt);
+
+                cb_reserve_back(cb_rstd_raw, 1);
+                reconfig_data_format(cb_sq, cb_scaler);
+                reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_sq, cb_scaler, cb_rstd_raw);
+                tile_regs_acquire();
+                for (uint32_t k = 0; k < Kt; ++k) {
+                    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_sq, cb_scaler, k, 0, 0);
+                }
+                reduce_uninit();
+                binop_with_scalar_tile_init();
+                if constexpr (MEAN_FIX != 0) mul_unary_tile(0, MEAN_FIX);
+                add_unary_tile(0, EPS_BITS);
+                rsqrt_tile_init();
+                rsqrt_tile(0);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_data_format(cb_rstd_raw);
+                pack_tile(0, cb_rstd_raw);
+                tile_regs_release();
+                cb_push_back(cb_rstd_raw, 1);
+                cb_pop_front(cb_sq, Kt);
+                cb_wait_front(cb_rstd_raw, 1);
+
+                // x * rstd -> cb_sq, then * gamma -> cb_out (CH4 FPU).
+                reconfig_data_format(cb_x, cb_rstd_raw);
+                mul_bcast_cols_init_short(cb_x, cb_rstd_raw);
+                pack_reconfig_data_format(cb_sq);
+                cb_reserve_back(cb_sq, Kt);
+                for (uint32_t k = 0; k < Kt; k += CH4) {
+                    tile_regs_acquire();
+                    for (uint32_t j = 0; j < CH4; ++j) mul_tiles_bcast_cols(cb_x, cb_rstd_raw, k + j, 0, j);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t j = 0; j < CH4; ++j) pack_tile(j, cb_sq);
+                    tile_regs_release();
+                }
+                cb_push_back(cb_sq, Kt);
+                cb_pop_front(cb_x, Kt);
+                cb_pop_front(cb_rstd_raw, 1);
+                cb_wait_front(cb_sq, Kt);
+
+                reconfig_data_format(cb_sq, cb_gamma);
+                mul_bcast_rows_init_short(cb_sq, cb_gamma);
+                pack_reconfig_data_format(cb_out);
+                for (uint32_t i = 0; i < Kt; i += OUT_CHUNK) {
+                    cb_reserve_back(cb_out, OUT_CHUNK);
+                    for (uint32_t j = 0; j < OUT_CHUNK; j += CH4) {
+                        tile_regs_acquire();
+                        for (uint32_t t = 0; t < CH4; ++t) {
+                            mul_tiles_bcast_rows(cb_sq, cb_gamma, i + j + t, i + j + t, t);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t t = 0; t < CH4; ++t) pack_tile(t, cb_out);
+                        tile_regs_release();
+                    }
+                    cb_push_back(cb_out, OUT_CHUNK);
+                }
+                cb_pop_front(cb_sq, Kt);
+                continue;
+            }
+
+            // 1. Sum x^2 across Kt tiles into 1 tile cb_sq, then 1-tile hardware FPU reduce_tile.
+            cb_reserve_back(cb_sq, 1);
             tile_regs_acquire();
             reconfig_data_format_srca(cb_x);
             copy_tile_to_dst_init_short(cb_x);
@@ -101,10 +188,22 @@ void kernel_main() {
                 add_binary_tile(0, 1, 0);
                 square_tile_init();
             }
-            sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-            sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_sq);
+            pack_tile(0, cb_sq);
+            tile_regs_release();
+            cb_push_back(cb_sq, 1);
+
+            cb_wait_front(cb_sq, 1);
+            cb_reserve_back(cb_rstd_raw, 1);
+            reconfig_data_format(cb_sq, cb_scaler);
+            reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_sq, cb_scaler, cb_rstd_raw);
+            tile_regs_acquire();
+            reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_sq, cb_scaler, 0, 0, 0);
+            reduce_uninit();
             binop_with_scalar_tile_init();
-            mul_unary_tile(0, INV_K);
+            if constexpr (MEAN_FIX != 0) mul_unary_tile(0, MEAN_FIX);
             add_unary_tile(0, EPS_BITS);
             rsqrt_tile_init();
             rsqrt_tile(0);
@@ -114,11 +213,12 @@ void kernel_main() {
             pack_tile(0, cb_rstd_raw);
             tile_regs_release();
             cb_push_back(cb_rstd_raw, 1);
+            cb_pop_front(cb_sq, 1);
 
             cb_wait_front(cb_rstd, 1);
 
             if constexpr (!DO_ROPE) {
-                // 2a. Stream out = (x * rstd) * gamma -> cb_out (2 tiles/acquire, hardware ROW bcast)
+                // 2a. Stream out = (x * gamma) * rstd -> cb_out (2 tiles/acquire, hardware ROW bcast).
                 pack_reconfig_data_format(cb_out);
                 for (uint32_t i = 0; i < Kt; i += OUT_CHUNK) {
                     cb_reserve_back(cb_out, OUT_CHUNK);
