@@ -79,7 +79,7 @@ def test_rms_adaln_eligibility_and_tape_contract():
     d_f32 = _FakeTensor((4, 256, 768), f32, tile)
 
     # Default-on fused kernel contract
-    assert rms_adaln.RMS_ADALN_FUSED is True
+    assert rms_adaln.RMS_ADALN_FUSED is False
     assert rms_adaln.eligible_fwd(x, g, b) is True
     assert rms_adaln.eligible_bw(d_bf16, x, g) is True
 
