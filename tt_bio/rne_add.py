@@ -522,6 +522,78 @@ def round_add(a, b):
     return _dispatch(a, b, ttnn.bfloat16, (1, 1), ttnn.DRAM_MEMORY_CONFIG, None, None)
 
 
+#: Tape `residual_dual` during training (both forward dual-write and backward dual-sum):
+#: replaces 3 ops (typecast + add + typecast) in forward and 2 ops (widen_add + typecast) in backward
+#: with 1 kernel each, bit-identical.
+RESIDUAL_DUAL_TAPED = env_flag("TT_BIO_RESIDUAL_DUAL_TAPED", True)
+
+
+def _residual_dual_raw_eligible(x, u) -> bool:
+    if not (RESIDUAL_DUAL and _ENABLED):
+        return False
+    if x.dtype != ttnn.float32 or u.dtype != ttnn.bfloat16:
+        return False
+    if x.layout != ttnn.TILE_LAYOUT or u.layout != ttnn.TILE_LAYOUT:
+        return False
+    if [int(d) for d in x.shape] != [int(d) for d in u.shape]:
+        return False
+    return all(t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED for t in (x, u))
+
+
+def _residual_dual_taped(x, u):
+    from . import autograd as ag
+    from . import taped_ttnn as tt
+
+    tx, tu = tt._wrap(x), tt._wrap(u)
+    xv, uv = tx.value, tu.value
+    if not _residual_dual_raw_eligible(xv, uv):
+        return None
+    lo_v = ttnn.allocate_tensor_on_device(xv.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, xv.device(),
+                                          ttnn.DRAM_MEMORY_CONFIG)
+    WIDEN_REACH["served: dual_taped"] += 1
+    out_v = _dispatch(xv, uv, ttnn.float32, (1, 1), ttnn.DRAM_MEMORY_CONFIG, None, None, lo=lo_v)
+    if not ag.is_grad_enabled() or not (tx.requires_grad or tu.requires_grad):
+        return ag.Tensor(out_v), ag.Tensor(lo_v)
+
+    seeds = [None, None]
+    parents = [tx, tu]
+
+    def fire():
+        g_out, g_lo = seeds[0], seeds[1]
+        seeds[0] = seeds[1] = None
+        if g_out is None and g_lo is None:
+            return
+        if g_out is not None and g_lo is not None:
+            if tx.requires_grad and tu.requires_grad and _residual_dual_raw_eligible(g_out, g_lo):
+                lo_g = ttnn.allocate_tensor_on_device(g_out.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT,
+                                                      g_out.device(), ttnn.DRAM_MEMORY_CONFIG)
+                WIDEN_REACH["served: dual_bw"] += 1
+                g_f32 = _dispatch(g_out, g_lo, ttnn.float32, (1, 1), ttnn.DRAM_MEMORY_CONFIG, None, None, lo=lo_g)
+                tx.add_grad(g_f32)
+                tu.add_grad(lo_g)
+                return
+            if tx.requires_grad:
+                tx.add_grad(g_out)
+                tx.add_grad(g_lo)
+            if tu.requires_grad:
+                tu.add_grad(g_out)
+                tu.add_grad(g_lo)
+            return
+        g = g_out if g_out is not None else g_lo
+        if tx.requires_grad:
+            tx.add_grad(g if g.dtype == tx.value.dtype else ttnn.typecast(g, tx.value.dtype))
+        if tu.requires_grad:
+            tu.add_grad(g if g.dtype == tu.value.dtype else ttnn.typecast(g, tu.value.dtype))
+
+    out = ag._tape(out_v, parents, lambda: (lambda g: seeds.__setitem__(0, g)), reads=())
+    lo = ag._tape(lo_v, parents, lambda: (lambda g: seeds.__setitem__(1, g)), reads=())
+    if out.node is not None:
+        out.node.group = fire
+    if lo.node is not None:
+        lo.node.group = fire
+    return out, lo
+
+
 def residual_dual(x, u):
     """``(f32(x) + f32(u), round_rne_bf16(f32(x) + f32(u)))`` from one read of both operands.
 
@@ -530,6 +602,8 @@ def residual_dual(x, u):
     which is what the next sublayer reads; both bit for bit (`perf/rfd4/e2e/resid_bench.py`).
     None when `residual_dual_eligible` declines; neither operand is deallocated.
     """
+    if _ops.taping():
+        return _residual_dual_taped(x, u) if RESIDUAL_DUAL_TAPED else None
     if not residual_dual_eligible(x, u):
         return None
     lo = ttnn.allocate_tensor_on_device(x.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, x.device(),
@@ -545,15 +619,9 @@ RESIDUAL_DUAL = env_flag("TT_BIO_RESIDUAL_DUAL", True)
 
 
 def residual_dual_eligible(x, u) -> bool:
-    if not (RESIDUAL_DUAL and _ENABLED) or _ops.taping():
+    if _ops.taping():
         return False
-    if x.dtype != ttnn.float32 or u.dtype != ttnn.bfloat16:
-        return False
-    if x.layout != ttnn.TILE_LAYOUT or u.layout != ttnn.TILE_LAYOUT:
-        return False
-    if [int(d) for d in x.shape] != [int(d) for d in u.shape]:
-        return False
-    return all(t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED for t in (x, u))
+    return _residual_dual_raw_eligible(x, u)
 
 
 def widen_reach() -> dict:

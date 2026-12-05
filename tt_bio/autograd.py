@@ -1834,7 +1834,7 @@ def _unshard(t):
     return ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
 # Whether `_reduce_to` sums an fp32 gradient over a leading axis with `_tree_sum` instead of
 # `ttnn.sum`. A module switch so an A/B can flip it in one process.
-TREE_REDUCE = True
+TREE_REDUCE = env_flag("TT_BIO_TREE_REDUCE", False)
 
 
 def _tree_sum(t, ax):

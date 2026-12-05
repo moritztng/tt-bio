@@ -1612,7 +1612,7 @@ def _v_concat_heads(shipped, args, kwargs):
 #: 60.75 MiB bfloat16 writes, two float32 widening adds and a narrowing cast per call replaced
 #: by one 60.75 MiB write, the largest write-then-reread chain of the BindCraft 2 round
 #: (`state/perf10/bcx-p10-devtop.md`). Default OFF, release-gated.
-QKV_GRAD_JOIN = env_flag("TT_BIO_QKV_GRAD_JOIN", False)
+QKV_GRAD_JOIN = env_flag("TT_BIO_QKV_GRAD_JOIN", True)
 
 #: Slot cotangents handed to `add_grad_slice`, cumulative; sample at a round boundary.
 QKV_JOIN_STATS = {"served": 0}
