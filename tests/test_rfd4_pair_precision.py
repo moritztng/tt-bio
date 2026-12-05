@@ -9,7 +9,13 @@ import importlib.machinery
 import sys
 import types
 
-import pytest
+
+def _assert_raises(exc_cls, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except exc_cls:
+        return
+    raise AssertionError(f"expected {exc_cls.__name__}")
 
 
 def _ensure_fake_ttnn(monkeypatch):
@@ -163,12 +169,9 @@ def test_resolve_policy_presets_and_validation(monkeypatch):
     p_b8l = PP.resolve_policy(train_fidelity="hifi2_bfp8_lofi", train_bfp8="pair_bmm")
     assert p_b8l.bfp8_pair_lofi is True
 
-    with pytest.raises(ValueError):
-        PP.resolve_policy(train_fidelity="bogus")
-    with pytest.raises(ValueError):
-        PP.resolve_policy(train_bfp8="bogus")
-    with pytest.raises(ValueError):
-        PP.resolve_policy(trimul_bmm="bogus")
+    _assert_raises(ValueError, PP.resolve_policy, train_fidelity="bogus")
+    _assert_raises(ValueError, PP.resolve_policy, train_bfp8="bogus")
+    _assert_raises(ValueError, PP.resolve_policy, trimul_bmm="bogus")
 
 
 def test_select_ckc_fp32_guard_and_bfp8_pair_lofi(monkeypatch):
@@ -199,7 +202,15 @@ def test_trimul_bmm_fused_v2_composition_eligibility(monkeypatch):
     monkeypatch.setattr(TBF, "ENABLED", True)
     # #29 trimul_in_proj_gout produces [B, N, N, 4*C + Cz] = [4, 256, 256, 1408]
     gp_gout = _fake_tensor(ttnn, (4, 256, 256, 1408), ttnn.bfloat16)
+    mask_ok = _fake_tensor(ttnn, (4, 256, 256), ttnn.bfloat16)
+    mask_bad_shape = _fake_tensor(ttnn, (1, 256, 256), ttnn.bfloat16)
+    mask_bad_dt = _fake_tensor(ttnn, (4, 256, 256), ttnn.bfloat8_b)
     assert TBF.eligible_pack_bfp8(gp_gout, 256) is True
+    assert TBF.eligible_pack_bfp8_mask(gp_gout, mask_ok) is True
+    assert TBF.eligible_pack_bfp8(gp_gout, 256, mask=mask_ok) is True
+    assert TBF.eligible_pack_bfp8_mask(gp_gout, mask_bad_shape) is False
+    assert TBF.eligible_pack_bfp8_mask(gp_gout, mask_bad_dt) is False
+    assert TBF.eligible_pack_bfp8(gp_gout, 256, mask=mask_bad_shape) is False
 
     # Mixed dc=bf16 (direct from #29 trimul_back_ln_bw) + a,b=bfp8 must be eligible
     dc16 = _fake_tensor(ttnn, (4, 256, 256, 256), ttnn.bfloat16)
@@ -281,3 +292,52 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
     assert ag._mmvjp_dw is orig_dw
     assert ag._matmul is orig_mm
     assert TT._matmul is orig_tt_mm
+
+
+if __name__ == "__main__":
+    import os
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+    class _MiniMP:
+        def __init__(self):
+            self._undo = []
+        def setattr(self, obj, name, val, raising=True):
+            existed = hasattr(obj, name)
+            old = getattr(obj, name, None)
+            setattr(obj, name, val)
+            self._undo.append((obj, name, existed, old))
+        def setitem(self, mapping, key, val):
+            existed = key in mapping
+            old = mapping.get(key)
+            mapping[key] = val
+            self._undo.append((mapping, key, existed, old, "item"))
+        def undo(self):
+            for rec in reversed(self._undo):
+                if len(rec) == 5:
+                    m, k, ex, old, _ = rec
+                    if ex:
+                        m[k] = old
+                    else:
+                        m.pop(k, None)
+                else:
+                    obj, name, ex, old = rec
+                    if ex:
+                        setattr(obj, name, old)
+                    else:
+                        delattr(obj, name)
+
+    for _fn in (
+        test_resolve_policy_presets_and_validation,
+        test_select_ckc_fp32_guard_and_bfp8_pair_lofi,
+        test_trimul_bmm_fused_v2_composition_eligibility,
+        test_hooked_matmul_precasts_mixed_bfp8_dw_before_dw2d,
+        test_precision_scope_install_and_clean_restore,
+    ):
+        _mp = _MiniMP()
+        try:
+            _fn(_mp)
+            print(f"PASS {_fn.__name__}")
+        finally:
+            _mp.undo()
+    print("ALL 5 PASSED")

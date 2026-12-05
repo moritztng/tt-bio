@@ -626,7 +626,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     ap.add_argument("--train-bfp8", choices=_PP.TRAIN_BFP8_CHOICES, default="none",
                     help="selective bfloat8_b weight/activation storage and TriMul BMM mode (fp32 masters/grads/opt states unchanged)")
     ap.add_argument("--trimul-bmm", choices=_PP.TRIMUL_BMM_CHOICES, default="auto",
-                    help="fused C++ TriMul BMM contraction mode (#22): auto (follows --train-bfp8), off, bf16, bfp8_hifi2, bfp8_lofi, bfp8_hybrid")
+                    help="fused C++ TriMul BMM contraction mode (#22): auto (follows --train-bfp8), off, bf16, bfp8_hifi2, bfp8_dc_hifi2, bfp8_lofi, bfp8_hybrid")
     ap.add_argument("--ccl-num-links", type=int, default=2,
                     help="Ethernet links per axis for intra-Galaxy CCL collectives under --mesh (default: 2)")
     ap.add_argument("--ema-decay", type=float, default=0.999,
