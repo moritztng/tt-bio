@@ -80,9 +80,14 @@ def test_cpu_kernel_files_exist():
 
 @pytest.fixture(scope="module")
 def tt_device():
+    if os.environ.get("TT_BIO_TEST_DEVICE") == "0":
+        pytest.skip("TT_BIO_TEST_DEVICE=0")
     if not os.path.exists("/dev/tenstorrent"):
         pytest.skip("no Tenstorrent device")
-    import ttnn
+    try:
+        import ttnn
+    except ImportError:
+        pytest.skip("ttnn not installed")
     from tt_bio import tenstorrent as T
     dev = ttnn.open_device(device_id=0)
     prev = getattr(T, "_device", None)

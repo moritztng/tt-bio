@@ -18,12 +18,22 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-import ttnn
+try:
+    import ttnn
+except ImportError:  # CPU-only installs without Tenstorrent runtime
+    ttnn = None  # type: ignore[assignment]
 
-from .. import autograd as ag
-from .. import ops as _ops
-from .. import sdpa_generic as SG
 from ..envflags import env_flag
+
+
+def _ag():
+    from .. import autograd as ag
+    return ag
+
+
+def _sg():
+    from .. import sdpa_generic as SG
+    return SG
 
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_attn"
 TILE = 32
@@ -77,7 +87,7 @@ def _largest_subblock(m: int, n: int, dst: int = DST_TILES_FP32_ACC) -> tuple[in
 
 def _cb_budget(dev) -> int:
     try:
-        return int(SG.cb_budget(dev))
+        return int(_sg().cb_budget(dev))
     except Exception:
         return 1_300_000
 
@@ -128,7 +138,7 @@ def choose_fwd_qt(B: int, H: int, nt: int, dt: int, ncores: int, budget: int,
             continue
         units = B * H * (nt // qt)
         rounds = (units + ncores - 1) // ncores
-        key = (rounds * qt, -qt)
+        key = (rounds * (qt + 1), -qt)
         if best_key is None or key < best_key:
             best_key = key
             best_qt = qt
@@ -493,8 +503,9 @@ def pair_bias_attn_bw(q, k, v, bias, do, *, n_heads: int, scale: float):
 
 def pair_bias_attn(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None):
     """Taped-or-untaped fused PairBiasAttention; returns `None` if ineligible so caller falls back."""
-    if not ATTN_FUSED:
+    if not ATTN_FUSED or ttnn is None:
         return None
+    ag = _ag()
     taped = ag._on_tape((q, k, v, bias), {})
     if not taped:
         return pair_bias_attn_fwd(
