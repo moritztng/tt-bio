@@ -1482,8 +1482,9 @@ def _k_trimul_in_proj_gout(shipped, args, kwargs):
     mc = args[4]
     dtype = args[5] if len(args) > 5 else kwargs.get("dtype")
     from .tenstorrent import _in_proj_matmul
-    w_cat_v = ttnn.concat([w_gp.value, w_go.value], dim=-1)
-    out_v = _in_proj_matmul(x.value, w_cat_v, cfg, mc, None, dtype=dtype)
+    with ag._no_param_scan():
+        w_cat_v = ttnn.concat([w_gp.value, w_go.value], dim=-1)
+        out_v = _in_proj_matmul(x.value, w_cat_v, cfg, mc, None, dtype=dtype)
     from . import trimul_fused as TF
     TF.STATS["in_proj_gout"][0] += 1
     w_cat_box = [w_cat_v if x.requires_grad else None]
@@ -1519,6 +1520,125 @@ def _k_trimul_in_proj_gout(shipped, args, kwargs):
         return bw
 
     return ag._tape(out_v, [x, w_gp, w_go], make, reads=(0, 1, 2))
+
+
+@_kernel("trimul_in_proj_gout_pg")
+def _k_trimul_in_proj_gout_pg(shipped, args, kwargs):
+    """Taped entry for `trimul_fused.trimul_in_proj_gout_pg(x, p_in, g_in, g_out, bank_split, ckc, mc, dtype=...)`.
+
+    Packs `(p_in, g_in, g_out)` into `[K, 4H + Cz]` in one C++ kernel (zero slice/concat tape
+    nodes), runs the single fused forward + `dx` matmul, and unpacks fp32 `db` directly into
+    leaf parents `(p_in, g_in, g_out)` in pure fp32.
+    """
+    x = _wrap(args[0])
+    p_in = _wrap(args[1])
+    g_in = _wrap(args[2])
+    g_out = _wrap(args[3])
+    bank_split = bool(args[4])
+    cfg = args[5]
+    mc = args[6]
+    dtype = args[7] if len(args) > 7 else kwargs.get("dtype")
+    from .tenstorrent import _in_proj_matmul
+    from . import trimul_fused as TF
+    with ag._no_param_scan():
+        w_cat_v = TF.pack_in_proj_weights(p_in.value, g_in.value, g_out.value, bank_split)
+        out_v = _in_proj_matmul(x.value, w_cat_v, cfg, mc, None, dtype=dtype)
+    TF.STATS["in_proj_gout_pg"][0] += 1
+    w_cat_box = [w_cat_v if x.requires_grad else None]
+    if not x.requires_grad:
+        ttnn.deallocate(w_cat_v)
+    xshape = x.value.shape
+    H = int(p_in.value.shape[1]) // 2
+    Cz = int(g_out.value.shape[1])
+
+    def make():
+        def bw(g):
+            if x.requires_grad:
+                w_cat = (w_cat_box[0] if w_cat_box[0] is not None
+                         else TF.pack_in_proj_weights(p_in.value, g_in.value, g_out.value, bank_split))
+                w_cat_box[0] = None
+                da = _via2d(g, lambda v: ag._pair_mm_or(
+                    v, w_cat, True,
+                    lambda: ag._mmvjp_dx(v, w_cat, cfg, pre=False) or ag.bmm(
+                        v, w_cat, False, True, compute_kernel_config=cfg),
+                    cfg,
+                ))
+                ttnn.deallocate(w_cat)
+                x.add_grad(_reduce_to(da, xshape))
+            if p_in.requires_grad or g_in.requires_grad or g_out.requires_grad:
+                af, gf = _flat2d(x.value), _flat2d(g)
+                db = ag._mmvjp_dw(af, gf, cfg) or _matmul(
+                    af, gf, transpose_a=True, compute_kernel_config=cfg, dtype=ttnn.float32
+                )
+                dp_v, dg_v, do_v = TF.unpack_in_proj_dw(db, H, Cz, bank_split)
+                ttnn.deallocate(db)
+                if p_in.requires_grad:
+                    p_in.add_grad(dp_v)
+                else:
+                    ttnn.deallocate(dp_v)
+                if g_in.requires_grad:
+                    g_in.add_grad(dg_v)
+                else:
+                    ttnn.deallocate(dg_v)
+                if g_out.requires_grad:
+                    g_out.add_grad(do_v)
+                else:
+                    ttnn.deallocate(do_v)
+        return bw
+
+    return ag._tape(out_v, [x, p_in, g_in, g_out], make, reads=(0, 1, 2, 3))
+
+
+@_kernel("trimul_back_ln")
+def _k_trimul_back_ln(shipped, args, kwargs):
+    """Taped entry for `trimul_fused.trimul_back_ln(x, gamma, beta, eps, memory_config=...)`."""
+    from . import trimul_fused as TF
+    x = _wrap(args[0])
+    gamma = _wrap(args[1])
+    beta = _wrap(args[2])
+    eps = float(args[3] if len(args) > 3 else kwargs.get("eps", 1e-5))
+    ra, rk = _raw(args, kwargs)
+    with ag._no_param_scan():
+        out_v = shipped(*ra, **rk)
+    gshape = gamma.value.shape
+    bshape = beta.value.shape
+
+    def make():
+        def bw(g):
+            do_w = gamma.requires_grad or beta.requires_grad
+            if TF.eligible_back_ln_bw(g, x.value, gamma.value):
+                dx, dg, db = TF.trimul_back_ln_bw(g, x.value, gamma.value, eps, do_weights=do_w)
+                if x.requires_grad:
+                    x.add_grad(dx)
+                else:
+                    ttnn.deallocate(dx)
+                if dg is not None:
+                    if gamma.requires_grad:
+                        gamma.add_grad(ttnn.reshape(dg, gshape))
+                    else:
+                        ttnn.deallocate(dg)
+                if db is not None:
+                    if beta.requires_grad:
+                        beta.add_grad(ttnn.reshape(db, bshape))
+                    else:
+                        ttnn.deallocate(db)
+            else:
+                xm = TF.trimul_move_back(x.value)
+                dx_m, dg, db = ag._layer_norm_bw(xm, g, gamma.value, beta.value, eps, None)
+                ttnn.deallocate(xm)
+                if x.requires_grad:
+                    dx = TF.trimul_move_fwd(dx_m)
+                    ttnn.deallocate(dx_m)
+                    x.add_grad(dx)
+                else:
+                    ttnn.deallocate(dx_m)
+                if dg is not None and gamma.requires_grad:
+                    gamma.add_grad(ttnn.reshape(dg, gshape))
+                if db is not None and beta.requires_grad:
+                    beta.add_grad(ttnn.reshape(db, bshape))
+        return bw
+
+    return ag._tape(out_v, [x, gamma, beta], make, reads=(0, 1))
 
 
 @_kernel("pair_transpose")

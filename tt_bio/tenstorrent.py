@@ -11740,9 +11740,8 @@ class TriangleMultiplication(Module):
             cat = lambda xs: ttnn.concat(xs, dim=-1)  # noqa: E731
         return [
             cat([
-                cut(t, (j + off) * C, (j + off + 1) * C)
+                cut(t, (i * group + off) * C, ((i + 1) * group + off) * C)
                 for t, off in (src[r] for r in gp_roles())
-                for j in range(i * group, (i + 1) * group)
             ])
             for i in range(n_pairs // group)
         ]
@@ -12099,6 +12098,8 @@ class TriangleMultiplication(Module):
             cur["trimul_move_back"] = _TT._KERNELS["trimul_move_back"]
             cur["trimul_out_gate"] = _TT._KERNELS["trimul_out_gate"]
             cur["trimul_in_proj_gout"] = _TT._KERNELS["trimul_in_proj_gout"]
+            cur["trimul_in_proj_gout_pg"] = _TT._KERNELS["trimul_in_proj_gout_pg"]
+            cur["trimul_back_ln"] = _TT._KERNELS["trimul_back_ln"]
             prev_entries = ops.set_kernel_entries(cur)
         try:
             u = host_acc_after_refusal(
@@ -12245,7 +12246,23 @@ class TriangleMultiplication(Module):
         group = (
             _trimul_inproj_group(H, chunk_size, batch, n_pairs) if large_seq and t1 is None else 1
         )
-        gp_in_chunks = self._gp_in_chunks(chunk_size, group)
+        taped_gout_pg_ok = (
+            ops.taping() and _trimul_fused.FUSED and _trimul_fused.FUSED_GOUT
+            and self.g_in_weight is not None and self.p_in_weight is not None
+            and not row_norm and self._g_in_b is None and self.g_out_bias is None
+            and n_pairs // group == 1 and x_norm_in is not None
+            and not _FAST_MODE and not _TRIMUL_RAW_CHANNEL_MOVES
+            and not _TRIMUL_INPROJ_ROWBLOCK
+            and (self.gated_move or _TRIMUL_MASK_AFTER_MOVE)
+            and (mask is None or (_TRIMUL_MASK_AFTER_MOVE and len(mask.shape) == 3))
+            and memory_config.buffer_type == ttnn.BufferType.DRAM
+            and H >= _trimul_fused.TILE and H % _trimul_fused.TILE == 0
+            and self._hidden % _trimul_fused.TILE == 0
+            and int(self.g_out_weight.shape[-1]) % _trimul_fused.TILE == 0
+            and _trimul_fused.eligible_in_proj_gout_pg(
+                x_norm_in, self.p_in_weight, self.g_in_weight, self.g_out_weight)
+        )
+        gp_in_chunks = None if taped_gout_pg_ok else self._gp_in_chunks(chunk_size, group)
         # Rank 2 of the block's redundancy census: the tail's gate reads the very tensor the
         # in-projection is about to read. Fold it in when nothing else in this call wants that
         # tensor for itself. Re-asked after a clash retry, which can change the channel loop.
@@ -12584,7 +12601,16 @@ class TriangleMultiplication(Module):
                         if gp_in_fused is None and pre_split:
                             gp_in_fused, pre_split[i] = pre_split[i], None
                         if gp_in_fused is None:
-                            if (ops.taping() and _trimul_fused.FUSED and _trimul_fused.FUSED_GOUT
+                            if taped_gout_pg_ok and bias_i is None and n_pairs // group == 1:
+                                gp_in_fused = _trimul_fused.trimul_in_proj_gout_pg(
+                                    x_norm_in, self.p_in_weight, self.g_in_weight, self.g_out_weight,
+                                    _TRIMUL_GP_BANK_SPLIT,
+                                    self.compute_kernel_config, memory_config,
+                                    dtype=ttnn.bfloat8_b if b8 else None,
+                                )
+                                taped_gout_xw = gp_in_fused
+                                taped_gout_off = 4 * self._hidden
+                            elif (ops.taping() and _trimul_fused.FUSED and _trimul_fused.FUSED_GOUT
                                     and not row_norm and bias_i is None and self.g_out_bias is None
                                     and n_pairs // group == 1 and x_norm_in is not None
                                     and not _FAST_MODE and not _TRIMUL_RAW_CHANNEL_MOVES
@@ -12604,6 +12630,8 @@ class TriangleMultiplication(Module):
                                 taped_gout_xw = gp_in_fused
                                 taped_gout_off = int(gp_in_chunks[i].shape[-1])
                             else:
+                                if gp_in_chunks is None:
+                                    gp_in_chunks = self._gp_in_chunks(chunk_size, group)
                                 gp_in_fused = (
                                     self._in_proj_rows(x_in, gp_in_chunks[i], H, batch, memory_config,
                                                        bias_i)
@@ -12839,7 +12867,19 @@ class TriangleMultiplication(Module):
                         c_done += int(x_chunk.shape[1])
                         ttnn.deallocate(x_chunk)
                         continue
-                    if (ops.taping() or int(x_chunk.shape[0]) > 1) and _trimul_fused.eligible_move_back(x_chunk, back_mc):
+                    if (ops.taping() and n_pairs // group == 1
+                            and int(x_chunk.shape[1]) == self._hidden
+                            and not back_ln_skip and not rows_tail_now()
+                            and _trimul_fused.eligible_back_ln(
+                                x_chunk, self.out_norm_weight, self.out_norm_bias, back_mc)):
+                        x_chunk_t = _trimul_fused.trimul_back_ln(
+                            x_chunk, self.out_norm_weight, self.out_norm_bias, 1e-5,
+                            memory_config=back_mc,
+                        )
+                        ttnn.deallocate(x_chunk)
+                        x_chunk = x_chunk_t
+                        x_normed = True
+                    elif (ops.taping() or int(x_chunk.shape[0]) > 1) and _trimul_fused.eligible_move_back(x_chunk, back_mc):
                         x_chunk_t = _trimul_fused.trimul_move_back(x_chunk, back_mc)
                         ttnn.deallocate(x_chunk)
                         x_chunk = x_chunk_t
@@ -12999,6 +13039,7 @@ class TriangleMultiplication(Module):
                     ttnn.deallocate(taped_gout_xw)
                     taped_gout_xw = None
                     taped_gout_off = 0
+                    taped_gout_pg_ok = False
                 if held_oom:
                     continue
                 if oom:
