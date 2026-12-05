@@ -394,10 +394,12 @@ def test_reduce_named_arrays_device_and_host_cond_grads_with_missing_keys():
         np.testing.assert_allclose(async_out[0][k], a0 + a1, rtol=1e-6, atol=1e-6)
 
 
-def test_host_ring_mesh_8x4_tier0_dryrun_and_validation(tmp_path):
+def test_host_ring_mesh_8x4_tier0_dryrun_and_validation(tmp_path, monkeypatch):
     """--mesh 8x4 + --host-ring + --host-rank + --ring-bind validates cleanly on --dry-run."""
     from click.testing import CliRunner
     from tt_bio.train import cli, rfd4_tier0
+
+    monkeypatch.setattr(rfd4_tier0, "host_topology", lambda: ("blackhole", 32))
 
     ring = "glx0:29500,glx1:29500,glx2:29500,glx3:29500"
     assert rfd4_tier0.validate_host_ring(ring, 0, ring_bind="0.0.0.0:29500") == [
