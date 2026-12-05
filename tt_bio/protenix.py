@@ -4423,6 +4423,10 @@ class Trunk(_KeyedWeights):
         for i in tslot[1:]:
             u = ttnn.add(u, vs[i])
         u = ttnn.multiply(u, 1.0 / (1e-7 + len(tslot)))
+        if not ops.taping():
+            for v in vs:
+                ttnn.deallocate(v)
+            vs.clear()
         # z + linear_u(relu(u)), the embedder's residual. Per pair position, so after DRAM refuses
         # the single pass it runs in row blocks and the old z is freed at the join: at 1536 tokens
         # the c_z=384 projection alone is 1811939328 B, refused beside z with a 96 MiB/bank run.
