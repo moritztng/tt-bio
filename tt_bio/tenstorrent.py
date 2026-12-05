@@ -18,6 +18,7 @@ from . import account_state
 from . import hostlane as _hostlane
 from . import back_ln as _back_ln
 from . import reblock_permute as _reblock
+from . import trimul_fused as _trimul_fused
 from . import triatt_qkv as _triatt_qkv
 from . import triatt_ln as _triatt_ln
 from . import pwa_heads as _pwa_heads
@@ -11844,6 +11845,7 @@ class TriangleMultiplication(Module):
     def _transform_chunk_gated(
         self, gp: ttnn.Tensor, gate: tuple[int, int, int], permute_dims: tuple[int, ...],
         memory_config: ttnn.MemoryConfig, realloc: bool, defer_transpose: bool = False,
+        batched_fused: bool = False,
     ) -> ttnn.Tensor:
         """`_transform_chunk` when the gate rides along inside the channel move.
 
@@ -11856,14 +11858,17 @@ class TriangleMultiplication(Module):
 
         `gp` stays alive: both roles read the same fused projection, so the caller owns it.
         """
-        ops = []
+        ops_list = []
         if permute_dims == (0, 3, 2, 1) and not defer_transpose:
-            ops.append((ttnn.transpose, -2, -1))
+            ops_list.append((ttnn.transpose, -2, -1))
         if realloc:
-            ops.append((ttnn.reallocate,))
-        chunk = _reblock.reblock_permute_gated(gp, *gate, memory_config=memory_config)
+            ops_list.append((ttnn.reallocate,))
+        if batched_fused:
+            chunk = _trimul_fused.trimul_gated_move(gp, *gate, memory_config=memory_config)
+        else:
+            chunk = _reblock.reblock_permute_gated(gp, *gate, memory_config=memory_config)
         old = chunk
-        for op, *args in ops:
+        for op, *args in ops_list:
             chunk = op(chunk, *args, memory_config=memory_config)
             ttnn.deallocate(old)
             old = chunk
@@ -12086,10 +12091,22 @@ class TriangleMultiplication(Module):
         the tail filled it (T2's stream16 form); where it did not, the tensor is untouched and must not be read."""
         self.took_residual = False
         self.stats_written = False
-        u = host_acc_after_refusal(
-            ("trimul", tuple(x.padded_shape), self.ending), x, lambda: _inplace_guarded(
-                "triangle multiplication", lambda: self._multiply(x, mask, add_to_input, fused_residual,
-                                                                  stream32, stats, stats_out)))
+        prev_entries = None
+        if ops.taping() and _trimul_fused.FUSED:
+            from . import taped_ttnn as _TT
+            cur = dict(ops._KERNEL_ENTRIES)
+            cur["trimul_gated_move"] = _TT._KERNELS["trimul_gated_move"]
+            cur["trimul_move_back"] = _TT._KERNELS["trimul_move_back"]
+            cur["trimul_out_gate"] = _TT._KERNELS["trimul_out_gate"]
+            prev_entries = ops.set_kernel_entries(cur)
+        try:
+            u = host_acc_after_refusal(
+                ("trimul", tuple(x.padded_shape), self.ending), x, lambda: _inplace_guarded(
+                    "triangle multiplication", lambda: self._multiply(x, mask, add_to_input, fused_residual,
+                                                                      stream32, stats, stats_out)))
+        finally:
+            if prev_entries is not None:
+                ops.set_kernel_entries(prev_entries)
         return _add_input(x, u) if add_to_input else u
 
     def _multiply(self, x: ttnn.Tensor, mask: ttnn.Tensor | None,
@@ -12389,6 +12406,8 @@ class TriangleMultiplication(Module):
                     and keeps_whole(out, moves(out)[2]))
         x_cm_rot = False             # x_cm was written page-rotated (`cm_rot`)
         pre_split = None
+        taped_gout_xw = None
+        taped_gout_off = 0
         a_chunk = b_chunk = None
         norm_rows: dict = {}         # row blocks of LN(x) held across channel groups (`_gated_rowblocked`)
         while True:
@@ -12564,15 +12583,36 @@ class TriangleMultiplication(Module):
                         if gp_in_fused is None and pre_split:
                             gp_in_fused, pre_split[i] = pre_split[i], None
                         if gp_in_fused is None:
-                            gp_in_fused = (
-                                self._in_proj_rows(x_in, gp_in_chunks[i], H, batch, memory_config,
-                                                   bias_i)
-                                if row_norm else
-                                _in_proj_matmul(x_norm_in, gp_in_chunks[i],
-                                                self.compute_kernel_config, memory_config, bias_i,
-                                                dtype=ttnn.bfloat8_b if b8 else None)
-                            )
-                        slice_c = int(gp_in_fused.shape[-1]) // 4
+                            if (ops.taping() and _trimul_fused.FUSED and _trimul_fused.FUSED_GOUT
+                                    and not row_norm and bias_i is None and self.g_out_bias is None
+                                    and n_pairs // group == 1 and x_norm_in is not None
+                                    and not _FAST_MODE and not _TRIMUL_RAW_CHANNEL_MOVES
+                                    and (self.gated_move or _TRIMUL_MASK_AFTER_MOVE)
+                                    and (mask is None or mask_moved_ok)
+                                    and memory_config.buffer_type == ttnn.BufferType.DRAM
+                                    and H >= _trimul_fused.TILE and H % _trimul_fused.TILE == 0
+                                    and int(gp_in_chunks[i].shape[-1]) % (4 * _trimul_fused.TILE) == 0
+                                    and int(self.g_out_weight.shape[-1]) % _trimul_fused.TILE == 0):
+                                w_gp_gout = ttnn.concat([gp_in_chunks[i], self.g_out_weight], dim=-1)
+                                gp_in_fused = _in_proj_matmul(
+                                    x_norm_in, w_gp_gout,
+                                    self.compute_kernel_config, memory_config, None,
+                                    dtype=ttnn.bfloat8_b if b8 else None,
+                                )
+                                ttnn.deallocate(w_gp_gout)
+                                taped_gout_xw = gp_in_fused
+                                taped_gout_off = int(gp_in_chunks[i].shape[-1])
+                            else:
+                                gp_in_fused = (
+                                    self._in_proj_rows(x_in, gp_in_chunks[i], H, batch, memory_config,
+                                                       bias_i)
+                                    if row_norm else
+                                    _in_proj_matmul(x_norm_in, gp_in_chunks[i],
+                                                    self.compute_kernel_config, memory_config, bias_i,
+                                                    dtype=ttnn.bfloat8_b if b8 else None)
+                                )
+                        slice_c = (taped_gout_off if taped_gout_xw is not None
+                                   else int(gp_in_fused.shape[-1])) // 4
                         _eb = 4 if _dtype() == ttnn.float32 else 2
                         # Two configs, because the tail's three tensors are not one decision. The two
                         # operands are read twice each (the transform writes them, the matmul reads
@@ -12591,14 +12631,20 @@ class TriangleMultiplication(Module):
                         # `mask_moved_ok` means the mask has been moved past the channel
                         # move and no longer sits between the gate and it, so it no longer blocks the
                         # fused pair. Without the flag this is the condition it always was.
-                        gated = (
+                        gated_base = (
                             (self.gated_move or _TRIMUL_MASK_AFTER_MOVE)
                             and (mask is None or mask_moved_ok)
                             and not _FAST_MODE
                             and not _TRIMUL_RAW_CHANNEL_MOVES
                             and (_TRIMUL_GATED_MOVE_L1
                                  or memory_config.buffer_type == ttnn.BufferType.DRAM)
-                            and _reblock.eligible_gated(gp_in_fused, slice_c, memory_config)
+                        )
+                        batched_gated = (
+                            gated_base and (ops.taping() or int(gp_in_fused.shape[0]) > 1)
+                            and _trimul_fused.eligible_gated_move(gp_in_fused, slice_c, memory_config)
+                        )
+                        gated = batched_gated or (
+                            gated_base and _reblock.eligible_gated(gp_in_fused, slice_c, memory_config)
                         )
                         branch = "gated-move" if gated else "four-way-split"
                         if not gated and gp_in_fused.dtype == ttnn.bfloat8_b and _dtype() != ttnn.bfloat8_b:
@@ -12640,14 +12686,17 @@ class TriangleMultiplication(Module):
                                 (gp_off("p_a", slice_c), gp_off("g_a", slice_c), slice_c),
                                 perm_a, a_mc,
                                 n_pairs // group > 1, defer_transpose=defer,
+                                batched_fused=batched_gated,
                             )
                             b_chunk = self._transform_chunk_gated(
                                 gp_in_fused,
                                 (gp_off("p_b", slice_c), gp_off("g_b", slice_c), slice_c),
                                 perm_b, memory_config,
                                 n_pairs // group > 1, defer_transpose=defer,
+                                batched_fused=batched_gated,
                             )
-                            ttnn.deallocate(gp_in_fused)
+                            if taped_gout_xw is None:
+                                ttnn.deallocate(gp_in_fused)
                             if defer:
                                 defer_a = perm_a == (0, 3, 2, 1)
                                 defer_b = perm_b == (0, 3, 2, 1)
@@ -12789,7 +12838,11 @@ class TriangleMultiplication(Module):
                         c_done += int(x_chunk.shape[1])
                         ttnn.deallocate(x_chunk)
                         continue
-                    if one_pass:
+                    if (ops.taping() or int(x_chunk.shape[0]) > 1) and _trimul_fused.eligible_move_back(x_chunk, back_mc):
+                        x_chunk_t = _trimul_fused.trimul_move_back(x_chunk, back_mc)
+                        ttnn.deallocate(x_chunk)
+                        x_chunk = x_chunk_t
+                    elif one_pass:
                         x_chunk_t = _channel_move_back(x_chunk, back_mc)
                         ttnn.deallocate(x_chunk)
                         x_chunk = x_chunk_t
@@ -12941,6 +12994,10 @@ class TriangleMultiplication(Module):
                     ttnn.deallocate(g_out_fused)
                     g_out_fused = None
                     fuse_gout = False
+                if taped_gout_xw is not None:
+                    ttnn.deallocate(taped_gout_xw)
+                    taped_gout_xw = None
+                    taped_gout_off = 0
                 if held_oom:
                     continue
                 if oom:
@@ -13205,6 +13262,16 @@ class TriangleMultiplication(Module):
                                  self.p_out_bias)
         ttnn.deallocate(x)
         dram_peak(f"trimul({'end' if self.ending else 'start'}) p_out done [z={'x'.join(str(d) for d in x_in.shape)}]")
+        if taped_gout_xw is not None and _trimul_fused.eligible_out_gate(
+                p_out, taped_gout_xw, taped_gout_off):
+            x = _trimul_fused.trimul_out_gate(p_out, taped_gout_xw, taped_gout_off)
+            ttnn.deallocate(p_out)
+            ttnn.deallocate(taped_gout_xw)
+            if x_norm_in is not None:
+                ttnn.deallocate(x_norm_in)
+            return x
+        if taped_gout_xw is not None:
+            ttnn.deallocate(taped_gout_xw)
         if g_out_fused is not None:
             # counted where it is USED, not where it is computed: a tail that took another branch
             # would otherwise report a lever that changed nothing
