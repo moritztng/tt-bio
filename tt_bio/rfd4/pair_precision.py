@@ -42,8 +42,6 @@ TRAIN_BFP8_CHOICES = (
     "pair_wa",
     "pair_all",
     "trunk_pair_bmm",
-    "trunk_pair_act",
-    "trunk_pair_wa",
 )
 
 #: All supported `--train-fidelity` CLI choices (legacy modes preserved identically).
@@ -55,8 +53,6 @@ TRAIN_FIDELITY_CHOICES = (
     "hifi2_bwd_lofi",
     "hifi2_pair_lofi",
     "hifi2_bfp8_lofi",
-    "hifi2_pair_dw_lofi",
-    "hifi2_dw_bfp8_lofi",
 )
 
 #: All supported `--trimul-bmm` CLI choices.
@@ -200,13 +196,6 @@ def resolve_policy(
     elif train_fidelity == "hifi2_bfp8_lofi":
         fwd_fid = bwd_dx_fid = bwd_dw_fid = "hifi2"
         bfp8_pair_lofi = True
-    elif train_fidelity == "hifi2_pair_dw_lofi":
-        fwd_fid = bwd_dx_fid = bwd_dw_fid = "hifi2"
-        pair_bwd_dw = "lofi"
-        bfp8_pair_lofi = True
-    elif train_fidelity == "hifi2_dw_bfp8_lofi":
-        fwd_fid, bwd_dx_fid, bwd_dw_fid = "hifi2", "hifi2", "lofi"
-        bfp8_pair_lofi = True
     else:
         raise ValueError(f"unhandled train_fidelity {train_fidelity!r}")
 
@@ -247,16 +236,6 @@ def resolve_policy(
     elif train_bfp8 == "trunk_pair_bmm":
         trunk_bfp8 = "trunk_act"
         auto_bmm = "bfp8_hifi2"
-    elif train_bfp8 == "trunk_pair_act":
-        trunk_bfp8 = "trunk_act"
-        auto_bmm = "bfp8_hifi2"
-        trimul_proj = "a"
-        pair_trans = "a"
-    elif train_bfp8 == "trunk_pair_wa":
-        trunk_bfp8 = "trunk_act"
-        auto_bmm = "bfp8_hifi2"
-        trimul_proj = "wa"
-        pair_trans = "wa"
     else:
         raise ValueError(f"unhandled train_bfp8 {train_bfp8!r}")
 

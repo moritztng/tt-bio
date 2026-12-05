@@ -163,24 +163,20 @@ def test_resolve_policy_presets_and_validation(monkeypatch):
     assert p_tpb.trimul_bmm == "bfp8_hifi2"
     assert p_tpb.trimul_proj_bfp8 == "off"
 
-    p_tpa = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="trunk_pair_act")
-    assert p_tpa.needs_hooks
-    assert p_tpa.trunk_bfp8_mode == "trunk_act"
-    assert p_tpa.trimul_proj_bfp8 == "a"
-    assert p_tpa.pair_trans_bfp8 == "a"
-
-    p_tpw = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="trunk_pair_wa")
-    assert p_tpw.needs_hooks
-    assert p_tpw.trunk_bfp8_mode == "trunk_act"
-    assert p_tpw.trimul_proj_bfp8 == "wa"
-    assert p_tpw.pair_trans_bfp8 == "wa"
-
     # Split forward/backward fidelity presets
     p_dw = PP.resolve_policy(train_fidelity="hifi2_dw_lofi", train_bfp8="mlp_act")
     assert p_dw.needs_hooks
     assert p_dw.trunk_fidelity == "hifi2"
     assert p_dw.bwd_dx_fidelity == "hifi2"
     assert p_dw.bwd_dw_fidelity == "lofi"
+
+    p_dw_pact = PP.resolve_policy(train_fidelity="hifi2_dw_lofi", train_bfp8="pair_act")
+    assert p_dw_pact.needs_hooks
+    assert p_dw_pact.trunk_fidelity == "hifi2"
+    assert p_dw_pact.bwd_dx_fidelity == "hifi2"
+    assert p_dw_pact.bwd_dw_fidelity == "lofi"
+    assert p_dw_pact.trimul_proj_bfp8 == "a"
+    assert p_dw_pact.pair_trans_bfp8 == "a"
 
     p_bwd = PP.resolve_policy(train_fidelity="hifi2_bwd_lofi", train_bfp8="mlp_act")
     assert p_bwd.bwd_dx_fidelity == "lofi"
@@ -193,18 +189,6 @@ def test_resolve_policy_presets_and_validation(monkeypatch):
 
     p_b8l = PP.resolve_policy(train_fidelity="hifi2_bfp8_lofi", train_bfp8="pair_bmm")
     assert p_b8l.bfp8_pair_lofi is True
-
-    p_pdw = PP.resolve_policy(train_fidelity="hifi2_pair_dw_lofi", train_bfp8="pair_act")
-    assert p_pdw.needs_hooks
-    assert p_pdw.pair_bwd_dx_fidelity is None
-    assert p_pdw.pair_bwd_dw_fidelity == "lofi"
-    assert p_pdw.bfp8_pair_lofi is True
-
-    p_dw8 = PP.resolve_policy(train_fidelity="hifi2_dw_bfp8_lofi", train_bfp8="pair_act")
-    assert p_dw8.needs_hooks
-    assert p_dw8.bwd_dx_fidelity == "hifi2"
-    assert p_dw8.bwd_dw_fidelity == "lofi"
-    assert p_dw8.bfp8_pair_lofi is True
 
     _assert_raises(ValueError, PP.resolve_policy, train_fidelity="bogus")
     _assert_raises(ValueError, PP.resolve_policy, train_bfp8="bogus")
