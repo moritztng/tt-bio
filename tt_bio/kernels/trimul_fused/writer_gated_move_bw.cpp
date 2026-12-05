@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Batched TriangleMultiplication gated channel-move BACKWARD writer (multi-core, write-only NOC1).
-// Writes dp and dg directly into grad_slab (PACKED_GRAD) or standalone [B, N, N, C] outputs.
-// Uses noc_async_writes_flushed() per group and a single noc_async_write_barrier() at exit.
+// Batched TriangleMultiplication gated channel-move BACKWARD writer (multi-core).
+// Pure NOC1 DRAM write stream: drains dp and dg in 8-tile chunks as compute produces them,
+// with a single noc_async_writes_flushed() + pop per 32-tile group.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -22,6 +22,7 @@ void kernel_main() {
     constexpr uint32_t cb_dp = get_compile_time_arg_val(0);
     constexpr uint32_t cb_dg = get_compile_time_arg_val(1);
     constexpr uint32_t TILE_HEIGHT = 32;
+    constexpr uint32_t W_GRAN = 8;
     constexpr auto dp_args = TensorAccessorArgs<2>();
     constexpr auto dg_args = TensorAccessorArgs<dp_args.next_compile_time_args_offset()>();
     const auto dp = TensorAccessor(dp_args, dp_addr);
@@ -42,32 +43,35 @@ void kernel_main() {
         const uint32_t jt = rem1 / Ct;
         const uint32_t ct = rem1 - jt * Ct;
 
-        cb_wait_front(cb_dp, TILE_HEIGHT);
-        cb_wait_front(cb_dg, TILE_HEIGHT);
-        uint32_t ldp = get_read_ptr(cb_dp);
-        uint32_t ldg = get_read_ptr(cb_dg);
 #ifdef PACKED_GRAD
         const uint32_t base_in = ((b * N + it * TILE_HEIGHT) * Nt + jt) * Ctw;
         uint32_t op = base_in + p_off + ct;
         uint32_t og = base_in + g_off + ct;
-        for (uint32_t il = 0; il < TILE_HEIGHT; ++il) {
-            noc_async_write_page(op, dp, ldp);
-            noc_async_write_page(og, dg, ldg);
-            ldp += tile_bytes;
-            ldg += tile_bytes;
-            op += row_in;
-            og += row_in;
-        }
 #else
         uint32_t op = ((b * N + it * TILE_HEIGHT) * Nt + jt) * Ct + ct;
-        for (uint32_t il = 0; il < TILE_HEIGHT; ++il) {
-            noc_async_write_page(op, dp, ldp);
-            noc_async_write_page(op, dg, ldg);
-            ldp += tile_bytes;
-            ldg += tile_bytes;
-            op += NtCt;
-        }
 #endif
+        uint32_t off_t = 0;
+        for (uint32_t il0 = 0; il0 < TILE_HEIGHT; il0 += W_GRAN) {
+            cb_wait_front(cb_dp, il0 + W_GRAN);
+            cb_wait_front(cb_dg, il0 + W_GRAN);
+            uint32_t ldp = get_read_ptr(cb_dp) + off_t * tile_bytes;
+            uint32_t ldg = get_read_ptr(cb_dg) + off_t * tile_bytes;
+            for (uint32_t k = 0; k < W_GRAN; ++k) {
+#ifdef PACKED_GRAD
+                noc_async_write_page(op, dp, ldp);
+                noc_async_write_page(og, dg, ldg);
+                op += row_in;
+                og += row_in;
+#else
+                noc_async_write_page(op, dp, ldp);
+                noc_async_write_page(op, dg, ldg);
+                op += NtCt;
+#endif
+                ldp += tile_bytes;
+                ldg += tile_bytes;
+            }
+            off_t += W_GRAN;
+        }
         noc_async_writes_flushed();
         cb_pop_front(cb_dp, TILE_HEIGHT);
         cb_pop_front(cb_dg, TILE_HEIGHT);

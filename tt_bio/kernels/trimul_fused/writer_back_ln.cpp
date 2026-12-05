@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Batched TriangleMultiplication fused move_back + out_norm writer (P=2, R=16 rows/unit).
-// Streams Ct normalized tiles per row to [B, N, N, C] with noc_async_writes_flushed().
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -13,6 +12,7 @@ void kernel_main() {
 
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
     constexpr uint32_t Ct = get_compile_time_arg_val(1);
+
     constexpr uint32_t R = 16;
     constexpr uint32_t N = Nt * 32;
     constexpr uint32_t NtNt = Nt * Nt;

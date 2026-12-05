@@ -77,9 +77,46 @@ def _dev_key(device):
     return int(did()) if callable(did) else id(device)
 
 
+def _row_ranges(start: int, count: int, width: int) -> list:
+    """`count` cores in row-major order from linear index `start`, as merged CoreRanges."""
+    out = []
+    y, x = divmod(start, width)
+    if count > 0 and x != 0:
+        take = min(count, width - x)
+        out.append(ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x + take - 1, y)))
+        count -= take
+        y += 1
+    if count > 0:
+        full, count = divmod(count, width)
+        if full:
+            out.append(ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(width - 1, y + full - 1)))
+            y += full
+        if count:
+            out.append(ttnn.CoreRange(ttnn.CoreCoord(0, y), ttnn.CoreCoord(count - 1, y)))
+    return out
+
+
 def _split(device, num_groups: int):
     grid = device.compute_with_storage_grid_size()
-    return core_split.split_work_to_cores(grid, num_groups)
+    w, h = int(grid.x), int(grid.y)
+    num_cores, n1, w1, w2 = core_split.units_per_core(num_groups, w * h)
+    crs = ttnn.CoreRangeSet
+    return (
+        num_cores,
+        crs(_row_ranges(0, num_cores, w)),
+        crs(_row_ranges(0, n1, w)),
+        crs(_row_ranges(n1, num_cores - n1, w)),
+        w1,
+        w2,
+    )
+
+
+def _iter_cores(cg1, work1: int, cg2, work2: int):
+    for group, per_core in ((cg1, work1), (cg2, work2)):
+        for cr in group.ranges():
+            for cy in range(cr.start.y, cr.end.y + 1):
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    yield cx, cy, per_core
 
 
 def _cb(idx: int, depth: int, dtype, core_grid):
@@ -210,28 +247,25 @@ def _build_gated_move(xw, out, device, reader_ct, writer_ct, has_mask: bool):
 
     P_CB, G_CB, SIG_CB, MASK_CB, MSCRATCH_CB, OUT_CB, STAGE_CB = 0, 1, 2, 3, 4, 16, 24
     cbs = [
-        _cb(P_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
-        _cb(G_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
+        _cb(P_CB, GRAN, ttnn.bfloat16, core_grid),
+        _cb(G_CB, GRAN, ttnn.bfloat16, core_grid),
         _cb(SIG_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
         _cb(OUT_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
         _cb(STAGE_CB, 8, ttnn.bfloat16, core_grid),
     ]
     if has_mask:
         cbs += [
-            _cb(MASK_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
+            _cb(MASK_CB, GRAN, ttnn.bfloat16, core_grid),
             _cb(MSCRATCH_CB, 1, ttnn.bfloat16, core_grid),
         ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     block = 0
-    for group, per_core in ((cg1, work1), (cg2, work2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    first, stride, hi, lo = _walk_blocked(block, per_core)
-                    reader_rt[cx][cy] = [first, per_core, Nt, Ct, Ctw, stride, hi, lo]
-                    compute_rt[cx][cy] = [per_core * GROUP_TILES]
-                    writer_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
-                    block += per_core
+    for cx, cy, per_core in _iter_cores(cg1, work1, cg2, work2):
+        first, stride, hi, lo = _walk_blocked(block, per_core)
+        reader_rt[cx][cy] = [first, per_core, Nt, Ct, Ctw, stride, hi, lo]
+        compute_rt[cx][cy] = [per_core * GROUP_TILES]
+        writer_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
+        block += per_core
     assert block == num_groups
 
     reader = ttnn.KernelDescriptor(
@@ -309,33 +343,39 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
     num_groups = B * Nt * Nt * Ct
     _, core_grid, cg1, cg2, work1, work2 = _split(device, num_groups)
 
-    IN_CB, P_CB, G_CB, MASK_CB, MSCRATCH_CB, ONES_CB, DP_CB, DG_CB, STAGE_CB = (
-        0, 1, 2, 3, 4, 5, 16, 17, 24
+    IN_CB, P_CB, G_CB, MASK_CB, MSCRATCH_CB, ONES_CB, T0_CB, T1_CB, T2_CB, DP_CB, DG_CB, STAGE_CB = (
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 24
     )
+    in_depth = 16
     cbs = [
-        _cb(IN_CB, 8, da.dtype, core_grid),
+        _cb(IN_CB, in_depth, da.dtype, core_grid),
         _cb(STAGE_CB, GROUP_TILES, da.dtype, core_grid),
-        _cb(P_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
-        _cb(G_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
-        _cb(DP_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
-        _cb(DG_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
+        _cb(P_CB, in_depth, ttnn.bfloat16, core_grid),
+        _cb(G_CB, in_depth, ttnn.bfloat16, core_grid),
+        _cb(DP_CB, GROUP_TILES, ttnn.bfloat16, core_grid),
+        _cb(DG_CB, GROUP_TILES, ttnn.bfloat16, core_grid),
     ]
+    if da.dtype == ttnn.bfloat16:
+        cbs += [
+            _cb(ONES_CB, 1, ttnn.bfloat16, core_grid),
+            _cb(T0_CB, 8, ttnn.bfloat16, core_grid),
+            _cb(T1_CB, 8, ttnn.bfloat16, core_grid),
+            _cb(T2_CB, 8, ttnn.bfloat16, core_grid),
+        ]
+    elif has_mask:
+        cbs.append(_cb(ONES_CB, 1, ttnn.bfloat16, core_grid))
     if has_mask:
         cbs += [
-            _cb(MASK_CB, 8, ttnn.bfloat16, core_grid),
+            _cb(MASK_CB, in_depth, ttnn.bfloat16, core_grid),
             _cb(MSCRATCH_CB, 1, ttnn.bfloat16, core_grid),
-            _cb(ONES_CB, 1, ttnn.bfloat16, core_grid),
         ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     block = 0
-    for group, per_core in ((cg1, work1), (cg2, work2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    reader_rt[cx][cy] = [block, per_core, Nt, Ct, Ctw]
-                    compute_rt[cx][cy] = [per_core * GROUP_TILES]
-                    writer_rt[cx][cy] = [block, per_core, Nt, Ct, Ctw]
-                    block += per_core
+    for cx, cy, per_core in _iter_cores(cg1, work1, cg2, work2):
+        reader_rt[cx][cy] = [block, per_core, Nt, Ct, Ctw]
+        compute_rt[cx][cy] = [per_core * GROUP_TILES]
+        writer_rt[cx][cy] = [block, per_core, Nt, Ct, Ctw]
+        block += per_core
     assert block == num_groups
 
     reader = ttnn.KernelDescriptor(
@@ -365,11 +405,13 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
             IN_CB, P_CB, G_CB, DP_CB, DG_CB,
             1 if da.dtype == ttnn.float32 else 0,
             1 if has_mask else 0, MASK_CB, ONES_CB,
+            T0_CB, T1_CB, T2_CB,
         ],
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest_acc_en=True,
+            dst_full_sync_en=(da.dtype != ttnn.float32),
         ),
     )
     return {"kernels": [reader, writer, compute], "cbs": cbs}
@@ -439,15 +481,12 @@ def _build_move_back(x, out, device, reader_ct, writer_ct, split_noc: bool):
     ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     block = 0
-    for group, per_core in ((cg1, work1), (cg2, work2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    first, stride, hi, lo = _walk_blocked(block, per_core)
-                    reader_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
-                    compute_rt[cx][cy] = [per_core * GROUP_TILES]
-                    writer_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
-                    block += per_core
+    for cx, cy, per_core in _iter_cores(cg1, work1, cg2, work2):
+        first, stride, hi, lo = _walk_blocked(block, per_core)
+        reader_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
+        compute_rt[cx][cy] = [per_core * GROUP_TILES]
+        writer_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
+        block += per_core
     assert block == num_groups
 
     defs = [("RPB_SPLIT", "1")] if split_noc else []
@@ -539,15 +578,12 @@ def _build_move_fwd(x, out, device, reader_ct, writer_ct):
     ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     block = 0
-    for group, per_core in ((cg1, work1), (cg2, work2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    first, stride, hi, lo = _walk_blocked(block, per_core)
-                    reader_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
-                    compute_rt[cx][cy] = [per_core * GROUP_TILES]
-                    writer_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
-                    block += per_core
+    for cx, cy, per_core in _iter_cores(cg1, work1, cg2, work2):
+        first, stride, hi, lo = _walk_blocked(block, per_core)
+        reader_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
+        compute_rt[cx][cy] = [per_core * GROUP_TILES]
+        writer_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
+        block += per_core
     assert block == num_groups
 
     reader = ttnn.KernelDescriptor(
@@ -662,23 +698,19 @@ def _build_out_gate(p_out, xw, out, device, reader_ct, writer_ct):
     total_tiles = B * H * (W // TILE) * Ct
     _, core_grid, cg1, cg2, work1, work2 = _split(device, total_tiles)
 
-    P_CB, G_CB, SIG_CB, OUT_CB = 0, 1, 2, 16
+    P_CB, G_CB, OUT_CB = 0, 1, 16
     cbs = [
-        _cb(P_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
-        _cb(G_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
-        _cb(SIG_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
-        _cb(OUT_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
+        _cb(P_CB, 16, ttnn.bfloat16, core_grid),
+        _cb(G_CB, 16, ttnn.bfloat16, core_grid),
+        _cb(OUT_CB, 16, ttnn.bfloat16, core_grid),
     ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     tile_off = 0
-    for group, per_core in ((cg1, work1), (cg2, work2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    reader_rt[cx][cy] = [tile_off, per_core, Ct, Ctw]
-                    compute_rt[cx][cy] = [per_core]
-                    writer_rt[cx][cy] = [tile_off, per_core]
-                    tile_off += per_core
+    for cx, cy, per_core in _iter_cores(cg1, work1, cg2, work2):
+        reader_rt[cx][cy] = [tile_off, per_core]
+        compute_rt[cx][cy] = [per_core]
+        writer_rt[cx][cy] = [tile_off, per_core, Ct, Ctw]
+        tile_off += per_core
     assert tile_off == total_tiles
 
     reader = ttnn.KernelDescriptor(
@@ -687,7 +719,7 @@ def _build_out_gate(p_out, xw, out, device, reader_ct, writer_ct):
         core_ranges=core_grid,
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
-        common_runtime_args=[0, 0, 0],
+        common_runtime_args=[0],
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -696,14 +728,14 @@ def _build_out_gate(p_out, xw, out, device, reader_ct, writer_ct):
         core_ranges=core_grid,
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
-        common_runtime_args=[0],
+        common_runtime_args=[0, 0, 0],
         config=ttnn.WriterConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_out_gate.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
-        compile_time_args=[P_CB, G_CB, SIG_CB, OUT_CB, GRAN],
+        compile_time_args=[P_CB, G_CB, OUT_CB, GRAN],
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -720,10 +752,10 @@ def trimul_out_gate(p_out, xw, g_off: int):
     out = ttnn.allocate_tensor_on_device(
         p_out.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
     )
-    reader_ct = []
-    for t in (p_out, xw):
-        reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    writer_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    reader_ct = list(ttnn.TensorAccessorArgs(p_out).get_compile_time_args())
+    writer_ct = []
+    for t in (out, xw):
+        writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
     key = (_dev_key(device), tuple(int(d) for d in p_out.shape), int(xw.shape[3]),
            g.x, g.y, tuple(reader_ct), tuple(writer_ct))
@@ -731,8 +763,8 @@ def trimul_out_gate(p_out, xw, g_off: int):
     if entry is None:
         entry = _CACHE_OUT_GATE_FWD[key] = _build_out_gate(p_out, xw, out, device, reader_ct, writer_ct)
     reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [p_out.buffer_address(), xw.buffer_address(), g_off // TILE]
-    writer.common_runtime_args = [out.buffer_address()]
+    reader.common_runtime_args = [p_out.buffer_address()]
+    writer.common_runtime_args = [out.buffer_address(), xw.buffer_address(), g_off // TILE]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
     STATS["out_gate_fwd"][0] += 1
     ttnn.generic_op([p_out, xw, out], pd)
@@ -756,14 +788,11 @@ def _build_out_gate_bw(d, p_out, xw, dp, dg, device, reader_ct, writer_ct, packe
     ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     tile_off = 0
-    for group, per_core in ((cg1, work1), (cg2, work2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    reader_rt[cx][cy] = [tile_off, per_core, Ct, Ctw]
-                    compute_rt[cx][cy] = [per_core]
-                    writer_rt[cx][cy] = [tile_off, per_core, Ct, Ctw_out]
-                    tile_off += per_core
+    for cx, cy, per_core in _iter_cores(cg1, work1, cg2, work2):
+        reader_rt[cx][cy] = [tile_off, per_core, Ct, Ctw]
+        compute_rt[cx][cy] = [per_core]
+        writer_rt[cx][cy] = [tile_off, per_core, Ct, Ctw_out]
+        tile_off += per_core
     assert tile_off == total_tiles
 
     reader = ttnn.KernelDescriptor(
@@ -872,13 +901,10 @@ def _build_pack_w(p_in, g_in, g_out, out, device, reader_ct, writer_ct, bank_spl
     cbs = [_cb(0, 8, p_in.dtype, core_grid)]
     rr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     off = 0
-    for group, per in ((cg1, work1), (cg2, work2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rr[cx][cy] = [off, per, Ht, Czt, bank_split]
-                    wr[cx][cy] = [off, per]
-                    off += per
+    for cx, cy, per in _iter_cores(cg1, work1, cg2, work2):
+        rr[cx][cy] = [off, per, Ht, Czt, bank_split]
+        wr[cx][cy] = [off, per]
+        off += per
     assert off == total_tiles
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_pack_in_proj_w.cpp"),
@@ -938,13 +964,10 @@ def _build_unpack_dw(db, dp_in, dg_in, dg_out, device, reader_ct, writer_ct, ban
     cbs = [_cb(0, 8, db.dtype, core_grid)]
     rr, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     off = 0
-    for group, per in ((cg1, work1), (cg2, work2)):
-        for cr in group.ranges():
-            for cx in range(cr.start.x, cr.end.x + 1):
-                for cy in range(cr.start.y, cr.end.y + 1):
-                    rr[cx][cy] = [off, per]
-                    wr[cx][cy] = [off, per, Ht, Czt, bank_split]
-                    off += per
+    for cx, cy, per in _iter_cores(cg1, work1, cg2, work2):
+        rr[cx][cy] = [off, per]
+        wr[cx][cy] = [off, per, Ht, Czt, bank_split]
+        off += per
     assert off == total_tiles
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_unpack_in_proj_dw.cpp"),
@@ -1124,14 +1147,11 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
     _, mean_fix, _, _ = _ln_scaler_bits(C, eps)
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first = 0
-    for group, per in ((cg1, work1), (cg2, work2)):
-        for rng in group.ranges():
-            for cx in range(rng.start.x, rng.end.x + 1):
-                for cy in range(rng.start.y, rng.end.y + 1):
-                    rr[cx][cy] = [first, per]
-                    wr[cx][cy] = [first, per]
-                    cr[cx][cy] = [per * 16]
-                    first += per
+    for cx, cy, per in _iter_cores(cg1, work1, cg2, work2):
+        rr[cx][cy] = [first, per]
+        wr[cx][cy] = [first, per]
+        cr[cx][cy] = [per * 16]
+        first += per
     assert first == units
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_back_ln.cpp"),
@@ -1184,7 +1204,9 @@ def trimul_back_ln(x, gamma, beta, eps: float = 1e-5, memory_config=None):
     key = (_dev_key(device), B, C, N, float(eps), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN.get(key)
     if entry is None:
-        entry = _CACHE_BACK_LN[key] = _build_back_ln(x, gamma, beta, out, eps, device, reader_ct, writer_ct)
+        entry = _CACHE_BACK_LN[key] = _build_back_ln(
+            x, gamma, beta, out, eps, device, reader_ct, writer_ct
+        )
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = [x.buffer_address(), gamma.buffer_address(), beta.buffer_address()]
     writer.common_runtime_args = [out.buffer_address()]
@@ -1194,14 +1216,14 @@ def trimul_back_ln(x, gamma, beta, eps: float = 1e-5, memory_config=None):
     return out
 
 
-def _build_back_ln_bw(dy, x, gamma, out, parts, eps: float, device, reader_ct, writer_ct, do_w: bool):
+def _build_back_ln_bw(dy, x, gamma, out, part_both, eps: float, device, reader_ct, writer_ct, do_w: bool):
     B, C, N, _ = (int(d) for d in x.shape)
     Nt, Ct = N // TILE, C // TILE
     units = B * Nt * Nt * 2
     _, core_grid, cg1, cg2, work1, work2 = _split(device, units)
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     stage_x_bytes = C * 1024
-    out_mult = 2 if Ct <= 4 else 1
+    out_mult = 2 if Ct <= 8 else 1
     cbs = [
         _cb(0, 2 * Ct, bf16, core_grid),
         _cb(1, 2 * Ct, bf16, core_grid),
@@ -1214,10 +1236,9 @@ def _build_back_ln_bw(dy, x, gamma, out, parts, eps: float, device, reader_ct, w
         _cb(8, 1, f32, core_grid),
         _cb(9, 1, f32, core_grid),
         _cb(10, Ct, f32, core_grid),
-        _cb(11, Ct, f32, core_grid),
+        _cb(11, 1, f32, core_grid),
         _cb(12, 1, f32, core_grid),
         _cb(13, 1, f32, core_grid),
-        _cb(14, Ct, f32, core_grid),
         _cb(15, Ct, bf16, core_grid),
         _cb(16, out_mult * 16 * Ct, bf16, core_grid),
         _cb_paged(24, 1, bf16, core_grid, stage_x_bytes),
@@ -1227,22 +1248,19 @@ def _build_back_ln_bw(dy, x, gamma, out, parts, eps: float, device, reader_ct, w
         cbs += [
             _cb(17, 2 * Ct, f32, core_grid),
             _cb(18, 2 * Ct, f32, core_grid),
-            _cb(20, 2 * Ct, f32, core_grid),
+            _cb(20, Ct, f32, core_grid),
         ]
     _, mean_fix, p2_bits, _ = _ln_scaler_bits(C, eps)
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first, core = 0, 0
-    for group, per in ((cg1, work1), (cg2, work2)):
-        for rng in group.ranges():
-            for cx in range(rng.start.x, rng.end.x + 1):
-                for cy in range(rng.start.y, rng.end.y + 1):
-                    rr[cx][cy] = [first, per]
-                    wr[cx][cy] = [first, per, core]
-                    cr[cx][cy] = [per * 16]
-                    first += per
-                    core += 1
+    for cx, cy, per in _iter_cores(cg1, work1, cg2, work2):
+        rr[cx][cy] = [first, per]
+        wr[cx][cy] = [first, per, core]
+        cr[cx][cy] = [per * 16]
+        first += per
+        core += 1
     assert first == units
-    assert not do_w or int(parts[0].shape[0]) == core
+    assert not do_w or int(part_both.shape[0]) == core
 
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -1267,7 +1285,7 @@ def _build_back_ln_bw(dy, x, gamma, out, parts, eps: float, device, reader_ct, w
         core_ranges=core_grid,
         compile_time_args=writer_ct,
         runtime_args=wr,
-        common_runtime_args=[0, 0, 0],
+        common_runtime_args=[0, 0],
         config=ttnn.WriterConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
@@ -1291,43 +1309,43 @@ def trimul_back_ln_bw(dy, x, gamma, eps: float = 1e-5, do_weights: bool = True):
     )
     units = B * Nt * Nt * 2
     n_cores = _split(device, units)[0]
-    parts = ([ttnn.allocate_tensor_on_device(
-        ttnn.Shape([n_cores, 1, C]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
-    ) for _ in range(2)] if do_weights else [])
+    part_both = (ttnn.allocate_tensor_on_device(
+        ttnn.Shape([n_cores, 1, 2 * C]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    ) if do_weights else None)
     scaler, _, _, eps_bits = _ln_scaler_bits(C, eps)
     reader_ct = [Nt, Ct, scaler, eps_bits]
     for t in (x, dy, gamma):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     writer_ct = [Nt, Ct, 1 if do_weights else 0]
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-    writer_ct.extend(ttnn.TensorAccessorArgs(parts[0] if do_weights else out).get_compile_time_args())
+    writer_ct.extend(ttnn.TensorAccessorArgs(part_both if do_weights else out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
     key = (_dev_key(device), B, C, N, float(eps), bool(do_weights), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN_BW.get(key)
     if entry is None:
         entry = _CACHE_BACK_LN_BW[key] = _build_back_ln_bw(
-            dy, x, gamma, out, parts, eps, device, reader_ct, writer_ct, do_weights
+            dy, x, gamma, out, part_both, eps, device, reader_ct, writer_ct, do_weights
         )
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = [x.buffer_address(), dy.buffer_address(), gamma.buffer_address()]
     writer.common_runtime_args = [
         out.buffer_address(),
-        parts[0].buffer_address() if do_weights else 0,
-        parts[1].buffer_address() if do_weights else 0,
+        part_both.buffer_address() if do_weights else 0,
     ]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
     STATS["back_ln_bw"][0] += 1
-    ttnn.generic_op([x, dy, gamma, out] + parts, pd)
+    ttnn.generic_op([x, dy, gamma, out] + ([part_both] if do_weights else []), pd)
     if not do_weights:
         return out, None, None
     from . import lead_sum as _ls
-    red = []
-    for t in parts:
-        if n_cores == 1:
-            red.append(ttnn.reshape(t, [1, C]))
-        else:
-            s = _ls.lead_sum(t)
-            ttnn.deallocate(t)
-            red.append(ttnn.reshape(s, [1, C]))
-    return out, red[0], red[1]
+    if n_cores == 1:
+        s = ttnn.reshape(part_both, [1, 2 * C])
+    else:
+        s_raw = _ls.lead_sum(part_both)
+        ttnn.deallocate(part_both)
+        s = ttnn.reshape(s_raw, [1, 2 * C])
+    dg = ttnn.slice(s, [0, 0], [1, C])
+    db = ttnn.slice(s, [0, C], [1, 2 * C])
+    ttnn.deallocate(s)
+    return out, dg, db
 

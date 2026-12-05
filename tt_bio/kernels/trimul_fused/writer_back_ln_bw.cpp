@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Batched TriangleMultiplication fused (out_norm_bw + move_fwd) writer (P=2, R=16 rows/unit).
-// Waits for R * Ct tiles of dx^T in cb_out, L1-gathers into C half-tiles (1 KB each, 8-slot
-// ping-pong ring) and writes contiguously to dab [B, C, N, N] at byte offset part * 1024.
-// At exit, writes per-core fp32 dgamma & dbeta partials if DO_W=1.
+// Waits for R * Ct tiles of dx^T in double-buffered cb_out, L1-gathers into C half-tiles (1 KB
+// each, 8-slot ping-pong ring) and writes contiguously to dab [B, C, N, N] at offset part * 1024.
+// At exit, writes packed per-core fp32 [dgamma | dbeta] partials into [n_cores, 1, 2*C] if DO_W=1.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -96,23 +96,23 @@ void kernel_main() {
     if constexpr (DO_W) {
         constexpr auto p_args = TensorAccessorArgs<d_args.next_compile_time_args_offset()>();
         const uint32_t core = get_arg_val<uint32_t>(2);
-        const auto sgn = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1));
-        const auto sb = TensorAccessor(p_args, get_common_arg_val<uint32_t>(2));
+        const auto sp = TensorAccessor(p_args, get_common_arg_val<uint32_t>(1));
         const uint32_t ta = get_tile_size(cb_wo_gn);
+        const uint32_t row_base = core * 2 * Ct;
         if (num_units > 0) {
             cb_wait_front(cb_wo_gn, Ct);
             uint32_t ra = get_read_ptr(cb_wo_gn);
             for (uint32_t j = 0; j < Ct; ++j) {
-                noc_async_write(ra, sgn.get_noc_addr(core * Ct + j), ta);
+                noc_async_write(ra, sp.get_noc_addr(row_base + j), ta);
                 ra += ta;
             }
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             cb_pop_front(cb_wo_gn, Ct);
 
             cb_wait_front(cb_wo_gn, Ct);
             uint32_t rb = get_read_ptr(cb_wo_gn);
             for (uint32_t j = 0; j < Ct; ++j) {
-                noc_async_write(rb, sb.get_noc_addr(core * Ct + j), ta);
+                noc_async_write(rb, sp.get_noc_addr(row_base + Ct + j), ta);
                 rb += ta;
             }
             noc_async_write_barrier();
