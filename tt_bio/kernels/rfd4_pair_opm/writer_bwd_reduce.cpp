@@ -5,7 +5,7 @@
 // rfd4_pair_opm backward Stage 2 writer:
 // Writes finished dpi (cb_dpi_out=16) and/or dpj (cb_dpj_out=17) tiles to [B, N, C] TILE DRAM.
 // Common runtime args: [dpi_addr, dpj_addr].
-// Per-core runtime args: [num_tiles, (tid, c_start, c_count) x num_tiles].
+// Per-core runtime args: [cid, num_tiles, (tid, c_start, c_count) x num_tiles].
 #ifndef DO_PI
 #define DO_PI 1
 #endif
@@ -28,10 +28,10 @@ void kernel_main() {
     constexpr uint32_t cb_dpj_out = 17;
 #endif
 
-    const uint32_t num_tiles = get_arg_val<uint32_t>(0);
+    const uint32_t num_tiles = get_arg_val<uint32_t>(1);
 
     for (uint32_t idx = 0; idx < num_tiles; ++idx) {
-        const uint32_t tid = get_arg_val<uint32_t>(1 + idx * 3);
+        const uint32_t tid = get_arg_val<uint32_t>(2 + idx * 3);
 #if DO_PI
         cb_wait_front(cb_dpi_out, 1);
         noc_async_write_page(tid, sdpi, get_read_ptr(cb_dpi_out));
