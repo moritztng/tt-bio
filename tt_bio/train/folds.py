@@ -636,12 +636,51 @@ def _pow2_chunks(seq: list) -> list[list]:
     return out
 
 
-def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False) -> list:
+def _transpose_grad_f32(t, mode: str = "direct"):
+    """Transpose last 2 dims of a float32 gradient TILE tensor in ``DeviceFolds.tape_backward``.
+
+    ``mode='direct'`` uses ``ttnn.transpose`` (1 op, 10x faster than 3-part split; TF32 10-bit
+    mantissa, ~8x tighter than the bf16 activations that produced the gradient).
+    ``mode='2part'`` uses 2-part bf16 split (15-bit mantissa, ~3e-5 abs error).
+    ``mode='3part'`` uses bit-exact 3-part ``transpose_exact_f32``.
+    """
+    import ttnn
+    from .device_optim import _clone_exact_f32, transpose_exact_f32
+
+    if len(t.shape) < 2:
+        return _clone_exact_f32(t)
+    if mode == "direct":
+        return ttnn.transpose(t, -2, -1)
+    if mode == "2part":
+        bf16, f32 = ttnn.bfloat16, ttnn.float32
+        hi = ttnn.typecast(t, bf16)
+        hi_f = ttnn.typecast(hi, f32)
+        rem = ttnn.subtract(t, hi_f)
+        ttnn.deallocate(hi_f)
+        lo = ttnn.typecast(rem, bf16)
+        ttnn.deallocate(rem)
+        hi_t = ttnn.transpose(hi, -2, -1)
+        ttnn.deallocate(hi)
+        lo_t = ttnn.transpose(lo, -2, -1)
+        ttnn.deallocate(lo)
+        hi_tf = ttnn.typecast(hi_t, f32)
+        ttnn.deallocate(hi_t)
+        lo_tf = ttnn.typecast(lo_t, f32)
+        ttnn.deallocate(lo_t)
+        out = ttnn.add(hi_tf, lo_tf)
+        ttnn.deallocate(hi_tf)
+        ttnn.deallocate(lo_tf)
+        return out
+    return transpose_exact_f32(t)
+
+
+def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False, grad_mode: str | None = None) -> list:
     """Batch-transpose same-shape 2-D float32 TILE tensors ``[(M, N), ...] -> [(N, M), ...]``.
 
     When ``fast_dtype`` is ``bfloat16`` or ``bfloat8_b``, casts to ``bfloat16`` before a single
     batched ``ttnn.transpose`` (0.0 bit-exact to fp32 transpose + cast, 5x faster). Otherwise
-    runs one batched 3-part bit-exact ``transpose_exact_f32``.
+    runs one batched 3-part bit-exact ``transpose_exact_f32`` (or ``_transpose_grad_f32`` when
+    ``grad_mode`` is set for gradient-only backward paths).
     """
     import ttnn
     from .device_optim import _concat_dim0_exact_f32, _safe_dealloc, transpose_exact_f32
@@ -651,11 +690,11 @@ def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False) ->
     if pow2 and len(xs) > 1:
         out_p: list = []
         for chunk in _pow2_chunks(xs):
-            out_p.extend(_dev_batch_transpose_2d(chunk, fast_dtype=fast_dtype, pow2=False))
+            out_p.extend(_dev_batch_transpose_2d(chunk, fast_dtype=fast_dtype, pow2=False, grad_mode=grad_mode))
         return out_p
     m, n = int(xs[0].shape[0]), int(xs[0].shape[1])
     k = len(xs)
-    if k == 1 or (m % 32 != 0) or (n % 32 != 0):
+    if k == 1 or ((m % 32 != 0) and (n % 32 != 0)):
         out_single = []
         for x in xs:
             if fast_dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
@@ -668,6 +707,8 @@ def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False) ->
                     out_single.append(x8)
                 else:
                     out_single.append(xt)
+            elif grad_mode is not None:
+                out_single.append(_transpose_grad_f32(x, grad_mode))
             else:
                 out_single.append(_dev_transpose_2d(x))
         return out_single
@@ -686,6 +727,9 @@ def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False) ->
             s8 = ttnn.typecast(st, ttnn.bfloat8_b)
             ttnn.deallocate(st)
             st = s8
+    elif grad_mode is not None:
+        st = _transpose_grad_f32(stacked, grad_mode)
+        ttnn.deallocate(stacked)
     else:
         st = transpose_exact_f32(stacked)
         ttnn.deallocate(stacked)
@@ -1448,9 +1492,11 @@ class DeviceFolds:
         Consumes and frees every taped ``leaf.grad``. Returns ``(dev_grads, idle_handles)``
         where ``dev_grads`` maps upstream leaf name -> fp32 ``ttnn.Tensor`` on card.
         """
+        import os
         import ttnn
         from .. import autograd as ag
         from .device_optim import _concat_dim0_exact_f32, _safe_dealloc
+        gmode = os.environ.get("TT_BIO_FOLDS_BWD_TRANSPOSE", "direct")
 
         grads: dict[int, object] = {}
         idle: list = []
@@ -1514,19 +1560,34 @@ class DeviceFolds:
                 flevels.setdefault(lv, []).append(nid)
             for lv in sorted(flevels):
                 t_grp: dict[tuple, list[int]] = {}
+                v_col_grp: dict[int, list[int]] = {}
                 m_nids: list[int] = []
                 o_nids: list[int] = []
                 for nid in flevels[lv]:
                     nd = self.nodes[nid]
                     if nd.op == "t" and len(nd.shape) == 2:
                         t_grp.setdefault(self.nodes[nd.inputs[0]].shape, []).append(nid)
+                    elif (nd.op == "view" and len(nd.shape) == 2 and nd.shape[1] == 1
+                          and nd.shape[0] % 32 == 0 and self.nodes[nd.inputs[0]].shape == (nd.shape[0],)):
+                        v_col_grp.setdefault(nd.shape[0], []).append(nid)
                     elif nd.op == "mul":
                         m_nids.append(nid)
                     else:
                         o_nids.append(nid)
                 for _shp, nids in t_grp.items():
                     xs = [fvals[self.nodes[nid].inputs[0]] for nid in nids]
-                    for nid, out_t in zip(nids, _dev_batch_transpose_2d(xs, pow2=True)):
+                    for nid, out_t in zip(nids, _dev_batch_transpose_2d(xs, pow2=True, grad_mode=gmode)):
+                        fvals[nid] = out_t
+                        owned_fval.add(nid)
+                for m_dim, nids in v_col_grp.items():
+                    if len(nids) < 2:
+                        o_nids.extend(nids)
+                        continue
+                    rows = [ttnn.reshape(fvals[self.nodes[nid].inputs[0]], [1, m_dim]) for nid in nids]
+                    cols = _dev_batch_transpose_2d(rows, pow2=True, grad_mode=gmode)
+                    for r, nid in zip(rows, nids):
+                        _safe_dealloc(r, keep=fvals[self.nodes[nid].inputs[0]])
+                    for nid, out_t in zip(nids, cols):
                         fvals[nid] = out_t
                         owned_fval.add(nid)
                 if m_nids:
@@ -1585,6 +1646,8 @@ class DeviceFolds:
         for rlv in sorted(rlevels):
             t_batch: dict[tuple, list[tuple[int, object]]] = {}
             mul_batch: dict[tuple, list[tuple[int, int, int, tuple, object]]] = {}
+            mul_batch_col: dict[tuple, list[tuple[int, int, int, object]]] = {}
+            view_col_batch: dict[int, list[tuple[int, object]]] = {}
             others: list[tuple[int, object]] = []
 
             for nid in rlevels[rlv]:
@@ -1597,6 +1660,9 @@ class DeviceFolds:
                     grads[nid] = g
                 elif op == "t" and len(node.shape) == 2:
                     t_batch.setdefault(node.shape, []).append((nid, g))
+                elif (op == "view" and len(node.shape) == 2 and node.shape[1] == 1
+                      and node.shape[0] % 32 == 0 and self.nodes[node.inputs[0]].shape == (node.shape[0],)):
+                    view_col_batch.setdefault(node.shape[0], []).append((nid, g))
                 elif op == "mul" and len(node.shape) == 2 and node.shape[0] % 32 == 0 and node.shape[1] % 32 == 0:
                     aid, bid = node.inputs
                     ash, bsh = self.nodes[aid].shape, self.nodes[bid].shape
@@ -1607,16 +1673,39 @@ class DeviceFolds:
                         mul_batch.setdefault((m, n), []).append((nid, bid, aid, ash, g))
                     else:
                         others.append((nid, g))
+                elif op == "mul" and len(node.shape) == 2 and node.shape[0] % 32 == 0 and node.shape[1] % 32 != 0:
+                    aid, bid = node.inputs
+                    ash, bsh = self.nodes[aid].shape, self.nodes[bid].shape
+                    m, n = node.shape
+                    if ash == (m, n) and bsh == (m, 1):
+                        mul_batch_col.setdefault((m, n), []).append((nid, aid, bid, g))
+                    elif bsh == (m, n) and ash == (m, 1):
+                        mul_batch_col.setdefault((m, n), []).append((nid, bid, aid, g))
+                    else:
+                        others.append((nid, g))
                 else:
                     others.append((nid, g))
 
             # 1. Batched exact 2-D transposes at this reverse level (pow2 chunks avoid mid-run JIT spikes).
             for _shp, items in t_batch.items():
                 gs = [g for _, g in items]
-                dts = _dev_batch_transpose_2d(gs, pow2=True)
+                dts = _dev_batch_transpose_2d(gs, pow2=True, grad_mode=gmode)
                 for (nid, g), dt in zip(items, dts):
                     ttnn.deallocate(g)
                     add_grad(self.nodes[nid].inputs[0], dt)
+
+            # 1b. Batched (M, 1) -> (M,) view VJPs (e.g. 14x (384, 1) -> (384,) pair-bias norm gains).
+            for m_dim, items in view_col_batch.items():
+                if len(items) < 2:
+                    others.extend(items)
+                    continue
+                gs = [g for _, g in items]
+                rows = _dev_batch_transpose_2d(gs, pow2=True, grad_mode=gmode)
+                for (nid, g), row in zip(items, rows):
+                    ttnn.deallocate(g)
+                    vec = ttnn.reshape(row, [m_dim])
+                    _safe_dealloc(row, keep=vec)
+                    add_grad(self.nodes[nid].inputs[0], vec)
 
             # 2. Batched 2-D (M, N) * (N,)/(1, N) mul VJPs (e.g. 56x (768, 256) AdaLN gain folds).
             for (m, n), items in mul_batch.items():
@@ -1660,6 +1749,65 @@ class DeviceFolds:
                 ttnn.deallocate(df_b)
                 ttnn.deallocate(dv_b)
 
+            # 2b. Batched 2-D (M, N) * (M, 1) mul VJPs with M%32==0, N%32!=0 (e.g. 14x (384, 12) * (384, 1)).
+            for (m, n), all_items in mul_batch_col.items():
+                if len(all_items) < 2:
+                    for nid, _, _, g in all_items:
+                        others.append((nid, g))
+                    continue
+                for chunk in _pow2_chunks(all_items):
+                    if len(chunk) == 1:
+                        nid, _, _, g = chunk[0]
+                        others.append((nid, g))
+                        continue
+                    k = len(chunk)
+                    g_vs, f_vs, v_vs = [], [], []
+                    for _nid, fid, vid, g in chunk:
+                        g_vs.append(ttnn.reshape(g, [1, m, n]))
+                        f_vs.append(ttnn.reshape(fvals[fid], [1, m, n]))
+                        v_vs.append(ttnn.reshape(fvals[vid], [1, m, 1]))
+                    g_b = _concat_dim0_exact_f32(g_vs)
+                    f_b = _concat_dim0_exact_f32(f_vs)
+                    v_b = _concat_dim0_exact_f32(v_vs)
+                    for gv, fv, vv, (_nid, fid, vid, g) in zip(g_vs, f_vs, v_vs, chunk):
+                        _safe_dealloc(gv, keep=g)
+                        _safe_dealloc(fv, keep=fvals[fid])
+                        _safe_dealloc(vv, keep=fvals[vid])
+                        ttnn.deallocate(g)
+
+                    g_t = _transpose_grad_f32(g_b, gmode)
+                    ttnn.deallocate(g_b)
+                    f_t = _transpose_grad_f32(f_b, gmode)
+                    ttnn.deallocate(f_b)
+                    v_t = _transpose_grad_f32(v_b, gmode)
+                    ttnn.deallocate(v_b)
+
+                    df_t = ttnn.multiply(g_t, v_t)
+                    ttnn.deallocate(v_t)
+                    dv_full_t = ttnn.multiply(g_t, f_t)
+                    ttnn.deallocate(g_t)
+                    ttnn.deallocate(f_t)
+                    dv_t = _sum_dim1_batch3d_exact_f32(dv_full_t)  # [k, 1, m]
+                    ttnn.deallocate(dv_full_t)
+
+                    df_b = _transpose_grad_f32(df_t, gmode)
+                    ttnn.deallocate(df_t)
+                    dv_b = _transpose_grad_f32(dv_t, gmode)
+                    ttnn.deallocate(dv_t)
+
+                    for i, (_nid, fid, vid, _g) in enumerate(chunk):
+                        slf = ttnn.slice(df_b, [i, 0, 0], [i + 1, m, n])
+                        df_i = ttnn.reshape(slf, [m, n])
+                        _safe_dealloc(slf, keep=df_i)
+                        add_grad(fid, df_i)
+
+                        slv = ttnn.slice(dv_b, [i, 0, 0], [i + 1, m, 1])
+                        dv_i = ttnn.reshape(slv, [m, 1])
+                        _safe_dealloc(slv, keep=dv_i)
+                        add_grad(vid, dv_i)
+                    ttnn.deallocate(df_b)
+                    ttnn.deallocate(dv_b)
+
             # 3. Remaining ops at this level.
             for nid, g in others:
                 node = self.nodes[nid]
@@ -1670,7 +1818,7 @@ class DeviceFolds:
                     continue
 
                 if op == "t":
-                    dt = _dev_transpose_2d(g)
+                    dt = _transpose_grad_f32(g, gmode)
                     ttnn.deallocate(g)
                     add_grad(node.inputs[0], dt)
                     continue
