@@ -555,3 +555,83 @@ def test_adapt_batch_many_matches_adapt_batch_bit_exact(sample_ae_noise):
             assert torch.equal(b1["x_t"][mode], b2["x_t"][mode])
             assert torch.equal(b1["t"][mode], b2["t"][mode])
 
+
+def test_repeat_tree_k1_fast_path():
+    """_repeat_tree(..., k=1) returns a fresh dict with identical tensors and zero copy overhead."""
+    from tt_bio.train.rfd4_data import _repeat_tree
+
+    orig = {"padding_mask": torch.ones(1, 32, dtype=torch.bool), "x": torch.randn(1, 32, 3), "tag": "ex0"}
+    out = _repeat_tree(orig, 1)
+    assert out is not orig
+    assert out["padding_mask"].data_ptr() == orig["padding_mask"].data_ptr()
+    assert out["x"].data_ptr() == orig["x"].data_ptr()
+    out["extra"] = 123
+    assert "extra" not in orig
+
+
+def test_spmd_prefetcher_multi_step_ring_order_and_no_aliasing():
+    """SPMDPrefetcher with prefetch_depth=4 preserves strict FIFO order and non-aliasing ring slots."""
+    import time
+    from types import SimpleNamespace
+    from tt_bio.train.spmd_trace import SPMDPrefetcher
+
+    class _DummySubFactory:
+        total_dim = 4
+
+        def try_build_static_2d(self, b, pad_to):
+            k = int(b["padding_mask"].shape[0])
+            return torch.full((k, pad_to), float(b["step_val"]), dtype=torch.float32)
+
+        def build_static_template_into(self, b, out):
+            out.fill_(float(b["step_val"]))
+
+    dummy_glue = SimpleNamespace(
+        cond_factory=SimpleNamespace(linear_out=SimpleNamespace(weight=torch.zeros(4, 32))),
+        init_repr_factory=SimpleNamespace(linear_out=SimpleNamespace(weight=torch.zeros(4, 32))),
+    )
+    dummy_fs = SimpleNamespace(
+        glue=dummy_glue,
+        cf=_DummySubFactory(),
+        ir=_DummySubFactory(),
+        ensure_probed=lambda b: None,
+    )
+
+    pf = SPMDPrefetcher(dummy_fs, prefetch_depth=4)
+    try:
+        # 1) submit_raw / get_raw: strict FIFO sequential execution across 6 queued steps
+        order = []
+        for s in range(6):
+            def _make_prep(idx=s):
+                def _prep():
+                    order.append(idx)
+                    if idx == 4:
+                        time.sleep(0.02)
+                    return {"step": idx}
+                return _prep
+            pf.submit_raw(s, _make_prep())
+            # Duplicate submit for same step_idx is a no-op
+            pf.submit_raw(s, _make_prep())
+
+        results = [pf.get_raw(s, lambda: {"step": -1}) for s in range(6)]
+        assert [r["step"] for r in results] == [0, 1, 2, 3, 4, 5]
+        assert order == [0, 1, 2, 3, 4, 5]
+
+        # 2) submit_live / get_live: 4 steps queued simultaneously must not alias ir_static buffers
+        def _make_fetch(idx):
+            def _fetch(pool):
+                bt = {"padding_mask": torch.ones(1, 32, dtype=torch.bool), "step_val": idx + 1}
+                return [(f"ex_{idx}", bt, {"depth": 1}, {}, {})]
+            return _fetch
+
+        for s in range(4):
+            pf.submit_live(s, _make_fetch(s))
+        held = [pf.get_live(s, _make_fetch(s)) for s in range(4)]
+        assert len(pf._ir_bufs) == 6  # prefetch_depth + 2
+        ptrs = [pref.ir_static.data_ptr() for _, pref in held]
+        assert len(set(ptrs)) == 4
+        for s, (_, pref) in enumerate(held):
+            assert float(pref.ir_static[0, 0, 0]) == float(s + 1)
+    finally:
+        pf.close()
+
+

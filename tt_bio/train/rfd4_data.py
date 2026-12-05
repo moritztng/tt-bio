@@ -212,6 +212,8 @@ def _repeat_tree(obj: Any, k: int):
     """Repeat a leading-dim-1 batch dict ``k`` times along dim 0 for exploration candidates."""
     import torch
 
+    if k == 1:
+        return dict(obj) if isinstance(obj, Mapping) else obj
     if isinstance(obj, Mapping):
         return {key: _repeat_tree(val, k) for key, val in obj.items()}
     if torch.is_tensor(obj) and obj.ndim >= 1 and int(obj.shape[0]) == 1:
