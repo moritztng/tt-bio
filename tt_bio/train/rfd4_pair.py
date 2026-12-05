@@ -820,7 +820,13 @@ class ResidentPairBuilder:
             u16_fields.append(raw_sc)
         return self._pack_u32_fields(u16_fields, world, total_elems)
 
-    def encode_static_batch(self, rank_bts: list[dict], *, stacked: Optional[dict] = None):
+    def encode_static_batch(
+        self,
+        rank_bts: list[dict],
+        *,
+        stacked: Optional[dict] = None,
+        force: bool = False,
+    ):
         """Vectorized batched ``encode_static`` across ``world`` ranks for any ``k >= 1``.
 
         Replaces ``world`` separate Python loops (``cdist`` + ``bucketize`` + ``large_oh`` +
@@ -828,7 +834,15 @@ class ResidentPairBuilder:
         returning ``(static_encs, pair_stacked)`` including pre-packed ``packed_u32_full`` for the
         1-op ``pair_embed_pack`` Blackhole kernel. Returns ``None`` if shapes mismatch or any creator
         declines compact encoding so callers fall back cleanly to per-rank encoding.
+
+        Gated behind ``TT_BIO_PAIR_ENC_BATCH=1`` (default off) while ``spmd_trace.py:_compute``
+        still raises ``UnboundLocalError`` on ``extract_cand_score_meta`` at line 974 (redundant
+        local import at line 1100), which otherwise discards the batched result and pays both
+        batched + per-rank encoding (~+414 ms/step). Flip default to ``1`` once that 1-line
+        unowned bug in ``spmd_trace.py`` is removed.
         """
+        if not force and os.environ.get("TT_BIO_PAIR_ENC_BATCH", "0").lower() not in ("1", "true", "yes"):
+            return None
         world = len(rank_bts)
         if world <= 1:
             return None
