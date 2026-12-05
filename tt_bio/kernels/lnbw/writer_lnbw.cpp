@@ -29,22 +29,19 @@ void kernel_main() {
         if (num_rows > 0) {
             cb_wait_front(cb_wo_gn, Wt);
             uint32_t ra = get_read_ptr(cb_wo_gn);
+            for (uint32_t j = 0; j < Wt; ++j) {
+                noc_async_write(ra, sgn.get_noc_addr(core * Wt + j), ta);
+                ra += ta;
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_wo_gn, Wt);
             if constexpr (DO_BETA) {
                 const auto sb = TensorAccessor(p_args, get_common_arg_val<uint32_t>(2));
-                cb_wait_front(cb_wo_b, Wt);
-                uint32_t rb = get_read_ptr(cb_wo_b);
+                cb_wait_front(cb_wo_gn, Wt);
+                uint32_t rb = get_read_ptr(cb_wo_gn);
                 for (uint32_t j = 0; j < Wt; ++j) {
-                    noc_async_write(ra, sgn.get_noc_addr(core * Wt + j), ta);
                     noc_async_write(rb, sb.get_noc_addr(core * Wt + j), ta);
-                    ra += ta; rb += ta;
-                }
-                noc_async_write_barrier();
-                cb_pop_front(cb_wo_gn, Wt);
-                cb_pop_front(cb_wo_b, Wt);
-            } else {
-                for (uint32_t j = 0; j < Wt; ++j) {
-                    noc_async_write(ra, sgn.get_noc_addr(core * Wt + j), ta);
-                    ra += ta;
+                    rb += ta;
                 }
                 noc_async_write_barrier();
                 cb_pop_front(cb_wo_gn, Wt);

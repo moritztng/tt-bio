@@ -62,6 +62,11 @@ class AEHalf(Module):
         self.layers = []
 
         if self._fast_dev:
+            self._ckc_ln = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                fp32_dest_acc_en=True, packer_l1_acc=False,
+            )
+
             def _split_hilo(t_f32: torch.Tensor):
                 t_f32 = t_f32.float().contiguous()
                 hi = t_f32.to(torch.bfloat16)
@@ -76,22 +81,17 @@ class AEHalf(Module):
             in_w_pad[:self.n_feat] = in_w_t
             self.in_w_hi, self.in_w_lo = _split_hilo(in_w_pad)
             for L in folded["layers"]:
-                q_w, k_w, v_w = L["qkv_w"].chunk(3)
-                q_b, k_b, v_b = L["qkv_b"].chunk(3)
-                w1a, w1g = L["w1"].chunk(2)
-                mats = {"q": (q_w, q_b), "k": (k_w, k_b), "v": (v_w, v_b), "g": (L["g_w"], L["g_b"]),
-                        "o": (L["o_w"], L["o_b"]), "w1a": (w1a, None), "w1g": (w1g, None), "w2": (L["w2"], None)}
                 layer = {
                     "ln1_w": vec(L["ln1_w"]), "ln1_b": vec(L["ln1_b"]),
                     "node_w": vec(L["node_w"]), "node_b": vec(L["node_b"]),
                     "q_ln_w": vec(L["q_ln_w"]), "q_ln_b": vec(L["q_ln_b"]),
                     "k_ln_w": vec(L["k_ln_w"]), "k_ln_b": vec(L["k_ln_b"]),
                     "ln2_w": vec(L["ln2_w"]), "ln2_b": vec(L["ln2_b"]),
+                    "qkv_w": w(L["qkv_w"].T), "qkv_b": row(L["qkv_b"]),
+                    "g_w": w(L["g_w"].T), "g_b": row(L["g_b"]),
+                    "o_w": w(L["o_w"].T), "o_b": row(L["o_b"]),
+                    "w1": w(L["w1"].T), "w2": w(L["w2"].T),
                 }
-                for n, (wt, bt) in mats.items():
-                    layer[n + "_hi"], layer[n + "_lo"] = _split_hilo(wt.T)
-                    if bt is not None:
-                        layer[n + "_b"] = row(bt)
                 self.layers.append(layer)
             self.head_w_hi, self.head_w_lo = _split_hilo(folded["head_w"].T)
             self.head_b = row(folded["head_b"])
@@ -312,72 +312,65 @@ class AEHalf(Module):
         ttnn.deallocate(y); ttnn.deallocate(p3)
         return y2
 
-    def _split_common_dev(self, x, kmean):
-        """Split ``x`` into ``(x - c, c)`` 100% on device (zero host round-trips)."""
-        c = ttnn.matmul(kmean, x, dtype=ttnn.float32, compute_kernel_config=self.compute_kernel_config)
-        xc = ttnn.subtract(x, c)
-        return xc, c
-
-    def _lin_cm_dev(self, xc, c, L, name, add_common=True):
-        """Compute ``(xc + c) @ W (+ b)`` on device: ``xc @ W_hi`` + exact hi/lo ``c @ W (+ b)``."""
-        y = self._lin32(xc, L[name + "_hi"])
-        if not add_common:
-            return y
-        row = self._mm_hilo(c, L[name + "_hi"], L[name + "_lo"], L.get(name + "_b"))
-        out = ttnn.add(y, row)
-        ttnn.deallocate(y); ttnn.deallocate(row)
-        return out
-
     def _block_dev(self, L, x, bias, kmean):
         """One AE transformer block 100% on device (SPMD + MeshTrace safe, PCC >= 0.99995)."""
         ckc = self.compute_kernel_config
-        h1 = self._ln(x, L["ln1_w"], L["ln1_b"])
-        h0 = self._ln(h1, L["node_w"], L["node_b"])
+        ln_ckc = self._ckc_ln
+        h1 = ttnn.layer_norm(x, weight=L["ln1_w"], bias=L["ln1_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
+        h = ttnn.layer_norm(h1, weight=L["node_w"], bias=L["node_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
         ttnn.deallocate(h1)
-        h, ch = self._split_common_dev(h0, kmean)
-        ttnn.deallocate(h0)
-        q = self._ln(self._lin_cm_dev(h, ch, L, "q"), L["q_ln_w"], L["q_ln_b"])
-        k = self._ln(self._lin_cm_dev(h, ch, L, "k"), L["k_ln_w"], L["k_ln_b"])
-        k_mean = ttnn.matmul(kmean, k, dtype=ttnn.float32, compute_kernel_config=ckc)
-        k = ttnn.subtract(k, k_mean)
-        ttnn.deallocate(k_mean)
-        v = self._lin_cm_dev(h, ch, L, "v", add_common=False)
-        qkv = ttnn.concat([q, k, v], dim=-1)
-        ttnn.deallocate(q); ttnn.deallocate(k); ttnn.deallocate(v)
-        q, k, v = self._split_heads(qkv, AF.HEADS)
+
+        qkv = ttnn.linear(h, L["qkv_w"], bias=L["qkv_b"], dtype=ttnn.float32, compute_kernel_config=ckc)
+        B, Np, _ = (int(d) for d in qkv.shape)
+        q0 = ttnn.slice(qkv, [0, 0, 0], [B, Np, AF.D])
+        k0 = ttnn.slice(qkv, [0, 0, AF.D], [B, Np, 2 * AF.D])
+        v = ttnn.slice(qkv, [0, 0, 2 * AF.D], [B, Np, 3 * AF.D])
         ttnn.deallocate(qkv)
+
+        q = ttnn.layer_norm(q0, weight=L["q_ln_w"], bias=L["q_ln_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
+        ttnn.deallocate(q0)
+        k = ttnn.layer_norm(k0, weight=L["k_ln_w"], bias=L["k_ln_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
+        ttnn.deallocate(k0)
+        k_mean = ttnn.matmul(kmean, k, dtype=ttnn.float32, compute_kernel_config=ckc)
+        k_c = ttnn.subtract(k, k_mean)
+        ttnn.deallocate(k_mean); ttnn.deallocate(k)
+
+        qkv2 = ttnn.concat([q, k_c, v], dim=-1)
+        ttnn.deallocate(q); ttnn.deallocate(k_c); ttnn.deallocate(v)
+        q, k, v = self._split_heads(qkv2, AF.HEADS)
+        ttnn.deallocate(qkv2)
         o_h = fused_sdpa(
             q, k, v, attn_mask=bias, is_causal=False, scale=AF.DH ** -0.5, compute_kernel_config=ckc
         )
         ttnn.deallocate(q); ttnn.deallocate(k); ttnn.deallocate(v)
-        o_m = self._merge_heads(o_h)
+        o = self._merge_heads(o_h)
         ttnn.deallocate(o_h)
-        v_row = self._mm_hilo(ch, L["v_hi"], L["v_lo"], L.get("v_b"))
-        o = ttnn.add(o_m, v_row)
-        ttnn.deallocate(o_m); ttnn.deallocate(v_row)
-        g = ttnn.sigmoid(self._lin_cm_dev(h, ch, L, "g"))
-        ttnn.deallocate(h); ttnn.deallocate(ch)
-        og0 = ttnn.multiply(o, g)
-        ttnn.deallocate(o); ttnn.deallocate(g)
-        og, cog = self._split_common_dev(og0, kmean)
-        ttnn.deallocate(og0)
-        o_proj = self._lin_cm_dev(og, cog, L, "o")
-        ttnn.deallocate(og); ttnn.deallocate(cog)
-        x2 = ttnn.add(x, o_proj)
-        ttnn.deallocate(o_proj)
 
-        t0 = self._ln(x2, L["ln2_w"], L["ln2_b"])
-        t, ct = self._split_common_dev(t0, kmean)
-        ttnn.deallocate(t0)
-        u = self._lin_cm_dev(t, ct, L, "w1a")
-        gate = ttnn.silu(self._lin_cm_dev(t, ct, L, "w1g"))
-        ttnn.deallocate(t); ttnn.deallocate(ct)
-        ug0 = ttnn.multiply(u, gate)
+        g0 = ttnn.linear(h, L["g_w"], bias=L["g_b"], dtype=ttnn.float32, compute_kernel_config=ckc)
+        ttnn.deallocate(h)
+        g = ttnn.sigmoid(g0)
+        ttnn.deallocate(g0)
+        og = ttnn.multiply(o, g)
+        ttnn.deallocate(o); ttnn.deallocate(g)
+        o_proj = ttnn.linear(og, L["o_w"], bias=L["o_b"], dtype=ttnn.float32, compute_kernel_config=ckc)
+        ttnn.deallocate(og)
+        x2 = ttnn.add(x, o_proj)
+        ttnn.deallocate(o_proj); ttnn.deallocate(x)
+
+        t = ttnn.layer_norm(x2, weight=L["ln2_w"], bias=L["ln2_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
+        ug_all = ttnn.linear(t, L["w1"], dtype=ttnn.float32, compute_kernel_config=ckc)
+        ttnn.deallocate(t)
+        M2 = int(ug_all.shape[-1])
+        M = M2 // 2
+        u = ttnn.slice(ug_all, [0, 0, 0], [B, Np, M])
+        g1 = ttnn.slice(ug_all, [0, 0, M], [B, Np, M2])
+        ttnn.deallocate(ug_all)
+        gate = ttnn.silu(g1)
+        ttnn.deallocate(g1)
+        ug = ttnn.multiply(u, gate)
         ttnn.deallocate(u); ttnn.deallocate(gate)
-        ug, cug = self._split_common_dev(ug0, kmean)
-        ttnn.deallocate(ug0)
-        mlp_out = self._lin_cm_dev(ug, cug, L, "w2")
-        ttnn.deallocate(ug); ttnn.deallocate(cug)
+        mlp_out = ttnn.linear(ug, L["w2"], dtype=ttnn.float32, compute_kernel_config=ckc)
+        ttnn.deallocate(ug)
         out = ttnn.add(x2, mlp_out)
         ttnn.deallocate(mlp_out); ttnn.deallocate(x2)
         return out
@@ -389,7 +382,7 @@ class AEHalf(Module):
         ttnn.deallocate(x0)
         for L in self.layers:
             x = self._block_dev(L, x, bias_d, kmean_d)
-        xf = self._ln(x)
+        xf = ttnn.layer_norm(x, epsilon=AF.LN_EPS, compute_kernel_config=self._ckc_ln)
         ttnn.deallocate(x)
         raw = self._mm_hilo(xf, self.head_w_hi, self.head_w_lo, self.head_b)
         ttnn.deallocate(xf)
@@ -440,42 +433,40 @@ class AEHalf(Module):
                 return read_sharded(tr["out"], dev).float()[:B, :N]
 
             if tr != "eager" and self._ae_seen.get(key, 0) >= 1:
-                tid = None
+                bufs = []
                 try:
-                    fd_buf = put_sharded(feats_pad, dev, dtype=ttnn.float32)
-                    ad_buf = put_sharded(att_f, dev, dtype=ttnn.float32)
-                    bd_buf = put_sharded(bias_h, dev, dtype=ttnn.bfloat16)
-                    kd_buf = put_sharded(kmean_h, dev, dtype=ttnn.float32)
+                    fd_buf = put_sharded(feats_pad, dev, dtype=ttnn.float32); bufs.append(fd_buf)
+                    ad_buf = put_sharded(att_f, dev, dtype=ttnn.float32); bufs.append(ad_buf)
+                    bd_buf = put_sharded(bias_h, dev, dtype=ttnn.bfloat16); bufs.append(bd_buf)
+                    kd_buf = put_sharded(kmean_h, dev, dtype=ttnn.float32); bufs.append(kd_buf)
                     n_head = int(self.head_b.shape[-1])
                     out_buf = put_sharded(
                         torch.zeros(B_pad, Np, n_head, dtype=torch.float32), dev, dtype=ttnn.float32
-                    )
-                    # Warm ttnn.copy for out_buf's exact shape/dtype before trace capture.
+                    ); bufs.append(out_buf)
+                    # Warm ttnn.copy for out_buf's exact shape/dtype before fenced trace capture.
                     ttnn.copy(out_buf, out_buf)
                     ttnn.synchronize_device(dev)
-                    tid = ttnn.begin_trace_capture(dev, cq_id=0)
-                    raw_c = self._forward_on_device_cm(fd_buf, ad_buf, bd_buf, kd_buf)
-                    ttnn.copy(raw_c, out_buf)
-                    ttnn.deallocate(raw_c)
-                    ttnn.end_trace_capture(dev, tid, cq_id=0)
-                    tracer._tids.append(tid)
-                    for sl in (fd_buf, ad_buf, bd_buf, kd_buf, out_buf):
+
+                    def _cap_ae():
+                        raw_c = self._forward_on_device_cm(fd_buf, ad_buf, bd_buf, kd_buf)
+                        ttnn.copy(raw_c, out_buf)
+                        ttnn.deallocate(raw_c)
+
+                    # Capture inside SPMDTracer's fenced TraceScratch hole so replay
+                    # intermediates never overlap eager tensors (e.g. acc_dev_grads).
+                    tid = tracer._capture_runs([_cap_ae])[0]
+                    for sl in bufs:
                         tracer._owned_slots.append(sl)
                         tracer._owned_ids.add(id(sl))
-                    tracer.stats["captures"] = tracer.stats.get("captures", 0) + 1
                     self._ae_traces[key] = {
                         "tid": tid, "fd": fd_buf, "ad": ad_buf, "bd": bd_buf, "kd": kd_buf, "out": out_buf,
                     }
                     ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
                     return read_sharded(out_buf, dev).float()[:B, :N]
                 except Exception as exc:
-                    if tid is not None:
+                    for sl in bufs:
                         try:
-                            ttnn.end_trace_capture(dev, tid, cq_id=0)
-                        except Exception:
-                            pass
-                        try:
-                            ttnn.release_trace(dev, tid)
+                            ttnn.deallocate(sl)
                         except Exception:
                             pass
                     self._ae_traces[key] = "eager"

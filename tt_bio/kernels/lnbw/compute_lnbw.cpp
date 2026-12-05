@@ -139,12 +139,13 @@ void kernel_main() {
                 if constexpr (DO_BETA) stage<COPY>(cb_g, cb_g, cb_acc_b);
             } else {
                 // acc' = acc + term, written behind acc in the same 2*Wt CB, then the old acc popped.
-                stage<MUL>(cb_g, cb_norm, cb_t2);
-                cb_wait_front(cb_t2, Wt);
+                // Reuse cb_tmp (empty since row_mean popped it above) to save a full Wt*fp32 CB.
+                stage<MUL>(cb_g, cb_norm, cb_tmp);
+                cb_wait_front(cb_tmp, Wt);
                 cb_wait_front(cb_acc_gn, Wt);
-                stage<ADD>(cb_acc_gn, cb_t2, cb_acc_gn);
+                stage<ADD>(cb_acc_gn, cb_tmp, cb_acc_gn);
                 cb_pop_front(cb_acc_gn, Wt);
-                cb_pop_front(cb_t2, Wt);
+                cb_pop_front(cb_tmp, Wt);
                 if constexpr (DO_BETA) {
                     cb_wait_front(cb_acc_b, Wt);
                     stage<ADD>(cb_acc_b, cb_g, cb_acc_b);
@@ -152,15 +153,18 @@ void kernel_main() {
                 }
             }
         }
+        // For CENTER=1, cb_xc was popped after computing norm and is not reused until after dn is popped,
+        // so dn aliases cb_xc to save a Wt*fp32 CB (enabling K=768 LayerNorm+weights to fit in L1).
+        constexpr uint32_t dn_cb = CENTER ? cb_xc : cb_dn;
         if constexpr (DO_GAMMA) {
-            stage<MUL_ROW>(cb_g, cb_gamma, cb_dn);            // dn = g * gamma
+            stage<MUL_ROW>(cb_g, cb_gamma, dn_cb);            // dn = g * gamma
             cb_pop_front(cb_g, Wt);
         }
-        constexpr uint32_t dn = DO_GAMMA ? cb_dn : cb_g;
+        constexpr uint32_t dn = DO_GAMMA ? dn_cb : cb_g;
         if constexpr (CENTER) {
             row_mean(dn, cb_a, false);                            // a = mean(dn)
         } else {
-            if constexpr (DO_GAMMA) cb_wait_front(cb_dn, Wt);
+            if constexpr (DO_GAMMA) cb_wait_front(dn_cb, Wt);
         }
         cb_wait_front(cb_norm, Wt);
         stage<MUL>(dn, cb_norm, cb_tmp);                      // dn * norm
@@ -204,7 +208,7 @@ void kernel_main() {
             cb_pop_front(cb_acc_gn, Wt);
             if constexpr (DO_BETA) {
                 cb_wait_front(cb_acc_b, Wt);
-                stage<COPY>(cb_acc_b, cb_acc_b, cb_wo_b);
+                stage<COPY>(cb_acc_b, cb_acc_b, cb_wo_gn);
                 cb_pop_front(cb_acc_b, Wt);
             }
         }
