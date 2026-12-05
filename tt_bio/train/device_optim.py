@@ -399,6 +399,11 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
         mode:
             - ``"fp32"`` (default): all-core HiFi4 float32 matmuls with ``fp32_dest_acc_en``;
               clears the 20-step real-gradient ``<= 1e-4`` bar on all 558 RFD4 params & EMAs.
+            - ``"fp32_hifi2"`` / ``"fp32_lofi"``: float32 tensors with HiFi2/LoFi matmuls
+              and ``fp32_dest_acc_en``.
+            - ``"bf16_hifi2"`` / ``"bf16_lofi"``: exact fp32 Frobenius normalization, then
+              5 quintic iterations in bfloat16 (matching upstream PyTorch Muon) with
+              HiFi2/LoFi matmuls and ``fp32_dest_acc_en``, returning float32.
             - ``"hyb_e1"``: iteration 0 in ``split2_fast``, iterations 1..4 in ``fp32``.
             - ``"split2_fast"``: 2-part bf16 split with HiFi4 main + LoFi bf16 cross-terms.
             - ``"split2"``: 2-part bf16 split with HiFi4 main + HiFi2 fp32 cross-terms.
@@ -408,13 +413,22 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
 
     if steps >= 100:
         raise ValueError("Muon ns_steps must be below 100")
-    if mode not in ("fp32", "hyb_e1", "split2_fast", "split2", "split2_hifi4"):
+    valid_modes = (
+        "fp32", "fp32_hifi2", "fp32_lofi", "bf16_hifi2", "bf16_lofi",
+        "hyb_e1", "split2_fast", "split2", "split2_hifi4",
+    )
+    if mode not in valid_modes:
         raise ValueError(f"unknown newton_schulz_device mode {mode!r}")
 
     a, b, c = (float(v) for v in coeffs)
     f32 = ttnn.float32
     cg = _core_grid(x.device())
-    ckc_hi = _ckc(ttnn.MathFidelity.HiFi4)
+    if mode in ("fp32_hifi2", "bf16_hifi2"):
+        ckc_hi = _ckc(ttnn.MathFidelity.HiFi2)
+    elif mode in ("fp32_lofi", "bf16_lofi"):
+        ckc_hi = _ckc(ttnn.MathFidelity.LoFi)
+    else:
+        ckc_hi = _ckc(ttnn.MathFidelity.HiFi4)
     if mode == "split2_hifi4":
         ckc_lo = ckc_hi
     elif mode in ("split2_fast", "hyb_e1"):
@@ -422,7 +436,9 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
     else:
         ckc_lo = _ckc(ttnn.MathFidelity.HiFi2)
     bf16_cross = mode in ("split2_fast", "hyb_e1")
-    n_split2 = 0 if mode == "fp32" else (1 if mode == "hyb_e1" else steps)
+    bf16_iter = mode in ("bf16_hifi2", "bf16_lofi")
+    iter_dt = ttnn.bfloat16 if bf16_iter else f32
+    n_split2 = 0 if mode in ("fp32", "fp32_hifi2", "fp32_lofi", "bf16_hifi2", "bf16_lofi") else (1 if mode == "hyb_e1" else steps)
     tall = int(x.shape[-2]) > int(x.shape[-1])
 
     ss = _sum_sq_last2_exact_f32(x)
@@ -434,6 +450,10 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
     ttnn.deallocate(clamped)
     cur = ttnn.multiply(x, inv)
     ttnn.deallocate(inv)
+    if bf16_iter:
+        cur16 = ttnn.typecast(cur, ttnn.bfloat16)
+        ttnn.deallocate(cur)
+        cur = cur16
 
     for it in range(steps):
         if it < n_split2:
@@ -467,8 +487,8 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
         else:
             cg_kw = _mm_cg(cg)
             g = ttnn.matmul(cur, cur, transpose_a=tall, transpose_b=(not tall),
-                            dtype=f32, compute_kernel_config=ckc_hi, **cg_kw)
-            gg = ttnn.matmul(g, g, dtype=f32, compute_kernel_config=ckc_hi, **cg_kw)
+                            dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
+            gg = ttnn.matmul(g, g, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             bg = ttnn.multiply(g, b)
             cgg = ttnn.multiply(gg, c)
             ttnn.deallocate(g)
@@ -477,9 +497,9 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
             ttnn.deallocate(bg)
             ttnn.deallocate(cgg)
             if tall:
-                px = ttnn.matmul(cur, p, dtype=f32, compute_kernel_config=ckc_hi, **cg_kw)
+                px = ttnn.matmul(cur, p, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             else:
-                px = ttnn.matmul(p, cur, dtype=f32, compute_kernel_config=ckc_hi, **cg_kw)
+                px = ttnn.matmul(p, cur, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             ttnn.deallocate(p)
 
         ax = ttnn.multiply(cur, a)
@@ -489,6 +509,10 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
         ttnn.deallocate(px)
         cur = nxt
 
+    if bf16_iter:
+        out32 = ttnn.typecast(cur, f32)
+        ttnn.deallocate(cur)
+        return out32
     return cur
 
 

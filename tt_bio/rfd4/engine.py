@@ -125,7 +125,8 @@ class Engine(Protocol):
         ...
 
 
-def load_trunk(glue, state: dict, cfg: dict, training: bool = False, dtype=None, attn_fp32: bool = False):
+def load_trunk(glue, state: dict, cfg: dict, training: bool = False, dtype=None, attn_fp32: bool = False,
+               matmul_fidelity: str | None = None, bfp8_mode: str = "none"):
     """The device trunk over the `nn.` weights the heads left to it. Refuses a checkpoint where a
     weight is read by neither, so a renamed or extra tensor fails the load instead of designing.
     `training` builds it on the training lever set (`trunk.TRAIN_DROPS`). `dtype` is the trunk compute dtype
@@ -146,7 +147,8 @@ def load_trunk(glue, state: dict, cfg: dict, training: bool = False, dtype=None,
     trunk = Trunk(scope, trunk_compute_kernel_config(compute_kernel_config()), nlayers=cfg["nlayers"],
                   n_heads=cfg["nheads"],
                   every_n=cfg["update_pair_repr_every_n"], residual_dtype=ttnn.float32,
-                  training=training, dtype=dtype, attn_fp32=attn_fp32)
+                  training=training, dtype=dtype, attn_fp32=attn_fp32,
+                  matmul_fidelity=matmul_fidelity, bfp8_mode=bfp8_mode)
     glue.check_trunk_reads(scope.reads)
     return trunk
 
