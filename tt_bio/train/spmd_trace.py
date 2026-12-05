@@ -376,13 +376,331 @@ class PrefetchedStep:
     bg_s: float = 0.0                              # wall time spent inside background _compute / _compute_live
 
 
+class _StaticPairSnapshot:
+    """Picklable, weight-free CPU-only mirror of ``ResidentPairBuilder`` static encoding.
+
+    Holds zero ``ttnn`` tensors and zero trainable parameters so it can run inside a
+    spawned OS subprocess completely outside the main process's Python GIL.
+    """
+
+    def __init__(self, rp):
+        self._bins_grid = rp._bins_grid.detach().cpu()
+        self.large_oh = rp.large_oh
+        self.small_oh = rp.small_oh
+        self.scalar_meta = rp.scalar_meta
+        self._n_bin = int(rp._n_bin)
+        self.const_w = int(rp.const_w)
+        self.misc_w = int(rp.misc_w)
+        cf = rp.builder.cond_factory
+        self._cf_creators = list(cf.feat_creators)
+        self._cf_compact = bool(getattr(cf, "compact", False))
+        self._cf_ret_zero = bool(getattr(cf, "ret_zero", False))
+
+    def _apply_padding_mask(self, feats: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
+        if feats.ndim == 2:
+            m = (padding_mask > 0.5).any(dim=-1, keepdim=True).to(feats.dtype)
+            return feats * m
+        return feats * padding_mask.to(feats.dtype).unsqueeze(-1)
+
+    def extract_pair_cond_feats(self, batch: dict) -> Optional[torch.Tensor]:
+        if self._cf_ret_zero or not self._cf_compact:
+            return None
+        with torch.no_grad():
+            parts = [fc(batch) for fc in self._cf_creators]
+            if not all(p.ndim == 2 for p in parts):
+                return None
+            feats = torch.cat(parts, dim=-1)
+            return self._apply_padding_mask(feats, batch["padding_mask"])
+
+    def encode_static(self, batch: dict):
+        from .rfd4_pair import ResidentPairBuilder
+        return ResidentPairBuilder.encode_static(self, batch)
+
+    def _bins_step(self, batch: dict) -> torch.Tensor:
+        from .rfd4_pair import ResidentPairBuilder
+        return ResidentPairBuilder._bins_step(self, batch)
+
+    _slice_b1 = staticmethod(lambda batch: __import__("tt_bio.train.rfd4_pair", fromlist=["ResidentPairBuilder"]).ResidentPairBuilder._slice_b1(batch))
+    _is_const_dedup = staticmethod(lambda batch, k: __import__("tt_bio.train.rfd4_pair", fromlist=["ResidentPairBuilder"]).ResidentPairBuilder._is_const_dedup(batch, k))
+
+
+class _StaticOneFactorySnapshot:
+    """Picklable, weight-free CPU mirror of ``_OneFactorySplit`` static evaluation."""
+
+    def __init__(self, one: _OneFactorySplit):
+        self.static_specs = list(one.static_specs)
+        self.total_dim = int(one.total_dim)
+        self.probed = bool(one.probed)
+
+    def _apply_padding_mask(self, feat: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        return feat * mask.to(feat.dtype).unsqueeze(-1)
+
+    def build_static_template_into(self, batch: Mapping[str, Any], out: torch.Tensor) -> None:
+        mask = batch["padding_mask"]
+        n = int(mask.shape[1])
+        with torch.no_grad():
+            for fc, c0, c1 in self.static_specs:
+                feat = _fc_expand(fc(batch), n)
+                if feat.dtype != torch.float32:
+                    feat = feat.to(torch.float32)
+                out[:, :, c0:c1] = self._apply_padding_mask(feat, mask)
+
+    def build_static_template(self, batch: Mapping[str, Any], *, pad_to: int = 0) -> torch.Tensor:
+        mask = batch["padding_mask"]
+        b, n = int(mask.shape[0]), int(mask.shape[1])
+        width = max(self.total_dim, int(pad_to))
+        buf = torch.zeros((b, n, width), dtype=torch.float32)
+        self.build_static_template_into(batch, buf)
+        return buf
+
+    def try_build_static_2d(self, batch: Mapping[str, Any], *, pad_to: int = 0) -> Optional[torch.Tensor]:
+        mask = batch["padding_mask"]
+        b = int(mask.shape[0])
+        m_bool = mask > 0.5
+        first_idx = m_bool.to(torch.int64).argmax(dim=-1)
+        b_idx = torch.arange(b, device=mask.device)
+        ones_m = m_bool.any(dim=-1, keepdim=True).to(torch.float32)
+        width = max(self.total_dim, int(pad_to))
+        buf2 = torch.zeros((b, width), dtype=torch.float32)
+        with torch.no_grad():
+            for fc, c0, c1 in self.static_specs:
+                f = fc(batch)
+                if f.ndim == 2:
+                    f2 = f.to(torch.float32)
+                elif f.ndim == 3:
+                    f0 = f[b_idx, first_idx]
+                    if not bool(((f == f0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):
+                        return None
+                    f2 = f0.to(torch.float32)
+                else:
+                    return None
+                buf2[:, c0:c1] = f2
+            buf2[:, :self.total_dim] *= ones_m
+        return buf2
+
+
+def _prefetch_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
+    """Persistent spawned subprocess for zero-GIL SPMD feature prefetching.
+
+    Runs in its own OS process with its own Python GIL (never inherits UMD/PCIe fds),
+    communicating via raw ``pickle`` bytes over OS pipes (zero ``/dev/shm`` fd churn).
+    """
+    import pickle as _pickle
+    import sys as _sys
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+
+    try:
+        # First load sys_path so custom feature-creator modules (e.g. RLT channels) resolve.
+        meta = _pickle.loads(init_bytes)
+        for p in meta["sys_path"]:
+            if p not in _sys.path:
+                _sys.path.append(p)
+        cfg = _pickle.loads(meta["payload_bytes"])
+        if torch.get_num_threads() > 2:
+            torch.set_num_threads(2)
+
+        cf_snap: _StaticOneFactorySnapshot = cfg["cf_snap"]
+        ir_snap: _StaticOneFactorySnapshot = cfg["ir_snap"]
+        cf_pad_in: int = cfg["cf_pad_in"]
+        ir_pad_in: int = cfg["ir_pad_in"]
+        rp_snap: Optional[_StaticPairSnapshot] = cfg["rp_snap"]
+        cond_reg = cfg["cond_reg"]
+        n_workers: int = max(1, int(cfg.get("n_workers", 2)))
+        live_cfg = cfg.get("live_cfg")
+        live_adapter = None
+        if live_cfg is not None:
+            from .rfd4_data import RFD4BatchBridge
+            live_adapter = RFD4BatchBridge(
+                dataloader=(),
+                ae_encoder=None,
+                exploration_k=live_cfg["exploration_k"],
+                seed=live_cfg["seed"],
+                latent_dim=live_cfg["latent_dim"],
+                sample_ae_noise=live_cfg["sample_ae_noise"],
+                cycle=live_cfg["cycle"],
+                depth_override=live_cfg["depth_override"],
+            )
+
+        from .rfd4_heads import extract_cand_score_meta
+        inner = _TPE(max_workers=n_workers)
+        res_conn.send_bytes(_pickle.dumps(("ok", None), protocol=_pickle.HIGHEST_PROTOCOL))
+    except Exception as exc:
+        try:
+            res_conn.send_bytes(_pickle.dumps(("init_err", repr(exc)), protocol=_pickle.HIGHEST_PROTOCOL))
+        except Exception:
+            pass
+        return
+
+    def _compute_local(step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
+        _tc0 = _time.perf_counter()
+        world = len(rank_bts)
+        k_local = int(rank_bts[0]["padding_mask"].shape[0])
+        n_tok = int(rank_bts[0]["padding_mask"].shape[1])
+        ir_static = torch.zeros((world * k_local, n_tok, ir_pad_in), dtype=torch.float32)
+
+        def _one_rank(item):
+            r_idx, b = item
+            with torch.no_grad():
+                cf_2d = cf_snap.try_build_static_2d(b, pad_to=cf_pad_in)
+                cf_3d = None if cf_2d is not None else cf_snap.build_static_template(b, pad_to=cf_pad_in)
+                ir_snap.build_static_template_into(b, ir_static[r_idx * k_local:(r_idx + 1) * k_local])
+                st_enc = rp_snap.encode_static(b) if rp_snap is not None else None
+                pcf = rp_snap.extract_pair_cond_feats(b) if rp_snap is not None else None
+                ce = None
+                if cond_reg is not None:
+                    ce = {}
+                    for ch in cond_reg._channels.values():
+                        raw = ch._extract(b).detach()
+                        if k_local > 1 and int(raw.shape[0]) == k_local and torch.equal(raw, raw[:1].expand_as(raw)):
+                            ce[ch.spec.name] = (raw[:1], True)
+                        else:
+                            ce[ch.spec.name] = (raw, False)
+                return cf_2d, cf_3d, st_enc, pcf, ce
+
+        indexed = list(enumerate(rank_bts))
+        rows = list(inner.map(_one_rank, indexed)) if world > 1 else [_one_rank(indexed[0])]
+
+        if all(r[0] is not None for r in rows):
+            cf_static_2d = torch.cat([r[0] for r in rows], dim=0)
+            cf_static = None
+        else:
+            cf_static_2d = None
+            cf_pieces = []
+            for (_r_idx, b), r in zip(indexed, rows):
+                if r[1] is not None:
+                    cf_pieces.append(r[1])
+                else:
+                    mask_b = b["padding_mask"]
+                    c3 = r[0].unsqueeze(1).expand(k_local, n_tok, cf_pad_in).clone()
+                    c3[:, :, :cf_snap.total_dim] = cf_snap._apply_padding_mask(
+                        c3[:, :, :cf_snap.total_dim], mask_b,
+                    )
+                    cf_pieces.append(c3)
+            cf_static = torch.cat(cf_pieces, dim=0)
+
+        static_encs = [r[2] for r in rows] if rp_snap is not None else None
+        pair_cond_feats = [r[3] for r in rows] if rp_snap is not None else None
+
+        pair_stacked = None
+        if static_encs is not None and all(e is not None for e in static_encs):
+            e0 = static_encs[0]
+            nn2 = e0.n * e0.n
+            dedup_all = all(e.dedup for e in static_encs)
+            b_c = 1 if dedup_all else e0.k
+            if not any(e.fallback_const is not None for e in static_encs):
+                def _exp(t: torch.Tensor, e_dedup: bool) -> torch.Tensor:
+                    if (not dedup_all) and e_dedup:
+                        return t.expand(e0.k, *t.shape[1:]).contiguous()
+                    return t
+
+                oh_stacked = []
+                for idx_pos, (kind, _) in enumerate(e0.idx_onehot):
+                    st = torch.cat(
+                        [_exp(e.idx_onehot[idx_pos][1], e.dedup).reshape(1, b_c * nn2) for e in static_encs],
+                        dim=0,
+                    ).contiguous()
+                    oh_stacked.append((kind, st))
+                sc_stacked = None
+                if rp_snap.misc_w > 0:
+                    sc_stacked = torch.cat(
+                        [_exp(e.idx_scalar, e.dedup).reshape(1, b_c * nn2) for e in static_encs],
+                        dim=0,
+                    ).contiguous()
+                bins_stacked = torch.cat(
+                    [e.bins_step.reshape(1, e0.k * nn2) for e in static_encs], dim=0,
+                ).contiguous()
+                pair_stacked = {
+                    "dedup_all": dedup_all,
+                    "onehot": oh_stacked,
+                    "scalar": sc_stacked,
+                    "bins": bins_stacked,
+                }
+
+        cond_extracted = None
+        cond_extracted_dedup = None
+        if cond_reg is not None:
+            cond_extracted = {}
+            cond_extracted_dedup = {}
+            for name in cond_reg.names:
+                all_d = all(r[4][name][1] for r in rows)
+                if all_d:
+                    cond_extracted[name] = torch.cat([r[4][name][0] for r in rows], dim=0)
+                    cond_extracted_dedup[name] = True
+                else:
+                    parts = [
+                        (r[4][name][0].expand(k_local, *r[4][name][0].shape[1:]) if r[4][name][1] else r[4][name][0])
+                        for r in rows
+                    ]
+                    cond_extracted[name] = torch.cat(parts, dim=0)
+                    cond_extracted_dedup[name] = False
+        cand_meta = None if k_local == 1 else extract_cand_score_meta(rank_bts)
+        return PrefetchedStep(
+            step_idx=step_idx,
+            cf_static=cf_static,
+            ir_static=ir_static,
+            static_encs=static_encs,
+            pair_cond_feats=pair_cond_feats,
+            cand_meta=cand_meta,
+            cf_static_2d=cf_static_2d,
+            pair_stacked=pair_stacked,
+            cond_extracted=cond_extracted,
+            cond_extracted_dedup=cond_extracted_dedup,
+            bg_s=round(_time.perf_counter() - _tc0, 5),
+        )
+
+    try:
+        while True:
+            try:
+                raw_msg = req_conn.recv_bytes()
+            except EOFError:
+                break
+            cmd = _pickle.loads(raw_msg)
+            kind = cmd[0]
+            if kind == "stop":
+                break
+            elif kind == "static":
+                _, step_idx, rank_bts = cmd
+                pref = _compute_local(step_idx, rank_bts)
+                res_conn.send_bytes(_pickle.dumps(("ok", step_idx, pref), protocol=_pickle.HIGHEST_PROTOCOL))
+            elif kind == "live":
+                _, step_idx, raws = cmd
+                t0 = _time.perf_counter()
+                if len(raws) > 1:
+                    rank_items = list(
+                        inner.map(
+                            lambda item: live_adapter.adapt_batch(
+                                item[1], step=item[2], example_idx=item[3], name=item[0],
+                            ),
+                            raws,
+                        )
+                    )
+                else:
+                    ex_name, raw, c_step, c_idx = raws[0]
+                    rank_items = [live_adapter.adapt_batch(raw, step=c_step, example_idx=c_idx, name=ex_name)]
+                rank_bts = [it[1] for it in rank_items]
+                pref = _compute_local(step_idx, rank_bts)
+                pref.bg_s = round(_time.perf_counter() - t0, 5)
+                res_conn.send_bytes(
+                    _pickle.dumps(("ok", step_idx, rank_items, pref), protocol=_pickle.HIGHEST_PROTOCOL)
+                )
+    except Exception as exc:
+        try:
+            res_conn.send_bytes(_pickle.dumps(("err", repr(exc)), protocol=_pickle.HIGHEST_PROTOCOL))
+        except Exception:
+            pass
+    finally:
+        inner.shutdown(wait=False)
+
+
 class SPMDPrefetcher:
     """Single-slot background prefetcher computing step ``t+1``'s weight-free features during step ``t``.
 
     Computes freshly from ``rank_bts`` on every step (zero cross-step batch caching), touches
     zero trainable weights and zero ``ttnn`` handles, and hides host feature extraction behind
-    the pure-C++ ``replay_win_pair_bwd_fold`` + optimizer trace window (~500 ms) with zero GIL
-    contention against ``cand_pair`` / ``cand_prep``.
+    the device step. When ``use_process=True``, runs feature extraction (and live batch
+    adaptation when ``live_bridge.ae_encoder is None``) inside a spawned OS subprocess with its
+    own Python GIL so GIL-holding ``ttnn`` C++ readbacks never starve prefetching.
     """
 
     def __init__(
@@ -392,22 +710,98 @@ class SPMDPrefetcher:
         res_pair=None,
         cond_reg=None,
         max_workers: Optional[int] = None,
+        use_process: bool = False,
+        live_bridge=None,
     ):
-        import os as _os
-
         self.factory_split = factory_split
         self.res_pair = res_pair
         self.cond_reg = cond_reg
-        n_workers = (
+        self._live_bridge = live_bridge
+        self._n_workers = (
             2 if max_workers is None else max(1, int(max_workers))
         )
-        self._inner = ThreadPoolExecutor(max_workers=n_workers)
+        self._inner = ThreadPoolExecutor(max_workers=self._n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
         self._pending: Optional[Tuple[int, Future]] = None
         self._ir_bufs: Optional[list[torch.Tensor]] = None
         self._ir_buf_shape: Optional[tuple] = None
         self._cf_bufs: Optional[list[torch.Tensor]] = None
         self._cf_buf_shape: Optional[tuple] = None
+        self._use_process = bool(use_process)
+        self._proc = None
+        self._req_w = None
+        self._res_r = None
+        self._proc_failed = False
+        self._proc_pending: Optional[Tuple[int, str]] = None
+
+    def _ensure_process(self) -> bool:
+        """Lazily spawn the isolated worker process once ``factory_split`` is probed."""
+        if not self._use_process or self._proc_failed:
+            return False
+        if self._proc is not None and self._proc.is_alive():
+            return True
+        fs = self.factory_split
+        if not (fs.cf.probed and fs.ir.probed):
+            return False
+        import multiprocessing as _mp
+        import pickle as _pickle
+        import sys as _sys
+
+        try:
+            cf_full_in = int(fs.glue.cond_factory.linear_out.weight.shape[1])
+            ir_full_in = int(fs.glue.init_repr_factory.linear_out.weight.shape[1])
+            live_cfg = None
+            lb = self._live_bridge
+            if lb is not None and lb.ae_encoder is None:
+                live_cfg = {
+                    "exploration_k": int(lb.exploration_k),
+                    "seed": int(lb.seed),
+                    "latent_dim": int(lb.latent_dim),
+                    "sample_ae_noise": bool(lb.sample_ae_noise),
+                    "cycle": bool(lb.cycle),
+                    "depth_override": int(lb.depth_override),
+                }
+            payload = {
+                "cf_snap": _StaticOneFactorySnapshot(fs.cf),
+                "ir_snap": _StaticOneFactorySnapshot(fs.ir),
+                "cf_pad_in": ((cf_full_in + 31) // 32) * 32,
+                "ir_pad_in": ((ir_full_in + 31) // 32) * 32,
+                "rp_snap": _StaticPairSnapshot(self.res_pair) if self.res_pair is not None else None,
+                "cond_reg": self.cond_reg,
+                "n_workers": self._n_workers,
+                "live_cfg": live_cfg,
+            }
+            payload_bytes = _pickle.dumps(payload, protocol=_pickle.HIGHEST_PROTOCOL)
+            init_bytes = _pickle.dumps(
+                {"sys_path": list(_sys.path), "payload_bytes": payload_bytes},
+                protocol=_pickle.HIGHEST_PROTOCOL,
+            )
+            ctx = _mp.get_context("spawn")
+            req_r, req_w = ctx.Pipe(duplex=False)
+            res_r, res_w = ctx.Pipe(duplex=False)
+            proc = ctx.Process(
+                target=_prefetch_worker_main,
+                args=(init_bytes, req_r, res_w),
+                daemon=True,
+            )
+            proc.start()
+            req_r.close()
+            res_w.close()
+            status = _pickle.loads(res_r.recv_bytes())
+            if status[0] != "ok":
+                proc.terminate()
+                proc.join(timeout=2.0)
+                req_w.close()
+                res_r.close()
+                self._proc_failed = True
+                return False
+            self._proc = proc
+            self._req_w = req_w
+            self._res_r = res_r
+            return True
+        except Exception:
+            self._proc_failed = True
+            return False
 
     def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
         import time as _time
@@ -555,11 +949,31 @@ class SPMDPrefetcher:
         )
 
     def submit(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> None:
+        if self._proc_pending is not None and self._proc_pending[0] == step_idx:
+            return
         if self._pending is not None and self._pending[0] == step_idx:
             return
+        if self._ensure_process():
+            import pickle as _pickle
+            try:
+                self._req_w.send_bytes(
+                    _pickle.dumps(("static", step_idx, list(rank_bts)), protocol=_pickle.HIGHEST_PROTOCOL)
+                )
+                self._proc_pending = (step_idx, "static")
+                return
+            except Exception:
+                self._proc_failed = True
+                self._proc_pending = None
         self._pending = (step_idx, self._bg.submit(self._compute, step_idx, rank_bts))
 
     def get(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
+        if self._proc_pending is not None and self._proc_pending == (step_idx, "static"):
+            import pickle as _pickle
+            self._proc_pending = None
+            msg = _pickle.loads(self._res_r.recv_bytes())
+            if msg[0] == "ok":
+                return msg[2]
+            raise RuntimeError(f"SPMDPrefetcher subprocess error: {msg[1]}")
         if self._pending is not None and self._pending[0] == step_idx:
             _, fut = self._pending
             self._pending = None
@@ -575,12 +989,38 @@ class SPMDPrefetcher:
         pref.bg_s = round(_time.perf_counter() - t0, 5)
         return rank_items, pref
 
-    def submit_live(self, step_idx: int, fetch_fn) -> None:
+    def submit_live(self, step_idx: int, fetch_fn, *, raws_fn=None) -> None:
+        if self._proc_pending is not None and self._proc_pending[0] == step_idx:
+            return
         if self._pending is not None and self._pending[0] == step_idx:
             return
+        if (
+            raws_fn is not None
+            and self._live_bridge is not None
+            and self._live_bridge.ae_encoder is None
+            and self._ensure_process()
+        ):
+            import pickle as _pickle
+            try:
+                raws = raws_fn()
+                self._req_w.send_bytes(
+                    _pickle.dumps(("live", step_idx, raws), protocol=_pickle.HIGHEST_PROTOCOL)
+                )
+                self._proc_pending = (step_idx, "live")
+                return
+            except Exception:
+                self._proc_failed = True
+                self._proc_pending = None
         self._pending = (step_idx, self._bg.submit(self._compute_live, step_idx, fetch_fn))
 
     def get_live(self, step_idx: int, fetch_fn) -> Tuple[list, PrefetchedStep]:
+        if self._proc_pending is not None and self._proc_pending == (step_idx, "live"):
+            import pickle as _pickle
+            self._proc_pending = None
+            msg = _pickle.loads(self._res_r.recv_bytes())
+            if msg[0] == "ok":
+                return msg[2], msg[3]
+            raise RuntimeError(f"SPMDPrefetcher subprocess error: {msg[1]}")
         if self._pending is not None and self._pending[0] == step_idx:
             _, fut = self._pending
             self._pending = None
@@ -588,6 +1028,33 @@ class SPMDPrefetcher:
         return self._compute_live(step_idx, fetch_fn)
 
     def close(self) -> None:
+        if self._proc is not None:
+            import pickle as _pickle
+            try:
+                if self._proc_pending is not None:
+                    self._res_r.recv_bytes()
+                    self._proc_pending = None
+            except Exception:
+                pass
+            try:
+                self._req_w.send_bytes(_pickle.dumps(("stop",), protocol=_pickle.HIGHEST_PROTOCOL))
+            except Exception:
+                pass
+            for conn in (self._req_w, self._res_r):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            try:
+                self._proc.join(timeout=2.0)
+                if self._proc.is_alive():
+                    self._proc.terminate()
+            except Exception:
+                pass
+            self._proc = None
+            self._req_w = None
+            self._res_r = None
         if self._pending is not None:
             try:
                 self._pending[1].result()

@@ -1357,6 +1357,17 @@ class DeviceFolds:
                 sp_list = specs_by_nid[nid]
                 for spec in sp_list:
                     rem[nid] -= 1
+                    if (
+                        in_place
+                        and (spec.memory_config is None or spec.handle.memory_config() == spec.memory_config)
+                        and v.memory_config() == spec.handle.memory_config()
+                    ):
+                        if v.dtype == spec.dtype:
+                            if v is not spec.handle:
+                                ttnn.copy(v, spec.handle)
+                        else:
+                            ttnn.typecast(v, spec.dtype, output_tensor=spec.handle)
+                        continue
                     if v.dtype == spec.dtype and rem[nid] == 0 and nid in owned_val:
                         new_h = vals.pop(nid)
                         owned_val.discard(nid)
