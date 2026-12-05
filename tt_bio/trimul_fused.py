@@ -37,7 +37,7 @@ FUSED_GOUT = env_flag("TT_BIO_TRIMUL_FUSED_GOUT", True)
 #: Write dp and dg directly into `xw.grad_slab()` in `trimul_gated_move_bw` (deletes concat).
 PACKED_GRAD = env_flag("TT_BIO_TRIMUL_PACKED_GRAD", True)
 #: Dual-NOC stage pipelining in `trimul_move_back`.
-BACK_SPLIT = env_flag("TT_BIO_TRIMUL_BACK_SPLIT", True)
+BACK_SPLIT = env_flag("TT_BIO_TRIMUL_BACK_SPLIT", False)
 #: Fuse `trimul_move_back` + `out_norm` (fwd) and `out_norm_bw` + `trimul_move_fwd` (bwd) under tape.
 FUSED_BACK_LN = env_flag("TT_BIO_TRIMUL_FUSED_BACK_LN", True)
 #: Fuse `pair_mask` into `trimul_gated_move` + `trimul_gated_move_bw`.
@@ -1129,8 +1129,10 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
     _, core_grid, cg1, cg2, work1, work2 = _split(device, units)
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     stage_bytes = C * 1024
+    stage_depth = 2 if stage_bytes * 2 <= 512 * 1024 else 1
     cbs = [
         _cb(0, 2 * Ct, bf16, core_grid),
+        _cb(1, 4 * Ct, bf16, core_grid),
         _cb(2, Ct, bf16, core_grid),
         _cb(3, Ct, bf16, core_grid),
         _cb(4, 1, bf16, core_grid),
@@ -1141,8 +1143,8 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         _cb(9, Ct, f32, core_grid),
         _cb(10, Ct, f32, core_grid),
         _cb(11, Ct, f32, core_grid),
-        _cb(16, 2 * Ct, bf16, core_grid),
-        _cb_paged(24, 1, bf16, core_grid, stage_bytes),
+        _cb(16, 4 * Ct, bf16, core_grid),
+        _cb_paged(24, stage_depth, bf16, core_grid, stage_bytes),
     ]
     _, mean_fix, _, _ = _ln_scaler_bits(C, eps)
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -1171,11 +1173,12 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         common_runtime_args=[0],
         config=ttnn.WriterConfigDescriptor(),
     )
+    brisc_rows = reader_ct[5]
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_back_ln.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
-        compile_time_args=[Ct, mean_fix],
+        compile_time_args=[Ct, mean_fix, brisc_rows],
         runtime_args=cr,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -1183,6 +1186,10 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         ),
     )
     return {"kernels": [reader, writer, compute], "cbs": cbs}
+
+
+_BACK_LN_BRISC_ROWS = 8
+_BACK_LN_WRITER_NOC_WRITE = 1
 
 
 @ops.fused_kernel("trimul_back_ln")
@@ -1196,10 +1203,12 @@ def trimul_back_ln(x, gamma, beta, eps: float = 1e-5, memory_config=None):
         ttnn.Shape([B, N, N, C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc
     )
     scaler, _, _, eps_bits = _ln_scaler_bits(C, eps)
-    reader_ct = [Nt, Ct, scaler, eps_bits]
+    reader_ct = [B, Nt, Ct, scaler, eps_bits, _BACK_LN_BRISC_ROWS]
     for t in (x, gamma, beta):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    writer_ct = [Nt, Ct] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    writer_ct = [B, Nt, Ct, _BACK_LN_BRISC_ROWS, _BACK_LN_WRITER_NOC_WRITE] + list(
+        ttnn.TensorAccessorArgs(out).get_compile_time_args()
+    )
     g = device.compute_with_storage_grid_size()
     key = (_dev_key(device), B, C, N, float(eps), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN.get(key)
