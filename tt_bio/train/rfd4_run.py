@@ -609,6 +609,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="accumulate gradients over M consecutive batches on 1 chip or --mesh before stepping")
     ap.add_argument("--micro-bs", type=int, default=1,
                     help="number of K=1 examples packed per chip in each SPMD micro-step (default: 1)")
+    ap.add_argument("--grad-checkpoint", choices=("auto", "on", "off"), default="auto",
+                    help="per-group trunk activation checkpointing (auto: enabled when --micro-bs > 1)")
     ap.add_argument("--host-ring", default="",
                     help="multi-Galaxy TCP ring endpoints: 'host0:port0,host1:port1,...' (use with --host-rank)")
     ap.add_argument("--host-rank", type=int, default=-1,
@@ -2486,9 +2488,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 if gp.requires_grad:
                     state_res[f"glue.{gn}"] = gp.detach()
         dfolds = DeviceFolds(state_res, dev)
+        _grad_ckpt = True if a.grad_checkpoint == "on" else (False if a.grad_checkpoint == "off" else None)
         with dfolds.recording(device_pack=pack) as sd:
             trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on")
-            RB["prewarmed"] = len([m.prewarm(a.n, 1) for m in trimuls(trunk) if hasattr(m, "prewarm")])
+            trunk.grad_checkpoint = _grad_ckpt
+            RB["prewarmed"] = len([m.prewarm(a.n, a.micro_bs) for m in trimuls(trunk) if hasattr(m, "prewarm")])
             if real:
                 dheads = DeviceHeads(glue, dev, state=sd)
                 glue._device_heads = dheads
