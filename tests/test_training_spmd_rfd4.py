@@ -3119,6 +3119,29 @@ def test_rfd4_run_cli_allows_mesh_with_serial_accum(tmp_path):
     assert "serial_accum" in sig.parameters
 
 
+def test_rfd4_micro_bs_and_grad_checkpoint_plumbing():
+    """Verify --micro-bs, --grad-checkpoint, and taped trimul mask_moved clone fix."""
+    import inspect
+    from tt_bio.rfd4 import trunk
+    from tt_bio.train import rfd4_run
+    from tt_bio import tenstorrent
+
+    src_main = inspect.getsource(rfd4_run.main)
+    assert "--micro-bs" in src_main
+    assert "--grad-checkpoint" in src_main
+    assert "m.prewarm(a.n, 1)" in src_main
+
+    src_trunk = inspect.getsource(trunk.Trunk.run_pass)
+    assert "ops.checkpoint_segment" in src_trunk
+    assert "self.grad_checkpoint" in src_trunk
+
+    src_trimul = inspect.getsource(tenstorrent.TriangleMultiplication.__call__)
+    assert "elif ops.taping():" in src_trimul
+    assert "m = ttnn.clone(m)" in src_trimul
+    assert "if _transposed or ops.taping():" in src_trimul
+
+
+
 
 
 
