@@ -11,7 +11,6 @@ Covers:
 from __future__ import annotations
 
 import types
-import pytest
 
 import tt_bio.autograd as ag
 import tt_bio.mm_layout as ml
@@ -157,3 +156,31 @@ def test_autograd_mmvjp_narrow_and_bmm_ta_block_w(monkeypatch):
     cfg_db = ag.bmm_program_config(a, b, True, False)
     assert cfg_fwd.in0_block_w == 8
     assert cfg_db.in0_block_w == 2
+
+
+if __name__ == "__main__":
+    class _MP:
+        def __init__(self):
+            self._undo = []
+        def setattr(self, obj, name, val):
+            old = getattr(obj, name)
+            self._undo.append((obj, name, old))
+            setattr(obj, name, val)
+        def undo(self):
+            for obj, name, old in reversed(self._undo):
+                setattr(obj, name, old)
+            self._undo.clear()
+
+    for _fn in (
+        test_pair_mm_rfd4_shapes_and_narrow_bias,
+        test_mm_layout_dw_2d_config_and_bmm_plan,
+        test_autograd_mmvjp_narrow_and_bmm_ta_block_w,
+    ):
+        _mp = _MP()
+        try:
+            _fn(_mp)
+        finally:
+            _mp.undo()
+        print(f"PASS {_fn.__name__}")
+    print("ALL 3 TESTS PASSED")
+
