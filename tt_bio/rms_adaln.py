@@ -26,8 +26,7 @@ BLK = 4
 _MAX_KT = 32
 
 #: Enable fused `rms_adaln` + `rms_adaln_bw` in taped RFD4 `AdaptiveNorm`.
-#: Default False until masked-protein consensus divergence is fixed.
-RMS_ADALN_FUSED = env_flag("TT_BIO_RMS_ADALN_FUSED", False)
+RMS_ADALN_FUSED = env_flag("TT_BIO_RMS_ADALN_FUSED", True)
 
 #: (fwd_served, fwd_declined, bw_served, bw_declined)
 STATS = [0, 0, 0, 0]
