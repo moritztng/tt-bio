@@ -3092,5 +3092,34 @@ def test_run_in_place_trace_warm_key_and_shared_slots(monkeypatch):
     assert len(dev.live_bufs) == 0
 
 
+def test_compute_spmd_g4_metrics_serial_accum_and_micro_bs():
+    """compute_spmd_g4_metrics scales examples/s by serial_accum * micro_bs."""
+    from tt_bio.train.spmd_rfd4 import compute_spmd_g4_metrics
+
+    times = [2.0] * 8
+    depths = [2] * 8
+    base = compute_spmd_g4_metrics(times, depths, world=32, warmup=2)
+    acc4 = compute_spmd_g4_metrics(times, depths, world=32, warmup=2, serial_accum=4)
+    mb4_acc2 = compute_spmd_g4_metrics(times, depths, world=32, warmup=2, serial_accum=2, micro_bs=4)
+    assert abs(base["ex_s_total"] - 16.0) < 1e-9
+    assert abs(acc4["ex_s_total"] - 64.0) < 1e-9
+    assert abs(mb4_acc2["ex_s_total"] - 128.0) < 1e-9
+    assert abs(mb4_acc2["ex_s_per_chip"] - 4.0) < 1e-9
+
+
+def test_rfd4_run_cli_allows_mesh_with_serial_accum(tmp_path):
+    """--mesh 8x4 --serial-accum 4 passes CLI validation (no longer rejected)."""
+    import inspect
+    from tt_bio.train import rfd4_run
+
+    src = inspect.getsource(rfd4_run.main)
+    assert "--mesh cannot be combined with --serial-accum" not in src
+    assert "elif a.serial_accum > 1 and a.resident and spmd_mesh_shape is not None:" in src
+    sig = inspect.signature(rfd4_run.train_rfd4)
+    assert "serial_accum" in sig.parameters
+
+
+
+
 
 

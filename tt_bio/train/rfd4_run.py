@@ -643,8 +643,6 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             raise SystemExit("--mesh cannot be combined with --dp-cards")
         if a.curve_dump:
             raise SystemExit("--mesh cannot be combined with --curve-dump")
-        if a.serial_accum != 1:
-            raise SystemExit("--mesh cannot be combined with --serial-accum > 1")
         a.resident = True
     if a.serial_accum < 1:
         raise SystemExit("--serial-accum must be >= 1")
@@ -1447,8 +1445,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 pair_3d = None
             return tok, attn, pair_3d, pair_c, res_tok, res_pair_c
 
-        def real_example_spmd(step):
+        def real_example_spmd(step, *, depth_step=None, total_micro_steps=None):
             """SPMD data-parallel real step across all ``world`` chips of a MeshDevice."""
+            d_step = step if depth_step is None else int(depth_step)
+            n_total_micro = a.steps if total_micro_steps is None else int(total_micro_steps)
             from tt_bio.train.mesh_dp import (
                 MeshBridge, can_project_pair_on_device, can_project_target_on_device,
                 project_linear_conditioning_spmd, project_pair_conditioning_spmd,
@@ -1467,9 +1467,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 cond_only_keys = frozenset({"padding_mask", *cond_reg.names})
             if live_bridge is not None:
                 def _fetch_live_step(s_idx: int, pool=None):
+                    opt_step = s_idx // a.serial_accum
                     raws = [
                         live_bridge.next_raw(
-                            step=s_idx, example_idx=(s_idx * host_world + host_rank) * world + r
+                            step=opt_step, example_idx=(s_idx * host_world + host_rank) * world + r
                         )
                         for r in range(world)
                     ]
@@ -1517,7 +1518,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _prefetch_submitted = [False]
 
                 def _submit_next_prefetch():
-                    if not _prefetch_submitted[0] and can_bg_live and (step + 1) < a.steps:
+                    if not _prefetch_submitted[0] and can_bg_live and (step + 1) < n_total_micro:
                         _prefetch_submitted[0] = True
                         spmd_prefetcher.submit_live(
                             step + 1, lambda pool, s_idx=step + 1: _fetch_live_step(s_idx, pool=pool),
@@ -1545,7 +1546,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _prefetch_submitted = [False]
 
                 def _submit_next_prefetch():
-                    if not _prefetch_submitted[0] and spmd_prefetcher is not None and (step + 1) < a.steps:
+                    if not _prefetch_submitted[0] and spmd_prefetcher is not None and (step + 1) < n_total_micro:
                         _prefetch_submitted[0] = True
                         _, next_rank_bts, _ = select_rank_batches(
                             batch_pool, (step + 1) * host_world + host_rank, world, stack=False
@@ -1557,11 +1558,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             rank_refs = [it[4] for it in rank_items]
             K = int(rank_bts[0]["padding_mask"].shape[0])
             if depths_seq:
-                step_depth = int(depths_seq[step % len(depths_seq)])
+                step_depth = int(depths_seq[d_step % len(depths_seq)])
             elif a.depth_override > 0:
                 step_depth = int(a.depth_override)
             elif host_world > 1 and batches:
-                step_depth = max(1, int(batches[(step * world * host_world) % len(batches)][2]["depth"]))
+                step_depth = max(1, int(batches[(d_step * world * host_world) % len(batches)][2]["depth"]))
             else:
                 step_depth = max(1, int(rank_metas[0]["depth"]))
             cur.update(name=rank_names[0], bt=rank_bts[0], meta=rank_metas[0], ref=rank_refs[0], K=K, depth=step_depth)
@@ -2668,6 +2669,119 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         winner=wins_acc[0], winners=wins_acc, depth_upstream=cur["depth"],
                         depth_used=cur["depth"], terms=terms_acc, upstream_terms=ref_acc,
                     )
+            elif a.serial_accum > 1 and a.resident and spmd_mesh_shape is not None:
+                # Device-resident gradient accumulation on SPMD MeshDevice: run A micro-steps
+                # accumulating fp32 gradients on device (and host_glue_params on CPU) before a
+                # single intra-Galaxy CCL + cross-Galaxy host_ring + Muon/Adam/EMA step.
+                from tt_bio.train.mesh_dp import read_sharded as _read_sharded_acc
+                losses_acc = []
+                per_rank_losses_acc = []
+                terms_acc, ref_acc, meta0 = None, None, None
+                wins_acc, names_acc = [], []
+                phase_acc: dict[str, float] = {}
+                fwd_acc_s = 0.0
+                bwd_acc_s = 0.0
+                extra_mem = 0
+                acc_dev_grads = {}
+                total_micro = a.steps * a.serial_accum
+                for m_idx in range(a.serial_accum):
+                    m_step = step * a.serial_accum + m_idx
+                    _tf0 = time.time()
+                    if real:
+                        s_m, z_m, ctx_m = real_example_spmd(
+                            m_step, depth_step=step, total_micro_steps=total_micro,
+                        )
+                        close_rec()
+                        ttnn.synchronize_device(dev)
+                        _tf1 = time.time()
+                        fwd_acc_s += _tf1 - _tf0
+                        if m_idx == 0:
+                            retained = used() - base
+                        l_m, tm_m, rf_m, pr_l_m = real_loss_spmd(s_m, ctx_m)
+                        ttnn.synchronize_device(dev)
+                        extra_mem = max(extra_mem, used())
+                        losses_acc.append(float(l_m))
+                        per_rank_losses_acc.extend(round(x, 6) for x in pr_l_m)
+                        wins_acc.append(ctx_m["win_indices"][0])
+                        names_acc.append(ctx_m["rank_names"][0])
+                        if m_idx == 0:
+                            terms_acc, ref_acc, meta0 = tm_m, rf_m, ctx_m["rank_metas"][0]
+                        if a.phase_timing and ctx_m.get("phase"):
+                            for pk, pv in ctx_m["phase"].items():
+                                if isinstance(pv, (int, float)):
+                                    phase_acc[pk] = round(phase_acc.get(pk, 0.0) + float(pv), 5)
+                        if "traced_dev_grads" in ctx_m:
+                            dg_m = ctx_m.pop("traced_dev_grads")
+                            free_skip_m = set(ctx_m.pop("traced_free_skip", ()))
+                            id_m = ctx_m.pop("traced_idle", [])
+                        else:
+                            dg_m, id_m = dfolds.tape_backward(opt.master)
+                            ag.release_pins()
+                            free_skip_m = set()
+                            extra_g = ctx_m.pop("extra_dev_grads", None)
+                            if extra_g:
+                                for kg, gg in extra_g.items():
+                                    if kg in dg_m:
+                                        sg = ttnn.add(dg_m[kg], gg)
+                                        ttnn.deallocate(dg_m[kg])
+                                        ttnn.deallocate(gg)
+                                        dg_m[kg] = sg
+                                    else:
+                                        dg_m[kg] = gg
+                        ttnn.synchronize_device(dev)
+                        bwd_acc_s += time.time() - _tf1
+                    else:
+                        s_m, z_m = one_example(m_step, True)
+                        close_rec()
+                        ttnn.synchronize_device(dev)
+                        _tf1 = time.time()
+                        fwd_acc_s += _tf1 - _tf0
+                        if m_idx == 0:
+                            retained = used() - base
+                        st_m = s_m if isinstance(s_m, ag.Tensor) else ag.Tensor(s_m)
+                        s_all = _read_sharded_acc(st_m.value, dev).float().reshape(world, *Cs.shape)
+                        losses_acc.append(float(((s_all * Cs.unsqueeze(0)).sum(dim=(1, 2, 3)) / numel).mean()))
+                        ag.backward([st_m], [seed_s])
+                        ttnn.synchronize_device(dev)
+                        dg_m, id_m = dfolds.tape_backward(opt.master)
+                        ag.release_pins()
+                        free_skip_m = set()
+                        ttnn.synchronize_device(dev)
+                        bwd_acc_s += time.time() - _tf1
+                    acc_idle = set(id_m) if m_idx == 0 else (acc_idle & set(id_m))
+                    for k_g, v_g in dg_m.items():
+                        if v_g is None:
+                            continue
+                        if k_g in acc_dev_grads and acc_dev_grads[k_g] is not None:
+                            prev_g = acc_dev_grads[k_g]
+                            acc_dev_grads[k_g] = ttnn.add(prev_g, v_g)
+                            ttnn.deallocate(prev_g)
+                            if k_g not in free_skip_m:
+                                ttnn.deallocate(v_g)
+                        else:
+                            # Clone trace-owned buffers so the next micro-step replay cannot overwrite them.
+                            acc_dev_grads[k_g] = ttnn.clone(v_g) if k_g in free_skip_m else v_g
+                    del s_m, z_m
+                ttnn.synchronize_device(dev)
+                t1 = t0 + fwd_acc_s
+                t2 = t1 + bwd_acc_s
+                after_bwd = used()
+                loss = float(sum(losses_acc) / len(losses_acc))
+                s = z = st = None
+                if real:
+                    _up_w0 = int(meta0["winners"][0]) if (meta0 and len(meta0.get("winners", ()))) else -1
+                    extra = dict(
+                        serial_accum=a.serial_accum, dev_after_heads_B=extra_mem,
+                        batch=names_acc[0], batches=names_acc,
+                        winner=wins_acc[0], winners=wins_acc,
+                        upstream_winner=(None if _up_w0 < 0 else _up_w0),
+                        depth_upstream=cur["depth"], depth_used=cur["depth"],
+                        per_rank_losses=per_rank_losses_acc,
+                        terms=terms_acc, upstream_terms=ref_acc,
+                        **({"phase": phase_acc} if a.phase_timing else {}),
+                    )
+                else:
+                    extra = dict(serial_accum=a.serial_accum)
             elif spmd_mesh_shape is not None and real:
                 s, z, ctx = real_example_spmd(step)
                 close_rec()
@@ -3236,6 +3350,7 @@ def train_rfd4(
     optimizer: str = "muon",
     resident: bool = True,
     mesh: str | None = None,
+    serial_accum: int = 1,
     conditioning=None,
     ae_encoder=None,
     ae_backend: str = "auto",
@@ -3281,6 +3396,8 @@ def train_rfd4(
         argv.append("--resident")
     if mesh:
         argv += ["--mesh", str(mesh)]
+    if serial_accum and int(serial_accum) > 1:
+        argv += ["--serial-accum", str(int(serial_accum))]
     if depth_override:
         argv += ["--depth-override", str(int(depth_override))]
     if metrics_jsonl:

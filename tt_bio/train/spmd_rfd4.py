@@ -181,6 +181,8 @@ def compute_spmd_g4_metrics(
     world: int,
     *,
     warmup: int = 5,
+    serial_accum: int = 1,
+    micro_bs: int = 1,
     single_chip_step_s: Optional[float] = None,
     b200_ex_s_per_gpu: float = B200_REF_EX_S_PER_GPU,
     dgx_b200_gpus: int = DGX_B200_GPUS,
@@ -200,9 +202,10 @@ def compute_spmd_g4_metrics(
     med_s = sorted_s[n // 2] if (n % 2 == 1) else 0.5 * (sorted_s[n // 2 - 1] + sorted_s[n // 2])
     mean_depth = sum(timed_d) / len(timed_d) if timed_d else float("nan")
 
-    # Throughput in examples/s across all ``world`` chips (1 example/chip/step).
-    ex_s_total = float(world) / mean_s
-    ex_s_per_chip = 1.0 / mean_s
+    # Throughput in examples/s across all ``world`` chips (micro_bs * serial_accum examples/chip/step).
+    ex_per_chip_step = float(int(serial_accum) * int(micro_bs))
+    ex_s_total = float(world) * ex_per_chip_step / mean_s
+    ex_s_per_chip = ex_per_chip_step / mean_s
     # Per-chip $ basis: bh_galaxy_usd / bh_galaxy_chips; whole Galaxy at world=32 is identical.
     bh_usd_for_world = bh_galaxy_usd * (float(world) / float(bh_galaxy_chips))
     b200_ex_s_dgx = float(dgx_b200_gpus) * float(b200_ex_s_per_gpu)
