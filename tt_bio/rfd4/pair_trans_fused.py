@@ -383,7 +383,7 @@ def _build_relu_bw_bias(dout, h, out, db, device):
         writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
     cfg = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi2 if fpu_fast else ttnn.MathFidelity.HiFi4,
+        math_fidelity=ttnn.MathFidelity.HiFi4,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
     )
@@ -597,7 +597,7 @@ def _build_col_sum(x, out_sum, out_cast, device):
         writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
     cfg = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi2 if x.dtype == ttnn.bfloat16 else ttnn.MathFidelity.HiFi4,
+        math_fidelity=ttnn.MathFidelity.HiFi4,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
     )
