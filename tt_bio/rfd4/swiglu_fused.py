@@ -47,6 +47,33 @@ REJECTS: dict = {}
 
 _CACHE_FWD: dict = {}
 _CACHE_BW: dict = {}
+ADDR_WRITE_MODE: str | None = None
+
+
+def _set_addr_mode(pd, n_common_r: int) -> None:
+    global ADDR_WRITE_MODE
+    if ADDR_WRITE_MODE is None:
+        probe = 0xABCD1234
+        pd.kernels[0].common_runtime_args = [probe] + [0] * (n_common_r - 1)
+        ADDR_WRITE_MODE = (
+            "in_place" if list(pd.kernels[0].common_runtime_args)[0] == probe else "rebuild_pd"
+        )
+        pd.kernels[0].common_runtime_args = [0] * n_common_r
+
+
+def _apply_addrs(entry: dict, common_r: list[int], common_w: list[int]):
+    if ADDR_WRITE_MODE == "in_place":
+        pd = entry["pd"]
+        pd.kernels[0].common_runtime_args = common_r
+        pd.kernels[1].common_runtime_args = common_w
+        return pd
+    reader, writer, compute = entry["kernels"]
+    reader.common_runtime_args = common_r
+    writer.common_runtime_args = common_w
+    pd = entry["pd"] = ttnn.ProgramDescriptor(
+        kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"]
+    )
+    return pd
 
 
 def _reject(kind: str, reason: str, shape):
@@ -219,7 +246,9 @@ def _build_fwd(inputs, out, device, *, packed: bool, kt: int):
         _cb(1, ttnn.bfloat16, core_grid),
         _cb(16, out.dtype, core_grid),
     ]
-    return {"kernels": [reader, writer, compute], "cbs": cbs}
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    _set_addr_mode(pd, len(inputs))
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs}
 
 
 def _build_bw(d, inputs, outs, device, *, packed: bool, kt: int):
@@ -278,7 +307,9 @@ def _build_bw(d, inputs, outs, device, *, packed: bool, kt: int):
         _cb(16, d.dtype, core_grid),
         _cb(17, d.dtype, core_grid),
     ]
-    return {"kernels": [reader, writer, compute], "cbs": cbs}
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    _set_addr_mode(pd, len(inputs))
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs}
 
 
 def swiglu_fwd_packed(xg, memory_config=None):
@@ -297,10 +328,7 @@ def swiglu_fwd_packed(xg, memory_config=None):
     entry = _CACHE_FWD.get(key)
     if entry is None:
         entry = _CACHE_FWD[key] = _build_fwd([xg], out, device, packed=True, kt=kt)
-    reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [xg.buffer_address()]
-    writer.common_runtime_args = [out.buffer_address()]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    pd = _apply_addrs(entry, [xg.buffer_address()], [out.buffer_address()])
     ttnn.generic_op([xg, out], pd)
     STATS["fwd_packed"][0] += 1
     return out
@@ -319,10 +347,7 @@ def swiglu_bw_packed(d, xg, memory_config=None):
     entry = _CACHE_BW.get(key)
     if entry is None:
         entry = _CACHE_BW[key] = _build_bw(d, [d, xg], [dxg], device, packed=True, kt=kt)
-    reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [d.buffer_address(), xg.buffer_address()]
-    writer.common_runtime_args = [dxg.buffer_address()]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    pd = _apply_addrs(entry, [d.buffer_address(), xg.buffer_address()], [dxg.buffer_address()])
     ttnn.generic_op([d, xg, dxg], pd)
     STATS["bw_packed"][0] += 1
     return dxg
@@ -340,10 +365,7 @@ def swiglu_fwd_split(a, g, memory_config=None):
     entry = _CACHE_FWD.get(key)
     if entry is None:
         entry = _CACHE_FWD[key] = _build_fwd([a, g], out, device, packed=False, kt=0)
-    reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [a.buffer_address(), g.buffer_address()]
-    writer.common_runtime_args = [out.buffer_address()]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    pd = _apply_addrs(entry, [a.buffer_address(), g.buffer_address()], [out.buffer_address()])
     ttnn.generic_op([a, g, out], pd)
     STATS["fwd_split"][0] += 1
     return out
@@ -363,10 +385,11 @@ def swiglu_bw_split(d, a, g, memory_config=None):
     entry = _CACHE_BW.get(key)
     if entry is None:
         entry = _CACHE_BW[key] = _build_bw(d, [d, a, g], [da, dg], device, packed=False, kt=0)
-    reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [d.buffer_address(), a.buffer_address(), g.buffer_address()]
-    writer.common_runtime_args = [da.buffer_address(), dg.buffer_address()]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    pd = _apply_addrs(
+        entry,
+        [d.buffer_address(), a.buffer_address(), g.buffer_address()],
+        [da.buffer_address(), dg.buffer_address()],
+    )
     ttnn.generic_op([d, a, g, da, dg], pd)
     STATS["bw_split"][0] += 1
     return da, dg

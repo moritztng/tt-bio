@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Fused Post-SDPA Head-Merge (+ optional typecast + optional sigmoid-gate) forward reader.
-// Reads head-major o ([B, H, N, D]) via head-merge page re-indexing and flat g ([B, N, H*D])
-// in GRAN-tile blocks across the full compute grid.
+// Fused Post-SDPA Head-Merge (+ optional typecast + optional sigmoid-gate) forward reader (v2).
+// Optimizations:
+//   - Incremental (b, lt, h, s) counters (eliminates 6 RISC-V software divisions per tile!)
+//   - Bank-staggered DRAM reads within each GRAN block
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -20,6 +21,7 @@ void kernel_main() {
     constexpr uint32_t DT = get_compile_time_arg_val(3);
     constexpr uint32_t DO_GATE = get_compile_time_arg_val(4);
     constexpr uint32_t H = Kt / DT;
+    constexpr uint32_t LTDT = LT * DT;
     constexpr uint32_t cb_o = 0, cb_g = 1;
 
     constexpr auto o_args = TensorAccessorArgs<5>();
@@ -30,7 +32,15 @@ void kernel_main() {
     const uint32_t to = get_tile_size(cb_o);
     const uint32_t tg = DO_GATE ? get_tile_size(cb_g) : 0;
 
+    // Decompose first_tile ONCE outside the loop.
     uint32_t p = first_tile;
+    uint32_t r = p / Kt;
+    uint32_t c = p - r * Kt;
+    uint32_t b = r / LT;
+    uint32_t lt = r - b * LT;
+    uint32_t h = c / DT;
+    uint32_t s = c - h * DT;
+
     for (uint32_t i = 0; i < num_tiles; i += GRAN) {
         const uint32_t n = (num_tiles - i < GRAN) ? (num_tiles - i) : GRAN;
         cb_reserve_back(cb_o, n);
@@ -40,16 +50,22 @@ void kernel_main() {
         uint32_t wo = get_write_ptr(cb_o);
         uint32_t wg = DO_GATE ? get_write_ptr(cb_g) : 0;
         for (uint32_t j = 0; j < n; ++j, ++p) {
-            const uint32_t r = p / Kt;
-            const uint32_t c = p % Kt;
-            const uint32_t b = r / LT;
-            const uint32_t lt = r % LT;
-            const uint32_t op = ((b * H + (c / DT)) * LT + lt) * DT + (c % DT);
+            const uint32_t op = ((b * H + h) * LT + lt) * DT + s;
             noc_async_read_page(op, so, wo);
             wo += to;
             if constexpr (DO_GATE) {
                 noc_async_read_page(p, sg, wg);
                 wg += tg;
+            }
+            if (++s == DT) {
+                s = 0;
+                if (++h == H) {
+                    h = 0;
+                    if (++lt == LT) {
+                        lt = 0;
+                        ++b;
+                    }
+                }
             }
         }
         noc_async_read_barrier();

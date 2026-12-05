@@ -2,37 +2,27 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// rfd4_gate_res backward compute (tt_bio/rfd4/gate_res_fused.py):
-// Single-pass fp32-DEST backward (no L1 scratch pass):
-//   d  = DUAL_IN ? (f32(gy) + f32(glo)) : f32(gy)
-//   dx = d  (packed directly to cb_dx when WRITE_DX=1; host aliases dx = gy otherwise)
-//   dm = MASKED ? (d * col0(mask)) : d
-//   USE_SIGMOID=1: s = sigmoid(g); dh = dm * s; dg = dm * h * s * (1 - s)
-//                  with s*(1-s) = 0.25 - (s - 0.5)^2 computed in-place in DST 3!
-//   USE_SIGMOID=0: dh = dm * g;    dg = dm * h
-// When BCAST_G=1 (g is [B, 1, D]), accumulates dg across Nt vertical tiles in fp32 L1,
-// splits into hi+lo bf16 tiles (~16-bit mantissa), and reduces 32 rows into row 0 via REDUCE_COL.
+// rfd4_gate_res backward compute (v2):
+// Replaces 9 serial SFPU passes + 7 SFPU program switches with 1 fused 23-bit minimax-exp+NR
+// SFPU pass (gate_res_sfpu.hpp) for both BCAST_G=0 and BCAST_G=1.
 #include <cstdint>
 
 #define REDUCE_OP PoolType::SUM
 #define REDUCE_DIM ReduceDim::REDUCE_COL
+#include "api/compute/bcast.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
-#include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 
 #include "../common/rne_bf16.hpp"
 #include "../genq/genq_split.h"
+#include "gate_res_sfpu.hpp"
 
 static_assert(DST_ACCUM_MODE == 1, "rfd4_gate_res backward requires 32-bit DEST (fp32_dest_acc_en)");
-
-static constexpr uint32_t NEG_HALF_BITS = 0xBF000000u;  // -0.5f
-static constexpr uint32_t QUARTER_BITS = 0x3E800000u;   // +0.25f
 
 static inline void rne_bf16_init() {
     MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
@@ -82,6 +72,9 @@ void kernel_main() {
     constexpr uint32_t cb_dx = 18;
 
     binary_op_init_common(cb_gy, cb_g, cb_dh);
+    if constexpr (USE_SIGMOID) {
+        gr_sfpu_init();
+    }
     if constexpr (MASKED || BCAST_G) {
         cb_wait_front(cb_ones, 1);
     }
@@ -107,11 +100,6 @@ void kernel_main() {
                     cb_reserve_back(cb_dx, 1);
                 }
 
-                // Single-pass DST layout:
-                //   DST 0 = dx (exact fp32, never overwritten when WRITE_DX=1!)
-                //   DST 1 = dm (when MASKED) -> dh (RNE bf16)
-                //   DST 2 = h -> h*dm -> dg_tile -> dg_acc (exact fp32)
-                //   DST 3 = mask (fresh zero) / row0(g) (fresh zero) -> s -> s*(1-s)
                 tile_regs_acquire();
                 reconfig_data_format_srca(cb_gy);
                 copy_tile_to_dst_init_short(cb_gy);
@@ -120,56 +108,29 @@ void kernel_main() {
                     reconfig_data_format_srca(cb_glo);
                     copy_tile_to_dst_init_short(cb_glo);
                     copy_tile(cb_glo, 0, 1);  // DST 1 = glo
-                    add_binary_tile_init();
-                    add_binary_tile(0, 1, 0);  // DST 0 = d = gy + glo (exact fp32!)
+                    gr_add_tile<1, false>(0);  // DST 0 = d = gy + glo (exact fp32!)
                 }
                 if constexpr (MASKED) {
-                    // Fresh zeroed DST 2 holds mask (never collides with DST 3 for row0(g)!).
                     reconfig_data_format(cb_ones, cb_m);
                     mul_bcast_cols_init_short(cb_ones, cb_m);
                     mul_tiles_bcast_cols(cb_ones, cb_m, 0, 0, 2);
-                    mul_binary_tile_init();
-                    mul_binary_tile(0, 2, 1);  // DST 1 = dm = d * mask
+                    gr_mul_to_c_tile<2, 1>(0);  // DST 1 = dm = d * mask
                 }
-                // Fresh zeroed DST 3 holds row0(g).
                 reconfig_data_format(cb_ones, cb_g);
                 mul_bcast_rows_init_short(cb_ones, cb_g);
                 mul_tiles_bcast_rows(cb_ones, cb_g, 0, 0, 3);  // DST 3 = row0(g)
                 reconfig_data_format_srca(cb_h);
                 copy_tile_to_dst_init_short(cb_h);
-                copy_tile(cb_h, 0, 2);  // DST 2 = h (overwrites mask cleanly)
+                copy_tile(cb_h, 0, 2);  // DST 2 = h
 
                 constexpr uint32_t DM_DST = MASKED ? 1 : 0;
-                if constexpr (USE_SIGMOID) {
-                    sigmoid_tile_init();
-                    sigmoid_tile(3);  // DST 3 = s
-                    mul_binary_tile_init();
-                    mul_binary_tile(2, DM_DST, 2);  // DST 2 = h * dm
-                    mul_binary_tile(DM_DST, 3, 1);  // DST 1 = dh = dm * s
-                    binop_with_scalar_tile_init();
-                    add_unary_tile(3, NEG_HALF_BITS);  // DST 3 = s - 0.5
-                    mul_binary_tile_init();
-                    mul_binary_tile(3, 3, 3);          // DST 3 = (s - 0.5)^2
-                    binop_with_scalar_tile_init();
-                    rsub_unary_tile(3, QUARTER_BITS);  // DST 3 = 0.25 - (s - 0.5)^2 = s*(1-s)
-                    mul_binary_tile_init();
-                    mul_binary_tile(2, 3, 2);          // DST 2 = dg_tile
-                } else {
-                    mul_binary_tile_init();
-                    mul_binary_tile(2, DM_DST, 2);  // DST 2 = dg_tile = h * dm
-                    mul_binary_tile(DM_DST, 3, 1);  // DST 1 = dh = dm * g
-                }
-
-                rne_bf16_init();
-                rne_bf16_dst(1);  // exact RNE bf16 for dh
+                gr_bw_tile<USE_SIGMOID != 0, DM_DST, false>(0);  // DST 1 = dh (RNE bf16), DST 2 = dg (fp32)
 
                 if (nt > 0) {
-                    // Use DST 3 (now free!) to load running fp32 sum without clobbering DST 0 (dx)!
                     reconfig_data_format_srca(cb_dg_acc);
                     copy_tile_to_dst_init_short(cb_dg_acc);
                     copy_tile(cb_dg_acc, 0, 3);
-                    add_binary_tile_init();
-                    add_binary_tile(2, 3, 2);  // DST 2 = running fp32 sum
+                    gr_add_tile<1, false>(2);  // DST 2 += DST 3 (running fp32 sum)
                 }
                 tile_regs_commit();
 
@@ -203,26 +164,25 @@ void kernel_main() {
             }
             cb_pop_front(cb_g, 1);
 
-            // Split exact fp32 cb_dg_acc into hi + lo bf16 tiles (~16-bit mantissa) so REDUCE_COL
-            // accumulates both into fp32 DEST without bf16 SrcA truncation loss!
+            // Split exact fp32 cb_dg_acc into hi + lo bf16 tiles (~16-bit mantissa) for REDUCE_COL.
             cb_wait_front(cb_dg_acc, 1);
             cb_reserve_back(cb_dg_red, 2);
             tile_regs_acquire();
             reconfig_data_format_srca(cb_dg_acc);
             copy_tile_to_dst_init_short(cb_dg_acc);
-            copy_tile(cb_dg_acc, 0, 0);  // DST 0 = exact fp32 S
-            copy_tile(cb_dg_acc, 0, 1);  // DST 1 = exact fp32 S -> hi
+            copy_tile(cb_dg_acc, 0, 0);
+            copy_tile(cb_dg_acc, 0, 1);
             rne_bf16_init();
-            rne_bf16_dst(1);             // DST 1 = hi = rne_bf16(S)
+            rne_bf16_dst(1);
             sub_binary_tile_init();
-            sub_binary_tile(0, 1, 0);    // DST 0 = lo = S - hi
+            sub_binary_tile(0, 1, 0);
             rne_bf16_init();
-            rne_bf16_dst(0);             // DST 0 = rne_bf16(lo)
+            rne_bf16_dst(0);
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_dg_red);
-            pack_tile(1, cb_dg_red);     // tile 0 = hi
-            pack_tile(0, cb_dg_red);     // tile 1 = lo
+            pack_tile(1, cb_dg_red);
+            pack_tile(0, cb_dg_red);
             tile_regs_release();
             cb_pop_front(cb_dg_acc, 1);
             cb_push_back(cb_dg_red, 2);
@@ -245,6 +205,9 @@ void kernel_main() {
             tile_regs_release();
             cb_pop_front(cb_dg_red, 2);
             cb_push_back(cb_dg, 1);
+            if constexpr (USE_SIGMOID) {
+                gr_sfpu_init();  // restore prgm consts after reduce/rne
+            }
         }
     } else {
         uint32_t col = MASKED ? (first_unit % Wt) : 0;
@@ -275,7 +238,6 @@ void kernel_main() {
                 cb_reserve_back(cb_dx, n);
             }
 
-            // Single-pass per-tile loop: computes dx (DST 0), dh (DST 1), dg (DST 2) in ONE acquire!
             for (uint32_t j = 0; j < n; ++j) {
                 tile_regs_acquire();
                 reconfig_data_format_srca(cb_gy);
@@ -285,47 +247,22 @@ void kernel_main() {
                     reconfig_data_format_srca(cb_glo);
                     copy_tile_to_dst_init_short(cb_glo);
                     copy_tile(cb_glo, j, 1);  // DST 1 = glo
-                    add_binary_tile_init();
-                    add_binary_tile(0, 1, 0);  // DST 0 = dx = gy + glo (exact fp32!)
+                    gr_add_tile<1, false>(0);  // DST 0 = dx = gy + glo (exact fp32!)
                 }
                 if constexpr (MASKED) {
                     reconfig_data_format(cb_ones, cb_m);
                     mul_bcast_cols_init_short(cb_ones, cb_m);
                     mul_tiles_bcast_cols(cb_ones, cb_m, 0, 0, 3);  // fresh zeroed DST 3 = mask
-                    mul_binary_tile_init();
-                    mul_binary_tile(0, 3, 1);  // DST 1 = dm = d * mask (DST 0 = dx preserved!)
+                    gr_mul_to_c_tile<3, 1>(0);  // DST 1 = dm = d * mask (DST 0 = dx preserved!)
                 }
                 reconfig_data_format_srca(cb_h);
                 copy_tile_to_dst_init_short(cb_h);
                 copy_tile(cb_h, j, 2);  // DST 2 = h
-                reconfig_data_format_srca(cb_g);
-                copy_tile_to_dst_init_short(cb_g);
+                // cb_h and cb_g are both bf16 -> skip redundant reconfig/init!
                 copy_tile(cb_g, j, 3);  // DST 3 = g (overwrites mask cleanly)
 
                 constexpr uint32_t DM_DST = MASKED ? 1 : 0;
-                if constexpr (USE_SIGMOID) {
-                    sigmoid_tile_init();
-                    sigmoid_tile(3);  // DST 3 = s
-                    mul_binary_tile_init();
-                    mul_binary_tile(2, DM_DST, 2);  // DST 2 = h * dm
-                    mul_binary_tile(DM_DST, 3, 1);  // DST 1 = dh = dm * s
-                    binop_with_scalar_tile_init();
-                    add_unary_tile(3, NEG_HALF_BITS);  // DST 3 = s - 0.5
-                    mul_binary_tile_init();
-                    mul_binary_tile(3, 3, 3);          // DST 3 = (s - 0.5)^2
-                    binop_with_scalar_tile_init();
-                    rsub_unary_tile(3, QUARTER_BITS);  // DST 3 = 0.25 - (s - 0.5)^2 = s*(1-s)
-                    mul_binary_tile_init();
-                    mul_binary_tile(2, 3, 2);          // DST 2 = dg = h * dm * s * (1 - s)
-                } else {
-                    mul_binary_tile_init();
-                    mul_binary_tile(2, DM_DST, 2);  // DST 2 = dg = h * dm
-                    mul_binary_tile(DM_DST, 3, 1);  // DST 1 = dh = dm * g
-                }
-
-                rne_bf16_init();
-                rne_bf16_dst(1);
-                rne_bf16_dst(2);
+                gr_bw_tile<USE_SIGMOID != 0, DM_DST, true>(0);  // DST 1 = dh (RNE bf16), DST 2 = dg (RNE bf16)
                 tile_regs_commit();
 
                 tile_regs_wait();
@@ -335,7 +272,7 @@ void kernel_main() {
                 }
                 pack_reconfig_data_format(cb_dh);
                 pack_tile(1, cb_dh);
-                pack_reconfig_data_format(cb_dg);
+                // cb_dh and cb_dg are both bf16 -> skip redundant pack_reconfig!
                 pack_tile(2, cb_dg);
                 tile_regs_release();
             }
