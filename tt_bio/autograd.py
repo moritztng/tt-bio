@@ -1185,6 +1185,14 @@ def _matmul(a, b, **kw):
     `sampler.dc.w_lin_*` gradients. The narrower operand is promoted to fp32, which is exact,
     and nothing changes where the dtypes already agree.
     """
+    if (kw.get("transpose_b") and not kw.get("transpose_a")
+            and kw.get("program_config") is None and kw.get("config") is None
+            and kw.get("core_grid") is None and kw.get("memory_config") is None
+            and kw.get("dtype") in (None, a.dtype)
+            and _mmvjp_dx_narrow_ok(a, b, False)):
+        out = _mmvjp_dx(a, b, kw.get("compute_kernel_config"), pre=False)
+        if out is not None:
+            return out
     kw = _mm_layout.plan(a, b, kw)
     if (MM_SMALL_CORE_GRID and "program_config" not in kw and "core_grid" not in kw
             and len(a.shape) == 2 and len(b.shape) == 2
@@ -1284,12 +1292,12 @@ def _mmvjp_dx_narrow_ok(v, w, pre: bool) -> bool:
 
 #: BH 1350 MHz swept (Kt, Nt) -> (M_block, K_block, N_block, subblock_h, subblock_w) for long-M dX.
 _MMVJP_DX_KT_NT = {
-    (24, 12): (8, 6, 2, 4, 1),
+    (24, 12): (8, 8, 2, 4, 1),
     (12, 24): (8, 4, 4, 1, 4),
-    (32, 12): (8, 4, 2, 4, 1),
-    (12, 12): (8, 2, 2, 2, 2),
+    (32, 12): (8, 8, 2, 2, 2),
+    (12, 12): (8, 4, 2, 2, 2),
     (12, 8): (8, 6, 4, 1, 4),
-    (8, 12): (8, 8, 2, 2, 2),
+    (8, 12): (8, 8, 2, 1, 2),
     (1, 12): (4, 1, 4, 2, 2),
 }
 
@@ -1305,7 +1313,10 @@ def _mmvjp_config(M: int, K: int, N: int, table: dict, device, *, fill_small: bo
     if spec is None:
         if not fill_small:
             if Mt >= 128:
-                spec = _MMVJP_DX_KT_NT.get((Kt, Nt))
+                if int(grid.x) >= 12 and (Kt, Nt) == (12, 32) and Mt % 16 == 0:
+                    spec = (16, 6, 4, 1, 4)
+                else:
+                    spec = _MMVJP_DX_KT_NT.get((Kt, Nt))
             if spec is None and Mt >= 128 and Kt % 4 == 0 and Nt >= 8:
                 if Nt <= 12 and Nt % 2 == 0:
                     spec = (8, 4, 2, 2, 2)
