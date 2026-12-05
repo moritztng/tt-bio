@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Batched TriangleMultiplication inverse channel-move reader (multi-core).
-// Reads x [B, C, N, N] (N, C multiples of 32) in (b, it, jt, ct) groups and gathers 32 tiles -> c_0.
-// Shared by `trimul_move_back` (with optional RPB_SPLIT dual-NOC staging) and `trimul_gated_move_bw`.
+// Reads x [B, C, N, N] (N, C multiples of 32) in (b, it, jt, ct) groups and gathers 32 tiles -> c_0
+// in 4-tile batches (GATHER_GRAN=4).
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -77,37 +77,41 @@ void kernel_main() {
 #endif
         noc_async_read_one_packet_set_state(gather_state_addr, FACE_ROW_BYTES);
 
-        for (uint32_t il = 0; il < TILE_HEIGHT; ++il) {
-            cb_reserve_back(in_cb_id, 1);
-            const uint32_t dst_tile_base = get_write_ptr(in_cb_id);
-
-            const uint32_t src_il = group_l1_base
-                                  + (il / FACE_HEIGHT) * NUM_FACES_W * FACE_BYTES
-                                  + (il % FACE_HEIGHT) * FACE_ROW_BYTES;
-            uint32_t s0 = src_il;
-            uint32_t s1 = src_il + FACE_BYTES;
-            uint32_t d0 = dst_tile_base;
-            uint32_t d1 = dst_tile_base + FACE_BYTES;
-            for (uint32_t cl = 0; cl < FACE_HEIGHT; ++cl) {
-                noc_async_read_one_packet_with_state(s0, d0);
-                noc_async_read_one_packet_with_state(s1, d1);
-                s0 += tile_bytes;
-                s1 += tile_bytes;
-                d0 += FACE_ROW_BYTES;
-                d1 += FACE_ROW_BYTES;
-            }
-            d0 = dst_tile_base + 2 * FACE_BYTES;
-            d1 = dst_tile_base + 3 * FACE_BYTES;
-            for (uint32_t cl = FACE_HEIGHT; cl < TILE_HEIGHT; ++cl) {
-                noc_async_read_one_packet_with_state(s0, d0);
-                noc_async_read_one_packet_with_state(s1, d1);
-                s0 += tile_bytes;
-                s1 += tile_bytes;
-                d0 += FACE_ROW_BYTES;
-                d1 += FACE_ROW_BYTES;
+        constexpr uint32_t GATHER_GRAN = 4;
+        for (uint32_t il0 = 0; il0 < TILE_HEIGHT; il0 += GATHER_GRAN) {
+            cb_reserve_back(in_cb_id, GATHER_GRAN);
+            uint32_t dst_tile_base = get_write_ptr(in_cb_id);
+            for (uint32_t g = 0; g < GATHER_GRAN; ++g) {
+                const uint32_t il = il0 + g;
+                const uint32_t src_il = group_l1_base
+                                      + (il / FACE_HEIGHT) * NUM_FACES_W * FACE_BYTES
+                                      + (il % FACE_HEIGHT) * FACE_ROW_BYTES;
+                uint32_t s0 = src_il;
+                uint32_t s1 = src_il + FACE_BYTES;
+                uint32_t d0 = dst_tile_base;
+                uint32_t d1 = dst_tile_base + FACE_BYTES;
+                for (uint32_t cl = 0; cl < FACE_HEIGHT; ++cl) {
+                    noc_async_read_one_packet_with_state(s0, d0);
+                    noc_async_read_one_packet_with_state(s1, d1);
+                    s0 += tile_bytes;
+                    s1 += tile_bytes;
+                    d0 += FACE_ROW_BYTES;
+                    d1 += FACE_ROW_BYTES;
+                }
+                d0 = dst_tile_base + 2 * FACE_BYTES;
+                d1 = dst_tile_base + 3 * FACE_BYTES;
+                for (uint32_t cl = FACE_HEIGHT; cl < TILE_HEIGHT; ++cl) {
+                    noc_async_read_one_packet_with_state(s0, d0);
+                    noc_async_read_one_packet_with_state(s1, d1);
+                    s0 += tile_bytes;
+                    s1 += tile_bytes;
+                    d0 += FACE_ROW_BYTES;
+                    d1 += FACE_ROW_BYTES;
+                }
+                dst_tile_base += tile_bytes;
             }
             noc_async_read_barrier();
-            cb_push_back(in_cb_id, 1);
+            cb_push_back(in_cb_id, GATHER_GRAN);
         }
 
 #ifdef RPB_SPLIT
