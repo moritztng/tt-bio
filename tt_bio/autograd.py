@@ -1194,7 +1194,7 @@ def _matmul(a, b, **kw):
         M = int(a.shape[1] if ta else a.shape[0])
         K = int(a.shape[0] if ta else a.shape[1])
         N = int(b.shape[0] if tb else b.shape[1])
-        if M <= 1024 and N <= 1024 and K >= 256 and N >= 256:
+        if M <= 2048 and N <= 3072 and K >= 256 and N >= 256:
             kw = {**kw, "core_grid": _mm_core_grid(a.device())}
     if not kw.get("transpose_a") or a.dtype == b.dtype:
         return _split_k(a, b, kw) or ttnn.matmul(a, b, **kw)
