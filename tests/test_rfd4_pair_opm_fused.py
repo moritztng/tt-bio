@@ -173,6 +173,10 @@ def _from_dev(t):
 
 
 @pytest.mark.parametrize("B,N,C,z_dt_name,mode,masked", [
+    (4, 256, 384, "fp32", "hadamard", False),
+    (4, 256, 384, "fp32", "hadamard", True),
+    (1, 256, 384, "fp32", "hadamard", False),
+    (4, 256, 384, "bf16", "hadamard", False),
     (4, 256, 128, "fp32", "hadamard", False),
     (4, 256, 128, "fp32", "hadamard", True),
     (1, 256, 128, "fp32", "hadamard", False),

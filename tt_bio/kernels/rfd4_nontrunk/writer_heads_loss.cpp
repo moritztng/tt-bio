@@ -2,11 +2,33 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Single-pass fused RFD4 Heads Flow-Matching + Sequence CE loss & grad-seed writer
+// Hardware-SFPU fused RFD4 Heads Flow-Matching + Sequence CE writer (NCRISC)
 // (tt_bio/rfd4/nontrunk_fused.py):
-//   Writes d_ca [B, N, D_CA], d_ll [B, N, D_LL], optional d_seq [B, N, C_SEQ] (SEQ_WT tiles),
-//   and loss_packed [B, (2 + DO_SEQ) * N, 1] directly in TILE_LAYOUT.
+//   Zeroes cols 1..31 of loss tiles (clean [B, (2+DO_SEQ)*N, 1] TILE hygiene) and writes
+//   d_ca, d_ll, optional d_seq (SEQ_WT tiles), and loss_packed directly to DRAM.
 #include "api/dataflow/dataflow_api.h"
+
+namespace {
+
+FORCE_INLINE void zero_cols_1_to_31(uint32_t l1_addr) {
+    uint32_t* f0 = reinterpret_cast<uint32_t*>(l1_addr);
+    uint32_t* f1 = f0 + 256u;
+    uint32_t* f2 = f0 + 512u;
+    uint32_t* f3 = f0 + 768u;
+    for (uint32_t r = 0; r < 16u; ++r) {
+        const uint32_t off = r << 4;
+        for (uint32_t c = 1u; c < 16u; ++c) {
+            f0[off + c] = 0u;
+            f2[off + c] = 0u;
+        }
+    }
+    for (uint32_t i = 0; i < 256u; ++i) {
+        f1[i] = 0u;
+        f3[i] = 0u;
+    }
+}
+
+}  // namespace
 
 void kernel_main() {
     const uint32_t dca_addr = get_common_arg_val<uint32_t>(0);
@@ -49,23 +71,34 @@ void kernel_main() {
         const uint32_t loss_base = b * (N_LOSS_COLS * Nt) + tr;
 
         cb_wait_front(cb_dca, 1);
-        cb_wait_front(cb_dll, 1);
         cb_wait_front(cb_lca, 1);
-        cb_wait_front(cb_lll, 1);
+        const uint32_t lca_ptr = get_read_ptr(cb_lca);
+        zero_cols_1_to_31(lca_ptr);
+        asm volatile("" ::: "memory");
         noc_async_write_page(page, sdca, get_read_ptr(cb_dca));
+        noc_async_write_page(loss_base, sloss, lca_ptr);
+
+        cb_wait_front(cb_dll, 1);
+        cb_wait_front(cb_lll, 1);
+        const uint32_t lll_ptr = get_read_ptr(cb_lll);
+        zero_cols_1_to_31(lll_ptr);
+        asm volatile("" ::: "memory");
         noc_async_write_page(page, sdll, get_read_ptr(cb_dll));
-        noc_async_write_page(loss_base, sloss, get_read_ptr(cb_lca));
-        noc_async_write_page(loss_base + Nt, sloss, get_read_ptr(cb_lll));
+        noc_async_write_page(loss_base + Nt, sloss, lll_ptr);
 
         if constexpr (DO_SEQ != 0) {
-            cb_wait_front(cb_dseq, SEQ_WT);
             cb_wait_front(cb_lseq, 1);
+            const uint32_t lseq_ptr = get_read_ptr(cb_lseq);
+            zero_cols_1_to_31(lseq_ptr);
+            asm volatile("" ::: "memory");
+            noc_async_write_page(loss_base + 2 * Nt, sloss, lseq_ptr);
+
+            cb_wait_front(cb_dseq, SEQ_WT);
             const uint32_t dseq_l1 = get_read_ptr(cb_dseq);
             const uint32_t seq_base = page * SEQ_WT;
             for (uint32_t t = 0; t < SEQ_WT; ++t) {
                 noc_async_write_page(seq_base + t, sdseq, dseq_l1 + t * 4096u);
             }
-            noc_async_write_page(loss_base + 2 * Nt, sloss, get_read_ptr(cb_lseq));
         }
 
         noc_async_writes_flushed();
