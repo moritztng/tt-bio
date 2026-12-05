@@ -452,13 +452,13 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
     ttnn.deallocate(nrm)
     inv = ttnn.reciprocal(clamped)
     ttnn.deallocate(clamped)
-    cur = ttnn.multiply(x, inv)
-    ttnn.deallocate(inv)
     if bf16_iter:
-        cur16 = ttnn.typecast(cur, ttnn.bfloat16)
-        ttnn.deallocate(cur)
-        cur = cur16
+        cur = ttnn.multiply(x, inv, dtype=ttnn.bfloat16)
+    else:
+        cur = ttnn.multiply(x, inv)
+    ttnn.deallocate(inv)
 
+    use_addalpha = hasattr(ttnn, "addalpha")
     for it in range(steps):
         if it < n_split2:
             xh, xl = _split2_bf16(cur)
@@ -470,8 +470,11 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
             ttnn.deallocate(gh)
             ttnn.deallocate(gl)
             ttnn.multiply(g, b, output_tensor=g)
-            ttnn.multiply(gg, c, output_tensor=gg)
-            ttnn.add(g, gg, output_tensor=g)
+            if use_addalpha:
+                ttnn.addalpha(g, gg, c, output_tensor=g)
+            else:
+                ttnn.multiply(gg, c, output_tensor=gg)
+                ttnn.add(g, gg, output_tensor=g)
             ttnn.deallocate(gg)
             ph, pl = _split2_bf16(g)
             ttnn.deallocate(g)
@@ -491,8 +494,11 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
                             dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             gg = ttnn.matmul(g, g, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             ttnn.multiply(g, b, output_tensor=g)
-            ttnn.multiply(gg, c, output_tensor=gg)
-            ttnn.add(g, gg, output_tensor=g)
+            if use_addalpha:
+                ttnn.addalpha(g, gg, c, output_tensor=g)
+            else:
+                ttnn.multiply(gg, c, output_tensor=gg)
+                ttnn.add(g, gg, output_tensor=g)
             ttnn.deallocate(gg)
             if tall:
                 px = ttnn.matmul(cur, g, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
@@ -500,9 +506,14 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
                 px = ttnn.matmul(g, cur, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             ttnn.deallocate(g)
 
-        ttnn.multiply(cur, a, output_tensor=cur)
-        ttnn.add(cur, px, output_tensor=cur)
-        ttnn.deallocate(px)
+        if use_addalpha:
+            ttnn.addalpha(px, cur, a, output_tensor=px)
+            ttnn.deallocate(cur)
+            cur = px
+        else:
+            ttnn.multiply(cur, a, output_tensor=cur)
+            ttnn.add(cur, px, output_tensor=cur)
+            ttnn.deallocate(px)
 
     if bf16_iter:
         out32 = ttnn.typecast(cur, f32)
@@ -577,13 +588,18 @@ class DeviceEMA:
         self._buckets = buckets
         self.shadow: Dict[str, object] = {}
 
-    def update(self, master: Mapping[str, object] | None = None) -> None:
+    def update(self, master: Mapping[str, object] | None = None, *, in_place: bool = False) -> None:
         import ttnn
 
         if self._buckets is not None:
             if self.n_averaged == 0:
                 for bk in self._buckets:
-                    bk.ema_b = _clone_exact_f32(bk.master_b)
+                    if in_place and bk.ema_b is not None and bk.ema_b.is_allocated():
+                        ttnn.copy(bk.master_b, bk.ema_b)
+                    else:
+                        old_e = bk.ema_b
+                        bk.ema_b = _clone_exact_f32(bk.master_b)
+                        _safe_dealloc(old_e, keep=bk.ema_b)
             else:
                 w = float(1.0 - self.decay)
                 for bk in self._buckets:
@@ -593,8 +609,12 @@ class DeviceEMA:
                     ttnn.deallocate(diff)
                     nxt = ttnn.add(e, scaled)
                     ttnn.deallocate(scaled)
-                    ttnn.deallocate(e)
-                    bk.ema_b = nxt
+                    if in_place:
+                        ttnn.copy(nxt, e)
+                        ttnn.deallocate(nxt)
+                    else:
+                        ttnn.deallocate(e)
+                        bk.ema_b = nxt
             self.n_averaged += 1
             return
 
@@ -617,6 +637,8 @@ class DeviceEMA:
     def host_shadow(self) -> Dict[str, "np.ndarray"]:
         import numpy as np
 
+        if self.n_averaged == 0:
+            return {}
         if self._buckets is not None:
             out: Dict[str, np.ndarray] = {}
             for bk in self._buckets:
@@ -942,6 +964,7 @@ class DeviceOptimizer:
 
         if bk.state1_b is None:
             buf_new = ttnn.multiply(g_eff, one_minus_mu)
+            bk.state1_b = buf_new
         else:
             diff = ttnn.subtract(g_eff, bk.state1_b)
             scaled = ttnn.multiply(diff, one_minus_mu)
@@ -949,20 +972,24 @@ class DeviceOptimizer:
             buf_cand = ttnn.add(bk.state1_b, scaled)
             ttnn.deallocate(scaled)
             if all_active:
-                ttnn.deallocate(bk.state1_b)
                 buf_new = buf_cand
             else:
                 m_act, m_inact = self._mask_tensor(flags, bk.canon[0])
                 p1 = ttnn.multiply(buf_cand, m_act)
                 p2 = ttnn.multiply(bk.state1_b, m_inact)
                 ttnn.deallocate(buf_cand)
-                ttnn.deallocate(bk.state1_b)
                 buf_new = ttnn.add(p1, p2)
                 ttnn.deallocate(p1)
                 ttnn.deallocate(p2)
                 ttnn.deallocate(m_act)
                 ttnn.deallocate(m_inact)
-        bk.state1_b = buf_new
+            if in_place_masters:
+                ttnn.copy(buf_new, bk.state1_b)
+                ttnn.deallocate(buf_new)
+                buf_new = bk.state1_b
+            else:
+                ttnn.deallocate(bk.state1_b)
+                bk.state1_b = buf_new
 
         if mu.nesterov:
             d2 = ttnn.subtract(buf_new, g_eff)
@@ -990,20 +1017,23 @@ class DeviceOptimizer:
         ttnn.deallocate(t1)
         ttnn.deallocate(t2)
 
-        if all_active:
-            ttnn.deallocate(bk.master_b)
-            bk.master_b = cand
-        else:
+        if not all_active:
             m_act, m_inact = self._mask_tensor(flags, bk.canon[0])
             p1 = ttnn.multiply(cand, m_act)
             p2 = ttnn.multiply(bk.master_b, m_inact)
             ttnn.deallocate(cand)
-            ttnn.deallocate(bk.master_b)
-            bk.master_b = ttnn.add(p1, p2)
+            cand = ttnn.add(p1, p2)
             ttnn.deallocate(p1)
             ttnn.deallocate(p2)
             ttnn.deallocate(m_act)
             ttnn.deallocate(m_inact)
+
+        if in_place_masters:
+            ttnn.copy(cand, bk.master_b)
+            ttnn.deallocate(cand)
+        else:
+            ttnn.deallocate(bk.master_b)
+            bk.master_b = cand
 
         self._unpack_master(bk, in_place=in_place_masters)
 
@@ -1052,9 +1082,6 @@ class DeviceOptimizer:
 
         if m_cand is not None:
             if all_enabled or bk.state1_b is None:
-                if bk.state1_b is not None:
-                    ttnn.deallocate(bk.state1_b)
-                    ttnn.deallocate(bk.state2_b)
                 if not all_enabled:
                     m_act, m_inact = self._mask_tensor(enabled, bk.canon[0])
                     m_new = ttnn.multiply(m_cand, m_act)
@@ -1063,9 +1090,18 @@ class DeviceOptimizer:
                     ttnn.deallocate(v_cand)
                     ttnn.deallocate(m_act)
                     ttnn.deallocate(m_inact)
-                    bk.state1_b, bk.state2_b = m_new, v_new
                 else:
-                    bk.state1_b, bk.state2_b = m_cand, v_cand
+                    m_new, v_new = m_cand, v_cand
+                if bk.state1_b is not None and in_place_masters:
+                    ttnn.copy(m_new, bk.state1_b)
+                    ttnn.copy(v_new, bk.state2_b)
+                    ttnn.deallocate(m_new)
+                    ttnn.deallocate(v_new)
+                else:
+                    if bk.state1_b is not None:
+                        ttnn.deallocate(bk.state1_b)
+                        ttnn.deallocate(bk.state2_b)
+                    bk.state1_b, bk.state2_b = m_new, v_new
             else:
                 m_act, m_inact = self._mask_tensor(enabled, bk.canon[0])
                 m1 = ttnn.multiply(m_cand, m_act)
@@ -1074,16 +1110,23 @@ class DeviceOptimizer:
                 v2 = ttnn.multiply(bk.state2_b, m_inact)
                 ttnn.deallocate(m_cand)
                 ttnn.deallocate(v_cand)
-                ttnn.deallocate(bk.state1_b)
-                ttnn.deallocate(bk.state2_b)
-                bk.state1_b = ttnn.add(m1, m2)
-                bk.state2_b = ttnn.add(v1, v2)
+                m_new = ttnn.add(m1, m2)
+                v_new = ttnn.add(v1, v2)
                 ttnn.deallocate(m1)
                 ttnn.deallocate(m2)
                 ttnn.deallocate(v1)
                 ttnn.deallocate(v2)
                 ttnn.deallocate(m_act)
                 ttnn.deallocate(m_inact)
+                if in_place_masters:
+                    ttnn.copy(m_new, bk.state1_b)
+                    ttnn.copy(v_new, bk.state2_b)
+                    ttnn.deallocate(m_new)
+                    ttnn.deallocate(v_new)
+                else:
+                    ttnn.deallocate(bk.state1_b)
+                    ttnn.deallocate(bk.state2_b)
+                    bk.state1_b, bk.state2_b = m_new, v_new
 
         if bk.state1_b is None:
             cand = ttnn.multiply(bk.master_b, float(1.0 - lr * self.weight_decay))
@@ -1108,20 +1151,23 @@ class DeviceOptimizer:
             cand = ttnn.subtract(bk.master_b, upd)
             ttnn.deallocate(upd)
 
-        if all_enabled:
-            ttnn.deallocate(bk.master_b)
-            bk.master_b = cand
-        else:
+        if not all_enabled:
             m_act, m_inact = self._mask_tensor(enabled, bk.canon[0])
             p1 = ttnn.multiply(cand, m_act)
             p2 = ttnn.multiply(bk.master_b, m_inact)
             ttnn.deallocate(cand)
-            ttnn.deallocate(bk.master_b)
-            bk.master_b = ttnn.add(p1, p2)
+            cand = ttnn.add(p1, p2)
             ttnn.deallocate(p1)
             ttnn.deallocate(p2)
             ttnn.deallocate(m_act)
             ttnn.deallocate(m_inact)
+
+        if in_place_masters:
+            ttnn.copy(cand, bk.master_b)
+            ttnn.deallocate(cand)
+        else:
+            ttnn.deallocate(bk.master_b)
+            bk.master_b = cand
 
         self._unpack_master(bk, in_place=in_place_masters)
 
@@ -1199,7 +1245,7 @@ class DeviceOptimizer:
                 ttnn.deallocate(g_b)
 
         if self.ema is not None:
-            self.ema.update()
+            self.ema.update(in_place=in_place_masters)
 
         if gather_fn is not None:
             gather_fn(self.master, self.owned_names)
