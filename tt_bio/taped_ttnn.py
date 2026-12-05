@@ -2196,6 +2196,8 @@ def _taped_verb(qual, shipped):
     if qual == "linear":
         # The shipped pair modules call `ttnn.linear` directly; `ops.linear` asks `pair_mm` first.
         shipped = functools.partial(_pair_mm.or_linear, shipped)
+    elif qual == "experimental.minimal_matmul":
+        shipped = functools.partial(_pair_mm.or_minimal_matmul, shipped)
     impl = _VERBS.get(qual)
     always = qual in _ALWAYS_DISPATCH
 

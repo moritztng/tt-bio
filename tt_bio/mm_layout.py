@@ -356,7 +356,7 @@ def _build_dw_splitk(a, b, out, fid, S: int, sub_x: int, sub_y: int, K_blk: int,
     out_tb = _dw_tile_bytes(ttnn.float32)
     cbs = [
         _mk_cb(0, 2 * in0_tiles, a.dtype),   # cb_in0_raw
-        _mk_cb(1, 2 * in0_tiles, a.dtype),   # cb_in0 (transposed)
+        _mk_cb(1, in0_tiles, a.dtype),       # cb_in0 (transposed; synchronous inside TRISC)
         _mk_cb(2, 2 * in1_tiles, b.dtype),   # cb_in1
         _mk_cb(16, out_tiles, ttnn.float32), # cb_out (pushed once after final K/reduce)
         _mk_cb(24, out_tiles, ttnn.float32), # cb_interm (private L1 acc)
@@ -447,16 +447,16 @@ _DW_SPLITK_MIXED = {
     (12,  8): (False, 5, 12, 2, 16),
 }
 _DW_SPLITK_BF16_H4 = {
-    (12, 44): (True,  5, 11, 2, 8),   # 4.16 -> 2.76 ms (-1.41 ms/call, cos=0.999999)
-    (24, 12): (False, 3, 12, 3, 16),  # 2.50 -> 1.65 ms (-0.85 ms/call, cos=0.999999)
-    (12, 24): (True,  3, 12, 3, 16),  # 2.44 -> 1.65 ms (-0.79 ms/call, cos=0.999999)
+    (12, 44): (True,  5, 11, 2, 8),   # 4.16 -> 2.63 ms (-1.53 ms/call, cos=0.999999)
+    (24, 12): (False, 3, 12, 3, 16),  # 2.50 -> 1.52 ms (-0.98 ms/call, cos=0.999999)
+    (12, 24): (True,  3, 12, 3, 16),  # 2.44 -> 1.52 ms (-0.92 ms/call, cos=0.999999)
     (12, 12): (False, 5, 12, 2, 32),  # 1.56 -> 1.10 ms (-0.45 ms/call, cos=0.999998)
     (8,  12): (True,  5, 12, 2, 16),  # 1.06 -> 0.87 ms (-0.19 ms/call)
     (12,  8): (False, 5, 12, 2, 16),  # 1.52 -> 0.81 ms (-0.70 ms/call)
 }
 _DW_SPLITK_BF16_H2 = {
-    (12, 44): (True,  3, 11, 3, 8),   # 2.82 -> 2.52 ms (-0.30 ms/call)
-    (24, 12): (False, 5, 12, 2, 16),  # 2.55 -> 1.64 ms (-0.91 ms/call)
+    (12, 44): (True,  5, 11, 2, 8),   # 2.82 -> 2.44 ms (-0.38 ms/call)
+    (24, 12): (False, 5, 12, 2, 16),  # 2.55 -> 1.62 ms (-0.93 ms/call)
     (12, 24): (True,  5, 12, 2, 16),  # 2.55 -> 1.64 ms (-0.91 ms/call)
     (12, 12): (False, 5, 12, 2, 16),  # 1.38 -> 1.02 ms (-0.36 ms/call)
     (8,  12): (True,  5, 12, 2, 16),  # 1.10 -> 0.86 ms (-0.24 ms/call)
