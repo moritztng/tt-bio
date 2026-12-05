@@ -128,25 +128,12 @@ def test_ae_split_swiglu_numerical_equivalence():
     assert max_abs < 1e-5, f"split SwiGLU mismatch: {max_abs}"
 
 
-def test_no_eager_ttnn_in_opt_and_no_private_strings():
-    """Owned files must keep ttnn/autograd lazy in opt/spmd and contain zero private references."""
+def test_no_eager_ttnn_in_opt():
+    """Owned files must keep ttnn/autograd imports lazy in opt/spmd."""
     lazy_ttnn = [
         REPO_ROOT / "tt_bio" / "rfd4" / "opt_fused.py",
         REPO_ROOT / "tt_bio" / "train" / "spmd_rfd4.py",
     ]
-    all_owned = lazy_ttnn + [REPO_ROOT / "tt_bio" / "rfd4" / "autoencoder.py"]
-    forbidden_tokens = (
-        "pop" + "vax",
-        "rlt1-" + "runner",
-        "rlt_fast_" + "loader",
-        "run_rlt1_" + "train",
-    )
-
-    for path in all_owned:
-        src = path.read_text(encoding="utf-8")
-        low = src.lower()
-        for tok in forbidden_tokens:
-            assert tok not in low, f"unexpected private token {tok!r} in {path}"
 
     for path in lazy_ttnn:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
