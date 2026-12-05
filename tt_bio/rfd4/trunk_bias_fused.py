@@ -9,29 +9,51 @@ from pathlib import Path
 import struct
 from typing import Dict, List, Optional, Tuple
 
-import ttnn
+try:
+    import ttnn
+except Exception:  # pragma: no cover - CPU-only unit test environments
+    ttnn = None
 
 from ..envflags import env_flag
 
-#: Per-lever switches (MRES/OPM/GB ON by default; ADALN_PACKED opt-in until untaped win_pre uses exact sigmoid).
+#: Per-lever switches:
+#:   MRES_FUSED, GB_FUSED: ON by default (5/5 bit-exact loss + 0/558 < 0.995 on canonical RLT-1 grad-dump).
+#:   OPM_FUSED: opt-in via TT_BIO_RFD4_OPM_FUSED=1 (standalone bit-exact fwd, but RLT1_SINGLE_EX=15 shows
+#:              multi-mode step-1 loss drift under pair checkpointing; disabled by default for determinism).
+#:   ADALN_PACKED_FUSED: opt-in via TT_BIO_RFD4_ADALN_PACKED_FUSED=1 (uses exact fp32 sigmoid; untaped
+#:                       win_pre baseline uses metal's approx LUT sigmoid ~2e-2).
 MRES_FUSED = env_flag("TT_BIO_RFD4_MRES_FUSED", True)
-OPM_FUSED = env_flag("TT_BIO_RFD4_OPM_FUSED", True)
+OPM_FUSED = env_flag("TT_BIO_RFD4_OPM_FUSED", False)
 GB_FUSED = env_flag("TT_BIO_RFD4_GB_FUSED", True)
 ADALN_PACKED_FUSED = env_flag("TT_BIO_RFD4_ADALN_PACKED_FUSED", False)
 
 _KDIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_trunk_bias"
 _PROG_CACHE: Dict[tuple, ttnn.ProgramDescriptor] = {}
-_GRID_CACHE: Dict[int, Tuple[int, int]] = {}
+_GRID_CACHE: Dict[tuple, Tuple[int, int]] = {}
 
 
-def _dev_key(device) -> int:
+def _dev_key(device) -> tuple:
     """Stable per-device / per-MeshDevice cache key."""
-    if hasattr(device, "id"):
+    get_ids = getattr(device, "get_device_ids", None)
+    if callable(get_ids):
         try:
-            return int(device.id())
+            return ("mesh", tuple(int(i) for i in get_ids()))
         except Exception:
             pass
-    return id(device)
+    did = getattr(device, "id", None)
+    if callable(did):
+        try:
+            return ("dev", int(did()))
+        except Exception:
+            pass
+    return ("id", id(device))
+
+
+def _exact_fp32_active() -> bool:
+    if ttnn is None:
+        return False
+    fn = getattr(ttnn, "layer_norm", None)
+    return getattr(fn, "__module__", "").startswith("tt_bio.train.exact_fp32")
 
 
 def _grid_dims(device) -> Tuple[int, int]:
@@ -147,7 +169,7 @@ def can_fuse_mres(
     *,
     low: Optional[ttnn.DataType] = None,
 ) -> bool:
-    if not MRES_FUSED or mask is None:
+    if not MRES_FUSED or mask is None or _exact_fp32_active():
         return False
     if not (_is_tile_dram(x) and _is_tile_dram(u) and _is_tile_dram(mask)):
         return False
@@ -589,6 +611,8 @@ def can_fuse_opm(
     pj: Optional[ttnn.Tensor] = None,
     mask: Optional[ttnn.Tensor] = None,
 ) -> bool:
+    if _exact_fp32_active():
+        return False
     if not _is_tile_dram(xij_or_pi) or xij_or_pi.dtype != ttnn.bfloat16:
         return False
     if len(xij_or_pi.shape) != 3:
@@ -1048,6 +1072,8 @@ def can_fuse_gb_fwd(
     n_out: int,
     mask_scaled: Optional[ttnn.Tensor] = None,
 ) -> bool:
+    if _exact_fp32_active():
+        return False
     if n_out not in (1, 2):
         return False
     h_tot = n_heads * n_out
@@ -1080,6 +1106,8 @@ def can_fuse_gb_bw(
     *,
     split_r: int = 8,
 ) -> bool:
+    if _exact_fp32_active():
+        return False
     n_out = 2 if g1 is not None else 1
     if not (_is_tile_dram(zb) and _is_tile_dram(w) and _is_tile_dram(g0)):
         return False
@@ -1217,8 +1245,10 @@ def group_biases_fwd(
     *,
     n_out: int = 1,
     mask_scaled: Optional[ttnn.Tensor] = None,
-    fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4,
+    fidelity: Optional[ttnn.MathFidelity] = None,
 ) -> List[ttnn.Tensor]:
+    if fidelity is None:
+        fidelity = ttnn.MathFidelity.HiFi4
     """Single-pass RMSNorm + narrow projection + permute + optional mask_scaled add."""
     device = zb.device()
     b, n, _, c = [int(d) for d in zb.shape]
@@ -1643,6 +1673,8 @@ def can_fuse_adaln_packed(
     gamma_b: ttnn.Tensor,
     mask: Optional[ttnn.Tensor] = None,
 ) -> bool:
+    if _exact_fp32_active():
+        return False
     if not (_is_tile_dram(x) and _is_tile_dram(gb) and _is_tile_dram(gamma_b)):
         return False
     if x.dtype != ttnn.bfloat16 or gb.dtype != ttnn.bfloat16 or gamma_b.dtype != ttnn.bfloat16:
