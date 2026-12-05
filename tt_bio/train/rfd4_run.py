@@ -1504,6 +1504,9 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     and getattr(live_bridge.ae_encoder, "backend", None) == "device"
                 )
 
+                can_bg_raw = (spmd_prefetcher is not None and use_dev_ae)
+                use_partial_bg = bool(can_bg_raw and a.k == 1)
+
                 def _prep_live_step_cpu(s_idx: int):
                     opt_step = s_idx // a.serial_accum
                     n_ex_step = world * mbs
@@ -1513,7 +1516,22 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         )
                         for idx in range(n_ex_step)
                     ]
-                    return live_bridge.prepare_many(raws)
+                    if not use_partial_bg:
+                        return live_bridge.prepare_many(raws)
+                    prepped = live_bridge.prepare_many(raws, partial_corrupt=True)
+                    raw_items = [e["result"] for e in prepped["entries"]]
+                    if mbs > 1:
+                        grouped = []
+                        for r in range(world):
+                            chunk = raw_items[r * mbs:(r + 1) * mbs]
+                            bt_r = stack_batches([it[1] for it in chunk])
+                            grouped.append((chunk[0][0], bt_r, chunk[0][2], chunk[0][3], chunk[0][4]))
+                        r_items = grouped
+                    else:
+                        r_items = raw_items
+                    r_bts = [it[1] for it in r_items]
+                    pref_bg = spmd_prefetcher._compute(s_idx, r_bts, skip_cand_meta=(a.k == 1))
+                    return prepped, r_items, r_bts, pref_bg
 
                 def _fetch_live_step(s_idx: int, pool=None):
                     opt_step = s_idx // a.serial_accum
@@ -1550,25 +1568,43 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     return grouped
 
                 can_bg_live = (spmd_prefetcher is not None and not use_dev_ae)
-                can_bg_raw = (spmd_prefetcher is not None and use_dev_ae)
                 _tpf0 = time.time()
                 if use_dev_ae:
-                    if can_bg_raw:
-                        prepped_step = spmd_prefetcher.get_raw(
+                    if use_partial_bg:
+                        prepped_step, rank_items, rank_bts, pref = spmd_prefetcher.get_raw(
                             step, lambda s_idx=step: _prep_live_step_cpu(s_idx),
                         )
+                        xt_ll_all, _ae_encode_s = live_bridge.finish_many_inplace(
+                            prepped_step, rank_bts, world=world, mbs=mbs,
+                        )
+                        if (
+                            pref is not None
+                            and xt_ll_all is not None
+                            and spmd_prefetcher.factory_split.ir.can_patch_local_latents()
+                        ):
+                            _m_all = torch.cat([b["padding_mask"] for b in rank_bts], dim=0)
+                            spmd_prefetcher.factory_split.ir.patch_local_latents_into(
+                                pref.ir_static, xt_ll_all, _m_all,
+                            )
+                        elif spmd_prefetcher is not None:
+                            pref = spmd_prefetcher._compute(step, rank_bts)
                     else:
-                        prepped_step = _prep_live_step_cpu(step)
-                    rank_items, _ae_encode_s = live_bridge.finish_many(prepped_step)
-                    if mbs > 1:
-                        grouped = []
-                        for r in range(world):
-                            chunk = rank_items[r * mbs:(r + 1) * mbs]
-                            bt_r = stack_batches([it[1] for it in chunk])
-                            grouped.append((chunk[0][0], bt_r, chunk[0][2], chunk[0][3], chunk[0][4]))
-                        rank_items = grouped
-                    rank_bts = [it[1] for it in rank_items]
-                    pref = spmd_prefetcher._compute(step, rank_bts) if spmd_prefetcher is not None else None
+                        if can_bg_raw:
+                            prepped_step = spmd_prefetcher.get_raw(
+                                step, lambda s_idx=step: _prep_live_step_cpu(s_idx),
+                            )
+                        else:
+                            prepped_step = _prep_live_step_cpu(step)
+                        rank_items, _ae_encode_s = live_bridge.finish_many(prepped_step)
+                        if mbs > 1:
+                            grouped = []
+                            for r in range(world):
+                                chunk = rank_items[r * mbs:(r + 1) * mbs]
+                                bt_r = stack_batches([it[1] for it in chunk])
+                                grouped.append((chunk[0][0], bt_r, chunk[0][2], chunk[0][3], chunk[0][4]))
+                            rank_items = grouped
+                        rank_bts = [it[1] for it in rank_items]
+                        pref = spmd_prefetcher._compute(step, rank_bts) if spmd_prefetcher is not None else None
                 elif can_bg_live:
                     rank_items, pref = spmd_prefetcher.get_live(
                         step, lambda pool, s_idx=step: _fetch_live_step(s_idx, pool=pool),

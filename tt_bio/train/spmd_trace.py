@@ -258,6 +258,49 @@ class _OneFactorySplit:
                 col += w
         self.total_dim = col
         self._probed = True
+        self._latent_static_cols: list[Tuple[int, int]] = []
+        self._can_patch_latents: bool = False
+        if isinstance(sample_batch.get("x_t"), Mapping) and "local_latents" in sample_batch["x_t"]:
+            ll0 = sample_batch["x_t"]["local_latents"]
+            alt_xt = dict(sample_batch["x_t"])
+            alt_xt["local_latents"] = ll0 + 1.25
+            alt_batch = dict(sample_batch)
+            alt_batch["x_t"] = alt_xt
+            n = int(sample_batch["padding_mask"].shape[1])
+            ok = True
+            with torch.no_grad():
+                for fc, c0, c1 in self.static_specs:
+                    base_o = _fc_expand(fc(sample_batch), n)
+                    alt_o = _fc_expand(fc(alt_batch), n)
+                    if not torch.equal(base_o, alt_o):
+                        if type(fc).__name__ == "XtLocalLatentsSeqFeat":
+                            self._latent_static_cols.append((c0, c1))
+                        else:
+                            ok = False
+                for fc, _, _ in self.dynamic_specs:
+                    base_o = _fc_expand(fc(sample_batch), n)
+                    alt_o = _fc_expand(fc(alt_batch), n)
+                    if not torch.equal(base_o, alt_o):
+                        ok = False
+            self._can_patch_latents = bool(ok)
+
+    def can_patch_local_latents(self) -> bool:
+        """True iff ``x_t['local_latents']`` enters only ``XtLocalLatentsSeqFeat`` static columns."""
+        return bool(self._probed and self._can_patch_latents)
+
+    def patch_local_latents_into(
+        self,
+        dst: torch.Tensor,
+        xt_ll_all: torch.Tensor,
+        mask_all: torch.Tensor,
+    ) -> None:
+        """Update only the ``XtLocalLatentsSeqFeat`` columns of precomputed ``dst`` in-place."""
+        if not self._latent_static_cols:
+            return
+        with torch.no_grad():
+            masked = self.factory.apply_padding_mask(xt_ll_all.to(torch.float32), mask_all)
+            for c0, c1 in self._latent_static_cols:
+                dst[:, :, c0:c1] = masked
 
     def build_static_template_into(self, batch: Mapping[str, Any], dst: torch.Tensor) -> None:
         """Write masked static columns directly into pre-allocated ``dst`` ([B, n, width] zeroed)."""
@@ -410,9 +453,8 @@ class SPMDPrefetcher:
         self._cf_bufs: Optional[list[torch.Tensor]] = None
         self._cf_buf_shape: Optional[tuple] = None
 
-    def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
+    def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]], *, skip_cand_meta: bool = False) -> PrefetchedStep:
         import time as _time
-        from .rfd4_heads import extract_cand_score_meta
 
         _tc0 = _time.perf_counter()
         self.factory_split.ensure_probed(rank_bts[0])
@@ -541,7 +583,11 @@ class SPMDPrefetcher:
                     cond_extracted[name] = torch.cat(parts, dim=0)
                     cond_extracted_dedup[name] = False
         _tc3 = _time.perf_counter()
-        cand_meta = None if k_local == 1 else extract_cand_score_meta(rank_bts)
+        if k_local == 1 or skip_cand_meta:
+            cand_meta = None
+        else:
+            from .rfd4_heads import extract_cand_score_meta
+            cand_meta = extract_cand_score_meta(rank_bts)
         _tc4 = _time.perf_counter()
         return PrefetchedStep(
             step_idx=step_idx,

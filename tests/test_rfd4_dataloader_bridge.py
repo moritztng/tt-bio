@@ -644,3 +644,52 @@ def test_metrics_logger_examples_per_s_accounts_for_micro_bs_and_serial_accum(tm
     assert rec["examples_per_s"] == 51.2
 
 
+def test_partial_corrupt_and_finish_many_inplace_bit_exact():
+    from tt_bio.train.rfd4_data import RFD4BatchBridge
+    from tt_bio.train.spmd_rfd4 import stack_batches
+
+    class _DummyBatchedAE:
+        supports_batch = True
+        _encoder = object()
+
+        def prepare_encode(self, stacked):
+            return {"coords": stacked["coords"].clone()}
+
+        def encode_prepared(self, prepped, noise=None):
+            c = prepped["coords"]  # [B, N, 37, 3]
+            B, N = c.shape[0], c.shape[1]
+            base = c[:, :, 1, :].mean(dim=-1, keepdim=True).expand(B, N, 8)
+            if noise is not None:
+                base = base + 0.1 * noise
+            return {"z_latent": base}
+
+        def __call__(self, batch, noise=None):
+            return self.encode_prepared(self.prepare_encode(batch), noise=noise)
+
+    world, mbs, N = 2, 4, 32
+    raws = []
+    for i in range(world * mbs):
+        ex = _make_raw_example(n=N, seed=100 + i, with_ae_inputs=True)
+        raw = {k: (v.unsqueeze(0) if torch.is_tensor(v) else v) for k, v in ex.items()}
+        raws.append((f"ex_{i}", raw, 3, i))
+
+    ae = _DummyBatchedAE()
+    br_ref = RFD4BatchBridge(iter([]), ae_encoder=ae, exploration_k=1, seed=77, latent_dim=8)
+    ref_items, _ = br_ref.finish_many(br_ref.prepare_many(raws, partial_corrupt=False))
+    ref_bts = [stack_batches([it[1] for it in ref_items[r * mbs : (r + 1) * mbs]]) for r in range(world)]
+
+    br_fast = RFD4BatchBridge(iter([]), ae_encoder=ae, exploration_k=1, seed=77, latent_dim=8)
+    prepped = br_fast.prepare_many(raws, partial_corrupt=True)
+    fast_items = [e["result"] for e in prepped["entries"]]
+    fast_bts = [stack_batches([it[1] for it in fast_items[r * mbs : (r + 1) * mbs]]) for r in range(world)]
+    xt_ll_all, _ = br_fast.finish_many_inplace(prepped, fast_bts, world=world, mbs=mbs)
+
+    assert tuple(xt_ll_all.shape) == (world * mbs, N, 8)
+    for r in range(world):
+        for tree in ("x_0", "x_1", "x_t", "t"):
+            for mode in ("bb_ca", "local_latents"):
+                assert torch.equal(fast_bts[r][tree][mode], ref_bts[r][tree][mode]), (r, tree, mode)
+    assert torch.equal(xt_ll_all, torch.cat([b["x_t"]["local_latents"] for b in ref_bts], dim=0))
+
+
+
