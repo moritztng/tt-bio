@@ -140,12 +140,14 @@ def _masked_copy(x, mask, dtype, alias=False):
     return out
 
 
-def _with_fidelity(ckc, fidelity: str | None):
-    """Clone `ckc` with a different `MathFidelity` ('hifi4'|'hifi2'|'lofi'), preserving fp32 accumulation."""
-    if fidelity in (None, "", "hifi4"):
+def _with_fidelity(ckc, fidelity: str | None, *, fp32_acc: bool | None = None, approx: bool | None = None):
+    """Clone `ckc` with a different `MathFidelity` ('hifi4'|'hifi2'|'lofi'), optionally toggling fp32 dest / approx."""
+    if fidelity in (None, "", "hifi4") and fp32_acc is None and approx is None:
         return ckc
-    fid = str(fidelity).lower()
-    if fid == "hifi2":
+    fid = str(fidelity or "hifi4").lower()
+    if fid == "hifi4":
+        mf = ttnn.MathFidelity.HiFi4
+    elif fid == "hifi2":
         mf = ttnn.MathFidelity.HiFi2
     elif fid == "lofi":
         mf = ttnn.MathFidelity.LoFi
@@ -153,8 +155,8 @@ def _with_fidelity(ckc, fidelity: str | None):
         raise ValueError(f"unknown matmul fidelity {fidelity!r}")
     return type(ckc)(
         math_fidelity=mf,
-        math_approx_mode=ckc.math_approx_mode,
-        fp32_dest_acc_en=ckc.fp32_dest_acc_en,
+        math_approx_mode=ckc.math_approx_mode if approx is None else bool(approx),
+        fp32_dest_acc_en=ckc.fp32_dest_acc_en if fp32_acc is None else bool(fp32_acc),
         packer_l1_acc=ckc.packer_l1_acc,
     )
 
@@ -400,8 +402,10 @@ class PairBiasAttention(Module):
         recomputed nor freed); otherwise it is built from `z` and `pair_bias_mask`."""
         ckc = self.compute_kernel_config
         a = _rms(x, self.node_norm_w, ckc)
-        c, cq, ad = self.wckc, self.qkv_ckc, self.attn_dtype
-        aq = _as(a, ad)
+        c, cq = self.wckc, self.qkv_ckc
+        untaped_bf16 = (not ops.taping()) and getattr(self, "_untaped_bf16_attn", False) and self.attn_dtype == ttnn.float32
+        ad = self.dtype if untaped_bf16 else self.attn_dtype
+        aq = a if untaped_bf16 else _as(a, ad)
         q = self._lin(aq, self.q_w, bias=self.q_b, dtype=ad, compute_kernel_config=cq)
         k = self._lin(aq, self.k_w, bias=self.k_b, dtype=ad, compute_kernel_config=cq)
         v = self._lin(aq, self.v_w, bias=self.v_b, dtype=ad, compute_kernel_config=cq)
@@ -412,7 +416,13 @@ class PairBiasAttention(Module):
             ttnn.deallocate(aq)
         ttnn.deallocate(a)
         if self.qk_norm:
-            qn, kn = _rms(q, self.q_norm_w, ckc), _rms(k, self.k_norm_w, ckc)
+            qnw = _as(self.q_norm_w, ad) if untaped_bf16 else self.q_norm_w
+            knw = _as(self.k_norm_w, ad) if untaped_bf16 else self.k_norm_w
+            qn, kn = _rms(q, qnw, ckc), _rms(k, knw, ckc)
+            if qnw is not self.q_norm_w:
+                ttnn.deallocate(qnw)
+            if knw is not self.k_norm_w:
+                ttnn.deallocate(knw)
             ttnn.deallocate(q)
             ttnn.deallocate(k)
             q, k = qn, kn
@@ -430,8 +440,9 @@ class PairBiasAttention(Module):
         # `work` (batch x heads, SDPA_FILL) lets the q chunk narrow until the grid is full.
         n = int(q.shape[2])
         work = int(q.shape[0]) * self.n_heads if SDPA_FILL else 0
+        sdpa_ckc = getattr(self, "_untaped_sdpa_ckc", None) if not ops.taping() else None
         o = fused_sdpa(q, k, v, attn_mask=bias, scale=self.head_dim ** -0.5,
-                       compute_kernel_config=ckc,
+                       compute_kernel_config=sdpa_ckc or ckc,
                        program_config=_sdpa_program_config_for_lengths(n, n, work, site="rfd4_trunk",
                                                                       d=self.head_dim))
         for t in (q, k, v) + ((bias,) if own else ()):
@@ -654,7 +665,11 @@ class PairUpdate(Module):
         ln = (self.tr_ln_w, self.tr_ln_b)
         if not pair_swiglu_ws.relu_eligible(z, w1, w2, ln, resid=resid):
             return None
-        fid = ttnn.MathFidelity.HiFi2 if lever("pair_block_hifi2") else self.compute_kernel_config.math_fidelity
+        ufid = None if ops.taping() else getattr(self, "_untaped_relu_fid", None)
+        if ufid is not None:
+            fid = ufid
+        else:
+            fid = ttnn.MathFidelity.HiFi2 if lever("pair_block_hifi2") else self.compute_kernel_config.math_fidelity
         if pb is not None and resid is z and pair_swiglu_ws.pb_eligible(z):
             z, zb, self.biases = pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, fidelity=fid, ln=ln + (EPS,), resid=resid,
                                                           pb=pb)
@@ -1676,3 +1691,70 @@ def compute_kernel_config():
     """The config the rest of tt-bio's trunks run on: HiFi4, fp32 dest, packer L1 accumulate."""
     from ..rfd3.model import _default_compute_kernel_config
     return _default_compute_kernel_config()
+
+
+def untaped_fast_scope(
+    trunk,
+    *,
+    fidelity: str | None = "lofi",
+    bf16_attn: bool = True,
+    pair_bfp8z: bool = True,
+    extra_levers: frozenset[str] = frozenset({"trimul_t1_stats", "trimul_t1_stats2", "trimul_t2_psig", "trimul_t1b8_near"}),
+):
+    """Context manager for inference-only untaped trunk cycles (e.g. ``win_pre`` d-1 passes).
+
+    Applies inference-only speedups strictly while outside any autograd tape:
+    - ``pair_bfp8z``: bfloat8_b pair residual stream (halves z DRAM traffic across PairUpdates)
+    - ``bf16_attn``: runs PairBiasAttention Q/K/V, QK-norm, and SDPA in bfloat16 instead of float32
+    - ``fidelity`` ('lofi' | 'hifi2' | None): lowers matmul fidelity on untaped linear projections,
+      pair_relu, and TriMul while keeping SDPA and norms at HiFi4
+    - ``extra_levers``: additional fused serving levers (e.g. T1 stats reuse, packer-thread sigmoid)
+    Restores all module attributes on exit so taped ``win_last`` is completely untouched.
+    """
+    import contextlib
+
+    @contextlib.contextmanager
+    def _cm():
+        saved: list[tuple[object, str, object]] = []
+        _MISSING = object()
+
+        def _set(obj, attr, val):
+            saved.append((obj, attr, getattr(obj, attr, _MISSING)))
+            setattr(obj, attr, val)
+
+        f_ckc = _with_fidelity(trunk.compute_kernel_config, fidelity) if fidelity else None
+        new_levs = set(trunk._levers) | set(extra_levers)
+        if fidelity == "lofi":
+            new_levs -= {"trimul_gin_hifi2", "trimul_bres_hifi2", "trimul_tail_hifi2", "pair_block_hifi2"}
+        try:
+            _set(trunk, "_levers", frozenset(new_levs))
+            if pair_bfp8z and "pair_bfp8z" in new_levs:
+                _set(trunk, "pair_residual_dtype", ttnn.bfloat8_b)
+                for pu in trunk.pair_updates.values():
+                    _set(pu, "residual_dtype", ttnn.bfloat8_b)
+            if f_ckc is not None:
+                for blk in trunk.blocks:
+                    for sub in (blk.mhba.adaln, blk.mhba.scale_output,
+                                blk.transition.adaln, blk.transition.scale_output):
+                        _set(sub, "mm_ckc", f_ckc)
+                    _set(blk.transition.transition, "wckc", f_ckc)
+                    _set(blk.mhba.mha, "wckc", f_ckc)
+                    _set(blk.mhba.mha, "qkv_ckc", f_ckc)
+                for pu in trunk.pair_updates.values():
+                    _set(pu, "mm_ckc", f_ckc)
+                    _set(pu, "_untaped_relu_fid", f_ckc.math_fidelity)
+                    _set(pu.tri_out, "compute_kernel_config", f_ckc)
+                    _set(pu.tri_in, "compute_kernel_config", f_ckc)
+            if bf16_attn:
+                for blk in trunk.blocks:
+                    _set(blk.mhba.mha, "_untaped_bf16_attn", True)
+            with lever_scope(trunk._levers):
+                yield
+        finally:
+            for obj, attr, old in reversed(saved):
+                if old is _MISSING:
+                    delattr(obj, attr)
+                else:
+                    setattr(obj, attr, old)
+
+    return _cm()

@@ -17,6 +17,7 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 
 constexpr uint32_t Wt = get_compile_time_arg_val(1);
 constexpr uint32_t DO_GAMMA = get_compile_time_arg_val(2);
@@ -28,10 +29,15 @@ constexpr uint32_t MEAN_FIX = get_compile_time_arg_val(4);
 constexpr uint32_t CENTER = get_compile_time_arg_val(5);
 // DO_BETA=1: accumulate dbeta = sum(g) when DO_W=1; DO_BETA=0: skip dbeta (RMSNorm has no beta).
 constexpr uint32_t DO_BETA = get_compile_time_arg_val(6);
+// P2_BITS: fp32 bit pattern of 2^floor(log2 K) to undo the 1/p2 scaler after REDUCE_COL on dgamma/dbeta.
+constexpr uint32_t P2_BITS = get_compile_time_arg_val(7);
 constexpr uint32_t cb_acc_gn = 17, cb_acc_b = 18, cb_t2 = 19, cb_wo_gn = 20, cb_wo_b = 21;
 constexpr uint32_t cb_x = 0, cb_g = 1, cb_gamma = 2, cb_scaler = 3, cb_eps = 4, cb_mean = 5,
                    cb_xc = 6, cb_tmp = 7, cb_var = 8, cb_rstd = 9, cb_norm = 10, cb_dn = 11,
                    cb_a = 12, cb_b = 13, cb_t = 14, cb_out = 16;
+// fp32 DEST holds 4 tile registers: batch 4 tiles per acquire for 1-reg ops, 2 tiles for 2-reg fused ops.
+constexpr uint32_t CH4 = (Wt % 4 == 0) ? 4 : ((Wt % 2 == 0) ? 2 : 1);
+constexpr uint32_t CH2 = (Wt % 2 == 0) ? 2 : 1;
 
 // Sum of each row of Wt tiles of `in`, times the 1/K scaler, into one tile of `out`.
 ALWI void row_mean(uint32_t in, uint32_t out, bool pop) {
@@ -57,7 +63,7 @@ ALWI void row_mean(uint32_t in, uint32_t out, bool pop) {
 
 enum Op { SUB_COL, MUL_COL, MUL_ROW, MUL, SUB, ADD, COPY };
 
-// out[i] = a[i] (op) b[i or 0], Wt tiles. Neither input is popped here.
+// out[i] = a[i] (op) b[i or 0], Wt tiles, batched CH4 tiles per DEST acquire. Neither input is popped here.
 template <Op OP>
 ALWI void stage(uint32_t a, uint32_t b, uint32_t out) {
     reconfig_data_format(a, b);
@@ -70,18 +76,91 @@ ALWI void stage(uint32_t a, uint32_t b, uint32_t out) {
     if constexpr (OP == ADD) add_tiles_init(a, b);
     if constexpr (OP == COPY) copy_tile_to_dst_init_short(a);
     cb_reserve_back(out, Wt);
-    for (uint32_t i = 0; i < Wt; ++i) {
+    for (uint32_t i = 0; i < Wt; i += CH4) {
         tile_regs_acquire();
-        if constexpr (OP == SUB_COL) sub_tiles_bcast_cols(a, b, i, 0, 0);
-        if constexpr (OP == MUL_COL) mul_tiles_bcast_cols(a, b, i, 0, 0);
-        if constexpr (OP == MUL_ROW) mul_tiles_bcast_rows(a, b, i, i, 0);
-        if constexpr (OP == MUL) mul_tiles(a, b, i, i, 0);
-        if constexpr (OP == SUB) sub_tiles(a, b, i, i, 0);
-        if constexpr (OP == ADD) add_tiles(a, b, i, i, 0);
-        if constexpr (OP == COPY) copy_tile(a, i, 0);
+        for (uint32_t k = 0; k < CH4; ++k) {
+            if constexpr (OP == SUB_COL) sub_tiles_bcast_cols(a, b, i + k, 0, k);
+            if constexpr (OP == MUL_COL) mul_tiles_bcast_cols(a, b, i + k, 0, k);
+            if constexpr (OP == MUL_ROW) mul_tiles_bcast_rows(a, b, i + k, i + k, k);
+            if constexpr (OP == MUL) mul_tiles(a, b, i + k, i + k, k);
+            if constexpr (OP == SUB) sub_tiles(a, b, i + k, i + k, k);
+            if constexpr (OP == ADD) add_tiles(a, b, i + k, i + k, k);
+            if constexpr (OP == COPY) copy_tile(a, i + k, k);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, out);
+        for (uint32_t k = 0; k < CH4; ++k) pack_tile(k, out);
+        tile_regs_release();
+    }
+    cb_push_back(out, Wt);
+}
+
+// Fused acc_gn += g * norm in fp32 DEST (eliminates cb_tmp round-trip).
+ALWI void fuse_acc_gn() {
+    pack_reconfig_data_format(cb_acc_gn);
+    cb_reserve_back(cb_acc_gn, Wt);
+    for (uint32_t i = 0; i < Wt; i += CH2) {
+        tile_regs_acquire();
+        reconfig_data_format(cb_g, cb_norm);
+        mul_tiles_init(cb_g, cb_norm);
+        for (uint32_t k = 0; k < CH2; ++k) mul_tiles(cb_g, cb_norm, i + k, i + k, k);
+        reconfig_data_format_srca(cb_acc_gn);
+        copy_tile_to_dst_init_short(cb_acc_gn);
+        for (uint32_t k = 0; k < CH2; ++k) copy_tile(cb_acc_gn, i + k, CH2 + k);
+        add_binary_tile_init();
+        for (uint32_t k = 0; k < CH2; ++k) add_binary_tile(k, CH2 + k, k);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t k = 0; k < CH2; ++k) pack_tile(k, cb_acc_gn);
+        tile_regs_release();
+    }
+    cb_push_back(cb_acc_gn, Wt);
+}
+
+// Fused numerator: CENTER ? (dn - a - norm * b) : (dn - norm * b) -> cb_xc in one pass.
+template <uint32_t dn_id>
+ALWI void fuse_dx_numer() {
+    pack_reconfig_data_format(cb_xc);
+    cb_reserve_back(cb_xc, Wt);
+    for (uint32_t i = 0; i < Wt; i += CH2) {
+        tile_regs_acquire();
+        if constexpr (CENTER) {
+            reconfig_data_format(dn_id, cb_a);
+            sub_bcast_cols_init_short(dn_id, cb_a);
+            for (uint32_t k = 0; k < CH2; ++k) sub_tiles_bcast_cols(dn_id, cb_a, i + k, 0, k);
+        } else {
+            reconfig_data_format_srca(dn_id);
+            copy_tile_to_dst_init_short(dn_id);
+            for (uint32_t k = 0; k < CH2; ++k) copy_tile(dn_id, i + k, k);
+        }
+        reconfig_data_format(cb_norm, cb_b);
+        mul_bcast_cols_init_short(cb_norm, cb_b);
+        for (uint32_t k = 0; k < CH2; ++k) mul_tiles_bcast_cols(cb_norm, cb_b, i + k, 0, CH2 + k);
+        sub_binary_tile_init();
+        for (uint32_t k = 0; k < CH2; ++k) sub_binary_tile(k, CH2 + k, k);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t k = 0; k < CH2; ++k) pack_tile(k, cb_xc);
+        tile_regs_release();
+    }
+    cb_push_back(cb_xc, Wt);
+}
+
+// Reduce each of Wt tiles along its 32 rows into row 0 (for DO_W partials), undoing the 1/p2 scaler.
+ALWI void col_sum(uint32_t in, uint32_t out) {
+    reconfig_data_format(in, cb_scaler);
+    pack_reconfig_data_format(out);
+    cb_reserve_back(out, Wt);
+    for (uint32_t i = 0; i < Wt; i += CH4) {
+        tile_regs_acquire();
+        reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL, true>(in, cb_scaler, out);
+        for (uint32_t k = 0; k < CH4; ++k) reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(in, cb_scaler, i + k, 0, k);
+        reduce_uninit<true>();
+        binop_with_scalar_tile_init();
+        for (uint32_t k = 0; k < CH4; ++k) mul_unary_tile(k, P2_BITS);
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t k = 0; k < CH4; ++k) pack_tile(k, out);
         tile_regs_release();
     }
     cb_push_back(out, Wt);
@@ -138,14 +217,10 @@ void kernel_main() {
                 stage<MUL>(cb_g, cb_norm, cb_acc_gn);
                 if constexpr (DO_BETA) stage<COPY>(cb_g, cb_g, cb_acc_b);
             } else {
-                // acc' = acc + term, written behind acc in the same 2*Wt CB, then the old acc popped.
-                // Reuse cb_tmp (empty since row_mean popped it above) to save a full Wt*fp32 CB.
-                stage<MUL>(cb_g, cb_norm, cb_tmp);
-                cb_wait_front(cb_tmp, Wt);
+                // acc' = acc + g * norm, fused in fp32 DEST without a cb_tmp round-trip.
                 cb_wait_front(cb_acc_gn, Wt);
-                stage<ADD>(cb_acc_gn, cb_tmp, cb_acc_gn);
+                fuse_acc_gn();
                 cb_pop_front(cb_acc_gn, Wt);
-                cb_pop_front(cb_tmp, Wt);
                 if constexpr (DO_BETA) {
                     cb_wait_front(cb_acc_b, Wt);
                     stage<ADD>(cb_acc_b, cb_g, cb_acc_b);
@@ -171,20 +246,49 @@ void kernel_main() {
         row_mean(cb_tmp, cb_b, true);                         // b = mean(dn * norm)
         if constexpr (CENTER) {
             cb_wait_front(cb_a, 1);
-            stage<SUB_COL>(dn, cb_a, cb_t);                       // t = dn - a
+        }
+        cb_wait_front(cb_b, 1);
+        // When CENTER=1 and DO_GAMMA=1, dn == cb_xc: writing cb_xc while reading dn would alias the same CB.
+        // Use cb_t as output in that case (only 1 pass instead of 3); otherwise write directly to cb_xc.
+        if constexpr (CENTER && DO_GAMMA) {
+            pack_reconfig_data_format(cb_t);
+            cb_reserve_back(cb_t, Wt);
+            for (uint32_t i = 0; i < Wt; i += CH2) {
+                tile_regs_acquire();
+                reconfig_data_format(dn, cb_a);
+                sub_bcast_cols_init_short(dn, cb_a);
+                for (uint32_t k = 0; k < CH2; ++k) sub_tiles_bcast_cols(dn, cb_a, i + k, 0, k);
+                reconfig_data_format(cb_norm, cb_b);
+                mul_bcast_cols_init_short(cb_norm, cb_b);
+                for (uint32_t k = 0; k < CH2; ++k) mul_tiles_bcast_cols(cb_norm, cb_b, i + k, 0, CH2 + k);
+                sub_binary_tile_init();
+                for (uint32_t k = 0; k < CH2; ++k) sub_binary_tile(k, CH2 + k, k);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t k = 0; k < CH2; ++k) pack_tile(k, cb_t);
+                tile_regs_release();
+            }
+            cb_push_back(cb_t, Wt);
             cb_pop_front(dn, Wt);
             cb_pop_front(cb_a, 1);
-            cb_wait_front(cb_b, 1);
-            stage<MUL_COL>(cb_norm, cb_b, cb_tmp);                // norm * b
             cb_pop_front(cb_norm, Wt);
             cb_pop_front(cb_b, 1);
             cb_wait_front(cb_t, Wt);
-            cb_wait_front(cb_tmp, Wt);
-            stage<SUB>(cb_t, cb_tmp, cb_xc);                      // v = t - norm * b
+            stage<MUL_COL>(cb_t, cb_rstd, cb_out);                // dx = v * rstd
             cb_pop_front(cb_t, Wt);
-            cb_pop_front(cb_tmp, Wt);
+            cb_pop_front(cb_rstd, 1);
+        } else if constexpr (CENTER) {
+            fuse_dx_numer<dn>();
+            cb_pop_front(dn, Wt);
+            cb_pop_front(cb_a, 1);
+            cb_pop_front(cb_norm, Wt);
+            cb_pop_front(cb_b, 1);
+            cb_wait_front(cb_xc, Wt);
+            stage<MUL_COL>(cb_xc, cb_rstd, cb_out);               // dx = v * rstd
+            cb_pop_front(cb_xc, Wt);
+            cb_pop_front(cb_rstd, 1);
         } else {
-            cb_wait_front(cb_b, 1);
+            // CENTER=0 (RMSNorm, including fp32 QK-norm): keep full FPU HiFi4 precision with CH4 batching.
             stage<MUL_COL>(cb_norm, cb_b, cb_tmp);                // norm * b
             cb_pop_front(cb_norm, Wt);
             cb_pop_front(cb_b, 1);
@@ -192,23 +296,27 @@ void kernel_main() {
             stage<SUB>(dn, cb_tmp, cb_xc);                        // v = dn - norm * b
             cb_pop_front(dn, Wt);
             cb_pop_front(cb_tmp, Wt);
+            cb_wait_front(cb_xc, Wt);
+            stage<MUL_COL>(cb_xc, cb_rstd, cb_out);               // dx = v * rstd
+            cb_pop_front(cb_xc, Wt);
+            cb_pop_front(cb_rstd, 1);
         }
-        cb_wait_front(cb_xc, Wt);
-        stage<MUL_COL>(cb_xc, cb_rstd, cb_out);               // dx = v * rstd
-        cb_pop_front(cb_xc, Wt);
-        cb_pop_front(cb_rstd, 1);
     }
     if constexpr (DO_W) {
-        // Hand the sums over in CBs only the writer consumes: the accumulators are produced AND popped
-        // here, and the writer's own read pointer on them never moves, so it would read whichever half
-        // of the 2*Wt ring the row count's parity left the final sum in.
+        // Reduce each core's 32-row accumulator tile into row 0 before handing to writer so the host
+        // sums [cores, 1, K] with lead_sum instead of a full 2D ttnn.sum over [cores*32, K].
+        // cb_acc_gn uses UnpackToDestFp32 for exact fp32 accumulation, so stage it through cb_tmp
+        // (Default unpack mode) once before REDUCE_COL.
         if (num_rows > 0) {
             cb_wait_front(cb_acc_gn, Wt);
-            stage<COPY>(cb_acc_gn, cb_acc_gn, cb_wo_gn);
+            stage<COPY>(cb_acc_gn, cb_acc_gn, cb_tmp);
             cb_pop_front(cb_acc_gn, Wt);
+            cb_wait_front(cb_tmp, Wt);
+            col_sum(cb_tmp, cb_wo_gn);
+            cb_pop_front(cb_tmp, Wt);
             if constexpr (DO_BETA) {
                 cb_wait_front(cb_acc_b, Wt);
-                stage<COPY>(cb_acc_b, cb_acc_b, cb_wo_gn);
+                col_sum(cb_acc_b, cb_wo_gn);
                 cb_pop_front(cb_acc_b, Wt);
             }
         }
