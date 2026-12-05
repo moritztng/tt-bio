@@ -240,13 +240,14 @@ def test_device_trimul_fused_parity():
             # 2) Live RFD4 training path: train_in_proj() + real ag._PARAMS + asymmetric pair_mask
             for use_mask in (False, True):
                 res_pg = {}
-                for mode, (fused, fgout, back_ln) in (
-                    ("base", (False, False, False)),
-                    ("v2", (True, True, True)),
+                for mode, (fused, fgout, back_ln, fmask) in (
+                    ("base", (False, False, False, False)),
+                    ("v2", (True, True, True, True)),
                 ):
                     TF.FUSED = fused
                     TF.FUSED_GOUT = fgout
                     TF.FUSED_BACK_LN = back_ln
+                    TF.FUSED_MASK = fmask
                     tm = TriangleMultiplication(ending, sd, ckc)
                     tm.train_in_proj()
                     params = []
@@ -285,4 +286,5 @@ def test_device_trimul_fused_parity():
         TF.FUSED = True
         TF.FUSED_GOUT = True
         TF.FUSED_BACK_LN = True
+        TF.FUSED_MASK = False
         ttnn.close_device(dev)
