@@ -340,6 +340,7 @@ class SPMDZero1Step:
             base_opt._all_buckets = base_opt._muon_buckets + base_opt._adam_buckets
             if base_opt.ema is not None and getattr(base_opt.ema, "_buckets", None) is not None:
                 base_opt.ema._buckets = base_opt._all_buckets
+            self._ensure_persistent_state()
             # Remaining non-sharded params reduce via DeviceCCLReducer (skipping sharded Muon + host glue).
             self.reducer = DeviceCCLReducer(
                 self.mshape,
@@ -374,6 +375,66 @@ class SPMDZero1Step:
             return self.muon_plan.sharded_names
         return frozenset()
 
+    def _ensure_persistent_state(self) -> None:
+        """Pre-allocate persistent optimizer/EMA buffers in low DRAM before any MeshTrace capture.
+
+        Keeping ``sh_mom``, ``sh_ema``, and non-sharded ``state1_b``/``state2_b``/``ema_b``
+        allocated before ``TraceScratch`` opens its hole (and updating them strictly in-place)
+        guarantees no persistent optimizer state lands in post-capture DRAM addresses.
+        """
+        import ttnn
+        from .device_optim import _clone_exact_f32
+
+        opt = self.base_opt
+        has_ema = opt.ema is not None
+        if self.use_zero1_muon and self.muon_plan is not None:
+            for wg in self.muon_plan.width_groups:
+                for slot in wg.buckets:
+                    shp = slot.shape
+                    m_sh = self.sh_master[shp]
+                    if shp not in self.sh_mom or not self.sh_mom[shp].is_allocated():
+                        self.sh_mom[shp] = ttnn.multiply(m_sh, 0.0)
+                    if has_ema and (shp not in self.sh_ema or not self.sh_ema[shp].is_allocated()):
+                        self.sh_ema[shp] = _clone_exact_f32(m_sh)
+        for bk in opt._muon_buckets:
+            if bk.state1_b is None or not bk.state1_b.is_allocated():
+                bk.state1_b = ttnn.multiply(bk.master_b, 0.0)
+            if has_ema and (bk.ema_b is None or not bk.ema_b.is_allocated()):
+                bk.ema_b = _clone_exact_f32(bk.master_b)
+        for bk in opt._adam_buckets:
+            if bk.state1_b is None or not bk.state1_b.is_allocated():
+                bk.state1_b = ttnn.multiply(bk.master_b, 0.0)
+            if bk.state2_b is None or not bk.state2_b.is_allocated():
+                bk.state2_b = ttnn.multiply(bk.master_b, 0.0)
+            if has_ema and (bk.ema_b is None or not bk.ema_b.is_allocated()):
+                bk.ema_b = _clone_exact_f32(bk.master_b)
+
+    def _build_sh_masks(self, slot, flags: Tuple[bool, ...]):
+        """Build temporary ``(m_act, m_inact)`` sharded ``[k_shard, 1, 1]`` masks for staging."""
+        import torch
+        import ttnn
+        from .ccl import _safe_dealloc
+
+        rm, cm = self.muon_sharder.mesh_shape
+        mapper = ttnn.ShardTensor2dMesh(self.device, (rm, cm), dims=(0, None))
+        act_t = torch.tensor(
+            [1.0 if f else 0.0 for f in flags], dtype=torch.float32
+        ).reshape(rm, slot.k_shard, 1, 1)
+        inact_t = 1.0 - act_t
+        ma4 = ttnn.from_torch(
+            act_t.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+            device=self.device, mesh_mapper=mapper,
+        )
+        mi4 = ttnn.from_torch(
+            inact_t.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+            device=self.device, mesh_mapper=mapper,
+        )
+        ma = ttnn.reshape(ma4, [slot.k_shard, 1, 1])
+        mi = ttnn.reshape(mi4, [slot.k_shard, 1, 1])
+        _safe_dealloc(ma4, keep=ma)
+        _safe_dealloc(mi4, keep=mi)
+        return (ma, mi)
+
     def _get_cached_masks(self, kind: str, bk_idx: int, flags: Tuple[bool, ...], s0: int):
         k = (kind, bk_idx, flags, s0)
         pair = self._mask_cache.get(k)
@@ -388,29 +449,7 @@ class SPMDZero1Step:
         k = ("sh_muon", slot.shape, flags)
         pair = self._mask_cache.get(k)
         if pair is None:
-            import torch
-            import ttnn
-            from .ccl import _safe_dealloc
-
-            rm, cm = self.muon_sharder.mesh_shape
-            mapper = ttnn.ShardTensor2dMesh(self.device, (rm, cm), dims=(0, None))
-            act_t = torch.tensor(
-                [1.0 if f else 0.0 for f in flags], dtype=torch.float32
-            ).reshape(rm, slot.k_shard, 1, 1)
-            inact_t = 1.0 - act_t
-            ma4 = ttnn.from_torch(
-                act_t.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
-                device=self.device, mesh_mapper=mapper,
-            )
-            mi4 = ttnn.from_torch(
-                inact_t.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
-                device=self.device, mesh_mapper=mapper,
-            )
-            ma = ttnn.reshape(ma4, [slot.k_shard, 1, 1])
-            mi = ttnn.reshape(mi4, [slot.k_shard, 1, 1])
-            _safe_dealloc(ma4, keep=ma)
-            _safe_dealloc(mi4, keep=mi)
-            pair = (ma, mi)
+            pair = self._build_sh_masks(slot, flags)
             self._mask_cache[k] = pair
         return pair
 
@@ -420,6 +459,53 @@ class SPMDZero1Step:
             return 0
         fn = getattr(t, "buffer_address", None)
         return int(fn()) if fn is not None else id(t)
+
+    def _read_gnorm_vectors(self, sh_sq, rem_sq):
+        """Read sharded-Muon and remaining per-param squared norms in ONE chip-0 D2H transfer.
+
+        Gathers the tiny ``[N_sh, 1, 1]`` axis-0 sharded norm vector across ``cluster_axis=0``
+        (Ethernet Ring/Linear), concatenates ``rem_sq`` if present, and executes a single
+        ``read_rep0`` instead of ``rm + 1`` sequential D2H transfers (100% bit-exact).
+        """
+        import ttnn
+        from .ccl import _safe_dealloc
+
+        rm, _cm = self.mshape
+        if (
+            rm > 1
+            and self.muon_sharder is not None
+            and hasattr(ttnn, "all_gather")
+            and hasattr(ttnn, "Topology")
+        ):
+            n_sh = int(sh_sq.shape[0])
+            topo0 = (
+                ttnn.Topology.Ring
+                if (rm == self.full_shape[0] and self.muon_sharder.ag_ring and not self.muon_sharder.force_linear)
+                else ttnn.Topology.Linear
+            )
+            sh4 = ttnn.reshape(sh_sq, [1, n_sh, 1, 1])
+            g0 = ttnn.all_gather(sh4, dim=0, cluster_axis=0, topology=topo0, num_links=1)
+            _safe_dealloc(sh4, keep=sh_sq)
+            g0f = ttnn.reshape(g0, [rm * n_sh, 1, 1])
+            _safe_dealloc(g0, keep=g0f)
+            if rem_sq is not None:
+                joined = ttnn.concat([g0f, rem_sq], dim=0)
+                vals = read_rep0(joined, self.device).float().numpy().reshape(-1)
+                ttnn.deallocate(joined)
+                ttnn.deallocate(g0f)
+                sh_arr = vals[:rm * n_sh].reshape(rm, n_sh)
+                return [sh_arr[r] for r in range(rm)], vals[rm * n_sh:]
+            vals = read_rep0(g0f, self.device).float().numpy().reshape(-1)
+            ttnn.deallocate(g0f)
+            sh_arr = vals.reshape(rm, n_sh)
+            return [sh_arr[r] for r in range(rm)], None
+
+        row_vecs = read_axis0_vectors(sh_sq, self.mshape, self.device)
+        rem_vals = (
+            read_rep0(rem_sq, self.device).float().numpy().reshape(-1)
+            if rem_sq is not None else None
+        )
+        return row_vecs, rem_vals
 
     def _try_traced_gnorm_and_pack(
         self,
@@ -734,15 +820,32 @@ class SPMDZero1Step:
         )
 
         inputs: List[object] = [scalars_dev]
+        temp_masks: List[object] = []
         sh_spec = []
         for slot in sh_slots:
+            g_pos = len(inputs)
             inputs.append(grad_shards[slot.shape])
-            fl_t = tuple(
-                (i < slot.k) and (slot.names[i] not in dis) and (dev_grads.get(slot.names[i]) is not None)
-                for i in range(slot.k_pad)
+            # Padding slots (i >= slot.k) stay zero-filled and are never read by gnorm,
+            # AG_axis0 unpack, or host gathers, while muon_momentum_fused, newton_schulz_device,
+            # and muon_ema_fused are independent per leading slice. Checking only real params
+            # 0..slot.k-1 drops unnecessary padding masks and unlocks fused Muon kernels for all
+            # 10 sharded buckets. When a real param IS disabled/missing, stage fresh masks into
+            # trace inputs so replay never depends on persistent post-capture mask buffers.
+            real_flags = tuple(
+                (slot.names[i] not in dis) and (dev_grads.get(slot.names[i]) is not None)
+                for i in range(slot.k)
             )
-            m_pair = self._get_cached_sh_masks(slot, fl_t)
-            sh_spec.append((slot, fl_t, m_pair))
+            if all(real_flags):
+                ma_pos = mi_pos = -1
+            else:
+                fl_pad = real_flags + (False,) * (slot.k_pad - slot.k)
+                ma_t, mi_t = self._build_sh_masks(slot, fl_pad)
+                ma_pos = len(inputs)
+                inputs.append(ma_t)
+                mi_pos = len(inputs)
+                inputs.append(mi_t)
+                temp_masks.extend((ma_t, mi_t))
+            sh_spec.append((slot, g_pos, real_flags, ma_pos, mi_pos))
 
         rem_muon_spec = []
         for idx, (bk, g_b, flags) in enumerate(packed_rem_muon):
@@ -751,10 +854,15 @@ class SPMDZero1Step:
             g_pos = len(inputs) if has_g else -1
             if has_g:
                 inputs.append(g_b)
-            m_pair = None
+            ma_pos = mi_pos = -1
             if has_g and not all(fl_t):
-                m_pair = self._get_cached_masks("rem_muon", idx, fl_t, bk.canon[0])
-            rem_muon_spec.append((bk, g_pos, fl_t, m_pair))
+                ma_t, mi_t = opt._mask_tensor(list(fl_t), bk.canon[0])
+                ma_pos = len(inputs)
+                inputs.append(ma_t)
+                mi_pos = len(inputs)
+                inputs.append(mi_t)
+                temp_masks.extend((ma_t, mi_t))
+            rem_muon_spec.append((bk, g_pos, fl_t, ma_pos, mi_pos))
 
         adam_spec = []
         for idx, (bk, g_b, _flags) in enumerate(packed_adam):
@@ -764,33 +872,36 @@ class SPMDZero1Step:
             g_pos = len(inputs) if has_g else -1
             if has_g:
                 inputs.append(g_b)
-            m_pair = None
+            ma_pos = mi_pos = -1
             if any(en_t) and not all(en_t):
-                m_pair = self._get_cached_masks("adam", idx, en_t, bk.canon[0])
-            adam_spec.append((bk, g_pos, en_t, has_s1, m_pair))
+                ma_t, mi_t = opt._mask_tensor(list(en_t), bk.canon[0])
+                ma_pos = len(inputs)
+                inputs.append(ma_t)
+                mi_pos = len(inputs)
+                inputs.append(mi_t)
+                temp_masks.extend((ma_t, mi_t))
+            adam_spec.append((bk, g_pos, en_t, has_s1, ma_pos, mi_pos))
 
         # Key on epoch, active/enabled flags, and exact persistent buffer addresses.
         addr = self._buf_addr
         sh_addrs = tuple(
-            (s.shape, fl_t,
-             addr(m_pair[0]) if m_pair is not None else 0,
-             addr(m_pair[1]) if m_pair is not None else 0,
+            (s.shape, real_flags, ma_pos >= 0,
              addr(self.sh_master[s.shape]), addr(self.sh_mom[s.shape]),
              addr(self.sh_ema[s.shape]) if has_ema else 0)
-            for s, fl_t, m_pair in sh_spec
+            for s, _g_pos, real_flags, ma_pos, _mi_pos in sh_spec
         )
         rm_key = tuple(
-            (bk.shape, g_pos >= 0, fl_t, addr(bk.master_b), addr(bk.state1_b),
+            (bk.shape, g_pos >= 0, fl_t, ma_pos >= 0, addr(bk.master_b), addr(bk.state1_b),
              addr(bk.ema_b) if has_ema else 0,
              tuple(addr(opt.master[nm]) for nm in bk.names))
-            for bk, g_pos, fl_t, _ in rem_muon_spec
+            for bk, g_pos, fl_t, ma_pos, _mi_pos in rem_muon_spec
         )
         ad_key = tuple(
-            (bk.shape, g_pos >= 0, en_t, has_s1, addr(bk.master_b),
+            (bk.shape, g_pos >= 0, en_t, has_s1, ma_pos >= 0, addr(bk.master_b),
              addr(bk.state1_b), addr(bk.state2_b),
              addr(bk.ema_b) if has_ema else 0,
              tuple(addr(opt.master[nm]) for nm in bk.names))
-            for bk, g_pos, en_t, has_s1, _ in adam_spec
+            for bk, g_pos, en_t, has_s1, ma_pos, _mi_pos in adam_spec
         )
         trace_key = (
             self._state_epoch,
@@ -815,6 +926,7 @@ class SPMDZero1Step:
         def _body(staged: Sequence[object]) -> None:
             sc_vec = staged[0]
             sc_cache: Dict[int, object] = {}
+            ema_done: set[int] = set()
 
             def _sc(i: int):
                 t = sc_cache.get(i)
@@ -832,13 +944,14 @@ class SPMDZero1Step:
             decay_a_only_t = _sc(6)
 
             # 1. Sharded Muon buckets (1/rm): momentum -> NS -> master -> EMA, all in-place.
-            for si, (slot, _fl_t, m_pair) in enumerate(sh_spec):
+            for slot, g_pos, _real_flags, ma_pos, mi_pos in sh_spec:
                 shp = slot.shape
-                g_sh = staged[1 + si]
+                g_sh = staged[g_pos]
                 m_prev = self.sh_mom[shp]
                 w_prev = self.sh_master[shp]
+                has_mask = ma_pos >= 0
 
-                if m_pair is None and muon_momentum_eligible(g_sh, m_prev, scalars=sc_vec):
+                if (not has_mask) and muon_momentum_eligible(g_sh, m_prev, scalars=sc_vec):
                     u_b = muon_momentum_fused(
                         g_sh,
                         m_prev,
@@ -852,13 +965,13 @@ class SPMDZero1Step:
                     diff = ttnn.subtract(g_eff, m_prev)
                     scaled = ttnn.multiply(diff, one_minus_mu)
                     ttnn.deallocate(diff)
-                    if m_pair is None:
+                    if not has_mask:
                         ttnn.add(m_prev, scaled, output_tensor=m_prev)
                         ttnn.deallocate(scaled)
                     else:
                         buf_cand = ttnn.add(m_prev, scaled)
                         ttnn.deallocate(scaled)
-                        ma, mi = m_pair
+                        ma, mi = staged[ma_pos], staged[mi_pos]
                         p1 = ttnn.multiply(buf_cand, ma)
                         p2 = ttnn.multiply(m_prev, mi)
                         ttnn.deallocate(buf_cand)
@@ -887,7 +1000,7 @@ class SPMDZero1Step:
 
                 r_idx = ratio_idx[float(mu.ratio(shp))]
                 e_prev = self.sh_ema[shp] if has_ema else None
-                if m_pair is None and muon_ema_eligible(w_prev, o_b, ema=e_prev, scalars=sc_vec):
+                if (not has_mask) and muon_ema_eligible(w_prev, o_b, ema=e_prev, scalars=sc_vec):
                     muon_ema_fused(
                         w_prev,
                         o_b,
@@ -902,7 +1015,7 @@ class SPMDZero1Step:
                     t2 = ttnn.multiply(o_b, step_sc_t)
                     ttnn.deallocate(o_b)
                     t1 = ttnn.multiply(w_prev, decay_m_t)
-                    if m_pair is None:
+                    if not has_mask:
                         ttnn.add(t1, t2, output_tensor=w_prev)
                         ttnn.deallocate(t1)
                         ttnn.deallocate(t2)
@@ -910,7 +1023,7 @@ class SPMDZero1Step:
                         w_cand = ttnn.add(t1, t2)
                         ttnn.deallocate(t1)
                         ttnn.deallocate(t2)
-                        ma, mi = m_pair
+                        ma, mi = staged[ma_pos], staged[mi_pos]
                         p1 = ttnn.multiply(w_cand, ma)
                         p2 = ttnn.multiply(w_prev, mi)
                         ttnn.deallocate(w_cand)
@@ -926,7 +1039,7 @@ class SPMDZero1Step:
                         ttnn.deallocate(esc)
 
             # 2. Remaining unsharded Muon buckets (in-place).
-            for bk, g_pos, fl_t, m_pair in rem_muon_spec:
+            for bk, g_pos, fl_t, ma_pos, mi_pos in rem_muon_spec:
                 if g_pos < 0:
                     continue
                 g_b = staged[g_pos]
@@ -952,7 +1065,7 @@ class SPMDZero1Step:
                     else:
                         buf_cand = ttnn.add(bk.state1_b, scaled)
                         ttnn.deallocate(scaled)
-                        ma, mi = m_pair
+                        ma, mi = staged[ma_pos], staged[mi_pos]
                         p1 = ttnn.multiply(buf_cand, ma)
                         p2 = ttnn.multiply(bk.state1_b, mi)
                         ttnn.deallocate(buf_cand)
@@ -980,14 +1093,18 @@ class SPMDZero1Step:
                 ttnn.deallocate(u_b)
 
                 r_idx = ratio_idx[float(mu.ratio(bk.shape))]
-                if all_active and muon_ema_eligible(bk.master_b, o_b, ema=None, scalars=sc_vec):
+                e_b = bk.ema_b if has_ema else None
+                if all_active and muon_ema_eligible(bk.master_b, o_b, ema=e_b, scalars=sc_vec):
                     muon_ema_fused(
                         bk.master_b,
                         o_b,
-                        ema=None,
+                        ema=e_b,
+                        ema_decay=ema_decay_f,
                         scalars=sc_vec,
                         scalar_indices=(1, r_idx),
                     )
+                    if has_ema:
+                        ema_done.add(id(bk))
                     ttnn.deallocate(o_b)
                 else:
                     step_sc_t = _sc(r_idx)
@@ -1002,7 +1119,7 @@ class SPMDZero1Step:
                         cand = ttnn.add(t1, t2)
                         ttnn.deallocate(t1)
                         ttnn.deallocate(t2)
-                        ma, mi = m_pair
+                        ma, mi = staged[ma_pos], staged[mi_pos]
                         p1 = ttnn.multiply(cand, ma)
                         p2 = ttnn.multiply(bk.master_b, mi)
                         ttnn.deallocate(cand)
@@ -1013,20 +1130,21 @@ class SPMDZero1Step:
                 opt._unpack_master(bk, in_place=True)
 
             # 3. AdamW buckets (in-place).
-            for bk, g_pos, en_t, has_s1, m_pair in adam_spec:
+            for bk, g_pos, en_t, has_s1, ma_pos, mi_pos in adam_spec:
                 if not any(en_t):
                     continue
                 all_enabled = all(en_t)
                 if g_pos < 0 and not has_s1 and wd_adam == 0.0:
                     continue
 
+                e_b = bk.ema_b if has_ema else None
                 if (
                     g_pos >= 0
                     and all_enabled
                     and has_s1
                     and adamw_ema_eligible(
                         bk.master_b, staged[g_pos], bk.state1_b, bk.state2_b,
-                        ema=None, scalars=sc_vec,
+                        ema=e_b, scalars=sc_vec,
                     )
                 ):
                     adamw_ema_fused(
@@ -1034,14 +1152,17 @@ class SPMDZero1Step:
                         staged[g_pos],
                         bk.state1_b,
                         bk.state2_b,
-                        ema=None,
+                        ema=e_b,
                         beta1=b1,
                         beta2=b2,
                         eps=eps_adam,
                         wd=wd_adam,
+                        ema_decay=ema_decay_f,
                         scalars=sc_vec,
                         scalar_indices=(2, 3, 4, 5),
                     )
+                    if has_ema:
+                        ema_done.add(id(bk))
                     opt._unpack_master(bk, in_place=True)
                     continue
 
@@ -1053,7 +1174,7 @@ class SPMDZero1Step:
                         else:
                             m_cand = ttnn.multiply(bk.state1_b, b1)
                             v_cand = ttnn.multiply(bk.state2_b, b2)
-                            ma, mi = m_pair
+                            ma, mi = staged[ma_pos], staged[mi_pos]
                             m1 = ttnn.multiply(m_cand, ma)
                             m2 = ttnn.multiply(bk.state1_b, mi)
                             v1 = ttnn.multiply(v_cand, ma)
@@ -1090,7 +1211,7 @@ class SPMDZero1Step:
                         ttnn.deallocate(mg)
                         ttnn.deallocate(vb)
                         ttnn.deallocate(vg)
-                        ma, mi = m_pair
+                        ma, mi = staged[ma_pos], staged[mi_pos]
                         m1 = ttnn.multiply(m_cand, ma)
                         m2 = ttnn.multiply(bk.state1_b, mi)
                         v1 = ttnn.multiply(v_cand, ma)
@@ -1109,7 +1230,7 @@ class SPMDZero1Step:
                         ttnn.multiply(bk.master_b, decay_a_only_t, output_tensor=bk.master_b)
                     else:
                         cand = ttnn.multiply(bk.master_b, decay_a_only_t)
-                        ma, mi = m_pair
+                        ma, mi = staged[ma_pos], staged[mi_pos]
                         p1 = ttnn.multiply(cand, ma)
                         p2 = ttnn.multiply(bk.master_b, mi)
                         ttnn.deallocate(cand)
@@ -1140,7 +1261,7 @@ class SPMDZero1Step:
                     else:
                         cand = ttnn.subtract(bk.master_b, upd)
                         ttnn.deallocate(upd)
-                        ma, mi = m_pair
+                        ma, mi = staged[ma_pos], staged[mi_pos]
                         p1 = ttnn.multiply(cand, ma)
                         p2 = ttnn.multiply(bk.master_b, mi)
                         ttnn.deallocate(cand)
@@ -1150,9 +1271,11 @@ class SPMDZero1Step:
 
                 opt._unpack_master(bk, in_place=True)
 
-            # 4. Non-sharded EMA buckets (in-place; n_averaged incremented on host after trace).
+            # 4. Non-sharded EMA buckets not already updated by fused AdamW/Muon kernels.
             if has_ema:
                 for bk in opt.ema._buckets:
+                    if id(bk) in ema_done:
+                        continue
                     e = bk.ema_b
                     ediff = ttnn.subtract(bk.master_b, e)
                     esc = ttnn.multiply(ediff, ema_w)
@@ -1164,11 +1287,23 @@ class SPMDZero1Step:
                 ttnn.deallocate(t)
 
         input_sig = tuple((tuple(x.shape), x.dtype) for x in inputs)
+        # Separate warm_key whenever a variant introduces masked or missing-grad fallback paths
+        # (e.g. d=1 skipping recycle params after d>=2 warmed only the all-active fused path) so
+        # first encounter warms fallback kernels eagerly instead of refusing trace capture.
+        warm_sig = (
+            "opt_body",
+            tuple(ma_pos >= 0 for _s, _gp, _rf, ma_pos, _mp in sh_spec),
+            tuple((g_pos >= 0, ma_pos >= 0) for _bk, g_pos, _fl, ma_pos, _mp in rem_muon_spec),
+            tuple((g_pos >= 0, ma_pos >= 0) for _bk, g_pos, _en, _s1, ma_pos, _mp in adam_spec),
+        )
         ran = tracer.run_in_place_trace(
             "opt_body", trace_key, inputs, _body,
-            warm_key="opt_body", share_slots_key=input_sig,
+            warm_key=warm_sig, share_slots_key=input_sig,
         )
         ttnn.deallocate(scalars_dev)
+        for t in temp_masks:
+            if t.is_allocated():
+                ttnn.deallocate(t)
         if not ran:
             return False
 
@@ -1294,6 +1429,7 @@ class SPMDZero1Step:
             _clone_exact_f32,
             _concat_dim0_exact_f32,
             _safe_dealloc,
+            _slice_exact_f32,
             _sum_sq_last2_exact_f32,
             newton_schulz_device,
         )
@@ -1442,7 +1578,6 @@ class SPMDZero1Step:
                 # pure replicated (host_glue), and mixed buckets exactly.
                 packed_to_reduce = {}
                 pre_owned_keys = set()
-                mixed_raw_keys = []
                 rep_set = self.replicated_names
 
                 def _prep_buckets(buckets, prefix):
@@ -1462,12 +1597,30 @@ class SPMDZero1Step:
                             g_b, flags = opt._pack_grads(bk, rem_in, dis)
                             spec.append(("rep", bk, None, g_b, flags))
                         else:
-                            for nm in bk.names:
+                            # Pack all active non-replicated grads of this mixed bucket into ONE
+                            # tensor for CCL all-reduce instead of reducing ~80+ raw tensors
+                            # individually (100% bit-exact, ~5x fewer DeviceCCLReducer entries).
+                            s0, m, n_dim = bk.canon
+                            nr_pieces = []
+                            nr_owned = []
+                            nr_indices = []
+                            for i_nm, nm in enumerate(bk.names):
                                 if nm not in rep_set and nm not in dis and rem_in.get(nm) is not None:
-                                    rkey = f"__raw:{nm}"
-                                    packed_to_reduce[rkey] = rem_in[nm]
-                                    mixed_raw_keys.append(rkey)
-                            spec.append(("mix", bk, None, None, None))
+                                    g = rem_in[nm]
+                                    p = ttnn.reshape(g, (s0, m, n_dim))
+                                    nr_pieces.append(p)
+                                    nr_owned.append((p, g))
+                                    nr_indices.append(i_nm)
+                            if nr_pieces:
+                                g_nr = _concat_dim0_exact_f32(nr_pieces)
+                                for p, orig in nr_owned:
+                                    _safe_dealloc(p, keep=orig)
+                                mkey = f"__{prefix}_mix:{idx}"
+                                packed_to_reduce[mkey] = g_nr
+                                pre_owned_keys.add(mkey)
+                            else:
+                                mkey = None
+                            spec.append(("mix", bk, mkey, nr_indices, None))
                     return spec
 
                 raw_rem_muon = _prep_buckets(opt._muon_buckets, "m")
@@ -1478,24 +1631,76 @@ class SPMDZero1Step:
 
                 def _finish_buckets(spec):
                     out_list = []
-                    for mode, bk, key, g_b, flags in spec:
+                    for mode, bk, key, aux, flags in spec:
                         if mode == "pure":
                             out_list.append((bk, reduced_packed.get(key) if key is not None else None, flags))
                         elif mode == "rep":
-                            out_list.append((bk, g_b, flags))
+                            out_list.append((bk, aux, flags))
                         else:
-                            mix_grads = {
-                                nm: (rem_in.get(nm) if nm in rep_set else reduced_packed.get(f"__raw:{nm}"))
+                            nr_indices = aux
+                            nr_pos = {idx_i: k for k, idx_i in enumerate(nr_indices)}
+                            red_nr = reduced_packed.get(key) if key is not None else None
+                            fl_mix = [
+                                (nm not in dis) and (rem_in.get(nm) is not None)
                                 for nm in bk.names
-                            }
-                            g_mix, fl_mix = opt._pack_grads(bk, mix_grads, dis)
+                            ]
+                            if not any(fl_mix):
+                                if red_nr is not None:
+                                    _safe_dealloc(red_nr)
+                                out_list.append((bk, None, fl_mix))
+                                continue
+                            s0, m, n_dim = bk.canon
+                            pieces = []
+                            temp_views = []
+                            temp_slices = []
+                            z1 = None
+                            i_cur = 0
+                            n_bk = len(bk.names)
+                            n_nr = len(nr_indices)
+                            while i_cur < n_bk:
+                                if i_cur in nr_pos:
+                                    # Contiguous run of active non-replicated grads in red_nr.
+                                    k_start = nr_pos[i_cur]
+                                    run_len = 1
+                                    while (
+                                        (i_cur + run_len) in nr_pos
+                                        and nr_pos[i_cur + run_len] == k_start + run_len
+                                    ):
+                                        run_len += 1
+                                    if k_start == 0 and run_len == n_nr:
+                                        pieces.append(red_nr)
+                                    else:
+                                        sl = _slice_exact_f32(
+                                            red_nr,
+                                            [k_start * s0, 0, 0],
+                                            [(k_start + run_len) * s0, m, n_dim],
+                                        )
+                                        pieces.append(sl)
+                                        temp_slices.append(sl)
+                                    i_cur += run_len
+                                elif fl_mix[i_cur]:
+                                    g = rem_in[bk.names[i_cur]]
+                                    p = ttnn.reshape(g, (s0, m, n_dim))
+                                    pieces.append(p)
+                                    temp_views.append((p, g))
+                                    i_cur += 1
+                                else:
+                                    if z1 is None:
+                                        z1 = opt._bucket_zero1(bk)
+                                    pieces.append(z1)
+                                    i_cur += 1
+                            g_mix = _concat_dim0_exact_f32(pieces)
+                            for p, orig in temp_views:
+                                _safe_dealloc(p, keep=orig)
+                            for sl in temp_slices:
+                                _safe_dealloc(sl, keep=g_mix)
+                            if red_nr is not None:
+                                _safe_dealloc(red_nr, keep=g_mix)
                             out_list.append((bk, g_mix, fl_mix))
                     return out_list
 
                 packed_rem_muon = _finish_buckets(raw_rem_muon)
                 packed_adam = _finish_buckets(raw_adam)
-                for rkey in mixed_raw_keys:
-                    _safe_dealloc(reduced_packed.get(rkey), keep=packed_to_reduce.get(rkey))
                 prepacked_rem = (packed_rem_muon, packed_adam)
                 rem_grads = {}
         if profile_sync:
@@ -1530,11 +1735,7 @@ class SPMDZero1Step:
             )
             if traced_go is not None:
                 sh_sq_buf, rem_sq_buf, rem_meta = traced_go
-                row_vecs = read_axis0_vectors(sh_sq_buf, self.mshape, self.device)
-                rem_vals = (
-                    read_rep0(rem_sq_buf, self.device).float().numpy().reshape(-1)
-                    if rem_sq_buf is not None else None
-                )
+                row_vecs, rem_vals = self._read_gnorm_vectors(sh_sq_buf, rem_sq_buf)
             else:
                 sh_sq_slices = [_sum_sq_last2_exact_f32(grad_shards[slot.shape]) for slot in ordered_slots]
                 if len(sh_sq_slices) == 1:
@@ -1580,11 +1781,7 @@ class SPMDZero1Step:
             )
             if traced_gp is not None:
                 sh_sq_buf, packed_rem_muon, packed_adam, rem_sq_buf, rem_meta = traced_gp
-                row_vecs = read_axis0_vectors(sh_sq_buf, self.mshape, self.device)
-                rem_vals = (
-                    read_rep0(rem_sq_buf, self.device).float().numpy().reshape(-1)
-                    if rem_sq_buf is not None else None
-                )
+                row_vecs, rem_vals = self._read_gnorm_vectors(sh_sq_buf, rem_sq_buf)
                 for group_kind, packed in (("muon", packed_rem_muon), ("adam", packed_adam)):
                     for bk, g_b, _flags in packed:
                         if g_b is None:
@@ -1734,6 +1931,7 @@ class SPMDZero1Step:
                 m_pair = masks[shp]
                 if m_prev is None:
                     buf_new = ttnn.multiply(g_eff, one_minus_mu)
+                    self.sh_mom[shp] = buf_new
                 else:
                     diff = ttnn.subtract(g_eff, m_prev)
                     scaled = ttnn.multiply(diff, one_minus_mu)
@@ -1741,18 +1939,22 @@ class SPMDZero1Step:
                     buf_cand = ttnn.add(m_prev, scaled)
                     ttnn.deallocate(scaled)
                     if m_pair is None:
-                        ttnn.deallocate(m_prev)
                         buf_new = buf_cand
                     else:
                         ma, mi = m_pair
                         p1 = ttnn.multiply(buf_cand, ma)
                         p2 = ttnn.multiply(m_prev, mi)
                         ttnn.deallocate(buf_cand)
-                        ttnn.deallocate(m_prev)
                         buf_new = ttnn.add(p1, p2)
                         ttnn.deallocate(p1)
                         ttnn.deallocate(p2)
-                self.sh_mom[shp] = buf_new
+                    if in_place_masters:
+                        ttnn.copy(buf_new, m_prev)
+                        ttnn.deallocate(buf_new)
+                        buf_new = m_prev
+                    else:
+                        ttnn.deallocate(m_prev)
+                        self.sh_mom[shp] = buf_new
 
                 if mu.nesterov:
                     d2 = ttnn.subtract(buf_new, g_eff)
@@ -1808,24 +2010,34 @@ class SPMDZero1Step:
                     ttnn.deallocate(t2)
 
                 if m_pair is None:
-                    ttnn.deallocate(w_prev)
                     w_new = w_cand
                 else:
                     ma, mi = m_pair
                     p1 = ttnn.multiply(w_cand, ma)
                     p2 = ttnn.multiply(w_prev, mi)
                     ttnn.deallocate(w_cand)
-                    ttnn.deallocate(w_prev)
                     w_new = ttnn.add(p1, p2)
                     ttnn.deallocate(p1)
                     ttnn.deallocate(p2)
                     ttnn.deallocate(ma)
                     ttnn.deallocate(mi)
-                self.sh_master[shp] = w_new
+                if in_place_masters:
+                    ttnn.copy(w_new, w_prev)
+                    ttnn.deallocate(w_new)
+                    w_new = w_prev
+                else:
+                    ttnn.deallocate(w_prev)
+                    self.sh_master[shp] = w_new
 
                 if opt.ema is not None:
-                    if shp not in self.sh_ema:
-                        self.sh_ema[shp] = _clone_exact_f32(w_new)
+                    if opt.ema.n_averaged == 0:
+                        e_slot = self.sh_ema.get(shp)
+                        if in_place_masters and e_slot is not None and e_slot.is_allocated():
+                            ttnn.copy(w_new, e_slot)
+                        else:
+                            new_e = _clone_exact_f32(w_new)
+                            _safe_dealloc(e_slot, keep=new_e)
+                            self.sh_ema[shp] = new_e
                     else:
                         e_prev = self.sh_ema[shp]
                         diff = ttnn.subtract(w_new, e_prev)
@@ -1833,8 +2045,12 @@ class SPMDZero1Step:
                         ttnn.deallocate(diff)
                         e_nxt = ttnn.add(e_prev, sc)
                         ttnn.deallocate(sc)
-                        ttnn.deallocate(e_prev)
-                        self.sh_ema[shp] = e_nxt
+                        if in_place_masters:
+                            ttnn.copy(e_nxt, e_prev)
+                            ttnn.deallocate(e_nxt)
+                        else:
+                            ttnn.deallocate(e_prev)
+                            self.sh_ema[shp] = e_nxt
 
             # 4. Step remaining unsharded Muon + AdamW buckets identically on every chip.
             ip_kw = {"in_place_masters": True} if in_place_masters else {}
@@ -1848,7 +2064,7 @@ class SPMDZero1Step:
                 if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
                     ttnn.deallocate(g_b)
             if opt.ema is not None:
-                opt.ema.update()
+                opt.ema.update(in_place=in_place_masters)
 
         # 5. Phase C: AG_axis0 -> bit-identical replicated masters for all sharded Muon params.
         if profile_sync:
@@ -1950,8 +2166,9 @@ class SPMDZero1Step:
     def host_ema_shadow(self) -> Dict[str, "np.ndarray"]:
         """Return full host EMA shadow combining replicated and axis-0 sharded Muon buckets."""
         out: Dict[str, Any] = {}
-        if self.base_opt.ema is not None:
-            out.update(self.base_opt.ema.host_shadow())
+        if self.base_opt.ema is None or self.base_opt.ema.n_averaged == 0:
+            return out
+        out.update(self.base_opt.ema.host_shadow())
         if self.use_zero1_muon and self.muon_sharder is not None and self.sh_ema:
             out.update(self.muon_sharder.gather_host_shards(self.sh_ema))
         return out
@@ -2046,6 +2263,7 @@ class SPMDZero1Step:
             old_m = self.base_opt.master.get(nm)
             self.base_opt.master[nm] = new_m
             _safe_dealloc(old_m, keep=new_m)
+        self._ensure_persistent_state()
 
     def deallocate(self) -> None:
         import ttnn
