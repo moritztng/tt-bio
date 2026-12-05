@@ -1551,16 +1551,22 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
 
                 can_bg_raw = (spmd_prefetcher is not None and use_dev_ae)
                 use_partial_bg = bool(can_bg_raw and a.k == 1)
+                _raw_lock = getattr(live_bridge, "_raw_lock", None)
+                if _raw_lock is None:
+                    import threading
+                    _raw_lock = threading.Lock()
+                    live_bridge._raw_lock = _raw_lock
 
                 def _fetch_raws_step(s_idx: int):
                     opt_step = s_idx // a.serial_accum
                     n_ex_step = world * mbs
-                    return [
-                        live_bridge.next_raw(
-                            step=opt_step, example_idx=(s_idx * host_world + host_rank) * n_ex_step + idx
-                        )
-                        for idx in range(n_ex_step)
-                    ]
+                    with _raw_lock:
+                        return [
+                            live_bridge.next_raw(
+                                step=opt_step, example_idx=(s_idx * host_world + host_rank) * n_ex_step + idx
+                            )
+                            for idx in range(n_ex_step)
+                        ]
 
                 def _prep_live_step_cpu(s_idx: int):
                     _t0 = time.time()
@@ -1701,6 +1707,9 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                                 spmd_prefetcher.submit_live(
                                     s_next, lambda pool, s_idx=s_next: _fetch_live_step(s_idx, pool=pool),
                                 )
+                if use_partial_bg:
+                    # Start prefetching step+1 immediately so it overlaps cand_pair/win_prep too.
+                    _submit_next_prefetch()
             else:
                 batch_pool = [it[1] for it in batches]
                 has_pref_cond = (spmd_prefetcher is not None and cond_reg is not None)
@@ -1775,6 +1784,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     phase["bg_prep_many_s"] = round(_bpm, 5)
                     phase["bg_stack_s"] = round(_bst, 5)
                     phase["bg_compute_s"] = round(_bcmp, 5)
+                    if "_pm_sub" in prepped_step:
+                        _pl, _pc, _pa = prepped_step["_pm_sub"]
+                        phase["bg_pm_loop_s"] = round(_pl, 5)
+                        phase["bg_pm_cat_s"] = round(_pc, 5)
+                        phase["bg_pm_ae_s"] = round(_pa, 5)
                 if _ae_encode_s > 0.0:
                     phase["ae_encode_s"] = round(_ae_encode_s, 5)
                 if pref is not None:
