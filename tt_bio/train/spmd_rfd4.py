@@ -32,10 +32,12 @@ from .mesh_dp import (
     mesh_shape,
     mesh_world,
     put_replicated,
+    put_sharded,
     put_sharded_2d,
     read_axis0_shards,
     read_axis0_vectors,
     read_rep0,
+    read_sharded_rm,
     stack_batches,
 )
 
@@ -942,6 +944,7 @@ class SPMDZero1Step:
         free_skip: Optional[set] = None,
         tracer=None,
         host_ring=None,
+        ring_dtype: str = "fp32",
     ) -> dict:
         """Run one synchronized SPMD optimizer step on ``MeshDevice``."""
         import time as _time
@@ -1002,6 +1005,7 @@ class SPMDZero1Step:
         sh_names = self.muon_plan.sharded_names
         sync_s = 0.0
         xhost_sync_s = 0.0
+        xhost_phase: Optional[Dict[str, float]] = {} if profile_sync else None
 
         # 1. Phase A: RS_2D -> AG_ax1 for sharded Muon + exact 2D all-reduce for remaining params.
         if profile_sync:
@@ -1033,85 +1037,103 @@ class SPMDZero1Step:
                         _safe_dealloc(p, keep=orig)
             rem_grads = {nm: g for nm, g in dev_grads.items() if nm not in sh_names}
         else:
-            grad_shards = self.muon_sharder.reduce_scatter_grads(
-                dev_grads, self.device, disabled=dis
-            )
             rem_in = {nm: g for nm, g in dev_grads.items() if nm not in sh_names}
             use_xh = host_ring is not None and host_ring.world > 1
             xhost_sync_s = 0.0
             if use_xh:
                 import torch as _torch
                 from .xhost import AsyncRingReducer
+                as_bf16 = (str(ring_dtype).lower() == "bf16")
+                wg_rs = self.muon_sharder.reduce_scatter_width_groups(
+                    dev_grads, self.device, disabled=dis,
+                )
                 ttnn.synchronize_device(self.device)
                 _xh0 = _time.time()
-                _ordered_slots_xh = [slot for wg in self.muon_plan.width_groups for slot in wg.buckets]
-                if isinstance(host_ring, AsyncRingReducer):
-                    # Overlap cross-Galaxy TCP reduction of sharded Muon buckets (~90% of bytes)
-                    # with intra-Galaxy CCL reduction of the remaining Adam/head/glue/cond params.
-                    if not hasattr(self, "_xh_f32_bufs"):
-                        self._xh_f32_bufs = {}
-                    for _si, _slot in enumerate(_ordered_slots_xh):
-                        _arr_sh = read_axis0_shards(
-                            grad_shards[_slot.shape], self.mshape, self.device,
-                            out_buf=self._xh_f32_bufs.get(_si),
-                        )
-                        self._xh_f32_bufs[_si] = _arr_sh
-                        host_ring.submit(f"spmd_sh:{_si}", _arr_sh, in_place=True)
-                    rem_grads = self.reducer(rem_in)
-                    ttnn.synchronize_device(self.device)
-                    _rem_keys = sorted(nm for nm in opt.shapes if nm not in sh_names)
-                    _rem_arrs = []
-                    _rem_shapes = []
-                    for _nm in _rem_keys:
-                        _shp = tuple(int(d) for d in opt.shapes[_nm])
-                        _rem_shapes.append(_shp)
-                        _g = rem_grads.get(_nm)
-                        if _g is not None:
-                            _rem_arrs.append(read_rep0(_g, self.device).detach().to(_torch.float32).contiguous().numpy().ravel())
-                        else:
-                            _rem_arrs.append(np.zeros(int(math.prod(_shp)), dtype=np.float32))
-                    if _rem_keys:
-                        host_ring.submit("spmd_rem", np.concatenate(_rem_arrs) if len(_rem_arrs) > 1 else _rem_arrs[0].copy(), in_place=True)
-                    for _si, _slot in enumerate(_ordered_slots_xh):
-                        _out_sh = host_ring.wait(f"spmd_sh:{_si}")
-                        _old_sh = grad_shards[_slot.shape]
-                        grad_shards[_slot.shape] = put_sharded_2d(
-                            _torch.from_numpy(_out_sh), self.device,
-                            shape_2d=self.mshape, dims=(0, None), dtype=ttnn.float32,
-                        )
-                        _safe_dealloc(_old_sh)
-                    if _rem_keys:
-                        _flat_rem = host_ring.wait("spmd_rem")
-                        _off = 0
-                        for _nm, _shp in zip(_rem_keys, _rem_shapes):
-                            _sz = int(math.prod(_shp))
-                            _old_r = rem_grads.get(_nm)
-                            rem_grads[_nm] = put_replicated(
-                                _torch.from_numpy(_flat_rem[_off:_off + _sz].reshape(_shp).copy()),
-                                self.device, dtype=ttnn.float32,
-                            )
-                            if _old_r is not None and _old_r is not dev_grads.get(_nm):
-                                _safe_dealloc(_old_r)
-                            _off += _sz
-                else:
-                    rem_grads = self.reducer(rem_in)
-                    ttnn.synchronize_device(self.device)
-                    for _slot in _ordered_slots_xh:
-                        _arr_sh = read_axis0_shards(grad_shards[_slot.shape], self.mshape, self.device)
-                        _out_sh = host_ring.allreduce_sum(_arr_sh)
-                        _old_sh = grad_shards[_slot.shape]
-                        grad_shards[_slot.shape] = put_sharded_2d(
-                            _torch.from_numpy(_out_sh), self.device,
-                            shape_2d=self.mshape, dims=(0, None), dtype=ttnn.float32,
-                        )
-                        _safe_dealloc(_old_sh)
-                    _rem_keys = sorted(nm for nm in opt.shapes if nm not in sh_names)
-                    rem_grads = self._xhost_reduce_replicated(
-                        rem_grads, _rem_keys, host_ring, orig_grads=dev_grads, buckets=1,
+                _ring_red0 = float(getattr(host_ring, "reduce_s", 0.0))
+                _t_p0 = _time.perf_counter()
+                if not hasattr(self, "_xh_wg_bufs"):
+                    self._xh_wg_bufs = {}
+                _wg_pending = []
+                _muon_bytes = 0
+                for _wi, (_wg, _rs) in enumerate(wg_rs):
+                    _bkey = (_wi, as_bf16)
+                    _t_cpu = read_sharded_rm(
+                        _rs, self.device, as_bf16=as_bf16, out_buf=self._xh_wg_bufs.get(_bkey),
                     )
+                    self._xh_wg_bufs[_bkey] = _t_cpu
+                    ttnn.deallocate(_rs)
+                    _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
+                    if isinstance(host_ring, AsyncRingReducer):
+                        if as_bf16:
+                            host_ring.submit_bf16(f"spmd_wg:{_wi}", _t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                        else:
+                            host_ring.submit(f"spmd_wg:{_wi}", _t_cpu.numpy(), in_place=True)
+                    else:
+                        if as_bf16:
+                            host_ring.allreduce_sum_bf16(_t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                        else:
+                            host_ring.allreduce_sum(_t_cpu.numpy(), in_place=True)
+                    _wg_pending.append((_wg, _t_cpu))
+                _t_p1 = _time.perf_counter()
+                _rem_all_shapes = {
+                    nm: tuple(int(d) for d in opt.shapes[nm])
+                    for nm in opt.shapes
+                    if nm not in sh_names
+                }
+                _rem_state = self.reducer.reduce_packed_xhost_start(
+                    rem_in, host_ring, all_shapes=_rem_all_shapes, device=self.device,
+                )
+                _t_p2 = _time.perf_counter()
+                _wait_sh_s = 0.0
+                _h2d_sh_s = 0.0
+                _wg_reduced_rs = []
+                for _wi, (_wg, _t_cpu) in enumerate(_wg_pending):
+                    _tw0 = _time.perf_counter()
+                    if isinstance(host_ring, AsyncRingReducer):
+                        host_ring.wait(f"spmd_wg:{_wi}")
+                    _tw1 = _time.perf_counter()
+                    _rs_dev = put_sharded(
+                        _t_cpu, self.device,
+                        dtype=(ttnn.bfloat16 if as_bf16 else ttnn.float32),
+                    )
+                    if as_bf16:
+                        _rs_f32 = ttnn.typecast(_rs_dev, ttnn.float32)
+                        ttnn.deallocate(_rs_dev)
+                        _rs_dev = _rs_f32
+                    _wg_reduced_rs.append((_wg, _rs_dev))
+                    _tw2 = _time.perf_counter()
+                    _wait_sh_s += _tw1 - _tw0
+                    _h2d_sh_s += _tw2 - _tw1
+                _t_ag0 = _time.perf_counter()
+                grad_shards = self.muon_sharder.finish_width_groups(_wg_reduced_rs, self.device)
+                _t_ag1 = _time.perf_counter()
+                rem_grads, _wait_rem_s, _h2d_rem_s = self.reducer.reduce_packed_xhost_finish(
+                    _rem_state, host_ring, self.device,
+                )
+                _t_p4 = _time.perf_counter()
                 ttnn.synchronize_device(self.device)
+                _t_p5 = _time.perf_counter()
                 xhost_sync_s = _time.time() - _xh0
+                if xhost_phase is not None:
+                    xhost_phase["d2h_muon_s"] = round(_t_p1 - _t_p0, 5)
+                    xhost_phase["ccl_rem_s"] = round((_t_p2 - _t_p1) - _rem_state["d2h_s"], 5)
+                    xhost_phase["d2h_rem_s"] = round(_rem_state["d2h_s"], 5)
+                    xhost_phase["wait_muon_s"] = round(_wait_sh_s, 5)
+                    xhost_phase["h2d_muon_s"] = round(_h2d_sh_s, 5)
+                    xhost_phase["ag1_muon_s"] = round(_t_ag1 - _t_ag0, 5)
+                    xhost_phase["wait_rem_s"] = round(_wait_rem_s, 5)
+                    xhost_phase["h2d_rem_s"] = round(_h2d_rem_s, 5)
+                    xhost_phase["final_sync_s"] = round(_t_p5 - _t_p4, 5)
+                    xhost_phase["ring_reduce_s"] = round(float(getattr(host_ring, "reduce_s", 0.0)) - _ring_red0, 5)
+                    xhost_phase["n_wg"] = len(_wg_pending)
+                    xhost_phase["n_rem_packed"] = int(_rem_state["n_packed"])
+                    xhost_phase["muon_MB"] = round(_muon_bytes / 1e6, 2)
+                    xhost_phase["rem_MB"] = round(_rem_state["n_bytes"] / 1e6, 2)
+                    xhost_phase["ring_dtype"] = "bf16" if as_bf16 else "fp32"
             else:
+                grad_shards = self.muon_sharder.reduce_scatter_grads(
+                    dev_grads, self.device, disabled=dis
+                )
                 rem_grads = self.reducer(rem_in)
         if profile_sync:
             ttnn.synchronize_device(self.device)
@@ -1435,6 +1457,8 @@ class SPMDZero1Step:
             out["sync_s"] = round(sync_s, 5)
         if host_ring is not None and host_ring.world > 1 and not skip_reduce_for_broken_arm:
             out["xhost_sync_s"] = round(xhost_sync_s, 5)
+            if xhost_phase:
+                out["xhost_phase"] = xhost_phase
         return out
 
     def host_master(self) -> Dict[str, "np.ndarray"]:

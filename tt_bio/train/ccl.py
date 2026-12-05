@@ -861,6 +861,270 @@ class DeviceCCLReducer:
 
         return out
 
+    def reduce_packed_xhost_start(
+        self,
+        grads: Mapping[str, object],
+        host_ring,
+        *,
+        all_shapes: Mapping[str, Tuple[int, ...]],
+        device,
+    ) -> dict:
+        """Run intra-Galaxy CCL on ``grads``, pack the ~2-5 reduced width/small groups + skipped
+        tensors into one flat fp32 array, and submit to ``host_ring`` (avoiding 268 serial D2H/H2D).
+        """
+        import math as _math
+        import time as _time
+        import numpy as np
+        import torch
+        import ttnn
+        from .mesh_dp import read_rep0
+        from .xhost import AsyncRingReducer
+
+        static_shapes = {k: tuple(int(d) for d in v) for k, v in sorted(all_shapes.items())}
+        plan = self._get_plan(static_shapes)
+        owned_zeros = []
+
+        def _get_or_zero(name: str, shp: Tuple[int, ...]):
+            g = grads.get(name)
+            if g is not None:
+                return g
+            z = ttnn.zeros(list(shp), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+            owned_zeros.append(z)
+            return z
+
+        def _read_packed_rep0(t) -> tuple[np.ndarray, Tuple[int, ...]]:
+            tmp_rm = None
+            src = t
+            if (
+                hasattr(ttnn, "to_layout")
+                and getattr(t, "layout", None) == ttnn.TILE_LAYOUT
+                and len(t.shape) >= 2
+            ):
+                tmp_rm = ttnn.to_layout(t, ttnn.ROW_MAJOR_LAYOUT)
+                src = tmp_rm
+            try:
+                arr = read_rep0(src, device).detach().to(torch.float32).contiguous().numpy()
+            finally:
+                if tmp_rm is not None and tmp_rm is not t:
+                    ttnn.deallocate(tmp_rm)
+            return arr.ravel(), tuple(int(d) for d in arr.shape)
+
+        wg_reduced = []
+        for wg in plan.width_groups:
+            views = []
+            owned_temps = []
+            pieces = []
+            for name, shp, _off, rows in wg.entries:
+                g = _get_or_zero(name, shp)
+                v = ttnn.reshape(g, [1, 1, rows, wg.cols])
+                views.append((v, g))
+                pieces.append(v)
+
+            for slot in wg.folded_smalls:
+                s_views = []
+                s_pieces = []
+                for name, shp, _boff, b in slot.entries:
+                    g = _get_or_zero(name, shp)
+                    v4 = ttnn.reshape(g, [1, b, slot.m, slot.n])
+                    s_views.append((v4, g))
+                    s_pieces.append(v4)
+                p4 = _concat_chunked(s_pieces, dim=1)
+                for v4, orig in s_views:
+                    _safe_dealloc(v4, keep=orig)
+                padded = ttnn.pad(
+                    p4,
+                    [(0, 0), (0, 0), (0, slot.m_pad - slot.m), (0, wg.cols - slot.n)],
+                    0.0,
+                )
+                _safe_dealloc(p4, keep=padded)
+                flat_slot = ttnn.reshape(padded, [1, 1, slot.padded_rows, wg.cols])
+                owned_temps.append((flat_slot, padded))
+                pieces.append(flat_slot)
+
+            pad_r = wg.padded_rows - wg.total_rows
+            if pad_r > 0:
+                pieces.append(self._zero_pad(device, pad_r, wg.cols))
+            packed = _concat_chunked(pieces, dim=2)
+            for v, orig in views:
+                _safe_dealloc(v, keep=orig)
+            for flat_slot, padded in owned_temps:
+                _safe_dealloc(flat_slot, keep=padded)
+                _safe_dealloc(padded)
+
+            reduced = exact_all_reduce_2d(
+                packed,
+                self.mesh_shape,
+                full_shape=self.full_shape,
+                num_links=self.num_links,
+                ag_ring=self.ag_ring,
+                force_linear=self.force_linear,
+            )
+            ttnn.deallocate(packed)
+            if self.scale != 1.0:
+                scaled = ttnn.multiply(reduced, self.scale)
+                ttnn.deallocate(reduced)
+                reduced = scaled
+            wg_reduced.append((wg, reduced))
+
+        sg_reduced = []
+        for sg in plan.small_groups:
+            views = []
+            pieces = []
+            for name, shp, _off, b in sg.entries:
+                g = _get_or_zero(name, shp)
+                v = ttnn.reshape(g, [1, b, sg.m, sg.n])
+                views.append((v, g))
+                pieces.append(v)
+            packed = _concat_chunked(pieces, dim=1)
+            for v, orig in views:
+                _safe_dealloc(v, keep=orig)
+            reduced = _exact_small_all_reduce_4d(
+                packed,
+                self.mesh_shape,
+                full_shape=self.full_shape,
+                ag_ring=self.ag_ring,
+                force_linear=self.force_linear,
+            )
+            ttnn.deallocate(packed)
+            if self.scale != 1.0:
+                scaled = ttnn.multiply(reduced, self.scale)
+                ttnn.deallocate(reduced)
+                reduced = scaled
+            sg_reduced.append((sg, reduced))
+
+        for z in owned_zeros:
+            _safe_dealloc(z)
+
+        ttnn.synchronize_device(device)
+        t_d2h0 = _time.perf_counter()
+        parts: list[np.ndarray] = []
+        wg_meta: list[tuple[object, Tuple[int, ...], int]] = []
+        for wg, red in wg_reduced:
+            arr, shp = _read_packed_rep0(red)
+            ttnn.deallocate(red)
+            parts.append(arr)
+            wg_meta.append((wg, shp, arr.size))
+
+        sg_meta: list[tuple[object, Tuple[int, ...], int]] = []
+        for sg, red in sg_reduced:
+            arr, shp = _read_packed_rep0(red)
+            ttnn.deallocate(red)
+            parts.append(arr)
+            sg_meta.append((sg, shp, arr.size))
+
+        skipped_meta: list[tuple[str, Tuple[int, ...], int]] = []
+        for name in sorted(plan.skipped):
+            shp = static_shapes[name]
+            g = grads.get(name)
+            if g is not None:
+                arr = read_rep0(g, device).detach().to(torch.float32).contiguous().numpy().ravel()
+            else:
+                arr = np.zeros(int(_math.prod(shp)), dtype=np.float32)
+            parts.append(arr)
+            skipped_meta.append((name, shp, arr.size))
+
+        flat = np.concatenate(parts) if len(parts) > 1 else (parts[0].copy() if parts else np.zeros(0, dtype=np.float32))
+        d2h_s = _time.perf_counter() - t_d2h0
+        if flat.size > 0:
+            if isinstance(host_ring, AsyncRingReducer):
+                host_ring.submit("spmd_rem_packed", flat, in_place=True)
+                sync_res = None
+            else:
+                sync_res = host_ring.allreduce_sum(flat, in_place=True)
+        else:
+            sync_res = flat
+
+        return {
+            "wg_meta": wg_meta,
+            "sg_meta": sg_meta,
+            "skipped_meta": skipped_meta,
+            "sync_res": sync_res,
+            "has_work": flat.size > 0,
+            "d2h_s": d2h_s,
+            "n_bytes": int(flat.nbytes),
+            "n_packed": len(wg_meta) + len(sg_meta) + len(skipped_meta),
+        }
+
+    def reduce_packed_xhost_finish(
+        self,
+        state: dict,
+        host_ring,
+        device,
+    ) -> Tuple[Dict[str, object], float, float]:
+        """Wait on ``spmd_rem_packed``, upload ~2-5 packed tensors via ``put_replicated``,
+        and slice/unpack them on-device into ``{name: tt_tensor}``."""
+        import time as _time
+        import torch
+        import ttnn
+        from .mesh_dp import put_replicated
+        from .xhost import AsyncRingReducer
+
+        t0 = _time.perf_counter()
+        if state["has_work"] and isinstance(host_ring, AsyncRingReducer):
+            flat = host_ring.wait("spmd_rem_packed")
+        else:
+            flat = state["sync_res"]
+        t1 = _time.perf_counter()
+
+        out: Dict[str, object] = {}
+        off = 0
+
+        for wg, shp, sz in state["wg_meta"]:
+            t_cpu = torch.from_numpy(flat[off:off + sz].reshape(shp).copy())
+            off += sz
+            reduced = put_replicated(t_cpu, device, dtype=ttnn.float32)
+            pad_r = wg.padded_rows - wg.total_rows
+            single_direct = (len(wg.entries) == 1 and not wg.folded_smalls and pad_r == 0)
+            for name, orig_shp, r_off, rows in wg.entries:
+                if single_direct:
+                    sl = reduced
+                    reduced = None
+                else:
+                    sl = ttnn.slice(reduced, [0, 0, r_off, 0], [1, 1, r_off + rows, wg.cols])
+                res = ttnn.reshape(sl, list(orig_shp))
+                _safe_dealloc(sl, keep=res)
+                out[name] = res
+            for slot in wg.folded_smalls:
+                sl_blk = ttnn.slice(
+                    reduced,
+                    [0, 0, slot.row_off, 0],
+                    [1, 1, slot.row_off + slot.padded_rows, wg.cols],
+                )
+                v4 = ttnn.reshape(sl_blk, [1, slot.total_batch, slot.m_pad, wg.cols])
+                for name, orig_shp, b_off, b in slot.entries:
+                    sl = ttnn.slice(v4, [0, b_off, 0, 0], [1, b_off + b, slot.m, slot.n])
+                    res = ttnn.reshape(sl, list(orig_shp))
+                    _safe_dealloc(sl, keep=res)
+                    out[name] = res
+                _safe_dealloc(v4, keep=sl_blk)
+                _safe_dealloc(sl_blk)
+            if reduced is not None and reduced.is_allocated():
+                ttnn.deallocate(reduced)
+
+        for sg, shp, sz in state["sg_meta"]:
+            t_cpu = torch.from_numpy(flat[off:off + sz].reshape(shp).copy())
+            off += sz
+            reduced = put_replicated(t_cpu, device, dtype=ttnn.float32)
+            for name, orig_shp, b_off, b in sg.entries:
+                if len(sg.entries) == 1:
+                    sl = reduced
+                    reduced = None
+                else:
+                    sl = ttnn.slice(reduced, [0, b_off, 0, 0], [1, b_off + b, sg.m, sg.n])
+                res = ttnn.reshape(sl, list(orig_shp))
+                _safe_dealloc(sl, keep=res)
+                out[name] = res
+            if reduced is not None and reduced.is_allocated():
+                ttnn.deallocate(reduced)
+
+        for name, orig_shp, sz in state["skipped_meta"]:
+            t_cpu = torch.from_numpy(flat[off:off + sz].reshape(orig_shp).copy())
+            off += sz
+            out[name] = put_replicated(t_cpu, device, dtype=ttnn.float32)
+
+        t2 = _time.perf_counter()
+        return out, (t1 - t0), (t2 - t1)
+
 
 # ---------------------------------------------------------------------------
 # Axis-0 SPMD K-Sharded Muon ZeRO-1 Sandwich (RS_2D -> AG_ax1 -> 1/rm NS -> AG_ax0)
@@ -1114,19 +1378,24 @@ class SPMDMuonSharder:
                 out[slot.shape] = (ma, mi)
         return out
 
-    def reduce_scatter_grads(
+    def reduce_scatter_width_groups(
         self,
         grads: Mapping[str, object],
         device,
         *,
         disabled: Collection[str] = (),
-    ) -> Dict[Tuple[int, int], object]:
-        """Run ``RS_2D -> AG_axis1`` per width group; return ``{shape: [k_shard, m, cols]}`` per row."""
+    ) -> list:
+        """Run ``RS_2D`` per width group (BEFORE ``AG_axis1``), returning ``[(wg, rs), ...]``.
+
+        At this pinch point every chip holds an exact disjoint ``1 / (rm * cm)`` shard (zero
+        axis-1 redundancy), so cross-Galaxy host-ring all-reduce transfers 1x PCIe bytes instead
+        of ``cm``x (4x on an 8x4 Galaxy).
+        """
         import ttnn
 
         rm, _cm = self.mesh_shape
         dis = set(disabled)
-        out: Dict[Tuple[int, int], object] = {}
+        wg_rs = []
 
         for wg in self.plan.width_groups:
             views = []
@@ -1162,7 +1431,21 @@ class SPMDMuonSharder:
                 force_linear=self.force_linear,
             )
             ttnn.deallocate(packed)
+            wg_rs.append((wg, rs))
 
+        return wg_rs
+
+    def finish_width_groups(
+        self,
+        wg_rs: Sequence[Tuple[SPMDMuonWidthGroup, object]],
+        device,
+    ) -> Dict[Tuple[int, int], object]:
+        """Run ``AG_axis1`` + optional scaling + slot slicing on ``[(wg, rs), ...]``."""
+        import ttnn
+
+        out: Dict[Tuple[int, int], object] = {}
+        for wg, rs in wg_rs:
+            tail_r = wg.row_block_h - wg.row_block_raw
             row_block = exact_all_gather_axis(
                 rs,
                 1,
@@ -1193,6 +1476,17 @@ class SPMDMuonSharder:
                 ttnn.deallocate(row_block)
 
         return out
+
+    def reduce_scatter_grads(
+        self,
+        grads: Mapping[str, object],
+        device,
+        *,
+        disabled: Collection[str] = (),
+    ) -> Dict[Tuple[int, int], object]:
+        """Run ``RS_2D -> AG_axis1`` per width group; return ``{shape: [k_shard, m, cols]}`` per row."""
+        wg_rs = self.reduce_scatter_width_groups(grads, device, disabled=disabled)
+        return self.finish_width_groups(wg_rs, device)
 
     def all_gather_width_groups(
         self,
