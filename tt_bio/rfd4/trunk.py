@@ -1161,7 +1161,7 @@ class Trunk(Module):
         zb_v = zb_t.value
         wt_v = getattr(self.bias_wts[k], "value", self.bias_wts[k])
         ckc = self.compute_kernel_config
-        with ops.untaped_kernel():
+        with ag.suspended():
             outs_v = dit_pair_bias.rms_pair_bias(
                 zb_v, wt_v, EPS, self.n_heads, n_out=n_out, fidelity=ckc.math_fidelity,
             )
