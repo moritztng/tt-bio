@@ -51,10 +51,29 @@ constexpr uint32_t cb_work2 = tt::CBIndex::c_10;
 constexpr uint32_t cb_acc_bl = tt::CBIndex::c_11;   // UnpackToDestFp32, 2*Wt
 constexpr uint32_t cb_acc_gl = tt::CBIndex::c_12;   // UnpackToDestFp32, 2*Wt
 constexpr uint32_t cb_acc_lnw = tt::CBIndex::c_13;  // UnpackToDestFp32, 2*Wt
+constexpr uint32_t cb_raw = tt::CBIndex::c_14;      // raw startup lnw/gam, 2*Wt
 constexpr uint32_t cb_stat = tt::CBIndex::c_15;
 constexpr uint32_t cb_dx_hi = tt::CBIndex::c_16;    // bf16, 2*Wt
 constexpr uint32_t cb_dx_lo = tt::CBIndex::c_17;    // bf16, 2*Wt
 constexpr uint32_t cb_wo = tt::CBIndex::c_20;       // fp32, Wt (shared partial writer CB)
+
+ALWI void bcast_row_tiles(uint32_t in_cb, uint32_t src_off, uint32_t out_cb) {
+    unary_bcast_init<BroadcastType::ROW>(in_cb, out_cb);
+    cb_reserve_back(out_cb, Wt);
+    for (uint32_t i = 0; i < Wt; i += CH4) {
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < CH4; ++k) {
+            unary_bcast<BroadcastType::ROW>(in_cb, src_off + i + k, k);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t k = 0; k < CH4; ++k) {
+            pack_tile(k, out_cb);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(out_cb, Wt);
+}
 
 template <bool B_SCALAR_TILE = false>
 ALWI void mul_stage(uint32_t a, uint32_t b, uint32_t out) {
@@ -192,6 +211,10 @@ void kernel_main() {
     }
 
     binary_op_init_common(cb_scaler, cb_x, cb_work1);
+    cb_wait_front(cb_raw, 2 * Wt);
+    bcast_row_tiles(cb_raw, 0, cb_lnw);
+    bcast_row_tiles(cb_raw, Wt, cb_gam);
+    cb_pop_front(cb_raw, 2 * Wt);
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_lnw, Wt);
     cb_wait_front(cb_gam, Wt);
