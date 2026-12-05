@@ -309,7 +309,6 @@ def test_device_pair_mm_and_dw_parity():
         rpb.device = dev
         rpb.c = c
         rpb.k_pack = k_pack
-        rpb._w_cat_t_cache = {}
 
         F_d = ttnn.from_torch(F_h.reshape(1, m, k_pack), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
         wh_d = ttnn.from_torch(w_hi, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)

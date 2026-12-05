@@ -499,15 +499,14 @@ def _ones_batch_row_bf16(b: int, k: int, device):
 def _sum_dim0_exact_f32(x2d):
     """Exact IEEE float32 sum along dim 0 of a 2-D ``[K, M]`` TILE tensor -> ``[1, M]`` TILE.
 
-    Fast paths (zero ``TILE <-> ROW_MAJOR`` layout round-trips):
+    Fast path (zero ``TILE <-> ROW_MAJOR`` layout round-trips):
       - ``K >= 32, K % 32 == 0, M % 32 == 0``: delegates to ``_sum_dim1_batch3d_exact_f32``
         (single-op IEEE fp32 C++ kernel ``sum_dim1_batch3d_f32`` on Blackhole).
-      - ``1 < K < 32, M % 32 == 0`` on real device: exact 2-part bf16 HiFi4
-        ``[1, K] @ [K, M]`` matmul (``~1e-7`` exact, zero ``to_layout``).
-    Fallback uses a binary tree of float32 ``ttnn.add``.
+    Fallback uses a binary tree of float32 ``ttnn.add`` (SFPU IEEE fp32, ~1e-7 accuracy,
+    zero TF32 truncation and zero padded-tail leakage).
     """
     import ttnn
-    from .device_optim import _ckc, _core_grid, _mm_cg, _safe_dealloc, _split2_bf16
+    from .device_optim import _safe_dealloc
 
     k, m = int(x2d.shape[0]), int(x2d.shape[1])
     if k == 1:
@@ -526,27 +525,6 @@ def _sum_dim0_exact_f32(x2d):
         out = ttnn.reshape(s3d, [1, m])
         _safe_dealloc(s3d, keep=out)
         return out
-
-    from ..rfd4 import nontrunk_fused as _ntf
-    if (
-        1 < k < 32
-        and m % 32 == 0
-        and x2d.dtype == ttnn.float32
-        and x2d.layout == ttnn.TILE_LAYOUT
-        and _ntf.is_real_device(x2d.device())
-    ):
-        dev = x2d.device()
-        cg_kw = _mm_cg(_core_grid(dev))
-        ckc = _ckc(ttnn.MathFidelity.HiFi4)
-        ones = _ones_row_bf16(k, dev)
-        hi, lo = _split2_bf16(x2d)
-        p0 = ttnn.matmul(ones, hi, dtype=ttnn.float32, compute_kernel_config=ckc, **cg_kw)
-        p1 = ttnn.matmul(ones, lo, dtype=ttnn.float32, compute_kernel_config=ckc, **cg_kw)
-        ttnn.deallocate(hi)
-        ttnn.deallocate(lo)
-        ttnn.add(p0, p1, output_tensor=p0)
-        ttnn.deallocate(p1)
-        return p0
 
     cur = x2d
     cur_owned = False

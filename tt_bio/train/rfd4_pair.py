@@ -512,7 +512,6 @@ class ResidentPairBuilder:
         )
         self._w_cache_key: tuple | None = None
         self._w_cache_parts: tuple | None = None
-        self._w_cat_t_cache: dict[tuple[int, int], object] = {}
         self._lnw_cache_key: tuple | None = None
         self._lnw_cache_tt = None
         self._bins_grid = torch.linspace(
@@ -1295,11 +1294,6 @@ class ResidentPairBuilder:
                                 ttnn.deallocate(t)
                 self._w_cache_parts = None
                 self._w_cache_key = None
-            if self._w_cat_t_cache:
-                for t in self._w_cat_t_cache.values():
-                    if t is not None and t.is_allocated():
-                        ttnn.deallocate(t)
-                self._w_cat_t_cache.clear()
 
         w_host = W.detach().float()
         w_pack = torch.zeros(self.c, self.k_pack, dtype=torch.float32)
@@ -1323,13 +1317,7 @@ class ResidentPairBuilder:
             return hi, lo
 
         if not split:
-            hi_p, lo_p = _split2(w_pack.contiguous())
-            p0 = (_up_bf16_rep(hi_p), _up_bf16_rep(lo_p))
-            if cached and (self.k_pack % 32 == 0) and (self.c % 32 == 0):
-                self._w_cat_t_cache[(id(p0[0]), id(p0[1]))] = _up_bf16_rep(
-                    torch.cat([hi_p, lo_p], dim=1).T
-                )
-            res = (p0, None)
+            res = (tuple(_up_bf16_rep(p) for p in _split2(w_pack.contiguous())), None)
         else:
             ws_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, :self.step_w].contiguous()))
             wc_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, self.step_w:].contiguous()))
@@ -1413,76 +1401,8 @@ class ResidentPairBuilder:
         return dw0
 
     def _mm_f_wt(self, F_bf16, w_parts, cfg):
-        """Compute ``F_bf16 @ sum(w_parts)^T`` in fp32 (HiFi4 + fp32_dest_acc, full core grid).
-
-        When ``w_parts`` is a 2-part bf16 residual pair ``(hi, lo)`` on a real Blackhole device
-        with tile-aligned dimensions, fuses both passes into one ``minimal_matmul`` over
-        ``[F, F] @ [hi, lo]^T``: halves fp32 output DRAM traffic (saves ~403 MB peak DRAM at
-        ``mbs=4``), runs ~3.3x faster, and preserves full HiFi4 + fp32_dest_acc accuracy.
-        """
-        from .device_optim import _core_grid, _safe_dealloc
-        from ..rfd4 import nontrunk_fused as _ntf
-
-        if (
-            len(w_parts) == 2
-            and hasattr(ttnn, "experimental")
-            and hasattr(ttnn.experimental, "minimal_matmul")
-            and _ntf.is_real_device(self.device)
-            and F_bf16.dtype == ttnn.bfloat16
-            and F_bf16.layout == ttnn.TILE_LAYOUT
-            and len(F_bf16.shape) in (2, 3)
-            and (len(F_bf16.shape) == 2 or int(F_bf16.shape[0]) == 1)
-        ):
-            m = int(F_bf16.shape[-2])
-            k = int(F_bf16.shape[-1])
-            n = int(w_parts[0].shape[0])
-            if (
-                m % 32 == 0
-                and k % 32 == 0
-                and n % 32 == 0
-                and int(w_parts[0].shape[1]) == k
-                and int(w_parts[1].shape[0]) == n
-                and int(w_parts[1].shape[1]) == k
-            ):
-                key = (id(w_parts[0]), id(w_parts[1]))
-                w_cat_t = self._w_cat_t_cache.get(key)
-                w_cat_t_owned = False
-                if w_cat_t is None or not w_cat_t.is_allocated():
-                    wc = ttnn.concat([w_parts[0], w_parts[1]], dim=-1)
-                    w_cat_t = ttnn.transpose(wc, -2, -1)
-                    ttnn.deallocate(wc)
-                    w_cat_t_owned = True
-                is_3d = len(F_bf16.shape) == 3
-                F_2d = ttnn.reshape(F_bf16, [m, k]) if is_3d else F_bf16
-                F2 = ttnn.concat([F_2d, F_2d], dim=-1)
-                if is_3d:
-                    _safe_dealloc(F_2d, keep=F_bf16)
-                cg_grid = self.device.compute_with_storage_grid_size()
-                kt = (2 * k) // 32
-                mmc_cls = getattr(ttnn, "MinimalMatmulConfig", None)
-                mc = (
-                    mmc_cls(
-                        M_block_size=4,
-                        K_block_size=min(8, max(1, kt)),
-                        N_block_size=4,
-                        subblock_h=1,
-                        subblock_w=4,
-                        compute_with_storage_grid_size=cg_grid,
-                    )
-                    if mmc_cls is not None
-                    else None
-                )
-                out_2d = ttnn.experimental.minimal_matmul(
-                    F2, w_cat_t, dtype=ttnn.float32, compute_kernel_config=cfg, config=mc,
-                )
-                ttnn.deallocate(F2)
-                if w_cat_t_owned:
-                    ttnn.deallocate(w_cat_t)
-                if is_3d:
-                    out_3d = ttnn.reshape(out_2d, [1, m, n])
-                    _safe_dealloc(out_2d, keep=out_3d)
-                    return out_3d
-                return out_2d
+        """Compute ``F_bf16 @ sum(w_parts)^T`` in fp32 (HiFi4 + fp32_dest_acc, full core grid)."""
+        from .device_optim import _core_grid
 
         cg = _core_grid(self.device)
         acc = None
@@ -2852,8 +2772,3 @@ class ResidentPairBuilder:
                             ttnn.deallocate(t)
             self._w_cache_parts = None
             self._w_cache_key = None
-        if self._w_cat_t_cache:
-            for t in self._w_cat_t_cache.values():
-                if t is not None and t.is_allocated():
-                    ttnn.deallocate(t)
-            self._w_cat_t_cache.clear()
