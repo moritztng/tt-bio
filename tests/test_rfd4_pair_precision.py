@@ -150,6 +150,31 @@ def test_resolve_policy_presets_and_validation(monkeypatch):
     assert p_all.pair_trans_bfp8 == "all"
     assert p_all.attn_go_bfp8 is True
 
+    p_act = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="pair_act")
+    assert p_act.needs_hooks
+    assert p_act.trunk_bfp8_mode == "mlp_act"
+    assert p_act.trimul_bmm == "bfp8_hifi2"
+    assert p_act.trimul_proj_bfp8 == "a"
+    assert p_act.pair_trans_bfp8 == "a"
+
+    p_tpb = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="trunk_pair_bmm")
+    assert p_tpb.needs_hooks
+    assert p_tpb.trunk_bfp8_mode == "trunk_act"
+    assert p_tpb.trimul_bmm == "bfp8_hifi2"
+    assert p_tpb.trimul_proj_bfp8 == "off"
+
+    p_tpa = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="trunk_pair_act")
+    assert p_tpa.needs_hooks
+    assert p_tpa.trunk_bfp8_mode == "trunk_act"
+    assert p_tpa.trimul_proj_bfp8 == "a"
+    assert p_tpa.pair_trans_bfp8 == "a"
+
+    p_tpw = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="trunk_pair_wa")
+    assert p_tpw.needs_hooks
+    assert p_tpw.trunk_bfp8_mode == "trunk_act"
+    assert p_tpw.trimul_proj_bfp8 == "wa"
+    assert p_tpw.pair_trans_bfp8 == "wa"
+
     # Split forward/backward fidelity presets
     p_dw = PP.resolve_policy(train_fidelity="hifi2_dw_lofi", train_bfp8="mlp_act")
     assert p_dw.needs_hooks
@@ -168,6 +193,18 @@ def test_resolve_policy_presets_and_validation(monkeypatch):
 
     p_b8l = PP.resolve_policy(train_fidelity="hifi2_bfp8_lofi", train_bfp8="pair_bmm")
     assert p_b8l.bfp8_pair_lofi is True
+
+    p_pdw = PP.resolve_policy(train_fidelity="hifi2_pair_dw_lofi", train_bfp8="pair_act")
+    assert p_pdw.needs_hooks
+    assert p_pdw.pair_bwd_dx_fidelity is None
+    assert p_pdw.pair_bwd_dw_fidelity == "lofi"
+    assert p_pdw.bfp8_pair_lofi is True
+
+    p_dw8 = PP.resolve_policy(train_fidelity="hifi2_dw_bfp8_lofi", train_bfp8="pair_act")
+    assert p_dw8.needs_hooks
+    assert p_dw8.bwd_dx_fidelity == "hifi2"
+    assert p_dw8.bwd_dw_fidelity == "lofi"
+    assert p_dw8.bfp8_pair_lofi is True
 
     _assert_raises(ValueError, PP.resolve_policy, train_fidelity="bogus")
     _assert_raises(ValueError, PP.resolve_policy, train_bfp8="bogus")
@@ -261,13 +298,17 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
     from tt_bio.rfd4 import pair_precision as PP
     from tt_bio.rfd4 import pair_transition as PT
     from tt_bio.rfd4 import trunk as TR
+    from tt_bio.rfd4 import trunk_ckpt as TC
 
+    ttnn = PP.ttnn
     PP.uninstall()
+    orig_ln = ttnn.layer_norm
     orig_mul = T.TriangleMultiplication._multiply
     orig_init = T.TriangleMultiplication.__init__
     orig_gp = T.TriangleMultiplication._gp_in_chunks
     orig_attn = TR.PairBiasAttention.__init__
     orig_pt = PT.pair_transition
+    orig_cpt = TC.compressed_pair_transition
     orig_dx = ag._mmvjp_dx
     orig_dw = ag._mmvjp_dw
     orig_mm = ag._matmul
@@ -278,20 +319,81 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
         assert PP.active_policy() == pol
         assert T.TriangleMultiplication._multiply is not orig_mul
         assert T.TriangleMultiplication.__init__ is not orig_init
+        assert TC.compressed_pair_transition is not orig_cpt
         assert ag._mmvjp_dx is not orig_dx
         assert ag._matmul is not orig_mm
         assert TT._matmul is ag._matmul
 
     assert PP.active_policy() is None
+    assert ttnn.layer_norm is orig_ln
     assert T.TriangleMultiplication._multiply is orig_mul
     assert T.TriangleMultiplication.__init__ is orig_init
     assert T.TriangleMultiplication._gp_in_chunks is orig_gp
     assert TR.PairBiasAttention.__init__ is orig_attn
     assert PT.pair_transition is orig_pt
+    assert TC.compressed_pair_transition is orig_cpt
     assert ag._mmvjp_dx is orig_dx
     assert ag._mmvjp_dw is orig_dw
     assert ag._matmul is orig_mm
     assert TT._matmul is orig_tt_mm
+
+
+def test_fast_ln_bf16_hook_dispatch_and_restore(monkeypatch):
+    _ensure_fake_ttnn(monkeypatch)
+    from tt_bio.rfd4 import ln_fwd_fused as LNF
+    from tt_bio.rfd4 import pair_precision as PP
+
+    ttnn = PP.ttnn
+    PP.uninstall()
+    calls = []
+
+    def _orig_ln(x, *a, **k):
+        calls.append(("orig", tuple(x.shape)))
+        return "orig"
+
+    def _fake_fused(x, **k):
+        calls.append(("fused", tuple(x.shape), k.get("out_dtype")))
+        return "fused"
+
+    class _MockTT:
+        def __init__(self, shape, dtype):
+            self.shape = shape
+            self.dtype = dtype
+            self.layout = ttnn.TILE_LAYOUT
+            self._mc = types.SimpleNamespace(
+                buffer_type=ttnn.BufferType.DRAM,
+                memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+            )
+
+        def memory_config(self):
+            return self._mc
+
+    monkeypatch.setattr(ttnn, "Tensor", _MockTT, raising=False)
+    monkeypatch.setattr(ttnn, "layer_norm", _orig_ln, raising=False)
+    monkeypatch.setattr(LNF, "LN_FWD_FUSED", True)
+    monkeypatch.setattr(LNF, "eligible_ln_fwd", lambda *a, **k: True)
+    monkeypatch.setattr(LNF, "ln_fwd_fused", _fake_fused)
+
+    x_big = _MockTT((4, 256, 256, 384), ttnn.bfloat16)
+    x_small = _MockTT((1, 256, 256, 384), ttnn.bfloat16)
+    x_tok = _MockTT((4, 256, 768), ttnn.bfloat16)
+
+    PP.reset_stats()
+    pol_default = PP.resolve_policy(train_fidelity="hifi4", train_bfp8="none")
+    with PP.precision_scope(pol_default):
+        assert PP.active_policy() is None
+        assert ttnn.layer_norm(x_big, epsilon=1e-5) == "fused"
+        assert ttnn.layer_norm(x_small, epsilon=1e-5) == "orig"
+        assert ttnn.layer_norm(x_tok, epsilon=1e-5) == "orig"
+        assert ttnn.layer_norm(x_big, residual_input_tensor=x_big, epsilon=1e-5) == "orig"
+    assert ttnn.layer_norm is _orig_ln
+    assert PP.STATS["ln_fwd_bf16"] == 1
+    assert calls == [
+        ("fused", (4, 256, 256, 384), ttnn.bfloat16),
+        ("orig", (1, 256, 256, 384)),
+        ("orig", (4, 256, 768)),
+        ("orig", (4, 256, 256, 384)),
+    ]
 
 
 if __name__ == "__main__":
@@ -333,6 +435,7 @@ if __name__ == "__main__":
         test_trimul_bmm_fused_v2_composition_eligibility,
         test_hooked_matmul_precasts_mixed_bfp8_dw_before_dw2d,
         test_precision_scope_install_and_clean_restore,
+        test_fast_ln_bf16_hook_dispatch_and_restore,
     ):
         _mp = _MiniMP()
         try:
@@ -340,4 +443,4 @@ if __name__ == "__main__":
             print(f"PASS {_fn.__name__}")
         finally:
             _mp.undo()
-    print("ALL 5 PASSED")
+    print("ALL 6 PASSED")

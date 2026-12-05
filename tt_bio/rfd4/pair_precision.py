@@ -25,6 +25,7 @@ import ttnn
 
 from .. import autograd as ag
 from .. import ops
+from . import ln_fwd_fused as LNF
 from . import trimul_bmm_fused as TBF
 
 #: All supported `--train-bfp8` CLI choices (legacy modes preserved identically).
@@ -36,9 +37,13 @@ TRAIN_BFP8_CHOICES = (
     "trunk_act",
     "pair_bmm_bf16",
     "pair_bmm",
+    "pair_act",
     "pair",
     "pair_wa",
     "pair_all",
+    "trunk_pair_bmm",
+    "trunk_pair_act",
+    "trunk_pair_wa",
 )
 
 #: All supported `--train-fidelity` CLI choices (legacy modes preserved identically).
@@ -50,6 +55,8 @@ TRAIN_FIDELITY_CHOICES = (
     "hifi2_bwd_lofi",
     "hifi2_pair_lofi",
     "hifi2_bfp8_lofi",
+    "hifi2_pair_dw_lofi",
+    "hifi2_dw_bfp8_lofi",
 )
 
 #: All supported `--trimul-bmm` CLI choices.
@@ -65,11 +72,17 @@ TRIMUL_BMM_CHOICES = (
 
 _VALID_FIDS = ("hifi4", "hifi2", "lofi")
 _VALID_TRIMUL_BMM = ("off", "bf16", "bfp8_hifi2", "bfp8_dc_hifi2", "bfp8_lofi", "bfp8_hybrid")
-_VALID_TRIMUL_PROJ = ("off", "w", "wa")
-_VALID_PAIR_TRANS = ("off", "w_h", "wa", "all")
+_VALID_TRIMUL_PROJ = ("off", "a", "w", "wa")
+_VALID_PAIR_TRANS = ("off", "a", "w_h", "wa", "all")
+
+#: Minimum flattened rows to dispatch `rfd4_ln_fwd` (measured crossover vs stock on BH 12x10).
+_LN_MIN_ROWS_BF16 = 131072
+_LN_MIN_ROWS_BFP8 = 32768
 
 #: Live runtime telemetry counters (reset via `reset_stats()`).
 STATS: dict[str, int] = {
+    "ln_fwd_bf16": 0,
+    "ln_fwd_bfp8": 0,
     "trimul_cycle_bfp8_fwd": 0,
     "trimul_cycle_bfp8_bwd": 0,
     "trimul_cycle_bf16_fwd": 0,
@@ -81,6 +94,7 @@ STATS: dict[str, int] = {
     "trimul_proj_w_bfp8": 0,
     "trimul_proj_act_bfp8": 0,
     "pair_trans_wa": 0,
+    "pair_trans_ckpt": 0,
     "attn_go_bfp8": 0,
     "bw_dx_override": 0,
     "bw_dw_override": 0,
@@ -143,7 +157,7 @@ class PrecisionPolicy:
         return (
             self.trimul_bmm != "off"
             or self.trimul_proj_bfp8 != "off"
-            or self.pair_trans_bfp8 in ("wa", "all")
+            or self.pair_trans_bfp8 in ("a", "wa", "all")
             or self.attn_go_bfp8
             or self.bwd_dx_fidelity != self.trunk_fidelity
             or self.bwd_dw_fidelity != self.trunk_fidelity
@@ -186,6 +200,13 @@ def resolve_policy(
     elif train_fidelity == "hifi2_bfp8_lofi":
         fwd_fid = bwd_dx_fid = bwd_dw_fid = "hifi2"
         bfp8_pair_lofi = True
+    elif train_fidelity == "hifi2_pair_dw_lofi":
+        fwd_fid = bwd_dx_fid = bwd_dw_fid = "hifi2"
+        pair_bwd_dw = "lofi"
+        bfp8_pair_lofi = True
+    elif train_fidelity == "hifi2_dw_bfp8_lofi":
+        fwd_fid, bwd_dx_fid, bwd_dw_fid = "hifi2", "hifi2", "lofi"
+        bfp8_pair_lofi = True
     else:
         raise ValueError(f"unhandled train_fidelity {train_fidelity!r}")
 
@@ -202,6 +223,11 @@ def resolve_policy(
     elif train_bfp8 == "pair_bmm":
         trunk_bfp8 = "mlp_act"
         auto_bmm = "bfp8_hifi2"
+    elif train_bfp8 == "pair_act":
+        trunk_bfp8 = "mlp_act"
+        auto_bmm = "bfp8_hifi2"
+        trimul_proj = "a"
+        pair_trans = "a"
     elif train_bfp8 == "pair":
         trunk_bfp8 = "mlp_act"
         auto_bmm = "bfp8_hifi2"
@@ -218,6 +244,19 @@ def resolve_policy(
         trimul_proj = "wa"
         pair_trans = "all"
         attn_go = True
+    elif train_bfp8 == "trunk_pair_bmm":
+        trunk_bfp8 = "trunk_act"
+        auto_bmm = "bfp8_hifi2"
+    elif train_bfp8 == "trunk_pair_act":
+        trunk_bfp8 = "trunk_act"
+        auto_bmm = "bfp8_hifi2"
+        trimul_proj = "a"
+        pair_trans = "a"
+    elif train_bfp8 == "trunk_pair_wa":
+        trunk_bfp8 = "trunk_act"
+        auto_bmm = "bfp8_hifi2"
+        trimul_proj = "wa"
+        pair_trans = "wa"
     else:
         raise ValueError(f"unhandled train_bfp8 {train_bfp8!r}")
 
@@ -671,7 +710,122 @@ def _run_trimul_bmm_cycle(
 _LOCK = threading.RLock()
 _ACTIVE_POLICY: PrecisionPolicy | None = None
 _ORIGINALS: dict[str, Any] = {}
+_LN_ORIG: dict[str, Any] = {}
 _PAIR_SCOPE = threading.local()
+
+
+def _tensor_rows(x) -> int:
+    rows = 1
+    for d in x.shape[:-1]:
+        rows *= int(d)
+    return rows
+
+
+def _fast_ln_bf16_ok(x, w, b) -> bool:
+    if not LNF.LN_FWD_FUSED:
+        return False
+    if not isinstance(x, ttnn.Tensor) or x.dtype != ttnn.bfloat16:
+        return False
+    if _tensor_rows(x) < _LN_MIN_ROWS_BF16:
+        return False
+    return LNF.eligible_ln_fwd(x, w, b, out_dtype=ttnn.bfloat16, rms=False)
+
+
+def _fast_ln_bfp8_raw(xv, wv, bv, eps: float, ckc):
+    """Exact fp32-stats LayerNorm directly to `bfloat8_b` via `rfd4_ln_fwd` (zero standalone typecast)."""
+    if (
+        LNF.LN_FWD_FUSED
+        and isinstance(xv, ttnn.Tensor)
+        and _tensor_rows(xv) >= _LN_MIN_ROWS_BFP8
+        and LNF.eligible_ln_fwd(xv, wv, bv, out_dtype=ttnn.bfloat8_b, rms=False)
+    ):
+        STATS["ln_fwd_bfp8"] += 1
+        return LNF.ln_fwd_fused(xv, weight=wv, bias=bv, eps=eps, out_dtype=ttnn.bfloat8_b, rms=False)
+    orig_ln = _LN_ORIG.get("layer_norm", ttnn.layer_norm)
+    raw = orig_ln(xv, weight=wv, bias=bv, epsilon=eps, compute_kernel_config=ckc)
+    out = ttnn.typecast(raw, ttnn.bfloat8_b)
+    ttnn.deallocate(raw)
+    return out
+
+
+def _taped_ln_bfp8(x, weight, bias, eps: float, ckc):
+    """Fused `LN -> bfp8_b` forward with exact `bf16` HiFi4 `ag._layer_norm_bw` backward when taped."""
+    xv = x.value if isinstance(x, ag.Tensor) else x
+    wv = weight.value if isinstance(weight, ag.Tensor) else weight
+    bv = bias.value if isinstance(bias, ag.Tensor) else bias
+    taped = ops.taping() and ag.is_grad_enabled()
+    if taped:
+        x_t = ag._wrap(x)
+        w_t = ag._wrap(weight) if weight is not None else None
+        b_t = ag._wrap(bias) if bias is not None else None
+        parents = [t for t in (x_t, w_t, b_t) if t is not None]
+        if not any(t.requires_grad for t in parents):
+            taped = False
+    with ag._no_param_scan(), ops.untaped_kernel():
+        out_v = _fast_ln_bfp8_raw(xv, wv, bv, eps, ckc)
+    if not taped:
+        return ag.Tensor(out_v) if isinstance(x, ag.Tensor) else out_v
+    bwcfg = ag.precise_config()
+
+    def make():
+        return ag._layer_norm_bw(x_t, w_t, b_t, eps, bwcfg, center=True)
+
+    return ag._tape(out_v, parents, make)
+
+
+def _make_fast_ln_wrapper(orig_ln):
+    def _fast_ttnn_layer_norm(x, *args, **kwargs):
+        if (
+            not args
+            and kwargs.get("residual_input_tensor") is None
+            and kwargs.get("program_config") is None
+            and kwargs.get("output_tensor") is None
+            and kwargs.get("recip_tensor") is None
+        ):
+            mc = kwargs.get("memory_config")
+            mc_ok = (
+                mc is None
+                or (
+                    mc.buffer_type == ttnn.BufferType.DRAM
+                    and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+                )
+            )
+            if mc_ok:
+                w = kwargs.get("weight")
+                b = kwargs.get("bias")
+                if _fast_ln_bf16_ok(x, w, b):
+                    STATS["ln_fwd_bf16"] += 1
+                    return LNF.ln_fwd_fused(
+                        x,
+                        weight=w,
+                        bias=b,
+                        eps=float(kwargs.get("epsilon", 1e-5)),
+                        out_dtype=ttnn.bfloat16,
+                        rms=False,
+                    )
+        return orig_ln(x, *args, **kwargs)
+
+    return _fast_ttnn_layer_norm
+
+
+def _install_ln_fwd_hook_locked() -> None:
+    if _LN_ORIG or not LNF.LN_FWD_FUSED:
+        return
+    from .. import taped_ttnn as TT
+
+    orig_ln = ttnn.layer_norm
+    _LN_ORIG["layer_norm"] = orig_ln
+    ttnn.layer_norm = _make_fast_ln_wrapper(orig_ln)
+    TT.forget_shim_bindings("layer_norm")
+
+
+def _uninstall_ln_fwd_hook_locked() -> None:
+    if not _LN_ORIG:
+        return
+    from .. import taped_ttnn as TT
+
+    ttnn.layer_norm = _LN_ORIG.pop("layer_norm")
+    TT.forget_shim_bindings("layer_norm")
 
 
 def active_policy() -> PrecisionPolicy | None:
@@ -780,21 +934,27 @@ def _make_trimul_multiply_hook(orig_multiply):
         single_chunk = len(gp_chunks) == 1
         taping = ops.taping()
 
-        # 1. Input LayerNorm (always exact fp32_dest_acc HiFi4)
-        x_norm_in = ttnn.layer_norm(
-            x_in,
-            weight=self.in_norm_weight,
-            bias=self.in_norm_bias,
-            epsilon=1e-5,
-            compute_kernel_config=ln_ckc,
-        )
-
-        # Optional BFP8 activation cast for gp_in & g_out (shared across all chunks + g_out!)
-        cast_act = pol.trimul_proj_bfp8 == "wa"
-        if cast_act:
-            x_in_mm = ttnn.typecast(x_norm_in, ttnn.bfloat8_b)
+        # 1. Input LayerNorm (exact fp32-stats; fuses LN -> bfp8_b when cast_in_act is enabled)
+        cast_in_act = pol.trimul_proj_bfp8 in ("a", "wa")
+        cast_out_act = pol.trimul_proj_bfp8 == "wa"
+        if cast_in_act:
+            x_norm_in = _taped_ln_bfp8(
+                x_in,
+                self.in_norm_weight,
+                self.in_norm_bias,
+                1e-5,
+                ln_ckc,
+            )
+            x_in_mm = x_norm_in
             STATS["trimul_proj_act_bfp8"] += 1
         else:
+            x_norm_in = ttnn.layer_norm(
+                x_in,
+                weight=self.in_norm_weight,
+                bias=self.in_norm_bias,
+                epsilon=1e-5,
+                compute_kernel_config=ln_ckc,
+            )
             x_in_mm = x_norm_in
 
         # Precompute BMM compute configs once per call
@@ -964,17 +1124,27 @@ def _make_trimul_multiply_hook(orig_multiply):
                 ttnn.deallocate(xc)
 
         if not out_normed:
-            xn = ttnn.layer_norm(
-                x,
-                weight=self.out_norm_weight,
-                bias=self.out_norm_bias,
-                epsilon=1e-5,
-                compute_kernel_config=ln_ckc,
-            )
+            if cast_in_act:
+                xn = _taped_ln_bfp8(
+                    x,
+                    self.out_norm_weight,
+                    self.out_norm_bias,
+                    1e-5,
+                    ln_ckc,
+                )
+                STATS["trimul_proj_act_bfp8"] += 1
+            else:
+                xn = ttnn.layer_norm(
+                    x,
+                    weight=self.out_norm_weight,
+                    bias=self.out_norm_bias,
+                    epsilon=1e-5,
+                    compute_kernel_config=ln_ckc,
+                )
             ttnn.deallocate(x)
             x = xn
-
-        if cast_act:
+            x_out_mm = x
+        elif cast_out_act:
             x_out_mm = ttnn.typecast(x, ttnn.bfloat8_b)
             ttnn.deallocate(x)
             STATS["trimul_proj_act_bfp8"] += 1
@@ -1012,7 +1182,7 @@ def _make_trimul_init_hook(orig_init):
 
     def _hooked_trimul_init(self, ending, state_dict, compute_kernel_config, gated_move=False):
         pol = _ACTIVE_POLICY
-        if pol is None or pol.trimul_proj_bfp8 == "off" or T._dtype() == ttnn.float32:
+        if pol is None or pol.trimul_proj_bfp8 not in ("w", "wa") or T._dtype() == ttnn.float32:
             orig_init(self, ending, state_dict, compute_kernel_config, gated_move=gated_move)
             return
         # Intercept `torch_to_tt` on the first upload so DeviceFolds records a single bfp8 spec
@@ -1042,7 +1212,7 @@ def _make_trimul_gp_chunks_hook(orig_gp_chunks):
         pol = _ACTIVE_POLICY
         if (
             pol is None
-            or pol.trimul_proj_bfp8 == "off"
+            or pol.trimul_proj_bfp8 not in ("w", "wa")
             or T._dtype() == ttnn.float32
             or self.g_in_weight is not None
         ):
@@ -1101,7 +1271,7 @@ def _make_pair_transition_hook(orig_pt):
         if (
             pol is None
             or (
-                pol.pair_trans_bfp8 not in ("wa", "all")
+                pol.pair_trans_bfp8 not in ("a", "wa", "all")
                 and not pol.bfp8_pair_lofi
                 and pol.pair_bwd_dx_fidelity is None
                 and pol.pair_bwd_dw_fidelity is None
@@ -1124,7 +1294,7 @@ def _make_pair_transition_hook(orig_pt):
         w2v = w2.value if isinstance(w2, ag.Tensor) else w2
         b2v = b2.value if isinstance(b2, ag.Tensor) else b2
 
-        cast_zn = pol.pair_trans_bfp8 in ("wa", "all") and zv.dtype == ttnn.bfloat16
+        cast_zn = pol.pair_trans_bfp8 in ("a", "wa", "all") and zv.dtype == ttnn.bfloat16
         cast_bwd_g = pol.pair_trans_bfp8 == "all" and dtype == ttnn.bfloat16
         fwd_fid = pol.trunk_fidelity
         dx_fid = pol.pair_bwd_dx_fidelity or pol.bwd_dx_fidelity
@@ -1141,13 +1311,11 @@ def _make_pair_transition_hook(orig_pt):
                 taped = False
 
         with ag._no_param_scan():
-            zn_raw = ttnn.layer_norm(zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc)
             if cast_zn:
-                zn = ttnn.typecast(zn_raw, ttnn.bfloat8_b)
-                ttnn.deallocate(zn_raw)
+                zn = _fast_ln_bfp8_raw(zv, ln_wv, ln_bv, eps, ckc)
                 STATS["pair_trans_wa"] += 1
             else:
-                zn = zn_raw
+                zn = ttnn.layer_norm(zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc)
             w1_ckc = _select_ckc(mm_ckc, zn, w1v, fid=fwd_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
             h = PT._minimal_mm(zn, w1v, bias=b1v, activation="relu", ckc=w1_ckc, dtype=hidden_dtype)
             if not taped:
@@ -1406,15 +1574,287 @@ def _make_autograd_hooks(orig_dx, orig_dw, orig_mm, orig_pmm_or):
     return _hooked_mmvjp_dx, _hooked_mmvjp_dw, _hooked_matmul, _hooked_pair_mm_or
 
 
-def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
-    """Install `policy` runtime hooks (or uninstall if `None` / `not policy.needs_hooks`).
+def _make_compressed_pair_transition_hook(orig_cpt):
+    """Hook `trunk_ckpt.compressed_pair_transition` so fused `LN -> bfp8_b` and split
+    forward / `dX` / `dW` / `bfp8_pair_lofi` reach PairTransition under `ckpt=pair`."""
 
-    Returns the previously active `PrecisionPolicy`.
+    def _hooked_compressed_pair_transition(
+        pu,
+        zb,
+        pair_mask_c,
+        *,
+        eps: float = 1e-5,
+        compress_h1: bool = True,
+        compress_zn: bool = True,
+        recompute_zn: bool = False,
+    ):
+        pol = _ACTIVE_POLICY
+        if (
+            pol is None
+            or (
+                pol.pair_trans_bfp8 not in ("a", "wa", "all")
+                and not pol.bfp8_pair_lofi
+                and pol.pair_bwd_dx_fidelity is None
+                and pol.pair_bwd_dw_fidelity is None
+                and pol.bwd_dx_fidelity == pol.trunk_fidelity
+                and pol.bwd_dw_fidelity == pol.trunk_fidelity
+            )
+        ):
+            return orig_cpt(
+                pu, zb, pair_mask_c,
+                eps=eps, compress_h1=compress_h1, compress_zn=compress_zn, recompute_zn=recompute_zn,
+            )
+
+        from .. import pair_mm as _pmm
+        from ..tenstorrent import CORE_GRID_MAIN
+        from .pair_trans_fused import _minimal_mm, eligible_pair_transition, eligible_relu_bw, relu_bw_fused
+        from .trunk_ckpt import _fast_ln_fwd
+
+        if not ops.taping() or not ag.is_grad_enabled():
+            return pu._transition(zb, pair_mask_c)
+
+        zb_t = ag._wrap(zb)
+        w_ln = ag._wrap(pu.tr_ln_w)
+        b_ln = ag._wrap(pu.tr_ln_b)
+        w1 = ag._wrap(pu.tr_w1)
+        b1 = ag._wrap(pu.tr_b1)
+        w2 = ag._wrap(pu.tr_w2)
+        b2 = ag._wrap(pu.tr_b2)
+        mask_v = getattr(pair_mask_c, "value", pair_mask_c) if pair_mask_c is not None else None
+
+        ckc = pu.compute_kernel_config
+        mm_ckc = pu.mm_ckc
+        dtype = pu.dtype
+        h_dtype = dtype if compress_h1 else getattr(pu, "tr_hidden_dtype", dtype)
+        use_min_mm = eligible_pair_transition(zb_t.value, w1.value, w2.value)
+
+        cast_zn = pol.pair_trans_bfp8 in ("a", "wa", "all") and zb_t.value.dtype == ttnn.bfloat16
+        cast_bwd_g = pol.pair_trans_bfp8 == "all" and dtype == ttnn.bfloat16
+        fwd_fid = pol.trunk_fidelity
+        dx_fid = pol.pair_bwd_dx_fidelity or pol.bwd_dx_fidelity
+        dw_fid = pol.pair_bwd_dw_fidelity or pol.bwd_dw_fidelity
+
+        STATS["pair_trans_ckpt"] += 1
+        with ops.suspend_tape():
+            if cast_zn:
+                zn_v = _fast_ln_bfp8_raw(zb_t.value, w_ln.value, b_ln.value, eps, ckc)
+                STATS["pair_trans_wa"] += 1
+            else:
+                zn_v = _fast_ln_fwd(zb_t.value, w_ln.value, b_ln.value, eps, ckc)
+            zn_shape = zn_v.shape
+            w1_ckc = _select_ckc(mm_ckc, zn_v, w1.value, fid=fwd_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
+            if use_min_mm:
+                h1_bf16 = _minimal_mm(
+                    zn_v, w1.value, bias=b1.value, activation="relu", ckc=w1_ckc, dtype=h_dtype,
+                )
+            else:
+                h1_bf16 = _pmm.or_linear(
+                    ttnn.linear, zn_v, w1.value, bias=b1.value,
+                    dtype=h_dtype, activation="relu", compute_kernel_config=w1_ckc,
+                )
+            if recompute_zn:
+                ttnn.deallocate(zn_v)
+                zn_save = None
+            elif compress_zn and zn_v.dtype != ttnn.bfloat8_b:
+                zn_save = ttnn.typecast(zn_v, ttnn.bfloat8_b)
+                ttnn.deallocate(zn_v)
+            else:
+                zn_save = zn_v
+
+            w2_ckc = _select_ckc(mm_ckc, h1_bf16, w2.value, fid=fwd_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
+            if use_min_mm:
+                out_v = _minimal_mm(
+                    h1_bf16, w2.value, bias=b2.value, activation=None, ckc=w2_ckc, dtype=dtype,
+                )
+            else:
+                out_v = _pmm.or_linear(
+                    ttnn.linear, h1_bf16, w2.value, bias=b2.value,
+                    dtype=dtype, compute_kernel_config=w2_ckc, core_grid=CORE_GRID_MAIN,
+                )
+            if mask_v is not None:
+                masked_v = ttnn.multiply(out_v, mask_v)
+                ttnn.deallocate(out_v)
+                out_v = masked_v
+
+            if compress_h1:
+                _rm_bf16 = ttnn.gtz(h1_bf16)
+                h1_rmask = ttnn.typecast(_rm_bf16, ttnn.bfloat4_b)
+                ttnn.deallocate(_rm_bf16)
+                h1_v = ttnn.typecast(h1_bf16, ttnn.bfloat8_b)
+                ttnn.deallocate(h1_bf16)
+            else:
+                h1_rmask = None
+                h1_v = h1_bf16
+
+        parents = [zb_t, w_ln, b_ln, w1, b1, w2, b2]
+        h1_shape = h1_v.shape
+        w1_shape = w1.value.shape
+        w2_shape = w2.value.shape
+        pcfg = ag.precise_config()
+        bwcfg2_dx = _select_ckc(pcfg, out_v, w2.value, fid=dx_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
+        bwcfg1_dx = _select_ckc(pcfg, out_v, w1.value, fid=dx_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
+
+        def make():
+            ln_bw = ag._layer_norm_bw(zb_t, w_ln, b_ln, eps, pcfg, center=True)
+
+            def bw(g):
+                g_cur = g
+                own_g = False
+                if mask_v is not None:
+                    g_cur = ttnn.multiply(g, mask_v)
+                    own_g = True
+                elif g.dtype != dtype:
+                    g_cur = ttnn.typecast(g, dtype)
+                    own_g = True
+
+                if b2.requires_grad:
+                    b2.add_grad(ag._sum_leading(g if mask_v is None else g_cur, b2.value.shape))
+
+                g_mm = ttnn.typecast(g_cur, ttnn.bfloat8_b) if cast_bwd_g else g_cur
+                if w2.requires_grad:
+                    hf, gf = ag._flat2d(h1_v), ag._flat2d(g_mm)
+                    dw2_ckc = _select_ckc(pcfg, hf, gf, fid=dw_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
+                    w2.add_grad(ag._reduce_to(
+                        ag._mmvjp_dw(hf, gf, dw2_ckc) or ag._matmul(
+                            hf, gf, transpose_a=True,
+                            compute_kernel_config=dw2_ckc, dtype=ttnn.float32,
+                        ),
+                        w2_shape,
+                    ))
+
+                dx2_ckc = _select_ckc(bwcfg2_dx, g_mm, w2.value, fid=dx_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
+                if use_min_mm:
+                    w2_tr = ttnn.transpose(w2.value, -2, -1)
+                    dh1 = _minimal_mm(g_mm, w2_tr, ckc=dx2_ckc, dtype=dtype)
+                    ttnn.deallocate(w2_tr)
+                else:
+                    dh1 = ag._reduce_to(
+                        ag._via2d(
+                            g_mm,
+                            lambda v: ag._pair_mm_or(
+                                v, w2.value, True,
+                                lambda: ag._mmvjp_dx(v, w2.value, dx2_ckc) or ag._matmul(
+                                    v, w2.value, transpose_b=True, compute_kernel_config=dx2_ckc,
+                                ),
+                                dx2_ckc,
+                            ),
+                        ),
+                        h1_shape,
+                    )
+                if g_mm is not g_cur:
+                    ttnn.deallocate(g_mm)
+                if own_g:
+                    ttnn.deallocate(g_cur)
+
+                need_b1 = b1.requires_grad
+                b1_done = False
+                if h1_rmask is not None:
+                    ttnn.deallocate(h1_v)
+                    dh1_m = ttnn.multiply(dh1, h1_rmask)
+                    ttnn.deallocate(dh1)
+                    ttnn.deallocate(h1_rmask)
+                elif eligible_relu_bw(dh1, h1_v, return_bias_grad=need_b1):
+                    if need_b1:
+                        dh1_m, db1 = relu_bw_fused(dh1, h1_v, return_bias_grad=True, in_place=True)
+                        ttnn.deallocate(h1_v)
+                        if dh1_m is not dh1:
+                            ttnn.deallocate(dh1)
+                        b1.add_grad(ag._reduce_to(db1, b1.value.shape))
+                        b1_done = True
+                    else:
+                        dh1_m = relu_bw_fused(dh1, h1_v, return_bias_grad=False, in_place=True)
+                        ttnn.deallocate(h1_v)
+                        if dh1_m is not dh1:
+                            ttnn.deallocate(dh1)
+                else:
+                    rm = ttnn.gtz(h1_v)
+                    ttnn.deallocate(h1_v)
+                    dh1_m = ttnn.multiply(dh1, rm)
+                    ttnn.deallocate(dh1)
+                    ttnn.deallocate(rm)
+
+                if need_b1 and not b1_done:
+                    b1.add_grad(ag._sum_leading(dh1_m, b1.value.shape))
+
+                dh1_mm = ttnn.typecast(dh1_m, ttnn.bfloat8_b) if cast_bwd_g else dh1_m
+                if w1.requires_grad:
+                    if zn_save is None:
+                        if cast_zn:
+                            zn_cur = _fast_ln_bfp8_raw(zb_t.value, w_ln.value, b_ln.value, eps, ckc)
+                        else:
+                            zn_cur = _fast_ln_fwd(zb_t.value, w_ln.value, b_ln.value, eps, ckc)
+                    else:
+                        zn_cur = zn_save
+                    zf, df = ag._flat2d(zn_cur), ag._flat2d(dh1_mm)
+                    dw1_ckc = _select_ckc(pcfg, zf, df, fid=dw_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
+                    w1.add_grad(ag._reduce_to(
+                        ag._mmvjp_dw(zf, df, dw1_ckc) or ag._matmul(
+                            zf, df, transpose_a=True,
+                            compute_kernel_config=dw1_ckc, dtype=ttnn.float32,
+                        ),
+                        w1_shape,
+                    ))
+                    ttnn.deallocate(zn_cur)
+                elif zn_save is not None:
+                    ttnn.deallocate(zn_save)
+
+                dx1_ckc = _select_ckc(bwcfg1_dx, dh1_mm, w1.value, fid=dx_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
+                if use_min_mm:
+                    w1_tr = ttnn.transpose(w1.value, -2, -1)
+                    dzn = _minimal_mm(dh1_mm, w1_tr, ckc=dx1_ckc, dtype=dtype)
+                    ttnn.deallocate(w1_tr)
+                    if tuple(int(d) for d in dzn.shape) != tuple(int(d) for d in zn_shape):
+                        dzn_r = ttnn.reshape(dzn, list(zn_shape))
+                        if dzn_r is not dzn:
+                            ttnn.deallocate(dzn)
+                        dzn = dzn_r
+                else:
+                    dzn = ag._reduce_to(
+                        ag._via2d(
+                            dh1_mm,
+                            lambda v: ag._pair_mm_or(
+                                v, w1.value, True,
+                                lambda: ag._mmvjp_dx(v, w1.value, dx1_ckc) or ag._matmul(
+                                    v, w1.value, transpose_b=True, compute_kernel_config=dx1_ckc,
+                                ),
+                                dx1_ckc,
+                            ),
+                        ),
+                        zn_shape,
+                    )
+                if dh1_mm is not dh1_m:
+                    ttnn.deallocate(dh1_mm)
+                ttnn.deallocate(dh1_m)
+
+                ln_bw(dzn)
+                ttnn.deallocate(dzn)
+
+            return bw
+
+        return ag._tape(out_v, parents, make, reads=(0,))
+
+    return _hooked_compressed_pair_transition
+
+
+def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
+    """Install `policy` runtime hooks (or uninstall if `None`).
+
+    Always installs the exact pure-`bf16` `rfd4_ln_fwd` dispatch hook for large pair shapes
+    (`rows >= 131072`) when `policy is not None` and `LNF.LN_FWD_FUSED` is enabled; installs
+    precision hooks only when `policy.needs_hooks` is True. Returns the previously active
+    `PrecisionPolicy`.
     """
     global _ACTIVE_POLICY
     with _LOCK:
         prev = _ACTIVE_POLICY
-        if policy is None or not policy.needs_hooks:
+        if policy is None:
+            _uninstall_locked()
+            _uninstall_ln_fwd_hook_locked()
+            _ACTIVE_POLICY = None
+            return prev
+
+        _install_ln_fwd_hook_locked()
+        if not policy.needs_hooks:
             _uninstall_locked()
             _ACTIVE_POLICY = None
             return prev
@@ -1424,12 +1864,14 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             from .. import tenstorrent as T
             from . import pair_transition as PT
             from . import trunk as TR
+            from . import trunk_ckpt as TC
 
             _ORIGINALS["trimul_multiply"] = T.TriangleMultiplication._multiply
             _ORIGINALS["trimul_init"] = T.TriangleMultiplication.__init__
             _ORIGINALS["trimul_gp_chunks"] = T.TriangleMultiplication._gp_in_chunks
             _ORIGINALS["attn_init"] = TR.PairBiasAttention.__init__
             _ORIGINALS["pair_transition"] = PT.pair_transition
+            _ORIGINALS["compressed_pair_transition"] = TC.compressed_pair_transition
             _ORIGINALS["ag_dx"] = ag._mmvjp_dx
             _ORIGINALS["ag_dw"] = ag._mmvjp_dw
             _ORIGINALS["ag_mm"] = ag._matmul
@@ -1441,6 +1883,9 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             T.TriangleMultiplication._gp_in_chunks = _make_trimul_gp_chunks_hook(_ORIGINALS["trimul_gp_chunks"])
             TR.PairBiasAttention.__init__ = _make_attn_init_hook(_ORIGINALS["attn_init"])
             PT.pair_transition = _make_pair_transition_hook(_ORIGINALS["pair_transition"])
+            TC.compressed_pair_transition = _make_compressed_pair_transition_hook(
+                _ORIGINALS["compressed_pair_transition"],
+            )
             h_dx, h_dw, h_mm, h_pmm = _make_autograd_hooks(
                 _ORIGINALS["ag_dx"], _ORIGINALS["ag_dw"], _ORIGINALS["ag_mm"], _ORIGINALS["ag_pmm_or"],
             )
@@ -1461,12 +1906,14 @@ def _uninstall_locked() -> None:
     from .. import tenstorrent as T
     from . import pair_transition as PT
     from . import trunk as TR
+    from . import trunk_ckpt as TC
 
     T.TriangleMultiplication._multiply = _ORIGINALS["trimul_multiply"]
     T.TriangleMultiplication.__init__ = _ORIGINALS["trimul_init"]
     T.TriangleMultiplication._gp_in_chunks = _ORIGINALS["trimul_gp_chunks"]
     TR.PairBiasAttention.__init__ = _ORIGINALS["attn_init"]
     PT.pair_transition = _ORIGINALS["pair_transition"]
+    TC.compressed_pair_transition = _ORIGINALS["compressed_pair_transition"]
     ag._mmvjp_dx = _ORIGINALS["ag_dx"]
     ag._mmvjp_dw = _ORIGINALS["ag_dw"]
     ag._matmul = _ORIGINALS["ag_mm"]
