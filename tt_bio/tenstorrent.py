@@ -11844,7 +11844,7 @@ class TriangleMultiplication(Module):
     def _transform_chunk_gated(
         self, gp: ttnn.Tensor, gate: tuple[int, int, int], permute_dims: tuple[int, ...],
         memory_config: ttnn.MemoryConfig, realloc: bool, defer_transpose: bool = False,
-        batched_fused: bool = False,
+        batched_fused: bool = False, mask: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
         """`_transform_chunk` when the gate rides along inside the channel move.
 
@@ -11863,7 +11863,7 @@ class TriangleMultiplication(Module):
         if realloc:
             ops_list.append((ttnn.reallocate,))
         if batched_fused:
-            chunk = _trimul_fused.trimul_gated_move(gp, *gate, memory_config=memory_config)
+            chunk = _trimul_fused.trimul_gated_move(gp, *gate, memory_config=memory_config, mask=mask)
         else:
             chunk = _reblock.reblock_permute_gated(gp, *gate, memory_config=memory_config)
         old = chunk
@@ -12710,13 +12710,21 @@ class TriangleMultiplication(Module):
                                     OF3L1_STATS["tma"][0] += 1
                                 else:
                                     OF3L1_STATS["tma"][1] += 1
+                            fuse_mask_a = bool(
+                                batched_gated and mask is not None and mask_moved_ok
+                                and _trimul_fused.eligible_gated_move(
+                                    gp_in_fused, slice_c, a_mc, mask=mask)
+                            )
                             a_chunk = self._transform_chunk_gated(
                                 gp_in_fused,
                                 (gp_off("p_a", slice_c), gp_off("g_a", slice_c), slice_c),
                                 perm_a, a_mc,
                                 n_pairs // group > 1, defer_transpose=defer,
                                 batched_fused=batched_gated,
+                                mask=mask if fuse_mask_a else None,
                             )
+                            if fuse_mask_a:
+                                a_masked = True
                             b_chunk = self._transform_chunk_gated(
                                 gp_in_fused,
                                 (gp_off("p_b", slice_c), gp_off("g_b", slice_c), slice_c),

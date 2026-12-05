@@ -9,17 +9,20 @@
 
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_wh.h"
 
 void kernel_main() {
-    constexpr uint32_t p_cb = get_compile_time_arg_val(0);    // c_0
-    constexpr uint32_t g_cb = get_compile_time_arg_val(1);    // c_1
-    constexpr uint32_t sig_cb = get_compile_time_arg_val(2);  // c_2
-    constexpr uint32_t out_cb = get_compile_time_arg_val(3);  // c_16
-    constexpr uint32_t GRAN = get_compile_time_arg_val(4);    // 4
+    constexpr uint32_t p_cb = get_compile_time_arg_val(0);      // c_0
+    constexpr uint32_t g_cb = get_compile_time_arg_val(1);      // c_1
+    constexpr uint32_t sig_cb = get_compile_time_arg_val(2);    // c_2
+    constexpr uint32_t out_cb = get_compile_time_arg_val(3);    // c_16
+    constexpr uint32_t GRAN = get_compile_time_arg_val(4);      // 4
+    constexpr uint32_t has_mask = get_compile_time_arg_val(5);  // 0 or 1
+    constexpr uint32_t mask_cb = get_compile_time_arg_val(6);   // c_3
 
     const uint32_t num_tiles = get_arg_val<uint32_t>(0);
 
@@ -50,15 +53,25 @@ void kernel_main() {
 
         cb_wait_front(p_cb, n);
         cb_wait_front(sig_cb, n);
+        if constexpr (has_mask) {
+            cb_wait_front(mask_cb, n);
+        }
         cb_reserve_back(out_cb, n);
         tile_regs_acquire();
         transpose_wh_init_short(p_cb);
         for (uint32_t j = 0; j < n; ++j) {
             transpose_wh_tile(p_cb, j, j);
         }
-        copy_tile_to_dst_init_short(sig_cb);
-        for (uint32_t j = 0; j < n; ++j) {
-            copy_tile(sig_cb, j, n + j);
+        if constexpr (has_mask) {
+            mul_bcast_rows_init_short(sig_cb, mask_cb);
+            for (uint32_t j = 0; j < n; ++j) {
+                mul_tiles_bcast_rows(sig_cb, mask_cb, j, j, n + j);
+            }
+        } else {
+            copy_tile_to_dst_init_short(sig_cb);
+            for (uint32_t j = 0; j < n; ++j) {
+                copy_tile(sig_cb, j, n + j);
+            }
         }
         mul_binary_tile_init();
         for (uint32_t j = 0; j < n; ++j) {
@@ -72,6 +85,9 @@ void kernel_main() {
         tile_regs_release();
         cb_pop_front(p_cb, n);
         cb_pop_front(sig_cb, n);
+        if constexpr (has_mask) {
+            cb_pop_front(mask_cb, n);
+        }
         cb_push_back(out_cb, n);
     }
 }

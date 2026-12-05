@@ -1377,23 +1377,28 @@ def _k_trimul_gated_move(shipped, args, kwargs):
     from . import trimul_fused as TF
     xw = _wrap(args[0])
     p_off, g_off, slice_c = (int(v) for v in args[1:4])
+    mask = args[5] if len(args) > 5 else kwargs.get("mask")
+    mask_v = mask.value if isinstance(mask, ag.Tensor) else mask
     ra, rk = _raw(args, kwargs)
-    out_v = shipped(*ra, **rk)
+    with ag._no_param_scan():
+        out_v = shipped(*ra, **rk)
 
     def make():
         def bw(g):
             x = xw.value
             B, N = int(x.shape[0]), int(x.shape[1])
-            if TF.eligible_gated_move_bw(g, x):
+            if TF.eligible_gated_move_bw(g, x, mask=mask_v):
                 if TF.PACKED_GRAD and xw.requires_grad:
                     slab = xw.grad_slab()
-                    TF.trimul_gated_move_bw(g, x, p_off, g_off, out=slab)
+                    TF.trimul_gated_move_bw(g, x, p_off, g_off, out=slab, mask=mask_v)
                     xw.slab_written(p_off, p_off + slice_c)
                     xw.slab_written(g_off, g_off + slice_c)
                     return
-                dp, dg = TF.trimul_gated_move_bw(g, x, p_off, g_off)
+                dp, dg = TF.trimul_gated_move_bw(g, x, p_off, g_off, mask=mask_v)
             else:
                 dap = ttnn.permute(g, (0, 2, 3, 1))
+                if mask_v is not None:
+                    dap = ttnn.multiply(dap, ttnn.unsqueeze(mask_v, -1))
                 pv = ttnn.slice(x, [0, 0, 0, p_off], [B, N, N, p_off + slice_c])
                 s = ttnn.sigmoid(ttnn.slice(x, [0, 0, 0, g_off], [B, N, N, g_off + slice_c]))
                 dp = ttnn.multiply(dap, s)
@@ -1494,29 +1499,30 @@ def _k_trimul_in_proj_gout(shipped, args, kwargs):
 
     def make():
         def bw(g):
-            if x.requires_grad:
-                w_cat = w_cat_box[0] if w_cat_box[0] is not None else ttnn.concat([w_gp.value, w_go.value], dim=-1)
-                w_cat_box[0] = None
-                da = _via2d(g, lambda v: ag._pair_mm_or(
-                    v, w_cat, True,
-                    lambda: ag._mmvjp_dx(v, w_cat, cfg, pre=False) or ag.bmm(
-                        v, w_cat, False, True, compute_kernel_config=cfg),
-                    cfg,
-                ))
-                ttnn.deallocate(w_cat)
-                x.add_grad(_reduce_to(da, xshape))
-            if w_gp.requires_grad or w_go.requires_grad:
-                af, gf = _flat2d(x.value), _flat2d(g)
-                db = ag._mmvjp_dw(af, gf, cfg) or _matmul(
-                    af, gf, transpose_a=True, compute_kernel_config=cfg, dtype=ttnn.float32
-                )
-                K, W_gp = int(w_gp.value.shape[0]), int(w_gp.value.shape[1])
-                W_go = int(w_go.value.shape[1])
-                if w_gp.requires_grad:
-                    w_gp.add_grad(ttnn.slice(db, [0, 0], [K, W_gp]))
-                if w_go.requires_grad:
-                    w_go.add_grad(ttnn.slice(db, [0, W_gp], [K, W_gp + W_go]))
-                ttnn.deallocate(db)
+            with ag._no_param_scan():
+                if x.requires_grad:
+                    w_cat = w_cat_box[0] if w_cat_box[0] is not None else ttnn.concat([w_gp.value, w_go.value], dim=-1)
+                    w_cat_box[0] = None
+                    da = _via2d(g, lambda v: ag._pair_mm_or(
+                        v, w_cat, True,
+                        lambda: ag._mmvjp_dx(v, w_cat, cfg, pre=False) or ag.bmm(
+                            v, w_cat, False, True, compute_kernel_config=cfg),
+                        cfg,
+                    ))
+                    ttnn.deallocate(w_cat)
+                    x.add_grad(_reduce_to(da, xshape))
+                if w_gp.requires_grad or w_go.requires_grad:
+                    af, gf = _flat2d(x.value), _flat2d(g)
+                    db = ag._mmvjp_dw(af, gf, cfg) or _matmul(
+                        af, gf, transpose_a=True, compute_kernel_config=cfg, dtype=ttnn.float32
+                    )
+                    K, W_gp = int(w_gp.value.shape[0]), int(w_gp.value.shape[1])
+                    W_go = int(w_go.value.shape[1])
+                    if w_gp.requires_grad:
+                        w_gp.add_grad(ttnn.slice(db, [0, 0], [K, W_gp]))
+                    if w_go.requires_grad:
+                        w_go.add_grad(ttnn.slice(db, [0, W_gp], [K, W_gp + W_go]))
+                    ttnn.deallocate(db)
         return bw
 
     return ag._tape(out_v, [x, w_gp, w_go], make, reads=(0, 1, 2))
@@ -1553,37 +1559,38 @@ def _k_trimul_in_proj_gout_pg(shipped, args, kwargs):
 
     def make():
         def bw(g):
-            if x.requires_grad:
-                w_cat = (w_cat_box[0] if w_cat_box[0] is not None
-                         else TF.pack_in_proj_weights(p_in.value, g_in.value, g_out.value, bank_split))
-                w_cat_box[0] = None
-                da = _via2d(g, lambda v: ag._pair_mm_or(
-                    v, w_cat, True,
-                    lambda: ag._mmvjp_dx(v, w_cat, cfg, pre=False) or ag.bmm(
-                        v, w_cat, False, True, compute_kernel_config=cfg),
-                    cfg,
-                ))
-                ttnn.deallocate(w_cat)
-                x.add_grad(_reduce_to(da, xshape))
-            if p_in.requires_grad or g_in.requires_grad or g_out.requires_grad:
-                af, gf = _flat2d(x.value), _flat2d(g)
-                db = ag._mmvjp_dw(af, gf, cfg) or _matmul(
-                    af, gf, transpose_a=True, compute_kernel_config=cfg, dtype=ttnn.float32
-                )
-                dp_v, dg_v, do_v = TF.unpack_in_proj_dw(db, H, Cz, bank_split)
-                ttnn.deallocate(db)
-                if p_in.requires_grad:
-                    p_in.add_grad(dp_v)
-                else:
-                    ttnn.deallocate(dp_v)
-                if g_in.requires_grad:
-                    g_in.add_grad(dg_v)
-                else:
-                    ttnn.deallocate(dg_v)
-                if g_out.requires_grad:
-                    g_out.add_grad(do_v)
-                else:
-                    ttnn.deallocate(do_v)
+            with ag._no_param_scan():
+                if x.requires_grad:
+                    w_cat = (w_cat_box[0] if w_cat_box[0] is not None
+                             else TF.pack_in_proj_weights(p_in.value, g_in.value, g_out.value, bank_split))
+                    w_cat_box[0] = None
+                    da = _via2d(g, lambda v: ag._pair_mm_or(
+                        v, w_cat, True,
+                        lambda: ag._mmvjp_dx(v, w_cat, cfg, pre=False) or ag.bmm(
+                            v, w_cat, False, True, compute_kernel_config=cfg),
+                        cfg,
+                    ))
+                    ttnn.deallocate(w_cat)
+                    x.add_grad(_reduce_to(da, xshape))
+                if p_in.requires_grad or g_in.requires_grad or g_out.requires_grad:
+                    af, gf = _flat2d(x.value), _flat2d(g)
+                    db = ag._mmvjp_dw(af, gf, cfg) or _matmul(
+                        af, gf, transpose_a=True, compute_kernel_config=cfg, dtype=ttnn.float32
+                    )
+                    dp_v, dg_v, do_v = TF.unpack_in_proj_dw(db, H, Cz, bank_split)
+                    ttnn.deallocate(db)
+                    if p_in.requires_grad:
+                        p_in.add_grad(dp_v)
+                    else:
+                        ttnn.deallocate(dp_v)
+                    if g_in.requires_grad:
+                        g_in.add_grad(dg_v)
+                    else:
+                        ttnn.deallocate(dg_v)
+                    if g_out.requires_grad:
+                        g_out.add_grad(do_v)
+                    else:
+                        ttnn.deallocate(do_v)
         return bw
 
     return ag._tape(out_v, [x, p_in, g_in, g_out], make, reads=(0, 1, 2, 3))
@@ -1605,37 +1612,38 @@ def _k_trimul_back_ln(shipped, args, kwargs):
 
     def make():
         def bw(g):
-            do_w = gamma.requires_grad or beta.requires_grad
-            if TF.eligible_back_ln_bw(g, x.value, gamma.value):
-                dx, dg, db = TF.trimul_back_ln_bw(g, x.value, gamma.value, eps, do_weights=do_w)
-                if x.requires_grad:
-                    x.add_grad(dx)
+            with ag._no_param_scan():
+                do_w = gamma.requires_grad or beta.requires_grad
+                if TF.eligible_back_ln_bw(g, x.value, gamma.value):
+                    dx, dg, db = TF.trimul_back_ln_bw(g, x.value, gamma.value, eps, do_weights=do_w)
+                    if x.requires_grad:
+                        x.add_grad(dx)
+                    else:
+                        ttnn.deallocate(dx)
+                    if dg is not None:
+                        if gamma.requires_grad:
+                            gamma.add_grad(ttnn.reshape(dg, gshape))
+                        else:
+                            ttnn.deallocate(dg)
+                    if db is not None:
+                        if beta.requires_grad:
+                            beta.add_grad(ttnn.reshape(db, bshape))
+                        else:
+                            ttnn.deallocate(db)
                 else:
-                    ttnn.deallocate(dx)
-                if dg is not None:
-                    if gamma.requires_grad:
+                    xm = TF.trimul_move_back(x.value)
+                    dx_m, dg, db = ag._layer_norm_bw(xm, g, gamma.value, beta.value, eps, None)
+                    ttnn.deallocate(xm)
+                    if x.requires_grad:
+                        dx = TF.trimul_move_fwd(dx_m)
+                        ttnn.deallocate(dx_m)
+                        x.add_grad(dx)
+                    else:
+                        ttnn.deallocate(dx_m)
+                    if dg is not None and gamma.requires_grad:
                         gamma.add_grad(ttnn.reshape(dg, gshape))
-                    else:
-                        ttnn.deallocate(dg)
-                if db is not None:
-                    if beta.requires_grad:
+                    if db is not None and beta.requires_grad:
                         beta.add_grad(ttnn.reshape(db, bshape))
-                    else:
-                        ttnn.deallocate(db)
-            else:
-                xm = TF.trimul_move_back(x.value)
-                dx_m, dg, db = ag._layer_norm_bw(xm, g, gamma.value, beta.value, eps, None)
-                ttnn.deallocate(xm)
-                if x.requires_grad:
-                    dx = TF.trimul_move_fwd(dx_m)
-                    ttnn.deallocate(dx_m)
-                    x.add_grad(dx)
-                else:
-                    ttnn.deallocate(dx_m)
-                if dg is not None and gamma.requires_grad:
-                    gamma.add_grad(ttnn.reshape(dg, gshape))
-                if db is not None and beta.requires_grad:
-                    beta.add_grad(ttnn.reshape(db, bshape))
         return bw
 
     return ag._tape(out_v, [x, gamma, beta], make, reads=(0, 1))

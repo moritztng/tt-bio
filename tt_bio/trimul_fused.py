@@ -66,6 +66,15 @@ _CACHE_BACK_LN: dict = {}
 _CACHE_BACK_LN_BW: dict = {}
 
 
+def _dev_key(device):
+    """Hashable key for both single `Device` and `MeshDevice`."""
+    get_ids = getattr(device, "get_device_ids", None)
+    if callable(get_ids):
+        return tuple(int(i) for i in get_ids())
+    did = getattr(device, "id", None)
+    return int(did()) if callable(did) else id(device)
+
+
 def _split(device, num_groups: int):
     grid = device.compute_with_storage_grid_size()
     return core_split.split_work_to_cores(grid, num_groups)
@@ -85,7 +94,22 @@ def _walk_blocked(block: int, per_core: int):
 # Eligibility gates
 # ---------------------------------------------------------------------------
 
-def eligible_gated_move(xw, slice_c: int, memory_config) -> bool:
+def _mask_ok(mask, B: int, N: int) -> bool:
+    if mask is None:
+        return True
+    if getattr(mask, "requires_grad", False):
+        return False
+    mv = mask.value if hasattr(mask, "value") else mask
+    ms = [int(d) for d in mv.shape]
+    return (
+        ms == [B, N, N]
+        and mv.dtype == ttnn.bfloat16
+        and mv.layout == ttnn.TILE_LAYOUT
+        and mv.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    )
+
+
+def eligible_gated_move(xw, slice_c: int, memory_config, mask=None) -> bool:
     if not FUSED:
         return False
     if ops.declines_under_tape("trimul_gated_move", xw):
@@ -101,13 +125,14 @@ def eligible_gated_move(xw, slice_c: int, memory_config) -> bool:
         and xw.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
         and memory_config.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
         and memory_config.buffer_type == ttnn.BufferType.DRAM
+        and _mask_ok(mask, s[0], s[1])
     )
     if not ok:
         STATS["gated_fwd"][1] += 1
     return ok
 
 
-def eligible_gated_move_bw(da, xw) -> bool:
+def eligible_gated_move_bw(da, xw, mask=None) -> bool:
     if not FUSED:
         return False
     sd, sx = [int(d) for d in da.shape], [int(d) for d in xw.shape]
@@ -123,6 +148,7 @@ def eligible_gated_move_bw(da, xw) -> bool:
         and da.layout == ttnn.TILE_LAYOUT and xw.layout == ttnn.TILE_LAYOUT
         and da.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
         and xw.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+        and _mask_ok(mask, sd[0], sd[2])
     )
     if not ok:
         STATS["gated_bw"][1] += 1
@@ -173,14 +199,14 @@ def eligible_move_fwd(x, memory_config) -> bool:
 # 1. Batched gated channel move: [B, N, N, 4C] -> [B, C, N, N]
 # ---------------------------------------------------------------------------
 
-def _build_gated_move(xw, out, device, reader_ct, writer_ct):
+def _build_gated_move(xw, out, device, reader_ct, writer_ct, has_mask: bool):
     B, N, _, Cw = (int(d) for d in xw.shape)
     C = int(out.shape[1])
     Nt, Ct, Ctw = N // TILE, C // TILE, Cw // TILE
     num_groups = B * Nt * Nt * Ct
     _, core_grid, cg1, cg2, work1, work2 = _split(device, num_groups)
 
-    P_CB, G_CB, SIG_CB, OUT_CB, STAGE_CB = 0, 1, 2, 16, 24
+    P_CB, G_CB, SIG_CB, MASK_CB, MSCRATCH_CB, OUT_CB, STAGE_CB = 0, 1, 2, 3, 4, 16, 24
     cbs = [
         _cb(P_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
         _cb(G_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
@@ -188,6 +214,11 @@ def _build_gated_move(xw, out, device, reader_ct, writer_ct):
         _cb(OUT_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
         _cb(STAGE_CB, 8, ttnn.bfloat16, core_grid),
     ]
+    if has_mask:
+        cbs += [
+            _cb(MASK_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
+            _cb(MSCRATCH_CB, 1, ttnn.bfloat16, core_grid),
+        ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     block = 0
     for group, per_core in ((cg1, work1), (cg2, work2)):
@@ -207,7 +238,7 @@ def _build_gated_move(xw, out, device, reader_ct, writer_ct):
         core_ranges=core_grid,
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
-        common_runtime_args=[0, 0, 0],
+        common_runtime_args=[0, 0, 0, 0],
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -223,7 +254,7 @@ def _build_gated_move(xw, out, device, reader_ct, writer_ct):
         kernel_source=str(KERNEL_DIR / "compute_gated_move.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
-        compile_time_args=[P_CB, G_CB, SIG_CB, OUT_CB, GRAN],
+        compile_time_args=[P_CB, G_CB, SIG_CB, OUT_CB, GRAN, 1 if has_mask else 0, MASK_CB],
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -234,28 +265,35 @@ def _build_gated_move(xw, out, device, reader_ct, writer_ct):
 
 
 @ops.fused_kernel("trimul_gated_move")
-def trimul_gated_move(xw, p_slice: int, g_slice: int, slice_c: int, memory_config=None):
-    """`permute(p * sigmoid(g), (0, 3, 1, 2))` for batched `[B, N, N, 4C]` -> `[B, C, N, N]`."""
+def trimul_gated_move(xw, p_slice: int, g_slice: int, slice_c: int, memory_config=None, mask=None):
+    """`permute(p * sigmoid(g) * mask, (0, 3, 1, 2))` for batched `[B, N, N, 4C]` -> `[B, C, N, N]`."""
     device = xw.device()
     mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
     B, N = int(xw.shape[0]), int(xw.shape[1])
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([B, slice_c, N, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc
     )
-    reader_ct = list(ttnn.TensorAccessorArgs(xw).get_compile_time_args())
+    has_mask = mask is not None
+    reader_ct = [1 if has_mask else 0]
+    reader_ct.extend(ttnn.TensorAccessorArgs(xw).get_compile_time_args())
+    reader_ct.extend(ttnn.TensorAccessorArgs(mask if has_mask else xw).get_compile_time_args())
     writer_ct = [2, 16, TILE, TILE, FACE, FACE, 24]
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (device.id(), B, N, slice_c, int(xw.shape[3]), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
+    key = (_dev_key(device), B, N, slice_c, int(xw.shape[3]), has_mask, g.x, g.y,
+           tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_GATED_FWD.get(key)
     if entry is None:
-        entry = _CACHE_GATED_FWD[key] = _build_gated_move(xw, out, device, reader_ct, writer_ct)
+        entry = _CACHE_GATED_FWD[key] = _build_gated_move(xw, out, device, reader_ct, writer_ct, has_mask)
     reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [xw.buffer_address(), p_slice // TILE, g_slice // TILE]
+    reader.common_runtime_args = [
+        xw.buffer_address(), p_slice // TILE, g_slice // TILE,
+        mask.buffer_address() if has_mask else 0,
+    ]
     writer.common_runtime_args = [out.buffer_address()]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
     STATS["gated_fwd"][0] += 1
-    ttnn.generic_op([xw, out], pd)
+    ttnn.generic_op([xw, mask, out] if has_mask else [xw, out], pd)
     return out
 
 
@@ -263,13 +301,15 @@ def trimul_gated_move(xw, p_slice: int, g_slice: int, slice_c: int, memory_confi
 # 2. Batched gated channel move BACKWARD: da [B, C, N, N], xw [B, N, N, 4C] -> dp, dg (or grad_slab)
 # ---------------------------------------------------------------------------
 
-def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool):
+def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has_mask: bool):
     B, C, N, _ = (int(d) for d in da.shape)
     Nt, Ct, Ctw = N // TILE, C // TILE, int(xw.shape[3]) // TILE
     num_groups = B * Nt * Nt * Ct
     _, core_grid, cg1, cg2, work1, work2 = _split(device, num_groups)
 
-    IN_CB, P_CB, G_CB, DP_CB, DG_CB, STAGE_CB = 0, 1, 2, 16, 17, 24
+    IN_CB, P_CB, G_CB, MASK_CB, MSCRATCH_CB, ONES_CB, DP_CB, DG_CB, STAGE_CB = (
+        0, 1, 2, 3, 4, 5, 16, 17, 24
+    )
     cbs = [
         _cb(IN_CB, 8, da.dtype, core_grid),
         _cb(STAGE_CB, GROUP_TILES, da.dtype, core_grid),
@@ -278,6 +318,12 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool):
         _cb(DP_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
         _cb(DG_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
     ]
+    if has_mask:
+        cbs += [
+            _cb(MASK_CB, 8, ttnn.bfloat16, core_grid),
+            _cb(MSCRATCH_CB, 1, ttnn.bfloat16, core_grid),
+            _cb(ONES_CB, 1, ttnn.bfloat16, core_grid),
+        ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     block = 0
     for group, per_core in ((cg1, work1), (cg2, work2)):
@@ -296,7 +342,7 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool):
         core_ranges=core_grid,
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
-        common_runtime_args=[0, 0, 0, 0],
+        common_runtime_args=[0, 0, 0, 0, 0],
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -313,7 +359,11 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool):
         kernel_source=str(KERNEL_DIR / "compute_gated_move_bw.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
-        compile_time_args=[IN_CB, P_CB, G_CB, DP_CB, DG_CB, 1 if da.dtype == ttnn.float32 else 0],
+        compile_time_args=[
+            IN_CB, P_CB, G_CB, DP_CB, DG_CB,
+            1 if da.dtype == ttnn.float32 else 0,
+            1 if has_mask else 0, MASK_CB, ONES_CB,
+        ],
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -323,8 +373,8 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool):
     return {"kernels": [reader, writer, compute], "cbs": cbs}
 
 
-def trimul_gated_move_bw(da, xw, p_slice: int, g_slice: int, out=None):
-    """VJP of `trimul_gated_move(xw, p_slice, g_slice, C)` at `da [B, C, N, N]`."""
+def trimul_gated_move_bw(da, xw, p_slice: int, g_slice: int, out=None, mask=None):
+    """VJP of `trimul_gated_move(xw, p_slice, g_slice, C, mask=mask)` at `da [B, C, N, N]`."""
     device = da.device()
     B, C, N = int(da.shape[0]), int(da.shape[1]), int(da.shape[2])
     if out is not None:
@@ -336,29 +386,35 @@ def trimul_gated_move_bw(da, xw, p_slice: int, g_slice: int, out=None):
             )
             for _ in range(2)
         )
-    reader_ct = [_ELEM_BYTES[da.dtype], 24, 0, 1, 2, TILE, TILE, FACE, FACE]
-    for t in (da, xw):
+    has_mask = mask is not None
+    reader_ct = [_ELEM_BYTES[da.dtype], 24, 0, 1, 2, TILE, TILE, FACE, FACE,
+                 1 if has_mask else 0, 3, 4, 5]
+    for t in (da, xw, mask if has_mask else xw):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     writer_ct = [16, 17]
     for t in (dp, dg):
         writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (device.id(), B, C, N, int(xw.shape[3]), da.dtype, g.x, g.y,
+    key = (_dev_key(device), B, C, N, int(xw.shape[3]), da.dtype, has_mask, g.x, g.y,
            tuple(reader_ct), tuple(writer_ct), out is not None)
     entry = _CACHE_GATED_BW.get(key)
     if entry is None:
         entry = _CACHE_GATED_BW[key] = _build_gated_move_bw(
-            da, xw, device, reader_ct, writer_ct, packed=out is not None
+            da, xw, device, reader_ct, writer_ct, packed=out is not None, has_mask=has_mask
         )
     reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [da.buffer_address(), xw.buffer_address(), p_slice // TILE, g_slice // TILE]
+    reader.common_runtime_args = [
+        da.buffer_address(), xw.buffer_address(), p_slice // TILE, g_slice // TILE,
+        mask.buffer_address() if has_mask else 0,
+    ]
     writer.common_runtime_args = [
         p_slice // TILE, g_slice // TILE,
         dp.buffer_address(), dg.buffer_address(),
     ]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
     STATS["gated_bw"][0] += 1
-    ttnn.generic_op([da, xw, dp] if out is not None else [da, xw, dp, dg], pd)
+    tensors = [da, xw] + ([mask] if has_mask else []) + ([dp] if out is not None else [dp, dg])
+    ttnn.generic_op(tensors, pd)
     return dp, dg
 
 
@@ -446,7 +502,7 @@ def trimul_move_back(x, memory_config=None):
         writer_ct.append(24)
         writer_ct.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (device.id(), B, C, N, x.dtype, split_noc, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
+    key = (_dev_key(device), B, C, N, x.dtype, split_noc, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_MOVE_BACK.get(key)
     if entry is None:
         entry = _CACHE_MOVE_BACK[key] = _build_move_back(x, out, device, reader_ct, writer_ct, split_noc)
@@ -537,7 +593,7 @@ def trimul_move_fwd(x, memory_config=None):
     writer_ct = [eb, 16, TILE, TILE, FACE, FACE, 24]
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (device.id(), B, N, C, x.dtype, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
+    key = (_dev_key(device), B, N, C, x.dtype, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_MOVE_FWD.get(key)
     if entry is None:
         entry = _CACHE_MOVE_FWD[key] = _build_move_fwd(x, out, device, reader_ct, writer_ct)
@@ -667,7 +723,7 @@ def trimul_out_gate(p_out, xw, g_off: int):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     writer_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (device.id(), tuple(int(d) for d in p_out.shape), int(xw.shape[3]),
+    key = (_dev_key(device), tuple(int(d) for d in p_out.shape), int(xw.shape[3]),
            g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_OUT_GATE_FWD.get(key)
     if entry is None:
@@ -757,7 +813,7 @@ def trimul_out_gate_bw(d, p_out, xw, g_off: int, out_dg_slab=None):
     for t in (dp, dg):
         writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (device.id(), tuple(int(v) for v in p_out.shape), int(xw.shape[3]), d.dtype, packed,
+    key = (_dev_key(device), tuple(int(v) for v in p_out.shape), int(xw.shape[3]), d.dtype, packed,
            g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_OUT_GATE_BW.get(key)
     if entry is None:
@@ -858,7 +914,7 @@ def pack_in_proj_weights(p_in, g_in, g_out, bank_split: bool):
     writer_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
     bs = 1 if bank_split else 0
-    key = (device.id(), K, H, Cz, p_in.dtype, bs, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
+    key = (_dev_key(device), K, H, Cz, p_in.dtype, bs, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_PACK_W.get(key)
     if entry is None:
         entry = _CACHE_PACK_W[key] = _build_pack_w(p_in, g_in, g_out, out, device, reader_ct, writer_ct, bs)
@@ -929,7 +985,7 @@ def unpack_in_proj_dw(db, H: int, Cz: int, bank_split: bool):
         writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
     bs = 1 if bank_split else 0
-    key = (device.id(), K, H, Cz, dt, bs, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
+    key = (_dev_key(device), K, H, Cz, dt, bs, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_UNPACK_DW.get(key)
     if entry is None:
         entry = _CACHE_UNPACK_DW[key] = _build_unpack_dw(
@@ -1123,7 +1179,7 @@ def trimul_back_ln(x, gamma, beta, eps: float = 1e-5, memory_config=None):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     writer_ct = [Nt, Ct] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (device.id(), B, C, N, float(eps), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
+    key = (_dev_key(device), B, C, N, float(eps), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN.get(key)
     if entry is None:
         entry = _CACHE_BACK_LN[key] = _build_back_ln(x, gamma, beta, out, eps, device, reader_ct, writer_ct)
@@ -1244,7 +1300,7 @@ def trimul_back_ln_bw(dy, x, gamma, eps: float = 1e-5, do_weights: bool = True):
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     writer_ct.extend(ttnn.TensorAccessorArgs(parts[0] if do_weights else out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (device.id(), B, C, N, float(eps), bool(do_weights), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
+    key = (_dev_key(device), B, C, N, float(eps), bool(do_weights), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN_BW.get(key)
     if entry is None:
         entry = _CACHE_BACK_LN_BW[key] = _build_back_ln_bw(
