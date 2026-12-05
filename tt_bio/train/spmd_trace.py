@@ -2786,6 +2786,9 @@ class SPMDMeshTracer:
         if seen == 0:
             self._win_seen[key] = 1
             return False
+        if self._scratch is None:
+            from ..rfd4 import trunk_ckpt as _tc
+            _tc.set_low_watermark(True)
         return True
 
     def replay_win_pair_fwd(self, key: tuple, s_i_val, z_in_val, c_vals: Sequence[Any], m1: Sequence[Any], prev):
@@ -2837,19 +2840,24 @@ class SPMDMeshTracer:
             return
         try:
             mv = ttnn.get_memory_view(self.device, ttnn.BufferType.DRAM)
+            free_pb = int(getattr(mv, "total_bytes_free_per_bank", 0))
             lcf_pb = int(getattr(mv, "largest_contiguous_bytes_free_per_bank", 0))
         except Exception:
             return
-        if lcf_pb <= 0:
+        if free_pb <= 0:
+            free_pb = lcf_pb
+        if free_pb <= 0:
             return
         chunk = 64 << 20
         if mbs <= 4:
-            reserve_pb, cap_pb = 224 << 20, 2240 << 20
+            reserve_pb, cap_pb = 512 << 20, 1984 << 20
         elif mbs <= 6:
-            reserve_pb, cap_pb = 320 << 20, 2048 << 20
+            reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:
-            reserve_pb, cap_pb = 384 << 20, 1920 << 20
-        avail = max(0, lcf_pb - reserve_pb)
+            reserve_pb, cap_pb = 896 << 20, 1536 << 20
+        avail = max(0, free_pb - reserve_pb)
+        if lcf_pb > 0:
+            avail = min(avail, lcf_pb)
         tuned = min(cap_pb, (avail // chunk) * chunk)
         if tuned >= (1024 << 20):
             self.hole_per_bank = tuned
@@ -2970,6 +2978,8 @@ class SPMDMeshTracer:
             gc.collect()
 
         try:
+            from ..rfd4 import trunk_ckpt as _tc
+            _tc.set_low_watermark(False)
             self._tune_hole_for_win_pair(z_in_val)
             tids = self._capture_runs([_run_fwd, _run_bwd_fold], settle=_settle)
             self._hole_ready = True
