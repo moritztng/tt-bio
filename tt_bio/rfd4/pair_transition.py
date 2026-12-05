@@ -31,24 +31,27 @@ _BLOCK_BF16 = {
     (4, 16): (4, 4, 4, 1, 4),
     (16, 4): (8, 8, 1, 4, 1),
     (12, 24): (8, 4, 4, 1, 4),
-    (24, 12): (8, 8, 2, 2, 2),
+    (24, 12): (16, 6, 3, 4, 1),
 }
 _BLOCK_B8 = {
     (4, 16): (4, 4, 4, 1, 4),
     (16, 4): (8, 8, 1, 4, 1),
-    (12, 24): (8, 12, 4, 1, 4),
+    (12, 24): (8, 4, 3, 4, 1),
     (24, 12): (16, 8, 4, 1, 4),
 }
-#: Output/input-dtype-specific BH 12x10 swept overrides (kt, nt, x_is_b8, out_is_b8).
-_BLOCK_B8_DTYPE = {
-    (12, 24, False, True): (8, 12, 4, 1, 4),   # fc1 bf16 x bfp8 -> bfp8: 1.467 ms
-    (12, 24, False, False): (16, 6, 4, 1, 4),  # dh  bf16 x bfp8 -> bf16: 2.093 ms
-    (24, 12, True, False): (8, 8, 4, 1, 4),    # fc2 bfp8 x bfp8 -> bf16: 1.339 ms
-    (24, 12, False, False): (16, 8, 4, 1, 4),  # dzn bf16 x bfp8 -> bf16: 1.586 ms
+#: (kt, nt, x_is_b8, out_is_b8, is_hifi2) -> (Mb, Kb, Nb, sh, sw, cap_gx, cap_gy).
+#: Swept on Blackhole 12x10 (1350 MHz) for [4, 256, 256, 384 <-> 768].
+_BLOCK_SWEEP = {
+    (12, 24, False, True, True): (8, 4, 3, 4, 1, 11, 10),    # fc1 bf16->b8 hifi2: 1.502 ms
+    (12, 24, False, False, True): (16, 4, 4, 2, 2, 12, 10),  # dh  bf16->bf16 hifi2: 2.141 ms
+    (12, 24, False, False, False): (8, 4, 4, 1, 4, 12, 10),  # fc1/dh bf16->bf16 hifi4: 2.386 ms
+    (24, 12, True, False, True): (16, 8, 4, 1, 4, 11, 10),   # fc2 b8->bf16 hifi2: 1.354 ms
+    (24, 12, False, False, True): (16, 8, 4, 1, 4, 12, 10),  # dzn bf16->bf16 hifi2: 1.554 ms
+    (24, 12, False, False, False): (16, 6, 3, 4, 1, 12, 10), # fc2/dzn bf16->bf16 hifi4: 2.028 ms
 }
 
 
-def _mm_config(x, w, *, out_dtype=None):
+def _mm_config(x, w, *, out_dtype=None, ckc=None):
     """Return a `MinimalMatmulConfig` for `x @ w` if eligible, else `None`."""
     dts = (x.dtype, w.dtype)
     if (
@@ -68,15 +71,20 @@ def _mm_config(x, w, *, out_dtype=None):
     for d in shape[:-1]:
         rows *= d
     kt, nt = K // 32, N // 32
-    if bf16:
-        blk = _BLOCK_BF16.get((kt, nt))
+    x_b8 = x.dtype == ttnn.bfloat8_b
+    out_b8 = (out_dtype == ttnn.bfloat8_b) if out_dtype is not None else False
+    is_hifi2 = ckc is not None and getattr(ckc, "math_fidelity", None) == ttnn.MathFidelity.HiFi2
+    swept = _BLOCK_SWEEP.get((kt, nt, x_b8, out_b8, is_hifi2))
+    cap_gx = cap_gy = None
+    if swept is not None:
+        Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = swept
     else:
-        x_b8 = x.dtype == ttnn.bfloat8_b
-        out_b8 = (out_dtype == ttnn.bfloat8_b) if out_dtype is not None else False
-        blk = _BLOCK_B8_DTYPE.get((kt, nt, x_b8, out_b8), _BLOCK_B8.get((kt, nt)))
-    if blk is None or rows < MIN_ROWS:
+        blk = _BLOCK_BF16.get((kt, nt)) if bf16 else _BLOCK_B8.get((kt, nt))
+        if blk is None:
+            return None
+        Mb, Kb, Nb, sh, sw = blk
+    if rows < MIN_ROWS:
         return None
-    Mb, Kb, Nb, sh, sw = blk
     ragged = shape[-2] % 32 != 0
     if kt % Kb or nt % Nb:
         return None
@@ -88,19 +96,29 @@ def _mm_config(x, w, *, out_dtype=None):
             Mb //= 2
         if mt % Mb:
             return None
+    dev = x.device() if hasattr(x, "device") else None
+    if dev is not None:
+        gs = dev.compute_with_storage_grid_size()
+        gx, gy = int(gs.x), int(gs.y)
+    else:
+        gx, gy = COMPUTE_GRID_MAIN
+    if cap_gx is not None:
+        gx = min(gx, cap_gx)
+    if cap_gy is not None:
+        gy = min(gy, cap_gy)
     return ttnn.MinimalMatmulConfig(
         M_block_size=Mb,
         K_block_size=Kb,
         N_block_size=Nb,
         subblock_h=sh,
         subblock_w=sw,
-        compute_with_storage_grid_size=_mm_core_coord(*COMPUTE_GRID_MAIN),
+        compute_with_storage_grid_size=_mm_core_coord(gx, gy),
     )
 
 
 def _minimal_mm(x, w, *, bias=None, activation: str | None = None, ckc=None, dtype=None):
     """Run `x @ w (+ bias)` on `minimal_matmul` with fallback to `ttnn.linear`."""
-    cfg = _mm_config(x, w, out_dtype=dtype)
+    cfg = _mm_config(x, w, out_dtype=dtype, ckc=ckc)
     if cfg is not None:
         fused_act = (
             ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
@@ -191,9 +209,13 @@ def pair_transition(
             taped = False
 
     with ag._no_param_scan():
-        zn = ttnn.layer_norm(
-            zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc,
-        )
+        from .ln_fwd_fused import eligible_ln_fwd, ln_fwd_fused
+        if eligible_ln_fwd(zv, weight=ln_wv, bias=ln_bv):
+            zn = ln_fwd_fused(zv, weight=ln_wv, bias=ln_bv, eps=eps)
+        else:
+            zn = ttnn.layer_norm(
+                zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc,
+            )
         h = _minimal_mm(
             zn, w1v, bias=b1v, activation="relu", ckc=w1_ckc, dtype=hidden_dtype,
         )

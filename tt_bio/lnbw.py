@@ -4,13 +4,14 @@
 the activation (two-pass statistics, then the three-term dx), because `moreh_layer_norm_backward`
 is wrong on Blackhole. A BindCraft 2 round runs 384 pair-sized ones at 288 tokens. This computes
 the same expression, with the same two-pass statistics, one tile-row (32 rows x K) at a time in
-L1: float32 intermediates, float32 DEST for the row reductions.
+L1: float32 intermediates, float32 DEST, systolic matmul row reductions, pure-FPU CH4 streaming
+dx epilogue, and bank-staggered GDDR6 streaming.
 
 `layer_norm_bw` is x-only (BindCraft 2 differentiates the sequence, never the weights).
 `layer_norm_bw_weights` is the training form: the same kernel also returns gamma's and beta's
-gradients in `[1, K]` float32 via exact fp32 `CH4` FPU `acc_to_dest` per-core accumulation and
-in-kernel cross-core L1 semaphore reduction + hardware Tensix `REDUCE_COL` (zero intermediate
-`[n_cores, 1, K]` DRAM buffers and zero `lead_sum` dispatches).
+gradients in `[1, K]` float32 via exact 24-bit fp32 `CH4` FPU `acc_to_dest` per-core accumulation
+and in-kernel cross-core L1 semaphore reduction (zero intermediate `[n_cores, 1, K]` DRAM buffers
+and zero `lead_sum` dispatches).
 """
 from __future__ import annotations
 
@@ -39,11 +40,12 @@ RMS_FP32 = env_flag("TT_BIO_RMSBW_FP32", True)
 REACH: collections.Counter = collections.Counter()
 
 _CACHE: dict = {}
+_ADDR_WRITE_MODE: str | None = None
 _TILE = 32
 _BYTES = {ttnn.bfloat16: 2048, ttnn.float32: 4096}
-CB_X, CB_G, CB_GAMMA, CB_SCALER, CB_EPS = 0, 1, 2, 3, 4
-CB_MEAN, CB_XC, CB_TMP, CB_VAR, CB_RSTD, CB_NORM, CB_DN, CB_A, CB_B, CB_T, CB_OUT = (
-    5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16,
+CB_X, CB_G, CB_GAMMA_RAW, CB_SCALER, CB_ZERO = 0, 1, 2, 3, 4
+CB_MEAN, CB_XC, CB_TMP, CB_RSTD, CB_NORM, CB_DN, CB_A, CB_B, CB_GAMMA, CB_OUT = (
+    5, 6, 7, 8, 9, 10, 11, 12, 13, 16,
 )
 CB_ACC_GN, CB_ACC_B, CB_WO_GN = 17, 18, 20
 CB_RED_GN, CB_RED_B, CB_RED_OUT = 21, 22, 23
@@ -76,6 +78,30 @@ def _red_params(num_cores: int, wt: int) -> tuple[int, int, int, int]:
     return 1, n_red_cores, n_red_tiles, rounds
 
 
+def _split_row_major(grid_size, units: int):
+    """Row-major core split spreading small row counts across all BH columns."""
+    gx, gy = int(grid_size.x), int(grid_size.y)
+    total_cores = gx * gy
+    num_cores, n1, w1, w2 = core_split.units_per_core(units, total_cores)
+    if num_cores == total_cores:
+        full_rng = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))
+        grid = ttnn.CoreRangeSet([full_rng])
+    else:
+        full_rows, rem = divmod(num_cores, gx)
+        rngs = []
+        if full_rows:
+            rngs.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, full_rows - 1)))
+        if rem:
+            rngs.append(ttnn.CoreRange(ttnn.CoreCoord(0, full_rows), ttnn.CoreCoord(rem - 1, full_rows)))
+        grid = ttnn.CoreRangeSet(rngs)
+    coords = []
+    for idx in range(num_cores):
+        cy, cx = divmod(idx, gx)
+        per = w1 if idx < n1 else w2
+        coords.append((cx, cy, per))
+    return num_cores, grid, coords, w1
+
+
 def eligible(x, g, gamma, *, weights: bool = False, center: bool = True, do_beta: bool | None = None) -> bool:
     """With ``weights``, the training form: armed by WEIGHTS instead of FUSED, and the per-core
     buffers (two 2*Wt float32 accumulators + small cross-core reduction tiles on top of the x-only
@@ -103,7 +129,7 @@ def eligible(x, g, gamma, *, weights: bool = False, center: bool = True, do_beta
     if xs != gs:
         return _decline("shape")
     K = xs[-1]
-    if K % _TILE or (K & (K - 1) and not weights and center) or len(xs) < 2 or xs[-2] % _TILE:
+    if K % _TILE or len(xs) < 2 or xs[-2] % _TILE:
         return _decline("width")
     if any(t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED for t in (x, g)):
         return _decline("sharded")
@@ -114,12 +140,15 @@ def eligible(x, g, gamma, *, weights: bool = False, center: bool = True, do_beta
             return _decline("gamma")
     if weights or not center:
         wt = xs[-1] // _TILE
-        row_cbs = (4 if center else (4 if gamma is not None else 3))
-        scalar_cbs = 5 if center else 3
+        if center:
+            row_cbs = 3  # CB_XC, CB_TMP, CB_NORM
+        else:
+            row_cbs = 1 + (1 if weights else 0) + (1 if gamma is not None else 0)  # CB_TMP [+ CB_NORM] [+ CB_DN]
+        scalar_tiles = 7 if center else 3  # zero, mean, rstd, a(2), b(2) vs rstd, b(2)
         out_dt = ttnn.float32 if g.dtype == ttnn.float32 else ttnn.bfloat16
         io_bytes = wt * (_BYTES[x.dtype] + _BYTES[g.dtype] + _BYTES[out_dt])
-        gm_bytes = (wt * _BYTES[gamma.dtype]) if gamma is not None else 0
-        base = gm_bytes + (scalar_cbs + 1) * 4096 + 2048 + row_cbs * wt * 4096
+        gm_bytes = (2 * wt * _BYTES[gamma.dtype]) if gamma is not None else 0
+        base = gm_bytes + scalar_tiles * 4096 + 4096 + row_cbs * wt * 4096
         if weights:
             w_cbs = 5 if do_beta else 3  # acc_gn(2), wo(1) [+ acc_b(2)]
             dev = x.device() if hasattr(x, "device") else None
@@ -145,7 +174,7 @@ def _build(x, g, gamma, out, eps, device, w_outs=None, *, center: bool = True, d
     Wt = K // _TILE
     rows = math.prod(int(d) for d in x.padded_shape) // (K * _TILE)
     grid_size = device.compute_with_storage_grid_size()
-    num_cores, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(grid_size, rows, 0)
+    num_cores, grid, coords, work1 = _split_row_major(grid_size, rows)
     do_gamma = int(gamma is not None)
     do_center = int(bool(center))
     f32, bf16 = ttnn.float32, ttnn.bfloat16
@@ -153,16 +182,20 @@ def _build(x, g, gamma, out, eps, device, w_outs=None, *, center: bool = True, d
     do_b = int(bool(do_beta)) if do_w else 0
     in_red, n_red_cores, n_red_tiles, rounds = _red_params(num_cores, Wt) if do_w else (0, 1, 1, 1)
 
-    scalar_ids = (CB_MEAN, CB_VAR, CB_RSTD, CB_A, CB_B) if do_center else (CB_VAR, CB_RSTD, CB_B)
-    row_ids = (
-        (CB_XC, CB_TMP, CB_NORM, CB_T)
-        if (do_center and do_gamma)
-        else ((CB_XC, CB_TMP, CB_NORM, CB_DN) if (not do_center and do_gamma) else (CB_XC, CB_TMP, CB_NORM))
-    )
+    row_ids = [CB_TMP]
+    if do_center:
+        row_ids.extend([CB_XC, CB_NORM])
+    else:
+        if do_w:
+            row_ids.append(CB_NORM)
+        if do_gamma:
+            row_ids.append(CB_DN)
+
+    scalar_tiles = 8 if do_center else 5  # zero(1), rstd(2), b(2) [+ mean(1), a(2)]
     base_bytes = (
-        (Wt * _BYTES[gamma.dtype] if do_gamma else 0)
-        + (len(scalar_ids) + 1) * 4096
-        + 2048
+        (2 * Wt * _BYTES[gamma.dtype] if do_gamma else 0)
+        + scalar_tiles * 4096
+        + 4096  # 2-tile bf16 cb_scaler
         + len(row_ids) * Wt * 4096
     )
     if do_w:
@@ -170,18 +203,28 @@ def _build(x, g, gamma, out, eps, device, w_outs=None, *, center: bool = True, d
         if in_red:
             base_bytes += (rounds * n_red_tiles * (2 if do_b else 1) + 1) * 4096
     io_one = Wt * (_BYTES[x.dtype] + _BYTES[g.dtype] + _BYTES[out.dtype])
-    io_mult = 1 if (base_bytes + 2 * io_one > _L1_W or work1 <= 1) else 2
+    if work1 <= 1 or base_bytes + 2 * io_one > _L1_W:
+        io_mult = 1
+    elif work1 >= 3 and base_bytes + 3 * io_one <= _L1_W:
+        io_mult = 3
+    else:
+        io_mult = 2
 
     cbs = [
         _cb(CB_X, io_mult * Wt, x.dtype, grid),
         _cb(CB_G, io_mult * Wt, g.dtype, grid),
-        _cb(CB_SCALER, 1, bf16, grid),
-        _cb(CB_EPS, 1, f32, grid),
+        _cb(CB_SCALER, 2, bf16, grid),
+        _cb(CB_ZERO, 1, f32, grid),
+        _cb(CB_RSTD, 2, f32, grid),
+        _cb(CB_B, 2, f32, grid),
         _cb(CB_OUT, io_mult * Wt, out.dtype, grid),
     ]
+    if do_center:
+        cbs.append(_cb(CB_MEAN, 1, f32, grid))
+        cbs.append(_cb(CB_A, 2, f32, grid))
     if do_gamma:
+        cbs.append(_cb(CB_GAMMA_RAW, Wt, gamma.dtype, grid))
         cbs.append(_cb(CB_GAMMA, Wt, gamma.dtype, grid))
-    cbs += [_cb(i, 1, f32, grid) for i in scalar_ids]
     cbs += [_cb(i, Wt, f32, grid) for i in row_ids]
     if do_w:
         cbs += [_cb(CB_ACC_GN, 2 * Wt, f32, grid), _cb(CB_WO_GN, Wt, f32, grid)]
@@ -200,7 +243,7 @@ def _build(x, g, gamma, out, eps, device, w_outs=None, *, center: bool = True, d
     scaler = (inv << 16) | inv
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
 
-    reader_ct = [Wt, do_gamma, scaler, eps_bits]
+    reader_ct = [Wt, do_gamma, scaler]
     for t in (x, g, gamma if gamma is not None else x):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     writer_ct = [Wt, do_w, do_b, in_red, num_cores, n_red_cores, n_red_tiles, rounds, _SEM_ID]
@@ -209,22 +252,20 @@ def _build(x, g, gamma, out, eps, device, w_outs=None, *, center: bool = True, d
 
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     red_packed_xy = []
-    first, core = 0, 0
-    for group, per in ((cg1, work1), (cg2, work2)):
-        for rng in group.ranges():
-            for cx in range(rng.start.x, rng.end.x + 1):
-                for cy in range(rng.start.y, rng.end.y + 1):
-                    if in_red and core < n_red_cores:
-                        pc = device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
-                        red_packed_xy.append((int(pc.x) << 16) | int(pc.y))
-                    rr[cx][cy] = [first, per]
-                    wr[cx][cy] = [first, per, core] if do_w else [first, per]
-                    cr[cx][cy] = [per, core] if (do_w and in_red) else [per]
-                    first += per
-                    core += 1
-    assert first == rows and core == num_cores, (first, rows, core, num_cores)
+    first = 0
+    for core, (cx, cy, per) in enumerate(coords):
+        if in_red and core < n_red_cores:
+            pc = device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+            red_packed_xy.append((int(pc.x) << 16) | int(pc.y))
+        rr[cx][cy] = [first, per, core % Wt]
+        wr[cx][cy] = [first, per, core] if do_w else [first, per]
+        cr[cx][cy] = [per, core] if (do_w and in_red) else [per]
+        first += per
+    assert first == rows, (first, rows)
 
-    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    any_fp32_in = (x.dtype == f32) or (g.dtype == f32) or (gamma is not None and gamma.dtype == f32)
+    fid = ttnn.MathFidelity.HiFi4 if any_fp32_in else ttnn.MathFidelity.HiFi3
+    cfg = ttnn.ComputeConfigDescriptor(math_fidelity=fid, fp32_dest_acc_en=True)
     if do_w:
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[CB_ACC_GN] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -258,11 +299,32 @@ def _build(x, g, gamma, out, eps, device, w_outs=None, *, center: bool = True, d
         kernel_source=str(KERNEL_DIR / "compute_lnbw.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=grid,
-        compile_time_args=[Wt, do_gamma, do_w, mean_fix, do_center, do_b, p2_bits, in_red, n_red_cores, n_red_tiles, rounds],
+        compile_time_args=[Wt, do_gamma, do_w, mean_fix, do_center, do_b, p2_bits, eps_bits, in_red, n_red_cores, n_red_tiles, rounds],
         runtime_args=cr,
         config=cfg,
     )
-    return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems, "red_xy": red_packed_xy, "cores": core}
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+    global _ADDR_WRITE_MODE
+    if _ADDR_WRITE_MODE is None:
+        try:
+            pd.kernels[0].common_runtime_args = [0, 0, 0]
+            _ADDR_WRITE_MODE = "in_place"
+        except Exception:
+            _ADDR_WRITE_MODE = "rebuild"
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems, "pd": pd, "red_xy": red_packed_xy, "cores": num_cores}
+
+
+def _dispatch(entry, common_r, common_w):
+    if _ADDR_WRITE_MODE == "in_place":
+        pd = entry["pd"]
+        pd.kernels[0].common_runtime_args = common_r
+        pd.kernels[1].common_runtime_args = common_w
+        return pd
+    reader, writer, compute = entry["kernels"]
+    reader.common_runtime_args = common_r
+    writer.common_runtime_args = common_w
+    pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"])
+    return pd
 
 
 def layer_norm_bw(x, g, gamma, eps, *, center: bool = True):
@@ -289,14 +351,11 @@ def layer_norm_bw(x, g, gamma, eps, *, center: bool = True):
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, g, gamma, out, eps, device, center=center, do_beta=False)
-    reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [
-        x.buffer_address(),
-        g.buffer_address(),
-        gamma.buffer_address() if gamma is not None else 0,
-    ]
-    writer.common_runtime_args = [out.buffer_address()]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"])
+    pd = _dispatch(
+        entry,
+        [x.buffer_address(), g.buffer_address(), gamma.buffer_address() if gamma is not None else 0],
+        [out.buffer_address(), 0, 0],
+    )
     REACH["served" if center else "served: rms"] += 1
     ins = [x, g] + ([gamma] if gamma is not None else [])
     return ttnn.generic_op(ins + [out], pd)
@@ -304,7 +363,8 @@ def layer_norm_bw(x, g, gamma, eps, *, center: bool = True):
 
 def _cores(x, device):
     rows = math.prod(int(d) for d in x.padded_shape) // (int(x.shape[-1]) * _TILE)
-    return core_split.split_work_to_cores(device.compute_with_storage_grid_size(), rows, 0)[0]
+    gs = device.compute_with_storage_grid_size()
+    return min(rows, int(gs.x) * int(gs.y))
 
 
 def layer_norm_bw_weights(x, g, gamma, eps, config, *, center: bool = True, do_beta: bool | None = None):
@@ -343,18 +403,11 @@ def layer_norm_bw_weights(x, g, gamma, eps, config, *, center: bool = True, do_b
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, g, gamma, out, eps, device, w_outs, center=center, do_beta=do_beta)
-    reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [
-        x.buffer_address(),
-        g.buffer_address(),
-        gamma.buffer_address() if gamma is not None else 0,
-    ]
-    writer.common_runtime_args = [
-        out.buffer_address(),
-        dg.buffer_address(),
-        db.buffer_address() if do_beta else 0,
-    ] + entry["red_xy"]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"])
+    pd = _dispatch(
+        entry,
+        [x.buffer_address(), g.buffer_address(), gamma.buffer_address() if gamma is not None else 0],
+        [out.buffer_address(), dg.buffer_address(), db.buffer_address() if do_beta else 0] + entry["red_xy"],
+    )
     REACH["served: weights" if center else "served: rms_weights"] += 1
     ins = [x, g] + ([gamma] if gamma is not None else [])
     ttnn.generic_op(ins + [out] + w_outs, pd)
