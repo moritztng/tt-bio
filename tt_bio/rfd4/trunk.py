@@ -1017,9 +1017,12 @@ class Trunk(Module):
     #: `__call__` and a bench that calls `run_pass` directly.
     _ran = (0, 0)
     #: Activation checkpointing under an autograd tape: ``None`` (auto) enables per-group
-    #: ``ops.checkpoint_segment`` whenever ``batch > 1`` so multi-example micro-batches fit inside
-    #: Blackhole 32 GB DRAM; ``True`` forces it at any batch size; ``False`` disables it.
-    grad_checkpoint: bool | None = None
+    #: ``ops.checkpoint_segment`` for all bias groups whenever ``batch > 1`` so multi-example
+    #: micro-batches fit inside Blackhole 32 GB DRAM; ``True`` checkpoints all groups at any batch
+    #: size; ``False`` or ``0`` disables it; ``"pair"`` checkpoints only the 7 ``PairUpdate``
+    #: sublayers (keeping all ``TrunkBlock`` activations in DRAM to avoid ~61% of recompute);
+    #: a positive ``int`` ``K`` checkpoints only the first ``K`` bias groups.
+    grad_checkpoint: bool | int | str | None = None
 
     def __init__(self, state_dict, ckc, nlayers: int = 24, n_heads: int = 16, every_n: int = 2,
                  dtype=None, residual_dtype=None, pair_residual_dtype=None, training: bool = False,
@@ -1150,57 +1153,119 @@ class Trunk(Module):
             mask = pair_mask_c = res_mask = None
         ckc = self.compute_kernel_config
         cn = _rms(cond, None, ckc)  # every adaptive norm of the pass reads rms0(cond)
-        use_ckpt = ops.taping() and (
-            self.grad_checkpoint if self.grad_checkpoint is not None else int(s.shape[0]) > 1
-        )
-        if use_ckpt:
+        n_groups = len(self.bias_groups)
+        ckpt_count = 0
+        pair_ckpt = False
+        pair_full_groups = 0
+        if ops.taping():
+            gc = self.grad_checkpoint
+            if gc is None:
+                ckpt_count = n_groups if int(s.shape[0]) > 1 else 0
+            elif isinstance(gc, bool):
+                ckpt_count = n_groups if gc else 0
+            elif gc == "pair":
+                pair_ckpt = True
+            elif isinstance(gc, str) and gc.startswith("pair:"):
+                pair_ckpt = True
+                pair_full_groups = max(0, min(int(gc.split(":", 1)[1]), n_groups))
+            else:
+                ckpt_count = max(0, min(int(gc), n_groups))
+        if ckpt_count > 0 or pair_ckpt:
             if zb is not None and zb is not z:
                 ttnn.deallocate(zb)
+            full_groups = ckpt_count if ckpt_count > 0 else pair_full_groups
             for k, g in enumerate(self.bias_groups):
                 pu = self.pair_updates.get(g[-1])
-
-                def _run_group(s_in, z_in, cond_in, cn_in, *, _k=k, _g=g, _pu=pu):
-                    ms_ = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
-                    direct_ = BIAS_Z8 and z_in.dtype == ttnn.bfloat8_b and self._bias_fused(_k, z_in, ms_)
-                    zb_ = z_in if direct_ else _as(z_in, self.dtype)
-                    biases_ = self._group_biases(_k, zb_, ms_)
-                    s_cur, low_ = s_in, None
-                    for j_idx, bi in enumerate(_g):
-                        bias_ = biases_.pop(0)
-                        carry_ = CARRY_LOW and (j_idx + 1 < len(_g) or _pu is not None)
-                        s_next = self.blocks[bi](
-                            s_cur, zb_, cond_in, mask, bias_mask, res_mask,
-                            cn=cn_in, bias=bias_, low=low_, carry=carry_,
-                        )
-                        s_next, low_ = s_next if carry_ else (s_next, None)
-                        ttnn.deallocate(bias_)
-                        if s_cur is not s_in:
-                            ttnn.deallocate(s_cur)
-                        s_cur = s_next
-                    if _pu is not None:
-                        z_next, zb_next = _pu.run(s_cur, z_in, mask, pair_mask, pair_mask_c, pb=None, xs=low_)
-                        if zb_next is not z_next:
-                            ttnn.deallocate(zb_next)
+                if k < full_groups or not pair_ckpt:
+                    def _run_group(s_in, z_in, cond_in, cn_in, *, _k=k, _g=g, _pu=pu):
+                        ms_ = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
+                        direct_ = BIAS_Z8 and z_in.dtype == ttnn.bfloat8_b and self._bias_fused(_k, z_in, ms_)
+                        zb_ = z_in if direct_ else _as(z_in, self.dtype)
+                        biases_ = self._group_biases(_k, zb_, ms_)
+                        s_cur, low_ = s_in, None
+                        for j_idx, bi in enumerate(_g):
+                            bias_ = biases_.pop(0)
+                            carry_ = CARRY_LOW and (j_idx + 1 < len(_g) or _pu is not None)
+                            s_next = self.blocks[bi](
+                                s_cur, zb_, cond_in, mask, bias_mask, res_mask,
+                                cn=cn_in, bias=bias_, low=low_, carry=carry_,
+                            )
+                            s_next, low_ = s_next if carry_ else (s_next, None)
+                            ttnn.deallocate(bias_)
+                            if s_cur is not s_in:
+                                ttnn.deallocate(s_cur)
+                            s_cur = s_next
+                        if _pu is not None:
+                            z_next, zb_next = _pu.run(s_cur, z_in, mask, pair_mask, pair_mask_c, pb=None, xs=low_)
+                            if zb_next is not z_next:
+                                ttnn.deallocate(zb_next)
+                            if zb_ is not z_in:
+                                ttnn.deallocate(zb_)
+                            if low_ is not None:
+                                ttnn.deallocate(low_)
+                            if ms_ is not None:
+                                ttnn.deallocate(ms_)
+                            return s_cur, z_next
                         if zb_ is not z_in:
                             ttnn.deallocate(zb_)
                         if low_ is not None:
                             ttnn.deallocate(low_)
                         if ms_ is not None:
                             ttnn.deallocate(ms_)
-                        return s_cur, z_next
-                    if zb_ is not z_in:
-                        ttnn.deallocate(zb_)
+                        return s_cur
+
+                    if k < full_groups:
+                        out_g = ops.checkpoint_segment(_run_group, s, z, cond, cn)
+                    else:
+                        out_g = _run_group(s, z, cond, cn)
+                        ttnn.deallocate(s)
+                        if pu is not None:
+                            ttnn.deallocate(z)
+                    if pu is not None:
+                        s, z = out_g
+                    else:
+                        s = out_g
+                else:
+                    # Pair-only checkpointing for group k: checkpoint _group_biases + PairUpdate
+                    # (the large [B, N, N, C] pair activations), keeping TrunkBlocks un-checkpointed
+                    # in DRAM (~0.12 GB/block) to avoid recomputing ~61% of trunk forward.
+                    def _run_biases(z_in, *, _k=k):
+                        ms_ = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
+                        direct_ = BIAS_Z8 and z_in.dtype == ttnn.bfloat8_b and self._bias_fused(_k, z_in, ms_)
+                        zb_ = z_in if direct_ else _as(z_in, self.dtype)
+                        biases_ = self._group_biases(_k, zb_, ms_)
+                        if zb_ is not z_in:
+                            ttnn.deallocate(zb_)
+                        if ms_ is not None:
+                            ttnn.deallocate(ms_)
+                        return tuple(biases_) if len(biases_) > 1 else biases_[0]
+
+                    b_out = ops.checkpoint_segment(_run_biases, z)
+                    biases_ = list(b_out) if len(g) > 1 else [b_out]
+                    low_ = None
+                    for j_idx, bi in enumerate(g):
+                        bias_ = biases_.pop(0)
+                        carry_ = CARRY_LOW and (j_idx + 1 < len(g))
+                        s_next = self.blocks[bi](
+                            s, None, cond, mask, bias_mask, res_mask,
+                            cn=cn, bias=bias_, low=low_, carry=carry_,
+                        )
+                        s_next, low_ = s_next if carry_ else (s_next, None)
+                        ttnn.deallocate(bias_)
+                        ttnn.deallocate(s)
+                        s = s_next
                     if low_ is not None:
                         ttnn.deallocate(low_)
-                    if ms_ is not None:
-                        ttnn.deallocate(ms_)
-                    return s_cur
+                    if pu is not None:
+                        def _run_pu(s_in, z_in, *, _pu=pu):
+                            z_next, zb_next = _pu.run(s_in, z_in, mask, pair_mask, pair_mask_c, pb=None, xs=None)
+                            if zb_next is not z_next:
+                                ttnn.deallocate(zb_next)
+                            return z_next
 
-                out_g = ops.checkpoint_segment(_run_group, s, z, cond, cn)
-                if pu is not None:
-                    s, z = out_g
-                else:
-                    s = out_g
+                        z_next = ops.checkpoint_segment(_run_pu, s, z)
+                        ttnn.deallocate(z)
+                        z = z_next
                 self._ran = (self._ran[0], self._ran[1] + len(g))
             self._ran = (self._ran[0] + 1, self._ran[1])
             return s, z
