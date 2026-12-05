@@ -85,6 +85,7 @@ STATS: dict[str, int] = {
     "bw_dx_override": 0,
     "bw_dw_override": 0,
     "bfp8_pair_lofi": 0,
+    "dw_mixed_bfp8_fixed": 0,
 }
 
 
@@ -742,10 +743,22 @@ def _make_trimul_multiply_hook(orig_multiply):
         p_b = T.gp_off("p_b", slice_c)
         g_b = T.gp_off("g_b", slice_c)
 
-        # Check `#29 trimul-v2` fused `trimul_back_ln` eligibility (taped single-chunk DRAM)
+        # Check `#29 trimul-v2` fused `trimul_back_ln` eligibility (taped single-chunk DRAM).
+        # During `ckpt=pair` initial forward (`taping and not ag.is_grad_enabled()`), prefer
+        # `#22`'s BFP8 `trimul_move_back_ln` when `out_norm` weights are already `[..., 32, C]`
+        # rows; otherwise keep `#29`'s `trimul_back_ln` (which also handles 1D `[C]` weights).
+        need_grad = taping and ag.is_grad_enabled()
+        can_untaped_move_back_ln = bool(
+            not need_grad
+            and pol.trimul_bmm != "off"
+            and pol.trimul_move_back_ln_untaped
+            and single_chunk
+            and _direct_ln_row_ok(self.out_norm_weight, self.out_norm_bias, slice_c)
+        )
         use_back_ln = bool(
             taping
             and single_chunk
+            and not can_untaped_move_back_ln
             and TF.FUSED
             and TF.FUSED_BACK_LN
             and self.out_norm_weight is not None
@@ -1243,9 +1256,22 @@ def _make_autograd_hooks(orig_dx, orig_dw, orig_mm, orig_pmm_or):
 
     def _hooked_matmul(a, b, **kw):
         pol = _ACTIVE_POLICY
+        tmp = []
         if pol is not None and not _has_fp32(a, b):
             ta = bool(kw.get("transpose_a", False))
             tb = bool(kw.get("transpose_b", False))
+            # Work around `autograd._matmul` setting `core_grid` BEFORE its mixed `{bfp8, bf16}`
+            # cast, which caused `_dw_2d_plan` to decline `DW_2D` (`+545 ms/step` on `pair_wa` and
+            # lost `DW_2D` on `PairTransition` w2 under `mlp_act`). Pre-casting to same-dtype
+            # `bfloat8_b` lets `_mm_layout.plan` serve `DW_2D` on the first try.
+            if ta and not tb and kw.get("dtype") == ttnn.float32 and {a.dtype, b.dtype} == {ttnn.bfloat8_b, ttnn.bfloat16}:
+                if a.dtype != ttnn.bfloat8_b:
+                    a = ttnn.typecast(a, ttnn.bfloat8_b)
+                    tmp.append(a)
+                if b.dtype != ttnn.bfloat8_b:
+                    b = ttnn.typecast(b, ttnn.bfloat8_b)
+                    tmp.append(b)
+                STATS["dw_mixed_bfp8_fixed"] += 1
             # dW = X^T @ G -> fp32 (including DW_2D and _split_k)
             if ta and not tb and kw.get("dtype") == ttnn.float32 and (
                 pol.bwd_dw_fidelity != pol.trunk_fidelity
@@ -1277,7 +1303,11 @@ def _make_autograd_hooks(orig_dx, orig_dw, orig_mm, orig_pmm_or):
                 if new_cfg is not cfg:
                     STATS["bw_dx_override"] += 1
                     kw = {**kw, "compute_kernel_config": new_cfg}
-        return orig_mm(a, b, **kw)
+        try:
+            return orig_mm(a, b, **kw)
+        finally:
+            for t in tmp:
+                ttnn.deallocate(t)
 
     def _hooked_pair_mm_or(a, b, tb, fallback, cfg):
         pol = _ACTIVE_POLICY
@@ -1314,6 +1344,7 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             return prev
 
         if not _ORIGINALS:
+            from .. import taped_ttnn as TT
             from .. import tenstorrent as T
             from . import pair_transition as PT
             from . import trunk as TR
@@ -1326,6 +1357,7 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             _ORIGINALS["ag_dx"] = ag._mmvjp_dx
             _ORIGINALS["ag_dw"] = ag._mmvjp_dw
             _ORIGINALS["ag_mm"] = ag._matmul
+            _ORIGINALS["tt_mm"] = TT._matmul
             _ORIGINALS["ag_pmm_or"] = ag._pair_mm_or
 
             T.TriangleMultiplication._multiply = _make_trimul_multiply_hook(_ORIGINALS["trimul_multiply"])
@@ -1339,6 +1371,7 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             ag._mmvjp_dx = h_dx
             ag._mmvjp_dw = h_dw
             ag._matmul = h_mm
+            TT._matmul = h_mm
             ag._pair_mm_or = h_pmm
 
         _ACTIVE_POLICY = policy
@@ -1348,6 +1381,7 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
 def _uninstall_locked() -> None:
     if not _ORIGINALS:
         return
+    from .. import taped_ttnn as TT
     from .. import tenstorrent as T
     from . import pair_transition as PT
     from . import trunk as TR
@@ -1360,6 +1394,7 @@ def _uninstall_locked() -> None:
     ag._mmvjp_dx = _ORIGINALS["ag_dx"]
     ag._mmvjp_dw = _ORIGINALS["ag_dw"]
     ag._matmul = _ORIGINALS["ag_mm"]
+    TT._matmul = _ORIGINALS["tt_mm"]
     ag._pair_mm_or = _ORIGINALS["ag_pmm_or"]
     _ORIGINALS.clear()
 

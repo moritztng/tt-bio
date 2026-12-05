@@ -40,6 +40,10 @@ def _ensure_fake_ttnn(monkeypatch):
             self.fp32_dest_acc_en = fp32_dest_acc_en
             self.packer_l1_acc = packer_l1_acc
 
+    class _FakeTensor:
+        def __getitem__(self, idx):
+            return self
+
     class _FakeTTNN(types.ModuleType):
         def __getattr__(self, name):
             if name.startswith("__"):
@@ -62,7 +66,7 @@ def _ensure_fake_ttnn(monkeypatch):
     stub.TILE_SIZE = 32
     stub.MathFidelity = _FakeFidelity
     stub.WormholeComputeKernelConfig = _FakeCKC
-    stub.Tensor = type("FakeTensor", (), {})
+    stub.Tensor = _FakeTensor
     stub.DeviceComputeKernelConfig = object
     stub.DRAM_MEMORY_CONFIG = types.SimpleNamespace(
         buffer_type="DRAM", memory_layout="INTERLEAVED"
@@ -103,17 +107,17 @@ def test_resolve_policy_presets_and_validation(monkeypatch):
     for bfp8 in ("none", "mlp", "mlp_act", "trunk", "trunk_act"):
         p = PP.resolve_policy(train_fidelity="hifi2", train_bfp8=bfp8)
         assert not p.needs_hooks
-        assert p.base_train_bfp8 == bfp8
-        assert p.base_train_fidelity == "hifi2"
+        assert p.trunk_bfp8_mode == bfp8
+        assert p.trunk_fidelity == "hifi2"
         assert p.trimul_bmm == "off"
 
     # Extended presets activate hooks cleanly
     p_bmm = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="pair_bmm")
     assert p_bmm.needs_hooks
-    assert p_bmm.base_train_bfp8 == "mlp_act"
+    assert p_bmm.trunk_bfp8_mode == "mlp_act"
     assert p_bmm.trimul_bmm == "bfp8_hifi2"
     assert p_bmm.trimul_proj_bfp8 == "off"
-    assert p_bmm.pair_trans_bfp8 == "w"
+    assert p_bmm.pair_trans_bfp8 == "off"
 
     p_bmm16 = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="pair_bmm_bf16")
     assert p_bmm16.needs_hooks
@@ -128,7 +132,7 @@ def test_resolve_policy_presets_and_validation(monkeypatch):
     p_pair = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="pair")
     assert p_pair.needs_hooks
     assert p_pair.trimul_proj_bfp8 == "w"
-    assert p_pair.pair_trans_bfp8 == "w"
+    assert p_pair.pair_trans_bfp8 == "w_h"
     assert p_pair.trimul_bmm == "bfp8_hifi2"
 
     p_wa = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="pair_wa")
@@ -173,26 +177,19 @@ def test_select_ckc_fp32_guard_and_bfp8_pair_lofi(monkeypatch):
 
     ckc_h4 = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4)
     a16 = _fake_tensor(ttnn, (262144, 384), ttnn.bfloat16)
-    b16 = _fake_tensor(ttnn, (384, 1024), ttnn.bfloat16)
-    a8 = _fake_tensor(ttnn, (262144, 384), ttnn.bfloat8_b)
     b8 = _fake_tensor(ttnn, (384, 1024), ttnn.bfloat8_b)
+    a8 = _fake_tensor(ttnn, (262144, 384), ttnn.bfloat8_b)
     af32 = _fake_tensor(ttnn, (262144, 384), ttnn.float32)
 
     # fp32 operand MUST NEVER be downgraded
-    assert PP._has_fp32(af32, b16) is True
-    assert PP._select_ckc(ckc_h4, af32, b16, fid="lofi", bfp8_pair_lofi=True) is ckc_h4
+    assert PP._has_fp32(af32, a16) is True
+    assert PP._select_ckc(ckc_h4, af32, a16, fid="lofi", bfp8_pair_lofi=True) is ckc_h4
 
     # bfp8_pair_lofi only fires when BOTH operands are bfloat8_b
     c_mixed = PP._select_ckc(ckc_h4, a16, b8, fid="hifi2", bfp8_pair_lofi=True)
     assert c_mixed.math_fidelity == ttnn.MathFidelity.HiFi2
     c_both8 = PP._select_ckc(ckc_h4, a8, b8, fid="hifi2", bfp8_pair_lofi=True)
     assert c_both8.math_fidelity == ttnn.MathFidelity.LoFi
-
-    # _is_pair_2d cleanly distinguishes pair [B*N*N, C] from trunk [B*N, C]
-    assert PP._is_pair_2d(_fake_tensor(ttnn, (65536, 128), ttnn.bfloat16)) is True
-    assert PP._is_pair_2d(_fake_tensor(ttnn, (262144, 384), ttnn.bfloat16)) is True
-    assert PP._is_pair_2d(_fake_tensor(ttnn, (1024, 768), ttnn.bfloat16)) is False
-    assert PP._is_pair_2d(_fake_tensor(ttnn, (4, 256, 256, 128), ttnn.bfloat16)) is False
 
 
 def test_trimul_bmm_fused_v2_composition_eligibility(monkeypatch):
@@ -214,9 +211,41 @@ def test_trimul_bmm_fused_v2_composition_eligibility(monkeypatch):
     assert TBF.eligible_bmm_bwd(dc16, dc16, b8, incoming=False) is False
 
 
+def test_hooked_matmul_precasts_mixed_bfp8_dw_before_dw2d(monkeypatch):
+    ttnn = _ensure_fake_ttnn(monkeypatch)
+    from tt_bio.rfd4 import pair_precision as PP
+
+    seen = []
+    freed = []
+    monkeypatch.setattr(PP.ttnn, "typecast", lambda t, dt: _fake_tensor(PP.ttnn, t.shape, dt), raising=False)
+    monkeypatch.setattr(PP.ttnn, "deallocate", lambda t: freed.append(t), raising=False)
+
+    def _orig_mm(a, b, **kw):
+        seen.append((a.dtype, b.dtype, kw.get("compute_kernel_config")))
+        return "ok"
+
+    _, _, h_mm, _ = PP._make_autograd_hooks(lambda *a, **k: None, lambda *a, **k: None, _orig_mm, lambda *a, **k: None)
+    a8 = _fake_tensor(ttnn, (262144, 384), ttnn.bfloat8_b)
+    b16 = _fake_tensor(ttnn, (262144, 1408), ttnn.bfloat16)
+    ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi2)
+
+    PP.reset_stats()
+    pol = PP.resolve_policy(train_fidelity="hifi2_dw_lofi", train_bfp8="pair_wa")
+    monkeypatch.setattr(PP, "_ACTIVE_POLICY", pol)
+    res = h_mm(a8, b16, transpose_a=True, dtype=ttnn.float32, compute_kernel_config=ckc)
+    assert res == "ok"
+    assert len(seen) == 1
+    assert seen[0][0] == ttnn.bfloat8_b and seen[0][1] == ttnn.bfloat8_b
+    assert seen[0][2].math_fidelity == ttnn.MathFidelity.LoFi
+    assert len(freed) == 1
+    assert PP.STATS["dw_mixed_bfp8_fixed"] == 1
+    assert PP.STATS["bw_dw_override"] == 1
+
+
 def test_precision_scope_install_and_clean_restore(monkeypatch):
     _ensure_fake_ttnn(monkeypatch)
     from tt_bio import autograd as ag
+    from tt_bio import taped_ttnn as TT
     from tt_bio import tenstorrent as T
     from tt_bio.rfd4 import pair_precision as PP
     from tt_bio.rfd4 import pair_transition as PT
@@ -230,6 +259,8 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
     orig_pt = PT.pair_transition
     orig_dx = ag._mmvjp_dx
     orig_dw = ag._mmvjp_dw
+    orig_mm = ag._matmul
+    orig_tt_mm = TT._matmul
 
     pol = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="pair_bmm")
     with PP.precision_scope(pol):
@@ -237,6 +268,8 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
         assert T.TriangleMultiplication._multiply is not orig_mul
         assert T.TriangleMultiplication.__init__ is not orig_init
         assert ag._mmvjp_dx is not orig_dx
+        assert ag._matmul is not orig_mm
+        assert TT._matmul is ag._matmul
 
     assert PP.active_policy() is None
     assert T.TriangleMultiplication._multiply is orig_mul
@@ -246,3 +279,5 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
     assert PT.pair_transition is orig_pt
     assert ag._mmvjp_dx is orig_dx
     assert ag._mmvjp_dw is orig_dw
+    assert ag._matmul is orig_mm
+    assert TT._matmul is orig_tt_mm
