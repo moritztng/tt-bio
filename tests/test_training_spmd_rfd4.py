@@ -3142,18 +3142,27 @@ def test_rfd4_micro_bs_and_grad_checkpoint_plumbing():
 
 
 def test_parse_grad_checkpoint_selective():
-    """Verify _parse_grad_checkpoint supports auto/on/off and selective integer K."""
+    """Verify _parse_grad_checkpoint supports auto/on/off, pair/pair:K, and selective integer K."""
     import pytest
     from tt_bio.train.rfd4_run import _parse_grad_checkpoint
 
     assert _parse_grad_checkpoint("auto") is None
     assert _parse_grad_checkpoint("on") is True
     assert _parse_grad_checkpoint("off") is False
+    assert _parse_grad_checkpoint("pair") == "pair"
+    assert _parse_grad_checkpoint("PAIR") == "pair"
+    assert _parse_grad_checkpoint("pair:0") == "pair:0"
+    assert _parse_grad_checkpoint("pair:4") == "pair:4"
+    assert _parse_grad_checkpoint("PAIR:2") == "pair:2"
     assert _parse_grad_checkpoint("0") == 0
     assert _parse_grad_checkpoint("4") == 4
     assert _parse_grad_checkpoint(3) == 3
     with pytest.raises(SystemExit):
         _parse_grad_checkpoint("-1")
+    with pytest.raises(SystemExit):
+        _parse_grad_checkpoint("pair:-1")
+    with pytest.raises(SystemExit):
+        _parse_grad_checkpoint("pair:bogus")
     with pytest.raises(SystemExit):
         _parse_grad_checkpoint("bogus")
 
