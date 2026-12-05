@@ -191,7 +191,7 @@ class _SeqLinMixin:
         return super()._lin(x, w, bias=bias, dtype=dtype, **kw)
 
 
-class AdaptiveNorm(_SeqLinMixin, Module):
+class AdaptiveNorm(Module):
     """`AdaptiveLayerNorm`: norm(x) * sigmoid(W_g norm_c(c) + b_g) + W_b norm_c(c), then mask.
 
     `self.norm` has no elementwise weight; `norm_cond` does, and it is folded into both
@@ -313,7 +313,7 @@ class AdaptiveNorm(_SeqLinMixin, Module):
         return _mul_mask(out, mask)
 
 
-class AdaptiveScale(_SeqLinMixin, Module):
+class AdaptiveScale(Module):
     """`AdaptiveOutputScale`: x * sigmoid(W c + b) * mask. The bias trains to -2, so this gates
     a freshly initialised block almost shut; at inference it is an ordinary per-channel gate. The
     sigmoid runs in the matmul's epilogue."""
@@ -430,7 +430,7 @@ def pair_biases(zb, w, mask_scaled, ckc, dtype):
     return out
 
 
-class PairBiasAttention(_SeqLinMixin, Module):
+class PairBiasAttention(Module):
     """`PairBiasAttention`: RMSNorm, packed QKV with bias, optional QK norm over the packed head
     axis, pair-bias from RMSNorm(z), sigmoid gate, output projection.
 

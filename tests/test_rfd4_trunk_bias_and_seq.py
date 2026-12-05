@@ -413,56 +413,61 @@ def test_device_opm_and_adaln_packed_standalone_parity():
 def test_device_seq_linear_taped_parity_and_zero_leak():
     dev = _get_device()
     ttnn = TBF.ttnn
-    from tt_bio import autograd as ag, ops, tenstorrent as TT
+    from tt_bio import autograd as ag, tenstorrent as TT
 
-    torch.manual_seed(3)
-    B, N, K, C = 4, 256, 768, 768
-    x = torch.randn(B, N, K, dtype=torch.bfloat16)
-    w = (torch.randn(K, C, dtype=torch.float32) * (1.0 / math.sqrt(K))).to(torch.bfloat16)
-    b = torch.randn(C, dtype=torch.bfloat16)
-    gy = torch.randn(B, N, C, dtype=torch.bfloat16)
+    for K, C, xdt, wdt in (
+        (768, 6144, ttnn.bfloat16, ttnn.bfloat16),
+        (3072, 768, ttnn.bfloat16, ttnn.bfloat16),
+        (3072, 768, ttnn.bfloat8_b, ttnn.bfloat8_b),
+    ):
+        torch.manual_seed(3)
+        B, N = 4, 256
+        x = torch.randn(B, N, K, dtype=torch.bfloat16)
+        w = (torch.randn(K, C, dtype=torch.float32) * (1.0 / math.sqrt(K))).to(torch.bfloat16)
+        gy = torch.randn(B, N, C, dtype=torch.bfloat16)
 
-    x64 = x.double().detach().requires_grad_(True)
-    w64 = w.double().detach().requires_grad_(True)
-    b64 = b.double().detach().requires_grad_(True)
-    y_ref = x64 @ w64 + b64
-    (y_ref * gy.double()).sum().backward()
+        x64 = x.double().detach().requires_grad_(True)
+        w64 = w.double().detach().requires_grad_(True)
+        y_ref = x64 @ w64
+        (y_ref * gy.double()).sum().backward()
 
-    tx_v = _up(x, dev, dtype=ttnn.bfloat16)
-    tw_v = _up(w, dev, dtype=ttnn.bfloat16)
-    tb_v = _up(b, dev, dtype=ttnn.bfloat16)
-    tgy_v = _up(gy, dev, dtype=ttnn.bfloat16)
+        tx_v = _up(x, dev, dtype=xdt)
+        tw_v = _up(w, dev, dtype=wdt)
+        tgy_v = _up(gy, dev, dtype=ttnn.bfloat16)
 
-    with ag.tape():
-        tx = ag.Tensor(tx_v, requires_grad=True)
-        tw = ag.Tensor(tw_v, requires_grad=True)
-        tb = ag.Tensor(tb_v, requires_grad=True)
-        y = TBF.seq_linear(tx, tw, bias=tb, dtype=ttnn.bfloat16)
-        assert y is not None
-        y_h = TT.download(y.value)
-        ag.backward([y], [tgy_v])
-        dx_h = TT.download(tx.grad)
-        dw_h = TT.download(tw.grad)
-        db_h = TT.download(tb.grad)
+        with ag.tape():
+            tx = ag.Tensor(tx_v, requires_grad=True)
+            tw = ag.Tensor(tw_v, requires_grad=True)
+            y = TBF.seq_linear(tx, tw, dtype=ttnn.bfloat16)
+            assert y is not None
+            y_h = TT.download(y.value)
+            ag.backward([y], [tgy_v])
+            dx_h = TT.download(tx.grad)
+            dw_h = TT.download(tw.grad)
 
-    assert _cos(y_h, y_ref) > 0.9999
-    assert _cos(dx_h, x64.grad) > 0.9999
-    assert _cos(dw_h, w64.grad) > 0.9999
-    assert _cos(db_h, b64.grad) > 0.99999
-    assert not torch.isnan(dx_h).any()
-    assert not torch.isnan(dw_h).any()
-    assert not torch.isnan(db_h).any()
+        bar = 0.999 if xdt == ttnn.bfloat8_b else 0.9999
+        assert _cos(y_h, y_ref) > bar
+        assert _cos(dx_h, x64.grad) > bar
+        assert _cos(dw_h, w64.grad) > bar
+        assert not torch.isnan(dx_h).any()
+        assert not torch.isnan(dw_h).any()
 
-    # Steady-state 15-iter flat DRAM check (untaped fwd + taped fwd/bwd)
-    ttnn.synchronize_device(dev)
-    dram0 = _dram_bytes(dev)
-    for _ in range(15):
-        o = TBF.seq_linear(tx_v, tw_v, bias=tb_v, dtype=ttnn.bfloat16)
-        assert o is not None
-        ttnn.deallocate(o)
-    ttnn.synchronize_device(dev)
-    dram1 = _dram_bytes(dev)
-    assert dram1 == dram0, f"DRAM leak: {dram1 - dram0} B/bank"
+        # Steady-state 15-iter flat DRAM check on taped fwd+bwd
+        ttnn.synchronize_device(dev)
+        dram0 = _dram_bytes(dev)
+        for _ in range(15):
+            with ag.tape():
+                tx = ag.Tensor(tx_v, requires_grad=True)
+                tw = ag.Tensor(tw_v, requires_grad=True)
+                y = TBF.seq_linear(tx, tw, dtype=ttnn.bfloat16)
+                assert y is not None
+                ag.backward([y], [tgy_v])
+                ttnn.deallocate(y.value)
+                ttnn.deallocate(tx.grad)
+                ttnn.deallocate(tw.grad)
+        ttnn.synchronize_device(dev)
+        dram1 = _dram_bytes(dev)
+        assert dram1 == dram0, f"DRAM leak ({K}->{C}, {xdt}): {dram1 - dram0} B/bank"
 
-    for t in (tx_v, tw_v, tb_v, tgy_v):
-        ttnn.deallocate(t)
+        for t in (tx_v, tw_v, tgy_v):
+            ttnn.deallocate(t)
