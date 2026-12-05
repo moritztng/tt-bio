@@ -1471,14 +1471,17 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             if cond_reg is not None and all(ch.spec.extractor is None for ch in cond_reg._channels.values()):
                 cond_only_keys = frozenset({"padding_mask", *cond_reg.names})
             if live_bridge is not None:
-                def _fetch_live_step(s_idx: int, pool=None):
+                def _fetch_raws_step(s_idx: int):
                     opt_step = s_idx // a.serial_accum
-                    raws = [
+                    return [
                         live_bridge.next_raw(
                             step=opt_step, example_idx=(s_idx * host_world + host_rank) * world + r
                         )
                         for r in range(world)
                     ]
+
+                def _fetch_live_step(s_idx: int, pool=None):
+                    raws = _fetch_raws_step(s_idx)
                     if pool is not None and world > 1:
                         return list(
                             pool.map(
@@ -1526,7 +1529,9 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     if not _prefetch_submitted[0] and can_bg_live and (step + 1) < n_total_micro:
                         _prefetch_submitted[0] = True
                         spmd_prefetcher.submit_live(
-                            step + 1, lambda pool, s_idx=step + 1: _fetch_live_step(s_idx, pool=pool),
+                            step + 1,
+                            lambda pool, s_idx=step + 1: _fetch_live_step(s_idx, pool=pool),
+                            raws_fn=lambda s_idx=step + 1: _fetch_raws_step(s_idx),
                         )
             else:
                 batch_pool = [it[1] for it in batches]
@@ -2534,7 +2539,13 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             if use_dev_win_glue:
                 dev_win_glue = DeviceWinnerGlue(glue, factory_split, dev, tracer=spmd_tracer)
             if live_bridge is None or live_bridge.ae_encoder is None or getattr(live_bridge.ae_encoder, "backend", None) != "device":
-                spmd_prefetcher = SPMDPrefetcher(factory_split, res_pair=res_pair, cond_reg=cond_reg)
+                spmd_prefetcher = SPMDPrefetcher(
+                    factory_split,
+                    res_pair=res_pair,
+                    cond_reg=cond_reg,
+                    use_process=(world > 1),
+                    live_bridge=live_bridge,
+                )
                 # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
                 # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
                 if torch.get_num_threads() > 4:
@@ -2675,7 +2686,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     exit_code = 0
     try:
         for step in range(start, a.steps):
-            ttnn.synchronize_device(dev)
+            # Only drain at step == start (or when phase-timing); subsequent steps already
+            # finish with an end-of-step synchronize_device(dev), avoiding a redundant GIL-holding barrier.
+            if step == start or a.phase_timing or not a.resident:
+                ttnn.synchronize_device(dev)
             base = used()
             c0 = len(clk)
             t0 = time.time()
@@ -2755,13 +2769,15 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             m_step, depth_step=step, total_micro_steps=total_micro,
                         )
                         close_rec()
-                        ttnn.synchronize_device(dev)
+                        if a.phase_timing:
+                            ttnn.synchronize_device(dev)
                         _tf1 = time.time()
                         fwd_acc_s += _tf1 - _tf0
                         if m_idx == 0:
                             retained = used() - base
                         l_m, tm_m, rf_m, pr_l_m = real_loss_spmd(s_m, ctx_m)
-                        ttnn.synchronize_device(dev)
+                        if a.phase_timing:
+                            ttnn.synchronize_device(dev)
                         extra_mem = max(extra_mem, used())
                         losses_acc.append(float(l_m))
                         per_rank_losses_acc.extend(round(x, 6) for x in pr_l_m)
@@ -2791,7 +2807,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                                         dg_m[kg] = sg
                                     else:
                                         dg_m[kg] = gg
-                        ttnn.synchronize_device(dev)
+                        if a.phase_timing:
+                            ttnn.synchronize_device(dev)
                         bwd_acc_s += time.time() - _tf1
                     else:
                         s_m, z_m = one_example(m_step, True)
@@ -2825,7 +2842,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             # Clone trace-owned buffers so the next micro-step replay cannot overwrite them.
                             acc_dev_grads[k_g] = ttnn.clone(v_g) if k_g in free_skip_m else v_g
                     del s_m, z_m
-                ttnn.synchronize_device(dev)
+                if a.phase_timing:
+                    ttnn.synchronize_device(dev)
                 t1 = t0 + fwd_acc_s
                 t2 = t1 + bwd_acc_s
                 after_bwd = used()
@@ -2848,12 +2866,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             elif spmd_mesh_shape is not None and real:
                 s, z, ctx = real_example_spmd(step)
                 close_rec()
-                ttnn.synchronize_device(dev)
+                if a.phase_timing:
+                    ttnn.synchronize_device(dev)
                 t1 = time.time()
                 mark("heads_bwd")
                 retained = used() - base
                 loss, terms, ref, per_rank_losses = real_loss_spmd(s, ctx)
-                ttnn.synchronize_device(dev)
+                if a.phase_timing:
+                    ttnn.synchronize_device(dev)
                 extra_mem = used()
                 st = s
                 _up_w0 = int(ctx["rank_metas"][0]["winners"][0]) if len(ctx["rank_metas"][0].get("winners", ())) else -1
@@ -2950,7 +2970,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             gp.grad = None
                     if cond_grad_norms is not None:
                         extra["cond_grad_norms"] = cond_grad_norms
-                    ttnn.synchronize_device(dev)
+                    if a.phase_timing or spmd_opt is None:
+                        ttnn.synchronize_device(dev)
                     t2b = time.time()
                 else:
                     # 1-chip --resident + --host-ring: reduce host_glue_params (glue.* + cond.*)
@@ -3088,7 +3109,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     order = sorted(names)
                     hits = ax.sum_scalars([float(nm not in dead) for nm in order])
                     dead = {nm for nm, h in zip(order, hits) if h == 0.0}
-                ttnn.synchronize_device(dev)
+                if a.phase_timing or spmd_opt is None:
+                    ttnn.synchronize_device(dev)
                 t2c = time.time()
                 mark("rebuild")
                 if spmd_tracer is not None:
