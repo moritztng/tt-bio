@@ -452,13 +452,13 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
     ttnn.deallocate(nrm)
     inv = ttnn.reciprocal(clamped)
     ttnn.deallocate(clamped)
-    cur = ttnn.multiply(x, inv)
-    ttnn.deallocate(inv)
     if bf16_iter:
-        cur16 = ttnn.typecast(cur, ttnn.bfloat16)
-        ttnn.deallocate(cur)
-        cur = cur16
+        cur = ttnn.multiply(x, inv, dtype=ttnn.bfloat16)
+    else:
+        cur = ttnn.multiply(x, inv)
+    ttnn.deallocate(inv)
 
+    use_addalpha = hasattr(ttnn, "addalpha")
     for it in range(steps):
         if it < n_split2:
             xh, xl = _split2_bf16(cur)
@@ -470,8 +470,11 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
             ttnn.deallocate(gh)
             ttnn.deallocate(gl)
             ttnn.multiply(g, b, output_tensor=g)
-            ttnn.multiply(gg, c, output_tensor=gg)
-            ttnn.add(g, gg, output_tensor=g)
+            if use_addalpha:
+                ttnn.addalpha(g, gg, c, output_tensor=g)
+            else:
+                ttnn.multiply(gg, c, output_tensor=gg)
+                ttnn.add(g, gg, output_tensor=g)
             ttnn.deallocate(gg)
             ph, pl = _split2_bf16(g)
             ttnn.deallocate(g)
@@ -491,8 +494,11 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
                             dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             gg = ttnn.matmul(g, g, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             ttnn.multiply(g, b, output_tensor=g)
-            ttnn.multiply(gg, c, output_tensor=gg)
-            ttnn.add(g, gg, output_tensor=g)
+            if use_addalpha:
+                ttnn.addalpha(g, gg, c, output_tensor=g)
+            else:
+                ttnn.multiply(gg, c, output_tensor=gg)
+                ttnn.add(g, gg, output_tensor=g)
             ttnn.deallocate(gg)
             if tall:
                 px = ttnn.matmul(cur, g, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
@@ -500,9 +506,14 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
                 px = ttnn.matmul(g, cur, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             ttnn.deallocate(g)
 
-        ttnn.multiply(cur, a, output_tensor=cur)
-        ttnn.add(cur, px, output_tensor=cur)
-        ttnn.deallocate(px)
+        if use_addalpha:
+            ttnn.addalpha(px, cur, a, output_tensor=px)
+            ttnn.deallocate(cur)
+            cur = px
+        else:
+            ttnn.multiply(cur, a, output_tensor=cur)
+            ttnn.add(cur, px, output_tensor=cur)
+            ttnn.deallocate(px)
 
     if bf16_iter:
         out32 = ttnn.typecast(cur, f32)
