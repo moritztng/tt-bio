@@ -481,7 +481,14 @@ class ResidentPairBuilder:
         )
         self._embed_has_scalar = bool(self.scalar_meta)
         self._embed_n_u16 = len(self._embed_oh_specs) + int(self._embed_has_scalar)
-        self._embed_w_u32 = (self._embed_n_u16 + 1) // 2
+        # Use 1-byte packing (4 fields per uint32) whenever every index/state fits in uint8 (<=254),
+        # halving PCIe H2D bandwidth and host packing work (e.g. RFD4's 3 fields -> 1 uint32/elem).
+        max_oh_dim = max((d for _o, d in self._embed_oh_specs), default=0)
+        self._embed_pack_bytes = (
+            1 if (max_oh_dim <= 254 and self._n_scalar_states <= 255) else 2
+        )
+        fields_per_u32 = 4 // self._embed_pack_bytes
+        self._embed_w_u32 = (self._embed_n_u16 + fields_per_u32 - 1) // fields_per_u32
         self._can_pair_embed = bool(
             len(self._embed_oh_specs) <= 8
             and len(self._scalar_bin_slots) <= 16
@@ -684,22 +691,94 @@ class ResidentPairBuilder:
             )
 
     def _pack_u32_fields(self, u16_fields: list[torch.Tensor], world: int, total_elems: int) -> torch.Tensor:
-        """Pack list of ``[world, total_elems]`` int32 (<32768) fields into ``[world, total_elems//32, 32*w_u32]`` int32."""
+        """Pack list of ``[world, total_elems]`` int32 fields into ``[world, total_elems//32, 32*w_u32]`` int32.
+
+        Uses 4x uint8 per uint32 when ``self._embed_pack_bytes == 1`` (default for RFD4 -> w_u32=1),
+        or 2x uint16 per uint32 when ``self._embed_pack_bytes == 2``.
+        """
         w_u32 = self._embed_w_u32
+        pb = self._embed_pack_bytes
         n_f = len(u16_fields)
         words = []
-        for wi in range(w_u32):
-            lo = u16_fields[2 * wi]
-            if 2 * wi + 1 < n_f:
-                hi = u16_fields[2 * wi + 1]
-                w = lo.bitwise_or(hi.bitwise_left_shift(16))
-            else:
-                w = lo
-            words.append(w)
+        if pb == 1:
+            for wi in range(w_u32):
+                b0 = 4 * wi
+                w = u16_fields[b0]
+                if b0 + 1 < n_f:
+                    w = w.bitwise_or(u16_fields[b0 + 1].bitwise_left_shift(8))
+                if b0 + 2 < n_f:
+                    w = w.bitwise_or(u16_fields[b0 + 2].bitwise_left_shift(16))
+                if b0 + 3 < n_f:
+                    w = w.bitwise_or(u16_fields[b0 + 3].bitwise_left_shift(24))
+                words.append(w)
+        else:
+            for wi in range(w_u32):
+                lo = u16_fields[2 * wi]
+                if 2 * wi + 1 < n_f:
+                    hi = u16_fields[2 * wi + 1]
+                    w = lo.bitwise_or(hi.bitwise_left_shift(16))
+                else:
+                    w = lo
+                words.append(w)
         total_trs = total_elems // 32
         if w_u32 == 1:
             return words[0].reshape(world, total_trs, 32).contiguous()
         return torch.stack(words, dim=-1).reshape(world, total_trs, 32 * w_u32).contiguous()
+
+    def _pack_u32_from_pair_stacked(self, pair_stacked: dict, encs: list[EncodedPair]) -> torch.Tensor:
+        """Fast packer directly from pre-stacked ``pair_stacked`` (skips 32-rank ``torch.cat``)."""
+        world = len(encs)
+        k, n = encs[0].k, encs[0].n
+        nn2 = n * n
+        total_elems = k * nn2
+        dedup_all = bool(pair_stacked.get("dedup_all", False))
+        bins_full = pair_stacked["bins"].reshape(world, k, nn2)
+
+        large_list: list[torch.Tensor] = []
+        small_list: list[torch.Tensor] = []
+        for kind, t in pair_stacked["onehot"]:
+            t_shp = t.reshape(world, 1 if (dedup_all and k > 1) else k, nn2)
+            if kind == "large":
+                large_list.append(t_shp)
+            else:
+                small_list.append(t_shp)
+
+        raw_sc = None
+        if self.misc_w > 0 and pair_stacked.get("scalar") is not None:
+            sc_t = pair_stacked["scalar"].reshape(world, 1 if (dedup_all and k > 1) else k, nn2)
+            if self._fuse_small_oh:
+                stride = self._n_scalar_states
+                raw_sc = torch.remainder(sc_t, stride)
+                for _fc, cols, _moff in self.small_oh:
+                    rad = len(cols) + 1
+                    small_list.append(torch.remainder(torch.div(sc_t, stride, rounding_mode="floor"), rad))
+                    stride *= rad
+            else:
+                raw_sc = sc_t
+
+        const_fields = [*large_list, *small_list]
+        if self._embed_has_scalar and raw_sc is not None:
+            const_fields.append(raw_sc)
+
+        # Fast path: single uint32 word (pack_bytes=1, <=3 const fields -> 1..4 total fields).
+        # Compute constant bitfield on [world, 1, nn2] when dedup_all=True (4x fewer ops!),
+        # then broadcast-OR with bins_full [world, k, nn2] in a single allocation.
+        if self._embed_pack_bytes == 1 and self._embed_w_u32 == 1 and len(const_fields) <= 3:
+            if not const_fields:
+                return bins_full.reshape(world, total_elems // 32, 32).contiguous()
+            c_acc = const_fields[0].bitwise_left_shift(8)
+            if len(const_fields) >= 2:
+                c_acc = c_acc.bitwise_or(const_fields[1].bitwise_left_shift(16))
+            if len(const_fields) >= 3:
+                c_acc = c_acc.bitwise_or(const_fields[2].bitwise_left_shift(24))
+            return bins_full.bitwise_or(c_acc).reshape(world, total_elems // 32, 32).contiguous()
+
+        u16_fields = [bins_full.reshape(world, total_elems)]
+        for cf in const_fields:
+            if cf.shape[1] == 1 and k > 1:
+                cf = cf.expand(world, k, nn2)
+            u16_fields.append(cf.reshape(world, total_elems))
+        return self._pack_u32_fields(u16_fields, world, total_elems)
 
     def _pack_u32_from_encs(self, encs: list[EncodedPair]) -> torch.Tensor:
         """Build ``packed_u32_full`` from a list of per-rank ``EncodedPair`` objects (fallback if not pre-packed)."""
@@ -1635,7 +1714,10 @@ class ResidentPairBuilder:
                 ):
                     packed_u32 = None if pair_stacked is None else pair_stacked.get("packed_u32_full")
                     if packed_u32 is None:
-                        packed_u32 = self._pack_u32_from_encs(encs)
+                        if pair_stacked is not None and "bins" in pair_stacked and "onehot" in pair_stacked:
+                            packed_u32 = self._pack_u32_from_pair_stacked(pair_stacked, encs)
+                        else:
+                            packed_u32 = self._pack_u32_from_encs(encs)
                     packed_tt = put_sharded(
                         packed_u32, self.device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
                     )
@@ -1647,6 +1729,7 @@ class ResidentPairBuilder:
                         misc_off=self.misc_off,
                         bin_slots=self._scalar_bin_slots,
                         tern_slot=self._scalar_tern_slot,
+                        pack_bytes=self._embed_pack_bytes,
                     )
                     ttnn.deallocate(packed_tt)
                     cache = _PairStepCache(k, n, False, None, F_all, None, ws_parts, owns_ws=False)

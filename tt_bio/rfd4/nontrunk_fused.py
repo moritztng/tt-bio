@@ -532,27 +532,35 @@ def pair_embed_pack(
     misc_off: int = 0,
     bin_slots: Sequence[int] = (),
     tern_slot: int | None = None,
+    pack_bytes: int = 2,
 ):
     """Decode compact ``[1, total_trs, 32 * w_u32]`` uint32 ROW_MAJOR indices into ``[1, total_trs*32, k_pack]`` bf16 TILE.
 
+    ``pack_bytes=1`` packs 4 uint8 fields per uint32; ``pack_bytes=2`` packs 2 uint16 fields per uint32.
     ``oh_specs`` is a list of ``(col_offset, dim)`` for each one-hot field (in the exact order
-    their uint16 indices appear in each element's packed record). If ``has_scalar`` is True,
-    the uint16 immediately after ``len(oh_specs)`` holds the packed binary+ternary bitfield.
+    their indices appear in each element's packed record). If ``has_scalar`` is True,
+    the field immediately after ``len(oh_specs)`` holds the packed binary+ternary bitfield.
     """
     dev = packed_idx.device()
     if not _is_real_device(dev):
         raise RuntimeError("pair_embed_pack requires a real ttnn device")
+    if pack_bytes not in (1, 2):
+        raise ValueError(f"pair_embed_pack pack_bytes must be 1 or 2, got {pack_bytes}")
     shape = tuple(int(d) for d in packed_idx.shape)
     total_trs = int(shape[-2])
     row_u32 = int(shape[-1])
     if row_u32 % _TILE != 0:
         raise ValueError(f"packed_idx last dim must be multiple of 32, got {shape}")
     w_u32 = row_u32 // _TILE
-    w_u16 = w_u32 * 2
+    fields_per_u32 = 4 // pack_bytes
+    w_fields = w_u32 * fields_per_u32
     n_oh = len(oh_specs)
     n_bin = len(bin_slots)
-    if n_oh > _MAX_OH or n_bin > _MAX_BIN or (n_oh + int(has_scalar)) > w_u16 or k_pack % _TILE != 0:
-        raise ValueError(f"pair_embed_pack unsupported descriptor: n_oh={n_oh}, n_bin={n_bin}, w_u16={w_u16}, k_pack={k_pack}")
+    if n_oh > _MAX_OH or n_bin > _MAX_BIN or (n_oh + int(has_scalar)) > w_fields or k_pack % _TILE != 0:
+        raise ValueError(
+            f"pair_embed_pack unsupported descriptor: n_oh={n_oh}, n_bin={n_bin}, "
+            f"w_fields={w_fields}, pack_bytes={pack_bytes}, k_pack={k_pack}"
+        )
 
     Wt = k_pack // _TILE
     out = _empty_like_dev((1, total_trs * _TILE, k_pack), ttnn.bfloat16, dev)
@@ -562,20 +570,20 @@ def pair_embed_pack(
     tern_val = 0xFFFF if tern_slot is None else int(tern_slot)
     oh_key = tuple((int(o), int(d)) for o, d in oh_specs)
     bin_key = tuple(int(s) for s in bin_slots)
-    key = (_dev_key(dev), total_trs, Wt, w_u16, oh_key, int(has_scalar), int(misc_off), bin_key, tern_val)
+    key = (_dev_key(dev), total_trs, Wt, w_fields, pack_bytes, oh_key, int(has_scalar), int(misc_off), bin_key, tern_val)
     prog = _CACHE_PAIR_EMBED.get(key)
     if prog is None:
         splits = _linear_core_split(total_trs, n_cores)
         rd_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
         wr_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
 
-        page_bytes = _TILE * w_u16 * 2
+        page_bytes = _TILE * w_fields * pack_bytes
         cbs = [
             _cb(0, 2, ttnn.uint32, crs, page_size=page_bytes),  # cb_idx (2 pages)
             _cb(16, 2 * Wt, ttnn.bfloat16, crs),                # cb_out (double-buffered Wt bf16 tiles)
         ]
 
-        rd_ct = [Wt, w_u16, n_oh, int(has_scalar), int(misc_off), n_bin, tern_val]
+        rd_ct = [Wt, w_fields, n_oh, int(has_scalar), int(misc_off), n_bin, tern_val, int(pack_bytes)]
         for k in range(_MAX_OH):
             if k < n_oh:
                 rd_ct.extend([int(oh_specs[k][0]), int(oh_specs[k][1])])
@@ -818,10 +826,16 @@ def sum_dim1_batch3d_f32(x):
 def heads_fm_seq_loss_grad(ca_raw, ll_raw, packed_all, seq_raw=None):
     """Single-op exact IEEE-754 fp32 ``bb_ca`` + ``local_latents`` + optional ``sequence`` loss & seeds.
 
-    ``packed_all`` has shape ``[B, N, 32]`` fp32 TILE_LAYOUT with columns:
-      0..2: dx_ca, 3..10: dx_ll, 11..13: (omt, alpha, gscale)_ca,
-      14..16: (omt, alpha, gscale)_ll, 17..19: (tgt, scale_loss, scale_grad)_seq.
+    ``packed_all`` has shape ``[B, N, 64]`` fp32 TILE_LAYOUT (2 tiles wide):
+      Tile 0 (cols 0..31):
+        0..D_ca-1: dx_ca (D_ca <= 32, typically 3)
+        3..5     : (omt, alpha, gscale)_ca
+        6..8     : (omt, alpha, gscale)_ll
+        9..11    : (tgt, scale_loss, scale_grad)_seq
+      Tile 1 (cols 32..63):
+        0..D_ll-1: dx_ll (1 <= D_ll <= 32)
 
+    Supports arbitrary ``1 <= C_seq <= 512`` across ``SEQ_WT = ceil(C_seq / 32)`` tiles.
     Returns ``(loss_packed, d_ca, d_ll, d_seq_or_None)`` where ``loss_packed`` has
     shape ``[B, (2 + do_seq) * N, 1]`` fp32 TILE_LAYOUT.
     """
@@ -830,17 +844,20 @@ def heads_fm_seq_loss_grad(ca_raw, ll_raw, packed_all, seq_raw=None):
         raise RuntimeError("heads_fm_seq_loss_grad requires a real ttnn device")
     B, N, d_ca = (int(d) for d in ca_raw.shape)
     d_ll = int(ll_raw.shape[-1])
-    if d_ca != 3 or d_ll != 8 or N % _TILE != 0:
+    if d_ca <= 0 or d_ca > 3 or d_ll <= 0 or d_ll > _TILE or N % _TILE != 0:
         raise ValueError(f"heads_fm_seq_loss_grad unsupported shapes ca={ca_raw.shape} ll={ll_raw.shape}")
+    if int(packed_all.shape[-1]) != 64:
+        raise ValueError(f"heads_fm_seq_loss_grad expects packed_all [B, N, 64], got {packed_all.shape}")
     do_seq = 1 if seq_raw is not None else 0
     c_seq = int(seq_raw.shape[-1]) if do_seq else 0
-    if do_seq and (c_seq <= 0 or c_seq > _TILE):
+    seq_wt = (c_seq + _TILE - 1) // _TILE if do_seq else 1
+    if do_seq and (c_seq <= 0 or seq_wt > 16):
         raise ValueError(f"heads_fm_seq_loss_grad unsupported seq classes {c_seq}")
 
     Nt = N // _TILE
     total_trs = B * Nt
-    d_ca_out = _empty_like_dev((B, N, 3), ttnn.float32, dev)
-    d_ll_out = _empty_like_dev((B, N, 8), ttnn.float32, dev)
+    d_ca_out = _empty_like_dev((B, N, d_ca), ttnn.float32, dev)
+    d_ll_out = _empty_like_dev((B, N, d_ll), ttnn.float32, dev)
     d_seq_out = _empty_like_dev((B, N, c_seq), ttnn.float32, dev) if do_seq else _empty_like_dev((1, _TILE, _TILE), ttnn.float32, dev)
     seq_in = seq_raw if do_seq else ca_raw
     loss_out = _empty_like_dev((B, (2 + do_seq) * N, 1), ttnn.float32, dev)
@@ -848,29 +865,30 @@ def heads_fm_seq_loss_grad(ca_raw, ll_raw, packed_all, seq_raw=None):
     crs, coords = _grid_coords(dev)
     n_cores = len(coords)
 
-    key = (_dev_key(dev), B, Nt, do_seq, c_seq)
+    key = (_dev_key(dev), B, Nt, do_seq, c_seq, d_ca, d_ll, seq_wt)
     prog = _CACHE_HEADS_LOSS.get(key)
     if prog is None:
         splits = _linear_core_split(total_trs, n_cores)
         rd_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
         wr_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
 
+        seq_cb_pages = (2 * seq_wt) if (do_seq and seq_wt <= 8) else seq_wt
         cbs = [
-            _cb(0, 2, ttnn.float32, crs),   # cb_ca
-            _cb(1, 2, ttnn.float32, crs),   # cb_ll
-            _cb(2, 2, ttnn.float32, crs),   # cb_seq
-            _cb(3, 2, ttnn.float32, crs),   # cb_pack
-            _cb(16, 2, ttnn.float32, crs),  # cb_dca
-            _cb(17, 2, ttnn.float32, crs),  # cb_dll
-            _cb(18, 2, ttnn.float32, crs),  # cb_dseq
-            _cb(19, 2, ttnn.float32, crs),  # cb_lca
-            _cb(20, 2, ttnn.float32, crs),  # cb_lll
-            _cb(21, 2, ttnn.float32, crs),  # cb_lseq
+            _cb(0, 2, ttnn.float32, crs),            # cb_ca
+            _cb(1, 2, ttnn.float32, crs),            # cb_ll
+            _cb(2, seq_wt, ttnn.float32, crs),       # cb_seq
+            _cb(3, 4, ttnn.float32, crs),            # cb_pack (2 tiles, double-buffered)
+            _cb(16, 2, ttnn.float32, crs),           # cb_dca
+            _cb(17, 2, ttnn.float32, crs),           # cb_dll
+            _cb(18, seq_cb_pages, ttnn.float32, crs),  # cb_dseq
+            _cb(19, 2, ttnn.float32, crs),           # cb_lca
+            _cb(20, 2, ttnn.float32, crs),           # cb_lll
+            _cb(21, 2, ttnn.float32, crs),           # cb_lseq
         ]
-        rd_ct = [do_seq, c_seq]
+        rd_ct = [do_seq, c_seq, d_ca, d_ll, seq_wt]
         for t in (ca_raw, ll_raw, seq_in, packed_all):
             rd_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        wr_ct = [do_seq, Nt]
+        wr_ct = [do_seq, Nt, seq_wt]
         for t in (d_ca_out, d_ll_out, d_seq_out, loss_out):
             wr_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 

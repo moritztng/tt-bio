@@ -228,6 +228,7 @@ def _dev_transpose_2d(x):
     from ..rfd4 import nontrunk_fused as _ntf
     if (
         _ntf.TRANSPOSE_F32_FUSED
+        and len(x.shape) >= 2
         and x.dtype == ttnn.float32
         and x.layout == ttnn.TILE_LAYOUT
         and _ntf.is_real_device(x.device())
@@ -682,6 +683,7 @@ def _transpose_grad_f32(t, mode: str = "direct"):
     from ..rfd4 import nontrunk_fused as _ntf
     if (
         _ntf.TRANSPOSE_F32_FUSED
+        and len(t.shape) >= 2
         and t.dtype == ttnn.float32
         and t.layout == ttnn.TILE_LAYOUT
         and _ntf.is_real_device(t.device())

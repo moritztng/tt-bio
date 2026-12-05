@@ -4,10 +4,10 @@
 
 // Single-pass fused RFD4 PairBuilder index-to-TILE_LAYOUT bf16 embedding packer reader
 // (tt_bio/rfd4/nontrunk_fused.py):
-//   Reads compact uint16-packed-in-uint32 indices (1 DRAM page per 32-row tile-row!),
-//   decodes all one-hot (step + large_oh + small_oh) and scalar (binary + ternary) features
-//   directly into swizzled 32x32 bf16 TILE_LAYOUT tiles in cb_out, eliminating 20 eager
-//   slice/embedding/add/concat ops and cutting PCIe H2D bandwidth by ~3.5x.
+//   Reads compact uint8-packed (PACK_BYTES=1, 4 fields/u32) or uint16-packed (PACK_BYTES=2,
+//   2 fields/u32) indices (1 DRAM page per 32-row tile-row!), decodes all one-hot
+//   (step + large_oh + small_oh) and scalar (binary + ternary) features directly into swizzled
+//   32x32 bf16 TILE_LAYOUT tiles in cb_out, eliminating ~20 eager ops and cutting PCIe H2D by up to 7x.
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
@@ -38,24 +38,26 @@ void kernel_main() {
 
     // Compile-time descriptor layout:
     //   [0] Wt = k_pack / 32
-    //   [1] W_U16 = number of uint16 fields per element (even, >= N_OH + HAS_SCALAR)
+    //   [1] W_FIELDS = number of packed fields per element (multiple of 4/PACK_BYTES)
     //   [2] N_OH = number of one-hot fields (step + large_oh + small_oh), <= MAX_OH
     //   [3] HAS_SCALAR (0 or 1)
     //   [4] MISC_OFF (column offset of misc block)
     //   [5] N_BIN (number of binary scalar bits, <= MAX_BIN)
     //   [6] TERN_SLOT (0xFFFF if none, else slot offset inside misc block)
-    //   [7..7+2*MAX_OH-1]: pairs (oh_off[k], oh_dim[k]) for k = 0..MAX_OH-1
-    //   [7+2*MAX_OH .. 7+2*MAX_OH+MAX_BIN-1]: bin_slot[b] for b = 0..MAX_BIN-1
-    //   [7+2*MAX_OH+MAX_BIN]: TensorAccessorArgs for idx tensor
+    //   [7] PACK_BYTES (1 for uint8-in-u32, 2 for uint16-in-u32)
+    //   [8..8+2*MAX_OH-1]: pairs (oh_off[k], oh_dim[k]) for k = 0..MAX_OH-1
+    //   [8+2*MAX_OH .. 8+2*MAX_OH+MAX_BIN-1]: bin_slot[b] for b = 0..MAX_BIN-1
+    //   [8+2*MAX_OH+MAX_BIN]: TensorAccessorArgs for idx tensor
     constexpr uint32_t Wt = get_compile_time_arg_val(0);
-    constexpr uint32_t W_U16 = get_compile_time_arg_val(1);
+    constexpr uint32_t W_FIELDS = get_compile_time_arg_val(1);
     constexpr uint32_t N_OH = get_compile_time_arg_val(2);
     constexpr uint32_t HAS_SCALAR = get_compile_time_arg_val(3);
     constexpr uint32_t MISC_OFF = get_compile_time_arg_val(4);
     constexpr uint32_t N_BIN = get_compile_time_arg_val(5);
     constexpr uint32_t TERN_SLOT = get_compile_time_arg_val(6);
+    constexpr uint32_t PACK_BYTES = get_compile_time_arg_val(7);
 
-    constexpr uint32_t OH_BASE = 7;
+    constexpr uint32_t OH_BASE = 8;
     constexpr uint32_t BIN_BASE = OH_BASE + 2 * MAX_OH;
     constexpr uint32_t TA_OFF = BIN_BASE + MAX_BIN;
 
@@ -95,7 +97,7 @@ void kernel_main() {
     constexpr uint32_t cb_idx = tt::CBIndex::c_0;
     constexpr uint32_t cb_out = tt::CBIndex::c_16;
     constexpr auto idx_args = TensorAccessorArgs<TA_OFF>();
-    const auto sidx = TensorAccessor(idx_args, idx_addr, 32u * W_U16 * 2u);
+    const auto sidx = TensorAccessor(idx_args, idx_addr, 32u * W_FIELDS * PACK_BYTES);
     const uint32_t out_u32_words = Wt * 512;  // 2048 B / 4 B = 512 uint32 per bf16 tile
 
     for (uint32_t tr = 0; tr < num_trs; ++tr) {
@@ -107,39 +109,70 @@ void kernel_main() {
         cb_reserve_back(cb_out, Wt);
         const uint32_t out_l1 = get_write_ptr(cb_out);
 
-        // Zero Wt bf16 tiles (512 uint32 words per tile)
         volatile tt_l1_ptr uint32_t* out32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_l1);
         for (uint32_t w = 0; w < out_u32_words; ++w) {
             out32[w] = 0;
         }
 
-        const volatile tt_l1_ptr uint16_t* row_u16 =
-            reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(idx_l1);
         volatile tt_l1_ptr uint16_t* out16 =
             reinterpret_cast<volatile tt_l1_ptr uint16_t*>(out_l1);
 
-        for (uint32_t r = 0; r < 32; ++r) {
-            const uint32_t base = r * W_U16;
-            for (uint32_t k = 0; k < N_OH; ++k) {
-                const uint32_t v = static_cast<uint32_t>(row_u16[base + k]);
-                if (v < oh_dim[k]) {
-                    set_bf16(out16, r, oh_off[k] + v, BF16_POS1);
+        if constexpr (PACK_BYTES == 1) {
+            const volatile tt_l1_ptr uint8_t* row_u8 =
+                reinterpret_cast<const volatile tt_l1_ptr uint8_t*>(idx_l1);
+            for (uint32_t r = 0; r < 32; ++r) {
+                const uint32_t base = r * W_FIELDS;
+                for (uint32_t k = 0; k < N_OH; ++k) {
+                    const uint32_t v = static_cast<uint32_t>(row_u8[base + k]);
+                    if (v < oh_dim[k]) {
+                        set_bf16(out16, r, oh_off[k] + v, BF16_POS1);
+                    }
                 }
-            }
-            if constexpr (HAS_SCALAR != 0) {
-                const uint32_t st = static_cast<uint32_t>(row_u16[base + N_OH]);
-                if (st != 0) {
-                    for (uint32_t bi = 0; bi < N_BIN; ++bi) {
-                        if ((st >> bi) & 1u) {
-                            set_bf16(out16, r, MISC_OFF + bin_slot[bi], BF16_POS1);
+                if constexpr (HAS_SCALAR != 0) {
+                    const uint32_t st = static_cast<uint32_t>(row_u8[base + N_OH]);
+                    if (st != 0) {
+                        for (uint32_t bi = 0; bi < N_BIN; ++bi) {
+                            if ((st >> bi) & 1u) {
+                                set_bf16(out16, r, MISC_OFF + bin_slot[bi], BF16_POS1);
+                            }
+                        }
+                        if constexpr (TERN_SLOT != 0xFFFFu) {
+                            const uint32_t tv = st >> N_BIN;
+                            if (tv == 1u) {
+                                set_bf16(out16, r, MISC_OFF + TERN_SLOT, BF16_POS1);
+                            } else if (tv == 2u) {
+                                set_bf16(out16, r, MISC_OFF + TERN_SLOT, BF16_NEG1);
+                            }
                         }
                     }
-                    if constexpr (TERN_SLOT != 0xFFFFu) {
-                        const uint32_t tv = st >> N_BIN;
-                        if (tv == 1u) {
-                            set_bf16(out16, r, MISC_OFF + TERN_SLOT, BF16_POS1);
-                        } else if (tv == 2u) {
-                            set_bf16(out16, r, MISC_OFF + TERN_SLOT, BF16_NEG1);
+                }
+            }
+        } else {
+            const volatile tt_l1_ptr uint16_t* row_u16 =
+                reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(idx_l1);
+            for (uint32_t r = 0; r < 32; ++r) {
+                const uint32_t base = r * W_FIELDS;
+                for (uint32_t k = 0; k < N_OH; ++k) {
+                    const uint32_t v = static_cast<uint32_t>(row_u16[base + k]);
+                    if (v < oh_dim[k]) {
+                        set_bf16(out16, r, oh_off[k] + v, BF16_POS1);
+                    }
+                }
+                if constexpr (HAS_SCALAR != 0) {
+                    const uint32_t st = static_cast<uint32_t>(row_u16[base + N_OH]);
+                    if (st != 0) {
+                        for (uint32_t bi = 0; bi < N_BIN; ++bi) {
+                            if ((st >> bi) & 1u) {
+                                set_bf16(out16, r, MISC_OFF + bin_slot[bi], BF16_POS1);
+                            }
+                        }
+                        if constexpr (TERN_SLOT != 0xFFFFu) {
+                            const uint32_t tv = st >> N_BIN;
+                            if (tv == 1u) {
+                                set_bf16(out16, r, MISC_OFF + TERN_SLOT, BF16_POS1);
+                            } else if (tv == 2u) {
+                                set_bf16(out16, r, MISC_OFF + TERN_SLOT, BF16_NEG1);
+                            }
                         }
                     }
                 }
