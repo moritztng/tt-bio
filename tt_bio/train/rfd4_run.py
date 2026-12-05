@@ -1942,7 +1942,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             if use_dev_win:
                 win_rem = 0 if (step_depth > 1 and glue.condition_on_recycle_remaining) else None
                 s_i_dev, c_last_dev, glue_saved = dev_win_glue.forward(
-                    stacked_bw, (None if skip_cand_run else win_indices), K,
+                    stacked_bw, (None if skip_cand_k1 else win_indices), K,
                     prefetched=pref, m1_tok=m1[0], recycle_remaining=win_rem,
                     trunk_dtype=trunk.dtype, dev_masters=opt.master,
                 )
@@ -1965,7 +1965,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 and pref.pair_cond_feats is not None
                 and all(x is not None for x in pref.pair_cond_feats)
             ):
-                if skip_cand_run:
+                if skip_cand_k1:
                     w_pcf = torch.cat(pref.pair_cond_feats, dim=0)
                 else:
                     w_pcf = torch.cat(
@@ -1982,7 +1982,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             with T.lever_scope(levers):
                 win_pair_dt = trunk.pair_dtype(m1)
             z_in_pre = res_pair.winner_taped_spmd(
-                pair_cache, encs, (None if skip_cand_run else win_indices),
+                pair_cache, encs, (None if skip_cand_k1 else win_indices),
                 gamma_w, beta_w, br, win_pair_dt,
             )
             if a.phase_timing:
@@ -2010,7 +2010,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     win_idx_t = None
                     cond_ext_win = {}
                     for name, t in cond_ext_cand.items():
-                        if skip_cand_run:
+                        if skip_cand_k1:
                             cond_ext_win[name] = (
                                 t.repeat_interleave(mbs, dim=0)
                                 if (mbs > 1 and cond_ext_dedup.get(name, False)) else t
