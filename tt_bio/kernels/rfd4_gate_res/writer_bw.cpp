@@ -63,7 +63,7 @@ void kernel_main() {
                     cb_wait_front(cb_dx, 1);
                     noc_async_write(get_read_ptr(cb_dx), sdx.get_noc_addr(page), tile_dx);
                 }
-                noc_async_write_barrier();
+                noc_async_writes_flushed();
                 cb_pop_front(cb_dh, 1);
                 if constexpr (WRITE_DX) {
                     cb_pop_front(cb_dx, 1);
@@ -71,7 +71,7 @@ void kernel_main() {
             }
             cb_wait_front(cb_dg, 1);
             noc_async_write(get_read_ptr(cb_dg), sdg.get_noc_addr(first_unit + c), tile_dg);
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             cb_pop_front(cb_dg, 1);
             if (++wt == Wt) {
                 wt = 0;
@@ -108,7 +108,7 @@ void kernel_main() {
                 rdh += tile_dh;
                 rdg += tile_dg;
             }
-            noc_async_write_barrier();
+            noc_async_writes_flushed();
             if constexpr (WRITE_DX) {
                 cb_pop_front(cb_dx, n);
             }
@@ -125,4 +125,5 @@ void kernel_main() {
             }
         }
     }
+    noc_async_write_barrier();
 }

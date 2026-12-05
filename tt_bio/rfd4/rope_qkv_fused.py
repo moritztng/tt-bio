@@ -113,7 +113,7 @@ def _apply_addrs(entry: dict, common_r: list[int], common_w: list[int]):
     reader.common_runtime_args = common_r
     writer.common_runtime_args = common_w
     pd = entry["pd"] = ttnn.ProgramDescriptor(
-        kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"]
+        kernels=[reader, writer, compute], semaphores=entry.get("sems", []), cbs=entry["cbs"]
     )
     return pd
 
@@ -122,10 +122,12 @@ def _vc(kt: int) -> int:
     return next(c for c in (8, 4, 2, 1) if kt % c == 0)
 
 
-def _disjoint_qkv_plan(dev, rows: int, *, compute_heavy_qk: bool):
+def _disjoint_qkv_plan(dev, rows: int, *, compute_heavy_qk: bool, include_peers: bool = False):
     """Partition grid into disjoint Q, K, and V core groups.
 
     Returns (grid, rd_rt, cp_rt, wr_rt, mq, mk, max_qk_rows).
+    When include_peers=True, appends uniform-length (group_size, peer_words...) for
+    in-kernel L1 reduce-scatter of dq_gamma / dk_gamma.
     """
     gs = dev.compute_with_storage_grid_size()
     gx, gy = gs.x, gs.y
@@ -148,6 +150,7 @@ def _disjoint_qkv_plan(dev, rows: int, *, compute_heavy_qk: bool):
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
 
+    role_entries: list[tuple[int, int, int, int, ttnn.CoreCoord]] = []
     idx = 0
     max_qk_rows = 0
     for role, nc in ((0, mq), (1, mk), (2, mv)):
@@ -157,14 +160,35 @@ def _disjoint_qkv_plan(dev, rows: int, *, compute_heavy_qk: bool):
             nr = base + (1 if local < extra else 0)
             c = cores[idx]
             idx += 1
-            args = [role, r0, nr, local]
-            rd_rt[c.x][c.y] = args
-            cp_rt[c.x][c.y] = args
-            wr_rt[c.x][c.y] = args
+            role_entries.append((role, r0, nr, local, c))
             r0 += nr
             if role < 2 and nr > max_qk_rows:
                 max_qk_rows = nr
         assert r0 == rows, (role, r0, rows)
+
+    if include_peers:
+        double_acc = max_qk_rows > 1
+        peers_by_role: dict[int, list[int]] = {0: [], 1: [], 2: []}
+        for role, _r0, nr, _local, c in role_entries:
+            if role < 2:
+                noc = dev.worker_core_from_logical_core(c)
+                final_half = ((nr - 1) & 1) if double_acc else 0
+                peers_by_role[role].append((int(noc.x) << 17) | (int(noc.y) << 1) | final_half)
+        max_g = max(mq, mk)
+        for role, r0, nr, local, c in role_entries:
+            peers = peers_by_role[role]
+            gsz = len(peers)
+            pad = [0] * (max_g - gsz)
+            rw_args = [role, r0, nr, local, gsz] + peers + pad
+            rd_rt[c.x][c.y] = rw_args
+            wr_rt[c.x][c.y] = rw_args
+            cp_rt[c.x][c.y] = [role, r0, nr, local, gsz]
+    else:
+        for role, r0, nr, local, c in role_entries:
+            args = [role, r0, nr, local]
+            rd_rt[c.x][c.y] = args
+            cp_rt[c.x][c.y] = args
+            wr_rt[c.x][c.y] = args
     return grid, rd_rt, cp_rt, wr_rt, mq, mk, max_qk_rows
 
 
@@ -290,8 +314,9 @@ def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps:
     c_ct = [kt, do_rms, do_rope, mean_fix, eps_bits, out_chunk, x_fp32]
 
     f32 = ttnn.float32
+    fwd_fid = ttnn.MathFidelity.HiFi3 if (do_rms and not x_fp32 and not do_rope) else ttnn.MathFidelity.HiFi4
     cfg = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True,
+        math_fidelity=fwd_fid, math_approx_mode=False, fp32_dest_acc_en=True,
     )
     use_sfpu = bool(do_rope or (do_rms and x_fp32))
     if use_sfpu:
@@ -341,7 +366,6 @@ def _build_qkv_fwd(q, k, v, q_gamma, k_gamma, cos, sin, outs, n_heads: int, eps:
             _cb(3, grid, kt, q_gamma.dtype),
             _cb(4, grid, 1, ttnn.bfloat16),
             _cb(7, grid, sq_tiles, f32),
-            _cb(8, grid, 1, f32),
             _cb(9, grid, 1, f32),
         ]
         if do_rope:
@@ -468,14 +492,14 @@ def eligible_qkv_bw(
     if do_rms:
         l1 += kt * (_BYTES[q.dtype] + g_b + _BYTES[q_gamma.dtype] + g_b) + 4 * kt * 4096
         if need_w_grad:
-            l1 += 3 * kt * 4096
+            l1 += 2 * kt * 4096 + 10 * 4096
     elif do_rope:
         l1 += 2 * kt * g_b + 2 * (_BYTES[cos.dtype] + _BYTES[sin.dtype])
     return l1 <= _L1_BUDGET
 
 
 def _build_qkv_bw(
-    dq_h, dk_h, dv_h, q, k, q_gamma, k_gamma, cos, sin, outs, parts, eps: float, packed: bool, need_w: bool
+    dq_h, dk_h, dv_h, q, k, q_gamma, k_gamma, cos, sin, outs, dgammas, eps: float, packed: bool, need_w: bool
 ):
     dev = dq_h.device()
     B, H, N, D = (int(d) for d in dq_h.shape)
@@ -486,11 +510,15 @@ def _build_qkv_bw(
     do_rms = int(q_gamma is not None)
     do_rope = int(cos is not None)
     do_w = int(bool(do_rms and need_w))
+    dg_blk = 4
+    sem_ready_id, sem_free_id = 0, 1
+    out_chunk = 4 if (kt % 4 == 0) else (2 if (kt % 2 == 0) else 1)
+    same_f32_in = int(bool(do_rms and q.dtype == ttnn.float32 and (do_rope or dq_h.dtype == ttnn.float32)))
     rs = 3 * kt if packed else kt
     to = kt if packed else 0
 
     grid, rd_rt, cp_rt, wr_rt, mq, mk, max_qk_rows = _disjoint_qkv_plan(
-        dev, rows, compute_heavy_qk=bool(do_rms or do_rope)
+        dev, rows, compute_heavy_qk=bool(do_rms or do_rope), include_peers=bool(do_w)
     )
     scaler, mean_fix, _ = _scaler_and_fix(C)
     eps_bits = _bits(eps)
@@ -501,19 +529,19 @@ def _build_qkv_bw(
     gk_t = k_gamma if do_rms else dq_h
     cos_t = cos if do_rope else dq_h
     sin_t = sin if do_rope else dq_h
-    pq_t = parts[0] if do_w else outs[0]
-    pk_t = parts[1] if do_w else outs[0]
+    dqg_t = dgammas[0] if do_w else outs[0]
+    dkg_t = dgammas[1] if do_w else outs[0]
 
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
-    r_ct = [kt, lt, dt, vc, do_rms, do_rope, scaler]
+    r_ct = [kt, lt, dt, vc, do_rms, do_rope, scaler, do_w, dg_blk, sem_ready_id, sem_free_id]
     for t in (dq_h, dk_h, dv_h, q_t, k_t, gq_t, gk_t, cos_t, sin_t):
         r_ct.extend(acc(t))
-    w_ct = [kt, vc, rs, to, do_rms, do_rope, do_w]
-    for t in (outs[0], outs[1], outs[2], pq_t, pk_t):
+    w_ct = [kt, vc, rs, to, do_rms, do_rope, do_w, sem_ready_id, sem_free_id, out_chunk]
+    for t in (outs[0], outs[1], outs[2], dqg_t, dkg_t):
         w_ct.extend(acc(t))
-    c_ct = [kt, do_rms, do_rope, do_w, mean_fix, eps_bits]
+    c_ct = [kt, do_rms, do_rope, do_w, mean_fix, eps_bits, dg_blk, out_chunk, same_f32_in]
 
     f32 = ttnn.float32
     cfg = ttnn.ComputeConfigDescriptor(
@@ -530,7 +558,7 @@ def _build_qkv_bw(
         if do_rope and sin.dtype == f32:
             modes[6] = ttnn.UnpackToDestMode.UnpackToDestFp32
         if do_rms:
-            # cb_red (7) stays Default for hardware FPU reduce_tile<REDUCE_ROW>.
+            # cb_red (7) stays Default for hardware systolic matmul_tiles row sum.
             modes[9] = ttnn.UnpackToDestMode.UnpackToDestFp32   # cb_rstd
             modes[10] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_norm
             modes[12] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_b
@@ -539,6 +567,7 @@ def _build_qkv_bw(
                 modes[13] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_xc
             if do_w:
                 modes[17] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_acc_gn
+                modes[18] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_dg_in
         cfg.unpack_to_dest_mode = modes
 
     reader = ttnn.KernelDescriptor(
@@ -567,10 +596,8 @@ def _build_qkv_bw(
             _cb(2, grid, kt, q_gamma.dtype),
             _cb(3, grid, 1, ttnn.bfloat16),
             _cb(7, grid, 1, f32),
-            _cb(8, grid, 1, f32),
             _cb(9, grid, 1, f32),
             _cb(10, grid, kt, f32),
-            _cb(11, grid, 1, f32),
             _cb(12, grid, 1, f32),
             _cb(14, grid, kt, f32),
         ]
@@ -578,13 +605,34 @@ def _build_qkv_bw(
             cbs.append(_cb(13, grid, kt, f32))
         if do_w:
             acc_depth = 2 * kt if max_qk_rows > 1 else kt
-            cbs.append(_cb(17, grid, acc_depth, f32))
+            # Deep cb_dg_in buffer (capped to _L1_BUDGET) so reducer readers pull peer tiles in parallel.
+            l1_base = (
+                2 * vc * _BYTES[g_dt]
+                + kt * (_BYTES[q.dtype] + _BYTES[g_dt] + _BYTES[q_gamma.dtype] + _BYTES[out_dt])
+                + (2 * kt + (kt if do_rope else 0) + acc_depth + 5) * 4096
+                + 24_000
+            )
+            dg_in_cap = max(2 * dg_blk, (_L1_BUDGET - l1_base) // 4096)
+            dg_in_depth = max(2 * dg_blk, min(32, max(mq, mk), dg_in_cap))
+            cbs += [
+                _cb(17, grid, acc_depth, f32),
+                _cb(18, grid, dg_in_depth, f32),
+                _cb(19, grid, 2, f32),
+            ]
     if do_rope:
         cbs += [_cb(5, grid, 2, cos.dtype), _cb(6, grid, 2, sin.dtype)]
 
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    sems = (
+        [
+            ttnn.SemaphoreDescriptor(id=sem_ready_id, core_ranges=grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=sem_free_id, core_ranges=grid, initial_value=0),
+        ]
+        if do_w
+        else []
+    )
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
     _set_addr_mode(pd, 9)
-    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "mq": mq, "mk": mk}
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems, "mq": mq, "mk": mk}
 
 
 def _build_dual_sum(pq, pk, dq_g, dk_g, mq: int, mk: int):
@@ -674,31 +722,14 @@ def qkv_heads_bw_raw(
             for _ in range(3)
         ]
 
-    # Compute mq, mk for partial allocation shape before cache lookup.
-    rows = B * (N // TILE)
-    gs = dev.compute_with_storage_grid_size()
-    total_cores = gs.x * gs.y
-    if 3 * rows <= total_cores:
-        mq = mk = rows
-    elif do_rms or do_rope:
-        mv = max(1, min(rows, total_cores // 6))
-        rem = total_cores - mv
-        mq = min(rows, rem // 2)
-        mk = min(rows, rem - mq)
-    else:
-        mv = min(rows, total_cores // 3)
-        rem = total_cores - mv
-        mq = min(rows, rem // 2)
-        mk = min(rows, rem - mq)
-
-    parts = []
+    dgammas = []
     if do_w:
-        parts = [
+        dgammas = [
             ttnn.allocate_tensor_on_device(
-                ttnn.Shape([mq, 1, C]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+                ttnn.Shape([1, C]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
             ),
             ttnn.allocate_tensor_on_device(
-                ttnn.Shape([mk, 1, C]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
+                ttnn.Shape([1, C]), ttnn.float32, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
             ),
         ]
 
@@ -708,8 +739,8 @@ def qkv_heads_bw_raw(
     gk_t = k_gamma if do_rms else dq_h
     cos_t = cos if do_rope else dq_h
     sin_t = sin if do_rope else dq_h
-    pq_t = parts[0] if do_w else outs[0]
-    pk_t = parts[1] if do_w else outs[0]
+    dqg_t = dgammas[0] if do_w else outs[0]
+    dkg_t = dgammas[1] if do_w else outs[0]
 
     key = (
         _dev_key(dev), B, H, N, D, dq_h.dtype,
@@ -726,7 +757,7 @@ def qkv_heads_bw_raw(
     entry = _QKV_BW_CACHE.get(key)
     if entry is None:
         entry = _QKV_BW_CACHE[key] = _build_qkv_bw(
-            dq_h, dk_h, dv_h, q, k, q_gamma, k_gamma, cos, sin, outs, parts, eps, packed, do_w
+            dq_h, dk_h, dv_h, q, k, q_gamma, k_gamma, cos, sin, outs, dgammas, eps, packed, do_w
         )
     common_r = [
         dq_h.buffer_address(), dk_h.buffer_address(), dv_h.buffer_address(),
@@ -736,7 +767,7 @@ def qkv_heads_bw_raw(
     ]
     common_w = [
         outs[0].buffer_address(), outs[1].buffer_address(), outs[2].buffer_address(),
-        pq_t.buffer_address(), pk_t.buffer_address(),
+        dqg_t.buffer_address(), dkg_t.buffer_address(),
     ]
     pd = _apply_addrs(entry, common_r, common_w)
     io = [dq_h, dk_h, dv_h]
@@ -744,15 +775,12 @@ def qkv_heads_bw_raw(
         io += [q, k, q_gamma, k_gamma]
     if do_rope:
         io += [cos, sin]
-    io += ([outs[0]] if packed else outs) + parts
+    io += ([outs[0]] if packed else outs) + dgammas
     ttnn.generic_op(io, pd)
     STATS[2] += 1
 
-    dq_gamma = dk_gamma = None
-    if do_w:
-        dq_gamma, dk_gamma = _dual_sum_raw(parts[0], parts[1], mq, mk)
-        ttnn.deallocate(parts[0])
-        ttnn.deallocate(parts[1])
+    dq_gamma = dgammas[0] if do_w else None
+    dk_gamma = dgammas[1] if do_w else None
 
     if packed:
         return outs[0], dq_gamma, dk_gamma
@@ -821,7 +849,8 @@ def _build_merge_gate_fwd(o, g, out, *, gate_sigmoid: bool):
 
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_merge_gate_fwd.cpp"), source_type=src,
-        core_ranges=grid, compile_time_args=[do_gate, do_sig],
+        core_ranges=grid,
+        compile_time_args=[do_gate, do_sig, int(o.dtype == g_t.dtype), int(out.dtype == ttnn.bfloat16)],
         runtime_args=cp_rt, config=cfg,
     )
     cbs = [_cb(0, grid, 2 * GRAN, o.dtype), _cb(16, grid, 2 * GRAN, out.dtype)]
@@ -916,7 +945,14 @@ def _build_merge_gate_bw(d_gated, o, g, do, dg, *, gate_sigmoid: bool):
 
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_merge_gate_bw.cpp"), source_type=src,
-        core_ranges=grid, compile_time_args=[do_sig],
+        core_ranges=grid,
+        compile_time_args=[
+            do_sig,
+            int(d_gated.dtype == o.dtype == g.dtype),
+            int(do.dtype == dg.dtype),
+            int(do.dtype == ttnn.bfloat16),
+            int(dg.dtype == ttnn.bfloat16),
+        ],
         runtime_args=cp_rt, config=cfg,
     )
     cbs = [

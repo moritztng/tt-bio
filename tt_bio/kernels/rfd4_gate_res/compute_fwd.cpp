@@ -2,24 +2,20 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// rfd4_gate_res forward compute (tt_bio/rfd4/gate_res_fused.py):
-// Computes in fp32 DEST:
-//   u  = h * (USE_SIGMOID ? sigmoid(g) : g) * (MASKED ? col0(mask) : 1)
-//   y  = HAS_RES ? (x + u) : u       (with exact SFPU RNE when RNE_Y=1)
-//   lo = round_rne_bf16(y)           (when DUAL=1, i.e. fp32 residual + bf16 copy)
-// Uses 2-tile DEST batching when DUAL=0, 1-tile when DUAL=1 (3 DEST slots/tile).
+// rfd4_gate_res forward compute (v2):
+// Single-pass fused 23-bit minimax-exp+NR SFPU (gate_res_sfpu.hpp) replaces 5 serial SFPU passes
+// (stock sigmoid_tile + mul + 2x add + RNE) with 1 pass for DUAL=1 and fused gate*h for DUAL=0.
 #include <cstdint>
 
+#include "api/compute/bcast.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
-#include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
-#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 
-#include "../common/rne_bf16.hpp"
 #include "../genq/genq_split.h"
+#include "gate_res_sfpu.hpp"
 
 static_assert(DST_ACCUM_MODE == 1, "rfd4_gate_res forward requires 32-bit DEST (fp32_dest_acc_en)");
 
@@ -58,6 +54,9 @@ void kernel_main() {
     constexpr uint32_t cb_lo = 17;
 
     binary_op_init_common(cb_h, cb_g, cb_y);
+    if constexpr (USE_SIGMOID) {
+        gr_sfpu_init();
+    }
     if constexpr (BCAST_G) {
         cb_wait_front(cb_ones, 1);
     }
@@ -102,10 +101,6 @@ void kernel_main() {
                     copy_tile_to_dst_init_short(cb_g);
                     copy_tile(cb_g, j, 0);
                 }
-                if constexpr (USE_SIGMOID) {
-                    sigmoid_tile_init();
-                    sigmoid_tile(0);
-                }
                 if constexpr (MASKED) {
                     reconfig_data_format(cb_h, cb_m);
                     mul_bcast_cols_init_short(cb_h, cb_m);
@@ -115,18 +110,12 @@ void kernel_main() {
                     copy_tile_to_dst_init_short(cb_h);
                     copy_tile(cb_h, j, 1);
                 }
-                mul_binary_tile_init();
-                mul_binary_tile(0, 1, 0);  // DST 0 = u
                 reconfig_data_format_srca(cb_x);
                 copy_tile_to_dst_init_short(cb_x);
-                copy_tile(cb_x, j, 1);  // DST 1 = x (fp32 exact)
-                add_binary_tile_init();
-                add_binary_tile(1, 0, 2);  // DST 2 = y (fp32 exact)
-                add_binary_tile(1, 0, 0);  // DST 0 = y -> rounded to RNE bf16 below
-                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
-                MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
-                    ckernel::sfpu::rne_bf16_in_place<false>, 0,
-                    static_cast<int>(VectorMode::RC))));
+                copy_tile(cb_x, j, 2);  // DST 2 = x (fp32 exact)
+
+                // Single fused SFPU pass: y = x + h * phi(g) -> DST 2 (fp32), DST 0 (RNE bf16)
+                gr_fwd_dual_tile<USE_SIGMOID != 0>(0);
                 tile_regs_commit();
 
                 tile_regs_wait();
@@ -138,6 +127,7 @@ void kernel_main() {
             }
         } else {
             // 2-tile DEST batching: DST[0..m-1] holds g -> u -> y, DST[2..2+m-1] holds h(*m) then x.
+            pack_reconfig_data_format(cb_y);
             for (uint32_t j = 0; j < n; j += 2) {
                 const uint32_t m = (n - j >= 2) ? 2 : 1;
                 tile_regs_acquire();
@@ -154,12 +144,6 @@ void kernel_main() {
                         copy_tile(cb_g, j + t, t);
                     }
                 }
-                if constexpr (USE_SIGMOID) {
-                    sigmoid_tile_init();
-                    for (uint32_t t = 0; t < m; ++t) {
-                        sigmoid_tile(t);
-                    }
-                }
                 if constexpr (MASKED) {
                     reconfig_data_format(cb_h, cb_m);
                     mul_bcast_cols_init_short(cb_h, cb_m);
@@ -173,9 +157,8 @@ void kernel_main() {
                         copy_tile(cb_h, j + t, 2 + t);
                     }
                 }
-                mul_binary_tile_init();
                 for (uint32_t t = 0; t < m; ++t) {
-                    mul_binary_tile(t, 2 + t, t);
+                    gr_fwd_gate_mul_tile<USE_SIGMOID != 0, 2, (!HAS_RES && RNE_Y), (HAS_RES != 0)>(t);
                 }
                 if constexpr (HAS_RES) {
                     reconfig_data_format_srca(cb_x);
@@ -183,23 +166,13 @@ void kernel_main() {
                     for (uint32_t t = 0; t < m; ++t) {
                         copy_tile(cb_x, j + t, 2 + t);
                     }
-                    add_binary_tile_init();
                     for (uint32_t t = 0; t < m; ++t) {
-                        add_binary_tile(2 + t, t, t);
-                    }
-                }
-                if constexpr (RNE_Y) {
-                    MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
-                    for (uint32_t t = 0; t < m; ++t) {
-                        MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
-                            ckernel::sfpu::rne_bf16_in_place<false>, t,
-                            static_cast<int>(VectorMode::RC))));
+                        gr_add_tile<2, RNE_Y != 0>(t);
                     }
                 }
                 tile_regs_commit();
 
                 tile_regs_wait();
-                pack_reconfig_data_format(cb_y);
                 for (uint32_t t = 0; t < m; ++t) {
                     pack_tile(t, cb_y);
                 }
