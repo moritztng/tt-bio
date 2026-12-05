@@ -122,7 +122,7 @@ def test_swept_bh_block_tables_consistent():
         assert PTF._BLOCK_B8[(24, 12)] == (16, 8, 4, 1, 4)
         assert PTF._BLOCK_SWEEP[(12, 24, False, True, True)] == (8, 4, 3, 4, 1, 11, 10)
         assert PTF._BLOCK_SWEEP[(12, 24, False, False, True)] == (16, 4, 4, 2, 2, 12, 10)
-        assert PTF._BLOCK_SWEEP[(12, 24, False, False, False)] == (8, 4, 4, 1, 4, 12, 10)
+        assert PTF._BLOCK_SWEEP[(12, 24, False, False, False)] == (8, 4, 4, 1, 4, 11, 10)
         assert PTF._BLOCK_SWEEP[(24, 12, True, False, True)] == (16, 8, 4, 1, 4, 11, 10)
         assert PTF._BLOCK_SWEEP[(24, 12, False, False, True)] == (16, 8, 4, 1, 4, 12, 10)
         assert PTF._BLOCK_SWEEP[(24, 12, False, False, False)] == (16, 6, 3, 4, 1, 12, 10)
