@@ -12291,6 +12291,12 @@ class TriangleMultiplication(Module):
                         m = ttnn.to_memory_config(m, ttnn.L1_MEMORY_CONFIG)
                     except Exception:                                          # noqa: BLE001
                         m = ttnn.unsqueeze(mask, 1)
+                elif ops.taping():
+                    # `unsqueeze(mask, 1)` is a zero-copy view over `mask`'s buffer. Under a tape,
+                    # `multiply_(a_chunk, m)` pins `m` (not `mask`), so a caller that frees `mask`
+                    # (e.g. `_per_design`'s per-design slice `mk`) releases `m`'s storage while `m`
+                    # is still saved for backward. Materialize an owned copy so the tape owns `m`.
+                    m = ttnn.clone(m)
                 TRIMUL_MASK_L1_STATS[0 if m.memory_config().buffer_type
                                       == ttnn.BufferType.L1 else 1] += 1
                 _mask_moved_memo[transposed] = m
@@ -12986,9 +12992,9 @@ class TriangleMultiplication(Module):
                     gp_in_chunks = self._gp_in_chunks(chunk_size, group)
         self._free_norm_rows(norm_rows)
         for _transposed, _m in _mask_moved_memo.items():
-            # Only the transposed orientation is a tensor this call owns; the other is a view
-            # over the caller's pair mask.
-            if _transposed:
+            # Only the transposed orientation (or a taped clone) is a tensor this call owns;
+            # the other is a view over the caller's pair mask.
+            if _transposed or ops.taping():
                 ttnn.deallocate(_m)
         # x_norm_in is None only when the byte gate row-blocked the input norm; that can
         # happen below SEQ_LEN_MORE_CHUNKING in a batched confidence head (the byte gate

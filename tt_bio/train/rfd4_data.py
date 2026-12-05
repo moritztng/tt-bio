@@ -212,6 +212,8 @@ def _repeat_tree(obj: Any, k: int):
     """Repeat a leading-dim-1 batch dict ``k`` times along dim 0 for exploration candidates."""
     import torch
 
+    if k == 1:
+        return dict(obj) if isinstance(obj, Mapping) else obj
     if isinstance(obj, Mapping):
         return {key: _repeat_tree(val, k) for key, val in obj.items()}
     if torch.is_tensor(obj) and obj.ndim >= 1 and int(obj.shape[0]) == 1:
@@ -1090,6 +1092,9 @@ class MetricsLogger:
         """Format and append one structured metrics record."""
         step_s = float(row.get("step_s", 0.0) or 0.0)
         world = int(row.get("world", 1) or 1)
+        micro_bs = max(1, int(row.get("micro_bs", 1) or 1))
+        serial_accum = max(1, int(row.get("serial_accum", 1) or 1))
+        examples_per_step = world * micro_bs * serial_accum
         aiclk = row.get("aiclk") or [0, 0]
         rec = {
             "step": int(row.get("step", 0)),
@@ -1105,7 +1110,7 @@ class MetricsLogger:
             ),
             "lr": float(row["lr"]) if row.get("lr") is not None else None,
             "step_s": round(step_s, 4),
-            "examples_per_s": round(world / step_s, 4) if step_s > 0 else 0.0,
+            "examples_per_s": round(examples_per_step / step_s, 4) if step_s > 0 else 0.0,
             "aiclk_med": int(row.get("aiclk_med", 0) or 0),
             "aiclk_min": int(aiclk[0]) if len(aiclk) >= 1 else 0,
             "aiclk_max": int(aiclk[1]) if len(aiclk) >= 2 else 0,
