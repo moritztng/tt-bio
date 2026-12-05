@@ -113,6 +113,25 @@ def _masked_copy(x, mask, dtype, alias=False):
     return out
 
 
+def _with_fidelity(ckc, fidelity: str | None):
+    """Clone `ckc` with a different `MathFidelity` ('hifi4'|'hifi2'|'lofi'), preserving fp32 accumulation."""
+    if fidelity in (None, "", "hifi4"):
+        return ckc
+    fid = str(fidelity).lower()
+    if fid == "hifi2":
+        mf = ttnn.MathFidelity.HiFi2
+    elif fid == "lofi":
+        mf = ttnn.MathFidelity.LoFi
+    else:
+        raise ValueError(f"unknown matmul fidelity {fidelity!r}")
+    return type(ckc)(
+        math_fidelity=mf,
+        math_approx_mode=ckc.math_approx_mode,
+        fp32_dest_acc_en=ckc.fp32_dest_acc_en,
+        packer_l1_acc=ckc.packer_l1_acc,
+    )
+
+
 class AdaptiveNorm(Module):
     """`AdaptiveLayerNorm`: norm(x) * sigmoid(W_g norm_c(c) + b_g) + W_b norm_c(c), then mask.
 
@@ -122,9 +141,10 @@ class AdaptiveNorm(Module):
     (`cn`) instead of 28 times (two per block).
     """
 
-    def __init__(self, state_dict, ckc, dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, *, mm_ckc=None):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
+        self.mm_ckc = mm_ckc or ckc
         w = self.weights["norm_cond.weight"].to(torch.float32)
         self.gamma_w = self.torch_to_tt("to_gamma.0.weight", transform=lambda m: (m.float() * w).t(),
                                         dtype=self.dtype)
@@ -138,8 +158,9 @@ class AdaptiveNorm(Module):
         own = cn is None
         if own:
             cn = _rms(cond, None, ckc)
-        gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid")
-        beta = self._lin(cn, self.beta_w, dtype=self.dtype)
+        gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid",
+                          compute_kernel_config=self.mm_ckc)
+        beta = self._lin(cn, self.beta_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
         if own:
             ttnn.deallocate(cn)
         out = ttnn.add(ttnn.multiply(xn, gamma), beta)
@@ -154,14 +175,16 @@ class AdaptiveScale(Module):
     a freshly initialised block almost shut; at inference it is an ordinary per-channel gate. The
     sigmoid runs in the matmul's epilogue."""
 
-    def __init__(self, state_dict, ckc, dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, *, mm_ckc=None):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
+        self.mm_ckc = mm_ckc or ckc
         self.w = self.torch_to_tt("to_adaln_zero_gamma.0.weight", dtype=self.dtype)
         self.b = self.torch_to_tt("to_adaln_zero_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
 
     def __call__(self, x, cond, mask):
-        gamma = self._lin(cond, self.w, bias=self.b, dtype=self.dtype, activation="sigmoid")
+        gamma = self._lin(cond, self.w, bias=self.b, dtype=self.dtype, activation="sigmoid",
+                          compute_kernel_config=self.mm_ckc)
         out = _mul_mask(ttnn.multiply(x, gamma), mask)
         ttnn.deallocate(gamma)
         return out
@@ -189,11 +212,16 @@ class Transition(Module):
     gate matmul's epilogue. The output is not masked (see `AdaptiveScale`).
     """
 
-    def __init__(self, state_dict, ckc, dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, *, mm_ckc=None, bfp8: bool = False):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
         inner = self.weights["swish_linear.0.weight"].shape[0] // 2
-        wd, self.wckc = _token_weights(self)
+        if bfp8:
+            wd = ttnn.bfloat8_b
+            self.wckc = mm_ckc or ckc
+        else:
+            wd, wckc = _token_weights(self)
+            self.wckc = mm_ckc if (mm_ckc is not None and not lever("tok_w8")) else wckc
         self.fc_x = self.torch_to_tt("swish_linear.0.weight", transform=lambda w: w[:inner].t(), dtype=wd)
         self.fc_g = self.torch_to_tt("swish_linear.0.weight", transform=lambda w: w[inner:].t(), dtype=wd)
         self.out_w = self.torch_to_tt("linear_out.weight", dtype=wd)
@@ -214,12 +242,12 @@ class TransitionADALN(Module):
     """`TransitionADALN`: adaptive norm, transition, adaptive scale. The output is masked once, by
     the scale; upstream's second mask on it multiplies by the same 0/1 values."""
 
-    def __init__(self, state_dict, ckc, dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, *, mm_ckc=None, bfp8: bool = False):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
-        self.adaln = AdaptiveNorm(self.scope("adaln"), ckc, dtype=self.dtype)
-        self.transition = Transition(self.scope("transition"), ckc, dtype=self.dtype)
-        self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype)
+        self.adaln = AdaptiveNorm(self.scope("adaln"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
+        self.transition = Transition(self.scope("transition"), ckc, dtype=self.dtype, mm_ckc=mm_ckc, bfp8=bfp8)
+        self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
 
     def __call__(self, x, cond, mask, cn=None):
         h = self.adaln(x, cond, mask, cn)
@@ -268,7 +296,7 @@ class PairBiasAttention(Module):
     -1e4 fill is scaled with it by the caller and stays far below every real score.
     """
 
-    def __init__(self, state_dict, ckc, n_heads: int, dtype=None, attn_dtype=None):
+    def __init__(self, state_dict, ckc, n_heads: int, dtype=None, attn_dtype=None, *, mm_ckc=None, bfp8: bool = False):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
         #: q/k/v, their norms and the attention: `dtype` unless the trunk runs `attn_fp32` (see `Trunk`)
@@ -278,8 +306,15 @@ class PairBiasAttention(Module):
         self.inner = inner
         self.head_dim = inner // n_heads
         self.node_norm_w = self.torch_to_tt("node_norm.weight", transform=lambda x: x, dtype=self.dtype)
-        wd, self.wckc = _token_weights(self)
+        if bfp8:
+            wd = ttnn.bfloat8_b
+            self.wckc = mm_ckc or ckc
+        else:
+            wd, wckc = _token_weights(self)
+            self.wckc = mm_ckc if (mm_ckc is not None and not lever("tok_w8")) else wckc
         ad = self.attn_dtype
+        # Keep float32 Q/K/V projections on the precise HiFi4 config when attn_fp32 is on.
+        self.qkv_ckc = ckc if ad == ttnn.float32 else self.wckc
         qd = wd if ad == self.dtype else ad
         self.q_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[:inner].t(), dtype=qd)
         self.k_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[inner:2 * inner].t(), dtype=qd)
@@ -317,11 +352,11 @@ class PairBiasAttention(Module):
         recomputed nor freed); otherwise it is built from `z` and `pair_bias_mask`."""
         ckc = self.compute_kernel_config
         a = _rms(x, self.node_norm_w, ckc)
-        c, ad = self.wckc, self.attn_dtype
+        c, cq, ad = self.wckc, self.qkv_ckc, self.attn_dtype
         aq = _as(a, ad)
-        q = self._lin(aq, self.q_w, bias=self.q_b, dtype=ad, compute_kernel_config=c)
-        k = self._lin(aq, self.k_w, bias=self.k_b, dtype=ad, compute_kernel_config=c)
-        v = self._lin(aq, self.v_w, bias=self.v_b, dtype=ad, compute_kernel_config=c)
+        q = self._lin(aq, self.q_w, bias=self.q_b, dtype=ad, compute_kernel_config=cq)
+        k = self._lin(aq, self.k_w, bias=self.k_b, dtype=ad, compute_kernel_config=cq)
+        v = self._lin(aq, self.v_w, bias=self.v_b, dtype=ad, compute_kernel_config=cq)
         g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype, activation="sigmoid", compute_kernel_config=c)
         if aq is not a:
             ttnn.deallocate(aq)
@@ -368,12 +403,13 @@ class AttnADALN(Module):
     """`MultiHeadBiasedAttentionADALN_MM`: adaptive norm, pair-bias attention, adaptive scale. The
     scale masks the output, so upstream's second mask is not repeated."""
 
-    def __init__(self, state_dict, ckc, n_heads: int, dtype=None, attn_dtype=None):
+    def __init__(self, state_dict, ckc, n_heads: int, dtype=None, attn_dtype=None, *, mm_ckc=None, bfp8: bool = False):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
-        self.adaln = AdaptiveNorm(self.scope("adaln"), ckc, dtype=self.dtype)
-        self.mha = PairBiasAttention(self.scope("mha"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype)
-        self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype)
+        self.adaln = AdaptiveNorm(self.scope("adaln"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
+        self.mha = PairBiasAttention(self.scope("mha"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype,
+                                     mm_ckc=mm_ckc, bfp8=bfp8)
+        self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
 
     def __call__(self, x, z, cond, mask, pair_bias_mask, cn=None, bias=None):
         """`cn` and `bias` are the trunk's per-pass shares (see `TrunkBlock`)."""
@@ -389,12 +425,15 @@ class TrunkBlock(Module):
     """`MultiheadAttnAndTransition` with the release settings: sequential (not parallel) attention
     and transition, both residual, both masked."""
 
-    def __init__(self, state_dict, ckc, n_heads: int = 16, dtype=None, residual_dtype=None, attn_dtype=None):
+    def __init__(self, state_dict, ckc, n_heads: int = 16, dtype=None, residual_dtype=None, attn_dtype=None,
+                 *, mm_ckc=None, bfp8_mode: str = "none"):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype
-        self.mhba = AttnADALN(self.scope("mhba"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype)
-        self.transition = TransitionADALN(self.scope("transition"), ckc, dtype=self.dtype)
+        self.mhba = AttnADALN(self.scope("mhba"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype,
+                              mm_ckc=mm_ckc, bfp8=(bfp8_mode == "trunk"))
+        self.transition = TransitionADALN(self.scope("transition"), ckc, dtype=self.dtype,
+                                          mm_ckc=mm_ckc, bfp8=(bfp8_mode in ("mlp", "trunk")))
 
     def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None, low=None, carry=False):
         """`x` is the masked residual stream in `residual_dtype`; the sublayers read a `dtype` copy
@@ -489,10 +528,12 @@ class PairUpdate(Module):
     Build both once per stack call.
     """
 
-    def __init__(self, state_dict, ckc, dtype=None, pair_write="hadamard", residual_dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, pair_write="hadamard", residual_dtype=None,
+                 *, mm_ckc=None, bfp8_mode: str = "none"):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype
+        self.mm_ckc = mm_ckc or ckc
         self.pair_write = pair_write
         # pair_block: the transition's weights for one `pair_relu` program, bfp8 (in bf16 they would not fit L1)
         self.tr_ws = None
@@ -506,10 +547,11 @@ class PairUpdate(Module):
         self.ln_w = self.torch_to_tt("layer_norm_in.weight", transform=ident, dtype=self.dtype)
         self.ln_b = self.torch_to_tt("layer_norm_in.bias", transform=ident, dtype=self.dtype)
         p = self.weights["linear_x.weight"].shape[0] // 2
-        self.xi_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[:p].t(), dtype=self.dtype)
-        self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=self.dtype)
-        self.tri_out = TriangleMultiplication(False, _trimul_weights(self.scope("tri_mult_out")), ckc)
-        self.tri_in = TriangleMultiplication(True, _trimul_weights(self.scope("tri_mult_in")), ckc)
+        x_wd = ttnn.bfloat8_b if bfp8_mode == "trunk" else self.dtype
+        self.xi_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[:p].t(), dtype=x_wd)
+        self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=x_wd)
+        self.tri_out = TriangleMultiplication(False, _trimul_weights(self.scope("tri_mult_out")), self.mm_ckc)
+        self.tri_in = TriangleMultiplication(True, _trimul_weights(self.scope("tri_mult_in")), self.mm_ckc)
         self.tri_out.mask01 = self.tri_in.mask01 = True   # the pair mask is the outer product of a 0/1 token mask
         t = "transition_out"
         # transition_b8: both weights and the hidden activation in bfp8. The linears write their
@@ -517,11 +559,12 @@ class PairUpdate(Module):
         # perf/rfd4/bfp8/sites.py); fc2 then reads two bfp8 operands at HiFi2, the same bits.
         b8 = lever("transition_b8")
         self.tr_hidden_dtype = ttnn.bfloat8_b if b8 else self.dtype
+        tr_wd = ttnn.bfloat8_b if (b8 or bfp8_mode in ("mlp", "trunk")) else self.dtype
         self.tr_ln_w = self.torch_to_tt(f"{t}.layer_norm.weight", transform=ident, dtype=self.dtype)
         self.tr_ln_b = self.torch_to_tt(f"{t}.layer_norm.bias", transform=ident, dtype=self.dtype)
-        self.tr_w1 = self.torch_to_tt(f"{t}.linear_1.weight", dtype=self.tr_hidden_dtype)
+        self.tr_w1 = self.torch_to_tt(f"{t}.linear_1.weight", dtype=tr_wd)
         self.tr_b1 = self.torch_to_tt(f"{t}.linear_1.bias", transform=ident, dtype=self.dtype)
-        self.tr_w2 = self.torch_to_tt(f"{t}.linear_2.weight", dtype=self.tr_hidden_dtype)
+        self.tr_w2 = self.torch_to_tt(f"{t}.linear_2.weight", dtype=tr_wd)
         self.tr_b2 = self.torch_to_tt(f"{t}.linear_2.bias", transform=ident, dtype=self.dtype)
 
     def _factors(self, x, mask):
@@ -529,8 +572,8 @@ class PairUpdate(Module):
         ckc = self.compute_kernel_config
         h = ttnn.layer_norm(_mul_mask(x, mask), weight=self.ln_w, bias=self.ln_b, epsilon=EPS,
                             compute_kernel_config=ckc)
-        pi = self._lin(h, self.xi_w, dtype=self.dtype)
-        pj = self._lin(h, self.xj_w, dtype=self.dtype)
+        pi = self._lin(h, self.xi_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+        pj = self._lin(h, self.xj_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
         ttnn.deallocate(h)
         if self.pair_write == "hadamard" and mask is not None:
             pi, pj = ttnn.multiply(pi, mask), ttnn.multiply(pj, mask)
@@ -578,9 +621,10 @@ class PairUpdate(Module):
                 ttnn.deallocate(out)
             return masked
         zn = ttnn.layer_norm(z, weight=self.tr_ln_w, bias=self.tr_ln_b, epsilon=EPS, compute_kernel_config=ckc)
-        h = self._lin(zn, self.tr_w1, bias=self.tr_b1, dtype=self.tr_hidden_dtype, activation="relu")
+        h = self._lin(zn, self.tr_w1, bias=self.tr_b1, dtype=self.tr_hidden_dtype, activation="relu",
+                      compute_kernel_config=self.mm_ckc)
         ttnn.deallocate(zn)
-        out = ops.linear(h, self.tr_w2, bias=self.tr_b2, compute_kernel_config=bfp8_fidelity(ckc, h, self.tr_w2),
+        out = ops.linear(h, self.tr_w2, bias=self.tr_b2, compute_kernel_config=bfp8_fidelity(self.mm_ckc, h, self.tr_w2),
                          dtype=self.dtype, core_grid=CORE_GRID_MAIN)
         ttnn.deallocate(h)
         return _mul_mask(out, pair_mask_c)
@@ -925,11 +969,15 @@ class Trunk(Module):
 
     def __init__(self, state_dict, ckc, nlayers: int = 24, n_heads: int = 16, every_n: int = 2,
                  dtype=None, residual_dtype=None, pair_residual_dtype=None, training: bool = False,
-                 attn_fp32: bool = False):
+                 attn_fp32: bool = False, matmul_fidelity: str | None = None, bfp8_mode: str = "none"):
         super().__init__(state_dict, ckc)
+        if bfp8_mode not in ("none", "mlp", "trunk"):
+            raise ValueError(f"unknown bfp8_mode {bfp8_mode!r}")
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype
         self.nlayers = nlayers
+        self.mm_ckc = _with_fidelity(ckc, matmul_fidelity)
+        self.bfp8_mode = bfp8_mode
         account_state.register(self.drop)
         self._levers = mode_levers(training)
         self.pair_residual_dtype = pair_residual_dtype or (
@@ -938,10 +986,12 @@ class Trunk(Module):
         with lever_scope(self._levers):   # a lever that picks a stored dtype is read at build
             self.blocks = [TrunkBlock(self.scope(f"transformer_layers.{i}"), ckc, n_heads, dtype=self.dtype,
                                       residual_dtype=self.residual_dtype,
-                                      attn_dtype=ttnn.float32 if attn_fp32 else None)
+                                      attn_dtype=ttnn.float32 if attn_fp32 else None,
+                                      mm_ckc=self.mm_ckc, bfp8_mode=bfp8_mode)
                            for i in range(nlayers)]
             self.pair_updates = {i: PairUpdate(self.scope(f"pair_update_layers.{i}"), ckc, dtype=self.dtype,
-                                               residual_dtype=self.pair_residual_dtype)
+                                               residual_dtype=self.pair_residual_dtype,
+                                               mm_ckc=self.mm_ckc, bfp8_mode=bfp8_mode)
                                  for i in range(nlayers - 1) if i % every_n == 0}
         ident = lambda x: x  # noqa: E731
         self.s_norm = self.torch_to_tt("s_cycle_norm.weight", transform=ident, dtype=self.dtype)
