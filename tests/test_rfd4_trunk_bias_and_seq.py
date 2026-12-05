@@ -433,14 +433,14 @@ def test_device_seq_linear_taped_parity_and_zero_leak():
     tb_v = _up(b, dev, dtype=ttnn.bfloat16)
     tgy_v = _up(gy, dev, dtype=ttnn.bfloat16)
 
-    with ops.tape():
+    with ag.tape():
         tx = ag.Tensor(tx_v, requires_grad=True)
         tw = ag.Tensor(tw_v, requires_grad=True)
         tb = ag.Tensor(tb_v, requires_grad=True)
         y = TBF.seq_linear(tx, tw, bias=tb, dtype=ttnn.bfloat16)
         assert y is not None
         y_h = TT.download(y.value)
-        ag.backward(y, tgy_v)
+        ag.backward([y], [tgy_v])
         dx_h = TT.download(tx.grad)
         dw_h = TT.download(tw.grad)
         db_h = TT.download(tb.grad)
