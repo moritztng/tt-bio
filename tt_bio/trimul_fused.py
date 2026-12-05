@@ -1122,16 +1122,15 @@ def eligible_back_ln_bw(dy, x, gamma) -> bool:
     return ok
 
 
-def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct, ct_r: int):
+def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct):
     B, C, N, _ = (int(d) for d in x.shape)
     Nt, Ct = N // TILE, C // TILE
-    ct_w = Ct - ct_r
     units = B * Nt * Nt * 2
     _, core_grid, cg1, cg2, work1, work2 = _split(device, units)
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     stage_bytes = C * 1024
-    stage_depth = 2 if ct_w > 0 else 1
     cbs = [
+        _cb(0, 2 * Ct, bf16, core_grid),
         _cb(2, Ct, bf16, core_grid),
         _cb(3, Ct, bf16, core_grid),
         _cb(4, 1, bf16, core_grid),
@@ -1143,14 +1142,8 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         _cb(10, Ct, f32, core_grid),
         _cb(11, Ct, f32, core_grid),
         _cb(16, 2 * Ct, bf16, core_grid),
-        _cb_paged(24, stage_depth, bf16, core_grid, stage_bytes),
+        _cb_paged(24, 1, bf16, core_grid, stage_bytes),
     ]
-    if ct_r > 0:
-        cbs.append(_cb(0, (16 if ct_w > 0 else 2) * ct_r, bf16, core_grid))
-    if ct_w > 0:
-        cbs.append(_cb(1, 3 * ct_w, bf16, core_grid))
-    if ct_r > 0 and ct_w > 0:
-        cbs.append(_cb_paged(12, 2, bf16, core_grid, 32))
     _, mean_fix, _, _ = _ln_scaler_bits(C, eps)
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first = 0
@@ -1182,7 +1175,7 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         kernel_source=str(KERNEL_DIR / "compute_back_ln.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
-        compile_time_args=[Ct, mean_fix, ct_r],
+        compile_time_args=[Ct, mean_fix],
         runtime_args=cr,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -1199,21 +1192,20 @@ def trimul_back_ln(x, gamma, beta, eps: float = 1e-5, memory_config=None):
     mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
     B, C, N = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
     Nt, Ct = N // TILE, C // TILE
-    ct_r = ((5 * Ct) // 8) if (Ct >= 2 and C <= 384) else Ct
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([B, N, N, C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc
     )
     scaler, _, _, eps_bits = _ln_scaler_bits(C, eps)
-    reader_ct = [Nt, Ct, scaler, eps_bits, ct_r]
+    reader_ct = [Nt, Ct, scaler, eps_bits]
     for t in (x, gamma, beta):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    writer_ct = [Nt, Ct, ct_r] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    writer_ct = [Nt, Ct] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (_dev_key(device), B, C, N, float(eps), ct_r, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
+    key = (_dev_key(device), B, C, N, float(eps), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN.get(key)
     if entry is None:
         entry = _CACHE_BACK_LN[key] = _build_back_ln(
-            x, gamma, beta, out, eps, device, reader_ct, writer_ct, ct_r
+            x, gamma, beta, out, eps, device, reader_ct, writer_ct
         )
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = [x.buffer_address(), gamma.buffer_address(), beta.buffer_address()]
