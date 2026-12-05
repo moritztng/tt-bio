@@ -2036,6 +2036,17 @@ def _sum_leading(t, out_shape):
     the float64 reference, 0.999995 after. That config still leaves `ttnn.sum` 7.7e-4 from
     float64 on an fp32 input (`_tree_sum`), so fp32 goes through the add tree.
     """
+    if not SUM_LEADING_BROKEN:
+        in_shp = [int(d) for d in t.shape]
+        out_dt = (
+            ttnn.float32
+            if (SUM_LEADING_SPLIT and t.dtype == ttnn.bfloat16
+                and len(in_shp) >= 2 and math.prod(in_shp[:-1]) >= SUM_LEADING_MIN_ROWS)
+            else None
+        )
+        if _lead_sum.sum_leading_eligible(t, out_shape, out_dtype=out_dt):
+            SUM_LEADING_STATS["split"] += 1
+            return _lead_sum.sum_leading(t, out_shape, out_dtype=out_dt)
     flat = _flat2d(t)
     n, c = (int(d) for d in flat.shape)
     T = ttnn.TILE_SIZE
