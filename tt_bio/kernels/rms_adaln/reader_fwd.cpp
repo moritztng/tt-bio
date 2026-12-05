@@ -3,15 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // rms_adaln forward reader (tt_bio/rms_adaln.py):
-// Reads one tile-row of x into cb_x (held for RMS reduction + modulate), then streams
-// g_pre and beta in BLK-tile chunks into cb_g and cb_b.
+// Reads one tile-row of x first so compute starts RMS reduction immediately, then bursts
+// the full row of g_pre and beta into L1 in one async read pass.
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
 void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(0);
-    constexpr uint32_t BLK = get_compile_time_arg_val(1);
-    constexpr auto x_args = TensorAccessorArgs<2>();
+    constexpr auto x_args = TensorAccessorArgs<1>();
     constexpr auto g_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto b_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
 
@@ -42,19 +41,16 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(cb_x, KT);
 
-        for (uint32_t k0 = 0; k0 < KT; k0 += BLK) {
-            const uint32_t n = (KT - k0 < BLK) ? (KT - k0) : BLK;
-            cb_reserve_back(cb_g, n);
-            cb_reserve_back(cb_b, n);
-            uint32_t wg = get_write_ptr(cb_g);
-            uint32_t wb = get_write_ptr(cb_b);
-            for (uint32_t j = 0; j < n; ++j, wg += tb_g, wb += tb_b) {
-                noc_async_read_page(row_base + k0 + j, g, wg);
-                noc_async_read_page(row_base + k0 + j, b, wb);
-            }
-            noc_async_read_barrier();
-            cb_push_back(cb_g, n);
-            cb_push_back(cb_b, n);
+        cb_reserve_back(cb_g, KT);
+        cb_reserve_back(cb_b, KT);
+        uint32_t wg = get_write_ptr(cb_g);
+        uint32_t wb = get_write_ptr(cb_b);
+        for (uint32_t k = 0; k < KT; ++k, wg += tb_g, wb += tb_b) {
+            noc_async_read_page(row_base + k, g, wg);
+            noc_async_read_page(row_base + k, b, wb);
         }
+        noc_async_read_barrier();
+        cb_push_back(cb_g, KT);
+        cb_push_back(cb_b, KT);
     }
 }
