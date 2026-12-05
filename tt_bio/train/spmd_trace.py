@@ -1027,6 +1027,18 @@ class SPMDPrefetcher:
             return fut.result()
         return self._compute_live(step_idx, fetch_fn)
 
+    def submit_raw(self, step_idx: int, prep_fn) -> None:
+        if self._pending is not None and self._pending[0] == step_idx:
+            return
+        self._pending = (step_idx, self._bg.submit(prep_fn))
+
+    def get_raw(self, step_idx: int, prep_fn):
+        if self._pending is not None and self._pending[0] == step_idx:
+            _, fut = self._pending
+            self._pending = None
+            return fut.result()
+        return prep_fn()
+
     def close(self) -> None:
         if self._proc is not None:
             import pickle as _pickle
@@ -1505,11 +1517,14 @@ class DeviceWinnerGlue:
         self._cf_orig_in = int(glue.cond_factory.linear_out.weight.shape[1])
         self._traces: dict[tuple, Any] = {}
 
-    def _trace_key(self, n_tok: int, m1_tok, trunk_dtype, dev_masters: Mapping[str, Any]) -> tuple:
+    def _trace_key(
+        self, n_tok: int, m1_tok, trunk_dtype, dev_masters: Mapping[str, Any], b_local: int = 1,
+    ) -> tuple:
         def _addr(t):
             return t.buffer_address() if hasattr(t, "buffer_address") else id(t)
 
         return (
+            int(b_local),
             int(n_tok),
             m1_tok is not None,
             None if m1_tok is None else str(m1_tok.dtype),
@@ -1879,7 +1894,7 @@ class DeviceWinnerGlue:
     def forward(
         self,
         stacked_bw: Mapping[str, Any],
-        win_indices: Sequence[int],
+        win_indices: Optional[Sequence[int]],
         k_local: int,
         *,
         prefetched: Optional[PrefetchedStep],
@@ -1894,19 +1909,19 @@ class DeviceWinnerGlue:
         from .mesh_dp import put_sharded
 
         self._ensure_gather_mats(stacked_bw)
-        world = len(win_indices)
         mask = stacked_bw["padding_mask"]
+        n_ex = int(mask.shape[0])
         n_tok = int(mask.shape[1])
 
         if prefetched is not None:
-            is_k1_id = (k_local == 1 and all(int(w) == 0 for w in win_indices))
+            is_k1_id = (win_indices is None) or (k_local == 1 and all(int(w) == 0 for w in win_indices))
             if is_k1_id:
                 ir_pad = prefetched.ir_static
                 if prefetched.cf_static is not None:
                     cf_buf = prefetched.cf_static
                 else:
                     cf_row = prefetched.cf_static_2d
-                    cf_buf = cf_row.unsqueeze(1).expand(world, n_tok, int(cf_row.shape[-1])).clone()
+                    cf_buf = cf_row.unsqueeze(1).expand(n_ex, n_tok, int(cf_row.shape[-1])).clone()
                     cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
                         cf_buf[:, :, :self.split.cf.total_dim], mask,
                     )
@@ -1917,7 +1932,7 @@ class DeviceWinnerGlue:
                     cf_buf = prefetched.cf_static.index_select(0, flat_idx)
                 else:
                     cf_row = prefetched.cf_static_2d.index_select(0, flat_idx)
-                    cf_buf = cf_row.unsqueeze(1).expand(world, n_tok, int(cf_row.shape[-1])).clone()
+                    cf_buf = cf_row.unsqueeze(1).expand(n_ex, n_tok, int(cf_row.shape[-1])).clone()
                     cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
                         cf_buf[:, :, :self.split.cf.total_dim], mask,
                     )
@@ -1954,9 +1969,10 @@ class DeviceWinnerGlue:
         with ag.no_grad():
             ir_tt = put_sharded(ir_pad, self.device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
             cf_tt = put_sharded(cf_buf, self.device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            b_local = int(ir_tt.shape[0])
 
             tkey = (
-                self._trace_key(n_tok, m1_tok, trunk_dtype, dev_masters)
+                self._trace_key(n_tok, m1_tok, trunk_dtype, dev_masters, b_local=b_local)
                 if (self.tracer is not None and self.tracer.enabled) else None
             )
             tr = self._traces.get(tkey) if tkey is not None else None
@@ -1975,7 +1991,7 @@ class DeviceWinnerGlue:
                     "traced": tr,
                     "ir_dyn_cat": ir_dyn_cat,
                     "cf_dyn_cat": cf_dyn_cat,
-                    "world": world,
+                    "world": n_ex,
                     "n_tok": n_tok,
                 }
                 return s_i_dev, c_out_dev, saved
@@ -2009,7 +2025,7 @@ class DeviceWinnerGlue:
             "m_f32_owned": m_f32_owned,
             "ir_dyn_cat": ir_dyn_cat,
             "cf_dyn_cat": cf_dyn_cat,
-            "world": world,
+            "world": n_ex,
             "n_tok": n_tok,
         }
         if want_cap:

@@ -606,7 +606,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     ap.add_argument("--dump-master-np", default="",
                     help="write final fp32 host master weights dict to PATH.npz for serial-sum vs SPMD parity checks")
     ap.add_argument("--serial-accum", type=int, default=1,
-                    help="accumulate gradients over M consecutive batches on 1 chip before stepping (exact serial-sum reference)")
+                    help="accumulate gradients over M consecutive batches on 1 chip or --mesh before stepping")
+    ap.add_argument("--micro-bs", type=int, default=1,
+                    help="number of K=1 examples packed per chip in each SPMD micro-step (default: 1)")
+    ap.add_argument("--grad-checkpoint", choices=("auto", "on", "off"), default="auto",
+                    help="per-group trunk activation checkpointing (auto: enabled when --micro-bs > 1)")
     ap.add_argument("--host-ring", default="",
                     help="multi-Galaxy TCP ring endpoints: 'host0:port0,host1:port1,...' (use with --host-rank)")
     ap.add_argument("--host-rank", type=int, default=-1,
@@ -653,6 +657,13 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         raise SystemExit("--serial-accum must be >= 1")
     if a.serial_accum > 1 and not a.resident:
         raise SystemExit("--serial-accum > 1 requires --resident")
+    if a.micro_bs < 1:
+        raise SystemExit("--micro-bs must be >= 1")
+    if a.micro_bs > 1:
+        if spmd_mesh_shape is None:
+            raise SystemExit("--micro-bs > 1 requires --mesh")
+        if a.k != 1:
+            raise SystemExit("--micro-bs > 1 requires --k 1")
     depths_seq = _load_depths(a.depths, a.depths_from)
     if a.arm == "fp32-exact":
         os.environ["TT_BIO_LEVERS"] = "none"   # Trunk builds on mode_levers(), which reads this, not lever_scope
@@ -793,7 +804,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     cfg = config["nn"]
     if live_bridge is not None and live_bridge.ae_encoder is None and a.ae_backend != "none":
         from tt_bio.train.rfd4_data import FrozenAEEncoder
-        eff_ae_backend = "torch" if (a.ae_backend == "auto" and spmd_mesh_shape is not None) else a.ae_backend
+        eff_ae_backend = a.ae_backend
         ae_state = state
         if not any(k.startswith("ae.") for k in ae_state):
             if a.ae_ckpt:
@@ -1470,20 +1481,32 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             cond_only_keys = None
             if cond_reg is not None and all(ch.spec.extractor is None for ch in cond_reg._channels.values()):
                 cond_only_keys = frozenset({"padding_mask", *cond_reg.names})
+            _ae_encode_s = 0.0
+            mbs = int(a.micro_bs)
             if live_bridge is not None:
+                use_dev_ae = bool(
+                    live_bridge.ae_encoder is not None
+                    and getattr(live_bridge.ae_encoder, "backend", None) == "device"
+                )
+
                 def _fetch_raws_step(s_idx: int):
                     opt_step = s_idx // a.serial_accum
+                    n_ex_step = world * mbs
                     return [
                         live_bridge.next_raw(
-                            step=opt_step, example_idx=(s_idx * host_world + host_rank) * world + r
+                            step=opt_step, example_idx=(s_idx * host_world + host_rank) * n_ex_step + idx
                         )
-                        for r in range(world)
+                        for idx in range(n_ex_step)
                     ]
+
+                def _prep_live_step_cpu(s_idx: int):
+                    return live_bridge.prepare_many(_fetch_raws_step(s_idx))
 
                 def _fetch_live_step(s_idx: int, pool=None):
                     raws = _fetch_raws_step(s_idx)
-                    if pool is not None and world > 1:
-                        return list(
+                    n_ex_step = len(raws)
+                    if pool is not None and n_ex_step > 1:
+                        adapted = list(
                             pool.map(
                                 lambda item: live_bridge.adapt_batch(
                                     item[1], step=item[2], example_idx=item[3], name=item[0],
@@ -1491,30 +1514,52 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                                 raws,
                             )
                         )
-                    return [
-                        live_bridge.adapt_batch(
-                            raw, step=c_step, example_idx=c_idx, name=ex_name,
-                        )
-                        for ex_name, raw, c_step, c_idx in raws
-                    ]
+                    else:
+                        adapted = [
+                            live_bridge.adapt_batch(
+                                raw, step=c_step, example_idx=c_idx, name=ex_name,
+                            )
+                            for ex_name, raw, c_step, c_idx in raws
+                        ]
+                    if mbs == 1:
+                        return adapted
+                    grouped = []
+                    for r in range(world):
+                        chunk = adapted[r * mbs:(r + 1) * mbs]
+                        bt_r = stack_batches([it[1] for it in chunk])
+                        grouped.append((chunk[0][0], bt_r, chunk[0][2], chunk[0][3], chunk[0][4]))
+                    return grouped
 
-                can_bg_live = (
-                    spmd_prefetcher is not None
-                    and (
-                        live_bridge.ae_encoder is None
-                        or getattr(live_bridge.ae_encoder, "backend", None) != "device"
-                    )
-                )
+                can_bg_live = (spmd_prefetcher is not None and not use_dev_ae)
+                can_bg_raw = (spmd_prefetcher is not None and use_dev_ae)
                 _tpf0 = time.time()
-                if can_bg_live:
+                if use_dev_ae:
+                    if can_bg_raw:
+                        prepped_step = spmd_prefetcher.get_raw(
+                            step, lambda s_idx=step: _prep_live_step_cpu(s_idx),
+                        )
+                    else:
+                        prepped_step = _prep_live_step_cpu(step)
+                    rank_items, _ae_encode_s = live_bridge.finish_many(prepped_step)
+                    if mbs > 1:
+                        grouped = []
+                        for r in range(world):
+                            chunk = rank_items[r * mbs:(r + 1) * mbs]
+                            bt_r = stack_batches([it[1] for it in chunk])
+                            grouped.append((chunk[0][0], bt_r, chunk[0][2], chunk[0][3], chunk[0][4]))
+                        rank_items = grouped
+                    rank_bts = [it[1] for it in rank_items]
+                    pref = spmd_prefetcher._compute(step, rank_bts) if spmd_prefetcher is not None else None
+                elif can_bg_live:
                     rank_items, pref = spmd_prefetcher.get_live(
                         step, lambda pool, s_idx=step: _fetch_live_step(s_idx, pool=pool),
                     )
+                    rank_bts = [it[1] for it in rank_items]
                 else:
                     rank_items = _fetch_live_step(step)
+                    rank_bts = [it[1] for it in rank_items]
                     pref = None
                 _prefetch_wait_s = round(time.time() - _tpf0, 5)
-                rank_bts = [it[1] for it in rank_items]
                 cond_ext_cand = pref.cond_extracted if pref is not None else None
                 cond_ext_dedup = (pref.cond_extracted_dedup or {}) if pref is not None else {}
                 if use_dev_prep and (cond_reg is None or cond_ext_cand is not None):
@@ -1526,23 +1571,44 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _prefetch_submitted = [False]
 
                 def _submit_next_prefetch():
-                    if not _prefetch_submitted[0] and can_bg_live and (step + 1) < n_total_micro:
-                        _prefetch_submitted[0] = True
-                        spmd_prefetcher.submit_live(
-                            step + 1,
-                            lambda pool, s_idx=step + 1: _fetch_live_step(s_idx, pool=pool),
-                            raws_fn=lambda s_idx=step + 1: _fetch_raws_step(s_idx),
-                        )
+                    if not _prefetch_submitted[0] and (step + 1) < n_total_micro:
+                        if can_bg_raw:
+                            _prefetch_submitted[0] = True
+                            spmd_prefetcher.submit_raw(
+                                step + 1, lambda s_idx=step + 1: _prep_live_step_cpu(s_idx),
+                            )
+                        elif can_bg_live:
+                            _prefetch_submitted[0] = True
+                            spmd_prefetcher.submit_live(
+                                step + 1,
+                                lambda pool, s_idx=step + 1: _fetch_live_step(s_idx, pool=pool),
+                                raws_fn=(lambda s_idx=step + 1: _fetch_raws_step(s_idx)) if mbs == 1 else None,
+                            )
             else:
                 batch_pool = [it[1] for it in batches]
                 has_pref_cond = (spmd_prefetcher is not None and cond_reg is not None)
                 need_full_stack = not use_dev_prep or (cond_reg is not None and cond_only_keys is None and not has_pref_cond)
-                batch_indices, rank_bts, stacked_bt = select_rank_batches(
-                    batch_pool,
-                    step * host_world + host_rank,
-                    world,
-                    stack=need_full_stack,
-                )
+
+                def _select_rank_batches_mb(s_idx: int, *, need_stack: bool):
+                    if mbs == 1:
+                        b_idx, r_bts, st_bt = select_rank_batches(
+                            batch_pool, s_idx * host_world + host_rank, world, stack=need_stack,
+                        )
+                        return [batches[i] for i in b_idx], r_bts, st_bt
+                    b_idx, _, _ = select_rank_batches(
+                        batch_pool, s_idx * host_world + host_rank, world * mbs, stack=False,
+                    )
+                    r_items, r_bts = [], []
+                    for r in range(world):
+                        chunk_idx = b_idx[r * mbs:(r + 1) * mbs]
+                        bt_r = stack_batches([batch_pool[i] for i in chunk_idx])
+                        r_bts.append(bt_r)
+                        it0 = batches[chunk_idx[0]]
+                        r_items.append((it0[0], bt_r, it0[2], it0[3], it0[4]))
+                    st_bt = stack_batches(r_bts) if need_stack else None
+                    return r_items, r_bts, st_bt
+
+                rank_items, rank_bts, stacked_bt = _select_rank_batches_mb(step, need_stack=need_full_stack)
                 pref = spmd_prefetcher.get(step, rank_bts) if spmd_prefetcher is not None else None
                 cond_ext_cand = pref.cond_extracted if pref is not None else None
                 cond_ext_dedup = (pref.cond_extracted_dedup or {}) if pref is not None else {}
@@ -1558,11 +1624,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 def _submit_next_prefetch():
                     if not _prefetch_submitted[0] and spmd_prefetcher is not None and (step + 1) < n_total_micro:
                         _prefetch_submitted[0] = True
-                        _, next_rank_bts, _ = select_rank_batches(
-                            batch_pool, (step + 1) * host_world + host_rank, world, stack=False
-                        )
+                        _, next_rank_bts, _ = _select_rank_batches_mb(step + 1, need_stack=False)
                         spmd_prefetcher.submit(step + 1, next_rank_bts)
-                rank_items = [batches[i] for i in batch_indices]
             rank_names = [it[0] for it in rank_items]
             rank_metas = [it[2] for it in rank_items]
             rank_refs = [it[4] for it in rank_items]
@@ -1585,9 +1648,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             phase = {}
             if a.phase_timing and live_bridge is not None:
                 phase["prefetch_wait_s"] = _prefetch_wait_s
+                if _ae_encode_s > 0.0:
+                    phase["ae_encode_s"] = round(_ae_encode_s, 5)
                 if pref is not None:
                     phase["prefetch_bg_s"] = pref.bg_s
-            skip_cand_k1 = (K == 1)
+            skip_cand_k1 = (a.k == 1)
             want_penult = (not skip_cand_k1) and (a.win_pre == "reuse" and step_depth > 1)
             pool = _get_spmd_pool()
             if a.phase_timing:
@@ -1757,7 +1822,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 # and candidate head scoring; build only pair_cache (+ pre-final conds if depth > 1).
                 with ag.suspended(), cand_scope():
                     _, pair_cache = res_pair.candidates_spmd(
-                        encs, trunk.pair_dtype(mk), pair_stacked=pair_st, need_z=False,
+                        encs, trunk.pair_dtype(mk), pair_stacked=pair_st,
+                        need_z=False, allow_dedup=(mbs == 1),
                     )
                     if a.phase_timing:
                         ttnn.synchronize_device(dev)
@@ -1888,36 +1954,43 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     win_keys = None
             else:
                 win_keys = None
-            rank_bws, stacked_bw = gather_winner_batches(rank_bts, win_indices, keys=win_keys)
-            br = MeshBridge(dev, trunk.dtype)
-            m1 = mk if skip_cand_k1 else _trunk_masks_spmd(stacked_bw["padding_mask"])
-            slice_pre_conds = bool(
-                use_dev_prep
-                and (a.win_pre == "suspend" or (skip_cand_k1 and a.win_pre == "reuse"))
-                and step_depth > 1
-            )
-            if slice_pre_conds:
-                if skip_cand_k1:
-                    cp_in_sliced = ck_tt
-                else:
-                    cp_in_sliced = [select_per_rank_candidate(c, win_indices, dev) for c in ck_tt[:-1]]
+            if skip_cand_k1:
+                rank_bws = rank_bts
+                stacked_bw = stack_batches(rank_bws, keys=win_keys)
+                br = MeshBridge(dev, trunk.dtype)
+                m1 = mk
+                slice_pre_conds = bool(
+                    use_dev_prep
+                    and (a.win_pre == "suspend" or a.win_pre == "reuse")
+                    and step_depth > 1
+                )
+                cp_in_sliced = ck_tt if slice_pre_conds else None
+                if not slice_pre_conds:
                     _dealloc_unique(ck_tt)
             else:
-                _dealloc_unique(ck_tt)
-                cp_in_sliced = None
+                rank_bws, stacked_bw = gather_winner_batches(rank_bts, win_indices, keys=win_keys)
+                br = MeshBridge(dev, trunk.dtype)
+                m1 = _trunk_masks_spmd(stacked_bw["padding_mask"])
+                slice_pre_conds = bool(use_dev_prep and a.win_pre == "suspend" and step_depth > 1)
+                if slice_pre_conds:
+                    cp_in_sliced = [select_per_rank_candidate(c, win_indices, dev) for c in ck_tt[:-1]]
+                    _dealloc_unique(ck_tt)
+                else:
+                    _dealloc_unique(ck_tt)
+                    cp_in_sliced = None
 
             glue_saved = None
             if use_dev_win:
                 win_rem = 0 if (step_depth > 1 and glue.condition_on_recycle_remaining) else None
                 s_i_dev, c_last_dev, glue_saved = dev_win_glue.forward(
-                    stacked_bw, win_indices, K,
+                    stacked_bw, (None if skip_cand_k1 else win_indices), K,
                     prefetched=pref, m1_tok=m1[0], recycle_remaining=win_rem,
                     trunk_dtype=trunk.dtype, dev_masters=opt.master,
                 )
                 s_i = None
                 cs = None
             else:
-                if slice_pre_conds:
+                if cp_in_sliced is not None:
                     cs = [glue.conditioning(stacked_bw, 0 if glue.condition_on_recycle_remaining else None)]
                 else:
                     cs = conds_for(stacked_bw, step_depth)
@@ -1933,10 +2006,13 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 and pref.pair_cond_feats is not None
                 and all(x is not None for x in pref.pair_cond_feats)
             ):
-                w_pcf = torch.cat(
-                    [pref.pair_cond_feats[r_i][int(w_r):int(w_r) + 1] for r_i, w_r in enumerate(win_indices)],
-                    dim=0,
-                )
+                if skip_cand_k1:
+                    w_pcf = torch.cat(pref.pair_cond_feats, dim=0)
+                else:
+                    w_pcf = torch.cat(
+                        [pref.pair_cond_feats[r_i][int(w_r):int(w_r) + 1] for r_i, w_r in enumerate(win_indices)],
+                        dim=0,
+                    )
                 gamma_w, beta_w = res_pair.modulation_from_cond_feats(w_pcf, stacked_bw["padding_mask"])
             else:
                 gamma_w, beta_w = res_pair.modulation(stacked_bw)
@@ -1946,7 +2022,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _twz0 = time.time()
             with T.lever_scope(levers):
                 win_pair_dt = trunk.pair_dtype(m1)
-            z_in_pre = res_pair.winner_taped_spmd(pair_cache, encs, win_indices, gamma_w, beta_w, br, win_pair_dt)
+            z_in_pre = res_pair.winner_taped_spmd(
+                pair_cache, encs, (None if skip_cand_k1 else win_indices),
+                gamma_w, beta_w, br, win_pair_dt,
+            )
             if a.phase_timing:
                 ttnn.synchronize_device(dev)
                 phase["win_pair_s"] = round(time.time() - _twz0, 5)
@@ -1972,7 +2051,12 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     win_idx_t = None
                     cond_ext_win = {}
                     for name, t in cond_ext_cand.items():
-                        if cond_ext_dedup.get(name, False):
+                        if skip_cand_k1:
+                            cond_ext_win[name] = (
+                                t.repeat_interleave(mbs, dim=0)
+                                if (mbs > 1 and cond_ext_dedup.get(name, False)) else t
+                            )
+                        elif cond_ext_dedup.get(name, False):
                             cond_ext_win[name] = t
                         else:
                             if win_idx_t is None:
@@ -2006,7 +2090,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         cond_dealloc.append(s_i_cond_val)
                 if use_dev_win and cond_reg.has_target("cond"):
                     dc_win_global_bcast = (
-                        all(ch.spec.kind == "global" for ch in cond_reg.channels_for("cond"))
+                        mbs == 1
+                        and all(ch.spec.kind == "global" for ch in cond_reg.channels_for("cond"))
                         and (m1[0] is None)
                     )
                     if dc_win_global_bcast:
@@ -2444,8 +2529,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 if gp.requires_grad:
                     state_res[f"glue.{gn}"] = gp.detach()
         dfolds = DeviceFolds(state_res, dev)
+        _grad_ckpt = True if a.grad_checkpoint == "on" else (False if a.grad_checkpoint == "off" else None)
         with dfolds.recording(device_pack=pack) as sd:
             trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on")
+            trunk.grad_checkpoint = _grad_ckpt
             RB["prewarmed"] = len([m.prewarm(a.n, 1) for m in trimuls(trunk) if hasattr(m, "prewarm")])
             if real:
                 dheads = DeviceHeads(glue, dev, state=sd)
@@ -2538,18 +2625,17 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             factory_split = FactoryStaticSplit(glue)
             if use_dev_win_glue:
                 dev_win_glue = DeviceWinnerGlue(glue, factory_split, dev, tracer=spmd_tracer)
-            if live_bridge is None or live_bridge.ae_encoder is None or getattr(live_bridge.ae_encoder, "backend", None) != "device":
-                spmd_prefetcher = SPMDPrefetcher(
-                    factory_split,
-                    res_pair=res_pair,
-                    cond_reg=cond_reg,
-                    use_process=(world > 1),
-                    live_bridge=live_bridge,
-                )
-                # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
-                # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
-                if torch.get_num_threads() > 4:
-                    torch.set_num_threads(2)
+            spmd_prefetcher = SPMDPrefetcher(
+                factory_split,
+                res_pair=res_pair,
+                cond_reg=cond_reg,
+                use_process=(world > 1 and int(a.micro_bs) == 1),
+                live_bridge=live_bridge,
+            )
+            # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
+            # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
+            if torch.get_num_threads() > 4:
+                torch.set_num_threads(2)
         refold_hook = make_rfd4_refold_hook(
             trunk, glue if real else None,
             host_glue_params=host_glue_params,
@@ -2569,6 +2655,13 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 in_place=True,
                 sync_host=False,
             )
+        if live_bridge is not None and live_bridge.ae_encoder is not None:
+            if spmd_tracer is not None and hasattr(live_bridge.ae_encoder, "attach_tracer"):
+                live_bridge.ae_encoder.attach_tracer(spmd_tracer)
+            if getattr(live_bridge.ae_encoder, "backend", None) == "device" and hasattr(live_bridge.ae_encoder, "_ensure_loaded"):
+                # Preload frozen AE weights on device before SPMDMeshTracer allocates its DRAM hole
+                # and before background prefetch calls prepare_encode().
+                live_bridge.ae_encoder._ensure_loaded()
 
         def _sync_host_glue_params():
             if not host_glue_params:
@@ -3156,6 +3249,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 if spmd_mesh_shape is not None:
                     spmd_fields = dict(
                         mesh=f"{spmd_mesh_shape[0]}x{spmd_mesh_shape[1]}",
+                        micro_bs=int(a.micro_bs),
                         spmd_zero1=bool(spmd_opt.use_zero1_muon),
                         spmd_trace=bool(use_spmd_trace),
                         spmd_dev_prep=bool(a.spmd_dev_prep),
@@ -3440,6 +3534,7 @@ def train_rfd4(
     resident: bool = True,
     mesh: str | None = None,
     serial_accum: int = 1,
+    micro_bs: int = 1,
     conditioning=None,
     ae_encoder=None,
     ae_backend: str = "auto",
@@ -3487,6 +3582,8 @@ def train_rfd4(
         argv += ["--mesh", str(mesh)]
     if serial_accum and int(serial_accum) > 1:
         argv += ["--serial-accum", str(int(serial_accum))]
+    if micro_bs and int(micro_bs) > 1:
+        argv += ["--micro-bs", str(int(micro_bs))]
     if depth_override:
         argv += ["--depth-override", str(int(depth_override))]
     if metrics_jsonl:

@@ -422,11 +422,13 @@ class FrozenAEEncoder:
     the frozen AE never touches the training tape).
 
     ``backend``:
-      * ``"auto"``: use TT device ``RFD4AutoEncoder`` when ``ttnn`` is active on a single chip,
+      * ``"auto"``: use TT device ``RFD4AutoEncoder`` whenever a TT device or MeshDevice is active,
         otherwise pure-PyTorch ``ae_fold.encode`` on host.
-      * ``"device"``: force TT device ``RFD4AutoEncoder(..., parts=("encoder",))``.
+      * ``"device"``: force TT device ``RFD4AutoEncoder(..., parts=("encoder",), fast_encoder=True)``.
       * ``"torch"``: force pure-PyTorch ``ae_fold.fold(..., "encoder")`` + ``ae_fold.encode()``.
     """
+
+    supports_batch: bool = True
 
     def __init__(
         self,
@@ -445,6 +447,7 @@ class FrozenAEEncoder:
         self._requested_backend = backend
         self._active_backend: Optional[str] = None
         self._encoder: Any = None
+        self._tracer: Any = None
         self._load_count = 0
 
     @property
@@ -456,6 +459,34 @@ class FrozenAEEncoder:
     def active_backend(self) -> Optional[str]:
         return self._active_backend
 
+    @property
+    def backend(self) -> str:
+        """Active backend once loaded, else resolved/requested backend."""
+        return self._active_backend or self._resolve_backend()
+
+    def _resolve_backend(self) -> str:
+        backend = self._requested_backend
+        if backend != "auto":
+            return backend
+        try:
+            import sys
+            if "ttnn" in sys.modules:
+                from tt_bio import tenstorrent as T
+                dev = getattr(T, "_device", None)
+                return "device" if dev is not None else "torch"
+        except Exception:
+            pass
+        return "torch"
+
+    def is_device_backend(self) -> bool:
+        return self.backend == "device"
+
+    def attach_tracer(self, tracer) -> None:
+        """Wire an ``SPMDMeshTracer`` into the on-device AE encoder for MeshTrace replay."""
+        self._tracer = tracer
+        if self._encoder is not None and hasattr(self._encoder, "set_tracer"):
+            self._encoder.set_tracer(tracer)
+
     def _extract_ae_sd(self) -> dict:
         if self._state_dict is not None:
             sd = self._state_dict
@@ -465,6 +496,9 @@ class FrozenAEEncoder:
         ae_sub = {k[len("autoencoder."):]: v for k, v in sd.items() if k.startswith("autoencoder.")}
         if ae_sub:
             return ae_sub
+        ae_short = {k[len("ae."):]: v for k, v in sd.items() if k.startswith("ae.")}
+        if ae_short:
+            return ae_short
         if any(k.startswith("encoder.") for k in sd):
             return dict(sd)
         raise KeyError(
@@ -477,29 +511,19 @@ class FrozenAEEncoder:
             return
         import torch
         ae_sd = self._extract_ae_sd()
-        backend = self._requested_backend
-        if backend == "auto":
-            try:
-                import sys
-                if "ttnn" in sys.modules:
-                    from tt_bio import tenstorrent as T
-                    # Only use device AE when a single TT device is already open (not a MeshDevice).
-                    dev = getattr(T, "_DEVICE", None)
-                    backend = "device" if (dev is not None and not hasattr(dev, "get_device_ids")) else "torch"
-                else:
-                    backend = "torch"
-            except Exception:
-                backend = "torch"
+        backend = self._resolve_backend()
         if backend == "device":
             import sys
             from tt_bio.rfd4.autoencoder import RFD4AutoEncoder
             if "tt_bio.autograd" in sys.modules:
                 from tt_bio import autograd as ag
                 with ag.suspended(), torch.no_grad():
-                    self._encoder = RFD4AutoEncoder(ae_sd, parts=("encoder",))
+                    self._encoder = RFD4AutoEncoder(ae_sd, parts=("encoder",), fast_encoder=True)
             else:
                 with torch.no_grad():
-                    self._encoder = RFD4AutoEncoder(ae_sd, parts=("encoder",))
+                    self._encoder = RFD4AutoEncoder(ae_sd, parts=("encoder",), fast_encoder=True)
+            if self._tracer is not None and hasattr(self._encoder, "set_tracer"):
+                self._encoder.set_tracer(self._tracer)
         else:
             from tt_bio.rfd4 import ae_fold as AF
             with torch.no_grad():
@@ -507,27 +531,37 @@ class FrozenAEEncoder:
         self._active_backend = backend
         self._load_count += 1
 
-    def encode(self, batch: Mapping[str, Any], noise=None) -> dict:
-        """Run the frozen AE encoder under ``torch.no_grad()`` and return ``{z_latent, mean, ...}``."""
-        import sys
-        import torch
-
+    def prepare_encode(self, batch: Mapping[str, Any]):
+        """Pure-CPU input validation + AE feature extraction (thread-safe once loaded)."""
         self._ensure_loaded()
         bt = _to_torch_tree(batch)
         if bt.get("coords_nm") is None and bt.get("coords") is not None:
             bt = dict(bt)
             bt["coords_nm"] = bt["coords"].float() / 10.0
         validate_raw_batch(bt, require_ae_inputs=True)
+        if self._active_backend == "device" and hasattr(self._encoder, "prepare_encode"):
+            return self._encoder.prepare_encode(bt)
+        return bt
 
+    def encode_prepared(self, prepared, noise=None) -> dict:
+        """Execute a ``prepare_encode`` payload under ``torch.no_grad()``."""
+        import sys
+        import torch
+
+        self._ensure_loaded()
         with torch.no_grad():
             if self._active_backend == "device":
                 if "tt_bio.autograd" in sys.modules:
                     from tt_bio import autograd as ag
                     with ag.suspended():
-                        return self._encoder.encode(bt, noise=noise)
-                return self._encoder.encode(bt, noise=noise)
+                        return self._encoder.encode_prepared(prepared, noise=noise)
+                return self._encoder.encode_prepared(prepared, noise=noise)
             from tt_bio.rfd4 import ae_fold as AF
-            return AF.encode(self._encoder, bt, noise=noise)
+            return AF.encode(self._encoder, prepared, noise=noise)
+
+    def encode(self, batch: Mapping[str, Any], noise=None) -> dict:
+        """Run the frozen AE encoder under ``torch.no_grad()`` and return ``{z_latent, mean, ...}``."""
+        return self.encode_prepared(self.prepare_encode(batch), noise=noise)
 
     def __call__(self, batch: Mapping[str, Any], noise=None) -> dict:
         return self.encode(batch, noise=noise)
@@ -751,7 +785,22 @@ class RFD4BatchBridge:
             if not bool(lat_t.isfinite().all()):
                 raise ValueError(f"Frozen AE encoder returned non-finite z_latent on example {ex_name!r}.")
 
-        # 3) Expand example to K exploration candidates along dim 0.
+        # 3) Expand example to K exploration candidates along dim 0 & run flow-matching corruption.
+        return self._corrupt_one(ex_name, bt, meta, rng, ca_t, lat_t)
+
+    def _corrupt_one(
+        self,
+        ex_name: str,
+        bt: dict,
+        meta: dict,
+        rng: np.random.Generator,
+        ca_t,
+        lat_t,
+    ) -> Tuple[str, dict, dict, dict, dict]:
+        import torch
+        from . import rfd4_objective as RO
+
+        N = int(bt["padding_mask"].shape[1])
         K = self.exploration_k
         expanded = _repeat_tree(bt, K)
         ca_k = ca_t.expand(K, -1, -1).contiguous().double().numpy()
@@ -787,6 +836,204 @@ class RFD4BatchBridge:
         expanded["strict_feats"] = True
 
         return ex_name, expanded, meta, {}, {}
+
+    def prepare_many(
+        self,
+        raw_items: list[Tuple[str, Mapping[str, Any], int, int]],
+    ) -> dict:
+        """Pure-CPU batch prep for ``finish_many`` (safe in background prefetch thread once AE is loaded).
+
+        Normalizes ``M`` raw examples, draws per-example RNG state bit-identical to :meth:`adapt_batch`,
+        stacks all examples needing AE encoding into one ``[M_ae, N, ...]`` batch, and precomputes CPU
+        AE features when using the on-device AE backend.
+        """
+        import torch
+
+        entries: list[dict] = []
+        ae_indices: list[int] = []
+        ae_ns: set[int] = set()
+        can_batch_ae = bool(
+            self.ae_encoder is not None
+            and (isinstance(self.ae_encoder, FrozenAEEncoder) or getattr(self.ae_encoder, "supports_batch", False))
+        )
+
+        for ex_name, raw_batch, step, example_idx in raw_items:
+            bt = dict(_to_torch_tree(raw_batch))
+            ex_name = ex_name or self._name_for(bt, 0)
+            depth = self.recycle_depth(step)
+            meta = {"depth": int(depth), "seed": self.seed, "winners": np.array([-1], dtype=np.int64)}
+
+            if bt.get("coords_nm") is None and bt.get("coords") is not None:
+                bt["coords_nm"] = bt["coords"].float() / 10.0
+            elif bt.get("coords") is None and bt.get("coords_nm") is not None:
+                bt["coords"] = bt["coords_nm"].float() * 10.0
+
+            for bkey in ("padding_mask", "is_in_context_conditioning", "supports_local_latent", "is_resolved_mask"):
+                if bkey in bt and torch.is_tensor(bt[bkey]) and bt[bkey].dtype != torch.bool:
+                    bt[bkey] = bt[bkey].bool()
+
+            if (
+                isinstance(bt.get("x_1"), Mapping)
+                and isinstance(bt.get("x_t"), Mapping)
+                and isinstance(bt.get("t"), Mapping)
+            ):
+                validate_raw_batch(bt, require_ae_inputs=False, latent_dim=self.latent_dim)
+                bt["strict_feats"] = True
+                entries.append({"kind": "precorrupted", "result": (ex_name, bt, meta, {}, {})})
+                continue
+
+            _lat_name, pre_lat = _extract_precomputed_latents(bt)
+            need_ae = pre_lat is None
+            B, N = validate_raw_batch(bt, require_ae_inputs=need_ae, latent_dim=self.latent_dim)
+            if B != 1:
+                raise ValueError(
+                    f"adapt_batch_many() expects single-example items (B=1), got B={B} for {ex_name!r}."
+                )
+            rng = np.random.default_rng(np.random.SeedSequence([self.seed, int(step), int(example_idx)]))
+            x1_in = bt.get("x_1") if isinstance(bt.get("x_1"), Mapping) else {}
+            if "bb_ca" in x1_in and x1_in["bb_ca"] is not None:
+                ca_t = x1_in["bb_ca"].float()
+            elif bt.get("bb_ca") is not None:
+                ca_t = bt["bb_ca"].float()
+            else:
+                ca_t = bt["coords_nm"][:, :, 1, :].float()
+
+            if pre_lat is not None:
+                entries.append({
+                    "kind": "ready", "ex_name": ex_name, "bt": bt, "meta": meta,
+                    "rng": rng, "ca_t": ca_t, "lat_t": pre_lat.float(), "N": N,
+                })
+                continue
+
+            if self.ae_encoder is None:
+                raise KeyError(
+                    f"Batch {ex_name!r} has no precomputed latents ('local_latents' / 'z_latent' / "
+                    f"x_1['local_latents']) and no frozen AE encoder was provided. Pass ae_encoder=... "
+                    f"(or --ae-backend device|torch) or include precomputed 'local_latents' [B, N, {self.latent_dim}]."
+                )
+            ae_noise = (
+                torch.from_numpy(rng.standard_normal((1, N, self.latent_dim)).astype(np.float32))
+                if self.sample_ae_noise else None
+            )
+            idx = len(entries)
+            entries.append({
+                "kind": "need_ae", "ex_name": ex_name, "bt": bt, "meta": meta,
+                "rng": rng, "ca_t": ca_t, "ae_noise": ae_noise, "N": N,
+            })
+            ae_indices.append(idx)
+            ae_ns.add(N)
+
+        batched_ae = None
+        if ae_indices and can_batch_ae and len(ae_ns) == 1:
+            ae_bts = [entries[i]["bt"] for i in ae_indices]
+            common_keys = set(ae_bts[0].keys())
+            for d in ae_bts[1:]:
+                common_keys &= set(d.keys())
+            stacked: dict[str, Any] = {}
+            for k in common_keys:
+                v0 = ae_bts[0][k]
+                if not (torch.is_tensor(v0) and v0.ndim >= 1 and int(v0.shape[0]) == 1):
+                    continue
+                tail = tuple(int(x) for x in v0.shape[1:])
+                if all(
+                    torch.is_tensor(d[k])
+                    and tuple(int(x) for x in d[k].shape[1:]) == tail
+                    and d[k].dtype == v0.dtype
+                    for d in ae_bts[1:]
+                ):
+                    stacked[k] = torch.cat([d[k] for d in ae_bts], dim=0)
+            stacked_noise = (
+                torch.cat([entries[i]["ae_noise"] for i in ae_indices], dim=0)
+                if self.sample_ae_noise else None
+            )
+            ae_prepped = (
+                self.ae_encoder.prepare_encode(stacked)
+                if hasattr(self.ae_encoder, "prepare_encode") and getattr(self.ae_encoder, "_encoder", None) is not None
+                else None
+            )
+            batched_ae = {
+                "indices": ae_indices,
+                "N": next(iter(ae_ns)),
+                "stacked": stacked,
+                "noise": stacked_noise,
+                "prepped": ae_prepped,
+            }
+        return {"entries": entries, "batched_ae": batched_ae}
+
+    def finish_many(
+        self,
+        prepped_step: dict,
+    ) -> Tuple[list[Tuple[str, dict, dict, dict, dict]], float]:
+        """Run batched AE encoding (on device or host) and finish per-example corruption.
+
+        Returns ``(adapted_items, ae_encode_s)``.
+        """
+        import torch
+
+        entries = prepped_step["entries"]
+        batched_ae = prepped_step["batched_ae"]
+        t_ae0 = time.perf_counter()
+
+        if batched_ae is not None:
+            ae_indices = batched_ae["indices"]
+            N = batched_ae["N"]
+            noise = batched_ae["noise"]
+            with torch.no_grad():
+                if batched_ae["prepped"] is not None:
+                    enc_out = self.ae_encoder.encode_prepared(batched_ae["prepped"], noise=noise)
+                elif noise is not None:
+                    enc_out = self.ae_encoder(batched_ae["stacked"], noise=noise)
+                else:
+                    enc_out = self.ae_encoder(batched_ae["stacked"])
+            raw_z = enc_out["z_latent"] if isinstance(enc_out, Mapping) else enc_out
+            z_all = torch.as_tensor(raw_z, dtype=torch.float32)
+            want_all = (len(ae_indices), N, self.latent_dim)
+            if tuple(int(d) for d in z_all.shape) != want_all:
+                raise ValueError(
+                    f"Frozen AE encoder returned z_latent with shape {tuple(z_all.shape)}, expected {want_all}."
+                )
+            if not bool(z_all.isfinite().all()):
+                raise ValueError("Frozen AE encoder returned non-finite z_latent in batched encode.")
+            for pos, idx in enumerate(ae_indices):
+                entries[idx]["lat_t"] = z_all[pos : pos + 1]
+                entries[idx]["kind"] = "ready"
+        else:
+            for e in entries:
+                if e["kind"] != "need_ae":
+                    continue
+                noise = e["ae_noise"]
+                with torch.no_grad():
+                    enc_out = self.ae_encoder(e["bt"], noise=noise) if noise is not None else self.ae_encoder(e["bt"])
+                raw_z = enc_out["z_latent"] if isinstance(enc_out, Mapping) else enc_out
+                lat_t = torch.as_tensor(raw_z, dtype=torch.float32)
+                want_lat = (1, e["N"], self.latent_dim)
+                if tuple(int(d) for d in lat_t.shape) != want_lat:
+                    raise ValueError(
+                        f"Frozen AE encoder returned z_latent with shape {tuple(lat_t.shape)}, expected {want_lat}."
+                    )
+                if not bool(lat_t.isfinite().all()):
+                    raise ValueError(f"Frozen AE encoder returned non-finite z_latent on example {e['ex_name']!r}.")
+                e["lat_t"] = lat_t
+                e["kind"] = "ready"
+
+        ae_encode_s = time.perf_counter() - t_ae0
+
+        results: list[Tuple[str, dict, dict, dict, dict]] = []
+        for e in entries:
+            if e["kind"] == "precorrupted":
+                results.append(e["result"])
+            else:
+                results.append(
+                    self._corrupt_one(e["ex_name"], e["bt"], e["meta"], e["rng"], e["ca_t"], e["lat_t"])
+                )
+        return results, ae_encode_s
+
+    def adapt_batch_many(
+        self,
+        raw_items: list[Tuple[str, Mapping[str, Any], int, int]],
+    ) -> Tuple[list[Tuple[str, dict, dict, dict, dict]], float]:
+        """Batch-encode and corrupt ``M`` raw examples in a single AE call (SPMD-native)."""
+        return self.finish_many(self.prepare_many(raw_items))
 
     def next_raw(
         self,
