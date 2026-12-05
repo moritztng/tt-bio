@@ -177,10 +177,18 @@ void kernel_main() {
 #endif
     };
 
-    run_stage1();
-    for (uint32_t gi = 1; gi < num_groups; ++gi) {
+    if constexpr (GATHER_SPLIT == 0) {
+        // Pure NCRISC gather: pipeline Stage 1(gi+1) with NCRISC gather(gi) + Stage 2(gi)!
         run_stage1();
-        run_stage2(group_masked(gi - 1));
+        for (uint32_t gi = 1; gi < num_groups; ++gi) {
+            run_stage1();
+            run_stage2(group_masked(gi - 1));
+        }
+        run_stage2(group_masked(num_groups - 1));
+    } else {
+        for (uint32_t gi = 0; gi < num_groups; ++gi) {
+            run_stage1();
+            run_stage2(group_masked(gi));
+        }
     }
-    run_stage2(group_masked(num_groups - 1));
 }

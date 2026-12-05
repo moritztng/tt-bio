@@ -18,7 +18,8 @@ void kernel_main() {
 
     const uint32_t first_unit = get_arg_val<uint32_t>(0);
     const uint32_t num_units = get_arg_val<uint32_t>(1);
-    const uint32_t bank_shift = get_arg_val<uint32_t>(2);
+    const uint32_t unit_stride = get_arg_val<uint32_t>(2);
+    const uint32_t bank_shift = get_arg_val<uint32_t>(3);
     if (num_units == 0) {
         return;
     }
@@ -103,7 +104,7 @@ void kernel_main() {
     };
 
     for (uint32_t ui = 0; ui < num_units; ++ui) {
-        const uint32_t u = first_unit + ui;
+        const uint32_t u = first_unit + ui * unit_stride;
         const uint32_t b = u / NtNt;
         const uint32_t rem = u - b * NtNt;
         const uint32_t it = rem / Nt;

@@ -83,12 +83,10 @@ void kernel_main() {
         cb_push_back(cb_out, TILE_H);
     };
 
-    run_unpack();
-    for (uint32_t gi = 1; gi < num_groups; ++gi) {
+    for (uint32_t gi = 0; gi < num_groups; ++gi) {
         run_unpack();
         run_transpose();
     }
-    run_transpose();
 #else
     unary_op_init_common(cb_in0, cb_out);
     for (uint32_t gi = 0; gi < num_groups; ++gi) {
