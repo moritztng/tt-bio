@@ -309,22 +309,31 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
     num_groups = B * Nt * Nt * Ct
     _, core_grid, cg1, cg2, work1, work2 = _split(device, num_groups)
 
-    IN_CB, P_CB, G_CB, MASK_CB, MSCRATCH_CB, ONES_CB, DP_CB, DG_CB, STAGE_CB = (
-        0, 1, 2, 3, 4, 5, 16, 17, 24
+    IN_CB, P_CB, G_CB, MASK_CB, MSCRATCH_CB, ONES_CB, T0_CB, T1_CB, T2_CB, DP_CB, DG_CB, STAGE_CB = (
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 24
     )
+    in_depth = GROUP_TILES * (2 if da.dtype == ttnn.bfloat16 else 1)
     cbs = [
-        _cb(IN_CB, 8, da.dtype, core_grid),
+        _cb(IN_CB, in_depth, da.dtype, core_grid),
         _cb(STAGE_CB, GROUP_TILES, da.dtype, core_grid),
         _cb(P_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
         _cb(G_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
         _cb(DP_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
         _cb(DG_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
     ]
+    if da.dtype == ttnn.bfloat16:
+        cbs += [
+            _cb(ONES_CB, 1, ttnn.bfloat16, core_grid),
+            _cb(T0_CB, 8, ttnn.bfloat16, core_grid),
+            _cb(T1_CB, 8, ttnn.bfloat16, core_grid),
+            _cb(T2_CB, 8, ttnn.bfloat16, core_grid),
+        ]
+    elif has_mask:
+        cbs.append(_cb(ONES_CB, 1, ttnn.bfloat16, core_grid))
     if has_mask:
         cbs += [
-            _cb(MASK_CB, 8, ttnn.bfloat16, core_grid),
+            _cb(MASK_CB, in_depth, ttnn.bfloat16, core_grid),
             _cb(MSCRATCH_CB, 1, ttnn.bfloat16, core_grid),
-            _cb(ONES_CB, 1, ttnn.bfloat16, core_grid),
         ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     block = 0
@@ -344,7 +353,7 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
         core_ranges=core_grid,
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
-        common_runtime_args=[0, 0, 0, 0, 0],
+        common_runtime_args=[0, 0, 0, 0],
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -353,7 +362,7 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
         core_ranges=core_grid,
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
-        common_runtime_args=[0, 0, 0, 0],
+        common_runtime_args=[0, 0, 0, 0, 0],
         config=ttnn.WriterConfigDescriptor(),
         defines=[("PACKED_GRAD", "1")] if packed else [],
     )
@@ -365,11 +374,12 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
             IN_CB, P_CB, G_CB, DP_CB, DG_CB,
             1 if da.dtype == ttnn.float32 else 0,
             1 if has_mask else 0, MASK_CB, ONES_CB,
+            T0_CB, T1_CB, T2_CB,
         ],
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
-            fp32_dest_acc_en=True,
+            fp32_dest_acc_en=(da.dtype == ttnn.float32),
         ),
     )
     return {"kernels": [reader, writer, compute], "cbs": cbs}
@@ -389,12 +399,12 @@ def trimul_gated_move_bw(da, xw, p_slice: int, g_slice: int, out=None, mask=None
             for _ in range(2)
         )
     has_mask = mask is not None
-    reader_ct = [_ELEM_BYTES[da.dtype], 24, 0, 1, 2, TILE, TILE, FACE, FACE,
+    reader_ct = [_ELEM_BYTES[da.dtype], 24, 0, 1, TILE, TILE, FACE, FACE,
                  1 if has_mask else 0, 3, 4, 5]
     for t in (da, xw, mask if has_mask else xw):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    writer_ct = [16, 17]
-    for t in (dp, dg):
+    writer_ct = [16, 17, 2]
+    for t in (dp, dg, xw):
         writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
     key = (_dev_key(device), B, C, N, int(xw.shape[3]), da.dtype, has_mask, g.x, g.y,
@@ -406,12 +416,12 @@ def trimul_gated_move_bw(da, xw, p_slice: int, g_slice: int, out=None, mask=None
         )
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = [
-        da.buffer_address(), xw.buffer_address(), p_slice // TILE, g_slice // TILE,
+        da.buffer_address(), xw.buffer_address(), p_slice // TILE,
         mask.buffer_address() if has_mask else 0,
     ]
     writer.common_runtime_args = [
         p_slice // TILE, g_slice // TILE,
-        dp.buffer_address(), dg.buffer_address(),
+        dp.buffer_address(), dg.buffer_address(), xw.buffer_address(),
     ]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
     STATS["gated_bw"][0] += 1
@@ -1098,15 +1108,16 @@ def eligible_back_ln_bw(dy, x, gamma) -> bool:
     return ok
 
 
-def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct):
+def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct, ct_r: int):
     B, C, N, _ = (int(d) for d in x.shape)
     Nt, Ct = N // TILE, C // TILE
+    ct_w = Ct - ct_r
     units = B * Nt * Nt * 2
     _, core_grid, cg1, cg2, work1, work2 = _split(device, units)
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     stage_bytes = C * 1024
+    stage_depth = 2 if ct_w > 0 else 1
     cbs = [
-        _cb(0, 2 * Ct, bf16, core_grid),
         _cb(2, Ct, bf16, core_grid),
         _cb(3, Ct, bf16, core_grid),
         _cb(4, 1, bf16, core_grid),
@@ -1118,8 +1129,14 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         _cb(10, Ct, f32, core_grid),
         _cb(11, Ct, f32, core_grid),
         _cb(16, 2 * Ct, bf16, core_grid),
-        _cb_paged(24, 1, bf16, core_grid, stage_bytes),
+        _cb_paged(24, stage_depth, bf16, core_grid, stage_bytes),
     ]
+    if ct_r > 0:
+        cbs.append(_cb(0, (16 if ct_w > 0 else 2) * ct_r, bf16, core_grid))
+    if ct_w > 0:
+        cbs.append(_cb(1, 3 * ct_w, bf16, core_grid))
+    if ct_r > 0 and ct_w > 0:
+        cbs.append(_cb_paged(12, 2, bf16, core_grid, 32))
     _, mean_fix, _, _ = _ln_scaler_bits(C, eps)
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     first = 0
@@ -1154,7 +1171,7 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         kernel_source=str(KERNEL_DIR / "compute_back_ln.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
-        compile_time_args=[Ct, mean_fix],
+        compile_time_args=[Ct, mean_fix, ct_r],
         runtime_args=cr,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -1171,19 +1188,22 @@ def trimul_back_ln(x, gamma, beta, eps: float = 1e-5, memory_config=None):
     mc = memory_config or ttnn.DRAM_MEMORY_CONFIG
     B, C, N = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
     Nt, Ct = N // TILE, C // TILE
+    ct_r = ((5 * Ct) // 8) if (Ct >= 2 and C <= 384) else Ct
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([B, N, N, C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc
     )
     scaler, _, _, eps_bits = _ln_scaler_bits(C, eps)
-    reader_ct = [Nt, Ct, scaler, eps_bits]
+    reader_ct = [Nt, Ct, scaler, eps_bits, ct_r]
     for t in (x, gamma, beta):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    writer_ct = [Nt, Ct] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    writer_ct = [Nt, Ct, ct_r] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
-    key = (_dev_key(device), B, C, N, float(eps), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
+    key = (_dev_key(device), B, C, N, float(eps), ct_r, g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN.get(key)
     if entry is None:
-        entry = _CACHE_BACK_LN[key] = _build_back_ln(x, gamma, beta, out, eps, device, reader_ct, writer_ct)
+        entry = _CACHE_BACK_LN[key] = _build_back_ln(
+            x, gamma, beta, out, eps, device, reader_ct, writer_ct, ct_r
+        )
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = [x.buffer_address(), gamma.buffer_address(), beta.buffer_address()]
     writer.common_runtime_args = [out.buffer_address()]
