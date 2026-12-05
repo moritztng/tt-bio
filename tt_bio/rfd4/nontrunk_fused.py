@@ -536,7 +536,8 @@ def pair_embed_pack(
 ):
     """Decode compact ``[1, total_trs, 32 * w_u32]`` uint32 ROW_MAJOR indices into ``[1, total_trs*32, k_pack]`` bf16 TILE.
 
-    ``pack_bytes=1`` packs 4 uint8 fields per uint32; ``pack_bytes=2`` packs 2 uint16 fields per uint32.
+    ``pack_bytes=1`` packs 4 uint8 fields per uint32; ``pack_bytes=2`` packs 2 uint16 fields per uint32;
+    ``pack_bytes=3`` packs 4 RFD4 fields into a single uint32 word ``[oh0:8][oh1:8][oh2:4][scalar:12]``.
     ``oh_specs`` is a list of ``(col_offset, dim)`` for each one-hot field (in the exact order
     their indices appear in each element's packed record). If ``has_scalar`` is True,
     the field immediately after ``len(oh_specs)`` holds the packed binary+ternary bitfield.
@@ -544,23 +545,33 @@ def pair_embed_pack(
     dev = packed_idx.device()
     if not _is_real_device(dev):
         raise RuntimeError("pair_embed_pack requires a real ttnn device")
-    if pack_bytes not in (1, 2):
-        raise ValueError(f"pair_embed_pack pack_bytes must be 1 or 2, got {pack_bytes}")
+    if pack_bytes not in (1, 2, 3):
+        raise ValueError(f"pair_embed_pack pack_bytes must be 1, 2, or 3, got {pack_bytes}")
     shape = tuple(int(d) for d in packed_idx.shape)
     total_trs = int(shape[-2])
     row_u32 = int(shape[-1])
     if row_u32 % _TILE != 0:
         raise ValueError(f"packed_idx last dim must be multiple of 32, got {shape}")
     w_u32 = row_u32 // _TILE
-    fields_per_u32 = 4 // pack_bytes
-    w_fields = w_u32 * fields_per_u32
     n_oh = len(oh_specs)
     n_bin = len(bin_slots)
-    if n_oh > _MAX_OH or n_bin > _MAX_BIN or (n_oh + int(has_scalar)) > w_fields or k_pack % _TILE != 0:
-        raise ValueError(
-            f"pair_embed_pack unsupported descriptor: n_oh={n_oh}, n_bin={n_bin}, "
-            f"w_fields={w_fields}, pack_bytes={pack_bytes}, k_pack={k_pack}"
-        )
+    if pack_bytes == 3:
+        if w_u32 != 1 or n_oh != 3 or not has_scalar or k_pack % _TILE != 0 or n_bin > _MAX_BIN:
+            raise ValueError(
+                f"pair_embed_pack pack_bytes=3 requires w_u32=1, n_oh=3, has_scalar=True, got "
+                f"w_u32={w_u32}, n_oh={n_oh}, has_scalar={has_scalar}, k_pack={k_pack}"
+            )
+        w_fields = 4
+        page_bytes = _TILE * 4
+    else:
+        fields_per_u32 = 4 // pack_bytes
+        w_fields = w_u32 * fields_per_u32
+        if n_oh > _MAX_OH or n_bin > _MAX_BIN or (n_oh + int(has_scalar)) > w_fields or k_pack % _TILE != 0:
+            raise ValueError(
+                f"pair_embed_pack unsupported descriptor: n_oh={n_oh}, n_bin={n_bin}, "
+                f"w_fields={w_fields}, pack_bytes={pack_bytes}, k_pack={k_pack}"
+            )
+        page_bytes = _TILE * w_fields * pack_bytes
 
     Wt = k_pack // _TILE
     out = _empty_like_dev((1, total_trs * _TILE, k_pack), ttnn.bfloat16, dev)
@@ -577,7 +588,6 @@ def pair_embed_pack(
         rd_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
         wr_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
 
-        page_bytes = _TILE * w_fields * pack_bytes
         cbs = [
             _cb(0, 2, ttnn.uint32, crs, page_size=page_bytes),  # cb_idx (2 pages)
             _cb(16, 2 * Wt, ttnn.bfloat16, crs),                # cb_out (double-buffered Wt bf16 tiles)

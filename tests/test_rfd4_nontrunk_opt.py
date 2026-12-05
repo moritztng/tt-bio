@@ -322,7 +322,12 @@ def test_encode_static_batch_and_packed_u32_parity(monkeypatch, k, dedup):
         "canonical_polymer_ordering": torch.cat([b["canonical_polymer_ordering"] for b in rank_bts], dim=0),
     }
 
-    batched = rp.encode_static_batch(rank_bts, stacked=stacked)
+    if k > 1 and not dedup:
+        # Non-dedup multi-example batches intentionally defer to SPMDPrefetcher's 4-thread encode_static.
+        assert rp.encode_static_batch(rank_bts, stacked=stacked) is None
+        batched = rp.encode_static_batch(rank_bts, stacked=stacked, force=True)
+    else:
+        batched = rp.encode_static_batch(rank_bts, stacked=stacked)
     assert batched is not None
     static_encs, pair_stacked = batched
     assert len(static_encs) == world
@@ -495,7 +500,7 @@ def test_all_six_blackhole_kernels_parity():
             for t in (x_tt, lnw_tt, gam_tt, bet_tt, g_tt, z_tt, dBl_tt, dGl_tt, dlnw_tt, dx_hi, dx_lo):
                 ttnn.deallocate(t)
 
-        # 3. pair_embed_pack bit-exact (both pack_bytes=1 and pack_bytes=2)
+        # 3. pair_embed_pack bit-exact (pack_bytes=1, pack_bytes=2, and pack_bytes=3 1-word RFD4 bitfield)
         total_trs = 32
         total_elems = total_trs * 32
         f0 = torch.randint(0, 31, (1, total_elems), dtype=torch.int32)
@@ -512,9 +517,11 @@ def test_all_six_blackhole_kernels_parity():
         tv = f3[0] >> 2
         ref[:, 96 + 7] = torch.where(tv == 1, 1.0, torch.where(tv == 2, -1.0, 0.0)).to(torch.bfloat16)
 
-        for pb in (1, 2):
+        for pb in (1, 2, 3):
             if pb == 1:
                 pk = (f0 | (f1 << 8) | (f2 << 16) | (f3 << 24)).reshape(1, total_trs, 32).contiguous()
+            elif pb == 3:
+                pk = (f0 | (f1 << 8) | (f2 << 16) | (f3 << 20)).reshape(1, total_trs, 32).contiguous()
             else:
                 pk = torch.stack([f0 | (f1 << 16), f2 | (f3 << 16)], dim=-1).reshape(1, total_trs, 64).contiguous()
             pk_tt = ttnn.from_torch(pk, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
@@ -524,6 +531,27 @@ def test_all_six_blackhole_kernels_parity():
             )
             assert torch.equal(ttnn.to_torch(out_tt).reshape(total_elems, 128), ref)
             ttnn.deallocate(pk_tt); ttnn.deallocate(out_tt)
+
+        # Also test pack_bytes=3 with full RFD4 768 scalar states (8 binary bits + 1 ternary slot -> 10 bits).
+        f3_rfd4 = torch.randint(0, 768, (1, total_elems), dtype=torch.int32)
+        ref_rfd4 = torch.zeros(total_elems, 128, dtype=torch.bfloat16)
+        for idx, (off, dim) in zip((f0[0], f1[0], f2[0]), ((0, 30), (32, 64), (96, 5))):
+            m = idx < dim
+            rows = torch.nonzero(m, as_tuple=False).squeeze(-1)
+            ref_rfd4[rows, off + idx[rows].long()] = 1.0
+        rfd4_bin_slots = [5, 6, 7, 8, 9, 11, 12, 13]
+        for bi, slot in enumerate(rfd4_bin_slots):
+            ref_rfd4[:, 96 + slot] = (((f3_rfd4[0] >> bi) & 1) != 0).to(torch.bfloat16)
+        tv4 = f3_rfd4[0] >> 8
+        ref_rfd4[:, 96 + 10] = torch.where(tv4 == 1, 1.0, torch.where(tv4 == 2, -1.0, 0.0)).to(torch.bfloat16)
+        pk3 = (f0 | (f1 << 8) | (f2 << 16) | (f3_rfd4 << 20)).reshape(1, total_trs, 32).contiguous()
+        pk3_tt = ttnn.from_torch(pk3, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev)
+        out3_tt = pair_embed_pack(
+            pk3_tt, k_pack=128, oh_specs=[(0, 30), (32, 64), (96, 5)],
+            has_scalar=True, misc_off=96, bin_slots=rfd4_bin_slots, tern_slot=10, pack_bytes=3,
+        )
+        assert torch.equal(ttnn.to_torch(out3_tt).reshape(total_elems, 128), ref_rfd4)
+        ttnn.deallocate(pk3_tt); ttnn.deallocate(out3_tt)
 
         # 4. transpose_f32_exact bit-exact
         for shp in [(64, 96), (384, 12), (14, 12, 384), (4, 128, 64)]:
