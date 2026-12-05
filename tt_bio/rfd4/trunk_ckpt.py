@@ -48,6 +48,13 @@ class PairCkptPlan:
     recompute_zn: bool = False   # drop zn in live PairTransition fwd and recompute exact bf16 in bwd
     tri_compress_min_mb: int = 64  # mbs=4 threshold (MiB) for live TriMul bfp8 compression
     tri_compress_skip_ln: bool = False  # keep LayerNorm inputs in exact bf16 inside compressed TriMul
+    compact_tri: bool = False    # evict cheap-to-recompute live TriMul intermediates (exact bf16)
+    tri_evict_mask: int = 7      # bitmask: 1=in_norm, 2=a/b_gated_move, 4=back_ln+p_out
+    compress_tri_xw: bool = False  # store live TriMul xw [B,N,N,1408] in bfp8 (exact bf16 fwd/LN)
+    compress_tri_x: bool = False   # store live TriMul bmm output x [B,N,N,256] in bfp8
+    mlp_act_tri_live: Optional[int] = None  # optional tri_live override when tr_hidden_dtype==bfp8
+    mlp_act_compress_tri_xw: Optional[bool] = None  # optional compress_tri_xw when tr_hidden_dtype==bfp8
+    mlp_act_compress_tri_x: Optional[bool] = None   # optional compress_tri_x when tr_hidden_dtype==bfp8
 
 
 def parse_pair_ckpt_spec(
@@ -93,6 +100,13 @@ def parse_pair_ckpt_spec(
                     recompute_zn=base.recompute_zn,
                     tri_compress_min_mb=base.tri_compress_min_mb,
                     tri_compress_skip_ln=base.tri_compress_skip_ln,
+                    compact_tri=base.compact_tri,
+                    tri_evict_mask=base.tri_evict_mask,
+                    compress_tri_xw=base.compress_tri_xw,
+                    compress_tri_x=base.compress_tri_x,
+                    mlp_act_tri_live=base.mlp_act_tri_live,
+                    mlp_act_compress_tri_xw=base.mlp_act_compress_tri_xw,
+                    mlp_act_compress_tri_x=base.mlp_act_compress_tri_x,
                 )
             return PairCkptPlan(pair_full_groups=k, split_pu=True)
         return _parse_explicit_plan(tail, n_groups=n_groups, n_pu=n_pu)
@@ -116,6 +130,10 @@ def _parse_explicit_plan(expr: str, *, n_groups: int, n_pu: int) -> PairCkptPlan
         recompute_zn=False,
         tri_compress_min_mb=64,
         tri_compress_skip_ln=False,
+        compact_tri=False,
+        tri_evict_mask=7,
+        compress_tri_xw=False,
+        compress_tri_x=False,
     )
     if expr in ("split", "sublayer"):
         return PairCkptPlan(**kw)
@@ -148,6 +166,18 @@ def _parse_explicit_plan(expr: str, *, n_groups: int, n_pu: int) -> PairCkptPlan
                 kw["recompute_zn"] = False
             elif tok == "ctriskipln":
                 kw["tri_compress_skip_ln"] = True
+            elif tok == "cmptri":
+                kw["compact_tri"] = True
+            elif tok == "nocmptri":
+                kw["compact_tri"] = False
+            elif tok == "ctrixw":
+                kw["compress_tri_xw"] = True
+            elif tok == "noctrixw":
+                kw["compress_tri_xw"] = False
+            elif tok == "ctrix":
+                kw["compress_tri_x"] = True
+            elif tok == "noctrix":
+                kw["compress_tri_x"] = False
             else:
                 raise ValueError(f"Unknown pair ckpt token: {tok!r}")
             continue
@@ -178,6 +208,14 @@ def _parse_explicit_plan(expr: str, *, n_groups: int, n_pu: int) -> PairCkptPlan
             kw["tri_compress_min_mb"] = max(1, iv)
         elif k in ("ctriskipln", "tri_compress_skip_ln"):
             kw["tri_compress_skip_ln"] = bool(iv)
+        elif k in ("cmptri", "compact_tri"):
+            kw["compact_tri"] = bool(iv)
+        elif k in ("trievict", "tri_evict_mask"):
+            kw["tri_evict_mask"] = max(0, min(iv, 7))
+        elif k in ("ctrixw", "compress_tri_xw"):
+            kw["compress_tri_xw"] = bool(iv)
+        elif k in ("ctrix", "compress_tri_x"):
+            kw["compress_tri_x"] = bool(iv)
         else:
             raise ValueError(f"Unknown pair ckpt key: {k!r}")
     return PairCkptPlan(**kw)
@@ -389,6 +427,388 @@ def compress_tape_subgraph(
     return len(compressed_recs)
 
 
+def compact_trimul_tape(
+    u: Any,
+    zb: Any,
+    tri_mod: Any,
+    pair_mask: Any,
+    *,
+    evict_mask: int = 7,
+    compress_xw: bool = False,
+    compress_x: bool = False,
+) -> dict[str, int]:
+    """Shrink DRAM retained by a live taped ``TriangleMultiplication`` via exact recompute & optional BFP8.
+
+    Identifies the standard fused taped ``TriangleMultiplication`` subgraph between ``zb`` and ``u``:
+      ``zb -> layer_norm (x_norm_in) -> in_proj_gout (xw) -> 2x gated_move (a, b) -> bmm (x)``
+      ``-> back_ln (x_normed) -> linear (p_out) -> out_gate (u)``
+
+    - ``evict_mask & 1``: evict ``x_norm_in`` (201 MB at mbs=4) and recompute exact bf16
+      ``layer_norm(zb)`` right before ``in_proj_gout`` backward.
+    - ``evict_mask & 2``: evict ``a_chunk`` + ``b_chunk`` (268 MB at mbs=4) and recompute exact
+      bf16 ``trimul_gated_move(xw, ...)`` right before BMM backward.
+    - ``evict_mask & 4``: evict ``x_normed`` + ``p_out`` (336 MB at mbs=4) and recompute exact
+      bf16 ``back_ln(x)`` + ``out_proj(x_normed)`` once across ``out_gate`` and ``out_p`` backward.
+    - ``compress_xw``: cast ``xw`` (738 -> 392 MB) to ``bfloat8_b`` for backward storage only
+      (forward and both LayerNorms stay exact ``bfloat16``).
+    - ``compress_x``: cast BMM output ``x`` (134 -> 71 MB) to ``bfloat8_b`` for backward storage.
+
+    Falls back gracefully per component if the subgraph does not match the fused topology.
+    """
+    import ttnn
+    from .. import autograd as ag
+    from .. import ops
+    from .. import tenstorrent as T
+    from .. import trimul_fused as TF
+
+    stats = {"evicted": 0, "compressed": 0, "saved_bytes": 0}
+    if not isinstance(u, ag.Tensor) or u.node is None or not isinstance(zb, ag.Tensor):
+        return stats
+    if evict_mask == 0 and not compress_xw and not compress_x:
+        return stats
+
+    # Walk subgraph backwards from u, stopping at zb and leaves.
+    zb_id = id(zb)
+    visited_nodes: dict[int, Any] = {}
+    consumers_of: dict[int, list[Any]] = {}
+    stack = [u]
+    seen_t: set[int] = set()
+    while stack:
+        t = stack.pop()
+        tid = id(t)
+        if tid in seen_t:
+            continue
+        seen_t.add(tid)
+        node = t.node
+        if node is None or tid == zb_id:
+            continue
+        nid = id(node)
+        if nid not in visited_nodes:
+            visited_nodes[nid] = node
+            for p in node.parents:
+                pid = id(p)
+                consumers_of.setdefault(pid, []).append(node)
+                if pid != zb_id and p.node is not None and pid not in seen_t:
+                    stack.append(p)
+
+    def _qual(node) -> str:
+        return getattr(node.fn, "__qualname__", "") if node is not None else ""
+
+    def _uniq_cons(t) -> list[Any]:
+        return list({id(n): n for n in consumers_of.get(id(t), [])}.values())
+
+    def _is_dram_bf16(t) -> bool:
+        if not isinstance(t, ag.Tensor) or t.node is None or not t.evictable or t.shares is not None:
+            return False
+        v = t.value
+        try:
+            return (
+                v is not None
+                and v.is_allocated()
+                and v.dtype == ttnn.bfloat16
+                and v.layout == ttnn.TILE_LAYOUT
+                and v.memory_config().buffer_type == ttnn.BufferType.DRAM
+            )
+        except Exception:
+            return False
+
+    def _set_val(t, v) -> None:
+        t.value = v
+        if t.box is not None:
+            t.box[0] = v
+
+    # Match fused TriMul topology structurally from u backwards.
+    u_node = u.node
+    p_out = xw = x_normed = x_chunk = a_chunk = b_chunk = bmm_node = x_norm_in = inproj_node = None
+    if "trimul_out_gate" in _qual(u_node) and len(u_node.parents) == 2:
+        p_out, xw = u_node.parents[0], u_node.parents[1]
+    if (
+        p_out is not None
+        and p_out.node is not None
+        and ("_taped_linear" in _qual(p_out.node) or "_v_matmul" in _qual(p_out.node))
+        and p_out.node.parents
+    ):
+        x_normed = p_out.node.parents[0]
+    if x_normed is not None and x_normed.node is not None and "trimul_back_ln" in _qual(x_normed.node) and x_normed.node.parents:
+        x_chunk = x_normed.node.parents[0]
+    if x_chunk is not None and x_chunk.node is not None and len(x_chunk.node.parents) >= 2:
+        cand_a, cand_b = x_chunk.node.parents[0], x_chunk.node.parents[1]
+        if (
+            cand_a.node is not None
+            and cand_b.node is not None
+            and "trimul_gated_move" in _qual(cand_a.node)
+            and "trimul_gated_move" in _qual(cand_b.node)
+            and cand_a.node.parents
+            and cand_b.node.parents
+            and cand_a.node.parents[0] is xw
+            and cand_b.node.parents[0] is xw
+        ):
+            a_chunk, b_chunk, bmm_node = cand_a, cand_b, x_chunk.node
+    if xw is not None and xw.node is not None and "trimul_in_proj_gout" in _qual(xw.node) and xw.node.parents:
+        cand_xn = xw.node.parents[0]
+        if (
+            cand_xn.node is not None
+            and cand_xn.node.parents
+            and cand_xn.node.parents[0] is zb
+            and ("layer_norm" in _qual(cand_xn.node) or "ln_bw" in _qual(cand_xn.node))
+        ):
+            x_norm_in, inproj_node = cand_xn, xw.node
+
+    # Decide which exact components are safe to evict / compress.
+    do_in_norm = bool(
+        (evict_mask & 1)
+        and x_norm_in is not None
+        and inproj_node is not None
+        and _is_dram_bf16(x_norm_in)
+        and _uniq_cons(x_norm_in) == [inproj_node]
+    )
+
+    pair_mask_v = getattr(pair_mask, "value", pair_mask) if pair_mask is not None else None
+    slice_c = int(tri_mod._hidden)
+    dram_mc = ttnn.DRAM_MEMORY_CONFIG
+    mask_a_v = None
+    if pair_mask_v is not None and TF.FUSED_MASK:
+        try:
+            if len(pair_mask_v.shape) == 3:
+                mask_a_v = pair_mask_v
+        except Exception:
+            mask_a_v = None
+
+    with ops.suspend_tape():
+        do_ab = bool(
+            (evict_mask & 2)
+            and a_chunk is not None
+            and b_chunk is not None
+            and bmm_node is not None
+            and xw is not None
+            and _is_dram_bf16(a_chunk)
+            and _is_dram_bf16(b_chunk)
+            and _is_dram_bf16(xw)
+            and _uniq_cons(a_chunk) == [bmm_node]
+            and _uniq_cons(b_chunk) == [bmm_node]
+            and TF.eligible_gated_move(xw.value, slice_c, dram_mc, mask=mask_a_v)
+            and TF.eligible_gated_move(xw.value, slice_c, dram_mc, mask=None)
+        )
+
+    def _raw_w(w):
+        return w.value if isinstance(w, ag.Tensor) else w
+
+    out_norm_w = _raw_w(tri_mod.out_norm_weight)
+    out_norm_b = _raw_w(tri_mod.out_norm_bias)
+    with ops.suspend_tape():
+        do_tail = bool(
+            (evict_mask & 4)
+            and p_out is not None
+            and x_normed is not None
+            and x_chunk is not None
+            and _is_dram_bf16(p_out)
+            and _is_dram_bf16(x_normed)
+            and _is_dram_bf16(x_chunk)
+            and _uniq_cons(p_out) == [u_node]
+            and _uniq_cons(x_normed) == [p_out.node]
+            and TF.eligible_back_ln(x_chunk.value, out_norm_w, out_norm_b, dram_mc)
+        )
+
+    do_comp_xw = bool(compress_xw and xw is not None and _is_dram_bf16(xw))
+    do_comp_x = bool(compress_x and x_chunk is not None and _is_dram_bf16(x_chunk))
+
+    if not (do_in_norm or do_ab or do_tail or do_comp_xw or do_comp_x):
+        return stats
+
+    # Per-node hook lists executed in strict order:
+    #   before_decomp -> before_recomp -> orig_fn(g) -> after_recomp -> after_decomp
+    node_hooks: dict[int, dict[str, Any]] = {}
+
+    def _hooks(node):
+        nid = id(node)
+        h = node_hooks.get(nid)
+        if h is None:
+            h = node_hooks[nid] = {
+                "node": node,
+                "before_decomp": [],
+                "before_recomp": [],
+                "after_recomp": [],
+                "after_decomp": [],
+            }
+        return h
+
+    def _safe_dealloc(v) -> None:
+        try:
+            if v is not None and v.is_allocated():
+                ttnn.deallocate(v)
+        except Exception:
+            pass
+
+    def _register_bfp8(t, reader_nodes: list[Any]) -> None:
+        uniq_readers = list({id(n): n for n in reader_nodes if n is not None}.values())
+        if not uniq_readers:
+            return
+        orig_bytes = _tensor_nbytes(t.value)
+        with ops.suspend_tape(), ag._no_param_scan():
+            comp = ttnn.typecast(t.value, ttnn.bfloat8_b)
+            ttnn.deallocate(t.value)
+        _set_val(t, comp)
+        stats["compressed"] += 1
+        stats["saved_bytes"] += max(0, orig_bytes - _tensor_nbytes(comp))
+        state = {"decompressed": False, "remaining": len(uniq_readers)}
+
+        def _before(_t=t, _st=state):
+            if not _st["decompressed"]:
+                with ops.suspend_tape(), ag._no_param_scan():
+                    comp_v = _t.value
+                    full_v = ttnn.typecast(comp_v, ttnn.bfloat16)
+                    ttnn.deallocate(comp_v)
+                _set_val(_t, full_v)
+                _st["decompressed"] = True
+
+        def _after(_t=t, _st=state):
+            _st["remaining"] -= 1
+            if _st["remaining"] <= 0:
+                _safe_dealloc(_t.value)
+
+        for rn in uniq_readers:
+            h = _hooks(rn)
+            h["before_decomp"].append(_before)
+            h["after_decomp"].append(_after)
+
+    # 1. Evict x_norm_in -> recompute exact bf16 layer_norm(zb) before in_proj_gout.bw
+    if do_in_norm:
+        nb = _tensor_nbytes(x_norm_in.value)
+        with ops.suspend_tape(), ag._no_param_scan():
+            ttnn.deallocate(x_norm_in.value)
+        stats["evicted"] += 1
+        stats["saved_bytes"] += nb
+        ln_ckc = T.ln_compute_kernel_config(tri_mod.compute_kernel_config)
+        in_w, in_b = _raw_w(tri_mod.in_norm_weight), _raw_w(tri_mod.in_norm_bias)
+
+        def _recomp_in_norm(_xn=x_norm_in, _zb=zb, _w=in_w, _b=in_b, _ckc=ln_ckc):
+            with ops.suspend_tape(), ag._no_param_scan():
+                v = ttnn.layer_norm(_zb.value, weight=_w, bias=_b, epsilon=1e-5, compute_kernel_config=_ckc)
+            _set_val(_xn, v)
+
+        def _free_in_norm(_xn=x_norm_in):
+            _safe_dealloc(_xn.value)
+
+        h = _hooks(inproj_node)
+        h["before_recomp"].append(_recomp_in_norm)
+        h["after_recomp"].append(_free_in_norm)
+
+    # 2. Evict a_chunk + b_chunk -> recompute exact bf16 trimul_gated_move(xw) before bmm.bw
+    if do_ab:
+        nb = _tensor_nbytes(a_chunk.value) + _tensor_nbytes(b_chunk.value)
+        with ops.suspend_tape(), ag._no_param_scan():
+            ttnn.deallocate(a_chunk.value)
+            ttnn.deallocate(b_chunk.value)
+            mask_a_own = ttnn.clone(mask_a_v) if mask_a_v is not None else None
+        stats["evicted"] += 2
+        stats["saved_bytes"] += nb
+        pa_off, ga_off = T.gp_off("p_a", slice_c), T.gp_off("g_a", slice_c)
+        pb_off, gb_off = T.gp_off("p_b", slice_c), T.gp_off("g_b", slice_c)
+
+        def _recomp_ab(
+            _a=a_chunk, _b=b_chunk, _xw=xw,
+            _pa=pa_off, _ga=ga_off, _pb=pb_off, _gb=gb_off, _sc=slice_c, _mc=dram_mc, _mk=mask_a_own,
+        ):
+            with ops.suspend_tape(), ag._no_param_scan():
+                av = TF.trimul_gated_move(_xw.value, _pa, _ga, _sc, memory_config=_mc, mask=_mk)
+                bv = TF.trimul_gated_move(_xw.value, _pb, _gb, _sc, memory_config=_mc, mask=None)
+            _set_val(_a, av)
+            _set_val(_b, bv)
+
+        def _free_ab(_a=a_chunk, _b=b_chunk, _mk=mask_a_own):
+            _safe_dealloc(_a.value)
+            _safe_dealloc(_b.value)
+            if _mk is not None:
+                _safe_dealloc(_mk)
+
+        h = _hooks(bmm_node)
+        h["before_recomp"].append(_recomp_ab)
+        h["after_recomp"].append(_free_ab)
+
+    # 3. Evict x_normed + p_out -> recompute x_normed ONCE in out_gate.bw, reuse in out_p.bw
+    if do_tail:
+        nb = _tensor_nbytes(p_out.value) + _tensor_nbytes(x_normed.value)
+        with ops.suspend_tape(), ag._no_param_scan():
+            ttnn.deallocate(p_out.value)
+            ttnn.deallocate(x_normed.value)
+        stats["evicted"] += 2
+        stats["saved_bytes"] += nb
+        on_w, on_b = out_norm_w, out_norm_b
+        op_w, op_b = _raw_w(tri_mod.out_p_weight), _raw_w(tri_mod.p_out_bias)
+        mm_ckc = tri_mod.compute_kernel_config
+        tail_state = {"xn_ready": False}
+
+        def _ensure_x_normed(_xn=x_normed, _x=x_chunk, _w=on_w, _b=on_b, _mc=dram_mc, _st=tail_state):
+            if not _st["xn_ready"]:
+                with ops.suspend_tape(), ag._no_param_scan():
+                    xnv = TF.trimul_back_ln(_x.value, _w, _b, 1e-5, memory_config=_mc)
+                _set_val(_xn, xnv)
+                _st["xn_ready"] = True
+
+        def _recomp_out_gate(_p=p_out, _xn=x_normed, _w=op_w, _b=op_b, _ckc=mm_ckc):
+            _ensure_x_normed()
+            with ops.suspend_tape(), ag._no_param_scan():
+                pv = T._trimul_out_proj(_xn.value, _w, _ckc, _b)
+            _set_val(_p, pv)
+
+        def _free_p_out(_p=p_out):
+            _safe_dealloc(_p.value)
+
+        def _free_x_normed(_xn=x_normed, _st=tail_state):
+            _safe_dealloc(_xn.value)
+            _st["xn_ready"] = False
+
+        hu = _hooks(u_node)
+        hu["before_recomp"].append(_recomp_out_gate)
+        hu["after_recomp"].append(_free_p_out)
+
+        hp = _hooks(p_out.node)
+        hp["before_recomp"].append(_ensure_x_normed)
+        hp["after_recomp"].append(_free_x_normed)
+
+    # 4. Optional BFP8 storage compression for xw (738 -> 392 MB) and/or x_chunk (134 -> 71 MB)
+    if do_comp_xw:
+        xw_readers = list(_uniq_cons(xw))
+        if do_ab:
+            xw_readers.append(bmm_node)
+        _register_bfp8(xw, xw_readers)
+
+    if do_comp_x:
+        x_readers = list(_uniq_cons(x_chunk))
+        if do_tail:
+            x_readers.append(u_node)
+            x_readers.append(p_out.node)
+        _register_bfp8(x_chunk, x_readers)
+
+    # Install composed wrappers on each touched node.
+    for h in node_hooks.values():
+        node = h["node"]
+        orig_fn = node.fn
+        bd = tuple(h["before_decomp"])
+        br = tuple(h["before_recomp"])
+        ar = tuple(h["after_recomp"])
+        ad = tuple(h["after_decomp"])
+
+        def _make_wrap(_fn=orig_fn, _bd=bd, _br=br, _ar=ar, _ad=ad):
+            def _wrapped(g):
+                for f in _bd:
+                    f()
+                for f in _br:
+                    f()
+                try:
+                    return _fn(g)
+                finally:
+                    for f in _ar:
+                        f()
+                    for f in _ad:
+                        f()
+            return _wrapped
+
+        node.fn = _make_wrap()
+
+    return stats
+
+
 def compressed_pair_transition(
     pu,
     zb,
@@ -438,6 +858,7 @@ def compressed_pair_transition(
     ckc = pu.compute_kernel_config
     mm_ckc = pu.mm_ckc
     dtype = pu.dtype
+    h_dtype = dtype if compress_h1 else getattr(pu, "tr_hidden_dtype", dtype)
     use_min_mm = eligible_pair_transition(zb_t.value, w1.value, w2.value)
     w1_ckc = bfp8_fidelity(mm_ckc, zb_t.value, w1.value) if use_min_mm else mm_ckc
 
@@ -447,15 +868,15 @@ def compressed_pair_transition(
             compute_kernel_config=ckc,
         )
         zn_shape = zn_v.shape
-        # Exact bf16 forward (zero forward drift) with fused ReLU (no pre_relu tensor).
+        # Exact forward with fused ReLU (no pre_relu tensor); honors pu.tr_hidden_dtype (e.g. bfp8 under mlp_act).
         if use_min_mm:
             h1_bf16 = _minimal_mm(
-                zn_v, w1.value, bias=b1.value, activation="relu", ckc=w1_ckc, dtype=dtype,
+                zn_v, w1.value, bias=b1.value, activation="relu", ckc=w1_ckc, dtype=h_dtype,
             )
         else:
             h1_bf16 = _pmm.or_linear(
                 ttnn.linear, zn_v, w1.value, bias=b1.value,
-                dtype=dtype, activation="relu",
+                dtype=h_dtype, activation="relu",
                 compute_kernel_config=mm_ckc,
             )
         if recompute_zn:
@@ -795,7 +1216,17 @@ def run_pair_update_plan(
             if is_live:
                 u = run_tri(tri_mod, zb)
                 ag.release_dead([u], [zb])
-                if plan.compress_tri:
+                if plan.compact_tri:
+                    compact_trimul_tape(
+                        u,
+                        zb,
+                        tri_mod,
+                        pair_mask,
+                        evict_mask=plan.tri_evict_mask,
+                        compress_xw=plan.compress_tri_xw,
+                        compress_x=plan.compress_tri_x,
+                    )
+                elif plan.compress_tri:
                     compress_tape_subgraph(
                         [u],
                         [zb],
@@ -876,6 +1307,43 @@ def run_pass_pair_plan(
             compress_tri=False,
             split_full_groups=int(z.shape[0]) >= 6,
         )
+    elif (
+        plan.mlp_act_tri_live is not None
+        or plan.mlp_act_compress_tri_xw is not None
+        or plan.mlp_act_compress_tri_x is not None
+    ):
+        has_bfp8_mlp = any(
+            getattr(pu, "tr_hidden_dtype", None) == ttnn.bfloat8_b
+            for pu in trunk.pair_updates
+            if pu is not None
+        )
+        if has_bfp8_mlp:
+            plan = PairCkptPlan(
+                pair_full_groups=plan.pair_full_groups,
+                split_pu=plan.split_pu,
+                biases_live=plan.biases_live,
+                write_live=plan.write_live,
+                trans_live=plan.trans_live,
+                tri_live=plan.mlp_act_tri_live if plan.mlp_act_tri_live is not None else plan.tri_live,
+                compress_trans=plan.compress_trans,
+                compress_tri=plan.compress_tri,
+                split_full_groups=plan.split_full_groups,
+                recompute_zn=plan.recompute_zn,
+                tri_compress_min_mb=plan.tri_compress_min_mb,
+                tri_compress_skip_ln=plan.tri_compress_skip_ln,
+                compact_tri=plan.compact_tri,
+                tri_evict_mask=plan.tri_evict_mask,
+                compress_tri_xw=(
+                    plan.mlp_act_compress_tri_xw
+                    if plan.mlp_act_compress_tri_xw is not None
+                    else plan.compress_tri_xw
+                ),
+                compress_tri_x=(
+                    plan.mlp_act_compress_tri_x
+                    if plan.mlp_act_compress_tri_x is not None
+                    else plan.compress_tri_x
+                ),
+            )
 
     _nested_pu_plan = PairCkptPlan(
         split_pu=True,
