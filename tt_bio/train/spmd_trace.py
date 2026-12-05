@@ -695,13 +695,13 @@ def _prefetch_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
 
 
 class SPMDPrefetcher:
-    """Single-slot background prefetcher computing step ``t+1``'s weight-free features during step ``t``.
+    """Multi-step ring-buffered background prefetcher for SPMD weight-free host features.
 
     Computes freshly from ``rank_bts`` on every step (zero cross-step batch caching), touches
-    zero trainable weights and zero ``ttnn`` handles, and hides host feature extraction behind
-    the device step. When ``use_process=True``, runs feature extraction (and live batch
-    adaptation when ``live_bridge.ae_encoder is None``) inside a spawned OS subprocess with its
-    own Python GIL so GIL-holding ``ttnn`` C++ readbacks never starve prefetching.
+    zero trainable weights and zero ``ttnn`` handles, and hides host DataLoader + feature
+    extraction behind the pure-C++ ``replay_win_pair_bwd_fold`` + optimizer trace window with
+    a configurable ``prefetch_depth`` ring buffer so rare DataLoader parse spikes never stall
+    the mesh. A single FIFO background worker preserves exact sequential ``DataLoader`` order.
     """
 
     def __init__(
@@ -711,24 +711,22 @@ class SPMDPrefetcher:
         res_pair=None,
         cond_reg=None,
         max_workers: Optional[int] = None,
-        use_process: bool = False,
-        live_bridge=None,
+        prefetch_depth: int = 4,
     ):
         self.factory_split = factory_split
         self.res_pair = res_pair
         self.cond_reg = cond_reg
-        self._live_bridge = live_bridge
+        self.prefetch_depth = max(1, int(prefetch_depth))
         self._n_workers = (
             2 if max_workers is None else max(1, int(max_workers))
         )
         self._inner = ThreadPoolExecutor(max_workers=self._n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
-        self._pending: Optional[Tuple[int, Future]] = None
+        self._pending: dict[int, Future] = {}
         self._ir_bufs: Optional[list[torch.Tensor]] = None
         self._ir_buf_shape: Optional[tuple] = None
         self._cf_bufs: Optional[list[torch.Tensor]] = None
         self._cf_buf_shape: Optional[tuple] = None
-        self._use_process = bool(use_process)
         self._proc = None
         self._req_w = None
         self._res_r = None
@@ -820,15 +818,17 @@ class SPMDPrefetcher:
         world = len(rank_bts)
         k_local = int(rank_bts[0]["padding_mask"].shape[0])
         n_tok = int(rank_bts[0]["padding_mask"].shape[1])
-        # Double-buffer contiguous ir_static across steps (eliminates ~100 MB mmap/page-fault churn per step).
+        # Ring-buffer contiguous ir_static across steps (eliminates ~100 MB mmap/page-fault churn per step
+        # while preventing aliasing across ``prefetch_depth`` queued steps + active step).
         ir_shape = (world * k_local, n_tok, ir_pad_in)
-        if self._ir_bufs is None or self._ir_buf_shape != ir_shape:
+        n_slots = max(2, self.prefetch_depth + 2)
+        if self._ir_bufs is None or self._ir_buf_shape != ir_shape or len(self._ir_bufs) != n_slots:
             self._ir_bufs = [
-                torch.zeros(ir_shape, dtype=torch.float32),
-                torch.zeros(ir_shape, dtype=torch.float32),
+                torch.zeros(ir_shape, dtype=torch.float32)
+                for _ in range(n_slots)
             ]
             self._ir_buf_shape = ir_shape
-        ir_static = self._ir_bufs[step_idx & 1]
+        ir_static = self._ir_bufs[step_idx % len(self._ir_bufs)]
         ir_static.zero_()
 
         # Vectorized batched fast path across all `world` ranks (collapses 32x Python
@@ -1063,34 +1063,13 @@ class SPMDPrefetcher:
         )
 
     def submit(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> None:
-        if self._proc_pending is not None and self._proc_pending[0] == step_idx:
+        if step_idx in self._pending:
             return
-        if self._pending is not None and self._pending[0] == step_idx:
-            return
-        if self._ensure_process():
-            import pickle as _pickle
-            try:
-                self._req_w.send_bytes(
-                    _pickle.dumps(("static", step_idx, list(rank_bts)), protocol=_pickle.HIGHEST_PROTOCOL)
-                )
-                self._proc_pending = (step_idx, "static")
-                return
-            except Exception:
-                self._proc_failed = True
-                self._proc_pending = None
-        self._pending = (step_idx, self._bg.submit(self._compute, step_idx, rank_bts))
+        self._pending[step_idx] = self._bg.submit(self._compute, step_idx, rank_bts)
 
     def get(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
-        if self._proc_pending is not None and self._proc_pending == (step_idx, "static"):
-            import pickle as _pickle
-            self._proc_pending = None
-            msg = _pickle.loads(self._res_r.recv_bytes())
-            if msg[0] == "ok":
-                return msg[2]
-            raise RuntimeError(f"SPMDPrefetcher subprocess error: {msg[1]}")
-        if self._pending is not None and self._pending[0] == step_idx:
-            _, fut = self._pending
-            self._pending = None
+        fut = self._pending.pop(step_idx, None)
+        if fut is not None:
             return fut.result()
         return self._compute(step_idx, rank_bts)
 
@@ -1108,90 +1087,37 @@ class SPMDPrefetcher:
             print(f"[PF_DEBUG] step={step_idx} fetch={(t1-t0)*1e3:.1f}ms compute={(t2-t1)*1e3:.1f}ms total={(t2-t0)*1e3:.1f}ms", flush=True)
         return rank_items, pref
 
-    def submit_live(self, step_idx: int, fetch_fn, *, raws_fn=None) -> None:
-        if self._proc_pending is not None and self._proc_pending[0] == step_idx:
+    def submit_live(self, step_idx: int, fetch_fn) -> None:
+        if step_idx in self._pending:
             return
-        if self._pending is not None and self._pending[0] == step_idx:
-            return
-        if (
-            raws_fn is not None
-            and self._live_bridge is not None
-            and self._live_bridge.ae_encoder is None
-            and self._ensure_process()
-        ):
-            import pickle as _pickle
-            try:
-                raws = raws_fn()
-                self._req_w.send_bytes(
-                    _pickle.dumps(("live", step_idx, raws), protocol=_pickle.HIGHEST_PROTOCOL)
-                )
-                self._proc_pending = (step_idx, "live")
-                return
-            except Exception:
-                self._proc_failed = True
-                self._proc_pending = None
-        self._pending = (step_idx, self._bg.submit(self._compute_live, step_idx, fetch_fn))
+        self._pending[step_idx] = self._bg.submit(self._compute_live, step_idx, fetch_fn)
 
     def get_live(self, step_idx: int, fetch_fn) -> Tuple[list, PrefetchedStep]:
-        if self._proc_pending is not None and self._proc_pending == (step_idx, "live"):
-            import pickle as _pickle
-            self._proc_pending = None
-            msg = _pickle.loads(self._res_r.recv_bytes())
-            if msg[0] == "ok":
-                return msg[2], msg[3]
-            raise RuntimeError(f"SPMDPrefetcher subprocess error: {msg[1]}")
-        if self._pending is not None and self._pending[0] == step_idx:
-            _, fut = self._pending
-            self._pending = None
+        fut = self._pending.pop(step_idx, None)
+        if fut is not None:
             return fut.result()
         return self._compute_live(step_idx, fetch_fn)
 
     def submit_raw(self, step_idx: int, prep_fn) -> None:
-        if self._pending is not None and self._pending[0] == step_idx:
+        if step_idx in self._pending:
             return
-        self._pending = (step_idx, self._bg.submit(prep_fn))
+        self._pending[step_idx] = self._bg.submit(prep_fn)
 
     def get_raw(self, step_idx: int, prep_fn):
-        if self._pending is not None and self._pending[0] == step_idx:
-            _, fut = self._pending
-            self._pending = None
+        fut = self._pending.pop(step_idx, None)
+        if fut is not None:
             return fut.result()
         return prep_fn()
 
     def close(self) -> None:
-        if self._proc is not None:
-            import pickle as _pickle
+        for fut in list(self._pending.values()):
             try:
-                if self._proc_pending is not None:
-                    self._res_r.recv_bytes()
-                    self._proc_pending = None
+                fut.cancel()
+                if not fut.cancelled():
+                    fut.result(timeout=5.0)
             except Exception:
                 pass
-            try:
-                self._req_w.send_bytes(_pickle.dumps(("stop",), protocol=_pickle.HIGHEST_PROTOCOL))
-            except Exception:
-                pass
-            for conn in (self._req_w, self._res_r):
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-            try:
-                self._proc.join(timeout=2.0)
-                if self._proc.is_alive():
-                    self._proc.terminate()
-            except Exception:
-                pass
-            self._proc = None
-            self._req_w = None
-            self._res_r = None
-        if self._pending is not None:
-            try:
-                self._pending[1].result()
-            except Exception:
-                pass
-            self._pending = None
+        self._pending.clear()
         self._bg.shutdown(wait=False)
         self._inner.shutdown(wait=False)
 
