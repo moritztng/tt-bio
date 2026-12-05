@@ -373,16 +373,21 @@ class StructuralTokenExpander(_KeyedWeights):
                 # Ns=3008 (1536 residues), and refused the last chunks' pair-init bias. The
                 # freeing order inside this loop was measured value-neutral
                 # (state/ttnn-retilize-zstruct-anomaly.md); what moves the fold is the tilize.
+                # Offload ab_chunks too: keeping them on device while z_flat (1.8 GB at 1536) is
+                # live pins them above z_flat's hole and splits the free DRAM z_struct needs.
                 z_chunks.append(ttnn.to_torch(z_tile))
                 ttnn.deallocate(z_tile)
+                ab = self._attn_bias(pf)
+                ab_chunks.append(ttnn.to_torch(ab))
+                ttnn.deallocate(ab)
             else:
                 z_chunks.append(z_tile)
-            ab_chunks.append(self._attn_bias(pf))
+                ab_chunks.append(self._attn_bias(pf))
         dram_peak("expander row loop done")
         ttnn.deallocate(z_flat)
         z_struct = _acc_concat(z_chunks, -3, host_z)
         dram_peak("expander z_struct assembled")
-        attn_bias = ab_chunks[0] if len(ab_chunks) == 1 else ttnn.concat(ab_chunks, dim=0)
+        attn_bias = _acc_concat(ab_chunks, 0, host_z)
         return s_inputs_struct, s_struct, z_struct, attn_bias
 
 
@@ -917,6 +922,10 @@ class OpenDDE:
         # what the refiner's full-size concats squeeze into.
         for _t in (s_trunk_tt, z_tt):
             ttnn.deallocate(_t)
+        # Settle any trimul width variants or lazy weights built mid-trunk (above z/tpl/m) down
+        # beside the eager weights before the expander uploads z_struct (6.9 GB at 1536 tokens).
+        # No-op when nothing new was built; skipped when a trace region is active.
+        _T.settle_shape_keyed()
         return fi, s_inputs, s_trunk, z_trunk, c_l, p_lm
 
     @under_levers
@@ -968,17 +977,10 @@ class OpenDDE:
         if trace:
             import tt_bio.tenstorrent as _TTd
             _TTd.require_trace_region("fold(trace=True)")
-        # Same fold entry as Protenix.fold: settle the weights the last fold built on first use
-        # down to the bottom of the heap (or evict them after a refused fold). Without it a
-        # warm l1536 --fast fold found them inside the hole its 589 MiB/bank z_struct needs.
+        # Same fold entry as Protenix.fold: clear on new shapes (ttnn 0.68's colliding program
+        # hash), evict after a refused fold, and settle lazy weights down to the bottom of DRAM.
         _T.program_cache_for(_T.input_shapes(feats), self.dev)
         P = self._protenix
-        # The fold-start hook Protenix.fold runs: a new shape signature starts on an empty program
-        # cache (ttnn 0.68's colliding program hash), and a fold after one DRAM refused starts on an
-        # evicted heap. Without it a warm 1024 repeat on Wormhole entered the trunk with 0.82 GiB
-        # more resident than the cold fold (round 0's kernel binaries and trimul width copies) and
-        # ran ~90 s slower.
-        _T.program_cache_for(_T.input_shapes(feats), P.dev)
         # Upstream centres every reference conformer and turns it by a seeded random rotation.
         feats = place_ref_conformers(feats, seed)
         ifd = build_structural_token_features(feats)

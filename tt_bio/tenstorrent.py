@@ -9329,6 +9329,9 @@ def _resettled(v):
         dev, host = v.device(), v.cpu()
         ttnn.deallocate(v)
         return host.to(dev)
+    if hasattr(v, "_settle_weights"):
+        v._settle_weights()
+        return v
     if isinstance(v, (list, tuple)):
         return type(v)(_resettled(x) for x in v)
     return v
@@ -14771,7 +14774,7 @@ class AttentionPairBias(Module):
         device copies (exact), never inside a trace capture."""
         if self._lp is None or not lever("apb_qkvg"):
             return None
-        if getattr(self, "_qkvg_w", None) is None:
+        if "qkvg" not in self._cat_w:
             lp, lw = self._lp
             cat_w = self._cat_weights()
             if (cat_w is None or not self.recentre or not self.sdpa32 or self.kq_norm
@@ -14782,8 +14785,8 @@ class AttentionPairBias(Module):
             b = host(lw["qkv_bias"])
             b = torch.cat([b, torch.zeros(self.n_heads * self.padded_head_dim, dtype=b.dtype)])
             up = lambda t, dt: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=self.device)  # noqa: E731
-            self._qkvg_w = (up(w, lw["qkv_weight"].dtype), up(b, lw["qkv_bias"].dtype))
-        return self._qkvg_w
+            self._cat_w["qkvg"] = (up(w, lw["qkv_weight"].dtype), up(b, lw["qkv_bias"].dtype))
+        return self._cat_w["qkvg"]
 
     def enable_recentre(self):
         """Recentre the token DiT's attention on each query's own value: o_i + (1 - sum_j w_ij) v_i.
@@ -15424,15 +15427,18 @@ class AttentionPairBias(Module):
         B, K, W, D = (int(d) for d in s.shape)
         H, dh, L, Wk = self.n_heads, self.head_dim, ATOM_KVW_LEAD, ATOM_KVW_KEYS
         dev = s.device()
-        if getattr(self, "_kvw_w", None) is None:
+        if "kvw" not in self._cat_w:
             w = self.weights
-            self._kvw_w = ttnn.from_torch(
-                torch.cat([w["proj_q.weight"], w["proj_k.weight"], w["proj_v.weight"]], dim=0).t().contiguous(),
-                layout=ttnn.TILE_LAYOUT, device=dev, dtype=self.dtype)
-            self._kvw_b = ttnn.from_torch(
-                torch.cat([w["proj_q.bias"], torch.zeros(2 * H * dh, dtype=w["proj_q.bias"].dtype)]),
-                layout=ttnn.TILE_LAYOUT, device=dev, dtype=self.dtype)
-            self._kvw_bias, self._kvw_zeros = {}, {}
+            self._cat_w["kvw"] = (
+                ttnn.from_torch(
+                    torch.cat([w["proj_q.weight"], w["proj_k.weight"], w["proj_v.weight"]], dim=0).t().contiguous(),
+                    layout=ttnn.TILE_LAYOUT, device=dev, dtype=self.dtype),
+                ttnn.from_torch(
+                    torch.cat([w["proj_q.bias"], torch.zeros(2 * H * dh, dtype=w["proj_q.bias"].dtype)]),
+                    layout=ttnn.TILE_LAYOUT, device=dev, dtype=self.dtype),
+            )
+            self._kvw_bias, self._kvw_zeros = {}, LazyWeights()
+        kvw_w, kvw_b = self._cat_w["kvw"]
         hit = self._kvw_bias.get(B)
         if hit is None or hit[0] is not z:
             # [K, H, 32, 128] window-major -> [1, B * H * K, 32, Wk] in the kernel's head order (b H + h) K + i.
@@ -15451,7 +15457,7 @@ class AttentionPairBias(Module):
             zeros = self._kvw_zeros[(B, D, s.dtype)] = ttnn.zeros((B, L, D), dtype=s.dtype,
                                                                    layout=ttnn.TILE_LAYOUT, device=dev)
         xs = ttnn.concat([zeros, ttnn.reshape(s, (B, K * W, D)), zeros], dim=1)
-        qkv = ttnn.linear(xs, self._kvw_w, bias=self._kvw_b, compute_kernel_config=self.compute_kernel_config,
+        qkv = ttnn.linear(xs, kvw_w, bias=kvw_b, compute_kernel_config=self.compute_kernel_config,
                           core_grid=CORE_GRID_MAIN, dtype=_dtype())
         ttnn.deallocate(xs)
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(ttnn.reshape(qkv, (B, 1, F, 3 * H * dh)), num_heads=H,
@@ -16178,9 +16184,23 @@ class Transition(Module):
         # normal at c_z 512: ~3.3 MiB bfp8 per transition, ~16 MiB/bank over a OpenDDE v2 fold, enough to push the
         # second 1024 fold's refiner trimul onto the host). Only the row-blocked fallback and the single track
         # read them.
-        self._fc = dict.fromkeys({lever("transition_b8"), lever_built("transition_b8")} if b8 else {False})
+        self._fc = LazyWeights()
+        for k in ({lever("transition_b8"), lever_built("transition_b8")} if b8 else {False}):
+            self._fc[k] = None
         self._fc_dtype = weight_dtype
-        self._w12 = {}
+        self._w12 = LazyWeights()
+        self._ws_cache = LazyWeights()
+
+    @property
+    def _ws(self):
+        return self._ws_cache.get("ws")
+
+    @_ws.setter
+    def _ws(self, v):
+        if v is None:
+            self._ws_cache.pop("ws", None)
+        else:
+            self._ws_cache["ws"] = v
 
     @property
     def _hidden_b8(self) -> bool:
@@ -17939,6 +17959,10 @@ class AdaLN(Module):
         account_state.free(*(self._s_memo or ()))
         self._s_memo = self._s_memo_src = None
 
+    def _settle_weights(self):
+        for name in ("s_norm_weight", "s_scale_weight", "s_scale_bias", "s_bias_weight"):
+            setattr(self, name, _resettled(getattr(self, name)))
+
     def s_terms(self, s: ttnn.Tensor, large_seq_len: bool = False):
         """``(s_scale, s_bias)``: the conditioning half, a pure function of ``s``.
 
@@ -18367,14 +18391,14 @@ class DiffusionTransformer(Module):
         ]
         self.atom_level = atom_level
         self.dim = dim
-        self._cond_w = None
+        self._cond_cache = LazyWeights()
         # L8. Build the concatenated conditioning blocks HERE when the lever is on, not at first
         # use. The concatenation costs 0.54-0.57 s once per process (measured, perf/c12_cond_hoist
         # sessions 2-4) against 0.21-0.28 s saved per fold, so paying it lazily charges the first
         # fold for all of it and leaves a process that folds exactly once worse off. At model load
         # it sits with the rest of the model's setup, where a one-time cost belongs.
         # Still lazy-safe below: a run that flips the attribute after construction, which is how
-        # the interleaved A/B selects its arm, finds `_cond_w is None` and builds on demand.
+        # the interleaved A/B selects its arm, finds `"w" not in self._cond_cache` and builds on demand.
         if _B2_DIT_COND_HOIST and not atom_level:
             self._cond_weights()
 
@@ -18409,8 +18433,8 @@ class DiffusionTransformer(Module):
         `(attn s_scale, attn s_bias, transition s_scale, transition s_bias)` with each layer's
         `s_norm` gain folded in, then separately the two output projections. Built once from the
         checkpoint the layers were built from, so nothing is read back off the device."""
-        if self._cond_w is not None:
-            return self._cond_w
+        if "w" in self._cond_cache:
+            return self._cond_cache["w"]
         ad_w, ad_b, op_w, op_b = [], [], [], []
         for layer in self.layers:
             for ad in (layer.adaln, layer.transition.adaln):
@@ -18427,13 +18451,13 @@ class DiffusionTransformer(Module):
             return ttnn.from_torch(torch.cat(parts, dim=dim), layout=ttnn.TILE_LAYOUT,
                                    device=self.device, dtype=dt)
 
-        self._cond_w = (cat(ad_w, 1), cat(ad_b, 0), cat(op_w, 1), cat(op_b, 0))
-        return self._cond_w
+        self._cond_cache["w"] = (cat(ad_w, 1), cat(ad_b, 0), cat(op_w, 1), cat(op_b, 0))
+        return self._cond_cache["w"]
 
     def _cond_weights_split(self):
         """`_cond_weights`' AdaLN block as two, for `_B2_ADALN_ADDCMUL`: the 48 scales with their
         biases, then the 48 shifts, each in layer order `(attention, transition)`."""
-        if getattr(self, "_cond_ws", None) is None:
+        if "ws" not in self._cond_cache:
             sw, sb, bw = [], [], []
             for layer in self.layers:
                 for ad in (layer.adaln, layer.transition.adaln):
@@ -18443,14 +18467,14 @@ class DiffusionTransformer(Module):
                     bw.append(bias_w)
             dt = _dtype(ttnn.bfloat16)
             up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
-            self._cond_ws = (up(torch.cat(sw, 1)), up(torch.cat(sb, 0)), up(torch.cat(bw, 1)))
-        return self._cond_ws
+            self._cond_cache["ws"] = (up(torch.cat(sw, 1)), up(torch.cat(sb, 0)), up(torch.cat(bw, 1)))
+        return self._cond_cache["ws"]
 
     def _cond_weights_parts(self):
         """`_cond_weights_split` and the output projections per layer, for `dit_cond_jit`: one
         `(attn scale w, b, attn shift w, transition scale w, b, transition shift w, attn gate w, b,
         transition gate w, b)` tuple a layer, so each term is its own [768, 768] projection."""
-        if getattr(self, "_cond_wp", None) is None:
+        if "wp" not in self._cond_cache:
             dt = _dtype(ttnn.bfloat16)
             up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
             parts = []
@@ -18463,13 +18487,13 @@ class DiffusionTransformer(Module):
                     key = ("output_projection_linear" if ws is layer.weights else "output_projection.0")
                     w += [up(ws[f"{key}.weight"].t()), up(ws[f"{key}.bias"])]
                 parts.append(tuple(w))
-            self._cond_wp = parts
-        return self._cond_wp
+            self._cond_cache["wp"] = parts
+        return self._cond_cache["wp"]
 
     def _cond_weights_cat(self):
         """`dit_cond_jcat`: `_cond_weights_parts` with the attention and transition halves of each term side by
         side, `(scale w, b, shift w, gate w, b)` a layer, every weight [768, 1536]."""
-        if getattr(self, "_cond_wc", None) is None:
+        if "wc" not in self._cond_cache:
             dt = _dtype(ttnn.bfloat16)
             up = lambda t: ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
             parts = []
@@ -18480,8 +18504,8 @@ class DiffusionTransformer(Module):
                     (layer.weights, "output_projection_linear"), (layer.transition.weights, "output_projection.0"))))
                 parts.append((up(torch.cat((sw0, sw1), -1)), up(torch.cat((sb0, sb1), -1)),
                               up(torch.cat((bw0, bw1), -1)), up(torch.cat(ow, -1)), up(torch.cat(ob, -1))))
-            self._cond_wc = parts
-        return self._cond_wc
+            self._cond_cache["wc"] = parts
+        return self._cond_cache["wc"]
 
     def steps_ok(self):
         """`dit_cond_steps` reaches this stack: the token DiT with the adaLN modulation as one addcmul."""
@@ -18763,9 +18787,10 @@ class PairWeightedAveraging(Module):
         if (not _PWA_FUSED_HEADS or ttnn is not _SHIPPED_TTNN or self.head_dim > 32
                 or self.head_dim * self.n_heads != int(self.m_weight.shape[-1])):
             return None
-        cached = getattr(self, "_fused", None)
-        if cached is not None and cached[0] == _device_generation:
-            return cached[1]
+        cache = self.__dict__.setdefault("_fused_w", LazyWeights())
+        cached = cache.get(_device_generation)
+        if cached is not None:
+            return cached
         H, hd, S = self.n_heads, self.head_dim, 32
         try:
             m, g, o = (self.weights[k].t() for k in ("proj_m.weight", "proj_g.weight",
@@ -18782,7 +18807,8 @@ class PairWeightedAveraging(Module):
         dt = _dtype(ttnn.bfloat16)
         packed = tuple(ttnn.from_torch(w, layout=ttnn.TILE_LAYOUT, device=self.device, dtype=dt)
                        for w in (w_v, w_g, w_o))
-        self._fused = (_device_generation, packed)
+        cache.clear()
+        cache[_device_generation] = packed
         return packed
 
     def _heads_fused(self, mc, ws, packed):
@@ -19216,7 +19242,7 @@ class OuterProductMean(Module):
         )
         self.o_weight = self.torch_to_tt("proj_o.weight")
         self.o_bias = self.torch_to_tt("proj_o.bias")
-        self._o_folded: dict[tuple[int, int], ttnn.Tensor] = {}
+        self._o_folded: dict[tuple[int, int], ttnn.Tensor] = LazyWeights()
 
     def _proj_o_folded(self, C: int, D: int) -> ttnn.Tensor:
         """`proj_o` as [C, D * c_z]. Its row index is `c * D + d`, so this is a plain
