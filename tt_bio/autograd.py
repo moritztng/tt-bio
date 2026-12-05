@@ -126,6 +126,44 @@ def precise_config():
     )
 
 
+_MATMUL_BW_FIDELITY: Optional[str] = None
+_VALID_BW_FIDELITIES = (None, "hifi4", "hifi2", "lofi")
+
+
+def set_matmul_bw_fidelity(fidelity: Optional[str]) -> Optional[str]:
+    """Set MathFidelity for non-fp32 backward matmuls (``None``/``'hifi4'``/``'hifi2'``/``'lofi'``).
+
+    Returns the previous setting. Float32 operands (e.g. ``attn_fp32``), LayerNorm,
+    RMSNorm, and softmax backward always stay on :func:`precise_config` (HiFi4).
+    """
+    global _MATMUL_BW_FIDELITY
+    fid = None if fidelity in (None, "", "hifi4") else str(fidelity).lower()
+    if fid not in _VALID_BW_FIDELITIES:
+        raise ValueError(f"unknown matmul backward fidelity {fidelity!r}")
+    prev = _MATMUL_BW_FIDELITY
+    _MATMUL_BW_FIDELITY = fid
+    return prev
+
+
+def get_matmul_bw_fidelity() -> Optional[str]:
+    """Return the active non-fp32 backward matmul fidelity override (or ``None`` for HiFi4)."""
+    return _MATMUL_BW_FIDELITY
+
+
+def bw_matmul_config(*operands):
+    """Backward matmul compute config: honors ``set_matmul_bw_fidelity`` for non-fp32 operands."""
+    fid = _MATMUL_BW_FIDELITY
+    if fid is None or any(getattr(t, "dtype", None) == ttnn.float32 for t in operands):
+        return precise_config()
+    mf = ttnn.MathFidelity.HiFi2 if fid == "hifi2" else ttnn.MathFidelity.LoFi
+    return ttnn.WormholeComputeKernelConfig(
+        math_fidelity=mf,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+
+
 # `ttnn.softmax` does not return rows that sum to one. Measured over the OpenFold3 trunk's own
 # shapes on `wk/of3t` (`perf/of3t_d116/rowsum.json`, float64-referenced): mean row sum 0.9934,
 # rms deviation 1.20e-02, worst row 0.9506, and fp32 storage does not fix it (0.9954). So what
@@ -1954,6 +1992,7 @@ def matmul(a: Tensor, b: Tensor, *, transpose_a: bool = False, transpose_b: bool
     ashape, bshape = a.value.shape, b.value.shape
 
     def make():
+        bwcfg = bw_matmul_config(a.value, b.value)
         def bw(g):
             # ttnn broadcasts a rank-3+ operand whose leading axis is 1 against a taller one, so
             # the forward accepts (S, N, K) @ (1, K, M) and the backward hands that operand back a
@@ -1967,21 +2006,21 @@ def matmul(a: Tensor, b: Tensor, *, transpose_a: bool = False, transpose_b: bool
                 if not transpose_a:
                     # dA = g @ op(b)^T
                     a.add_grad(_reduce_to(rows(g, lambda v: bmm(v, b.value, False, not transpose_b,
-                                                                compute_kernel_config=cfg)),
+                                                                compute_kernel_config=bwcfg)),
                                           ashape))
                 else:
                     # A entered as A^T, so dA = (dA_eff)^T = op(b) @ g^T
                     a.add_grad(_reduce_to(bmm(b.value, g, transpose_b, True,
-                                              compute_kernel_config=cfg), ashape))
+                                              compute_kernel_config=bwcfg), ashape))
             if b.requires_grad:
                 if not transpose_b:
                     # dB = op(a)^T @ g
                     b.add_grad(_reduce_to(bmm(a.value, g, not transpose_a,
-                                              compute_kernel_config=cfg), bshape))
+                                              compute_kernel_config=bwcfg), bshape))
                 else:
                     # B entered as B^T, so dB = (dB_eff)^T = g^T @ op(a)
                     b.add_grad(_reduce_to(bmm(g, a.value, True, transpose_a,
-                                              compute_kernel_config=cfg), bshape))
+                                              compute_kernel_config=bwcfg), bshape))
         return bw
 
     return _tape(out_v, [a, b], make, reads=_cross_reads(a, b))
@@ -4195,7 +4234,7 @@ def _taped_linear(shipped, args, kwargs):
     out_v = shipped(x.value, w.value, bias=(bias.value if bias is not None else None),
                     activation=None, compute_kernel_config=cfg, **kw)
     cfg = cfg or precise_config()
-    bwcfg = precise_config()
+    bwcfg = bw_matmul_config(x.value, w.value)
     parents = [t for t in (x, w, bias) if t is not None]
     xshape, wshape = x.value.shape, w.value.shape
 
