@@ -56,6 +56,8 @@ ELIDE_FULL_MASKS = env_flag("TT_BIO_RFD4_ELIDE_MASKS", True)
 GATE_FUSE_TAPED = env_flag("TT_BIO_RFD4_GATE_FUSE_TAPED", True)
 #: Arm `reblock_permute`, `reblock_permute_back`, and `reblock_permute_gated` during taped RFD4 trunk passes.
 REBLOCK_TAPED = env_flag("TT_BIO_RFD4_REBLOCK_TAPED", True)
+#: Use fused `dit_pair_bias.rms_pair_bias` with custom autograd VJP during taped RFD4 trunk passes.
+BIAS_RMS_TAPED = env_flag("TT_BIO_RFD4_BIAS_RMS_TAPED", True)
 
 
 def _mul_sigmoid(x, g_pre):
@@ -405,7 +407,9 @@ class PairBiasAttention(Module):
         c, cq = self.wckc, self.qkv_ckc
         untaped_bf16 = (not ops.taping()) and getattr(self, "_untaped_bf16_attn", False) and self.attn_dtype == ttnn.float32
         ad = self.dtype if untaped_bf16 else self.attn_dtype
-        aq = a if untaped_bf16 else _as(a, ad)
+        # ttnn.linear(bf16, fp32, dtype=fp32) is bit-exact (0.00e+00) vs casting input to fp32 first
+        # and avoids 2x input DRAM traffic plus forward/backward typecasts.
+        aq = a if (untaped_bf16 or (a.dtype == ttnn.bfloat16 and ad == ttnn.float32)) else _as(a, ad)
         q = self._lin(aq, self.q_w, bias=self.q_b, dtype=ad, compute_kernel_config=cq)
         k = self._lin(aq, self.k_w, bias=self.k_b, dtype=ad, compute_kernel_config=cq)
         v = self._lin(aq, self.v_w, bias=self.v_b, dtype=ad, compute_kernel_config=cq)
@@ -1105,6 +1109,76 @@ class Trunk(Module):
         return (self.bias_wts is not None and (mask_scaled is None or lever("mask_at_mix"))
                 and dit_pair_bias.rms_eligible(zb, self.bias_wts[k]))
 
+    def _group_biases_taped_rms(self, k, zb, mask_scaled):
+        """Taped `dit_pair_bias.rms_pair_bias` for group `k`: 4.3x faster fwd/ckpt than unfused
+        `rms_norm + linear + permute + slice`, with exact VJP routed to `(zb, self.bias_ws[k])`."""
+        from .. import autograd as ag, lnbw as _lnbw
+        g = self.bias_groups[k]
+        n_out = len(g)
+        zb_t = ag._wrap(zb)
+        w_t = ag._wrap(self.bias_ws[k])
+        zb_v = zb_t.value
+        wt_v = getattr(self.bias_wts[k], "value", self.bias_wts[k])
+        ckc = self.compute_kernel_config
+        with ops.untaped_kernel():
+            outs_v = dit_pair_bias.rms_pair_bias(
+                zb_v, wt_v, EPS, self.n_heads, n_out=n_out, fidelity=ckc.math_fidelity,
+            )
+            if mask_scaled is not None:
+                ms_v = getattr(mask_scaled, "value", mask_scaled)
+                masked_v = [ttnn.add(t, ms_v) for t in outs_v]
+                for t in outs_v:
+                    ttnn.deallocate(t)
+                outs_v = masked_v
+        if not (zb_t.requires_grad or w_t.requires_grad):
+            return [ag.Tensor(o, requires_grad=False) for o in outs_v]
+
+        grads = [None] * n_out
+        rem = [n_out]
+        bwcfg = ag.precise_config()
+
+        def _make_for(idx):
+            def make():
+                def bw(g_in):
+                    rem[0] -= 1
+                    if rem[0] > 0:
+                        grads[idx] = ttnn.clone(g_in)
+                        return
+                    grads[idx] = g_in
+                    if n_out == 1:
+                        db_hn = grads[0]
+                        own_hn = False
+                    else:
+                        db_hn = ttnn.concat(grads, dim=1)
+                        own_hn = True
+                        for j, gt in enumerate(grads):
+                            if j != idx and gt is not None and gt.is_allocated():
+                                ttnn.deallocate(gt)
+                    grads[:] = [None] * n_out
+                    mid = ttnn.transpose(db_hn, -3, -2)
+                    db = ttnn.transpose(mid, -2, -1)
+                    ttnn.deallocate(mid)
+                    if own_hn:
+                        ttnn.deallocate(db_hn)
+                    zn = ttnn.rms_norm(zb_v, epsilon=EPS, compute_kernel_config=bwcfg)
+                    if w_t.requires_grad:
+                        dw = ag._matmul(ag._flat2d(zn), ag._flat2d(db),
+                                        transpose_a=True, compute_kernel_config=bwcfg)
+                        w_t.add_grad(dw)
+                    ttnn.deallocate(zn)
+                    if zb_t.requires_grad:
+                        w_v = w_t.value
+                        dzn = ag._via2d(db, lambda v: ag._matmul(v, w_v, transpose_b=True,
+                                                                 compute_kernel_config=bwcfg))
+                        dzb = _lnbw.layer_norm_bw(zb_v, dzn, None, EPS, center=False)
+                        ttnn.deallocate(dzn)
+                        zb_t.add_grad(dzb)
+                    ttnn.deallocate(db)
+                return bw
+            return make
+
+        return [ag._tape(outs_v[j], [zb_t, w_t], _make_for(j), reads=(0, 1)) for j in range(n_out)]
+
     def _group_biases(self, k, zb, mask_scaled):
         """The pre-scaled [b, heads, n, n] pair bias of every block in `bias_groups[k]`."""
         g = self.bias_groups[k]
@@ -1112,6 +1186,14 @@ class Trunk(Module):
             out = dit_pair_bias.rms_pair_bias(zb, self.bias_wts[k], EPS, self.n_heads, n_out=len(g),
                                               fidelity=self.compute_kernel_config.math_fidelity)
             return out if mask_scaled is None else self._masked(out, mask_scaled)
+        if (BIAS_RMS_TAPED and ops.taping() and self.bias_wts is not None
+                and (mask_scaled is None or lever("mask_at_mix"))):
+            zb_raw = getattr(zb, "value", zb)
+            wt_raw = getattr(self.bias_wts[k], "value", self.bias_wts[k])
+            with ops.untaped_kernel():
+                ok = dit_pair_bias.rms_eligible(zb_raw, wt_raw)
+            if ok:
+                return self._group_biases_taped_rms(k, zb, mask_scaled)
         both = pair_biases(zb, self.bias_ws[k], mask_scaled, self.compute_kernel_config, self.dtype)
         if len(g) == 1:
             return [both]
