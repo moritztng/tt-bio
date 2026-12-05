@@ -228,6 +228,10 @@ def _build(x, g, gamma, out, eps, device, w_outs=None, *, center: bool = True, d
     if do_w:
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[CB_ACC_GN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if in_red:
+            modes[CB_RED_GN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            if do_b:
+                modes[CB_RED_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
         cfg.unpack_to_dest_mode = modes
 
     sems = [ttnn.SemaphoreDescriptor(id=_SEM_ID, core_ranges=grid, initial_value=0)] if (do_w and in_red) else []
