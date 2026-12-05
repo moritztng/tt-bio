@@ -806,7 +806,7 @@ class ResidentPairBuilder:
             enc.gamma, enc.beta = self.modulation(batch)
         return enc
 
-    def _pack_weights_on_card(self):
+    def _pack_weights_on_card(self, *, split: bool = True):
         """Pack current ``linear_out.weight`` [c, k_orig] into 2-part bf16 weights on card (~15-bit mantissa)."""
         w_host = self.builder.init_repr_factory.linear_out.weight.detach().float()
         w_pack = torch.zeros(self.c, self.k_pack, dtype=torch.float32)
@@ -828,6 +828,10 @@ class ResidentPairBuilder:
             hi = w.to(torch.bfloat16)
             lo = (w - hi.float()).to(torch.bfloat16)
             return hi, lo
+
+        if not split:
+            w_all_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack.contiguous()))
+            return w_all_parts, None
 
         ws_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, :self.step_w].contiguous()))
         wc_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, self.step_w:].contiguous()))
@@ -1392,7 +1396,8 @@ class ResidentPairBuilder:
             b_c = 1 if dedup_all else k
             nn2 = n * n
 
-            ws_parts, wc_parts = self._pack_weights_on_card()
+            fused_k1 = (not need_z) and (not allow_dedup)
+            ws_parts, wc_parts = self._pack_weights_on_card(split=not fused_k1)
             if pair_stacked is not None:
                 bins_stacked = pair_stacked["bins"]
             else:
@@ -1402,6 +1407,13 @@ class ResidentPairBuilder:
                 pair_stacked=(pair_stacked if allow_dedup else None),
                 bins_stacked=bins_stacked,
             )
+            if fused_k1:
+                F_all = ttnn.concat([F_step_k, F_const], dim=-1)
+                ttnn.deallocate(F_step_k)
+                ttnn.deallocate(F_const)
+                cache = _PairStepCache(k, n, False, None, F_all, None, ws_parts)
+                return None, cache
+
             C_flat = self._mm_f_wt(F_const, wc_parts, cfg)
             for t in wc_parts:
                 ttnn.deallocate(t)
@@ -1499,59 +1511,73 @@ class ResidentPairBuilder:
         fac = self.builder.init_repr_factory
         W, lnw = fac.linear_out.weight, fac.ln_out.weight
 
+        fused_all = all_candidates and (cache.C is None) and (cache.F_step_k is None)
         with ag.no_grad():
-            if all_candidates:
-                F_step_w = cache.F_step_k
-                cache.F_step_k = None
-            elif len(set(win_indices)) == 1:
-                w = int(win_indices[0])
-                if cache.k == 1 and w == 0:
+            if fused_all:
+                F_all_saved = cache.F_const
+                cache.F_const = None
+                F_step_w = None
+                F_const_w = None
+                x_flat = self._mm_f_wt(F_all_saved, cache.ws_parts, cfg)
+                for t in cache.ws_parts:
+                    ttnn.deallocate(t)
+                cache.ws_parts = None
+                x_w = ttnn.reshape(x_flat, (b_local, n, n, c))
+                _safe_dealloc(x_flat, keep=x_w)
+            else:
+                F_all_saved = None
+                if all_candidates:
                     F_step_w = cache.F_step_k
                     cache.F_step_k = None
+                elif len(set(win_indices)) == 1:
+                    w = int(win_indices[0])
+                    if cache.k == 1 and w == 0:
+                        F_step_w = cache.F_step_k
+                        cache.F_step_k = None
+                    else:
+                        F_step_w = ttnn.slice(cache.F_step_k, [0, w * nn2, 0], [1, (w + 1) * nn2, self.step_w])
+                        _safe_dealloc(cache.F_step_k, keep=F_step_w)
+                        cache.F_step_k = None
                 else:
-                    F_step_w = ttnn.slice(cache.F_step_k, [0, w * nn2, 0], [1, (w + 1) * nn2, self.step_w])
-                    _safe_dealloc(cache.F_step_k, keep=F_step_w)
+                    if cache.F_step_k is not None and cache.F_step_k.is_allocated():
+                        ttnn.deallocate(cache.F_step_k)
                     cache.F_step_k = None
-            else:
-                if cache.F_step_k is not None and cache.F_step_k.is_allocated():
-                    ttnn.deallocate(cache.F_step_k)
-                cache.F_step_k = None
-                win_bins = torch.cat(
-                    [encs[r].bins_step[int(win_indices[r]):int(win_indices[r]) + 1].reshape(1, nn2)
-                     for r in range(world)],
-                    dim=0,
-                ).contiguous()
-                win_bins_tt = put_sharded(win_bins, self.device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-                F_step_w = ttnn.embedding(
-                    win_bins_tt, self._tbl_step, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
-                ttnn.deallocate(win_bins_tt)
+                    win_bins = torch.cat(
+                        [encs[r].bins_step[int(win_indices[r]):int(win_indices[r]) + 1].reshape(1, nn2)
+                         for r in range(world)],
+                        dim=0,
+                    ).contiguous()
+                    win_bins_tt = put_sharded(win_bins, self.device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                    F_step_w = ttnn.embedding(
+                        win_bins_tt, self._tbl_step, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    ttnn.deallocate(win_bins_tt)
 
-            if all_candidates or cache.dedup:
-                F_const_w = cache.F_const
-                C_w = cache.C
-                cache.F_const = None
-                cache.C = None
-            else:
-                fc_3d = ttnn.reshape(cache.F_const, (cache.k, nn2, self.const_w))
-                F_const_w = select_per_rank_candidate(fc_3d, win_indices, self.device)
-                _safe_dealloc(fc_3d, keep=cache.F_const)
-                _safe_dealloc(cache.F_const, keep=F_const_w)
-                cache.F_const = None
-                C_w = select_per_rank_candidate(cache.C, win_indices, self.device)
-                _safe_dealloc(cache.C, keep=C_w)
-                cache.C = None
+                if all_candidates or cache.dedup:
+                    F_const_w = cache.F_const
+                    C_w = cache.C
+                    cache.F_const = None
+                    cache.C = None
+                else:
+                    fc_3d = ttnn.reshape(cache.F_const, (cache.k, nn2, self.const_w))
+                    F_const_w = select_per_rank_candidate(fc_3d, win_indices, self.device)
+                    _safe_dealloc(fc_3d, keep=cache.F_const)
+                    _safe_dealloc(cache.F_const, keep=F_const_w)
+                    cache.F_const = None
+                    C_w = select_per_rank_candidate(cache.C, win_indices, self.device)
+                    _safe_dealloc(cache.C, keep=C_w)
+                    cache.C = None
 
-            rows_flat = self._mm_f_wt(F_step_w, cache.ws_parts, cfg)
-            for t in cache.ws_parts:
-                ttnn.deallocate(t)
-            cache.ws_parts = None
+                rows_flat = self._mm_f_wt(F_step_w, cache.ws_parts, cfg)
+                for t in cache.ws_parts:
+                    ttnn.deallocate(t)
+                cache.ws_parts = None
 
-            rows_w = ttnn.reshape(rows_flat, (b_local, n, n, c))
-            _safe_dealloc(rows_flat, keep=rows_w)
-            x_w = ttnn.add(rows_w, C_w)
-            ttnn.deallocate(rows_w)
-            ttnn.deallocate(C_w)
+                rows_w = ttnn.reshape(rows_flat, (b_local, n, n, c))
+                _safe_dealloc(rows_flat, keep=rows_w)
+                x_w = ttnn.add(rows_w, C_w)
+                ttnn.deallocate(rows_w)
+                ttnn.deallocate(C_w)
 
             w_tt = ttnn.from_torch(lnw.detach().float().reshape(1, 1, 1, c).contiguous(),
                                    dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
@@ -1578,8 +1604,9 @@ class ResidentPairBuilder:
             if (w_wants or l_wants) and not any(t.requires_grad for t in leaves):
                 leaves.append(ag.Tensor(w_tt, requires_grad=True))
             if not (w_wants or l_wants or Gl.requires_grad or Bl.requires_grad):
-                for t in (n1, r1, bb, r2, F_step_w, F_const_w, w_tt, g_tt):
-                    ttnn.deallocate(t)
+                for t in (n1, r1, bb, r2, F_all_saved, F_step_w, F_const_w, w_tt, g_tt):
+                    if t is not None:
+                        ttnn.deallocate(t)
                 return ag.Tensor(z)
         else:
             Wl = bridge.up_replicated(W, ttnn.float32)
@@ -1590,8 +1617,9 @@ class ResidentPairBuilder:
             l_wants = bool(Ll.requires_grad)
             leaves = [Wl, Ll, Gl, Bl]
             if not any(t.requires_grad for t in leaves):
-                for t in (n1, r1, bb, r2, F_step_w, F_const_w, w_tt, g_tt):
-                    ttnn.deallocate(t)
+                for t in (n1, r1, bb, r2, F_all_saved, F_step_w, F_const_w, w_tt, g_tt):
+                    if t is not None:
+                        ttnn.deallocate(t)
                 return ag.Tensor(z)
 
         k_orig, k_orig_pad, k_pack = self.k_orig, self._k_orig_pad, self.k_pack
@@ -1622,6 +1650,7 @@ class ResidentPairBuilder:
                         _safe_dealloc(gb_r, keep=gb)
                     ttnn.deallocate(gb)
                 db = ttnn.multiply(g, g_tt)
+                ttnn.deallocate(g_tt)
                 if g_owned:
                     ttnn.deallocate(g)
                 dbb = ttnn.multiply(db, bb)
@@ -1629,11 +1658,12 @@ class ResidentPairBuilder:
                 ttnn.deallocate(dbb)
                 b_proj = ttnn.multiply(bb, mdbb)
                 ttnn.deallocate(mdbb)
-                db_sub = ttnn.subtract(db, b_proj)
+                ttnn.deallocate(bb)
+                ttnn.subtract(db, b_proj, output_tensor=db)
                 ttnn.deallocate(b_proj)
-                da = ttnn.multiply(db_sub, r2)
-                for t in (db, db_sub, bb, r2):
-                    ttnn.deallocate(t)
+                ttnn.multiply(db, r2, output_tensor=db)
+                ttnn.deallocate(r2)
+                da = db
 
                 if l_wants:
                     dan1 = ttnn.multiply(da, n1)
@@ -1646,21 +1676,27 @@ class ResidentPairBuilder:
                     else:
                         Ll.add_grad(d_lnw)
                 if w_wants:
-                    dn1 = ttnn.multiply(da, w_tt)
+                    ttnn.multiply(da, w_tt, output_tensor=da)
+                    ttnn.deallocate(w_tt)
+                    dn1 = da
                     dn1n1 = ttnn.multiply(dn1, n1)
                     mdn = mean(dn1n1)
                     ttnn.deallocate(dn1n1)
                     n1_proj = ttnn.multiply(n1, mdn)
                     ttnn.deallocate(mdn)
-                    dn1_sub = ttnn.subtract(dn1, n1_proj)
+                    ttnn.deallocate(n1)
+                    ttnn.subtract(dn1, n1_proj, output_tensor=dn1)
                     ttnn.deallocate(n1_proj)
-                    dx = ttnn.multiply(dn1_sub, r1)
-                    ttnn.deallocate(dn1)
-                    ttnn.deallocate(dn1_sub)
+                    ttnn.multiply(dn1, r1, output_tensor=dn1)
+                    ttnn.deallocate(r1)
+                    dx = dn1
 
-                    F_all = ttnn.concat([F_step_w, F_const_w], dim=-1)
-                    ttnn.deallocate(F_step_w)
-                    ttnn.deallocate(F_const_w)
+                    if F_all_saved is not None:
+                        F_all = F_all_saved
+                    else:
+                        F_all = ttnn.concat([F_step_w, F_const_w], dim=-1)
+                        ttnn.deallocate(F_step_w)
+                        ttnn.deallocate(F_const_w)
                     F_2d = ttnn.reshape(F_all, [b_local * nn2, k_pack])
                     dx_2d = ttnn.reshape(dx, [b_local * nn2, c])
                     dx_hi, dx_lo = _split2_bf16(dx_2d)
@@ -1698,11 +1734,9 @@ class ResidentPairBuilder:
                     else:
                         Wl.add_grad(dW)
                 else:
-                    ttnn.deallocate(F_step_w)
-                    ttnn.deallocate(F_const_w)
-
-                for t in (da, n1, r1, w_tt, g_tt):
-                    ttnn.deallocate(t)
+                    for t in (da, n1, r1, w_tt, F_all_saved, F_step_w, F_const_w):
+                        if t is not None:
+                            ttnn.deallocate(t)
             return bw
 
         return ag._tape(z, leaves, make, reads=())
