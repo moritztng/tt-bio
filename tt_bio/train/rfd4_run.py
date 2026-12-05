@@ -2022,9 +2022,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _twz0 = time.time()
             with T.lever_scope(levers):
                 win_pair_dt = trunk.pair_dtype(m1)
+            dev_pair_grads = {} if (spmd_opt is not None) else None
             z_in_pre = res_pair.winner_taped_spmd(
                 pair_cache, encs, (None if skip_cand_k1 else win_indices),
                 gamma_w, beta_w, br, win_pair_dt,
+                dev_pair_grads=dev_pair_grads,
             )
             if a.phase_timing:
                 ttnn.synchronize_device(dev)
@@ -2271,6 +2273,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 br=br, rank_bws=rank_bws, stacked_bw=stacked_bw, rank_names=rank_names,
                 rank_metas=rank_metas, rank_refs=rank_refs, win_indices=win_indices,
                 step_depth=step_depth, keep=keep, phase=phase,
+                dev_pair_grads=dev_pair_grads,
                 submit_next_prefetch=_submit_next_prefetch, **win_extra,
             )
 
@@ -2353,6 +2356,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 )
                 if glue_grads:
                     merged_g, merged_skip = _merge_trunk_head_grads(merged_g, glue_grads, merged_skip)
+                if ctx.get("dev_pair_grads"):
+                    merged_g, merged_skip = _merge_trunk_head_grads(merged_g, ctx["dev_pair_grads"], merged_skip)
                 ctx["traced_dev_grads"] = merged_g
                 ctx["traced_free_skip"] = merged_skip
                 ctx["traced_idle"] = trunk_idle
@@ -2439,6 +2444,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 merged_g, merged_skip = _merge_trunk_head_grads(trunk_grads, head_grads, ())
                 if glue_grads:
                     merged_g, merged_skip = _merge_trunk_head_grads(merged_g, glue_grads, merged_skip)
+                if ctx.get("dev_pair_grads"):
+                    merged_g, merged_skip = _merge_trunk_head_grads(merged_g, ctx["dev_pair_grads"], merged_skip)
                 ctx["traced_dev_grads"] = merged_g
                 ctx["traced_free_skip"] = merged_skip
                 ctx["traced_idle"] = trunk_idle
@@ -2482,9 +2489,15 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     if ctx.get("cond_br") is not None:
                         ctx["cond_br"].backward_ups()
                     ctx["extra_dev_grads"] = dev_win_glue.backward(d_s_i, d_c0, glue_saved, opt.master)
+                    if ctx.get("dev_pair_grads"):
+                        ctx["extra_dev_grads"].update(ctx["dev_pair_grads"])
                     _dealloc_unique([d_s_i, d_c0, ctx["s_i_br"].value, *[cb.value for cb in ctx["c_br"]]])
                 elif ctx.get("cond_br") is not None:
                     ctx["cond_br"].backward_ups()
+                    if ctx.get("dev_pair_grads"):
+                        ctx["extra_dev_grads"] = dict(ctx["dev_pair_grads"])
+                elif ctx.get("dev_pair_grads"):
+                    ctx["extra_dev_grads"] = dict(ctx["dev_pair_grads"])
                 _dealloc_unique([*ctx.get("keep", ()), *ctx.get("m1", ()), *ctx.get("cond_dealloc", ())])
                 ctx["submit_next_prefetch"]()
             if a.phase_timing:
@@ -2612,10 +2625,18 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         spmd_opt = None
         if spmd_mesh_shape is not None:
             from tt_bio.train.spmd_rfd4 import SPMDZero1Step
+            _pair_dev_grad_names = (
+                {
+                    "glue.pair_repr_builder.init_repr_factory.linear_out.weight",
+                    "glue.pair_repr_builder.init_repr_factory.ln_out.weight",
+                }
+                if (real and a.cand_pair == "card" and a.win_pair == "card")
+                else set()
+            )
             spmd_opt = SPMDZero1Step(
                 opt, init_w, dev,
                 full_shape=full_mesh_shape,
-                replicated_names=set(host_glue_params),
+                replicated_names=set(host_glue_params) - _pair_dev_grad_names,
                 use_zero1_muon=a.spmd_zero1,
             )
         if real and a.cand_pair == "card" and a.win_pair == "card":
@@ -2629,8 +2650,6 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 factory_split,
                 res_pair=res_pair,
                 cond_reg=cond_reg,
-                use_process=(world > 1 and int(a.micro_bs) == 1),
-                live_bridge=live_bridge,
             )
             # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
             # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
