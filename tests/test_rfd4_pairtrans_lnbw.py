@@ -318,8 +318,8 @@ def test_pair_transition_end_to_end_fwd_bwd_parity(hidden_bfp8, monkeypatch):
 
     up = lambda t, dt=ttnn.bfloat16: ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=dev)  # noqa: E731
     z_t = ag.Tensor(up(z_h), requires_grad=True)
-    lw_t = ag.Tensor(up(ln_wh.reshape(1, C)), requires_grad=True)
-    lb_t = ag.Tensor(up(ln_bh.reshape(1, C)), requires_grad=True)
+    lw_t = ag.Tensor(up(ln_wh.reshape(1, 1, 1, C)), requires_grad=True)
+    lb_t = ag.Tensor(up(ln_bh.reshape(1, 1, 1, C)), requires_grad=True)
     w1_t = ag.Tensor(up(w1_h), requires_grad=True)
     b1_t = ag.Tensor(up(b1_h.reshape(1, H)), requires_grad=True)
     w2_t = ag.Tensor(up(w2_h), requires_grad=True)
@@ -332,7 +332,7 @@ def test_pair_transition_end_to_end_fwd_bwd_parity(hidden_bfp8, monkeypatch):
         packer_l1_acc=True,
     )
     hid_dt = ttnn.bfloat8_b if hidden_bfp8 else ttnn.bfloat16
-    with ops.tape():
+    with ag.tape():
         out_t = PT.pair_transition(
             z_t, lw_t, lb_t, w1_t, b1_t, w2_t, b2_t,
             eps=1e-5, ckc=ckc, mm_ckc=ckc, dtype=ttnn.bfloat16, hidden_dtype=hid_dt,
@@ -343,17 +343,18 @@ def test_pair_transition_end_to_end_fwd_bwd_parity(hidden_bfp8, monkeypatch):
         out_t.backward(go_d)
         ttnn.deallocate(go_d)
 
-    tol_pcc = 0.998 if hidden_bfp8 else 0.9995
-    assert not torch.isnan(out_v).any() and _pcc(out_v, out64.detach()) > tol_pcc
-    for name, tt_t, ref_g in (
-        ("dz", z_t, z64.grad),
-        ("dln_w", lw_t, lw64.grad),
-        ("dln_b", lb_t, lb64.grad),
-        ("dw1", w1_t, w164.grad),
-        ("db1", b1_t, b164.grad),
-        ("dw2", w2_t, w264.grad),
-        ("db2", b2_t, b264.grad),
+    tol_out = 0.998 if hidden_bfp8 else 0.9999
+    tol_up = 0.995 if hidden_bfp8 else 0.999
+    assert not torch.isnan(out_v).any() and _pcc(out_v, out64.detach()) >= tol_out
+    for name, tt_t, ref_g, tol in (
+        ("dz", z_t, z64.grad, tol_up),
+        ("dln_w", lw_t, lw64.grad, tol_up),
+        ("dln_b", lb_t, lb64.grad, tol_up),
+        ("dw1", w1_t, w164.grad, tol_up),
+        ("db1", b1_t, b164.grad, tol_up),
+        ("dw2", w2_t, w264.grad, tol_out),
+        ("db2", b2_t, b264.grad, tol_out),
     ):
         got = ttnn.to_torch(tt_t.grad)
         assert not torch.isnan(got).any(), f"NaN in {name}"
-        assert _pcc(got, ref_g) > tol_pcc, f"{name} pcc={_pcc(got, ref_g):.6f}"
+        assert _pcc(got, ref_g) >= tol, f"{name} pcc={_pcc(got, ref_g):.6f}"

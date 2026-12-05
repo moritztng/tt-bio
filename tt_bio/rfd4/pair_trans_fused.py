@@ -479,7 +479,7 @@ def eligible_col_sum(x, *, cast_dtype=None) -> bool:
         return False
     xs = tuple(int(d) for d in x.shape)
     xp = _pad_shape(x)
-    if len(xs) < 2 or xs[-1] != xp[-1] or xs[-2] != xp[-2] or xp[-1] % _TILE or xp[-2] % _TILE:
+    if len(xs) < 2 or xs != xp or xp[-1] % _TILE or xp[-2] % _TILE:
         STATS["col_sum_declined:shape"] += 1
         return False
     wt = xp[-1] // _TILE
