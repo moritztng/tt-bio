@@ -24,6 +24,9 @@
 void kernel_main() {
     constexpr uint32_t cb_p = 0;
     constexpr uint32_t cb_g = 1;
+#ifdef PACK_MASK
+    constexpr uint32_t cb_mask = 2;
+#endif
     constexpr uint32_t cb_gather = 3;
     constexpr uint32_t cb_mid = 16;
     constexpr uint32_t cb_out_bfp8 = 17;
@@ -35,8 +38,21 @@ void kernel_main() {
     if (num_groups == 0) {
         return;
     }
+#if defined(PACK_MASK) && defined(PACK_AB)
+    const uint32_t first_group = get_arg_val<uint32_t>(1);
+    const uint32_t group_stride = get_arg_val<uint32_t>(2);
+    auto group_masked = [&](uint32_t gi) -> bool {
+        return (((first_group + gi * group_stride) & 1u) == 0u);
+    };
+#elif defined(PACK_MASK)
+    auto group_masked = [&](uint32_t) -> bool { return true; };
+#else
+    auto group_masked = [&](uint32_t) -> bool { return false; };
+#endif
 
-#ifdef PACK_GATED
+#ifdef PACK_MASK
+    binary_op_init_common(cb_g, cb_mask, cb_mid);
+#elif defined(PACK_GATED)
     unary_op_init_common(cb_g, cb_mid);
 #else
     unary_op_init_common(cb_p, cb_mid);
@@ -95,11 +111,37 @@ void kernel_main() {
         }
     };
 
-    auto run_stage2 = [&]() {
-        // Repack 32 L1-gathered BF16 channel tiles -> Bfp8_b in cb_out_bfp8 (4x8 chunks).
-        copy_tile_to_dst_init_short(cb_gather);
+    auto run_stage2 = [&](bool apply_mask) {
+        // Repack 32 L1-gathered BF16 channel tiles -> Bfp8_b in cb_out_bfp8 (4x8 chunks),
+        // optionally fusing elementwise pair mask [B, N, N] via FPU mul_tiles before BFP8 pack.
         PACK((pack_reconfig_data_format(cb_out_bfp8)));
         cb_wait_front(cb_gather, TILE_H);
+#ifdef PACK_MASK
+        if (apply_mask) {
+            cb_wait_front(cb_mask, 1);
+            mul_tiles_init(cb_gather, cb_mask);
+            for (uint32_t i = 0; i < TILE_H; i += GRAN_PACK) {
+                cb_reserve_back(cb_out_bfp8, GRAN_PACK);
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < GRAN_PACK; ++j) {
+                    mul_tiles(cb_gather, cb_mask, i + j, 0, j);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < GRAN_PACK; ++j) {
+                    pack_tile(j, cb_out_bfp8);
+                }
+                tile_regs_release();
+                cb_push_back(cb_out_bfp8, GRAN_PACK);
+            }
+            cb_pop_front(cb_mask, 1);
+            cb_pop_front(cb_gather, TILE_H);
+            return;
+        }
+#else
+        (void)apply_mask;
+#endif
+        copy_tile_to_dst_init_short(cb_gather);
         for (uint32_t i = 0; i < TILE_H; i += GRAN_PACK) {
             cb_reserve_back(cb_out_bfp8, GRAN_PACK);
             tile_regs_acquire();
@@ -121,7 +163,7 @@ void kernel_main() {
     run_stage1();
     for (uint32_t gi = 1; gi < num_groups; ++gi) {
         run_stage1();
-        run_stage2();
+        run_stage2(group_masked(gi - 1));
     }
-    run_stage2();
+    run_stage2(group_masked(num_groups - 1));
 }

@@ -408,7 +408,11 @@ def _run_trimul_bmm_cycle(
     with ag._no_param_scan(), ops.untaped_kernel():
         # 1. Gated move [B, N, N, Cw] -> (a_t, b_t) [B, C, N, N] + optional 0/1 pair mask on `a_t`
         if use_bfp8:
-            ab = TBF.trimul_gated_move_ab_bfp8(gp_v, p_a, g_a, p_b, g_b, slice_c)
+            fuse_mask = bool(mask_v is not None and TBF.eligible_pack_bfp8_mask(gp_v, mask_v))
+            ab = TBF.trimul_gated_move_ab_bfp8(
+                gp_v, p_a, g_a, p_b, g_b, slice_c,
+                mask=(mask_v if fuse_mask else None),
+            )
             if ab is None:
                 STATS["trimul_cycle_fallback"] += 1
                 return None, False
@@ -416,12 +420,13 @@ def _run_trimul_bmm_cycle(
             if mask_v is not None:
                 if taped:
                     mask_bwd = ttnn.clone(mask_v)
-                m4_view = ttnn.unsqueeze(mask_v, 1)
-                m4_b8 = ttnn.typecast(m4_view, ttnn.bfloat8_b)
-                a_m = ttnn.multiply(a_t, m4_b8, dtype=ttnn.bfloat8_b)
-                ttnn.deallocate(a_t)
-                ttnn.deallocate(m4_b8)
-                a_t = a_m
+                if not fuse_mask:
+                    m4_view = ttnn.unsqueeze(mask_v, 1)
+                    m4_b8 = ttnn.typecast(m4_view, ttnn.bfloat8_b)
+                    a_m = ttnn.multiply(a_t, m4_b8, dtype=ttnn.bfloat8_b)
+                    ttnn.deallocate(a_t)
+                    ttnn.deallocate(m4_b8)
+                    a_t = a_m
         else:
             fuse_mask = bool(
                 mask_v is not None
