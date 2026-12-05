@@ -19,7 +19,7 @@ void kernel_main() {
 
     constexpr uint32_t cb_dp = 16;
     constexpr uint32_t cb_dg = 17;
-    constexpr uint32_t GRAN = 4;
+    constexpr uint32_t GRAN = 8;
 
     constexpr auto dp_args = TensorAccessorArgs<0>();
     constexpr auto dg_args = TensorAccessorArgs<dp_args.next_compile_time_args_offset()>();
@@ -49,8 +49,9 @@ void kernel_main() {
                 g_row_base += Ctw;
             }
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_dp, n);
         cb_pop_front(cb_dg, n);
     }
+    noc_async_write_barrier();
 }
