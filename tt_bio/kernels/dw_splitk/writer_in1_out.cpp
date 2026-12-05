@@ -15,7 +15,9 @@ void kernel_main() {
     constexpr uint32_t in1_tile_bytes = get_compile_time_arg_val(4);
     constexpr uint32_t out_tile_bytes = get_compile_time_arg_val(5);
     constexpr uint32_t n_splits = get_compile_time_arg_val(6);
-    constexpr auto in1_args = TensorAccessorArgs<7>();
+    constexpr uint32_t sub_h = get_compile_time_arg_val(7);
+    constexpr uint32_t sub_w = get_compile_time_arg_val(8);
+    constexpr auto in1_args = TensorAccessorArgs<9>();
     constexpr auto out_args = TensorAccessorArgs<in1_args.next_compile_time_args_offset()>();
 
     const uint32_t b_addr = get_common_arg_val<uint32_t>(0);
@@ -98,14 +100,21 @@ void kernel_main() {
     }
 
     // Phase 2: Wait ONLY on cb_out (pushed ONCE by compute after final K-block / reduction).
+    // Compute packs tiles in (sm, sn, sh, sw) sub-block order; scatter to row-major DRAM.
     if constexpr (n_splits == 1) {
         cb_wait_front(cb_out, out_tiles);
         const auto c_acc = TensorAccessor(out_args, c_addr, out_tile_bytes);
         uint32_t src = get_read_ptr(cb_out);
-        for (uint32_t m = 0; m < pm; ++m) {
-            uint32_t row_base = (m_start + m) * Nt + n_start;
-            for (uint32_t n = 0; n < pn; ++n) {
-                noc_async_write_tile(row_base + n, c_acc, src + (m * pn + n) * out_tile_bytes);
+        uint32_t t = 0;
+        for (uint32_t sm = 0; sm < pm; sm += sub_h) {
+            for (uint32_t sn = 0; sn < pn; sn += sub_w) {
+                for (uint32_t sh = 0; sh < sub_h; ++sh) {
+                    uint32_t row_base = (m_start + sm + sh) * Nt + n_start + sn;
+                    for (uint32_t sw = 0; sw < sub_w; ++sw) {
+                        noc_async_write_tile(row_base + sw, c_acc, src + t * out_tile_bytes);
+                        ++t;
+                    }
+                }
             }
         }
         noc_async_write_barrier();
@@ -128,10 +137,16 @@ void kernel_main() {
         cb_wait_front(cb_out, out_tiles);
         const auto c_acc = TensorAccessor(out_args, c_addr, out_tile_bytes);
         uint32_t src = get_read_ptr(cb_out);
-        for (uint32_t m = 0; m < pm; ++m) {
-            uint32_t row_base = (m_start + m) * Nt + n_start;
-            for (uint32_t n = 0; n < pn; ++n) {
-                noc_async_write_tile(row_base + n, c_acc, src + (m * pn + n) * out_tile_bytes);
+        uint32_t t = 0;
+        for (uint32_t sm = 0; sm < pm; sm += sub_h) {
+            for (uint32_t sn = 0; sn < pn; sn += sub_w) {
+                for (uint32_t sh = 0; sh < sub_h; ++sh) {
+                    uint32_t row_base = (m_start + sm + sh) * Nt + n_start + sn;
+                    for (uint32_t sw = 0; sw < sub_w; ++sw) {
+                        noc_async_write_tile(row_base + sw, c_acc, src + t * out_tile_bytes);
+                        ++t;
+                    }
+                }
             }
         }
         noc_async_write_barrier();
