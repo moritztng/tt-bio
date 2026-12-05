@@ -92,7 +92,8 @@ void kernel_main() {
                 tile_regs_release();
             }
         } else {
-            // 1. t0_cb = transpose_wh(da) [* mask] (FPU, 8 tiles/acquire)
+            // 8 tiles/acquire in fp32 DST (dst_full_sync_en=True: exact fp32 sigmoid + FPU ops).
+            // 1. t0_cb = transpose_wh(da) [* mask]
             if constexpr (has_mask) {
                 cb_reserve_back(t1_cb, n);
                 tile_regs_acquire();
@@ -127,7 +128,7 @@ void kernel_main() {
                 cb_push_back(t0_cb, n);
             }
 
-            // 2. t1_cb = s = sigmoid(g)
+            // 2. t1_cb = s = sigmoid(g) in fp32 DST
             cb_reserve_back(t1_cb, n);
             tile_regs_acquire();
             copy_tile_to_dst_init_short(g_cb);
@@ -140,7 +141,7 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(t1_cb, n);
 
-            // 3. dp = da' * s -> pack to BOTH dp_cb and t2_cb (FPU)
+            // 3. dp = da' * s -> pack to BOTH dp_cb and t2_cb
             cb_wait_front(t0_cb, n);
             cb_wait_front(t1_cb, n);
             cb_reserve_back(t2_cb, n);
@@ -155,7 +156,7 @@ void kernel_main() {
             cb_pop_front(t0_cb, n);
             cb_push_back(t2_cb, n);
 
-            // 4. t0_cb = 1 - s (FPU sub_tiles)
+            // 4. t0_cb = 1 - s
             cb_reserve_back(t0_cb, n);
             tile_regs_acquire();
             sub_tiles_init(ones_cb, t1_cb);
@@ -167,7 +168,7 @@ void kernel_main() {
             cb_pop_front(t1_cb, n);
             cb_push_back(t0_cb, n);
 
-            // 5. t1_cb = p * (1 - s) (FPU mul_tiles)
+            // 5. t1_cb = p * (1 - s)
             cb_wait_front(t0_cb, n);
             cb_reserve_back(t1_cb, n);
             tile_regs_acquire();
@@ -180,7 +181,7 @@ void kernel_main() {
             cb_pop_front(t0_cb, n);
             cb_push_back(t1_cb, n);
 
-            // 6. dg_cb = dp * (p * (1 - s)) (FPU mul_tiles)
+            // 6. dg_cb = dp * (p * (1 - s))
             cb_wait_front(t2_cb, n);
             cb_wait_front(t1_cb, n);
             tile_regs_acquire();
