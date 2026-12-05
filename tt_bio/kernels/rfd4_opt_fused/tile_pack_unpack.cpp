@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Pure-dataflow bit-exact tile gather/scatter between 1 packed DRAM-interleaved fp32 TILE
+// buffer and K individual DRAM-interleaved fp32 TILE buffers (NO compute kernel).
+//
+// Modes:
+//   IS_SCATTER == 0 (gather_pack_tiles_f32):
+//     Reader reads each segment i from tensor_addrs[i] (or zero-fills tile in L1 if addr == 0)
+//     at page (local_off) into cb_0.
+//     Writer writes from cb_0 to packed_addr at page (packed_off[i] + local_off).
+//   IS_SCATTER == 1 (scatter_unpack_tiles_f32):
+//     Reader reads from packed_addr at page (packed_off[i] + local_off) into cb_0.
+//     Writer writes from cb_0 to tensor_addrs[i] at page (local_off) (skips write if addr == 0).
+//
+// Compile-time args:
+//   [0] IS_WRITER (0=reader, 1=writer)
+//   [1] IS_SCATTER (0=gather, 1=scatter)
+//   [2] GRAN (burst tiles per barrier, e.g. 4)
+//   [3] NUM_SEGS (K <= 32)
+//   [4..] TensorAccessorArgs for DRAM-interleaved fp32 TILE layout (shared by packed and all segs)
+//   [G..G+7] genq compact plan (8 uint32s)
+//   [T..T+2*K-1] per-segment (packed_tile_off_i, num_tiles_i) pairs (or runtime table if needed)
+//
+// Common runtime args:
+//   [0] packed_addr
+//   [1..K] tensor_addrs[0..K-1] (0 = zero-fill on gather / skip on scatter)
+#include "api/dataflow/dataflow_api.h"
+
+#include "../genq/genq_split.h"
+
+void kernel_main() {
+    constexpr uint32_t cb = 0;
+
+    constexpr uint32_t IS_WRITER = get_compile_time_arg_val(0);
+    constexpr uint32_t IS_SCATTER = get_compile_time_arg_val(1);
+    constexpr uint32_t GRAN = get_compile_time_arg_val(2);
+    constexpr uint32_t NUM_SEGS = get_compile_time_arg_val(3);
+    constexpr auto acc_args = TensorAccessorArgs<4>();
+
+    constexpr uint32_t G = acc_args.next_compile_time_args_offset();
+    constexpr uint32_t COMPACT = get_compile_time_arg_val(G);
+    uint32_t first_tile, num_tiles;
+    if constexpr (COMPACT) {
+        const auto sl = genq::slice<get_compile_time_arg_val(G + 1), get_compile_time_arg_val(G + 2),
+                                    get_compile_time_arg_val(G + 3), get_compile_time_arg_val(G + 4),
+                                    get_compile_time_arg_val(G + 5), get_compile_time_arg_val(G + 6),
+                                    get_compile_time_arg_val(G + 7)>(
+            get_absolute_logical_x(), get_absolute_logical_y());
+        first_tile = sl.first;
+        num_tiles = sl.num;
+    } else {
+        first_tile = get_arg_val<uint32_t>(0);
+        num_tiles = get_arg_val<uint32_t>(1);
+    }
+
+    if (num_tiles == 0) {
+        return;
+    }
+
+    // Read segment descriptors (packed_off_i, n_tiles_i) from common_runtime_args:
+    //   [0]            packed_addr
+    //   [1 .. K]       tensor_addrs[0..K-1]
+    //   [1+K .. 1+3K-1] (packed_off_i, n_tiles_i) pairs
+    // Passing segment metadata via common_runtime_args keeps ONE compiled kernel binary per
+    // (IS_WRITER, IS_SCATTER, GRAN, NUM_SEGS, grid_split) across all buckets and shapes!
+    const uint32_t packed_addr = get_common_arg_val<uint32_t>(0);
+    const auto s_packed = TensorAccessor(acc_args, packed_addr);
+
+    uint32_t seg_idx = 0;
+    uint32_t local_off = first_tile;
+    uint32_t seg_len = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 1);
+    while (seg_idx + 1 < NUM_SEGS && local_off >= seg_len) {
+        local_off -= seg_len;
+        ++seg_idx;
+        seg_len = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 2 * seg_idx + 1);
+    }
+    uint32_t seg_packed_off = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 2 * seg_idx);
+    uint32_t seg_addr = get_common_arg_val<uint32_t>(1 + seg_idx);
+
+    const uint32_t tile_bytes = get_tile_size(cb);
+    const uint32_t tile_words = tile_bytes >> 2;
+
+    for (uint32_t i = 0; i < num_tiles; i += GRAN) {
+        const uint32_t n = (num_tiles - i < GRAN) ? (num_tiles - i) : GRAN;
+        if constexpr (IS_WRITER == 0) {
+            cb_reserve_back(cb, n);
+            uint32_t wp = get_write_ptr(cb);
+            bool did_read = false;
+            for (uint32_t j = 0; j < n; ++j) {
+                if constexpr (IS_SCATTER == 1) {
+                    noc_async_read_page(seg_packed_off + local_off, s_packed, wp);
+                    did_read = true;
+                } else {
+                    if (seg_addr != 0) {
+                        const auto s_seg = TensorAccessor(acc_args, seg_addr);
+                        noc_async_read_page(local_off, s_seg, wp);
+                        did_read = true;
+                    } else {
+                        volatile tt_l1_ptr uint32_t* p32 =
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wp);
+                        for (uint32_t w = 0; w < tile_words; ++w) {
+                            p32[w] = 0u;
+                        }
+                    }
+                }
+                wp += tile_bytes;
+                ++local_off;
+                if (local_off == seg_len && seg_idx + 1 < NUM_SEGS) {
+                    local_off = 0;
+                    ++seg_idx;
+                    seg_packed_off = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 2 * seg_idx);
+                    seg_len = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 2 * seg_idx + 1);
+                    seg_addr = get_common_arg_val<uint32_t>(1 + seg_idx);
+                }
+            }
+            if (did_read) {
+                noc_async_read_barrier();
+            }
+            cb_push_back(cb, n);
+        } else {
+            cb_wait_front(cb, n);
+            uint32_t rp = get_read_ptr(cb);
+            bool did_write = false;
+            for (uint32_t j = 0; j < n; ++j) {
+                if constexpr (IS_SCATTER == 0) {
+                    noc_async_write(rp, s_packed.get_noc_addr(seg_packed_off + local_off), tile_bytes);
+                    did_write = true;
+                } else {
+                    if (seg_addr != 0) {
+                        const auto s_seg = TensorAccessor(acc_args, seg_addr);
+                        noc_async_write(rp, s_seg.get_noc_addr(local_off), tile_bytes);
+                        did_write = true;
+                    }
+                }
+                rp += tile_bytes;
+                ++local_off;
+                if (local_off == seg_len && seg_idx + 1 < NUM_SEGS) {
+                    local_off = 0;
+                    ++seg_idx;
+                    seg_packed_off = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 2 * seg_idx);
+                    seg_len = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 2 * seg_idx + 1);
+                    seg_addr = get_common_arg_val<uint32_t>(1 + seg_idx);
+                }
+            }
+            if (did_write) {
+                noc_async_write_barrier();
+            }
+            cb_pop_front(cb, n);
+        }
+    }
+}

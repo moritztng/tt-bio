@@ -35,15 +35,21 @@ __all__ = [
     "adamw_ema_fused",
     "adamw_ema_ref",
     "clear_cache",
+    "gather_pack_tiles_f32",
     "muon_ema_eligible",
     "muon_ema_fused",
     "muon_ema_ref",
     "muon_momentum_eligible",
     "muon_momentum_fused",
     "muon_momentum_ref",
+    "scatter_unpack_tiles_f32",
     "sq_norm_eligible",
     "sq_norm_fused",
     "sq_norm_ref",
+    "tile_pack_unpack_eligible",
+    "tree_reduce_dim1_eligible",
+    "tree_reduce_dim1_f32",
+    "tree_reduce_dim1_ref",
 ]
 
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_opt_fused"
@@ -63,6 +69,9 @@ STATS: Dict[str, int] = {
     "muon_ema": 0,
     "muon_momentum": 0,
     "sq_norm": 0,
+    "tree_reduce_dim1": 0,
+    "gather_pack_tiles": 0,
+    "scatter_unpack_tiles": 0,
 }
 
 
@@ -219,13 +228,13 @@ def _dispatch_entry(entry: dict, common_r: list, common_w: list, common_c: Optio
         if common_c is not None:
             pd.kernels[2].common_runtime_args = common_c
     else:
-        reader, writer, compute = entry["kernels"]
-        reader.common_runtime_args = common_r
-        writer.common_runtime_args = common_w
+        kernels = entry["kernels"]
+        kernels[0].common_runtime_args = common_r
+        kernels[1].common_runtime_args = common_w
         if common_c is not None:
-            compute.common_runtime_args = common_c
+            kernels[2].common_runtime_args = common_c
         pd = entry["pd"] = ttnn.ProgramDescriptor(
-            kernels=[reader, writer, compute],
+            kernels=kernels,
             semaphores=entry["sems"],
             cbs=entry["cbs"],
         )
@@ -1004,6 +1013,240 @@ def sq_norm_fused(g, *, per_slice: bool = False, out=None):
 
 
 # ---------------------------------------------------------------------------
+# 5. Exact IEEE fp32 dim-1 binary-tree reduction (tree_reduce_dim1_f32)
+# ---------------------------------------------------------------------------
+
+def tree_reduce_dim1_eligible(x) -> bool:
+    """Return True iff ``x`` is a 4D ``[1, N, R, C]`` fp32 TILE INTERLEAVED tensor with ``N in {2, 4, 8}``."""
+    import ttnn
+
+    if not _is_interleaved_tile(x, ttnn.float32):
+        return False
+    shp = _shape_list(x)
+    if len(shp) != 4 or shp[0] != 1 or shp[1] not in (2, 4, 8):
+        return False
+    return shp[2] > 0 and shp[3] > 0 and (shp[2] % TILE == 0) and (shp[3] % TILE == 0)
+
+
+def _build_tree_reduce_dim1(x, out, device, n_slices: int, tiles_per_slice: int) -> dict:
+    import ttnn
+
+    core_grid, genq_ct, reader_rt, compute_rt, writer_rt = _assign_work(device, tiles_per_slice)
+    gran = _GRAN
+    cbs = [
+        _make_cb(0, 2 * n_slices, ttnn.float32, core_grid),
+        _make_cb(16, 2 * gran, ttnn.float32, core_grid),
+    ]
+    reader_ct = [n_slices, tiles_per_slice] + list(ttnn.TensorAccessorArgs(x).get_compile_time_args()) + genq_ct
+    writer_ct = [gran] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args()) + genq_ct
+    compute_ct = [n_slices] + genq_ct
+
+    src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "reader_tree_reduce_dim1.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=reader_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=[0],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "writer_tree_reduce_dim1.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=writer_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=[0],
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "compute_tree_reduce_dim1.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=compute_ct,
+        runtime_args=compute_rt,
+        config=_fp32_compute_cfg([0]),
+    )
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    _probe_addr_mode(pd)
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": []}
+
+
+def tree_reduce_dim1_f32(x, out=None):
+    """Exact 0.0-ULP IEEE fp32 halving-tree sum along dim 1 of ``[1, N, R, C]`` -> ``[1, 1, R, C]``.
+
+    Matches ``tt_bio.train.ccl._tree_reduce_dim_tt(x, dim=1, n_slices=N)`` bit-for-bit in a single
+    DRAM pass across all Blackhole compute cores (for ``N in {2, 4, 8}``).
+    """
+    import ttnn
+    from .. import genq
+
+    if not tree_reduce_dim1_eligible(x):
+        raise ValueError("tree_reduce_dim1_f32: input must be [1, {2,4,8}, R, C] tile-aligned fp32 INTERLEAVED")
+
+    _, n_slices, r, c = _shape_list(x)
+    tiles_per_slice = (r // TILE) * (c // TILE)
+    device = x.device()
+    if out is None:
+        out = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, r, c]), ttnn.float32, ttnn.TILE_LAYOUT, device, x.memory_config()
+        )
+
+    cg = device.compute_with_storage_grid_size()
+    key = (
+        "tree_reduce_dim1",
+        _dev_key(device),
+        n_slices,
+        tiles_per_slice,
+        int(cg.x),
+        int(cg.y),
+        x.memory_config().buffer_type,
+        out.memory_config().buffer_type,
+        genq.compact(),
+    )
+    entry = _CACHE.get(key)
+    if entry is None:
+        entry = _CACHE[key] = _build_tree_reduce_dim1(x, out, device, n_slices, tiles_per_slice)
+
+    _dispatch_entry(entry, [x.buffer_address()], [out.buffer_address()], None, [x, out])
+    STATS["tree_reduce_dim1"] += 1
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 6. Pure-dataflow bit-exact tile gather/scatter (gather_pack / scatter_unpack)
+# ---------------------------------------------------------------------------
+
+_PACK_MAX_SEGS = 32
+_PACK_GRAN = 4
+
+
+def _is_dram_interleaved_f32_tile(t) -> bool:
+    import ttnn
+
+    if not _is_interleaved_tile(t, ttnn.float32):
+        return False
+    return t.memory_config().buffer_type == ttnn.BufferType.DRAM
+
+
+def tile_pack_unpack_eligible(packed, tensors: Sequence[object]) -> bool:
+    """Return True iff ``packed`` and all non-None ``tensors`` are DRAM INTERLEAVED fp32 TILE."""
+    if not _is_dram_interleaved_f32_tile(packed):
+        return False
+    for t in tensors:
+        if t is not None and not _is_dram_interleaved_f32_tile(t):
+            return False
+    return True
+
+
+def _build_tile_pack_unpack(packed, device, is_scatter: bool, total_tiles: int, num_segs: int) -> dict:
+    import ttnn
+
+    core_grid, genq_ct, reader_rt, _compute_rt, writer_rt = _assign_work(device, total_tiles)
+    gran = _PACK_GRAN
+    cbs = [_make_cb(0, 2 * gran, ttnn.float32, core_grid)]
+    acc_ct = list(ttnn.TensorAccessorArgs(packed).get_compile_time_args())
+    n_common = 1 + 3 * num_segs
+
+    src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "tile_pack_unpack.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[0, int(is_scatter), gran, num_segs] + acc_ct + genq_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=[0] * n_common,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "tile_pack_unpack.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[1, int(is_scatter), gran, num_segs] + acc_ct + genq_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=[0] * n_common,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=cbs)
+    _probe_addr_mode(pd)
+    return {"pd": pd, "kernels": [reader, writer], "cbs": cbs, "sems": []}
+
+
+def _run_tile_pack_unpack(
+    packed,
+    entries: Sequence[Tuple[Optional[object], int, int]],
+    *,
+    is_scatter: bool,
+) -> None:
+    import ttnn
+    from .. import genq
+
+    clean = [(t, int(off), int(nt)) for t, off, nt in entries if int(nt) > 0]
+    if not clean:
+        return
+    device = packed.device()
+    cg = device.compute_with_storage_grid_size()
+    acc_ct = tuple(ttnn.TensorAccessorArgs(packed).get_compile_time_args())
+    packed_addr = int(packed.buffer_address())
+
+    for start in range(0, len(clean), _PACK_MAX_SEGS):
+        batch = clean[start:start + _PACK_MAX_SEGS]
+        num_segs = len(batch)
+        total_tiles = sum(nt for _, _, nt in batch)
+        key = (
+            "tile_pack_unpack",
+            _dev_key(device),
+            bool(is_scatter),
+            total_tiles,
+            num_segs,
+            int(cg.x),
+            int(cg.y),
+            acc_ct,
+            genq.compact(),
+        )
+        entry = _CACHE.get(key)
+        if entry is None:
+            entry = _CACHE[key] = _build_tile_pack_unpack(
+                packed, device, bool(is_scatter), total_tiles, num_segs
+            )
+        common = [packed_addr]
+        common.extend(int(t.buffer_address()) if t is not None else 0 for t, _, _ in batch)
+        for _, off, nt in batch:
+            common.append(off)
+            common.append(nt)
+        io_tensors = [packed]
+        seen_ids = {id(packed)}
+        for t, _, _ in batch:
+            if t is not None and id(t) not in seen_ids:
+                seen_ids.add(id(t))
+                io_tensors.append(t)
+        _dispatch_entry(entry, common, common, None, io_tensors)
+
+
+def gather_pack_tiles_f32(
+    entries: Sequence[Tuple[Optional[object], int, int]],
+    dst_packed,
+):
+    """Bit-exact pure-dataflow gather of ``(src_or_None, dst_tile_off, num_tiles)`` into ``dst_packed``.
+
+    Entries with ``src is None`` zero-fill ``num_tiles`` tiles at ``dst_tile_off`` in L1 (exact +0.0f).
+    """
+    _run_tile_pack_unpack(dst_packed, entries, is_scatter=False)
+    STATS["gather_pack_tiles"] += 1
+    return dst_packed
+
+
+def scatter_unpack_tiles_f32(
+    src_packed,
+    entries: Sequence[Tuple[Optional[object], int, int]],
+) -> None:
+    """Bit-exact pure-dataflow scatter from ``src_packed`` to ``(dst_or_None, src_tile_off, num_tiles)``."""
+    _run_tile_pack_unpack(src_packed, entries, is_scatter=True)
+    STATS["scatter_unpack_tiles"] += 1
+
+
+# ---------------------------------------------------------------------------
 # Pure PyTorch / float64 reference implementations (CPU unit testing & parity)
 # ---------------------------------------------------------------------------
 
@@ -1106,3 +1349,18 @@ def sq_norm_ref(g, *, per_slice: bool = False):
         return (x * x).sum().reshape(1, 1, 1)
     k = math.prod(x.shape[:-2])
     return (x.reshape(k, -1) ** 2).sum(dim=-1).reshape(k, 1, 1)
+
+
+def tree_reduce_dim1_ref(x):
+    """Exact IEEE fp32 halving-tree reduction along dim 1 matching ``tree_reduce_dim1_f32``."""
+    cur = x.float()
+    while int(cur.shape[1]) > 1:
+        n = int(cur.shape[1])
+        half = n // 2
+        s = cur[:, :half] + cur[:, half:2 * half]
+        if n % 2 == 1:
+            import torch
+
+            s = torch.cat([s, cur[:, 2 * half:]], dim=1)
+        cur = s
+    return cur
