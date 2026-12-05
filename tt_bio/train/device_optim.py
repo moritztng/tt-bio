@@ -465,15 +465,12 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
                             ckc_hi=ckc_hi, ckc_lo=ckc_lo, core_grid=cg, bf16_cross=bf16_cross)
             ttnn.deallocate(gh)
             ttnn.deallocate(gl)
-            bg = ttnn.multiply(g, b)
-            cgg = ttnn.multiply(gg, c)
-            ttnn.deallocate(g)
+            ttnn.multiply(g, b, output_tensor=g)
+            ttnn.multiply(gg, c, output_tensor=gg)
+            ttnn.add(g, gg, output_tensor=g)
             ttnn.deallocate(gg)
-            p = ttnn.add(bg, cgg)
-            ttnn.deallocate(bg)
-            ttnn.deallocate(cgg)
-            ph, pl = _split2_bf16(p)
-            ttnn.deallocate(p)
+            ph, pl = _split2_bf16(g)
+            ttnn.deallocate(g)
             if tall:
                 px = _mm_split2(xh, xl, ph, pl,
                                 ckc_hi=ckc_hi, ckc_lo=ckc_lo, core_grid=cg, bf16_cross=bf16_cross)
@@ -489,25 +486,19 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
             g = ttnn.matmul(cur, cur, transpose_a=tall, transpose_b=(not tall),
                             dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             gg = ttnn.matmul(g, g, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
-            bg = ttnn.multiply(g, b)
-            cgg = ttnn.multiply(gg, c)
-            ttnn.deallocate(g)
+            ttnn.multiply(g, b, output_tensor=g)
+            ttnn.multiply(gg, c, output_tensor=gg)
+            ttnn.add(g, gg, output_tensor=g)
             ttnn.deallocate(gg)
-            p = ttnn.add(bg, cgg)
-            ttnn.deallocate(bg)
-            ttnn.deallocate(cgg)
             if tall:
-                px = ttnn.matmul(cur, p, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
+                px = ttnn.matmul(cur, g, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
             else:
-                px = ttnn.matmul(p, cur, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
-            ttnn.deallocate(p)
+                px = ttnn.matmul(g, cur, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
+            ttnn.deallocate(g)
 
-        ax = ttnn.multiply(cur, a)
-        nxt = ttnn.add(ax, px)
-        ttnn.deallocate(cur)
-        ttnn.deallocate(ax)
+        ttnn.multiply(cur, a, output_tensor=cur)
+        ttnn.add(cur, px, output_tensor=cur)
         ttnn.deallocate(px)
-        cur = nxt
 
     if bf16_iter:
         out32 = ttnn.typecast(cur, f32)
@@ -811,13 +802,41 @@ class DeviceOptimizer:
 
         s0, m, n_dim = bk.canon
         for i, nm in enumerate(bk.names):
+            old_m = self.master[nm]
+            if in_place and old_m is not None:
+                if bk.k == 1:
+                    src_v = ttnn.reshape(bk.master_b, list(bk.shape))
+                    if src_v is not old_m:
+                        ttnn.copy(src_v, old_m)
+                    _safe_dealloc(src_v, keep=bk.master_b)
+                    continue
+                if (
+                    old_m.dtype == bk.master_b.dtype
+                    and old_m.memory_config() == bk.master_b.memory_config()
+                    and old_m.layout == ttnn.TILE_LAYOUT
+                    and len(bk.shape) >= 2
+                    and m % 32 == 0
+                    and n_dim % 32 == 0
+                    and tuple(int(d) for d in old_m.padded_shape) == tuple(int(d) for d in bk.shape)
+                ):
+                    old_v = ttnn.reshape(old_m, [s0, m, n_dim])
+                    try:
+                        same_buf = (old_v is old_m) or (old_v.buffer_address() == old_m.buffer_address())
+                    except Exception:
+                        same_buf = False
+                    if same_buf:
+                        ttnn.slice(
+                            bk.master_b, [i * s0, 0, 0], [(i + 1) * s0, m, n_dim], output_tensor=old_v,
+                        )
+                        _safe_dealloc(old_v, keep=old_m)
+                        continue
+                    _safe_dealloc(old_v, keep=old_m)
             if bk.k == 1:
                 sl = _clone_exact_f32(bk.master_b)
             else:
                 sl = _slice_exact_f32(bk.master_b, [i * s0, 0, 0], [(i + 1) * s0, m, n_dim])
             new_m = ttnn.reshape(sl, list(bk.shape))
             _safe_dealloc(sl, keep=new_m)
-            old_m = self.master[nm]
             if in_place and old_m is not None:
                 if new_m is not old_m:
                     ttnn.copy(new_m, old_m)
