@@ -715,9 +715,10 @@ _PAIR_SCOPE = threading.local()
 
 
 def _tensor_rows(x) -> int:
+    s = [int(d) for d in x.shape]
     rows = 1
-    for d in x.shape[:-1]:
-        rows *= int(d)
+    for d in s[:-1]:
+        rows *= d
     return rows
 
 
