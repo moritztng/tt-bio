@@ -507,9 +507,9 @@ class TrunkBlock(Module):
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype
         self.mhba = AttnADALN(self.scope("mhba"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype,
-                              mm_ckc=mm_ckc, bfp8=(bfp8_mode == "trunk"))
+                              mm_ckc=mm_ckc, bfp8=(bfp8_mode in ("trunk", "trunk_act")))
         self.transition = TransitionADALN(self.scope("transition"), ckc, dtype=self.dtype,
-                                          mm_ckc=mm_ckc, bfp8=(bfp8_mode in ("mlp", "trunk")))
+                                          mm_ckc=mm_ckc, bfp8=(bfp8_mode in ("mlp", "trunk", "mlp_act", "trunk_act")))
 
     def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None, low=None, carry=False):
         """`x` is the masked residual stream in `residual_dtype`; the sublayers read a `dtype` copy
@@ -623,7 +623,7 @@ class PairUpdate(Module):
         self.ln_w = self.torch_to_tt("layer_norm_in.weight", transform=ident, dtype=self.dtype)
         self.ln_b = self.torch_to_tt("layer_norm_in.bias", transform=ident, dtype=self.dtype)
         p = self.weights["linear_x.weight"].shape[0] // 2
-        x_wd = ttnn.bfloat8_b if bfp8_mode == "trunk" else self.dtype
+        x_wd = ttnn.bfloat8_b if bfp8_mode in ("trunk", "trunk_act") else self.dtype
         self.xi_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[:p].t(), dtype=x_wd)
         self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=x_wd)
         self.tri_out = TriangleMultiplication(False, _trimul_weights(self.scope("tri_mult_out")), self.mm_ckc)
@@ -634,8 +634,8 @@ class PairUpdate(Module):
         # output, so the hidden's bytes are most of their time (fc1 at 128 tokens 0.407 -> 0.240 ms,
         # perf/rfd4/bfp8/sites.py); fc2 then reads two bfp8 operands at HiFi2, the same bits.
         b8 = lever("transition_b8")
-        self.tr_hidden_dtype = ttnn.bfloat8_b if b8 else self.dtype
-        tr_wd = ttnn.bfloat8_b if (b8 or bfp8_mode in ("mlp", "trunk")) else self.dtype
+        self.tr_hidden_dtype = ttnn.bfloat8_b if (b8 or bfp8_mode in ("mlp_act", "trunk_act")) else self.dtype
+        tr_wd = ttnn.bfloat8_b if (b8 or bfp8_mode in ("mlp", "trunk", "mlp_act", "trunk_act")) else self.dtype
         self.tr_ln_w = self.torch_to_tt(f"{t}.layer_norm.weight", transform=ident, dtype=self.dtype)
         self.tr_ln_b = self.torch_to_tt(f"{t}.layer_norm.bias", transform=ident, dtype=self.dtype)
         self.tr_w1 = self.torch_to_tt(f"{t}.linear_1.weight", dtype=tr_wd)
@@ -1069,7 +1069,7 @@ class Trunk(Module):
                  dtype=None, residual_dtype=None, pair_residual_dtype=None, training: bool = False,
                  attn_fp32: bool = False, matmul_fidelity: str | None = None, bfp8_mode: str = "none"):
         super().__init__(state_dict, ckc)
-        if bfp8_mode not in ("none", "mlp", "trunk"):
+        if bfp8_mode not in ("none", "mlp", "trunk", "mlp_act", "trunk_act"):
             raise ValueError(f"unknown bfp8_mode {bfp8_mode!r}")
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype

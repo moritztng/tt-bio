@@ -221,9 +221,15 @@ def _v_matmul(shipped, args, kwargs):
     # ones arrive here as the model wrote them. `experimental.minimal_matmul` takes its
     # operands by keyword and has no `core_grid`, so only the positional `ttnn.matmul` form
     # is in range; `mm_layout.plan` is the identity with the lever off.
-    if shipped is ttnn.matmul and len(ra) > 1:
-        rk = _mm_layout.plan(ra[0], ra[1], rk)
-    out_v = shipped(*ra, **rk)
+    out_v = None
+    if not ta and not tb and len(b.value.shape) == 2 and bias is None and "config" not in rk:
+        from . import pair_mm as _pmm
+        out_v = _pmm.matmul(a.value, b.value, None, cfg, rk.get("dtype"),
+                            memory_config=rk.get("memory_config"))
+    if out_v is None:
+        if len(ra) > 1 and "config" not in rk:
+            rk = _mm_layout.plan(ra[0], ra[1], rk)
+        out_v = shipped(*ra, **rk)
     ashape, bshape = a.value.shape, b.value.shape
 
     def make():
