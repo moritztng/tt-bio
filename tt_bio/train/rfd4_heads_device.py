@@ -336,36 +336,38 @@ def compute_heads_loss_and_seeds_device(
     had_ins = bool(prep["had_ins"] and ins_raw is not None)
 
     from ..rfd4 import nontrunk_fused as _ntf
+    d_ca = int(ca_raw.shape[-1])
+    d_ll = int(ll_raw.shape[-1])
     use_fused_heads = (
         _ntf.HEADS_LOSS_FUSED
         and _ntf.is_real_device(dev)
         and (n_pad % 32 == 0)
-        and int(ca_raw.shape[-1]) == 3
-        and int(ll_raw.shape[-1]) == 8
+        and 0 < d_ca <= 3
+        and 0 < d_ll <= 32
         and ca_raw.dtype == ttnn.float32
         and ll_raw.dtype == ttnn.float32
         and (
             not run_seq
             or (
                 seq_raw.dtype == ttnn.float32
-                and 0 < int(seq_raw.shape[-1]) <= 32
+                and 0 < int(seq_raw.shape[-1]) <= 512
             )
         )
     )
 
     if use_fused_heads:
-        dx_ca_h = prep["dx_ca"]  # [n_ex, n_pad, 3] fp32
-        dx_ll_h = prep["dx_ll"]  # [n_ex, n_pad, 8] fp32
+        dx_ca_h = prep["dx_ca"]  # [n_ex, n_pad, d_ca] fp32
+        dx_ll_h = prep["dx_ll"]  # [n_ex, n_pad, d_ll] fp32
         n_ex = int(dx_ca_h.shape[0])
         pk_tok = prep["packed_tok"].reshape(n_ex, prep["n_slots"], n_pad)
-        packed_all = torch.zeros((n_ex, n_pad, 32), dtype=torch.float32)
-        packed_all[:, :, 0:3] = dx_ca_h
-        packed_all[:, :, 3:11] = dx_ll_h
-        packed_all[:, :, 11:17] = pk_tok[:, 0:6, :].transpose(1, 2)
+        packed_all = torch.zeros((n_ex, n_pad, 64), dtype=torch.float32)
+        packed_all[:, :, 0:d_ca] = dx_ca_h
+        packed_all[:, :, 3:9] = pk_tok[:, 0:6, :].transpose(1, 2)
         next_slot = 6
         if run_seq:
-            packed_all[:, :, 17:20] = pk_tok[:, 6:9, :].transpose(1, 2)
+            packed_all[:, :, 9:12] = pk_tok[:, 6:9, :].transpose(1, 2)
             next_slot = 9
+        packed_all[:, :, 32:32 + d_ll] = dx_ll_h
 
         packed_all_dev = put_sharded(
             packed_all.contiguous(), dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,

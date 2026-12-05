@@ -4,8 +4,8 @@
 
 // Single-pass fused RFD4 Heads Flow-Matching + Sequence CE loss & grad-seed writer
 // (tt_bio/rfd4/nontrunk_fused.py):
-//   Writes d_ca [B, N, 3], d_ll [B, N, 8], optional d_seq [B, N, C_SEQ], and
-//   loss_packed [B, (2 + DO_SEQ) * N, 1] directly in TILE_LAYOUT.
+//   Writes d_ca [B, N, D_CA], d_ll [B, N, D_LL], optional d_seq [B, N, C_SEQ] (SEQ_WT tiles),
+//   and loss_packed [B, (2 + DO_SEQ) * N, 1] directly in TILE_LAYOUT.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -19,6 +19,7 @@ void kernel_main() {
 
     constexpr uint32_t DO_SEQ = get_compile_time_arg_val(0);
     constexpr uint32_t Nt = get_compile_time_arg_val(1);  // N / 32 per batch
+    constexpr uint32_t SEQ_WT = get_compile_time_arg_val(2);
     constexpr uint32_t N_LOSS_COLS = 2 + DO_SEQ;
     if (num_trs == 0) {
         return;
@@ -31,7 +32,7 @@ void kernel_main() {
     constexpr uint32_t cb_lll = tt::CBIndex::c_20;
     constexpr uint32_t cb_lseq = tt::CBIndex::c_21;
 
-    constexpr auto dca_args = TensorAccessorArgs<2>();
+    constexpr auto dca_args = TensorAccessorArgs<3>();
     constexpr auto dll_args = TensorAccessorArgs<dca_args.next_compile_time_args_offset()>();
     constexpr auto dseq_args = TensorAccessorArgs<dll_args.next_compile_time_args_offset()>();
     constexpr auto loss_args = TensorAccessorArgs<dseq_args.next_compile_time_args_offset()>();
@@ -45,7 +46,6 @@ void kernel_main() {
         const uint32_t page = first_tr + k;
         const uint32_t b = page / Nt;
         const uint32_t tr = page - b * Nt;
-        // loss_packed has shape [B, N_LOSS_COLS * N, 1] -> per batch b, slots are [0..Nt), [Nt..2*Nt), [2*Nt..3*Nt)
         const uint32_t loss_base = b * (N_LOSS_COLS * Nt) + tr;
 
         cb_wait_front(cb_dca, 1);
@@ -58,9 +58,13 @@ void kernel_main() {
         noc_async_write_page(loss_base + Nt, sloss, get_read_ptr(cb_lll));
 
         if constexpr (DO_SEQ != 0) {
-            cb_wait_front(cb_dseq, 1);
+            cb_wait_front(cb_dseq, SEQ_WT);
             cb_wait_front(cb_lseq, 1);
-            noc_async_write_page(page, sdseq, get_read_ptr(cb_dseq));
+            const uint32_t dseq_l1 = get_read_ptr(cb_dseq);
+            const uint32_t seq_base = page * SEQ_WT;
+            for (uint32_t t = 0; t < SEQ_WT; ++t) {
+                noc_async_write_page(seq_base + t, sdseq, dseq_l1 + t * 4096u);
+            }
             noc_async_write_page(loss_base + 2 * Nt, sloss, get_read_ptr(cb_lseq));
         }
 
@@ -70,7 +74,7 @@ void kernel_main() {
         cb_pop_front(cb_lca, 1);
         cb_pop_front(cb_lll, 1);
         if constexpr (DO_SEQ != 0) {
-            cb_pop_front(cb_dseq, 1);
+            cb_pop_front(cb_dseq, SEQ_WT);
             cb_pop_front(cb_lseq, 1);
         }
     }
