@@ -1388,11 +1388,14 @@ def _mmvjp_xt_cached(x) -> bool:
 
 
 def _mmvjp_dw(x, g, cfg):
-    """dW = x^T @ g (fp32 out) on minimal_matmul with x^T materialised, or None.
+    """dW = x^T @ g (fp32 out) on split-K / swapped DW_2D / minimal_matmul, or None.
 
-    When `mm_layout.DW_2D` is armed and eligible, returns None so the caller routes straight to
-    `ttnn.matmul` with the 2D multicast program_config (zero transpose, zero extra DRAM, 42-62 TF/s,
-    equal or tighter float64 rel_L2)."""
+    Tries `mm_layout.dw_matmul` first (custom split-K 2D-multicast for mixed b8/bf16 and
+    tall-M/wide-N Blackhole shapes, plus symmetric swapped DW_2D for `Mt > Nt` and narrow
+    `PairBias`), then returns None when `mm_layout.DW_2D` will serve `ttnn.matmul` directly."""
+    out = _mm_layout.dw_matmul(x, g, compute_kernel_config=cfg)
+    if out is not None:
+        return out
     if not MMVJP_MIN:
         return None
     if _mm_layout.dw_2d_eligible(x, g, dtype=ttnn.float32):

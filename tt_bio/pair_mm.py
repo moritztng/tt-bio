@@ -64,24 +64,51 @@ _BLOCK_TR = {
     "bf16": {
         (12, 24): (8, 4, 4, 1, 4), (24, 12): (8, 8, 2, 4, 1),
         (12, 32): (8, 4, 4, 1, 4), (32, 12): (8, 8, 2, 2, 2),
-        (44, 12): (8, 11, 2, 2, 2),
+        (12, 44): (8, 4, 4, 1, 4), (44, 12): (8, 11, 2, 2, 2),
         (8, 12): (8, 8, 2, 1, 2), (12, 8): (8, 6, 4, 1, 4),
         (12, 12): (8, 6, 2, 2, 2),
     },
     "b8": {
         (12, 24): (8, 6, 4, 1, 4), (24, 12): (8, 8, 2, 4, 1),
         (12, 32): (8, 4, 4, 1, 4), (32, 12): (8, 8, 2, 2, 2),
-        (44, 12): (8, 11, 2, 2, 2),
+        (12, 44): (8, 4, 4, 1, 4), (44, 12): (8, 11, 2, 2, 2),
         (8, 12): (4, 8, 2, 2, 2), (12, 8): (8, 6, 4, 1, 4),
         (12, 12): (8, 6, 2, 2, 2),
     },
 }
-#: Blackhole-only (12x10, 1.46 MB L1) M_block_size=16 overrides when (rows // 32) % 16 == 0.
-#: (12, 32) [262144, 384] @ [384, 1024]: bf16 h4 3.556 -> 3.053 ms, b8 h4 3.191 -> 2.830 ms (cos=0.9999986).
-#: (44, 12) [262144, 1408] @ [1408, 384] fused in_proj+g_out dX: b8 h2 2.360 -> 2.006 ms (rel64=1.315e-2).
+#: Blackhole-only (12x10, 1.46 MB L1) HiFi4 overrides swept on BH Galaxy (1350 MHz, M=262144):
+#: (12, 44) fused in_proj+g_out fwd: bf16 h4 4.785 -> 4.103 ms, b8 h4 4.108 -> 2.845 ms;
+#: (44, 12) fused in_proj+g_out dX:  bf16 h4 2.838 -> 2.755 ms, b8 h2 2.360 -> 1.919 ms;
+#: (12, 32) [262144, 384] @ [384, 1024]: bf16 h4 3.556 -> 3.053 ms, b8 h4 3.191 -> 2.830 ms;
+#: (12, 24)/(24, 12) PairTransition, (12, 12)/(12, 8)/(8, 12) pair linears.
 _BLOCK_TR_BH = {
-    "bf16": {(12, 32): (16, 6, 4, 1, 4)},
-    "b8": {(12, 32): (16, 6, 4, 1, 4), (44, 12): (16, 11, 2, 4, 1)},
+    "bf16": {
+        (12, 44): (16, 4, 4, 1, 4), (44, 12): (16, 11, 3, 4, 1),
+        (12, 32): (16, 6, 4, 1, 4),
+        (12, 24): (8, 4, 3, 4, 1), (24, 12): (16, 12, 2, 4, 1),
+        (12, 12): (8, 4, 2, 2, 2), (12, 8): (8, 4, 8, 2, 2), (8, 12): (8, 8, 4, 1, 4),
+    },
+    "b8": {
+        (12, 44): (16, 3, 11, 4, 1), (44, 12): (16, 11, 2, 4, 1),
+        (12, 32): (16, 6, 4, 1, 4),
+        (12, 24): (8, 3, 3, 4, 1), (24, 12): (16, 12, 2, 2, 2),
+    },
+}
+#: Blackhole-only (12x10) HiFi2 overrides swept on BH Galaxy (1350 MHz, M=262144):
+#: (12, 44) bf16 h2 4.413 -> 3.900 ms, b8 h2 2.502 -> 2.013 ms;
+#: (12, 24) bf16 h2 2.467 -> 2.004 ms, b8 h2 1.349 -> 1.153 ms;
+#: (44, 12) bf16 h2 2.679 -> 2.537 ms; (24, 12) bf16 h2 1.613 -> 1.549 ms, b8 h2 1.161 -> 1.128 ms;
+#: (12, 12) bf16 h2 1.225 -> 1.131 ms; (12, 8) bf16 h2 1.008 -> 0.906 ms.
+_BLOCK_TR_BH_H2 = {
+    "bf16": {
+        (12, 44): (32, 2, 4, 4, 1), (44, 12): (8, 22, 3, 4, 1),
+        (12, 24): (32, 4, 3, 4, 1), (24, 12): (16, 12, 3, 4, 1),
+        (12, 12): (8, 12, 6, 2, 2), (12, 8): (4, 12, 8, 2, 2),
+    },
+    "b8": {
+        (12, 44): (16, 4, 4, 4, 1), (44, 12): (16, 11, 2, 4, 1),
+        (12, 24): (8, 12, 6, 4, 1), (24, 12): (16, 8, 2, 2, 2),
+    },
 }
 #: Narrow tile-padded pair-bias projections (K or N in 1..31, Blackhole only; Wormhole keeps `pair_linear`).
 _BLOCK_TR_NARROW = {
@@ -115,7 +142,7 @@ def forget() -> None:
     _WT.clear()
 
 
-def config(x, w, transpose_b: bool = False):
+def config(x, w, transpose_b: bool = False, compute_kernel_config=None):
     """The block config for ``x @ op(w)``, or None if this call is not in the swept class."""
     dts = (x.dtype, w.dtype)
     if (not set(dts) <= {ttnn.bfloat16, ttnn.bfloat8_b} or len(w.shape) != 2
@@ -148,10 +175,16 @@ def config(x, w, transpose_b: bool = False):
     # of the table at float64 rel L2 0.0017 like the shipped linear (perf/spd/af2_pair_linear_sweep.py).
     ragged = shape[-2] % 32 != 0
     if has_tr and not narrow_pad and COMPUTE_GRID_MAIN[0] >= 12:
-        bh_blk = _BLOCK_TR_BH["bf16" if bf16 else "b8"].get((Kt, Nt))
-        if (bh_blk is not None and (ragged or (rows % 32 == 0 and (rows // 32) % bh_blk[0] == 0))
-                and Kt % bh_blk[1] == 0 and Nt % bh_blk[2] == 0):
-            blk = bh_blk
+        dt_key = "bf16" if bf16 else "b8"
+        is_h2 = (compute_kernel_config is not None
+                 and getattr(compute_kernel_config, "math_fidelity", None) == ttnn.MathFidelity.HiFi2)
+        cands = (_BLOCK_TR_BH_H2[dt_key].get((Kt, Nt)), _BLOCK_TR_BH[dt_key].get((Kt, Nt))) if is_h2 else (
+            _BLOCK_TR_BH[dt_key].get((Kt, Nt)),)
+        for bh_blk in cands:
+            if (bh_blk is not None and (ragged or (rows % 32 == 0 and (rows // 32) % bh_blk[0] == 0))
+                    and Kt % bh_blk[1] == 0 and Nt % bh_blk[2] == 0):
+                blk = bh_blk
+                break
     Mb, Kb, Nb, sh, sw = blk
     if (not ragged and (rows % 32 or (rows // 32) % Mb)) or Kt % Kb or Nt % Nb:
         return None
@@ -239,7 +272,7 @@ def matmul(x, w, bias=None, compute_kernel_config=None, dtype=None, transpose_b:
     if memory_config is not None and memory_config.buffer_type != ttnn.BufferType.DRAM:
         _decline(x, w, transpose_b, "l1_out")
         return None
-    cfg = config(x, w, transpose_b)
+    cfg = config(x, w, transpose_b, compute_kernel_config=compute_kernel_config)
     # In-place weight refold during training (e.g. `DeviceFolds.refold(..., in_place=True)`) mutates
     # registered parameter buffers without changing object identity; never cache `_WT` while training
     # parameters exist, so `transpose_b=True` dX always reads updated weights and records in traces.

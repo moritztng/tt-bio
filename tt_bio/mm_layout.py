@@ -34,10 +34,23 @@ from __future__ import annotations
 
 import collections
 from functools import lru_cache
+from pathlib import Path
 
 import ttnn
 
 from .envflags import env_flag, env_int
+
+#: Custom C++ split-K 2D-multicast dW = A^T @ B kernel (handles mixed bfloat8_b/bfloat16 cleanly
+#: and beats DW_2D on tall-M/wide-N Blackhole shapes).
+DW_SPLITK = env_flag("TT_BIO_DW_SPLITK", True)
+#: Symmetric swap (B^T @ A)^T via DW_2D + transpose for Mt > Nt (incl. narrow PairBias Nt=1).
+DW_SWAP = env_flag("TT_BIO_DW_SWAP", True)
+DW_SPLITK_REACH: collections.Counter = collections.Counter()
+DW_SWAP_REACH: collections.Counter = collections.Counter()
+
+_DW_SPLITK_DIR = Path(__file__).resolve().parent / "kernels" / "dw_splitk"
+_DW_SPLITK_CACHE: dict = {}
+_DW_ADDR_MODE: str | None = None
 
 #: Release-gated, default OFF. It moves a reassociation (bf16 max abs deviation 2.0e-3 on the
 #: widest shape, PCC 1.000000) and has not been through a release gate.
@@ -166,21 +179,35 @@ def _dw_2d_config(Mt: int, Nt: int, Kt: int, gx_dev: int, gy_dev: int):
     return best_cfg
 
 
+def _dw_tile_dims(a, b):
+    """Return `(K, M, N, Kt, Mt, Nt)` if `a^T @ b` is a 2-D tile/narrow-padded dW candidate, else None."""
+    if len(a.shape) != 2 or len(b.shape) != 2:
+        return None
+    if a.layout != ttnn.TILE_LAYOUT or b.layout != ttnn.TILE_LAYOUT:
+        return None
+    K, M = int(a.shape[0]), int(a.shape[1])
+    Kb, N = int(b.shape[0]), int(b.shape[1])
+    if K != Kb or K % 32 or M <= 0 or N <= 0:
+        return None
+    narrow = min(M, N) < 32 and max(M, N) % 32 == 0
+    if (M % 32 or N % 32) and not narrow:
+        return None
+    Kt, Mt, Nt = K // 32, -(-M // 32), -(-N // 32)
+    return (K, M, N, Kt, Mt, Nt)
+
+
 def dw_2d_eligible(a, b, *, dtype=None) -> bool:
     """True when `DW_2D` will serve `a^T @ b` (no transpose, no extra DRAM)."""
     if not DW_2D or (dtype is not None and dtype != ttnn.float32):
         return False
     try:
-        if (len(a.shape) != 2 or len(b.shape) != 2
-                or a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
-                or a.layout != ttnn.TILE_LAYOUT or b.layout != ttnn.TILE_LAYOUT):
+        if a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
             return False
-        K, M = int(a.shape[0]), int(a.shape[1])
-        Kb, N = int(b.shape[0]), int(b.shape[1])
-        if K != Kb or K % 32 or M % 32 or N % 32:
+        dims = _dw_tile_dims(a, b)
+        if dims is None:
             return False
-        Kt, Mt, Nt = K // 32, M // 32, N // 32
-        if Kt < 32 or Mt < 4 or Nt < 4 or Mt * Nt <= 32 or Mt * Nt > 1024:
+        _, _, _, Kt, Mt, Nt = dims
+        if Kt < 32 or max(Mt, Nt) < 4 or Mt * Nt < 12 or Mt * Nt > 1024:
             return False
         return _dram_interleaved(a) and _dram_interleaved(b)
     except Exception:  # noqa: BLE001
@@ -195,16 +222,13 @@ def _dw_2d_plan(a, b, kw: dict) -> dict:
     if kw.get("dtype") != ttnn.float32:
         return kw
     try:
-        if (len(a.shape) != 2 or len(b.shape) != 2
-                or a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
-                or a.layout != ttnn.TILE_LAYOUT or b.layout != ttnn.TILE_LAYOUT):
+        if a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
             return kw
-        K, M = int(a.shape[0]), int(a.shape[1])
-        Kb, N = int(b.shape[0]), int(b.shape[1])
-        if K != Kb or K % 32 or M % 32 or N % 32:
+        dims = _dw_tile_dims(a, b)
+        if dims is None:
             return kw
-        Kt, Mt, Nt = K // 32, M // 32, N // 32
-        if Kt < 32 or Mt < 4 or Nt < 4 or Mt * Nt <= 32 or Mt * Nt > 1024:
+        _, _, _, Kt, Mt, Nt = dims
+        if Kt < 32 or max(Mt, Nt) < 4 or Mt * Nt < 12 or Mt * Nt > 1024:
             return kw
         if not (_dram_interleaved(a) and _dram_interleaved(b)):
             DW_2D_REACH["declined: not DRAM interleaved"] += 1
@@ -219,6 +243,270 @@ def _dw_2d_plan(a, b, kw: dict) -> dict:
         return kw
     DW_2D_REACH["served"] += 1
     return {**kw, "program_config": cfg}
+
+
+def clear_dw_splitk_cache() -> None:
+    """Drop cached split-K `ProgramDescriptor`s (e.g. after closing/reopening a device)."""
+    _DW_SPLITK_CACHE.clear()
+
+
+def _dw_dev_key(device) -> tuple:
+    try:
+        if hasattr(device, "get_device_ids"):
+            return ("mesh", tuple(int(x) for x in device.get_device_ids()))
+        if hasattr(device, "id"):
+            return ("dev", int(device.id()))
+    except Exception:  # noqa: BLE001
+        pass
+    return ("obj", id(device))
+
+
+def _dw_probe_addr_mode(pd) -> str:
+    global _DW_ADDR_MODE
+    if _DW_ADDR_MODE is None:
+        old = list(pd.kernels[0].common_runtime_args)
+        probe = 0xABCD1234
+        test = list(old)
+        test[0] = probe
+        pd.kernels[0].common_runtime_args = test
+        _DW_ADDR_MODE = (
+            "in_place" if list(pd.kernels[0].common_runtime_args)[0] == probe else "rebuild_pd"
+        )
+        pd.kernels[0].common_runtime_args = old
+    return _DW_ADDR_MODE
+
+
+def _dw_tile_bytes(dtype) -> int:
+    if dtype == ttnn.bfloat8_b:
+        return 1088
+    if dtype == ttnn.float32:
+        return 4096
+    return 2048
+
+
+def _build_dw_splitk(a, b, out, fid, S: int, sub_x: int, sub_y: int, K_blk: int, device) -> dict:
+    """Build and cache a `MeshTrace`-safe split-K 2D-multicast `ProgramDescriptor`."""
+    Kt, Mt, Nt = int(a.shape[0]) // 32, int(a.shape[1]) // 32, int(b.shape[1]) // 32
+    pm, pn = Mt // sub_x, Nt // sub_y
+    sub_h, sub_w = _pick_subblock(pm, pn, 4)
+
+    gx_used, gy_used = sub_x, S * sub_y
+    core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx_used - 1, gy_used - 1))])
+
+    phys = {}
+    for x in range(gx_used):
+        for y in range(gy_used):
+            p = device.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+            phys[(x, y)] = (int(p.x), int(p.y))
+
+    k_blocks = Kt // K_blk
+    base_kb, rem_kb = k_blocks // S, k_blocks % S
+
+    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for s in range(S):
+        n_kb = base_kb + (1 if s < rem_kb else 0)
+        k_blk_start = s * base_kb + min(s, rem_kb)
+        y0, y1 = s * sub_y, (s + 1) * sub_y - 1
+        x0, x1 = 0, sub_x - 1
+        for c in range(sub_x):
+            for r in range(sub_y):
+                cx, cy = c, y0 + r
+                m_tile_s, n_tile_s = c * pm, r * pn
+                # Reader (in0 = A): top row of split reads A, col-mcasts down on NOC0
+                is_s0 = 1 if r == 0 else 0
+                n_rx0 = sub_y - 1 if is_s0 else 0
+                mx0, my0 = phys[(cx, y0 + 1)] if sub_y > 1 else phys[(cx, cy)]
+                mx1, my1 = phys[(cx, y1)]
+                sx0, sy0 = phys[(cx, y0)]
+                reader_rt[cx][cy] = [
+                    m_tile_s, k_blk_start, n_kb, is_s0, n_rx0, mx0, my0, mx1, my1, sx0, sy0,
+                ]
+                # Writer (in1 = B): rightmost col of split reads B, row-mcasts left on NOC1
+                is_s1 = 1 if c == sub_x - 1 else 0
+                n_rx1 = sub_x - 1 if is_s1 else 0
+                nx0, ny0 = phys[(x0, cy)]
+                nx1, ny1 = phys[(x1 - 1, cy)] if sub_x > 1 else phys[(cx, cy)]
+                sx1, sy1 = phys[(x1, cy)]
+                rdx, rdy = phys[(c, r)]
+                writer_rt[cx][cy] = [
+                    m_tile_s, n_tile_s, k_blk_start, n_kb, is_s1, n_rx1,
+                    nx0, ny0, nx1, ny1, sx1, sy1, s, rdx, rdy,
+                ]
+                compute_rt[cx][cy] = [n_kb, s]
+
+    def _mk_cb(idx: int, n_tiles: int, dt):
+        tb = _dw_tile_bytes(dt)
+        return ttnn.CBDescriptor(
+            total_size=n_tiles * tb,
+            core_ranges=core_grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=tb)],
+        )
+
+    in0_tiles = pm * K_blk
+    in1_tiles = K_blk * pn
+    out_tiles = pm * pn
+    in0_tb = _dw_tile_bytes(a.dtype)
+    in1_tb = _dw_tile_bytes(b.dtype)
+    out_tb = _dw_tile_bytes(ttnn.float32)
+    cbs = [
+        _mk_cb(0, 2 * in0_tiles, a.dtype),   # cb_in0_raw
+        _mk_cb(1, 2 * in0_tiles, a.dtype),   # cb_in0 (transposed)
+        _mk_cb(2, 2 * in1_tiles, b.dtype),   # cb_in1
+        _mk_cb(16, out_tiles, ttnn.float32), # cb_out (pushed once after final K/reduce)
+        _mk_cb(24, out_tiles, ttnn.float32), # cb_interm (private L1 acc)
+    ]
+    if S > 1:
+        cbs.append(_mk_cb(25, (S - 1) * out_tiles, ttnn.float32))  # cb_reduce
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0) for i in range(5)]
+
+    a_ct = list(ttnn.TensorAccessorArgs(a).get_compile_time_args())
+    b_ct = list(ttnn.TensorAccessorArgs(b).get_compile_time_args())
+    o_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(_DW_SPLITK_DIR / "reader_in0.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[Mt, pm, K_blk, in0_tb] + a_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=[0],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(_DW_SPLITK_DIR / "writer_in1_out.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[Nt, pm, pn, K_blk, in1_tb, out_tb, S] + b_ct + o_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=[0, 0],
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(_DW_SPLITK_DIR / "compute.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[pm, pn, K_blk, sub_h, sub_w, S],
+        runtime_args=compute_rt,
+        config=ttnn.ComputeConfigDescriptor(
+            math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True,
+        ),
+    )
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+    _dw_probe_addr_mode(pd)
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
+
+
+def _run_dw_splitk(a, b, fid, S: int, sub_x: int, sub_y: int, K_blk: int):
+    """Run cached split-K 2D-multicast `a^T @ b -> fp32 [M, N]`."""
+    device = a.device()
+    M, N = int(a.shape[1]), int(b.shape[1])
+    Kt, Mt, Nt = int(a.shape[0]) // 32, M // 32, N // 32
+    cg = device.compute_with_storage_grid_size()
+    gx, gy = int(cg.x), int(cg.y)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([M, N]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
+    )
+    key = (_dw_dev_key(device), Mt, Nt, Kt, a.dtype, b.dtype, fid, S, sub_x, sub_y, K_blk, gx, gy)
+    entry = _DW_SPLITK_CACHE.get(key)
+    if entry is None:
+        entry = _DW_SPLITK_CACHE[key] = _build_dw_splitk(a, b, out, fid, S, sub_x, sub_y, K_blk, device)
+    common_r = [a.buffer_address()]
+    common_w = [b.buffer_address(), out.buffer_address()]
+    if _DW_ADDR_MODE == "in_place":
+        pd = entry["pd"]
+        pd.kernels[0].common_runtime_args = common_r
+        pd.kernels[1].common_runtime_args = common_w
+    else:
+        reader, writer, compute = entry["kernels"]
+        reader.common_runtime_args = common_r
+        writer.common_runtime_args = common_w
+        pd = entry["pd"] = ttnn.ProgramDescriptor(
+            kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"],
+        )
+    ttnn.generic_op([a, b, out], pd)
+    DW_SPLITK_REACH["served"] += 1
+    return out
+
+
+#: Verified Blackhole 12x10 split-K plans: (Mt, Nt) -> (swap, S, sub_x, sub_y, K_blk)
+#: where `swap=True` computes `(b^T @ a)^T` so the wider operand streams on BRISC/NOC0.
+_DW_SPLITK_MIXED = {
+    (24, 12): (False, 3, 12, 3, 32),  # 6.27 -> 1.34 ms (H2) / 1.53 ms (H4), zero NaN
+    (12, 24): (True,  3, 12, 3, 32),
+    (44, 12): (False, 3, 11, 3, 16),
+    (12, 44): (True,  3, 11, 3, 16),
+    (12, 12): (False, 5, 12, 2, 16),
+}
+_DW_SPLITK_BF16_H4 = {
+    (12, 44): (True,  3, 11, 3, 16),  # 4.18 -> 2.98 ms (-1.21 ms/call, cos=0.9999989)
+    (24, 12): (False, 3, 12, 3, 32),  # 2.59 -> 1.79 ms (-0.80 ms/call, cos=0.9999988)
+    (12, 24): (True,  3, 12, 3, 32),  # 2.44 -> 1.81 ms (-0.63 ms/call, cos=0.9999988)
+    (12, 12): (False, 5, 12, 2, 16),  # 1.52 -> 1.15 ms (-0.37 ms/call, cos=0.9999984)
+}
+_DW_SPLITK_BF16_H2 = {
+    (12, 44): (True,  3, 11, 3, 16),  # 2.69 -> 2.59 ms (-0.10 ms/call, cos=0.9999949)
+    (12, 12): (False, 5, 12, 2, 16),  # 1.34 -> 1.15 ms (-0.19 ms/call, cos=0.9999937)
+}
+
+
+def dw_matmul(a, b, compute_kernel_config=None):
+    """Fast exact fp32 `a^T @ b` via custom split-K or symmetric swapped `DW_2D`, or None."""
+    if not (DW_SPLITK or DW_SWAP):
+        return None
+    try:
+        if a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or b.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
+            return None
+        dims = _dw_tile_dims(a, b)
+        if dims is None:
+            return None
+        _, M, N, Kt, Mt, Nt = dims
+        if Kt < 2048 or not (_dram_interleaved(a) and _dram_interleaved(b)):
+            return None
+        cg = a.device().compute_with_storage_grid_size()
+        gx, gy = int(cg.x), int(cg.y)
+        if gx < 12 or gy < 10:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+
+    fid = getattr(compute_kernel_config, "math_fidelity", None) or ttnn.MathFidelity.HiFi4
+    is_h2 = fid == ttnn.MathFidelity.HiFi2
+    mixed = a.dtype != b.dtype
+
+    # 1. Custom C++ split-K 2D-multicast kernel (fixes mixed b8/bf16 NaN and speeds tall/wide dW).
+    if DW_SPLITK and M % 32 == 0 and N % 32 == 0:
+        plan = None
+        if mixed:
+            plan = _DW_SPLITK_MIXED.get((Mt, Nt))
+        elif a.dtype == ttnn.bfloat16:
+            plan = (_DW_SPLITK_BF16_H2 if is_h2 else _DW_SPLITK_BF16_H4).get((Mt, Nt))
+        if plan is not None:
+            swap, S, sx, sy, kb = plan
+            m_eff, n_eff = (Nt, Mt) if swap else (Mt, Nt)
+            if (Kt % kb == 0 and (Kt // kb) >= S and sx <= gx and S * sy <= gy
+                    and m_eff % sx == 0 and n_eff % sy == 0):
+                if swap:
+                    t = _run_dw_splitk(b, a, fid, S, sx, sy, kb)
+                    out = ttnn.transpose(t, -2, -1)
+                    ttnn.deallocate(t)
+                    return out
+                return _run_dw_splitk(a, b, fid, S, sx, sy, kb)
+
+    # 2. Symmetric swap `(b^T @ a)^T` via `DW_2D` + transpose when `Mt > Nt` (incl. narrow PairBias).
+    if DW_SWAP and DW_2D and not mixed and Mt > Nt and Nt >= 1 and Mt * Nt <= 1024:
+        cfg = _dw_2d_config(Nt, Mt, Kt, gx, gy)
+        if cfg is not None:
+            t = ttnn.matmul(
+                b, a, transpose_a=True, dtype=ttnn.float32,
+                compute_kernel_config=compute_kernel_config, program_config=cfg,
+            )
+            out = ttnn.transpose(t, -2, -1)
+            ttnn.deallocate(t)
+            DW_SWAP_REACH["served"] += 1
+            return out
+
+    return None
 
 
 def _bmm_plan(a, b, kw: dict) -> dict:
