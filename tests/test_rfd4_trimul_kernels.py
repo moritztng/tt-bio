@@ -352,7 +352,7 @@ def test_device_trimul_fused_parity():
 
 @pytest.mark.skipif(os.environ.get("TT_BIO_TEST_DEVICE") != "1", reason="set TT_BIO_TEST_DEVICE=1 for device parity")
 def test_device_trimul_v3_kernels_fp64_parity_and_dram_leak():
-    """Verify fp64 parity across RLT v1 production shapes (Cz=384, H=256) and small shapes,
+    """Verify fp64 parity across production pair shapes (Cz=384, H=256) and small shapes,
     plus 0 B/bank steady-state DRAM leak across repeated kernel invocations."""
     import torch
 
