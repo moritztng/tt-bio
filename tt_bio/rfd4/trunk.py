@@ -665,6 +665,12 @@ class PairUpdate(Module):
         """The masked transition update."""
         ckc = self.compute_kernel_config
         out = None if self.tr_ws is None else self._transition_block(z)
+        if out is None:
+            from .pair_transition import pair_transition
+            out = pair_transition(
+                z, self.tr_ln_w, self.tr_ln_b, self.tr_w1, self.tr_b1, self.tr_w2, self.tr_b2,
+                eps=EPS, ckc=ckc, mm_ckc=self.mm_ckc, dtype=self.dtype, hidden_dtype=self.tr_hidden_dtype,
+            )
         if out is not None:
             masked = _mul_mask(out, pair_mask_c)
             if masked is not out:
