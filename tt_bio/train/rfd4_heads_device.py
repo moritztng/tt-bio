@@ -137,9 +137,9 @@ def prepare_heads_loss_host_tensors(
         alpha = w * (tw / nres)[:, None]
         one_m_t_bn = one_m_t_1d[:, None].expand(n_ex, n_tok)
         grad_scale = alpha * (-2.0 * wt) * one_m_t_bn
-        x1 = _as_torch(x1_raw).to(torch.float64)
-        xt = _as_torch(xt_raw).to(torch.float64)
-        dx = ((x1 - xt) * s.unsqueeze(-1)).to(torch.float32)
+        x1 = _as_torch(x1_raw).to(torch.float32)
+        xt = _as_torch(xt_raw).to(torch.float32)
+        dx = (x1 - xt) * sup.to(torch.float32).unsqueeze(-1)
         return (
             _pad_tok(dx, n_pad).contiguous(),
             _pad_tok(one_m_t_bn.to(torch.float32), n_pad),
