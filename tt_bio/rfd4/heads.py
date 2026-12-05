@@ -156,6 +156,12 @@ class DeviceHeads:
             if t is not None:
                 ttnn.deallocate(t)
                 setattr(self, attr, None)
+        zc = getattr(self, "_zero_ins_cache", None)
+        if zc:
+            for t in zc.values():
+                if t is not None and t.is_allocated():
+                    ttnn.deallocate(t)
+            zc.clear()
 
     def _upload_masks(self, batch: dict, n_pad: int, *, need_seq: bool = True) -> tuple:
         from tt_bio._vendor.rfd4_prep._cif.model_masks import compute_flow_emit_masks
@@ -163,17 +169,43 @@ class DeviceHeads:
         emit = compute_flow_emit_masks(batch)
         multi = getattr(self.device, "get_num_devices", lambda: 1)() > 1
         mm = ttnn.ShardTensorToMesh(self.device, dim=0) if multi else None
+        want_seq = bool(need_seq and self.sequence_readout_enabled)
 
-        def up_m(arr) -> object:
-            m = _pad_1d(_as_np(arr).astype(np.float32), n_pad, 0.0)
+        # Pack 2 or 3 [B, n_pad, 1] masks along the tile-aligned token axis (dim=1)
+        # so multi-chip SPMD pays 1 host->device transfer instead of 3.
+        arrs = [
+            _pad_1d(_as_np(emit["bb_ca"]).astype(np.float32), n_pad, 0.0),
+            _pad_1d(_as_np(emit["local_latents"]).astype(np.float32), n_pad, 0.0),
+        ]
+        if want_seq:
+            arrs.append(_pad_1d(_as_np(batch["padding_mask"]).astype(np.float32), n_pad, 0.0))
+
+        if multi and n_pad % 32 == 0:
+            packed = np.concatenate(arrs, axis=1)[..., None]  # [B, k*n_pad, 1]
+            t_rm = ttnn.from_torch(
+                torch.from_numpy(np.ascontiguousarray(packed)),
+                dtype=self.dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device,
+                mesh_mapper=mm,
+            )
+            t_tile = ttnn.to_layout(t_rm, ttnn.TILE_LAYOUT)
+            if t_tile is not t_rm:
+                ttnn.deallocate(t_rm)
+            b_local = int(t_tile.shape[0])
+            emit_ca = ttnn.slice(t_tile, [0, 0, 0], [b_local, n_pad, 1])
+            emit_ll = ttnn.slice(t_tile, [0, n_pad, 0], [b_local, 2 * n_pad, 1])
+            pad_m = ttnn.slice(t_tile, [0, 2 * n_pad, 0], [b_local, 3 * n_pad, 1]) if want_seq else None
+            ttnn.deallocate(t_tile)
+            return emit_ca, emit_ll, pad_m
+
+        def up_m(m: np.ndarray) -> object:
             t = torch.from_numpy(m[..., None].copy())
             return ttnn.from_torch(
                 t, dtype=self.dtype, layout=ttnn.TILE_LAYOUT, device=self.device,
                 **({"mesh_mapper": mm} if mm is not None else {}))
 
-        emit_ca = up_m(emit["bb_ca"])
-        emit_ll = up_m(emit["local_latents"])
-        pad_m = up_m(batch["padding_mask"]) if (need_seq and self.sequence_readout_enabled) else None
+        emit_ca = up_m(arrs[0])
+        emit_ll = up_m(arrs[1])
+        pad_m = up_m(arrs[2]) if want_seq else None
         return emit_ca, emit_ll, pad_m
 
     def __call__(self, s, batch: dict, *, insertion: bool = True, sequence: bool = True,
