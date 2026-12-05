@@ -40,8 +40,6 @@ constexpr uint32_t cb_a = tt::CBIndex::c_8;
 constexpr uint32_t cb_out = tt::CBIndex::c_16;
 
 ALWI void sq_stage(uint32_t in_cb, uint32_t out_cb) {
-    reconfig_data_format(in_cb, in_cb);
-    pack_reconfig_data_format(out_cb);
     mul_tiles_init(in_cb, in_cb);
     cb_reserve_back(out_cb, Wt);
     for (uint32_t i = 0; i < Wt; i += CH4) {
@@ -61,8 +59,6 @@ ALWI void sq_stage(uint32_t in_cb, uint32_t out_cb) {
 
 template <uint32_t EPS_BITS>
 ALWI void row_mean_rsqrt_mm(uint32_t in_cb, uint32_t out_cb) {
-    reconfig_data_format(cb_scaler, in_cb);
-    pack_reconfig_data_format(out_cb);
     cb_wait_front(in_cb, Wt);
     cb_reserve_back(out_cb, 1);
     tile_regs_acquire();
@@ -101,14 +97,15 @@ void kernel_main() {
         cb_wait_front(cb_x, Wt);
 
         // 1. r1 = rsqrt(mean(x^2) + e1)
+        if constexpr (OUT_BF16 != 0) {
+            pack_reconfig_data_format(cb_sq);
+        }
         sq_stage(cb_x, cb_sq);
         row_mean_rsqrt_mm<EPS1_BITS>(cb_sq, cb_stat);
 
         // 2. Fused a = (x * r1) * lnw (in-DEST, zero cb_tmp spill)
         cb_wait_front(cb_stat, 1);
         cb_reserve_back(cb_a, Wt);
-        reconfig_data_format(cb_x, cb_stat);
-        pack_reconfig_data_format(cb_a);
         for (uint32_t i = 0; i < Wt; i += CH4) {
             tile_regs_acquire();
             mul_tiles_init(cb_x, cb_stat);
@@ -139,8 +136,9 @@ void kernel_main() {
         // 4. Fused z = ((a * r2) * gamma) + beta (+ RNE bf16 if OUT_BF16)
         cb_wait_front(cb_stat, 1);
         cb_reserve_back(cb_out, Wt);
-        reconfig_data_format(cb_a, cb_stat);
-        pack_reconfig_data_format(cb_out);
+        if constexpr (OUT_BF16 != 0) {
+            pack_reconfig_data_format(cb_out);
+        }
         for (uint32_t i = 0; i < Wt; i += CH4) {
             tile_regs_acquire();
             mul_tiles_init(cb_a, cb_stat);

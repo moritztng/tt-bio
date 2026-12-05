@@ -61,7 +61,7 @@ void kernel_main() {
             for (uint32_t c0 = 0; c0 < c_count; c0 += RED_BATCH) {
                 const uint32_t rem = c_count - c0;
                 const uint32_t cnt = (rem < RED_BATCH) ? rem : RED_BATCH;
-                cb_reserve_back(cb_dpi_in, cnt);
+                cb_reserve_back(cb_dpi_in, RED_BATCH);
                 uint32_t w = get_write_ptr(cb_dpi_in);
                 for (uint32_t k = 0; k < cnt; ++k, w += dpi_s) {
                     noc_async_read_page((c_start + c_idx) * ROW_TILES + lt, sdpi, w);
@@ -70,7 +70,7 @@ void kernel_main() {
                     }
                 }
                 noc_async_read_barrier();
-                cb_push_back(cb_dpi_in, cnt);
+                cb_push_back(cb_dpi_in, RED_BATCH);
             }
         }
 #endif

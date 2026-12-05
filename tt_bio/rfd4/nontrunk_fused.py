@@ -228,9 +228,15 @@ def pair_norm_adaln_fwd(
         scaler, mean_fix, _ = _ln_scalers(C)
         _, splits = _batch_core_split(B, R_b, n_cores)
 
-        rd_rt = [[coords[i], [fr, nr, b, i % Wt]] for i, (fr, nr, b, _cid) in enumerate(splits)]
+        rd_rt = [
+            [coords[i], [fr, nr, b, (((i & 7) - (fr * Wt)) & 7) if Wt >= 8 else (i % Wt)]]
+            for i, (fr, nr, b, _cid) in enumerate(splits)
+        ]
         co_rt = [[coords[i], [nr]] for i, (_fr, nr, _b, _cid) in enumerate(splits)]
-        wr_rt = [[coords[i], [fr, nr, i % Wt]] for i, (fr, nr, _b, _cid) in enumerate(splits)]
+        wr_rt = [
+            [coords[i], [fr, nr, (((i & 7) - (fr * Wt)) & 7) if Wt >= 8 else (i % Wt)]]
+            for i, (fr, nr, _b, _cid) in enumerate(splits)
+        ]
 
         cbs = [
             _cb(0, 2 * Wt, ttnn.float32, crs),    # cb_x
@@ -267,7 +273,7 @@ def pair_norm_adaln_fwd(
             compile_time_args=co_ct,
             runtime_args=co_rt,
             config=ttnn.ComputeConfigDescriptor(
-                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_fidelity=ttnn.MathFidelity.HiFi3,
                 fp32_dest_acc_en=True,
                 math_approx_mode=False,
             ),
@@ -343,9 +349,15 @@ def pair_norm_adaln_bw(
     prog = _CACHE_PAIR_BW.get(key)
     if prog is None:
         scaler, mean_fix, p2_bits = _ln_scalers(C)
-        rd_rt = [[coords[i], [fr, nr, b, i % Wt]] for i, (fr, nr, b, _cid) in enumerate(splits)]
+        rd_rt = [
+            [coords[i], [fr, nr, b, (((i & 7) - (fr * Wt)) & 7) if Wt >= 8 else (i % Wt)]]
+            for i, (fr, nr, b, _cid) in enumerate(splits)
+        ]
         co_rt = [[coords[i], [nr]] for i, (_fr, nr, _b, _cid) in enumerate(splits)]
-        wr_rt = [[coords[i], [fr, nr, cid, i % Wt]] for i, (fr, nr, _b, cid) in enumerate(splits)]
+        wr_rt = [
+            [coords[i], [fr, nr, cid, (((i & 7) - (fr * Wt)) & 7) if Wt >= 8 else (i % Wt)]]
+            for i, (fr, nr, _b, cid) in enumerate(splits)
+        ]
 
         cbs = [
             _cb(0, 2 * Wt, ttnn.float32, crs),    # cb_x
@@ -392,7 +404,7 @@ def pair_norm_adaln_bw(
             config=ttnn.ReaderConfigDescriptor(),
         )
         co_cfg = ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_fidelity=ttnn.MathFidelity.HiFi3,
             fp32_dest_acc_en=True,
             math_approx_mode=False,
         )

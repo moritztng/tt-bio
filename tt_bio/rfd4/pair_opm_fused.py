@@ -89,7 +89,7 @@ def _fits_l1(nt: int, kt: int, *, is_bwd: bool = True) -> bool:
     if row_tiles > MAX_PI_TILES:
         return False
     if not is_bwd:
-        gran = math.gcd(8, row_tiles)
+        gran = 16 if (row_tiles % 16 == 0) else math.gcd(8, row_tiles)
         # cb_z(2*gran fp32) + cb_pi(row_tiles bf16) + cb_pj(2*kt bf16) + cb_pjt(kt bf16)
         # + cb_out(2*gran fp32) + cb_lo(2*gran bf16)
         l1 = (4 * gran) * 4096 + (row_tiles + 3 * kt + 2 * gran) * 2048
@@ -246,30 +246,32 @@ def _build_fwd(z, pi, pj, out, lo, *, mode: str):
     B, N, _, C = (int(d) for d in z.shape)
     nt, kt = N // TILE, C // TILE
     row_tiles = nt * kt
-    gran = math.gcd(8, row_tiles)
+    gran = 16 if (row_tiles % 16 == 0) else math.gcd(8, row_tiles)
+    nchunks = row_tiles // gran
     bf16z = z.dtype == ttnn.bfloat16
     is_add = mode == "add"
     ch = 2 if (not is_add and gran % 2 == 0) else 1
 
-    total_rows = B * N
+    # Split across (bi, chunk) = B * N * nchunks for GRAN=16 in-flight reads AND <2% tail on mbs=4 & mbs=1.
+    total_chunks = B * N * nchunks
     gs = dev.compute_with_storage_grid_size()
     gx, gy = gs.x, gs.y
-    ncores = min(total_rows, gx * gy)
+    ncores = min(total_chunks, gx * gy)
     cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(ncores)]
     grid = _row_major_ranges(ncores, gx)
 
-    base, extra = divmod(total_rows, ncores)
+    base, extra = divmod(total_chunks, ncores)
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    r0 = 0
+    c0 = 0
     for i, c in enumerate(cores):
-        nr = base + (1 if i < extra else 0)
-        bshift = (i & 7) % row_tiles
-        args = [r0, nr, bshift]
+        nc = base + (1 if i < extra else 0)
+        bshift = (i & 7) % gran
+        args = [c0, nc, bshift]
         rd[c.x][c.y] = args
         cp[c.x][c.y] = args
         wr[c.x][c.y] = args
-        r0 += nr
-    assert r0 == total_rows
+        c0 += nc
+    assert c0 == total_chunks
 
     cbs = [
         _cb(0, grid, 2 * gran, z.dtype),         # cb_z

@@ -34,12 +34,12 @@ void kernel_main() {
         uint32_t r0 = 0;
         {
             const uint32_t cnt = (group_sz < RED_BATCH) ? group_sz : RED_BATCH;
-            cb_wait_front(cb_in, cnt);
+            cb_wait_front(cb_in, RED_BATCH);
             copy_tile_to_dst_init_short(cb_in);
             for (uint32_t k = 0; k < cnt; ++k) {
                 copy_tile(cb_in, k, k);
             }
-            cb_pop_front(cb_in, cnt);
+            cb_pop_front(cb_in, RED_BATCH);
             if (cnt > 1) {
                 add_binary_tile_init();
                 for (uint32_t k = 1; k < cnt; ++k) {
@@ -52,12 +52,12 @@ void kernel_main() {
         while (r0 < group_sz) {
             const uint32_t rem = group_sz - r0;
             const uint32_t cnt = (rem < RED_BATCH) ? rem : RED_BATCH;
-            cb_wait_front(cb_in, cnt);
+            cb_wait_front(cb_in, RED_BATCH);
             copy_tile_to_dst_init_short(cb_in);
             for (uint32_t k = 0; k < cnt; ++k) {
                 copy_tile(cb_in, k, 1 + k);
             }
-            cb_pop_front(cb_in, cnt);
+            cb_pop_front(cb_in, RED_BATCH);
             add_binary_tile_init();
             for (uint32_t k = 0; k < cnt; ++k) {
                 add_binary_tile(0, 1 + k, 0);
