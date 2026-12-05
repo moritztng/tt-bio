@@ -8,14 +8,18 @@
 // (`cb_xc = norm * gamma` in fp32, `cb_out = cb_xc + beta` -> single bf16 rounding, rel < 0.0018).
 #include <cstdint>
 
+#define REDUCE_OP PoolType::SUM
+#define REDUCE_DIM ReduceDim::REDUCE_ROW
+#include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
-#include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
+#include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose_wh.h"
 
@@ -38,11 +42,12 @@ constexpr uint32_t cb_tmp = 11;    // Float32
 constexpr uint32_t cb_out = 16;    // Float16_b
 constexpr uint32_t cb_stage = 24;  // Float16_b
 
-ALWI void mm_row_reduce(uint32_t in_cb) {
-    mm_init_short(in_cb, cb_scaler);
+ALWI void row_reduce_sum(uint32_t in_cb, uint32_t out_cb) {
+    reduce_init<REDUCE_OP, REDUCE_DIM, true>(in_cb, cb_scaler, out_cb);
     for (uint32_t i = 0; i < Ct; ++i) {
-        matmul_tiles(in_cb, cb_scaler, i, 0, 0);
+        reduce_tile<REDUCE_OP, REDUCE_DIM, true>(in_cb, cb_scaler, i, 0, 0);
     }
+    reduce_uninit<true>();
 }
 
 void kernel_main() {
@@ -103,14 +108,12 @@ void kernel_main() {
             cb_pop_front(cb_in, Ct);
             cb_push_back(cb_x, Ct);
 
-            // All stats CBs are Float32: ONE reconfig covers steps 2..6!
-            reconfig_data_format(cb_scaler, cb_x);
-
-            // 2. mean = E[x] via systolic matmul -> cb_mean
+            // 2. mean = E[x] via fp32 row reduction -> cb_mean
+            reconfig_data_format(cb_x, cb_scaler);
             cb_wait_front(cb_x, Ct);
             cb_reserve_back(cb_mean, 1);
             tile_regs_acquire();
-            mm_row_reduce(cb_x);
+            row_reduce_sum(cb_x, cb_mean);
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_mean);
@@ -119,12 +122,13 @@ void kernel_main() {
 
             // 3. xc = x - mean -> cb_xc
             cb_wait_front(cb_mean, 1);
-            sub_tiles_init(cb_x, cb_mean);
+            reconfig_data_format(cb_x, cb_mean);
+            sub_bcast_cols_init_short(cb_x, cb_mean);
             cb_reserve_back(cb_xc, Ct);
             for (uint32_t i = 0; i < Ct; i += GRAN) {
                 tile_regs_acquire();
                 for (uint32_t j = 0; j < GRAN; ++j) {
-                    sub_tiles(cb_x, cb_mean, i + j, 0, j);
+                    sub_tiles_bcast_cols(cb_x, cb_mean, i + j, 0, j);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -157,9 +161,10 @@ void kernel_main() {
 
             // 5. rstd = rsqrt(E[sq] + eps) in ONE DEST acquire -> cb_rstd
             cb_wait_front(cb_tmp, Ct);
+            reconfig_data_format(cb_tmp, cb_scaler);
             cb_reserve_back(cb_rstd, 1);
             tile_regs_acquire();
-            mm_row_reduce(cb_tmp);
+            row_reduce_sum(cb_tmp, cb_rstd);
             binop_with_scalar_tile_init();
             add_unary_tile(0, EPS_BITS);
             rsqrt_tile_init();
@@ -173,12 +178,13 @@ void kernel_main() {
 
             // 6. norm = xc * rstd -> cb_tmp (fp32)
             cb_wait_front(cb_rstd, 1);
-            mul_tiles_init(cb_xc, cb_rstd);
+            reconfig_data_format(cb_xc, cb_rstd);
+            mul_bcast_cols_init_short(cb_xc, cb_rstd);
             cb_reserve_back(cb_tmp, Ct);
             for (uint32_t i = 0; i < Ct; i += GRAN) {
                 tile_regs_acquire();
                 for (uint32_t j = 0; j < GRAN; ++j) {
-                    mul_tiles(cb_xc, cb_rstd, i + j, 0, j);
+                    mul_tiles_bcast_cols(cb_xc, cb_rstd, i + j, 0, j);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -191,44 +197,43 @@ void kernel_main() {
             cb_pop_front(cb_xc, Ct);
             cb_pop_front(cb_rstd, 1);
 
-            // 7a. scaled = norm * gamma -> cb_xc (fp32, preserves full fp32 precision before + beta!)
+            // 7. Exact IEEE fp32 affine epilogue in DEST: out = norm * gamma + beta -> cb_out (single BF16 rounding!)
             cb_wait_front(cb_tmp, Ct);
-            reconfig_data_format(cb_tmp, cb_gamma);
-            mul_tiles_init(cb_tmp, cb_gamma);
-            cb_reserve_back(cb_xc, Ct);
-            for (uint32_t i = 0; i < Ct; i += GRAN) {
-                tile_regs_acquire();
-                for (uint32_t j = 0; j < GRAN; ++j) {
-                    mul_tiles(cb_tmp, cb_gamma, i + j, i + j, j);
-                }
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t j = 0; j < GRAN; ++j) {
-                    pack_tile(j, cb_xc);
-                }
-                tile_regs_release();
-            }
-            cb_push_back(cb_xc, Ct);
-            cb_pop_front(cb_tmp, Ct);
-
-            // 7b. out = scaled + beta -> cb_out (BF16, single rounding)
-            cb_wait_front(cb_xc, Ct);
-            add_tiles_init(cb_xc, cb_beta);
             PACK((pack_reconfig_data_format(cb_out)));
             cb_reserve_back(cb_out, Ct);
-            for (uint32_t i = 0; i < Ct; i += GRAN) {
+            constexpr uint32_t AFF_GRAN = (Ct % 2 == 0) ? 2 : 1;
+            for (uint32_t i = 0; i < Ct; i += AFF_GRAN) {
                 tile_regs_acquire();
-                for (uint32_t j = 0; j < GRAN; ++j) {
-                    add_tiles(cb_xc, cb_beta, i + j, i + j, j);
+                reconfig_data_format_srca(cb_tmp);
+                copy_tile_to_dst_init_short(cb_tmp);
+                for (uint32_t j = 0; j < AFF_GRAN; ++j) {
+                    copy_tile(cb_tmp, i + j, j);
+                }
+                reconfig_data_format_srca(cb_gamma);
+                copy_tile_to_dst_init_short(cb_gamma);
+                for (uint32_t j = 0; j < AFF_GRAN; ++j) {
+                    copy_tile(cb_gamma, i + j, AFF_GRAN + j);
+                }
+                mul_binary_tile_init();
+                for (uint32_t j = 0; j < AFF_GRAN; ++j) {
+                    mul_binary_tile(j, AFF_GRAN + j, j);
+                }
+                copy_tile_to_dst_init_short(cb_beta);
+                for (uint32_t j = 0; j < AFF_GRAN; ++j) {
+                    copy_tile(cb_beta, i + j, AFF_GRAN + j);
+                }
+                add_binary_tile_init();
+                for (uint32_t j = 0; j < AFF_GRAN; ++j) {
+                    add_binary_tile(j, AFF_GRAN + j, j);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                for (uint32_t j = 0; j < GRAN; ++j) {
+                for (uint32_t j = 0; j < AFF_GRAN; ++j) {
                     pack_tile(j, cb_out);
                 }
                 tile_regs_release();
             }
-            cb_pop_front(cb_xc, Ct);
+            cb_pop_front(cb_tmp, Ct);
             cb_push_back(cb_out, Ct);
         }
     }

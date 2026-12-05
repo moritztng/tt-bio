@@ -590,7 +590,21 @@ def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = F
     dev = src_t.device()
     nt, ct, ctw = N // TILE, C // TILE, Cw // TILE
     num_groups = (2 if dual_ab else 1) * B * nt * nt * ct
-    num_cores, grid, core_list = _row_major_split(dev.compute_with_storage_grid_size(), num_groups)
+    if gated:
+        # Column-major core indexing keeps adjacent row hops on different GDDR6 banks for dual_ab
+        num_cores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(
+            dev.compute_with_storage_grid_size(), num_groups
+        )
+        core_list = []
+        cidx = 0
+        for grp, per in ((cg1, w1), (cg2, w2)):
+            for cr in grp.ranges():
+                for cx in range(cr.start.x, cr.end.x + 1):
+                    for cy in range(cr.start.y, cr.end.y + 1):
+                        core_list.append((cx, cy, 0, per, cidx))
+                        cidx += 1
+    else:
+        num_cores, grid, core_list = _row_major_split(dev.compute_with_storage_grid_size(), num_groups)
     has_mask = mask is not None
 
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -603,19 +617,20 @@ def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = F
         total_assigned += per
     assert total_assigned == num_groups
 
-    gather_split = 8 if gated else 16
+    gather_split = 0 if gated else 16
     second_count = TILE - gather_split
     cbs = [
-        _cb(0, 16, ttnn.bfloat16, grid),                # cb_p (4x GRAN_READ)
-        _cb(3, 2 * gather_split, ttnn.bfloat16, grid),  # cb_gather0 (BRISC NOC0, double-buffered)
-        _cb(4, 2 * second_count, ttnn.bfloat16, grid),  # cb_gather1 (NCRISC NOC1, double-buffered)
-        _cb(16, 64, ttnn.bfloat16, grid),               # cb_mid (double-buffered 2 groups)
-        _cb(17, 32, ttnn.bfloat8_b, grid),              # cb_out_bfp8 (4x GRAN_PACK)
+        _cb(0, 16, ttnn.bfloat16, grid),                   # cb_p (4x GRAN_READ)
+        _cb(4, second_count if gather_split == 0 else 2 * second_count, ttnn.bfloat16, grid),
+        _cb(16, 64, ttnn.bfloat16, grid),                  # cb_mid (double-buffered 2 groups)
+        _cb(17, 32, ttnn.bfloat8_b, grid),                 # cb_out_bfp8 (4x GRAN_PACK)
     ]
+    if gather_split > 0:
+        cbs.append(_cb(3, 2 * gather_split, ttnn.bfloat16, grid))  # cb_gather0 (BRISC NOC0)
     if gated:
-        cbs.append(_cb(1, 16, ttnn.bfloat16, grid))     # cb_g (4x GRAN_READ)
+        cbs.append(_cb(1, 16, ttnn.bfloat16, grid))        # cb_g (4x GRAN_READ)
     if has_mask:
-        cbs.append(_cb(2, 4, ttnn.bfloat16, grid))      # cb_mask (depth 4 for 2-group pipeline)
+        cbs.append(_cb(2, 4, ttnn.bfloat16, grid))         # cb_mask (depth 4 for 2-group pipeline)
 
     rct = [gather_split, 0, 1] + list(ttnn.TensorAccessorArgs(src_t).get_compile_time_args())
     if has_mask:
@@ -766,13 +781,14 @@ def _build_move_back_bfp8(x, out, B, C, N, in_bfp8: bool):
     dev = x.device()
     nt, ct = N // TILE, C // TILE
     num_groups = B * nt * nt * ct
-    _, grid, core_list = _row_major_split(dev.compute_with_storage_grid_size(), num_groups)
+    num_cores, grid, core_list = _row_major_split(dev.compute_with_storage_grid_size(), num_groups)
 
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for cx, cy, first, per, _cidx in core_list:
-        rd_rt[cx][cy] = [first, per, nt, ct]
+    for cx, cy, _first, per, cidx in core_list:
+        assert per == (num_groups - 1 - cidx) // num_cores + 1
+        rd_rt[cx][cy] = [cidx, per, nt, ct, num_cores]
         cp_rt[cx][cy] = [per]
-        wr_rt[cx][cy] = [first, per, nt, ct]
+        wr_rt[cx][cy] = [cidx, per, nt, ct, num_cores]
 
     cbs = [
         _cb(0, 64, x.dtype, grid),            # cb_raw (double-buffered 2 groups)
@@ -868,13 +884,14 @@ def _build_move_back_ln(x, out, gamma, beta, B, C, N, eps, in_bfp8: bool):
     nt, ct = N // TILE, C // TILE
     c_tiles = ct * TILE
     num_units = B * nt * nt
-    _, grid, core_list = _row_major_split(dev.compute_with_storage_grid_size(), num_units)
+    num_cores, grid, core_list = _row_major_split(dev.compute_with_storage_grid_size(), num_units)
 
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    for cx, cy, first, per, cidx in core_list:
-        rd_rt[cx][cy] = [first, per]
-        cp_rt[cx][cy] = [first, per]
-        wr_rt[cx][cy] = [first, per, cidx & 7]
+    for cx, cy, _first, per, cidx in core_list:
+        assert per == (num_units - 1 - cidx) // num_cores + 1
+        rd_rt[cx][cy] = [cidx, per, num_cores]
+        cp_rt[cx][cy] = [cidx, per]
+        wr_rt[cx][cy] = [cidx, per, num_cores, cidx & 7]
 
     bf16, f32 = ttnn.bfloat16, ttnn.float32
     # Double-buffer pillar staging when L1 allows (both C=128 and C=256 fit!)
@@ -890,7 +907,7 @@ def _build_move_back_ln(x, out, gamma, beta, B, C, N, eps, in_bfp8: bool):
         _cb(1, ct, bf16, grid),               # cb_in0 (even rows from BRISC NOC0)
         _cb(2, ct, bf16, grid),               # cb_gamma (pre-broadcast all 32 rows)
         _cb(3, ct, bf16, grid),               # cb_beta (pre-broadcast all 32 rows)
-        _cb(4, 1, f32, grid),                 # cb_scaler (fp32 1/C for systolic matmul)
+        _cb(4, 1, bf16, grid),                # cb_scaler (bf16 1/C for fp32 row reduction)
         _cb(5, ct, bf16, grid),               # cb_in1 (odd rows from NCRISC NOC1)
         _cb(6, 1, f32, grid),                 # cb_mean
         _cb(8, 1, f32, grid),                 # cb_rstd
@@ -903,11 +920,12 @@ def _build_move_back_ln(x, out, gamma, beta, B, C, N, eps, in_bfp8: bool):
     if in_bfp8:
         cbs.append(_cb(0, raw_depth * c_tiles, ttnn.bfloat8_b, grid))  # cb_raw
 
-    scaler_fp32 = struct.unpack("<I", struct.pack("<f", 1.0 / C))[0]
+    scaler_bf16 = struct.unpack("<I", struct.pack("<f", 1.0 / C))[0] >> 16
+    scaler_packed = scaler_bf16 | (scaler_bf16 << 16)
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
 
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    rct = [nt, ct, scaler_fp32, stage_depth, 0, 1] + acc(x) + acc(gamma) + acc(beta)
+    rct = [nt, ct, scaler_packed, stage_depth, 0, 1] + acc(x) + acc(gamma) + acc(beta)
     wct = [nt, ct, stage_depth, 0, 1] + acc(out)
     defs = [("IN_BFP8", "1")] if in_bfp8 else []
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH

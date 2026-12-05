@@ -200,11 +200,8 @@ void kernel_main() {
             }
 #endif
         }
-        // Gather previous group's first GATHER_SPLIT channels in parallel with NCRISC!
-        if (gi > 0) {
-            gather_first_part(gi - 1);
-        }
+        // Gather this group's first GATHER_SPLIT channels immediately in parallel with NCRISC!
+        gather_first_part(gi);
     }
-    gather_first_part(num_groups - 1);
     noc_async_atomic_barrier();
 }

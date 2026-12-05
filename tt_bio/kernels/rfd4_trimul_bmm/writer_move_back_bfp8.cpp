@@ -19,6 +19,7 @@ void kernel_main() {
     const uint32_t num_groups = get_arg_val<uint32_t>(1);
     const uint32_t Nt = get_arg_val<uint32_t>(2);
     const uint32_t Ct = get_arg_val<uint32_t>(3);
+    const uint32_t group_stride = get_arg_val<uint32_t>(4);
     if (num_groups == 0) {
         return;
     }
@@ -93,15 +94,14 @@ void kernel_main() {
     };
 
     auto write_group = [&](uint32_t gi) {
-        const uint32_t group = first_group + gi;
+        const uint32_t group = first_group + gi * group_stride;
         const uint32_t b = group / groups_per_b;
         const uint32_t rem0 = group - b * groups_per_b;
         const uint32_t it = rem0 / NtCt;
         const uint32_t rem1 = rem0 - it * NtCt;
         const uint32_t jt0 = rem1 / Ct;
-        const uint32_t ct0 = rem1 - jt0 * Ct;
-        const uint32_t jt = (jt0 + ct0 + it + b) % Nt;
-        const uint32_t ct = (ct0 + jt + it + b) % Ct;
+        const uint32_t ct = rem1 - jt0 * Ct;
+        const uint32_t jt = (jt0 + ct + it + b) % Nt;
 
         uint32_t out_page = ((b * N + it * TILE_H) * Nt + jt) * Ct + ct;
 
@@ -114,12 +114,10 @@ void kernel_main() {
         cb_pop_front(cb_out, TILE_H);
     };
 
-    gather_bot_half(0);
-    for (uint32_t gi = 1; gi < num_groups; ++gi) {
+    for (uint32_t gi = 0; gi < num_groups; ++gi) {
         gather_bot_half(gi);
-        write_group(gi - 1);
+        write_group(gi);
     }
-    write_group(num_groups - 1);
     noc_async_write_barrier();
     noc_async_atomic_barrier();
 }

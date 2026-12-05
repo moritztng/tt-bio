@@ -21,6 +21,7 @@ void kernel_main() {
     const uint32_t num_groups = get_arg_val<uint32_t>(1);
     const uint32_t Nt = get_arg_val<uint32_t>(2);
     const uint32_t Ct = get_arg_val<uint32_t>(3);
+    const uint32_t group_stride = get_arg_val<uint32_t>(4);
     if (num_groups == 0) {
         return;
     }
@@ -59,15 +60,14 @@ void kernel_main() {
     const uint32_t groups_per_b = Nt * NtCt;
 
     auto read_group = [&](uint32_t gi) {
-        const uint32_t group = first_group + gi;
+        const uint32_t group = first_group + gi * group_stride;
         const uint32_t b = group / groups_per_b;
         const uint32_t rem0 = group - b * groups_per_b;
         const uint32_t it = rem0 / NtCt;
         const uint32_t rem1 = rem0 - it * NtCt;
         const uint32_t jt0 = rem1 / Ct;
-        const uint32_t ct0 = rem1 - jt0 * Ct;
-        const uint32_t jt = (jt0 + ct0 + it + b) % Nt;
-        const uint32_t ct = (ct0 + jt + it + b) % Ct;
+        const uint32_t ct = rem1 - jt0 * Ct;
+        const uint32_t jt = (jt0 + ct + it + b) % Nt;
 
         cb_reserve_back(cb_raw, TILE_H);
         uint32_t dst = get_write_ptr(cb_raw);
@@ -79,10 +79,10 @@ void kernel_main() {
         cb_push_back(cb_raw, TILE_H);
     };
 
-    auto gather_top_half = [&](uint32_t gi) {
+    read_group(0);
+    for (uint32_t gi = 0; gi < num_groups; ++gi) {
         cb_wait_front(cb_src, TILE_H);
         const uint32_t group_l1_base = get_read_ptr(cb_src);
-        // Wake NCRISC immediately to gather bottom 16 rows in parallel on NOC1!
         noc_semaphore_inc(sem_ready_noc, 1);
 
         noc_async_read_one_packet_set_state(get_noc_addr(group_l1_base), FACE_ROW_BYTES);
@@ -115,23 +115,12 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(cb_in0, HALF_H);
-        noc_semaphore_wait_min(sem_done_ptr, gi + 1);
-        cb_pop_front(cb_src, TILE_H);
-    };
-
-#ifdef IN_BFP8
-    read_group(0);
-    for (uint32_t gi = 0; gi < num_groups; ++gi) {
+        // Overlap DRAM read of group gi+1 with Compute transpose + NCRISC DRAM write of group gi!
         if (gi + 1 < num_groups) {
             read_group(gi + 1);
         }
-        gather_top_half(gi);
+        noc_semaphore_wait_min(sem_done_ptr, gi + 1);
+        cb_pop_front(cb_src, TILE_H);
     }
-#else
-    for (uint32_t gi = 0; gi < num_groups; ++gi) {
-        read_group(gi);
-        gather_top_half(gi);
-    }
-#endif
     noc_async_atomic_barrier();
 }

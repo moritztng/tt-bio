@@ -45,6 +45,7 @@ void kernel_main() {
 
     const uint32_t first_unit = get_arg_val<uint32_t>(0);
     const uint32_t num_units = get_arg_val<uint32_t>(1);
+    const uint32_t unit_stride = get_arg_val<uint32_t>(2);
     if (num_units == 0) {
         return;
     }
@@ -89,11 +90,11 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* sem_done_ptr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done_id));
 
-    // 1. Fill fp32 systolic-reduction scaler tile (all entries = 1.0f / C).
+    // 1. Fill bf16 row-reduction scaler tile (all entries = 1.0 / C, packed 2 bf16 per u32).
     {
         cb_reserve_back(cb_scaler, 1);
         volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_scaler));
-        for (uint32_t i = 0; i < 1024; ++i) {
+        for (uint32_t i = 0; i < 512; ++i) {
             p[i] = SCALER_FP32;
         }
         cb_push_back(cb_scaler, 1);
@@ -176,7 +177,7 @@ void kernel_main() {
     read_unit(first_unit);
     for (uint32_t ui = 0; ui < num_units; ++ui) {
         if (ui + 1 < num_units) {
-            read_unit(first_unit + ui + 1);
+            read_unit(first_unit + (ui + 1) * unit_stride);
         }
         cb_wait_front(cb_stage, C_TILES);
         const uint32_t stage_base = get_read_ptr(cb_stage);
@@ -194,14 +195,14 @@ void kernel_main() {
         gather_even_rows(stage_base);
         if constexpr (STAGE_DEPTH >= 2) {
             if (ui + 1 < num_units) {
-                read_unit(first_unit + ui + 1);
+                read_unit(first_unit + (ui + 1) * unit_stride);
             }
         }
         noc_semaphore_wait_min(sem_done_ptr, ui + 1);
         cb_pop_front(cb_stage, C_TILES);
         if constexpr (STAGE_DEPTH < 2) {
             if (ui + 1 < num_units) {
-                read_unit(first_unit + ui + 1);
+                read_unit(first_unit + (ui + 1) * unit_stride);
             }
         }
     }

@@ -65,24 +65,8 @@ void kernel_main() {
     const uint32_t NtCt = Nt * Ct;
     const uint32_t groups_per_b = Nt * NtCt;
 
-    uint32_t gidx = first_group;
-    for (uint32_t gi = 0; gi < num_groups; ++gi, gidx += group_stride) {
-#ifdef PACK_AB
-        const uint32_t which = gidx & 1u;
-        const uint32_t group = gidx >> 1u;
-#else
-        const uint32_t group = gidx;
-#endif
-        const uint32_t b = group / groups_per_b;
-        const uint32_t rem0 = group - b * groups_per_b;
-        const uint32_t it = rem0 / NtCt;
-        const uint32_t rem1 = rem0 - it * NtCt;
-        const uint32_t jt = rem1 / Ct;
-        const uint32_t ct = rem1 - jt * Ct;
-
-        uint32_t out_page = (b * C + ct * TILE_H) * NtNt + it * Nt + jt;
-
-        // 1. Wait cb_mid, wake BRISC for channels 0..GATHER_SPLIT-1, gather GATHER_SPLIT..31 on NOC1.
+    auto gather_group = [&](uint32_t gi) {
+        // Wait cb_mid, wake BRISC if split, gather GATHER_SPLIT..31 -> cb_gather1, pop cb_mid.
         cb_wait_front(cb_mid, TILE_H);
         const uint32_t group_l1_base = get_read_ptr(cb_mid);
         if constexpr (GATHER_SPLIT > 0) {
@@ -125,29 +109,55 @@ void kernel_main() {
             noc_semaphore_wait_min(sem_done_ptr, gi + 1);
         }
         cb_pop_front(cb_mid, TILE_H);
+    };
 
-        // 2. Drain 32 repacked Bfp8_b tiles from cb_out_bfp8 -> DRAM in 4x8 chunks.
+    auto drain_group = [&](uint32_t gidx_w) {
+#ifdef PACK_AB
+        const uint32_t which = gidx_w & 1u;
+        const uint32_t group = gidx_w >> 1u;
+#else
+        const uint32_t group = gidx_w;
+#endif
+        const uint32_t b = group / groups_per_b;
+        const uint32_t rem0 = group - b * groups_per_b;
+        const uint32_t it = rem0 / NtCt;
+        const uint32_t rem1 = rem0 - it * NtCt;
+        const uint32_t jt = rem1 / Ct;
+        const uint32_t ct = rem1 - jt * Ct;
+
+        uint32_t out_page = (b * C + ct * TILE_H) * NtNt + it * Nt + jt;
+
+        // Drain 32 repacked Bfp8_b tiles from cb_out_bfp8 -> DRAM in 4x8 chunks.
         for (uint32_t c0 = 0; c0 < TILE_H; c0 += GRAN_PACK) {
             cb_wait_front(cb_out_bfp8, GRAN_PACK);
             uint32_t rd = get_read_ptr(cb_out_bfp8);
 #ifdef PACK_AB
             if (which) {
-                for (uint32_t j = 0; j < GRAN_PACK; ++j, rd += bfp8_tile_bytes, out_page += NtNt) {
-                    noc_async_write_page(out_page, sb, rd);
+                for (uint32_t j = 0; j < GRAN_PACK; ++j, rd += bfp8_tile_bytes) {
+                    noc_async_write(rd, sb.get_noc_addr(out_page), bfp8_tile_bytes);
+                    out_page += NtNt;
                 }
             } else {
-                for (uint32_t j = 0; j < GRAN_PACK; ++j, rd += bfp8_tile_bytes, out_page += NtNt) {
-                    noc_async_write_page(out_page, sa, rd);
+                for (uint32_t j = 0; j < GRAN_PACK; ++j, rd += bfp8_tile_bytes) {
+                    noc_async_write(rd, sa.get_noc_addr(out_page), bfp8_tile_bytes);
+                    out_page += NtNt;
                 }
             }
 #else
-            for (uint32_t j = 0; j < GRAN_PACK; ++j, rd += bfp8_tile_bytes, out_page += NtNt) {
-                noc_async_write_page(out_page, sa, rd);
+            for (uint32_t j = 0; j < GRAN_PACK; ++j, rd += bfp8_tile_bytes) {
+                noc_async_write(rd, sa.get_noc_addr(out_page), bfp8_tile_bytes);
+                out_page += NtNt;
             }
 #endif
             noc_async_writes_flushed();
             cb_pop_front(cb_out_bfp8, GRAN_PACK);
         }
+    };
+
+    uint32_t gidx = first_group;
+    for (uint32_t gi = 0; gi < num_groups; ++gi, gidx += group_stride) {
+        gather_group(gi);
+        drain_group(gidx);
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
