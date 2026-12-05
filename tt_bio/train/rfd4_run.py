@@ -2664,7 +2664,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         )
         if use_spmd_trace:
             from tt_bio.train.spmd_trace import SPMDMeshTracer
-            spmd_tracer = SPMDMeshTracer(dev, enabled=True)
+            _hole_mb = 1850 if int(a.micro_bs) >= 4 else 1600
+            spmd_tracer = SPMDMeshTracer(dev, enabled=True, hole_per_bank=_hole_mb << 20)
             if dev_win_glue is not None:
                 dev_win_glue.tracer = spmd_tracer
             refold_dev_hook = make_rfd4_refold_hook(

@@ -2401,6 +2401,12 @@ class SPMDMeshTracer:
                 *dev_grad_slots.values(),
             ):
                 _safe_dealloc(t)
+            if self._scratch is not None and not self._tids:
+                try:
+                    self._scratch.release()
+                except Exception:
+                    pass
+                self._scratch = None
             self._hole_ready = True
             self._win_traces[key] = "eager"
             self.stats["refused"] += 1
