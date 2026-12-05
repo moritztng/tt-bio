@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unified precision policy & `#22` TriMul BMM dispatch for RFD4 (`RLT v1`) training.
+"""Unified precision policy & fused TriMul BMM dispatch for RFD4 training.
 
 Owns two complementary levers without modifying shared trunk/autograd/trimul files:
 1. Wires `#22` (`tt_bio.rfd4.trimul_bmm_fused`) into `TriangleMultiplication` for batched
