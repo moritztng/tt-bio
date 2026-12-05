@@ -87,22 +87,29 @@ ALWI void mm_keep_rhs_t(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
 
 template <uint32_t R, uint32_t C>
 ALWI void transpose_block(uint32_t in_cb, uint32_t out_cb) {
+    constexpr uint32_t total = R * C;
     transpose_wh_init_short(in_cb);
     reconfig_data_format_srca(in_cb);
     pack_reconfig_data_format(out_cb);
-    cb_wait_front(in_cb, R * C);
-    cb_reserve_back(out_cb, R * C);
-    for (uint32_t i = 0; i < C; ++i) {
-        for (uint32_t j = 0; j < R; ++j) {
-            tile_regs_acquire();
-            transpose_wh_tile(in_cb, j * C + i, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile<true>(0, out_cb, i * R + j);
-            tile_regs_release();
+    cb_wait_front(in_cb, total);
+    cb_reserve_back(out_cb, total);
+    for (uint32_t idx = 0; idx < total; idx += 4) {
+        const uint32_t cnt = (idx + 4 <= total) ? 4 : (total - idx);
+        tile_regs_acquire();
+        for (uint32_t t = 0; t < cnt; ++t) {
+            const uint32_t k = idx + t;
+            const uint32_t i = k / R;
+            const uint32_t j = k - i * R;
+            transpose_wh_tile(in_cb, j * C + i, t);
         }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t t = 0; t < cnt; ++t) {
+            pack_tile<true>(t, out_cb, idx + t);
+        }
+        tile_regs_release();
     }
-    cb_push_back(out_cb, R * C);
+    cb_push_back(out_cb, total);
 }
 
 }  // namespace
