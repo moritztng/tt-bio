@@ -248,18 +248,27 @@ def default_pair_plan(*, micro_bs: int, n_pu: int, n_groups: int = 8) -> PairCkp
             compress_tri=False,
         )
     if micro_bs <= 4:
-        # Verified on 8x4 BH Galaxy (1350 MHz): unpinning checkpoint outputs reclaims 3.62 GB,
-        # unlocking 4 live pure-bf16 PairTransitions (via fused minimal_matmul + relu_bw_fused)
-        # + 3 live pure-bf16 TriangleMultiplications with zero quantization, 16.74 GB retained
-        # (470 MB below the 2048 MiB/bank TraceScratch ref=0 ceiling), and bit-exact gradients.
+        # Verified on 8x4 BH Galaxy (1350 MHz, 32-chip SPMD traced, ref=0, winp=18):
+        # Pure-bf16 multi-tier live scheduling keeps ALL PairTransitions (rzn=1 via ln_fwd_fused)
+        # and ALL TriangleMultiplications live with zero lossy quantization:
+        #   - hifi4 (bf16 PairTransition): 2 raw (Tier 0) + 12 BMM-only (Tier 2, evict=15),
+        #     15.65 GB retained (0.58 GB under prior default), 0/554 < 0.995 grad cosine.
+        #   - hifi2 + mlp_act (bfp8 tr_hidden_dtype): 2 raw (Tier 0) + 1 xw-kept (Tier 1, evict=7)
+        #     + 11 BMM-only (Tier 2, evict=15), 0/554 < 0.999 grad cosine.
         return PairCkptPlan(
             split_pu=True,
             biases_live=True,
             write_live=True,
-            trans_live=min(4, n_pu),
-            tri_live=min(3, 2 * n_pu),
+            trans_live=n_pu,
+            tri_live=2 * n_pu,
             compress_trans=False,
             compress_tri=False,
+            recompute_zn=True,
+            compact_tri=True,
+            tri_evict_mask=15,
+            tri_raw_live=min(2, 2 * n_pu),
+            tri_xw_live=0,
+            mlp_act_tri_xw_live=min(1, max(0, 2 * n_pu - 2)),
         )
     # mbs >= 6: full group checkpointing with nested sublayer-split PairUpdate during recompute
     # cuts peak recompute DRAM 3.3x (9.31->2.82 GB at mbs=6, 12.4->3.76 GB at mbs=8).
@@ -460,6 +469,7 @@ def compact_trimul_tape(
     evict_mask: int = 7,
     compress_xw: bool = False,
     compress_x: bool = False,
+    shared_mask_state: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     """Shrink DRAM retained by a live taped ``TriangleMultiplication`` via exact recompute & optional BFP8.
 
@@ -794,9 +804,11 @@ def compact_trimul_tape(
             h["after_decomp"].append(_after_xw)
 
     # 2. Evict a_chunk + b_chunk -> recompute exact bf16 trimul_gated_move(xw) before bmm.bw
-    # Defer mask_a_own clone until after x_chunk/xw coalescing so a tiny 0.5 MB mask never
-    # pins the middle of the freed a+b+x+x_normed+p_out DRAM block.
+    # Prefer a single pass-shared pair_mask clone (allocated once at pass start) so 10-14
+    # compacted TriMuls never scatter tiny 0.5 MB mask_a clones across DRAM; fall back to a
+    # deferred per-TriMul clone for standalone callers.
     mask_a_box: list[Any] = [None]
+    mask_a_shared: list[bool] = [False]
     if do_ab:
         nb = _tensor_nbytes(a_chunk.value) + _tensor_nbytes(b_chunk.value)
         with ops.suspend_tape(), ag._no_param_scan():
@@ -817,10 +829,17 @@ def compact_trimul_tape(
             _set_val(_a, av)
             _set_val(_b, bv)
 
-        def _free_ab(_a=a_chunk, _b=b_chunk, _mb=mask_a_box):
+        def _free_ab(_a=a_chunk, _b=b_chunk, _mb=mask_a_box, _sh=mask_a_shared, _sms=shared_mask_state):
             _safe_dealloc(_a.value)
             _safe_dealloc(_b.value)
-            if _mb[0] is not None:
+            if _sh[0]:
+                if _sms is not None:
+                    _sms["refs"] -= 1
+                    if _sms["refs"] <= 0 and _sms["val"] is not None:
+                        _safe_dealloc(_sms["val"])
+                        _sms["val"] = None
+                _mb[0] = None
+            elif _mb[0] is not None:
                 _safe_dealloc(_mb[0])
                 _mb[0] = None
 
@@ -900,8 +919,13 @@ def compact_trimul_tape(
         _register_bfp8(xw, xw_readers)
 
     if do_ab and mask_a_v is not None:
-        with ops.suspend_tape(), ag._no_param_scan():
-            mask_a_box[0] = ttnn.clone(mask_a_v)
+        if shared_mask_state is not None and shared_mask_state.get("val") is not None:
+            mask_a_box[0] = shared_mask_state["val"]
+            shared_mask_state["refs"] += 1
+            mask_a_shared[0] = True
+        else:
+            with ops.suspend_tape(), ag._no_param_scan():
+                mask_a_box[0] = ttnn.clone(mask_a_v)
 
     # Install composed wrappers on each touched node.
     for h in node_hooks.values():
@@ -1239,6 +1263,7 @@ def run_pair_update_plan(
     plan: PairCkptPlan,
     xs=None,
     nested: bool = False,
+    shared_mask_state: dict[str, Any] | None = None,
 ):
     """Execute one ``PairUpdate`` with sublayer-level checkpointing and selective un-checkpointing.
 
@@ -1351,6 +1376,7 @@ def run_pair_update_plan(
                         evict_mask=(plan.tri_evict_mask & 7) if is_tier1 else plan.tri_evict_mask,
                         compress_xw=False if is_tier1 else plan.compress_tri_xw,
                         compress_x=False if is_tier1 else plan.compress_tri_x,
+                        shared_mask_state=shared_mask_state,
                     )
                 elif plan.compress_tri and not is_raw:
                     compress_tape_subgraph(
@@ -1500,6 +1526,19 @@ def run_pass_pair_plan(
     pu_index_of = {bi: idx for idx, bi in enumerate(pu_order)}
 
     ms_shared = None if (bias_mask is None or not plan.biases_live) else ttnn.multiply(bias_mask, trunk.head_dim ** 0.5)
+    shared_mask_state: dict[str, Any] | None = None
+    if plan.compact_tri and pair_mask is not None and ops.taping():
+        from .. import autograd as _ag
+        from .. import trimul_fused as _TF
+        if _ag.is_grad_enabled() and _TF.FUSED_MASK:
+            pm_v = getattr(pair_mask, "value", pair_mask)
+            try:
+                is_3d = len(pm_v.shape) == 3
+            except Exception:
+                is_3d = False
+            if is_3d:
+                with ops.suspend_tape(), _ag._no_param_scan():
+                    shared_mask_state = {"val": ttnn.clone(pm_v), "refs": 0}
     try:
         for k, g in enumerate(trunk.bias_groups):
             pu = trunk.pair_updates.get(g[-1])
@@ -1598,6 +1637,7 @@ def run_pass_pair_plan(
                         mask=mask, pair_mask=pair_mask, pair_mask_c=pair_mask_c,
                         pu_idx=pu_index_of[g[-1]], n_pu=n_pu,
                         plan=plan, xs=low_,
+                        shared_mask_state=shared_mask_state,
                     )
                     if low_ is not None:
                         ttnn.deallocate(low_)
@@ -1609,6 +1649,12 @@ def run_pass_pair_plan(
                         zb = None
             trunk._ran = (trunk._ran[0], trunk._ran[1] + len(g))
     finally:
+        if shared_mask_state is not None and shared_mask_state["val"] is not None and shared_mask_state["refs"] <= 0:
+            try:
+                ttnn.deallocate(shared_mask_state["val"])
+            except Exception:
+                pass
+            shared_mask_state["val"] = None
         if ms_shared is not None:
             ttnn.deallocate(ms_shared)
         if zb is not None and zb is not z:
