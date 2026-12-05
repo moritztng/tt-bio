@@ -344,3 +344,166 @@ def test_unpin_ckpt_out(monkeypatch):
     assert t2.pinned is False
 
 
+def test_run_pass_pair_plan_mlp_act_dict_override(monkeypatch):
+    """Verify mlp_act overrides resolve properly when trunk.pair_updates is a dict."""
+    import sys
+    import types
+    from tt_bio.rfd4 import trunk_ckpt as tc
+
+    fake_ttnn = types.SimpleNamespace(
+        bfloat8_b="bfp8",
+        bfloat16="bf16",
+        multiply=lambda a, b: a,
+        deallocate=lambda x: None,
+    )
+    seen_plans = []
+
+    def fake_run_pu(pu, s, z, zb, *, plan, **kw):
+        seen_plans.append(plan)
+        return z, zb
+
+    fake_trunk_mod = types.SimpleNamespace(
+        ttnn=fake_ttnn,
+        BIAS_Z8=False,
+        CARRY_LOW=False,
+        _as=lambda x, dt: x,
+    )
+    fake_ops = types.SimpleNamespace(taping=lambda: False)
+    monkeypatch.setitem(sys.modules, "tt_bio.rfd4.trunk", fake_trunk_mod)
+    monkeypatch.setitem(sys.modules, "tt_bio.ops", fake_ops)
+    monkeypatch.setattr(tc, "run_pair_update_plan", fake_run_pu)
+
+    pu0 = SimpleNamespace(tr_hidden_dtype="bfp8")
+    fake_trunk = SimpleNamespace(
+        bias_groups=[[0]],
+        pair_updates={0: pu0},
+        blocks=[lambda s, zb, cond, mask, bm, rm, cn=None, bias=None, low=None, carry=False: s],
+        head_dim=32,
+        dtype="bf16",
+        _ran=(0, 0),
+        _group_biases=lambda k, zb, ms: [None],
+    )
+    z_dummy = SimpleNamespace(shape=[4, 256, 256, 384], dtype="bf16")
+    plan = tc.PairCkptPlan(
+        split_pu=True,
+        biases_live=True,
+        write_live=True,
+        trans_live=7,
+        tri_live=14,
+        compress_trans=False,
+        recompute_zn=True,
+        compact_tri=True,
+        tri_evict_mask=15,
+        tri_raw_live=2,
+        tri_xw_live=0,
+        mlp_act_tri_raw_live=3,
+        mlp_act_tri_xw_live=1,
+    )
+    tc.run_pass_pair_plan(
+        fake_trunk, "s", z_dummy, None, None, (None, None, None, None, None, None), z_dummy, plan
+    )
+    assert len(seen_plans) == 1
+    assert seen_plans[0].tri_raw_live == 3
+    assert seen_plans[0].tri_xw_live == 1
+    assert seen_plans[0].tri_evict_mask == 15
+
+
+def test_compact_trimul_tape_tier1_and_tier2_device():
+    """Device test: verify Tier-1 (evict=7) and Tier-2 (evict=15) DRAM savings, cosine >= 0.9999, 0 leak."""
+    import os
+
+    if not os.path.exists("/dev/tenstorrent/0"):
+        pytest.skip("No Tenstorrent device available")
+    torch = pytest.importorskip("torch")
+    ttnn = pytest.importorskip("ttnn")
+    from tt_bio import autograd as ag, taped_ttnn, tenstorrent as T
+    from tt_bio.rfd4.trunk_ckpt import compact_trimul_tape
+
+    dev = T.get_device()
+    torch.manual_seed(42)
+    B, N, Cz, Ct = 2, 128, 384, 256
+    mc = ttnn.DRAM_MEMORY_CONFIG
+    ckc = ttnn.init_device_compute_kernel_config(
+        dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    w = {
+        "norm_in.weight": torch.ones(Cz),
+        "norm_in.bias": torch.zeros(Cz),
+        "norm_out.weight": torch.ones(Ct),
+        "norm_out.bias": torch.zeros(Ct),
+        "p_in.weight": torch.randn(2 * Ct, Cz) * 0.02,
+        "g_in.weight": torch.randn(2 * Ct, Cz) * 0.02,
+        "p_out.weight": torch.randn(Cz, Ct) * 0.02,
+        "g_out.weight": torch.randn(Cz, Cz) * 0.02,
+    }
+    tri = T.TriangleMultiplication(False, T.WeightScope(w), ckc)
+    params = {}
+    for k in (
+        "in_norm_weight", "in_norm_bias", "p_in_weight", "g_in_weight",
+        "out_norm_weight", "out_norm_bias", "out_p_weight", "g_out_weight",
+    ):
+        v = getattr(tri, k)
+        if v is not None:
+            p = ag.parameter(v)
+            setattr(tri, k, p)
+            params[k] = p
+    zb_pt = torch.randn(B, N, N, Cz, dtype=torch.bfloat16)
+    g_pt = torch.randn(B, N, N, Cz, dtype=torch.bfloat16)
+    mask_v = ttnn.from_torch(
+        torch.ones(B, N, N, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc,
+    )
+
+    def _run(evict_mask):
+        zb_v = ttnn.from_torch(zb_pt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc)
+        g_v = ttnn.from_torch(g_pt, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=mc)
+        zb = ag.Tensor(zb_v, requires_grad=True)
+        for p in params.values():
+            p.grad = None
+        stats = None
+        with taped_ttnn.tape():
+            u = tri(zb, mask_v)
+            ag.release_dead([u], [zb])
+            if evict_mask is not None:
+                stats = compact_trimul_tape(u, zb, tri, mask_v, evict_mask=evict_mask)
+            ttnn.synchronize_device(dev)
+            used_mid = ttnn.get_memory_view(dev, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 8
+            u.backward(g_v)
+            ttnn.synchronize_device(dev)
+        grads = {"zb": ttnn.to_torch(zb.grad).float()}
+        for k, p in params.items():
+            if p.grad is not None:
+                grads[k] = ttnn.to_torch(p.grad).float()
+                ttnn.deallocate(p.grad)
+                p.grad = None
+        ttnn.deallocate(zb.grad)
+        zb.grad = None
+        for t in (u.value, zb_v, g_v):
+            if t.is_allocated():
+                ttnn.deallocate(t)
+        ttnn.synchronize_device(dev)
+        return grads, used_mid, stats
+
+    try:
+        g_ref, mid_ref, _ = _run(None)
+        for em, min_evicted in ((7, 5), (15, 6)):
+            _run(em)
+            pre = ttnn.get_memory_view(dev, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank
+            g_c, mid_c, st = _run(em)
+            post = ttnn.get_memory_view(dev, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank
+            assert st["evicted"] >= min_evicted
+            assert mid_c < mid_ref
+            assert post == pre, f"DRAM leak for evict_mask={em}: {post - pre} B/bank"
+            for k in g_ref:
+                cos = float(
+                    torch.nn.functional.cosine_similarity(
+                        g_ref[k].flatten().unsqueeze(0), g_c[k].flatten().unsqueeze(0)
+                    ).item()
+                )
+                assert cos >= 0.9999, f"evict_mask={em} grad {k} cosine {cos:.6f} < 0.9999"
+    finally:
+        if mask_v.is_allocated():
+            ttnn.deallocate(mask_v)
+
+
+
