@@ -3046,13 +3046,33 @@ class ConfidenceHead:
         """z_base + linear_no_bias_d(onehot bins of dist) + linear_no_bias_d_wo_onehot(dist), a new
         tensor. dist is the host (1,R,N) fp32 distance block of rows of z_base."""
         d = ttnn.from_torch(dist, layout=ttnn.TILE_LAYOUT, device=self.dev, dtype=ttnn.float32)
-        d3 = ttnn.unsqueeze(d, -1)                                           # (1,R,N,1)
-        ge = ttnn.ge(d3, rc["lb4"])                                          # (1,R,N,39)
-        lt = ttnn.lt(d3, rc["ub4"])
-        oh = ttnn.typecast(ttnn.multiply(ge, lt), ttnn.bfloat16)             # AND, 0/1 exact in bf16
-        d3 = ttnn.typecast(d3, ttnn.bfloat16)
-        z = ttnn.add(z_base, self._dev_lin(oh, "linear_no_bias_d.weight"))
-        return ttnn.add(z, self._dev_lin(d3, "linear_no_bias_d_wo_onehot.weight"))
+        d3_f = ttnn.unsqueeze(d, -1)                                         # (1,R,N,1)
+        ge = ttnn.ge(d3_f, rc["lb4"])                                        # (1,R,N,39)
+        lt = ttnn.lt(d3_f, rc["ub4"])
+        prod = ttnn.multiply(ge, lt)
+        ttnn.deallocate(ge); ttnn.deallocate(lt)
+        oh = ttnn.typecast(prod, ttnn.bfloat16)                              # AND, 0/1 exact in bf16
+        ttnn.deallocate(prod)
+        d3 = ttnn.typecast(d3_f, ttnn.bfloat16)
+        ttnn.deallocate(d)
+        z = self._dev_lin(oh, "linear_no_bias_d.weight")
+        ttnn.deallocate(oh)
+        if z.dtype == z_base.dtype and z.shape == z_base.shape:
+            ttnn.add_(z, z_base)
+        else:
+            z_old = z
+            z = ttnn.add(z_base, z_old)
+            ttnn.deallocate(z_old)
+        dz = self._dev_lin(d3, "linear_no_bias_d_wo_onehot.weight")
+        ttnn.deallocate(d3)
+        if z.dtype == dz.dtype and z.shape == dz.shape:
+            ttnn.add_(z, dz)
+            ttnn.deallocate(dz)
+        else:
+            z_old = z
+            z = ttnn.add(z_old, dz)
+            ttnn.deallocate(z_old); ttnn.deallocate(dz)
+        return z
 
     def _pair_embed_rows(self, z, rc, dist, rows=128):
         """`_pair_embed` written into z itself, `rows` rows at a time: block I reads only z's rows
@@ -4008,6 +4028,11 @@ class Protenix:
             reads = [hostlane.done(c) for c in
                      ch.confidence_samples(s_inputs, s_trunk, z_trunk.result(), coords, feats, keep_logits)]
         else:
+            # Settle lazy weights, trimul width variants, and zero masks built during
+            # refiner/diffusion (above z_struct / cond) down beside eager weights before
+            # confidence uploads z_base and runs its pairformer. No-op once settled; skipped
+            # when a trace region is active.
+            _T.settle_shape_keyed()
             z_base_dev = ch.z_base_upload(z_base.result())
             try:
                 reads = ch.confidence_device_reads(s_inputs, s_trunk, z_base_dev, coords, feats, keep_logits)

@@ -32,6 +32,7 @@ import ttnn
 
 from .. import core_split
 from ..envflags import env_flag
+from .opt_fused import _dev_key
 
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_trimul_bmm"
 

@@ -3384,6 +3384,7 @@ def _sdpa_pad_ragged(q, k, v, bias, to: int = 0):
 
 
 _ZERO_MASKS = {}  # (id(device), Lq, Lk) -> (device, zero [1, 1, Lq, Lk]); cleanup() empties it
+_ZERO_MASKS_SETTLED = {}  # key -> settled tensor (settle_shape_keyed moves fresh masks low once)
 
 
 # A padded key's mask. SDPA adds the mask before the scale, so it enters the exponent as
@@ -9358,10 +9359,25 @@ def settle_shape_keyed() -> int:
         return 0
     live = [w for w in (r() for r in _LAZY_WEIGHTS) if w is not None]
     _LAZY_WEIGHTS[:] = [weakref.ref(w) for w in live]
-    return sum(t.settle_width_variants() for t in list(_TRIMULS)) + sum(w.settle() for w in live)
+    for m in list(_KVW_MODULES):
+        kb = getattr(m, "_kvw_bias", None)
+        if kb:
+            for k, (z, x) in list(kb.items()):
+                if not z.is_allocated():
+                    ttnn.deallocate(x)
+                    del kb[k]
+    zm = 0
+    for k, (dev, mask) in list(_ZERO_MASKS.items()):
+        if _ZERO_MASKS_SETTLED.get(k) is not mask:
+            m2 = _resettled(mask)
+            _ZERO_MASKS[k] = (dev, m2)
+            _ZERO_MASKS_SETTLED[k] = m2
+            zm += 1
+    return sum(t.settle_width_variants() for t in list(_TRIMULS)) + sum(w.settle() for w in live) + zm
 
 
 _LAZY_WEIGHTS: list = []   # weakrefs to every live LazyWeights
+_KVW_MODULES: weakref.WeakSet = weakref.WeakSet()  # AttentionPairBias instances with _kvw_bias caches
 
 
 class LazyWeights(dict):
@@ -9409,6 +9425,7 @@ def evict_shape_keyed(dev=None) -> tuple[int, int]:
     for _, m in _ZERO_MASKS.values():
         ttnn.deallocate(m)
     _ZERO_MASKS.clear()
+    _ZERO_MASKS_SETTLED.clear()
     gc.collect()
     DRAM_REFUSALS[0] = 0
     return n, k
@@ -10609,6 +10626,7 @@ def cleanup():
         # here, once, instead of timing out again inside _close_device_locked.
         _drain_or_raise(_device)
         _ZERO_MASKS.clear()  # device tensors, freed while the device is still open
+        _ZERO_MASKS_SETTLED.clear()
         _close_device_locked(_device)
         _device = None
         _trace_region_size = 0
@@ -11740,9 +11758,8 @@ class TriangleMultiplication(Module):
             cat = lambda xs: ttnn.concat(xs, dim=-1)  # noqa: E731
         return [
             cat([
-                cut(t, (j + off) * C, (j + off + 1) * C)
+                cut(t, (i * group + off) * C, ((i + 1) * group + off) * C)
                 for t, off in (src[r] for r in gp_roles())
-                for j in range(i * group, (i + 1) * group)
             ])
             for i in range(n_pairs // group)
         ]
@@ -11845,7 +11862,7 @@ class TriangleMultiplication(Module):
     def _transform_chunk_gated(
         self, gp: ttnn.Tensor, gate: tuple[int, int, int], permute_dims: tuple[int, ...],
         memory_config: ttnn.MemoryConfig, realloc: bool, defer_transpose: bool = False,
-        batched_fused: bool = False,
+        batched_fused: bool = False, mask: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
         """`_transform_chunk` when the gate rides along inside the channel move.
 
@@ -11864,7 +11881,7 @@ class TriangleMultiplication(Module):
         if realloc:
             ops_list.append((ttnn.reallocate,))
         if batched_fused:
-            chunk = _trimul_fused.trimul_gated_move(gp, *gate, memory_config=memory_config)
+            chunk = _trimul_fused.trimul_gated_move(gp, *gate, memory_config=memory_config, mask=mask)
         else:
             chunk = _reblock.reblock_permute_gated(gp, *gate, memory_config=memory_config)
         old = chunk
@@ -12098,6 +12115,9 @@ class TriangleMultiplication(Module):
             cur["trimul_gated_move"] = _TT._KERNELS["trimul_gated_move"]
             cur["trimul_move_back"] = _TT._KERNELS["trimul_move_back"]
             cur["trimul_out_gate"] = _TT._KERNELS["trimul_out_gate"]
+            cur["trimul_in_proj_gout"] = _TT._KERNELS["trimul_in_proj_gout"]
+            cur["trimul_in_proj_gout_pg"] = _TT._KERNELS["trimul_in_proj_gout_pg"]
+            cur["trimul_back_ln"] = _TT._KERNELS["trimul_back_ln"]
             prev_entries = ops.set_kernel_entries(cur)
         try:
             u = host_acc_after_refusal(
@@ -12244,7 +12264,23 @@ class TriangleMultiplication(Module):
         group = (
             _trimul_inproj_group(H, chunk_size, batch, n_pairs) if large_seq and t1 is None else 1
         )
-        gp_in_chunks = self._gp_in_chunks(chunk_size, group)
+        taped_gout_pg_ok = (
+            ops.taping() and _trimul_fused.FUSED and _trimul_fused.FUSED_GOUT
+            and self.g_in_weight is not None and self.p_in_weight is not None
+            and not row_norm and self._g_in_b is None and self.g_out_bias is None
+            and n_pairs // group == 1 and x_norm_in is not None
+            and not _FAST_MODE and not _TRIMUL_RAW_CHANNEL_MOVES
+            and not _TRIMUL_INPROJ_ROWBLOCK
+            and (self.gated_move or _TRIMUL_MASK_AFTER_MOVE)
+            and (mask is None or (_TRIMUL_MASK_AFTER_MOVE and len(mask.shape) == 3))
+            and memory_config.buffer_type == ttnn.BufferType.DRAM
+            and H >= _trimul_fused.TILE and H % _trimul_fused.TILE == 0
+            and self._hidden % _trimul_fused.TILE == 0
+            and int(self.g_out_weight.shape[-1]) % _trimul_fused.TILE == 0
+            and _trimul_fused.eligible_in_proj_gout_pg(
+                x_norm_in, self.p_in_weight, self.g_in_weight, self.g_out_weight)
+        )
+        gp_in_chunks = None if taped_gout_pg_ok else self._gp_in_chunks(chunk_size, group)
         # Rank 2 of the block's redundancy census: the tail's gate reads the very tensor the
         # in-projection is about to read. Fold it in when nothing else in this call wants that
         # tensor for itself. Re-asked after a clash retry, which can change the channel loop.
@@ -12583,7 +12619,16 @@ class TriangleMultiplication(Module):
                         if gp_in_fused is None and pre_split:
                             gp_in_fused, pre_split[i] = pre_split[i], None
                         if gp_in_fused is None:
-                            if (ops.taping() and _trimul_fused.FUSED and _trimul_fused.FUSED_GOUT
+                            if taped_gout_pg_ok and bias_i is None and n_pairs // group == 1:
+                                gp_in_fused = _trimul_fused.trimul_in_proj_gout_pg(
+                                    x_norm_in, self.p_in_weight, self.g_in_weight, self.g_out_weight,
+                                    _TRIMUL_GP_BANK_SPLIT,
+                                    self.compute_kernel_config, memory_config,
+                                    dtype=ttnn.bfloat8_b if b8 else None,
+                                )
+                                taped_gout_xw = gp_in_fused
+                                taped_gout_off = 4 * self._hidden
+                            elif (ops.taping() and _trimul_fused.FUSED and _trimul_fused.FUSED_GOUT
                                     and not row_norm and bias_i is None and self.g_out_bias is None
                                     and n_pairs // group == 1 and x_norm_in is not None
                                     and not _FAST_MODE and not _TRIMUL_RAW_CHANNEL_MOVES
@@ -12592,17 +12637,19 @@ class TriangleMultiplication(Module):
                                     and memory_config.buffer_type == ttnn.BufferType.DRAM
                                     and H >= _trimul_fused.TILE and H % _trimul_fused.TILE == 0
                                     and int(gp_in_chunks[i].shape[-1]) % (4 * _trimul_fused.TILE) == 0
-                                    and int(self.g_out_weight.shape[-1]) % _trimul_fused.TILE == 0):
-                                w_gp_gout = ttnn.concat([gp_in_chunks[i], self.g_out_weight], dim=-1)
-                                gp_in_fused = _in_proj_matmul(
-                                    x_norm_in, w_gp_gout,
-                                    self.compute_kernel_config, memory_config, None,
+                                    and int(self.g_out_weight.shape[-1]) % _trimul_fused.TILE == 0
+                                    and _trimul_fused.eligible_in_proj_gout(
+                                        x_norm_in, gp_in_chunks[i], self.g_out_weight)):
+                                gp_in_fused = _trimul_fused.trimul_in_proj_gout(
+                                    x_norm_in, gp_in_chunks[i], self.g_out_weight,
+                                    self.compute_kernel_config, memory_config,
                                     dtype=ttnn.bfloat8_b if b8 else None,
                                 )
-                                ttnn.deallocate(w_gp_gout)
                                 taped_gout_xw = gp_in_fused
                                 taped_gout_off = int(gp_in_chunks[i].shape[-1])
                             else:
+                                if gp_in_chunks is None:
+                                    gp_in_chunks = self._gp_in_chunks(chunk_size, group)
                                 gp_in_fused = (
                                     self._in_proj_rows(x_in, gp_in_chunks[i], H, batch, memory_config,
                                                        bias_i)
@@ -12681,13 +12728,22 @@ class TriangleMultiplication(Module):
                                     OF3L1_STATS["tma"][0] += 1
                                 else:
                                     OF3L1_STATS["tma"][1] += 1
+                            fuse_mask_a = bool(
+                                batched_gated and _trimul_fused.FUSED_MASK
+                                and mask is not None and mask_moved_ok
+                                and _trimul_fused.eligible_gated_move(
+                                    gp_in_fused, slice_c, a_mc, mask=mask)
+                            )
                             a_chunk = self._transform_chunk_gated(
                                 gp_in_fused,
                                 (gp_off("p_a", slice_c), gp_off("g_a", slice_c), slice_c),
                                 perm_a, a_mc,
                                 n_pairs // group > 1, defer_transpose=defer,
                                 batched_fused=batched_gated,
+                                mask=mask if fuse_mask_a else None,
                             )
+                            if fuse_mask_a:
+                                a_masked = True
                             b_chunk = self._transform_chunk_gated(
                                 gp_in_fused,
                                 (gp_off("p_b", slice_c), gp_off("g_b", slice_c), slice_c),
@@ -12838,7 +12894,19 @@ class TriangleMultiplication(Module):
                         c_done += int(x_chunk.shape[1])
                         ttnn.deallocate(x_chunk)
                         continue
-                    if (ops.taping() or int(x_chunk.shape[0]) > 1) and _trimul_fused.eligible_move_back(x_chunk, back_mc):
+                    if (ops.taping() and n_pairs // group == 1
+                            and int(x_chunk.shape[1]) == self._hidden
+                            and not back_ln_skip and not rows_tail_now()
+                            and _trimul_fused.eligible_back_ln(
+                                x_chunk, self.out_norm_weight, self.out_norm_bias, back_mc)):
+                        x_chunk_t = _trimul_fused.trimul_back_ln(
+                            x_chunk, self.out_norm_weight, self.out_norm_bias, 1e-5,
+                            memory_config=back_mc,
+                        )
+                        ttnn.deallocate(x_chunk)
+                        x_chunk = x_chunk_t
+                        x_normed = True
+                    elif (ops.taping() or int(x_chunk.shape[0]) > 1) and _trimul_fused.eligible_move_back(x_chunk, back_mc):
                         x_chunk_t = _trimul_fused.trimul_move_back(x_chunk, back_mc)
                         ttnn.deallocate(x_chunk)
                         x_chunk = x_chunk_t
@@ -12998,6 +13066,7 @@ class TriangleMultiplication(Module):
                     ttnn.deallocate(taped_gout_xw)
                     taped_gout_xw = None
                     taped_gout_off = 0
+                    taped_gout_pg_ok = False
                 if held_oom:
                     continue
                 if oom:
@@ -15511,9 +15580,12 @@ class AttentionPairBias(Module):
                     layout=ttnn.TILE_LAYOUT, device=dev, dtype=self.dtype),
             )
             self._kvw_bias, self._kvw_zeros = {}, LazyWeights()
+            _KVW_MODULES.add(self)
         kvw_w, kvw_b = self._cat_w["kvw"]
         hit = self._kvw_bias.get(B)
         if hit is None or hit[0] is not z:
+            if hit is not None:
+                ttnn.deallocate(hit[1])
             # [K, H, 32, 128] window-major -> [1, B * H * K, 32, Wk] in the kernel's head order (b H + h) K + i.
             x = ttnn.to_layout(ttnn.typecast(ttnn.reshape(z, (K, H, W, ATOM_DIM)), ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
             x = ttnn.permute(x, (1, 0, 2, 3))
