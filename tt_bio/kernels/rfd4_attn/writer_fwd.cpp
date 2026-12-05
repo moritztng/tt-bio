@@ -52,7 +52,8 @@ void kernel_main() {
                 noc_async_write_page(q_base + i, out_acc, ro);
             }
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_o, qcol_tiles);
     }
+    noc_async_write_barrier();
 }

@@ -162,7 +162,47 @@ def _set_addr_mode(pd, probe_len: int):
         pd.kernels[0].common_runtime_args = [0] * probe_len
 
 
-def _core_plan(dev, total_units: int):
+_NUM_CBS = 64
+
+
+def _bw_split_cb_bytes(nt: int, dt: int, qt: int, p_ways: int, qkv_tb: int, do_tb: int, bias_tb: int) -> int:
+    f32 = 4096
+    col = nt * dt
+    qcol = qt * dt
+    base = (
+        qcol * qkv_tb           # cb_q
+        + col * qkv_tb          # cb_k
+        + col * qkv_tb          # cb_v
+        + qcol * do_tb          # cb_do
+        + 2 * nt * bias_tb      # cb_bias
+        + 2048                  # cb_scaler
+        + 2 * qt * nt * f32     # cb_p, cb_dp
+        + 2 * col * f32         # cb_tr, cb_tmp
+        + 2 * nt * f32          # cb_row, cb_exp
+        + 2 * f32               # cb_max, cb_sum
+        + col * qkv_tb          # cb_out_qkv
+        + 2 * nt * bias_tb      # cb_dbias
+    )
+    if p_ways > 1:
+        base += (2 * (p_ways - 1) + 1) * col * f32  # cb_peer_dv, cb_peer_dk, cb_send_part
+    return base
+
+
+def _choose_bw_split(B: int, H: int, nt: int, dt: int, total_cores: int, budget: int,
+                     qkv_tb: int, do_tb: int, bias_tb: int) -> tuple[int, int]:
+    """Pick largest P_WAYS in {4, 2, 1} dividing nt with B*H*P <= total_cores and L1 <= budget."""
+    bh = B * H
+    if bh < total_cores and nt >= 2:
+        max_p = min(4, total_cores // bh)
+        for p in range(max_p, 1, -1):
+            if nt % p == 0:
+                qt = nt // p
+                if _bw_split_cb_bytes(nt, dt, qt, p, qkv_tb, do_tb, bias_tb) <= budget:
+                    return p, qt
+    return 1, nt
+
+
+def _core_plan(dev, total_units: int, nt: int = 8):
     gs = dev.compute_with_storage_grid_size()
     gx, gy = gs.x, gs.y
     ncores = min(total_units, gx * gy)
@@ -179,10 +219,106 @@ def _core_plan(dev, total_units: int):
     u0 = 0
     for i, c in enumerate(cores):
         nu = base + (i < extra)
-        rd[c.x][c.y] = [u0, nu]
+        bshift = (i & 7) % nt
+        rd[c.x][c.y] = [u0, nu, bshift]
         cp[c.x][c.y] = [nu]
         wr[c.x][c.y] = [u0, nu]
         u0 += nu
+    return grid, rd, cp, wr
+
+
+def _fwd_core_plan(dev, bh: int, nt: int, qt: int):
+    gs = dev.compute_with_storage_grid_size()
+    gx, gy = gs.x, gs.y
+    nq_chunks = nt // qt
+    total_units = bh * nq_chunks
+    ncores = min(total_units, gx * gy)
+    kv_share = int(nq_chunks > 1 and total_units <= gx * gy)
+    cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(ncores)]
+    full, rem = divmod(ncores, gx)
+    ranges = []
+    if full:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, full - 1)))
+    if rem:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full), ttnn.CoreCoord(rem - 1, full)))
+    grid = ttnn.CoreRangeSet(ranges)
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+
+    if not kv_share:
+        base, extra = divmod(total_units, ncores)
+        u0 = 0
+        for i, c in enumerate(cores):
+            nu = base + (i < extra)
+            bshift = (i & 7) % nt
+            rd[c.x][c.y] = [u0, nu, bshift]
+            cp[c.x][c.y] = [nu]
+            wr[c.x][c.y] = [u0, nu]
+            u0 += nu
+        return grid, rd, cp, wr, 0
+
+    phys = [dev.worker_core_from_logical_core(c) for c in cores]
+    pad_zeros = [0] * (2 * (nq_chunks - 1))
+    for h_idx in range(bh):
+        lead_i = h_idx * nq_chunks
+        peers = []
+        for q in range(1, nq_chunks):
+            p = phys[lead_i + q]
+            peers.extend([int(p.x), int(p.y)])
+        for qc in range(nq_chunks):
+            i = lead_i + qc
+            c = cores[i]
+            bshift = (i & 7) % nt
+            rd[c.x][c.y] = [i, 1, bshift] + (peers if qc == 0 else pad_zeros)
+            cp[c.x][c.y] = [1]
+            wr[c.x][c.y] = [i, 1]
+    return grid, rd, cp, wr, 1
+
+
+def _bw_core_plan(dev, bh: int, nt: int, p_ways: int):
+    gs = dev.compute_with_storage_grid_size()
+    gx, gy = gs.x, gs.y
+    ncores = bh * p_ways if p_ways > 1 else min(bh, gx * gy)
+    cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(ncores)]
+    full, rem = divmod(ncores, gx)
+    ranges = []
+    if full:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, full - 1)))
+    if rem:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full), ttnn.CoreCoord(rem - 1, full)))
+    grid = ttnn.CoreRangeSet(ranges)
+    rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+
+    if p_ways == 1:
+        base, extra = divmod(bh, ncores)
+        u0 = 0
+        for i, c in enumerate(cores):
+            nu = base + (i < extra)
+            bshift = (i & 7) % nt
+            rd[c.x][c.y] = [u0, nu, 0, bshift]
+            cp[c.x][c.y] = [nu, 0]
+            wr[c.x][c.y] = [u0, nu, 0, bshift]
+            u0 += nu
+        return grid, rd, cp, wr
+
+    phys = [dev.worker_core_from_logical_core(c) for c in cores]
+    for u in range(bh):
+        lead_i = u * p_ways
+        lead_p = phys[lead_i]
+        worker_coords = []
+        for q in range(1, p_ways):
+            wp = phys[lead_i + q]
+            worker_coords.extend([int(wp.x), int(wp.y)])
+        pad = [0] * (len(worker_coords) - 2)
+        for p in range(p_ways):
+            i = lead_i + p
+            c = cores[i]
+            bshift = (i & 7) % nt
+            if p == 0:
+                rd[c.x][c.y] = [u, 1, 0, bshift] + worker_coords
+            else:
+                rd[c.x][c.y] = [u, 1, p, bshift, int(lead_p.x), int(lead_p.y)] + pad
+            cp[c.x][c.y] = [1, p]
+            wr[c.x][c.y] = [u, 1, p, bshift]
     return grid, rd, cp, wr
 
 
@@ -292,13 +428,18 @@ def _acc(t):
 def _build_fwd(q, k, v, bias, out, B: int, H: int, nt: int, dt: int, qt: int,
                layout_bnhd: int, scale: float):
     dev = q.device()
-    units = B * H * (nt // qt)
-    grid, rd, cp, wr = _core_plan(dev, units)
+    grid, rd, cp, wr, kv_share = _fwd_core_plan(dev, B * H, nt, qt)
     sq_sbh, sq_sbw = _blk_for(qt), 1
     o_sbh, o_sbw = _largest_subblock(qt, dt, DST_TILES_FP32_ACC)
     blk_nt = _blk_for(nt)
+    extra_bias = max(0, qt - 2) * nt * _tile_bytes(bias.dtype)
+    bias_all = (
+        _fwd_cb_bytes(nt, dt, qt, _tile_bytes(q.dtype), _tile_bytes(bias.dtype), _tile_bytes(out.dtype))
+        + extra_bias <= _cb_budget(dev)
+    )
+    bias_cb_tiles = qt * nt if bias_all else 2 * nt
 
-    reader_ct = [H, nt, dt, qt, layout_bnhd] + _acc(q) + _acc(k) + _acc(v) + _acc(bias)
+    reader_ct = [H, nt, dt, qt, layout_bnhd, kv_share] + _acc(q) + _acc(k) + _acc(v) + _acc(bias)
     writer_ct = [H, nt, dt, qt, layout_bnhd] + _acc(out)
     compute_ct = [nt, dt, qt, _f32_bits(scale), sq_sbh, sq_sbw, o_sbh, o_sbw, blk_nt]
 
@@ -337,10 +478,10 @@ def _build_fwd(q, k, v, bias, out, B: int, H: int, nt: int, dt: int, qt: int,
     f32 = ttnn.float32
     bf16 = ttnn.bfloat16
     cbs = [
-        _cb(0, grid, qt * dt, q.dtype),     # cb_q
-        _cb(1, grid, nt * dt, k.dtype),     # cb_k
-        _cb(2, grid, nt * dt, v.dtype),     # cb_v
-        _cb(3, grid, 2 * nt, bias.dtype),   # cb_bias
+        _cb(0, grid, qt * dt, q.dtype),       # cb_q
+        _cb(1, grid, nt * dt, k.dtype),       # cb_k
+        _cb(2, grid, nt * dt, v.dtype),       # cb_v
+        _cb(3, grid, bias_cb_tiles, bias.dtype),  # cb_bias
         _cb(4, grid, 1, bf16),              # cb_scaler
         _cb(5, grid, qt * nt, f32),         # cb_s
         _cb(6, grid, qt * nt, f32),         # cb_p
@@ -350,26 +491,38 @@ def _build_fwd(q, k, v, bias, out, B: int, H: int, nt: int, dt: int, qt: int,
         _cb(10, grid, 1, f32),              # cb_sum
         _cb(16, grid, qt * dt, out.dtype),  # cb_o
     ]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    sems = (
+        [
+            ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0),
+        ]
+        if kv_share else []
+    )
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
     _set_addr_mode(pd, 4)
-    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs}
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
 def _build_bw(q, k, v, do, bias, dq, dk, dv, dbias, B: int, H: int, nt: int, dt: int,
               layout_bnhd: int, scale: float):
     dev = q.device()
-    units = B * H
-    grid, rd, cp, wr = _core_plan(dev, units)
-    sq_sbh, sq_sbw = _blk_for(nt), 1
-    col_sbh, col_sbw = _largest_subblock(nt, dt, DST_TILES_FP32_ACC)
+    gs = dev.compute_with_storage_grid_size()
+    p_ways, qt = _choose_bw_split(
+        B, H, nt, dt, gs.x * gs.y, _cb_budget(dev),
+        _tile_bytes(q.dtype), _tile_bytes(do.dtype), _tile_bytes(bias.dtype),
+    )
+    grid, rd, cp, wr = _bw_core_plan(dev, B * H, nt, p_ways)
+    sq_sbh, sq_sbw = _blk_for(qt), 1
+    col_sbh, col_sbw = _largest_subblock(qt, dt, DST_TILES_FP32_ACC)
     row_sbh, row_sbw = _largest_subblock(dt, nt, DST_TILES_FP32_ACC)
     blk_nt = _blk_for(nt)
+    bias_is_bf16 = int(bias.dtype == ttnn.bfloat16)
 
-    reader_ct = [H, nt, dt, layout_bnhd] + _acc(q) + _acc(k) + _acc(v) + _acc(do) + _acc(bias)
-    writer_ct = [H, nt, dt, layout_bnhd] + _acc(dq) + _acc(dk) + _acc(dv) + _acc(dbias)
+    reader_ct = [H, nt, dt, qt, p_ways, layout_bnhd] + _acc(q) + _acc(k) + _acc(v) + _acc(do) + _acc(bias)
+    writer_ct = [H, nt, dt, qt, p_ways, layout_bnhd] + _acc(dq) + _acc(dk) + _acc(dv) + _acc(dbias)
     compute_ct = [
-        nt, dt, _f32_bits(scale),
-        sq_sbh, sq_sbw, col_sbh, col_sbw, row_sbh, row_sbw, blk_nt,
+        nt, dt, qt, p_ways, _f32_bits(scale),
+        sq_sbh, sq_sbw, col_sbh, col_sbw, row_sbh, row_sbw, blk_nt, bias_is_bf16,
     ]
 
     reader = ttnn.KernelDescriptor(
@@ -390,44 +543,73 @@ def _build_bw(q, k, v, do, bias, dq, dk, dv, dbias, B: int, H: int, nt: int, dt:
         common_runtime_args=[0, 0, 0, 0],
         config=ttnn.WriterConfigDescriptor(),
     )
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        dst_full_sync_en=False,
+    )
+    if p_ways > 1:
+        modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
+        modes[9] = ttnn.UnpackToDestMode.UnpackToDestFp32   # cb_tmp
+        modes[18] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_peer_dv
+        modes[19] = ttnn.UnpackToDestMode.UnpackToDestFp32  # cb_peer_dk
+        cfg.unpack_to_dest_mode = modes
+
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_bw.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=grid,
         compile_time_args=compute_ct,
         runtime_args=cp,
-        config=ttnn.ComputeConfigDescriptor(
-            math_fidelity=ttnn.MathFidelity.HiFi4,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            dst_full_sync_en=False,
-        ),
+        config=cfg,
     )
 
     f32 = ttnn.float32
     bf16 = ttnn.bfloat16
+    col_tiles = nt * dt
+    qcol_tiles = qt * dt
+    extra_bw_bias = max(0, qt - 2) * nt * _tile_bytes(bias.dtype)
+    bw_bias_tiles = (
+        qt * nt
+        if _bw_split_cb_bytes(nt, dt, qt, p_ways, _tile_bytes(q.dtype), _tile_bytes(do.dtype), _tile_bytes(bias.dtype))
+        + extra_bw_bias <= _cb_budget(dev)
+        else 2 * nt
+    )
     cbs = [
-        _cb(0, grid, nt * dt, q.dtype),      # cb_q
-        _cb(1, grid, nt * dt, k.dtype),      # cb_k
-        _cb(2, grid, nt * dt, v.dtype),      # cb_v
-        _cb(3, grid, nt * dt, do.dtype),     # cb_do
-        _cb(4, grid, 2 * nt, bias.dtype),    # cb_bias
+        _cb(0, grid, qcol_tiles, q.dtype),       # cb_q
+        _cb(1, grid, col_tiles, k.dtype),        # cb_k
+        _cb(2, grid, col_tiles, v.dtype),        # cb_v
+        _cb(3, grid, qcol_tiles, do.dtype),      # cb_do
+        _cb(4, grid, bw_bias_tiles, bias.dtype), # cb_bias
         _cb(5, grid, 1, bf16),               # cb_scaler
-        _cb(6, grid, nt * nt, f32),          # cb_p
-        _cb(7, grid, nt * nt, f32),          # cb_dp
-        _cb(8, grid, nt * dt, f32),          # cb_tr
-        _cb(9, grid, nt * dt, f32),          # cb_tmp
+        _cb(6, grid, qt * nt, f32),          # cb_p
+        _cb(7, grid, qt * nt, f32),          # cb_dp
+        _cb(8, grid, col_tiles, f32),        # cb_tr
+        _cb(9, grid, col_tiles, f32),        # cb_tmp
         _cb(10, grid, nt, f32),              # cb_row
         _cb(11, grid, nt, f32),              # cb_exp
         _cb(12, grid, 1, f32),               # cb_max
         _cb(13, grid, 1, f32),               # cb_sum
-        _cb(14, grid, 1, f32),               # cb_dot
-        _cb(16, grid, nt * dt, dq.dtype),    # cb_out_qkv
+        _cb(16, grid, col_tiles, dq.dtype),  # cb_out_qkv
         _cb(17, grid, 2 * nt, dbias.dtype),  # cb_dbias
     ]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    sems = []
+    if p_ways > 1:
+        cbs += [
+            _cb(18, grid, (p_ways - 1) * col_tiles, f32),  # cb_peer_dv
+            _cb(19, grid, (p_ways - 1) * col_tiles, f32),  # cb_peer_dk
+            _cb(20, grid, col_tiles, f32),                 # cb_send_part
+        ]
+        sems = [
+            ttnn.SemaphoreDescriptor(id=0, core_ranges=grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=1, core_ranges=grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=2, core_ranges=grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=3, core_ranges=grid, initial_value=0),
+        ]
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
     _set_addr_mode(pd, 5)
-    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs}
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
 def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None):
@@ -465,7 +647,7 @@ def pair_bias_attn_fwd(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=N
         reader, writer, _ = entry["kernels"]
         reader.common_runtime_args = common_r
         writer.common_runtime_args = common_w
-        pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=[], cbs=entry["cbs"])
+        pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
     ttnn.generic_op([q, k, v, bias, out], pd)
     STATS[0] += 1
     return out
@@ -507,7 +689,7 @@ def pair_bias_attn_bw(q, k, v, bias, do, *, n_heads: int, scale: float):
         reader, writer, _ = entry["kernels"]
         reader.common_runtime_args = common_r
         writer.common_runtime_args = common_w
-        pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=[], cbs=entry["cbs"])
+        pd = entry["pd"] = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
     ttnn.generic_op([q, k, v, do, bias, dq, dk, dv, dbias], pd)
     STATS[2] += 1
     return dq, dk, dv, dbias
