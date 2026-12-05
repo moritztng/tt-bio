@@ -443,16 +443,24 @@ _DW_SPLITK_MIXED = {
     (44, 12): (False, 3, 11, 3, 16),
     (12, 44): (True,  3, 11, 3, 16),
     (12, 12): (False, 5, 12, 2, 16),
+    (8,  12): (True,  5, 12, 2, 16),
+    (12,  8): (False, 5, 12, 2, 16),
 }
 _DW_SPLITK_BF16_H4 = {
-    (12, 44): (True,  3, 11, 3, 16),  # 4.18 -> 2.98 ms (-1.21 ms/call, cos=0.9999989)
-    (24, 12): (False, 3, 12, 3, 32),  # 2.59 -> 1.79 ms (-0.80 ms/call, cos=0.9999988)
-    (12, 24): (True,  3, 12, 3, 32),  # 2.44 -> 1.81 ms (-0.63 ms/call, cos=0.9999988)
-    (12, 12): (False, 5, 12, 2, 16),  # 1.52 -> 1.15 ms (-0.37 ms/call, cos=0.9999984)
+    (12, 44): (True,  5, 11, 2, 8),   # 4.16 -> 2.76 ms (-1.41 ms/call, cos=0.999999)
+    (24, 12): (False, 3, 12, 3, 16),  # 2.50 -> 1.65 ms (-0.85 ms/call, cos=0.999999)
+    (12, 24): (True,  3, 12, 3, 16),  # 2.44 -> 1.65 ms (-0.79 ms/call, cos=0.999999)
+    (12, 12): (False, 5, 12, 2, 32),  # 1.56 -> 1.10 ms (-0.45 ms/call, cos=0.999998)
+    (8,  12): (True,  5, 12, 2, 16),  # 1.06 -> 0.87 ms (-0.19 ms/call)
+    (12,  8): (False, 5, 12, 2, 16),  # 1.52 -> 0.81 ms (-0.70 ms/call)
 }
 _DW_SPLITK_BF16_H2 = {
-    (12, 44): (True,  3, 11, 3, 16),  # 2.69 -> 2.59 ms (-0.10 ms/call, cos=0.9999949)
-    (12, 12): (False, 5, 12, 2, 16),  # 1.34 -> 1.15 ms (-0.19 ms/call, cos=0.9999937)
+    (12, 44): (True,  3, 11, 3, 8),   # 2.82 -> 2.52 ms (-0.30 ms/call)
+    (24, 12): (False, 5, 12, 2, 16),  # 2.55 -> 1.64 ms (-0.91 ms/call)
+    (12, 24): (True,  5, 12, 2, 16),  # 2.55 -> 1.64 ms (-0.91 ms/call)
+    (12, 12): (False, 5, 12, 2, 16),  # 1.38 -> 1.02 ms (-0.36 ms/call)
+    (8,  12): (True,  5, 12, 2, 16),  # 1.10 -> 0.86 ms (-0.24 ms/call)
+    (12,  8): (False, 5, 12, 2, 16),  # 1.37 -> 0.79 ms (-0.58 ms/call)
 }
 
 
@@ -477,7 +485,7 @@ def dw_matmul(a, b, compute_kernel_config=None):
         return None
 
     fid = getattr(compute_kernel_config, "math_fidelity", None) or ttnn.MathFidelity.HiFi4
-    is_h2 = fid == ttnn.MathFidelity.HiFi2
+    is_h2 = fid in (ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi)
     mixed = a.dtype != b.dtype
 
     # 1. Custom C++ split-K 2D-multicast kernel (fixes mixed b8/bf16 NaN and speeds tall/wide dW).
