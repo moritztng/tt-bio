@@ -93,6 +93,12 @@ def device_insertion_loss(
     if not row.any():
         return np.zeros(b, dtype=np.float64), None
 
+    from .rfd4_heads_device import can_use_device_heads_loss, device_insertion_loss_on_device
+
+    if can_use_device_heads_loss(dev):
+        with ag.no_grad():
+            return device_insertion_loss_on_device(z, batch, win=win, weight=weight)
+
     if win is None:
         keep = np.ones(b, dtype=np.float64)
     else:
@@ -597,6 +603,182 @@ def device_winner_loss_spmd(
                 ttnn.clone(getattr(seq_t, "value", seq_t)) if seq_t is not None else None,
                 ttnn.clone(getattr(ins_t, "value", ins_t)),
             )
+
+    from .rfd4_heads_device import (
+        can_use_device_heads_loss,
+        compute_heads_loss_and_seeds_device,
+    )
+
+    sv_w = float(w.get("signed_volume", 0.0))
+    if can_use_device_heads_loss(dev):
+        with ag.no_grad():
+            dev_res = compute_heads_loss_and_seeds_device(
+                ca_t,
+                ll_t,
+                seq_t,
+                ins_t,
+                stacked_bw,
+                weights=w,
+                signed_volume_weight=sv_w,
+            )
+        loss_packed_tt = dev_res["loss_packed_tt"]
+        loss_cols = dev_res["loss_cols"]
+        d_ca_tt = dev_res["d_ca_tt"]
+        d_ll_tt = dev_res["d_ll_tt"]
+        d_seq_tt = dev_res["d_seq_tt"]
+        dz_ins = dev_res["dz_ins"]
+        had_ins = dev_res["had_ins"]
+        have_seq_seed = dev_res["have_seq_seed"]
+        sv_loss_np = dev_res["sv_loss_np"]
+
+        if seq_t is not None and d_seq_tt is None and (use_head_replay or want_head_cap):
+            d_seq_tt = put_sharded(
+                torch.zeros((n_ex, n_pad, int(getattr(seq_t, "value", seq_t).shape[-1])), dtype=torch.float32),
+                dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+            )
+
+        def _unpack_dev_losses():
+            loss_tok = read_sharded(loss_packed_tt, dev).double().reshape(n_ex, len(loss_cols), n_pad)
+            ttnn.deallocate(loss_packed_tt)
+            loss_arr = loss_tok.sum(dim=2).numpy()
+            col_map = {name: loss_arr[:, ci] for ci, name in enumerate(loss_cols)}
+            ins_vec = col_map.get("insertion_prediction")
+            ins_w = float(w.get("insertion_prediction", 1.0))
+            per_rank_totals_l: list[float] = []
+            per_rank_terms_l: list[dict] = []
+            per_rank_refs_l: list[dict] = []
+            for r in range(n_ex):
+                tot = 0.0
+                terms_r: dict[str, float | None] = {}
+                for name in RO.TERMS:
+                    if name == "insertion_prediction":
+                        val = float(ins_vec[r]) if ins_vec is not None else 0.0
+                        terms_r[name] = val
+                        tot += ins_w * val
+                    elif name == "signed_volume":
+                        if sv_loss_np is not None:
+                            val = float(sv_loss_np[r])
+                            terms_r[name] = val
+                            tot += sv_w * val
+                        else:
+                            terms_r[name] = None
+                    elif name in col_map:
+                        val = float(col_map[name][r])
+                        terms_r[name] = val
+                        tot += float(w.get(name, 0.0)) * val
+                    else:
+                        terms_r[name] = None
+                per_rank_totals_l.append(tot)
+                per_rank_terms_l.append(terms_r)
+                ref_r = {}
+                if ref_terms_list is not None and r < len(ref_terms_list) and ref_terms_list[r] is not None:
+                    w_r = int(win_indices[r]) if (win_indices is not None and r < len(win_indices)) else 0
+                    rt = ref_terms_list[r]
+                    ref_r = {k: float(rt[k][w_r]) for k in terms_r if k in rt and w_r < len(rt[k])}
+                per_rank_refs_l.append(ref_r)
+            return per_rank_totals_l, per_rank_terms_l, per_rank_refs_l
+
+        if use_head_replay:
+            b_local = int(s_raw.shape[0])
+            d_ins_cached = dz_ins is None and dh is not None
+            d_ins_tt = (
+                dz_ins if dz_ins is not None
+                else (_get_cached_zero_ins(dh, dev, b_local, n_pad) if dh is not None
+                      else put_sharded(torch.zeros((n_ex, n_pad, n_pad), dtype=torch.float32), dev,
+                                       dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT))
+            )
+            ds_out, head_grads = head_tracer.replay_head_pair_bwd(head_key, d_ca_tt, d_ll_tt, d_seq_tt, d_ins_tt)
+            for sd in (d_ca_tt, d_ll_tt, d_seq_tt):
+                if sd is not None:
+                    ttnn.deallocate(sd)
+            if not d_ins_cached and d_ins_tt is not None:
+                ttnn.deallocate(d_ins_tt)
+            for kh, gh in head_grads.items():
+                if (not had_ins) and ("insertion_q_proj" in kh or "insertion_k_proj" in kh):
+                    continue
+                if (not have_seq_seed) and ("sequence_readout" in kh):
+                    continue
+                head_grads_out[kh] = gh
+                if head_skip_out is not None:
+                    head_skip_out.add(kh)
+            per_rank_totals, per_rank_terms, per_rank_refs = _unpack_dev_losses()
+            mean_total = float(sum(per_rank_totals) / n_ex)
+            return mean_total, per_rank_totals, per_rank_terms, per_rank_refs, ds_out
+
+        outs_bwd = [ca_t, ll_t]
+        seeds_bwd = [d_ca_tt, d_ll_tt]
+        if seq_t is not None and (have_seq_seed or want_head_cap):
+            outs_bwd.append(seq_t)
+            seeds_bwd.append(d_seq_tt)
+        if dz_ins is not None:
+            outs_bwd.append(ins_t)
+            seeds_bwd.append(dz_ins)
+        elif want_head_cap:
+            dz_ins = put_sharded(torch.zeros((n_ex, n_pad, n_pad), dtype=torch.float32), dev,
+                                 dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            outs_bwd.append(ins_t)
+            seeds_bwd.append(dz_ins)
+
+        ag.backward(outs_bwd, seeds_bwd)
+        del o, ca_t, ll_t, seq_t, ins_t, outs_bwd
+
+        if stop_at_s:
+            ds_out = s_local.grad
+            s_local.grad = None
+            if want_head_cap:
+                head_g, _ = dfolds.tape_backward(dev_masters)
+                ag.release_pins()
+                try:
+                    head_tracer.capture_head_pair(
+                        head_key,
+                        dh=dh,
+                        dfolds=dfolds,
+                        dev_masters=dev_masters,
+                        s_val=s_raw,
+                        emit_ca=cap_masks[0],
+                        emit_ll=cap_masks[1],
+                        pad_m=cap_masks[2],
+                        ca_ref=cap_refs[0],
+                        ll_ref=cap_refs[1],
+                        seq_ref=cap_refs[2],
+                        ins_ref=cap_refs[3],
+                        d_ca_ref=d_ca_tt,
+                        d_ll_ref=d_ll_tt,
+                        d_seq_ref=d_seq_tt,
+                        d_ins_ref=dz_ins,
+                        ds_ref=ds_out,
+                        head_grads_ref=head_g,
+                        run_seq=run_seq,
+                    )
+                finally:
+                    for t in (*cap_masks, *cap_refs):
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+                    for kh, gh in head_g.items():
+                        if ((not had_ins) and ("insertion_q_proj" in kh or "insertion_k_proj" in kh)) or (
+                            (not have_seq_seed) and ("sequence_readout" in kh)
+                        ):
+                            if gh.is_allocated():
+                                ttnn.deallocate(gh)
+                            continue
+                        head_grads_out[kh] = gh
+            for sd in seeds_bwd:
+                if sd is not None and sd.is_allocated():
+                    ttnn.deallocate(sd)
+            per_rank_totals, per_rank_terms, per_rank_refs = _unpack_dev_losses()
+            mean_total = float(sum(per_rank_totals) / n_ex)
+            return mean_total, per_rank_totals, per_rank_terms, per_rank_refs, ds_out
+
+        for sd in seeds_bwd:
+            if sd is not None and sd.is_allocated():
+                ttnn.deallocate(sd)
+
+        if bridge is not None:
+            bridge.backward_ups()
+
+        per_rank_totals, per_rank_terms, per_rank_refs = _unpack_dev_losses()
+        mean_total = float(sum(per_rank_totals) / n_ex)
+        return mean_total, per_rank_totals, per_rank_terms, per_rank_refs
 
     def read_tok_all_t(t, d_out: int, dtype=torch.float64) -> torch.Tensor:
         arr = read_sharded(getattr(t, "value", t), dev)
