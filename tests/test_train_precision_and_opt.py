@@ -62,6 +62,8 @@ def _ensure_fake_ttnn(monkeypatch):
     stub.CoreGrid = lambda y=1, x=1: types.SimpleNamespace(y=y, x=x)
     stub.NOC = types.SimpleNamespace(NOC_0="NOC_0", NOC_1="NOC_1")
     stub.DataFormat = types.SimpleNamespace(Float32="Float32", Float16_b="Float16_b", Bfp8_b="Bfp8_b")
+    stub.BufferType = types.SimpleNamespace(DRAM="DRAM", L1="L1")
+    stub.TensorMemoryLayout = types.SimpleNamespace(INTERLEAVED="INTERLEAVED")
     monkeypatch.setitem(sys.modules, "ttnn", stub)
     import tt_bio.metal_overlay as _mo
     monkeypatch.setattr(_mo, "enable", lambda names: None)
@@ -149,8 +151,9 @@ def test_newton_schulz_mode_validation(monkeypatch):
 
 
 def test_mm_layout_dw_2d_eligible_mbs4_and_dtype_guard(monkeypatch):
-    ttnn = _ensure_fake_ttnn(monkeypatch)
+    _ensure_fake_ttnn(monkeypatch)
     from tt_bio import mm_layout as ML
+    ttnn = ML.ttnn
 
     def _t(shape, dtype):
         return types.SimpleNamespace(
@@ -161,8 +164,6 @@ def test_mm_layout_dw_2d_eligible_mbs4_and_dtype_guard(monkeypatch):
             ),
         )
 
-    ttnn.BufferType = types.SimpleNamespace(DRAM="DRAM", L1="L1")
-    ttnn.TensorMemoryLayout = types.SimpleNamespace(INTERLEAVED="INTERLEAVED")
     monkeypatch.setattr(ML, "DW_2D", True)
     monkeypatch.setattr(ML, "_grid", lambda a: (12, 10))
     # mbs=4 token dW: K=1024 (Kt=32), M=768, N=768 -> eligible for same-dtype bf16 or bfp8
