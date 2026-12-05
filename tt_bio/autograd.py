@@ -1156,6 +1156,19 @@ def _evict_read_parents(parents: Sequence[Tensor]) -> None:
 MIXED_TRANSPOSE_A = {"promoted": 0}
 
 
+_MM_CG_CACHE: dict = {}
+MM_SMALL_CORE_GRID = env_flag("TT_BIO_MM_SMALL_CORE_GRID", True)
+
+
+def _mm_core_grid(device):
+    did = device.id()
+    cg = _MM_CG_CACHE.get(did)
+    if cg is None:
+        g = device.compute_with_storage_grid_size()
+        cg = _MM_CG_CACHE[did] = ttnn.CoreGrid(y=g.y, x=g.x)
+    return cg
+
+
 def _matmul(a, b, **kw):
     """`ttnn.matmul`, with the operands brought to one dtype when `transpose_a` is set.
 
@@ -1173,6 +1186,16 @@ def _matmul(a, b, **kw):
     and nothing changes where the dtypes already agree.
     """
     kw = _mm_layout.plan(a, b, kw)
+    if (MM_SMALL_CORE_GRID and "program_config" not in kw and "core_grid" not in kw
+            and len(a.shape) == 2 and len(b.shape) == 2
+            and a.layout == ttnn.TILE_LAYOUT and b.layout == ttnn.TILE_LAYOUT
+            and not a.is_sharded() and not b.is_sharded()):
+        ta, tb = bool(kw.get("transpose_a")), bool(kw.get("transpose_b"))
+        M = int(a.shape[1] if ta else a.shape[0])
+        K = int(a.shape[0] if ta else a.shape[1])
+        N = int(b.shape[0] if tb else b.shape[1])
+        if M <= 1024 and N <= 1024 and K >= 256 and N >= 256:
+            kw = {**kw, "core_grid": _mm_core_grid(a.device())}
     if not kw.get("transpose_a") or a.dtype == b.dtype:
         return _split_k(a, b, kw) or ttnn.matmul(a, b, **kw)
     MIXED_TRANSPOSE_A["promoted"] += 1
@@ -1872,7 +1895,7 @@ def _unshard(t):
     return ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
 # Whether `_reduce_to` sums an fp32 gradient over a leading axis with `_tree_sum` instead of
 # `ttnn.sum`. A module switch so an A/B can flip it in one process.
-TREE_REDUCE = True
+TREE_REDUCE = env_flag("TT_BIO_TREE_REDUCE", False)
 
 
 def _tree_sum(t, ax):

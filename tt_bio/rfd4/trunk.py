@@ -50,6 +50,33 @@ NEG_INF = -1e4
 #: one of them multiplies by 1.0 or adds 0.0. `TT_BIO_RFD4_ELIDE_MASKS=0` builds them anyway.
 ELIDE_FULL_MASKS = env_flag("TT_BIO_RFD4_ELIDE_MASKS", True)
 
+#: Under a tape, `_taped_linear` cannot fuse `activation="sigmoid"` into the matmul epilogue;
+#: fusing it into the following `ttnn.multiply(..., input_tensor_b_activations=[SIGMOID])` saves
+#: a standalone sigmoid op in forward AND routes the backward through `gate_bw` (1 kernel vs 7 ops).
+GATE_FUSE_TAPED = env_flag("TT_BIO_RFD4_GATE_FUSE_TAPED", True)
+#: Arm `reblock_permute`, `reblock_permute_back`, and `reblock_permute_gated` during taped RFD4 trunk passes.
+REBLOCK_TAPED = env_flag("TT_BIO_RFD4_REBLOCK_TAPED", True)
+
+
+def _mul_sigmoid(x, g_pre):
+    u = getattr(ttnn, "UnaryOpType", None)
+    if u is not None and hasattr(u, "SIGMOID"):
+        return ttnn.multiply(x, g_pre, input_tensor_b_activations=[u.SIGMOID])
+    g = ttnn.sigmoid(g_pre)
+    out = ttnn.multiply(x, g)
+    ttnn.deallocate(g)
+    return out
+
+
+def _mul_silu(x, g_pre):
+    u = getattr(ttnn, "UnaryOpType", None)
+    if u is not None and hasattr(u, "SILU"):
+        return ttnn.multiply(x, g_pre, input_tensor_b_activations=[u.SILU])
+    g = ttnn.silu(g_pre)
+    out = ttnn.multiply(x, g)
+    ttnn.deallocate(g)
+    return out
+
 def _rms(x, w, ckc):
     """RMSNorm, with or without the elementwise weight (`elementwise_affine=False` upstream)."""
     if w is None:
@@ -158,14 +185,22 @@ class AdaptiveNorm(Module):
         own = cn is None
         if own:
             cn = _rms(cond, None, ckc)
-        gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid",
-                          compute_kernel_config=self.mm_ckc)
+        if GATE_FUSE_TAPED and ops.taping():
+            g_pre = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype,
+                              compute_kernel_config=self.mm_ckc)
+            prod = _mul_sigmoid(xn, g_pre)
+            ttnn.deallocate(g_pre)
+        else:
+            gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid",
+                              compute_kernel_config=self.mm_ckc)
+            prod = ttnn.multiply(xn, gamma)
+            ttnn.deallocate(gamma)
         beta = self._lin(cn, self.beta_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
         if own:
             ttnn.deallocate(cn)
-        out = ttnn.add(ttnn.multiply(xn, gamma), beta)
+        out = ttnn.add(prod, beta)
         ttnn.deallocate(xn)
-        ttnn.deallocate(gamma)
+        ttnn.deallocate(prod)
         ttnn.deallocate(beta)
         return _mul_mask(out, mask)
 
@@ -183,10 +218,19 @@ class AdaptiveScale(Module):
         self.b = self.torch_to_tt("to_adaln_zero_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
 
     def __call__(self, x, cond, mask):
-        gamma = self._lin(cond, self.w, bias=self.b, dtype=self.dtype, activation="sigmoid",
-                          compute_kernel_config=self.mm_ckc)
-        out = _mul_mask(ttnn.multiply(x, gamma), mask)
-        ttnn.deallocate(gamma)
+        if GATE_FUSE_TAPED and ops.taping():
+            g_pre = self._lin(cond, self.w, bias=self.b, dtype=self.dtype,
+                              compute_kernel_config=self.mm_ckc)
+            prod = _mul_sigmoid(x, g_pre)
+            ttnn.deallocate(g_pre)
+        else:
+            gamma = self._lin(cond, self.w, bias=self.b, dtype=self.dtype, activation="sigmoid",
+                              compute_kernel_config=self.mm_ckc)
+            prod = ttnn.multiply(x, gamma)
+            ttnn.deallocate(gamma)
+        out = _mul_mask(prod, mask)
+        if out is not prod:
+            ttnn.deallocate(prod)
         return out
 
 
@@ -229,8 +273,12 @@ class Transition(Module):
     def __call__(self, x):
         c = self.wckc
         a = self._lin(x, self.fc_x, dtype=self.dtype, compute_kernel_config=c)
-        g = self._lin(x, self.fc_g, dtype=self.dtype, activation="silu", compute_kernel_config=c)
-        h = ttnn.multiply(g, a)
+        if GATE_FUSE_TAPED and ops.taping():
+            g = self._lin(x, self.fc_g, dtype=self.dtype, activation=None, compute_kernel_config=c)
+            h = _mul_silu(a, g)
+        else:
+            g = self._lin(x, self.fc_g, dtype=self.dtype, activation="silu", compute_kernel_config=c)
+            h = ttnn.multiply(g, a)
         ttnn.deallocate(a)
         ttnn.deallocate(g)
         out = self._lin(h, self.out_w, dtype=self.dtype, compute_kernel_config=c)
@@ -357,7 +405,9 @@ class PairBiasAttention(Module):
         q = self._lin(aq, self.q_w, bias=self.q_b, dtype=ad, compute_kernel_config=cq)
         k = self._lin(aq, self.k_w, bias=self.k_b, dtype=ad, compute_kernel_config=cq)
         v = self._lin(aq, self.v_w, bias=self.v_b, dtype=ad, compute_kernel_config=cq)
-        g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype, activation="sigmoid", compute_kernel_config=c)
+        fuse_g = GATE_FUSE_TAPED and ops.taping()
+        g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype,
+                      activation=None if fuse_g else "sigmoid", compute_kernel_config=c)
         if aq is not a:
             ttnn.deallocate(aq)
         ttnn.deallocate(a)
@@ -391,7 +441,7 @@ class PairBiasAttention(Module):
         if om.dtype != self.dtype:
             o32, om = om, ttnn.typecast(om, self.dtype)
             ttnn.deallocate(o32)
-        gated = ttnn.multiply(om, g)
+        gated = _mul_sigmoid(om, g) if fuse_g else ttnn.multiply(om, g)
         ttnn.deallocate(om)
         ttnn.deallocate(g)
         out = self._lin(gated, self.out_w, bias=self.out_b, dtype=self.dtype, compute_kernel_config=self.wckc)
@@ -1298,7 +1348,19 @@ class Trunk(Module):
                             ttnn.deallocate(s)
                         if z is not borrowed[1]:
                             ttnn.deallocate(z)
-                s, z = self.run_pass(s_in, z_in, c, masks, zb=zb)
+                prev_k = None
+                if REBLOCK_TAPED and ops.taping():
+                    from .. import taped_ttnn as _tt
+                    merged = dict(ops._KERNEL_ENTRIES)
+                    for kn in ("reblock_permute", "reblock_permute_back", "reblock_permute_gated"):
+                        if kn not in merged and kn in _tt.KERNELS:
+                            merged[kn] = _tt.KERNELS[kn]
+                    prev_k = ops.set_kernel_entries(merged)
+                try:
+                    s, z = self.run_pass(s_in, z_in, c, masks, zb=zb)
+                finally:
+                    if prev_k is not None:
+                        ops.set_kernel_entries(prev_k)
         if res_mask is not None and lever("mask_at_mix"):
             # the passes left the padded tokens unmasked; the call hands them back as zeros, as upstream does
             ms, mz = _masked_copy(s, res_mask, self.residual_dtype), _masked_copy(z, res_pair_mask_c, zd)
