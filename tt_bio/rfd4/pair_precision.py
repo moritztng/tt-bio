@@ -58,12 +58,13 @@ TRIMUL_BMM_CHOICES = (
     "off",
     "bf16",
     "bfp8_hifi2",
+    "bfp8_dc_hifi2",
     "bfp8_lofi",
     "bfp8_hybrid",
 )
 
 _VALID_FIDS = ("hifi4", "hifi2", "lofi")
-_VALID_TRIMUL_BMM = ("off", "bf16", "bfp8_hifi2", "bfp8_lofi", "bfp8_hybrid")
+_VALID_TRIMUL_BMM = ("off", "bf16", "bfp8_hifi2", "bfp8_dc_hifi2", "bfp8_lofi", "bfp8_hybrid")
 _VALID_TRIMUL_PROJ = ("off", "w", "wa")
 _VALID_PAIR_TRANS = ("off", "w_h", "wa", "all")
 
@@ -75,6 +76,8 @@ STATS: dict[str, int] = {
     "trimul_cycle_bf16_bwd": 0,
     "trimul_cycle_move_back_ln": 0,
     "trimul_cycle_fallback": 0,
+    "trimul_v2_gout": 0,
+    "trimul_v2_back_ln": 0,
     "trimul_proj_w_bfp8": 0,
     "trimul_proj_act_bfp8": 0,
     "pair_trans_wa": 0,
@@ -366,17 +369,21 @@ def _run_trimul_bmm_cycle(
     ckc_bwd,
     mode: str,
     fuse_untaped_ln: bool = True,
+    return_channel_major: bool = False,
 ) -> tuple[Any, bool]:
-    """Run `[gp_in_fused -> a, b -> (mask) -> BMM -> move_back (+ optional untaped LN)]`.
+    """Run `[gp_in_fused -> a, b -> (mask) -> BMM (-> move_back + optional untaped LN)]`.
 
-    Returns `(out, out_normed)` where `out_normed` is True iff `out_norm` was fused into
-    `trimul_move_back_ln` (untaped path only; taped path leaves `out` un-normed for `lnbw`).
+    When `return_channel_major=True` (taped `#29 trimul-v2` `trimul_back_ln` path), returns
+    `c_t [B, C, N, N]` in `bfloat16` directly so caller invokes `TF.trimul_back_ln` (fused
+    `move_back + out_norm` forward AND backward) and feeds `dC [B, C, N, N]` straight into
+    single-pass `trimul_bmm_bwd` + `TF.trimul_gated_move_bw(..., mask=..., out=slab)`.
     Returns `(None, False)` if ineligible so caller falls back cleanly.
     """
     from .. import trimul_fused as TF
 
     gp_v = gp_in_fused.value if isinstance(gp_in_fused, ag.Tensor) else gp_in_fused
-    use_bfp8 = mode in ("bfp8_hifi2", "bfp8_lofi", "bfp8_hybrid")
+    use_bfp8 = mode in ("bfp8_hifi2", "bfp8_dc_hifi2", "bfp8_lofi", "bfp8_hybrid")
+    use_dc_bfp8 = mode == "bfp8_dc_hifi2"
     use_hybrid = mode == "bfp8_hybrid"
 
     if use_bfp8:
@@ -395,36 +402,46 @@ def _run_trimul_bmm_cycle(
             taped = False
 
     mask_v = mask.value if isinstance(mask, ag.Tensor) else mask
-    m4_bf16 = None
+    mask_bwd = None
 
-    with ag._no_param_scan():
-        # 1. Gated move [B, N, N, 4C] -> (a_t, b_t) [B, C, N, N]
+    with ag._no_param_scan(), ops.untaped_kernel():
+        # 1. Gated move [B, N, N, Cw] -> (a_t, b_t) [B, C, N, N] + optional 0/1 pair mask on `a_t`
         if use_bfp8:
             ab = TBF.trimul_gated_move_ab_bfp8(gp_v, p_a, g_a, p_b, g_b, slice_c)
             if ab is None:
                 STATS["trimul_cycle_fallback"] += 1
                 return None, False
             a_t, b_t = ab
-        else:
-            a_t = TF.trimul_gated_move(gp_v, p_a, g_a, slice_c, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            b_t = TF.trimul_gated_move(gp_v, p_b, g_b, slice_c, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-
-        # 2. Optional 0/1 pair mask on `a_t` ([B, 1, N, N] broadcast over C)
-        if mask_v is not None:
-            m4_view = ttnn.unsqueeze(mask_v, 1)
-            # Own a dedicated copy when taped so caller freeing `mask` cannot invalidate bw(g).
-            m4_bf16 = ttnn.clone(m4_view) if taped else m4_view
-            if use_bfp8:
-                m4_b8 = ttnn.typecast(m4_bf16, ttnn.bfloat8_b)
+            if mask_v is not None:
+                if taped:
+                    mask_bwd = ttnn.clone(mask_v)
+                m4_view = ttnn.unsqueeze(mask_v, 1)
+                m4_b8 = ttnn.typecast(m4_view, ttnn.bfloat8_b)
                 a_m = ttnn.multiply(a_t, m4_b8, dtype=ttnn.bfloat8_b)
                 ttnn.deallocate(a_t)
                 ttnn.deallocate(m4_b8)
                 a_t = a_m
-            else:
-                a_t = ttnn.multiply_(a_t, m4_bf16)
+        else:
+            fuse_mask = bool(
+                mask_v is not None
+                and TF.FUSED_MASK
+                and TF.eligible_gated_move(gp_v, slice_c, ttnn.DRAM_MEMORY_CONFIG, mask=mask_v)
+            )
+            a_t = TF.trimul_gated_move(
+                gp_v, p_a, g_a, slice_c,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                mask=(mask_v if fuse_mask else None),
+            )
+            b_t = TF.trimul_gated_move(gp_v, p_b, g_b, slice_c, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            if mask_v is not None:
+                if taped:
+                    mask_bwd = ttnn.clone(mask_v)
+                if not fuse_mask:
+                    m4_view = ttnn.unsqueeze(mask_v, 1)
+                    a_t = ttnn.multiply_(a_t, m4_view)
 
-        # 3. Forward BMM contraction
-        bmm_out_dt = ttnn.bfloat8_b if use_bfp8 else ttnn.bfloat16
+        # 2. Forward BMM contraction
+        bmm_out_dt = ttnn.bfloat16 if (return_channel_major or not use_bfp8) else ttnn.bfloat8_b
         if use_hybrid:
             c_t = _bmm_fwd_hybrid(a_t, b_t, incoming=incoming, ckc=ckc_fwd, out_dtype=bmm_out_dt)
         else:
@@ -438,8 +455,8 @@ def _run_trimul_bmm_cycle(
             if c_t is None:
                 ttnn.deallocate(a_t)
                 ttnn.deallocate(b_t)
-                if taped and m4_bf16 is not None:
-                    ttnn.deallocate(m4_bf16)
+                if mask_bwd is not None:
+                    ttnn.deallocate(mask_bwd)
                 STATS["trimul_cycle_fallback"] += 1
                 return None, False
 
@@ -447,32 +464,35 @@ def _run_trimul_bmm_cycle(
             ttnn.deallocate(a_t)
             ttnn.deallocate(b_t)
 
-        # 4. Inverse channel move (+ fused LayerNorm on untaped path when live weights fit)
+        # 3. Return channel-major [B, C, N, N] BF16 for `#29` `trimul_back_ln`, or move back here
         out_normed = False
-        out_v = None
-        if (
-            not taped
-            and fuse_untaped_ln
-            and TBF.eligible_move_back_ln(c_t)
-            and _direct_ln_row_ok(out_norm_w, out_norm_b, slice_c)
-        ):
-            out_v = TBF.trimul_move_back_ln(c_t, out_norm_w, out_norm_b, eps=1e-5)
-            if out_v is not None:
-                out_normed = True
-                STATS["trimul_cycle_move_back_ln"] += 1
-        if out_v is None:
-            if use_bfp8:
-                out_v = TBF.trimul_move_back_bfp8(c_t)
-            else:
-                out_v = TF.trimul_move_back(c_t, ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(c_t)
+        if return_channel_major:
+            out_v = c_t
+        else:
+            out_v = None
+            if (
+                not taped
+                and fuse_untaped_ln
+                and TBF.eligible_move_back_ln(c_t)
+                and _direct_ln_row_ok(out_norm_w, out_norm_b, slice_c)
+            ):
+                out_v = TBF.trimul_move_back_ln(c_t, out_norm_w, out_norm_b, eps=1e-5)
+                if out_v is not None:
+                    out_normed = True
+                    STATS["trimul_cycle_move_back_ln"] += 1
+            if out_v is None:
+                if use_bfp8:
+                    out_v = TBF.trimul_move_back_bfp8(c_t)
+                else:
+                    out_v = TF.trimul_move_back(c_t, ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(c_t)
 
         if out_v is None:
             if taped:
                 ttnn.deallocate(a_t)
                 ttnn.deallocate(b_t)
-                if m4_bf16 is not None:
-                    ttnn.deallocate(m4_bf16)
+                if mask_bwd is not None:
+                    ttnn.deallocate(mask_bwd)
             STATS["trimul_cycle_fallback"] += 1
             return None, False
 
@@ -481,57 +501,86 @@ def _run_trimul_bmm_cycle(
     if not taped:
         return (ag.Tensor(out_v) if isinstance(gp_in_fused, ag.Tensor) else out_v), out_normed
 
+    mask_box = [mask_bwd]
+
     def make():
         def bw(g):
-            # 1. Move dC [B, N, N, C] -> [B, C, N, N] (packed to BFP8 in bfp8 modes)
-            if use_bfp8:
-                dc_t = TBF.trimul_move_fwd_bfp8(g)
-            else:
-                dc_t = TF.trimul_move_fwd(g, ttnn.DRAM_MEMORY_CONFIG)
+            mv = mask_box[0]
+            mask_box[0] = None
+            dc_t = None
+            own_dc = False
+            try:
+                with ops.untaped_kernel():
+                    # 1. Obtain channel-major dC [B, C, N, N]
+                    if return_channel_major:
+                        if use_dc_bfp8 and g.dtype != ttnn.bfloat8_b:
+                            dc_t = ttnn.typecast(g, ttnn.bfloat8_b)
+                            own_dc = True
+                        else:
+                            dc_t = g
+                            own_dc = False
+                    else:
+                        if use_bfp8:
+                            dc_t = TBF.trimul_move_fwd_bfp8(g)
+                        else:
+                            dc_t = TF.trimul_move_fwd(g, ttnn.DRAM_MEMORY_CONFIG)
+                        own_dc = True
 
-            # 2. Single-pass fused BMM backward computing BOTH (dA, dB) in BF16
-            dadb = TBF.trimul_bmm_bwd(
-                dc_t, a_t, b_t,
-                incoming=incoming,
-                compute_kernel_config=ckc_bwd,
-                out_dtype=ttnn.bfloat16,
-            )
-            ttnn.deallocate(dc_t)
-            if dadb is None:
-                # Fallback to separate bmm calls (never expected for eligible shapes)
-                da_t = ag.bmm(g, b_t, False, False, compute_kernel_config=ckc_bwd)
-                db_t = ag.bmm(a_t, g, True, False, compute_kernel_config=ckc_bwd)
-            else:
-                da_t, db_t = dadb
-            ttnn.deallocate(a_t)
-            ttnn.deallocate(b_t)
+                    # 2. Single-pass fused BMM backward computing BOTH (dA, dB) in BF16
+                    dadb = TBF.trimul_bmm_bwd(
+                        dc_t, a_t, b_t,
+                        incoming=incoming,
+                        compute_kernel_config=ckc_bwd,
+                        out_dtype=ttnn.bfloat16,
+                    )
+                    if own_dc and dc_t is not None:
+                        ttnn.deallocate(dc_t)
+                        dc_t = None
+                    if dadb is None:
+                        if incoming:
+                            da_t = ag.bmm(b_t, g, False, True, compute_kernel_config=ckc_bwd)
+                            db_t = ag.bmm(a_t, g, False, False, compute_kernel_config=ckc_bwd)
+                        else:
+                            da_t = ag.bmm(g, b_t, False, False, compute_kernel_config=ckc_bwd)
+                            db_t = ag.bmm(g, a_t, True, False, compute_kernel_config=ckc_bwd)
+                    else:
+                        da_t, db_t = dadb
+                    ttnn.deallocate(a_t)
+                    ttnn.deallocate(b_t)
 
-            # 3. Mask dA if forward masked a_t
-            if m4_bf16 is not None:
-                da_t = ttnn.multiply_(da_t, m4_bf16)
-                ttnn.deallocate(m4_bf16)
+                    # 3. Gated-move backward directly into gp_t.grad_slab() with `#29` FUSED_MASK
+                    xv = gp_t.value
+                    B, N = int(xv.shape[0]), int(xv.shape[1])
+                    fuse_bw_mask = bool(mv is not None and TF.FUSED_MASK and TF.eligible_gated_move_bw(da_t, xv, mask=mv))
+                    if mv is not None and not fuse_bw_mask:
+                        m4_v = ttnn.unsqueeze(mv, 1)
+                        da_t = ttnn.multiply_(da_t, m4_v)
+                    if TF.PACKED_GRAD and TF.eligible_gated_move_bw(da_t, xv, mask=(mv if fuse_bw_mask else None)):
+                        slab = gp_t.grad_slab()
+                        TF.trimul_gated_move_bw(da_t, xv, p_a, g_a, out=slab, mask=(mv if fuse_bw_mask else None))
+                        gp_t.slab_written(p_a, p_a + slice_c)
+                        gp_t.slab_written(g_a, g_a + slice_c)
+                        ttnn.deallocate(da_t)
+                        TF.trimul_gated_move_bw(db_t, xv, p_b, g_b, out=slab)
+                        gp_t.slab_written(p_b, p_b + slice_c)
+                        gp_t.slab_written(g_b, g_b + slice_c)
+                        ttnn.deallocate(db_t)
+                    else:
+                        dp_a, dg_a = TF.trimul_gated_move_bw(da_t, xv, p_a, g_a, mask=(mv if fuse_bw_mask else None))
+                        ttnn.deallocate(da_t)
+                        gp_t.add_grad_slice(dp_a, [0, 0, 0, p_a], [B, N, N, p_a + slice_c])
+                        gp_t.add_grad_slice(dg_a, [0, 0, 0, g_a], [B, N, N, g_a + slice_c])
+                        dp_b, dg_b = TF.trimul_gated_move_bw(db_t, xv, p_b, g_b)
+                        ttnn.deallocate(db_t)
+                        gp_t.add_grad_slice(dp_b, [0, 0, 0, p_b], [B, N, N, p_b + slice_c])
+                        gp_t.add_grad_slice(dg_b, [0, 0, 0, g_b], [B, N, N, g_b + slice_c])
 
-            # 4. Gated-move backward directly into gp_t.grad_slab() (zero concat)
-            xv = gp_t.value
-            B, N = int(xv.shape[0]), int(xv.shape[1])
-            if TF.PACKED_GRAD and TF.eligible_gated_move_bw(da_t, xv):
-                slab = gp_t.grad_slab()
-                TF.trimul_gated_move_bw(da_t, xv, p_a, g_a, out=slab)
-                gp_t.slab_written(p_a, p_a + slice_c)
-                gp_t.slab_written(g_a, g_a + slice_c)
-                ttnn.deallocate(da_t)
-                TF.trimul_gated_move_bw(db_t, xv, p_b, g_b, out=slab)
-                gp_t.slab_written(p_b, p_b + slice_c)
-                gp_t.slab_written(g_b, g_b + slice_c)
-                ttnn.deallocate(db_t)
-            else:
-                for dt, po, go in ((da_t, p_a, g_a), (db_t, p_b, g_b)):
-                    dp, dg = TF.trimul_gated_move_bw(dt, xv, po, go)
-                    ttnn.deallocate(dt)
-                    gp_t.add_grad_slice(dp, [0, 0, 0, po], [B, N, N, po + slice_c])
-                    gp_t.add_grad_slice(dg, [0, 0, 0, go], [B, N, N, go + slice_c])
-
-            STATS["trimul_cycle_bfp8_bwd" if use_bfp8 else "trimul_cycle_bf16_bwd"] += 1
+                    STATS["trimul_cycle_bfp8_bwd" if use_bfp8 else "trimul_cycle_bf16_bwd"] += 1
+            finally:
+                if own_dc and dc_t is not None:
+                    ttnn.deallocate(dc_t)
+                if mv is not None:
+                    ttnn.deallocate(mv)
 
         return bw
 
@@ -594,40 +643,56 @@ def _trimul_eligible_fast(mod, x_in, mask, add_to_input, stream32, stats, stats_
     return True
 
 
-def _make_trimul_call_hook(orig_call):
+def _make_trimul_multiply_hook(orig_multiply):
     from .. import tenstorrent as T
     from .. import trimul_fused as TF
 
-    def _hooked_trimul_call(
+    def _hooked_trimul_multiply(
         self,
         x_in,
         mask=None,
         add_to_input: bool = False,
+        fused_residual=None,
         stream32=None,
         stats=None,
         stats_out=None,
     ):
         pol = _ACTIVE_POLICY
-        if pol is None or (pol.trimul_bmm == "off" and pol.trimul_proj_bfp8 == "off" and pol.pair_bwd_dx_fidelity is None and pol.pair_bwd_dw_fidelity is None and not pol.bfp8_pair_lofi):
-            return orig_call(self, x_in, mask, add_to_input, stream32, stats, stats_out)
+        if (
+            pol is None
+            or fused_residual is not None
+            or (
+                pol.trimul_bmm == "off"
+                and pol.trimul_proj_bfp8 == "off"
+                and pol.pair_bwd_dx_fidelity is None
+                and pol.pair_bwd_dw_fidelity is None
+                and not pol.bfp8_pair_lofi
+            )
+        ):
+            return orig_multiply(self, x_in, mask, add_to_input, fused_residual, stream32, stats, stats_out)
         if not _trimul_eligible_fast(self, x_in, mask, add_to_input, stream32, stats, stats_out):
-            return orig_call(self, x_in, mask, add_to_input, stream32, stats, stats_out)
+            return orig_multiply(self, x_in, mask, add_to_input, fused_residual, stream32, stats, stats_out)
 
         xv = x_in.value if isinstance(x_in, ag.Tensor) else x_in
         B, H = int(xv.shape[0]), int(xv.shape[1])
         C_hid = int(self._hidden)
-        # Match TriangleMultiplication's chunk/group selection so `_gp_in_chunks` hits the
-        # EXACT cached/prewarmed chunk tensors registered with DeviceFolds!
+        # Match `TriangleMultiplication._multiply`'s EXACT Hr/large_seq/chunk_size/group logic so
+        # `_gp_in_chunks(chunk_size, group)` ALWAYS hits `self._gp_cache` prewarmed during
+        # `DeviceFolds.recording()` (`single_chunk == True` for RFD4 N=256, B=1..4 -> zero missing grads!).
+        Hr = T._trimul_route_n(H, B)
+        memory_config = T._triangle_mul_memory_config(Hr)
+        large_seq = memory_config.buffer_type == ttnn.BufferType.DRAM
         chunk_size = T._trimul_chunk_size(H, C_hid, B)
+        if large_seq:
+            chunk_size = T._trimul_inproj_chunk_cap(H, C_hid, B, chunk_size)
         n_pairs = C_hid // chunk_size
-        large_seq = not T._trimul_l1_fits(B, chunk_size, H, 2, 2)
         group = T._trimul_inproj_group(H, chunk_size, B, n_pairs) if large_seq else 1
         gp_chunks = self._gp_in_chunks(chunk_size, group)
         if not gp_chunks:
-            return orig_call(self, x_in, mask, add_to_input, stream32, stats, stats_out)
+            return orig_multiply(self, x_in, mask, add_to_input, fused_residual, stream32, stats, stats_out)
         slice_c = int(gp_chunks[0].shape[-1]) // 4
         if slice_c < TBF.TILE or slice_c % TBF.TILE != 0 or slice_c * len(gp_chunks) != C_hid:
-            return orig_call(self, x_in, mask, add_to_input, stream32, stats, stats_out)
+            return orig_multiply(self, x_in, mask, add_to_input, fused_residual, stream32, stats, stats_out)
 
         self.took_residual = False
         self.stats_written = False
@@ -636,6 +701,7 @@ def _make_trimul_call_hook(orig_call):
         fwd_fid = pol.trunk_fidelity
         pair_bwd_fid = pol.pair_bwd_dx_fidelity or pol.bwd_dx_fidelity
         single_chunk = len(gp_chunks) == 1
+        taping = ops.taping()
 
         # 1. Input LayerNorm (always exact fp32_dest_acc HiFi4)
         x_norm_in = ttnn.layer_norm(
@@ -660,7 +726,7 @@ def _make_trimul_call_hook(orig_call):
             if pol.trimul_bmm == "bfp8_lofi":
                 bmm_fwd_fid = "lofi"
                 bmm_bwd_fid = "lofi"
-            elif pol.trimul_bmm in ("bfp8_hifi2", "bfp8_hybrid"):
+            elif pol.trimul_bmm in ("bfp8_hifi2", "bfp8_dc_hifi2", "bfp8_hybrid"):
                 bmm_fwd_fid = "lofi" if pol.bfp8_pair_lofi else "hifi2"
                 bmm_bwd_fid = "lofi" if (pol.bfp8_pair_lofi or pol.pair_bwd_dx_fidelity == "lofi") else (
                     "lofi" if pol.bwd_dx_fidelity == "lofi" else "hifi2"
@@ -676,17 +742,54 @@ def _make_trimul_call_hook(orig_call):
         p_b = T.gp_off("p_b", slice_c)
         g_b = T.gp_off("g_b", slice_c)
 
-        # 2 & 3. Chunked in-projection + TriMul contraction cycle (`#22` fused BMM or stock fallback)
+        # Check `#29 trimul-v2` fused `trimul_back_ln` eligibility (taped single-chunk DRAM)
+        use_back_ln = bool(
+            taping
+            and single_chunk
+            and TF.FUSED
+            and TF.FUSED_BACK_LN
+            and self.out_norm_weight is not None
+            and self.out_norm_bias is not None
+            and slice_c <= 256
+            and (self.out_norm_weight.value if isinstance(self.out_norm_weight, ag.Tensor) else self.out_norm_weight).dtype == ttnn.bfloat16
+            and (self.out_norm_bias.value if isinstance(self.out_norm_bias, ag.Tensor) else self.out_norm_bias).dtype == ttnn.bfloat16
+        )
+
+        # 2 & 3. In-projection (composing with `#29` `trimul_in_proj_gout` when eligible)
+        #        + TriMul contraction cycle (`#22` fused BMM or stock fallback)
         x_chunks = []
         out_normed = False
+        taped_gout_xw = None
+        taped_gout_off = 0
         for gp_w in gp_chunks:
             in_ckc = _select_ckc(base_mm_ckc, x_in_mm, gp_w, fid=fwd_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
-            gp_in_fused = T._in_proj_matmul(
-                x_in_mm, gp_w, in_ckc, ttnn.DRAM_MEMORY_CONFIG, None, dtype=ttnn.bfloat16,
-            )
+            gp_w_v = gp_w.value if isinstance(gp_w, ag.Tensor) else gp_w
+            go_w_v = self.g_out_weight.value if isinstance(self.g_out_weight, ag.Tensor) else self.g_out_weight
+            if (
+                taping
+                and single_chunk
+                and TF.FUSED
+                and TF.FUSED_GOUT
+                and gp_w_v.dtype == go_w_v.dtype
+                and int(gp_w_v.shape[-1]) % (4 * TF.TILE) == 0
+                and int(go_w_v.shape[-1]) % TF.TILE == 0
+                and TF.eligible_in_proj_gout(x_in_mm, gp_w, self.g_out_weight)
+            ):
+                gp_in_fused = TF.trimul_in_proj_gout(
+                    x_in_mm, gp_w, self.g_out_weight,
+                    in_ckc, ttnn.DRAM_MEMORY_CONFIG, dtype=ttnn.bfloat16,
+                )
+                taped_gout_xw = gp_in_fused
+                taped_gout_off = int(gp_w_v.shape[-1])
+                STATS["trimul_v2_gout"] += 1
+            else:
+                gp_in_fused = T._in_proj_matmul(
+                    x_in_mm, gp_w, in_ckc, ttnn.DRAM_MEMORY_CONFIG, None, dtype=ttnn.bfloat16,
+                )
 
             x_c = None
             chunk_normed = False
+            chunk_is_cm = False
             if pol.trimul_bmm != "off":
                 x_c, chunk_normed = _run_trimul_bmm_cycle(
                     gp_in_fused,
@@ -699,19 +802,31 @@ def _make_trimul_call_hook(orig_call):
                     ckc_bwd=bmm_bwd_ckc,
                     mode=pol.trimul_bmm,
                     fuse_untaped_ln=(single_chunk and pol.trimul_move_back_ln_untaped),
+                    return_channel_major=use_back_ln,
                 )
-                out_normed = bool(single_chunk and chunk_normed)
+                if x_c is not None:
+                    chunk_is_cm = use_back_ln
+                    out_normed = bool(single_chunk and chunk_normed)
 
             if x_c is None:
-                # Fallback / `trimul_bmm == "off"` path (isolates TriMul projection BFP8 cleanly)
-                a_chunk = TF.trimul_gated_move(gp_in_fused, p_a, g_a, slice_c, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                # Fallback / `trimul_bmm == "off"` path (composes with `#29` FUSED_MASK + trimul_back_ln!)
+                fuse_m = bool(
+                    mask is not None
+                    and TF.FUSED_MASK
+                    and TF.eligible_gated_move(gp_in_fused, slice_c, ttnn.DRAM_MEMORY_CONFIG, mask=mask)
+                )
+                a_chunk = TF.trimul_gated_move(
+                    gp_in_fused, p_a, g_a, slice_c,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mask=(mask if fuse_m else None),
+                )
                 b_chunk = TF.trimul_gated_move(gp_in_fused, p_b, g_b, slice_c, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                if mask is not None:
+                if mask is not None and not fuse_m:
                     m4 = ttnn.unsqueeze(mask, 1)
-                    if ops.taping():
+                    if taping:
                         m4 = ttnn.clone(m4)
                     a_chunk = ttnn.multiply_(a_chunk, m4)
-                    if ops.taping():
+                    if taping:
                         ttnn.deallocate(m4)
                 seq_tiles = (H + 31) // 32
                 pc = T._triangle_mul_program_config(seq_tiles, T._trimul_ibw_full(), T._trimul_subblock(), False)
@@ -726,20 +841,39 @@ def _make_trimul_call_hook(orig_call):
                 )
                 ttnn.deallocate(a_chunk)
                 ttnn.deallocate(b_chunk)
-                x_c = TF.trimul_move_back(x_bmm, ttnn.DRAM_MEMORY_CONFIG)
-                ttnn.deallocate(x_bmm)
+                if use_back_ln:
+                    x_c = x_bmm
+                    chunk_is_cm = True
+                else:
+                    x_c = TF.trimul_move_back(x_bmm, ttnn.DRAM_MEMORY_CONFIG)
+                    ttnn.deallocate(x_bmm)
 
-            ttnn.deallocate(gp_in_fused)
+            if taped_gout_xw is None:
+                ttnn.deallocate(gp_in_fused)
             x_chunks.append(x_c)
 
-        if single_chunk:
+        # 4. Output LayerNorm (fused `#29 trimul_back_ln` when channel-major, or separate LN)
+        if single_chunk and chunk_is_cm:
+            c_cm = x_chunks[0]
+            c_cm_v = c_cm.value if isinstance(c_cm, ag.Tensor) else c_cm
+            if TF.eligible_back_ln(c_cm_v, self.out_norm_weight, self.out_norm_bias, ttnn.DRAM_MEMORY_CONFIG):
+                x = TF.trimul_back_ln(
+                    c_cm, self.out_norm_weight, self.out_norm_bias, 1e-5,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(c_cm)
+                out_normed = True
+                STATS["trimul_v2_back_ln"] += 1
+            else:
+                x = TF.trimul_move_back(c_cm, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(c_cm)
+        elif single_chunk:
             x = x_chunks[0]
         else:
             x = ttnn.concat(x_chunks, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             for xc in x_chunks:
                 ttnn.deallocate(xc)
 
-        # 4. Output LayerNorm (unless fused in untaped `trimul_move_back_ln`)
         if not out_normed:
             xn = ttnn.layer_norm(
                 x,
@@ -758,10 +892,19 @@ def _make_trimul_call_hook(orig_call):
         else:
             x_out_mm = x
 
-        # 5. Output projection & output gate
+        # 5. Output projection & output gate (composing with `#29` `trimul_out_gate` when `taped_gout_xw`)
         p_ckc = _select_ckc(base_mm_ckc, x_out_mm, self.out_p_weight, fid=fwd_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
         p_out = T._trimul_out_proj(x_out_mm, self.out_p_weight, p_ckc, None)
         ttnn.deallocate(x_out_mm)
+
+        if taped_gout_xw is not None:
+            if x_in_mm is not x_norm_in:
+                ttnn.deallocate(x_in_mm)
+            ttnn.deallocate(x_norm_in)
+            out = TF.trimul_out_gate(p_out, taped_gout_xw, taped_gout_off)
+            ttnn.deallocate(p_out)
+            ttnn.deallocate(taped_gout_xw)
+            return out
 
         g_ckc = _select_ckc(base_mm_ckc, x_in_mm, self.g_out_weight, fid=fwd_fid, bfp8_pair_lofi=pol.bfp8_pair_lofi)
         g_out = T._trimul_out_proj(x_in_mm, self.g_out_weight, g_ckc, None)
@@ -772,7 +915,7 @@ def _make_trimul_call_hook(orig_call):
         out = ttnn.multiply_(p_out, g_out, input_tensor_b_activations=[ttnn.UnaryOpType.SIGMOID])
         return out
 
-    return _hooked_trimul_call
+    return _hooked_trimul_multiply
 
 
 def _make_trimul_init_hook(orig_init):
@@ -1175,7 +1318,7 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             from . import pair_transition as PT
             from . import trunk as TR
 
-            _ORIGINALS["trimul_call"] = T.TriangleMultiplication.__call__
+            _ORIGINALS["trimul_multiply"] = T.TriangleMultiplication._multiply
             _ORIGINALS["trimul_init"] = T.TriangleMultiplication.__init__
             _ORIGINALS["trimul_gp_chunks"] = T.TriangleMultiplication._gp_in_chunks
             _ORIGINALS["attn_init"] = TR.PairBiasAttention.__init__
@@ -1185,7 +1328,7 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             _ORIGINALS["ag_mm"] = ag._matmul
             _ORIGINALS["ag_pmm_or"] = ag._pair_mm_or
 
-            T.TriangleMultiplication.__call__ = _make_trimul_call_hook(_ORIGINALS["trimul_call"])
+            T.TriangleMultiplication._multiply = _make_trimul_multiply_hook(_ORIGINALS["trimul_multiply"])
             T.TriangleMultiplication.__init__ = _make_trimul_init_hook(_ORIGINALS["trimul_init"])
             T.TriangleMultiplication._gp_in_chunks = _make_trimul_gp_chunks_hook(_ORIGINALS["trimul_gp_chunks"])
             TR.PairBiasAttention.__init__ = _make_attn_init_hook(_ORIGINALS["attn_init"])
@@ -1209,7 +1352,7 @@ def _uninstall_locked() -> None:
     from . import pair_transition as PT
     from . import trunk as TR
 
-    T.TriangleMultiplication.__call__ = _ORIGINALS["trimul_call"]
+    T.TriangleMultiplication._multiply = _ORIGINALS["trimul_multiply"]
     T.TriangleMultiplication.__init__ = _ORIGINALS["trimul_init"]
     T.TriangleMultiplication._gp_in_chunks = _ORIGINALS["trimul_gp_chunks"]
     TR.PairBiasAttention.__init__ = _ORIGINALS["attn_init"]

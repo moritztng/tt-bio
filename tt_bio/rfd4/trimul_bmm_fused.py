@@ -66,12 +66,6 @@ _CACHE_BACK_LN: dict = {}
 _WEIGHT_ROWS: dict = {}
 
 
-def _dev_key(dev):
-    """MeshDevice-safe cache key (MeshDevice has no .id() method)."""
-    fn = getattr(dev, "id", None)
-    return fn() if callable(fn) else id(dev)
-
-
 def _cb(idx: int, tiles: int, dtype, grid):
     tb = _TILE_BYTES[dtype]
     fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=tb)
