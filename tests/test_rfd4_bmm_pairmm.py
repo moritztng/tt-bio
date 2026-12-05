@@ -1,4 +1,4 @@
-"""CPU unit tests for Wave 5 G5k (`rlt1p-bmm-and-pairmm`) optimizations.
+"""CPU unit tests for RFD4 pair_mm, DW_2D, narrow pair-bias, and BMM layout plans.
 
 Covers:
 1. `pair_mm._BLOCK_TR` and `_BLOCK_TR_NARROW` (RFD4 TriMul/PairTransition/narrow pair-bias shapes).
@@ -78,7 +78,7 @@ def test_pair_mm_rfd4_shapes_and_narrow_bias(monkeypatch):
         ((4, 1408, 384), (8, 11, 2, 2, 2)),  # (44, 12) fused in_proj+g_out dX
         ((4, 256, 384), (8, 8, 2, 1, 2)),    # (8, 12)
         ((4, 384, 256), (8, 6, 4, 1, 4)),    # (12, 8)
-        ((1, 384, 384), (8, 4, 2, 2, 2)),    # (12, 12)
+        ((1, 384, 384), (8, 6, 2, 2, 2)),    # (12, 12) Kb=6 preserves step-1 grad cosine & beats Kb=4 in h2
     ]:
         x = _FakeTensor((B, 256, 256, K), ft.bfloat16, ft.TILE_LAYOUT)
         w = _FakeTensor((K, N_out), ft.bfloat16, ft.TILE_LAYOUT)
