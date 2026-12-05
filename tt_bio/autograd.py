@@ -4273,8 +4273,9 @@ def _taped_linear(shipped, args, kwargs):
     # The activation is composed rather than fused, because `ttnn.linear` fuses it into the
     # packer and silu's output cannot be inverted back to its input. That is a real deviation
     # of the training forward from the served one, and it is measured, not assumed away.
-    out_v = shipped(x.value, w.value, bias=(bias.value if bias is not None else None),
-                    activation=None, compute_kernel_config=cfg, **kw)
+    from . import pair_mm as _pmm
+    out_v = _pmm.or_linear(shipped, x.value, w.value, bias=(bias.value if bias is not None else None),
+                           activation=None, compute_kernel_config=cfg, **kw)
     cfg = cfg or precise_config()
     bwcfg = bw_matmul_config(x.value, w.value)
     parents = [t for t in (x, w, bias) if t is not None]
