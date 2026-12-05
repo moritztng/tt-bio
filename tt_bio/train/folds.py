@@ -674,13 +674,16 @@ def _transpose_grad_f32(t, mode: str = "direct"):
     return transpose_exact_f32(t)
 
 
-def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False, grad_mode: str | None = None) -> list:
+def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False, grad_mode: str | None = None,
+                            out_handles: list | None = None) -> list:
     """Batch-transpose same-shape 2-D float32 TILE tensors ``[(M, N), ...] -> [(N, M), ...]``.
 
     When ``fast_dtype`` is ``bfloat16`` or ``bfloat8_b``, casts to ``bfloat16`` before a single
     batched ``ttnn.transpose`` (0.0 bit-exact to fp32 transpose + cast, 5x faster). Otherwise
     runs one batched 3-part bit-exact ``transpose_exact_f32`` (or ``_transpose_grad_f32`` when
-    ``grad_mode`` is set for gradient-only backward paths).
+    ``grad_mode`` is set for gradient-only backward paths). When ``out_handles`` is given,
+    matching non-None 2-D handles are written directly via ``ttnn.slice(..., output_tensor=...)``
+    to eliminate a redundant follow-up ``ttnn.copy``.
     """
     import ttnn
     from .device_optim import _concat_dim0_exact_f32, _safe_dealloc, transpose_exact_f32
@@ -689,8 +692,13 @@ def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False, gr
         return []
     if pow2 and len(xs) > 1:
         out_p: list = []
+        off = 0
         for chunk in _pow2_chunks(xs):
-            out_p.extend(_dev_batch_transpose_2d(chunk, fast_dtype=fast_dtype, pow2=False, grad_mode=grad_mode))
+            oh_chunk = None if out_handles is None else out_handles[off:off + len(chunk)]
+            out_p.extend(_dev_batch_transpose_2d(
+                chunk, fast_dtype=fast_dtype, pow2=False, grad_mode=grad_mode, out_handles=oh_chunk,
+            ))
+            off += len(chunk)
         return out_p
     m, n = int(xs[0].shape[0]), int(xs[0].shape[1])
     k = len(xs)
@@ -698,9 +706,10 @@ def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False, gr
         out_single = []
         for x in xs:
             if fast_dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
-                x16 = ttnn.typecast(x, ttnn.bfloat16)
+                x16 = x if x.dtype == ttnn.bfloat16 else ttnn.typecast(x, ttnn.bfloat16)
                 xt = ttnn.transpose(x16, -2, -1)
-                ttnn.deallocate(x16)
+                if x16 is not x:
+                    ttnn.deallocate(x16)
                 if fast_dtype == ttnn.bfloat8_b:
                     x8 = ttnn.typecast(xt, ttnn.bfloat8_b)
                     ttnn.deallocate(xt)
@@ -719,8 +728,9 @@ def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False, gr
         _safe_dealloc(v, keep=orig)
 
     if fast_dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
-        s16 = ttnn.typecast(stacked, ttnn.bfloat16)
-        ttnn.deallocate(stacked)
+        s16 = stacked if stacked.dtype == ttnn.bfloat16 else ttnn.typecast(stacked, ttnn.bfloat16)
+        if s16 is not stacked:
+            ttnn.deallocate(stacked)
         st = ttnn.transpose(s16, -2, -1)
         ttnn.deallocate(s16)
         if fast_dtype == ttnn.bfloat8_b:
@@ -736,10 +746,34 @@ def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False, gr
 
     out = []
     for i in range(k):
-        sl = ttnn.slice(st, [i, 0, 0], [i + 1, n, m])
-        r = ttnn.reshape(sl, [n, m])
-        _safe_dealloc(sl, keep=r)
-        out.append(r)
+        dst = None if out_handles is None else out_handles[i]
+        wrote_direct = False
+        if (
+            dst is not None
+            and dst.dtype == st.dtype
+            and dst.memory_config() == st.memory_config()
+            and n % 32 == 0
+            and m % 32 == 0
+            and tuple(int(d) for d in dst.shape) == (n, m)
+            and tuple(int(d) for d in dst.padded_shape) == (n, m)
+        ):
+            dst_v = ttnn.reshape(dst, [1, n, m])
+            try:
+                same_buf = (dst_v is dst) or (dst_v.buffer_address() == dst.buffer_address())
+            except Exception:
+                same_buf = False
+            if same_buf:
+                ttnn.slice(st, [i, 0, 0], [i + 1, n, m], output_tensor=dst_v)
+                _safe_dealloc(dst_v, keep=dst)
+                out.append(dst)
+                wrote_direct = True
+            else:
+                _safe_dealloc(dst_v, keep=dst)
+        if not wrote_direct:
+            sl = ttnn.slice(st, [i, 0, 0], [i + 1, n, m])
+            r = ttnn.reshape(sl, [n, m])
+            _safe_dealloc(sl, keep=r)
+            out.append(r)
     ttnn.deallocate(st)
     return out
 
@@ -1366,16 +1400,92 @@ class DeviceFolds:
                             break
                 pure_bf16[nid] = ok
 
+        from .device_optim import _concat_dim0_exact_f32, _safe_dealloc
+
+        # Detect fusable 2-D tile-aligned `cat(slice(p, ...), ...)` groups (e.g. 14x TriangleMultiplication
+        # 64-col interleaves: 224 slices + 14 cats -> 2 stacks + 16 slices + 1 cat + 14 direct slices).
+        fused_cat_groups: dict[int, list[tuple[tuple, list[int], list[list[int]], list[tuple[int, int, int]]]]] = {}
+        fused_cat_nids: set[int] = set()
+        fused_slice_nids: set[int] = set()
+        fused_cat_parent_reads: dict[int, list[int]] = {}
+        for lv, level_nids in by_level.items():
+            cand: dict[tuple, list[tuple[int, list[int], list[tuple[int, int, int]]]]] = {}
+            for nid in level_nids:
+                node = self.nodes[nid]
+                if node.op != "cat" or len(node.shape) != 2 or node.attrs["dim"] != 1:
+                    continue
+                if node.shape[0] % 32 != 0 or node.shape[1] % 32 != 0 or len(node.inputs) < 2:
+                    continue
+                ok = True
+                parents: list[int] = []
+                parent_idx: dict[int, int] = {}
+                pattern: list[tuple[int, int, int]] = []
+                parent_shapes: list[tuple[int, ...]] = []
+                for inp in node.inputs:
+                    sn = self.nodes[inp]
+                    if (
+                        sn.op != "slice"
+                        or op_consumers[inp] != 1
+                        or inp in specs_by_nid
+                        or sn.attrs["dim"] != 1
+                        or len(sn.shape) != 2
+                        or sn.attrs["start"] % 32 != 0
+                        or sn.attrs["end"] % 32 != 0
+                    ):
+                        ok = False
+                        break
+                    pid = sn.inputs[0]
+                    if pid not in parent_idx:
+                        parent_idx[pid] = len(parents)
+                        parents.append(pid)
+                        parent_shapes.append(self.nodes[pid].shape)
+                    pattern.append((parent_idx[pid], int(sn.attrs["start"]), int(sn.attrs["end"])))
+                if not ok:
+                    continue
+                key = (node.shape, tuple(parent_shapes), tuple(pattern))
+                cand.setdefault(key, []).append((nid, parents, pattern))
+            for key, items in cand.items():
+                if len(items) < 2:
+                    continue
+                cnids = [it[0] for it in items]
+                plist = [it[1] for it in items]
+                pat = items[0][2]
+                fused_cat_groups.setdefault(lv, []).append((key, cnids, plist, pat))
+                for cnid in cnids:
+                    fused_cat_nids.add(cnid)
+                    preads: list[int] = []
+                    for snid in self.nodes[cnid].inputs:
+                        fused_slice_nids.add(snid)
+                        preads.append(self.nodes[snid].inputs[0])
+                    fused_cat_parent_reads[cnid] = preads
+
         vals: dict[int, object] = {}
         owned_val: set[int] = set()
 
+        def _direct_spec_handle(nid: int, expect_dtype=None):
+            if not in_place or op_consumers[nid] != 0 or nid not in specs_by_nid:
+                return None
+            sp_list = specs_by_nid[nid]
+            if len(sp_list) != 1:
+                return None
+            sp = sp_list[0]
+            if expect_dtype is not None and sp.dtype != expect_dtype:
+                return None
+            if sp.memory_config is not None and sp.handle.memory_config() != sp.memory_config:
+                return None
+            return sp.handle
+
         for lv in sorted(by_level):
-            level_nids = by_level[lv]
+            level_nids = [nid for nid in by_level[lv] if nid not in fused_slice_nids]
             t_groups: dict[tuple, list[int]] = {}
+            v_col_grp: dict[tuple, list[int]] = {}
+            nonaligned_cat_grp: dict[tuple, list[int]] = {}
             mul_nids: list[int] = []
             other_nids: list[int] = []
 
             for nid in level_nids:
+                if nid in fused_cat_nids:
+                    continue
                 node = self.nodes[nid]
                 if node.op == "t" and len(node.shape) == 2:
                     in_shp = self.nodes[node.inputs[0]].shape
@@ -1389,6 +1499,27 @@ class DeviceFolds:
                     elif pure_bf16.get(nid, False):
                         fast_dt = ttnn.bfloat16
                     t_groups.setdefault((in_shp, fast_dt), []).append(nid)
+                elif (
+                    node.op == "view"
+                    and len(node.shape) == 2
+                    and node.shape[1] == 1
+                    and node.shape[0] % 32 == 0
+                    and self.nodes[node.inputs[0]].shape == (node.shape[0],)
+                ):
+                    fast_dt = ttnn.bfloat16 if pure_bf16.get(nid, False) else None
+                    v_col_grp.setdefault((node.shape[0], fast_dt), []).append(nid)
+                elif (
+                    node.op == "cat"
+                    and len(node.shape) == 2
+                    and node.attrs["dim"] == 1
+                    and node.shape[0] % 32 == 0
+                    and len(node.inputs) >= 2
+                    and any(self.nodes[i].shape[1] % 32 != 0 for i in node.inputs)
+                    and len({self.nodes[i].shape for i in node.inputs}) == 1
+                ):
+                    in0_shp = self.nodes[node.inputs[0]].shape
+                    fast_dt = ttnn.bfloat16 if pure_bf16.get(nid, False) else None
+                    nonaligned_cat_grp.setdefault((in0_shp, len(node.inputs), fast_dt), []).append(nid)
                 elif node.op == "mul":
                     mul_nids.append(nid)
                 else:
@@ -1396,10 +1527,96 @@ class DeviceFolds:
 
             for (_in_shp, fast_dt), nids in t_groups.items():
                 xs = [vals[self.nodes[nid].inputs[0]] for nid in nids]
-                outs = _dev_batch_transpose_2d(xs, fast_dtype=fast_dt)
-                for nid, out_t in zip(nids, outs):
+                exp_dt = fast_dt if fast_dt is not None else ttnn.float32
+                ohs = [_direct_spec_handle(nid, exp_dt) for nid in nids]
+                outs = _dev_batch_transpose_2d(xs, fast_dtype=fast_dt, out_handles=ohs)
+                for nid, out_t, oh in zip(nids, outs, ohs):
+                    vals[nid] = out_t
+                    if out_t is not oh:
+                        owned_val.add(nid)
+
+            for (m_dim, fast_dt), nids in v_col_grp.items():
+                if len(nids) < 2:
+                    other_nids.extend(nids)
+                    continue
+                rows = [ttnn.reshape(vals[self.nodes[nid].inputs[0]], [1, m_dim]) for nid in nids]
+                cols = _dev_batch_transpose_2d(rows, fast_dtype=fast_dt)
+                for r, nid in zip(rows, nids):
+                    _safe_dealloc(r, keep=vals[self.nodes[nid].inputs[0]])
+                for nid, out_t in zip(nids, cols):
                     vals[nid] = out_t
                     owned_val.add(nid)
+
+            for (_in0_shp, n_in, fast_dt), nids in nonaligned_cat_grp.items():
+                if len(nids) < 2:
+                    other_nids.extend(nids)
+                    continue
+                flat_in = [vals[inp] for nid in nids for inp in self.nodes[nid].inputs]
+                trans_in = _dev_batch_transpose_2d(flat_in, fast_dtype=fast_dt)
+                catted = []
+                for gi in range(len(nids)):
+                    chunk = trans_in[gi * n_in:(gi + 1) * n_in]
+                    catted.append(_dev_concat_f32(chunk, 0))
+                    for t_i in chunk:
+                        ttnn.deallocate(t_i)
+                exp_dt = fast_dt if fast_dt is not None else ttnn.float32
+                ohs = [_direct_spec_handle(nid, exp_dt) for nid in nids]
+                outs = _dev_batch_transpose_2d(catted, fast_dtype=fast_dt, out_handles=ohs)
+                for c_i in catted:
+                    ttnn.deallocate(c_i)
+                for nid, out_t, oh in zip(nids, outs, ohs):
+                    vals[nid] = out_t
+                    if out_t is not oh:
+                        owned_val.add(nid)
+
+            for (osh, pshapes, _pat_key), cnids, plist, pat in fused_cat_groups.get(lv, ()):
+                k = len(cnids)
+                m, n_out = osh
+                n_parents = len(pshapes)
+                p_stacked = []
+                for pi in range(n_parents):
+                    pm, pn = pshapes[pi]
+                    p_xs = [vals[plist[ci][pi]] for ci in range(k)]
+                    p_views = [ttnn.reshape(x, [1, pm, pn]) for x in p_xs]
+                    p_st = _concat_dim0_exact_f32(p_views)
+                    for v, orig in zip(p_views, p_xs):
+                        _safe_dealloc(v, keep=orig)
+                    p_stacked.append(p_st)
+                pieces = []
+                for p_slot, s0, s1 in pat:
+                    pieces.append(ttnn.slice(p_stacked[p_slot], [0, 0, s0], [k, m, s1]))
+                for p_st in p_stacked:
+                    ttnn.deallocate(p_st)
+                cat_st = ttnn.concat(pieces, dim=2)
+                for pc in pieces:
+                    ttnn.deallocate(pc)
+                for ci, cnid in enumerate(cnids):
+                    dst = _direct_spec_handle(cnid, cat_st.dtype)
+                    wrote_direct = False
+                    if (
+                        dst is not None
+                        and dst.memory_config() == cat_st.memory_config()
+                        and tuple(int(d) for d in dst.shape) == (m, n_out)
+                    ):
+                        dst_v = ttnn.reshape(dst, [1, m, n_out])
+                        try:
+                            same_buf = (dst_v is dst) or (dst_v.buffer_address() == dst.buffer_address())
+                        except Exception:
+                            same_buf = False
+                        if same_buf:
+                            ttnn.slice(cat_st, [ci, 0, 0], [ci + 1, m, n_out], output_tensor=dst_v)
+                            _safe_dealloc(dst_v, keep=dst)
+                            vals[cnid] = dst
+                            wrote_direct = True
+                        else:
+                            _safe_dealloc(dst_v, keep=dst)
+                    if not wrote_direct:
+                        sl = ttnn.slice(cat_st, [ci, 0, 0], [ci + 1, m, n_out])
+                        r = ttnn.reshape(sl, [m, n_out])
+                        _safe_dealloc(sl, keep=r)
+                        vals[cnid] = r
+                        owned_val.add(cnid)
+                ttnn.deallocate(cat_st)
 
             if mul_nids:
                 self._eval_batch_muls(mul_nids, vals)
@@ -1408,19 +1625,37 @@ class DeviceFolds:
 
             for nid in other_nids:
                 node = self.nodes[nid]
+                if node.op == "clone" and in_place and op_consumers[nid] == 0:
+                    vals[nid] = vals[node.inputs[0]]
+                    continue
+                if node.op == "slice" and in_place and op_consumers[nid] == 0:
+                    src = vals[node.inputs[0]]
+                    dst = _direct_spec_handle(nid, src.dtype)
+                    if dst is not None and dst.memory_config() == src.memory_config():
+                        shp = tuple(int(s) for s in src.shape)
+                        rank = len(shp)
+                        d = node.attrs["dim"] if node.attrs["dim"] >= 0 else rank + node.attrs["dim"]
+                        st_i, en_i = int(node.attrs["start"]), int(node.attrs["end"])
+                        if (
+                            rank >= 2
+                            and shp[-1] % 32 == 0
+                            and shp[-2] % 32 == 0
+                            and _is_aligned_for_tile(shp, d, st_i, en_i)
+                        ):
+                            beg = [0] * rank
+                            fin = list(shp)
+                            beg[d] = st_i
+                            fin[d] = en_i
+                            if tuple(int(x) for x in dst.padded_shape) == tuple(fin[k] - beg[k] for k in range(rank)):
+                                ttnn.slice(src, beg, fin, output_tensor=dst)
+                                vals[nid] = dst
+                                continue
                 vals[nid] = self._eval_node(node, vals, dev_masters)
                 if node.op != "leaf":
                     owned_val.add(nid)
 
-            # Release inputs whose remaining consumer count hit 0.
-            for nid in level_nids:
-                for inp in self.nodes[nid].inputs:
-                    rem[inp] -= 1
-                    if rem[inp] == 0 and inp in owned_val:
-                        ttnn.deallocate(vals.pop(inp))
-                        owned_val.discard(inp)
-
-            # Bind output specs produced at this level.
+            # Bind output specs produced at this level before releasing level inputs
+            # (so zero-op clone aliases remain live through spec copy/typecast).
             for nid in level_nids:
                 if nid not in specs_by_nid:
                     continue
@@ -1471,6 +1706,15 @@ class DeviceFolds:
                 if rem[nid] == 0 and nid in owned_val:
                     ttnn.deallocate(vals.pop(nid))
                     owned_val.discard(nid)
+
+            # Release inputs whose remaining consumer count hit 0.
+            for nid in level_nids:
+                inps_to_dec = fused_cat_parent_reads[nid] if nid in fused_cat_nids else self.nodes[nid].inputs
+                for inp in inps_to_dec:
+                    rem[inp] -= 1
+                    if rem[inp] == 0 and inp in owned_val:
+                        ttnn.deallocate(vals.pop(inp))
+                        owned_val.discard(inp)
 
         if not in_place:
             for tb in self._tuple_bindings:
