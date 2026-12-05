@@ -659,8 +659,8 @@ def _run_trimul_bmm_cycle(
         return bw
 
     out_t = ag._tape(out_v, [gp_t], make, reads=(0,))
-    if out_t.node is not None:
-        out_t.node._trimul_cycle_compact = _compact_ab
+    if out_t.node is not None and out_t.node.fn is not None:
+        out_t.node.fn._trimul_cycle_compact = _compact_ab
     return out_t, False
 
 
