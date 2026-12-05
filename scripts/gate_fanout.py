@@ -1920,6 +1920,7 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
     run, _, tag = Path(rdir).parts[-3:]     # <root>/out-<sha12>/<run>/<arch>/<leg>
     name = f"{pool.get('prio', 5)}-{pool.get('row', 'gate')}-{run}-{tag}"
     job, q = f"{pool['queue']}/{name}.sh", shlex.quote
+    running_dir = str(Path(pool["queue"]).parent / "running")
     # The boot id goes too: a leg re-queued after a reboot reuses rdir, and the last run's boot
     # file read as "started under another boot" at once (rel-5e250928a, 10-16 11:01Z: nine WH legs
     # FAILed in seconds and left their jobs queued for the pool to run with nobody waiting).
@@ -1957,18 +1958,29 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
         # The job writes its boot id with `cat > boot`, which leaves the file empty for a moment; a bare `cat` of it
         # then prints no line at all, the idle count read as the boot id and the leg FAILed as rebooted
         # (rel-8812d72f2, rel-eb6700ab1 pytest: the recalled-chip test). Every field prints its own line.
+        # A chip recall that escalates to SIGKILL (`137 recall` in pool `running/*-<name>.sh.end`) kills the wrapper
+        # before it can write `rdir/rc`, and `# requeue: no` keeps it out of `queue/` (rel-2887809f9, 12-05:
+        # WH capacity:opendde sat 2+ h waiting on `leg.budget + 900`). Read the newest matching `.end` >= `boot`.
         rc_f = f"{q(rdir)}/rc"
+        boot_f = f"{q(rdir)}/boot"
         try:
-            r = host.ssh(f"cat {BOOT_ID}; echo \"$(cat {q(rdir)}/boot 2>/dev/null)\"; "
+            r = host.ssh(f"cat {BOOT_ID}; echo \"$(cat {boot_f} 2>/dev/null)\"; "
                          f"[ -e {q(job)} ] && echo 0 || echo $(( $(date +%s) - $(stat -c %Y {q(rdir)}/leg.log 2>/dev/null || date +%s) )); "
-                         f"[ -s {rc_f} ] && sleep {REQUEUE_GRACE_S} && "
-                         f"if [ -e {q(job)} ] && ! [ {rc_f} -nt {q(job)} ]; then rm -f {rc_f}; echo {REQUEUED}; else cat {rc_f}; fi",
+                         f"if [ -s {rc_f} ]; then sleep {REQUEUE_GRACE_S}; "
+                         f"if [ -e {q(job)} ] && ! [ {rc_f} -nt {q(job)} ]; then rm -f {rc_f}; echo {REQUEUED}; else cat {rc_f}; fi; "
+                         f"else echo; fi; "
+                         f"if [ ! -e {q(job)} ] && [ ! -s {rc_f} ] && [ -s {boot_f} ]; then "
+                         f"lat=$(ls -t {q(running_dir)}/*-{q(name)}.sh 2>/dev/null | head -n 1); "
+                         f"if [ -n \"$lat\" ] && [ -s \"$lat.end\" ] && ! [ {boot_f} -nt \"$lat.end\" ]; then "
+                         f"sleep {REQUEUE_GRACE_S}; "
+                         f"[ ! -e {q(job)} ] && [ ! -s {rc_f} ] && head -n 1 \"$lat.end\"; "
+                         f"fi; fi",
                          capture_output=True, timeout=120)
         except subprocess.TimeoutExpired:
             continue        # a busy sshd; the job runs on regardless, ask again
         if r.returncode == 255:
             continue        # the connection, not the job
-        boot, started, idle, rc = (r.stdout.split("\n") + ["", "", ""])[:4]
+        boot, started, idle, rc, ended = (r.stdout.split("\n") + ["", "", "", "", ""])[:5]
         if rc.strip() == REQUEUED:
             f.write(f"# {REQUEUED}: {host.name} recalled the chip under this attempt; waiting for the rerun\n")
             f.flush()
@@ -1980,6 +1992,14 @@ def run_in_pool(host: Host, card, leg: Leg, rdir: str, f) -> int:
             QUEUED.pop(job, None)
             RUNNING.pop(rdir, None)
             f.write(f"# {host.name} {REBOOTED} (boot id changed) and the leg left no exit code\n")
+            return 1
+        if ended.strip():
+            QUEUED.pop(job, None)
+            RUNNING.pop(rdir, None)
+            if "recall" in ended.lower():
+                f.write(f"# {GIVEN_BACK} (pool .end: {ended.strip()}, no rc)\n")
+            else:
+                f.write(f"# the job {VANISHED}: pool .end says {ended.strip()} with no exit code\n")
             return 1
         if int(idle or 0) > leg.budget + 900:
             QUEUED.pop(job, None)

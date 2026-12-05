@@ -151,6 +151,7 @@ def _build(x, g, gamma, out, eps, device, parts=None, *, center: bool = True, do
     p2 = 1 << (K.bit_length() - 1)  # largest power of two <= K: 1/p2 is exact in bf16
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / p2))[0] >> 16
     mean_fix = 0 if p2 == K else struct.unpack("<I", struct.pack("<f", p2 / K))[0]
+    p2_bits = struct.unpack("<I", struct.pack("<f", float(p2)))[0]
     scaler = (inv << 16) | inv
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
 
@@ -174,9 +175,13 @@ def _build(x, g, gamma, out, eps, device, parts=None, *, center: bool = True, do
                     first += per
                     core += 1
     assert first == rows, (first, rows)
-    assert not do_w or int(parts[0].shape[0]) == core * _TILE, (parts[0].shape, core)
+    assert not do_w or int(parts[0].shape[0]) == core, (parts[0].shape, core)
 
     cfg = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True)
+    if do_w:
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[CB_ACC_GN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_lnbw.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
@@ -190,7 +195,7 @@ def _build(x, g, gamma, out, eps, device, parts=None, *, center: bool = True, do
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_lnbw.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=grid,
-        compile_time_args=[0, Wt, do_gamma, do_w, mean_fix, do_center, do_b], runtime_args=cr, config=cfg)
+        compile_time_args=[0, Wt, do_gamma, do_w, mean_fix, do_center, do_b, p2_bits], runtime_args=cr, config=cfg)
     return {"kernels": [reader, writer, compute], "cbs": cbs, "cores": core}
 
 
@@ -234,9 +239,9 @@ def layer_norm_bw_weights(x, g, gamma, eps, config, *, center: bool = True, do_b
         do_beta = center
     out_dtype = ttnn.float32 if g.dtype == ttnn.float32 else ttnn.bfloat16
     out = ttnn.allocate_tensor_on_device(x.shape, out_dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
-    n = _cores(x, device) * _TILE
+    n_cores = _cores(x, device)
     nparts = 2 if do_beta else 1
-    parts = [ttnn.allocate_tensor_on_device(ttnn.Shape([n, K]), ttnn.float32, ttnn.TILE_LAYOUT, device,
+    parts = [ttnn.allocate_tensor_on_device(ttnn.Shape([n_cores, 1, K]), ttnn.float32, ttnn.TILE_LAYOUT, device,
                                             ttnn.DRAM_MEMORY_CONFIG) for _ in range(nparts)]
     key = ("w", bool(center), bool(do_beta), device.id(), tuple(int(d) for d in x.padded_shape), x.dtype, g.dtype,
            None if gamma is None else gamma.dtype, float(eps), x.memory_config().buffer_type,
@@ -255,8 +260,13 @@ def layer_norm_bw_weights(x, g, gamma, eps, config, *, center: bool = True, do_b
     ins = [x, g] + ([gamma] if gamma is not None else [])
     ttnn.generic_op(ins + [out] + parts, pd)  # returns the LAST io tensor (a partial), not dx
     dx = out
+    from . import lead_sum as _ls
     red = []
     for t in parts:
-        red.append(ttnn.sum(t, dim=0, keepdim=True, compute_kernel_config=config))
-        ttnn.deallocate(t)
+        if n_cores == 1:
+            red.append(ttnn.reshape(t, [1, K]))
+        else:
+            s = _ls.lead_sum(t)
+            ttnn.deallocate(t)
+            red.append(ttnn.reshape(s, [1, K]))
     return dx, red[0], (red[1] if do_beta else None)
