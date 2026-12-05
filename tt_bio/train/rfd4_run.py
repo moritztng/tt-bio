@@ -460,6 +460,44 @@ def _device_cand_init_repr(glue, bt, master: dict, mk, dev):
     return s0_dev
 
 
+def _parse_grad_checkpoint(val: str | int | bool | None) -> bool | int | str | None:
+    """Parse ``--grad-checkpoint`` into ``Trunk.grad_checkpoint`` (None/bool/'pair'/int >= 0)."""
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val < 0:
+            raise SystemExit(f"--grad-checkpoint integer must be >= 0 (got {val})")
+        return val
+    s = str(val).strip().lower()
+    if s == "auto":
+        return None
+    if s == "on":
+        return True
+    if s == "off":
+        return False
+    if s == "pair":
+        return "pair"
+    if s.startswith("pair:"):
+        try:
+            k = int(s.split(":", 1)[1])
+        except ValueError as exc:
+            raise SystemExit(
+                f"--grad-checkpoint 'pair:K' requires non-negative integer K (got {val!r})"
+            ) from exc
+        if k < 0:
+            raise SystemExit(f"--grad-checkpoint 'pair:K' integer must be >= 0 (got {k})")
+        return f"pair:{k}"
+    try:
+        k = int(s)
+    except ValueError as exc:
+        raise SystemExit(
+            f"--grad-checkpoint must be 'auto', 'on', 'off', 'pair', or a non-negative integer (got {val!r})"
+        ) from exc
+    if k < 0:
+        raise SystemExit(f"--grad-checkpoint integer must be >= 0 (got {k})")
+    return k
+
+
 def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder=None,
          init_state=None, init_config=None):
     """``on_step(row)`` is called with each step's row, the same dict that is printed. Tier 0
@@ -620,8 +658,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="accumulate gradients over M consecutive batches on 1 chip or --mesh before stepping")
     ap.add_argument("--micro-bs", type=int, default=1,
                     help="number of K=1 examples packed per chip in each SPMD micro-step (default: 1)")
-    ap.add_argument("--grad-checkpoint", choices=("auto", "on", "off"), default="auto",
-                    help="per-group trunk activation checkpointing (auto: enabled when --micro-bs > 1)")
+    ap.add_argument("--grad-checkpoint", default="auto",
+                    help="per-group trunk activation checkpointing: auto (all groups when --micro-bs > 1), "
+                         "on (all groups), off/0 (disabled), pair / pair:K (checkpoint first K bias groups "
+                         "fully and only PairUpdate+biases in remaining groups, keeping TrunkBlocks live), "
+                         "or integer K (checkpoint first K bias groups)")
+    ap.add_argument("--trace-hole-mib", type=int, default=0,
+                    help="SPMDMeshTracer fenced TraceScratch DRAM hole size in MiB/bank (0 = auto: "
+                         "1728 for --micro-bs >= 4, 1600 otherwise)")
     ap.add_argument("--host-ring", default="",
                     help="multi-Galaxy TCP ring endpoints: 'host0:port0,host1:port1,...' (use with --host-rank)")
     ap.add_argument("--host-rank", type=int, default=-1,
@@ -670,6 +714,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         raise SystemExit("--serial-accum > 1 requires --resident")
     if a.micro_bs < 1:
         raise SystemExit("--micro-bs must be >= 1")
+    _grad_ckpt = _parse_grad_checkpoint(a.grad_checkpoint)
     if a.micro_bs > 1:
         if spmd_mesh_shape is None:
             raise SystemExit("--micro-bs > 1 requires --mesh")
@@ -2578,7 +2623,6 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 if gp.requires_grad:
                     state_res[f"glue.{gn}"] = gp.detach()
         dfolds = DeviceFolds(state_res, dev)
-        _grad_ckpt = True if a.grad_checkpoint == "on" else (False if a.grad_checkpoint == "off" else None)
         with dfolds.recording(device_pack=pack) as sd:
             trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on", **_trunk_prec_kw)
             trunk.grad_checkpoint = _grad_ckpt
@@ -2701,8 +2745,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         )
         if use_spmd_trace:
             from tt_bio.train.spmd_trace import SPMDMeshTracer
-            _hole_mb = 1850 if int(a.micro_bs) >= 4 else 1600
-            spmd_tracer = SPMDMeshTracer(dev, enabled=True, hole_per_bank=_hole_mb << 20)
+            _hole_mib = int(getattr(a, "trace_hole_mib", 0) or 0)
+            if _hole_mib <= 0:
+                _hole_mib = 1850 if int(a.micro_bs) >= 4 else 1600
+            spmd_tracer = SPMDMeshTracer(dev, enabled=True, hole_per_bank=_hole_mib << 20)
             if dev_win_glue is not None:
                 dev_win_glue.tracer = spmd_tracer
             refold_dev_hook = make_rfd4_refold_hook(
@@ -3594,6 +3640,7 @@ def train_rfd4(
     mesh: str | None = None,
     serial_accum: int = 1,
     micro_bs: int = 1,
+    grad_checkpoint: str | int | None = None,
     conditioning=None,
     ae_encoder=None,
     ae_backend: str = "auto",
@@ -3643,6 +3690,8 @@ def train_rfd4(
         argv += ["--serial-accum", str(int(serial_accum))]
     if micro_bs and int(micro_bs) > 1:
         argv += ["--micro-bs", str(int(micro_bs))]
+    if grad_checkpoint is not None:
+        argv += ["--grad-checkpoint", str(grad_checkpoint)]
     if depth_override:
         argv += ["--depth-override", str(int(depth_override))]
     if metrics_jsonl:
