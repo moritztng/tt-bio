@@ -619,8 +619,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="Newton-Schulz precision mode for DeviceOptimizer under --resident")
     ap.add_argument("--train-fidelity", choices=("hifi4", "hifi2", "lofi"), default="hifi4",
                     help="MathFidelity for non-fp32 trunk forward and backward matmuls (keeps attn_fp32/LN/softmax at HiFi4)")
-    ap.add_argument("--train-bfp8", choices=("none", "mlp", "trunk"), default="none",
-                    help="selective bfloat8_b weight storage for trunk linears (fp32 masters/grads/opt states unchanged)")
+    ap.add_argument("--train-bfp8", choices=("none", "mlp", "trunk", "mlp_act", "trunk_act"), default="none",
+                    help="selective bfloat8_b weight/activation storage for trunk linears (fp32 masters/grads/opt states unchanged)")
     ap.add_argument("--ccl-num-links", type=int, default=2,
                     help="Ethernet links per axis for intra-Galaxy CCL collectives under --mesh (default: 2)")
     ap.add_argument("--ema-decay", type=float, default=0.999,
