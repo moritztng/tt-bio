@@ -247,20 +247,24 @@ class AdaptiveScale(Module):
         self.w = self.torch_to_tt("to_adaln_zero_gamma.0.weight", dtype=self.dtype)
         self.b = self.torch_to_tt("to_adaln_zero_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
 
-    def __call__(self, x, cond, mask):
-        if GATE_FUSE_TAPED and ops.taping():
-            g_pre = self._lin(cond, self.w, bias=self.b, dtype=self.dtype,
-                              compute_kernel_config=self.mm_ckc)
-            prod = _mul_sigmoid(x, g_pre)
-            ttnn.deallocate(g_pre)
-        else:
-            gamma = self._lin(cond, self.w, bias=self.b, dtype=self.dtype, activation="sigmoid",
-                              compute_kernel_config=self.mm_ckc)
-            prod = ttnn.multiply(x, gamma)
-            ttnn.deallocate(gamma)
+    def __call__(self, x, cond, mask, *, residual=None, res_dtype=None, low_dtype=None):
+        use_sig = GATE_FUSE_TAPED and ops.taping()
+        g = self._lin(cond, self.w, bias=self.b, dtype=self.dtype,
+                      activation=None if use_sig else "sigmoid",
+                      compute_kernel_config=self.mm_ckc)
+        from . import gate_res_fused as _GR
+        fused = _GR.gate_res(residual, x, g, mask=mask, use_sigmoid=use_sig,
+                             res_dtype=res_dtype, low_dtype=low_dtype)
+        if fused is not None:
+            ttnn.deallocate(g)
+            return fused
+        prod = _mul_sigmoid(x, g) if use_sig else ttnn.multiply(x, g)
+        ttnn.deallocate(g)
         out = _mul_mask(prod, mask)
         if out is not prod:
             ttnn.deallocate(prod)
+        if residual is not None:
+            return _residual(residual, out, res_dtype, low=low_dtype)
         return out
 
 
@@ -327,11 +331,11 @@ class TransitionADALN(Module):
         self.transition = Transition(self.scope("transition"), ckc, dtype=self.dtype, mm_ckc=mm_ckc, bfp8=bfp8)
         self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
 
-    def __call__(self, x, cond, mask, cn=None):
+    def __call__(self, x, cond, mask, cn=None, *, residual=None, res_dtype=None, low_dtype=None):
         h = self.adaln(x, cond, mask, cn)
         t = self.transition(h)
         ttnn.deallocate(h)
-        out = self.scale_output(t, cond, mask)
+        out = self.scale_output(t, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype)
         ttnn.deallocate(t)
         return out
 
@@ -502,12 +506,13 @@ class AttnADALN(Module):
                                      mm_ckc=mm_ckc, bfp8=bfp8)
         self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
 
-    def __call__(self, x, z, cond, mask, pair_bias_mask, cn=None, bias=None):
+    def __call__(self, x, z, cond, mask, pair_bias_mask, cn=None, bias=None,
+                 *, residual=None, res_dtype=None, low_dtype=None):
         """`cn` and `bias` are the trunk's per-pass shares (see `TrunkBlock`)."""
         h = self.adaln(x, cond, mask, cn)
         a = self.mha(h, z, pair_bias_mask, bias)
         ttnn.deallocate(h)
-        out = self.scale_output(a, cond, mask)
+        out = self.scale_output(a, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype)
         ttnn.deallocate(a)
         return out
 
@@ -535,16 +540,14 @@ class TrunkBlock(Module):
         made it (consumed here); with `carry` the block returns `(x, its dtype copy)` for the next one.
         Does not free `x`."""
         given, h = x, _as(x, self.dtype) if low is None else low
-        subs = (lambda h: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias),
-                lambda h: self.transition(h, cond, mask, cn))
+        subs = (lambda h, **kw: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias, **kw),
+                lambda h, **kw: self.transition(h, cond, mask, cn, **kw))
         for k, sub in enumerate(subs):
-            u = sub(h)
+            want_low = self.dtype if (k + 1 < len(subs) or carry) else None
+            res = sub(h, residual=x, res_dtype=self.residual_dtype, low_dtype=want_low)
             if h is not x:
                 ttnn.deallocate(h)
-            if k + 1 < len(subs) or carry:
-                x_new, h = _residual(x, u, self.residual_dtype, low=self.dtype)
-            else:
-                x_new = _residual(x, u, self.residual_dtype)
+            x_new, h = res if want_low is not None else (res, h)
             if x is not given:
                 ttnn.deallocate(x)
             x = x_new
