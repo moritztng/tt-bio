@@ -40,6 +40,7 @@ def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
 def test_cpu_default_flags_and_kernel_files():
     assert isinstance(TBF.MRES_FUSED, bool)
     assert isinstance(TBF.GB_FUSED, bool)
+    assert isinstance(TBF.SEQ_MM_FUSED, bool)
     assert isinstance(TBF.OPM_FUSED, bool)
     assert isinstance(TBF.ADALN_PACKED_FUSED, bool)
 
@@ -197,7 +198,7 @@ def _up(t, dev, dtype):
 def _dram_bytes(dev) -> int:
     ttnn = TBF.ttnn
     if hasattr(dev, "get_memory_view"):
-        return int(_dram_bytes(dev))
+        return int(dev.get_memory_view(ttnn.BufferType.DRAM).total_bytes_allocated_per_bank)
     if hasattr(dev, "get_devices"):
         return int(dev.get_devices()[0].get_memory_view(ttnn.BufferType.DRAM).total_bytes_allocated_per_bank)
     return 0
@@ -405,4 +406,63 @@ def test_device_opm_and_adaln_packed_standalone_parity():
     assert _cos(TT.download(db_a), b64.grad) > 0.9999
 
     for t in (txij, tm, tg, out, dxij, tx, tgb, tgbias, tgy, ya, dx_a, dgb_a, db_a):
+        ttnn.deallocate(t)
+
+
+@pytest.mark.device
+def test_device_seq_linear_taped_parity_and_zero_leak():
+    dev = _get_device()
+    ttnn = TBF.ttnn
+    from tt_bio import autograd as ag, ops, tenstorrent as TT
+
+    torch.manual_seed(3)
+    B, N, K, C = 4, 256, 768, 768
+    x = torch.randn(B, N, K, dtype=torch.bfloat16)
+    w = (torch.randn(K, C, dtype=torch.float32) * (1.0 / math.sqrt(K))).to(torch.bfloat16)
+    b = torch.randn(C, dtype=torch.bfloat16)
+    gy = torch.randn(B, N, C, dtype=torch.bfloat16)
+
+    x64 = x.double().detach().requires_grad_(True)
+    w64 = w.double().detach().requires_grad_(True)
+    b64 = b.double().detach().requires_grad_(True)
+    y_ref = x64 @ w64 + b64
+    (y_ref * gy.double()).sum().backward()
+
+    tx_v = _up(x, dev, dtype=ttnn.bfloat16)
+    tw_v = _up(w, dev, dtype=ttnn.bfloat16)
+    tb_v = _up(b, dev, dtype=ttnn.bfloat16)
+    tgy_v = _up(gy, dev, dtype=ttnn.bfloat16)
+
+    with ops.tape():
+        tx = ag.Tensor(tx_v, requires_grad=True)
+        tw = ag.Tensor(tw_v, requires_grad=True)
+        tb = ag.Tensor(tb_v, requires_grad=True)
+        y = TBF.seq_linear(tx, tw, bias=tb, dtype=ttnn.bfloat16)
+        assert y is not None
+        y_h = TT.download(y.value)
+        ag.backward(y, tgy_v)
+        dx_h = TT.download(tx.grad)
+        dw_h = TT.download(tw.grad)
+        db_h = TT.download(tb.grad)
+
+    assert _cos(y_h, y_ref) > 0.9999
+    assert _cos(dx_h, x64.grad) > 0.9999
+    assert _cos(dw_h, w64.grad) > 0.9999
+    assert _cos(db_h, b64.grad) > 0.99999
+    assert not torch.isnan(dx_h).any()
+    assert not torch.isnan(dw_h).any()
+    assert not torch.isnan(db_h).any()
+
+    # Steady-state 15-iter flat DRAM check (untaped fwd + taped fwd/bwd)
+    ttnn.synchronize_device(dev)
+    dram0 = _dram_bytes(dev)
+    for _ in range(15):
+        o = TBF.seq_linear(tx_v, tw_v, bias=tb_v, dtype=ttnn.bfloat16)
+        assert o is not None
+        ttnn.deallocate(o)
+    ttnn.synchronize_device(dev)
+    dram1 = _dram_bytes(dev)
+    assert dram1 == dram0, f"DRAM leak: {dram1 - dram0} B/bank"
+
+    for t in (tx_v, tw_v, tb_v, tgy_v):
         ttnn.deallocate(t)

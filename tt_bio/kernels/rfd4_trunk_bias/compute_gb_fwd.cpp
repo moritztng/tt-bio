@@ -73,10 +73,8 @@ void kernel_main() {
         for (uint32_t g = 0; g < 32 / ROWS; ++g) {
             cb_wait_front(cb_z, ROWS * KT);
 
-            // 1. Squares sq = z^2
-            reconfig_data_format(cb_z, cb_z);
+            // 1. Squares sq = z^2 (all CBs are bf16 — no format reconfigs needed)
             mul_tiles_init(cb_z, cb_z);
-            pack_reconfig_data_format(cb_sq);
             cb_reserve_back(cb_sq, ROWS * KT);
             for (uint32_t t0 = 0; t0 < ROWS * KT; t0 += 4) {
                 const uint32_t m = (ROWS * KT - t0 < 4) ? (ROWS * KT - t0) : 4;
@@ -96,14 +94,12 @@ void kernel_main() {
 
             // 2. P = W^T @ z^T in DST 0..1, S = ONES @ sq^T in DST 2..3
             tile_regs_acquire();
-            reconfig_data_format(cb_z, cb_wt);
             mm_init_short(cb_wt, cb_z, 1);
             for (uint32_t t = 0; t < ROWS; ++t) {
                 for (uint32_t c = 0; c < KT; ++c) {
                     matmul_tiles(cb_wt, cb_z, c, t * KT + c, t);
                 }
             }
-            reconfig_data_format(cb_sq, cb_one);
             mm_init_short(cb_one, cb_sq, 1);
             for (uint32_t t = 0; t < ROWS; ++t) {
                 for (uint32_t c = 0; c < KT; ++c) {

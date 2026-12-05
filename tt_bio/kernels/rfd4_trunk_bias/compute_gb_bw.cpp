@@ -254,31 +254,41 @@ void kernel_main() {
         cb_pop_front(cb_r2c, 1);
         cb_push_back(cb_beta, 1);
 
-        // --- 4. dzb[:, c] = rne_bf16((GR @ W^T)[:, c] - beta * Z[:, c]) ---
+        // --- 4. dzb[:, c] = rne_bf16((GR @ W^T)[:, c] - beta * Z[:, c]) (2 tiles per acquire) ---
         cb_wait_front(cb_beta, 1);
         cb_reserve_back(cb_dz, KT);
-        for (uint32_t c = 0; c < KT; ++c) {
+        for (uint32_t c = 0; c < KT; ) {
+            const uint32_t m = (KT - c >= 2) ? 2 : 1;
             tile_regs_acquire();
             reconfig_data_format(cb_wt, cb_gr);
             mm_init_short(cb_gr, cb_wt, 0);
-            matmul_tiles(cb_gr, cb_wt, 0, c, 0);  // DST 0 = (GR @ W^T)[:, c]
-            reconfig_data_format_srca(cb_z);
-            copy_tile_to_dst_init_short(cb_z);
-            copy_tile(cb_z, c, 1);                // DST 1 = Z[:, c]
+            for (uint32_t k = 0; k < m; ++k) {
+                matmul_tiles(cb_gr, cb_wt, 0, c + k, k);  // DST k = (GR @ W^T)[:, c+k]
+            }
             reconfig_data_format_srca(cb_beta);
             copy_tile_to_dst_init_short(cb_beta);
-            copy_tile(cb_beta, 0, 2);             // DST 2 = beta
-            mul_binary_tile_init();
-            mul_binary_tile(1, 2, 1);             // DST 1 = beta * Z[:, c]
-            sub_binary_tile_init();
-            sub_binary_tile(0, 1, 0);             // DST 0 = dzb[:, c]
+            copy_tile(cb_beta, 0, 2);                     // DST 2 = beta (shared across 2 tiles)
+            reconfig_data_format_srca(cb_z);
+            for (uint32_t k = 0; k < m; ++k) {
+                copy_tile_to_dst_init_short(cb_z);
+                copy_tile(cb_z, c + k, 3);                // DST 3 = Z[:, c+k]
+                mul_binary_tile_init();
+                mul_binary_tile(3, 2, 3);                 // DST 3 = beta * Z[:, c+k]
+                sub_binary_tile_init();
+                sub_binary_tile(k, 3, k);                 // DST k = dzb[:, c+k]
+            }
             rne_bf16_init();
-            rne_bf16_dst(0);
+            for (uint32_t k = 0; k < m; ++k) {
+                rne_bf16_dst(k);
+            }
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_dz);
-            pack_tile(0, cb_dz);
+            for (uint32_t k = 0; k < m; ++k) {
+                pack_tile(k, cb_dz);
+            }
             tile_regs_release();
+            c += m;
         }
         cb_pop_front(cb_beta, 1);
         cb_push_back(cb_dz, KT);
