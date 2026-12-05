@@ -58,15 +58,19 @@ void kernel_main() {
     for (uint32_t r = 0; r < num_rows; ++r) {
         const uint32_t page = (first_row + r) * Wt;
         cb_reserve_back(cb_x, Wt);
-        cb_reserve_back(cb_g, Wt);
         uint32_t wx = get_write_ptr(cb_x);
-        uint32_t wg = get_write_ptr(cb_g);
-        for (uint32_t j = 0; j < Wt; ++j, wx += tx, wg += tg) {
+        for (uint32_t j = 0; j < Wt; ++j, wx += tx) {
             noc_async_read_page(page + j, sx, wx);
-            noc_async_read_page(page + j, sg, wg);
         }
         noc_async_read_barrier();
         cb_push_back(cb_x, Wt);
+
+        cb_reserve_back(cb_g, Wt);
+        uint32_t wg = get_write_ptr(cb_g);
+        for (uint32_t j = 0; j < Wt; ++j, wg += tg) {
+            noc_async_read_page(page + j, sg, wg);
+        }
+        noc_async_read_barrier();
         cb_push_back(cb_g, Wt);
     }
 }
