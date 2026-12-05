@@ -51,28 +51,33 @@ void kernel_main() {
                             : 0;
         *valid_ptr = 1;
         const uint32_t xfer_bytes = dim_len * KB * tile_bytes;
+        const uint32_t kk_shift = dim_start % KB;
 
         for (uint32_t c = 0; c < N_CHUNKS; ++c) {
             cb_reserve_back(cb_id, SLOT_TILES);
             const uint32_t l1_base = get_write_ptr(cb_id);
             const uint32_t k0 = c * KB;
-            uint32_t dst = l1_base;
             if constexpr (SWAP_MN == 0) {
-                // X chunk: [pm, KB] in [m * KB + kk] order for transpose_wh -> matmul_block.
-                for (uint32_t m = 0; m < dim_len; ++m) {
-                    const uint32_t col = dim_start + m;
-                    for (uint32_t kk = 0; kk < KB; ++kk) {
-                        noc_async_read_tile((k0 + kk) * WIDTH_T + col, s_src, dst);
-                        dst += tile_bytes;
+                // X chunk: [pm, KB] in [m * KB + kk] order; iterate kk outer / m inner
+                // so consecutive reads step across columns (+1 tile = distinct GDDR6 banks).
+                for (uint32_t ki = 0; ki < KB; ++ki) {
+                    const uint32_t kk = (ki + kk_shift < KB) ? (ki + kk_shift) : (ki + kk_shift - KB);
+                    const uint32_t row_off = (k0 + kk) * WIDTH_T + dim_start;
+                    uint32_t dst = l1_base + kk * tile_bytes;
+                    const uint32_t dst_stride = KB * tile_bytes;
+                    for (uint32_t m = 0; m < dim_len; ++m, dst += dst_stride) {
+                        noc_async_read_tile(row_off + m, s_src, dst);
                     }
                 }
             } else {
-                // G chunk: [KB, pn] in [kk * pn + n] order (contiguous row-major DRAM tiles).
-                for (uint32_t kk = 0; kk < KB; ++kk) {
+                // G chunk: [KB, pn] in [kk * pn + n] order, bank-staggered across senders.
+                const uint32_t row_bytes = dim_len * tile_bytes;
+                for (uint32_t ki = 0; ki < KB; ++ki) {
+                    const uint32_t kk = (ki + kk_shift < KB) ? (ki + kk_shift) : (ki + kk_shift - KB);
                     const uint32_t row_off = (k0 + kk) * WIDTH_T + dim_start;
-                    for (uint32_t n = 0; n < dim_len; ++n) {
+                    uint32_t dst = l1_base + kk * row_bytes;
+                    for (uint32_t n = 0; n < dim_len; ++n, dst += tile_bytes) {
                         noc_async_read_tile(row_off + n, s_src, dst);
-                        dst += tile_bytes;
                     }
                 }
             }
@@ -81,7 +86,6 @@ void kernel_main() {
                 noc_semaphore_wait(ready_ptr, NUM_DESTS);
                 noc_semaphore_set(ready_ptr, 0);
                 noc_async_write_multicast(l1_base, mcast_base | l1_base, xfer_bytes, NUM_DESTS, true);
-                noc_async_writes_flushed();
                 noc_semaphore_set_multicast(sem_valid_addr, mcast_base | sem_valid_addr, NUM_DESTS);
                 noc_async_writes_flushed();
             }

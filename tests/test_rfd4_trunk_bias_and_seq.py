@@ -159,6 +159,7 @@ def test_cpu_eligibility_guards_reject_invalid_shapes_and_layouts(monkeypatch):
     assert not TBF.can_fuse_gb_fwd(zb, _mk((384, 36)), 18, 2, None)
     assert not TBF.can_fuse_gb_fwd(zb, w, 12, 2, _mk((4, 2, 256, 256)))
     assert TBF.can_fuse_gb_bw(zb, w, g0, g1, split_r=8)
+    assert TBF.can_fuse_gb_bw(zb, w, g0, g1, split_r=16)
     assert not TBF.can_fuse_gb_bw(zb, w, g0, g1, split_r=3)
 
     # OPM guards

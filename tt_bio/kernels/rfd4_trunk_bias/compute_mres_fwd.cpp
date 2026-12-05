@@ -2,15 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// masked_residual_dual forward compute:
+// masked_residual_dual forward compute (v2):
 //   y  = x + u * col0(mask)   (exact fp32 DEST)
 //   lo = rne_bf16(y)          (when DUAL=1)
-// When DUAL=0 and Y_BF16=1, y is RNE-rounded to bf16.
+// CH2 batched acquire (2 tiles/acquire) halves acquire + format-reconfig overhead and
+// uses copy_dest_values<Float32> instead of redundant add_binary_tile for DUAL=1.
 #include <cstdint>
 
 #include "api/compute/bcast.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/copy_dest_values.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/tile_move_copy.h"
@@ -33,6 +35,10 @@ void kernel_main() {
     constexpr uint32_t cb_lo = 17;
 
     binary_op_init_common(cb_u, cb_m, cb_y);
+    if constexpr (!DUAL && Y_BF16) {
+        // All CBs are bf16: configure packer once outside the loop.
+        pack_reconfig_data_format(cb_y);
+    }
 
     for (uint32_t r = 0; r < nrows; ++r) {
         cb_wait_front(cb_m, 1);
@@ -44,27 +50,43 @@ void kernel_main() {
                 cb_reserve_back(cb_lo, GRAN);
             }
 
-            for (uint32_t k = 0; k < GRAN; ++k) {
+            for (uint32_t k = 0; k < GRAN; ) {
+                const uint32_t n = (k + 2 <= GRAN) ? 2 : 1;
                 tile_regs_acquire();
-                reconfig_data_format_srca(cb_x);
+                if constexpr (DUAL || !Y_BF16) {
+                    reconfig_data_format_srca(cb_x);
+                }
                 copy_tile_to_dst_init_short(cb_x);
-                copy_tile(cb_x, k, 0);  // DST 0 = x (exact fp32)
+                for (uint32_t j = 0; j < n; ++j) {
+                    copy_tile(cb_x, k + j, j);  // DST 0..n-1 = x (exact fp32)
+                }
 
-                reconfig_data_format(cb_u, cb_m);
+                if constexpr (DUAL || !Y_BF16) {
+                    reconfig_data_format(cb_u, cb_m);
+                }
                 mul_bcast_cols_init_short(cb_u, cb_m);
-                mul_tiles_bcast_cols(cb_u, cb_m, k, 0, 1);  // DST 1 = u * mask
+                for (uint32_t j = 0; j < n; ++j) {
+                    mul_tiles_bcast_cols(cb_u, cb_m, k + j, 0, 2 + j);  // DST 2..2+n-1 = u * mask
+                }
 
                 add_binary_tile_init();
+                for (uint32_t j = 0; j < n; ++j) {
+                    add_binary_tile(j, 2 + j, j);  // DST 0..n-1 = y (exact fp32)
+                }
+
                 if constexpr (DUAL) {
-                    add_binary_tile(0, 1, 2);  // DST 2 = y (exact fp32)
-                    add_binary_tile(0, 1, 0);  // DST 0 = y -> RNE bf16
+                    copy_dest_values_init();
+                    for (uint32_t j = 0; j < n; ++j) {
+                        copy_dest_values<DataFormat::Float32>(j, 2 + j);  // DST 2..2+n-1 = y copy
+                    }
                     rne_bf16_init();
-                    rne_bf16_dst(0);
-                } else {
-                    add_binary_tile(0, 1, 0);  // DST 0 = y
-                    if constexpr (Y_BF16) {
-                        rne_bf16_init();
-                        rne_bf16_dst(0);
+                    for (uint32_t j = 0; j < n; ++j) {
+                        rne_bf16_dst(2 + j);
+                    }
+                } else if constexpr (Y_BF16) {
+                    rne_bf16_init();
+                    for (uint32_t j = 0; j < n; ++j) {
+                        rne_bf16_dst(j);
                     }
                 }
                 tile_regs_commit();
@@ -72,14 +94,23 @@ void kernel_main() {
                 tile_regs_wait();
                 if constexpr (DUAL) {
                     pack_reconfig_data_format(cb_y);
-                    pack_tile(2, cb_y);
+                    for (uint32_t j = 0; j < n; ++j) {
+                        pack_tile(j, cb_y);
+                    }
                     pack_reconfig_data_format(cb_lo);
-                    pack_tile(0, cb_lo);
+                    for (uint32_t j = 0; j < n; ++j) {
+                        pack_tile(2 + j, cb_lo);
+                    }
                 } else {
-                    pack_reconfig_data_format(cb_y);
-                    pack_tile(0, cb_y);
+                    if constexpr (!Y_BF16) {
+                        pack_reconfig_data_format(cb_y);
+                    }
+                    for (uint32_t j = 0; j < n; ++j) {
+                        pack_tile(j, cb_y);
+                    }
                 }
                 tile_regs_release();
+                k += n;
             }
 
             cb_pop_front(cb_x, GRAN);
