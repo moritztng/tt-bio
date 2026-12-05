@@ -16,6 +16,21 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
+# Set temporarily by SPMDMeshTracer during the single eager capture-prep pass right before the
+# first win_pair TraceScratch hole opens so head_grads / s_out_ref land at low DRAM addresses
+# instead of bisecting contiguous free DRAM.
+_LOW_WATERMARK: bool = False
+
+
+def set_low_watermark(enabled: bool) -> None:
+    """Toggle low-DRAM-watermark mode for the one-shot capture-prep eager pass."""
+    global _LOW_WATERMARK
+    _LOW_WATERMARK = bool(enabled)
+
+
+def is_low_watermark() -> bool:
+    return _LOW_WATERMARK
+
 
 @dataclass(frozen=True)
 class PairCkptPlan:
@@ -52,7 +67,7 @@ def parse_pair_ckpt_spec(
             if env == "legacy":
                 return None
             return _parse_explicit_plan(env, n_groups=n_groups, n_pu=n_pu)
-        return default_pair_plan(micro_bs=micro_bs, n_pu=n_pu)
+        return default_pair_plan(micro_bs=micro_bs, n_pu=n_pu, n_groups=n_groups)
     if s.startswith("pair:"):
         tail = s.split(":", 1)[1]
         if tail.isdigit():
@@ -146,7 +161,7 @@ def _parse_explicit_plan(expr: str, *, n_groups: int, n_pu: int) -> PairCkptPlan
     return PairCkptPlan(**kw)
 
 
-def default_pair_plan(*, micro_bs: int, n_pu: int) -> PairCkptPlan:
+def default_pair_plan(*, micro_bs: int, n_pu: int, n_groups: int = 8) -> PairCkptPlan:
     """Default DRAM-budgeted pair checkpoint plan per micro-batch size (BH 27.8 GB DRAM)."""
     if micro_bs <= 2:
         return PairCkptPlan(
@@ -159,35 +174,29 @@ def default_pair_plan(*, micro_bs: int, n_pu: int) -> PairCkptPlan:
             compress_tri=False,
         )
     if micro_bs <= 4:
-        # Tuned empirically on 8x4 BH Galaxy (1350 MHz); updated after live sweep.
+        # Verified on 8x4 BH Galaxy (1350 MHz): 14.44 GB retained, fits in 1984 MiB/bank hole
+        # with 0 refusals, max |rel_dloss|=3.7e-4, +14.6% throughput (49.83 -> 57.10 ex/s/GLX).
         return PairCkptPlan(
             split_pu=True,
             biases_live=True,
             write_live=True,
             trans_live=n_pu,
-            tri_live=4,
-            compress_trans=True,
-            compress_tri=False,
-        )
-    if micro_bs <= 6:
-        return PairCkptPlan(
-            split_pu=True,
-            biases_live=True,
-            write_live=False,
-            trans_live=n_pu,
             tri_live=0,
             compress_trans=True,
             compress_tri=False,
         )
-    # mbs >= 8: minimal retained DRAM with sublayer-split peak recompute.
+    # mbs >= 6: full group checkpointing with nested sublayer-split PairUpdate during recompute
+    # cuts peak recompute DRAM 3.3x (9.31->2.82 GB at mbs=6, 12.4->3.76 GB at mbs=8).
     return PairCkptPlan(
-        split_pu=True,
+        pair_full_groups=n_groups,
+        split_pu=False,
         biases_live=False,
         write_live=False,
         trans_live=0,
         tri_live=0,
         compress_trans=True,
         compress_tri=False,
+        split_full_groups=True,
     )
 
 
@@ -289,8 +298,10 @@ def compress_tape_subgraph(
             continue
         # Deduplicate consumer nodes by identity.
         uniq_nodes = list({id(n): n for n in c_nodes}.values())
-        comp = ttnn.typecast(v, target_dtype)
-        ttnn.deallocate(v)
+        from .. import ops
+        with ops.suspend_tape():
+            comp = ttnn.typecast(v, target_dtype)
+            ttnn.deallocate(v)
         t.value = comp
         if t.box is not None:
             t.box[0] = comp
@@ -378,7 +389,7 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
     mm_ckc = pu.mm_ckc
     dtype = pu.dtype
 
-    with ag.no_grad():
+    with ops.suspend_tape():
         zn_v = ttnn.layer_norm(
             zb_t.value, weight=w_ln.value, bias=b_ln.value, epsilon=eps,
             compute_kernel_config=ckc,
@@ -499,7 +510,7 @@ def compressed_pair_transition(pu, zb, pair_mask_c, *, eps: float = 1e-5):
 
         return bw
 
-    return ag._tape(out_v, parents, make)
+    return ag._tape(out_v, parents, make, reads=[w_ln, b_ln, w1, b1, w2, b2])
 
 
 def _with_reblock_kernels(fn: Callable[[], Any]):
@@ -525,6 +536,15 @@ def _with_reblock_kernels(fn: Callable[[], Any]):
             ops.set_kernel_entries(prev_k)
 
 
+def _ckpt_seg(fn, *args, nested: bool = False):
+    """Run ``fn(*args)`` as a checkpointed segment (nested when inside an outer recompute)."""
+    if nested:
+        from .. import autograd as ag
+        return ag.checkpoint(fn, *args, params=ag._ALL_PARAMS, _nested=True)
+    from .. import ops
+    return ops.checkpoint_segment(fn, *args)
+
+
 def run_pair_update_plan(
     pu,
     s,
@@ -538,6 +558,7 @@ def run_pair_update_plan(
     n_pu: int,
     plan: PairCkptPlan,
     xs=None,
+    nested: bool = False,
 ):
     """Execute one ``PairUpdate`` with sublayer-level checkpointing and selective un-checkpointing.
 
@@ -545,11 +566,12 @@ def run_pair_update_plan(
     ``plan.tri_live`` triangle multiplications stay live on the tape, so backward frees their
     saved activations *before* earlier checkpointed sublayers recompute.
     """
-    import ttnn
     from .. import autograd as ag
     from .. import ops
     from ..tenstorrent import lever
+    from . import trunk as _tr
     from .trunk import EPS, _as, _per_design, _residual
+    ttnn = _tr.ttnn
 
     if not plan.split_pu:
         # Legacy monolithic checkpoint (unless completely un-checkpointed).
@@ -575,6 +597,7 @@ def run_pair_update_plan(
 
     # Sublayer-split PairUpdate: residual adds run on fp32 z (zero saved tensors!), while
     # checkpointed sublayers pin only bf16 zb (half size) and recompute one sublayer at a time.
+    z_orig = z
     rd = z.dtype if pu.residual_dtype == ttnn.bfloat8_b else pu.residual_dtype
     own_xs = xs is None
     if own_xs:
@@ -594,10 +617,11 @@ def run_pair_update_plan(
             u_, _ = _pu._write(x_in, mask)
             return u_
 
-        write_u = ops.checkpoint_segment(_run_write, xs)
+        write_u = _ckpt_seg(_run_write, xs, nested=nested)
 
     z_next, zb = _residual(z, write_u, rd, None if write_masked else pair_mask_c, low=pu.dtype)
-    ttnn.deallocate(z)
+    if not nested or z is not z_orig:
+        ttnn.deallocate(z)
     z = z_next
     if own_xs and xs is not s:
         ttnn.deallocate(xs)
@@ -625,7 +649,7 @@ def run_pair_update_plan(
                 def _run_t(h, *, _tm=tri_mod):
                     return run_tri(_tm, h)
 
-                u = ops.checkpoint_segment(_run_t, zb)
+                u = _ckpt_seg(_run_t, zb, nested=nested)
             if zb is not z:
                 ttnn.deallocate(zb)
             z_new, zb_new = _residual(z, u, rd, pair_mask_c, low=pu.dtype)
@@ -644,7 +668,7 @@ def run_pair_update_plan(
         def _run_tr(h, *, _pu=pu):
             return _pu._transition(h, pair_mask_c)
 
-        u_tr = ops.checkpoint_segment(_run_tr, zb)
+        u_tr = _ckpt_seg(_run_tr, zb, nested=nested)
 
     if zb is not z:
         ttnn.deallocate(zb)
@@ -664,16 +688,40 @@ def run_pass_pair_plan(
     plan: PairCkptPlan,
 ):
     """Execute ``Trunk.run_pass`` under a ``PairCkptPlan``."""
-    import ttnn
     from .. import ops
+    from . import trunk as _tr
     from .trunk import BIAS_Z8, CARRY_LOW, _as
+    ttnn = _tr.ttnn
+
+    if _LOW_WATERMARK:
+        plan = PairCkptPlan(
+            pair_full_groups=len(trunk.bias_groups),
+            split_pu=False,
+            biases_live=False,
+            write_live=False,
+            trans_live=0,
+            tri_live=0,
+            compress_trans=plan.compress_trans,
+            compress_tri=False,
+            split_full_groups=int(z.shape[0]) >= 6,
+        )
+
+    _nested_pu_plan = PairCkptPlan(
+        split_pu=True,
+        biases_live=False,
+        write_live=False,
+        trans_live=0,
+        tri_live=0,
+        compress_trans=False,
+        compress_tri=False,
+    )
 
     mask, bias_mask, pair_mask, pair_mask_c, res_mask, _res_pair_mask_c = masks
     n_pu = len(trunk.pair_updates)
     pu_order = sorted(trunk.pair_updates.keys())
     pu_index_of = {bi: idx for idx, bi in enumerate(pu_order)}
 
-    ms_shared = None if bias_mask is None else ttnn.multiply(bias_mask, trunk.head_dim ** 0.5)
+    ms_shared = None if (bias_mask is None or not plan.biases_live) else ttnn.multiply(bias_mask, trunk.head_dim ** 0.5)
     try:
         for k, g in enumerate(trunk.bias_groups):
             pu = trunk.pair_updates.get(g[-1])
@@ -683,8 +731,9 @@ def run_pass_pair_plan(
                     zb = None
 
                 def _run_group(s_in, z_in, cond_in, cn_in, *, _k=k, _g=g, _pu=pu):
-                    zb_ = z_in if (BIAS_Z8 and z_in.dtype == ttnn.bfloat8_b and trunk._bias_fused(_k, z_in, ms_shared)) else _as(z_in, trunk.dtype)
-                    biases_ = trunk._group_biases(_k, zb_, ms_shared)
+                    ms_ = None if bias_mask is None else ttnn.multiply(bias_mask, trunk.head_dim ** 0.5)
+                    zb_ = z_in if (BIAS_Z8 and z_in.dtype == ttnn.bfloat8_b and trunk._bias_fused(_k, z_in, ms_)) else _as(z_in, trunk.dtype)
+                    biases_ = trunk._group_biases(_k, zb_, ms_)
                     s_cur, low_ = s_in, None
                     for j_idx, bi in enumerate(_g):
                         bias_ = biases_.pop(0)
@@ -699,18 +748,31 @@ def run_pass_pair_plan(
                             ttnn.deallocate(s_cur)
                         s_cur = s_next
                     if _pu is not None:
-                        z_next, zb_next = _pu.run(s_cur, z_in, mask, pair_mask, pair_mask_c, pb=None, xs=low_)
+                        from .. import autograd as _ag
+                        if plan.split_full_groups and ops.taping() and _ag.is_grad_enabled():
+                            z_next, zb_next = run_pair_update_plan(
+                                _pu, s_cur, z_in, None,
+                                mask=mask, pair_mask=pair_mask, pair_mask_c=pair_mask_c,
+                                pu_idx=pu_index_of[_g[-1]], n_pu=n_pu,
+                                plan=_nested_pu_plan, xs=low_, nested=True,
+                            )
+                        else:
+                            z_next, zb_next = _pu.run(s_cur, z_in, mask, pair_mask, pair_mask_c, pb=None, xs=low_)
                         if zb_next is not z_next:
                             ttnn.deallocate(zb_next)
                         if zb_ is not z_in:
                             ttnn.deallocate(zb_)
                         if low_ is not None:
                             ttnn.deallocate(low_)
+                        if ms_ is not None:
+                            ttnn.deallocate(ms_)
                         return s_cur, z_next
                     if zb_ is not z_in:
                         ttnn.deallocate(zb_)
                     if low_ is not None:
                         ttnn.deallocate(low_)
+                    if ms_ is not None:
+                        ttnn.deallocate(ms_)
                     return s_cur
 
                 out_g = ops.checkpoint_segment(_run_group, s, z, cond, cn)
@@ -730,7 +792,10 @@ def run_pass_pair_plan(
                     biases_ = trunk._group_biases(k, zb, ms_shared)
                 else:
                     def _run_biases(zb_in, *, _k=k):
-                        bs_ = trunk._group_biases(_k, zb_in, ms_shared)
+                        ms_ = None if bias_mask is None else ttnn.multiply(bias_mask, trunk.head_dim ** 0.5)
+                        bs_ = trunk._group_biases(_k, zb_in, ms_)
+                        if ms_ is not None:
+                            ttnn.deallocate(ms_)
                         return tuple(bs_) if len(bs_) > 1 else bs_[0]
 
                     b_out = ops.checkpoint_segment(_run_biases, zb)
