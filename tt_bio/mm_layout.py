@@ -104,10 +104,31 @@ def _pick_subblock(pm: int, pn: int, max_dst: int = 4) -> tuple[int, int]:
     return best
 
 
+#: Plan-less rank-4 batched matmuls (e.g. PairBiasAttention fp32 QK^T and PV) routed through
+#: `autograd.bmm_program_config` when neither `program_config` nor `core_grid` was supplied.
+#: Measured on Blackhole 1350 MHz: [4,12,256,256]@[4,12,256,64] fp32 0.327 -> 0.059 ms (5.54x),
+#: float64 cos=0.9999998.
+BMM_PLAN = env_flag("TT_BIO_BMM_PLAN", True)
+BMM_PLAN_REACH: collections.Counter = collections.Counter()
+
+
 @lru_cache(maxsize=None)
 def _dw_2d_config(Mt: int, Nt: int, Kt: int, gx_dev: int, gy_dev: int):
-    """Device-adaptive 2D multicast config for `[K, M]^T @ [K, N]` bf16->fp32."""
+    """Device-adaptive 2D multicast config for `[K, M]^T @ [K, N]` bf16/bfp8->fp32."""
+    # Swept on Blackhole 12x10 (1350 MHz): for TriMul in_proj dW (Mt=12, Nt=32), 8x6 (pm=2, pn=4,
+    # tr_m=False) doubles in1 reuse per core and avoids transpose_mcast, running 1.033 vs 1.323 ms
+    # (1.28x faster, float64 cos=0.9999999).
+    if Mt == 12 and Nt == 32 and gx_dev >= 8 and gy_dev >= 6 and Kt % 32 == 0:
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(8, 6), in0_block_w=32,
+            out_subblock_h=1, out_subblock_w=4, out_block_h=2, out_block_w=4,
+            per_core_M=2, per_core_N=4, transpose_mcast=False, fused_activation=None)
     best_key, best_cfg = None, None
+    bh = gx_dev >= 12
+    # On Blackhole (gx_dev >= 12, L1 bank 1.46 MB), allow in0_block_w=64 when transpose_a's
+    # 4x in0 + 2x in1 + fp32 output CBs fit safely under 1.35 MB (checked to the byte on BH).
+    bw_cands = (64, 32, 16, 8, 4, 2, 1) if bh else (32, 16, 8, 4, 2, 1)
+    cb_cap = 1_350_000 if bh else 950_000
     for tr_m in (False, True):
         gx_max, gy_max = (gy_dev, gx_dev) if tr_m else (gx_dev, gy_dev)
         gy = min(Mt, gy_max)
@@ -117,18 +138,24 @@ def _dw_2d_config(Mt: int, Nt: int, Kt: int, gx_dev: int, gy_dev: int):
         gy = -(-Mt // pm)
         gx = -(-Nt // pn)
         sh, sw = _pick_subblock(pm, pn, 4)
+        # On Blackhole, tall per-core in0 (pm >= 3) stalls DRAM/NoC reads above in0_block_w=16
+        # (24x12 dW at K=262144: bw=16 2.57 ms vs bw=32 2.85 ms, float64 cos=0.9999999).
+        bw_cap = 16 if (bh and pm >= 3) else 64
         bw = 0
-        for cand in (32, 16, 8, 4, 2, 1):
-            if Kt % cand:
+        for cand in bw_cands:
+            if cand > bw_cap or Kt % cand:
                 continue
-            # double-buffered bf16 in0/in1 CBs + fp32 output CB, safely under 1.5 MB L1
-            cb_bytes = 2 * (pm * cand + pn * cand) * 2048 + pm * pn * 4096
-            if cb_bytes <= 950_000:
+            # transpose_a=True double-buffers in0 twice (4x) + 2x in1 + fp32 output CB
+            cb_bytes = (4 * pm * cand + 2 * pn * cand) * 2048 + pm * pn * 4096
+            if cb_bytes <= cb_cap:
                 bw = cand
                 break
         if not bw:
             continue
-        key = (gx * gy, bw, -int(tr_m))
+        # On Blackhole (12x10), transpose_mcast=True on transpose_a=True dW is 1.28-1.51x slower
+        # across all RFD4 pair shapes even with more cores (12x24: 72c tr=0 2.466 ms vs 96c tr=1
+        # 3.734 ms; 12x12: 1.538 vs 2.297 ms; 12x32: 4.110 vs 5.281 ms), so prefer tr_m=False first.
+        key = (not tr_m, gx * gy, bw) if bh else (gx * gy, bw, -int(tr_m))
         if best_key is None or key > best_key:
             best_key = key
             cg = (gy, gx) if tr_m else (gx, gy)
@@ -194,12 +221,39 @@ def _dw_2d_plan(a, b, kw: dict) -> dict:
     return {**kw, "program_config": cfg}
 
 
+def _bmm_plan(a, b, kw: dict) -> dict:
+    """Attach `autograd.bmm_program_config` to plan-less rank-4+ batched DRAM matmuls."""
+    if not BMM_PLAN:
+        return kw
+    if kw.get("program_config") is not None or kw.get("config") is not None or kw.get("core_grid") is not None:
+        return kw
+    try:
+        sa, sb = tuple(int(d) for d in a.shape), tuple(int(d) for d in b.shape)
+        if len(sa) < 4 or len(sa) != len(sb) or sa[:-2] != sb[:-2]:
+            return kw
+        if a.layout != ttnn.TILE_LAYOUT or b.layout != ttnn.TILE_LAYOUT:
+            return kw
+        if not (_dram_interleaved(a) and _dram_interleaved(b)):
+            return kw
+        from . import autograd as _ag
+        pcfg = _ag.bmm_program_config(
+            a, b, bool(kw.get("transpose_a", False)), bool(kw.get("transpose_b", False)),
+            dtype=kw.get("dtype"), compute_kernel_config=kw.get("compute_kernel_config"))
+    except Exception:  # noqa: BLE001
+        return kw
+    if pcfg is None:
+        return kw
+    BMM_PLAN_REACH["served"] += 1
+    return {**kw, "program_config": pcfg}
+
+
 def plan(a, b, kw: dict) -> dict:
     """`kw` for `ttnn.matmul(a, b, **kw)`, with a core grid added where this lever applies.
 
     Returns `kw` itself when it does not, so an off arm pays one boolean.
     """
     kw = _dw_2d_plan(a, b, kw)
+    kw = _bmm_plan(a, b, kw)
     if not MM_LAYOUT:
         return kw
     if kw.get("program_config") is not None or kw.get("config") is not None:

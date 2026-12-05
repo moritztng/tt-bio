@@ -46,34 +46,47 @@ _BLOCK = {
     (4, 8): (8, 4, 2, 2, 2),
     (4, 12): (4, 4, 2, 2, 2),
     (4, 16): (4, 4, 4, 1, 4),
+    (4, 20): (4, 4, 4, 1, 4),
     (4, 32): (8, 4, 4, 1, 4),
     (12, 4): (8, 4, 1, 4, 1),
     (16, 4): (8, 8, 1, 4, 1),
+    (20, 4): (8, 4, 1, 4, 1),
     (32, 4): (8, 8, 2, 2, 2),
 }
-#: RFD4's pair transition (384 -> 768 -> 384), reached only under the `pair_mm_tr` lever (RFD4's
-#: `--fast` set), so no other model's 384 <-> 768 linear changes kernel. mm_sweep at [1, 128, 128, K]
-#: on Blackhole, AICLK 1350 (perf/rfd4/bfp8/mm_sweep.py), per input dtype pair:
-#: bf16: fc1 0.402 -> 0.226 ms, fc2 0.283 -> 0.190 ms against ttnn.linear, float64 error unchanged.
-#: bfloat8_b (`transition_b8`): fc1 reads a bf16 x and bfp8 weights and writes bfp8 (0.255 -> 0.146 ms
-#: against ttnn.linear's bfp8 call), fc2 reads both bfp8 (0.193 -> 0.140 ms).
-#: Any other bfp8 call declines.
+#: RFD4's pair projections (PairTransition 384 <-> 768, TriMul 384 <-> 1024 / 256 <-> 384 / 384 <-> 384,
+#: and narrow pair-bias 384 <-> 12/24), reached only under the `pair_mm_tr` lever, so no other model's
+#: linears change kernel. Swept on Blackhole Galaxy (12x10, AICLK 1350 MHz) at mbs=4 (M=65536, 262144)
+#: with float64 cos >= 0.9999986:
+#:   (12, 24): 4.473 -> 2.283 ms; (24, 12): 5.225 -> 2.042 ms; (12, 32): 5.968 -> 3.053 ms (BH m=16);
+#:   (32, 12): 1.122 -> 0.676 ms; (8, 12): 1.884 -> 1.048 ms; (12, 12): 0.533 -> 0.335 ms (Kb=6);
+#:   (12, 1) [384->12/24]: 1.38 -> 0.679 ms; (1, 12) [12/24->384]: 1.77 -> 0.787 ms.
 _BLOCK_TR = {
     "bf16": {
-        (12, 24): (8, 4, 4, 1, 4), (24, 12): (4, 4, 2, 2, 2),
-        # RFD4 TriMul at c_z=384, hidden=256 (mbs=4, M=262144, swept on BH 1350 MHz):
-        # gp_in 6.43 -> 2.96 ms, gp_in_dX 7.99 -> 2.08 ms, out_proj 2.58 -> 1.03 ms,
-        # out_dX 1.65 -> 0.99 ms, g_out 2.81 -> 1.25 ms.
+        (12, 24): (8, 4, 4, 1, 4), (24, 12): (8, 8, 2, 4, 1),
         (12, 32): (8, 4, 4, 1, 4), (32, 12): (8, 8, 2, 2, 2),
-        (8, 12): (8, 8, 2, 2, 2), (12, 8): (8, 6, 4, 1, 4),
+        (44, 12): (8, 11, 2, 2, 2),
+        (8, 12): (8, 8, 2, 1, 2), (12, 8): (8, 6, 4, 1, 4),
         (12, 12): (8, 6, 2, 2, 2),
     },
     "b8": {
-        (12, 24): (8, 6, 4, 1, 4), (24, 12): (4, 6, 2, 2, 2),
+        (12, 24): (8, 6, 4, 1, 4), (24, 12): (8, 8, 2, 4, 1),
         (12, 32): (8, 4, 4, 1, 4), (32, 12): (8, 8, 2, 2, 2),
+        (44, 12): (8, 11, 2, 2, 2),
         (8, 12): (4, 8, 2, 2, 2), (12, 8): (8, 6, 4, 1, 4),
         (12, 12): (8, 6, 2, 2, 2),
     },
+}
+#: Blackhole-only (12x10, 1.46 MB L1) M_block_size=16 overrides when (rows // 32) % 16 == 0.
+#: (12, 32) [262144, 384] @ [384, 1024]: bf16 h4 3.556 -> 3.053 ms, b8 h4 3.191 -> 2.830 ms (cos=0.9999986).
+#: (44, 12) [262144, 1408] @ [1408, 384] fused in_proj+g_out dX: b8 h2 2.360 -> 2.006 ms (rel64=1.315e-2).
+_BLOCK_TR_BH = {
+    "bf16": {(12, 32): (16, 6, 4, 1, 4)},
+    "b8": {(12, 32): (16, 6, 4, 1, 4), (44, 12): (16, 11, 2, 4, 1)},
+}
+#: Narrow tile-padded pair-bias projections (K or N in 1..31, Blackhole only; Wormhole keeps `pair_linear`).
+_BLOCK_TR_NARROW = {
+    (12, 1): (8, 12, 1, 4, 1),
+    (1, 12): (4, 1, 4, 2, 2),
 }
 
 #: (calls served, calls declined), cumulative; sample at a round boundary.
@@ -106,31 +119,42 @@ def config(x, w, transpose_b: bool = False):
     """The block config for ``x @ op(w)``, or None if this call is not in the swept class."""
     dts = (x.dtype, w.dtype)
     if (not set(dts) <= {ttnn.bfloat16, ttnn.bfloat8_b} or len(w.shape) != 2
-            or x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT):
+            or x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
+            or x.is_sharded() or w.is_sharded()):
         return None
     bf16 = dts == (ttnn.bfloat16, ttnn.bfloat16)
-    from .tenstorrent import lever
-    tr = _BLOCK_TR["bf16" if bf16 else "b8"] if lever("pair_mm_tr") else {}
+    from .tenstorrent import COMPUTE_GRID_MAIN, _mm_core_coord, lever
+    has_tr = lever("pair_mm_tr")
+    tr = _BLOCK_TR["bf16" if bf16 else "b8"] if has_tr else {}
     table = {**_BLOCK, **tr}
     shape = [int(d) for d in x.shape]      # ttnn.Shape does not support slicing
     K, N = (int(w.shape[1]), int(w.shape[0])) if transpose_b else (int(w.shape[0]), int(w.shape[1]))
-    if shape[-1] != K or K % 32 or N % 32:
+    if shape[-1] != K:
+        return None
+    narrow_pad = (has_tr and bf16 and not _wormhole()
+                  and min(K, N) < 32 and min(K, N) > 0 and max(K, N) % 32 == 0)
+    if (K % 32 or N % 32) and not narrow_pad:
         return None
     rows = 1
     for d in shape[:-1]:
         rows *= d
-    blk = table.get((K // 32, N // 32))
+    Kt, Nt = -(-K // 32), -(-N // 32)
+    blk = _BLOCK_TR_NARROW.get((Kt, Nt)) if narrow_pad else table.get((Kt, Nt))
     if blk is None or rows < MIN_ROWS:
         return None
     # A ragged pair grid (AF2-IG at 195 x 195) is tiles padded per row, which minimal_matmul runs
     # as they lie, the last M block partial. Whole-tile grids keep the divisibility they were
     # swept and graded under. Measured on Wormhole at [1,195,195,K], every block
     # of the table at float64 rel L2 0.0017 like the shipped linear (perf/spd/af2_pair_linear_sweep.py).
-    Mb, Kb, Nb, sh, sw = blk
     ragged = shape[-2] % 32 != 0
-    if (not ragged and (rows % 32 or (rows // 32) % Mb)) or (K // 32) % Kb or (N // 32) % Nb:
+    if has_tr and not narrow_pad and COMPUTE_GRID_MAIN[0] >= 12:
+        bh_blk = _BLOCK_TR_BH["bf16" if bf16 else "b8"].get((Kt, Nt))
+        if (bh_blk is not None and (ragged or (rows % 32 == 0 and (rows // 32) % bh_blk[0] == 0))
+                and Kt % bh_blk[1] == 0 and Nt % bh_blk[2] == 0):
+            blk = bh_blk
+    Mb, Kb, Nb, sh, sw = blk
+    if (not ragged and (rows % 32 or (rows // 32) % Mb)) or Kt % Kb or Nt % Nb:
         return None
-    from .tenstorrent import COMPUTE_GRID_MAIN, _mm_core_coord
     return ttnn.MinimalMatmulConfig(
         M_block_size=Mb, K_block_size=Kb, N_block_size=Nb, subblock_h=sh, subblock_w=sw,
         compute_with_storage_grid_size=_mm_core_coord(*COMPUTE_GRID_MAIN))
@@ -177,8 +201,14 @@ def or_linear(linear, x, w, bias=None, *, activation=None, compute_kernel_config
     `ops.linear` takes it, and so does the tape shim's ``ttnn.linear``: the shipped pair modules
     call ``ttnn.linear`` directly, so a BindCraft 2 round's checkpoint forward and recompute
     reached the lever only through the shim (936 [1,224,224,128] x [128,128] calls a round).
+    Accepts an unfused ``program_config`` in ``kw`` (such as ``_pair_proj_linear``'s fallback for
+    ``TriMul.out_proj`` when taped ``x`` declined the pre-tape ``pair_mm.matmul`` check).
     """
-    if set(kw) <= {"memory_config"} and armed():
+    ok_kw = set(kw) <= {"memory_config", "program_config"}
+    if ok_kw and "program_config" in kw:
+        pc = kw["program_config"]
+        ok_kw = pc is None or getattr(pc, "fused_activation", None) is None
+    if ok_kw and armed():
         out = matmul(x, w, bias, compute_kernel_config, dtype,
                      memory_config=kw.get("memory_config"), activation=activation)
         if out is not None:
@@ -210,20 +240,30 @@ def matmul(x, w, bias=None, compute_kernel_config=None, dtype=None, transpose_b:
         _decline(x, w, transpose_b, "l1_out")
         return None
     cfg = config(x, w, transpose_b)
+    # In-place weight refold during training (e.g. `DeviceFolds.refold(..., in_place=True)`) mutates
+    # registered parameter buffers without changing object identity; never cache `_WT` while training
+    # parameters exist, so `transpose_b=True` dX always reads updated weights and records in traces.
+    mutable_w = bool(ag is not None and ag._PARAMS)
     if (bias is None and activation is None and dtype in (None, ttnn.bfloat16)
             and x.dtype == ttnn.bfloat16 and w.dtype == ttnn.bfloat16
             and (cfg is not None or _narrow(x, w, transpose_b)) and _wormhole()):
         from . import pair_linear
-        out = pair_linear.matmul(x, _transposed(w) if transpose_b else w, compute_kernel_config)
+        wt_pl = (ttnn.transpose(w, -2, -1) if mutable_w else _transposed(w)) if transpose_b else w
+        try:
+            out = pair_linear.matmul(x, wt_pl, compute_kernel_config)
+        finally:
+            if transpose_b and mutable_w:
+                ttnn.deallocate(wt_pl)
         if out is not None:
             STATS[0] += 1
             return out
     if cfg is None:
         _decline(x, w, transpose_b, "class")
         return None
+    wt = (ttnn.transpose(w, -2, -1) if mutable_w else _transposed(w)) if transpose_b else w
     try:
         out = ttnn.experimental.minimal_matmul(
-            input_tensor=x, weight_tensor=_transposed(w) if transpose_b else w,
+            input_tensor=x, weight_tensor=wt,
             bias_tensor=bias, compute_kernel_config=compute_kernel_config,
             fused_activation=(ttnn.UnaryWithParam(_ACTIVATIONS[activation])
                               if activation else None),
@@ -231,5 +271,8 @@ def matmul(x, w, bias=None, compute_kernel_config=None, dtype=None, transpose_b:
     except Exception:
         _decline(x, w, transpose_b, "refused")
         return None
+    finally:
+        if transpose_b and mutable_w:
+            ttnn.deallocate(wt)
     STATS[0] += 1
     return out
