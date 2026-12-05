@@ -11,6 +11,14 @@ from typing import Dict, List, Optional, Tuple
 
 import ttnn
 
+from ..envflags import env_flag
+
+#: Per-lever switches (all ON by default; each falls back cleanly if declined).
+MRES_FUSED = env_flag("TT_BIO_RFD4_MRES_FUSED", True)
+OPM_FUSED = env_flag("TT_BIO_RFD4_OPM_FUSED", True)
+GB_FUSED = env_flag("TT_BIO_RFD4_GB_FUSED", True)
+ADALN_PACKED_FUSED = env_flag("TT_BIO_RFD4_ADALN_PACKED_FUSED", True)
+
 _KDIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_trunk_bias"
 _PROG_CACHE: Dict[tuple, ttnn.ProgramDescriptor] = {}
 _GRID_CACHE: Dict[int, Tuple[int, int]] = {}
@@ -139,13 +147,26 @@ def can_fuse_mres(
     *,
     low: Optional[ttnn.DataType] = None,
 ) -> bool:
-    if mask is None:
+    if not MRES_FUSED or mask is None:
         return False
     if not (_is_tile_dram(x) and _is_tile_dram(u) and _is_tile_dram(mask)):
         return False
     if x.shape != u.shape:
         return False
-    if tuple(mask.shape[:-1]) != tuple(x.shape[:-1]) or int(mask.shape[-1]) != 1:
+    xs = tuple(int(d) for d in x.shape)
+    ms = tuple(int(d) for d in mask.shape)
+    xps = tuple(int(d) for d in x.padded_shape)
+    mps = tuple(int(d) for d in mask.padded_shape)
+    if xs[-1] % 32 != 0 or xs[-1] <= 0:
+        return False
+    if ms[:-1] != xs[:-1] or ms[-1] != 1:
+        return False
+    if mps[:-1] != xps[:-1]:
+        return False
+    prod = 1
+    for d in xps[:-1]:
+        prod *= d
+    if prod % 32 != 0 or prod <= 0:
         return False
     if u.dtype != ttnn.bfloat16 or mask.dtype != ttnn.bfloat16:
         return False
@@ -435,54 +456,109 @@ def masked_residual_dual_bw(
 
 
 def masked_residual_dual(
-    x: ttnn.Tensor,
-    u: ttnn.Tensor,
-    mask: ttnn.Tensor,
+    x,
+    u,
+    mask,
     *,
     low: Optional[ttnn.DataType] = None,
-) -> Tuple[ttnn.Tensor, ttnn.Tensor]:
-    """Taped/untaped fused y = x + u * col0(mask) with optional bf16 dual output lo = rne_bf16(y)."""
-    from ..train import autograd as _ag
+):
+    """Taped/untaped fused y = x + u * col0(mask) with optional bf16 dual output lo = rne_bf16(y).
 
-    dual = (low is not None) and (low != x.dtype) and (x.dtype == ttnn.float32)
-    y, lo = masked_residual_dual_fwd(x, u, mask, dual=dual)
-    out_lo = lo if dual else y
+    Returns ``(y, lo)`` (with ``lo is y`` when not dual), or ``None`` if ineligible.
+    """
+    from .. import ops
 
-    tape = _ag.current_tape()
-    if tape is not None:
-        x_dt = x.dtype
-        if dual:
-            assert lo is not None
+    if not MRES_FUSED:
+        return None
+    if not ops.taping():
+        if not can_fuse_mres(x, u, mask, low=low):
+            return None
+        dual = (low is not None) and (low != x.dtype) and (x.dtype == ttnn.float32)
+        y, lo = masked_residual_dual_fwd(x, u, mask, dual=dual)
+        return y, (lo if dual else y)
 
-            def _bw_dual(gy: Optional[ttnn.Tensor], glo: Optional[ttnn.Tensor]):
-                if gy is None and glo is None:
-                    return None, None
-                if gy is not None and glo is not None:
-                    dx, du = masked_residual_dual_bw(gy, glo, mask, dx_dtype=x_dt)
-                    return dx, du
-                g = gy if gy is not None else glo
-                assert g is not None
-                need_dx_cast = g.dtype != x_dt
-                dx, du = masked_residual_dual_bw(g, None, mask, dx_dtype=x_dt if need_dx_cast else None)
-                if dx is None:
-                    dx = g
-                return dx, du
+    from .. import autograd as ag
 
-            tape.record((x, u), (y, lo), _bw_dual, name="masked_residual_dual")
-        else:
+    tx, tu, tm = ag._wrap(x), ag._wrap(u), ag._wrap(mask)
+    xv, uv, mv = tx.value, tu.value, tm.value
+    if not can_fuse_mres(xv, uv, mv, low=low):
+        return None
+    dual = (low is not None) and (low != xv.dtype) and (xv.dtype == ttnn.float32)
+    with ops.suspend_tape():
+        y_v, lo_v = masked_residual_dual_fwd(xv, uv, mv, dual=dual)
 
-            def _bw_single(gy: Optional[ttnn.Tensor]):
-                if gy is None:
-                    return None, None
-                need_dx_cast = gy.dtype != x_dt
-                dx, du = masked_residual_dual_bw(gy, None, mask, dx_dtype=x_dt if need_dx_cast else None)
-                if dx is None:
-                    dx = gy
-                return dx, du
+    if not ag.is_grad_enabled() or not (tx.requires_grad or tu.requires_grad):
+        y_t = ag.Tensor(y_v, requires_grad=False)
+        lo_t = ag.Tensor(lo_v, requires_grad=False) if dual else y_t
+        return y_t, lo_t
 
-            tape.record((x, u), (y,), _bw_single, name="masked_residual_single")
+    x_dt = xv.dtype
+    parents = [tx, tu, tm]
 
-    return y, out_lo
+    if dual:
+        assert lo_v is not None
+        seeds = [None, None]
+
+        def fire():
+            g_y, g_lo = seeds[0], seeds[1]
+            seeds[0] = seeds[1] = None
+            if g_y is None and g_lo is None:
+                return
+            m_cur = tm.value
+            need_dx = tx.requires_grad
+            need_du = tu.requires_grad
+            if g_y is not None and g_lo is not None:
+                if need_du:
+                    dx, du = masked_residual_dual_bw(
+                        g_y, g_lo, m_cur, dx_dtype=x_dt if need_dx else None
+                    )
+                    if need_dx:
+                        tx.add_grad(dx)
+                    tu.add_grad(du)
+                elif need_dx:
+                    tx.add_grad(g_y)
+                    tx.add_grad(g_lo)
+                return
+            g = g_y if g_y is not None else g_lo
+            assert g is not None
+            if need_du:
+                need_cast = need_dx and (g.dtype != x_dt)
+                dx, du = masked_residual_dual_bw(
+                    g, None, m_cur, dx_dtype=x_dt if need_cast else None
+                )
+                if need_dx:
+                    tx.add_grad(dx if dx is not None else g)
+                tu.add_grad(du)
+            elif need_dx:
+                tx.add_grad(g if g.dtype == x_dt else ttnn.typecast(g, x_dt))
+
+        y_t = ag._tape(y_v, parents, lambda: (lambda g: seeds.__setitem__(0, g)), reads=(2,))
+        lo_t = ag._tape(lo_v, parents, lambda: (lambda g: seeds.__setitem__(1, g)), reads=(2,))
+        if y_t.node is not None:
+            y_t.node.group = fire
+        if lo_t.node is not None:
+            lo_t.node.group = fire
+        return y_t, lo_t
+
+    def make_single():
+        def bw(g_y):
+            m_cur = tm.value
+            need_dx = tx.requires_grad
+            need_du = tu.requires_grad
+            if need_du:
+                need_cast = need_dx and (g_y.dtype != x_dt)
+                dx, du = masked_residual_dual_bw(
+                    g_y, None, m_cur, dx_dtype=x_dt if need_cast else None
+                )
+                if need_dx:
+                    tx.add_grad(dx if dx is not None else g_y)
+                tu.add_grad(du)
+            elif need_dx:
+                tx.add_grad(g_y if g_y.dtype == x_dt else ttnn.typecast(g_y, x_dt))
+        return bw
+
+    y_t = ag._tape(y_v, parents, make_single, reads=(2,))
+    return y_t, y_t
 
 
 # ---------------------------------------------------------------------------
@@ -883,35 +959,76 @@ def pair_outer_hadamard_bw(
 
 
 def pair_outer_hadamard(
-    xij_or_pi: ttnn.Tensor,
-    pj: Optional[ttnn.Tensor] = None,
-    mask: Optional[ttnn.Tensor] = None,
-) -> ttnn.Tensor:
-    """Taped/untaped fused outer Hadamard write: out[b, i, j, c] = (pi*m)[b, j, c] * (pj*m)[b, i, c]."""
-    from ..train import autograd as _ag
+    xij_or_pi,
+    pj=None,
+    mask=None,
+):
+    """Taped/untaped fused outer Hadamard write: out[b, i, j, c] = (pi*m)[b, j, c] * (pj*m)[b, i, c].
 
-    out = pair_outer_hadamard_fwd(xij_or_pi, pj, mask)
-    tape = _ag.current_tape()
-    if tape is not None:
-        if pj is None:
+    Returns ``None`` if ineligible.
+    """
+    from .. import ops
 
-            def _bw_packed(g: Optional[ttnn.Tensor]):
-                if g is None:
-                    return (None,)
-                dxij, _ = pair_outer_hadamard_bw(g, xij_or_pi, None, mask)
-                return (dxij,)
+    if not OPM_FUSED:
+        return None
+    if not ops.taping():
+        if not can_fuse_opm(xij_or_pi, pj, mask):
+            return None
+        return pair_outer_hadamard_fwd(xij_or_pi, pj, mask)
 
-            tape.record((xij_or_pi,), (out,), _bw_packed, name="pair_outer_hadamard_packed")
-        else:
+    from .. import autograd as ag
 
-            def _bw_split(g: Optional[ttnn.Tensor]):
-                if g is None:
-                    return None, None
-                dpi, dpj = pair_outer_hadamard_bw(g, xij_or_pi, pj, mask)
-                return dpi, dpj
+    tx = ag._wrap(xij_or_pi)
+    tpj = ag._wrap(pj) if pj is not None else None
+    tm = ag._wrap(mask) if mask is not None else None
+    xv = tx.value
+    pjv = tpj.value if tpj is not None else None
+    mv = tm.value if tm is not None else None
+    if not can_fuse_opm(xv, pjv, mv):
+        return None
 
-            tape.record((xij_or_pi, pj), (out,), _bw_split, name="pair_outer_hadamard")
-    return out
+    with ops.suspend_tape():
+        out_v = pair_outer_hadamard_fwd(xv, pjv, mv)
+
+    needs_grad = tx.requires_grad or (tpj is not None and tpj.requires_grad)
+    if not ag.is_grad_enabled() or not needs_grad:
+        return ag.Tensor(out_v, requires_grad=False)
+
+    parents = [tx]
+    if tpj is not None:
+        parents.append(tpj)
+    if tm is not None:
+        parents.append(tm)
+    reads = tuple(range(len(parents)))
+
+    def make():
+        def bw(g_in):
+            g_bf = g_in if g_in.dtype == ttnn.bfloat16 else ttnn.typecast(g_in, ttnn.bfloat16)
+            dpi, dpj = pair_outer_hadamard_bw(
+                g_bf,
+                tx.value,
+                tpj.value if tpj is not None else None,
+                tm.value if tm is not None else None,
+            )
+            if g_bf is not g_in:
+                ttnn.deallocate(g_bf)
+            if tpj is None:
+                if tx.requires_grad:
+                    tx.add_grad(dpi)
+                else:
+                    ttnn.deallocate(dpi)
+            else:
+                if tx.requires_grad:
+                    tx.add_grad(dpi)
+                else:
+                    ttnn.deallocate(dpi)
+                if tpj.requires_grad:
+                    tpj.add_grad(dpj)
+                else:
+                    ttnn.deallocate(dpj)
+        return bw
+
+    return ag._tape(out_v, parents, make, reads=reads)
 
 
 # ---------------------------------------------------------------------------
@@ -961,7 +1078,7 @@ def can_fuse_gb_bw(
     g0: ttnn.Tensor,
     g1: Optional[ttnn.Tensor],
     *,
-    split_r: int = 4,
+    split_r: int = 8,
 ) -> bool:
     n_out = 2 if g1 is not None else 1
     if not (_is_tile_dram(zb) and _is_tile_dram(w) and _is_tile_dram(g0)):
@@ -1331,7 +1448,7 @@ def group_biases_bw(
     *,
     need_dz: bool = True,
     need_dw: bool = True,
-    split_r: int = 4,
+    split_r: int = 8,
 ) -> Tuple[Optional[ttnn.Tensor], Optional[ttnn.Tensor]]:
     """Single-pass backward of RMSNorm + narrow projection + permute (0 intermediate DRAM round-trips)."""
     device = zb.device()
@@ -1382,6 +1499,137 @@ def group_biases_bw(
     return dzb, dw
 
 
+def group_biases(
+    zb,
+    w,
+    n_heads: int,
+    n_out: int,
+    eps: float,
+    mask_scaled=None,
+    *,
+    split_r: int = 8,
+):
+    """Taped/untaped single-pass RMSNorm + narrow bias projection + permute + optional mask_scaled.
+
+    Returns a list of ``n_out`` ``[B, n_heads, N, N]`` tensors, or ``None`` if ineligible.
+    """
+    from .. import ops
+
+    if not GB_FUSED:
+        return None
+    if not ops.taping():
+        if not can_fuse_gb_fwd(zb, w, n_heads, n_out, mask_scaled):
+            return None
+        return group_biases_fwd(zb, w, eps, n_heads, n_out=n_out, mask_scaled=mask_scaled)
+
+    from .. import autograd as ag, lnbw as _lnbw
+
+    zb_t = ag._wrap(zb)
+    w_t = ag._wrap(w)
+    zb_v = zb_t.value
+    w_v = w_t.value
+    ms_v = getattr(mask_scaled, "value", mask_scaled)
+    if not can_fuse_gb_fwd(zb_v, w_v, n_heads, n_out, ms_v):
+        return None
+
+    with ops.suspend_tape():
+        outs_v = group_biases_fwd(zb_v, w_v, eps, n_heads, n_out=n_out, mask_scaled=ms_v)
+
+    if not ag.is_grad_enabled() or not (zb_t.requires_grad or w_t.requires_grad):
+        return [ag.Tensor(o, requires_grad=False) for o in outs_v]
+
+    parents = [zb_t, w_t]
+
+    def _run_bw(g0, g1):
+        need_dz = zb_t.requires_grad
+        need_dw = w_t.requires_grad
+        if not (need_dz or need_dw):
+            return
+        zb_cur = zb_t.value
+        w_cur = w_t.value
+        g0_bf = g0 if g0.dtype == ttnn.bfloat16 else ttnn.typecast(g0, ttnn.bfloat16)
+        g1_bf = None
+        if g1 is not None:
+            g1_bf = g1 if g1.dtype == ttnn.bfloat16 else ttnn.typecast(g1, ttnn.bfloat16)
+        # Pick the highest valid split_r <= requested split_r
+        sr = split_r
+        while sr > 1 and not can_fuse_gb_bw(zb_cur, w_cur, g0_bf, g1_bf, split_r=sr):
+            sr //= 2
+        if can_fuse_gb_bw(zb_cur, w_cur, g0_bf, g1_bf, split_r=sr):
+            dzb, dw = group_biases_bw(
+                zb_cur, w_cur, g0_bf, g1_bf, eps,
+                need_dz=need_dz, need_dw=need_dw, split_r=sr,
+            )
+            if g0_bf is not g0:
+                ttnn.deallocate(g0_bf)
+            if g1_bf is not None and g1_bf is not g1:
+                ttnn.deallocate(g1_bf)
+            if dzb is not None:
+                zb_t.add_grad(dzb)
+            if dw is not None:
+                w_t.add_grad(dw)
+            return
+        if g0_bf is not g0:
+            ttnn.deallocate(g0_bf)
+        if g1_bf is not None and g1_bf is not g1:
+            ttnn.deallocate(g1_bf)
+        # Fallback for tiny / non-eligible shapes
+        bwcfg = ag.precise_config()
+        if g1 is None:
+            db_hn = g0
+            own_hn = False
+        else:
+            db_hn = ttnn.concat([g0, g1], dim=1)
+            own_hn = True
+        mid = ttnn.transpose(db_hn, -3, -2)
+        db = ttnn.transpose(mid, -2, -1)
+        ttnn.deallocate(mid)
+        if own_hn:
+            ttnn.deallocate(db_hn)
+        zn = ttnn.rms_norm(zb_cur, epsilon=eps, compute_kernel_config=bwcfg)
+        if need_dw:
+            dw = ag._matmul(ag._flat2d(zn), ag._flat2d(db), transpose_a=True, compute_kernel_config=bwcfg)
+            w_t.add_grad(dw)
+        ttnn.deallocate(zn)
+        if need_dz:
+            dzn = ag._via2d(db, lambda v: ag._matmul(v, w_cur, transpose_b=True, compute_kernel_config=bwcfg))
+            dzb = _lnbw.layer_norm_bw(zb_cur, dzn, None, eps, center=False)
+            ttnn.deallocate(dzn)
+            zb_t.add_grad(dzb)
+        ttnn.deallocate(db)
+
+    if n_out == 1:
+        def make1():
+            return lambda g: _run_bw(g, None)
+        return [ag._tape(outs_v[0], parents, make1, reads=(0, 1))]
+
+    seeds = [None, None]
+
+    def fire():
+        g0, g1 = seeds[0], seeds[1]
+        seeds[0] = seeds[1] = None
+        if g0 is None and g1 is None:
+            return
+        if g0 is None:
+            z0 = ttnn.zeros_like(g1)
+            _run_bw(z0, g1)
+            ttnn.deallocate(z0)
+        elif g1 is None:
+            z1 = ttnn.zeros_like(g0)
+            _run_bw(g0, z1)
+            ttnn.deallocate(z1)
+        else:
+            _run_bw(g0, g1)
+
+    o0 = ag._tape(outs_v[0], parents, lambda: (lambda g: seeds.__setitem__(0, g)), reads=(0, 1))
+    o1 = ag._tape(outs_v[1], parents, lambda: (lambda g: seeds.__setitem__(1, g)), reads=(0, 1))
+    if o0.node is not None:
+        o0.node.group = fire
+    if o1.node is not None:
+        o1.node.group = fire
+    return [o0, o1]
+
+
 # ---------------------------------------------------------------------------
 # 4. Packed Masked RMS-AdaLN:
 #    y = (rms_norm(x, eps) * sigmoid(gb[..., :C] + gamma_b) + gb[..., C:]) * mask
@@ -1401,23 +1649,27 @@ def can_fuse_adaln_packed(
         return False
     if len(x.shape) < 2 or len(gb.shape) != len(x.shape):
         return False
-    c = int(x.shape[-1])
+    xs = tuple(int(d) for d in x.shape)
+    gbs = tuple(int(d) for d in gb.shape)
+    gbis = tuple(int(d) for d in gamma_b.shape)
+    c = xs[-1]
     if c % 32 != 0 or c <= 0 or c > 1536:
         return False
-    if tuple(gb.shape[:-1]) != tuple(x.shape[:-1]) or int(gb.shape[-1]) != 2 * c:
+    if gbs[:-1] != xs[:-1] or gbs[-1] != 2 * c:
         return False
-    if int(gamma_b.shape[-1]) != c or len(gamma_b.shape) not in (1, 2):
+    if gbis[-1] != c or len(gbis) not in (1, 2):
         return False
-    if len(gamma_b.shape) == 2 and int(gamma_b.shape[0]) != 1:
+    if len(gbis) == 2 and gbis[0] != 1:
         return False
     if mask is not None:
         if not _is_tile_dram(mask) or mask.dtype != ttnn.bfloat16:
             return False
-        if tuple(mask.shape[:-1]) != tuple(x.shape[:-1]) or int(mask.shape[-1]) != 1:
+        ms = tuple(int(d) for d in mask.shape)
+        if ms[:-1] != xs[:-1] or ms[-1] != 1:
             return False
     prod = 1
-    for d in x.padded_shape[:-1]:
-        prod *= int(d)
+    for d in tuple(int(v) for v in x.padded_shape)[:-1]:
+        prod *= d
     if prod % 32 != 0:
         return False
     return True
@@ -1723,25 +1975,69 @@ def rms_adaln_packed_bw(
 
 
 def rms_adaln_packed(
-    x: ttnn.Tensor,
-    gb: ttnn.Tensor,
-    gamma_b: ttnn.Tensor,
-    mask: Optional[ttnn.Tensor],
+    x,
+    gb,
+    gamma_b,
+    mask,
     eps: float,
-) -> ttnn.Tensor:
-    """Taped/untaped fused packed masked RMS-AdaLN."""
-    from ..train import autograd as _ag
+):
+    """Taped/untaped fused packed masked RMS-AdaLN. Returns ``None`` if ineligible."""
+    from .. import ops
 
-    y = rms_adaln_packed_fwd(x, gb, gamma_b, mask, eps)
-    tape = _ag.current_tape()
-    if tape is not None:
+    if not ADALN_PACKED_FUSED:
+        return None
+    if not ops.taping():
+        if not can_fuse_adaln_packed(x, gb, gamma_b, mask):
+            return None
+        return rms_adaln_packed_fwd(x, gb, gamma_b, mask, eps)
 
-        def _bw(dy: Optional[ttnn.Tensor]):
-            if dy is None:
-                return None, None, None
-            dx, dgb, dgbias = rms_adaln_packed_bw(dy, x, gb, gamma_b, mask, eps, need_gbias=True)
-            return dx, dgb, dgbias
+    from .. import autograd as ag
 
-        tape.record((x, gb, gamma_b), (y,), _bw, name="rms_adaln_packed")
-    return y
+    tx, tgb, tgbias = ag._wrap(x), ag._wrap(gb), ag._wrap(gamma_b)
+    tm = ag._wrap(mask) if mask is not None else None
+    xv, gbv, gbiasv = tx.value, tgb.value, tgbias.value
+    mv = tm.value if tm is not None else None
+    if not can_fuse_adaln_packed(xv, gbv, gbiasv, mv):
+        return None
+
+    with ops.suspend_tape():
+        y_v = rms_adaln_packed_fwd(xv, gbv, gbiasv, mv, eps)
+
+    needs_grad = tx.requires_grad or tgb.requires_grad or tgbias.requires_grad
+    if not ag.is_grad_enabled() or not needs_grad:
+        return ag.Tensor(y_v, requires_grad=False)
+
+    parents = [tx, tgb, tgbias]
+    if tm is not None:
+        parents.append(tm)
+    reads = tuple(range(len(parents)))
+
+    def make():
+        def bw(dy):
+            dy_bf = dy if dy.dtype == ttnn.bfloat16 else ttnn.typecast(dy, ttnn.bfloat16)
+            need_gbias = tgbias.requires_grad
+            dx, dgb, dgbias = rms_adaln_packed_bw(
+                dy_bf,
+                tx.value,
+                tgb.value,
+                tgbias.value,
+                tm.value if tm is not None else None,
+                eps,
+                need_gbias=need_gbias,
+            )
+            if dy_bf is not dy:
+                ttnn.deallocate(dy_bf)
+            if tx.requires_grad:
+                tx.add_grad(dx)
+            else:
+                ttnn.deallocate(dx)
+            if tgb.requires_grad:
+                tgb.add_grad(dgb)
+            else:
+                ttnn.deallocate(dgb)
+            if dgbias is not None:
+                tgbias.add_grad(dgbias)
+        return bw
+
+    return ag._tape(y_v, parents, make, reads=reads)
 

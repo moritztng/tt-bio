@@ -105,6 +105,12 @@ def _residual(x, update, res_dtype, mask=None, low=None):
     residual and the copy the next sublayer reads; for a float32 stream and a bfloat16 update that
     is one kernel writing both (`rne_add.residual_dual`, bit-identical to add then cast)."""
     if mask is not None:
+        if x.dtype == res_dtype:
+            from . import trunk_bias_fused as _tbf
+            fused = _tbf.masked_residual_dual(x, update, mask, low=low)
+            if fused is not None:
+                ttnn.deallocate(update)
+                return fused if low is not None else fused[0]
         masked = ttnn.multiply(update, mask)
         ttnn.deallocate(update)
         update = masked
@@ -179,10 +185,25 @@ class AdaptiveNorm(Module):
         self.dtype = dtype or ttnn.bfloat16
         self.mm_ckc = mm_ckc or ckc
         w = self.weights["norm_cond.weight"].to(torch.float32)
-        self.gamma_w = self.torch_to_tt("to_gamma.0.weight", transform=lambda m: (m.float() * w).t(),
-                                        dtype=self.dtype)
         self.gamma_b = self.torch_to_tt("to_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
-        self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=self.dtype)
+        from . import trunk_bias_fused as _tbf
+        c_out = int(self.weights["to_gamma.0.weight"].shape[0])
+        if _tbf.ADALN_PACKED_FUSED and self.dtype == ttnn.bfloat16 and c_out % 32 == 0 and c_out <= 1536:
+            self.gb_w = self.torch_to_tt(
+                "to_gamma.0.weight",
+                transform=lambda m: torch.cat(
+                    [(m.float() * w).t(), (self.weights["to_beta.weight"].float() * w).t()],
+                    dim=1,
+                ),
+                dtype=self.dtype,
+            )
+            self.gamma_w = None
+            self.beta_w = None
+        else:
+            self.gb_w = None
+            self.gamma_w = self.torch_to_tt("to_gamma.0.weight", transform=lambda m: (m.float() * w).t(),
+                                            dtype=self.dtype)
+            self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=self.dtype)
 
     def __call__(self, x, cond, mask, cn=None):
         """`cn` is rms0(cond) when the caller already has it."""
@@ -190,6 +211,41 @@ class AdaptiveNorm(Module):
         own = cn is None
         if own:
             cn = _rms(cond, None, ckc)
+        if self.gb_w is not None:
+            from . import trunk_bias_fused as _tbf
+            gb = self._lin(cn, self.gb_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            if own:
+                ttnn.deallocate(cn)
+            fused = _tbf.rms_adaln_packed(x, gb, self.gamma_b, mask, EPS)
+            if fused is not None:
+                ttnn.deallocate(gb)
+                return fused
+            # Fallback if shape/layout is ineligible
+            sx = [int(d) for d in gb.shape]
+            c = sx[-1] // 2
+            beg0, end0 = [0] * len(sx), list(sx)
+            end0[-1] = c
+            beg1, end1 = [0] * len(sx), list(sx)
+            beg1[-1] = c
+            g0 = ttnn.slice(gb, beg0, end0)
+            beta = ttnn.slice(gb, beg1, end1)
+            ttnn.deallocate(gb)
+            g_pre = ttnn.add(g0, self.gamma_b)
+            ttnn.deallocate(g0)
+            xn = _rms(x, None, ckc)
+            if GATE_FUSE_TAPED and ops.taping():
+                prod = _mul_sigmoid(xn, g_pre)
+                ttnn.deallocate(g_pre)
+            else:
+                gamma = ttnn.sigmoid(g_pre)
+                ttnn.deallocate(g_pre)
+                prod = ttnn.multiply(xn, gamma)
+                ttnn.deallocate(gamma)
+            out = ttnn.add(prod, beta)
+            ttnn.deallocate(xn)
+            ttnn.deallocate(prod)
+            ttnn.deallocate(beta)
+            return _mul_mask(out, mask)
         if GATE_FUSE_TAPED and ops.taping():
             from .. import rms_adaln as _RA
             g_pre = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype,
@@ -661,8 +717,15 @@ class PairUpdate(Module):
         self.ln_b = self.torch_to_tt("layer_norm_in.bias", transform=ident, dtype=self.dtype)
         p = self.weights["linear_x.weight"].shape[0] // 2
         x_wd = ttnn.bfloat8_b if bfp8_mode in ("trunk", "trunk_act") else self.dtype
-        self.xi_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[:p].t(), dtype=x_wd)
-        self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=x_wd)
+        from . import trunk_bias_fused as _tbf
+        if _tbf.OPM_FUSED and self.pair_write == "hadamard" and p % 32 == 0:
+            self.xij_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w.t(), dtype=x_wd)
+            self.xi_w = None
+            self.xj_w = None
+        else:
+            self.xij_w = None
+            self.xi_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[:p].t(), dtype=x_wd)
+            self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=x_wd)
         self.tri_out = TriangleMultiplication(False, _trimul_weights(self.scope("tri_mult_out")), self.mm_ckc)
         self.tri_in = TriangleMultiplication(True, _trimul_weights(self.scope("tri_mult_in")), self.mm_ckc)
         self.tri_out.mask01 = self.tri_in.mask01 = True   # the pair mask is the outer product of a 0/1 token mask
@@ -683,11 +746,23 @@ class PairUpdate(Module):
     def _factors(self, x, mask):
         """The write's per-token factors pi, pj [b, n, pair], masked per token for the Hadamard write."""
         ckc = self.compute_kernel_config
-        h = ttnn.layer_norm(_mul_mask(x, mask), weight=self.ln_w, bias=self.ln_b, epsilon=EPS,
+        xm = _mul_mask(x, mask)
+        h = ttnn.layer_norm(xm, weight=self.ln_w, bias=self.ln_b, epsilon=EPS,
                             compute_kernel_config=ckc)
-        pi = self._lin(h, self.xi_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
-        pj = self._lin(h, self.xj_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
-        ttnn.deallocate(h)
+        if xm is not x:
+            ttnn.deallocate(xm)
+        if self.xij_w is not None:
+            xij = self._lin(h, self.xij_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            ttnn.deallocate(h)
+            b, n, w2 = (int(d) for d in xij.shape)
+            c = w2 // 2
+            pi = ttnn.slice(xij, [0, 0, 0], [b, n, c])
+            pj = ttnn.slice(xij, [0, 0, c], [b, n, w2])
+            ttnn.deallocate(xij)
+        else:
+            pi = self._lin(h, self.xi_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            pj = self._lin(h, self.xj_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            ttnn.deallocate(h)
         if self.pair_write == "hadamard" and mask is not None:
             pi, pj = ttnn.multiply(pi, mask), ttnn.multiply(pj, mask)
         return pi, pj
@@ -698,6 +773,30 @@ class PairUpdate(Module):
         The Hadamard write comes back masked: its factors are masked per token, which is the pair
         mask's mi * mj, so the [n, n, pair] product never needs a mask of its own. Returns
         `(update, masked)`."""
+        if self.xij_w is not None and self.pair_write == "hadamard":
+            ckc = self.compute_kernel_config
+            xm = _mul_mask(x, mask)
+            h = ttnn.layer_norm(xm, weight=self.ln_w, bias=self.ln_b, epsilon=EPS,
+                                compute_kernel_config=ckc)
+            if xm is not x:
+                ttnn.deallocate(xm)
+            xij = self._lin(h, self.xij_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            ttnn.deallocate(h)
+            from . import trunk_bias_fused as _tbf
+            out = _tbf.pair_outer_hadamard(xij, None, mask)
+            if out is not None:
+                ttnn.deallocate(xij)
+                return out, True
+            b, n, w2 = (int(d) for d in xij.shape)
+            c = w2 // 2
+            pi = ttnn.slice(xij, [0, 0, 0], [b, n, c])
+            pj = ttnn.slice(xij, [0, 0, c], [b, n, w2])
+            ttnn.deallocate(xij)
+            if mask is not None:
+                pi, pj = ttnn.multiply(pi, mask), ttnn.multiply(pj, mask)
+            pi4 = ttnn.reshape(pi, (b, 1, n, c))
+            pj4 = ttnn.reshape(pj, (b, n, 1, c))
+            return ttnn.multiply(pj4, pi4), True
         pi, pj = self._factors(x, mask)
         hadamard = self.pair_write == "hadamard"
         b, n, c = (int(d) for d in pi.shape)
@@ -1254,6 +1353,11 @@ class Trunk(Module):
     def _group_biases(self, k, zb, mask_scaled):
         """The pre-scaled [b, heads, n, n] pair bias of every block in `bias_groups[k]`."""
         g = self.bias_groups[k]
+        from . import trunk_bias_fused as _tbf
+        if _tbf.GB_FUSED and getattr(self, "bias_ws", None) is not None and (BIAS_RMS_TAPED or not ops.taping()):
+            out = _tbf.group_biases(zb, self.bias_ws[k], self.n_heads, len(g), EPS, mask_scaled=mask_scaled)
+            if out is not None:
+                return out
         if self._bias_fused(k, zb, mask_scaled):
             out = dit_pair_bias.rms_pair_bias(zb, self.bias_wts[k], EPS, self.n_heads, n_out=len(g),
                                               fidelity=self.compute_kernel_config.math_fidelity)
