@@ -2,14 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Pipelined LayerNorm / RMSNorm backward writer with in-kernel cross-core L1 semaphore reduction
-// for dgamma and dbeta (tt_bio/lnbw.py).
-// - Uses noc_async_writes_flushed() per row instead of per-row noc_async_write_barrier().
-// - When DO_W && IN_KERNEL_RED: all NUM_CORES cores scatter their 2x64B row-0 fp32 partials
-//   directly into the designated tile rows on N_RED_CORES reducer cores (0..N_RED_CORES-1),
-//   synchronize via a single MeshTrace-safe semaphore, let compute REDUCE_COL the <=4 tiles
-//   in hardware FPU, and write the final [1, K] fp32 dgamma/dbeta directly to DRAM (zero
-//   intermediate [n_cores, 1, K] DRAM alloc, zero lead_sum dispatch).
+// Pipelined LayerNorm / RMSNorm backward writer with streaming CH4 tile writes and
+// exact 24-bit IEEE-754 fp32 in-kernel cross-core L1 semaphore reduction (tt_bio/lnbw.py).
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
@@ -33,6 +27,7 @@ FORCE_INLINE void zero_tail_rows(uint32_t base_addr, uint32_t num_cores, uint32_
         }
     }
 }
+
 FORCE_INLINE void fold_32_rows_exact_fp32(uint32_t tile_addr) {
     // Sum all 32 rows of a 32x32 fp32 tile into row 0 in exact IEEE-754 fp32, then zero rows 1..31.
     volatile tt_l1_ptr float* p = reinterpret_cast<volatile tt_l1_ptr float*>(tile_addr);
@@ -86,6 +81,7 @@ void kernel_main() {
     constexpr uint32_t N_RED_TILES = get_compile_time_arg_val(6);
     constexpr uint32_t ROUNDS = get_compile_time_arg_val(7);
     constexpr uint32_t SEM_ID = get_compile_time_arg_val(8);
+    constexpr uint32_t CH4 = (Wt % 4 == 0) ? 4 : ((Wt % 2 == 0) ? 2 : 1);
 
     constexpr uint32_t cb_out = 16;
     constexpr uint32_t cb_wo_gn = 20;
@@ -99,7 +95,6 @@ void kernel_main() {
     const auto sd = TensorAccessor(d_args, dst_addr);
     const uint32_t tb = get_tile_size(cb_out);
 
-    // Pre-read shared L1 bases for in-kernel reduction before any CB advance.
     uint32_t rx_gn_base = 0;
     uint32_t rx_b_base = 0;
     const uint32_t core = DO_W ? get_arg_val<uint32_t>(2) : 0;
@@ -108,7 +103,6 @@ void kernel_main() {
         if constexpr (DO_BETA) {
             rx_b_base = get_write_ptr(cb_red_b);
         }
-        // Reducer cores zero ONLY unused tail rows (>= NUM_CORES), disjoint from all senders.
         if (core < N_RED_CORES) {
             zero_tail_rows(rx_gn_base, NUM_CORES, N_RED_TILES, ROUNDS);
             if constexpr (DO_BETA) {
@@ -117,15 +111,18 @@ void kernel_main() {
         }
     }
 
+    // Stream CH4 tiles at a time so DRAM writes overlap compute's dx epilogue.
     for (uint32_t r = 0; r < num_rows; ++r) {
         const uint32_t page = (first_row + r) * Wt;
-        cb_wait_front(cb_out, Wt);
-        uint32_t rd = get_read_ptr(cb_out);
-        for (uint32_t j = 0; j < Wt; ++j, rd += tb) {
-            noc_async_write_page(page + j, sd, rd);
+        for (uint32_t i = 0; i < Wt; i += CH4) {
+            cb_wait_front(cb_out, CH4);
+            uint32_t rd = get_read_ptr(cb_out);
+            for (uint32_t k = 0; k < CH4; ++k, rd += tb) {
+                noc_async_write_page(page + i + k, sd, rd);
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(cb_out, CH4);
         }
-        noc_async_writes_flushed();
-        cb_pop_front(cb_out, Wt);
     }
 
     if constexpr (DO_W) {
@@ -133,7 +130,6 @@ void kernel_main() {
         const uint32_t ta = get_tile_size(cb_wo_gn);
 
         if constexpr (!IN_KERNEL_RED) {
-            // Single-core fast path (NUM_CORES == 1): write [1, K] directly to DRAM.
             if (num_rows > 0) {
                 cb_wait_front(cb_wo_gn, Wt);
                 uint32_t ra = get_read_ptr(cb_wo_gn);
@@ -154,14 +150,12 @@ void kernel_main() {
                 }
             }
         } else {
-            // Cross-core L1 tile-row scatter -> hardware Tensix REDUCE_COL on reducer cores.
             const uint32_t sem_addr = get_semaphore(SEM_ID);
             const uint32_t tile_idx = core >> 5;
             const uint32_t row_in_tile = core & 31;
             const uint32_t off0 = (row_in_tile < 16) ? (row_in_tile * 64) : (2048 + (row_in_tile - 16) * 64);
             const uint32_t off1 = (row_in_tile < 16) ? (1024 + row_in_tile * 64) : (3072 + (row_in_tile - 16) * 64);
 
-            // Scatter dgamma row-0 partials (2x64B per tile j) into reducer core (j % N_RED_CORES).
             cb_wait_front(cb_wo_gn, Wt);
             uint32_t ra = get_read_ptr(cb_wo_gn);
             for (uint32_t j = 0; j < Wt; ++j, ra += ta) {
@@ -194,7 +188,6 @@ void kernel_main() {
                 cb_pop_front(cb_wo_gn, Wt);
             }
 
-            // Ensure all scattered partials land in reducer L1 before signaling.
             noc_async_write_barrier();
             for (uint32_t rc = 0; rc < N_RED_CORES; ++rc) {
                 const uint32_t packed_xy = get_common_arg_val<uint32_t>(3 + rc);
@@ -209,7 +202,6 @@ void kernel_main() {
                 noc_semaphore_wait(sem_ptr, NUM_CORES);
                 noc_semaphore_set(sem_ptr, 0);
 
-                // Hand full ROUNDS * N_RED_TILES buffer to compute (wraps CB pointers cleanly for MeshTrace).
                 cb_reserve_back(cb_red_gn, ROUNDS * N_RED_TILES);
                 cb_push_back(cb_red_gn, ROUNDS * N_RED_TILES);
                 if constexpr (DO_BETA) {
