@@ -43,6 +43,7 @@ MIN_ROWS = 128 * 128
 #: mm_pair_bench at [1, 288, 288, K]. Keys not here keep ttnn's plan.
 _BLOCK = {
     (4, 4): (8, 4, 1, 4, 1),
+    (4, 8): (8, 4, 2, 2, 2),
     (4, 12): (4, 4, 2, 2, 2),
     (4, 16): (4, 4, 4, 1, 4),
     (4, 32): (8, 4, 4, 1, 4),
@@ -58,8 +59,21 @@ _BLOCK = {
 #: against ttnn.linear's bfp8 call), fc2 reads both bfp8 (0.193 -> 0.140 ms).
 #: Any other bfp8 call declines.
 _BLOCK_TR = {
-    "bf16": {(12, 24): (8, 4, 4, 1, 4), (24, 12): (4, 4, 2, 2, 2)},
-    "b8": {(12, 24): (8, 6, 4, 1, 4), (24, 12): (4, 6, 2, 2, 2)},
+    "bf16": {
+        (12, 24): (8, 4, 4, 1, 4), (24, 12): (4, 4, 2, 2, 2),
+        # RFD4 TriMul at c_z=384, hidden=256 (mbs=4, M=262144, swept on BH 1350 MHz):
+        # gp_in 6.43 -> 2.96 ms, gp_in_dX 7.99 -> 2.08 ms, out_proj 2.58 -> 1.03 ms,
+        # out_dX 1.65 -> 0.99 ms, g_out 2.81 -> 1.25 ms.
+        (12, 32): (8, 4, 4, 1, 4), (32, 12): (8, 8, 2, 2, 2),
+        (8, 12): (8, 8, 2, 2, 2), (12, 8): (8, 6, 4, 1, 4),
+        (12, 12): (8, 6, 2, 2, 2),
+    },
+    "b8": {
+        (12, 24): (8, 6, 4, 1, 4), (24, 12): (4, 6, 2, 2, 2),
+        (12, 32): (8, 4, 4, 1, 4), (32, 12): (8, 8, 2, 2, 2),
+        (8, 12): (4, 8, 2, 2, 2), (12, 8): (8, 6, 4, 1, 4),
+        (12, 12): (8, 6, 2, 2, 2),
+    },
 }
 
 #: (calls served, calls declined), cumulative; sample at a round boundary.
@@ -97,7 +111,7 @@ def config(x, w, transpose_b: bool = False):
     bf16 = dts == (ttnn.bfloat16, ttnn.bfloat16)
     from .tenstorrent import lever
     tr = _BLOCK_TR["bf16" if bf16 else "b8"] if lever("pair_mm_tr") else {}
-    table = {**_BLOCK, **tr} if bf16 else tr
+    table = {**_BLOCK, **tr}
     shape = [int(d) for d in x.shape]      # ttnn.Shape does not support slicing
     K, N = (int(w.shape[1]), int(w.shape[0])) if transpose_b else (int(w.shape[0]), int(w.shape[1]))
     if shape[-1] != K or K % 32 or N % 32:

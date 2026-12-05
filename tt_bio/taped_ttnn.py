@@ -221,9 +221,15 @@ def _v_matmul(shipped, args, kwargs):
     # ones arrive here as the model wrote them. `experimental.minimal_matmul` takes its
     # operands by keyword and has no `core_grid`, so only the positional `ttnn.matmul` form
     # is in range; `mm_layout.plan` is the identity with the lever off.
-    if shipped is ttnn.matmul and len(ra) > 1:
-        rk = _mm_layout.plan(ra[0], ra[1], rk)
-    out_v = shipped(*ra, **rk)
+    out_v = None
+    if not ta and not tb and len(b.value.shape) == 2 and bias is None and "config" not in rk:
+        from . import pair_mm as _pmm
+        out_v = _pmm.matmul(a.value, b.value, None, cfg, rk.get("dtype"),
+                            memory_config=rk.get("memory_config"))
+    if out_v is None:
+        if len(ra) > 1 and "config" not in rk:
+            rk = _mm_layout.plan(ra[0], ra[1], rk)
+        out_v = shipped(*ra, **rk)
     ashape, bshape = a.value.shape, b.value.shape
 
     def make():
@@ -1513,6 +1519,54 @@ def _k_rne_add_masked(shipped, args, kwargs):
         return bw
 
     return ag._tape(out_v, [a, b], make, reads=())
+
+
+@_kernel("rms_adaln")
+def _k_rms_adaln(shipped, args, kwargs):
+    """`tt_bio.rms_adaln.rms_adaln`'s entry: `rms_norm(x, eps) * sigmoid(g_pre) + beta`.
+
+    Forward fuses RMSNorm + sigmoid-gate + shift into one Tensix program and drops `xn`/`prod`.
+    Backward runs `rms_adaln_bw(g, x, g_pre, eps)` -> `(dx, dg_pre)` in one program, with
+    `dbeta = g` directly. `reads=(0, 1)` drops `beta` from the tape.
+    """
+    x, g_pre, beta = _wrap(args[0]), _wrap(args[1]), _wrap(args[2])
+    ra, rk = _raw(args, kwargs)
+    out_v = shipped(*ra, **rk)
+    if out_v is None:
+        return None
+    eps = float(ra[3]) if len(ra) > 3 else float(rk.get("eps", 1e-5))
+
+    def make():
+        from . import rms_adaln as _RA
+
+        def bw(g):
+            if beta.requires_grad:
+                beta.add_grad(g)
+            if not (x.requires_grad or g_pre.requires_grad):
+                return
+            res = _RA.rms_adaln_bw(g, x.value, g_pre.value, eps)
+            if res is not None:
+                dx, dg = res
+            else:
+                xn = ttnn.rms_norm(x.value, epsilon=eps)
+                s = ttnn.sigmoid(g_pre.value)
+                dxn = ttnn.multiply(g, s)
+                dg = ttnn.multiply(ttnn.multiply(dxn, xn), ttnn.rsub(s, 1.0))
+                ttnn.deallocate(s)
+                ttnn.deallocate(xn)
+                dx = ag._layer_norm_bw(dxn, x.value, None, eps, center=False)
+                ttnn.deallocate(dxn)
+            if x.requires_grad:
+                x.add_grad(dx)
+            else:
+                ttnn.deallocate(dx)
+            if g_pre.requires_grad:
+                g_pre.add_grad(dg)
+            else:
+                ttnn.deallocate(dg)
+        return bw
+
+    return ag._tape(out_v, [x, g_pre, beta], make, reads=(0, 1))
 
 
 @_kernel("pair_relu")
