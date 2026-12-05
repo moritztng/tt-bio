@@ -227,7 +227,7 @@ def _v_matmul(shipped, args, kwargs):
         out_v = _pmm.matmul(a.value, b.value, None, cfg, rk.get("dtype"),
                             memory_config=rk.get("memory_config"))
     if out_v is None:
-        if len(ra) > 1 and "config" not in rk:
+        if shipped is ttnn.matmul and len(ra) > 1 and "config" not in rk:
             rk = _mm_layout.plan(ra[0], ra[1], rk)
         out_v = shipped(*ra, **rk)
     ashape, bshape = a.value.shape, b.value.shape
