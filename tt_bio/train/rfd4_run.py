@@ -574,8 +574,17 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     ap.add_argument("--resident", action="store_true",
                     help="device-resident training (D89): DeviceOptimizer (Muon+Adam+clip+EMA), "
                          "DeviceFolds (on-card fold_bwd+refold), and DeviceHeads + on-card insertion loss")
-    ap.add_argument("--ns-mode", choices=("fp32", "hyb_e1", "split2_fast", "split2", "split2_hifi4"), default="fp32",
+    ap.add_argument("--ns-mode",
+                    choices=("fp32", "fp32_hifi2", "fp32_lofi", "bf16_hifi2", "bf16_lofi",
+                             "hyb_e1", "split2_fast", "split2", "split2_hifi4"),
+                    default="fp32",
                     help="Newton-Schulz precision mode for DeviceOptimizer under --resident")
+    ap.add_argument("--train-fidelity", choices=("hifi4", "hifi2", "lofi"), default="hifi4",
+                    help="MathFidelity for non-fp32 trunk forward and backward matmuls (keeps attn_fp32/LN/softmax at HiFi4)")
+    ap.add_argument("--train-bfp8", choices=("none", "mlp", "trunk"), default="none",
+                    help="selective bfloat8_b weight storage for trunk linears (fp32 masters/grads/opt states unchanged)")
+    ap.add_argument("--ccl-num-links", type=int, default=2,
+                    help="Ethernet links per axis for intra-Galaxy CCL collectives under --mesh (default: 2)")
     ap.add_argument("--ema-decay", type=float, default=0.999,
                     help="EMA decay for DeviceOptimizer under --resident (<0 disables EMA)")
     ap.add_argument("--mesh", default="",
@@ -674,6 +683,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         a.cand_levers = "training"   # and the serving levers in the candidate pass (r4t-perf K2/K14)
         a.win_pair = "host"      # and the card pair-builder backward (r4t-perf P2)
         a.win_pre = "tape"       # exact control runs unmodified pre-final cycles
+        a.train_fidelity = "hifi4"
+        a.train_bfp8 = "none"
     if a.curve_dump and a.dp_cards:
         raise SystemExit("--curve-dump is a single-card leg: every rank would append to one CurveLog")
     if a.dp_cards and a.dp_rank < 0:
@@ -835,7 +846,9 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         glue.pair_split = PairSplit(glue.pair_repr_builder)
         card_pair.append(PairOnCard(glue.pair_split, dev))
         return card_pair[0]
-    trunk = E.load_trunk(glue, state, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on")   # an unrecorded build for the lever set and dtypes; build() replaces it
+    _prev_bw_fid = ag.set_matmul_bw_fidelity(a.train_fidelity)
+    _trunk_prec_kw = dict(matmul_fidelity=a.train_fidelity, bfp8_mode=a.train_bfp8)
+    trunk = E.load_trunk(glue, state, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on", **_trunk_prec_kw)   # an unrecorded build for the lever set and dtypes; build() replaces it
 
     RB = {}
 
@@ -899,7 +912,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         close_rec()
         if lazy or not inline:
             with folds.recording(device_pack=pack) as sd:
-                trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on")
+                trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on", **_trunk_prec_kw)
                 if in_proj:
                     RB["trimuls"] = len([m.train_in_proj() for m in trimuls(trunk)])
                 ttnn.synchronize_device(dev); _rb2 = time.time()
@@ -908,7 +921,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         else:
             rec = folds.recording(device_pack=pack)
             sd = rec.__enter__()
-            trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on")
+            trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on", **_trunk_prec_kw)
             if in_proj:
                 RB["trimuls"] = len([m.train_in_proj() for m in trimuls(trunk)])
             # The trimul chunk width depends on the batch: the K-candidate pass fills its own width, and the
@@ -2538,7 +2551,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         dfolds = DeviceFolds(state_res, dev)
         _grad_ckpt = True if a.grad_checkpoint == "on" else (False if a.grad_checkpoint == "off" else None)
         with dfolds.recording(device_pack=pack) as sd:
-            trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on")
+            trunk = E.load_trunk(glue, sd, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on", **_trunk_prec_kw)
             trunk.grad_checkpoint = _grad_ckpt
             RB["prewarmed"] = len([m.prewarm(a.n, 1) for m in trimuls(trunk) if hasattr(m, "prewarm")])
             if real:
@@ -2624,6 +2637,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 full_shape=full_mesh_shape,
                 replicated_names=set(host_glue_params),
                 use_zero1_muon=a.spmd_zero1,
+                num_links=max(1, int(a.ccl_num_links)),
             )
         if real and a.cand_pair == "card" and a.win_pair == "card":
             from tt_bio.train.rfd4_pair import ResidentPairBuilder
@@ -3259,6 +3273,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             spmd_fields["trace_refusals"] = list(spmd_tracer.refusal_reasons)
                     if "sync_s" in opt_info:
                         spmd_fields["sync_s"] = opt_info["sync_s"]
+                    if "opt_phase" in opt_info:
+                        spmd_fields["opt_phase"] = opt_info["opt_phase"]
                     if cons_ok is not None:
                         spmd_fields["consensus_ok"] = bool(cons_ok)
                         spmd_fields["consensus_checked"] = int(cons_n)
@@ -3441,6 +3457,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             os.makedirs(os.path.dirname(os.path.abspath(a.dump_master_np)), exist_ok=True)
             _np.savez(a.dump_master_np, **hm)
     finally:
+        ag.set_matmul_bw_fidelity(_prev_bw_fid)
         stop.set()
         if mlog is not None:
             mlog.close()
