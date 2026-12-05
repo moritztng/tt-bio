@@ -201,13 +201,16 @@ def dw_2d_eligible(a, b, *, dtype=None) -> bool:
     if not DW_2D or (dtype is not None and dtype != ttnn.float32):
         return False
     try:
-        if a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
+        if (len(a.shape) != 2 or len(b.shape) != 2
+                or a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
+                or a.layout != ttnn.TILE_LAYOUT or b.layout != ttnn.TILE_LAYOUT):
             return False
-        dims = _dw_tile_dims(a, b)
-        if dims is None:
+        K, M = int(a.shape[0]), int(a.shape[1])
+        Kb, N = int(b.shape[0]), int(b.shape[1])
+        if K != Kb or K % 32 or M % 32 or N % 32:
             return False
-        _, _, _, Kt, Mt, Nt = dims
-        if Kt < 32 or max(Mt, Nt) < 4 or Mt * Nt < 12 or Mt * Nt > 1024:
+        Kt, Mt, Nt = K // 32, M // 32, N // 32
+        if Kt < 32 or Mt < 4 or Nt < 4 or Mt * Nt <= 32 or Mt * Nt > 1024:
             return False
         return _dram_interleaved(a) and _dram_interleaved(b)
     except Exception:  # noqa: BLE001
@@ -222,13 +225,16 @@ def _dw_2d_plan(a, b, kw: dict) -> dict:
     if kw.get("dtype") != ttnn.float32:
         return kw
     try:
-        if a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
+        if (len(a.shape) != 2 or len(b.shape) != 2
+                or a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
+                or a.layout != ttnn.TILE_LAYOUT or b.layout != ttnn.TILE_LAYOUT):
             return kw
-        dims = _dw_tile_dims(a, b)
-        if dims is None:
+        K, M = int(a.shape[0]), int(a.shape[1])
+        Kb, N = int(b.shape[0]), int(b.shape[1])
+        if K != Kb or K % 32 or M % 32 or N % 32:
             return kw
-        _, _, _, Kt, Mt, Nt = dims
-        if Kt < 32 or max(Mt, Nt) < 4 or Mt * Nt < 12 or Mt * Nt > 1024:
+        Kt, Mt, Nt = K // 32, M // 32, N // 32
+        if Kt < 32 or Mt < 4 or Nt < 4 or Mt * Nt <= 32 or Mt * Nt > 1024:
             return kw
         if not (_dram_interleaved(a) and _dram_interleaved(b)):
             DW_2D_REACH["declined: not DRAM interleaved"] += 1
