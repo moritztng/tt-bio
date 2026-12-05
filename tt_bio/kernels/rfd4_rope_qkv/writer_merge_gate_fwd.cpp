@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Fused Post-SDPA Head-Merge (+ optional typecast + optional sigmoid-gate) forward writer.
-// Writes flat [B, N, H*D] tiles sequentially from cb_out to DRAM in GRAN-tile blocks.
+// Fused Post-SDPA Head-Merge (+ optional typecast + optional sigmoid-gate) forward writer (v2).
+// Uses noc_async_writes_flushed() inside the loop + single noc_async_write_barrier() at exit.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -28,7 +28,8 @@ void kernel_main() {
         for (uint32_t j = 0; j < n; ++j, ++p, rd += to) {
             noc_async_write_page(p, sout, rd);
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_out, n);
     }
+    noc_async_write_barrier();
 }
