@@ -2,14 +2,15 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Batched TriMul fused move_back + LayerNorm gather+writer (tt_bio/rfd4/trimul_bmm_fused.py).
-// Waits on C = Ct*32 BF16 channel tiles in cb_stage (c_24) for unit (b, it, jt),
-// pipelines across 32 rows il = 0..31:
-//   1. Gathers Ct row tiles from cb_stage -> cb_in (c_1, depth 2*Ct).
-//   2. Drains previous row's Ct normalized BF16 tiles from cb_out (c_16, depth 2*Ct) -> DRAM [B, N, N, C].
+// Batched TriMul fused move_back + LayerNorm NOC1 odd-row gather + DRAM writer (tt_bio/rfd4/trimul_bmm_fused.py).
+// Partner to reader_move_back_ln.cpp:
+//   - Waits on sem_ready, gathers odd rows (1,3,...,31) -> cb_in1 (c_5) on NOC1 in parallel with BRISC
+//     gathering even rows (0,2,...,30) -> cb_in0 (c_1) on NOC0, while streaming normalized rows
+//     from cb_out (c_16) -> DRAM [B, N, N, C] with bank-staggered column order.
 //
 // Common runtime args: dst_addr.
-// Per-core runtime args: first_unit, num_units.
+// Per-core runtime args: first_unit, num_units, bank_shift.
+// Compile-time args: Nt, Ct, STAGE_DEPTH, sem_ready_id, sem_done_id, TensorAccessorArgs<5>(dst).
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -17,12 +18,19 @@ void kernel_main() {
 
     const uint32_t first_unit = get_arg_val<uint32_t>(0);
     const uint32_t num_units = get_arg_val<uint32_t>(1);
+    const uint32_t bank_shift = get_arg_val<uint32_t>(2);
+    if (num_units == 0) {
+        return;
+    }
 
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
     constexpr uint32_t Ct = get_compile_time_arg_val(1);
+    constexpr uint32_t STAGE_DEPTH = get_compile_time_arg_val(2);
+    constexpr uint32_t sem_ready_id = get_compile_time_arg_val(3);
+    constexpr uint32_t sem_done_id = get_compile_time_arg_val(4);
     constexpr uint32_t C_TILES = Ct * 32;
 
-    constexpr uint32_t cb_in = 1;
+    constexpr uint32_t cb_in1 = 5;
     constexpr uint32_t cb_out = 16;
     constexpr uint32_t cb_stage = 24;
 
@@ -35,16 +43,22 @@ void kernel_main() {
     constexpr uint32_t FACE_ROW_BYTES = FACE_W * BF16_BYTES;        // 32
     constexpr uint32_t FACE_BYTES = FACE_H * FACE_W * BF16_BYTES;   // 512
 
-    constexpr auto dst_args = TensorAccessorArgs<2>();
+    constexpr auto dst_args = TensorAccessorArgs<5>();
     const auto sd = TensorAccessor(dst_args, dst_addr);
+
+    const uint32_t stage_base0 = get_read_ptr(cb_stage);
+    volatile tt_l1_ptr uint32_t* sem_ready_ptr =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready_id));
+    const uint64_t sem_done_noc = get_noc_addr(get_semaphore(sem_done_id));
 
     constexpr uint32_t N = Nt * TILE_H;
     constexpr uint32_t NtNt = Nt * Nt;
     constexpr uint32_t NtCt = Nt * Ct;
+    const uint32_t bs_ct = bank_shift % Ct;
 
-    auto gather_row = [&](uint32_t stage_base, uint32_t il) {
-        cb_reserve_back(cb_in, Ct);
-        uint32_t dst_tile = get_write_ptr(cb_in);
+    auto gather_odd_row = [&](uint32_t stage_base, uint32_t il) {
+        cb_reserve_back(cb_in1, Ct);
+        uint32_t dst_tile = get_write_ptr(cb_in1);
         const uint32_t il_off = (il / FACE_H) * NUM_FACES_W * FACE_BYTES
                               + (il % FACE_H) * FACE_ROW_BYTES;
         for (uint32_t ct = 0; ct < Ct; ++ct, dst_tile += TILE_BYTES) {
@@ -73,39 +87,47 @@ void kernel_main() {
             }
         }
         noc_async_read_barrier();
-        cb_push_back(cb_in, Ct);
+        cb_push_back(cb_in1, Ct);
     };
 
     auto write_row = [&](uint32_t out_page) {
         cb_wait_front(cb_out, Ct);
-        uint32_t rd = get_read_ptr(cb_out);
-        for (uint32_t t = 0; t < Ct; ++t, rd += TILE_BYTES) {
-            noc_async_write(rd, sd.get_noc_addr(out_page + t), TILE_BYTES);
+        const uint32_t rd_base = get_read_ptr(cb_out);
+        uint32_t t = bs_ct;
+        for (uint32_t tt = 0; tt < Ct; ++tt) {
+            noc_async_write_page(out_page + t, sd, rd_base + t * TILE_BYTES);
+            if (++t == Ct) t = 0;
         }
         noc_async_writes_flushed();
         cb_pop_front(cb_out, Ct);
     };
 
-    for (uint32_t u = first_unit; u < first_unit + num_units; ++u) {
+    for (uint32_t ui = 0; ui < num_units; ++ui) {
+        const uint32_t u = first_unit + ui;
         const uint32_t b = u / NtNt;
         const uint32_t rem = u - b * NtNt;
         const uint32_t it = rem / Nt;
         const uint32_t jt = rem - it * Nt;
 
-        cb_wait_front(cb_stage, C_TILES);
-        const uint32_t stage_base = get_read_ptr(cb_stage);
+        noc_semaphore_wait_min(sem_ready_ptr, ui + 1);
+        const uint32_t stage_base =
+            stage_base0 + ((STAGE_DEPTH >= 2) ? ((ui & 1u) * C_TILES * TILE_BYTES) : 0u);
         noc_async_read_one_packet_set_state(get_noc_addr(stage_base), FACE_ROW_BYTES);
 
         uint32_t out_page = ((b * N + it * TILE_H) * Nt + jt) * Ct;
-        gather_row(stage_base, 0);
-        for (uint32_t il = 1; il < TILE_H; ++il) {
-            gather_row(stage_base, il);
+        gather_odd_row(stage_base, 1);
+        write_row(out_page);
+        out_page += NtCt;
+        for (uint32_t k = 1; k < 16; ++k) {
+            gather_odd_row(stage_base, 2 * k + 1);
+            write_row(out_page);
+            out_page += NtCt;
             write_row(out_page);
             out_page += NtCt;
         }
+        noc_semaphore_inc(sem_done_noc, 1);
         write_row(out_page);
-
-        cb_pop_front(cb_stage, C_TILES);
     }
     noc_async_write_barrier();
+    noc_async_atomic_barrier();
 }
