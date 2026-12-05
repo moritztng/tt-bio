@@ -85,28 +85,32 @@ void kernel_main() {
                             : 0;
         *valid_ptr = 1;
         const uint32_t xfer_bytes = ((SWAP_MN == 0) ? pn : pm) * KB * src_tile_bytes;
+        const uint32_t kk_shift = ((SWAP_MN == 0) ? n_start : m_start) % KB;
 
         for (uint32_t c = 0; c < N_CHUNKS; ++c) {
             cb_reserve_back(cb_src, SLOT_TILES);
             const uint32_t l1_base = get_write_ptr(cb_src);
             const uint32_t k0 = c * KB;
-            uint32_t dst = l1_base;
             if constexpr (SWAP_MN == 0) {
-                // G chunk: [KB, pn] in [kk * pn + n] order (contiguous row-major DRAM tiles).
-                for (uint32_t kk = 0; kk < KB; ++kk) {
+                // G chunk: [KB, pn] in [kk * pn + n] order, bank-staggered across senders.
+                const uint32_t row_bytes = pn * src_tile_bytes;
+                for (uint32_t ki = 0; ki < KB; ++ki) {
+                    const uint32_t kk = (ki + kk_shift < KB) ? (ki + kk_shift) : (ki + kk_shift - KB);
                     const uint32_t row_off = (k0 + kk) * NT + n_start;
-                    for (uint32_t n = 0; n < pn; ++n) {
+                    uint32_t dst = l1_base + kk * row_bytes;
+                    for (uint32_t n = 0; n < pn; ++n, dst += src_tile_bytes) {
                         noc_async_read_tile(row_off + n, s_src, dst);
-                        dst += src_tile_bytes;
                     }
                 }
             } else {
-                // X chunk: [pm, KB] in [m * KB + kk] order.
-                for (uint32_t m = 0; m < pm; ++m) {
-                    const uint32_t col = m_start + m;
-                    for (uint32_t kk = 0; kk < KB; ++kk) {
-                        noc_async_read_tile((k0 + kk) * MT + col, s_src, dst);
-                        dst += src_tile_bytes;
+                // X chunk: [pm, KB] in [m * KB + kk] order; kk outer / m inner spreads across GDDR6 banks.
+                const uint32_t dst_stride = KB * src_tile_bytes;
+                for (uint32_t ki = 0; ki < KB; ++ki) {
+                    const uint32_t kk = (ki + kk_shift < KB) ? (ki + kk_shift) : (ki + kk_shift - KB);
+                    const uint32_t row_off = (k0 + kk) * MT + m_start;
+                    uint32_t dst = l1_base + kk * src_tile_bytes;
+                    for (uint32_t m = 0; m < pm; ++m, dst += dst_stride) {
+                        noc_async_read_tile(row_off + m, s_src, dst);
                     }
                 }
             }
@@ -115,7 +119,6 @@ void kernel_main() {
                 noc_semaphore_wait(ready_ptr, NUM_DESTS);
                 noc_semaphore_set(ready_ptr, 0);
                 noc_async_write_multicast(l1_base, mcast_base | l1_base, xfer_bytes, NUM_DESTS, true);
-                noc_async_writes_flushed();
                 noc_semaphore_set_multicast(sem_valid_addr, mcast_base | sem_valid_addr, NUM_DESTS);
                 noc_async_writes_flushed();
             }
@@ -132,15 +135,19 @@ void kernel_main() {
         }
     }
 
-    // Phase 2: write finalized fp32 dW [pm, pn] row-major from cb_out to DRAM.
+    // Phase 2: write finalized fp32 dW [pm, pn] to DRAM with GDDR6 bank stagger across cores.
     const auto s_dw = TensorAccessor(dw_args, dw_addr, out_tile_bytes);
     cb_wait_front(cb_out, OUT_SLOT_TILES);
-    uint32_t src = get_read_ptr(cb_out);
-    for (uint32_t m = 0; m < pm; ++m) {
+    const uint32_t out_base = get_read_ptr(cb_out);
+    const uint32_t m_shift = (m_start + n_start) % pm;
+    const uint32_t n_shift = (m_start + n_start) % pn;
+    for (uint32_t mi = 0; mi < pm; ++mi) {
+        const uint32_t m = (mi + m_shift < pm) ? (mi + m_shift) : (mi + m_shift - pm);
         const uint32_t row_off = (m_start + m) * NT + n_start;
-        for (uint32_t n = 0; n < pn; ++n) {
-            noc_async_write_tile(row_off + n, s_dw, src);
-            src += out_tile_bytes;
+        const uint32_t src_row = out_base + m * pn * out_tile_bytes;
+        for (uint32_t ni = 0; ni < pn; ++ni) {
+            const uint32_t n = (ni + n_shift < pn) ? (ni + n_shift) : (ni + n_shift - pn);
+            noc_async_write_tile(row_off + n, s_dw, src_row + n * out_tile_bytes);
         }
     }
     noc_async_writes_flushed();

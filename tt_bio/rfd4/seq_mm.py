@@ -133,10 +133,12 @@ def _is_tile_aligned_3d_view(shape) -> bool:
 
 
 def _extract_fidelity(compute_kernel_config) -> str:
-    """Return `'hifi4'`, `'hifi2'`, or `'lofi'` from a `compute_kernel_config` (default `'hifi4'`)."""
+    """Return `'hifi4'`, `'hifi3'`, `'hifi2'`, or `'lofi'` from a `compute_kernel_config` (default `'hifi4'`)."""
     if compute_kernel_config is None or ttnn is None:
         return "hifi4"
     fid = getattr(compute_kernel_config, "math_fidelity", None)
+    if fid == ttnn.MathFidelity.HiFi3:
+        return "hifi3"
     if fid == ttnn.MathFidelity.HiFi2:
         return "hifi2"
     if fid == ttnn.MathFidelity.LoFi:
@@ -145,6 +147,8 @@ def _extract_fidelity(compute_kernel_config) -> str:
 
 
 def _fidelity_enum(fid_name: str):
+    if fid_name == "hifi3":
+        return ttnn.MathFidelity.HiFi3
     if fid_name == "hifi2":
         return ttnn.MathFidelity.HiFi2
     if fid_name == "lofi":
@@ -269,16 +273,22 @@ _FWD_H4_TABLE: dict[tuple[int, int, int], tuple] = {
     (1024, 768, 1536): ("min", 4, 4, 6, 2, 2),
     (1024, 768, 2048): ("2d", 11, 8, 4, 6, 12, 2, 2),
     (1024, 768, 2304): ("min", 4, 4, 6, 2, 2),
+    (1024, 768, 3072): ("2d", 11, 8, 4, 9, 12, 4, 1),
     (1024, 768, 4096): ("2d", 12, 8, 4, 11, 12, 4, 1),
+    (1024, 768, 6144): ("min", 4, 4, 8, 4, 1),
     (1024, 2048, 768): ("2d", 12, 8, 4, 2, 16, 2, 2),
+    (1024, 3072, 768): ("2d", 12, 8, 4, 2, 16, 2, 2),
     (256, 256, 768): ("2d", 12, 8, 1, 2, 8, 1, 2),
     (256, 256, 1536): ("2d", 12, 8, 1, 4, 8, 1, 4),
     (256, 768, 768): ("2d", 12, 8, 1, 2, 8, 1, 2),
     (256, 768, 1536): ("2d", 12, 8, 1, 4, 8, 1, 4),
     (256, 768, 2048): ("2d", 11, 8, 1, 6, 8, 1, 3),
     (256, 768, 2304): ("2d", 12, 8, 1, 6, 8, 1, 3),
+    (256, 768, 3072): ("2d", 11, 8, 1, 9, 8, 1, 3),
     (256, 768, 4096): ("2d", 12, 8, 1, 11, 8, 1, 1),
+    (256, 768, 6144): ("2d", 12, 8, 1, 16, 8, 1, 4),
     (256, 2048, 768): ("2d", 12, 8, 1, 2, 16, 1, 2),
+    (256, 3072, 768): ("2d", 12, 8, 1, 2, 16, 1, 2),
 }
 
 # Opt-in fast overrides when fidelity == HiFi2 or bfp8 weights/activations are passed.
@@ -302,16 +312,22 @@ _DX_TABLE: dict[tuple[int, int, int], tuple] = {
     (1024, 1536, 768): ("2d", 12, 8, 4, 2, 16, 2, 2),
     (1024, 2048, 768): ("2d", 12, 8, 4, 2, 16, 2, 2),
     (1024, 2304, 768): ("2d", 12, 8, 4, 2, 8, 2, 2),
+    (1024, 3072, 768): ("2d", 12, 8, 4, 2, 16, 2, 2),
     (1024, 4096, 768): ("2d", 12, 8, 4, 2, 16, 2, 2),
+    (1024, 6144, 768): ("2d", 12, 8, 4, 2, 16, 2, 2),
     (1024, 768, 2048): ("2d", 11, 8, 4, 6, 12, 2, 2),
+    (1024, 768, 3072): ("2d", 12, 8, 4, 8, 8, 2, 2),
     (256, 768, 256): ("2d", 8, 8, 1, 1, 8, 1, 1),
     (256, 1536, 256): ("2d", 8, 8, 1, 1, 16, 1, 1),
     (256, 768, 768): ("2d", 12, 8, 1, 2, 8, 1, 2),
     (256, 1536, 768): ("2d", 12, 8, 1, 2, 16, 1, 2),
     (256, 2048, 768): ("2d", 12, 8, 1, 2, 16, 1, 2),
     (256, 2304, 768): ("2d", 12, 8, 1, 2, 8, 1, 2),
+    (256, 3072, 768): ("2d", 12, 8, 1, 2, 16, 1, 2),
     (256, 4096, 768): ("2d", 12, 8, 1, 2, 16, 1, 2),
+    (256, 6144, 768): ("2d", 12, 8, 1, 2, 16, 1, 2),
     (256, 768, 2048): ("2d", 11, 8, 1, 6, 8, 1, 3),
+    (256, 768, 3072): ("2d", 11, 8, 1, 9, 8, 1, 3),
 }
 
 # Tuned 2D fp32 dW configs (used when return_db=False, x.dtype == g.dtype, and 2D beats C++ seq_dw).
@@ -322,20 +338,26 @@ _DW_2D_TABLE: dict[tuple[int, int, int], tuple] = {
     (1024, 768, 1536): ("2d", 12, 8, 3, 4, 16, 1, 4),
     (1024, 768, 2048): ("2d", 11, 8, 3, 6, 16, 1, 3),
     (1024, 768, 2304): ("2d", 12, 8, 3, 6, 16, 1, 3),
+    (1024, 768, 3072): ("2d", 11, 9, 3, 9, 16, 1, 3),
     (1024, 768, 4096): ("2d", 12, 8, 3, 11, 16, 3, 1),
+    (1024, 768, 6144): ("2d", 12, 8, 3, 16, 8, 1, 4),
     (1024, 2048, 768): ("2d", 12, 10, 7, 2, 8, 1, 2),
+    (1024, 3072, 768): ("2d", 12, 10, 10, 2, 8, 2, 2),
 }
 
 # Tuned C++ seq_dw (swap_mn, kb) winners from BH 12x10 traced sweeps.
 _SEQ_DW_CPP_TABLE: dict[tuple[int, int, int], tuple[int, int]] = {
-    (1024, 256, 768): (1, 8),
-    (1024, 256, 1536): (1, 4),
+    (1024, 256, 768): (1, 4),
+    (1024, 256, 1536): (1, 8),
     (1024, 768, 768): (0, 4),
     (1024, 768, 1536): (1, 4),
     (1024, 768, 2048): (1, 4),
     (1024, 768, 2304): (1, 4),
-    (1024, 768, 4096): (1, 8),
-    (1024, 2048, 768): (0, 8),
+    (1024, 768, 3072): (1, 4),
+    (1024, 768, 4096): (1, 4),
+    (1024, 768, 6144): (1, 8),
+    (1024, 2048, 768): (0, 4),
+    (1024, 3072, 768): (0, 8),
     (256, 256, 768): (1, 8),
     (256, 256, 1536): (1, 4),
     (256, 768, 768): (0, 4),
@@ -371,6 +393,7 @@ def _synthesize_2d_spec(
     max_gy: int,
     *,
     fp32_out: bool = False,
+    transpose_a: bool = False,
 ) -> tuple | None:
     """Analytic BH 2D multicast config for eligible shapes outside the swept table."""
     gy = min(max_gy, mt)
@@ -382,15 +405,20 @@ def _synthesize_2d_spec(
     pn = math.ceil(nt / gx)
     sbh, sbw = _pick_subblock(pm, pn, max_tiles=4)
     out_tb = 4096 if fp32_out else 2048
-    bw = 1
+    # Account for both cb_intermed and cb_out (2x when fp32_out) plus transpose_a scratch.
+    out_bytes = (2 if fp32_out else 1) * pm * pn * out_tb
+    if out_bytes > 900_000:
+        return None
+    bw = None
+    in0_mult = 3 if transpose_a else 2
     for cand in (16, 12, 8, 4, 2, 1):
         if kt % cand != 0:
             continue
-        l1 = 2 * (pm * cand + pn * cand) * 2048 + pm * pn * out_tb
-        if l1 <= 1_100_000:
+        l1 = (in0_mult * pm * cand + 2 * pn * cand) * 2048 + out_bytes
+        if l1 <= 1_150_000:
             bw = cand
             break
-    if pm * pn * out_tb > 900_000:
+    if bw is None:
         return None
     return ("2d", gx, gy, pm, pn, bw, sbh, sbw)
 
@@ -485,7 +513,7 @@ def _pick_seq_dw_params(
 
     best = None
     for sw in (0, 1):
-        for kb in (8, 4, 2, 1):
+        for kb in (32, 16, 8, 4, 2, 1):
             res = _try(sw, kb)
             if res is None:
                 continue
@@ -604,7 +632,8 @@ def _build_seq_dw_pd(
     w_cta.extend(ttnn.TensorAccessorArgs(dw).get_compile_time_args())
     w_cta.extend(ttnn.TensorAccessorArgs(db if has_db else dw).get_compile_time_args())
 
-    c_cta = [kt, kb, x_slot, g_slot, out_slot, db_slot, 1 if has_db else 0]
+    same_dt = 1 if (x_dt == ttnn.bfloat16 and g_dt == ttnn.bfloat16) else 0
+    c_cta = [kt, kb, x_slot, g_slot, out_slot, db_slot, 1 if has_db else 0, same_dt]
 
     r_rta, w_rta, c_rta = [], [], []
     for cy in range(gy):
@@ -792,7 +821,7 @@ def seq_mm_fwd(
     k, n = int(x.shape[-1]), int(w.shape[-1])
     x2 = x if len(orig_shape) == 2 else ttnn.reshape(x, (m, k))
 
-    is_fast = (fid_name != "hifi4") or (x.dtype == ttnn.bfloat8_b) or (w.dtype == ttnn.bfloat8_b)
+    is_fast = (fid_name in ("hifi2", "lofi")) or (x.dtype == ttnn.bfloat8_b) or (w.dtype == ttnn.bfloat8_b)
     spec = None
     if is_fast:
         spec = _FWD_FAST_TABLE.get((m, k, n, x.dtype == ttnn.bfloat8_b))
@@ -987,7 +1016,9 @@ def seq_mm_dw(
     g2 = g if len(g.shape) == 2 else ttnn.reshape(g, (m, c2))
     spec = _DW_2D_TABLE.get((m, c1, c2))
     if spec is None:
-        spec = _synthesize_2d_spec(c1 // _TILE, m // _TILE, c2 // _TILE, gx, gy, fp32_out=True)
+        spec = _synthesize_2d_spec(
+            c1 // _TILE, m // _TILE, c2 // _TILE, gx, gy, fp32_out=True, transpose_a=True
+        )
 
     dw = None
     if spec is not None and spec[0] == "2d" and not mixed_dt:
