@@ -431,7 +431,10 @@ class TcpRingAllReduce:
         self._send_sock: Optional[socket.socket] = None
         self._recv_sock: Optional[socket.socket] = None
         self._recv_buf = bytearray()
+        self._stream_recv_bufs: list[bytearray] = []
+        self._stream_rhdrs: list[bytearray] = []
         self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._stream_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._closed = False
         if self.world > 1:
             self._establish(connect_timeout)
@@ -540,8 +543,15 @@ class TcpRingAllReduce:
         self._recv_socks = [s for s in accepted if s is not None]
         self._send_sock = self._send_socks[0]
         self._recv_sock = self._recv_socks[0]
+        self._stream_recv_bufs: list[bytearray] = [bytearray() for _ in range(self.streams)]
+        self._stream_rhdrs: list[bytearray] = [bytearray(_RING_HDR.size) for _ in range(self.streams)]
         self._pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=self.streams * 2, thread_name_prefix=f"ring-r{self.rank}")
+            max_workers=self.streams, thread_name_prefix=f"ring-send-r{self.rank}")
+        self._stream_pool = (
+            concurrent.futures.ThreadPoolExecutor(
+                max_workers=self.streams, thread_name_prefix=f"ring-strm-r{self.rank}")
+            if self.streams > 1 else None
+        )
 
     def _exchange(self, seq: int, send_chunk_idx: int, send_bytes: memoryview,
                   recv_buf: bytearray) -> int:
@@ -722,6 +732,132 @@ class TcpRingAllReduce:
             raise ConnectionError(
                 f"TCP ring send failed on rank {self.rank} (seq={seq}): {send_err}") from send_err
 
+    def _run_stream_ring(
+        self,
+        sid: int,
+        base_seq: int,
+        flat: np.ndarray,
+        offsets: list[int],
+        *,
+        is_bf16: bool,
+    ) -> tuple[int, int]:
+        """Run a complete H-rank ring all-reduce (H-1 RS + H-1 AG) on stream ``sid``.
+
+        Sub-stripes each of the ``H`` global ring chunks ``[offsets[c], offsets[c+1])`` across
+        ``self.streams`` so every element stays in the exact same ring chunk as ``streams=1``
+        (guaranteeing 0.0 ULP bit-identity with single-stream) while eliminating inter-stream
+        synchronization barriers across all ``2*(H-1)`` hops.
+        """
+        assert self._pool is not None
+        H = self.world
+        S = self.streams
+        rank = self.rank
+        elem_b = 2 if is_bf16 else 4
+        slices: list[tuple[int, int]] = []
+        max_chunk = 0
+        for c in range(H):
+            c0, c1 = offsets[c], offsets[c + 1]
+            sb, sr = divmod(c1 - c0, S)
+            lo = c0 + sid * sb + min(sid, sr)
+            sz = sb + (1 if sid < sr else 0)
+            if sz > max_chunk:
+                max_chunk = sz
+            slices.append((lo, lo + sz))
+
+        rbuf = self._stream_recv_bufs[sid]
+        need_b = max_chunk * elem_b
+        if len(rbuf) < need_b:
+            rbuf = bytearray(need_b)
+            self._stream_recv_bufs[sid] = rbuf
+        rbuf_mv = memoryview(rbuf)
+        rhdr = self._stream_rhdrs[sid]
+        rhdr_mv = memoryview(rhdr)
+
+        ssock = self._send_socks[sid]
+        rsock = self._recv_socks[sid]
+        chunk_bytes = self._send_chunk_bytes
+        bsent = 0
+        brecv = 0
+        seq = base_seq
+
+        def _do_send(hdr_bytes: bytes, mv: memoryview) -> None:
+            ssock.sendall(hdr_bytes)
+            if len(mv):
+                _send_all_chunked(ssock, mv, chunk_bytes)
+
+        # Phase 1: Reduce-scatter (H - 1 steps), overlapping send with disjoint chunk accumulate.
+        for step in range(H - 1):
+            send_idx = (rank - step) % H
+            recv_idx = (rank - step - 1) % H
+            s0, s1 = slices[send_idx]
+            r0, r1 = slices[recv_idx]
+            smv = memoryview(flat[s0:s1]).cast("B")
+            shdr = _RING_HDR.pack(seq, send_idx, len(smv))
+            sfut = self._pool.submit(_do_send, shdr, smv)
+
+            _recv_exact(rsock, rhdr_mv)
+            rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
+            exp_b = (r1 - r0) * elem_b
+            if rseq != seq:
+                raise RuntimeError(
+                    f"TCP ring sequence mismatch on rank {rank}: expected {seq}, got {rseq}")
+            if rchunk != recv_idx:
+                raise RuntimeError(
+                    f"TCP ring chunk mismatch on rank {rank}: expected {recv_idx}, got {rchunk}")
+            if rlen != exp_b:
+                raise RuntimeError(
+                    f"TCP ring frame size mismatch on rank {rank}: expected {exp_b}, got {rlen}")
+            cnt = r1 - r0
+            if cnt:
+                _recv_exact(rsock, rbuf_mv[:exp_b])
+                if is_bf16:
+                    _bf16_add_inplace(flat[r0:r1], np.frombuffer(rbuf, dtype=np.uint16, count=cnt))
+                else:
+                    flat[r0:r1] += np.frombuffer(rbuf, dtype=np.float32, count=cnt)
+            try:
+                sfut.result()
+            except BaseException as e:
+                raise ConnectionError(
+                    f"TCP ring send failed on rank {rank} (seq={seq}): {e}") from e
+            bsent += _RING_HDR.size + len(smv)
+            brecv += _RING_HDR.size + rlen
+            seq += 1
+
+        # Phase 2: All-gather (H - 1 steps), zero-copy receive directly into flat[r0:r1].
+        for step in range(H - 1):
+            send_idx = (rank + 1 - step) % H
+            recv_idx = (rank - step) % H
+            s0, s1 = slices[send_idx]
+            r0, r1 = slices[recv_idx]
+            smv = memoryview(flat[s0:s1]).cast("B")
+            shdr = _RING_HDR.pack(seq, send_idx, len(smv))
+            sfut = self._pool.submit(_do_send, shdr, smv)
+
+            _recv_exact(rsock, rhdr_mv)
+            rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
+            exp_b = (r1 - r0) * elem_b
+            if rseq != seq:
+                raise RuntimeError(
+                    f"TCP ring sequence mismatch on rank {rank}: expected {seq}, got {rseq}")
+            if rchunk != recv_idx:
+                raise RuntimeError(
+                    f"TCP ring allgather chunk mismatch on rank {rank}: expected {recv_idx}, got {rchunk}")
+            if rlen != exp_b:
+                raise RuntimeError(
+                    f"TCP ring frame size mismatch on rank {rank}: expected {exp_b}, got {rlen}")
+            if rlen:
+                _recv_exact(rsock, memoryview(flat[r0:r1]).cast("B"))
+            try:
+                sfut.result()
+            except BaseException as e:
+                raise ConnectionError(
+                    f"TCP ring send failed on rank {rank} (seq={seq}): {e}") from e
+            bsent += _RING_HDR.size + len(smv)
+            brecv += _RING_HDR.size + rlen
+            seq += 1
+
+        return bsent, brecv
+
     def allreduce_sum(self, arr: np.ndarray, *, in_place: bool = False) -> np.ndarray:
         """Sum float32 array ``arr`` across all hosts in the ring. Returns a contiguous float32 array."""
         if in_place and isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.flags.c_contiguous:
@@ -734,13 +870,37 @@ class TcpRingAllReduce:
         flat = out.ravel()
         n = flat.size
         H = self.world
-        # Partition into H contiguous chunks (lengths differ by at most 1).
+        S = self.streams
         base, rem = divmod(n, H)
         offsets = [0]
         for i in range(H):
             offsets.append(offsets[-1] + base + (1 if i < rem else 0))
 
-        # Phase 1: Reduce-scatter (H - 1 steps)
+        if S > 1 and self._stream_pool is not None and n >= _STRIPE_THRESHOLD_ELEMS:
+            # Independent barrier-free per-stream rings across S sockets (bit-identical to streams=1).
+            base_seq = self._seq + 1
+            self._seq += 2 * (H - 1)
+            futs = [
+                self._stream_pool.submit(
+                    self._run_stream_ring, sid, base_seq, flat, offsets, is_bf16=False)
+                for sid in range(S)
+            ]
+            err: Optional[BaseException] = None
+            for f in futs:
+                try:
+                    bs, br = f.result()
+                    self.bytes_sent += bs
+                    self.bytes_recv += br
+                except BaseException as e:
+                    if err is None:
+                        err = e
+            if err is not None:
+                raise err
+            self.reduce_s += time.perf_counter() - t0
+            return out
+
+        # Single-stream / small-payload fast path (stream 0, zero threadpool fan-out).
+
         for step in range(H - 1):
             send_idx = (self.rank - step) % H
             recv_idx = (self.rank - step - 1) % H
@@ -750,7 +910,6 @@ class TcpRingAllReduce:
             self._exchange_striped_f32(
                 self._seq, send_idx, recv_idx, flat[s0:s1], flat[r0:r1], accumulate=True)
 
-        # Phase 2: All-gather (H - 1 steps)
         for step in range(H - 1):
             send_idx = (self.rank + 1 - step) % H
             recv_idx = (self.rank - step) % H
@@ -920,10 +1079,33 @@ class TcpRingAllReduce:
         flat = out.ravel()
         n = flat.size
         H = self.world
+        S = self.streams
         base, rem = divmod(n, H)
         offsets = [0]
         for i in range(H):
             offsets.append(offsets[-1] + base + (1 if i < rem else 0))
+
+        if S > 1 and self._stream_pool is not None and n >= _STRIPE_THRESHOLD_ELEMS:
+            base_seq = self._seq + 1
+            self._seq += 2 * (H - 1)
+            futs = [
+                self._stream_pool.submit(
+                    self._run_stream_ring, sid, base_seq, flat, offsets, is_bf16=True)
+                for sid in range(S)
+            ]
+            err: Optional[BaseException] = None
+            for f in futs:
+                try:
+                    bs, br = f.result()
+                    self.bytes_sent += bs
+                    self.bytes_recv += br
+                except BaseException as e:
+                    if err is None:
+                        err = e
+            if err is not None:
+                raise err
+            self.reduce_s += time.perf_counter() - t0
+            return out
 
         for step in range(H - 1):
             send_idx = (self.rank - step) % H
@@ -974,6 +1156,9 @@ class TcpRingAllReduce:
         self._recv_socks = []
         self._send_sock = None
         self._recv_sock = None
+        if self._stream_pool is not None:
+            self._stream_pool.shutdown(wait=False)
+            self._stream_pool = None
         if self._pool is not None:
             self._pool.shutdown(wait=False)
             self._pool = None
@@ -1067,10 +1252,10 @@ class AsyncRingReducer:
                 raise self._errors.pop(key)
             return self._results.pop(key)
 
-    def allreduce_sum(self, arr: np.ndarray) -> np.ndarray:
+    def allreduce_sum(self, arr: np.ndarray, *, in_place: bool = False) -> np.ndarray:
         self._op_seq += 1
         k = f"__sync_{self._op_seq}"
-        self.submit(k, arr)
+        self.submit(k, arr, in_place=in_place)
         return self.wait(k)
 
     def check_equal(self, digest: bytes) -> None:
@@ -1098,16 +1283,21 @@ def reduce_named_arrays(
     *,
     keys: Optional[Sequence[str]] = None,
     buckets: int = 1,
+    dtype: str = "fp32",
 ) -> Dict[str, np.ndarray]:
     """All-reduce a named dict of float32 arrays across ``ring`` in deterministic key order.
 
     Keys missing from ``arrays`` or mapped to ``None`` are zero-filled to ``shapes[k]`` so every
     host sends identical byte lengths even when a parameter had no local gradient on one rank.
     When ``ring`` is an :class:`AsyncRingReducer` and ``buckets > 1``, keys are partitioned into
-    roughly equal-element buckets and pipelined through ``submit``/``wait``.
+    roughly equal-element buckets and pipelined through ``submit``/``wait`` with zero redundant
+    intermediate buffer copies. Set ``dtype="bf16"`` (opt-in) to halve TCP wire volume with fp32
+    accumulation and bit-identical output across all hosts.
     """
     import math as _math
 
+    if dtype not in ("fp32", "bf16"):
+        raise ValueError(f"reduce_named_arrays dtype must be 'fp32' or 'bf16', got {dtype!r}")
     ordered = sorted(shapes) if keys is None else list(keys)
     if not ordered:
         return {}
@@ -1142,33 +1332,55 @@ def reduce_named_arrays(
         if cur:
             groups.append(cur)
 
-    def _pack(grp):
-        parts = []
-        for k, shp, sz in grp:
+    use_bf16 = (dtype == "bf16")
+
+    def _pack_f32(grp):
+        tot = sum(sz for _, _, sz in grp)
+        flat = np.empty(tot, dtype=np.float32)
+        off = 0
+        for k, _shp, sz in grp:
             arr = arrays.get(k)
             if arr is None:
-                parts.append(np.zeros(sz, dtype=np.float32))
+                flat[off:off + sz] = 0.0
             else:
-                parts.append(np.ascontiguousarray(arr, dtype=np.float32).ravel())
-        return np.concatenate(parts) if len(parts) > 1 else parts[0].copy()
+                flat[off:off + sz] = np.asarray(arr, dtype=np.float32).ravel()
+            off += sz
+        return flat
 
-    def _unpack(grp, flat, dst):
+    def _pack_bf16(grp):
+        return _f32_to_bf16_u16(_pack_f32(grp))
+
+    def _unpack_f32(grp, flat, dst):
         off = 0
         for k, shp, sz in grp:
-            dst[k] = flat[off:off + sz].reshape(shp).copy()
+            dst[k] = flat[off:off + sz].reshape(shp)
             off += sz
+
+    def _unpack_bf16(grp, flat_u16, dst):
+        flat = _bf16_u16_to_f32(flat_u16)
+        _unpack_f32(grp, flat, dst)
 
     out = {}
     if isinstance(ring, AsyncRingReducer) and len(groups) > 1:
         bkeys = []
         for bi, grp in enumerate(groups):
             bk = f"__rna_{bi}"
-            ring.submit(bk, _pack(grp))
+            if use_bf16:
+                ring.submit_bf16(bk, _pack_bf16(grp), in_place=True)
+            else:
+                ring.submit(bk, _pack_f32(grp), in_place=True)
             bkeys.append((bk, grp))
         for bk, grp in bkeys:
-            _unpack(grp, ring.wait(bk), out)
+            res = ring.wait(bk)
+            if use_bf16:
+                _unpack_bf16(grp, res, out)
+            else:
+                _unpack_f32(grp, res, out)
     else:
         for grp in groups:
-            _unpack(grp, ring.allreduce_sum(_pack(grp)), out)
+            if use_bf16:
+                _unpack_bf16(grp, ring.allreduce_sum_bf16(_pack_bf16(grp), in_place=True), out)
+            else:
+                _unpack_f32(grp, ring.allreduce_sum(_pack_f32(grp), in_place=True), out)
     return out
 
