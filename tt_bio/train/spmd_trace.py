@@ -2387,7 +2387,10 @@ class SPMDMeshTracer:
     def _get_scratch(self):
         if self._scratch is None:
             from ..tenstorrent import TraceScratch
-            self._scratch = TraceScratch(self.device)
+            try:
+                self._scratch = TraceScratch(self.device, chunk=16 << 20)
+            except TypeError:
+                self._scratch = TraceScratch(self.device)
         return self._scratch
 
     def _get_head_scratch(self):

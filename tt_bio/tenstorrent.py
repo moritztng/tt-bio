@@ -9567,9 +9567,10 @@ class TraceScratch:
     #: Largest ballast buffer per bank, and so the precision the hole is sized to.
     CHUNK = 64 << 20
 
-    def __init__(self, dev):
+    def __init__(self, dev, *, chunk: int | None = None):
         self.dev = dev
         self.banks = int(ttnn.get_memory_view(dev, ttnn.BufferType.DRAM).num_banks)
+        self.CHUNK = int(chunk) if chunk is not None else type(self).CHUNK
         self.hole = None       # (first, end) address per bank
         self.held = []         # placeholders filling the hole between captures
 

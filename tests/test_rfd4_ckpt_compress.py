@@ -114,6 +114,37 @@ def test_spmd_tracer_auto_hole_sizing(monkeypatch):
     tr1._tune_hole_for_win_pair(SimpleNamespace(shape=(1, 256, 256, 384)))
     assert tr1.hole_per_bank == 1600 << 20
 
+    # Non-64-MiB-multiple lcf_pb (e.g. 1940 MiB -> 1936 MiB) matches TraceScratch(chunk=16 MiB)
+    fake_ttnn_1940 = types.SimpleNamespace(
+        BufferType=types.SimpleNamespace(DRAM="DRAM"),
+        get_memory_view=lambda dev, bt: types.SimpleNamespace(
+            total_bytes_free_per_bank=2400 << 20,
+            largest_contiguous_bytes_free_per_bank=1940 << 20,
+            num_banks=8,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn_1940)
+    tr_1940 = SPMDMeshTracer(object(), enabled=True, hole_per_bank=1850 << 20)
+    tr_1940._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 256, 256, 384)))
+    assert tr_1940.hole_per_bank == 1936 << 20
+    assert tr_1940.hole_per_bank % (16 << 20) == 0
+
+    seen_chunks = []
+
+    class _RecScratch:
+        CHUNK = 64 << 20
+
+        def __init__(self, dev, *, chunk=None):
+            self.CHUNK = int(chunk) if chunk is not None else type(self).CHUNK
+            seen_chunks.append(self.CHUNK)
+
+    fake_tt = types.SimpleNamespace(TraceScratch=_RecScratch)
+    monkeypatch.setitem(sys.modules, "tt_bio.tenstorrent", fake_tt)
+    sc16 = tr_1940._get_scratch()
+    assert seen_chunks == [16 << 20]
+    assert sc16.CHUNK == 16 << 20
+    assert -(-tr_1940.hole_per_bank // sc16.CHUNK) * sc16.CHUNK == 1936 << 20
+
 
 def test_clear_capture_grads_clears_aborted_leaf_grads(monkeypatch):
     import sys
