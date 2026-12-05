@@ -620,10 +620,13 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                              "hyb_e1", "split2_fast", "split2", "split2_hifi4"),
                     default="fp32",
                     help="Newton-Schulz precision mode for DeviceOptimizer under --resident")
-    ap.add_argument("--train-fidelity", choices=("hifi4", "hifi2", "lofi"), default="hifi4",
+    from tt_bio.rfd4 import pair_precision as _PP
+    ap.add_argument("--train-fidelity", choices=_PP.TRAIN_FIDELITY_CHOICES, default="hifi4",
                     help="MathFidelity for non-fp32 trunk forward and backward matmuls (keeps attn_fp32/LN/softmax at HiFi4)")
-    ap.add_argument("--train-bfp8", choices=("none", "mlp", "trunk", "mlp_act", "trunk_act"), default="none",
-                    help="selective bfloat8_b weight/activation storage for trunk linears (fp32 masters/grads/opt states unchanged)")
+    ap.add_argument("--train-bfp8", choices=_PP.TRAIN_BFP8_CHOICES, default="none",
+                    help="selective bfloat8_b weight/activation storage and TriMul BMM mode (fp32 masters/grads/opt states unchanged)")
+    ap.add_argument("--trimul-bmm", choices=_PP.TRIMUL_BMM_CHOICES, default="auto",
+                    help="fused C++ TriMul BMM contraction mode (#22): auto (follows --train-bfp8), off, bf16, bfp8_hifi2, bfp8_lofi, bfp8_hybrid")
     ap.add_argument("--ccl-num-links", type=int, default=2,
                     help="Ethernet links per axis for intra-Galaxy CCL collectives under --mesh (default: 2)")
     ap.add_argument("--ema-decay", type=float, default=0.999,
@@ -734,6 +737,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         a.win_pre_fast = "off"
         a.train_fidelity = "hifi4"
         a.train_bfp8 = "none"
+        a.trimul_bmm = "off"
     if a.curve_dump and a.dp_cards:
         raise SystemExit("--curve-dump is a single-card leg: every rank would append to one CurveLog")
     if a.dp_cards and a.dp_rank < 0:
@@ -895,8 +899,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         glue.pair_split = PairSplit(glue.pair_repr_builder)
         card_pair.append(PairOnCard(glue.pair_split, dev))
         return card_pair[0]
-    _prev_bw_fid = ag.set_matmul_bw_fidelity(a.train_fidelity)
-    _trunk_prec_kw = dict(matmul_fidelity=a.train_fidelity, bfp8_mode=a.train_bfp8)
+    _prec_policy = _PP.resolve_policy(a.train_fidelity, a.train_bfp8, a.trimul_bmm)
+    _prev_prec_policy = _PP.install(_prec_policy)
+    _PP.reset_stats()
+    _prev_bw_fid = ag.set_matmul_bw_fidelity(_prec_policy.bwd_dx_fidelity)
+    _trunk_prec_kw = dict(matmul_fidelity=_prec_policy.trunk_fidelity, bfp8_mode=_prec_policy.trunk_bfp8_mode)
     trunk = E.load_trunk(glue, state, cfg, training=True, dtype=TD, attn_fp32=a.attn_fp32 == "on", **_trunk_prec_kw)   # an unrecorded build for the lever set and dtypes; build() replaces it
 
     RB = {}
@@ -3374,6 +3381,27 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                                 )
                     ttnn.synchronize_device(dev)
                     xhost_sync_s = round(time.time() - _xh_t0, 5)
+                if a.grad_dump:
+                    import numpy as _np
+                    sm = clk[c0:] or clk[-1:]
+                    _gd = {}
+                    for _nm in sorted(opt.shapes):
+                        _g = dev_grads.get(_nm)
+                        if _g is not None:
+                            _t0 = ttnn.get_device_tensors(_g)[0] if spmd_mesh_shape is not None else _g
+                            _gd[_nm] = ttnn.to_torch(_t0).detach().to(torch.float32).contiguous().numpy()
+                        elif _nm in host_glue_params and host_glue_params[_nm].grad is not None:
+                            _gd[_nm] = host_glue_params[_nm].grad.detach().to(torch.float32).contiguous().numpy()
+                    _np.savez(a.grad_dump + ".npz", **_gd)
+                    meta = dict(extra, loss=loss, arm=a.arm, attn_fp32=a.attn_fp32,
+                                dtype=str(trunk.dtype), n=n, card=card, aiclk=[min(sm or [0]), max(sm or [0])],
+                                pair_precision=_PP.stats_snapshot(),
+                                no_grad=sorted(_nm for _nm in opt.shapes if _nm not in _gd),
+                                sha=os.environ.get("TT_BIO_SHA", ""))
+                    open(a.grad_dump + ".json", "w").write(json.dumps(meta, indent=1, default=str))
+                    print(json.dumps(dict(grad_dump=a.grad_dump, n_grads=len(_gd), loss=loss, aiclk=meta["aiclk"],
+                                          pair_precision=meta["pair_precision"])), flush=True)
+                    return 0
                 mark("opt")
                 if spmd_opt is not None:
                     opt_info = spmd_opt.step(
@@ -3505,6 +3533,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                            mmvjp=dict(ag.MMVJP_STATS), dw_2d=dict(ag._mm_layout.DW_2D_REACH),
                            split_k=dict(ag.SPLIT_K_STATS), sum_leading=dict(ag.SUM_LEADING_STATS),
                            widen_reach=dict(ag._rne_add.WIDEN_REACH),
+                           pair_precision=_PP.stats_snapshot(),
                            kernels={k: list(v) for k, v in __import__("tt_bio.taped_ttnn", fromlist=["x"]).KERNEL_STATS.items()},
                            **spmd_fields, **extra, **({"pcie": pcie_snap} if pcie_snap is not None else {}),
                            host_maxrss_GiB=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20, 3))
@@ -3640,6 +3669,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             os.makedirs(os.path.dirname(os.path.abspath(a.dump_master_np)), exist_ok=True)
             _np.savez(a.dump_master_np, **hm)
     finally:
+        _PP.install(_prev_prec_policy)
         ag.set_matmul_bw_fidelity(_prev_bw_fid)
         stop.set()
         if mlog is not None:

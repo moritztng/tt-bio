@@ -65,6 +65,12 @@ _CACHE_BACK_LN: dict = {}
 _WEIGHT_ROWS: dict = {}
 
 
+def _dev_key(dev):
+    """MeshDevice-safe cache key (MeshDevice has no .id() method)."""
+    fn = getattr(dev, "id", None)
+    return fn() if callable(fn) else id(dev)
+
+
 def _cb(idx: int, tiles: int, dtype, grid):
     tb = _TILE_BYTES[dtype]
     fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=tb)
@@ -330,7 +336,7 @@ def trimul_bmm_fwd(a, b, *, transpose_a: bool = False, transpose_b: bool = False
         ttnn.Shape([sa[0], sa[1], M, N]), odt, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     g = dev.compute_with_storage_grid_size()
-    key = (dev.id(), tuple(sa), tuple(sb), a.dtype, b.dtype, odt,
+    key = (_dev_key(dev), tuple(sa), tuple(sb), a.dtype, b.dtype, odt,
            bool(transpose_a), bool(transpose_b), sbh, sbw, depth, fidelity, g.x, g.y)
     entry = _CACHE_FWD.get(key)
     if entry is None:
@@ -427,7 +433,7 @@ def trimul_bmm_bwd(dc, a, b, *, incoming: bool = False,
     da = ttnn.allocate_tensor_on_device(ttnn.Shape(s), odt, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     db = ttnn.allocate_tensor_on_device(ttnn.Shape(s), odt, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
     g = dev.compute_with_storage_grid_size()
-    key = (dev.id(), tuple(s), dc.dtype, a.dtype, odt, bool(incoming),
+    key = (_dev_key(dev), tuple(s), dc.dtype, a.dtype, odt, bool(incoming),
            sbh, sbw, dc_d, ab_d, fidelity, g.x, g.y)
     entry = _CACHE_BWD.get(key)
     if entry is None:
@@ -529,7 +535,7 @@ def trimul_gated_move_bfp8(xw, p_slice: int, g_slice: int, slice_c: int, *,
         ttnn.Shape([B, slice_c, N, N]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     g = dev.compute_with_storage_grid_size()
-    key = (dev.id(), B, N, slice_c, Cw, True, False, bool(approx_sigmoid), g.x, g.y)
+    key = (_dev_key(dev), B, N, slice_c, Cw, True, False, bool(approx_sigmoid), g.x, g.y)
     entry = _CACHE_PACK.get(key)
     if entry is None:
         entry = _CACHE_PACK[key] = _build_pack_bfp8(
@@ -563,7 +569,7 @@ def trimul_gated_move_ab_bfp8(xw, a_p_slice: int, a_g_slice: int,
         ttnn.Shape([B, slice_c, N, N]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     g = dev.compute_with_storage_grid_size()
-    key = (dev.id(), B, N, slice_c, Cw, True, True, bool(approx_sigmoid), g.x, g.y)
+    key = (_dev_key(dev), B, N, slice_c, Cw, True, True, bool(approx_sigmoid), g.x, g.y)
     entry = _CACHE_PACK.get(key)
     if entry is None:
         entry = _CACHE_PACK[key] = _build_pack_bfp8(
@@ -592,7 +598,7 @@ def trimul_move_fwd_bfp8(x):
         ttnn.Shape([B, C, N, N]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     g = dev.compute_with_storage_grid_size()
-    key = (dev.id(), B, N, C, C, False, False, False, g.x, g.y)
+    key = (_dev_key(dev), B, N, C, C, False, False, False, g.x, g.y)
     entry = _CACHE_PACK.get(key)
     if entry is None:
         entry = _CACHE_PACK[key] = _build_pack_bfp8(
@@ -675,7 +681,7 @@ def trimul_move_back_bfp8(x):
     )
     in_bfp8 = x.dtype == ttnn.bfloat8_b
     g = dev.compute_with_storage_grid_size()
-    key = (dev.id(), B, C, N, in_bfp8, g.x, g.y)
+    key = (_dev_key(dev), B, C, N, in_bfp8, g.x, g.y)
     entry = _CACHE_BACK.get(key)
     if entry is None:
         entry = _CACHE_BACK[key] = _build_move_back_bfp8(x, out, B, C, N, in_bfp8)
@@ -693,17 +699,24 @@ def trimul_move_back_bfp8(x):
 
 def weight_rows(weight, bias, device):
     """Pack 1D LayerNorm `(weight, bias)` into `[32, C]` bf16 tiles (row 0 broadcast), cached per device."""
-    key = (id(weight), id(bias), device.id())
+    key = (id(weight), id(bias), _dev_key(device))
     hit = _WEIGHT_ROWS.get(key)
     if hit is None:
+        is_mesh = getattr(device, "get_num_devices", lambda: 1)() > 1
+        mm = ttnn.ReplicateTensorToMesh(device) if is_mesh else None
         rows = []
         for w in (weight, bias):
-            v = ttnn.to_torch(w).reshape(-1).to(torch.bfloat16) if isinstance(w, ttnn.Tensor) else w.reshape(-1).to(torch.bfloat16)
+            if isinstance(w, ttnn.Tensor):
+                w0 = ttnn.get_device_tensors(w)[0] if is_mesh else w
+                v = ttnn.to_torch(w0).reshape(-1).to(torch.bfloat16)
+            else:
+                v = w.reshape(-1).to(torch.bfloat16)
             t = torch.zeros(TILE, v.numel(), dtype=torch.bfloat16)
             t[0] = v
+            kw = {"mesh_mapper": mm} if mm is not None else {}
             rows.append(ttnn.from_torch(
                 t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw,
             ))
         hit = _WEIGHT_ROWS[key] = (rows, weight, bias)
     return hit[0]
@@ -798,7 +811,7 @@ def trimul_move_back_ln(x, gamma_row, beta_row, eps: float = 1e-5):
     )
     in_bfp8 = x.dtype == ttnn.bfloat8_b
     g = dev.compute_with_storage_grid_size()
-    key = (dev.id(), B, C, N, in_bfp8, float(eps), g.x, g.y)
+    key = (_dev_key(dev), B, C, N, in_bfp8, float(eps), g.x, g.y)
     entry = _CACHE_BACK_LN.get(key)
     if entry is None:
         entry = _CACHE_BACK_LN[key] = _build_move_back_ln(
