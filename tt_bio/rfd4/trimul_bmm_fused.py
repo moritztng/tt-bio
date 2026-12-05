@@ -194,7 +194,18 @@ def eligible_bmm_bwd(dc, a, b, *, incoming: bool = False,
     return ok
 
 
-def eligible_pack_bfp8(x, slice_c: int | None = None) -> bool:
+def eligible_pack_bfp8_mask(x, mask) -> bool:
+    """True when `mask` can be fused directly into `trimul_gated_move[_ab]_bfp8`."""
+    if not ENABLED or mask is None:
+        return False
+    if not _is_interleaved_dram_tile(mask, (ttnn.bfloat16,)):
+        return False
+    sx = [int(d) for d in x.shape]
+    sm = [int(d) for d in mask.shape]
+    return len(sx) == 4 and len(sm) == 3 and sm == [sx[0], sx[1], sx[2]]
+
+
+def eligible_pack_bfp8(x, slice_c: int | None = None, mask=None) -> bool:
     """Eligibility for `trimul_gated_move_bfp8` (`slice_c` set) or `trimul_move_fwd_bfp8` (`slice_c=None`)."""
     if not ENABLED:
         return False
@@ -202,6 +213,8 @@ def eligible_pack_bfp8(x, slice_c: int | None = None) -> bool:
         return False
     s = [int(d) for d in x.shape]
     if len(s) != 4 or s[0] < 1 or s[1] != s[2] or s[1] < TILE or s[1] % TILE != 0 or s[3] % TILE != 0:
+        return False
+    if mask is not None and not eligible_pack_bfp8_mask(x, mask):
         return False
     if slice_c is not None:
         return slice_c >= TILE and slice_c % TILE == 0 and s[3] >= 4 * slice_c
@@ -448,13 +461,14 @@ def trimul_bmm_bwd(dc, a, b, *, incoming: bool = False,
 # ---------------------------------------------------------------------------
 
 def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = False,
-                     approx_sigmoid: bool = False):
+                     approx_sigmoid: bool = False, mask=None):
     dev = src_t.device()
     nt, ct, ctw = N // TILE, C // TILE, Cw // TILE
     num_groups = (2 if dual_ab else 1) * B * nt * nt * ct
     num_cores, grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(
         dev.compute_with_storage_grid_size(), num_groups
     )
+    has_mask = mask is not None
 
     rd_rt, cp_rt, wr_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     core_idx = 0
@@ -465,7 +479,7 @@ def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = F
                 for cy in range(cr.start.y, cr.end.y + 1):
                     assert per == (num_groups - 1 - core_idx) // num_cores + 1
                     rd_rt[cx][cy] = [core_idx, per, nt, ct, ctw, num_cores]
-                    cp_rt[cx][cy] = [per]
+                    cp_rt[cx][cy] = [per, core_idx, num_cores] if (has_mask and dual_ab) else [per]
                     wr_rt[cx][cy] = [core_idx, per, nt, ct, num_cores]
                     core_idx += 1
                     total_assigned += per
@@ -479,8 +493,12 @@ def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = F
     ]
     if gated:
         cbs.append(_cb(1, 16, ttnn.bfloat16, grid))  # cb_g (no cb_sig: fused in 8 BF16 DEST regs)
+    if has_mask:
+        cbs.append(_cb(2, 4, ttnn.bfloat16, grid))   # cb_mask (depth 4 = 8 KB for 2-group pipeline)
 
     rct = list(ttnn.TensorAccessorArgs(src_t).get_compile_time_args())
+    if has_mask:
+        rct.extend(ttnn.TensorAccessorArgs(mask).get_compile_time_args())
     wct = []
     for o in outs:
         wct.extend(ttnn.TensorAccessorArgs(o).get_compile_time_args())
@@ -489,9 +507,13 @@ def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = F
         defs.append(("PACK_GATED", "1"))
     if dual_ab:
         defs.append(("PACK_AB", "1"))
+    if has_mask:
+        defs.append(("PACK_MASK", "1"))
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
 
     rd_common = [0, 0, 0, 0, 0] if dual_ab else ([0, 0, 0] if gated else [0])
+    if has_mask:
+        rd_common.append(0)
     wr_common = [0, 0] if dual_ab else [0]
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_pack_bfp8.cpp"),
@@ -519,9 +541,9 @@ def _build_pack_bfp8(src_t, outs, B, N, C, Cw, *, gated: bool, dual_ab: bool = F
 
 
 def trimul_gated_move_bfp8(xw, p_slice: int, g_slice: int, slice_c: int, *,
-                           approx_sigmoid: bool = False):
+                           approx_sigmoid: bool = False, mask=None):
     """Fused `permute(p * sigmoid(g), (0, 3, 1, 2))` packed directly to `bfloat8_b` `[B, C, N, N]`."""
-    if not eligible_pack_bfp8(xw, slice_c):
+    if not eligible_pack_bfp8(xw, slice_c, mask=mask):
         STATS["gated_move_bfp8"][1] += 1
         return None
     dev = xw.device()
@@ -530,29 +552,37 @@ def trimul_gated_move_bfp8(xw, p_slice: int, g_slice: int, slice_c: int, *,
         ttnn.Shape([B, slice_c, N, N]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     g = dev.compute_with_storage_grid_size()
-    key = (_dev_key(dev), B, N, slice_c, Cw, True, False, bool(approx_sigmoid), g.x, g.y)
+    has_mask = mask is not None
+    key = (_dev_key(dev), B, N, slice_c, Cw, True, False, bool(approx_sigmoid), has_mask, g.x, g.y)
     entry = _CACHE_PACK.get(key)
     if entry is None:
         entry = _CACHE_PACK[key] = _build_pack_bfp8(
-            xw, [out], B, N, slice_c, Cw, gated=True, dual_ab=False, approx_sigmoid=approx_sigmoid
+            xw, [out], B, N, slice_c, Cw, gated=True, dual_ab=False,
+            approx_sigmoid=approx_sigmoid, mask=mask,
         )
     kernels, cbs = entry
-    kernels[0].common_runtime_args = [xw.buffer_address(), p_slice // TILE, g_slice // TILE]
+    rd_args = [xw.buffer_address(), p_slice // TILE, g_slice // TILE]
+    io_tensors = [xw, out]
+    if has_mask:
+        rd_args.append(mask.buffer_address())
+        io_tensors = [xw, mask, out]
+    kernels[0].common_runtime_args = rd_args
     kernels[1].common_runtime_args = [out.buffer_address()]
     STATS["gated_move_bfp8"][0] += 1
-    ttnn.generic_op([xw, out], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    ttnn.generic_op(io_tensors, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out
 
 
 def trimul_gated_move_ab_bfp8(xw, a_p_slice: int, a_g_slice: int,
                               b_p_slice: int, b_g_slice: int, slice_c: int, *,
-                              approx_sigmoid: bool = False):
+                              approx_sigmoid: bool = False, mask=None):
     """Fused dual-output `(a_bfp8, b_bfp8)` gated move from `xw [B, N, N, 4C]` -> `2x [B, C, N, N]`.
 
     Interleaves `a` and `b` across cores so all 8 GDDR6 banks on Blackhole stay 100% balanced
-    (when `C=128`, `a` lives in banks 0..3 and `b` in banks 4..7).
+    (when `C=128`, `a` lives in banks 0..3 and `b` in banks 4..7). When `mask` (`[B, N, N]` BF16)
+    is provided, fuses `a *= mask` via FPU `mul_tiles` before BFP8 packing (zero extra DRAM pass).
     """
-    if not eligible_pack_bfp8(xw, slice_c):
+    if not eligible_pack_bfp8(xw, slice_c, mask=mask):
         STATS["gated_move_ab_bfp8"][1] += 1
         return None
     dev = xw.device()
@@ -564,21 +594,27 @@ def trimul_gated_move_ab_bfp8(xw, a_p_slice: int, a_g_slice: int,
         ttnn.Shape([B, slice_c, N, N]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     g = dev.compute_with_storage_grid_size()
-    key = (_dev_key(dev), B, N, slice_c, Cw, True, True, bool(approx_sigmoid), g.x, g.y)
+    has_mask = mask is not None
+    key = (_dev_key(dev), B, N, slice_c, Cw, True, True, bool(approx_sigmoid), has_mask, g.x, g.y)
     entry = _CACHE_PACK.get(key)
     if entry is None:
         entry = _CACHE_PACK[key] = _build_pack_bfp8(
             xw, [out_a, out_b], B, N, slice_c, Cw,
-            gated=True, dual_ab=True, approx_sigmoid=approx_sigmoid,
+            gated=True, dual_ab=True, approx_sigmoid=approx_sigmoid, mask=mask,
         )
     kernels, cbs = entry
-    kernels[0].common_runtime_args = [
+    rd_args = [
         xw.buffer_address(), a_p_slice // TILE, a_g_slice // TILE,
         b_p_slice // TILE, b_g_slice // TILE,
     ]
+    io_tensors = [xw, out_a, out_b]
+    if has_mask:
+        rd_args.append(mask.buffer_address())
+        io_tensors = [xw, mask, out_a, out_b]
+    kernels[0].common_runtime_args = rd_args
     kernels[1].common_runtime_args = [out_a.buffer_address(), out_b.buffer_address()]
     STATS["gated_move_ab_bfp8"][0] += 1
-    ttnn.generic_op([xw, out_a, out_b], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+    ttnn.generic_op(io_tensors, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
     return out_a, out_b
 
 
@@ -697,14 +733,21 @@ def weight_rows(weight, bias, device):
     key = (id(weight), id(bias), _dev_key(device))
     hit = _WEIGHT_ROWS.get(key)
     if hit is None:
+        is_mesh = getattr(device, "get_num_devices", lambda: 1)() > 1
+        mm = ttnn.ReplicateTensorToMesh(device) if is_mesh else None
         rows = []
         for w in (weight, bias):
-            v = ttnn.to_torch(w).reshape(-1).to(torch.bfloat16) if isinstance(w, ttnn.Tensor) else w.reshape(-1).to(torch.bfloat16)
+            if isinstance(w, ttnn.Tensor):
+                w0 = ttnn.get_device_tensors(w)[0] if is_mesh else w
+                v = ttnn.to_torch(w0).reshape(-1).to(torch.bfloat16)
+            else:
+                v = w.reshape(-1).to(torch.bfloat16)
             t = torch.zeros(TILE, v.numel(), dtype=torch.bfloat16)
             t[0] = v
+            kw = {"mesh_mapper": mm} if mm is not None else {}
             rows.append(ttnn.from_torch(
                 t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw,
             ))
         hit = _WEIGHT_ROWS[key] = (rows, weight, bias)
     return hit[0]
