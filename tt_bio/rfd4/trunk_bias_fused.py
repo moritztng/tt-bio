@@ -13,11 +13,11 @@ import ttnn
 
 from ..envflags import env_flag
 
-#: Per-lever switches (all ON by default; each falls back cleanly if declined).
+#: Per-lever switches (MRES/OPM/GB ON by default; ADALN_PACKED opt-in until untaped win_pre uses exact sigmoid).
 MRES_FUSED = env_flag("TT_BIO_RFD4_MRES_FUSED", True)
 OPM_FUSED = env_flag("TT_BIO_RFD4_OPM_FUSED", True)
 GB_FUSED = env_flag("TT_BIO_RFD4_GB_FUSED", True)
-ADALN_PACKED_FUSED = env_flag("TT_BIO_RFD4_ADALN_PACKED_FUSED", True)
+ADALN_PACKED_FUSED = env_flag("TT_BIO_RFD4_ADALN_PACKED_FUSED", False)
 
 _KDIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_trunk_bias"
 _PROG_CACHE: Dict[tuple, ttnn.ProgramDescriptor] = {}
