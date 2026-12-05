@@ -83,15 +83,15 @@ def _dtype_to_cb(dt: ttnn.DataType) -> Tuple[ttnn.DataType, int]:
     return ttnn.bfloat16, 2048
 
 
-def _choose_gran(wt: int, max_gran: int = 4) -> int:
-    for g in (4, 2, 1):
+def _choose_gran(wt: int, max_gran: int = 12) -> int:
+    for g in (12, 8, 6, 4, 3, 2, 1):
         if g <= max_gran and wt % g == 0:
             return g
     return 1
 
 
 def _row_split(num_rows: int, gx: int, gy: int) -> Tuple[ttnn.CoreRangeSet, list]:
-    """Split num_rows evenly across up to gx * gy cores."""
+    """Split num_rows evenly across up to gx * gy cores, tagging each core with its index."""
     ncores = min(num_rows, gx * gy)
     base, rem = divmod(num_rows, ncores)
     coords = []
@@ -102,7 +102,7 @@ def _row_split(num_rows: int, gx: int, gy: int) -> Tuple[ttnn.CoreRangeSet, list
         cx, cy = idx % gx, idx // gx
         cc = ttnn.CoreCoord(cx, cy)
         coords.append(ttnn.CoreRange(cc, cc))
-        args.append((cc, [row, cnt]))
+        args.append((cc, [row, cnt, idx]))
         row += cnt
     return ttnn.CoreRangeSet(coords), args
 
@@ -222,22 +222,23 @@ def _build_mres_fwd_prog(
 ) -> ttnn.ProgramDescriptor:
     device = x.device()
     gx, gy = _grid_dims(device)
-    gran = _choose_gran(wt, 4)
+    gran = _choose_gran(wt, 12 if dual else 4)
     crs_exact, rt_args = _row_split(num_rows, gx, gy)
     crs = _full_grid_crs(gx, gy, len(rt_args))
     x_dt, x_tb = _dtype_to_cb(x.dtype)
     y_dt, y_tb = _dtype_to_cb(y.dtype)
     bf_dt, bf_tb = ttnn.bfloat16, 2048
     y_bf16 = 1 if y.dtype == ttnn.bfloat16 else 0
+    buf_mult = 3
 
     cbs = [
-        _cb_desc(0, 2 * gran, x_dt, x_tb, crs),
-        _cb_desc(1, 2 * gran, bf_dt, bf_tb, crs),
+        _cb_desc(0, buf_mult * gran, x_dt, x_tb, crs),
+        _cb_desc(1, buf_mult * gran, bf_dt, bf_tb, crs),
         _cb_desc(2, 2, bf_dt, bf_tb, crs),
-        _cb_desc(16, 2 * gran, y_dt, y_tb, crs),
+        _cb_desc(16, buf_mult * gran, y_dt, y_tb, crs),
     ]
     if dual:
-        cbs.append(_cb_desc(17, 2 * gran, bf_dt, bf_tb, crs))
+        cbs.append(_cb_desc(17, buf_mult * gran, bf_dt, bf_tb, crs))
 
     r_cta = [wt, gran]
     r_cta.extend(ttnn.TensorAccessorArgs(x).get_compile_time_args())
@@ -336,31 +337,33 @@ def _build_mres_bw_prog(
 ) -> ttnn.ProgramDescriptor:
     device = gy.device()
     gx, gy_dim = _grid_dims(device)
-    gran = _choose_gran(wt, 4)
-    _, rt_args = _row_split(num_rows, gx, gy_dim)
-    crs = _full_grid_crs(gx, gy_dim, len(rt_args))
     dual_in = glo is not None
     write_dx = dx is not None
     gy_fp32 = gy.dtype == ttnn.float32
     need_ones = dual_in or write_dx or gy_fp32
     dx_bf16 = 1 if (dx is not None and dx.dtype == ttnn.bfloat16) else 0
+    gran = _choose_gran(wt, 12 if (dual_in or write_dx) else 4)
+    _, rt_args = _row_split(num_rows, gx, gy_dim)
+    crs = _full_grid_crs(gx, gy_dim, len(rt_args))
+    buf_mult = 3
 
     gy_dt, gy_tb = _dtype_to_cb(gy.dtype)
     bf_dt, bf_tb = ttnn.bfloat16, 2048
 
     cbs = [
-        _cb_desc(0, 2 * gran, gy_dt, gy_tb, crs),
+        _cb_desc(0, buf_mult * gran, gy_dt, gy_tb, crs),
         _cb_desc(2, 2, bf_dt, bf_tb, crs),
-        _cb_desc(16, 2 * gran, bf_dt, bf_tb, crs),
+        _cb_desc(16, buf_mult * gran, bf_dt, bf_tb, crs),
     ]
     if dual_in:
         glo_dt, glo_tb = _dtype_to_cb(glo.dtype)
-        cbs.append(_cb_desc(1, 2 * gran, glo_dt, glo_tb, crs))
+        cbs.append(_cb_desc(1, buf_mult * gran, glo_dt, glo_tb, crs))
     if need_ones:
         cbs.append(_cb_desc(3, 1, bf_dt, bf_tb, crs))
+        cbs.append(_cb_desc(4, 2, bf_dt, bf_tb, crs))  # cb_m_full (row-broadcast mask)
     if write_dx:
         dx_dt, dx_tb = _dtype_to_cb(dx.dtype)
-        cbs.append(_cb_desc(17, 2 * gran, dx_dt, dx_tb, crs))
+        cbs.append(_cb_desc(17, buf_mult * gran, dx_dt, dx_tb, crs))
 
     defines = [
         ("DUAL_IN", "1" if dual_in else "0"),
@@ -1135,12 +1138,30 @@ def can_fuse_gb_bw(
         return False
     nt = n1 // 32
     kt = c // 32
-    if split_r not in (1, 2, 4, 8):
+    if split_r not in (1, 2, 4, 8, 16):
         return False
     total_units = b * nt * nt * split_r
     if total_units < kt:
         return False
     return True
+
+
+def _choose_gb_fwd_split_r(nunits_total: int, max_cores: int, h_tot: int) -> int:
+    """Pick cooperative row-split factor in {1, 2, 4, 8} maximizing chip utilization with h_cnt >= 1."""
+    best_sr = 1
+    best_util = -1.0
+    for sr in (1, 2, 4, 8):
+        if sr > h_tot:
+            continue
+        ngroups = min(nunits_total, max_cores // sr)
+        if ngroups <= 0:
+            continue
+        max_u = (nunits_total + ngroups - 1) // ngroups
+        util = (nunits_total * sr) / (max_u * max_cores)
+        if util > best_util + 1e-9:
+            best_util = util
+            best_sr = sr
+    return best_sr
 
 
 def _build_gb_fwd_prog(
@@ -1160,32 +1181,83 @@ def _build_gb_fwd_prog(
     n_out = len(outs)
     h_tot = n_heads * n_out
     masked = mask_scaled is not None
-    sw = _choose_gran(h_tot, 4)
 
     nunits_total = b * nt * nt
-    _, rt_args = _row_split(nunits_total, gx, gy)
-    crs = _full_grid_crs(gx, gy, len(rt_args))
+    max_cores = gx * gy
+    split_r = _choose_gb_fwd_split_r(nunits_total, max_cores, h_tot)
+    ngroups = min(nunits_total, max_cores // split_r)
+    ncores = ngroups * split_r
+    crs = _full_grid_crs(gx, gy, ncores)
+    r_per = 32 // split_r
+    h_base, h_rem = divmod(h_tot, split_r)
+    h_max = (h_tot + split_r - 1) // split_r
+    if split_r > 1:
+        sw = _choose_gran(h_base, 4) if (h_rem == 0) else 1
+    else:
+        sw = _choose_gran(h_tot, 4)
+
+    lcs = [ttnn.CoreCoord(cid % gx, cid // gx) for cid in range(ncores)]
+    nocs = []
+    for lc in lcs:
+        nc = device.worker_core_from_logical_core(lc)
+        nocs.append((int(nc.x), int(nc.y)))
+
+    h_slices = []
+    hc = 0
+    for s in range(split_r):
+        cnt = h_base + (1 if s < h_rem else 0)
+        h_slices.append((hc, cnt))
+        hc += cnt
+
+    u_base, u_rem = divmod(nunits_total, ngroups)
+    r_rt_args = []
+    c_rt_args = []
+    w_rt_args = []
+    u_cur = 0
+    for gid in range(ngroups):
+        nu = u_base + (1 if gid < u_rem else 0)
+        g_start = gid * split_r
+        peer_xy = []
+        for s in range(split_r):
+            px, py = nocs[g_start + s]
+            peer_xy.extend([px, py])
+        for s in range(split_r):
+            cid = g_start + s
+            lc = lcs[cid]
+            h0, hcnt = h_slices[s]
+            r_rt_args.append((lc, [u_cur, nu, s, cid]))
+            c_rt_args.append((lc, [u_cur, nu, hcnt]))
+            if split_r == 1:
+                w_rt_args.append((lc, [u_cur, nu, 0, 0, h_tot]))
+            else:
+                w_rt_args.append((lc, [u_cur, nu, s, h0, hcnt] + peer_xy))
+        u_cur += nu
+
     bf_dt, bf_tb = ttnn.bfloat16, 2048
+    rm_tiles = (2 * h_max) if split_r > 1 else 32
 
     cbs = [
         _cb_desc(0, kt, bf_dt, bf_tb, crs),          # cb_w_raw
         _cb_desc(1, 8 * kt, bf_dt, bf_tb, crs),      # cb_z (4-step deep pipeline, ROWS=2)
         _cb_desc(2, 1, bf_dt, bf_tb, crs),           # cb_one
-        _cb_desc(3, 32, bf_dt, bf_tb, crs),          # cb_rm (pack_untilize)
+        _cb_desc(3, rm_tiles, bf_dt, bf_tb, crs),    # cb_rm (double-buffered h_max when SPLIT_R > 1)
         _cb_desc(4, 2 * kt, bf_dt, bf_tb, crs),      # cb_sq
         _cb_desc(6, kt, bf_dt, bf_tb, crs),          # cb_wt (transposed W)
         _cb_desc(16, 2 * sw, bf_dt, bf_tb, crs),     # cb_out
     ]
     if masked:
-        cbs.append(_cb_desc(5, 2, bf_dt, bf_tb, crs))         # cb_ms
-        cbs.append(_cb_desc(7, h_tot, bf_dt, bf_tb, crs))     # cb_til
+        cbs.append(_cb_desc(5, 4, bf_dt, bf_tb, crs))         # cb_ms (4-deep for 1-unit pipeline)
+        cbs.append(_cb_desc(7, h_max, bf_dt, bf_tb, crs))     # cb_til
+    if split_r > 1:
+        cbs.append(_cb_desc(8, 2 * r_per, bf_dt, bf_tb, crs))  # cb_rm_part
+        cbs.append(_cb_desc(9, 2, bf_dt, bf_tb, crs))          # cb_sync_out
 
     defines = [
         ("MASKED", "1" if masked else "0"),
         ("N_OUT", str(n_out)),
     ]
 
-    r_cta = [kt, nt]
+    r_cta = [kt, nt, split_r]
     r_cta.extend(ttnn.TensorAccessorArgs(zb).get_compile_time_args())
     r_cta.extend(ttnn.TensorAccessorArgs(w).get_compile_time_args())
     r_common = [zb.buffer_address(), w.buffer_address()]
@@ -1201,7 +1273,7 @@ def _build_gb_fwd_prog(
         compile_time_args=r_cta,
         defines=defines,
         common_runtime_args=r_common,
-        runtime_args=rt_args,
+        runtime_args=r_rt_args,
         config=ttnn.ReaderConfigDescriptor(),
     )
 
@@ -1215,13 +1287,25 @@ def _build_gb_fwd_prog(
         kernel_source=str(_KDIR / "compute_gb_fwd.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=crs,
-        compile_time_args=[kt, _f32_bits(1.0 / c), _f32_bits(eps), h_tot],
+        compile_time_args=[kt, _f32_bits(1.0 / c), _f32_bits(eps), h_tot, split_r, h_max, sw],
         defines=defines,
-        runtime_args=rt_args,
+        runtime_args=c_rt_args,
         config=comp_cfg,
     )
 
-    w_cta = [nt, n_heads, h_tot, sw]
+    sem_val0_id, sem_val1_id, sem_free0_id, sem_free1_id = 0, 1, 2, 3
+    w_cta = [
+        nt,
+        n_heads,
+        h_tot,
+        sw,
+        split_r,
+        h_max,
+        sem_val0_id,
+        sem_val1_id,
+        sem_free0_id,
+        sem_free1_id,
+    ]
     w_cta.extend(ttnn.TensorAccessorArgs(outs[0]).get_compile_time_args())
     w_common = [o.buffer_address() for o in outs]
     writer = ttnn.KernelDescriptor(
@@ -1231,11 +1315,21 @@ def _build_gb_fwd_prog(
         compile_time_args=w_cta,
         defines=defines,
         common_runtime_args=w_common,
-        runtime_args=rt_args,
+        runtime_args=w_rt_args,
         config=ttnn.WriterConfigDescriptor(),
     )
 
-    return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+    sems = (
+        [
+            ttnn.SemaphoreDescriptor(id=sem_val0_id, core_ranges=crs, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=sem_val1_id, core_ranges=crs, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=sem_free0_id, core_ranges=crs, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=sem_free1_id, core_ranges=crs, initial_value=0),
+        ]
+        if split_r > 1
+        else []
+    )
+    return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
 
 
 def group_biases_fwd(
@@ -1249,7 +1343,7 @@ def group_biases_fwd(
     fidelity: Optional[ttnn.MathFidelity] = None,
 ) -> List[ttnn.Tensor]:
     if fidelity is None:
-        fidelity = ttnn.MathFidelity.HiFi4
+        fidelity = ttnn.MathFidelity.HiFi3
     """Single-pass RMSNorm + narrow projection + permute + optional mask_scaled add."""
     device = zb.device()
     b, n, _, c = [int(d) for d in zb.shape]
@@ -1301,6 +1395,7 @@ def _build_gb_bw_prog(
     dw: Optional[ttnn.Tensor],
     eps: float,
     split_r: int,
+    fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi3,
 ) -> ttnn.ProgramDescriptor:
     device = zb.device()
     gx, gy = _grid_dims(device)
@@ -1313,7 +1408,12 @@ def _build_gb_bw_prog(
     need_dz = dzb is not None
     need_dw = dw is not None
 
-    total_units = b * nt * nt * split_r
+    # Auto-upgrade split_r=8 -> 16 on small B*NT*NT (e.g. B=1 N=256: 64*16=1024 -> 94.8% balance).
+    eff_split_r = split_r
+    if eff_split_r == 8 and b * nt * nt * eff_split_r < 1024:
+        eff_split_r = 16
+
+    total_units = b * nt * nt * eff_split_r
     ncores = min(total_units, gx * gy)
     crs = _full_grid_crs(gx, gy, ncores)
 
@@ -1356,9 +1456,9 @@ def _build_gb_bw_prog(
             l2_cnt = n_grp if (need_dw and gid == 0 and in_grp < kt) else 0
             l2_x, l2_y = nocs[in_grp] if in_grp < kt else (0, 0)
 
-            r_rt_args.append((lc, [u_cur, nu]))
+            r_rt_args.append((lc, [u_cur, nu, cid]))
             c_rt_args.append((lc, [u_cur, nu, l1_cnt, l2_cnt]))
-            w_arg = [u_cur, nu, l1_cnt, l2_cnt, in_grp, gid, l2_x, l2_y]
+            w_arg = [u_cur, nu, l1_cnt, l2_cnt, in_grp, gid, l2_x, l2_y, cid]
             w_arg.extend(l1_peer_xy)
             w_rt_args.append((lc, w_arg))
             u_cur += nu
@@ -1380,25 +1480,24 @@ def _build_gb_bw_prog(
     if need_dz:
         cbs.extend([
             _cb_desc(5, kt, bf_dt, bf_tb, crs),       # cb_wt
-            _cb_desc(8, 1, fp_dt, fp_tb, crs),        # cb_r2c
+            _cb_desc(8, 1, fp_dt, fp_tb, crs),        # cb_r2c (-R^2/C)
             _cb_desc(9, 1, fp_dt, fp_tb, crs),        # cb_gr_f32
             _cb_desc(12, 2, bf_dt, bf_tb, crs),       # cb_gp_hl
-            _cb_desc(13, 1, fp_dt, fp_tb, crs),       # cb_beta
+            _cb_desc(13, 1, fp_dt, fp_tb, crs),       # cb_nbeta (-beta, read by FPU mul_tiles)
             _cb_desc(16, 4 * kt, bf_dt, bf_tb, crs),  # cb_dz (4-row deep stream)
         ])
-        fp32_cbs.update({8, 9, 13})
+        fp32_cbs.update({8, 9})
     if need_dw:
         cbs.extend([
             _cb_desc(11, 1, bf_dt, bf_tb, crs),            # cb_grt
-            _cb_desc(14, kt + 2, fp_dt, fp_tb, crs),       # cb_dwt (FIFO, 2-tile batch)
             _cb_desc(15, 1, bf_dt, bf_tb, crs),            # cb_dw_bf
-            _cb_desc(17, kt, fp_dt, fp_tb, crs),           # cb_dwt_out
+            _cb_desc(17, kt, fp_dt, fp_tb, crs),           # cb_dwt_out (packer_l1_acc)
             _cb_desc(18, max_grp_len, fp_dt, fp_tb, crs),  # cb_recv1
             _cb_desc(19, 1, fp_dt, fp_tb, crs),            # cb_l1_out
             _cb_desc(20, n_grp, fp_dt, fp_tb, crs),        # cb_recv2
             _cb_desc(21, 1, bf_dt, bf_tb, crs),            # cb_dw_out
         ])
-        fp32_cbs.update({14, 18, 20})
+        fp32_cbs.update({18, 20})
 
     defines = [
         ("N_OUT", str(n_out)),
@@ -1406,7 +1505,7 @@ def _build_gb_bw_prog(
         ("NEED_DW", "1" if need_dw else "0"),
     ]
 
-    r_cta = [kt, nt, hv, h_tot, split_r]
+    r_cta = [kt, nt, hv, h_tot, eff_split_r]
     r_cta.extend(ttnn.TensorAccessorArgs(zb).get_compile_time_args())
     r_cta.extend(ttnn.TensorAccessorArgs(w).get_compile_time_args())
     r_cta.extend(ttnn.TensorAccessorArgs(g0).get_compile_time_args())
@@ -1426,18 +1525,20 @@ def _build_gb_bw_prog(
         config=ttnn.ReaderConfigDescriptor(),
     )
 
+    comp_cfg = _fp32_compute_cfg(_unpack_modes_for(fp32_cbs, 64))
+    comp_cfg.math_fidelity = fidelity
     compute = ttnn.KernelDescriptor(
         kernel_source=str(_KDIR / "compute_gb_bw.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=crs,
-        compile_time_args=[kt, _f32_bits(1.0 / c), _f32_bits(eps), split_r],
+        compile_time_args=[kt, _f32_bits(1.0 / c), _f32_bits(-1.0 / c), _f32_bits(eps), eff_split_r],
         defines=defines,
         runtime_args=c_rt_args,
-        config=_fp32_compute_cfg(_unpack_modes_for(fp32_cbs, 64)),
+        config=comp_cfg,
     )
 
     sem0_id, sem1_id = 0, 1
-    w_cta = [kt, nt, split_r, sem0_id, sem1_id]
+    w_cta = [kt, nt, eff_split_r, sem0_id, sem1_id]
     w_common = []
     if need_dz:
         assert dzb is not None
@@ -1480,8 +1581,11 @@ def group_biases_bw(
     need_dz: bool = True,
     need_dw: bool = True,
     split_r: int = 8,
+    fidelity: Optional[ttnn.MathFidelity] = None,
 ) -> Tuple[Optional[ttnn.Tensor], Optional[ttnn.Tensor]]:
     """Single-pass backward of RMSNorm + narrow projection + permute (0 intermediate DRAM round-trips)."""
+    if fidelity is None:
+        fidelity = ttnn.MathFidelity.HiFi3
     device = zb.device()
     b, n, _, c = [int(d) for d in zb.shape]
     hv = int(g0.shape[1])
@@ -1502,10 +1606,11 @@ def group_biases_bw(
         need_dz,
         need_dw,
         split_r,
+        fidelity,
     )
     prog = _PROG_CACHE.get(key)
     if prog is None:
-        prog = _build_gb_bw_prog(zb, w, g0, g1, dzb, dw, eps, split_r)
+        prog = _build_gb_bw_prog(zb, w, g0, g1, dzb, dw, eps, split_r, fidelity)
         _PROG_CACHE[key] = prog
     else:
         r_common = [zb.buffer_address(), w.buffer_address(), g0.buffer_address()]
