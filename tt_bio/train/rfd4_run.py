@@ -793,7 +793,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     cfg = config["nn"]
     if live_bridge is not None and live_bridge.ae_encoder is None and a.ae_backend != "none":
         from tt_bio.train.rfd4_data import FrozenAEEncoder
-        eff_ae_backend = "torch" if (a.ae_backend == "auto" and spmd_mesh_shape is not None) else a.ae_backend
+        eff_ae_backend = a.ae_backend
         ae_state = state
         if not any(k.startswith("ae.") for k in ae_state):
             if a.ae_ckpt:
@@ -1470,7 +1470,22 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             cond_only_keys = None
             if cond_reg is not None and all(ch.spec.extractor is None for ch in cond_reg._channels.values()):
                 cond_only_keys = frozenset({"padding_mask", *cond_reg.names})
+            _ae_encode_s = 0.0
             if live_bridge is not None:
+                use_dev_ae = bool(
+                    live_bridge.ae_encoder is not None
+                    and getattr(live_bridge.ae_encoder, "backend", None) == "device"
+                )
+
+                def _prep_live_step_cpu(s_idx: int):
+                    raws = [
+                        live_bridge.next_raw(
+                            step=s_idx, example_idx=(s_idx * host_world + host_rank) * world + r
+                        )
+                        for r in range(world)
+                    ]
+                    return live_bridge.prepare_many(raws)
+
                 def _fetch_live_step(s_idx: int, pool=None):
                     opt_step = s_idx // a.serial_accum
                     raws = [
@@ -1495,23 +1510,29 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         for ex_name, raw, c_step, c_idx in raws
                     ]
 
-                can_bg_live = (
-                    spmd_prefetcher is not None
-                    and (
-                        live_bridge.ae_encoder is None
-                        or getattr(live_bridge.ae_encoder, "backend", None) != "device"
-                    )
-                )
+                can_bg_live = (spmd_prefetcher is not None and not use_dev_ae)
+                can_bg_raw = (spmd_prefetcher is not None and use_dev_ae)
                 _tpf0 = time.time()
-                if can_bg_live:
+                if use_dev_ae:
+                    if can_bg_raw:
+                        prepped_step = spmd_prefetcher.get_raw(
+                            step, lambda s_idx=step: _prep_live_step_cpu(s_idx),
+                        )
+                    else:
+                        prepped_step = _prep_live_step_cpu(step)
+                    rank_items, _ae_encode_s = live_bridge.finish_many(prepped_step)
+                    rank_bts = [it[1] for it in rank_items]
+                    pref = spmd_prefetcher._compute(step, rank_bts) if spmd_prefetcher is not None else None
+                elif can_bg_live:
                     rank_items, pref = spmd_prefetcher.get_live(
                         step, lambda pool, s_idx=step: _fetch_live_step(s_idx, pool=pool),
                     )
+                    rank_bts = [it[1] for it in rank_items]
                 else:
                     rank_items = _fetch_live_step(step)
+                    rank_bts = [it[1] for it in rank_items]
                     pref = None
                 _prefetch_wait_s = round(time.time() - _tpf0, 5)
-                rank_bts = [it[1] for it in rank_items]
                 cond_ext_cand = pref.cond_extracted if pref is not None else None
                 cond_ext_dedup = (pref.cond_extracted_dedup or {}) if pref is not None else {}
                 if use_dev_prep and (cond_reg is None or cond_ext_cand is not None):
@@ -1523,11 +1544,17 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _prefetch_submitted = [False]
 
                 def _submit_next_prefetch():
-                    if not _prefetch_submitted[0] and can_bg_live and (step + 1) < n_total_micro:
-                        _prefetch_submitted[0] = True
-                        spmd_prefetcher.submit_live(
-                            step + 1, lambda pool, s_idx=step + 1: _fetch_live_step(s_idx, pool=pool),
-                        )
+                    if not _prefetch_submitted[0] and (step + 1) < n_total_micro:
+                        if can_bg_raw:
+                            _prefetch_submitted[0] = True
+                            spmd_prefetcher.submit_raw(
+                                step + 1, lambda s_idx=step + 1: _prep_live_step_cpu(s_idx),
+                            )
+                        elif can_bg_live:
+                            _prefetch_submitted[0] = True
+                            spmd_prefetcher.submit_live(
+                                step + 1, lambda pool, s_idx=step + 1: _fetch_live_step(s_idx, pool=pool),
+                            )
             else:
                 batch_pool = [it[1] for it in batches]
                 has_pref_cond = (spmd_prefetcher is not None and cond_reg is not None)
@@ -1580,6 +1607,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             phase = {}
             if a.phase_timing and live_bridge is not None:
                 phase["prefetch_wait_s"] = _prefetch_wait_s
+                if _ae_encode_s > 0.0:
+                    phase["ae_encode_s"] = round(_ae_encode_s, 5)
                 if pref is not None:
                     phase["prefetch_bg_s"] = pref.bg_s
             skip_cand_k1 = (K == 1)
@@ -2533,12 +2562,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             factory_split = FactoryStaticSplit(glue)
             if use_dev_win_glue:
                 dev_win_glue = DeviceWinnerGlue(glue, factory_split, dev, tracer=spmd_tracer)
-            if live_bridge is None or live_bridge.ae_encoder is None or getattr(live_bridge.ae_encoder, "backend", None) != "device":
-                spmd_prefetcher = SPMDPrefetcher(factory_split, res_pair=res_pair, cond_reg=cond_reg)
-                # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
-                # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
-                if torch.get_num_threads() > 4:
-                    torch.set_num_threads(2)
+            spmd_prefetcher = SPMDPrefetcher(factory_split, res_pair=res_pair, cond_reg=cond_reg)
+            # Cap PyTorch intra-op OpenMP threads so 4-thread background prefetch does not
+            # spawn 4*32=128 OpenMP threads contending with 32-chip tt-metal dispatch.
+            if torch.get_num_threads() > 4:
+                torch.set_num_threads(2)
         refold_hook = make_rfd4_refold_hook(
             trunk, glue if real else None,
             host_glue_params=host_glue_params,
@@ -2558,6 +2586,13 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 in_place=True,
                 sync_host=False,
             )
+        if live_bridge is not None and live_bridge.ae_encoder is not None:
+            if spmd_tracer is not None and hasattr(live_bridge.ae_encoder, "attach_tracer"):
+                live_bridge.ae_encoder.attach_tracer(spmd_tracer)
+            if getattr(live_bridge.ae_encoder, "backend", None) == "device" and hasattr(live_bridge.ae_encoder, "_ensure_loaded"):
+                # Preload frozen AE weights on device before SPMDMeshTracer allocates its DRAM hole
+                # and before background prefetch calls prepare_encode().
+                live_bridge.ae_encoder._ensure_loaded()
 
         def _sync_host_glue_params():
             if not host_glue_params:

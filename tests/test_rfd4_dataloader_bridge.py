@@ -472,3 +472,86 @@ def test_rfd4_data_and_train_init_do_not_import_ttnn():
         capture_output=True, text=True, check=True,
     )
     assert out.stdout.strip() == "OK"
+
+
+def test_frozen_ae_encoder_auto_detects_mesh_device(monkeypatch):
+    """FrozenAEEncoder(backend='auto') selects 'device' on both single-chip and multi-chip MeshDevice."""
+    import types
+    from tt_bio.train.rfd4_data import FrozenAEEncoder
+
+    dummy_sd = {"encoder.dummy": torch.zeros(1)}
+    enc = FrozenAEEncoder(dummy_sd, backend="auto")
+    # Without ttnn loaded, resolves to 'torch'
+    assert enc.backend == "torch"
+    assert not enc.is_device_backend()
+
+    # With a mock MeshDevice on tt_bio.tenstorrent._device, resolves to 'device'
+    class _FakeMesh:
+        def get_device_ids(self):
+            return list(range(32))
+
+    fake_ttnn = types.ModuleType("ttnn")
+    fake_T = types.ModuleType("tt_bio.tenstorrent")
+    fake_T._device = _FakeMesh()
+    fake_T.cleanup = lambda: None
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    monkeypatch.setitem(sys.modules, "tt_bio.tenstorrent", fake_T)
+    assert enc.backend == "device"
+    assert enc.is_device_backend()
+
+
+@pytest.mark.parametrize("sample_ae_noise", [False, True])
+def test_adapt_batch_many_matches_adapt_batch_bit_exact(sample_ae_noise):
+    """adapt_batch_many batches M examples into ONE AE call and matches sequential adapt_batch bit-for-bit."""
+    from tt_bio.train.rfd4_data import RFD4BatchBridge
+
+    class _BatchAE:
+        supports_batch = True
+
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, batch, noise=None):
+            B, N = batch["padding_mask"].shape
+            self.calls.append((B, N))
+            mean = batch["coords_nm"][:, :, 1, :].repeat(1, 1, 11)[:, :, :32].float()
+            if noise is not None:
+                z = mean + 0.1 * noise.float()
+            else:
+                z = mean
+            return {"z_latent": z, "mean": mean}
+
+    def _b1(ex):
+        return {k: (v.unsqueeze(0) if torch.is_tensor(v) else [v]) for k, v in ex.items()}
+
+    raws = [(_b1(_make_raw_example(n=32, seed=100 + i)), f"ex_{i}") for i in range(4)]
+
+    ae_seq = _BatchAE()
+    br_seq = RFD4BatchBridge(
+        [r for r, _ in raws], ae_encoder=ae_seq, exploration_k=2, seed=42, sample_ae_noise=sample_ae_noise,
+    )
+    seq_out = [
+        br_seq.adapt_batch(r, step=3, example_idx=12 + i, name=nm)
+        for i, (r, nm) in enumerate(raws)
+    ]
+
+    ae_bat = _BatchAE()
+    br_bat = RFD4BatchBridge(
+        [r for r, _ in raws], ae_encoder=ae_bat, exploration_k=2, seed=42, sample_ae_noise=sample_ae_noise,
+    )
+    bat_out, ae_s = br_bat.adapt_batch_many(
+        [(nm, r, 3, 12 + i) for i, (r, nm) in enumerate(raws)]
+    )
+
+    assert ae_seq.calls == [(1, 32)] * 4
+    assert ae_bat.calls == [(4, 32)]  # Single batched AE call!
+    assert ae_s >= 0.0
+    assert len(bat_out) == len(seq_out) == 4
+    for (n1, b1, m1, _, _), (n2, b2, m2, _, _) in zip(seq_out, bat_out):
+        assert n1 == n2
+        assert m1["depth"] == m2["depth"]
+        for mode in ("bb_ca", "local_latents"):
+            assert torch.equal(b1["x_1"][mode], b2["x_1"][mode])
+            assert torch.equal(b1["x_t"][mode], b2["x_t"][mode])
+            assert torch.equal(b1["t"][mode], b2["t"][mode])
+
