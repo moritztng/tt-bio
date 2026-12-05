@@ -11534,7 +11534,7 @@ class TriangleMultiplication(Module):
         """
         if self.g_in_weight is not None:
             return self._gp_fused_order((self.g_in_weight, self.p_in_weight), C, group)
-        key = (C, group, gp_roles())
+        key = (C * group, gp_roles())
         cached = self._gp_cache.get(key)
         if cached is not None:
             return cached
@@ -11557,7 +11557,7 @@ class TriangleMultiplication(Module):
         chunk, `split` such pairs over equal channel slices of a and b (`gin_move_split`). `dtype` is
         the device copy's (bfp8 for gin_moved's resident weights under trimul_gin_w8).
         """
-        key = (C, group, gp_roles(), transposed, split, dtype)
+        key = (C * group, gp_roles(), transposed, split, dtype)
         cached = self._gp_gated_cache.get(key)
         if cached is None:
             sc = C * group
@@ -11577,7 +11577,7 @@ class TriangleMultiplication(Module):
 
     def _gp_in_all(self, C: int, group: int) -> ttnn.Tensor:
         """Every chunk of `_gp_in_chunks(C, group)` side by side, for one split in-projection."""
-        key = (C, group, gp_roles(), "all")
+        key = (C * group, gp_roles(), "all")
         cached = self._gp_cache.get(key)
         if cached is None:
             cached = ttnn.concat(self._gp_in_chunks(C, group), dim=-1)
@@ -11595,7 +11595,7 @@ class TriangleMultiplication(Module):
             parts = self._gp_in_chunks(C, group)
             assert len(parts) == 1, ("the fused gate needs a one-iteration channel loop", len(parts))
             return ttnn.concat([parts[0], self.g_out_weight], dim=-1)
-        key = (C, group, gp_roles())
+        key = (C * group, gp_roles())
         cached = self._gp_gout_cache.get(key)
         if cached is None:
             parts = self._gp_fused_order((self._g_in_t, self._p_in_t), C, group)
@@ -11750,7 +11750,7 @@ class TriangleMultiplication(Module):
     def _gp_in_gated_bias(self, C: int, group: int, S: int) -> list[ttnn.Tensor]:
         """Per channel chunk, the bias tiles `trimul_tail.gin_ragged` takes, in `_gp_in_gated`'s
         column order ([b_p_a | b_p_b], [b_g_a | b_g_b]); zeros where the model has no bias."""
-        key = (C, group, gp_roles(), "ragged", S)
+        key = (C * group, gp_roles(), "ragged", S)
         cached = self._gp_bias_cache.get(key)
         if cached is None:
             sc = C * group
@@ -11772,7 +11772,7 @@ class TriangleMultiplication(Module):
         """The fused input biases in `_gp_in_chunks`' column order, or None without any."""
         if self._g_in_b is None:
             return None
-        key = (C, group, gp_roles())
+        key = (C * group, gp_roles())
         cached = self._gp_bias_cache.get(key)
         if cached is None:
             cached = [
