@@ -1901,12 +1901,7 @@ class ResidentPairBuilder:
         dW_pad = ttnn.add(u0, u1)
         ttnn.deallocate(u0)
         ttnn.deallocate(u1)
-        if k_orig_pad != k_orig:
-            dW = ttnn.slice(dW_pad, [0, 0], [c, k_orig])
-            _safe_dealloc(dW_pad, keep=dW)
-        else:
-            dW = dW_pad
-        return dBl, dGl, d_lnw_1d, dW
+        return dBl, dGl, d_lnw_1d, dW_pad
 
     def pair_k1_taped_spmd(
         self,
@@ -1963,160 +1958,25 @@ class ResidentPairBuilder:
                 dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device,
             )
             gb_tt = put_sharded(gb_all, self.device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-
-        Gl = bridge.up(gamma_w.reshape(world, c), ttnn.float32)
-        Bl = bridge.up(beta_w.reshape(world, c), ttnn.float32)
-        leaves = [Gl, Bl]
-
-        tkey = (n, tuple(oh_kinds), has_scalar, dtype, w_wants, l_wants)
-        tr = self._k1_traces.get(tkey) if (tracer is not None and tracer.enabled) else None
-
-        if tr is not None and tr != "eager":
-            with ag.no_grad():
-                ttnn.copy(F_const_w, tr["Fc_slot"])
-                ttnn.copy(F_step_w, tr["Fs_slot"])
-                ttnn.copy(w_tt, tr["w_slot"])
-                ttnn.copy(lnw_tt, tr["lnw_slot"])
-                ttnn.copy(gb_tt, tr["gb_slot"])
-                ttnn.deallocate(F_const_w)
-                ttnn.deallocate(F_step_w)
-                ttnn.deallocate(w_tt)
-                ttnn.deallocate(lnw_tt)
-                ttnn.deallocate(gb_tt)
-                ttnn.execute_trace(self.device, tr["tid_fwd"], cq_id=0, blocking=False)
-                z = ttnn.clone(tr["z_out"])
-
-            def make():
-                def bw(g):
-                    ttnn.copy(g, tr["g_slot"])
-                    ttnn.execute_trace(self.device, tr["tid_bwd"], cq_id=0, blocking=False)
-                    if Bl.requires_grad:
-                        Bl.add_grad(ttnn.clone(tr["dBl_out"]))
-                    if Gl.requires_grad:
-                        Gl.add_grad(ttnn.clone(tr["dGl_out"]))
-                    if l_wants:
-                        dev_pair_grads["glue.pair_repr_builder.init_repr_factory.ln_out.weight"] = ttnn.clone(tr["dlnw_out"])
-                    if w_wants:
-                        dev_pair_grads["glue.pair_repr_builder.init_repr_factory.linear_out.weight"] = ttnn.clone(tr["dW_out"])
-                return bw
-
-            return ag._tape(z, leaves, make, reads=())
-
-        want_cap = (
-            tracer is not None
-            and tracer.enabled
-            and tr is None
-            and getattr(tracer, "_hole_ready", False)
-            and w_wants and l_wants
-        )
-        with ag.no_grad():
-            if want_cap:
-                Fc_slot = ttnn.clone(F_const_w)
-                Fs_slot = ttnn.clone(F_step_w)
-                w_slot = ttnn.clone(w_tt)
-                lnw_slot = ttnn.clone(lnw_tt)
-                gb_slot = ttnn.clone(gb_tt)
             z, n1, r1, bb, r2 = self._k1_fwd_ops(
                 F_const_w, F_step_w, w_tt, lnw_tt, gb_tt, n, dtype,
             )
             ttnn.deallocate(w_tt)
 
-        if want_cap:
-            with ag.no_grad():
-                z_out = ttnn.clone(z)
-                n1_slot = ttnn.clone(n1)
-                r1_slot = ttnn.clone(r1)
-                bb_slot = ttnn.clone(bb)
-                r2_slot = ttnn.clone(r2)
+        Gl = bridge.up(gamma_w.reshape(world, c), ttnn.float32)
+        Bl = bridge.up(beta_w.reshape(world, c), ttnn.float32)
+        leaves = [Gl, Bl]
 
         def make():
             def bw(g):
-                if want_cap and tkey not in self._k1_traces:
-                    try:
-                        g_slot = ttnn.clone(g)
-                        dBl, dGl, d_lnw_1d, dW = self._k1_bwd_ops(
-                            g, gb_tt, lnw_tt, n1, r1, bb, r2, F_const_w, F_step_w, n,
-                        )
-                        dBl_out = ttnn.clone(dBl)
-                        dGl_out = ttnn.clone(dGl)
-                        dlnw_out = ttnn.clone(d_lnw_1d)
-                        dW_out = ttnn.clone(dW)
-                        for t in (gb_tt, lnw_tt, n1, r1, bb, r2, F_const_w, F_step_w):
-                            ttnn.deallocate(t)
-
-                        def _run_fwd():
-                            zo, n1o, r1o, bbo, r2o = self._k1_fwd_ops(
-                                Fc_slot, Fs_slot, w_slot, lnw_slot, gb_slot, n, dtype,
-                            )
-                            ttnn.copy(zo, z_out)
-                            ttnn.copy(n1o, n1_slot)
-                            ttnn.copy(r1o, r1_slot)
-                            ttnn.copy(bbo, bb_slot)
-                            ttnn.copy(r2o, r2_slot)
-                            for t in (zo, n1o, r1o, bbo, r2o):
-                                ttnn.deallocate(t)
-
-                        def _run_bwd():
-                            dBo, dGo, dLo, dWo = self._k1_bwd_ops(
-                                g_slot, gb_slot, lnw_slot, n1_slot, r1_slot, bb_slot, r2_slot, Fc_slot, Fs_slot, n,
-                            )
-                            ttnn.copy(dBo, dBl_out)
-                            ttnn.copy(dGo, dGl_out)
-                            ttnn.copy(dLo, dlnw_out)
-                            ttnn.copy(dWo, dW_out)
-                            for t in (dBo, dGo, dLo, dWo):
-                                ttnn.deallocate(t)
-
-                        ttnn.synchronize_device(self.device)
-                        tids = tracer._capture_runs([_run_fwd, _run_bwd])
-                        slots = [
-                            Fc_slot, Fs_slot, w_slot, lnw_slot, gb_slot,
-                            z_out, n1_slot, r1_slot, bb_slot, r2_slot,
-                            g_slot, dBl_out, dGl_out, dlnw_out, dW_out,
-                        ]
-                        tracer._track(*slots)
-                        self._k1_traces[tkey] = {
-                            "tid_fwd": tids[0], "tid_bwd": tids[1],
-                            "Fc_slot": Fc_slot, "Fs_slot": Fs_slot, "w_slot": w_slot, "lnw_slot": lnw_slot, "gb_slot": gb_slot,
-                            "z_out": z_out, "g_slot": g_slot,
-                            "dBl_out": dBl_out, "dGl_out": dGl_out, "dlnw_out": dlnw_out, "dW_out": dW_out,
-                        }
-                        if Bl.requires_grad:
-                            Bl.add_grad(dBl)
-                        else:
-                            ttnn.deallocate(dBl)
-                        if Gl.requires_grad:
-                            Gl.add_grad(dGl)
-                        else:
-                            ttnn.deallocate(dGl)
-                        dev_pair_grads["glue.pair_repr_builder.init_repr_factory.ln_out.weight"] = d_lnw_1d
-                        dev_pair_grads["glue.pair_repr_builder.init_repr_factory.linear_out.weight"] = dW
-                        return
-                    except Exception as exc:
-                        self._k1_traces[tkey] = "eager"
-                        tracer.stats["refused"] += 1
-                        tracer.refusal_reasons.append(f"pair_k1:{type(exc).__name__}:{exc}")
-                        print(f"[PAIR_K1_REFUSED] {type(exc).__name__}: {exc}", flush=True)
-                        for t in (Fc_slot, Fs_slot, w_slot, lnw_slot, gb_slot, z_out, n1_slot, r1_slot, bb_slot, r2_slot, g_slot, dBl_out, dGl_out, dlnw_out, dW_out):
-                            try:
-                                if t.is_allocated():
-                                    ttnn.deallocate(t)
-                            except Exception:
-                                pass
-                        if Bl.requires_grad:
-                            Bl.add_grad(dBl)
-                        else:
-                            ttnn.deallocate(dBl)
-                        if Gl.requires_grad:
-                            Gl.add_grad(dGl)
-                        else:
-                            ttnn.deallocate(dGl)
-                        dev_pair_grads["glue.pair_repr_builder.init_repr_factory.ln_out.weight"] = d_lnw_1d
-                        dev_pair_grads["glue.pair_repr_builder.init_repr_factory.linear_out.weight"] = dW
-                        return
-                dBl, dGl, d_lnw_1d, dW = self._k1_bwd_ops(
+                dBl, dGl, d_lnw_1d, dW_pad = self._k1_bwd_ops(
                     g, gb_tt, lnw_tt, n1, r1, bb, r2, F_const_w, F_step_w, n,
                 )
+                if self._k_orig_pad != self.k_orig:
+                    dW = ttnn.slice(dW_pad, [0, 0], [c, self.k_orig])
+                    ttnn.deallocate(dW_pad)
+                else:
+                    dW = dW_pad
                 for t in (gb_tt, lnw_tt, n1, r1, bb, r2, F_const_w, F_step_w):
                     ttnn.deallocate(t)
                 if Bl.requires_grad:
