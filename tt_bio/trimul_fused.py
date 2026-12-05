@@ -410,7 +410,8 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
-            fp32_dest_acc_en=(da.dtype == ttnn.float32),
+            fp32_dest_acc_en=True,
+            dst_full_sync_en=(da.dtype != ttnn.float32),
         ),
     )
     return {"kernels": [reader, writer, compute], "cbs": cbs}

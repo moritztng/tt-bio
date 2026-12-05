@@ -159,6 +159,61 @@ def test_declines_under_tape_when_unarmed(monkeypatch):
         )
 
 
+def test_no_top_level_autograd_import():
+    """trimul_fused must not import tt_bio.autograd at module top level."""
+    import ast
+    from pathlib import Path
+
+    src = Path(TF.__file__).read_text()
+    tree = ast.parse(src)
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "autograd" not in alias.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert "autograd" not in mod
+            for alias in node.names:
+                assert alias.name != "autograd"
+
+
+def test_row_major_core_split_coverage():
+    """Row-major _split / _row_ranges / _iter_cores must partition units cleanly."""
+    fake_dev = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=12, y=10)
+    )
+    for units in (1, 5, 12, 17, 24, 119, 120, 121, 256, 512, 1024, 4096):
+        n_cores, all_c, c1, c2, w1, w2 = TF._split(fake_dev, units)
+        assert n_cores == min(units, 120)
+        coords = list(TF._iter_cores(c1, w1, c2, w2))
+        assert len(coords) == n_cores
+        assert sum(w for _, _, w in coords) == units
+        # Strict row-major order: linear index cy * 12 + cx is strictly 0..n_cores-1
+        lin = [cy * 12 + cx for cx, cy, _ in coords]
+        assert lin == list(range(n_cores))
+        # all_c covers the exact same coordinates
+        all_lin = sorted(
+            cy * 12 + cx
+            for cr in all_c.ranges()
+            for cy in range(cr.start.y, cr.end.y + 1)
+            for cx in range(cr.start.x, cr.end.x + 1)
+        )
+        assert all_lin == list(range(n_cores))
+
+
+def test_dev_key_single_and_mesh():
+    """_dev_key returns distinct hashable keys for single Device and MeshDevice."""
+    single0 = SimpleNamespace(id=lambda: 0)
+    single1 = SimpleNamespace(id=lambda: 1)
+    mesh_a = SimpleNamespace(get_device_ids=lambda: [0, 1, 2, 3])
+    mesh_b = SimpleNamespace(get_device_ids=lambda: [4, 5, 6, 7])
+    fallback = object()
+    keys = [TF._dev_key(d) for d in (single0, single1, mesh_a, mesh_b, fallback)]
+    assert len(set(keys)) == 5
+    assert TF._dev_key(mesh_a) == (0, 1, 2, 3)
+    assert TF._dev_key(single1) == 1
+
+
 @pytest.mark.skipif(os.environ.get("TT_BIO_TEST_DEVICE") != "1", reason="set TT_BIO_TEST_DEVICE=1 for device parity")
 def test_device_trimul_fused_parity():
     import torch
@@ -292,4 +347,172 @@ def test_device_trimul_fused_parity():
         TF.FUSED_GOUT = True
         TF.FUSED_BACK_LN = True
         TF.FUSED_MASK = True
+        ttnn.close_device(dev)
+
+
+@pytest.mark.skipif(os.environ.get("TT_BIO_TEST_DEVICE") != "1", reason="set TT_BIO_TEST_DEVICE=1 for device parity")
+def test_device_trimul_v3_kernels_fp64_parity_and_dram_leak():
+    """Verify fp64 parity across RLT v1 production shapes (Cz=384, H=256) and small shapes,
+    plus 0 B/bank steady-state DRAM leak across repeated kernel invocations."""
+    import torch
+
+    def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+        af, bf = a.double().flatten(), b.double().flatten()
+        af, bf = af - af.mean(), bf - bf.mean()
+        return float((af * bf).sum() / (af.norm() * bf.norm() + 1e-12))
+
+    dev = ttnn.open_device(device_id=0)
+    try:
+        def dram_per_bank() -> int:
+            ttnn.synchronize_device(dev)
+            return int(ttnn.get_memory_view(dev, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank)
+
+        def to_dev(t: torch.Tensor, dtype=ttnn.bfloat16):
+            return ttnn.from_torch(t, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=dev)
+
+        torch.manual_seed(7)
+        for B, N, Cz, H in ((1, 64, 64, 64), (4, 256, 384, 256)):
+            # 1) out_gate fwd + bw (packed slab + unpacked, bf16 & fp32 dy)
+            p_pt = (torch.randn(B, N, N, Cz) * 0.25).to(torch.bfloat16)
+            xw_pt = (torch.randn(B, N, N, 4 * H + Cz) * 0.25).to(torch.bfloat16)
+            dy_pt = (torch.randn(B, N, N, Cz) * 0.25).to(torch.bfloat16)
+            g_off = 4 * H
+
+            p_d, xw_d, dy_d = to_dev(p_pt), to_dev(xw_pt), to_dev(dy_pt)
+            y_d = TF.trimul_out_gate(p_d, xw_d, g_off)
+            y_got = ttnn.to_torch(y_d)
+
+            pf, gf, dyf = p_pt.double(), xw_pt[..., g_off:g_off + Cz].double(), dy_pt.double()
+            sig_ref = torch.sigmoid(gf)
+            y_ref = pf * sig_ref
+            dp_ref = dyf * sig_ref
+            dg_ref = dyf * pf * sig_ref * (1.0 - sig_ref)
+            assert not torch.isnan(y_got).any()
+            assert pcc(y_ref, y_got) >= 0.99998
+
+            # Packed out_gate_bw into grad_slab
+            slab_d = to_dev(torch.zeros(B, N, N, 4 * H + Cz, dtype=torch.bfloat16))
+            dp_d, _ = TF.trimul_out_gate_bw(dy_d, p_d, xw_d, g_off, out_dg_slab=slab_d)
+            dp_got = ttnn.to_torch(dp_d)
+            dg_got = ttnn.to_torch(slab_d)[..., g_off:g_off + Cz]
+            assert not torch.isnan(dp_got).any() and not torch.isnan(dg_got).any()
+            assert pcc(dp_ref, dp_got) >= 0.99998
+            assert pcc(dg_ref, dg_got) >= 0.99998
+
+            # fp32 dy path for out_gate_bw (unpacked)
+            dy32_d = to_dev(dy_pt.float(), dtype=ttnn.float32)
+            dp32_d, dg32_d = TF.trimul_out_gate_bw(dy32_d, p_d, xw_d, g_off)
+            assert pcc(dp_ref, ttnn.to_torch(dp32_d)) >= 0.99998
+            assert pcc(dg_ref, ttnn.to_torch(dg32_d)) >= 0.99998
+            for t in (y_d, dp_d, dp32_d, dg32_d, dy32_d, p_d, dy_d):
+                ttnn.deallocate(t)
+
+            # 2) gated_move fwd + bw (masked & unmasked, packed slab, bf16 & fp32 da)
+            rm = (torch.arange(N)[None, :] < torch.randint(N // 2, N + 1, (B, 1))).float()
+            cm = (torch.arange(N)[None, :] < torch.randint(N // 2, N + 1, (B, 1))).float()
+            mk_pt = (rm[:, :, None] * cm[:, None, :]).to(torch.bfloat16)
+            mk_d = to_dev(mk_pt)
+            da_pt = (torch.randn(B, H, N, N) * 0.25).to(torch.bfloat16)
+            da_d = to_dev(da_pt)
+            da32_d = to_dev(da_pt.float(), dtype=ttnn.float32)
+
+            for use_mask in (False, True):
+                mk_arg = mk_d if use_mask else None
+                a_d = TF.trimul_gated_move(xw_d, 0, 2 * H, H, mask=mk_arg)
+                a_got = ttnn.to_torch(a_d)
+                p0 = xw_pt[..., 0:H].double()
+                g0 = xw_pt[..., 2 * H:3 * H].double()
+                s0 = torch.sigmoid(g0)
+                m0 = mk_pt.double().unsqueeze(-1) if use_mask else 1.0
+                a_ref = (p0 * s0 * m0).permute(0, 3, 1, 2)
+                assert not torch.isnan(a_got).any()
+                assert pcc(a_ref, a_got) >= 0.99998
+
+                da_bh = da_pt.double().permute(0, 2, 3, 1)
+                dp0_ref = da_bh * s0 * m0
+                dg0_ref = da_bh * p0 * s0 * (1.0 - s0) * m0
+
+                # Packed bf16 da
+                TF.trimul_gated_move_bw(da_d, xw_d, 0, 2 * H, out=slab_d, mask=mk_arg)
+                slab_got = ttnn.to_torch(slab_d)
+                assert pcc(dp0_ref, slab_got[..., 0:H]) >= 0.99998
+                assert pcc(dg0_ref, slab_got[..., 2 * H:3 * H]) >= 0.99998
+
+                # Unpacked fp32 da (exercises fp32_dest_acc_en=True path)
+                dp_u, dg_u = TF.trimul_gated_move_bw(da32_d, xw_d, 0, 2 * H, mask=mk_arg)
+                assert pcc(dp0_ref, ttnn.to_torch(dp_u)) >= 0.99998
+                assert pcc(dg0_ref, ttnn.to_torch(dg_u)) >= 0.99998
+                for t in (a_d, dp_u, dg_u):
+                    ttnn.deallocate(t)
+
+            for t in (xw_d, slab_d, mk_d, da_d, da32_d):
+                ttnn.deallocate(t)
+
+            # 3) back_ln fwd + bw (do_weights=True and False)
+            xb_pt = (torch.randn(B, H, N, N) * 0.25).to(torch.bfloat16)
+            dyb_pt = (torch.randn(B, N, N, H) * 0.25).to(torch.bfloat16)
+            gam_pt = (1.0 + 0.1 * torch.randn(1, H)).to(torch.bfloat16)
+            bet_pt = (0.1 * torch.randn(1, H)).to(torch.bfloat16)
+            xb_d, dyb_d, gam_d, bet_d = to_dev(xb_pt), to_dev(dyb_pt), to_dev(gam_pt), to_dev(bet_pt)
+
+            yb_d = TF.trimul_back_ln(xb_d, gam_d, bet_d, eps=1e-5)
+            xf = xb_pt.double().permute(0, 2, 3, 1)
+            mu = xf.mean(dim=-1, keepdim=True)
+            var = ((xf - mu) ** 2).mean(dim=-1, keepdim=True)
+            rstd = torch.rsqrt(var + 1e-5)
+            xhat = (xf - mu) * rstd
+            yb_ref = xhat * gam_pt.double() + bet_pt.double()
+            assert pcc(yb_ref, ttnn.to_torch(yb_d)) >= 0.99998
+
+            dybf = dyb_pt.double()
+            gdy = dybf * gam_pt.double()
+            dx_ref = (
+                rstd * (gdy - gdy.mean(dim=-1, keepdim=True) - xhat * (gdy * xhat).mean(dim=-1, keepdim=True))
+            ).permute(0, 3, 1, 2)
+            dg_ref = (dybf * xhat).sum(dim=(0, 1, 2), keepdim=False).unsqueeze(0)
+            db_ref = dybf.sum(dim=(0, 1, 2), keepdim=False).unsqueeze(0)
+
+            dx_d, dgam_d, dbet_d = TF.trimul_back_ln_bw(dyb_d, xb_d, gam_d, eps=1e-5, do_weights=True)
+            assert pcc(dx_ref, ttnn.to_torch(dx_d)) >= 0.99998
+            assert pcc(dg_ref, ttnn.to_torch(dgam_d)) >= 0.99998
+            assert pcc(db_ref, ttnn.to_torch(dbet_d)) >= 0.99998
+
+            dx_nw, dgam_nw, dbet_nw = TF.trimul_back_ln_bw(dyb_d, xb_d, gam_d, eps=1e-5, do_weights=False)
+            assert dgam_nw is None and dbet_nw is None
+            assert pcc(dx_ref, ttnn.to_torch(dx_nw)) >= 0.99998
+
+            for t in (yb_d, dx_d, dgam_d, dbet_d, dx_nw, xb_d, dyb_d, gam_d, bet_d):
+                ttnn.deallocate(t)
+
+        # 4) Steady-state 0 B/bank DRAM leak check across 5 iterations (warmed up first)
+        B, N, Cz, H = 2, 128, 128, 128
+        p_d = to_dev(torch.randn(B, N, N, Cz, dtype=torch.bfloat16))
+        xw_d = to_dev(torch.randn(B, N, N, 4 * H + Cz, dtype=torch.bfloat16))
+        slab_d = to_dev(torch.zeros(B, N, N, 4 * H + Cz, dtype=torch.bfloat16))
+        dy_d = to_dev(torch.randn(B, N, N, Cz, dtype=torch.bfloat16))
+        da_d = to_dev(torch.randn(B, H, N, N, dtype=torch.bfloat16))
+        mk_d = to_dev(torch.ones(B, N, N, dtype=torch.bfloat16))
+        xb_d = to_dev(torch.randn(B, H, N, N, dtype=torch.bfloat16))
+        gam_d = to_dev(torch.ones(1, H, dtype=torch.bfloat16))
+        bet_d = to_dev(torch.zeros(1, H, dtype=torch.bfloat16))
+        try:
+            def _cycle():
+                y = TF.trimul_out_gate(p_d, xw_d, 4 * H)
+                dp, _ = TF.trimul_out_gate_bw(dy_d, p_d, xw_d, 4 * H, out_dg_slab=slab_d)
+                a = TF.trimul_gated_move(xw_d, 0, 2 * H, H, mask=mk_d)
+                TF.trimul_gated_move_bw(da_d, xw_d, 0, 2 * H, out=slab_d, mask=mk_d)
+                yb = TF.trimul_back_ln(xb_d, gam_d, bet_d)
+                dx, dg, db = TF.trimul_back_ln_bw(dy_d, xb_d, gam_d, do_weights=True)
+                for t in (y, dp, a, yb, dx, dg, db):
+                    ttnn.deallocate(t)
+
+            _cycle()  # warm program caches
+            base_bytes = dram_per_bank()
+            for _ in range(5):
+                _cycle()
+            assert dram_per_bank() == base_bytes
+        finally:
+            for t in (p_d, xw_d, slab_d, dy_d, da_d, mk_d, xb_d, gam_d, bet_d):
+                ttnn.deallocate(t)
+    finally:
         ttnn.close_device(dev)
