@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - CPU-only test environments without ttn
     _ops = None  # type: ignore[assignment]
 
 from ..envflags import env_flag
+from .opt_fused import _dev_key
 
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_pair_opm"
 
@@ -286,7 +287,7 @@ def pair_opm_fwd_raw(z, pi, pj, *, mode: str = "hadamard"):
         z.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
     )
     key = (
-        dev.id(),
+        _dev_key(dev),
         tuple(int(d) for d in z.shape),
         z.dtype,
         mode,
@@ -627,7 +628,7 @@ def pair_opm_bwd_raw(
     )
 
     k1 = (
-        dev.id(), B, N, C, mode,
+        _dev_key(dev), B, N, C, mode,
         has_gout, g_out.dtype if has_gout else None,
         has_glo, g_lo.dtype if has_glo else None,
         write_dz, z_dtype if write_dz else None,
@@ -671,7 +672,7 @@ def pair_opm_bwd_raw(
                 pj.shape, pj.dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
             )
         k2 = (
-            dev.id(), B, N, C,
+            _dev_key(dev), B, N, C,
             need_pi, pi.dtype if need_pi else None,
             need_pj, pj.dtype if need_pj else None,
         )

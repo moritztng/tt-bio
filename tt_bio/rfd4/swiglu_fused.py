@@ -23,6 +23,7 @@ import ttnn
 from .. import genq, ops
 from ..envflags import env_flag
 from ..rne_add import _NUM_CBS, _split_plan, _tile_count, _tile_grid
+from .opt_fused import _dev_key
 
 KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_swiglu"
 
@@ -291,7 +292,7 @@ def swiglu_fwd_packed(xg, memory_config=None):
     out = ttnn.allocate_tensor_on_device(out_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc)
 
     g = device.compute_with_storage_grid_size()
-    key = ("packed", device.id(), _tile_grid(out), kt, xg.memory_config().buffer_type,
+    key = ("packed", _dev_key(device), _tile_grid(out), kt, xg.memory_config().buffer_type,
            mc.buffer_type, g.x, g.y, genq.compact())
     entry = _CACHE_FWD.get(key)
     if entry is None:
@@ -313,7 +314,7 @@ def swiglu_bw_packed(d, xg, memory_config=None):
     dxg = ttnn.allocate_tensor_on_device(xg.shape, d.dtype, ttnn.TILE_LAYOUT, device, mc)
 
     g = device.compute_with_storage_grid_size()
-    key = ("packed", device.id(), _tile_grid(d), kt, d.dtype, d.memory_config().buffer_type,
+    key = ("packed", _dev_key(device), _tile_grid(d), kt, d.dtype, d.memory_config().buffer_type,
            xg.memory_config().buffer_type, mc.buffer_type, g.x, g.y, genq.compact())
     entry = _CACHE_BW.get(key)
     if entry is None:
@@ -334,7 +335,7 @@ def swiglu_fwd_split(a, g, memory_config=None):
     out = ttnn.allocate_tensor_on_device(a.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc)
 
     gs = device.compute_with_storage_grid_size()
-    key = ("split", device.id(), _tile_grid(out), a.memory_config().buffer_type,
+    key = ("split", _dev_key(device), _tile_grid(out), a.memory_config().buffer_type,
            g.memory_config().buffer_type, mc.buffer_type, gs.x, gs.y, genq.compact())
     entry = _CACHE_FWD.get(key)
     if entry is None:
@@ -356,7 +357,7 @@ def swiglu_bw_split(d, a, g, memory_config=None):
     dg = ttnn.allocate_tensor_on_device(d.shape, d.dtype, ttnn.TILE_LAYOUT, device, mc)
 
     gs = device.compute_with_storage_grid_size()
-    key = ("split", device.id(), _tile_grid(d), d.dtype, d.memory_config().buffer_type,
+    key = ("split", _dev_key(device), _tile_grid(d), d.dtype, d.memory_config().buffer_type,
            a.memory_config().buffer_type, g.memory_config().buffer_type, mc.buffer_type,
            gs.x, gs.y, genq.compact())
     entry = _CACHE_BW.get(key)
