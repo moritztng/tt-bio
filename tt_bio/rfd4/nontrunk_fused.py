@@ -10,16 +10,19 @@ All program caches are keyed via MeshDevice-safe ``_dev_key(device)``.
 Provides:
 1. ``pair_norm_adaln_fwd(x, lnw, gamma, beta, eps1, eps2, out_dtype=...)``:
    Single-pass fused double-RMSNorm + AdaLN forward for ``PairReprBuilder``
-   (replaces ~18 eager fp32 ops and eliminates saving ``n1``/``bb``/``r1``/``r2``).
+   (systolic matmul row-reduction, in-DEST fused epilogue, 8/8 GDDR6 bank stagger).
 2. ``pair_norm_adaln_bw(x, g, lnw, gamma, eps1, eps2, ...)``:
    Single-pass recomputing double-RMSNorm + AdaLN backward + fused RNE 2-part bf16
-   split ``(dx_hi, dx_lo)`` + exact fp32 ``(dBl, dGl, d_lnw)`` partial reduction.
+   split ``(dx_hi, dx_lo)`` + 3*Wt-core parallel exact fp32 ``(dBl, dGl, d_lnw)`` reduction.
 3. ``pair_embed_pack(packed_idx, k_pack, oh_specs, ...)``:
-   Single-pass compact uint16-packed-in-uint32 index decoder writing swizzled
-   ``bf16`` ``TILE_LAYOUT`` ``F_all`` directly (replaces ~20 slice/embed/add/concat ops).
+   Dual-RISC (BRISC NOC0 + NCRISC NOC1 = 240 RISCs) compact index decoder with batched
+   16-page prefetch, hardware L1-DMA zeroing, and bank-staggered bf16 TILE writes.
 4. ``transpose_f32_exact(x)``:
-   Single-op bit-exact IEEE-754 float32 2-D / batched 3-D TILE transpose
-   (replaces 13-op 3-part bf16 split ``transpose_exact_f32``).
+   Dual-RISC bit-exact IEEE-754 float32 2-D / batched 3-D TILE transpose (0.0 ULP error).
+5. ``sum_dim1_batch3d_f32(x)``:
+   Batched 3-tile exact IEEE-754 fp32 dim-1 sum with bank-staggered reads.
+6. ``heads_fm_seq_loss_grad(ca_raw, ll_raw, packed_all, seq_raw=None)``:
+   Hardware-SFPU exact IEEE-754 fp32 flow-matching + sequence CE loss & gradient seeds.
 """
 from __future__ import annotations
 
@@ -114,6 +117,17 @@ def _grid_coords(device) -> tuple[object, list[object]]:
     crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(nx - 1, ny - 1))})
     coords = [ttnn.CoreCoord(x, y) for y in range(ny) for x in range(nx)]
     return crs, coords
+
+
+def _row_major_ranges(n: int, gx: int):
+    """Cover the first ``n`` cores in row-major order with <= 2 CoreRanges."""
+    full_rows, rem = divmod(n, gx)
+    ranges = []
+    if full_rows:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, full_rows - 1)))
+    if rem:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full_rows), ttnn.CoreCoord(rem - 1, full_rows)))
+    return ttnn.CoreRangeSet(ranges)
 
 
 def _batch_core_split(B: int, R_b: int, n_cores: int) -> tuple[int, list[tuple[int, int, int, int]]]:
@@ -214,28 +228,28 @@ def pair_norm_adaln_fwd(
         scaler, mean_fix, _ = _ln_scalers(C)
         _, splits = _batch_core_split(B, R_b, n_cores)
 
-        rd_rt = [[coords[i], [fr, nr, b]] for i, (fr, nr, b, _cid) in enumerate(splits)]
+        rd_rt = [[coords[i], [fr, nr, b, i % Wt]] for i, (fr, nr, b, _cid) in enumerate(splits)]
         co_rt = [[coords[i], [nr]] for i, (_fr, nr, _b, _cid) in enumerate(splits)]
-        wr_rt = [[coords[i], [fr, nr]] for i, (fr, nr, _b, _cid) in enumerate(splits)]
+        wr_rt = [[coords[i], [fr, nr, i % Wt]] for i, (fr, nr, _b, _cid) in enumerate(splits)]
 
         cbs = [
             _cb(0, 2 * Wt, ttnn.float32, crs),    # cb_x
-            _cb(1, Wt, ttnn.float32, crs),        # cb_lnw
-            _cb(2, Wt, ttnn.float32, crs),        # cb_gam
-            _cb(3, Wt, ttnn.float32, crs),        # cb_bet
-            _cb(4, 1, ttnn.bfloat16, crs),        # cb_scaler
+            _cb(1, Wt, ttnn.float32, crs),        # cb_lnw (pre-broadcast 32x32)
+            _cb(2, Wt, ttnn.float32, crs),        # cb_gam (pre-broadcast 32x32)
+            _cb(3, Wt, ttnn.float32, crs),        # cb_bet (pre-broadcast 32x32)
+            _cb(4, 1, ttnn.float32, crs),         # cb_scaler (full 32x32 fp32 1/C for matmul_tiles)
             _cb(5, Wt, ttnn.float32, crs),        # cb_sq
             _cb(6, 1, ttnn.float32, crs),         # cb_stat
-            _cb(7, Wt, ttnn.float32, crs),        # cb_tmp
             _cb(8, Wt, ttnn.float32, crs),        # cb_a
             _cb(16, 2 * Wt, dst_dt, crs),         # cb_out
         ]
 
-        rd_ct = [Wt, scaler]
+        inv_c_bits = _f32_bits(1.0 / float(C))
+        rd_ct = [Wt, inv_c_bits]
         for t in (x, lnw, gamma, beta):
             rd_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         wr_ct = [Wt, *ttnn.TensorAccessorArgs(z).get_compile_time_args()]
-        co_ct = [Wt, mean_fix, eps1_bits, eps2_bits, out_bf16]
+        co_ct = [Wt, 0, eps1_bits, eps2_bits, out_bf16]
 
         rd_k = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "reader_pair_norm_fwd.cpp"),
@@ -329,16 +343,16 @@ def pair_norm_adaln_bw(
     prog = _CACHE_PAIR_BW.get(key)
     if prog is None:
         scaler, mean_fix, p2_bits = _ln_scalers(C)
-        rd_rt = [[coords[i], [fr, nr, b]] for i, (fr, nr, b, _cid) in enumerate(splits)]
+        rd_rt = [[coords[i], [fr, nr, b, i % Wt]] for i, (fr, nr, b, _cid) in enumerate(splits)]
         co_rt = [[coords[i], [nr]] for i, (_fr, nr, _b, _cid) in enumerate(splits)]
-        wr_rt = [[coords[i], [fr, nr, cid]] for i, (fr, nr, _b, cid) in enumerate(splits)]
+        wr_rt = [[coords[i], [fr, nr, cid, i % Wt]] for i, (fr, nr, _b, cid) in enumerate(splits)]
 
         cbs = [
             _cb(0, 2 * Wt, ttnn.float32, crs),    # cb_x
             _cb(1, 2 * Wt, g.dtype, crs),         # cb_g
-            _cb(2, Wt, ttnn.float32, crs),        # cb_lnw
-            _cb(3, Wt, ttnn.float32, crs),        # cb_gam
-            _cb(4, 1, ttnn.bfloat16, crs),        # cb_scaler
+            _cb(2, Wt, ttnn.float32, crs),        # cb_lnw (pre-broadcast 32x32)
+            _cb(3, Wt, ttnn.float32, crs),        # cb_gam (pre-broadcast 32x32)
+            _cb(4, 1, ttnn.float32, crs),         # cb_scaler (full 32x32 fp32 1/C)
             _cb(5, Wt, ttnn.float32, crs),        # cb_n1
             _cb(6, Wt, ttnn.float32, crs),        # cb_bb
             _cb(7, 1, ttnn.float32, crs),         # cb_r1
@@ -354,13 +368,14 @@ def pair_norm_adaln_bw(
             _cb(20, Wt, ttnn.float32, crs),       # cb_wo
         ]
 
-        rd_ct = [Wt, scaler]
+        inv_c_bits = _f32_bits(1.0 / float(C))
+        rd_ct = [Wt, inv_c_bits]
         for t in (x, g, lnw, gamma):
             rd_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
         wr_ct = [Wt, flags[0], flags[1], flags[2], flags[3]]
         for t in (dx_hi, dx_lo, p_bl):
             wr_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        co_ct = [Wt, mean_fix, p2_bits, eps1_bits, eps2_bits, flags[0], flags[1], flags[2], flags[3]]
+        co_ct = [Wt, 0, p2_bits, eps1_bits, eps2_bits, flags[0], flags[1], flags[2], flags[3]]
 
         u2d = [ttnn.UnpackToDestMode.Default] * 64
         u2d[11] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -411,7 +426,7 @@ def pair_norm_adaln_bw(
     ]
     ttnn.generic_op([x, g, lnw, gamma, dx_hi, dx_lo, p_bl, p_gl, p_lnw], prog)
 
-    # Exact fp32 reduction of per-core partials into [B, C], [B, C], [C] on 3 parallel cores.
+    # Exact fp32 reduction of per-core partials parallelized across 3 * Wt cores (1 col/core!).
     out_bl = _empty_like_dev((B, C), ttnn.float32, dev) if do_bl else _empty_like_dev((1, C), ttnn.float32, dev)
     out_gl = _empty_like_dev((B, C), ttnn.float32, dev) if do_gl else _empty_like_dev((1, C), ttnn.float32, dev)
     out_lnw = _empty_like_dev((C,), ttnn.float32, dev) if do_lnw else _empty_like_dev((C,), ttnn.float32, dev)
@@ -420,35 +435,37 @@ def pair_norm_adaln_bw(
         rkey = (_dev_key(dev), B, cpb, Wt, flags[:3])
         rprog = _CACHE_PAIR_RED.get(rkey)
         if rprog is None:
-            rcrs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))})
-            c0, c1, c2 = ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0), ttnn.CoreCoord(2, 0)
-            rd_rt = [
-                [c0, [0, B if do_bl else 0, cpb]],
-                [c1, [1, B if do_gl else 0, cpb]],
-                [c2, [2, 1 if do_lnw else 0, n_active]],
+            gs = dev.compute_with_storage_grid_size()
+            gx = int(gs.x)
+            n_red = 3 * Wt
+            rcrs = _row_major_ranges(n_red, gx)
+            rcoords = [ttnn.CoreCoord(i % gx, i // gx) for i in range(n_red)]
+
+            rd_rt, co_rt, wr_rt = [], [], []
+            specs = [
+                (0, B if do_bl else 0, cpb),
+                (1, B if do_gl else 0, cpb),
+                (2, 1 if do_lnw else 0, n_active),
             ]
-            co_rt = [
-                [c0, [B if do_bl else 0, cpb]],
-                [c1, [B if do_gl else 0, cpb]],
-                [c2, [1 if do_lnw else 0, n_active]],
-            ]
-            wr_rt = [
-                [c0, [0, B if do_bl else 0, cpb]],
-                [c1, [1, B if do_gl else 0, cpb]],
-                [c2, [2, 1 if do_lnw else 0, n_active]],
-            ]
+            for cid in range(n_red):
+                which = cid // Wt
+                col_j = cid % Wt
+                _, ng, gsz = specs[which]
+                c = rcoords[cid]
+                rd_rt.append([c, [which, col_j, ng, gsz, cid]])
+                co_rt.append([c, [ng, gsz]])
+                wr_rt.append([c, [which, col_j, ng, gsz]])
+
             rcbs = [
-                _cb(0, 2 * Wt, ttnn.float32, rcrs),
-                _cb(1, 2 * Wt, ttnn.float32, rcrs),
-                _cb(16, Wt, ttnn.float32, rcrs),
-                _cb(17, Wt, ttnn.float32, rcrs),
+                _cb(0, 6, ttnn.float32, rcrs),   # cb_in (UnpackToDestFp32, 2 * RED_BATCH=3)
+                _cb(16, 2, ttnn.float32, rcrs),  # cb_out
+                _cb(17, 1, ttnn.float32, rcrs),  # cb_pack (1 tile writer scratch)
             ]
             ru2d = [ttnn.UnpackToDestMode.Default] * 64
             ru2d[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
-            ru2d[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
 
             rd_ct = [Wt, *ttnn.TensorAccessorArgs(p_bl).get_compile_time_args()]
-            wr_ct = [Wt, *ttnn.TensorAccessorArgs(out_bl).get_compile_time_args()]
+            wr_ct = [*ttnn.TensorAccessorArgs(out_bl).get_compile_time_args()]
             rco_cfg = ttnn.ComputeConfigDescriptor(
                 math_fidelity=ttnn.MathFidelity.HiFi4,
                 fp32_dest_acc_en=True,
@@ -470,7 +487,7 @@ def pair_norm_adaln_bw(
                         kernel_source=str(KERNEL_DIR / "compute_pair_bw_red.cpp"),
                         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                         core_ranges=rcrs,
-                        compile_time_args=[Wt],
+                        compile_time_args=[],
                         runtime_args=co_rt,
                         config=rco_cfg,
                     ),
@@ -536,11 +553,8 @@ def pair_embed_pack(
 ):
     """Decode compact ``[1, total_trs, 32 * w_u32]`` uint32 ROW_MAJOR indices into ``[1, total_trs*32, k_pack]`` bf16 TILE.
 
-    ``pack_bytes=1`` packs 4 uint8 fields per uint32; ``pack_bytes=2`` packs 2 uint16 fields per uint32;
-    ``pack_bytes=3`` packs 4 RFD4 fields into a single uint32 word ``[oh0:8][oh1:8][oh2:4][scalar:12]``.
-    ``oh_specs`` is a list of ``(col_offset, dim)`` for each one-hot field (in the exact order
-    their indices appear in each element's packed record). If ``has_scalar`` is True,
-    the field immediately after ``len(oh_specs)`` holds the packed binary+ternary bitfield.
+    Dual-RISC (BRISC NOC0 + NCRISC NOC1 = 240 RISCs) with batched 16-page index prefetch,
+    hardware local L1-DMA zeroing, and bank-staggered DRAM tile writes.
     """
     dev = packed_idx.device()
     if not _is_real_device(dev):
@@ -584,25 +598,31 @@ def pair_embed_pack(
     key = (_dev_key(dev), total_trs, Wt, w_fields, pack_bytes, oh_key, int(has_scalar), int(misc_off), bin_key, tern_val)
     prog = _CACHE_PAIR_EMBED.get(key)
     if prog is None:
-        splits = _linear_core_split(total_trs, n_cores)
-        rd_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
-        wr_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
+        # Split across 2 * n_cores independent RISC workers (BRISC on NOC0, NCRISC on NOC1).
+        splits = _linear_core_split(total_trs, 2 * n_cores)
+        rd_rt = [[coords[i], [splits[2 * i][0], splits[2 * i][1], (2 * i) % Wt]] for i in range(n_cores)]
+        wr_rt = [[coords[i], [splits[2 * i + 1][0], splits[2 * i + 1][1], (2 * i + 1) % Wt]] for i in range(n_cores)]
 
+        idx_batch = 16
         cbs = [
-            _cb(0, 2, ttnn.uint32, crs, page_size=page_bytes),  # cb_idx (2 pages)
-            _cb(16, 2 * Wt, ttnn.bfloat16, crs),                # cb_out (double-buffered Wt bf16 tiles)
+            _cb(0, idx_batch, ttnn.uint32, crs, page_size=page_bytes),  # cb_idx (BRISC)
+            _cb(1, idx_batch, ttnn.uint32, crs, page_size=page_bytes),  # cb_idx (NCRISC)
+            _cb(2, Wt, ttnn.bfloat16, crs),                             # cb_zero (BRISC)
+            _cb(3, Wt, ttnn.bfloat16, crs),                             # cb_zero (NCRISC)
+            _cb(16, 2 * Wt, ttnn.bfloat16, crs),                        # cb_out (BRISC)
+            _cb(17, 2 * Wt, ttnn.bfloat16, crs),                        # cb_out (NCRISC)
         ]
 
-        rd_ct = [Wt, w_fields, n_oh, int(has_scalar), int(misc_off), n_bin, tern_val, int(pack_bytes)]
+        ct = [Wt, w_fields, n_oh, int(has_scalar), int(misc_off), n_bin, tern_val, int(pack_bytes)]
         for k in range(_MAX_OH):
             if k < n_oh:
-                rd_ct.extend([int(oh_specs[k][0]), int(oh_specs[k][1])])
+                ct.extend([int(oh_specs[k][0]), int(oh_specs[k][1])])
             else:
-                rd_ct.extend([0, 0])
+                ct.extend([0, 0])
         for b in range(_MAX_BIN):
-            rd_ct.append(int(bin_slots[b]) if b < n_bin else 0)
-        rd_ct.extend(ttnn.TensorAccessorArgs(packed_idx).get_compile_time_args())
-        wr_ct = [Wt, *ttnn.TensorAccessorArgs(out).get_compile_time_args()]
+            ct.append(int(bin_slots[b]) if b < n_bin else 0)
+        ct.extend(ttnn.TensorAccessorArgs(packed_idx).get_compile_time_args())
+        ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
 
         prog = ttnn.ProgramDescriptor(
             kernels=[
@@ -610,9 +630,9 @@ def pair_embed_pack(
                     kernel_source=str(KERNEL_DIR / "reader_pair_embed.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=crs,
-                    compile_time_args=rd_ct,
+                    compile_time_args=ct,
                     runtime_args=rd_rt,
-                    common_runtime_args=[0],
+                    common_runtime_args=[0, 0],
                     config=ttnn.ReaderConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(
@@ -631,9 +651,9 @@ def pair_embed_pack(
                     kernel_source=str(KERNEL_DIR / "writer_pair_embed.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=crs,
-                    compile_time_args=wr_ct,
+                    compile_time_args=ct,
                     runtime_args=wr_rt,
-                    common_runtime_args=[0],
+                    common_runtime_args=[0, 0],
                     config=ttnn.WriterConfigDescriptor(),
                 ),
             ],
@@ -642,8 +662,9 @@ def pair_embed_pack(
         )
         _CACHE_PAIR_EMBED[key] = prog
 
-    prog.kernels[0].common_runtime_args = [packed_idx.buffer_address()]
-    prog.kernels[2].common_runtime_args = [out.buffer_address()]
+    common = [packed_idx.buffer_address(), out.buffer_address()]
+    prog.kernels[0].common_runtime_args = common
+    prog.kernels[2].common_runtime_args = common
     ttnn.generic_op([packed_idx, out], prog)
     STATS["pair_embed_pack"] += 1
     return out
@@ -654,10 +675,10 @@ def pair_embed_pack(
 # ---------------------------------------------------------------------------
 
 def transpose_f32_exact(x):
-    """Single-op bit-exact IEEE-754 float32 transpose of last 2 dims on TILE_LAYOUT tensors.
+    """Single-op dual-RISC bit-exact IEEE-754 float32 transpose of last 2 dims on TILE_LAYOUT tensors.
 
     Supports any rank >= 2 (``[..., H, W] -> [..., W, H]``), including non-32-aligned H or W.
-    Replaces the 13-op 3-part bf16 split ``transpose_exact_f32`` with 0.0 ULP error.
+    0.0 ULP error across all finite, subnormal, -0.0, Inf, and NaN bit patterns.
     """
     dev = x.device()
     if not _is_real_device(dev):
@@ -682,16 +703,21 @@ def transpose_f32_exact(x):
     key = (_dev_key(dev), B, Ht, Wt)
     prog = _CACHE_TRANSPOSE_F32.get(key)
     if prog is None:
-        splits = _linear_core_split(total_tiles, n_cores)
-        rd_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
-        wr_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
+        splits = _linear_core_split(total_tiles, 2 * n_cores)
+        rd_rt = [[coords[i], [splits[2 * i][0], splits[2 * i][1]]] for i in range(n_cores)]
+        wr_rt = [[coords[i], [splits[2 * i + 1][0], splits[2 * i + 1][1]]] for i in range(n_cores)]
 
         cbs = [
-            _cb(0, 2, ttnn.float32, crs),
-            _cb(16, 2, ttnn.float32, crs),
+            _cb(0, 2, ttnn.float32, crs),   # cb_in  (BRISC)
+            _cb(1, 2, ttnn.float32, crs),   # cb_in  (NCRISC)
+            _cb(16, 2, ttnn.float32, crs),  # cb_out (BRISC)
+            _cb(17, 2, ttnn.float32, crs),  # cb_out (NCRISC)
         ]
-        rd_ct = [Ht, Wt, *ttnn.TensorAccessorArgs(x).get_compile_time_args()]
-        wr_ct = [*ttnn.TensorAccessorArgs(out).get_compile_time_args()]
+        ct = [
+            Ht, Wt,
+            *ttnn.TensorAccessorArgs(x).get_compile_time_args(),
+            *ttnn.TensorAccessorArgs(out).get_compile_time_args(),
+        ]
 
         prog = ttnn.ProgramDescriptor(
             kernels=[
@@ -699,9 +725,9 @@ def transpose_f32_exact(x):
                     kernel_source=str(KERNEL_DIR / "reader_t_f32.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=crs,
-                    compile_time_args=rd_ct,
+                    compile_time_args=ct,
                     runtime_args=rd_rt,
-                    common_runtime_args=[0],
+                    common_runtime_args=[0, 0],
                     config=ttnn.ReaderConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(
@@ -720,9 +746,9 @@ def transpose_f32_exact(x):
                     kernel_source=str(KERNEL_DIR / "writer_t_f32.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=crs,
-                    compile_time_args=wr_ct,
+                    compile_time_args=ct,
                     runtime_args=wr_rt,
-                    common_runtime_args=[0],
+                    common_runtime_args=[0, 0],
                     config=ttnn.WriterConfigDescriptor(),
                 ),
             ],
@@ -731,8 +757,9 @@ def transpose_f32_exact(x):
         )
         _CACHE_TRANSPOSE_F32[key] = prog
 
-    prog.kernels[0].common_runtime_args = [x.buffer_address()]
-    prog.kernels[2].common_runtime_args = [out.buffer_address()]
+    common = [x.buffer_address(), out.buffer_address()]
+    prog.kernels[0].common_runtime_args = common
+    prog.kernels[2].common_runtime_args = common
     ttnn.generic_op([x, out], prog)
     STATS["transpose_f32_exact"] += 1
     return out
@@ -745,8 +772,7 @@ def transpose_f32_exact(x):
 def sum_dim1_batch3d_f32(x):
     """Single-op exact IEEE-754 fp32 sum along dim 1 of ``[K, M, N]`` -> ``[K, 1, N]``.
 
-    Replaces the 19-op ``_sum_dim1_batch3d_exact_f32`` in ``DeviceFolds.tape_backward``
-    using ``UnpackToDestFp32`` + SFPU ``add_binary_tile`` + ``sfpu_reduce<REDUCE_COL>``.
+    Batched RED_BATCH=3 reads with bank-staggered dim-1 indexing + 3-tile SFPU DST accumulation.
     """
     dev = x.device()
     if not _is_real_device(dev):
@@ -769,12 +795,12 @@ def sum_dim1_batch3d_f32(x):
     prog = _CACHE_SUM_DIM1_F32.get(key)
     if prog is None:
         splits = _linear_core_split(total_out, n_cores)
-        rd_rt = [[coords[i], [fo, no]] for i, (fo, no) in enumerate(splits)]
+        rd_rt = [[coords[i], [fo, no, i]] for i, (fo, no) in enumerate(splits)]
         co_rt = [[coords[i], [no]] for i, (_fo, no) in enumerate(splits)]
         wr_rt = [[coords[i], [fo, no]] for i, (fo, no) in enumerate(splits)]
 
         cbs = [
-            _cb(0, 4, ttnn.float32, crs),
+            _cb(0, 6, ttnn.float32, crs),   # double-buffered RED_BATCH=3
             _cb(16, 2, ttnn.float32, crs),
         ]
         u2d = [ttnn.UnpackToDestMode.Default] * 64
@@ -834,7 +860,7 @@ def sum_dim1_batch3d_f32(x):
 # ---------------------------------------------------------------------------
 
 def heads_fm_seq_loss_grad(ca_raw, ll_raw, packed_all, seq_raw=None):
-    """Single-op exact IEEE-754 fp32 ``bb_ca`` + ``local_latents`` + optional ``sequence`` loss & seeds.
+    """Single-op hardware-SFPU exact IEEE-754 fp32 ``bb_ca`` + ``local_latents`` + optional ``sequence`` loss & seeds.
 
     ``packed_all`` has shape ``[B, N, 64]`` fp32 TILE_LAYOUT (2 tiles wide):
       Tile 0 (cols 0..31):
@@ -872,22 +898,28 @@ def heads_fm_seq_loss_grad(ca_raw, ll_raw, packed_all, seq_raw=None):
     seq_in = seq_raw if do_seq else ca_raw
     loss_out = _empty_like_dev((B, (2 + do_seq) * N, 1), ttnn.float32, dev)
 
-    crs, coords = _grid_coords(dev)
-    n_cores = len(coords)
+    gs = dev.compute_with_storage_grid_size()
+    gx, gy = int(gs.x), int(gs.y)
+    n_cores = min(total_trs, gx * gy)
+    crs = _row_major_ranges(n_cores, gx)
+    coords = [ttnn.CoreCoord(i % gx, i // gx) for i in range(n_cores)]
 
     key = (_dev_key(dev), B, Nt, do_seq, c_seq, d_ca, d_ll, seq_wt)
     prog = _CACHE_HEADS_LOSS.get(key)
     if prog is None:
         splits = _linear_core_split(total_trs, n_cores)
         rd_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
+        co_rt = [[coords[i], [nt]] for i, (_ft, nt) in enumerate(splits)]
         wr_rt = [[coords[i], [ft, nt]] for i, (ft, nt) in enumerate(splits)]
 
+        n_params = 10 if do_seq else 6
         seq_cb_pages = (2 * seq_wt) if (do_seq and seq_wt <= 8) else seq_wt
         cbs = [
             _cb(0, 2, ttnn.float32, crs),            # cb_ca
             _cb(1, 2, ttnn.float32, crs),            # cb_ll
             _cb(2, seq_wt, ttnn.float32, crs),       # cb_seq
             _cb(3, 4, ttnn.float32, crs),            # cb_pack (2 tiles, double-buffered)
+            _cb(4, n_params, ttnn.float32, crs),     # cb_params
             _cb(16, 2, ttnn.float32, crs),           # cb_dca
             _cb(17, 2, ttnn.float32, crs),           # cb_dll
             _cb(18, seq_cb_pages, ttnn.float32, crs),  # cb_dseq
@@ -895,6 +927,25 @@ def heads_fm_seq_loss_grad(ca_raw, ll_raw, packed_all, seq_raw=None):
             _cb(20, 2, ttnn.float32, crs),           # cb_lll
             _cb(21, 2, ttnn.float32, crs),           # cb_lseq
         ]
+        if do_seq:
+            cbs.extend([
+                _cb(5, seq_wt, ttnn.float32, crs),   # cb_onehot
+                _cb(6, seq_wt, ttnn.float32, crs),   # cb_exp
+                _cb(7, 1, ttnn.float32, crs),        # cb_se_col
+                _cb(8, 1, ttnn.float32, crs),        # cb_se_bcast
+                _cb(9, 1, ttnn.float32, crs),        # cb_scale
+            ])
+
+        u2d = [ttnn.UnpackToDestMode.Default] * 64
+        for idx in (0, 1, 2, 3, 4, 5, 6, 8, 9):
+            u2d[idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        co_cfg = ttnn.ComputeConfigDescriptor(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            fp32_dest_acc_en=True,
+            math_approx_mode=False,
+        )
+        co_cfg.unpack_to_dest_mode = u2d
+
         rd_ct = [do_seq, c_seq, d_ca, d_ll, seq_wt]
         for t in (ca_raw, ll_raw, seq_in, packed_all):
             rd_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
@@ -914,16 +965,12 @@ def heads_fm_seq_loss_grad(ca_raw, ll_raw, packed_all, seq_raw=None):
                     config=ttnn.ReaderConfigDescriptor(),
                 ),
                 ttnn.KernelDescriptor(
-                    kernel_source=str(KERNEL_DIR / "compute_noop.cpp"),
+                    kernel_source=str(KERNEL_DIR / "compute_heads_loss.cpp"),
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                     core_ranges=crs,
-                    compile_time_args=[],
-                    runtime_args=[],
-                    config=ttnn.ComputeConfigDescriptor(
-                        math_fidelity=ttnn.MathFidelity.LoFi,
-                        fp32_dest_acc_en=False,
-                        math_approx_mode=False,
-                    ),
+                    compile_time_args=[do_seq, seq_wt],
+                    runtime_args=co_rt,
+                    config=co_cfg,
                 ),
                 ttnn.KernelDescriptor(
                     kernel_source=str(KERNEL_DIR / "writer_heads_loss.cpp"),

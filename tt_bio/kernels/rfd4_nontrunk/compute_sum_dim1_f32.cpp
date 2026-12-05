@@ -4,8 +4,8 @@
 
 // Exact IEEE-754 fp32 dim-1 sum of [K, M, N] -> [K, 1, N] TILE_LAYOUT compute
 // (tt_bio/rfd4/nontrunk_fused.py):
-//   Accumulates Mt tiles along dim 1 in 32-bit fp32 DEST (UnpackToDestFp32 + SFPU add_binary_tile),
-//   then sums the 32 rows of the accumulated tile into row 0 via exact fp32 sfpu_reduce<REDUCE_COL>.
+//   Batches RED_BATCH=3 tiles per copy_tile_to_dst_init_short / add_binary_tile_init into DST[0],
+//   then sums the 32 rows into row 0 via exact fp32 sfpu_reduce<REDUCE_COL>.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -15,8 +15,9 @@
 #include "api/compute/tile_move_copy.h"
 
 constexpr uint32_t Mt = get_compile_time_arg_val(0);
+constexpr uint32_t RED_BATCH = 3;
 
-constexpr uint32_t cb_in = tt::CBIndex::c_0;    // UnpackToDestFp32, 4 tiles
+constexpr uint32_t cb_in = tt::CBIndex::c_0;    // UnpackToDestFp32, 6 tiles
 constexpr uint32_t cb_out = tt::CBIndex::c_16;  // fp32, 2 tiles
 
 void kernel_main() {
@@ -26,22 +27,44 @@ void kernel_main() {
     }
 
     binary_op_init_common(cb_in, cb_in, cb_out);
+    reconfig_data_format_srca(cb_in);
 
     for (uint32_t t = 0; t < num_out; ++t) {
         cb_reserve_back(cb_out, 1);
         tile_regs_acquire();
-        cb_wait_front(cb_in, 1);
-        copy_tile_to_dst_init_short(cb_in);
-        copy_tile(cb_in, 0, 0);
-        cb_pop_front(cb_in, 1);
 
-        for (uint32_t m = 1; m < Mt; ++m) {
-            cb_wait_front(cb_in, 1);
+        uint32_t m0 = 0;
+        {
+            const uint32_t cnt = (Mt < RED_BATCH) ? Mt : RED_BATCH;
+            cb_wait_front(cb_in, cnt);
             copy_tile_to_dst_init_short(cb_in);
-            copy_tile(cb_in, 0, 1);
-            cb_pop_front(cb_in, 1);
+            for (uint32_t c = 0; c < cnt; ++c) {
+                copy_tile(cb_in, c, c);
+            }
+            cb_pop_front(cb_in, cnt);
+            if (cnt > 1) {
+                add_binary_tile_init();
+                for (uint32_t c = 1; c < cnt; ++c) {
+                    add_binary_tile(0, c, 0);
+                }
+            }
+            m0 = cnt;
+        }
+
+        while (m0 < Mt) {
+            const uint32_t rem = Mt - m0;
+            const uint32_t cnt = (rem < RED_BATCH) ? rem : RED_BATCH;
+            cb_wait_front(cb_in, cnt);
+            copy_tile_to_dst_init_short(cb_in);
+            for (uint32_t c = 0; c < cnt; ++c) {
+                copy_tile(cb_in, c, 1 + c);
+            }
+            cb_pop_front(cb_in, cnt);
             add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            for (uint32_t c = 0; c < cnt; ++c) {
+                add_binary_tile(0, 1 + c, 0);
+            }
+            m0 += cnt;
         }
 
         sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();

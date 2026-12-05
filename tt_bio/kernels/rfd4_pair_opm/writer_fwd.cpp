@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // rfd4_pair_opm forward writer:
-// Writes sequential pages of z_out (cb_out=16) and, when !OPM_BF16, zb (cb_lo=17),
+// Writes bank-staggered pages of z_out (cb_out=16) and, when !OPM_BF16, zb (cb_lo=17),
 // pipelining CB releases via noc_async_writes_flushed() with one final barrier.
 #ifndef OPM_BF16
 #define OPM_BF16 0
@@ -27,6 +27,7 @@ void kernel_main() {
 
     const uint32_t row0 = get_arg_val<uint32_t>(0);
     const uint32_t nrows = get_arg_val<uint32_t>(1);
+    const uint32_t bank_shift = get_arg_val<uint32_t>(2);
 
     constexpr uint32_t cb_out = 16;
     constexpr uint32_t ROW_TILES = NT * KT;
@@ -34,6 +35,7 @@ void kernel_main() {
 
     for (uint32_t r = 0; r < nrows; ++r) {
         const uint32_t base = (row0 + r) * ROW_TILES;
+        uint32_t t = bank_shift;
         for (uint32_t t0 = 0; t0 < ROW_TILES; t0 += GRAN) {
             cb_wait_front(cb_out, GRAN);
             uint32_t ro = get_read_ptr(cb_out);
@@ -42,12 +44,15 @@ void kernel_main() {
             uint32_t rl = get_read_ptr(cb_lo);
 #endif
             for (uint32_t k = 0; k < GRAN; ++k, ro += os) {
-                const uint32_t page = base + t0 + k;
+                const uint32_t page = base + t;
                 noc_async_write_page(page, so, ro);
 #if !OPM_BF16
                 noc_async_write_page(page, sl, rl);
                 rl += ls;
 #endif
+                if (++t == ROW_TILES) {
+                    t = 0;
+                }
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_out, GRAN);
