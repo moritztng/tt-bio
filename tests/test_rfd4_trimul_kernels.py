@@ -33,7 +33,7 @@ def test_enabled_kernels_default_empty():
 
 
 def test_taped_kernels_registered():
-    for name in ("trimul_gated_move", "trimul_move_back", "trimul_out_gate"):
+    for name in ("trimul_gated_move", "trimul_move_back", "trimul_out_gate", "trimul_in_proj_gout"):
         assert name in TT._KERNELS
 
 
@@ -170,5 +170,5 @@ def test_device_trimul_fused_parity():
                     assert pcc(g0, g1) >= 0.9999
     finally:
         TF.FUSED = True
-        TF.FUSED_GOUT = False
+        TF.FUSED_GOUT = True
         ttnn.close_device(dev)

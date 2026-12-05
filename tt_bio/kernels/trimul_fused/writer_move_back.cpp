@@ -93,7 +93,7 @@ void kernel_main() {
             l1_read_addr += tile_bytes;
             out_page += NtCt_out;
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_id_out, TILE_HEIGHT);
 
         group += group_stride;
@@ -101,4 +101,5 @@ void kernel_main() {
             group = group_wrap_lo;
         }
     }
+    noc_async_write_barrier();
 }

@@ -12098,6 +12098,7 @@ class TriangleMultiplication(Module):
             cur["trimul_gated_move"] = _TT._KERNELS["trimul_gated_move"]
             cur["trimul_move_back"] = _TT._KERNELS["trimul_move_back"]
             cur["trimul_out_gate"] = _TT._KERNELS["trimul_out_gate"]
+            cur["trimul_in_proj_gout"] = _TT._KERNELS["trimul_in_proj_gout"]
             prev_entries = ops.set_kernel_entries(cur)
         try:
             u = host_acc_after_refusal(
@@ -12592,14 +12593,14 @@ class TriangleMultiplication(Module):
                                     and memory_config.buffer_type == ttnn.BufferType.DRAM
                                     and H >= _trimul_fused.TILE and H % _trimul_fused.TILE == 0
                                     and int(gp_in_chunks[i].shape[-1]) % (4 * _trimul_fused.TILE) == 0
-                                    and int(self.g_out_weight.shape[-1]) % _trimul_fused.TILE == 0):
-                                w_gp_gout = ttnn.concat([gp_in_chunks[i], self.g_out_weight], dim=-1)
-                                gp_in_fused = _in_proj_matmul(
-                                    x_norm_in, w_gp_gout,
-                                    self.compute_kernel_config, memory_config, None,
+                                    and int(self.g_out_weight.shape[-1]) % _trimul_fused.TILE == 0
+                                    and _trimul_fused.eligible_in_proj_gout(
+                                        x_norm_in, gp_in_chunks[i], self.g_out_weight)):
+                                gp_in_fused = _trimul_fused.trimul_in_proj_gout(
+                                    x_norm_in, gp_in_chunks[i], self.g_out_weight,
+                                    self.compute_kernel_config, memory_config,
                                     dtype=ttnn.bfloat8_b if b8 else None,
                                 )
-                                ttnn.deallocate(w_gp_gout)
                                 taped_gout_xw = gp_in_fused
                                 taped_gout_off = int(gp_in_chunks[i].shape[-1])
                             else:

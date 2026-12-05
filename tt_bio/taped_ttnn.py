@@ -1467,6 +1467,60 @@ def _k_trimul_out_gate(shipped, args, kwargs):
     return ag._tape(out_v, [p_out, xw], make, reads=(0, 1))
 
 
+@_kernel("trimul_in_proj_gout")
+def _k_trimul_in_proj_gout(shipped, args, kwargs):
+    """Taped entry for `trimul_fused.trimul_in_proj_gout(x, w_gp, w_gout, ckc, mc, dtype=...)`.
+
+    Concatenates `[w_gp, w_gout]` raw (untaped) for the forward and `dx` matmuls, then slices the
+    fp32 `dw_2d` / `_mmvjp_dw` result directly into leaf parents `w_gp` and `w_gout` without
+    passing through a bf16 `concat` node's `closure_grad()` downcast.
+    """
+    x = _wrap(args[0])
+    w_gp = _wrap(args[1])
+    w_go = _wrap(args[2])
+    cfg = args[3]
+    mc = args[4]
+    dtype = args[5] if len(args) > 5 else kwargs.get("dtype")
+    from .tenstorrent import _in_proj_matmul
+    w_cat_v = ttnn.concat([w_gp.value, w_go.value], dim=-1)
+    out_v = _in_proj_matmul(x.value, w_cat_v, cfg, mc, None, dtype=dtype)
+    from . import trimul_fused as TF
+    TF.STATS["in_proj_gout"][0] += 1
+    w_cat_box = [w_cat_v if x.requires_grad else None]
+    if not x.requires_grad:
+        ttnn.deallocate(w_cat_v)
+    xshape = x.value.shape
+
+    def make():
+        def bw(g):
+            if x.requires_grad:
+                w_cat = w_cat_box[0] if w_cat_box[0] is not None else ttnn.concat([w_gp.value, w_go.value], dim=-1)
+                w_cat_box[0] = None
+                da = _via2d(g, lambda v: ag._pair_mm_or(
+                    v, w_cat, True,
+                    lambda: ag._mmvjp_dx(v, w_cat, cfg, pre=False) or ag.bmm(
+                        v, w_cat, False, True, compute_kernel_config=cfg),
+                    cfg,
+                ))
+                ttnn.deallocate(w_cat)
+                x.add_grad(_reduce_to(da, xshape))
+            if w_gp.requires_grad or w_go.requires_grad:
+                af, gf = _flat2d(x.value), _flat2d(g)
+                db = ag._mmvjp_dw(af, gf, cfg) or _matmul(
+                    af, gf, transpose_a=True, compute_kernel_config=cfg, dtype=ttnn.float32
+                )
+                K, W_gp = int(w_gp.value.shape[0]), int(w_gp.value.shape[1])
+                W_go = int(w_go.value.shape[1])
+                if w_gp.requires_grad:
+                    w_gp.add_grad(ttnn.slice(db, [0, 0], [K, W_gp]))
+                if w_go.requires_grad:
+                    w_go.add_grad(ttnn.slice(db, [0, W_gp], [K, W_gp + W_go]))
+                ttnn.deallocate(db)
+        return bw
+
+    return ag._tape(out_v, [x, w_gp, w_go], make, reads=(0, 1, 2))
+
+
 @_kernel("pair_transpose")
 def _k_pair_transpose(shipped, args, kwargs):
     """`tt_bio.pair_transpose`'s entry: a permutation of S1 and S2, so its VJP is the same swap of

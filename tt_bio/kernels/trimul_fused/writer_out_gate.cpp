@@ -26,8 +26,9 @@ void kernel_main() {
             noc_async_write_page(t + k, out, lout);
             lout += tile_bytes;
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_out, n);
         t += n;
     }
+    noc_async_write_barrier();
 }

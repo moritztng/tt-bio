@@ -30,10 +30,9 @@ _ELEM_BYTES = {ttnn.bfloat16: 2, ttnn.float32: 4}
 
 #: Master switch for batched fused TriangleMultiplication kernels under tape.
 FUSED = env_flag("TT_BIO_TRIMUL_FUSED", True)
-#: Fuse `g_out` into `in_proj` (`[128 -> 640]`) under tape + `trimul_out_gate` into `grad_slab`.
-#: Opt-in (default off): concatenating `[gp_in, g_out]` makes the matmul weight non-leaf, bypassing
-#: `dw_2d`'s fp32 weight-grad accumulator across serial-accum (`A > 1`) micro-steps.
-FUSED_GOUT = env_flag("TT_BIO_TRIMUL_FUSED_GOUT", False)
+#: Fuse `g_out` into `in_proj` (`[128 -> 640]`) under tape + `trimul_out_gate` into `grad_slab`,
+#: using `trimul_in_proj_gout` so fp32 `dw_2d` gradients slice directly into leaf weights.
+FUSED_GOUT = env_flag("TT_BIO_TRIMUL_FUSED_GOUT", True)
 #: Write dp and dg directly into `xw.grad_slab()` in `trimul_gated_move_bw` (deletes concat).
 PACKED_GRAD = env_flag("TT_BIO_TRIMUL_PACKED_GRAD", True)
 #: Dual-NOC stage pipelining in `trimul_move_back`.
@@ -46,6 +45,7 @@ STATS = {
     "move_fwd": [0, 0],
     "out_gate_fwd": [0, 0],
     "out_gate_bw": [0, 0],
+    "in_proj_gout": [0, 0],
 }
 
 _CACHE_GATED_FWD: dict = {}
@@ -176,7 +176,7 @@ def _build_gated_move(xw, out, device, reader_ct, writer_ct):
         _cb(G_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
         _cb(SIG_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
         _cb(OUT_CB, GROUP_TILES * 2, ttnn.bfloat16, core_grid),
-        _cb(STAGE_CB, 2, ttnn.bfloat16, core_grid),
+        _cb(STAGE_CB, 8, ttnn.bfloat16, core_grid),
     ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     block = 0
@@ -274,20 +274,19 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool):
         for cr in group.ranges():
             for cx in range(cr.start.x, cr.end.x + 1):
                 for cy in range(cr.start.y, cr.end.y + 1):
-                    first, stride, hi, lo = _walk_blocked(block, per_core)
-                    reader_rt[cx][cy] = [first, per_core, Nt, Ct, stride, hi, lo]
+                    reader_rt[cx][cy] = [block, per_core, Nt, Ct, Ctw]
                     compute_rt[cx][cy] = [per_core * GROUP_TILES]
-                    writer_rt[cx][cy] = [first, per_core, Nt, Ct, Ctw]
+                    writer_rt[cx][cy] = [block, per_core, Nt, Ct, Ctw]
                     block += per_core
     assert block == num_groups
 
     reader = ttnn.KernelDescriptor(
-        kernel_source=str(KERNEL_DIR / "reader_move_back.cpp"),
+        kernel_source=str(KERNEL_DIR / "reader_gated_move_bw.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
-        common_runtime_args=[0],
+        common_runtime_args=[0, 0, 0, 0],
         config=ttnn.ReaderConfigDescriptor(),
     )
     writer = ttnn.KernelDescriptor(
@@ -296,7 +295,7 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool):
         core_ranges=core_grid,
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
-        common_runtime_args=[0, 0, 0, 0, 0],
+        common_runtime_args=[0, 0, 0, 0],
         config=ttnn.WriterConfigDescriptor(),
         defines=[("PACKED_GRAD", "1")] if packed else [],
     )
@@ -327,10 +326,11 @@ def trimul_gated_move_bw(da, xw, p_slice: int, g_slice: int, out=None):
             )
             for _ in range(2)
         )
-    reader_ct = [_ELEM_BYTES[da.dtype], 24, 0, TILE, TILE, FACE, FACE]
-    reader_ct.extend(ttnn.TensorAccessorArgs(da).get_compile_time_args())
-    writer_ct = [1, 2, 16, 17]
-    for t in (xw, dp, dg):
+    reader_ct = [_ELEM_BYTES[da.dtype], 24, 0, 1, 2, TILE, TILE, FACE, FACE]
+    for t in (da, xw):
+        reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+    writer_ct = [16, 17]
+    for t in (dp, dg):
         writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
     key = (device.id(), B, C, N, int(xw.shape[3]), da.dtype, g.x, g.y,
@@ -341,9 +341,9 @@ def trimul_gated_move_bw(da, xw, p_slice: int, g_slice: int, out=None):
             da, xw, device, reader_ct, writer_ct, packed=out is not None
         )
     reader, writer, compute = entry["kernels"]
-    reader.common_runtime_args = [da.buffer_address()]
+    reader.common_runtime_args = [da.buffer_address(), xw.buffer_address(), p_slice // TILE, g_slice // TILE]
     writer.common_runtime_args = [
-        xw.buffer_address(), p_slice // TILE, g_slice // TILE,
+        p_slice // TILE, g_slice // TILE,
         dp.buffer_address(), dg.buffer_address(),
     ]
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
@@ -363,8 +363,9 @@ def _build_move_back(x, out, device, reader_ct, writer_ct, split_noc: bool):
     _, core_grid, cg1, cg2, work1, work2 = _split(device, num_groups)
 
     IN_CB, OUT_CB, STAGE_CB = 0, 16, 24
+    c_gran = 8 if x.dtype == ttnn.bfloat16 else GRAN
     cbs = [
-        _cb(IN_CB, 2 * GRAN, x.dtype, core_grid),
+        _cb(IN_CB, 2 * c_gran, x.dtype, core_grid),
         _cb(OUT_CB, GROUP_TILES * 2, out.dtype, core_grid),
         _cb(STAGE_CB, GROUP_TILES * (2 if split_noc else 1), x.dtype, core_grid),
     ]
@@ -406,7 +407,7 @@ def _build_move_back(x, out, device, reader_ct, writer_ct, split_noc: bool):
         kernel_source=str(KERNEL_DIR / "compute_transpose_wh.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
-        compile_time_args=[IN_CB, OUT_CB, GRAN],
+        compile_time_args=[IN_CB, OUT_CB, c_gran],
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -462,10 +463,11 @@ def _build_move_fwd(x, out, device, reader_ct, writer_ct):
     _, core_grid, cg1, cg2, work1, work2 = _split(device, num_groups)
 
     IN_CB, OUT_CB, STAGE_CB = 0, 16, 24
+    c_gran = 8 if x.dtype == ttnn.bfloat16 else GRAN
     cbs = [
-        _cb(IN_CB, 2 * GRAN, x.dtype, core_grid),
+        _cb(IN_CB, 16, x.dtype, core_grid),
         _cb(OUT_CB, GROUP_TILES * 2, out.dtype, core_grid),
-        _cb(STAGE_CB, 2, out.dtype, core_grid),
+        _cb(STAGE_CB, 8, out.dtype, core_grid),
     ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     block = 0
@@ -502,7 +504,7 @@ def _build_move_fwd(x, out, device, reader_ct, writer_ct):
         kernel_source=str(KERNEL_DIR / "compute_transpose_wh.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
-        compile_time_args=[IN_CB, OUT_CB, GRAN],
+        compile_time_args=[IN_CB, OUT_CB, c_gran],
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -678,11 +680,11 @@ def _build_out_gate_bw(d, p_out, xw, dp, dg, device, reader_ct, writer_ct, packe
 
     D_CB, P_CB, G_CB, DP_CB, DG_CB = 0, 1, 2, 16, 17
     cbs = [
-        _cb(D_CB, 2 * GRAN, d.dtype, core_grid),
-        _cb(P_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
-        _cb(G_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
-        _cb(DP_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
-        _cb(DG_CB, 2 * GRAN, ttnn.bfloat16, core_grid),
+        _cb(D_CB, 16, d.dtype, core_grid),
+        _cb(P_CB, 16, ttnn.bfloat16, core_grid),
+        _cb(G_CB, 16, ttnn.bfloat16, core_grid),
+        _cb(DP_CB, 16, ttnn.bfloat16, core_grid),
+        _cb(DG_CB, 16, ttnn.bfloat16, core_grid),
     ]
     reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     tile_off = 0
@@ -763,3 +765,27 @@ def trimul_out_gate_bw(d, p_out, xw, g_off: int, out_dg_slab=None):
     STATS["out_gate_bw"][0] += 1
     ttnn.generic_op([d, p_out, xw, dp, dg], pd)
     return dp, dg
+
+
+# ---------------------------------------------------------------------------
+# 6. Fused [gp_in | g_out] projection preserving fp32 leaf weight gradients
+# ---------------------------------------------------------------------------
+
+def eligible_in_proj_gout(x, w_gp, w_gout) -> bool:
+    if not (FUSED and FUSED_GOUT):
+        return False
+    if ops.declines_under_tape("trimul_in_proj_gout", x, w_gp, w_gout):
+        return False
+    return True
+
+
+@ops.fused_kernel("trimul_in_proj_gout")
+def trimul_in_proj_gout(x, w_gp, w_gout, ckc, memory_config, dtype=None):
+    """Fused `x @ [w_gp | w_gout]` keeping `w_gp` and `w_gout` as direct leaf parents under tape."""
+    from .tenstorrent import _in_proj_matmul
+    w_cat = ttnn.concat([w_gp, w_gout], dim=-1)
+    out = _in_proj_matmul(x, w_cat, ckc, memory_config, None, dtype=dtype)
+    ttnn.deallocate(w_cat)
+    STATS["in_proj_gout"][0] += 1
+    return out
+
