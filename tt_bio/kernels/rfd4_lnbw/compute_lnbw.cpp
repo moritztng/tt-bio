@@ -152,16 +152,40 @@ ALWI void fuse_acc_gn_ch4() {
     cb_push_back(cb_acc_gn, Wt);
 }
 
-// Fused dx numerator: (CENTER ? (dn - a) : dn) - norm * b -> out_cb in CH2 DEST blocks.
+// Fused RMSNorm dx straight to cb_out: dn * rstd - src2 * scale2 -> cb_out in one CH2 pass.
+template <uint32_t dn_id, uint32_t src2_id>
+ALWI void fuse_rms_dx_out(uint32_t scale2_cb) {
+    pack_reconfig_data_format(cb_out);
+    cb_reserve_back(cb_out, Wt);
+    for (uint32_t i = 0; i < Wt; i += CH2) {
+        tile_regs_acquire();
+        reconfig_data_format(dn_id, cb_rstd);
+        mul_bcast_cols_init_short(dn_id, cb_rstd);
+        for (uint32_t k = 0; k < CH2; ++k) {
+            mul_tiles_bcast_cols(dn_id, cb_rstd, i + k, 0, k);
+        }
+        reconfig_data_format(src2_id, scale2_cb);
+        mul_bcast_cols_init_short(src2_id, scale2_cb);
+        for (uint32_t k = 0; k < CH2; ++k) {
+            mul_tiles_bcast_cols(src2_id, scale2_cb, i + k, 0, CH2 + k);
+        }
+        sub_binary_tile_init();
+        for (uint32_t k = 0; k < CH2; ++k) {
+            sub_binary_tile(k, CH2 + k, k);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t k = 0; k < CH2; ++k) {
+            pack_tile(k, cb_out);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(cb_out, Wt);
+}
+
+// Fused LayerNorm dx numerator: (dn - a) - norm * b -> out_cb in CH2 DEST blocks.
 template <uint32_t dn_id, uint32_t out_cb>
 ALWI void fuse_dx_numer_ch4() {
-    if constexpr (!CENTER) {
-        stage<MUL_COL>(cb_norm, cb_b, cb_tmp);
-        cb_wait_front(cb_tmp, Wt);
-        stage<SUB>(dn_id, cb_tmp, out_cb);
-        cb_pop_front(cb_tmp, Wt);
-        return;
-    }
     pack_reconfig_data_format(out_cb);
     cb_reserve_back(out_cb, Wt);
     for (uint32_t i = 0; i < Wt; i += CH2) {
@@ -215,23 +239,27 @@ ALWI void col_sum(uint32_t in, uint32_t out) {
     cb_push_back(out, Wt);
 }
 
+// Exact 24-bit IEEE-754 fp32 elementwise sum of N_RED_TILES (UnpackToDestFp32) into 1 tile;
+// writer then folds the 32 rows into row 0 in exact fp32 (zero TF32 truncation).
 ALWI void reduce_core_partials(uint32_t in_cb, uint32_t core) {
     cb_wait_front(in_cb, ROUNDS * N_RED_TILES);
-    reconfig_data_format(in_cb, cb_scaler);
+    reconfig_data_format_srca(in_cb);
     pack_reconfig_data_format(cb_red_out);
     for (uint32_t slot = 0; slot < ROUNDS; ++slot) {
         const uint32_t j = core + slot * N_RED_CORES;
         if (j < Wt) {
             cb_reserve_back(cb_red_out, 1);
             tile_regs_acquire();
-            reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL, true>(in_cb, cb_scaler, cb_red_out);
+            copy_tile_to_dst_init_short(in_cb);
             const uint32_t base = slot * N_RED_TILES;
-            for (uint32_t t = 0; t < N_RED_TILES; ++t) {
-                reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL, true>(in_cb, cb_scaler, base + t, 0, 0);
+            copy_tile(in_cb, base, 0);
+            if constexpr (N_RED_TILES > 1) {
+                add_binary_tile_init();
+                for (uint32_t t = 1; t < N_RED_TILES; ++t) {
+                    copy_tile(in_cb, base + t, 1);
+                    add_binary_tile(0, 1, 0);
+                }
             }
-            reduce_uninit<true>();
-            binop_with_scalar_tile_init();
-            mul_unary_tile(0, P2_BITS);
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_red_out);
@@ -288,7 +316,7 @@ void kernel_main() {
         if constexpr (CENTER) {
             stage<MUL_COL>(cb_xc, cb_rstd, cb_norm);
             cb_pop_front(cb_xc, Wt);
-        } else {
+        } else if constexpr (DO_W) {
             stage<MUL_COL>(cb_x, cb_rstd, cb_norm);
             cb_pop_front(cb_x, Wt);
         }
@@ -321,30 +349,87 @@ void kernel_main() {
         constexpr uint32_t dn = DO_GAMMA ? dn_cb : cb_g;
         if constexpr (CENTER) {
             row_mean<false>(dn, cb_a, false);
-        } else if constexpr (DO_GAMMA) {
-            cb_wait_front(dn_cb, Wt);
-        }
-        cb_wait_front(cb_norm, Wt);
-        stage<MUL>(dn, cb_norm, cb_tmp);
-        row_mean<false>(cb_tmp, cb_b, true);
-        if constexpr (CENTER) {
+            cb_wait_front(cb_norm, Wt);
+            stage<MUL>(dn, cb_norm, cb_tmp);
+            row_mean<false>(cb_tmp, cb_b, true);
             cb_wait_front(cb_a, 1);
-        }
-        cb_wait_front(cb_b, 1);
+            cb_wait_front(cb_b, 1);
 
-        constexpr uint32_t numer_cb = (CENTER && DO_GAMMA) ? cb_t : cb_xc;
-        fuse_dx_numer_ch4<dn, numer_cb>();
-        cb_pop_front(dn, Wt);
-        if constexpr (CENTER) {
+            constexpr uint32_t numer_cb = DO_GAMMA ? cb_t : cb_xc;
+            fuse_dx_numer_ch4<dn, numer_cb>();
+            cb_pop_front(dn, Wt);
             cb_pop_front(cb_a, 1);
-        }
-        cb_pop_front(cb_norm, Wt);
-        cb_pop_front(cb_b, 1);
+            cb_pop_front(cb_norm, Wt);
+            cb_pop_front(cb_b, 1);
 
-        cb_wait_front(numer_cb, Wt);
-        stage<MUL_COL>(numer_cb, cb_rstd, cb_out);
-        cb_pop_front(numer_cb, Wt);
-        cb_pop_front(cb_rstd, 1);
+            cb_wait_front(numer_cb, Wt);
+            stage<MUL_COL>(numer_cb, cb_rstd, cb_out);
+            cb_pop_front(numer_cb, Wt);
+            cb_pop_front(cb_rstd, 1);
+        } else if constexpr (DO_W) {
+            if constexpr (DO_GAMMA) {
+                cb_wait_front(dn_cb, Wt);
+            }
+            cb_wait_front(cb_norm, Wt);
+            stage<MUL>(dn, cb_norm, cb_tmp);
+            row_mean<false>(cb_tmp, cb_b, true);
+            cb_wait_front(cb_b, 1);
+
+            // cb_var = b * rstd (1 scalar tile) -> single-pass dx = dn * rstd - norm * (b * rstd).
+            reconfig_data_format(cb_b, cb_rstd);
+            pack_reconfig_data_format(cb_var);
+            mul_tiles_init(cb_b, cb_rstd);
+            cb_reserve_back(cb_var, 1);
+            tile_regs_acquire();
+            mul_tiles(cb_b, cb_rstd, 0, 0, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_var);
+            tile_regs_release();
+            cb_push_back(cb_var, 1);
+            cb_pop_front(cb_b, 1);
+
+            cb_wait_front(cb_var, 1);
+            fuse_rms_dx_out<dn, cb_norm>(cb_var);
+            cb_pop_front(dn, Wt);
+            cb_pop_front(cb_norm, Wt);
+            cb_pop_front(cb_var, 1);
+            cb_pop_front(cb_rstd, 1);
+        } else {
+            // RMSNorm x-only (DO_W == 0): skip cb_norm = x * rstd entirely!
+            // b = mean(dn * x); cb_var = (b * rstd) * (rstd * rstd); dx = dn * rstd - x * cb_var.
+            if constexpr (DO_GAMMA) {
+                cb_wait_front(dn_cb, Wt);
+            }
+            stage<MUL>(dn, cb_x, cb_tmp);
+            row_mean<false>(cb_tmp, cb_b, true);
+            cb_wait_front(cb_b, 1);
+
+            pack_reconfig_data_format(cb_var);
+            cb_reserve_back(cb_var, 1);
+            tile_regs_acquire();
+            reconfig_data_format(cb_rstd, cb_rstd);
+            mul_tiles_init(cb_rstd, cb_rstd);
+            mul_tiles(cb_rstd, cb_rstd, 0, 0, 0);
+            reconfig_data_format(cb_b, cb_rstd);
+            mul_tiles_init(cb_b, cb_rstd);
+            mul_tiles(cb_b, cb_rstd, 0, 0, 1);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_var);
+            tile_regs_release();
+            cb_push_back(cb_var, 1);
+            cb_pop_front(cb_b, 1);
+
+            cb_wait_front(cb_var, 1);
+            fuse_rms_dx_out<dn, cb_x>(cb_var);
+            cb_pop_front(dn, Wt);
+            cb_pop_front(cb_x, Wt);
+            cb_pop_front(cb_var, 1);
+            cb_pop_front(cb_rstd, 1);
+        }
     }
 
     if constexpr (DO_W) {

@@ -36,12 +36,19 @@ _BLOCK_BF16 = {
 _BLOCK_B8 = {
     (4, 16): (4, 4, 4, 1, 4),
     (16, 4): (8, 8, 1, 4, 1),
-    (12, 24): (16, 4, 4, 2, 2),
+    (12, 24): (8, 12, 4, 1, 4),
     (24, 12): (16, 8, 4, 1, 4),
+}
+#: Output/input-dtype-specific BH 12x10 swept overrides (kt, nt, x_is_b8, out_is_b8).
+_BLOCK_B8_DTYPE = {
+    (12, 24, False, True): (8, 12, 4, 1, 4),   # fc1 bf16 x bfp8 -> bfp8: 1.467 ms
+    (12, 24, False, False): (16, 6, 4, 1, 4),  # dh  bf16 x bfp8 -> bf16: 2.093 ms
+    (24, 12, True, False): (8, 8, 4, 1, 4),    # fc2 bfp8 x bfp8 -> bf16: 1.339 ms
+    (24, 12, False, False): (16, 8, 4, 1, 4),  # dzn bf16 x bfp8 -> bf16: 1.586 ms
 }
 
 
-def _mm_config(x, w):
+def _mm_config(x, w, *, out_dtype=None):
     """Return a `MinimalMatmulConfig` for `x @ w` if eligible, else `None`."""
     dts = (x.dtype, w.dtype)
     if (
@@ -53,7 +60,6 @@ def _mm_config(x, w):
     ):
         return None
     bf16 = dts == (ttnn.bfloat16, ttnn.bfloat16)
-    table = _BLOCK_BF16 if bf16 else _BLOCK_B8
     shape = [int(d) for d in x.shape]
     K, N = int(w.shape[0]), int(w.shape[1])
     if shape[-1] != K or K % 32 or N % 32:
@@ -61,12 +67,18 @@ def _mm_config(x, w):
     rows = 1
     for d in shape[:-1]:
         rows *= d
-    blk = table.get((K // 32, N // 32))
+    kt, nt = K // 32, N // 32
+    if bf16:
+        blk = _BLOCK_BF16.get((kt, nt))
+    else:
+        x_b8 = x.dtype == ttnn.bfloat8_b
+        out_b8 = (out_dtype == ttnn.bfloat8_b) if out_dtype is not None else False
+        blk = _BLOCK_B8_DTYPE.get((kt, nt, x_b8, out_b8), _BLOCK_B8.get((kt, nt)))
     if blk is None or rows < MIN_ROWS:
         return None
     Mb, Kb, Nb, sh, sw = blk
     ragged = shape[-2] % 32 != 0
-    if (K // 32) % Kb or (N // 32) % Nb:
+    if kt % Kb or nt % Nb:
         return None
     if not ragged:
         if rows % 32:
@@ -88,7 +100,7 @@ def _mm_config(x, w):
 
 def _minimal_mm(x, w, *, bias=None, activation: str | None = None, ckc=None, dtype=None):
     """Run `x @ w (+ bias)` on `minimal_matmul` with fallback to `ttnn.linear`."""
-    cfg = _mm_config(x, w)
+    cfg = _mm_config(x, w, out_dtype=dtype)
     if cfg is not None:
         fused_act = (
             ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
@@ -179,13 +191,9 @@ def pair_transition(
             taped = False
 
     with ag._no_param_scan():
-        from .pair_trans_fused import eligible_ln_res_fwd, pair_ln_res_fwd
-        if eligible_ln_res_fwd(zv, None, ln_wv, ln_bv):
-            zn = pair_ln_res_fwd(zv, None, ln_wv, ln_bv, eps=eps)
-        else:
-            zn = ttnn.layer_norm(
-                zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc,
-            )
+        zn = ttnn.layer_norm(
+            zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc,
+        )
         h = _minimal_mm(
             zn, w1v, bias=b1v, activation="relu", ckc=w1_ckc, dtype=hidden_dtype,
         )

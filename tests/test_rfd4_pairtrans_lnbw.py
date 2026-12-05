@@ -118,12 +118,17 @@ def test_red_params_edge_cases(num_cores, wt, expected):
 def test_swept_bh_block_tables_consistent():
     if not _HAS_TTNN:
         assert PTF._BLOCK_BF16[(24, 12)] == (8, 8, 2, 2, 2)
-        assert PTF._BLOCK_B8[(12, 24)] == (16, 4, 4, 2, 2)
+        assert PTF._BLOCK_B8[(12, 24)] == (8, 12, 4, 1, 4)
         assert PTF._BLOCK_B8[(24, 12)] == (16, 8, 4, 1, 4)
+        assert PTF._BLOCK_B8_DTYPE[(12, 24, False, True)] == (8, 12, 4, 1, 4)
+        assert PTF._BLOCK_B8_DTYPE[(12, 24, False, False)] == (16, 6, 4, 1, 4)
+        assert PTF._BLOCK_B8_DTYPE[(24, 12, True, False)] == (8, 8, 4, 1, 4)
+        assert PTF._BLOCK_B8_DTYPE[(24, 12, False, False)] == (16, 8, 4, 1, 4)
         return
     import tt_bio.rfd4.pair_transition as PT
     assert PT._BLOCK_BF16 == PTF._BLOCK_BF16
     assert PT._BLOCK_B8 == PTF._BLOCK_B8
+    assert PT._BLOCK_B8_DTYPE == PTF._BLOCK_B8_DTYPE
     for key in ((4, 16), (16, 4), (12, 24), (24, 12)):
         assert key in PT._BLOCK_BF16
         assert key in PT._BLOCK_B8
