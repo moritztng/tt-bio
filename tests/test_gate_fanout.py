@@ -724,6 +724,89 @@ def test_a_pool_leg_that_left_the_queue_and_went_quiet_past_its_cap_is_lost(tmp_
     assert rc == 1 and gf.VANISHED in (tmp_path / "leg.log").read_text()
 
 
+def test_a_pool_leg_sigkilled_by_recall_reads_pool_end_as_given_back(tmp_path, monkeypatch):
+    """rel-2887809f9 (12-05): capacity:opendde got SIGKILLed on recall (`137 recall` in pool running/*.end),
+    never wrote rdir/rc, and `# requeue: no` kept it out of queue/. Reading pool .end reports GIVEN_BACK
+    immediately instead of waiting leg.budget + 900."""
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.05)
+    monkeypatch.setattr(gf, "REQUEUE_GRACE_S", 0)
+    boot = tmp_path / "boot_id"
+    boot.write_text("first\n")
+    monkeypatch.setattr(gf, "BOOT_ID", str(boot))
+    queue = tmp_path / "queue"
+    running = tmp_path / "running"
+    queue.mkdir()
+    running.mkdir()
+    h = gf.Host("g", {"arch": "wh", "card_type": "w", "root": str(tmp_path), "ssh": "localhost",
+                      "lock": str(tmp_path / "chip{card}.lock"), "python": sys.executable,
+                      "pool": {"queue": str(queue), "prio": 0}}, "b" * 40)
+    leg = gf.Leg("capacity:opendde", ["PY", "-c", "pass"], "capacity")
+    rdir = tmp_path / "o" / "run1" / "wh" / "capacity_opendde"
+
+    def pool():
+        while not (jobs := list(queue.glob("*.sh"))):
+            time.sleep(0.02)
+        job = jobs[0]
+        first = next(l for l in job.read_text().splitlines() if l.startswith("mkdir"))
+        subprocess.run(["bash", "-c", first], check=True)
+        run_sh = running / f"1205T1023Z-c0-{job.name}"
+        job.rename(run_sh)
+        (rdir / "leg.log").write_text("##CHIP 0\n")
+        (running / f"{run_sh.name}.end").write_text("137 recall\n")
+    t = threading.Thread(target=pool)
+    t.start()
+    with open(tmp_path / "leg.log", "w") as f:
+        rc = gf.run_in_pool(h, gf.POOL, leg, str(rdir), f)
+    t.join()
+    log = (tmp_path / "leg.log").read_text()
+    assert rc == 1 and gf.GIVEN_BACK in log and "137 recall" in log
+
+
+def test_a_pool_leg_marked_stale_in_pool_end_reads_as_vanished_and_ignores_prior_end(tmp_path, monkeypatch):
+    """An older .end from a prior attempt of the same leg must not fire while the retry is live;
+    once the retry's own .end appears with `stale` and no rc, run_in_pool reports VANISHED."""
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.05)
+    monkeypatch.setattr(gf, "REQUEUE_GRACE_S", 0)
+    boot = tmp_path / "boot_id"
+    boot.write_text("first\n")
+    monkeypatch.setattr(gf, "BOOT_ID", str(boot))
+    queue = tmp_path / "queue"
+    running = tmp_path / "running"
+    queue.mkdir()
+    running.mkdir()
+    h = gf.Host("g", {"arch": "wh", "card_type": "w", "root": str(tmp_path), "ssh": "localhost",
+                      "lock": str(tmp_path / "chip{card}.lock"), "python": sys.executable,
+                      "pool": {"queue": str(queue), "prio": 0}}, "b" * 40)
+    leg = gf.Leg("ux:x", ["PY", "-c", "pass"], "ux")
+    rdir = tmp_path / "o" / "run1" / "wh" / "ux_x"
+    old_sh = running / "1205T0900Z-c1-0-gate-run1-ux_x.sh"
+    old_sh.write_text("#!/bin/bash\n")
+    old_end = running / f"{old_sh.name}.end"
+    old_end.write_text("137 recall\n")
+    old_t = time.time() - 600
+    os.utime(old_sh, (old_t, old_t))
+    os.utime(old_end, (old_t, old_t))
+
+    def pool():
+        while not (jobs := list(queue.glob("*.sh"))):
+            time.sleep(0.02)
+        job = jobs[0]
+        first = next(l for l in job.read_text().splitlines() if l.startswith("mkdir"))
+        subprocess.run(["bash", "-c", first], check=True)
+        run_sh = running / f"1205T1023Z-c2-{job.name}"
+        job.rename(run_sh)
+        (rdir / "leg.log").write_text("##CHIP 2\n")
+        time.sleep(0.25)  # stay alive across several polls while old_end exists
+        (running / f"{run_sh.name}.end").write_text("stale\n")
+    t = threading.Thread(target=pool)
+    t.start()
+    with open(tmp_path / "leg.log", "w") as f:
+        rc = gf.run_in_pool(h, gf.POOL, leg, str(rdir), f)
+    t.join()
+    log = (tmp_path / "leg.log").read_text()
+    assert rc == 1 and gf.VANISHED in log and "stale" in log and gf.GIVEN_BACK not in log
+
+
 def test_a_pool_leg_requeued_after_a_reboot_waits_for_its_new_run(tmp_path, monkeypatch):
     """The retry after a reboot queues into the same rdir. The last run's boot file must not read
     as this run having started under another boot: rel-5e250928a recorded nine WH legs FAIL that way
