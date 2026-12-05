@@ -322,7 +322,7 @@ def test_encode_static_batch_and_packed_u32_parity(monkeypatch, k, dedup):
         "canonical_polymer_ordering": torch.cat([b["canonical_polymer_ordering"] for b in rank_bts], dim=0),
     }
 
-    batched = rp.encode_static_batch(rank_bts, stacked=stacked, force=True)
+    batched = rp.encode_static_batch(rank_bts, stacked=stacked)
     assert batched is not None
     static_encs, pair_stacked = batched
     assert len(static_encs) == world
