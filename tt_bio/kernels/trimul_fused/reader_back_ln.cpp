@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Batched TriangleMultiplication fused move_back + out_norm (LayerNorm) reader (P=2, R=16 rows/unit).
-// Reads x [B, C, N, N] half-tiles (1 KB each: faces 0+1 for part=0, faces 2+3 for part=1),
-// gathers all Ct tiles per row il into c_0 with a single barrier per row.
+// Streams x [B, C, N, N] half-tiles into L1 staging buffer and gathers row-by-row into cb_in.
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/kernel/dataflow/generate_reduce_scaler.hpp"
 
@@ -63,7 +62,6 @@ void kernel_main() {
 
     cb_reserve_back(cb_stage, 1);
     const uint32_t stage = get_write_ptr(cb_stage);
-    const uint64_t stage_noc = get_noc_addr(stage);
 
     for (uint32_t u = first_unit; u < first_unit + num_units; ++u) {
         const uint32_t part = u & 1u;
@@ -83,7 +81,7 @@ void kernel_main() {
         }
         noc_async_read_barrier();
 
-        noc_async_read_one_packet_set_state(stage_noc, FACE_ROW_BYTES);
+        noc_async_read_one_packet_set_state(get_noc_addr(stage), FACE_ROW_BYTES);
         for (uint32_t il = 0; il < R; ++il) {
             cb_reserve_back(cb_in, Ct);
             uint32_t d_tile = get_write_ptr(cb_in);
