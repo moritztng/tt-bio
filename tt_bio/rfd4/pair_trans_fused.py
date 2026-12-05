@@ -1362,13 +1362,12 @@ def pair_transition_fused(
             if w2_t.requires_grad:
                 hf = ag._flat2d(h)
                 gf = ag._flat2d(dy)
-                dw2 = ttnn.matmul(
+                dw2 = ag._mmvjp_dw(hf, gf, bwcfg2) or ag._matmul(
                     hf,
                     gf,
                     transpose_a=True,
                     dtype=ttnn.float32,
                     compute_kernel_config=bwcfg2,
-                    core_grid=CORE_GRID_MAIN,
                 )
                 w2_t.add_grad(ag._reduce_to(dw2, w2shape))
 
@@ -1409,13 +1408,12 @@ def pair_transition_fused(
             if w1_t.requires_grad:
                 znf = ag._flat2d(zn)
                 dhf = ag._flat2d(dh_pre)
-                dw1 = ttnn.matmul(
+                dw1 = ag._mmvjp_dw(znf, dhf, bwcfg1) or ag._matmul(
                     znf,
                     dhf,
                     transpose_a=True,
                     dtype=ttnn.float32,
                     compute_kernel_config=bwcfg1,
-                    core_grid=CORE_GRID_MAIN,
                 )
                 w1_t.add_grad(ag._reduce_to(dw1, w1shape))
             ttnn.deallocate(zn)

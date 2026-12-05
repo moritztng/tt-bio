@@ -126,29 +126,25 @@ ALWI void stage(uint32_t a, uint32_t b, uint32_t out) {
     cb_push_back(out, Wt);
 }
 
-// Fused acc_gn += g * norm in fp32 DEST (eliminates cb_tmp round-trip).
+// Fused acc_gn += g * norm in fp32 DEST via pure FPU CH4 acc_to_dest=true (zero SFPU).
 ALWI void fuse_acc_gn_ch4() {
     pack_reconfig_data_format(cb_acc_gn);
     cb_reserve_back(cb_acc_gn, Wt);
-    for (uint32_t i = 0; i < Wt; i += CH2) {
+    for (uint32_t i = 0; i < Wt; i += CH4) {
         tile_regs_acquire();
-        reconfig_data_format(cb_g, cb_norm);
-        mul_tiles_init(cb_g, cb_norm);
-        for (uint32_t k = 0; k < CH2; ++k) {
-            mul_tiles(cb_g, cb_norm, i + k, i + k, k);
-        }
         reconfig_data_format_srca(cb_acc_gn);
         copy_tile_to_dst_init_short(cb_acc_gn);
-        for (uint32_t k = 0; k < CH2; ++k) {
-            copy_tile(cb_acc_gn, i + k, CH2 + k);
+        for (uint32_t k = 0; k < CH4; ++k) {
+            copy_tile(cb_acc_gn, i + k, k);
         }
-        add_binary_tile_init();
-        for (uint32_t k = 0; k < CH2; ++k) {
-            add_binary_tile(k, CH2 + k, k);
+        reconfig_data_format(cb_g, cb_norm);
+        binary_tiles_init<true, ELWMUL>(cb_g, cb_norm, true);
+        for (uint32_t k = 0; k < CH4; ++k) {
+            mul_tiles(cb_g, cb_norm, i + k, i + k, k);
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t k = 0; k < CH2; ++k) {
+        for (uint32_t k = 0; k < CH4; ++k) {
             pack_tile(k, cb_acc_gn);
         }
         tile_regs_release();
