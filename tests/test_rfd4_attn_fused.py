@@ -10,8 +10,8 @@ from tt_bio.rfd4 import attn_fused as AF
 
 
 def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
-    af = a.double().reshape(-1)
-    bf = b.double().reshape(-1)
+    af = a.detach().double().reshape(-1)
+    bf = b.detach().double().reshape(-1)
     af = af - af.mean()
     bf = bf - bf.mean()
     denom = af.norm() * bf.norm()
@@ -21,8 +21,8 @@ def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
-    diff = (a.double() - b.double()).norm()
-    ref = b.double().norm()
+    diff = (a.detach().double() - b.detach().double()).norm()
+    ref = b.detach().double().norm()
     return float(diff / ref) if ref > 0 else float(diff)
 
 
@@ -76,6 +76,42 @@ def test_cpu_kernel_files_exist():
     for name in ("reader_fwd.cpp", "compute_fwd.cpp", "writer_fwd.cpp",
                  "reader_bw.cpp", "compute_bw.cpp", "writer_bw.cpp"):
         assert (AF.KERNEL_DIR / name).is_file(), f"missing kernel {name}"
+
+
+def test_cpu_dev_key_and_ref_layout():
+    class _Single:
+        def id(self):
+            return 3
+
+    class _Mesh:
+        def get_device_ids(self):
+            return [0, 1, 2, 3]
+
+    assert AF._dev_key(_Single()) == ("dev", 3)
+    assert AF._dev_key(_Mesh()) == ("mesh", (0, 1, 2, 3))
+    obj = object()
+    assert AF._dev_key(obj) == ("id", id(obj))
+    assert AF._f32_bits(0.125) == 0x3E000000
+
+    # Verify [B, N, H*D] and [B, H, N, D] reference conventions agree bit-exactly.
+    g = torch.Generator().manual_seed(7)
+    B, H, N, D = 2, 4, 16, 8
+    q = torch.randn(B, N, H * D, generator=g)
+    k = torch.randn(B, N, H * D, generator=g)
+    v = torch.randn(B, N, H * D, generator=g)
+    bias = torch.randn(B, H, N, N, generator=g)
+    go = torch.randn(B, N, H * D, generator=g)
+    o1, dq1, dk1, dv1, db1 = _ref_pair_bias_attn(q, k, v, bias, n_heads=H, scale=D ** -0.5, g_out=go)
+    qh = q.view(B, N, H, D).permute(0, 2, 1, 3)
+    kh = k.view(B, N, H, D).permute(0, 2, 1, 3)
+    vh = v.view(B, N, H, D).permute(0, 2, 1, 3)
+    gh = go.view(B, N, H, D).permute(0, 2, 1, 3)
+    o2, dq2, dk2, dv2, db2 = _ref_pair_bias_attn(qh, kh, vh, bias, n_heads=H, scale=D ** -0.5, g_out=gh)
+    assert torch.equal(o1, o2.permute(0, 2, 1, 3).reshape(B, N, H * D))
+    assert torch.equal(dq1, dq2.permute(0, 2, 1, 3).reshape(B, N, H * D))
+    assert torch.equal(dk1, dk2.permute(0, 2, 1, 3).reshape(B, N, H * D))
+    assert torch.equal(dv1, dv2.permute(0, 2, 1, 3).reshape(B, N, H * D))
+    assert torch.equal(db1, db2)
 
 
 @pytest.fixture(scope="module")
