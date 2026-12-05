@@ -611,3 +611,69 @@ def test_tcp_ring_striped_matches_single_stream_bit_exact(world):
         for r in range(world):
             np.testing.assert_array_equal(striped[r][si], striped[0][si])
             np.testing.assert_array_equal(striped[r][si], ref[0][si])
+
+
+@pytest.mark.parametrize("world", [2, 3, 4])
+def test_tcp_ring_allreduce_bf16_bit_exact_and_accurate(world):
+    """BF16 ring all-reduce (1-stream & 4-stream striped) is bit-identical across all hosts and matches fp32."""
+    from tt_bio.train.xhost import AsyncRingReducer, TcpRingAllReduce
+
+    rng = np.random.default_rng(900 + world)
+    # Mix sizes below and above _STRIPE_THRESHOLD_ELEMS, including non-divisible shapes.
+    shapes = [(19,), (65535,), (65537,), (world * 90001 + 5,)]
+    fp32_inputs = [[rng.standard_normal(sh).astype(np.float32) for sh in shapes] for _ in range(world)]
+    # Round to bf16 uint16 (RNE)
+    def _to_bf16_u16(a: np.ndarray) -> np.ndarray:
+        u = a.astype(np.float32, copy=False).view(np.uint32)
+        rounding = np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+        return ((u + rounding) >> np.uint32(16)).astype(np.uint16)
+
+    bf16_inputs = [[_to_bf16_u16(a) for a in fp32_inputs[r]] for r in range(world)]
+
+    def _run(streams: int, use_async: bool = False):
+        ports = _free_ports(world)
+        hosts = [("127.0.0.1", p) for p in ports]
+        outs = [None] * world
+        errs = []
+
+        def worker(rank: int):
+            ring = TcpRingAllReduce(rank, hosts, timeout=15.0, connect_timeout=10.0, streams=streams)
+            ar = AsyncRingReducer(ring, max_inflight=8) if use_async else None
+            try:
+                if ar is not None:
+                    for i, a in enumerate(bf16_inputs[rank]):
+                        ar.submit_bf16(f"k{i}", a.copy())
+                    outs[rank] = [ar.wait(f"k{i}") for i in range(len(shapes))]
+                else:
+                    outs[rank] = [ring.allreduce_sum_bf16(a.copy(), in_place=True) for a in bf16_inputs[rank]]
+                ring.check_equal(b"bf16-consensus")
+            except BaseException as e:
+                errs.append(e)
+            finally:
+                (ar or ring).close()
+
+        ts = [threading.Thread(target=worker, args=(r,)) for r in range(world)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=30.0)
+            assert not t.is_alive()
+        assert not errs, f"bf16 ring errors (streams={streams}, async={use_async}): {errs}"
+        return outs
+
+    ref1 = _run(streams=1, use_async=False)
+    striped4 = _run(streams=4, use_async=False)
+    async4 = _run(streams=4, use_async=True)
+    for si in range(len(shapes)):
+        expected_fp32 = sum(
+            (bf16_inputs[r][si].astype(np.uint32) << np.uint32(16)).view(np.float32)
+            for r in range(world)
+        )
+        for r in range(world):
+            # Bit-identical uint16 across all hosts, streams, and sync vs async
+            np.testing.assert_array_equal(ref1[r][si], ref1[0][si])
+            np.testing.assert_array_equal(striped4[r][si], ref1[0][si])
+            np.testing.assert_array_equal(async4[r][si], ref1[0][si])
+        got_fp32 = (striped4[0][si].astype(np.uint32) << np.uint32(16)).view(np.float32)
+        np.testing.assert_allclose(got_fp32, expected_fp32, rtol=2e-2, atol=2e-2)
+
