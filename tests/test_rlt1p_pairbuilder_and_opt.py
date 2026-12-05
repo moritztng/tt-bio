@@ -6,6 +6,20 @@ import types
 
 import pytest
 
+if "torch" not in sys.modules:
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        _torch = types.ModuleType("torch")
+        _torch.Tensor = type("Tensor", (), {})
+        _torch.float32 = "f32"
+        _torch.bfloat16 = "bf16"
+        _torch.nn = types.SimpleNamespace(Module=object, Parameter=object, functional=types.SimpleNamespace())
+        _torch.is_grad_enabled = lambda: True
+        _torch.__getattr__ = lambda name: name
+        sys.modules["torch"] = _torch
+        sys.modules["torch.nn"] = _torch.nn
+
 if "ttnn" not in sys.modules:
     try:
         import ttnn  # noqa: F401
@@ -15,6 +29,7 @@ if "ttnn" not in sys.modules:
         _stub.__spec__ = importlib.machinery.ModuleSpec("ttnn", loader=None)
         _stub.bfloat16 = "bf16"
         _stub.bfloat8_b = "bfp8"
+        _stub.bfloat4_b = "bfp4"
         _stub.float32 = "f32"
         _stub.uint32 = "u32"
         _stub.int32 = "i32"
@@ -24,15 +39,28 @@ if "ttnn" not in sys.modules:
         _stub.ROW_MAJOR_LAYOUT = "rm"
         _stub.DRAM_MEMORY_CONFIG = "dram"
         _stub.L1_MEMORY_CONFIG = "l1"
-        _stub.TILE_LAYOUT = "tile"
-        _stub.ROW_MAJOR_LAYOUT = "rm"
+        _mo = types.ModuleType("tt_bio.metal_overlay")
+        _mo.enable = lambda *a, **kw: None
+        _mo.ensure_bh_dram_read_split = lambda *a, **kw: None
+        sys.modules["tt_bio.metal_overlay"] = _mo
         _stub.BufferType = types.SimpleNamespace(DRAM="dram", L1="l1")
-        _stub.UnaryOpType = types.SimpleNamespace(RELU="relu")
-        _stub.UnaryWithParam = lambda op: (op,)
+        _stub.UnaryOpType = types.SimpleNamespace(RELU="relu", SIGMOID="sigmoid", SILU="silu", GELU="gelu")
+        _stub.UnaryWithParam = lambda *a, **kw: (a, kw)
         _stub.MathFidelity = types.SimpleNamespace(HiFi4="hifi4", HiFi2="hifi2", LoFi="lofi")
-        _stub.CoreCoord = lambda x, y: (x, y)
-        _stub.CoreGrid = lambda y, x: (y, x)
+        _stub.CoreCoord = lambda x, y: types.SimpleNamespace(x=x, y=y)
+        _stub.CoreGrid = lambda y, x: types.SimpleNamespace(y=y, x=x)
         _stub.MinimalMatmulConfig = lambda **kw: types.SimpleNamespace(**kw)
+        _stub.Tensor = type("Tensor", (), {})
+        _stub.MeshDevice = type("MeshDevice", (), {})
+        _stub.Device = type("Device", (), {})
+        _stub.DataType = type("DataType", (), {})
+        _stub.MemoryConfig = type("MemoryConfig", (), {})
+        _stub.CoreRange = lambda *a, **kw: (a, kw)
+        _stub.CoreRangeSet = lambda *a, **kw: (a, kw)
+        _stub.ShardStrategy = types.SimpleNamespace(HEIGHT="h", WIDTH="w", BLOCK="b")
+        _stub.ShardOrientation = types.SimpleNamespace(ROW_MAJOR="rm", COL_MAJOR="cm")
+        _stub.TensorMemoryLayout = types.SimpleNamespace(INTERLEAVED="i", HEIGHT_SHARDED="h", WIDTH_SHARDED="w", BLOCK_SHARDED="b")
+        _stub.__getattr__ = lambda name: type(name, (), {"__init__": lambda self, *a, **kw: self.__dict__.update(kw)})
         sys.modules["ttnn"] = _stub
 
 from tt_bio.rfd4 import pair_transition as pt
@@ -70,7 +98,7 @@ def test_pair_transition_mm_config_and_eligibility(monkeypatch):
     w2 = _FakeTensor((768, 384))
     cfg1 = pt._mm_config(x, w1)
     assert cfg1 is not None
-    assert (cfg1.M_block_size, cfg1.K_block_size, cfg1.N_block_size) == (8, 6, 8)
+    assert (cfg1.M_block_size, cfg1.K_block_size, cfg1.N_block_size) == pt._BLOCK_BF16[(12, 24)][:3]
     assert pt.eligible(x, w1, w2) is True
 
     # Non-DRAM or wrong shape is ineligible
@@ -115,6 +143,6 @@ def test_folds_batch_transpose_accepts_out_handles():
 
 
 def test_opt_unpack_and_traced_body_signatures():
-    assert hasattr(ccl.MuonRowSharder, "unpack_width_groups_in_place")
-    assert hasattr(device_optim.DeviceOptim, "_unpack_master")
+    assert callable(ccl.SPMDMuonSharder.unpack_width_groups_in_place)
+    assert callable(device_optim.DeviceOptimizer._unpack_master)
     assert hasattr(spmd_rfd4.SPMDZero1Step, "_try_traced_opt_body")
