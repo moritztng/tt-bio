@@ -1328,15 +1328,18 @@ class Trunk(Module):
         pair_full_groups = 0
         if ops.taping():
             gc = self.grad_checkpoint
-            if gc is None:
+            if isinstance(gc, str) and (gc.lower() == "pair" or gc.lower().startswith(("pair:", "pair_"))):
+                from . import trunk_ckpt as _tc
+                plan = _tc.parse_pair_ckpt_spec(
+                    gc, n_groups=n_groups, n_pu=len(self.pair_updates), micro_bs=int(s.shape[0]),
+                )
+                if plan is not None:
+                    return _tc.run_pass_pair_plan(self, s, z, cond, cn, masks, zb, plan)
+                pair_ckpt = True
+            elif gc is None:
                 ckpt_count = n_groups if int(s.shape[0]) > 1 else 0
             elif isinstance(gc, bool):
                 ckpt_count = n_groups if gc else 0
-            elif gc == "pair":
-                pair_ckpt = True
-            elif isinstance(gc, str) and gc.startswith("pair:"):
-                pair_ckpt = True
-                pair_full_groups = max(0, min(int(gc.split(":", 1)[1]), n_groups))
             else:
                 ckpt_count = max(0, min(int(gc), n_groups))
         if ckpt_count > 0 or pair_ckpt:
