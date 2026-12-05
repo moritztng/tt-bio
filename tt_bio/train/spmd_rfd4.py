@@ -460,6 +460,53 @@ class SPMDZero1Step:
         fn = getattr(t, "buffer_address", None)
         return int(fn()) if fn is not None else id(t)
 
+    def _read_gnorm_vectors(self, sh_sq, rem_sq):
+        """Read sharded-Muon and remaining per-param squared norms in ONE chip-0 D2H transfer.
+
+        Gathers the tiny ``[N_sh, 1, 1]`` axis-0 sharded norm vector across ``cluster_axis=0``
+        (Ethernet Ring/Linear), concatenates ``rem_sq`` if present, and executes a single
+        ``read_rep0`` instead of ``rm + 1`` sequential D2H transfers (100% bit-exact).
+        """
+        import ttnn
+        from .ccl import _safe_dealloc
+
+        rm, _cm = self.mshape
+        if (
+            rm > 1
+            and self.muon_sharder is not None
+            and hasattr(ttnn, "all_gather")
+            and hasattr(ttnn, "Topology")
+        ):
+            n_sh = int(sh_sq.shape[0])
+            topo0 = (
+                ttnn.Topology.Ring
+                if (rm == self.full_shape[0] and self.muon_sharder.ag_ring and not self.muon_sharder.force_linear)
+                else ttnn.Topology.Linear
+            )
+            sh4 = ttnn.reshape(sh_sq, [1, n_sh, 1, 1])
+            g0 = ttnn.all_gather(sh4, dim=0, cluster_axis=0, topology=topo0, num_links=1)
+            _safe_dealloc(sh4, keep=sh_sq)
+            g0f = ttnn.reshape(g0, [rm * n_sh, 1, 1])
+            _safe_dealloc(g0, keep=g0f)
+            if rem_sq is not None:
+                joined = ttnn.concat([g0f, rem_sq], dim=0)
+                vals = read_rep0(joined, self.device).float().numpy().reshape(-1)
+                ttnn.deallocate(joined)
+                ttnn.deallocate(g0f)
+                sh_arr = vals[:rm * n_sh].reshape(rm, n_sh)
+                return [sh_arr[r] for r in range(rm)], vals[rm * n_sh:]
+            vals = read_rep0(g0f, self.device).float().numpy().reshape(-1)
+            ttnn.deallocate(g0f)
+            sh_arr = vals.reshape(rm, n_sh)
+            return [sh_arr[r] for r in range(rm)], None
+
+        row_vecs = read_axis0_vectors(sh_sq, self.mshape, self.device)
+        rem_vals = (
+            read_rep0(rem_sq, self.device).float().numpy().reshape(-1)
+            if rem_sq is not None else None
+        )
+        return row_vecs, rem_vals
+
     def _try_traced_gnorm_and_pack(
         self,
         tracer,
@@ -1382,6 +1429,7 @@ class SPMDZero1Step:
             _clone_exact_f32,
             _concat_dim0_exact_f32,
             _safe_dealloc,
+            _slice_exact_f32,
             _sum_sq_last2_exact_f32,
             newton_schulz_device,
         )
@@ -1530,7 +1578,6 @@ class SPMDZero1Step:
                 # pure replicated (host_glue), and mixed buckets exactly.
                 packed_to_reduce = {}
                 pre_owned_keys = set()
-                mixed_raw_keys = []
                 rep_set = self.replicated_names
 
                 def _prep_buckets(buckets, prefix):
@@ -1550,12 +1597,30 @@ class SPMDZero1Step:
                             g_b, flags = opt._pack_grads(bk, rem_in, dis)
                             spec.append(("rep", bk, None, g_b, flags))
                         else:
-                            for nm in bk.names:
+                            # Pack all active non-replicated grads of this mixed bucket into ONE
+                            # tensor for CCL all-reduce instead of reducing ~80+ raw tensors
+                            # individually (100% bit-exact, ~5x fewer DeviceCCLReducer entries).
+                            s0, m, n_dim = bk.canon
+                            nr_pieces = []
+                            nr_owned = []
+                            nr_indices = []
+                            for i_nm, nm in enumerate(bk.names):
                                 if nm not in rep_set and nm not in dis and rem_in.get(nm) is not None:
-                                    rkey = f"__raw:{nm}"
-                                    packed_to_reduce[rkey] = rem_in[nm]
-                                    mixed_raw_keys.append(rkey)
-                            spec.append(("mix", bk, None, None, None))
+                                    g = rem_in[nm]
+                                    p = ttnn.reshape(g, (s0, m, n_dim))
+                                    nr_pieces.append(p)
+                                    nr_owned.append((p, g))
+                                    nr_indices.append(i_nm)
+                            if nr_pieces:
+                                g_nr = _concat_dim0_exact_f32(nr_pieces)
+                                for p, orig in nr_owned:
+                                    _safe_dealloc(p, keep=orig)
+                                mkey = f"__{prefix}_mix:{idx}"
+                                packed_to_reduce[mkey] = g_nr
+                                pre_owned_keys.add(mkey)
+                            else:
+                                mkey = None
+                            spec.append(("mix", bk, mkey, nr_indices, None))
                     return spec
 
                 raw_rem_muon = _prep_buckets(opt._muon_buckets, "m")
@@ -1566,24 +1631,76 @@ class SPMDZero1Step:
 
                 def _finish_buckets(spec):
                     out_list = []
-                    for mode, bk, key, g_b, flags in spec:
+                    for mode, bk, key, aux, flags in spec:
                         if mode == "pure":
                             out_list.append((bk, reduced_packed.get(key) if key is not None else None, flags))
                         elif mode == "rep":
-                            out_list.append((bk, g_b, flags))
+                            out_list.append((bk, aux, flags))
                         else:
-                            mix_grads = {
-                                nm: (rem_in.get(nm) if nm in rep_set else reduced_packed.get(f"__raw:{nm}"))
+                            nr_indices = aux
+                            nr_pos = {idx_i: k for k, idx_i in enumerate(nr_indices)}
+                            red_nr = reduced_packed.get(key) if key is not None else None
+                            fl_mix = [
+                                (nm not in dis) and (rem_in.get(nm) is not None)
                                 for nm in bk.names
-                            }
-                            g_mix, fl_mix = opt._pack_grads(bk, mix_grads, dis)
+                            ]
+                            if not any(fl_mix):
+                                if red_nr is not None:
+                                    _safe_dealloc(red_nr)
+                                out_list.append((bk, None, fl_mix))
+                                continue
+                            s0, m, n_dim = bk.canon
+                            pieces = []
+                            temp_views = []
+                            temp_slices = []
+                            z1 = None
+                            i_cur = 0
+                            n_bk = len(bk.names)
+                            n_nr = len(nr_indices)
+                            while i_cur < n_bk:
+                                if i_cur in nr_pos:
+                                    # Contiguous run of active non-replicated grads in red_nr.
+                                    k_start = nr_pos[i_cur]
+                                    run_len = 1
+                                    while (
+                                        (i_cur + run_len) in nr_pos
+                                        and nr_pos[i_cur + run_len] == k_start + run_len
+                                    ):
+                                        run_len += 1
+                                    if k_start == 0 and run_len == n_nr:
+                                        pieces.append(red_nr)
+                                    else:
+                                        sl = _slice_exact_f32(
+                                            red_nr,
+                                            [k_start * s0, 0, 0],
+                                            [(k_start + run_len) * s0, m, n_dim],
+                                        )
+                                        pieces.append(sl)
+                                        temp_slices.append(sl)
+                                    i_cur += run_len
+                                elif fl_mix[i_cur]:
+                                    g = rem_in[bk.names[i_cur]]
+                                    p = ttnn.reshape(g, (s0, m, n_dim))
+                                    pieces.append(p)
+                                    temp_views.append((p, g))
+                                    i_cur += 1
+                                else:
+                                    if z1 is None:
+                                        z1 = opt._bucket_zero1(bk)
+                                    pieces.append(z1)
+                                    i_cur += 1
+                            g_mix = _concat_dim0_exact_f32(pieces)
+                            for p, orig in temp_views:
+                                _safe_dealloc(p, keep=orig)
+                            for sl in temp_slices:
+                                _safe_dealloc(sl, keep=g_mix)
+                            if red_nr is not None:
+                                _safe_dealloc(red_nr, keep=g_mix)
                             out_list.append((bk, g_mix, fl_mix))
                     return out_list
 
                 packed_rem_muon = _finish_buckets(raw_rem_muon)
                 packed_adam = _finish_buckets(raw_adam)
-                for rkey in mixed_raw_keys:
-                    _safe_dealloc(reduced_packed.get(rkey), keep=packed_to_reduce.get(rkey))
                 prepacked_rem = (packed_rem_muon, packed_adam)
                 rem_grads = {}
         if profile_sync:
@@ -1618,11 +1735,7 @@ class SPMDZero1Step:
             )
             if traced_go is not None:
                 sh_sq_buf, rem_sq_buf, rem_meta = traced_go
-                row_vecs = read_axis0_vectors(sh_sq_buf, self.mshape, self.device)
-                rem_vals = (
-                    read_rep0(rem_sq_buf, self.device).float().numpy().reshape(-1)
-                    if rem_sq_buf is not None else None
-                )
+                row_vecs, rem_vals = self._read_gnorm_vectors(sh_sq_buf, rem_sq_buf)
             else:
                 sh_sq_slices = [_sum_sq_last2_exact_f32(grad_shards[slot.shape]) for slot in ordered_slots]
                 if len(sh_sq_slices) == 1:
@@ -1668,11 +1781,7 @@ class SPMDZero1Step:
             )
             if traced_gp is not None:
                 sh_sq_buf, packed_rem_muon, packed_adam, rem_sq_buf, rem_meta = traced_gp
-                row_vecs = read_axis0_vectors(sh_sq_buf, self.mshape, self.device)
-                rem_vals = (
-                    read_rep0(rem_sq_buf, self.device).float().numpy().reshape(-1)
-                    if rem_sq_buf is not None else None
-                )
+                row_vecs, rem_vals = self._read_gnorm_vectors(sh_sq_buf, rem_sq_buf)
                 for group_kind, packed in (("muon", packed_rem_muon), ("adam", packed_adam)):
                     for bk, g_b, _flags in packed:
                         if g_b is None:
