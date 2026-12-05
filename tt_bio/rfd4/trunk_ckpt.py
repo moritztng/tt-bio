@@ -748,7 +748,16 @@ def compact_trimul_tape(
         def _recomp_out_gate(_p=p_out, _xn=x_normed, _w=op_w, _b=op_b, _ckc=mm_ckc):
             _ensure_x_normed()
             with ops.suspend_tape(), ag._no_param_scan():
-                pv = T._trimul_out_proj(_xn.value, _w, _ckc, _b)
+                if T._TRIMUL_MM_OUT:
+                    pv = ttnn.experimental.minimal_matmul(
+                        _xn.value, _w, bias_tensor=_b,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG, dtype=_xn.value.dtype,
+                        compute_kernel_config=_ckc,
+                    )
+                else:
+                    pv = T._pair_proj_linear(
+                        _xn.value, _w, _ckc, _xn.value.dtype, l1_out=False, bias=_b,
+                    )
             _set_val(_p, pv)
 
         def _free_p_out(_p=p_out):
