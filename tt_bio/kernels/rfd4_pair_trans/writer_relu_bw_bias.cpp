@@ -30,6 +30,42 @@ FORCE_INLINE void zero_tail_rows(uint32_t base_addr, uint32_t num_cores, uint32_
         }
     }
 }
+FORCE_INLINE void fold_32_rows_exact_fp32(uint32_t tile_addr) {
+    volatile tt_l1_ptr float* p = reinterpret_cast<volatile tt_l1_ptr float*>(tile_addr);
+    float acc0[16], acc1[16];
+    for (uint32_t c = 0; c < 16; ++c) {
+        acc0[c] = p[c];
+        acc1[c] = p[256 + c];
+    }
+    for (uint32_t r = 1; r < 16; ++r) {
+        const uint32_t b0 = r * 16;
+        const uint32_t b1 = 256 + b0;
+        for (uint32_t c = 0; c < 16; ++c) {
+            acc0[c] += p[b0 + c];
+            acc1[c] += p[b1 + c];
+        }
+    }
+    for (uint32_t r = 0; r < 16; ++r) {
+        const uint32_t b2 = 512 + r * 16;
+        const uint32_t b3 = 768 + r * 16;
+        for (uint32_t c = 0; c < 16; ++c) {
+            acc0[c] += p[b2 + c];
+            acc1[c] += p[b3 + c];
+        }
+    }
+    for (uint32_t c = 0; c < 16; ++c) {
+        p[c] = acc0[c];
+        p[256 + c] = acc1[c];
+    }
+    volatile tt_l1_ptr uint32_t* pu = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile_addr);
+    for (uint32_t i = 16; i < 256; ++i) {
+        pu[i] = 0;
+        pu[256 + i] = 0;
+    }
+    for (uint32_t i = 512; i < 1024; ++i) {
+        pu[i] = 0;
+    }
+}
 }  // namespace
 
 void kernel_main() {
@@ -136,7 +172,9 @@ void kernel_main() {
                 const uint32_t j = core + slot * N_RED_CORES;
                 if (j < Wt) {
                     cb_wait_front(cb_red_out, 1);
-                    noc_async_write_page(j, sdb, get_read_ptr(cb_red_out));
+                    const uint32_t ptr = get_read_ptr(cb_red_out);
+                    fold_32_rows_exact_fp32(ptr);
+                    noc_async_write_page(j, sdb, ptr);
                     noc_async_writes_flushed();
                     cb_pop_front(cb_red_out, 1);
                 }
