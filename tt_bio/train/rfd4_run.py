@@ -1609,7 +1609,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 phase["prefetch_wait_s"] = _prefetch_wait_s
                 if pref is not None:
                     phase["prefetch_bg_s"] = pref.bg_s
-            want_penult = a.win_pre == "reuse" and step_depth > 1
+            skip_cand_k1 = (a.k == 1)
+            want_penult = (not skip_cand_k1) and (a.win_pre == "reuse" and step_depth > 1)
             pool = _get_spmd_pool()
             if a.phase_timing:
                 _te0 = time.time()
@@ -1617,24 +1618,25 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 with torch.no_grad():
                     if pref is not None and pref.static_encs is not None:
                         encs = pref.static_encs
-                        if pref.pair_cond_feats is not None and all(x is not None for x in pref.pair_cond_feats):
-                            pcf_all = torch.cat(pref.pair_cond_feats, dim=0)
-                            g_all, b_all = res_pair.modulation_from_cond_feats(pcf_all, mask_cand)
-                            for r_i, enc in enumerate(encs):
-                                enc.gamma = g_all[r_i * K:(r_i + 1) * K]
-                                enc.beta = b_all[r_i * K:(r_i + 1) * K]
-                        else:
-                            for r_i, enc in enumerate(encs):
-                                enc.gamma, enc.beta = res_pair.modulation(rank_bts[r_i])
+                        if not skip_cand_k1:
+                            if pref.pair_cond_feats is not None and all(x is not None for x in pref.pair_cond_feats):
+                                pcf_all = torch.cat(pref.pair_cond_feats, dim=0)
+                                g_all, b_all = res_pair.modulation_from_cond_feats(pcf_all, mask_cand)
+                                for r_i, enc in enumerate(encs):
+                                    enc.gamma = g_all[r_i * K:(r_i + 1) * K]
+                                    enc.beta = b_all[r_i * K:(r_i + 1) * K]
+                            else:
+                                for r_i, enc in enumerate(encs):
+                                    enc.gamma, enc.beta = res_pair.modulation(rank_bts[r_i])
                     else:
                         encs = list(pool.map(res_pair.encode_step, rank_bts))
                 ck = None
                 s0 = None
             else:
                 with torch.no_grad():
-                    ck = conds_for(stacked_bt, step_depth)
+                    ck = None if skip_cand_k1 else conds_for(stacked_bt, step_depth)
                     encs = list(pool.map(res_pair.encode_step, rank_bts))
-                    s0 = glue.init_repr_factory(stacked_bt) * stacked_bt["padding_mask"][..., None]
+                    s0 = None if skip_cand_k1 else (glue.init_repr_factory(stacked_bt) * stacked_bt["padding_mask"][..., None])
             if a.phase_timing:
                 phase["enc_s"] = round(time.time() - _te0, 5)
 
@@ -1771,55 +1773,51 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 return s0_t, zk0_t, ck_t
 
             pair_st = pref.pair_stacked if pref is not None else None
-            skip_cand_run = bool(a.k == 1 and not want_penult)
-            if skip_cand_run:
-                # K=1 has a single candidate per example (winner index is deterministically 0):
-                # skip the redundant full-depth untaped candidate trunk pass and candidate scoring.
+            if skip_cand_k1:
+                # K == 1: single candidate per chip, winner is always index 0.
+                # Skip the redundant untaped candidate trunk pass, candidate pair z norm/adaLN,
+                # and candidate head scoring; build only pair_cache (+ pre-final conds if depth > 1).
                 with ag.suspended(), cand_scope():
                     _, pair_cache = res_pair.candidates_spmd(
                         encs, trunk.pair_dtype(mk), pair_stacked=pair_st,
-                        build_z=False, allow_dedup=(mbs == 1),
+                        need_z=False, allow_dedup=(mbs == 1),
                     )
                     if a.phase_timing:
                         ttnn.synchronize_device(dev)
                         phase["cand_pair_s"] = round(time.time() - _tc0, 5)
                         _tp0 = time.time()
-                    ck_tt = []
-                    if use_dev_prep and a.win_pre == "suspend" and step_depth > 1:
-                        s0_tmp, ck_tt = cand_conds_and_s0_device(
+                    if use_dev_prep and step_depth > 1 and a.win_pre in ("suspend", "reuse"):
+                        _, ck_tt = cand_conds_and_s0_device(
                             glue, rank_bts, mk[0], step_depth, trunk.dtype, dev,
                             pool=pool, dev_masters=opt.master,
                             prefetched=pref, factory_split=factory_split,
+                            need_s0=False, skip_last_cond=True,
                         )
-                        ttnn.deallocate(s0_tmp)
                         if cond_reg is not None and cond_reg.has_target("cond"):
-                            seq_l = int(mask_cand.shape[1])
-                            cand_mask_all_ones = (mk[0] is None)
                             cond_ext_c = _cond_ext_full_for("cond")
                             all_global_unmasked = (
                                 all(ch.spec.kind == "global" for ch in cond_reg.channels_for("cond"))
-                                and cand_mask_all_ones
+                                and (mk[0] is None)
                             )
                             if all_global_unmasked:
                                 dc0 = cond_reg.delta_cond(stacked_bt, seq_len=None, mask=None, extracted=cond_ext_c)
                             else:
-                                dc0 = cond_reg.delta_cond(stacked_bt, seq_len=seq_l, mask=mask_cand, extracted=cond_ext_c)
+                                dc0 = cond_reg.delta_cond(stacked_bt, seq_len=int(mask_cand.shape[1]), mask=mask_cand, extracted=cond_ext_c)
                             dc0_dev = put_sharded(dc0, dev, dtype=trunk.dtype)
                             ck_new = []
-                            for _c in ck_tt[:-1]:
+                            for _c in ck_tt:
                                 _cn = ttnn.add(_c, dc0_dev)
                                 ttnn.deallocate(_c)
                                 ck_new.append(_cn)
-                            ttnn.deallocate(ck_tt[-1])
                             ttnn.deallocate(dc0_dev)
                             ck_tt = ck_new
-                        else:
-                            ttnn.deallocate(ck_tt[-1])
-                            ck_tt = ck_tt[:-1]
+                    else:
+                        ck_tt = []
                     if a.phase_timing:
                         ttnn.synchronize_device(dev)
                         phase["cand_prep_s"] = round(time.time() - _tp0, 5)
-                    _submit_next_prefetch()
+                        phase["cand_run_s"] = 0.0
+                        phase["cand_score_s"] = 0.0
                 win_indices = [0] * world
             elif cand_outside:
                 with ag.suspended(), cand_scope():
@@ -1913,12 +1911,19 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     win_keys = None
             else:
                 win_keys = None
-            if skip_cand_run:
+            if skip_cand_k1:
                 rank_bws = rank_bts
                 stacked_bw = stack_batches(rank_bws, keys=win_keys)
                 br = MeshBridge(dev, trunk.dtype)
                 m1 = mk
-                cp_in_sliced = ck_tt if (use_dev_prep and a.win_pre == "suspend" and step_depth > 1) else None
+                slice_pre_conds = bool(
+                    use_dev_prep
+                    and (a.win_pre == "suspend" or a.win_pre == "reuse")
+                    and step_depth > 1
+                )
+                cp_in_sliced = ck_tt if slice_pre_conds else None
+                if not slice_pre_conds:
+                    _dealloc_unique(ck_tt)
             else:
                 rank_bws, stacked_bw = gather_winner_batches(rank_bts, win_indices, keys=win_keys)
                 br = MeshBridge(dev, trunk.dtype)
@@ -2060,7 +2065,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         dz_win_dev, pair_cond_state = cached_pair
                         cand_cond_cache["pair"] = None
                         cond_dealloc.append(dz_win_dev)
-                        if spmd_tracer is not None or (a.win_pre == "suspend" and step_depth > 1):
+                        if spmd_tracer is not None or ((a.win_pre == "suspend" or (skip_cand_k1 and a.win_pre == "reuse")) and step_depth > 1):
                             z_in_cond_val = ttnn.add(z_in_pre.value, dz_win_dev)
                             cond_dealloc.append(z_in_cond_val)
                         if spmd_tracer is None:
@@ -2072,7 +2077,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             extracted=cond_ext_win,
                         )
                         cond_dealloc.append(dz_win_dev)
-                        if spmd_tracer is not None or (a.win_pre == "suspend" and step_depth > 1):
+                        if spmd_tracer is not None or ((a.win_pre == "suspend" or (skip_cand_k1 and a.win_pre == "reuse")) and step_depth > 1):
                             z_in_cond_val = ttnn.add(z_in_pre.value, dz_win_dev)
                             cond_dealloc.append(z_in_cond_val)
                         if spmd_tracer is None:
@@ -2081,7 +2086,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         dz_win = cond_reg.delta_pair(stacked_bw, mask=bw_mask, extracted=cond_ext_win)
                         dz_win_br = cond_br.up(dz_win, z_in_pre.value.dtype)
                         cond_dealloc.append(dz_win_br.value)
-                        if spmd_tracer is not None or (a.win_pre == "suspend" and step_depth > 1):
+                        if spmd_tracer is not None or ((a.win_pre == "suspend" or (skip_cand_k1 and a.win_pre == "reuse")) and step_depth > 1):
                             z_in_cond_val = ttnn.add(z_in_pre.value, dz_win_br.value)
                             cond_dealloc.append(z_in_cond_val)
                 for _ck in ("seq", "pair"):
@@ -2096,6 +2101,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
 
             prev = None
             keep = ()
+            if skip_cand_k1:
+                # Overlap step+1 host prefetch with the full pure-C++ device window
+                # (win_pre + win_trunk + heads + win_bwd + opt + refold).
+                _submit_next_prefetch()
             if a.phase_timing:
                 ttnn.synchronize_device(dev)
                 _tw0 = time.time()
@@ -2110,7 +2119,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     s_prev = bad
                 prev = (s_prev, z_prev)
                 keep = prev
-            elif a.win_pre == "suspend" and step_depth > 1:
+            elif (a.win_pre == "suspend" or (skip_cand_k1 and a.win_pre == "reuse")) and step_depth > 1:
                 with ag.suspended(), cand_scope():
                     sp_in = s_i_cond_val if use_dev_win else put_sharded(s_i.detach(), dev, dtype=ttnn.float32)
                     sp_in_owned = not use_dev_win
@@ -2937,7 +2946,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     loss = float((ttnn.to_torch(st.value).float().reshape(Cs.shape) * Cs).sum() / numel)
                 ag.backward([st], [seed_s])
             if acc_dev_grads is None:
-                ttnn.synchronize_device(dev)
+                if not real:
+                    ttnn.synchronize_device(dev)
                 t2 = time.time()
                 after_bwd = used()
             if a.grad_dump and a.brk:
