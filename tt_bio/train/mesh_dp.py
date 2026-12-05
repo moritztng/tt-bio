@@ -281,12 +281,68 @@ def put_replicated(tensor, device, *, dtype=None, layout=None, memory_config=Non
     return ttnn.from_torch(tensor.contiguous(), **kw)
 
 
+def _can_card_untilize(tt_tensor) -> bool:
+    """True when ``tt_tensor`` can safely run ``ttnn.to_layout(..., ROW_MAJOR_LAYOUT)`` on card."""
+    import ttnn
+
+    if not hasattr(ttnn, "to_layout") or getattr(tt_tensor, "layout", None) != ttnn.TILE_LAYOUT:
+        return False
+    sh = getattr(tt_tensor, "shape", None)
+    if sh is None or len(sh) < 2:
+        return False
+    n_elems = 1
+    for d in sh:
+        n_elems *= int(d)
+    if n_elems < 1024:
+        return False
+    dt = getattr(tt_tensor, "dtype", None)
+    last_dim = int(sh[-1])
+    if dt == ttnn.float32:
+        return last_dim >= 1
+    if dt == ttnn.bfloat16:
+        return (last_dim % 2) == 0
+    return False
+
+
+def _extract_host_shards(host_t, w: int):
+    """Extract and concatenate ``w`` per-chip host shards along dim 0 in parallel."""
+    import torch
+    import ttnn
+
+    shards = ttnn.get_device_tensors(host_t)
+    s0 = ttnn.to_torch(shards[0])
+    d0 = int(s0.shape[0])
+    want_shape = (w * d0,) + tuple(int(d) for d in s0.shape[1:])
+    out = torch.empty(want_shape, dtype=s0.dtype)
+    out[:d0].copy_(s0)
+
+    def _copy_shard(i: int) -> None:
+        out[i * d0:(i + 1) * d0].copy_(ttnn.to_torch(shards[i]))
+
+    list(_get_d2h_pool().map(_copy_shard, range(1, w)))
+    return out
+
+
 def read_sharded(tt_tensor, device=None):
-    """Read a per-rank sharded device tensor to host torch concatenated along ``dim=0``."""
+    """Read a per-rank sharded device tensor to host torch concatenated along ``dim=0``.
+
+    For multi-chip ``TILE_LAYOUT`` tensors with >= 1024 elements per chip, untilizes on-device
+    across all chips in parallel and bulk-DMAs via ``.cpu()`` instead of serial host CPU
+    software untilization.
+    """
     import ttnn
 
     dev = tt_tensor.device() if device is None else device
-    if mesh_world(dev) > 1:
+    w = mesh_world(dev)
+    if w > 1:
+        if _can_card_untilize(tt_tensor) and hasattr(tt_tensor, "cpu") and hasattr(ttnn, "get_device_tensors"):
+            tmp_rm = ttnn.to_layout(tt_tensor, ttnn.ROW_MAJOR_LAYOUT)
+            try:
+                host_t = tmp_rm.cpu()
+            finally:
+                if tmp_rm is not tt_tensor:
+                    ttnn.deallocate(tmp_rm)
+            return _extract_host_shards(host_t, w)
         return ttnn.to_torch(tt_tensor, mesh_composer=ttnn.ConcatMeshToTensor(dev, dim=0))
     return ttnn.to_torch(tt_tensor)
 
@@ -608,19 +664,43 @@ class MeshBridge:
         import torch
         import ttnn
 
-        host_leaves, host_grads = [], []
-        for h_t, d_t, is_rep in self.ups:
-            if d_t.grad is None:
-                continue
-            if is_rep and self.world > 1:
-                g_all = read_sharded(d_t.grad, self.device).float().reshape(self.world, *h_t.shape)
-                g_h = g_all.sum(dim=0).to(h_t.dtype)
-            else:
-                g_h = read_sharded(d_t.grad, self.device).float().reshape(h_t.shape).to(h_t.dtype)
-            ttnn.deallocate(d_t.grad)
+        active = [(h_t, d_t, is_rep) for h_t, d_t, is_rep in self.ups if d_t.grad is not None]
+        if not active:
+            self.ups.clear()
+            self.downs.clear()
+            return
+
+        # Pass 1 (async): enqueue on-device untilize for all active grads before any host sync.
+        prepared = []
+        can_batch_rm = self.world > 1 and hasattr(ttnn, "get_device_tensors")
+        for h_t, d_t, is_rep in active:
+            g_dev = d_t.grad
             d_t.grad = None
+            if can_batch_rm and _can_card_untilize(g_dev) and hasattr(g_dev, "cpu"):
+                rm = ttnn.to_layout(g_dev, ttnn.ROW_MAJOR_LAYOUT)
+                if rm is not g_dev:
+                    ttnn.deallocate(g_dev)
+                prepared.append((h_t, rm, is_rep, True))
+            else:
+                prepared.append((h_t, g_dev, is_rep, False))
+
+        # Pass 2: bulk DMA + parallel shard extraction.
+        host_leaves, host_grads = [], []
+        for h_t, src, is_rep, is_rm in prepared:
+            if is_rm:
+                host_t = src.cpu()
+                ttnn.deallocate(src)
+                g_raw = _extract_host_shards(host_t, self.world)
+            else:
+                g_raw = read_sharded(src, self.device)
+                ttnn.deallocate(src)
+            if is_rep and self.world > 1:
+                g_h = g_raw.float().reshape(self.world, *h_t.shape).sum(dim=0).to(h_t.dtype)
+            else:
+                g_h = g_raw.float().reshape(h_t.shape).to(h_t.dtype)
             host_leaves.append(h_t)
             host_grads.append(g_h)
+
         if host_leaves:
             torch.autograd.backward(host_leaves, host_grads)
         self.ups.clear()
@@ -740,6 +820,8 @@ class DevicePairCondState:
             n_rows *= d
         cfg = ag.precise_config()
 
+        # Pass 1 (async): enqueue all channel dW / db ops on-device without mid-loop host syncs.
+        pending = []
         for ch, x_dev, in_dim, in_even in self.saved_channels:
             g = g_masked
             g_owned = False
@@ -747,6 +829,7 @@ class DevicePairCondState:
                 g = ttnn.multiply(g_masked, float(ch.spec.scale))
                 g_owned = True
             g_2d = ttnn.reshape(g, [n_rows, out_dim])
+            dw_dev = None
             if ch.projector.weight.requires_grad:
                 x_2d = ttnn.reshape(x_dev, [n_rows, in_even])
                 x_cast = None
@@ -759,18 +842,32 @@ class DevicePairCondState:
                     dtype=ttnn.float32,
                     compute_kernel_config=cfg,
                 )
-                dw_all = read_sharded(dw_dev, self.dev).float().reshape(world, out_dim, in_even)
-                ttnn.deallocate(dw_dev)
                 if x_cast is not None:
                     ttnn.deallocate(x_cast)
                 ttnn.deallocate(x_2d)
+            db_dev = None
+            if ch.projector.bias is not None and ch.projector.bias.requires_grad:
+                db_dev = ag._sum_leading(g, [1, out_dim])
+            ttnn.deallocate(g_2d)
+            if g_owned:
+                ttnn.deallocate(g)
+            pending.append((ch, in_dim, in_even, dw_dev, db_dev))
+
+        if g_masked_owned:
+            ttnn.deallocate(g_masked)
+        self.deallocate()
+
+        # Pass 2: read back all channel grads and accumulate on host.
+        for ch, in_dim, in_even, dw_dev, db_dev in pending:
+            if dw_dev is not None:
+                dw_all = read_sharded(dw_dev, self.dev).float().reshape(world, out_dim, in_even)
+                ttnn.deallocate(dw_dev)
                 dw = dw_all.sum(dim=0)[:, :in_dim].to(ch.projector.weight.dtype)
                 if ch.projector.weight.grad is None:
                     ch.projector.weight.grad = dw
                 else:
                     ch.projector.weight.grad = ch.projector.weight.grad + dw
-            if ch.projector.bias is not None and ch.projector.bias.requires_grad:
-                db_dev = ag._sum_leading(g, [1, out_dim])
+            if db_dev is not None:
                 db_all = read_sharded(db_dev, self.dev).float().reshape(world, out_dim)
                 ttnn.deallocate(db_dev)
                 db = db_all.sum(dim=0).to(ch.projector.bias.dtype)
@@ -778,13 +875,6 @@ class DevicePairCondState:
                     ch.projector.bias.grad = db
                 else:
                     ch.projector.bias.grad = ch.projector.bias.grad + db
-            ttnn.deallocate(g_2d)
-            if g_owned:
-                ttnn.deallocate(g)
-
-        if g_masked_owned:
-            ttnn.deallocate(g_masked)
-        self.deallocate()
 
 
 def project_linear_conditioning_spmd(
