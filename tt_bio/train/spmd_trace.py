@@ -2956,9 +2956,11 @@ class SPMDMeshTracer:
             free_pb = lcf_pb
         if free_pb <= 0:
             return
-        chunk = 64 << 20
+        chunk = 32 << 20
         if mbs <= 4:
-            reserve_pb, cap_pb = 448 << 20, 2048 << 20
+            # Persistent optimizer/EMA buffers are pre-allocated before capture (_ensure_persistent_state),
+            # so 320 MiB/bank (2.56 GB) outside the hole is ample for trace slots and PairBuilder bwd.
+            reserve_pb, cap_pb = 320 << 20, 2112 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:
