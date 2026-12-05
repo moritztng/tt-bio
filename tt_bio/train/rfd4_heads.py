@@ -435,9 +435,9 @@ def device_winner_loss_spmd(
     from .mesh_dp import put_sharded, read_sharded, stack_batches
 
     w = RO.WEIGHTS if weights is None else weights
-    world = len(rank_bws)
     if stacked_bw is None:
         stacked_bw = stack_batches(rank_bws)
+    n_ex = int(stacked_bw["padding_mask"].shape[0])
     n_tok = int(stacked_bw["padding_mask"].shape[1])
     s_raw = getattr(s_taped, "value", s_taped)
     n_pad = int(s_raw.shape[1])
@@ -511,7 +511,7 @@ def device_winner_loss_spmd(
     )
 
     seeds_all: dict[str, np.ndarray] = {}
-    totals_non_ins = np.zeros(world, dtype=np.float64)
+    totals_non_ins = np.zeros(n_ex, dtype=np.float64)
     term_vals: dict[str, np.ndarray | None] = {}
     for name in RO.TERMS:
         wt = float(w.get(name, 0.0))
@@ -525,23 +525,23 @@ def device_winner_loss_spmd(
             sg = wt * g_arr
             seeds_all[gk] = sg if gk not in seeds_all else (seeds_all[gk] + sg)
 
-    ca_seeds = np.zeros((world, n_pad, 3), dtype=np.float32)
-    ll_seeds = np.zeros((world, n_pad, 32), dtype=np.float32)
+    ca_seeds = np.zeros((n_ex, n_pad, 3), dtype=np.float32)
+    ll_seeds = np.zeros((n_ex, n_pad, 32), dtype=np.float32)
     ca_seeds[:, :n_tok, :3] = seeds_all["v_bb_ca"].astype(np.float32)
     ll_seeds[:, :n_tok, :32] = seeds_all["v_local_latents"].astype(np.float32)
     seq_seeds = None
     have_seq_seed = False
     if seq_t is not None and "sequence_logits" in seeds_all:
-        seq_seeds = np.zeros((world, n_pad, 147), dtype=np.float32)
+        seq_seeds = np.zeros((n_ex, n_pad, 147), dtype=np.float32)
         seq_seeds[:, :n_tok, :147] = seeds_all["sequence_logits"].astype(np.float32)
         have_seq_seed = True
     elif seq_t is not None and (use_head_replay or want_head_cap):
-        seq_seeds = np.zeros((world, n_pad, 147), dtype=np.float32)
+        seq_seeds = np.zeros((n_ex, n_pad, 147), dtype=np.float32)
 
     per_rank_totals: list[float] = []
     per_rank_terms: list[dict] = []
     per_rank_refs: list[dict] = []
-    for r in range(world):
+    for r in range(n_ex):
         ins_val = float(ins_loss_np[r])
         per_rank_totals.append(float(totals_non_ins[r]) + ins_w * ins_val)
         terms_r = {
@@ -552,7 +552,7 @@ def device_winner_loss_spmd(
         per_rank_terms.append(terms_r)
         ref_r = {}
         if ref_terms_list is not None and r < len(ref_terms_list) and ref_terms_list[r] is not None:
-            w_r = int(win_indices[r]) if win_indices is not None else 0
+            w_r = int(win_indices[r]) if (win_indices is not None and r < len(win_indices)) else 0
             rt = ref_terms_list[r]
             ref_r = {k: float(rt[k][w_r]) for k in terms_r if k in rt and w_r < len(rt[k])}
         per_rank_refs.append(ref_r)
@@ -569,7 +569,7 @@ def device_winner_loss_spmd(
     if use_head_replay:
         d_ins_tt = (
             dz_ins if dz_ins is not None
-            else put_sharded(torch.zeros((world, n_pad, n_pad), dtype=torch.float32), dev,
+            else put_sharded(torch.zeros((n_ex, n_pad, n_pad), dtype=torch.float32), dev,
                              dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
         )
         ds_out, head_grads = head_tracer.replay_head_pair_bwd(head_key, d_ca_tt, d_ll_tt, d_seq_tt, d_ins_tt)
@@ -584,7 +584,7 @@ def device_winner_loss_spmd(
             head_grads_out[kh] = gh
             if head_skip_out is not None:
                 head_skip_out.add(kh)
-        mean_total = float(sum(per_rank_totals) / world)
+        mean_total = float(sum(per_rank_totals) / n_ex)
         return mean_total, per_rank_totals, per_rank_terms, per_rank_refs, ds_out
 
     outs_bwd = [ca_t, ll_t]
@@ -596,7 +596,7 @@ def device_winner_loss_spmd(
         outs_bwd.append(ins_t)
         seeds_bwd.append(dz_ins)
     elif want_head_cap:
-        dz_ins = put_sharded(torch.zeros((world, n_pad, n_pad), dtype=torch.float32), dev,
+        dz_ins = put_sharded(torch.zeros((n_ex, n_pad, n_pad), dtype=torch.float32), dev,
                              dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
         outs_bwd.append(ins_t)
         seeds_bwd.append(dz_ins)
@@ -647,7 +647,7 @@ def device_winner_loss_spmd(
         for sd in seeds_bwd:
             if sd is not None and sd.is_allocated():
                 ttnn.deallocate(sd)
-        mean_total = float(sum(per_rank_totals) / world)
+        mean_total = float(sum(per_rank_totals) / n_ex)
         return mean_total, per_rank_totals, per_rank_terms, per_rank_refs, ds_out
 
     for sd in seeds_bwd:
@@ -657,5 +657,5 @@ def device_winner_loss_spmd(
     if bridge is not None:
         bridge.backward_ups()
 
-    mean_total = float(sum(per_rank_totals) / world)
+    mean_total = float(sum(per_rank_totals) / n_ex)
     return mean_total, per_rank_totals, per_rank_terms, per_rank_refs
