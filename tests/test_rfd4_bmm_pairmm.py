@@ -1,0 +1,159 @@
+"""CPU unit tests for Wave 5 G5k (`rlt1p-bmm-and-pairmm`) optimizations.
+
+Covers:
+1. `pair_mm._BLOCK_TR` and `_BLOCK_TR_NARROW` (RFD4 TriMul/PairTransition/narrow pair-bias shapes).
+2. `mm_layout._dw_2d_config` (BH `(12, 32)` 8x6 `tr_m=False`, `bw=64` with 4x-in0 `transpose_a` CB budget,
+   `Kt >= 32` + `bfloat8_b` eligibility) and `_bmm_plan` (plan-less rank-4+ batched DRAM matmuls).
+3. `autograd._mmvjp_dx_narrow_ok`, `_MMVJP_DX_KT_NT`, and `bmm_program_config` `in0_block_w=2` for
+   `transpose_a=True` 8x8x8 TriMul dB.
+"""
+
+from __future__ import annotations
+
+import types
+import pytest
+
+import tt_bio.autograd as ag
+import tt_bio.mm_layout as ml
+import tt_bio.pair_mm as pm
+
+
+class _FakeMemCfg:
+    def __init__(self, buf_type, layout):
+        self.buffer_type = buf_type
+        self.memory_layout = layout
+
+
+class _FakeTensor:
+    def __init__(self, shape, dtype, layout, *, sharded=False, buf_type="DRAM", mem_layout="INTERLEAVED", dev=None):
+        self.shape = tuple(shape)
+        self.dtype = dtype
+        self.layout = layout
+        self._sharded = sharded
+        self._mc = _FakeMemCfg(buf_type, mem_layout)
+        self._dev = dev
+
+    def is_sharded(self):
+        return self._sharded
+
+    def memory_config(self):
+        return self._mc
+
+    def device(self):
+        return self._dev
+
+
+def _patch_ttnn(monkeypatch):
+    fake_ttnn = types.SimpleNamespace(
+        TILE_SIZE=32,
+        TILE_LAYOUT="TILE",
+        bfloat16="bf16",
+        bfloat8_b="bf8",
+        float32="fp32",
+        BufferType=types.SimpleNamespace(DRAM="DRAM", L1="L1"),
+        TensorMemoryLayout=types.SimpleNamespace(INTERLEAVED="INTERLEAVED"),
+        MinimalMatmulConfig=lambda **kw: types.SimpleNamespace(**kw),
+        MatmulMultiCoreReuseMultiCastProgramConfig=lambda **kw: types.SimpleNamespace(**kw),
+        MatmulMultiCoreReuseProgramConfig=lambda **kw: types.SimpleNamespace(**kw),
+    )
+    monkeypatch.setattr(pm, "ttnn", fake_ttnn)
+    monkeypatch.setattr(ml, "ttnn", fake_ttnn)
+    monkeypatch.setattr(ag, "ttnn", fake_ttnn)
+    return fake_ttnn
+
+
+def test_pair_mm_rfd4_shapes_and_narrow_bias(monkeypatch):
+    ft = _patch_ttnn(monkeypatch)
+    import tt_bio.tenstorrent as tt_mod
+    monkeypatch.setattr(tt_mod, "lever", lambda name: name in ("pair_mm", "pair_mm_tr"))
+    monkeypatch.setattr(tt_mod, "COMPUTE_GRID_MAIN", (12, 10))
+    monkeypatch.setattr(tt_mod, "_mm_core_coord", lambda x, y: (x, y))
+    monkeypatch.setattr(pm, "_wormhole", lambda: False)
+
+    # PairTransition & TriMul shapes
+    for (M, K, N), expected in [
+        ((4, 256, 256, 384), (8, 4, 4, 1, 4)),   # (12, 24)
+        ((4, 256, 256, 768), (8, 6, 2, 4, 1)),   # (24, 12)
+        ((4, 256, 256, 256), (8, 8, 2, 2, 2)),   # (8, 12)
+        ((1, 256, 256, 384), (8, 2, 2, 2, 2)),   # (12, 12)
+    ]:
+        N_out = {384: 768, 768: 384, 256: 384}[K] if M == 4 else 384
+        x = _FakeTensor((M, 256, 256, K), ft.bfloat16, ft.TILE_LAYOUT)
+        w = _FakeTensor((K, N_out), ft.bfloat16, ft.TILE_LAYOUT)
+        cfg = pm.config(x, w)
+        assert cfg is not None
+        assert (cfg.M_block_size, cfg.K_block_size, cfg.N_block_size, cfg.subblock_h, cfg.subblock_w) == expected
+
+    # Narrow tile-padded pair-bias projections: [4,256,256,384] @ [384,24] and [262144,24] @ [24,384]
+    x_pb = _FakeTensor((4, 256, 256, 384), ft.bfloat16, ft.TILE_LAYOUT)
+    w_pb = _FakeTensor((384, 24), ft.bfloat16, ft.TILE_LAYOUT)
+    cfg_pb = pm.config(x_pb, w_pb)
+    assert cfg_pb is not None
+    assert (cfg_pb.M_block_size, cfg_pb.K_block_size, cfg_pb.N_block_size) == (8, 12, 1)
+
+    x_dx = _FakeTensor((262144, 24), ft.bfloat16, ft.TILE_LAYOUT)
+    w_dx = _FakeTensor((384, 24), ft.bfloat16, ft.TILE_LAYOUT)
+    cfg_dx = pm.config(x_dx, w_dx, transpose_b=True)
+    assert cfg_dx is not None
+    assert (cfg_dx.M_block_size, cfg_dx.K_block_size, cfg_dx.N_block_size) == (4, 1, 4)
+
+    # On Wormhole, narrow tile-padded stays declined (pair_linear serves it)
+    monkeypatch.setattr(pm, "_wormhole", lambda: True)
+    assert pm.config(x_pb, w_pb) is None
+
+
+def test_mm_layout_dw_2d_config_and_bmm_plan(monkeypatch):
+    ft = _patch_ttnn(monkeypatch)
+    ml._dw_2d_config.cache_clear()
+
+    # TriMul in_proj dW (Mt=12, Nt=32, Kt=2048) on BH 12x10 -> 8x6 pm=2 pn=4 tr_m=False
+    cfg_in = ml._dw_2d_config(12, 32, 2048, 12, 10)
+    assert cfg_in.compute_with_storage_grid_size == (8, 6)
+    assert (cfg_in.per_core_M, cfg_in.per_core_N, cfg_in.in0_block_w, cfg_in.transpose_mcast) == (2, 4, 32, False)
+
+    # PairTransition fc1 dW (Mt=12, Nt=24, Kt=8192) on BH 12x10 -> bw=64 fits 4*1+2*3=10 tiles/K
+    cfg_fc1 = ml._dw_2d_config(12, 24, 8192, 12, 10)
+    assert cfg_fc1.in0_block_w == 64
+
+    # PairTransition fc2 dW (Mt=24, Nt=12, Kt=8192) on BH 12x10 -> pm=3, pn=1 -> bw=64 exceeds 1.35MB so bw=32
+    cfg_fc2 = ml._dw_2d_config(24, 12, 8192, 12, 10)
+    assert cfg_fc2.in0_block_w == 32
+
+    # DW_2D eligibility: Kt>=32 and same-dtype bfloat8_b allowed, mixed bf16/bf8 rejected
+    a_b8 = _FakeTensor((1024, 384), ft.bfloat8_b, ft.TILE_LAYOUT)
+    b_b8 = _FakeTensor((1024, 768), ft.bfloat8_b, ft.TILE_LAYOUT)
+    a_b16 = _FakeTensor((1024, 384), ft.bfloat16, ft.TILE_LAYOUT)
+    assert ml.dw_2d_eligible(a_b8, b_b8, dtype=ft.float32)
+    assert not ml.dw_2d_eligible(a_b8, _FakeTensor((1024, 768), ft.bfloat16, ft.TILE_LAYOUT), dtype=ft.float32)
+    assert ml.dw_2d_eligible(a_b16, _FakeTensor((1024, 768), ft.bfloat16, ft.TILE_LAYOUT), dtype=ft.float32)
+
+    # _bmm_plan attaches bmm_program_config to plan-less rank-4 batched DRAM matmuls
+    sentinel = object()
+    monkeypatch.setattr(ag, "bmm_program_config", lambda *a, **kw: sentinel)
+    qa = _FakeTensor((4, 12, 256, 256), ft.float32, ft.TILE_LAYOUT)
+    qb = _FakeTensor((4, 12, 256, 64), ft.float32, ft.TILE_LAYOUT)
+    out_kw = ml._bmm_plan(qa, qb, {"dtype": ft.float32})
+    assert out_kw["program_config"] is sentinel
+    # Leaves calls that already have program_config or core_grid untouched
+    assert ml._bmm_plan(qa, qb, {"core_grid": "existing"}).get("program_config") is None
+
+
+def test_autograd_mmvjp_narrow_and_bmm_ta_block_w(monkeypatch):
+    ft = _patch_ttnn(monkeypatch)
+
+    # Narrow-K dX eligibility
+    v = _FakeTensor((262144, 24), ft.bfloat16, ft.TILE_LAYOUT)
+    w = _FakeTensor((384, 24), ft.bfloat16, ft.TILE_LAYOUT)
+    assert ag._mmvjp_dx_narrow_ok(v, w, pre=False)
+    assert not ag._mmvjp_dx_narrow_ok(_FakeTensor((1024, 24), ft.bfloat16, ft.TILE_LAYOUT), w, pre=False)
+
+    # bmm_program_config picks in0_block_w=2 for TriMul dB (ta=True, 8x8x8 tiles) and 8 for forward
+    fake_dev = types.SimpleNamespace(compute_with_storage_grid_size=lambda: (12, 10))
+    monkeypatch.setattr(ag, "_l1_bank", lambda dev: 1_461_760)
+    monkeypatch.setattr(ag._mm_generic, "tile_bytes", lambda d: 2048)
+    a = _FakeTensor((4, 256, 256, 256), ft.bfloat16, ft.TILE_LAYOUT, dev=fake_dev)
+    b = _FakeTensor((4, 256, 256, 256), ft.bfloat16, ft.TILE_LAYOUT, dev=fake_dev)
+    cfg_fwd = ag.bmm_program_config(a, b, False, False)
+    cfg_db = ag.bmm_program_config(a, b, True, False)
+    assert cfg_fwd.in0_block_w == 8
+    assert cfg_db.in0_block_w == 2
