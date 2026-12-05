@@ -262,11 +262,11 @@ def _norm_adaln_on_card(x, lnw_tt, gamma_tt, beta_tt, e1: float, e2: float, c: i
                         *, return_saved: bool = False):
     """Run PairReprBuilder's RMSNorm -> ln_out -> AdaLN RMSNorm -> gamma/beta strictly on card."""
     x2 = ttnn.multiply(x, x)
-    mx2 = _exact_fp32_row_mean(x2, c, cfg)
+    mx2 = ag._row_mean(x2, cfg, c)
     ttnn.deallocate(x2)
     s1 = ttnn.add(mx2, e1)
     ttnn.deallocate(mx2)
-    r1 = _rsqrt_exact_f32(s1)
+    r1 = ttnn.rsqrt(s1, fast_and_approximate_mode=False)
     ttnn.deallocate(s1)
     n1 = ttnn.multiply(x, r1)
     if not return_saved:
@@ -275,11 +275,11 @@ def _norm_adaln_on_card(x, lnw_tt, gamma_tt, beta_tt, e1: float, e2: float, c: i
     if not return_saved:
         ttnn.deallocate(n1)
     a2 = ttnn.multiply(a, a)
-    ma2 = _exact_fp32_row_mean(a2, c, cfg)
+    ma2 = ag._row_mean(a2, cfg, c)
     ttnn.deallocate(a2)
     s2 = ttnn.add(ma2, e2)
     ttnn.deallocate(ma2)
-    r2 = _rsqrt_exact_f32(s2)
+    r2 = ttnn.rsqrt(s2, fast_and_approximate_mode=False)
     ttnn.deallocate(s2)
     bb = ttnn.multiply(a, r2)
     ttnn.deallocate(a)
@@ -426,28 +426,50 @@ class ResidentPairBuilder:
             t[torch.arange(d), torch.arange(d)] = 1.0
             self._tbl_large_oh.append(_up_tbl(t))
 
-        self._tbl_small_oh = []
-        for _fc, cols, moff in self.small_oh:
-            d = len(cols)
-            t = torch.zeros(d + 1, self.misc_w, dtype=torch.bfloat16)
-            t[torch.arange(d), moff + torch.arange(d)] = 1.0
-            self._tbl_small_oh.append(_up_tbl(t))
-
         n_bin = len(self._scalar_bin_slots)
         n_tern = 3 if self._scalar_tern_slot is not None else 1
         n_states = (1 << n_bin) * n_tern
         assert n_states <= 4096, f"Too many packed scalar states: {n_states}"
-        tbl_s = torch.zeros(n_states, self.misc_w, dtype=torch.bfloat16)
+        tbl_s_base = torch.zeros(n_states, self.misc_w, dtype=torch.bfloat16)
         tern_vals = (0.0, 1.0, -1.0)
         for st in range(n_states):
             bmask = st & ((1 << n_bin) - 1)
             for bi, slot in enumerate(self._scalar_bin_slots):
                 if (bmask >> bi) & 1:
-                    tbl_s[st, slot] = 1.0
+                    tbl_s_base[st, slot] = 1.0
             if self._scalar_tern_slot is not None:
                 tv = st >> n_bin
-                tbl_s[st, self._scalar_tern_slot] = tern_vals[tv]
-        self._tbl_scalar = _up_tbl(tbl_s)
+                tbl_s_base[st, self._scalar_tern_slot] = tern_vals[tv]
+
+        n_so_prod = 1
+        for _fc, cols, _moff in self.small_oh:
+            n_so_prod *= (len(cols) + 1)
+
+        self._fuse_small_oh = bool(self.small_oh and n_states * n_so_prod <= 16384)
+        self._n_scalar_states = n_states
+        self._tbl_small_oh = []
+        if self._fuse_small_oh:
+            # Fuse small one-hot features (e.g. BondOrder, 6 states) with scalar states into
+            # one combined lookup table to eliminate a full [world, N*N] uint32 PCIe upload,
+            # one ttnn.embedding, and one ttnn.add per step.
+            tbl_fused = tbl_s_base.repeat(n_so_prod, 1)
+            stride = n_states
+            for _fc, cols, moff in self.small_oh:
+                d = len(cols)
+                rad = d + 1
+                rows = torch.arange(n_states * n_so_prod)
+                so_val = (rows // stride) % rad
+                valid = so_val < d
+                tbl_fused[rows[valid], moff + so_val[valid]] = 1.0
+                stride *= rad
+            self._tbl_scalar = _up_tbl(tbl_fused)
+        else:
+            for _fc, cols, moff in self.small_oh:
+                d = len(cols)
+                t = torch.zeros(d + 1, self.misc_w, dtype=torch.bfloat16)
+                t[torch.arange(d), moff + torch.arange(d)] = 1.0
+                self._tbl_small_oh.append(_up_tbl(t))
+            self._tbl_scalar = _up_tbl(tbl_s_base)
         self._n_bin = n_bin
         self._bins_grid = torch.linspace(
             self.step_creator.min_dist, self.step_creator.max_dist, self.step_dim - 1
@@ -573,13 +595,17 @@ class ResidentPairBuilder:
                 else:
                     compact_ok = False
 
+            small_oh_idxs = []
             for fc, cols, _moff in self.small_oh:
                 idx_t = _direct_onehot_idx(fc, len(cols))
                 if idx_t is None:
                     f = _eval_fc(fc)
                     idx_t = _fast_onehot_idx(f, len(cols))
                 if idx_t is not None:
-                    idx_oh.append(("small", idx_t))
+                    if self._fuse_small_oh:
+                        small_oh_idxs.append((idx_t, len(cols) + 1))
+                    else:
+                        idx_oh.append(("small", idx_t))
                 else:
                     compact_ok = False
 
@@ -607,6 +633,11 @@ class ResidentPairBuilder:
                         else:
                             idx_s = idx_s + ((ch > 0.5).to(torch.int32) << bit_i)
                         bit_i += 1
+            if self._fuse_small_oh and compact_ok:
+                stride = self._n_scalar_states
+                for idx_t, rad in small_oh_idxs:
+                    idx_s = idx_s + idx_t.reshape(b_c, n, n) * stride
+                    stride *= rad
 
             fallback_const = None
             if not compact_ok:
@@ -638,7 +669,7 @@ class ResidentPairBuilder:
         return enc
 
     def _pack_weights_on_card(self):
-        """Pack current ``linear_out.weight`` [c, k_orig] into exact 3-part bf16 weights on card."""
+        """Pack current ``linear_out.weight`` [c, k_orig] into 2-part bf16 weights on card (~15-bit mantissa)."""
         w_host = self.builder.init_repr_factory.linear_out.weight.detach().float()
         w_pack = torch.zeros(self.c, self.k_pack, dtype=torch.float32)
         w_pack[:, self._pack_cols] = w_host[:, self._orig_cols]
@@ -655,8 +686,13 @@ class ResidentPairBuilder:
                 return tl
             return ttnn.from_torch(pc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device)
 
-        ws_parts = tuple(_up_bf16_rep(p) for p in split_bf16(w_pack[:, :self.step_w].contiguous()))
-        wc_parts = tuple(_up_bf16_rep(p) for p in split_bf16(w_pack[:, self.step_w:].contiguous()))
+        def _split2(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            hi = w.to(torch.bfloat16)
+            lo = (w - hi.float()).to(torch.bfloat16)
+            return hi, lo
+
+        ws_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, :self.step_w].contiguous()))
+        wc_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, self.step_w:].contiguous()))
         return ws_parts, wc_parts
 
     def _mm_f_wt(self, F_bf16, w_parts, cfg):
@@ -1065,6 +1101,134 @@ class ResidentPairBuilder:
                 ttnn.deallocate(bl)
         return f_c  # [1, b_c * n*n, const_w] bf16 TILE per chip
 
+    def _build_f_const_and_step_spmd(
+        self,
+        encs: list[EncodedPair],
+        dedup_all: bool,
+        *,
+        pair_stacked: dict | None,
+        bins_stacked: torch.Tensor,
+    ):
+        """Upload all const + step uint32 index tensors in ONE ``put_sharded`` call and embed on card."""
+        from .device_optim import _safe_dealloc
+        from .mesh_dp import put_sharded
+
+        if any(e.fallback_const is not None for e in encs):
+            f_c = self._build_f_const_spmd(encs, dedup_all, pair_stacked=pair_stacked)
+            bins_tt = put_sharded(bins_stacked, self.device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            f_s = ttnn.embedding(
+                bins_tt, self._tbl_step, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.deallocate(bins_tt)
+            return f_c, f_s
+
+        k, n = encs[0].k, encs[0].n
+        b_c = 1 if dedup_all else k
+        nn2 = n * n
+
+        def _expand_b(t: torch.Tensor, e_dedup: bool) -> torch.Tensor:
+            if (not dedup_all) and e_dedup:
+                return t.expand(k, *t.shape[1:]).contiguous()
+            return t
+
+        host_parts: list[torch.Tensor] = []
+        tags: list[tuple[str, int]] = []
+        li, si = 0, 0
+        if pair_stacked is not None:
+            for kind, stacked in pair_stacked["onehot"]:
+                host_parts.append(stacked)
+                if kind == "large":
+                    tags.append(("large", li))
+                    li += 1
+                else:
+                    tags.append(("small", si))
+                    si += 1
+            if self.misc_w > 0 and pair_stacked["scalar"] is not None:
+                host_parts.append(pair_stacked["scalar"])
+                tags.append(("scalar", 0))
+        else:
+            for idx_pos, (kind, _) in enumerate(encs[0].idx_onehot):
+                idx_list = [_expand_b(e.idx_onehot[idx_pos][1], e.dedup) for e in encs]
+                host_parts.append(torch.cat([t.reshape(1, b_c * nn2) for t in idx_list], dim=0))
+                if kind == "large":
+                    tags.append(("large", li))
+                    li += 1
+                else:
+                    tags.append(("small", si))
+                    si += 1
+            if self.misc_w > 0:
+                sc_list = [_expand_b(e.idx_scalar, e.dedup) for e in encs]
+                host_parts.append(torch.cat([t.reshape(1, b_c * nn2) for t in sc_list], dim=0))
+                tags.append(("scalar", 0))
+
+        host_parts.append(bins_stacked)
+        tags.append(("step", 0))
+
+        # Pack all uint32 index tensors into [world, total_rows, n] so each ROW_MAJOR row
+        # is only n*4 bytes (1 KB at n=256) and ttnn.slice never overflows L1 even at large micro-bs.
+        world = int(bins_stacked.shape[0])
+        packed_host = torch.cat(
+            [p.reshape(world, -1, n) for p in host_parts], dim=1,
+        ).contiguous()
+        packed_tt = put_sharded(packed_host, self.device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+        blocks = []
+        misc_acc = None
+        f_step_k = None
+        row_off = 0
+        for part, (kind, tidx) in zip(host_parts, tags):
+            w = int(part.shape[1])
+            r = w // n
+            sl3 = ttnn.slice(packed_tt, [0, row_off, 0], [1, row_off + r, n])
+            row_off += r
+            sl2 = ttnn.reshape(sl3, (r, n))
+            if kind == "large":
+                tbl = self._tbl_large_oh[tidx]
+                e_t = ttnn.embedding(sl2, tbl, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                e_flat = ttnn.reshape(e_t, (1, w, int(e_t.shape[-1])))
+                _safe_dealloc(e_t, keep=e_flat)
+                blocks.append(e_flat)
+            elif kind == "small":
+                tbl = self._tbl_small_oh[tidx]
+                e_t = ttnn.embedding(sl2, tbl, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                if misc_acc is None:
+                    misc_acc = e_t
+                else:
+                    nxt = ttnn.add(misc_acc, e_t)
+                    ttnn.deallocate(misc_acc)
+                    ttnn.deallocate(e_t)
+                    misc_acc = nxt
+            elif kind == "scalar":
+                es = ttnn.embedding(sl2, self._tbl_scalar, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                if misc_acc is None:
+                    misc_acc = es
+                else:
+                    nxt = ttnn.add(misc_acc, es)
+                    ttnn.deallocate(misc_acc)
+                    ttnn.deallocate(es)
+                    misc_acc = nxt
+                misc_flat = ttnn.reshape(misc_acc, (1, w, int(misc_acc.shape[-1])))
+                _safe_dealloc(misc_acc, keep=misc_flat)
+                blocks.append(misc_flat)
+                misc_acc = None
+            else:
+                fs = ttnn.embedding(
+                    sl2, self._tbl_step, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                f_step_k = ttnn.reshape(fs, (1, w, int(fs.shape[-1])))
+                _safe_dealloc(fs, keep=f_step_k)
+            _safe_dealloc(sl2, keep=sl3)
+            ttnn.deallocate(sl3)
+        ttnn.deallocate(packed_tt)
+
+        if len(blocks) == 1:
+            f_c = blocks[0]
+        else:
+            f_c = ttnn.concat(blocks, dim=-1)
+            for bl in blocks:
+                ttnn.deallocate(bl)
+        return f_c, f_step_k
+
     def candidates_spmd(
         self,
         encs: list[EncodedPair],
@@ -1091,22 +1255,20 @@ class ResidentPairBuilder:
             nn2 = n * n
 
             ws_parts, wc_parts = self._pack_weights_on_card()
-            F_const = self._build_f_const_spmd(encs, dedup_all, pair_stacked=(pair_stacked if allow_dedup else None))
+            if pair_stacked is not None:
+                bins_stacked = pair_stacked["bins"]
+            else:
+                bins_stacked = torch.cat([e.bins_step.reshape(1, k * nn2) for e in encs], dim=0).contiguous()
+            F_const, F_step_k = self._build_f_const_and_step_spmd(
+                encs, dedup_all,
+                pair_stacked=(pair_stacked if allow_dedup else None),
+                bins_stacked=bins_stacked,
+            )
             C_flat = self._mm_f_wt(F_const, wc_parts, cfg)
             for t in wc_parts:
                 ttnn.deallocate(t)
             C = ttnn.reshape(C_flat, (b_c, n, n, c))
             _safe_dealloc(C_flat, keep=C)
-
-            if pair_stacked is not None:
-                bins_stacked = pair_stacked["bins"]
-            else:
-                bins_stacked = torch.cat([e.bins_step.reshape(1, k * nn2) for e in encs], dim=0).contiguous()
-            bins_tt = put_sharded(bins_stacked, self.device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-            F_step_k = ttnn.embedding(
-                bins_tt, self._tbl_step, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            ttnn.deallocate(bins_tt)
 
             if not need_z:
                 cache = _PairStepCache(k, n, dedup_all, C, F_const, F_step_k, ws_parts)
