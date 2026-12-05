@@ -237,8 +237,15 @@ def _dev_key(dev):
     return ("dev", int(did())) if callable(did) else ("id", id(dev))
 
 
+def _exact_fp32_active() -> bool:
+    if ttnn is None:
+        return False
+    fn = getattr(getattr(ttnn, "transformer", None), "scaled_dot_product_attention", None)
+    return getattr(fn, "__module__", "").startswith("tt_bio.train.exact_fp32")
+
+
 def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None) -> bool:
-    if not ATTN_FUSED:
+    if not ATTN_FUSED or _exact_fp32_active():
         return False
     parsed = _parse_shape(q, k, v, bias, n_heads)
     if parsed is None:
@@ -261,7 +268,7 @@ def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None) -> bool:
 
 
 def eligible_bw(q, k, v, bias, do=None, *, n_heads: int) -> bool:
-    if not ATTN_FUSED:
+    if not ATTN_FUSED or _exact_fp32_active():
         return False
     parsed = _parse_shape(q, k, v, bias, n_heads)
     if parsed is None:

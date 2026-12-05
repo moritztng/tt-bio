@@ -682,6 +682,14 @@ class SPMDZero1Step:
         import ttnn
         from .device_optim import _clone_exact_f32, newton_schulz_device
         from .mesh_dp import mesh_world
+        from ..rfd4.opt_fused import (
+            adamw_ema_eligible,
+            adamw_ema_fused,
+            muon_ema_eligible,
+            muon_ema_fused,
+            muon_momentum_eligible,
+            muon_momentum_fused,
+        )
 
         # Pack dynamic per-step scalars into ONE [S, 1, 1] replicated fp32 TILE tensor.
         # Layout: [clip_muon, decay_muon, clip_adam, inv_bc1, inv_bc2, lr_adam, decay_adam_only,
@@ -801,6 +809,7 @@ class SPMDZero1Step:
         om1, om2 = float(1.0 - b1), float(1.0 - b2)
         wd_adam = float(opt.weight_decay)
         eps_adam = float(opt.eps)
+        ema_decay_f = float(opt.ema.decay) if has_ema else 0.999
         ema_w = float(1.0 - opt.ema.decay) if has_ema else 0.0
 
         def _body(staged: Sequence[object]) -> None:
@@ -829,33 +838,43 @@ class SPMDZero1Step:
                 m_prev = self.sh_mom[shp]
                 w_prev = self.sh_master[shp]
 
-                g_eff = ttnn.multiply(g_sh, clip_m_t)
-                diff = ttnn.subtract(g_eff, m_prev)
-                scaled = ttnn.multiply(diff, one_minus_mu)
-                ttnn.deallocate(diff)
-                if m_pair is None:
-                    ttnn.add(m_prev, scaled, output_tensor=m_prev)
-                    ttnn.deallocate(scaled)
+                if m_pair is None and muon_momentum_eligible(g_sh, m_prev, scalars=sc_vec):
+                    u_b = muon_momentum_fused(
+                        g_sh,
+                        m_prev,
+                        momentum=float(mu.momentum),
+                        nesterov=bool(mu.nesterov),
+                        scalars=sc_vec,
+                        clip_idx=0,
+                    )
                 else:
-                    buf_cand = ttnn.add(m_prev, scaled)
-                    ttnn.deallocate(scaled)
-                    ma, mi = m_pair
-                    p1 = ttnn.multiply(buf_cand, ma)
-                    p2 = ttnn.multiply(m_prev, mi)
-                    ttnn.deallocate(buf_cand)
-                    ttnn.add(p1, p2, output_tensor=m_prev)
-                    ttnn.deallocate(p1)
-                    ttnn.deallocate(p2)
+                    g_eff = ttnn.multiply(g_sh, clip_m_t)
+                    diff = ttnn.subtract(g_eff, m_prev)
+                    scaled = ttnn.multiply(diff, one_minus_mu)
+                    ttnn.deallocate(diff)
+                    if m_pair is None:
+                        ttnn.add(m_prev, scaled, output_tensor=m_prev)
+                        ttnn.deallocate(scaled)
+                    else:
+                        buf_cand = ttnn.add(m_prev, scaled)
+                        ttnn.deallocate(scaled)
+                        ma, mi = m_pair
+                        p1 = ttnn.multiply(buf_cand, ma)
+                        p2 = ttnn.multiply(m_prev, mi)
+                        ttnn.deallocate(buf_cand)
+                        ttnn.add(p1, p2, output_tensor=m_prev)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
 
-                if mu.nesterov:
-                    d2 = ttnn.subtract(m_prev, g_eff)
-                    s2 = ttnn.multiply(d2, one_minus_mu)
-                    ttnn.deallocate(d2)
-                    u_b = ttnn.subtract(m_prev, s2)
-                    ttnn.deallocate(s2)
-                else:
-                    u_b = _clone_exact_f32(m_prev)
-                ttnn.deallocate(g_eff)
+                    if mu.nesterov:
+                        d2 = ttnn.subtract(m_prev, g_eff)
+                        s2 = ttnn.multiply(d2, one_minus_mu)
+                        ttnn.deallocate(d2)
+                        u_b = ttnn.subtract(m_prev, s2)
+                        ttnn.deallocate(s2)
+                    else:
+                        u_b = _clone_exact_f32(m_prev)
+                    ttnn.deallocate(g_eff)
 
                 o_b = newton_schulz_device(
                     u_b,
@@ -866,33 +885,45 @@ class SPMDZero1Step:
                 )
                 ttnn.deallocate(u_b)
 
-                step_sc_t = _sc(ratio_idx[float(mu.ratio(shp))])
-                t2 = ttnn.multiply(o_b, step_sc_t)
-                ttnn.deallocate(o_b)
-                t1 = ttnn.multiply(w_prev, decay_m_t)
-                if m_pair is None:
-                    ttnn.add(t1, t2, output_tensor=w_prev)
-                    ttnn.deallocate(t1)
-                    ttnn.deallocate(t2)
+                r_idx = ratio_idx[float(mu.ratio(shp))]
+                e_prev = self.sh_ema[shp] if has_ema else None
+                if m_pair is None and muon_ema_eligible(w_prev, o_b, ema=e_prev, scalars=sc_vec):
+                    muon_ema_fused(
+                        w_prev,
+                        o_b,
+                        ema=e_prev,
+                        ema_decay=ema_decay_f,
+                        scalars=sc_vec,
+                        scalar_indices=(1, r_idx),
+                    )
+                    ttnn.deallocate(o_b)
                 else:
-                    w_cand = ttnn.add(t1, t2)
-                    ttnn.deallocate(t1)
-                    ttnn.deallocate(t2)
-                    ma, mi = m_pair
-                    p1 = ttnn.multiply(w_cand, ma)
-                    p2 = ttnn.multiply(w_prev, mi)
-                    ttnn.deallocate(w_cand)
-                    ttnn.add(p1, p2, output_tensor=w_prev)
-                    ttnn.deallocate(p1)
-                    ttnn.deallocate(p2)
+                    step_sc_t = _sc(r_idx)
+                    t2 = ttnn.multiply(o_b, step_sc_t)
+                    ttnn.deallocate(o_b)
+                    t1 = ttnn.multiply(w_prev, decay_m_t)
+                    if m_pair is None:
+                        ttnn.add(t1, t2, output_tensor=w_prev)
+                        ttnn.deallocate(t1)
+                        ttnn.deallocate(t2)
+                    else:
+                        w_cand = ttnn.add(t1, t2)
+                        ttnn.deallocate(t1)
+                        ttnn.deallocate(t2)
+                        ma, mi = m_pair
+                        p1 = ttnn.multiply(w_cand, ma)
+                        p2 = ttnn.multiply(w_prev, mi)
+                        ttnn.deallocate(w_cand)
+                        ttnn.add(p1, p2, output_tensor=w_prev)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
 
-                if has_ema:
-                    e_prev = self.sh_ema[shp]
-                    ediff = ttnn.subtract(w_prev, e_prev)
-                    esc = ttnn.multiply(ediff, ema_w)
-                    ttnn.deallocate(ediff)
-                    ttnn.add(e_prev, esc, output_tensor=e_prev)
-                    ttnn.deallocate(esc)
+                    if has_ema:
+                        ediff = ttnn.subtract(w_prev, e_prev)
+                        esc = ttnn.multiply(ediff, ema_w)
+                        ttnn.deallocate(ediff)
+                        ttnn.add(e_prev, esc, output_tensor=e_prev)
+                        ttnn.deallocate(esc)
 
             # 2. Remaining unsharded Muon buckets (in-place).
             for bk, g_pos, fl_t, m_pair in rem_muon_spec:
@@ -901,33 +932,43 @@ class SPMDZero1Step:
                 g_b = staged[g_pos]
                 all_active = all(fl_t)
 
-                g_eff = ttnn.multiply(g_b, clip_m_t)
-                diff = ttnn.subtract(g_eff, bk.state1_b)
-                scaled = ttnn.multiply(diff, one_minus_mu)
-                ttnn.deallocate(diff)
-                if all_active:
-                    ttnn.add(bk.state1_b, scaled, output_tensor=bk.state1_b)
-                    ttnn.deallocate(scaled)
+                if all_active and muon_momentum_eligible(g_b, bk.state1_b, scalars=sc_vec):
+                    u_b = muon_momentum_fused(
+                        g_b,
+                        bk.state1_b,
+                        momentum=float(mu.momentum),
+                        nesterov=bool(mu.nesterov),
+                        scalars=sc_vec,
+                        clip_idx=0,
+                    )
                 else:
-                    buf_cand = ttnn.add(bk.state1_b, scaled)
-                    ttnn.deallocate(scaled)
-                    ma, mi = m_pair
-                    p1 = ttnn.multiply(buf_cand, ma)
-                    p2 = ttnn.multiply(bk.state1_b, mi)
-                    ttnn.deallocate(buf_cand)
-                    ttnn.add(p1, p2, output_tensor=bk.state1_b)
-                    ttnn.deallocate(p1)
-                    ttnn.deallocate(p2)
+                    g_eff = ttnn.multiply(g_b, clip_m_t)
+                    diff = ttnn.subtract(g_eff, bk.state1_b)
+                    scaled = ttnn.multiply(diff, one_minus_mu)
+                    ttnn.deallocate(diff)
+                    if all_active:
+                        ttnn.add(bk.state1_b, scaled, output_tensor=bk.state1_b)
+                        ttnn.deallocate(scaled)
+                    else:
+                        buf_cand = ttnn.add(bk.state1_b, scaled)
+                        ttnn.deallocate(scaled)
+                        ma, mi = m_pair
+                        p1 = ttnn.multiply(buf_cand, ma)
+                        p2 = ttnn.multiply(bk.state1_b, mi)
+                        ttnn.deallocate(buf_cand)
+                        ttnn.add(p1, p2, output_tensor=bk.state1_b)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
 
-                if mu.nesterov:
-                    d2 = ttnn.subtract(bk.state1_b, g_eff)
-                    s2 = ttnn.multiply(d2, one_minus_mu)
-                    ttnn.deallocate(d2)
-                    u_b = ttnn.subtract(bk.state1_b, s2)
-                    ttnn.deallocate(s2)
-                else:
-                    u_b = _clone_exact_f32(bk.state1_b)
-                ttnn.deallocate(g_eff)
+                    if mu.nesterov:
+                        d2 = ttnn.subtract(bk.state1_b, g_eff)
+                        s2 = ttnn.multiply(d2, one_minus_mu)
+                        ttnn.deallocate(d2)
+                        u_b = ttnn.subtract(bk.state1_b, s2)
+                        ttnn.deallocate(s2)
+                    else:
+                        u_b = _clone_exact_f32(bk.state1_b)
+                    ttnn.deallocate(g_eff)
 
                 o_b = newton_schulz_device(
                     u_b,
@@ -938,25 +979,36 @@ class SPMDZero1Step:
                 )
                 ttnn.deallocate(u_b)
 
-                step_sc_t = _sc(ratio_idx[float(mu.ratio(bk.shape))])
-                t1 = ttnn.multiply(bk.master_b, decay_m_t)
-                t2 = ttnn.multiply(o_b, step_sc_t)
-                ttnn.deallocate(o_b)
-                if all_active:
-                    ttnn.add(t1, t2, output_tensor=bk.master_b)
-                    ttnn.deallocate(t1)
-                    ttnn.deallocate(t2)
+                r_idx = ratio_idx[float(mu.ratio(bk.shape))]
+                if all_active and muon_ema_eligible(bk.master_b, o_b, ema=None, scalars=sc_vec):
+                    muon_ema_fused(
+                        bk.master_b,
+                        o_b,
+                        ema=None,
+                        scalars=sc_vec,
+                        scalar_indices=(1, r_idx),
+                    )
+                    ttnn.deallocate(o_b)
                 else:
-                    cand = ttnn.add(t1, t2)
-                    ttnn.deallocate(t1)
-                    ttnn.deallocate(t2)
-                    ma, mi = m_pair
-                    p1 = ttnn.multiply(cand, ma)
-                    p2 = ttnn.multiply(bk.master_b, mi)
-                    ttnn.deallocate(cand)
-                    ttnn.add(p1, p2, output_tensor=bk.master_b)
-                    ttnn.deallocate(p1)
-                    ttnn.deallocate(p2)
+                    step_sc_t = _sc(r_idx)
+                    t1 = ttnn.multiply(bk.master_b, decay_m_t)
+                    t2 = ttnn.multiply(o_b, step_sc_t)
+                    ttnn.deallocate(o_b)
+                    if all_active:
+                        ttnn.add(t1, t2, output_tensor=bk.master_b)
+                        ttnn.deallocate(t1)
+                        ttnn.deallocate(t2)
+                    else:
+                        cand = ttnn.add(t1, t2)
+                        ttnn.deallocate(t1)
+                        ttnn.deallocate(t2)
+                        ma, mi = m_pair
+                        p1 = ttnn.multiply(cand, ma)
+                        p2 = ttnn.multiply(bk.master_b, mi)
+                        ttnn.deallocate(cand)
+                        ttnn.add(p1, p2, output_tensor=bk.master_b)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
 
                 opt._unpack_master(bk, in_place=True)
 
@@ -968,36 +1020,76 @@ class SPMDZero1Step:
                 if g_pos < 0 and not has_s1 and wd_adam == 0.0:
                     continue
 
+                if (
+                    g_pos >= 0
+                    and all_enabled
+                    and has_s1
+                    and adamw_ema_eligible(
+                        bk.master_b, staged[g_pos], bk.state1_b, bk.state2_b,
+                        ema=None, scalars=sc_vec,
+                    )
+                ):
+                    adamw_ema_fused(
+                        bk.master_b,
+                        staged[g_pos],
+                        bk.state1_b,
+                        bk.state2_b,
+                        ema=None,
+                        beta1=b1,
+                        beta2=b2,
+                        eps=eps_adam,
+                        wd=wd_adam,
+                        scalars=sc_vec,
+                        scalar_indices=(2, 3, 4, 5),
+                    )
+                    opt._unpack_master(bk, in_place=True)
+                    continue
+
                 if g_pos < 0:
                     if has_s1:
-                        m_cand = ttnn.multiply(bk.state1_b, b1)
-                        v_cand = ttnn.multiply(bk.state2_b, b2)
-                    else:
-                        m_cand = v_cand = None
+                        if all_enabled:
+                            ttnn.multiply(bk.state1_b, b1, output_tensor=bk.state1_b)
+                            ttnn.multiply(bk.state2_b, b2, output_tensor=bk.state2_b)
+                        else:
+                            m_cand = ttnn.multiply(bk.state1_b, b1)
+                            v_cand = ttnn.multiply(bk.state2_b, b2)
+                            ma, mi = m_pair
+                            m1 = ttnn.multiply(m_cand, ma)
+                            m2 = ttnn.multiply(bk.state1_b, mi)
+                            v1 = ttnn.multiply(v_cand, ma)
+                            v2 = ttnn.multiply(bk.state2_b, mi)
+                            ttnn.deallocate(m_cand)
+                            ttnn.deallocate(v_cand)
+                            ttnn.add(m1, m2, output_tensor=bk.state1_b)
+                            ttnn.add(v1, v2, output_tensor=bk.state2_b)
+                            ttnn.deallocate(m1)
+                            ttnn.deallocate(m2)
+                            ttnn.deallocate(v1)
+                            ttnn.deallocate(v2)
                 else:
                     g_b = staged[g_pos]
                     g_eff = ttnn.multiply(g_b, clip_a_t)
                     g2 = ttnn.square(g_eff)
                     mb = ttnn.multiply(bk.state1_b, b1)
                     mg = ttnn.multiply(g_eff, om1)
-                    m_cand = ttnn.add(mb, mg)
-                    ttnn.deallocate(mb)
-                    ttnn.deallocate(mg)
                     vb = ttnn.multiply(bk.state2_b, b2)
                     vg = ttnn.multiply(g2, om2)
-                    v_cand = ttnn.add(vb, vg)
-                    ttnn.deallocate(vb)
-                    ttnn.deallocate(vg)
                     ttnn.deallocate(g2)
                     ttnn.deallocate(g_eff)
-
-                if m_cand is not None:
                     if all_enabled:
-                        ttnn.copy(m_cand, bk.state1_b)
-                        ttnn.copy(v_cand, bk.state2_b)
-                        ttnn.deallocate(m_cand)
-                        ttnn.deallocate(v_cand)
+                        ttnn.add(mb, mg, output_tensor=bk.state1_b)
+                        ttnn.add(vb, vg, output_tensor=bk.state2_b)
+                        ttnn.deallocate(mb)
+                        ttnn.deallocate(mg)
+                        ttnn.deallocate(vb)
+                        ttnn.deallocate(vg)
                     else:
+                        m_cand = ttnn.add(mb, mg)
+                        v_cand = ttnn.add(vb, vg)
+                        ttnn.deallocate(mb)
+                        ttnn.deallocate(mg)
+                        ttnn.deallocate(vb)
+                        ttnn.deallocate(vg)
                         ma, mi = m_pair
                         m1 = ttnn.multiply(m_cand, ma)
                         m2 = ttnn.multiply(bk.state1_b, mi)
@@ -1005,19 +1097,25 @@ class SPMDZero1Step:
                         v2 = ttnn.multiply(bk.state2_b, mi)
                         ttnn.deallocate(m_cand)
                         ttnn.deallocate(v_cand)
-                        m_new = ttnn.add(m1, m2)
-                        v_new = ttnn.add(v1, v2)
+                        ttnn.add(m1, m2, output_tensor=bk.state1_b)
+                        ttnn.add(v1, v2, output_tensor=bk.state2_b)
                         ttnn.deallocate(m1)
                         ttnn.deallocate(m2)
                         ttnn.deallocate(v1)
                         ttnn.deallocate(v2)
-                        ttnn.copy(m_new, bk.state1_b)
-                        ttnn.copy(v_new, bk.state2_b)
-                        ttnn.deallocate(m_new)
-                        ttnn.deallocate(v_new)
 
                 if not has_s1:
-                    cand = ttnn.multiply(bk.master_b, decay_a_only_t)
+                    if all_enabled:
+                        ttnn.multiply(bk.master_b, decay_a_only_t, output_tensor=bk.master_b)
+                    else:
+                        cand = ttnn.multiply(bk.master_b, decay_a_only_t)
+                        ma, mi = m_pair
+                        p1 = ttnn.multiply(cand, ma)
+                        p2 = ttnn.multiply(bk.master_b, mi)
+                        ttnn.deallocate(cand)
+                        ttnn.add(p1, p2, output_tensor=bk.master_b)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
                 else:
                     m_hat = ttnn.multiply(bk.state1_b, inv_bc1_t)
                     v_hat = ttnn.multiply(bk.state2_b, inv_bc2_t)
@@ -1036,22 +1134,19 @@ class SPMDZero1Step:
                         ratio = comb
                     upd = ttnn.multiply(ratio, lr_a_t)
                     ttnn.deallocate(ratio)
-                    cand = ttnn.subtract(bk.master_b, upd)
-                    ttnn.deallocate(upd)
-
-                if all_enabled:
-                    ttnn.copy(cand, bk.master_b)
-                    ttnn.deallocate(cand)
-                else:
-                    ma, mi = m_pair
-                    p1 = ttnn.multiply(cand, ma)
-                    p2 = ttnn.multiply(bk.master_b, mi)
-                    ttnn.deallocate(cand)
-                    w_new = ttnn.add(p1, p2)
-                    ttnn.deallocate(p1)
-                    ttnn.deallocate(p2)
-                    ttnn.copy(w_new, bk.master_b)
-                    ttnn.deallocate(w_new)
+                    if all_enabled:
+                        ttnn.subtract(bk.master_b, upd, output_tensor=bk.master_b)
+                        ttnn.deallocate(upd)
+                    else:
+                        cand = ttnn.subtract(bk.master_b, upd)
+                        ttnn.deallocate(upd)
+                        ma, mi = m_pair
+                        p1 = ttnn.multiply(cand, ma)
+                        p2 = ttnn.multiply(bk.master_b, mi)
+                        ttnn.deallocate(cand)
+                        ttnn.add(p1, p2, output_tensor=bk.master_b)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
 
                 opt._unpack_master(bk, in_place=True)
 

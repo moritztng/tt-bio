@@ -2785,9 +2785,15 @@ def relu(x: Tensor) -> Tensor:
             # through DRAM; the GTZ as the multiply's operand activation is one program,
             # bit-identical, 1.015 -> 0.598 ms at the pair transition's [1,288,288,512]
             # (`perf/bcw_callcut/out/relu_op.json`).
-            if RELU_BW_GATED:
+            if RELU_BW_GATED and box[0].dtype != ttnn.bfloat8_b:
                 x.add_grad(ttnn.multiply(g, box[0],
                                          input_tensor_b_activations=[ttnn.UnaryOpType.GTZ]))
+            elif box[0].dtype == ttnn.bfloat8_b:
+                # ttnn.multiply(..., input_tensor_b_activations=[GTZ]) silently corrupts
+                # bfloat8_b operand B (cos=0.507 vs fp64 on BH); explicit gtz is exact.
+                mask = ttnn.gtz(box[0])
+                x.add_grad(ttnn.multiply(g, mask))
+                ttnn.deallocate(mask)
             else:
                 x.add_grad(ttnn.relu_bw(g, box[0])[0])
         return bw

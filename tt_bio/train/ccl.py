@@ -1540,13 +1540,34 @@ class SPMDMuonSharder:
                     r = i // slot.k_shard
                     j = i % slot.k_shard
                     off = r * wg.row_block_h + slot.slot_off + j * slot.m
-                    sl = ttnn.slice(full, [0, 0, off, 0], [1, 1, off + slot.m, wg.cols])
-                    m2d = ttnn.reshape(sl, [slot.m, wg.cols])
-                    _safe_dealloc(sl, keep=m2d)
                     old_m = masters[nm]
-                    if m2d is not old_m:
-                        ttnn.copy(m2d, old_m)
-                        _safe_dealloc(m2d, keep=old_m)
+                    wrote_direct = False
+                    if (
+                        old_m.dtype == full.dtype
+                        and old_m.memory_config() == full.memory_config()
+                        and slot.m % 32 == 0
+                        and wg.cols % 32 == 0
+                        and tuple(int(d) for d in old_m.shape) == (slot.m, wg.cols)
+                        and tuple(int(d) for d in old_m.padded_shape) == (slot.m, wg.cols)
+                    ):
+                        old_v = ttnn.reshape(old_m, [1, 1, slot.m, wg.cols])
+                        try:
+                            same_buf = (old_v is old_m) or (old_v.buffer_address() == old_m.buffer_address())
+                        except Exception:
+                            same_buf = False
+                        if same_buf:
+                            ttnn.slice(full, [0, 0, off, 0], [1, 1, off + slot.m, wg.cols], output_tensor=old_v)
+                            _safe_dealloc(old_v, keep=old_m)
+                            wrote_direct = True
+                        else:
+                            _safe_dealloc(old_v, keep=old_m)
+                    if not wrote_direct:
+                        sl = ttnn.slice(full, [0, 0, off, 0], [1, 1, off + slot.m, wg.cols])
+                        m2d = ttnn.reshape(sl, [slot.m, wg.cols])
+                        _safe_dealloc(sl, keep=m2d)
+                        if m2d is not old_m:
+                            ttnn.copy(m2d, old_m)
+                            _safe_dealloc(m2d, keep=old_m)
 
     def all_gather_masters(
         self,

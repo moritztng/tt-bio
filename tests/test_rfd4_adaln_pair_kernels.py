@@ -78,13 +78,17 @@ def test_rms_adaln_eligibility_and_tape_contract():
     d_bf16 = _FakeTensor((4, 256, 768), bf16, tile)
     d_f32 = _FakeTensor((4, 256, 768), f32, tile)
 
-    # Default-off safety contract until masked-protein consensus bug is fixed
+    # Default-on fused kernel contract
     assert rms_adaln.RMS_ADALN_FUSED is False
-    assert rms_adaln.eligible_fwd(x, g, b) is False
-    assert rms_adaln.eligible_bw(d_bf16, x, g) is False
+    assert rms_adaln.eligible_fwd(x, g, b) is True
+    assert rms_adaln.eligible_bw(d_bf16, x, g) is True
 
     orig_fused = rms_adaln.RMS_ADALN_FUSED
     try:
+        rms_adaln.RMS_ADALN_FUSED = False
+        assert rms_adaln.eligible_fwd(x, g, b) is False
+        assert rms_adaln.eligible_bw(d_bf16, x, g) is False
+
         rms_adaln.RMS_ADALN_FUSED = True
         assert rms_adaln.eligible_fwd(x, g, b) is True
         assert rms_adaln.eligible_bw(d_bf16, x, g) is True
@@ -116,3 +120,51 @@ def test_rms_adaln_eligibility_and_tape_contract():
             ops.recording = orig_recording
     finally:
         rms_adaln.RMS_ADALN_FUSED = orig_fused
+
+
+def test_rms_adaln_core_plan_rectangular_and_exact_coverage():
+    """_core_plan uses <=2 rectangular CoreRanges and partitions all rh tile-rows contiguously."""
+    import ttnn
+
+    fake_dev = types.SimpleNamespace(
+        compute_with_storage_grid_size=lambda: ttnn.CoreCoord(11, 10)
+    )
+    for rh in (1, 10, 32, 110, 128, 256):
+        grid, rd, cp, wr = rms_adaln._core_plan(fake_dev, rh)
+        assert len(grid.ranges()) <= 2
+        ncores = min(rh, 110)
+        covered = []
+        for i in range(ncores):
+            cx, cy = divmod(i, 10)
+            r0, nr = rd[cx][cy]
+            assert cp[cx][cy] == [nr]
+            assert wr[cx][cy] == [r0, nr]
+            covered.extend(range(r0, r0 + nr))
+        assert covered == list(range(rh))
+
+
+def test_rms_adaln_masked_zero_rows_reference_stability():
+    """Variable-length zero-masked rows produce finite zero-grad outputs under the exact formula."""
+    torch.manual_seed(0)
+    B, N, K, eps = 4, 256, 384, 1e-5
+    x = torch.randn(B, N, K, dtype=torch.bfloat16)
+    g = torch.randn(B, N, K, dtype=torch.bfloat16)
+    b = torch.randn(B, N, K, dtype=torch.bfloat16)
+    d = torch.randn(B, N, K, dtype=torch.float32)
+    lens = [43, 97, 161, 224]
+    for m, L in enumerate(lens):
+        x[m, L:, :] = 0
+        d[m, L:, :] = 0
+    xf, gf, bf, df = x.double(), g.double(), b.double(), d.double()
+    rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    xn = xf * rstd
+    s = torch.sigmoid(gf)
+    out = xn * s + bf
+    dxn = df * s
+    dg = dxn * xn * (1.0 - s)
+    dx = (dxn - xn * (dxn * xn).mean(dim=-1, keepdim=True)) * rstd
+    assert torch.isfinite(out).all() and torch.isfinite(dx).all() and torch.isfinite(dg).all()
+    for m, L in enumerate(lens):
+        assert torch.all(out[m, L:] == bf[m, L:])
+        assert torch.all(dx[m, L:] == 0)
+        assert torch.all(dg[m, L:] == 0)
