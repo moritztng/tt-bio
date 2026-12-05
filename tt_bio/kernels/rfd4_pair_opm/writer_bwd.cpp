@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // rfd4_pair_opm backward Stage 1 writer:
-// - Streams dz tiles (cb_dz=16) sequentially to DRAM (when WRITE_DZ=1).
+// - Streams bank-staggered dz tiles (cb_dz=16) to canonical DRAM pages (when WRITE_DZ=1).
 // - On last row of core (r == nrows - 1), streams NT*KT fp32 partial dpi tiles (cb_dpi_final=17)
-//   to dpi_part[cid * ROW_TILES + t] (when DO_PI=1).
-// - At end of each row i, extracts row 0 of the KT column-reduced fp32 tiles (cb_dpj_out=18) into
-//   one contiguous C*4-byte fp32 ROW_MAJOR page (cb_dpj_stage=30) and writes it to dpj_rm[b*N + i] (when DO_PJ=1).
+//   to canonical dpi_part[cid * ROW_TILES + jt*KT + ct] (when DO_PI=1).
+// - At end of each row i, extracts row 0 of the KT column-reduced fp32 tiles (cb_dpj_out=18,
+//   stored in ct_shift-rotated order) into canonical C*4-byte fp32 ROW_MAJOR stage buffer
+//   (cb_dpj_stage=30) and writes dpj_rm[b*N + i] (when DO_PJ=1).
 // Common runtime args: [dz_addr, dpi_part_addr, dpj_rm_addr].
-// Per-core runtime args: [b, row0, nrows, cid].
+// Per-core runtime args: [b, row0, nrows, cid, jt_shift, ct_shift].
 #ifndef WRITE_DZ
 #define WRITE_DZ 1
 #endif
@@ -50,13 +51,15 @@ void kernel_main() {
     const uint32_t dpj_ts = get_tile_size(cb_dpj_out);
     cb_reserve_back(cb_dpj_stage, 1);
     const uint32_t stage_addr = get_write_ptr(cb_dpj_stage);
-    volatile tt_l1_ptr uint32_t* stage = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage_addr);
+    uint32_t* stage = reinterpret_cast<uint32_t*>(stage_addr);
 #endif
 
     const uint32_t b = get_arg_val<uint32_t>(0);
     const uint32_t row0 = get_arg_val<uint32_t>(1);
     const uint32_t nrows = get_arg_val<uint32_t>(2);
     const uint32_t cid = get_arg_val<uint32_t>(3);
+    const uint32_t jt_shift = get_arg_val<uint32_t>(4);
+    const uint32_t ct_shift = get_arg_val<uint32_t>(5);
 
     for (uint32_t r = 0; r < nrows; ++r) {
         const uint32_t i = row0 + r;
@@ -66,54 +69,77 @@ void kernel_main() {
 #if WRITE_DZ || DO_PI
         const uint32_t dz_base = bi * ROW_TILES;
         const uint32_t dpi_base = cid * ROW_TILES;
-        for (uint32_t t0 = 0; t0 < ROW_TILES; t0 += GRAN) {
+        uint32_t jt = jt_shift;
+        for (uint32_t jt_step = 0; jt_step < NT; ++jt_step) {
+            const uint32_t jt_off = jt * KT;
+            uint32_t ct = ct_shift;
+            for (uint32_t ct0 = 0; ct0 < KT; ct0 += GRAN) {
 #if WRITE_DZ
-            cb_wait_front(cb_dz, GRAN);
-            uint32_t rdz = get_read_ptr(cb_dz);
-            for (uint32_t k = 0; k < GRAN; ++k, rdz += dz_s) {
-                noc_async_write_page(dz_base + t0 + k, sdz, rdz);
-            }
+                cb_wait_front(cb_dz, GRAN);
+                uint32_t rdz = get_read_ptr(cb_dz);
 #endif
 #if DO_PI
-            if (last_row) {
-                cb_wait_front(cb_dpi_final, GRAN);
-                uint32_t rdpi = get_read_ptr(cb_dpi_final);
-                for (uint32_t k = 0; k < GRAN; ++k, rdpi += dpi_s) {
-                    noc_async_write_page(dpi_base + t0 + k, sdpi, rdpi);
+                uint32_t rdpi = 0;
+                if (last_row) {
+                    cb_wait_front(cb_dpi_final, GRAN);
+                    rdpi = get_read_ptr(cb_dpi_final);
                 }
-            }
 #endif
+                for (uint32_t k = 0; k < GRAN; ++k) {
+                    const uint32_t t = jt_off + ct;
 #if WRITE_DZ
-            noc_async_writes_flushed();
-            cb_pop_front(cb_dz, GRAN);
-#else
-            if (last_row) {
-                noc_async_writes_flushed();
-            }
+                    noc_async_write_page(dz_base + t, sdz, rdz);
+                    rdz += dz_s;
 #endif
 #if DO_PI
-            if (last_row) {
-                cb_pop_front(cb_dpi_final, GRAN);
-            }
+                    if (last_row) {
+                        noc_async_write_page(dpi_base + t, sdpi, rdpi);
+                        rdpi += dpi_s;
+                    }
 #endif
+                    if (++ct == KT) {
+                        ct = 0;
+                    }
+                }
+#if WRITE_DZ
+                noc_async_writes_flushed();
+                cb_pop_front(cb_dz, GRAN);
+#else
+                if (last_row) {
+                    noc_async_writes_flushed();
+                }
+#endif
+#if DO_PI
+                if (last_row) {
+                    cb_pop_front(cb_dpi_final, GRAN);
+                }
+#endif
+            }
+            if (++jt == NT) {
+                jt = 0;
+            }
         }
 #endif
 
 #if DO_PJ
         cb_wait_front(cb_dpj_out, KT);
         const uint32_t base_dpj = get_read_ptr(cb_dpj_out);
-        // Ensure previous row's staging page has flushed out of L1 before overwriting stage[].
         noc_async_writes_flushed();
-        for (uint32_t ct = 0; ct < KT; ++ct) {
+        uint32_t ct = ct_shift;
+        for (uint32_t ct_step = 0; ct_step < KT; ++ct_step) {
             // fp32 32x32 tile: face 0 row 0 at word offset 0..15, face 1 row 0 at word offset 256..271.
-            volatile tt_l1_ptr uint32_t* tptr =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base_dpj + ct * dpj_ts);
-            const uint32_t out_off = ct * 32;
+            const uint32_t* tptr = reinterpret_cast<const uint32_t*>(base_dpj + ct_step * dpj_ts);
+            uint32_t* out_p = stage + ct * 32;
+#pragma GCC unroll 8
             for (uint32_t q = 0; q < 16; ++q) {
-                stage[out_off + q] = tptr[q];
-                stage[out_off + 16 + q] = tptr[256 + q];
+                out_p[q] = tptr[q];
+                out_p[16 + q] = tptr[256 + q];
+            }
+            if (++ct == KT) {
+                ct = 0;
             }
         }
+        asm volatile("" ::: "memory");
         noc_async_write_page(bi, sdpj, stage_addr);
         noc_async_writes_flushed();
         cb_pop_front(cb_dpj_out, KT);

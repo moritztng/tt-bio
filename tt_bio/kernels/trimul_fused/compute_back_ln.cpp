@@ -84,10 +84,10 @@ void kernel_main() {
 
     for (uint32_t r = 0; r < num_rows; ++r) {
         cb_wait_front(cb_in, Ct);
+        cb_reserve_back(cb_x, Ct);
         reconfig_data_format_srca(cb_in);
         pack_reconfig_data_format(cb_x);
         transpose_wh_init_short(cb_in);
-        cb_reserve_back(cb_x, Ct);
         for (uint32_t i = 0; i < Ct; i += CH4) {
             tile_regs_acquire();
             for (uint32_t k = 0; k < CH4; ++k) transpose_wh_tile(cb_in, i + k, k);
@@ -96,8 +96,8 @@ void kernel_main() {
             for (uint32_t k = 0; k < CH4; ++k) pack_tile(k, cb_x);
             tile_regs_release();
         }
-        cb_push_back(cb_x, Ct);
         cb_pop_front(cb_in, Ct);
+        cb_push_back(cb_x, Ct);
 
         row_mean(cb_x, cb_mean, false);
         cb_wait_front(cb_mean, 1);

@@ -4,6 +4,7 @@
 
 // rfd4_attn forward compute (tt_bio/rfd4/attn_fused.py):
 // Computes O = softmax((Q @ K^T + bias) * scale) @ V with fp32 scores & softmax entirely in L1 SRAM.
+// Uses exact 23-bit fp32 minimax-exp SFPU + systolic matmul_tiles row-sum reduction (filling all 32 cols).
 #include <cstdint>
 #define REDUCE_OP PoolType::SUM
 #define REDUCE_DIM ReduceDim::REDUCE_ROW
@@ -11,12 +12,12 @@
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
-#include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/matmul.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
+#include "attn_sfpu.hpp"
 
 namespace {
 
@@ -54,8 +55,6 @@ ALWI void mm_keep(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
 
 template <uint32_t M, uint32_t N, uint32_t K, uint32_t SBH>
 ALWI void mm_keep_rhs_t(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
-    // out_cb[M, N] = in0_cb[M, K] @ in1_cb[N, K]^T (in1 stored row-major as [N, K]).
-    // With ct_dim=1 and rt_dim=SBH (up to 4), every DEST slot is used with zero tile reorder.
     mm_block_init_short(in0_cb, in1_cb, 1 /*transpose*/, 1 /*ct_dim*/, SBH /*rt_dim*/, K /*kt_dim*/);
     reconfig_data_format(in1_cb, in0_cb);
     pack_reconfig_data_format(out_cb);
@@ -81,6 +80,15 @@ ALWI void mm_keep_rhs_t(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb) {
         }
     }
     cb_push_back(out_cb, M * N);
+}
+
+template <uint32_t Nt>
+ALWI void mm_row_sum(uint32_t in_cb, uint32_t scaler_cb, uint32_t row_off, uint32_t dst_idx) {
+    reconfig_data_format(scaler_cb, in_cb);
+    mm_init_short(in_cb, scaler_cb);
+    for (uint32_t j = 0; j < Nt; ++j) {
+        matmul_tiles(in_cb, scaler_cb, row_off + j, 0, dst_idx);
+    }
 }
 
 }  // namespace
@@ -173,20 +181,20 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(cb_max, 1);
 
-            // 2c. cb_exp = exp(cb_row - cb_max)
+            // 2c. cb_exp = exp(cb_row - cb_max) via 2-row lockstep 23-bit minimax exp SFPU
             cb_wait_front(cb_max, 1);
             cb_reserve_back(cb_exp, Nt);
             reconfig_data_format(cb_row, cb_max);
             pack_reconfig_data_format(cb_exp);
             sub_bcast_cols_init_short(cb_row, cb_max);
-            exp_tile_init<false>();
+            rfd4_attn_exp_init();
             for (uint32_t j = 0; j < Nt; j += blk_nt) {
                 tile_regs_acquire();
                 for (uint32_t t = 0; t < blk_nt; ++t) {
                     sub_tiles_bcast_cols(cb_row, cb_max, j + t, 0, t);
                 }
                 for (uint32_t t = 0; t < blk_nt; ++t) {
-                    exp_tile<false>(t);
+                    rfd4_attn_exp_f32_tile(t);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -199,34 +207,29 @@ void kernel_main() {
             cb_pop_front(cb_row, Nt);
             cb_pop_front(cb_max, 1);
 
-            // 2d. cb_sum = 1 / sum_j cb_exp[j]
+            // 2d. cb_sum = 1 / sum_j cb_exp[j] via systolic matmul_tiles (all 32 cols filled!)
             cb_wait_front(cb_exp, Nt);
             cb_reserve_back(cb_sum, 1);
-            reconfig_data_format(cb_exp, cb_scaler);
-            pack_reconfig_data_format(cb_sum);
             tile_regs_acquire();
-            reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_exp, cb_scaler, cb_sum);
-            for (uint32_t j = 0; j < Nt; ++j) {
-                reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW, true>(cb_exp, cb_scaler, j, 0, 0);
-            }
-            reduce_uninit<true>(cb_exp);
+            mm_row_sum<Nt>(cb_exp, cb_scaler, 0, 0);
             recip_tile_init();
             recip_tile(0);
             tile_regs_commit();
             tile_regs_wait();
+            pack_reconfig_data_format(cb_sum);
             pack_tile(0, cb_sum);
             tile_regs_release();
             cb_push_back(cb_sum, 1);
 
-            // 2e. cb_p[r] = cb_exp * cb_sum
+            // 2e. cb_p[r] = cb_exp * cb_sum (regular mul_tiles since all 32 cols of cb_sum are filled)
             cb_wait_front(cb_sum, 1);
             reconfig_data_format(cb_exp, cb_sum);
             pack_reconfig_data_format(cb_p);
-            mul_bcast_cols_init_short(cb_exp, cb_sum);
+            mul_tiles_init(cb_exp, cb_sum);
             for (uint32_t j = 0; j < Nt; j += blk_nt) {
                 tile_regs_acquire();
                 for (uint32_t t = 0; t < blk_nt; ++t) {
-                    mul_tiles_bcast<BroadcastType::COL>(cb_exp, cb_sum, j + t, 0, t);
+                    mul_tiles(cb_exp, cb_sum, j + t, 0, t);
                 }
                 tile_regs_commit();
                 tile_regs_wait();

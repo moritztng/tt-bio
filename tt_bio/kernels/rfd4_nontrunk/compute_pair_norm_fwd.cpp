@@ -4,20 +4,19 @@
 
 // Fused RFD4 PairBuilder double-RMSNorm + AdaLN forward compute
 // (tt_bio/rfd4/nontrunk_fused.py):
-//   r1 = rsqrt(mean(x^2) + e1);  n1 = x * r1;  a = n1 * lnw
-//   r2 = rsqrt(mean(a^2) + e2);  bb = a * r2;  z = bb * gamma + beta
+//   r1 = rsqrt(mean(x^2) + e1);  a  = (x * r1) * lnw   (fused in-DEST, zero cb_tmp spill)
+//   r2 = rsqrt(mean(a^2) + e2);  z  = ((a * r2) * gamma) + beta (fused in-DEST!)
+// Uses systolic matmul_tiles row reduction (~8x faster than GAPOOL reduce_tile, fills all 32 cols).
 #include <cstdint>
 
-#define REDUCE_OP PoolType::SUM
-#define REDUCE_DIM ReduceDim::REDUCE_ROW
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "api/compute/matmul.h"
 #include "api/compute/reconfig_data_format.h"
-#include "api/compute/reduce.h"
 #include "api/compute/tile_move_copy.h"
 
 #include "../common/rne_bf16.hpp"
@@ -37,58 +36,55 @@ constexpr uint32_t cb_bet = tt::CBIndex::c_3;
 constexpr uint32_t cb_scaler = tt::CBIndex::c_4;
 constexpr uint32_t cb_sq = tt::CBIndex::c_5;
 constexpr uint32_t cb_stat = tt::CBIndex::c_6;
-constexpr uint32_t cb_tmp = tt::CBIndex::c_7;
+constexpr uint32_t cb_raw = tt::CBIndex::c_7;
 constexpr uint32_t cb_a = tt::CBIndex::c_8;
 constexpr uint32_t cb_out = tt::CBIndex::c_16;
 
-enum Op { MUL, MUL_COL, MUL_ROW, ADD_ROW };
-
-template <Op OP, bool RNE_OUT = false>
-ALWI void stage(uint32_t a, uint32_t b, uint32_t out) {
-    reconfig_data_format(a, b);
-    pack_reconfig_data_format(out);
-    if constexpr (OP == MUL) mul_tiles_init(a, b);
-    if constexpr (OP == MUL_COL) mul_bcast_cols_init_short(a, b);
-    if constexpr (OP == MUL_ROW) mul_bcast_rows_init_short(a, b);
-    if constexpr (OP == ADD_ROW) add_bcast_rows_init_short(a, b);
-    cb_reserve_back(out, Wt);
+ALWI void bcast_row_tiles(uint32_t in_cb, uint32_t src_off, uint32_t out_cb) {
+    unary_bcast_init<BroadcastType::ROW>(in_cb, out_cb);
+    cb_reserve_back(out_cb, Wt);
     for (uint32_t i = 0; i < Wt; i += CH4) {
         tile_regs_acquire();
         for (uint32_t k = 0; k < CH4; ++k) {
-            if constexpr (OP == MUL) mul_tiles(a, b, i + k, i + k, k);
-            if constexpr (OP == MUL_COL) mul_tiles_bcast_cols(a, b, i + k, 0, k);
-            if constexpr (OP == MUL_ROW) mul_tiles_bcast_rows(a, b, i + k, i + k, k);
-            if constexpr (OP == ADD_ROW) add_tiles_bcast_rows(a, b, i + k, i + k, k);
-        }
-        if constexpr (RNE_OUT) {
-            MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
-            for (uint32_t k = 0; k < CH4; ++k) {
-                MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
-                    ckernel::sfpu::rne_bf16_in_place<false>, k, static_cast<int>(VectorMode::RC))));
-            }
+            unary_bcast<BroadcastType::ROW>(in_cb, src_off + i + k, k);
         }
         tile_regs_commit();
         tile_regs_wait();
         for (uint32_t k = 0; k < CH4; ++k) {
-            pack_tile(k, out);
+            pack_tile(k, out_cb);
         }
         tile_regs_release();
     }
-    cb_push_back(out, Wt);
+    cb_push_back(out_cb, Wt);
+}
+
+ALWI void sq_stage(uint32_t in_cb, uint32_t out_cb) {
+    mul_tiles_init(in_cb, in_cb);
+    cb_reserve_back(out_cb, Wt);
+    for (uint32_t i = 0; i < Wt; i += CH4) {
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < CH4; ++k) {
+            mul_tiles(in_cb, in_cb, i + k, i + k, k);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t k = 0; k < CH4; ++k) {
+            pack_tile(k, out_cb);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(out_cb, Wt);
 }
 
 template <uint32_t EPS_BITS>
-ALWI void row_mean_rsqrt(uint32_t in, uint32_t out) {
-    reconfig_data_format(in, cb_scaler);
-    pack_reconfig_data_format(out);
-    cb_wait_front(in, Wt);
-    cb_reserve_back(out, 1);
+ALWI void row_mean_rsqrt_mm(uint32_t in_cb, uint32_t out_cb) {
+    cb_wait_front(in_cb, Wt);
+    cb_reserve_back(out_cb, 1);
     tile_regs_acquire();
-    reduce_init<REDUCE_OP, REDUCE_DIM, true>(in, cb_scaler, out);
+    mm_init_short(in_cb, cb_scaler);
     for (uint32_t i = 0; i < Wt; ++i) {
-        reduce_tile<REDUCE_OP, REDUCE_DIM, true>(in, cb_scaler, i, 0, 0);
+        matmul_tiles(in_cb, cb_scaler, i, 0, 0);
     }
-    reduce_uninit<true>();
     binop_with_scalar_tile_init();
     if constexpr (MEAN_FIX != 0) {
         mul_unary_tile(0, MEAN_FIX);
@@ -98,10 +94,10 @@ ALWI void row_mean_rsqrt(uint32_t in, uint32_t out) {
     rsqrt_tile(0);
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile(0, out);
+    pack_tile(0, out_cb);
     tile_regs_release();
-    cb_push_back(out, 1);
-    cb_pop_front(in, Wt);
+    cb_push_back(out_cb, 1);
+    cb_pop_front(in_cb, Wt);
 }
 
 void kernel_main() {
@@ -110,7 +106,12 @@ void kernel_main() {
         return;
     }
 
-    binary_op_init_common(cb_x, cb_x, cb_sq);
+    binary_op_init_common(cb_scaler, cb_x, cb_stat);
+    cb_wait_front(cb_raw, 3 * Wt);
+    bcast_row_tiles(cb_raw, 0, cb_lnw);
+    bcast_row_tiles(cb_raw, Wt, cb_gam);
+    bcast_row_tiles(cb_raw, 2 * Wt, cb_bet);
+    cb_pop_front(cb_raw, 3 * Wt);
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_lnw, Wt);
     cb_wait_front(cb_gam, Wt);
@@ -119,34 +120,82 @@ void kernel_main() {
     for (uint32_t r = 0; r < num_rows; ++r) {
         cb_wait_front(cb_x, Wt);
 
-        // RMSNorm 1: r1 = rsqrt(mean(x^2) + e1), n1 = x * r1, a = n1 * lnw
-        stage<MUL>(cb_x, cb_x, cb_sq);
-        row_mean_rsqrt<EPS1_BITS>(cb_sq, cb_stat);
+        // 1. r1 = rsqrt(mean(x^2) + e1)
+        if constexpr (OUT_BF16 != 0) {
+            pack_reconfig_data_format(cb_sq);
+        }
+        sq_stage(cb_x, cb_sq);
+        row_mean_rsqrt_mm<EPS1_BITS>(cb_sq, cb_stat);
+
+        // 2. Fused a = (x * r1) * lnw (in-DEST, zero cb_tmp spill)
         cb_wait_front(cb_stat, 1);
-        stage<MUL_COL>(cb_x, cb_stat, cb_tmp);
+        cb_reserve_back(cb_a, Wt);
+        for (uint32_t i = 0; i < Wt; i += CH4) {
+            tile_regs_acquire();
+            mul_tiles_init(cb_x, cb_stat);
+            for (uint32_t k = 0; k < CH4; ++k) {
+                mul_tiles(cb_x, cb_stat, i + k, 0, k);
+            }
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_lnw);
+            for (uint32_t k = 0; k < CH4; ++k) {
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_lnw, i + k, k);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t k = 0; k < CH4; ++k) {
+                pack_tile(k, cb_a);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(cb_a, Wt);
         cb_pop_front(cb_x, Wt);
         cb_pop_front(cb_stat, 1);
 
-        cb_wait_front(cb_tmp, Wt);
-        stage<MUL_ROW>(cb_tmp, cb_lnw, cb_a);
-        cb_pop_front(cb_tmp, Wt);
-
-        // RMSNorm 2: r2 = rsqrt(mean(a^2) + e2), bb = a * r2, z = bb * gamma + beta
+        // 3. r2 = rsqrt(mean(a^2) + e2)
         cb_wait_front(cb_a, Wt);
-        stage<MUL>(cb_a, cb_a, cb_sq);
-        row_mean_rsqrt<EPS2_BITS>(cb_sq, cb_stat);
+        sq_stage(cb_a, cb_sq);
+        row_mean_rsqrt_mm<EPS2_BITS>(cb_sq, cb_stat);
+
+        // 4. Fused z = ((a * r2) * gamma) + beta (+ RNE bf16 if OUT_BF16)
         cb_wait_front(cb_stat, 1);
-        stage<MUL_COL>(cb_a, cb_stat, cb_tmp);
+        cb_reserve_back(cb_out, Wt);
+        if constexpr (OUT_BF16 != 0) {
+            pack_reconfig_data_format(cb_out);
+        }
+        for (uint32_t i = 0; i < Wt; i += CH4) {
+            tile_regs_acquire();
+            mul_tiles_init(cb_a, cb_stat);
+            for (uint32_t k = 0; k < CH4; ++k) {
+                mul_tiles(cb_a, cb_stat, i + k, 0, k);
+            }
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_gam);
+            for (uint32_t k = 0; k < CH4; ++k) {
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWMUL, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_gam, i + k, k);
+            }
+            binary_dest_reuse_tiles_init<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_bet);
+            for (uint32_t k = 0; k < CH4; ++k) {
+                binary_dest_reuse_tiles<EltwiseBinaryType::ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                    cb_bet, i + k, k);
+            }
+            if constexpr (OUT_BF16 != 0) {
+                MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
+                for (uint32_t k = 0; k < CH4; ++k) {
+                    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
+                        ckernel::sfpu::rne_bf16_in_place<false>, k, static_cast<int>(VectorMode::RC))));
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t k = 0; k < CH4; ++k) {
+                pack_tile(k, cb_out);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(cb_out, Wt);
         cb_pop_front(cb_a, Wt);
         cb_pop_front(cb_stat, 1);
-
-        cb_wait_front(cb_tmp, Wt);
-        stage<MUL_ROW>(cb_tmp, cb_gam, cb_a);
-        cb_pop_front(cb_tmp, Wt);
-
-        cb_wait_front(cb_a, Wt);
-        stage<ADD_ROW, (OUT_BF16 != 0)>(cb_a, cb_bet, cb_out);
-        cb_pop_front(cb_a, Wt);
     }
 
     cb_pop_front(cb_lnw, Wt);
