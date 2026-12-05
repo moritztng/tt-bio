@@ -2091,62 +2091,59 @@ def seq_linear(
     memory_config=None,
     compute_kernel_config=None,
 ):
-    """Taped/untaped BH 12x10 sequence linear (`seq_mm_fwd` + `seq_mm_dx` + `seq_mm_dw` (+ fused `db`)).
+    """Taped BH 12x10 large-FFN sequence linear (`stock ttnn.linear` fwd + `seq_mm_dx`/`seq_mm_dw` bwd).
+
+    Keeps the served `ttnn.linear(..., core_grid=CORE_GRID_MAIN)` forward path bit-exact and
+    routes only large FFN backward contractions (`max(K, N) >= 2048`, `bias is None`) where
+    `seq_mm_dx` / `seq_mm_dw` demonstrably beat stock `autograd._taped_linear` on BH `12x10`
+    (`768->6144` `dX`/`dW` and `3072->768` `dX` + `bfp8` C++ `seq_dw`, guarding against the
+    `bf16` `K=3072, N=768` 2D `fp32` `dW` L1-limit overflow in `seq_mm`).
 
     Returns ``None`` when ineligible so the caller falls back to `Module._lin`.
     """
-    if not SEQ_MM_FUSED or activation is not None or memory_config is not None or _exact_fp32_active():
+    if not SEQ_MM_FUSED or activation is not None or memory_config is not None or bias is not None or _exact_fp32_active():
         return None
     if ttnn is None:
         return None
-    if dtype is not None and dtype != ttnn.bfloat16:
+    if dtype is not None and dtype not in (ttnn.bfloat16, ttnn.bfloat8_b):
         return None
 
     from .. import ops
-    from . import seq_mm as _seq_mm
+    if not ops.taping():
+        return None
 
+    from . import seq_mm as _seq_mm
     if not _seq_mm.SEQ_MM_ENABLED:
         return None
 
-    if not ops.taping():
-        if not _seq_mm.eligible(x, w, op="fwd"):
-            return None
-        if bias is not None and bias.dtype != ttnn.bfloat16:
-            return None
-        return _seq_mm.seq_mm_fwd(
-            x,
-            w,
-            bias=bias,
-            compute_kernel_config=compute_kernel_config,
-            dtype=dtype,
-        )
-
     from .. import autograd as ag
+    from .. import tenstorrent as TT
 
     tx, tw = ag._wrap(x), ag._wrap(w)
-    tb = ag._wrap(bias) if bias is not None else None
     xv, wv = tx.value, tw.value
-    bv = tb.value if tb is not None else None
+    if len(xv.shape) < 2 or len(wv.shape) != 2:
+        return None
+    k, n = int(xv.shape[-1]), int(wv.shape[-1])
+    if max(k, n) < 2048:
+        return None
     if not _seq_mm.eligible(xv, wv, op="fwd"):
         return None
-    if bv is not None and bv.dtype != ttnn.bfloat16:
-        return None
 
+    out_dt = TT._dtype(ttnn.bfloat16) if dtype is None else dtype
     with ops.suspend_tape():
-        out_v = _seq_mm.seq_mm_fwd(
+        out_v = ttnn.linear(
             xv,
             wv,
-            bias=bv,
+            dtype=out_dt,
+            core_grid=TT.CORE_GRID_MAIN,
             compute_kernel_config=compute_kernel_config,
-            dtype=dtype,
         )
 
-    needs_grad = tx.requires_grad or tw.requires_grad or (tb is not None and tb.requires_grad)
+    needs_grad = tx.requires_grad or tw.requires_grad
     if not ag.is_grad_enabled() or not needs_grad:
         return ag.Tensor(out_v, requires_grad=False)
 
     bwcfg = ag.bw_matmul_config(xv, wv)
-    parents = [t for t in (tx, tw, tb) if t is not None]
     xshape, wshape = xv.shape, wv.shape
 
     def make():
@@ -2166,19 +2163,10 @@ def seq_linear(
                     )
                 tx.add_grad(ag._reduce_to(dx, xshape))
 
-            need_db = tb is not None and tb.requires_grad
             if tw.requires_grad:
-                if need_db and _seq_mm.eligible(tx.value, g, op="dw", return_db=True):
-                    dw, db = _seq_mm.seq_mm_dw(
-                        tx.value,
-                        g,
-                        compute_kernel_config=bwcfg,
-                        return_db=True,
-                        bias_shape=tb.value.shape,
-                    )
-                    tw.add_grad(ag._reduce_to(dw, wshape))
-                    tb.add_grad(db)
-                elif _seq_mm.eligible(tx.value, g, op="dw", return_db=False):
+                # Guard against seq_mm's synthesized 2D fp32 dW exceeding BH 1.5 MiB L1 for bf16 K > 2048.
+                dw_safe = (k <= 2048) or (tx.value.dtype == ttnn.bfloat8_b)
+                if dw_safe and _seq_mm.eligible(tx.value, g, op="dw", return_db=False):
                     dw = _seq_mm.seq_mm_dw(
                         tx.value,
                         g,
@@ -2186,8 +2174,6 @@ def seq_linear(
                         return_db=False,
                     )
                     tw.add_grad(ag._reduce_to(dw, wshape))
-                    if need_db:
-                        tb.add_grad(ag._sum_leading(g, tb.value.shape))
                 else:
                     xf, gf = ag._flat2d(tx.value), ag._flat2d(g)
                     tw.add_grad(
@@ -2196,12 +2182,8 @@ def seq_linear(
                             wshape,
                         )
                     )
-                    if need_db:
-                        tb.add_grad(ag._sum_leading(g, tb.value.shape))
-            elif need_db:
-                tb.add_grad(ag._sum_leading(g, tb.value.shape))
 
         return bw
 
-    return ag._tape(out_v, parents, make, reads=ag._cross_reads(tx, tw))
+    return ag._tape(out_v, [tx, tw], make, reads=ag._cross_reads(tx, tw))
 
