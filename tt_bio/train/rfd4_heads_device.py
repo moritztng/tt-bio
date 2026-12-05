@@ -335,80 +335,152 @@ def compute_heads_loss_and_seeds_device(
     )
     had_ins = bool(prep["had_ins"] and ins_raw is not None)
 
-    packed_dev = put_sharded(prep["packed_tok"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-    dx_ca_dev = put_sharded(prep["dx_ca"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-    dx_ll_dev = put_sharded(prep["dx_ll"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-    ins_key_ok_dev = (
-        put_sharded(prep["ins_key_ok"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-        if had_ins else None
+    from ..rfd4 import nontrunk_fused as _ntf
+    d_ca = int(ca_raw.shape[-1])
+    d_ll = int(ll_raw.shape[-1])
+    use_fused_heads = (
+        _ntf.HEADS_LOSS_FUSED
+        and _ntf.is_real_device(dev)
+        and (n_pad % 32 == 0)
+        and 0 < d_ca <= 3
+        and 0 < d_ll <= 32
+        and ca_raw.dtype == ttnn.float32
+        and ll_raw.dtype == ttnn.float32
+        and (
+            not run_seq
+            or (
+                seq_raw.dtype == ttnn.float32
+                and 0 < int(seq_raw.shape[-1]) <= 512
+            )
+        )
     )
 
-    def _slot(idx: int):
-        return ttnn.slice(packed_dev, [0, idx * n_pad, 0], [b_local, (idx + 1) * n_pad, 1])
+    if use_fused_heads:
+        dx_ca_h = prep["dx_ca"]  # [n_ex, n_pad, d_ca] fp32
+        dx_ll_h = prep["dx_ll"]  # [n_ex, n_pad, d_ll] fp32
+        n_ex = int(dx_ca_h.shape[0])
+        pk_tok = prep["packed_tok"].reshape(n_ex, prep["n_slots"], n_pad)
+        packed_all = torch.zeros((n_ex, n_pad, 64), dtype=torch.float32)
+        packed_all[:, :, 0:d_ca] = dx_ca_h
+        packed_all[:, :, 3:9] = pk_tok[:, 0:6, :].transpose(1, 2)
+        next_slot = 6
+        if run_seq:
+            packed_all[:, :, 9:12] = pk_tok[:, 6:9, :].transpose(1, 2)
+            next_slot = 9
+        packed_all[:, :, 32:32 + d_ll] = dx_ll_h
 
-    ckc = _f32_sum_ckc(dev)
-
-    def _fm_on_dev(v_raw, dx_dev, s0: int):
-        omt = _slot(s0)
-        alpha = _slot(s0 + 1)
-        gscale = _slot(s0 + 2)
-        scaled_v = ttnn.multiply(v_raw, omt)
-        ttnn.deallocate(omt)
-        err = ttnn.subtract(dx_dev, scaled_v)
-        ttnn.deallocate(scaled_v)
-        ttnn.deallocate(dx_dev)
-        err2 = ttnn.multiply(err, err)
-        w_err2 = ttnn.multiply(err2, alpha)
-        ttnn.deallocate(err2)
-        ttnn.deallocate(alpha)
-        s_d = _sum_last_f32(w_err2, dev, int(v_raw.shape[-1]), ckc)
-        ttnn.deallocate(w_err2)
-        dv = ttnn.multiply(err, gscale)
-        ttnn.deallocate(err)
-        ttnn.deallocate(gscale)
-        return s_d, dv
-
-    loss_ca_b, d_ca_tt = _fm_on_dev(ca_raw, dx_ca_dev, 0)
-    loss_ll_b, d_ll_tt = _fm_on_dev(ll_raw, dx_ll_dev, 3)
-
-    loss_parts = [loss_ca_b, loss_ll_b]
-    loss_cols = ["bb_ca", "local_latents"]
-    next_slot = 6
-
-    d_seq_tt = None
-    have_seq_seed = False
-    if run_seq:
-        seq_tgt = _slot(next_slot)
-        seq_sl = _slot(next_slot + 1)
-        seq_sg = _slot(next_slot + 2)
-        next_slot += 3
-        n_cls = int(seq_raw.shape[-1])
-        loss_seq_b, d_seq_tt = _ce_loss_and_grad_device(
-            seq_raw, seq_tgt, seq_sl, seq_sg, dev, n_cls,
+        packed_all_dev = put_sharded(
+            packed_all.contiguous(), dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
         )
-        ttnn.deallocate(seq_tgt)
-        ttnn.deallocate(seq_sl)
-        ttnn.deallocate(seq_sg)
-        loss_parts.append(loss_seq_b)
-        loss_cols.append("sequence_prediction")
-        have_seq_seed = True
-
-    dz_ins = None
-    if had_ins:
-        ins_tgt = _slot(next_slot)
-        ins_sl = _slot(next_slot + 1)
-        ins_sg = _slot(next_slot + 2)
-        loss_ins_b, dz_ins = _ce_loss_and_grad_device(
-            ins_raw, ins_tgt, ins_sl, ins_sg, dev, n_pad, key_ok_tt=ins_key_ok_dev,
+        loss_packed_tt, d_ca_tt, d_ll_tt, d_seq_tt = _ntf.heads_fm_seq_loss_grad(
+            ca_raw, ll_raw, packed_all_dev, seq_raw if run_seq else None,
         )
-        ttnn.deallocate(ins_tgt)
-        ttnn.deallocate(ins_sl)
-        ttnn.deallocate(ins_sg)
-        ttnn.deallocate(ins_key_ok_dev)
-        loss_parts.append(loss_ins_b)
-        loss_cols.append("insertion_prediction")
+        ttnn.deallocate(packed_all_dev)
 
-    ttnn.deallocate(packed_dev)
+        loss_cols = ["bb_ca", "local_latents"]
+        have_seq_seed = bool(run_seq)
+        if run_seq:
+            loss_cols.append("sequence_prediction")
+
+        dz_ins = None
+        if had_ins:
+            ins_packed = prep["packed_tok"][:, next_slot * n_pad:(next_slot + 3) * n_pad, :].contiguous()
+            ins_packed_dev = put_sharded(ins_packed, dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            ins_key_ok_dev = put_sharded(prep["ins_key_ok"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            ins_tgt = ttnn.slice(ins_packed_dev, [0, 0, 0], [b_local, n_pad, 1])
+            ins_sl = ttnn.slice(ins_packed_dev, [0, n_pad, 0], [b_local, 2 * n_pad, 1])
+            ins_sg = ttnn.slice(ins_packed_dev, [0, 2 * n_pad, 0], [b_local, 3 * n_pad, 1])
+            ttnn.deallocate(ins_packed_dev)
+            loss_ins_b, dz_ins = _ce_loss_and_grad_device(
+                ins_raw, ins_tgt, ins_sl, ins_sg, dev, n_pad, key_ok_tt=ins_key_ok_dev,
+            )
+            ttnn.deallocate(ins_tgt)
+            ttnn.deallocate(ins_sl)
+            ttnn.deallocate(ins_sg)
+            ttnn.deallocate(ins_key_ok_dev)
+            joined = ttnn.concat([loss_packed_tt, loss_ins_b], dim=1)
+            ttnn.deallocate(loss_packed_tt)
+            ttnn.deallocate(loss_ins_b)
+            loss_packed_tt = joined
+            loss_cols.append("insertion_prediction")
+    else:
+        packed_dev = put_sharded(prep["packed_tok"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+        dx_ca_dev = put_sharded(prep["dx_ca"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+        dx_ll_dev = put_sharded(prep["dx_ll"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+        ins_key_ok_dev = (
+            put_sharded(prep["ins_key_ok"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            if had_ins else None
+        )
+
+        def _slot(idx: int):
+            return ttnn.slice(packed_dev, [0, idx * n_pad, 0], [b_local, (idx + 1) * n_pad, 1])
+
+        ckc = _f32_sum_ckc(dev)
+
+        def _fm_on_dev(v_raw, dx_dev, s0: int):
+            omt = _slot(s0)
+            alpha = _slot(s0 + 1)
+            gscale = _slot(s0 + 2)
+            scaled_v = ttnn.multiply(v_raw, omt)
+            ttnn.deallocate(omt)
+            err = ttnn.subtract(dx_dev, scaled_v)
+            ttnn.deallocate(scaled_v)
+            ttnn.deallocate(dx_dev)
+            err2 = ttnn.multiply(err, err)
+            w_err2 = ttnn.multiply(err2, alpha)
+            ttnn.deallocate(err2)
+            ttnn.deallocate(alpha)
+            s_d = _sum_last_f32(w_err2, dev, int(v_raw.shape[-1]), ckc)
+            ttnn.deallocate(w_err2)
+            dv = ttnn.multiply(err, gscale)
+            ttnn.deallocate(err)
+            ttnn.deallocate(gscale)
+            return s_d, dv
+
+        loss_ca_b, d_ca_tt = _fm_on_dev(ca_raw, dx_ca_dev, 0)
+        loss_ll_b, d_ll_tt = _fm_on_dev(ll_raw, dx_ll_dev, 3)
+
+        loss_parts = [loss_ca_b, loss_ll_b]
+        loss_cols = ["bb_ca", "local_latents"]
+        next_slot = 6
+
+        d_seq_tt = None
+        have_seq_seed = False
+        if run_seq:
+            seq_tgt = _slot(next_slot)
+            seq_sl = _slot(next_slot + 1)
+            seq_sg = _slot(next_slot + 2)
+            next_slot += 3
+            n_cls = int(seq_raw.shape[-1])
+            loss_seq_b, d_seq_tt = _ce_loss_and_grad_device(
+                seq_raw, seq_tgt, seq_sl, seq_sg, dev, n_cls,
+            )
+            ttnn.deallocate(seq_tgt)
+            ttnn.deallocate(seq_sl)
+            ttnn.deallocate(seq_sg)
+            loss_parts.append(loss_seq_b)
+            loss_cols.append("sequence_prediction")
+            have_seq_seed = True
+
+        dz_ins = None
+        if had_ins:
+            ins_tgt = _slot(next_slot)
+            ins_sl = _slot(next_slot + 1)
+            ins_sg = _slot(next_slot + 2)
+            loss_ins_b, dz_ins = _ce_loss_and_grad_device(
+                ins_raw, ins_tgt, ins_sl, ins_sg, dev, n_pad, key_ok_tt=ins_key_ok_dev,
+            )
+            ttnn.deallocate(ins_tgt)
+            ttnn.deallocate(ins_sl)
+            ttnn.deallocate(ins_sg)
+            ttnn.deallocate(ins_key_ok_dev)
+            loss_parts.append(loss_ins_b)
+            loss_cols.append("insertion_prediction")
+
+        ttnn.deallocate(packed_dev)
+        loss_packed_tt = ttnn.concat(loss_parts, dim=1)
+        for lp in loss_parts:
+            ttnn.deallocate(lp)
 
     # Optional signed_volume_weight > 0.0 (only reads tiny [n_ex, n_tok, 3] ca_t).
     sv_loss_np = None
@@ -439,11 +511,6 @@ def compute_heads_loss_and_seeds_device(
         ttnn.deallocate(d_ca_tt)
         ttnn.deallocate(dp_tt)
         d_ca_tt = d_ca_new
-
-    # Concat along tile-aligned dim=1 ([b_local, K*n_pad, 1]) so tile copy is bit-exact fp32.
-    loss_packed_tt = ttnn.concat(loss_parts, dim=1)
-    for lp in loss_parts:
-        ttnn.deallocate(lp)
 
     return {
         "loss_packed_tt": loss_packed_tt,

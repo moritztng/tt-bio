@@ -6,6 +6,7 @@ Lives under `tt_bio/train/` so inference module `tt_bio/rfd4/pair.py` never impo
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 import torch
 import ttnn
@@ -105,9 +106,9 @@ class EncodedPair:
 class _PairStepCache:
     """Device-resident pair tensors shared between the candidate pass and winner taped pass."""
 
-    __slots__ = ("k", "n", "dedup", "C", "F_const", "F_step_k", "ws_parts")
+    __slots__ = ("k", "n", "dedup", "C", "F_const", "F_step_k", "ws_parts", "owns_ws")
 
-    def __init__(self, k: int, n: int, dedup: bool, C, F_const, F_step_k, ws_parts):
+    def __init__(self, k: int, n: int, dedup: bool, C, F_const, F_step_k, ws_parts, *, owns_ws: bool = True):
         self.k = k
         self.n = n
         self.dedup = dedup
@@ -115,6 +116,7 @@ class _PairStepCache:
         self.F_const = F_const
         self.F_step_k = F_step_k
         self.ws_parts = ws_parts
+        self.owns_ws = owns_ws
 
     def release(self) -> None:
         for attr in ("C", "F_const", "F_step_k"):
@@ -123,9 +125,10 @@ class _PairStepCache:
                 ttnn.deallocate(t)
             setattr(self, attr, None)
         if self.ws_parts is not None:
-            for t in self.ws_parts:
-                if t is not None and t.is_allocated():
-                    ttnn.deallocate(t)
+            if self.owns_ws:
+                for t in self.ws_parts:
+                    if t is not None and t.is_allocated():
+                        ttnn.deallocate(t)
             self.ws_parts = None
 
 
@@ -471,6 +474,45 @@ class ResidentPairBuilder:
                 self._tbl_small_oh.append(_up_tbl(t))
             self._tbl_scalar = _up_tbl(tbl_s_base)
         self._n_bin = n_bin
+        self.misc_off = self.step_w + misc_off
+        self._embed_oh_specs: list[tuple[int, int]] = (
+            [(0, self.step_dim)]
+            + [(self.step_w + boff, len(cols)) for _fc, cols, boff, _bw in self.large_oh]
+            + [(self.misc_off + moff, len(cols)) for _fc, cols, moff in self.small_oh]
+        )
+        self._embed_has_scalar = bool(self.scalar_meta)
+        self._embed_n_u16 = len(self._embed_oh_specs) + int(self._embed_has_scalar)
+        # Packing modes for pair_embed_pack:
+        #   1 = 4x uint8 per uint32 (when every index <=254 and scalar_states <=255)
+        #   3 = 1-word bitfield [oh0:8][oh1:8][oh2:4][scalar:12] (RFD4 default: 1 uint32/elem!)
+        #   2 = 2x uint16 per uint32 (general fallback)
+        max_oh_dim = max((d for _o, d in self._embed_oh_specs), default=0)
+        if max_oh_dim <= 254 and self._n_scalar_states <= 255:
+            self._embed_pack_bytes = 1
+            self._embed_w_u32 = (self._embed_n_u16 + 3) // 4
+        elif (
+            len(self._embed_oh_specs) == 3
+            and self._embed_has_scalar
+            and self._embed_oh_specs[0][1] <= 254
+            and self._embed_oh_specs[1][1] <= 254
+            and self._embed_oh_specs[2][1] <= 14
+            and self._n_scalar_states <= 2048
+        ):
+            self._embed_pack_bytes = 3
+            self._embed_w_u32 = 1
+        else:
+            self._embed_pack_bytes = 2
+            self._embed_w_u32 = (self._embed_n_u16 + 1) // 2
+        self._can_pair_embed = bool(
+            len(self._embed_oh_specs) <= 8
+            and len(self._scalar_bin_slots) <= 16
+            and self._n_scalar_states < 32768
+            and self.k_pack % 32 == 0
+        )
+        self._w_cache_key: tuple | None = None
+        self._w_cache_parts: tuple | None = None
+        self._lnw_cache_key: tuple | None = None
+        self._lnw_cache_tt = None
         self._bins_grid = torch.linspace(
             self.step_creator.min_dist, self.step_creator.max_dist, self.step_dim - 1
         )
@@ -537,6 +579,89 @@ class ResidentPairBuilder:
             if torch.is_tensor(v) and v.shape[0] == k and not torch.equal(v, v[:1].expand_as(v)):
                 return False
         return True
+
+    @staticmethod
+    def _direct_scalar_acc(
+        fc,
+        cols,
+        is_tern: bool,
+        cb: dict,
+        b_c: int,
+        n: int,
+        idx_s: torch.Tensor,
+        bit_i: int,
+        n_bin: int,
+    ) -> tuple[int, bool, bool]:
+        """Direct zero-float32-allocation scalar accumulator for standard RFD4 pair creators.
+
+        Returns ``(new_bit_i, handled, compact_ok)``. When ``handled`` is False, the caller falls
+        back to evaluating ``fc(cb)``.
+        """
+        nm = type(fc).__name__
+        n_cols = len(cols)
+        if not is_tern and n_cols == 1:
+            if nm == "BondMaskPairFeat":
+                if "bond_mask" not in cb:
+                    return bit_i + 1, True, True
+                bm = cb["bond_mask"]
+                if bm.shape == (b_c, n, n):
+                    if bm.dtype == torch.bool:
+                        idx_s.add_(bm, alpha=(1 << bit_i))
+                        return bit_i + 1, True, True
+                    if bm.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+                        if bool(((bm == 0) | (bm == 1)).all()):
+                            idx_s.add_(bm != 0, alpha=(1 << bit_i))
+                            return bit_i + 1, True, True
+                        return bit_i + 1, True, False
+            elif nm == "IsAromaticPairFeat":
+                if "is_aromatic" not in cb:
+                    return bit_i + 1, True, True
+                ia = cb["is_aromatic"]
+                if ia.shape == (b_c, n, n):
+                    if ia.dtype == torch.bool:
+                        idx_s.add_(ia, alpha=(1 << bit_i))
+                        return bit_i + 1, True, True
+                    if ia.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+                        if bool(((ia == 0) | (ia == 1)).all()):
+                            idx_s.add_(ia != 0, alpha=(1 << bit_i))
+                            return bit_i + 1, True, True
+                        return bit_i + 1, True, False
+            elif nm == "IndexGroupPairFeat":
+                ig = cb.get("condition_index-group_1_token")
+                if ig is not None and ig.shape == (b_c, n):
+                    igl = ig if ig.dtype == torch.int64 else ig.long()
+                    idx_s.add_(igl[:, :, None] == igl[:, None, :], alpha=(1 << bit_i))
+                    return bit_i + 1, True, True
+            elif nm == "MoleculeIdxPairFeat":
+                mi = cb.get("molecule_iid")
+                if mi is not None and mi.shape == (b_c, n):
+                    mil = mi if mi.dtype == torch.int64 else mi.long()
+                    idx_s.add_(mil[:, :, None] == mil[:, None, :], alpha=(1 << bit_i))
+                    return bit_i + 1, True, True
+            elif nm == "MoleculeEntityPairFeat":
+                me = cb.get("molecule_entity_id")
+                if me is not None and me.shape == (b_c, n):
+                    mel = me if me.dtype == torch.int64 else me.long()
+                    idx_s.add_(mel[:, :, None] == mel[:, None, :], alpha=(1 << bit_i))
+                    return bit_i + 1, True, True
+        elif not is_tern and nm == "NucleicSecondaryStructurePairFeat" and n_cols == 2:
+            if "na_ss_pair" not in cb or "na_ss_pair_mask" not in cb:
+                return bit_i + 2, True, True
+        elif is_tern and nm == "CanonicalPolymerOrderingPairFeat" and n_cols == 1:
+            if "canonical_polymer_ordering" not in cb:
+                return bit_i, True, True
+            cpo = cb["canonical_polymer_ordering"]
+            if cpo.shape == (b_c, n, n):
+                if cpo.dtype == torch.bool:
+                    idx_s.add_(cpo, alpha=(1 << n_bin))
+                    return bit_i, True, True
+                if cpo.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+                    if bool(((cpo >= -1) & (cpo <= 1)).all()):
+                        idx_s.add_(cpo > 0, alpha=(1 << n_bin))
+                        idx_s.add_(cpo < 0, alpha=(2 << n_bin))
+                        return bit_i, True, True
+                    return bit_i, True, False
+        return bit_i, False, True
 
     def encode_static(self, batch: dict) -> EncodedPair:
         """Encode weight-independent pair indices (safe to run ahead-of-time in a background prefetcher)."""
@@ -613,6 +738,13 @@ class ResidentPairBuilder:
             idx_s = torch.zeros(b_c, n, n, dtype=torch.int32)
             bit_i = 0
             for fc, cols, is_tern, _moff in self.scalar_meta:
+                bit_i, handled, ok_sc = self._direct_scalar_acc(
+                    fc, cols, is_tern, cb, b_c, n, idx_s, bit_i, self._n_bin,
+                )
+                if handled:
+                    if not ok_sc:
+                        compact_ok = False
+                    continue
                 f = _eval_fc(fc)
                 is_bool = f.dtype == torch.bool
                 ff = f if (is_bool or f.dtype == torch.float32) else f.float()
@@ -620,24 +752,24 @@ class ResidentPairBuilder:
                     ch = ff[..., j]
                     if is_tern:
                         if is_bool:
-                            idx_s = idx_s + (ch.to(torch.int32) << self._n_bin)
+                            idx_s.add_(ch, alpha=(1 << self._n_bin))
                         elif not bool(((ch == 0) | (ch == 1) | (ch == -1)).all()):
                             compact_ok = False
                         else:
-                            tv = torch.where(ch > 0.5, 1, torch.where(ch < -0.5, 2, 0)).to(torch.int32)
-                            idx_s = idx_s + (tv << self._n_bin)
+                            idx_s.add_(ch > 0.5, alpha=(1 << self._n_bin))
+                            idx_s.add_(ch < -0.5, alpha=(2 << self._n_bin))
                     else:
                         if is_bool:
-                            idx_s = idx_s + (ch.to(torch.int32) << bit_i)
+                            idx_s.add_(ch, alpha=(1 << bit_i))
                         elif not bool(((ch == 0) | (ch == 1)).all()):
                             compact_ok = False
                         else:
-                            idx_s = idx_s + ((ch > 0.5).to(torch.int32) << bit_i)
+                            idx_s.add_(ch > 0.5, alpha=(1 << bit_i))
                         bit_i += 1
             if self._fuse_small_oh and compact_ok:
                 stride = self._n_scalar_states
                 for idx_t, rad in small_oh_idxs:
-                    idx_s = idx_s + idx_t.reshape(b_c, n, n) * stride
+                    idx_s.add_(idx_t.reshape(b_c, n, n), alpha=stride)
                     stride *= rad
 
             fallback_const = None
@@ -662,26 +794,184 @@ class ResidentPairBuilder:
                 dedup=dedup, gamma=None, beta=None, fallback_const=fallback_const,
             )
 
-    def encode_static_batch(self, rank_bts: list[dict], *, stacked: Optional[dict] = None):
-        """Vectorized batched ``encode_static`` across ``world`` ranks (``K=1`` fast path).
+    def _pack_u32_fields(self, u16_fields: list[torch.Tensor], world: int, total_elems: int) -> torch.Tensor:
+        """Pack list of ``[world, total_elems]`` int32 fields into ``[world, total_elems//32, 32*w_u32]`` int32.
+
+        Uses 4x uint8 per uint32 (``pack_bytes==1``), 1-word bitfield ``[f0:8][f1:8][f2:4][f3:12]``
+        (``pack_bytes==3``, RFD4 default -> w_u32=1), or 2x uint16 per uint32 (``pack_bytes==2``).
+        """
+        w_u32 = self._embed_w_u32
+        pb = self._embed_pack_bytes
+        n_f = len(u16_fields)
+        total_trs = total_elems // 32
+        if pb == 3:
+            w = (
+                u16_fields[0]
+                .bitwise_or(u16_fields[1].bitwise_left_shift(8))
+                .bitwise_or(u16_fields[2].bitwise_left_shift(16))
+                .bitwise_or(u16_fields[3].bitwise_left_shift(20))
+            )
+            return w.reshape(world, total_trs, 32).contiguous()
+        words = []
+        if pb == 1:
+            for wi in range(w_u32):
+                b0 = 4 * wi
+                w = u16_fields[b0]
+                if b0 + 1 < n_f:
+                    w = w.bitwise_or(u16_fields[b0 + 1].bitwise_left_shift(8))
+                if b0 + 2 < n_f:
+                    w = w.bitwise_or(u16_fields[b0 + 2].bitwise_left_shift(16))
+                if b0 + 3 < n_f:
+                    w = w.bitwise_or(u16_fields[b0 + 3].bitwise_left_shift(24))
+                words.append(w)
+        else:
+            for wi in range(w_u32):
+                lo = u16_fields[2 * wi]
+                if 2 * wi + 1 < n_f:
+                    hi = u16_fields[2 * wi + 1]
+                    w = lo.bitwise_or(hi.bitwise_left_shift(16))
+                else:
+                    w = lo
+                words.append(w)
+        if w_u32 == 1:
+            return words[0].reshape(world, total_trs, 32).contiguous()
+        return torch.stack(words, dim=-1).reshape(world, total_trs, 32 * w_u32).contiguous()
+
+    def _pack_u32_from_pair_stacked(self, pair_stacked: dict, encs: list[EncodedPair]) -> torch.Tensor:
+        """Fast packer directly from pre-stacked ``pair_stacked`` (skips 32-rank ``torch.cat``)."""
+        world = len(encs)
+        k, n = encs[0].k, encs[0].n
+        nn2 = n * n
+        total_elems = k * nn2
+        dedup_all = bool(pair_stacked.get("dedup_all", False))
+        bins_full = pair_stacked["bins"].reshape(world, k, nn2)
+
+        large_list: list[torch.Tensor] = []
+        small_list: list[torch.Tensor] = []
+        for kind, t in pair_stacked["onehot"]:
+            t_shp = t.reshape(world, 1 if (dedup_all and k > 1) else k, nn2)
+            if kind == "large":
+                large_list.append(t_shp)
+            else:
+                small_list.append(t_shp)
+
+        raw_sc = None
+        if self.misc_w > 0 and pair_stacked.get("scalar") is not None:
+            sc_t = pair_stacked["scalar"].reshape(world, 1 if (dedup_all and k > 1) else k, nn2)
+            if self._fuse_small_oh:
+                stride = self._n_scalar_states
+                raw_sc = torch.remainder(sc_t, stride)
+                for _fc, cols, _moff in self.small_oh:
+                    rad = len(cols) + 1
+                    small_list.append(torch.remainder(torch.div(sc_t, stride, rounding_mode="floor"), rad))
+                    stride *= rad
+            else:
+                raw_sc = sc_t
+
+        const_fields = [*large_list, *small_list]
+        if self._embed_has_scalar and raw_sc is not None:
+            const_fields.append(raw_sc)
+
+        # Fast path: single uint32 word (pack_bytes=3 RFD4 bitfield or pack_bytes=1 <=3 const fields).
+        # Compute constant bitfield on [world, 1, nn2] when dedup_all=True (4x fewer ops!),
+        # then broadcast-OR with bins_full [world, k, nn2] in a single allocation.
+        if self._embed_pack_bytes == 3 and len(const_fields) == 3:
+            c_acc = (
+                const_fields[0].bitwise_left_shift(8)
+                .bitwise_or(const_fields[1].bitwise_left_shift(16))
+                .bitwise_or(const_fields[2].bitwise_left_shift(20))
+            )
+            return bins_full.bitwise_or(c_acc).reshape(world, total_elems // 32, 32).contiguous()
+        if self._embed_pack_bytes == 1 and self._embed_w_u32 == 1 and len(const_fields) <= 3:
+            if not const_fields:
+                return bins_full.reshape(world, total_elems // 32, 32).contiguous()
+            c_acc = const_fields[0].bitwise_left_shift(8)
+            if len(const_fields) >= 2:
+                c_acc = c_acc.bitwise_or(const_fields[1].bitwise_left_shift(16))
+            if len(const_fields) >= 3:
+                c_acc = c_acc.bitwise_or(const_fields[2].bitwise_left_shift(24))
+            return bins_full.bitwise_or(c_acc).reshape(world, total_elems // 32, 32).contiguous()
+
+        u16_fields = [bins_full.reshape(world, total_elems)]
+        for cf in const_fields:
+            if cf.shape[1] == 1 and k > 1:
+                cf = cf.expand(world, k, nn2)
+            u16_fields.append(cf.reshape(world, total_elems))
+        return self._pack_u32_fields(u16_fields, world, total_elems)
+
+    def _pack_u32_from_encs(self, encs: list[EncodedPair]) -> torch.Tensor:
+        """Build ``packed_u32_full`` from a list of per-rank ``EncodedPair`` objects (fallback if not pre-packed)."""
+        world = len(encs)
+        k, n = encs[0].k, encs[0].n
+        nn2 = n * n
+        total_elems = k * nn2
+
+        def _exp_full(t: torch.Tensor, e_dedup: bool) -> torch.Tensor:
+            if e_dedup and k > 1:
+                return t.expand(k, nn2).reshape(1, total_elems)
+            return t.reshape(1, total_elems)
+
+        bins_full = torch.cat([e.bins_step.reshape(1, total_elems) for e in encs], dim=0)
+        large_list = []
+        small_list = []
+        for idx_pos, (kind, _) in enumerate(encs[0].idx_onehot):
+            t_full = torch.cat([_exp_full(e.idx_onehot[idx_pos][1], e.dedup) for e in encs], dim=0)
+            if kind == "large":
+                large_list.append(t_full)
+            else:
+                small_list.append(t_full)
+
+        raw_sc = None
+        if self.misc_w > 0:
+            sc_full = torch.cat([_exp_full(e.idx_scalar, e.dedup) for e in encs], dim=0)
+            if self._fuse_small_oh:
+                stride = self._n_scalar_states
+                raw_sc = torch.remainder(sc_full, stride)
+                for _fc, cols, _moff in self.small_oh:
+                    rad = len(cols) + 1
+                    small_list.append(torch.remainder(torch.div(sc_full, stride, rounding_mode="floor"), rad))
+                    stride *= rad
+            else:
+                raw_sc = sc_full
+
+        u16_fields = [bins_full, *large_list, *small_list]
+        if self._embed_has_scalar and raw_sc is not None:
+            u16_fields.append(raw_sc)
+        return self._pack_u32_fields(u16_fields, world, total_elems)
+
+    def encode_static_batch(
+        self,
+        rank_bts: list[dict],
+        *,
+        stacked: Optional[dict] = None,
+        force: bool = False,
+    ):
+        """Vectorized batched ``encode_static`` across ``world`` ranks for any ``k >= 1``.
 
         Replaces ``world`` separate Python loops (``cdist`` + ``bucketize`` + ``large_oh`` +
-        ``small_oh`` + ``scalar_meta``) with one batched C++ PyTorch pass over ``[world, n, ...]``,
-        returning ``(static_encs, pair_stacked)`` directly. Returns ``None`` if any creator
-        declines compact encoding or ``k != 1`` so callers fall back cleanly to per-rank encoding.
+        ``small_oh`` + ``scalar_meta``) with one batched C++ PyTorch pass over ``[world*k, n, ...]``,
+        returning ``(static_encs, pair_stacked)`` including pre-packed ``packed_u32_full`` for the
+        1-op ``pair_embed_pack`` Blackhole kernel. Returns ``None`` if shapes mismatch or any creator
+        declines compact encoding so callers fall back cleanly to per-rank encoding.
+
+        Set ``TT_BIO_PAIR_ENC_BATCH=0`` to disable and fall back to per-rank ``encode_static``.
         """
+        if not force and os.environ.get("TT_BIO_PAIR_ENC_BATCH", "1").lower() in ("0", "false", "no"):
+            return None
         world = len(rank_bts)
         if world <= 1:
             return None
         k = int(rank_bts[0]["padding_mask"].shape[0])
         n = int(rank_bts[0]["padding_mask"].shape[-1])
-        if k != 1:
+        if k < 1:
             return None
         for b in rank_bts:
-            if int(b["padding_mask"].shape[0]) != 1 or int(b["padding_mask"].shape[-1]) != n:
+            if int(b["padding_mask"].shape[0]) != k or int(b["padding_mask"].shape[-1]) != n:
                 return None
 
         nn2 = n * n
+        b_tot = world * k
+        total_elems = k * nn2
         with torch.no_grad():
             if stacked is None:
                 from .mesh_dp import stack_batches
@@ -689,13 +979,62 @@ class ResidentPairBuilder:
             else:
                 cb = stacked
 
+            # Check per-rank constant-feature deduplication BEFORE cdist/creators so:
+            #  - non-dedup multi-example batches (live mbs>1) return None in <0.3 ms and use
+            #    SPMDPrefetcher's 4-thread per-rank encode_static (~2x faster on L3-sized chunks),
+            #  - dedup batches (k==1 or repeated/K>1 candidates) evaluate creators 4x smaller (b_c=world).
+            pre_dedup_all = (k == 1)
+            if k > 1:
+                pre_dedup_all = True
+                for dkey in (
+                    "padding_mask",
+                    "bond_mask",
+                    "bond_order",
+                    "is_aromatic",
+                    "token_bond_path_length",
+                    "canonical_polymer_ordering",
+                    "na_ss_pair",
+                    "na_ss_pair_mask",
+                    "molecule_iid",
+                    "molecule_entity_id",
+                    "condition_index-group_1_token",
+                ):
+                    v = cb.get(dkey)
+                    if torch.is_tensor(v) and v.shape[0] == b_tot:
+                        vr = v.reshape(world, k, *v.shape[1:])
+                        if not torch.equal(vr, vr[:, :1].expand_as(vr)):
+                            pre_dedup_all = False
+                            break
+
+            if (not pre_dedup_all) and k > 1 and (not force):
+                return None
+
             x = cb["x_t"]["bb_ca"].float()
             d = torch.cdist(x, x, p=2.0, compute_mode="donot_use_mm_for_euclid_dist")
             grid = self._bins_grid.to(device=x.device, dtype=d.dtype)
-            bins_stacked = torch.bucketize(d, grid).to(torch.int32).reshape(world, nn2).contiguous()
+            bins_stacked = torch.bucketize(d, grid).to(torch.int32).reshape(world, total_elems).contiguous()
+
+            if pre_dedup_all and k > 1:
+                cb_c = {}
+                for ck, cv in cb.items():
+                    if torch.is_tensor(cv) and cv.shape[0] == b_tot:
+                        cb_c[ck] = cv[::k].contiguous()
+                    elif isinstance(cv, dict):
+                        cb_c[ck] = {
+                            sk: (sv[::k].contiguous() if (torch.is_tensor(sv) and sv.shape[0] == b_tot) else sv)
+                            for sk, sv in cv.items()
+                        }
+                    else:
+                        cb_c[ck] = cv
+                k_c = 1
+            else:
+                cb_c = cb
+                k_c = k
+            b_c_tot = world * k_c
+            elems_c = k_c * nn2
 
             def _eval_fc(fc):
-                f = fc(cb)
+                f = fc(cb_c)
                 if f.ndim == 2:
                     f = f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1)
                 return f
@@ -704,49 +1043,57 @@ class ResidentPairBuilder:
                 if f.dtype == torch.bool:
                     mx, idx = f.max(-1)
                     if bool((f.sum(-1, dtype=torch.int32) <= 1).all()):
-                        return torch.where(mx, idx, d_dim).reshape(world, nn2).to(torch.int32).contiguous()
+                        return torch.where(mx, idx, d_dim).reshape(world, elems_c).to(torch.int32).contiguous()
                     return None
                 ff = f if f.dtype == torch.float32 else f.float()
                 mx, idx = ff.max(-1)
                 s = ff.sum(-1)
                 if bool(((mx == 0) | (mx == 1)).all() and (s == mx).all() and (ff.min() >= 0)):
-                    return torch.where(mx > 0.5, idx, d_dim).reshape(world, nn2).to(torch.int32).contiguous()
+                    return torch.where(mx > 0.5, idx, d_dim).reshape(world, elems_c).to(torch.int32).contiguous()
                 return None
 
             def _direct_onehot_idx(fc, d_dim: int):
                 nm = type(fc).__name__
-                if nm == "TokenBondPathLengthPairFeat" and "token_bond_path_length" in cb and int(getattr(fc, "dim", -1)) == d_dim:
-                    pl = cb["token_bond_path_length"]
-                    if pl.shape == (world, n, n) and bool((pl >= 0).all()):
-                        return pl.clamp(max=d_dim - 1).to(torch.int32).reshape(world, nn2).contiguous()
+                if nm == "TokenBondPathLengthPairFeat" and "token_bond_path_length" in cb_c and int(getattr(fc, "dim", -1)) == d_dim:
+                    pl = cb_c["token_bond_path_length"]
+                    if pl.shape == (b_c_tot, n, n) and bool((pl >= 0).all()):
+                        return pl.clamp(max=d_dim - 1).to(torch.int32).reshape(world, elems_c).contiguous()
                 elif nm == "BondOrderPairFeat" and int(getattr(fc, "num_bond_orders", -1)) == d_dim:
-                    if "bond_order" not in cb:
-                        return torch.full((world, nn2), d_dim, dtype=torch.int32)
-                    bo = cb["bond_order"]
-                    if bo.shape == (world, n, n) and bool(((bo >= 0) & (bo < d_dim)).all()):
-                        return bo.to(torch.int32).reshape(world, nn2).contiguous()
+                    if "bond_order" not in cb_c:
+                        return torch.full((world, elems_c), d_dim, dtype=torch.int32)
+                    bo = cb_c["bond_order"]
+                    if bo.shape == (b_c_tot, n, n) and bool(((bo >= 0) & (bo < d_dim)).all()):
+                        return bo.to(torch.int32).reshape(world, elems_c).contiguous()
                 return None
 
-            oh_stacked = []
+            large_oh_full: list[tuple[str, torch.Tensor]] = []
             for fc, cols, _boff, _bw in self.large_oh:
                 idx_t = _direct_onehot_idx(fc, len(cols))
                 if idx_t is None:
                     idx_t = _fast_onehot_idx(_eval_fc(fc), len(cols))
                 if idx_t is None:
                     return None
-                oh_stacked.append(("large", idx_t))
+                large_oh_full.append(("large", idx_t))
 
+            small_oh_full: list[tuple[str, torch.Tensor, int]] = []
             for fc, cols, _moff in self.small_oh:
                 idx_t = _direct_onehot_idx(fc, len(cols))
                 if idx_t is None:
                     idx_t = _fast_onehot_idx(_eval_fc(fc), len(cols))
                 if idx_t is None:
                     return None
-                oh_stacked.append(("small", idx_t))
+                small_oh_full.append(("small", idx_t, len(cols) + 1))
 
-            idx_s = torch.zeros(world, n, n, dtype=torch.int32)
+            idx_s = torch.zeros(b_c_tot, n, n, dtype=torch.int32)
             bit_i = 0
             for fc, cols, is_tern, _moff in self.scalar_meta:
+                bit_i, handled, ok_sc = self._direct_scalar_acc(
+                    fc, cols, is_tern, cb_c, b_c_tot, n, idx_s, bit_i, self._n_bin,
+                )
+                if handled:
+                    if not ok_sc:
+                        return None
+                    continue
                 f = _eval_fc(fc)
                 is_bool = f.dtype == torch.bool
                 ff = f if (is_bool or f.dtype == torch.float32) else f.float()
@@ -754,49 +1101,128 @@ class ResidentPairBuilder:
                     ch = ff[..., j]
                     if is_tern:
                         if is_bool:
-                            idx_s = idx_s + (ch.to(torch.int32) << self._n_bin)
+                            idx_s.add_(ch, alpha=(1 << self._n_bin))
                         elif not bool(((ch == 0) | (ch == 1) | (ch == -1)).all()):
                             return None
                         else:
-                            tv = torch.where(ch > 0.5, 1, torch.where(ch < -0.5, 2, 0)).to(torch.int32)
-                            idx_s = idx_s + (tv << self._n_bin)
+                            idx_s.add_(ch > 0.5, alpha=(1 << self._n_bin))
+                            idx_s.add_(ch < -0.5, alpha=(2 << self._n_bin))
                     else:
                         if is_bool:
-                            idx_s = idx_s + (ch.to(torch.int32) << bit_i)
+                            idx_s.add_(ch, alpha=(1 << bit_i))
                         elif not bool(((ch == 0) | (ch == 1)).all()):
                             return None
                         else:
-                            idx_s = idx_s + ((ch > 0.5).to(torch.int32) << bit_i)
+                            idx_s.add_(ch > 0.5, alpha=(1 << bit_i))
                         bit_i += 1
 
-            sc_all = idx_s.reshape(world, nn2).contiguous()
-            sc_stacked = sc_all if self.misc_w > 0 else None
-            idx_list = [t for _, t in oh_stacked]
-            if sc_stacked is not None:
-                idx_list.append(sc_stacked)
-            idx_list.append(bins_stacked)
-            idx_all = torch.stack(idx_list, dim=1).contiguous()
-            pair_stacked = {
-                "dedup_all": True,
+            raw_sc_all = idx_s.reshape(world, elems_c).contiguous()
+
+            # Build compact packed uint32 buffer for 1-op pair_embed_pack kernel.
+            packed_u32_full = None
+            if self._can_pair_embed and (total_elems % 32 == 0):
+                const_fields = (
+                    [t.reshape(world, k_c, nn2) for _, t in large_oh_full]
+                    + [t.reshape(world, k_c, nn2) for _, t, _ in small_oh_full]
+                )
+                if self._embed_has_scalar:
+                    const_fields.append(raw_sc_all.reshape(world, k_c, nn2))
+                bins_3d = bins_stacked.reshape(world, k, nn2)
+                if self._embed_pack_bytes == 3 and len(const_fields) == 3:
+                    c_acc = (
+                        const_fields[0].bitwise_left_shift(8)
+                        .bitwise_or(const_fields[1].bitwise_left_shift(16))
+                        .bitwise_or(const_fields[2].bitwise_left_shift(20))
+                    )
+                    packed_u32_full = bins_3d.bitwise_or(c_acc).reshape(world, total_elems // 32, 32).contiguous()
+                elif self._embed_pack_bytes == 1 and self._embed_w_u32 == 1 and len(const_fields) <= 3:
+                    if not const_fields:
+                        packed_u32_full = bins_3d.reshape(world, total_elems // 32, 32).contiguous()
+                    else:
+                        c_acc = const_fields[0].bitwise_left_shift(8)
+                        if len(const_fields) >= 2:
+                            c_acc = c_acc.bitwise_or(const_fields[1].bitwise_left_shift(16))
+                        if len(const_fields) >= 3:
+                            c_acc = c_acc.bitwise_or(const_fields[2].bitwise_left_shift(24))
+                        packed_u32_full = bins_3d.bitwise_or(c_acc).reshape(world, total_elems // 32, 32).contiguous()
+                else:
+                    u16_fields = [bins_stacked]
+                    for cf in const_fields:
+                        if cf.shape[1] == 1 and k > 1:
+                            cf = cf.expand(world, k, nn2)
+                        u16_fields.append(cf.reshape(world, total_elems))
+                    packed_u32_full = self._pack_u32_fields(u16_fields, world, total_elems)
+
+            # Match encode_static's _fuse_small_oh representation for fallback / EncodedPair fields.
+            if self._fuse_small_oh:
+                fused_sc_all = raw_sc_all.clone()
+                stride = self._n_scalar_states
+                for _, idx_t, rad in small_oh_full:
+                    fused_sc_all.add_(idx_t, alpha=stride)
+                    stride *= rad
+                oh_full = large_oh_full
+            else:
+                fused_sc_all = raw_sc_all
+                oh_full = large_oh_full + [(kind, t) for kind, t, _ in small_oh_full]
+
+            if pre_dedup_all:
+                dedup_all = True
+                rank_dedup = [True] * world
+            else:
+                rank_dedup_mask = torch.ones(world, dtype=torch.bool)
+                for _, t in oh_full:
+                    v = t.reshape(world, k, nn2)
+                    rank_dedup_mask &= (v == v[:, :1]).all(dim=(1, 2))
+                if self.misc_w > 0:
+                    v = fused_sc_all.reshape(world, k, nn2)
+                    rank_dedup_mask &= (v == v[:, :1]).all(dim=(1, 2))
+                dedup_all = bool(rank_dedup_mask.all().item())
+                rank_dedup = [bool(x) for x in rank_dedup_mask.tolist()]
+
+            if pre_dedup_all:
+                oh_stacked = oh_full
+                sc_stacked = fused_sc_all if self.misc_w > 0 else None
+            elif dedup_all and k > 1:
+                oh_stacked = [(kind, t.reshape(world, k, nn2)[:, 0].contiguous()) for kind, t in oh_full]
+                sc_stacked = fused_sc_all.reshape(world, k, nn2)[:, 0].contiguous() if self.misc_w > 0 else None
+            else:
+                oh_stacked = oh_full
+                sc_stacked = fused_sc_all if self.misc_w > 0 else None
+
+            pair_stacked: dict = {
+                "dedup_all": dedup_all,
                 "onehot": oh_stacked,
                 "scalar": sc_stacked,
                 "bins": bins_stacked,
-                "idx_all": idx_all,
+                "packed_u32_full": packed_u32_full,
             }
-            static_encs = [
-                EncodedPair(
-                    k=1,
-                    n=n,
-                    bins_step=bins_stacked[r:r + 1],
-                    idx_onehot=[(kind, st[r:r + 1]) for kind, st in oh_stacked],
-                    idx_scalar=sc_all[r:r + 1],
-                    dedup=True,
-                    gamma=None,
-                    beta=None,
-                    fallback_const=None,
+            if k == 1:
+                idx_list = [t for _, t in oh_stacked]
+                if sc_stacked is not None:
+                    idx_list.append(sc_stacked)
+                idx_list.append(bins_stacked)
+                pair_stacked["idx_all"] = torch.stack(idx_list, dim=1).contiguous()
+
+            static_encs = []
+            for r in range(world):
+                rd = rank_dedup[r]
+                b_c_r = 1 if rd else k
+                static_encs.append(
+                    EncodedPair(
+                        k=k,
+                        n=n,
+                        bins_step=bins_stacked[r].reshape(k, nn2),
+                        idx_onehot=[
+                            (kind, st[r].reshape(k_c, nn2)[:b_c_r])
+                            for kind, st in oh_full
+                        ],
+                        idx_scalar=fused_sc_all[r].reshape(k_c, nn2)[:b_c_r],
+                        dedup=rd,
+                        gamma=None,
+                        beta=None,
+                        fallback_const=None,
+                    )
                 )
-                for r in range(world)
-            ]
             return static_encs, pair_stacked
 
     def encode_step(self, batch: dict) -> EncodedPair:
@@ -806,9 +1232,26 @@ class ResidentPairBuilder:
             enc.gamma, enc.beta = self.modulation(batch)
         return enc
 
-    def _pack_weights_on_card(self, *, split: bool = True):
+    def _pack_weights_on_card(self, *, split: bool = True, cached: bool = False):
         """Pack current ``linear_out.weight`` [c, k_orig] into 2-part bf16 weights on card (~15-bit mantissa)."""
-        w_host = self.builder.init_repr_factory.linear_out.weight.detach().float()
+        W = self.builder.init_repr_factory.linear_out.weight
+        if cached:
+            key = (int(W.data_ptr()), int(W._version), bool(split))
+            if self._w_cache_key == key and self._w_cache_parts is not None:
+                p0, p1 = self._w_cache_parts
+                all_live = all(t.is_allocated() for t in p0) and (p1 is None or all(t.is_allocated() for t in p1))
+                if all_live:
+                    return p0, p1
+            if self._w_cache_parts is not None:
+                for grp in self._w_cache_parts:
+                    if grp is not None:
+                        for t in grp:
+                            if t is not None and t.is_allocated():
+                                ttnn.deallocate(t)
+                self._w_cache_parts = None
+                self._w_cache_key = None
+
+        w_host = W.detach().float()
         w_pack = torch.zeros(self.c, self.k_pack, dtype=torch.float32)
         w_pack[:, self._pack_cols] = w_host[:, self._orig_cols]
 
@@ -830,12 +1273,85 @@ class ResidentPairBuilder:
             return hi, lo
 
         if not split:
-            w_all_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack.contiguous()))
-            return w_all_parts, None
+            res = (tuple(_up_bf16_rep(p) for p in _split2(w_pack.contiguous())), None)
+        else:
+            ws_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, :self.step_w].contiguous()))
+            wc_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, self.step_w:].contiguous()))
+            res = (ws_parts, wc_parts)
 
-        ws_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, :self.step_w].contiguous()))
-        wc_parts = tuple(_up_bf16_rep(p) for p in _split2(w_pack[:, self.step_w:].contiguous()))
-        return ws_parts, wc_parts
+        if cached:
+            self._w_cache_key = (int(W.data_ptr()), int(W._version), bool(split))
+            self._w_cache_parts = res
+        return res
+
+    def _get_lnw_tt(self, lnw: torch.Tensor):
+        """Return cached replicated ``[1, 1, 1, c]`` fp32 TILE ``ln_out.weight`` on card."""
+        key = (int(lnw.data_ptr()), int(lnw._version))
+        if (
+            self._lnw_cache_key == key
+            and self._lnw_cache_tt is not None
+            and self._lnw_cache_tt.is_allocated()
+        ):
+            return self._lnw_cache_tt
+        if self._lnw_cache_tt is not None and self._lnw_cache_tt.is_allocated():
+            ttnn.deallocate(self._lnw_cache_tt)
+        t = ttnn.from_torch(
+            lnw.detach().float().reshape(1, 1, 1, self.c).contiguous(),
+            dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device,
+        )
+        self._lnw_cache_key = key
+        self._lnw_cache_tt = t
+        return t
+
+    def _dw_pack_matmul(self, dx_hi, dx_lo, F_all, m_tot: int, cfg, cg_kw: dict):
+        """Compute ``dW_pack = (dx_hi + dx_lo)^T @ F_all`` in fp32 using split-K=32 when eligible."""
+        from .device_optim import _safe_dealloc
+
+        c, k_pack = self.c, self.k_pack
+        # Split-K=32 saturates all Tensix cores for narrow [384, 128] output shapes (~2.3x faster).
+        split_k = 32
+        if (m_tot % (split_k * 32) == 0) and (c % 32 == 0) and (k_pack % 32 == 0):
+            m_sub = m_tot // split_k
+            dx_hi_3d = ttnn.reshape(dx_hi, [split_k, m_sub, c])
+            dx_lo_3d = ttnn.reshape(dx_lo, [split_k, m_sub, c])
+            F_3d = ttnn.reshape(F_all, [split_k, m_sub, k_pack])
+            dw0_b = ttnn.matmul(dx_hi_3d, F_3d, transpose_a=True, dtype=ttnn.float32, compute_kernel_config=cfg)
+            dw1_b = ttnn.matmul(dx_lo_3d, F_3d, transpose_a=True, dtype=ttnn.float32, compute_kernel_config=cfg)
+            _safe_dealloc(dx_hi_3d, keep=dx_hi)
+            _safe_dealloc(dx_lo_3d, keep=dx_lo)
+            _safe_dealloc(F_3d, keep=F_all)
+            ttnn.deallocate(dx_hi)
+            ttnn.deallocate(dx_lo)
+            ttnn.deallocate(F_all)
+            cur = ttnn.add(dw0_b, dw1_b)
+            ttnn.deallocate(dw0_b)
+            ttnn.deallocate(dw1_b)
+            s = split_k
+            while s > 1:
+                h = s // 2
+                a = ttnn.slice(cur, [0, 0, 0], [h, c, k_pack])
+                b = ttnn.slice(cur, [h, 0, 0], [s, c, k_pack])
+                nxt = ttnn.add(a, b)
+                ttnn.deallocate(a)
+                ttnn.deallocate(b)
+                ttnn.deallocate(cur)
+                cur = nxt
+                s = h
+            dW_pack = ttnn.reshape(cur, [c, k_pack])
+            _safe_dealloc(cur, keep=dW_pack)
+            return dW_pack
+
+        F_2d = ttnn.reshape(F_all, [m_tot, k_pack])
+        dw0 = ttnn.matmul(dx_hi, F_2d, transpose_a=True, dtype=ttnn.float32, compute_kernel_config=cfg, **cg_kw)
+        dw1 = ttnn.matmul(dx_lo, F_2d, transpose_a=True, dtype=ttnn.float32, compute_kernel_config=cfg, **cg_kw)
+        ttnn.deallocate(dx_hi)
+        ttnn.deallocate(dx_lo)
+        _safe_dealloc(F_2d, keep=F_all)
+        ttnn.deallocate(F_all)
+        dW_pack = ttnn.add(dw0, dw1)
+        ttnn.deallocate(dw0)
+        ttnn.deallocate(dw1)
+        return dW_pack
 
     def _mm_f_wt(self, F_bf16, w_parts, cfg):
         """Compute ``F_bf16 @ sum(w_parts)^T`` in fp32 (HiFi4 + fp32_dest_acc, full core grid)."""
@@ -1397,21 +1913,58 @@ class ResidentPairBuilder:
             nn2 = n * n
 
             fused_k1 = (not need_z) and (not allow_dedup)
-            ws_parts, wc_parts = self._pack_weights_on_card(split=not fused_k1)
+            ws_parts, wc_parts = self._pack_weights_on_card(split=not fused_k1, cached=fused_k1)
+            if fused_k1:
+                from ..rfd4 import nontrunk_fused as _ntf
+                if (
+                    _ntf.PAIR_EMBED_FUSED
+                    and self._can_pair_embed
+                    and _ntf.is_real_device(self.device)
+                    and ((k * nn2) % 32 == 0)
+                    and not any(e.fallback_const is not None for e in encs)
+                ):
+                    packed_u32 = None if pair_stacked is None else pair_stacked.get("packed_u32_full")
+                    if packed_u32 is None:
+                        if pair_stacked is not None and "bins" in pair_stacked and "onehot" in pair_stacked:
+                            packed_u32 = self._pack_u32_from_pair_stacked(pair_stacked, encs)
+                        else:
+                            packed_u32 = self._pack_u32_from_encs(encs)
+                    packed_tt = put_sharded(
+                        packed_u32, self.device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                    )
+                    F_all = _ntf.pair_embed_pack(
+                        packed_tt,
+                        k_pack=self.k_pack,
+                        oh_specs=self._embed_oh_specs,
+                        has_scalar=self._embed_has_scalar,
+                        misc_off=self.misc_off,
+                        bin_slots=self._scalar_bin_slots,
+                        tern_slot=self._scalar_tern_slot,
+                        pack_bytes=self._embed_pack_bytes,
+                    )
+                    ttnn.deallocate(packed_tt)
+                    cache = _PairStepCache(k, n, False, None, F_all, None, ws_parts, owns_ws=False)
+                    return None, cache
+
             if pair_stacked is not None:
                 bins_stacked = pair_stacked["bins"]
             else:
                 bins_stacked = torch.cat([e.bins_step.reshape(1, k * nn2) for e in encs], dim=0).contiguous()
+            use_ps = (
+                pair_stacked
+                if (pair_stacked is not None and (allow_dedup or not pair_stacked.get("dedup_all", True)))
+                else None
+            )
             F_const, F_step_k = self._build_f_const_and_step_spmd(
                 encs, dedup_all,
-                pair_stacked=(pair_stacked if allow_dedup else None),
+                pair_stacked=use_ps,
                 bins_stacked=bins_stacked,
             )
             if fused_k1:
                 F_all = ttnn.concat([F_step_k, F_const], dim=-1)
                 ttnn.deallocate(F_step_k)
                 ttnn.deallocate(F_const)
-                cache = _PairStepCache(k, n, False, None, F_all, None, ws_parts)
+                cache = _PairStepCache(k, n, False, None, F_all, None, ws_parts, owns_ws=False)
                 return None, cache
 
             C_flat = self._mm_f_wt(F_const, wc_parts, cfg)
@@ -1512,6 +2065,15 @@ class ResidentPairBuilder:
         W, lnw = fac.linear_out.weight, fac.ln_out.weight
 
         fused_all = all_candidates and (cache.C is None) and (cache.F_step_k is None)
+        from ..rfd4 import nontrunk_fused as _ntf
+        use_fused_norm = (
+            _ntf.PAIR_NORM_FUSED
+            and _ntf.is_real_device(self.device)
+            and (nn2 % 32 == 0)
+            and (c % 32 == 0)
+            and (c // 32 <= 16)
+            and (b_local <= 32)
+        )
         with ag.no_grad():
             if fused_all:
                 F_all_saved = cache.F_const
@@ -1519,8 +2081,9 @@ class ResidentPairBuilder:
                 F_step_w = None
                 F_const_w = None
                 x_flat = self._mm_f_wt(F_all_saved, cache.ws_parts, cfg)
-                for t in cache.ws_parts:
-                    ttnn.deallocate(t)
+                if cache.owns_ws:
+                    for t in cache.ws_parts:
+                        ttnn.deallocate(t)
                 cache.ws_parts = None
                 x_w = ttnn.reshape(x_flat, (b_local, n, n, c))
                 _safe_dealloc(x_flat, keep=x_w)
@@ -1569,8 +2132,9 @@ class ResidentPairBuilder:
                     cache.C = None
 
                 rows_flat = self._mm_f_wt(F_step_w, cache.ws_parts, cfg)
-                for t in cache.ws_parts:
-                    ttnn.deallocate(t)
+                if cache.owns_ws:
+                    for t in cache.ws_parts:
+                        ttnn.deallocate(t)
                 cache.ws_parts = None
 
                 rows_w = ttnn.reshape(rows_flat, (b_local, n, n, c))
@@ -1579,17 +2143,23 @@ class ResidentPairBuilder:
                 ttnn.deallocate(rows_w)
                 ttnn.deallocate(C_w)
 
-            w_tt = ttnn.from_torch(lnw.detach().float().reshape(1, 1, 1, c).contiguous(),
-                                   dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device)
+            w_tt = self._get_lnw_tt(lnw)
             g_tt = put_sharded(gamma_w.detach().float().reshape(n_ex, 1, 1, c),
                                self.device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
             b_tt = put_sharded(beta_w.detach().float().reshape(n_ex, 1, 1, c),
                                self.device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-            z, n1, r1, bb, r2 = _norm_adaln_on_card(
-                x_w, w_tt, g_tt, b_tt, self.e1, self.e2, c, cfg, cg, return_saved=True,
-            )
-            ttnn.deallocate(x_w)
-            ttnn.deallocate(b_tt)
+            if use_fused_norm:
+                fwd_dt = dtype if dtype in (ttnn.float32, ttnn.bfloat16) else ttnn.float32
+                z = _ntf.pair_norm_adaln_fwd(x_w, w_tt, g_tt, b_tt, self.e1, self.e2, out_dtype=fwd_dt)
+                ttnn.deallocate(b_tt)
+                n1 = r1 = bb = r2 = None
+            else:
+                z, n1, r1, bb, r2 = _norm_adaln_on_card(
+                    x_w, w_tt, g_tt, b_tt, self.e1, self.e2, c, cfg, cg, return_saved=True,
+                )
+                ttnn.deallocate(x_w)
+                x_w = None
+                ttnn.deallocate(b_tt)
             if dtype is not None and z.dtype != dtype:
                 z32, z = z, ttnn.typecast(z, dtype)
                 ttnn.deallocate(z32)
@@ -1604,7 +2174,7 @@ class ResidentPairBuilder:
             if (w_wants or l_wants) and not any(t.requires_grad for t in leaves):
                 leaves.append(ag.Tensor(w_tt, requires_grad=True))
             if not (w_wants or l_wants or Gl.requires_grad or Bl.requires_grad):
-                for t in (n1, r1, bb, r2, F_all_saved, F_step_w, F_const_w, w_tt, g_tt):
+                for t in (x_w, n1, r1, bb, r2, F_all_saved, F_step_w, F_const_w, g_tt):
                     if t is not None:
                         ttnn.deallocate(t)
                 return ag.Tensor(z)
@@ -1617,7 +2187,7 @@ class ResidentPairBuilder:
             l_wants = bool(Ll.requires_grad)
             leaves = [Wl, Ll, Gl, Bl]
             if not any(t.requires_grad for t in leaves):
-                for t in (n1, r1, bb, r2, F_all_saved, F_step_w, F_const_w, w_tt, g_tt):
+                for t in (x_w, n1, r1, bb, r2, F_all_saved, F_step_w, F_const_w, g_tt):
                     if t is not None:
                         ttnn.deallocate(t)
                 return ag.Tensor(z)
@@ -1627,6 +2197,72 @@ class ResidentPairBuilder:
 
         def make():
             def bw(g):
+                if use_fused_norm:
+                    g_in = g
+                    g_owned = False
+                    if g_in.dtype not in (ttnn.float32, ttnn.bfloat16):
+                        g_in = ttnn.typecast(g_in, ttnn.bfloat16)
+                        g_owned = True
+                    dBl, dGl, d_lnw, dx_hi, dx_lo = _ntf.pair_norm_adaln_bw(
+                        x_w, g_in, w_tt, g_tt, self.e1, self.e2,
+                        do_bl=bool(Bl.requires_grad),
+                        do_gl=bool(Gl.requires_grad),
+                        do_lnw=bool(l_wants),
+                        do_dx=bool(w_wants),
+                    )
+                    ttnn.deallocate(x_w)
+                    ttnn.deallocate(g_tt)
+                    if g_owned:
+                        ttnn.deallocate(g_in)
+                    if Bl.requires_grad and dBl is not None:
+                        Bl.add_grad(dBl)
+                    elif dBl is not None:
+                        ttnn.deallocate(dBl)
+                    if Gl.requires_grad and dGl is not None:
+                        Gl.add_grad(dGl)
+                    elif dGl is not None:
+                        ttnn.deallocate(dGl)
+                    if l_wants and d_lnw is not None:
+                        if dev_pair_grads is not None:
+                            d_lnw_1d = ttnn.reshape(d_lnw, (c,))
+                            _safe_dealloc(d_lnw, keep=d_lnw_1d)
+                            dev_pair_grads["glue.pair_repr_builder.init_repr_factory.ln_out.weight"] = d_lnw_1d
+                        else:
+                            Ll.add_grad(d_lnw)
+                    elif d_lnw is not None:
+                        ttnn.deallocate(d_lnw)
+                    if w_wants:
+                        if F_all_saved is not None:
+                            F_all = F_all_saved
+                        else:
+                            F_all = ttnn.concat([F_step_w, F_const_w], dim=-1)
+                            ttnn.deallocate(F_step_w)
+                            ttnn.deallocate(F_const_w)
+                        dW_pack = self._dw_pack_matmul(dx_hi, dx_lo, F_all, b_local * nn2, cfg, cg_kw)
+                        dp_hi, dp_lo = _split2_bf16(dW_pack)
+                        ttnn.deallocate(dW_pack)
+                        u0 = ttnn.matmul(dp_hi, p_inv, dtype=ttnn.float32, compute_kernel_config=cfg, **cg_kw)
+                        u1 = ttnn.matmul(dp_lo, p_inv, dtype=ttnn.float32, compute_kernel_config=cfg, **cg_kw)
+                        ttnn.deallocate(dp_hi)
+                        ttnn.deallocate(dp_lo)
+                        dW_pad = ttnn.add(u0, u1)
+                        ttnn.deallocate(u0)
+                        ttnn.deallocate(u1)
+                        if k_orig_pad != k_orig:
+                            dW = ttnn.slice(dW_pad, [0, 0], [c, k_orig])
+                            _safe_dealloc(dW_pad, keep=dW)
+                        else:
+                            dW = dW_pad
+                        if dev_pair_grads is not None:
+                            dev_pair_grads["glue.pair_repr_builder.init_repr_factory.linear_out.weight"] = dW
+                        else:
+                            Wl.add_grad(dW)
+                    else:
+                        for t in (dx_hi, dx_lo, F_all_saved, F_step_w, F_const_w):
+                            if t is not None:
+                                ttnn.deallocate(t)
+                    return
+
                 mean = lambda v: ag._row_mean(v, cfg, c)
                 g_owned = False
                 if g.dtype != ttnn.float32:
@@ -1677,7 +2313,6 @@ class ResidentPairBuilder:
                         Ll.add_grad(d_lnw)
                 if w_wants:
                     ttnn.multiply(da, w_tt, output_tensor=da)
-                    ttnn.deallocate(w_tt)
                     dn1 = da
                     dn1n1 = ttnn.multiply(dn1, n1)
                     mdn = mean(dn1n1)
@@ -1697,23 +2332,12 @@ class ResidentPairBuilder:
                         F_all = ttnn.concat([F_step_w, F_const_w], dim=-1)
                         ttnn.deallocate(F_step_w)
                         ttnn.deallocate(F_const_w)
-                    F_2d = ttnn.reshape(F_all, [b_local * nn2, k_pack])
                     dx_2d = ttnn.reshape(dx, [b_local * nn2, c])
                     dx_hi, dx_lo = _split2_bf16(dx_2d)
                     _safe_dealloc(dx_2d, keep=dx)
                     ttnn.deallocate(dx)
 
-                    dw0 = ttnn.matmul(dx_hi, F_2d, transpose_a=True, dtype=ttnn.float32,
-                                      compute_kernel_config=cfg, **cg_kw)
-                    dw1 = ttnn.matmul(dx_lo, F_2d, transpose_a=True, dtype=ttnn.float32,
-                                      compute_kernel_config=cfg, **cg_kw)
-                    ttnn.deallocate(dx_hi)
-                    ttnn.deallocate(dx_lo)
-                    _safe_dealloc(F_2d, keep=F_all)
-                    ttnn.deallocate(F_all)
-                    dW_pack = ttnn.add(dw0, dw1)
-                    ttnn.deallocate(dw0)
-                    ttnn.deallocate(dw1)
+                    dW_pack = self._dw_pack_matmul(dx_hi, dx_lo, F_all, b_local * nn2, cfg, cg_kw)
 
                     dp_hi, dp_lo = _split2_bf16(dW_pack)
                     ttnn.deallocate(dW_pack)
@@ -1734,7 +2358,7 @@ class ResidentPairBuilder:
                     else:
                         Wl.add_grad(dW)
                 else:
-                    for t in (da, n1, r1, w_tt, F_all_saved, F_step_w, F_const_w):
+                    for t in (da, n1, r1, F_all_saved, F_step_w, F_const_w):
                         if t is not None:
                             ttnn.deallocate(t)
             return bw
@@ -1959,6 +2583,26 @@ class ResidentPairBuilder:
         w_wants = bool(W.requires_grad)
         l_wants = bool(lnw.requires_grad)
 
+        from ..rfd4 import nontrunk_fused as _ntf
+        nn2 = n * n
+        if (
+            _ntf.PAIR_EMBED_FUSED
+            and _ntf.PAIR_NORM_FUSED
+            and self._can_pair_embed
+            and _ntf.is_real_device(self.device)
+            and (nn2 % 32 == 0)
+            and (c % 32 == 0)
+            and (c // 32 <= 16)
+            and not any(e.fallback_const is not None for e in encs)
+        ):
+            _, pair_cache = self.candidates_spmd(
+                encs, dtype=dtype, pair_stacked=pair_stacked, need_z=False, allow_dedup=False,
+            )
+            return self.winner_taped_spmd(
+                pair_cache, encs, None, gamma_w, beta_w, bridge, dtype=dtype,
+                dev_pair_grads=dev_pair_grads,
+            )
+
         idx_all = pair_stacked.get("idx_all")
         if idx_all is None:
             idx_list = [t for _, t in pair_stacked["onehot"]]
@@ -2035,6 +2679,17 @@ class ResidentPairBuilder:
 
     def deallocate(self) -> None:
         for t in [self._P_pack_to_orig, self._tbl_step, self._tbl_scalar,
+                  self._lnw_cache_tt,
                   *self._tbl_large_oh, *self._tbl_small_oh]:
             if t is not None and t.is_allocated():
                 ttnn.deallocate(t)
+        self._lnw_cache_tt = None
+        self._lnw_cache_key = None
+        if self._w_cache_parts is not None:
+            for grp in self._w_cache_parts:
+                if grp is not None:
+                    for t in grp:
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+            self._w_cache_parts = None
+            self._w_cache_key = None
