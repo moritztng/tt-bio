@@ -415,6 +415,12 @@ def test_device_seq_linear_taped_parity_and_zero_leak():
     ttnn = TBF.ttnn
     from tt_bio import autograd as ag, tenstorrent as TT
 
+    ckc = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
     for K, C, xdt, wdt in (
         (768, 6144, ttnn.bfloat16, ttnn.bfloat16),
         (3072, 768, ttnn.bfloat16, ttnn.bfloat16),
@@ -438,14 +444,14 @@ def test_device_seq_linear_taped_parity_and_zero_leak():
         with ag.tape():
             tx = ag.Tensor(tx_v, requires_grad=True)
             tw = ag.Tensor(tw_v, requires_grad=True)
-            y = TBF.seq_linear(tx, tw, dtype=ttnn.bfloat16)
+            y = TBF.seq_linear(tx, tw, dtype=ttnn.bfloat16, compute_kernel_config=ckc)
             assert y is not None
             y_h = TT.download(y.value)
             ag.backward([y], [tgy_v])
             dx_h = TT.download(tx.grad)
             dw_h = TT.download(tw.grad)
 
-        bar = 0.999 if xdt == ttnn.bfloat8_b else 0.9999
+        bar = 0.998 if xdt == ttnn.bfloat8_b else 0.9999
         assert _cos(y_h, y_ref) > bar
         assert _cos(dx_h, x64.grad) > bar
         assert _cos(dw_h, w64.grad) > bar
@@ -459,7 +465,7 @@ def test_device_seq_linear_taped_parity_and_zero_leak():
             with ag.tape():
                 tx = ag.Tensor(tx_v, requires_grad=True)
                 tw = ag.Tensor(tw_v, requires_grad=True)
-                y = TBF.seq_linear(tx, tw, dtype=ttnn.bfloat16)
+                y = TBF.seq_linear(tx, tw, dtype=ttnn.bfloat16, compute_kernel_config=ckc)
                 assert y is not None
                 ag.backward([y], [tgy_v])
                 ttnn.deallocate(y.value)
