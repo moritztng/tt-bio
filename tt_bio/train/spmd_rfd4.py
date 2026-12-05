@@ -1340,41 +1340,69 @@ class SPMDZero1Step:
                 grad_shards = self.muon_sharder.reduce_scatter_grads(
                     dev_grads, self.device, disabled=dis
                 )
-                if not self.replicated_names:
-                    # Pre-pack unsharded Muon + AdamW grads into optimizer buckets ONCE before CCL.
-                    # All-reduce is linear, so reducing ~25-30 packed buckets is bit-exact to
-                    # reducing ~450 individual grads while cutting DeviceCCLReducer pack/unpack
-                    # ops and traced gnorm staging inputs by ~15x.
-                    packed_to_reduce = {}
-                    raw_rem_muon = []
-                    rem_muon_idx = 0
-                    for bk in opt._muon_buckets:
-                        if any(nm in sh_names for nm in bk.names):
+                # Pre-pack unsharded Muon + AdamW grads into optimizer buckets ONCE before CCL.
+                # All-reduce is linear, so reducing ~25-30 packed buckets is bit-exact to
+                # reducing ~450 individual grads while cutting DeviceCCLReducer pack/unpack
+                # ops and traced gnorm staging inputs by ~15x. Handles pure non-replicated,
+                # pure replicated (host_glue), and mixed buckets exactly.
+                packed_to_reduce = {}
+                pre_owned_keys = set()
+                mixed_raw_keys = []
+                rep_set = self.replicated_names
+
+                def _prep_buckets(buckets, prefix):
+                    spec = []
+                    for idx, bk in enumerate(buckets):
+                        if prefix == "m" and any(nm in sh_names for nm in bk.names):
                             continue
-                        g_b, flags = opt._pack_grads(bk, rem_in, dis)
-                        key = f"__m:{rem_muon_idx}" if g_b is not None else None
-                        if key is not None:
-                            packed_to_reduce[key] = g_b
-                        raw_rem_muon.append((bk, key, flags))
-                        rem_muon_idx += 1
-                    raw_adam = []
-                    for adam_idx, bk in enumerate(opt._adam_buckets):
-                        g_b, flags = opt._pack_grads(bk, rem_in, dis)
-                        key = f"__a:{adam_idx}" if g_b is not None else None
-                        if key is not None:
-                            packed_to_reduce[key] = g_b
-                        raw_adam.append((bk, key, flags))
-                    reduced_packed = self.reducer(packed_to_reduce) if packed_to_reduce else {}
-                    for key, g_pre in packed_to_reduce.items():
-                        _safe_dealloc(g_pre, keep=reduced_packed.get(key))
-                    packed_rem_muon = [(bk, reduced_packed.get(k) if k is not None else None, fl)
-                                       for bk, k, fl in raw_rem_muon]
-                    packed_adam = [(bk, reduced_packed.get(k) if k is not None else None, fl)
-                                   for bk, k, fl in raw_adam]
-                    prepacked_rem = (packed_rem_muon, packed_adam)
-                    rem_grads = {}
-                else:
-                    rem_grads = self.reducer(rem_in)
+                        n_rep = sum(1 for nm in bk.names if nm in rep_set)
+                        if n_rep == 0:
+                            g_b, flags = opt._pack_grads(bk, rem_in, dis)
+                            key = f"__{prefix}:{idx}" if g_b is not None else None
+                            if key is not None:
+                                packed_to_reduce[key] = g_b
+                                pre_owned_keys.add(key)
+                            spec.append(("pure", bk, key, g_b, flags))
+                        elif n_rep == len(bk.names):
+                            g_b, flags = opt._pack_grads(bk, rem_in, dis)
+                            spec.append(("rep", bk, None, g_b, flags))
+                        else:
+                            for nm in bk.names:
+                                if nm not in rep_set and nm not in dis and rem_in.get(nm) is not None:
+                                    rkey = f"__raw:{nm}"
+                                    packed_to_reduce[rkey] = rem_in[nm]
+                                    mixed_raw_keys.append(rkey)
+                            spec.append(("mix", bk, None, None, None))
+                    return spec
+
+                raw_rem_muon = _prep_buckets(opt._muon_buckets, "m")
+                raw_adam = _prep_buckets(opt._adam_buckets, "a")
+                reduced_packed = self.reducer(packed_to_reduce) if packed_to_reduce else {}
+                for key in pre_owned_keys:
+                    _safe_dealloc(packed_to_reduce[key], keep=reduced_packed.get(key))
+
+                def _finish_buckets(spec):
+                    out_list = []
+                    for mode, bk, key, g_b, flags in spec:
+                        if mode == "pure":
+                            out_list.append((bk, reduced_packed.get(key) if key is not None else None, flags))
+                        elif mode == "rep":
+                            out_list.append((bk, g_b, flags))
+                        else:
+                            mix_grads = {
+                                nm: (rem_in.get(nm) if nm in rep_set else reduced_packed.get(f"__raw:{nm}"))
+                                for nm in bk.names
+                            }
+                            g_mix, fl_mix = opt._pack_grads(bk, mix_grads, dis)
+                            out_list.append((bk, g_mix, fl_mix))
+                    return out_list
+
+                packed_rem_muon = _finish_buckets(raw_rem_muon)
+                packed_adam = _finish_buckets(raw_adam)
+                for rkey in mixed_raw_keys:
+                    _safe_dealloc(reduced_packed.get(rkey), keep=packed_to_reduce.get(rkey))
+                prepacked_rem = (packed_rem_muon, packed_adam)
+                rem_grads = {}
         if profile_sync:
             ttnn.synchronize_device(self.device)
             _rs_dt = _time.time() - _ts0
