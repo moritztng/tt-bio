@@ -627,18 +627,26 @@ def run_pair_update_plan(
         zb = None
 
     # 1. Hadamard outer write (reads only xs [B, N, 768] ~ 1.5 MB!)
+    both_opm = None
     if plan.write_live:
-        write_u, write_masked = pu._write(xs, mask)
+        from . import pair_opm_fused as _popm
+        if _popm.can_fuse(z, rd, pu.dtype, pu.pair_write, mask, taping=ops.taping()):
+            both_opm = _popm.pair_opm_residual(z, *pu._factors(xs, mask), mode=pu.pair_write)
+    if both_opm is not None:
+        z_next, zb = both_opm
     else:
-        write_masked = pu.pair_write == "hadamard"
+        if plan.write_live:
+            write_u, write_masked = pu._write(xs, mask)
+        else:
+            write_masked = pu.pair_write == "hadamard"
 
-        def _run_write(x_in, *, _pu=pu):
-            u_, _ = _pu._write(x_in, mask)
-            return u_
+            def _run_write(x_in, *, _pu=pu):
+                u_, _ = _pu._write(x_in, mask)
+                return u_
 
-        write_u = _ckpt_seg(_run_write, xs, nested=nested)
+            write_u = _ckpt_seg(_run_write, xs, nested=nested)
 
-    z_next, zb = _residual(z, write_u, rd, None if write_masked else pair_mask_c, low=pu.dtype)
+        z_next, zb = _residual(z, write_u, rd, None if write_masked else pair_mask_c, low=pu.dtype)
     if not nested or z is not z_orig:
         ttnn.deallocate(z)
     z = z_next
@@ -686,11 +694,15 @@ def run_pair_update_plan(
                 compress_zn=True,
             )
         else:
-            u_tr = compressed_pair_transition(
-                pu, zb, pair_mask_c, eps=EPS,
-                compress_h1=False,
-                compress_zn=False,
-            )
+            from . import pair_transition as _pt
+            if _pt.eligible(zb, pu.tr_w1, pu.tr_w2):
+                u_tr = pu._transition(zb, pair_mask_c)
+            else:
+                u_tr = compressed_pair_transition(
+                    pu, zb, pair_mask_c, eps=EPS,
+                    compress_h1=False,
+                    compress_zn=False,
+                )
     else:
         def _run_tr(h, *, _pu=pu):
             return _pu._transition(h, pair_mask_c)
