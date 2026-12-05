@@ -221,7 +221,10 @@ def _dev_clone_f32(x):
 
 
 def _dev_transpose_2d(x):
-    """Bit-exact 2-D float32 transpose on Tenstorrent (3-part bf16 split)."""
+    """Bit-exact 2-D transpose on Tenstorrent (direct for bf16, 3-part bf16 split for fp32)."""
+    import ttnn
+    if x.dtype == ttnn.bfloat16:
+        return ttnn.transpose(x, -2, -1)
     from .device_optim import transpose_exact_f32
     return transpose_exact_f32(x)
 
@@ -1297,6 +1300,28 @@ class DeviceFolds:
             depth_of[nid] = lv
             by_level.setdefault(lv, []).append(nid)
 
+        # Propagate pure-bf16 consumer property backwards through lossless data-movement ops
+        # (t/slice/view/cat/clone/expand) so 2-D transposes feeding only bf16 serving weights
+        # avoid the 3-part fp32 transpose decomposition while staying 100% bit-exact.
+        _consumers_of: dict[int, list[int]] = {nid: [] for nid in needed}
+        for nid in needed:
+            for inp in self.nodes[nid].inputs:
+                _consumers_of[inp].append(nid)
+        _LOSSLESS_OPS = frozenset({"t", "slice", "view", "cat", "clone", "expand"})
+        pure_bf16: dict[int, bool] = {}
+        for lv in sorted(by_level, reverse=True):
+            for nid in by_level[lv]:
+                ok = True
+                if nid in specs_by_nid:
+                    if not all(sp.dtype == ttnn.bfloat16 for sp in specs_by_nid[nid]):
+                        ok = False
+                if ok:
+                    for c_nid in _consumers_of[nid]:
+                        if self.nodes[c_nid].op not in _LOSSLESS_OPS or not pure_bf16.get(c_nid, False):
+                            ok = False
+                            break
+                pure_bf16[nid] = ok
+
         vals: dict[int, object] = {}
         owned_val: set[int] = set()
 
@@ -1317,6 +1342,8 @@ class DeviceFolds:
                             dt0 = next(iter(dts))
                             if dt0 in (ttnn.bfloat16, ttnn.bfloat8_b):
                                 fast_dt = dt0
+                    elif pure_bf16.get(nid, False):
+                        fast_dt = ttnn.bfloat16
                     t_groups.setdefault((in_shp, fast_dt), []).append(nid)
                 elif node.op == "mul":
                     mul_nids.append(nid)
@@ -1357,6 +1384,17 @@ class DeviceFolds:
                 sp_list = specs_by_nid[nid]
                 for spec in sp_list:
                     rem[nid] -= 1
+                    if (
+                        in_place
+                        and (spec.memory_config is None or spec.handle.memory_config() == spec.memory_config)
+                        and v.memory_config() == spec.handle.memory_config()
+                    ):
+                        if v.dtype == spec.dtype:
+                            if v is not spec.handle:
+                                ttnn.copy(v, spec.handle)
+                        else:
+                            ttnn.typecast(v, spec.dtype, output_tensor=spec.handle)
+                        continue
                     if v.dtype == spec.dtype and rem[nid] == 0 and nid in owned_val:
                         new_h = vals.pop(nid)
                         owned_val.discard(nid)

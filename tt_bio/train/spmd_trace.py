@@ -373,6 +373,7 @@ class PrefetchedStep:
     pair_stacked: Optional[dict] = None            # pre-stacked uint32 pair index tensors
     cond_extracted: Optional[dict] = None          # pre-extracted raw conditioning tensors ([world, ...] if dedup else [world*K, ...])
     cond_extracted_dedup: Optional[dict] = None    # {name: bool} True when channel is K-invariant ([world, ...])
+    stacked_bt: Optional[dict] = None              # pre-stacked [world, ...] batch dict when k_local == 1
     bg_s: float = 0.0                              # wall time spent inside background _compute / _compute_live
 
 
@@ -839,10 +840,14 @@ class SPMDPrefetcher:
             try:
                 from .mesh_dp import stack_batches
                 with torch.no_grad():
+                    _tv0 = _time.perf_counter()
                     stacked_all = stack_batches(rank_bts)
+                    _tv1 = _time.perf_counter()
                     cf_static_2d = fs.cf.try_build_static_2d(stacked_all, pad_to=cf_pad_in)
                     cf_static = None if cf_static_2d is not None else fs.cf.build_static_template(stacked_all, pad_to=cf_pad_in)
+                    _tv2 = _time.perf_counter()
                     fs.ir.build_static_template_into(stacked_all, ir_static)
+                    _tv3 = _time.perf_counter()
 
                     static_encs = None
                     pair_stacked = None
@@ -853,11 +858,18 @@ class SPMDPrefetcher:
                             static_encs, pair_stacked = batched_enc
                         else:
                             static_encs = list(self._inner.map(rp.encode_static, rank_bts))
+                        _tv4 = _time.perf_counter()
                         pcf_all = rp.extract_pair_cond_feats(stacked_all)
                         if pcf_all is not None:
                             pair_cond_feats = [pcf_all[r * k_local:(r + 1) * k_local] for r in range(world)]
                         else:
                             pair_cond_feats = [None] * world
+                    else:
+                        _tv4 = _tv3
+                    _tv5 = _time.perf_counter()
+                    import os as _os
+                    if _os.environ.get("TT_BIO_PF_DEBUG") and step_idx in (0, 6, 7):
+                        print(f"[PF_VEC] step={step_idx} threads={torch.get_num_threads()} stack={(_tv1-_tv0)*1e3:.1f}ms cf={(_tv2-_tv1)*1e3:.1f}ms ir={(_tv3-_tv2)*1e3:.1f}ms enc={(_tv4-_tv3)*1e3:.1f}ms pcf={(_tv5-_tv4)*1e3:.1f}ms enc_batched={batched_enc is not None if rp is not None else None}", flush=True)
 
                     cond_extracted = None
                     cond_extracted_dedup = None
@@ -923,9 +935,13 @@ class SPMDPrefetcher:
                         pair_stacked=pair_stacked,
                         cond_extracted=cond_extracted,
                         cond_extracted_dedup=cond_extracted_dedup,
+                        stacked_bt=stacked_all if k_local == 1 else None,
                         bg_s=round(_time.perf_counter() - _tc0, 5),
                     )
-            except Exception:
+            except Exception as _vec_exc:
+                import os as _os
+                if _os.environ.get("TT_BIO_PF_DEBUG"):
+                    print(f"[PF_DEBUG] vec_fallback step={step_idx}: {type(_vec_exc).__name__}: {_vec_exc}", flush=True)
                 ir_static.zero_()
 
         def _one_rank(item):
@@ -1082,9 +1098,14 @@ class SPMDPrefetcher:
         import time as _time
         t0 = _time.perf_counter()
         rank_items = fetch_fn(self._inner)
+        t1 = _time.perf_counter()
         rank_bts = [it[1] for it in rank_items]
         pref = self._compute(step_idx, rank_bts)
-        pref.bg_s = round(_time.perf_counter() - t0, 5)
+        t2 = _time.perf_counter()
+        pref.bg_s = round(t2 - t0, 5)
+        import os as _os
+        if _os.environ.get("TT_BIO_PF_DEBUG"):
+            print(f"[PF_DEBUG] step={step_idx} fetch={(t1-t0)*1e3:.1f}ms compute={(t2-t1)*1e3:.1f}ms total={(t2-t0)*1e3:.1f}ms", flush=True)
         return rank_items, pref
 
     def submit_live(self, step_idx: int, fetch_fn, *, raws_fn=None) -> None:
