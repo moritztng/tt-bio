@@ -571,6 +571,8 @@ class SPMDZero1Step:
         from ..rfd4.opt_fused import gather_pack_tiles_f32, tile_pack_unpack_eligible
 
         assert self.muon_plan is not None and self.muon_sharder is not None
+        if not hasattr(ttnn, "allocate_tensor_on_device"):
+            return self.muon_sharder.reduce_scatter_width_groups(grads, self.device, disabled=set(disabled))
         rm, _cm = self.mshape
         dis = set(disabled)
         dev = self.device
@@ -658,6 +660,8 @@ class SPMDZero1Step:
         from ..rfd4.opt_fused import gather_pack_tiles_f32, tile_pack_unpack_eligible
 
         assert self.muon_plan is not None and self.muon_sharder is not None
+        if not hasattr(ttnn, "allocate_tensor_on_device"):
+            return self.muon_sharder.all_gather_width_groups(self.sh_master, self.device)
         dev = self.device
         full_wgs = []
         for wg in self.muon_plan.width_groups:
@@ -691,6 +695,28 @@ class SPMDZero1Step:
             full = self._ag_axis_fast(local_blk, 0, deallocate_input=True)
             full_wgs.append(full)
         return full_wgs
+
+    def _can_unpack_width_groups_fast(
+        self,
+        full_wgs: Sequence[object],
+        masters: Mapping[str, object],
+    ) -> bool:
+        """Return True iff every width group can scatter-unpack directly via C++ without MeshTrace staging."""
+        from ..rfd4.opt_fused import tile_pack_unpack_eligible
+
+        if self.muon_plan is None or self.muon_sharder is None:
+            return False
+        for wg, full in zip(self.muon_plan.width_groups, full_wgs):
+            dsts = []
+            for slot in wg.buckets:
+                for nm in slot.names:
+                    dst = masters.get(nm)
+                    if dst is None or tuple(int(d) for d in dst.shape) != (slot.m, wg.cols):
+                        return False
+                    dsts.append(dst)
+            if not tile_pack_unpack_eligible(full, dsts):
+                return False
+        return True
 
     def _unpack_width_groups_fast(
         self,
@@ -771,6 +797,8 @@ class SPMDZero1Step:
             tile_pack_unpack_eligible,
         )
 
+        if not hasattr(ttnn, "allocate_tensor_on_device"):
+            return None
         opt = self.base_opt
         dev = self.device
         rm, cm = self.mshape
@@ -2556,22 +2584,27 @@ class SPMDZero1Step:
         can_in_place_ag = in_place_masters and all(
             opt.master.get(nm) is not None for nm in self.muon_plan.sharded_names
         )
-        ag_traced = False
-        if can_in_place_ag and tracer is not None and getattr(tracer, "enabled", False):
+        ag_done = False
+        if can_in_place_ag and self._can_unpack_width_groups_fast(full_wgs, opt.master):
+            # Direct C++ batched scatter (~11 dispatches total): skips the 786 MB
+            # MeshTrace staging copy (~3.8 ms/step + 786 MB DRAM).
+            self._unpack_width_groups_fast(full_wgs, opt.master)
+            ag_done = True
+        elif can_in_place_ag and tracer is not None and getattr(tracer, "enabled", False):
             ag_key = (
                 self._state_epoch,
                 tuple(tuple(int(d) for d in f.shape) for f in full_wgs),
                 tuple(self._buf_addr(opt.master[nm]) for nm in sorted(self.muon_plan.sharded_names)),
             )
-            ag_traced = tracer.run_in_place_trace(
+            ag_done = tracer.run_in_place_trace(
                 "ag_unpack",
                 ag_key,
                 full_wgs,
-                lambda staged: self._unpack_width_groups_fast(staged, opt.master),
+                lambda staged: self.muon_sharder.unpack_width_groups_in_place(staged, opt.master),
             )
-        if not ag_traced:
+        if not ag_done:
             if can_in_place_ag:
-                self._unpack_width_groups_fast(full_wgs, opt.master)
+                self.muon_sharder.unpack_width_groups_in_place(full_wgs, opt.master)
             else:
                 for wg, full in zip(self.muon_plan.width_groups, full_wgs):
                     for slot in wg.buckets:
