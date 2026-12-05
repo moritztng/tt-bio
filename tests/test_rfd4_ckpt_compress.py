@@ -60,6 +60,32 @@ def test_parse_pair_ckpt_spec_defaults_and_explicit(monkeypatch):
     assert pb.recompute_zn is True
     assert pb.tri_compress_skip_ln is True
 
+    # Tiered TriMul compaction tokens (Tier 0 raw / Tier 1 xw+x / Tier 2 x-only BMM ckpt)
+    pt = parse_pair_ckpt_spec(
+        "pair:split,biases,write,ctrans=0,rzn=1,trans=7,tri=14,cmptri=1,trievict=15,triraw=2,trixw=1,ctrixw=0,ctrix=0",
+        n_groups=8, n_pu=7, micro_bs=4,
+    )
+    assert pt.trans_live == 7
+    assert pt.tri_live == 14
+    assert pt.compress_trans is False
+    assert pt.recompute_zn is True
+    assert pt.compact_tri is True
+    assert pt.tri_evict_mask == 15
+    assert pt.tri_raw_live == 2
+    assert pt.tri_xw_live == 1
+    assert pt.compress_tri_xw is False
+    assert pt.compress_tri_x is False
+
+    # pair:K inherits tiered compaction fields from TT_BIO_PAIR_CKPT
+    monkeypatch.setenv("TT_BIO_PAIR_CKPT", "split,biases,write,ctrans=0,rzn=1,trans=7,tri=14,cmptri=1,trievict=15,triraw=3,trixw=2")
+    pk_env = parse_pair_ckpt_spec("pair:2", n_groups=8, n_pu=7, micro_bs=4)
+    assert pk_env.pair_full_groups == 2
+    assert pk_env.tri_live == 14
+    assert pk_env.tri_evict_mask == 15
+    assert pk_env.tri_raw_live == 3
+    assert pk_env.tri_xw_live == 2
+    monkeypatch.delenv("TT_BIO_PAIR_CKPT", raising=False)
+
     # Low-watermark toggle
     assert is_low_watermark() is False
     set_low_watermark(True)
