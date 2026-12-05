@@ -399,13 +399,15 @@ class SPMDPrefetcher:
         self.res_pair = res_pair
         self.cond_reg = cond_reg
         n_workers = (
-            4 if max_workers is None else max(1, int(max_workers))
+            2 if max_workers is None else max(1, int(max_workers))
         )
         self._inner = ThreadPoolExecutor(max_workers=n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
         self._pending: Optional[Tuple[int, Future]] = None
         self._ir_bufs: Optional[list[torch.Tensor]] = None
         self._ir_buf_shape: Optional[tuple] = None
+        self._cf_bufs: Optional[list[torch.Tensor]] = None
+        self._cf_buf_shape: Optional[tuple] = None
 
     def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
         import time as _time
@@ -536,7 +538,7 @@ class SPMDPrefetcher:
                     cond_extracted[name] = torch.cat(parts, dim=0)
                     cond_extracted_dedup[name] = False
         _tc3 = _time.perf_counter()
-        cand_meta = extract_cand_score_meta(rank_bts)
+        cand_meta = None if k_local == 1 else extract_cand_score_meta(rank_bts)
         _tc4 = _time.perf_counter()
         return PrefetchedStep(
             step_idx=step_idx,
@@ -661,6 +663,8 @@ def cand_conds_and_s0_device(
     dev_masters: Optional[Mapping[str, Any]] = None,
     prefetched: Optional[PrefetchedStep] = None,
     factory_split: Optional[FactoryStaticSplit] = None,
+    need_s0: bool = True,
+    skip_last_cond: bool = False,
 ) -> Tuple[Any, list[Any]]:
     """Compute grad-off candidate ``(s0_tt, ck_tt)`` directly on ``device`` in exact fp32 HiFi4.
 
@@ -698,7 +702,10 @@ def cand_conds_and_s0_device(
     cf_base_h: Optional[torch.Tensor] = None
     if prefetched is not None and factory_split is not None:
         base_dim = factory_split.cf.total_dim
-        ir_feat_h = _eval_dynamic_only(factory_split.ir, rank_bts, prefetched.ir_static, pool=pool, inplace=True)
+        ir_feat_h = (
+            _eval_dynamic_only(factory_split.ir, rank_bts, prefetched.ir_static, pool=pool, inplace=True)
+            if need_s0 else None
+        )
         if prefetched.cf_static_2d is not None:
             # Verify the tiny trainable dynamic cf creator(s) are also row-constant across valid tokens.
             cf_2d = prefetched.cf_static_2d.clone()
@@ -763,7 +770,7 @@ def cand_conds_and_s0_device(
                 n0 = int(rank_bts[0]["padding_mask"].shape[-1])
                 rem_col0 = sum(int(_fc_expand(fc(rank_bts[0]), n0).shape[-1]) for fc in cf.feat_creators[:rem_idx])
 
-    ir_feat_pad = _pad_last_32(ir_feat_h)
+    ir_feat_pad = _pad_last_32(ir_feat_h) if need_s0 else None
 
     cfg = ag.precise_config()
     m_f32 = None
@@ -788,28 +795,37 @@ def cand_conds_and_s0_device(
 
     with ag.no_grad():
         # 1. s0_tt = (ir_feat @ W_ir^T) * mask
-        ir_tt = put_sharded(ir_feat_pad, device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-        w_ir_tt, own_w_ir = _w_or_put("glue.init_repr_factory.linear_out.weight", ir.linear_out.weight, pad32=True)
-        s0_tt = _exact_f32_mm(ir_tt, w_ir_tt, transpose_b=True, cfg=cfg)
-        ttnn.deallocate(ir_tt)
-        if own_w_ir:
-            ttnn.deallocate(w_ir_tt)
-        if m_f32 is not None:
-            s0_m = ttnn.multiply(s0_tt, m_f32)
-            ttnn.deallocate(s0_tt)
-            s0_tt = s0_m
+        if need_s0:
+            ir_tt = put_sharded(ir_feat_pad, device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            w_ir_tt, own_w_ir = _w_or_put("glue.init_repr_factory.linear_out.weight", ir.linear_out.weight, pad32=True)
+            s0_tt = _exact_f32_mm(ir_tt, w_ir_tt, transpose_b=True, cfg=cfg)
+            ttnn.deallocate(ir_tt)
+            if own_w_ir:
+                ttnn.deallocate(w_ir_tt)
+            if m_f32 is not None:
+                s0_m = ttnn.multiply(s0_tt, m_f32)
+                ttnn.deallocate(s0_tt)
+                s0_tt = s0_m
+        else:
+            s0_tt = None
 
         # 2. Conditioning for all recycle cycles
+        rem_seq = [None]
+        for cyc in range(1, int(step_depth)):
+            rem_seq.append(int(step_depth) - cyc - 1 if glue.condition_on_recycle_remaining else None)
+        if skip_last_cond:
+            rem_seq = rem_seq[:-1]
+        if not rem_seq:
+            if m_f32_owned and m_f32 is not None:
+                ttnn.deallocate(m_f32)
+            return s0_tt, []
+
         w_cf_tt, own_w_cf = _w_or_put("glue.cond_factory.linear_out.weight", cf.linear_out.weight, pad32=True)
         w_t1_1, own_t1_1 = _w_or_put("glue.transition_c_1.swish_linear.0.weight", t1.swish_linear[0].weight)
         w_t1_2, own_t1_2 = _w_or_put("glue.transition_c_1.linear_out.weight", t1.linear_out.weight)
         w_t2_1, own_t2_1 = _w_or_put("glue.transition_c_2.swish_linear.0.weight", t2.swish_linear[0].weight)
         w_t2_2, own_t2_2 = _w_or_put("glue.transition_c_2.linear_out.weight", t2.linear_out.weight)
         half = int(w_t1_1.shape[0]) // 2
-
-        rem_seq = [None]
-        for cyc in range(1, int(step_depth)):
-            rem_seq.append(int(step_depth) - cyc - 1 if glue.condition_on_recycle_remaining else None)
 
         dummy_b = {
             "padding_mask": rank_bts[0]["padding_mask"][:1, :1],
@@ -1416,16 +1432,28 @@ class DeviceWinnerGlue:
         n_tok = int(mask.shape[1])
 
         if prefetched is not None:
-            flat_idx = torch.tensor([r * k_local + int(w) for r, w in enumerate(win_indices)], dtype=torch.long)
-            ir_pad = prefetched.ir_static.index_select(0, flat_idx)
-            if prefetched.cf_static is not None:
-                cf_buf = prefetched.cf_static.index_select(0, flat_idx)
+            is_k1_id = (k_local == 1 and all(int(w) == 0 for w in win_indices))
+            if is_k1_id:
+                ir_pad = prefetched.ir_static
+                if prefetched.cf_static is not None:
+                    cf_buf = prefetched.cf_static
+                else:
+                    cf_row = prefetched.cf_static_2d
+                    cf_buf = cf_row.unsqueeze(1).expand(world, n_tok, int(cf_row.shape[-1])).clone()
+                    cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
+                        cf_buf[:, :, :self.split.cf.total_dim], mask,
+                    )
             else:
-                cf_row = prefetched.cf_static_2d.index_select(0, flat_idx)
-                cf_buf = cf_row.unsqueeze(1).expand(world, n_tok, int(cf_row.shape[-1])).clone()
-                cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
-                    cf_buf[:, :, :self.split.cf.total_dim], mask,
-                )
+                flat_idx = torch.tensor([r * k_local + int(w) for r, w in enumerate(win_indices)], dtype=torch.long)
+                ir_pad = prefetched.ir_static.index_select(0, flat_idx)
+                if prefetched.cf_static is not None:
+                    cf_buf = prefetched.cf_static.index_select(0, flat_idx)
+                else:
+                    cf_row = prefetched.cf_static_2d.index_select(0, flat_idx)
+                    cf_buf = cf_row.unsqueeze(1).expand(world, n_tok, int(cf_row.shape[-1])).clone()
+                    cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
+                        cf_buf[:, :, :self.split.cf.total_dim], mask,
+                    )
             if int(ir_pad.shape[-1]) < self._ir_pad_in:
                 ir_pad = torch.nn.functional.pad(ir_pad, (0, self._ir_pad_in - int(ir_pad.shape[-1])))
             if int(cf_buf.shape[-1]) < self._cf_pad_in:
