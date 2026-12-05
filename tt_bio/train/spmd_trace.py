@@ -55,6 +55,113 @@ def _safe_dealloc(t, *, keep=None) -> None:
         pass
 
 
+def _clear_capture_grads(dfolds: Any, held: dict[str, Any]) -> None:
+    """Clear lingering ``leaf.grad`` and held activations after an aborted trace capture.
+
+    If ``ag.backward`` throws (e.g. OOM inside ``TraceScratch``'s hole) before
+    ``dfolds.tape_backward`` consumes parameter gradients, bound leaves retain
+    ``.grad`` tensors inside the trace hole. When ``TraceScratch.release()``
+    frees the hole, the next eager backward accumulates onto those dangling
+    buffers and produces ``Infinity``/``NaN`` gradients. On a successful
+    capture all grads are already ``None``, so this is a zero-cost no-op.
+    """
+    from .. import autograd as ag
+
+    if dfolds is not None:
+        for spec in getattr(dfolds, "specs", ()):
+            leaf = ag.parameter_for(spec.handle)
+            if leaf is not None and getattr(leaf, "grad", None) is not None:
+                _safe_dealloc(getattr(leaf.grad, "value", leaf.grad))
+                leaf.grad = None
+    for k in ("s_leaf", "z_leaf"):
+        leaf = held.get(k)
+        if leaf is not None and getattr(leaf, "grad", None) is not None:
+            _safe_dealloc(getattr(leaf.grad, "value", leaf.grad))
+            leaf.grad = None
+    for leaf in held.get("c_leaves") or ():
+        if leaf is not None and getattr(leaf, "grad", None) is not None:
+            _safe_dealloc(getattr(leaf.grad, "value", leaf.grad))
+            leaf.grad = None
+    for k in ("s_c", "z_c", "ca_t", "ll_t", "seq_t", "ins_t"):
+        t = held.get(k)
+        if t is not None:
+            _safe_dealloc(getattr(t, "value", t))
+
+
+def dram_compact_threshold_bytes(device: Any, *, margin_mib: int = 64) -> int | None:
+    """Return the per-bank DRAM address above which a live tensor is fragmented."""
+    if device is None or not hasattr(device, "get_dram_statistics"):
+        return None
+    try:
+        st = device.get_dram_statistics()
+        nb = max(1, int(device.num_dram_channels())) if hasattr(device, "num_dram_channels") else 1
+        alloc_pb = int(st.total_allocated_bytes) // nb
+        return alloc_pb + (int(margin_mib) << 20)
+    except Exception:
+        return None
+
+
+def compact_high_dram_tensor(device: Any, tensor: Any, *, threshold: int | None = None) -> Any:
+    """Relocate ``tensor`` into low DRAM if its buffer address sits above ``threshold``."""
+    if tensor is None or not hasattr(tensor, "buffer_address"):
+        return tensor
+    thr = dram_compact_threshold_bytes(device) if threshold is None else threshold
+    if thr is None:
+        return tensor
+    try:
+        if int(tensor.buffer_address()) <= thr:
+            return tensor
+    except Exception:
+        return tensor
+    import ttnn
+
+    nt = ttnn.clone(tensor)
+    _safe_dealloc(tensor, keep=nt)
+    return nt
+
+
+def compact_high_dram_dict(device: Any, tensors: dict[Any, Any] | None, *, threshold: int | None = None) -> int:
+    """Relocate fragmented tensors in ``tensors`` (descending address order) to maximize contiguous DRAM.
+
+    During ``serial_accum > 1``, micro-step 0 warms eager kernels at full
+    activation peak before trace capture, stranding float32 1D norm/bias grads
+    in ``acc_dev_grads`` at high DRAM addresses (~1.3 GiB/bank) and shrinking
+    ``largest_free_block`` before ``TraceScratch`` reserves its trace hole.
+    Relocating those few tensors once before capture restores ~700+ MiB/bank of
+    contiguous DRAM for ``win_pair`` trace capture.
+    """
+    if not tensors:
+        return 0
+    thr = dram_compact_threshold_bytes(device) if threshold is None else threshold
+    if thr is None:
+        return 0
+    high: list[tuple[int, Any]] = []
+    for k, v in tensors.items():
+        if v is None or not hasattr(v, "buffer_address"):
+            continue
+        try:
+            addr = int(v.buffer_address())
+        except Exception:
+            continue
+        if addr > thr:
+            high.append((addr, k))
+    if not high:
+        return 0
+    import ttnn
+
+    high.sort(reverse=True)
+    moved = 0
+    for _, k in high:
+        v = tensors.get(k)
+        if v is None:
+            continue
+        nt = ttnn.clone(v)
+        _safe_dealloc(v, keep=nt)
+        tensors[k] = nt
+        moved += 1
+    return moved
+
+
 def _pad_last_32(x: torch.Tensor) -> torch.Tensor:
     rem = int(x.shape[-1]) % 32
     if rem == 0:
@@ -852,6 +959,7 @@ class SPMDPrefetcher:
 
     def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]], *, skip_cand_meta: bool = False, use_inner: bool = True) -> PrefetchedStep:
         import time as _time
+        from .rfd4_heads import extract_cand_score_meta
 
         _tc0 = _time.perf_counter()
         self.factory_split.ensure_probed(rank_bts[0])
@@ -971,7 +1079,7 @@ class SPMDPrefetcher:
                                 "bins": bins_stacked,
                             }
 
-                    cand_meta = None if k_local == 1 else extract_cand_score_meta(rank_bts)
+                    cand_meta = None if (k_local == 1 or skip_cand_meta) else extract_cand_score_meta(rank_bts)
                     return PrefetchedStep(
                         step_idx=step_idx,
                         cf_static=cf_static,
@@ -1097,7 +1205,6 @@ class SPMDPrefetcher:
         if k_local == 1 or skip_cand_meta:
             cand_meta = None
         else:
-            from .rfd4_heads import extract_cand_score_meta
             cand_meta = extract_cand_score_meta(rank_bts)
         _tc4 = _time.perf_counter()
         return PrefetchedStep(
@@ -2647,6 +2754,7 @@ class SPMDMeshTracer:
             )
 
         def _settle():
+            _clear_capture_grads(dfolds, held)
             held.clear()
             ag.release_pins()
             gc.collect()
@@ -2963,6 +3071,7 @@ class SPMDMeshTracer:
         def _settle():
             tape_cm = held.pop("tape_cm", None)
             lev_cm = held.pop("lev_cm", None)
+            _clear_capture_grads(dfolds, held)
             held.clear()
             if tape_cm is not None:
                 try:
@@ -3119,6 +3228,7 @@ class SPMDMeshTracer:
         held: dict[str, Any] = {}
 
         def _settle():
+            _clear_capture_grads(dfolds, held)
             held.clear()
             ag.release_pins()
             gc.collect()
