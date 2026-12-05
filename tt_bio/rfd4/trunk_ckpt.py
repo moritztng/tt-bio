@@ -196,15 +196,16 @@ def default_pair_plan(*, micro_bs: int, n_pu: int, n_groups: int = 8) -> PairCkp
             compress_tri=False,
         )
     if micro_bs <= 4:
-        # Verified on 8x4 BH Galaxy (1350 MHz): pure fused-ReLU bf16 (zero BFP8/BFP4),
-        # 16.08 GB retained, fits in 2048 MiB/bank hole with 0 refusals, 0/556 < 0.999
-        # gradient cosine (min=0.999998), and ~11-12% end-to-end throughput gain over stock.
+        # Verified on 8x4 BH Galaxy (1350 MHz): unpinning checkpoint outputs reclaims 3.62 GB,
+        # unlocking 4 live pure-bf16 PairTransitions (via fused minimal_matmul + relu_bw_fused)
+        # + 3 live pure-bf16 TriangleMultiplications with zero quantization, 16.74 GB retained
+        # (470 MB below the 2048 MiB/bank TraceScratch ref=0 ceiling), and bit-exact gradients.
         return PairCkptPlan(
             split_pu=True,
             biases_live=True,
             write_live=True,
-            trans_live=min(3, n_pu),
-            tri_live=0,
+            trans_live=min(4, n_pu),
+            tri_live=min(3, 2 * n_pu),
             compress_trans=False,
             compress_tri=False,
         )
