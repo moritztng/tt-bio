@@ -430,7 +430,7 @@ class _StaticOneFactorySnapshot:
     def __init__(self, one: _OneFactorySplit):
         self.static_specs = list(one.static_specs)
         self.total_dim = int(one.total_dim)
-        self.probed = bool(one.probed)
+        self._probed = bool(one._probed)
 
     def _apply_padding_mask(self, feat: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         return feat * mask.to(feat.dtype).unsqueeze(-1)
@@ -741,7 +741,7 @@ class SPMDPrefetcher:
         if self._proc is not None and self._proc.is_alive():
             return True
         fs = self.factory_split
-        if not (fs.cf.probed and fs.ir.probed):
+        if not (fs.cf._probed and fs.ir._probed):
             return False
         import multiprocessing as _mp
         import pickle as _pickle
@@ -829,6 +829,104 @@ class SPMDPrefetcher:
             self._ir_buf_shape = ir_shape
         ir_static = self._ir_bufs[step_idx & 1]
         ir_static.zero_()
+
+        # Vectorized batched fast path across all `world` ranks (collapses 32x Python
+        # feature-creator loops into single C++ PyTorch calls, releasing the Python GIL).
+        if world > 1 and all(
+            int(b["padding_mask"].shape[0]) == k_local and int(b["padding_mask"].shape[1]) == n_tok
+            for b in rank_bts
+        ):
+            try:
+                from .mesh_dp import stack_batches
+                with torch.no_grad():
+                    stacked_all = stack_batches(rank_bts)
+                    cf_static_2d = fs.cf.try_build_static_2d(stacked_all, pad_to=cf_pad_in)
+                    cf_static = None if cf_static_2d is not None else fs.cf.build_static_template(stacked_all, pad_to=cf_pad_in)
+                    fs.ir.build_static_template_into(stacked_all, ir_static)
+
+                    static_encs = None
+                    pair_stacked = None
+                    pair_cond_feats = None
+                    if rp is not None:
+                        batched_enc = rp.encode_static_batch(rank_bts, stacked=stacked_all) if hasattr(rp, "encode_static_batch") else None
+                        if batched_enc is not None:
+                            static_encs, pair_stacked = batched_enc
+                        else:
+                            static_encs = list(self._inner.map(rp.encode_static, rank_bts))
+                        pcf_all = rp.extract_pair_cond_feats(stacked_all)
+                        if pcf_all is not None:
+                            pair_cond_feats = [pcf_all[r * k_local:(r + 1) * k_local] for r in range(world)]
+                        else:
+                            pair_cond_feats = [None] * world
+
+                    cond_extracted = None
+                    cond_extracted_dedup = None
+                    if self.cond_reg is not None:
+                        cond_extracted = {}
+                        cond_extracted_dedup = {}
+                        for name, ch in self.cond_reg._channels.items():
+                            raw = ch._extract(stacked_all).detach()
+                            if k_local > 1 and int(raw.shape[0]) == world * k_local:
+                                v = raw.view(world, k_local, *raw.shape[1:])
+                                if torch.equal(v, v[:, :1].expand_as(v)):
+                                    cond_extracted[name] = v[:, 0].contiguous()
+                                    cond_extracted_dedup[name] = True
+                                    continue
+                            cond_extracted[name] = raw
+                            cond_extracted_dedup[name] = False
+
+                    if static_encs is not None and pair_stacked is None and all(e is not None for e in static_encs):
+                        e0 = static_encs[0]
+                        nn2 = e0.n * e0.n
+                        dedup_all = all(e.dedup for e in static_encs)
+                        b_c = 1 if dedup_all else e0.k
+                        if not any(e.fallback_const is not None for e in static_encs):
+                            def _exp(t: torch.Tensor, e_dedup: bool) -> torch.Tensor:
+                                if (not dedup_all) and e_dedup:
+                                    return t.expand(e0.k, *t.shape[1:]).contiguous()
+                                return t
+                            oh_stacked = [
+                                (
+                                    kind,
+                                    torch.cat(
+                                        [_exp(e.idx_onehot[idx_pos][1], e.dedup).reshape(1, b_c * nn2) for e in static_encs],
+                                        dim=0,
+                                    ).contiguous(),
+                                )
+                                for idx_pos, (kind, _) in enumerate(e0.idx_onehot)
+                            ]
+                            sc_stacked = None
+                            if rp.misc_w > 0:
+                                sc_stacked = torch.cat(
+                                    [_exp(e.idx_scalar, e.dedup).reshape(1, b_c * nn2) for e in static_encs],
+                                    dim=0,
+                                ).contiguous()
+                            bins_stacked = torch.cat(
+                                [e.bins_step.reshape(1, e0.k * nn2) for e in static_encs], dim=0,
+                            ).contiguous()
+                            pair_stacked = {
+                                "dedup_all": dedup_all,
+                                "onehot": oh_stacked,
+                                "scalar": sc_stacked,
+                                "bins": bins_stacked,
+                            }
+
+                    cand_meta = None if k_local == 1 else extract_cand_score_meta(rank_bts)
+                    return PrefetchedStep(
+                        step_idx=step_idx,
+                        cf_static=cf_static,
+                        ir_static=ir_static,
+                        static_encs=static_encs,
+                        pair_cond_feats=pair_cond_feats,
+                        cand_meta=cand_meta,
+                        cf_static_2d=cf_static_2d,
+                        pair_stacked=pair_stacked,
+                        cond_extracted=cond_extracted,
+                        cond_extracted_dedup=cond_extracted_dedup,
+                        bg_s=round(_time.perf_counter() - _tc0, 5),
+                    )
+            except Exception:
+                ir_static.zero_()
 
         def _one_rank(item):
             r_idx, b = item
