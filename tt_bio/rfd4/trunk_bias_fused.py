@@ -18,8 +18,8 @@ from ..envflags import env_flag
 
 #: Per-lever switches:
 #:   MRES_FUSED, GB_FUSED, SEQ_MM_FUSED: ON by default (verified bit-exact / PCC>=0.99999 vs fp64).
-#:   OPM_FUSED: opt-in via TT_BIO_RFD4_OPM_FUSED=1 (standalone bit-exact fwd, but RLT1_SINGLE_EX=15 shows
-#:              multi-mode step-1 loss drift under pair checkpointing; disabled by default for determinism).
+#:   OPM_FUSED: opt-in via TT_BIO_RFD4_OPM_FUSED=1 (standalone bit-exact fwd, but single-example pair
+#:              checkpointing shows multi-mode step-1 loss drift; disabled by default for determinism).
 #:   ADALN_PACKED_FUSED: opt-in via TT_BIO_RFD4_ADALN_PACKED_FUSED=1 (uses exact fp32 sigmoid; untaped
 #:                       win_pre baseline uses metal's approx LUT sigmoid ~2e-2).
 MRES_FUSED = env_flag("TT_BIO_RFD4_MRES_FUSED", True)
