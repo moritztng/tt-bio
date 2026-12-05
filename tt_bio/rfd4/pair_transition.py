@@ -204,13 +204,12 @@ def pair_transition(
             if w2_t.requires_grad:
                 hf = ag._flat2d(h)
                 gf = ag._flat2d(dy)
-                dw2 = ttnn.matmul(
+                dw2 = ag._mmvjp_dw(hf, gf, bwcfg2) or ag._matmul(
                     hf,
                     gf,
                     transpose_a=True,
                     dtype=ttnn.float32,
                     compute_kernel_config=bwcfg2,
-                    core_grid=CORE_GRID_MAIN,
                 )
                 w2_t.add_grad(ag._reduce_to(dw2, w2shape))
 
@@ -236,11 +235,18 @@ def pair_transition(
                 ttnn.deallocate(dy)
 
             # ReLU backward: relu(u) > 0 is bit-identical to u > 0.
-            mask = ttnn.gtz(h)
-            ttnn.deallocate(h)
-            dh_pre = ttnn.multiply(dh, mask)
-            ttnn.deallocate(mask)
-            ttnn.deallocate(dh)
+            if ag.RELU_BW_GATED:
+                dh_pre = ttnn.multiply(
+                    dh, h, input_tensor_b_activations=[ttnn.UnaryOpType.GTZ],
+                )
+                ttnn.deallocate(h)
+                ttnn.deallocate(dh)
+            else:
+                mask = ttnn.gtz(h)
+                ttnn.deallocate(h)
+                dh_pre = ttnn.multiply(dh, mask)
+                ttnn.deallocate(mask)
+                ttnn.deallocate(dh)
 
             if b1_t is not None and b1_t.requires_grad:
                 b1_t.add_grad(ag._sum_leading(dh_pre, b1_t.value.shape))
@@ -248,13 +254,12 @@ def pair_transition(
             if w1_t.requires_grad:
                 znf = ag._flat2d(zn)
                 dhf = ag._flat2d(dh_pre)
-                dw1 = ttnn.matmul(
+                dw1 = ag._mmvjp_dw(znf, dhf, bwcfg1) or ag._matmul(
                     znf,
                     dhf,
                     transpose_a=True,
                     dtype=ttnn.float32,
                     compute_kernel_config=bwcfg1,
-                    core_grid=CORE_GRID_MAIN,
                 )
                 w1_t.add_grad(ag._reduce_to(dw1, w1shape))
             ttnn.deallocate(zn)
