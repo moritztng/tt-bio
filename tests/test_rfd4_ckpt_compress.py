@@ -335,8 +335,10 @@ def test_unpin_ckpt_out(monkeypatch):
         def __init__(self, pinned: bool = True):
             self.pinned = pinned
 
+    import tt_bio
     fake_ag = types.SimpleNamespace(Tensor=_FakeTensor)
     monkeypatch.setitem(sys.modules, "tt_bio.autograd", fake_ag)
+    monkeypatch.setattr(tt_bio, "autograd", fake_ag, raising=False)
 
     t_single = _FakeTensor(True)
     assert _unpin_ckpt_out(t_single) is t_single
