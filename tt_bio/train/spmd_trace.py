@@ -270,7 +270,9 @@ class _OneFactorySplit:
             ok = True
             with torch.no_grad():
                 for fc, c0, c1 in self.static_specs:
+                    _rng = torch.random.get_rng_state()
                     base_o = _fc_expand(fc(sample_batch), n)
+                    torch.random.set_rng_state(_rng)
                     alt_o = _fc_expand(fc(alt_batch), n)
                     if not torch.equal(base_o, alt_o):
                         if type(fc).__name__ == "XtLocalLatentsSeqFeat":
@@ -278,7 +280,9 @@ class _OneFactorySplit:
                         else:
                             ok = False
                 for fc, _, _ in self.dynamic_specs:
+                    _rng = torch.random.get_rng_state()
                     base_o = _fc_expand(fc(sample_batch), n)
+                    torch.random.set_rng_state(_rng)
                     alt_o = _fc_expand(fc(alt_batch), n)
                     if not torch.equal(base_o, alt_o):
                         ok = False
@@ -453,7 +457,7 @@ class SPMDPrefetcher:
         self._cf_bufs: Optional[list[torch.Tensor]] = None
         self._cf_buf_shape: Optional[tuple] = None
 
-    def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]], *, skip_cand_meta: bool = False) -> PrefetchedStep:
+    def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]], *, skip_cand_meta: bool = False, use_inner: bool = True) -> PrefetchedStep:
         import time as _time
 
         _tc0 = _time.perf_counter()
@@ -501,10 +505,10 @@ class SPMDPrefetcher:
                 return cf_2d, cf_3d, st_enc, pcf, ce
 
         indexed = list(enumerate(rank_bts))
-        if world > 1:
+        if world > 1 and use_inner:
             rows = list(self._inner.map(_one_rank, indexed))
         else:
-            rows = [_one_rank(indexed[0])]
+            rows = [_one_rank(item) for item in indexed]
         _tc1 = _time.perf_counter()
 
         if all(r[0] is not None for r in rows):

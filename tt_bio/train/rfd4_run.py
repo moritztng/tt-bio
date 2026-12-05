@@ -1534,7 +1534,9 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         r_items = raw_items
                     r_bts = [it[1] for it in r_items]
                     _t3 = time.time()
-                    pref_bg = spmd_prefetcher._compute(s_idx, r_bts, skip_cand_meta=(a.k == 1))
+                    pref_bg = spmd_prefetcher._compute(
+                        s_idx, r_bts, skip_cand_meta=(a.k == 1), use_inner=False,
+                    )
                     _t4 = time.time()
                     prepped["_bg_timings"] = (_t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3)
                     return prepped, r_items, r_bts, pref_bg
@@ -2727,7 +2729,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         )
         if use_spmd_trace:
             from tt_bio.train.spmd_trace import SPMDMeshTracer
-            spmd_tracer = SPMDMeshTracer(dev, enabled=True)
+            spmd_tracer = SPMDMeshTracer(
+                dev,
+                enabled=True,
+                hole_per_bank=(1850 if int(a.micro_bs) >= 4 else 1600) << 20,
+            )
             if dev_win_glue is not None:
                 dev_win_glue.tracer = spmd_tracer
             refold_dev_hook = make_rfd4_refold_hook(
