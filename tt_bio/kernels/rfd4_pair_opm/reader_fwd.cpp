@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // rfd4_pair_opm forward reader:
-// Walks z [B, N, N, C] in sequential DRAM page order by (b, i) rows (each row = NT * KT contiguous tiles).
-// For each batch b touched by this core, loads pi[b, 0..NT-1, 0..KT-1] (NT * KT bf16 tiles) once into cb_pi.
-// For each 32-row block of pj, loads KT tiles into scratch cb_pjt, then copies row (i % 32) into row 0 of
-// cb_pj[0..KT-1] once per row i (amortized across all NT tiles of j).
+// Walks z [B, N, N, C] by (b, i) rows with circular bank_shift = (cid & 7) % ROW_TILES so all
+// 8 GDDR6 channels stay saturated across active cores.
+// Loads pi[b] once per batch (bank-staggered DRAM reads into canonical L1 slots) and overlaps
+// pj block reads under the same barrier on batch start.
 // Common runtime args: [z_addr, pi_addr, pj_addr].
-// Per-core runtime args: [row0, nrows] where bi = b * N + i.
+// Per-core runtime args: [row0, nrows, bank_shift] where bi = b * N + i.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -26,6 +26,7 @@ void kernel_main() {
 
     const uint32_t row0 = get_arg_val<uint32_t>(0);
     const uint32_t nrows = get_arg_val<uint32_t>(1);
+    const uint32_t bank_shift = get_arg_val<uint32_t>(2);
 
     constexpr uint32_t cb_z = 0;
     constexpr uint32_t cb_pi = 1;
@@ -34,7 +35,7 @@ void kernel_main() {
 
     constexpr uint32_t ROW_TILES = NT * KT;
     constexpr uint32_t FACE = 512;   // 16 x 16 bf16
-    constexpr uint32_t PROW = 32;    // 16 bf16 = 32 bytes
+    constexpr uint32_t PROW = 32;    // 16 bf16 = 32 bytes = 8 uint32
 
     const uint32_t zs = get_tile_size(cb_z);
     const uint32_t bs = get_tile_size(cb_pi);
@@ -47,65 +48,92 @@ void kernel_main() {
     for (uint32_t r = 0; r < nrows; ++r) {
         const uint32_t bi = row0 + r;
         const uint32_t b = bi / N;
-        if (b != cur_b) {
+        const uint32_t blk = bi >> 5;
+        const bool need_pi = (b != cur_b);
+        const bool need_pj = (blk != pblk);
+
+        if (need_pi) {
             cb_reserve_back(cb_pi, ROW_TILES);
-            uint32_t wi = get_write_ptr(cb_pi);
+            const uint32_t wi_base = get_write_ptr(cb_pi);
             const uint32_t pi_base = b * ROW_TILES;
-            for (uint32_t t = 0; t < ROW_TILES; ++t, wi += bs) {
-                noc_async_read_page(pi_base + t, spi, wi);
+            uint32_t t = bank_shift;
+            for (uint32_t k = 0; k < ROW_TILES; ++k) {
+                noc_async_read_page(pi_base + t, spi, wi_base + t * bs);
+                if (++t == ROW_TILES) {
+                    t = 0;
+                }
             }
-            noc_async_read_barrier();
-            cb_push_back(cb_pi, ROW_TILES);
             cur_b = b;
         }
-
-        const uint32_t blk = bi / 32;
-        if (blk != pblk) {
-            uint32_t wp = pt;
+        if (need_pj) {
             const uint32_t pj_base = blk * KT;
-            for (uint32_t ct = 0; ct < KT; ++ct, wp += bs) {
-                noc_async_read_page(pj_base + ct, spj, wp);
+            uint32_t ct = (KT > 1) ? (bank_shift % KT) : 0;
+            for (uint32_t k = 0; k < KT; ++k) {
+                noc_async_read_page(pj_base + ct, spj, pt + ct * bs);
+                if (++ct == KT) {
+                    ct = 0;
+                }
             }
-            noc_async_read_barrier();
             pblk = blk;
+        }
+        if (need_pi || need_pj) {
+            noc_async_read_barrier();
+            if (need_pi) {
+                cb_push_back(cb_pi, ROW_TILES);
+            }
         }
 
         cb_reserve_back(cb_pj, KT);
-        const uint32_t r_in_tile = bi % 32;
-        const uint32_t row_off = (r_in_tile >> 4) * 2 * FACE + (r_in_tile & 15) * PROW;
+        const uint32_t r_in_tile = bi & 31;
+        const uint32_t row_off = (r_in_tile >> 4) * (2 * FACE) + (r_in_tile & 15) * PROW;
         uint32_t wj = get_write_ptr(cb_pj);
         for (uint32_t ct = 0; ct < KT; ++ct, wj += bs) {
             const uint32_t src = pt + ct * bs + row_off;
-            volatile tt_l1_ptr uint32_t* s0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src);
-            volatile tt_l1_ptr uint32_t* d0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wj);
+            const uint32_t* s0 = reinterpret_cast<const uint32_t*>(src);
+            const uint32_t* s1 = reinterpret_cast<const uint32_t*>(src + FACE);
+            uint32_t* d0 = reinterpret_cast<uint32_t*>(wj);
 #if OPM_ADD
-            // Broadcast row i into all 32 rows of the tile so compute can do exact SFPU fp32 add.
-            for (uint32_t q = 0; q < PROW / 4; ++q) {
-                const uint32_t v0 = s0[q];
-                const uint32_t v1 = s0[FACE / 4 + q];
-                for (uint32_t rr = 0; rr < 16; ++rr) {
-                    const uint32_t off = rr * (PROW / 4) + q;
-                    d0[off] = v0;
-                    d0[FACE / 4 + off] = v1;
-                    d0[2 * FACE / 4 + off] = v0;
-                    d0[3 * FACE / 4 + off] = v1;
+            uint32_t v0[8], v1[8];
+#pragma GCC unroll 8
+            for (uint32_t q = 0; q < 8; ++q) {
+                v0[q] = s0[q];
+                v1[q] = s1[q];
+            }
+            uint32_t* f1 = d0 + (FACE / 4);
+            uint32_t* f2 = d0 + (2 * FACE / 4);
+            uint32_t* f3 = d0 + (3 * FACE / 4);
+            for (uint32_t rr = 0; rr < 16; ++rr) {
+                const uint32_t off = rr * 8;
+#pragma GCC unroll 8
+                for (uint32_t q = 0; q < 8; ++q) {
+                    d0[off + q] = v0[q];
+                    f2[off + q] = v0[q];
+                    f1[off + q] = v1[q];
+                    f3[off + q] = v1[q];
                 }
             }
 #else
-            for (uint32_t q = 0; q < PROW / 4; ++q) {
+            uint32_t* d1 = d0 + (FACE / 4);
+#pragma GCC unroll 8
+            for (uint32_t q = 0; q < 8; ++q) {
                 d0[q] = s0[q];
-                d0[FACE / 4 + q] = s0[FACE / 4 + q];
+                d1[q] = s1[q];
             }
 #endif
         }
+        asm volatile("" ::: "memory");
         cb_push_back(cb_pj, KT);
 
         const uint32_t z_base = bi * ROW_TILES;
+        uint32_t t = bank_shift;
         for (uint32_t t0 = 0; t0 < ROW_TILES; t0 += GRAN) {
             cb_reserve_back(cb_z, GRAN);
             uint32_t wz = get_write_ptr(cb_z);
             for (uint32_t k = 0; k < GRAN; ++k, wz += zs) {
-                noc_async_read_page(z_base + t0 + k, sz, wz);
+                noc_async_read_page(z_base + t, sz, wz);
+                if (++t == ROW_TILES) {
+                    t = 0;
+                }
             }
             noc_async_read_barrier();
             cb_push_back(cb_z, GRAN);

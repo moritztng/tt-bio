@@ -4,8 +4,8 @@
 
 // Fused RFD4 PairBuilder double-RMSNorm + AdaLN backward writer
 // (tt_bio/rfd4/nontrunk_fused.py):
-//   Streams (dx_hi, dx_lo) bf16 tiles per row, then flushes per-core fp32 partials
-//   (p_dBl, p_dGl, p_dlnw) from shared cb_wo at core index `core_id`.
+//   Streams bank-staggered (dx_hi, dx_lo) bf16 tiles to canonical DRAM pages,
+//   then flushes per-core fp32 partials (p_dBl, p_dGl, p_dlnw) to canonical column order.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -18,6 +18,7 @@ void kernel_main() {
     const uint32_t first_row = get_arg_val<uint32_t>(0);
     const uint32_t num_rows = get_arg_val<uint32_t>(1);
     const uint32_t core_id = get_arg_val<uint32_t>(2);
+    const uint32_t bank_shift = get_arg_val<uint32_t>(3);
 
     constexpr uint32_t Wt = get_compile_time_arg_val(0);
     constexpr uint32_t DO_BL = get_compile_time_arg_val(1);
@@ -48,9 +49,13 @@ void kernel_main() {
             cb_wait_front(cb_dx_lo, Wt);
             uint32_t rhi = get_read_ptr(cb_dx_hi);
             uint32_t rlo = get_read_ptr(cb_dx_lo);
-            for (uint32_t j = 0; j < Wt; ++j, rhi += thi, rlo += tlo) {
+            uint32_t j = bank_shift;
+            for (uint32_t k = 0; k < Wt; ++k, rhi += thi, rlo += tlo) {
                 noc_async_write_page(page + j, shi, rhi);
                 noc_async_write_page(page + j, slo, rlo);
+                if (++j == Wt) {
+                    j = 0;
+                }
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_dx_hi, Wt);
@@ -64,8 +69,12 @@ void kernel_main() {
         const auto sp = TensorAccessor(p_args, addr);
         cb_wait_front(cb_wo, Wt);
         uint32_t ra = get_read_ptr(cb_wo);
-        for (uint32_t j = 0; j < Wt; ++j, ra += tw) {
+        uint32_t j = bank_shift;
+        for (uint32_t k = 0; k < Wt; ++k, ra += tw) {
             noc_async_write_page(p_off + j, sp, ra);
+            if (++j == Wt) {
+                j = 0;
+            }
         }
         noc_async_writes_flushed();
         cb_pop_front(cb_wo, Wt);

@@ -14,6 +14,8 @@ its expensive dim=1 4D permute) with:
        dpj[b, i, c]      = sum_j d[b, i, j, c] * pi[b, j, c]   (or sum_j d for add mode)
 
 All accumulations run in exact fp32 DEST (`fp32_dest_acc_en=True`, `UnpackToDestFp32`).
+Uses single-FIFO L1 ring accumulators (`ROW_TILES + GRAN` instead of ping-pong `2 * ROW_TILES`),
+row-major merged `CoreRangeSet`, 8/8 GDDR6 channel bank staggering, and batched DEST compute.
 Works identically on single-chip Blackhole, 32-chip `8x4` MeshDevice SPMD, MeshTrace, taped,
 untaped, checkpointed (`ckpt=pair`/`on`), and masked/padded proteins.
 """
@@ -37,10 +39,11 @@ KERNEL_DIR = Path(__file__).resolve().parent.parent / "kernels" / "rfd4_pair_opm
 
 TILE = 32
 _NUM_CBS = 64
-#: Max `NT * KT` tiles of `pi` (and fp32 `dpi` ping-pong accumulators) held in L1 per core.
-#: 64 tiles = 128 KB bf16 + 2*256 KB fp32 = 640 KB (< half of Blackhole 1.5 MB L1).
-#: Covers N=256 C=128 (32 tiles), N=512 C=128 (64 tiles), N=256 C=256 (64 tiles).
-MAX_PI_TILES = 64
+#: Max `NT * KT` tiles of `pi` (and fp32 `dpi` single-FIFO accumulator) held in L1 per core.
+#: Single FIFO (`ROW_TILES + GRAN`) uses ~938 KB at 96 tiles (`N=256, C=384`) and ~1.24 MB at
+#: 160 tiles (< Blackhole 1.5 MB L1). Exact L1 budget is also checked in `_fits_l1`.
+MAX_PI_TILES = 160
+_MAX_L1_BYTES = 1_320_000
 
 #: Master switch for fused PairUpdate outer-write + residual (fwd + bwd).
 PAIR_OPM_FUSED = env_flag("TT_BIO_PAIR_OPM_FUSED", True)
@@ -68,6 +71,57 @@ def _cb(idx: int, grid, tiles: int, dtype, page_size: int | None = None):
     ps = _tile_bytes(dtype) if page_size is None else page_size
     fmt = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dtype, page_size=ps)
     return ttnn.CBDescriptor(total_size=tiles * ps, core_ranges=grid, format_descriptors=[fmt])
+
+
+def _row_major_ranges(n: int, gx: int):
+    """Cover the first `n` cores in row-major order `(i % gx, i // gx)` with <= 2 CoreRanges."""
+    full_rows, rem = divmod(n, gx)
+    ranges = []
+    if full_rows:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, full_rows - 1)))
+    if rem:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full_rows), ttnn.CoreCoord(rem - 1, full_rows)))
+    return ttnn.CoreRangeSet(ranges)
+
+
+def _fits_l1(nt: int, kt: int, *, is_bwd: bool = True) -> bool:
+    row_tiles = nt * kt
+    if row_tiles > MAX_PI_TILES:
+        return False
+    if not is_bwd:
+        gran = math.gcd(8, row_tiles)
+        # cb_z(2*gran fp32) + cb_pi(row_tiles bf16) + cb_pj(2*kt bf16) + cb_pjt(kt bf16)
+        # + cb_out(2*gran fp32) + cb_lo(2*gran bf16)
+        l1 = (4 * gran) * 4096 + (row_tiles + 3 * kt + 2 * gran) * 2048
+        return l1 <= _MAX_L1_BYTES
+    gran = math.gcd(4, kt)
+    # Worst-case bwd: gout(2g f32) + glo(2g f32) + pi(rt bf16) + pj(2kt bf16) + pjt(kt bf16)
+    # + dz(2g f32) + dpi_final(2g f32) + dpi_ring(rt+g f32) + dpj_out(2kt f32) + dpj_ring(kt+g f32)
+    # + stage(kt*128)
+    f32_tiles = 8 * gran + (row_tiles + gran) + 2 * kt + (kt + gran)
+    bf16_tiles = row_tiles + 3 * kt
+    l1 = f32_tiles * 4096 + bf16_tiles * 2048 + kt * 128
+    return l1 <= _MAX_L1_BYTES
+
+
+def _bwd_bank_shifts(cid: int, nt: int, kt: int) -> tuple[int, int]:
+    """Pick `(jt_shift, ct_shift)` so `(jt_shift * kt + ct_shift) % 8` spreads across all 8 GDDR6 banks."""
+    target = cid & 7
+    g = math.gcd(kt, 8)
+    # Every multiple of `g` is reachable via `jt_shift * kt (mod 8)`, and `ct_shift` covers `0..g-1`.
+    ct_shift = (target % g) % kt
+    rem_bank = (target - ct_shift) & 7
+    jt_shift = 0
+    if nt > 1 and rem_bank != 0:
+        for j in range(min(nt, 8)):
+            if (j * kt) & 7 == rem_bank:
+                jt_shift = j
+                break
+        else:
+            jt_shift = (cid // g) % nt
+    elif nt > 1:
+        jt_shift = ((cid >> 3) % nt)
+    return jt_shift, ct_shift
 
 
 def _set_addr_mode(pd) -> None:
@@ -124,7 +178,7 @@ def can_fuse(z, rd, low_dtype, pair_write: str, mask, *, taping: bool) -> bool:
     B, N, M, C = zs
     if B < 1 or N != M or N < TILE or C < TILE or N % TILE or C % TILE:
         return False
-    return (N // TILE) * (C // TILE) <= MAX_PI_TILES
+    return _fits_l1(N // TILE, C // TILE, is_bwd=taping)
 
 
 def eligible_fwd(z, pi, pj, *, mode: str = "hadamard") -> bool:
@@ -146,7 +200,7 @@ def eligible_fwd(z, pi, pj, *, mode: str = "hadamard") -> bool:
         return False
     if pis != [B, N, C] or pjs != [B, N, C]:
         return False
-    return (N // TILE) * (C // TILE) <= MAX_PI_TILES
+    return _fits_l1(N // TILE, C // TILE, is_bwd=False)
 
 
 def eligible_bwd(g_out, g_lo, pi, pj, *, mode: str = "hadamard", z_dtype=None) -> bool:
@@ -180,7 +234,7 @@ def eligible_bwd(g_out, g_lo, pi, pj, *, mode: str = "hadamard", z_dtype=None) -
     # `compute_bwd.cpp` static_asserts !(WRITE_DZ && DZ_BF16 && OPM_ADD)
     if mode == "add" and z_dtype == ttnn.bfloat16 and g_out is not None and g_lo is not None:
         return False
-    return (N // TILE) * (C // TILE) <= MAX_PI_TILES
+    return _fits_l1(N // TILE, C // TILE, is_bwd=True)
 
 
 # ---------------------------------------------------------------------------
@@ -192,25 +246,28 @@ def _build_fwd(z, pi, pj, out, lo, *, mode: str):
     B, N, _, C = (int(d) for d in z.shape)
     nt, kt = N // TILE, C // TILE
     row_tiles = nt * kt
-    gran = math.gcd(4, row_tiles)
+    gran = math.gcd(8, row_tiles)
     bf16z = z.dtype == ttnn.bfloat16
     is_add = mode == "add"
+    ch = 2 if (not is_add and gran % 2 == 0) else 1
 
     total_rows = B * N
     gs = dev.compute_with_storage_grid_size()
     gx, gy = gs.x, gs.y
     ncores = min(total_rows, gx * gy)
     cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(ncores)]
-    grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    grid = _row_major_ranges(ncores, gx)
 
     base, extra = divmod(total_rows, ncores)
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     r0 = 0
     for i, c in enumerate(cores):
         nr = base + (1 if i < extra else 0)
-        rd[c.x][c.y] = [r0, nr]
-        cp[c.x][c.y] = [r0, nr]
-        wr[c.x][c.y] = [r0, nr]
+        bshift = (i & 7) % row_tiles
+        args = [r0, nr, bshift]
+        rd[c.x][c.y] = args
+        cp[c.x][c.y] = args
+        wr[c.x][c.y] = args
         r0 += nr
     assert r0 == total_rows
 
@@ -227,6 +284,7 @@ def _build_fwd(z, pi, pj, out, lo, *, mode: str):
     defines = [
         ("OPM_BF16", "1" if bf16z else "0"),
         ("OPM_ADD", "1" if is_add else "0"),
+        ("OPM_CH", str(ch)),
     ]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
@@ -323,7 +381,6 @@ def _plan_bwd_cores(dev, B: int, N: int):
     gs = dev.compute_with_storage_grid_size()
     gx, gy = gs.x, gs.y
     max_cores = gx * gy
-    # If B > max_cores (unlikely), fall back cleanly by declining in eligible_bwd.
     base_c, extra_c = divmod(max_cores, B)
     cores: list = []
     assignments: list[tuple[int, int, int, int]] = []
@@ -357,12 +414,14 @@ def _build_bwd_stage1(
     gran = math.gcd(4, kt)
     is_add = mode == "add"
 
+    gs = dev.compute_with_storage_grid_size()
     cores, assignments, batch_ranges = _plan_bwd_cores(dev, B, N)
-    grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    grid = _row_major_ranges(len(cores), gs.x)
 
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     for c, (b, row0, nr, cid) in zip(cores, assignments):
-        args = [b, row0, nr, cid]
+        jt_shift, ct_shift = _bwd_bank_shifts(cid, nt, kt)
+        args = [b, row0, nr, cid, jt_shift, ct_shift]
         rd[c.x][c.y] = args
         cp[c.x][c.y] = args
         wr[c.x][c.y] = args
@@ -383,29 +442,27 @@ def _build_bwd_stage1(
         if glo_dt == f32:
             modes[1] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if do_pj and not is_add:
-        cbs.append(_cb(2, grid, row_tiles, bf16))  # cb_pi
+        cbs.append(_cb(2, grid, row_tiles, bf16))       # cb_pi
     if do_pi and not is_add:
-        cbs.append(_cb(3, grid, 2 * kt, bf16))     # cb_pj (full 32x32 broadcast)
-        cbs.append(_cb(4, grid, kt, bf16))         # cb_pjt (reader scratch)
+        cbs.append(_cb(3, grid, 2 * kt, bf16))          # cb_pj (full 32x32 broadcast)
+        cbs.append(_cb(4, grid, kt, bf16))              # cb_pjt (reader scratch)
     if write_dz:
-        cbs.append(_cb(16, grid, 2 * gran, dz_dt))  # cb_dz
+        cbs.append(_cb(16, grid, 2 * gran, dz_dt))      # cb_dz
     if do_pi:
-        cbs.append(_cb(17, grid, 2 * gran, f32))    # cb_dpi_final
-        cbs.append(_cb(24, grid, row_tiles, f32))   # cb_dpi_a
-        cbs.append(_cb(25, grid, row_tiles, f32))   # cb_dpi_b
+        cbs.append(_cb(17, grid, 2 * gran, f32))        # cb_dpi_final
+        cbs.append(_cb(24, grid, row_tiles + gran, f32))  # cb_dpi (single FIFO ring)
         modes[24] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        modes[25] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if do_pj:
-        cbs.append(_cb(18, grid, 2 * kt, f32))      # cb_dpj_out (exact fp32 sfpu_reduce output)
-        cbs.append(_cb(26, grid, kt, f32))          # cb_dpj_a
-        cbs.append(_cb(27, grid, kt, f32))          # cb_dpj_b
+        cbs.append(_cb(18, grid, 2 * kt, f32))          # cb_dpj_out (exact fp32 sfpu_reduce output)
+        cbs.append(_cb(26, grid, kt + gran, f32))       # cb_dpj (single FIFO ring)
         cbs.append(_cb(30, grid, 1, f32, page_size=C * 4))  # cb_dpj_stage (writer staging row)
         modes[26] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        modes[27] = ttnn.UnpackToDestMode.UnpackToDestFp32
 
     defines = [
         ("HAS_GOUT", "1" if has_gout else "0"),
         ("HAS_GLO", "1" if has_glo else "0"),
+        ("GOUT_F32", "1" if (has_gout and gout_dt == f32) else "0"),
+        ("GLO_F32", "1" if (has_glo and glo_dt == f32) else "0"),
         ("WRITE_DZ", "1" if write_dz else "0"),
         ("DZ_BF16", "1" if (write_dz and dz_dt == bf16) else "0"),
         ("DO_PI", "1" if do_pi else "0"),
@@ -483,16 +540,16 @@ def _build_bwd_stage2(
     gx, gy = gs.x, gs.y
     ncores = min(total_tiles, gx * gy)
     cores = [ttnn.CoreCoord(i % gx, i // gx) for i in range(ncores)]
-    grid = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+    grid = _row_major_ranges(ncores, gx)
 
     base, extra = divmod(total_tiles, ncores)
     max_nt_c = base + (1 if extra else 0)
-    max_arg_len = 1 + 3 * max_nt_c
+    max_arg_len = 2 + 3 * max_nt_c
     rd, cp, wr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     t0 = 0
     for i, c in enumerate(cores):
         nt_c = base + (1 if i < extra else 0)
-        args = [nt_c]
+        args = [i, nt_c]
         for k in range(nt_c):
             tid = t0 + k
             b = tid // row_tiles
@@ -510,7 +567,7 @@ def _build_bwd_stage2(
     cbs = []
     modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
     if do_pi:
-        cbs.append(_cb(0, grid, 4, f32))       # cb_dpi_in
+        cbs.append(_cb(0, grid, 6, f32))       # cb_dpi_in (double-buffered RED_BATCH=3)
         cbs.append(_cb(16, grid, 2, pi_dtype)) # cb_dpi_out
         modes[0] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if do_pj:
@@ -606,7 +663,6 @@ def pair_opm_bwd_raw(
     if not write_dz and not need_pi and not need_pj:
         return dz_pass, None, None
 
-    # Compute core count for dpi_part allocation shape
     _, _, batch_ranges = _plan_bwd_cores(dev, B, N)
     total_active = sum(cnt for _, cnt in batch_ranges)
 

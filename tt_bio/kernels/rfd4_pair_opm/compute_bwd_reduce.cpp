@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // rfd4_pair_opm backward Stage 2 compute:
-// - If DO_PI: sums c_count fp32 partial tiles from cb_dpi_in (c_0) in exact fp32 DEST,
-//   optionally RNE-rounds to bf16 (PI_BF16=1), packs to cb_dpi_out (c_16).
+// - If DO_PI: sums c_count fp32 partial tiles from cb_dpi_in (c_0) in batches of RED_BATCH=3
+//   into exact fp32 DST[0], optionally RNE-rounds to bf16 (PI_BF16=1), packs to cb_dpi_out (c_16).
 // - If DO_PJ: copies fp32 tile from cb_dpj_in (c_1) to DEST, optionally RNE-rounds to bf16 (PJ_BF16=1),
 //   packs to cb_dpj_out (c_17).
-// Per-core runtime args: [num_tiles, (tid, c_start, c_count) x num_tiles].
+// Per-core runtime args: [cid, num_tiles, (tid, c_start, c_count) x num_tiles].
 #ifndef DO_PI
 #define DO_PI 1
 #endif
@@ -63,37 +63,58 @@ void kernel_main() {
     constexpr uint32_t cb_dpj_in = 1;
     constexpr uint32_t cb_dpi_out = 16;
     constexpr uint32_t cb_dpj_out = 17;
+    constexpr uint32_t RED_BATCH = 3;
 
-    const uint32_t num_tiles = get_arg_val<uint32_t>(0);
+    const uint32_t num_tiles = get_arg_val<uint32_t>(1);
 
 #if DO_PI
     binary_op_init_common(cb_dpi_in, cb_dpi_in, cb_dpi_out);
+    reconfig_data_format_srca(cb_dpi_in);
 #else
     binary_op_init_common(cb_dpj_in, cb_dpj_in, cb_dpj_out);
+    reconfig_data_format_srca(cb_dpj_in);
 #endif
 
     for (uint32_t idx = 0; idx < num_tiles; ++idx) {
-        const uint32_t c_count = get_arg_val<uint32_t>(1 + idx * 3 + 2);
+        const uint32_t c_count = get_arg_val<uint32_t>(2 + idx * 3 + 2);
 
 #if DO_PI
         {
             cb_reserve_back(cb_dpi_out, 1);
             tile_regs_acquire();
-            reconfig_data_format_srca(cb_dpi_in);
-            copy_tile_to_dst_init_short(cb_dpi_in);
 
-            cb_wait_front(cb_dpi_in, 1);
-            copy_tile(cb_dpi_in, 0, 0);
-            cb_pop_front(cb_dpi_in, 1);
-
-            for (uint32_t c = 1; c < c_count; ++c) {
-                cb_wait_front(cb_dpi_in, 1);
-                reconfig_data_format_srca(cb_dpi_in);
+            uint32_t c0 = 0;
+            {
+                const uint32_t cnt = (c_count < RED_BATCH) ? c_count : RED_BATCH;
+                cb_wait_front(cb_dpi_in, cnt);
                 copy_tile_to_dst_init_short(cb_dpi_in);
-                copy_tile(cb_dpi_in, 0, 1);
-                cb_pop_front(cb_dpi_in, 1);
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    copy_tile(cb_dpi_in, k, k);
+                }
+                cb_pop_front(cb_dpi_in, cnt);
+                if (cnt > 1) {
+                    add_binary_tile_init();
+                    for (uint32_t k = 1; k < cnt; ++k) {
+                        add_binary_tile(0, k, 0);
+                    }
+                }
+                c0 = cnt;
+            }
+
+            while (c0 < c_count) {
+                const uint32_t rem = c_count - c0;
+                const uint32_t cnt = (rem < RED_BATCH) ? rem : RED_BATCH;
+                cb_wait_front(cb_dpi_in, cnt);
+                copy_tile_to_dst_init_short(cb_dpi_in);
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    copy_tile(cb_dpi_in, k, 1 + k);
+                }
+                cb_pop_front(cb_dpi_in, cnt);
                 add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    add_binary_tile(0, 1 + k, 0);
+                }
+                c0 += cnt;
             }
 #if PI_BF16
             MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::bitwise_and, false>()));
@@ -103,7 +124,9 @@ void kernel_main() {
 #endif
             tile_regs_commit();
             tile_regs_wait();
+#if DO_PJ && (PI_BF16 != PJ_BF16)
             pack_reconfig_data_format(cb_dpi_out);
+#endif
             pack_tile(0, cb_dpi_out);
             tile_regs_release();
             cb_push_back(cb_dpi_out, 1);
@@ -115,7 +138,6 @@ void kernel_main() {
             cb_wait_front(cb_dpj_in, 1);
             cb_reserve_back(cb_dpj_out, 1);
             tile_regs_acquire();
-            reconfig_data_format_srca(cb_dpj_in);
             copy_tile_to_dst_init_short(cb_dpj_in);
             copy_tile(cb_dpj_in, 0, 0);
 #if PJ_BF16
@@ -126,7 +148,9 @@ void kernel_main() {
 #endif
             tile_regs_commit();
             tile_regs_wait();
+#if DO_PI && (PI_BF16 != PJ_BF16)
             pack_reconfig_data_format(cb_dpj_out);
+#endif
             pack_tile(0, cb_dpj_out);
             tile_regs_release();
             cb_pop_front(cb_dpj_in, 1);

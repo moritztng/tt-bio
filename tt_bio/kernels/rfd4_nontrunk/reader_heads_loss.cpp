@@ -2,82 +2,74 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Single-pass fused RFD4 Heads Flow-Matching + Sequence Cross-Entropy loss & grad-seed kernel
+// Hardware-SFPU fused RFD4 Heads Flow-Matching + Sequence CE reader (BRISC, ZERO soft-fp!)
 // (tt_bio/rfd4/nontrunk_fused.py):
-//   Replaces ~64 eager fp32 ops and 3 separate H2D uploads in compute_heads_loss_and_seeds_device
-//   with ONE 2-tile packed H2D [B, N, 64] + ONE custom op (exact IEEE-754 float32)!
-//
-//   Packed input layout P [B, N, 64] (2 tiles per 32-token tile-row):
-//     Tile 0 (cols 0..31):
-//       cols  0..D_CA-1: dx_ca (D_CA <= 32, typically 3)
-//       cols  3..5     : omt_ca, alpha_ca, gscale_ca
-//       cols  6..8     : omt_ll, alpha_ll, gscale_ll
-//       cols  9..11    : seq_tgt, seq_scale_loss, seq_scale_grad (when DO_SEQ=1)
-//     Tile 1 (cols 32..63):
-//       cols  0..D_LL-1: dx_ll (1 <= D_LL <= 32, covers both D_LL=8 and D_LL=32)
-//
-//   Inputs (all fp32 TILE_LAYOUT):
-//     ca_raw    [B, N, D_CA]   (1 tile-col)
-//     ll_raw    [B, N, D_LL]   (1 tile-col)
-//     packed    [B, N, 64]     (2 tile-cols)
-//     seq_raw   [B, N, C_SEQ]  (SEQ_WT = ceil(C_SEQ / 32) tile-cols, when DO_SEQ=1)
-//
-//   Outputs (all fp32 TILE_LAYOUT):
-//     d_ca      [B, N, D_CA]
-//     d_ll      [B, N, D_LL]
-//     d_seq     [B, N, C_SEQ]  (when DO_SEQ=1)
-//     loss_out  [B, (2 + DO_SEQ) * N, 1]  (tile-rows [0..Nt): ca, [Nt..2*Nt): ll, [2*Nt..3*Nt): seq)
+//   - Reads ca_raw, ll_raw, packed_all (2 tiles), and seq_raw (SEQ_WT tiles) under one barrier.
+//   - Uses pure integer IEEE-754 ordered-key comparison to find row-wise max logit (zero soft-fp!).
+//   - Broadcasts per-row scalars into cb_params and builds 1-hot target sg tiles into cb_onehot,
+//     handing ALL floating-point math (FM error/loss/grad, exp, log, div, softmax grad) to TRISC SFPU!
+//   - When DO_SEQ=1, waits on 1-tile cb_se_col from TRISC and broadcasts col 0 -> all 32 cols of
+//     cb_se_bcast for exact fp32 log(se) and sg/se in TRISC.
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
 namespace {
 
+constexpr uint32_t F32_NEG_BIG = 0xF193E593u;  // -1e30f (exp(-1e30) == 0.0f exact)
+
 FORCE_INLINE uint32_t tile_idx(uint32_t r, uint32_t c) {
     return ((r & 16u) << 5) | ((c & 16u) << 4) | ((r & 15u) << 4) | (c & 15u);
 }
 
-FORCE_INLINE float u32_to_f32(uint32_t u) {
-    union { uint32_t i; float f; } v;
-    v.i = u;
-    return v.f;
+// Monotonic signed-int32 order key for IEEE-754 float32 bit patterns (exact float max in 2 int ops!).
+FORCE_INLINE int32_t f32_order_key(uint32_t bits) {
+    int32_t s = static_cast<int32_t>(bits);
+    return s ^ ((s >> 31) & 0x7FFFFFFF);
 }
 
-FORCE_INLINE uint32_t f32_to_u32(float f) {
-    union { uint32_t i; float f; } v;
-    v.f = f;
-    return v.i;
-}
-
-// Accurate IEEE-754 float32 exp(x) for x <= 0 (used on z - max(z) <= 0, max rel err < 2e-7).
-FORCE_INLINE float fast_expf_neg(float x) {
-    if (x < -88.0f) return 0.0f;
-    const float inv_ln2 = 1.4426950408889634f;
-    const float ln2_hi = 0.693145751953125f;
-    const float ln2_lo = 1.428606765330187e-6f;
-    float kf = x * inv_ln2 - 0.5f;
-    int32_t k = static_cast<int32_t>(kf);
-    if (static_cast<float>(k) > kf) --k;
-    if (k < -126) return 0.0f;
-    float fk = static_cast<float>(k);
-    float r = (x - fk * ln2_hi) - fk * ln2_lo;
-    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * (0.008333334f + r * 0.0013888889f)))));
-    uint32_t exp_bits = static_cast<uint32_t>(k + 127) << 23;
-    return p * u32_to_f32(exp_bits);
-}
-
-// Accurate IEEE-754 float32 log(x) for x >= 1.0 (sum of exp(z - max(z)) >= 1.0, max err < 2e-7).
-FORCE_INLINE float fast_logf_ge1(float x) {
-    uint32_t bits = f32_to_u32(x);
-    int32_t e = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
-    float m = u32_to_f32((bits & 0x007FFFFFu) | 0x3F800000u);  // [1.0, 2.0)
-    if (m > 1.41421356f) {
-        m *= 0.5f;
-        e += 1;
+// Exact integer decoder for non-negative float32 class index (round-to-nearest, zero soft-fp!).
+FORCE_INLINE uint32_t f32_bits_to_u32_round(uint32_t bits) {
+    if ((bits & 0x7FFFFFFFu) == 0u || (bits & 0x80000000u) != 0u) {
+        return 0u;
     }
-    float y = (m - 1.0f) / (m + 1.0f);
-    float y2 = y * y;
-    float lnm = 2.0f * y * (1.0f + y2 * (0.33333334f + y2 * (0.2f + y2 * 0.14285715f)));
-    return static_cast<float>(e) * 0.6931471805599453f + lnm;
+    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
+    if (exp < 0) {
+        return (exp == -1) ? 1u : 0u;
+    }
+    const uint32_t mant = (bits & 0x7FFFFFu) | 0x800000u;
+    if (exp >= 23) {
+        return (exp < 31) ? (mant << static_cast<uint32_t>(exp - 23)) : 0xFFFFFFFFu;
+    }
+    const uint32_t shift = static_cast<uint32_t>(23 - exp);
+    return (mant + (1u << (shift - 1u))) >> shift;
+}
+
+// Fill row r cols [0..D-1] with val and cols [D..31] with 0.
+FORCE_INLINE void fill_row_masked(uint32_t* tile, uint32_t r, uint32_t D, uint32_t val) {
+    const uint32_t base0 = ((r & 16u) << 5) | ((r & 15u) << 4);
+    const uint32_t base1 = base0 + 256u;
+    const uint32_t d0 = (D < 16u) ? D : 16u;
+    for (uint32_t c = 0; c < d0; ++c) tile[base0 + c] = val;
+    for (uint32_t c = d0; c < 16u; ++c) tile[base0 + c] = 0u;
+    const uint32_t d1 = (D > 16u) ? (D - 16u) : 0u;
+    for (uint32_t c = 0; c < d1; ++c) tile[base1 + c] = val;
+    for (uint32_t c = d1; c < 16u; ++c) tile[base1 + c] = 0u;
+}
+
+FORCE_INLINE void fill_row_all(uint32_t* tile, uint32_t r, uint32_t val) {
+    const uint32_t base0 = ((r & 16u) << 5) | ((r & 15u) << 4);
+    const uint32_t base1 = base0 + 256u;
+#pragma GCC unroll 8
+    for (uint32_t c = 0; c < 16u; ++c) {
+        tile[base0 + c] = val;
+        tile[base1 + c] = val;
+    }
+}
+
+FORCE_INLINE void zero_tile(uint32_t* tile) {
+    for (uint32_t i = 0; i < 1024u; ++i) {
+        tile[i] = 0u;
+    }
 }
 
 }  // namespace
@@ -96,6 +88,7 @@ void kernel_main() {
     constexpr uint32_t D_CA = get_compile_time_arg_val(2);
     constexpr uint32_t D_LL = get_compile_time_arg_val(3);
     constexpr uint32_t SEQ_WT = get_compile_time_arg_val(4);
+    constexpr uint32_t N_PARAMS = (DO_SEQ != 0) ? 10u : 6u;
     if (num_trs == 0) {
         return;
     }
@@ -104,13 +97,10 @@ void kernel_main() {
     constexpr uint32_t cb_ll = tt::CBIndex::c_1;
     constexpr uint32_t cb_seq = tt::CBIndex::c_2;
     constexpr uint32_t cb_pack = tt::CBIndex::c_3;
-
-    constexpr uint32_t cb_dca = tt::CBIndex::c_16;
-    constexpr uint32_t cb_dll = tt::CBIndex::c_17;
-    constexpr uint32_t cb_dseq = tt::CBIndex::c_18;
-    constexpr uint32_t cb_lca = tt::CBIndex::c_19;
-    constexpr uint32_t cb_lll = tt::CBIndex::c_20;
-    constexpr uint32_t cb_lseq = tt::CBIndex::c_21;
+    constexpr uint32_t cb_params = tt::CBIndex::c_4;
+    constexpr uint32_t cb_onehot = tt::CBIndex::c_5;
+    constexpr uint32_t cb_se_col = tt::CBIndex::c_7;
+    constexpr uint32_t cb_se_bcast = tt::CBIndex::c_8;
 
     constexpr auto ca_args = TensorAccessorArgs<5>();
     constexpr auto ll_args = TensorAccessorArgs<ca_args.next_compile_time_args_offset()>();
@@ -146,138 +136,159 @@ void kernel_main() {
         }
         noc_async_read_barrier();
 
-        cb_reserve_back(cb_dca, 1);
-        cb_reserve_back(cb_dll, 1);
-        cb_reserve_back(cb_lca, 1);
-        cb_reserve_back(cb_lll, 1);
-        volatile tt_l1_ptr uint32_t* dca = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_dca));
-        volatile tt_l1_ptr uint32_t* dll = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_dll));
-        volatile tt_l1_ptr uint32_t* lca = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_lca));
-        volatile tt_l1_ptr uint32_t* lll = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_lll));
-        for (uint32_t i = 0; i < 1024; ++i) {
-            dca[i] = 0;
-            dll[i] = 0;
-            lca[i] = 0;
-            lll[i] = 0;
-        }
+        cb_reserve_back(cb_params, N_PARAMS);
+        uint32_t* p_base = reinterpret_cast<uint32_t*>(get_write_ptr(cb_params));
+        uint32_t* p_omt_ca   = p_base + 0u * 1024u;
+        uint32_t* p_alpha_ca = p_base + 1u * 1024u;
+        uint32_t* p_gsc_ca   = p_base + 2u * 1024u;
+        uint32_t* p_omt_ll   = p_base + 3u * 1024u;
+        uint32_t* p_alpha_ll = p_base + 4u * 1024u;
+        uint32_t* p_gsc_ll   = p_base + 5u * 1024u;
 
-        volatile tt_l1_ptr uint32_t* dseq = nullptr;
-        volatile tt_l1_ptr uint32_t* lseq = nullptr;
+        uint32_t* pk0 = reinterpret_cast<uint32_t*>(l1_pk);
+        uint32_t* pk1 = pk0 + 1024u;
+
+        uint32_t* p_mx = nullptr;
+        uint32_t* p_ztgt = nullptr;
+        uint32_t* p_sl = nullptr;
+        uint32_t* p_sg = nullptr;
+        uint32_t* oh_base = nullptr;
+        uint32_t* sq = nullptr;
+
         if constexpr (DO_SEQ != 0) {
-            cb_reserve_back(cb_dseq, SEQ_WT);
-            cb_reserve_back(cb_lseq, 1);
-            dseq = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_dseq));
-            lseq = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_lseq));
-            const uint32_t seq_words = SEQ_WT * 1024u;
-            for (uint32_t i = 0; i < seq_words; ++i) {
-                dseq[i] = 0;
+            p_mx   = p_base + 6u * 1024u;
+            p_ztgt = p_base + 7u * 1024u;
+            p_sl   = p_base + 8u * 1024u;
+            p_sg   = p_base + 9u * 1024u;
+            zero_tile(p_ztgt);
+            zero_tile(p_sl);
+
+            cb_reserve_back(cb_onehot, SEQ_WT);
+            oh_base = reinterpret_cast<uint32_t*>(get_write_ptr(cb_onehot));
+            const uint32_t oh_words = SEQ_WT * 1024u;
+            for (uint32_t i = 0; i < oh_words; ++i) {
+                oh_base[i] = 0u;
             }
-            for (uint32_t i = 0; i < 1024; ++i) {
-                lseq[i] = 0;
-            }
+            sq = reinterpret_cast<uint32_t*>(l1_seq);
         }
 
-        const volatile tt_l1_ptr uint32_t* ca = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(l1_ca);
-        const volatile tt_l1_ptr uint32_t* ll = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(l1_ll);
-        const volatile tt_l1_ptr uint32_t* pk0 = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(l1_pk);
-        const volatile tt_l1_ptr uint32_t* pk1 = pk0 + 1024u;
-        const volatile tt_l1_ptr uint32_t* sq =
-            (DO_SEQ != 0) ? reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(l1_seq) : nullptr;
+        for (uint32_t r = 0; r < 32u; ++r) {
+            const uint32_t rbase0 = ((r & 16u) << 5) | ((r & 15u) << 4);
+            const uint32_t rbase1 = rbase0 + 256u;
 
-        for (uint32_t r = 0; r < 32; ++r) {
-            // 1. bb_ca flow matching (D = D_CA, typically 3)
-            const float omt_ca = u32_to_f32(pk0[tile_idx(r, 3)]);
-            const float alpha_ca = u32_to_f32(pk0[tile_idx(r, 4)]);
-            const float gsc_ca = u32_to_f32(pk0[tile_idx(r, 5)]);
-            float sum_ca = 0.0f;
-            for (uint32_t d = 0; d < D_CA; ++d) {
-                const uint32_t idx = tile_idx(r, d);
-                const float err = u32_to_f32(pk0[idx]) - u32_to_f32(ca[idx]) * omt_ca;
-                sum_ca += err * err * alpha_ca;
-                dca[idx] = f32_to_u32(err * gsc_ca);
+            // Read all packed per-row scalars BEFORE zeroing pk0 cols [D_CA..31].
+            const uint32_t omt_ca   = pk0[rbase0 + 3u];
+            const uint32_t alpha_ca = pk0[rbase0 + 4u];
+            const uint32_t gsc_ca   = pk0[rbase0 + 5u];
+            const uint32_t omt_ll   = pk0[rbase0 + 6u];
+            const uint32_t alpha_ll = pk0[rbase0 + 7u];
+            const uint32_t gsc_ll   = pk0[rbase0 + 8u];
+            const uint32_t tgt_bits = pk0[rbase0 + 9u];
+            const uint32_t sl_bits  = pk0[rbase0 + 10u];
+            const uint32_t sg_bits  = pk0[rbase0 + 11u];
+
+            // Zero padded cols in pk0 [D_CA..31] and pk1 [D_LL..31] so TRISC err == 0 outside D.
+            for (uint32_t c = D_CA; c < 16u; ++c) pk0[rbase0 + c] = 0u;
+            for (uint32_t c = 0u; c < 16u; ++c) pk0[rbase1 + c] = 0u;
+            if constexpr (D_LL < 32u) {
+                if constexpr (D_LL < 16u) {
+                    for (uint32_t c = D_LL; c < 16u; ++c) pk1[rbase0 + c] = 0u;
+                    for (uint32_t c = 0u; c < 16u; ++c) pk1[rbase1 + c] = 0u;
+                } else {
+                    for (uint32_t c = D_LL - 16u; c < 16u; ++c) pk1[rbase1 + c] = 0u;
+                }
             }
-            lca[tile_idx(r, 0)] = f32_to_u32(sum_ca);
 
-            // 2. local_latents flow matching (D = D_LL, up to 32)
-            const float omt_ll = u32_to_f32(pk0[tile_idx(r, 6)]);
-            const float alpha_ll = u32_to_f32(pk0[tile_idx(r, 7)]);
-            const float gsc_ll = u32_to_f32(pk0[tile_idx(r, 8)]);
-            float sum_ll = 0.0f;
-            for (uint32_t d = 0; d < D_LL; ++d) {
-                const uint32_t idx = tile_idx(r, d);
-                const float err = u32_to_f32(pk1[idx]) - u32_to_f32(ll[idx]) * omt_ll;
-                sum_ll += err * err * alpha_ll;
-                dll[idx] = f32_to_u32(err * gsc_ll);
-            }
-            lll[tile_idx(r, 0)] = f32_to_u32(sum_ll);
+            fill_row_masked(p_omt_ca,   r, D_CA, omt_ca);
+            fill_row_masked(p_alpha_ca, r, D_CA, alpha_ca);
+            fill_row_masked(p_gsc_ca,   r, D_CA, gsc_ca);
+            fill_row_masked(p_omt_ll,   r, D_LL, omt_ll);
+            fill_row_masked(p_alpha_ll, r, D_LL, alpha_ll);
+            fill_row_masked(p_gsc_ll,   r, D_LL, gsc_ll);
 
-            // 3. sequence_prediction cross-entropy (arbitrary C_SEQ across SEQ_WT tiles)
             if constexpr (DO_SEQ != 0) {
-                const float sl = u32_to_f32(pk0[tile_idx(r, 10)]);
-                const float sg = u32_to_f32(pk0[tile_idx(r, 11)]);
-                if (sl != 0.0f || sg != 0.0f) {
-                    const uint32_t tgt = static_cast<uint32_t>(u32_to_f32(pk0[tile_idx(r, 9)]) + 0.5f);
-
-                    // Pass 1: max logit and target logit
-                    float mx = -3.402823466e+38f;
-                    float z_tgt_raw = 0.0f;
+                const bool active = ((sl_bits & 0x7FFFFFFFu) != 0u) || ((sg_bits & 0x7FFFFFFFu) != 0u);
+                if (active) {
+                    const uint32_t tgt = f32_bits_to_u32_round(tgt_bits);
+                    int32_t best_k = static_cast<int32_t>(0x80000000u);
+                    uint32_t best_bits = 0xFF7FFFFFu;  // -FLT_MAX
                     for (uint32_t t = 0; t < SEQ_WT; ++t) {
-                        const volatile tt_l1_ptr uint32_t* sq_t = sq + (t << 10);
+                        uint32_t* sq_t = sq + (t << 10);
                         const uint32_t c_base = t << 5;
                         const uint32_t c_end = (c_base + 32u <= C_SEQ) ? 32u : (C_SEQ - c_base);
-                        for (uint32_t cl = 0; cl < c_end; ++cl) {
-                            float v = u32_to_f32(sq_t[tile_idx(r, cl)]);
-                            if (v > mx) mx = v;
-                            if (c_base + cl == tgt) z_tgt_raw = v;
+                        const uint32_t e0 = (c_end < 16u) ? c_end : 16u;
+                        for (uint32_t cl = 0; cl < e0; ++cl) {
+                            const uint32_t u = sq_t[rbase0 + cl];
+                            const int32_t ok = f32_order_key(u);
+                            if (ok > best_k) {
+                                best_k = ok;
+                                best_bits = u;
+                            }
+                        }
+                        for (uint32_t cl = e0; cl < 16u; ++cl) {
+                            sq_t[rbase0 + cl] = F32_NEG_BIG;
+                        }
+                        const uint32_t e1 = (c_end > 16u) ? (c_end - 16u) : 0u;
+                        for (uint32_t cl = 0; cl < e1; ++cl) {
+                            const uint32_t u = sq_t[rbase1 + cl];
+                            const int32_t ok = f32_order_key(u);
+                            if (ok > best_k) {
+                                best_k = ok;
+                                best_bits = u;
+                            }
+                        }
+                        for (uint32_t cl = e1; cl < 16u; ++cl) {
+                            sq_t[rbase1 + cl] = F32_NEG_BIG;
                         }
                     }
-
-                    // Pass 2: exp(z - mx), store directly in dseq L1 buffer, accumulate sum
-                    float se = 0.0f;
+                    fill_row_all(p_mx, r, best_bits);
+                    if (tgt < C_SEQ) {
+                        const uint32_t tt = tgt >> 5;
+                        const uint32_t tc = tgt & 31u;
+                        const uint32_t tidx = tile_idx(r, tc);
+                        p_ztgt[rbase0] = sq[(tt << 10) + tidx];
+                        oh_base[(tt << 10) + tidx] = sg_bits;
+                    } else {
+                        // tgt out of range -> z_tgt - mx == 0.0f
+                        p_ztgt[rbase0] = best_bits;
+                    }
+                    p_sl[rbase0] = sl_bits;
+                    fill_row_all(p_sg, r, sg_bits);
+                } else {
+                    // Inactive / padded row: force safe finite values (se=1, loss=0, grad=0).
                     for (uint32_t t = 0; t < SEQ_WT; ++t) {
-                        const volatile tt_l1_ptr uint32_t* sq_t = sq + (t << 10);
-                        volatile tt_l1_ptr uint32_t* dsq_t = dseq + (t << 10);
-                        const uint32_t c_base = t << 5;
-                        const uint32_t c_end = (c_base + 32u <= C_SEQ) ? 32u : (C_SEQ - c_base);
-                        for (uint32_t cl = 0; cl < c_end; ++cl) {
-                            const uint32_t idx = tile_idx(r, cl);
-                            float e = fast_expf_neg(u32_to_f32(sq_t[idx]) - mx);
-                            dsq_t[idx] = f32_to_u32(e);
-                            se += e;
-                        }
+                        fill_row_all(sq + (t << 10), r, F32_NEG_BIG);
                     }
-
-                    // Pass 3: normalize -> grad and NLL loss
-                    const float log_se = fast_logf_ge1(se);
-                    const float z_tgt = (tgt < C_SEQ) ? (z_tgt_raw - mx) : 0.0f;
-                    lseq[tile_idx(r, 0)] = f32_to_u32((log_se - z_tgt) * sl);
-                    const float scale = sg / se;
-                    for (uint32_t t = 0; t < SEQ_WT; ++t) {
-                        volatile tt_l1_ptr uint32_t* dsq_t = dseq + (t << 10);
-                        const uint32_t c_base = t << 5;
-                        const uint32_t c_end = (c_base + 32u <= C_SEQ) ? 32u : (C_SEQ - c_base);
-                        for (uint32_t cl = 0; cl < c_end; ++cl) {
-                            const uint32_t idx = tile_idx(r, cl);
-                            float p = u32_to_f32(dsq_t[idx]) * scale;
-                            if (c_base + cl == tgt) p -= sg;
-                            dsq_t[idx] = f32_to_u32(p);
-                        }
-                    }
+                    sq[rbase0] = 0u;  // 0.0f -> exp(0 - 0) == 1.0f -> se == 1.0f
+                    fill_row_all(p_mx, r, 0u);
+                    p_ztgt[rbase0] = 0u;
+                    p_sl[rbase0] = 0u;
+                    fill_row_all(p_sg, r, 0u);
                 }
             }
         }
+        asm volatile("" ::: "memory");
 
-        cb_push_back(cb_ca, 1);   cb_pop_front(cb_ca, 1);
-        cb_push_back(cb_ll, 1);   cb_pop_front(cb_ll, 1);
-        cb_push_back(cb_pack, 2); cb_pop_front(cb_pack, 2);
+        cb_push_back(cb_ca, 1);
+        cb_push_back(cb_ll, 1);
+        cb_push_back(cb_pack, 2);
+        cb_push_back(cb_params, N_PARAMS);
         if constexpr (DO_SEQ != 0) {
-            cb_push_back(cb_seq, SEQ_WT); cb_pop_front(cb_seq, SEQ_WT);
-            cb_push_back(cb_dseq, SEQ_WT);
-            cb_push_back(cb_lseq, 1);
+            cb_push_back(cb_seq, SEQ_WT);
+            cb_push_back(cb_onehot, SEQ_WT);
+
+            // Wait for TRISC row-summed se (col 0 of cb_se_col), broadcast -> all 32 cols of cb_se_bcast.
+            cb_wait_front(cb_se_col, 1);
+            cb_reserve_back(cb_se_bcast, 1);
+            const uint32_t* se_in = reinterpret_cast<const uint32_t*>(get_read_ptr(cb_se_col));
+            uint32_t* se_out = reinterpret_cast<uint32_t*>(get_write_ptr(cb_se_bcast));
+            for (uint32_t r = 0; r < 32u; ++r) {
+                const uint32_t rbase0 = ((r & 16u) << 5) | ((r & 15u) << 4);
+                fill_row_all(se_out, r, se_in[rbase0]);
+            }
+            asm volatile("" ::: "memory");
+            cb_pop_front(cb_se_col, 1);
+            cb_push_back(cb_se_bcast, 1);
         }
-        cb_push_back(cb_dca, 1);
-        cb_push_back(cb_dll, 1);
-        cb_push_back(cb_lca, 1);
-        cb_push_back(cb_lll, 1);
     }
 }

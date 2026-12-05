@@ -2,15 +2,52 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Bit-exact IEEE-754 float32 (32-bit) 2-D / batched 3-D TILE transpose reader
+// Dual-RISC bit-exact IEEE-754 float32 (32-bit) TILE transpose (BRISC half, NOC0)
 // (tt_bio/rfd4/nontrunk_fused.py):
-//   Replaces the 13-op 3-part bf16 split transpose_exact_f32 with 1 single op!
-//   Transposes every 32x32 fp32 tile bit-exactly as raw uint32 across its 4 16x16 faces
-//   (0.0 ULP error on all finite, subnormal, Inf, and NaN bit patterns).
+//   - BRISC (NOC0) and NCRISC (NOC1) split each core's tiles 50/50 (240 RISCs active!).
+//   - Double-buffered async DRAM read prefetch overlapped with non-volatile 4-face uint32 transpose
+//     and async DRAM writeback (0.0 ULP exact on finite, subnormal, -0.0, Inf, NaN).
 #include "api/dataflow/dataflow_api.h"
+
+namespace {
+
+FORCE_INLINE uint32_t src_tile_of(uint32_t out_idx, uint32_t Ht, uint32_t Wt, uint32_t HW) {
+    const uint32_t b = out_idx / HW;
+    const uint32_t rem = out_idx - b * HW;
+    const uint32_t out_r = rem / Ht;
+    const uint32_t out_c = rem - out_r * Ht;
+    return b * HW + out_c * Wt + out_r;
+}
+
+FORCE_INLINE void transpose_tile_u32(uint32_t in_l1, uint32_t out_l1) {
+    const uint32_t* s0 = reinterpret_cast<const uint32_t*>(in_l1);
+    const uint32_t* s1 = s0 + 256;
+    const uint32_t* s2 = s0 + 512;
+    const uint32_t* s3 = s0 + 768;
+    uint32_t* d0 = reinterpret_cast<uint32_t*>(out_l1);
+    uint32_t* d1 = d0 + 256;
+    uint32_t* d2 = d0 + 512;
+    uint32_t* d3 = d0 + 768;
+    // 4-face exact uint32 transpose: F0->F0, F1->F2, F2->F1, F3->F3
+    for (uint32_t r = 0; r < 16; ++r) {
+        const uint32_t r16 = r << 4;
+#pragma GCC unroll 4
+        for (uint32_t c = 0; c < 16; ++c) {
+            const uint32_t dst_i = (c << 4) + r;
+            const uint32_t src_i = r16 + c;
+            d0[dst_i] = s0[src_i];
+            d2[dst_i] = s1[src_i];
+            d1[dst_i] = s2[src_i];
+            d3[dst_i] = s3[src_i];
+        }
+    }
+}
+
+}  // namespace
 
 void kernel_main() {
     const uint32_t src_addr = get_common_arg_val<uint32_t>(0);
+    const uint32_t dst_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t num_tiles = get_arg_val<uint32_t>(1);
 
@@ -24,41 +61,29 @@ void kernel_main() {
     constexpr uint32_t cb_in = tt::CBIndex::c_0;
     constexpr uint32_t cb_out = tt::CBIndex::c_16;
     constexpr auto src_args = TensorAccessorArgs<2>();
+    constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
     const auto ssrc = TensorAccessor(src_args, src_addr);
+    const auto sdst = TensorAccessor(dst_args, dst_addr);
+
+    cb_reserve_back(cb_in, 2);
+    cb_reserve_back(cb_out, 2);
+    const uint32_t in_buf[2] = {get_write_ptr(cb_in), get_write_ptr(cb_in) + 4096u};
+    const uint32_t out_buf[2] = {get_write_ptr(cb_out), get_write_ptr(cb_out) + 4096u};
+
+    noc_async_read_page(src_tile_of(first_tile, Ht, Wt, HW), ssrc, in_buf[0]);
 
     for (uint32_t k = 0; k < num_tiles; ++k) {
-        const uint32_t out_idx = first_tile + k;
-        const uint32_t b = out_idx / HW;
-        const uint32_t rem = out_idx - b * HW;
-        // Output tile (out_r, out_c) in [Wt, Ht] reads source tile (in_r=out_c, in_c=out_r) in [Ht, Wt]
-        const uint32_t out_r = rem / Ht;
-        const uint32_t out_c = rem - out_r * Ht;
-        const uint32_t src_idx = b * HW + out_c * Wt + out_r;
-
-        cb_reserve_back(cb_in, 1);
-        const uint32_t in_l1 = get_write_ptr(cb_in);
-        noc_async_read_page(src_idx, ssrc, in_l1);
+        const uint32_t cur = k & 1u;
         noc_async_read_barrier();
-
-        cb_reserve_back(cb_out, 1);
-        const uint32_t out_l1 = get_write_ptr(cb_out);
-        const volatile tt_l1_ptr uint32_t* s = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(in_l1);
-        volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_l1);
-
-        // 4-face exact uint32 transpose: F0->F0, F1->F2, F2->F1, F3->F3
-        for (uint32_t r = 0; r < 16; ++r) {
-            const uint32_t r16 = r << 4;
-            for (uint32_t c = 0; c < 16; ++c) {
-                const uint32_t c16 = c << 4;
-                d[c16 + r] = s[r16 + c];
-                d[512 + c16 + r] = s[256 + r16 + c];
-                d[256 + c16 + r] = s[512 + r16 + c];
-                d[768 + c16 + r] = s[768 + r16 + c];
-            }
+        if (k + 1u < num_tiles) {
+            noc_async_read_page(src_tile_of(first_tile + k + 1u, Ht, Wt, HW), ssrc, in_buf[cur ^ 1u]);
         }
-
-        cb_push_back(cb_in, 1);
-        cb_pop_front(cb_in, 1);
-        cb_push_back(cb_out, 1);
+        if (k >= 2u) {
+            noc_async_writes_flushed();
+        }
+        transpose_tile_u32(in_buf[cur], out_buf[cur]);
+        asm volatile("" ::: "memory");
+        noc_async_write_page(first_tile + k, sdst, out_buf[cur]);
     }
+    noc_async_write_barrier();
 }
