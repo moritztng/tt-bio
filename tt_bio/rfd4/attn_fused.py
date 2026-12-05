@@ -229,7 +229,12 @@ def _check_tensors(tensors) -> bool:
 
 
 def _dev_key(dev):
-    return ("dev", int(dev.id())) if hasattr(dev, "id") else id(dev)
+    """Hashable cache key for both single `Device` and `MeshDevice`."""
+    get_ids = getattr(dev, "get_device_ids", None)
+    if callable(get_ids):
+        return ("mesh", tuple(int(i) for i in get_ids()))
+    did = getattr(dev, "id", None)
+    return ("dev", int(did())) if callable(did) else ("id", id(dev))
 
 
 def eligible_fwd(q, k, v, bias, *, n_heads: int, out_dtype=None) -> bool:
