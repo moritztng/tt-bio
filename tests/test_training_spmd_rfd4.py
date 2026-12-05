@@ -3135,7 +3135,7 @@ def test_rfd4_micro_bs_and_grad_checkpoint_plumbing():
     assert "ops.checkpoint_segment" in src_trunk
     assert "self.grad_checkpoint" in src_trunk
 
-    src_trimul = inspect.getsource(tenstorrent.TriangleMultiplication.__call__)
+    src_trimul = inspect.getsource(tenstorrent.TriangleMultiplication)
     assert "elif ops.taping():" in src_trimul
     assert "m = ttnn.clone(m)" in src_trimul
     assert "if _transposed or ops.taping():" in src_trimul
