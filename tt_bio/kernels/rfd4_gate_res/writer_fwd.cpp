@@ -70,7 +70,7 @@ void kernel_main() {
                 rlo += tile_lo;
             }
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_y, n);
         if constexpr (DUAL) {
             cb_pop_front(cb_lo, n);
@@ -85,4 +85,5 @@ void kernel_main() {
             }
         }
     }
+    noc_async_write_barrier();
 }

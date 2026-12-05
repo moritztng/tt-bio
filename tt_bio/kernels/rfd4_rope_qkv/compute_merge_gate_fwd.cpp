@@ -2,18 +2,20 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Fused Post-SDPA Head-Merge (+ optional typecast + optional sigmoid-gate) forward compute.
-// Computes out = o * sigmoid(g) (DO_GATE=1, DO_SIGMOID=1), out = o * g (DO_GATE=1, DO_SIGMOID=0),
-// or out = cast(o) (DO_GATE=0) in fp32 DEST (UnpackToDestFp32 on fp32 inputs for full 24-bit mantissa).
+// Fused Post-SDPA Head-Merge (+ optional typecast + optional sigmoid-gate) forward compute (v2).
+// Optimizations:
+//   - Single-pass 23-bit minimax-exp + 2-step Newton reciprocal sigmoid+mul (rope_qkv_sfpu.hpp)
+//     replaces slow stock sigmoid_tile + mul_binary_tile
+//   - Hoisted data-format reconfig / copy_tile_to_dst_init_short when o and g share dtype
 #include <cstdint>
 
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
-#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
+#include "rope_qkv_sfpu.hpp"
 
 void kernel_main() {
     const uint32_t num_tiles = get_arg_val<uint32_t>(0);
@@ -23,11 +25,20 @@ void kernel_main() {
 
     constexpr uint32_t DO_GATE = get_compile_time_arg_val(0);
     constexpr uint32_t DO_SIGMOID = get_compile_time_arg_val(1);
+    constexpr uint32_t SAME_IN_DT = get_compile_time_arg_val(2);
+    constexpr uint32_t OUT_BF16 = get_compile_time_arg_val(3);
     constexpr uint32_t cb_o = 0, cb_g = 1, cb_out = 16;
 
     if constexpr (DO_GATE) {
         binary_op_init_common(cb_o, cb_g, cb_out);
         pack_reconfig_data_format(cb_out);
+        if constexpr (DO_SIGMOID) {
+            rqkv_sig_init();
+        }
+        if constexpr (SAME_IN_DT) {
+            reconfig_data_format_srca(cb_o);
+            copy_tile_to_dst_init_short(cb_o);
+        }
         for (uint32_t i = 0; i < num_tiles; i += 2) {
             const uint32_t n = (num_tiles - i < 2) ? (num_tiles - i) : 2;
             cb_wait_front(cb_o, n);
@@ -35,25 +46,28 @@ void kernel_main() {
             cb_reserve_back(cb_out, n);
 
             tile_regs_acquire();
-            reconfig_data_format_srca(cb_o);
-            copy_tile_to_dst_init_short(cb_o);
+            if constexpr (!SAME_IN_DT) {
+                reconfig_data_format_srca(cb_o);
+                copy_tile_to_dst_init_short(cb_o);
+            }
             for (uint32_t j = 0; j < n; ++j) {
                 copy_tile(cb_o, j, j);
             }
-            reconfig_data_format_srca(cb_g);
-            copy_tile_to_dst_init_short(cb_g);
+            if constexpr (!SAME_IN_DT) {
+                reconfig_data_format_srca(cb_g);
+                copy_tile_to_dst_init_short(cb_g);
+            }
             for (uint32_t j = 0; j < n; ++j) {
                 copy_tile(cb_g, j, 2 + j);
             }
             if constexpr (DO_SIGMOID) {
-                sigmoid_tile_init();
                 for (uint32_t j = 0; j < n; ++j) {
-                    sigmoid_tile(2 + j);
+                    rqkv_mg_fwd_sig_tile<2, OUT_BF16 != 0>(j);
                 }
-            }
-            mul_binary_tile_init();
-            for (uint32_t j = 0; j < n; ++j) {
-                mul_binary_tile(j, 2 + j, j);
+            } else {
+                for (uint32_t j = 0; j < n; ++j) {
+                    rqkv_mul_tile<2, OUT_BF16 != 0>(j);
+                }
             }
             tile_regs_commit();
             tile_regs_wait();

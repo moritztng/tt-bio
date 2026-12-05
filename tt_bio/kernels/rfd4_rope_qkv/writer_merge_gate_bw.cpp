@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Fused Post-SDPA Head-Merge + Sigmoid-Gate backward writer.
-// Writes do DIRECTLY in head-major [B, H, N, D] layout via head-split page re-indexing,
-// and dg in flat [B, N, H*D] layout, eliminating typecast + 2x transpose split_heads_value!
+// Fused Post-SDPA Head-Merge + Sigmoid-Gate backward writer (v2).
+// Eliminates 6 RISC-V software divisions per tile + uses noc_async_writes_flushed() pipelining.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -30,6 +29,13 @@ void kernel_main() {
     const uint32_t tdg = get_tile_size(cb_dg);
 
     uint32_t p = first_tile;
+    uint32_t r = p / Kt;
+    uint32_t c = p - r * Kt;
+    uint32_t b = r / LT;
+    uint32_t lt = r - b * LT;
+    uint32_t h = c / DT;
+    uint32_t s = c - h * DT;
+
     for (uint32_t i = 0; i < num_tiles; i += GRAN) {
         const uint32_t n = (num_tiles - i < GRAN) ? (num_tiles - i) : GRAN;
         cb_wait_front(cb_do, n);
@@ -37,18 +43,25 @@ void kernel_main() {
         uint32_t rdo = get_read_ptr(cb_do);
         uint32_t rdg = get_read_ptr(cb_dg);
         for (uint32_t j = 0; j < n; ++j, ++p) {
-            const uint32_t r = p / Kt;
-            const uint32_t c = p % Kt;
-            const uint32_t b = r / LT;
-            const uint32_t lt = r % LT;
-            const uint32_t op = ((b * H + (c / DT)) * LT + lt) * DT + (c % DT);
+            const uint32_t op = ((b * H + h) * LT + lt) * DT + s;
             noc_async_write_page(op, sdo, rdo);
             noc_async_write_page(p, sdg, rdg);
             rdo += tdo;
             rdg += tdg;
+            if (++s == DT) {
+                s = 0;
+                if (++h == H) {
+                    h = 0;
+                    if (++lt == LT) {
+                        lt = 0;
+                        ++b;
+                    }
+                }
+            }
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_do, n);
         cb_pop_front(cb_dg, n);
     }
+    noc_async_write_barrier();
 }
