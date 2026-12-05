@@ -32,4 +32,4 @@ def test_mm_small_core_grid_covers_swiglu_and_qkv():
     from tt_bio import autograd
 
     src = inspect.getsource(autograd._matmul)
-    assert "M <= 2048 and N <= 3072" in src
+    assert "M <= 4096 and N <= 4096" in src

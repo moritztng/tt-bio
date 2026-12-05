@@ -62,6 +62,8 @@ def _ensure_fake_ttnn(monkeypatch):
     stub.CoreGrid = lambda y=1, x=1: types.SimpleNamespace(y=y, x=x)
     stub.NOC = types.SimpleNamespace(NOC_0="NOC_0", NOC_1="NOC_1")
     stub.DataFormat = types.SimpleNamespace(Float32="Float32", Float16_b="Float16_b", Bfp8_b="Bfp8_b")
+    stub.BufferType = types.SimpleNamespace(DRAM="DRAM", L1="L1")
+    stub.TensorMemoryLayout = types.SimpleNamespace(INTERLEAVED="INTERLEAVED")
     monkeypatch.setitem(sys.modules, "ttnn", stub)
     import tt_bio.metal_overlay as _mo
     monkeypatch.setattr(_mo, "enable", lambda names: None)
@@ -146,3 +148,39 @@ def test_newton_schulz_mode_validation(monkeypatch):
         newton_schulz_device(None, mode="invalid_mode")
     with pytest.raises(ValueError, match="below 100"):
         newton_schulz_device(None, steps=100, mode="bf16_lofi")
+
+
+def test_mm_layout_dw_2d_eligible_mbs4_and_dtype_guard(monkeypatch):
+    _ensure_fake_ttnn(monkeypatch)
+    from tt_bio import mm_layout as ML
+    ttnn = ML.ttnn
+
+    def _t(shape, dtype):
+        return types.SimpleNamespace(
+            shape=shape, dtype=dtype, layout=ttnn.TILE_LAYOUT,
+            memory_config=lambda: types.SimpleNamespace(
+                buffer_type=ttnn.BufferType.DRAM,
+                memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+            ),
+        )
+
+    monkeypatch.setattr(ML, "DW_2D", True)
+    monkeypatch.setattr(ML, "_grid", lambda a: (12, 10))
+    # mbs=4 token dW: K=1024 (Kt=32), M=768, N=768 -> eligible for same-dtype bf16 or bfp8
+    assert ML.dw_2d_eligible(_t((1024, 768), ttnn.bfloat16), _t((1024, 768), ttnn.bfloat16))
+    assert ML.dw_2d_eligible(_t((1024, 768), ttnn.bfloat8_b), _t((1024, 768), ttnn.bfloat8_b))
+    # Mixed bf16/bfp8 transpose_a=True triggers BH NaN/inf hardware bug -> must be declined
+    assert not ML.dw_2d_eligible(_t((1024, 768), ttnn.bfloat8_b), _t((1024, 768), ttnn.bfloat16))
+    assert not ML.dw_2d_eligible(_t((1024, 768), ttnn.bfloat16), _t((1024, 768), ttnn.bfloat8_b))
+    # Below Kt=32 (e.g. mbs=1 token dW, K=256) stays off DW_2D
+    assert not ML.dw_2d_eligible(_t((256, 768), ttnn.bfloat16), _t((256, 768), ttnn.bfloat16))
+
+
+def test_pair_mm_block_tr_has_rfd4_trimul_shapes(monkeypatch):
+    _ensure_fake_ttnn(monkeypatch)
+    from tt_bio import pair_mm as PM
+
+    for mode in ("bf16", "b8"):
+        for key in ((12, 24), (24, 12), (12, 32), (32, 12), (8, 12), (12, 8), (12, 12)):
+            assert key in PM._BLOCK_TR[mode], f"missing {key} in _BLOCK_TR[{mode}]"
+

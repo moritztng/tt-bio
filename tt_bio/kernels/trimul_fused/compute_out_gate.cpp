@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// TriangleMultiplication fused output-gate compute: out = p * sigmoid(g), bit-exact with
+// ttnn.multiply_(p, g, [SIGMOID]) (16-bit DST + SFPU mul_binary_tile), GRAN=4 tiles/acquire.
+#include <cstdint>
+
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/tile_move_copy.h"
+
+void kernel_main() {
+    constexpr uint32_t p_cb = get_compile_time_arg_val(0);
+    constexpr uint32_t g_cb = get_compile_time_arg_val(1);
+    constexpr uint32_t sig_cb = get_compile_time_arg_val(2);
+    constexpr uint32_t out_cb = get_compile_time_arg_val(3);
+    constexpr uint32_t GRAN = get_compile_time_arg_val(4);
+
+    const uint32_t num_tiles = get_arg_val<uint32_t>(0);
+
+    binary_op_init_common(p_cb, sig_cb, out_cb);
+
+    for (uint32_t i = 0; i < num_tiles; i += GRAN) {
+        const uint32_t n = (num_tiles - i < GRAN) ? (num_tiles - i) : GRAN;
+
+        cb_wait_front(g_cb, n);
+        cb_reserve_back(sig_cb, n);
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short(g_cb);
+        for (uint32_t j = 0; j < n; ++j) {
+            copy_tile(g_cb, j, j);
+        }
+        sigmoid_tile_init();
+        for (uint32_t j = 0; j < n; ++j) {
+            sigmoid_tile(j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) {
+            pack_tile(j, sig_cb);
+        }
+        tile_regs_release();
+        cb_pop_front(g_cb, n);
+        cb_push_back(sig_cb, n);
+
+        cb_wait_front(p_cb, n);
+        cb_wait_front(sig_cb, n);
+        cb_reserve_back(out_cb, n);
+        tile_regs_acquire();
+        copy_tile_to_dst_init_short(p_cb);
+        for (uint32_t j = 0; j < n; ++j) {
+            copy_tile(p_cb, j, j);
+        }
+        copy_tile_to_dst_init_short(sig_cb);
+        for (uint32_t j = 0; j < n; ++j) {
+            copy_tile(sig_cb, j, n + j);
+        }
+        mul_binary_tile_init();
+        for (uint32_t j = 0; j < n; ++j) {
+            mul_binary_tile(j, n + j, j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < n; ++j) {
+            pack_tile(j, out_cb);
+        }
+        tile_regs_release();
+        cb_pop_front(p_cb, n);
+        cb_pop_front(sig_cb, n);
+        cb_push_back(out_cb, n);
+    }
+}

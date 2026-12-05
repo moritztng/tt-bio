@@ -145,7 +145,7 @@ def dw_2d_eligible(a, b, *, dtype=None) -> bool:
         return False
     try:
         if (len(a.shape) != 2 or len(b.shape) != 2
-                or a.dtype != ttnn.bfloat16 or b.dtype != ttnn.bfloat16
+                or a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
                 or a.layout != ttnn.TILE_LAYOUT or b.layout != ttnn.TILE_LAYOUT):
             return False
         K, M = int(a.shape[0]), int(a.shape[1])
@@ -153,7 +153,7 @@ def dw_2d_eligible(a, b, *, dtype=None) -> bool:
         if K != Kb or K % 32 or M % 32 or N % 32:
             return False
         Kt, Mt, Nt = K // 32, M // 32, N // 32
-        if Kt < 256 or Mt < 4 or Nt < 4 or Mt * Nt <= 32 or Mt * Nt > 1024:
+        if Kt < 32 or Mt < 4 or Nt < 4 or Mt * Nt <= 32 or Mt * Nt > 1024:
             return False
         return _dram_interleaved(a) and _dram_interleaved(b)
     except Exception:  # noqa: BLE001
@@ -169,7 +169,7 @@ def _dw_2d_plan(a, b, kw: dict) -> dict:
         return kw
     try:
         if (len(a.shape) != 2 or len(b.shape) != 2
-                or a.dtype != ttnn.bfloat16 or b.dtype != ttnn.bfloat16
+                or a.dtype != b.dtype or a.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
                 or a.layout != ttnn.TILE_LAYOUT or b.layout != ttnn.TILE_LAYOUT):
             return kw
         K, M = int(a.shape[0]), int(a.shape[1])
@@ -177,7 +177,7 @@ def _dw_2d_plan(a, b, kw: dict) -> dict:
         if K != Kb or K % 32 or M % 32 or N % 32:
             return kw
         Kt, Mt, Nt = K // 32, M // 32, N // 32
-        if Kt < 256 or Mt < 4 or Nt < 4 or Mt * Nt <= 32 or Mt * Nt > 1024:
+        if Kt < 32 or Mt < 4 or Nt < 4 or Mt * Nt <= 32 or Mt * Nt > 1024:
             return kw
         if not (_dram_interleaved(a) and _dram_interleaved(b)):
             DW_2D_REACH["declined: not DRAM interleaved"] += 1
