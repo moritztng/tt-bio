@@ -6,6 +6,7 @@ Lives under `tt_bio/train/` so inference module `tt_bio/rfd4/pair.py` never impo
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 
 import torch
 import ttnn
@@ -835,13 +836,9 @@ class ResidentPairBuilder:
         1-op ``pair_embed_pack`` Blackhole kernel. Returns ``None`` if shapes mismatch or any creator
         declines compact encoding so callers fall back cleanly to per-rank encoding.
 
-        Gated behind ``TT_BIO_PAIR_ENC_BATCH=1`` (default off) while ``spmd_trace.py:_compute``
-        still raises ``UnboundLocalError`` on ``extract_cand_score_meta`` at line 974 (redundant
-        local import at line 1100), which otherwise discards the batched result and pays both
-        batched + per-rank encoding (~+414 ms/step). Flip default to ``1`` once that 1-line
-        unowned bug in ``spmd_trace.py`` is removed.
+        Set ``TT_BIO_PAIR_ENC_BATCH=0`` to disable and fall back to per-rank ``encode_static``.
         """
-        if not force and os.environ.get("TT_BIO_PAIR_ENC_BATCH", "0").lower() not in ("1", "true", "yes"):
+        if not force and os.environ.get("TT_BIO_PAIR_ENC_BATCH", "1").lower() in ("0", "false", "no"):
             return None
         world = len(rank_bts)
         if world <= 1:
