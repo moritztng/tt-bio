@@ -745,7 +745,10 @@ class PairUpdate(Module):
             xs = _as(x, self.dtype)
         rd = z.dtype if self.residual_dtype == ttnn.bfloat8_b else self.residual_dtype   # `Trunk.pair_dtype`
         both, stats = None, None
-        if (lever("pair_write_res") and self.pair_write == "hadamard" and mask is None
+        from . import pair_opm_fused as _popm
+        if _popm.can_fuse(z, rd, self.dtype, self.pair_write, mask, taping=ops.taping()):
+            both = _popm.pair_opm_residual(z, *self._factors(xs, mask), mode=self.pair_write)
+        elif (lever("pair_write_res") and self.pair_write == "hadamard" and mask is None
                 and (z.dtype == ttnn.float32 or lever("pair_bf16z"))):
             # no padded token: the Hadamard product is formed and added to the pair stream in one program;
             # `trimul_t1_stats`: it also writes the row statistics of zb that tri_out's T1 LayerNorm would compute
