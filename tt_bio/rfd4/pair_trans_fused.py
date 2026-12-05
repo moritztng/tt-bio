@@ -49,6 +49,15 @@ _TILE = 32
 _NUM_CBS = 64
 _L1_LIMIT = 1_200_000
 
+
+def _dev_key(device):
+    """Hashable key for both single `Device` and `MeshDevice`."""
+    get_ids = getattr(device, "get_device_ids", None)
+    if callable(get_ids):
+        return tuple(int(i) for i in get_ids())
+    did = getattr(device, "id", None)
+    return int(did()) if callable(did) else id(device)
+
 #: Master switches for each fused kernel family (default ON for eligible shapes).
 RELU_BW_FUSED = env_flag("TT_BIO_PAIR_TRANS_RELU_BW_FUSED", True)
 LN_RES_FUSED = env_flag("TT_BIO_PAIR_TRANS_LN_RES_FUSED", True)
@@ -359,7 +368,7 @@ def relu_bw_fused(dout, h, *, return_bias_grad: bool = False, in_place: bool = F
 
     if not return_bias_grad:
         key = (
-            device.id(),
+            _dev_key(device),
             _total_tiles(dout),
             dout.dtype,
             h.dtype,
@@ -388,7 +397,7 @@ def relu_bw_fused(dout, h, *, return_bias_grad: bool = False, in_place: bool = F
         ttnn.Shape([n_cores, 1, H]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
     )
     key = (
-        device.id(),
+        _dev_key(device),
         rows,
         wt,
         dout.dtype,
@@ -609,7 +618,7 @@ def pair_ln_res_fwd(z, residual=None, weight=None, bias=None, eps: float = 1e-5,
     )
 
     key = (
-        device.id(),
+        _dev_key(device),
         _pad_shape(z),
         z.dtype,
         residual is not None,
@@ -866,7 +875,7 @@ def pair_ln_res_bw(
         ]
 
     key = (
-        device.id(),
+        _dev_key(device),
         _pad_shape(z),
         z.dtype,
         g_zn.dtype,

@@ -291,6 +291,10 @@ def _sum_sq_last2_exact_f32(x):
     larger dimension first so the intermediate width fans out across all cores.
     """
     import ttnn
+    from ..rfd4.opt_fused import sq_norm_eligible, sq_norm_fused
+
+    if sq_norm_eligible(x):
+        return sq_norm_fused(x, per_slice=True)
 
     dev = x.device()
     cg = _core_grid(dev)
