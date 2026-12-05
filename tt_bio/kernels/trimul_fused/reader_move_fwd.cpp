@@ -19,7 +19,7 @@ void kernel_main() {
 
     constexpr uint32_t cb_in = 0;
     constexpr uint32_t TILE_HEIGHT = 32;
-    constexpr uint32_t GRAN = 4;
+    constexpr uint32_t GRAN = 8;
 
     constexpr auto src_args = TensorAccessorArgs<0>();
     const auto s = TensorAccessor(src_args, src_addr);
