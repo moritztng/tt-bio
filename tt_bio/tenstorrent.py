@@ -12640,7 +12640,7 @@ class TriangleMultiplication(Module):
                                  or memory_config.buffer_type == ttnn.BufferType.DRAM)
                         )
                         batched_gated = (
-                            gated_base and ops.taping()
+                            gated_base and (ops.taping() or int(gp_in_fused.shape[0]) > 1)
                             and _trimul_fused.eligible_gated_move(gp_in_fused, slice_c, memory_config)
                         )
                         gated = batched_gated or (
@@ -12838,7 +12838,7 @@ class TriangleMultiplication(Module):
                         c_done += int(x_chunk.shape[1])
                         ttnn.deallocate(x_chunk)
                         continue
-                    if ops.taping() and _trimul_fused.eligible_move_back(x_chunk, back_mc):
+                    if (ops.taping() or int(x_chunk.shape[0]) > 1) and _trimul_fused.eligible_move_back(x_chunk, back_mc):
                         x_chunk_t = _trimul_fused.trimul_move_back(x_chunk, back_mc)
                         ttnn.deallocate(x_chunk)
                         x_chunk = x_chunk_t
