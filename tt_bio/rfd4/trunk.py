@@ -34,6 +34,7 @@ from .. import ops
 from .. import outer_residual
 from .. import pair_recycle
 from .. import rne_add
+from . import rope_qkv_fused as _rope_qkv
 from ..envflags import env_flag
 from ..tenstorrent import (CORE_GRID_MAIN, Module, TriangleMultiplication, WeightScope, _pair_proj_minimal_matmul,
                            TraceScratch, _sdpa_program_config_for_lengths, bfp8_fidelity, device_generation,
@@ -437,21 +438,30 @@ class PairBiasAttention(Module):
         if aq is not a:
             ttnn.deallocate(aq)
         ttnn.deallocate(a)
-        if self.qk_norm:
-            qnw = _as(self.q_norm_w, ad) if untaped_bf16 else self.q_norm_w
-            knw = _as(self.k_norm_w, ad) if untaped_bf16 else self.k_norm_w
-            qn, kn = _rms(q, qnw, ckc), _rms(k, knw, ckc)
-            if qnw is not self.q_norm_w:
-                ttnn.deallocate(qnw)
-            if knw is not self.k_norm_w:
-                ttnn.deallocate(knw)
-            ttnn.deallocate(q)
-            ttnn.deallocate(k)
-            q, k = qn, kn
-        qkv = ttnn.concat([q, k, v], dim=-1)
-        for t in (q, k, v):
-            ttnn.deallocate(t)
-        q, k, v = self._split_heads(qkv, self.n_heads)
+        qkv_heads = _rope_qkv.qkv_qk_rms_heads(
+            q, k, v, self.q_norm_w if self.qk_norm else None,
+            self.k_norm_w if self.qk_norm else None, self.n_heads, EPS,
+        )
+        if qkv_heads is not None:
+            for t in (q, k, v):
+                ttnn.deallocate(t)
+            q, k, v = qkv_heads
+        else:
+            if self.qk_norm:
+                qnw = _as(self.q_norm_w, ad) if untaped_bf16 else self.q_norm_w
+                knw = _as(self.k_norm_w, ad) if untaped_bf16 else self.k_norm_w
+                qn, kn = _rms(q, qnw, ckc), _rms(k, knw, ckc)
+                if qnw is not self.q_norm_w:
+                    ttnn.deallocate(qnw)
+                if knw is not self.k_norm_w:
+                    ttnn.deallocate(knw)
+                ttnn.deallocate(q)
+                ttnn.deallocate(k)
+                q, k = qn, kn
+            qkv = ttnn.concat([q, k, v], dim=-1)
+            for t in (q, k, v):
+                ttnn.deallocate(t)
+            q, k, v = self._split_heads(qkv, self.n_heads)
         own = bias is None
         if own:
             bias = self.pair_bias(z, pair_bias_mask)
@@ -469,14 +479,19 @@ class PairBiasAttention(Module):
                                                                       d=self.head_dim))
         for t in (q, k, v) + ((bias,) if own else ()):
             ttnn.deallocate(t)
-        om = self._merge_heads(o)
-        ttnn.deallocate(o)
-        if om.dtype != self.dtype:
-            o32, om = om, ttnn.typecast(om, self.dtype)
-            ttnn.deallocate(o32)
-        gated = _mul_sigmoid(om, g) if fuse_g else ttnn.multiply(om, g)
-        ttnn.deallocate(om)
-        ttnn.deallocate(g)
+        gated = _rope_qkv.merge_heads_gate(o, g, gate_sigmoid=fuse_g, out_dtype=self.dtype)
+        if gated is not None:
+            ttnn.deallocate(o)
+            ttnn.deallocate(g)
+        else:
+            om = self._merge_heads(o)
+            ttnn.deallocate(o)
+            if om.dtype != self.dtype:
+                o32, om = om, ttnn.typecast(om, self.dtype)
+                ttnn.deallocate(o32)
+            gated = _mul_sigmoid(om, g) if fuse_g else ttnn.multiply(om, g)
+            ttnn.deallocate(om)
+            ttnn.deallocate(g)
         out = self._lin(gated, self.out_w, bias=self.out_b, dtype=self.dtype, compute_kernel_config=self.wckc)
         ttnn.deallocate(gated)
         return out
