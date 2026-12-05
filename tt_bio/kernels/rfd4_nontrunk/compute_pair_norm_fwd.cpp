@@ -36,8 +36,27 @@ constexpr uint32_t cb_bet = tt::CBIndex::c_3;
 constexpr uint32_t cb_scaler = tt::CBIndex::c_4;
 constexpr uint32_t cb_sq = tt::CBIndex::c_5;
 constexpr uint32_t cb_stat = tt::CBIndex::c_6;
+constexpr uint32_t cb_raw = tt::CBIndex::c_7;
 constexpr uint32_t cb_a = tt::CBIndex::c_8;
 constexpr uint32_t cb_out = tt::CBIndex::c_16;
+
+ALWI void bcast_row_tiles(uint32_t in_cb, uint32_t src_off, uint32_t out_cb) {
+    unary_bcast_init<BroadcastType::ROW>(in_cb, out_cb);
+    cb_reserve_back(out_cb, Wt);
+    for (uint32_t i = 0; i < Wt; i += CH4) {
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < CH4; ++k) {
+            unary_bcast<BroadcastType::ROW>(in_cb, src_off + i + k, k);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t k = 0; k < CH4; ++k) {
+            pack_tile(k, out_cb);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(out_cb, Wt);
+}
 
 ALWI void sq_stage(uint32_t in_cb, uint32_t out_cb) {
     mul_tiles_init(in_cb, in_cb);
@@ -88,6 +107,11 @@ void kernel_main() {
     }
 
     binary_op_init_common(cb_scaler, cb_x, cb_stat);
+    cb_wait_front(cb_raw, 3 * Wt);
+    bcast_row_tiles(cb_raw, 0, cb_lnw);
+    bcast_row_tiles(cb_raw, Wt, cb_gam);
+    bcast_row_tiles(cb_raw, 2 * Wt, cb_bet);
+    cb_pop_front(cb_raw, 3 * Wt);
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_lnw, Wt);
     cb_wait_front(cb_gam, Wt);

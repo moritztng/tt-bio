@@ -246,6 +246,7 @@ def pair_norm_adaln_fwd(
             _cb(4, 1, ttnn.float32, crs),         # cb_scaler (full 32x32 fp32 1/C for matmul_tiles)
             _cb(5, Wt, ttnn.float32, crs),        # cb_sq
             _cb(6, 1, ttnn.float32, crs),         # cb_stat
+            _cb(7, 3 * Wt, ttnn.float32, crs),    # cb_raw (startup lnw/gam/bet for TRISC unary_bcast<ROW>)
             _cb(8, Wt, ttnn.float32, crs),        # cb_a
             _cb(16, 2 * Wt, dst_dt, crs),         # cb_out
         ]
@@ -374,6 +375,7 @@ def pair_norm_adaln_bw(
             _cb(11, 2 * Wt, ttnn.float32, crs),   # cb_acc_bl  (UnpackToDestFp32)
             _cb(12, 2 * Wt, ttnn.float32, crs),   # cb_acc_gl  (UnpackToDestFp32)
             _cb(13, 2 * Wt, ttnn.float32, crs),   # cb_acc_lnw (UnpackToDestFp32)
+            _cb(14, 2 * Wt, ttnn.float32, crs),   # cb_raw (startup lnw/gam for TRISC unary_bcast<ROW>)
             _cb(15, 1, ttnn.float32, crs),        # cb_stat
             _cb(16, 2 * Wt, ttnn.bfloat16, crs),  # cb_dx_hi
             _cb(17, 2 * Wt, ttnn.bfloat16, crs),  # cb_dx_lo
