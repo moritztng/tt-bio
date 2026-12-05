@@ -40,8 +40,8 @@ PACKED_GRAD = env_flag("TT_BIO_TRIMUL_PACKED_GRAD", True)
 BACK_SPLIT = env_flag("TT_BIO_TRIMUL_BACK_SPLIT", True)
 #: Fuse `trimul_move_back` + `out_norm` (fwd) and `out_norm_bw` + `trimul_move_fwd` (bwd) under tape.
 FUSED_BACK_LN = env_flag("TT_BIO_TRIMUL_FUSED_BACK_LN", True)
-#: Fuse `pair_mask` into `trimul_gated_move` + `trimul_gated_move_bw` (gated off pending 8x4 trace root-cause).
-FUSED_MASK = env_flag("TT_BIO_TRIMUL_FUSED_MASK", False)
+#: Fuse `pair_mask` into `trimul_gated_move` + `trimul_gated_move_bw`.
+FUSED_MASK = env_flag("TT_BIO_TRIMUL_FUSED_MASK", True)
 
 STATS = {
     "gated_fwd": [0, 0],

@@ -1370,7 +1370,7 @@ def _k_reblock_permute_gated(shipped, args, kwargs):
 def _k_trimul_gated_move(shipped, args, kwargs):
     """Batched (`B >= 1`) `trimul_fused.trimul_gated_move` tape entry.
 
-    Forward: `permute(p * sigmoid(g), (0, 3, 1, 2))` for `xw [B, N, N, 4C] -> [B, C, N, N]`.
+    Forward: `permute(p * sigmoid(g) [* mask], (0, 3, 1, 2))` for `xw [B, N, N, Cw] -> [B, C, N, N]`.
     Backward: `trimul_gated_move_bw` writing `dp, dg` straight into `xw.grad_slab()` (when
     `PACKED_GRAD` is enabled), eliminating the four-way `concat`.
     """
@@ -1378,38 +1378,50 @@ def _k_trimul_gated_move(shipped, args, kwargs):
     xw = _wrap(args[0])
     p_off, g_off, slice_c = (int(v) for v in args[1:4])
     mask = args[5] if len(args) > 5 else kwargs.get("mask")
-    mask_t = _wrap(mask) if mask is not None else None
-    mask_v = mask_t.value if mask_t is not None else None
+    mask_raw = mask.value if isinstance(mask, ag.Tensor) else mask
     ra, rk = _raw(args, kwargs)
     with ag._no_param_scan():
         out_v = shipped(*ra, **rk)
+    # Callers (e.g. `_per_design` slicing `pair_mask` per design) may `ttnn.deallocate(mask)`
+    # immediately after forward returns while this node's backward still needs the mask. Keep an
+    # owned copy whenever a backward can run and release it explicitly inside `bw`.
+    mask_box = [None]
+    if mask_raw is not None and xw.requires_grad and ag._GRAD_ENABLED:
+        with ag._no_param_scan():
+            mask_box[0] = ttnn.clone(mask_raw)
 
     def make():
         def bw(g):
             x = xw.value
+            mv = mask_box[0]
+            mask_box[0] = None
             B, N = int(x.shape[0]), int(x.shape[1])
-            if TF.eligible_gated_move_bw(g, x, mask=mask_v):
-                if TF.PACKED_GRAD and xw.requires_grad:
-                    slab = xw.grad_slab()
-                    TF.trimul_gated_move_bw(g, x, p_off, g_off, out=slab, mask=mask_v)
-                    xw.slab_written(p_off, p_off + slice_c)
-                    xw.slab_written(g_off, g_off + slice_c)
-                    return
-                dp, dg = TF.trimul_gated_move_bw(g, x, p_off, g_off, mask=mask_v)
-            else:
-                dap = ttnn.permute(g, (0, 2, 3, 1))
-                if mask_v is not None:
-                    dap = ttnn.multiply(dap, ttnn.unsqueeze(mask_v, -1))
-                pv = ttnn.slice(x, [0, 0, 0, p_off], [B, N, N, p_off + slice_c])
-                s = ttnn.sigmoid(ttnn.slice(x, [0, 0, 0, g_off], [B, N, N, g_off + slice_c]))
-                dp = ttnn.multiply(dap, s)
-                dg = ttnn.multiply(ttnn.multiply(dap, pv), ttnn.multiply(s, ttnn.rsub(s, 1.0)))
-            xw.add_grad_slice(dp, [0, 0, 0, p_off], [B, N, N, p_off + slice_c])
-            xw.add_grad_slice(dg, [0, 0, 0, g_off], [B, N, N, g_off + slice_c])
+            try:
+                if TF.eligible_gated_move_bw(g, x, mask=mv):
+                    if TF.PACKED_GRAD and xw.requires_grad:
+                        slab = xw.grad_slab()
+                        TF.trimul_gated_move_bw(g, x, p_off, g_off, out=slab, mask=mv)
+                        xw.slab_written(p_off, p_off + slice_c)
+                        xw.slab_written(g_off, g_off + slice_c)
+                        return
+                    dp, dg = TF.trimul_gated_move_bw(g, x, p_off, g_off, mask=mv)
+                else:
+                    dap = ttnn.permute(g, (0, 2, 3, 1))
+                    if mv is not None:
+                        u = ttnn.unsqueeze(mv, -1)
+                        dap = ttnn.multiply(dap, u)
+                        ttnn.deallocate(u)
+                    pv = ttnn.slice(x, [0, 0, 0, p_off], [B, N, N, p_off + slice_c])
+                    s = ttnn.sigmoid(ttnn.slice(x, [0, 0, 0, g_off], [B, N, N, g_off + slice_c]))
+                    dp = ttnn.multiply(dap, s)
+                    dg = ttnn.multiply(ttnn.multiply(dap, pv), ttnn.multiply(s, ttnn.rsub(s, 1.0)))
+                xw.add_grad_slice(dp, [0, 0, 0, p_off], [B, N, N, p_off + slice_c])
+                xw.add_grad_slice(dg, [0, 0, 0, g_off], [B, N, N, g_off + slice_c])
+            finally:
+                if mv is not None:
+                    ttnn.deallocate(mv)
         return bw
 
-    if mask_t is not None:
-        return ag._tape(out_v, [xw, mask_t], make, reads=(0, 1))
     return ag._tape(out_v, [xw], make, reads=(0,))
 
 
