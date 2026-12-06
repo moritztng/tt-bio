@@ -89,6 +89,7 @@ STATS: dict[str, int] = {
     "trimul_v2_back_ln": 0,
     "trimul_proj_w_bfp8": 0,
     "trimul_proj_act_bfp8": 0,
+    "trimul_compact_bfp8_in_norm": 0,
     "pair_trans_wa": 0,
     "pair_trans_ckpt": 0,
     "attn_go_bfp8": 0,
@@ -1816,6 +1817,317 @@ def _make_compressed_pair_transition_hook(orig_cpt):
     return _hooked_compressed_pair_transition
 
 
+def _make_compact_trimul_tape_hook(orig_compact):
+    """Extend `trunk_ckpt.compact_trimul_tape` to evict `bfloat8_b` `x_norm_in` and `xw`.
+
+    When `trimul_proj_bfp8` produces `x_norm_in` via fused `LN -> bfp8_b`, stock
+    `compact_trimul_tape._is_dram_bf16(x_norm_in)` returns False, which disables both
+    `do_in_norm` and `do_xw` (~846 MB/TriMul at mbs=4 -> OOM on 8x4). This hook lets
+    `orig_compact` evict `a/b` and `x_normed/p_out`, then evicts `x_norm_in` (recomputing
+    fused `LN -> bfp8_b` once in backward), evicts `xw` (recomputing `trimul_in_proj_gout`
+    from the recomputed `bfloat8_b` `x_norm_in`), and relocates `x_chunk` to keep DRAM
+    contiguous.
+    """
+
+    def _hooked_compact_trimul_tape(
+        u,
+        zb,
+        tri_mod,
+        pair_mask,
+        *,
+        evict_mask: int = 7,
+        compress_xw: bool = False,
+        compress_x: bool = False,
+        shared_mask_state: dict[str, Any] | None = None,
+    ):
+        pol = _ACTIVE_POLICY
+        if (
+            pol is None
+            or pol.trimul_proj_bfp8 not in ("a", "wa")
+            or not (evict_mask & 1)
+            or not isinstance(u, ag.Tensor)
+            or u.node is None
+            or not isinstance(zb, ag.Tensor)
+        ):
+            return orig_compact(
+                u, zb, tri_mod, pair_mask,
+                evict_mask=evict_mask,
+                compress_xw=compress_xw,
+                compress_x=compress_x,
+                shared_mask_state=shared_mask_state,
+            )
+
+        zb_id = id(zb)
+        visited_nodes: dict[int, Any] = {}
+        consumers_of: dict[int, list[Any]] = {}
+        stack = [u]
+        seen_t: set[int] = set()
+        while stack:
+            t = stack.pop()
+            tid = id(t)
+            if tid in seen_t:
+                continue
+            seen_t.add(tid)
+            node = t.node
+            if node is None or tid == zb_id:
+                continue
+            nid = id(node)
+            if nid not in visited_nodes:
+                visited_nodes[nid] = node
+                for p in node.parents:
+                    pid = id(p)
+                    consumers_of.setdefault(pid, []).append(node)
+                    if pid != zb_id and p.node is not None and pid not in seen_t:
+                        stack.append(p)
+
+        def _qual(node) -> str:
+            return getattr(node.fn, "__qualname__", "") if node is not None else ""
+
+        def _uniq_cons(t) -> list[Any]:
+            return list({id(n): n for n in consumers_of.get(id(t), [])}.values())
+
+        def _is_dram_dtype(t, dt) -> bool:
+            if not isinstance(t, ag.Tensor) or t.node is None or not t.evictable or t.shares is not None:
+                return False
+            v = t.value
+            try:
+                return (
+                    v is not None
+                    and v.is_allocated()
+                    and v.dtype == dt
+                    and v.layout == ttnn.TILE_LAYOUT
+                    and v.memory_config().buffer_type == ttnn.BufferType.DRAM
+                )
+            except Exception:
+                return False
+
+        def _set_val(t, v) -> None:
+            t.value = v
+            if t.box is not None:
+                t.box[0] = v
+
+        def _safe_dealloc(v) -> None:
+            try:
+                if v is not None and v.is_allocated():
+                    ttnn.deallocate(v)
+            except Exception:
+                pass
+
+        def _nbytes(v) -> int:
+            try:
+                el = 1
+                for d in v.shape:
+                    el *= int(d)
+                if v.dtype == ttnn.bfloat8_b:
+                    return int(el * 1.0625)
+                if v.dtype == ttnn.float32:
+                    return el * 4
+                return el * 2
+            except Exception:
+                return 0
+
+        u_node = u.node
+        p_out = xw = x_normed = x_chunk = bmm_node = x_norm_in = inproj_node = None
+        if "trimul_out_gate" in _qual(u_node) and len(u_node.parents) == 2:
+            p_out, xw = u_node.parents[0], u_node.parents[1]
+        if (
+            p_out is not None
+            and p_out.node is not None
+            and ("_taped_linear" in _qual(p_out.node) or "_v_matmul" in _qual(p_out.node))
+            and p_out.node.parents
+        ):
+            x_normed = p_out.node.parents[0]
+        if x_normed is not None and x_normed.node is not None and "trimul_back_ln" in _qual(x_normed.node) and x_normed.node.parents:
+            x_chunk = x_normed.node.parents[0]
+        if x_chunk is not None and x_chunk.node is not None:
+            if len(x_chunk.node.parents) >= 2:
+                cand_a, cand_b = x_chunk.node.parents[0], x_chunk.node.parents[1]
+                if (
+                    cand_a.node is not None
+                    and cand_b.node is not None
+                    and "trimul_gated_move" in _qual(cand_a.node)
+                    and "trimul_gated_move" in _qual(cand_b.node)
+                    and cand_a.node.parents
+                    and cand_b.node.parents
+                    and cand_a.node.parents[0] is xw
+                    and cand_b.node.parents[0] is xw
+                ):
+                    bmm_node = x_chunk.node
+            elif (
+                x_chunk.node.fn is not None
+                and getattr(x_chunk.node.fn, "_trimul_cycle_compact", None) is not None
+                and len(x_chunk.node.parents) == 1
+                and x_chunk.node.parents[0] is xw
+            ):
+                bmm_node = x_chunk.node
+        if xw is not None and xw.node is not None and "trimul_in_proj_gout" in _qual(xw.node) and xw.node.parents:
+            cand_xn = xw.node.parents[0]
+            if (
+                cand_xn.node is not None
+                and cand_xn.node.parents
+                and cand_xn.node.parents[0] is zb
+                and ("layer_norm" in _qual(cand_xn.node) or "ln_bw" in _qual(cand_xn.node))
+            ):
+                x_norm_in, inproj_node = cand_xn, xw.node
+
+        is_bfp8_in_norm = bool(
+            x_norm_in is not None
+            and inproj_node is not None
+            and _is_dram_dtype(x_norm_in, ttnn.bfloat8_b)
+            and _uniq_cons(x_norm_in) == [inproj_node]
+        )
+        if not is_bfp8_in_norm:
+            return orig_compact(
+                u, zb, tri_mod, pair_mask,
+                evict_mask=evict_mask,
+                compress_xw=compress_xw,
+                compress_x=compress_x,
+                shared_mask_state=shared_mask_state,
+            )
+
+        inproj_qual = _qual(inproj_node)
+        xw_is_pg = "trimul_in_proj_gout_pg" in inproj_qual and len(inproj_node.parents) == 4
+        xw_is_cat = not xw_is_pg and "trimul_in_proj_gout" in inproj_qual and len(inproj_node.parents) == 3
+        do_xw_bfp8 = bool(
+            (evict_mask & 8)
+            and xw is not None
+            and _is_dram_dtype(xw, ttnn.bfloat16)
+            and (xw_is_pg or xw_is_cat)
+        )
+
+        stats = orig_compact(
+            u, zb, tri_mod, pair_mask,
+            evict_mask=evict_mask,
+            compress_xw=(False if do_xw_bfp8 else compress_xw),
+            compress_x=compress_x,
+            shared_mask_state=shared_mask_state,
+        )
+
+        from .. import tenstorrent as T
+        from .. import trimul_fused as TF
+
+        dram_mc = ttnn.DRAM_MEMORY_CONFIG
+        nb = _nbytes(x_norm_in.value)
+        with ops.suspend_tape(), ag._no_param_scan():
+            ttnn.deallocate(x_norm_in.value)
+        stats["evicted"] += 1
+        stats["saved_bytes"] += nb
+        STATS["trimul_compact_bfp8_in_norm"] += 1
+
+        ln_ckc = T.ln_compute_kernel_config(tri_mod.compute_kernel_config)
+        in_w = tri_mod.in_norm_weight.value if isinstance(tri_mod.in_norm_weight, ag.Tensor) else tri_mod.in_norm_weight
+        in_b = tri_mod.in_norm_bias.value if isinstance(tri_mod.in_norm_bias, ag.Tensor) else tri_mod.in_norm_bias
+        in_norm_state = {"ready": False}
+
+        def _ensure_in_norm(_xn=x_norm_in, _zb=zb, _w=in_w, _b=in_b, _ckc=ln_ckc, _st=in_norm_state):
+            if not _st["ready"]:
+                with ops.suspend_tape(), ag._no_param_scan():
+                    v = _fast_ln_bfp8_raw(_zb.value, _w, _b, 1e-5, _ckc)
+                _set_val(_xn, v)
+                _st["ready"] = True
+
+        def _free_in_norm(_xn=x_norm_in, _st=in_norm_state):
+            _safe_dealloc(_xn.value)
+            _st["ready"] = False
+
+        def _wrap_node(node, before, after):
+            orig_fn = node.fn
+
+            def _wrapped(g, _fn=orig_fn, _b=before, _a=after):
+                _b()
+                try:
+                    return _fn(g)
+                finally:
+                    _a()
+
+            node.fn = _wrapped
+
+        _wrap_node(inproj_node, _ensure_in_norm, _free_in_norm)
+
+        if do_xw_bfp8:
+            nb_xw = _nbytes(xw.value)
+            with ops.suspend_tape(), ag._no_param_scan():
+                ttnn.deallocate(xw.value)
+            stats["evicted"] += 1
+            stats["saved_bytes"] += nb_xw
+
+            xw_readers = list(_uniq_cons(xw))
+            if (evict_mask & 2) and bmm_node is not None:
+                xw_readers.append(bmm_node)
+            uniq_xw_readers = list({id(n): n for n in xw_readers if n is not None}.values())
+            base_mm_ckc = tri_mod.compute_kernel_config
+            fwd_fid = pol.trunk_fidelity
+            bfp8_pair_lofi = pol.bfp8_pair_lofi
+            xw_state = {"ready": False, "remaining": len(uniq_xw_readers)}
+
+            if xw_is_pg:
+                p_in_t, g_in_t, g_out_t = (
+                    inproj_node.parents[1],
+                    inproj_node.parents[2],
+                    inproj_node.parents[3],
+                )
+                bank_split = bool(T._TRIMUL_GP_BANK_SPLIT)
+
+                def _ensure_xw(
+                    _xw=xw, _xn=x_norm_in, _p=p_in_t, _g=g_in_t, _o=g_out_t,
+                    _bs=bank_split, _bckc=base_mm_ckc, _fid=fwd_fid, _bpl=bfp8_pair_lofi,
+                    _mc=dram_mc, _st=xw_state, _ein=_ensure_in_norm,
+                ):
+                    if not _st["ready"]:
+                        _ein()
+                        with ops.suspend_tape(), ag._no_param_scan():
+                            ckc_in = _select_ckc(_bckc, _xn.value, _p.value, fid=_fid, bfp8_pair_lofi=_bpl)
+                            v = TF.trimul_in_proj_gout_pg(
+                                _xn.value, _p.value, _g.value, _o.value, _bs, ckc_in, _mc,
+                                dtype=ttnn.bfloat16,
+                            )
+                        _set_val(_xw, v)
+                        _st["ready"] = True
+            else:
+                w_gp_t, w_go_t = inproj_node.parents[1], inproj_node.parents[2]
+
+                def _ensure_xw(
+                    _xw=xw, _xn=x_norm_in, _wg=w_gp_t, _wo=w_go_t,
+                    _bckc=base_mm_ckc, _fid=fwd_fid, _bpl=bfp8_pair_lofi,
+                    _mc=dram_mc, _st=xw_state, _ein=_ensure_in_norm,
+                ):
+                    if not _st["ready"]:
+                        _ein()
+                        with ops.suspend_tape(), ag._no_param_scan():
+                            ckc_in = _select_ckc(_bckc, _xn.value, _wg.value, fid=_fid, bfp8_pair_lofi=_bpl)
+                            v = TF.trimul_in_proj_gout(
+                                _xn.value, _wg.value, _wo.value, ckc_in, _mc,
+                                dtype=ttnn.bfloat16,
+                            )
+                        _set_val(_xw, v)
+                        _st["ready"] = True
+
+            def _after_xw(_xw=xw, _st=xw_state):
+                _st["remaining"] -= 1
+                if _st["remaining"] <= 0:
+                    _safe_dealloc(_xw.value)
+                    _st["ready"] = False
+
+            for rn in uniq_xw_readers:
+                _wrap_node(rn, _ensure_xw, _after_xw)
+
+        if (
+            not compress_x
+            and (evict_mask & 2)
+            and (evict_mask & 4)
+            and x_chunk is not None
+            and _is_dram_dtype(x_chunk, ttnn.bfloat16)
+        ):
+            with ops.suspend_tape(), ag._no_param_scan():
+                x_reloc = ttnn.clone(x_chunk.value)
+                ttnn.deallocate(x_chunk.value)
+            _set_val(x_chunk, x_reloc)
+
+        return stats
+
+    return _hooked_compact_trimul_tape
+
+
 def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
     """Install `policy` runtime hooks (or uninstall if `None`).
 
@@ -1852,6 +2164,7 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             _ORIGINALS["attn_init"] = TR.PairBiasAttention.__init__
             _ORIGINALS["pair_transition"] = PT.pair_transition
             _ORIGINALS["compressed_pair_transition"] = TC.compressed_pair_transition
+            _ORIGINALS["compact_trimul_tape"] = TC.compact_trimul_tape
             _ORIGINALS["ag_dx"] = ag._mmvjp_dx
             _ORIGINALS["ag_dw"] = ag._mmvjp_dw
             _ORIGINALS["ag_mm"] = ag._matmul
@@ -1865,6 +2178,9 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             PT.pair_transition = _make_pair_transition_hook(_ORIGINALS["pair_transition"])
             TC.compressed_pair_transition = _make_compressed_pair_transition_hook(
                 _ORIGINALS["compressed_pair_transition"],
+            )
+            TC.compact_trimul_tape = _make_compact_trimul_tape_hook(
+                _ORIGINALS["compact_trimul_tape"],
             )
             h_dx, h_dw, h_mm, h_pmm = _make_autograd_hooks(
                 _ORIGINALS["ag_dx"], _ORIGINALS["ag_dw"], _ORIGINALS["ag_mm"], _ORIGINALS["ag_pmm_or"],
@@ -1894,6 +2210,7 @@ def _uninstall_locked() -> None:
     TR.PairBiasAttention.__init__ = _ORIGINALS["attn_init"]
     PT.pair_transition = _ORIGINALS["pair_transition"]
     TC.compressed_pair_transition = _ORIGINALS["compressed_pair_transition"]
+    TC.compact_trimul_tape = _ORIGINALS["compact_trimul_tape"]
     ag._mmvjp_dx = _ORIGINALS["ag_dx"]
     ag._mmvjp_dw = _ORIGINALS["ag_dw"]
     ag._matmul = _ORIGINALS["ag_mm"]

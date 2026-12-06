@@ -293,6 +293,7 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
     orig_attn = TR.PairBiasAttention.__init__
     orig_pt = PT.pair_transition
     orig_cpt = TC.compressed_pair_transition
+    orig_ctt = TC.compact_trimul_tape
     orig_dx = ag._mmvjp_dx
     orig_dw = ag._mmvjp_dw
     orig_mm = ag._matmul
@@ -304,6 +305,7 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
         assert T.TriangleMultiplication._multiply is not orig_mul
         assert T.TriangleMultiplication.__init__ is not orig_init
         assert TC.compressed_pair_transition is not orig_cpt
+        assert TC.compact_trimul_tape is not orig_ctt
         assert ag._mmvjp_dx is not orig_dx
         assert ag._matmul is not orig_mm
         assert TT._matmul is ag._matmul
@@ -316,6 +318,7 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
     assert TR.PairBiasAttention.__init__ is orig_attn
     assert PT.pair_transition is orig_pt
     assert TC.compressed_pair_transition is orig_cpt
+    assert TC.compact_trimul_tape is orig_ctt
     assert ag._mmvjp_dx is orig_dx
     assert ag._mmvjp_dw is orig_dw
     assert ag._matmul is orig_mm
@@ -380,6 +383,94 @@ def test_fast_ln_bf16_hook_dispatch_and_restore(monkeypatch):
     ]
 
 
+def test_compact_trimul_tape_hook_evicts_bfp8_in_norm_and_xw(monkeypatch):
+    _ensure_fake_ttnn(monkeypatch)
+    from tt_bio import autograd as ag
+    from tt_bio import trimul_fused as TF
+    from tt_bio.rfd4 import pair_precision as PP
+
+    ttnn = PP.ttnn
+
+    class _Buf:
+        def __init__(self, name, shape, dtype):
+            self.name = name
+            self.shape = shape
+            self.dtype = dtype
+            self.layout = ttnn.TILE_LAYOUT
+            self.alive = True
+            self._mc = types.SimpleNamespace(
+                buffer_type=ttnn.BufferType.DRAM,
+                memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+            )
+
+        def is_allocated(self):
+            return self.alive
+
+        def memory_config(self):
+            return self._mc
+
+    events = []
+    monkeypatch.setattr(ttnn, "deallocate", lambda v: (setattr(v, "alive", False), events.append(("free", v.name))), raising=False)
+    monkeypatch.setattr(ttnn, "clone", lambda v: (events.append(("clone", v.name)), _Buf(v.name + "_reloc", v.shape, v.dtype))[1], raising=False)
+    monkeypatch.setattr(PP, "_fast_ln_bfp8_raw", lambda zv, w, b, eps, ckc: (events.append(("recomp_ln_bfp8", zv.name)), _Buf("xn_recomp", zv.shape, ttnn.bfloat8_b))[1])
+    monkeypatch.setattr(TF, "trimul_in_proj_gout", lambda xv, wg, wo, ckc, mc, dtype=None: (events.append(("recomp_xw", xv.dtype)), _Buf("xw_recomp", (4, 256, 256, 1408), ttnn.bfloat16))[1])
+
+    zb = ag.Tensor(_Buf("zb", (4, 256, 256, 384), ttnn.bfloat16), requires_grad=True)
+    w_gp = ag.Tensor(_Buf("w_gp", (384, 1024), ttnn.bfloat16), requires_grad=True)
+    w_go = ag.Tensor(_Buf("w_go", (384, 384), ttnn.bfloat16), requires_grad=True)
+    w_op = ag.Tensor(_Buf("w_op", (256, 384), ttnn.bfloat16), requires_grad=True)
+
+    def _mk_node(val, parents, qual):
+        t = ag.Tensor(val, requires_grad=True)
+        def _fn(g):
+            events.append(("bw", qual, t.value.name, [p.value.alive for p in parents]))
+        _fn.__qualname__ = qual
+        t.node = types.SimpleNamespace(parents=parents, fn=_fn)
+        t.evictable = True
+        return t
+
+    xn = _mk_node(_Buf("xn", (4, 256, 256, 384), ttnn.bfloat8_b), [zb], "_layer_norm_bw")
+    xw = _mk_node(_Buf("xw", (4, 256, 256, 1408), ttnn.bfloat16), [xn, w_gp, w_go], "_k_trimul_in_proj_gout.bw")
+    xc = _mk_node(_Buf("xc", (4, 256, 256, 256), ttnn.bfloat16), [xw], "_run_trimul_bmm_cycle.bw")
+    xc.node.fn._trimul_cycle_compact = lambda sms=None: (2, 200)
+    xnorm = _mk_node(_Buf("xnorm", (4, 256, 256, 256), ttnn.bfloat16), [xc], "_k_trimul_back_ln.bw")
+    pout = _mk_node(_Buf("pout", (4, 256, 256, 384), ttnn.bfloat16), [xnorm, w_op], "_taped_linear.bw")
+    u = _mk_node(_Buf("u", (4, 256, 256, 384), ttnn.bfloat16), [pout, xw], "_k_trimul_out_gate.bw")
+
+    tri_mod = types.SimpleNamespace(
+        compute_kernel_config=ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi2),
+        in_norm_weight=_Buf("in_w", (1, 384), ttnn.bfloat16),
+        in_norm_bias=_Buf("in_b", (1, 384), ttnn.bfloat16),
+    )
+
+    orig_calls = []
+    def _fake_orig(u_, zb_, tm_, pm_, **kw):
+        orig_calls.append(kw)
+        return {"evicted": 4, "compressed": 0, "saved_bytes": 100}
+
+    PP.reset_stats()
+    pol = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="pair_act")
+    monkeypatch.setattr(PP, "_ACTIVE_POLICY", pol)
+    hooked = PP._make_compact_trimul_tape_hook(_fake_orig)
+    st = hooked(u, zb, tri_mod, None, evict_mask=15, compress_xw=False, compress_x=False)
+    assert st["evicted"] == 6
+    assert PP.STATS["trimul_compact_bfp8_in_norm"] == 1
+    assert not xn.value.alive
+    assert not xw.value.alive
+    assert xc.value.name == "xc_reloc" and xc.value.alive
+
+    # Simulate reverse-topological backward: u -> xc -> xw
+    u.node.fn(None)
+    assert xw.value.alive and xn.value.alive
+    xc.node.fn(None)
+    assert not xw.value.alive  # freed after last reader (u, xc)
+    assert xn.value.alive      # kept alive for inproj_node
+    xw.node.fn(None)
+    assert not xn.value.alive  # freed after inproj_node
+    assert events.count(("recomp_ln_bfp8", "zb")) == 1
+    assert events.count(("recomp_xw", ttnn.bfloat8_b)) == 1
+
+
 if __name__ == "__main__":
     import os
     _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -420,6 +511,7 @@ if __name__ == "__main__":
         test_hooked_matmul_precasts_mixed_bfp8_dw_before_dw2d,
         test_precision_scope_install_and_clean_restore,
         test_fast_ln_bf16_hook_dispatch_and_restore,
+        test_compact_trimul_tape_hook_evicts_bfp8_in_norm_and_xw,
     ):
         _mp = _MiniMP()
         try:
@@ -427,4 +519,4 @@ if __name__ == "__main__":
             print(f"PASS {_fn.__name__}")
         finally:
             _mp.undo()
-    print("ALL 6 PASSED")
+    print("ALL 7 PASSED")
