@@ -3760,7 +3760,8 @@ class SPMDZero1Step:
         can_in_place_ag = in_place_masters and all(
             opt.master.get(nm) is not None for nm in self.muon_plan.sharded_names
         )
-        _use_unified_ag = os.environ.get("TT_BIO_AG_UNIFIED", "0").strip().lower() in ("1", "true", "yes", "on")
+        import os as _os
+        _use_unified_ag = _os.environ.get("TT_BIO_AG_UNIFIED", "0").strip().lower() in ("1", "true", "yes", "on")
         _unified_ag_dt = None
         if can_in_place_ag:
             if _use_unified_ag:
