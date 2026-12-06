@@ -712,6 +712,123 @@ def test_exact_fp32_norm_adaln_on_card(monkeypatch):
     assert x_tt.is_allocated() and lnw_tt.is_allocated() and gam_tt.is_allocated() and bet_tt.is_allocated()
 
 
+def test_flowglue_heads_detach_sequence_readout_and_insertion():
+    """FlowGlue.heads must detach `s` for auxiliary sequence_readout (when detach=True, default)
+    and always detach `s` for insertion, while keeping head weight gradients alive."""
+    from tt_bio.rfd4.network import FlowGlue
+
+    def _make_stub(detach: bool):
+        glue = FlowGlue.__new__(FlowGlue)
+        torch.nn.Module.__init__(glue)
+        glue.cfg = {"output_parameterization": {"bb_ca": "v", "local_latents": "v"}}
+        glue.ca_linear = torch.nn.Sequential(torch.nn.RMSNorm(8, eps=1e-5), torch.nn.Linear(8, 3, bias=False))
+        glue.local_latents_linear = torch.nn.Sequential(torch.nn.RMSNorm(8, eps=1e-5), torch.nn.Linear(8, 4, bias=False))
+        glue.sequence_readout_enabled = True
+        glue.sequence_readout_detach = detach
+        glue.sequence_readout = torch.nn.Sequential(torch.nn.RMSNorm(8, eps=1e-5), torch.nn.Linear(8, 5, bias=False))
+        glue.insertion_q_proj = torch.nn.Linear(8, 8, bias=False)
+        glue.insertion_k_proj = torch.nn.Linear(8, 8, bias=False)
+        glue._insertion_head_scale = 8.0 ** -0.5
+        return glue
+
+    batch = {
+        "padding_mask": torch.ones((1, 4), dtype=torch.bool),
+        "is_in_context_conditioning": torch.zeros((1, 4), dtype=torch.bool),
+        "supports_local_latent": torch.ones((1, 4), dtype=torch.bool),
+    }
+
+    # Case 1: detach=True -> sequence_readout and insertion must NOT flow grad into `s`.
+    glue_det = _make_stub(detach=True)
+    s = torch.randn((1, 4, 8), requires_grad=True)
+    out = glue_det.heads(s, batch, insertion=True)
+    (out["sequence"]["logits"].sum() + out["insertion"]["logits"].sum()).backward()
+    assert s.grad is None, "detached sequence_readout/insertion leaked gradient into trunk state s"
+    assert glue_det.sequence_readout[1].weight.grad is not None
+    assert float(glue_det.sequence_readout[1].weight.grad.norm()) > 0.0
+    assert glue_det.insertion_q_proj.weight.grad is not None
+    assert float(glue_det.insertion_q_proj.weight.grad.norm()) > 0.0
+
+    # Case 2: detach=False -> sequence_readout flows grad into `s`, insertion still detaches `s`.
+    glue_nodet = _make_stub(detach=False)
+    s2 = torch.randn((1, 4, 8), requires_grad=True)
+    out2 = glue_nodet.heads(s2, batch, insertion=True)
+    out2["insertion"]["logits"].sum().backward(retain_graph=True)
+    assert s2.grad is None, "insertion leaked gradient into trunk state s"
+    out2["sequence"]["logits"].sum().backward()
+    assert s2.grad is not None and float(s2.grad.norm()) > 0.0
+
+
+def test_device_heads_detach_sequence_readout_and_insertion_taped(monkeypatch):
+    """DeviceHeads under an active tape must pass ops.wrap_untaped(s32) to sequence_readout
+    (when sequence_readout_detach=True) and insertion, keeping ca/ll on taped `s32`."""
+    fake = _install_fake_ttnn(monkeypatch, preload=("tt_bio.rfd4.heads",))
+    import tt_bio.rfd4.heads as heads_mod
+    monkeypatch.setattr(heads_mod, "ttnn", fake)
+    monkeypatch.setattr(heads_mod.ops, "taping", lambda: True)
+
+    class _SentinelUntaped:
+        def __init__(self, raw):
+            self.value = raw
+            self.shape = raw.shape
+            self.dtype = raw.dtype
+
+    monkeypatch.setattr(heads_mod.ops, "wrap_untaped", lambda raw: _SentinelUntaped(raw))
+    rms_inputs = []
+    mm_inputs = []
+    orig_rms = fake.rms_norm
+    orig_mm = heads_mod._split2_mm
+
+    def spy_rms(x, **kw):
+        rms_inputs.append(x)
+        return orig_rms(getattr(x, "value", x), **kw)
+
+    def spy_mm(a, b, dtype, ckc, *, transpose_b=False):
+        mm_inputs.append(a)
+        return orig_mm(getattr(a, "value", a), getattr(b, "value", b), dtype, ckc, transpose_b=transpose_b)
+
+    monkeypatch.setattr(fake, "rms_norm", spy_rms)
+    monkeypatch.setattr(heads_mod, "_split2_mm", spy_mm)
+
+    dh = heads_mod.DeviceHeads.__new__(heads_mod.DeviceHeads)
+    dh.device = "fake_dev"
+    dh.dtype = fake.float32
+    dh.ckc = {}
+    dh.cfg = {"output_parameterization": {"bb_ca": "v", "local_latents": "v"}}
+    dh.sequence_readout_enabled = True
+    dh.sequence_readout_detach = True
+    dh._insertion_head_scale = 8.0 ** -0.5
+    dh.ca_norm_w = fake.from_torch(torch.ones(1, 1, 1, 8))
+    dh.ca_w = fake.from_torch(torch.ones(8, 3))
+    dh.ll_norm_w = fake.from_torch(torch.ones(1, 1, 1, 8))
+    dh.ll_w = fake.from_torch(torch.ones(8, 4))
+    dh.seq_norm_w = fake.from_torch(torch.ones(1, 1, 1, 8))
+    dh.seq_w = fake.from_torch(torch.ones(8, 5))
+    dh.ins_q_w = fake.from_torch(torch.ones(8, 8))
+    dh.ins_k_w = fake.from_torch(torch.ones(8, 8))
+
+    m_ca = fake.from_torch(torch.ones(1, 4, 1))
+    m_ll = fake.from_torch(torch.ones(1, 4, 1))
+    m_pm = fake.from_torch(torch.ones(1, 4, 1))
+    s_taped = fake.from_torch(torch.randn(1, 4, 8), dtype=fake.float32)
+
+    dh(s_taped, {}, masks_dev=(m_ca, m_ll, m_pm), insertion=True, sequence=True)
+    # rms_norm calls: [0]=ca (live s32), [1]=ll (live s32), [2]=seq (detached sentinel)
+    assert rms_inputs[0] is s_taped and rms_inputs[1] is s_taped
+    assert isinstance(rms_inputs[2], _SentinelUntaped), "DeviceHeads did not detach sequence_readout"
+    # _split2_mm calls: [0]=ca, [1]=ll, [2]=seq, [3]=ins_q (detached), [4]=ins_k (detached), [5]=q@k^T
+    assert isinstance(mm_inputs[3], _SentinelUntaped), "DeviceHeads did not detach insertion_q_proj"
+    assert isinstance(mm_inputs[4], _SentinelUntaped), "DeviceHeads did not detach insertion_k_proj"
+
+    # With sequence_readout_detach=False, seq rms_norm reads live s32 while insertion stays detached.
+    rms_inputs.clear()
+    mm_inputs.clear()
+    dh.sequence_readout_detach = False
+    dh(s_taped, {}, masks_dev=(m_ca, m_ll, m_pm), insertion=True, sequence=True)
+    assert rms_inputs[2] is s_taped, "DeviceHeads detached sequence_readout when detach=False"
+    assert isinstance(mm_inputs[3], _SentinelUntaped) and isinstance(mm_inputs[4], _SentinelUntaped)
+
+
+
 
 
 
