@@ -26,6 +26,7 @@ void kernel_main() {
     constexpr uint32_t OUT_SLOT_TILES = get_compile_time_arg_val(4); // pm_max * pn_max
     constexpr uint32_t DB_SLOT_TILES = get_compile_time_arg_val(5);  // pn_max
     constexpr uint32_t HAS_DB = get_compile_time_arg_val(6);
+    constexpr uint32_t SAME_DT = get_compile_time_arg_val(7);
     constexpr uint32_t N_CHUNKS = KT / KB;
 
     const uint32_t pm = get_arg_val<uint32_t>(0);
@@ -55,8 +56,12 @@ void kernel_main() {
 
     for (uint32_t c = 0; c < N_CHUNKS; ++c) {
         // 1. Transpose arriving X chunk (bf16 or bfp8_b) -> lossless bf16 cb_xt.
-        pack_reconfig_l1_acc(0);
-        reconfig_data_format_srca(cb_g, cb_x_raw);
+        if constexpr (N_CHUNKS > 1) {
+            pack_reconfig_l1_acc(0);
+        }
+        if constexpr (SAME_DT == 0) {
+            reconfig_data_format_srca(cb_g, cb_x_raw);
+        }
         transpose_wh_init_short(cb_x_raw);
         PACK((pack_reconfig_data_format(cb_xt)));
 
@@ -79,9 +84,13 @@ void kernel_main() {
         cb_push_back(cb_xt, X_SLOT_TILES);
 
         // 2. Accumulate X_chunk^T @ G_chunk directly into fp32 cb_out via hardware packer_l1_acc.
-        reconfig_data_format_srca(cb_x_raw, cb_g);
+        if constexpr (SAME_DT == 0) {
+            reconfig_data_format_srca(cb_x_raw, cb_g);
+        }
         PACK((pack_reconfig_data_format(cb_out)));
-        pack_reconfig_l1_acc(c > 0);
+        if constexpr (N_CHUNKS > 1) {
+            pack_reconfig_l1_acc(c > 0);
+        }
 
         cb_wait_front(cb_xt, X_SLOT_TILES);
         cb_wait_front(cb_g, G_SLOT_TILES);

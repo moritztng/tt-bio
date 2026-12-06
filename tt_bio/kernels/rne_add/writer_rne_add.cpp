@@ -57,11 +57,12 @@ void kernel_main() {
                 rl += lo_bytes;
             }
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_out, n);
         if constexpr (DUAL) {
             cb_pop_front(cb_lo, n);
         }
         page += n;
     }
+    noc_async_write_barrier();
 }
