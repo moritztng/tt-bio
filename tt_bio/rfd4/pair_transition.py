@@ -26,19 +26,33 @@ PAIR_TRANSITION_FAST = env_flag("TT_BIO_PAIR_TRANSITION_FAST", True)
 MIN_ROWS = 128 * 128
 
 #: (kt, nt) -> (M_block, K_block, N_block, subblock_h, subblock_w) for pair transitions.
+#: Blackhole 12x10 swept winners for [262144, 384 <-> 768] and [262144, 128 <-> 512].
 _BLOCK_BF16 = {
     (4, 16): (4, 4, 4, 1, 4),
     (16, 4): (8, 8, 1, 4, 1),
     (12, 24): (8, 4, 4, 1, 4),
-    (24, 12): (4, 4, 2, 2, 2),
+    (24, 12): (16, 4, 3, 4, 1),
 }
 _BLOCK_B8 = {
-    (12, 24): (8, 6, 4, 1, 4),
-    (24, 12): (4, 6, 2, 2, 2),
+    (4, 16): (4, 4, 4, 1, 4),
+    (16, 4): (8, 8, 1, 4, 1),
+    (12, 24): (8, 4, 3, 4, 1),
+    (24, 12): (16, 6, 3, 4, 1),
+}
+#: (kt, nt, x_is_b8, out_is_b8, is_hifi2) -> (Mb, Kb, Nb, sh, sw, cap_gx, cap_gy).
+#: Swept on Blackhole 12x10 (1350 MHz) for [4, 256, 256, 384 <-> 768].
+#: Keeps stock K_block (4 for bf16->bf16, 6 for b8->bf16) so forward K-reduction matches bit-for-bit.
+_BLOCK_SWEEP = {
+    (12, 24, False, True, True): (8, 4, 3, 4, 1, 11, 10),    # fc1 bf16->b8 hifi2 (Kb=4): 1.667 ms
+    (12, 24, False, False, True): (16, 4, 4, 2, 2, 12, 10),  # dh  bf16->bf16 hifi2: 2.458 ms
+    (12, 24, False, False, False): (8, 4, 3, 4, 1, 11, 10),  # dh  bf16->bf16 hifi4 (Kb=4): 2.398 ms
+    (24, 12, True, False, True): (16, 6, 3, 4, 1, 11, 10),   # fc2 b8->bf16 hifi2 (Kb=6): 1.428 ms
+    (24, 12, False, False, True): (16, 8, 4, 1, 4, 12, 10),  # dzn bf16->bf16 hifi2: 1.594 ms
+    (24, 12, False, False, False): (16, 4, 3, 4, 1, 12, 10), # fc2/dzn bf16->bf16 hifi4 (Kb=4): 2.351 ms
 }
 
 
-def _mm_config(x, w):
+def _mm_config(x, w, *, out_dtype=None, ckc=None, has_act: bool = False):
     """Return a `MinimalMatmulConfig` for `x @ w` if eligible, else `None`."""
     dts = (x.dtype, w.dtype)
     if (
@@ -50,7 +64,6 @@ def _mm_config(x, w):
     ):
         return None
     bf16 = dts == (ttnn.bfloat16, ttnn.bfloat16)
-    table = _BLOCK_BF16 if bf16 else _BLOCK_B8
     shape = [int(d) for d in x.shape]
     K, N = int(w.shape[0]), int(w.shape[1])
     if shape[-1] != K or K % 32 or N % 32:
@@ -58,26 +71,58 @@ def _mm_config(x, w):
     rows = 1
     for d in shape[:-1]:
         rows *= d
-    blk = table.get((K // 32, N // 32))
-    if blk is None or rows < MIN_ROWS:
+    kt, nt = K // 32, N // 32
+    x_b8 = x.dtype == ttnn.bfloat8_b
+    out_b8 = (out_dtype == ttnn.bfloat8_b) if out_dtype is not None else False
+    is_hifi2 = ckc is not None and getattr(ckc, "math_fidelity", None) == ttnn.MathFidelity.HiFi2
+    swept = _BLOCK_SWEEP.get((kt, nt, x_b8, out_b8, is_hifi2))
+    cap_gx = cap_gy = None
+    if swept is not None:
+        Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = swept
+        if has_act and (kt, nt, x_b8, out_b8, is_hifi2) == (12, 24, False, False, False):
+            # fc1 bf16->bf16+relu hifi4 prefers (8, 4, 4, 1, 4) on full 12x10 (2.63 ms vs 3.11 ms)
+            Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = 8, 4, 4, 1, 4, 12, 10
+    else:
+        blk = _BLOCK_BF16.get((kt, nt)) if bf16 else _BLOCK_B8.get((kt, nt))
+        if blk is None:
+            return None
+        Mb, Kb, Nb, sh, sw = blk
+    if rows < MIN_ROWS:
         return None
-    Mb, Kb, Nb, sh, sw = blk
     ragged = shape[-2] % 32 != 0
-    if (not ragged and (rows % 32 or (rows // 32) % Mb)) or (K // 32) % Kb or (N // 32) % Nb:
+    if kt % Kb or nt % Nb:
         return None
+    if not ragged:
+        if rows % 32:
+            return None
+        mt = rows // 32
+        while Mb > sh and mt % Mb:
+            Mb //= 2
+        if mt % Mb:
+            return None
+    dev = x.device() if hasattr(x, "device") else None
+    if dev is not None:
+        gs = dev.compute_with_storage_grid_size()
+        gx, gy = int(gs.x), int(gs.y)
+    else:
+        gx, gy = COMPUTE_GRID_MAIN
+    if cap_gx is not None:
+        gx = min(gx, cap_gx)
+    if cap_gy is not None:
+        gy = min(gy, cap_gy)
     return ttnn.MinimalMatmulConfig(
         M_block_size=Mb,
         K_block_size=Kb,
         N_block_size=Nb,
         subblock_h=sh,
         subblock_w=sw,
-        compute_with_storage_grid_size=_mm_core_coord(*COMPUTE_GRID_MAIN),
+        compute_with_storage_grid_size=_mm_core_coord(gx, gy),
     )
 
 
 def _minimal_mm(x, w, *, bias=None, activation: str | None = None, ckc=None, dtype=None):
     """Run `x @ w (+ bias)` on `minimal_matmul` with fallback to `ttnn.linear`."""
-    cfg = _mm_config(x, w)
+    cfg = _mm_config(x, w, out_dtype=dtype, ckc=ckc, has_act=activation is not None)
     if cfg is not None:
         fused_act = (
             ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)
@@ -156,7 +201,6 @@ def pair_transition(
     b2v = b2.value if isinstance(b2, ag.Tensor) else b2
 
     w1_ckc = bfp8_fidelity(mm_ckc, zv, w1v)
-    w2_ckc = bfp8_fidelity(mm_ckc, zv, w2v)
 
     taped = ops.taping() and ag.is_grad_enabled()
     if taped:
@@ -177,6 +221,7 @@ def pair_transition(
         )
         if not taped:
             ttnn.deallocate(zn)
+        w2_ckc = bfp8_fidelity(mm_ckc, h, w2v)
         out_v = _minimal_mm(
             h, w2v, bias=b2v, activation=None, ckc=w2_ckc, dtype=dtype,
         )
@@ -195,11 +240,22 @@ def pair_transition(
     def make():
         def bw(g):
             g_in = g
-            dy = g if g.dtype == dtype else ttnn.typecast(g, dtype)
-            dy_owned = dy is not g
-
-            if b2_t is not None and b2_t.requires_grad:
-                b2_t.add_grad(ag._sum_leading(g_in, b2_t.value.shape))
+            need_b2 = b2_t is not None and b2_t.requires_grad
+            from .pair_trans_fused import col_sum_fused, eligible_col_sum, eligible_relu_bw, relu_bw_fused
+            if need_b2 and eligible_col_sum(g_in, cast_dtype=dtype if g_in.dtype != dtype else None):
+                if g_in.dtype != dtype:
+                    db2, dy = col_sum_fused(g_in, cast_dtype=dtype)
+                    dy_owned = True
+                else:
+                    db2 = col_sum_fused(g_in)
+                    dy = g_in
+                    dy_owned = False
+                b2_t.add_grad(ag._reduce_to(db2, b2_t.value.shape))
+            else:
+                dy = g if g.dtype == dtype else ttnn.typecast(g, dtype)
+                dy_owned = dy is not g
+                if need_b2:
+                    b2_t.add_grad(ag._sum_leading(g_in, b2_t.value.shape))
 
             if w2_t.requires_grad:
                 hf = ag._flat2d(h)
@@ -237,7 +293,6 @@ def pair_transition(
             # ReLU backward (+ optional fused db1): single-pass C++ kernel when eligible
             # (100% bit-exact on both bf16 and bfp8 h, in-place on dh saves 402 MB peak DRAM).
             need_b1 = b1_t is not None and b1_t.requires_grad
-            from .pair_trans_fused import eligible_relu_bw, relu_bw_fused
             if eligible_relu_bw(dh, h, return_bias_grad=need_b1):
                 if need_b1:
                     dh_pre, db1 = relu_bw_fused(dh, h, return_bias_grad=True, in_place=True)
