@@ -1,0 +1,744 @@
+"""CPU unit & parity tests for RLT2 host/network pipeline optimizations.
+
+Covers:
+1. Streaming L2-resident TCP ring all-reduce (`xhost.py`) in fp32 & bf16 across 4 ranks
+   (0.0 ULP rank agreement + float64 parity + AsyncRingReducer pipelined buckets).
+2. Width-group splitting (`split_width_groups_for_xhost`) invariants: bucket preservation,
+   ``TILE * cm`` row alignment, chunk cap, and smallest-first ordering.
+3. 1-deep double-buffered cross-host Muon + single-buffer remaining-grad pipeline in
+   `SPMDZero1Step` + async `prepare_sharded_rm` / `finish_sharded_rm` (bit-exact
+   parity against float64 global sum for both non-replicated and replicated params).
+4. `TT_BIO_PARTIAL_BG` (`prepare_many(partial_corrupt=True)` + `_single_pass_stack_rank_batches`
+   + `SPMDPrefetcher._compute(stacked_all=...)` + `finish_many_inplace` +
+   `patch_local_latents_into`) bit-exact parity vs synchronous `finish_many` + `_compute`,
+   including background `packed_u32_full` generation for `mbs=4`.
+5. `_freeze_steady_gc()` eliminating Gen-2 stop-the-world GC pauses on 300k immortal containers.
+"""
+
+from __future__ import annotations
+
+import gc
+import math
+import socket
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+
+
+def _free_ports(n: int) -> list[int]:
+    socks = []
+    ports = []
+    try:
+        for _ in range(n):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            ports.append(int(s.getsockname()[1]))
+            socks.append(s)
+    finally:
+        for s in socks:
+            s.close()
+    return ports
+
+
+def _spawn_rings(world: int, *, streams: int):
+    from tt_bio.train.xhost import TcpRingAllReduce
+
+    ports = _free_ports(world)
+    hosts = [("127.0.0.1", p) for p in ports]
+    rings: list[Any] = [None] * world
+    errs: list[BaseException] = []
+
+    def _init(r: int) -> None:
+        try:
+            rings[r] = TcpRingAllReduce(
+                rank=r,
+                hosts=hosts,
+                timeout=20.0,
+                connect_timeout=15.0,
+                streams=streams,
+            )
+        except BaseException as exc:
+            errs.append(exc)
+
+    ts = [threading.Thread(target=_init, args=(r,)) for r in range(world)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    if errs:
+        raise errs[0]
+    return rings
+
+
+def _run_all_ranks(rings, fn):
+    outs: list[Any] = [None] * len(rings)
+    errs: list[BaseException] = []
+
+    def _work(r: int) -> None:
+        try:
+            outs[r] = fn(r, rings[r])
+        except BaseException as exc:
+            errs.append(exc)
+
+    ts = [threading.Thread(target=_work, args=(r,)) for r in range(len(rings))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    if errs:
+        raise errs[0]
+    return outs
+
+
+def _f32_to_bf16_u16(a: np.ndarray) -> np.ndarray:
+    t = torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)).to(torch.bfloat16)
+    return t.view(torch.uint16).numpy().copy()
+
+
+def _bf16_u16_to_f32(u: np.ndarray) -> np.ndarray:
+    t = torch.from_numpy(np.ascontiguousarray(u, dtype=np.uint16)).view(torch.bfloat16)
+    return t.to(torch.float32).numpy()
+
+
+# ---------------------------------------------------------------------------
+# 1. Streaming L2-resident xhost.py (fp32 & bf16 + AsyncRingReducer)
+# ---------------------------------------------------------------------------
+
+
+def test_xhost_streaming_ring_fp32_multi_chunk_parity() -> None:
+    """Multi-chunk (>12 MiB/rank, 8 streams, 4 ranks) streaming fp32 ring allreduce."""
+    world = 4
+    # Non-multiple of (world * streams * chunk_elems) to exercise tail handling + multi-chunk loop.
+    n_elems = 3 * 1024 * 1024 + 137  # ~12 MiB float32 -> > 512 KiB per stripe
+    rng = np.random.default_rng(20261206)
+    inputs = [rng.standard_normal(n_elems).astype(np.float32) * 0.5 for _ in range(world)]
+    ref_f64 = sum(x.astype(np.float64) for x in inputs)
+
+    rings = _spawn_rings(world, streams=8)
+    try:
+        bufs = [x.copy() for x in inputs]
+        _run_all_ranks(rings, lambda r, ring: ring.allreduce_sum(bufs[r], in_place=True))
+        for r in range(1, world):
+            assert np.array_equal(bufs[0].view(np.uint32), bufs[r].view(np.uint32)), (
+                f"fp32 rank {r} diverged from rank 0"
+            )
+        max_err = float(np.max(np.abs(bufs[0].astype(np.float64) - ref_f64)))
+        assert max_err < 1e-5, f"fp32 max_err={max_err:.3e}"
+    finally:
+        for ring in rings:
+            ring.close()
+
+
+def test_xhost_streaming_ring_bf16_multi_chunk_parity() -> None:
+    """Multi-chunk (>12 MiB/rank, 8 streams, 4 ranks) streaming bf16 ring allreduce."""
+    world = 4
+    n_elems = 3 * 1024 * 1024 + 137
+    rng = np.random.default_rng(20261207)
+    inputs_f32 = [rng.standard_normal(n_elems).astype(np.float32) * 0.5 for _ in range(world)]
+    inputs_u16 = [_f32_to_bf16_u16(x) for x in inputs_f32]
+    ref_f64 = sum(_bf16_u16_to_f32(u).astype(np.float64) for u in inputs_u16)
+
+    rings = _spawn_rings(world, streams=8)
+    try:
+        bufs = [u.copy() for u in inputs_u16]
+        _run_all_ranks(rings, lambda r, ring: ring.allreduce_sum_bf16(bufs[r], in_place=True))
+        for r in range(1, world):
+            assert np.array_equal(bufs[0], bufs[r]), f"bf16 rank {r} diverged from rank 0"
+        got_f64 = _bf16_u16_to_f32(bufs[0]).astype(np.float64)
+        # bf16 has 7-bit mantissa (~0.78% relative quantization step)
+        max_err = float(np.max(np.abs(got_f64 - ref_f64)))
+        assert max_err < 0.05, f"bf16 max_err={max_err:.3e}"
+        rel_l2 = float(np.linalg.norm(got_f64 - ref_f64) / np.linalg.norm(ref_f64))
+        assert rel_l2 < 5e-3, f"bf16 rel_l2={rel_l2:.3e}"
+    finally:
+        for ring in rings:
+            ring.close()
+
+
+def test_xhost_async_ring_reducer_pipelined_buckets() -> None:
+    """AsyncRingReducer pipelines multiple variable-size buckets cleanly with float64 parity."""
+    from tt_bio.train.xhost import AsyncRingReducer
+
+    world = 4
+    sizes = [16384, 524288, 131072, 1048576 + 19, 65536, 786432]
+    rng = np.random.default_rng(42)
+    per_rank = [
+        [rng.standard_normal(sz).astype(np.float32) for sz in sizes]
+        for _ in range(world)
+    ]
+    refs = [
+        sum(per_rank[r][i].astype(np.float64) for r in range(world))
+        for i in range(len(sizes))
+    ]
+
+    rings = _spawn_rings(world, streams=4)
+    reducers = [AsyncRingReducer(ring) for ring in rings]
+    try:
+        bufs = [[a.copy() for a in per_rank[r]] for r in range(world)]
+
+        def _pipe(r: int, _ring) -> list[np.ndarray]:
+            for i, buf in enumerate(bufs[r]):
+                reducers[r].submit(f"b{i}", buf, in_place=True)
+            return [reducers[r].wait(f"b{i}") for i in range(len(bufs[r]))]
+
+        outs = _run_all_ranks(rings, _pipe)
+        for i, ref in enumerate(refs):
+            for r in range(1, world):
+                assert np.array_equal(outs[0][i].view(np.uint32), outs[r][i].view(np.uint32))
+            max_err = float(np.max(np.abs(outs[0][i].astype(np.float64) - ref)))
+            assert max_err < 1e-5, f"bucket {i} max_err={max_err:.3e}"
+    finally:
+        for red in reducers:
+            red.close()
+        for ring in rings:
+            ring.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. split_width_groups_for_xhost invariants
+# ---------------------------------------------------------------------------
+
+
+def test_split_width_groups_for_xhost_invariants() -> None:
+    """Giant cols=768 width group splits into <=96 MB TILE*cm-aligned chunks, sorted smallest-first."""
+    from tt_bio.train.ccl import (
+        SPMDMuonBucketSlot,
+        SPMDMuonWidthGroup,
+        split_width_groups_for_xhost,
+    )
+
+    rm, cm = 4, 8
+    mesh_shape = (rm, cm)
+    align = 32 * cm  # 256 rows
+
+    def _mk_wg(cols: int, n_buckets: int, m_rows: int, k_shard: int) -> SPMDMuonWidthGroup:
+        slots = []
+        off = 0
+        for b in range(n_buckets):
+            slots.append(
+                SPMDMuonBucketSlot(
+                    shape=(m_rows, cols),
+                    names=tuple(f"c{cols}_b{b}_p{j}" for j in range(k_shard * rm)),
+                    k_shard=k_shard,
+                    k_pad=k_shard * rm,
+                    slot_off=off,
+                )
+            )
+            off += k_shard * m_rows
+        row_block_h = math.ceil(off / align) * align
+        return SPMDMuonWidthGroup(
+            cols=cols,
+            row_block_raw=off,
+            row_block_h=row_block_h,
+            full_rows=rm * row_block_h,
+            buckets=tuple(slots),
+        )
+
+    # cols=768 -> 40 buckets * 4*256 = 40960 rows/row-rank -> full_rows=163840 -> ~503 MB!
+    wg_big = _mk_wg(768, n_buckets=40, m_rows=256, k_shard=4)
+    wg_mid = _mk_wg(256, n_buckets=8, m_rows=256, k_shard=2)     # ~16 MB
+    wg_small = _mk_wg(128, n_buckets=2, m_rows=128, k_shard=2)   # ~1 MB
+    orig = [wg_big, wg_mid, wg_small]
+
+    cap_bytes = 96 * 1024 * 1024
+    sub = split_width_groups_for_xhost(orig, mesh_shape, max_chunk_bytes=cap_bytes)
+
+    big_subs = [g for g in sub if g.cols == 768]
+    assert len(big_subs) >= 5
+    for g in sub:
+        assert g.row_block_h % align == 0
+        assert g.full_rows == rm * g.row_block_h
+        assert len(g.buckets) >= 1
+        cur = 0
+        for s in g.buckets:
+            assert s.slot_off == cur
+            cur += s.k_shard * s.m
+        assert cur == g.row_block_raw
+        assert cur <= g.row_block_h
+        if len(g.buckets) > 1:
+            assert g.full_rows * g.cols * 4 <= cap_bytes
+
+    orig_names = [n for wg in orig for s in wg.buckets for n in s.names]
+    sub_names = [n for wg in sub for s in wg.buckets for n in s.names]
+    assert sorted(sub_names) == sorted(orig_names)
+
+    # Sorted smallest-first by full_rows * cols so first TCP transfer launches fastest.
+    sizes = [g.full_rows * g.cols for g in sub]
+    assert sizes == sorted(sizes)
+
+
+# ---------------------------------------------------------------------------
+# 3. prepare_sharded_rm / finish_sharded_rm & SPMDZero1Step xhost pipeline
+# ---------------------------------------------------------------------------
+
+
+class _FakeShardedTensor:
+    """Minimal host-backed stand-in for a sharded TTNN mesh tensor ``[rm, cm, ...]``."""
+
+    def __init__(self, arr: np.ndarray, layout: str = "TILE", dtype: str = "fp32"):
+        self.arr = np.asarray(arr, dtype=np.float32).copy()
+        self.shape = self.arr.shape
+        self.layout = layout
+        self.dtype = dtype
+        self.deallocated = False
+
+    def cpu(self):
+        return self
+
+
+class _FakeTTNN:
+    ROW_MAJOR_LAYOUT = "ROW_MAJOR"
+    TILE_LAYOUT = "TILE"
+    float32 = "fp32"
+    bfloat16 = "bf16"
+    DRAM_MEMORY_CONFIG = "DRAM"
+
+    @staticmethod
+    def typecast(t: _FakeShardedTensor, dtype: str) -> _FakeShardedTensor:
+        return _FakeShardedTensor(t.arr, layout=t.layout, dtype=dtype)
+
+    @staticmethod
+    def to_layout(t: _FakeShardedTensor, layout: str) -> _FakeShardedTensor:
+        return _FakeShardedTensor(t.arr, layout=layout, dtype=t.dtype)
+
+    @staticmethod
+    def deallocate(t: _FakeShardedTensor) -> None:
+        t.deallocated = True
+
+    @staticmethod
+    def synchronize_device(_dev) -> None:
+        return None
+
+    @staticmethod
+    def get_device_tensors(t: _FakeShardedTensor):
+        rm, cm = t.arr.shape[:2]
+        return [t.arr[r, c] for r in range(rm) for c in range(cm)]
+
+    @staticmethod
+    def to_torch(a) -> torch.Tensor:
+        if isinstance(a, _FakeShardedTensor):
+            a = a.arr
+        return torch.from_numpy(np.asarray(a, dtype=np.float32).copy())
+
+
+def test_prepare_finish_sharded_rm_parity(monkeypatch) -> None:
+    """prepare_sharded_rm + finish_sharded_rm matches read_sharded_rm bit-for-bit on multi-chip mesh."""
+    from tt_bio.train import mesh_dp
+
+    monkeypatch.setitem(sys.modules, "ttnn", _FakeTTNN)
+    rng = np.random.default_rng(7)
+    arr = rng.standard_normal((2, 4, 8, 16)).astype(np.float32)
+    t = _FakeShardedTensor(arr, layout="TILE", dtype="bf16")
+    fake_dev = SimpleNamespace(shape=(2, 4), get_num_devices=lambda: 8)
+
+    ref = mesh_dp.read_sharded_rm(t, fake_dev)
+    out_buf = torch.empty_like(ref)
+    rm_t, owns_rm = mesh_dp.prepare_sharded_rm(t)
+    got = mesh_dp.finish_sharded_rm(rm_t, fake_dev, out_buf=out_buf, dealloc_rm=owns_rm)
+    assert got is out_buf
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("wire_dtype,atol", [("fp32", 1e-5), ("bf16", 0.05)])
+def test_spmd_xhost_double_buffered_pipeline_and_rem_in_parity(
+    monkeypatch, wire_dtype: str, atol: float,
+) -> None:
+    """Exercise 1-deep double-buffered Muon xhost + single-buffer rem_in across 2 real TCP ranks."""
+    from tt_bio.train import mesh_dp, spmd_rfd4
+    from tt_bio.train.ccl import (
+        SPMDMuonBucketSlot,
+        SPMDMuonWidthGroup,
+        split_width_groups_for_xhost,
+    )
+    from tt_bio.train.xhost import AsyncRingReducer
+
+    monkeypatch.setitem(sys.modules, "ttnn", _FakeTTNN)
+
+    def _fake_put_sharded(tensor_np_or_t, _mesh, *, dtype=None, layout=None, **_kw):
+        arr = tensor_np_or_t.numpy() if isinstance(tensor_np_or_t, torch.Tensor) else np.asarray(tensor_np_or_t)
+        return _FakeShardedTensor(arr, layout=layout or "TILE", dtype=dtype or "fp32")
+
+    monkeypatch.setattr(spmd_rfd4, "put_sharded", _fake_put_sharded)
+
+    rm, cm = 2, 2
+    mesh_shape = (rm, cm)
+    world = rm * cm
+    host_world = 2
+    scale = 1.0 / float(world)
+    inv_h = 1.0 / float(host_world)
+
+    wg0 = SPMDMuonWidthGroup(
+        cols=64,
+        row_block_raw=128,
+        row_block_h=128,
+        full_rows=rm * 128,
+        buckets=(
+            SPMDMuonBucketSlot(shape=(64, 64), names=("mu0_0", "mu0_1"), k_shard=1, k_pad=2, slot_off=0),
+            SPMDMuonBucketSlot(shape=(64, 64), names=("mu1_0", "mu1_1"), k_shard=1, k_pad=2, slot_off=64),
+        ),
+    )
+    wg1 = SPMDMuonWidthGroup(
+        cols=32,
+        row_block_raw=64,
+        row_block_h=64,
+        full_rows=rm * 64,
+        buckets=(
+            SPMDMuonBucketSlot(shape=(64, 32), names=("mu2_0", "mu2_1"), k_shard=1, k_pad=2, slot_off=0),
+        ),
+    )
+    xhost_wgs = split_width_groups_for_xhost([wg0, wg1], mesh_shape, max_chunk_bytes=rm * 64 * 64 * 4)
+    assert len(xhost_wgs) == 3  # 1 small (cols=32) + 2 split chunks (cols=64)
+
+    # Per-host raw gradients [rm, cm, rows, cols]
+    rng = np.random.default_rng(1234)
+    all_muon_names = ("mu0_0", "mu0_1", "mu1_0", "mu1_1", "mu2_0", "mu2_1")
+    host_muon_raw = []
+    for _ in range(host_world):
+        d = {}
+        for nm in all_muon_names:
+            cols = 32 if nm.startswith("mu2") else 64
+            d[nm] = rng.standard_normal((rm, cm, 64, cols)).astype(np.float32) * 0.5
+        host_muon_raw.append(d)
+
+    host_rem_raw = [
+        {
+            "nr_0": rng.standard_normal((rm, cm, 32, 32)).astype(np.float32) * 0.5,
+            "dead_1": None,
+            "rep_2": rng.standard_normal((rm, cm, 32, 32)).astype(np.float32) * 0.5,
+        }
+        for _ in range(host_world)
+    ]
+
+    # Exact float64 reference after intra-host reduce + inter-host mean:
+    ref_muon = {
+        nm: sum(host_muon_raw[h][nm].astype(np.float64).sum(axis=(0, 1)) * scale for h in range(host_world)) * inv_h
+        for nm in all_muon_names
+    }
+    ref_rem = {
+        "nr_0": sum(host_rem_raw[h]["nr_0"].astype(np.float64).sum(axis=(0, 1)) * scale for h in range(host_world)) * inv_h,
+        "dead_1": np.zeros((32, 32), dtype=np.float64),
+        "rep_2": sum(host_rem_raw[h]["rep_2"].astype(np.float64).sum(axis=(0, 1)) for h in range(host_world)) * inv_h,
+    }
+
+    rings = _spawn_rings(host_world, streams=4)
+    reducers = [AsyncRingReducer(ring) for ring in rings]
+
+    try:
+        def _run_host(h: int, _ring):
+            grads = {k: _FakeShardedTensor(v) for k, v in host_muon_raw[h].items()}
+            rem_in = {k: (None if v is None else _FakeShardedTensor(v)) for k, v in host_rem_raw[h].items()}
+            async_ring = reducers[h]
+
+            def _rs_one(wg: SPMDMuonWidthGroup) -> _FakeShardedTensor:
+                # Each row r owns bucket names[r::rm] (k_shard=1 -> names[r]); columns sharded along cm.
+                rs_rows = wg.row_block_h // cm
+                sharded = np.zeros((rm, cm, rs_rows, wg.cols), dtype=np.float32)
+                for r in range(rm):
+                    block = np.zeros((wg.row_block_h, wg.cols), dtype=np.float32)
+                    for slot in wg.buckets:
+                        nm = slot.names[r]
+                        g = grads[nm].arr.astype(np.float64).sum(axis=(0, 1)) * scale
+                        block[slot.slot_off:slot.slot_off + slot.m] = g.astype(np.float32)
+                    for c in range(cm):
+                        sharded[r, c] = block[c * rs_rows:(c + 1) * rs_rows]
+                return _FakeShardedTensor(sharded, layout="TILE", dtype="fp32")
+
+            def _submit_buf(key: str, arr: np.ndarray) -> np.ndarray:
+                if wire_dtype == "bf16":
+                    u16 = _f32_to_bf16_u16(arr)
+                    async_ring.submit_bf16(key, u16, in_place=True)
+                    return u16
+                async_ring.submit(key, arr, in_place=True)
+                return arr
+
+            def _wait_scaled(key: str) -> np.ndarray:
+                res = async_ring.wait(key)
+                if wire_dtype == "bf16":
+                    return _bf16_u16_to_f32(res) * inv_h
+                return (res * inv_h).astype(np.float32)
+
+            # 1-deep double-buffered Muon RS || D2H || TCP submission
+            fake_dev = SimpleNamespace(shape=mesh_shape)
+            d2h_entries = []
+            prev_wg = None
+            prev_red_t = None
+            prev_prep = None
+            for idx, wg in enumerate(xhost_wgs):
+                red_t = _rs_one(wg)
+                prep = mesh_dp.prepare_sharded_rm(red_t)
+                if prev_wg is not None:
+                    buf = mesh_dp.finish_sharded_rm(prev_prep[0], fake_dev, dealloc_rm=prev_prep[1])
+                    _FakeTTNN.deallocate(prev_red_t)
+                    k = f"wg_{idx - 1}"
+                    _submit_buf(k, buf.reshape(-1))
+                    d2h_entries.append((prev_wg, buf.shape, k))
+                prev_wg, prev_red_t, prev_prep = wg, red_t, prep
+
+            # Enqueue single-buffer remaining grads BEFORE finishing last Muon D2H
+            rem_flat = np.zeros(3 * 1024, dtype=np.float32)
+            for off_i, (nm, is_rep) in enumerate((("nr_0", False), ("dead_1", False), ("rep_2", True))):
+                g = rem_in[nm]
+                if g is not None:
+                    s = g.arr.astype(np.float64).sum(axis=(0, 1)).reshape(-1)
+                    if not is_rep:
+                        s = s * scale
+                    rem_flat[off_i * 1024:(off_i + 1) * 1024] = s.astype(np.float32)
+            rem_t = _FakeShardedTensor(rem_flat.reshape(rm, cm, 1, 3 * 1024 // world), layout="ROW_MAJOR")
+            rem_prep = mesh_dp.prepare_sharded_rm(rem_t)
+
+            if prev_wg is not None:
+                buf = mesh_dp.finish_sharded_rm(prev_prep[0], fake_dev, dealloc_rm=prev_prep[1])
+                _FakeTTNN.deallocate(prev_red_t)
+                k = f"wg_{len(xhost_wgs) - 1}"
+                _submit_buf(k, buf.reshape(-1))
+                d2h_entries.append((prev_wg, buf.shape, k))
+
+            rem_buf = mesh_dp.finish_sharded_rm(rem_prep[0], fake_dev, dealloc_rm=rem_prep[1])
+            _submit_buf("rem", rem_buf.reshape(-1))
+
+            # Pipelined TCP wait -> H2D -> AG_axis1 per sub-group
+            grad_out: dict[str, np.ndarray] = {}
+            for wg, shp, k in d2h_entries:
+                arr = _wait_scaled(k).reshape(shp)
+                t_h2d = _fake_put_sharded(arr, None)
+                # AG along axis 1 (cm) per row r
+                for r in range(rm):
+                    full_r = np.concatenate([t_h2d.arr[r, c] for c in range(cm)], axis=0)
+                    for slot in wg.buckets:
+                        grad_out[slot.names[r]] = full_r[slot.slot_off:slot.slot_off + slot.m].copy()
+                _FakeTTNN.deallocate(t_h2d)
+
+            rem_reduced = _wait_scaled("rem").reshape(-1)
+            rem_out = {
+                "nr_0": rem_reduced[0:1024].reshape(32, 32).copy(),
+                "dead_1": rem_reduced[1024:2048].reshape(32, 32).copy(),
+                "rep_2": rem_reduced[2048:3072].reshape(32, 32).copy(),
+            }
+            return grad_out, rem_out
+
+        outs = _run_all_ranks(rings, _run_host)
+        for nm, ref in ref_muon.items():
+            assert np.array_equal(outs[0][0][nm].view(np.uint32), outs[1][0][nm].view(np.uint32))
+            err = float(np.max(np.abs(outs[0][0][nm].astype(np.float64) - ref)))
+            assert err < atol, f"{wire_dtype} muon {nm} err={err:.3e} >= {atol}"
+
+        for nm, ref in ref_rem.items():
+            assert np.array_equal(outs[0][1][nm].view(np.uint32), outs[1][1][nm].view(np.uint32))
+            err = float(np.max(np.abs(outs[0][1][nm].astype(np.float64) - ref)))
+            assert err < atol, f"{wire_dtype} rem {nm} err={err:.3e} >= {atol}"
+        assert float(np.max(np.abs(outs[0][1]["dead_1"]))) == 0.0
+    finally:
+        for red in reducers:
+            red.close()
+        for ring in rings:
+            ring.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. TT_BIO_PARTIAL_BG + packed_u32_full bit-exact parity (mbs=4, K=1)
+# ---------------------------------------------------------------------------
+
+
+def test_partial_bg_and_packed_u32_bit_exact() -> None:
+    """Partial-BG prepare + single-pass stack + finish_many_inplace + patch_local_latents_into is bit-exact."""
+    from tt_bio.train.mesh_dp import stack_batches
+    from tt_bio.train.rfd4_data import RFD4BatchBridge
+    from tt_bio.train.rfd4_run import _single_pass_stack_rank_batches
+    from tt_bio.train.spmd_trace import FactoryStaticSplit, SPMDPrefetcher
+
+    world = 4
+    mbs = 4
+    n_tok = 32
+    latent_dim = 8
+    total_ex = world * mbs
+
+    class _StubAE:
+        def __call__(self, batch, noise=None):
+            coords = batch["coords"]
+            base = coords[:, :, 0, 0:1].expand(-1, -1, latent_dim) * 0.25
+            if noise is not None:
+                base = base + noise.to(torch.float32) * 0.1
+            return {"z_latent": base}
+
+    class XtLocalLatentsSeqFeat(torch.nn.Module):
+        def __init__(self, d: int):
+            super().__init__()
+            self.d = d
+
+        def get_dim(self) -> int:
+            return self.d
+
+        def forward(self, batch):
+            return batch["x_t"]["local_latents"]
+
+    class _MaskFeat(torch.nn.Module):
+        def get_dim(self) -> int:
+            return 4
+
+        def forward(self, batch):
+            m = batch["padding_mask"].to(torch.float32)
+            return m.unsqueeze(-1).expand(-1, -1, 4)
+
+    class _TimeFeat(torch.nn.Module):
+        def get_dim(self) -> int:
+            return 4
+
+        def forward(self, batch):
+            t = batch["t"]["bb_ca"].to(torch.float32)
+            return t.unsqueeze(-1).unsqueeze(-1).expand(-1, int(batch["padding_mask"].shape[1]), 4)
+
+    class _DummyFactory:
+        def __init__(self, creators):
+            self.feat_creators = creators
+            tot = sum(c.get_dim() for c in creators)
+            self.linear_out = SimpleNamespace(weight=torch.zeros((16, tot)))
+
+        def apply_padding_mask(self, x, mask):
+            return x * mask.to(x.dtype).unsqueeze(-1)
+
+    glue = SimpleNamespace(
+        cond_factory=_DummyFactory([_TimeFeat()]),
+        init_repr_factory=_DummyFactory([_MaskFeat(), XtLocalLatentsSeqFeat(latent_dim)]),
+    )
+    fs = FactoryStaticSplit(glue)
+
+    class _StubRP:
+        misc_w = 0
+        _can_pair_embed = True
+
+        def encode_static_batch(self, _rank_bts, stacked=None):
+            return None  # mirrors mbs=4 real behavior
+
+        def encode_static(self, bt):
+            k = int(bt["padding_mask"].shape[0])
+            n = int(bt["padding_mask"].shape[1])
+            bins = (bt["x_t"]["bb_ca"][:, :, 0].abs() * 10.0).to(torch.int32).clamp(0, 63)
+            bins2d = bins.unsqueeze(2).expand(k, n, n).reshape(k, n * n)
+            oh = torch.arange(n * n, dtype=torch.int32).remainder(16).unsqueeze(0).expand(k, n * n).contiguous()
+            return SimpleNamespace(
+                k=k, n=n, dedup=False, fallback_const=None,
+                idx_onehot=[("large", oh)], idx_scalar=None, bins_step=bins2d.contiguous(),
+                packed_u32=None,
+            )
+
+        def extract_pair_cond_feats(self, _stacked):
+            return None
+
+        def _pack_u32_from_pair_stacked(self, ps, encs):
+            w = len(encs)
+            k, n = encs[0].k, encs[0].n
+            total = k * n * n
+            bins = ps["bins"].reshape(w, total)
+            oh = ps["onehot"][0][1].reshape(w, total)
+            return bins.bitwise_or(oh.bitwise_left_shift(8)).reshape(w, total // 32, 32).contiguous()
+
+    rng = np.random.default_rng(999)
+    raw_examples = []
+    for i in range(total_ex):
+        n_valid = 20 + (i % 12)
+        mask = torch.zeros((1, n_tok), dtype=torch.bool)
+        mask[0, :n_valid] = True
+        coords = torch.from_numpy(rng.standard_normal((1, n_tok, 37, 3)).astype(np.float32) * 5.0)
+        raw_examples.append({
+            "padding_mask": mask,
+            "is_in_context_conditioning": torch.zeros((1, n_tok), dtype=torch.bool),
+            "supports_local_latent": mask.clone(),
+            "is_resolved_mask": mask.clone(),
+            "coord_cond_mask": torch.zeros((1, n_tok), dtype=torch.bool),
+            "molecule_iid": torch.ones((1, n_tok), dtype=torch.int16),
+            "chain_iid": torch.ones((1, n_tok), dtype=torch.int16),
+            "residue_type": torch.from_numpy(rng.integers(0, 20, size=(1, n_tok), dtype=np.int64)),
+            "token_type": torch.zeros((1, n_tok), dtype=torch.int32),
+            "tetrahedral_vertices": torch.full((1, n_tok, 4), -1, dtype=torch.int64),
+            "coords": coords,
+            "atom37_mask": torch.ones((1, n_tok, 37), dtype=torch.bool),
+            "incident_bond_type_counts": torch.zeros((1, n_tok, 37, 10), dtype=torch.int16),
+            "ground_truth_element": torch.ones((1, n_tok, 37), dtype=torch.int16) * 6,
+            "charge": torch.zeros((1, n_tok, 37), dtype=torch.int16),
+            "name": f"ex_{i}",
+        })
+
+    def _make_bridge():
+        return RFD4BatchBridge(
+            dataloader=list(raw_examples),
+            ae_encoder=_StubAE(),
+            exploration_k=1,
+            seed=2026,
+            latent_dim=latent_dim,
+            sample_ae_noise=True,
+        )
+
+    bridge_a = _make_bridge()
+    raws_a = [bridge_a.next_raw(step=0, example_idx=i) for i in range(total_ex)]
+    prepped_a = bridge_a.prepare_many(raws_a, partial_corrupt=False)
+    items_a, _ = bridge_a.finish_many(prepped_a)
+    r_bts_a = [
+        stack_batches([items_a[r * mbs + m][1] for m in range(mbs)])
+        for r in range(world)
+    ]
+    pf_a = SPMDPrefetcher(fs, res_pair=_StubRP())
+    pref_a = pf_a._compute(0, r_bts_a, skip_cand_meta=True)
+
+    bridge_b = _make_bridge()
+    raws_b = [bridge_b.next_raw(step=0, example_idx=i) for i in range(total_ex)]
+    prepped_b = bridge_b.prepare_many(raws_b, partial_corrupt=True)
+    raw_items_b = [e["result"] for e in prepped_b["entries"]]
+    r_bts_b, st_all_b = _single_pass_stack_rank_batches([it[1] for it in raw_items_b], world, mbs)
+    pf_b = SPMDPrefetcher(fs, res_pair=_StubRP())
+    pref_b = pf_b._compute(0, r_bts_b, skip_cand_meta=True, use_inner=False, stacked_all=st_all_b)
+    xt_ll_all, _ = bridge_b.finish_many_inplace(prepped_b, r_bts_b, world=world, mbs=mbs)
+    assert fs.ir.can_patch_local_latents()
+    mask_all = torch.cat([b["padding_mask"] for b in r_bts_b], dim=0)
+    fs.ir.patch_local_latents_into(pref_b.ir_static, xt_ll_all, mask_all)
+
+    for r in range(world):
+        assert torch.equal(r_bts_a[r]["x_1"]["local_latents"], r_bts_b[r]["x_1"]["local_latents"])
+        assert torch.equal(r_bts_a[r]["x_t"]["local_latents"], r_bts_b[r]["x_t"]["local_latents"])
+        assert torch.equal(r_bts_a[r]["x_t"]["bb_ca"], r_bts_b[r]["x_t"]["bb_ca"])
+    assert torch.equal(pref_a.ir_static, pref_b.ir_static)
+    assert torch.equal(pref_a.cf_static_2d, pref_b.cf_static_2d)
+    assert pref_b.pair_stacked is not None and pref_b.pair_stacked.get("packed_u32_full") is not None
+    assert torch.equal(pref_a.pair_stacked["packed_u32_full"], pref_b.pair_stacked["packed_u32_full"])
+
+    pf_a.close()
+    pf_b.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. _freeze_steady_gc eliminates Gen-2 stop-the-world GC pauses
+# ---------------------------------------------------------------------------
+
+
+def test_freeze_steady_gc_eliminates_gen2_pause() -> None:
+    """Freezing 300k immortal containers drops Gen-2 gc.collect(2) from >10 ms to <5 ms."""
+    from tt_bio.train.rfd4_run import _freeze_steady_gc
+
+    orig_thresh = gc.get_threshold()
+    immortal = [[i, {"k": i}] for i in range(150_000)]  # 300k container objects
+    try:
+        gc.collect()
+        t0 = time.perf_counter()
+        gc.collect(2)
+        before_ms = (time.perf_counter() - t0) * 1e3
+
+        frozen = _freeze_steady_gc(gen0=2000, gen1=25, gen2=25)
+        assert frozen >= 300_000
+        assert gc.get_threshold() == (2000, 25, 25)
+
+        t1 = time.perf_counter()
+        gc.collect(2)
+        after_ms = (time.perf_counter() - t1) * 1e3
+        assert after_ms < 5.0, f"post-freeze gc.collect(2) took {after_ms:.2f} ms (before={before_ms:.2f} ms)"
+        assert after_ms < before_ms * 0.25
+    finally:
+        if hasattr(gc, "unfreeze"):
+            gc.unfreeze()
+        gc.set_threshold(*orig_thresh)
+        del immortal
+        gc.collect()

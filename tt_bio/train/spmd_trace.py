@@ -883,7 +883,7 @@ class SPMDPrefetcher:
         self.cond_reg = cond_reg
         self.prefetch_depth = max(1, int(prefetch_depth))
         self._n_workers = (
-            2 if max_workers is None else max(1, int(max_workers))
+            4 if max_workers is None else max(1, int(max_workers))
         )
         self._inner = ThreadPoolExecutor(max_workers=self._n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
@@ -968,9 +968,16 @@ class SPMDPrefetcher:
             self._proc_failed = True
             return False
 
-    def _compute(self, step_idx: int, rank_bts: Sequence[Mapping[str, Any]], *, skip_cand_meta: bool = False, use_inner: bool = True) -> PrefetchedStep:
+    def _compute(
+        self,
+        step_idx: int,
+        rank_bts: Sequence[Mapping[str, Any]],
+        *,
+        skip_cand_meta: bool = False,
+        use_inner: bool = True,
+        stacked_all: Optional[Mapping[str, Any]] = None,
+    ) -> PrefetchedStep:
         import time as _time
-        from .rfd4_heads import extract_cand_score_meta
 
         _tc0 = _time.perf_counter()
         self.factory_split.ensure_probed(rank_bts[0])
@@ -1008,7 +1015,8 @@ class SPMDPrefetcher:
                 from .mesh_dp import stack_batches
                 with torch.no_grad():
                     _tv0 = _time.perf_counter()
-                    stacked_all = stack_batches(rank_bts)
+                    if stacked_all is None:
+                        stacked_all = stack_batches(rank_bts)
                     _tv1 = _time.perf_counter()
                     cf_static_2d = fs.cf.try_build_static_2d(stacked_all, pad_to=cf_pad_in)
                     cf_static = None if cf_static_2d is not None else fs.cf.build_static_template(stacked_all, pad_to=cf_pad_in)
@@ -1089,8 +1097,20 @@ class SPMDPrefetcher:
                                 "scalar": sc_stacked,
                                 "bins": bins_stacked,
                             }
+                            if (
+                                getattr(rp, "_can_pair_embed", False)
+                                and ((e0.k * nn2) % 32 == 0)
+                            ):
+                                if hasattr(rp, "_pack_u32_from_pair_stacked"):
+                                    pair_stacked["packed_u32_full"] = rp._pack_u32_from_pair_stacked(pair_stacked, static_encs)
+                                elif hasattr(rp, "_pack_u32_from_encs"):
+                                    pair_stacked["packed_u32_full"] = rp._pack_u32_from_encs(static_encs)
 
-                    cand_meta = None if (k_local == 1 or skip_cand_meta) else extract_cand_score_meta(rank_bts)
+                    if k_local == 1 or skip_cand_meta:
+                        cand_meta = None
+                    else:
+                        from .rfd4_heads import extract_cand_score_meta
+                        cand_meta = extract_cand_score_meta(rank_bts)
                     return PrefetchedStep(
                         step_idx=step_idx,
                         cf_static=cf_static,
@@ -1193,6 +1213,14 @@ class SPMDPrefetcher:
                     "scalar": sc_stacked,
                     "bins": bins_stacked,
                 }
+                if (
+                    getattr(rp, "_can_pair_embed", False)
+                    and ((e0.k * nn2) % 32 == 0)
+                ):
+                    if hasattr(rp, "_pack_u32_from_pair_stacked"):
+                        pair_stacked["packed_u32_full"] = rp._pack_u32_from_pair_stacked(pair_stacked, static_encs)
+                    elif hasattr(rp, "_pack_u32_from_encs"):
+                        pair_stacked["packed_u32_full"] = rp._pack_u32_from_encs(static_encs)
 
         _tc2 = _time.perf_counter()
         cond_extracted = None
@@ -1216,6 +1244,7 @@ class SPMDPrefetcher:
         if k_local == 1 or skip_cand_meta:
             cand_meta = None
         else:
+            from .rfd4_heads import extract_cand_score_meta
             cand_meta = extract_cand_score_meta(rank_bts)
         _tc4 = _time.perf_counter()
         return PrefetchedStep(
