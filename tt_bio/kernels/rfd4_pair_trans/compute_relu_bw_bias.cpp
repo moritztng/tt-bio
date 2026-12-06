@@ -5,7 +5,7 @@
 // Single-pass fused ReLU backward + bias-grad compute (tt_bio/rfd4/pair_trans_fused.py):
 // - When FPU_FAST=1 (bf16 dout, 100% of training): single-multiply + RBLK-batched FPU CH4 pipeline:
 //   Pass 1 (CH4): cb_h -> gtz -> cb_mask (bf16 0.0/1.0, exact)
-//   Pass 2 (CH4, FPU HiFi2): cb_d * cb_mask -> packs BOTH cb_out AND cb_dh in one DEST acquire!
+//   Pass 2 (CH4, FPU HiFi4): cb_d * cb_mask -> packs BOTH cb_out AND cb_dh in one DEST acquire!
 //   Every RBLK rows (e.g. RBLK=4): pure FPU CH4 acc_to_dest adds pairs of buffered cb_dh rows
 //   straight into exact 24-bit fp32 cb_acc (4x fewer cb_acc L1 round-trips & reconfigs, 2x fewer muls).
 // - When FPU_FAST=0 (fp32 dout): exact 24-bit fp32 CH2 SFPU path.
