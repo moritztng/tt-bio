@@ -117,15 +117,15 @@ def test_red_params_edge_cases(num_cores, wt, expected):
 
 def test_swept_bh_block_tables_consistent():
     if not _HAS_TTNN:
-        assert PTF._BLOCK_BF16[(24, 12)] == (16, 6, 3, 4, 1)
+        assert PTF._BLOCK_BF16[(24, 12)] == (16, 4, 3, 4, 1)
         assert PTF._BLOCK_B8[(12, 24)] == (8, 4, 3, 4, 1)
         assert PTF._BLOCK_B8[(24, 12)] == (16, 8, 4, 1, 4)
         assert PTF._BLOCK_SWEEP[(12, 24, False, True, True)] == (8, 4, 3, 4, 1, 11, 10)
         assert PTF._BLOCK_SWEEP[(12, 24, False, False, True)] == (16, 4, 4, 2, 2, 12, 10)
-        assert PTF._BLOCK_SWEEP[(12, 24, False, False, False)] == (8, 4, 4, 1, 4, 11, 10)
+        assert PTF._BLOCK_SWEEP[(12, 24, False, False, False)] == (8, 4, 3, 4, 1, 11, 10)
         assert PTF._BLOCK_SWEEP[(24, 12, True, False, True)] == (16, 8, 4, 1, 4, 11, 10)
         assert PTF._BLOCK_SWEEP[(24, 12, False, False, True)] == (16, 8, 4, 1, 4, 12, 10)
-        assert PTF._BLOCK_SWEEP[(24, 12, False, False, False)] == (16, 6, 3, 4, 1, 12, 10)
+        assert PTF._BLOCK_SWEEP[(24, 12, False, False, False)] == (16, 4, 3, 4, 1, 12, 10)
         return
     import tt_bio.rfd4.pair_transition as PT
     assert PT._BLOCK_BF16 == PTF._BLOCK_BF16

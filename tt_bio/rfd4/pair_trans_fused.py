@@ -73,7 +73,7 @@ _BLOCK_BF16 = {
     (4, 16): (4, 4, 4, 1, 4),
     (16, 4): (8, 8, 1, 4, 1),
     (12, 24): (8, 4, 4, 1, 4),
-    (24, 12): (16, 6, 3, 4, 1),
+    (24, 12): (16, 4, 3, 4, 1),
 }
 _BLOCK_B8 = {
     (4, 16): (4, 4, 4, 1, 4),
@@ -84,10 +84,10 @@ _BLOCK_B8 = {
 _BLOCK_SWEEP = {
     (12, 24, False, True, True): (8, 4, 3, 4, 1, 11, 10),
     (12, 24, False, False, True): (16, 4, 4, 2, 2, 12, 10),
-    (12, 24, False, False, False): (8, 4, 4, 1, 4, 11, 10),
+    (12, 24, False, False, False): (8, 4, 3, 4, 1, 11, 10),
     (24, 12, True, False, True): (16, 8, 4, 1, 4, 11, 10),
     (24, 12, False, False, True): (16, 8, 4, 1, 4, 12, 10),
-    (24, 12, False, False, False): (16, 6, 3, 4, 1, 12, 10),
+    (24, 12, False, False, False): (16, 4, 3, 4, 1, 12, 10),
 }
 
 _SEM_ID = 0
@@ -1256,7 +1256,7 @@ def _mm_config(x, w, *, out_dtype=None, ckc=None, has_act: bool = False):
     if swept is not None:
         Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = swept
         if has_act and (kt, nt, x_b8, out_b8, is_hifi2) == (12, 24, False, False, False):
-            cap_gx = 12
+            Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = 8, 4, 4, 1, 4, 12, 10
     else:
         blk = _BLOCK_BF16.get((kt, nt)) if bf16 else _BLOCK_B8.get((kt, nt))
         if blk is None:

@@ -31,7 +31,7 @@ _BLOCK_BF16 = {
     (4, 16): (4, 4, 4, 1, 4),
     (16, 4): (8, 8, 1, 4, 1),
     (12, 24): (8, 4, 4, 1, 4),
-    (24, 12): (16, 6, 3, 4, 1),
+    (24, 12): (16, 4, 3, 4, 1),
 }
 _BLOCK_B8 = {
     (4, 16): (4, 4, 4, 1, 4),
@@ -41,13 +41,14 @@ _BLOCK_B8 = {
 }
 #: (kt, nt, x_is_b8, out_is_b8, is_hifi2) -> (Mb, Kb, Nb, sh, sw, cap_gx, cap_gy).
 #: Swept on Blackhole 12x10 (1350 MHz) for [4, 256, 256, 384 <-> 768].
+#: Keeps K_block=4 on HiFi4 bf16->bf16 so fc1/fc2/dh/dzn match stock K-reduction order bit-for-bit.
 _BLOCK_SWEEP = {
-    (12, 24, False, True, True): (8, 4, 3, 4, 1, 11, 10),    # fc1 bf16->b8 hifi2: 1.502 ms
-    (12, 24, False, False, True): (16, 4, 4, 2, 2, 12, 10),  # dh  bf16->bf16 hifi2: 2.141 ms
-    (12, 24, False, False, False): (8, 4, 4, 1, 4, 11, 10),  # dh  bf16->bf16 hifi4: 2.465 ms
-    (24, 12, True, False, True): (16, 8, 4, 1, 4, 11, 10),   # fc2 b8->bf16 hifi2: 1.354 ms
-    (24, 12, False, False, True): (16, 8, 4, 1, 4, 12, 10),  # dzn bf16->bf16 hifi2: 1.554 ms
-    (24, 12, False, False, False): (16, 6, 3, 4, 1, 12, 10), # fc2/dzn bf16->bf16 hifi4: 2.028 ms
+    (12, 24, False, True, True): (8, 4, 3, 4, 1, 11, 10),    # fc1 bf16->b8 hifi2: 1.667 ms
+    (12, 24, False, False, True): (16, 4, 4, 2, 2, 12, 10),  # dh  bf16->bf16 hifi2: 2.458 ms
+    (12, 24, False, False, False): (8, 4, 3, 4, 1, 11, 10),  # dh  bf16->bf16 hifi4: 2.398 ms
+    (24, 12, True, False, True): (16, 8, 4, 1, 4, 11, 10),   # fc2 b8->bf16 hifi2: 1.577 ms
+    (24, 12, False, False, True): (16, 8, 4, 1, 4, 12, 10),  # dzn bf16->bf16 hifi2: 1.710 ms
+    (24, 12, False, False, False): (16, 4, 3, 4, 1, 12, 10), # fc2/dzn bf16->bf16 hifi4 (Kb=4): 2.351 ms
 }
 
 
@@ -79,7 +80,8 @@ def _mm_config(x, w, *, out_dtype=None, ckc=None, has_act: bool = False):
     if swept is not None:
         Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = swept
         if has_act and (kt, nt, x_b8, out_b8, is_hifi2) == (12, 24, False, False, False):
-            cap_gx = 12  # fc1 bf16->bf16+relu hifi4 prefers full 12x10 (-0.052 ms)
+            # fc1 bf16->bf16+relu hifi4 prefers (8, 4, 4, 1, 4) on full 12x10 (2.63 ms vs 3.11 ms)
+            Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = 8, 4, 4, 1, 4, 12, 10
     else:
         blk = _BLOCK_BF16.get((kt, nt)) if bf16 else _BLOCK_B8.get((kt, nt))
         if blk is None:
