@@ -1,4 +1,4 @@
-"""Unit + optional device tests for Wave 13a (rlt1p-ccl-opt-and-ae-v2):
+"""Unit + optional device tests for RFD4 SPMD CCL/optimizer, AEHalf, and xhost v2:
 - Track 1: fused opt kernels (invalidate_l1_cache, HAS_SCALE, HAS_TENSOR_OFF, COMPACT_META),
   unified single-buffer AX1->AX0 sharded Muon RS/AG layout & exact 0.0-ULP roundtrip,
   persistent grad buffer tracing, per-slice 2D multicast NS predicate.
@@ -69,7 +69,7 @@ def test_tree_reduce_dim1_ref_fused_scale_bit_exact(n_slices: int, scale: float)
 def test_unified_muon_ax1_then_ax0_roundtrip_exact():
     """Verify [cm, rm, q_tiles] quarter-split packing + RS(ax1)->RS(ax0, scale)->AG(ax1) + AG(ax0)
     recovers exact bit-identical IEEE-754 halving-tree sums across 32 ranks (8x4) including
-    both PopVax RFD4 exact-aligned (24000 tiles/row) and padded (non-multiple of 32) layouts."""
+    both RFD4 exact-aligned (24000 tiles/row) and padded (non-multiple of 32) layouts."""
     rm, cm = 8, 4
     c_tiles = 8
     scale = 1.0 / (rm * cm)
