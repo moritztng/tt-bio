@@ -930,23 +930,24 @@ def test_sharded_rem_single_buffer_xhost_rs_ag_axis_parity(monkeypatch) -> None:
 
 
 def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
-    """mbs=4 trace-hole auto-tuner gives 2416 MiB/bank for win_pair and >= 176 MiB/bank for xhost."""
+    """mbs=4 trace-hole auto-tuner gives 2416 (hifi4) / 2432 (hifi2) and >= 176 MiB/bank for xhost."""
     from tt_bio.train.spmd_trace import SPMDMeshTracer
 
-    class _FakeTT:
-        class BufferType:
-            DRAM = "DRAM"
+    for free_mib, want_hole in ((2607, 2416), (2619, 2432)):
+        class _FakeTT:
+            class BufferType:
+                DRAM = "DRAM"
 
-        @staticmethod
-        def get_memory_view(_dev, _bt):
-            return SimpleNamespace(
-                total_bytes_free_per_bank=2607 << 20,
-                largest_contiguous_bytes_free_per_bank=2607 << 20,
-            )
+            @staticmethod
+            def get_memory_view(_dev, _bt, _free=free_mib):
+                return SimpleNamespace(
+                    total_bytes_free_per_bank=_free << 20,
+                    largest_contiguous_bytes_free_per_bank=_free << 20,
+                )
 
-    monkeypatch.setitem(sys.modules, "ttnn", _FakeTT)
-    tracer = SPMDMeshTracer(SimpleNamespace(shape=(8, 4)), enabled=True, hole_per_bank=1850 << 20)
-    tracer._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 1, 256, 256)))
-    assert tracer.hole_per_bank == (2416 << 20)
-    assert (2607 - (tracer.hole_per_bank >> 20)) >= 176
+        monkeypatch.setitem(sys.modules, "ttnn", _FakeTT)
+        tracer = SPMDMeshTracer(SimpleNamespace(shape=(8, 4)), enabled=True, hole_per_bank=1850 << 20)
+        tracer._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 1, 256, 256)))
+        assert tracer.hole_per_bank == (want_hole << 20)
+        assert (free_mib - (tracer.hole_per_bank >> 20)) >= 176
 
