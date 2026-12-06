@@ -196,6 +196,10 @@ def bh_device():
     import torch
     import ttnn
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0, trace_region_size=64 * 1024 * 1024)
     # Warm Blackhole AICLK to 1350 MHz before any measurements
     wa = ttnn.from_torch(
@@ -220,7 +224,8 @@ def bh_device():
         yield dev
     finally:
         seq_mm.clear_cache()
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)
 
 
 @requires_device

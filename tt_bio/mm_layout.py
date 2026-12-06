@@ -537,7 +537,10 @@ def _bmm_plan(a, b, kw: dict) -> dict:
             return kw
         if not (_dram_interleaved(a) and _dram_interleaved(b)):
             return kw
-        from . import autograd as _ag
+        import sys as _sys
+        _ag = _sys.modules.get("tt_bio.autograd")
+        if _ag is None:
+            return kw
         pcfg = _ag.bmm_program_config(
             a, b, bool(kw.get("transpose_a", False)), bool(kw.get("transpose_b", False)),
             dtype=kw.get("dtype"), compute_kernel_config=kw.get("compute_kernel_config"))

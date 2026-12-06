@@ -453,6 +453,10 @@ def test_all_six_blackhole_kernels_parity():
     )
 
     rel = lambda a, b: float((a - b).norm() / (b.norm() + 1e-12))
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         torch.manual_seed(0)
@@ -604,4 +608,5 @@ def test_all_six_blackhole_kernels_parity():
             for t in (ca_tt, ll_tt, sq_tt, pkh_tt, lp_tt, dca_tt, dll_tt, dsq_tt):
                 ttnn.deallocate(t)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)

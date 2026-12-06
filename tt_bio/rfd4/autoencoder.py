@@ -40,15 +40,27 @@ def _ckc():
     return ttnn.WormholeComputeKernelConfig(**_PRECISE)
 
 
+def _mesh_world(device) -> int:
+    if device is None:
+        return 1
+    fn = getattr(device, "get_num_devices", None)
+    return int(fn()) if callable(fn) else 1
+
+
+def _read_sharded(tt_tensor, device=None):
+    dev = tt_tensor.device() if device is None else device
+    if _mesh_world(dev) > 1:
+        return ttnn.to_torch(tt_tensor, mesh_composer=ttnn.ConcatMeshToTensor(dev, dim=0))
+    return ttnn.to_torch(tt_tensor)
+
+
 class AEHalf(Module):
     """One folded AE half (`ae_fold.fold(sd, part)`) resident on the device."""
 
     def __init__(self, folded: dict, *, fast_on_device: bool = False):
         super().__init__({}, _ckc())
-        from ..train.mesh_dp import is_multi_chip
-
         dev = self.device
-        self._fast_dev = bool(fast_on_device or is_multi_chip(dev))
+        self._fast_dev = bool(fast_on_device or _mesh_world(dev) > 1)
         self._tracer = None
         self._ae_seen: dict[tuple[int, int], int] = {}
         self._ae_traces: dict[tuple[int, int], Any] = {}
@@ -456,11 +468,9 @@ class AEHalf(Module):
 
     def prepare_inputs(self, feats: torch.Tensor, attend: torch.Tensor):
         """Pure-CPU input padding & mask construction (thread-safe for background prefetch)."""
-        from ..train.mesh_dp import mesh_world
-
         B, N, F = feats.shape
         assert F == self.n_feat, (F, self.n_feat)
-        w = mesh_world(self.device)
+        w = _mesh_world(self.device)
         B_pad = B if w <= 1 or (B % w == 0) else ((B + w - 1) // w) * w
         Np = bucketed_width(N, TILE)
         feats_pad = torch.zeros(B_pad, Np, self.f_pad, dtype=torch.float32)
@@ -479,14 +489,12 @@ class AEHalf(Module):
         single-threaded CPU tilization) and runs ``ttnn.tilize`` / ``ttnn.untilize`` on device
         inside the MeshTrace (~0.14 ms across 32 chips).
         """
-        from ..train.mesh_dp import mesh_world, read_sharded
-
         feats_pad, att_f, bias_h, kmean_h, B, B_pad, N, Np = prepped
         dev = self.device
         key = (B_pad, Np)
         tracer = self._tracer
         can_trace = bool(tracer is not None and getattr(tracer, "enabled", False) and getattr(tracer, "_hole_ready", False))
-        mapper_kw = {"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=0)} if mesh_world(dev) > 1 else {}
+        mapper_kw = {"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=0)} if _mesh_world(dev) > 1 else {}
         n_head = int(self.head_b.shape[-1])
         use_rm_out = (n_head % TILE == 0)
 
@@ -510,7 +518,7 @@ class AEHalf(Module):
                 _h2d_rm(kmean_h, ttnn.float32, tr["kd"])
                 ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
                 tracer.stats["ae_replay"] = tracer.stats.get("ae_replay", 0) + 1
-                return read_sharded(tr["out"], dev).float()[:B, :N]
+                return _read_sharded(tr["out"], dev).float()[:B, :N]
 
             if tr != "eager" and self._ae_seen.get(key, 0) >= 1:
                 bufs = []
@@ -556,7 +564,7 @@ class AEHalf(Module):
                         "tid": tid, "fd": fd_buf, "ad": ad_buf, "bd": bd_buf, "kd": kd_buf, "out": out_buf,
                     }
                     ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
-                    return read_sharded(out_buf, dev).float()[:B, :N]
+                    return _read_sharded(out_buf, dev).float()[:B, :N]
                 except Exception as exc:
                     for sl in bufs:
                         try:
@@ -577,10 +585,10 @@ class AEHalf(Module):
         if use_rm_out:
             out_u = ttnn.untilize(raw_d)
             ttnn.deallocate(raw_d)
-            out = read_sharded(out_u, dev).float()[:B, :N]
+            out = _read_sharded(out_u, dev).float()[:B, :N]
             ttnn.deallocate(out_u)
         else:
-            out = read_sharded(raw_d, dev).float()[:B, :N]
+            out = _read_sharded(raw_d, dev).float()[:B, :N]
             ttnn.deallocate(raw_d)
         return out
 

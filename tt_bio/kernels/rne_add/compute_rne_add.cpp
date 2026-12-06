@@ -88,10 +88,21 @@ inline void add_rne_bf16_fused() {
         if constexpr (WRITE_F32_COPY) {
             sfpi::dst_reg[0] = s;
         }
+        constexpr std::uint32_t out_slot = WRITE_F32_COPY ? dst_tile_size_sfpi : 0;
+#ifdef ARCH_BLACKHOLE
         sfpi::vInt v = sfpi::reinterpret<sfpi::vInt>(s);
         sfpi::vInt lsb = (v >> 16) & 1;
         v = v + 0x7fff + lsb;
-        sfpi::dst_reg[WRITE_F32_COPY ? dst_tile_size_sfpi : 0] = v & static_cast<int>(0xFFFF0000);
+        sfpi::dst_reg[out_slot] = v & static_cast<int>(0xFFFF0000);
+#else
+        // Wormhole SFPU vFloat LREG layout is permuted relative to IEEE-754; round-trip
+        // through DEST so SFPLOAD(INT32)/SFPSTORE(INT32) operate on raw IEEE-754 bits.
+        sfpi::dst_reg[out_slot] = s;
+        sfpi::vInt v = sfpi::dst_reg[out_slot];
+        sfpi::vInt lsb = (v >> 16) & 1;
+        v = v + 0x7fff + lsb;
+        sfpi::dst_reg[out_slot] = v & static_cast<int>(0xFFFF0000);
+#endif
         sfpi::dst_reg++;
     }
 }

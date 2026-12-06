@@ -27,6 +27,24 @@ sfpi_inline sfpi::vFloat _gr_mad_(sfpi::vFloat a, sfpi::vFloat b, sfpi::vFloat c
     return __builtin_rvtt_sfpmad(a.get(), b.get(), c.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
 }
 
+// Store exact RNE-rounded bf16 (as zero-low-16-bit fp32) into dst_reg[SLOT].
+// Uses exact integer ties-to-even (matching rne_bf16_in_place) rather than float_to_fp16b.
+template <uint32_t SLOT>
+__attribute__((always_inline)) inline void _gr_store_rne_bf16_(sfpi::vFloat x) {
+#ifdef ARCH_BLACKHOLE
+    sfpi::vInt v = sfpi::reinterpret<sfpi::vInt>(x);
+    sfpi::vInt lsb = (v >> 16) & 1;
+    v = v + 0x7fff + lsb;
+    sfpi::dst_reg[SLOT] = v & static_cast<int>(0xFFFF0000);
+#else
+    sfpi::dst_reg[SLOT] = x;
+    sfpi::vInt v = sfpi::dst_reg[SLOT];
+    sfpi::vInt lsb = (v >> 16) & 1;
+    v = v + 0x7fff + lsb;
+    sfpi::dst_reg[SLOT] = v & static_cast<int>(0xFFFF0000);
+#endif
+}
+
 // Exact 23-bit fp32 degree-6 minimax exp(-|g|) and 1/(1 + exp(-|g|)) for 1 row.
 template <uint32_t GOFF>
 __attribute__((always_inline)) inline void _gr_exp_inv1pe_one_(sfpi::vFloat &e, sfpi::vFloat &y) {
@@ -82,8 +100,7 @@ __attribute__((always_inline)) inline void _gr_fwd_dual_rows_() {
         sfpi::vFloat xv = sfpi::dst_reg[XOFF];
         sfpi::vFloat yv = hv * s + xv;
         sfpi::dst_reg[XOFF] = yv;
-        sfpi::dst_reg[0] = sfpi::reinterpret<sfpi::vFloat>(
-            sfpi::float_to_fp16b(yv, sfpi::RoundMode::NearestEven));
+        _gr_store_rne_bf16_<0>(yv);
         sfpi::dst_reg += 1;
     }
 }
@@ -108,9 +125,10 @@ __attribute__((always_inline)) inline void _gr_fwd_gate_mul_rows_() {
         }
         sfpi::vFloat u = sfpi::vFloat(sfpi::dst_reg[HOFF]) * s;
         if constexpr (RNE_OUT) {
-            u = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(u, sfpi::RoundMode::NearestEven));
+            _gr_store_rne_bf16_<0>(u);
+        } else {
+            sfpi::dst_reg[0] = u;
         }
-        sfpi::dst_reg[0] = u;
         if constexpr (ZERO_H) {
             sfpi::dst_reg[HOFF] = sfpi::vConst0;
         }
@@ -127,11 +145,12 @@ __attribute__((always_inline)) inline void _gr_add_rows_() {
         sfpi::vFloat o0 = sfpi::vFloat(sfpi::dst_reg[0]) + sfpi::vFloat(sfpi::dst_reg[BOFF]);
         sfpi::vFloat o1 = sfpi::vFloat(sfpi::dst_reg[1]) + sfpi::vFloat(sfpi::dst_reg[BOFF + 1]);
         if constexpr (RNE_OUT) {
-            o0 = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(o0, sfpi::RoundMode::NearestEven));
-            o1 = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(o1, sfpi::RoundMode::NearestEven));
+            _gr_store_rne_bf16_<0>(o0);
+            _gr_store_rne_bf16_<1>(o1);
+        } else {
+            sfpi::dst_reg[0] = o0;
+            sfpi::dst_reg[1] = o1;
         }
-        sfpi::dst_reg[0] = o0;
-        sfpi::dst_reg[1] = o1;
         sfpi::dst_reg += 2;
     }
 }
@@ -177,24 +196,24 @@ __attribute__((always_inline)) inline void _gr_bw_rows_() {
             sfpi::vFloat hv = sfpi::dst_reg[HOFF];
             sfpi::vFloat dh = dm * s;
             sfpi::vFloat dg = (dh * hv) * om;
-            dh = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(dh, sfpi::RoundMode::NearestEven));
+            _gr_store_rne_bf16_<DHOFF>(dh);
             if constexpr (RNE_DG) {
-                dg = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(dg, sfpi::RoundMode::NearestEven));
+                _gr_store_rne_bf16_<HOFF>(dg);
+            } else {
+                sfpi::dst_reg[HOFF] = dg;
             }
-            sfpi::dst_reg[DHOFF] = dh;
-            sfpi::dst_reg[HOFF] = dg;
         } else {
             sfpi::vFloat dm = sfpi::dst_reg[DM_OFF];
             sfpi::vFloat hv = sfpi::dst_reg[HOFF];
             sfpi::vFloat gv = sfpi::dst_reg[GOFF];
             sfpi::vFloat dh = dm * gv;
             sfpi::vFloat dg = dm * hv;
-            dh = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(dh, sfpi::RoundMode::NearestEven));
+            _gr_store_rne_bf16_<DHOFF>(dh);
             if constexpr (RNE_DG) {
-                dg = sfpi::reinterpret<sfpi::vFloat>(sfpi::float_to_fp16b(dg, sfpi::RoundMode::NearestEven));
+                _gr_store_rne_bf16_<HOFF>(dg);
+            } else {
+                sfpi::dst_reg[HOFF] = dg;
             }
-            sfpi::dst_reg[DHOFF] = dh;
-            sfpi::dst_reg[HOFF] = dg;
         }
         sfpi::dst_reg += 1;
     }

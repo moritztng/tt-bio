@@ -275,7 +275,7 @@ class AdaptiveNorm(Module):
                 ttnn.deallocate(cn)
             out = None
             if _RA.RMS_ADALN_FUSED:
-                from .. import taped_ttnn as _TT
+                import sys as _sys; _TT = _sys.modules["tt_bio.taped_ttnn"]
                 prev_k = None
                 if "rms_adaln" not in ops._KERNEL_ENTRIES and "rms_adaln" in _TT.KERNELS:
                     merged = dict(ops._KERNEL_ENTRIES)
@@ -924,7 +924,7 @@ class PairUpdate(Module):
         unmasked = pair_mask is None or pair_mask_c is None
         prev_k = None
         if REBLOCK_TAPED and ops.taping():
-            from .. import taped_ttnn as _tt
+            import sys as _sys; _tt = _sys.modules["tt_bio.taped_ttnn"]
             merged = dict(ops._KERNEL_ENTRIES)
             need = False
             for kn in ("reblock_permute", "reblock_permute_back", "reblock_permute_gated"):
@@ -1303,7 +1303,7 @@ class Trunk(Module):
     def _group_biases_taped_rms(self, k, zb, mask_scaled):
         """Taped `dit_pair_bias.rms_pair_bias` for group `k`: 4.3x faster fwd/ckpt than unfused
         `rms_norm + linear + permute + slice`, with exact VJP routed to `(zb, self.bias_ws[k])`."""
-        from .. import autograd as ag, lnbw as _lnbw
+        import sys as _sys; ag = _sys.modules["tt_bio.autograd"]; from .. import lnbw as _lnbw
         g = self.bias_groups[k]
         n_out = len(g)
         zb_t = ag._wrap(zb)
@@ -1716,7 +1716,7 @@ class Trunk(Module):
                             ttnn.deallocate(z)
                 prev_k = None
                 if REBLOCK_TAPED and ops.taping():
-                    from .. import taped_ttnn as _tt
+                    import sys as _sys; _tt = _sys.modules["tt_bio.taped_ttnn"]
                     merged = dict(ops._KERNEL_ENTRIES)
                     for kn in ("reblock_permute", "reblock_permute_back", "reblock_permute_gated"):
                         if kn not in merged and kn in _tt.KERNELS:

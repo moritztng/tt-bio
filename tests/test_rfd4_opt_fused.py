@@ -155,10 +155,15 @@ def bh_device():
     import ttnn
 
     opt_fused.clear_cache()
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     yield dev
     opt_fused.clear_cache()
-    ttnn.close_device(dev)
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod._close_device_locked(dev)
 
 
 def _to_dev(arr: torch.Tensor, dev, dtype=None):

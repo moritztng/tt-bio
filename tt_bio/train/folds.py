@@ -1810,7 +1810,8 @@ class DeviceFolds:
             return {}, idle
 
         plan_key = tuple(sorted(grads.keys()))
-        plan = self._bwd_plan_cache.get(plan_key)
+        bwd_cache = getattr(self, "_bwd_plan_cache", None)
+        plan = bwd_cache.get(plan_key) if bwd_cache is not None else None
         if plan is None:
             active: set[int] = set()
             stack = list(plan_key)
@@ -1907,7 +1908,8 @@ class DeviceFolds:
             rlevels_sorted = [rlevels[rlv] for rlv in sorted(rlevels)]
 
             plan = (flevels_sorted, fused_slice_parents, fused_slice_nids, rlevels_sorted)
-            self._bwd_plan_cache[plan_key] = plan
+            if bwd_cache is not None:
+                bwd_cache[plan_key] = plan
         else:
             flevels_sorted, fused_slice_parents, fused_slice_nids, rlevels_sorted = plan
 

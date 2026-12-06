@@ -13,8 +13,14 @@ Replaces monolithic ``PairUpdate`` checkpointing under ``--grad-checkpoint pair`
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
+
+try:
+    import ttnn
+except ImportError:
+    ttnn = None  # type: ignore[assignment]
 
 # Set temporarily by SPMDMeshTracer during the single eager capture-prep pass right before the
 # first win_pair TraceScratch hole opens so head_grads / s_out_ref land at low DRAM addresses
@@ -287,8 +293,6 @@ def default_pair_plan(*, micro_bs: int, n_pu: int, n_groups: int = 8) -> PairCkp
 
 def _tensor_nbytes(v) -> int:
     """Approximate device byte size of a ``ttnn.Tensor``."""
-    import ttnn
-
     try:
         numel = 1
         for d in v.padded_shape:
@@ -326,8 +330,7 @@ def compress_tape_subgraph(
 
     Returns the number of tensors compressed.
     """
-    import ttnn
-    from .. import autograd as ag
+    ag = sys.modules["tt_bio.autograd"]
 
     if target_dtype is None:
         target_dtype = ttnn.bfloat8_b
@@ -452,7 +455,6 @@ def compress_tape_subgraph(
 
 def _fast_ln_fwd(x, weight, bias, eps: float, ckc):
     """Exact bf16 LayerNorm forward using Blackhole 12x10 C++ ``ln_fwd_fused`` when eligible."""
-    import ttnn
     from . import ln_fwd_fused as _lnf
 
     if _lnf.eligible_ln_fwd(x, weight, bias, out_dtype=x.dtype, rms=False):
@@ -489,8 +491,7 @@ def compact_trimul_tape(
 
     Falls back gracefully per component if the subgraph does not match the fused topology.
     """
-    import ttnn
-    from .. import autograd as ag
+    ag = sys.modules["tt_bio.autograd"]
     from .. import ops
     from .. import tenstorrent as T
     from .. import trimul_fused as TF
@@ -1006,8 +1007,7 @@ def compressed_pair_transition(
     - Marks ``reads=(0,)`` on the tape node so ``out_v`` (201 MB) is unpinned and freed
       immediately by the surrounding residual add.
     """
-    import ttnn
-    from .. import autograd as ag
+    ag = sys.modules["tt_bio.autograd"]
     from .. import ops
     from .. import pair_mm as _pmm
     from ..tenstorrent import CORE_GRID_MAIN, bfp8_fidelity
@@ -1228,7 +1228,7 @@ def _with_reblock_kernels(fn: Callable[[], Any]):
 
     prev_k = None
     if REBLOCK_TAPED and ops.taping():
-        from .. import taped_ttnn as _tt
+        _tt = sys.modules["tt_bio.taped_ttnn"]
         merged = dict(ops._KERNEL_ENTRIES)
         need = False
         for kn in ("reblock_permute", "reblock_permute_back", "reblock_permute_gated"):
@@ -1252,7 +1252,7 @@ def _unpin_ckpt_out(out):
     across a trunk pass at mbs=4). Any downstream op that genuinely reads ``out.value`` in
     backward will re-pin it when taped.
     """
-    from .. import autograd as ag
+    ag = sys.modules["tt_bio.autograd"]
 
     if isinstance(out, ag.Tensor):
         out.pinned = False
@@ -1266,7 +1266,7 @@ def _unpin_ckpt_out(out):
 def _ckpt_seg(fn, *args, nested: bool = False):
     """Run ``fn(*args)`` as a checkpointed segment (nested when inside an outer recompute)."""
     if nested:
-        from .. import autograd as ag
+        ag = sys.modules["tt_bio.autograd"]
         return _unpin_ckpt_out(ag.checkpoint(fn, *args, params=ag._ALL_PARAMS, _nested=True))
     from .. import ops
     return _unpin_ckpt_out(ops.checkpoint_segment(fn, *args))
@@ -1294,7 +1294,7 @@ def run_pair_update_plan(
     ``plan.tri_live`` triangle multiplications stay live on the tape, so backward frees their
     saved activations *before* earlier checkpointed sublayers recompute.
     """
-    from .. import autograd as ag
+    ag = sys.modules["tt_bio.autograd"]
     from .. import ops
     from ..tenstorrent import lever
     from . import trunk as _tr
@@ -1551,7 +1551,7 @@ def run_pass_pair_plan(
     ms_shared = None if (bias_mask is None or not plan.biases_live) else ttnn.multiply(bias_mask, trunk.head_dim ** 0.5)
     shared_mask_state: dict[str, Any] | None = None
     if plan.compact_tri and pair_mask is not None and ops.taping():
-        from .. import autograd as _ag
+        _ag = sys.modules["tt_bio.autograd"]
         from .. import trimul_fused as _TF
         if _ag.is_grad_enabled() and _TF.FUSED_MASK:
             pm_v = getattr(pair_mask, "value", pair_mask)
@@ -1588,7 +1588,7 @@ def run_pass_pair_plan(
                             ttnn.deallocate(s_cur)
                         s_cur = s_next
                     if _pu is not None:
-                        from .. import autograd as _ag
+                        _ag = sys.modules["tt_bio.autograd"]
                         if plan.split_full_groups and ops.taping() and _ag.is_grad_enabled():
                             z_next, zb_next = run_pair_update_plan(
                                 _pu, s_cur, z_in, None,
@@ -1650,7 +1650,8 @@ def run_pass_pair_plan(
                         cn=cn, bias=bias_, low=low_, carry=carry_,
                     )
                     s_next, low_ = s_next if carry_ else (s_next, None)
-                    ttnn.deallocate(bias_)
+                    if bias_ is not None:
+                        ttnn.deallocate(bias_)
                     ttnn.deallocate(s)
                     s = s_next
 

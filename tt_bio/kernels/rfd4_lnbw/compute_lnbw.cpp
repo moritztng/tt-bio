@@ -376,7 +376,32 @@ void kernel_main() {
                 cb_pop_front(cb_acc_gn, Wt);
                 if constexpr (DO_BETA) {
                     cb_wait_front(cb_acc_b, Wt);
-                    stage<ADD>(cb_acc_b, cb_g, cb_acc_b);
+                    pack_reconfig_data_format(cb_acc_b);
+                    cb_reserve_back(cb_acc_b, Wt);
+                    for (uint32_t i = 0; i < Wt; i += CH2) {
+                        tile_regs_acquire();
+                        reconfig_data_format_srca(cb_acc_b);
+                        copy_tile_to_dst_init_short(cb_acc_b);
+                        for (uint32_t k = 0; k < CH2; ++k) {
+                            copy_tile(cb_acc_b, i + k, k);
+                        }
+                        reconfig_data_format_srca(cb_g);
+                        copy_tile_to_dst_init_short(cb_g);
+                        for (uint32_t k = 0; k < CH2; ++k) {
+                            copy_tile(cb_g, i + k, CH2 + k);
+                        }
+                        add_binary_tile_init();
+                        for (uint32_t k = 0; k < CH2; ++k) {
+                            add_binary_tile(k, CH2 + k, k);
+                        }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t k = 0; k < CH2; ++k) {
+                            pack_tile(k, cb_acc_b);
+                        }
+                        tile_regs_release();
+                    }
+                    cb_push_back(cb_acc_b, Wt);
                     cb_pop_front(cb_acc_b, Wt);
                 }
             }
@@ -501,8 +526,11 @@ void kernel_main() {
         cb_pop_front(cb_tmp, Wt);
         if constexpr (DO_BETA) {
             cb_wait_front(cb_acc_b, Wt);
-            col_sum(cb_acc_b, cb_wo_gn);
+            stage<COPY>(cb_acc_b, cb_acc_b, cb_tmp);
             cb_pop_front(cb_acc_b, Wt);
+            cb_wait_front(cb_tmp, Wt);
+            col_sum(cb_tmp, cb_wo_gn);
+            cb_pop_front(cb_tmp, Wt);
         }
         if constexpr (IN_KERNEL_RED) {
             if (core < N_RED_CORES) {

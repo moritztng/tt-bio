@@ -105,6 +105,8 @@ ALLOWED = {
     # Training driver CLI: defers `import ttnn` so CPU-only callers can import `DEVICE_PARAM_KEYS`
     # without loading ttnn; all taped device work lives in `tt_bio/rfd4/autoencoder.py` (module scope).
     "train/rfd4_ae_run.py",
+    # Fused optimizer kernels run outside any autograd tape; defers `import ttnn` so CPU tests import cleanly.
+    "rfd4/opt_fused.py",
 }
 
 

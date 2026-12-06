@@ -129,6 +129,10 @@ def _parity(out_t: torch.Tensor, ref_f64: torch.Tensor):
 
 @pytest.mark.skipif(os.environ.get("TT_BIO_TEST_DEVICE") != "1", reason="set TT_BIO_TEST_DEVICE=1 for device parity")
 def test_device_trimul_bmm_fused_parity():
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         ckc_h4 = ttnn.init_device_compute_kernel_config(
@@ -290,4 +294,5 @@ def test_device_trimul_bmm_fused_parity():
             for t in (a_bf16, b_bf16, dc_bf16, a_bfp8, b_bfp8, dc_bfp8):
                 ttnn.deallocate(t)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)

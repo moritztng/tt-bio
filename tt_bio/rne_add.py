@@ -541,8 +541,9 @@ def _residual_dual_raw_eligible(x, u) -> bool:
 
 
 def _residual_dual_taped(x, u):
-    from . import autograd as ag
-    from . import taped_ttnn as tt
+    import sys as _sys
+    ag = _sys.modules["tt_bio.autograd"]
+    tt = _sys.modules["tt_bio.taped_ttnn"]
 
     tx, tu = tt._wrap(x), tt._wrap(u)
     xv, uv = tx.value, tu.value

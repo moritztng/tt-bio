@@ -406,7 +406,7 @@ def swiglu_packed(xg):
             return swiglu_fwd_packed(xg)
         return _unfused_packed(xg)
 
-    from .. import autograd as ag
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
     xg_t = ag._wrap(xg)
     xg_v = xg_t.value
     if not eligible_fwd_packed(xg_v):
@@ -458,7 +458,7 @@ def swiglu_split(a, g):
         ttnn.deallocate(sg)
         return out
 
-    from .. import autograd as ag
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
     a_t, g_t = ag._wrap(a), ag._wrap(g)
     av, gv = a_t.value, g_t.value
     if not eligible_fwd_split(av, gv):

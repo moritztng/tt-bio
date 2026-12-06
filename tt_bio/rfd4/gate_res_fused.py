@@ -503,8 +503,9 @@ def gate_res_bw(g_y, h, g, *, g_lo=None, mask=None, use_sigmoid: bool = True, wr
 
 def _gate_res_taped(x, h, g, *, mask=None, use_sigmoid: bool = True, res_dtype=None, low_dtype=None):
     """Taped wrapper for `gate_res_fwd` / `gate_res_bw` (lazy autograd import, zero inference coupling)."""
-    from .. import autograd as ag
-    from .. import taped_ttnn as tt
+    import sys as _sys
+    ag = _sys.modules["tt_bio.autograd"]
+    tt = _sys.modules["tt_bio.taped_ttnn"]
 
     tx = tt._wrap(x) if x is not None else None
     th = tt._wrap(h)
@@ -630,7 +631,7 @@ def _gate_res_taped(x, h, g, *, mask=None, use_sigmoid: bool = True, res_dtype=N
 
 def _fallback_gate_bw(d, th, tg, tm, use_sigmoid: bool) -> None:
     """Composed fallback for backward if `gate_res_bw` ever declines."""
-    from .. import taped_ttnn as tt
+    import sys as _sys; tt = _sys.modules["tt_bio.taped_ttnn"]
 
     dm = ttnn.multiply(d, tm.value) if tm is not None else d
     gv, hv = tg.value, th.value
@@ -664,7 +665,7 @@ def gate_res(x, h, g, *, mask=None, use_sigmoid: bool = True, res_dtype=None, lo
     if _ops.taping():
         if not _ops.recording():
             # Grad-off forward under open tape (e.g. `recycle_region`): unwrap and run raw.
-            from .. import autograd as ag
+            import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
             args, kw = _ops.grad_hook().raw((x, h, g, mask), {})
             xv, hv, gv, mv = args
             if xv is not None and res_dtype is not None and xv.dtype != res_dtype:

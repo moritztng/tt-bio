@@ -105,12 +105,15 @@ def _make_fake_ttnn():
         return _FakeTensor(torch.zeros(tuple(shape), dtype=_td(dtype)), dtype=dtype, device=device)
 
     def _bin(fn):
-        def _op(a, b):
+        def _op(a, b, output_tensor=None):
             av = a._data if isinstance(a, _FakeTensor) else a
             bv = b._data if isinstance(b, _FakeTensor) else b
             ref = a if isinstance(a, _FakeTensor) else b
-            return _FakeTensor(fn(av.float(), bv.float() if torch.is_tensor(bv) else bv).to(_td(ref.dtype)),
-                               dtype=ref.dtype, device=ref._device)
+            res = fn(av.float(), bv.float() if torch.is_tensor(bv) else bv).to(_td(ref.dtype))
+            if output_tensor is not None:
+                output_tensor._data.copy_(res)
+                return output_tensor
+            return _FakeTensor(res, dtype=ref.dtype, device=ref._device)
         return _op
 
     def matmul(a, b, transpose_a=False, transpose_b=False, dtype=None, compute_kernel_config=None):
@@ -163,6 +166,8 @@ def _make_fake_ttnn():
     m.subtract = _bin(lambda a, b: a - b)
     m.multiply = _bin(lambda a, b: a * b)
     m.divide = _bin(lambda a, b: a / b)
+    m.sum = lambda x, dim=None, keepdim=False, **kw: _FakeTensor(
+        x._data.float().sum(dim=dim, keepdim=keepdim).to(_td(x.dtype)), dtype=x.dtype, device=x._device)
     m.square = lambda x: _FakeTensor((x._data.float() ** 2).to(_td(x.dtype)), dtype=x.dtype, device=x._device)
     m.sqrt = lambda x: _FakeTensor(torch.sqrt(x._data.float()).to(_td(x.dtype)), dtype=x.dtype, device=x._device)
     m.clamp = lambda x, min=None, max=None: _FakeTensor(
@@ -691,7 +696,9 @@ def test_exact_fp32_norm_adaln_on_card(monkeypatch):
     # so any regression back to raw fp32 permute or unrefined rsqrt fails this gate.
     def approx_rsqrt(s, fast_and_approximate_mode=True):
         exact = torch.rsqrt(s._data.float())
-        return _FakeTensor((exact * (1.0 + 2e-4)).to(torch.float32), dtype=fake.float32, device=s._device)
+        if fast_and_approximate_mode:
+            exact = exact * (1.0 + 2e-4)
+        return _FakeTensor(exact.to(torch.float32), dtype=fake.float32, device=s._device)
 
     orig_permute = fake.permute
 
@@ -702,6 +709,8 @@ def test_exact_fp32_norm_adaln_on_card(monkeypatch):
             out._data = out._data.to(torch.bfloat16).to(torch.float32)
         return out
 
+    import tt_bio.autograd as ag_mod
+    monkeypatch.setattr(ag_mod, "ttnn", fake)
     monkeypatch.setattr(fake, "rsqrt", approx_rsqrt)
     monkeypatch.setattr(fake, "permute", bh_permute)
 

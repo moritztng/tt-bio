@@ -128,7 +128,7 @@ def _tile_count(t) -> int:
 def _is_interleaved_tile(t, expected_dtype) -> bool:
     import ttnn
 
-    if t is None or t.dtype != expected_dtype or t.layout != ttnn.TILE_LAYOUT:
+    if t is None or getattr(t, "dtype", None) != expected_dtype or getattr(t, "layout", None) != ttnn.TILE_LAYOUT:
         return False
     mc_fn = getattr(t, "memory_config", None)
     tml = getattr(ttnn, "TensorMemoryLayout", None)

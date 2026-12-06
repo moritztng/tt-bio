@@ -251,6 +251,10 @@ def test_device_trimul_fused_parity():
         af, bf = af - af.mean(), bf - bf.mean()
         return float((af * bf).sum() / (af.norm() * bf.norm() + 1e-12))
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         T.get_device = lambda: dev
@@ -373,7 +377,8 @@ def test_device_trimul_fused_parity():
         TF.FUSED_GOUT = True
         TF.FUSED_BACK_LN = True
         TF.FUSED_MASK = True
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)
 
 
 @pytest.mark.skipif(os.environ.get("TT_BIO_TEST_DEVICE") != "1", reason="set TT_BIO_TEST_DEVICE=1 for device parity")
@@ -387,6 +392,10 @@ def test_device_trimul_v3_kernels_fp64_parity_and_dram_leak():
         af, bf = af - af.mean(), bf - bf.mean()
         return float((af * bf).sum() / (af.norm() * bf.norm() + 1e-12))
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         def dram_per_bank() -> int:
@@ -576,4 +585,5 @@ def test_device_trimul_v3_kernels_fp64_parity_and_dram_leak():
             for t in (p_d, xw_d, slab_d, dy_d, da_d, mk_d, xb_d, gam_d, bet_d):
                 ttnn.deallocate(t)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)

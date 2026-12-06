@@ -583,6 +583,7 @@ def _build_bwd_stage2(
         ("DO_PJ", "1" if do_pj else "0"),
         ("PI_BF16", "1" if (do_pi and pi_dtype == bf16) else "0"),
         ("PJ_BF16", "1" if (do_pj and pj_dtype == bf16) else "0"),
+        ("MAX_ARG_LEN", str(max_arg_len)),
     ]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
@@ -730,7 +731,7 @@ def pair_opm_bwd_raw(
                 pj.shape, pj.dtype, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG
             )
         k2 = (
-            _dev_key(dev), B, N, C,
+            _dev_key(dev), B, N, C, tuple(e1["batch_ranges"]),
             need_pi, pi.dtype if need_pi else None,
             need_pj, pj.dtype if need_pj else None,
         )
@@ -783,8 +784,9 @@ def pair_opm_residual(z, pi, pj, *, mode: str = "hadamard"):
             return None
         return pair_opm_fwd_raw(z, pi, pj, mode=mode)
 
-    from .. import autograd as ag
-    from .. import taped_ttnn as tt
+    import sys as _sys
+    ag = _sys.modules["tt_bio.autograd"]
+    tt = _sys.modules["tt_bio.taped_ttnn"]
 
     tz, tpi, tpj = tt._wrap(z), tt._wrap(pi), tt._wrap(pj)
     zv, piv, pjv = tz.value, tpi.value, tpj.value

@@ -136,13 +136,13 @@ def config(x, w, transpose_b: bool = False, compute_kernel_config=None):
     dts = (x.dtype, w.dtype)
     if (not set(dts) <= {ttnn.bfloat16, ttnn.bfloat8_b} or len(w.shape) != 2
             or x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
-            or x.is_sharded() or w.is_sharded()):
+            or getattr(x, "is_sharded", lambda: False)() or getattr(w, "is_sharded", lambda: False)()):
         return None
     bf16 = dts == (ttnn.bfloat16, ttnn.bfloat16)
     from .tenstorrent import COMPUTE_GRID_MAIN, _mm_core_coord, lever
     has_tr = lever("pair_mm_tr")
     tr = _BLOCK_TR["bf16" if bf16 else "b8"] if has_tr else {}
-    table = {**_BLOCK, **tr}
+    table = {**_BLOCK, **tr} if bf16 else tr
     shape = [int(d) for d in x.shape]      # ttnn.Shape does not support slicing
     K, N = (int(w.shape[1]), int(w.shape[0])) if transpose_b else (int(w.shape[0]), int(w.shape[1]))
     if shape[-1] != K:
@@ -229,7 +229,7 @@ def or_linear(linear, x, w, bias=None, *, activation=None, compute_kernel_config
     ok_kw = set(kw) <= {"memory_config", "program_config"}
     if ok_kw and "program_config" in kw:
         pc = kw["program_config"]
-        ok_kw = pc is None or getattr(pc, "fused_activation", None) is None
+        ok_kw = pc is None or (hasattr(pc, "fused_activation") and pc.fused_activation is None)
     if ok_kw and armed():
         out = matmul(x, w, bias, compute_kernel_config, dtype,
                      memory_config=kw.get("memory_config"), activation=activation)
@@ -434,15 +434,19 @@ def wres_matmul(x, w, compute_kernel_config=None, dtype=None, transpose_b: bool 
         return None
     if (x.dtype != ttnn.bfloat16 or w.dtype != ttnn.bfloat16 or dtype not in (None, ttnn.bfloat16)
             or x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
-            or len(w.shape) != 2 or x.is_sharded() or w.is_sharded()):
+            or len(w.shape) != 2
+            or getattr(x, "is_sharded", lambda: False)() or getattr(w, "is_sharded", lambda: False)()):
         return None
     if memory_config is not None and memory_config.buffer_type != ttnn.BufferType.DRAM:
         return None
-    fid = (getattr(compute_kernel_config, "math_fidelity", None)
-           if compute_kernel_config is not None else ttnn.MathFidelity.HiFi4)
-    if fid not in (ttnn.MathFidelity.HiFi4, ttnn.MathFidelity.HiFi2):
+    mf = getattr(ttnn, "MathFidelity", None)
+    if mf is None:
         return None
-    is_h2 = (fid == ttnn.MathFidelity.HiFi2)
+    fid = (getattr(compute_kernel_config, "math_fidelity", None)
+           if compute_kernel_config is not None else mf.HiFi4)
+    if fid not in (mf.HiFi4, mf.HiFi2):
+        return None
+    is_h2 = (fid == mf.HiFi2)
     shape = [int(d) for d in x.shape]
     if len(shape) < 2 or shape[-2] % 32 != 0:
         return None
