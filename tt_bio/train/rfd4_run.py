@@ -3235,39 +3235,56 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _used_live_proc = False
                 if live_proc_pf is not None and use_dev_prep and use_dev_win and a.k == 1:
                     _used_live_proc = True
-                    _t_gr = time.time()
-                    pref, _live_stacked_bw, _live_mask_cand, _live_item_meta, K, prepped_step = live_proc_pf.get(step)
-                    _pf_get_raw_s = time.time() - _t_gr
-                    _depth_lp = max(1, int(getattr(live_proc_pf, "prefetch_depth", 2)))
-                    for s_next in range(step + 1, min(step + 1 + _depth_lp, n_total_micro)):
-                        live_proc_pf.submit(s_next)
-                    rank_bts = [
-                        _slice_stacked_dict(_live_stacked_bw, r * K, (r + 1) * K, world * K)
-                        for r in range(world)
-                    ]
-                    rank_items = [
-                        (m[0], rank_bts[r], m[1], m[2], m[3])
-                        for r, m in enumerate(_live_item_meta)
-                    ]
-                    if use_dev_ae and use_partial_bg and prepped_step is not None:
-                        _t_fn = time.time()
-                        xt_ll_all, _ae_encode_s = live_bridge.finish_many_inplace(
-                            prepped_step, rank_bts, world=world, mbs=mbs,
-                        )
-                        _pf_finish_s = time.time() - _t_fn
-                        _t_pt = time.time()
-                        if (
-                            pref is not None
-                            and xt_ll_all is not None
-                            and spmd_prefetcher.factory_split.ir.can_patch_local_latents()
-                        ):
-                            spmd_prefetcher.factory_split.ir.patch_local_latents_into(
-                                pref.ir_static, xt_ll_all, _live_mask_cand,
+                    def _fetch_and_encode_live(target_step: int):
+                        _t_gr0 = time.time()
+                        _pref, _st_bw, _mask_c, _imeta, _K, _prepped = live_proc_pf.get(target_step)
+                        _gr_s = time.time() - _t_gr0
+                        _dlp = max(1, int(getattr(live_proc_pf, "prefetch_depth", 2)))
+                        for _sn in range(target_step + 1, min(target_step + 1 + _dlp, n_total_micro)):
+                            live_proc_pf.submit(_sn)
+                        _rbts = [
+                            _slice_stacked_dict(_st_bw, r * _K, (r + 1) * _K, world * _K)
+                            for r in range(world)
+                        ]
+                        _ritems = [
+                            (m[0], _rbts[r], m[1], m[2], m[3])
+                            for r, m in enumerate(_imeta)
+                        ]
+                        _fn_s = 0.0
+                        _pt_s = 0.0
+                        _ptd = 0
+                        _ae_s = 0.0
+                        if use_dev_ae and use_partial_bg and _prepped is not None:
+                            _t_fn0 = time.time()
+                            _xt_ll, _ae_s = live_bridge.finish_many_inplace(
+                                _prepped, _rbts, world=world, mbs=mbs,
                             )
-                            _pf_patched = 1
-                        elif spmd_prefetcher is not None:
-                            pref = spmd_prefetcher._compute(step, rank_bts)
-                        _pf_patch_s = time.time() - _t_pt
+                            _fn_s = time.time() - _t_fn0
+                            _t_pt0 = time.time()
+                            if (
+                                _pref is not None
+                                and _xt_ll is not None
+                                and spmd_prefetcher.factory_split.ir.can_patch_local_latents()
+                            ):
+                                spmd_prefetcher.factory_split.ir.patch_local_latents_into(
+                                    _pref.ir_static, _xt_ll, _mask_c,
+                                )
+                                _ptd = 1
+                            elif spmd_prefetcher is not None:
+                                _pref = spmd_prefetcher._compute(target_step, _rbts)
+                            _pt_s = time.time() - _t_pt0
+                        return (_pref, _st_bw, _mask_c, _imeta, _K, _rbts, _ritems, _gr_s, _fn_s, _pt_s, _ptd, _ae_s)
+
+                    _pre_encode_live_fn[0] = _fetch_and_encode_live
+                    if _pre_encoded_live[0] is not None and _pre_encoded_live[0][0] == step:
+                        (pref, _live_stacked_bw, _live_mask_cand, _live_item_meta, K,
+                         rank_bts, rank_items, _pf_get_raw_s, _pf_finish_s, _pf_patch_s,
+                         _pf_patched, _ae_encode_s) = _pre_encoded_live[0][1]
+                        _pre_encoded_live[0] = None
+                    else:
+                        (pref, _live_stacked_bw, _live_mask_cand, _live_item_meta, K,
+                         rank_bts, rank_items, _pf_get_raw_s, _pf_finish_s, _pf_patch_s,
+                         _pf_patched, _ae_encode_s) = _fetch_and_encode_live(step)
                 elif use_dev_ae:
                     if use_partial_bg:
                         _t_gr = time.time()
@@ -4450,6 +4467,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     spmd_prefetcher = None
     proc_pf = None
     live_proc_pf = None
+    _pre_encoded_live: list = [None]
+    _pre_encode_live_fn: list = [None]
     traced_grad_accum = None
     _static_mb_handoff = [None]
     if a.resident:
@@ -5403,6 +5422,19 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         "skipped_nan": True,
                     }
                 elif spmd_opt is not None:
+                    _next_mstep = (step + 1) * a.serial_accum
+                    _on_xh_idle = None
+                    if (
+                        live_proc_pf is not None
+                        and _pre_encode_live_fn[0] is not None
+                        and _next_mstep < (a.steps * a.serial_accum)
+                        and host_ring is not None and host_ring.world > 1
+                        and spmd_tracer is not None and spmd_tracer.stats.get("ae_replay", 0) > 0
+                        and env_flag("TT_BIO_XHOST_OVERLAP_AE", True)
+                    ):
+                        _fn_ov = _pre_encode_live_fn[0]
+                        def _on_xh_idle(_ms=_next_mstep, _fn=_fn_ov):
+                            _pre_encoded_live[0] = (_ms, _fn(_ms))
                     opt_info = spmd_opt.step(
                         dev_grads, free_grads=True,
                         skip_reduce_for_broken_arm=a.break_spmd_reduce,
@@ -5412,6 +5444,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         tracer=spmd_tracer,
                         host_ring=host_ring,
                         ring_dtype=a.ring_dtype,
+                        on_xhost_idle=_on_xh_idle,
                     )
                     if "xhost_sync_s" in opt_info:
                         xhost_sync_s = float(opt_info["xhost_sync_s"])

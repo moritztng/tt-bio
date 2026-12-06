@@ -1862,19 +1862,28 @@ class SPMDZero1Step:
 
         if prep["nr_rm"] is not None:
             if prep["nr_sharded"]:
-                _rem_alloc = (
-                    (lambda shp, dt: host_ring.alloc_shared_tensor(("spmd_rem_nr",), shp, dt))
-                    if hasattr(host_ring, "alloc_shared_tensor") else None
-                )
-                nr_tensor = finish_sharded_rm(
-                    prep["nr_rm"],
-                    self.device,
-                    as_bf16=False,
-                    out_buf=getattr(self, "_xh_rem_nr_buf", None),
-                    alloc_buf=_rem_alloc,
-                    dealloc_rm=True,
-                )
-                self._xh_rem_nr_buf = nr_tensor
+                _rem_ht = getattr(self, "_xh_rem_nr_ht", None)
+                _rem_buf = getattr(self, "_xh_rem_nr_buf", None)
+                if _rem_ht is not None and _rem_buf is not None:
+                    ttnn.copy_device_to_host_tensor(prep["nr_rm"], _rem_ht)
+                    ttnn.deallocate(prep["nr_rm"])
+                    nr_tensor = _rem_buf
+                else:
+                    from .mesh_dp import wrap_host_sharded_rm
+                    _rem_alloc = (
+                        (lambda shp, dt: host_ring.alloc_shared_tensor(("spmd_rem_nr",), shp, dt))
+                        if hasattr(host_ring, "alloc_shared_tensor") else None
+                    )
+                    nr_tensor = finish_sharded_rm(
+                        prep["nr_rm"],
+                        self.device,
+                        as_bf16=False,
+                        out_buf=_rem_buf,
+                        alloc_buf=_rem_alloc,
+                        dealloc_rm=True,
+                    )
+                    self._xh_rem_nr_buf = nr_tensor
+                    self._xh_rem_nr_ht = wrap_host_sharded_rm(nr_tensor, self.device, as_bf16=False)
                 prep["nr_rm"] = None
             else:
                 nr_tensor = read_rep0(prep["nr_rm"], self.device).detach().to(torch.float32).contiguous()
@@ -3046,6 +3055,7 @@ class SPMDZero1Step:
         host_ring=None,
         ring_dtype: str = "fp32",
         skip_nonfinite: bool = True,
+        on_xhost_idle=None,
     ) -> dict:
         """Run one synchronized SPMD optimizer step on ``MeshDevice``."""
         import time as _time
@@ -3152,6 +3162,8 @@ class SPMDZero1Step:
                 _ring_red0 = float(getattr(host_ring, "reduce_s", 0.0))
                 if not hasattr(self, "_xh_wg_bufs"):
                     self._xh_wg_bufs = {}
+                if not hasattr(self, "_xh_wg_ht"):
+                    self._xh_wg_ht = {}
                 _xh_wg_cache = getattr(self, "_xh_width_groups_by_dt", None)
                 if _xh_wg_cache is None:
                     _xh_wg_cache = {}
@@ -3232,7 +3244,44 @@ class SPMDZero1Step:
                     _fast_wg_ok = (not _xh_items) or (_cur_rm is not None)
 
                 if _fast_wg_ok:
+                    from .mesh_dp import wrap_host_sharded_rm as _wrap_host_sharded_rm
                     for _wi, _wg in enumerate(_xh_items):
+                        _bkey = ("uch" if _use_uch else "wg", _wi, as_bf16)
+                        _ht = self._xh_wg_ht.get(_bkey)
+                        _t_cached = self._xh_wg_bufs.get(_bkey)
+                        if _ht is not None and _t_cached is not None:
+                            _td0 = _time.perf_counter()
+                            try:
+                                ttnn.copy_device_to_host_tensor(_cur_rm, _ht)
+                            finally:
+                                ttnn.deallocate(_cur_rm)
+                            _cur_rm = None
+                            _t_cpu = _t_cached
+                            _d2h_muon_s += _time.perf_counter() - _td0
+                            _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
+                            if isinstance(host_ring, AsyncRingReducer):
+                                if as_bf16:
+                                    host_ring.submit_bf16(f"spmd_wg:{_wi}", _t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                                else:
+                                    host_ring.submit(f"spmd_wg:{_wi}", _t_cpu.numpy(), in_place=True)
+                            else:
+                                if as_bf16:
+                                    host_ring.allreduce_sum_bf16(_t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                                else:
+                                    host_ring.allreduce_sum(_t_cpu.numpy(), in_place=True)
+                            _wg_pending.append((_wg, _t_cpu))
+                            _nxt_rm = _enqueue_wg(_xh_items[_wi + 1]) if (_wi + 1) < len(_xh_items) else None
+                            if (_wi + 1) < len(_xh_items) and _nxt_rm is None:
+                                _fast_wg_ok = False
+                                _use_uch = False
+                                for _pwi in range(len(_wg_pending)):
+                                    if isinstance(host_ring, AsyncRingReducer):
+                                        host_ring.wait(f"spmd_wg:{_pwi}")
+                                _wg_pending.clear()
+                                break
+                            _cur_rm = _nxt_rm
+                            continue
+
                         _td0 = _time.perf_counter()
                         try:
                             _host_t = _cur_rm.cpu() if hasattr(_cur_rm, "cpu") else _cur_rm
@@ -3251,7 +3300,6 @@ class SPMDZero1Step:
                             _wg_pending.clear()
                             break
                         _td2 = _time.perf_counter()
-                        _bkey = ("uch" if _use_uch else "wg", _wi, as_bf16)
                         _wg_alloc = (
                             (lambda shp, dt, _k=_bkey: host_ring.alloc_shared_tensor(_k, shp, dt))
                             if hasattr(host_ring, "alloc_shared_tensor") else None
@@ -3262,6 +3310,9 @@ class SPMDZero1Step:
                             alloc_buf=_wg_alloc,
                         )
                         self._xh_wg_bufs[_bkey] = _t_cpu
+                        _wrapped_ht = _wrap_host_sharded_rm(_t_cpu, self.device, as_bf16=as_bf16)
+                        if _wrapped_ht is not None:
+                            self._xh_wg_ht[_bkey] = _wrapped_ht
                         _d2h_muon_s += (_td1 - _td0) + (_time.perf_counter() - _td2)
                         _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
                         if isinstance(host_ring, AsyncRingReducer):
@@ -3334,6 +3385,14 @@ class SPMDZero1Step:
                     _rem_bytes = int(_rem_state["n_bytes"])
                     _n_rem_packed = int(_rem_state["n_packed"])
 
+                # Run optional idle-device callback (e.g. frozen DeviceAE encode for step t+1)
+                # while SubprocessRingReducer completes 100GbE TCP reductions on its own OS process.
+                _idle_cb_s = 0.0
+                if on_xhost_idle is not None and _wg_pending and isinstance(host_ring, AsyncRingReducer):
+                    _tidle0 = _time.perf_counter()
+                    on_xhost_idle()
+                    _idle_cb_s = _time.perf_counter() - _tidle0
+
                 # Pipeline TCP wait -> H2D -> AG_axis1 per sub-group so H2D + AG_axis1 of group i
                 # overlaps TCP transfer of groups i+1..K-1.
                 _wait_sh_s = 0.0
@@ -3385,6 +3444,7 @@ class SPMDZero1Step:
                     xhost_phase["ag1_muon_s"] = round(_ag1_sh_s, 5)
                     xhost_phase["wait_rem_s"] = round(_wait_rem_s, 5)
                     xhost_phase["h2d_rem_s"] = round(_h2d_rem_s, 5)
+                    xhost_phase["idle_cb_s"] = round(_idle_cb_s, 5)
                     xhost_phase["final_sync_s"] = round(_t_p5 - _t_p4, 5)
                     xhost_phase["ring_reduce_s"] = round(float(getattr(host_ring, "reduce_s", 0.0)) - _ring_red0, 5)
                     xhost_phase["n_wg"] = len(_wg_pending)

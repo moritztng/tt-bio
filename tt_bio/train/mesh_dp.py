@@ -381,6 +381,28 @@ def copy_host_sharded_rm(host_t, device, *, as_bf16: bool = False, out_buf=None,
     return t.contiguous()
 
 
+def wrap_host_sharded_rm(buf, device, *, as_bf16: bool = False):
+    """Wrap a preallocated contiguous host tensor as a zero-copy sharded ROW_MAJOR ``ttnn.Tensor``.
+
+    Used with ``ttnn.copy_device_to_host_tensor(dev_rm, host_ht)`` for direct zero-copy PCIe DMA
+    from all mesh chips straight into a persistent (or POSIX SHM) buffer (~60 GB/s, zero page
+    faults, zero ``copy_host_sharded_rm`` double-copy). Returns ``None`` when unavailable.
+    """
+    import ttnn
+
+    if mesh_world(device) <= 1 or not hasattr(ttnn, "copy_device_to_host_tensor"):
+        return None
+    try:
+        return ttnn.from_torch(
+            buf,
+            dtype=(ttnn.bfloat16 if as_bf16 else ttnn.float32),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0),
+        )
+    except Exception:
+        return None
+
+
 def finish_sharded_rm(
     rm_tensor,
     device=None,
