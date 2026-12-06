@@ -604,8 +604,8 @@ class SPMDZero1Step:
             **self._ag_kw,
         )
 
-    def _all_reduce_2d_fast(self, tensor, *, scale: float = 1.0):
-        """Fast 2D all-reduce (AX1 -> AX0 RS + optional fused scale + AX0 -> AX1 AG) on ``[1, 1, R, C]`` fp32 TILE."""
+    def _reduce_scatter_2d_fast(self, tensor, *, scale: float = 1.0):
+        """Fast 2D reduce-scatter (AX1 -> AX0 RS + optional fused scale) on ``[1, 1, R, C]`` fp32 TILE."""
         import ttnn
 
         rm, cm = self.mshape
@@ -624,11 +624,23 @@ class SPMDZero1Step:
             cur = nxt
         elif cm <= 1 and scale != 1.0:
             cur = ttnn.multiply(cur, scale)
-        if rm > 1:
-            cur = self._ag_axis_fast(cur, 0, deallocate_input=(cur is not tensor))
-        if cm > 1:
-            cur = self._ag_axis_fast(cur, 1, deallocate_input=(cur is not tensor))
         return cur
+
+    def _all_gather_2d_fast(self, tensor, *, deallocate_input: bool = True, axis1_first: bool = False):
+        """Fast 2D all-gather on ``[1, 1, R_sh, C]`` fp32 TILE -> ``[1, 1, R, C]`` replicated."""
+        rm, cm = self.mshape
+        cur = tensor
+        axes = (1, 0) if axis1_first else (0, 1)
+        for ax in axes:
+            dim_sz = cm if ax == 1 else rm
+            if dim_sz > 1:
+                cur = self._ag_axis_fast(cur, ax, deallocate_input=(deallocate_input or cur is not tensor))
+        return cur
+
+    def _all_reduce_2d_fast(self, tensor, *, scale: float = 1.0):
+        """Fast 2D all-reduce (AX1 -> AX0 RS + optional fused scale + AX0 -> AX1 AG) on ``[1, 1, R, C]`` fp32 TILE."""
+        cur = self._reduce_scatter_2d_fast(tensor, scale=scale)
+        return self._all_gather_2d_fast(cur, deallocate_input=(cur is not tensor), axis1_first=False)
 
     def _get_unified_muon_meta(self) -> Optional[dict]:
         """Build cached layout metadata for unified single-buffer ``AX1 -> AX0`` sharded Muon CCL.
@@ -1446,6 +1458,8 @@ class SPMDZero1Step:
 
         nr_rm = None
         nr_shape = None
+        nr_sharded = False
+        nr_sh_shape = None
         if nr_tile > 0:
             nr_pad_tiles = ((nr_tile + row_q_tiles - 1) // row_q_tiles) * row_q_tiles
             nr_rows = (nr_pad_tiles // c_tiles) * TILE
@@ -1463,15 +1477,28 @@ class SPMDZero1Step:
             if nr_pad_tiles > nr_tile:
                 nr_entries.append((None, nr_tile, nr_pad_tiles - nr_tile))
             gather_pack_tiles_f32(nr_entries, nr_packed)
-            nr_red = self._all_reduce_2d_fast(nr_packed, scale=self.reducer.scale)
-            ttnn.deallocate(nr_packed)
-            nr_rm = ttnn.to_layout(nr_red, ttnn.ROW_MAJOR_LAYOUT)
-            ttnn.deallocate(nr_red)
+            if self.world > 1:
+                # Keep 1/world shard per chip (RS only, skipping pre-D2H AG) so D2H + H2D transfer
+                # 1x bytes in parallel across all chips instead of 1-chip read_rep0 + 32x put_replicated.
+                nr_rs = self._reduce_scatter_2d_fast(nr_packed, scale=self.reducer.scale)
+                ttnn.deallocate(nr_packed)
+                nr_rm, owns_rm = prepare_sharded_rm(nr_rs, as_bf16=False)
+                if owns_rm:
+                    ttnn.deallocate(nr_rs)
+                nr_sharded = True
+                nr_sh_shape = (self.world, 1, nr_rows // self.world, cols)
+            else:
+                nr_red = self._all_reduce_2d_fast(nr_packed, scale=self.reducer.scale)
+                ttnn.deallocate(nr_packed)
+                nr_rm = ttnn.to_layout(nr_red, ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.deallocate(nr_red)
 
         rep_rm = None
         rep_shape = None
+        rep_sharded = False
         if rep_tile > 0:
-            rep_pad_tiles = ((rep_tile + c_tiles - 1) // c_tiles) * c_tiles
+            rep_q_tiles = row_q_tiles if self.world > 1 else c_tiles
+            rep_pad_tiles = ((rep_tile + rep_q_tiles - 1) // rep_q_tiles) * rep_q_tiles
             rep_rows = (rep_pad_tiles // c_tiles) * TILE
             rep_shape = (1, 1, rep_rows, cols)
             rep_packed = ttnn.allocate_tensor_on_device(
@@ -1491,63 +1518,90 @@ class SPMDZero1Step:
             gather_pack_tiles_f32(rep_entries, rep_packed)
             rep_rm = ttnn.to_layout(rep_packed, ttnn.ROW_MAJOR_LAYOUT)
             ttnn.deallocate(rep_packed)
+            rep_sharded = self.world > 1
 
         return {
             "muon_plan": muon_plan,
             "adam_plan": adam_plan,
             "nr_rm": nr_rm,
             "nr_shape": nr_shape,
+            "nr_sharded": nr_sharded,
+            "nr_sh_shape": nr_sh_shape,
             "rep_rm": rep_rm,
             "rep_shape": rep_shape,
+            "rep_sharded": rep_sharded,
         }
 
     def _reduce_remaining_single_buffer_xhost_submit(self, prep: dict, host_ring) -> dict:
-        """DMA single-buffer remaining grads from chip 0 and submit immediately to ``host_ring``."""
+        """DMA single-buffer remaining grads (sharded across all chips for ``nr``) and submit to ``host_ring``."""
         import time as _time
-        import numpy as np
         import torch
         import ttnn
         from .xhost import AsyncRingReducer
 
         t0 = _time.perf_counter()
-        parts: List[np.ndarray] = []
+        nr_tensor = None
+        nr_arr = None
         nr_sz = 0
+        rep_tensor = None
+        rep_arr = None
         rep_sz = 0
+        n_bytes = 0
+
         if prep["nr_rm"] is not None:
-            nr_arr = read_rep0(prep["nr_rm"], self.device).detach().to(torch.float32).contiguous().numpy()
-            ttnn.deallocate(prep["nr_rm"])
-            prep["nr_rm"] = None
+            if prep["nr_sharded"]:
+                nr_tensor = finish_sharded_rm(
+                    prep["nr_rm"],
+                    self.device,
+                    as_bf16=False,
+                    out_buf=getattr(self, "_xh_rem_nr_buf", None),
+                    dealloc_rm=True,
+                )
+                self._xh_rem_nr_buf = nr_tensor
+                prep["nr_rm"] = None
+            else:
+                nr_tensor = read_rep0(prep["nr_rm"], self.device).detach().to(torch.float32).contiguous()
+                ttnn.deallocate(prep["nr_rm"])
+                prep["nr_rm"] = None
+            nr_arr = nr_tensor.numpy()
             nr_sz = int(nr_arr.size)
-            parts.append(nr_arr.ravel())
+            n_bytes += int(nr_arr.nbytes)
+
         if prep["rep_rm"] is not None:
-            rep_arr = read_rep0(prep["rep_rm"], self.device).detach().to(torch.float32).contiguous().numpy()
+            rep_tensor = read_rep0(prep["rep_rm"], self.device).detach().to(torch.float32).contiguous()
             ttnn.deallocate(prep["rep_rm"])
             prep["rep_rm"] = None
+            rep_arr = rep_tensor.numpy()
             rep_sz = int(rep_arr.size)
-            parts.append(rep_arr.ravel())
-        if len(parts) == 1:
-            flat = parts[0]
-        elif len(parts) > 1:
-            flat = np.concatenate(parts)
-        else:
-            flat = np.zeros(0, dtype=np.float32)
+            n_bytes += int(rep_arr.nbytes)
+
         d2h_s = _time.perf_counter() - t0
 
-        sync_res = None
-        if flat.size > 0:
-            if isinstance(host_ring, AsyncRingReducer):
-                host_ring.submit("spmd_rem_single", flat, in_place=True)
+        is_async = isinstance(host_ring, AsyncRingReducer)
+        nr_sync_res = None
+        rep_sync_res = None
+        if nr_sz > 0:
+            if is_async:
+                host_ring.submit("spmd_rem_nr", nr_arr, in_place=True)
             else:
-                sync_res = host_ring.allreduce_sum(flat, in_place=True)
-        else:
-            sync_res = flat
+                nr_sync_res = host_ring.allreduce_sum(nr_arr, in_place=True)
+        if rep_sz > 0:
+            if is_async:
+                host_ring.submit("spmd_rem_rep", rep_arr, in_place=True)
+            else:
+                rep_sync_res = host_ring.allreduce_sum(rep_arr, in_place=True)
 
         prep["nr_sz"] = nr_sz
         prep["rep_sz"] = rep_sz
-        prep["sync_res"] = sync_res
-        prep["has_work"] = flat.size > 0
+        prep["nr_tensor"] = nr_tensor
+        prep["nr_arr"] = nr_arr
+        prep["nr_sync_res"] = nr_sync_res
+        prep["rep_tensor"] = rep_tensor
+        prep["rep_arr"] = rep_arr
+        prep["rep_sync_res"] = rep_sync_res
+        prep["has_work"] = (nr_sz > 0) or (rep_sz > 0)
         prep["d2h_s"] = d2h_s
-        prep["n_bytes"] = int(flat.nbytes)
+        prep["n_bytes"] = n_bytes
         return prep
 
     def _reduce_remaining_single_buffer_xhost_finish(
@@ -1555,31 +1609,54 @@ class SPMDZero1Step:
         state: dict,
         host_ring,
     ) -> Tuple[Tuple[list, list], float, float]:
-        """Wait on ``spmd_rem_single``, upload 1-2 replicated buffers, and scatter directly into buckets."""
+        """Wait on ``spmd_rem_nr``/``spmd_rem_rep``, upload sharded + 2D AG on-device, and scatter into buckets."""
         import time as _time
+        import numpy as np
         import torch
         import ttnn
         from ..rfd4.opt_fused import gather_pack_tiles_f32, scatter_unpack_tiles_f32
         from .xhost import AsyncRingReducer
 
+        is_async = isinstance(host_ring, AsyncRingReducer)
+        nr_sz = state["nr_sz"]
+        rep_sz = state["rep_sz"]
+
         t0 = _time.perf_counter()
-        if state["has_work"] and isinstance(host_ring, AsyncRingReducer):
-            flat = host_ring.wait("spmd_rem_single")
-        else:
-            flat = state["sync_res"]
+        nr_res = None
+        rep_res = None
+        if nr_sz > 0:
+            nr_res = host_ring.wait("spmd_rem_nr") if is_async else state["nr_sync_res"]
+        if rep_sz > 0:
+            rep_res = host_ring.wait("spmd_rem_rep") if is_async else state["rep_sync_res"]
         t1 = _time.perf_counter()
 
         dev = self.device
-        nr_sz = state["nr_sz"]
-        rep_sz = state["rep_sz"]
         nr_dev = None
         rep_dev = None
         if nr_sz > 0:
-            t_nr = torch.from_numpy(flat[:nr_sz].reshape(state["nr_shape"]))
-            nr_dev = put_replicated(t_nr, dev, dtype=ttnn.float32)
+            if state["nr_sharded"]:
+                if state["nr_tensor"] is not None and nr_res is state["nr_arr"]:
+                    t_nr = state["nr_tensor"]
+                else:
+                    t_nr = torch.from_numpy(np.ascontiguousarray(nr_res)).reshape(state["nr_sh_shape"])
+                nr_sh = put_sharded(t_nr, dev, dtype=ttnn.float32)
+                nr_dev = self._all_gather_2d_fast(nr_sh, deallocate_input=True, axis1_first=False)
+            else:
+                t_nr = torch.from_numpy(np.ascontiguousarray(nr_res).reshape(state["nr_shape"]))
+                nr_dev = put_replicated(t_nr, dev, dtype=ttnn.float32)
         if rep_sz > 0:
-            t_rep = torch.from_numpy(flat[nr_sz:nr_sz + rep_sz].reshape(state["rep_shape"]))
-            rep_dev = put_replicated(t_rep, dev, dtype=ttnn.float32)
+            if state["rep_sharded"]:
+                _, _, rep_rows, rep_cols = state["rep_shape"]
+                if state["rep_tensor"] is not None and rep_res is state["rep_arr"]:
+                    t_rep_base = state["rep_tensor"]
+                else:
+                    t_rep_base = torch.from_numpy(np.ascontiguousarray(rep_res))
+                t_rep_sh = t_rep_base.reshape(self.world, 1, rep_rows // self.world, rep_cols)
+                rep_sh = put_sharded(t_rep_sh, dev, dtype=ttnn.float32)
+                rep_dev = self._all_gather_2d_fast(rep_sh, deallocate_input=True, axis1_first=True)
+            else:
+                t_rep = torch.from_numpy(np.ascontiguousarray(rep_res).reshape(state["rep_shape"]))
+                rep_dev = put_replicated(t_rep, dev, dtype=ttnn.float32)
 
         nr_scatter: List[Tuple[object, int, int]] = []
         rep_scatter: List[Tuple[object, int, int]] = []
