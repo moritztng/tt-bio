@@ -4,7 +4,8 @@
 
 // Batched TriangleMultiplication gated channel-move BACKWARD reader (multi-core).
 // Reads da [B, C, N, N] (32 tiles) into scratch, then overlaps p+g DRAM reads from xw
-// [B, N, N, Cw] with L1 gather of da (8 tiles/chunk) under a single NOC0 read barrier.
+// [B, N, N, Cw] on NOC0-READ with non-posted NOC0-WRITE L1 gather of da (8 tiles/chunk)
+// for full-duplex NOC0 utilization.
 #include "api/dataflow/dataflow_api.h"
 
 void kernel_main() {
@@ -58,10 +59,9 @@ void kernel_main() {
 
     cb_reserve_back(scratch_cb_id, TILE_HEIGHT);
     const uint32_t group_l1_base = get_write_ptr(scratch_cb_id);
-    const uint64_t gather_state_addr = get_noc_addr(group_l1_base);
 
     uint32_t mscratch_l1 = 0;
-    if constexpr (da_elem_size == 2 || HAS_MASK) {
+    if constexpr (HAS_MASK) {
         cb_reserve_back(cb_ones, 1);
         volatile tt_l1_ptr uint32_t* ones_p =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_ones));
@@ -69,8 +69,6 @@ void kernel_main() {
             ones_p[w] = 0x3F803F80u;  // bf16(1.0) x 2
         }
         cb_push_back(cb_ones, 1);
-    }
-    if constexpr (HAS_MASK) {
         cb_reserve_back(cb_mscratch, 1);
         mscratch_l1 = get_write_ptr(cb_mscratch);
     }
@@ -115,8 +113,9 @@ void kernel_main() {
                 pp += row_in;
                 pg += row_in;
             }
-            noc_async_read_one_packet_set_state(gather_state_addr, FACE_ROW_BYTES);
+
             uint32_t dst_tile_base = get_write_ptr(in_cb_id);
+            noc_async_write_one_packet_set_state<false>(get_noc_addr(dst_tile_base), FACE_ROW_BYTES);
             for (uint32_t g = 0; g < GATHER_GRAN; ++g) {
                 const uint32_t il = il0 + g;
                 const uint32_t src_il = group_l1_base
@@ -127,8 +126,8 @@ void kernel_main() {
                 uint32_t d0 = dst_tile_base;
                 uint32_t d1 = dst_tile_base + FACE_BYTES;
                 for (uint32_t cl = 0; cl < FACE_HEIGHT; ++cl) {
-                    noc_async_read_one_packet_with_state(s0, d0);
-                    noc_async_read_one_packet_with_state(s1, d1);
+                    noc_async_write_one_packet_with_state<false>(s0, d0);
+                    noc_async_write_one_packet_with_state<false>(s1, d1);
                     s0 += da_tile_bytes;
                     s1 += da_tile_bytes;
                     d0 += FACE_ROW_BYTES;
@@ -137,8 +136,8 @@ void kernel_main() {
                 d0 = dst_tile_base + 2 * FACE_BYTES;
                 d1 = dst_tile_base + 3 * FACE_BYTES;
                 for (uint32_t cl = FACE_HEIGHT; cl < TILE_HEIGHT; ++cl) {
-                    noc_async_read_one_packet_with_state(s0, d0);
-                    noc_async_read_one_packet_with_state(s1, d1);
+                    noc_async_write_one_packet_with_state<false>(s0, d0);
+                    noc_async_write_one_packet_with_state<false>(s1, d1);
                     s0 += da_tile_bytes;
                     s1 += da_tile_bytes;
                     d0 += FACE_ROW_BYTES;
@@ -148,7 +147,7 @@ void kernel_main() {
             }
             if constexpr (HAS_MASK) {
                 // Fill col 0 of mask tile (face 0 col 0 = j=0..15, face 2 col 0 = j=16..31)
-                // while the NOC DRAM reads + L1 gather are in flight.
+                // while DRAM reads + NOC0-WRITE L1 gather are in flight.
                 cb_reserve_back(cb_mask, GATHER_GRAN);
                 uint32_t lm = get_write_ptr(cb_mask);
                 volatile tt_l1_ptr uint16_t* msrc =
@@ -165,6 +164,7 @@ void kernel_main() {
                 }
                 cb_push_back(cb_mask, GATHER_GRAN);
             }
+            noc_async_write_barrier();
             noc_async_read_barrier();
             cb_push_back(cb_p, GATHER_GRAN);
             cb_push_back(cb_g, GATHER_GRAN);

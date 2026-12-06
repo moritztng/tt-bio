@@ -37,7 +37,7 @@ FUSED_GOUT = env_flag("TT_BIO_TRIMUL_FUSED_GOUT", True)
 #: Write dp and dg directly into `xw.grad_slab()` in `trimul_gated_move_bw` (deletes concat).
 PACKED_GRAD = env_flag("TT_BIO_TRIMUL_PACKED_GRAD", True)
 #: Dual-NOC stage pipelining in `trimul_move_back`.
-BACK_SPLIT = env_flag("TT_BIO_TRIMUL_BACK_SPLIT", True)
+BACK_SPLIT = env_flag("TT_BIO_TRIMUL_BACK_SPLIT", False)
 #: Fuse `trimul_move_back` + `out_norm` (fwd) and `out_norm_bw` + `trimul_move_fwd` (bwd) under tape.
 FUSED_BACK_LN = env_flag("TT_BIO_TRIMUL_FUSED_BACK_LN", True)
 #: Fuse `pair_mask` into `trimul_gated_move` + `trimul_gated_move_bw`.
@@ -343,8 +343,8 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
     num_groups = B * Nt * Nt * Ct
     _, core_grid, cg1, cg2, work1, work2 = _split(device, num_groups)
 
-    IN_CB, P_CB, G_CB, MASK_CB, MSCRATCH_CB, ONES_CB, T0_CB, T1_CB, T2_CB, DP_CB, DG_CB, STAGE_CB = (
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 24
+    IN_CB, P_CB, G_CB, MASK_CB, MSCRATCH_CB, ONES_CB, DP_CB, DG_CB, STAGE_CB = (
+        0, 1, 2, 3, 4, 5, 16, 17, 24
     )
     in_depth = 16
     cbs = [
@@ -355,17 +355,9 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
         _cb(DP_CB, GROUP_TILES, ttnn.bfloat16, core_grid),
         _cb(DG_CB, GROUP_TILES, ttnn.bfloat16, core_grid),
     ]
-    if da.dtype == ttnn.bfloat16:
-        cbs += [
-            _cb(ONES_CB, 1, ttnn.bfloat16, core_grid),
-            _cb(T0_CB, 8, ttnn.bfloat16, core_grid),
-            _cb(T1_CB, 8, ttnn.bfloat16, core_grid),
-            _cb(T2_CB, 8, ttnn.bfloat16, core_grid),
-        ]
-    elif has_mask:
-        cbs.append(_cb(ONES_CB, 1, ttnn.bfloat16, core_grid))
     if has_mask:
         cbs += [
+            _cb(ONES_CB, 1, ttnn.bfloat16, core_grid),
             _cb(MASK_CB, in_depth, ttnn.bfloat16, core_grid),
             _cb(MSCRATCH_CB, 1, ttnn.bfloat16, core_grid),
         ]
@@ -405,13 +397,12 @@ def _build_gated_move_bw(da, xw, device, reader_ct, writer_ct, packed: bool, has
             IN_CB, P_CB, G_CB, DP_CB, DG_CB,
             1 if da.dtype == ttnn.float32 else 0,
             1 if has_mask else 0, MASK_CB, ONES_CB,
-            T0_CB, T1_CB, T2_CB,
         ],
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest_acc_en=True,
-            dst_full_sync_en=(da.dtype != ttnn.float32),
+            dst_full_sync_en=False,
         ),
     )
     return {"kernels": [reader, writer, compute], "cbs": cbs}
@@ -1129,8 +1120,10 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
     _, core_grid, cg1, cg2, work1, work2 = _split(device, units)
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     stage_bytes = C * 1024
+    stage_depth = reader_ct[6]
     cbs = [
-        _cb(0, 2 * Ct, bf16, core_grid),
+        _cb(0, 4 * Ct, bf16, core_grid),
+        _cb(1, 4 * Ct, bf16, core_grid),
         _cb(2, Ct, bf16, core_grid),
         _cb(3, Ct, bf16, core_grid),
         _cb(4, 1, bf16, core_grid),
@@ -1141,8 +1134,8 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         _cb(9, Ct, f32, core_grid),
         _cb(10, Ct, f32, core_grid),
         _cb(11, Ct, f32, core_grid),
-        _cb(16, 2 * Ct, bf16, core_grid),
-        _cb_paged(24, 1, bf16, core_grid, stage_bytes),
+        _cb(16, 4 * Ct, bf16, core_grid),
+        _cb_paged(24, stage_depth, bf16, core_grid, stage_bytes),
     ]
     _, mean_fix, _, _ = _ln_scaler_bits(C, eps)
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -1171,11 +1164,12 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         common_runtime_args=[0],
         config=ttnn.WriterConfigDescriptor(),
     )
+    brisc_rows = reader_ct[5]
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_back_ln.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
         core_ranges=core_grid,
-        compile_time_args=[Ct, mean_fix],
+        compile_time_args=[Ct, mean_fix, brisc_rows],
         runtime_args=cr,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -1183,6 +1177,10 @@ def _build_back_ln(x, gamma, beta, out, eps: float, device, reader_ct, writer_ct
         ),
     )
     return {"kernels": [reader, writer, compute], "cbs": cbs}
+
+
+_BACK_LN_BRISC_ROWS = 8
+_BACK_LN_WRITER_NOC_WRITE = 1
 
 
 @ops.fused_kernel("trimul_back_ln")
@@ -1196,10 +1194,13 @@ def trimul_back_ln(x, gamma, beta, eps: float = 1e-5, memory_config=None):
         ttnn.Shape([B, N, N, C]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, mc
     )
     scaler, _, _, eps_bits = _ln_scaler_bits(C, eps)
-    reader_ct = [Nt, Ct, scaler, eps_bits]
+    stage_depth = 2 if C * 1024 * 2 <= 512 * 1024 else 1
+    reader_ct = [B, Nt, Ct, scaler, eps_bits, _BACK_LN_BRISC_ROWS, stage_depth]
     for t in (x, gamma, beta):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    writer_ct = [Nt, Ct] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    writer_ct = [B, Nt, Ct, _BACK_LN_BRISC_ROWS, _BACK_LN_WRITER_NOC_WRITE] + list(
+        ttnn.TensorAccessorArgs(out).get_compile_time_args()
+    )
     g = device.compute_with_storage_grid_size()
     key = (_dev_key(device), B, C, N, float(eps), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN.get(key)
@@ -1216,13 +1217,14 @@ def trimul_back_ln(x, gamma, beta, eps: float = 1e-5, memory_config=None):
     return out
 
 
-def _build_back_ln_bw(dy, x, gamma, out, part_both, eps: float, device, reader_ct, writer_ct, do_w: bool):
+def _build_back_ln_bw(dy, x, gamma, out, dg, db, eps: float, device, reader_ct, writer_ct, do_w: bool):
     B, C, N, _ = (int(d) for d in x.shape)
     Nt, Ct = N // TILE, C // TILE
     units = B * Nt * Nt * 2
     _, core_grid, cg1, cg2, work1, work2 = _split(device, units)
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     stage_x_bytes = C * 1024
+    stage_slots = reader_ct[4]
     out_mult = 2 if Ct <= 8 else 1
     cbs = [
         _cb(0, 2 * Ct, bf16, core_grid),
@@ -1236,40 +1238,95 @@ def _build_back_ln_bw(dy, x, gamma, out, part_both, eps: float, device, reader_c
         _cb(8, 1, f32, core_grid),
         _cb(9, 1, f32, core_grid),
         _cb(10, Ct, f32, core_grid),
-        _cb(11, 1, f32, core_grid),
         _cb(12, 1, f32, core_grid),
         _cb(13, 1, f32, core_grid),
         _cb(15, Ct, bf16, core_grid),
         _cb(16, out_mult * 16 * Ct, bf16, core_grid),
-        _cb_paged(24, 1, bf16, core_grid, stage_x_bytes),
+        _cb_paged(24, stage_slots, bf16, core_grid, stage_x_bytes),
         _cb_paged(25, 16, bf16, core_grid, 1024),
     ]
+    sems = []
     if do_w:
         cbs += [
             _cb(17, 2 * Ct, f32, core_grid),
             _cb(18, 2 * Ct, f32, core_grid),
             _cb(20, Ct, f32, core_grid),
         ]
+        sems = [
+            ttnn.SemaphoreDescriptor(id=0, core_ranges=core_grid, initial_value=0),
+            ttnn.SemaphoreDescriptor(id=1, core_ranges=core_grid, initial_value=0),
+        ]
     _, mean_fix, p2_bits, _ = _ln_scaler_bits(C, eps)
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    first, core = 0, 0
-    for cx, cy, per in _iter_cores(cg1, work1, cg2, work2):
-        rr[cx][cy] = [first, per]
-        wr[cx][cy] = [first, per, core]
-        cr[cx][cy] = [per * 16]
-        first += per
-        core += 1
+    active = list(_iter_cores(cg1, work1, cg2, work2))
+
+    if do_w:
+        by_y = {}
+        for cx, cy, per in active:
+            by_y.setdefault(cy, []).append((cx, cy, per))
+        ys = sorted(by_y.keys())
+        row_leaders = {}
+        for cy in ys:
+            by_y[cy].sort(key=lambda t: t[0])
+            row_leaders[cy] = by_y[cy][0][0]
+        root_core = (row_leaders[ys[0]], ys[0])
+        noc_cache = {}
+
+        def _noc_xy(cx: int, cy: int):
+            p = noc_cache.get((cx, cy))
+            if p is None:
+                c = device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+                p = noc_cache[(cx, cy)] = (int(c.x), int(c.y))
+            return p
+
+        raw_w = []
+        first = 0
+        for cx, cy, per in active:
+            rr[cx][cy] = [first, per]
+            is_row_leader = (cx == row_leaders[cy])
+            is_root = (cx == root_core[0] and cy == root_core[1])
+            role = 2 if is_root else (1 if is_row_leader else 0)
+            if role == 0:
+                px, py = _noc_xy(row_leaders[cy], cy)
+                rank = [t[0] for t in by_y[cy]].index(cx)
+                wargs = [first, per, 0, px, py, rank, 0, 0]
+                red_stages = 0
+            elif role == 1:
+                px, py = _noc_xy(root_core[0], root_core[1])
+                rank = ys.index(cy)
+                row_peers = [(tx, ty) for tx, ty, _ in by_y[cy][1:]]
+                wargs = [first, per, 1, px, py, rank, len(row_peers), 0]
+                for tx, ty in row_peers:
+                    wargs.extend(_noc_xy(tx, ty))
+                red_stages = 1 if row_peers else 0
+            else:
+                row_peers = [(tx, ty) for tx, ty, _ in by_y[cy][1:]]
+                col_peers = [(row_leaders[y2], y2) for y2 in ys[1:]]
+                wargs = [first, per, 2, 0, 0, 0, len(row_peers), len(col_peers)]
+                for tx, ty in row_peers:
+                    wargs.extend(_noc_xy(tx, ty))
+                for tx, ty in col_peers:
+                    wargs.extend(_noc_xy(tx, ty))
+                red_stages = (1 if row_peers else 0) + (1 if col_peers else 0)
+            raw_w.append((cx, cy, wargs))
+            cr[cx][cy] = [per * 16, red_stages]
+            first += per
+        max_wargs = max(len(w) for _, _, w in raw_w)
+        for cx, cy, wargs in raw_w:
+            wr[cx][cy] = wargs + [0] * (max_wargs - len(wargs))
+    else:
+        first = 0
+        for cx, cy, per in active:
+            rr[cx][cy] = [first, per]
+            wr[cx][cy] = [first, per]
+            cr[cx][cy] = [per * 16, 0]
+            first += per
     assert first == units
-    assert not do_w or int(part_both.shape[0]) == core
 
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4,
         fp32_dest_acc_en=True,
     )
-    if do_w:
-        modes = [ttnn.UnpackToDestMode.Default] * 64
-        modes[17] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        cfg.unpack_to_dest_mode = modes
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_back_ln_bw.cpp"),
         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -1285,7 +1342,7 @@ def _build_back_ln_bw(dy, x, gamma, out, part_both, eps: float, device, reader_c
         core_ranges=core_grid,
         compile_time_args=writer_ct,
         runtime_args=wr,
-        common_runtime_args=[0, 0],
+        common_runtime_args=[0, 0, 0],
         config=ttnn.WriterConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
@@ -1296,7 +1353,7 @@ def _build_back_ln_bw(dy, x, gamma, out, part_both, eps: float, device, reader_c
         runtime_args=cr,
         config=cfg,
     )
-    return {"kernels": [reader, writer, compute], "cbs": cbs, "cores": core}
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
 def trimul_back_ln_bw(dy, x, gamma, eps: float = 1e-5, do_weights: bool = True):
@@ -1307,45 +1364,47 @@ def trimul_back_ln_bw(dy, x, gamma, eps: float = 1e-5, do_weights: bool = True):
     out = ttnn.allocate_tensor_on_device(
         ttnn.Shape([B, C, N, N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
     )
-    units = B * Nt * Nt * 2
-    n_cores = _split(device, units)[0]
-    part_both = (ttnn.allocate_tensor_on_device(
-        ttnn.Shape([n_cores, 1, 2 * C]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
-    ) if do_weights else None)
+    dg = (
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, C]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        if do_weights
+        else None
+    )
+    db = (
+        ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, C]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+        )
+        if do_weights
+        else None
+    )
     scaler, _, _, eps_bits = _ln_scaler_bits(C, eps)
-    reader_ct = [Nt, Ct, scaler, eps_bits]
+    stage_slots = 2 if (C * 1024 * 2 <= 512 * 1024 and Ct <= 8) else 1
+    reader_ct = [Nt, Ct, scaler, eps_bits, stage_slots]
     for t in (x, dy, gamma):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
     writer_ct = [Nt, Ct, 1 if do_weights else 0]
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
-    writer_ct.extend(ttnn.TensorAccessorArgs(part_both if do_weights else out).get_compile_time_args())
+    writer_ct.extend(ttnn.TensorAccessorArgs(dg if do_weights else out).get_compile_time_args())
+    writer_ct.extend(ttnn.TensorAccessorArgs(db if do_weights else out).get_compile_time_args())
     g = device.compute_with_storage_grid_size()
     key = (_dev_key(device), B, C, N, float(eps), bool(do_weights), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN_BW.get(key)
     if entry is None:
         entry = _CACHE_BACK_LN_BW[key] = _build_back_ln_bw(
-            dy, x, gamma, out, part_both, eps, device, reader_ct, writer_ct, do_weights
+            dy, x, gamma, out, dg, db, eps, device, reader_ct, writer_ct, do_weights
         )
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = [x.buffer_address(), dy.buffer_address(), gamma.buffer_address()]
     writer.common_runtime_args = [
         out.buffer_address(),
-        part_both.buffer_address() if do_weights else 0,
+        dg.buffer_address() if do_weights else 0,
+        db.buffer_address() if do_weights else 0,
     ]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"])
     STATS["back_ln_bw"][0] += 1
-    ttnn.generic_op([x, dy, gamma, out] + ([part_both] if do_weights else []), pd)
+    ttnn.generic_op([x, dy, gamma, out] + ([dg, db] if do_weights else []), pd)
     if not do_weights:
         return out, None, None
-    from . import lead_sum as _ls
-    if n_cores == 1:
-        s = ttnn.reshape(part_both, [1, 2 * C])
-    else:
-        s_raw = _ls.lead_sum(part_both)
-        ttnn.deallocate(part_both)
-        s = ttnn.reshape(s_raw, [1, 2 * C])
-    dg = ttnn.slice(s, [0, 0], [1, C])
-    db = ttnn.slice(s, [0, C], [1, 2 * C])
-    ttnn.deallocate(s)
     return out, dg, db
 
