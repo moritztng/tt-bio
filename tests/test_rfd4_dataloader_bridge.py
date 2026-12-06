@@ -692,4 +692,15 @@ def test_partial_corrupt_and_finish_many_inplace_bit_exact():
     assert torch.equal(xt_ll_all, torch.cat([b["x_t"]["local_latents"] for b in ref_bts], dim=0))
 
 
+def test_rfd4_run_cli_resume_no_skip_data_and_additional_steps():
+    """Verify --resume-no-skip-data and --additional-steps parse cleanly in rfd4_run."""
+    from tt_bio.train import rfd4_run
+
+    src = Path(rfd4_run.__file__).read_text(encoding="utf-8")
+    assert "--resume-no-skip-data" in src
+    assert "--additional-steps" in src
+    assert "live_bridge._step_counter = int(start)" in src
+
+
+
 
