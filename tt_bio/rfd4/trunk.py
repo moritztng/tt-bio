@@ -1441,9 +1441,12 @@ class Trunk(Module):
         ttnn.deallocate(pr)
         return out
 
-    def run_pass(self, s, z, cond, masks, zb=None):
-        """One trunk pass. Consumes `s` and `z` (frees them) and returns the new pair. `zb`, when given, is
-        z's `dtype` copy, made by whoever wrote z, and is consumed too."""
+    def run_pass(self, s, z, cond, masks, zb=None, *, keep_inputs: bool = False):
+        """One trunk pass. Consumes `s` and `z` (frees them unless `keep_inputs=True`) and returns
+        the new pair. `zb`, when given, is z's `dtype` copy, made by whoever wrote z, and is consumed too."""
+        if keep_inputs and ops.taping():
+            s, z = ttnn.clone(s), ttnn.clone(z)
+        s_in_orig, z_in_orig = s, z
         mask, bias_mask, pair_mask, pair_mask_c, res_mask, res_pair_mask_c = masks
         if mask is not None and lever("mask_at_mix"):
             # Only the attention (over keys) and the triangle multiplication (over the third token) mix tokens; both
@@ -1593,7 +1596,8 @@ class Trunk(Module):
             s_new, low = s_new if carry else (s_new, None)
             self._ran = (self._ran[0], self._ran[1] + 1)
             ttnn.deallocate(bias)
-            ttnn.deallocate(s)
+            if not (keep_inputs and s is s_in_orig):
+                ttnn.deallocate(s)
             s = s_new
             pu = self.pair_updates.get(i)
             if pu is not None:
@@ -1603,7 +1607,8 @@ class Trunk(Module):
                 made = pu.biases
                 if zb is not z:
                     ttnn.deallocate(zb)
-                ttnn.deallocate(z)
+                if not (keep_inputs and z is z_in_orig):
+                    ttnn.deallocate(z)
                 z, zb = z_new, zb_new
         if zb is not z:
             ttnn.deallocate(zb)

@@ -104,12 +104,19 @@ def prepare_heads_loss_host_tensors(
     run_seq: bool,
     weights: dict[str, float],
     grad_scale: float = 1.0,
+    fused_pack: bool = False,
+    d_ca: int = 3,
+    d_ll: int = 32,
 ) -> dict[str, Any]:
     """Precompute compact fp32 host tensors for on-device heads loss + seed evaluation.
 
     All scalar arithmetic is done in float64 before casting to float32 so masks,
     inverse-variance time weights ``tw``, and token counts ``nres`` match
     :func:`RO.terms` to fp32 precision.
+
+    When ``fused_pack=True``, packs ``dx_ca``, ``dx_ll``, and per-token scalar slots directly
+    into a single ``[n_ex, n_pad, 64]`` fp32 ``packed_all`` buffer for
+    ``heads_fm_seq_loss_grad`` (eliminating intermediate ``slots`` cat/transpose/copy buffers).
     """
     pad = _as_torch(batch["padding_mask"]).to(torch.bool)
     n_ex, n_tok = int(pad.shape[0]), int(pad.shape[1])
@@ -129,7 +136,7 @@ def prepare_heads_loss_host_tensors(
 
     g_norm = float(grad_scale)
 
-    def _prep_fm(x1_raw, xt_raw, t_raw, sup, wt: float):
+    def _prep_fm_unpadded(x1_raw, xt_raw, t_raw, sup, wt: float):
         t1 = _as_torch(t_raw).to(torch.float64)
         one_m_t_1d = 1.0 - t1
         s = sup.to(torch.float64)
@@ -142,24 +149,85 @@ def prepare_heads_loss_host_tensors(
         grad_scale_bn = alpha * (-2.0 * wt * g_norm) * one_m_t_bn
         x1 = _as_torch(x1_raw).to(torch.float32)
         xt = _as_torch(xt_raw).to(torch.float32)
-        dx = (x1 - xt) * sup.to(torch.float32).unsqueeze(-1)
+        dx = (x1 - xt) * sup.unsqueeze(-1)
         return (
-            _pad_tok(dx, n_pad).contiguous(),
-            _pad_tok(one_m_t_bn.to(torch.float32), n_pad),
-            _pad_tok(alpha.to(torch.float32), n_pad),
-            _pad_tok(grad_scale_bn.to(torch.float32), n_pad),
+            dx,
+            one_m_t_bn.to(torch.float32),
+            alpha.to(torch.float32),
+            grad_scale_bn.to(torch.float32),
         )
 
-    dx_ca, omt_ca, alpha_ca, gscale_ca = _prep_fm(
+    dx_ca_raw, omt_ca_raw, alpha_ca_raw, gscale_ca_raw = _prep_fm_unpadded(
         batch["x_1"]["bb_ca"], batch["x_t"]["bb_ca"], batch["t"]["bb_ca"], sup_bb, wt_ca,
     )
-    dx_ll, omt_ll, alpha_ll, gscale_ll = _prep_fm(
+    dx_ll_raw, omt_ll_raw, alpha_ll_raw, gscale_ll_raw = _prep_fm_unpadded(
         batch["x_1"]["local_latents"], batch["x_t"]["local_latents"], batch["t"]["local_latents"], sup_ll, wt_ll,
     )
 
+    if fused_pack:
+        packed_all = torch.zeros((n_ex, n_pad, 64), dtype=torch.float32)
+        packed_all[:, :n_tok, 0:d_ca] = dx_ca_raw
+        packed_all[:, :n_tok, 3] = omt_ca_raw
+        packed_all[:, :n_tok, 4] = alpha_ca_raw
+        packed_all[:, :n_tok, 5] = gscale_ca_raw
+        packed_all[:, :n_tok, 6] = omt_ll_raw
+        packed_all[:, :n_tok, 7] = alpha_ll_raw
+        packed_all[:, :n_tok, 8] = gscale_ll_raw
+        packed_all[:, :n_tok, 32:32 + d_ll] = dx_ll_raw
+
+        if run_seq:
+            target = _as_torch(batch["residue_type"]).to(torch.int64)
+            seq_cond = batch.get("condition_sequence_1_residue")
+            lm = sup_ll if seq_cond is None else (sup_ll & (_as_torch(seq_cond) == RO.SEQ_MASK_TOKEN))
+            safe = torch.where(lm, target, torch.zeros_like(target))
+            nv = lm.sum(-1)
+            snv = nv.clamp_min(1).to(torch.float64)
+            t_ll = _as_torch(batch["t"]["local_latents"]).to(torch.float64)
+            active = ((t_ll >= 0.0) & (t_ll <= 1.0) & (nv > 0)).to(torch.float64)
+            seq_scale_loss = lm.to(torch.float64) * (active / snv)[:, None]
+            seq_scale_grad = seq_scale_loss * (wt_seq * g_norm)
+            packed_all[:, :n_tok, 9] = safe.to(torch.float32)
+            packed_all[:, :n_tok, 10] = seq_scale_loss.to(torch.float32)
+            packed_all[:, :n_tok, 11] = seq_scale_grad.to(torch.float32)
+
+        target_ins = _as_torch(batch["insertion_source_idx"]).to(torch.int64)
+        row_ins = target_ins >= 0
+        had_ins = bool(row_ins.any().item())
+        ins_key_ok = None
+        ins_packed = None
+        if had_ins:
+            key_ok = pad & (target_ins < 0)
+            safe_ins = torch.where(row_ins, target_ins, torch.zeros_like(target_ins))
+            nv_ins = row_ins.sum(-1).to(torch.float64)
+            snv_ins = nv_ins.clamp_min(1.0)
+            has_ins = row_ins.any(-1).to(torch.float64)
+            ins_scale_loss = row_ins.to(torch.float64) * (has_ins / snv_ins)[:, None]
+            ins_scale_grad = ins_scale_loss * (wt_ins * g_norm)
+            ins_packed = torch.zeros((n_ex, 3 * n_pad, 1), dtype=torch.float32)
+            ins_packed[:, :n_tok, 0] = safe_ins.to(torch.float32)
+            ins_packed[:, n_pad:n_pad + n_tok, 0] = ins_scale_loss.to(torch.float32)
+            ins_packed[:, 2 * n_pad:2 * n_pad + n_tok, 0] = ins_scale_grad.to(torch.float32)
+            ins_key_ok = _pad_tok(key_ok.to(torch.float32), n_pad).unsqueeze(1).contiguous()
+
+        return {
+            "packed_all": packed_all,
+            "ins_packed": ins_packed,
+            "had_ins": had_ins,
+            "ins_key_ok": ins_key_ok,
+            "wt_ca": wt_ca,
+            "wt_ll": wt_ll,
+            "wt_seq": wt_seq,
+            "wt_ins": wt_ins,
+            "sup_bb": sup_bb,
+            "emit_bb": emit_bb,
+            "lw_f64": lw_f64,
+        }
+
+    dx_ca = _pad_tok(dx_ca_raw, n_pad).contiguous()
+    dx_ll = _pad_tok(dx_ll_raw, n_pad).contiguous()
     slots: list[torch.Tensor] = [
-        omt_ca, alpha_ca, gscale_ca,
-        omt_ll, alpha_ll, gscale_ll,
+        _pad_tok(omt_ca_raw, n_pad), _pad_tok(alpha_ca_raw, n_pad), _pad_tok(gscale_ca_raw, n_pad),
+        _pad_tok(omt_ll_raw, n_pad), _pad_tok(alpha_ll_raw, n_pad), _pad_tok(gscale_ll_raw, n_pad),
     ]
 
     if run_seq:
@@ -334,11 +402,6 @@ def compute_heads_loss_and_seeds_device(
     dev = ca_raw.device()
     run_seq = seq_raw is not None
 
-    prep = prepare_heads_loss_host_tensors(
-        stacked_bw, n_pad, run_seq=run_seq, weights=weights, grad_scale=grad_scale,
-    )
-    had_ins = bool(prep["had_ins"] and ins_raw is not None)
-
     from ..rfd4 import nontrunk_fused as _ntf
     d_ca = int(ca_raw.shape[-1])
     d_ll = int(ll_raw.shape[-1])
@@ -359,22 +422,15 @@ def compute_heads_loss_and_seeds_device(
         )
     )
 
-    if use_fused_heads:
-        dx_ca_h = prep["dx_ca"]  # [n_ex, n_pad, d_ca] fp32
-        dx_ll_h = prep["dx_ll"]  # [n_ex, n_pad, d_ll] fp32
-        n_ex = int(dx_ca_h.shape[0])
-        pk_tok = prep["packed_tok"].reshape(n_ex, prep["n_slots"], n_pad)
-        packed_all = torch.zeros((n_ex, n_pad, 64), dtype=torch.float32)
-        packed_all[:, :, 0:d_ca] = dx_ca_h
-        packed_all[:, :, 3:9] = pk_tok[:, 0:6, :].transpose(1, 2)
-        next_slot = 6
-        if run_seq:
-            packed_all[:, :, 9:12] = pk_tok[:, 6:9, :].transpose(1, 2)
-            next_slot = 9
-        packed_all[:, :, 32:32 + d_ll] = dx_ll_h
+    prep = prepare_heads_loss_host_tensors(
+        stacked_bw, n_pad, run_seq=run_seq, weights=weights,
+        grad_scale=grad_scale, fused_pack=use_fused_heads, d_ca=d_ca, d_ll=d_ll,
+    )
+    had_ins = bool(prep["had_ins"] and ins_raw is not None)
 
+    if use_fused_heads:
         packed_all_dev = put_sharded(
-            packed_all.contiguous(), dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+            prep["packed_all"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
         )
         loss_packed_tt, d_ca_tt, d_ll_tt, d_seq_tt = _ntf.heads_fm_seq_loss_grad(
             ca_raw, ll_raw, packed_all_dev, seq_raw if run_seq else None,
@@ -388,8 +444,7 @@ def compute_heads_loss_and_seeds_device(
 
         dz_ins = None
         if had_ins:
-            ins_packed = prep["packed_tok"][:, next_slot * n_pad:(next_slot + 3) * n_pad, :].contiguous()
-            ins_packed_dev = put_sharded(ins_packed, dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+            ins_packed_dev = put_sharded(prep["ins_packed"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
             ins_key_ok_dev = put_sharded(prep["ins_key_ok"], dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
             ins_tgt = ttnn.slice(ins_packed_dev, [0, 0, 0], [b_local, n_pad, 1])
             ins_sl = ttnn.slice(ins_packed_dev, [0, n_pad, 0], [b_local, 2 * n_pad, 1])

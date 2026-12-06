@@ -74,6 +74,14 @@ class Bridge:
             self.ups.append((h, leaf))
         return leaf
 
+    def up_existing(self, h: torch.Tensor, dev_tensor):
+        """Register an already-uploaded device tensor as a tape leaf for host tensor `h`."""
+        from .. import autograd as ag
+        leaf = ag.Tensor(dev_tensor, requires_grad=h.requires_grad)
+        if h.requires_grad:
+            self.ups.append((h, leaf))
+        return leaf
+
     def down(self, t) -> torch.Tensor:
         """A trunk output on the host as a float32 torch leaf whose gradient will seed the tape."""
         import ttnn

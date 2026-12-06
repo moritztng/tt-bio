@@ -198,9 +198,7 @@ def _l1_estimate(
     out_tb = _tile_bytes(out_dt)
     res_tb = _tile_bytes(res_dt) if res_dt is not None else 0
     do_res = res_dt is not None
-    xbuf_tb = (
-        max(x_tb, res_tb) if write_res else (4096 if do_res else 0)
-    )
+    xbuf_tb = 4096 if do_res else 0
     base = (
         (wt * (_tile_bytes(w_dt) + 4096) if w_dt is not None else 0)  # raw + f32 bcast
         + (wt * (_tile_bytes(b_dt) + 4096) if b_dt is not None else 0)
@@ -324,7 +322,12 @@ def _build_ln_fwd(
     do_beta = int(bias is not None)
     write_rstd = int(out_rstd_t is not None)
     write_mean = int(out_mean_t is not None)
-    x_is_f32 = x.dtype == ttnn.float32 or (res_in is not None and res_in.dtype == ttnn.float32)
+    x_is_f32 = x.dtype == ttnn.float32
+    res_is_f32 = res_in is not None and res_in.dtype == ttnn.float32
+    w_is_bf16 = weight is not None and weight.dtype == ttnn.bfloat16
+    b_is_bf16 = bias is not None and bias.dtype == ttnn.bfloat16
+    rms_fast_gamma = bool(is_rms and (not do_res) and (not x_is_f32) and do_gamma and w_is_bf16)
+    beta_fpu_add = bool(do_beta and b_is_bf16 and out.dtype == ttnn.bfloat8_b)
 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     CB_X, CB_RES, CB_GAMMA_RAW, CB_BETA_RAW, CB_SCALER = 0, 1, 2, 3, 4
@@ -332,18 +335,11 @@ def _build_ln_fwd(
     CB_GAMMA, CB_BETA = 10, 11
     CB_OUT, CB_OUT_RES, CB_OUT_RSTD, CB_OUT_MEAN = 16, 17, 18, 19
 
-    res_out_dt = out_res.dtype if write_res else f32
-    inter_dt = f32 if x_is_f32 else bf16
-    # Keep cb_rstd in fp32 ALWAYS: Stage 4a multiplies norm_src * rstd ONCE per row
-    # (outside the chunk loop), preserving full fp32 rstd accuracy with zero inner-loop
-    # reconfig cost, while Stage 4b (cb_tmp * gamma + beta) shares inter_dt!
+    res_out_dt = f32
+    inter_dt = f32
     rstd_cb_dt = f32
-    gamma_cb_dt = f32 if (x_is_f32 or (do_gamma and weight.dtype == f32)) else bf16
-    beta_cb_dt = f32 if (x_is_f32 or (do_beta and bias.dtype == f32)) else bf16
-    epi_same_fmt = int(
-        (not do_gamma or gamma_cb_dt == inter_dt)
-        and (not do_beta or beta_cb_dt == inter_dt)
-    )
+    gamma_cb_dt = bf16 if rms_fast_gamma else f32
+    beta_cb_dt = bf16 if beta_fpu_add else f32
     base_l1, io_one = _l1_estimate(
         wt,
         x.dtype,
@@ -421,13 +417,29 @@ def _build_ln_fwd(
         wr[cx][cy] = [first, nrows, bank_shift]
         cr[cx][cy] = [nrows]
 
-    fidelity = ttnn.MathFidelity.HiFi4 if x_is_f32 else ttnn.MathFidelity.HiFi3
+    fidelity = ttnn.MathFidelity.HiFi4
     cfg = ttnn.ComputeConfigDescriptor(
         math_fidelity=fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
     )
-    cfg.unpack_to_dest_mode = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
+    u2d = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
+    # cb_xbuf, cb_xc, cb_rstd are always fp32 UnpackToDestFp32.
+    for _idx in (CB_XBUF, CB_XC, CB_RSTD):
+        u2d[_idx] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if not rms_fast_gamma:
+        u2d[CB_GAMMA] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if not beta_fpu_add:
+        u2d[CB_BETA] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    # cb_mean is UnpackToDestFp32 when Stage 1b uses SFPU (DO_RES or X_IS_F32);
+    # Default when Stage 1b uses FPU sub_tiles_bcast_cols (!DO_RES and !X_IS_F32).
+    if do_res or x_is_f32:
+        u2d[CB_MEAN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if x_is_f32:
+        u2d[CB_X] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if res_is_f32:
+        u2d[CB_RES] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = u2d
 
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
@@ -463,7 +475,10 @@ def _build_ln_fwd(
             write_mean,
             mean_fix,
             eps_bits,
-            epi_same_fmt,
+            int(x_is_f32),
+            int(res_is_f32),
+            int(rms_fast_gamma),
+            int(beta_fpu_add),
         ],
         runtime_args=cr,
         config=cfg,

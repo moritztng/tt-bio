@@ -90,15 +90,26 @@ def _clear_capture_grads(dfolds: Any, held: dict[str, Any]) -> None:
 
 def dram_compact_threshold_bytes(device: Any, *, margin_mib: int = 64) -> int | None:
     """Return the per-bank DRAM address above which a live tensor is fragmented."""
-    if device is None or not hasattr(device, "get_dram_statistics"):
+    if device is None:
         return None
+    if hasattr(device, "get_dram_statistics"):
+        try:
+            st = device.get_dram_statistics()
+            nb = max(1, int(device.num_dram_channels())) if hasattr(device, "num_dram_channels") else 1
+            alloc_pb = int(st.total_allocated_bytes) // nb
+            return alloc_pb + (int(margin_mib) << 20)
+        except Exception:
+            pass
     try:
-        st = device.get_dram_statistics()
-        nb = max(1, int(device.num_dram_channels())) if hasattr(device, "num_dram_channels") else 1
-        alloc_pb = int(st.total_allocated_bytes) // nb
-        return alloc_pb + (int(margin_mib) << 20)
+        import ttnn
+
+        mv = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+        alloc_pb = int(getattr(mv, "total_bytes_allocated_per_bank", 0))
+        if alloc_pb > 0:
+            return alloc_pb + (int(margin_mib) << 20)
     except Exception:
-        return None
+        pass
+    return None
 
 
 def compact_high_dram_tensor(device: Any, tensor: Any, *, threshold: int | None = None) -> Any:
@@ -2353,7 +2364,9 @@ class SPMDMeshTracer:
         self._hole_ready = not self.trace_win_pair
         self._scratch = None
         self._head_scratch = None
-        self._head_hole_per_bank = 64 << 20
+        self._head_hole_per_bank = 32 << 20
+        self._last_win_pre_z_in = None
+        self._last_win_pre_prev_z = None
         self._tids: list[Any] = []
         self._owned_slots: list[Any] = []
         self._owned_ids: set[int] = set()
@@ -2396,7 +2409,10 @@ class SPMDMeshTracer:
     def _get_head_scratch(self):
         if self._head_scratch is None:
             from ..tenstorrent import TraceScratch
-            self._head_scratch = TraceScratch(self.device)
+            try:
+                self._head_scratch = TraceScratch(self.device, chunk=16 << 20)
+            except TypeError:
+                self._head_scratch = TraceScratch(self.device)
         return self._head_scratch
 
     def _capture_runs(self, runs: Sequence[Callable[[], Any]], settle: Optional[Callable[[], None]] = None):
@@ -2495,17 +2511,18 @@ class SPMDMeshTracer:
             with T.lever_scope(trunk._levers):
                 zb = None
                 if pr_a is None:
-                    s_in, z_in = ttnn.clone(si), ttnn.clone(zi)
+                    return trunk.run_pass(si, zi, ci, mk_a, zb=None, keep_inputs=True)
+                s_in = trunk._recycle(si, pr_a[0], trunk.s_norm, trunk.s_proj, trunk.residual_dtype)
+                z_rec = trunk._recycle(zi, pr_a[1], trunk.z_norm, trunk.z_proj, zd, low=low)
+                if low is not None:
+                    z_in, zb = z_rec
                 else:
-                    s_in = trunk._recycle(si, pr_a[0], trunk.s_norm, trunk.s_proj, trunk.residual_dtype)
-                    z_rec = trunk._recycle(zi, pr_a[1], trunk.z_norm, trunk.z_proj, zd, low=low)
-                    if low is not None:
-                        z_in, zb = z_rec
-                    else:
-                        z_in = z_rec
+                    z_in = z_rec
                 return trunk.run_pass(s_in, z_in, ci, mk_a, zb=zb)
 
         tr = self._untaped_traces.get(key)
+        self._last_win_pre_z_in = None
+        self._last_win_pre_prev_z = None
         if tr == "eager":
             return _call(s_init, z_init, c_one, masks, prev)
 
@@ -2521,7 +2538,13 @@ class SPMDMeshTracer:
                     ttnn.copy(m, slot)
             ttnn.execute_trace(self.device, tr["tid"], cq_id=0, blocking=False)
             self.stats["untaped_replay"] += 1
-            return ttnn.clone(tr["s_out"]), ttnn.clone(tr["z_out"])
+            s_ret = ttnn.clone(tr["s_out"])
+            z_ret = ttnn.clone(tr["z_out"])
+            if tr.get("shared_z_in"):
+                self._last_win_pre_z_in = (id(z_init), tr["z_in"])
+            if tr.get("shared_z_out"):
+                self._last_win_pre_prev_z = (id(z_ret), tr["z_out"])
+            return s_ret, z_ret
 
         seen = self._untaped_seen.get(key, 0)
         if seen == 0 or not self._hole_ready:
@@ -2529,8 +2552,37 @@ class SPMDMeshTracer:
             return _call(s_init, z_init, c_one, masks, prev)
 
         # Call 2: allocate fixed slots outside the hole, run once to size/populate outputs, capture.
+        # For ``win_pre``, reuse ``win_pair``'s persistent ``z_in`` and ``prev_in[1]`` slots when shape
+        # and dtype match (``win_pre`` always finishes strictly before ``win_pair`` starts), reclaiming
+        # ~96 MiB/bank (~805 MB/chip) outside the trace hole and skipping redundant 402 MB copies.
+        shared_z_in = None
+        shared_z_out = None
+        if tag == "win_pre":
+            z_shp, z_dt = tuple(z_init.shape), z_init.dtype
+            for tw in self._win_traces.values():
+                if not isinstance(tw, dict):
+                    continue
+                wz = tw.get("z_in")
+                if wz is not None and tuple(wz.shape) == z_shp and wz.dtype == z_dt:
+                    shared_z_in = wz
+                if not has_prev and tw.get("prev_in") is not None:
+                    wpz = tw["prev_in"][1]
+                    if (
+                        wpz is not None
+                        and wpz is not shared_z_in
+                        and tuple(wpz.shape) == z_shp
+                        and wpz.dtype == z_dt
+                    ):
+                        shared_z_out = wpz
+                if shared_z_in is not None or shared_z_out is not None:
+                    break
+
         s_in = ttnn.clone(s_init)
-        z_in = ttnn.clone(z_init)
+        if shared_z_in is not None:
+            z_in = shared_z_in
+            ttnn.copy(z_init, z_in)
+        else:
+            z_in = ttnn.clone(z_init)
         c_in = ttnn.clone(c_one)
         prev_s = ttnn.clone(prev[0]) if has_prev else None
         prev_z = ttnn.clone(prev[1]) if has_prev else None
@@ -2538,7 +2590,16 @@ class SPMDMeshTracer:
         mk_in = [None if m is None else ttnn.clone(m) for m in masks]
         s_w, z_w = _call(s_in, z_in, c_in, mk_in, prev_in)
         s_out = ttnn.clone(s_w)
-        z_out = ttnn.clone(z_w)
+        if (
+            shared_z_out is not None
+            and tuple(shared_z_out.shape) == tuple(z_w.shape)
+            and shared_z_out.dtype == z_w.dtype
+            and shared_z_out is not z_in
+        ):
+            z_out = shared_z_out
+        else:
+            shared_z_out = None
+            z_out = ttnn.clone(z_w)
         # Warm ttnn.copy kernels eagerly for every output shape/dtype before entering trace capture.
         ttnn.copy(s_w, s_out)
         ttnn.copy(z_w, z_out)
@@ -2551,16 +2612,23 @@ class SPMDMeshTracer:
             ttnn.deallocate(sc)
             ttnn.deallocate(zc)
 
+        owned_new = [s_in, c_in, prev_s, prev_z, *mk_in, s_out]
+        if shared_z_in is None:
+            owned_new.append(z_in)
+        if shared_z_out is None:
+            owned_new.append(z_out)
         try:
             tids = self._capture_runs([_cap])
-            self._track(s_in, z_in, c_in, prev_s, prev_z, *mk_in, s_out, z_out)
+            self._track(*owned_new)
             self._untaped_traces[key] = dict(
                 tid=tids[0], s_in=s_in, z_in=z_in, c_in=c_in,
                 prev_s=prev_s, prev_z=prev_z, mk_in=mk_in,
                 s_out=s_out, z_out=z_out,
+                shared_z_in=(shared_z_in is not None),
+                shared_z_out=(shared_z_out is not None),
             )
         except Exception as exc:
-            for t in (s_in, z_in, c_in, prev_s, prev_z, *mk_in, s_out, z_out):
+            for t in owned_new:
                 _safe_dealloc(t)
             self._untaped_traces[key] = "eager"
             self.stats["refused"] += 1
@@ -2906,13 +2974,24 @@ class SPMDMeshTracer:
         import ttnn
 
         tr = self._win_traces[key]
+        last_z_in = self._last_win_pre_z_in
+        last_prev_z = self._last_win_pre_prev_z
+        self._last_win_pre_z_in = None
+        self._last_win_pre_prev_z = None
+
         ttnn.copy(s_i_val, tr["s_i"])
-        ttnn.copy(z_in_val, tr["z_in"])
+        if last_z_in is None or last_z_in[0] != id(z_in_val) or last_z_in[1] is not tr["z_in"]:
+            ttnn.copy(z_in_val, tr["z_in"])
         for cv, slot in zip(c_vals, tr["c_in"]):
             ttnn.copy(cv, slot)
         if prev is not None and tr["prev_in"] is not None:
             ttnn.copy(prev[0], tr["prev_in"][0])
-            ttnn.copy(prev[1], tr["prev_in"][1])
+            if (
+                last_prev_z is None
+                or last_prev_z[0] != id(prev[1])
+                or last_prev_z[1] is not tr["prev_in"][1]
+            ):
+                ttnn.copy(prev[1], tr["prev_in"][1])
         for mv, slot in zip(m1, tr["m1_in"]):
             if slot is not None:
                 ttnn.copy(mv, slot)
@@ -2962,8 +3041,10 @@ class SPMDMeshTracer:
         chunk = 16 << 20
         if mbs <= 4:
             # Persistent optimizer/EMA buffers are pre-allocated before capture (_ensure_persistent_state),
-            # so 352 MiB/bank (2.8 GiB) outside the hole is ample for trace slots and PairBuilder bwd.
-            reserve_pb, cap_pb = 352 << 20, 2048 << 20
+            # compact_high_dram_dict clears micro-step 0 fragmentation, _head_hole_per_bank=32 MiB, and
+            # win_pre reuses win_pair's z_in/prev_in[1] slots (-96 MiB/bank outside the hole), so a
+            # 160 MiB/bank reserve keeps ~120 MiB/bank contiguous outside the hole for PairBuilder bwd.
+            reserve_pb, cap_pb = 160 << 20, 2400 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:
@@ -3506,3 +3587,5 @@ class SPMDMeshTracer:
         self._inplace_traces.clear()
         self._inplace_seen.clear()
         self._inplace_slots.clear()
+        self._last_win_pre_z_in = None
+        self._last_win_pre_prev_z = None

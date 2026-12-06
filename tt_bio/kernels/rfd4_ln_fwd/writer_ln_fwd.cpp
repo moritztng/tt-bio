@@ -77,17 +77,17 @@ void kernel_main() {
             cb_pop_front(cb_out_rstd, 1);
         }
 
-        constexpr uint32_t CH4 = (Wt % 4 == 0) ? 4 : ((Wt % 2 == 0) ? 2 : 1);
-        for (uint32_t i = 0; i < Wt; i += CH4) {
-            cb_wait_front(cb_out, CH4);
+        constexpr uint32_t CH3 = (Wt % 3 == 0) ? 3 : ((Wt % 2 == 0) ? 2 : 1);
+        for (uint32_t i = 0; i < Wt; i += CH3) {
+            cb_wait_front(cb_out, CH3);
             const uint32_t ro = get_read_ptr(cb_out);
-            uint32_t j = bank_shift % CH4;
-            for (uint32_t k = 0; k < CH4; ++k) {
+            uint32_t j = bank_shift % CH3;
+            for (uint32_t k = 0; k < CH3; ++k) {
                 noc_async_write_page(page + i + j, sout, ro + j * tb_out);
-                if (++j == CH4) j = 0;
+                if (++j == CH3) j = 0;
             }
             noc_async_writes_flushed();
-            cb_pop_front(cb_out, CH4);
+            cb_pop_front(cb_out, CH3);
         }
     }
     noc_async_write_barrier();
