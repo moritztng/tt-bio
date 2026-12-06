@@ -388,6 +388,7 @@ class FlowGlue(torch.nn.Module):
             make_norm(token_dim), torch.nn.Linear(token_dim, 3, bias=False))
         readout = cfg.get("sequence_readout") or {}
         self.sequence_readout_enabled = bool(readout.get("enabled", False))
+        self.sequence_readout_detach = bool(readout.get("detach", True))
         if self.sequence_readout_enabled:
             self.sequence_readout = torch.nn.Sequential(
                 make_norm(token_dim),
@@ -482,9 +483,11 @@ class FlowGlue(torch.nn.Module):
                               self.local_latents_linear(s) * emit["local_latents"][..., None]},
         }
         if self.sequence_readout_enabled:
-            out["sequence"] = {"logits": self.sequence_readout(s) * batch["padding_mask"][..., None]}
+            seq_s = s.detach() if getattr(self, "sequence_readout_detach", True) else s
+            out["sequence"] = {"logits": self.sequence_readout(seq_s) * batch["padding_mask"][..., None]}
         if insertion:
-            q, k = self.insertion_q_proj(s), self.insertion_k_proj(s)
+            ins_s = s.detach()
+            q, k = self.insertion_q_proj(ins_s), self.insertion_k_proj(ins_s)
             out["insertion"] = {"logits": torch.bmm(q, k.transpose(1, 2)) * self._insertion_head_scale}
         return out
 
