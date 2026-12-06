@@ -89,7 +89,6 @@ void kernel_main() {
         load_seg_meta(seg_idx, seg_packed_off, seg_len);
     }
     uint32_t seg_addr = get_common_arg_val<uint32_t>(1 + seg_idx);
-    auto s_seg = TensorAccessor(acc_args, seg_addr);
 
     const uint32_t tile_bytes = get_tile_size(cb);
     const uint32_t tile_words = tile_bytes >> 2;
@@ -100,32 +99,42 @@ void kernel_main() {
             cb_reserve_back(cb, n);
             uint32_t wp = get_write_ptr(cb);
             bool did_read = false;
-            for (uint32_t j = 0; j < n; ++j) {
+            uint32_t rem = n;
+            while (rem > 0) {
+                const uint32_t seg_avail = seg_len - local_off;
+                const uint32_t chunk = (rem < seg_avail) ? rem : seg_avail;
                 if constexpr (IS_SCATTER == 1) {
-                    noc_async_read_page(seg_packed_off + local_off, s_packed, wp);
+                    for (uint32_t j = 0; j < chunk; ++j) {
+                        noc_async_read_page(seg_packed_off + local_off + j, s_packed, wp);
+                        wp += tile_bytes;
+                    }
                     did_read = true;
                 } else {
                     if (seg_addr != 0) {
-                        noc_async_read_page(local_off, s_seg, wp);
+                        const auto s_seg = TensorAccessor(acc_args, seg_addr);
+                        for (uint32_t j = 0; j < chunk; ++j) {
+                            noc_async_read_page(local_off + j, s_seg, wp);
+                            wp += tile_bytes;
+                        }
                         did_read = true;
                     } else {
-                        volatile tt_l1_ptr uint32_t* p32 =
-                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wp);
-                        for (uint32_t w = 0; w < tile_words; ++w) {
-                            p32[w] = 0u;
+                        for (uint32_t j = 0; j < chunk; ++j) {
+                            volatile tt_l1_ptr uint32_t* p32 =
+                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wp);
+                            for (uint32_t w = 0; w < tile_words; ++w) {
+                                p32[w] = 0u;
+                            }
+                            wp += tile_bytes;
                         }
                     }
                 }
-                wp += tile_bytes;
-                ++local_off;
+                local_off += chunk;
+                rem -= chunk;
                 if (local_off == seg_len && seg_idx + 1 < NUM_SEGS) {
                     local_off = 0;
                     ++seg_idx;
                     load_seg_meta(seg_idx, seg_packed_off, seg_len);
                     seg_addr = get_common_arg_val<uint32_t>(1 + seg_idx);
-                    if (seg_addr != 0) {
-                        s_seg = TensorAccessor(acc_args, seg_addr);
-                    }
                 }
             }
             if (did_read) {
@@ -136,26 +145,35 @@ void kernel_main() {
             cb_wait_front(cb, n);
             uint32_t rp = get_read_ptr(cb);
             bool did_write = false;
-            for (uint32_t j = 0; j < n; ++j) {
+            uint32_t rem = n;
+            while (rem > 0) {
+                const uint32_t seg_avail = seg_len - local_off;
+                const uint32_t chunk = (rem < seg_avail) ? rem : seg_avail;
                 if constexpr (IS_SCATTER == 0) {
-                    noc_async_write(rp, s_packed.get_noc_addr(seg_packed_off + local_off), tile_bytes);
+                    for (uint32_t j = 0; j < chunk; ++j) {
+                        noc_async_write(rp, s_packed.get_noc_addr(seg_packed_off + local_off + j), tile_bytes);
+                        rp += tile_bytes;
+                    }
                     did_write = true;
                 } else {
                     if (seg_addr != 0) {
-                        noc_async_write(rp, s_seg.get_noc_addr(local_off), tile_bytes);
+                        const auto s_seg = TensorAccessor(acc_args, seg_addr);
+                        for (uint32_t j = 0; j < chunk; ++j) {
+                            noc_async_write(rp, s_seg.get_noc_addr(local_off + j), tile_bytes);
+                            rp += tile_bytes;
+                        }
                         did_write = true;
+                    } else {
+                        rp += chunk * tile_bytes;
                     }
                 }
-                rp += tile_bytes;
-                ++local_off;
+                local_off += chunk;
+                rem -= chunk;
                 if (local_off == seg_len && seg_idx + 1 < NUM_SEGS) {
                     local_off = 0;
                     ++seg_idx;
                     load_seg_meta(seg_idx, seg_packed_off, seg_len);
                     seg_addr = get_common_arg_val<uint32_t>(1 + seg_idx);
-                    if (seg_addr != 0) {
-                        s_seg = TensorAccessor(acc_args, seg_addr);
-                    }
                 }
             }
             if (did_write) {
