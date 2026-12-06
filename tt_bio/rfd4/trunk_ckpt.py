@@ -1491,8 +1491,8 @@ def run_pair_update_plan(
 
     # 4. PairTransition (keep last PU's h1 in bf16 when compressed for >=0.999 grad cosine)
     if trans_live:
-        rzn_i = plan.recompute_zn and pu_idx < (n_pu - plan.trans_keep_zn)
-        if plan.compress_trans or rzn_i:
+        if plan.compress_trans or plan.recompute_zn:
+            rzn_i = plan.recompute_zn and pu_idx < (n_pu - plan.trans_keep_zn)
             u_tr = compressed_pair_transition(
                 pu, zb, pair_mask_c, eps=EPS,
                 compress_h1=(plan.compress_trans and pu_idx < n_pu - 1),
