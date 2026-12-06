@@ -90,15 +90,26 @@ def _clear_capture_grads(dfolds: Any, held: dict[str, Any]) -> None:
 
 def dram_compact_threshold_bytes(device: Any, *, margin_mib: int = 64) -> int | None:
     """Return the per-bank DRAM address above which a live tensor is fragmented."""
-    if device is None or not hasattr(device, "get_dram_statistics"):
+    if device is None:
         return None
+    if hasattr(device, "get_dram_statistics"):
+        try:
+            st = device.get_dram_statistics()
+            nb = max(1, int(device.num_dram_channels())) if hasattr(device, "num_dram_channels") else 1
+            alloc_pb = int(st.total_allocated_bytes) // nb
+            return alloc_pb + (int(margin_mib) << 20)
+        except Exception:
+            pass
     try:
-        st = device.get_dram_statistics()
-        nb = max(1, int(device.num_dram_channels())) if hasattr(device, "num_dram_channels") else 1
-        alloc_pb = int(st.total_allocated_bytes) // nb
-        return alloc_pb + (int(margin_mib) << 20)
+        import ttnn
+
+        mv = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
+        alloc_pb = int(getattr(mv, "total_bytes_allocated_per_bank", 0))
+        if alloc_pb > 0:
+            return alloc_pb + (int(margin_mib) << 20)
     except Exception:
-        return None
+        pass
+    return None
 
 
 def compact_high_dram_tensor(device: Any, tensor: Any, *, threshold: int | None = None) -> Any:
@@ -2353,7 +2364,7 @@ class SPMDMeshTracer:
         self._hole_ready = not self.trace_win_pair
         self._scratch = None
         self._head_scratch = None
-        self._head_hole_per_bank = 64 << 20
+        self._head_hole_per_bank = 32 << 20
         self._tids: list[Any] = []
         self._owned_slots: list[Any] = []
         self._owned_ids: set[int] = set()
@@ -2396,7 +2407,10 @@ class SPMDMeshTracer:
     def _get_head_scratch(self):
         if self._head_scratch is None:
             from ..tenstorrent import TraceScratch
-            self._head_scratch = TraceScratch(self.device)
+            try:
+                self._head_scratch = TraceScratch(self.device, chunk=16 << 20)
+            except TypeError:
+                self._head_scratch = TraceScratch(self.device)
         return self._head_scratch
 
     def _capture_runs(self, runs: Sequence[Callable[[], Any]], settle: Optional[Callable[[], None]] = None):
@@ -2495,14 +2509,13 @@ class SPMDMeshTracer:
             with T.lever_scope(trunk._levers):
                 zb = None
                 if pr_a is None:
-                    s_in, z_in = ttnn.clone(si), ttnn.clone(zi)
+                    return trunk.run_pass(si, zi, ci, mk_a, zb=None, keep_inputs=True)
+                s_in = trunk._recycle(si, pr_a[0], trunk.s_norm, trunk.s_proj, trunk.residual_dtype)
+                z_rec = trunk._recycle(zi, pr_a[1], trunk.z_norm, trunk.z_proj, zd, low=low)
+                if low is not None:
+                    z_in, zb = z_rec
                 else:
-                    s_in = trunk._recycle(si, pr_a[0], trunk.s_norm, trunk.s_proj, trunk.residual_dtype)
-                    z_rec = trunk._recycle(zi, pr_a[1], trunk.z_norm, trunk.z_proj, zd, low=low)
-                    if low is not None:
-                        z_in, zb = z_rec
-                    else:
-                        z_in = z_rec
+                    z_in = z_rec
                 return trunk.run_pass(s_in, z_in, ci, mk_a, zb=zb)
 
         tr = self._untaped_traces.get(key)
@@ -2961,9 +2974,10 @@ class SPMDMeshTracer:
             return
         chunk = 16 << 20
         if mbs <= 4:
-            # Persistent optimizer/EMA buffers are pre-allocated before capture (_ensure_persistent_state),
-            # so 352 MiB/bank (2.8 GiB) outside the hole is ample for trace slots and PairBuilder bwd.
-            reserve_pb, cap_pb = 352 << 20, 2048 << 20
+            # Persistent optimizer/EMA buffers are pre-allocated before capture (_ensure_persistent_state)
+            # and compact_high_dram_dict clears micro-step 0 fragmentation; 256 MiB/bank reserve with
+            # _head_hole_per_bank=32 MiB passes 6/6 steps with 0 B drift on 8x4 BH Galaxy.
+            reserve_pb, cap_pb = 256 << 20, 2304 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:
