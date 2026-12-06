@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.52.0] - 2026-12-06
+
 ### Added
 - **RFD4-Proteina SPMD training scaling and fast resume.** `tt-bio train` adds `--micro-bs`, `--serial-accum`,
   `--grad-checkpoint` (per-group and pair-only activation checkpointing), `--prefetch-depth`,
