@@ -376,3 +376,46 @@ def test_device_zero_dram_leak_steady_state(device):
 
     for t in (xt, rt, wt, bt):
         ttnn.deallocate(t)
+
+
+def test_device_exact_fp32_rel_l2_vs_fp64(device):
+    """Verify bf16 LN, RMS, and RES+LN clear stock ttnn precision (`rel_l2 <= 1.9e-3` vs fp64)."""
+    ttnn = LNF.ttnn
+    torch.manual_seed(123)
+    shape = (4, 256, 256, 384)
+    K = shape[-1]
+    xp = (torch.randn(shape, dtype=torch.bfloat16) * 2.0 + 0.5).contiguous()
+    rp = (torch.randn(shape, dtype=torch.bfloat16) * 1.5 - 0.25).contiguous()
+    wp = (torch.randn(K, dtype=torch.bfloat16) * 0.5 + 1.0).reshape(1, 1, 1, K)
+    bp = (torch.randn(K, dtype=torch.bfloat16) * 0.3).reshape(1, 1, 1, K)
+
+    def _rel_l2(a, b) -> float:
+        a, b = a.double(), b.double()
+        return float((a - b).norm() / b.norm().clamp(min=1e-12))
+
+    y_ln_ref, _, _, _ = _ref_ln(xp, wp, bp, eps=1e-5, rms=False)
+    y_rms_ref, _, _, _ = _ref_ln(xp, wp, None, eps=1e-5, rms=True)
+    y_resln_ref, _, _, _ = _ref_ln(xp, wp, bp, eps=1e-5, rms=False, res_in=rp)
+
+    xt = _to_dev(xp, ttnn.bfloat16, device)
+    rt = _to_dev(rp, ttnn.bfloat16, device)
+    wt = _to_dev(wp, ttnn.bfloat16, device)
+    bt = _to_dev(bp, ttnn.bfloat16, device)
+
+    yln_t = LNF.ln_fwd_fused(xt, weight=wt, bias=bt, eps=1e-5, out_dtype=ttnn.bfloat16, rms=False)
+    yrms_t = LNF.ln_fwd_fused(xt, weight=wt, eps=1e-5, out_dtype=ttnn.bfloat16, rms=True)
+    yres_t, zres_t = LNF.ln_fwd_fused(
+        xt, weight=wt, bias=bt, eps=1e-5, out_dtype=ttnn.bfloat16, rms=False, res_in=rt, return_residual=True
+    )
+
+    rel_ln = _rel_l2(ttnn.to_torch(yln_t), y_ln_ref)
+    rel_rms = _rel_l2(ttnn.to_torch(yrms_t), y_rms_ref)
+    rel_res = _rel_l2(ttnn.to_torch(yres_t), y_resln_ref)
+
+    for t in (xt, rt, wt, bt, yln_t, yrms_t, yres_t, zres_t):
+        ttnn.deallocate(t)
+
+    assert rel_ln <= 1.9e-3, f"LN bf16 rel_l2={rel_ln:.6e} > 1.9e-3"
+    assert rel_rms <= 1.9e-3, f"RMS bf16 rel_l2={rel_rms:.6e} > 1.9e-3"
+    assert rel_res <= 1.9e-3, f"RES+LN bf16 rel_l2={rel_res:.6e} > 1.9e-3"
+
