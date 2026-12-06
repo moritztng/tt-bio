@@ -3376,12 +3376,13 @@ class SPMDMeshTracer:
             return
         chunk = 16 << 20
         if mbs <= 4:
-            # Reserve 176 MiB/bank outside the hole (+48 MiB/bank saved by eliminating the
-            # redundant dz_c = ttnn.clone(d_z_in) -> +64..80 MiB/bank net over e10e21579f) so
-            # multi-Galaxy xhost + depth=1..9 never OOM. Cap at 2432 MiB/bank so hifi4 (free=2607
-            # -> 2416 MiB/bank, +14 MiB/bank margin) and hifi2/pair_bmm (free=2619 -> 2432 MiB/bank,
-            # +7.6 MiB/bank margin) both clear win_pair capture with refused=0.
-            reserve_pb, cap_pb = 176 << 20, 2432 << 20
+            # Reserve 152 MiB/bank outside the hole (+48 MiB/bank already saved by eliminating the
+            # redundant dz_c = ttnn.clone(d_z_in)) and cap at 2432 MiB/bank so BOTH no-AE and
+            # --ae-backend device (~31 MiB/bank frozen AE weights) fit win_pair with refused=0:
+            #   hifi4 + dev AE (free=2576 -> 2416, +14 inside / 160 outside)
+            #   hifi2 + dev AE (free=2588 -> 2432, +7.6 inside / 156 outside)
+            #   hifi4/hifi2 no-AE (free=2607/2619 -> 2432, 175/187 outside).
+            reserve_pb, cap_pb = 152 << 20, 2432 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:

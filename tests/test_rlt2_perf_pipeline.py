@@ -936,10 +936,10 @@ def test_sharded_rem_single_buffer_xhost_rs_ag_axis_parity(monkeypatch) -> None:
 
 
 def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
-    """mbs=4 trace-hole auto-tuner gives 2416 (hifi4) / 2432 (hifi2) and >= 176 MiB/bank for xhost."""
+    """mbs=4 trace-hole auto-tuner clears win_pair (refused=0) on both dev-AE and no-AE runs."""
     from tt_bio.train.spmd_trace import SPMDMeshTracer
 
-    for free_mib, want_hole in ((2607, 2416), (2619, 2432)):
+    for free_mib, want_hole in ((2576, 2416), (2588, 2432), (2607, 2432), (2619, 2432)):
         class _FakeTT:
             class BufferType:
                 DRAM = "DRAM"
@@ -955,7 +955,7 @@ def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
         tracer = SPMDMeshTracer(SimpleNamespace(shape=(8, 4)), enabled=True, hole_per_bank=1850 << 20)
         tracer._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 1, 256, 256)))
         assert tracer.hole_per_bank == (want_hole << 20)
-        assert (free_mib - (tracer.hole_per_bank >> 20)) >= 176
+        assert (free_mib - (tracer.hole_per_bank >> 20)) >= 152
 
 
 def test_shm_pack_unpack_torch_and_numpy_writable() -> None:
