@@ -19,9 +19,10 @@
 
 constexpr uint32_t Ct = get_compile_time_arg_val(0);
 constexpr uint32_t MEAN_FIX = get_compile_time_arg_val(1);
+constexpr uint32_t BRISC_ROWS = get_compile_time_arg_val(2);
 constexpr uint32_t CH4 = (Ct % 4 == 0) ? 4 : ((Ct % 2 == 0) ? 2 : 1);
 
-constexpr uint32_t cb_in = 0, cb_gamma = 2, cb_beta = 3, cb_scaler = 4, cb_eps = 5,
+constexpr uint32_t cb_in0 = 0, cb_in1 = 1, cb_gamma = 2, cb_beta = 3, cb_scaler = 4, cb_eps = 5,
                    cb_mean = 6, cb_var = 7, cb_rstd = 8, cb_x = 9, cb_xc = 10, cb_tmp = 11, cb_out = 16;
 
 ALWI void row_mean(uint32_t in, uint32_t out, bool pop) {
@@ -83,20 +84,21 @@ void kernel_main() {
     cb_wait_front(cb_beta, Ct);
 
     for (uint32_t r = 0; r < num_rows; ++r) {
-        cb_wait_front(cb_in, Ct);
+        const uint32_t cur_in = (r & 1u) ? cb_in1 : cb_in0;
+        cb_wait_front(cur_in, Ct);
         cb_reserve_back(cb_x, Ct);
-        reconfig_data_format_srca(cb_in);
+        reconfig_data_format_srca(cur_in);
         pack_reconfig_data_format(cb_x);
-        transpose_wh_init_short(cb_in);
+        transpose_wh_init_short(cur_in);
         for (uint32_t i = 0; i < Ct; i += CH4) {
             tile_regs_acquire();
-            for (uint32_t k = 0; k < CH4; ++k) transpose_wh_tile(cb_in, i + k, k);
+            for (uint32_t k = 0; k < CH4; ++k) transpose_wh_tile(cur_in, i + k, k);
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t k = 0; k < CH4; ++k) pack_tile(k, cb_x);
             tile_regs_release();
         }
-        cb_pop_front(cb_in, Ct);
+        cb_pop_front(cur_in, Ct);
         cb_push_back(cb_x, Ct);
 
         row_mean(cb_x, cb_mean, false);
