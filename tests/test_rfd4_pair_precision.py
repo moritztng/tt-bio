@@ -298,6 +298,7 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
     orig_dw = ag._mmvjp_dw
     orig_mm = ag._matmul
     orig_tt_mm = TT._matmul
+    orig_cg = ag.Tensor.closure_grad
 
     pol = PP.resolve_policy(train_fidelity="hifi2", train_bfp8="pair_bmm")
     with PP.precision_scope(pol):
@@ -309,6 +310,7 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
         assert ag._mmvjp_dx is not orig_dx
         assert ag._matmul is not orig_mm
         assert TT._matmul is ag._matmul
+        assert ag.Tensor.closure_grad is not orig_cg
 
     assert PP.active_policy() is None
     assert ttnn.layer_norm is orig_ln
@@ -323,6 +325,7 @@ def test_precision_scope_install_and_clean_restore(monkeypatch):
     assert ag._mmvjp_dw is orig_dw
     assert ag._matmul is orig_mm
     assert TT._matmul is orig_tt_mm
+    assert ag.Tensor.closure_grad is orig_cg
 
 
 def test_fast_ln_bf16_hook_dispatch_and_restore(monkeypatch):

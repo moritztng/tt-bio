@@ -749,7 +749,9 @@ def _taped_ln_bfp8(x, weight, bias, eps: float, ckc):
     bwcfg = ag.precise_config()
 
     def make():
-        return ag._layer_norm_bw(x_t, w_t, b_t, eps, bwcfg, center=True)
+        fn = ag._layer_norm_bw(x_t, w_t, b_t, eps, bwcfg, center=True)
+        fn._keep_bf16_grad = True
+        return fn
 
     return ag._tape(out_v, parents, make)
 
@@ -1817,6 +1819,36 @@ def _make_compressed_pair_transition_hook(orig_cpt):
     return _hooked_compressed_pair_transition
 
 
+def _make_closure_grad_hook(orig_cg):
+    """Preserve `bfloat16` cotangents for `_taped_ln_bfp8` outputs (`__slots__`-safe).
+
+    Avoids `autograd.Tensor.closure_grad`'s downcast to `bfloat8_b`, saving a full DRAM
+    typecast pass and keeping single-pass `lnbw` eligible on every `TriMul.in_norm` backward.
+    """
+
+    def _hooked_closure_grad(self):
+        node = self.node
+        if (
+            node is not None
+            and getattr(node.fn, "_keep_bf16_grad", False)
+            and self.value is not None
+            and self.value.dtype == ttnn.bfloat8_b
+        ):
+            self._join_parts()
+            if self._pend is not None:
+                pend, self._pend = self._pend, None
+                ag.FANIN_CAST_STATS["served"] += 1
+                self._grad = ag._rne_add.round_add(self._grad, pend)
+                return self._grad
+            g = self.grad
+            if g is not None and g.dtype == ttnn.float32:
+                g = ttnn.typecast(g, ttnn.bfloat16)
+            return g
+        return orig_cg(self)
+
+    return _hooked_closure_grad
+
+
 def _make_compact_trimul_tape_hook(orig_compact):
     """Extend `trunk_ckpt.compact_trimul_tape` to evict `bfloat8_b` `x_norm_in` and `xw`.
 
@@ -2170,6 +2202,7 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             _ORIGINALS["ag_mm"] = ag._matmul
             _ORIGINALS["tt_mm"] = TT._matmul
             _ORIGINALS["ag_pmm_or"] = ag._pair_mm_or
+            _ORIGINALS["ag_closure_grad"] = ag.Tensor.closure_grad
 
             T.TriangleMultiplication._multiply = _make_trimul_multiply_hook(_ORIGINALS["trimul_multiply"])
             T.TriangleMultiplication.__init__ = _make_trimul_init_hook(_ORIGINALS["trimul_init"])
@@ -2190,6 +2223,7 @@ def install(policy: PrecisionPolicy | None) -> PrecisionPolicy | None:
             ag._matmul = h_mm
             TT._matmul = h_mm
             ag._pair_mm_or = h_pmm
+            ag.Tensor.closure_grad = _make_closure_grad_hook(_ORIGINALS["ag_closure_grad"])
 
         _ACTIVE_POLICY = policy
         return prev
@@ -2216,6 +2250,7 @@ def _uninstall_locked() -> None:
     ag._matmul = _ORIGINALS["ag_mm"]
     TT._matmul = _ORIGINALS["tt_mm"]
     ag._pair_mm_or = _ORIGINALS["ag_pmm_or"]
+    ag.Tensor.closure_grad = _ORIGINALS["ag_closure_grad"]
     _ORIGINALS.clear()
 
 
