@@ -1763,6 +1763,7 @@ class DeviceWinnerGlue:
 
     def _trace_key(
         self, n_tok: int, m1_tok, trunk_dtype, dev_masters: Mapping[str, Any], b_local: int = 1,
+        cf_is_2d: bool = False,
     ) -> tuple:
         def _addr(t):
             return t.buffer_address() if hasattr(t, "buffer_address") else id(t)
@@ -1770,6 +1771,7 @@ class DeviceWinnerGlue:
         return (
             int(b_local),
             int(n_tok),
+            bool(cf_is_2d),
             m1_tok is not None,
             None if m1_tok is None else str(m1_tok.dtype),
             str(trunk_dtype),
@@ -1818,7 +1820,14 @@ class DeviceWinnerGlue:
         else:
             s_i_dev = s_i_raw
 
-        c0_raw = _exact_f32_mm(cf_tt, w_cf_pad, transpose_b=True, cfg=cfg)
+        # When cf_tt is row-constant [b_loc, 1, cf_pad], broadcast+mask on device in one op
+        # (bit-identical to CPU 3D expand+mask while saving ~75 ms CPU + 84 MB PCIe H2D).
+        if int(cf_tt.shape[1]) == 1 and n_tok > 1 and m_f32 is not None:
+            cf_eff = ttnn.multiply(cf_tt, m_f32)
+            c0_raw = _exact_f32_mm(cf_eff, w_cf_pad, transpose_b=True, cfg=cfg)
+            ttnn.deallocate(cf_eff)
+        else:
+            c0_raw = _exact_f32_mm(cf_tt, w_cf_pad, transpose_b=True, cfg=cfg)
         if m_f32 is not None:
             c0_dev = ttnn.multiply(c0_raw, m_f32)
             ttnn.deallocate(c0_raw)
@@ -1950,9 +1959,16 @@ class DeviceWinnerGlue:
             ttnn.deallocate(d_c0)
         else:
             d_c0_m = d_c0
-        dw_cf_pad = _mm2d_t_a(d_c0_m, cf_tt)
-        if consume_saved:
-            ttnn.deallocate(cf_tt)
+        if int(cf_tt.shape[1]) == 1 and int(d_c0_m.shape[1]) > 1 and m_f32 is not None:
+            cf_3d = ttnn.multiply(cf_tt, m_f32)
+            dw_cf_pad = _mm2d_t_a(d_c0_m, cf_3d)
+            ttnn.deallocate(cf_3d)
+            if consume_saved:
+                ttnn.deallocate(cf_tt)
+        else:
+            dw_cf_pad = _mm2d_t_a(d_c0_m, cf_tt)
+            if consume_saved:
+                ttnn.deallocate(cf_tt)
         dw_cf = _unpad_cols_dev(dw_cf_pad, self._cf_orig_in)
         if dw_cf is not dw_cf_pad:
             ttnn.deallocate(dw_cf_pad)
@@ -2157,6 +2173,11 @@ class DeviceWinnerGlue:
         n_ex = int(mask.shape[0])
         n_tok = int(mask.shape[1])
 
+        # Live trainable embeddings ONLY (5 tiny nn.Embeddings with autograd enabled, ~2 ms total!).
+        ir_parts, ir_dyn_cat = self.split.ir.eval_dynamic(stacked_bw, grad=True)
+        cf_parts, cf_dyn_cat = self.split.cf.eval_dynamic(stacked_bw, grad=True)
+
+        cf_row_2d = None
         if prefetched is not None:
             is_k1_id = (win_indices is None) or (k_local == 1 and all(int(w) == 0 for w in win_indices))
             if is_k1_id:
@@ -2164,51 +2185,87 @@ class DeviceWinnerGlue:
                 if prefetched.cf_static is not None:
                     cf_buf = prefetched.cf_static
                 else:
-                    cf_row = prefetched.cf_static_2d
-                    cf_buf = cf_row.unsqueeze(1).expand(n_ex, n_tok, int(cf_row.shape[-1])).clone()
-                    cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
-                        cf_buf[:, :, :self.split.cf.total_dim], mask,
-                    )
+                    cf_row_2d = prefetched.cf_static_2d
+                    cf_buf = None
             else:
                 flat_idx = torch.tensor([r * k_local + int(w) for r, w in enumerate(win_indices)], dtype=torch.long)
                 ir_pad = prefetched.ir_static.index_select(0, flat_idx)
                 if prefetched.cf_static is not None:
                     cf_buf = prefetched.cf_static.index_select(0, flat_idx)
                 else:
-                    cf_row = prefetched.cf_static_2d.index_select(0, flat_idx)
-                    cf_buf = cf_row.unsqueeze(1).expand(n_ex, n_tok, int(cf_row.shape[-1])).clone()
-                    cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
-                        cf_buf[:, :, :self.split.cf.total_dim], mask,
-                    )
+                    cf_row_2d = prefetched.cf_static_2d.index_select(0, flat_idx)
+                    cf_buf = None
             if int(ir_pad.shape[-1]) < self._ir_pad_in:
                 ir_pad = torch.nn.functional.pad(ir_pad, (0, self._ir_pad_in - int(ir_pad.shape[-1])))
-            if int(cf_buf.shape[-1]) < self._cf_pad_in:
-                cf_buf = torch.nn.functional.pad(cf_buf, (0, self._cf_pad_in - int(cf_buf.shape[-1])))
         else:
             ir_pad = self.split.ir.build_static_template(stacked_bw, pad_to=self._ir_pad_in)
             cf_buf = self.split.cf.build_static_template(stacked_bw, pad_to=self._cf_pad_in)
 
-        # Live trainable embeddings ONLY (5 tiny nn.Embeddings with autograd enabled, ~2 ms total!).
-        ir_parts, ir_dyn_cat = self.split.ir.eval_dynamic(stacked_bw, grad=True)
-        cf_parts, cf_dyn_cat = self.split.cf.eval_dynamic(stacked_bw, grad=True)
+        cf_is_2d = False
         with torch.no_grad():
             for feat, c0, c1 in ir_parts:
                 ir_pad[:, :, c0:c1] = feat.detach()
-            for feat, c0, c1 in cf_parts:
-                cf_buf[:, :, c0:c1] = feat.detach()
 
-            # Fill recycle_remaining column(s) at [rem_col0 : rem_col0 + rem_dim].
             rem_col0 = self.split.cf.rem_col0
             rem_dim = self.split.cf.rem_dim
-            if rem_dim > 0:
-                if recycle_remaining is not None:
-                    rem_creator = self.split.cf.rem_creator
-                    rv = rem_creator({**stacked_bw, "recycle_remaining": recycle_remaining}).to(torch.float32)
-                    rv = _fc_expand(rv, n_tok)
-                    rv = self.glue.cond_factory.apply_padding_mask(rv, mask)
-                    cf_buf[:, :, rem_col0:rem_col0 + rem_dim] = rv
-                else:
-                    cf_buf[:, :, rem_col0:rem_col0 + rem_dim] = 0.0
+            if cf_row_2d is not None and m1_tok is not None:
+                # Fast path: keep cf 2D [n_ex, cf_pad] on CPU (~328 KB vs 84 MB) and broadcast+mask
+                # on device inside the traced forward pass (~0.08 ms vs ~75 ms CPU expand).
+                cf_2d = cf_row_2d.clone()
+                if int(cf_2d.shape[-1]) < self._cf_pad_in:
+                    cf_2d = torch.nn.functional.pad(cf_2d, (0, self._cf_pad_in - int(cf_2d.shape[-1])))
+                m_bool = mask > 0.5
+                first_idx = m_bool.to(torch.int64).argmax(dim=-1)
+                ex_idx = torch.arange(n_ex, device=mask.device)
+                ones_m = m_bool.any(dim=-1, keepdim=True).to(torch.float32)
+                dyn_row_const = True
+                for feat, c0, c1 in cf_parts:
+                    fd = feat.detach()
+                    f0 = fd[ex_idx, first_idx]
+                    if not bool(((fd == f0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):
+                        dyn_row_const = False
+                        break
+                    cf_2d[:, c0:c1] = f0 * ones_m
+                if dyn_row_const and rem_dim > 0:
+                    if recycle_remaining is not None:
+                        rem_creator = self.split.cf.rem_creator
+                        rv = rem_creator({**stacked_bw, "recycle_remaining": recycle_remaining}).to(torch.float32)
+                        if rv.ndim == 2:
+                            cf_2d[:, rem_col0:rem_col0 + rem_dim] = rv * ones_m
+                        elif rv.ndim == 3 and int(rv.shape[1]) == 1:
+                            cf_2d[:, rem_col0:rem_col0 + rem_dim] = rv[:, 0, :] * ones_m
+                        else:
+                            rv3 = _fc_expand(rv, n_tok)
+                            r0 = rv3[ex_idx, first_idx]
+                            if bool(((rv3 == r0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):
+                                cf_2d[:, rem_col0:rem_col0 + rem_dim] = r0 * ones_m
+                            else:
+                                dyn_row_const = False
+                    else:
+                        cf_2d[:, rem_col0:rem_col0 + rem_dim] = 0.0
+                if dyn_row_const:
+                    cf_buf = cf_2d.unsqueeze(1)
+                    cf_is_2d = True
+
+            if not cf_is_2d:
+                if cf_buf is None:
+                    cf_buf = cf_row_2d.unsqueeze(1).expand(n_ex, n_tok, int(cf_row_2d.shape[-1])).clone()
+                    cf_buf[:, :, :self.split.cf.total_dim] = self.glue.cond_factory.apply_padding_mask(
+                        cf_buf[:, :, :self.split.cf.total_dim], mask,
+                    )
+                if int(cf_buf.shape[-1]) < self._cf_pad_in:
+                    cf_buf = torch.nn.functional.pad(cf_buf, (0, self._cf_pad_in - int(cf_buf.shape[-1])))
+                for feat, c0, c1 in cf_parts:
+                    cf_buf[:, :, c0:c1] = feat.detach()
+                if rem_dim > 0:
+                    if recycle_remaining is not None:
+                        rem_creator = self.split.cf.rem_creator
+                        rv = rem_creator({**stacked_bw, "recycle_remaining": recycle_remaining}).to(torch.float32)
+                        rv = _fc_expand(rv, n_tok)
+                        rv = self.glue.cond_factory.apply_padding_mask(rv, mask)
+                        cf_buf[:, :, rem_col0:rem_col0 + rem_dim] = rv
+                    else:
+                        cf_buf[:, :, rem_col0:rem_col0 + rem_dim] = 0.0
 
         with ag.no_grad():
             ir_tt = put_sharded(ir_pad, self.device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
@@ -2216,7 +2273,7 @@ class DeviceWinnerGlue:
             b_local = int(ir_tt.shape[0])
 
             tkey = (
-                self._trace_key(n_tok, m1_tok, trunk_dtype, dev_masters, b_local=b_local)
+                self._trace_key(n_tok, m1_tok, trunk_dtype, dev_masters, b_local=b_local, cf_is_2d=cf_is_2d)
                 if (self.tracer is not None and self.tracer.enabled) else None
             )
             tr = self._traces.get(tkey) if tkey is not None else None
@@ -2291,14 +2348,25 @@ class DeviceWinnerGlue:
         n_tok = saved["n_tok"]
         world = saved["world"]
 
+        n_ir_dyn = len(self.split.ir.dynamic_cols)
+        n_cf_dyn = len(self.split.cf.dynamic_cols)
+        want_ir_dyn = bool(n_ir_dyn > 0 and saved["ir_dyn_cat"].requires_grad)
+        want_cf_dyn = bool(n_cf_dyn > 0 and saved["cf_dyn_cat"].requires_grad)
+
         if "traced" in saved:
             tr = saved["traced"]
             with ag.no_grad():
                 ttnn.copy(ds_i, tr["ds_slot"])
                 ttnn.copy(dc_out, tr["dc_slot"])
                 ttnn.execute_trace(self.device, tr["tid_bwd"], cq_id=0, blocking=False)
-                d_ir_pad_h = read_sharded(tr["d_ir_dyn_out"], self.device).float().reshape(world, n_tok, -1)
-                d_cf_pad_h = read_sharded(tr["d_cf_dyn_out"], self.device).float().reshape(world, n_tok, -1)
+                d_ir_pad_h = (
+                    read_sharded(tr["d_ir_dyn_out"], self.device).float().reshape(world, n_tok, -1)
+                    if want_ir_dyn else None
+                )
+                d_cf_pad_h = (
+                    read_sharded(tr["d_cf_dyn_out"], self.device).float().reshape(world, n_tok, -1)
+                    if want_cf_dyn else None
+                )
                 out_grads = {k: ttnn.clone(tr["dw_out"][k]) for k in self._W_KEYS}
         else:
             with ag.no_grad():
@@ -2337,20 +2405,24 @@ class DeviceWinnerGlue:
                     for t in (cap_ir, cap_cf, cap_m1):
                         _safe_dealloc(t)
 
-            d_ir_pad_h = read_sharded(d_ir_dyn_dev, self.device).float().reshape(world, n_tok, -1)
-            d_cf_pad_h = read_sharded(d_cf_dyn_dev, self.device).float().reshape(world, n_tok, -1)
+            d_ir_pad_h = (
+                read_sharded(d_ir_dyn_dev, self.device).float().reshape(world, n_tok, -1)
+                if want_ir_dyn else None
+            )
+            d_cf_pad_h = (
+                read_sharded(d_cf_dyn_dev, self.device).float().reshape(world, n_tok, -1)
+                if want_cf_dyn else None
+            )
             ttnn.deallocate(d_ir_dyn_dev)
             ttnn.deallocate(d_cf_dyn_dev)
             out_grads = dict(zip(self._W_KEYS, dws))
 
         leaves: list[torch.Tensor] = []
         grads: list[torch.Tensor] = []
-        n_ir_dyn = len(self.split.ir.dynamic_cols)
-        n_cf_dyn = len(self.split.cf.dynamic_cols)
-        if n_ir_dyn > 0 and saved["ir_dyn_cat"].requires_grad:
+        if want_ir_dyn and d_ir_pad_h is not None:
             leaves.append(saved["ir_dyn_cat"])
             grads.append(d_ir_pad_h[:, :, :n_ir_dyn].to(saved["ir_dyn_cat"].dtype))
-        if n_cf_dyn > 0 and saved["cf_dyn_cat"].requires_grad:
+        if want_cf_dyn and d_cf_pad_h is not None:
             leaves.append(saved["cf_dyn_cat"])
             grads.append(d_cf_pad_h[:, :, :n_cf_dyn].to(saved["cf_dyn_cat"].dtype))
         if leaves:
