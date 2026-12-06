@@ -5,6 +5,22 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Added
+- **RFD4-Proteina SPMD training scaling and fast resume.** `tt-bio train` adds `--micro-bs`, `--serial-accum`,
+  `--grad-checkpoint` (per-group and pair-only activation checkpointing), `--prefetch-depth`,
+  `--resume-no-skip-data`, and `--additional-steps` for higher-throughput multi-chip training and fast
+  high-step checkpoint resumption.
+
+### Changed
+- **Faster RFD4-Proteina training on Blackhole Galaxies.** Trunk, pair stack, non-trunk heads, optimizer, and
+  multi-Galaxy cross-host gradient sync are significantly faster via fused Blackhole kernels, on-device frozen
+  autoencoder encoding, and process-isolated background data prefetching.
+
+### Fixed
+- **RFD4-Proteina training and Wormhole kernel edge cases.** Detached trunk state for `sequence_readout` and
+  `insertion` heads, refreshed the frozen Muon schedule on `--additional-steps` resume, and fixed Wormhole
+  LayerNorm reduction, width-guard, and triangle-multiplication synchronization edge cases.
+
 ## [0.51.0] - 2026-12-06
 
 ### Added
