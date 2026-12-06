@@ -291,18 +291,14 @@ def read_sharded(tt_tensor, device=None):
     return ttnn.to_torch(tt_tensor)
 
 
-def read_sharded_rm(tt_tensor, device=None, *, as_bf16: bool = False, out_buf=None):
-    """Untilize on-device (optionally casting to bfloat16) and bulk-DMA a sharded MeshDevice tensor.
+def prepare_sharded_rm(tt_tensor, *, as_bf16: bool = False):
+    """Asynchronously enqueue on-device optional bf16 typecast + untilize to ROW_MAJOR_LAYOUT.
 
-    Transfers exactly 1x bytes across all chips (zero axis-1 redundancy) and copies shards in
-    parallel into a reusable preallocated CPU torch tensor (zero page faults on steady-state steps)
-    whose buffer can be reduced in-place over TCP and re-uploaded via :func:`put_sharded` with
-    zero extra host copies.
+    Returns ``(rm_tensor, owns_rm)`` so callers can enqueue device CCL / layout work for
+    subsequent buckets before blocking on ``.cpu()`` DMA in :func:`finish_sharded_rm`.
     """
-    import torch
     import ttnn
 
-    dev = tt_tensor.device() if device is None else device
     tmp_cast = None
     tmp_rm = None
     src = tt_tensor
@@ -320,12 +316,26 @@ def read_sharded_rm(tt_tensor, device=None, *, as_bf16: bool = False, out_buf=No
                 ttnn.deallocate(tmp_cast)
                 tmp_cast = None
             src = tmp_rm
-        host_t = src.cpu() if hasattr(src, "cpu") else src
-    finally:
+    except BaseException:
         if tmp_rm is not None and tmp_rm is not tt_tensor:
             ttnn.deallocate(tmp_rm)
         if tmp_cast is not None and tmp_cast is not tt_tensor:
             ttnn.deallocate(tmp_cast)
+        raise
+    return src, (src is not tt_tensor)
+
+
+def finish_sharded_rm(rm_tensor, device=None, *, as_bf16: bool = False, out_buf=None, dealloc_rm: bool = False):
+    """Bulk-DMA a ROW_MAJOR sharded tensor prepared by :func:`prepare_sharded_rm` into ``out_buf``."""
+    import torch
+    import ttnn
+
+    dev = rm_tensor.device() if device is None else device
+    try:
+        host_t = rm_tensor.cpu() if hasattr(rm_tensor, "cpu") else rm_tensor
+    finally:
+        if dealloc_rm:
+            ttnn.deallocate(rm_tensor)
     want_dtype = torch.bfloat16 if as_bf16 else torch.float32
     w = mesh_world(dev)
     if w > 1:
@@ -364,6 +374,19 @@ def read_sharded_rm(tt_tensor, device=None, *, as_bf16: bool = False, out_buf=No
     if t.dtype != want_dtype:
         t = t.to(want_dtype)
     return t.contiguous()
+
+
+def read_sharded_rm(tt_tensor, device=None, *, as_bf16: bool = False, out_buf=None):
+    """Untilize on-device (optionally casting to bfloat16) and bulk-DMA a sharded MeshDevice tensor.
+
+    Transfers exactly 1x bytes across all chips (zero axis-1 redundancy) and copies shards in
+    parallel into a reusable preallocated CPU torch tensor (zero page faults on steady-state steps)
+    whose buffer can be reduced in-place over TCP and re-uploaded via :func:`put_sharded` with
+    zero extra host copies.
+    """
+    dev = tt_tensor.device() if device is None else device
+    rm_t, owns_rm = prepare_sharded_rm(tt_tensor, as_bf16=as_bf16)
+    return finish_sharded_rm(rm_t, dev, as_bf16=as_bf16, out_buf=out_buf, dealloc_rm=owns_rm)
 
 
 def read_rep0(tt_tensor, device=None):

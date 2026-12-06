@@ -262,8 +262,11 @@ _RING_HDR = struct.Struct("!IIQ")  # (seq, chunk_idx, nbytes)
 _STREAM_HDR = struct.Struct("!I")   # (stream_idx,) handshake on each TCP stream
 _SOCK_BUF = 16 * 1024 * 1024       # 16 MiB SO_SNDBUF / SO_RCVBUF for 100GbE / RoCE LANs
 _SEND_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB slices so PEP 475 sendall timeout tracks progress
+_RECV_ACC_CHUNK_F32 = 512 * 1024     # 512 KiB L2-resident sub-chunk (131k fp32) overlapping recv + add
+_RECV_ACC_CHUNK_BF16 = 512 * 1024    # 512 KiB L2-resident sub-chunk (262k bf16) overlapping recv + add
 _DEFAULT_RING_STREAMS = 8          # parallel TCP streams per hop (saturates 100GbE on 1 port)
 _STRIPE_THRESHOLD_ELEMS = 65536    # 256 KiB float32; smaller payloads use stream 0 directly
+_TCP_QUICKACK = getattr(socket, "TCP_QUICKACK", None)
 
 
 def _bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -284,6 +287,21 @@ def _f32_to_bf16_u16(f32: np.ndarray) -> np.ndarray:
 
 
 _TORCH_BF16_MOD = None  # lazily populated on first bf16 add; preserves zero-torch import
+_TORCH_BF16_LOCK = threading.Lock()
+
+
+def _init_bf16_backend():
+    """Initialize torch bf16 backend once under lock (avoids 8-thread import race)."""
+    global _TORCH_BF16_MOD
+    if _TORCH_BF16_MOD is None:
+        with _TORCH_BF16_LOCK:
+            if _TORCH_BF16_MOD is None:
+                try:
+                    import torch as _t
+                    _TORCH_BF16_MOD = _t
+                except Exception:
+                    _TORCH_BF16_MOD = False
+    return _TORCH_BF16_MOD
 
 
 def _bf16_add_inplace(dst_u16: np.ndarray, src_u16: np.ndarray) -> None:
@@ -293,18 +311,65 @@ def _bf16_add_inplace(dst_u16: np.ndarray, src_u16: np.ndarray) -> None:
     temporary allocations, bit-identical to fp32 widen + add + RNE round), falling back to pure
     NumPy when torch is absent.
     """
-    global _TORCH_BF16_MOD
-    if _TORCH_BF16_MOD is None:
-        try:
-            import torch as _t
-            _TORCH_BF16_MOD = _t
-        except Exception:
-            _TORCH_BF16_MOD = False
-    if _TORCH_BF16_MOD:
-        _t = _TORCH_BF16_MOD
+    _t = _TORCH_BF16_MOD if _TORCH_BF16_MOD is not None else _init_bf16_backend()
+    if _t:
         _t.from_numpy(dst_u16).view(_t.bfloat16).add_(_t.from_numpy(src_u16).view(_t.bfloat16))
         return
     dst_u16[:] = _f32_to_bf16_u16(_bf16_u16_to_f32(dst_u16) + _bf16_u16_to_f32(src_u16))
+
+
+def _quickack(sock: socket.socket) -> None:
+    if _TCP_QUICKACK is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, _TCP_QUICKACK, 1)
+        except OSError:
+            pass
+
+
+class _StreamSender:
+    """Dedicated per-stream sender thread eliminating per-hop ThreadPoolExecutor overhead."""
+
+    def __init__(self, sock: socket.socket, chunk_bytes: int, name: str):
+        self._sock = sock
+        self._chunk_bytes = chunk_bytes
+        self._req: queue.SimpleQueue = queue.SimpleQueue()
+        self._done = threading.Event()
+        self._err: Optional[BaseException] = None
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        sock = self._sock
+        chunk_bytes = self._chunk_bytes
+        while True:
+            item = self._req.get()
+            if item is None:
+                return
+            hdr, mv = item
+            try:
+                sock.sendall(hdr)
+                if len(mv):
+                    _send_all_chunked(sock, mv, chunk_bytes)
+                self._err = None
+            except BaseException as e:
+                self._err = e
+            self._done.set()
+
+    def start(self, hdr: bytes, mv: memoryview) -> None:
+        self._done.clear()
+        self._req.put((hdr, mv))
+
+    def wait(self, rank: int, seq: int) -> None:
+        self._done.wait()
+        if self._err is not None:
+            e = self._err
+            self._err = None
+            raise ConnectionError(
+                f"TCP ring send failed on rank {rank} (seq={seq}): {e}") from e
+
+    def close(self) -> None:
+        self._req.put(None)
+        self._thread.join(timeout=2.0)
 
 
 def parse_host_ring(spec: str) -> list[tuple[str, int]]:
@@ -433,6 +498,7 @@ class TcpRingAllReduce:
         self._recv_buf = bytearray()
         self._stream_recv_bufs: list[bytearray] = []
         self._stream_rhdrs: list[bytearray] = []
+        self._stream_senders: list[_StreamSender] = []
         self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._stream_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._closed = False
@@ -543,8 +609,14 @@ class TcpRingAllReduce:
         self._recv_socks = [s for s in accepted if s is not None]
         self._send_sock = self._send_socks[0]
         self._recv_sock = self._recv_socks[0]
-        self._stream_recv_bufs: list[bytearray] = [bytearray() for _ in range(self.streams)]
+        self._stream_recv_bufs: list[bytearray] = [
+            bytearray(_RECV_ACC_CHUNK_F32) for _ in range(self.streams)
+        ]
         self._stream_rhdrs: list[bytearray] = [bytearray(_RING_HDR.size) for _ in range(self.streams)]
+        self._stream_senders: list[_StreamSender] = [
+            _StreamSender(self._send_socks[sid], self._send_chunk_bytes, f"ring-tx-r{self.rank}-s{sid}")
+            for sid in range(self.streams)
+        ]
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=self.streams, thread_name_prefix=f"ring-send-r{self.rank}")
         self._stream_pool = (
@@ -746,46 +818,39 @@ class TcpRingAllReduce:
         Sub-stripes each of the ``H`` global ring chunks ``[offsets[c], offsets[c+1])`` across
         ``self.streams`` so every element stays in the exact same ring chunk as ``streams=1``
         (guaranteeing 0.0 ULP bit-identity with single-stream) while eliminating inter-stream
-        synchronization barriers across all ``2*(H-1)`` hops.
+        synchronization barriers across all ``2*(H-1)`` hops. Phase-1 reduce-scatter streams
+        payloads through a fixed L2-resident scratch buffer so SIMD accumulation overlaps NIC
+        reception into kernel socket buffers with zero DRAM scratch spill.
         """
-        assert self._pool is not None
         H = self.world
         S = self.streams
         rank = self.rank
         elem_b = 2 if is_bf16 else 4
         slices: list[tuple[int, int]] = []
-        max_chunk = 0
         for c in range(H):
             c0, c1 = offsets[c], offsets[c + 1]
             sb, sr = divmod(c1 - c0, S)
             lo = c0 + sid * sb + min(sid, sr)
             sz = sb + (1 if sid < sr else 0)
-            if sz > max_chunk:
-                max_chunk = sz
             slices.append((lo, lo + sz))
 
+        acc_chunk_bytes = _RECV_ACC_CHUNK_BF16 if is_bf16 else _RECV_ACC_CHUNK_F32
+        acc_chunk_elems = acc_chunk_bytes // elem_b
         rbuf = self._stream_recv_bufs[sid]
-        need_b = max_chunk * elem_b
-        if len(rbuf) < need_b:
-            rbuf = bytearray(need_b)
+        if len(rbuf) < acc_chunk_bytes:
+            rbuf = bytearray(acc_chunk_bytes)
             self._stream_recv_bufs[sid] = rbuf
         rbuf_mv = memoryview(rbuf)
         rhdr = self._stream_rhdrs[sid]
         rhdr_mv = memoryview(rhdr)
 
-        ssock = self._send_socks[sid]
+        sender = self._stream_senders[sid]
         rsock = self._recv_socks[sid]
-        chunk_bytes = self._send_chunk_bytes
         bsent = 0
         brecv = 0
         seq = base_seq
 
-        def _do_send(hdr_bytes: bytes, mv: memoryview) -> None:
-            ssock.sendall(hdr_bytes)
-            if len(mv):
-                _send_all_chunked(ssock, mv, chunk_bytes)
-
-        # Phase 1: Reduce-scatter (H - 1 steps), overlapping send with disjoint chunk accumulate.
+        # Phase 1: Reduce-scatter (H - 1 steps), overlapping send + L2-chunked recv+accumulate.
         for step in range(H - 1):
             send_idx = (rank - step) % H
             recv_idx = (rank - step - 1) % H
@@ -793,9 +858,10 @@ class TcpRingAllReduce:
             r0, r1 = slices[recv_idx]
             smv = memoryview(flat[s0:s1]).cast("B")
             shdr = _RING_HDR.pack(seq, send_idx, len(smv))
-            sfut = self._pool.submit(_do_send, shdr, smv)
+            sender.start(shdr, smv)
 
             _recv_exact(rsock, rhdr_mv)
+            _quickack(rsock)
             rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
             exp_b = (r1 - r0) * elem_b
             if rseq != seq:
@@ -807,18 +873,20 @@ class TcpRingAllReduce:
             if rlen != exp_b:
                 raise RuntimeError(
                     f"TCP ring frame size mismatch on rank {rank}: expected {exp_b}, got {rlen}")
-            cnt = r1 - r0
-            if cnt:
-                _recv_exact(rsock, rbuf_mv[:exp_b])
+            pos = r0
+            rem_e = r1 - r0
+            while rem_e > 0:
+                step_e = rem_e if rem_e < acc_chunk_elems else acc_chunk_elems
+                step_b = step_e * elem_b
+                _recv_exact(rsock, rbuf_mv[:step_b])
                 if is_bf16:
-                    _bf16_add_inplace(flat[r0:r1], np.frombuffer(rbuf, dtype=np.uint16, count=cnt))
+                    _bf16_add_inplace(flat[pos:pos + step_e], np.frombuffer(rbuf, dtype=np.uint16, count=step_e))
                 else:
-                    flat[r0:r1] += np.frombuffer(rbuf, dtype=np.float32, count=cnt)
-            try:
-                sfut.result()
-            except BaseException as e:
-                raise ConnectionError(
-                    f"TCP ring send failed on rank {rank} (seq={seq}): {e}") from e
+                    flat[pos:pos + step_e] += np.frombuffer(rbuf, dtype=np.float32, count=step_e)
+                pos += step_e
+                rem_e -= step_e
+            _quickack(rsock)
+            sender.wait(rank, seq)
             bsent += _RING_HDR.size + len(smv)
             brecv += _RING_HDR.size + rlen
             seq += 1
@@ -831,9 +899,10 @@ class TcpRingAllReduce:
             r0, r1 = slices[recv_idx]
             smv = memoryview(flat[s0:s1]).cast("B")
             shdr = _RING_HDR.pack(seq, send_idx, len(smv))
-            sfut = self._pool.submit(_do_send, shdr, smv)
+            sender.start(shdr, smv)
 
             _recv_exact(rsock, rhdr_mv)
+            _quickack(rsock)
             rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
             exp_b = (r1 - r0) * elem_b
             if rseq != seq:
@@ -847,11 +916,8 @@ class TcpRingAllReduce:
                     f"TCP ring frame size mismatch on rank {rank}: expected {exp_b}, got {rlen}")
             if rlen:
                 _recv_exact(rsock, memoryview(flat[r0:r1]).cast("B"))
-            try:
-                sfut.result()
-            except BaseException as e:
-                raise ConnectionError(
-                    f"TCP ring send failed on rank {rank} (seq={seq}): {e}") from e
+                _quickack(rsock)
+            sender.wait(rank, seq)
             bsent += _RING_HDR.size + len(smv)
             brecv += _RING_HDR.size + rlen
             seq += 1
@@ -1086,6 +1152,7 @@ class TcpRingAllReduce:
             offsets.append(offsets[-1] + base + (1 if i < rem else 0))
 
         if S > 1 and self._stream_pool is not None and n >= _STRIPE_THRESHOLD_ELEMS:
+            _init_bf16_backend()
             base_seq = self._seq + 1
             self._seq += 2 * (H - 1)
             futs = [
@@ -1147,6 +1214,9 @@ class TcpRingAllReduce:
         if self._closed:
             return
         self._closed = True
+        for sender in self._stream_senders:
+            sender.close()
+        self._stream_senders = []
         for s in (*self._send_socks, *self._recv_socks):
             try:
                 s.close()

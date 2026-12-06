@@ -995,21 +995,50 @@ class DeviceCCLReducer:
         for z in owned_zeros:
             _safe_dealloc(z)
 
+        # Pre-enqueue ROW_MAJOR conversions for all packed groups before syncing to avoid serial bubbles.
+        wg_rm = []
+        for wg, red in wg_reduced:
+            if (
+                hasattr(ttnn, "to_layout")
+                and getattr(red, "layout", None) == ttnn.TILE_LAYOUT
+                and len(red.shape) >= 2
+            ):
+                rm = ttnn.to_layout(red, ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.deallocate(red)
+                wg_rm.append((wg, rm))
+            else:
+                wg_rm.append((wg, red))
+
+        sg_rm = []
+        for sg, red in sg_reduced:
+            if (
+                hasattr(ttnn, "to_layout")
+                and getattr(red, "layout", None) == ttnn.TILE_LAYOUT
+                and len(red.shape) >= 2
+            ):
+                rm = ttnn.to_layout(red, ttnn.ROW_MAJOR_LAYOUT)
+                ttnn.deallocate(red)
+                sg_rm.append((sg, rm))
+            else:
+                sg_rm.append((sg, red))
+
         ttnn.synchronize_device(device)
         t_d2h0 = _time.perf_counter()
         parts: list[np.ndarray] = []
         wg_meta: list[tuple[object, Tuple[int, ...], int]] = []
-        for wg, red in wg_reduced:
-            arr, shp = _read_packed_rep0(red)
+        for wg, red in wg_rm:
+            arr = read_rep0(red, device).detach().to(torch.float32).contiguous().numpy()
             ttnn.deallocate(red)
-            parts.append(arr)
+            shp = tuple(int(d) for d in arr.shape)
+            parts.append(arr.ravel())
             wg_meta.append((wg, shp, arr.size))
 
         sg_meta: list[tuple[object, Tuple[int, ...], int]] = []
-        for sg, red in sg_reduced:
-            arr, shp = _read_packed_rep0(red)
+        for sg, red in sg_rm:
+            arr = read_rep0(red, device).detach().to(torch.float32).contiguous().numpy()
             ttnn.deallocate(red)
-            parts.append(arr)
+            shp = tuple(int(d) for d in arr.shape)
+            parts.append(arr.ravel())
             sg_meta.append((sg, shp, arr.size))
 
         skipped_meta: list[tuple[str, Tuple[int, ...], int]] = []
@@ -1070,7 +1099,7 @@ class DeviceCCLReducer:
         off = 0
 
         for wg, shp, sz in state["wg_meta"]:
-            t_cpu = torch.from_numpy(flat[off:off + sz].reshape(shp).copy())
+            t_cpu = torch.from_numpy(flat[off:off + sz].reshape(shp))
             off += sz
             reduced = put_replicated(t_cpu, device, dtype=ttnn.float32)
             pad_r = wg.padded_rows - wg.total_rows
@@ -1246,6 +1275,74 @@ def plan_spmd_muon_shards(
         width_groups=tuple(width_groups),
         sharded_names=frozenset(sharded),
     )
+
+
+def split_width_groups_for_xhost(
+    width_groups: Sequence[SPMDMuonWidthGroup],
+    mesh_shape: Tuple[int, int],
+    *,
+    max_chunk_bytes: int = 96 * 1024 * 1024,
+) -> Tuple[SPMDMuonWidthGroup, ...]:
+    """Partition large ``SPMDMuonWidthGroup``s along bucket boundaries and order smallest-first.
+
+    Prevents a single giant width group (e.g. ``cols=768``, ~420 MB) from serializing PCIe D2H,
+    100GbE TCP ring transfer, PCIe H2D, and ``AG_axis1``. Every resulting sub-group preserves
+    ``TILE * cm`` row-block alignment and produces bit-identical ``grad_shards[slot.shape]``
+    entries while enabling full D2H || TCP || H2D || AG_axis1 pipeline overlap.
+    """
+    rm, cm = int(mesh_shape[0]), int(mesh_shape[1])
+    block_quantum = TILE * cm
+    max_b = max(1, int(max_chunk_bytes))
+    sub_groups: List[SPMDMuonWidthGroup] = []
+
+    def _emit(cols: int, slots: List[SPMDMuonBucketSlot]) -> None:
+        rebased: List[SPMDMuonBucketSlot] = []
+        off = 0
+        for s in slots:
+            rebased.append(
+                SPMDMuonBucketSlot(
+                    shape=s.shape,
+                    names=s.names,
+                    k_shard=s.k_shard,
+                    k_pad=s.k_pad,
+                    slot_off=off,
+                )
+            )
+            off += s.k_shard * s.m
+        row_block_h = math.ceil(off / block_quantum) * block_quantum
+        sub_groups.append(
+            SPMDMuonWidthGroup(
+                cols=cols,
+                row_block_raw=off,
+                row_block_h=row_block_h,
+                full_rows=rm * row_block_h,
+                buckets=tuple(rebased),
+            )
+        )
+
+    for wg in width_groups:
+        wg_bytes = wg.full_rows * wg.cols * 4
+        if wg_bytes <= max_b or len(wg.buckets) <= 1:
+            sub_groups.append(wg)
+            continue
+        cur: List[SPMDMuonBucketSlot] = []
+        cur_rows = 0
+        for s in wg.buckets:
+            s_rows = s.k_shard * s.m
+            cand_h = math.ceil((cur_rows + s_rows) / block_quantum) * block_quantum
+            cand_bytes = rm * cand_h * wg.cols * 4
+            if cur and cand_bytes > max_b:
+                _emit(wg.cols, cur)
+                cur = [s]
+                cur_rows = s_rows
+            else:
+                cur.append(s)
+                cur_rows += s_rows
+        if cur:
+            _emit(wg.cols, cur)
+
+    sub_groups.sort(key=lambda g: (g.full_rows * g.cols, g.cols, g.buckets[0].shape))
+    return tuple(sub_groups)
 
 
 class SPMDMuonSharder:
