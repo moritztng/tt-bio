@@ -4640,17 +4640,29 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 # and before background prefetch calls prepare_encode().
                 live_bridge.ae_encoder._ensure_loaded()
 
-        def _sync_host_glue_params():
+        def _sync_host_glue_params() -> bool:
             if not host_glue_params:
-                return
-            from tt_bio.train.mesh_dp import read_rep0
+                return False
+            from tt_bio.train.mesh_dp import mesh_world, read_rep0
+            mw = mesh_world(dev)
             with torch.no_grad():
+                pending = []
                 for name, p in host_glue_params.items():
                     dm = opt.master.get(name)
                     if dm is None:
                         continue
-                    arr = read_rep0(dm).float().reshape(p.shape).to(p.dtype)
-                    p.copy_(arr)
+                    if mw > 1:
+                        s0 = ttnn.get_device_tensors(dm)[0]
+                        pending.append((p, ttnn.from_device(s0, blocking=False)))
+                    else:
+                        arr = read_rep0(dm).float().reshape(p.shape).to(p.dtype)
+                        p.copy_(arr)
+                if pending:
+                    ttnn.synchronize_device(dev)
+                    for p, h in pending:
+                        p.copy_(ttnn.to_torch(h).float().reshape(p.shape).to(p.dtype))
+                    return True
+            return False
 
         if real and a.cand_pair == "card" and res_pair is None:
             pair_card()
@@ -5363,16 +5375,19 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     order = sorted(names)
                     hits = ax.sum_scalars([float(nm not in dead) for nm in order])
                     dead = {nm for nm, h in zip(order, hits) if h == 0.0}
-                ttnn.synchronize_device(dev)
+                if a.phase_timing or spmd_tracer is None or _skipped_nan:
+                    ttnn.synchronize_device(dev)
                 t2c = time.time()
                 mark("rebuild")
+                _synced_after_refold = False
                 if not _skipped_nan:
                     if spmd_tracer is not None:
                         spmd_tracer.run_refold(dfolds, opt.master, refold_dev_hook)
-                        _sync_host_glue_params()
+                        _synced_after_refold = bool(_sync_host_glue_params())
                     else:
                         dfolds.refold(opt.master, on_refold=refold_hook)
-                ttnn.synchronize_device(dev)
+                if not _synced_after_refold:
+                    ttnn.synchronize_device(dev)
                 t3 = time.time()
                 del s, z, st
                 pcie_snap = PM.take() if PM else None

@@ -988,3 +988,55 @@ def test_shm_pack_unpack_torch_and_numpy_writable() -> None:
         shm.close()
         shm.unlink()
 
+
+def test_finish_many_inplace_bit_exact_with_numpy() -> None:
+    """Vectorized PyTorch float64 corruption in finish_many_inplace matches NumPy bit-for-bit."""
+    from tt_bio.train.rfd4_data import RFD4BatchBridge
+
+    world, mbs, K, N, D = 4, 2, 1, 16, 8
+    M = world * mbs
+    rng = np.random.default_rng(123)
+    z_np = rng.standard_normal((M, N, D)).astype(np.float32)
+    emit_ll = (rng.random((M, K, N)) > 0.15).astype(np.float64)
+    t_ll = rng.random((M, K)).astype(np.float64)
+    x0_ll = rng.standard_normal((M, K, N, D)).astype(np.float64)
+
+    class _FakeAE:
+        def encode_prepared(self, _prepped, noise=None):
+            return {"z_latent": torch.from_numpy(z_np.copy())}
+
+    bridge = object.__new__(RFD4BatchBridge)
+    bridge.ae_encoder = _FakeAE()
+    bridge.latent_dim = D
+    bridge.exploration_k = K
+
+    rank_bts = [
+        {
+            "x_1": {"local_latents": torch.zeros((mbs * K, N, D), dtype=torch.float32)},
+            "x_t": {"local_latents": torch.zeros((mbs * K, N, D), dtype=torch.float32)},
+        }
+        for _ in range(world)
+    ]
+    prepped = {
+        "entries": [],
+        "batched_ae": {
+            "indices": list(range(M)),
+            "N": N,
+            "noise": None,
+            "prepped": object(),
+            "ll_stacked": {"emit_ll": emit_ll, "t_ll": t_ll, "x0_ll": x0_ll},
+        },
+    }
+    xt_all, _ = bridge.finish_many_inplace(prepped, rank_bts, world=world, mbs=mbs)
+
+    z_f64 = z_np.astype(np.float64)[:, None, :, :]
+    emit_e = emit_ll[..., None]
+    t_e = t_ll[:, :, None, None]
+    ref_x1 = torch.from_numpy((z_f64 * emit_e).astype(np.float32)).reshape(world, mbs * K, N, D)
+    ref_xt = torch.from_numpy((((1.0 - t_e) * x0_ll + t_e * (z_f64 * emit_e)) * emit_e).astype(np.float32))
+    assert torch.equal(xt_all, ref_xt.reshape(world * mbs * K, N, D))
+    for r in range(world):
+        assert torch.equal(rank_bts[r]["x_1"]["local_latents"], ref_x1[r])
+        assert torch.equal(rank_bts[r]["x_t"]["local_latents"], ref_xt.reshape(world, mbs * K, N, D)[r])
+
+
