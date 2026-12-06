@@ -1295,10 +1295,23 @@ def _live_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
                 try:
                     state = [0]
                     desc = _pack_tensors_to_shm(res, shms[slot_idx].buf, state)
+                    if _os.environ.get("TT_BIO_PF_DEBUG"):
+                        print(
+                            f"[PF_LIVE_PROC] step={step_idx} shm={state[0]/(1<<20):.1f}MiB/"
+                            f"{len(shms[slot_idx].buf)/(1<<20):.1f}MiB",
+                            flush=True,
+                        )
                     res_conn.send_bytes(
                         _pickle.dumps(("shm", step_idx, slot_idx, desc), protocol=_pickle.HIGHEST_PROTOCOL)
                     )
                 except _ShmOverflow:
+                    import sys as _sys_ov
+                    print(
+                        f"[PF_LIVE_PROC] WARNING: _ShmOverflow step={step_idx} "
+                        f"(slot={len(shms[slot_idx].buf)/(1<<20):.1f}MiB) — falling back to pipe",
+                        file=_sys_ov.stderr,
+                        flush=True,
+                    )
                     res_conn.send_bytes(
                         _pickle.dumps(("raw", step_idx, res), protocol=_pickle.HIGHEST_PROTOCOL)
                     )
@@ -1387,7 +1400,7 @@ class _LiveProcessPrefetcher:
         self._req_w = None
         self._res_r = None
         self._shms: list = []
-        _max_pf_depth = max(1, int(os.environ.get("TT_BIO_LIVE_PF_MAX_DEPTH", "6") or 6))
+        _max_pf_depth = max(1, int(os.environ.get("TT_BIO_LIVE_PF_MAX_DEPTH", "4") or 4))
         self.prefetch_depth = max(1, min(int(prefetch_depth), _max_pf_depth))
         self._n_slots = self.prefetch_depth + 2
         self._pending: dict[int, int] = {}
@@ -1410,14 +1423,13 @@ class _LiveProcessPrefetcher:
         n_tok = int(sample_bt["padding_mask"].shape[1])
         k_per_item = int(sample_bt["padding_mask"].shape[0])
         tot_b = world * mbs * k_per_item
-        _pair_mult = 2 + (len(cond_reg._channels) if cond_reg is not None else 0)
         est_bytes = (
             tot_b * n_tok * ir_pad_in * 4
             + tot_b * n_tok * cf_pad_in * 4
-            + tot_b * n_tok * n_tok * 4 * min(6, _pair_mult)
-            + tot_b * n_tok * (4096 if mode == "partial_ae" else 1024)
+            + tot_b * n_tok * n_tok * 4 * 6
+            + tot_b * n_tok * (8192 if mode == "partial_ae" else 2048)
         )
-        slot_bytes = max(64 << 20, int(est_bytes * 1.25))
+        slot_bytes = max(64 << 20, int(est_bytes * 1.5))
 
         try:
             self._shms = [_shm.SharedMemory(create=True, size=slot_bytes) for _ in range(self._n_slots)]
