@@ -46,6 +46,7 @@ void kernel_main() {
 
     uint32_t page = first_tile;
     uint32_t col = ROW_CLAMP ? (first_tile % Wt) : 0;
+    uint32_t cb_pos = 0;
 
     for (uint32_t i = 0; i < num_tiles; ) {
         uint32_t n = (num_tiles - i < GRAN) ? (num_tiles - i) : GRAN;
@@ -53,6 +54,10 @@ void kernel_main() {
             const uint32_t row_rem = Wt - col;
             if (n > row_rem) {
                 n = row_rem;
+            }
+            const uint32_t ring_rem = (2 * GRAN) - cb_pos;
+            if (n > ring_rem) {
+                n = ring_rem;
             }
         }
 
@@ -79,6 +84,10 @@ void kernel_main() {
         page += n;
         i += n;
         if constexpr (ROW_CLAMP) {
+            cb_pos += n;
+            if (cb_pos == 2 * GRAN) {
+                cb_pos = 0;
+            }
             col += n;
             if (col == Wt) {
                 col = 0;

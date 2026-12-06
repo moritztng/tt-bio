@@ -81,12 +81,17 @@ void kernel_main() {
     } else {
         uint32_t page = first_unit;
         uint32_t col = MASKED ? (first_unit % Wt) : 0;
+        uint32_t cb_pos = 0;
         for (uint32_t i = 0; i < num_units; ) {
             uint32_t n = (num_units - i < GRAN) ? (num_units - i) : GRAN;
             if constexpr (MASKED) {
                 const uint32_t row_rem = Wt - col;
                 if (n > row_rem) {
                     n = row_rem;
+                }
+                const uint32_t ring_rem = (2 * GRAN) - cb_pos;
+                if (n > ring_rem) {
+                    n = ring_rem;
                 }
             }
 
@@ -118,6 +123,10 @@ void kernel_main() {
             page += n;
             i += n;
             if constexpr (MASKED) {
+                cb_pos += n;
+                if (cb_pos == 2 * GRAN) {
+                    cb_pos = 0;
+                }
                 col += n;
                 if (col == Wt) {
                     col = 0;

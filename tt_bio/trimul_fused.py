@@ -1225,7 +1225,9 @@ def _build_back_ln_bw(dy, x, gamma, out, dg, db, eps: float, device, reader_ct, 
     f32, bf16 = ttnn.float32, ttnn.bfloat16
     stage_x_bytes = C * 1024
     stage_slots = reader_ct[4]
-    out_mult = 2 if Ct <= 8 else 1
+    g_sz = device.compute_with_storage_grid_size()
+    is_bh = (g_sz.x > 8 or g_sz.y > 8)
+    out_mult = 2 if Ct <= (8 if is_bh else 4) else 1
     cbs = [
         _cb(0, 2 * Ct, bf16, core_grid),
         _cb(1, 2 * Ct, bf16, core_grid),

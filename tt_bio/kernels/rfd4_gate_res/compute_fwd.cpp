@@ -62,6 +62,7 @@ void kernel_main() {
     }
 
     uint32_t col = (MASKED || BCAST_G) ? (first_tile % Wt) : 0;
+    uint32_t cb_pos = 0;
     bool need_mask = (MASKED != 0);
 
     for (uint32_t i = 0; i < num_tiles; ) {
@@ -70,6 +71,10 @@ void kernel_main() {
             const uint32_t row_rem = Wt - col;
             if (n > row_rem) {
                 n = row_rem;
+            }
+            const uint32_t ring_rem = (2 * GRAN) - cb_pos;
+            if (n > ring_rem) {
+                n = ring_rem;
             }
         }
 
@@ -192,6 +197,10 @@ void kernel_main() {
 
         i += n;
         if constexpr (MASKED || BCAST_G) {
+            cb_pos += n;
+            if (cb_pos == 2 * GRAN) {
+                cb_pos = 0;
+            }
             col += n;
             if (col == Wt || i == num_tiles) {
                 if constexpr (MASKED) {

@@ -114,30 +114,18 @@ def test_cpu_dev_key_and_ref_layout():
     assert torch.equal(db1, db2)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="function")
 def tt_device():
     if os.environ.get("TT_BIO_TEST_DEVICE") == "0":
         pytest.skip("TT_BIO_TEST_DEVICE=0")
     if not os.path.exists("/dev/tenstorrent"):
         pytest.skip("no Tenstorrent device")
     try:
-        import ttnn
+        import ttnn  # noqa: F401
     except ImportError:
         pytest.skip("ttnn not installed")
     from tt_bio import tenstorrent as T
-    from tt_bio.main import ensure_p300_mesh_descriptor
-    from tt_bio import tenstorrent as _tt_mod
-    _tt_mod.cleanup()
-    ensure_p300_mesh_descriptor()
-    dev = ttnn.open_device(device_id=0)
-    prev = getattr(T, "_device", None)
-    T._device = dev
-    try:
-        yield dev
-    finally:
-        T._device = prev
-        from tt_bio import tenstorrent as _tt_mod
-        _tt_mod._close_device_locked(dev)
+    yield T.get_device()
 
 
 @pytest.mark.parametrize("B,masked,bnhd,out_bf16,neg_inf", [

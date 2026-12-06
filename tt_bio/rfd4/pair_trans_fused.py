@@ -1329,10 +1329,11 @@ def eligible_pair_transition(z, w1, w2) -> bool:
     """True when `pair_transition_fused` can accelerate `LayerNorm -> fc1+ReLU -> fc2`."""
     if not PAIR_TRANSITION_FUSED or ttnn is None:
         return False
-    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
-    zv = z.value if isinstance(z, ag.Tensor) else z
-    w1v = w1.value if isinstance(w1, ag.Tensor) else w1
-    w2v = w2.value if isinstance(w2, ag.Tensor) else w2
+    import sys as _sys; ag = _sys.modules.get("tt_bio.autograd")
+    _val = (lambda t: t.value if isinstance(t, ag.Tensor) else t) if ag is not None else (lambda t: t)
+    zv = _val(z)
+    w1v = _val(w1)
+    w2v = _val(w2)
     if _mm_config(zv, w1v) is None:
         return False
     H, C = int(w2v.shape[0]), int(w2v.shape[1])
@@ -1371,24 +1372,27 @@ def pair_transition_fused(
     if not eligible_pair_transition(z, w1, w2):
         return None
 
-    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
+    import contextlib
+    import sys as _sys
+    ag = _sys.modules.get("tt_bio.autograd")
     from .. import ops
     from ..tenstorrent import CORE_GRID_MAIN, bfp8_fidelity
 
-    zv = z.value if isinstance(z, ag.Tensor) else z
-    ln_wv = ln_w.value if isinstance(ln_w, ag.Tensor) else ln_w
-    ln_bv = ln_b.value if isinstance(ln_b, ag.Tensor) else ln_b
-    w1v = w1.value if isinstance(w1, ag.Tensor) else w1
-    b1v = b1.value if isinstance(b1, ag.Tensor) else b1
-    w2v = w2.value if isinstance(w2, ag.Tensor) else w2
-    b2v = b2.value if isinstance(b2, ag.Tensor) else b2
+    _unwrap = (lambda t: t.value if isinstance(t, ag.Tensor) else t) if ag is not None else (lambda t: t)
+    zv = _unwrap(z)
+    ln_wv = _unwrap(ln_w)
+    ln_bv = _unwrap(ln_b)
+    w1v = _unwrap(w1)
+    b1v = _unwrap(b1)
+    w2v = _unwrap(w2)
+    b2v = _unwrap(b2)
 
     out_dtype = dtype or zv.dtype
     hid_dtype = hidden_dtype or out_dtype
     mm_cfg = mm_ckc or ckc
     w1_ckc = bfp8_fidelity(mm_cfg, zv, w1v) if mm_cfg is not None else None
 
-    taped = ops.taping() and ag.is_grad_enabled()
+    taped = ag is not None and ops.taping() and ag.is_grad_enabled()
     if taped:
         z_t = ag._wrap(z)
         ln_wt, ln_bt = ag._wrap(ln_w), ag._wrap(ln_b)
@@ -1398,7 +1402,7 @@ def pair_transition_fused(
         if not any(t.requires_grad for t in parents):
             taped = False
 
-    with ag._no_param_scan():
+    with (ag._no_param_scan() if ag is not None else contextlib.nullcontext()):
         zn = ttnn.layer_norm(zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc)
         h = _minimal_mm(zn, w1v, bias=b1v, activation="relu", ckc=w1_ckc, dtype=hid_dtype)
         if not taped:
@@ -1414,7 +1418,7 @@ def pair_transition_fused(
             out_v = fc2_out
 
     if not taped:
-        return ag.Tensor(out_v) if isinstance(z, ag.Tensor) else out_v
+        return ag.Tensor(out_v) if (ag is not None and isinstance(z, ag.Tensor)) else out_v
 
     bwcfg1 = ag.bw_matmul_config(zn, w1v)
     bwcfg2 = ag.bw_matmul_config(h, w2v)
