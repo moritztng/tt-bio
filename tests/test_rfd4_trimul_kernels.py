@@ -104,6 +104,32 @@ def test_eligible_in_proj_gout_pg_and_back_ln(monkeypatch):
     assert not TF.eligible_back_ln_bw(dy, x_c, gamma)
 
 
+def test_v4_defaults_and_dev_key():
+    """Verify v4 defaults (single-NOC move_back, dual-NOC back_ln, MeshDevice key, no top-level autograd import)."""
+    import ast
+    from pathlib import Path
+
+    assert TF.BACK_SPLIT is False
+    assert TF._BACK_LN_BRISC_ROWS == 8
+    assert TF._BACK_LN_WRITER_NOC_WRITE == 1
+
+    # _dev_key must handle both single-chip devices (id()) and MeshDevice (get_device_ids()).
+    single = SimpleNamespace(id=lambda: 3)
+    mesh = SimpleNamespace(get_device_ids=lambda: [0, 1, 2, 3])
+    assert TF._dev_key(single) == TF._dev_key(single)
+    assert TF._dev_key(mesh) == TF._dev_key(mesh)
+    assert TF._dev_key(single) != TF._dev_key(mesh)
+
+    # trimul_fused must not import tt_bio.autograd at top level (lazy inside taped wrappers only).
+    tree = ast.parse(Path(TF.__file__).read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "autograd" not in alias.name
+        elif isinstance(node, ast.ImportFrom):
+            assert not (node.module and "autograd" in node.module)
+
+
 def test_eligible_move_back_and_fwd(monkeypatch):
     dram = SimpleNamespace(memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED, buffer_type=ttnn.BufferType.DRAM)
     monkeypatch.setattr(TF, "FUSED", True)
@@ -473,6 +499,8 @@ def test_device_trimul_v3_kernels_fp64_parity_and_dram_leak():
             db_ref = dybf.sum(dim=(0, 1, 2), keepdim=False).unsqueeze(0)
 
             dx_d, dgam_d, dbet_d = TF.trimul_back_ln_bw(dyb_d, xb_d, gam_d, eps=1e-5, do_weights=True)
+            assert tuple(dgam_d.shape) == (1, H) and dgam_d.dtype == ttnn.float32
+            assert tuple(dbet_d.shape) == (1, H) and dbet_d.dtype == ttnn.float32
             assert pcc(dx_ref, ttnn.to_torch(dx_d)) >= 0.99998
             assert pcc(dg_ref, ttnn.to_torch(dgam_d)) >= 0.99998
             assert pcc(db_ref, ttnn.to_torch(dbet_d)) >= 0.99998
@@ -481,10 +509,42 @@ def test_device_trimul_v3_kernels_fp64_parity_and_dram_leak():
             assert dgam_nw is None and dbet_nw is None
             assert pcc(dx_ref, ttnn.to_torch(dx_nw)) >= 0.99998
 
-            for t in (yb_d, dx_d, dgam_d, dbet_d, dx_nw, xb_d, dyb_d, gam_d, bet_d):
+            mb_d = TF.trimul_move_back(xb_d)
+            assert torch.equal(ttnn.to_torch(mb_d), xb_pt.permute(0, 2, 3, 1))
+
+            for t in (yb_d, dx_d, dgam_d, dbet_d, dx_nw, mb_d, xb_d, dyb_d, gam_d, bet_d):
                 ttnn.deallocate(t)
 
-        # 4) Steady-state 0 B/bank DRAM leak check across 5 iterations (warmed up first)
+        # 3b) L1 semaphore tree reduction edge shapes: 2-core 1-row (N=32, C=256),
+        #     non-pow2 C=96 1-row (N=64), and B=1 full multi-row (N=256, C=256).
+        for B, N, H in ((1, 32, 256), (1, 64, 96), (1, 256, 256)):
+            xb_pt = (torch.randn(B, H, N, N) * 0.25).to(torch.bfloat16)
+            dyb_pt = (torch.randn(B, N, N, H) * 0.25).to(torch.bfloat16)
+            gam_pt = (1.0 + 0.1 * torch.randn(1, H)).to(torch.bfloat16)
+            bet_pt = (0.1 * torch.randn(1, H)).to(torch.bfloat16)
+            xb_d, dyb_d, gam_d, bet_d = to_dev(xb_pt), to_dev(dyb_pt), to_dev(gam_pt), to_dev(bet_pt)
+            yb_d = TF.trimul_back_ln(xb_d, gam_d, bet_d, eps=1e-5)
+            dx_d, dgam_d, dbet_d = TF.trimul_back_ln_bw(dyb_d, xb_d, gam_d, eps=1e-5, do_weights=True)
+            xf = xb_pt.double().permute(0, 2, 3, 1)
+            mu = xf.mean(dim=-1, keepdim=True)
+            rstd = torch.rsqrt(((xf - mu) ** 2).mean(dim=-1, keepdim=True) + 1e-5)
+            xhat = (xf - mu) * rstd
+            yb_ref = xhat * gam_pt.double() + bet_pt.double()
+            dybf = dyb_pt.double()
+            gdy = dybf * gam_pt.double()
+            dx_ref = (
+                rstd * (gdy - gdy.mean(dim=-1, keepdim=True) - xhat * (gdy * xhat).mean(dim=-1, keepdim=True))
+            ).permute(0, 3, 1, 2)
+            dg_ref = (dybf * xhat).sum(dim=(0, 1, 2), keepdim=False).unsqueeze(0)
+            db_ref = dybf.sum(dim=(0, 1, 2), keepdim=False).unsqueeze(0)
+            assert pcc(yb_ref, ttnn.to_torch(yb_d)) >= 0.99998
+            assert pcc(dx_ref, ttnn.to_torch(dx_d)) >= 0.99998
+            assert pcc(dg_ref, ttnn.to_torch(dgam_d)) >= 0.99998
+            assert pcc(db_ref, ttnn.to_torch(dbet_d)) >= 0.99998
+            for t in (yb_d, dx_d, dgam_d, dbet_d, xb_d, dyb_d, gam_d, bet_d):
+                ttnn.deallocate(t)
+
+        # 4) Steady-state 0 B/bank DRAM leak check across 15 iterations (warmed up first)
         B, N, Cz, H = 2, 128, 128, 128
         p_d = to_dev(torch.randn(B, N, N, Cz, dtype=torch.bfloat16))
         xw_d = to_dev(torch.randn(B, N, N, 4 * H + Cz, dtype=torch.bfloat16))
@@ -501,14 +561,15 @@ def test_device_trimul_v3_kernels_fp64_parity_and_dram_leak():
                 dp, _ = TF.trimul_out_gate_bw(dy_d, p_d, xw_d, 4 * H, out_dg_slab=slab_d)
                 a = TF.trimul_gated_move(xw_d, 0, 2 * H, H, mask=mk_d)
                 TF.trimul_gated_move_bw(da_d, xw_d, 0, 2 * H, out=slab_d, mask=mk_d)
+                mb = TF.trimul_move_back(xb_d)
                 yb = TF.trimul_back_ln(xb_d, gam_d, bet_d)
                 dx, dg, db = TF.trimul_back_ln_bw(dy_d, xb_d, gam_d, do_weights=True)
-                for t in (y, dp, a, yb, dx, dg, db):
+                for t in (y, dp, a, mb, yb, dx, dg, db):
                     ttnn.deallocate(t)
 
             _cycle()  # warm program caches
             base_bytes = dram_per_bank()
-            for _ in range(5):
+            for _ in range(15):
                 _cycle()
             assert dram_per_bank() == base_bytes
         finally:
