@@ -813,6 +813,140 @@ class SPMDZero1Step:
         ttnn.deallocate(row_block)
         return {slot.shape: self._sh_grad_bufs[slot.shape] for slot, _, _, _ in slot_layout}
 
+    def _can_use_unified_xhost_chunks(self) -> bool:
+        """True when balanced unified-chunked RS_2D + 3-way xhost into ``_sh_grad_bufs`` is eligible."""
+        import os as _os
+        import ttnn
+
+        _raw = _os.environ.get("TT_BIO_UNIFIED_XHOST_CHUNKS", "1").strip().lower()
+        if _raw in ("0", "false", "no", "off"):
+            return False
+        if getattr(self, "_unified_xhost_oom", False):
+            return False
+        if not hasattr(ttnn, "allocate_tensor_on_device"):
+            return False
+        meta = self._get_unified_muon_meta()
+        if meta is None:
+            return False
+        return all(
+            (slot.shape in self._sh_grad_bufs and self._sh_grad_bufs[slot.shape].is_allocated())
+            for slot, _, _, _ in meta["slot_layout"]
+        )
+
+    def _reduce_scatter_unified_chunk_xhost(
+        self,
+        ch: dict,
+        grads: Mapping[str, object],
+        disabled: Collection[str],
+    ) -> Optional[object]:
+        """Pack one balanced unified chunk (``<= 160 MiB`` fp32) and run ``RS(ax1) -> RS(ax0)`` (unscaled)."""
+        import ttnn
+        from ..rfd4.opt_fused import gather_pack_tiles_f32, tile_pack_unpack_eligible
+
+        rm, cm = self.mshape
+        full_r, full_c = self.full_shape
+        nl = self.muon_sharder.num_links
+        fl = self.muon_sharder.force_linear
+        dis = set(disabled)
+        dev = self.device
+
+        c_raw = int(ch["c_raw"])
+        c_blk = int(ch["c_blk"])
+        c_rows = int(ch["c_rows"])
+        cols = int(ch["cols"])
+        q_tiles = c_blk // cm
+        full_rows = rm * c_rows
+
+        gather_entries = []
+        chk_tensors = []
+
+        def _append_split(tensor, r: int, log_start: int, nt: int) -> None:
+            cur = log_start
+            rem = nt
+            t_off = 0
+            while rem > 0:
+                q = cur // q_tiles
+                q_off = cur - q * q_tiles
+                piece = min(rem, q_tiles - q_off)
+                packed_off = (q * rm + r) * q_tiles + q_off
+                gather_entries.append((tensor, packed_off, piece, t_off))
+                cur += piece
+                t_off += piece
+                rem -= piece
+
+        sh_dsts = []
+        for slot, _j0, _j1, _nt_p, _dto in ch["items"]:
+            sh_dsts.append(self._sh_grad_bufs[slot.shape])
+
+        for r in range(rm):
+            for slot, j0, j1, nt_param, dst_t_off in ch["items"]:
+                for j in range(j0, j1):
+                    idx = r * slot.k_shard + j
+                    g = None
+                    if idx < slot.k:
+                        nm = slot.names[idx]
+                        if nm not in dis:
+                            g = grads.get(nm)
+                    if g is not None:
+                        chk_tensors.append(g)
+                    _append_split(g, r, dst_t_off + (j - j0) * nt_param, nt_param)
+            if c_blk > c_raw:
+                _append_split(None, r, c_raw, c_blk - c_raw)
+
+        packed = None
+        s1 = None
+        s0 = None
+        try:
+            packed = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, full_rows, cols]),
+                ttnn.float32,
+                ttnn.TILE_LAYOUT,
+                dev,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            if not tile_pack_unpack_eligible(packed, chk_tensors + sh_dsts):
+                ttnn.deallocate(packed)
+                return None
+            gather_pack_tiles_f32(gather_entries, packed)
+            s1 = self._rs_axis_fast(packed, 1, cm, (cm == full_c) and not fl, nl, scale=1.0)
+            ttnn.deallocate(packed)
+            packed = None
+            s0 = self._rs_axis_fast(s1, 0, rm, (rm == full_r) and not fl, nl, scale=1.0)
+            ttnn.deallocate(s1)
+            s1 = None
+            return s0
+        except RuntimeError as _exc:
+            if "Out of Memory" not in str(_exc):
+                raise
+            for _t in (s0, s1, packed):
+                if _t is not None and getattr(_t, "is_allocated", lambda: False)():
+                    ttnn.deallocate(_t)
+            self._unified_xhost_oom = True
+            return None
+
+    def _finish_unified_chunk_xhost(
+        self,
+        ch: dict,
+        rs_dev: object,
+        *,
+        scale: float,
+    ) -> None:
+        """Run ``AG(ax1)`` + ``scale`` + direct ``scatter_unpack_tiles_f32`` into persistent ``_sh_grad_bufs``."""
+        import ttnn
+        from ..rfd4.opt_fused import scatter_unpack_tiles_f32
+
+        row_block = self._ag_axis_fast(rs_dev, 1, deallocate_input=True)
+        if scale != 1.0:
+            scaled = ttnn.multiply(row_block, scale)
+            ttnn.deallocate(row_block)
+            row_block = scaled
+        scatter_entries = [
+            (self._sh_grad_bufs[slot.shape], dst_t_off, (j1 - j0) * nt_param, j0 * nt_param)
+            for slot, j0, j1, nt_param, dst_t_off in ch["items"]
+        ]
+        scatter_unpack_tiles_f32(row_block, scatter_entries)
+        ttnn.deallocate(row_block)
+
     def _build_ag_chunks(self, meta: dict, max_chunk_bytes: int) -> list:
         """Partition unified Muon tile layout into bounded-DRAM chunks (splits within large buckets too)."""
         import math as _math
@@ -3041,8 +3175,21 @@ class SPMDZero1Step:
                 )
                 _t_rem_ccl1 = _time.perf_counter()
 
-                def _enqueue_wg(wg):
-                    rs = self._reduce_scatter_one_width_group_fast(wg, dev_grads, dis)
+                _use_uch = self._can_use_unified_xhost_chunks()
+                _uch_meta = self._get_unified_muon_meta() if _use_uch else None
+                if _use_uch and _uch_meta is not None:
+                    import os as _os
+                    _uch_max_mb = max(40, int(_os.environ.get("TT_BIO_XHOST_CHUNK_MIB", "160") or 160))
+                    _xh_items = self._build_ag_chunks(_uch_meta, _uch_max_mb * 1024 * 1024)
+                else:
+                    _use_uch = False
+                    _xh_items = xh_wgs
+
+                def _enqueue_wg(item):
+                    if _use_uch:
+                        rs = self._reduce_scatter_unified_chunk_xhost(item, dev_grads, dis)
+                    else:
+                        rs = self._reduce_scatter_one_width_group_fast(item, dev_grads, dis)
                     if rs is None:
                         return None
                     rm_t, owns_rm = prepare_sharded_rm(rs, as_bf16=as_bf16)
@@ -3058,19 +3205,24 @@ class SPMDZero1Step:
                 _ccl_rem_s = _t_rem_ccl1 - _t_rem_ccl0
                 _d2h_rem_s = 0.0
 
-                # Drain rem_in DMA before enqueueing wg[0] so rem_in enters 100GbE immediately,
-                # overlapping rem_in TCP with Device wg[0].
+                # Drain rem_in DMA before enqueueing chunk[0] so rem_in enters 100GbE immediately,
+                # overlapping rem_in TCP with Device chunk[0].
                 if _rem_single_prep is not None:
                     _rem_single_state = self._reduce_remaining_single_buffer_xhost_submit(
                         _rem_single_prep, host_ring,
                     )
                     _d2h_rem_s = _rem_single_state["d2h_s"]
 
-                _cur_rm = _enqueue_wg(xh_wgs[0]) if xh_wgs else None
-                _fast_wg_ok = (not xh_wgs) or (_cur_rm is not None)
+                _cur_rm = _enqueue_wg(_xh_items[0]) if _xh_items else None
+                _fast_wg_ok = (not _xh_items) or (_cur_rm is not None)
+                if not _fast_wg_ok and _use_uch:
+                    _use_uch = False
+                    _xh_items = xh_wgs
+                    _cur_rm = _enqueue_wg(_xh_items[0]) if _xh_items else None
+                    _fast_wg_ok = (not _xh_items) or (_cur_rm is not None)
 
                 if _fast_wg_ok:
-                    for _wi, _wg in enumerate(xh_wgs):
+                    for _wi, _wg in enumerate(_xh_items):
                         _td0 = _time.perf_counter()
                         try:
                             _host_t = _cur_rm.cpu() if hasattr(_cur_rm, "cpu") else _cur_rm
@@ -3078,17 +3230,18 @@ class SPMDZero1Step:
                             ttnn.deallocate(_cur_rm)
                         _cur_rm = None
                         _td1 = _time.perf_counter()
-                        _nxt_rm = _enqueue_wg(xh_wgs[_wi + 1]) if (_wi + 1) < len(xh_wgs) else None
-                        if (_wi + 1) < len(xh_wgs) and _nxt_rm is None:
+                        _nxt_rm = _enqueue_wg(_xh_items[_wi + 1]) if (_wi + 1) < len(_xh_items) else None
+                        if (_wi + 1) < len(_xh_items) and _nxt_rm is None:
                             # Rare fallback mid-loop: drain current and drop to sharder for remaining.
                             _fast_wg_ok = False
+                            _use_uch = False
                             for _pwi in range(len(_wg_pending)):
                                 if isinstance(host_ring, AsyncRingReducer):
                                     host_ring.wait(f"spmd_wg:{_pwi}")
                             _wg_pending.clear()
                             break
                         _td2 = _time.perf_counter()
-                        _bkey = (_wi, as_bf16)
+                        _bkey = ("uch" if _use_uch else "wg", _wi, as_bf16)
                         _t_cpu = copy_host_sharded_rm(
                             _host_t, self.device, as_bf16=as_bf16,
                             out_buf=self._xh_wg_bufs.get(_bkey),
@@ -3186,11 +3339,22 @@ class SPMDZero1Step:
                         ttnn.deallocate(_rs_dev)
                         _rs_dev = _rs_f32
                     _tw2 = _time.perf_counter()
-                    grad_shards.update(self._finish_width_groups_fast([(_wg, _rs_dev)]))
+                    if _use_uch:
+                        self._finish_unified_chunk_xhost(
+                            _wg, _rs_dev, scale=self.muon_sharder.scale,
+                        )
+                    else:
+                        grad_shards.update(self._finish_width_groups_fast([(_wg, _rs_dev)]))
                     _tw3 = _time.perf_counter()
                     _wait_sh_s += _tw1 - _tw0
                     _h2d_sh_s += _tw2 - _tw1
                     _ag1_sh_s += _tw3 - _tw2
+
+                if _use_uch and _uch_meta is not None:
+                    grad_shards = {
+                        slot.shape: self._sh_grad_bufs[slot.shape]
+                        for slot, _, _, _ in _uch_meta["slot_layout"]
+                    }
 
                 _t_p4 = _time.perf_counter()
                 if xhost_phase is not None or profile_sync:
@@ -3209,6 +3373,7 @@ class SPMDZero1Step:
                     xhost_phase["final_sync_s"] = round(_t_p5 - _t_p4, 5)
                     xhost_phase["ring_reduce_s"] = round(float(getattr(host_ring, "reduce_s", 0.0)) - _ring_red0, 5)
                     xhost_phase["n_wg"] = len(_wg_pending)
+                    xhost_phase["unified_chunks"] = bool(_use_uch)
                     xhost_phase["n_rem_packed"] = _n_rem_packed
                     xhost_phase["rem_single_buf"] = _rem_single_state is not None
                     xhost_phase["muon_MB"] = round(_muon_bytes / 1e6, 2)

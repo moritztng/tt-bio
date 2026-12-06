@@ -5390,14 +5390,25 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     ttnn.synchronize_device(dev)
                 t2c = time.time()
                 mark("rebuild")
-                _synced_after_refold = False
+                _want_cons_next = (
+                    spmd_mesh_shape is not None
+                    and ((step + 1 == a.steps) or (a.consensus_every > 0 and (step + 1) % a.consensus_every == 0))
+                )
+                _want_save_now = bool(
+                    (a.save_at and step + 1 == a.save_at)
+                    or _checkpoint_due(step + 1, a.steps, a.save_every, a.save_at)[0]
+                )
+                _need_end_sync = bool(a.phase_timing or _want_cons_next or _want_save_now or (step + 1 == a.steps))
                 if not _skipped_nan:
                     if spmd_tracer is not None:
+                        # Sync tiny host-glue embeddings from opt.master BEFORE launching non-blocking
+                        # traced refold so refold (~24 ms on CQ 0) overlaps step t+1 CPU work (logging,
+                        # prefetch pop, DeviceAE prep, CPU dynamic embeddings & pair modulation).
+                        _sync_host_glue_params()
                         spmd_tracer.run_refold(dfolds, opt.master, refold_dev_hook)
-                        _synced_after_refold = bool(_sync_host_glue_params())
                     else:
                         dfolds.refold(opt.master, on_refold=refold_hook)
-                if not _synced_after_refold:
+                if _need_end_sync or spmd_tracer is None or _skipped_nan:
                     ttnn.synchronize_device(dev)
                 t3 = time.time()
                 del s, z, st

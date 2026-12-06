@@ -1123,3 +1123,232 @@ def test_finish_many_inplace_bit_exact_with_numpy() -> None:
         assert torch.equal(rank_bts[r]["x_t"]["local_latents"], ref_xt.reshape(world, mbs * K, N, D)[r])
 
 
+def test_unified_xhost_chunks_bit_exact_and_balanced() -> None:
+    """Balanced unified-chunked RS_2D + 7-host xhost + AG1 + scatter_unpack matches exact global sum."""
+    from tt_bio.train.ccl import SPMDMuonBucketSlot
+    from tt_bio.train.spmd_rfd4 import SPMDZero1Step
+
+    rm, cm = 8, 4
+    world = rm * cm
+    H = 7  # 7-Galaxy production ring (non-power-of-two scale = 1 / 224)
+    c_tiles = 8
+    s_big = SPMDMuonBucketSlot(
+        shape=(3072, 768),
+        names=tuple(f"big_{i}" for i in range(48)),
+        k_shard=6,
+        k_pad=48,
+        slot_off=0,
+    )
+    s_part = SPMDMuonBucketSlot(
+        shape=(768, 768),
+        names=tuple(f"part_{i}" for i in range(13)),
+        k_shard=2,
+        k_pad=16,
+        slot_off=0,
+    )
+    # Use small tile payloads (4 floats/tile) to test exact tile index mapping + 7-host sum fast.
+    nt_big = 12   # 12 tiles per param (total 72 local tiles)
+    nt_part = 5   # 5 tiles per param (total 10 local tiles)
+    meta = {
+        "c_tiles": c_tiles,
+        "cols": c_tiles * 32,
+        "slot_layout": [
+            (s_big, 0, nt_big, 6 * nt_big),
+            (s_part, 6 * nt_big, nt_part, 2 * nt_part),
+        ],
+    }
+    dummy = SimpleNamespace(mshape=(rm, cm))
+    # Cap at 32 local tiles per chunk -> forces splitting s_big across multiple chunks AND packing s_part!
+    max_b = rm * 32 * 4096
+    chunks = SPMDZero1Step._build_ag_chunks(dummy, meta, max_b)
+    assert len(chunks) >= 3
+    for ch in chunks:
+        assert ch["c_blk"] <= 32
+        assert ch["c_blk"] % (cm * c_tiles) == 0
+
+    rng = np.random.default_rng(2026)
+    disabled = {"big_5", "part_3"}
+    # Per-host, per-(r_chip, c_chip) gradients: [H, rm, cm, nt]
+    grads_by_name = {}
+    for slot, _, nt_p, _ in meta["slot_layout"]:
+        for nm in slot.names:
+            grads_by_name[nm] = rng.standard_normal((H, rm, cm, nt_p)).astype(np.float32)
+
+    scale = np.float32(1.0 / (world * H))
+    sh_bufs_f32 = {
+        slot.shape: np.full((H, rm, cm, nt_sh), np.nan, dtype=np.float32)
+        for slot, _, _, nt_sh in meta["slot_layout"]
+    }
+    sh_bufs_bf16 = {
+        slot.shape: np.full((H, rm, cm, nt_sh), np.nan, dtype=np.float32)
+        for slot, _, _, nt_sh in meta["slot_layout"]
+    }
+
+    for ch in chunks:
+        c_raw = int(ch["c_raw"])
+        c_blk = int(ch["c_blk"])
+        q_tiles = c_blk // cm
+        # Pack per host & per chip: [H, rm_chip, cm_chip, cm * rm * q_tiles]
+        packed = np.zeros((H, rm, cm, cm * rm * q_tiles), dtype=np.float32)
+        for r in range(rm):
+            for slot, j0, j1, nt_p, dst_t_off in ch["items"]:
+                for j in range(j0, j1):
+                    idx = r * slot.k_shard + j
+                    if idx >= slot.k:
+                        continue
+                    nm = slot.names[idx]
+                    if nm in disabled:
+                        continue
+                    g = grads_by_name[nm]
+                    cur = dst_t_off + (j - j0) * nt_p
+                    rem = nt_p
+                    t_off = 0
+                    while rem > 0:
+                        q = cur // q_tiles
+                        q_off = cur - q * q_tiles
+                        piece = min(rem, q_tiles - q_off)
+                        poff = (q * rm + r) * q_tiles + q_off
+                        packed[:, :, :, poff:poff + piece] = g[:, :, :, t_off:t_off + piece]
+                        cur += piece
+                        t_off += piece
+                        rem -= piece
+        # RS(ax1, cm): split along cm chunks of (rm * q_tiles), sum over cm_chip
+        s1 = packed.reshape(H, rm, cm, cm, rm * q_tiles).sum(axis=2)  # [H, rm_chip, c_chip=q, rm*q_tiles]
+        # RS(ax0, rm): split along rm chunks of q_tiles, sum over rm_chip
+        s0 = s1.reshape(H, rm, cm, rm, q_tiles).sum(axis=1)  # [H, c_chip, r_chip, q_tiles]
+        s0 = np.transpose(s0, (0, 2, 1, 3))  # [H, r_chip, c_chip, q_tiles]
+
+        # xhost fp32 sum across H hosts + AG(ax1) + scale
+        s0_f32_sum = np.broadcast_to(s0.sum(axis=0, keepdims=True), s0.shape)
+        rb_f32 = np.broadcast_to(
+            s0_f32_sum.reshape(H, rm, 1, cm * q_tiles), (H, rm, cm, cm * q_tiles)
+        ) * scale
+
+        # xhost bf16 sum across H hosts (sequential ring sum) + AG(ax1) + scale
+        s0_bf16 = torch.from_numpy(s0.copy()).to(torch.bfloat16)
+        acc_bf16 = s0_bf16[0].clone()
+        for h in range(1, H):
+            acc_bf16.add_(s0_bf16[h])
+        s0_bf16_sum = np.broadcast_to(acc_bf16.to(torch.float32).numpy()[None], s0.shape)
+        rb_bf16 = np.broadcast_to(
+            s0_bf16_sum.reshape(H, rm, 1, cm * q_tiles), (H, rm, cm, cm * q_tiles)
+        ) * scale
+
+        # Scatter unpack into persistent _sh_grad_bufs at dst_tile_off = j0 * nt_p
+        for slot, j0, j1, nt_p, dst_t_off in ch["items"]:
+            n_t = (j1 - j0) * nt_p
+            sh_bufs_f32[slot.shape][:, :, :, j0 * nt_p:j0 * nt_p + n_t] = rb_f32[:, :, :, dst_t_off:dst_t_off + n_t]
+            sh_bufs_bf16[slot.shape][:, :, :, j0 * nt_p:j0 * nt_p + n_t] = rb_bf16[:, :, :, dst_t_off:dst_t_off + n_t]
+
+    # Verify every shard slot matches exact global sum across all 7 * 32 = 224 chips!
+    for slot, _, nt_p, _ in meta["slot_layout"]:
+        for r in range(rm):
+            for j in range(slot.k_shard):
+                idx = r * slot.k_shard + j
+                got_f32 = sh_bufs_f32[slot.shape][:, r, :, j * nt_p:(j + 1) * nt_p]
+                got_bf16 = sh_bufs_bf16[slot.shape][:, r, :, j * nt_p:(j + 1) * nt_p]
+                if idx >= slot.k or slot.names[idx] in disabled:
+                    np.testing.assert_array_equal(got_f32, 0.0)
+                    np.testing.assert_array_equal(got_bf16, 0.0)
+                else:
+                    ref = grads_by_name[slot.names[idx]].astype(np.float64).sum(axis=(0, 1, 2)) / (world * H)
+                    np.testing.assert_allclose(got_f32, np.broadcast_to(ref, got_f32.shape), rtol=1e-5, atol=1e-6)
+                    np.testing.assert_allclose(got_bf16, np.broadcast_to(ref, got_bf16.shape), rtol=2e-2, atol=2e-2)
+                    # Bit-identical across all 7 hosts and all 4 columns!
+                    for h in range(1, H):
+                        np.testing.assert_array_equal(got_f32[h], got_f32[0])
+                        np.testing.assert_array_equal(got_bf16[h], got_bf16[0])
+                    for c in range(1, cm):
+                        np.testing.assert_array_equal(got_f32[:, c], got_f32[:, 0])
+                        np.testing.assert_array_equal(got_bf16[:, c], got_bf16[:, 0])
+
+
+def test_device_winner_glue_row_const_cf_exact_fwd_bwd() -> None:
+    """2D row-constant cf MLP + final mask broadcast matches full 3D [B, N, D] fwd & bwd exactly."""
+    torch.manual_seed(42)
+    B, N, D_in, D, H = 4, 64, 48, 32, 64
+    # Variable padding masks including an all-zero padded row to verify edge case.
+    mask = torch.zeros(B, N, 1)
+    mask[0, :40] = 1.0
+    mask[1, 5:55] = 1.0
+    mask[2, :64] = 1.0
+    # mask[3] is all zeros!
+    ones_m = (mask[:, :, 0] > 0.5).any(dim=-1, keepdim=True).float()  # [B, 1]
+
+    # Dynamic global embedding broadcast to [B, N, 8] + static row-constant features
+    emb_w = torch.randn(10, 8, requires_grad=True)
+    idx = torch.tensor([1, 4, 7, 2])
+    cf_dyn_ref = emb_w[idx].unsqueeze(1).expand(B, N, 8) * mask
+    cf_dyn_ref.retain_grad()
+    cf_static_2d = torch.randn(B, D_in) * ones_m
+    cf_3d = cf_static_2d.unsqueeze(1).expand(B, N, D_in).clone() * mask
+    cf_3d[:, :, :8] = cf_dyn_ref.detach()
+    cf_2d = cf_static_2d.clone()
+    cf_2d[:, :8] = emb_w[idx].detach() * ones_m
+
+    w_cf = (torch.randn(D, D_in, dtype=torch.float64) / math.sqrt(D_in)).requires_grad_(True)
+    w_t1_1 = (torch.randn(2 * H, D, dtype=torch.float64) / math.sqrt(D)).requires_grad_(True)
+    w_t1_2 = (torch.randn(D, H, dtype=torch.float64) / math.sqrt(H)).requires_grad_(True)
+    w_t2_1 = (torch.randn(2 * H, D, dtype=torch.float64) / math.sqrt(D)).requires_grad_(True)
+    w_t2_2 = (torch.randn(D, H, dtype=torch.float64) / math.sqrt(H)).requires_grad_(True)
+    dc_out = torch.randn(B, N, D, dtype=torch.float64)
+    mask = mask.double()
+    ones_m = ones_m.double()
+    emb_w = emb_w.detach().double().requires_grad_(True)
+    cf_dyn_ref = emb_w[idx].unsqueeze(1).expand(B, N, 8) * mask
+    cf_dyn_ref.retain_grad()
+    cf_static_2d = cf_static_2d.double()
+    cf_3d = cf_static_2d.unsqueeze(1).expand(B, N, D_in).clone() * mask
+    cf_3d[:, :, :8] = cf_dyn_ref.detach()
+    cf_2d = cf_static_2d.clone()
+    cf_2d[:, :8] = emb_w[idx].detach() * ones_m
+
+    def _swiglu_tr(x, w1, w2, m=None):
+        h = x @ w1.t()
+        a, g = h[..., :H], h[..., H:]
+        out = (g * torch.sigmoid(g) * a) @ w2.t()
+        return out * m if m is not None else out
+
+    # Reference 3D path (expand before linear_out + transition_c_1 + transition_c_2)
+    c0_r = (cf_3d @ w_cf.t()) * mask
+    c1_r = _swiglu_tr(c0_r, w_t1_1, w_t1_2, mask)
+    c2_r = _swiglu_tr(c1_r, w_t2_1, w_t2_2, mask)
+    c0_r_in = cf_3d.clone().requires_grad_(True)
+    c2_r2 = _swiglu_tr(_swiglu_tr((c0_r_in @ w_cf.t()) * mask, w_t1_1, w_t1_2, mask), w_t2_1, w_t2_2, mask)
+    (c2_r2 * dc_out).sum().backward()
+    ref_grads = [w.grad.clone() for w in (w_cf, w_t1_1, w_t1_2, w_t2_1, w_t2_2)]
+    d_cf_3d = c0_r_in.grad[:, :, :8].clone()
+    torch.autograd.backward([cf_dyn_ref], [d_cf_3d])
+    ref_emb_g = emb_w.grad.clone()
+
+    for w in (w_cf, w_t1_1, w_t1_2, w_t2_1, w_t2_2, emb_w):
+        w.grad = None
+
+    # Fast 2D row-constant path (compute at [B, 1, D], broadcast+mask once at end; sum dc_out in bwd)
+    cf_1 = cf_2d.unsqueeze(1).clone().requires_grad_(True)
+    c0_f = cf_1 @ w_cf.t()
+    c1_f = _swiglu_tr(c0_f, w_t1_1, w_t1_2, None)
+    c2_1 = _swiglu_tr(c1_f, w_t2_1, w_t2_2, None)
+    c2_f = c2_1 * mask
+    torch.testing.assert_close(c2_f, c2_r, rtol=1e-12, atol=1e-12)
+
+    dc_red = (dc_out * mask).sum(dim=1, keepdim=True)
+    (c2_1 * dc_red).sum().backward()
+    fast_grads = [w.grad.clone() for w in (w_cf, w_t1_1, w_t1_2, w_t2_1, w_t2_2)]
+    for fg, rg in zip(fast_grads, ref_grads):
+        torch.testing.assert_close(fg, rg, rtol=1e-12, atol=1e-12)
+
+    # Scatter [B, 1, 8] grad to first valid token for dynamic embedding backprop
+    cf_dyn_f = emb_w[idx].unsqueeze(1).expand(B, N, 8) * mask
+    m_bool = mask[:, :, 0] > 0.5
+    has_v = m_bool.any(dim=-1)
+    first_i = m_bool.to(torch.int64).argmax(dim=-1)
+    g_cf = torch.zeros((B, N, 8), dtype=cf_dyn_f.dtype)
+    ex_v = torch.arange(B)[has_v]
+    g_cf[ex_v, first_i[has_v]] = cf_1.grad[ex_v, 0, :8]
+    torch.autograd.backward([cf_dyn_f], [g_cf])
+    torch.testing.assert_close(emb_w.grad, ref_emb_g, rtol=1e-12, atol=1e-12)
+
+
+
+

@@ -2173,19 +2173,20 @@ class DeviceWinnerGlue:
         else:
             s_i_dev = s_i_raw
 
-        # When cf_tt is row-constant [b_loc, 1, cf_pad], broadcast+mask on device in one op
-        # (bit-identical to CPU 3D expand+mask while saving ~75 ms CPU + 84 MB PCIe H2D).
-        if int(cf_tt.shape[1]) == 1 and n_tok > 1 and m_f32 is not None:
-            cf_eff = ttnn.multiply(cf_tt, m_f32)
-            c0_raw = _exact_f32_mm(cf_eff, w_cf_pad, transpose_b=True, cfg=cfg)
-            ttnn.deallocate(cf_eff)
+        # When cf_tt is row-constant [b_loc, 1, cf_pad] (100% of real steps), run linear_out +
+        # transition_c_1 + transition_c_2 on [b_loc, 1, D] (8x fewer tiles, 256x fewer rows,
+        # 8x smaller saved activations) and broadcast+mask ONLY the final output by m_f32
+        # (mathematically exact since all 5 linears have bias=None and SwiGLU(0) = 0).
+        cf_row_const = (int(cf_tt.shape[1]) == 1 and n_tok > 1 and m_f32 is not None)
+        if cf_row_const:
+            c0_dev = _exact_f32_mm(cf_tt, w_cf_pad, transpose_b=True, cfg=cfg)
         else:
             c0_raw = _exact_f32_mm(cf_tt, w_cf_pad, transpose_b=True, cfg=cfg)
-        if m_f32 is not None:
-            c0_dev = ttnn.multiply(c0_raw, m_f32)
-            ttnn.deallocate(c0_raw)
-        else:
-            c0_dev = c0_raw
+            if m_f32 is not None:
+                c0_dev = ttnn.multiply(c0_raw, m_f32)
+                ttnn.deallocate(c0_raw)
+            else:
+                c0_dev = c0_raw
 
         w_t1_1 = dev_masters[self._W_KEYS[2]]
         w_t1_2 = dev_masters[self._W_KEYS[3]]
@@ -2193,25 +2194,31 @@ class DeviceWinnerGlue:
         w_t2_2 = dev_masters[self._W_KEYS[5]]
         half = int(w_t1_1.shape[0]) // 2
         b_loc = int(c0_dev.shape[0])
+        c_seq = 1 if cf_row_const else n_tok
 
-        def _tr_fwd_save(x_in, w1, w2):
+        def _tr_fwd_save(x_in, w1, w2, *, apply_mask: bool):
             h = _exact_f32_mm(x_in, w1, transpose_b=True, cfg=cfg)
-            a = ttnn.slice(h, [0, 0, 0], [b_loc, n_tok, half])
-            g = ttnn.slice(h, [0, 0, half], [b_loc, n_tok, 2 * half])
+            a = ttnn.slice(h, [0, 0, 0], [b_loc, c_seq, half])
+            g = ttnn.slice(h, [0, 0, half], [b_loc, c_seq, 2 * half])
             ttnn.deallocate(h)
             sig = _accurate_sigmoid(g)
             sg = ttnn.multiply(g, sig)
             ttnn.deallocate(g)
             sw = ttnn.multiply(sg, a)
             out = _exact_f32_mm(sw, w2, transpose_b=True, cfg=cfg)
-            if m_f32 is not None:
+            if apply_mask and m_f32 is not None:
                 om = ttnn.multiply(out, m_f32)
                 ttnn.deallocate(out)
                 out = om
             return out, (a, sig, sg, sw)
 
-        c1_dev, st1 = _tr_fwd_save(c0_dev, w_t1_1, w_t1_2)
-        c2_f32, st2 = _tr_fwd_save(c1_dev, w_t2_1, w_t2_2)
+        c1_dev, st1 = _tr_fwd_save(c0_dev, w_t1_1, w_t1_2, apply_mask=(not cf_row_const))
+        c2_raw, st2 = _tr_fwd_save(c1_dev, w_t2_1, w_t2_2, apply_mask=(not cf_row_const))
+        if cf_row_const:
+            c2_f32 = ttnn.multiply(c2_raw, m_f32)
+            ttnn.deallocate(c2_raw)
+        else:
+            c2_f32 = c2_raw
         if trunk_dtype != ttnn.float32:
             c_out_dev = ttnn.typecast(c2_f32, trunk_dtype)
             ttnn.deallocate(c2_f32)
@@ -2259,11 +2266,13 @@ class DeviceWinnerGlue:
             _safe_dealloc(b2, keep=b_3d)
             return out
 
-        def _tr_bwd(d_out, x_in, st, w1, w2):
+        cf_row_const = (int(cf_tt.shape[1]) == 1 and int(dc_out.shape[1]) > 1 and m_f32 is not None)
+
+        def _tr_bwd(d_out, x_in, st, w1, w2, *, apply_mask: bool):
             a, sig, sg, sw = st
             d_out_f32 = d_out if d_out.dtype == ttnn.float32 else ttnn.typecast(d_out, ttnn.float32)
             own_df = d_out_f32 is not d_out
-            if m_f32 is not None:
+            if apply_mask and m_f32 is not None:
                 d_out_m = ttnn.multiply(d_out_f32, m_f32)
                 if own_df:
                     ttnn.deallocate(d_out_f32)
@@ -2299,26 +2308,40 @@ class DeviceWinnerGlue:
                     ttnn.deallocate(t)
             return d_x, dw1, dw2
 
-        d_c1, dw_t2_1, dw_t2_2 = _tr_bwd(dc_out, c1_dev, st2, w_t2_1, w_t2_2)
-        if consume_saved:
-            ttnn.deallocate(c1_dev)
-        d_c0, dw_t1_1, dw_t1_2 = _tr_bwd(d_c1, c0_dev, st1, w_t1_1, w_t1_2)
-        ttnn.deallocate(d_c1)
-        if consume_saved:
-            ttnn.deallocate(c0_dev)
-
-        if m_f32 is not None:
-            d_c0_m = ttnn.multiply(d_c0, m_f32)
-            ttnn.deallocate(d_c0)
-        else:
+        if cf_row_const:
+            dc_f32 = dc_out if dc_out.dtype == ttnn.float32 else ttnn.typecast(dc_out, ttnn.float32)
+            own_dc = dc_f32 is not dc_out
+            dc_m = ttnn.multiply(dc_f32, m_f32)
+            if own_dc:
+                ttnn.deallocate(dc_f32)
+            dc_red = ttnn.sum(dc_m, dim=1, keepdim=True, compute_kernel_config=cfg)
+            ttnn.deallocate(dc_m)
+            d_c1, dw_t2_1, dw_t2_2 = _tr_bwd(dc_red, c1_dev, st2, w_t2_1, w_t2_2, apply_mask=False)
+            ttnn.deallocate(dc_red)
+            if consume_saved:
+                ttnn.deallocate(c1_dev)
+            d_c0, dw_t1_1, dw_t1_2 = _tr_bwd(d_c1, c0_dev, st1, w_t1_1, w_t1_2, apply_mask=False)
+            ttnn.deallocate(d_c1)
+            if consume_saved:
+                ttnn.deallocate(c0_dev)
             d_c0_m = d_c0
-        if int(cf_tt.shape[1]) == 1 and int(d_c0_m.shape[1]) > 1 and m_f32 is not None:
-            cf_3d = ttnn.multiply(cf_tt, m_f32)
-            dw_cf_pad = _mm2d_t_a(d_c0_m, cf_3d)
-            ttnn.deallocate(cf_3d)
+            dw_cf_pad = _mm2d_t_a(d_c0_m, cf_tt)
             if consume_saved:
                 ttnn.deallocate(cf_tt)
         else:
+            d_c1, dw_t2_1, dw_t2_2 = _tr_bwd(dc_out, c1_dev, st2, w_t2_1, w_t2_2, apply_mask=True)
+            if consume_saved:
+                ttnn.deallocate(c1_dev)
+            d_c0, dw_t1_1, dw_t1_2 = _tr_bwd(d_c1, c0_dev, st1, w_t1_1, w_t1_2, apply_mask=True)
+            ttnn.deallocate(d_c1)
+            if consume_saved:
+                ttnn.deallocate(c0_dev)
+
+            if m_f32 is not None:
+                d_c0_m = ttnn.multiply(d_c0, m_f32)
+                ttnn.deallocate(d_c0)
+            else:
+                d_c0_m = d_c0
             dw_cf_pad = _mm2d_t_a(d_c0_m, cf_tt)
             if consume_saved:
                 ttnn.deallocate(cf_tt)
@@ -2648,6 +2671,8 @@ class DeviceWinnerGlue:
                     "traced": tr,
                     "ir_dyn_cat": ir_dyn_cat,
                     "cf_dyn_cat": cf_dyn_cat,
+                    "cf_is_2d": cf_is_2d,
+                    "cf_mask": mask if cf_is_2d else None,
                     "world": n_ex,
                     "n_tok": n_tok,
                 }
@@ -2682,6 +2707,8 @@ class DeviceWinnerGlue:
             "m_f32_owned": m_f32_owned,
             "ir_dyn_cat": ir_dyn_cat,
             "cf_dyn_cat": cf_dyn_cat,
+            "cf_is_2d": cf_is_2d,
+            "cf_mask": mask if cf_is_2d else None,
             "world": n_ex,
             "n_tok": n_tok,
         }
@@ -2703,6 +2730,8 @@ class DeviceWinnerGlue:
 
         n_tok = saved["n_tok"]
         world = saved["world"]
+        cf_is_2d = bool(saved.get("cf_is_2d", False))
+        cf_n_seq = 1 if cf_is_2d else n_tok
 
         n_ir_dyn = len(self.split.ir.dynamic_cols)
         n_cf_dyn = len(self.split.cf.dynamic_cols)
@@ -2720,7 +2749,7 @@ class DeviceWinnerGlue:
                     if want_ir_dyn else None
                 )
                 d_cf_pad_h = (
-                    read_sharded(tr["d_cf_dyn_out"], self.device).float().reshape(world, n_tok, -1)
+                    read_sharded(tr["d_cf_dyn_out"], self.device).float().reshape(world, cf_n_seq, -1)
                     if want_cf_dyn else None
                 )
                 out_grads = {k: ttnn.clone(tr["dw_out"][k]) for k in self._W_KEYS}
@@ -2766,7 +2795,7 @@ class DeviceWinnerGlue:
                 if want_ir_dyn else None
             )
             d_cf_pad_h = (
-                read_sharded(d_cf_dyn_dev, self.device).float().reshape(world, n_tok, -1)
+                read_sharded(d_cf_dyn_dev, self.device).float().reshape(world, cf_n_seq, -1)
                 if want_cf_dyn else None
             )
             ttnn.deallocate(d_ir_dyn_dev)
@@ -2780,7 +2809,22 @@ class DeviceWinnerGlue:
             grads.append(d_ir_pad_h[:, :, :n_ir_dyn].to(saved["ir_dyn_cat"].dtype))
         if want_cf_dyn and d_cf_pad_h is not None:
             leaves.append(saved["cf_dyn_cat"])
-            grads.append(d_cf_pad_h[:, :, :n_cf_dyn].to(saved["cf_dyn_cat"].dtype))
+            if cf_is_2d:
+                cf_mask = saved["cf_mask"]
+                m_bool = cf_mask > 0.5
+                has_v = m_bool.any(dim=-1)
+                first_i = m_bool.to(torch.int64).argmax(dim=-1)
+                g_cf = torch.zeros(
+                    (world, n_tok, n_cf_dyn),
+                    dtype=saved["cf_dyn_cat"].dtype,
+                    device=saved["cf_dyn_cat"].device,
+                )
+                ex_v = torch.arange(world, device=cf_mask.device)[has_v]
+                if ex_v.numel() > 0:
+                    g_cf[ex_v, first_i[has_v]] = d_cf_pad_h[ex_v, 0, :n_cf_dyn].to(g_cf.dtype)
+                grads.append(g_cf)
+            else:
+                grads.append(d_cf_pad_h[:, :, :n_cf_dyn].to(saved["cf_dyn_cat"].dtype))
         if leaves:
             torch.autograd.backward(leaves, grads)
 
