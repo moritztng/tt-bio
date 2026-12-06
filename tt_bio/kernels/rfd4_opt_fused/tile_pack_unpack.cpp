@@ -38,7 +38,8 @@ void kernel_main() {
     constexpr uint32_t GRAN = get_compile_time_arg_val(2);
     constexpr uint32_t NUM_SEGS = get_compile_time_arg_val(3);
     constexpr uint32_t COMPACT_META = get_compile_time_arg_val(4);
-    constexpr auto acc_args = TensorAccessorArgs<5>();
+    constexpr uint32_t HAS_TENSOR_OFF = get_compile_time_arg_val(5);
+    constexpr auto acc_args = TensorAccessorArgs<6>();
 
     constexpr uint32_t G = acc_args.next_compile_time_args_offset();
     constexpr uint32_t COMPACT = get_compile_time_arg_val(G);
@@ -64,29 +65,42 @@ void kernel_main() {
     //   [0]       packed_addr
     //   [1..K]    tensor_addrs[0..K-1]
     //   If COMPACT_META == 1: [1+K .. 1+2K-1] packed ((packed_off_i << 14) | n_tiles_i)
-    //   If COMPACT_META == 0: [1+K .. 1+3K-1] unpacked (packed_off_i, n_tiles_i) pairs
+    //     + if HAS_TENSOR_OFF == 1: [1+2K .. 1+3K-1] tensor_tile_off_i
+    //   If COMPACT_META == 0:
+    //     if HAS_TENSOR_OFF == 0: [1+K .. 1+3K-1] unpacked (packed_off_i, n_tiles_i) pairs
+    //     if HAS_TENSOR_OFF == 1: [1+K .. 1+4K-1] unpacked (packed_off_i, n_tiles_i, tensor_tile_off_i) triples
     const uint32_t packed_addr = get_common_arg_val<uint32_t>(0);
     const auto s_packed = TensorAccessor(acc_args, packed_addr);
 
-    auto load_seg_meta = [](uint32_t idx, uint32_t& out_off, uint32_t& out_len) {
+    auto load_seg_meta = [](uint32_t idx, uint32_t& out_off, uint32_t& out_len, uint32_t& out_toff) {
         if constexpr (COMPACT_META) {
             const uint32_t packed_meta = get_common_arg_val<uint32_t>(1 + NUM_SEGS + idx);
             out_off = packed_meta >> 14;
             out_len = packed_meta & 0x3FFFu;
+            if constexpr (HAS_TENSOR_OFF) {
+                out_toff = get_common_arg_val<uint32_t>(1 + 2 * NUM_SEGS + idx);
+            } else {
+                out_toff = 0;
+            }
+        } else if constexpr (HAS_TENSOR_OFF) {
+            out_off = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 3 * idx);
+            out_len = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 3 * idx + 1);
+            out_toff = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 3 * idx + 2);
         } else {
             out_off = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 2 * idx);
             out_len = get_common_arg_val<uint32_t>(1 + NUM_SEGS + 2 * idx + 1);
+            out_toff = 0;
         }
     };
 
     uint32_t seg_idx = 0;
     uint32_t local_off = first_tile;
-    uint32_t seg_packed_off = 0, seg_len = 0;
-    load_seg_meta(0, seg_packed_off, seg_len);
+    uint32_t seg_packed_off = 0, seg_len = 0, seg_tensor_off = 0;
+    load_seg_meta(0, seg_packed_off, seg_len, seg_tensor_off);
     while (seg_idx + 1 < NUM_SEGS && local_off >= seg_len) {
         local_off -= seg_len;
         ++seg_idx;
-        load_seg_meta(seg_idx, seg_packed_off, seg_len);
+        load_seg_meta(seg_idx, seg_packed_off, seg_len, seg_tensor_off);
     }
     uint32_t seg_addr = get_common_arg_val<uint32_t>(1 + seg_idx);
 
@@ -112,8 +126,9 @@ void kernel_main() {
                 } else {
                     if (seg_addr != 0) {
                         const auto s_seg = TensorAccessor(acc_args, seg_addr);
+                        const uint32_t t_base = HAS_TENSOR_OFF ? (seg_tensor_off + local_off) : local_off;
                         for (uint32_t j = 0; j < chunk; ++j) {
-                            noc_async_read_page(local_off + j, s_seg, wp);
+                            noc_async_read_page(t_base + j, s_seg, wp);
                             wp += tile_bytes;
                         }
                         did_read = true;
@@ -133,7 +148,7 @@ void kernel_main() {
                 if (local_off == seg_len && seg_idx + 1 < NUM_SEGS) {
                     local_off = 0;
                     ++seg_idx;
-                    load_seg_meta(seg_idx, seg_packed_off, seg_len);
+                    load_seg_meta(seg_idx, seg_packed_off, seg_len, seg_tensor_off);
                     seg_addr = get_common_arg_val<uint32_t>(1 + seg_idx);
                 }
             }
@@ -158,8 +173,9 @@ void kernel_main() {
                 } else {
                     if (seg_addr != 0) {
                         const auto s_seg = TensorAccessor(acc_args, seg_addr);
+                        const uint32_t t_base = HAS_TENSOR_OFF ? (seg_tensor_off + local_off) : local_off;
                         for (uint32_t j = 0; j < chunk; ++j) {
-                            noc_async_write(rp, s_seg.get_noc_addr(local_off + j), tile_bytes);
+                            noc_async_write(rp, s_seg.get_noc_addr(t_base + j), tile_bytes);
                             rp += tile_bytes;
                         }
                         did_write = true;
@@ -172,7 +188,7 @@ void kernel_main() {
                 if (local_off == seg_len && seg_idx + 1 < NUM_SEGS) {
                     local_off = 0;
                     ++seg_idx;
-                    load_seg_meta(seg_idx, seg_packed_off, seg_len);
+                    load_seg_meta(seg_idx, seg_packed_off, seg_len, seg_tensor_off);
                     seg_addr = get_common_arg_val<uint32_t>(1 + seg_idx);
                 }
             }

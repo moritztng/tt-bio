@@ -459,6 +459,74 @@ def newton_schulz_device(x, *, steps: int = 5, coeffs: Tuple[float, float, float
     ttnn.deallocate(inv)
 
     use_addalpha = hasattr(ttnn, "addalpha")
+    # For small-batch 3D bf16 NS shapes (2 <= k <= 5, 256 <= min(m,n), max(m,n) <= 1024),
+    # 3D batched ttnn.matmul under-fills the compute grid (e.g. (2, 384, 384) uses only 24 cores),
+    # whereas per-slice 2D multicast ttnn.matmul utilizes all cores (1.3-2.5x faster, matching
+    # cosine/max_abs vs fp32 reference).
+    use_2d_slices = (
+        bf16_iter
+        and cg is not None
+        and len(x.shape) == 3
+        and 2 <= int(x.shape[0]) <= 5
+        and 256 <= min(int(x.shape[1]), int(x.shape[2]))
+        and max(int(x.shape[1]), int(x.shape[2])) <= 1024
+    )
+    if use_2d_slices:
+        from ..rfd4.opt_fused import gather_pack_tiles_f32, tile_pack_unpack_eligible
+
+        k_b, m_b, n_b = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+        cg_kw = _mm_cg(cg)
+        outs_f32 = []
+        for i_b in range(k_b):
+            sl = ttnn.slice(cur, [i_b, 0, 0], [i_b + 1, m_b, n_b])
+            cur_i = ttnn.reshape(sl, (m_b, n_b))
+            for _ in range(steps):
+                g = ttnn.matmul(cur_i, cur_i, transpose_a=tall, transpose_b=(not tall),
+                                dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
+                gg = ttnn.matmul(g, g, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
+                ttnn.multiply(g, b, output_tensor=g)
+                if use_addalpha:
+                    ttnn.addalpha(g, gg, c, output_tensor=g)
+                else:
+                    ttnn.multiply(gg, c, output_tensor=gg)
+                    ttnn.add(g, gg, output_tensor=g)
+                ttnn.deallocate(gg)
+                if tall:
+                    px = ttnn.matmul(cur_i, g, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
+                else:
+                    px = ttnn.matmul(g, cur_i, dtype=iter_dt, compute_kernel_config=ckc_hi, **cg_kw)
+                ttnn.deallocate(g)
+                if use_addalpha:
+                    ttnn.addalpha(px, cur_i, a, output_tensor=px)
+                    ttnn.deallocate(cur_i)
+                    cur_i = px
+                else:
+                    ttnn.multiply(cur_i, a, output_tensor=cur_i)
+                    ttnn.add(cur_i, px, output_tensor=cur_i)
+                    ttnn.deallocate(px)
+            o_f32 = ttnn.typecast(cur_i, f32)
+            ttnn.deallocate(cur_i)
+            outs_f32.append(o_f32)
+        ttnn.deallocate(cur)
+        nt_slice = ((m_b + 31) // 32) * ((n_b + 31) // 32)
+        out32 = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([k_b, m_b, n_b]), f32, ttnn.TILE_LAYOUT, x.device(), ttnn.DRAM_MEMORY_CONFIG,
+        )
+        if tile_pack_unpack_eligible(out32, outs_f32):
+            gather_pack_tiles_f32(
+                [(o_i, i_b * nt_slice, nt_slice) for i_b, o_i in enumerate(outs_f32)],
+                out32,
+            )
+            for o_i in outs_f32:
+                ttnn.deallocate(o_i)
+            return out32
+        ttnn.deallocate(out32)
+        outs3 = [ttnn.reshape(o_i, (1, m_b, n_b)) for o_i in outs_f32]
+        out_c = ttnn.concat(outs3, dim=0)
+        for o_i in outs3:
+            ttnn.deallocate(o_i)
+        return out_c
+
     for it in range(steps):
         if it < n_split2:
             xh, xl = _split2_bf16(cur)

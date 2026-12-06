@@ -1128,7 +1128,9 @@ def tree_reduce_dim1_f32(x, out=None, *, scale: float = 1.0):
 # ---------------------------------------------------------------------------
 
 _PACK_MAX_SEGS_COMPACT = 64
+_PACK_MAX_SEGS_COMPACT_NO_TOFF = 96
 _PACK_MAX_SEGS_WIDE = 32
+_PACK_MAX_SEGS_WIDE_TOFF = 48
 _PACK_GRAN = 8
 
 
@@ -1151,7 +1153,13 @@ def tile_pack_unpack_eligible(packed, tensors: Sequence[object]) -> bool:
 
 
 def _build_tile_pack_unpack(
-    packed, device, is_scatter: bool, total_tiles: int, num_segs: int, compact_meta: bool
+    packed,
+    device,
+    is_scatter: bool,
+    total_tiles: int,
+    num_segs: int,
+    compact_meta: bool,
+    has_tensor_off: bool,
 ) -> dict:
     import ttnn
 
@@ -1159,14 +1167,17 @@ def _build_tile_pack_unpack(
     gran = _PACK_GRAN
     cbs = [_make_cb(0, 2 * gran, ttnn.float32, core_grid)]
     acc_ct = list(ttnn.TensorAccessorArgs(packed).get_compile_time_args())
-    n_common = (1 + 2 * num_segs) if compact_meta else (1 + 3 * num_segs)
+    if compact_meta:
+        n_common = 1 + (3 if has_tensor_off else 2) * num_segs
+    else:
+        n_common = 1 + (4 if has_tensor_off else 3) * num_segs
 
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "tile_pack_unpack.cpp"),
         source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[0, int(is_scatter), gran, num_segs, int(compact_meta)] + acc_ct + genq_ct,
+        compile_time_args=[0, int(is_scatter), gran, num_segs, int(compact_meta), int(has_tensor_off)] + acc_ct + genq_ct,
         runtime_args=reader_rt,
         common_runtime_args=[0] * n_common,
         config=ttnn.ReaderConfigDescriptor(),
@@ -1175,7 +1186,7 @@ def _build_tile_pack_unpack(
         kernel_source=str(KERNEL_DIR / "tile_pack_unpack.cpp"),
         source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[1, int(is_scatter), gran, num_segs, int(compact_meta)] + acc_ct + genq_ct,
+        compile_time_args=[1, int(is_scatter), gran, num_segs, int(compact_meta), int(has_tensor_off)] + acc_ct + genq_ct,
         runtime_args=writer_rt,
         common_runtime_args=[0] * n_common,
         config=ttnn.WriterConfigDescriptor(),
@@ -1187,27 +1198,44 @@ def _build_tile_pack_unpack(
 
 def _run_tile_pack_unpack(
     packed,
-    entries: Sequence[Tuple[Optional[object], int, int]],
+    entries: Sequence[Tuple],
     *,
     is_scatter: bool,
 ) -> None:
     import ttnn
     from .. import genq
 
-    clean = [(t, int(off), int(nt)) for t, off, nt in entries if int(nt) > 0]
+    clean = []
+    has_tensor_off = False
+    for e in entries:
+        if len(e) == 3:
+            t, off, nt = e
+            toff = 0
+        else:
+            t, off, nt, toff = e
+        nt_i = int(nt)
+        if nt_i <= 0:
+            continue
+        toff_i = int(toff)
+        if toff_i != 0:
+            has_tensor_off = True
+        clean.append((t, int(off), nt_i, toff_i))
     if not clean:
         return
     device = packed.device()
     cg = device.compute_with_storage_grid_size()
     acc_ct = tuple(ttnn.TensorAccessorArgs(packed).get_compile_time_args())
     packed_addr = int(packed.buffer_address())
-    compact_meta = all(off < (1 << 18) and nt < (1 << 14) for _, off, nt in clean)
-    max_segs = _PACK_MAX_SEGS_COMPACT if compact_meta else _PACK_MAX_SEGS_WIDE
+    compact_meta = all(off < (1 << 18) and nt < (1 << 14) for _, off, nt, _ in clean)
+    if compact_meta:
+        max_segs = _PACK_MAX_SEGS_COMPACT if has_tensor_off else _PACK_MAX_SEGS_COMPACT_NO_TOFF
+    else:
+        max_segs = _PACK_MAX_SEGS_WIDE_TOFF if has_tensor_off else _PACK_MAX_SEGS_WIDE
 
     for start in range(0, len(clean), max_segs):
         batch = clean[start:start + max_segs]
         num_segs = len(batch)
-        total_tiles = sum(nt for _, _, nt in batch)
+        total_tiles = sum(nt for _, _, nt, _ in batch)
         key = (
             "tile_pack_unpack",
             _dev_key(device),
@@ -1215,6 +1243,7 @@ def _run_tile_pack_unpack(
             total_tiles,
             num_segs,
             compact_meta,
+            has_tensor_off,
             int(cg.x),
             int(cg.y),
             acc_ct,
@@ -1223,20 +1252,28 @@ def _run_tile_pack_unpack(
         entry = _CACHE.get(key)
         if entry is None:
             entry = _CACHE[key] = _build_tile_pack_unpack(
-                packed, device, bool(is_scatter), total_tiles, num_segs, compact_meta
+                packed, device, bool(is_scatter), total_tiles, num_segs, compact_meta, has_tensor_off
             )
         common = [packed_addr]
-        common.extend(int(t.buffer_address()) if t is not None else 0 for t, _, _ in batch)
+        common.extend(int(t.buffer_address()) if t is not None else 0 for t, _, _, _ in batch)
         if compact_meta:
-            for _, off, nt in batch:
+            for _, off, nt, _ in batch:
                 common.append((off << 14) | nt)
+            if has_tensor_off:
+                for _, _, _, toff in batch:
+                    common.append(toff)
+        elif has_tensor_off:
+            for _, off, nt, toff in batch:
+                common.append(off)
+                common.append(nt)
+                common.append(toff)
         else:
-            for _, off, nt in batch:
+            for _, off, nt, _ in batch:
                 common.append(off)
                 common.append(nt)
         io_tensors = [packed]
         seen_ids = {id(packed)}
-        for t, _, _ in batch:
+        for t, _, _, _ in batch:
             if t is not None and id(t) not in seen_ids:
                 seen_ids.add(id(t))
                 io_tensors.append(t)
@@ -1370,16 +1407,18 @@ def sq_norm_ref(g, *, per_slice: bool = False):
     return (x.reshape(k, -1) ** 2).sum(dim=-1).reshape(k, 1, 1)
 
 
-def tree_reduce_dim1_ref(x):
+def tree_reduce_dim1_ref(x, *, scale: float = 1.0):
     """Exact IEEE fp32 halving-tree reduction along dim 1 matching ``tree_reduce_dim1_f32``."""
+    import torch
+
     cur = x.float()
     while int(cur.shape[1]) > 1:
         n = int(cur.shape[1])
         half = n // 2
         s = cur[:, :half] + cur[:, half:2 * half]
         if n % 2 == 1:
-            import torch
-
             s = torch.cat([s, cur[:, 2 * half:]], dim=1)
         cur = s
+    if float(scale) != 1.0:
+        cur = cur * torch.tensor(float(scale), dtype=torch.float32)
     return cur
