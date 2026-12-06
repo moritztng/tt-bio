@@ -176,10 +176,7 @@ def _cos_rel(got, ref) -> tuple[float, float]:
 
 def _dram_bytes(dev) -> int:
     import ttnn
-    try:
-        return int(dev.get_memory_view(ttnn.BufferType.DRAM).total_bytes_allocated_per_bank)
-    except Exception:
-        return 0
+    return int(ttnn.get_memory_view(dev, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank)
 
 
 @pytest.mark.parametrize("M", [65536, 262144])
