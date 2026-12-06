@@ -818,8 +818,8 @@ class SPMDZero1Step:
         import os as _os
         import ttnn
 
-        _raw = _os.environ.get("TT_BIO_UNIFIED_XHOST_CHUNKS", "1").strip().lower()
-        if _raw in ("0", "false", "no", "off"):
+        _raw = _os.environ.get("TT_BIO_UNIFIED_XHOST_CHUNKS", "0").strip().lower()
+        if _raw not in ("1", "true", "yes", "on"):
             return False
         if getattr(self, "_unified_xhost_oom", False):
             return False
@@ -3156,9 +3156,14 @@ class SPMDZero1Step:
                     # split_width_groups_for_xhost sizes chunks in fp32 bytes (4 B/elem); double
                     # the cap for bf16 (2 B/elem) so bf16 keeps the same ~96 MB wire chunking
                     # (4 chunks instead of 7 tiny chunks, cutting device drains + TCP barriers).
+                    import os as _os
+                    _wg_cap_mib = int(
+                        _os.environ.get("TT_BIO_XHOST_WG_CAP_MIB", str(192 if as_bf16 else 96))
+                        or (192 if as_bf16 else 96)
+                    )
                     xh_wgs = split_width_groups_for_xhost(
                         self.muon_plan.width_groups, self.mshape,
-                        max_chunk_bytes=(192 if as_bf16 else 96) * 1024 * 1024,
+                        max_chunk_bytes=max(32, _wg_cap_mib) * 1024 * 1024,
                     )
                     _xh_wg_cache[as_bf16] = xh_wgs
 
