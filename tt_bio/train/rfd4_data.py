@@ -1613,6 +1613,12 @@ class MetricsLogger:
             "rank": int(row.get("rank", 0) or 0),
             "n": int(row.get("n", 0) or 0),
         }
+        if row.get("consensus_ok") is not None:
+            rec["consensus_ok"] = bool(row["consensus_ok"])
+        if row.get("skipped_nan"):
+            rec["skipped_nan"] = True
+            if "nan_local" in row:
+                rec["nan_local"] = bool(row["nan_local"])
         if row.get("cond_grad_norms"):
             rec["cond_grad_norms"] = {
                 str(k): float(v) for k, v in dict(row["cond_grad_norms"]).items()

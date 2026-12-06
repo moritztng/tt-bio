@@ -46,7 +46,7 @@ import numpy as np
 
 __all__ = ["parse_rendezvous", "SshPeers", "PEER_SEP", "local_clean",
            "TcpRingAllReduce", "AsyncRingReducer", "parse_host_ring",
-           "parse_bind_addr", "reduce_named_arrays"]
+           "parse_bind_addr", "reduce_named_arrays", "sync_step_finite"]
 
 #: Separates the rendezvous directory from the peer hosts that mirror it:
 #: ``/dev/shm/abb3-dp+ttuser@tt-quietbox2``. In the argument rather than the environment, and
@@ -1453,4 +1453,24 @@ def reduce_named_arrays(
             else:
                 _unpack_f32(grp, ring.allreduce_sum(_pack_f32(grp), in_place=True), out)
     return out
+
+
+def sync_step_finite(
+    local_ok: bool,
+    host_ring=None,
+    *,
+    break_reduce: bool = False,
+) -> bool:
+    """Return True iff every rank in ``host_ring`` reports ``local_ok=True``.
+
+    Uses a 4-byte fp32 ring all-reduce so every Galaxy makes the exact same skip/step
+    decision (matching PyTorch AMP GradScaler semantics across a distributed ring).
+    """
+    ok = bool(local_ok)
+    if host_ring is None or getattr(host_ring, "world", 1) <= 1 or break_reduce:
+        return ok
+    flag = np.array([0.0 if ok else 1.0], dtype=np.float32)
+    reduced = host_ring.allreduce_sum(flag)
+    return bool(float(reduced[0]) == 0.0)
+
 
