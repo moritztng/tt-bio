@@ -930,7 +930,7 @@ def test_sharded_rem_single_buffer_xhost_rs_ag_axis_parity(monkeypatch) -> None:
 
 
 def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
-    """mbs=4 trace-hole auto-tuner leaves >= 224 MiB/bank outside the hole for multi-Galaxy xhost."""
+    """mbs=4 trace-hole auto-tuner gives 2400 MiB/bank for win_pair and >= 192 MiB/bank for xhost."""
     from tt_bio.train.spmd_trace import SPMDMeshTracer
 
     class _FakeTT:
@@ -947,6 +947,6 @@ def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "ttnn", _FakeTT)
     tracer = SPMDMeshTracer(SimpleNamespace(shape=(8, 4)), enabled=True, hole_per_bank=1850 << 20)
     tracer._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 1, 256, 256)))
-    assert tracer.hole_per_bank == (2368 << 20)
-    assert (2607 - (tracer.hole_per_bank >> 20)) >= 224
+    assert tracer.hole_per_bank == (2400 << 20)
+    assert (2607 - (tracer.hole_per_bank >> 20)) >= 192
 

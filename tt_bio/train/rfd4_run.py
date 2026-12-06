@@ -3529,9 +3529,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     ctx["s_i_br"].add_grad(ttnn.clone(d_s_i))
                     for cb, dcb in zip(ctx["c_br"], d_c):
                         cb.add_grad(ttnn.clone(dcb))
-                dz_c = ttnn.clone(d_z_in)
-                ag.backward([ctx["z_in_pre"]], [dz_c])
-                ttnn.deallocate(dz_c)
+                # d_z_in is a read-only trace output slot; ag.backward keeps root grads without
+                # retiring them (same as the capture branch below). Clear .grad right after so
+                # we avoid a 402.65 MB (48 MiB/bank) temporary clone outside the trace hole.
+                ag.backward([ctx["z_in_pre"]], [d_z_in])
+                ctx["z_in_pre"].grad = None
                 if ctx.get("seq_cond_state") is not None:
                     ctx["seq_cond_state"].backward(d_s_i)
                 elif ctx.get("ds_win_br") is not None:
