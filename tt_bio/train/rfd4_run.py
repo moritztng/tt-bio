@@ -117,6 +117,25 @@ def _slice_stacked_dict(stacked: dict, s0: int, s1: int, total_b: int, *, first_
     return out
 
 
+def _freeze_steady_gc(
+    *,
+    gen0: int = 2000,
+    gen1: int = 25,
+    gen2: int = 25,
+) -> int:
+    """Collect garbage once, freeze immortal startup objects out of Gen-2 scans, and tune thresholds.
+
+    Returns the number of frozen objects (0 if ``gc.freeze`` is unavailable).
+    """
+    import gc
+
+    gc.collect()
+    if hasattr(gc, "freeze"):
+        gc.freeze()
+    gc.set_threshold(int(gen0), int(gen1), int(gen2))
+    return int(gc.get_freeze_count()) if hasattr(gc, "get_freeze_count") else 0
+
+
 def _single_pass_stack_rank_batches(
     batch_list: list[dict],
     world: int,
@@ -2519,7 +2538,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
 
                 can_bg_raw = (spmd_prefetcher is not None and use_dev_ae)
                 use_partial_bg = bool(
-                    can_bg_raw and a.k == 1 and env_flag("TT_BIO_PARTIAL_BG", False)
+                    can_bg_raw and a.k == 1 and env_flag("TT_BIO_PARTIAL_BG", True)
                 )
                 _raw_lock = getattr(live_bridge, "_raw_lock", None)
                 if _raw_lock is None:
@@ -2547,19 +2566,22 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     prepped = live_bridge.prepare_many(raws, partial_corrupt=True)
                     _t2 = time.time()
                     raw_items = [e["result"] for e in prepped["entries"]]
+                    st_all = None
                     if mbs > 1:
-                        grouped = []
-                        for r in range(world):
-                            chunk = raw_items[r * mbs:(r + 1) * mbs]
-                            bt_r = stack_batches([it[1] for it in chunk])
-                            grouped.append((chunk[0][0], bt_r, chunk[0][2], chunk[0][3], chunk[0][4]))
-                        r_items = grouped
+                        r_bts_g, st_all = _single_pass_stack_rank_batches(
+                            [it[1] for it in raw_items], world, mbs,
+                        )
+                        r_items = [
+                            (raw_items[r * mbs][0], r_bts_g[r], raw_items[r * mbs][2],
+                             raw_items[r * mbs][3], raw_items[r * mbs][4])
+                            for r in range(world)
+                        ]
                     else:
                         r_items = raw_items
                     r_bts = [it[1] for it in r_items]
                     _t3 = time.time()
                     pref_bg = spmd_prefetcher._compute(
-                        s_idx, r_bts, skip_cand_meta=(a.k == 1), use_inner=False,
+                        s_idx, r_bts, skip_cand_meta=(a.k == 1), use_inner=False, stacked_all=st_all,
                     )
                     _t4 = time.time()
                     prepped["_bg_timings"] = (_t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3)
@@ -2680,9 +2702,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                                 spmd_prefetcher.submit_live(
                                     s_next, lambda pool, s_idx=s_next: _fetch_live_step(s_idx, pool=pool),
                                 )
-                if use_partial_bg:
-                    # Start prefetching step+1 immediately so it overlaps cand_pair/win_prep too.
-                    _submit_next_prefetch()
+                # Defer _submit_next_prefetch() until win_pre / win_pair launches (pure-C++ device window)
+                # so background CPU prep never competes for the Python GIL during fwd dispatch.
             else:
                 _proc_mask_cand = None
                 if proc_pf is not None and use_dev_prep and use_dev_win and a.k == 1:
@@ -3895,10 +3916,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 cond_reg=cond_reg,
                 prefetch_depth=max(1, int(a.prefetch_depth)),
             )
-            # Cap PyTorch intra-op OpenMP threads cleanly (vectorized SPMDPrefetcher runs on
-            # 1 background thread, so 16 OpenMP threads parallelize [32, 256, ...] without 4*32 explosion).
-            if torch.get_num_threads() > 16:
-                torch.set_num_threads(16)
+            # Cap PyTorch intra-op OpenMP threads cleanly so 4-thread per-rank encode_static,
+            # 28 DataLoader workers, and 8-stream xhost TCP do not oversubscribe CPU cores.
+            _max_torch_thr = int(os.environ.get("TT_BIO_TORCH_THREADS", "8") or 8)
+            if _max_torch_thr > 0 and torch.get_num_threads() > _max_torch_thr:
+                torch.set_num_threads(_max_torch_thr)
         refold_hook = make_rfd4_refold_hook(
             trunk, glue if real else None,
             host_glue_params=host_glue_params,
@@ -4105,6 +4127,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     if a.metrics_jsonl:
         from tt_bio.train.rfd4_data import MetricsLogger
         mlog = MetricsLogger(os.path.expanduser(a.metrics_jsonl))
+    if env_flag("TT_BIO_GC_FREEZE", True):
+        # Freeze immortal model/dataset/TTNN objects out of cyclic Gen-2 GC traversal so
+        # steady-state GC pauses drop from ~1.0 s (every ~9 steps) to < 2 ms.
+        _freeze_steady_gc()
     exit_code = 0
     try:
         for step in range(start, a.steps):
