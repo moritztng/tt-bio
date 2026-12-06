@@ -343,6 +343,12 @@ def test_prepare_finish_sharded_rm_parity(monkeypatch) -> None:
     got = mesh_dp.finish_sharded_rm(rm_t, fake_dev, out_buf=out_buf, dealloc_rm=owns_rm)
     assert got is out_buf
     assert torch.equal(got, ref)
+    # Also verify split cpu() + copy_host_sharded_rm matches bit-for-bit.
+    rm_t2, _ = mesh_dp.prepare_sharded_rm(t)
+    out_buf2 = torch.empty_like(ref)
+    got2 = mesh_dp.copy_host_sharded_rm(rm_t2.cpu(), fake_dev, out_buf=out_buf2)
+    assert got2 is out_buf2
+    assert torch.equal(got2, ref)
 
 
 @pytest.mark.parametrize("wire_dtype,atol", [("fp32", 1e-5), ("bf16", 0.05)])
@@ -930,10 +936,10 @@ def test_sharded_rem_single_buffer_xhost_rs_ag_axis_parity(monkeypatch) -> None:
 
 
 def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
-    """mbs=4 trace-hole auto-tuner gives 2416 (live AE hifi4) / 2432 (hifi2) and >= 144 MiB/bank."""
+    """mbs=4 trace-hole auto-tuner clears win_pair (refused=0) on both dev-AE and no-AE runs."""
     from tt_bio.train.spmd_trace import SPMDMeshTracer
 
-    for free_mib, want_hole in ((2574, 2416), (2586, 2432), (2607, 2432), (2619, 2432)):
+    for free_mib, want_hole in ((2574, 2416), (2576, 2416), (2586, 2432), (2588, 2432), (2607, 2432), (2619, 2432)):
         class _FakeTT:
             class BufferType:
                 DRAM = "DRAM"
@@ -949,7 +955,7 @@ def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
         tracer = SPMDMeshTracer(SimpleNamespace(shape=(8, 4)), enabled=True, hole_per_bank=1850 << 20)
         tracer._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 1, 256, 256)))
         assert tracer.hole_per_bank == (want_hole << 20)
-        assert (free_mib - (tracer.hole_per_bank >> 20)) >= 144
+        assert (free_mib - (tracer.hole_per_bank >> 20)) >= 152
 
 
 def test_chunked_ag_unpack_bit_exact_and_bounded_dram() -> None:
@@ -1033,5 +1039,87 @@ def test_chunked_ag_unpack_bit_exact_and_bounded_dram() -> None:
             j = i % slot.k_shard
             expected = sh_data[slot.shape][r, j * nt_p:(j + 1) * nt_p]
             np.testing.assert_array_equal(reconstructed[nm], expected)
+
+
+def test_shm_pack_unpack_torch_and_numpy_writable() -> None:
+    """_pack_tensors_to_shm/_unpack_tensors_from_shm round-trips torch + numpy arrays as writable views."""
+    from multiprocessing import shared_memory
+    from tt_bio.train.rfd4_run import _pack_tensors_to_shm, _unpack_tensors_from_shm
+
+    shm = shared_memory.SharedMemory(create=True, size=4 << 20)
+    try:
+        t_f32 = torch.randn(4, 16, 32, dtype=torch.float32)
+        t_bf16 = torch.randn(4, 16, 32, dtype=torch.bfloat16)
+        t_empty = torch.empty((0, 4), dtype=torch.float32)
+        a_f64 = np.random.default_rng(7).standard_normal((4, 1, 16, 32)).astype(np.float64)
+        a_empty = np.empty((0, 3), dtype=np.float32)
+        obj = {"t": [t_f32, t_bf16, t_empty], "np": (a_f64, a_empty), "meta": {"step": 3}}
+        state = [0]
+        desc = _pack_tensors_to_shm(obj, shm.buf, state)
+        out = _unpack_tensors_from_shm(desc, shm.buf)
+        assert torch.equal(out["t"][0], t_f32)
+        assert torch.equal(out["t"][1], t_bf16)
+        assert out["t"][2].shape == (0, 4)
+        assert np.array_equal(out["np"][0], a_f64)
+        assert out["np"][1].shape == (0, 3)
+        assert out["meta"] == {"step": 3}
+        # Writable in-place copy (required by finish_many_inplace)
+        out["t"][0].zero_()
+        assert float(out["t"][0].abs().max()) == 0.0
+        del out
+    finally:
+        shm.close()
+        shm.unlink()
+
+
+def test_finish_many_inplace_bit_exact_with_numpy() -> None:
+    """Vectorized PyTorch float64 corruption in finish_many_inplace matches NumPy bit-for-bit."""
+    from tt_bio.train.rfd4_data import RFD4BatchBridge
+
+    world, mbs, K, N, D = 4, 2, 1, 16, 8
+    M = world * mbs
+    rng = np.random.default_rng(123)
+    z_np = rng.standard_normal((M, N, D)).astype(np.float32)
+    emit_ll = (rng.random((M, K, N)) > 0.15).astype(np.float64)
+    t_ll = rng.random((M, K)).astype(np.float64)
+    x0_ll = rng.standard_normal((M, K, N, D)).astype(np.float64)
+
+    class _FakeAE:
+        def encode_prepared(self, _prepped, noise=None):
+            return {"z_latent": torch.from_numpy(z_np.copy())}
+
+    bridge = object.__new__(RFD4BatchBridge)
+    bridge.ae_encoder = _FakeAE()
+    bridge.latent_dim = D
+    bridge.exploration_k = K
+
+    rank_bts = [
+        {
+            "x_1": {"local_latents": torch.zeros((mbs * K, N, D), dtype=torch.float32)},
+            "x_t": {"local_latents": torch.zeros((mbs * K, N, D), dtype=torch.float32)},
+        }
+        for _ in range(world)
+    ]
+    prepped = {
+        "entries": [],
+        "batched_ae": {
+            "indices": list(range(M)),
+            "N": N,
+            "noise": None,
+            "prepped": object(),
+            "ll_stacked": {"emit_ll": emit_ll, "t_ll": t_ll, "x0_ll": x0_ll},
+        },
+    }
+    xt_all, _ = bridge.finish_many_inplace(prepped, rank_bts, world=world, mbs=mbs)
+
+    z_f64 = z_np.astype(np.float64)[:, None, :, :]
+    emit_e = emit_ll[..., None]
+    t_e = t_ll[:, :, None, None]
+    ref_x1 = torch.from_numpy((z_f64 * emit_e).astype(np.float32)).reshape(world, mbs * K, N, D)
+    ref_xt = torch.from_numpy((((1.0 - t_e) * x0_ll + t_e * (z_f64 * emit_e)) * emit_e).astype(np.float32))
+    assert torch.equal(xt_all, ref_xt.reshape(world * mbs * K, N, D))
+    for r in range(world):
+        assert torch.equal(rank_bts[r]["x_1"]["local_latents"], ref_x1[r])
+        assert torch.equal(rank_bts[r]["x_t"]["local_latents"], ref_xt.reshape(world, mbs * K, N, D)[r])
 
 

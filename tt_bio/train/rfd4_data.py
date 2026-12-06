@@ -1399,12 +1399,16 @@ class RFD4BatchBridge:
             ae_encode_s = time.perf_counter() - t_ae0
 
             ll_st = batched_ae["ll_stacked"]
-            emit_e = ll_st["emit_ll"][..., None]                    # [M_ae, K, N, 1] float64
-            t_e = ll_st["t_ll"][:, :, None, None]                   # [M_ae, K, 1, 1] float64
-            x0_e = ll_st["x0_ll"]                                   # [M_ae, K, N, D] float64
-            z_f64 = z_all.cpu().numpy().astype(np.float64)[:, None, :, :]
-            x1_ll_f32 = torch.from_numpy((z_f64 * emit_e).astype(np.float32))
-            xt_ll_f32 = torch.from_numpy((((1.0 - t_e) * x0_e + t_e * (z_f64 * emit_e)) * emit_e).astype(np.float32))
+            emit_t = torch.from_numpy(ll_st["emit_ll"][..., None])          # [M_ae, K, N, 1] float64
+            t_t = torch.from_numpy(ll_st["t_ll"][:, :, None, None])         # [M_ae, K, 1, 1] float64
+            x0_t = torch.from_numpy(ll_st["x0_ll"])                         # [M_ae, K, N, D] float64
+            z_t64 = z_all.to(device="cpu", dtype=torch.float64).unsqueeze(1)
+            x1_64 = z_t64.mul(emit_t)
+            xt_64 = x0_t.mul(1.0 - t_t)
+            xt_64.add_(x1_64.mul(t_t))
+            xt_64.mul_(emit_t)
+            x1_ll_f32 = x1_64.to(torch.float32)
+            xt_ll_f32 = xt_64.to(torch.float32)
 
             if len(ae_indices) == world * mbs and ae_indices == list(range(world * mbs)):
                 x1_flat = x1_ll_f32.reshape(world, mbs * K, N, self.latent_dim)

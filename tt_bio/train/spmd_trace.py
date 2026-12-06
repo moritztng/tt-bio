@@ -609,6 +609,44 @@ class _StaticPairSnapshot:
     _is_const_dedup = staticmethod(lambda batch, k: __import__("tt_bio.train.rfd4_pair", fromlist=["ResidentPairBuilder"]).ResidentPairBuilder._is_const_dedup(batch, k))
 
 
+class _FullPairSnapshot(_StaticPairSnapshot):
+    """Picklable CPU-only mirror of ``ResidentPairBuilder`` supporting ``encode_static_batch``.
+
+    Lives in ``spmd_trace`` (never ``__main__``) so subprocess workers can unpickle it cleanly
+    when the parent is launched via ``python -m tt_bio.train.rfd4_run``.
+    """
+
+    def __init__(self, rp):
+        super().__init__(rp)
+        self._can_pair_embed = bool(getattr(rp, "_can_pair_embed", False))
+        self._embed_has_scalar = bool(getattr(rp, "_embed_has_scalar", False))
+        self._embed_pack_bytes = int(getattr(rp, "_embed_pack_bytes", 0))
+        self._embed_w_u32 = int(getattr(rp, "_embed_w_u32", 0))
+        self._fuse_small_oh = bool(getattr(rp, "_fuse_small_oh", False))
+        self._n_scalar_states = int(getattr(rp, "_n_scalar_states", 1))
+
+    def encode_static_batch(self, rank_bts, *, stacked=None, force: bool = False):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder.encode_static_batch(self, rank_bts, stacked=stacked, force=force)
+
+    def _pack_u32_from_pair_stacked(self, pair_stacked: dict, encs):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder._pack_u32_from_pair_stacked(self, pair_stacked, encs)
+
+    def _pack_u32_fields(self, u16_fields, world: int, total_elems: int):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder._pack_u32_fields(self, u16_fields, world, total_elems)
+
+    @staticmethod
+    def _direct_scalar_acc(*args, **kwargs):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder._direct_scalar_acc(*args, **kwargs)
+
+
 class _StaticOneFactorySnapshot:
     """Picklable, weight-free CPU mirror of ``_OneFactorySplit`` static evaluation."""
 
@@ -1412,10 +1450,14 @@ class SPMDPrefetcher:
                 pref.bg_s = round(_time.perf_counter() - t0, 5)
                 return rank_items, pref
 
-        rank_items = fetch_fn(self._inner)
+        fetched = fetch_fn(self._inner)
+        if isinstance(fetched, tuple) and len(fetched) == 2 and isinstance(fetched[1], Mapping):
+            rank_items, stacked_all = fetched
+        else:
+            rank_items, stacked_all = fetched, None
         t1 = _time.perf_counter()
         rank_bts = [it[1] for it in rank_items]
-        pref = self._compute(step_idx, rank_bts, skip_cand_meta=bool(skip_cand_meta))
+        pref = self._compute(step_idx, rank_bts, skip_cand_meta=bool(skip_cand_meta), stacked_all=stacked_all)
         t2 = _time.perf_counter()
         pref.bg_s = round(t2 - t0, 5)
         if _os.environ.get("TT_BIO_PF_DEBUG"):
@@ -3529,10 +3571,10 @@ class SPMDMeshTracer:
             # Reserve 144 MiB/bank outside the hole (sufficient after eliminating the redundant
             # 48 MiB/bank dz_c = ttnn.clone(d_z_in) in rfd4_run.py). Accounts for resident
             # DeviceAE weights (~33 MiB/bank in live production):
-            # - live hifi4 + DeviceAE (free=2574) -> 2416 MiB/bank (+14 MiB/bank inside-hole margin)
-            # - live hifi2 + DeviceAE (free=2586) -> 2432 MiB/bank (+8 MiB/bank inside-hole margin)
+            # - live hifi4 + DeviceAE (free=2574..2576) -> 2416 MiB/bank (+14 MiB/bank inside-hole margin)
+            # - live hifi2 + DeviceAE (free=2586..2588) -> 2432 MiB/bank (+8 MiB/bank inside-hole margin)
             # - no-AE hifi4/hifi2 (free=2607..2619) -> capped at 2432 MiB/bank (175+ MiB/bank outside)
-            reserve_pb, cap_pb = 144 << 20, 2432 << 20
+            reserve_pb, cap_pb = 152 << 20, 2432 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:
