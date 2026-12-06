@@ -17,6 +17,7 @@ on card after the model that owned it is gone, and whoever drops a model calls `
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 
 import ttnn
@@ -64,24 +65,39 @@ _BLOCK_TR = {
     "bf16": {
         (12, 24): (8, 4, 4, 1, 4), (24, 12): (8, 8, 2, 4, 1),
         (12, 32): (8, 4, 4, 1, 4), (32, 12): (8, 8, 2, 2, 2),
-        (44, 12): (8, 11, 2, 2, 2),
+        (12, 44): (8, 4, 4, 1, 4), (44, 12): (8, 11, 2, 2, 2),
         (8, 12): (8, 8, 2, 1, 2), (12, 8): (8, 6, 4, 1, 4),
         (12, 12): (8, 6, 2, 2, 2),
     },
     "b8": {
         (12, 24): (8, 6, 4, 1, 4), (24, 12): (8, 8, 2, 4, 1),
         (12, 32): (8, 4, 4, 1, 4), (32, 12): (8, 8, 2, 2, 2),
-        (44, 12): (8, 11, 2, 2, 2),
+        (12, 44): (8, 4, 4, 1, 4), (44, 12): (8, 11, 2, 2, 2),
         (8, 12): (4, 8, 2, 2, 2), (12, 8): (8, 6, 4, 1, 4),
         (12, 12): (8, 6, 2, 2, 2),
     },
 }
 #: Blackhole-only (12x10, 1.46 MB L1) M_block_size=16 overrides when (rows // 32) % 16 == 0.
-#: (12, 32) [262144, 384] @ [384, 1024]: bf16 h4 3.556 -> 3.053 ms, b8 h4 3.191 -> 2.830 ms (cos=0.9999986).
-#: (44, 12) [262144, 1408] @ [1408, 384] fused in_proj+g_out dX: b8 h2 2.360 -> 2.006 ms (rel64=1.315e-2).
+#: Keeps proven K_block sizes so minimal_matmul partial-sum rounding stays aligned with origin/main;
+#: bf16 pair projections (12,44), (44,12) H4, (8,12), (12,8), (12,12) route to `pair_wres_mm`
+#: (full-K fp32 DST accumulation, zero cb_interm spills).
 _BLOCK_TR_BH = {
-    "bf16": {(12, 32): (16, 6, 4, 1, 4)},
-    "b8": {(12, 32): (16, 6, 4, 1, 4), (44, 12): (16, 11, 2, 4, 1)},
+    "bf16": {
+        (12, 32): (16, 4, 4, 1, 4),
+    },
+    "b8": {
+        (12, 44): (16, 4, 4, 4, 1), (44, 12): (16, 11, 2, 4, 1),
+        (12, 32): (16, 4, 4, 1, 4),
+    },
+}
+#: Blackhole-only (12x10) HiFi2 overrides that preserve or widen K_block (strictly higher precision).
+_BLOCK_TR_BH_H2 = {
+    "bf16": {
+        (44, 12): (8, 22, 2, 2, 2),  # 2.795 -> 2.638 ms; K_block 11 -> 22
+    },
+    "b8": {
+        (12, 44): (16, 4, 4, 4, 1), (44, 12): (16, 11, 2, 4, 1),
+    },
 }
 #: Narrow tile-padded pair-bias projections (K or N in 1..31, Blackhole only; Wormhole keeps `pair_linear`).
 _BLOCK_TR_NARROW = {
@@ -115,7 +131,7 @@ def forget() -> None:
     _WT.clear()
 
 
-def config(x, w, transpose_b: bool = False):
+def config(x, w, transpose_b: bool = False, compute_kernel_config=None):
     """The block config for ``x @ op(w)``, or None if this call is not in the swept class."""
     dts = (x.dtype, w.dtype)
     if (not set(dts) <= {ttnn.bfloat16, ttnn.bfloat8_b} or len(w.shape) != 2
@@ -148,10 +164,16 @@ def config(x, w, transpose_b: bool = False):
     # of the table at float64 rel L2 0.0017 like the shipped linear (perf/spd/af2_pair_linear_sweep.py).
     ragged = shape[-2] % 32 != 0
     if has_tr and not narrow_pad and COMPUTE_GRID_MAIN[0] >= 12:
-        bh_blk = _BLOCK_TR_BH["bf16" if bf16 else "b8"].get((Kt, Nt))
-        if (bh_blk is not None and (ragged or (rows % 32 == 0 and (rows // 32) % bh_blk[0] == 0))
-                and Kt % bh_blk[1] == 0 and Nt % bh_blk[2] == 0):
-            blk = bh_blk
+        dt_key = "bf16" if bf16 else "b8"
+        is_h2 = (compute_kernel_config is not None
+                 and getattr(compute_kernel_config, "math_fidelity", None) == ttnn.MathFidelity.HiFi2)
+        cands = (_BLOCK_TR_BH_H2[dt_key].get((Kt, Nt)), _BLOCK_TR_BH[dt_key].get((Kt, Nt))) if is_h2 else (
+            _BLOCK_TR_BH[dt_key].get((Kt, Nt)),)
+        for bh_blk in cands:
+            if (bh_blk is not None and (ragged or (rows % 32 == 0 and (rows // 32) % bh_blk[0] == 0))
+                    and Kt % bh_blk[1] == 0 and Nt % bh_blk[2] == 0):
+                blk = bh_blk
+                break
     Mb, Kb, Nb, sh, sw = blk
     if (not ragged and (rows % 32 or (rows // 32) % Mb)) or Kt % Kb or Nt % Nb:
         return None
@@ -217,6 +239,264 @@ def or_linear(linear, x, w, bias=None, *, activation=None, compute_kernel_config
                   dtype=dtype, core_grid=core_grid, **kw)
 
 
+def or_minimal_matmul(shipped, *args, **kwargs):
+    """``experimental.minimal_matmul`` with `wres_matmul` asked first when `pair_mm` is armed.
+
+    Covers untaped checkpoint forwards (`no_grad`) of `trimul_in_proj_gout_pg` so first-forward
+    and recompute execute the exact same weight-resident full-K fp32-DST kernel.
+    """
+    if (armed() and kwargs.get("config") is None and kwargs.get("bias_tensor") is None
+            and kwargs.get("fused_activation") is None and kwargs.get("chunks") is None):
+        x = args[0] if args else kwargs.get("input_tensor")
+        w = args[1] if len(args) > 1 else kwargs.get("weight_tensor")
+        if x is not None and w is not None:
+            out = wres_matmul(
+                x, w,
+                compute_kernel_config=kwargs.get("compute_kernel_config"),
+                dtype=kwargs.get("dtype"),
+                transpose_b=False,
+                memory_config=kwargs.get("memory_config"),
+            )
+            if out is not None:
+                STATS[0] += 1
+                return out
+    return shipped(*args, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Weight-resident 2D-multicast pair GEMM (`pair_wres_mm`, Blackhole 12x10)
+# ---------------------------------------------------------------------------
+
+PAIR_WRES_MM = env_flag("TT_BIO_PAIR_WRES_MM", True)
+_PAIR_WRES_DIR = Path(__file__).resolve().parent / "kernels" / "pair_wres_mm"
+WRES_STATS = {"served": 0}
+_WRES_CACHE: dict = {}
+_WRES_ADDR_MODE: str | None = None
+
+#: Verified Blackhole 12x10 weight-resident plans:
+#:   (Kt, Nt, transpose_b, is_h2) -> (n_groups, group_w, M_blk, sub_h, sub_w, n_senders, push_per_sub)
+#: Swept on BH Galaxy (1350 MHz, M=262144, float64 cos >= 0.999994 H2 / >= 0.999998 H4):
+#:   (12, 44) fwd: 4.945 -> 3.198 ms H4, 4.534 -> 2.820 ms H2 (zero cb_interm bf16 spills)
+#:   (44, 12) dX:  3.952 -> 3.596 ms H4 (hardware unpacker transpose_b, zero transpose op)
+#:   (8,  12) fwd: 1.072 -> 0.886 ms H4, 1.096 -> 0.921 ms H2
+#:   (12,  8) dX:  1.112 -> 0.978 ms H4, 1.027 -> 0.880 ms H2
+#:   (12, 12) f/d: 1.379 -> 1.132 ms H4, 1.273 -> 1.035 ms H2
+_WRES_PLANS_BH = {
+    (12, 44, False, False): (1, 11,  8, 1, 4, 1, 0),
+    (12, 44, False, True):  (1, 11,  4, 1, 4, 2, 1),
+    (44, 12, True,  False): (4,  3,  4, 1, 4, 2, 0),
+    (8,  12, False, False): (1, 12, 16, 4, 1, 2, 0),
+    (8,  12, False, True):  (4,  3,  8, 1, 4, 1, 0),
+    (12,  8, True,  False): (6,  2,  8, 1, 4, 1, 0),
+    (12,  8, True,  True):  (6,  2,  8, 2, 2, 1, 0),
+    (12, 12, False, False): (1, 12,  8, 4, 1, 2, 0),
+    (12, 12, False, True):  (4,  3,  8, 1, 4, 1, 0),
+    (12, 12, True,  False): (1, 12,  8, 4, 1, 2, 0),
+    (12, 12, True,  True):  (4,  3,  8, 1, 4, 1, 0),
+}
+
+
+def clear_wres_cache() -> None:
+    """Drop cached `pair_wres_mm` ProgramDescriptors (e.g. between device reopenings in tests)."""
+    _WRES_CACHE.clear()
+
+
+def _wres_dev_key(device) -> tuple:
+    try:
+        did = device.id()
+        if callable(did):
+            did = did()
+        return (id(device), int(did))
+    except Exception:
+        return (id(device), str(device))
+
+
+def _wres_probe_addr_mode(pd) -> str:
+    global _WRES_ADDR_MODE
+    if _WRES_ADDR_MODE is not None:
+        return _WRES_ADDR_MODE
+    try:
+        pd.kernels[0].common_runtime_args = [0, 0]
+        pd.kernels[1].common_runtime_args = [0]
+        _WRES_ADDR_MODE = "in_place" if len(pd.kernels[0].common_runtime_args) == 2 else "rebuild"
+    except Exception:
+        _WRES_ADDR_MODE = "rebuild"
+    return _WRES_ADDR_MODE
+
+
+def _build_pair_wres(x, w, out, Mt: int, Kt: int, Nt: int, tr_b: bool, fid,
+                     n_groups: int, group_w: int, M_blk: int, sub_h: int, sub_w: int,
+                     n_senders: int, push_per_sub: int, device):
+    cg = device.compute_with_storage_grid_size()
+    gx, gy = int(cg.x), int(cg.y)
+    gx_used = n_groups * group_w
+    pn = Nt // group_w
+    core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx_used - 1, gy - 1))])
+
+    phys = {}
+    for cx in range(gx_used):
+        for cy in range(gy):
+            p = device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+            phys[(cx, cy)] = (int(p.x), int(p.y))
+
+    n_rows = n_groups * gy
+    total_mb = Mt // M_blk
+    n_rx = group_w - 1
+
+    reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    for gr in range(n_groups):
+        c0, c1 = gr * group_w, (gr + 1) * group_w - 1
+        for y in range(gy):
+            rid = gr * gy + y
+            mb_s = (rid * total_mb) // n_rows
+            mb_e = ((rid + 1) * total_mb) // n_rows
+            n_mb = mb_e - mb_s
+            sender_coords = []
+            for s in range(n_senders):
+                sx, sy = phys[(c0 + s, y)]
+                sender_coords.extend((sx, sy))
+            if group_w == 1:
+                mx0, my0 = phys[(c0, y)]
+                mx1, my1 = mx0, my0
+            elif n_senders == 1:
+                mx0, my0 = phys[(c0 + 1, y)]
+                mx1, my1 = phys[(c1, y)]
+            else:
+                mx0, my0 = phys[(c0, y)]
+                mx1, my1 = phys[(c1, y)]
+            for c in range(group_w):
+                cx = c0 + c
+                my_sender = c if c < n_senders else 0xFFFFFFFF
+                n_start = c * pn
+                reader_rt[cx][y] = [
+                    n_start, mb_s, n_mb, my_sender, n_rx, mx0, my0, mx1, my1, *sender_coords,
+                ]
+                writer_rt[cx][y] = [n_start, mb_s, n_mb]
+                compute_rt[cx][y] = [n_mb]
+
+    tb = 2048  # bf16 32x32 tile
+
+    def _mk_cb(idx: int, n_tiles: int):
+        return ttnn.CBDescriptor(
+            total_size=n_tiles * tb,
+            core_ranges=core_grid,
+            format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=tb)],
+        )
+
+    cbs = [
+        _mk_cb(0, 2 * M_blk * Kt),    # cb_in0 (double-buffered M_blk x Kt)
+        _mk_cb(1, Kt * pn),           # cb_in1 (weight slice resident in L1)
+        _mk_cb(16, 2 * M_blk * pn),   # cb_out (double-buffered M_blk x pn)
+    ]
+    sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_grid, initial_value=0) for i in range(2 * n_senders)]
+
+    x_ct = list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+    w_ct = list(ttnn.TensorAccessorArgs(w).get_compile_time_args())
+    y_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(_PAIR_WRES_DIR / "reader_in0_w.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[Kt, Nt, pn, M_blk, tb, tb, int(tr_b), n_senders] + x_ct + w_ct,
+        runtime_args=reader_rt,
+        common_runtime_args=[0, 0],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(_PAIR_WRES_DIR / "writer_out.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[Nt, pn, M_blk, sub_h, sub_w, tb, push_per_sub] + y_ct,
+        runtime_args=writer_rt,
+        common_runtime_args=[0],
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(_PAIR_WRES_DIR / "compute.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[Kt, pn, M_blk, sub_h, sub_w, int(tr_b), push_per_sub],
+        runtime_args=compute_rt,
+        config=ttnn.ComputeConfigDescriptor(
+            math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True,
+        ),
+    )
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=sems, cbs=cbs)
+    _wres_probe_addr_mode(pd)
+    return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
+
+
+def wres_matmul(x, w, compute_kernel_config=None, dtype=None, transpose_b: bool = False, memory_config=None):
+    """Weight-resident 2D-multicast `x @ op(w)` on Blackhole 12x10, or None outside the verified class."""
+    if not PAIR_WRES_MM:
+        return None
+    if (x.dtype != ttnn.bfloat16 or w.dtype != ttnn.bfloat16 or dtype not in (None, ttnn.bfloat16)
+            or x.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
+            or len(w.shape) != 2 or x.is_sharded() or w.is_sharded()):
+        return None
+    if memory_config is not None and memory_config.buffer_type != ttnn.BufferType.DRAM:
+        return None
+    fid = (getattr(compute_kernel_config, "math_fidelity", None)
+           if compute_kernel_config is not None else ttnn.MathFidelity.HiFi4)
+    if fid not in (ttnn.MathFidelity.HiFi4, ttnn.MathFidelity.HiFi2):
+        return None
+    is_h2 = (fid == ttnn.MathFidelity.HiFi2)
+    shape = [int(d) for d in x.shape]
+    if len(shape) < 2 or shape[-2] % 32 != 0:
+        return None
+    K, N = (int(w.shape[1]), int(w.shape[0])) if transpose_b else (int(w.shape[0]), int(w.shape[1]))
+    if shape[-1] != K or K % 32 != 0 or N % 32 != 0:
+        return None
+    rows = 1
+    for d in shape[:-1]:
+        rows *= d
+    if rows < 65536 or rows % 32 != 0:
+        return None
+    Mt, Kt, Nt = rows // 32, K // 32, N // 32
+    plan = _WRES_PLANS_BH.get((Kt, Nt, bool(transpose_b), is_h2))
+    if plan is None:
+        return None
+    device = x.device()
+    cg = device.compute_with_storage_grid_size()
+    gx, gy = int(cg.x), int(cg.y)
+    n_groups, group_w, M_blk, sub_h, sub_w, n_senders, push_per_sub = plan
+    if gx < n_groups * group_w or gy < 10:
+        return None
+    if Mt % M_blk != 0 or (Mt // M_blk) < n_groups * gy:
+        return None
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([*shape[:-1], N]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
+    )
+    key = (
+        _wres_dev_key(device), Mt, Kt, Nt, bool(transpose_b), fid,
+        n_groups, group_w, M_blk, sub_h, sub_w, n_senders, push_per_sub, gx, gy,
+    )
+    entry = _WRES_CACHE.get(key)
+    if entry is None:
+        entry = _WRES_CACHE[key] = _build_pair_wres(
+            x, w, out, Mt, Kt, Nt, bool(transpose_b), fid,
+            n_groups, group_w, M_blk, sub_h, sub_w, n_senders, push_per_sub, device,
+        )
+    common_r = [x.buffer_address(), w.buffer_address()]
+    common_w = [out.buffer_address()]
+    if _WRES_ADDR_MODE == "in_place":
+        pd = entry["pd"]
+        pd.kernels[0].common_runtime_args = common_r
+        pd.kernels[1].common_runtime_args = common_w
+    else:
+        reader, writer, compute = entry["kernels"]
+        reader.common_runtime_args = common_r
+        writer.common_runtime_args = common_w
+        pd = entry["pd"] = ttnn.ProgramDescriptor(
+            kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"],
+        )
+    ttnn.generic_op([x, w, out], pd)
+    WRES_STATS["served"] += 1
+    return out
+
+
 #: Activations minimal_matmul applies at pack, on the fp32 DST. ReLU only: it is a sign test, so
 #: relu(round(v)) == round(relu(v)) and fusing it moves no bit against a separate relu.
 _ACTIVATIONS = {"relu": ttnn.UnaryOpType.RELU}
@@ -224,7 +504,7 @@ _ACTIVATIONS = {"relu": ttnn.UnaryOpType.RELU}
 
 def matmul(x, w, bias=None, compute_kernel_config=None, dtype=None, transpose_b: bool = False,
            memory_config=None, activation=None):
-    """``act(x @ op(w) (+ bias))`` on minimal_matmul, DRAM out, or None to leave the call alone."""
+    """``act(x @ op(w) (+ bias))`` on `pair_wres_mm` / `minimal_matmul`, DRAM out, or None."""
     if not armed():
         return None
     # AF2's pair-bias projection under BindCraft 2's tape: the shim's `ttnn.linear` unwraps it and
@@ -239,7 +519,13 @@ def matmul(x, w, bias=None, compute_kernel_config=None, dtype=None, transpose_b:
     if memory_config is not None and memory_config.buffer_type != ttnn.BufferType.DRAM:
         _decline(x, w, transpose_b, "l1_out")
         return None
-    cfg = config(x, w, transpose_b)
+    if bias is None and activation is None:
+        out = wres_matmul(x, w, compute_kernel_config=compute_kernel_config, dtype=dtype,
+                          transpose_b=transpose_b, memory_config=memory_config)
+        if out is not None:
+            STATS[0] += 1
+            return out
+    cfg = config(x, w, transpose_b, compute_kernel_config=compute_kernel_config)
     # In-place weight refold during training (e.g. `DeviceFolds.refold(..., in_place=True)`) mutates
     # registered parameter buffers without changing object identity; never cache `_WT` while training
     # parameters exist, so `transpose_b=True` dX always reads updated weights and records in traces.

@@ -129,7 +129,8 @@ def test_dev_key_single_and_mesh():
 
 
 def test_dw_param_picker_l1_budget():
-    for m, c1, c2 in ALL_M1024_SHAPES + ALL_M256_SHAPES:
+    extra = ((1024, 768, 3072), (1024, 768, 6144), (1024, 3072, 768), (256, 768, 6144), (256, 3072, 768))
+    for m, c1, c2 in ALL_M1024_SHAPES + ALL_M256_SHAPES + extra:
         kt, mt, nt = m // 32, c1 // 32, c2 // 32
         for x_tb in (2048, 1088):
             for has_db in (False, True):
@@ -147,6 +148,12 @@ def test_dw_param_picker_l1_budget():
                     + ((2048 + pn_max * 4096) if has_db else 0)
                 )
                 assert l1 <= seq_mm._L1_LIMIT, f"L1 {l1} > {seq_mm._L1_LIMIT} for {(m, c1, c2)}"
+
+        # Synthesized 2D fp32 transpose_a dW must never exceed L1 budget (regression test for 3072->768 OOM)
+        spec = seq_mm._synthesize_2d_spec(mt, kt, nt, 12, 10, fp32_out=True, transpose_a=True)
+        if spec is not None:
+            _, gx, gy, pm, pn, bw, _, _ = spec
+            assert (3 * pm * bw + 2 * pn * bw) * 2048 + 2 * pm * pn * 4096 <= 1_150_000
 
 
 def test_stats_reset_and_cache_clear():
