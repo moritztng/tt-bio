@@ -2226,8 +2226,59 @@ def _taped_verb(qual, shipped):
     return call
 
 
+class _UntapedExpShim:
+    """Lightweight untaped proxy for `ttnn.experimental` that routes `minimal_matmul` to `pair_mm`."""
+    __slots__ = ("_real", "_mm")
+
+    def __init__(self, real_exp):
+        object.__setattr__(self, "_real", real_exp)
+        object.__setattr__(self, "_mm", None)
+
+    def __getattr__(self, name):
+        if name == "minimal_matmul":
+            mm = self._mm
+            if mm is None:
+                mm = functools.partial(_pair_mm.or_minimal_matmul, self._real.minimal_matmul)
+                object.__setattr__(self, "_mm", mm)
+            return mm
+        return getattr(self._real, name)
+
+
+class _UntapedPairShim:
+    """Lightweight untaped proxy for `ttnn` active during `suspend()` and `_backward_walk()`.
+
+    Forwards every verb directly to `ttnn` except `linear` and `experimental.minimal_matmul`,
+    ensuring untaped checkpoint forwards, `PairTransition`, and recomputes reach `pair_wres_mm`
+    with zero autograd taping overhead.
+    """
+    __slots__ = ("_real", "_lin", "_exp")
+
+    def __init__(self, real_ttnn):
+        object.__setattr__(self, "_real", real_ttnn)
+        object.__setattr__(self, "_lin", None)
+        object.__setattr__(self, "_exp", None)
+
+    def __getattr__(self, name):
+        if name == "linear":
+            fn = self._lin
+            if fn is None:
+                fn = functools.partial(_pair_mm.or_wres_linear, self._real.linear)
+                object.__setattr__(self, "_lin", fn)
+            return fn
+        if name == "experimental":
+            ex = self._exp
+            if ex is None:
+                ex = _UntapedExpShim(self._real.experimental)
+                object.__setattr__(self, "_exp", ex)
+            return ex
+        return getattr(self._real, name)
+
+
 _SHIM = _Ttnn(ttnn)
+_PAIR_MM_SHIM = _UntapedPairShim(ttnn)
 _SHIMMED: list = []
+_PAIR_SHIMMED: list = []
+_RESTORE_PAIR_SHIM: bool = False
 _NEVER_SHIM = (__name__, "tt_bio.autograd")
 _TT_MODULES: tuple = (-1, [])
 
@@ -2245,12 +2296,47 @@ def forget_shim_bindings(*names: str) -> None:
     """
     for n in names or [k for k in vars(_SHIM) if k not in ("_real", "_prefix")]:
         _SHIM.__dict__.pop(n, None)
+    if not names or "linear" in names:
+        object.__setattr__(_PAIR_MM_SHIM, "_lin", None)
+    if not names or "experimental" in names:
+        object.__setattr__(_PAIR_MM_SHIM, "_exp", None)
 
 
 def taped_ttnn():
     """The proxy itself, for a caller outside `tt_bio` that wants to address it directly --
     a verification script, mostly. A shipped module never needs this; it writes `ttnn.`."""
     return _SHIM
+
+
+def _scan_tt_modules() -> list:
+    global _TT_MODULES
+    if _TT_MODULES[0] != len(sys.modules):
+        _TT_MODULES = (len(sys.modules), [
+            mod for name, mod in list(sys.modules.items())
+            if name.startswith("tt_bio") and mod is not None and name not in _NEVER_SHIM])
+    return _TT_MODULES[1]
+
+
+@contextlib.contextmanager
+def pair_mm_scope():
+    """Install the untaped `_PAIR_MM_SHIM` when `pair_wres_mm` or `pair_mm` is active."""
+    global _PAIR_SHIMMED
+    if _SHIMMED or _PAIR_SHIMMED or not (_pair_mm.PAIR_WRES_MM or _pair_mm.armed()):
+        yield
+        return
+    mods = []
+    for mod in _scan_tt_modules():
+        if getattr(mod, "ttnn", None) is ttnn:
+            mod.ttnn = _PAIR_MM_SHIM
+            mods.append(mod)
+    _PAIR_SHIMMED = mods
+    try:
+        yield
+    finally:
+        for mod in _PAIR_SHIMMED:
+            if getattr(mod, "ttnn", None) is _PAIR_MM_SHIM:
+                mod.ttnn = ttnn
+        _PAIR_SHIMMED = []
 
 
 def _swap(to_shim: bool) -> None:
@@ -2264,19 +2350,14 @@ def _swap(to_shim: bool) -> None:
     `ttnn.Tensor.__getitem__` goes in and out with the modules, so an inference fold never
     executes `_param_getitem`.
     """
-    global _SHIMMED, _TT_MODULES
+    global _SHIMMED, _RESTORE_PAIR_SHIM
     from . import ops
     if to_shim:
         _SHIMMED = []
-        # The tt-bio modules, rescanned only when an import has grown `sys.modules`: a design
-        # iteration opens this scope per callback and a full scan of thousands of jax and
-        # torch modules was ~3 % of BindCraft 2's callback time on a Wormhole.
-        if _TT_MODULES[0] != len(sys.modules):
-            _TT_MODULES = (len(sys.modules), [
-                mod for name, mod in list(sys.modules.items())
-                if name.startswith("tt_bio") and mod is not None and name not in _NEVER_SHIM])
-        for mod in _TT_MODULES[1]:
-            if getattr(mod, "ttnn", None) is ttnn:
+        _RESTORE_PAIR_SHIM = bool(_PAIR_SHIMMED)
+        for mod in _scan_tt_modules():
+            cur = getattr(mod, "ttnn", None)
+            if cur is ttnn or cur is _PAIR_MM_SHIM:
                 mod.ttnn = _SHIM
                 _SHIMMED.append(mod)
         ttnn.Tensor.__getitem__ = _param_getitem
@@ -2287,9 +2368,11 @@ def _swap(to_shim: bool) -> None:
         # took in the forward, which is a wrong gradient nothing would report.
         ops.set_kernel_entries(enabled_kernels())
     else:
+        pair_set = set(_PAIR_SHIMMED) if _RESTORE_PAIR_SHIM else ()
         for mod in _SHIMMED:
-            mod.ttnn = ttnn
+            mod.ttnn = _PAIR_MM_SHIM if mod in pair_set else ttnn
         _SHIMMED = []
+        _RESTORE_PAIR_SHIM = False
         ttnn.Tensor.__getitem__ = _SHIPPED_GETITEM
         ops.set_kernel_entries(None)
 
@@ -2349,7 +2432,7 @@ def suspend():
     non-final recycle cycle, restoring the exact shimmed tape and hooks on exit while preserving
     registered parameters and live taped tensors."""
     if not _SHIMMED:
-        with ag.suspended():
+        with ag.suspended(), pair_mm_scope():
             yield
         return
     from . import ops
@@ -2361,7 +2444,7 @@ def suspend():
             ops.set_suspend_tape_hook(None),
             ops.set_wrap_untaped_hook(None))
     try:
-        with ag.without_exact():
+        with pair_mm_scope(), ag.without_exact():
             yield
     finally:
         ag._restore_hooks(prev)

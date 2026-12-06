@@ -290,7 +290,8 @@ def _dw_tile_bytes(dtype) -> int:
     return 2048
 
 
-def _build_dw_splitk(a, b, out, fid, S: int, sub_x: int, sub_y: int, K_blk: int, device) -> dict:
+def _build_dw_splitk(a, b, out, fid, S: int, sub_x: int, sub_y: int, K_blk: int, device,
+                     transpose_out: bool = False) -> dict:
     """Build and cache a `MeshTrace`-safe split-K 2D-multicast `ProgramDescriptor`."""
     Kt, Mt, Nt = int(a.shape[0]) // 32, int(a.shape[1]) // 32, int(b.shape[1]) // 32
     pm, pn = Mt // sub_x, Nt // sub_y
@@ -369,6 +370,7 @@ def _build_dw_splitk(a, b, out, fid, S: int, sub_x: int, sub_y: int, K_blk: int,
     b_ct = list(ttnn.TensorAccessorArgs(b).get_compile_time_args())
     o_ct = list(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    tr_out = int(bool(transpose_out))
 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(_DW_SPLITK_DIR / "reader_in0.cpp"),
@@ -383,7 +385,7 @@ def _build_dw_splitk(a, b, out, fid, S: int, sub_x: int, sub_y: int, K_blk: int,
         kernel_source=str(_DW_SPLITK_DIR / "writer_in1_out.cpp"),
         source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[Nt, pm, pn, K_blk, in1_tb, out_tb, S, sub_h, sub_w] + b_ct + o_ct,
+        compile_time_args=[Nt, pm, pn, K_blk, in1_tb, out_tb, S, sub_h, sub_w, Mt, tr_out] + b_ct + o_ct,
         runtime_args=writer_rt,
         common_runtime_args=[0, 0],
         config=ttnn.WriterConfigDescriptor(),
@@ -392,7 +394,7 @@ def _build_dw_splitk(a, b, out, fid, S: int, sub_x: int, sub_y: int, K_blk: int,
         kernel_source=str(_DW_SPLITK_DIR / "compute.cpp"),
         source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[pm, pn, K_blk, sub_h, sub_w, S],
+        compile_time_args=[pm, pn, K_blk, sub_h, sub_w, S, tr_out],
         runtime_args=compute_rt,
         config=ttnn.ComputeConfigDescriptor(
             math_fidelity=fid, math_approx_mode=False, fp32_dest_acc_en=True,
@@ -403,20 +405,23 @@ def _build_dw_splitk(a, b, out, fid, S: int, sub_x: int, sub_y: int, K_blk: int,
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": sems}
 
 
-def _run_dw_splitk(a, b, fid, S: int, sub_x: int, sub_y: int, K_blk: int):
-    """Run cached split-K 2D-multicast `a^T @ b -> fp32 [M, N]`."""
+def _run_dw_splitk(a, b, fid, S: int, sub_x: int, sub_y: int, K_blk: int, transpose_out: bool = False):
+    """Run cached split-K 2D-multicast `a^T @ b -> fp32 [M, N]` (or `[N, M]` when `transpose_out`)."""
     device = a.device()
     M, N = int(a.shape[1]), int(b.shape[1])
     Kt, Mt, Nt = int(a.shape[0]) // 32, M // 32, N // 32
     cg = device.compute_with_storage_grid_size()
     gx, gy = int(cg.x), int(cg.y)
+    out_shape = [N, M] if transpose_out else [M, N]
     out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([M, N]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
+        ttnn.Shape(out_shape), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
     )
-    key = (_dw_dev_key(device), Mt, Nt, Kt, a.dtype, b.dtype, fid, S, sub_x, sub_y, K_blk, gx, gy)
+    key = (_dw_dev_key(device), Mt, Nt, Kt, a.dtype, b.dtype, fid, S, sub_x, sub_y, K_blk, gx, gy, bool(transpose_out))
     entry = _DW_SPLITK_CACHE.get(key)
     if entry is None:
-        entry = _DW_SPLITK_CACHE[key] = _build_dw_splitk(a, b, out, fid, S, sub_x, sub_y, K_blk, device)
+        entry = _DW_SPLITK_CACHE[key] = _build_dw_splitk(
+            a, b, out, fid, S, sub_x, sub_y, K_blk, device, transpose_out=transpose_out,
+        )
     common_r = [a.buffer_address()]
     common_w = [b.buffer_address(), out.buffer_address()]
     if _DW_ADDR_MODE == "in_place":
@@ -501,10 +506,7 @@ def dw_matmul(a, b, compute_kernel_config=None):
             if (Kt % kb == 0 and (Kt // kb) >= S and sx <= gx and S * sy <= gy
                     and m_eff % sx == 0 and n_eff % sy == 0):
                 if swap:
-                    t = _run_dw_splitk(b, a, fid, S, sx, sy, kb)
-                    out = ttnn.transpose(t, -2, -1)
-                    ttnn.deallocate(t)
-                    return out
+                    return _run_dw_splitk(b, a, fid, S, sx, sy, kb, transpose_out=True)
                 return _run_dw_splitk(a, b, fid, S, sx, sy, kb)
 
     # 2. Symmetric swap `(b^T @ a)^T` via `DW_2D` + transpose when `Mt > Nt` (incl. narrow PairBias).
