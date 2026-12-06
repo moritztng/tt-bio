@@ -46,6 +46,7 @@ void kernel_main() {
         const uint32_t base = get_write_ptr(cb_sc);
         noc_async_read(ssc.get_noc_addr(SC_CLIP_IDX), base, 64);
         noc_async_read_barrier();
+        invalidate_l1_cache();
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
         const uint32_t bits = w[0];
         for (uint32_t k = 1; k < 1024; ++k) {

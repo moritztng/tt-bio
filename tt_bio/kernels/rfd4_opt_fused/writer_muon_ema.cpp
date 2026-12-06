@@ -71,7 +71,7 @@ void kernel_main() {
             }
             rp += tile_bytes;
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
 
         cb_pop_front(cb_p_out, n);
         if constexpr (HAS_EMA) {
@@ -82,4 +82,5 @@ void kernel_main() {
         }
         page += n;
     }
+    noc_async_write_barrier();
 }

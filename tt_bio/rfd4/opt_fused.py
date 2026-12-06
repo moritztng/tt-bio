@@ -1028,18 +1028,20 @@ def tree_reduce_dim1_eligible(x) -> bool:
     return shp[2] > 0 and shp[3] > 0 and (shp[2] % TILE == 0) and (shp[3] % TILE == 0)
 
 
-def _build_tree_reduce_dim1(x, out, device, n_slices: int, tiles_per_slice: int) -> dict:
+def _build_tree_reduce_dim1(
+    x, out, device, n_slices: int, tiles_per_slice: int, has_scale: bool
+) -> dict:
     import ttnn
 
     core_grid, genq_ct, reader_rt, compute_rt, writer_rt = _assign_work(device, tiles_per_slice)
-    gran = _GRAN
+    gran = 8
     cbs = [
         _make_cb(0, 2 * n_slices, ttnn.float32, core_grid),
         _make_cb(16, 2 * gran, ttnn.float32, core_grid),
     ]
     reader_ct = [n_slices, tiles_per_slice] + list(ttnn.TensorAccessorArgs(x).get_compile_time_args()) + genq_ct
     writer_ct = [gran] + list(ttnn.TensorAccessorArgs(out).get_compile_time_args()) + genq_ct
-    compute_ct = [n_slices] + genq_ct
+    compute_ct = [n_slices, int(has_scale)] + genq_ct
 
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
@@ -1066,6 +1068,7 @@ def _build_tree_reduce_dim1(x, out, device, n_slices: int, tiles_per_slice: int)
         core_ranges=core_grid,
         compile_time_args=compute_ct,
         runtime_args=compute_rt,
+        common_runtime_args=[0] if has_scale else [],
         config=_fp32_compute_cfg([0]),
     )
     pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
@@ -1073,11 +1076,12 @@ def _build_tree_reduce_dim1(x, out, device, n_slices: int, tiles_per_slice: int)
     return {"pd": pd, "kernels": [reader, writer, compute], "cbs": cbs, "sems": []}
 
 
-def tree_reduce_dim1_f32(x, out=None):
+def tree_reduce_dim1_f32(x, out=None, *, scale: float = 1.0):
     """Exact 0.0-ULP IEEE fp32 halving-tree sum along dim 1 of ``[1, N, R, C]`` -> ``[1, 1, R, C]``.
 
     Matches ``tt_bio.train.ccl._tree_reduce_dim_tt(x, dim=1, n_slices=N)`` bit-for-bit in a single
-    DRAM pass across all Blackhole compute cores (for ``N in {2, 4, 8}``).
+    DRAM pass across all Blackhole compute cores (for ``N in {2, 4, 8}``), with optional fused
+    fp32 scalar multiply ``scale`` (0.0 ULP vs separate ``ttnn.multiply``).
     """
     import ttnn
     from .. import genq
@@ -1087,6 +1091,7 @@ def tree_reduce_dim1_f32(x, out=None):
 
     _, n_slices, r, c = _shape_list(x)
     tiles_per_slice = (r // TILE) * (c // TILE)
+    has_scale = float(scale) != 1.0
     device = x.device()
     if out is None:
         out = ttnn.allocate_tensor_on_device(
@@ -1099,6 +1104,7 @@ def tree_reduce_dim1_f32(x, out=None):
         _dev_key(device),
         n_slices,
         tiles_per_slice,
+        has_scale,
         int(cg.x),
         int(cg.y),
         x.memory_config().buffer_type,
@@ -1107,9 +1113,12 @@ def tree_reduce_dim1_f32(x, out=None):
     )
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build_tree_reduce_dim1(x, out, device, n_slices, tiles_per_slice)
+        entry = _CACHE[key] = _build_tree_reduce_dim1(
+            x, out, device, n_slices, tiles_per_slice, has_scale
+        )
 
-    _dispatch_entry(entry, [x.buffer_address()], [out.buffer_address()], None, [x, out])
+    common_c = [_f32_bits(scale)] if has_scale else None
+    _dispatch_entry(entry, [x.buffer_address()], [out.buffer_address()], common_c, [x, out])
     STATS["tree_reduce_dim1"] += 1
     return out
 
@@ -1118,8 +1127,9 @@ def tree_reduce_dim1_f32(x, out=None):
 # 6. Pure-dataflow bit-exact tile gather/scatter (gather_pack / scatter_unpack)
 # ---------------------------------------------------------------------------
 
-_PACK_MAX_SEGS = 32
-_PACK_GRAN = 4
+_PACK_MAX_SEGS_COMPACT = 64
+_PACK_MAX_SEGS_WIDE = 32
+_PACK_GRAN = 8
 
 
 def _is_dram_interleaved_f32_tile(t) -> bool:
@@ -1140,21 +1150,23 @@ def tile_pack_unpack_eligible(packed, tensors: Sequence[object]) -> bool:
     return True
 
 
-def _build_tile_pack_unpack(packed, device, is_scatter: bool, total_tiles: int, num_segs: int) -> dict:
+def _build_tile_pack_unpack(
+    packed, device, is_scatter: bool, total_tiles: int, num_segs: int, compact_meta: bool
+) -> dict:
     import ttnn
 
     core_grid, genq_ct, reader_rt, _compute_rt, writer_rt = _assign_work(device, total_tiles)
     gran = _PACK_GRAN
     cbs = [_make_cb(0, 2 * gran, ttnn.float32, core_grid)]
     acc_ct = list(ttnn.TensorAccessorArgs(packed).get_compile_time_args())
-    n_common = 1 + 3 * num_segs
+    n_common = (1 + 2 * num_segs) if compact_meta else (1 + 3 * num_segs)
 
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "tile_pack_unpack.cpp"),
         source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[0, int(is_scatter), gran, num_segs] + acc_ct + genq_ct,
+        compile_time_args=[0, int(is_scatter), gran, num_segs, int(compact_meta)] + acc_ct + genq_ct,
         runtime_args=reader_rt,
         common_runtime_args=[0] * n_common,
         config=ttnn.ReaderConfigDescriptor(),
@@ -1163,7 +1175,7 @@ def _build_tile_pack_unpack(packed, device, is_scatter: bool, total_tiles: int, 
         kernel_source=str(KERNEL_DIR / "tile_pack_unpack.cpp"),
         source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[1, int(is_scatter), gran, num_segs] + acc_ct + genq_ct,
+        compile_time_args=[1, int(is_scatter), gran, num_segs, int(compact_meta)] + acc_ct + genq_ct,
         runtime_args=writer_rt,
         common_runtime_args=[0] * n_common,
         config=ttnn.WriterConfigDescriptor(),
@@ -1189,9 +1201,11 @@ def _run_tile_pack_unpack(
     cg = device.compute_with_storage_grid_size()
     acc_ct = tuple(ttnn.TensorAccessorArgs(packed).get_compile_time_args())
     packed_addr = int(packed.buffer_address())
+    compact_meta = all(off < (1 << 18) and nt < (1 << 14) for _, off, nt in clean)
+    max_segs = _PACK_MAX_SEGS_COMPACT if compact_meta else _PACK_MAX_SEGS_WIDE
 
-    for start in range(0, len(clean), _PACK_MAX_SEGS):
-        batch = clean[start:start + _PACK_MAX_SEGS]
+    for start in range(0, len(clean), max_segs):
+        batch = clean[start:start + max_segs]
         num_segs = len(batch)
         total_tiles = sum(nt for _, _, nt in batch)
         key = (
@@ -1200,6 +1214,7 @@ def _run_tile_pack_unpack(
             bool(is_scatter),
             total_tiles,
             num_segs,
+            compact_meta,
             int(cg.x),
             int(cg.y),
             acc_ct,
@@ -1208,13 +1223,17 @@ def _run_tile_pack_unpack(
         entry = _CACHE.get(key)
         if entry is None:
             entry = _CACHE[key] = _build_tile_pack_unpack(
-                packed, device, bool(is_scatter), total_tiles, num_segs
+                packed, device, bool(is_scatter), total_tiles, num_segs, compact_meta
             )
         common = [packed_addr]
         common.extend(int(t.buffer_address()) if t is not None else 0 for t, _, _ in batch)
-        for _, off, nt in batch:
-            common.append(off)
-            common.append(nt)
+        if compact_meta:
+            for _, off, nt in batch:
+                common.append((off << 14) | nt)
+        else:
+            for _, off, nt in batch:
+                common.append(off)
+                common.append(nt)
         io_tensors = [packed]
         seen_ids = {id(packed)}
         for t, _, _ in batch:

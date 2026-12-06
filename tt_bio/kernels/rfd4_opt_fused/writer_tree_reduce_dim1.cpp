@@ -40,8 +40,9 @@ void kernel_main() {
             noc_async_write(rp, s_out.get_noc_addr(page + j), tile_bytes);
             rp += tile_bytes;
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_out, n);
         page += n;
     }
+    noc_async_write_barrier();
 }

@@ -477,7 +477,9 @@ class SPMDZero1Step:
         fn = getattr(t, "buffer_address", None)
         return int(fn()) if fn is not None else id(t)
 
-    def _rs_axis_fast(self, cur, axis: int, n_axis: int, is_full_ring: bool, num_links: int):
+    def _rs_axis_fast(
+        self, cur, axis: int, n_axis: int, is_full_ring: bool, num_links: int, *, scale: float = 1.0
+    ):
         """Fast single-axis reduce-scatter on dim 2 (0.0-ULP C++ tree_reduce or native RS)."""
         import ttnn
         from .ccl import TILE, _tree_reduce_dim_tt
@@ -491,26 +493,39 @@ class SPMDZero1Step:
         topo = ttnn.Topology.Ring if is_full_ring else ttnn.Topology.Linear
         if self.ccl_dtype == "native_fp32":
             # Default workers only — never pass num_workers_per_link=4 to ttnn.reduce_scatter.
-            return ttnn.reduce_scatter(cur, dim=2, cluster_axis=axis, topology=topo, num_links=num_links)
+            out = ttnn.reduce_scatter(cur, dim=2, cluster_axis=axis, topology=topo, num_links=num_links)
+            if scale != 1.0:
+                scaled = ttnn.multiply(out, scale)
+                ttnn.deallocate(out)
+                return scaled
+            return out
         if self.ccl_dtype == "bf16":
             cur_bf = ttnn.typecast(cur, ttnn.bfloat16)
             rs_bf = ttnn.reduce_scatter(cur_bf, dim=2, cluster_axis=axis, topology=topo, num_links=num_links)
             ttnn.deallocate(cur_bf)
             rs_f32 = ttnn.typecast(rs_bf, ttnn.float32)
             ttnn.deallocate(rs_bf)
+            if scale != 1.0:
+                scaled = ttnn.multiply(rs_f32, scale)
+                ttnn.deallocate(rs_f32)
+                return scaled
             return rs_f32
         y = ttnn.experimental.all_to_all_async_generic(
             cur, in_dim=1, out_dim=2, cluster_axis=axis, topology=topo, num_links=num_links
         )
         if tree_reduce_dim1_eligible(y):
-            acc = tree_reduce_dim1_f32(y)
+            acc = tree_reduce_dim1_f32(y, scale=scale)
         else:
             acc = _tree_reduce_dim_tt(y, dim=1, n_slices=n_axis)
+            if scale != 1.0:
+                scaled = ttnn.multiply(acc, scale)
+                ttnn.deallocate(acc)
+                acc = scaled
         ttnn.deallocate(y)
         return acc
 
-    def _rs_2d_fast(self, tensor):
-        """Fast 2D reduce-scatter along axis 0 then axis 1."""
+    def _rs_2d_fast(self, tensor, *, scale: float = 1.0):
+        """Fast 2D reduce-scatter along axis 0 then axis 1 (with optional fused final scale)."""
         import ttnn
 
         rm, cm = self.mshape
@@ -519,12 +534,15 @@ class SPMDZero1Step:
         fl = self.muon_sharder.force_linear if self.muon_sharder is not None else self.reducer.force_linear
         cur = tensor
         if rm > 1:
-            cur = self._rs_axis_fast(cur, 0, rm, (rm == full_r) and not fl, nl)
+            s0 = scale if cm <= 1 else 1.0
+            cur = self._rs_axis_fast(cur, 0, rm, (rm == full_r) and not fl, nl, scale=s0)
         if cm > 1:
-            nxt = self._rs_axis_fast(cur, 1, cm, (cm == full_c) and not fl, nl)
+            nxt = self._rs_axis_fast(cur, 1, cm, (cm == full_c) and not fl, nl, scale=scale)
             if cur is not tensor:
                 ttnn.deallocate(cur)
             cur = nxt
+        elif rm <= 1 and scale != 1.0:
+            cur = ttnn.multiply(cur, scale)
         return cur
 
     def _ag_axis_fast(self, tensor, axis: int, *, deallocate_input: bool = True):
@@ -547,11 +565,11 @@ class SPMDZero1Step:
             **self._ag_kw,
         )
 
-    def _all_reduce_2d_fast(self, tensor):
-        """Fast 2D all-reduce (2D RS + 2D AG) on a ``[1, 1, R, C]`` fp32 TILE tensor."""
+    def _all_reduce_2d_fast(self, tensor, *, scale: float = 1.0):
+        """Fast 2D all-reduce (2D RS + optional fused scale + 2D AG) on a ``[1, 1, R, C]`` fp32 TILE tensor."""
         import ttnn
 
-        rs = self._rs_2d_fast(tensor)
+        rs = self._rs_2d_fast(tensor, scale=scale)
         rm, cm = self.mshape
         cur = rs
         if cm > 1:
@@ -564,6 +582,8 @@ class SPMDZero1Step:
         self,
         grads: Mapping[str, object],
         disabled: Collection[str],
+        *,
+        apply_scale: bool = False,
     ) -> list:
         """Pack sharded Muon grads via C++ ``gather_pack_tiles_f32`` + fast 2D RS per width group."""
         import ttnn
@@ -576,6 +596,7 @@ class SPMDZero1Step:
         rm, _cm = self.mshape
         dis = set(disabled)
         dev = self.device
+        rs_scale = self.muon_sharder.scale if apply_scale else 1.0
         wg_rs = []
 
         for wg in self.muon_plan.width_groups:
@@ -612,9 +633,17 @@ class SPMDZero1Step:
                 gather_pack_tiles_f32(entries, packed)
             else:
                 ttnn.deallocate(packed)
-                return self.muon_sharder.reduce_scatter_width_groups(grads, dev, disabled=dis)
+                fb = self.muon_sharder.reduce_scatter_width_groups(grads, dev, disabled=dis)
+                if rs_scale != 1.0:
+                    out_fb = []
+                    for fwg, frs in fb:
+                        sc = ttnn.multiply(frs, rs_scale)
+                        ttnn.deallocate(frs)
+                        out_fb.append((fwg, sc))
+                    return out_fb
+                return fb
 
-            rs = self._rs_2d_fast(packed)
+            rs = self._rs_2d_fast(packed, scale=rs_scale)
             ttnn.deallocate(packed)
             wg_rs.append((wg, rs))
         return wg_rs
@@ -622,13 +651,15 @@ class SPMDZero1Step:
     def _finish_width_groups_fast(
         self,
         wg_rs: Sequence[Tuple[object, object]],
+        *,
+        already_scaled: bool = False,
     ) -> Dict[Tuple[int, int], object]:
         """Run fast ``AG_axis1`` + optional scaling + slot slicing on ``[(wg, rs), ...]``."""
         import ttnn
         from .ccl import _safe_dealloc
 
         assert self.muon_sharder is not None
-        scale = self.muon_sharder.scale
+        scale = 1.0 if already_scaled else self.muon_sharder.scale
         out: Dict[Tuple[int, int], object] = {}
         for wg, rs in wg_rs:
             tail_r = wg.row_block_h - wg.row_block_raw
@@ -879,13 +910,8 @@ class SPMDZero1Step:
             if padded_tiles > cur_tile:
                 gather_entries.append((None, cur_tile, padded_tiles - cur_tile))
             gather_pack_tiles_f32(gather_entries, packed)
-            reduced = self._all_reduce_2d_fast(packed)
+            reduced = self._all_reduce_2d_fast(packed, scale=self.reducer.scale)
             ttnn.deallocate(packed)
-            scale = self.reducer.scale
-            if scale != 1.0:
-                scaled = ttnn.multiply(reduced, scale)
-                ttnn.deallocate(reduced)
-                reduced = scaled
 
         # Scatter reduced pure buckets + mixed non-rep slots in ONE batched scatter_unpack call.
         pure_scatter: List[Tuple[object, int, int]] = []
@@ -2075,8 +2101,13 @@ class SPMDZero1Step:
                     xhost_phase["rem_MB"] = round(_rem_state["n_bytes"] / 1e6, 2)
                     xhost_phase["ring_dtype"] = "bf16" if as_bf16 else "fp32"
             else:
-                _wg_rs_fast = self._reduce_scatter_width_groups_fast(dev_grads, dis)
-                grad_shards = self._finish_width_groups_fast(_wg_rs_fast)
+                _fused_scale = hasattr(ttnn, "allocate_tensor_on_device")
+                _wg_rs_fast = self._reduce_scatter_width_groups_fast(
+                    dev_grads, dis, apply_scale=_fused_scale
+                )
+                grad_shards = self._finish_width_groups_fast(
+                    _wg_rs_fast, already_scaled=_fused_scale
+                )
                 _single_rem = self._reduce_remaining_single_buffer(rem_in, dis, sh_names)
                 if _single_rem is not None:
                     packed_rem_muon, packed_adam = _single_rem

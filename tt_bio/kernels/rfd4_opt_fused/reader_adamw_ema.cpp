@@ -65,6 +65,7 @@ void kernel_main() {
         noc_async_read(ssc.get_noc_addr(SC_INV_BC2_IDX), base + 2 * tile_bytes, 64);
         noc_async_read(ssc.get_noc_addr(SC_LR_IDX), base + 3 * tile_bytes, 64);
         noc_async_read_barrier();
+        invalidate_l1_cache();
         for (uint32_t s = 0; s < 4; ++s) {
             volatile tt_l1_ptr uint32_t* w =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + s * tile_bytes);

@@ -8,12 +8,16 @@
 //   N=2: s0 + s1
 //   N=4: (s0 + s2) + (s1 + s3)
 //   N=8: ((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7))
+// Optional compile-time HAS_SCALE fuses a post-reduction scalar multiply (e.g. 1/32 = 2^-5,
+// exact IEEE-754 exponent shift -> 0.0 ULP) into the same DRAM pass.
 #include <cstdint>
 
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/tile_move_copy.h"
 
 #include "../genq/genq_split.h"
@@ -25,7 +29,8 @@ void kernel_main() {
     constexpr uint32_t cb_out = 16;
 
     constexpr uint32_t N_SLICES = get_compile_time_arg_val(0);
-    constexpr uint32_t G = 1;
+    constexpr uint32_t HAS_SCALE = get_compile_time_arg_val(1);
+    constexpr uint32_t G = 2;
     constexpr uint32_t COMPACT = get_compile_time_arg_val(G);
     uint32_t num_tiles;
     if constexpr (COMPACT) {
@@ -38,6 +43,8 @@ void kernel_main() {
         num_tiles = get_arg_val<uint32_t>(0);
     }
 
+    const uint32_t scale_bits = HAS_SCALE ? get_common_arg_val<uint32_t>(0) : 0u;
+
     binary_op_init_common(cb_in, cb_in, cb_out);
     copy_tile_to_dst_init_short(cb_in);
     add_binary_tile_init();
@@ -47,6 +54,9 @@ void kernel_main() {
         cb_reserve_back(cb_out, 1);
 
         tile_regs_acquire();
+        if constexpr (HAS_SCALE) {
+            add_binary_tile_init();
+        }
         if constexpr (N_SLICES == 2) {
             copy_tile(cb_in, 0, 0);
             copy_tile(cb_in, 1, 1);
@@ -82,6 +92,10 @@ void kernel_main() {
 
             add_binary_tile(1, 2, 1);  // d1 = (s1 + s5) + (s3 + s7)
             add_binary_tile(0, 1, 0);  // d0 = ((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7))
+        }
+        if constexpr (HAS_SCALE) {
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, scale_bits);
         }
         tile_regs_commit();
         tile_regs_wait();
