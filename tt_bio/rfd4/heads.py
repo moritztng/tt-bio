@@ -114,6 +114,7 @@ class DeviceHeads:
         self.ckc = compute_kernel_config if compute_kernel_config is not None else _f32_ckc()
         self.cfg = dict(glue.cfg)
         self.sequence_readout_enabled = bool(glue.sequence_readout_enabled)
+        self.sequence_readout_detach = bool(getattr(glue, "sequence_readout_detach", True))
         self._insertion_head_scale = float(glue._insertion_head_scale)
 
         def get_w(key: str, fallback: torch.Tensor) -> torch.Tensor:
@@ -243,17 +244,23 @@ class DeviceHeads:
             "local_latents": {param["local_latents"]: local_latents},
         }
 
+        s32_det = ops.wrap_untaped(getattr(s32, "value", s32)) if ops.taping() else s32
+
         # 3. sequence_readout: RMSNorm(768) -> Linear(768, 147) -> * padding_mask
+        # Detached from `s` by default (`sequence_readout.detach=True`), matching upstream so
+        # auxiliary sequence supervision updates the readout head without perturbing the trunk.
         if run_seq:
+            seq_s = s32_det if getattr(self, "sequence_readout_detach", True) else s32
             seq_h = ttnn.rms_norm(
-                s32, weight=self.seq_norm_w, epsilon=EPS, compute_kernel_config=self.ckc)
+                seq_s, weight=self.seq_norm_w, epsilon=EPS, compute_kernel_config=self.ckc)
             seq_v = _split2_mm(seq_h, self.seq_w, self.dtype, self.ckc)
             out["sequence"] = {"logits": ttnn.multiply(seq_v, pad_m)}
 
         # 4. insertion: q = s @ Wq, k = s @ Wk, logits = (q @ k^T) * (768 ** -0.5)
+        # Always detached from `s`, matching upstream `insertion_seqs = s.detach()`.
         if insertion:
-            q = _split2_mm(s32, self.ins_q_w, self.dtype, self.ckc)
-            k = _split2_mm(s32, self.ins_k_w, self.dtype, self.ckc)
+            q = _split2_mm(s32_det, self.ins_q_w, self.dtype, self.ckc)
+            k = _split2_mm(s32_det, self.ins_k_w, self.dtype, self.ckc)
             ins_raw = _split2_mm(q, k, self.dtype, self.ckc, transpose_b=True)
             out["insertion"] = {
                 "logits": ttnn.multiply(ins_raw, self._insertion_head_scale)
