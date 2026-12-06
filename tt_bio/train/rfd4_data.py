@@ -1354,6 +1354,44 @@ class RFD4BatchBridge:
             "_pm_sub": (_tpm1 - _tpm0, _tpm2 - _tpm1, _tpm3 - _tpm2),
         }
 
+    def encode_device_ae_only(
+        self,
+        prepped_step: dict,
+    ) -> Tuple[Optional[Any], float]:
+        """Run ONLY the batched frozen DeviceAE forward pass (no CPU f64 corruption or patching).
+
+        Used by the ``xhost`` idle-device overlap callback so the 32 BH chips run frozen
+        DeviceAE during 100GbE TCP reduction while the ~6-8 ms CPU float64 corruption +
+        ``patch_local_latents_into`` runs at the start of step ``t+1`` overlapped with
+        non-blocking ``run_refold`` (~22 ms) for zero wall-clock cost.
+        """
+        import torch
+
+        batched_ae = prepped_step.get("batched_ae")
+        if batched_ae is None or batched_ae.get("ll_stacked") is None:
+            return None, 0.0
+        t_ae0 = time.perf_counter()
+        ae_indices = batched_ae["indices"]
+        N = batched_ae["N"]
+        noise = batched_ae["noise"]
+        with torch.no_grad():
+            if batched_ae["prepped"] is not None:
+                enc_out = self.ae_encoder.encode_prepared(batched_ae["prepped"], noise=noise)
+            elif noise is not None:
+                enc_out = self.ae_encoder(batched_ae["stacked"], noise=noise)
+            else:
+                enc_out = self.ae_encoder(batched_ae["stacked"])
+        raw_z = enc_out["z_latent"] if isinstance(enc_out, Mapping) else enc_out
+        z_all = torch.as_tensor(raw_z, dtype=torch.float32)
+        want_all = (len(ae_indices), N, self.latent_dim)
+        if tuple(int(d) for d in z_all.shape) != want_all:
+            raise ValueError(
+                f"Frozen AE encoder returned z_latent with shape {tuple(z_all.shape)}, expected {want_all}."
+            )
+        if not bool(z_all.isfinite().all()):
+            raise ValueError("Frozen AE encoder returned non-finite z_latent in batched encode.")
+        return z_all, time.perf_counter() - t_ae0
+
     def finish_many_inplace(
         self,
         prepped_step: dict,
@@ -1361,6 +1399,8 @@ class RFD4BatchBridge:
         *,
         world: int,
         mbs: int,
+        pre_z_all: Optional[Any] = None,
+        pre_ae_encode_s: float = 0.0,
     ) -> Tuple[Optional[Any], float]:
         """Run device AE on a ``partial_corrupt=True`` step and patch ``local_latents`` in-place.
 
@@ -1379,24 +1419,28 @@ class RFD4BatchBridge:
         if batched_ae is not None and batched_ae.get("ll_stacked") is not None:
             ae_indices = batched_ae["indices"]
             N = batched_ae["N"]
-            noise = batched_ae["noise"]
-            with torch.no_grad():
-                if batched_ae["prepped"] is not None:
-                    enc_out = self.ae_encoder.encode_prepared(batched_ae["prepped"], noise=noise)
-                elif noise is not None:
-                    enc_out = self.ae_encoder(batched_ae["stacked"], noise=noise)
-                else:
-                    enc_out = self.ae_encoder(batched_ae["stacked"])
-            raw_z = enc_out["z_latent"] if isinstance(enc_out, Mapping) else enc_out
-            z_all = torch.as_tensor(raw_z, dtype=torch.float32)
-            want_all = (len(ae_indices), N, self.latent_dim)
-            if tuple(int(d) for d in z_all.shape) != want_all:
-                raise ValueError(
-                    f"Frozen AE encoder returned z_latent with shape {tuple(z_all.shape)}, expected {want_all}."
-                )
-            if not bool(z_all.isfinite().all()):
-                raise ValueError("Frozen AE encoder returned non-finite z_latent in batched encode.")
-            ae_encode_s = time.perf_counter() - t_ae0
+            if pre_z_all is not None:
+                z_all = pre_z_all
+                ae_encode_s = float(pre_ae_encode_s)
+            else:
+                noise = batched_ae["noise"]
+                with torch.no_grad():
+                    if batched_ae["prepped"] is not None:
+                        enc_out = self.ae_encoder.encode_prepared(batched_ae["prepped"], noise=noise)
+                    elif noise is not None:
+                        enc_out = self.ae_encoder(batched_ae["stacked"], noise=noise)
+                    else:
+                        enc_out = self.ae_encoder(batched_ae["stacked"])
+                raw_z = enc_out["z_latent"] if isinstance(enc_out, Mapping) else enc_out
+                z_all = torch.as_tensor(raw_z, dtype=torch.float32)
+                want_all = (len(ae_indices), N, self.latent_dim)
+                if tuple(int(d) for d in z_all.shape) != want_all:
+                    raise ValueError(
+                        f"Frozen AE encoder returned z_latent with shape {tuple(z_all.shape)}, expected {want_all}."
+                    )
+                if not bool(z_all.isfinite().all()):
+                    raise ValueError("Frozen AE encoder returned non-finite z_latent in batched encode.")
+                ae_encode_s = time.perf_counter() - t_ae0
 
             ll_st = batched_ae["ll_stacked"]
             emit_t = torch.from_numpy(ll_st["emit_ll"][..., None])          # [M_ae, K, N, 1] float64

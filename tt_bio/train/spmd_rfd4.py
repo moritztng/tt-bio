@@ -1961,11 +1961,23 @@ class SPMDZero1Step:
         rep_dev = None
         if nr_sz > 0:
             if state["nr_sharded"]:
-                if state["nr_tensor"] is not None and nr_res is state["nr_arr"]:
-                    t_nr = state["nr_tensor"]
+                _nr_ht = getattr(self, "_xh_rem_nr_ht", None)
+                if (
+                    _nr_ht is not None
+                    and state["nr_tensor"] is not None
+                    and nr_res is state["nr_arr"]
+                    and state["nr_tensor"] is getattr(self, "_xh_rem_nr_buf", None)
+                ):
+                    _nr_rm_dev = _nr_ht.to(dev)
+                    nr_sh = ttnn.to_layout(_nr_rm_dev, ttnn.TILE_LAYOUT)
+                    if nr_sh is not _nr_rm_dev:
+                        ttnn.deallocate(_nr_rm_dev)
                 else:
-                    t_nr = torch.from_numpy(np.ascontiguousarray(nr_res)).reshape(state["nr_sh_shape"])
-                nr_sh = put_sharded(t_nr, dev, dtype=ttnn.float32)
+                    if state["nr_tensor"] is not None and nr_res is state["nr_arr"]:
+                        t_nr = state["nr_tensor"]
+                    else:
+                        t_nr = torch.from_numpy(np.ascontiguousarray(nr_res)).reshape(state["nr_sh_shape"])
+                    nr_sh = put_sharded(t_nr, dev, dtype=ttnn.float32)
                 nr_dev = self._all_gather_2d_fast(nr_sh, deallocate_input=True, axis1_first=False)
             else:
                 t_nr = torch.from_numpy(np.ascontiguousarray(nr_res).reshape(state["nr_shape"]))
@@ -3366,18 +3378,10 @@ class SPMDZero1Step:
                     _ccl_rem_s = (_time.perf_counter() - _tr0) - _rem_state["d2h_s"]
                     _d2h_rem_s = _rem_state["d2h_s"]
 
-                # Run optional idle-device callback (e.g. frozen DeviceAE encode for step t+1)
-                # IMMEDIATELY after all Muon chunks are submitted to SubprocessRingReducer so the
-                # 32 idle BH chips run DeviceAE (~20 ms) in parallel with 100GbE TCP reduction.
-                _idle_cb_s = 0.0
-                if on_xhost_idle is not None and _wg_pending and isinstance(host_ring, AsyncRingReducer):
-                    _tidle0 = _time.perf_counter()
-                    on_xhost_idle()
-                    _idle_cb_s = _time.perf_counter() - _tidle0
-
-                # Finish remaining-grads BEFORE waiting on Muon width groups: spmd_rem_{nr,rep}
+                # Finish remaining-grads BEFORE idle callback & Muon waits: spmd_rem_{nr,rep}
                 # were submitted first and are already complete on TCP while spmd_wg:* are still
-                # in flight over 100GbE, so rem H2D + AG_2D + scatter_unpack overlap TCP for free.
+                # in flight over 100GbE, so rem H2D + AG_2D + scatter_unpack queue non-blocking
+                # on CQ 0 before on_xhost_idle() runs frozen DeviceAE(step+1).
                 if _rem_single_state is not None:
                     prepacked_rem, _wait_rem_s, _h2d_rem_s = self._reduce_remaining_single_buffer_xhost_finish(
                         _rem_single_state, host_ring,
@@ -3394,6 +3398,14 @@ class SPMDZero1Step:
                     _rem_bytes = int(_rem_state["n_bytes"])
                     _n_rem_packed = int(_rem_state["n_packed"])
 
+                # Run optional idle-device callback (e.g. frozen DeviceAE encode for step t+1)
+                # while spmd_wg:* chunks are still reducing over 100GbE in SubprocessRingReducer.
+                _idle_cb_s = 0.0
+                if on_xhost_idle is not None and _wg_pending and isinstance(host_ring, AsyncRingReducer):
+                    _tidle0 = _time.perf_counter()
+                    on_xhost_idle()
+                    _idle_cb_s = _time.perf_counter() - _tidle0
+
                 # Pipeline TCP wait -> H2D -> AG_axis1 per sub-group so H2D + AG_axis1 of group i
                 # overlaps TCP transfer of groups i+1..K-1.
                 _wait_sh_s = 0.0
@@ -3405,10 +3417,18 @@ class SPMDZero1Step:
                     if isinstance(host_ring, AsyncRingReducer):
                         host_ring.wait(f"spmd_wg:{_wi}")
                     _tw1 = _time.perf_counter()
-                    _rs_dev = put_sharded(
-                        _t_cpu, self.device,
-                        dtype=(ttnn.bfloat16 if as_bf16 else ttnn.float32),
-                    )
+                    _bkey_h2d = ("uch" if _use_uch else "wg", _wi, as_bf16)
+                    _ht_h2d = self._xh_wg_ht.get(_bkey_h2d)
+                    if _ht_h2d is not None and _t_cpu is self._xh_wg_bufs.get(_bkey_h2d):
+                        _rm_dev = _ht_h2d.to(self.device)
+                        _rs_dev = ttnn.to_layout(_rm_dev, ttnn.TILE_LAYOUT)
+                        if _rs_dev is not _rm_dev:
+                            ttnn.deallocate(_rm_dev)
+                    else:
+                        _rs_dev = put_sharded(
+                            _t_cpu, self.device,
+                            dtype=(ttnn.bfloat16 if as_bf16 else ttnn.float32),
+                        )
                     if as_bf16:
                         _rs_f32 = ttnn.typecast(_rs_dev, ttnn.float32)
                         ttnn.deallocate(_rs_dev)
