@@ -15,24 +15,24 @@
   ],
   "cards": {
     "p150a": {
-      "recorded": "2026-12-04",
+      "recorded": "2026-12-05",
       "host": "tt-quietbox",
-      "commit": "cb12519fe",
+      "commit": "6e866f597",
       "host_threads": 8,
       "models": {
         "opendde": {
           "grid": "11x10",
-          "recorded": "2026-12-04",
+          "recorded": "2026-12-05",
           "host": "tt-quietbox",
-          "commit": "cb12519fe",
+          "commit": "6e866f597",
           "host_threads": 8,
           "runtime_s": {
-            "256": 22.5,
-            "512": 42.6,
-            "640": 61.0,
-            "768": 82.8,
-            "896": 113.7,
-            "1024": 141.4
+            "256": 22.6,
+            "512": 47.5,
+            "640": 61.1,
+            "768": 82.5,
+            "896": 113.9,
+            "1024": 143.1
           },
           "levers": {
             "256": {
@@ -94,7 +94,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -145,10 +145,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -175,28 +175,28 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -404,7 +404,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -455,10 +455,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -485,30 +485,30 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 16,
-                "frac": 0.9856115107913669,
+                "frac": 0.9861111111111112,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 2,
@@ -517,7 +517,7 @@
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -718,7 +718,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -769,10 +769,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -799,39 +799,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
-                "declined": 1088,
-                "frac": 0.5018315018315018,
+                "served": 1136,
+                "declined": 1128,
+                "frac": 0.5017667844522968,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 1,
-                  "pm_over_l1": 1087
+                  "pm_over_l1": 1127
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1031,7 +1031,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1082,10 +1082,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1112,39 +1112,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
-                "declined": 2184,
-                "frac": 0.33414634146341465,
+                "served": 1136,
+                "declined": 2264,
+                "frac": 0.3341176470588235,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 3,
-                  "pm_over_l1": 2181
+                  "pm_over_l1": 2261
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1088,
+                "served": 1128,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1344,7 +1344,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1397,10 +1397,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c]"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1429,39 +1429,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1128,
-                "declined": 2256,
+                "served": 1168,
+                "declined": 2336,
                 "frac": 0.3333333333333333,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 4,
-                  "pm_over_l1": 2252
+                  "pm_over_l1": 2332
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1088,
+                "served": 1128,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1659,7 +1659,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1697,11 +1697,11 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 96,
+                "declined": 136,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 40,
+                  "k_tiles=2:(2,2)": 80,
                   "k_tiles=12:(12,1)": 56
                 },
                 "reason": "only non-8-tile projections remain after the DRAM-share T1 cap (ece283ec4b) moved the c_z=256 (k_tiles=8) trimul projections at 896-1024 into T1/T2; remaining calls are structurally declined on k_tiles=12 and k_tiles=2 because _pair_proj_minimal_matmul admits k_tiles=8 only."
@@ -1713,10 +1713,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c]"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -1745,39 +1745,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1144,
-                "declined": 2176,
-                "frac": 0.344578313253012,
+                "served": 1184,
+                "declined": 2256,
+                "frac": 0.34418604651162793,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 2,
-                  "pm_over_l1": 2174
+                  "pm_over_l1": 2254
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1144,
+                "served": 1184,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -1918,30 +1918,30 @@
           },
           "runtime_reps_s": {
             "256": [
-              22.4,
-              22.5,
-              22.5,
               22.2,
-              23.3
+              22.4,
+              22.6,
+              22.7,
+              25.3
             ],
             "512": [
-              42.5,
-              42.7,
-              42.7,
-              42.6,
-              42.6
+              48.2,
+              47.9,
+              46.4,
+              47.5,
+              42.8
             ],
             "640": [
-              61.0
+              61.1
             ],
             "768": [
-              82.8
+              82.5
             ],
             "896": [
-              113.7
+              113.9
             ],
             "1024": [
-              141.4
+              143.1
             ]
           },
           "aiclk": {
@@ -1956,7 +1956,7 @@
                 1350,
                 1350
               ],
-              "n": 40
+              "n": 41
             },
             "512": {
               "card": "2",
@@ -1969,7 +1969,7 @@
                 1350,
                 1350
               ],
-              "n": 60
+              "n": 68
             },
             "640": {
               "card": "2",
@@ -2003,54 +2003,54 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1331
+                1312
               ],
               "n": 32
             }
           },
           "load": {
             "256": {
-              "max": 0.35,
+              "max": 0.33,
               "rep_median": [
                 0.31,
                 0.31,
-                0.26,
-                0.26,
-                0.34
-              ]
-            },
-            "512": {
-              "max": 0.32,
-              "rep_median": [
                 0.3,
-                0.26,
                 0.27,
-                0.24,
-                0.23
-              ]
-            },
-            "640": {
-              "max": 0.27,
-              "rep_median": [
                 0.25
               ]
             },
-            "768": {
+            "512": {
+              "max": 0.4,
+              "rep_median": [
+                0.29,
+                0.33,
+                0.3,
+                0.3,
+                0.33
+              ]
+            },
+            "640": {
               "max": 0.31,
               "rep_median": [
                 0.27
               ]
             },
-            "896": {
-              "max": 0.35,
+            "768": {
+              "max": 0.32,
               "rep_median": [
                 0.28
               ]
             },
-            "1024": {
-              "max": 0.29,
+            "896": {
+              "max": 0.31,
               "rep_median": [
-                0.25
+                0.27
+              ]
+            },
+            "1024": {
+              "max": 0.41,
+              "rep_median": [
+                0.29
               ]
             }
           },
@@ -2061,28 +2061,28 @@
               "n_ca": 256,
               "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 130.5342,
-              "radius_of_gyration_A": 113.51,
-              "plddt_mean": 0.606149,
+              "ca_ca_median_A": 132.6495,
+              "radius_of_gyration_A": 113.18,
+              "plddt_mean": 0.59422,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 130.534 A outside [3.6, 4.0]",
+                "median CA-CA 132.650 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 113.5 A outside [9.0, 45.2]"
+                "radius of gyration 113.2 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512_sample_0.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0039,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 137.3839,
-              "radius_of_gyration_A": 112.15,
-              "plddt_mean": 0.605946,
+              "ca_ca_median_A": 136.4803,
+              "radius_of_gyration_A": 112.244,
+              "plddt_mean": 0.575892,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 137.384 A outside [3.6, 4.0]",
+                "median CA-CA 136.480 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "radius of gyration 112.2 A outside [11.8, 58.9]"
               ]
@@ -2091,64 +2091,64 @@
               "file": "cdk2x2_640_sample_0.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0125,
+              "clash_frac": 0.0094,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 147.6981,
-              "radius_of_gyration_A": 116.499,
-              "plddt_mean": 0.610464,
+              "ca_ca_median_A": 148.4976,
+              "radius_of_gyration_A": 115.955,
+              "plddt_mean": 0.573361,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 147.698 A outside [3.6, 4.0]",
+                "median CA-CA 148.498 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 116.5 A outside [12.8, 64.1]"
+                "radius of gyration 116.0 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768_sample_0.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0078,
-              "chain_break_frac": 0.9987,
-              "ca_ca_median_A": 143.5277,
-              "radius_of_gyration_A": 112.575,
-              "plddt_mean": 0.590233,
+              "clash_frac": 0.0052,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 143.451,
+              "radius_of_gyration_A": 112.795,
+              "plddt_mean": 0.560386,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 143.528 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 112.6 A outside [13.7, 68.7]"
+                "median CA-CA 143.451 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 112.8 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896_sample_0.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0067,
+              "clash_frac": 0.0156,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 136.0462,
-              "radius_of_gyration_A": 110.355,
-              "plddt_mean": 0.59189,
+              "ca_ca_median_A": 136.7755,
+              "radius_of_gyration_A": 111.27,
+              "plddt_mean": 0.5636,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 136.046 A outside [3.6, 4.0]",
+                "median CA-CA 136.775 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.4 A outside [14.6, 72.8]"
+                "radius of gyration 111.3 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024_sample_0.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0098,
+              "clash_frac": 0.0137,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 134.7054,
-              "radius_of_gyration_A": 113.81,
-              "plddt_mean": 0.587695,
+              "ca_ca_median_A": 135.3802,
+              "radius_of_gyration_A": 114.042,
+              "plddt_mean": 0.562645,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 134.705 A outside [3.6, 4.0]",
+                "median CA-CA 135.380 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 113.8 A outside [15.3, 76.6]"
+                "radius of gyration 114.0 A outside [15.3, 76.6]"
               ]
             }
           },
@@ -2159,50 +2159,50 @@
             "1536": "'cdk2x2_1536.yaml' has 1536 residues, and opendde is measured to handle at most 1024 residues on blackhole -- the largest size below the first measured failure. Models with a measured ceiling above 1536 on this hardware: esmc-300m, esmc-600m, opendde-v2, pxdesign, saprot-1.3b, saprot-35m, saprot-650m. If you have reason to think this input is roomier than the ladder that set the limit (a single-se"
           },
           "reps": 1,
-          "sigma_runtime_512": 0.002,
+          "sigma_runtime_512": 0.0475,
           "exponents": {
             "256->512": {
-              "k": 0.921,
+              "k": 1.072,
               "tol": 0.5
             },
             "512->768": {
-              "k": 1.639,
+              "k": 1.362,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0186,
-            "512": 0.002
+            "256": 0.0555,
+            "512": 0.0475
           },
           "exponents_measured": {
-            "256->512": 0.921,
-            "512->640": 1.609,
-            "640->768": 1.676,
-            "768->896": 2.057,
-            "896->1024": 1.633
+            "256->512": 1.072,
+            "512->640": 1.128,
+            "640->768": 1.647,
+            "768->896": 2.092,
+            "896->1024": 1.709
           }
         }
       }
     },
     "p300c": {
-      "recorded": "2026-12-04",
+      "recorded": "2026-12-05",
       "host": "tt-quietbox2",
-      "commit": "cb12519fe",
+      "commit": "6e866f597",
       "host_threads": 5,
       "models": {
         "opendde": {
           "grid": "11x10",
-          "recorded": "2026-12-04",
+          "recorded": "2026-12-05",
           "host": "tt-quietbox2",
-          "commit": "cb12519fe",
+          "commit": "6e866f597",
           "host_threads": 5,
           "runtime_s": {
-            "256": 14.9,
-            "512": 36.7,
-            "640": 56.3,
-            "768": 80.0,
-            "896": 114.8,
-            "1024": 143.1
+            "256": 15.5,
+            "512": 65.6,
+            "640": 57.2,
+            "768": 82.0,
+            "896": 111.2,
+            "1024": 143.8
           },
           "levers": {
             "256": {
@@ -2264,7 +2264,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2315,10 +2315,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -2345,28 +2345,28 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2574,7 +2574,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2625,10 +2625,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -2655,30 +2655,30 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 16,
-                "frac": 0.9856115107913669,
+                "frac": 0.9861111111111112,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 2,
@@ -2687,7 +2687,7 @@
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2888,7 +2888,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -2939,10 +2939,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -2969,39 +2969,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
-                "declined": 1088,
-                "frac": 0.5018315018315018,
+                "served": 1136,
+                "declined": 1128,
+                "frac": 0.5017667844522968,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 1,
-                  "pm_over_l1": 1087
+                  "pm_over_l1": 1127
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -3201,7 +3201,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -3252,10 +3252,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -3282,39 +3282,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
-                "declined": 2184,
-                "frac": 0.33414634146341465,
+                "served": 1136,
+                "declined": 2264,
+                "frac": 0.3341176470588235,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 3,
-                  "pm_over_l1": 2181
+                  "pm_over_l1": 2261
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1088,
+                "served": 1128,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -3514,7 +3514,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -3567,10 +3567,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768]"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -3599,39 +3599,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1128,
-                "declined": 2256,
+                "served": 1168,
+                "declined": 2336,
                 "frac": 0.3333333333333333,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 4,
-                  "pm_over_l1": 2252
+                  "pm_over_l1": 2332
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1088,
+                "served": 1128,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -3829,7 +3829,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -3867,11 +3867,11 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 96,
+                "declined": 136,
                 "frac": 0.0,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 40,
+                  "k_tiles=2:(2,2)": 80,
                   "k_tiles=12:(12,1)": 56
                 },
                 "reason": "only non-8-tile projections remain after the DRAM-share T1 cap (ece283ec4b) moved the c_z=256 (k_tiles=8) trimul projections at 896-1024 into T1/T2; remaining calls are structurally declined on k_tiles=12 and k_tiles=2 because _pair_proj_minimal_matmul admits k_tiles=8 only."
@@ -3883,10 +3883,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768]"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -3915,39 +3915,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1144,
-                "declined": 2176,
-                "frac": 0.344578313253012,
+                "served": 1184,
+                "declined": 2256,
+                "frac": 0.34418604651162793,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 2,
-                  "pm_over_l1": 2174
+                  "pm_over_l1": 2254
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1144,
+                "served": 1184,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -4088,30 +4088,30 @@
           },
           "runtime_reps_s": {
             "256": [
-              14.9,
-              14.7,
+              15.6,
               15.2,
-              14.8,
-              14.9
+              15.5,
+              14.9,
+              18.9
             ],
             "512": [
-              36.9,
-              36.6,
-              36.5,
-              37.0,
-              36.7
+              120.4,
+              77.0,
+              65.6,
+              56.4,
+              47.5
             ],
             "640": [
-              56.3
+              57.2
             ],
             "768": [
-              80.0
+              82.0
             ],
             "896": [
-              114.8
+              111.2
             ],
             "1024": [
-              143.1
+              143.8
             ]
           },
           "aiclk": {
@@ -4120,33 +4120,33 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1337,
-                1231,
-                1306,
                 1331,
+                1312,
+                1350,
+                1325,
                 1350
               ],
-              "n": 28
+              "n": 31
             },
             "512": {
               "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1200,
-                1187,
-                1200,
-                1206,
-                1187
+                1350,
+                1350,
+                1262,
+                1250,
+                1268
               ],
-              "n": 50
+              "n": 114
             },
             "640": {
               "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1200
+                1231
               ],
               "n": 14
             },
@@ -4155,72 +4155,72 @@
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1168
+                1200
               ],
-              "n": 19
+              "n": 20
             },
             "896": {
               "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1181
+                1193
               ],
-              "n": 26
+              "n": 25
             },
             "1024": {
               "card": "1",
               "min": 800,
               "max": 1350,
               "rep_median": [
-                1131
+                1150
               ],
-              "n": 31
+              "n": 32
             }
           },
           "load": {
             "256": {
-              "max": 0.47,
+              "max": 0.67,
               "rep_median": [
-                0.45,
-                0.41,
-                0.37,
-                0.35,
-                0.34
-              ]
-            },
-            "512": {
-              "max": 0.42,
-              "rep_median": [
-                0.4,
-                0.38,
-                0.36,
-                0.35,
-                0.34
-              ]
-            },
-            "640": {
-              "max": 0.43,
-              "rep_median": [
-                0.41
-              ]
-            },
-            "768": {
-              "max": 0.53,
-              "rep_median": [
-                0.46
-              ]
-            },
-            "896": {
-              "max": 0.54,
-              "rep_median": [
+                0.65,
+                0.57,
+                0.58,
+                0.56,
                 0.47
               ]
             },
-            "1024": {
-              "max": 0.63,
+            "512": {
+              "max": 1.65,
               "rep_median": [
-                0.49
+                1.26,
+                0.88,
+                0.94,
+                1.01,
+                1.42
+              ]
+            },
+            "640": {
+              "max": 1.53,
+              "rep_median": [
+                1.02
+              ]
+            },
+            "768": {
+              "max": 1.28,
+              "rep_median": [
+                1.21
+              ]
+            },
+            "896": {
+              "max": 0.41,
+              "rep_median": [
+                0.26
+              ]
+            },
+            "1024": {
+              "max": 0.58,
+              "rep_median": [
+                0.52
               ]
             }
           },
@@ -4231,28 +4231,28 @@
               "n_ca": 256,
               "clash_frac": 0.0,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 130.5342,
-              "radius_of_gyration_A": 113.51,
-              "plddt_mean": 0.606149,
+              "ca_ca_median_A": 132.6495,
+              "radius_of_gyration_A": 113.18,
+              "plddt_mean": 0.59422,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 130.534 A outside [3.6, 4.0]",
+                "median CA-CA 132.650 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 113.5 A outside [9.0, 45.2]"
+                "radius of gyration 113.2 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512_sample_0.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0039,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 137.3839,
-              "radius_of_gyration_A": 112.15,
-              "plddt_mean": 0.605946,
+              "ca_ca_median_A": 136.4803,
+              "radius_of_gyration_A": 112.244,
+              "plddt_mean": 0.575892,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 137.384 A outside [3.6, 4.0]",
+                "median CA-CA 136.480 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
                 "radius of gyration 112.2 A outside [11.8, 58.9]"
               ]
@@ -4261,114 +4261,99 @@
               "file": "cdk2x2_640_sample_0.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0125,
+              "clash_frac": 0.0094,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 147.6981,
-              "radius_of_gyration_A": 116.499,
-              "plddt_mean": 0.610464,
+              "ca_ca_median_A": 148.4976,
+              "radius_of_gyration_A": 115.955,
+              "plddt_mean": 0.573361,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 147.698 A outside [3.6, 4.0]",
+                "median CA-CA 148.498 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 116.5 A outside [12.8, 64.1]"
+                "radius of gyration 116.0 A outside [12.8, 64.1]"
               ]
             },
             "768": {
               "file": "cdk2x2_768_sample_0.cif",
               "steps": 6,
               "n_ca": 768,
-              "clash_frac": 0.0078,
-              "chain_break_frac": 0.9987,
-              "ca_ca_median_A": 143.5277,
-              "radius_of_gyration_A": 112.575,
-              "plddt_mean": 0.590233,
+              "clash_frac": 0.0052,
+              "chain_break_frac": 1.0,
+              "ca_ca_median_A": 143.451,
+              "radius_of_gyration_A": 112.795,
+              "plddt_mean": 0.560386,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 143.528 A outside [3.6, 4.0]",
-                "99.9% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 112.6 A outside [13.7, 68.7]"
+                "median CA-CA 143.451 A outside [3.6, 4.0]",
+                "100.0% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 112.8 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896_sample_0.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0067,
+              "clash_frac": 0.0156,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 136.0462,
-              "radius_of_gyration_A": 110.355,
-              "plddt_mean": 0.59189,
+              "ca_ca_median_A": 136.7755,
+              "radius_of_gyration_A": 111.27,
+              "plddt_mean": 0.5636,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 136.046 A outside [3.6, 4.0]",
+                "median CA-CA 136.775 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 110.4 A outside [14.6, 72.8]"
+                "radius of gyration 111.3 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024_sample_0.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0098,
+              "clash_frac": 0.0137,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 134.7054,
-              "radius_of_gyration_A": 113.81,
-              "plddt_mean": 0.587695,
+              "ca_ca_median_A": 135.3802,
+              "radius_of_gyration_A": 114.042,
+              "plddt_mean": 0.562645,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 134.705 A outside [3.6, 4.0]",
+                "median CA-CA 135.380 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 113.8 A outside [15.3, 76.6]"
+                "radius of gyration 114.0 A outside [15.3, 76.6]"
               ]
             }
           },
-          "reps": 1,
-          "sigma_runtime_512": 0.0056,
-          "exponents": {
-            "256->512": {
-              "k": 1.3,
-              "tol": 0.5
-            },
-            "512->768": {
-              "k": 1.922,
-              "tol": 0.5
-            }
-          },
-          "sigma_runtime": {
-            "256": 0.0126,
-            "512": 0.0056
-          },
+          "exponents_skipped": "512 aa was timed at 1.6x nproc, above the 1.5x load ceiling: the runtimes are the host's, re-time on a quiet box",
           "exponents_measured": {
-            "256->512": 1.3,
-            "512->640": 1.918,
-            "640->768": 1.927,
-            "768->896": 2.343,
-            "896->1024": 1.65
+            "256->512": 2.081,
+            "512->640": -0.614,
+            "640->768": 1.975,
+            "768->896": 1.976,
+            "896->1024": 1.925
           }
         }
       }
     },
     "tt-galaxy-wh-l": {
-      "recorded": "2026-12-04",
-      "host": "UF-EV-A4-GWH01",
-      "commit": "cb12519fe",
+      "recorded": "2026-12-05",
+      "host": "UF-EV-A2-GWH01",
+      "commit": "6e866f597",
       "host_threads": 2,
       "models": {
         "opendde": {
           "grid": "8x9",
-          "recorded": "2026-12-04",
-          "host": "UF-EV-A4-GWH01",
-          "commit": "cb12519fe",
+          "recorded": "2026-12-05",
+          "host": "UF-EV-A2-GWH01",
+          "commit": "6e866f597",
           "host_threads": 2,
           "runtime_s": {
-            "256": 28.2,
-            "512": 72.7,
-            "640": 109.6,
-            "768": 185.7,
-            "896": 239.1,
-            "1024": 382.5,
-            "1280": 1144.8,
-            "1536": 1906.0
+            "256": 31.1,
+            "512": 74.6,
+            "640": 120.4,
+            "768": 193.2,
+            "896": 252.7,
+            "1024": 352.6,
+            "1280": 748.8,
+            "1536": 2975.0
           },
           "levers": {
             "256": {
@@ -4430,7 +4415,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -4483,10 +4468,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p150a]"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p150a]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -4513,28 +4498,28 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -4669,9 +4654,9 @@
               },
               "TRANSITION_H_CHUNK": {
                 "resolved": "16",
-                "served": 20,
+                "served": 40,
                 "declined": 524,
-                "frac": 0.03676470588235294,
+                "frac": 0.07092198581560284,
                 "how": "stats",
                 "rejects": {
                   "ratio-shrunk": 524
@@ -4744,7 +4729,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -4794,10 +4779,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p150a]"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p150a]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -4824,35 +4809,35 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 160,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1088,
+                "served": 1128,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -4981,7 +4966,7 @@
               },
               "TRANSITION_H_CHUNK": {
                 "resolved": "16",
-                "served": 20,
+                "served": 40,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -5053,7 +5038,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 40,
+                "served": 132,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -5083,38 +5068,47 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 528,
-                "declined": 0,
-                "frac": 1.0,
-                "how": "wrap"
+                "served": 567,
+                "declined": 80,
+                "frac": 0.8763523956723338,
+                "how": "wrap",
+                "rejects": {
+                  "l1_dest_is_faster:1248x64x384": 76,
+                  "l1_dest_is_faster:1248x32x384": 4
+                }
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 0,
-                "declined": 0,
-                "frac": 0.0,
+                "served": 8,
+                "declined": 46,
+                "frac": 0.14814814814814814,
                 "how": "wrap",
-                "reason": "unreached, not declined: on Blackhole normal (d447308e0, f8cdcb0aa) no OpenDDE call at this size reaches _pair_proj_linear's minimal_matmul leg. The trimul projections run inside the T1/T2 trimul kernels (trimul_t1_dram, trimul_t1split, T2 tail), triangle attention's bias and gate come from triatt_ln, and its out projection is head-major. From 640 the remaining projections land here again. Falsifier: calls here mean a trimul or triatt_ln route declined [carried from p300c] [carried from rung 512]"
+                "rejects": {
+                  "k_tiles=12:(12,1)": 46
+                }
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 0,
+                "declined": 4,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80,
+                  "k_tiles=12": 4
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p150a]"
+                "reason": "declines all 4 calls on t1:key=2x4x2 x80, t2:key=2x2 x80, k_tiles=12 x4: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p150a]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 0,
-                "declined": 0,
-                "frac": 0.0,
+                "served": 146,
+                "declined": 46,
+                "frac": 0.7604166666666666,
                 "how": "wrap",
-                "reason": "unreached: on Blackhole normal (d447308e0, f8cdcb0aa) triatt_ln returns q, k, v itself and the trimul projections run inside the T1/T2 kernels, so no qkv-shaped matmul is left at this size; from 640 the pair projections reach it again. Falsifier: calls here mean triatt_ln or a trimul route declined [carried from p300c] [carried from rung 512]"
+                "rejects": {
+                  "no_mm_block:(12,1)": 46
+                }
               },
               "DEVICE_LM_HANDOFF": {
                 "resolved": "not-imported",
@@ -5126,53 +5120,58 @@
               "REBLOCK_PERMUTE": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 0,
+                "declined": 80,
                 "frac": 0.0,
                 "how": "stats",
-                "reason": "declines all 0 calls: at 256 the gate's L1 leg admits 288 <= N <= 352 only; from 512 up the remaining declines are back_ragged, a ragged channel-move-back shape the permute does not cover, and the count scales with N [carried from p150a]"
+                "rejects": {
+                  "gated_slice": 16,
+                  "shape": 32,
+                  "back_shape": 32
+                },
+                "reason": "declines all 80 calls on shape x32, back_shape x32, gated_slice x16: at 256 the gate's L1 leg admits 288 <= N <= 352 only; from 512 up the remaining declines are back_ragged, a ragged channel-move-back shape the permute does not cover, and the count scales with N [carried from p150a]"
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1168,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 80,
+                "served": 232,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 80,
+                "served": 232,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1096,
-                "declined": 1088,
-                "frac": 0.5018315018315018,
+                "served": 1178,
+                "declined": 1128,
+                "frac": 0.5108412836079792,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 1,
-                  "pm_over_l1": 1087
+                  "pm_over_l1": 1127
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1096,
+                "served": 1178,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_FUSED_LARGE_S": {
                 "resolved": "True",
-                "served": 8,
+                "served": 50,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -5201,27 +5200,24 @@
               },
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
-                "served": 0,
+                "served": 46,
                 "declined": 0,
-                "frac": 0.0,
-                "how": "stats",
-                "reason": "unreached: triatt_ln (OpenDDE's Blackhole normal set since d447308e0) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so qkv_heads, qkvgb_heads and the head-major gate projection are never called while triangle attention runs whole-tensor. From 896 it is chunked, triatt_ln is not reached and these serve. Graded vs TT_BIO_LEVERS=none on the BH 11-set, 44 paired folds, PASS. Falsifier: calls here mean triatt_ln declined [carried from p300c]"
+                "frac": 1.0,
+                "how": "stats"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
-                "served": 0,
+                "served": 46,
                 "declined": 0,
-                "frac": 0.0,
-                "how": "stats",
-                "reason": "unreached: triatt_ln (OpenDDE's Blackhole normal set since d447308e0) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so qkv_heads, qkvgb_heads and the head-major gate projection are never called while triangle attention runs whole-tensor. From 896 it is chunked, triatt_ln is not reached and these serve. Graded vs TT_BIO_LEVERS=none on the BH 11-set, 44 paired folds, PASS. Falsifier: calls here mean triatt_ln declined [carried from p300c]"
+                "frac": 1.0,
+                "how": "stats"
               },
               "TRIATT_TAIL_OVER_L1": {
                 "resolved": "True",
-                "served": 0,
+                "served": 46,
                 "declined": 0,
-                "frac": 0.0,
-                "how": "stats-shared",
-                "reason": "shares TAIL_STATS with TRIATT_HEAD_MAJOR_TAIL and reads what it reads: unreached: triatt_ln (OpenDDE's Blackhole normal set since d447308e0) norms the pair and projects q/k/v/gate/bias in one kernel that writes all five head-major, so qkv_heads, qkvgb_heads and the head-major gate projection are never called while triangle attention runs whole-tensor. From 896 it is chunked, triatt_ln is not reached and these serve. Graded vs TT_BIO_LEVERS=none on the BH 11-set, 44 paired folds, PASS. Falsifier: calls here mean triatt_ln declined [carried from p300c]"
+                "frac": 1.0,
+                "how": "stats-shared"
               },
               "B2_BIAS_SLICE_HOIST": {
                 "resolved": "True",
@@ -5264,11 +5260,10 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 0,
-                "declined": 528,
-                "frac": 0.0,
-                "how": "wrap",
-                "reason": "unreached: triatt_ln's TR mode (OpenDDE's Blackhole normal set since d447308e0) norms x^T straight out of x for the ending triangle attention, so the pair transpose before it is never called while triangle attention runs whole-tensor. Graded vs TT_BIO_LEVERS=none on the BH 11-set, 44 paired folds, PASS. Falsifier: calls here mean the TR kernel declined the ending variant [carried from p300c]"
+                "served": 80,
+                "declined": 527,
+                "frac": 0.13179571663920922,
+                "how": "wrap"
               },
               "SDPA_Q_CHUNK_FITS": {
                 "resolved": "True",
@@ -5293,7 +5288,7 @@
               },
               "TRANSITION_H_CHUNK": {
                 "resolved": "16",
-                "served": 20,
+                "served": 40,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -5365,7 +5360,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 136,
+                "served": 176,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -5420,11 +5415,11 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40,
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80,
                   "k_tiles=12": 8
                 },
-                "reason": "declines all 8 calls on t1:key=2x4x2 x40, t2:key=2x2 x40, k_tiles=12 x8: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p150a]"
+                "reason": "declines all 8 calls on t1:key=2x4x2 x80, t2:key=2x2 x80, k_tiles=12 x8: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from p150a]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -5453,39 +5448,39 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1184,
+                "served": 1224,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 272,
+                "served": 352,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 272,
+                "served": 352,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1292,
-                "declined": 2176,
-                "frac": 0.37254901960784315,
+                "served": 1332,
+                "declined": 2256,
+                "frac": 0.3712374581939799,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 2,
-                  "pm_over_l1": 2174
+                  "pm_over_l1": 2254
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1292,
+                "served": 1332,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -5682,7 +5677,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 136,
+                "served": 176,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -5723,11 +5718,11 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 224,
-                "declined": 280,
-                "frac": 0.4444444444444444,
+                "declined": 320,
+                "frac": 0.4117647058823529,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 40,
+                  "k_tiles=2:(2,2)": 80,
                   "k_tiles=12:(12,1)": 240
                 }
               },
@@ -5738,10 +5733,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c] [carried from p150a]"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c] [carried from p150a]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -5770,40 +5765,40 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1184,
+                "served": 1224,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 272,
+                "served": 352,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 272,
+                "served": 352,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1088,
-                "declined": 801,
-                "frac": 0.5759661196400212,
+                "served": 1128,
+                "declined": 881,
+                "frac": 0.5614733698357391,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 3,
-                  "pm_over_l1": 78,
+                  "pm_over_l1": 158,
                   "fill_preconditions": 720
                 }
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 1088,
+                "served": 1128,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -6002,7 +5997,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 136,
+                "served": 176,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -6043,11 +6038,11 @@
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
                 "served": 256,
-                "declined": 320,
-                "frac": 0.4444444444444444,
+                "declined": 360,
+                "frac": 0.4155844155844156,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 40,
+                  "k_tiles=2:(2,2)": 80,
                   "k_tiles=12:(12,1)": 280
                 }
               },
@@ -6058,10 +6053,10 @@
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 0 calls on t1:key=2x4x2 x40, t2:key=2x2 x40: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c] [carried from p150a]"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: F1_BLOCK_KEYS allow-lists only (8, 8) and opendde's trimul tails resolve 12 and 2 K tiles, properties of c_hidden and not of N -- so F1 is inert on this model at every size, not dark at this one [carried from rung 768] [carried from p300c] [carried from p150a]"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
@@ -6090,34 +6085,34 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 1184,
+                "served": 1224,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 272,
+                "served": 352,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 272,
+                "served": 352,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 1088,
-                "declined": 1201,
-                "frac": 0.4753167321974661,
+                "served": 1128,
+                "declined": 1281,
+                "frac": 0.46824408468244083,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 3,
-                  "pm_over_l1": 78,
+                  "pm_over_l1": 158,
                   "fill_preconditions": 1120
                 }
               },
@@ -6323,7 +6318,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 11372,
+                "served": 80,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -6353,47 +6348,45 @@
               },
               "PAIR_TRANSPOSE_VIA_ROW_MAJOR": {
                 "resolved": "True",
-                "served": 9805,
-                "declined": 19504,
-                "frac": 0.3345388788426763,
+                "served": 836,
+                "declined": 624,
+                "frac": 0.5726027397260274,
                 "how": "wrap",
                 "rejects": {
-                  "l1_dest_is_faster:1280x64x384": 18880,
                   "l1_dest_is_faster:2496x32x384": 624
                 }
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 2208,
-                "declined": 11248,
-                "frac": 0.16409036860879905,
+                "served": 320,
+                "declined": 432,
+                "frac": 0.425531914893617,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 40,
-                  "k_tiles=12:(12,1)": 11208
+                  "k_tiles=2:(2,2)": 80,
+                  "k_tiles=12:(12,1)": 352
                 }
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 944,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "t2:key=2x2": 40,
-                  "k_tiles=12": 944
+                  "t1:key=2x4x2": 80,
+                  "t2:key=2x2": 80
                 },
-                "reason": "declines all 944 calls on k_tiles=12 x944, t1:key=2x4x2 x40, t2:key=2x2 x40: not offered above SEQ_LEN_MORE_CHUNKING, which this part resolves to 1088 from its DRAM (tt_bio/tenstorrent.py:5103). Past it the trimul takes the row-blocked tail (`rows_tail`, tenstorrent.py:7498 -> `_tail_rows`), which recomputes both norms per 128-row block and makes no fused-tail call; `fused_tail`'s one call site (tenstorrent.py:7546) is on the whole-tensor branch. Path-level, set by the DRAM ceiling. Below 1088 it is offered and declines every call on k_tiles=12, so it serves opendde at no size"
+                "reason": "declines all 0 calls on t1:key=2x4x2 x80, t2:key=2x2 x80: not offered above SEQ_LEN_MORE_CHUNKING, which this part resolves to 1088 from its DRAM (tt_bio/tenstorrent.py:5103). Past it the trimul takes the row-blocked tail (`rows_tail`, tenstorrent.py:7498 -> `_tail_rows`), which recomputes both norms per 128-row block and makes no fused-tail call; `fused_tail`'s one call site (tenstorrent.py:7546) is on the whole-tensor branch. Path-level, set by the DRAM ceiling. Below 1088 it is offered and declines every call on k_tiles=12, so it serves opendde at no size"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 35832,
-                "declined": 11208,
-                "frac": 0.761734693877551,
+                "served": 1376,
+                "declined": 352,
+                "frac": 0.7962962962962963,
                 "how": "wrap",
                 "rejects": {
-                  "no_mm_block:(12,1)": 11208
+                  "no_mm_block:(12,1)": 352
                 }
               },
               "DEVICE_LM_HANDOFF": {
@@ -6406,42 +6399,37 @@
               "REBLOCK_PERMUTE": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 80,
+                "declined": 0,
                 "frac": 0.0,
                 "how": "stats",
-                "rejects": {
-                  "gated_slice": 16,
-                  "shape": 32,
-                  "back_shape": 32
-                },
-                "reason": "declines all 80 calls on shape x32, back_shape x32, gated_slice x16: at 256 the gate's L1 leg admits 288 <= N <= 352 only; from 512 up the remaining declines are back_ragged, a ragged channel-move-back shape the permute does not cover, and the count scales with N [carried from p150a] [carried from p300c] [carried from p150a] [carried from rung 768]"
+                "reason": "declines all 0 calls: at 256 the gate's L1 leg admits 288 <= N <= 352 only; from 512 up the remaining declines are back_ragged, a ragged channel-move-back shape the permute does not cover, and the count scales with N [carried from p150a] [carried from p300c] [carried from p150a] [carried from rung 768]"
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 11578,
+                "served": 1224,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 27912,
+                "served": 4084,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 27912,
+                "served": 4084,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 11000,
+                "served": 1128,
                 "declined": 1059,
-                "frac": 0.9121817729496642,
+                "frac": 0.5157750342935528,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 1,
@@ -6450,16 +6438,16 @@
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 11000,
+                "served": 1128,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "SDPA_FUSED_LARGE_S": {
                 "resolved": "True",
-                "served": 11000,
+                "served": 1128,
                 "declined": 352,
-                "frac": 0.9689922480620154,
+                "frac": 0.7621621621621621,
                 "how": "stats"
               },
               "SDPA_FUSED_PADDED": {
@@ -6486,21 +6474,21 @@
               },
               "TRIATT_HEAD_MAJOR_QKV": {
                 "resolved": "True",
-                "served": 11208,
+                "served": 352,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIATT_HEAD_MAJOR_TAIL": {
                 "resolved": "True",
-                "served": 11208,
+                "served": 352,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIATT_TAIL_OVER_L1": {
                 "resolved": "True",
-                "served": 11208,
+                "served": 352,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
@@ -6546,9 +6534,9 @@
               },
               "TRANSPOSE_L1_RESIDENT": {
                 "resolved": "1.25",
-                "served": 19504,
-                "declined": 53,
-                "frac": 0.997289972899729,
+                "served": 624,
+                "declined": 524,
+                "frac": 0.5435540069686411,
                 "how": "wrap"
               },
               "SDPA_Q_CHUNK_FITS": {
@@ -6651,7 +6639,7 @@
               },
               "TRIMUL_IN_PROJ_DUAL_NOC": {
                 "resolved": "True",
-                "served": 12656,
+                "served": 15136,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
@@ -6691,33 +6679,32 @@
               },
               "PAIR_PROJ_MINIMAL_MATMUL": {
                 "resolved": "True",
-                "served": 25008,
-                "declined": 27440,
-                "frac": 0.47681513117754726,
+                "served": 25536,
+                "declined": 27520,
+                "frac": 0.4813027744270205,
                 "how": "wrap",
                 "rejects": {
-                  "k_tiles=2:(2,2)": 80,
+                  "k_tiles=2:(2,2)": 160,
                   "k_tiles=12:(12,1)": 27360
                 }
               },
               "TRIMUL_TAIL_F1": {
                 "resolved": "True",
                 "served": 0,
-                "declined": 64,
+                "declined": 80,
                 "frac": 0.0,
                 "how": "stats",
                 "rejects": {
-                  "t1:key=2x4x2": 40,
-                  "k_tiles=2": 40,
-                  "k_tiles=12": 24
+                  "t1:key=2x4x2": 80,
+                  "k_tiles=2": 80
                 },
-                "reason": "declines all 64 calls on t1:key=2x4x2 x40, k_tiles=2 x40, k_tiles=12 x24: not offered above SEQ_LEN_MORE_CHUNKING, which this part resolves to 1088 from its DRAM (tt_bio/tenstorrent.py:5103). Past it the trimul takes the row-blocked tail (`rows_tail`, tenstorrent.py:7498 -> `_tail_rows`), which recomputes both norms per 128-row block and makes no fused-tail call; `fused_tail`'s one call site (tenstorrent.py:7546) is on the whole-tensor branch. Path-level, set by the DRAM ceiling. Below 1088 it is offered and declines every call on k_tiles=12, so it serves opendde at no size"
+                "reason": "declines all 80 calls on t1:key=2x4x2 x80, k_tiles=2 x80: not offered above SEQ_LEN_MORE_CHUNKING, which this part resolves to 1088 from its DRAM (tt_bio/tenstorrent.py:5103). Past it the trimul takes the row-blocked tail (`rows_tail`, tenstorrent.py:7498 -> `_tail_rows`), which recomputes both norms per 128-row block and makes no fused-tail call; `fused_tail`'s one call site (tenstorrent.py:7546) is on the whole-tensor branch. Path-level, set by the DRAM ceiling. Below 1088 it is offered and declines every call on k_tiles=12, so it serves opendde at no size"
               },
               "QKV_MM_CONFIG": {
                 "resolved": "True",
-                "served": 107088,
+                "served": 107616,
                 "declined": 27360,
-                "frac": 0.7965012495537308,
+                "frac": 0.7972972972972973,
                 "how": "wrap",
                 "rejects": {
                   "no_mm_block:(12,1)": 27360
@@ -6740,30 +6727,30 @@
               },
               "REBLOCK_PERMUTE_BACK": {
                 "resolved": "True",
-                "served": 12758,
+                "served": 12839,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "REBLOCK_PERMUTE_GATED": {
                 "resolved": "True",
-                "served": 30512,
+                "served": 25979,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats"
               },
               "TRIMUL_MASK_AFTER_MOVE": {
                 "resolved": "True",
-                "served": 30512,
+                "served": 25979,
                 "declined": 0,
                 "frac": 1.0,
                 "how": "stats-shared"
               },
               "TRIATT_PERSISTENT_MASK": {
                 "resolved": "True",
-                "served": 27288,
+                "served": 27328,
                 "declined": 118,
-                "frac": 0.9956943734948551,
+                "frac": 0.9957006485462363,
                 "how": "stats",
                 "rejects": {
                   "l1_budget": 2,
@@ -6772,16 +6759,16 @@
               },
               "SDPA_WIDE_K": {
                 "resolved": "True",
-                "served": 27288,
+                "served": 27328,
                 "declined": 112,
-                "frac": 0.9959124087591241,
+                "frac": 0.9959183673469387,
                 "how": "stats"
               },
               "SDPA_FUSED_LARGE_S": {
                 "resolved": "True",
-                "served": 27288,
+                "served": 27328,
                 "declined": 112,
-                "frac": 0.9959124087591241,
+                "frac": 0.9959183673469387,
                 "how": "stats"
               },
               "SDPA_FUSED_PADDED": {
@@ -6917,41 +6904,41 @@
           },
           "runtime_reps_s": {
             "256": [
-              27.9,
-              27.8,
-              28.2,
-              28.6,
-              28.5
+              30.5,
+              31.5,
+              31.6,
+              31.0,
+              31.1
             ],
             "512": [
-              71.8,
-              72.9,
-              72.1,
-              73.4,
-              72.7
+              74.8,
+              74.6,
+              74.2,
+              74.5,
+              74.7
             ],
             "640": [
-              109.6
+              120.4
             ],
             "768": [
-              185.7
+              193.2
             ],
             "896": [
-              239.1
+              252.7
             ],
             "1024": [
-              382.5
+              352.6
             ],
             "1280": [
-              1144.8
+              748.8
             ],
             "1536": [
-              1906.0
+              2975.0
             ]
           },
           "aiclk": {
             "256": {
-              "card": "5",
+              "card": "8",
               "min": 500,
               "max": 1000,
               "rep_median": [
@@ -6959,133 +6946,133 @@
                 1000,
                 1000,
                 1000,
-                1000
-              ],
-              "n": 47
-            },
-            "512": {
-              "card": "5",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                1000,
-                1000,
-                1000,
-                1000,
-                1000
-              ],
-              "n": 86
-            },
-            "640": {
-              "card": "5",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                1000
-              ],
-              "n": 25
-            },
-            "768": {
-              "card": "5",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
-                1000
-              ],
-              "n": 40
-            },
-            "896": {
-              "card": "5",
-              "min": 500,
-              "max": 1000,
-              "rep_median": [
                 1000
               ],
               "n": 51
             },
-            "1024": {
-              "card": "5",
+            "512": {
+              "card": "8",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000,
+                1000,
+                1000,
+                1000,
+                1000
+              ],
+              "n": 96
+            },
+            "640": {
+              "card": "8",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 79
+              "n": 27
+            },
+            "768": {
+              "card": "8",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 42
+            },
+            "896": {
+              "card": "8",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 54
+            },
+            "1024": {
+              "card": "8",
+              "min": 500,
+              "max": 1000,
+              "rep_median": [
+                1000
+              ],
+              "n": 74
             },
             "1280": {
-              "card": "5",
+              "card": "8",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 233
+              "n": 153
             },
             "1536": {
-              "card": "5",
+              "card": "8",
               "min": 500,
               "max": 1000,
               "rep_median": [
                 1000
               ],
-              "n": 382
+              "n": 595
             }
           },
           "load": {
             "256": {
-              "max": 0.3,
+              "max": 0.69,
               "rep_median": [
-                0.27,
-                0.29,
-                0.29,
-                0.27,
-                0.25
+                0.66,
+                0.65,
+                0.64,
+                0.65,
+                0.66
               ]
             },
             "512": {
-              "max": 0.52,
+              "max": 0.68,
               "rep_median": [
-                0.41,
-                0.21,
-                0.11,
-                0.08,
-                0.06
+                0.66,
+                0.62,
+                0.59,
+                0.6,
+                0.61
               ]
             },
             "640": {
-              "max": 0.06,
+              "max": 0.63,
               "rep_median": [
-                0.05
+                0.61
               ]
             },
             "768": {
-              "max": 0.22,
+              "max": 0.63,
               "rep_median": [
-                0.1
+                0.61
               ]
             },
             "896": {
-              "max": 0.23,
+              "max": 0.63,
               "rep_median": [
-                0.21
+                0.61
               ]
             },
             "1024": {
-              "max": 0.68,
+              "max": 0.63,
               "rep_median": [
-                0.28
+                0.6
               ]
             },
             "1280": {
-              "max": 0.44,
+              "max": 0.74,
               "rep_median": [
-                0.19
+                0.63
               ]
             },
             "1536": {
-              "max": 1.34,
+              "max": 0.83,
               "rep_median": [
-                0.12
+                0.66
               ]
             }
           },
@@ -7094,48 +7081,48 @@
               "file": "cdk2x2_256_sample_0.cif",
               "steps": 6,
               "n_ca": 256,
-              "clash_frac": 0.0,
+              "clash_frac": 0.0078,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 131.4975,
-              "radius_of_gyration_A": 113.279,
-              "plddt_mean": 0.596849,
+              "ca_ca_median_A": 132.58,
+              "radius_of_gyration_A": 113.247,
+              "plddt_mean": 0.589065,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 131.498 A outside [3.6, 4.0]",
+                "median CA-CA 132.580 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 113.3 A outside [9.0, 45.2]"
+                "radius of gyration 113.2 A outside [9.0, 45.2]"
               ]
             },
             "512": {
               "file": "cdk2x2_512_sample_0.cif",
               "steps": 6,
               "n_ca": 512,
-              "clash_frac": 0.0195,
+              "clash_frac": 0.0117,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 138.1396,
-              "radius_of_gyration_A": 112.918,
-              "plddt_mean": 0.601835,
+              "ca_ca_median_A": 136.4512,
+              "radius_of_gyration_A": 112.731,
+              "plddt_mean": 0.575154,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 138.140 A outside [3.6, 4.0]",
+                "median CA-CA 136.451 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 112.9 A outside [11.8, 58.9]"
+                "radius of gyration 112.7 A outside [11.8, 58.9]"
               ]
             },
             "640": {
               "file": "cdk2x2_640_sample_0.cif",
               "steps": 6,
               "n_ca": 640,
-              "clash_frac": 0.0063,
+              "clash_frac": 0.0031,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 148.9204,
-              "radius_of_gyration_A": 116.528,
-              "plddt_mean": 0.605971,
+              "ca_ca_median_A": 148.8624,
+              "radius_of_gyration_A": 116.154,
+              "plddt_mean": 0.567767,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 148.920 A outside [3.6, 4.0]",
+                "median CA-CA 148.862 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 116.5 A outside [12.8, 64.1]"
+                "radius of gyration 116.2 A outside [12.8, 64.1]"
               ]
             },
             "768": {
@@ -7144,107 +7131,106 @@
               "n_ca": 768,
               "clash_frac": 0.013,
               "chain_break_frac": 0.9987,
-              "ca_ca_median_A": 144.8727,
-              "radius_of_gyration_A": 113.356,
-              "plddt_mean": 0.585558,
+              "ca_ca_median_A": 144.6295,
+              "radius_of_gyration_A": 113.155,
+              "plddt_mean": 0.556432,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 144.873 A outside [3.6, 4.0]",
+                "median CA-CA 144.629 A outside [3.6, 4.0]",
                 "99.9% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 113.4 A outside [13.7, 68.7]"
+                "radius of gyration 113.2 A outside [13.7, 68.7]"
               ]
             },
             "896": {
               "file": "cdk2x2_896_sample_0.cif",
               "steps": 6,
               "n_ca": 896,
-              "clash_frac": 0.0179,
+              "clash_frac": 0.0089,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 138.1106,
-              "radius_of_gyration_A": 111.38,
-              "plddt_mean": 0.584979,
+              "ca_ca_median_A": 137.9838,
+              "radius_of_gyration_A": 111.686,
+              "plddt_mean": 0.562181,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 138.111 A outside [3.6, 4.0]",
+                "median CA-CA 137.984 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 111.4 A outside [14.6, 72.8]"
+                "radius of gyration 111.7 A outside [14.6, 72.8]"
               ]
             },
             "1024": {
               "file": "cdk2x2_1024_sample_0.cif",
               "steps": 6,
               "n_ca": 1024,
-              "clash_frac": 0.0078,
+              "clash_frac": 0.0186,
               "chain_break_frac": 1.0,
-              "ca_ca_median_A": 135.0231,
-              "radius_of_gyration_A": 114.01,
-              "plddt_mean": 0.587652,
+              "ca_ca_median_A": 134.7646,
+              "radius_of_gyration_A": 114.209,
+              "plddt_mean": 0.562028,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 135.023 A outside [3.6, 4.0]",
+                "median CA-CA 134.765 A outside [3.6, 4.0]",
                 "100.0% of consecutive CA pairs exceed 5.0 A",
-                "radius of gyration 114.0 A outside [15.3, 76.6]"
+                "radius of gyration 114.2 A outside [15.3, 76.6]"
               ]
             },
             "1280": {
               "file": "cdk2x2_1280_sample_0.cif",
               "steps": 6,
               "n_ca": 1280,
-              "clash_frac": 0.0234,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 136.7592,
-              "radius_of_gyration_A": 111.387,
-              "plddt_mean": 0.578253,
+              "clash_frac": 0.0203,
+              "chain_break_frac": 0.9992,
+              "ca_ca_median_A": 136.6923,
+              "radius_of_gyration_A": 112.293,
+              "plddt_mean": 0.58267,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 136.759 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
-                "2.3% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 111.4 A outside [16.7, 83.4]"
+                "median CA-CA 136.692 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
+                "2.0% of CA atoms sit under 3.5 A from a non-bonded CA",
+                "radius of gyration 112.3 A outside [16.7, 83.4]"
               ]
             },
             "1536": {
               "file": "cdk2x2_1536_sample_0.cif",
               "steps": 6,
               "n_ca": 1536,
-              "clash_frac": 0.0299,
-              "chain_break_frac": 1.0,
-              "ca_ca_median_A": 141.1755,
-              "radius_of_gyration_A": 112.687,
-              "plddt_mean": 0.581179,
+              "clash_frac": 0.0182,
+              "chain_break_frac": 0.9993,
+              "ca_ca_median_A": 142.3426,
+              "radius_of_gyration_A": 113.499,
+              "plddt_mean": 0.565282,
               "geometry_ok": false,
               "geometry_fail": [
-                "median CA-CA 141.176 A outside [3.6, 4.0]",
-                "100.0% of consecutive CA pairs exceed 5.0 A",
-                "3.0% of CA atoms sit under 3.5 A from a non-bonded CA",
-                "radius of gyration 112.7 A outside [17.9, 89.4]"
+                "median CA-CA 142.343 A outside [3.6, 4.0]",
+                "99.9% of consecutive CA pairs exceed 5.0 A",
+                "radius of gyration 113.5 A outside [17.9, 89.4]"
               ]
             }
           },
           "reps": 1,
-          "sigma_runtime_512": 0.0088,
+          "sigma_runtime_512": 0.0031,
           "exponents": {
             "256->512": {
-              "k": 1.366,
+              "k": 1.262,
               "tol": 0.5
             },
             "512->768": {
-              "k": 2.313,
+              "k": 2.347,
               "tol": 0.5
             }
           },
           "sigma_runtime": {
-            "256": 0.0125,
-            "512": 0.0088
+            "256": 0.0141,
+            "512": 0.0031
           },
           "exponents_measured": {
-            "256->512": 1.366,
-            "512->640": 1.84,
-            "640->768": 2.892,
-            "768->896": 1.64,
-            "896->1024": 3.519,
-            "1024->1280": 4.913,
-            "1280->1536": 2.796
+            "256->512": 1.262,
+            "512->640": 2.145,
+            "640->768": 2.594,
+            "768->896": 1.742,
+            "896->1024": 2.495,
+            "1024->1280": 3.375,
+            "1280->1536": 7.566
           }
         }
       }
