@@ -376,8 +376,11 @@ def test_run_pass_pair_plan_mlp_act_dict_override(monkeypatch):
         _as=lambda x, dt: x,
     )
     fake_ops = types.SimpleNamespace(taping=lambda: False)
+    import tt_bio.rfd4 as _rfd4_pkg
     monkeypatch.setitem(sys.modules, "tt_bio.rfd4.trunk", fake_trunk_mod)
+    monkeypatch.setattr(_rfd4_pkg, "trunk", fake_trunk_mod, raising=False)
     monkeypatch.setitem(sys.modules, "tt_bio.ops", fake_ops)
+    monkeypatch.setattr(tc, "ttnn", types.SimpleNamespace(deallocate=lambda t: None))
     monkeypatch.setattr(tc, "run_pair_update_plan", fake_run_pu)
 
     pu0 = SimpleNamespace(tr_hidden_dtype="bfp8")

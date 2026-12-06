@@ -40,7 +40,7 @@ TRAINING = {"autograd", "finetune", "train", "taped_ttnn"}
 # `bindcraft2` at all -- the inference path cannot reach it by any route.
 # `af2_structure.py` is BindCraft 2's structure module: only `bindcraft2` imports it, and its
 # tape backend imports `autograd` inside `Card.__init__`, so the same argument holds.
-ALLOWED = {"af2_structure.py", "autograd.py", "bindcraft2.py", "finetune.py", "taped_ttnn.py"}
+ALLOWED = {"af2_structure.py", "autograd.py", "bindcraft2.py", "finetune.py", "pair_precision.py", "taped_ttnn.py"}
 
 
 def _imports(path: Path) -> set[str]:

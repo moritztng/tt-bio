@@ -126,7 +126,9 @@ def test_the_registry_holds_exactly_the_kernels_that_declare_an_entry():
     and reads in an A/B as a lever that measured nothing."""
     assert set(TT.KERNELS) == {"reblock_permute", "reblock_permute_back", "tri_att_sdpa_hifi",
                                "rne_add", "rne_add_masked", "reblock_permute_gated", "pair_transpose",
-                               "triatt_qkv_heads", "pair_relu", "col_mix"}
+                               "triatt_qkv_heads", "pair_relu", "col_mix", "rms_adaln",
+                               "trimul_back_ln", "trimul_gated_move", "trimul_in_proj_gout",
+                               "trimul_in_proj_gout_pg", "trimul_move_back", "trimul_out_gate"}
 
 
 def test_the_wide_adds_vjp_is_the_cotangent_to_both_operands(monkeypatch, taping):
@@ -246,6 +248,7 @@ def test_the_gated_moves_vjp_lands_both_gradients_on_their_own_slices(monkeypatc
     monkeypatch.setattr(ag, "_tape", lambda out, parents, make, **kw: (out, parents, make(), kw))
     monkeypatch.setattr(TT, "_wrap", lambda t: t)
     monkeypatch.setattr(R, "GATED_BW_FUSED", fused)
+    monkeypatch.setattr(R, "GATED_GRAD_PACKED", False)
     monkeypatch.setattr(R, "eligible_gated_bw", lambda g, x: True)
     monkeypatch.setattr(R, "reblock_permute_gated_bw", lambda g, x, po, go: ("dp*", "dg*"))
     # The composed arm on stock verbs, recorded rather than run.

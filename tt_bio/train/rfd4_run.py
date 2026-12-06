@@ -2516,7 +2516,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
 
                 can_bg_raw = (spmd_prefetcher is not None and use_dev_ae)
                 use_partial_bg = bool(
-                    can_bg_raw and a.k == 1 and os.environ.get("TT_BIO_PARTIAL_BG", "0") == "1"
+                    can_bg_raw and a.k == 1 and env_flag("TT_BIO_PARTIAL_BG", False)
                 )
                 _raw_lock = getattr(live_bridge, "_raw_lock", None)
                 if _raw_lock is None:

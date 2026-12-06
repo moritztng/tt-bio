@@ -475,7 +475,9 @@ class FrozenAEEncoder:
         try:
             import sys
             if "ttnn" in sys.modules:
-                from tt_bio import tenstorrent as T
+                T = sys.modules.get("tt_bio.tenstorrent")
+                if T is None:
+                    from tt_bio import tenstorrent as T
                 dev = getattr(T, "_device", None)
                 return "device" if dev is not None else "torch"
         except Exception:

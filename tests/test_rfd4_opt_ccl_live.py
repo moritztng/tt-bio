@@ -158,6 +158,10 @@ def _open_tt_device():
         pytest.skip("ttnn unavailable")
     if not os.path.exists("/dev/tenstorrent/0"):
         pytest.skip("no /dev/tenstorrent/0 device")
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     return ttnn, ttnn.open_device(device_id=0)
 
 
@@ -180,7 +184,8 @@ def test_device_tree_reduce_dim1_bit_exact(n_slices: int):
         ttnn.deallocate(x_tt)
         ttnn.deallocate(y_tt)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)
 
 
 def test_device_tile_pack_unpack_roundtrip_bit_exact():
@@ -240,4 +245,5 @@ def test_device_tile_pack_unpack_roundtrip_bit_exact():
             ttnn.deallocate(s)
         ttnn.deallocate(packed)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)

@@ -174,9 +174,14 @@ def tt_dev():
         pytest.skip("no /dev/tenstorrent device")
     import ttnn
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     yield dev
-    ttnn.close_device(dev)
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod._close_device_locked(dev)
 
 
 def _to_tt(t: torch.Tensor, dtype, dev):

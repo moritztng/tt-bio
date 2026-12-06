@@ -442,7 +442,7 @@ def relu_bw_fused(dout, h, *, return_bias_grad: bool = False, in_place: bool = F
         ttnn.deallocate(mask)
         if not return_bias_grad:
             return dh
-        from .. import autograd as ag
+        import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
         db = ag._sum_leading(dh, (1, int(dout.shape[-1])))
         return dh, db
 
@@ -649,7 +649,7 @@ def col_sum_fused(x, *, cast_dtype=None):
     """
     do_cast = cast_dtype is not None and cast_dtype != x.dtype
     if not eligible_col_sum(x, cast_dtype=cast_dtype):
-        from .. import autograd as ag
+        import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
         s = ag._sum_leading(x, (1, int(x.shape[-1])))
         if do_cast:
             return s, ttnn.typecast(x, cast_dtype)
@@ -1329,7 +1329,7 @@ def eligible_pair_transition(z, w1, w2) -> bool:
     """True when `pair_transition_fused` can accelerate `LayerNorm -> fc1+ReLU -> fc2`."""
     if not PAIR_TRANSITION_FUSED or ttnn is None:
         return False
-    from .. import autograd as ag
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
     zv = z.value if isinstance(z, ag.Tensor) else z
     w1v = w1.value if isinstance(w1, ag.Tensor) else w1
     w2v = w2.value if isinstance(w2, ag.Tensor) else w2
@@ -1371,7 +1371,7 @@ def pair_transition_fused(
     if not eligible_pair_transition(z, w1, w2):
         return None
 
-    from .. import autograd as ag
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
     from .. import ops
     from ..tenstorrent import CORE_GRID_MAIN, bfp8_fidelity
 

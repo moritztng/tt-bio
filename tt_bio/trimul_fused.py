@@ -1378,8 +1378,10 @@ def trimul_back_ln_bw(dy, x, gamma, eps: float = 1e-5, do_weights: bool = True):
         if do_weights
         else None
     )
+    g = device.compute_with_storage_grid_size()
+    is_bh = (g.x > 8 or g.y > 8)
     scaler, _, _, eps_bits = _ln_scaler_bits(C, eps)
-    stage_slots = 2 if (C * 1024 * 2 <= 512 * 1024 and Ct <= 8) else 1
+    stage_slots = 2 if (C * 1024 * 2 <= 512 * 1024 and Ct <= (8 if is_bh else 4)) else 1
     reader_ct = [Nt, Ct, scaler, eps_bits, stage_slots]
     for t in (x, dy, gamma):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
@@ -1387,7 +1389,6 @@ def trimul_back_ln_bw(dy, x, gamma, eps: float = 1e-5, do_weights: bool = True):
     writer_ct.extend(ttnn.TensorAccessorArgs(out).get_compile_time_args())
     writer_ct.extend(ttnn.TensorAccessorArgs(dg if do_weights else out).get_compile_time_args())
     writer_ct.extend(ttnn.TensorAccessorArgs(db if do_weights else out).get_compile_time_args())
-    g = device.compute_with_storage_grid_size()
     key = (_dev_key(device), B, C, N, float(eps), bool(do_weights), g.x, g.y, tuple(reader_ct), tuple(writer_ct))
     entry = _CACHE_BACK_LN_BW.get(key)
     if entry is None:

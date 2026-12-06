@@ -96,7 +96,7 @@ def test_pair_transition_mm_config_and_eligibility(monkeypatch):
     x = _FakeTensor((4, 256, 256, 384))
     w1 = _FakeTensor((384, 768))
     w2 = _FakeTensor((768, 384))
-    cfg1 = pt._mm_config(x, w1)
+    cfg1 = pt._mm_config(x, w1, has_act=True)
     assert cfg1 is not None
     assert (cfg1.M_block_size, cfg1.K_block_size, cfg1.N_block_size) == pt._BLOCK_BF16[(12, 24)][:3]
     assert pt.eligible(x, w1, w2) is True

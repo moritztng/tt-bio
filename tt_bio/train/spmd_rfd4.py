@@ -2796,3 +2796,8 @@ class SPMDZero1Step:
                 if v is not None and v.is_allocated():
                     ttnn.deallocate(v)
             d.clear()
+        for bk in (*getattr(self.base_opt, "_muon_buckets", ()), *getattr(self.base_opt, "_adam_buckets", ())):
+            ema_b = getattr(bk, "ema_b", None)
+            if ema_b is not None and ema_b.is_allocated():
+                ttnn.deallocate(ema_b)
+                bk.ema_b = None

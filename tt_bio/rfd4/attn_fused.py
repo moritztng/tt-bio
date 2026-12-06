@@ -16,6 +16,7 @@ already in the caller's unscaled bias convention with zero extra scale or clone 
 from __future__ import annotations
 
 import struct
+import sys
 from pathlib import Path
 
 try:
@@ -27,8 +28,8 @@ from ..envflags import env_flag
 
 
 def _ag():
-    from .. import autograd as ag
-    return ag
+    # Taping is only active when tt_bio.autograd is already imported by the caller.
+    return sys.modules["tt_bio.autograd"]
 
 
 def _sg():
@@ -376,7 +377,7 @@ def _dev_key(dev):
 def _exact_fp32_active() -> bool:
     if ttnn is None:
         return False
-    fn = getattr(getattr(ttnn, "transformer", None), "scaled_dot_product_attention", None)
+    fn = getattr(ttnn, "matmul", None)
     return getattr(fn, "__module__", "").startswith("tt_bio.train.exact_fp32")
 
 

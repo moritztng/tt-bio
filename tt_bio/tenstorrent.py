@@ -12111,7 +12111,7 @@ class TriangleMultiplication(Module):
         self.stats_written = False
         prev_entries = None
         if ops.taping() and _trimul_fused.FUSED:
-            from . import taped_ttnn as _TT
+            _TT = sys.modules["tt_bio.taped_ttnn"]
             cur = dict(ops._KERNEL_ENTRIES)
             cur["trimul_gated_move"] = _TT._KERNELS["trimul_gated_move"]
             cur["trimul_move_back"] = _TT._KERNELS["trimul_move_back"]

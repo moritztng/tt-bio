@@ -223,9 +223,13 @@ class _FakeMeshTensor:
     def __init__(self, buf: _FakeBuf, shape: tuple[int, ...], device):
         self._buf = buf
         self.shape = tuple(int(d) for d in shape)
+        self.padded_shape = self.shape
         self._device = device
         self.dtype = "float32"
         self.layout = "TILE"
+
+    def memory_config(self):
+        return "dram"
 
     def device(self):
         return self._device
@@ -413,16 +417,29 @@ def _make_mock_ttnn():
 
     builtins_slice = slice
 
-    def add(a, b):
+    def add(a, b, output_tensor=None):
         sa, sb = _check(a), _check(b)
-        return a.device().make_tensor([x + y for x, y in zip(sa, sb)])
+        shards = [x + y for x, y in zip(sa, sb)]
+        if output_tensor is not None:
+            _check(output_tensor)
+            for dst, src in zip(output_tensor._buf.shards, shards):
+                dst.copy_(src)
+            return output_tensor
+        return a.device().make_tensor(shards)
 
-    def multiply(a, b):
+    def multiply(a, b, output_tensor=None):
         sa = _check(a)
         if isinstance(b, (int, float)):
-            return a.device().make_tensor([x * float(b) for x in sa])
-        sb = _check(b)
-        return a.device().make_tensor([x * y for x, y in zip(sa, sb)])
+            shards = [x * float(b) for x in sa]
+        else:
+            sb = _check(b)
+            shards = [x * y for x, y in zip(sa, sb)]
+        if output_tensor is not None:
+            _check(output_tensor)
+            for dst, src in zip(output_tensor._buf.shards, shards):
+                dst.copy_(src)
+            return output_tensor
+        return a.device().make_tensor(shards)
 
     def all_to_all_async_generic(t, *, in_dim, out_dim, cluster_axis, topology, num_links):
         assert in_dim == 1 and out_dim == 2

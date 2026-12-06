@@ -156,6 +156,10 @@ def test_device_relu_bw_fused_parity():
     import torch
     import ttnn
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         torch.manual_seed(42)
@@ -209,7 +213,8 @@ def test_device_relu_bw_fused_parity():
             for t in (d_tt2, h_b8, dh_b8, db_b8):
                 ttnn.deallocate(t)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)
 
 
 @pytest.mark.skipif(
@@ -220,6 +225,10 @@ def test_device_ln_res_fwd_and_bw_parity():
     import torch
     import ttnn
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         torch.manual_seed(7)
@@ -290,7 +299,8 @@ def test_device_ln_res_fwd_and_bw_parity():
             for t in (z_tt, u_tt, g_zn_tt, g_res_tt, w_tt, b_tt, dz_tt, dg_tt, db_tt):
                 ttnn.deallocate(t)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)
 
 
 @pytest.mark.skipif(
@@ -302,6 +312,10 @@ def test_device_pair_transition_fused_taped_parity():
     import ttnn
     import tt_bio.autograd as A
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         ckc = ttnn.init_device_compute_kernel_config(
@@ -372,7 +386,8 @@ def test_device_pair_transition_fused_taped_parity():
             ):
                 assert not torch.isnan(ttnn.to_torch(t_check)).any()
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)
 
 
 @pytest.mark.skipif(
@@ -383,6 +398,10 @@ def test_device_zero_dram_leak():
     import torch
     import ttnn
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         z = ttnn.from_torch(torch.randn(2, 64, 64, 128, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev)
@@ -413,4 +432,5 @@ def test_device_zero_dram_leak():
         for t in (z, res, g, w, b, dout, h):
             ttnn.deallocate(t)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)

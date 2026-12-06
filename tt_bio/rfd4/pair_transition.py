@@ -12,12 +12,18 @@ Avoids three bottlenecks in the composed `PairUpdate._transition` path at `micro
 """
 from __future__ import annotations
 
+import contextlib
+import sys
+
 import ttnn
 
-from .. import autograd as ag
 from .. import ops
 from ..envflags import env_flag
 from ..tenstorrent import COMPUTE_GRID_MAIN, CORE_GRID_MAIN, _mm_core_coord, bfp8_fidelity
+
+
+def _ag():
+    return sys.modules.get("tt_bio.autograd")
 
 #: Enable fast `minimal_matmul` PairTransition (default ON for eligible pair shapes).
 PAIR_TRANSITION_FAST = env_flag("TT_BIO_PAIR_TRANSITION_FAST", True)
@@ -156,9 +162,11 @@ def eligible(z, w1, w2) -> bool:
     """True when `pair_transition` can accelerate `LayerNorm -> fc1+ReLU -> fc2`."""
     if not PAIR_TRANSITION_FAST:
         return False
-    zv = z.value if isinstance(z, ag.Tensor) else z
-    w1v = w1.value if isinstance(w1, ag.Tensor) else w1
-    w2v = w2.value if isinstance(w2, ag.Tensor) else w2
+    ag = _ag()
+    _val = (lambda t: t.value if isinstance(t, ag.Tensor) else t) if ag is not None else (lambda t: t)
+    zv = _val(z)
+    w1v = _val(w1)
+    w2v = _val(w2)
     if _mm_config(zv, w1v) is None:
         return False
     # Verify fc2 shape (H, C) is also in the swept table.
@@ -192,17 +200,19 @@ def pair_transition(
     if not eligible(z, w1, w2):
         return None
 
-    zv = z.value if isinstance(z, ag.Tensor) else z
-    ln_wv = ln_w.value if isinstance(ln_w, ag.Tensor) else ln_w
-    ln_bv = ln_b.value if isinstance(ln_b, ag.Tensor) else ln_b
-    w1v = w1.value if isinstance(w1, ag.Tensor) else w1
-    b1v = b1.value if isinstance(b1, ag.Tensor) else b1
-    w2v = w2.value if isinstance(w2, ag.Tensor) else w2
-    b2v = b2.value if isinstance(b2, ag.Tensor) else b2
+    ag = _ag()
+    _val = (lambda t: t.value if isinstance(t, ag.Tensor) else t) if ag is not None else (lambda t: t)
+    zv = _val(z)
+    ln_wv = _val(ln_w)
+    ln_bv = _val(ln_b)
+    w1v = _val(w1)
+    b1v = _val(b1)
+    w2v = _val(w2)
+    b2v = _val(b2)
 
     w1_ckc = bfp8_fidelity(mm_ckc, zv, w1v)
 
-    taped = ops.taping() and ag.is_grad_enabled()
+    taped = ag is not None and ops.taping() and ag.is_grad_enabled()
     if taped:
         z_t = ag._wrap(z)
         ln_wt, ln_bt = ag._wrap(ln_w), ag._wrap(ln_b)
@@ -212,7 +222,7 @@ def pair_transition(
         if not any(t.requires_grad for t in parents):
             taped = False
 
-    with ag._no_param_scan():
+    with (ag._no_param_scan() if ag is not None else contextlib.nullcontext()):
         zn = ttnn.layer_norm(
             zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc,
         )
@@ -229,7 +239,7 @@ def pair_transition(
             ttnn.deallocate(h)
 
     if not taped:
-        return ag.Tensor(out_v) if isinstance(z, ag.Tensor) else out_v
+        return ag.Tensor(out_v) if (ag is not None and isinstance(z, ag.Tensor)) else out_v
 
     bwcfg1 = ag.bw_matmul_config(zn, w1v)
     bwcfg2 = ag.bw_matmul_config(h, w2v)

@@ -245,6 +245,8 @@ def _build(x, g, gamma, out, eps, device, w_outs=None, *, center: bool = True, d
     if do_w:
         modes = [ttnn.UnpackToDestMode.Default] * 64
         modes[CB_ACC_GN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if do_b:
+            modes[CB_ACC_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
         if in_red and exact_red:
             modes[CB_RED_GN] = ttnn.UnpackToDestMode.UnpackToDestFp32
             if do_b:

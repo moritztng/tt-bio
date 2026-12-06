@@ -336,11 +336,16 @@ if pytest is not None:
     def test_device_parity_and_zero_dram_leak() -> None:
         import ttnn
 
+        from tt_bio.main import ensure_p300_mesh_descriptor
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod.cleanup()
+        ensure_p300_mesh_descriptor()
         dev = ttnn.open_device(device_id=0)
         try:
             _run_device_suite(dev)
         finally:
-            ttnn.close_device(dev)
+            from tt_bio import tenstorrent as _tt_mod
+            _tt_mod._close_device_locked(dev)
 
 
 if __name__ == "__main__":
@@ -354,9 +359,14 @@ if __name__ == "__main__":
 
     import ttnn
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         _run_device_suite(dev)
         print("Device parity + 15-iter 0 B/bank DRAM leak suite: PASS", flush=True)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)

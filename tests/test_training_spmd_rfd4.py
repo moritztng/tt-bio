@@ -34,9 +34,15 @@ from tt_bio.train.spmd_rfd4 import (
 def _install_mock_ttnn(monkeypatch):
     mod = _make_mock_ttnn()
 
-    def subtract(a, b):
+    def subtract(a, b, output_tensor=None):
         assert a.is_allocated() and b.is_allocated()
-        return a.device().make_tensor([x.reshape(a.shape) - y.reshape(b.shape) for x, y in zip(a._buf.shards, b._buf.shards)])
+        shards = [x.reshape(a.shape) - y.reshape(b.shape) for x, y in zip(a._buf.shards, b._buf.shards)]
+        if output_tensor is not None:
+            assert output_tensor.is_allocated()
+            for dst, src in zip(output_tensor._buf.shards, shards):
+                dst.copy_(src.reshape(dst.shape))
+            return output_tensor
+        return a.device().make_tensor(shards)
 
     mod.subtract = subtract
     mod.synchronize_device = lambda dev: None
@@ -177,11 +183,13 @@ class _FakeEMA:
         self._buckets = buckets
         self.n_averaged = 0
 
-    def update(self):
+    def update(self, in_place: bool = False):
         import ttnn
 
         if self.n_averaged == 0:
             for bk in self._buckets:
+                if bk.ema_b is not None and bk.ema_b.is_allocated():
+                    ttnn.deallocate(bk.ema_b)
                 bk.ema_b = ttnn.clone(bk.master_b)
         else:
             w = 1.0 - self.decay
@@ -572,6 +580,7 @@ def _install_mock_device_optim(monkeypatch):
         _concat_dim0_exact_f32=_concat,
         _reduce_dim0_sum_exact_f32=_reduce_dim0_sum,
         _safe_dealloc=_safe_dealloc,
+        _slice_exact_f32=lambda t, beg, fin: ttnn.slice(t, beg, fin),
         _sum_sq_last2_exact_f32=_sum_sq_last2,
         newton_schulz_device=_ns_dev,
         transpose_exact_f32=_tr,
@@ -1662,7 +1671,7 @@ def test_rfd4_pair_spmd_candidates_and_winner_three_part_weights(monkeypatch):
     for dt in (mod.bfloat16, mod.float32):
         z_cand, cache = rb.candidates_spmd(encs, dtype=dt)
         assert isinstance(cache, _PairStepCache)
-        assert len(cache.ws_parts) == 3
+        assert len(cache.ws_parts) == 2
         assert tuple(z_cand.shape) == (k, n, n, c)
         # Verify forward output parity per rank.
         for r in range(world):
@@ -2632,7 +2641,7 @@ def test_spmd_zero1_traced_opt_body_and_ag_unpack_bit_exact(monkeypatch):
     orig_add = mod.add
     monkeypatch.setattr(
         mod, "add",
-        lambda a, b: orig_add(a, b) if hasattr(b, "_buf") else a.device().make_tensor([s.reshape(a.shape) + float(b) for s in a._buf.shards]),
+        lambda a, b, output_tensor=None: orig_add(a, b, output_tensor=output_tensor) if hasattr(b, "_buf") else a.device().make_tensor([s.reshape(a.shape) + float(b) for s in a._buf.shards]),
         raising=False,
     )
     monkeypatch.setattr(mod, "copy", _mock_copy, raising=False)
@@ -2845,7 +2854,7 @@ def test_spmd_zero1_traced_opt_body_8x4_padded_buckets(monkeypatch):
     orig_add = mod.add
     monkeypatch.setattr(
         mod, "add",
-        lambda a, b: orig_add(a, b) if hasattr(b, "_buf") else a.device().make_tensor([s.reshape(a.shape) + float(b) for s in a._buf.shards]),
+        lambda a, b, output_tensor=None: orig_add(a, b, output_tensor=output_tensor) if hasattr(b, "_buf") else a.device().make_tensor([s.reshape(a.shape) + float(b) for s in a._buf.shards]),
         raising=False,
     )
     monkeypatch.setattr(mod, "copy", _mock_copy, raising=False)

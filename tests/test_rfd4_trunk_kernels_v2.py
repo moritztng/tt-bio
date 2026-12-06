@@ -566,6 +566,10 @@ def test_device_all_five_v2_families_parity_and_zero_leak():
         pytest.skip("Set TT_BIO_TEST_DEVICE=1 on a Tenstorrent host to run device parity & leak checks")
     import ttnn
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         _run_device_rms_adaln(dev)
@@ -575,7 +579,8 @@ def test_device_all_five_v2_families_parity_and_zero_leak():
         _run_device_rope_qkv(dev)
         _run_device_zero_dram_leak(dev, iters=15)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)
 
 
 if __name__ == "__main__":
@@ -585,6 +590,10 @@ if __name__ == "__main__":
     print("CPU contract tests PASSED", flush=True)
     import ttnn
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     try:
         _run_device_rms_adaln(dev)
@@ -600,5 +609,6 @@ if __name__ == "__main__":
         _run_device_zero_dram_leak(dev, iters=15)
         print("6/6 steady-state 15-iter 0 B/bank DRAM leak check PASSED", flush=True)
     finally:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)
     print("ALL V2 TRUNK KERNEL TESTS PASSED", flush=True)

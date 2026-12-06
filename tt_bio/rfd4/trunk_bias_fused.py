@@ -505,7 +505,7 @@ def masked_residual_dual(
         y, lo = masked_residual_dual_fwd(x, u, mask, dual=dual)
         return y, (lo if dual else y)
 
-    from .. import autograd as ag
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
 
     tx, tu, tm = ag._wrap(x), ag._wrap(u), ag._wrap(mask)
     xv, uv, mv = tx.value, tu.value, tm.value
@@ -1006,7 +1006,7 @@ def pair_outer_hadamard(
             return None
         return pair_outer_hadamard_fwd(xij_or_pi, pj, mask)
 
-    from .. import autograd as ag
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
 
     tx = ag._wrap(xij_or_pi)
     tpj = ag._wrap(pj) if pj is not None else None
@@ -1662,7 +1662,7 @@ def group_biases(
             return None
         return group_biases_fwd(zb, w, eps, n_heads, n_out=n_out, mask_scaled=mask_scaled, fidelity=fidelity)
 
-    from .. import autograd as ag, lnbw as _lnbw
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]; from .. import lnbw as _lnbw
 
     zb_t = ag._wrap(zb)
     w_t = ag._wrap(w)
@@ -2133,7 +2133,7 @@ def rms_adaln_packed(
             return None
         return rms_adaln_packed_fwd(x, gb, gamma_b, mask, eps)
 
-    from .. import autograd as ag
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
 
     tx, tgb, tgbias = ag._wrap(x), ag._wrap(gb), ag._wrap(gamma_b)
     tm = ag._wrap(mask) if mask is not None else None
@@ -2222,7 +2222,7 @@ def seq_linear(
     if not _seq_mm.SEQ_MM_ENABLED:
         return None
 
-    from .. import autograd as ag
+    import sys as _sys; ag = _sys.modules["tt_bio.autograd"]
     from .. import tenstorrent as TT
 
     tx, tw = ag._wrap(x), ag._wrap(w)

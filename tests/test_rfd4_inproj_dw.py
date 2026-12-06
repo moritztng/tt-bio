@@ -127,17 +127,23 @@ def tt_dev():
     ttnn = pytest.importorskip("ttnn")
     from tt_bio import mm_layout, pair_mm, tenstorrent as TT
 
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     g = dev.compute_with_storage_grid_size()
     TT.COMPUTE_GRID_MAIN = (int(g.x), int(g.y))
     if int(g.x) < 12 or int(g.y) < 10:
-        ttnn.close_device(dev)
+        from tt_bio import tenstorrent as _tt_mod
+        _tt_mod._close_device_locked(dev)
         pytest.skip("Requires Blackhole >= 12x10 grid")
     yield dev
     mm_layout.clear_dw_splitk_cache()
     pair_mm.clear_wres_cache()
     pair_mm.forget()
-    ttnn.close_device(dev)
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod._close_device_locked(dev)
 
 
 def _cos_rel(got, ref) -> tuple[float, float]:

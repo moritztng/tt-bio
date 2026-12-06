@@ -1287,14 +1287,15 @@ class ResidentPairBuilder:
     def _get_lnw_tt(self, lnw: torch.Tensor):
         """Return cached replicated ``[1, 1, 1, c]`` fp32 TILE ``ln_out.weight`` on card."""
         key = (int(lnw.data_ptr()), int(lnw._version))
+        lnw_tt = getattr(self, "_lnw_cache_tt", None)
         if (
-            self._lnw_cache_key == key
-            and self._lnw_cache_tt is not None
-            and self._lnw_cache_tt.is_allocated()
+            getattr(self, "_lnw_cache_key", None) == key
+            and lnw_tt is not None
+            and lnw_tt.is_allocated()
         ):
-            return self._lnw_cache_tt
-        if self._lnw_cache_tt is not None and self._lnw_cache_tt.is_allocated():
-            ttnn.deallocate(self._lnw_cache_tt)
+            return lnw_tt
+        if lnw_tt is not None and lnw_tt.is_allocated():
+            ttnn.deallocate(lnw_tt)
         t = ttnn.from_torch(
             lnw.detach().float().reshape(1, 1, 1, self.c).contiguous(),
             dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=self.device,
@@ -2685,8 +2686,9 @@ class ResidentPairBuilder:
                 ttnn.deallocate(t)
         self._lnw_cache_tt = None
         self._lnw_cache_key = None
-        if self._w_cache_parts is not None:
-            for grp in self._w_cache_parts:
+        w_parts = getattr(self, "_w_cache_parts", None)
+        if w_parts is not None:
+            for grp in w_parts:
                 if grp is not None:
                     for t in grp:
                         if t is not None and t.is_allocated():

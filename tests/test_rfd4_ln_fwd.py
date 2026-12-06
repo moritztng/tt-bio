@@ -184,11 +184,16 @@ def device():
     if not _RUN_DEVICE:
         pytest.skip("set TT_BIO_TEST_DEVICE=1 to run Blackhole/Wormhole device tests")
     ttnn = LNF.ttnn
+    from tt_bio.main import ensure_p300_mesh_descriptor
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod.cleanup()
+    ensure_p300_mesh_descriptor()
     dev = ttnn.open_device(device_id=0)
     dev.enable_program_cache()
     yield dev
     LNF.clear_cache()
-    ttnn.close_device(dev)
+    from tt_bio import tenstorrent as _tt_mod
+    _tt_mod._close_device_locked(dev)
 
 
 def _to_dev(t, dtype, dev):
