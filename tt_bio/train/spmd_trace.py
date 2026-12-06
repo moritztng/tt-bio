@@ -3334,10 +3334,12 @@ class SPMDMeshTracer:
             return
         chunk = 16 << 20
         if mbs <= 4:
-            # win_pre(has_prev=True) shares s_in/z_in/mk_in/prev_s/prev_z with win_pre(p0)
-            # (reclaiming 52.75 MiB/bank outside the hole), so 160 MiB/bank gives win_pair the
-            # full 2400-2560 MiB/bank hole needed for ref=0 (2368 MiB/bank misses by 16 MiB/bank).
-            reserve_pb, cap_pb = 160 << 20, 2560 << 20
+            # Keep 224 MiB/bank outside the hole so multi-Galaxy xhost buffers (_rem_grad_bufs,
+            # gnorm_only_replay) + both win_pair(has_prev=False/True) captures under Poisson
+            # depth=1..9 always leave >= 48 MiB/bank contiguous free DRAM for dz_c=clone(d_z_in).
+            # With shared-p0 win_pre reclaiming 52.75 MiB/bank, 2607-224=2383 -> 2368 MiB/bank
+            # (hifi4) / 2384 MiB/bank (hifi2) keeps the full Tier-0/Tier-1 TriMul plan.
+            reserve_pb, cap_pb = 224 << 20, 2400 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:

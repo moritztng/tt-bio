@@ -742,3 +742,211 @@ def test_freeze_steady_gc_eliminates_gen2_pause() -> None:
         gc.set_threshold(*orig_thresh)
         del immortal
         gc.collect()
+
+
+# ---------------------------------------------------------------------------
+# 6. Sharded single-buffer rem xhost (RS/AG axis order) + win_pair headroom
+# ---------------------------------------------------------------------------
+
+
+def test_sharded_rem_single_buffer_xhost_rs_ag_axis_parity(monkeypatch) -> None:
+    """Verify sharded nr (RS ax1->ax0, AG ax0->ax1) and rep (AG ax1->ax0) on non-square 4x2 mesh."""
+    from tt_bio.rfd4 import opt_fused
+    from tt_bio.train import spmd_rfd4
+    from tt_bio.train.xhost import AsyncRingReducer
+
+    rm, cm = 4, 2
+    world = rm * cm
+    host_world = 2
+    scale = 1.0 / float(world)
+
+    class _MeshArr:
+        """Fake MeshDevice tensor holding [rm, cm, 1, 1, R, C] per-chip arrays."""
+
+        def __init__(self, data: np.ndarray, layout: str = "TILE") -> None:
+            self.data = np.asarray(data, dtype=np.float32)
+            self.shape = tuple(int(d) for d in self.data.shape[2:])
+            self.padded_shape = self.shape
+            self.layout = layout
+            self._alive = True
+
+        def is_allocated(self) -> bool:
+            return self._alive
+
+        def cpu(self):
+            return self
+
+    class _ShardArr:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = np.asarray(arr, dtype=np.float32)
+            self.shape = tuple(int(d) for d in self._arr.shape)
+            self.padded_shape = self.shape
+
+        def to_torch_with_padded_shape(self) -> torch.Tensor:
+            return torch.from_numpy(self._arr.copy())
+
+    class _FakeTT:
+        float32 = "fp32"
+        TILE_LAYOUT = "TILE"
+        ROW_MAJOR_LAYOUT = "RM"
+        DRAM_MEMORY_CONFIG = "DRAM"
+
+        @staticmethod
+        def Shape(dims):
+            return tuple(int(d) for d in dims)
+
+        @staticmethod
+        def allocate_tensor_on_device(shp, _dtype, layout, _dev, _mc):
+            return _MeshArr(np.zeros((rm, cm) + tuple(shp), dtype=np.float32), layout=layout)
+
+        @staticmethod
+        def to_layout(t, layout):
+            return _MeshArr(t.data.copy(), layout=layout)
+
+        @staticmethod
+        def deallocate(t):
+            t._alive = False
+
+        @staticmethod
+        def get_device_tensors(t):
+            return [_ShardArr(t.data[r, c]) for r in range(rm) for c in range(cm)]
+
+        @staticmethod
+        def to_torch(s):
+            return torch.from_numpy(s._arr.copy())
+
+    def _fake_gather(entries, dst: _MeshArr):
+        # Pack tile-major [rm, cm, total_tiles, 1024] into dst.data
+        flat = dst.data.reshape(rm, cm, -1, 1024)
+        for src, t_off, n_t in entries:
+            if src is None:
+                flat[:, :, t_off:t_off + n_t, :] = 0.0
+            else:
+                flat[:, :, t_off:t_off + n_t, :] = src.data.reshape(rm, cm, n_t, 1024)
+
+    def _fake_scatter(src: _MeshArr, targets):
+        flat = src.data.reshape(rm, cm, -1, 1024)
+        for dst, t_off, n_t in targets:
+            dst.data.reshape(rm, cm, n_t, 1024)[:] = flat[:, :, t_off:t_off + n_t, :]
+
+    def _fake_put_sharded(tensor: torch.Tensor, _dev, **_kw):
+        arr = tensor.detach().to(torch.float32).contiguous().numpy()
+        return _MeshArr(arr.reshape(rm, cm, 1, 1, arr.shape[-2], arr.shape[-1]), layout="TILE")
+
+    monkeypatch.setitem(sys.modules, "ttnn", _FakeTT)
+    monkeypatch.setattr(opt_fused, "tile_pack_unpack_eligible", lambda *_a, **_kw: True)
+    monkeypatch.setattr(opt_fused, "gather_pack_tiles_f32", _fake_gather)
+    monkeypatch.setattr(opt_fused, "scatter_unpack_tiles_f32", _fake_scatter)
+    monkeypatch.setattr(opt_fused, "_tile_count", lambda t: int(np.prod(t.shape)) // 1024)
+    monkeypatch.setattr(spmd_rfd4, "put_sharded", _fake_put_sharded)
+
+    class _Harness(spmd_rfd4.SPMDZero1Step):
+        def __init__(self, m_bks, a_bks, rep_names):
+            self.device = SimpleNamespace(shape=(rm, cm), get_num_devices=lambda: world)
+            self.mshape = (rm, cm)
+            self.world = world
+            self.full_shape = (rm, cm)
+            self.replicated_names = frozenset(rep_names)
+            self.muon_sharder = None
+            self.reducer = SimpleNamespace(scale=scale, num_links=2, force_linear=False)
+            self.base_opt = SimpleNamespace(_muon_buckets=m_bks, _adam_buckets=a_bks)
+            self._rem_grad_bufs = {}
+            self._xh_rem_nr_buf = None
+
+        def _rs_axis_fast(self, cur, axis, n_axis, _ring, _nl, *, scale=1.0):
+            # Sum along axis and split dim=2 (rows) across n_axis ranks on that axis.
+            s = cur.data.sum(axis=axis, keepdims=True) * float(scale)
+            R = s.shape[4]
+            part = R // n_axis
+            out = np.empty((rm, cm, 1, 1, part, s.shape[5]), dtype=np.float32)
+            for idx in range(n_axis):
+                if axis == 1:
+                    out[:, idx, :, :, :, :] = s[:, 0, :, :, idx * part:(idx + 1) * part, :]
+                else:
+                    out[idx, :, :, :, :, :] = s[0, :, :, :, idx * part:(idx + 1) * part, :]
+            return _MeshArr(out, layout="TILE")
+
+        def _ag_axis_fast(self, cur, axis, *, deallocate_input=True):
+            n_axis = cm if axis == 1 else rm
+            if axis == 1:
+                gathered = np.concatenate([cur.data[:, c] for c in range(n_axis)], axis=3)
+                out = np.broadcast_to(gathered[:, None], (rm, cm) + gathered.shape[1:]).copy()
+            else:
+                gathered = np.concatenate([cur.data[r, :] for r in range(n_axis)], axis=3)
+                out = np.broadcast_to(gathered[None, :], (rm, cm) + gathered.shape[1:]).copy()
+            if deallocate_input:
+                cur._alive = False
+            return _MeshArr(out, layout="TILE")
+
+    bk_nr = SimpleNamespace(names=("nr_w0", "nr_w1"), canon=(1, 64, 64), k=2)
+    bk_rep = SimpleNamespace(names=("rep_w0",), canon=(1, 64, 64), k=1)
+
+    rng = np.random.default_rng(20261206)
+    # Non-replicated differs across every chip; replicated is identical across chips on each host.
+    host_nr0 = [rng.standard_normal((rm, cm, 1, 64, 64)).astype(np.float32) for _ in range(host_world)]
+    host_nr1 = [rng.standard_normal((rm, cm, 1, 64, 64)).astype(np.float32) for _ in range(host_world)]
+    host_rep0 = [
+        np.broadcast_to(rng.standard_normal((1, 1, 1, 64, 64)).astype(np.float32), (rm, cm, 1, 64, 64)).copy()
+        for _ in range(host_world)
+    ]
+
+    ref_nr0 = sum(x.sum(axis=(0, 1)) * scale for x in host_nr0).astype(np.float32)
+    ref_nr1 = sum(x.sum(axis=(0, 1)) * scale for x in host_nr1).astype(np.float32)
+    ref_rep0 = sum(x[0, 0] for x in host_rep0).astype(np.float32)
+
+    rings = _spawn_rings(host_world, streams=4)
+    reducers = [AsyncRingReducer(r) for r in rings]
+    try:
+        def _run_host(h: int, _ring):
+            step = _Harness([], [bk_nr, bk_rep], rep_names=("rep_w0",))
+            rem_in = {
+                "nr_w0": _MeshArr(host_nr0[h]),
+                "nr_w1": _MeshArr(host_nr1[h]),
+                "rep_w0": _MeshArr(host_rep0[h]),
+            }
+            prep = step._reduce_remaining_single_buffer_xhost_enqueue(rem_in, set(), frozenset())
+            assert prep is not None and prep["nr_sharded"] and prep["rep_sharded"]
+            st = step._reduce_remaining_single_buffer_xhost_submit(prep, reducers[h])
+            (_m_out, a_out), _ws, _hs = step._reduce_remaining_single_buffer_xhost_finish(st, reducers[h])
+            return a_out[0][1].data, a_out[1][1].data
+
+        outs = _run_all_ranks(rings, _run_host)
+        for h in range(host_world):
+            nr_out, rep_out = outs[h]
+            # Every chip must hold identical reconstructed gradients matching the exact reference.
+            for r in range(rm):
+                for c in range(cm):
+                    np.testing.assert_allclose(nr_out[r, c, 0:1], ref_nr0, rtol=1e-5, atol=1e-5)
+                    np.testing.assert_allclose(nr_out[r, c, 1:2], ref_nr1, rtol=1e-5, atol=1e-5)
+                    np.testing.assert_allclose(rep_out[r, c, 0:1], ref_rep0, rtol=1e-5, atol=1e-5)
+            # Bit-exact across hosts.
+            assert np.array_equal(outs[0][0].view(np.uint32), outs[1][0].view(np.uint32))
+            assert np.array_equal(outs[0][1].view(np.uint32), outs[1][1].view(np.uint32))
+    finally:
+        for red in reducers:
+            red.close()
+        for r in rings:
+            r.close()
+
+
+def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
+    """mbs=4 trace-hole auto-tuner leaves >= 224 MiB/bank outside the hole for multi-Galaxy xhost."""
+    from tt_bio.train.spmd_trace import SPMDMeshTracer
+
+    class _FakeTT:
+        class BufferType:
+            DRAM = "DRAM"
+
+        @staticmethod
+        def get_memory_view(_dev, _bt):
+            return SimpleNamespace(
+                total_bytes_free_per_bank=2607 << 20,
+                largest_contiguous_bytes_free_per_bank=2607 << 20,
+            )
+
+    monkeypatch.setitem(sys.modules, "ttnn", _FakeTT)
+    tracer = SPMDMeshTracer(SimpleNamespace(shape=(8, 4)), enabled=True, hole_per_bank=1850 << 20)
+    tracer._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 1, 256, 256)))
+    assert tracer.hole_per_bank == (2368 << 20)
+    assert (2607 - (tracer.hole_per_bank >> 20)) >= 224
+
