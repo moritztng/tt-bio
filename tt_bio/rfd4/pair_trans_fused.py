@@ -60,6 +60,7 @@ def _dev_key(device):
 
 #: Master switches for each fused kernel family (default ON for eligible shapes).
 RELU_BW_FUSED = env_flag("TT_BIO_PAIR_TRANS_RELU_BW_FUSED", True)
+COL_SUM_FUSED = env_flag("TT_BIO_PAIR_TRANS_COL_SUM_FUSED", True)
 LN_RES_FUSED = env_flag("TT_BIO_PAIR_TRANS_LN_RES_FUSED", True)
 PAIR_TRANSITION_FUSED = env_flag("TT_BIO_PAIR_TRANSITION_FUSED", True)
 
@@ -67,25 +68,57 @@ PAIR_TRANSITION_FUSED = env_flag("TT_BIO_PAIR_TRANSITION_FUSED", True)
 MIN_ROWS = 128 * 128
 
 #: (kt, nt) -> (M_block, K_block, N_block, subblock_h, subblock_w) for pair transitions.
+#: Blackhole 12x10 swept winners for [262144, 384 <-> 768] and [262144, 128 <-> 512].
 _BLOCK_BF16 = {
     (4, 16): (4, 4, 4, 1, 4),
     (16, 4): (8, 8, 1, 4, 1),
     (12, 24): (8, 4, 4, 1, 4),
-    (24, 12): (4, 4, 2, 2, 2),
+    (24, 12): (16, 4, 3, 4, 1),
 }
 _BLOCK_B8 = {
     (4, 16): (4, 4, 4, 1, 4),
     (16, 4): (8, 8, 1, 4, 1),
-    (12, 24): (8, 6, 4, 1, 4),
-    (24, 12): (4, 6, 2, 2, 2),
+    (12, 24): (8, 4, 3, 4, 1),
+    (24, 12): (16, 6, 3, 4, 1),
 }
+_BLOCK_SWEEP = {
+    (12, 24, False, True, True): (8, 4, 3, 4, 1, 11, 10),
+    (12, 24, False, False, True): (16, 4, 4, 2, 2, 12, 10),
+    (12, 24, False, False, False): (8, 4, 3, 4, 1, 11, 10),
+    (24, 12, True, False, True): (16, 6, 3, 4, 1, 11, 10),
+    (24, 12, False, False, True): (16, 8, 4, 1, 4, 12, 10),
+    (24, 12, False, False, False): (16, 4, 3, 4, 1, 12, 10),
+}
+
+_SEM_ID = 0
 
 STATS: collections.Counter = collections.Counter()
 
 _CACHE_RELU_BW: dict = {}
 _CACHE_RELU_BW_BIAS: dict = {}
+_CACHE_COL_SUM: dict = {}
 _CACHE_LN_FWD: dict = {}
 _CACHE_LN_BW: dict = {}
+
+
+def _red_params(num_cores: int, wt: int) -> tuple[int, int, int, int]:
+    """Return `(in_kernel_red, n_red_cores, n_red_tiles, rounds)` for L1 semaphore reduction."""
+    if num_cores <= 1:
+        return 0, 1, 1, 1
+    n_red_cores = min(num_cores, wt)
+    n_red_tiles = (num_cores + _TILE - 1) // _TILE
+    rounds = (wt + n_red_cores - 1) // n_red_cores
+    return 1, n_red_cores, n_red_tiles, rounds
+
+
+def _pick_relu_bias_blk(wt: int, d_tb: int, h_tb: int, out_tb: int, red_tiles: int) -> int:
+    """Choose streaming chunk size (prefer 8 tiles so all 8 BH GDDR6 banks stagger evenly)."""
+    base = (4 * wt + red_tiles) * 4096 + 4096
+    io_per_tile = 2 * (d_tb + h_tb + out_tb)
+    for b in (8, 4, 2, 1):
+        if b <= wt and wt % b == 0 and base + b * io_per_tile <= _L1_LIMIT:
+            return b
+    return 1
 
 
 def _tile_bytes(dtype) -> int:
@@ -171,14 +204,31 @@ def eligible_relu_bw(dout, h, *, return_bias_grad: bool = False) -> bool:
         return False
     if return_bias_grad:
         # Bias grad requires non-ragged rows/cols so padding zeros do not need masking,
-        # and Wt fp32 accumulator CBs must fit cleanly inside L1.
+        # and Wt fp32 accumulator CBs + cross-core reduction tiles must fit cleanly inside L1.
         if sd[-1] != pd[-1] or sd[-2] != pd[-2]:
             STATS["relu_bw_declined:ragged_bias"] += 1
             return False
         wt = pd[-1] // _TILE
-        blk = min(4, wt)
-        # cb_acc(2*Wt*f32) + cb_tmp(Wt*f32) + cb_wo(Wt*f32) + IO(2*blk*(d+h+out))
-        l1 = 4 * wt * 4096 + 2 * blk * (_tile_bytes(dout.dtype) + _tile_bytes(h.dtype) + _tile_bytes(dout.dtype)) + 4096
+        dev = dout.device() if hasattr(dout, "device") else None
+        if dev is not None:
+            rows = math.prod(pd[:-1]) // _TILE
+            n_cores = core_split.split_work_to_cores(dev.compute_with_storage_grid_size(), rows, 0)[0]
+            in_red, _, n_red_tiles, rounds = _red_params(n_cores, wt)
+            red_tiles = (rounds * n_red_tiles + 1) if in_red else 0
+        else:
+            red_tiles = 5
+        mask_bytes = _tile_bytes(ttnn.bfloat16) if dout.dtype == ttnn.bfloat16 else 0
+        dh_min_bytes = (wt * _tile_bytes(ttnn.bfloat16)) if dout.dtype == ttnn.bfloat16 else 0
+        blk = _pick_relu_bias_blk(
+            wt, _tile_bytes(dout.dtype), _tile_bytes(h.dtype), _tile_bytes(dout.dtype) + mask_bytes, red_tiles,
+        )
+        l1 = (
+            (4 * wt + red_tiles) * 4096
+            + 2 * blk * (_tile_bytes(dout.dtype) + _tile_bytes(h.dtype) + _tile_bytes(dout.dtype))
+            + blk * mask_bytes
+            + dh_min_bytes
+            + 4096
+        )
         if wt < 1 or l1 > _L1_LIMIT:
             STATS["relu_bw_declined:l1"] += 1
             return False
@@ -262,42 +312,74 @@ def _build_relu_bw(dout, h, out, device):
     return {"kernels": [reader, writer, compute], "cbs": cbs}
 
 
-def _build_relu_bw_bias(dout, h, out, part, device):
+def _build_relu_bw_bias(dout, h, out, db, device):
     rows, wt = _tile_rows_and_wt(dout)
     grid_size = device.compute_with_storage_grid_size()
     num_cores, core_grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(grid_size, rows, 0)
-    blk = math.gcd(4, wt)
+    in_red, n_red_cores, n_red_tiles, rounds = _red_params(num_cores, wt)
+    red_tiles = (rounds * n_red_tiles + 1) if in_red else 0
+    fpu_fast = int(dout.dtype == ttnn.bfloat16)
+    mask_bytes = _tile_bytes(ttnn.bfloat16) if fpu_fast else 0
+    blk = _pick_relu_bias_blk(
+        wt,
+        _tile_bytes(dout.dtype),
+        _tile_bytes(h.dtype),
+        _tile_bytes(out.dtype) + mask_bytes,
+        red_tiles,
+    )
+    base_l1 = (
+        (4 * wt + red_tiles) * 4096
+        + 4096
+        + 2 * blk * (_tile_bytes(dout.dtype) + _tile_bytes(h.dtype) + _tile_bytes(out.dtype))
+        + blk * mask_bytes
+    )
+    rblk = 1
+    if fpu_fast:
+        for cand in (4, 2, 1):
+            if base_l1 + cand * wt * _tile_bytes(ttnn.bfloat16) <= _L1_LIMIT:
+                rblk = cand
+                break
 
-    CB_D, CB_H, CB_SCALER, CB_ACC, CB_TMP, CB_OUT, CB_WO = 0, 1, 2, 3, 4, 16, 17
+    CB_D, CB_H, CB_SCALER, CB_ACC, CB_TMP, CB_MASK, CB_DH = 0, 1, 2, 3, 4, 5, 6
+    CB_OUT, CB_WO, CB_RED, CB_RED_OUT = 16, 17, 18, 19
     cbs = [
         _cb(CB_D, 2 * blk, dout.dtype, core_grid),
         _cb(CB_H, 2 * blk, h.dtype, core_grid),
-        _cb(CB_SCALER, 1, ttnn.bfloat16, core_grid),
+        _cb(CB_SCALER, 2, ttnn.bfloat16, core_grid),
         _cb(CB_ACC, 2 * wt, ttnn.float32, core_grid),
         _cb(CB_TMP, wt, ttnn.float32, core_grid),
         _cb(CB_OUT, 2 * blk, out.dtype, core_grid),
         _cb(CB_WO, wt, ttnn.float32, core_grid),
     ]
+    if fpu_fast:
+        cbs.append(_cb(CB_MASK, blk, ttnn.bfloat16, core_grid))
+        cbs.append(_cb(CB_DH, rblk * wt, ttnn.bfloat16, core_grid))
+    if in_red:
+        cbs.append(_cb(CB_RED, rounds * n_red_tiles, ttnn.float32, core_grid))
+        cbs.append(_cb(CB_RED_OUT, 1, ttnn.float32, core_grid))
 
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    red_packed_xy = []
     first, core = 0, 0
     for group, per_core in ((cg1, work1), (cg2, work2)):
         for rng in group.ranges():
             for cx in range(rng.start.x, rng.end.x + 1):
                 for cy in range(rng.start.y, rng.end.y + 1):
-                    rr[cx][cy] = [first, per_core]
+                    if in_red and core < n_red_cores:
+                        pc = device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+                        red_packed_xy.append((int(pc.x) << 16) | int(pc.y))
+                    rr[cx][cy] = [first, per_core, core % blk]
                     wr[cx][cy] = [first, per_core, core]
-                    cr[cx][cy] = [per_core]
+                    cr[cx][cy] = [per_core, core] if in_red else [per_core]
                     first += per_core
                     core += 1
     assert first == rows and core == num_cores, (first, rows, core, num_cores)
-    assert int(part.shape[0]) == core, (part.shape, core)
 
     reader_ct = [wt, blk]
     for t in (dout, h):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-    writer_ct = [wt, blk]
-    for t in (out, part):
+    writer_ct = [wt, blk, in_red, num_cores, n_red_cores, n_red_tiles, rounds, _SEM_ID]
+    for t in (out, db):
         writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
     cfg = ttnn.ComputeConfigDescriptor(
@@ -307,12 +389,15 @@ def _build_relu_bw_bias(dout, h, out, part, device):
     )
     modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
     modes[CB_ACC] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if in_red:
+        modes[CB_RED] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if dout.dtype == ttnn.float32:
         modes[CB_D] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if h.dtype == ttnn.float32:
         modes[CB_H] = ttnn.UnpackToDestMode.UnpackToDestFp32
     cfg.unpack_to_dest_mode = modes
 
+    sems = [ttnn.SemaphoreDescriptor(id=_SEM_ID, core_ranges=core_grid, initial_value=0)] if in_red else []
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_relu_bw_bias.cpp"),
@@ -329,25 +414,26 @@ def _build_relu_bw_bias(dout, h, out, part, device):
         core_ranges=core_grid,
         compile_time_args=writer_ct,
         runtime_args=wr,
-        common_runtime_args=[0, 0],
+        common_runtime_args=[0, 0] + red_packed_xy,
         config=ttnn.WriterConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_relu_bw_bias.cpp"),
         source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[wt, blk],
+        compile_time_args=[wt, blk, in_red, n_red_cores, n_red_tiles, rounds, fpu_fast, rblk],
         runtime_args=cr,
         config=cfg,
     )
-    return {"kernels": [reader, writer, compute], "cbs": cbs}
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems, "red_xy": red_packed_xy}
 
 
 def relu_bw_fused(dout, h, *, return_bias_grad: bool = False, in_place: bool = False):
     """Compute `dh = (h > 0) ? dout : 0` in one Tensix pass.
 
     When `return_bias_grad=True`, returns `(dh, db)` where `db` is `[1, H]` float32 equal to
-    `sum_leading(dh)`. When `in_place=True`, writes `dh` back into `dout`'s DRAM buffer.
+    `sum_leading(dh)` reduced in-kernel across cores (zero `lead_sum` dispatch).
+    When `in_place=True`, writes `dh` back into `dout`'s DRAM buffer.
     Falls back cleanly to `gtz + multiply` (+ `ag._sum_leading`) if ineligible.
     """
     if not eligible_relu_bw(dout, h, return_bias_grad=return_bias_grad):
@@ -392,9 +478,8 @@ def relu_bw_fused(dout, h, *, return_bias_grad: bool = False, in_place: bool = F
 
     rows, wt = _tile_rows_and_wt(dout)
     H = int(dout.shape[-1])
-    n_cores = core_split.split_work_to_cores(gs, rows, 0)[0]
-    part = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([n_cores, 1, H]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
+    db = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, H]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
     )
     key = (
         _dev_key(device),
@@ -410,23 +495,202 @@ def relu_bw_fused(dout, h, *, return_bias_grad: bool = False, in_place: bool = F
     )
     entry = _CACHE_RELU_BW_BIAS.get(key)
     if entry is None:
-        entry = _CACHE_RELU_BW_BIAS[key] = _build_relu_bw_bias(dout, h, out, part, device)
+        entry = _CACHE_RELU_BW_BIAS[key] = _build_relu_bw_bias(dout, h, out, db, device)
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = [dout.buffer_address(), h.buffer_address()]
-    writer.common_runtime_args = [out.buffer_address(), part.buffer_address()]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
-    io = [dout, h, part] if in_place else [dout, h, out, part]
+    writer.common_runtime_args = [out.buffer_address(), db.buffer_address()] + entry["red_xy"]
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"])
+    io = [dout, h, db] if in_place else [dout, h, out, db]
     ttnn.generic_op(io, pd)
     STATS["relu_bw_bias_served"] += 1
-
-    if n_cores == 1:
-        db = ttnn.reshape(part, [1, H])
-    else:
-        from .. import lead_sum as _ls
-        s = _ls.lead_sum(part)
-        ttnn.deallocate(part)
-        db = ttnn.reshape(s, [1, H])
     return out, db
+
+
+# ---------------------------------------------------------------------------
+# 1b. Single-pass fused leading-dimension column sum (+ optional cast output)
+# ---------------------------------------------------------------------------
+
+def eligible_col_sum(x, *, cast_dtype=None) -> bool:
+    """True when `col_sum_fused` can compute `sum_leading(x)` in one Tensix pass."""
+    if not COL_SUM_FUSED or ttnn is None:
+        return False
+    if x.dtype not in (ttnn.bfloat16, ttnn.float32) or not _is_interleaved_tile(x):
+        STATS["col_sum_declined:dtype"] += 1
+        return False
+    if cast_dtype is not None and cast_dtype not in (ttnn.bfloat16, ttnn.float32):
+        STATS["col_sum_declined:cast_dtype"] += 1
+        return False
+    xs = tuple(int(d) for d in x.shape)
+    xp = _pad_shape(x)
+    if len(xs) < 2 or xs != xp or xp[-1] % _TILE or xp[-2] % _TILE:
+        STATS["col_sum_declined:shape"] += 1
+        return False
+    wt = xp[-1] // _TILE
+    dev = x.device() if hasattr(x, "device") else None
+    if dev is not None:
+        rows = math.prod(xp[:-1]) // _TILE
+        n_cores = core_split.split_work_to_cores(dev.compute_with_storage_grid_size(), rows, 0)[0]
+        in_red, _, n_red_tiles, rounds = _red_params(n_cores, wt)
+        red_tiles = (rounds * n_red_tiles + 1) if in_red else 0
+    else:
+        red_tiles = 5
+    do_cast = cast_dtype is not None and cast_dtype != x.dtype
+    io_one = wt * (_tile_bytes(x.dtype) + (_tile_bytes(cast_dtype) if do_cast else 0))
+    l1 = (4 * wt + red_tiles) * 4096 + 2 * io_one + 4096
+    if wt < 1 or l1 > _L1_LIMIT:
+        STATS["col_sum_declined:l1"] += 1
+        return False
+    return True
+
+
+def _build_col_sum(x, out_sum, out_cast, device):
+    rows, wt = _tile_rows_and_wt(x)
+    grid_size = device.compute_with_storage_grid_size()
+    num_cores, core_grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(grid_size, rows, 0)
+    do_cast = int(out_cast is not None)
+    in_red, n_red_cores, n_red_tiles, rounds = _red_params(num_cores, wt)
+    red_tiles = (rounds * n_red_tiles + 1) if in_red else 0
+
+    CB_X, CB_SCALER, CB_ACC, CB_TMP = 0, 1, 2, 3
+    CB_CAST, CB_WO, CB_RED, CB_RED_OUT = 16, 17, 18, 19
+    base_l1 = (4 * wt + red_tiles) * 4096 + 4096
+    rblk = 1
+    if not do_cast and x.dtype == ttnn.bfloat16:
+        for cand in (8, 4, 2):
+            if work1 >= cand and base_l1 + 2 * cand * wt * _tile_bytes(x.dtype) <= _L1_LIMIT:
+                rblk = cand
+                break
+    io_mult = 1 if work1 <= 1 else 2
+    cbs = [
+        _cb(CB_X, io_mult * rblk * wt, x.dtype, core_grid),
+        _cb(CB_SCALER, 1, ttnn.bfloat16, core_grid),
+        _cb(CB_ACC, 2 * wt, ttnn.float32, core_grid),
+        _cb(CB_TMP, wt, ttnn.float32, core_grid),
+        _cb(CB_WO, wt, ttnn.float32, core_grid),
+    ]
+    if do_cast:
+        cbs.append(_cb(CB_CAST, io_mult * wt, out_cast.dtype, core_grid))
+    if in_red:
+        cbs.append(_cb(CB_RED, rounds * n_red_tiles, ttnn.float32, core_grid))
+        cbs.append(_cb(CB_RED_OUT, 1, ttnn.float32, core_grid))
+
+    rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    red_packed_xy = []
+    first, core = 0, 0
+    for group, per_core in ((cg1, work1), (cg2, work2)):
+        for rng in group.ranges():
+            for cx in range(rng.start.x, rng.end.x + 1):
+                for cy in range(rng.start.y, rng.end.y + 1):
+                    if in_red and core < n_red_cores:
+                        pc = device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+                        red_packed_xy.append((int(pc.x) << 16) | int(pc.y))
+                    rr[cx][cy] = [first, per_core, core % wt]
+                    wr[cx][cy] = [first, per_core, core]
+                    cr[cx][cy] = [per_core, core] if in_red else [per_core]
+                    first += per_core
+                    core += 1
+    assert first == rows and core == num_cores, (first, rows, core, num_cores)
+
+    reader_ct = [wt, rblk] + list(ttnn.TensorAccessorArgs(x).get_compile_time_args())
+    writer_ct = [wt, do_cast, in_red, num_cores, n_red_cores, n_red_tiles, rounds, _SEM_ID]
+    for t in (out_sum, out_cast if do_cast else out_sum):
+        writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
+
+    cfg = ttnn.ComputeConfigDescriptor(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
+    modes[CB_ACC] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if x.dtype == ttnn.float32:
+        modes[CB_X] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if in_red:
+        modes[CB_RED] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    cfg.unpack_to_dest_mode = modes
+
+    sems = [ttnn.SemaphoreDescriptor(id=_SEM_ID, core_ranges=core_grid, initial_value=0)] if in_red else []
+    src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    reader = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "reader_col_sum.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=reader_ct,
+        runtime_args=rr,
+        common_runtime_args=[0],
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    writer = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "writer_col_sum.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=writer_ct,
+        runtime_args=wr,
+        common_runtime_args=[0, 0] + red_packed_xy,
+        config=ttnn.WriterConfigDescriptor(),
+    )
+    compute = ttnn.KernelDescriptor(
+        kernel_source=str(KERNEL_DIR / "compute_col_sum.cpp"),
+        source_type=src,
+        core_ranges=core_grid,
+        compile_time_args=[wt, do_cast, in_red, n_red_cores, n_red_tiles, rounds, rblk],
+        runtime_args=cr,
+        config=cfg,
+    )
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems, "red_xy": red_packed_xy}
+
+
+def col_sum_fused(x, *, cast_dtype=None):
+    """Compute exact fp32 `[1, C]` leading-dim sum of `x` in one Tensix pass.
+
+    When `cast_dtype` is provided and differs from `x.dtype`, returns `(out_sum, out_cast)`
+    where `out_cast` is `ttnn.typecast(x, cast_dtype)` written in the same pass.
+    Otherwise returns `out_sum`.
+    """
+    do_cast = cast_dtype is not None and cast_dtype != x.dtype
+    if not eligible_col_sum(x, cast_dtype=cast_dtype):
+        from .. import autograd as ag
+        s = ag._sum_leading(x, (1, int(x.shape[-1])))
+        if do_cast:
+            return s, ttnn.typecast(x, cast_dtype)
+        return s
+
+    device = x.device()
+    gs = device.compute_with_storage_grid_size()
+    rows, wt = _tile_rows_and_wt(x)
+    C = int(x.shape[-1])
+    out_sum = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, C]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out_cast = (
+        ttnn.allocate_tensor_on_device(x.shape, cast_dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+        if do_cast
+        else None
+    )
+    key = (
+        _dev_key(device),
+        rows,
+        wt,
+        x.dtype,
+        cast_dtype if do_cast else None,
+        x.memory_config().buffer_type,
+        gs.x,
+        gs.y,
+    )
+    entry = _CACHE_COL_SUM.get(key)
+    if entry is None:
+        entry = _CACHE_COL_SUM[key] = _build_col_sum(x, out_sum, out_cast, device)
+    reader, writer, compute = entry["kernels"]
+    reader.common_runtime_args = [x.buffer_address()]
+    writer.common_runtime_args = [
+        out_sum.buffer_address(),
+        out_cast.buffer_address() if do_cast else 0,
+    ] + entry["red_xy"]
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"])
+    io = [x, out_sum, out_cast] if do_cast else [x, out_sum]
+    ttnn.generic_op(io, pd)
+    STATS["col_sum_cast_served" if do_cast else "col_sum_served"] += 1
+    return (out_sum, out_cast) if do_cast else out_sum
 
 
 # ---------------------------------------------------------------------------
@@ -711,14 +975,24 @@ def eligible_ln_res_bw(z, g_zn, g_res, gamma, *, do_weights: bool = True, do_bet
     io_one = wt * (2048 + 2048 + 2048 + (_tile_bytes(g_res.dtype) if g_res is not None else 0))
     row_cbs = 4 if gamma is not None else 3
     w_cbs = (5 if do_beta else 3) if do_weights else 0
-    base_l1 = (wt * 2048 if gamma is not None else 0) + (row_cbs + w_cbs) * wt * 4096 + 7 * 4096
+    red_tiles = 0
+    if do_weights:
+        dev = z.device() if hasattr(z, "device") else None
+        if dev is not None:
+            rows = math.prod(zp[:-1]) // _TILE
+            n_cores = core_split.split_work_to_cores(dev.compute_with_storage_grid_size(), rows, 0)[0]
+            in_red, _, n_red_tiles, rounds = _red_params(n_cores, wt)
+            red_tiles = (rounds * n_red_tiles * (2 if do_beta else 1) + 1) if in_red else 0
+        else:
+            red_tiles = 4 * (2 if do_beta else 1) + 1
+    base_l1 = (wt * 2048 if gamma is not None else 0) + ((row_cbs + w_cbs) * wt + red_tiles) * 4096 + 7 * 4096
     if base_l1 + io_one > _L1_LIMIT:
         STATS["ln_bw_declined:l1"] += 1
         return False
     return True
 
 
-def _build_ln_res_bw(z, g_zn, g_res, gamma, out, parts, eps: float, device, *, do_beta: bool):
+def _build_ln_res_bw(z, g_zn, g_res, gamma, out, w_outs, eps: float, device, *, do_beta: bool):
     rows, wt = _tile_rows_and_wt(z)
     K = wt * _TILE
     grid_size = device.compute_with_storage_grid_size()
@@ -726,19 +1000,22 @@ def _build_ln_res_bw(z, g_zn, g_res, gamma, out, parts, eps: float, device, *, d
 
     do_gamma = int(gamma is not None)
     do_res = int(g_res is not None)
-    do_w = int(parts is not None)
+    do_w = int(w_outs is not None)
     do_b = int(bool(do_beta)) if do_w else 0
+    in_red, n_red_cores, n_red_tiles, rounds = _red_params(num_cores, wt) if do_w else (0, 1, 1, 1)
     f32, bf16 = ttnn.float32, ttnn.bfloat16
 
     CB_X, CB_G, CB_GAMMA, CB_SCALER, CB_EPS = 0, 1, 2, 3, 4
     CB_MEAN, CB_XC, CB_TMP, CB_VAR, CB_RSTD, CB_NORM = 5, 6, 7, 8, 9, 10
     CB_GRES, CB_A, CB_B, CB_T, CB_OUT = 11, 12, 13, 14, 16
     CB_ACC_GN, CB_ACC_B, CB_WO_GN = 17, 18, 20
+    CB_RED_GN, CB_RED_B, CB_RED_OUT = 21, 22, 23
 
     io_one = wt * (2048 + 2048 + _tile_bytes(out.dtype) + (_tile_bytes(g_res.dtype) if do_res else 0))
     row_ids = (CB_XC, CB_TMP, CB_NORM, CB_T) if do_gamma else (CB_XC, CB_TMP, CB_NORM)
     w_cbs = (5 if do_b else 3) if do_w else 0
-    base_l1 = (wt * 2048 if do_gamma else 0) + (len(row_ids) + w_cbs) * wt * 4096 + 7 * 4096
+    red_tiles = (rounds * n_red_tiles * (2 if do_b else 1) + 1) if (do_w and in_red) else 0
+    base_l1 = (wt * 2048 if do_gamma else 0) + ((len(row_ids) + w_cbs) * wt + red_tiles) * 4096 + 7 * 4096
     io_mult = 1 if (base_l1 + 2 * io_one > _L1_LIMIT or work1 <= 1) else 2
 
     cbs = [
@@ -761,6 +1038,11 @@ def _build_ln_res_bw(z, g_zn, g_res, gamma, out, parts, eps: float, device, *, d
         cbs.append(_cb(CB_WO_GN, wt, f32, core_grid))
         if do_b:
             cbs.append(_cb(CB_ACC_B, 2 * wt, f32, core_grid))
+        if in_red:
+            cbs.append(_cb(CB_RED_GN, rounds * n_red_tiles, f32, core_grid))
+            if do_b:
+                cbs.append(_cb(CB_RED_B, rounds * n_red_tiles, f32, core_grid))
+            cbs.append(_cb(CB_RED_OUT, 1, f32, core_grid))
 
     scaler, mean_fix, p2_bits, eps_bits = _ln_scalers(K, eps)
     reader_ct = [wt, do_gamma, do_res, scaler, eps_bits]
@@ -772,19 +1054,23 @@ def _build_ln_res_bw(z, g_zn, g_res, gamma, out, parts, eps: float, device, *, d
     ):
         reader_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
-    writer_ct = [wt, do_w, do_b]
-    for t in (out, parts[0] if do_w else out):
+    writer_ct = [wt, do_w, do_b, in_red, num_cores, n_red_cores, n_red_tiles, rounds, _SEM_ID]
+    for t in (out, w_outs[0] if do_w else out):
         writer_ct.extend(ttnn.TensorAccessorArgs(t).get_compile_time_args())
 
     rr, wr, cr = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    red_packed_xy = []
     first, core = 0, 0
     for group, per_core in ((cg1, work1), (cg2, work2)):
         for rng in group.ranges():
             for cx in range(rng.start.x, rng.end.x + 1):
                 for cy in range(rng.start.y, rng.end.y + 1):
+                    if do_w and in_red and core < n_red_cores:
+                        pc = device.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy))
+                        red_packed_xy.append((int(pc.x) << 16) | int(pc.y))
                     rr[cx][cy] = [first, per_core]
-                    wr[cx][cy] = [first, per_core, core]
-                    cr[cx][cy] = [per_core]
+                    wr[cx][cy] = [first, per_core, core] if do_w else [first, per_core]
+                    cr[cx][cy] = [per_core, core] if (do_w and in_red) else [per_core]
                     first += per_core
                     core += 1
     assert first == rows and core == num_cores, (first, rows, core, num_cores)
@@ -794,7 +1080,19 @@ def _build_ln_res_bw(z, g_zn, g_res, gamma, out, parts, eps: float, device, *, d
         math_approx_mode=False,
         fp32_dest_acc_en=True,
     )
+    if do_w or (do_res and g_res.dtype == ttnn.float32):
+        modes = [ttnn.UnpackToDestMode.Default] * _NUM_CBS
+        if do_w:
+            modes[CB_ACC_GN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            if in_red:
+                modes[CB_RED_GN] = ttnn.UnpackToDestMode.UnpackToDestFp32
+                if do_b:
+                    modes[CB_RED_B] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        if do_res and g_res.dtype == ttnn.float32:
+            modes[CB_GRES] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cfg.unpack_to_dest_mode = modes
 
+    sems = [ttnn.SemaphoreDescriptor(id=_SEM_ID, core_ranges=core_grid, initial_value=0)] if (do_w and in_red) else []
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader_ln_res_bw.cpp"),
@@ -811,18 +1109,18 @@ def _build_ln_res_bw(z, g_zn, g_res, gamma, out, parts, eps: float, device, *, d
         core_ranges=core_grid,
         compile_time_args=writer_ct,
         runtime_args=wr,
-        common_runtime_args=[0, 0, 0],
+        common_runtime_args=[0, 0, 0] + red_packed_xy,
         config=ttnn.WriterConfigDescriptor(),
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute_ln_res_bw.cpp"),
         source_type=src,
         core_ranges=core_grid,
-        compile_time_args=[wt, do_gamma, do_w, mean_fix, do_b, p2_bits, do_res],
+        compile_time_args=[wt, do_gamma, do_w, mean_fix, do_b, p2_bits, do_res, in_red, n_red_cores, n_red_tiles, rounds],
         runtime_args=cr,
         config=cfg,
     )
-    return {"kernels": [reader, writer, compute], "cbs": cbs}
+    return {"kernels": [reader, writer, compute], "cbs": cbs, "sems": sems, "red_xy": red_packed_xy}
 
 
 def pair_ln_res_bw(
@@ -838,7 +1136,7 @@ def pair_ln_res_bw(
     """Compute `dz = ln_bw(z, g_zn, gamma, eps) (+ g_res)` (and optional fp32 `dgamma, dbeta`).
 
     - When `do_weights=True`: returns `(dz, dgamma, dbeta)` with `dgamma, dbeta` shape `[1, C]` fp32
-      (`dbeta=None` if `do_beta=False`).
+      reduced in-kernel across cores (`dbeta=None` if `do_beta=False`).
     - When `do_weights=False`: returns `dz`.
     """
     if not eligible_ln_res_bw(z, g_zn, g_res, gamma, do_weights=do_weights, do_beta=do_beta):
@@ -856,23 +1154,24 @@ def pair_ln_res_bw(
 
     device = z.device()
     gs = device.compute_with_storage_grid_size()
-    rows, _ = _tile_rows_and_wt(z)
     K = int(z.shape[-1])
     out_dtype = ttnn.float32 if (g_res is not None and g_res.dtype == ttnn.float32) else ttnn.bfloat16
     out = ttnn.allocate_tensor_on_device(
         z.shape, out_dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
     )
-    parts = None
-    n_cores = 0
+    dg = db = None
+    w_outs = None
     if do_weights:
-        n_cores = core_split.split_work_to_cores(gs, rows, 0)[0]
-        nparts = 2 if do_beta else 1
-        parts = [
-            ttnn.allocate_tensor_on_device(
-                ttnn.Shape([n_cores, 1, K]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
+        dg = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, K]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
+        )
+        if do_beta:
+            db = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, K]), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
             )
-            for _ in range(nparts)
-        ]
+            w_outs = [dg, db]
+        else:
+            w_outs = [dg]
 
     key = (
         _dev_key(device),
@@ -894,7 +1193,7 @@ def pair_ln_res_bw(
     entry = _CACHE_LN_BW.get(key)
     if entry is None:
         entry = _CACHE_LN_BW[key] = _build_ln_res_bw(
-            z, g_zn, g_res, gamma, out, parts, eps, device, do_beta=do_beta,
+            z, g_zn, g_res, gamma, out, w_outs, eps, device, do_beta=do_beta,
         )
     reader, writer, compute = entry["kernels"]
     reader.common_runtime_args = [
@@ -905,41 +1204,31 @@ def pair_ln_res_bw(
     ]
     writer.common_runtime_args = [
         out.buffer_address(),
-        parts[0].buffer_address() if do_weights else 0,
-        parts[1].buffer_address() if (do_weights and do_beta) else 0,
-    ]
-    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=entry["cbs"])
+        dg.buffer_address() if do_weights else 0,
+        db.buffer_address() if (do_weights and do_beta) else 0,
+    ] + entry["red_xy"]
+    pd = ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=entry["sems"], cbs=entry["cbs"])
     io = [z, g_zn]
     if gamma is not None:
         io.append(gamma)
     if g_res is not None:
         io.append(g_res)
     io.append(out)
-    if parts is not None:
-        io.extend(parts)
+    if w_outs is not None:
+        io.extend(w_outs)
     ttnn.generic_op(io, pd)
     STATS["ln_res_bw_served" if g_res is not None else "ln_bw_served"] += 1
 
     if not do_weights:
         return out
-
-    from .. import lead_sum as _ls
-    red = []
-    for t in parts:
-        if n_cores == 1:
-            red.append(ttnn.reshape(t, [1, K]))
-        else:
-            s = _ls.lead_sum(t)
-            ttnn.deallocate(t)
-            red.append(ttnn.reshape(s, [1, K]))
-    return out, red[0], (red[1] if do_beta else None)
+    return out, dg, db
 
 
 # ---------------------------------------------------------------------------
 # 4. Drop-in taped & untaped `pair_transition_fused(...)`
 # ---------------------------------------------------------------------------
 
-def _mm_config(x, w):
+def _mm_config(x, w, *, out_dtype=None, ckc=None, has_act: bool = False):
     """Return a `MinimalMatmulConfig` for `x @ w` if eligible, else `None`."""
     if ttnn is None:
         return None
@@ -953,34 +1242,64 @@ def _mm_config(x, w):
     ):
         return None
     bf16 = dts == (ttnn.bfloat16, ttnn.bfloat16)
-    table = _BLOCK_BF16 if bf16 else _BLOCK_B8
     shape = [int(d) for d in x.shape]
     K, N = int(w.shape[0]), int(w.shape[1])
     if shape[-1] != K or K % _TILE or N % _TILE:
         return None
     rows = math.prod(shape[:-1])
-    blk = table.get((K // _TILE, N // _TILE))
-    if blk is None or rows < MIN_ROWS:
+    kt, nt = K // _TILE, N // _TILE
+    x_b8 = x.dtype == ttnn.bfloat8_b
+    out_b8 = (out_dtype == ttnn.bfloat8_b) if out_dtype is not None else False
+    is_hifi2 = ckc is not None and getattr(ckc, "math_fidelity", None) == ttnn.MathFidelity.HiFi2
+    swept = _BLOCK_SWEEP.get((kt, nt, x_b8, out_b8, is_hifi2))
+    cap_gx = cap_gy = None
+    if swept is not None:
+        Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = swept
+        if has_act and (kt, nt, x_b8, out_b8, is_hifi2) == (12, 24, False, False, False):
+            Mb, Kb, Nb, sh, sw, cap_gx, cap_gy = 8, 4, 4, 1, 4, 12, 10
+    else:
+        blk = _BLOCK_BF16.get((kt, nt)) if bf16 else _BLOCK_B8.get((kt, nt))
+        if blk is None:
+            return None
+        Mb, Kb, Nb, sh, sw = blk
+    if rows < MIN_ROWS:
         return None
-    Mb, Kb, Nb, sh, sw = blk
     ragged = shape[-2] % _TILE != 0
-    if (not ragged and (rows % _TILE or (rows // _TILE) % Mb)) or (K // _TILE) % Kb or (N // _TILE) % Nb:
+    if kt % Kb or nt % Nb:
         return None
+    if not ragged:
+        if rows % _TILE:
+            return None
+        mt = rows // _TILE
+        while Mb > sh and mt % Mb:
+            Mb //= 2
+        if mt % Mb:
+            return None
     from ..tenstorrent import COMPUTE_GRID_MAIN, _mm_core_coord
+    dev = x.device() if hasattr(x, "device") else None
+    if dev is not None:
+        gs = dev.compute_with_storage_grid_size()
+        gx, gy = int(gs.x), int(gs.y)
+    else:
+        gx, gy = COMPUTE_GRID_MAIN
+    if cap_gx is not None:
+        gx = min(gx, cap_gx)
+    if cap_gy is not None:
+        gy = min(gy, cap_gy)
     return ttnn.MinimalMatmulConfig(
         M_block_size=Mb,
         K_block_size=Kb,
         N_block_size=Nb,
         subblock_h=sh,
         subblock_w=sw,
-        compute_with_storage_grid_size=_mm_core_coord(*COMPUTE_GRID_MAIN),
+        compute_with_storage_grid_size=_mm_core_coord(gx, gy),
     )
 
 
 def _minimal_mm(x, w, *, bias=None, activation: str | None = None, ckc=None, dtype=None):
     """Run `x @ w (+ bias)` on `minimal_matmul` with fallback to `ttnn.linear`."""
     from ..tenstorrent import CORE_GRID_MAIN
-    cfg = _mm_config(x, w)
+    cfg = _mm_config(x, w, out_dtype=dtype, ckc=ckc, has_act=activation is not None)
     if cfg is not None:
         fused_act = ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU) if activation == "relu" else None
         try:
@@ -1068,7 +1387,6 @@ def pair_transition_fused(
     hid_dtype = hidden_dtype or out_dtype
     mm_cfg = mm_ckc or ckc
     w1_ckc = bfp8_fidelity(mm_cfg, zv, w1v) if mm_cfg is not None else None
-    w2_ckc = bfp8_fidelity(mm_cfg, zv, w2v) if mm_cfg is not None else None
 
     taped = ops.taping() and ag.is_grad_enabled()
     if taped:
@@ -1081,13 +1399,11 @@ def pair_transition_fused(
             taped = False
 
     with ag._no_param_scan():
-        if eligible_ln_res_fwd(zv, None, ln_wv, ln_bv):
-            zn = pair_ln_res_fwd(zv, None, ln_wv, ln_bv, eps=eps)
-        else:
-            zn = ttnn.layer_norm(zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc)
+        zn = ttnn.layer_norm(zv, weight=ln_wv, bias=ln_bv, epsilon=eps, compute_kernel_config=ckc)
         h = _minimal_mm(zn, w1v, bias=b1v, activation="relu", ckc=w1_ckc, dtype=hid_dtype)
         if not taped:
             ttnn.deallocate(zn)
+        w2_ckc = bfp8_fidelity(mm_cfg, h, w2v) if mm_cfg is not None else None
         fc2_out = _minimal_mm(h, w2v, bias=b2v, activation=None, ckc=w2_ckc, dtype=out_dtype)
         if not taped:
             ttnn.deallocate(h)
@@ -1109,22 +1425,31 @@ def pair_transition_fused(
     def make():
         def bw(g):
             g_in = g
-            dy = g if g.dtype == out_dtype else ttnn.typecast(g, out_dtype)
-            dy_owned = dy is not g
-
-            if b2_t is not None and b2_t.requires_grad:
-                b2_t.add_grad(ag._sum_leading(g_in, b2_t.value.shape))
+            need_b2 = b2_t is not None and b2_t.requires_grad
+            if need_b2 and eligible_col_sum(g_in, cast_dtype=out_dtype if g_in.dtype != out_dtype else None):
+                if g_in.dtype != out_dtype:
+                    db2, dy = col_sum_fused(g_in, cast_dtype=out_dtype)
+                    dy_owned = True
+                else:
+                    db2 = col_sum_fused(g_in)
+                    dy = g_in
+                    dy_owned = False
+                b2_t.add_grad(ag._reduce_to(db2, b2_t.value.shape))
+            else:
+                dy = g if g.dtype == out_dtype else ttnn.typecast(g, out_dtype)
+                dy_owned = dy is not g
+                if need_b2:
+                    b2_t.add_grad(ag._sum_leading(g_in, b2_t.value.shape))
 
             if w2_t.requires_grad:
                 hf = ag._flat2d(h)
                 gf = ag._flat2d(dy)
-                dw2 = ttnn.matmul(
+                dw2 = ag._mmvjp_dw(hf, gf, bwcfg2) or ag._matmul(
                     hf,
                     gf,
                     transpose_a=True,
                     dtype=ttnn.float32,
                     compute_kernel_config=bwcfg2,
-                    core_grid=CORE_GRID_MAIN,
                 )
                 w2_t.add_grad(ag._reduce_to(dw2, w2shape))
 
@@ -1165,13 +1490,12 @@ def pair_transition_fused(
             if w1_t.requires_grad:
                 znf = ag._flat2d(zn)
                 dhf = ag._flat2d(dh_pre)
-                dw1 = ttnn.matmul(
+                dw1 = ag._mmvjp_dw(znf, dhf, bwcfg1) or ag._matmul(
                     znf,
                     dhf,
                     transpose_a=True,
                     dtype=ttnn.float32,
                     compute_kernel_config=bwcfg1,
-                    core_grid=CORE_GRID_MAIN,
                 )
                 w1_t.add_grad(ag._reduce_to(dw1, w1shape))
             ttnn.deallocate(zn)
