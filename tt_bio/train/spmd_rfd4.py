@@ -30,6 +30,7 @@ from .ccl import (
 )
 from .mesh_dp import (
     assert_mesh_consensus,
+    copy_host_sharded_rm,
     finish_sharded_rm,
     mesh_shape,
     mesh_world,
@@ -2835,17 +2836,26 @@ class SPMDZero1Step:
                 _ring_red0 = float(getattr(host_ring, "reduce_s", 0.0))
                 if not hasattr(self, "_xh_wg_bufs"):
                     self._xh_wg_bufs = {}
-                xh_wgs = getattr(self, "_xh_width_groups", None)
+                _xh_wg_cache = getattr(self, "_xh_width_groups_by_dt", None)
+                if _xh_wg_cache is None:
+                    _xh_wg_cache = {}
+                    self._xh_width_groups_by_dt = _xh_wg_cache
+                xh_wgs = _xh_wg_cache.get(as_bf16)
                 if xh_wgs is None:
+                    # split_width_groups_for_xhost sizes chunks in fp32 bytes (4 B/elem); double
+                    # the cap for bf16 (2 B/elem) so bf16 keeps the same ~96 MB wire chunking
+                    # (4 chunks instead of 7 tiny chunks, cutting device drains + TCP barriers).
                     xh_wgs = split_width_groups_for_xhost(
-                        self.muon_plan.width_groups, self.mshape, max_chunk_bytes=96 * 1024 * 1024,
+                        self.muon_plan.width_groups, self.mshape,
+                        max_chunk_bytes=(192 if as_bf16 else 96) * 1024 * 1024,
                     )
-                    self._xh_width_groups = xh_wgs
+                    _xh_wg_cache[as_bf16] = xh_wgs
 
-                # 1-deep double-buffered xhost pipeline:
-                # Enqueue single-buffer rem_in CCL + smallest Muon sub-group RS_2D + ROW_MAJOR
-                # up front with zero upfront device sync, then overlap:
-                #   Device RS[i+1]  ||  PCIe D2H[i]  ||  100GbE TCP[0..i-1]
+                # True 3-way pipelined xhost:
+                # Drain cur_rm.cpu() on CQ 0 FIRST (so DMA[i] never blocks behind Device[i+1]),
+                # immediately enqueue Device RS+cast+RM[i+1], then run 32-shard CPU copy[i] and
+                # 100GbE TCP submit[i] in parallel with Device[i+1]:
+                #   Device RS[i+1]  ||  CPU shard copy[i]  ||  100GbE TCP[0..i]
                 # followed immediately by:
                 #   100GbE TCP[i+1..]  ||  PCIe H2D[i] + Device AG_axis1[i]
                 _t_rem_ccl0 = _time.perf_counter()
@@ -2871,37 +2881,43 @@ class SPMDZero1Step:
                 _ccl_rem_s = _t_rem_ccl1 - _t_rem_ccl0
                 _d2h_rem_s = 0.0
 
-                # Double-buffer: enqueue wg[0] before draining rem_in so device stays busy during rem D2H.
-                _cur_rm = _enqueue_wg(xh_wgs[0]) if xh_wgs else None
-                _fast_wg_ok = (not xh_wgs) or (_cur_rm is not None)
-
+                # Drain rem_in DMA before enqueueing wg[0] so rem_in enters 100GbE immediately,
+                # overlapping rem_in TCP with Device wg[0].
                 if _rem_single_prep is not None:
                     _rem_single_state = self._reduce_remaining_single_buffer_xhost_submit(
                         _rem_single_prep, host_ring,
                     )
                     _d2h_rem_s = _rem_single_state["d2h_s"]
 
+                _cur_rm = _enqueue_wg(xh_wgs[0]) if xh_wgs else None
+                _fast_wg_ok = (not xh_wgs) or (_cur_rm is not None)
+
                 if _fast_wg_ok:
                     for _wi, _wg in enumerate(xh_wgs):
+                        _td0 = _time.perf_counter()
+                        try:
+                            _host_t = _cur_rm.cpu() if hasattr(_cur_rm, "cpu") else _cur_rm
+                        finally:
+                            ttnn.deallocate(_cur_rm)
+                        _cur_rm = None
+                        _td1 = _time.perf_counter()
                         _nxt_rm = _enqueue_wg(xh_wgs[_wi + 1]) if (_wi + 1) < len(xh_wgs) else None
                         if (_wi + 1) < len(xh_wgs) and _nxt_rm is None:
                             # Rare fallback mid-loop: drain current and drop to sharder for remaining.
                             _fast_wg_ok = False
-                            if _cur_rm is not None:
-                                ttnn.deallocate(_cur_rm)
                             for _pwi in range(len(_wg_pending)):
                                 if isinstance(host_ring, AsyncRingReducer):
                                     host_ring.wait(f"spmd_wg:{_pwi}")
                             _wg_pending.clear()
                             break
-                        _td0 = _time.perf_counter()
+                        _td2 = _time.perf_counter()
                         _bkey = (_wi, as_bf16)
-                        _t_cpu = finish_sharded_rm(
-                            _cur_rm, self.device, as_bf16=as_bf16,
-                            out_buf=self._xh_wg_bufs.get(_bkey), dealloc_rm=True,
+                        _t_cpu = copy_host_sharded_rm(
+                            _host_t, self.device, as_bf16=as_bf16,
+                            out_buf=self._xh_wg_bufs.get(_bkey),
                         )
                         self._xh_wg_bufs[_bkey] = _t_cpu
-                        _d2h_muon_s += _time.perf_counter() - _td0
+                        _d2h_muon_s += (_td1 - _td0) + (_time.perf_counter() - _td2)
                         _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
                         if isinstance(host_ring, AsyncRingReducer):
                             if as_bf16:

@@ -329,19 +329,18 @@ def prepare_sharded_rm(tt_tensor, *, as_bf16: bool = False):
     return src, (src is not tt_tensor)
 
 
-def finish_sharded_rm(rm_tensor, device=None, *, as_bf16: bool = False, out_buf=None, dealloc_rm: bool = False):
-    """Bulk-DMA a ROW_MAJOR sharded tensor prepared by :func:`prepare_sharded_rm` into ``out_buf``."""
+def copy_host_sharded_rm(host_t, device, *, as_bf16: bool = False, out_buf=None):
+    """Copy a host-resident sharded ROW_MAJOR tensor (from ``rm_tensor.cpu()``) into ``out_buf``.
+
+    Split out from :func:`finish_sharded_rm` so callers can drain ``rm_tensor.cpu()``, immediately
+    enqueue the next device width group on CQ 0, and then run the parallel 32-shard CPU copy in
+    parallel with the device CCL/cast/untilize work.
+    """
     import torch
     import ttnn
 
-    dev = rm_tensor.device() if device is None else device
-    try:
-        host_t = rm_tensor.cpu() if hasattr(rm_tensor, "cpu") else rm_tensor
-    finally:
-        if dealloc_rm:
-            ttnn.deallocate(rm_tensor)
     want_dtype = torch.bfloat16 if as_bf16 else torch.float32
-    w = mesh_world(dev)
+    w = mesh_world(device)
     if w > 1:
         def _shard_to_torch(s):
             if (
@@ -378,6 +377,19 @@ def finish_sharded_rm(rm_tensor, device=None, *, as_bf16: bool = False, out_buf=
     if t.dtype != want_dtype:
         t = t.to(want_dtype)
     return t.contiguous()
+
+
+def finish_sharded_rm(rm_tensor, device=None, *, as_bf16: bool = False, out_buf=None, dealloc_rm: bool = False):
+    """Bulk-DMA a ROW_MAJOR sharded tensor prepared by :func:`prepare_sharded_rm` into ``out_buf``."""
+    import ttnn
+
+    dev = rm_tensor.device() if device is None else device
+    try:
+        host_t = rm_tensor.cpu() if hasattr(rm_tensor, "cpu") else rm_tensor
+    finally:
+        if dealloc_rm:
+            ttnn.deallocate(rm_tensor)
+    return copy_host_sharded_rm(host_t, dev, as_bf16=as_bf16, out_buf=out_buf)
 
 
 def read_sharded_rm(tt_tensor, device=None, *, as_bf16: bool = False, out_buf=None):

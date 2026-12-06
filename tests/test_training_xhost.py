@@ -619,8 +619,8 @@ def test_tcp_ring_allreduce_bf16_bit_exact_and_accurate(world):
     from tt_bio.train.xhost import AsyncRingReducer, TcpRingAllReduce
 
     rng = np.random.default_rng(900 + world)
-    # Mix sizes below and above _STRIPE_THRESHOLD_ELEMS, including non-divisible shapes.
-    shapes = [(19,), (65535,), (65537,), (world * 90001 + 5,)]
+    # Mix sizes below and above _STRIPE_THRESHOLD_ELEMS and _RECV_ACC_CHUNK_BF16 (2 MiB = 1M elems).
+    shapes = [(19,), (65535,), (65537,), (world * 90001 + 5,), (1_150_003,)]
     fp32_inputs = [[rng.standard_normal(sh).astype(np.float32) for sh in shapes] for _ in range(world)]
     # Round to bf16 uint16 (RNE)
     def _to_bf16_u16(a: np.ndarray) -> np.ndarray:

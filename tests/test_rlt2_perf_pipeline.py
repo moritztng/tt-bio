@@ -343,6 +343,12 @@ def test_prepare_finish_sharded_rm_parity(monkeypatch) -> None:
     got = mesh_dp.finish_sharded_rm(rm_t, fake_dev, out_buf=out_buf, dealloc_rm=owns_rm)
     assert got is out_buf
     assert torch.equal(got, ref)
+    # Also verify split cpu() + copy_host_sharded_rm matches bit-for-bit.
+    rm_t2, _ = mesh_dp.prepare_sharded_rm(t)
+    out_buf2 = torch.empty_like(ref)
+    got2 = mesh_dp.copy_host_sharded_rm(rm_t2.cpu(), fake_dev, out_buf=out_buf2)
+    assert got2 is out_buf2
+    assert torch.equal(got2, ref)
 
 
 @pytest.mark.parametrize("wire_dtype,atol", [("fp32", 1e-5), ("bf16", 0.05)])
