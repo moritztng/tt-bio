@@ -2262,7 +2262,7 @@ class _UntapedPairShim:
         if name == "linear":
             fn = self._lin
             if fn is None:
-                fn = functools.partial(_pair_mm.or_linear, self._real.linear)
+                fn = functools.partial(_pair_mm.or_wres_linear, self._real.linear)
                 object.__setattr__(self, "_lin", fn)
             return fn
         if name == "experimental":
@@ -2319,9 +2319,9 @@ def _scan_tt_modules() -> list:
 
 @contextlib.contextmanager
 def pair_mm_scope():
-    """Install the untaped `_PAIR_MM_SHIM` when `pair_mm.armed()` and neither shim is active."""
+    """Install the untaped `_PAIR_MM_SHIM` when `pair_wres_mm` or `pair_mm` is active."""
     global _PAIR_SHIMMED
-    if _SHIMMED or _PAIR_SHIMMED or not _pair_mm.armed():
+    if _SHIMMED or _PAIR_SHIMMED or not (_pair_mm.PAIR_WRES_MM or _pair_mm.armed()):
         yield
         return
     mods = []

@@ -239,6 +239,33 @@ def or_linear(linear, x, w, bias=None, *, activation=None, compute_kernel_config
                   dtype=dtype, core_grid=core_grid, **kw)
 
 
+def or_wres_linear(linear, x, w, bias=None, *, activation=None, compute_kernel_config=None,
+                   dtype=None, core_grid=None, **kw):
+    """``linear(x, w, ...)`` with `wres_matmul` asked whenever `PAIR_WRES_MM` is enabled.
+
+    Used by the untaped backward/recompute shim (`_PAIR_MM_SHIM`), where `trunk.forward()`'s
+    `lever("pair_mm")` scope has already closed so `armed()` is False, yet `wres_matmul`'s
+    explicit Blackhole pair-shape table `(Mt>=2048, Kt/Nt in _WRES_PLANS_BH)` remains safe
+    and exact (matching `autograd._mmvjp_dx`).
+    """
+    ok_kw = set(kw) <= {"memory_config", "program_config"}
+    if ok_kw and "program_config" in kw:
+        pc = kw["program_config"]
+        ok_kw = pc is None or getattr(pc, "fused_activation", None) is None
+    if ok_kw and PAIR_WRES_MM:
+        out = wres_matmul(
+            x, w, bias=bias, activation=activation,
+            compute_kernel_config=compute_kernel_config, dtype=dtype,
+            transpose_b=False, memory_config=kw.get("memory_config"),
+        )
+        if out is not None:
+            STATS[0] += 1
+            return out
+    return or_linear(linear, x, w, bias=bias, activation=activation,
+                     compute_kernel_config=compute_kernel_config, dtype=dtype,
+                     core_grid=core_grid, **kw)
+
+
 def _relu_activation(act) -> bool:
     """True when `act` is a plain ReLU (str `"relu"` or `ttnn.UnaryWithParam(RELU)`)."""
     if act is None:
@@ -258,7 +285,7 @@ def or_minimal_matmul(shipped, *args, **kwargs):
     Covers untaped checkpoint forwards (`no_grad`), `PairTransition`, and `trimul_in_proj_gout_pg`
     so first-forward, recompute, and backward execute the weight-resident full-K fp32-DST kernel.
     """
-    if armed() and kwargs.get("chunks") is None:
+    if (armed() or PAIR_WRES_MM) and kwargs.get("chunks") is None:
         act_raw = kwargs.get("fused_activation")
         if act_raw is None or _relu_activation(act_raw):
             x = args[0] if args else kwargs.get("input_tensor")
@@ -534,6 +561,10 @@ def wres_matmul(x, w, bias=None, activation=None, compute_kernel_config=None, dt
                 transpose_b: bool = False, memory_config=None):
     """Weight-resident 2D-multicast `act(x @ op(w) (+ bias))` on Blackhole 12x10, or None."""
     if not PAIR_WRES_MM:
+        return None
+    ag = sys.modules.get(f"{__package__}.autograd")
+    if ag is not None and (isinstance(x, ag.Tensor) or isinstance(w, ag.Tensor)
+                           or (bias is not None and isinstance(bias, ag.Tensor))):
         return None
     if activation is not None and not _relu_activation(activation):
         return None
