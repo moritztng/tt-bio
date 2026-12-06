@@ -880,17 +880,17 @@ class _CpuAEPrepProxy:
         from tt_bio.rfd4.autoencoder import TILE, bucketed_width
 
         attend, emit = AF.ae_masks(batch)
-        feats = AF.encoder_features(batch, self.emb)
         if not self.fast_dev:
+            feats = AF.encoder_features(batch, self.emb)
             return ((feats, attend), emit, False)
-        B, N, F = feats.shape
-        assert F == self.n_feat, (F, self.n_feat)
+        B, N = int(attend.shape[0]), int(attend.shape[1])
+        F = int(self.n_feat)
         w = self.mesh_world
         B_pad = B if w <= 1 or (B % w == 0) else ((B + w - 1) // w) * w
         Np = bucketed_width(N, TILE)
         io_dt = torch.bfloat16 if self.bf16_io else torch.float32
         feats_pad = torch.empty((B_pad, Np, self.f_pad), dtype=io_dt)
-        feats_pad[:B, :N, :F] = feats if feats.dtype == io_dt else feats.to(io_dt)
+        AF.encoder_features_into(batch, self.emb, feats_pad[:B, :N, :F])
         if self.f_pad > F:
             feats_pad[:B, :N, F:] = 0
         if Np > N:
@@ -928,11 +928,14 @@ def _live_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
 
     shms = []
     inner = None
+    dl_reader = None
     try:
         meta = _pickle.loads(init_bytes)
         for p in meta["sys_path"]:
             if p not in _sys.path:
                 _sys.path.append(p)
+        import queue as _queue
+        import threading as _threading
         import torch
         from tt_bio.train.rfd4_data import RFD4BatchBridge, load_dataloader_factory
 
@@ -963,8 +966,68 @@ def _live_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
         ae_proxy = _CpuAEPrepProxy(cfg["ae_prep_cfg"]) if cfg.get("ae_prep_cfg") is not None else None
 
         dl = load_dataloader_factory(cfg["data_loader_spec"])
+
+        class _FifoDataLoaderPrefetch:
+            """Background FIFO reader thread draining DataLoader IPC while CPU prep runs."""
+            _END = object()
+
+            def __init__(self, base_dl, maxsize: int = 16):
+                self._dl = base_dl
+                self._maxsize = max(2, int(maxsize))
+                self._stop = _threading.Event()
+                self._cache_guard = getattr(base_dl, "_cache_guard", None)
+
+            def __iter__(self):
+                q: _queue.Queue = _queue.Queue(maxsize=self._maxsize)
+                stop = self._stop
+                base_dl = self._dl
+                end_tok = self._END
+
+                def _prod():
+                    try:
+                        for item in base_dl:
+                            while not stop.is_set():
+                                try:
+                                    q.put(item, timeout=0.25)
+                                    break
+                                except _queue.Full:
+                                    continue
+                            if stop.is_set():
+                                return
+                    except BaseException as exc:
+                        try:
+                            q.put(("__ERR__", exc), timeout=1.0)
+                        except _queue.Full:
+                            pass
+                        return
+                    if not stop.is_set():
+                        try:
+                            q.put(end_tok, timeout=1.0)
+                        except _queue.Full:
+                            pass
+
+                t = _threading.Thread(target=_prod, name="live-dl-reader", daemon=True)
+                t.start()
+                while True:
+                    item = q.get()
+                    if item is end_tok:
+                        return
+                    if isinstance(item, tuple) and len(item) == 2 and item[0] == "__ERR__":
+                        raise item[1]
+                    yield item
+
+            def close(self):
+                self._stop.set()
+                if self._cache_guard is not None:
+                    try:
+                        self._cache_guard.stop()
+                    except Exception:
+                        pass
+
+        _dl_q_depth = int(_os.environ.get("TT_BIO_LIVE_DL_QUEUE_DEPTH", "16") or 16)
+        dl_reader = _FifoDataLoaderPrefetch(dl, maxsize=_dl_q_depth) if _dl_q_depth > 0 else dl
         bridge = RFD4BatchBridge(
-            dl,
+            dl_reader,
             ae_encoder=ae_proxy,
             exploration_k=int(cfg["exploration_k"]),
             seed=int(cfg["seed"]),
@@ -1245,6 +1308,11 @@ def _live_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
         except Exception:
             pass
     finally:
+        if dl_reader is not None and hasattr(dl_reader, "close"):
+            try:
+                dl_reader.close()
+            except Exception:
+                pass
         if inner is not None:
             inner.shutdown(wait=False)
         for s in shms:
@@ -1303,6 +1371,8 @@ class _LiveProcessPrefetcher:
         ae_prep_cfg: dict | None = None,
         prefetch_depth: int = 2,
         n_workers: int = 4,
+        shard_offset: int = 0,
+        epoch_start_step: int = 0,
     ):
         import atexit as _atexit
         import pickle as _pickle
@@ -1317,7 +1387,8 @@ class _LiveProcessPrefetcher:
         self._req_w = None
         self._res_r = None
         self._shms: list = []
-        self.prefetch_depth = max(1, min(int(prefetch_depth), 3))
+        _max_pf_depth = max(1, int(os.environ.get("TT_BIO_LIVE_PF_MAX_DEPTH", "6") or 6))
+        self.prefetch_depth = max(1, min(int(prefetch_depth), _max_pf_depth))
         self._n_slots = self.prefetch_depth + 2
         self._pending: dict[int, int] = {}
         self._ready: dict[int, tuple] = {}
@@ -1339,13 +1410,14 @@ class _LiveProcessPrefetcher:
         n_tok = int(sample_bt["padding_mask"].shape[1])
         k_per_item = int(sample_bt["padding_mask"].shape[0])
         tot_b = world * mbs * k_per_item
+        _pair_mult = 2 + (len(cond_reg._channels) if cond_reg is not None else 0)
         est_bytes = (
             tot_b * n_tok * ir_pad_in * 4
             + tot_b * n_tok * cf_pad_in * 4
-            + tot_b * n_tok * n_tok * 4 * 6
+            + tot_b * n_tok * n_tok * 4 * min(6, _pair_mult)
             + tot_b * n_tok * (4096 if mode == "partial_ae" else 1024)
         )
-        slot_bytes = max(64 << 20, int(est_bytes * 1.5))
+        slot_bytes = max(64 << 20, int(est_bytes * 1.25))
 
         try:
             self._shms = [_shm.SharedMemory(create=True, size=slot_bytes) for _ in range(self._n_slots)]
@@ -1362,6 +1434,8 @@ class _LiveProcessPrefetcher:
                 "serial_accum": int(serial_accum),
                 "host_world": int(host_world),
                 "host_rank": int(host_rank),
+                "shard_offset": int(shard_offset),
+                "epoch_start_step": int(epoch_start_step),
                 "win_keys": set(win_keys) if win_keys is not None else None,
                 "seed": int(seed),
                 "exploration_k": int(exploration_k),
@@ -3415,14 +3489,25 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                      _pf_patched, _ae_encode_s) = _finish_live_cpu(step, _fetched)
                 elif use_dev_ae:
                     if use_partial_bg:
-                        _t_gr = time.time()
-                        prepped_step, rank_items, rank_bts, pref = spmd_prefetcher.get_raw(
-                            step, lambda s_idx=step: _prep_live_step_cpu(s_idx),
-                        )
-                        _pf_get_raw_s = time.time() - _t_gr
+                        def _pre_encode_ae_only_bg(target_step: int):
+                            _t_gr0 = time.time()
+                            _pstep, _ritems, _rbts, _pref = spmd_prefetcher.get_raw(
+                                target_step, lambda s_idx=target_step: _prep_live_step_cpu(s_idx),
+                            )
+                            _gr_s = time.time() - _t_gr0
+                            _z_all, _ae_s = live_bridge.encode_device_ae_only(_pstep)
+                            return (_pstep, _ritems, _rbts, _pref, _gr_s, _z_all, _ae_s)
+
+                        _pre_encode_live_fn[0] = _pre_encode_ae_only_bg
+                        if _pre_encoded_live[0] is not None and _pre_encoded_live[0][0] == step:
+                            prepped_step, rank_items, rank_bts, pref, _pf_get_raw_s, _z_all_bg, _ae_s_bg = _pre_encoded_live[0][1]
+                            _pre_encoded_live[0] = None
+                        else:
+                            prepped_step, rank_items, rank_bts, pref, _pf_get_raw_s, _z_all_bg, _ae_s_bg = _pre_encode_ae_only_bg(step)
                         _t_fn = time.time()
                         xt_ll_all, _ae_encode_s = live_bridge.finish_many_inplace(
                             prepped_step, rank_bts, world=world, mbs=mbs,
+                            pre_z_all=_z_all_bg, pre_ae_encode_s=_ae_s_bg,
                         )
                         _pf_finish_s = time.time() - _t_fn
                         _t_pt = time.time()
@@ -5025,6 +5110,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     mode=("partial_ae" if _use_partial_lp else "live"),
                     ae_prep_cfg=_ae_prep_cfg,
                     prefetch_depth=max(1, int(a.prefetch_depth)),
+                    shard_offset=int(shard_tracker.shard_offset),
+                    epoch_start_step=int(shard_tracker.epoch_start_step),
                 )
                 # Release parent's idle DataLoader iterator now that worker owns DataLoader streaming.
                 live_bridge._iter = None
@@ -5037,6 +5124,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 import sys as _sys_w
                 print(f"[rfd4_run] live_proc_pf disabled (fallback to in-process): {_lpf_exc}", file=_sys_w.stderr, flush=True)
                 live_proc_pf = None
+                if getattr(live_bridge.dataloader, "_is_probe_only", False) and a.data_loader:
+                    live_bridge.dataloader = load_dataloader_factory(a.data_loader)
+                    live_bridge._iter = None
+                    live_bridge._raw_queue.clear()
     ck = Checkpointer(a.out, every=a.save_every or 10**9, keep=a.keep or (2 if a.save_every else 10))
     seen = []   # losses this process logged, for --pin-spike
     if a.exempt == "default":
@@ -5505,7 +5596,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             gp.grad = None
                     if cond_grad_norms is not None:
                         extra["cond_grad_norms"] = cond_grad_norms
-                    ttnn.synchronize_device(dev)
+                    if a.phase_timing or spmd_opt is None:
+                        ttnn.synchronize_device(dev)
                     t2b = time.time()
                 else:
                     # 1-chip --resident + --host-ring: reduce host_glue_params (glue.* + cond.*)
@@ -5673,8 +5765,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     _next_mstep = (step + 1) * a.serial_accum
                     _on_xh_idle = None
                     if (
-                        live_proc_pf is not None
-                        and _pre_encode_live_fn[0] is not None
+                        _pre_encode_live_fn[0] is not None
                         and _next_mstep < (a.steps * a.serial_accum)
                         and host_ring is not None and host_ring.world > 1
                         and spmd_tracer is not None and spmd_tracer.stats.get("ae_replay", 0) > 0

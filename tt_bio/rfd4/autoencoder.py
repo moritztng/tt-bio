@@ -582,6 +582,35 @@ class AEHalf(Module):
         ttnn.deallocate(fd); ttnn.deallocate(ad); ttnn.deallocate(bd); ttnn.deallocate(kd)
         return raw
 
+    def prepare_inputs_from_batch(self, batch: dict, emb: dict, attend: torch.Tensor):
+        """Pure-CPU direct feature extraction + padding into ``feats_pad`` (0.0 ULP bit-exact)."""
+        B, N = int(attend.shape[0]), int(attend.shape[1])
+        F = int(self.n_feat)
+        w = _mesh_world(self.device)
+        B_pad = B if w <= 1 or (B % w == 0) else ((B + w - 1) // w) * w
+        Np = bucketed_width(N, TILE)
+        io_torch_dt = torch.bfloat16 if getattr(self, "_bf16_io", False) else torch.float32
+        feats_pad = torch.empty((B_pad, Np, self.f_pad), dtype=io_torch_dt)
+        AF.encoder_features_into(batch, emb, feats_pad[:B, :N, :F])
+        if self.f_pad > F:
+            feats_pad[:B, :N, F:] = 0
+        if Np > N:
+            feats_pad[:B, N:, :] = 0
+        if B_pad > B:
+            feats_pad[B:, :, :] = 0
+        att = torch.zeros(B_pad, Np, dtype=torch.bool)
+        att[:B, :N] = attend
+        att_f = att.float().unsqueeze(-1).contiguous()
+        key_valid = att | (~att.any(-1, keepdim=True))
+        bias_row = torch.where(
+            key_valid,
+            torch.zeros((), dtype=torch.bfloat16),
+            torch.full((), AF.NEG_INF, dtype=torch.bfloat16),
+        )
+        bias_h = bias_row[:, None, None, :].expand(B_pad, 1, TILE, Np).contiguous()
+        kmean_h = (att / att.sum(-1, keepdim=True).clamp_min(1)).float()[:, None, :].contiguous()
+        return (feats_pad, att_f, bias_h, kmean_h, B, B_pad, N, Np)
+
     def prepare_inputs(self, feats: torch.Tensor, attend: torch.Tensor):
         """Pure-CPU input padding & mask construction (thread-safe for background prefetch)."""
         B, N, F = feats.shape
@@ -788,10 +817,10 @@ class RFD4AutoEncoder:
     def prepare_encode(self, batch: dict):
         """Pure-CPU feature extraction + padding for ``encode_prepared`` (thread-safe)."""
         attend, emit = AF.ae_masks(batch)
-        feats = AF.encoder_features(batch, self.folded["encoder"]["emb"])
         enc = self.dev["encoder"]
         if enc._fast_dev:
-            return (enc.prepare_inputs(feats, attend), emit, True)
+            return (enc.prepare_inputs_from_batch(batch, self.folded["encoder"]["emb"], attend), emit, True)
+        feats = AF.encoder_features(batch, self.folded["encoder"]["emb"])
         return ((feats, attend), emit, False)
 
     def encode_prepared(self, prepared, noise: torch.Tensor | None = None) -> dict:

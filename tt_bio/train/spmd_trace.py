@@ -666,7 +666,8 @@ class _StaticOneFactorySnapshot:
                 feat = _fc_expand(fc(batch), n)
                 if feat.dtype != torch.float32:
                     feat = feat.to(torch.float32)
-                out[:, :, c0:c1] = self._apply_padding_mask(feat, mask)
+                out[:, :, c0:c1] = feat
+            out[:, :, :self.total_dim].mul_(mask.to(torch.float32).unsqueeze(-1))
 
     def build_static_template(self, batch: Mapping[str, Any], *, pad_to: int = 0) -> torch.Tensor:
         mask = batch["padding_mask"]

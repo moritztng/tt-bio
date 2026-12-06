@@ -912,7 +912,17 @@ class TcpRingAllReduce:
             sz = sb + (1 if sid < sr else 0)
             slices.append((lo, lo + sz))
 
-        acc_chunk_bytes = _RECV_ACC_CHUNK_BF16 if is_bf16 else _RECV_ACC_CHUNK_F32
+        max_slice_bytes = max((s1 - s0) * elem_b for s0, s1 in slices) if slices else 0
+        env_kib = os.environ.get("TT_BIO_XHOST_ACC_CHUNK_KIB", "")
+        if env_kib:
+            acc_chunk_bytes = max(64 * 1024, int(env_kib) * 1024)
+        elif is_bf16:
+            # Keep scratch buffer L2-resident (<=512 KiB) and split per-hop slices >=512 KiB
+            # into 4 sub-chunks so SIMD bf16 add_ pipelines with NIC reception on N>=4 rings.
+            target = (max_slice_bytes // 4) & ~4095 if max_slice_bytes > 512 * 1024 else _RECV_ACC_CHUNK_BF16
+            acc_chunk_bytes = max(256 * 1024, min(512 * 1024, target or 512 * 1024))
+        else:
+            acc_chunk_bytes = _RECV_ACC_CHUNK_F32
         acc_chunk_elems = acc_chunk_bytes // elem_b
         rbuf = self._stream_recv_bufs[sid]
         if len(rbuf) < acc_chunk_bytes:

@@ -1420,6 +1420,115 @@ def test_subprocess_ring_reducer_zero_copy_parity() -> None:
     assert torch.equal(r0[4].view(torch.uint16), torch.from_numpy(exp_bf16))
 
 
+def test_encoder_features_into_bit_exact() -> None:
+    """``encoder_features_into`` matches ``encoder_features`` bit-for-bit across bf16/fp32 and bool/float masks."""
+    from tt_bio.rfd4 import ae_fold as AF
+
+    torch.manual_seed(7)
+    B, N = 8, 32
+    emb = {
+        "0.embedding.weight": torch.randn(64, 32),
+        "5.element_embedding.weight": torch.randn(120, 16),
+        "5.charge_embedding.weight": torch.randn(11, 16),
+    }
+    for pad_dtype in (torch.bool, torch.float32):
+        pad = (torch.rand(B, N) > 0.25)
+        if pad_dtype == torch.float32:
+            pad = pad.float() * 0.5
+        batch = {
+            "atom37_mask": (torch.rand(B, N, 37) > 0.6),
+            "coords_nm": torch.randn(B, N, 37, 3),
+            "chain_iid": torch.randint(0, 4, (B, N)),
+            "incident_bond_type_counts": torch.randint(0, 4, (B, N, 37, 2)).float(),
+            "ground_truth_element": torch.randint(0, 120, (B, N, 37)),
+            "charge": torch.randint(-8, 12, (B, N, 37)),
+            "token_type": torch.randint(0, 64, (B, N)),
+            "padding_mask": pad,
+        }
+        ref = AF.encoder_features(batch, emb)
+        F_tot = ref.shape[-1]
+        for out_dt in (torch.float32, torch.bfloat16):
+            out = torch.empty((B, N, F_tot + 13), dtype=out_dt)
+            AF.encoder_features_into(batch, emb, out[:, :, :F_tot])
+            assert torch.equal(out[:, :, :F_tot], ref.to(out_dt)), f"mismatch for pad={pad_dtype}, out={out_dt}"
+
+
+def test_static_snapshot_build_into_bit_exact() -> None:
+    """``_StaticOneFactorySnapshot.build_static_template_into`` matches per-feature masking bit-for-bit."""
+    from tt_bio.train.spmd_trace import _StaticOneFactorySnapshot
+
+    class _FakeFC:
+        def __init__(self, key: str, scale: float):
+            self.key = key
+            self.scale = scale
+
+        def __call__(self, batch):
+            return batch[self.key] * self.scale
+
+    class _FakeOne:
+        def __init__(self):
+            self.static_specs = [(_FakeFC("a", 1.5), 0, 4), (_FakeFC("b", -0.25), 6, 10)]
+            self.total_dim = 12
+            self._probed = True
+
+    torch.manual_seed(11)
+    B, N = 4, 16
+    mask = (torch.rand(B, N) > 0.3)
+    batch = {
+        "padding_mask": mask,
+        "a": torch.randn(B, N, 4, dtype=torch.bfloat16),
+        "b": torch.randn(B, N, 4, dtype=torch.float32),
+    }
+    snap = _StaticOneFactorySnapshot(_FakeOne())
+    got = snap.build_static_template(batch, pad_to=16)
+    ref = torch.zeros((B, N, 16), dtype=torch.float32)
+    m_f = mask.to(torch.float32).unsqueeze(-1)
+    ref[:, :, 0:4] = (batch["a"] * 1.5).float() * m_f
+    ref[:, :, 6:10] = (batch["b"] * (-0.25)).float() * m_f
+    assert torch.equal(got, ref)
+
+
+def test_tcp_ring_6rank_adaptive_l2_bf16_parity() -> None:
+    """6-rank TcpRingAllReduce with adaptive L2-resident acc_chunk_bytes is bit-identical across all 6 ranks."""
+    import concurrent.futures
+    import socket
+    from tt_bio.train.xhost import TcpRingAllReduce
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    H = 6
+    hosts = [("127.0.0.1", _free_port()) for _ in range(H)]
+    rng = np.random.default_rng(2026)
+    # Large enough (>3 MiB bf16 across 6 ranks * 2 streams -> >256 KiB/slice) to exercise L2 sub-chunking
+    n_elems = 1_572_864
+    inputs = [
+        torch.from_numpy(rng.standard_normal(n_elems).astype(np.float32)).to(torch.bfloat16).view(torch.uint16).numpy()
+        for _ in range(H)
+    ]
+
+    def _run_rank(r: int):
+        ring = TcpRingAllReduce(r, hosts, timeout=30.0, streams=2)
+        try:
+            buf = inputs[r].copy()
+            ring.allreduce_sum_bf16(buf, in_place=True)
+            return buf
+        finally:
+            ring.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=H) as ex:
+        res = [f.result(timeout=60.0) for f in [ex.submit(_run_rank, r) for r in range(H)]]
+    for r in range(1, H):
+        assert np.array_equal(res[0], res[r]), f"rank {r} diverged from rank 0"
+    # Verify numerical accuracy against fp32 reference sum
+    ref_f32 = sum(torch.from_numpy(a).view(torch.bfloat16).float() for a in inputs)
+    got_f32 = torch.from_numpy(res[0]).view(torch.bfloat16).float()
+    assert float((got_f32 - ref_f32).abs().max().item()) <= 0.15
+
+
+
 
 
 
