@@ -105,7 +105,7 @@ def test_import_does_not_pull_autograd():
 
 # --------------------------------------------------------------------------- Device tests
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="function")
 def device():
     pytest.importorskip("ttnn")
     from tt_bio.tenstorrent import get_device
