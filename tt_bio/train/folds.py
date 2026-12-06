@@ -739,21 +739,6 @@ def _dev_batch_transpose_2d(xs: list, *, fast_dtype=None, pow2: bool = False, gr
         return out_p
     m, n = int(xs[0].shape[0]), int(xs[0].shape[1])
     k = len(xs)
-    # In tape_backward (no in-place out_handles), direct per-tensor bf16 transpose+typecast and
-    # direct 1-op fp32 transpose avoid concat+slice DRAM round-trips (~1.75x faster traced).
-    if out_handles is None and (in_bf16_out_f32 or grad_mode == "direct"):
-        out_direct = []
-        for x in xs:
-            if in_bf16_out_f32:
-                xt = ttnn.transpose(x, -2, -1)
-                x32 = xt if xt.dtype == ttnn.float32 else ttnn.typecast(xt, ttnn.float32)
-                if x32 is not xt:
-                    ttnn.deallocate(xt)
-                out_direct.append(x32)
-            else:
-                out_direct.append(_transpose_grad_f32(x, "direct"))
-        return out_direct
-
     if k == 1 or ((m % 32 != 0) and (n % 32 != 0)):
         out_single = []
         for x in xs:
