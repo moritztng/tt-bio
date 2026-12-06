@@ -268,13 +268,13 @@ def default_pair_plan(*, micro_bs: int, n_pu: int, n_groups: int = 8) -> PairCkp
             compress_tri=False,
         )
     if micro_bs <= 4:
-        # Verified on 8x4 BH Galaxy (1350 MHz, 32-chip SPMD traced, ref=0, winp=18):
-        # Pure-bf16 multi-tier live scheduling keeps ALL PairTransitions (rzn=1 via ln_fwd_fused)
-        # and ALL TriangleMultiplications live with zero lossy quantization:
-        #   - hifi4 (bf16 PairTransition): 2 raw (Tier 0) + 12 BMM-only (Tier 2, evict=15),
-        #     15.65 GB retained (0.58 GB under prior default), 0/554 < 0.995 grad cosine.
-        #   - hifi2 + mlp_act (bfp8 tr_hidden_dtype): 2 raw (Tier 0) + 1 xw-kept (Tier 1, evict=7)
-        #     + 11 BMM-only (Tier 2, evict=15), 0/554 < 0.999 grad cosine.
+        # Verified on 8x4 BH Galaxy (1350 MHz, 32-chip SPMD traced, ref=0, winp=22, 0 B drift):
+        # With MeshDevice DRAM compaction + win_pre slot-sharing unlocking a 2384 MiB/bank win_pair hole:
+        #   - pure hifi4 (bf16 PairTransition + bf16 TriMul): 4 raw (Tier 0) + 10 BMM-only (Tier 2,
+        #     evict=15), >=201 MB verified inside-hole margin + ~3.0 GB free outside.
+        #   - hifi2 + pair_bmm (bfp8 a/b in TriMul BMM): 5 raw (Tier 0) + 9 BMM-only (Tier 2) +
+        #     last 2 PairTransitions keep exact bf16 zn, >=201 MB verified inside-hole margin.
+        #   - hifi2 + mlp_act (bfp8 tr_hidden_dtype): 5 raw (Tier 0) + 9 BMM-only (Tier 2).
         return PairCkptPlan(
             split_pu=True,
             biases_live=True,
@@ -286,9 +286,12 @@ def default_pair_plan(*, micro_bs: int, n_pu: int, n_groups: int = 8) -> PairCkp
             recompute_zn=True,
             compact_tri=True,
             tri_evict_mask=15,
-            tri_raw_live=min(2, 2 * n_pu),
+            tri_raw_live=min(4, 2 * n_pu),
             tri_xw_live=0,
-            mlp_act_tri_xw_live=min(1, max(0, 2 * n_pu - 2)),
+            mlp_act_tri_raw_live=min(5, 2 * n_pu),
+            mlp_act_tri_xw_live=0,
+            bmm_bfp8_tri_raw_live=min(5, 2 * n_pu),
+            bmm_bfp8_trans_keep_zn=min(2, n_pu),
         )
     # mbs >= 6: full group checkpointing with nested sublayer-split PairUpdate during recompute
     # cuts peak recompute DRAM 3.3x (9.31->2.82 GB at mbs=6, 12.4->3.76 GB at mbs=8).
