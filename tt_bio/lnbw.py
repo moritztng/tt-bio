@@ -104,7 +104,7 @@ def eligible(x, g, gamma, *, weights: bool = False, center: bool = True, do_beta
     if xs != gs:
         return _decline("shape")
     K = xs[-1]
-    if K % _TILE or len(xs) < 2 or xs[-2] % _TILE:
+    if K % _TILE or (K & (K - 1) and not weights and center) or len(xs) < 2 or xs[-2] % _TILE:
         return _decline("width")
     if any(t.memory_config().memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED for t in (x, g)):
         return _decline("sharded")
