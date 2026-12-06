@@ -751,25 +751,43 @@ class SPMDZero1Step:
             if s_blk > s_raw:
                 _append_split(None, r, s_raw, s_blk - s_raw)
 
-        packed = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, meta["full_rows"], meta["cols"]]),
-            ttnn.float32,
-            ttnn.TILE_LAYOUT,
-            dev,
-            ttnn.DRAM_MEMORY_CONFIG,
-        )
-        sh_dsts = [self._sh_grad_bufs[slot.shape] for slot, _, _, _ in slot_layout]
-        if not tile_pack_unpack_eligible(packed, chk_tensors + sh_dsts):
-            ttnn.deallocate(packed)
+        if getattr(self, "_unified_rs_oom", False):
             return None
+        packed = None
+        s1 = None
+        s0 = None
+        row_block = None
+        try:
+            packed = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, meta["full_rows"], meta["cols"]]),
+                ttnn.float32,
+                ttnn.TILE_LAYOUT,
+                dev,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            sh_dsts = [self._sh_grad_bufs[slot.shape] for slot, _, _, _ in slot_layout]
+            if not tile_pack_unpack_eligible(packed, chk_tensors + sh_dsts):
+                ttnn.deallocate(packed)
+                return None
 
-        gather_pack_tiles_f32(gather_entries, packed)
-        # 4-chip ring (ax1) first -> 8-chip ring (ax0) on 1/4th with fused scale -> 4-chip AG (ax1).
-        s1 = self._rs_axis_fast(packed, 1, cm, (cm == full_c) and not fl, nl, scale=1.0)
-        ttnn.deallocate(packed)
-        s0 = self._rs_axis_fast(s1, 0, rm, (rm == full_r) and not fl, nl, scale=scale)
-        ttnn.deallocate(s1)
-        row_block = self._ag_axis_fast(s0, 1, deallocate_input=True)
+            gather_pack_tiles_f32(gather_entries, packed)
+            # 4-chip ring (ax1) first -> 8-chip ring (ax0) on 1/4th with fused scale -> 4-chip AG (ax1).
+            s1 = self._rs_axis_fast(packed, 1, cm, (cm == full_c) and not fl, nl, scale=1.0)
+            ttnn.deallocate(packed)
+            packed = None
+            s0 = self._rs_axis_fast(s1, 0, rm, (rm == full_r) and not fl, nl, scale=scale)
+            ttnn.deallocate(s1)
+            s1 = None
+            row_block = self._ag_axis_fast(s0, 1, deallocate_input=True)
+            s0 = None
+        except RuntimeError as _exc:
+            if "Out of Memory" not in str(_exc):
+                raise
+            for _t in (row_block, s0, s1, packed):
+                if _t is not None and getattr(_t, "is_allocated", lambda: False)():
+                    ttnn.deallocate(_t)
+            self._unified_rs_oom = True
+            return None
 
         scatter_entries = [
             (self._sh_grad_bufs[slot.shape], slot_t_off, nt_shard)
@@ -826,21 +844,35 @@ class SPMDZero1Step:
         if s_blk > s_raw:
             pack_entries.append((None, s_raw, s_blk - s_raw))
 
-        local_blk = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, meta["s_rows"], meta["cols"]]),
-            ttnn.float32,
-            ttnn.TILE_LAYOUT,
-            dev,
-            ttnn.DRAM_MEMORY_CONFIG,
-        )
-        if not tile_pack_unpack_eligible(local_blk, src_tensors + dst_tensors):
-            ttnn.deallocate(local_blk)
+        if getattr(self, "_unified_ag_oom", False):
             return None
+        local_blk = None
+        full = None
+        try:
+            local_blk = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, meta["s_rows"], meta["cols"]]),
+                ttnn.float32,
+                ttnn.TILE_LAYOUT,
+                dev,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            if not tile_pack_unpack_eligible(local_blk, src_tensors + dst_tensors):
+                ttnn.deallocate(local_blk)
+                return None
 
-        if profile_sync:
-            _t0 = _time.time()
-        gather_pack_tiles_f32(pack_entries, local_blk)
-        full = self._ag_axis_fast(local_blk, 0, deallocate_input=True)
+            if profile_sync:
+                _t0 = _time.time()
+            gather_pack_tiles_f32(pack_entries, local_blk)
+            full = self._ag_axis_fast(local_blk, 0, deallocate_input=True)
+            local_blk = None
+        except RuntimeError as _exc:
+            if "Out of Memory" not in str(_exc):
+                raise
+            for _t in (full, local_blk):
+                if _t is not None and getattr(_t, "is_allocated", lambda: False)():
+                    ttnn.deallocate(_t)
+            self._unified_ag_oom = True
+            return None
         ag_dt = 0.0
         if profile_sync:
             ttnn.synchronize_device(dev)
