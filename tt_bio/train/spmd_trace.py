@@ -2556,25 +2556,31 @@ class SPMDMeshTracer:
         # and dtype match (``win_pre`` always finishes strictly before ``win_pair`` starts), reclaiming
         # ~96 MiB/bank (~805 MB/chip) outside the trace hole and skipping redundant 402 MB copies.
         shared_z_in = None
+        shared_prev_z = None
         shared_z_out = None
         if tag == "win_pre":
             z_shp, z_dt = tuple(z_init.shape), z_init.dtype
             for tw in self._win_traces.values():
                 if not isinstance(tw, dict):
                     continue
-                wz = tw.get("z_in")
-                if wz is not None and tuple(wz.shape) == z_shp and wz.dtype == z_dt:
-                    shared_z_in = wz
-                if not has_prev and tw.get("prev_in") is not None:
-                    wpz = tw["prev_in"][1]
-                    if (
-                        wpz is not None
-                        and wpz is not shared_z_in
-                        and tuple(wpz.shape) == z_shp
-                        and wpz.dtype == z_dt
-                    ):
-                        shared_z_out = wpz
-                if shared_z_in is not None or shared_z_out is not None:
+                if shared_z_in is None:
+                    wz = tw.get("z_in")
+                    if wz is not None and tuple(wz.shape) == z_shp and wz.dtype == z_dt:
+                        shared_z_in = wz
+                if (shared_z_out is None and not has_prev) or (shared_prev_z is None and has_prev):
+                    if tw.get("prev_in") is not None:
+                        wpz = tw["prev_in"][1]
+                        if (
+                            wpz is not None
+                            and wpz is not shared_z_in
+                            and tuple(wpz.shape) == z_shp
+                            and wpz.dtype == z_dt
+                        ):
+                            if not has_prev:
+                                shared_z_out = wpz
+                            else:
+                                shared_prev_z = wpz
+                if shared_z_in is not None and (shared_z_out is not None or shared_prev_z is not None):
                     break
 
         s_in = ttnn.clone(s_init)
@@ -2585,7 +2591,11 @@ class SPMDMeshTracer:
             z_in = ttnn.clone(z_init)
         c_in = ttnn.clone(c_one)
         prev_s = ttnn.clone(prev[0]) if has_prev else None
-        prev_z = ttnn.clone(prev[1]) if has_prev else None
+        if has_prev and shared_prev_z is not None:
+            prev_z = shared_prev_z
+            ttnn.copy(prev[1], prev_z)
+        else:
+            prev_z = ttnn.clone(prev[1]) if has_prev else None
         prev_in = (prev_s, prev_z) if has_prev else None
         mk_in = [None if m is None else ttnn.clone(m) for m in masks]
         s_w, z_w = _call(s_in, z_in, c_in, mk_in, prev_in)
@@ -2612,7 +2622,9 @@ class SPMDMeshTracer:
             ttnn.deallocate(sc)
             ttnn.deallocate(zc)
 
-        owned_new = [s_in, c_in, prev_s, prev_z, *mk_in, s_out]
+        owned_new = [s_in, c_in, prev_s, *mk_in, s_out]
+        if shared_prev_z is None:
+            owned_new.append(prev_z)
         if shared_z_in is None:
             owned_new.append(z_in)
         if shared_z_out is None:
@@ -3040,11 +3052,9 @@ class SPMDMeshTracer:
             return
         chunk = 16 << 20
         if mbs <= 4:
-            # Persistent optimizer/EMA buffers are pre-allocated before capture (_ensure_persistent_state),
-            # compact_high_dram_dict clears micro-step 0 fragmentation, _head_hole_per_bank=32 MiB, and
-            # win_pre reuses win_pair's z_in/prev_in[1] slots (-96 MiB/bank outside the hole), so a
-            # 160 MiB/bank reserve keeps ~120 MiB/bank contiguous outside the hole for PairBuilder bwd.
-            reserve_pb, cap_pb = 160 << 20, 2400 << 20
+            # Keep 224 MiB/bank outside the hole so both win_pre(has_prev=False/True) under Poisson
+            # depth > 2 (with shared z_in/prev_z slots) and 65+ MiB/bank CCL/xhost buffers fit cleanly.
+            reserve_pb, cap_pb = 224 << 20, 2368 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:
