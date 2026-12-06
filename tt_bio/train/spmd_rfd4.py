@@ -972,7 +972,18 @@ class SPMDZero1Step:
         import ttnn
 
         assert self.muon_plan is not None and self.muon_sharder is not None
-        wgs = self.muon_plan.width_groups if width_groups is None else width_groups
+        if width_groups is None:
+            wgs = getattr(self, "_local_rs_width_groups", None)
+            if wgs is None:
+                # Cap per-width-group packed DRAM buffer to <= 256 MB (32 MiB/bank) so 1-Galaxy
+                # --ae-backend device + hifi2 (hole=2432, lcf ~52 MiB/bank) never fragments/OOMs
+                # on a single 786 MB (94 MiB/bank) all_to_all_async_generic allocation.
+                wgs = split_width_groups_for_xhost(
+                    self.muon_plan.width_groups, self.mshape, max_chunk_bytes=256 * 1024 * 1024,
+                )
+                self._local_rs_width_groups = wgs
+        else:
+            wgs = width_groups
         if not hasattr(ttnn, "allocate_tensor_on_device"):
             return self.muon_sharder.reduce_scatter_width_groups(grads, self.device, disabled=set(disabled))
         dis = set(disabled)
