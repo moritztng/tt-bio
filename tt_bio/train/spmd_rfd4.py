@@ -2835,12 +2835,19 @@ class SPMDZero1Step:
                 _ring_red0 = float(getattr(host_ring, "reduce_s", 0.0))
                 if not hasattr(self, "_xh_wg_bufs"):
                     self._xh_wg_bufs = {}
-                xh_wgs = getattr(self, "_xh_width_groups", None)
+                _xh_wg_cache = getattr(self, "_xh_width_groups_by_dt", None)
+                if _xh_wg_cache is None:
+                    _xh_wg_cache = {}
+                    self._xh_width_groups_by_dt = _xh_wg_cache
+                xh_wgs = _xh_wg_cache.get(as_bf16)
                 if xh_wgs is None:
+                    # split_width_groups_for_xhost sizes groups in fp32 bytes (4 B/elem); double
+                    # the budget for bf16 (2 B/elem) so wire chunks stay ~96 MiB (4 vs 7 chunks).
                     xh_wgs = split_width_groups_for_xhost(
-                        self.muon_plan.width_groups, self.mshape, max_chunk_bytes=96 * 1024 * 1024,
+                        self.muon_plan.width_groups, self.mshape,
+                        max_chunk_bytes=(192 if as_bf16 else 96) * 1024 * 1024,
                     )
-                    self._xh_width_groups = xh_wgs
+                    _xh_wg_cache[as_bf16] = xh_wgs
 
                 # 1-deep double-buffered xhost pipeline:
                 # Enqueue single-buffer rem_in CCL + smallest Muon sub-group RS_2D + ROW_MAJOR

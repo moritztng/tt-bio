@@ -2669,7 +2669,12 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         pref = spmd_prefetcher._compute(step, rank_bts) if spmd_prefetcher is not None else None
                 elif can_bg_live:
                     rank_items, pref = spmd_prefetcher.get_live(
-                        step, lambda pool, s_idx=step: _fetch_live_step(s_idx, pool=pool),
+                        step,
+                        lambda pool, s_idx=step: _fetch_live_step(s_idx, pool=pool),
+                        raws_fn=lambda s_idx=step: _fetch_raws_step(s_idx),
+                        world=world,
+                        mbs=mbs,
+                        skip_cand_meta=(a.k == 1),
                     )
                     rank_bts = [it[1] for it in rank_items]
                 else:
@@ -2700,7 +2705,12 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         elif can_bg_live:
                             for s_next in range(step + 1, end_s):
                                 spmd_prefetcher.submit_live(
-                                    s_next, lambda pool, s_idx=s_next: _fetch_live_step(s_idx, pool=pool),
+                                    s_next,
+                                    lambda pool, s_idx=s_next: _fetch_live_step(s_idx, pool=pool),
+                                    raws_fn=lambda s_idx=s_next: _fetch_raws_step(s_idx),
+                                    world=world,
+                                    mbs=mbs,
+                                    skip_cand_meta=(a.k == 1),
                                 )
                 # Defer _submit_next_prefetch() until win_pre / win_pair launches (pure-C++ device window)
                 # so background CPU prep never competes for the Python GIL during fwd dispatch.
@@ -3921,6 +3931,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 res_pair=res_pair,
                 cond_reg=cond_reg,
                 prefetch_depth=max(1, int(a.prefetch_depth)),
+                live_bridge=live_bridge,
             )
             # Cap PyTorch intra-op OpenMP threads cleanly so 4-thread per-rank encode_static,
             # 28 DataLoader workers, and 8-stream xhost TCP do not oversubscribe CPU cores.

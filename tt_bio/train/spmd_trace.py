@@ -561,6 +561,13 @@ class _StaticPairSnapshot:
         self._cf_creators = list(cf.feat_creators)
         self._cf_compact = bool(getattr(cf, "compact", False))
         self._cf_ret_zero = bool(getattr(cf, "ret_zero", False))
+        self._can_pair_embed = bool(getattr(rp, "_can_pair_embed", False))
+        self._fuse_small_oh = bool(getattr(rp, "_fuse_small_oh", False))
+        self._n_scalar_states = int(getattr(rp, "_n_scalar_states", 1))
+        self._embed_has_scalar = bool(getattr(rp, "_embed_has_scalar", False))
+        self._embed_pack_bytes = int(getattr(rp, "_embed_pack_bytes", 0))
+        self._embed_w_u32 = int(getattr(rp, "_embed_w_u32", 0))
+        self._embed_shifts = getattr(rp, "_embed_shifts", None)
 
     def _apply_padding_mask(self, feats: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
         if feats.ndim == 2:
@@ -585,6 +592,18 @@ class _StaticPairSnapshot:
     def _bins_step(self, batch: dict) -> torch.Tensor:
         from .rfd4_pair import ResidentPairBuilder
         return ResidentPairBuilder._bins_step(self, batch)
+
+    def _pack_u32_from_pair_stacked(self, pair_stacked: dict, encs):
+        from .rfd4_pair import ResidentPairBuilder
+        return ResidentPairBuilder._pack_u32_from_pair_stacked(self, pair_stacked, encs)
+
+    def _pack_u32_from_encs(self, encs):
+        from .rfd4_pair import ResidentPairBuilder
+        return ResidentPairBuilder._pack_u32_from_encs(self, encs)
+
+    def _pack_u32_fields(self, u16_fields, world: int, total_elems: int):
+        from .rfd4_pair import ResidentPairBuilder
+        return ResidentPairBuilder._pack_u32_fields(self, u16_fields, world, total_elems)
 
     _slice_b1 = staticmethod(lambda batch: __import__("tt_bio.train.rfd4_pair", fromlist=["ResidentPairBuilder"]).ResidentPairBuilder._slice_b1(batch))
     _is_const_dedup = staticmethod(lambda batch, k: __import__("tt_bio.train.rfd4_pair", fromlist=["ResidentPairBuilder"]).ResidentPairBuilder._is_const_dedup(batch, k))
@@ -698,7 +717,13 @@ def _prefetch_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
             pass
         return
 
-    def _compute_local(step_idx: int, rank_bts: Sequence[Mapping[str, Any]]) -> PrefetchedStep:
+    def _compute_local(
+        step_idx: int,
+        rank_bts: Sequence[Mapping[str, Any]],
+        *,
+        stacked_all: Optional[Mapping[str, Any]] = None,
+        skip_cand_meta: bool = False,
+    ) -> PrefetchedStep:
         _tc0 = _time.perf_counter()
         world = len(rank_bts)
         k_local = int(rank_bts[0]["padding_mask"].shape[0])
@@ -782,6 +807,14 @@ def _prefetch_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
                     "scalar": sc_stacked,
                     "bins": bins_stacked,
                 }
+                if (
+                    rp_snap is not None
+                    and getattr(rp_snap, "_can_pair_embed", False)
+                    and ((e0.k * nn2) % 32 == 0)
+                ):
+                    pair_stacked["packed_u32_full"] = rp_snap._pack_u32_from_pair_stacked(
+                        pair_stacked, static_encs,
+                    )
 
         cond_extracted = None
         cond_extracted_dedup = None
@@ -800,7 +833,7 @@ def _prefetch_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
                     ]
                     cond_extracted[name] = torch.cat(parts, dim=0)
                     cond_extracted_dedup[name] = False
-        cand_meta = None if k_local == 1 else extract_cand_score_meta(rank_bts)
+        cand_meta = None if (k_local == 1 or skip_cand_meta) else extract_cand_score_meta(rank_bts)
         return PrefetchedStep(
             step_idx=step_idx,
             cf_static=cf_static,
@@ -812,6 +845,7 @@ def _prefetch_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
             pair_stacked=pair_stacked,
             cond_extracted=cond_extracted,
             cond_extracted_dedup=cond_extracted_dedup,
+            stacked_bt=stacked_all,
             bg_s=round(_time.perf_counter() - _tc0, 5),
         )
 
@@ -830,10 +864,10 @@ def _prefetch_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
                 pref = _compute_local(step_idx, rank_bts)
                 res_conn.send_bytes(_pickle.dumps(("ok", step_idx, pref), protocol=_pickle.HIGHEST_PROTOCOL))
             elif kind == "live":
-                _, step_idx, raws = cmd
+                _, step_idx, raws, world, mbs, skip_cand_meta = cmd
                 t0 = _time.perf_counter()
                 if len(raws) > 1:
-                    rank_items = list(
+                    adapted = list(
                         inner.map(
                             lambda item: live_adapter.adapt_batch(
                                 item[1], step=item[2], example_idx=item[3], name=item[0],
@@ -843,9 +877,26 @@ def _prefetch_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
                     )
                 else:
                     ex_name, raw, c_step, c_idx = raws[0]
-                    rank_items = [live_adapter.adapt_batch(raw, step=c_step, example_idx=c_idx, name=ex_name)]
+                    adapted = [live_adapter.adapt_batch(raw, step=c_step, example_idx=c_idx, name=ex_name)]
+                if int(mbs) > 1:
+                    from .rfd4_run import _single_pass_stack_rank_batches
+                    r_bts_g, st_all = _single_pass_stack_rank_batches(
+                        [it[1] for it in adapted], int(world), int(mbs),
+                    )
+                    rank_items = [
+                        (
+                            adapted[r * int(mbs)][0], r_bts_g[r], adapted[r * int(mbs)][2],
+                            adapted[r * int(mbs)][3], adapted[r * int(mbs)][4],
+                        )
+                        for r in range(int(world))
+                    ]
+                else:
+                    rank_items = adapted
+                    st_all = None
                 rank_bts = [it[1] for it in rank_items]
-                pref = _compute_local(step_idx, rank_bts)
+                pref = _compute_local(
+                    step_idx, rank_bts, stacked_all=st_all, skip_cand_meta=bool(skip_cand_meta),
+                )
                 pref.bg_s = round(_time.perf_counter() - t0, 5)
                 res_conn.send_bytes(
                     _pickle.dumps(("ok", step_idx, rank_items, pref), protocol=_pickle.HIGHEST_PROTOCOL)
@@ -877,17 +928,31 @@ class SPMDPrefetcher:
         cond_reg=None,
         max_workers: Optional[int] = None,
         prefetch_depth: int = 4,
+        live_bridge=None,
+        use_process: Optional[bool] = None,
     ):
         self.factory_split = factory_split
         self.res_pair = res_pair
         self.cond_reg = cond_reg
         self.prefetch_depth = max(1, int(prefetch_depth))
+        self._live_bridge = live_bridge
+        if use_process is None:
+            import os as _os
+            _ev = _os.environ.get("TT_BIO_PREFETCH_PROC", "1").strip().lower()
+            self._use_process = bool(
+                live_bridge is not None
+                and getattr(live_bridge, "ae_encoder", None) is None
+                and _ev not in ("0", "false", "no", "off")
+            )
+        else:
+            self._use_process = bool(use_process)
         self._n_workers = (
             4 if max_workers is None else max(1, int(max_workers))
         )
         self._inner = ThreadPoolExecutor(max_workers=self._n_workers)
         self._bg = ThreadPoolExecutor(max_workers=1)
         self._buf_lock = __import__("threading").Lock()
+        self._proc_lock = __import__("threading").Lock()
         self._pending: dict[int, Future] = {}
         self._ir_bufs: Optional[list[torch.Tensor]] = None
         self._ir_buf_shape: Optional[tuple] = None
@@ -1272,30 +1337,134 @@ class SPMDPrefetcher:
             return fut.result()
         return self._compute(step_idx, rank_bts)
 
-    def _compute_live(self, step_idx: int, fetch_fn) -> Tuple[list, PrefetchedStep]:
+    def _compute_live(
+        self,
+        step_idx: int,
+        fetch_fn,
+        *,
+        raws_fn=None,
+        world: int = 0,
+        mbs: int = 1,
+        skip_cand_meta: bool = False,
+    ) -> Tuple[list, PrefetchedStep]:
+        import os as _os
+        import pickle as _pickle
         import time as _time
+
         t0 = _time.perf_counter()
+        if raws_fn is not None and self._use_process and self._ensure_process():
+            raws = raws_fn()
+            t_raw = _time.perf_counter()
+            try:
+                with self._proc_lock:
+                    self._req_w.send_bytes(
+                        _pickle.dumps(
+                            ("live", int(step_idx), raws, int(world), int(mbs), bool(skip_cand_meta)),
+                            protocol=_pickle.HIGHEST_PROTOCOL,
+                        )
+                    )
+                    resp = _pickle.loads(self._res_r.recv_bytes())
+                if resp[0] == "ok":
+                    _, _, rank_items, pref = resp
+                    t_end = _time.perf_counter()
+                    pref.bg_s = round(t_end - t0, 5)
+                    if _os.environ.get("TT_BIO_PF_DEBUG"):
+                        print(
+                            f"[PF_DEBUG] proc step={step_idx} raws={(t_raw-t0)*1e3:.1f}ms "
+                            f"rpc={(t_end-t_raw)*1e3:.1f}ms total={(t_end-t0)*1e3:.1f}ms",
+                            flush=True,
+                        )
+                    return rank_items, pref
+                raise RuntimeError(f"prefetch worker error: {resp!r}")
+            except Exception as exc:
+                self._proc_failed = True
+                if _os.environ.get("TT_BIO_PF_DEBUG"):
+                    print(f"[PF_DEBUG] proc fallback step={step_idx}: {exc!r}", flush=True)
+                # Fall back in-process using the ALREADY-dequeued raws (never re-pull from DataLoader).
+                lb = self._live_bridge
+                adapted = list(
+                    self._inner.map(
+                        lambda item: lb.adapt_batch(
+                            item[1], step=item[2], example_idx=item[3], name=item[0],
+                        ),
+                        raws,
+                    )
+                )
+                if int(mbs) > 1:
+                    from .rfd4_run import _single_pass_stack_rank_batches
+                    r_bts_g, st_all = _single_pass_stack_rank_batches(
+                        [it[1] for it in adapted], int(world), int(mbs),
+                    )
+                    rank_items = [
+                        (
+                            adapted[r * int(mbs)][0], r_bts_g[r], adapted[r * int(mbs)][2],
+                            adapted[r * int(mbs)][3], adapted[r * int(mbs)][4],
+                        )
+                        for r in range(int(world))
+                    ]
+                else:
+                    rank_items = adapted
+                    st_all = None
+                rank_bts = [it[1] for it in rank_items]
+                pref = self._compute(
+                    step_idx, rank_bts, skip_cand_meta=bool(skip_cand_meta), stacked_all=st_all,
+                )
+                pref.bg_s = round(_time.perf_counter() - t0, 5)
+                return rank_items, pref
+
         rank_items = fetch_fn(self._inner)
         t1 = _time.perf_counter()
         rank_bts = [it[1] for it in rank_items]
-        pref = self._compute(step_idx, rank_bts)
+        pref = self._compute(step_idx, rank_bts, skip_cand_meta=bool(skip_cand_meta))
         t2 = _time.perf_counter()
         pref.bg_s = round(t2 - t0, 5)
-        import os as _os
         if _os.environ.get("TT_BIO_PF_DEBUG"):
             print(f"[PF_DEBUG] step={step_idx} fetch={(t1-t0)*1e3:.1f}ms compute={(t2-t1)*1e3:.1f}ms total={(t2-t0)*1e3:.1f}ms", flush=True)
         return rank_items, pref
 
-    def submit_live(self, step_idx: int, fetch_fn) -> None:
+    def submit_live(
+        self,
+        step_idx: int,
+        fetch_fn,
+        *,
+        raws_fn=None,
+        world: int = 0,
+        mbs: int = 1,
+        skip_cand_meta: bool = False,
+    ) -> None:
         if step_idx in self._pending:
             return
-        self._pending[step_idx] = self._bg.submit(self._compute_live, step_idx, fetch_fn)
+        self._pending[step_idx] = self._bg.submit(
+            self._compute_live,
+            step_idx,
+            fetch_fn,
+            raws_fn=raws_fn,
+            world=world,
+            mbs=mbs,
+            skip_cand_meta=skip_cand_meta,
+        )
 
-    def get_live(self, step_idx: int, fetch_fn) -> Tuple[list, PrefetchedStep]:
+    def get_live(
+        self,
+        step_idx: int,
+        fetch_fn,
+        *,
+        raws_fn=None,
+        world: int = 0,
+        mbs: int = 1,
+        skip_cand_meta: bool = False,
+    ) -> Tuple[list, PrefetchedStep]:
         fut = self._pending.pop(step_idx, None)
         if fut is not None:
             return fut.result()
-        return self._compute_live(step_idx, fetch_fn)
+        return self._compute_live(
+            step_idx,
+            fetch_fn,
+            raws_fn=raws_fn,
+            world=world,
+            mbs=mbs,
+            skip_cand_meta=skip_cand_meta,
+        )
 
     def submit_raw(self, step_idx: int, prep_fn) -> None:
         if step_idx in self._pending:
@@ -1317,6 +1486,29 @@ class SPMDPrefetcher:
             except Exception:
                 pass
         self._pending.clear()
+        if self._proc is not None:
+            try:
+                import pickle as _pickle
+                if self._req_w is not None:
+                    self._req_w.send_bytes(_pickle.dumps(("stop",), protocol=_pickle.HIGHEST_PROTOCOL))
+            except Exception:
+                pass
+            try:
+                self._proc.join(timeout=2.0)
+                if self._proc.is_alive():
+                    self._proc.terminate()
+                    self._proc.join(timeout=2.0)
+            except Exception:
+                pass
+            for conn in (self._req_w, self._res_r):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._proc = None
+            self._req_w = None
+            self._res_r = None
         self._bg.shutdown(wait=False)
         self._inner.shutdown(wait=False)
 
