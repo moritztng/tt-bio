@@ -2728,6 +2728,7 @@ class SPMDZero1Step:
         tracer=None,
         host_ring=None,
         ring_dtype: str = "fp32",
+        skip_nonfinite: bool = True,
     ) -> dict:
         """Run one synchronized SPMD optimizer step on ``MeshDevice``."""
         import time as _time
@@ -2953,6 +2954,25 @@ class SPMDZero1Step:
                     _ccl_rem_s = (_time.perf_counter() - _tr0) - _rem_state["d2h_s"]
                     _d2h_rem_s = _rem_state["d2h_s"]
 
+                # Finish remaining-grads BEFORE waiting on Muon width groups: spmd_rem_{nr,rep}
+                # were submitted first and are already complete on TCP while spmd_wg:* are still
+                # in flight over 100GbE, so rem H2D + AG_2D + scatter_unpack overlap TCP for free.
+                if _rem_single_state is not None:
+                    prepacked_rem, _wait_rem_s, _h2d_rem_s = self._reduce_remaining_single_buffer_xhost_finish(
+                        _rem_single_state, host_ring,
+                    )
+                    rem_grads = {}
+                    _rem_bytes = int(_rem_single_state["n_bytes"])
+                    _n_rem_packed = (1 if _rem_single_state["nr_sz"] > 0 else 0) + (
+                        1 if _rem_single_state["rep_sz"] > 0 else 0
+                    )
+                else:
+                    rem_grads, _wait_rem_s, _h2d_rem_s = self.reducer.reduce_packed_xhost_finish(
+                        _rem_state, host_ring, self.device,
+                    )
+                    _rem_bytes = int(_rem_state["n_bytes"])
+                    _n_rem_packed = int(_rem_state["n_packed"])
+
                 # Pipeline TCP wait -> H2D -> AG_axis1 per sub-group so H2D + AG_axis1 of group i
                 # overlaps TCP transfer of groups i+1..K-1.
                 _wait_sh_s = 0.0
@@ -2978,22 +2998,6 @@ class SPMDZero1Step:
                     _wait_sh_s += _tw1 - _tw0
                     _h2d_sh_s += _tw2 - _tw1
                     _ag1_sh_s += _tw3 - _tw2
-
-                if _rem_single_state is not None:
-                    prepacked_rem, _wait_rem_s, _h2d_rem_s = self._reduce_remaining_single_buffer_xhost_finish(
-                        _rem_single_state, host_ring,
-                    )
-                    rem_grads = {}
-                    _rem_bytes = int(_rem_single_state["n_bytes"])
-                    _n_rem_packed = (1 if _rem_single_state["nr_sz"] > 0 else 0) + (
-                        1 if _rem_single_state["rep_sz"] > 0 else 0
-                    )
-                else:
-                    rem_grads, _wait_rem_s, _h2d_rem_s = self.reducer.reduce_packed_xhost_finish(
-                        _rem_state, host_ring, self.device,
-                    )
-                    _rem_bytes = int(_rem_state["n_bytes"])
-                    _n_rem_packed = int(_rem_state["n_packed"])
 
                 _t_p4 = _time.perf_counter()
                 if xhost_phase is not None or profile_sync:
@@ -3163,16 +3167,17 @@ class SPMDZero1Step:
             _t_gn0 = _time.time()
 
         # 2. Schedule & exact global norms + dead_grads across all 558 params (MeshDevice-safe).
+        # Defer mutating opt.steps / beta*_pow until gradients pass the finite check so a
+        # synchronized NaN/Inf skip leaves optimizer state and EMA completely untouched.
         lr_now = opt.lr if opt.schedule is None else float(opt.schedule(opt.steps))
         lr_muon = (
             lr_now if (opt.muon is None or opt.muon.schedule is None)
             else float(opt.muon.schedule(opt.steps))
         )
-        opt.steps += 1
-        opt.beta1_pow *= opt.beta1
-        opt.beta2_pow *= opt.beta2
-        bc1 = 1.0 - opt.beta1_pow
-        bc2 = 1.0 - opt.beta2_pow
+        next_beta1_pow = opt.beta1_pow * opt.beta1
+        next_beta2_pow = opt.beta2_pow * opt.beta2
+        bc1 = 1.0 - next_beta1_pow
+        bc2 = 1.0 - next_beta2_pow
 
         dead: set[str] = set()
         ordered_slots = [slot for wg in self.muon_plan.width_groups for slot in wg.buckets]
@@ -3338,13 +3343,66 @@ class SPMDZero1Step:
                             adam_sq += p_sq
                 off += bk.k * s0
 
-        muon_gnorm = math.sqrt(max(sh_sq + rem_muon_sq, 0.0))
-        adam_gnorm = math.sqrt(max(adam_sq, 0.0))
-        clip_muon = opt.clip_coef(muon_gnorm)
-        clip_adam = opt.clip_coef(adam_gnorm)
+        muon_sq_total = sh_sq + rem_muon_sq
+        muon_gnorm = (
+            math.sqrt(muon_sq_total)
+            if (math.isfinite(muon_sq_total) and muon_sq_total >= 0.0)
+            else (float("nan") if math.isnan(muon_sq_total) else float("inf"))
+        )
+        adam_gnorm = (
+            math.sqrt(adam_sq)
+            if (math.isfinite(adam_sq) and adam_sq >= 0.0)
+            else (float("nan") if math.isnan(adam_sq) else float("inf"))
+        )
         opt.last_grad_norm = adam_gnorm
         opt.last_grad_norm_muon = muon_gnorm
         opt.last_dead_grads = frozenset(dead)
+
+        if skip_nonfinite and not (math.isfinite(muon_gnorm) and math.isfinite(adam_gnorm)):
+            keep_sh = {id(t) for t in self._sh_grad_bufs.values()}
+            for g_sh in grad_shards.values():
+                if g_sh is not None and id(g_sh) not in keep_sh and g_sh.is_allocated():
+                    ttnn.deallocate(g_sh)
+            keep_packed = {id(t) for t in self._gnorm_pack_bufs.values()} | {
+                id(t) for t in self._rem_grad_bufs.values()
+            }
+            for _bk, g_b, _flags in packed_rem_muon:
+                if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
+                    ttnn.deallocate(g_b)
+            for _bk, g_b, _flags in packed_adam:
+                if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
+                    ttnn.deallocate(g_b)
+            if not skip_reduce_for_broken_arm:
+                for nm, g in rem_grads.items():
+                    if g is not None and g is not dev_grads.get(nm):
+                        _safe_dealloc(g)
+            if free_grads:
+                for nm, g in dev_grads.items():
+                    if g is not None and g.is_allocated() and nm not in skip:
+                        ttnn.deallocate(g)
+            out = {
+                "step": opt.steps,
+                "lr": lr_now,
+                "lr_muon": lr_muon,
+                "grad_norm": adam_gnorm,
+                "grad_norm_muon": muon_gnorm,
+                "clip": 0.0,
+                "clip_adam": 0.0,
+                "clip_muon": 0.0,
+                "dead_grads": dead,
+                "skipped_nan": True,
+            }
+            if host_ring is not None and host_ring.world > 1 and not skip_reduce_for_broken_arm:
+                out["xhost_sync_s"] = round(xhost_sync_s, 5)
+                if xhost_phase:
+                    out["xhost_phase"] = xhost_phase
+            return out
+
+        opt.steps += 1
+        opt.beta1_pow = next_beta1_pow
+        opt.beta2_pow = next_beta2_pow
+        clip_muon = opt.clip_coef(muon_gnorm)
+        clip_adam = opt.clip_coef(adam_gnorm)
 
         # 3. Phase B + unsharded Muon + AdamW + EMA: single MeshTrace (Trace A) when steady-state.
         if profile_sync:

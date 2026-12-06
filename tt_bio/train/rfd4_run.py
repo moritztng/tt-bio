@@ -3021,6 +3021,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             pool=pool, dev_masters=opt.master,
                             prefetched=pref, factory_split=factory_split,
                             need_s0=False, skip_last_cond=True,
+                            tracer=spmd_tracer,
                         )
                         if cond_reg is not None and cond_reg.has_target("cond"):
                             cond_ext_c = _cond_ext_full_for("cond")
@@ -3060,6 +3061,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             glue, rank_bts, mk[0], step_depth, trunk.dtype, dev,
                             pool=pool, dev_masters=opt.master,
                             prefetched=pref, factory_split=factory_split,
+                            tracer=spmd_tracer,
                         )
                     else:
                         s0_tt = put_sharded(s0, dev, dtype=ttnn.float32)
@@ -3107,6 +3109,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             glue, rank_bts, mk[0], step_depth, trunk.dtype, dev,
                             pool=pool, dev_masters=opt.master,
                             prefetched=pref, factory_split=factory_split,
+                            tracer=spmd_tracer,
                         )
                     else:
                         s0_tt = put_sharded(s0, dev, dtype=ttnn.float32)
@@ -3529,9 +3532,10 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     ctx["s_i_br"].add_grad(ttnn.clone(d_s_i))
                     for cb, dcb in zip(ctx["c_br"], d_c):
                         cb.add_grad(ttnn.clone(dcb))
-                # d_z_in is a read-only trace output slot; ag.backward keeps root grads without
-                # retiring them (same as the capture branch below). Clear .grad right after so
-                # we avoid a 402.65 MB (48 MiB/bank) temporary clone outside the trace hole.
+                # Pass persistent trace output d_z_in directly into ag.backward (read-only on roots;
+                # detach .grad immediately after so tape exit never deallocates the trace slot).
+                # Avoids a 402 MB (48 MiB/bank) contiguous ttnn.clone that can fragment-OOM under
+                # multi-host xhost + d=9.
                 ag.backward([ctx["z_in_pre"]], [d_z_in])
                 ctx["z_in_pre"].grad = None
                 if ctx.get("seq_cond_state") is not None:
@@ -4422,8 +4426,32 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             else:
                                 dev_grads[kg] = gg
 
+                from tt_bio.train.xhost import sync_step_finite
+                _terms_d = extra.get("terms") or {}
+                _prl = extra.get("per_rank_losses") or ()
+                _local_loss_ok = (
+                    math.isfinite(float(loss))
+                    and all(v is None or math.isfinite(float(v)) for v in _terms_d.values())
+                    and all(v is not None and math.isfinite(float(v)) for v in _prl)
+                )
+                _ring_loss_ok = (
+                    True
+                    if a.grad_dump
+                    else sync_step_finite(_local_loss_ok, host_ring, break_reduce=a.break_spmd_reduce)
+                )
+
                 xhost_sync_s = 0.0
-                if spmd_opt is not None or host_ring is None or host_ring.world <= 1 or a.break_spmd_reduce:
+                if not _ring_loss_ok:
+                    _fskip = set(free_skip) if free_skip else set()
+                    for _gp in host_glue_params.values():
+                        _gp.grad = None
+                    for _nm, _g in list(dev_grads.items()):
+                        if _g is not None and _g.is_allocated() and _nm not in _fskip:
+                            ttnn.deallocate(_g)
+                    dev_grads.clear()
+                    ttnn.synchronize_device(dev)
+                    t2b = time.time()
+                elif spmd_opt is not None or host_ring is None or host_ring.world <= 1 or a.break_spmd_reduce:
                     # Upload only the tiny non-pair host-glue + cond.* grads (~1.87 M elems = 7.5 MB).
                     # Under --mesh, MeshBridge.backward_ups() already summed host-glue grads across
                     # all `world` chips, and SPMDZero1Step passes `replicated_names=host_glue_params`
@@ -4580,7 +4608,19 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                                           pair_precision=meta["pair_precision"])), flush=True)
                     return 0
                 mark("opt")
-                if spmd_opt is not None:
+                if not _ring_loss_ok:
+                    _lr_skip = opt.lr if opt.schedule is None else float(opt.schedule(opt.steps))
+                    opt.last_grad_norm = float("nan")
+                    opt.last_grad_norm_muon = float("nan")
+                    opt_info = {
+                        "step": opt.steps,
+                        "lr": _lr_skip,
+                        "grad_norm": float("nan"),
+                        "grad_norm_muon": float("nan"),
+                        "dead_grads": set(),
+                        "skipped_nan": True,
+                    }
+                elif spmd_opt is not None:
                     opt_info = spmd_opt.step(
                         dev_grads, free_grads=True,
                         skip_reduce_for_broken_arm=a.break_spmd_reduce,
@@ -4595,6 +4635,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         xhost_sync_s = float(opt_info["xhost_sync_s"])
                 else:
                     opt_info = opt.step(dev_grads, free_grads=True)
+                _skipped_nan = bool(opt_info.get("skipped_nan", False))
                 dead = set(opt_info["dead_grads"]) | {nm for nm in names if nm not in opt.master}
                 if ax:
                     order = sorted(names)
@@ -4603,11 +4644,12 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 ttnn.synchronize_device(dev)
                 t2c = time.time()
                 mark("rebuild")
-                if spmd_tracer is not None:
-                    spmd_tracer.run_refold(dfolds, opt.master, refold_dev_hook)
-                    _sync_host_glue_params()
-                else:
-                    dfolds.refold(opt.master, on_refold=refold_hook)
+                if not _skipped_nan:
+                    if spmd_tracer is not None:
+                        spmd_tracer.run_refold(dfolds, opt.master, refold_dev_hook)
+                        _sync_host_glue_params()
+                    else:
+                        dfolds.refold(opt.master, on_refold=refold_hook)
                 ttnn.synchronize_device(dev)
                 t3 = time.time()
                 del s, z, st
@@ -4676,6 +4718,9 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 step_d_log = (cur["depth"] if real else
                               (int(depths_seq[step % len(depths_seq)]) if depths_seq else
                                (int(a.depth_override) if a.depth_override > 0 else a.depth)))
+                if _skipped_nan:
+                    spmd_fields["skipped_nan"] = True
+                    spmd_fields["nan_local"] = not _local_loss_ok
                 if cond_reg is not None:
                     _cd = hashlib.sha256(b"".join(
                         p.detach().cpu().float().numpy().tobytes()

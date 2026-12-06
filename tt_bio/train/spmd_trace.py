@@ -1388,6 +1388,7 @@ def cand_conds_and_s0_device(
     factory_split: Optional[FactoryStaticSplit] = None,
     need_s0: bool = True,
     skip_last_cond: bool = False,
+    tracer: Optional["SPMDMeshTracer"] = None,
 ) -> Tuple[Any, list[Any]]:
     """Compute grad-off candidate ``(s0_tt, ck_tt)`` directly on ``device`` in exact fp32 HiFi4.
 
@@ -1435,24 +1436,25 @@ def cand_conds_and_s0_device(
             if int(cf_2d.shape[-1]) < cf_pad_dim:
                 cf_2d = torch.nn.functional.pad(cf_2d, (0, cf_pad_dim - int(cf_2d.shape[-1])))
             dyn_row_const = True
-            off = 0
-            for b in rank_bts:
-                k_b = int(b["padding_mask"].shape[0])
-                mask_b = b["padding_mask"]
-                m_bool = mask_b > 0.5
-                first_idx = m_bool.to(torch.int64).argmax(dim=-1)
-                k_idx = torch.arange(k_b, device=mask_b.device)
-                ones_m = m_bool.any(dim=-1, keepdim=True).to(torch.float32)
-                parts, _ = factory_split.cf.eval_dynamic(b, grad=False)
-                for feat, c0, c1 in parts:
-                    f0 = feat[k_idx, first_idx]
-                    if not bool(((feat == f0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):
-                        dyn_row_const = False
+            if factory_split.cf.dynamic_specs:
+                off = 0
+                for b in rank_bts:
+                    k_b = int(b["padding_mask"].shape[0])
+                    mask_b = b["padding_mask"]
+                    m_bool = mask_b > 0.5
+                    first_idx = m_bool.to(torch.int64).argmax(dim=-1)
+                    k_idx = torch.arange(k_b, device=mask_b.device)
+                    ones_m = m_bool.any(dim=-1, keepdim=True).to(torch.float32)
+                    parts, _ = factory_split.cf.eval_dynamic(b, grad=False)
+                    for feat, c0, c1 in parts:
+                        f0 = feat[k_idx, first_idx]
+                        if not bool(((feat == f0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):
+                            dyn_row_const = False
+                            break
+                        cf_2d[off:off + k_b, c0:c1] = f0 * ones_m
+                    if not dyn_row_const:
                         break
-                    cf_2d[off:off + k_b, c0:c1] = f0 * ones_m
-                if not dyn_row_const:
-                    break
-                off += k_b
+                    off += k_b
             if dyn_row_const:
                 cf_base_2d = cf_2d
             else:
@@ -1543,12 +1545,14 @@ def cand_conds_and_s0_device(
                 ttnn.deallocate(m_f32)
             return s0_tt, []
 
-        w_cf_tt, own_w_cf = _w_or_put("glue.cond_factory.linear_out.weight", cf.linear_out.weight, pad32=True)
-        w_t1_1, own_t1_1 = _w_or_put("glue.transition_c_1.swish_linear.0.weight", t1.swish_linear[0].weight)
-        w_t1_2, own_t1_2 = _w_or_put("glue.transition_c_1.linear_out.weight", t1.linear_out.weight)
-        w_t2_1, own_t2_1 = _w_or_put("glue.transition_c_2.swish_linear.0.weight", t2.swish_linear[0].weight)
-        w_t2_2, own_t2_2 = _w_or_put("glue.transition_c_2.linear_out.weight", t2.linear_out.weight)
-        half = int(w_t1_1.shape[0]) // 2
+        _cc_wkeys = (
+            "glue.cond_factory.linear_out.weight",
+            "glue.transition_c_1.swish_linear.0.weight",
+            "glue.transition_c_1.linear_out.weight",
+            "glue.transition_c_2.swish_linear.0.weight",
+            "glue.transition_c_2.linear_out.weight",
+        )
+        _cc_u_max = 32
 
         dummy_b = {
             "padding_mask": rank_bts[0]["padding_mask"][:1, :1],
@@ -1556,8 +1560,9 @@ def cand_conds_and_s0_device(
         }
 
         if cf_base_2d is not None:
-            # Row-constant fast path: pack all U unique recycle_remaining states into [world*U*K, 1, cf_pad]
-            # -> ONE linear_out + ONE transition_c_1 + ONE transition_c_2 on [U*K, 1, 256] per chip (~5 ms!).
+            # Row-constant fast path: pack all U unique recycle_remaining states into [world*K, 32, cf_pad]
+            # (tile-aligned on dim1=32 -> 10x fewer tiles than [world*U*K, 1, cf_pad] and 100% trace-safe!)
+            # -> ONE linear_out + ONE transition_c_1 + ONE transition_c_2 (~0.4 ms traced).
             uniq_keys: list[Optional[int]] = []
             cyc_to_u: list[int] = []
             seen_k: dict[Optional[int], int] = {}
@@ -1572,44 +1577,137 @@ def cand_conds_and_s0_device(
                 [(b["padding_mask"] > 0.5).any(dim=-1, keepdim=True).to(torch.float32) for b in rank_bts],
                 dim=0,
             ).reshape(world, k_local, 1)  # [world, K, 1]
-            cf_u_h = cf_base_2d.reshape(world, 1, k_local, cf_pad_dim).expand(world, u_cnt, k_local, cf_pad_dim).clone()
-            with torch.no_grad():
-                for ui, key in enumerate(uniq_keys):
-                    if key is not None and rem_dim > 0:
-                        rv = rem_creator({**dummy_b, "recycle_remaining": key}).to(torch.float32).reshape(1, 1, rem_dim)
-                        cf_u_h[:, ui, :, rem_col0:rem_col0 + rem_dim] = rv * ones_all
-            cf_u_flat = cf_u_h.reshape(world * u_cnt * k_local, 1, cf_pad_dim).contiguous()
-            cf_u_tt = put_sharded(cf_u_flat, device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-            c0_u = _exact_f32_mm(cf_u_tt, w_cf_tt, transpose_b=True, cfg=cfg)
-            ttnn.deallocate(cf_u_tt)
 
-            uk_loc = u_cnt * k_local
+            def _run_cand_mlp_ops(cf_in_tt, dim0: int, dim1: int, w_cf_raw, w_t1_1_, w_t1_2_, w_t2_1_, w_t2_2_, *, pad_w_cf: bool):
+                if pad_w_cf:
+                    w_cf_p, own_w_cf_p = _pad_cols_32_dev(w_cf_raw)
+                else:
+                    w_cf_p, own_w_cf_p = w_cf_raw, False
+                c0_u = _exact_f32_mm(cf_in_tt, w_cf_p, transpose_b=True, cfg=cfg)
+                if own_w_cf_p:
+                    ttnn.deallocate(w_cf_p)
+                half_ = int(w_t1_1_.shape[0]) // 2
 
-            def _transition_1d(x_in, w1, w2):
-                h = _exact_f32_mm(x_in, w1, transpose_b=True, cfg=cfg)
-                a = ttnn.slice(h, [0, 0, 0], [uk_loc, 1, half])
-                g = ttnn.slice(h, [0, 0, half], [uk_loc, 1, 2 * half])
-                ttnn.deallocate(h)
-                sig = _accurate_sigmoid(g)
-                sg = ttnn.multiply(g, sig)
-                ttnn.deallocate(sig)
-                ttnn.deallocate(g)
-                sw = ttnn.multiply(sg, a)
-                ttnn.deallocate(sg)
-                ttnn.deallocate(a)
-                out = _exact_f32_mm(sw, w2, transpose_b=True, cfg=cfg)
-                ttnn.deallocate(sw)
-                return out
+                def _tr1d(x_in, w1, w2):
+                    h = _exact_f32_mm(x_in, w1, transpose_b=True, cfg=cfg)
+                    a = ttnn.slice(h, [0, 0, 0], [dim0, dim1, half_])
+                    g = ttnn.slice(h, [0, 0, half_], [dim0, dim1, 2 * half_])
+                    ttnn.deallocate(h)
+                    sig = _accurate_sigmoid(g)
+                    sg = ttnn.multiply(g, sig)
+                    ttnn.deallocate(sig)
+                    ttnn.deallocate(g)
+                    sw = ttnn.multiply(sg, a)
+                    ttnn.deallocate(sg)
+                    ttnn.deallocate(a)
+                    out = _exact_f32_mm(sw, w2, transpose_b=True, cfg=cfg)
+                    ttnn.deallocate(sw)
+                    return out
 
-            c1_u = _transition_1d(c0_u, w_t1_1, w_t1_2)
-            ttnn.deallocate(c0_u)
-            c2_u = _transition_1d(c1_u, w_t2_1, w_t2_2)
-            ttnn.deallocate(c1_u)
-            if trunk_dtype != ttnn.float32:
-                c2_out = ttnn.typecast(c2_u, trunk_dtype)
-                ttnn.deallocate(c2_u)
-            else:
-                c2_out = c2_u
+                c1_u = _tr1d(c0_u, w_t1_1_, w_t1_2_)
+                ttnn.deallocate(c0_u)
+                c2_u = _tr1d(c1_u, w_t2_1_, w_t2_2_)
+                ttnn.deallocate(c1_u)
+                if trunk_dtype != ttnn.float32:
+                    c2_o = ttnn.typecast(c2_u, trunk_dtype)
+                    ttnn.deallocate(c2_u)
+                else:
+                    c2_o = c2_u
+                return c2_o
+
+            can_trace_cc = (
+                tracer is not None
+                and tracer.enabled
+                and getattr(tracer, "_hole_ready", False)
+                and getattr(tracer, "_head_scratch", None) is not None
+                and dev_masters is not None
+                and u_cnt <= _cc_u_max
+                and all(k in dev_masters for k in _cc_wkeys)
+            )
+            c2_out = None
+            c2_owned = True
+            c2_layout_ku = False
+            if can_trace_cc:
+                cc_cache = getattr(tracer, "_cand_cond_traces", None)
+                if cc_cache is None:
+                    cc_cache = {}
+                    tracer._cand_cond_traces = cc_cache
+                w_refs = tuple(dev_masters[k] for k in _cc_wkeys)
+                cc_key = (k_local, cf_pad_dim, str(trunk_dtype), *(id(w) for w in w_refs))
+                cc_tr = cc_cache.get(cc_key)
+                if cc_tr is None:
+                    # Capture one fixed [k_local, 32, cf_pad] trace (~392 KB persistent DRAM across all depths 1..32).
+                    owned_cc: list[Any] = []
+                    try:
+                        cf_zero = torch.zeros((world * k_local, _cc_u_max, cf_pad_dim), dtype=torch.float32)
+                        cf_slot = put_sharded(cf_zero, device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+                        owned_cc.append(cf_slot)
+                        # Eager warmup + output slot allocation (warm ttnn.copy on [k_local, u_max, d_c] too!).
+                        c2_warm = _run_cand_mlp_ops(cf_slot, k_local, _cc_u_max, *w_refs, pad_w_cf=True)
+                        c2_slot = ttnn.clone(c2_warm)
+                        owned_cc.append(c2_slot)
+                        ttnn.copy(c2_warm, c2_slot)
+                        ttnn.deallocate(c2_warm)
+                        ttnn.synchronize_device(device)
+
+                        def _cap_cc():
+                            with ag.no_grad():
+                                c2_t = _run_cand_mlp_ops(cf_slot, k_local, _cc_u_max, *w_refs, pad_w_cf=True)
+                                ttnn.copy(c2_t, c2_slot)
+                                ttnn.deallocate(c2_t)
+
+                        tids = tracer._capture_head_runs([_cap_cc])
+                        tracer._track(*owned_cc)
+                        cc_tr = {"tid": tids[0], "cf_slot": cf_slot, "c2_slot": c2_slot, "u_max": _cc_u_max}
+                        cc_cache[cc_key] = cc_tr
+                    except Exception as exc:
+                        for t in owned_cc:
+                            _safe_dealloc(t)
+                        cc_tr = "eager"
+                        cc_cache[cc_key] = "eager"
+                        tracer.refusal_reasons.append(f"cand_cond:{type(exc).__name__}:{exc}")
+
+                if isinstance(cc_tr, dict):
+                    u_m = int(cc_tr["u_max"])
+                    cf_u_h = torch.zeros((world, k_local, u_m, cf_pad_dim), dtype=torch.float32)
+                    cf_b_view = cf_base_2d.reshape(world, k_local, 1, cf_pad_dim)
+                    cf_u_h[:, :, :u_cnt, :] = cf_b_view
+                    with torch.no_grad():
+                        for ui, key in enumerate(uniq_keys):
+                            if key is not None and rem_dim > 0:
+                                rv = rem_creator({**dummy_b, "recycle_remaining": key}).to(torch.float32).reshape(1, 1, rem_dim)
+                                cf_u_h[:, :, ui, rem_col0:rem_col0 + rem_dim] = rv * ones_all
+                    cf_u_flat = cf_u_h.reshape(world * k_local, u_m, cf_pad_dim).contiguous()
+                    cf_u_tt = put_sharded(cf_u_flat, device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+                    ttnn.copy(cf_u_tt, cc_tr["cf_slot"])
+                    ttnn.deallocate(cf_u_tt)
+                    ttnn.execute_trace(device, cc_tr["tid"], cq_id=0, blocking=False)
+                    tracer.stats["cand_cond_replay"] = tracer.stats.get("cand_cond_replay", 0) + 1
+                    c2_out = cc_tr["c2_slot"]
+                    c2_owned = False
+                    c2_layout_ku = True
+
+            if c2_out is None:
+                w_cf_tt, own_w_cf = _w_or_put("glue.cond_factory.linear_out.weight", cf.linear_out.weight, pad32=True)
+                w_t1_1, own_t1_1 = _w_or_put("glue.transition_c_1.swish_linear.0.weight", t1.swish_linear[0].weight)
+                w_t1_2, own_t1_2 = _w_or_put("glue.transition_c_1.linear_out.weight", t1.linear_out.weight)
+                w_t2_1, own_t2_1 = _w_or_put("glue.transition_c_2.swish_linear.0.weight", t2.swish_linear[0].weight)
+                w_t2_2, own_t2_2 = _w_or_put("glue.transition_c_2.linear_out.weight", t2.linear_out.weight)
+                cf_u_h = cf_base_2d.reshape(world, 1, k_local, cf_pad_dim).expand(world, u_cnt, k_local, cf_pad_dim).clone()
+                with torch.no_grad():
+                    for ui, key in enumerate(uniq_keys):
+                        if key is not None and rem_dim > 0:
+                            rv = rem_creator({**dummy_b, "recycle_remaining": key}).to(torch.float32).reshape(1, 1, rem_dim)
+                            cf_u_h[:, ui, :, rem_col0:rem_col0 + rem_dim] = rv * ones_all
+                cf_u_flat = cf_u_h.reshape(world * u_cnt * k_local, 1, cf_pad_dim).contiguous()
+                cf_u_tt = put_sharded(cf_u_flat, device, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+                c2_out = _run_cand_mlp_ops(
+                    cf_u_tt, u_cnt * k_local, 1, w_cf_tt, w_t1_1, w_t1_2, w_t2_1, w_t2_2, pad_w_cf=False,
+                )
+                ttnn.deallocate(cf_u_tt)
+                for wt, own in ((w_cf_tt, own_w_cf), (w_t1_1, own_t1_1), (w_t1_2, own_t1_2), (w_t2_1, own_t2_1), (w_t2_2, own_t2_2)):
+                    if own:
+                        ttnn.deallocate(wt)
 
             d_c = int(c2_out.shape[-1])
             if mk_tok is not None:
@@ -1628,16 +1726,28 @@ def cand_conds_and_s0_device(
                 own_bm = True
 
             u_devs = []
-            for ui in range(u_cnt):
-                if u_cnt == 1:
-                    cu_1 = c2_out
-                else:
-                    cu_1 = ttnn.slice(c2_out, [ui * k_local, 0, 0], [(ui + 1) * k_local, 1, d_c])
-                cu_full = ttnn.multiply(bcast_m, cu_1)
-                if cu_1 is not c2_out:
+            if c2_layout_ku:
+                c2_rm = ttnn.to_layout(c2_out, ttnn.ROW_MAJOR_LAYOUT)
+                for ui in range(u_cnt):
+                    cu_rm = ttnn.slice(c2_rm, [0, ui, 0], [k_local, ui + 1, d_c])
+                    cu_1 = ttnn.to_layout(cu_rm, ttnn.TILE_LAYOUT)
+                    ttnn.deallocate(cu_rm)
+                    cu_full = ttnn.multiply(bcast_m, cu_1)
                     ttnn.deallocate(cu_1)
-                u_devs.append(cu_full)
-            ttnn.deallocate(c2_out)
+                    u_devs.append(cu_full)
+                ttnn.deallocate(c2_rm)
+            else:
+                for ui in range(u_cnt):
+                    if u_cnt == 1 and c2_owned:
+                        cu_1 = c2_out
+                    else:
+                        cu_1 = ttnn.slice(c2_out, [ui * k_local, 0, 0], [(ui + 1) * k_local, 1, d_c])
+                    cu_full = ttnn.multiply(bcast_m, cu_1)
+                    if cu_1 is not c2_out:
+                        ttnn.deallocate(cu_1)
+                    u_devs.append(cu_full)
+            if c2_owned:
+                ttnn.deallocate(c2_out)
             if own_bm:
                 ttnn.deallocate(bcast_m)
 
@@ -1650,7 +1760,16 @@ def cand_conds_and_s0_device(
                     ck_tt.append(u_devs[ui])
                 else:
                     ck_tt.append(ttnn.clone(u_devs[ui]))
+            if m_f32_owned and m_f32 is not None:
+                ttnn.deallocate(m_f32)
+            return s0_tt, ck_tt
         else:
+            w_cf_tt, own_w_cf = _w_or_put("glue.cond_factory.linear_out.weight", cf.linear_out.weight, pad32=True)
+            w_t1_1, own_t1_1 = _w_or_put("glue.transition_c_1.swish_linear.0.weight", t1.swish_linear[0].weight)
+            w_t1_2, own_t1_2 = _w_or_put("glue.transition_c_1.linear_out.weight", t1.linear_out.weight)
+            w_t2_1, own_t2_1 = _w_or_put("glue.transition_c_2.swish_linear.0.weight", t2.swish_linear[0].weight)
+            w_t2_2, own_t2_2 = _w_or_put("glue.transition_c_2.linear_out.weight", t2.linear_out.weight)
+            half = int(w_t1_1.shape[0]) // 2
             if int(cf_base_h.shape[-1]) < cf_pad_dim:
                 cf_base_pad = torch.nn.functional.pad(cf_base_h, (0, cf_pad_dim - int(cf_base_h.shape[-1])))
             else:
@@ -2215,17 +2334,18 @@ class DeviceWinnerGlue:
                 if int(cf_2d.shape[-1]) < self._cf_pad_in:
                     cf_2d = torch.nn.functional.pad(cf_2d, (0, self._cf_pad_in - int(cf_2d.shape[-1])))
                 m_bool = mask > 0.5
-                first_idx = m_bool.to(torch.int64).argmax(dim=-1)
-                ex_idx = torch.arange(n_ex, device=mask.device)
                 ones_m = m_bool.any(dim=-1, keepdim=True).to(torch.float32)
                 dyn_row_const = True
-                for feat, c0, c1 in cf_parts:
-                    fd = feat.detach()
-                    f0 = fd[ex_idx, first_idx]
-                    if not bool(((fd == f0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):
-                        dyn_row_const = False
-                        break
-                    cf_2d[:, c0:c1] = f0 * ones_m
+                if cf_parts:
+                    first_idx = m_bool.to(torch.int64).argmax(dim=-1)
+                    ex_idx = torch.arange(n_ex, device=mask.device)
+                    for feat, c0, c1 in cf_parts:
+                        fd = feat.detach()
+                        f0 = fd[ex_idx, first_idx]
+                        if not bool(((fd == f0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):
+                            dyn_row_const = False
+                            break
+                        cf_2d[:, c0:c1] = f0 * ones_m
                 if dyn_row_const and rem_dim > 0:
                     if recycle_remaining is not None:
                         rem_creator = self.split.cf.rem_creator
@@ -2235,6 +2355,8 @@ class DeviceWinnerGlue:
                         elif rv.ndim == 3 and int(rv.shape[1]) == 1:
                             cf_2d[:, rem_col0:rem_col0 + rem_dim] = rv[:, 0, :] * ones_m
                         else:
+                            first_idx = m_bool.to(torch.int64).argmax(dim=-1)
+                            ex_idx = torch.arange(n_ex, device=mask.device)
                             rv3 = _fc_expand(rv, n_tok)
                             r0 = rv3[ex_idx, first_idx]
                             if bool(((rv3 == r0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):

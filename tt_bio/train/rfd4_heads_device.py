@@ -541,35 +541,40 @@ def compute_heads_loss_and_seeds_device(
         for lp in loss_parts:
             ttnn.deallocate(lp)
 
-    # Optional signed_volume_weight > 0.0 (only reads tiny [n_ex, n_tok, 3] ca_t).
+    # Optional signed_volume_weight > 0.0 (only reads tiny [n_ex, n_tok, 3] ca_t when valid tet exist).
     sv_loss_np = None
     if signed_volume_weight > 0.0:
         n_tok = int(stacked_bw["padding_mask"].shape[1])
         n_ex = int(stacked_bw["padding_mask"].shape[0])
-        ca_cpu = read_sharded(ca_raw, dev)[:, :n_tok, :3].to(torch.float64)
         sup_bb = prep["sup_bb"]
         lw_f64 = prep["lw_f64"]
         sup_sv = sup_bb if lw_f64 is None else (sup_bb & (lw_f64 > 0.0))
-        t_ca = _as_torch(stacked_bw["t"]["bb_ca"]).to(torch.float64)[:, None, None]
-        e_ca = prep["emit_bb"].unsqueeze(-1).to(torch.float64)
-        pred = (_as_torch(stacked_bw["x_t"]["bb_ca"]).to(torch.float64) + (1.0 - t_ca) * ca_cpu) * e_ca
-        sv_l, dp = RO.signed_volume_loss(
-            pred.numpy(),
-            _as_torch(stacked_bw["x_1"]["bb_ca"]).numpy(),
-            _as_torch(stacked_bw["tetrahedral_vertices"]).numpy(),
-            sup_sv.numpy(),
-        )
-        sv_loss_np = np.asarray(sv_l, dtype=np.float64)
-        dp_v = (
-            torch.from_numpy(np.ascontiguousarray(dp, dtype=np.float64))
-            * (float(signed_volume_weight) * float(grad_scale) * (1.0 - t_ca) * e_ca)
-        ).to(torch.float32)
-        dp_pad = _pad_tok(dp_v, n_pad).contiguous()
-        dp_tt = put_sharded(dp_pad, dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
-        d_ca_new = ttnn.add(d_ca_tt, dp_tt)
-        ttnn.deallocate(d_ca_tt)
-        ttnn.deallocate(dp_tt)
-        d_ca_tt = d_ca_new
+        tet_t = _as_torch(stacked_bw["tetrahedral_vertices"]).to(torch.int64)
+        if not bool(((tet_t[..., 0] >= 0) & sup_sv).any().item()):
+            sv_loss_np = np.zeros(n_ex, dtype=np.float64)
+        else:
+            ca_cpu = read_sharded(ca_raw, dev)[:, :n_tok, :3].to(torch.float64)
+            t_ca = _as_torch(stacked_bw["t"]["bb_ca"]).to(torch.float64)[:, None, None]
+            e_ca = prep["emit_bb"].unsqueeze(-1).to(torch.float64)
+            pred = (_as_torch(stacked_bw["x_t"]["bb_ca"]).to(torch.float64) + (1.0 - t_ca) * ca_cpu) * e_ca
+            sv_l, dp = RO.signed_volume_loss(
+                pred,
+                _as_torch(stacked_bw["x_1"]["bb_ca"]),
+                tet_t,
+                sup_sv,
+            )
+            sv_loss_np = np.asarray(sv_l, dtype=np.float64)
+            if bool(np.any(dp)):
+                dp_v = (
+                    torch.from_numpy(np.ascontiguousarray(dp, dtype=np.float64))
+                    * (float(signed_volume_weight) * float(grad_scale) * (1.0 - t_ca) * e_ca)
+                ).to(torch.float32)
+                dp_pad = _pad_tok(dp_v, n_pad).contiguous()
+                dp_tt = put_sharded(dp_pad, dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
+                d_ca_new = ttnn.add(d_ca_tt, dp_tt)
+                ttnn.deallocate(d_ca_tt)
+                ttnn.deallocate(dp_tt)
+                d_ca_tt = d_ca_new
 
     return {
         "loss_packed_tt": loss_packed_tt,
