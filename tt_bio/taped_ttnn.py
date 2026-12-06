@@ -1487,6 +1487,19 @@ def _k_trimul_out_gate(shipped, args, kwargs):
     return ag._tape(out_v, [p_out, xw], make, reads=(0, 1))
 
 
+def _in_proj_fwd(xv, w_cat_v, cfg, mc, dtype):
+    """Run fused `in_proj + g_out` forward through `pair_mm.matmul` first when armed."""
+    from . import pair_mm as _pmm
+    from .tenstorrent import _dtype, _in_proj_matmul
+    if _pmm.armed():
+        out = _pmm.matmul(
+            xv, w_cat_v, compute_kernel_config=cfg, dtype=(dtype or _dtype()), memory_config=mc
+        )
+        if out is not None:
+            return out
+    return _in_proj_matmul(xv, w_cat_v, cfg, mc, None, dtype=dtype)
+
+
 @_kernel("trimul_in_proj_gout")
 def _k_trimul_in_proj_gout(shipped, args, kwargs):
     """Taped entry for `trimul_fused.trimul_in_proj_gout(x, w_gp, w_gout, ckc, mc, dtype=...)`.
@@ -1501,10 +1514,9 @@ def _k_trimul_in_proj_gout(shipped, args, kwargs):
     cfg = args[3]
     mc = args[4]
     dtype = args[5] if len(args) > 5 else kwargs.get("dtype")
-    from .tenstorrent import _in_proj_matmul
     with ag._no_param_scan():
         w_cat_v = ttnn.concat([w_gp.value, w_go.value], dim=-1)
-        out_v = _in_proj_matmul(x.value, w_cat_v, cfg, mc, None, dtype=dtype)
+        out_v = _in_proj_fwd(x.value, w_cat_v, cfg, mc, dtype)
     from . import trimul_fused as TF
     TF.STATS["in_proj_gout"][0] += 1
     w_cat_box = [w_cat_v if x.requires_grad else None]
@@ -1559,11 +1571,10 @@ def _k_trimul_in_proj_gout_pg(shipped, args, kwargs):
     cfg = args[5]
     mc = args[6]
     dtype = args[7] if len(args) > 7 else kwargs.get("dtype")
-    from .tenstorrent import _in_proj_matmul
     from . import trimul_fused as TF
     with ag._no_param_scan():
         w_cat_v = TF.pack_in_proj_weights(p_in.value, g_in.value, g_out.value, bank_split)
-        out_v = _in_proj_matmul(x.value, w_cat_v, cfg, mc, None, dtype=dtype)
+        out_v = _in_proj_fwd(x.value, w_cat_v, cfg, mc, dtype)
     TF.STATS["in_proj_gout_pg"][0] += 1
     w_cat_box = [w_cat_v if x.requires_grad else None]
     if not x.requires_grad:
@@ -2185,6 +2196,8 @@ def _taped_verb(qual, shipped):
     if qual == "linear":
         # The shipped pair modules call `ttnn.linear` directly; `ops.linear` asks `pair_mm` first.
         shipped = functools.partial(_pair_mm.or_linear, shipped)
+    elif qual == "experimental.minimal_matmul":
+        shipped = functools.partial(_pair_mm.or_minimal_matmul, shipped)
     impl = _VERBS.get(qual)
     always = qual in _ALWAYS_DISPATCH
 

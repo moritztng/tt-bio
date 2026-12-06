@@ -99,9 +99,955 @@ def _load_depths(depths_csv: str, depths_from: str) -> list[int]:
     return out
 
 
+def _slice_stacked_dict(stacked: dict, s0: int, s1: int, total_b: int, *, first_item: dict | None = None) -> dict:
+    """Slice ``[s0:s1]`` along dim 0 of every batch-aligned tensor in ``stacked`` (zero-copy views)."""
+    import torch
+
+    out = {}
+    for k, v in stacked.items():
+        if torch.is_tensor(v) and v.ndim >= 1 and int(v.shape[0]) == total_b:
+            out[k] = v[s0:s1]
+        elif isinstance(v, dict):
+            sub_first = first_item.get(k) if isinstance(first_item, dict) else None
+            out[k] = _slice_stacked_dict(v, s0, s1, total_b, first_item=sub_first)
+        elif first_item is not None and k in first_item:
+            out[k] = first_item[k]
+        else:
+            out[k] = v
+    return out
+
+
+def _single_pass_stack_rank_batches(
+    batch_list: list[dict],
+    world: int,
+    mbs: int,
+    *,
+    keys=None,
+) -> tuple[list[dict], dict]:
+    """Stack ``world * mbs`` single-example dicts once and return zero-copy per-rank views.
+
+    Replaces ``world`` separate ``stack_batches(mbs)`` calls plus a second ``stack_batches(world)``
+    with a single ``torch.cat`` pass over all ``world * mbs`` examples.
+    """
+    from .mesh_dp import stack_batches
+
+    total_b = world * mbs
+    if len(batch_list) != total_b:
+        raise ValueError(f"expected {total_b} batches, got {len(batch_list)}")
+    stacked_all = stack_batches(batch_list, keys=keys)
+    # Determine actual leading batch dimension (each item may have batch >= 1).
+    k_per_item = int(batch_list[0]["padding_mask"].shape[0])
+    total_rows = total_b * k_per_item
+    k_rank = mbs * k_per_item
+    rank_bts = [
+        _slice_stacked_dict(
+            stacked_all, r * k_rank, (r + 1) * k_rank, total_rows,
+            first_item=batch_list[r * mbs],
+        )
+        for r in range(world)
+    ]
+    return rank_bts, stacked_all
+
+
+class _KeyTrackingDict(dict):
+    """Thin dict proxy that records every top-level key read by static feature builders."""
+
+    def __init__(self, base: dict):
+        super().__init__(base)
+        self.accessed: set[str] = set()
+
+    def __getitem__(self, key):
+        self.accessed.add(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        self.accessed.add(key)
+        return super().get(key, default)
+
+    def __contains__(self, key):
+        self.accessed.add(key)
+        return super().__contains__(key)
+
+
+class _FullPairSnapshot:
+    """Picklable CPU-only mirror of ``ResidentPairBuilder`` supporting ``encode_static_batch``.
+
+    Extends ``_StaticPairSnapshot`` with the scalar metadata required by
+    ``ResidentPairBuilder.encode_static_batch`` and ``_pack_u32_from_pair_stacked`` so the
+    spawned worker subprocess builds ``packed_u32_full`` off the main thread.
+    """
+
+    def __init__(self, rp):
+        from .spmd_trace import _StaticPairSnapshot
+
+        base = _StaticPairSnapshot(rp)
+        self._bins_grid = base._bins_grid
+        self.large_oh = base.large_oh
+        self.small_oh = base.small_oh
+        self.scalar_meta = base.scalar_meta
+        self._n_bin = base._n_bin
+        self.const_w = base.const_w
+        self.misc_w = base.misc_w
+        self._cf_creators = base._cf_creators
+        self._cf_compact = base._cf_compact
+        self._cf_ret_zero = base._cf_ret_zero
+        self._can_pair_embed = bool(getattr(rp, "_can_pair_embed", False))
+        self._embed_has_scalar = bool(getattr(rp, "_embed_has_scalar", False))
+        self._embed_pack_bytes = int(getattr(rp, "_embed_pack_bytes", 0))
+        self._embed_w_u32 = int(getattr(rp, "_embed_w_u32", 0))
+        self._fuse_small_oh = bool(getattr(rp, "_fuse_small_oh", False))
+        self._n_scalar_states = int(getattr(rp, "_n_scalar_states", 1))
+
+    def _apply_padding_mask(self, feats, padding_mask):
+        if feats.ndim == 2:
+            m = (padding_mask > 0.5).any(dim=-1, keepdim=True).to(feats.dtype)
+            return feats * m
+        return feats * padding_mask.to(feats.dtype).unsqueeze(-1)
+
+    def extract_pair_cond_feats(self, batch: dict):
+        import torch
+
+        if self._cf_ret_zero or not self._cf_compact:
+            return None
+        with torch.no_grad():
+            parts = [fc(batch) for fc in self._cf_creators]
+            if not all(p.ndim == 2 for p in parts):
+                return None
+            feats = torch.cat(parts, dim=-1)
+            return self._apply_padding_mask(feats, batch["padding_mask"])
+
+    def encode_static(self, batch: dict):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder.encode_static(self, batch)
+
+    def encode_static_batch(self, rank_bts, *, stacked=None, force: bool = False):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder.encode_static_batch(self, rank_bts, stacked=stacked, force=force)
+
+    def _pack_u32_from_pair_stacked(self, pair_stacked: dict, encs):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder._pack_u32_from_pair_stacked(self, pair_stacked, encs)
+
+    def _pack_u32_fields(self, u16_fields, world: int, total_elems: int):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder._pack_u32_fields(self, u16_fields, world, total_elems)
+
+    def _bins_step(self, batch: dict):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder._bins_step(self, batch)
+
+    @staticmethod
+    def _direct_scalar_acc(*args, **kwargs):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder._direct_scalar_acc(*args, **kwargs)
+
+    @staticmethod
+    def _slice_b1(batch: dict):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder._slice_b1(batch)
+
+    @staticmethod
+    def _is_const_dedup(batch: dict, k: int):
+        from .rfd4_pair import ResidentPairBuilder
+
+        return ResidentPairBuilder._is_const_dedup(batch, k)
+
+
+class _ShmOverflow(Exception):
+    pass
+
+
+def _torch_dtype_by_name(name: str):
+    import torch
+
+    return getattr(torch, name.split(".")[-1])
+
+
+def _pack_tensors_to_shm(obj, shm_buf, state: list[int]):
+    """Copy every ``torch.Tensor`` in ``obj`` into 64B-aligned slices of ``shm_buf``."""
+    import torch
+
+    if torch.is_tensor(obj):
+        tc = obj.detach().contiguous()
+        shape = tuple(int(d) for d in tc.shape)
+        dt_str = str(tc.dtype)
+        nbytes = tc.numel() * tc.element_size()
+        if nbytes == 0:
+            return ("_SHM_E_", shape, dt_str)
+        off = (state[0] + 63) & ~63
+        if off + nbytes > len(shm_buf):
+            raise _ShmOverflow(f"need {off + nbytes} > {len(shm_buf)}")
+        dst = torch.frombuffer(shm_buf, dtype=torch.uint8, count=nbytes, offset=off)
+        dst.copy_(tc.view(torch.uint8).reshape(-1))
+        state[0] = off + nbytes
+        return ("_SHM_T_", off, nbytes, shape, dt_str)
+    if isinstance(obj, dict):
+        return {k: _pack_tensors_to_shm(v, shm_buf, state) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_pack_tensors_to_shm(v, shm_buf, state) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_pack_tensors_to_shm(v, shm_buf, state) for v in obj)
+    return obj
+
+
+def _unpack_tensors_from_shm(desc, shm_buf):
+    """Reconstruct zero-copy ``torch.Tensor`` views from ``shm_buf`` descriptors."""
+    import torch
+
+    if isinstance(desc, tuple) and desc:
+        tag = desc[0]
+        if tag == "_SHM_T_":
+            _, off, nbytes, shape, dt_str = desc
+            dt = _torch_dtype_by_name(dt_str)
+            return torch.frombuffer(shm_buf, dtype=torch.uint8, count=nbytes, offset=off).view(dt).view(shape)
+        if tag == "_SHM_E_":
+            _, shape, dt_str = desc
+            return torch.empty(shape, dtype=_torch_dtype_by_name(dt_str))
+        return tuple(_unpack_tensors_from_shm(v, shm_buf) for v in desc)
+    if isinstance(desc, dict):
+        return {k: _unpack_tensors_from_shm(v, shm_buf) for k, v in desc.items()}
+    if isinstance(desc, list):
+        return [_unpack_tensors_from_shm(v, shm_buf) for v in desc]
+    return desc
+
+
+def _reconstruct_static_encs_from_pair_stacked(pair_stacked: dict, enc_meta: list[tuple[int, int, bool]]):
+    """Rebuild zero-copy per-rank ``EncodedPair`` views directly from ``pair_stacked``."""
+    from .rfd4_pair import EncodedPair
+
+    dedup_all = bool(pair_stacked.get("dedup_all", False))
+    oh_list = pair_stacked["onehot"]
+    sc_t = pair_stacked.get("scalar")
+    bins_t = pair_stacked["bins"]
+    out = []
+    for r, (k, n, rd) in enumerate(enc_meta):
+        nn2 = n * n
+        k_c = 1 if (dedup_all and k > 1) else k
+        b_c_r = 1 if rd else k
+        out.append(
+            EncodedPair(
+                k=k,
+                n=n,
+                bins_step=bins_t[r].reshape(k, nn2),
+                idx_onehot=[(kind, st[r].reshape(k_c, nn2)[:b_c_r]) for kind, st in oh_list],
+                idx_scalar=(sc_t[r].reshape(k_c, nn2)[:b_c_r] if sc_t is not None else None),
+                dedup=rd,
+                gamma=None,
+                beta=None,
+                fallback_const=None,
+            )
+        )
+    return out
+
+
+def _static_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
+    """Zero-GIL OS worker process for static-pool SPMD batch stacking + feature prefetch.
+
+    Runs in its own OS process with its own Python GIL (immune to ``ttnn.to_torch`` and
+    ``ttnn.synchronize_device`` GIL locks), writing output tensors directly into a
+    pre-allocated 3-slot POSIX ``SharedMemory`` ring (zero IPC copy, zero FD churn).
+    """
+    import pickle as _pickle
+    import sys as _sys
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    from multiprocessing import shared_memory as _shm
+
+    shms = []
+    inner = None
+    try:
+        meta = _pickle.loads(init_bytes)
+        for p in meta["sys_path"]:
+            if p not in _sys.path:
+                _sys.path.append(p)
+        import torch
+        from tt_bio.train.spmd_rfd4 import select_rank_batches
+
+        cfg = _pickle.loads(meta["payload_bytes"])
+        if torch.get_num_threads() > 4:
+            torch.set_num_threads(4)
+        if cfg.get("torch_rng_state") is not None:
+            torch.set_rng_state(cfg["torch_rng_state"])
+
+        cf_snap = cfg["cf_snap"]
+        ir_snap = cfg["ir_snap"]
+        cf_pad_in: int = cfg["cf_pad_in"]
+        ir_pad_in: int = cfg["ir_pad_in"]
+        rp_snap = cfg["rp_snap"]
+        cond_reg = cfg["cond_reg"]
+        pool_slim: list[dict] = cfg["pool_slim"]
+        world: int = cfg["world"]
+        mbs: int = cfg["mbs"]
+        host_world: int = cfg["host_world"]
+        host_rank: int = cfg["host_rank"]
+        win_keys: set[str] | None = cfg["win_keys"]
+        n_workers: int = max(1, int(cfg.get("n_workers", 4)))
+        shm_names: list[str] = cfg["shm_names"]
+
+        shms = [_shm.SharedMemory(name=nm, create=False) for nm in shm_names]
+        # Parent owns and unlinks the ring segments; unregister in child to avoid spurious
+        # resource_tracker warnings on shutdown (Python < 3.13 lacks track=False).
+        try:
+            from multiprocessing import resource_tracker as _rt
+            for s in shms:
+                _rt.unregister(s._name, "shared_memory")
+        except Exception:
+            pass
+        inner = _TPE(max_workers=n_workers)
+        res_conn.send_bytes(_pickle.dumps(("ok", None), protocol=_pickle.HIGHEST_PROTOCOL))
+    except Exception as exc:
+        for s in shms:
+            try:
+                s.close()
+            except Exception:
+                pass
+        try:
+            res_conn.send_bytes(_pickle.dumps(("init_err", repr(exc)), protocol=_pickle.HIGHEST_PROTOCOL))
+        except Exception:
+            pass
+        return
+
+    def _compute_step(step_idx: int) -> dict:
+        t0 = _time.perf_counter()
+        if mbs == 1:
+            b_idx, rank_bts, stacked_all = select_rank_batches(
+                pool_slim, step_idx * host_world + host_rank, world, stack=True,
+            )
+            k_local = int(rank_bts[0]["padding_mask"].shape[0])
+        else:
+            b_idx, _, _ = select_rank_batches(
+                pool_slim, step_idx * host_world + host_rank, world * mbs, stack=False,
+            )
+            rank_bts, stacked_all = _single_pass_stack_rank_batches(
+                [pool_slim[i] for i in b_idx], world, mbs,
+            )
+            k_local = int(rank_bts[0]["padding_mask"].shape[0])
+
+        n_tok = int(stacked_all["padding_mask"].shape[1])
+        mask_cand = stacked_all["padding_mask"]
+
+        with torch.no_grad():
+            cf_static_2d = cf_snap.try_build_static_2d(stacked_all, pad_to=cf_pad_in)
+            cf_static = None if cf_static_2d is not None else cf_snap.build_static_template(stacked_all, pad_to=cf_pad_in)
+            ir_static = torch.zeros((world * k_local, n_tok, ir_pad_in), dtype=torch.float32)
+            ir_snap.build_static_template_into(stacked_all, ir_static)
+
+            static_encs = None
+            pair_stacked = None
+            pair_cond_feats = None
+            if rp_snap is not None:
+                batched_enc = rp_snap.encode_static_batch(rank_bts, stacked=stacked_all)
+                if batched_enc is not None:
+                    static_encs, pair_stacked = batched_enc
+                else:
+                    static_encs = (
+                        list(inner.map(rp_snap.encode_static, rank_bts))
+                        if world > 1 else [rp_snap.encode_static(rank_bts[0])]
+                    )
+                    if all(e is not None for e in static_encs):
+                        e0 = static_encs[0]
+                        nn2 = e0.n * e0.n
+                        dedup_all = all(e.dedup for e in static_encs)
+                        b_c = 1 if dedup_all else e0.k
+                        if not any(e.fallback_const is not None for e in static_encs):
+                            def _exp(t, e_dedup: bool):
+                                if (not dedup_all) and e_dedup:
+                                    return t.expand(e0.k, *t.shape[1:]).contiguous()
+                                return t
+
+                            oh_stacked = [
+                                (
+                                    kind,
+                                    torch.cat(
+                                        [_exp(e.idx_onehot[pos][1], e.dedup).reshape(1, b_c * nn2) for e in static_encs],
+                                        dim=0,
+                                    ).contiguous(),
+                                )
+                                for pos, (kind, _) in enumerate(e0.idx_onehot)
+                            ]
+                            sc_stacked = None
+                            if rp_snap.misc_w > 0:
+                                sc_stacked = torch.cat(
+                                    [_exp(e.idx_scalar, e.dedup).reshape(1, b_c * nn2) for e in static_encs],
+                                    dim=0,
+                                ).contiguous()
+                            bins_stacked = torch.cat(
+                                [e.bins_step.reshape(1, e0.k * nn2) for e in static_encs], dim=0,
+                            ).contiguous()
+                            pair_stacked = {
+                                "dedup_all": dedup_all,
+                                "onehot": oh_stacked,
+                                "scalar": sc_stacked,
+                                "bins": bins_stacked,
+                            }
+                            if rp_snap._can_pair_embed and ((e0.k * nn2) % 32 == 0):
+                                pair_stacked["packed_u32_full"] = rp_snap._pack_u32_from_pair_stacked(
+                                    pair_stacked, static_encs,
+                                )
+                            if e0.k == 1:
+                                idx_list = [t for _, t in oh_stacked]
+                                if sc_stacked is not None:
+                                    idx_list.append(sc_stacked)
+                                idx_list.append(bins_stacked)
+                                pair_stacked["idx_all"] = torch.stack(idx_list, dim=1).contiguous()
+                pcf_all = rp_snap.extract_pair_cond_feats(stacked_all)
+                if pcf_all is not None:
+                    pair_cond_feats = [pcf_all[r * k_local:(r + 1) * k_local].contiguous() for r in range(world)]
+                else:
+                    pair_cond_feats = [None] * world
+
+            cond_extracted = None
+            cond_extracted_dedup = None
+            if cond_reg is not None:
+                cond_extracted = {}
+                cond_extracted_dedup = {}
+                for ch in cond_reg._channels.values():
+                    raw = ch._extract(stacked_all).detach()
+                    if k_local > 1 and int(raw.shape[0]) == world * k_local:
+                        vr = raw.reshape(world, k_local, *raw.shape[1:])
+                        if torch.equal(vr, vr[:, :1].expand_as(vr)):
+                            cond_extracted[ch.spec.name] = vr[:, 0].contiguous()
+                            cond_extracted_dedup[ch.spec.name] = True
+                            continue
+                    cond_extracted[ch.spec.name] = raw.contiguous()
+                    cond_extracted_dedup[ch.spec.name] = False
+
+        if win_keys is not None:
+            stacked_bw = {k: stacked_all[k] for k in win_keys if k in stacked_all}
+        else:
+            stacked_bw = stacked_all
+
+        # Use lightweight static_encs_meta when pair_stacked holds all underlying buffers.
+        enc_meta = None
+        encs_fallback = None
+        if static_encs is not None:
+            if pair_stacked is not None and not any(e.fallback_const is not None for e in static_encs):
+                enc_meta = [(int(e.k), int(e.n), bool(e.dedup)) for e in static_encs]
+            else:
+                encs_fallback = static_encs
+
+        return {
+            "step_idx": step_idx,
+            "b_idx": list(b_idx),
+            "k_local": k_local,
+            "cf_static": cf_static,
+            "cf_static_2d": cf_static_2d,
+            "ir_static": ir_static,
+            "pair_stacked": pair_stacked,
+            "enc_meta": enc_meta,
+            "encs_fallback": encs_fallback,
+            "pair_cond_feats": pair_cond_feats,
+            "cond_extracted": cond_extracted,
+            "cond_extracted_dedup": cond_extracted_dedup,
+            "stacked_bw": stacked_bw,
+            "mask_cand": mask_cand,
+            "bg_s": round(_time.perf_counter() - t0, 5),
+        }
+
+    try:
+        while True:
+            try:
+                raw_msg = req_conn.recv_bytes()
+            except EOFError:
+                break
+            cmd = _pickle.loads(raw_msg)
+            if cmd[0] == "stop":
+                break
+            if cmd[0] == "step":
+                _, step_idx, slot_idx = cmd
+                res = _compute_step(step_idx)
+                try:
+                    state = [0]
+                    desc = _pack_tensors_to_shm(res, shms[slot_idx].buf, state)
+                    res_conn.send_bytes(
+                        _pickle.dumps(("shm", step_idx, slot_idx, desc), protocol=_pickle.HIGHEST_PROTOCOL)
+                    )
+                except _ShmOverflow:
+                    res_conn.send_bytes(
+                        _pickle.dumps(("raw", step_idx, res), protocol=_pickle.HIGHEST_PROTOCOL)
+                    )
+    except Exception as exc:
+        try:
+            res_conn.send_bytes(_pickle.dumps(("err", repr(exc)), protocol=_pickle.HIGHEST_PROTOCOL))
+        except Exception:
+            pass
+    finally:
+        if inner is not None:
+            inner.shutdown(wait=False)
+        for s in shms:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _static_pool_subprocess_entry(req_fd: int, res_fd: int) -> None:
+    """Subprocess entry point invoked via ``subprocess.Popen`` (never re-imports ``__main__``)."""
+    from multiprocessing.connection import Connection as _Conn
+
+    req_conn = _Conn(int(req_fd), writable=False)
+    res_conn = _Conn(int(res_fd), readable=False)
+    try:
+        init_bytes = req_conn.recv_bytes()
+        _static_pool_worker_main(init_bytes, req_conn, res_conn)
+    finally:
+        try:
+            req_conn.close()
+        except Exception:
+            pass
+        try:
+            res_conn.close()
+        except Exception:
+            pass
+
+
+class _StaticPoolProcessPrefetcher:
+    """Zero-GIL OS subprocess prefetcher with a 3-slot POSIX ``SharedMemory`` ring buffer.
+
+    Eliminates ``select_mb_s``, ``submit_next_pref_s``, and ``pref_get_s`` GIL starvation on the
+    static-pool SPMD path while computing every step freshly from ``batch_pool`` (zero cross-step
+    caching) and keeping ``0`` FD churn across arbitrary step counts.
+    """
+
+    def __init__(
+        self,
+        *,
+        factory_split,
+        res_pair,
+        cond_reg,
+        batch_pool: list[dict],
+        world: int,
+        mbs: int,
+        host_world: int,
+        host_rank: int,
+        win_keys: set[str] | None,
+        n_slots: int = 3,
+        n_workers: int = 4,
+    ):
+        import atexit as _atexit
+        import multiprocessing as _mp
+        import pickle as _pickle
+        import sys as _sys
+        from multiprocessing import shared_memory as _shm
+        from .spmd_trace import _StaticOneFactorySnapshot
+
+        self._proc = None
+        self._req_w = None
+        self._res_r = None
+        self._shms: list = []
+        self._n_slots = max(2, int(n_slots))
+        self._pending: dict[int, int] = {}
+        self._ready: dict[int, tuple] = {}
+        self._closed = False
+        self._last_views: list = []
+        self.world = int(world)
+        self.mbs = int(mbs)
+
+        factory_split.ensure_probed(batch_pool[0])
+        cf_full_in = int(factory_split.glue.cond_factory.linear_out.weight.shape[1])
+        ir_full_in = int(factory_split.glue.init_repr_factory.linear_out.weight.shape[1])
+        cf_pad_in = ((cf_full_in + 31) // 32) * 32
+        ir_pad_in = ((ir_full_in + 31) // 32) * 32
+
+        cf_snap = _StaticOneFactorySnapshot(factory_split.cf)
+        ir_snap = _StaticOneFactorySnapshot(factory_split.ir)
+        rp_snap = _FullPairSnapshot(res_pair) if res_pair is not None else None
+
+        # Discover exact set of keys touched by static feature builders + pair + cond + win_keys.
+        # Fork torch RNG so probing never perturbs the deterministic training RNG stream.
+        import torch as _torch
+        with _torch.random.fork_rng(devices=[]):
+            needed_keys = _discover_static_needed_keys(
+                batch_pool[0], cf_snap, ir_snap, rp_snap, cond_reg, win_keys,
+            )
+        if needed_keys is not None:
+            pool_slim = [{k: v for k, v in b.items() if k in needed_keys} for b in batch_pool]
+        else:
+            pool_slim = list(batch_pool)
+
+        # Conservative per-slot SHM sizing from actual problem geometry (64 MiB floor, 2x headroom).
+        n_tok = int(batch_pool[0]["padding_mask"].shape[1])
+        k_per_item = int(batch_pool[0]["padding_mask"].shape[0])
+        tot_b = world * mbs * k_per_item
+        est_bytes = (
+            tot_b * n_tok * ir_pad_in * 4
+            + tot_b * n_tok * cf_pad_in * 4
+            + tot_b * n_tok * n_tok * 4 * 8
+            + tot_b * n_tok * 64
+        )
+        slot_bytes = max(64 << 20, int(est_bytes * 2))
+
+        try:
+            self._shms = [_shm.SharedMemory(create=True, size=slot_bytes) for _ in range(self._n_slots)]
+            payload = {
+                "cf_snap": cf_snap,
+                "ir_snap": ir_snap,
+                "cf_pad_in": cf_pad_in,
+                "ir_pad_in": ir_pad_in,
+                "rp_snap": rp_snap,
+                "cond_reg": cond_reg,
+                "pool_slim": pool_slim,
+                "world": int(world),
+                "mbs": int(mbs),
+                "host_world": int(host_world),
+                "host_rank": int(host_rank),
+                "win_keys": set(win_keys) if win_keys is not None else None,
+                "n_workers": int(n_workers),
+                "shm_names": [s.name for s in self._shms],
+                "torch_rng_state": _torch.get_rng_state(),
+            }
+            payload_bytes = _pickle.dumps(payload, protocol=_pickle.HIGHEST_PROTOCOL)
+            init_bytes = _pickle.dumps(
+                {"sys_path": list(_sys.path), "payload_bytes": payload_bytes},
+                protocol=_pickle.HIGHEST_PROTOCOL,
+            )
+            import subprocess as _sp
+            from multiprocessing.connection import Connection as _Conn
+
+            req_r_fd, req_w_fd = os.pipe()
+            res_r_fd, res_w_fd = os.pipe()
+            _entry = (
+                "import sys; "
+                "from tt_bio.train.rfd4_run import _static_pool_subprocess_entry; "
+                "_static_pool_subprocess_entry(int(sys.argv[1]), int(sys.argv[2]))"
+            )
+            _env = dict(os.environ)
+            # Ensure tt_bio is importable even when running from a source checkout via sys.path.
+            _pp = _env.get("PYTHONPATH", "")
+            _extra_pp = os.pathsep.join(p for p in _sys.path if p)
+            if _extra_pp:
+                _env["PYTHONPATH"] = f"{_extra_pp}{os.pathsep}{_pp}" if _pp else _extra_pp
+            proc = _sp.Popen(
+                [_sys.executable, "-c", _entry, str(req_r_fd), str(res_w_fd)],
+                pass_fds=(req_r_fd, res_w_fd),
+                close_fds=True,
+                env=_env,
+            )
+            os.close(req_r_fd)
+            os.close(res_w_fd)
+            req_w = _Conn(req_w_fd, readable=False)
+            res_r = _Conn(res_r_fd, writable=False)
+            req_w.send_bytes(init_bytes)
+            status = _pickle.loads(res_r.recv_bytes())
+            if status[0] != "ok":
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    proc.kill()
+                req_w.close()
+                res_r.close()
+                raise RuntimeError(f"worker init failed: {status[1]}")
+            self._proc = proc
+            self._req_w = req_w
+            self._res_r = res_r
+            _atexit.register(self.close)
+        except Exception:
+            self.close()
+            raise
+
+    def submit(self, step_idx: int) -> None:
+        import pickle as _pickle
+
+        if self._closed or step_idx in self._pending or step_idx in self._ready:
+            return
+        slot_idx = step_idx % self._n_slots
+        self._pending[step_idx] = slot_idx
+        self._req_w.send_bytes(_pickle.dumps(("step", int(step_idx), int(slot_idx)), protocol=_pickle.HIGHEST_PROTOCOL))
+
+    def get(self, step_idx: int):
+        import pickle as _pickle
+        from .spmd_trace import PrefetchedStep
+
+        if step_idx not in self._pending and step_idx not in self._ready:
+            self.submit(step_idx)
+        while step_idx not in self._ready:
+            msg = _pickle.loads(self._res_r.recv_bytes())
+            kind = msg[0]
+            if kind == "err":
+                raise RuntimeError(f"_StaticPoolProcessPrefetcher worker error: {msg[1]}")
+            if kind == "shm":
+                _, s_idx, slot_idx, desc = msg
+                self._pending.pop(s_idx, None)
+                self._ready[s_idx] = ("shm", slot_idx, desc)
+            elif kind == "raw":
+                _, s_idx, res = msg
+                self._pending.pop(s_idx, None)
+                self._ready[s_idx] = ("raw", -1, res)
+            else:
+                raise RuntimeError(f"unexpected worker message: {kind}")
+
+        tag, slot_idx, payload = self._ready.pop(step_idx)
+        if tag == "shm":
+            res = _unpack_tensors_from_shm(payload, self._shms[slot_idx].buf)
+        else:
+            res = payload
+
+        pair_stacked = res["pair_stacked"]
+        if res["enc_meta"] is not None and pair_stacked is not None:
+            static_encs = _reconstruct_static_encs_from_pair_stacked(pair_stacked, res["enc_meta"])
+        else:
+            static_encs = res["encs_fallback"]
+
+        pref = PrefetchedStep(
+            step_idx=int(res["step_idx"]),
+            cf_static=res["cf_static"],
+            ir_static=res["ir_static"],
+            static_encs=static_encs,
+            pair_cond_feats=res["pair_cond_feats"],
+            cand_meta=None,
+            cf_static_2d=res["cf_static_2d"],
+            pair_stacked=pair_stacked,
+            cond_extracted=res["cond_extracted"],
+            cond_extracted_dedup=res["cond_extracted_dedup"],
+            stacked_bt=res["stacked_bw"],
+            bg_s=float(res["bg_s"]),
+        )
+        return pref, res["stacked_bw"], res["mask_cand"], res["b_idx"], int(res["k_local"])
+
+    def close(self) -> None:
+        import gc as _gc
+        import pickle as _pickle
+
+        if self._closed:
+            return
+        self._closed = True
+        self._ready.clear()
+        self._pending.clear()
+        self._last_views.clear()
+        if self._req_w is not None:
+            try:
+                self._req_w.send_bytes(_pickle.dumps(("stop",), protocol=_pickle.HIGHEST_PROTOCOL))
+            except Exception:
+                pass
+            try:
+                self._req_w.close()
+            except Exception:
+                pass
+            self._req_w = None
+        if self._res_r is not None:
+            try:
+                self._res_r.close()
+            except Exception:
+                pass
+            self._res_r = None
+        if self._proc is not None:
+            try:
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        self._proc.kill()
+                    except Exception:
+                        pass
+            self._proc = None
+        if self._shms:
+            _gc.collect()
+            for s in self._shms:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+                try:
+                    s.unlink()
+                except Exception:
+                    pass
+            self._shms = []
+
+
+def _discover_static_needed_keys(
+    sample_bt: dict,
+    cf_snap,
+    ir_snap,
+    rp_snap,
+    cond_reg,
+    win_keys: set[str] | None,
+) -> set[str] | None:
+    """Record every top-level key read by static feature builders on ``sample_bt``."""
+    import torch
+
+    try:
+        proxy = _KeyTrackingDict(sample_bt)
+        with torch.no_grad():
+            cf_snap.try_build_static_2d(proxy)
+            cf_snap.build_static_template(proxy)
+            ir_snap.build_static_template(proxy)
+            if rp_snap is not None:
+                rp_snap.encode_static(proxy)
+                rp_snap.extract_pair_cond_feats(proxy)
+            if cond_reg is not None:
+                for ch in cond_reg._channels.values():
+                    ch._extract(proxy)
+        keys = set(proxy.accessed)
+        keys.update((
+            "padding_mask",
+            "x_t",
+            "bond_mask",
+            "bond_order",
+            "is_aromatic",
+            "token_bond_path_length",
+            "canonical_polymer_ordering",
+            "na_ss_pair",
+            "na_ss_pair_mask",
+            "molecule_iid",
+            "molecule_entity_id",
+            "condition_index-group_1_token",
+        ))
+        if win_keys is not None:
+            keys.update(win_keys)
+        return keys
+    except Exception:
+        return None
+
+
+class _TracedGradAccum:
+    """Persistent fp32 gradient accumulator using ``MeshTrace`` for ``serial_accum > 1``.
+
+    Pre-allocates persistent fp32 buffers once after ``spmd_tracer._hole_ready`` and captures
+    two ``run_in_place_trace`` graphs (``acc_mb0`` copy + ``acc_add`` in-place ``ttnn.add``)
+    keyed on exact static buffer addresses and dynamic tensor signatures. Preserves 100%
+    bit-exact fp32 gradient sums and ``0 B`` steady-state DRAM drift.
+    """
+
+    def __init__(self, tracer):
+        self.tracer = tracer
+        self.bufs: dict[str, object] = {}
+        self.active_keys: list[str] = []
+
+    def ready(self, dg_m: dict, free_skip_m: set) -> bool:
+        return bool(
+            self.tracer is not None
+            and self.tracer.enabled
+            and self.tracer._hole_ready
+            and len(free_skip_m) > 0
+            and len(dg_m) > 0
+        )
+
+    def _ensure_buf(self, key: str, sample):
+        import ttnn
+
+        cur = self.bufs.get(key)
+        if (
+            cur is not None
+            and cur.is_allocated()
+            and tuple(int(d) for d in cur.shape) == tuple(int(d) for d in sample.shape)
+            and cur.dtype == sample.dtype
+        ):
+            return cur
+        if cur is not None and cur.is_allocated():
+            try:
+                ttnn.deallocate(cur)
+            except Exception:
+                pass
+        buf = ttnn.zeros_like(sample)
+        self.bufs[key] = buf
+        return buf
+
+    def accumulate(self, m_idx: int, dg_m: dict, free_skip_m: set) -> None:
+        import ttnn
+
+        all_keys = sorted(k for k, v in dg_m.items() if v is not None)
+        static_keys = [k for k in all_keys if k in free_skip_m]
+        dyn_keys = [k for k in all_keys if k not in free_skip_m]
+        for k in all_keys:
+            self._ensure_buf(k, dg_m[k])
+
+        dyn_inputs = [dg_m[k] for k in dyn_keys]
+        static_pairs = [(dg_m[k], self.bufs[k]) for k in static_keys]
+        dyn_dsts = [self.bufs[k] for k in dyn_keys]
+
+        addr_sig = tuple((k, int(dg_m[k].buffer_address())) for k in static_keys)
+        dst_sig = tuple((k, int(self.bufs[k].buffer_address())) for k in all_keys)
+        dyn_sig = tuple((k, tuple(int(d) for d in dg_m[k].shape), str(dg_m[k].dtype)) for k in dyn_keys)
+        trace_key = (addr_sig, dst_sig, dyn_sig)
+
+        if m_idx == 0:
+            self.active_keys = list(all_keys)
+
+            def _body_mb0(slots):
+                for src, dst in static_pairs:
+                    ttnn.copy(src, dst)
+                for src, dst in zip(slots, dyn_dsts):
+                    ttnn.copy(src, dst)
+
+            handled = False
+            if static_keys:
+                handled = self.tracer.run_in_place_trace(
+                    "acc_mb0",
+                    trace_key,
+                    dyn_inputs,
+                    _body_mb0,
+                    warm_key=("acc_mb0",),
+                    share_slots_key=dyn_sig,
+                )
+            if not handled:
+                _body_mb0(dyn_inputs)
+        else:
+            prev_active = set(self.active_keys)
+            same_active = (len(all_keys) == len(prev_active) and all(k in prev_active for k in all_keys))
+            if same_active and static_keys:
+                def _body_add(slots):
+                    for src, dst in static_pairs:
+                        ttnn.add(dst, src, output_tensor=dst)
+                    for src, dst in zip(slots, dyn_dsts):
+                        ttnn.add(dst, src, output_tensor=dst)
+
+                handled = self.tracer.run_in_place_trace(
+                    "acc_add",
+                    trace_key,
+                    dyn_inputs,
+                    _body_add,
+                    warm_key=("acc_add",),
+                    share_slots_key=dyn_sig,
+                )
+                if not handled:
+                    _body_add(dyn_inputs)
+            else:
+                for k in all_keys:
+                    src = dg_m[k]
+                    dst = self.bufs[k]
+                    if k in prev_active:
+                        ttnn.add(dst, src, output_tensor=dst)
+                    else:
+                        ttnn.copy(src, dst)
+                        self.active_keys.append(k)
+                        prev_active.add(k)
+
+        for t in dyn_inputs:
+            if t is not None and t.is_allocated():
+                ttnn.deallocate(t)
+
+    def finish_step(self) -> tuple[dict, set]:
+        active = {k: self.bufs[k] for k in self.active_keys}
+        return active, set(active.keys())
+
+    def deallocate(self) -> None:
+        import ttnn
+
+        for t in self.bufs.values():
+            if t is not None and t.is_allocated():
+                try:
+                    ttnn.deallocate(t)
+                except Exception:
+                    pass
+        self.bufs.clear()
+        self.active_keys = []
+
+
 def _dealloc_unique(tensors) -> None:
     """Deallocate each distinct allocated ttnn.Tensor in ``tensors`` once."""
     import ttnn
+
     seen: set[int] = set()
     for t in tensors:
         if t is None:
@@ -511,8 +1457,12 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     ap.add_argument("--depths-from", default="",
                     help="path to JSONL (n_recycle/depth per line, e.g. final-mat-nocg/steps.jsonl) or integer list")
     ap.add_argument("--steps", type=int, default=6)
+    ap.add_argument("--additional-steps", type=int, default=0,
+                    help="when > 0 with --resume, run this many additional steps beyond the resumed step")
     ap.add_argument("--save-at", type=int, default=0)
     ap.add_argument("--resume", default="")
+    ap.add_argument("--resume-no-skip-data", action="store_true",
+                    help="when resuming a live DataLoader from a high step count, advance step counter without draining prior examples")
     ap.add_argument("--init-ckpt", default="",
                     help="optional initial checkpoint (.pt/.ckpt with state_dict + config) overriding DEFAULT_WEIGHTS")
     ap.add_argument("--ae-ckpt", default="",
@@ -1633,12 +2583,13 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         ]
                     if mbs == 1:
                         return adapted
-                    grouped = []
-                    for r in range(world):
-                        chunk = adapted[r * mbs:(r + 1) * mbs]
-                        bt_r = stack_batches([it[1] for it in chunk])
-                        grouped.append((chunk[0][0], bt_r, chunk[0][2], chunk[0][3], chunk[0][4]))
-                    return grouped
+                    r_bts_g, _ = _single_pass_stack_rank_batches(
+                        [it[1] for it in adapted], world, mbs,
+                    )
+                    return [
+                        (adapted[r * mbs][0], r_bts_g[r], adapted[r * mbs][2], adapted[r * mbs][3], adapted[r * mbs][4])
+                        for r in range(world)
+                    ]
 
                 can_bg_live = (spmd_prefetcher is not None and not use_dev_ae)
                 _tpf0 = time.time()
@@ -1681,12 +2632,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             prepped_step = _prep_live_step_cpu(step)
                         rank_items, _ae_encode_s = live_bridge.finish_many(prepped_step)
                         if mbs > 1:
-                            grouped = []
-                            for r in range(world):
-                                chunk = rank_items[r * mbs:(r + 1) * mbs]
-                                bt_r = stack_batches([it[1] for it in chunk])
-                                grouped.append((chunk[0][0], bt_r, chunk[0][2], chunk[0][3], chunk[0][4]))
-                            rank_items = grouped
+                            r_bts_g, _ = _single_pass_stack_rank_batches(
+                                [it[1] for it in rank_items], world, mbs,
+                            )
+                            rank_items = [
+                                (rank_items[r * mbs][0], r_bts_g[r], rank_items[r * mbs][2],
+                                 rank_items[r * mbs][3], rank_items[r * mbs][4])
+                                for r in range(world)
+                            ]
                         rank_bts = [it[1] for it in rank_items]
                         pref = spmd_prefetcher._compute(step, rank_bts) if spmd_prefetcher is not None else None
                 elif can_bg_live:
@@ -1728,51 +2681,86 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     # Start prefetching step+1 immediately so it overlaps cand_pair/win_prep too.
                     _submit_next_prefetch()
             else:
-                batch_pool = [it[1] for it in batches]
-                has_pref_cond = (spmd_prefetcher is not None and cond_reg is not None)
-                need_full_stack = not use_dev_prep or (cond_reg is not None and cond_only_keys is None and not has_pref_cond)
-
-                def _select_rank_batches_mb(s_idx: int, *, need_stack: bool):
+                _proc_mask_cand = None
+                if proc_pf is not None and use_dev_prep and use_dev_win and a.k == 1:
+                    pref, _proc_stacked_bw, _proc_mask_cand, _proc_b_idx, K = proc_pf.get(step)
+                    if (step + 1) < n_total_micro:
+                        proc_pf.submit(step + 1)
+                    rank_bts = [
+                        _slice_stacked_dict(_proc_stacked_bw, r * K, (r + 1) * K, world * K)
+                        for r in range(world)
+                    ]
                     if mbs == 1:
-                        b_idx, r_bts, st_bt = select_rank_batches(
-                            batch_pool, s_idx * host_world + host_rank, world, stack=need_stack,
-                        )
-                        return [batches[i] for i in b_idx], r_bts, st_bt
-                    b_idx, _, _ = select_rank_batches(
-                        batch_pool, s_idx * host_world + host_rank, world * mbs, stack=False,
-                    )
-                    r_items, r_bts = [], []
-                    for r in range(world):
-                        chunk_idx = b_idx[r * mbs:(r + 1) * mbs]
-                        bt_r = stack_batches([batch_pool[i] for i in chunk_idx])
-                        r_bts.append(bt_r)
-                        it0 = batches[chunk_idx[0]]
-                        r_items.append((it0[0], bt_r, it0[2], it0[3], it0[4]))
-                    st_bt = stack_batches(r_bts) if need_stack else None
-                    return r_items, r_bts, st_bt
-
-                rank_items, rank_bts, stacked_bt = _select_rank_batches_mb(step, need_stack=need_full_stack)
-                pref = spmd_prefetcher.get(step, rank_bts) if spmd_prefetcher is not None else None
-                cond_ext_cand = pref.cond_extracted if pref is not None else None
-                cond_ext_dedup = (pref.cond_extracted_dedup or {}) if pref is not None else {}
-                if stacked_bt is None and cond_reg is not None and cond_ext_cand is None:
-                    if cond_only_keys is not None:
-                        stacked_bt = stack_batches(rank_bts, keys=cond_only_keys)
+                        rank_items = [
+                            (batches[i][0], rank_bts[r], batches[i][2], batches[i][3], batches[i][4])
+                            for r, i in enumerate(_proc_b_idx)
+                        ]
                     else:
-                        stacked_bt = stack_batches(rank_bts)
-                # Defer submitting step+1 prefetch until replay_win_pair_bwd_fold launches (~337 ms pure C++
-                # trace + ~170 ms opt/refold), preventing 4-thread GIL contention against cand_pair / cand_prep.
-                _prefetch_submitted = [False]
+                        rank_items = [
+                            (batches[_proc_b_idx[r * mbs]][0], rank_bts[r], batches[_proc_b_idx[r * mbs]][2],
+                             batches[_proc_b_idx[r * mbs]][3], batches[_proc_b_idx[r * mbs]][4])
+                            for r in range(world)
+                        ]
+                    stacked_bt = None
+                    cond_ext_cand = pref.cond_extracted
+                    cond_ext_dedup = (pref.cond_extracted_dedup or {})
+                    _submit_next_prefetch = lambda: None
+                else:
+                    batch_pool = [it[1] for it in batches]
+                    has_pref_cond = (spmd_prefetcher is not None and cond_reg is not None)
+                    need_full_stack = not use_dev_prep or (cond_reg is not None and cond_only_keys is None and not has_pref_cond)
 
-                def _submit_next_prefetch():
-                    if not _prefetch_submitted[0] and spmd_prefetcher is not None and (step + 1) < n_total_micro:
-                        _prefetch_submitted[0] = True
-                        _, next_rank_bts, _ = _select_rank_batches_mb(step + 1, need_stack=False)
-                        spmd_prefetcher.submit(step + 1, next_rank_bts)
+                    def _select_rank_batches_mb(s_idx: int, *, need_stack: bool):
+                        if mbs == 1:
+                            b_idx, r_bts, st_bt = select_rank_batches(
+                                batch_pool, s_idx * host_world + host_rank, world, stack=need_stack,
+                            )
+                            return [batches[i] for i in b_idx], r_bts, st_bt
+                        b_idx, _, _ = select_rank_batches(
+                            batch_pool, s_idx * host_world + host_rank, world * mbs, stack=False,
+                        )
+                        r_bts, st_all = _single_pass_stack_rank_batches(
+                            [batch_pool[i] for i in b_idx], world, mbs,
+                        )
+                        r_items = [
+                            (batches[b_idx[r * mbs]][0], r_bts[r], batches[b_idx[r * mbs]][2],
+                             batches[b_idx[r * mbs]][3], batches[b_idx[r * mbs]][4])
+                            for r in range(world)
+                        ]
+                        return r_items, r_bts, (st_all if need_stack else None)
+
+                    _handoff = _static_mb_handoff[0]
+                    if _handoff is not None and _handoff[0] == step and (not need_full_stack or _handoff[3] is not None):
+                        _, rank_items, rank_bts, stacked_bt = _handoff
+                        _static_mb_handoff[0] = None
+                    else:
+                        _static_mb_handoff[0] = None
+                        rank_items, rank_bts, stacked_bt = _select_rank_batches_mb(step, need_stack=need_full_stack)
+                    pref = spmd_prefetcher.get(step, rank_bts) if spmd_prefetcher is not None else None
+                    cond_ext_cand = pref.cond_extracted if pref is not None else None
+                    cond_ext_dedup = (pref.cond_extracted_dedup or {}) if pref is not None else {}
+                    if stacked_bt is None and cond_reg is not None and cond_ext_cand is None:
+                        if cond_only_keys is not None:
+                            stacked_bt = stack_batches(rank_bts, keys=cond_only_keys)
+                        else:
+                            stacked_bt = stack_batches(rank_bts)
+                    # Defer submitting step+1 prefetch until replay_win_pair_bwd_fold launches (~337 ms pure C++
+                    # trace + ~170 ms opt/refold), preventing 4-thread GIL contention against cand_pair / cand_prep.
+                    _prefetch_submitted = [False]
+
+                    def _submit_next_prefetch():
+                        if not _prefetch_submitted[0] and spmd_prefetcher is not None and (step + 1) < n_total_micro:
+                            _prefetch_submitted[0] = True
+                            next_items, next_rank_bts, next_stacked = _select_rank_batches_mb(
+                                step + 1, need_stack=need_full_stack,
+                            )
+                            _static_mb_handoff[0] = (step + 1, next_items, next_rank_bts, next_stacked)
+                            spmd_prefetcher.submit(step + 1, next_rank_bts)
             rank_names = [it[0] for it in rank_items]
             rank_metas = [it[2] for it in rank_items]
             rank_refs = [it[4] for it in rank_items]
-            K = int(rank_bts[0]["padding_mask"].shape[0])
+            if rank_bts is not None:
+                K = int(rank_bts[0]["padding_mask"].shape[0])
             if depths_seq:
                 step_depth = int(depths_seq[d_step % len(depths_seq)])
             elif a.depth_override > 0:
@@ -1781,11 +2769,17 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 step_depth = max(1, int(batches[(d_step * world * host_world) % len(batches)][2]["depth"]))
             else:
                 step_depth = max(1, int(rank_metas[0]["depth"]))
-            cur.update(name=rank_names[0], bt=rank_bts[0], meta=rank_metas[0], ref=rank_refs[0], K=K, depth=step_depth)
+            cur.update(
+                name=rank_names[0],
+                bt=(rank_bts[0] if rank_bts is not None else batches[_proc_b_idx[0]][1]),
+                meta=rank_metas[0], ref=rank_refs[0], K=K, depth=step_depth,
+            )
 
             mask_cand = (
-                torch.cat([b["padding_mask"] for b in rank_bts], dim=0)
-                if use_dev_prep else stacked_bt["padding_mask"]
+                _proc_mask_cand if (live_bridge is None and _proc_mask_cand is not None) else (
+                    torch.cat([b["padding_mask"] for b in rank_bts], dim=0)
+                    if use_dev_prep else stacked_bt["padding_mask"]
+                )
             )
             mk = _trunk_masks_spmd(mask_cand)
             phase = {}
@@ -2270,8 +3264,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         cond_dealloc.append(s_i_cond_val)
                 if use_dev_win and cond_reg.has_target("cond"):
                     dc_win_global_bcast = (
-                        mbs == 1
-                        and all(ch.spec.kind == "global" for ch in cond_reg.channels_for("cond"))
+                        all(ch.spec.kind == "global" for ch in cond_reg.channels_for("cond"))
                         and (m1[0] is None)
                     )
                     if dc_win_global_bcast:
@@ -2519,7 +3512,23 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     ctx["ds_win_br"].add_grad(ttnn.clone(d_s_i))
                 if ctx.get("dc_win_br") is not None:
                     if ctx.get("dc_win_global_bcast"):
-                        ctx["dc_win_br"].add_grad(ag._sum_leading(d_c[0], [1, 1, d_c[0].shape[-1]]))
+                        if int(d_c[0].shape[0]) == 1:
+                            ctx["dc_win_br"].add_grad(ag._sum_leading(d_c[0], [1, 1, d_c[0].shape[-1]]))
+                        else:
+                            ctx["dc_win_br"].add_grad(
+                                ttnn.sum(
+                                    d_c[0],
+                                    dim=-2,
+                                    keepdim=True,
+                                    compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                                        dev.arch(),
+                                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                                        math_approx_mode=False,
+                                        fp32_dest_acc_en=True,
+                                        packer_l1_acc=True,
+                                    ),
+                                )
+                            )
                     else:
                         ctx["dc_win_br"].add_grad(ttnn.clone(d_c[0]))
                 if ctx.get("pair_cond_state") is not None:
@@ -2611,7 +3620,23 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     ctx["ds_win_br"].add_grad(ttnn.clone(d_s_i))
                 if ctx.get("dc_win_br") is not None:
                     if ctx.get("dc_win_global_bcast"):
-                        ctx["dc_win_br"].add_grad(ag._sum_leading(d_c[0], [1, 1, d_c[0].shape[-1]]))
+                        if int(d_c[0].shape[0]) == 1:
+                            ctx["dc_win_br"].add_grad(ag._sum_leading(d_c[0], [1, 1, d_c[0].shape[-1]]))
+                        else:
+                            ctx["dc_win_br"].add_grad(
+                                ttnn.sum(
+                                    d_c[0],
+                                    dim=-2,
+                                    keepdim=True,
+                                    compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                                        dev.arch(),
+                                        math_fidelity=ttnn.MathFidelity.HiFi4,
+                                        math_approx_mode=False,
+                                        fp32_dest_acc_en=True,
+                                        packer_l1_acc=True,
+                                    ),
+                                )
+                            )
                     else:
                         ctx["dc_win_br"].add_grad(ttnn.clone(d_c[0]))
                 if ctx.get("pair_cond_state") is not None:
@@ -2675,7 +3700,19 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         ctx["ds_win_br"].add_grad(ttnn.clone(d_s_i))
                     if ctx.get("dc_win_br") is not None:
                         if ctx.get("dc_win_global_bcast"):
-                            ctx["dc_win_br"].add_grad(ag._sum_leading(d_c0, [1, 1, d_c0.shape[-1]]))
+                            if int(d_c0.shape[0]) == 1:
+                                ctx["dc_win_br"].add_grad(ag._sum_leading(d_c0, [1, 1, d_c0.shape[-1]]))
+                            else:
+                                _sum_cfg = ttnn.init_device_compute_kernel_config(
+                                    dev.arch(),
+                                    math_fidelity=ttnn.MathFidelity.HiFi4,
+                                    math_approx_mode=False,
+                                    fp32_dest_acc_en=True,
+                                    packer_l1_acc=True,
+                                )
+                                ctx["dc_win_br"].add_grad(
+                                    ttnn.sum(d_c0, dim=-2, keepdim=True, compute_kernel_config=_sum_cfg)
+                                )
                         else:
                             ctx["dc_win_br"].add_grad(ttnn.clone(d_c0))
                     if ctx.get("cond_br") is not None:
@@ -2713,6 +3750,9 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     factory_split = None
     dev_win_glue = None
     spmd_prefetcher = None
+    proc_pf = None
+    traced_grad_accum = None
+    _static_mb_handoff = [None]
     if a.resident:
         from tt_bio.rfd4.heads import DeviceHeads
         from tt_bio.train.device_optim import DeviceOptimizer, rfd4_device_optimizer
@@ -2862,6 +3902,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             spmd_tracer = SPMDMeshTracer(dev, enabled=True, hole_per_bank=_hole_mib << 20)
             if dev_win_glue is not None:
                 dev_win_glue.tracer = spmd_tracer
+            if a.serial_accum > 1 and spmd_opt is not None and env_flag("TT_BIO_TRACED_ACCUM", True):
+                traced_grad_accum = _TracedGradAccum(spmd_tracer)
             refold_dev_hook = make_rfd4_refold_hook(
                 trunk, glue if real else None,
                 host_glue_params=None,
@@ -2870,6 +3912,47 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 in_place=True,
                 sync_host=False,
             )
+        if (
+            real
+            and live_bridge is None
+            and spmd_prefetcher is not None
+            and res_pair is not None
+            and dev_win_glue is not None
+            and a.k == 1
+            and batches
+            and len(batches) <= 512
+            and env_flag("TT_BIO_PROC_PREFETCH", True)
+        ):
+            try:
+                from tt_bio.train.spmd_rfd4 import WINNER_SMALL_KEYS as _PROC_WIN_KEYS
+                _win_k = set(_PROC_WIN_KEYS)
+                # Include any keys read by dynamic (trainable) cf/ir creators so zero-copy
+                # rank_bts views sliced from stacked_bw satisfy cand_conds_and_s0_device & dev_win_glue.
+                factory_split.ensure_probed(batches[0][1])
+                _dyn_proxy = _KeyTrackingDict(batches[0][1])
+                with torch.no_grad(), torch.random.fork_rng(devices=[]):
+                    factory_split.cf.eval_dynamic(_dyn_proxy, grad=False)
+                    factory_split.ir.eval_dynamic(_dyn_proxy, grad=False)
+                _win_k.update(_dyn_proxy.accessed)
+                _win_k.add("padding_mask")
+                if cond_reg is not None and all(ch.spec.extractor is None for ch in cond_reg._channels.values()):
+                    _win_k.update(cond_reg.names)
+                proc_pf = _StaticPoolProcessPrefetcher(
+                    factory_split=factory_split,
+                    res_pair=res_pair,
+                    cond_reg=cond_reg,
+                    batch_pool=[it[1] for it in batches],
+                    world=world,
+                    mbs=int(a.micro_bs),
+                    host_world=host_world,
+                    host_rank=host_rank,
+                    win_keys=_win_k,
+                )
+                proc_pf.submit(0)
+            except Exception as _pf_exc:
+                import sys as _sys_w
+                print(f"[rfd4_run] proc_pf disabled (fallback to in-process): {_pf_exc}", file=_sys_w.stderr, flush=True)
+                proc_pf = None
         if live_bridge is not None and live_bridge.ae_encoder is not None:
             if spmd_tracer is not None and hasattr(live_bridge.ae_encoder, "attach_tracer"):
                 live_bridge.ae_encoder.attach_tracer(spmd_tracer)
@@ -2950,8 +4033,26 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     start = 0
     if a.resume:
         start = int(load_adapter(a.resume, dict(params), dev, opt=ckpt_opt)["step"])
+        if int(getattr(a, "additional_steps", 0) or 0) > 0:
+            a.steps = start + int(a.additional_steps)
+            if a.lr_schedule != "constant":
+                import dataclasses as _dc
+                from tt_bio.train.optim import make_lr_schedule as _mk_sched
+                _adam_wu = a.warmup_steps if a.adam_warmup_steps < 0 else a.adam_warmup_steps
+                _muon_wu = a.warmup_steps if a.muon_warmup_steps < 0 else a.muon_warmup_steps
+                opt.schedule = _mk_sched(a.lr, schedule=a.lr_schedule, warmup_steps=_adam_wu,
+                                         total_steps=a.steps, min_lr=a.min_lr)
+                if getattr(opt, "muon", None) is not None and opt.muon.schedule is not None:
+                    opt.muon = _dc.replace(
+                        opt.muon,
+                        schedule=_mk_sched(a.lr, schedule=a.lr_schedule, warmup_steps=_muon_wu,
+                                           total_steps=a.steps, min_lr=a.min_lr),
+                    )
         if live_bridge is not None and start > 0:
-            live_bridge.advance_to(start, world=world)
+            if getattr(a, "resume_no_skip_data", False):
+                live_bridge._step_counter = int(start)
+            else:
+                live_bridge.advance_to(start, world=world)
         if a.resident:
             dfolds.refold(opt.master, on_refold=refold_hook)
         else:
@@ -2964,6 +4065,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             host_ring.check_equal(bytes.fromhex(_res_md))
             print(json.dumps(dict(resumed_consensus_ok=True, resume_step=start, resume_digest=_res_md,
                                   host_rank=host_rank, host_world=host_world)), flush=True)
+        if a.steps <= start:
+            print(json.dumps(dict(resume_noop=True, resume_step=start, target_steps=a.steps)), flush=True)
     ck = Checkpointer(a.out, every=a.save_every or 10**9, keep=a.keep or (2 if a.save_every else 10))
     seen = []   # losses this process logged, for --pin-spike
     if a.exempt == "default":
@@ -3005,6 +4108,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             extra = {}
             ctx = None
             acc_dev_grads = None
+            acc_free_skip = ()
             acc_idle = set()
             if a.serial_accum > 1 and a.resident and spmd_mesh_shape is None:
                 # Exact 1-chip serial-sum reference over M consecutive batches for G5 parity grading.
@@ -3068,6 +4172,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 bwd_acc_s = 0.0
                 extra_mem = 0
                 acc_dev_grads = {}
+                use_traced_accum_step = False
                 total_micro = a.steps * a.serial_accum
                 for m_idx in range(a.serial_accum):
                     m_step = step * a.serial_accum + m_idx
@@ -3137,27 +4242,37 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         ttnn.synchronize_device(dev)
                         bwd_acc_s += time.time() - _tf1
                     acc_idle = set(id_m) if m_idx == 0 else (acc_idle & set(id_m))
-                    for k_g, v_g in dg_m.items():
-                        if v_g is None:
-                            continue
-                        if k_g in acc_dev_grads and acc_dev_grads[k_g] is not None:
-                            prev_g = acc_dev_grads[k_g]
-                            acc_dev_grads[k_g] = ttnn.add(prev_g, v_g)
-                            ttnn.deallocate(prev_g)
-                            if k_g not in free_skip_m:
-                                ttnn.deallocate(v_g)
-                        else:
-                            # Clone trace-owned buffers so the next micro-step replay cannot overwrite them.
-                            acc_dev_grads[k_g] = ttnn.clone(v_g) if k_g in free_skip_m else v_g
+                    if m_idx == 0:
+                        use_traced_accum_step = bool(
+                            traced_grad_accum is not None and traced_grad_accum.ready(dg_m, free_skip_m)
+                        )
+                    if use_traced_accum_step:
+                        traced_grad_accum.accumulate(m_idx, dg_m, free_skip_m)
+                    else:
+                        for k_g, v_g in dg_m.items():
+                            if v_g is None:
+                                continue
+                            if k_g in acc_dev_grads and acc_dev_grads[k_g] is not None:
+                                prev_g = acc_dev_grads[k_g]
+                                acc_dev_grads[k_g] = ttnn.add(prev_g, v_g)
+                                ttnn.deallocate(prev_g)
+                                if k_g not in free_skip_m:
+                                    ttnn.deallocate(v_g)
+                            else:
+                                # Clone trace-owned buffers so the next micro-step replay cannot overwrite them.
+                                acc_dev_grads[k_g] = ttnn.clone(v_g) if k_g in free_skip_m else v_g
                     del s_m, z_m
                     if (
-                        spmd_tracer is not None
+                        not use_traced_accum_step
+                        and spmd_tracer is not None
                         and spmd_tracer.enabled
                         and not spmd_tracer._hole_ready
                         and acc_dev_grads
                     ):
                         from .spmd_trace import compact_high_dram_dict as _compact_dram_dict
                         _compact_dram_dict(dev, acc_dev_grads)
+                if use_traced_accum_step:
+                    acc_dev_grads, acc_free_skip = traced_grad_accum.finish_step()
                 if a.phase_timing:
                     ttnn.synchronize_device(dev)
                 t1 = t0 + fwd_acc_s
@@ -3249,6 +4364,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 free_skip = ()
                 if acc_dev_grads is not None:
                     dev_grads, idle = acc_dev_grads, list(acc_idle)
+                    free_skip = acc_free_skip
                 elif isinstance(ctx, dict) and "traced_dev_grads" in ctx:
                     dev_grads = ctx.pop("traced_dev_grads")
                     free_skip = ctx.pop("traced_free_skip", ())
@@ -3704,9 +4820,19 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             except Exception:
                 pass
         if spmd_mesh_shape is not None:
+            if locals().get("proc_pf") is not None:
+                try:
+                    proc_pf.close()
+                except Exception:
+                    pass
             if locals().get("spmd_prefetcher") is not None:
                 try:
                     spmd_prefetcher.close()
+                except Exception:
+                    pass
+            if locals().get("traced_grad_accum") is not None:
+                try:
+                    traced_grad_accum.deallocate()
                 except Exception:
                     pass
             if locals().get("dev_win_glue") is not None:
