@@ -2256,8 +2256,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="run synchronous TcpRingAllReduce without background overlap (A/B reference)")
     ap.add_argument("--ring-dtype", choices=("fp32", "bf16"), default="fp32",
                     help="wire/PCIe dtype for sharded Muon cross-Galaxy ring sync (default: fp32; bf16 halves wire/PCIe volume with fp32 accumulation)")
-    ap.add_argument("--ring-streams", type=int, default=8,
-                    help="parallel TCP streams per hop for --host-ring (default: 8)")
+    ap.add_argument("--ring-streams", type=int, default=16,
+                    help="parallel TCP streams per hop for --host-ring (default: 16)")
     a = ap.parse_args(argv)
     spmd_mesh_shape = None
     full_mesh_shape = None

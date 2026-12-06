@@ -1436,10 +1436,10 @@ def _subproc_ring_worker(
                     out_bytes,
                 ))
             except BaseException as exc:
-                done_conn.send(("ERR", key, f"{type(exc).__name__}: {exc}", 0.0, 0, 0, None))
+                done_conn.send(("ERR", key, f"{type(exc).__name__}: {exc}", 0, 0, None))
     except BaseException as exc:
         try:
-            done_conn.send(("INIT_ERR", "", f"{type(exc).__name__}: {exc}", 0.0, 0, 0, None))
+            done_conn.send(("INIT_ERR", "", f"{type(exc).__name__}: {exc}", 0, 0, None))
         except Exception:
             pass
     finally:

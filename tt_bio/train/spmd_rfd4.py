@@ -818,8 +818,8 @@ class SPMDZero1Step:
         import os as _os
         import ttnn
 
-        _raw = _os.environ.get("TT_BIO_UNIFIED_XHOST_CHUNKS", "0").strip().lower()
-        if _raw not in ("1", "true", "yes", "on"):
+        _raw = _os.environ.get("TT_BIO_UNIFIED_XHOST_CHUNKS", "1").strip().lower()
+        if _raw in ("0", "false", "no", "off"):
             return False
         if getattr(self, "_unified_xhost_oom", False):
             return False
@@ -3201,7 +3201,7 @@ class SPMDZero1Step:
                 _uch_meta = self._get_unified_muon_meta() if _use_uch else None
                 if _use_uch and _uch_meta is not None:
                     import os as _os
-                    _uch_max_mb = max(40, int(_os.environ.get("TT_BIO_XHOST_CHUNK_MIB", "160") or 160))
+                    _uch_max_mb = max(40, int(_os.environ.get("TT_BIO_XHOST_CHUNK_MIB", "320") or 320))
                     _xh_items = self._build_ag_chunks(_uch_meta, _uch_max_mb * 1024 * 1024)
                 else:
                     _use_uch = False
@@ -3366,6 +3366,15 @@ class SPMDZero1Step:
                     _ccl_rem_s = (_time.perf_counter() - _tr0) - _rem_state["d2h_s"]
                     _d2h_rem_s = _rem_state["d2h_s"]
 
+                # Run optional idle-device callback (e.g. frozen DeviceAE encode for step t+1)
+                # IMMEDIATELY after all Muon chunks are submitted to SubprocessRingReducer so the
+                # 32 idle BH chips run DeviceAE (~20 ms) in parallel with 100GbE TCP reduction.
+                _idle_cb_s = 0.0
+                if on_xhost_idle is not None and _wg_pending and isinstance(host_ring, AsyncRingReducer):
+                    _tidle0 = _time.perf_counter()
+                    on_xhost_idle()
+                    _idle_cb_s = _time.perf_counter() - _tidle0
+
                 # Finish remaining-grads BEFORE waiting on Muon width groups: spmd_rem_{nr,rep}
                 # were submitted first and are already complete on TCP while spmd_wg:* are still
                 # in flight over 100GbE, so rem H2D + AG_2D + scatter_unpack overlap TCP for free.
@@ -3384,14 +3393,6 @@ class SPMDZero1Step:
                     )
                     _rem_bytes = int(_rem_state["n_bytes"])
                     _n_rem_packed = int(_rem_state["n_packed"])
-
-                # Run optional idle-device callback (e.g. frozen DeviceAE encode for step t+1)
-                # while SubprocessRingReducer completes 100GbE TCP reductions on its own OS process.
-                _idle_cb_s = 0.0
-                if on_xhost_idle is not None and _wg_pending and isinstance(host_ring, AsyncRingReducer):
-                    _tidle0 = _time.perf_counter()
-                    on_xhost_idle()
-                    _idle_cb_s = _time.perf_counter() - _tidle0
 
                 # Pipeline TCP wait -> H2D -> AG_axis1 per sub-group so H2D + AG_axis1 of group i
                 # overlaps TCP transfer of groups i+1..K-1.
