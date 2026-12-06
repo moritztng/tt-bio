@@ -157,7 +157,9 @@ def _build(x, g, gamma, out, eps, device, w_outs=None, *, center: bool = True, d
     do_b = int(bool(do_beta)) if do_w else 0
     in_red, n_red_cores, n_red_tiles, rounds = _red_params(num_cores, Wt) if do_w else (0, 1, 1, 1)
     any_fp32_in = (x.dtype == f32) or (g.dtype == f32) or (gamma is not None and gamma.dtype == f32)
-    exact_red = int(any_fp32_in)
+    # WH REDUCE_COL unpacks float32 CBs at bf16 precision (truncating toward zero); use exact fp32
+    # cross-core reduction on WH so large-batch dbeta/dgamma sums stay accurate.
+    exact_red = int(any_fp32_in or device.arch() != ttnn.Arch.BLACKHOLE)
 
     row_ids = [CB_TMP]
     if do_center:
