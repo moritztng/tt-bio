@@ -318,6 +318,9 @@ class SPMDZero1Step:
         self._gnorm_sh_buf: Optional[object] = None
         self._gnorm_rem_bufs: Dict[tuple, object] = {}
         self._gnorm_pack_bufs: Dict[tuple, object] = {}
+        self._sh_grad_bufs: Dict[Tuple[int, int], object] = {}
+        self._rem_grad_bufs: Dict[int, object] = {}
+        self._unified_muon_meta: Optional[dict] = None
 
         if self.use_zero1_muon:
             self.muon_plan = plan_spmd_muon_shards(
@@ -404,6 +407,7 @@ class SPMDZero1Step:
 
         opt = self.base_opt
         has_ema = opt.ema is not None
+        can_alloc = hasattr(ttnn, "allocate_tensor_on_device") and hasattr(ttnn, "DRAM_MEMORY_CONFIG")
         if self.use_zero1_muon and self.muon_plan is not None:
             for wg in self.muon_plan.width_groups:
                 for slot in wg.buckets:
@@ -413,11 +417,32 @@ class SPMDZero1Step:
                         self.sh_mom[shp] = ttnn.multiply(m_sh, 0.0)
                     if has_ema and (shp not in self.sh_ema or not self.sh_ema[shp].is_allocated()):
                         self.sh_ema[shp] = _clone_exact_f32(m_sh)
+                    if can_alloc and (
+                        shp not in self._sh_grad_bufs or not self._sh_grad_bufs[shp].is_allocated()
+                    ):
+                        self._sh_grad_bufs[shp] = ttnn.allocate_tensor_on_device(
+                            ttnn.Shape([slot.k_shard, slot.m, slot.cols]),
+                            ttnn.float32,
+                            ttnn.TILE_LAYOUT,
+                            self.device,
+                            ttnn.DRAM_MEMORY_CONFIG,
+                        )
         for bk in opt._muon_buckets:
             if bk.state1_b is None or not bk.state1_b.is_allocated():
                 bk.state1_b = ttnn.multiply(bk.master_b, 0.0)
             if has_ema and (bk.ema_b is None or not bk.ema_b.is_allocated()):
                 bk.ema_b = _clone_exact_f32(bk.master_b)
+            if can_alloc and (
+                id(bk) not in self._rem_grad_bufs or not self._rem_grad_bufs[id(bk)].is_allocated()
+            ):
+                s0, m_d, n_d = bk.canon
+                self._rem_grad_bufs[id(bk)] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([bk.k * s0, m_d, n_d]),
+                    ttnn.float32,
+                    ttnn.TILE_LAYOUT,
+                    self.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
         for bk in opt._adam_buckets:
             if bk.state1_b is None or not bk.state1_b.is_allocated():
                 bk.state1_b = ttnn.multiply(bk.master_b, 0.0)
@@ -425,6 +450,17 @@ class SPMDZero1Step:
                 bk.state2_b = ttnn.multiply(bk.master_b, 0.0)
             if has_ema and (bk.ema_b is None or not bk.ema_b.is_allocated()):
                 bk.ema_b = _clone_exact_f32(bk.master_b)
+            if can_alloc and (
+                id(bk) not in self._rem_grad_bufs or not self._rem_grad_bufs[id(bk)].is_allocated()
+            ):
+                s0, m_d, n_d = bk.canon
+                self._rem_grad_bufs[id(bk)] = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([bk.k * s0, m_d, n_d]),
+                    ttnn.float32,
+                    ttnn.TILE_LAYOUT,
+                    self.device,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
 
     def _build_sh_masks(self, slot, flags: Tuple[bool, ...]):
         """Build temporary ``(m_act, m_inact)`` sharded ``[k_shard, 1, 1]`` masks for staging."""
@@ -477,7 +513,9 @@ class SPMDZero1Step:
         fn = getattr(t, "buffer_address", None)
         return int(fn()) if fn is not None else id(t)
 
-    def _rs_axis_fast(self, cur, axis: int, n_axis: int, is_full_ring: bool, num_links: int):
+    def _rs_axis_fast(
+        self, cur, axis: int, n_axis: int, is_full_ring: bool, num_links: int, *, scale: float = 1.0
+    ):
         """Fast single-axis reduce-scatter on dim 2 (0.0-ULP C++ tree_reduce or native RS)."""
         import ttnn
         from .ccl import TILE, _tree_reduce_dim_tt
@@ -491,26 +529,39 @@ class SPMDZero1Step:
         topo = ttnn.Topology.Ring if is_full_ring else ttnn.Topology.Linear
         if self.ccl_dtype == "native_fp32":
             # Default workers only — never pass num_workers_per_link=4 to ttnn.reduce_scatter.
-            return ttnn.reduce_scatter(cur, dim=2, cluster_axis=axis, topology=topo, num_links=num_links)
+            out = ttnn.reduce_scatter(cur, dim=2, cluster_axis=axis, topology=topo, num_links=num_links)
+            if scale != 1.0:
+                scaled = ttnn.multiply(out, scale)
+                ttnn.deallocate(out)
+                return scaled
+            return out
         if self.ccl_dtype == "bf16":
             cur_bf = ttnn.typecast(cur, ttnn.bfloat16)
             rs_bf = ttnn.reduce_scatter(cur_bf, dim=2, cluster_axis=axis, topology=topo, num_links=num_links)
             ttnn.deallocate(cur_bf)
             rs_f32 = ttnn.typecast(rs_bf, ttnn.float32)
             ttnn.deallocate(rs_bf)
+            if scale != 1.0:
+                scaled = ttnn.multiply(rs_f32, scale)
+                ttnn.deallocate(rs_f32)
+                return scaled
             return rs_f32
         y = ttnn.experimental.all_to_all_async_generic(
             cur, in_dim=1, out_dim=2, cluster_axis=axis, topology=topo, num_links=num_links
         )
         if tree_reduce_dim1_eligible(y):
-            acc = tree_reduce_dim1_f32(y)
+            acc = tree_reduce_dim1_f32(y, scale=scale)
         else:
             acc = _tree_reduce_dim_tt(y, dim=1, n_slices=n_axis)
+            if scale != 1.0:
+                scaled = ttnn.multiply(acc, scale)
+                ttnn.deallocate(acc)
+                acc = scaled
         ttnn.deallocate(y)
         return acc
 
-    def _rs_2d_fast(self, tensor):
-        """Fast 2D reduce-scatter along axis 0 then axis 1."""
+    def _rs_2d_fast(self, tensor, *, scale: float = 1.0):
+        """Fast 2D reduce-scatter along axis 0 then axis 1 (with optional fused final scale)."""
         import ttnn
 
         rm, cm = self.mshape
@@ -519,12 +570,15 @@ class SPMDZero1Step:
         fl = self.muon_sharder.force_linear if self.muon_sharder is not None else self.reducer.force_linear
         cur = tensor
         if rm > 1:
-            cur = self._rs_axis_fast(cur, 0, rm, (rm == full_r) and not fl, nl)
+            s0 = scale if cm <= 1 else 1.0
+            cur = self._rs_axis_fast(cur, 0, rm, (rm == full_r) and not fl, nl, scale=s0)
         if cm > 1:
-            nxt = self._rs_axis_fast(cur, 1, cm, (cm == full_c) and not fl, nl)
+            nxt = self._rs_axis_fast(cur, 1, cm, (cm == full_c) and not fl, nl, scale=scale)
             if cur is not tensor:
                 ttnn.deallocate(cur)
             cur = nxt
+        elif rm <= 1 and scale != 1.0:
+            cur = ttnn.multiply(cur, scale)
         return cur
 
     def _ag_axis_fast(self, tensor, axis: int, *, deallocate_input: bool = True):
@@ -547,23 +601,266 @@ class SPMDZero1Step:
             **self._ag_kw,
         )
 
-    def _all_reduce_2d_fast(self, tensor):
-        """Fast 2D all-reduce (2D RS + 2D AG) on a ``[1, 1, R, C]`` fp32 TILE tensor."""
+    def _all_reduce_2d_fast(self, tensor, *, scale: float = 1.0):
+        """Fast 2D all-reduce (AX1 -> AX0 RS + optional fused scale + AX0 -> AX1 AG) on ``[1, 1, R, C]`` fp32 TILE."""
         import ttnn
 
-        rs = self._rs_2d_fast(tensor)
         rm, cm = self.mshape
-        cur = rs
+        full_r, full_c = self.full_shape
+        nl = self.muon_sharder.num_links if self.muon_sharder is not None else self.reducer.num_links
+        fl = self.muon_sharder.force_linear if self.muon_sharder is not None else self.reducer.force_linear
+        cur = tensor
+        # Run shorter axis-1 (4-chip) ring first so the longer axis-0 (8-chip) ring runs on 1/cm of the buffer.
         if cm > 1:
-            cur = self._ag_axis_fast(cur, 1, deallocate_input=(cur is not tensor))
+            s1 = scale if rm <= 1 else 1.0
+            cur = self._rs_axis_fast(cur, 1, cm, (cm == full_c) and not fl, nl, scale=s1)
+        if rm > 1:
+            nxt = self._rs_axis_fast(cur, 0, rm, (rm == full_r) and not fl, nl, scale=scale)
+            if cur is not tensor:
+                ttnn.deallocate(cur)
+            cur = nxt
+        elif cm <= 1 and scale != 1.0:
+            cur = ttnn.multiply(cur, scale)
         if rm > 1:
             cur = self._ag_axis_fast(cur, 0, deallocate_input=(cur is not tensor))
+        if cm > 1:
+            cur = self._ag_axis_fast(cur, 1, deallocate_input=(cur is not tensor))
         return cur
+
+    def _get_unified_muon_meta(self) -> Optional[dict]:
+        """Build cached layout metadata for unified single-buffer ``AX1 -> AX0`` sharded Muon CCL.
+
+        Packs all sharded Muon slots across all width groups into one ``[1, 1, rm*cm*Q_rows, 256]``
+        fp32 TILE buffer (``C_tiles = 8``). Each row-rank ``r`` owns a contiguous logical tile block
+        ``[0 .. S_blk)`` divided into ``cm`` equal quarters of ``Q_tiles = S_blk // cm`` tiles.
+        Packing in ``[cm, rm, Q_tiles]`` order makes ``RS(ax1) -> RS(ax0, fused scale) -> AG(ax1)``
+        produce exact contiguous ``[0 .. S_blk)`` on every chip with zero unshuffle, and ``AG(ax0)``
+        over ``[1, 1, S_rows, 256]`` produces exact contiguous ``[rm, S_blk]`` for 3-dispatch unpack.
+        """
+        if self._unified_muon_meta is not None:
+            return self._unified_muon_meta
+        import ttnn
+        from .ccl import TILE
+
+        rm, cm = self.mshape
+        if (
+            self.muon_plan is None
+            or self.muon_sharder is None
+            or self.ccl_dtype != "exact_fp32"
+            or rm <= 1
+            or cm <= 1
+            or not hasattr(ttnn, "allocate_tensor_on_device")
+        ):
+            return None
+
+        c_tiles = 8
+        cols = c_tiles * TILE
+        slots = [slot for wg in self.muon_plan.width_groups for slot in wg.buckets]
+        if not slots:
+            return None
+        slot_layout = []
+        s_raw = 0
+        for slot in slots:
+            nt_param = (slot.m // TILE) * (slot.cols // TILE)
+            nt_shard = slot.k_shard * nt_param
+            slot_layout.append((slot, s_raw, nt_param, nt_shard))
+            s_raw += nt_shard
+        q_align = cm * c_tiles
+        s_blk = ((s_raw + q_align - 1) // q_align) * q_align
+        q_tiles = s_blk // cm
+        q_rows = (q_tiles // c_tiles) * TILE
+        s_rows = cm * q_rows
+        full_rows = rm * s_rows
+        self._unified_muon_meta = {
+            "c_tiles": c_tiles,
+            "cols": cols,
+            "slot_layout": slot_layout,
+            "s_raw": s_raw,
+            "s_blk": s_blk,
+            "q_tiles": q_tiles,
+            "q_rows": q_rows,
+            "s_rows": s_rows,
+            "full_rows": full_rows,
+        }
+        return self._unified_muon_meta
+
+    def _reduce_scatter_and_finish_unified(
+        self,
+        grads: Mapping[str, object],
+        disabled: Collection[str],
+    ) -> Optional[Dict[Tuple[int, int], object]]:
+        """Unified 1-buffer ``AX1 -> AX0`` exact fp32 RS + AG1 -> persistent ``_sh_grad_bufs``."""
+        import ttnn
+        from ..rfd4.opt_fused import (
+            gather_pack_tiles_f32,
+            scatter_unpack_tiles_f32,
+            tile_pack_unpack_eligible,
+        )
+
+        meta = self._get_unified_muon_meta()
+        if meta is None:
+            return None
+        slot_layout = meta["slot_layout"]
+        if not all(
+            (slot.shape in self._sh_grad_bufs and self._sh_grad_bufs[slot.shape].is_allocated())
+            for slot, _, _, _ in slot_layout
+        ):
+            return None
+
+        rm, cm = self.mshape
+        full_r, full_c = self.full_shape
+        nl = self.muon_sharder.num_links
+        fl = self.muon_sharder.force_linear
+        scale = self.muon_sharder.scale
+        dis = set(disabled)
+        dev = self.device
+        q_tiles = meta["q_tiles"]
+        s_blk = meta["s_blk"]
+        s_raw = meta["s_raw"]
+
+        # Pack into [cm, rm, q_tiles] so RS(ax1) -> RS(ax0, scale) -> AG(ax1) yields contiguous [0..s_blk).
+        gather_entries = []
+        chk_tensors = []
+
+        def _append_split(tensor, r: int, log_start: int, nt: int) -> None:
+            cur = log_start
+            rem = nt
+            t_off = 0
+            while rem > 0:
+                q = cur // q_tiles
+                q_off = cur - q * q_tiles
+                chunk = min(rem, q_tiles - q_off)
+                packed_off = (q * rm + r) * q_tiles + q_off
+                gather_entries.append((tensor, packed_off, chunk, t_off))
+                cur += chunk
+                t_off += chunk
+                rem -= chunk
+
+        for r in range(rm):
+            for slot, slot_t_off, nt_param, _nt_shard in slot_layout:
+                for j in range(slot.k_shard):
+                    idx = r * slot.k_shard + j
+                    g = None
+                    if idx < slot.k:
+                        nm = slot.names[idx]
+                        if nm not in dis:
+                            g = grads.get(nm)
+                    if g is not None:
+                        chk_tensors.append(g)
+                    _append_split(g, r, slot_t_off + j * nt_param, nt_param)
+            if s_blk > s_raw:
+                _append_split(None, r, s_raw, s_blk - s_raw)
+
+        packed = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, meta["full_rows"], meta["cols"]]),
+            ttnn.float32,
+            ttnn.TILE_LAYOUT,
+            dev,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        sh_dsts = [self._sh_grad_bufs[slot.shape] for slot, _, _, _ in slot_layout]
+        if not tile_pack_unpack_eligible(packed, chk_tensors + sh_dsts):
+            ttnn.deallocate(packed)
+            return None
+
+        gather_pack_tiles_f32(gather_entries, packed)
+        # 4-chip ring (ax1) first -> 8-chip ring (ax0) on 1/4th with fused scale -> 4-chip AG (ax1).
+        s1 = self._rs_axis_fast(packed, 1, cm, (cm == full_c) and not fl, nl, scale=1.0)
+        ttnn.deallocate(packed)
+        s0 = self._rs_axis_fast(s1, 0, rm, (rm == full_r) and not fl, nl, scale=scale)
+        ttnn.deallocate(s1)
+        row_block = self._ag_axis_fast(s0, 1, deallocate_input=True)
+
+        scatter_entries = [
+            (self._sh_grad_bufs[slot.shape], slot_t_off, nt_shard)
+            for slot, slot_t_off, _nt_param, nt_shard in slot_layout
+        ]
+        scatter_unpack_tiles_f32(row_block, scatter_entries)
+        ttnn.deallocate(row_block)
+        return {slot.shape: self._sh_grad_bufs[slot.shape] for slot, _, _, _ in slot_layout}
+
+    def _all_gather_and_unpack_unified(
+        self,
+        masters: Mapping[str, object],
+        *,
+        profile_sync: bool = False,
+        opt_phase: Optional[Dict[str, float]] = None,
+    ) -> Optional[float]:
+        """Unified 1-buffer ``AG_axis0`` + direct 96-seg scatter-unpack into all sharded masters.
+
+        Returns ``ag_dt`` (elapsed seconds for AG if ``profile_sync`` else ``0.0``) on success,
+        or ``None`` if ineligible so caller falls back to the per-width-group path.
+        """
+        import time as _time
+        import ttnn
+        from ..rfd4.opt_fused import (
+            gather_pack_tiles_f32,
+            scatter_unpack_tiles_f32,
+            tile_pack_unpack_eligible,
+        )
+
+        meta = self._get_unified_muon_meta()
+        if meta is None:
+            return None
+        slot_layout = meta["slot_layout"]
+        dev = self.device
+        s_blk = meta["s_blk"]
+        s_raw = meta["s_raw"]
+
+        src_tensors = []
+        dst_tensors = []
+        pack_entries = []
+        unpack_entries = []
+        for slot, slot_t_off, nt_param, nt_shard in slot_layout:
+            sh = self.sh_master[slot.shape]
+            src_tensors.append(sh)
+            pack_entries.append((sh, slot_t_off, nt_shard))
+            for i, nm in enumerate(slot.names):
+                dst = masters.get(nm)
+                if dst is None or tuple(int(d) for d in dst.shape) != (slot.m, slot.cols):
+                    return None
+                dst_tensors.append(dst)
+                r = i // slot.k_shard
+                j = i % slot.k_shard
+                unpack_entries.append((dst, r * s_blk + slot_t_off + j * nt_param, nt_param))
+        if s_blk > s_raw:
+            pack_entries.append((None, s_raw, s_blk - s_raw))
+
+        local_blk = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, meta["s_rows"], meta["cols"]]),
+            ttnn.float32,
+            ttnn.TILE_LAYOUT,
+            dev,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
+        if not tile_pack_unpack_eligible(local_blk, src_tensors + dst_tensors):
+            ttnn.deallocate(local_blk)
+            return None
+
+        if profile_sync:
+            _t0 = _time.time()
+        gather_pack_tiles_f32(pack_entries, local_blk)
+        full = self._ag_axis_fast(local_blk, 0, deallocate_input=True)
+        ag_dt = 0.0
+        if profile_sync:
+            ttnn.synchronize_device(dev)
+            ag_dt = _time.time() - _t0
+            if opt_phase is not None:
+                opt_phase["ag_s"] = round(ag_dt, 5)
+            _tu0 = _time.time()
+        scatter_unpack_tiles_f32(full, unpack_entries)
+        ttnn.deallocate(full)
+        if profile_sync and opt_phase is not None:
+            ttnn.synchronize_device(dev)
+            opt_phase["ag_unpack_s"] = round(_time.time() - _tu0, 5)
+        return ag_dt
 
     def _reduce_scatter_width_groups_fast(
         self,
         grads: Mapping[str, object],
         disabled: Collection[str],
+        *,
+        apply_scale: bool = False,
     ) -> list:
         """Pack sharded Muon grads via C++ ``gather_pack_tiles_f32`` + fast 2D RS per width group."""
         import ttnn
@@ -576,6 +873,7 @@ class SPMDZero1Step:
         rm, _cm = self.mshape
         dis = set(disabled)
         dev = self.device
+        rs_scale = self.muon_sharder.scale if apply_scale else 1.0
         wg_rs = []
 
         for wg in self.muon_plan.width_groups:
@@ -612,9 +910,17 @@ class SPMDZero1Step:
                 gather_pack_tiles_f32(entries, packed)
             else:
                 ttnn.deallocate(packed)
-                return self.muon_sharder.reduce_scatter_width_groups(grads, dev, disabled=dis)
+                fb = self.muon_sharder.reduce_scatter_width_groups(grads, dev, disabled=dis)
+                if rs_scale != 1.0:
+                    out_fb = []
+                    for fwg, frs in fb:
+                        sc = ttnn.multiply(frs, rs_scale)
+                        ttnn.deallocate(frs)
+                        out_fb.append((fwg, sc))
+                    return out_fb
+                return fb
 
-            rs = self._rs_2d_fast(packed)
+            rs = self._rs_2d_fast(packed, scale=rs_scale)
             ttnn.deallocate(packed)
             wg_rs.append((wg, rs))
         return wg_rs
@@ -622,13 +928,15 @@ class SPMDZero1Step:
     def _finish_width_groups_fast(
         self,
         wg_rs: Sequence[Tuple[object, object]],
+        *,
+        already_scaled: bool = False,
     ) -> Dict[Tuple[int, int], object]:
         """Run fast ``AG_axis1`` + optional scaling + slot slicing on ``[(wg, rs), ...]``."""
         import ttnn
         from .ccl import _safe_dealloc
 
         assert self.muon_sharder is not None
-        scale = self.muon_sharder.scale
+        scale = 1.0 if already_scaled else self.muon_sharder.scale
         out: Dict[Tuple[int, int], object] = {}
         for wg, rs in wg_rs:
             tail_r = wg.row_block_h - wg.row_block_raw
@@ -879,13 +1187,8 @@ class SPMDZero1Step:
             if padded_tiles > cur_tile:
                 gather_entries.append((None, cur_tile, padded_tiles - cur_tile))
             gather_pack_tiles_f32(gather_entries, packed)
-            reduced = self._all_reduce_2d_fast(packed)
+            reduced = self._all_reduce_2d_fast(packed, scale=self.reducer.scale)
             ttnn.deallocate(packed)
-            scale = self.reducer.scale
-            if scale != 1.0:
-                scaled = ttnn.multiply(reduced, scale)
-                ttnn.deallocate(reduced)
-                reduced = scaled
 
         # Scatter reduced pure buckets + mixed non-rep slots in ONE batched scatter_unpack call.
         pure_scatter: List[Tuple[object, int, int]] = []
@@ -898,13 +1201,22 @@ class SPMDZero1Step:
                     out.append((bk, None, flags))
                     continue
                 s0, m_d, n_d = bk.canon
-                g_b = ttnn.allocate_tensor_on_device(
-                    ttnn.Shape([bk.k * s0, m_d, n_d]),
-                    ttnn.float32,
-                    ttnn.TILE_LAYOUT,
-                    dev,
-                    ttnn.DRAM_MEMORY_CONFIG,
-                )
+                want_shp = (bk.k * s0, m_d, n_d)
+                p_buf = self._rem_grad_bufs.get(id(bk))
+                if (
+                    p_buf is not None
+                    and p_buf.is_allocated()
+                    and tuple(int(d) for d in p_buf.shape) == want_shp
+                ):
+                    g_b = p_buf
+                else:
+                    g_b = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape(list(want_shp)),
+                        ttnn.float32,
+                        ttnn.TILE_LAYOUT,
+                        dev,
+                        ttnn.DRAM_MEMORY_CONFIG,
+                    )
                 if mode == "pure":
                     pure_scatter.append((g_b, bk_off, aux_t))
                     out.append((bk, g_b, flags))
@@ -920,7 +1232,8 @@ class SPMDZero1Step:
                     if tile_pack_unpack_eligible(g_b, rep_chk):
                         gather_pack_tiles_f32(rep_entries, g_b)
                     else:
-                        ttnn.deallocate(g_b)
+                        if g_b is not p_buf:
+                            ttnn.deallocate(g_b)
                         g_b, flags = opt._pack_grads(bk, rem_in, dis)
                     out.append((bk, g_b, flags))
                 else:
@@ -1164,24 +1477,38 @@ class SPMDZero1Step:
         import ttnn
         from .device_optim import _concat_dim0_exact_f32, _sum_sq_last2_exact_f32
 
-        inputs: List[object] = [grad_shards[slot.shape] for slot in ordered_slots]
-        n_sh = len(inputs)
+        inputs: List[object] = []
+        sh_srcs: List[Tuple[bool, object]] = []
+        sh_pers_addrs: List[int] = []
+        for slot in ordered_slots:
+            g_sh = grad_shards[slot.shape]
+            if g_sh is self._sh_grad_bufs.get(slot.shape):
+                sh_srcs.append((False, g_sh))
+                sh_pers_addrs.append(self._buf_addr(g_sh))
+            else:
+                sh_srcs.append((True, len(inputs)))
+                inputs.append(g_sh)
+                sh_pers_addrs.append(0)
 
-        rem_pos: List[int] = []
+        rem_srcs: List[Tuple[bool, object]] = []
         rem_meta = []
         rem_sig_parts = []
         for kind, packed in (("muon", packed_rem_muon), ("adam", packed_adam)):
             for idx_b, (bk, g_b, flags) in enumerate(packed):
                 if g_b is None:
-                    rem_sig_parts.append((kind, idx_b, False))
+                    rem_sig_parts.append((kind, idx_b, False, 0))
                     continue
-                rem_pos.append(len(inputs))
-                inputs.append(g_b)
+                if g_b is self._rem_grad_bufs.get(id(bk)):
+                    rem_srcs.append((False, g_b))
+                    rem_sig_parts.append((kind, idx_b, True, self._buf_addr(g_b)))
+                else:
+                    rem_srcs.append((True, len(inputs)))
+                    inputs.append(g_b)
+                    rem_sig_parts.append((kind, idx_b, True, 0))
                 rem_meta.append((kind, bk, flags))
-                rem_sig_parts.append((kind, idx_b, True))
 
-        rem_sig = tuple(rem_sig_parts)
-        rem_buf = self._gnorm_rem_bufs.get(rem_sig) if rem_meta else None
+        rem_sig_buf = tuple((k, i, has) for k, i, has, _a in rem_sig_parts)
+        rem_buf = self._gnorm_rem_bufs.get(rem_sig_buf) if rem_meta else None
         if rem_meta and (rem_buf is None or not rem_buf.is_allocated()):
             return None
 
@@ -1190,33 +1517,64 @@ class SPMDZero1Step:
             "gnorm_only",
             self._state_epoch,
             tuple(s.shape for s in ordered_slots),
+            tuple(sh_pers_addrs),
             addr(self._gnorm_sh_buf),
             addr(rem_buf) if rem_buf is not None else 0,
-            rem_sig,
+            tuple(rem_sig_parts),
         )
         input_sig = tuple((tuple(int(d) for d in x.shape), x.dtype) for x in inputs)
 
         def _body(staged: Sequence[object]) -> None:
-            sh_slices = [_sum_sq_last2_exact_f32(staged[i]) for i in range(n_sh)]
+            from ..rfd4.opt_fused import gather_pack_tiles_f32, tile_pack_unpack_eligible
+
+            sh_slices = [
+                _sum_sq_last2_exact_f32(staged[ref] if is_st else ref)
+                for is_st, ref in sh_srcs
+            ]
             if len(sh_slices) == 1:
-                sh_j = sh_slices[0]
+                ttnn.copy(sh_slices[0], self._gnorm_sh_buf)
+                ttnn.deallocate(sh_slices[0])
+            elif tile_pack_unpack_eligible(self._gnorm_sh_buf, sh_slices):
+                entries = []
+                off = 0
+                for s in sh_slices:
+                    nt = int(s.shape[0])
+                    entries.append((s, off, nt))
+                    off += nt
+                gather_pack_tiles_f32(entries, self._gnorm_sh_buf)
+                for s in sh_slices:
+                    ttnn.deallocate(s)
             else:
                 sh_j = _concat_dim0_exact_f32(sh_slices)
                 for s in sh_slices:
                     ttnn.deallocate(s)
-            ttnn.copy(sh_j, self._gnorm_sh_buf)
-            ttnn.deallocate(sh_j)
+                ttnn.copy(sh_j, self._gnorm_sh_buf)
+                ttnn.deallocate(sh_j)
 
-            if rem_pos:
-                rem_parts = [_sum_sq_last2_exact_f32(staged[p]) for p in rem_pos]
+            if rem_srcs:
+                rem_parts = [
+                    _sum_sq_last2_exact_f32(staged[ref] if is_st else ref)
+                    for is_st, ref in rem_srcs
+                ]
                 if len(rem_parts) == 1:
-                    rem_j = rem_parts[0]
+                    ttnn.copy(rem_parts[0], rem_buf)
+                    ttnn.deallocate(rem_parts[0])
+                elif tile_pack_unpack_eligible(rem_buf, rem_parts):
+                    entries = []
+                    off = 0
+                    for p in rem_parts:
+                        nt = int(p.shape[0])
+                        entries.append((p, off, nt))
+                        off += nt
+                    gather_pack_tiles_f32(entries, rem_buf)
+                    for p in rem_parts:
+                        ttnn.deallocate(p)
                 else:
                     rem_j = _concat_dim0_exact_f32(rem_parts)
                     for p in rem_parts:
                         ttnn.deallocate(p)
-                ttnn.copy(rem_j, rem_buf)
-                ttnn.deallocate(rem_j)
+                    ttnn.copy(rem_j, rem_buf)
+                    ttnn.deallocate(rem_j)
 
         ran = tracer.run_in_place_trace(
             "gnorm_only", trace_key, inputs, _body,
@@ -1332,8 +1690,14 @@ class SPMDZero1Step:
         temp_masks: List[object] = []
         sh_spec = []
         for slot in sh_slots:
-            g_pos = len(inputs)
-            inputs.append(grad_shards[slot.shape])
+            g_sh = grad_shards[slot.shape]
+            if g_sh is self._sh_grad_bufs.get(slot.shape):
+                g_ref = (False, g_sh)
+                g_paddr = self._buf_addr(g_sh)
+            else:
+                g_ref = (True, len(inputs))
+                inputs.append(g_sh)
+                g_paddr = 0
             # Padding slots (i >= slot.k) stay zero-filled and are never read by gnorm,
             # AG_axis0 unpack, or host gathers, while muon_momentum_fused, newton_schulz_device,
             # and muon_ema_fused are independent per leading slice. Checking only real params
@@ -1354,15 +1718,22 @@ class SPMDZero1Step:
                 mi_pos = len(inputs)
                 inputs.append(mi_t)
                 temp_masks.extend((ma_t, mi_t))
-            sh_spec.append((slot, g_pos, real_flags, ma_pos, mi_pos))
+            sh_spec.append((slot, g_ref, g_paddr, real_flags, ma_pos, mi_pos))
 
         rem_muon_spec = []
         for idx, (bk, g_b, flags) in enumerate(packed_rem_muon):
             fl_t = tuple(bool(f) for f in flags)
             has_g = g_b is not None
-            g_pos = len(inputs) if has_g else -1
-            if has_g:
+            if not has_g:
+                g_ref = None
+                g_paddr = 0
+            elif g_b is self._rem_grad_bufs.get(id(bk)):
+                g_ref = (False, g_b)
+                g_paddr = self._buf_addr(g_b)
+            else:
+                g_ref = (True, len(inputs))
                 inputs.append(g_b)
+                g_paddr = 0
             ma_pos = mi_pos = -1
             if has_g and not all(fl_t):
                 ma_t, mi_t = opt._mask_tensor(list(fl_t), bk.canon[0])
@@ -1371,16 +1742,23 @@ class SPMDZero1Step:
                 mi_pos = len(inputs)
                 inputs.append(mi_t)
                 temp_masks.extend((ma_t, mi_t))
-            rem_muon_spec.append((bk, g_pos, fl_t, ma_pos, mi_pos))
+            rem_muon_spec.append((bk, g_ref, g_paddr, fl_t, ma_pos, mi_pos))
 
         adam_spec = []
         for idx, (bk, g_b, _flags) in enumerate(packed_adam):
             en_t = tuple(nm not in dis for nm in bk.names)
             has_g = g_b is not None
             has_s1 = bk.state1_b is not None
-            g_pos = len(inputs) if has_g else -1
-            if has_g:
+            if not has_g:
+                g_ref = None
+                g_paddr = 0
+            elif g_b is self._rem_grad_bufs.get(id(bk)):
+                g_ref = (False, g_b)
+                g_paddr = self._buf_addr(g_b)
+            else:
+                g_ref = (True, len(inputs))
                 inputs.append(g_b)
+                g_paddr = 0
             ma_pos = mi_pos = -1
             if any(en_t) and not all(en_t):
                 ma_t, mi_t = opt._mask_tensor(list(en_t), bk.canon[0])
@@ -1389,28 +1767,28 @@ class SPMDZero1Step:
                 mi_pos = len(inputs)
                 inputs.append(mi_t)
                 temp_masks.extend((ma_t, mi_t))
-            adam_spec.append((bk, g_pos, en_t, has_s1, ma_pos, mi_pos))
+            adam_spec.append((bk, g_ref, g_paddr, en_t, has_s1, ma_pos, mi_pos))
 
         # Key on epoch, active/enabled flags, and exact persistent buffer addresses.
         addr = self._buf_addr
         sh_addrs = tuple(
-            (s.shape, real_flags, ma_pos >= 0,
+            (s.shape, real_flags, ma_pos >= 0, g_paddr,
              addr(self.sh_master[s.shape]), addr(self.sh_mom[s.shape]),
              addr(self.sh_ema[s.shape]) if has_ema else 0)
-            for s, _g_pos, real_flags, ma_pos, _mi_pos in sh_spec
+            for s, _g_ref, g_paddr, real_flags, ma_pos, _mi_pos in sh_spec
         )
         rm_key = tuple(
-            (bk.shape, g_pos >= 0, fl_t, ma_pos >= 0, addr(bk.master_b), addr(bk.state1_b),
+            (bk.shape, g_ref is not None, fl_t, ma_pos >= 0, g_paddr, addr(bk.master_b), addr(bk.state1_b),
              addr(bk.ema_b) if has_ema else 0,
              tuple(addr(opt.master[nm]) for nm in bk.names))
-            for bk, g_pos, fl_t, ma_pos, _mi_pos in rem_muon_spec
+            for bk, g_ref, g_paddr, fl_t, ma_pos, _mi_pos in rem_muon_spec
         )
         ad_key = tuple(
-            (bk.shape, g_pos >= 0, en_t, has_s1, ma_pos >= 0, addr(bk.master_b),
+            (bk.shape, g_ref is not None, en_t, has_s1, ma_pos >= 0, g_paddr, addr(bk.master_b),
              addr(bk.state1_b), addr(bk.state2_b),
              addr(bk.ema_b) if has_ema else 0,
              tuple(addr(opt.master[nm]) for nm in bk.names))
-            for bk, g_pos, en_t, has_s1, ma_pos, _mi_pos in adam_spec
+            for bk, g_ref, g_paddr, en_t, has_s1, ma_pos, _mi_pos in adam_spec
         )
         trace_key = (
             self._state_epoch,
@@ -1453,9 +1831,9 @@ class SPMDZero1Step:
             decay_a_only_t = _sc(6)
 
             # 1. Sharded Muon buckets (1/rm): momentum -> NS -> master -> EMA, all in-place.
-            for slot, g_pos, _real_flags, ma_pos, mi_pos in sh_spec:
+            for slot, g_ref, _g_paddr, _real_flags, ma_pos, mi_pos in sh_spec:
                 shp = slot.shape
-                g_sh = staged[g_pos]
+                g_sh = staged[g_ref[1]] if g_ref[0] else g_ref[1]
                 m_prev = self.sh_mom[shp]
                 w_prev = self.sh_master[shp]
                 has_mask = ma_pos >= 0
@@ -1548,10 +1926,10 @@ class SPMDZero1Step:
                         ttnn.deallocate(esc)
 
             # 2. Remaining unsharded Muon buckets (in-place).
-            for bk, g_pos, fl_t, ma_pos, mi_pos in rem_muon_spec:
-                if g_pos < 0:
+            for bk, g_ref, _g_paddr, fl_t, ma_pos, mi_pos in rem_muon_spec:
+                if g_ref is None:
                     continue
-                g_b = staged[g_pos]
+                g_b = staged[g_ref[1]] if g_ref[0] else g_ref[1]
                 all_active = all(fl_t)
 
                 if all_active and muon_momentum_eligible(g_b, bk.state1_b, scalars=sc_vec):
@@ -1639,26 +2017,27 @@ class SPMDZero1Step:
                 self._unpack_bucket_master_fast(opt, bk)
 
             # 3. AdamW buckets (in-place).
-            for bk, g_pos, en_t, has_s1, ma_pos, mi_pos in adam_spec:
+            for bk, g_ref, _g_paddr, en_t, has_s1, ma_pos, mi_pos in adam_spec:
                 if not any(en_t):
                     continue
                 all_enabled = all(en_t)
-                if g_pos < 0 and not has_s1 and wd_adam == 0.0:
+                if g_ref is None and not has_s1 and wd_adam == 0.0:
                     continue
 
+                g_b = None if g_ref is None else (staged[g_ref[1]] if g_ref[0] else g_ref[1])
                 e_b = bk.ema_b if has_ema else None
                 if (
-                    g_pos >= 0
+                    g_b is not None
                     and all_enabled
                     and has_s1
                     and adamw_ema_eligible(
-                        bk.master_b, staged[g_pos], bk.state1_b, bk.state2_b,
+                        bk.master_b, g_b, bk.state1_b, bk.state2_b,
                         ema=e_b, scalars=sc_vec,
                     )
                 ):
                     adamw_ema_fused(
                         bk.master_b,
-                        staged[g_pos],
+                        g_b,
                         bk.state1_b,
                         bk.state2_b,
                         ema=e_b,
@@ -1675,7 +2054,7 @@ class SPMDZero1Step:
                     self._unpack_bucket_master_fast(opt, bk)
                     continue
 
-                if g_pos < 0:
+                if g_b is None:
                     if has_s1:
                         if all_enabled:
                             ttnn.multiply(bk.state1_b, b1, output_tensor=bk.state1_b)
@@ -1697,7 +2076,6 @@ class SPMDZero1Step:
                             ttnn.deallocate(v1)
                             ttnn.deallocate(v2)
                 else:
-                    g_b = staged[g_pos]
                     g_eff = ttnn.multiply(g_b, clip_a_t)
                     g2 = ttnn.square(g_eff)
                     mb = ttnn.multiply(bk.state1_b, b1)
@@ -1801,9 +2179,9 @@ class SPMDZero1Step:
         # first encounter warms fallback kernels eagerly instead of refusing trace capture.
         warm_sig = (
             "opt_body",
-            tuple(ma_pos >= 0 for _s, _gp, _rf, ma_pos, _mp in sh_spec),
-            tuple((g_pos >= 0, ma_pos >= 0) for _bk, g_pos, _fl, ma_pos, _mp in rem_muon_spec),
-            tuple((g_pos >= 0, ma_pos >= 0) for _bk, g_pos, _en, _s1, ma_pos, _mp in adam_spec),
+            tuple(ma_pos >= 0 for _s, _gr, _ga, _rf, ma_pos, _mp in sh_spec),
+            tuple((g_ref is not None, ma_pos >= 0) for _bk, g_ref, _ga, _fl, ma_pos, _mp in rem_muon_spec),
+            tuple((g_ref is not None, ma_pos >= 0) for _bk, g_ref, _ga, _en, _s1, ma_pos, _mp in adam_spec),
         )
         ran = tracer.run_in_place_trace(
             "opt_body", trace_key, inputs, _body,
@@ -1818,11 +2196,14 @@ class SPMDZero1Step:
 
         if has_ema:
             opt.ema.n_averaged += 1
+        keep_sh = {id(t) for t in self._sh_grad_bufs.values()}
         for slot in sh_slots:
             g_sh = grad_shards[slot.shape]
-            if g_sh.is_allocated():
+            if id(g_sh) not in keep_sh and g_sh.is_allocated():
                 ttnn.deallocate(g_sh)
-        keep_packed = {id(t) for t in self._gnorm_pack_bufs.values()}
+        keep_packed = {id(t) for t in self._gnorm_pack_bufs.values()} | {
+            id(t) for t in self._rem_grad_bufs.values()
+        }
         for _bk, g_b, _flags in packed_rem_muon:
             if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
                 ttnn.deallocate(g_b)
@@ -2075,8 +2456,15 @@ class SPMDZero1Step:
                     xhost_phase["rem_MB"] = round(_rem_state["n_bytes"] / 1e6, 2)
                     xhost_phase["ring_dtype"] = "bf16" if as_bf16 else "fp32"
             else:
-                _wg_rs_fast = self._reduce_scatter_width_groups_fast(dev_grads, dis)
-                grad_shards = self._finish_width_groups_fast(_wg_rs_fast)
+                grad_shards = self._reduce_scatter_and_finish_unified(dev_grads, dis)
+                if grad_shards is None:
+                    _fused_scale = hasattr(ttnn, "allocate_tensor_on_device")
+                    _wg_rs_fast = self._reduce_scatter_width_groups_fast(
+                        dev_grads, dis, apply_scale=_fused_scale
+                    )
+                    grad_shards = self._finish_width_groups_fast(
+                        _wg_rs_fast, already_scaled=_fused_scale
+                    )
                 _single_rem = self._reduce_remaining_single_buffer(rem_in, dis, sh_names)
                 if _single_rem is not None:
                     packed_rem_muon, packed_adam = _single_rem
@@ -2469,7 +2857,8 @@ class SPMDZero1Step:
 
                 if g_eff is not g_sh:
                     ttnn.deallocate(g_eff)
-                ttnn.deallocate(g_sh)
+                if g_sh is not self._sh_grad_bufs.get(shp):
+                    ttnn.deallocate(g_sh)
 
                 u_list.append(u_b)
 
@@ -2556,7 +2945,9 @@ class SPMDZero1Step:
 
             # 4. Step remaining unsharded Muon + AdamW buckets identically on every chip.
             ip_kw = {"in_place_masters": True} if in_place_masters else {}
-            keep_packed = {id(t) for t in self._gnorm_pack_bufs.values()}
+            keep_packed = {id(t) for t in self._gnorm_pack_bufs.values()} | {
+                id(t) for t in self._rem_grad_bufs.values()
+            }
             for bk, g_b, flags in packed_rem_muon:
                 opt._step_muon_bucket(bk, g_b, flags, clip_muon, lr_muon, **ip_kw)
                 if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
@@ -2573,24 +2964,37 @@ class SPMDZero1Step:
             ttnn.synchronize_device(self.device)
             _ts1 = _time.time()
             opt_phase["opt_body_s"] = round(_ts1 - _t_ob0, 5)
-        full_wgs = self._all_gather_width_groups_fast()
-        if profile_sync:
-            ttnn.synchronize_device(self.device)
-            _ag_dt = _time.time() - _ts1
-            sync_s += _ag_dt
-            opt_phase["ag_s"] = round(_ag_dt, 5)
-            _t_au0 = _time.time()
-
         can_in_place_ag = in_place_masters and all(
             opt.master.get(nm) is not None for nm in self.muon_plan.sharded_names
         )
-        ag_done = False
-        if can_in_place_ag and self._can_unpack_width_groups_fast(full_wgs, opt.master):
+        _unified_ag_dt = (
+            self._all_gather_and_unpack_unified(
+                opt.master, profile_sync=profile_sync, opt_phase=opt_phase,
+            )
+            if can_in_place_ag
+            else None
+        )
+        if _unified_ag_dt is not None:
+            if profile_sync:
+                sync_s += _unified_ag_dt
+            full_wgs = []
+            ag_done = True
+        else:
+            full_wgs = self._all_gather_width_groups_fast()
+            if profile_sync:
+                ttnn.synchronize_device(self.device)
+                _ag_dt = _time.time() - _ts1
+                sync_s += _ag_dt
+                opt_phase["ag_s"] = round(_ag_dt, 5)
+                _t_au0 = _time.time()
+            ag_done = False
+
+        if not ag_done and can_in_place_ag and self._can_unpack_width_groups_fast(full_wgs, opt.master):
             # Direct C++ batched scatter (~11 dispatches total): skips the 786 MB
             # MeshTrace staging copy (~3.8 ms/step + 786 MB DRAM).
             self._unpack_width_groups_fast(full_wgs, opt.master)
             ag_done = True
-        elif can_in_place_ag and tracer is not None and getattr(tracer, "enabled", False):
+        elif not ag_done and can_in_place_ag and tracer is not None and getattr(tracer, "enabled", False):
             ag_key = (
                 self._state_epoch,
                 tuple(tuple(int(d) for d in f.shape) for f in full_wgs),
@@ -2643,8 +3047,9 @@ class SPMDZero1Step:
             "dead_grads": dead,
         }
         if profile_sync:
-            ttnn.synchronize_device(self.device)
-            opt_phase["ag_unpack_s"] = round(_time.time() - _t_au0, 5)
+            if _unified_ag_dt is None:
+                ttnn.synchronize_device(self.device)
+                opt_phase["ag_unpack_s"] = round(_time.time() - _t_au0, 5)
             out["sync_s"] = round(sync_s, 5)
             out["opt_phase"] = opt_phase
         if host_ring is not None and host_ring.world > 1 and not skip_reduce_for_broken_arm:

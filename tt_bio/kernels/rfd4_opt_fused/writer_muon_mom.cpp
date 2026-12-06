@@ -50,9 +50,10 @@ void kernel_main() {
             rm += tile_bytes;
             ru += tile_bytes;
         }
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_m_out, n);
         cb_pop_front(cb_u_out, n);
         page += n;
     }
+    noc_async_write_barrier();
 }
