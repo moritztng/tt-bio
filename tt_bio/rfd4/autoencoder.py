@@ -90,8 +90,8 @@ class AEHalf(Module):
             self._ckc_blk = _ckc()
             self._qkvg_out_bf16 = True
             self._bf16_io = False
-            self._shard_mapper = ttnn.ShardTensorToMesh(dev, dim=0) if is_multi_chip(dev) else None
-            self._concat_composer = ttnn.ConcatMeshToTensor(dev, dim=0) if is_multi_chip(dev) else None
+            self._shard_mapper = ttnn.ShardTensorToMesh(dev, dim=0) if _mesh_world(dev) > 1 else None
+            self._concat_composer = ttnn.ConcatMeshToTensor(dev, dim=0) if _mesh_world(dev) > 1 else None
             gs = dev.compute_with_storage_grid_size()
             self._grid_size = gs
             self._core_grid = ttnn.CoreGrid(y=gs.y, x=gs.x) if hasattr(ttnn, "CoreGrid") else None
