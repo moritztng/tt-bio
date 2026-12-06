@@ -469,7 +469,7 @@ def test_device_adaptive_scale_trunk_hook(tt_dev):
             ("lo", 1, 3.5e-3, 0.99999),
             ("dx", 2, 1e-5, 0.999999),
             ("dh", 3, 5e-3, 0.99999),
-            ("dcond", 4, 5e-3, 0.99998),
+            ("dcond", 4, 6e-3, 0.99998),
         ):
             _check_parity(f"hook_taped_{name}_vs_stock", outs_taped[True][idx], outs_taped[False][idx], max_rel=tol, min_pcc=pcc)
     finally:

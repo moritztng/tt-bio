@@ -700,7 +700,11 @@ def pair_bias_attn(q, k, v, bias, *, n_heads: int, scale: float, out_dtype=None)
     """Taped-or-untaped fused PairBiasAttention; returns `None` if ineligible so caller falls back."""
     if not ATTN_FUSED or ttnn is None:
         return None
-    ag = _ag()
+    ag = sys.modules.get("tt_bio.autograd")
+    if ag is None:
+        return pair_bias_attn_fwd(
+            q, k, v, bias, n_heads=n_heads, scale=scale, out_dtype=out_dtype,
+        )
     taped = ag._on_tape((q, k, v, bias), {})
     if not taped:
         return pair_bias_attn_fwd(
