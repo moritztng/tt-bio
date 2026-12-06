@@ -812,6 +812,172 @@ class SPMDZero1Step:
         ttnn.deallocate(row_block)
         return {slot.shape: self._sh_grad_bufs[slot.shape] for slot, _, _, _ in slot_layout}
 
+    def _build_ag_chunks(self, meta: dict, max_chunk_bytes: int) -> list:
+        """Partition unified Muon tile layout into bounded-DRAM chunks (splits within large buckets too)."""
+        import math as _math
+        from .ccl import TILE
+
+        cache = getattr(self, "_ag_chunks_cache", None)
+        if cache is None:
+            cache = self._ag_chunks_cache = {}
+        key = int(max_chunk_bytes)
+        if key in cache:
+            return cache[key]
+
+        rm, cm = self.mshape
+        c_tiles = int(meta["c_tiles"])
+        cols = int(meta["cols"])
+        tile_quantum = cm * c_tiles
+        max_local_tiles = max(
+            tile_quantum,
+            (max(1, key) // (rm * 4096) // tile_quantum) * tile_quantum,
+        )
+        chunks = []
+        cur_items = []
+        cur_tiles = 0
+
+        def _flush():
+            nonlocal cur_items, cur_tiles
+            if not cur_items:
+                return
+            c_raw = cur_tiles
+            c_blk = _math.ceil(c_raw / tile_quantum) * tile_quantum
+            c_rows = (c_blk // c_tiles) * TILE
+            chunks.append({
+                "items": tuple(tuple(it) for it in cur_items),
+                "c_raw": c_raw,
+                "c_blk": c_blk,
+                "c_rows": c_rows,
+                "cols": cols,
+            })
+            cur_items = []
+            cur_tiles = 0
+
+        for slot, _slot_t_off, nt_param, _nt_shard in meta["slot_layout"]:
+            for j in range(slot.k_shard):
+                if cur_tiles > 0 and (cur_tiles + nt_param) > max_local_tiles:
+                    _flush()
+                if cur_items and cur_items[-1][0] is slot and cur_items[-1][2] == j:
+                    cur_items[-1][2] = j + 1
+                else:
+                    cur_items.append([slot, j, j + 1, nt_param, cur_tiles])
+                cur_tiles += nt_param
+        _flush()
+        cache[key] = chunks
+        return chunks
+
+    def _all_gather_and_unpack_chunked(
+        self,
+        masters: Mapping[str, object],
+        *,
+        profile_sync: bool = False,
+        opt_phase: Optional[Dict[str, float]] = None,
+        max_chunk_bytes: int = 160 * 1024 * 1024,
+    ) -> Optional[float]:
+        """Streaming chunked ``AG_axis0`` + direct ``scatter_unpack_tiles_f32`` into sharded masters.
+
+        Bounds peak contiguous DRAM to ``<= max_chunk_bytes`` (default 160 MiB = 20 MiB/bank vs
+        786 MiB = 93.75 MiB/bank unified and 519 MiB = 61.875 MiB/bank per-width-group), splitting
+        even single large buckets along ``k_shard`` via 4-tuple ``src_tile_off`` gather-pack, and
+        deallocating each gathered buffer immediately after scatter-unpack (0.0 ULP bit-exact).
+        """
+        import time as _time
+        import ttnn
+        from ..rfd4.opt_fused import (
+            gather_pack_tiles_f32,
+            scatter_unpack_tiles_f32,
+            tile_pack_unpack_eligible,
+        )
+
+        meta = self._get_unified_muon_meta()
+        if meta is None:
+            return None
+        rm, _cm = self.mshape
+        dev = self.device
+        for slot, _slot_t_off, _nt_param, _nt_shard in meta["slot_layout"]:
+            if slot.shape not in self.sh_master:
+                return None
+            for nm in slot.names:
+                dst = masters.get(nm)
+                if dst is None or tuple(int(d) for d in dst.shape) != (slot.m, slot.cols):
+                    return None
+
+        cur_max_b = int(getattr(self, "_ag_chunk_bytes", max_chunk_bytes))
+        while cur_max_b >= 40 * 1024 * 1024:
+            chunks = self._build_ag_chunks(meta, cur_max_b)
+            ag_total_s = 0.0
+            unpack_total_s = 0.0
+            oom_hit = False
+            for ch in chunks:
+                c_raw = ch["c_raw"]
+                c_blk = ch["c_blk"]
+                c_rows = ch["c_rows"]
+                cols = ch["cols"]
+                pack_entries = []
+                unpack_entries = []
+                chk_tensors = []
+                for slot, j0, j1, nt_param, dst_t_off in ch["items"]:
+                    sh = self.sh_master[slot.shape]
+                    chk_tensors.append(sh)
+                    pack_entries.append((sh, dst_t_off, (j1 - j0) * nt_param, j0 * nt_param))
+                    for r in range(rm):
+                        for j in range(j0, j1):
+                            i = r * slot.k_shard + j
+                            if i < len(slot.names):
+                                dst = masters[slot.names[i]]
+                                chk_tensors.append(dst)
+                                unpack_entries.append(
+                                    (dst, r * c_blk + dst_t_off + (j - j0) * nt_param, nt_param)
+                                )
+                if c_blk > c_raw:
+                    pack_entries.append((None, c_raw, c_blk - c_raw, 0))
+
+                local_blk = None
+                full = None
+                try:
+                    local_blk = ttnn.allocate_tensor_on_device(
+                        ttnn.Shape([1, 1, c_rows, cols]),
+                        ttnn.float32,
+                        ttnn.TILE_LAYOUT,
+                        dev,
+                        ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    if not tile_pack_unpack_eligible(local_blk, chk_tensors):
+                        ttnn.deallocate(local_blk)
+                        return None
+                    if profile_sync:
+                        _t0 = _time.time()
+                    gather_pack_tiles_f32(pack_entries, local_blk)
+                    full = self._ag_axis_fast(local_blk, 0, deallocate_input=True)
+                    local_blk = None
+                except RuntimeError as _exc:
+                    if "Out of Memory" not in str(_exc):
+                        raise
+                    for _t in (full, local_blk):
+                        if _t is not None and getattr(_t, "is_allocated", lambda: False)():
+                            ttnn.deallocate(_t)
+                    oom_hit = True
+                    break
+                if profile_sync:
+                    ttnn.synchronize_device(dev)
+                    ag_total_s += _time.time() - _t0
+                    _tu0 = _time.time()
+                scatter_unpack_tiles_f32(full, unpack_entries)
+                ttnn.deallocate(full)
+                if profile_sync:
+                    ttnn.synchronize_device(dev)
+                    unpack_total_s += _time.time() - _tu0
+
+            if not oom_hit:
+                self._ag_chunk_bytes = cur_max_b
+                if profile_sync and opt_phase is not None:
+                    opt_phase["ag_s"] = round(ag_total_s, 5)
+                    opt_phase["ag_unpack_s"] = round(unpack_total_s, 5)
+                return ag_total_s
+            cur_max_b //= 2
+            self._ag_chunk_bytes = cur_max_b
+        return None
+
     def _all_gather_and_unpack_unified(
         self,
         masters: Mapping[str, object],
@@ -3594,13 +3760,17 @@ class SPMDZero1Step:
         can_in_place_ag = in_place_masters and all(
             opt.master.get(nm) is not None for nm in self.muon_plan.sharded_names
         )
-        _unified_ag_dt = (
-            self._all_gather_and_unpack_unified(
-                opt.master, profile_sync=profile_sync, opt_phase=opt_phase,
-            )
-            if can_in_place_ag
-            else None
-        )
+        _use_unified_ag = os.environ.get("TT_BIO_AG_UNIFIED", "0").strip().lower() in ("1", "true", "yes", "on")
+        _unified_ag_dt = None
+        if can_in_place_ag:
+            if _use_unified_ag:
+                _unified_ag_dt = self._all_gather_and_unpack_unified(
+                    opt.master, profile_sync=profile_sync, opt_phase=opt_phase,
+                )
+            if _unified_ag_dt is None:
+                _unified_ag_dt = self._all_gather_and_unpack_chunked(
+                    opt.master, profile_sync=profile_sync, opt_phase=opt_phase,
+                )
         if _unified_ag_dt is not None:
             if profile_sync:
                 sync_s += _unified_ag_dt

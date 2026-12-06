@@ -1619,8 +1619,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="offload candidate cond_factory/transition_c/init_repr matmuls onto MeshDevice (default: on)")
     ap.add_argument("--no-spmd-dev-prep", dest="spmd_dev_prep", action="store_false",
                     help="run candidate cond_factory/transition_c/init_repr on host CPU under --mesh")
-    ap.add_argument("--prefetch-depth", type=int, default=4,
-                    help="number of upcoming live SPMD steps buffered ahead in SPMDPrefetcher (default: 4)")
+    ap.add_argument("--prefetch-depth", type=int, default=8,
+                    help="number of upcoming live SPMD steps buffered ahead in SPMDPrefetcher (default: 8)")
     ap.add_argument("--eth-dispatch", choices=("auto", "on", "off"), default="auto",
                     help="ETH dispatch cores under --mesh (auto=ETH on BH Galaxy for 12x10=120 Tensix cores)")
     ap.add_argument("--depth-override", type=int, default=0,

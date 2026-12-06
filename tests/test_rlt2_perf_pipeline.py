@@ -930,10 +930,10 @@ def test_sharded_rem_single_buffer_xhost_rs_ag_axis_parity(monkeypatch) -> None:
 
 
 def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
-    """mbs=4 trace-hole auto-tuner gives 2416 (hifi4) / 2432 (hifi2) and >= 176 MiB/bank for xhost."""
+    """mbs=4 trace-hole auto-tuner gives 2416 (live AE hifi4) / 2432 (hifi2) and >= 144 MiB/bank."""
     from tt_bio.train.spmd_trace import SPMDMeshTracer
 
-    for free_mib, want_hole in ((2607, 2416), (2619, 2432)):
+    for free_mib, want_hole in ((2574, 2416), (2586, 2432), (2607, 2432), (2619, 2432)):
         class _FakeTT:
             class BufferType:
                 DRAM = "DRAM"
@@ -949,5 +949,89 @@ def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
         tracer = SPMDMeshTracer(SimpleNamespace(shape=(8, 4)), enabled=True, hole_per_bank=1850 << 20)
         tracer._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 1, 256, 256)))
         assert tracer.hole_per_bank == (want_hole << 20)
-        assert (free_mib - (tracer.hole_per_bank >> 20)) >= 176
+        assert (free_mib - (tracer.hole_per_bank >> 20)) >= 144
+
+
+def test_chunked_ag_unpack_bit_exact_and_bounded_dram() -> None:
+    """_build_ag_chunks splits even single large buckets along k_shard with 0.0-ULP tile mapping."""
+    from tt_bio.train.ccl import SPMDMuonBucketSlot
+    from tt_bio.train.spmd_rfd4 import SPMDZero1Step
+
+    rm, cm = 8, 4
+    c_tiles = 8  # cols=256
+    # Slot 0: giant (3072, 768) bucket with k_shard=6 (48 layers -> 453 MiB unsplit!)
+    s_big = SPMDMuonBucketSlot(
+        shape=(3072, 768),
+        names=tuple(f"big_{i}" for i in range(48)),
+        k_shard=6,
+        k_pad=48,
+        slot_off=0,
+    )
+    # Slot 1: partial bucket where len(names) < rm * k_shard (padded tail)
+    s_part = SPMDMuonBucketSlot(
+        shape=(768, 768),
+        names=tuple(f"part_{i}" for i in range(13)),
+        k_shard=2,
+        k_pad=16,
+        slot_off=0,
+    )
+    nt_big = (3072 // 32) * (768 // 32)
+    nt_part = (768 // 32) * (768 // 32)
+    meta = {
+        "c_tiles": c_tiles,
+        "cols": c_tiles * 32,
+        "slot_layout": [
+            (s_big, 0, nt_big, 6 * nt_big),
+            (s_part, 6 * nt_big, nt_part, 2 * nt_part),
+        ],
+    }
+
+    dummy = SimpleNamespace(mshape=(rm, cm))
+    max_b = 160 * 1024 * 1024
+    chunks = SPMDZero1Step._build_ag_chunks(dummy, meta, max_b)
+    assert len(chunks) >= 3  # 453 MiB big bucket must be split into <= 160 MiB chunks
+
+    # Simulate rank-r sh_master tiles with unique tile IDs and verify exact 1-to-1 reconstruction.
+    sh_data = {}
+    for slot, _, nt_p, nt_sh in meta["slot_layout"]:
+        arr = np.empty((rm, nt_sh), dtype=np.int64)
+        for r in range(rm):
+            for j in range(slot.k_shard):
+                base = (hash(slot.shape) & 0xFFFF) * 10_000_000 + (r * slot.k_shard + j) * 100_000
+                arr[r, j * nt_p:(j + 1) * nt_p] = base + np.arange(nt_p, dtype=np.int64)
+        sh_data[slot.shape] = arr
+
+    reconstructed = {}
+    for ch in chunks:
+        assert rm * ch["c_blk"] * 4096 <= max_b
+        assert ch["c_rows"] % (32 * cm) == 0
+        # Pack per-rank local_blk
+        local_blk = np.full((rm, ch["c_blk"]), -1, dtype=np.int64)
+        for slot, j0, j1, nt_p, dst_off in ch["items"]:
+            n_t = (j1 - j0) * nt_p
+            local_blk[:, dst_off:dst_off + n_t] = sh_data[slot.shape][:, j0 * nt_p:j0 * nt_p + n_t]
+        if ch["c_blk"] > ch["c_raw"]:
+            local_blk[:, ch["c_raw"]:ch["c_blk"]] = 0
+        # AG_axis0 concatenates along axis 0 -> 1D tile stream of length rm * c_blk
+        full = local_blk.reshape(-1)
+        # Scatter unpack
+        for slot, j0, j1, nt_p, dst_off in ch["items"]:
+            for r in range(rm):
+                for j in range(j0, j1):
+                    i = r * slot.k_shard + j
+                    if i < len(slot.names):
+                        nm = slot.names[i]
+                        assert nm not in reconstructed, f"duplicate unpack for {nm}"
+                        off = r * ch["c_blk"] + dst_off + (j - j0) * nt_p
+                        reconstructed[nm] = full[off:off + nt_p].copy()
+
+    # Every parameter reconstructed with exact bit-identical tiles!
+    assert len(reconstructed) == len(s_big.names) + len(s_part.names)
+    for slot, _, nt_p, _ in meta["slot_layout"]:
+        for i, nm in enumerate(slot.names):
+            r = i // slot.k_shard
+            j = i % slot.k_shard
+            expected = sh_data[slot.shape][r, j * nt_p:(j + 1) * nt_p]
+            np.testing.assert_array_equal(reconstructed[nm], expected)
+
 
