@@ -317,7 +317,7 @@ _WRES_CACHE: dict = {}
 _WRES_ADDR_MODE: str | None = None
 
 #: Verified Blackhole 12x10 weight-resident plans:
-#:   (Kt, Nt, transpose_b, is_h2) -> (n_groups, group_w, M_blk, sub_h, sub_w, n_senders, push_per_sub, dual_noc)
+#:   (Kt, Nt, transpose_b, is_h2) -> (n_groups, group_w, M_blk, sub_h, sub_w, n_senders, push_per_sub)
 #: Swept on BH Galaxy (1350 MHz, M=262144, float64 cos >= 0.999994 H2 / >= 0.9999985 H4):
 #:   (12, 44) fwd: 4.945 -> 2.946 ms H4 (rows dual-NOC), 4.534 -> 2.560 ms H2 (367 GB/s)
 #:   (44, 12) dX:  3.952 -> 2.397 ms H4 (2x6 groups dual-NOC, 392 GB/s / 118 TF/s), 2.313 ms H2 (406 GB/s)
@@ -327,28 +327,45 @@ _WRES_ADDR_MODE: str | None = None
 #:   (12,  8) dX:  1.112 -> 0.934 ms H4, 1.027 -> 0.880 ms H2
 #:   (12, 12) f/d: 1.379 -> 1.147 ms H4 (2x6 groups dual-NOC), 1.273 -> 1.035 ms H2
 _WRES_PLANS_BH = {
-    (12, 44, False, False): (1, 11,  4, 1, 4, 1, 0, "rows"),
-    (12, 44, False, True):  (1, 11,  8, 1, 4, 2, 0, "rows"),
-    (44, 12, True,  False): (2,  6,  2, 2, 2, 2, 0, "groups"),
-    (44, 12, True,  True):  (2,  6,  2, 2, 2, 2, 0, "groups"),
-    (44, 12, False, False): (2,  6,  2, 2, 2, 2, 0, "groups"),
-    (44, 12, False, True):  (2,  6,  2, 2, 2, 2, 0, "groups"),
-    (12, 24, False, False): (1, 12,  8, 2, 2, 1, 0, ""),
-    (12, 24, False, True):  (1, 12,  8, 2, 2, 1, 0, ""),
-    (12, 24, True,  False): (1, 12,  8, 2, 2, 1, 0, ""),
-    (12, 24, True,  True):  (1, 12,  8, 2, 2, 1, 0, ""),
-    (24, 12, False, False): (2,  6,  8, 2, 2, 2, 0, "groups"),
-    (24, 12, False, True):  (2,  6,  8, 2, 2, 2, 0, "groups"),
-    (24, 12, True,  False): (2,  6,  8, 2, 2, 2, 0, "groups"),
-    (24, 12, True,  True):  (2,  6,  8, 2, 2, 2, 0, "groups"),
-    (8,  12, False, False): (1, 12, 16, 4, 1, 2, 0, ""),
-    (8,  12, False, True):  (4,  3,  8, 1, 4, 1, 0, ""),
-    (12,  8, True,  False): (6,  2,  8, 1, 4, 1, 0, ""),
-    (12,  8, True,  True):  (6,  2,  8, 2, 2, 1, 0, ""),
-    (12, 12, False, False): (2,  6,  8, 2, 2, 2, 0, "groups"),
-    (12, 12, False, True):  (4,  3,  8, 1, 4, 1, 0, ""),
-    (12, 12, True,  False): (2,  6,  8, 2, 2, 2, 0, "groups"),
-    (12, 12, True,  True):  (4,  3,  8, 1, 4, 1, 0, ""),
+    (12, 44, False, False): (1, 11,  4, 1, 4, 1, 0),
+    (12, 44, False, True):  (1, 11,  8, 1, 4, 2, 0),
+    (44, 12, True,  False): (2,  6,  2, 2, 2, 2, 0),
+    (44, 12, True,  True):  (2,  6,  2, 2, 2, 2, 0),
+    (44, 12, False, False): (2,  6,  2, 2, 2, 2, 0),
+    (44, 12, False, True):  (2,  6,  2, 2, 2, 2, 0),
+    (12, 24, False, False): (1, 12,  8, 2, 2, 1, 0),
+    (12, 24, False, True):  (1, 12,  8, 2, 2, 1, 0),
+    (12, 24, True,  False): (1, 12,  8, 2, 2, 1, 0),
+    (12, 24, True,  True):  (1, 12,  8, 2, 2, 1, 0),
+    (24, 12, False, False): (2,  6,  8, 2, 2, 2, 0),
+    (24, 12, False, True):  (2,  6,  8, 2, 2, 2, 0),
+    (24, 12, True,  False): (2,  6,  8, 2, 2, 2, 0),
+    (24, 12, True,  True):  (2,  6,  8, 2, 2, 2, 0),
+    (8,  12, False, False): (1, 12, 16, 4, 1, 2, 0),
+    (8,  12, False, True):  (4,  3,  8, 1, 4, 1, 0),
+    (12,  8, True,  False): (6,  2,  8, 1, 4, 1, 0),
+    (12,  8, True,  True):  (6,  2,  8, 2, 2, 1, 0),
+    (12, 12, False, False): (2,  6,  8, 2, 2, 2, 0),
+    (12, 12, False, True):  (4,  3,  8, 1, 4, 1, 0),
+    (12, 12, True,  False): (2,  6,  8, 2, 2, 2, 0),
+    (12, 12, True,  True):  (4,  3,  8, 1, 4, 1, 0),
+}
+
+#: Dual-NOC split strategy for `_WRES_PLANS_BH` keys (`"rows"` alternates NOC0/NOC1 by y-row;
+#: `"groups"` alternates NOC0/NOC1 by M-split column group so both NOC rings carry reader traffic).
+_WRES_DUAL_NOC_BH = {
+    (12, 44, False, False): "rows",
+    (12, 44, False, True):  "rows",
+    (44, 12, True,  False): "groups",
+    (44, 12, True,  True):  "groups",
+    (44, 12, False, False): "groups",
+    (44, 12, False, True):  "groups",
+    (24, 12, False, False): "groups",
+    (24, 12, False, True):  "groups",
+    (24, 12, True,  False): "groups",
+    (24, 12, True,  True):  "groups",
+    (12, 12, False, False): "groups",
+    (12, 12, True,  False): "groups",
 }
 
 
@@ -593,13 +610,15 @@ def wres_matmul(x, w, bias=None, activation=None, compute_kernel_config=None, dt
     if rows < 65536 or rows % 32 != 0:
         return None
     Mt, Kt, Nt = rows // 32, K // 32, N // 32
-    plan = _WRES_PLANS_BH.get((Kt, Nt, bool(transpose_b), is_h2))
+    plan_key = (Kt, Nt, bool(transpose_b), is_h2)
+    plan = _WRES_PLANS_BH.get(plan_key)
     if plan is None:
         return None
     device = x.device()
     cg = device.compute_with_storage_grid_size()
     gx, gy = int(cg.x), int(cg.y)
-    n_groups, group_w, M_blk, sub_h, sub_w, n_senders, push_per_sub, dual_noc = plan
+    n_groups, group_w, M_blk, sub_h, sub_w, n_senders, push_per_sub = plan
+    dual_noc = _WRES_DUAL_NOC_BH.get(plan_key, "")
     if gx < n_groups * group_w or gy < 10:
         return None
     if Mt % M_blk != 0 or (Mt // M_blk) < n_groups * gy:
