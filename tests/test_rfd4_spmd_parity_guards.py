@@ -29,7 +29,7 @@ def test_rfd4_run_defaults_ae_noise_and_hifi2_win_pre():
     assert '"--no-ae-noise", dest="ae_noise", action="store_false", default=True' in src
     assert "sample_ae_noise=bool(a.ae_noise)" in src
     assert '"--win-pre-fast", choices=("off", "hifi2", "lofi"), default="hifi2"' in src
-    assert "spmd_grad_scale = 1.0 / float(max(1, int(world) * int(a.micro_bs) * int(a.serial_accum) * int(host_world)))" in src
+    assert "spmd_grad_scale = compute_elastic_grad_scale(world, a.micro_bs, a.serial_accum, host_world)" in src
     assert src.count("grad_scale=spmd_grad_scale") >= 3
 
 
@@ -37,7 +37,7 @@ def test_trunk_untaped_fast_scope_and_z_fused_guards():
     """`untaped_fast_scope` defaults to `hifi2` without B>1-unsafe levers; `z_fused` off in training."""
     src = (SRC / "rfd4" / "trunk.py").read_text(encoding="utf-8")
     assert 'if not training and "pair_recycle" in self._levers else None' in src
-    assert 'int(z.shape[0]) == 1 and lever("trimul_t1_stats2")' in src
+    assert 'if tri is self.tri_out and zb is z and lever("trimul_t1_stats2"):' in src
 
     tree = _parse("rfd4/trunk.py")
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "untaped_fast_scope")
@@ -46,6 +46,26 @@ def test_trunk_untaped_fast_scope_and_z_fused_guards():
     extra_src = ast.unparse(kw_defaults["extra_levers"])
     assert "trimul_t1_stats2" not in extra_src
     assert "trimul_t2_psig" not in extra_src
+
+
+def test_opt_body_d1_uses_cached_masks_and_defers_scalars_dealloc():
+    """`opt_body` on `d=1` (disabled recycle params) must bind persistent cached masks instead of
+    staging fresh `temp_masks` into trace `inputs` (which previously broke `share_slots_key`,
+    leaked +94 MiB outside the DRAM hole, and deallocated masks immediately after non-blocking
+    `execute_trace`), and must defer `scalars_dev` deallocation by one step."""
+    src = (SRC / "train" / "spmd_rfd4.py").read_text(encoding="utf-8")
+    assert "self._get_cached_sh_masks(slot, fl_pad)" in src
+    assert 'self._get_cached_masks("rem_muon", idx, fl_t, bk.canon[0])' in src
+    assert 'self._get_cached_masks("adam", idx, en_t, bk.canon[0])' in src
+    assert "temp_masks" not in src
+    assert "self._prev_opt_scalars_dev = scalars_dev" in src
+
+
+def test_subprocess_ring_default_shm_fits_fp32_xhost():
+    """`SubprocessRingReducer` default SHM arena must be >= 1280 MiB so `--ring-dtype fp32`
+    (~800 MiB grads) stays 100% zero-copy instead of overflowing to pipe pickle."""
+    src = (SRC / "train" / "xhost.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("TT_BIO_XHOST_SHM_MIB", "1280")' in src
 
 
 def test_trimul_tail_t2_psig_disables_for_batch_gt_1_ast():

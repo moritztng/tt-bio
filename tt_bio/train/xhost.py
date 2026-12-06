@@ -1651,14 +1651,14 @@ class SubprocessRingReducer(AsyncRingReducer):
         self.ring = self
 
         if shm_mib is None:
-            shm_mib = max(128, int(os.environ.get("TT_BIO_XHOST_SHM_MIB", "640") or 640))
+            shm_mib = max(128, int(os.environ.get("TT_BIO_XHOST_SHM_MIB", "1280") or 1280))
         if torch_threads is None:
             env_tt = os.environ.get("TT_BIO_XHOST_PROC_TORCH_THREADS", "").strip()
             torch_threads = int(env_tt) if env_tt else (1 if int(streams) >= 8 else 4)
         self._torch_threads = int(torch_threads)
 
         total_bytes = int(shm_mib) << 20
-        scratch_bytes = min(64 << 20, total_bytes // 4)
+        scratch_bytes = min(256 << 20, total_bytes // 4)
         self._main_bytes = total_bytes - scratch_bytes
         self._scratch_start = (self._main_bytes + 63) & ~63
         self._scratch_end = total_bytes

@@ -2484,7 +2484,6 @@ class SPMDZero1Step:
         )
 
         inputs: List[object] = [scalars_dev]
-        temp_masks: List[object] = []
         sh_spec = []
         for slot in sh_slots:
             g_sh = grad_shards[slot.shape]
@@ -2499,23 +2498,20 @@ class SPMDZero1Step:
             # AG_axis0 unpack, or host gathers, while muon_momentum_fused, newton_schulz_device,
             # and muon_ema_fused are independent per leading slice. Checking only real params
             # 0..slot.k-1 drops unnecessary padding masks and unlocks fused Muon kernels for all
-            # 10 sharded buckets. When a real param IS disabled/missing, stage fresh masks into
-            # trace inputs so replay never depends on persistent post-capture mask buffers.
+            # 10 sharded buckets. When a real param IS disabled/missing (e.g. d=1 recycle params),
+            # bind persistent cached masks directly (keyed by buffer address in trace_key) so
+            # inputs/share_slots_key stay identical across d=1 and d>=2 (zero staging DRAM jump
+            # and zero per-step H2D / async dealloc after non-blocking execute_trace).
             real_flags = tuple(
                 (slot.names[i] not in dis) and (dev_grads.get(slot.names[i]) is not None)
                 for i in range(slot.k)
             )
             if all(real_flags):
-                ma_pos = mi_pos = -1
+                m_pair = None
             else:
                 fl_pad = real_flags + (False,) * (slot.k_pad - slot.k)
-                ma_t, mi_t = self._build_sh_masks(slot, fl_pad)
-                ma_pos = len(inputs)
-                inputs.append(ma_t)
-                mi_pos = len(inputs)
-                inputs.append(mi_t)
-                temp_masks.extend((ma_t, mi_t))
-            sh_spec.append((slot, g_ref, g_paddr, real_flags, ma_pos, mi_pos))
+                m_pair = self._get_cached_sh_masks(slot, fl_pad)
+            sh_spec.append((slot, g_ref, g_paddr, real_flags, m_pair))
 
         rem_muon_spec = []
         for idx, (bk, g_b, flags) in enumerate(packed_rem_muon):
@@ -2531,15 +2527,10 @@ class SPMDZero1Step:
                 g_ref = (True, len(inputs))
                 inputs.append(g_b)
                 g_paddr = 0
-            ma_pos = mi_pos = -1
+            m_pair = None
             if has_g and not all(fl_t):
-                ma_t, mi_t = opt._mask_tensor(list(fl_t), bk.canon[0])
-                ma_pos = len(inputs)
-                inputs.append(ma_t)
-                mi_pos = len(inputs)
-                inputs.append(mi_t)
-                temp_masks.extend((ma_t, mi_t))
-            rem_muon_spec.append((bk, g_ref, g_paddr, fl_t, ma_pos, mi_pos))
+                m_pair = self._get_cached_masks("rem_muon", idx, fl_t, bk.canon[0])
+            rem_muon_spec.append((bk, g_ref, g_paddr, fl_t, m_pair))
 
         adam_spec = []
         for idx, (bk, g_b, _flags) in enumerate(packed_adam):
@@ -2556,36 +2547,37 @@ class SPMDZero1Step:
                 g_ref = (True, len(inputs))
                 inputs.append(g_b)
                 g_paddr = 0
-            ma_pos = mi_pos = -1
+            m_pair = None
             if any(en_t) and not all(en_t):
-                ma_t, mi_t = opt._mask_tensor(list(en_t), bk.canon[0])
-                ma_pos = len(inputs)
-                inputs.append(ma_t)
-                mi_pos = len(inputs)
-                inputs.append(mi_t)
-                temp_masks.extend((ma_t, mi_t))
-            adam_spec.append((bk, g_ref, g_paddr, en_t, has_s1, ma_pos, mi_pos))
+                m_pair = self._get_cached_masks("adam", idx, en_t, bk.canon[0])
+            adam_spec.append((bk, g_ref, g_paddr, en_t, has_s1, m_pair))
 
         # Key on epoch, active/enabled flags, and exact persistent buffer addresses.
         addr = self._buf_addr
         sh_addrs = tuple(
-            (s.shape, real_flags, ma_pos >= 0, g_paddr,
+            (s.shape, real_flags,
+             (addr(m_pair[0]), addr(m_pair[1])) if m_pair is not None else (0, 0),
+             g_paddr,
              addr(self.sh_master[s.shape]), addr(self.sh_mom[s.shape]),
              addr(self.sh_ema[s.shape]) if has_ema else 0)
-            for s, _g_ref, g_paddr, real_flags, ma_pos, _mi_pos in sh_spec
+            for s, _g_ref, g_paddr, real_flags, m_pair in sh_spec
         )
         rm_key = tuple(
-            (bk.shape, g_ref is not None, fl_t, ma_pos >= 0, g_paddr, addr(bk.master_b), addr(bk.state1_b),
+            (bk.shape, g_ref is not None, fl_t,
+             (addr(m_pair[0]), addr(m_pair[1])) if m_pair is not None else (0, 0),
+             g_paddr, addr(bk.master_b), addr(bk.state1_b),
              addr(bk.ema_b) if has_ema else 0,
              tuple(addr(opt.master[nm]) for nm in bk.names))
-            for bk, g_ref, g_paddr, fl_t, ma_pos, _mi_pos in rem_muon_spec
+            for bk, g_ref, g_paddr, fl_t, m_pair in rem_muon_spec
         )
         ad_key = tuple(
-            (bk.shape, g_ref is not None, en_t, has_s1, ma_pos >= 0, g_paddr, addr(bk.master_b),
+            (bk.shape, g_ref is not None, en_t, has_s1,
+             (addr(m_pair[0]), addr(m_pair[1])) if m_pair is not None else (0, 0),
+             g_paddr, addr(bk.master_b),
              addr(bk.state1_b), addr(bk.state2_b),
              addr(bk.ema_b) if has_ema else 0,
              tuple(addr(opt.master[nm]) for nm in bk.names))
-            for bk, g_ref, g_paddr, en_t, has_s1, ma_pos, _mi_pos in adam_spec
+            for bk, g_ref, g_paddr, en_t, has_s1, m_pair in adam_spec
         )
         trace_key = (
             self._state_epoch,
@@ -2628,12 +2620,12 @@ class SPMDZero1Step:
             decay_a_only_t = _sc(6)
 
             # 1. Sharded Muon buckets (1/rm): momentum -> NS -> master -> EMA, all in-place.
-            for slot, g_ref, _g_paddr, _real_flags, ma_pos, mi_pos in sh_spec:
+            for slot, g_ref, _g_paddr, _real_flags, m_pair in sh_spec:
                 shp = slot.shape
                 g_sh = staged[g_ref[1]] if g_ref[0] else g_ref[1]
                 m_prev = self.sh_mom[shp]
                 w_prev = self.sh_master[shp]
-                has_mask = ma_pos >= 0
+                has_mask = m_pair is not None
 
                 if (not has_mask) and muon_momentum_eligible(g_sh, m_prev, scalars=sc_vec):
                     u_b = muon_momentum_fused(
@@ -2655,7 +2647,7 @@ class SPMDZero1Step:
                     else:
                         buf_cand = ttnn.add(m_prev, scaled)
                         ttnn.deallocate(scaled)
-                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        ma, mi = m_pair
                         p1 = ttnn.multiply(buf_cand, ma)
                         p2 = ttnn.multiply(m_prev, mi)
                         ttnn.deallocate(buf_cand)
@@ -2707,7 +2699,7 @@ class SPMDZero1Step:
                         w_cand = ttnn.add(t1, t2)
                         ttnn.deallocate(t1)
                         ttnn.deallocate(t2)
-                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        ma, mi = m_pair
                         p1 = ttnn.multiply(w_cand, ma)
                         p2 = ttnn.multiply(w_prev, mi)
                         ttnn.deallocate(w_cand)
@@ -2723,7 +2715,7 @@ class SPMDZero1Step:
                         ttnn.deallocate(esc)
 
             # 2. Remaining unsharded Muon buckets (in-place).
-            for bk, g_ref, _g_paddr, fl_t, ma_pos, mi_pos in rem_muon_spec:
+            for bk, g_ref, _g_paddr, fl_t, m_pair in rem_muon_spec:
                 if g_ref is None:
                     continue
                 g_b = staged[g_ref[1]] if g_ref[0] else g_ref[1]
@@ -2749,7 +2741,7 @@ class SPMDZero1Step:
                     else:
                         buf_cand = ttnn.add(bk.state1_b, scaled)
                         ttnn.deallocate(scaled)
-                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        ma, mi = m_pair
                         p1 = ttnn.multiply(buf_cand, ma)
                         p2 = ttnn.multiply(bk.state1_b, mi)
                         ttnn.deallocate(buf_cand)
@@ -2803,7 +2795,7 @@ class SPMDZero1Step:
                         cand = ttnn.add(t1, t2)
                         ttnn.deallocate(t1)
                         ttnn.deallocate(t2)
-                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        ma, mi = m_pair
                         p1 = ttnn.multiply(cand, ma)
                         p2 = ttnn.multiply(bk.master_b, mi)
                         ttnn.deallocate(cand)
@@ -2814,7 +2806,7 @@ class SPMDZero1Step:
                 self._unpack_bucket_master_fast(opt, bk)
 
             # 3. AdamW buckets (in-place).
-            for bk, g_ref, _g_paddr, en_t, has_s1, ma_pos, mi_pos in adam_spec:
+            for bk, g_ref, _g_paddr, en_t, has_s1, m_pair in adam_spec:
                 if not any(en_t):
                     continue
                 all_enabled = all(en_t)
@@ -2859,7 +2851,7 @@ class SPMDZero1Step:
                         else:
                             m_cand = ttnn.multiply(bk.state1_b, b1)
                             v_cand = ttnn.multiply(bk.state2_b, b2)
-                            ma, mi = staged[ma_pos], staged[mi_pos]
+                            ma, mi = m_pair
                             m1 = ttnn.multiply(m_cand, ma)
                             m2 = ttnn.multiply(bk.state1_b, mi)
                             v1 = ttnn.multiply(v_cand, ma)
@@ -2895,7 +2887,7 @@ class SPMDZero1Step:
                         ttnn.deallocate(mg)
                         ttnn.deallocate(vb)
                         ttnn.deallocate(vg)
-                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        ma, mi = m_pair
                         m1 = ttnn.multiply(m_cand, ma)
                         m2 = ttnn.multiply(bk.state1_b, mi)
                         v1 = ttnn.multiply(v_cand, ma)
@@ -2914,7 +2906,7 @@ class SPMDZero1Step:
                         ttnn.multiply(bk.master_b, decay_a_only_t, output_tensor=bk.master_b)
                     else:
                         cand = ttnn.multiply(bk.master_b, decay_a_only_t)
-                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        ma, mi = m_pair
                         p1 = ttnn.multiply(cand, ma)
                         p2 = ttnn.multiply(bk.master_b, mi)
                         ttnn.deallocate(cand)
@@ -2945,7 +2937,7 @@ class SPMDZero1Step:
                     else:
                         cand = ttnn.subtract(bk.master_b, upd)
                         ttnn.deallocate(upd)
-                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        ma, mi = m_pair
                         p1 = ttnn.multiply(cand, ma)
                         p2 = ttnn.multiply(bk.master_b, mi)
                         ttnn.deallocate(cand)
@@ -2976,18 +2968,20 @@ class SPMDZero1Step:
         # first encounter warms fallback kernels eagerly instead of refusing trace capture.
         warm_sig = (
             "opt_body",
-            tuple(ma_pos >= 0 for _s, _gr, _ga, _rf, ma_pos, _mp in sh_spec),
-            tuple((g_ref is not None, ma_pos >= 0) for _bk, g_ref, _ga, _fl, ma_pos, _mp in rem_muon_spec),
-            tuple((g_ref is not None, ma_pos >= 0) for _bk, g_ref, _ga, _en, _s1, ma_pos, _mp in adam_spec),
+            tuple(m_pair is not None for _s, _gr, _ga, _rf, m_pair in sh_spec),
+            tuple((g_ref is not None, m_pair is not None) for _bk, g_ref, _ga, _fl, m_pair in rem_muon_spec),
+            tuple((g_ref is not None, m_pair is not None) for _bk, g_ref, _ga, _en, _s1, m_pair in adam_spec),
         )
         ran = tracer.run_in_place_trace(
             "opt_body", trace_key, inputs, _body,
             warm_key=warm_sig, share_slots_key=input_sig,
         )
-        ttnn.deallocate(scalars_dev)
-        for t in temp_masks:
-            if t.is_allocated():
-                ttnn.deallocate(t)
+        # Defer deallocating scalars_dev by one step so its DRAM address is never reused
+        # while CQ 0 is still executing ttnn.copy(scalars_dev, slot) + non-blocking opt_body.
+        prev_sc = getattr(self, "_prev_opt_scalars_dev", None)
+        if prev_sc is not None and prev_sc.is_allocated():
+            ttnn.deallocate(prev_sc)
+        self._prev_opt_scalars_dev = scalars_dev
         if not ran:
             return False
 
@@ -4357,6 +4351,10 @@ class SPMDZero1Step:
                 if m is not None and m.is_allocated():
                     ttnn.deallocate(m)
         self._mask_cache.clear()
+        prev_sc = getattr(self, "_prev_opt_scalars_dev", None)
+        if prev_sc is not None and prev_sc.is_allocated():
+            ttnn.deallocate(prev_sc)
+        self._prev_opt_scalars_dev = None
         if self._gnorm_sh_buf is not None and self._gnorm_sh_buf.is_allocated():
             ttnn.deallocate(self._gnorm_sh_buf)
         self._gnorm_sh_buf = None
