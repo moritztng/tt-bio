@@ -1457,8 +1457,12 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     ap.add_argument("--depths-from", default="",
                     help="path to JSONL (n_recycle/depth per line, e.g. final-mat-nocg/steps.jsonl) or integer list")
     ap.add_argument("--steps", type=int, default=6)
+    ap.add_argument("--additional-steps", type=int, default=0,
+                    help="when > 0 with --resume, run this many additional steps beyond the resumed step")
     ap.add_argument("--save-at", type=int, default=0)
     ap.add_argument("--resume", default="")
+    ap.add_argument("--resume-no-skip-data", action="store_true",
+                    help="when resuming a live DataLoader from a high step count, advance step counter without draining prior examples")
     ap.add_argument("--init-ckpt", default="",
                     help="optional initial checkpoint (.pt/.ckpt with state_dict + config) overriding DEFAULT_WEIGHTS")
     ap.add_argument("--ae-ckpt", default="",
@@ -4029,8 +4033,22 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     start = 0
     if a.resume:
         start = int(load_adapter(a.resume, dict(params), dev, opt=ckpt_opt)["step"])
+        if int(getattr(a, "additional_steps", 0) or 0) > 0:
+            a.steps = start + int(a.additional_steps)
+            if a.lr_schedule != "constant":
+                from tt_bio.train.optim import make_lr_schedule as _mk_sched
+                _adam_wu = a.warmup_steps if a.adam_warmup_steps < 0 else a.adam_warmup_steps
+                _muon_wu = a.warmup_steps if a.muon_warmup_steps < 0 else a.muon_warmup_steps
+                opt.schedule = _mk_sched(a.lr, schedule=a.lr_schedule, warmup_steps=_adam_wu,
+                                         total_steps=a.steps, min_lr=a.min_lr)
+                if hasattr(opt, "muon_schedule") and opt.muon_schedule is not None:
+                    opt.muon_schedule = _mk_sched(a.lr, schedule=a.lr_schedule, warmup_steps=_muon_wu,
+                                                  total_steps=a.steps, min_lr=a.min_lr)
         if live_bridge is not None and start > 0:
-            live_bridge.advance_to(start, world=world)
+            if getattr(a, "resume_no_skip_data", False):
+                live_bridge._step_counter = int(start)
+            else:
+                live_bridge.advance_to(start, world=world)
         if a.resident:
             dfolds.refold(opt.master, on_refold=refold_hook)
         else:
@@ -4043,6 +4061,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             host_ring.check_equal(bytes.fromhex(_res_md))
             print(json.dumps(dict(resumed_consensus_ok=True, resume_step=start, resume_digest=_res_md,
                                   host_rank=host_rank, host_world=host_world)), flush=True)
+        if a.steps <= start:
+            print(json.dumps(dict(resume_noop=True, resume_step=start, target_steps=a.steps)), flush=True)
     ck = Checkpointer(a.out, every=a.save_every or 10**9, keep=a.keep or (2 if a.save_every else 10))
     seen = []   # losses this process logged, for --pin-spike
     if a.exempt == "default":
