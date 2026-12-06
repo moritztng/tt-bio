@@ -197,6 +197,10 @@ def put_sharded(tensor, device, *, dtype=None, layout=None, memory_config=None):
         if out is not rm:
             ttnn.deallocate(rm)
         return out
+    if dtype == ttnn.uint32 and str(getattr(tensor, "dtype", "")) == "torch.int32":
+        import torch
+        if hasattr(torch, "uint32"):
+            tensor = tensor.contiguous().view(torch.uint32)
     return ttnn.from_torch(tensor.contiguous(), **kw)
 
 
