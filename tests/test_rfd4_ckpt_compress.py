@@ -25,9 +25,12 @@ def test_parse_pair_ckpt_spec_defaults_and_explicit(monkeypatch):
     assert p4.recompute_zn is True
     assert p4.compact_tri is True
     assert p4.tri_evict_mask == 15
-    assert p4.tri_raw_live == 2
+    assert p4.tri_raw_live == 4
     assert p4.tri_xw_live == 0
-    assert p4.mlp_act_tri_xw_live == 1
+    assert p4.mlp_act_tri_raw_live == 5
+    assert p4.mlp_act_tri_xw_live == 0
+    assert p4.bmm_bfp8_tri_raw_live == 5
+    assert p4.bmm_bfp8_trans_keep_zn == 2
 
     # mbs=6 & mbs=8 defaults: full group checkpointing + nested sublayer-split PairUpdate recompute
     p6 = parse_pair_ckpt_spec("pair", n_groups=8, n_pu=7, micro_bs=6)
@@ -65,19 +68,21 @@ def test_parse_pair_ckpt_spec_defaults_and_explicit(monkeypatch):
     assert pb.recompute_zn is True
     assert pb.tri_compress_skip_ln is True
 
-    # Tiered TriMul compaction tokens (Tier 0 raw / Tier 1 xw+x / Tier 2 x-only BMM ckpt)
+    # Tiered TriMul compaction tokens (Tier 0 raw / Tier 1 custom mask / Tier 2 x-only + trans_keep_zn)
     pt = parse_pair_ckpt_spec(
-        "pair:split,biases,write,ctrans=0,rzn=1,trans=7,tri=14,cmptri=1,trievict=15,triraw=2,trixw=1,ctrixw=0,ctrix=0",
+        "pair:split,biases,write,ctrans=0,rzn=1,tzn=3,trans=7,tri=14,cmptri=1,trievict=15,tri1evict=9,triraw=4,trixw=2,ctrixw=0,ctrix=0",
         n_groups=8, n_pu=7, micro_bs=4,
     )
     assert pt.trans_live == 7
     assert pt.tri_live == 14
     assert pt.compress_trans is False
     assert pt.recompute_zn is True
+    assert pt.trans_keep_zn == 3
     assert pt.compact_tri is True
     assert pt.tri_evict_mask == 15
-    assert pt.tri_raw_live == 2
-    assert pt.tri_xw_live == 1
+    assert pt.tri_tier1_evict_mask == 9
+    assert pt.tri_raw_live == 4
+    assert pt.tri_xw_live == 2
     assert pt.compress_tri_xw is False
     assert pt.compress_tri_x is False
 
@@ -120,10 +125,25 @@ def test_spmd_tracer_auto_hole_sizing(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
 
-    # Default 1850 MiB/bank at mbs=4 expands up to 2048 MiB/bank (2518 - 448 = 2070 -> cap 2048)
+    # Default 1850 MiB/bank at mbs=4 expands up to 2400 MiB/bank (2518 - 160 = 2358 -> 2352 MiB/bank)
     tr4 = SPMDMeshTracer(object(), enabled=True, hole_per_bank=1850 << 20)
+    assert tr4._head_hole_per_bank == 32 << 20
     tr4._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 256, 256, 384)))
-    assert tr4.hole_per_bank == 2048 << 20
+    assert tr4.hole_per_bank == 2352 << 20
+
+    # High free DRAM caps cleanly at 2400 MiB/bank
+    fake_ttnn_hi = types.SimpleNamespace(
+        BufferType=types.SimpleNamespace(DRAM="DRAM"),
+        get_memory_view=lambda dev, bt: types.SimpleNamespace(
+            total_bytes_free_per_bank=2650 << 20,
+            largest_contiguous_bytes_free_per_bank=2650 << 20,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn_hi)
+    tr4_cap = SPMDMeshTracer(object(), enabled=True, hole_per_bank=1850 << 20)
+    tr4_cap._tune_hole_for_win_pair(SimpleNamespace(shape=(4, 256, 256, 384)))
+    assert tr4_cap.hole_per_bank == 2400 << 20
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
 
     # Default at mbs=6 leaves >= 768 MiB/bank outside -> cap 1664 MiB/bank
     tr6 = SPMDMeshTracer(object(), enabled=True, hole_per_bank=1850 << 20)
@@ -175,6 +195,24 @@ def test_spmd_tracer_auto_hole_sizing(monkeypatch):
     assert seen_chunks == [16 << 20]
     assert sc16.CHUNK == 16 << 20
     assert -(-tr_1940.hole_per_bank // sc16.CHUNK) * sc16.CHUNK == 1936 << 20
+
+
+def test_dram_compact_threshold_mesh_device_fallback(monkeypatch):
+    import sys
+    import types
+    from tt_bio.train.spmd_trace import dram_compact_threshold_bytes
+
+    # MeshDevice has no get_dram_statistics -> must fall back to ttnn.get_memory_view
+    fake_ttnn = types.SimpleNamespace(
+        BufferType=types.SimpleNamespace(DRAM="DRAM"),
+        get_memory_view=lambda dev, bt: types.SimpleNamespace(
+            total_bytes_allocated_per_bank=400 << 20,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "ttnn", fake_ttnn)
+    mesh_dev = SimpleNamespace()  # no get_dram_statistics
+    assert dram_compact_threshold_bytes(mesh_dev, margin_mib=64) == (464 << 20)
+    assert dram_compact_threshold_bytes(None) is None
 
 
 def test_clear_capture_grads_clears_aborted_leaf_grads(monkeypatch):
@@ -493,7 +531,7 @@ def test_compact_trimul_tape_tier1_and_tier2_device():
 
     try:
         g_ref, mid_ref, _ = _run(None)
-        for em, min_evicted in ((7, 5), (15, 6)):
+        for em, min_evicted in ((7, 5), (8, 1), (9, 2), (11, 4), (15, 6)):
             _run(em)
             pre = ttnn.get_memory_view(dev, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank
             g_c, mid_c, st = _run(em)
