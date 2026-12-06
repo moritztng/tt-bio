@@ -957,3 +957,34 @@ def test_win_pair_hole_tuner_keeps_xhost_headroom(monkeypatch) -> None:
         assert tracer.hole_per_bank == (want_hole << 20)
         assert (free_mib - (tracer.hole_per_bank >> 20)) >= 176
 
+
+def test_shm_pack_unpack_torch_and_numpy_writable() -> None:
+    """_pack_tensors_to_shm/_unpack_tensors_from_shm round-trips torch + numpy arrays as writable views."""
+    from multiprocessing import shared_memory
+    from tt_bio.train.rfd4_run import _pack_tensors_to_shm, _unpack_tensors_from_shm
+
+    shm = shared_memory.SharedMemory(create=True, size=4 << 20)
+    try:
+        t_f32 = torch.randn(4, 16, 32, dtype=torch.float32)
+        t_bf16 = torch.randn(4, 16, 32, dtype=torch.bfloat16)
+        t_empty = torch.empty((0, 4), dtype=torch.float32)
+        a_f64 = np.random.default_rng(7).standard_normal((4, 1, 16, 32)).astype(np.float64)
+        a_empty = np.empty((0, 3), dtype=np.float32)
+        obj = {"t": [t_f32, t_bf16, t_empty], "np": (a_f64, a_empty), "meta": {"step": 3}}
+        state = [0]
+        desc = _pack_tensors_to_shm(obj, shm.buf, state)
+        out = _unpack_tensors_from_shm(desc, shm.buf)
+        assert torch.equal(out["t"][0], t_f32)
+        assert torch.equal(out["t"][1], t_bf16)
+        assert out["t"][2].shape == (0, 4)
+        assert np.array_equal(out["np"][0], a_f64)
+        assert out["np"][1].shape == (0, 3)
+        assert out["meta"] == {"step": 3}
+        # Writable in-place copy (required by finish_many_inplace)
+        out["t"][0].zero_()
+        assert float(out["t"][0].abs().max()) == 0.0
+        del out
+    finally:
+        shm.close()
+        shm.unlink()
+
