@@ -3212,10 +3212,11 @@ class SPMDMeshTracer:
             return
         chunk = 16 << 20
         if mbs <= 4:
-            # 2400 MiB/bank fits the full win_pair TriMul plan (2368 refused wres_matmul dh1 by
-            # 16 MiB/bank on 64-chip BH Galaxy) while keeping 207 MiB/bank outside the hole for
-            # multi-Galaxy xhost buffers + both win_pair(has_prev=False/True) captures at depth=1..9.
-            reserve_pb, cap_pb = 192 << 20, 2400 << 20
+            # 2416 MiB/bank clears win_pair TriMul capture on 64-chip BH Galaxy with +14 MiB/bank
+            # inside-hole margin (2400 missed wres_matmul dh1 by 1.875 MiB/bank) while keeping
+            # 191 MiB/bank outside the hole (+64 MiB/bank net over e10e21579f once the 48 MiB/bank
+            # dz_c = ttnn.clone(d_z_in) is eliminated) for multi-Galaxy xhost + depth=1..9.
+            reserve_pb, cap_pb = 176 << 20, 2416 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:
