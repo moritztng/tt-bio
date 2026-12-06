@@ -3140,9 +3140,11 @@ class SPMDMeshTracer:
             return
         chunk = 16 << 20
         if mbs <= 4:
-            # Keep 224 MiB/bank outside the hole so both win_pre(has_prev=False/True) under Poisson
-            # depth > 2 (with shared z_in/prev_z slots) and 65+ MiB/bank CCL/xhost buffers fit cleanly.
-            reserve_pb, cap_pb = 224 << 20, 2368 << 20
+            # win_pre(has_prev=True) now shares s_in/z_in/mk_in/prev_s/prev_z with win_pre(p0)
+            # (reclaiming 52.75 MiB/bank outside the hole), so 160 MiB/bank leaves ample outside-hole
+            # headroom for win_pre + head_scratch + 65+ MiB/bank CCL/xhost buffers while unlocking
+            # the full 2400-2560 MiB/bank win_pair hole for Tier-0/Tier-1 TriMuls.
+            reserve_pb, cap_pb = 160 << 20, 2560 << 20
         elif mbs <= 6:
             reserve_pb, cap_pb = 768 << 20, 1664 << 20
         else:
@@ -3151,8 +3153,11 @@ class SPMDMeshTracer:
         if lcf_pb > 0:
             avail = min(avail, lcf_pb)
         tuned = min(cap_pb, (avail // chunk) * chunk)
+        self.stats["win_pair_free_mib_pb"] = free_pb >> 20
+        self.stats["win_pair_lcf_mib_pb"] = lcf_pb >> 20
         if tuned >= (1024 << 20):
             self.hole_per_bank = tuned
+            self.stats["win_pair_hole_mib_pb"] = tuned >> 20
 
     def capture_win_pair(
         self,
