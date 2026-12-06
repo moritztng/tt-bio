@@ -17,7 +17,9 @@ void kernel_main() {
     constexpr uint32_t n_splits = get_compile_time_arg_val(6);
     constexpr uint32_t sub_h = get_compile_time_arg_val(7);
     constexpr uint32_t sub_w = get_compile_time_arg_val(8);
-    constexpr auto in1_args = TensorAccessorArgs<9>();
+    constexpr uint32_t Mt = get_compile_time_arg_val(9);
+    constexpr uint32_t transpose_out = get_compile_time_arg_val(10);
+    constexpr auto in1_args = TensorAccessorArgs<11>();
     constexpr auto out_args = TensorAccessorArgs<in1_args.next_compile_time_args_offset()>();
 
     const uint32_t b_addr = get_common_arg_val<uint32_t>(0);
@@ -109,9 +111,11 @@ void kernel_main() {
         for (uint32_t sm = 0; sm < pm; sm += sub_h) {
             for (uint32_t sn = 0; sn < pn; sn += sub_w) {
                 for (uint32_t sh = 0; sh < sub_h; ++sh) {
-                    uint32_t row_base = (m_start + sm + sh) * Nt + n_start + sn;
+                    const uint32_t m_idx = m_start + sm + sh;
                     for (uint32_t sw = 0; sw < sub_w; ++sw) {
-                        noc_async_write_tile(row_base + sw, c_acc, src + t * out_tile_bytes);
+                        const uint32_t n_idx = n_start + sn + sw;
+                        const uint32_t tile_id = (transpose_out != 0) ? (n_idx * Mt + m_idx) : (m_idx * Nt + n_idx);
+                        noc_async_write_tile(tile_id, c_acc, src + t * out_tile_bytes);
                         ++t;
                     }
                 }
@@ -141,9 +145,11 @@ void kernel_main() {
         for (uint32_t sm = 0; sm < pm; sm += sub_h) {
             for (uint32_t sn = 0; sn < pn; sn += sub_w) {
                 for (uint32_t sh = 0; sh < sub_h; ++sh) {
-                    uint32_t row_base = (m_start + sm + sh) * Nt + n_start + sn;
+                    const uint32_t m_idx = m_start + sm + sh;
                     for (uint32_t sw = 0; sw < sub_w; ++sw) {
-                        noc_async_write_tile(row_base + sw, c_acc, src + t * out_tile_bytes);
+                        const uint32_t n_idx = n_start + sn + sw;
+                        const uint32_t tile_id = (transpose_out != 0) ? (n_idx * Mt + m_idx) : (m_idx * Nt + n_idx);
+                        noc_async_write_tile(tile_id, c_acc, src + t * out_tile_bytes);
                         ++t;
                     }
                 }

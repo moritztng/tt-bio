@@ -19,6 +19,7 @@ void kernel_main() {
     constexpr uint32_t sub_h = get_compile_time_arg_val(3);
     constexpr uint32_t sub_w = get_compile_time_arg_val(4);
     constexpr uint32_t n_splits = get_compile_time_arg_val(5);
+    constexpr uint32_t transpose_out = get_compile_time_arg_val(6);
 
     const uint32_t num_k_blks = get_arg_val<uint32_t>(0);
     const uint32_t split_idx = get_arg_val<uint32_t>(1);
@@ -119,17 +120,26 @@ void kernel_main() {
         cb_pop_front(cb_in1, in1_tiles);
     }
 
-    // 3. Emit final partial / cross-split sum into cb_out ONCE.
+    // 3. Emit final partial / cross-split sum into cb_out ONCE (with optional fused tile transpose).
     cb_wait_front(cb_interm, out_tiles);
     if (n_splits == 1 || split_idx > 0) {
         reconfig_data_format_srca(cb_interm);
-        copy_tile_to_dst_init_short(cb_interm);
+        const bool do_tr = (transpose_out != 0) && (n_splits == 1);
+        if (do_tr) {
+            transpose_wh_init_short(cb_interm);
+        } else {
+            copy_tile_to_dst_init_short(cb_interm);
+        }
         PACK((pack_reconfig_data_format(cb_out)));
         PACK((llk_pack_reconfig_l1_acc(0)));
         for (uint32_t t = 0; t < out_tiles; ++t) {
             cb_reserve_back(cb_out, 1);
             tile_regs_acquire();
-            copy_tile(cb_interm, t, 0);
+            if (do_tr) {
+                transpose_wh_tile(cb_interm, t, 0);
+            } else {
+                copy_tile(cb_interm, t, 0);
+            }
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, cb_out);
@@ -139,11 +149,11 @@ void kernel_main() {
         cb_pop_front(cb_interm, out_tiles);
     } else {
         cb_wait_front(cb_reduce, (n_splits - 1) * out_tiles);
-        if constexpr (n_splits > 2) {
+        if constexpr (transpose_out != 0) {
             reconfig_data_format_srca(cb_reduce);
             copy_tile_to_dst_init_short(cb_reduce);
             PACK((pack_reconfig_data_format(cb_interm)));
-            for (uint32_t s = 0; s < n_splits - 2; ++s) {
+            for (uint32_t s = 0; s < n_splits - 1; ++s) {
                 cb_pop_front(cb_interm, out_tiles);
                 PACK((llk_pack_reconfig_l1_acc(1)));
                 for (uint32_t t = 0; t < out_tiles; ++t) {
@@ -158,23 +168,60 @@ void kernel_main() {
                 }
                 cb_wait_front(cb_interm, out_tiles);
             }
+            reconfig_data_format_srca(cb_interm);
+            transpose_wh_init_short(cb_interm);
+            PACK((pack_reconfig_data_format(cb_out)));
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            for (uint32_t t = 0; t < out_tiles; ++t) {
+                cb_reserve_back(cb_out, 1);
+                tile_regs_acquire();
+                transpose_wh_tile(cb_interm, t, 0);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_out);
+                tile_regs_release();
+                cb_push_back(cb_out, 1);
+            }
+            cb_pop_front(cb_interm, out_tiles);
+            cb_pop_front(cb_reduce, (n_splits - 1) * out_tiles);
+        } else {
+            if constexpr (n_splits > 2) {
+                reconfig_data_format_srca(cb_reduce);
+                copy_tile_to_dst_init_short(cb_reduce);
+                PACK((pack_reconfig_data_format(cb_interm)));
+                for (uint32_t s = 0; s < n_splits - 2; ++s) {
+                    cb_pop_front(cb_interm, out_tiles);
+                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    for (uint32_t t = 0; t < out_tiles; ++t) {
+                        cb_reserve_back(cb_interm, 1);
+                        tile_regs_acquire();
+                        copy_tile(cb_reduce, s * out_tiles + t, 0);
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        pack_tile(0, cb_interm);
+                        tile_regs_release();
+                        cb_push_back(cb_interm, 1);
+                    }
+                    cb_wait_front(cb_interm, out_tiles);
+                }
+            }
+            reconfig_data_format(cb_interm, cb_reduce);
+            add_tiles_init(cb_interm, cb_reduce);
+            PACK((pack_reconfig_data_format(cb_out)));
+            PACK((llk_pack_reconfig_l1_acc(0)));
+            constexpr uint32_t last_off = (n_splits - 2) * out_tiles;
+            for (uint32_t t = 0; t < out_tiles; ++t) {
+                cb_reserve_back(cb_out, 1);
+                tile_regs_acquire();
+                add_tiles(cb_interm, cb_reduce, t, last_off + t, 0);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_out);
+                tile_regs_release();
+                cb_push_back(cb_out, 1);
+            }
+            cb_pop_front(cb_interm, out_tiles);
+            cb_pop_front(cb_reduce, (n_splits - 1) * out_tiles);
         }
-        reconfig_data_format(cb_interm, cb_reduce);
-        add_tiles_init(cb_interm, cb_reduce);
-        PACK((pack_reconfig_data_format(cb_out)));
-        PACK((llk_pack_reconfig_l1_acc(0)));
-        constexpr uint32_t last_off = (n_splits - 2) * out_tiles;
-        for (uint32_t t = 0; t < out_tiles; ++t) {
-            cb_reserve_back(cb_out, 1);
-            tile_regs_acquire();
-            add_tiles(cb_interm, cb_reduce, t, last_off + t, 0);
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_tile(0, cb_out);
-            tile_regs_release();
-            cb_push_back(cb_out, 1);
-        }
-        cb_pop_front(cb_interm, out_tiles);
-        cb_pop_front(cb_reduce, (n_splits - 1) * out_tiles);
     }
 }

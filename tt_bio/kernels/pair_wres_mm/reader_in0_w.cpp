@@ -17,8 +17,10 @@ void kernel_main() {
     constexpr uint32_t in1_tile_bytes = get_compile_time_arg_val(5);
     constexpr uint32_t transpose_b = get_compile_time_arg_val(6);
     constexpr uint32_t n_senders = get_compile_time_arg_val(7);
-    constexpr auto x_args = TensorAccessorArgs<8>();
+    constexpr uint32_t has_bias = get_compile_time_arg_val(8);
+    constexpr auto x_args = TensorAccessorArgs<9>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+    constexpr auto b_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
 
     const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t w_addr = get_common_arg_val<uint32_t>(1);
@@ -35,13 +37,14 @@ void kernel_main() {
 
     constexpr uint32_t cb_in0 = 0;
     constexpr uint32_t cb_in1 = 1;
+    constexpr uint32_t cb_bias = 2;
     constexpr uint32_t w_tiles = Kt * pn;
     constexpr uint32_t blk_tiles = M_blk * Kt;
     constexpr uint32_t m_per_sender = M_blk / n_senders;
     constexpr uint32_t chunk_tiles = m_per_sender * Kt;
     constexpr uint32_t chunk_bytes = chunk_tiles * in0_tile_bytes;
 
-    // Phase 1: Load W slice [Kt, pn] ONCE into cb_in1.
+    // Phase 1: Load W slice [Kt, pn] ONCE into cb_in1 (and optional [1, pn] bias into cb_bias).
     const auto w_acc = TensorAccessor(w_args, w_addr, in1_tile_bytes);
     cb_reserve_back(cb_in1, w_tiles);
     uint32_t w_dst = get_write_ptr(cb_in1);
@@ -61,7 +64,48 @@ void kernel_main() {
             }
         }
     }
+    uint32_t b_base = 0;
+    if constexpr (has_bias != 0) {
+        const uint32_t b_addr = get_common_arg_val<uint32_t>(2);
+        const auto b_acc = TensorAccessor(b_args, b_addr, in1_tile_bytes);
+        cb_reserve_back(cb_bias, pn);
+        b_base = get_write_ptr(cb_bias);
+        uint32_t b_dst = b_base;
+        for (uint32_t n = 0; n < pn; ++n) {
+            noc_async_read_tile(n_start + n, b_acc, b_dst);
+            b_dst += in1_tile_bytes;
+        }
+    }
     noc_async_read_barrier();
+    if constexpr (has_bias != 0) {
+        // Broadcast row 0 of each 32x32 bf16 bias tile across all 32 rows in L1 ONCE.
+        // Tile layout (uint32_t = 2 bf16): face 0 = [0..127] (row0=[0..7]), face 1 = [128..255]
+        // (row0=[128..135]), face 2 = [256..383], face 3 = [384..511].
+        for (uint32_t n = 0; n < pn; ++n) {
+            volatile tt_l1_ptr uint32_t* p =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(b_base + n * in1_tile_bytes);
+            uint32_t r0[8], r1[8];
+            for (uint32_t i = 0; i < 8; ++i) {
+                r0[i] = p[i];
+                r1[i] = p[128 + i];
+            }
+            for (uint32_t row = 0; row < 16; ++row) {
+                uint32_t off0 = row * 8;
+                uint32_t off1 = 128 + off0;
+                uint32_t off2 = 256 + off0;
+                uint32_t off3 = 384 + off0;
+                for (uint32_t i = 0; i < 8; ++i) {
+                    if (row > 0) {
+                        p[off0 + i] = r0[i];
+                        p[off1 + i] = r1[i];
+                    }
+                    p[off2 + i] = r0[i];
+                    p[off3 + i] = r1[i];
+                }
+            }
+        }
+        cb_push_back(cb_bias, pn);
+    }
     cb_push_back(cb_in1, w_tiles);
 
     // Phase 2: Stream X [M_blk, Kt] via row-multicast across gx cores.

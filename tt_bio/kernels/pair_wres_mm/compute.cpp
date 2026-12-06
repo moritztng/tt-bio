@@ -6,6 +6,9 @@
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/relu.h"
 
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
@@ -15,11 +18,14 @@ void kernel_main() {
     constexpr uint32_t sub_w = get_compile_time_arg_val(4);
     constexpr uint32_t transpose_b = get_compile_time_arg_val(5);
     constexpr uint32_t push_per_sub = get_compile_time_arg_val(6);
+    constexpr uint32_t has_bias = get_compile_time_arg_val(7);
+    constexpr uint32_t fuse_relu = get_compile_time_arg_val(8);
 
     const uint32_t num_m_blks = get_arg_val<uint32_t>(0);
 
     constexpr uint32_t cb_in0 = 0;
     constexpr uint32_t cb_in1 = 1;
+    constexpr uint32_t cb_bias = 2;
     constexpr uint32_t cb_out = 16;
 
     constexpr uint32_t in0_tiles = M_blk * Kt;
@@ -31,6 +37,12 @@ void kernel_main() {
     constexpr bool tr_b = (transpose_b != 0);
 
     mm_block_init(cb_in0, cb_in1, cb_out, tr_b, sub_w, sub_h, Kt);
+    if constexpr (fuse_relu != 0) {
+        relu_tile_init();
+    }
+    if constexpr (has_bias != 0) {
+        cb_wait_front(cb_bias, pn);
+    }
     cb_wait_front(cb_in1, w_tiles);
 
     for (uint32_t mb = 0; mb < num_m_blks; ++mb) {
@@ -49,6 +61,23 @@ void kernel_main() {
                     matmul_block(cb_in0, cb_in1, i0, i1, 0, tr_b, sub_w, sub_h, Kt);
                     i0 += 1;
                     i1 += pn;
+                }
+                if constexpr (has_bias != 0) {
+                    binary_dest_reuse_tiles_init<ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_bias);
+                    uint32_t d = 0;
+                    for (uint32_t sh = 0; sh < sub_h; ++sh) {
+                        for (uint32_t sw = 0; sw < sub_w; ++sw) {
+                            binary_dest_reuse_tiles<ELWADD, EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                                cb_bias, in1_sub + sw, d);
+                            ++d;
+                        }
+                    }
+                    mm_block_init_short(cb_in0, cb_in1, tr_b, sub_w, sub_h, Kt);
+                }
+                if constexpr (fuse_relu != 0) {
+                    for (uint32_t d = 0; d < sub_tiles; ++d) {
+                        relu_tile(d);
+                    }
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -70,5 +99,8 @@ void kernel_main() {
         cb_pop_front(cb_in0, in0_tiles);
     }
 
+    if constexpr (has_bias != 0) {
+        cb_pop_front(cb_bias, pn);
+    }
     cb_pop_front(cb_in1, w_tiles);
 }

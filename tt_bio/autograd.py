@@ -895,6 +895,7 @@ def _backward(roots, seeds) -> None:
 
 
 def _backward_walk(roots, seeds) -> None:
+    from . import taped_ttnn as _tt
     order = _reverse_topo(roots)
     keep = {id(r) for r in roots}
     for r, sd in zip(roots, seeds):
@@ -908,30 +909,31 @@ def _backward_walk(roots, seeds) -> None:
     for t in order:
         if t.node is not None and t.node.group is not None:
             pending[t.node.group] = pending.get(t.node.group, 0) + 1
-    for t in order:
-        if t.node is not None:
-            g = t.closure_grad()
-            if g is not None:
-                # A gradient inherits the forward's SHARD PLAN, and a backward is not planned
-                # against it. `ttnn.matmul` refuses a height-sharded operand B outright ("operand
-                # B can only be interleaved or L1 width sharded", measured at crop 384 in the
-                # matmul backward) and `ttnn.sum` refuses a plan with more shards than cores. One
-                # place rather than one per verb: the dispatch point is where every closure gets
-                # its gradient, so a verb added next week is covered without being asked.
-                t.node.fn(_unshard(g))
-            # else: on the tape and reachable from a root, but no gradient ever landed on it. A
-            # multi-output segment makes this ordinary rather than exceptional: a checkpointed
-            # `PairformerLayer` publishes both `s` and `z` as parents of the next block, and an
-            # objective that seeds only the pair track leaves the single track's node with
-            # nothing to propagate. Zero in, zero out -- running the closure on a None is the
-            # crash, not the diagnosis. Its group still counts it as arrived.
-            fire = t.node.group
-            if fire is not None:
-                pending[fire] -= 1
-                if not pending[fire]:
-                    fire()
-            if id(t) not in keep:
-                _retire(t)
+    with _tt.pair_mm_scope():
+        for t in order:
+            if t.node is not None:
+                g = t.closure_grad()
+                if g is not None:
+                    # A gradient inherits the forward's SHARD PLAN, and a backward is not planned
+                    # against it. `ttnn.matmul` refuses a height-sharded operand B outright ("operand
+                    # B can only be interleaved or L1 width sharded", measured at crop 384 in the
+                    # matmul backward) and `ttnn.sum` refuses a plan with more shards than cores. One
+                    # place rather than one per verb: the dispatch point is where every closure gets
+                    # its gradient, so a verb added next week is covered without being asked.
+                    t.node.fn(_unshard(g))
+                # else: on the tape and reachable from a root, but no gradient ever landed on it. A
+                # multi-output segment makes this ordinary rather than exceptional: a checkpointed
+                # `PairformerLayer` publishes both `s` and `z` as parents of the next block, and an
+                # objective that seeds only the pair track leaves the single track's node with
+                # nothing to propagate. Zero in, zero out -- running the closure on a None is the
+                # crash, not the diagnosis. Its group still counts it as arrived.
+                fire = t.node.group
+                if fire is not None:
+                    pending[fire] -= 1
+                    if not pending[fire]:
+                        fire()
+                if id(t) not in keep:
+                    _retire(t)
 
 
 def _retire(t) -> None:
