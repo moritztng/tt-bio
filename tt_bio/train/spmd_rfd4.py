@@ -2954,6 +2954,25 @@ class SPMDZero1Step:
                     _ccl_rem_s = (_time.perf_counter() - _tr0) - _rem_state["d2h_s"]
                     _d2h_rem_s = _rem_state["d2h_s"]
 
+                # Finish remaining-grads BEFORE waiting on Muon width groups: spmd_rem_{nr,rep}
+                # were submitted first and are already complete on TCP while spmd_wg:* are still
+                # in flight over 100GbE, so rem H2D + AG_2D + scatter_unpack overlap TCP for free.
+                if _rem_single_state is not None:
+                    prepacked_rem, _wait_rem_s, _h2d_rem_s = self._reduce_remaining_single_buffer_xhost_finish(
+                        _rem_single_state, host_ring,
+                    )
+                    rem_grads = {}
+                    _rem_bytes = int(_rem_single_state["n_bytes"])
+                    _n_rem_packed = (1 if _rem_single_state["nr_sz"] > 0 else 0) + (
+                        1 if _rem_single_state["rep_sz"] > 0 else 0
+                    )
+                else:
+                    rem_grads, _wait_rem_s, _h2d_rem_s = self.reducer.reduce_packed_xhost_finish(
+                        _rem_state, host_ring, self.device,
+                    )
+                    _rem_bytes = int(_rem_state["n_bytes"])
+                    _n_rem_packed = int(_rem_state["n_packed"])
+
                 # Pipeline TCP wait -> H2D -> AG_axis1 per sub-group so H2D + AG_axis1 of group i
                 # overlaps TCP transfer of groups i+1..K-1.
                 _wait_sh_s = 0.0
@@ -2979,22 +2998,6 @@ class SPMDZero1Step:
                     _wait_sh_s += _tw1 - _tw0
                     _h2d_sh_s += _tw2 - _tw1
                     _ag1_sh_s += _tw3 - _tw2
-
-                if _rem_single_state is not None:
-                    prepacked_rem, _wait_rem_s, _h2d_rem_s = self._reduce_remaining_single_buffer_xhost_finish(
-                        _rem_single_state, host_ring,
-                    )
-                    rem_grads = {}
-                    _rem_bytes = int(_rem_single_state["n_bytes"])
-                    _n_rem_packed = (1 if _rem_single_state["nr_sz"] > 0 else 0) + (
-                        1 if _rem_single_state["rep_sz"] > 0 else 0
-                    )
-                else:
-                    rem_grads, _wait_rem_s, _h2d_rem_s = self.reducer.reduce_packed_xhost_finish(
-                        _rem_state, host_ring, self.device,
-                    )
-                    _rem_bytes = int(_rem_state["n_bytes"])
-                    _n_rem_packed = int(_rem_state["n_packed"])
 
                 _t_p4 = _time.perf_counter()
                 if xhost_phase is not None or profile_sync:
