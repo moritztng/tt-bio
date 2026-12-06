@@ -1394,7 +1394,7 @@ def test_subprocess_ring_reducer_zero_copy_parity() -> None:
                 ring.check_equal(b"\x00\x00\x00\x00\x00\x00\x00\x00" if rank == 0 else b"\xff\xff\xff\xff\xff\xff\xff\xff")
                 assert False, "expected RuntimeError on digest mismatch"
             except RuntimeError as exc:
-                assert "mismatch" in str(exc).lower() or "differ" in str(exc).lower() or "equal" in str(exc).lower() or "digest" in str(exc).lower()
+                assert "diverged" in str(exc).lower()
             ok = sync_step_finite(True, ring)
             assert ok is True
             assert ring.bytes_sent > 0 and ring.bytes_recv > 0

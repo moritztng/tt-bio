@@ -1448,6 +1448,11 @@ def _subproc_ring_worker(
                 ring.close()
             except Exception:
                 pass
+        if "shm_mv" in locals() and shm_mv is not None:
+            try:
+                shm_mv.release()
+            except Exception:
+                pass
         if shm is not None:
             try:
                 shm.close()
