@@ -815,7 +815,9 @@ def test_device_insertion_loss_spmd_matches_serial(monkeypatch):
     )
 
     import tt_bio.train.rfd4_heads as r4h
+    import tt_bio.train.rfd4_heads_device as r4hd
     monkeypatch.setattr(r4h, "ttnn", mock_ttnn)
+    monkeypatch.setattr(r4hd, "ttnn", mock_ttnn)
 
     dev4 = _FakeMeshDevice(2, 2)
     dev1 = _FakeMeshDevice(1, 1)
