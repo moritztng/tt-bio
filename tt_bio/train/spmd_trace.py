@@ -2491,6 +2491,9 @@ class SPMDMeshTracer:
         zd,
         low,
         prev=None,
+        *,
+        reuse_init: bool = False,
+        borrow_out: bool = False,
     ):
         """Run one recycle cycle matching ``Trunk.__call__`` bit-for-bit under MeshTrace."""
         import ttnn
@@ -2524,41 +2527,65 @@ class SPMDMeshTracer:
         self._last_win_pre_z_in = None
         self._last_win_pre_prev_z = None
         if tr == "eager":
-            return _call(s_init, z_init, c_one, masks, prev)
+            s_e, z_e = _call(s_init, z_init, c_one, masks, prev)
+            return s_e, z_e, False
 
         if isinstance(tr, dict):
-            ttnn.copy(s_init, tr["s_in"])
-            ttnn.copy(z_init, tr["z_in"])
+            if not (reuse_init and tr.get("shared_p0_inputs")):
+                ttnn.copy(s_init, tr["s_in"])
+                ttnn.copy(z_init, tr["z_in"])
+                for m, slot in zip(masks, tr["mk_in"]):
+                    if slot is not None:
+                        ttnn.copy(m, slot)
             ttnn.copy(c_one, tr["c_in"])
             if has_prev:
-                ttnn.copy(prev[0], tr["prev_s"])
-                ttnn.copy(prev[1], tr["prev_z"])
-            for m, slot in zip(masks, tr["mk_in"]):
-                if slot is not None:
-                    ttnn.copy(m, slot)
+                if prev[0] is not tr["prev_s"]:
+                    ttnn.copy(prev[0], tr["prev_s"])
+                if prev[1] is not tr["prev_z"]:
+                    ttnn.copy(prev[1], tr["prev_z"])
             ttnn.execute_trace(self.device, tr["tid"], cq_id=0, blocking=False)
             self.stats["untaped_replay"] += 1
+            if borrow_out:
+                return tr["s_out"], tr["z_out"], True
             s_ret = ttnn.clone(tr["s_out"])
             z_ret = ttnn.clone(tr["z_out"])
             if tr.get("shared_z_in"):
                 self._last_win_pre_z_in = (id(z_init), tr["z_in"])
             if tr.get("shared_z_out"):
                 self._last_win_pre_prev_z = (id(z_ret), tr["z_out"])
-            return s_ret, z_ret
+            return s_ret, z_ret, False
 
         seen = self._untaped_seen.get(key, 0)
         if seen == 0 or not self._hole_ready:
             self._untaped_seen[key] = 1
-            return _call(s_init, z_init, c_one, masks, prev)
+            s_e, z_e = _call(s_init, z_init, c_one, masks, prev)
+            return s_e, z_e, False
 
         # Call 2: allocate fixed slots outside the hole, run once to size/populate outputs, capture.
-        # For ``win_pre``, reuse ``win_pair``'s persistent ``z_in`` and ``prev_in[1]`` slots when shape
-        # and dtype match (``win_pre`` always finishes strictly before ``win_pair`` starts), reclaiming
-        # ~96 MiB/bank (~805 MB/chip) outside the trace hole and skipping redundant 402 MB copies.
+        # For ``win_pre``:
+        #   - ``pN`` (has_prev=True) reuses ``p0``'s ``s_in``/``z_in``/``mk_in`` and ``s_out``/``z_out``
+        #     as its ``prev_s``/``prev_z`` (-422 MB DRAM even under pair_bfp8z, and skips redundant
+        #     copies of s_init/z_init/masks and cycle-0->1 prev_z!).
+        #   - ``p0`` reuses ``win_pair``'s persistent ``z_in`` and ``prev_in[1]`` when dtype matches.
+        shared_s_in = None
         shared_z_in = None
+        shared_mk_in = None
+        shared_prev_s = None
         shared_prev_z = None
         shared_z_out = None
-        if tag == "win_pre":
+        shared_p0_inputs = False
+        if has_prev:
+            p0_tr = self._untaped_traces.get((tag, "p0") + key[2:])
+            if isinstance(p0_tr, dict):
+                shared_s_in = p0_tr["s_in"]
+                shared_z_in = p0_tr["z_in"]
+                shared_mk_in = p0_tr["mk_in"]
+                shared_p0_inputs = True
+                if tuple(p0_tr["s_out"].shape) == tuple(prev[0].shape) and p0_tr["s_out"].dtype == prev[0].dtype:
+                    shared_prev_s = p0_tr["s_out"]
+                if tuple(p0_tr["z_out"].shape) == tuple(prev[1].shape) and p0_tr["z_out"].dtype == prev[1].dtype:
+                    shared_prev_z = p0_tr["z_out"]
+        if tag == "win_pre" and (shared_z_in is None or (not has_prev and shared_z_out is None) or (has_prev and shared_prev_z is None)):
             z_shp, z_dt = tuple(z_init.shape), z_init.dtype
             for tw in self._win_traces.values():
                 if not isinstance(tw, dict):
@@ -2583,21 +2610,39 @@ class SPMDMeshTracer:
                 if shared_z_in is not None and (shared_z_out is not None or shared_prev_z is not None):
                     break
 
-        s_in = ttnn.clone(s_init)
+        if shared_s_in is not None:
+            s_in = shared_s_in
+            if s_init is not s_in:
+                ttnn.copy(s_init, s_in)
+        else:
+            s_in = ttnn.clone(s_init)
         if shared_z_in is not None:
             z_in = shared_z_in
-            ttnn.copy(z_init, z_in)
+            if z_init is not z_in:
+                ttnn.copy(z_init, z_in)
         else:
             z_in = ttnn.clone(z_init)
         c_in = ttnn.clone(c_one)
-        prev_s = ttnn.clone(prev[0]) if has_prev else None
+        if has_prev and shared_prev_s is not None:
+            prev_s = shared_prev_s
+            if prev[0] is not prev_s:
+                ttnn.copy(prev[0], prev_s)
+        else:
+            prev_s = ttnn.clone(prev[0]) if has_prev else None
         if has_prev and shared_prev_z is not None:
             prev_z = shared_prev_z
-            ttnn.copy(prev[1], prev_z)
+            if prev[1] is not prev_z:
+                ttnn.copy(prev[1], prev_z)
         else:
             prev_z = ttnn.clone(prev[1]) if has_prev else None
         prev_in = (prev_s, prev_z) if has_prev else None
-        mk_in = [None if m is None else ttnn.clone(m) for m in masks]
+        if shared_mk_in is not None:
+            mk_in = shared_mk_in
+            for m, slot in zip(masks, mk_in):
+                if slot is not None and m is not slot:
+                    ttnn.copy(m, slot)
+        else:
+            mk_in = [None if m is None else ttnn.clone(m) for m in masks]
         s_w, z_w = _call(s_in, z_in, c_in, mk_in, prev_in)
         s_out = ttnn.clone(s_w)
         if (
@@ -2622,11 +2667,17 @@ class SPMDMeshTracer:
             ttnn.deallocate(sc)
             ttnn.deallocate(zc)
 
-        owned_new = [s_in, c_in, prev_s, *mk_in, s_out]
-        if shared_prev_z is None:
-            owned_new.append(prev_z)
+        owned_new = [c_in, s_out]
+        if shared_s_in is None:
+            owned_new.append(s_in)
         if shared_z_in is None:
             owned_new.append(z_in)
+        if shared_mk_in is None:
+            owned_new.extend(mk_in)
+        if shared_prev_s is None:
+            owned_new.append(prev_s)
+        if shared_prev_z is None:
+            owned_new.append(prev_z)
         if shared_z_out is None:
             owned_new.append(z_out)
         try:
@@ -2638,6 +2689,7 @@ class SPMDMeshTracer:
                 s_out=s_out, z_out=z_out,
                 shared_z_in=(shared_z_in is not None),
                 shared_z_out=(shared_z_out is not None),
+                shared_p0_inputs=shared_p0_inputs,
             )
         except Exception as exc:
             for t in owned_new:
@@ -2646,7 +2698,7 @@ class SPMDMeshTracer:
             self.stats["refused"] += 1
             self.refusal_reasons.append(f"untaped:{tag}:{key[1]}:{type(exc).__name__}:{exc}")
 
-        return s_w, z_w
+        return s_w, z_w, False
 
     def run_untaped_trunk(
         self,
@@ -2677,29 +2729,36 @@ class SPMDMeshTracer:
             low = trunk.dtype if zd == ttnn.float32 and trunk.dtype == ttnn.bfloat16 else None
             do_final_mask = res_mask is not None and T.lever("mask_at_mix")
 
-        cur_s, cur_z = self._run_untaped_pass(
-            tag, trunk, s_init, z_init, cs[0], masks, zd, low, prev=None,
-        )
-        penult = (None, None)
         last = len(cs) - 1
+        cur_s, cur_z, cur_borrowed = self._run_untaped_pass(
+            tag, trunk, s_init, z_init, cs[0], masks, zd, low, prev=None,
+            reuse_init=False,
+            borrow_out=(last > 0 and not return_penultimate),
+        )
+        p0_populated = cur_borrowed
+        penult = (None, None)
         for i in range(1, len(cs)):
-            nxt_s, nxt_z = self._run_untaped_pass(
+            want_borrow = (i < last) and not (return_penultimate and i == last - 1)
+            nxt_s, nxt_z, nxt_borrowed = self._run_untaped_pass(
                 tag, trunk, s_init, z_init, cs[i], masks, zd, low, prev=(cur_s, cur_z),
+                reuse_init=p0_populated,
+                borrow_out=want_borrow,
             )
             if return_penultimate and i == last:
                 penult = (cur_s, cur_z)
-            else:
+            elif not cur_borrowed:
                 ttnn.deallocate(cur_s)
                 ttnn.deallocate(cur_z)
-            cur_s, cur_z = nxt_s, nxt_z
+            cur_s, cur_z, cur_borrowed = nxt_s, nxt_z, nxt_borrowed
 
         if do_final_mask:
             with T.lever_scope(trunk._levers):
                 ms = _masked_copy(cur_s, res_mask, trunk.residual_dtype)
                 mz = _masked_copy(cur_z, res_pair_mask_c, zd)
-                ttnn.deallocate(cur_s)
-                ttnn.deallocate(cur_z)
-                cur_s, cur_z = ms, mz
+                if not cur_borrowed:
+                    ttnn.deallocate(cur_s)
+                    ttnn.deallocate(cur_z)
+                cur_s, cur_z, cur_borrowed = ms, mz, False
                 if penult[0] is not None:
                     pm = masks[5] if penult[1].dtype == trunk.residual_dtype else masks[3]
                     ps = _masked_copy(penult[0], res_mask, penult[0].dtype)

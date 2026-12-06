@@ -942,7 +942,7 @@ class PairUpdate(Module):
                     # the z tri_in's T1 then reads (zb is z on the bf16 stream), as outer_residual does for tri_out
                     tri = self.tri_out if sub is subs[0][0] else self.tri_in
                     st_out = None
-                    if tri is self.tri_out and zb is z and int(z.shape[0]) == 1 and lever("trimul_t1_stats2"):
+                    if tri is self.tri_out and zb is z and lever("trimul_t1_stats2"):
                         B, n = int(z.shape[0]), int(z.shape[1])
                         st_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32,
                                                                 ttnn.ROW_MAJOR_LAYOUT, z.device(), ttnn.DRAM_MEMORY_CONFIG)

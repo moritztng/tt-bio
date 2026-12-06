@@ -1204,8 +1204,9 @@ def _extra_bits(ex):
 
 def _t2_stats_tiles(kt, nt, Mb):
     """T2STATS's extra L1 in bf16 tiles: the block again (c_22), the stats scaler, 2 * Mb fp32 stats tiles, the fp32
-    temporaries grown from kt to nt tiles, the staging page."""
-    return Mb * nt + 1 + 4 * Mb + 4 * max(0, nt - kt) + 1
+    temporaries grown from kt to lcm(kt, nt) tiles (so neither kt-tile nor nt-tile reserves wrap mid-CB), the staging page."""
+    import math
+    return Mb * nt + 1 + 4 * Mb + 4 * max(0, math.lcm(kt, nt) - kt) + 1
 
 
 def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved=None, ex=None, fold=False, rot=False,
@@ -1339,8 +1340,8 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
            _cb(8, core_grid, kt), _cb(9, core_grid, kt), _cb(10, core_grid, 1),
            _cb_fmt(11, core_grid, 1, f32), _cb_fmt(12, core_grid, 1, f32),
            _cb_fmt(13, core_grid, 1, f32), _cb_fmt(14, core_grid, Mb if fold else 1, f32),
-           _cb_fmt(16, core_grid, max(kt, nt) if stats is not None else kt, f32),
-           _cb_fmt(17, core_grid, max(kt, nt) if stats is not None else kt, f32)]
+           _cb_fmt(16, core_grid, __import__("math").lcm(kt, nt) if stats is not None else kt, f32),
+           _cb_fmt(17, core_grid, __import__("math").lcm(kt, nt) if stats is not None else kt, f32)]
     if psig:
         cbs.append(_cb_fmt(26, core_grid, blk, ttnn.bfloat16 if psig == 2 else f32))
     if stats is not None:
