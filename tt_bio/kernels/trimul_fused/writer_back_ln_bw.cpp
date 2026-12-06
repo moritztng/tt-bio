@@ -217,6 +217,7 @@ void kernel_main() {
             send_to_row(parent_x, parent_y, my_rank, base_xc, base_tmp);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(parent_x, parent_y, sem_done_addr), 1);
+            noc_async_atomic_barrier();
             return;
         }
 
@@ -232,6 +233,7 @@ void kernel_main() {
                 const uint32_t py = get_arg_val<uint32_t>(8 + 2 * p + 1);
                 noc_semaphore_inc(get_noc_addr(px, py, sem_ready_addr), 1);
             }
+            noc_async_atomic_barrier();
             noc_semaphore_wait(sem_done_ptr, n_row_peers);
             noc_semaphore_set(sem_done_ptr, 0);
             cb_push_back(cb_xc, Ct);
@@ -250,6 +252,7 @@ void kernel_main() {
             send_to_row(parent_x, parent_y, my_rank, base_xc, base_tmp);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(parent_x, parent_y, sem_done_addr), 1);
+            noc_async_atomic_barrier();
             return;
         }
 
@@ -265,6 +268,7 @@ void kernel_main() {
             const uint32_t py = get_arg_val<uint32_t>(col_off + 2 * p + 1);
             noc_semaphore_inc(get_noc_addr(px, py, sem_ready_addr), 1);
         }
+        noc_async_atomic_barrier();
         noc_semaphore_wait(sem_done_ptr, n_col_peers);
         noc_semaphore_set(sem_done_ptr, 0);
         cb_push_back(cb_xc, Ct);
