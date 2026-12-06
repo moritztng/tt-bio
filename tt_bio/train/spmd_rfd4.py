@@ -1862,11 +1862,16 @@ class SPMDZero1Step:
 
         if prep["nr_rm"] is not None:
             if prep["nr_sharded"]:
+                _rem_alloc = (
+                    (lambda shp, dt: host_ring.alloc_shared_tensor(("spmd_rem_nr",), shp, dt))
+                    if hasattr(host_ring, "alloc_shared_tensor") else None
+                )
                 nr_tensor = finish_sharded_rm(
                     prep["nr_rm"],
                     self.device,
                     as_bf16=False,
                     out_buf=getattr(self, "_xh_rem_nr_buf", None),
+                    alloc_buf=_rem_alloc,
                     dealloc_rm=True,
                 )
                 self._xh_rem_nr_buf = nr_tensor
@@ -3247,9 +3252,14 @@ class SPMDZero1Step:
                             break
                         _td2 = _time.perf_counter()
                         _bkey = ("uch" if _use_uch else "wg", _wi, as_bf16)
+                        _wg_alloc = (
+                            (lambda shp, dt, _k=_bkey: host_ring.alloc_shared_tensor(_k, shp, dt))
+                            if hasattr(host_ring, "alloc_shared_tensor") else None
+                        )
                         _t_cpu = copy_host_sharded_rm(
                             _host_t, self.device, as_bf16=as_bf16,
                             out_buf=self._xh_wg_bufs.get(_bkey),
+                            alloc_buf=_wg_alloc,
                         )
                         self._xh_wg_bufs[_bkey] = _t_cpu
                         _d2h_muon_s += (_td1 - _td0) + (_time.perf_counter() - _td2)

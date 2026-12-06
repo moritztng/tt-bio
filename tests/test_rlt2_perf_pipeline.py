@@ -1350,5 +1350,70 @@ def test_device_winner_glue_row_const_cf_exact_fwd_bwd() -> None:
     torch.testing.assert_close(emb_w.grad, ref_emb_g, rtol=1e-12, atol=1e-12)
 
 
+def test_subprocess_ring_reducer_zero_copy_parity() -> None:
+    """SubprocessRingReducer matches AsyncRingReducer bit-for-bit on SHM zero-copy + scratch fp32/bf16."""
+    import concurrent.futures
+    import socket
+    from tt_bio.train.xhost import AsyncRingReducer, SubprocessRingReducer, sync_step_finite
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    hosts = [("127.0.0.1", _free_port()), ("127.0.0.1", _free_port())]
+    rng = np.random.default_rng(1234)
+    f0 = rng.standard_normal(4096).astype(np.float32)
+    f1 = rng.standard_normal(4096).astype(np.float32)
+    b0 = torch.from_numpy(rng.standard_normal((8, 64)).astype(np.float32)).to(torch.bfloat16)
+    b1 = torch.from_numpy(rng.standard_normal((8, 64)).astype(np.float32)).to(torch.bfloat16)
+    s0 = rng.standard_normal(512).astype(np.float32)
+    s1 = rng.standard_normal(512).astype(np.float32)
+
+    def _run_rank(rank: int):
+        ring = SubprocessRingReducer(rank, hosts, timeout=30.0, streams=2, shm_mib=16, torch_threads=1)
+        try:
+            assert isinstance(ring, AsyncRingReducer)
+            # 1) Zero-copy SHM fp32 in-place
+            tf = ring.alloc_shared_tensor("f32", (4096,), torch.float32)
+            tf.copy_(torch.from_numpy(f0 if rank == 0 else f1))
+            ring.submit("k_f32", tf.numpy(), in_place=True)
+            # 2) Zero-copy SHM bf16 in-place
+            tb = ring.alloc_shared_tensor("bf16", (8, 64), torch.bfloat16)
+            tb.copy_(b0 if rank == 0 else b1)
+            ring.submit_bf16("k_bf16", tb.view(torch.uint16).numpy(), in_place=True)
+            # 3) Non-SHM scratch fallback (out-of-place & in-place)
+            sc = (s0 if rank == 0 else s1).copy()
+            ring.submit("k_sc", sc, in_place=True)
+            out_f = ring.wait("k_f32")
+            out_b = ring.wait("k_bf16")
+            out_s = ring.wait("k_sc")
+            ring.check_equal(b"\x01\x23\x45\x67\x89\xab\xcd\xef")
+            ok = sync_step_finite(True, ring)
+            assert ok is True
+            assert ring.bytes_sent > 0 and ring.bytes_recv > 0
+            return out_f.copy(), out_b.copy(), out_s.copy(), tf.clone(), tb.clone()
+        finally:
+            ring.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        fut0 = ex.submit(_run_rank, 0)
+        fut1 = ex.submit(_run_rank, 1)
+        r0 = fut0.result(timeout=30.0)
+        r1 = fut1.result(timeout=30.0)
+
+    # Bit-identical across ranks & exact mathematical match
+    assert np.array_equal(r0[0], r1[0])
+    assert np.array_equal(r0[1], r1[1])
+    assert np.array_equal(r0[2], r1[2])
+    assert np.array_equal(r0[0], f0 + f1)
+    assert np.array_equal(r0[2], s0 + s1)
+    exp_bf16 = (b0.float() + b1.float()).to(torch.bfloat16).view(torch.uint16).numpy()
+    assert np.array_equal(r0[1], exp_bf16)
+    assert torch.equal(r0[3], torch.from_numpy(f0 + f1))
+    assert torch.equal(r0[4].view(torch.uint16), torch.from_numpy(exp_bf16))
+
+
+
 
 

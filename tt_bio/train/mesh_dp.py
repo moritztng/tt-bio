@@ -329,7 +329,7 @@ def prepare_sharded_rm(tt_tensor, *, as_bf16: bool = False):
     return src, (src is not tt_tensor)
 
 
-def copy_host_sharded_rm(host_t, device, *, as_bf16: bool = False, out_buf=None):
+def copy_host_sharded_rm(host_t, device, *, as_bf16: bool = False, out_buf=None, alloc_buf=None):
     """Copy a host-resident sharded ROW_MAJOR tensor (from ``rm_tensor.cpu()``) into ``out_buf``.
 
     Split out from :func:`finish_sharded_rm` so callers can drain ``rm_tensor.cpu()``, immediately
@@ -364,6 +364,8 @@ def copy_host_sharded_rm(host_t, device, *, as_bf16: bool = False, out_buf=None)
             and out_buf.is_contiguous()
         ):
             out = out_buf
+        elif alloc_buf is not None:
+            out = alloc_buf(want_shape, want_dtype)
         else:
             out = torch.empty(want_shape, dtype=want_dtype)
         out[:d0].copy_(s0)
@@ -379,7 +381,15 @@ def copy_host_sharded_rm(host_t, device, *, as_bf16: bool = False, out_buf=None)
     return t.contiguous()
 
 
-def finish_sharded_rm(rm_tensor, device=None, *, as_bf16: bool = False, out_buf=None, dealloc_rm: bool = False):
+def finish_sharded_rm(
+    rm_tensor,
+    device=None,
+    *,
+    as_bf16: bool = False,
+    out_buf=None,
+    alloc_buf=None,
+    dealloc_rm: bool = False,
+):
     """Bulk-DMA a ROW_MAJOR sharded tensor prepared by :func:`prepare_sharded_rm` into ``out_buf``."""
     import ttnn
 
@@ -389,7 +399,7 @@ def finish_sharded_rm(rm_tensor, device=None, *, as_bf16: bool = False, out_buf=
     finally:
         if dealloc_rm:
             ttnn.deallocate(rm_tensor)
-    return copy_host_sharded_rm(host_t, dev, as_bf16=as_bf16, out_buf=out_buf)
+    return copy_host_sharded_rm(host_t, dev, as_bf16=as_bf16, out_buf=out_buf, alloc_buf=alloc_buf)
 
 
 def read_sharded_rm(tt_tensor, device=None, *, as_bf16: bool = False, out_buf=None):

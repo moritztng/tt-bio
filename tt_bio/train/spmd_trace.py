@@ -1671,24 +1671,39 @@ def cand_conds_and_s0_device(
                 cf_2d = torch.nn.functional.pad(cf_2d, (0, cf_pad_dim - int(cf_2d.shape[-1])))
             dyn_row_const = True
             if factory_split.cf.dynamic_specs:
-                off = 0
-                for b in rank_bts:
-                    k_b = int(b["padding_mask"].shape[0])
-                    mask_b = b["padding_mask"]
-                    m_bool = mask_b > 0.5
+                if prefetched.stacked_bt is not None:
+                    mask_all = prefetched.stacked_bt["padding_mask"]
+                    m_bool = mask_all > 0.5
                     first_idx = m_bool.to(torch.int64).argmax(dim=-1)
-                    k_idx = torch.arange(k_b, device=mask_b.device)
+                    b_tot = int(mask_all.shape[0])
+                    k_idx = torch.arange(b_tot, device=mask_all.device)
                     ones_m = m_bool.any(dim=-1, keepdim=True).to(torch.float32)
-                    parts, _ = factory_split.cf.eval_dynamic(b, grad=False)
+                    parts, _ = factory_split.cf.eval_dynamic(prefetched.stacked_bt, grad=False)
                     for feat, c0, c1 in parts:
                         f0 = feat[k_idx, first_idx]
                         if not bool(((feat == f0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):
                             dyn_row_const = False
                             break
-                        cf_2d[off:off + k_b, c0:c1] = f0 * ones_m
-                    if not dyn_row_const:
-                        break
-                    off += k_b
+                        cf_2d[:, c0:c1] = f0 * ones_m
+                else:
+                    off = 0
+                    for b in rank_bts:
+                        k_b = int(b["padding_mask"].shape[0])
+                        mask_b = b["padding_mask"]
+                        m_bool = mask_b > 0.5
+                        first_idx = m_bool.to(torch.int64).argmax(dim=-1)
+                        k_idx = torch.arange(k_b, device=mask_b.device)
+                        ones_m = m_bool.any(dim=-1, keepdim=True).to(torch.float32)
+                        parts, _ = factory_split.cf.eval_dynamic(b, grad=False)
+                        for feat, c0, c1 in parts:
+                            f0 = feat[k_idx, first_idx]
+                            if not bool(((feat == f0.unsqueeze(1)) | (~m_bool.unsqueeze(-1))).all()):
+                                dyn_row_const = False
+                                break
+                            cf_2d[off:off + k_b, c0:c1] = f0 * ones_m
+                        if not dyn_row_const:
+                            break
+                        off += k_b
             if dyn_row_const:
                 cf_base_2d = cf_2d
             else:

@@ -2263,16 +2263,25 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     full_mesh_shape = None
     host_ring = None
     if a.host_ring:
-        from tt_bio.train.xhost import AsyncRingReducer, TcpRingAllReduce, parse_host_ring
+        from tt_bio.train.xhost import AsyncRingReducer, SubprocessRingReducer, TcpRingAllReduce, parse_host_ring
         ring_hosts = parse_host_ring(a.host_ring)
         if not (0 <= a.host_rank < len(ring_hosts)):
             raise SystemExit(f"--host-rank {a.host_rank} outside 0..{len(ring_hosts) - 1} for --host-ring")
-        _raw_ring = TcpRingAllReduce(
-            a.host_rank, ring_hosts, timeout=a.ring_timeout,
-            bind_addr=(a.ring_bind or None),
-            streams=max(1, int(a.ring_streams)),
-        )
-        host_ring = AsyncRingReducer(_raw_ring) if a.ring_async else _raw_ring
+        if a.ring_async and env_flag("TT_BIO_XHOST_SUBPROC", True):
+            host_ring = SubprocessRingReducer(
+                a.host_rank,
+                ring_hosts,
+                timeout=a.ring_timeout,
+                bind_addr=(a.ring_bind or None),
+                streams=max(1, int(a.ring_streams)),
+            )
+        else:
+            _raw_ring = TcpRingAllReduce(
+                a.host_rank, ring_hosts, timeout=a.ring_timeout,
+                bind_addr=(a.ring_bind or None),
+                streams=max(1, int(a.ring_streams)),
+            )
+            host_ring = AsyncRingReducer(_raw_ring) if a.ring_async else _raw_ring
     host_rank = host_ring.rank if host_ring is not None else 0
     host_world = host_ring.world if host_ring is not None else 1
     if a.mesh:
@@ -3640,6 +3649,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             zk0_t = zk0_new
                 return s0_t, zk0_t, ck_t
 
+            _finish_host_glue_sync()
             pair_st = pref.pair_stacked if pref is not None else None
             use_fused_k1_pair = bool(
                 skip_cand_k1
@@ -4430,6 +4440,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
     dheads = None
     res_pair = None
     host_glue_params = {}
+    _finish_host_glue_sync = lambda: False
     refold_hook = None
     refold_dev_hook = None
     spmd_opt = None
@@ -4651,29 +4662,55 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 # and before background prefetch calls prepare_encode().
                 live_bridge.ae_encoder._ensure_loaded()
 
-        def _sync_host_glue_params() -> bool:
+        _pending_hg_sync: list = []
+        _pending_hg_ev = None
+
+        def _enqueue_host_glue_sync() -> bool:
+            nonlocal _pending_hg_sync, _pending_hg_ev
             if not host_glue_params:
                 return False
             from tt_bio.train.mesh_dp import mesh_world, read_rep0
             mw = mesh_world(dev)
             with torch.no_grad():
-                pending = []
-                for name, p in host_glue_params.items():
-                    dm = opt.master.get(name)
-                    if dm is None:
-                        continue
-                    if mw > 1:
+                if mw > 1:
+                    pending = []
+                    for name, p in host_glue_params.items():
+                        dm = opt.master.get(name)
+                        if dm is None:
+                            continue
                         s0 = ttnn.get_device_tensors(dm)[0]
                         pending.append((p, ttnn.from_device(s0, blocking=False)))
-                    else:
+                    if pending:
+                        _pending_hg_sync = pending
+                        _pending_hg_ev = ttnn.record_event(dev) if hasattr(ttnn, "record_event") else None
+                        return True
+                else:
+                    for name, p in host_glue_params.items():
+                        dm = opt.master.get(name)
+                        if dm is None:
+                            continue
                         arr = read_rep0(dm).float().reshape(p.shape).to(p.dtype)
                         p.copy_(arr)
-                if pending:
-                    ttnn.synchronize_device(dev)
-                    for p, h in pending:
-                        p.copy_(ttnn.to_torch(h).float().reshape(p.shape).to(p.dtype))
-                    return True
             return False
+
+        def _finish_host_glue_sync() -> bool:
+            nonlocal _pending_hg_sync, _pending_hg_ev
+            if not _pending_hg_sync:
+                return False
+            if _pending_hg_ev is not None:
+                ttnn.event_synchronize(_pending_hg_ev)
+                _pending_hg_ev = None
+            else:
+                ttnn.synchronize_device(dev)
+            with torch.no_grad():
+                for p, h in _pending_hg_sync:
+                    p.copy_(ttnn.to_torch(h).float().reshape(p.shape).to(p.dtype))
+            _pending_hg_sync = []
+            return True
+
+        def _sync_host_glue_params() -> bool:
+            _enqueue_host_glue_sync()
+            return _finish_host_glue_sync()
 
         if real and a.cand_pair == "card" and res_pair is None:
             pair_card()
@@ -5401,15 +5438,18 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 _need_end_sync = bool(a.phase_timing or _want_cons_next or _want_save_now or (step + 1 == a.steps))
                 if not _skipped_nan:
                     if spmd_tracer is not None:
-                        # Sync tiny host-glue embeddings from opt.master BEFORE launching non-blocking
-                        # traced refold so refold (~24 ms on CQ 0) overlaps step t+1 CPU work (logging,
-                        # prefetch pop, DeviceAE prep, CPU dynamic embeddings & pair modulation).
-                        _sync_host_glue_params()
+                        # Enqueue non-blocking D2H of tiny host-glue embeddings + MeshEvent BEFORE
+                        # launching non-blocking traced refold so neither opt_body+AG nor refold
+                        # stalls the host; _finish_host_glue_sync() completes via event_synchronize
+                        # on step t+1 right after prefetch_wait + DeviceAE (~0 ms wait).
+                        _enqueue_host_glue_sync()
                         spmd_tracer.run_refold(dfolds, opt.master, refold_dev_hook)
                     else:
                         dfolds.refold(opt.master, on_refold=refold_hook)
                 if _need_end_sync or spmd_tracer is None or _skipped_nan:
                     ttnn.synchronize_device(dev)
+                    if _want_save_now or cond_reg is not None or (step + 1 == a.steps):
+                        _finish_host_glue_sync()
                 t3 = time.time()
                 del s, z, st
                 pcie_snap = PM.take() if PM else None

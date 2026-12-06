@@ -28,8 +28,12 @@ hash check exists to catch, arrived at deliberately.
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
+import ctypes
 import errno
+import multiprocessing as _mp
+import os
 import queue
 import shlex
 import shutil
@@ -39,14 +43,15 @@ import subprocess
 import sys
 import threading
 import time
+from multiprocessing import shared_memory as _shm
 from pathlib import Path
 from typing import Dict, Optional, Sequence
 
 import numpy as np
 
 __all__ = ["parse_rendezvous", "SshPeers", "PEER_SEP", "local_clean",
-           "TcpRingAllReduce", "AsyncRingReducer", "parse_host_ring",
-           "parse_bind_addr", "reduce_named_arrays", "sync_step_finite"]
+           "TcpRingAllReduce", "AsyncRingReducer", "SubprocessRingReducer",
+           "parse_host_ring", "parse_bind_addr", "reduce_named_arrays", "sync_step_finite"]
 
 #: Separates the rendezvous directory from the peer hosts that mirror it:
 #: ``/dev/shm/abb3-dp+ttuser@tt-quietbox2``. In the argument rather than the environment, and
@@ -1357,6 +1362,352 @@ class AsyncRingReducer:
         self._q.put(None)
         self._thread.join(timeout=10.0)
         self.ring.close()
+
+
+def _subproc_ring_worker(
+    rank: int,
+    hosts: list[tuple[str, int]],
+    timeout: float,
+    bind_addr: Optional[str],
+    streams: int,
+    shm_name: str,
+    ctrl_conn,
+    done_conn,
+    torch_threads: int,
+) -> None:
+    """Dedicated OS process owning ``TcpRingAllReduce`` with zero Python GIL contention."""
+    shm = None
+    ring = None
+    try:
+        try:
+            import torch
+            torch.set_num_threads(max(1, int(torch_threads)))
+        except Exception:
+            pass
+        shm = _shm.SharedMemory(name=shm_name)
+        shm_mv = memoryview(shm.buf)
+        ring = TcpRingAllReduce(
+            rank,
+            hosts,
+            timeout=timeout,
+            bind_addr=bind_addr,
+            streams=streams,
+        )
+        done_conn.send(("READY", None, 0.0, 0, 0, None))
+        while True:
+            try:
+                msg = ctrl_conn.recv()
+            except EOFError:
+                break
+            if msg is None:
+                break
+            op, key, arg, nbytes = msg
+            if op == "close":
+                break
+            try:
+                r0 = ring.reduce_s
+                s0 = ring.bytes_sent
+                b0 = ring.bytes_recv
+                out_bytes = None
+                if op == "reduce_fp32":
+                    arr = np.frombuffer(shm_mv, dtype=np.float32, count=nbytes // 4, offset=arg)
+                    ring.allreduce_sum(arr, in_place=True)
+                elif op == "reduce_bf16":
+                    arr = np.frombuffer(shm_mv, dtype=np.uint16, count=nbytes // 2, offset=arg)
+                    ring.allreduce_sum_bf16(arr, in_place=True)
+                elif op == "reduce_fp32_inline":
+                    arr = np.frombuffer(bytearray(arg), dtype=np.float32)
+                    ring.allreduce_sum(arr, in_place=True)
+                    out_bytes = arr.tobytes()
+                elif op == "reduce_bf16_inline":
+                    arr = np.frombuffer(bytearray(arg), dtype=np.uint16)
+                    ring.allreduce_sum_bf16(arr, in_place=True)
+                    out_bytes = arr.tobytes()
+                elif op == "check":
+                    ring.check_equal(arg)
+                else:
+                    raise RuntimeError(f"unknown SubprocessRingReducer op {op!r}")
+                done_conn.send((
+                    "OK",
+                    key,
+                    ring.reduce_s - r0,
+                    ring.bytes_sent - s0,
+                    ring.bytes_recv - b0,
+                    out_bytes,
+                ))
+            except BaseException as exc:
+                done_conn.send(("ERR", key, f"{type(exc).__name__}: {exc}", 0.0, 0, 0, None))
+    except BaseException as exc:
+        try:
+            done_conn.send(("INIT_ERR", "", f"{type(exc).__name__}: {exc}", 0.0, 0, 0, None))
+        except Exception:
+            pass
+    finally:
+        if ring is not None:
+            try:
+                ring.close()
+            except Exception:
+                pass
+        if shm is not None:
+            try:
+                shm.close()
+            except Exception:
+                pass
+        for conn in (ctrl_conn, done_conn):
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+class SubprocessRingReducer(AsyncRingReducer):
+    """Out-of-process zero-copy POSIX SHM :class:`AsyncRingReducer`.
+
+    Runs :class:`TcpRingAllReduce` in a dedicated spawned OS process so blocking C++ ``ttnn``
+    calls in the trainer (``rm.cpu()``, ``put_sharded()``, CCL dispatch) never stall 100 GbE
+    TCP streams on the Python GIL. Persistent gradient buffers allocated via
+    :meth:`alloc_shared_tensor` live directly inside the shared memory arena for zero-copy
+    in-place reduction.
+    """
+
+    def __init__(
+        self,
+        rank: int,
+        hosts: Sequence[tuple[str, int]],
+        *,
+        timeout: float = 300.0,
+        bind_addr: Optional[str] = None,
+        streams: int = 8,
+        shm_mib: Optional[int] = None,
+        torch_threads: Optional[int] = None,
+    ):
+        self._rank = int(rank)
+        self._world = len(hosts)
+        self._reduce_s = 0.0
+        self._bytes_sent = 0
+        self._bytes_recv = 0
+        self._op_seq = 0
+        self._closed = False
+        self.ring = self
+
+        if shm_mib is None:
+            shm_mib = max(128, int(os.environ.get("TT_BIO_XHOST_SHM_MIB", "640") or 640))
+        if torch_threads is None:
+            env_tt = os.environ.get("TT_BIO_XHOST_PROC_TORCH_THREADS", "").strip()
+            torch_threads = int(env_tt) if env_tt else (1 if int(streams) >= 8 else 4)
+
+        total_bytes = int(shm_mib) << 20
+        scratch_bytes = min(64 << 20, total_bytes // 4)
+        self._main_bytes = total_bytes - scratch_bytes
+        self._scratch_start = (self._main_bytes + 63) & ~63
+        self._scratch_end = total_bytes
+        self._scratch_bytes = self._scratch_end - self._scratch_start
+        self._scratch_pos = self._scratch_start
+        self._scratch_inflight = 0
+
+        self._shm = _shm.SharedMemory(create=True, size=total_bytes)
+        self._shm_addr = ctypes.addressof(ctypes.c_char.from_buffer(self._shm.buf))
+        self._alloc_pos = 0
+        self._alloc_map: Dict[object, tuple[int, int, tuple[int, ...], object, object]] = {}
+
+        self._inflight: Dict[str, tuple] = {}
+        self._ready: Dict[str, np.ndarray] = {}
+        self._errors: Dict[str, BaseException] = {}
+
+        ctx = _mp.get_context("spawn")
+        p_ctrl, c_ctrl = ctx.Pipe(duplex=False)
+        c_done, p_done = ctx.Pipe(duplex=False)
+        # Note: Pipe(duplex=False) returns (recv_conn, send_conn)
+        self._ctrl_send = c_ctrl
+        self._done_recv = c_done
+        self._proc = ctx.Process(
+            target=_subproc_ring_worker,
+            args=(
+                self._rank,
+                list(hosts),
+                float(timeout),
+                bind_addr,
+                max(1, int(streams)),
+                self._shm.name,
+                p_ctrl,
+                p_done,
+                int(torch_threads),
+            ),
+            daemon=True,
+        )
+        self._proc.start()
+        p_ctrl.close()
+        p_done.close()
+        atexit.register(self.close)
+
+        try:
+            tag, _k, err, _s, _r, _ob = self._done_recv.recv()
+        except EOFError as exc:
+            self.close()
+            raise RuntimeError("SubprocessRingReducer worker exited during startup") from exc
+        if tag != "READY":
+            self.close()
+            raise RuntimeError(f"SubprocessRingReducer startup failed: {err}")
+
+    @property
+    def rank(self) -> int:
+        return self._rank
+
+    @property
+    def world(self) -> int:
+        return self._world
+
+    @property
+    def reduce_s(self) -> float:
+        return self._reduce_s
+
+    @property
+    def bytes_sent(self) -> int:
+        return self._bytes_sent
+
+    @property
+    def bytes_recv(self) -> int:
+        return self._bytes_recv
+
+    def alloc_shared_tensor(self, key: object, shape: tuple[int, ...], dtype):
+        """Allocate or reuse a 64-byte-aligned persistent tensor inside the SHM arena."""
+        import math
+        import torch
+
+        shape_t = tuple(int(d) for d in shape)
+        prev = self._alloc_map.get(key)
+        if prev is not None and prev[2] == shape_t and prev[3] == dtype:
+            return prev[4]
+        numel = int(math.prod(shape_t))
+        elem_b = int(torch.empty((), dtype=dtype).element_size())
+        nbytes = numel * elem_b
+        off = (self._alloc_pos + 63) & ~63
+        if nbytes == 0 or off + nbytes > self._main_bytes:
+            return torch.empty(shape_t, dtype=dtype)
+        t = torch.frombuffer(self._shm.buf, dtype=dtype, count=numel, offset=off).reshape(shape_t)
+        self._alloc_pos = off + nbytes
+        self._alloc_map[key] = (off, nbytes, shape_t, dtype, t)
+        return t
+
+    def _poll_one(self) -> None:
+        tag, key, val, d_sent, d_recv, out_bytes = self._done_recv.recv()
+        meta = self._inflight.pop(key, None)
+        if meta is not None and meta[0] == "scratch":
+            self._scratch_inflight = max(0, self._scratch_inflight - 1)
+            if self._scratch_inflight == 0:
+                self._scratch_pos = self._scratch_start
+        if tag != "OK":
+            self._errors[key] = RuntimeError(str(val))
+            return
+        self._reduce_s += float(val)
+        self._bytes_sent += int(d_sent)
+        self._bytes_recv += int(d_recv)
+        if meta is None or meta[0] == "check":
+            self._ready[key] = None
+            return
+        kind = meta[0]
+        if kind == "shm":
+            _, arr, in_place = meta
+            self._ready[key] = arr if in_place else arr.copy()
+        elif kind == "scratch":
+            _, arr, off, nbytes, np_dt, shp, in_place = meta
+            view = np.frombuffer(self._shm.buf, dtype=np_dt, count=nbytes // np.dtype(np_dt).itemsize, offset=off).reshape(shp)
+            if in_place:
+                np.copyto(arr, view)
+                self._ready[key] = arr
+            else:
+                self._ready[key] = view.copy()
+        elif kind == "inline":
+            _, arr, np_dt, shp, in_place = meta
+            view = np.frombuffer(out_bytes, dtype=np_dt).reshape(shp)
+            if in_place:
+                np.copyto(arr, view)
+                self._ready[key] = arr
+            else:
+                self._ready[key] = view.copy()
+
+    def _submit_array(self, op: str, key: str, arr: np.ndarray, np_dt, *, in_place: bool) -> None:
+        a = np.ascontiguousarray(arr, dtype=np_dt)
+        orig = arr if (in_place and arr.dtype == np.dtype(np_dt) and arr.flags.c_contiguous) else a
+        nbytes = int(orig.nbytes)
+        if nbytes == 0:
+            self._ready[key] = orig if in_place else orig.copy()
+            return
+        ptr = int(orig.__array_interface__["data"][0])
+        if in_place and self._shm_addr <= ptr and ptr + nbytes <= self._shm_addr + self._main_bytes:
+            off = ptr - self._shm_addr
+            self._inflight[key] = ("shm", orig, True)
+            self._ctrl_send.send((op, key, off, nbytes))
+            return
+        if nbytes <= self._scratch_bytes:
+            off = (self._scratch_pos + 63) & ~63
+            if off + nbytes > self._scratch_end:
+                while self._scratch_inflight > 0:
+                    self._poll_one()
+                off = self._scratch_start
+            self._scratch_pos = off + nbytes
+            self._scratch_inflight += 1
+            dst = np.frombuffer(self._shm.buf, dtype=np_dt, count=orig.size, offset=off).reshape(orig.shape)
+            np.copyto(dst, orig)
+            self._inflight[key] = ("scratch", orig, off, nbytes, np_dt, orig.shape, in_place)
+            self._ctrl_send.send((op, key, off, nbytes))
+            return
+        self._inflight[key] = ("inline", orig, np_dt, orig.shape, in_place)
+        self._ctrl_send.send((op + "_inline", key, orig.tobytes(), nbytes))
+
+    def submit(self, key: str, arr: np.ndarray, *, in_place: bool = False) -> None:
+        self._submit_array("reduce_fp32", key, arr, np.float32, in_place=in_place)
+
+    def submit_bf16(self, key: str, arr_u16: np.ndarray, *, in_place: bool = False) -> None:
+        self._submit_array("reduce_bf16", key, arr_u16, np.uint16, in_place=in_place)
+
+    def wait(self, key: str) -> np.ndarray:
+        while key not in self._ready and key not in self._errors:
+            self._poll_one()
+        if key in self._errors:
+            raise self._errors.pop(key)
+        return self._ready.pop(key)
+
+    def check_equal(self, digest: bytes) -> None:
+        self._op_seq += 1
+        k = f"__chk_{self._op_seq}"
+        self._inflight[k] = ("check",)
+        self._ctrl_send.send(("check", k, bytes(digest), 0))
+        self.wait(k)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._ctrl_send.send(("close", "", 0, 0))
+        except Exception:
+            pass
+        try:
+            self._proc.join(timeout=5.0)
+            if self._proc.is_alive():
+                self._proc.terminate()
+                self._proc.join(timeout=2.0)
+        except Exception:
+            pass
+        for conn in (self._ctrl_send, self._done_recv):
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._alloc_map.clear()
+        self._inflight.clear()
+        self._ready.clear()
+        try:
+            self._shm.close()
+        except Exception:
+            pass
+        try:
+            self._shm.unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
 
 
 def reduce_named_arrays(
