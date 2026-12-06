@@ -11082,6 +11082,15 @@ def _in_proj_matmul(x, w, ckc, memory_config, bias=None, split=None, dtype=None)
     generic path can do; a caller that asks for it and is refused gets None and falls back itself.
     """
     dtype = dtype or _dtype()
+    if bias is None and split is None:
+        from . import pair_mm as _pmm
+        if _pmm.armed() or _pmm.PAIR_WRES_MM:
+            out = _pmm.wres_matmul(
+                x, w, compute_kernel_config=ckc, dtype=dtype,
+                transpose_b=False, memory_config=memory_config,
+            )
+            if out is not None:
+                return out
     if bias is None:
         from . import mm_dualnoc as DN
         out = DN.in_proj(x, w, ckc, dtype, memory_config, split)
