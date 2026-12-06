@@ -1519,6 +1519,19 @@ class SPMDPrefetcher:
             return fut.result()
         return prep_fn()
 
+    def clear(self) -> None:
+        """Discard any in-flight/cached prefetched steps (e.g. after elastic ring_shrink re-sharding)."""
+        for fut in list(self._pending.values()):
+            fut.cancel()
+        self._pending.clear()
+        with self._proc_lock:
+            if self._proc_pending is not None and self._res_r is not None:
+                try:
+                    self._res_r.recv_bytes()
+                except Exception:
+                    pass
+                self._proc_pending = None
+
     def close(self) -> None:
         for fut in list(self._pending.values()):
             try:

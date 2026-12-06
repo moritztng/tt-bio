@@ -342,6 +342,8 @@ def _static_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
         mbs: int = cfg["mbs"]
         host_world: int = cfg["host_world"]
         host_rank: int = cfg["host_rank"]
+        shard_offset: int = int(cfg.get("shard_offset", 0))
+        epoch_start_step: int = int(cfg.get("epoch_start_step", 0))
         win_keys: set[str] | None = cfg["win_keys"]
         n_workers: int = max(1, int(cfg.get("n_workers", 4)))
         shm_names: list[str] = cfg["shm_names"]
@@ -371,14 +373,15 @@ def _static_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
 
     def _compute_step(step_idx: int) -> dict:
         t0 = _time.perf_counter()
+        _slot = shard_offset + (step_idx - epoch_start_step) * host_world + host_rank
         if mbs == 1:
             b_idx, rank_bts, stacked_all = select_rank_batches(
-                pool_slim, step_idx * host_world + host_rank, world, stack=True,
+                pool_slim, _slot, world, stack=True,
             )
             k_local = int(rank_bts[0]["padding_mask"].shape[0])
         else:
             b_idx, _, _ = select_rank_batches(
-                pool_slim, step_idx * host_world + host_rank, world * mbs, stack=False,
+                pool_slim, _slot, world * mbs, stack=False,
             )
             rank_bts, stacked_all = _single_pass_stack_rank_batches(
                 [pool_slim[i] for i in b_idx], world, mbs,
@@ -515,6 +518,14 @@ def _static_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
             cmd = _pickle.loads(raw_msg)
             if cmd[0] == "stop":
                 break
+            if cmd[0] == "reconfig":
+                _, new_rank, new_world, new_off, new_ep_step = cmd
+                host_rank = int(new_rank)
+                host_world = max(1, int(new_world))
+                shard_offset = int(new_off)
+                epoch_start_step = int(new_ep_step)
+                res_conn.send_bytes(_pickle.dumps(("reconfig_ok",), protocol=_pickle.HIGHEST_PROTOCOL))
+                continue
             if cmd[0] == "step":
                 _, step_idx, slot_idx = cmd
                 res = _compute_step(step_idx)
@@ -767,6 +778,35 @@ class _StaticPoolProcessPrefetcher:
         )
         return pref, res["stacked_bw"], res["mask_cand"], res["b_idx"], int(res["k_local"])
 
+    def reconfigure(
+        self,
+        host_rank: int,
+        host_world: int,
+        shard_offset: int,
+        epoch_start_step: int,
+    ) -> None:
+        """Drain stale prefetched steps and update host sharding after elastic ``ring_shrink``."""
+        import pickle as _pickle
+
+        if self._closed:
+            return
+        while self._pending:
+            msg = _pickle.loads(self._res_r.recv_bytes())
+            if msg[0] == "err":
+                raise RuntimeError(f"_StaticPoolProcessPrefetcher worker error: {msg[1]}")
+            if msg[0] in ("shm", "raw"):
+                self._pending.pop(msg[1], None)
+        self._ready.clear()
+        self._req_w.send_bytes(
+            _pickle.dumps(
+                ("reconfig", int(host_rank), int(host_world), int(shard_offset), int(epoch_start_step)),
+                protocol=_pickle.HIGHEST_PROTOCOL,
+            )
+        )
+        ack = _pickle.loads(self._res_r.recv_bytes())
+        if ack[0] != "reconfig_ok":
+            raise RuntimeError(f"_StaticPoolProcessPrefetcher reconfig failed: {ack}")
+
     def close(self) -> None:
         import gc as _gc
         import pickle as _pickle
@@ -914,6 +954,8 @@ def _live_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
         serial_accum: int = cfg["serial_accum"]
         host_world: int = cfg["host_world"]
         host_rank: int = cfg["host_rank"]
+        shard_offset: int = int(cfg.get("shard_offset", 0))
+        epoch_start_step: int = int(cfg.get("epoch_start_step", 0))
         win_keys: set[str] | None = cfg["win_keys"]
         n_workers: int = max(1, int(cfg.get("n_workers", 4)))
         shm_names: list[str] = cfg["shm_names"]
@@ -1081,10 +1123,11 @@ def _live_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
         t0 = _time.perf_counter()
         opt_step = step_idx // serial_accum
         n_ex_step = world * mbs
+        _slot = shard_offset + (step_idx - epoch_start_step) * host_world + host_rank
         raws = [
             bridge.next_raw(
                 step=opt_step,
-                example_idx=(step_idx * host_world + host_rank) * n_ex_step + idx,
+                example_idx=_slot * n_ex_step + idx,
             )
             for idx in range(n_ex_step)
         ]
@@ -1175,6 +1218,14 @@ def _live_pool_worker_main(init_bytes: bytes, req_conn, res_conn) -> None:
             cmd = _pickle.loads(raw_msg)
             if cmd[0] == "stop":
                 break
+            if cmd[0] == "reconfig":
+                _, new_rank, new_world, new_off, new_ep_step = cmd
+                host_rank = int(new_rank)
+                host_world = max(1, int(new_world))
+                shard_offset = int(new_off)
+                epoch_start_step = int(new_ep_step)
+                res_conn.send_bytes(_pickle.dumps(("reconfig_ok",), protocol=_pickle.HIGHEST_PROTOCOL))
+                continue
             if cmd[0] == "step":
                 _, step_idx, slot_idx = cmd
                 res = _compute_step(step_idx)
@@ -1430,6 +1481,35 @@ class _LiveProcessPrefetcher:
             bg_s=float(res["bg_s"]),
         )
         return pref, res["stacked_bw"], res["mask_cand"], res["item_meta"], int(res["k_local"]), res["prepped"]
+
+    def reconfigure(
+        self,
+        host_rank: int,
+        host_world: int,
+        shard_offset: int,
+        epoch_start_step: int,
+    ) -> None:
+        """Drain stale prefetched steps and update host sharding after elastic ``ring_shrink``."""
+        import pickle as _pickle
+
+        if self._closed:
+            return
+        while self._pending:
+            msg = _pickle.loads(self._res_r.recv_bytes())
+            if msg[0] == "err":
+                raise RuntimeError(f"_LiveProcessPrefetcher worker error: {msg[1]}")
+            if msg[0] in ("shm", "raw"):
+                self._pending.pop(msg[1], None)
+        self._ready.clear()
+        self._req_w.send_bytes(
+            _pickle.dumps(
+                ("reconfig", int(host_rank), int(host_world), int(shard_offset), int(epoch_start_step)),
+                protocol=_pickle.HIGHEST_PROTOCOL,
+            )
+        )
+        ack = _pickle.loads(self._res_r.recv_bytes())
+        if ack[0] != "reconfig_ok":
+            raise RuntimeError(f"_LiveProcessPrefetcher reconfig failed: {ack}")
 
     def close(self) -> None:
         import gc as _gc
@@ -2246,8 +2326,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="multi-Galaxy TCP ring endpoints: 'host0:port0,host1:port1,...' (use with --host-rank)")
     ap.add_argument("--host-rank", type=int, default=-1,
                     help="this host's 0-based rank in --host-ring (0..H-1)")
-    ap.add_argument("--ring-timeout", type=float, default=300.0,
-                    help="per-chunk TCP ring I/O timeout in seconds (default: 300)")
+    ap.add_argument("--ring-timeout", type=float, default=None,
+                    help="per-chunk TCP ring I/O timeout in seconds (default: 45 with --elastic-ring, 300 otherwise)")
     ap.add_argument("--ring-bind", default="",
                     help="optional local bind address for --host-ring (e.g. 0.0.0.0:29500 or 0.0.0.0)")
     ap.add_argument("--ring-async", dest="ring_async", action="store_true", default=True,
@@ -2258,16 +2338,53 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="wire/PCIe dtype for sharded Muon cross-Galaxy ring sync (default: fp32; bf16 halves wire/PCIe volume with fp32 accumulation)")
     ap.add_argument("--ring-streams", type=int, default=16,
                     help="parallel TCP streams per hop for --host-ring (default: 16)")
+    ap.add_argument("--elastic-ring", dest="elastic_ring", action="store_true", default=False,
+                    help="enable zero-restart elastic cross-host ring shrink on peer drop-out or single-host NaN culprit")
+    ap.add_argument("--no-elastic-ring", dest="elastic_ring", action="store_false",
+                    help="disable elastic cross-host ring shrink (default)")
+    ap.add_argument("--min-healthy-galaxies", type=int, default=1,
+                    help="minimum surviving hosts required for --elastic-ring before aborting cleanly (default: 1)")
+    ap.add_argument("--max-consecutive-nan-skips", type=int, default=3,
+                    help="evict a single host reporting nan_local=True for this many consecutive steps under --elastic-ring (default: 3)")
+    ap.add_argument("--elastic-ctrl-port-offset", type=int, default=100,
+                    help="TCP port offset above ring port for --elastic-ring membership control listener (default: 100)")
+    ap.add_argument("--elastic-handshake-timeout", type=float, default=15.0,
+                    help="membership handshake timeout in seconds during --elastic-ring shrink (default: 15)")
+    ap.add_argument("--elastic-probe-window", type=float, default=1.5,
+                    help="peer liveness probe window in seconds during --elastic-ring shrink (default: 1.5)")
     a = ap.parse_args(argv)
+    if a.ring_timeout is None:
+        a.ring_timeout = 45.0 if a.elastic_ring else 300.0
     spmd_mesh_shape = None
     full_mesh_shape = None
     host_ring = None
     if a.host_ring:
-        from tt_bio.train.xhost import AsyncRingReducer, SubprocessRingReducer, TcpRingAllReduce, parse_host_ring
+        from tt_bio.train.xhost import (
+            AsyncRingReducer,
+            ElasticRingReducer,
+            SubprocessRingReducer,
+            TcpRingAllReduce,
+            parse_host_ring,
+        )
         ring_hosts = parse_host_ring(a.host_ring)
         if not (0 <= a.host_rank < len(ring_hosts)):
             raise SystemExit(f"--host-rank {a.host_rank} outside 0..{len(ring_hosts) - 1} for --host-ring")
-        if a.ring_async and env_flag("TT_BIO_XHOST_SUBPROC", True):
+        if a.elastic_ring:
+            host_ring = ElasticRingReducer(
+                a.host_rank,
+                ring_hosts,
+                timeout=a.ring_timeout,
+                bind_addr=(a.ring_bind or None),
+                streams=max(1, int(a.ring_streams)),
+                use_subproc=bool(a.ring_async and env_flag("TT_BIO_XHOST_SUBPROC", True)),
+                use_async=bool(a.ring_async),
+                min_healthy_galaxies=max(1, int(a.min_healthy_galaxies)),
+                max_consecutive_nan_skips=max(1, int(a.max_consecutive_nan_skips)),
+                ctrl_port_offset=int(a.elastic_ctrl_port_offset),
+                handshake_timeout=float(a.elastic_handshake_timeout),
+                probe_window_s=float(a.elastic_probe_window),
+            )
+        elif a.ring_async and env_flag("TT_BIO_XHOST_SUBPROC", True):
             host_ring = SubprocessRingReducer(
                 a.host_rank,
                 ring_hosts,
@@ -2284,6 +2401,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             host_ring = AsyncRingReducer(_raw_ring) if a.ring_async else _raw_ring
     host_rank = host_ring.rank if host_ring is not None else 0
     host_world = host_ring.world if host_ring is not None else 1
+    from tt_bio.train.xhost import ElasticShardTracker
+    shard_tracker = ElasticShardTracker(host_rank=host_rank, host_world=host_world, start_step=0)
     if a.mesh:
         from tt_bio.train.spmd_rfd4 import parse_mesh_arg
         spmd_mesh_shape = parse_mesh_arg(a.mesh)
@@ -2635,7 +2754,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             from tt_bio.train.mesh_dp import put_sharded
             s_parts, z_parts = [], []
             for r in range(world):
-                sr, zr = inputs((step * host_world + host_rank) * world + r)
+                sr, zr = inputs(shard_tracker.slot(step) * world + r)
                 s_parts.append(sr)
                 z_parts.append(zr)
             s0_all = torch.cat(s_parts, dim=0)
@@ -3157,10 +3276,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 def _fetch_raws_step(s_idx: int):
                     opt_step = s_idx // a.serial_accum
                     n_ex_step = world * mbs
+                    _slot = shard_tracker.slot(s_idx)
                     with _raw_lock:
                         return [
                             live_bridge.next_raw(
-                                step=opt_step, example_idx=(s_idx * host_world + host_rank) * n_ex_step + idx
+                                step=opt_step, example_idx=_slot * n_ex_step + idx
                             )
                             for idx in range(n_ex_step)
                         ]
@@ -3416,13 +3536,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     need_full_stack = not use_dev_prep or (cond_reg is not None and cond_only_keys is None and not has_pref_cond)
 
                     def _select_rank_batches_mb(s_idx: int, *, need_stack: bool):
+                        _slot = shard_tracker.slot(s_idx)
                         if mbs == 1:
                             b_idx, r_bts, st_bt = select_rank_batches(
-                                batch_pool, s_idx * host_world + host_rank, world, stack=need_stack,
+                                batch_pool, _slot, world, stack=need_stack,
                             )
                             return [batches[i] for i in b_idx], r_bts, st_bt
                         b_idx, _, _ = select_rank_batches(
-                            batch_pool, s_idx * host_world + host_rank, world * mbs, stack=False,
+                            batch_pool, _slot, world * mbs, stack=False,
                         )
                         r_bts, st_all = _single_pass_stack_rank_batches(
                             [batch_pool[i] for i in b_idx], world, mbs,
@@ -4187,7 +4308,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             skip_out.add(kh)
                 return merged, skip_out
 
-            spmd_grad_scale = 1.0 / float(max(1, int(world) * int(a.micro_bs) * int(a.serial_accum) * int(host_world)))
+            from tt_bio.train.xhost import compute_elastic_grad_scale
+            spmd_grad_scale = compute_elastic_grad_scale(world, a.micro_bs, a.serial_accum, host_world)
             if win_mode == "replay":
                 head_grads_box: dict = {}
                 head_skip_box: set = set()
@@ -4947,6 +5069,68 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
         # steady-state GC pauses drop from ~1.0 s (every ~9 steps) to < 2 ms.
         _freeze_steady_gc()
     exit_code = 0
+    _is_elastic_ring = False
+    if host_ring is not None:
+        from tt_bio.train.xhost import ElasticRingReducer as _ElasticRingReducer
+        _is_elastic_ring = isinstance(host_ring, _ElasticRingReducer)
+    force_post_shrink_consensus = False
+    cumulative_examples = 0
+
+    def _handle_elastic_shrink(step_idx_0based: int, reason: str, exclude_ids: tuple[str, ...] = ()):
+        nonlocal host_rank, host_world, force_post_shrink_consensus
+        from tt_bio.train.xhost import compute_elastic_examples
+
+        old_hw = host_world
+        ev = host_ring.shrink(
+            step=step_idx_0based + 1,
+            opt_step=int(opt.steps),
+            reason=reason,
+            exclude_ids=exclude_ids,
+        )
+        host_rank = host_ring.rank
+        host_world = host_ring.world
+        if spmd_opt is not None:
+            spmd_opt.rescale_for_hosts(old_hw, host_world)
+        _next_ms = (step_idx_0based + 1) * int(a.serial_accum)
+        _total_ms = int(a.steps) * int(a.serial_accum)
+        shard_tracker.on_shrink(_next_ms, host_rank, host_world)
+        _pre_encoded_live[0] = None
+        _static_mb_handoff[0] = None
+        if spmd_prefetcher is not None:
+            spmd_prefetcher.clear()
+        if live_proc_pf is not None:
+            live_proc_pf.reconfigure(
+                host_rank, host_world, shard_tracker.shard_offset, shard_tracker.epoch_start_step,
+            )
+            for _s0 in range(_next_ms, min(_next_ms + live_proc_pf.prefetch_depth, _total_ms)):
+                live_proc_pf.submit(_s0)
+        if proc_pf is not None:
+            proc_pf.reconfigure(
+                host_rank, host_world, shard_tracker.shard_offset, shard_tracker.epoch_start_step,
+            )
+            for _s0 in range(_next_ms, min(_next_ms + proc_pf.prefetch_depth, _total_ms)):
+                proc_pf.submit(_s0)
+        force_post_shrink_consensus = True
+        ev["examples_this_step"] = compute_elastic_examples(world, a.micro_bs, a.serial_accum, host_world)
+        print(json.dumps(ev), flush=True)
+        if mlog is not None:
+            mlog.log_event(ev)
+        return ev
+
+    def _elastic_check_equal(payload: bytes, step_idx_0based: int) -> None:
+        from tt_bio.train.xhost import RingPeerError, _classify_peer_error
+
+        if host_ring is None or host_ring.world <= 1 or a.break_spmd_reduce:
+            return
+        try:
+            host_ring.check_equal(payload)
+        except RingPeerError as _pe:
+            if not _is_elastic_ring:
+                raise
+            _handle_elastic_shrink(step_idx_0based, _classify_peer_error(_pe))
+            if host_ring.world > 1:
+                host_ring.check_equal(payload)
+
     try:
         for step in range(start, a.steps):
             # Only drain at step == start (or when phase-timing); subsequent steps already
@@ -5235,22 +5419,16 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             else:
                                 dev_grads[kg] = gg
 
-                from tt_bio.train.xhost import sync_step_finite
-                _terms_d = extra.get("terms") or {}
-                _prl = extra.get("per_rank_losses") or ()
-                _local_loss_ok = (
-                    math.isfinite(float(loss))
-                    and all(v is None or math.isfinite(float(v)) for v in _terms_d.values())
-                    and all(v is not None and math.isfinite(float(v)) for v in _prl)
-                )
-                _ring_loss_ok = (
-                    True
-                    if a.grad_dump
-                    else sync_step_finite(_local_loss_ok, host_ring, break_reduce=a.break_spmd_reduce)
+                from tt_bio.train.xhost import (
+                    ElasticEvictedError,
+                    RingPeerError,
+                    _classify_peer_error,
+                    compute_elastic_examples,
+                    sync_step_commit,
+                    sync_step_finite_vec,
                 )
 
-                xhost_sync_s = 0.0
-                if not _ring_loss_ok:
+                def _discard_step_grads() -> None:
                     _fskip = set(free_skip) if free_skip else set()
                     for _gp in host_glue_params.values():
                         _gp.grad = None
@@ -5259,6 +5437,55 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             ttnn.deallocate(_g)
                     dev_grads.clear()
                     ttnn.synchronize_device(dev)
+
+                _terms_d = extra.get("terms") or {}
+                _prl = extra.get("per_rank_losses") or ()
+                _local_loss_ok = (
+                    math.isfinite(float(loss))
+                    and all(v is None or math.isfinite(float(v)) for v in _terms_d.values())
+                    and all(v is not None and math.isfinite(float(v)) for v in _prl)
+                )
+                try:
+                    if a.grad_dump:
+                        _ring_loss_ok, _nan_ranks = True, []
+                    else:
+                        _ring_loss_ok, _nan_ranks = sync_step_finite_vec(
+                            _local_loss_ok, host_ring, break_reduce=a.break_spmd_reduce,
+                        )
+                except RingPeerError as _pe:
+                    _discard_step_grads()
+                    del s, z, st
+                    if not _is_elastic_ring:
+                        raise
+                    _handle_elastic_shrink(step, _classify_peer_error(_pe))
+                    continue
+
+                if _is_elastic_ring and not a.grad_dump and not a.break_spmd_reduce:
+                    _culprit_id = host_ring.observe_nan_ranks(_nan_ranks)
+                    if _culprit_id is not None:
+                        _discard_step_grads()
+                        del s, z, st
+                        if _culprit_id == host_ring.self_id:
+                            _evict_msg = {
+                                "event": "elastic_evicted",
+                                "step": step + 1,
+                                "host_rank": host_ring.rank,
+                                "reason": "nan_culprit",
+                            }
+                            print(json.dumps(_evict_msg), flush=True)
+                            if mlog is not None:
+                                mlog.log_event(_evict_msg)
+                            raise ElasticEvictedError(
+                                f"rank {host_ring.rank} evicted after {host_ring.max_consecutive_nan_skips} "
+                                f"consecutive solo nan_local steps (step {step + 1})"
+                            )
+                        _handle_elastic_shrink(step, "nan_culprit", exclude_ids=(_culprit_id,))
+                        continue
+
+                xhost_sync_s = 0.0
+                _elastic_aborted = False
+                if not _ring_loss_ok:
+                    _discard_step_grads()
                     t2b = time.time()
                 elif spmd_opt is not None or host_ring is None or host_ring.world <= 1 or a.break_spmd_reduce:
                     # Upload only the tiny non-pair host-glue + cond.* grads (~1.87 M elems = 7.5 MB).
@@ -5289,112 +5516,125 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     ttnn.synchronize_device(dev)
                     t2b = time.time()
                     _xh_t0 = time.time()
-                    _hg_keys = sorted(host_glue_params)
-                    _hg_arrs = {}
-                    _hg_shapes = {}
-                    for _gn in _hg_keys:
-                        _gp = host_glue_params[_gn]
-                        _hg_shapes[_gn] = tuple(int(d) for d in opt.shapes[_gn])
-                        _hg_arrs[_gn] = (
-                            _gp.grad.detach().to(torch.float32).contiguous().numpy()
-                            if _gp.grad is not None else None
-                        )
-                        _gp.grad = None
-                    _dev_keys = sorted(nm for nm in opt.shapes if nm not in host_glue_params)
-                    if isinstance(host_ring, AsyncRingReducer):
-                        _pending_xh = []
-                        if _hg_keys:
-                            _hg_flat = _np.concatenate([
-                                _np.zeros(int(math.prod(_hg_shapes[_gn])), dtype=_np.float32)
-                                if _hg_arrs[_gn] is None else _hg_arrs[_gn].ravel()
-                                for _gn in _hg_keys
-                            ])
-                            host_ring.submit("xh_host_glue", _hg_flat)
-                        # Partition device trunk grads into 4 balanced buckets so D2H of bucket i+1
-                        # overlaps TCP ring reduction of bucket i.
-                        _dev_sizes = [int(math.prod(opt.shapes[_k])) for _k in _dev_keys]
-                        _n_bk = max(1, min(4, len(_dev_keys)))
-                        _target = max(1, (sum(_dev_sizes) + _n_bk - 1) // _n_bk)
-                        _bk_groups = []
-                        _cur_g, _cur_sz = [], 0
-                        for _k, _sz in zip(_dev_keys, _dev_sizes):
-                            if _cur_g and _cur_sz >= _target and len(_bk_groups) < _n_bk - 1:
+                    try:
+                        _hg_keys = sorted(host_glue_params)
+                        _hg_arrs = {}
+                        _hg_shapes = {}
+                        for _gn in _hg_keys:
+                            _gp = host_glue_params[_gn]
+                            _hg_shapes[_gn] = tuple(int(d) for d in opt.shapes[_gn])
+                            _hg_arrs[_gn] = (
+                                _gp.grad.detach().to(torch.float32).contiguous().numpy()
+                                if _gp.grad is not None else None
+                            )
+                            _gp.grad = None
+                        _dev_keys = sorted(nm for nm in opt.shapes if nm not in host_glue_params)
+                        if isinstance(host_ring, AsyncRingReducer):
+                            _pending_xh = []
+                            if _hg_keys:
+                                _hg_flat = _np.concatenate([
+                                    _np.zeros(int(math.prod(_hg_shapes[_gn])), dtype=_np.float32)
+                                    if _hg_arrs[_gn] is None else _hg_arrs[_gn].ravel()
+                                    for _gn in _hg_keys
+                                ])
+                                host_ring.submit("xh_host_glue", _hg_flat)
+                            # Partition device trunk grads into 4 balanced buckets so D2H of bucket i+1
+                            # overlaps TCP ring reduction of bucket i.
+                            _dev_sizes = [int(math.prod(opt.shapes[_k])) for _k in _dev_keys]
+                            _n_bk = max(1, min(4, len(_dev_keys)))
+                            _target = max(1, (sum(_dev_sizes) + _n_bk - 1) // _n_bk)
+                            _bk_groups = []
+                            _cur_g, _cur_sz = [], 0
+                            for _k, _sz in zip(_dev_keys, _dev_sizes):
+                                if _cur_g and _cur_sz >= _target and len(_bk_groups) < _n_bk - 1:
+                                    _bk_groups.append(_cur_g)
+                                    _cur_g, _cur_sz = [], 0
+                                _cur_g.append((_k, tuple(int(d) for d in opt.shapes[_k]), _sz))
+                                _cur_sz += _sz
+                            if _cur_g:
                                 _bk_groups.append(_cur_g)
-                                _cur_g, _cur_sz = [], 0
-                            _cur_g.append((_k, tuple(int(d) for d in opt.shapes[_k]), _sz))
-                            _cur_sz += _sz
-                        if _cur_g:
-                            _bk_groups.append(_cur_g)
-                        for _bi, _grp in enumerate(_bk_groups):
-                            _parts = []
-                            for _k, _shp, _sz in _grp:
-                                _g = dev_grads.get(_k)
-                                if _g is None:
-                                    _parts.append(_np.zeros(_sz, dtype=_np.float32))
+                            for _bi, _grp in enumerate(_bk_groups):
+                                _parts = []
+                                for _k, _shp, _sz in _grp:
+                                    _g = dev_grads.get(_k)
+                                    if _g is None:
+                                        _parts.append(_np.zeros(_sz, dtype=_np.float32))
+                                    else:
+                                        _parts.append(ttnn.to_torch(_g).detach().to(torch.float32).contiguous().numpy().ravel())
+                                _flat_i = _np.concatenate(_parts) if len(_parts) > 1 else _parts[0].copy()
+                                _bk_name = f"xh_dev_{_bi}"
+                                host_ring.submit(_bk_name, _flat_i)
+                                _pending_xh.append((_bk_name, _grp))
+                            if _hg_keys:
+                                _hg_out = host_ring.wait("xh_host_glue")
+                                _off = 0
+                                for _gn in _hg_keys:
+                                    _shp = _hg_shapes[_gn]
+                                    _sz = int(math.prod(_shp))
+                                    _sl = _hg_out[_off:_off + _sz].reshape(_shp).copy()
+                                    _off += _sz
+                                    if _np.any(_sl):
+                                        dev_grads[_gn] = ttnn.from_torch(
+                                            torch.from_numpy(_sl), dtype=ttnn.float32,
+                                            layout=ttnn.TILE_LAYOUT, device=dev,
+                                        )
+                            for _bk_name, _grp in _pending_xh:
+                                _flat_out = host_ring.wait(_bk_name)
+                                _off = 0
+                                for _k, _shp, _sz in _grp:
+                                    _sl = _flat_out[_off:_off + _sz].reshape(_shp).copy()
+                                    _off += _sz
+                                    _old = dev_grads.pop(_k, None)
+                                    if _old is not None:
+                                        try:
+                                            ttnn.deallocate(_old)
+                                        except Exception:
+                                            pass
+                                    if _np.any(_sl):
+                                        dev_grads[_k] = ttnn.from_torch(
+                                            torch.from_numpy(_sl), dtype=ttnn.float32,
+                                            layout=ttnn.TILE_LAYOUT, device=dev,
+                                        )
+                        else:
+                            _all_keys = sorted(opt.shapes)
+                            _all_shapes = {nm: tuple(int(d) for d in opt.shapes[nm]) for nm in _all_keys}
+                            _all_arrs = {}
+                            for _k in _all_keys:
+                                if _k in _hg_arrs:
+                                    _all_arrs[_k] = _hg_arrs[_k]
                                 else:
-                                    _parts.append(ttnn.to_torch(_g).detach().to(torch.float32).contiguous().numpy().ravel())
-                            _flat_i = _np.concatenate(_parts) if len(_parts) > 1 else _parts[0].copy()
-                            _bk_name = f"xh_dev_{_bi}"
-                            host_ring.submit(_bk_name, _flat_i)
-                            _pending_xh.append((_bk_name, _grp))
-                        if _hg_keys:
-                            _hg_out = host_ring.wait("xh_host_glue")
-                            _off = 0
-                            for _gn in _hg_keys:
-                                _shp = _hg_shapes[_gn]
-                                _sz = int(math.prod(_shp))
-                                _sl = _hg_out[_off:_off + _sz].reshape(_shp).copy()
-                                _off += _sz
-                                if _np.any(_sl):
-                                    dev_grads[_gn] = ttnn.from_torch(
-                                        torch.from_numpy(_sl), dtype=ttnn.float32,
-                                        layout=ttnn.TILE_LAYOUT, device=dev,
+                                    _g = dev_grads.get(_k)
+                                    _all_arrs[_k] = (
+                                        ttnn.to_torch(_g).detach().to(torch.float32).contiguous().numpy()
+                                        if _g is not None else None
                                     )
-                        for _bk_name, _grp in _pending_xh:
-                            _flat_out = host_ring.wait(_bk_name)
-                            _off = 0
-                            for _k, _shp, _sz in _grp:
-                                _sl = _flat_out[_off:_off + _sz].reshape(_shp).copy()
-                                _off += _sz
+                            _red = reduce_named_arrays(host_ring, _all_arrs, _all_shapes, keys=_all_keys, buckets=1)
+                            for _k in _all_keys:
                                 _old = dev_grads.pop(_k, None)
                                 if _old is not None:
                                     try:
                                         ttnn.deallocate(_old)
                                     except Exception:
                                         pass
-                                if _np.any(_sl):
+                                if _np.any(_red[_k]):
                                     dev_grads[_k] = ttnn.from_torch(
-                                        torch.from_numpy(_sl), dtype=ttnn.float32,
+                                        torch.from_numpy(_red[_k]), dtype=ttnn.float32,
                                         layout=ttnn.TILE_LAYOUT, device=dev,
                                     )
-                    else:
-                        _all_keys = sorted(opt.shapes)
-                        _all_shapes = {nm: tuple(int(d) for d in opt.shapes[nm]) for nm in _all_keys}
-                        _all_arrs = {}
-                        for _k in _all_keys:
-                            if _k in _hg_arrs:
-                                _all_arrs[_k] = _hg_arrs[_k]
-                            else:
-                                _g = dev_grads.get(_k)
-                                _all_arrs[_k] = (
-                                    ttnn.to_torch(_g).detach().to(torch.float32).contiguous().numpy()
-                                    if _g is not None else None
-                                )
-                        _red = reduce_named_arrays(host_ring, _all_arrs, _all_shapes, keys=_all_keys, buckets=1)
-                        for _k in _all_keys:
-                            _old = dev_grads.pop(_k, None)
-                            if _old is not None:
-                                try:
-                                    ttnn.deallocate(_old)
-                                except Exception:
-                                    pass
-                            if _np.any(_red[_k]):
-                                dev_grads[_k] = ttnn.from_torch(
-                                    torch.from_numpy(_red[_k]), dtype=ttnn.float32,
-                                    layout=ttnn.TILE_LAYOUT, device=dev,
-                                )
-                    ttnn.synchronize_device(dev)
-                    xhost_sync_s = round(time.time() - _xh_t0, 5)
+                        if not sync_step_commit(True, host_ring, break_reduce=a.break_spmd_reduce):
+                            _ring_loss_ok = False
+                            _discard_step_grads()
+                        ttnn.synchronize_device(dev)
+                        xhost_sync_s = round(time.time() - _xh_t0, 5)
+                    except RingPeerError as _pe:
+                        _discard_step_grads()
+                        del s, z, st
+                        if not _is_elastic_ring:
+                            raise
+                        _handle_elastic_shrink(step, _classify_peer_error(_pe))
+                        _elastic_aborted = True
+                if _elastic_aborted:
+                    continue
                 if a.grad_dump:
                     import numpy as _np
                     sm = clk[c0:] or clk[-1:]
@@ -5443,17 +5683,25 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         _fn_ov = _pre_encode_live_fn[0]
                         def _on_xh_idle(_ms=_next_mstep, _fn=_fn_ov):
                             _pre_encoded_live[0] = (_ms, _fn(_ms))
-                    opt_info = spmd_opt.step(
-                        dev_grads, free_grads=True,
-                        skip_reduce_for_broken_arm=a.break_spmd_reduce,
-                        profile_sync=a.phase_timing,
-                        in_place_masters=use_spmd_trace,
-                        free_skip=free_skip,
-                        tracer=spmd_tracer,
-                        host_ring=host_ring,
-                        ring_dtype=a.ring_dtype,
-                        on_xhost_idle=_on_xh_idle,
-                    )
+                    try:
+                        opt_info = spmd_opt.step(
+                            dev_grads, free_grads=True,
+                            skip_reduce_for_broken_arm=a.break_spmd_reduce,
+                            profile_sync=a.phase_timing,
+                            in_place_masters=use_spmd_trace,
+                            free_skip=free_skip,
+                            tracer=spmd_tracer,
+                            host_ring=host_ring,
+                            ring_dtype=a.ring_dtype,
+                            on_xhost_idle=_on_xh_idle,
+                        )
+                    except RingPeerError as _pe:
+                        _discard_step_grads()
+                        del s, z, st
+                        if not _is_elastic_ring:
+                            raise
+                        _handle_elastic_shrink(step, _classify_peer_error(_pe))
+                        continue
                     if "xhost_sync_s" in opt_info:
                         xhost_sync_s = float(opt_info["xhost_sync_s"])
                 else:
@@ -5468,15 +5716,22 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     ttnn.synchronize_device(dev)
                 t2c = time.time()
                 mark("rebuild")
+                _do_post_shrink_cons = bool(force_post_shrink_consensus and not _skipped_nan)
                 _want_cons_next = (
                     spmd_mesh_shape is not None
-                    and ((step + 1 == a.steps) or (a.consensus_every > 0 and (step + 1) % a.consensus_every == 0))
+                    and (
+                        _do_post_shrink_cons
+                        or (step + 1 == a.steps)
+                        or (a.consensus_every > 0 and (step + 1) % a.consensus_every == 0)
+                    )
                 )
                 _want_save_now = bool(
                     (a.save_at and step + 1 == a.save_at)
                     or _checkpoint_due(step + 1, a.steps, a.save_every, a.save_at)[0]
                 )
-                _need_end_sync = bool(a.phase_timing or _want_cons_next or _want_save_now or (step + 1 == a.steps))
+                _need_end_sync = bool(
+                    a.phase_timing or _want_cons_next or _do_post_shrink_cons or _want_save_now or (step + 1 == a.steps)
+                )
                 if not _skipped_nan:
                     if spmd_tracer is not None:
                         # Enqueue non-blocking D2H of tiny host-glue embeddings + MeshEvent BEFORE
@@ -5489,7 +5744,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         dfolds.refold(opt.master, on_refold=refold_hook)
                 if _need_end_sync or spmd_tracer is None or _skipped_nan:
                     ttnn.synchronize_device(dev)
-                    if _want_save_now or cond_reg is not None or (step + 1 == a.steps):
+                    if _want_save_now or cond_reg is not None or _do_post_shrink_cons or (step + 1 == a.steps):
                         _finish_host_glue_sync()
                 t3 = time.time()
                 del s, z, st
@@ -5497,11 +5752,16 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 mark("digest")
                 want_cons = (
                     spmd_mesh_shape is not None
-                    and ((step + 1 == a.steps) or (a.consensus_every > 0 and (step + 1) % a.consensus_every == 0))
+                    and (
+                        _do_post_shrink_cons
+                        or (step + 1 == a.steps)
+                        or (a.consensus_every > 0 and (step + 1) % a.consensus_every == 0)
+                    )
                 )
                 cons_ok = None
                 cons_n = 0
                 cons_err = ""
+                opt_dig = None
                 if want_cons:
                     from tt_bio.train.spmd_rfd4 import master_consensus_digest
                     try:
@@ -5512,7 +5772,8 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                         cons_err = str(exc)
                         md = "DIVERGED"
                 elif (
-                    step + 1 == a.steps
+                    _do_post_shrink_cons
+                    or step + 1 == a.steps
                     or (host_ring is not None and (
                         (a.save_at and step + 1 == a.save_at)
                         or _checkpoint_due(step + 1, a.steps, a.save_every, a.save_at)[0]
@@ -5521,6 +5782,14 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     md = (spmd_opt.master_digest() if spmd_opt is not None else opt.master_digest())
                 else:
                     md = "resident"
+                if _do_post_shrink_cons:
+                    if spmd_opt is not None:
+                        opt_dig = spmd_opt.optimizer_consensus_digest()
+                    else:
+                        opt_dig = opt.master_digest()
+                    if host_ring is not None and md not in ("resident", "DIVERGED"):
+                        _elastic_check_equal(bytes.fromhex(md) + bytes.fromhex(opt_dig), step)
+                    force_post_shrink_consensus = False
                 sm = clk[c0:] or clk[-1:]
                 gnorm = math.hypot(opt.last_grad_norm, getattr(opt, "last_grad_norm_muon", 0.0))
                 n_elems = int(sum(int(math.prod(shp)) for shp in opt.shapes.values()))
@@ -5561,6 +5830,19 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 if _skipped_nan:
                     spmd_fields["skipped_nan"] = True
                     spmd_fields["nan_local"] = not _local_loss_ok
+                if _do_post_shrink_cons:
+                    spmd_fields["post_shrink_consensus_ok"] = bool(cons_ok is not False)
+                    if opt_dig is not None:
+                        spmd_fields["optimizer_digest"] = opt_dig
+                _examples_step = 0 if _skipped_nan else compute_elastic_examples(
+                    world, a.micro_bs, a.serial_accum, host_world,
+                )
+                cumulative_examples += _examples_step
+                spmd_fields["examples_this_step"] = int(_examples_step)
+                spmd_fields["cumulative_examples"] = int(cumulative_examples)
+                spmd_fields["global_examples_per_s"] = round(
+                    float(_examples_step) / max(float(t3 - t0), 1e-9), 3,
+                )
                 if cond_reg is not None:
                     _cd = hashlib.sha256(b"".join(
                         p.detach().cpu().float().numpy().tobytes()
@@ -5568,7 +5850,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     )).hexdigest()[:16]
                     spmd_fields["cond_digest"] = _cd
                     if host_ring is not None and not a.break_spmd_reduce:
-                        host_ring.check_equal(bytes.fromhex(_cd))
+                        _elastic_check_equal(bytes.fromhex(_cd), step)
                 if host_ring is not None:
                     spmd_fields["host_rank"] = host_ring.rank
                     spmd_fields["host_world"] = host_ring.world
@@ -5577,7 +5859,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     if "xhost_phase" in opt_info:
                         spmd_fields["xhost_phase"] = opt_info["xhost_phase"]
                     if md not in ("resident", "DIVERGED"):
-                        host_ring.check_equal(bytes.fromhex(md))
+                        _elastic_check_equal(bytes.fromhex(md), step)
                 row = dict(step=step + 1, rank=rank, world=world, resident=True, ns_mode=a.ns_mode,
                            loss=loss, lr=opt_info["lr"], grad_norm=gnorm,
                            ema_n_averaged=(opt.ema.n_averaged if getattr(opt, "ema", None) is not None else None),
@@ -5701,7 +5983,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 if host_ring is None or host_ring.rank == 0:
                     print(json.dumps(dict(saved=str(ck.save(step + 1, ckpt_opt, metrics={"loss": loss}, force=True)))), flush=True)
                 if host_ring is not None and md not in ("resident", "DIVERGED"):
-                    host_ring.check_equal(bytes.fromhex(md))
+                    _elastic_check_equal(bytes.fromhex(md), step)
             if a.pin_spike:
                 ref = sorted(seen[-100:])[len(seen[-100:]) // 2] if len(seen) >= 20 else None
                 if ref is not None and loss > a.pin_spike * ref:
@@ -5715,7 +5997,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     print(json.dumps(dict(saved=str(ck.save(step + 1, ckpt_opt, metrics=None if a.keep else {"loss": loss},
                                                             force=force_save)))), flush=True)
                 if host_ring is not None and md not in ("resident", "DIVERGED"):
-                    host_ring.check_equal(bytes.fromhex(md))
+                    _elastic_check_equal(bytes.fromhex(md), step)
             if clog is not None:
                 clog.record(step, loss, terms=extra.get("terms"), n_recycle=cur["depth"],
                             seconds=round(t3 - t0, 2), dead=len(dead), example=cur["name"],

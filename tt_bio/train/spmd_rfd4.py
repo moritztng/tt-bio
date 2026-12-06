@@ -3076,6 +3076,7 @@ class SPMDZero1Step:
         skip = set(free_skip) if free_skip is not None else ()
 
         if not self.use_zero1_muon:
+            from .xhost import RingPeerError, sync_step_commit
             sync_s = 0.0
             xhost_sync_s = 0.0
             use_xh = host_ring is not None and host_ring.world > 1 and not skip_reduce_for_broken_arm
@@ -3096,6 +3097,8 @@ class SPMDZero1Step:
                         _xh0 = _time.time()
                         all_keys = sorted(self.base_opt.shapes)
                         out = self._xhost_reduce_replicated(out, all_keys, host_ring, orig_grads=g)
+                        # Two-phase commit across active hosts BEFORE base_opt.step mutates state.
+                        sync_step_commit(True, host_ring, break_reduce=False)
                         ttnn.synchronize_device(self.device)
                         xhost_sync_s += _time.time() - _xh0
                     return out
@@ -3106,7 +3109,14 @@ class SPMDZero1Step:
                 step_kw["in_place_masters"] = True
             if skip:
                 step_kw["free_skip"] = skip
-            info = self.base_opt.step(dev_grads, **step_kw)
+            try:
+                info = self.base_opt.step(dev_grads, **step_kw)
+            except RingPeerError:
+                if free_grads:
+                    for nm, g in dev_grads.items():
+                        if g is not None and g.is_allocated() and nm not in skip:
+                            ttnn.deallocate(g)
+                raise
             if profile_sync:
                 info["sync_s"] = round(sync_s, 5)
             if use_xh:
@@ -3137,6 +3147,35 @@ class SPMDZero1Step:
             ttnn.synchronize_device(self.device)
             _ts0 = _time.time()
         prepacked_rem = None
+        grad_shards = {}
+        rem_grads = {}
+        packed_rem_muon = []
+        packed_adam = []
+
+        def _cleanup_step_temps() -> None:
+            keep_sh = {id(t) for t in getattr(self, "_sh_grad_bufs", {}).values()}
+            for g_sh in grad_shards.values():
+                if g_sh is not None and id(g_sh) not in keep_sh and g_sh.is_allocated():
+                    ttnn.deallocate(g_sh)
+            keep_packed = {id(t) for t in getattr(self, "_gnorm_pack_bufs", {}).values()} | {
+                id(t) for t in getattr(self, "_rem_grad_bufs", {}).values()
+            }
+            for _bk, g_b, _flags in packed_rem_muon:
+                if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
+                    ttnn.deallocate(g_b)
+            for _bk, g_b, _flags in packed_adam:
+                if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
+                    ttnn.deallocate(g_b)
+            if not skip_reduce_for_broken_arm:
+                for nm, g in rem_grads.items():
+                    if g is not None and g is not dev_grads.get(nm):
+                        _safe_dealloc(g)
+            if free_grads:
+                for nm, g in dev_grads.items():
+                    if g is not None and g.is_allocated() and nm not in skip:
+                        ttnn.deallocate(g)
+
+        from .xhost import RingPeerError, sync_step_commit
         if skip_reduce_for_broken_arm:
             # Deliberate broken arm for G5 verification: drop cross-rank reduction on sharded Muon.
             grad_shards = {}
@@ -3239,37 +3278,95 @@ class SPMDZero1Step:
                 _ccl_rem_s = _t_rem_ccl1 - _t_rem_ccl0
                 _d2h_rem_s = 0.0
 
-                # Drain rem_in DMA before enqueueing chunk[0] so rem_in enters 100GbE immediately,
-                # overlapping rem_in TCP with Device chunk[0].
-                if _rem_single_prep is not None:
-                    _rem_single_state = self._reduce_remaining_single_buffer_xhost_submit(
-                        _rem_single_prep, host_ring,
-                    )
-                    _d2h_rem_s = _rem_single_state["d2h_s"]
+                _cur_rm = None
+                try:
+                    # Drain rem_in DMA before enqueueing chunk[0] so rem_in enters 100GbE immediately,
+                    # overlapping rem_in TCP with Device chunk[0].
+                    if _rem_single_prep is not None:
+                        _rem_single_state = self._reduce_remaining_single_buffer_xhost_submit(
+                            _rem_single_prep, host_ring,
+                        )
+                        _d2h_rem_s = _rem_single_state["d2h_s"]
 
-                _cur_rm = _enqueue_wg(_xh_items[0]) if _xh_items else None
-                _fast_wg_ok = (not _xh_items) or (_cur_rm is not None)
-                if not _fast_wg_ok and _use_uch:
-                    _use_uch = False
-                    _xh_items = xh_wgs
                     _cur_rm = _enqueue_wg(_xh_items[0]) if _xh_items else None
                     _fast_wg_ok = (not _xh_items) or (_cur_rm is not None)
+                    if not _fast_wg_ok and _use_uch:
+                        _use_uch = False
+                        _xh_items = xh_wgs
+                        _cur_rm = _enqueue_wg(_xh_items[0]) if _xh_items else None
+                        _fast_wg_ok = (not _xh_items) or (_cur_rm is not None)
 
-                if _fast_wg_ok:
-                    from .mesh_dp import wrap_host_sharded_rm as _wrap_host_sharded_rm
-                    for _wi, _wg in enumerate(_xh_items):
-                        _bkey = ("uch" if _use_uch else "wg", _wi, as_bf16)
-                        _ht = self._xh_wg_ht.get(_bkey)
-                        _t_cached = self._xh_wg_bufs.get(_bkey)
-                        if _ht is not None and _t_cached is not None:
+                    if _fast_wg_ok:
+                        from .mesh_dp import wrap_host_sharded_rm as _wrap_host_sharded_rm
+                        for _wi, _wg in enumerate(_xh_items):
+                            _bkey = ("uch" if _use_uch else "wg", _wi, as_bf16)
+                            _ht = self._xh_wg_ht.get(_bkey)
+                            _t_cached = self._xh_wg_bufs.get(_bkey)
+                            if _ht is not None and _t_cached is not None:
+                                _td0 = _time.perf_counter()
+                                try:
+                                    ttnn.copy_device_to_host_tensor(_cur_rm, _ht)
+                                finally:
+                                    ttnn.deallocate(_cur_rm)
+                                _cur_rm = None
+                                _t_cpu = _t_cached
+                                _d2h_muon_s += _time.perf_counter() - _td0
+                                _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
+                                if isinstance(host_ring, AsyncRingReducer):
+                                    if as_bf16:
+                                        host_ring.submit_bf16(f"spmd_wg:{_wi}", _t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                                    else:
+                                        host_ring.submit(f"spmd_wg:{_wi}", _t_cpu.numpy(), in_place=True)
+                                else:
+                                    if as_bf16:
+                                        host_ring.allreduce_sum_bf16(_t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                                    else:
+                                        host_ring.allreduce_sum(_t_cpu.numpy(), in_place=True)
+                                _wg_pending.append((_wg, _t_cpu))
+                                _nxt_rm = _enqueue_wg(_xh_items[_wi + 1]) if (_wi + 1) < len(_xh_items) else None
+                                if (_wi + 1) < len(_xh_items) and _nxt_rm is None:
+                                    _fast_wg_ok = False
+                                    _use_uch = False
+                                    for _pwi in range(len(_wg_pending)):
+                                        if isinstance(host_ring, AsyncRingReducer):
+                                            host_ring.wait(f"spmd_wg:{_pwi}")
+                                    _wg_pending.clear()
+                                    break
+                                _cur_rm = _nxt_rm
+                                continue
+
                             _td0 = _time.perf_counter()
                             try:
-                                ttnn.copy_device_to_host_tensor(_cur_rm, _ht)
+                                _host_t = _cur_rm.cpu() if hasattr(_cur_rm, "cpu") else _cur_rm
                             finally:
                                 ttnn.deallocate(_cur_rm)
                             _cur_rm = None
-                            _t_cpu = _t_cached
-                            _d2h_muon_s += _time.perf_counter() - _td0
+                            _td1 = _time.perf_counter()
+                            _nxt_rm = _enqueue_wg(_xh_items[_wi + 1]) if (_wi + 1) < len(_xh_items) else None
+                            if (_wi + 1) < len(_xh_items) and _nxt_rm is None:
+                                # Rare fallback mid-loop: drain current and drop to sharder for remaining.
+                                _fast_wg_ok = False
+                                _use_uch = False
+                                for _pwi in range(len(_wg_pending)):
+                                    if isinstance(host_ring, AsyncRingReducer):
+                                        host_ring.wait(f"spmd_wg:{_pwi}")
+                                _wg_pending.clear()
+                                break
+                            _td2 = _time.perf_counter()
+                            _wg_alloc = (
+                                (lambda shp, dt, _k=_bkey: host_ring.alloc_shared_tensor(_k, shp, dt))
+                                if hasattr(host_ring, "alloc_shared_tensor") else None
+                            )
+                            _t_cpu = copy_host_sharded_rm(
+                                _host_t, self.device, as_bf16=as_bf16,
+                                out_buf=self._xh_wg_bufs.get(_bkey),
+                                alloc_buf=_wg_alloc,
+                            )
+                            self._xh_wg_bufs[_bkey] = _t_cpu
+                            _wrapped_ht = _wrap_host_sharded_rm(_t_cpu, self.device, as_bf16=as_bf16)
+                            if _wrapped_ht is not None:
+                                self._xh_wg_ht[_bkey] = _wrapped_ht
+                            _d2h_muon_s += (_td1 - _td0) + (_time.perf_counter() - _td2)
                             _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
                             if isinstance(host_ring, AsyncRingReducer):
                                 if as_bf16:
@@ -3282,168 +3379,118 @@ class SPMDZero1Step:
                                 else:
                                     host_ring.allreduce_sum(_t_cpu.numpy(), in_place=True)
                             _wg_pending.append((_wg, _t_cpu))
-                            _nxt_rm = _enqueue_wg(_xh_items[_wi + 1]) if (_wi + 1) < len(_xh_items) else None
-                            if (_wi + 1) < len(_xh_items) and _nxt_rm is None:
-                                _fast_wg_ok = False
-                                _use_uch = False
-                                for _pwi in range(len(_wg_pending)):
-                                    if isinstance(host_ring, AsyncRingReducer):
-                                        host_ring.wait(f"spmd_wg:{_pwi}")
-                                _wg_pending.clear()
-                                break
                             _cur_rm = _nxt_rm
-                            continue
 
+                    if not _fast_wg_ok:
+                        wg_rs = self._reduce_scatter_width_groups_fast(dev_grads, dis)
+                        ttnn.synchronize_device(self.device)
                         _td0 = _time.perf_counter()
-                        try:
-                            _host_t = _cur_rm.cpu() if hasattr(_cur_rm, "cpu") else _cur_rm
-                        finally:
-                            ttnn.deallocate(_cur_rm)
-                        _cur_rm = None
-                        _td1 = _time.perf_counter()
-                        _nxt_rm = _enqueue_wg(_xh_items[_wi + 1]) if (_wi + 1) < len(_xh_items) else None
-                        if (_wi + 1) < len(_xh_items) and _nxt_rm is None:
-                            # Rare fallback mid-loop: drain current and drop to sharder for remaining.
-                            _fast_wg_ok = False
-                            _use_uch = False
-                            for _pwi in range(len(_wg_pending)):
-                                if isinstance(host_ring, AsyncRingReducer):
-                                    host_ring.wait(f"spmd_wg:{_pwi}")
-                            _wg_pending.clear()
-                            break
-                        _td2 = _time.perf_counter()
-                        _wg_alloc = (
-                            (lambda shp, dt, _k=_bkey: host_ring.alloc_shared_tensor(_k, shp, dt))
-                            if hasattr(host_ring, "alloc_shared_tensor") else None
-                        )
-                        _t_cpu = copy_host_sharded_rm(
-                            _host_t, self.device, as_bf16=as_bf16,
-                            out_buf=self._xh_wg_bufs.get(_bkey),
-                            alloc_buf=_wg_alloc,
-                        )
-                        self._xh_wg_bufs[_bkey] = _t_cpu
-                        _wrapped_ht = _wrap_host_sharded_rm(_t_cpu, self.device, as_bf16=as_bf16)
-                        if _wrapped_ht is not None:
-                            self._xh_wg_ht[_bkey] = _wrapped_ht
-                        _d2h_muon_s += (_td1 - _td0) + (_time.perf_counter() - _td2)
-                        _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
-                        if isinstance(host_ring, AsyncRingReducer):
-                            if as_bf16:
-                                host_ring.submit_bf16(f"spmd_wg:{_wi}", _t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                        for _wi, (_wg, _rs) in enumerate(wg_rs):
+                            _bkey = ("fb", _wi, as_bf16)
+                            _t_cpu = read_sharded_rm(
+                                _rs, self.device, as_bf16=as_bf16, out_buf=self._xh_wg_bufs.get(_bkey),
+                            )
+                            self._xh_wg_bufs[_bkey] = _t_cpu
+                            ttnn.deallocate(_rs)
+                            _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
+                            if isinstance(host_ring, AsyncRingReducer):
+                                if as_bf16:
+                                    host_ring.submit_bf16(f"spmd_wg:{_wi}", _t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                                else:
+                                    host_ring.submit(f"spmd_wg:{_wi}", _t_cpu.numpy(), in_place=True)
                             else:
-                                host_ring.submit(f"spmd_wg:{_wi}", _t_cpu.numpy(), in_place=True)
-                        else:
-                            if as_bf16:
-                                host_ring.allreduce_sum_bf16(_t_cpu.view(_torch.uint16).numpy(), in_place=True)
-                            else:
-                                host_ring.allreduce_sum(_t_cpu.numpy(), in_place=True)
-                        _wg_pending.append((_wg, _t_cpu))
-                        _cur_rm = _nxt_rm
+                                if as_bf16:
+                                    host_ring.allreduce_sum_bf16(_t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                                else:
+                                    host_ring.allreduce_sum(_t_cpu.numpy(), in_place=True)
+                            _wg_pending.append((_wg, _t_cpu))
+                        _d2h_muon_s = _time.perf_counter() - _td0
 
-                if not _fast_wg_ok:
-                    wg_rs = self._reduce_scatter_width_groups_fast(dev_grads, dis)
-                    ttnn.synchronize_device(self.device)
-                    _td0 = _time.perf_counter()
-                    for _wi, (_wg, _rs) in enumerate(wg_rs):
-                        _bkey = ("fb", _wi, as_bf16)
-                        _t_cpu = read_sharded_rm(
-                            _rs, self.device, as_bf16=as_bf16, out_buf=self._xh_wg_bufs.get(_bkey),
+                    if _rem_single_state is None:
+                        _tr0 = _time.perf_counter()
+                        _rem_all_shapes = {
+                            nm: tuple(int(d) for d in opt.shapes[nm])
+                            for nm in opt.shapes
+                            if nm not in sh_names
+                        }
+                        _rem_state = self.reducer.reduce_packed_xhost_start(
+                            rem_in, host_ring, all_shapes=_rem_all_shapes, device=self.device,
                         )
-                        self._xh_wg_bufs[_bkey] = _t_cpu
-                        ttnn.deallocate(_rs)
-                        _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
-                        if isinstance(host_ring, AsyncRingReducer):
-                            if as_bf16:
-                                host_ring.submit_bf16(f"spmd_wg:{_wi}", _t_cpu.view(_torch.uint16).numpy(), in_place=True)
-                            else:
-                                host_ring.submit(f"spmd_wg:{_wi}", _t_cpu.numpy(), in_place=True)
-                        else:
-                            if as_bf16:
-                                host_ring.allreduce_sum_bf16(_t_cpu.view(_torch.uint16).numpy(), in_place=True)
-                            else:
-                                host_ring.allreduce_sum(_t_cpu.numpy(), in_place=True)
-                        _wg_pending.append((_wg, _t_cpu))
-                    _d2h_muon_s = _time.perf_counter() - _td0
+                        _ccl_rem_s = (_time.perf_counter() - _tr0) - _rem_state["d2h_s"]
+                        _d2h_rem_s = _rem_state["d2h_s"]
 
-                if _rem_single_state is None:
-                    _tr0 = _time.perf_counter()
-                    _rem_all_shapes = {
-                        nm: tuple(int(d) for d in opt.shapes[nm])
-                        for nm in opt.shapes
-                        if nm not in sh_names
-                    }
-                    _rem_state = self.reducer.reduce_packed_xhost_start(
-                        rem_in, host_ring, all_shapes=_rem_all_shapes, device=self.device,
-                    )
-                    _ccl_rem_s = (_time.perf_counter() - _tr0) - _rem_state["d2h_s"]
-                    _d2h_rem_s = _rem_state["d2h_s"]
-
-                # Finish remaining-grads BEFORE idle callback & Muon waits: spmd_rem_{nr,rep}
-                # were submitted first and are already complete on TCP while spmd_wg:* are still
-                # in flight over 100GbE, so rem H2D + AG_2D + scatter_unpack queue non-blocking
-                # on CQ 0 before on_xhost_idle() runs frozen DeviceAE(step+1).
-                if _rem_single_state is not None:
-                    prepacked_rem, _wait_rem_s, _h2d_rem_s = self._reduce_remaining_single_buffer_xhost_finish(
-                        _rem_single_state, host_ring,
-                    )
-                    rem_grads = {}
-                    _rem_bytes = int(_rem_single_state["n_bytes"])
-                    _n_rem_packed = (1 if _rem_single_state["nr_sz"] > 0 else 0) + (
-                        1 if _rem_single_state["rep_sz"] > 0 else 0
-                    )
-                else:
-                    rem_grads, _wait_rem_s, _h2d_rem_s = self.reducer.reduce_packed_xhost_finish(
-                        _rem_state, host_ring, self.device,
-                    )
-                    _rem_bytes = int(_rem_state["n_bytes"])
-                    _n_rem_packed = int(_rem_state["n_packed"])
-
-                # Run optional idle-device callback (e.g. frozen DeviceAE encode for step t+1)
-                # while spmd_wg:* chunks are still reducing over 100GbE in SubprocessRingReducer.
-                _idle_cb_s = 0.0
-                if on_xhost_idle is not None and _wg_pending and isinstance(host_ring, AsyncRingReducer):
-                    _tidle0 = _time.perf_counter()
-                    on_xhost_idle()
-                    _idle_cb_s = _time.perf_counter() - _tidle0
-
-                # Pipeline TCP wait -> H2D -> AG_axis1 per sub-group so H2D + AG_axis1 of group i
-                # overlaps TCP transfer of groups i+1..K-1.
-                _wait_sh_s = 0.0
-                _h2d_sh_s = 0.0
-                _ag1_sh_s = 0.0
-                grad_shards = {}
-                for _wi, (_wg, _t_cpu) in enumerate(_wg_pending):
-                    _tw0 = _time.perf_counter()
-                    if isinstance(host_ring, AsyncRingReducer):
-                        host_ring.wait(f"spmd_wg:{_wi}")
-                    _tw1 = _time.perf_counter()
-                    _bkey_h2d = ("uch" if _use_uch else "wg", _wi, as_bf16)
-                    _ht_h2d = self._xh_wg_ht.get(_bkey_h2d)
-                    if _ht_h2d is not None and _t_cpu is self._xh_wg_bufs.get(_bkey_h2d):
-                        _rm_dev = _ht_h2d.to(self.device)
-                        _rs_dev = ttnn.to_layout(_rm_dev, ttnn.TILE_LAYOUT)
-                        if _rs_dev is not _rm_dev:
-                            ttnn.deallocate(_rm_dev)
-                    else:
-                        _rs_dev = put_sharded(
-                            _t_cpu, self.device,
-                            dtype=(ttnn.bfloat16 if as_bf16 else ttnn.float32),
+                    # Finish remaining-grads BEFORE idle callback & Muon waits: spmd_rem_{nr,rep}
+                    # were submitted first and are already complete on TCP while spmd_wg:* are still
+                    # in flight over 100GbE, so rem H2D + AG_2D + scatter_unpack queue non-blocking
+                    # on CQ 0 before on_xhost_idle() runs frozen DeviceAE(step+1).
+                    if _rem_single_state is not None:
+                        prepacked_rem, _wait_rem_s, _h2d_rem_s = self._reduce_remaining_single_buffer_xhost_finish(
+                            _rem_single_state, host_ring,
                         )
-                    if as_bf16:
-                        _rs_f32 = ttnn.typecast(_rs_dev, ttnn.float32)
-                        ttnn.deallocate(_rs_dev)
-                        _rs_dev = _rs_f32
-                    _tw2 = _time.perf_counter()
-                    if _use_uch:
-                        self._finish_unified_chunk_xhost(
-                            _wg, _rs_dev, scale=self.muon_sharder.scale,
+                        packed_rem_muon, packed_adam = prepacked_rem
+                        rem_grads = {}
+                        _rem_bytes = int(_rem_single_state["n_bytes"])
+                        _n_rem_packed = (1 if _rem_single_state["nr_sz"] > 0 else 0) + (
+                            1 if _rem_single_state["rep_sz"] > 0 else 0
                         )
                     else:
-                        grad_shards.update(self._finish_width_groups_fast([(_wg, _rs_dev)]))
-                    _tw3 = _time.perf_counter()
-                    _wait_sh_s += _tw1 - _tw0
-                    _h2d_sh_s += _tw2 - _tw1
-                    _ag1_sh_s += _tw3 - _tw2
+                        rem_grads, _wait_rem_s, _h2d_rem_s = self.reducer.reduce_packed_xhost_finish(
+                            _rem_state, host_ring, self.device,
+                        )
+                        _rem_bytes = int(_rem_state["n_bytes"])
+                        _n_rem_packed = int(_rem_state["n_packed"])
+
+                    # Run optional idle-device callback (e.g. frozen DeviceAE encode for step t+1)
+                    # while spmd_wg:* chunks are still reducing over 100GbE in SubprocessRingReducer.
+                    _idle_cb_s = 0.0
+                    if on_xhost_idle is not None and _wg_pending and isinstance(host_ring, AsyncRingReducer):
+                        _tidle0 = _time.perf_counter()
+                        on_xhost_idle()
+                        _idle_cb_s = _time.perf_counter() - _tidle0
+
+                    # Pipeline TCP wait -> H2D -> AG_axis1 per sub-group so H2D + AG_axis1 of group i
+                    # overlaps TCP transfer of groups i+1..K-1.
+                    _wait_sh_s = 0.0
+                    _h2d_sh_s = 0.0
+                    _ag1_sh_s = 0.0
+                    grad_shards = {}
+                    for _wi, (_wg, _t_cpu) in enumerate(_wg_pending):
+                        _tw0 = _time.perf_counter()
+                        if isinstance(host_ring, AsyncRingReducer):
+                            host_ring.wait(f"spmd_wg:{_wi}")
+                        _tw1 = _time.perf_counter()
+                        _bkey_h2d = ("uch" if _use_uch else "wg", _wi, as_bf16)
+                        _ht_h2d = self._xh_wg_ht.get(_bkey_h2d)
+                        if _ht_h2d is not None and _t_cpu is self._xh_wg_bufs.get(_bkey_h2d):
+                            _rm_dev = _ht_h2d.to(self.device)
+                            _rs_dev = ttnn.to_layout(_rm_dev, ttnn.TILE_LAYOUT)
+                            if _rs_dev is not _rm_dev:
+                                ttnn.deallocate(_rm_dev)
+                        else:
+                            _rs_dev = put_sharded(
+                                _t_cpu, self.device,
+                                dtype=(ttnn.bfloat16 if as_bf16 else ttnn.float32),
+                            )
+                        if as_bf16:
+                            _rs_f32 = ttnn.typecast(_rs_dev, ttnn.float32)
+                            ttnn.deallocate(_rs_dev)
+                            _rs_dev = _rs_f32
+                        _tw2 = _time.perf_counter()
+                        if _use_uch:
+                            self._finish_unified_chunk_xhost(
+                                _wg, _rs_dev, scale=self.muon_sharder.scale,
+                            )
+                        else:
+                            grad_shards.update(self._finish_width_groups_fast([(_wg, _rs_dev)]))
+                        _tw3 = _time.perf_counter()
+                        _wait_sh_s += _tw1 - _tw0
+                        _h2d_sh_s += _tw2 - _tw1
+                        _ag1_sh_s += _tw3 - _tw2
+                except RingPeerError:
+                    if _cur_rm is not None and getattr(_cur_rm, "is_allocated", lambda: False)():
+                        ttnn.deallocate(_cur_rm)
+                    _cleanup_step_temps()
+                    raise
 
                 if _use_uch and _uch_meta is not None:
                     grad_shards = {
@@ -3813,27 +3860,21 @@ class SPMDZero1Step:
         opt.last_dead_grads = frozenset(dead)
 
         if skip_nonfinite and not (math.isfinite(muon_gnorm) and math.isfinite(adam_gnorm)):
-            keep_sh = {id(t) for t in self._sh_grad_bufs.values()}
-            for g_sh in grad_shards.values():
-                if g_sh is not None and id(g_sh) not in keep_sh and g_sh.is_allocated():
-                    ttnn.deallocate(g_sh)
-            keep_packed = {id(t) for t in self._gnorm_pack_bufs.values()} | {
-                id(t) for t in self._rem_grad_bufs.values()
-            }
-            for _bk, g_b, _flags in packed_rem_muon:
-                if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
-                    ttnn.deallocate(g_b)
-            for _bk, g_b, _flags in packed_adam:
-                if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
-                    ttnn.deallocate(g_b)
-            if not skip_reduce_for_broken_arm:
-                for nm, g in rem_grads.items():
-                    if g is not None and g is not dev_grads.get(nm):
-                        _safe_dealloc(g)
-            if free_grads:
-                for nm, g in dev_grads.items():
-                    if g is not None and g.is_allocated() and nm not in skip:
-                        ttnn.deallocate(g)
+            _local_commit_ok = False
+        else:
+            _local_commit_ok = True
+
+        # Two-phase commit across all active hosts BEFORE mutating weights, moments, or EMA.
+        try:
+            _step_commit_ok = sync_step_commit(
+                _local_commit_ok, host_ring, break_reduce=skip_reduce_for_broken_arm,
+            )
+        except RingPeerError:
+            _cleanup_step_temps()
+            raise
+
+        if not _step_commit_ok:
+            _cleanup_step_temps()
             out = {
                 "step": opt.steps,
                 "lr": lr_now,
@@ -4144,6 +4185,32 @@ class SPMDZero1Step:
             out.update(self.muon_sharder.gather_host_shards(self.sh_master))
         return out
 
+    def set_grad_scale(self, new_scale: float) -> None:
+        """Atomically update the gradient reduction scale on both Muon sharder and CCL reducer."""
+        sc = float(new_scale)
+        if sc <= 0.0 or not math.isfinite(sc):
+            raise ValueError(f"grad scale must be finite and > 0, got {new_scale!r}")
+        if self.muon_sharder is not None:
+            self.muon_sharder.scale = sc
+        if getattr(self, "reducer", None) is not None:
+            self.reducer.scale = sc
+
+    def rescale_for_hosts(self, old_hosts: int, new_hosts: int) -> None:
+        """Atomically rescale reduction divisor when active host count shrinks ``old_hosts -> new_hosts``.
+
+        Preserves ``scale == 1.0`` when the caller applies ``1 / global_bs`` at loss-seed time
+        (avoiding double scaling) while atomically updating non-unit divisors by ``old_hosts / new_hosts``.
+        """
+        oh = max(1, int(old_hosts))
+        nh = max(1, int(new_hosts))
+        if oh == nh:
+            return
+        factor = float(oh) / float(nh)
+        if self.muon_sharder is not None and float(self.muon_sharder.scale) != 1.0:
+            self.muon_sharder.scale = float(self.muon_sharder.scale) * factor
+        if getattr(self, "reducer", None) is not None and float(self.reducer.scale) != 1.0:
+            self.reducer.scale = float(self.reducer.scale) * factor
+
     def master_digest(self) -> str:
         """SHA-256 prefix over sorted fp32 master bytes across all parameters."""
         import hashlib
@@ -4152,6 +4219,24 @@ class SPMDZero1Step:
         h = hashlib.sha256()
         for k in sorted(hm):
             h.update(hm[k].tobytes())
+        return h.hexdigest()[:16]
+
+    def optimizer_consensus_digest(self) -> str:
+        """SHA-256 prefix over optimizer step counters, moments, and EMA shadow across all params."""
+        import hashlib
+        import struct as _struct
+
+        h = hashlib.sha256()
+        opt = self.base_opt
+        ema_n = int(opt.ema.n_averaged) if getattr(opt, "ema", None) is not None else -1
+        h.update(_struct.pack("!qddq", int(opt.steps), float(opt.beta1_pow), float(opt.beta2_pow), ema_n))
+        fams = self.state_families()
+        for fam in sorted(fams):
+            h.update(fam.encode("utf-8"))
+            sub = fams[fam]
+            for nm in sorted(sub):
+                h.update(nm.encode("utf-8"))
+                h.update(sub[nm].tobytes())
         return h.hexdigest()[:16]
 
     def host_ema_shadow(self) -> Dict[str, "np.ndarray"]:

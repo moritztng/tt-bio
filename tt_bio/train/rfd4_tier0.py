@@ -242,6 +242,9 @@ def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, 
                mesh: Optional[str] = None, host_ring: Optional[str] = None,
                host_rank: Optional[int] = None, ring_bind: Optional[str] = None,
                ring_timeout: Optional[float] = None,
+               elastic_ring: bool = False,
+               min_healthy_galaxies: Optional[int] = None,
+               max_consecutive_nan_skips: Optional[int] = None,
                cond_spec: Optional[str] = None,
                data_loader: Optional[str] = None,
                lr: Optional[float] = None,
@@ -312,6 +315,12 @@ def train_rfd4(*, files=None, out_dir: Path, steps, chip_ids, checkpoint_every, 
             argv += ["--ring-bind", ring_bind]
         if ring_timeout is not None:
             argv += ["--ring-timeout", str(float(ring_timeout))]
+        if elastic_ring:
+            argv += ["--elastic-ring"]
+        if min_healthy_galaxies is not None:
+            argv += ["--min-healthy-galaxies", str(int(min_healthy_galaxies))]
+        if max_consecutive_nan_skips is not None:
+            argv += ["--max-consecutive-nan-skips", str(int(max_consecutive_nan_skips))]
     if cond_spec is not None:
         argv += ["--cond-spec", cond_spec]
     if tokens:

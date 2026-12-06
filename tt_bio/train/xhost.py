@@ -32,6 +32,8 @@ import atexit
 import concurrent.futures
 import ctypes
 import errno
+import hashlib
+import json
 import multiprocessing as _mp
 import os
 import queue
@@ -45,13 +47,40 @@ import threading
 import time
 from multiprocessing import shared_memory as _shm
 from pathlib import Path
-from typing import Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence
 
 import numpy as np
 
 __all__ = ["parse_rendezvous", "SshPeers", "PEER_SEP", "local_clean",
+           "RingPeerError", "ElasticEvictedError", "ElasticMinHostsError",
            "TcpRingAllReduce", "AsyncRingReducer", "SubprocessRingReducer",
-           "parse_host_ring", "parse_bind_addr", "reduce_named_arrays", "sync_step_finite"]
+           "ElasticRingReducer", "ElasticShardTracker",
+           "parse_host_ring", "parse_bind_addr", "reduce_named_arrays",
+           "sync_step_finite", "sync_step_finite_vec", "sync_step_commit",
+           "compute_elastic_grad_scale", "compute_elastic_examples"]
+
+
+class RingPeerError(ConnectionError):
+    """Peer hang, timeout, or disconnect on a cross-host ring op (recoverable via elastic shrink)."""
+
+
+class ElasticEvictedError(RuntimeError):
+    """Raised on a host deterministically evicted from an elastic ring (e.g. solo NaN culprit)."""
+
+
+class ElasticMinHostsError(RuntimeError):
+    """Raised when surviving hosts fall below ``min_healthy_galaxies`` during elastic shrink."""
+
+
+def _is_peer_error(exc: BaseException) -> bool:
+    return isinstance(exc, (RingPeerError, ConnectionError, TimeoutError, socket.timeout, EOFError, OSError))
+
+
+def _classify_peer_error(exc: BaseException) -> str:
+    msg = str(exc).lower()
+    if isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in msg or "timeout" in msg:
+        return "peer_timeout"
+    return "peer_disconnect"
 
 #: Separates the rendezvous directory from the peer hosts that mirror it:
 #: ``/dev/shm/abb3-dp+ttuser@tt-quietbox2``. In the argument rather than the environment, and
@@ -369,7 +398,7 @@ class _StreamSender:
         if self._err is not None:
             e = self._err
             self._err = None
-            raise ConnectionError(
+            raise RingPeerError(
                 f"TCP ring send failed on rank {rank} (seq={seq}): {e}") from e
 
     def close(self) -> None:
@@ -458,9 +487,12 @@ def _send_all_chunked(sock: socket.socket, buf: memoryview,
 def _recv_exact(sock: socket.socket, buf: memoryview) -> None:
     view = buf
     while len(view):
-        n = sock.recv_into(view)
+        try:
+            n = sock.recv_into(view)
+        except (TimeoutError, socket.timeout, ConnectionError, OSError) as e:
+            raise RingPeerError(f"TCP ring recv failed: {e}") from e
         if n == 0:
-            raise ConnectionError("peer closed TCP ring connection mid-frame")
+            raise RingPeerError("peer closed TCP ring connection mid-frame")
         view = view[n:]
 
 
@@ -481,7 +513,8 @@ class TcpRingAllReduce:
                  timeout: float = 300.0, connect_timeout: float = 60.0,
                  bind_addr: Optional[str] = None,
                  send_chunk_bytes: int = _SEND_CHUNK_BYTES,
-                 streams: int = _DEFAULT_RING_STREAMS):
+                 streams: int = _DEFAULT_RING_STREAMS,
+                 epoch: int = 0):
         self.world = len(hosts)
         if not (0 <= rank < self.world):
             raise ValueError(f"rank {rank} outside world {self.world}")
@@ -491,6 +524,7 @@ class TcpRingAllReduce:
         self.bind_addr = bind_addr
         self._send_chunk_bytes = max(1, int(send_chunk_bytes))
         self.streams = max(1, int(streams))
+        self.epoch = int(epoch) & 0xFFFF
         self.bound_endpoint: Optional[tuple[str, int]] = None
         self.bytes_sent = 0
         self.bytes_recv = 0
@@ -506,6 +540,7 @@ class TcpRingAllReduce:
         self._stream_senders: list[_StreamSender] = []
         self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._stream_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._aborted = False
         self._closed = False
         if self.world > 1:
             self._establish(connect_timeout)
@@ -544,20 +579,41 @@ class TcpRingAllReduce:
 
         accepted: list[Optional[socket.socket]] = [None] * self.streams
         acc_err: list[Optional[BaseException]] = [None]
+        deadline = time.monotonic() + connect_timeout
 
         def _accept():
             try:
-                for _ in range(self.streams):
-                    conn, _ = srv.accept()
-                    _tune_socket(conn, self.timeout)
+                got = 0
+                while got < self.streams:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("accept timed out")
+                    srv.settimeout(min(rem, 1.0))
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    _tune_socket(conn, min(self.timeout, max(1.0, rem)))
                     shdr = bytearray(_STREAM_HDR.size)
-                    _recv_exact(conn, memoryview(shdr))
-                    (sid,) = _STREAM_HDR.unpack(shdr)
+                    try:
+                        _recv_exact(conn, memoryview(shdr))
+                    except BaseException:
+                        conn.close()
+                        continue
+                    (raw_sid,) = _STREAM_HDR.unpack(shdr)
+                    got_epoch = (raw_sid >> 16) & 0xFFFF
+                    sid = raw_sid & 0xFFFF
+                    if got_epoch != self.epoch:
+                        # Ignore stray sockets from a superseded epoch or evicted peer.
+                        conn.close()
+                        continue
                     if not (0 <= sid < self.streams) or accepted[sid] is not None:
                         conn.close()
                         raise RuntimeError(
                             f"rank {self.rank} received invalid or duplicate stream id {sid}")
+                    _tune_socket(conn, self.timeout)
                     accepted[sid] = conn
+                    got += 1
             except BaseException as e:
                 acc_err[0] = e
             finally:
@@ -566,7 +622,6 @@ class TcpRingAllReduce:
         t_acc = threading.Thread(target=_accept, daemon=True)
         t_acc.start()
 
-        deadline = time.monotonic() + connect_timeout
         send_socks: list[socket.socket] = []
         last_err: Optional[BaseException] = None
         for sid in range(self.streams):
@@ -577,7 +632,7 @@ class TcpRingAllReduce:
                     s.settimeout(min(2.0, max(0.2, deadline - time.monotonic())))
                     s.connect((nxt_host, nxt_port))
                     _tune_socket(s, self.timeout)
-                    s.sendall(_STREAM_HDR.pack(sid))
+                    s.sendall(_STREAM_HDR.pack((self.epoch << 16) | sid))
                     s_ok = s
                     break
                 except OSError as e:
@@ -595,7 +650,7 @@ class TcpRingAllReduce:
             for s in accepted:
                 if s is not None:
                     s.close()
-            raise ConnectionError(
+            raise RingPeerError(
                 f"rank {self.rank} could not connect to right peer rank {nxt_rank} "
                 f"({nxt_host}:{nxt_port}) within {connect_timeout:.1f}s ({last_err}). "
                 f"Check that rank {nxt_rank} is running and that firewalls allow TCP port {nxt_port}.")
@@ -605,7 +660,7 @@ class TcpRingAllReduce:
             for s in accepted:
                 if s is not None:
                     s.close()
-            raise ConnectionError(
+            raise RingPeerError(
                 f"rank {self.rank} did not receive connection from left peer rank {prev_rank} "
                 f"({prev_host}:{prev_port}) on {bind_host}:{bind_port} within {connect_timeout:.1f}s "
                 f"({acc_err[0]}). Check firewall rules for inbound TCP port {bind_port} or pass "
@@ -633,6 +688,8 @@ class TcpRingAllReduce:
     def _exchange(self, seq: int, send_chunk_idx: int, send_bytes: memoryview,
                   recv_buf: bytearray) -> int:
         """Simultaneously send ``send_bytes`` to right neighbour and receive into ``recv_buf``."""
+        if self._aborted:
+            raise RingPeerError(f"TCP ring aborted on rank {self.rank}")
         assert self._send_sock is not None and self._recv_sock is not None
         hdr = _RING_HDR.pack(seq, send_chunk_idx, len(send_bytes))
 
@@ -643,25 +700,41 @@ class TcpRingAllReduce:
 
         fut = self._pool.submit(_do_send) if self._pool is not None else None
         if fut is None:
-            _do_send()
+            try:
+                _do_send()
+            except (TimeoutError, socket.timeout, ConnectionError, OSError) as e:
+                self.abort_io()
+                raise RingPeerError(f"TCP ring send failed on rank {self.rank} (seq={seq}): {e}") from e
 
         rhdr = bytearray(_RING_HDR.size)
-        _recv_exact(self._recv_sock, memoryview(rhdr))
-        rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
-        if rseq != seq:
-            raise RuntimeError(
-                f"TCP ring sequence mismatch on rank {self.rank}: expected {seq}, got {rseq}")
-        if rlen > len(recv_buf):
-            raise RuntimeError(
-                f"TCP ring frame too large on rank {self.rank}: {rlen} > {len(recv_buf)}")
-        if rlen:
-            _recv_exact(self._recv_sock, memoryview(recv_buf)[:rlen])
+        try:
+            _recv_exact(self._recv_sock, memoryview(rhdr))
+            rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
+            if rseq != seq:
+                raise RuntimeError(
+                    f"TCP ring sequence mismatch on rank {self.rank}: expected {seq}, got {rseq}")
+            if rlen > len(recv_buf):
+                raise RuntimeError(
+                    f"TCP ring frame too large on rank {self.rank}: {rlen} > {len(recv_buf)}")
+            if rlen:
+                _recv_exact(self._recv_sock, memoryview(recv_buf)[:rlen])
+        except BaseException as e:
+            if _is_peer_error(e):
+                self.abort_io()
+                if fut is not None:
+                    try:
+                        fut.result(timeout=1.0)
+                    except BaseException:
+                        pass
+                raise RingPeerError(f"TCP ring recv failed on rank {self.rank} (seq={seq}): {e}") from e
+            raise
 
         if fut is not None:
             try:
                 fut.result()
             except BaseException as e:
-                raise ConnectionError(
+                self.abort_io()
+                raise RingPeerError(
                     f"TCP ring send failed on rank {self.rank} (seq={seq}): {e}") from e
 
         self.bytes_sent += _RING_HDR.size + len(send_bytes)
@@ -866,79 +939,87 @@ class TcpRingAllReduce:
         seq = base_seq
 
         # Phase 1: Reduce-scatter (H - 1 steps), overlapping send + chunked recv+accumulate.
-        for step in range(H - 1):
-            send_idx = (rank - step) % H
-            recv_idx = (rank - step - 1) % H
-            s0, s1 = slices[send_idx]
-            r0, r1 = slices[recv_idx]
-            smv = memoryview(flat[s0:s1]).cast("B")
-            shdr = _RING_HDR.pack(seq, send_idx, len(smv))
-            sender.start(shdr, smv)
+        try:
+            for step in range(H - 1):
+                send_idx = (rank - step) % H
+                recv_idx = (rank - step - 1) % H
+                s0, s1 = slices[send_idx]
+                r0, r1 = slices[recv_idx]
+                smv = memoryview(flat[s0:s1]).cast("B")
+                shdr = _RING_HDR.pack(seq, send_idx, len(smv))
+                sender.start(shdr, smv)
 
-            _recv_exact(rsock, rhdr_mv)
-            _quickack(rsock)
-            rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
-            exp_b = (r1 - r0) * elem_b
-            if rseq != seq:
-                raise RuntimeError(
-                    f"TCP ring sequence mismatch on rank {rank}: expected {seq}, got {rseq}")
-            if rchunk != recv_idx:
-                raise RuntimeError(
-                    f"TCP ring chunk mismatch on rank {rank}: expected {recv_idx}, got {rchunk}")
-            if rlen != exp_b:
-                raise RuntimeError(
-                    f"TCP ring frame size mismatch on rank {rank}: expected {exp_b}, got {rlen}")
-            pos = r0
-            rem_e = r1 - r0
-            while rem_e > 0:
-                step_e = rem_e if rem_e < acc_chunk_elems else acc_chunk_elems
-                step_b = step_e * elem_b
-                _recv_exact(rsock, rbuf_mv[:step_b])
-                if is_bf16:
-                    if flat_bf16 is not None:
-                        flat_bf16[pos:pos + step_e].add_(rbuf_bf16[:step_e])
-                    else:
-                        _bf16_add_inplace(flat[pos:pos + step_e], np.frombuffer(rbuf, dtype=np.uint16, count=step_e))
-                else:
-                    flat[pos:pos + step_e] += np.frombuffer(rbuf, dtype=np.float32, count=step_e)
-                pos += step_e
-                rem_e -= step_e
-            _quickack(rsock)
-            sender.wait(rank, seq)
-            bsent += _RING_HDR.size + len(smv)
-            brecv += _RING_HDR.size + rlen
-            seq += 1
-
-        # Phase 2: All-gather (H - 1 steps), zero-copy receive directly into flat[r0:r1].
-        for step in range(H - 1):
-            send_idx = (rank + 1 - step) % H
-            recv_idx = (rank - step) % H
-            s0, s1 = slices[send_idx]
-            r0, r1 = slices[recv_idx]
-            smv = memoryview(flat[s0:s1]).cast("B")
-            shdr = _RING_HDR.pack(seq, send_idx, len(smv))
-            sender.start(shdr, smv)
-
-            _recv_exact(rsock, rhdr_mv)
-            _quickack(rsock)
-            rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
-            exp_b = (r1 - r0) * elem_b
-            if rseq != seq:
-                raise RuntimeError(
-                    f"TCP ring sequence mismatch on rank {rank}: expected {seq}, got {rseq}")
-            if rchunk != recv_idx:
-                raise RuntimeError(
-                    f"TCP ring allgather chunk mismatch on rank {rank}: expected {recv_idx}, got {rchunk}")
-            if rlen != exp_b:
-                raise RuntimeError(
-                    f"TCP ring frame size mismatch on rank {rank}: expected {exp_b}, got {rlen}")
-            if rlen:
-                _recv_exact(rsock, memoryview(flat[r0:r1]).cast("B"))
+                _recv_exact(rsock, rhdr_mv)
                 _quickack(rsock)
-            sender.wait(rank, seq)
-            bsent += _RING_HDR.size + len(smv)
-            brecv += _RING_HDR.size + rlen
-            seq += 1
+                rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
+                exp_b = (r1 - r0) * elem_b
+                if rseq != seq:
+                    raise RuntimeError(
+                        f"TCP ring sequence mismatch on rank {rank}: expected {seq}, got {rseq}")
+                if rchunk != recv_idx:
+                    raise RuntimeError(
+                        f"TCP ring chunk mismatch on rank {rank}: expected {recv_idx}, got {rchunk}")
+                if rlen != exp_b:
+                    raise RuntimeError(
+                        f"TCP ring frame size mismatch on rank {rank}: expected {exp_b}, got {rlen}")
+                pos = r0
+                rem_e = r1 - r0
+                while rem_e > 0:
+                    step_e = rem_e if rem_e < acc_chunk_elems else acc_chunk_elems
+                    step_b = step_e * elem_b
+                    _recv_exact(rsock, rbuf_mv[:step_b])
+                    if is_bf16:
+                        if flat_bf16 is not None:
+                            flat_bf16[pos:pos + step_e].add_(rbuf_bf16[:step_e])
+                        else:
+                            _bf16_add_inplace(flat[pos:pos + step_e], np.frombuffer(rbuf, dtype=np.uint16, count=step_e))
+                    else:
+                        flat[pos:pos + step_e] += np.frombuffer(rbuf, dtype=np.float32, count=step_e)
+                    pos += step_e
+                    rem_e -= step_e
+                _quickack(rsock)
+                sender.wait(rank, seq)
+                bsent += _RING_HDR.size + len(smv)
+                brecv += _RING_HDR.size + rlen
+                seq += 1
+
+            # Phase 2: All-gather (H - 1 steps), zero-copy receive directly into flat[r0:r1].
+            for step in range(H - 1):
+                send_idx = (rank + 1 - step) % H
+                recv_idx = (rank - step) % H
+                s0, s1 = slices[send_idx]
+                r0, r1 = slices[recv_idx]
+                smv = memoryview(flat[s0:s1]).cast("B")
+                shdr = _RING_HDR.pack(seq, send_idx, len(smv))
+                sender.start(shdr, smv)
+
+                _recv_exact(rsock, rhdr_mv)
+                _quickack(rsock)
+                rseq, rchunk, rlen = _RING_HDR.unpack(rhdr)
+                exp_b = (r1 - r0) * elem_b
+                if rseq != seq:
+                    raise RuntimeError(
+                        f"TCP ring sequence mismatch on rank {rank}: expected {seq}, got {rseq}")
+                if rchunk != recv_idx:
+                    raise RuntimeError(
+                        f"TCP ring allgather chunk mismatch on rank {rank}: expected {recv_idx}, got {rchunk}")
+                if rlen != exp_b:
+                    raise RuntimeError(
+                        f"TCP ring frame size mismatch on rank {rank}: expected {exp_b}, got {rlen}")
+                if rlen:
+                    _recv_exact(rsock, memoryview(flat[r0:r1]).cast("B"))
+                    _quickack(rsock)
+                sender.wait(rank, seq)
+                bsent += _RING_HDR.size + len(smv)
+                brecv += _RING_HDR.size + rlen
+                seq += 1
+        except BaseException as exc:
+            if _is_peer_error(exc):
+                self.abort_io()
+                raise RingPeerError(
+                    f"TCP ring stream {sid} peer error on rank {rank} (seq={seq}): {exc}"
+                ) from exc
+            raise
 
         return bsent, brecv
 
@@ -1228,18 +1309,28 @@ class TcpRingAllReduce:
                     f"local={digest.hex()} != peer={bytes(recv_buf).hex()}")
             cur[:] = recv_buf
 
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        for sender in self._stream_senders:
-            sender.close()
-        self._stream_senders = []
+    def abort_io(self) -> None:
+        """Immediately shut down all ring sockets to unblock stalled send/recv threads."""
+        self._aborted = True
         for s in (*self._send_socks, *self._recv_socks):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 s.close()
             except OSError:
                 pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        # Shut down sockets BEFORE joining sender threads so a stalled peer never blocks close().
+        self.abort_io()
+        for sender in self._stream_senders:
+            sender.close()
+        self._stream_senders = []
         self._send_socks = []
         self._recv_socks = []
         self._send_sock = None
@@ -1263,6 +1354,10 @@ class AsyncRingReducer:
 
     def __init__(self, ring: TcpRingAllReduce, *, max_inflight: int = 32):
         self.ring = ring
+        self._max_inflight = int(max_inflight)
+        self._prior_reduce_s = 0.0
+        self._prior_bytes_sent = 0
+        self._prior_bytes_recv = 0
         self._q: queue.Queue = queue.Queue(maxsize=max_inflight)
         self._results: Dict[str, object] = {}
         self._errors: Dict[str, BaseException] = {}
@@ -1282,15 +1377,56 @@ class AsyncRingReducer:
 
     @property
     def reduce_s(self) -> float:
-        return self.ring.reduce_s
+        return self._prior_reduce_s + self.ring.reduce_s
 
     @property
     def bytes_sent(self) -> int:
-        return self.ring.bytes_sent
+        return self._prior_bytes_sent + self.ring.bytes_sent
 
     @property
     def bytes_recv(self) -> int:
-        return self.ring.bytes_recv
+        return self._prior_bytes_recv + self.ring.bytes_recv
+
+    def abort_io(self) -> None:
+        self.ring.abort_io()
+
+    def rebuild(
+        self,
+        new_rank: int,
+        new_hosts: Sequence[tuple[str, int]],
+        *,
+        epoch: int = 0,
+        connect_timeout: float = 10.0,
+    ) -> None:
+        """Close the old TCP ring and rebuild cleanly on ``new_hosts`` without restarting the process."""
+        old_ring = self.ring
+        self._prior_reduce_s += old_ring.reduce_s
+        self._prior_bytes_sent += old_ring.bytes_sent
+        self._prior_bytes_recv += old_ring.bytes_recv
+        old_ring.abort_io()
+        try:
+            self._q.put(None, timeout=1.0)
+        except Exception:
+            pass
+        self._thread.join(timeout=5.0)
+        old_ring.close()
+        new_ring = TcpRingAllReduce(
+            new_rank,
+            new_hosts,
+            timeout=old_ring.timeout,
+            connect_timeout=connect_timeout,
+            bind_addr=old_ring.bind_addr,
+            send_chunk_bytes=old_ring._send_chunk_bytes,
+            streams=old_ring.streams,
+            epoch=epoch,
+        )
+        self.ring = new_ring
+        self._q = queue.Queue(maxsize=self._max_inflight)
+        with self._cv:
+            self._results.clear()
+            self._errors.clear()
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
 
     def _worker(self) -> None:
         while True:
@@ -1374,6 +1510,8 @@ def _subproc_ring_worker(
     ctrl_conn,
     done_conn,
     torch_threads: int,
+    epoch: int = 0,
+    connect_timeout: float = 60.0,
 ) -> None:
     """Dedicated OS process owning ``TcpRingAllReduce`` with zero Python GIL contention."""
     shm = None
@@ -1390,8 +1528,10 @@ def _subproc_ring_worker(
             rank,
             hosts,
             timeout=timeout,
+            connect_timeout=connect_timeout,
             bind_addr=bind_addr,
             streams=streams,
+            epoch=epoch,
         )
         done_conn.send(("READY", None, 0.0, 0, 0, None))
         while True:
@@ -1436,10 +1576,18 @@ def _subproc_ring_worker(
                     out_bytes,
                 ))
             except BaseException as exc:
-                done_conn.send(("ERR", key, f"{type(exc).__name__}: {exc}", 0, 0, None))
+                tag = "PEER_ERR" if _is_peer_error(exc) else "ERR"
+                try:
+                    done_conn.send((tag, key, f"{type(exc).__name__}: {exc}", 0, 0, None))
+                except Exception:
+                    pass
+                if tag == "PEER_ERR":
+                    ring.abort_io()
+                    break
     except BaseException as exc:
         try:
-            done_conn.send(("INIT_ERR", "", f"{type(exc).__name__}: {exc}", 0, 0, None))
+            tag = "INIT_PEER_ERR" if _is_peer_error(exc) else "INIT_ERR"
+            done_conn.send((tag, "", f"{type(exc).__name__}: {exc}", 0, 0, None))
         except Exception:
             pass
     finally:
@@ -1481,18 +1629,25 @@ class SubprocessRingReducer(AsyncRingReducer):
         hosts: Sequence[tuple[str, int]],
         *,
         timeout: float = 300.0,
+        connect_timeout: float = 60.0,
         bind_addr: Optional[str] = None,
         streams: int = 8,
         shm_mib: Optional[int] = None,
         torch_threads: Optional[int] = None,
+        epoch: int = 0,
     ):
         self._rank = int(rank)
         self._world = len(hosts)
+        self._timeout = float(timeout)
+        self._connect_timeout = float(connect_timeout)
+        self._bind_addr = bind_addr
+        self._streams = max(1, int(streams))
         self._reduce_s = 0.0
         self._bytes_sent = 0
         self._bytes_recv = 0
         self._op_seq = 0
         self._closed = False
+        self._aborted = False
         self.ring = self
 
         if shm_mib is None:
@@ -1500,6 +1655,7 @@ class SubprocessRingReducer(AsyncRingReducer):
         if torch_threads is None:
             env_tt = os.environ.get("TT_BIO_XHOST_PROC_TORCH_THREADS", "").strip()
             torch_threads = int(env_tt) if env_tt else (1 if int(streams) >= 8 else 4)
+        self._torch_threads = int(torch_threads)
 
         total_bytes = int(shm_mib) << 20
         scratch_bytes = min(64 << 20, total_bytes // 4)
@@ -1518,41 +1674,126 @@ class SubprocessRingReducer(AsyncRingReducer):
         self._inflight: Dict[str, tuple] = {}
         self._ready: Dict[str, np.ndarray] = {}
         self._errors: Dict[str, BaseException] = {}
+        self._ctrl_send = None
+        self._done_recv = None
+        self._proc = None
+        atexit.register(self.close)
 
+        if self._world > 1:
+            self._spawn_worker(list(hosts), epoch=epoch, connect_timeout=self._connect_timeout)
+
+    def _spawn_worker(
+        self,
+        hosts: list[tuple[str, int]],
+        *,
+        epoch: int = 0,
+        connect_timeout: float = 60.0,
+    ) -> None:
         ctx = _mp.get_context("spawn")
         p_ctrl, c_ctrl = ctx.Pipe(duplex=False)
         c_done, p_done = ctx.Pipe(duplex=False)
         # Note: Pipe(duplex=False) returns (recv_conn, send_conn)
         self._ctrl_send = c_ctrl
         self._done_recv = c_done
+        self._aborted = False
         self._proc = ctx.Process(
             target=_subproc_ring_worker,
             args=(
                 self._rank,
                 list(hosts),
-                float(timeout),
-                bind_addr,
-                max(1, int(streams)),
+                float(self._timeout),
+                self._bind_addr,
+                self._streams,
                 self._shm.name,
                 p_ctrl,
                 p_done,
-                int(torch_threads),
+                self._torch_threads,
+                int(epoch),
+                float(connect_timeout),
             ),
             daemon=True,
         )
         self._proc.start()
         p_ctrl.close()
         p_done.close()
-        atexit.register(self.close)
 
         try:
             tag, _k, err, _s, _r, _ob = self._done_recv.recv()
-        except EOFError as exc:
-            self.close()
-            raise RuntimeError("SubprocessRingReducer worker exited during startup") from exc
+        except (EOFError, OSError) as exc:
+            self._stop_worker()
+            raise RingPeerError("SubprocessRingReducer worker exited during startup") from exc
+        if tag == "INIT_PEER_ERR":
+            self._stop_worker()
+            raise RingPeerError(f"SubprocessRingReducer startup peer error: {err}")
         if tag != "READY":
-            self.close()
+            self._stop_worker()
             raise RuntimeError(f"SubprocessRingReducer startup failed: {err}")
+
+    def _stop_worker(self, *, fast: bool = False) -> None:
+        if not fast and self._ctrl_send is not None:
+            try:
+                self._ctrl_send.send(("close", "", 0, 0))
+            except Exception:
+                pass
+        if self._proc is not None:
+            try:
+                if fast:
+                    if self._proc.is_alive():
+                        self._proc.terminate()
+                    self._proc.join(timeout=1.0)
+                    if self._proc.is_alive():
+                        self._proc.kill()
+                        self._proc.join(timeout=1.0)
+                else:
+                    self._proc.join(timeout=2.0)
+                    if self._proc.is_alive():
+                        self._proc.terminate()
+                        self._proc.join(timeout=1.0)
+                    if self._proc.is_alive():
+                        self._proc.kill()
+                        self._proc.join(timeout=1.0)
+            except Exception:
+                pass
+            self._proc = None
+        for attr in ("_ctrl_send", "_done_recv"):
+            conn = getattr(self, attr, None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def abort_io(self) -> None:
+        """Immediately terminate the worker process to unblock stalled TCP I/O while keeping SHM intact."""
+        self._aborted = True
+        if self._proc is not None:
+            try:
+                if self._proc.is_alive():
+                    self._proc.terminate()
+            except Exception:
+                pass
+
+    def rebuild(
+        self,
+        new_rank: int,
+        new_hosts: Sequence[tuple[str, int]],
+        *,
+        epoch: int = 0,
+        connect_timeout: float = 10.0,
+    ) -> None:
+        """Rebuild the ring worker on ``new_hosts`` while keeping the POSIX SHM arena and cached views."""
+        self._stop_worker(fast=True)
+        self._inflight.clear()
+        self._ready.clear()
+        self._errors.clear()
+        self._scratch_pos = self._scratch_start
+        self._scratch_inflight = 0
+        self._rank = int(new_rank)
+        self._world = len(new_hosts)
+        self._aborted = False
+        if self._world > 1:
+            self._spawn_worker(list(new_hosts), epoch=epoch, connect_timeout=connect_timeout)
 
     @property
     def rank(self) -> int:
@@ -1595,12 +1836,20 @@ class SubprocessRingReducer(AsyncRingReducer):
         return t
 
     def _poll_one(self) -> None:
-        tag, key, val, d_sent, d_recv, out_bytes = self._done_recv.recv()
+        if self._done_recv is None or self._aborted:
+            raise RingPeerError("SubprocessRingReducer worker is not active")
+        try:
+            tag, key, val, d_sent, d_recv, out_bytes = self._done_recv.recv()
+        except (EOFError, OSError, ValueError) as exc:
+            raise RingPeerError(f"SubprocessRingReducer worker pipe closed: {exc}") from exc
         meta = self._inflight.pop(key, None)
         if meta is not None and meta[0] == "scratch":
             self._scratch_inflight = max(0, self._scratch_inflight - 1)
             if self._scratch_inflight == 0:
                 self._scratch_pos = self._scratch_start
+        if tag == "PEER_ERR":
+            self._errors[key] = RingPeerError(str(val))
+            return
         if tag != "OK":
             self._errors[key] = RuntimeError(str(val))
             return
@@ -1635,30 +1884,35 @@ class SubprocessRingReducer(AsyncRingReducer):
         a = np.ascontiguousarray(arr, dtype=np_dt)
         orig = arr if (in_place and arr.dtype == np.dtype(np_dt) and arr.flags.c_contiguous) else a
         nbytes = int(orig.nbytes)
-        if nbytes == 0:
+        if self._world <= 1 or nbytes == 0:
             self._ready[key] = orig if in_place else orig.copy()
             return
+        if self._ctrl_send is None or self._aborted:
+            raise RingPeerError("SubprocessRingReducer worker is not active")
         ptr = int(orig.__array_interface__["data"][0])
-        if in_place and self._shm_addr <= ptr and ptr + nbytes <= self._shm_addr + self._main_bytes:
-            off = ptr - self._shm_addr
-            self._inflight[key] = ("shm", orig, True)
-            self._ctrl_send.send((op, key, off, nbytes))
-            return
-        if nbytes <= self._scratch_bytes:
-            off = (self._scratch_pos + 63) & ~63
-            if off + nbytes > self._scratch_end:
-                while self._scratch_inflight > 0:
-                    self._poll_one()
-                off = self._scratch_start
-            self._scratch_pos = off + nbytes
-            self._scratch_inflight += 1
-            dst = np.frombuffer(self._shm.buf, dtype=np_dt, count=orig.size, offset=off).reshape(orig.shape)
-            np.copyto(dst, orig)
-            self._inflight[key] = ("scratch", orig, off, nbytes, np_dt, orig.shape, in_place)
-            self._ctrl_send.send((op, key, off, nbytes))
-            return
-        self._inflight[key] = ("inline", orig, np_dt, orig.shape, in_place)
-        self._ctrl_send.send((op + "_inline", key, orig.tobytes(), nbytes))
+        try:
+            if in_place and self._shm_addr <= ptr and ptr + nbytes <= self._shm_addr + self._main_bytes:
+                off = ptr - self._shm_addr
+                self._inflight[key] = ("shm", orig, True)
+                self._ctrl_send.send((op, key, off, nbytes))
+                return
+            if nbytes <= self._scratch_bytes:
+                off = (self._scratch_pos + 63) & ~63
+                if off + nbytes > self._scratch_end:
+                    while self._scratch_inflight > 0:
+                        self._poll_one()
+                    off = self._scratch_start
+                self._scratch_pos = off + nbytes
+                self._scratch_inflight += 1
+                dst = np.frombuffer(self._shm.buf, dtype=np_dt, count=orig.size, offset=off).reshape(orig.shape)
+                np.copyto(dst, orig)
+                self._inflight[key] = ("scratch", orig, off, nbytes, np_dt, orig.shape, in_place)
+                self._ctrl_send.send((op, key, off, nbytes))
+                return
+            self._inflight[key] = ("inline", orig, np_dt, orig.shape, in_place)
+            self._ctrl_send.send((op + "_inline", key, orig.tobytes(), nbytes))
+        except (BrokenPipeError, EOFError, OSError, ValueError) as exc:
+            raise RingPeerError(f"SubprocessRingReducer submit failed: {exc}") from exc
 
     def submit(self, key: str, arr: np.ndarray, *, in_place: bool = False) -> None:
         self._submit_array("reduce_fp32", key, arr, np.float32, in_place=in_place)
@@ -1674,35 +1928,28 @@ class SubprocessRingReducer(AsyncRingReducer):
         return self._ready.pop(key)
 
     def check_equal(self, digest: bytes) -> None:
+        if self._world <= 1:
+            return
+        if self._ctrl_send is None or self._aborted:
+            raise RingPeerError("SubprocessRingReducer worker is not active")
         self._op_seq += 1
         k = f"__chk_{self._op_seq}"
         self._inflight[k] = ("check",)
-        self._ctrl_send.send(("check", k, bytes(digest), 0))
+        try:
+            self._ctrl_send.send(("check", k, bytes(digest), 0))
+        except (BrokenPipeError, EOFError, OSError, ValueError) as exc:
+            raise RingPeerError(f"SubprocessRingReducer check_equal failed: {exc}") from exc
         self.wait(k)
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        try:
-            self._ctrl_send.send(("close", "", 0, 0))
-        except Exception:
-            pass
-        try:
-            self._proc.join(timeout=5.0)
-            if self._proc.is_alive():
-                self._proc.terminate()
-                self._proc.join(timeout=2.0)
-        except Exception:
-            pass
-        for conn in (self._ctrl_send, self._done_recv):
-            try:
-                conn.close()
-            except Exception:
-                pass
+        self._stop_worker(fast=False)
         self._alloc_map.clear()
         self._inflight.clear()
         self._ready.clear()
+        self._errors.clear()
         try:
             self._shm.close()
         except Exception:
@@ -1824,6 +2071,30 @@ def reduce_named_arrays(
     return out
 
 
+def sync_step_finite_vec(
+    local_ok: bool,
+    host_ring=None,
+    *,
+    break_reduce: bool = False,
+) -> tuple[bool, list[int]]:
+    """Return ``(all_ok, nan_ranks)`` across all active hosts in ``host_ring``.
+
+    Uses a tiny ``4 * H``-byte fp32 ring all-reduce so every Galaxy sees the exact same
+    per-host finiteness mask (enabling deterministic single-host NaN culprit eviction).
+    """
+    ok = bool(local_ok)
+    if host_ring is None or getattr(host_ring, "world", 1) <= 1 or break_reduce:
+        return ok, ([] if ok else [0])
+    world = int(host_ring.world)
+    rank = int(host_ring.rank)
+    vec = np.zeros(world, dtype=np.float32)
+    if not ok:
+        vec[rank] = 1.0
+    reduced = host_ring.allreduce_sum(vec)
+    nan_ranks = [i for i in range(world) if float(reduced[i]) != 0.0]
+    return (len(nan_ranks) == 0), nan_ranks
+
+
 def sync_step_finite(
     local_ok: bool,
     host_ring=None,
@@ -1832,14 +2103,792 @@ def sync_step_finite(
 ) -> bool:
     """Return True iff every rank in ``host_ring`` reports ``local_ok=True``.
 
-    Uses a 4-byte fp32 ring all-reduce so every Galaxy makes the exact same skip/step
+    Uses a tiny fp32 ring all-reduce so every Galaxy makes the exact same skip/step
     decision (matching PyTorch AMP GradScaler semantics across a distributed ring).
+    """
+    all_ok, _ = sync_step_finite_vec(local_ok, host_ring, break_reduce=break_reduce)
+    return all_ok
+
+
+def sync_step_commit(
+    local_ok: bool,
+    host_ring=None,
+    *,
+    break_reduce: bool = False,
+) -> bool:
+    """Two-phase commit barrier executed BEFORE ``optimizer.step()`` mutates any state.
+
+    Phase 1 exchanges per-host readiness/finiteness votes across the active ring.
+    Phase 2 confirms via a consensus ring barrier that every active host observed the
+    exact same commit/abort decision. If any peer fails before Phase 2 completes,
+    :class:`RingPeerError` is raised before any weight, moment, or EMA tensor is mutated.
     """
     ok = bool(local_ok)
     if host_ring is None or getattr(host_ring, "world", 1) <= 1 or break_reduce:
         return ok
-    flag = np.array([0.0 if ok else 1.0], dtype=np.float32)
-    reduced = host_ring.allreduce_sum(flag)
-    return bool(float(reduced[0]) == 0.0)
+    all_ok, _ = sync_step_finite_vec(ok, host_ring, break_reduce=False)
+    token = b"COMMIT_1" if all_ok else b"ABORT_00"
+    host_ring.check_equal(token)
+    return all_ok
+
+
+def compute_elastic_grad_scale(
+    world: int,
+    micro_bs: int,
+    serial_accum: int,
+    active_hosts: int,
+) -> float:
+    """Exact ``1 / global_batch_size`` gradient divisor for the current active ring size."""
+    gbs = max(1, int(world) * int(micro_bs) * int(serial_accum) * int(active_hosts))
+    return 1.0 / float(gbs)
+
+
+def compute_elastic_examples(
+    world: int,
+    micro_bs: int,
+    serial_accum: int,
+    active_hosts: int,
+) -> int:
+    """Exact global examples processed in one optimizer step by ``active_hosts`` Galaxies."""
+    return int(max(1, int(world)) * max(1, int(micro_bs)) * max(1, int(serial_accum)) * max(1, int(active_hosts)))
+
+
+class ElasticShardTracker:
+    """Monotonic epoch-offset DataLoader sharder with zero duplicate batches across shrinks.
+
+    In epoch 0 (no shrinks), ``slot(step_idx) == step_idx * host_world + host_rank`` (exact
+    parity with static multi-host runs). On every ``ring_shrink``, the epoch base advances by
+    all slots consumed in the prior epoch so shrinking ``6 -> 5 -> 4`` never rewinds into
+    already-consumed batch indices and never assigns duplicate batches across surviving hosts.
+    """
+
+    def __init__(self, host_rank: int, host_world: int, *, start_step: int = 0):
+        self.host_rank = int(host_rank)
+        self.host_world = max(1, int(host_world))
+        self.epoch_start_step = int(start_step)
+        self.shard_offset = int(start_step) * self.host_world
+
+    def slot(self, step_idx: int) -> int:
+        return self.shard_offset + (int(step_idx) - self.epoch_start_step) * self.host_world + self.host_rank
+
+    def on_shrink(self, next_step: int, new_host_rank: int, new_host_world: int) -> None:
+        nxt = int(next_step)
+        delta_steps = max(0, nxt - self.epoch_start_step)
+        self.shard_offset += delta_steps * self.host_world
+        self.epoch_start_step = nxt
+        self.host_rank = int(new_host_rank)
+        self.host_world = max(1, int(new_host_world))
+
+
+def _ctrl_rpc(
+    host: str,
+    port: int,
+    msg: dict[str, Any],
+    *,
+    timeout: float = 0.5,
+) -> tuple[Optional[dict[str, Any]], Optional[BaseException]]:
+    """Send one newline-delimited JSON RPC to a peer's elastic control server."""
+    raw = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(max(0.05, float(timeout)))
+        s.connect((host, int(port)))
+        s.sendall(raw)
+        buf = bytearray()
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                buf.extend(chunk[:nl])
+                break
+            buf.extend(chunk)
+            if len(buf) > 1 << 20:
+                raise RuntimeError("elastic control response exceeded 1 MiB")
+        if not buf:
+            return None, ConnectionError("empty control response")
+        return json.loads(buf.decode("utf-8")), None
+    except BaseException as exc:
+        return None, exc
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def _is_conn_refused(exc: Optional[BaseException]) -> bool:
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) == errno.ECONNREFUSED:
+        return True
+    return False
+
+
+class _ElasticControlServer:
+    """Lightweight background TCP JSON control server for elastic membership agreement."""
+
+    def __init__(
+        self,
+        bind_host: str,
+        bind_port: int,
+        *,
+        on_shrink_notify: Optional[Callable[[int], None]] = None,
+    ):
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self.epoch: int = 0
+        self.in_shrink_epoch: int = -1
+        self.joined: dict[int, dict[int, dict[str, Any]]] = {}
+        self.committed: dict[int, dict[str, Any]] = {}
+        self.aborted: dict[int, dict[str, Any]] = {}
+        self._on_shrink_notify = on_shrink_notify
+        self._closed = False
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        bh = bind_host if bind_host not in ("", "*") else "0.0.0.0"
+        try:
+            srv.bind((bh, int(bind_port)))
+        except OSError as e:
+            if e.errno == errno.EADDRNOTAVAIL and bh != "0.0.0.0":
+                bh = "0.0.0.0"
+                srv.bind((bh, int(bind_port)))
+            else:
+                srv.close()
+                raise
+        self.bound_endpoint = (bh, int(bind_port))
+        srv.listen(64)
+        srv.settimeout(0.5)
+        self._srv = srv
+        self._thread = threading.Thread(target=self._serve, name=f"elastic-ctrl-{bind_port}", daemon=True)
+        self._thread.start()
+
+    def enter_shrink(self, epoch: int, self_id: int, info: dict[str, Any]) -> None:
+        with self._cv:
+            self.in_shrink_epoch = int(epoch)
+            self.joined.setdefault(int(epoch), {})[int(self_id)] = dict(info)
+            self._cv.notify_all()
+
+    def leave_shrink(self, new_epoch: int) -> None:
+        with self._cv:
+            self.epoch = int(new_epoch)
+            self.in_shrink_epoch = -1
+            self._cv.notify_all()
+
+    def _serve(self) -> None:
+        while not self._closed:
+            try:
+                conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(1.5)
+                buf = bytearray()
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    nl = chunk.find(b"\n")
+                    if nl >= 0:
+                        buf.extend(chunk[:nl])
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > 1 << 20:
+                        break
+                if buf:
+                    msg = json.loads(buf.decode("utf-8"))
+                    resp = self._handle(msg)
+                    conn.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _handle(self, msg: dict[str, Any]) -> dict[str, Any]:
+        mtype = str(msg.get("type", ""))
+        ep = int(msg.get("epoch", -1))
+        notify_ep: Optional[int] = None
+        with self._cv:
+            if mtype == "shrink_req":
+                if ep >= self.epoch and self.in_shrink_epoch != ep:
+                    notify_ep = ep
+                resp: dict[str, Any] = {
+                    "ok": True,
+                    "epoch": self.epoch,
+                    "in_shrink": (self.in_shrink_epoch == ep),
+                }
+            elif mtype == "probe":
+                if ep < self.epoch:
+                    resp = {"ok": False, "status": "stale_epoch", "current_epoch": self.epoch}
+                elif ep in self.committed:
+                    resp = {"ok": True, "status": "committed", "commit": self.committed[ep]}
+                elif ep in self.aborted:
+                    resp = {"ok": True, "status": "aborted", "abort": self.aborted[ep]}
+                else:
+                    st = "in_shrink" if self.in_shrink_epoch == ep else "not_in_shrink"
+                    resp = {"ok": True, "status": st, "epoch": self.epoch}
+            elif mtype == "join":
+                if ep < self.epoch:
+                    resp = {"ok": False, "status": "stale_epoch", "current_epoch": self.epoch}
+                elif ep in self.committed:
+                    resp = {"ok": True, "status": "committed", "commit": self.committed[ep]}
+                elif ep in self.aborted:
+                    resp = {"ok": True, "status": "aborted", "abort": self.aborted[ep]}
+                elif self.in_shrink_epoch != ep:
+                    if ep >= self.epoch:
+                        notify_ep = ep
+                    resp = {"ok": True, "status": "not_in_shrink", "epoch": self.epoch}
+                else:
+                    src = int(msg["from"])
+                    self.joined.setdefault(ep, {})[src] = {
+                        "step": int(msg.get("step", 0)),
+                        "opt_step": int(msg.get("opt_step", 0)),
+                        "reason": str(msg.get("reason", "peer_dropped")),
+                        "exclude": [int(x) for x in (msg.get("exclude") or ())],
+                    }
+                    self._cv.notify_all()
+                    resp = {"ok": True, "status": "joined", "epoch": ep}
+            elif mtype == "commit":
+                self.committed[ep] = dict(msg)
+                self._cv.notify_all()
+                resp = {"ok": True, "status": "commit_ack"}
+            elif mtype == "abort":
+                self.aborted[ep] = dict(msg)
+                self._cv.notify_all()
+                resp = {"ok": True, "status": "abort_ack"}
+            else:
+                resp = {"ok": False, "status": "unknown_type"}
+        if notify_ep is not None and self._on_shrink_notify is not None:
+            try:
+                self._on_shrink_notify(notify_ep)
+            except Exception:
+                pass
+        return resp
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+
+
+class ElasticRingReducer(AsyncRingReducer):
+    """Elastic cross-Galaxy TCP ring reducer supporting fast zero-restart host drop-out.
+
+    Subclasses :class:`AsyncRingReducer` so all pipelined callers in ``spmd_rfd4.py``,
+    ``ccl.py``, and ``rfd4_run.py`` transparently reuse zero-copy POSIX SHM buffers across
+    ring shrinks without resetting TT-Metal or recapturing device traces.
+    """
+
+    def __init__(
+        self,
+        rank: int,
+        hosts: Sequence[tuple[str, int]],
+        *,
+        timeout: float = 45.0,
+        connect_timeout: float = 60.0,
+        bind_addr: Optional[str] = None,
+        streams: int = _DEFAULT_RING_STREAMS,
+        use_subproc: bool = True,
+        use_async: bool = True,
+        min_healthy_galaxies: int = 1,
+        max_consecutive_nan_skips: int = 3,
+        ctrl_hosts: Optional[Sequence[tuple[str, int]]] = None,
+        ctrl_port_offset: int = 100,
+        handshake_timeout: float = 15.0,
+        probe_window_s: float = 1.5,
+        shm_mib: Optional[int] = None,
+        torch_threads: Optional[int] = None,
+    ):
+        self.initial_hosts: list[tuple[str, int]] = [(str(h), int(p)) for h, p in hosts]
+        if not (0 <= int(rank) < len(self.initial_hosts)):
+            raise ValueError(f"rank {rank} outside initial hosts {len(self.initial_hosts)}")
+        self.self_id: int = int(rank)
+        self.alive_ids: list[int] = list(range(len(self.initial_hosts)))
+        self.epoch: int = 0
+        self.timeout = float(timeout)
+        self.connect_timeout = float(connect_timeout)
+        self.bind_addr = bind_addr
+        self.streams = max(1, int(streams))
+        self.use_subproc = bool(use_subproc)
+        self.use_async = bool(use_async)
+        self.min_healthy_galaxies = max(1, int(min_healthy_galaxies))
+        self.max_consecutive_nan_skips = max(1, int(max_consecutive_nan_skips))
+        self.handshake_timeout = max(1.0, float(handshake_timeout))
+        self.probe_window_s = max(0.05, float(probe_window_s))
+        self._consecutive_nan: dict[int, int] = {}
+        self._sync_results: Dict[str, np.ndarray] = {}
+        self._closed = False
+        self._op_seq = 0
+        self._prior_reduce_s = 0.0
+        self._prior_bytes_sent = 0
+        self._prior_bytes_recv = 0
+        self.ring = self
+
+        # Format host identifiers as bare IP when all IPs are unique (matches cluster_supervisor.py),
+        # or 'ip:port' when multiple logical hosts share loopback IP in unit tests.
+        ips = [h for h, _ in self.initial_hosts]
+        self._unique_ips = (len(set(ips)) == len(ips))
+
+        if ctrl_hosts is not None:
+            self.initial_ctrl_hosts = [(str(h), int(p)) for h, p in ctrl_hosts]
+            if len(self.initial_ctrl_hosts) != len(self.initial_hosts):
+                raise ValueError("ctrl_hosts length must match hosts length")
+        else:
+            off = int(ctrl_port_offset)
+            self.initial_ctrl_hosts = [(h, p + off) for h, p in self.initial_hosts]
+
+        self_ctrl_host, self_ctrl_port = self.initial_ctrl_hosts[self.self_id]
+        if bind_addr is not None:
+            bh, _ = parse_bind_addr(bind_addr, self.initial_hosts[self.self_id][1])
+            ctrl_bind_host = bh
+        else:
+            ctrl_bind_host = self_ctrl_host
+        self._ctrl = _ElasticControlServer(
+            ctrl_bind_host,
+            self_ctrl_port,
+            on_shrink_notify=self._on_remote_shrink_notify,
+        )
+
+        self._backend = self._create_backend(
+            self.self_id,
+            self.initial_hosts,
+            epoch=0,
+            connect_timeout=self.connect_timeout,
+            shm_mib=shm_mib,
+            torch_threads=torch_threads,
+        )
+        atexit.register(self.close)
+
+    def _create_backend(
+        self,
+        rank: int,
+        hosts: Sequence[tuple[str, int]],
+        *,
+        epoch: int,
+        connect_timeout: float,
+        shm_mib: Optional[int] = None,
+        torch_threads: Optional[int] = None,
+    ):
+        if self.use_async and self.use_subproc:
+            return SubprocessRingReducer(
+                rank,
+                hosts,
+                timeout=self.timeout,
+                connect_timeout=connect_timeout,
+                bind_addr=self.bind_addr,
+                streams=self.streams,
+                shm_mib=shm_mib,
+                torch_threads=torch_threads,
+                epoch=epoch,
+            )
+        raw = TcpRingAllReduce(
+            rank,
+            hosts,
+            timeout=self.timeout,
+            connect_timeout=connect_timeout,
+            bind_addr=self.bind_addr,
+            streams=self.streams,
+            epoch=epoch,
+        )
+        return AsyncRingReducer(raw) if self.use_async else raw
+
+    def _on_remote_shrink_notify(self, req_epoch: int) -> None:
+        if req_epoch >= self.epoch:
+            self.abort_io()
+
+    def format_host_id(self, orig_id: int) -> str:
+        h, p = self.initial_hosts[int(orig_id)]
+        return h if self._unique_ips else f"{h}:{p}"
+
+    @property
+    def rank(self) -> int:
+        return self.alive_ids.index(self.self_id)
+
+    @property
+    def world(self) -> int:
+        return len(self.alive_ids)
+
+    @property
+    def alive_hosts(self) -> list[tuple[str, int]]:
+        return [self.initial_hosts[i] for i in self.alive_ids]
+
+    @property
+    def reduce_s(self) -> float:
+        return self._prior_reduce_s + float(getattr(self._backend, "reduce_s", 0.0))
+
+    @property
+    def bytes_sent(self) -> int:
+        return self._prior_bytes_sent + int(getattr(self._backend, "bytes_sent", 0))
+
+    @property
+    def bytes_recv(self) -> int:
+        return self._prior_bytes_recv + int(getattr(self._backend, "bytes_recv", 0))
+
+    def alloc_shared_tensor(self, key: object, shape: tuple[int, ...], dtype):
+        if hasattr(self._backend, "alloc_shared_tensor"):
+            return self._backend.alloc_shared_tensor(key, shape, dtype)
+        import torch
+        return torch.empty(tuple(int(d) for d in shape), dtype=dtype)
+
+    def abort_io(self) -> None:
+        b = getattr(self, "_backend", None)
+        if b is not None and hasattr(b, "abort_io"):
+            b.abort_io()
+
+    def submit(self, key: str, arr: np.ndarray, *, in_place: bool = False) -> None:
+        if isinstance(self._backend, AsyncRingReducer):
+            self._backend.submit(key, arr, in_place=in_place)
+        else:
+            res = self._backend.allreduce_sum(arr, in_place=in_place)
+            self._sync_results[key] = res
+
+    def submit_bf16(self, key: str, arr_u16: np.ndarray, *, in_place: bool = False) -> None:
+        if isinstance(self._backend, AsyncRingReducer):
+            self._backend.submit_bf16(key, arr_u16, in_place=in_place)
+        else:
+            res = self._backend.allreduce_sum_bf16(arr_u16, in_place=in_place)
+            self._sync_results[key] = res
+
+    def wait(self, key: str) -> np.ndarray:
+        if isinstance(self._backend, AsyncRingReducer):
+            return self._backend.wait(key)
+        return self._sync_results.pop(key)
+
+    def allreduce_sum(self, arr: np.ndarray, *, in_place: bool = False) -> np.ndarray:
+        return self._backend.allreduce_sum(arr, in_place=in_place)
+
+    def allreduce_sum_bf16(self, arr_u16: np.ndarray, *, in_place: bool = False) -> np.ndarray:
+        return self._backend.allreduce_sum_bf16(arr_u16, in_place=in_place)
+
+    def check_equal(self, digest: bytes) -> None:
+        self._backend.check_equal(digest)
+
+    def observe_nan_ranks(self, nan_ranks: Sequence[int]) -> Optional[int]:
+        """Track consecutive single-host NaN skips; return evicted ``orig_id`` if threshold hit.
+
+        Only blames a peer when EXACTLY ONE active host reported ``nan_local=True`` while all
+        other active hosts reported ``nan_local=False``. Resets all counters on any clean step
+        or multi-host NaN spike.
+        """
+        if len(nan_ranks) == 1 and len(self.alive_ids) > 1:
+            culprit_orig = self.alive_ids[int(nan_ranks[0])]
+            cnt = self._consecutive_nan.get(culprit_orig, 0) + 1
+            self._consecutive_nan = {culprit_orig: cnt}
+            if cnt >= self.max_consecutive_nan_skips:
+                return culprit_orig
+            return None
+        self._consecutive_nan.clear()
+        return None
+
+    def _broadcast_ctrl(
+        self,
+        target_ids: Sequence[int],
+        msg: dict[str, Any],
+        *,
+        timeout: float = 0.5,
+    ) -> dict[int, tuple[Optional[dict[str, Any]], Optional[BaseException]]]:
+        targets = [int(i) for i in target_ids if int(i) != self.self_id]
+        if not targets:
+            return {}
+        out: dict[int, tuple[Optional[dict[str, Any]], Optional[BaseException]]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(targets))) as ex:
+            futs = {
+                ex.submit(_ctrl_rpc, self.initial_ctrl_hosts[i][0], self.initial_ctrl_hosts[i][1], msg, timeout=timeout): i
+                for i in targets
+            }
+            for f, tid in futs.items():
+                try:
+                    out[tid] = f.result()
+                except BaseException as exc:
+                    out[tid] = (None, exc)
+        return out
+
+    def shrink(
+        self,
+        *,
+        step: int,
+        opt_step: int,
+        reason: str = "peer_timeout",
+        exclude_ids: Sequence[int] = (),
+    ) -> dict[str, Any]:
+        """Run lightweight control-plane membership handshake and rebuild data ring on survivors.
+
+        Guarantees zero split-brain (single deterministic lowest-index coordinator commits
+        ``alive_ids``, verifies identical ``opt_step`` across survivors, rebuilds ring with
+        epoch-tagged handshake, and verifies ``check_equal(membership_sig)``).
+        Raises :class:`ElasticMinHostsError` if survivors fall below ``min_healthy_galaxies``,
+        or :class:`ElasticEvictedError` if this host was left behind by a higher epoch.
+        """
+        t0 = time.monotonic()
+        ep = self.epoch
+        excluded = {int(x) for x in exclude_ids if int(x) != self.self_id}
+        self_info = {
+            "step": int(step),
+            "opt_step": int(opt_step),
+            "reason": str(reason),
+            "exclude": sorted(excluded),
+        }
+        self._ctrl.enter_shrink(ep, self.self_id, self_info)
+        self.abort_io()
+
+        # Immediately wake all other active peers so non-adjacent hosts exit blocked ring I/O in < 5 ms.
+        other_alive = [i for i in self.alive_ids if i != self.self_id and i not in excluded]
+        self._broadcast_ctrl(
+            other_alive,
+            {
+                "type": "shrink_req",
+                "epoch": ep,
+                "step": int(step),
+                "from": self.self_id,
+                "reason": str(reason),
+                "exclude": sorted(excluded),
+            },
+            timeout=0.4,
+        )
+
+        deadline = t0 + self.handshake_timeout
+        refused_counts: dict[int, int] = {}
+        commit_msg: Optional[dict[str, Any]] = None
+        coord_started_at: Optional[float] = None
+
+        while time.monotonic() < deadline:
+            with self._ctrl._lock:
+                if ep in self._ctrl.committed:
+                    commit_msg = dict(self._ctrl.committed[ep])
+                    break
+                if ep in self._ctrl.aborted:
+                    ab = dict(self._ctrl.aborted[ep])
+                    raise ElasticMinHostsError(
+                        f"elastic shrink aborted at step {step}: {len(ab.get('alive_ids', []))} "
+                        f"survivors < min_healthy_galaxies={ab.get('min_healthy_galaxies', self.min_healthy_galaxies)}"
+                    )
+
+            candidates = [i for i in self.alive_ids if i not in excluded]
+            lower = [i for i in candidates if i < self.self_id]
+
+            # Step 1: Try joining any lower-indexed surviving host (lowest live host coordinates).
+            active_lower_coord: Optional[int] = None
+            if lower:
+                join_msg = {
+                    "type": "join",
+                    "epoch": ep,
+                    "from": self.self_id,
+                    "step": int(step),
+                    "opt_step": int(opt_step),
+                    "reason": str(reason),
+                    "exclude": sorted(excluded),
+                }
+                res_map = self._broadcast_ctrl(lower, join_msg, timeout=0.35)
+                lower_all_refused = True
+                for lid in lower:
+                    resp, exc = res_map.get(lid, (None, ConnectionError("no response")))
+                    if resp is not None:
+                        st = resp.get("status")
+                        if st == "stale_epoch":
+                            raise ElasticEvictedError(
+                                f"host {self.format_host_id(self.self_id)} evicted: peer {lid} already at epoch {resp.get('current_epoch')}"
+                            )
+                        if st == "committed":
+                            commit_msg = dict(resp["commit"])
+                            break
+                        if st == "aborted":
+                            ab = dict(resp["abort"])
+                            raise ElasticMinHostsError(
+                                f"elastic shrink aborted at step {step}: {len(ab.get('alive_ids', []))} "
+                                f"survivors < min_healthy_galaxies={ab.get('min_healthy_galaxies', self.min_healthy_galaxies)}"
+                            )
+                        if st == "joined":
+                            lower_all_refused = False
+                            if active_lower_coord is None:
+                                active_lower_coord = lid
+                        else:
+                            # Peer control server answered not_in_shrink (wedged or lagging).
+                            lower_all_refused = False
+                    elif _is_conn_refused(exc):
+                        refused_counts[lid] = refused_counts.get(lid, 0) + 1
+                        if refused_counts[lid] < 2:
+                            lower_all_refused = False
+                    else:
+                        lower_all_refused = False
+                if commit_msg is not None:
+                    break
+                if active_lower_coord is not None:
+                    # Wait briefly for coordinator commit; loop re-checks if coordinator dies.
+                    with self._ctrl._cv:
+                        self._ctrl._cv.wait(timeout=0.12)
+                    continue
+                if not lower_all_refused and (time.monotonic() - t0) < self.probe_window_s:
+                    time.sleep(0.05)
+                    continue
+                # All lower hosts are dead (ECONNREFUSED) or failed to enter shrink within probe_window_s.
+                for lid in lower:
+                    excluded.add(lid)
+
+            # Step 2: This host is the deterministic lowest surviving host (Coordinator / new rank-0).
+            if coord_started_at is None:
+                coord_started_at = time.monotonic()
+            higher = [i for i in self.alive_ids if i > self.self_id and i not in excluded]
+            with self._ctrl._lock:
+                joined_now = dict(self._ctrl.joined.get(ep, {}))
+            missing = [i for i in higher if i not in joined_now]
+            all_missing_dead = True
+            if missing:
+                probe_res = self._broadcast_ctrl(
+                    missing,
+                    {"type": "probe", "epoch": ep, "from": self.self_id},
+                    timeout=0.35,
+                )
+                for hid in missing:
+                    resp, exc = probe_res.get(hid, (None, ConnectionError("no response")))
+                    if resp is not None and resp.get("status") == "stale_epoch":
+                        raise ElasticEvictedError(
+                            f"host {self.format_host_id(self.self_id)} evicted: peer {hid} already at epoch {resp.get('current_epoch')}"
+                        )
+                    if _is_conn_refused(exc):
+                        refused_counts[hid] = refused_counts.get(hid, 0) + 1
+                        if refused_counts[hid] < 2:
+                            all_missing_dead = False
+                    else:
+                        all_missing_dead = False
+
+            elapsed_coord = time.monotonic() - coord_started_at
+            if missing and not all_missing_dead and elapsed_coord < self.probe_window_s:
+                with self._ctrl._cv:
+                    self._ctrl._cv.wait(timeout=0.08)
+                continue
+
+            # Freeze membership!
+            with self._ctrl._lock:
+                joined_final = dict(self._ctrl.joined.get(ep, {}))
+            joined_final[self.self_id] = self_info
+            new_alive_ids = sorted(i for i in joined_final.keys() if i in self.alive_ids and i not in excluded)
+            dropped_ids = [i for i in self.alive_ids if i not in new_alive_ids]
+
+            # Verify zero split-brain on optimizer step counter across all surviving hosts.
+            opt_steps = {int(joined_final[i]["opt_step"]) for i in new_alive_ids}
+            if len(opt_steps) != 1:
+                raise RuntimeError(
+                    f"elastic shrink split-brain detected at step {step}: survivor opt_steps={opt_steps}"
+                )
+
+            if len(new_alive_ids) < self.min_healthy_galaxies:
+                ab_msg = {
+                    "type": "abort",
+                    "epoch": ep,
+                    "alive_ids": new_alive_ids,
+                    "min_healthy_galaxies": self.min_healthy_galaxies,
+                    "reason": "below_min_healthy_galaxies",
+                }
+                self._broadcast_ctrl(new_alive_ids, ab_msg, timeout=0.5)
+                raise ElasticMinHostsError(
+                    f"elastic shrink aborted at step {step}: {len(new_alive_ids)} survivors "
+                    f"({[self.format_host_id(i) for i in new_alive_ids]}) < min_healthy_galaxies={self.min_healthy_galaxies}"
+                )
+
+            # Pick deterministic reason (prefer nan_culprit if any survivor reported it).
+            reasons = [str(joined_final[i].get("reason") or "") for i in new_alive_ids]
+            chosen_reason = "nan_culprit" if "nan_culprit" in reasons else (str(reason) or "peer_dropped")
+            cand_commit = {
+                "type": "commit",
+                "epoch": ep,
+                "new_epoch": ep + 1,
+                "step": int(step),
+                "alive_ids": new_alive_ids,
+                "dropped_ids": dropped_ids,
+                "reason": chosen_reason,
+            }
+            ack_map = self._broadcast_ctrl(new_alive_ids, cand_commit, timeout=1.0)
+            failed_acks = [
+                pid for pid in new_alive_ids
+                if pid != self.self_id and (ack_map.get(pid, (None, None))[0] or {}).get("status") != "commit_ack"
+            ]
+            if failed_acks:
+                for pid in failed_acks:
+                    excluded.add(pid)
+                continue
+
+            with self._ctrl._lock:
+                self._ctrl.committed[ep] = cand_commit
+            commit_msg = cand_commit
+            break
+
+        if commit_msg is None:
+            raise TimeoutError(
+                f"elastic membership handshake timed out after {self.handshake_timeout:.1f}s at step {step}"
+            )
+
+        new_alive_ids = [int(i) for i in commit_msg["alive_ids"]]
+        if self.self_id not in new_alive_ids:
+            raise ElasticEvictedError(
+                f"host {self.format_host_id(self.self_id)} excluded by elastic commit at step {step}"
+            )
+
+        old_num_hosts = len(self.alive_ids)
+        dropped_ids = [int(i) for i in commit_msg["dropped_ids"]]
+        self.epoch = int(commit_msg["new_epoch"])
+        self.alive_ids = list(new_alive_ids)
+        self._consecutive_nan.clear()
+        self._ctrl.leave_shrink(self.epoch)
+
+        new_rank = self.rank
+        new_hosts = self.alive_hosts
+        rebuild_timeout = max(2.0, min(10.0, deadline - time.monotonic() + 2.0))
+        if hasattr(self._backend, "rebuild"):
+            self._backend.rebuild(new_rank, new_hosts, epoch=self.epoch, connect_timeout=rebuild_timeout)
+        else:
+            self._prior_reduce_s += float(getattr(self._backend, "reduce_s", 0.0))
+            self._prior_bytes_sent += int(getattr(self._backend, "bytes_sent", 0))
+            self._prior_bytes_recv += int(getattr(self._backend, "bytes_recv", 0))
+            self._backend.close()
+            self._backend = self._create_backend(
+                new_rank, new_hosts, epoch=self.epoch, connect_timeout=rebuild_timeout,
+            )
+
+        if len(new_hosts) > 1:
+            sig = hashlib.sha256(f"{self.epoch}:{self.alive_ids}:{step}".encode("utf-8")).digest()[:16]
+            self.check_equal(sig)
+
+        recovery_s = round(time.monotonic() - t0, 4)
+        alive_host_strs = [self.format_host_id(i) for i in self.alive_ids]
+        dropped_host_strs = [self.format_host_id(i) for i in dropped_ids]
+        return {
+            "event": "ring_shrink",
+            "step": int(step),
+            "dropped_hosts": dropped_host_strs,
+            "alive_hosts": alive_host_strs,
+            "new_rank0": alive_host_strs[0],
+            "reason": str(commit_msg["reason"]),
+            "old_num_hosts": int(old_num_hosts),
+            "new_num_hosts": int(len(self.alive_ids)),
+            "new_host_rank": int(new_rank),
+            "epoch": int(self.epoch),
+            "recovery_s": float(recovery_s),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._ctrl.close()
+        except Exception:
+            pass
+        try:
+            self._backend.close()
+        except Exception:
+            pass
+
 
 

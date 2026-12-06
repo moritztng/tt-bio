@@ -230,7 +230,13 @@ def _expert(*a, **kw):
 @_expert("--ring-bind", "ring_bind", default=None,
          help="Optional local bind address for --host-ring (e.g. '0.0.0.0:29500' or '0.0.0.0').")
 @_expert("--ring-timeout", "ring_timeout", default=None, type=float,
-         help="Per-chunk TCP ring I/O timeout in seconds for --host-ring (default: 300).")
+         help="Per-chunk TCP ring I/O timeout in seconds for --host-ring (default: 45 with --elastic-ring, 300 otherwise).")
+@_expert("--elastic-ring/--no-elastic-ring", "elastic_ring", default=False,
+         help="Enable zero-restart elastic cross-host ring shrink on peer drop-out or single-host NaN culprit.")
+@_expert("--min-healthy-galaxies", "min_healthy_galaxies", default=None, type=int,
+         help="Minimum surviving hosts required for --elastic-ring before aborting cleanly (default: 1).")
+@_expert("--max-consecutive-nan-skips", "max_consecutive_nan_skips", default=None, type=int,
+         help="Evict a single host reporting nan_local=True for this many consecutive steps under --elastic-ring (default: 3).")
 @_expert("--data-loader", "data_loader", default=None,
          help="Live PyTorch DataLoader factory for RFD4 as 'module:factory' (no .npz pre-dump).")
 @_expert("--ae-backend", "ae_backend", type=click.Choice(("auto", "device", "torch", "none")),
@@ -268,7 +274,8 @@ def _expert(*a, **kw):
 @click.pass_context
 def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr, warmup_steps,
           checkpoint_every, tokens, seed, train_mode, exact, resident, optimizer, mesh,
-          host_ring, host_rank, ring_bind, ring_timeout, data_loader, ae_backend, lr_schedule, min_lr, ema_decay,
+          host_ring, host_rank, ring_bind, ring_timeout, elastic_ring, min_healthy_galaxies,
+          max_consecutive_nan_skips, data_loader, ae_backend, lr_schedule, min_lr, ema_decay,
           metrics_jsonl, cond_spec, objective, recipe, rank, alpha, targets):
     """Train a model on the chips of this machine.
 
@@ -412,6 +419,9 @@ def train(ctx, data, model, out_dir, steps, chip_ids, dry_run, global_batch, lr,
                        host_ring=host_ring, host_rank=host_rank,
                        **({"ring_bind": ring_bind} if ring_bind is not None else {}),
                        **({"ring_timeout": ring_timeout} if ring_timeout is not None else {}),
+                       **({"elastic_ring": True} if elastic_ring else {}),
+                       **({"min_healthy_galaxies": min_healthy_galaxies} if min_healthy_galaxies is not None else {}),
+                       **({"max_consecutive_nan_skips": max_consecutive_nan_skips} if max_consecutive_nan_skips is not None else {}),
                        **extra_kw)
         except Exception as exc:                                       # noqa: BLE001
             status.fail(exc)

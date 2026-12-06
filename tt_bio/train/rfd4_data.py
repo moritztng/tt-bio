@@ -1626,6 +1626,14 @@ class MetricsLogger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = self.path.open("a", encoding="utf-8")
 
+    def log_event(self, event: Mapping[str, Any]) -> dict:
+        """Append one structured lifecycle event (e.g. ``ring_shrink``) verbatim to JSONL."""
+        rec = dict(event)
+        rec.setdefault("timestamp", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        self._fh.write(json.dumps(rec, default=float) + "\n")
+        self._fh.flush()
+        return rec
+
     def log(self, row: Mapping[str, Any]) -> dict:
         """Format and append one structured metrics record."""
         step_s = float(row.get("step_s", 0.0) or 0.0)
@@ -1661,8 +1669,20 @@ class MetricsLogger:
             "rank": int(row.get("rank", 0) or 0),
             "n": int(row.get("n", 0) or 0),
         }
+        if row.get("host_world") is not None:
+            rec["host_world"] = int(row["host_world"])
+        if row.get("host_rank") is not None:
+            rec["host_rank"] = int(row["host_rank"])
+        if row.get("examples_this_step") is not None:
+            ex_step = int(row["examples_this_step"])
+            rec["examples_this_step"] = ex_step
+            rec["global_examples_per_s"] = round(ex_step / step_s, 4) if step_s > 0 else 0.0
+        if row.get("cumulative_examples") is not None:
+            rec["cumulative_examples"] = int(row["cumulative_examples"])
         if row.get("consensus_ok") is not None:
             rec["consensus_ok"] = bool(row["consensus_ok"])
+        if row.get("post_shrink_consensus_ok") is not None:
+            rec["post_shrink_consensus_ok"] = bool(row["post_shrink_consensus_ok"])
         if row.get("skipped_nan"):
             rec["skipped_nan"] = True
             if "nan_local" in row:
