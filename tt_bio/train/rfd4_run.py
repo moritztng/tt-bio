@@ -1528,9 +1528,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     help="how win_trunk runs pre-final recycle cycles 0..depth-2 (r4t-bwd B1): tape (inside ag.tape() no_grad, "
                          "baseline), suspend (outside ag.tape() under ag.suspended() with serving fused kernels; passes D37 "
                          "loss parity on all 9 batches), or reuse (slice cand_trunk's penultimate (s_{d-1}[win], z_{d-1}[win]))")
-    ap.add_argument("--win-pre-fast", choices=("off", "hifi2", "lofi"), default="lofi",
-                    help="inference-only untaped win_pre speedups (pair_bfp8z + bf16 attn + LoFi/HiFi2 matmuls, "
+    ap.add_argument("--win-pre-fast", choices=("off", "hifi2", "lofi"), default="hifi2",
+                    help="inference-only untaped win_pre speedups (pair_bfp8z + bf16 attn + HiFi2/LoFi matmuls, "
                          "strictly outside autograd tape; forced 'off' under --arm fp32-exact)")
+    ap.add_argument("--no-ae-noise", dest="ae_noise", action="store_false", default=True,
+                    help="disable VAE reparameterization noise in RFD4BatchBridge (default: enabled to match upstream training)")
     ap.add_argument("--break-win-pre", action="store_true",
                     help="B1 broken arm: negate the pre-final cycle-0 state s_prev entering cycle d-1 (must FAIL loss parity)")
     ap.add_argument("--phase-timing", action="store_true",
@@ -1715,6 +1717,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
             ae_encoder=ae_encoder,
             exploration_k=a.k,
             seed=a.seed,
+            sample_ae_noise=bool(a.ae_noise),
             depth_override=a.depth_override,
         )
         first_ex = live_bridge.peek_first()
@@ -3476,6 +3479,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                             skip_out.add(kh)
                 return merged, skip_out
 
+            spmd_grad_scale = 1.0 / float(max(1, int(world) * int(a.micro_bs) * int(a.serial_accum) * int(host_world)))
             if win_mode == "replay":
                 head_grads_box: dict = {}
                 head_skip_box: set = set()
@@ -3486,6 +3490,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     pool=_get_spmd_pool(),
                     head_tracer=spmd_tracer, dfolds=dfolds, dev_masters=opt.master,
                     head_grads_out=head_grads_box, head_skip_out=head_skip_box,
+                    grad_scale=spmd_grad_scale,
                 )
                 if head_grads_box:
                     head_grads = head_grads_box
@@ -3560,6 +3565,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     win_indices=ctx["win_indices"], stacked_bw=ctx["stacked_bw"], stop_at_s=True,
                     weights=loss_weights,
                     pool=_get_spmd_pool(),
+                    grad_scale=spmd_grad_scale,
                 )
                 head_grads, _ = dfolds.tape_backward(opt.master)
                 s_out_ref = ttnn.clone(s.value)
@@ -3683,6 +3689,7 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                     stacked_bw=ctx["stacked_bw"],
                     weights=loss_weights,
                     pool=_get_spmd_pool(),
+                    grad_scale=spmd_grad_scale,
                 )
                 if ctx.get("pair_cond_state") is not None and ctx.get("dz_win_br") is not None and ctx["dz_win_br"].grad is not None:
                     _dz_e = ctx["dz_win_br"].grad
@@ -3734,7 +3741,11 @@ def main(argv=None, on_step=None, conditioning=None, dataloader=None, ae_encoder
                 tb = round(time.time() - _tb0, 5)
                 ctx["phase"]["tape_bwd_s"] = tb
                 ctx["phase"]["win_plus_bwd_s"] = round(ctx["phase"].get("win_trunk_s", 0.0) + tb, 5)
-            return mean_total, per_rank_terms[0], per_rank_refs[0], per_rank_totals
+            mean_terms: dict[str, float | None] = {}
+            for _tk in per_rank_terms[0]:
+                _vals = [rt[_tk] for rt in per_rank_terms if rt.get(_tk) is not None]
+                mean_terms[_tk] = (float(sum(_vals) / len(_vals)) if _vals else None)
+            return mean_total, mean_terms, per_rank_refs[0], per_rank_totals
 
         real = (real_example, real_loss)
 

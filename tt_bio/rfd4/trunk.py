@@ -942,7 +942,7 @@ class PairUpdate(Module):
                     # the z tri_in's T1 then reads (zb is z on the bf16 stream), as outer_residual does for tri_out
                     tri = self.tri_out if sub is subs[0][0] else self.tri_in
                     st_out = None
-                    if tri is self.tri_out and zb is z and lever("trimul_t1_stats2"):
+                    if tri is self.tri_out and zb is z and int(z.shape[0]) == 1 and lever("trimul_t1_stats2"):
                         B, n = int(z.shape[0]), int(z.shape[1])
                         st_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32,
                                                                 ttnn.ROW_MAJOR_LAYOUT, z.device(), ttnn.DRAM_MEMORY_CONFIG)
@@ -1265,9 +1265,10 @@ class Trunk(Module):
         self.s_proj = self.torch_to_tt("s_cycle_proj.weight", dtype=self.dtype)
         self.z_norm = self.torch_to_tt("z_cycle_norm.weight", transform=ident, dtype=self.dtype)
         self.z_proj = self.torch_to_tt("z_cycle_proj.weight", dtype=self.dtype)
-        #: `pair_recycle`: the z norm weight folded into the z projection, for the one-program recycle
+        #: `pair_recycle`: the z norm weight folded into the z projection, for the one-program recycle.
+        #: Disabled under `training=True` so untaped `win_pre` never reads stale step-0/init fused weights.
         self.z_fused = (pair_recycle.weight(self.weights["z_cycle_norm.weight"], self.weights["z_cycle_proj.weight"],
-                                            self.device) if "pair_recycle" in self._levers else None)
+                                            self.device) if not training and "pair_recycle" in self._levers else None)
         # The blocks between two pair updates read the same z, so their pair biases are one
         # stacked projection: [[0], [1, 2], [3, 4], ..., [23]] at every_n 2.
         self.bias_groups, group = [], []
@@ -1982,10 +1983,10 @@ def compute_kernel_config():
 def untaped_fast_scope(
     trunk,
     *,
-    fidelity: str | None = "lofi",
+    fidelity: str | None = "hifi2",
     bf16_attn: bool = True,
     pair_bfp8z: bool = True,
-    extra_levers: frozenset[str] = frozenset({"trimul_t1_stats", "trimul_t1_stats2", "trimul_t2_psig", "trimul_t1b8_near"}),
+    extra_levers: frozenset[str] = frozenset({"trimul_t1_stats", "trimul_t1b8_near"}),
 ):
     """Context manager for inference-only untaped trunk cycles (e.g. ``win_pre`` d-1 passes).
 

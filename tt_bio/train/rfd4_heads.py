@@ -534,6 +534,7 @@ def device_winner_loss_spmd(
     dev_masters=None,
     head_grads_out: dict | None = None,
     head_skip_out: set | None = None,
+    grad_scale: float = 1.0,
 ):
     """Run taped ``FlowGlue.heads`` on a ``MeshDevice`` and backprop all ``world`` chips together.
 
@@ -620,6 +621,7 @@ def device_winner_loss_spmd(
                 stacked_bw,
                 weights=w,
                 signed_volume_weight=sv_w,
+                grad_scale=grad_scale,
             )
         loss_packed_tt = dev_res["loss_packed_tt"]
         loss_cols = dev_res["loss_cols"]
@@ -790,7 +792,8 @@ def device_winner_loss_spmd(
     seq_all = read_tok_all_t(seq_t, 147, torch.float32) if seq_t is not None else None
 
     ins_w = float(w.get("insertion_prediction", 1.0))
-    ins_loss_np, dz_ins = device_insertion_loss(ins_t, stacked_bw, weight=ins_w)
+    g_scale = float(grad_scale)
+    ins_loss_np, dz_ins = device_insertion_loss(ins_t, stacked_bw, weight=ins_w * g_scale)
 
     # Single vectorized multi-threaded float64 PyTorch loss+seed pass across all `n_ex` winners.
     per = _terms_torch_f64(
@@ -813,8 +816,9 @@ def device_winner_loss_spmd(
         loss_vec, grads = per[name]
         term_vals[name] = loss_vec.tolist()
         totals_non_ins += wt * loss_vec
+        wt_g = wt * g_scale
         for gk, g_arr in grads.items():
-            sg = g_arr if wt == 1.0 else (wt * g_arr)
+            sg = g_arr if wt_g == 1.0 else (wt_g * g_arr)
             seeds_all[gk] = sg if gk not in seeds_all else (seeds_all[gk] + sg)
 
     def _pad_seed_f32(t_f64: torch.Tensor, d_out: int) -> torch.Tensor:

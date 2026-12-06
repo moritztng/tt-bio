@@ -103,6 +103,7 @@ def prepare_heads_loss_host_tensors(
     *,
     run_seq: bool,
     weights: dict[str, float],
+    grad_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Precompute compact fp32 host tensors for on-device heads loss + seed evaluation.
 
@@ -126,6 +127,8 @@ def prepare_heads_loss_host_tensors(
     wt_seq = float(weights.get("sequence_prediction", 1.0))
     wt_ins = float(weights.get("insertion_prediction", 1.0))
 
+    g_norm = float(grad_scale)
+
     def _prep_fm(x1_raw, xt_raw, t_raw, sup, wt: float):
         t1 = _as_torch(t_raw).to(torch.float64)
         one_m_t_1d = 1.0 - t1
@@ -136,7 +139,7 @@ def prepare_heads_loss_host_tensors(
         # alpha[b, n] = w[b, n] * tw[b] / nres[b]  (0 outside sup)
         alpha = w * (tw / nres)[:, None]
         one_m_t_bn = one_m_t_1d[:, None].expand(n_ex, n_tok)
-        grad_scale = alpha * (-2.0 * wt) * one_m_t_bn
+        grad_scale_bn = alpha * (-2.0 * wt * g_norm) * one_m_t_bn
         x1 = _as_torch(x1_raw).to(torch.float32)
         xt = _as_torch(xt_raw).to(torch.float32)
         dx = (x1 - xt) * sup.to(torch.float32).unsqueeze(-1)
@@ -144,7 +147,7 @@ def prepare_heads_loss_host_tensors(
             _pad_tok(dx, n_pad).contiguous(),
             _pad_tok(one_m_t_bn.to(torch.float32), n_pad),
             _pad_tok(alpha.to(torch.float32), n_pad),
-            _pad_tok(grad_scale.to(torch.float32), n_pad),
+            _pad_tok(grad_scale_bn.to(torch.float32), n_pad),
         )
 
     dx_ca, omt_ca, alpha_ca, gscale_ca = _prep_fm(
@@ -169,7 +172,7 @@ def prepare_heads_loss_host_tensors(
         t_ll = _as_torch(batch["t"]["local_latents"]).to(torch.float64)
         active = ((t_ll >= 0.0) & (t_ll <= 1.0) & (nv > 0)).to(torch.float64)
         seq_scale_loss = lm.to(torch.float64) * (active / snv)[:, None]
-        seq_scale_grad = seq_scale_loss * wt_seq
+        seq_scale_grad = seq_scale_loss * (wt_seq * g_norm)
         slots.extend([
             _pad_tok(safe.to(torch.float32), n_pad),
             _pad_tok(seq_scale_loss.to(torch.float32), n_pad),
@@ -187,7 +190,7 @@ def prepare_heads_loss_host_tensors(
         snv_ins = nv_ins.clamp_min(1.0)
         has_ins = row_ins.any(-1).to(torch.float64)
         ins_scale_loss = row_ins.to(torch.float64) * (has_ins / snv_ins)[:, None]
-        ins_scale_grad = ins_scale_loss * wt_ins
+        ins_scale_grad = ins_scale_loss * (wt_ins * g_norm)
         slots.extend([
             _pad_tok(safe_ins.to(torch.float32), n_pad),
             _pad_tok(ins_scale_loss.to(torch.float32), n_pad),
@@ -311,6 +314,7 @@ def compute_heads_loss_and_seeds_device(
     *,
     weights: dict[str, float],
     signed_volume_weight: float = 0.0,
+    grad_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Compute all RFD4 head losses and fp32 gradient seeds strictly on the MeshDevice.
 
@@ -331,7 +335,7 @@ def compute_heads_loss_and_seeds_device(
     run_seq = seq_raw is not None
 
     prep = prepare_heads_loss_host_tensors(
-        stacked_bw, n_pad, run_seq=run_seq, weights=weights,
+        stacked_bw, n_pad, run_seq=run_seq, weights=weights, grad_scale=grad_scale,
     )
     had_ins = bool(prep["had_ins"] and ins_raw is not None)
 
@@ -503,7 +507,7 @@ def compute_heads_loss_and_seeds_device(
         sv_loss_np = np.asarray(sv_l, dtype=np.float64)
         dp_v = (
             torch.from_numpy(np.ascontiguousarray(dp, dtype=np.float64))
-            * (float(signed_volume_weight) * (1.0 - t_ca) * e_ca)
+            * (float(signed_volume_weight) * float(grad_scale) * (1.0 - t_ca) * e_ca)
         ).to(torch.float32)
         dp_pad = _pad_tok(dp_v, n_pad).contiguous()
         dp_tt = put_sharded(dp_pad, dev, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT)
