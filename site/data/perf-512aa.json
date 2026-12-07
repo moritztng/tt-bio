@@ -1849,13 +1849,13 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_batch": 0.15669,
+            "s_per_batch": 0.15251,
             "n": 7,
-            "spread_pct": 18.02,
+            "spread_pct": 10.01,
             "batch": 7,
             "aiclk_mhz": 1350,
             "versions": "tt-bio main de3699e07, ttnn None, qb1 p150a card 0",
-            "when": "2026-12-07T09:30:38Z",
+            "when": "2026-12-07T09:39:28Z",
             "fast": {
               "s_per_batch": 0.12069,
               "n": 7,
