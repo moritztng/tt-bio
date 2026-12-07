@@ -1348,12 +1348,12 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_fold": 3.251,
+            "s_per_fold": 3.17,
             "n": 4,
-            "spread_pct": 3.66,
+            "spread_pct": 0.73,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 2a3b3cc53 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 3",
-            "when": "2026-12-07T04:23:01Z",
+            "versions": "tt-bio main de3699e07 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-07T11:18:00Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)"
           },
           "h200": {
