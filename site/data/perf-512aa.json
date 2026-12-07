@@ -1000,19 +1000,19 @@
         "cells": {
           "p150a": {
             "status": "measured",
-            "s_per_design": 19.038,
+            "s_per_design": 20.722,
             "n": 4,
-            "spread_pct": 14.88,
+            "spread_pct": 8.95,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main b5710e1f2 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-03T18:42:43Z",
+            "versions": "tt-bio main de3699e07 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-07T09:14:56Z",
             "fast": {
-              "s_per_design": 18.308,
+              "s_per_design": 19.248,
               "n": 4,
-              "spread_pct": 21.69,
+              "spread_pct": 10.74,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 2fd61c730 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
-              "when": "2026-11-13T14:59:16Z"
+              "versions": "tt-bio main de3699e07 + harness perf/bmk/design_cell.py (wk/bmk-tt), ttnn 0.68.0, qb1 p150a card 0",
+              "when": "2026-12-07T09:20:16Z"
             }
           },
           "h200": {
