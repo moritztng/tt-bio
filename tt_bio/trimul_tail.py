@@ -2331,7 +2331,19 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     if T1_NOG:
         lay = [tuple(l[:3]) + (0,) for l in lay]
     groups = len(lay)
-    xn = alloc(shp) if T1_LN1 and groups > 1 else None
+    xn = None
+    if T1_LN1 and groups > 1:
+        try:
+            xn = alloc(shp)
+        except RuntimeError as exc:
+            if not is_alloc_refusal(exc):
+                raise
+            # DRAM fragmented: fall back to recomputing layer_norm per group (ln1=0) without lnpass widening.
+            lay = t1_layout(pkey, w8, False, il, mask is not None, nb,
+                            None if pair else t1_regroup(pkey, w8, il, mask is not None, nb))
+            if T1_NOG:
+                lay = [tuple(l[:3]) + (0,) for l in lay]
+            groups = len(lay)
     for g in range(groups):
         ln1 = 0 if xn is None else 1 if g == 0 else 2
         entry = _CACHE.get(key + (g, ln1, lay[g]))
