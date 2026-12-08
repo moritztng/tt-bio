@@ -5,6 +5,19 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Changed
+- **OpenDDE is about 4.0 % faster on Blackhole in normal mode.** Pair-stack and triangle-multiplication
+  precision/fusion levers are enabled by default on Blackhole (`BH_X8_N` in normal mode). On one Blackhole
+  p150a chip at 1350 MHz, a 512-residue fold drops from 36.57 to 35.06 s (-4.0 %). It passes the 11-set
+  accuracy grade (44 paired folds, seeds 101 to 104): top-pose median 0.175 A against the 0.60 A bar
+  (1.305 A between seeds, DockQ +0.0012, CA-lDDT +0.0003, docking 25/44 to 25/44). Blackhole normal folds
+  can differ from 0.53.0's for the same seed; Wormhole and Blackhole `--fast` are unchanged.
+
+### Fixed
+- **Triangle-multiplication scratch DRAM OOM fallback.** `_t1_launches` now catches DRAM allocation refusals
+  on its `xn` scratch buffer and falls back cleanly instead of failing on fragmented DRAM (such as cold
+  Wormhole folds around 678 to 679 tokens).
+
 ## [0.53.0] - 2026-12-08
 
 ### Changed
