@@ -608,10 +608,12 @@ PAIR16 = frozenset({"dit_z16", "dit_mask16"})
 # Blackhole normal already carries all three through BH_DIT. Plus dit_kc, the fp32 DiT attention's full k chunk on
 # Wormhole: -24.9 ms a 512 denoise step on the same probe, float64 error 1.00-1.01x today's in emulation (s2wh/kchunk_f64).
 WH_S2 = frozenset({"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"})
-# Wormhole normal fp32 DiT stack (GATED, pending WH 11-set normal grade): dit_mmgate, dit_shoist_mm, dit_step_mm,
-# dit_adaln_m5, dit_gres, dit_kv_res, dit_mask_mcast (all already in BH_NORMAL_LEVERS). Paired in-process A/B x4 on
-# cdk2x2 512, main 1b485f9ae, .110 chip 12, AICLK 1000 MHz (spd-m-opendde-7 wh_n_ab2/dit, 2026-12-07): warm1-3 median
-# -2.468 s (-3.09%, reps -2.468/-2.335/-2.472 s, 79.85 -> 77.38 s), pLDDT 0.758214 -> 0.758215.
+# Wormhole normal fp32 DiT stack: dit_mmgate, dit_shoist_mm, dit_step_mm, dit_adaln_m5, dit_gres, dit_kv_res,
+# dit_mask_mcast (all already in BH_NORMAL_LEVERS). Paired in-process A/B x4 on cdk2x2 512, main 1b485f9ae, .110 chip 12,
+# AICLK 1000 MHz (spd-m-opendde-7 wh_n_ab2/dit, 2026-12-07): warm1-3 median -2.468 s (-3.09%, reps -2.468/-2.335/-2.472 s,
+# 79.85 -> 77.38 s), pLDDT 0.758214 -> 0.758215. WH 11-set normal grade (44 paired folds, seeds 101-104, 2026-12-08): PASS,
+# top-pose median 0.146 A (bar 0.60 A, A/A floor 1.384 A), DockQ -0.0003 [-0.0029, +0.0021], CA-lDDT +0.0016 [+0.0011, +0.0022],
+# pLDDT +0.0000, ipTM -0.0001, docking 25/44 -> 25/44.
 WH_DIT_N = frozenset({"dit_mmgate", "dit_shoist_mm", "dit_step_mm", "dit_adaln_m5", "dit_gres", "dit_kv_res",
                       "dit_mask_mcast"})
 NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
@@ -735,12 +737,14 @@ FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS
 # Wormhole fast takes DIT_SEAM too (above), and WH_T1_3G as normal does. Same chip and protocol under --fast
 # (spd-bet-plancliff t1gf, 2026-11-30, AICLK median 1000 MHz in every fold), best warm fold off -> on:
 # 768 107.6 -> 90.9 s, 1088 273.4 -> 234.0 s; pLDDT +0.005 and +0.001. Not graded above 704, as normal.
-# Wormhole fast bf16 DiT + APB/T2 stack (GATED, pending WH 11-set fast grade): apb_sdpa, apb_qkvf, trimul_t2_psig,
-# adaln_at, dit_fc123g, dit_shard, dit_kl1, dit_mask8, dit_shoist_mm, dit_step_mm, edm_device. Paired in-process A/B x4
-# on cdk2x2 512, main 1b485f9ae, .111 chip 14, AICLK 1000 MHz (spd-m-opendde-7 wh_f_ab2/all, 2026-12-07): warm1-3 median
-# -2.166 s (-3.08%, reps -1.893/-2.299/-2.166 s, 70.32 -> 68.16 s), pLDDT 0.740747 -> 0.740875.
-WH_FAST_S2 = frozenset({"apb_sdpa", "apb_qkvf", "trimul_t2_psig", "adaln_at", "dit_fc123g", "dit_shard", "dit_kl1",
-                        "dit_mask8", "dit_shoist_mm", "dit_step_mm", "edm_device"})
+# Wormhole fast bf16 DiT + APB/T2 stack: apb_sdpa, apb_qkvf, trimul_t2_psig, dit_fc123g, dit_mask8, dit_shoist_mm,
+# dit_step_mm, edm_device (adaln_at, dit_shard, dit_kl1 are already in FAST_LEVERS). Paired in-process A/B x4 on
+# cdk2x2 512, main 1b485f9ae, .111 chip 14, AICLK 1000 MHz (spd-m-opendde-7 wh_f_ab2/all, 2026-12-07): warm1-3 median
+# -2.166 s (-3.08%, reps -1.893/-2.299/-2.166 s, 70.32 -> 68.16 s), pLDDT 0.740747 -> 0.740875. WH 11-set fast grade
+# (44 paired folds, seeds 101-104, 2026-12-08): PASS, top-pose median 0.311 A (bar 0.60 A, A/A floor 1.164 A), DockQ
+# +0.0061 [-0.0090, +0.0258], CA-lDDT +0.0000 [-0.0007, +0.0012], pLDDT +0.0001, ipTM -0.0007, docking 25/44 -> 26/44.
+WH_FAST_S2 = frozenset({"apb_sdpa", "apb_qkvf", "trimul_t2_psig", "dit_fc123g", "dit_mask8", "dit_shoist_mm",
+                        "dit_step_mm", "edm_device"})
 WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split",
                                    "trimul_t1_dram", "trunk_hifi2", "bres_ta_hifi3"}
                   | TRIATT_LN | TRIATT_K1 | DIT_SEAM | TRIATT_Q10 | TRIATT_LN_B8_FAST | PACKER | WH_DIT | WH_X8
@@ -751,14 +755,13 @@ WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "
 # Graded vs TT_BIO_LEVERS=none on the BH 11-set, 44 paired folds: PASS on the fast bar, same-seed top pose median 1.092 A
 # (A/A floor 1.241 A), pLDDT -0.0148 [-0.0212, -0.0091] (tolerance 0.03), CA-lDDT +0.0016, docking 24 -> 24 of 44.
 # Blackhole fast x8 + APB + bf16 DiT stack (GATED, pending BH 11-set fast grade): trimul_x8, pair_x8t, trimul_t1g8,
-# apb_sdpa, apb_qkvf, adaln_at, dit_fc123g, dit_shard, dit_mask8, dit_shoist_mm, dit_step_mm, dit_lean, dit_mmgate,
-# dit_gres, atom_ws, atom_gres, atom_kvcat (no trimul_t2_psig). Paired in-process A/B x4 on cdk2x2 512, main 996af1d97,
-# qb1 p150a card 2, AICLK 1350 MHz median (1343-1350, spd-m-opendde-7 bh_f_ab3/x8_apb_dit, 2026-12-08): median -2.063 s
-# (-6.01%, reps -1.920/-2.165/-1.962/-2.455 s, 34.31 -> 32.22 s), 100% deterministic across all 4 reps, pLDDT
-# 0.762423 -> 0.766591.
-BH_X8_F = (WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf", "adaln_at", "dit_fc123g", "dit_shard", "dit_mask8",
-                    "dit_shoist_mm", "dit_step_mm", "dit_lean", "dit_mmgate", "dit_gres", "atom_ws", "atom_gres",
-                    "atom_kvcat"})
+# apb_sdpa, apb_qkvf, dit_fc123g, dit_mask8, dit_shoist_mm, dit_step_mm, dit_lean, dit_mmgate, dit_gres, atom_ws,
+# atom_gres, atom_kvcat (no trimul_t2_psig; adaln_at and dit_shard are already in FAST_LEVERS). Paired in-process A/B x4
+# on cdk2x2 512, main 996af1d97, qb1 p150a card 2, AICLK 1350 MHz median (1343-1350, spd-m-opendde-7 bh_f_ab3/x8_apb_dit,
+# 2026-12-08): median -2.063 s (-6.01%, reps -1.920/-2.165/-1.962/-2.455 s, 34.31 -> 32.22 s), 100% deterministic across
+# all 4 reps, pLDDT 0.762423 -> 0.766591.
+BH_X8_F = (WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf", "dit_fc123g", "dit_mask8", "dit_shoist_mm", "dit_step_mm",
+                    "dit_lean", "dit_mmgate", "dit_gres", "atom_ws", "atom_gres", "atom_kvcat"})
 BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
