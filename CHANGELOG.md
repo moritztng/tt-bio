@@ -11,7 +11,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   p150a chip at 1350 MHz, a 512-residue fold drops from 36.57 to 35.06 s (-4.0 %). It passes the 11-set
   accuracy grade (44 paired folds, seeds 101 to 104): top-pose median 0.175 A against the 0.60 A bar
   (1.305 A between seeds, DockQ +0.0012, CA-lDDT +0.0003, docking 25/44 to 25/44). Blackhole normal folds
-  can differ from 0.53.0's for the same seed; Wormhole and Blackhole `--fast` are unchanged.
+  can differ from 0.53.0's for the same seed.
+- **OpenDDE is about 3.0 % faster on Wormhole in normal mode.** Pair-stack and triangle-multiplication
+  precision/fusion levers are enabled by default on Wormhole (`WH_X8_N` in normal mode). On one Wormhole
+  chip at 1000 MHz, a 512-residue fold drops from 76.46 to 74.18 s (-3.0 %). It passes the 11-set accuracy
+  grade (44 paired folds, seeds 101 to 104): top-pose median 0.193 A against the 0.60 A bar (1.154 A
+  between seeds, DockQ +0.0057, CA-lDDT +0.0004, docking 25/44 to 26/44). Wormhole normal folds can differ
+  from 0.53.0's for the same seed; `--fast` modes are unchanged.
 
 ### Fixed
 - **Triangle-multiplication scratch DRAM OOM fallback.** `_t1_launches` now catches DRAM allocation refusals
