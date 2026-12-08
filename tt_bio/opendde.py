@@ -719,11 +719,19 @@ BH_S15B = frozenset({"dit_kv_res"})
 # SDPA, gated out-projection and residual add in one program up to 512 tokens, -1.44 s a fold at 512 (ABBA,
 # 1200-1206 MHz). Above 512 the S15 site (pack grid + streaming SDPA) serves unchanged.
 BH_S16 = frozenset({"dit_lean", "triatt_sdpa_tail"})
+# Blackhole normal x8 + TRIMUL_HIFI2 + APB stack: trimul_x8, pair_x8t, trimul_t1g8, trimul_gin_hifi2,
+# trimul_bres_hifi2, apb_sdpa, apb_qkvf (no trimul_t2_psig, which is non-deterministic on BH). Paired in-process A/B x4
+# on cdk2x2 512, main 996af1d97, qb1 p150a card 2, AICLK 1350 MHz median (1337-1350, spd-m-opendde-7 bh_n_ab4/x8_h2_apb,
+# 2026-12-08): median -1.478 s (-4.04%, reps -1.574/-1.382/-1.341/-1.932 s, 36.57 -> 35.06 s), 100% deterministic across
+# all 4 reps, pLDDT 0.803776 -> 0.804543. BH 11-set normal grade (44 paired folds, seeds 101-104, 2026-12-08): PASS,
+# top-pose median 0.175 A (bar 0.60 A, A/A floor 1.305 A), DockQ +0.0012 [-0.0035, +0.0061], CA-lDDT +0.0003
+# [+0.0001, +0.0005], pLDDT -0.0002, ipTM -0.0015, docking 25/44 -> 25/44.
+BH_X8_N = WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf"} | TRIMUL_HIFI2
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"})
                     | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"}
                     | BH_S15 | BH_S15B | BH_S16
-                    | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM)
+                    | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM | BH_X8_N)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
