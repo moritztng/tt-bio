@@ -230,6 +230,7 @@ def eligible_ln_fwd(
     return_residual: bool = True,
     out_rstd: bool = False,
     out_mean: bool = False,
+    memory_config=None,
 ) -> bool:
     """Return True when `ln_fwd_fused` can serve the given operands in one BH/WH pass."""
     if not LN_FWD_FUSED or ttnn is None:
@@ -240,6 +241,9 @@ def eligible_ln_fwd(
 
     if x.dtype not in allowed_in or not _is_interleaved_tile(x):
         STATS["declined:x"] += 1
+        return False
+    if memory_config is not None and memory_config.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+        STATS["declined:memory_config"] += 1
         return False
     out_dt = x.dtype if out_dtype is None else out_dtype
     if out_dt not in allowed_out:
@@ -484,6 +488,7 @@ def _fallback_ln_fwd(
     return_residual: bool,
     out_rstd: bool,
     out_mean: bool,
+    memory_config=None,
 ):
     """Exact stock-ttnn fallback when an input is ineligible or fusion is disabled."""
     if res_in is not None:
@@ -494,13 +499,15 @@ def _fallback_ln_fwd(
         z_owned = False
 
     if rms:
-        y = ttnn.rms_norm(z_in, weight=weight, epsilon=eps)
+        y = ttnn.rms_norm(z_in, weight=weight, epsilon=eps,
+                          **({"memory_config": memory_config} if memory_config is not None else {}))
         if bias is not None:
             yb = ttnn.add(y, bias)
             ttnn.deallocate(y)
             y = yb
     else:
-        y = ttnn.layer_norm(z_in, weight=weight, bias=bias, epsilon=eps)
+        y = ttnn.layer_norm(z_in, weight=weight, bias=bias, epsilon=eps,
+                            **({"memory_config": memory_config} if memory_config is not None else {}))
 
     if out_dtype is not None and y.dtype != out_dtype:
         yc = ttnn.typecast(y, out_dtype)
@@ -559,6 +566,7 @@ def ln_fwd_fused(
     return_residual: bool = True,
     out_rstd: bool = False,
     out_mean: bool = False,
+    memory_config=None,
 ):
     """Single-pass Blackhole C++ `LayerNorm` / `RMSNorm` forward kernel.
 
@@ -594,14 +602,17 @@ def ln_fwd_fused(
         return_residual=return_residual,
         out_rstd=out_rstd,
         out_mean=out_mean,
+        memory_config=memory_config,
     ):
         return _fallback_ln_fwd(
             x, weight, bias, eps, out_dtype, rms, res_in, return_residual, out_rstd, out_mean,
+            memory_config=memory_config,
         )
 
     device = x.device()
     gs = device.compute_with_storage_grid_size()
-    mc = ttnn.DRAM_MEMORY_CONFIG
+    mc = ttnn.DRAM_MEMORY_CONFIG if memory_config is None else memory_config
+    dram_mc = ttnn.DRAM_MEMORY_CONFIG
     out_dt = x.dtype if out_dtype is None else out_dtype
     write_res = (res_in is not None) and bool(return_residual)
     write_rstd = bool(out_rstd)
@@ -614,16 +625,16 @@ def ln_fwd_fused(
         else ttnn.bfloat16
     )
     out_res = (
-        ttnn.allocate_tensor_on_device(x.shape, res_out_dt, ttnn.TILE_LAYOUT, device, mc)
+        ttnn.allocate_tensor_on_device(x.shape, res_out_dt, ttnn.TILE_LAYOUT, device, dram_mc)
         if write_res else None
     )
     stat_shape = ttnn.Shape([*tuple(int(d) for d in x.shape)[:-1], 1])
     out_rstd_t = (
-        ttnn.allocate_tensor_on_device(stat_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, mc)
+        ttnn.allocate_tensor_on_device(stat_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, dram_mc)
         if write_rstd else None
     )
     out_mean_t = (
-        ttnn.allocate_tensor_on_device(stat_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, mc)
+        ttnn.allocate_tensor_on_device(stat_shape, ttnn.float32, ttnn.TILE_LAYOUT, device, dram_mc)
         if write_mean else None
     )
 
@@ -641,6 +652,7 @@ def ln_fwd_fused(
         write_mean,
         float(eps),
         x.memory_config().buffer_type,
+        mc.buffer_type,
         None if res_in is None else res_in.memory_config().buffer_type,
         None if weight is None else weight.memory_config().buffer_type,
         None if bias is None else bias.memory_config().buffer_type,

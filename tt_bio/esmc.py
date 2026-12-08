@@ -269,10 +269,15 @@ _ESMC_QKRH_Q_BF16 = (env_flag("TT_BIO_ESMC_QKRH_Q_BF16", False)
 # on; ESMFold2 keeps ttnn.layer_norm (lm_ln_stock) until a fold grades it.
 _ESMC_LN_SPLIT = (env_flag("TT_BIO_ESMC_LN_SPLIT", False)
                   if os.environ.get("TT_BIO_ESMC_LN_SPLIT", "").strip() else None)
+# Single-pass C++ LayerNorm (tt_bio/rfd4/ln_fwd_fused.py, systolic matmul row reduction + L1-resident row tiles)
+# for shapes ln_split declines (300M/600M batch 7 x 544: 119 tile rows, wt 30/36). Off until A/B graded.
+_ESMC_LN_FWD = env_flag("TT_BIO_ESMC_LN_FWD", False)
+#: [calls served by ln_fwd_fused, declined], read by the A/B harness.
+LN_FWD_STATS = [0, 0]
 
 
 def _ln(x, weight, bias, ck, memory_config=None):
-    """ttnn.layer_norm(x, weight, bias, eps 1e-5), through ln_split when it is on and serves the shape."""
+    """ttnn.layer_norm(x, weight, bias, eps 1e-5), through ln_split or ln_fwd_fused when on and eligible."""
     on = _ESMC_LN_SPLIT
     if on is None:
         from tt_bio import tenstorrent
@@ -282,6 +287,12 @@ def _ln(x, weight, bias, ck, memory_config=None):
         y = ln_split.layer_norm(x, weight, bias, 1e-5, memory_config)
         if y is not None:
             return y
+    if _ESMC_LN_FWD:
+        from tt_bio.rfd4 import ln_fwd_fused as LNF
+        if LNF.eligible_ln_fwd(x, weight, bias, memory_config=memory_config):
+            LN_FWD_STATS[0] += 1
+            return LNF.ln_fwd_fused(x, weight, bias, eps=1e-5, memory_config=memory_config)
+        LN_FWD_STATS[1] += 1
     return ttnn.layer_norm(x, weight=weight, bias=bias, epsilon=1e-5, compute_kernel_config=ck,
                            memory_config=memory_config)
 
@@ -561,6 +572,8 @@ FFN_LN_L1_STATS = [0, 0]
 _ESMC_FAST_RESID_BF16 = env_flag("TT_BIO_ESMC_FAST_RESID_BF16", True)
 #: [qkv split matmuls, residual-fused projections] served, read by the A/B harness.
 MM_FUSE_STATS = [0, 0]
+# A/B switch (off): serve residual-fused projections via tt_bio.mm_resid instead of dit_minimal_matmul_addcmul_fused.
+_LIN_RESID_MM = env_flag("TT_BIO_ESMC_LIN_RESID_MM", False)
 LIN6B_STATS = [0]  # projections served by _lin6b_program
 
 
@@ -743,6 +756,11 @@ class _MMLin:
         """resid + x @ w in one matmul, or None where it does not serve (the caller adds)."""
         if not (_ESMC_MM_RESID and w.dtype == ttnn.bfloat16 and self._mm_ok(x, w)):
             return None
+        if _LIN_RESID_MM and _ESMC_MM_CFG:
+            out = self._lin_resid_mm(x, w, resid)
+            if out is not None:
+                MM_FUSE_STATS[1] += 1
+                return out
         n = int(w.shape[-1])
         ones = getattr(self, "_ones_row", None)
         if ones is None or int(ones.shape[-1]) != n:
@@ -756,6 +774,19 @@ class _MMLin:
             return None
         MM_FUSE_STATS[1] += 1
         return out
+
+    def _lin_resid_mm(self, x, w, resid):
+        """resid + x @ w through tt_bio.mm_resid (kernels/mm_gate MM_RESID) at _mm_config's blocking."""
+        from tt_bio import mm_resid
+        n = int(w.shape[-1])
+        zero = getattr(self, "_zero_row", None)
+        if zero is None or int(zero.shape[-1]) != n:
+            zero = self._zero_row = ttnn.from_torch(torch.zeros(1, n), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                                    device=x.device())
+        c = _mm_config(x, w, self.mm_exact_acc)["config"]
+        g = c.compute_with_storage_grid_size
+        cfg = (c.M_block_size, c.K_block_size, c.N_block_size, c.subblock_h, c.subblock_w)
+        return mm_resid.matmul_add(x, w, zero, resid, cfg, (int(g.x), int(g.y)), self._mm_ck(w))
 
     def _lin(self, x, w, bias=None, dtype=None, **kw):
         mm = self._mm_on()
@@ -1447,7 +1478,7 @@ class SwiGLUFFN(_MMLin, Module):
         if (x_norm is None and _ESMC_FFN_LN_L1 and getattr(self, "lm_large", True) is False
                 and key not in _FFN_LN_L1_REFUSED):
             try:
-                x_norm = ttnn.layer_norm(x, memory_config=ttnn.L1_MEMORY_CONFIG, **ln)
+                x_norm = _ln(x, self.norm_weight, self.norm_bias, ck, ttnn.L1_MEMORY_CONFIG)
                 FFN_LN_L1_STATS[0] += 1
             except Exception as exc:
                 if not _is_alloc_refusal(exc):
@@ -1954,10 +1985,7 @@ class ESMCModel(Module):
         x = self.embed(tokens)
         for block in self.blocks:
             x = block(x, cos, sin, attn_mask, key_valid)
-        emb = ttnn.layer_norm(
-            x, weight=self.norm_weight, epsilon=1e-5,
-            compute_kernel_config=self.compute_kernel_config,
-        )
+        emb = _ln(x, self.norm_weight, None, self.compute_kernel_config)
         ttnn.deallocate(x)
         logits = self.head(emb) if want_logits else None
         return logits, emb
