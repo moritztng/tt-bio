@@ -616,10 +616,16 @@ WH_S2 = frozenset({"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"})
 # pLDDT +0.0000, ipTM -0.0001, docking 25/44 -> 25/44.
 WH_DIT_N = frozenset({"dit_mmgate", "dit_shoist_mm", "dit_step_mm", "dit_adaln_m5", "dit_gres", "dit_kv_res",
                       "dit_mask_mcast"})
+# Wormhole normal x8 + APB/T2 stack (GATED, pending WH 11-set normal grade): trimul_x8, pair_x8t, trimul_t1g8,
+# apb_sdpa, apb_qkvf, trimul_t2_psig. Paired in-process A/B x4 on cdk2x2 512, main 1b485f9ae, .112 chip 5, AICLK
+# 1000 MHz (spd-m-opendde-7 wh_n_ab3/x8_apb, 2026-12-08): warm1-3 median -2.360 s (-2.99%, reps -2.294/-2.841/-2.360 s,
+# 79.059 -> 76.458 s), 100% deterministic across all 4 reps, pLDDT 0.758214 -> 0.748844. Disjoint from WH_DIT_N
+# (-3.09%, landed in c7c513ef1f). Subtracted from BH_NORMAL_LEVERS (BH uses BH_X8_N without trimul_t2_psig).
+WH_X8_N = WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf", "trimul_t2_psig"}
 NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram",
                     "transition_b8", "ws_b8_plain", "trimul_t1_c512", "dit_qbox", "dit_qkvf",
-                    "dit_rec_k"} | WH_APB | WH_S2 | WH_DIT_N)
+                    "dit_rec_k"} | WH_APB | WH_S2 | WH_DIT_N | WH_X8_N)
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # route (trimul_bres_bh), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
@@ -725,7 +731,7 @@ BH_S16 = frozenset({"dit_lean", "triatt_sdpa_tail"})
 # spd-m-opendde-7 bh_n_ab4/x8_h2_apb, 2026-12-08): median -1.478 s (-4.04%, reps -1.574/-1.382/-1.341/-1.932 s,
 # 36.57 -> 35.06 s), 100% deterministic across all 4 reps, pLDDT 0.803776 -> 0.804543.
 BH_X8_N = WH_X8 | TRIMUL_HIFI2 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf"}
-BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"})
+BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"} - WH_X8_N)
                     | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"}
                     | BH_S15 | BH_S15B | BH_S16
