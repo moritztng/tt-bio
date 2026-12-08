@@ -78,6 +78,8 @@ def test_t1_xn_alloc_refusal_falls_back_to_ln1_zero(monkeypatch):
         k = SimpleNamespace(common_runtime_args=[])
         return {"kernels": (k, k, k), "sems": [], "cbs": [], "mc": []}
 
+    from tt_bio import tenstorrent as T
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: 1461760)
     monkeypatch.setattr(TT, "t1_eligible", lambda *a, **kw: None)
     monkeypatch.setattr(TT, "T1_LN1", True)
     monkeypatch.setattr(TT, "_CACHE", {})

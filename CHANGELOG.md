@@ -5,6 +5,18 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-08
+
+### Changed
+- **OpenDDE is about 3.1 % faster on Wormhole in both normal and `--fast` modes.** Diffusion transformer
+  and pair-stack precision/fusion levers are enabled by default on Wormhole (`WH_DIT_N` in normal mode and
+  `WH_FAST_S2` in `--fast` mode). On one Wormhole chip at 1000 MHz, a 512-residue fold drops from 79.85 to
+  77.38 s (-3.1 %) in normal mode and from 70.32 to 68.16 s (-3.1 %) with `--fast`. Both modes pass the
+  11-set accuracy grade (44 paired folds, seeds 101 to 104): normal top-pose median 0.146 A against the
+  0.60 A bar (1.384 A between seeds, DockQ -0.0003, CA-lDDT +0.0016, docking 25/44 to 25/44); `--fast`
+  top-pose median 0.311 A (1.164 A between seeds, DockQ +0.0061, CA-lDDT 0.0000, docking 25/44 to 26/44).
+  Wormhole folds can differ from 0.52.0's for the same seed; Blackhole is unchanged.
+
 ## [0.52.0] - 2026-12-06
 
 ### Added
