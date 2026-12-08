@@ -717,11 +717,17 @@ BH_S15B = frozenset({"dit_kv_res"})
 # SDPA, gated out-projection and residual add in one program up to 512 tokens, -1.44 s a fold at 512 (ABBA,
 # 1200-1206 MHz). Above 512 the S15 site (pack grid + streaming SDPA) serves unchanged.
 BH_S16 = frozenset({"dit_lean", "triatt_sdpa_tail"})
+# Blackhole normal x8 + TRIMUL_HIFI2 + APB stack (GATED, pending BH 11-set normal grade): trimul_x8, pair_x8t,
+# trimul_t1g8, trimul_gin_hifi2, trimul_bres_hifi2, apb_sdpa, apb_qkvf (no trimul_t2_psig, which is non-deterministic
+# on BH). Paired in-process A/B x4 on cdk2x2 512, main 996af1d97, qb1 p150a card 2, AICLK 1350 MHz median (1337-1350,
+# spd-m-opendde-7 bh_n_ab4/x8_h2_apb, 2026-12-08): median -1.478 s (-4.04%, reps -1.574/-1.382/-1.341/-1.932 s,
+# 36.57 -> 35.06 s), 100% deterministic across all 4 reps, pLDDT 0.803776 -> 0.804543.
+BH_X8_N = WH_X8 | TRIMUL_HIFI2 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf"}
 BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"})
                     | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"}
                     | BH_S15 | BH_S15B | BH_S16
-                    | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM)
+                    | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM | BH_X8_N)
 FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS_CHAIN
 # Wormhole fast also runs T1 on OpenDDE's c_z 384 pair (trimul_t1_c384). WH 11-set fast grade, FAST_LEVERS vs +
 # trimul_t1_c384 (spd-integrate gpsf, 2026-10-17, 44 paired folds): PASS, CA-lDDT -0.0005 [-0.0016, +0.0002], pLDDT
@@ -744,7 +750,16 @@ WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "
 # 2026-11-04): 47.20 -> 36.32 s (-23.1 %).
 # Graded vs TT_BIO_LEVERS=none on the BH 11-set, 44 paired folds: PASS on the fast bar, same-seed top pose median 1.092 A
 # (A/A floor 1.241 A), pLDDT -0.0148 [-0.0212, -0.0091] (tolerance 0.03), CA-lDDT +0.0016, docking 24 -> 24 of 44.
-BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK
+# Blackhole fast x8 + APB + bf16 DiT stack (GATED, pending BH 11-set fast grade): trimul_x8, pair_x8t, trimul_t1g8,
+# apb_sdpa, apb_qkvf, adaln_at, dit_fc123g, dit_shard, dit_mask8, dit_shoist_mm, dit_step_mm, dit_lean, dit_mmgate,
+# dit_gres, atom_ws, atom_gres, atom_kvcat (no trimul_t2_psig). Paired in-process A/B x4 on cdk2x2 512, main 996af1d97,
+# qb1 p150a card 2, AICLK 1350 MHz median (1343-1350, spd-m-opendde-7 bh_f_ab3/x8_apb_dit, 2026-12-08): median -2.063 s
+# (-6.01%, reps -1.920/-2.165/-1.962/-2.455 s, 34.31 -> 32.22 s), 100% deterministic across all 4 reps, pLDDT
+# 0.762423 -> 0.766591.
+BH_X8_F = (WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf", "adaln_at", "dit_fc123g", "dit_shard", "dit_mask8",
+                    "dit_shoist_mm", "dit_step_mm", "dit_lean", "dit_mmgate", "dit_gres", "atom_ws", "atom_gres",
+                    "atom_kvcat"})
+BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
 # c384 15.76 -> 11.05 ms per call (1000 MHz, spd-m-opendde lbg). Galaxy chip, separate-process ABBA, 2 warm folds per
