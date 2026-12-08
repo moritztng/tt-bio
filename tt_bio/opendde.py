@@ -763,12 +763,14 @@ WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "
 # 2026-11-04): 47.20 -> 36.32 s (-23.1 %).
 # Graded vs TT_BIO_LEVERS=none on the BH 11-set, 44 paired folds: PASS on the fast bar, same-seed top pose median 1.092 A
 # (A/A floor 1.241 A), pLDDT -0.0148 [-0.0212, -0.0091] (tolerance 0.03), CA-lDDT +0.0016, docking 24 -> 24 of 44.
-# Blackhole fast x8 + APB + bf16 DiT stack (GATED, pending BH 11-set fast grade): trimul_x8, pair_x8t, trimul_t1g8,
-# apb_sdpa, apb_qkvf, dit_fc123g, dit_mask8, dit_shoist_mm, dit_step_mm, dit_lean, dit_mmgate, dit_gres, atom_ws,
-# atom_gres, atom_kvcat (no trimul_t2_psig; adaln_at and dit_shard are already in FAST_LEVERS). Paired in-process A/B x4
-# on cdk2x2 512, main 996af1d97, qb1 p150a card 2, AICLK 1350 MHz median (1343-1350, spd-m-opendde-7 bh_f_ab3/x8_apb_dit,
-# 2026-12-08): median -2.063 s (-6.01%, reps -1.920/-2.165/-1.962/-2.455 s, 34.31 -> 32.22 s), 100% deterministic across
-# all 4 reps, pLDDT 0.762423 -> 0.766591.
+# Blackhole fast x8 + APB + bf16 DiT stack: trimul_x8, pair_x8t, trimul_t1g8, apb_sdpa, apb_qkvf, dit_fc123g,
+# dit_mask8, dit_shoist_mm, dit_step_mm, dit_lean, dit_mmgate, dit_gres, atom_ws, atom_gres, atom_kvcat (no
+# trimul_t2_psig; adaln_at and dit_shard are already in FAST_LEVERS). Paired in-process A/B x4 on cdk2x2 512,
+# main 996af1d97, qb1 p150a card 2, AICLK 1350 MHz median (1343-1350, spd-m-opendde-7 bh_f_ab3/x8_apb_dit,
+# 2026-12-08): median -2.063 s (-6.01%, reps -1.920/-2.165/-1.962/-2.455 s, 34.31 -> 32.22 s), 100% deterministic
+# across all 4 reps, pLDDT 0.762423 -> 0.766591. BH 11-set fast grade (44 paired folds, seeds 101-104, 2026-12-08):
+# PASS, top-pose median 0.522 A (A/A floor 1.279 A), DockQ +0.0132 [-0.0131, +0.0572], CA-lDDT +0.0007
+# [-0.0004, +0.0019], pLDDT +0.0002 [-0.0004, +0.0009], ipTM +0.0085, docking 25/44 -> 26/44.
 BH_X8_F = (WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf", "dit_fc123g", "dit_mask8", "dit_shoist_mm", "dit_step_mm",
                     "dit_lean", "dit_mmgate", "dit_gres", "atom_ws", "atom_gres", "atom_kvcat"})
 BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
