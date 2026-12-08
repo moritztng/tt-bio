@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-08
+
 ### Changed
 - **OpenDDE is about 3.1 % faster on Wormhole in both normal and `--fast` modes.** Diffusion transformer
   and pair-stack precision/fusion levers are enabled by default on Wormhole (`WH_DIT_N` in normal mode and
