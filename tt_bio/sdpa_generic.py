@@ -1214,7 +1214,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
         assert css is None, "pv_l1acc and css both patch the compute kernel"
         compute_src = str(pv_l1acc_kernel_dir() / "compute/sdpa.cpp")
     if mask_preload:
-        assert css is None and not pv_l1acc, "mask_preload runs tt_bio's own compute kernel"
+        assert not pv_l1acc, "mask_preload runs tt_bio's own compute kernel"
         assert not (streaming or linear_work), "mask_preload is not built with streaming or the pack grid"
         compute_src = str(Path(__file__).resolve().parent / "kernels/triatt_sdpa/compute/sdpa.cpp")
 

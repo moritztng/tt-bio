@@ -95,3 +95,63 @@ def test_dit_swiglu_packed(device, mem_name):
     ref64 = a64 * F.silu(g64)
     maxabs = (got - ref64).abs().max().item()
     assert maxabs < 5e-2, f"swiglu_fwd_packed {mem_name} maxabs={maxabs}"
+
+
+def test_atom_sdpa_css_merged_mask_preload(device):
+    torch.manual_seed(2)
+    B, H, N, D = 1, 4, 256, 32
+    chunk = 64
+    scale = D ** -0.5
+    q = torch.randn(B, H, N, D, dtype=torch.bfloat16)
+    k = torch.randn(B, H, N, D, dtype=torch.bfloat16)
+    v = torch.randn(B, H, N, D, dtype=torch.bfloat16)
+    nq = N // chunk
+    occ = torch.zeros(nq, nq, dtype=torch.bool)
+    for i in range(nq):
+        occ[i, i] = True
+        if i + 1 < nq:
+            occ[i, i + 1] = True
+    mask = torch.full((B, H, N, N), -1e4, dtype=torch.bfloat16)
+    for i in range(nq):
+        for j in range(nq):
+            if occ[i, j]:
+                mask[:, :, i * chunk:(i + 1) * chunk, j * chunk:(j + 1) * chunk] = (
+                    torch.randn(B, H, chunk, chunk, dtype=torch.bfloat16) * 0.5
+                )
+
+    qt, kt, vt, mt = (_to_tt(x, device) for x in (q, k, v, mask))
+    rows, counts = SG.css_lists(occ)
+    lists_dev = ttnn.from_torch(
+        rows.reshape(1, 1, nq, -1), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    ckc = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+        fp32_dest_acc_en=True, packer_l1_acc=True,
+    )
+    g = device.compute_with_storage_grid_size()
+    o_ref = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([B, H, N, D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
+    )
+    SG.sdpa(
+        device, qt, kt, vt, mt, o_ref, chunk, chunk, (g.x, g.y),
+        (ckc.math_fidelity, ckc.math_approx_mode, ckc.fp32_dest_acc_en, False),
+        scale, css=(lists_dev, counts),
+    )
+    ref_h = ttnn.to_torch(ttnn.experimental.nlp_concat_heads(o_ref))
+
+    o_mp = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([B, 1, N, H * D]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG,
+    )
+    SG.sdpa(
+        device, qt, kt, vt, mt, o_mp, chunk, chunk, (g.x, g.y),
+        (ckc.math_fidelity, ckc.math_approx_mode, ckc.fp32_dest_acc_en, False),
+        scale, css=(lists_dev, counts), merged_out=True, mask_preload=True,
+    )
+    got_h = ttnn.to_torch(o_mp)
+
+    scores64 = torch.matmul(q.double(), k.double().transpose(-2, -1)) * scale + (mask.double() * scale)
+    ref64 = torch.matmul(torch.softmax(scores64, dim=-1), v.double()).permute(0, 2, 1, 3).reshape(B, 1, N, H * D)
+    err_ref = (ref_h.double() - ref64).abs().max().item()
+    err_mp = (got_h.double() - ref64).abs().max().item()
+    assert err_mp <= max(err_ref * 1.5, 2e-2), f"css mask_preload err {err_mp} vs stock {err_ref}"

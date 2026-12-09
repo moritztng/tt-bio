@@ -2414,7 +2414,11 @@ void sdpa_inner_loop(
         uint32_t k_chunk_end;
         if constexpr (sdpa_type == STANDARD) {
             // loop while k_low < q_high => (k_chunk * Sk_chunk_t) < q_high_idx.
+#ifdef CSS_W
+            k_chunk_end = get_arg_val<uint32_t>(CSS_COUNT_ARG + q_low_idx / Sq_chunk_t);
+#else
             k_chunk_end = (q_high_idx + Sk_chunk_t - 1) / Sk_chunk_t;
+#endif
         } else {  // RING or JOINT.
             k_chunk_end = iter_k_chunk_end;
         }
