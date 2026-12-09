@@ -36,8 +36,16 @@ from .envflags import env_flag
 # 0.688 A (floor 1.208 A), CA-lDDT +0.0014 [-0.0010, +0.0048], docking 18 -> 20/44; OpenBind-0 0.519 A (floor 1.898 A),
 # CA-lDDT +0.0004 [-0.0004, +0.0014], docking 26 -> 28/44. 512-token page fold on a p300c chip at 1350 MHz,
 # off/on/on/off processes (pnb): OpenFold3 11.39 -> 9.72 s, OpenBind-0 12.67 -> 11.54 s.
+# Blackhole normal adds the 6-lever h2_6 trunk stack (trimul_bres, trimul_bres_hifi2, triatt_hifi2, apb_ln,
+# trimul_sig6, ws_psilu) on the 11-set normal grade (bh_n_g1, qb1/qb2, 44 paired folds per model, 0 failed,
+# 2026-12-09), PASS on both: OpenFold3 DockQ +0.0197 [-0.0385, +0.0968], CA-lDDT +0.0018 [-0.0017, +0.0062],
+# pLDDT +0.0030, top pose median 0.978 A (floor 1.704 A), docking 19 -> 20/44; OpenBind-0 DockQ -0.0025
+# [-0.0138, +0.0071], CA-lDDT -0.0003 [-0.0021, +0.0017], pLDDT +0.0000, top pose median 0.451 A (floor 1.156 A),
+# docking 26 -> 25/44. 512-token page fold on qb1 p150a at 1350 MHz: OpenBind-0 10.167 -> 9.840 s (-3.22 %, bh_n_ab3;
+# n_h2 -5.21 % OF3 / -3.39 % OB, bh_n_ab2); 11-complex warm 5-sample median -1.60 % OF3 / -1.64 % OB.
 NORMAL_LEVERS = _T.NORMAL_LEVERS - {"transition_bw", "transition_shard"} | {
-    "dit_qsplit", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "ws_l1dest", "triatt_ln", "edm_device", "atom_l1"}
+    "dit_qsplit", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "ws_l1dest", "triatt_ln", "edm_device",
+    "atom_l1", "trimul_bres", "trimul_bres_hifi2", "triatt_hifi2", "apb_ln", "trimul_sig6", "ws_psilu"}
 # T1's DRAM-share cap (`tenstorrent._t1_cap`, was trimul_t1_2g) lets T1 serve above ~1180 tokens, where a + b + g_out pass its 1 GiB cap and every trimul fell back to
 # the gated-move channel loop. Inert at and below 1024 (T1 already serves there). 1536-token OpenFold3 fold, p300c:
 # fast 87.8 -> 64.2 s, normal 89.0 -> 72.1 s. On Wormhole T1 also needs the chunking gate open, which it is only to
@@ -169,7 +177,8 @@ FAST_LEVERS = NORMAL_LEVERS | {"dit_s16", "diffusion_bf16", "trimul_t1", "trimul
 # OpenFold3 top pose median 0.398 A (floor 1.010 A), CA-lDDT +0.0005 [-0.0012, +0.0025], docking 20 -> 21/44;
 # OpenBind-0 0.633 A (floor 0.813 A), CA-lDDT -0.0004 [-0.0017, +0.0007], docking 27 -> 27/44. 512-token page fold on a
 # Galaxy chip at 1000 MHz, off/on/on/off processes (pnw): OpenFold3 25.20 -> 20.02 s, OpenBind-0 25.27 -> 20.03 s.
-WH_NORMAL_LEVERS = NORMAL_LEVERS - {"trimul_t2cm"} | {"trimul_bres"}
+WH_NORMAL_LEVERS = NORMAL_LEVERS - {
+    "trimul_t2cm", "trimul_bres_hifi2", "triatt_hifi2", "apb_ln", "trimul_sig6", "ws_psilu"}
 # Per-model additions to the normal set, each with the grade the other model failed. OpenFold3 takes the bf16 DiT in
 # normal mode; OpenBind-0 failed its Wormhole grade and keeps the fp32 DiT on both parts.
 # Wormhole, the stack dit_s16, diffusion_bf16, dit_fuse, dit_l1 on top of WH_NORMAL_LEVERS, 11-set normal grade, paired
