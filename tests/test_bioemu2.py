@@ -168,3 +168,34 @@ def test_sample_edm_and_write_cif(tmp_path: Path):
 def test_featurize_rejects_empty_chains():
     with pytest.raises(ValueError):
         featurize_chains([])
+
+
+def test_build_atom_token_matrices_exact_parity():
+    from tt_bio.bioemu2.reference import (
+        broadcast_tokens_to_atoms,
+        build_atom_token_matrices,
+        gather_center_tokens_from_atomic,
+    )
+
+    sf = featurize_chains([{"type": "protein", "id": "A", "sequence": "GYDPETGTWG"}])
+    feats = sf.feats
+    atom_to_token_ids = feats["token_idx_at_atom"]
+    is_padded_atom = ~feats["atom_pad_mask"].bool()
+    token_center_atom_index = feats["token_center_atom_index"]
+    token_pad_mask = feats["token_pad_mask"].bool()
+    T = int(token_pad_mask.shape[1])
+    N = int(atom_to_token_ids.shape[1])
+
+    bcast, gather = build_atom_token_matrices(
+        atom_to_token_ids, is_padded_atom, token_center_atom_index, token_pad_mask, T
+    )
+    assert bcast.shape == (1, N, T)
+    assert gather.shape == (1, T, N)
+
+    torch.manual_seed(7)
+    s = torch.randn(1, T, 64)
+    q = torch.randn(1, N, 32)
+    ref_s2q = broadcast_tokens_to_atoms(s, atom_to_token_ids, is_padded_atom, 1)
+    ref_q2s = gather_center_tokens_from_atomic(q, token_center_atom_index, token_pad_mask, 1)
+    assert torch.equal(torch.matmul(bcast, s), ref_s2q)
+    assert torch.equal(torch.matmul(gather, q), ref_q2s)
