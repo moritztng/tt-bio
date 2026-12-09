@@ -925,7 +925,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     p = plan(q, kp, vp, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split,
              kv_buffer_factor, rows, boxes, streaming=streaming)
     if kv_resident:
-        assert qkv_fused is not None and not (kv_chain or streaming), "kv_resident: the qkv_fused reader, no K/V chain"
+        assert (qkv_fused is not None or out_merged is not None) and not (kv_chain or streaming), (
+            "kv_resident: the qkv_fused reader, no K/V chain")
         whole = plan(q, kp, vp, mask, out, q_chunk_size, k_chunk_size, grid, ckc, scale, split, p["k_num_chunks"],
                      rows, boxes)
         kv_resident = cb_fits_l1(whole, q_dtype=q.dtype, k_dtype=kp.dtype, v_dtype=vp.dtype, mask_dtype=mask.dtype,
@@ -1120,9 +1121,11 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
                        AF_NB=str(atom_frame[0]), AF_LEAD_T=str(atom_frame[2] // TILE),
                        AF_KV_W=str(int(kp.padded_shape[-1]) // TILE),
                        AF_V_OFF_T=str(C_ // TILE if kvcat else 0))
+    w_extra = {}
     if out_merged is not None:
-        # QKV_FUSED_W = DHT_FUSED leaves every read-side skip of the twin at zero; only the writer moves.
-        defines.update(QKV_FUSED_W=str(p["DHt"]), DHT_FUSED=str(p["DHt"]),
+        # Only the writer takes the fused-width layout; keeping QKV_FUSED_W off the reader lets
+        # qkv_fused_kernel_dir()'s reader serve separate q/k/v tensors with KV_RESIDENT active.
+        w_extra.update(QKV_FUSED_W=str(p["DHt"]), DHT_FUSED=str(p["DHt"]),
                        OUT_FUSED_W=str(int(out.padded_shape[-1]) // TILE),
                        QKV_ROWS_T=str(int(out.padded_shape[2]) // TILE))
     if css is not None:
@@ -1190,6 +1193,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
             if any(len(c) > 1 for c in spans.values()):
                 defines["MASK_CHAIN"] = "1"
     dlist = sorted(defines.items())
+    wlist = sorted({**defines, **w_extra}.items()) if w_extra else dlist
 
     kd = kernel_dir or _kdir()
     stock = _kdir()
@@ -1198,6 +1202,8 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     compute_src = str(Path(kd) / "compute/sdpa.cpp")
     if not Path(reader_src).exists():
         reader_src = str(stock / "dataflow/reader_interleaved.cpp")
+    if kv_resident and out_merged is not None:
+        reader_src = str(qkv_fused_kernel_dir() / "dataflow/reader_interleaved.cpp")
     if not Path(writer_src).exists():
         writer_src = str(stock / "dataflow/writer_interleaved.cpp")
     if out_merged is not None:
@@ -1282,7 +1288,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
             config=ttnn.ReaderConfigDescriptor()),
         ttnn.KernelDescriptor(
             kernel_source=writer_src, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-            core_ranges=core_grid, compile_time_args=writer_ct, defines=dlist, runtime_args=wr,
+            core_ranges=core_grid, compile_time_args=writer_ct, defines=wlist, runtime_args=wr,
             config=ttnn.WriterConfigDescriptor()),
         ttnn.KernelDescriptor(
             kernel_source=compute_src, source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
