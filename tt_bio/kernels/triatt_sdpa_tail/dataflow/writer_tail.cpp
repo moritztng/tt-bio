@@ -78,6 +78,7 @@ void kernel_main() {
     const uint32_t STAGE = R * Sq_chunk_t * get_tile_size(cb_t_scratch);
 
     const uint32_t tb = get_tile_size(cb_out);
+    const uint32_t wo_tb = get_tile_size(cb_wo);
     const uint32_t g_tb = get_tile_size(cb_gate_in);
     const uint32_t q0 = local_q_start * Sq_chunk_t;
 
@@ -123,7 +124,7 @@ void kernel_main() {
     cb_reserve_back(cb_wo, NQH);
     {
         uint32_t wp = get_write_ptr(cb_wo);
-        for (uint32_t k = 0; k < NQH; ++k, wp += tb) {
+        for (uint32_t k = 0; k < NQH; ++k, wp += wo_tb) {
             noc_async_read_page(k * NQH + nq, wo_acc, wp);
         }
         noc_async_read_barrier();
