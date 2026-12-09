@@ -81,6 +81,33 @@ def gather_center_tokens_from_atomic(
     return x_tok.reshape(B * M, T, D)
 
 
+def build_atom_token_matrices(
+    atom_to_token_ids: Tensor,
+    is_padded_atom: Tensor,
+    token_center_atom_index: Tensor,
+    token_pad_mask: Tensor,
+    num_tokens: int,
+) -> tuple[Tensor, Tensor]:
+    """Build exact 0/1 indicator matrices for on-device token<->atom scatter/gather.
+
+    Returns ``(bcast_mat [1, N, T], gather_mat [1, T, N])`` in float32 such that:
+    - ``bcast_mat @ s`` matches ``broadcast_tokens_to_atoms(s, ...)``
+    - ``gather_mat @ q`` matches ``gather_center_tokens_from_atomic(q, ...)``
+    """
+    n_atoms = int(atom_to_token_ids.shape[1])
+    n_tokens = int(num_tokens)
+    bcast = torch.zeros((1, n_atoms, n_tokens), dtype=torch.float32)
+    valid_a = (~is_padded_atom[0].bool()).nonzero(as_tuple=False).squeeze(-1)
+    if valid_a.numel() > 0:
+        bcast[0, valid_a, atom_to_token_ids[0, valid_a].long()] = 1.0
+
+    gather = torch.zeros((1, n_tokens, n_atoms), dtype=torch.float32)
+    valid_t = token_pad_mask[0].bool().nonzero(as_tuple=False).squeeze(-1)
+    if valid_t.numel() > 0:
+        gather[0, valid_t, token_center_atom_index[0, valid_t].long()] = 1.0
+    return bcast, gather
+
+
 def broadcast_token_pair_to_atom_window(
     z: Tensor,
     atom_to_token_ids: Tensor,

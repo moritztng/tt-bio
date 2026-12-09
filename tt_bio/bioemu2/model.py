@@ -22,6 +22,7 @@ from .reference import (
     BioMoaReference,
     broadcast_token_pair_to_atom_window,
     broadcast_tokens_to_atoms,
+    build_atom_token_matrices,
     gather_center_tokens_from_atomic,
     window_atom_single_to_pair_keys,
     windowed_atom_pair_geometry,
@@ -436,9 +437,16 @@ class DeviceStaticContext:
 class BioEmu2Device:
     """Native Tenstorrent (WH + BH) execution engine for BioEmu-2."""
 
-    def __init__(self, state_dict: dict[str, Tensor], cfg: BioEmu2Config | None = None, device=None):
+    def __init__(
+        self,
+        state_dict: dict[str, Tensor],
+        cfg: BioEmu2Config | None = None,
+        device=None,
+        on_device_gather: bool = True,
+    ):
         self.cfg = cfg or BioEmu2Config()
         self.device = device if device is not None else tt.get_device()
+        self.on_device_gather = bool(on_device_gather)
         self.ckc = ttnn.init_device_compute_kernel_config(
             self.device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -585,6 +593,19 @@ class BioEmu2Device:
         sc = self.host_ref.structure_module.single_conditioner
         s_cond_base = sc.single_embed(sc.norm_single(torch.cat((s_cur.float(), s_inputs.float()), dim=-1)))
 
+        bcast_mat_tt = None
+        gather_mat_tt = None
+        if self.on_device_gather:
+            bcast_cpu, gather_cpu = build_atom_token_matrices(
+                host_ctx.atom_to_token_ids,
+                host_ctx.is_padded_atom,
+                host_ctx.token_center_atom_index,
+                host_ctx.token_pad_mask,
+                T,
+            )
+            bcast_mat_tt = _to_tt(bcast_cpu, self.device, self.dtype)
+            gather_mat_tt = _to_tt(gather_cpu, self.device, self.dtype)
+
         return DeviceStaticContext(
             s_inputs=s_inputs.float(),
             s_trunk=s_cur.float(),
@@ -599,6 +620,8 @@ class BioEmu2Device:
             token_center_atom_index=host_ctx.token_center_atom_index,
             token_pad_mask=host_ctx.token_pad_mask,
             atom_mask=host_ctx.atom_mask,
+            bcast_mat_tt=bcast_mat_tt,
+            gather_mat_tt=gather_mat_tt,
         )
 
     @torch.no_grad()
@@ -640,24 +663,43 @@ class BioEmu2Device:
         a_tt = ttnn.add(ctx.s_trunk_a_tt, r_a_tt)
         ttnn.deallocate(r_a_tt)
 
-        # Broadcast c -> c_to_q once per step
-        c_cpu = ttnn.to_torch(c_tt).float()
-        c_to_q_tt = _to_tt(broadcast_tokens_to_atoms(c_cpu, ctx.atom_to_token_ids, ctx.is_padded_atom, 1), self.device, self.dtype)
+        # Broadcast c -> c_to_q once per step, and set up token<->atom & sliding-window gathers
+        if self.on_device_gather and ctx.bcast_mat_tt is not None and ctx.gather_mat_tt is not None:
+            c_to_q_tt = ttnn.matmul(ctx.bcast_mat_tt, c_tt, compute_kernel_config=self.ckc)
 
-        def _bcast_s2q(s_dev: ttnn.Tensor) -> ttnn.Tensor:
-            s_c = ttnn.to_torch(s_dev).float()
-            return _to_tt(broadcast_tokens_to_atoms(s_c, ctx.atom_to_token_ids, ctx.is_padded_atom, 1), self.device, self.dtype)
+            def _bcast_s2q(s_dev: ttnn.Tensor) -> ttnn.Tensor:
+                return ttnn.matmul(ctx.bcast_mat_tt, s_dev, compute_kernel_config=self.ckc)
 
-        def _gather_q2s(q_dev: ttnn.Tensor) -> ttnn.Tensor:
-            q_c = ttnn.to_torch(q_dev).float()
-            return _to_tt(gather_center_tokens_from_atomic(q_c, ctx.token_center_atom_index, ctx.token_pad_mask, 1), self.device, self.dtype)
+            def _gather_q2s(q_dev: ttnn.Tensor) -> ttnn.Tensor:
+                return ttnn.matmul(ctx.gather_mat_tt, q_dev, compute_kernel_config=self.ckc)
 
-        def _shift_gather(k_dev: ttnn.Tensor, v_dev: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-            kc = ttnn.to_torch(k_dev).float()
-            vc = ttnn.to_torch(v_dev).float()
-            kw = F.pad(kc, (0, 0, ctx_pad, ctx_pad)).unfold(1, H, W).transpose(-1, -2).reshape(NW, H, -1)
-            vw = F.pad(vc, (0, 0, ctx_pad, ctx_pad)).unfold(1, H, W).transpose(-1, -2).reshape(NW, H, -1)
-            return _to_tt(kw, self.device, self.dtype), _to_tt(vw, self.device, self.dtype)
+            def _shift_gather(k_dev: ttnn.Tensor, v_dev: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+                kv = ttnn.concat([k_dev, v_dev], dim=-1)
+                kv_w = ttnn.reshape(kv, (1, NW, W, 2 * self.cfg.atom_s))
+                kv_win = tt._atom_shift_gather(kv_w)
+                ttnn.deallocate(kv)
+                kv_win2 = ttnn.reshape(kv_win, (NW, H, 2 * self.cfg.atom_s))
+                k_win, v_win = ttnn.split(kv_win2, self.cfg.atom_s, dim=-1)
+                ttnn.deallocate(kv_win)
+                return k_win, v_win
+        else:
+            c_cpu = ttnn.to_torch(c_tt).float()
+            c_to_q_tt = _to_tt(broadcast_tokens_to_atoms(c_cpu, ctx.atom_to_token_ids, ctx.is_padded_atom, 1), self.device, self.dtype)
+
+            def _bcast_s2q(s_dev: ttnn.Tensor) -> ttnn.Tensor:
+                s_c = ttnn.to_torch(s_dev).float()
+                return _to_tt(broadcast_tokens_to_atoms(s_c, ctx.atom_to_token_ids, ctx.is_padded_atom, 1), self.device, self.dtype)
+
+            def _gather_q2s(q_dev: ttnn.Tensor) -> ttnn.Tensor:
+                q_c = ttnn.to_torch(q_dev).float()
+                return _to_tt(gather_center_tokens_from_atomic(q_c, ctx.token_center_atom_index, ctx.token_pad_mask, 1), self.device, self.dtype)
+
+            def _shift_gather(k_dev: ttnn.Tensor, v_dev: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+                kc = ttnn.to_torch(k_dev).float()
+                vc = ttnn.to_torch(v_dev).float()
+                kw = F.pad(kc, (0, 0, ctx_pad, ctx_pad)).unfold(1, H, W).transpose(-1, -2).reshape(NW, H, -1)
+                vw = F.pad(vc, (0, 0, ctx_pad, ctx_pad)).unfold(1, H, W).transpose(-1, -2).reshape(NW, H, -1)
+                return _to_tt(kw, self.device, self.dtype), _to_tt(vw, self.device, self.dtype)
 
         for i in range(self.cfg.diffusion_transformer_depth):
             q_tt = self.atom_blocks[i](q_tt, ctx.p_biases_tt[i], c_to_q_tt, _shift_gather)
@@ -744,3 +786,7 @@ class BioEmu2Device:
             ttnn.deallocate(t)
         for t in ctx.p_biases_tt:
             ttnn.deallocate(t)
+        if ctx.bcast_mat_tt is not None:
+            ttnn.deallocate(ctx.bcast_mat_tt)
+        if ctx.gather_mat_tt is not None:
+            ttnn.deallocate(ctx.gather_mat_tt)
