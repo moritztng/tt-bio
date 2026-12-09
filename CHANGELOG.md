@@ -6,6 +6,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **Protenix-v2 is faster on Wormhole in normal mode.** Five diffusion-transformer and EDM levers
+  (`dit_mmgate`, `dit_adaln_m5`, `dit_rec_k`, `dit_kc`, `edm_device`) are enabled by default on Wormhole
+  in normal mode (`WH_V2_NORMAL`). On one Wormhole Galaxy chip at 1000 MHz, a 512-residue fold drops from
+  46.55 to 44.96 s (-3.4 %), a deep 5-sample complex fold drops from 151.39 to 141.61 s (-6.5 %), and an
+  11-complex 5-sample suite improves by a median -8.8 % (11/11 faster). It passes the 11-set accuracy grade
+  (44 paired folds): top-pose median 0.085 A against the 0.60 A bar (1.189 A between seeds, DockQ +0.0017,
+  CA-lDDT +0.0001, docking 36/44 to 36/44). Wormhole normal folds can differ from previous releases for the
+  same seed; `--fast` mode and Blackhole are unchanged.
 - **OpenFold3 and OpenBind-0 are faster on Blackhole in normal mode.** Six trunk precision/fusion levers
   (`h2_6` stack) are enabled by default on Blackhole in normal mode. On one Blackhole p150a chip at 1350 MHz,
   a 512-residue normal fold drops from 10.17 to 9.84 s (-3.2 %) for OpenBind-0, with an 11-complex warm median
