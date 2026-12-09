@@ -411,6 +411,7 @@ class DeviceStaticContext:
 
     s_inputs: Tensor
     s_trunk: Tensor
+    z_trunk: Tensor
     s_trunk_a_tt: ttnn.Tensor
     s_cond_base_tt: ttnn.Tensor
     q_static_tt: ttnn.Tensor
@@ -575,6 +576,7 @@ class BioEmu2Device:
         return DeviceStaticContext(
             s_inputs=s_inputs.float(),
             s_trunk=s_cur.float(),
+            z_trunk=z_trunk_cpu,
             s_trunk_a_tt=_to_tt(s_trunk_a, self.device, self.dtype),
             s_cond_base_tt=_to_tt(s_cond_base, self.device, self.dtype),
             q_static_tt=_to_tt(host_ctx.atom_encoder_context.q.float(), self.device, self.dtype),
@@ -671,6 +673,50 @@ class BioEmu2Device:
         """Denoise a batch of ``M`` samples ``[M, N, 3]``."""
         outs = [self.denoise_one(ctx, coords[i : i + 1], float(sigmas[i].item())) for i in range(coords.shape[0])]
         return torch.cat(outs, dim=0)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        checkpoint: str | None = None,
+        device=None,
+    ) -> "BioEmu2Device":
+        from tt_bio.bioemu2.weights import load_checkpoint
+
+        cfg, sd = load_checkpoint(checkpoint_path=checkpoint)
+        return cls(sd, cfg=cfg, device=device)
+
+    @torch.no_grad()
+    def sample(
+        self,
+        feats: dict[str, Tensor],
+        *,
+        num_samples: int = 1,
+        num_steps: int = 200,
+        step_scale: float = 1.0,
+        num_recycles: int = 3,
+        seed: int = 42,
+        progress_fn=None,
+    ) -> Tensor:
+        """End-to-end trunk + EDM sampling on device, releasing static context afterward."""
+        from tt_bio.bioemu2.sampler import sample_edm
+
+        if progress_fn is not None:
+            progress_fn("trunk", 0, num_recycles + 1)
+        ctx = self.compute_trunk_and_context(feats, num_steps_recycle=num_recycles)
+        if progress_fn is not None:
+            progress_fn("trunk", num_recycles + 1, num_recycles + 1)
+        try:
+            return sample_edm(
+                denoise_fn=lambda x, s: self.denoise(ctx, x, s),
+                atom_mask=feats["atom_pad_mask"],
+                multiplicity=num_samples,
+                num_steps=num_steps,
+                step_scale=step_scale,
+                seed=seed,
+                progress_fn=progress_fn,
+            )
+        finally:
+            self.release_context(ctx)
 
     def release_context(self, ctx: DeviceStaticContext) -> None:
         ttnn.deallocate(ctx.s_trunk_a_tt)
