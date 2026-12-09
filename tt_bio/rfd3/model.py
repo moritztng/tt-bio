@@ -477,6 +477,11 @@ _HIFI2 = env_flag("RFD3_HIFI2", False)
 # mask-size cap is the atom SDPA's.
 _DIT_SDPA = env_flag("RFD3_DIT_SDPA", True)
 DIT_SDPA_CALLS = [0]
+_DIT_SDPA_GEN = env_flag("RFD3_DIT_SDPA_GEN", False)
+_DIT_SDPA_MP = env_flag("RFD3_DIT_SDPA_MP", False)
+DIT_SDPA_GEN_CALLS = [0]
+_DIT_SWIGLU = env_flag("RFD3_DIT_SWIGLU", False)
+DIT_SWIGLU_CALLS = [0, 0]
 # The DiT's stacked SDPA masks as one program (`tt_bio.dit_pair_bias`): projection, head-first layout, scale, mask
 # add and padding in a single pass over z, the packer doing the re-tiling the permute did. WH @1000, 685 tokens:
 # 24.6 -> 4.0 ms a call, closer to a float64 reference than the ttnn chain (rel err 0.0024 vs 0.0042, no element
@@ -2845,6 +2850,10 @@ class RFD3AtomBlock(Module):
         self.t_bias_w = self.torch_to_tt(t + "ada_ln.to_bias.weight", dtype=dt)
         self.t_fc1 = self.torch_to_tt(t + "linear_1.weight", dtype=dt)
         self.t_fc2 = self.torch_to_tt(t + "linear_2.weight", dtype=dt)
+        self.t_fc12 = (self.torch_to_tt(
+            t + "linear_2.weight", dtype=dt,
+            transform=lambda w2: torch.cat([w2.t(), self.weights[t + "linear_1.weight"].t()], dim=1),
+        ) if _DIT_SWIGLU and dt == ttnn.bfloat16 else None)
         self.t_fc3 = self.torch_to_tt(t + "linear_3.weight", dtype=dt)
         self.t_out_w = self.torch_to_tt(t + "linear_output_project.0.weight", dtype=dt)
         self.t_out_b = self.torch_to_tt(t + "linear_output_project.0.bias", dtype=dt)
@@ -2975,6 +2984,18 @@ class RFD3AtomBlock(Module):
 
     def _transition(self, norm):
         ckc, dt = self.compute_kernel_config, self.dtype
+        if self.t_fc12 is not None:
+            from ..rfd4 import swiglu_fused as _SW
+            xg = _tuned_linear(norm, self.t_fc12, ckc=ckc, dtype=dt, core_grid=BATCH_INVARIANT_GRID)
+            if _SW.eligible_fwd_packed(xg):
+                h = _SW.swiglu_fwd_packed(xg)
+                ttnn.deallocate(xg)
+                DIT_SWIGLU_CALLS[0] += 1
+                out = _tuned_linear(h, self.t_fc3, ckc=ckc, dtype=dt, core_grid=BATCH_INVARIANT_GRID)
+                ttnn.deallocate(h)
+                return out
+            DIT_SWIGLU_CALLS[1] += 1
+            ttnn.deallocate(xg)
         pc = _mm2d_config(norm, self.t_fc1, silu=True)
         left = ttnn.linear(
             norm, self.t_fc1, compute_kernel_config=silu_ckc(ckc), dtype=dt,
@@ -3293,12 +3314,29 @@ class RFD3AtomBlock(Module):
             pair_bias = ttnn.permute(pair_bias, (0, 3, 1, 2))
             mask = _sdpa_dense_mask(pair_bias, additive_mask, self.head_dim, n_key)
             ttnn.deallocate(pair_bias)
-        o = fused_sdpa(pad_axis(qq, n_key, 2, 0.0), pad_axis(kk, n_key, 2, 0.0), pad_axis(vv, n_key, 2, 0.0),
-                       attn_mask=mask, scale=self.head_dim**-0.5,
-                       program_config=_dense_sdpa_config(n_key), compute_kernel_config=ckc)
-        ttnn.deallocate(mask)
-        DIT_SDPA_CALLS[0] += 1
-        o = ttnn.experimental.nlp_concat_heads(o)                            # [B, 1, n_key, hp]
+        if _DIT_SDPA_GEN and dt == ttnn.bfloat16:
+            div = [c for c in range(32, n_key + 1, 32) if n_key % c == 0]
+            q_chunk = min(div, key=lambda c: abs(c - 64))
+            k_chunk = max(c for c in div if c <= 352)
+            dev = qq.device()
+            g = dev.compute_with_storage_grid_size()
+            bs = _SG.box_split(batch, self.n_head, n_key // q_chunk, g.x * g.y)
+            o = ttnn.allocate_tensor_on_device(ttnn.Shape([batch, 1, n_key, hp]), dt,
+                                               ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+            _SG.sdpa(dev, pad_axis(qq, n_key, 2, 0.0), pad_axis(kk, n_key, 2, 0.0), pad_axis(vv, n_key, 2, 0.0),
+                     mask, o, q_chunk, k_chunk, (g.x, g.y),
+                     (ckc.math_fidelity, ckc.math_approx_mode, ckc.fp32_dest_acc_en, False),
+                     self.head_dim**-0.5, merged_out=True, boxes=bs[1] if bs is not None else None,
+                     kv_resident=True, mask_preload=_DIT_SDPA_MP)
+            ttnn.deallocate(mask)
+            DIT_SDPA_GEN_CALLS[0] += 1
+        else:
+            o = fused_sdpa(pad_axis(qq, n_key, 2, 0.0), pad_axis(kk, n_key, 2, 0.0), pad_axis(vv, n_key, 2, 0.0),
+                           attn_mask=mask, scale=self.head_dim**-0.5,
+                           program_config=_dense_sdpa_config(n_key), compute_kernel_config=ckc)
+            ttnn.deallocate(mask)
+            DIT_SDPA_CALLS[0] += 1
+            o = ttnn.experimental.nlp_concat_heads(o)                            # [B, 1, n_key, hp]
         if length != n_key:
             o = ttnn.slice(o, [0, 0, 0, 0], [batch, 1, length, hp])
         o = ttnn.reshape(o, (batch, length, hp))
