@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-09
+
 ### Changed
 - **OpenDDE is about 6.0 % faster on Blackhole with `--fast`.** Pair-stack and triangle-multiplication
   precision/fusion levers are enabled by default on Blackhole in fast mode (`BH_X8_F`). On one Blackhole
