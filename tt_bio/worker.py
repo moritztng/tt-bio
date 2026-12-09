@@ -1432,6 +1432,12 @@ class _WorkerState:
             self.model = rf3_model.load(
                 cfg["rf3_ckpt"], ckc,
                 num_timesteps=int(cfg.get("sampling_steps") or 200))
+        elif model_id == "bioemu2":
+            from tt_bio.bioemu2.model import BioEmu2Device
+
+            self.model = BioEmu2Device.from_checkpoint(
+                checkpoint=cfg.get("checkpoint"),
+            )
         elif model_id in ("opendde", "opendde-abag", "opendde-v2"):
             from tt_bio.opendde import OpenDDE
 
@@ -1595,6 +1601,8 @@ class _WorkerState:
             return self._predict_openfold3_one(path, cfg)
         if cfg.get("model") == "rf3":
             return self._predict_rf3_one(path, cfg)
+        if cfg.get("model") == "bioemu2":
+            return self._predict_bioemu2_one(path, cfg)
         if cfg.get("model") == "af2ig":
             return self._predict_af2ig_one(path, cfg)
         if cfg.get("model", "boltz2") in ("esmfold2", "esmfold2-fast"):
@@ -2320,6 +2328,86 @@ class _WorkerState:
             confidence_export.write(struct_dir, path.stem, "rf3", pae=best["pae"],
                                     pde=best["pde"], distogram=dist,
                                     cutoff=cfg.get("contact_cutoff", 8.0))
+        return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
+
+    def _predict_bioemu2_one(self, path: Path, cfg: dict[str, Any]):
+        """BioEmu-2 fold / equilibrium ensemble sampling on Tenstorrent."""
+        import types
+
+        from tt_bio.bioemu2.data import featurize_chains, write_cif
+        from tt_bio.esmfold2 import report_progress
+        from tt_bio.main import _read_bio_chains, _resolve_a3m_path
+
+        chains = _read_bio_chains(path)
+        if not chains:
+            raise RuntimeError("no sequences")
+        check_capabilities(path, chains, "bioemu2",
+                           output_format=cfg.get("output_format"))
+        search_msas(path, chains, cfg, report_progress)
+
+        report_progress("prep")
+        msa_dir = Path(cfg["msa_dir"])
+        chain_specs: list[dict[str, Any]] = []
+        msa_by_chain: dict[str, str] = {}
+        msa_used = False
+        for cid, cseq, spec, mt, _mods in chains:
+            if mt == "ligand":
+                if cseq.startswith("CCD_"):
+                    raise RuntimeError(
+                        f"bioemu2 accepts SMILES ligands; CCD code {cseq[4:]} is not supported"
+                    )
+                chain_specs.append({"type": "ligand", "id": cid, "smiles": cseq})
+                continue
+            item: dict[str, Any] = {"type": mt, "id": cid, "sequence": "".join(cseq.split())}
+            if mt == "protein" and not cfg.get("single_sequence"):
+                a3m = _resolve_a3m_path(spec, cseq, msa_dir)
+                if a3m is not None:
+                    msa_by_chain[cid] = a3m.read_text()
+                    msa_used = True
+            chain_specs.append(item)
+
+        max_msa = int(cfg["msa_cap"]) if cfg.get("msa_cap") else 16384
+        sys_feats = featurize_chains(
+            chain_specs,
+            msa_by_chain=msa_by_chain or None,
+            max_msa_seqs=max_msa,
+        )
+
+        num_steps = int(cfg.get("sampling_steps") or 200)
+        num_samples = int(cfg.get("diffusion_samples") or 1)
+        recycling_steps = int(cfg.get("recycling_steps") if cfg.get("recycling_steps") is not None else 3)
+        seed = int(cfg.get("seed") if cfg.get("seed") is not None else 42)
+
+        def _prog(stage, cur, total):
+            report_progress(f"{stage} {cur}/{total}")
+
+        coords = self.model.sample(
+            sys_feats.feats,
+            num_samples=num_samples,
+            num_steps=num_steps,
+            step_scale=1.0,
+            num_recycles=recycling_steps,
+            seed=seed,
+            progress_fn=_prog,
+        )
+
+        struct_dir = Path(cfg["struct_dir"])
+        struct_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(num_samples):
+            stem = path.stem if idx == 0 else f"{path.stem}_model_{idx}"
+            write_cif(coords[idx], sys_feats, struct_dir / f"{stem}.cif")
+
+        metrics = {
+            "n_tokens": int(sys_feats.num_tokens),
+            "n_tokens_padded": int(sys_feats.padded_tokens),
+            "n_atoms": int(sys_feats.num_atoms),
+            "n_chains": len({c[0] for c in chains}),
+            "msa": msa_used,
+            "msa_depth": int(sys_feats.feats["msa"].shape[1]),
+            "recycling_steps": recycling_steps,
+            "sampling_steps": num_steps,
+            "samples": num_samples,
+        }
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
     def _predict_openfold3_one(self, path: Path, cfg: dict[str, Any]):

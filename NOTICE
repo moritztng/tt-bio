@@ -225,6 +225,15 @@ MIT-licensed and credited in the top-level LICENSE.
    License:       Apache-2.0 — Copyright Google DeepMind (model weights and
                   ExpressionDecoders, for research use per upstream model card)
 
+19. BioEmu-2 (tt_bio/bioemu2/). An independent ttnn reimplementation of
+   Microsoft Research's BioEmu-2 all-atom biomolecular equilibrium ensemble
+   model for Tenstorrent, with polymer reference conformer templates exported
+   to tt_bio/bioemu2/polymer_templates.json from upstream bioemu2. tt-bio
+   downloads the weights directly from Hugging Face on first use.
+   Source:        https://github.com/microsoft/bioemu2
+                  https://huggingface.co/microsoft/bioemu2
+   License:       MIT — Copyright (c) Microsoft Corporation
+
 Not included
 
 12. BindCraft 2 — tt-bio contains none of its code and does not distribute or serve it.
