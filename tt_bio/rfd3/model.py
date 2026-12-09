@@ -482,6 +482,7 @@ _DIT_SDPA_MP = env_flag("RFD3_DIT_SDPA_MP", False)
 DIT_SDPA_GEN_CALLS = [0]
 _DIT_SWIGLU = env_flag("RFD3_DIT_SWIGLU", False)
 DIT_SWIGLU_CALLS = [0, 0]
+_ATOM_SDPA_MP = env_flag("RFD3_ATOM_SDPA_MP", False)
 # The DiT's stacked SDPA masks as one program (`tt_bio.dit_pair_bias`): projection, head-first layout, scale, mask
 # add and padding in a single pass over z, the packer doing the re-tiling the permute did. WH @1000, 685 tokens:
 # 24.6 -> 4.0 ms a call, closer to a float64 reference than the ttnn chain (rel err 0.0024 vs 0.0042, no element
@@ -3114,6 +3115,7 @@ class RFD3AtomBlock(Module):
         # matmul -- with a batched dense chain over the block's own key union, and hands back the
         # same [1,H,length,head_dim] the dense chain would. Off by default; see block_sparse.py.
         bs_out = None
+        bs_merged = False
         block = sparse_qk[4] if sparse_qk is not None and len(sparse_qk) > 4 else None
         if (block is not None and sparse_qk[2] is None
                 and rfd3_bias.fused_enabled() and dt == ttnn.bfloat16):
@@ -3135,6 +3137,21 @@ class RFD3AtomBlock(Module):
                                scale=self.head_dim**-0.5,
                                program_config=_sdpa_program_config(*_ATOM_SDPA_CHUNKS),
                                compute_kernel_config=ckc)
+                bs_out = ttnn.slice(o, [0, 0, 0, 0], [batch, self.n_head, length, self.head_dim])
+            elif _ATOM_SDPA_MP:
+                dev = qq.device()
+                g = dev.compute_with_storage_grid_size()
+                hp = self.n_head * self.head_dim
+                o = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, n_key, hp]), dt,
+                                                   ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+                _SG.sdpa(dev, pad_axis(qq, n_key, 2, 0.0), kk, vv, mask, o, css[2], css[2], (g.x, g.y),
+                         (ckc.math_fidelity, ckc.math_approx_mode, ckc.fp32_dest_acc_en, False),
+                         self.head_dim**-0.5, css=css[1], merged_out=True, mask_preload=True)
+                CSS_CALLS[0] += 1
+                if length != n_key:
+                    o = ttnn.slice(o, [0, 0, 0, 0], [batch, 1, length, hp])
+                bs_out = ttnn.reshape(o, (batch, length, hp))
+                bs_merged = True
             else:
                 dev = qq.device()
                 g = dev.compute_with_storage_grid_size()
@@ -3144,7 +3161,7 @@ class RFD3AtomBlock(Module):
                          (ckc.math_fidelity, ckc.math_approx_mode, ckc.fp32_dest_acc_en, False),
                          self.head_dim**-0.5, css=css[1])
                 CSS_CALLS[0] += 1
-            bs_out = ttnn.slice(o, [0, 0, 0, 0], [batch, self.n_head, length, self.head_dim])
+                bs_out = ttnn.slice(o, [0, 0, 0, 0], [batch, self.n_head, length, self.head_dim])
             ATOM_SDPA_CALLS[0] += 1
         elif bs_out is not None:
             _BS.STATS[0] += 1
@@ -3280,7 +3297,8 @@ class RFD3AtomBlock(Module):
                 out = attn_value_matmul(attention, vv, ckc, dt)
         else:
             out = bs_out
-        out = _merge_heads(out, (batch, length, self.n_head * self.head_dim))
+        if not bs_merged:
+            out = _merge_heads(out, (batch, length, self.n_head * self.head_dim))
         out = _gated(out, gg)
         out = _tuned_linear(
             out, self.o_w, ckc=ckc, dtype=dt, core_grid=BATCH_INVARIANT_GRID
