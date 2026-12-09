@@ -751,12 +751,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 7.24,
+          "s_per_fold": 7.394,
           "n": 4,
-          "spread_pct": 2.38,
+          "spread_pct": 1.81,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main 996af1d97, ttnn 0.68.0, qb1 p150a card 0",
-          "when": "2026-12-07T22:44:25Z",
+          "versions": "tt-bio main f50ad4739, ttnn 0.68.0, qb1 p150a card 0",
+          "when": "2026-12-09T03:07:20Z",
           "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 6.703,
