@@ -148,6 +148,7 @@ class _TTTokenDiffusionBlock:
         self.dtype = dtype
         self.ckc = ckc
         self.a_s = cfg.a_s
+        self.head_dim = cfg.a_s // cfg.token_attention_heads
         self.cond_ln_w = _v_to_tt(sd[f"{prefix}.cond.0.weight"], device, dtype)
         self.cond_ln_b = _v_to_tt(sd[f"{prefix}.cond.0.bias"], device, dtype)
         self.cond_w = _w_to_tt(sd[f"{prefix}.cond.2.weight"], device, dtype)
@@ -170,10 +171,15 @@ class _TTTokenDiffusionBlock:
         self.fc3_w = _w_to_tt(sd[f"{prefix}.transition.fc3.weight"], device, dtype)
 
     def precompute_bias(self, z_cpu: Tensor, token_pad_mask: Tensor, device) -> ttnn.Tensor:
-        """Precompute static pair bias ``[1, H, T, T]`` with -1e6 key mask on device."""
+        """Precompute static pair bias ``[1, H, T, T]`` with -1e6 key mask on device.
+
+        ``tenstorrent.AttentionPairBias`` computes ``(q @ k^T + z_bias) * head_dim**-0.5``,
+        so pre-scale the additive bias by ``sqrt(head_dim)``.
+        """
         zn = F.layer_norm(z_cpu.float(), (z_cpu.shape[-1],), weight=self.norm_z_w, bias=None)
         b = F.linear(zn, self.proj_z_w).permute(0, 3, 1, 2)  # [1, H, T, T]
         b = b.masked_fill(~token_pad_mask[:, None, None, :].bool(), -1e6)
+        b = b * math.sqrt(self.head_dim)
         return _to_tt(b, device, dtype=self.dtype)
 
     def __call__(self, x: ttnn.Tensor, z_bias: ttnn.Tensor, c: ttnn.Tensor) -> ttnn.Tensor:
@@ -433,7 +439,12 @@ class BioEmu2Device:
     def __init__(self, state_dict: dict[str, Tensor], cfg: BioEmu2Config | None = None, device=None):
         self.cfg = cfg or BioEmu2Config()
         self.device = device if device is not None else tt.get_device()
-        self.ckc = tt.get_compute_kernel_config()
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            self.device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
         self.dtype = ttnn.bfloat16
 
         # Host reference holds lightweight input/embedding/conditioning layers (run once per system)
@@ -512,15 +523,16 @@ class BioEmu2Device:
         msa_mask_cpu = feats["msa_mask"].float()
         n_msa = float(msa_mask_cpu.bool().any(dim=-1).sum(dim=1).clamp(min=1).item())
 
-        # Masks on device
+        # Masks on device (3D [1, T, T] pair mask for TriangleMultiplication, [M, T, 1] for OuterProductMean)
         tmask = feats["token_pad_mask"].bool()
-        pair_mask_cpu = (tmask.unsqueeze(-1) & tmask.unsqueeze(-2)).float().unsqueeze(-1)  # [1, T, T, 1]
+        pair_mask_cpu = (tmask.unsqueeze(-1) & tmask.unsqueeze(-2)).float()  # [1, T, T]
         token_attn_mask_cpu = torch.where(tmask, 0.0, -1e9).float()  # [1, T]
+        opm_msa_mask_cpu = msa_mask_cpu[0].unsqueeze(-1)  # [M, T, 1]
 
         z_init_tt = _to_tt(z_init, self.device, self.dtype)
         pair_mask_tt = _to_tt(pair_mask_cpu, self.device, self.dtype)
         token_attn_mask_tt = _to_tt(token_attn_mask_cpu, self.device, self.dtype)
-        msa_mask_tt = _to_tt(msa_mask_cpu, self.device, self.dtype)
+        msa_mask_tt = _to_tt(opm_msa_mask_cpu, self.device, self.dtype)
 
         # Pre-project m_base = msa_proj(msa_in) + s_proj(s_inputs) on device
         s_in_tt = _to_tt(s_inputs, self.device, self.dtype)
@@ -608,19 +620,25 @@ class BioEmu2Device:
         # Time conditioning (host Fourier + device transitions)
         sc = self.host_ref.structure_module.single_conditioner
         f_time = sc.fourier_to_single(sc.norm_fourier(sc.fourier_embed(times)))[:, None, :]  # [1, 1, a_s]
-        c_tt = ttnn.add(ctx.s_cond_base_tt, _to_tt(f_time.expand(-1, ctx.token_pad_mask.shape[1], -1), self.device, self.dtype))
+        f_time_tt = _to_tt(f_time.expand(-1, ctx.token_pad_mask.shape[1], -1), self.device, self.dtype)
+        c_tt = ttnn.add(ctx.s_cond_base_tt, f_time_tt)
+        ttnn.deallocate(f_time_tt)
         for tr in self.sc_transitions:
             c_tt = tr(c_tt, add_to_input=True)
 
         # Initial q and a on device
         r_tt = _to_tt(r_noisy, self.device, self.dtype)
-        q_tt = ttnn.add(ctx.q_static_tt, ttnn.linear(r_tt, self.r_to_q_w, compute_kernel_config=self.ckc))
+        r_q_tt = ttnn.linear(r_tt, self.r_to_q_w, compute_kernel_config=self.ckc)
         ttnn.deallocate(r_tt)
+        q_tt = ttnn.add(ctx.q_static_tt, r_q_tt)
+        ttnn.deallocate(r_q_tt)
 
         r_tok = gather_center_tokens_from_atomic(r_noisy, ctx.token_center_atom_index, ctx.token_pad_mask, 1)
         r_tok_tt = _to_tt(r_tok, self.device, self.dtype)
-        a_tt = ttnn.add(ctx.s_trunk_a_tt, ttnn.linear(r_tok_tt, self.r_tok_to_a_w, compute_kernel_config=self.ckc))
+        r_a_tt = ttnn.linear(r_tok_tt, self.r_tok_to_a_w, compute_kernel_config=self.ckc)
         ttnn.deallocate(r_tok_tt)
+        a_tt = ttnn.add(ctx.s_trunk_a_tt, r_a_tt)
+        ttnn.deallocate(r_a_tt)
 
         # Broadcast c -> c_to_q once per step
         c_cpu = ttnn.to_torch(c_tt).float()
