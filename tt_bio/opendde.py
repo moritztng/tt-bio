@@ -623,10 +623,13 @@ WH_DIT_N = frozenset({"dit_mmgate", "dit_shoist_mm", "dit_step_mm", "dit_adaln_m
 # 101-104, 2026-12-08): PASS, top-pose median 0.193 A (bar 0.60 A, A/A floor 1.154 A), DockQ +0.0057 [-0.0048, +0.0221],
 # CA-lDDT +0.0004 [-0.0002, +0.0013], pLDDT +0.0003, ipTM +0.0072, docking 25/44 -> 26/44.
 WH_X8_N = WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf"}
+# Wormhole normal fused triangle attention SDPA+tail (<=512) + T2 packer sigmoid + T1 bfp8/split/sig6 stack.
+WH_PVD_N = frozenset({"triatt_sdpa_tail", "trimul_t2_psig", "trimul_t1b8", "trimul_t1b8_near",
+                      "trimul_t1split", "trimul_sig6"})
 NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram",
                     "transition_b8", "ws_b8_plain", "trimul_t1_c512", "dit_qbox", "dit_qkvf",
-                    "dit_rec_k"} | WH_APB | WH_S2 | WH_DIT_N | WH_X8_N)
+                    "dit_rec_k"} | WH_APB | WH_S2 | WH_DIT_N | WH_X8_N | WH_PVD_N)
 # Blackhole normal takes the Wormhole normal set without ws_chain (still graded FAIL on BH, above), plus the BH trimul
 # route (trimul_bres_bh), ws_psilu and T1_PSIG. p150a, cdk2x2 512, one process per arm, 1 cold + 3 warm
 # folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1, 2026-11-04): 52.09 -> 40.26 s (-22.7 %).
@@ -734,7 +737,7 @@ BH_S16 = frozenset({"dit_lean", "triatt_sdpa_tail"})
 # top-pose median 0.175 A (bar 0.60 A, A/A floor 1.305 A), DockQ +0.0012 [-0.0035, +0.0061], CA-lDDT +0.0003
 # [+0.0001, +0.0005], pLDDT -0.0002, ipTM -0.0015, docking 25/44 -> 25/44.
 BH_X8_N = WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf"} | TRIMUL_HIFI2
-BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"})
+BH_NORMAL_LEVERS = ((NORMAL_LEVERS - WS_CHAIN - WH_APB - PAIR16 - {"dit_kc"} - WH_PVD_N)
                     | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc",
                        "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"}
                     | BH_S15 | BH_S15B | BH_S16
@@ -754,10 +757,11 @@ FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS
 # +0.0061 [-0.0090, +0.0258], CA-lDDT +0.0000 [-0.0007, +0.0012], pLDDT +0.0001, ipTM -0.0007, docking 25/44 -> 26/44.
 WH_FAST_S2 = frozenset({"apb_sdpa", "apb_qkvf", "trimul_t2_psig", "dit_fc123g", "dit_mask8", "dit_shoist_mm",
                         "dit_step_mm", "edm_device"})
+WH_PVD_F = frozenset({"triatt_sdpa_tail", "trimul_t1g8"})
 WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split",
                                    "trimul_t1_dram", "trunk_hifi2", "bres_ta_hifi3"}
                   | TRIATT_LN | TRIATT_K1 | DIT_SEAM | TRIATT_Q10 | TRIATT_LN_B8_FAST | PACKER | WH_DIT | WH_X8
-                  | WH_FAST_S2)
+                  | WH_FAST_S2 | WH_PVD_F)
 # Blackhole fast takes the Wormhole fast set plus WS_FAST, ws_lofi, the BH trimul routes and T1_PSIG. p150a, cdk2x2 512,
 # one process per arm, 1 cold + 3 warm folds, AICLK 1331-1350 MHz sampled during the folds (spd-m-opendde-2 l1,
 # 2026-11-04): 47.20 -> 36.32 s (-23.1 %).
@@ -773,7 +777,7 @@ WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "
 # [-0.0004, +0.0019], pLDDT +0.0002 [-0.0004, +0.0009], ipTM +0.0085, docking 25/44 -> 26/44.
 BH_X8_F = (WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf", "dit_fc123g", "dit_mask8", "dit_shoist_mm", "dit_step_mm",
                     "dit_lean", "dit_mmgate", "dit_gres", "atom_ws", "atom_gres", "atom_kvcat"})
-BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
+BH_FAST_LEVERS = (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
 # Wormhole fast writes triangle attention's q, k, v and gate bfp8 out of the fused LayerNorm (protenix.TRIATT_LN_B8_FAST),
 # now that the kernel does it on OpenDDE's two column groups. At fast's HiFi2 trunk the bf16 write was the cost: 640 x
 # c384 15.76 -> 11.05 ms per call (1000 MHz, spd-m-opendde lbg). Galaxy chip, separate-process ABBA, 2 warm folds per

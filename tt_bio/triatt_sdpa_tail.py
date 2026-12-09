@@ -43,10 +43,10 @@ TAIL_ABL = 0
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
 # Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
-# of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole neither
-# `triatt_pack_grid` nor `triatt_stream` runs, and L1 fits up to S=1024 with k_buf=1, R=8.
+# of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole at S=768
+# L1 headroom shrinks k_buf/R and regresses +11-15 s/fold (pvd-wh-opendde ab-n768-st3/ab-f768-st3), so WH stops at 512 too.
 MAX_S = 512
-MAX_S_WH = 1024
+MAX_S_WH = 512
 
 
 def max_s() -> int:
