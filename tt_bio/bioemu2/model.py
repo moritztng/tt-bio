@@ -189,7 +189,14 @@ class _TTTokenDiffusionBlock:
         ttnn.deallocate(cn)
         cond6 = ttnn.linear(cs, self.cond_w, bias=self.cond_b, compute_kernel_config=self.ckc)
         ttnn.deallocate(cs)
-        aa, ab, ag, ma, mb, mg = ttnn.split(cond6, self.a_s, dim=-1)
+        T = int(cond6.shape[1])
+        d = self.a_s
+        aa = ttnn.slice(cond6, [0, 0, 0], [1, T, d])
+        ab = ttnn.slice(cond6, [0, 0, d], [1, T, 2 * d])
+        ag = ttnn.slice(cond6, [0, 0, 2 * d], [1, T, 3 * d])
+        ma = ttnn.slice(cond6, [0, 0, 3 * d], [1, T, 4 * d])
+        mb = ttnn.slice(cond6, [0, 0, 4 * d], [1, T, 5 * d])
+        mg = ttnn.slice(cond6, [0, 0, 5 * d], [1, T, 6 * d])
         ttnn.deallocate(cond6)
 
         h = _tt_ada_ln(x, aa, ab, self.ckc)
@@ -265,7 +272,14 @@ class _TTAtomDiffusionBlock:
         ttnn.deallocate(cn)
         cond6 = ttnn.linear(cs, self.cond_w, bias=self.cond_b, compute_kernel_config=self.ckc)
         ttnn.deallocate(cs)
-        aa, ab, ag, ma, mb, mg = ttnn.split(cond6, self.atom_s, dim=-1)
+        N_c = int(cond6.shape[1])
+        d = self.atom_s
+        aa = ttnn.slice(cond6, [0, 0, 0], [1, N_c, d])
+        ab = ttnn.slice(cond6, [0, 0, d], [1, N_c, 2 * d])
+        ag = ttnn.slice(cond6, [0, 0, 2 * d], [1, N_c, 3 * d])
+        ma = ttnn.slice(cond6, [0, 0, 3 * d], [1, N_c, 4 * d])
+        mb = ttnn.slice(cond6, [0, 0, 4 * d], [1, N_c, 5 * d])
+        mg = ttnn.slice(cond6, [0, 0, 5 * d], [1, N_c, 6 * d])
         ttnn.deallocate(cond6)
 
         h = _tt_ada_ln(q, aa, ab, self.ckc)
@@ -674,12 +688,14 @@ class BioEmu2Device:
                 return ttnn.matmul(ctx.gather_mat_tt, q_dev, compute_kernel_config=self.ckc)
 
             def _shift_gather(k_dev: ttnn.Tensor, v_dev: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+                d_a = self.cfg.atom_s
                 kv = ttnn.concat([k_dev, v_dev], dim=-1)
-                kv_w = ttnn.reshape(kv, (1, NW, W, 2 * self.cfg.atom_s))
+                kv_w = ttnn.reshape(kv, (1, NW, W, 2 * d_a))
                 kv_win = tt._atom_shift_gather(kv_w)
                 ttnn.deallocate(kv)
-                kv_win2 = ttnn.reshape(kv_win, (NW, H, 2 * self.cfg.atom_s))
-                k_win, v_win = ttnn.split(kv_win2, self.cfg.atom_s, dim=-1)
+                kv_win2 = ttnn.reshape(kv_win, (NW, H, 2 * d_a))
+                k_win = ttnn.slice(kv_win2, [0, 0, 0], [NW, H, d_a])
+                v_win = ttnn.slice(kv_win2, [0, 0, d_a], [NW, H, 2 * d_a])
                 ttnn.deallocate(kv_win)
                 return k_win, v_win
         else:
