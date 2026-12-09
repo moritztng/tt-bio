@@ -682,8 +682,8 @@ def _tail_zt_rows(o, w, z, bias) -> int:
     (writer_zt.cpp, lever `triatt_tail_zt`), the widest block whose stage fits the L1 free now; 0 when none does
     or the call is not the square bf16 pair `[1?, B, S, N]` of o's `[B, H, S, 32]` with B == S. The values are
     the plain residual tail's: R moves only which rows a unit owns and where the copy goes."""
-    from .tenstorrent import lever
-    if not (lever("triatt_tail_zt") and TAIL_KB1 and bias is None
+    from .tenstorrent import arch_name, lever
+    if not (lever("triatt_tail_zt") and arch_name() == "blackhole" and TAIL_KB1 and bias is None
             and _dram_tile_bf16(z)):
         return 0
     po, pz = [int(d) for d in o.padded_shape], [int(d) for d in z.padded_shape]
