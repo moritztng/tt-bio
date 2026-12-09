@@ -101,9 +101,18 @@ NORMAL_LEVERS = _T.NORMAL_LEVERS - {"transition_bw", "transition_shard"} | {
 # so the saving holds at 1 sample). The Wormhole grade is not complete, so Wormhole leaves it out for now.
 # dit_l1 only moves the DiT's per-step tensors into L1 (CIF-identical); neutral in Blackhole fast, in the set because
 # Blackhole normal takes it (NORMAL_MODEL_LEVERS) and the fast set holds the normal one.
+# Blackhole --fast adds the 10-lever whf stack (apb_ln, trimul_sig6, trimul_bres, trimul_bres_hifi2, triatt_hifi2,
+# dit_sigf32, triatt_ln_b8, triatt_ln_b8g, ws_psilu, dit_mask8) on the 11-set fast grade (bh_f_g1, qb1/qb2, 44 paired
+# folds per model, 0 failed, 2026-12-09), PASS on both: OpenFold3 CA-lDDT -0.0030 [-0.0056, -0.0001], pLDDT -0.0071,
+# DockQ -0.0064 [-0.0188, +0.0043], docking 23 -> 23/44, top pose median 1.350 A (floor 0.970 A); OpenBind-0 CA-lDDT
+# -0.0042 [-0.0074, -0.0012], pLDDT -0.0067, DockQ -0.0003 [-0.0132, +0.0137], docking 25 -> 24/44, top pose median
+# 0.906 A (floor 0.773 A). 512-token page fold on qb1 p150a at 1350 MHz (bh_f_ab2, warm medians): OpenFold3
+# 8.045 -> 7.262 s (-9.73 %), OpenBind-0 8.079 -> 7.354 s (-8.97 %).
 FAST_LEVERS = NORMAL_LEVERS | {"dit_s16", "diffusion_bf16", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws",
                                "dit_fuse", "edm_device", "ws_l1dest", "dit_kc", "dit_mask16", "triatt_ln",
-                               "dit_b8", "ws_lofi", "dit_l1"}
+                               "dit_b8", "ws_lofi", "dit_l1",
+                               "apb_ln", "trimul_sig6", "trimul_bres", "trimul_bres_hifi2", "triatt_hifi2",
+                               "dit_sigf32", "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "dit_mask8"}
 # Wormhole --fast adds apb_ln (the attention pair-bias projection reads the pair through the same fused LayerNorm).
 # Wormhole 11-set fast grade of --fast + apb_ln against --fast, 44 paired folds per model (whlg, 2026-10-15), PASS:
 # OpenFold3 top pose median 0.543 A (floor 1.238 A), CA-lDDT -0.0010 [-0.0036, +0.0007], docking 22 -> 22/44;
@@ -203,9 +212,7 @@ WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
 # median 0.871 A (floor 1.716 A), CA-lDDT +0.0009 [-0.0005, +0.0032], docking 21 -> 23/44; OpenBind-0 0.438 A (floor
 # 1.275 A), CA-lDDT +0.0005 [-0.0002, +0.0014], docking 25 -> 25/44. 512-token page fold on .103 at 998-1000 MHz
 # (wh_f_ab2, warm1-3 medians): OpenFold3 14.043 -> 13.625 s (-2.98 %), OpenBind-0 14.160 -> 13.662 s (-3.52 %).
-WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm"} | {
-    "apb_ln", "trimul_sig6", "trimul_bres", "triatt_hifi2", "dit_sigf32",
-    "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "dit_mask8",
+WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} | {
     "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1"}
 
 def kabsch_rmsd(pred_ca, gt_ca):
