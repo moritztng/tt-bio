@@ -317,3 +317,155 @@ def test_cfg_cli_plumbing(tmp_path: Path, monkeypatch):
     )
     assert res_ctrl.exit_code != 0
     assert "local runs" in res_ctrl.output
+
+
+def test_pl_ckpt_generic_custom_features_and_cfg(tmp_path: Path):
+    """Generic PL `.ckpt` loader reads `cfg_exp` + `SimpleEMA`, builds custom feature slots, and supports CFG."""
+    from tt_bio._vendor.rfd4_prep._cif.nn_feature_factory import FeatureFactory
+    from tt_bio._vendor.rfd4_prep._cif.nn_modules_norm import make_norm, set_norm_type
+    from tt_bio._vendor.rfd4_prep._cif.nn_modules_pair_rep_initial import PairReprBuilder
+    from tt_bio._vendor.rfd4_prep._cif.nn_modules_seq_transition_af3 import Transition
+
+    torch.manual_seed(7)
+    token_dim, dim_cond, pair_dim, latent_dim = 16, 12, 8, 4
+    set_norm_type("rmsnorm_torch_fused")
+
+    # Minimal valid nn config with 2 built-in seq feats + 2 custom seq feats, 2 built-in cond feats + 2 custom cond feats.
+    nn_cfg = {
+        "token_dim": token_dim,
+        "dim_cond": dim_cond,
+        "pair_repr_dim": pair_dim,
+        "latent_dim": latent_dim,
+        "nlayers": 1,
+        "nheads": 2,
+        "t_emb_dim": 8,
+        "idx_emb_dim": 8,
+        "token_type_emb_dim": 4,
+        "cath_emb_dim": 4,
+        "xt_pair_dist_dim": 4,
+        "xt_pair_dist_min": 0.1,
+        "xt_pair_dist_max": 3.0,
+        "seq_sep_dim": 4,
+        "update_pair_repr_every_n": 1,
+        "norm_type": "rmsnorm_torch_fused",
+        "output_parameterization": {"bb_ca": "x_1", "local_latents": "x_1"},
+        "sequence_readout": {"enabled": False},
+        "feats_seq": ["xt_bb_ca", "xt_local_latents", "custom_seq_alpha", "custom_seq_beta"],
+        "feats_cond_seq": ["time_emb_bb_ca", "time_emb_local_latents", "custom_cond_x", "custom_cond_y"],
+        "feats_pair_repr": ["xt_bb_ca_pair_dists"],
+        "feats_pair_cond": ["time_emb_bb_ca"],
+    }
+
+    # Build matching weights: known seq dim = 3 + 4 = 7, plus 2 custom seq dims (6 + 6 = 12) -> 19.
+    # Known cond dim = 8 + 8 = 16, plus 2 custom cond dims (5 + 5 = 10) -> 26.
+    seq_in_dim = 3 + latent_dim + 12
+    cond_in_dim = 8 + 8 + 10
+    pair_in_dim = 4
+    pair_cond_in_dim = 8
+
+    base_state = {
+        "autoencoder.dummy": torch.zeros(2),
+        "nn.stale_unused_feature.weight": torch.ones(4, 4),
+    }
+    base_cfg = {
+        "nn": {**nn_cfg, "feats_seq": ["xt_bb_ca", "xt_local_latents"], "feats_cond_seq": ["time_emb_bb_ca"]},
+        "autoencoder_config": {"nn_ae": {"latent_z_dim": latent_dim}},
+    }
+
+    # Construct valid FlowGlue weights via temporary modules.
+    t1 = Transition(dim_cond, expansion_factor=2)
+    t2 = Transition(dim_cond, expansion_factor=2)
+    pair_b = PairReprBuilder(
+        feats_repr=nn_cfg["feats_pair_repr"],
+        feats_cond=nn_cfg["feats_pair_cond"],
+        dim_feats_out=pair_dim,
+        dim_cond_pair=dim_cond,
+        **nn_cfg,
+    )
+    ll_head = torch.nn.Sequential(make_norm(token_dim), torch.nn.Linear(token_dim, latent_dim, bias=False))
+    ca_head = torch.nn.Sequential(make_norm(token_dim), torch.nn.Linear(token_dim, 3, bias=False))
+
+    ema_sd = {
+        "nn.init_repr_factory.linear_out.weight": torch.randn(token_dim, seq_in_dim),
+        "nn.cond_factory.linear_out.weight": torch.randn(dim_cond, cond_in_dim),
+        "nn.insertion_q_proj.weight": torch.randn(token_dim, token_dim),
+        "nn.insertion_k_proj.weight": torch.randn(token_dim, token_dim),
+        "nn.trunk.dummy.weight": torch.randn(token_dim, token_dim),
+    }
+    for k, v in t1.state_dict().items():
+        ema_sd[f"nn.transition_c_1.{k}"] = v
+    for k, v in t2.state_dict().items():
+        ema_sd[f"nn.transition_c_2.{k}"] = v
+    for k, v in pair_b.state_dict().items():
+        ema_sd[f"nn.pair_repr_builder.{k}"] = v
+    for k, v in ll_head.state_dict().items():
+        ema_sd[f"nn.local_latents_linear.{k}"] = v
+    for k, v in ca_head.state_dict().items():
+        ema_sd[f"nn.ca_linear.{k}"] = v
+
+    raw_sd = {k: v * 0.5 for k, v in ema_sd.items()}
+    ckpt_path = tmp_path / "ema_test.ckpt"
+    torch.save(
+        {
+            "state_dict": raw_sd,
+            "callbacks": {"SimpleEMA": {"ema_state_dict": ema_sd}},
+            "hyper_parameters": {"cfg_exp": {"nn": nn_cfg}},
+        },
+        ckpt_path,
+    )
+
+    merged, cond_reg = N.apply_training_checkpoint(base_state, base_cfg, ckpt_path, use_ema=True)
+    assert cond_reg is None
+    assert "nn.stale_unused_feature.weight" not in merged
+    assert "autoencoder.dummy" in merged
+    assert torch.allclose(merged["nn.init_repr_factory.linear_out.weight"], ema_sd["nn.init_repr_factory.linear_out.weight"])
+
+    glue = N.FlowGlue(merged, base_cfg)
+    assert glue.custom_channel_names == ("custom_seq_alpha", "custom_seq_beta", "custom_cond_x", "custom_cond_y")
+    assert glue.trunk_keys == frozenset({"trunk.dummy.weight"})
+
+    # Verify CFG parity (packed vs serial) and ablation over custom PL `.ckpt` channels.
+    B, L = 2, 5
+    mask = torch.tensor([[1, 1, 1, 1, 0]], dtype=torch.bool)
+    batch = {
+        "padding_mask": mask,
+        "residue_type": torch.zeros(1, L, dtype=torch.long),
+        "is_in_context_conditioning": torch.zeros(1, L, dtype=torch.bool),
+        "supports_local_latent": torch.ones(1, L, dtype=torch.bool),
+        "cond": {
+            "custom_seq_alpha": torch.randn(1, L, 6),
+            "custom_cond_x": torch.randn(1, L, 5),
+            "custom_cond_y": torch.randn(1, L, 5),
+        },
+    }
+    x_t = {"bb_ca": torch.randn(B, L, 3), "local_latents": torch.randn(B, L, latent_dim)}
+    t = {"bb_ca": 0.4, "local_latents": 0.35}
+
+    out_u = N.FlowNetwork(glue, _NonlinearStubTrunk(), batch, cfg=S.CFGSpec.from_args(guidance_w=0.0))(
+        x_t, t, recycle_depth=1, step=0
+    )
+    out_c = N.FlowNetwork(glue, _NonlinearStubTrunk(), batch, cfg=S.CFGSpec.from_args(guidance_w=1.0))(
+        x_t, t, recycle_depth=1, step=0
+    )
+    assert not torch.allclose(out_u["bb_ca"]["x_1"], out_c["bb_ca"]["x_1"])
+
+    w = 2.5
+    t_packed = _NonlinearStubTrunk()
+    out_packed = N.FlowNetwork(glue, t_packed, batch, cfg=S.CFGSpec.from_args(guidance_w=w))(
+        x_t, t, recycle_depth=1, step=0
+    )
+    assert t_packed.calls == [2 * B]
+    for mode in ("bb_ca", "local_latents"):
+        expected = out_u[mode]["x_1"] + w * (out_c[mode]["x_1"] - out_u[mode]["x_1"])
+        assert torch.allclose(out_packed[mode]["x_1"], expected, atol=1e-4)
+
+    # Ablating all provided custom channels matches pure unconditional output exactly.
+    out_abl = N.FlowNetwork(
+        glue,
+        _NonlinearStubTrunk(),
+        batch,
+        cfg=S.CFGSpec.from_args(ablate_channels=["custom_seq_alpha", "custom_cond_x", "custom_cond_y"]),
+    )(x_t, t, recycle_depth=1, step=0)
+    for mode in ("bb_ca", "local_latents"):
+        assert torch.allclose(out_abl[mode]["x_1"], out_u[mode]["x_1"], atol=1e-5)
+

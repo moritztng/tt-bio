@@ -314,14 +314,18 @@ class DesignEngine:
             # Fewer steps is a different (worse) recipe, not a faster one; say which ran.
             logger.info("rfd4: %d steps instead of the recipe's %d", nsteps, spec.nsteps)
             spec = replace(spec, nsteps=nsteps)
+        cfg_channel_names = tuple(dict.fromkeys(
+            (self.conditioning.names if self.conditioning is not None else ())
+            + tuple(getattr(self.glue, "custom_channel_names", ()))
+        ))
         if not cfg_spec.is_default:
-            _sampler.check_guidance_w(spec, cfg_capable=self.conditioning is not None)
-            if self.conditioning is None:
+            _sampler.check_guidance_w(spec, cfg_capable=bool(cfg_channel_names))
+            if not cfg_channel_names:
                 raise ValueError(
                     "CFG (guidance_w != 1.0, cfg_weights, or ablate_channels) requires a conditioned "
                     "checkpoint (--checkpoint with --cond-spec / conditioning)."
                 )
-            n_branches = len(cfg_spec.resolve_branches(self.conditioning.names)[0])
+            n_branches = len(cfg_spec.resolve_branches(cfg_channel_names)[0])
         else:
             n_branches = 1
 
