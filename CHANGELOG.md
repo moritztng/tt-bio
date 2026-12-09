@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-12-09
+
 ### Changed
 - **OpenFold3 and OpenBind-0 are 3.0 % and 3.5 % faster on Wormhole with `--fast`.** Pair-stack,
   triangle-attention, and diffusion-transformer precision/fusion levers are enabled by default on Wormhole
