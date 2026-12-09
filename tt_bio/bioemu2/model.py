@@ -463,6 +463,12 @@ class DeviceStaticContext:
     # Pre-built gather index matrices/helpers on device
     bcast_mat_tt: ttnn.Tensor | None = None
     gather_mat_tt: ttnn.Tensor | None = None
+    # Captured ttnn trace state for the full 16-layer denoiser step
+    trace_id: int | None = None
+    trace_f_tt: ttnn.Tensor | None = None
+    trace_r_tt: ttnn.Tensor | None = None
+    trace_out_tt: ttnn.Tensor | None = None
+    trace_failed: bool = False
 
 
 class BioEmu2Device:
@@ -474,10 +480,12 @@ class BioEmu2Device:
         cfg: BioEmu2Config | None = None,
         device=None,
         on_device_gather: bool = True,
+        use_trace: bool = True,
     ):
         self.cfg = cfg or BioEmu2Config()
-        self.device = device if device is not None else tt.get_device()
+        self.device = device if device is not None else tt.get_device(trace="diffusion")
         self.on_device_gather = bool(on_device_gather)
+        self.use_trace = bool(use_trace) and self.on_device_gather and (tt.trace_region_size() > 0)
         self.ckc = ttnn.init_device_compute_kernel_config(
             self.device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -655,42 +663,34 @@ class BioEmu2Device:
             gather_mat_tt=gather_mat_tt,
         )
 
-    @torch.no_grad()
-    def denoise_one(self, ctx: DeviceStaticContext, coords: Tensor, sigma: float) -> Tensor:
-        """Run one EDM denoising step for a single sample ``[1, N, 3]`` on device."""
-        am = ctx.atom_mask
-        sig_t = torch.tensor([sigma], dtype=torch.float32)
-        c_in = self.host_ref.c_in(sig_t)[:, None, None]
-        c_out = self.host_ref.c_out(sig_t)[:, None, None]
-        c_skip = self.host_ref.c_skip(sig_t)[:, None, None]
-        times = self.host_ref.c_noise(sig_t)
-
-        r_noisy = (c_in * coords.float()).masked_fill(~am[:, :, None], 0.0)
+    def _denoise_device_core(
+        self,
+        ctx: DeviceStaticContext,
+        f_time_tt: ttnn.Tensor,
+        r_tt: ttnn.Tensor,
+        r_tok_tt: ttnn.Tensor | None,
+        N: int,
+    ) -> ttnn.Tensor:
+        """Pure on-device 16-layer denoiser + readout. Does NOT deallocate input slots."""
         W, H = self.cfg.atoms_per_window_queries, self.cfg.atoms_per_window_keys
         ctx_pad = (H - W) // 2
-        N = r_noisy.shape[1]
         NW = N // W
 
-        # Time conditioning (host Fourier + device transitions)
-        sc = self.host_ref.structure_module.single_conditioner
-        f_time = sc.fourier_to_single(sc.norm_fourier(sc.fourier_embed(times)))[:, None, :]  # [1, 1, a_s]
-        f_time_tt = _to_tt(f_time.expand(-1, ctx.token_pad_mask.shape[1], -1), self.device, self.dtype)
         c_tt = ttnn.add(ctx.s_cond_base_tt, f_time_tt)
-        ttnn.deallocate(f_time_tt)
         for tr in self.sc_transitions:
             c_tt = tr(c_tt, add_to_input=True)
 
-        # Initial q and a on device
-        r_tt = _to_tt(r_noisy, self.device, self.dtype)
         r_q_tt = ttnn.linear(r_tt, self.r_to_q_w, compute_kernel_config=self.ckc)
-        ttnn.deallocate(r_tt)
         q_tt = ttnn.add(ctx.q_static_tt, r_q_tt)
         ttnn.deallocate(r_q_tt)
 
-        r_tok = gather_center_tokens_from_atomic(r_noisy, ctx.token_center_atom_index, ctx.token_pad_mask, 1)
-        r_tok_tt = _to_tt(r_tok, self.device, self.dtype)
-        r_a_tt = ttnn.linear(r_tok_tt, self.r_tok_to_a_w, compute_kernel_config=self.ckc)
-        ttnn.deallocate(r_tok_tt)
+        if r_tok_tt is None:
+            assert ctx.gather_mat_tt is not None
+            r_tok_local = ttnn.matmul(ctx.gather_mat_tt, r_tt, compute_kernel_config=self.ckc)
+            r_a_tt = ttnn.linear(r_tok_local, self.r_tok_to_a_w, compute_kernel_config=self.ckc)
+            ttnn.deallocate(r_tok_local)
+        else:
+            r_a_tt = ttnn.linear(r_tok_tt, self.r_tok_to_a_w, compute_kernel_config=self.ckc)
         a_tt = ttnn.add(ctx.s_trunk_a_tt, r_a_tt)
         ttnn.deallocate(r_a_tt)
 
@@ -756,6 +756,67 @@ class BioEmu2Device:
         ttnn.deallocate(h_ro)
         score_tt = ttnn.linear(h_ln, self.ro_out_w, compute_kernel_config=self.ckc)
         ttnn.deallocate(h_ln)
+        return score_tt
+
+    @torch.no_grad()
+    def denoise_one(self, ctx: DeviceStaticContext, coords: Tensor, sigma: float) -> Tensor:
+        """Run one EDM denoising step for a single sample ``[1, N, 3]`` on device."""
+        am = ctx.atom_mask
+        sig_t = torch.tensor([sigma], dtype=torch.float32)
+        c_in = self.host_ref.c_in(sig_t)[:, None, None]
+        c_out = self.host_ref.c_out(sig_t)[:, None, None]
+        c_skip = self.host_ref.c_skip(sig_t)[:, None, None]
+        times = self.host_ref.c_noise(sig_t)
+
+        r_noisy = (c_in * coords.float()).masked_fill(~am[:, :, None], 0.0)
+        N = r_noisy.shape[1]
+        T = int(ctx.token_pad_mask.shape[1])
+
+        sc = self.host_ref.structure_module.single_conditioner
+        f_time = sc.fourier_to_single(sc.norm_fourier(sc.fourier_embed(times)))[:, None, :]  # [1, 1, a_s]
+        f_exp = f_time.expand(-1, T, -1).contiguous().float()
+
+        if self.use_trace and not ctx.trace_failed and ctx.bcast_mat_tt is not None and ctx.gather_mat_tt is not None:
+            f_host = ttnn.from_torch(f_exp, dtype=self.dtype, layout=ttnn.TILE_LAYOUT)
+            r_host = ttnn.from_torch(r_noisy.contiguous().float(), dtype=self.dtype, layout=ttnn.TILE_LAYOUT)
+            if ctx.trace_id is None:
+                ctx.trace_f_tt = f_host.to(self.device)
+                ctx.trace_r_tt = r_host.to(self.device)
+                # Warm up program caches eagerly once before trace capture.
+                warm_out = self._denoise_device_core(ctx, ctx.trace_f_tt, ctx.trace_r_tt, None, N)
+                ttnn.deallocate(warm_out)
+                try:
+                    tid, out_tt = tt.capture_trace(
+                        self.device,
+                        lambda: self._denoise_device_core(ctx, ctx.trace_f_tt, ctx.trace_r_tt, None, N),
+                    )
+                    ctx.trace_id = tid
+                    ctx.trace_out_tt = out_tt
+                except Exception:
+                    ctx.trace_failed = True
+                    ttnn.deallocate(ctx.trace_f_tt)
+                    ttnn.deallocate(ctx.trace_r_tt)
+                    ctx.trace_f_tt = None
+                    ctx.trace_r_tt = None
+
+            if ctx.trace_id is not None:
+                ttnn.copy_host_to_device_tensor(f_host, ctx.trace_f_tt)
+                ttnn.copy_host_to_device_tensor(r_host, ctx.trace_r_tt)
+                ttnn.execute_trace(self.device, ctx.trace_id, cq_id=0, blocking=False)
+                score = ttnn.to_torch(ctx.trace_out_tt).float()[:, : coords.shape[1], :]
+                return c_skip * coords.float() + c_out * score
+
+        f_time_tt = _to_tt(f_exp, self.device, self.dtype)
+        r_tt = _to_tt(r_noisy, self.device, self.dtype)
+        r_tok_tt = None
+        if not (self.on_device_gather and ctx.gather_mat_tt is not None):
+            r_tok = gather_center_tokens_from_atomic(r_noisy, ctx.token_center_atom_index, ctx.token_pad_mask, 1)
+            r_tok_tt = _to_tt(r_tok, self.device, self.dtype)
+        score_tt = self._denoise_device_core(ctx, f_time_tt, r_tt, r_tok_tt, N)
+        ttnn.deallocate(f_time_tt)
+        ttnn.deallocate(r_tt)
+        if r_tok_tt is not None:
+            ttnn.deallocate(r_tok_tt)
         score = ttnn.to_torch(score_tt).float()[:, : coords.shape[1], :]
         ttnn.deallocate(score_tt)
 
@@ -812,6 +873,15 @@ class BioEmu2Device:
             self.release_context(ctx)
 
     def release_context(self, ctx: DeviceStaticContext) -> None:
+        if ctx.trace_id is not None:
+            ttnn.release_trace(self.device, ctx.trace_id)
+            ctx.trace_id = None
+        for t in (ctx.trace_out_tt, ctx.trace_f_tt, ctx.trace_r_tt):
+            if t is not None:
+                ttnn.deallocate(t)
+        ctx.trace_out_tt = None
+        ctx.trace_f_tt = None
+        ctx.trace_r_tt = None
         ttnn.deallocate(ctx.s_trunk_a_tt)
         ttnn.deallocate(ctx.s_cond_base_tt)
         ttnn.deallocate(ctx.q_static_tt)

@@ -56,6 +56,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--skip-cpu-ref", action="store_true")
     ap.add_argument("--host-gather", action="store_true", help="Disable on-device gather for paired A/B")
+    ap.add_argument("--no-trace", action="store_true", help="Disable ttnn trace capture for paired A/B")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
@@ -91,9 +92,15 @@ def main() -> None:
 
     # --- 1. Device model load + warm parity run ---
     t0 = time.perf_counter()
-    dev_model = BioEmu2Device(sd, cfg=cfg, on_device_gather=not args.host_gather)
+    dev_model = BioEmu2Device(
+        sd,
+        cfg=cfg,
+        on_device_gather=not args.host_gather,
+        use_trace=not args.no_trace,
+    )
     t_dev_init = time.perf_counter() - t0
     report["on_device_gather"] = not args.host_gather
+    report["use_trace"] = bool(dev_model.use_trace)
     report["t_dev_init_s"] = round(t_dev_init, 3)
     print(f"[bioemu2_wh_parity] BioEmu2Device initialized in {t_dev_init:.2f}s", flush=True)
 
