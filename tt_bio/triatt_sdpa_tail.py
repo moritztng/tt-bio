@@ -182,7 +182,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     def cb_spec_for(R: int, k_buf: int, v_buf: int) -> list[tuple]:
         extra_cbs = [
-            (11, H, tile_b, ttnn.bfloat16),                                    # cb_wo: Wo[:, h]
+            (11, H, SG.tile_bytes(wo.dtype), wo.dtype),                        # cb_wo: Wo[:, h]
             (12, Sq_chunk_t, SG.tile_bytes(g.dtype), g.dtype),                 # cb_gate_in (1-slot, read after cb_out)
             (13, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_in (1-slot, read after cb_z_out)
             (17, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_out (1-slot, popped before next wo)
@@ -293,7 +293,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         0,                                   # use_attention_sink
         0,                                   # use_streaming_compute
         p["valid_Skt"],
-        int(SG._uniform_dataformat(q, k, v, q, mask)),
+        int(all(t.dtype == ttnn.bfloat16 for t in (q, k, v, mask, g, wo, z_in))),
     ]
 
     ds = p["dst_size"]
@@ -403,8 +403,8 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     """Run fused SDPA + gated out-projection + residual, returning z_out (or None if declined)."""
     from .tenstorrent import COMPUTE_GRID_MAIN
     grid = tuple(COMPUTE_GRID_MAIN)
-    if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b)) for t in (q, k, v, g))
-            or any(not _dram_tile(t) for t in (mask, wo, z_in, z_out))):
+    if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b)) for t in (q, k, v, g, mask, wo))
+            or any(not _dram_tile(t) for t in (z_in, z_out))):
         STATS[1] += 1
         return None
     if out_t and z_in.buffer_address() == z_out.buffer_address():
@@ -423,7 +423,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     # Default ckc: HiFi2, math_approx=True, fp32_dest_acc=False (ds=8 SDPA + 1-acquire Wo from 0 + add_z_after
     # matches fp32 f64 parity while unlocking pack-thread gate overlap with FPU Wo matmul).
     ckc = ckc or (ttnn.MathFidelity.HiFi2, True, False, False)
-    key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype,
+    key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
            bool(GATE_PACK_THREAD_EN), struct.pack("f", float(scale)))
