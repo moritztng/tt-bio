@@ -72,7 +72,7 @@ def main() -> None:
     )
 
     t0 = time.perf_counter()
-    cfg, sd = load_checkpoint()
+    sd, cfg = load_checkpoint()
     t_load_ckpt = time.perf_counter() - t0
     print(f"[bioemu2_wh_parity] loaded checkpoint in {t_load_ckpt:.2f}s", flush=True)
 
