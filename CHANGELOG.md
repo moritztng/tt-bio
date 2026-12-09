@@ -5,6 +5,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Changed
+- **OpenDDE is about 6.0 % faster on Blackhole with `--fast`.** Pair-stack and triangle-multiplication
+  precision/fusion levers are enabled by default on Blackhole in fast mode (`BH_X8_F`). On one Blackhole
+  p150a chip at 1350 MHz, a 512-residue `--fast` fold drops from 34.31 to 32.22 s (-6.0 %). It passes the
+  11-set accuracy grade (44 paired folds, seeds 101 to 104): top-pose median 0.522 A against the 0.60 A bar
+  (1.279 A between seeds, DockQ +0.0132, CA-lDDT +0.0007, docking 25/44 to 26/44). Blackhole `--fast` folds
+  can differ from 0.54.0's for the same seed; Wormhole and Blackhole normal mode are unchanged.
+
 ## [0.54.0] - 2026-12-08
 
 ### Changed
