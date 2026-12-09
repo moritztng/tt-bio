@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import importlib
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -253,14 +253,46 @@ class ConditioningRegistry:
             if d is not None:
                 ch.resolve_dim(d)
 
-    def channels_for(self, target: TargetSlot) -> Tuple[ConditioningChannel, ...]:
-        return tuple(ch for ch in self._channels.values() if ch.target == target)
+    def channels_for(
+        self,
+        target: TargetSlot,
+        *,
+        channels: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
+    ) -> Tuple[ConditioningChannel, ...]:
+        if channels is None:
+            return tuple(ch for ch in self._channels.values() if ch.target == target)
+        allow = set(channels)
+        return tuple(ch for ch in self._channels.values() if ch.target == target and ch.spec.name in allow)
 
-    def has_target(self, target: TargetSlot) -> bool:
-        return any(ch.target == target for ch in self._channels.values())
+    def has_target(
+        self,
+        target: TargetSlot,
+        *,
+        channels: Optional[Sequence[str] | set[str] | frozenset[str]] = None,
+    ) -> bool:
+        if channels is None:
+            return any(ch.target == target for ch in self._channels.values())
+        allow = set(channels)
+        return any(ch.target == target and ch.spec.name in allow for ch in self._channels.values())
 
-    def _delta(self, target: TargetSlot, batch: dict, *, seq_len: Optional[int] = None, mask=None, extracted=None):
-        chs = self.channels_for(target)
+    def validate_channels(self, names) -> None:
+        unknown = sorted(set(names) - set(self._channels))
+        if unknown:
+            raise ValueError(
+                f"Unknown conditioning channel(s) {unknown}; registered channels: {list(self._channels)}"
+            )
+
+    def _delta(
+        self,
+        target: TargetSlot,
+        batch: dict,
+        *,
+        seq_len: Optional[int] = None,
+        mask=None,
+        extracted=None,
+        channels=None,
+    ):
+        chs = self.channels_for(target, channels=channels)
         if not chs:
             return None
         total = None
@@ -270,36 +302,36 @@ class ConditioningRegistry:
             total = term if total is None else (total + term)
         return total
 
-    def delta_sequence(self, batch: dict, *, seq_len: Optional[int] = None, mask=None, extracted=None):
-        return self._delta("seq", batch, seq_len=seq_len, mask=mask, extracted=extracted)
+    def delta_sequence(self, batch: dict, *, seq_len: Optional[int] = None, mask=None, extracted=None, channels=None):
+        return self._delta("seq", batch, seq_len=seq_len, mask=mask, extracted=extracted, channels=channels)
 
-    def delta_pair(self, batch: dict, *, mask=None, extracted=None):
-        return self._delta("pair", batch, mask=mask, extracted=extracted)
+    def delta_pair(self, batch: dict, *, mask=None, extracted=None, channels=None):
+        return self._delta("pair", batch, mask=mask, extracted=extracted, channels=channels)
 
-    def delta_cond(self, batch: dict, *, seq_len: Optional[int] = None, mask=None, extracted=None):
-        return self._delta("cond", batch, seq_len=seq_len, mask=mask, extracted=extracted)
+    def delta_cond(self, batch: dict, *, seq_len: Optional[int] = None, mask=None, extracted=None, channels=None):
+        return self._delta("cond", batch, seq_len=seq_len, mask=mask, extracted=extracted, channels=channels)
 
-    def apply_sequence(self, s, batch: dict, *, mask=None):
+    def apply_sequence(self, s, batch: dict, *, mask=None, channels=None):
         """Add all channels targeting seq to s. Returns s unchanged if none."""
-        if not self.has_target("seq"):
+        if not self.has_target("seq", channels=channels):
             return s
         seq_len = int(s.shape[1]) if s.ndim >= 2 else None
-        d = self.delta_sequence(batch, seq_len=seq_len, mask=mask)
+        d = self.delta_sequence(batch, seq_len=seq_len, mask=mask, channels=channels)
         return s + d.to(dtype=s.dtype, device=s.device)
 
-    def apply_pair(self, z, batch: dict, *, mask=None):
+    def apply_pair(self, z, batch: dict, *, mask=None, channels=None):
         """Add all channels targeting pair to z. Returns z unchanged if none."""
-        if not self.has_target("pair"):
+        if not self.has_target("pair", channels=channels):
             return z
-        d = self.delta_pair(batch, mask=mask)
+        d = self.delta_pair(batch, mask=mask, channels=channels)
         return z + d.to(dtype=z.dtype, device=z.device)
 
-    def apply_cond(self, c, batch: dict, *, mask=None):
+    def apply_cond(self, c, batch: dict, *, mask=None, channels=None):
         """Add all channels targeting cond to c. Returns c unchanged if none."""
-        if not self.has_target("cond"):
+        if not self.has_target("cond", channels=channels):
             return c
         seq_len = int(c.shape[1]) if c.ndim >= 2 else None
-        d = self.delta_cond(batch, seq_len=seq_len, mask=mask)
+        d = self.delta_cond(batch, seq_len=seq_len, mask=mask, channels=channels)
         return c + d.to(dtype=c.dtype, device=c.device)
 
     def named_parameters(self, prefix: str = "") -> Iterator[Tuple[str, Any]]:

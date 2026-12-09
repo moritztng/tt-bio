@@ -515,12 +515,24 @@ class FlowNetwork:
 
     def __init__(self, glue: FlowGlue, trunk: Callable, batch: dict, *,
                  condition_on_recycle_remaining: bool = True, plan: list | None = None,
-                 conditioning=None):
+                 conditioning=None, cfg=None, max_branch_batch: int | None = None):
         self.glue = glue
         self.trunk = trunk
         self.batch = batch
         self.condition_on_recycle_remaining = condition_on_recycle_remaining
         self.conditioning = conditioning if (conditioning is not None and len(conditioning)) else None
+        self.cfg_capable = self.conditioning is not None
+        self.max_branch_batch = max_branch_batch
+        if cfg is not None and not cfg.is_default:
+            if self.conditioning is None:
+                raise ValueError(
+                    "CFG (guidance_w != 1.0, cfg_weights, or ablate_channels) requires a conditioned "
+                    "checkpoint (--checkpoint with --cond-spec / conditioning)."
+                )
+            self._cfg_branches, self._cfg_weights = cfg.resolve_branches(self.conditioning.names)
+        else:
+            self._cfg_branches = (self.conditioning.names,) if self.conditioning is not None else ((),)
+            self._cfg_weights = ()
         self.passes = 0
         #: A trunk with `builds_pair` builds z_init on the card; the host then only computes the
         #: design's constant pair projection, once (`tt_bio.rfd4.pair`).
@@ -542,6 +554,67 @@ class FlowNetwork:
                  step: int) -> dict[str, dict[str, Any]]:
         return self.finish(self.launch(self.prepare(x_t, t, recycle_depth=recycle_depth, step=step)))
 
+    def _pack_cfg_group(
+        self,
+        branches: tuple[tuple[str, ...], ...],
+        batch: dict,
+        s_base: torch.Tensor,
+        z_base,
+        conds_base: list[torch.Tensor],
+        mask_base: torch.Tensor,
+    ):
+        """Pack multiple CFG branches along batch dim 0, reusing all base projections."""
+        from .pair import PairInputs
+
+        n_br = len(branches)
+        b = int(s_base.shape[0])
+        mask = batch["padding_mask"]
+        s_packed = s_base.repeat(n_br, 1, 1)
+        conds_packed = [c.repeat(n_br, 1, 1) for c in conds_base]
+        mask_packed = mask_base.repeat(n_br, 1)
+
+        any_pair = self.conditioning is not None and any(
+            br and self.conditioning.has_target("pair", channels=br) for br in branches
+        )
+        if self.pair_on_card:
+            delta_packed = None
+            if any_pair:
+                n_tok = int(z_base.bins.shape[1])
+                p_dim = int(z_base.gamma.shape[-1])
+                delta_packed = torch.zeros((n_br * b, n_tok, n_tok, p_dim), dtype=torch.float32)
+            z_packed = PairInputs(
+                constant=z_base.constant,
+                bins=z_base.bins.repeat(n_br, 1, 1),
+                scale=z_base.scale.repeat(n_br, 1, 1),
+                gamma=z_base.gamma.repeat(n_br, 1),
+                beta=z_base.beta.repeat(n_br, 1),
+                delta=delta_packed,
+            )
+        else:
+            z_packed = z_base.repeat(n_br, 1, 1, 1)
+
+        if self.conditioning is not None:
+            seq_len = int(s_base.shape[1])
+            for bi, br in enumerate(branches):
+                if not br:
+                    continue
+                sl = slice(bi * b, (bi + 1) * b)
+                if self.conditioning.has_target("seq", channels=br):
+                    ds = self.conditioning.delta_sequence(batch, seq_len=seq_len, mask=mask, channels=br)
+                    s_packed[sl] = s_packed[sl] + ds.to(dtype=s_packed.dtype, device=s_packed.device)
+                if self.conditioning.has_target("cond", channels=br):
+                    dc = self.conditioning.delta_cond(batch, seq_len=seq_len, mask=mask, channels=br)
+                    for c_p in conds_packed:
+                        c_p[sl] = c_p[sl] + dc.to(dtype=c_p.dtype, device=c_p.device)
+                if self.conditioning.has_target("pair", channels=br):
+                    dp = self.conditioning.delta_pair(batch, mask=mask, channels=br)
+                    if self.pair_on_card:
+                        z_packed.delta[sl] = dp.to(dtype=z_packed.delta.dtype, device=z_packed.delta.device)
+                    else:
+                        z_packed[sl] = z_packed[sl] + dp.to(dtype=z_packed.dtype, device=z_packed.device)
+
+        return s_packed, z_packed, conds_packed, mask_packed
+
     # The call in four stages, for `sampler.run_lanes`: the host builds the trunk's inputs, the
     # trunk is enqueued, s is read back, and the heads run on it.
 
@@ -561,23 +634,54 @@ class FlowNetwork:
                 self._seq_constant[n_designs] = self.glue.seq_split.constant(batch)
             s_init, z_init = self.glue.initial_states(batch, self._pair_constant, modulation,
                                                       self._seq_constant.get(n_designs))
-            if self.conditioning is not None:
-                mask = batch["padding_mask"]
-                s_init = self.conditioning.apply_sequence(s_init, batch, mask=mask)
-                if self.conditioning.has_target("cond"):
-                    conds = [self.conditioning.apply_cond(c, batch, mask=mask) for c in conds]
-                if self.conditioning.has_target("pair"):
-                    if self.pair_on_card:
-                        z_init.delta = self.conditioning.delta_pair(batch, mask=mask)
-                    else:
-                        z_init = self.conditioning.apply_pair(z_init, batch, mask=mask)
-        return batch, depth, step, (s_init, z_init, conds, batch["padding_mask"].float())
+            mask_f = batch["padding_mask"].float()
+            if len(self._cfg_branches) == 1:
+                active = self._cfg_branches[0]
+                if self.conditioning is not None and active:
+                    mask = batch["padding_mask"]
+                    s_init = self.conditioning.apply_sequence(s_init, batch, mask=mask, channels=active)
+                    if self.conditioning.has_target("cond", channels=active):
+                        conds = [self.conditioning.apply_cond(c, batch, mask=mask, channels=active) for c in conds]
+                    if self.conditioning.has_target("pair", channels=active):
+                        if self.pair_on_card:
+                            z_init.delta = self.conditioning.delta_pair(batch, mask=mask, channels=active)
+                        else:
+                            z_init = self.conditioning.apply_pair(z_init, batch, mask=mask, channels=active)
+                return batch, depth, step, (s_init, z_init, conds, mask_f)
+
+            # Multi-branch CFG: pack branches along batch dim 0, sharing base projections and PairConstant.
+            n_br = len(self._cfg_branches)
+            if self.max_branch_batch is None or n_br * n_designs <= self.max_branch_batch:
+                group_size = n_br
+            else:
+                group_size = max(1, int(self.max_branch_batch) // n_designs)
+            groups = []
+            for start in range(0, n_br, group_size):
+                sub_br = self._cfg_branches[start:start + group_size]
+                groups.append(self._pack_cfg_group(sub_br, batch, s_init, z_init, conds, mask_f))
+            return batch, depth, step, ("_cfg_groups", groups, dict(x_t), dict(t), n_designs)
 
     def launch(self, prepared):
         """Start the trunk. A trunk with a `launch` only enqueues here; a plain callable runs.
         Then, while the card works, the next step's conditioning."""
         batch, depth, step, inputs = prepared
         launch = getattr(self.trunk, "launch", None)
+        if isinstance(inputs, tuple) and inputs and inputs[0] == "_cfg_groups":
+            _, groups, x_t, t, n_designs = inputs
+            done_groups = []
+            for gi, grp in enumerate(groups):
+                is_last = gi == len(groups) - 1
+                if is_last:
+                    pending = launch(*grp) if launch else self.trunk(*grp)
+                else:
+                    p = launch(*grp) if launch else self.trunk(*grp)
+                    done_groups.append(self._collect_one(p, batch, step, int(grp[0].shape[0])))
+                    self.passes += depth
+            if self.plan is not None and step + 1 < len(self.plan) and self._like is not None:
+                t_next, depth_next = self.plan[step + 1]
+                self._conditioning(t_next, max(1, int(depth_next)), n_designs)
+            return batch, depth, step, ("_cfg_pending", done_groups, pending, int(groups[-1][0].shape[0]), x_t, t, n_designs)
+
         pending = launch(*inputs) if launch else self.trunk(*inputs)
         if self.plan is not None and step + 1 < len(self.plan) and self._like is not None:
             t_next, depth_next = self.plan[step + 1]
@@ -616,15 +720,26 @@ class FlowNetwork:
     def finish(self, launched) -> dict[str, dict[str, Any]]:
         return self.complete(self.collect(launched))
 
-    def collect(self, launched):
-        """Wait for the trunk and read s back. The card is free from here on."""
-        batch, depth, step, pending = launched
+    def _collect_one(self, pending, batch: dict, step: int, n_rows: int):
         if not hasattr(self.trunk, "collect"):
             s, _z = pending
         elif self.device_heads is not None:
-            s, _z = self.trunk.collect(pending, lambda s_out, n: self._card_heads(s_out, n, batch, step))
+            b_cur = int(batch["padding_mask"].shape[0])
+            b_exp = _repeat_batch(batch, n_rows // b_cur) if b_cur != n_rows else batch
+            s, _z = self.trunk.collect(pending, lambda s_out, n: self._card_heads(s_out, n, b_exp, step))
         else:
             s, _z = self.trunk.collect(pending)
+        return s
+
+    def collect(self, launched):
+        """Wait for the trunk and read s back. The card is free from here on."""
+        batch, depth, step, pending = launched
+        if isinstance(pending, tuple) and pending and pending[0] == "_cfg_pending":
+            _, done_groups, last_pending, last_rows, x_t, t, n_designs = pending
+            last_s = self._collect_one(last_pending, batch, step, last_rows)
+            self.passes += depth
+            return ("_cfg_collected", [*done_groups, last_s], x_t, t, n_designs), batch, step
+        s = self._collect_one(pending, batch, step, int(batch["padding_mask"].shape[0]))
         self.passes += depth
         return s, batch, step
 
@@ -651,6 +766,28 @@ class FlowNetwork:
     def complete(self, collected) -> dict[str, dict[str, Any]]:
         """The heads on a collected s, host work `sampler.run_lanes` runs under the next lane's trunk."""
         s, batch, step = collected
+        if isinstance(s, tuple) and s and s[0] == "_cfg_collected":
+            from .sampler import combine_cfg_outputs
+
+            _, group_outs, x_t, t, n_designs = s
+            branch_outs: list[dict[str, dict[str, Any]]] = []
+            with torch.no_grad():
+                for g_s in group_outs:
+                    if torch.is_tensor(g_s):
+                        n_rows = int(g_s.shape[0])
+                        b_cur = int(batch["padding_mask"].shape[0])
+                        b_exp = _repeat_batch(batch, n_rows // b_cur) if b_cur != n_rows else batch
+                        g_out = self.glue.heads(g_s, b_exp, insertion=self.keeps_insertion(step))
+                    else:
+                        g_out = g_s
+                    n_sub = int(next(iter(next(iter(g_out.values())).values())).shape[0]) // n_designs
+                    for bi in range(n_sub):
+                        sl = slice(bi * n_designs, (bi + 1) * n_designs)
+                        branch_outs.append({
+                            head: {k: v[sl] for k, v in fields.items()}
+                            for head, fields in g_out.items()
+                        })
+            return combine_cfg_outputs(branch_outs, self._cfg_weights, x_t, t)
         if not torch.is_tensor(s):  # the card ran them (`device_heads`)
             return s
         with torch.no_grad():
@@ -674,6 +811,24 @@ class FlowNetwork:
         5.05 ms a step at 620 tokens, 0.298 s of a design's 0.303 s (`perf/rfd4/heads/cost.py`).
         Without a plan the network cannot know which step is last and computes every readout."""
         return self.plan is None or step >= len(self.plan) - 1
+
+
+def _repeat_batch(batch: dict, repeats: int) -> dict:
+    """Repeat a batch of `n_designs` along axis 0 for `repeats` packed CFG branches."""
+    if repeats <= 1:
+        return batch
+    out = {}
+    for key, value in batch.items():
+        if torch.is_tensor(value) and value.dim() > 0:
+            if value.shape[0] == 1:
+                out[key] = value.expand(repeats, *value.shape[1:])
+            else:
+                out[key] = value.repeat(repeats, *([1] * (value.dim() - 1)))
+        elif isinstance(value, dict):
+            out[key] = _repeat_batch(value, repeats)
+        else:
+            out[key] = value
+    return out
 
 
 def _broadcast_batch(batch: dict, n_designs: int) -> dict:
