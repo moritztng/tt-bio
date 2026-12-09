@@ -6,6 +6,14 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Changed
+- **OpenFold3 and OpenBind-0 are faster on Blackhole in normal mode.** Six trunk precision/fusion levers
+  (`h2_6` stack) are enabled by default on Blackhole in normal mode. On one Blackhole p150a chip at 1350 MHz,
+  a 512-residue normal fold drops from 10.17 to 9.84 s (-3.2 %) for OpenBind-0, with an 11-complex warm median
+  speedup of -1.6 % for both OpenFold3 and OpenBind-0. Both pass the 11-set accuracy grade (44 paired folds per
+  model): OpenFold3 top-pose median 0.978 A (1.704 A between seeds, DockQ +0.0197, CA-lDDT +0.0018, docking
+  19/44 to 20/44) and OpenBind-0 top-pose median 0.451 A (1.156 A between seeds, DockQ -0.0025, CA-lDDT
+  -0.0003, docking 26/44 to 25/44). Blackhole normal folds can differ from previous releases for the same seed;
+  `--fast` mode and Wormhole are unchanged.
 - **OpenFold3 and OpenBind-0 are 9.7 % and 9.0 % faster on Blackhole with `--fast`.** Pair-stack,
   triangle-multiplication, triangle-attention, and diffusion-transformer precision/fusion levers are enabled
   by default on Blackhole in fast mode (`whf` stack). On one Blackhole p150a chip at 1350 MHz, a 512-residue
