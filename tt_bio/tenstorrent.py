@@ -16155,9 +16155,30 @@ def _transition_swiglu_sharded(x, w1, w2, w3, ckc, silu_ckc, hidden, dtype, w12=
     return out
 
 
-# fc12g's in1 CB holds two K blocks of the three products (the 5-sample pm 10 shape clashes in L1 beside it).
-_DIT_FC123G_IN1_BYTES = 900 * 1024
+# fc12g's CBs (in0, in1, out, gate, and partials when num_blocks > 1) must fit in L1 beside live tensors.
+# At 5 samples (pm=8 on BH, pm=10 on WH, pn=6, kt=24), bw=8 puts the CB sum at 1,228-1,388 KB and clashes;
+# stepping bw down through divisors of kt keeps 1-sample shapes at bw=8 while letting 5-sample shapes serve.
+_DIT_FC123G_L1_BYTES = 900 * 1024
 _DIT_FC123G_REFUSED: set = set()
+
+
+def _dit_fc123g_kb(pm, pn, kt, bw_max, fp32_dest, in0_tb=2048, in1_tb=2048, out_tb=2048,
+                   budget=_DIT_FC123G_L1_BYTES):
+    """Largest K-block width <= `bw_max` dividing `kt` whose fc12g CBs (products=3) fit in `budget` bytes, or None."""
+    sh, sw = _fc12g_subblock(pm, pn)
+    out_bytes = pm * pn * out_tb
+    gate_bytes = 2 * sh * sw * out_tb
+    part_tb = 4096 if fp32_dest else out_tb
+    for b in range(min(bw_max, kt), 0, -1):
+        if kt % b:
+            continue
+        nb = kt // b
+        db = 2 if nb > 1 else 1
+        total = (db * pm * b * in0_tb + db * 3 * pn * b * in1_tb + out_bytes + gate_bytes
+                 + (pm * 3 * pn * part_tb if nb > 1 else 0))
+        if total <= budget:
+            return b
+    return None
 
 
 def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
@@ -16189,13 +16210,16 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
     hid = []
     try:
         b = None
-        if (w3 is not None and key not in _DIT_FC123G_REFUSED and gx == 8 and prod(_fc12g_subblock(pm, pn)) < 4
-                and 2 * 3 * pn * bw * 2048 <= _DIT_FC123G_IN1_BYTES):
-            try:
-                b = _fc12g(a, w3, mc, pm, pn, bw, gx, gy, ckc, a.dtype, products=3, defines={"FC12G_MUL_SFPU": "1"})
-            except Exception as e:  # noqa: BLE001
-                _DIT_FC123G_REFUSED.add(key)
-                _latch("dit_fc123g", "refused", e)
+        if w3 is not None and key not in _DIT_FC123G_REFUSED and gx == 8 and prod(_fc12g_subblock(pm, pn)) < 4:
+            from .mm_generic import tile_bytes
+            bw3 = _dit_fc123g_kb(pm, pn, kt, bw, bool(getattr(ckc, "fp32_dest_acc_en", False)),
+                                 tile_bytes(a.dtype), tile_bytes(w3.dtype), tile_bytes(a.dtype))
+            if bw3 is not None:
+                try:
+                    b = _fc12g(a, w3, mc, pm, pn, bw3, gx, gy, ckc, a.dtype, products=3, defines={"FC12G_MUL_SFPU": "1"})
+                except Exception as e:  # noqa: BLE001
+                    _DIT_FC123G_REFUSED.add(key)
+                    _latch("dit_fc123g", "refused", e)
         if b is not None:
             hid.append(b)
             _latch("dit_fc123g", "served")
