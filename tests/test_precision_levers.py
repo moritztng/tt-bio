@@ -30,16 +30,12 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     monkeypatch.setattr(T, "_FAST_MODE", False)
     monkeypatch.delenv("TT_BIO_LEVERS")
     assert T.model_levers(of3.NORMAL_LEVERS, of3.FAST_LEVERS) == of3.NORMAL_LEVERS
-    assert of3.NORMAL_LEVERS == T.NORMAL_LEVERS - {"transition_bw", "transition_shard"} | {
-        "opm_jd", "dit_qsplit", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "ws_l1dest", "triatt_ln",
-        "edm_device", "atom_l1", "trimul_bres", "trimul_bres_hifi2", "triatt_hifi2", "apb_ln", "trimul_sig6",
-        "ws_psilu"}
+    assert of3.NORMAL_LEVERS == T.NORMAL_LEVERS - {"transition_bw", "transition_shard"} | {"opm_jd", "dit_qsplit", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "ws_l1dest", "triatt_ln", "edm_device", "atom_l1"}
     assert of3.FAST_LEVERS - of3.WH_FAST_LEVERS == {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"}   # LoFi/HiFi2-bres BH-only; plain T2 faster on WH
     assert of3.WH_FAST_LEVERS <= set(T.LEVERS) and of3.WH_FAST_LEVERS - of3.FAST_LEVERS == {
         "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1"}
     assert of3.NORMAL_LEVERS <= of3.FAST_LEVERS and of3.WH_NORMAL_LEVERS <= of3.WH_FAST_LEVERS
-    assert of3.WH_NORMAL_LEVERS ^ of3.NORMAL_LEVERS == {
-        "trimul_t2cm", "trimul_bres_hifi2", "triatt_hifi2", "apb_ln", "trimul_sig6", "ws_psilu"}
+    assert of3.WH_NORMAL_LEVERS ^ of3.NORMAL_LEVERS == {"trimul_bres", "trimul_t2cm"}
     # OpenFold3 adds the bf16 fused DiT in normal mode; OpenBind-0 failed its grade and keeps the fp32 DiT, fused on Wormhole.
     assert of3.NORMAL_MODEL_LEVERS["openfold3"] == {"dit_s16", "diffusion_bf16", "dit_fuse", "dit_l1"}
     assert of3.WH_NORMAL_MODEL_LEVERS["openfold3"] == of3.NORMAL_MODEL_LEVERS["openfold3"] | {"dit_kc", "dit_mask16"}
