@@ -732,7 +732,7 @@ def sdpa(q, k, v, bias, scale, q_chunk, k_chunk, ckc_default=None, kv_buffer_fac
     H = h1 - h0
     cores = grid[0] * grid[1]
     qnc = -(-shape[2] // q_chunk)
-    use_linear = bool(pack_grid() and gate is None and heads is None and qnc <= cores)
+    use_linear = bool(pack_grid() and not is_wormhole() and gate is None and heads is None and qnc <= cores)
     if not use_linear and cores // H < 1:
         return _reject("grid_too_small", shape)
     # One q chunk per core is a precondition of the hoisted fill, and `q_pf = 1` hands a core every
