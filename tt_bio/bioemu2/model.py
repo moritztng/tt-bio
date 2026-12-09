@@ -300,12 +300,27 @@ class _TTAtomDiffusionBlock:
         ttnn.deallocate(k_full)
         ttnn.deallocate(v_full)
 
-        # Reshape Q: [NW, W, heads, hd] -> [NW, heads, W, hd], K/V: [NW, heads, H, hd]
-        qh = ttnn.permute(ttnn.reshape(q_p, (NW, self.W, self.heads, self.head_dim)), (0, 2, 1, 3))
+        # Tile-aligned head split: [1, NW*W, 128] -> [NW, heads, W, 32], K/V: [NW, heads, H, 32]
+        hd = self.head_dim
+        q_w = ttnn.reshape(q_p, (NW, 1, self.W, self.atom_s))
+        q_hs = [ttnn.slice(q_w, [0, 0, 0, h * hd], [NW, 1, self.W, (h + 1) * hd]) for h in range(self.heads)]
+        qh = ttnn.concat(q_hs, dim=1)
+        for t in q_hs:
+            ttnn.deallocate(t)
         ttnn.deallocate(q_p)
-        kh = ttnn.permute(ttnn.reshape(k_win, (NW, self.H, self.heads, self.head_dim)), (0, 2, 1, 3))
+
+        k_w = ttnn.reshape(k_win, (NW, 1, self.H, self.atom_s))
+        k_hs = [ttnn.slice(k_w, [0, 0, 0, h * hd], [NW, 1, self.H, (h + 1) * hd]) for h in range(self.heads)]
+        kh = ttnn.concat(k_hs, dim=1)
+        for t in k_hs:
+            ttnn.deallocate(t)
         ttnn.deallocate(k_win)
-        vh = ttnn.permute(ttnn.reshape(v_win, (NW, self.H, self.heads, self.head_dim)), (0, 2, 1, 3))
+
+        v_w = ttnn.reshape(v_win, (NW, 1, self.H, self.atom_s))
+        v_hs = [ttnn.slice(v_w, [0, 0, 0, h * hd], [NW, 1, self.H, (h + 1) * hd]) for h in range(self.heads)]
+        vh = ttnn.concat(v_hs, dim=1)
+        for t in v_hs:
+            ttnn.deallocate(t)
         ttnn.deallocate(v_win)
 
         scale = 1.0 / math.sqrt(self.head_dim)
@@ -319,7 +334,9 @@ class _TTAtomDiffusionBlock:
         ctx = ttnn.matmul(probs, vh, compute_kernel_config=self.ckc)
         ttnn.deallocate(probs)
         ttnn.deallocate(vh)
-        ctx = ttnn.reshape(ttnn.permute(ctx, (0, 2, 1, 3)), (1, N, self.atom_s))
+        ctx_cat = ttnn.experimental.nlp_concat_heads(ctx)
+        ttnn.deallocate(ctx)
+        ctx = ttnn.reshape(ctx_cat, (1, N, self.atom_s))
         gated = ttnn.multiply(g, ctx)
         ttnn.deallocate(g)
         ttnn.deallocate(ctx)
