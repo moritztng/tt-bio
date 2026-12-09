@@ -5,6 +5,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Fixed
+- **Multi-card `tt-bio affinity` reruns into the same `--out_dir` (#41).** `_affinity_across_cards`
+  now removes existing `processed/card*` directories before replacing them (avoiding
+  `OSError: [Errno 39] Directory not empty`), clears stale `.card*` scratch directories before
+  spawning shards, and verifies every card produced `affinity.csv` before merging outputs into
+  `--out_dir`.
+
 ### Changed
 - **Protenix-v2 is faster on Wormhole in normal mode.** Five diffusion-transformer and EDM levers
   (`dit_mmgate`, `dit_adaln_m5`, `dit_rec_k`, `dit_kc`, `edm_device`) are enabled by default on Wormhole

@@ -5010,16 +5010,19 @@ def _affinity_across_cards(ctx, data, yamls: list[Path], out: Path, cards: list[
         argv += [p.opts[0]] if v is True else [p.opts[0], str(v)]
     threads = ctx.params["host_threads"] or max(1, (os.cpu_count() or n) // n)
     parts = [out / f".card{c}" for c in cards]
+    for d in parts:
+        shutil.rmtree(d, ignore_errors=True)
     procs = [subprocess.Popen([_sys.executable, "-m", "tt_bio.main", "affinity", str(data), *argv,
                                "--devices", str(c), "--shard", f"{i}/{n}", "--out_dir", str(d),
                                "--host_threads", str(threads)])
              for i, (c, d) in enumerate(zip(cards, parts))]
     rcs = [p.wait() for p in procs]
-    rows, order = [], {y.stem: i for i, y in enumerate(yamls)}
     for c, d, rc in zip(cards, parts, rcs):
         if not (d / "affinity.csv").exists():
             raise click.ClickException(f"card {c} failed (exit {rc}) before scoring anything; "
                                        f"its files are in {d}")
+    rows, order = [], {y.stem: i for i, y in enumerate(yamls)}
+    for c, d in zip(cards, parts):
         # rc 1 is "some input failed"; those rows carry their error and are merged like any other.
         with (d / "affinity.csv").open() as fh:
             rows += list(csv.DictReader(fh))
@@ -5027,7 +5030,12 @@ def _affinity_across_cards(ctx, data, yamls: list[Path], out: Path, cards: list[
             f.replace(out / f.name)
         if (d / "processed").exists():
             (out / "processed").mkdir(parents=True, exist_ok=True)
-            (d / "processed").replace(out / "processed" / f"card{c}")
+            dst = out / "processed" / f"card{c}"
+            if dst.is_dir() and not dst.is_symlink():
+                shutil.rmtree(dst)
+            elif dst.exists() or dst.is_symlink():
+                dst.unlink()
+            (d / "processed").replace(dst)
         shutil.rmtree(d, ignore_errors=True)
     _write_affinity_csv(out, sorted(rows, key=lambda r: order.get(r["id"], len(order))))
 
