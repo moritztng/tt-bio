@@ -66,6 +66,14 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
         groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
         return groups
     if H == 12:
+        if gx == 8 and gy == 9:
+            # Six disjoint 4x3 rectangles covering all 72 cores of a WH Galaxy chip:
+            # 6-node ring (r=0..5) x 2 adjacent x-lanes (lane=0,1), 1-2 hops per ring step.
+            ring = [(0, 0), (0, 1), (0, 2), (2, 2), (2, 1), (2, 0)]
+            return [
+                [(x0 + dx + lane, y0 + dy) for dx, dy in ring for lane in range(2)]
+                for y0 in (0, 3, 6) for x0 in (0, 4)
+            ]
         if gx < 8 or gy < 8:
             return []
         groups = [[(2 * g + lane, r) for r in range(6) for lane in range(2)] for g in range(gx // 2)]
@@ -315,7 +323,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         compute_defs["GATE_EPILOGUE"] = "1"
         compute_defs["GATE_POLY"] = "2"
         compute_defs["GATE_GRANULARITY"] = str(SG.valid_granularity(Sq_chunk_t, max(ds // 2, 1)))
-        if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN:
+        if not p["fp32_dest_acc"] and GATE_PACK_THREAD_EN and not is_wormhole():
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
