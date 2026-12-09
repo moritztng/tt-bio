@@ -37,13 +37,13 @@ def _size(c_z, wh, fast, monkeypatch, env=None):
     return P.size_levers({"layernorm_z_cycle.weight": torch.zeros(c_z)})
 
 
-def test_size_set_only_mol1_bh(monkeypatch):
-    assert _size(448, False, False, monkeypatch) == P.MOL1_BH_512 <= set(T.LEVERS)
-    assert _size(448, False, True, monkeypatch) == P.MOL1_BH_512        # --fast is a superset of normal
-    assert not _size(448, True, False, monkeypatch)          # Wormhole
-    assert not _size(448, False, False, monkeypatch, env="normal")   # a harness set is exact
+@pytest.mark.parametrize("wh", [False, True])
+def test_size_set_only_mol1(wh, monkeypatch):
+    assert _size(448, wh, False, monkeypatch) == P.MOL1_BH_512 <= set(T.LEVERS)
+    assert _size(448, wh, True, monkeypatch) == P.MOL1_BH_512        # --fast is a superset of normal
+    assert not _size(448, wh, False, monkeypatch, env="normal")      # a harness set is exact
     for c_z in (128, 256, 384):
-        assert not _size(c_z, False, False, monkeypatch)
+        assert not _size(c_z, wh, False, monkeypatch)
 
 
 @pytest.mark.parametrize("nt,big", [(245, False), (480, False), (481, True), (509, True), (1000, True)])
