@@ -31,6 +31,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   top-pose median 0.906 A (0.773 A between seeds, DockQ -0.0003, CA-lDDT -0.0042, docking 25/44 to 24/44).
   Blackhole `--fast` folds can differ from previous releases for the same seed; Blackhole normal mode and
   Wormhole are unchanged.
+
+## [0.56.0] - 2026-12-09
+
+### Changed
 - **OpenFold3 and OpenBind-0 are 3.0 % and 3.5 % faster on Wormhole with `--fast`.** Pair-stack,
   triangle-attention, and diffusion-transformer precision/fusion levers are enabled by default on Wormhole
   in fast mode (`kl1` stack). On one Wormhole chip at 1000 MHz, a 512-residue `--fast` fold drops from
