@@ -142,8 +142,10 @@ def gres_eligible(x, w12, w3, resid, gate, l1acc=False) -> bool:
     """`pair_swiglu(..., resid=resid, gres=gate)`: `eligible` without `ln`, `resid` and `gate` float32 TILE interleaved
     DRAM tensors, `resid` of the output's padded shape and `gate` of it or broadcast over its leading dims (the atom
     transformer's gate is one sample's, shared by all M). Budgeted as `out32` (the res32 CBs are single-buffered, so
-    they fit where its double-buffered fp32 output does)."""
-    if not eligible(x, w12, w3, l1acc=l1acc, out32=True) or gate is None:
+    they fit where its double-buffered fp32 output does). Declines on Wormhole (`unpack_to_dest_fp32_ok`), where
+    `UnpackToDestFp32` on RES_CB/GRES_CB corrupts the fp32 residual update."""
+    from .tenstorrent import unpack_to_dest_fp32_ok
+    if not unpack_to_dest_fp32_ok() or not eligible(x, w12, w3, l1acc=l1acc, out32=True) or gate is None:
         return False
     ct = int(w3.shape[-1]) // 32
     shape = [int(d) for d in x.padded_shape][:-1] + [32 * ct]
