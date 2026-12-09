@@ -1435,6 +1435,9 @@ class _WorkerState:
         elif model_id == "bioemu2":
             from tt_bio.bioemu2.model import BioEmu2Device
 
+            if trace_region_size() < trace_region_bytes("diffusion"):
+                cleanup()
+                get_device(trace="diffusion")
             self.model = BioEmu2Device.from_checkpoint(
                 checkpoint=cfg.get("checkpoint"),
             )
