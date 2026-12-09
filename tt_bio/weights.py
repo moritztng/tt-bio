@@ -407,6 +407,13 @@ _ROWS: tuple[Artifact, ...] = (
     Artifact("rfd4", ("rfd4",), "hf-repo", "BSD-3-Clause (Institute for Protein Design)",
              repo=RFD4_REPO, allow=("config.json", "model.safetensors"), approx_bytes=1742667866),
 
+    # -- BioEmu-2 (Microsoft Research, MIT) -----------------------------------
+    Artifact("bioemu2", ("bioemu2",), "hf-repo", "MIT (Microsoft Research)",
+             repo="microsoft/bioemu2", revision="dd4b0c1b69984b68edcb6200a544213be4d75242",
+             allow=("checkpoints/bioemu2-preview/checkpoint.ckpt",
+                    "checkpoints/bioemu2-preview/config.yaml"),
+             approx_bytes=2047662850),
+
     # -- OpenDDE --------------------------------------------------------------
     Artifact("opendde", ("opendde",), "hf-repo", "Apache-2.0 (Aureka Research)",
              repo=OPENDDE_REPO, filename="opendde.pt", approx_bytes=2625249069,

@@ -126,6 +126,11 @@ CAPABILITY: dict[str, dict[str, str]] = {
     # RF3's YAML door writes upstream's own spec fields: `(CCD)` residues in the sequence and
     # top-level `bonds`. Upstream's cyclic_chains does not close the ring (WHY below).
     "rf3": _row(cyclic=REFUSED, polymer_bond=REFUSED, pocket=REFUSED, affinity=NOTED),
+    # BioEmu-2 (Microsoft Research, MIT): all-atom equilibrium ensemble and structure predictor
+    # for protein, RNA, DNA, and SMILES ligand systems. No template or affinity head.
+    "bioemu2": _row(cyclic=REFUSED, modifications=REFUSED, templates=REFUSED,
+                    template_structure=REFUSED, bond=REFUSED, polymer_bond=REFUSED,
+                    pocket=REFUSED, affinity=NOTED),
     # AF2-IG is the odd one here and the row says why: its input is a DESIGNED COMPLEX, a
     # structure carrying the target and the binder backbone plus the binder's sequence
     # (tt_bio/af2ig.py), not a chain list. So a boltz2-shaped YAML handed to `--model af2ig`
@@ -228,6 +233,7 @@ WHY: dict[tuple[str, str], str] = {
                  "polymer_bond")},
     ("af2ig", "cyclic"): "AF2-IG folds a linear chain from a backbone it is handed; there is "
                          "no ring encoding in its features",
+    ("bioemu2", "cyclic"): "BioEmu-2 has no cyclic peptide ring encoding in its featurizer",
     ("cellgemma", "cyclic"): "CellGemma is a virtual-cell transcriptional perturbation model "
                              "(tt-bio perturb --model cellgemma), not a 3D structure predictor",
     **{("af2ig", f): "AF2-IG already templates on the complex you submit -- that is the "
@@ -287,7 +293,8 @@ FLAG_READERS: dict[str, tuple[str, ...]] = {
     # explicitly, it caps them -- the a3m at `main.cap_a3m_text` for protenix/opendde/rf3,
     # `make_openfold3_msa_features(max_sequences=)` for the OF3 family.
     "--max_msa_seqs": ("boltz2", "esmfold2", "esmfold2-fast", "openfold3", "openbind",
-                       "protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2", "rf3"),
+                       "protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2", "rf3",
+                       "bioemu2"),
     "--diffusion_precision": ("protenix-v1", "protenix-v2", "mol1"),
     # OpenDDE 1.2.0's constraint guidance and its trunk cache (tt_bio/tfg, tt_bio.cache).
     "--use_tfg_guidance": ("opendde", "opendde-abag", "opendde-v2"),

@@ -1039,6 +1039,12 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
                      "these rows it was unmeasured and never refused",
         ),
     },
+    "bioemu2": {
+        "wormhole_b0": _unmeasured(
+            "new port (BioEmu-2 preview, 511.7M params); no Wormhole size ladder has been walked yet"),
+        "blackhole": _unmeasured(
+            "new port (BioEmu-2 preview, 511.7M params); no Blackhole size ladder has been walked yet"),
+    },
     "af2ig": {
         # Folds exist at 208, 336, 592 and 848 tokens on qb1 p150a (scripts/af2_port/fold_timing.py
         # and the perf/pxdesign cells the AF2-IG selection stage was priced on), and none of them
