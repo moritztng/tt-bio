@@ -478,7 +478,7 @@ MOL1_WH_T2 = frozenset({"trimul_t2", "trimul_t2w", "pair_x8t", "trimul_t1split",
                         "inproj_split", "trimul_t2_psig"})
 MOL1_WH_TA = frozenset({"triatt_pack_grid", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "apb_cat", "pwa_heads"})
 MOL1_WH_DIT = frozenset({"dit_shoist", "adaln32", "adaln_mod", "atom_adaln32", "atom_frame", "atom_kvcat",
-                         "atom_l1", "atom_mm16", "atom_ws", "atom_gres", "dit_gres", "dit_kv_res",
+                         "atom_l1", "atom_mm16", "atom_ws", "dit_gres", "dit_kv_res",
                          "dit_mask_chain", "dit_mask_mcast", "dit_qbox", "dit_qkvf", "dit_mmgate",
                          "dit_adaln_m5", "dit_rec_k", "dit_kc", "edm_device", "pz_rows_dev", "apb_qkvg"})
 MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG | MOL1_WH_T2 | MOL1_WH_TA | MOL1_WH_DIT
