@@ -198,8 +198,15 @@ WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
 # trimul_t2cm leaves Wormhole fast too: plain T2 + reblock_permute_back is faster there at the page cell. Galaxy chip at
 # 1000 MHz, 4 warm pairs after the compile pair, CIFs identical (t2cw, 2026-10-20): OpenFold3 -0.21 s, OpenBind-0
 # -0.17 s mean without it.
-WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm"} | {"apb_ln", "trimul_sig6", "trimul_bres", "triatt_hifi2", "dit_sigf32",
-                                  "triatt_ln_b8", "ws_psilu", "dit_mask8"}
+# trimul_t1_psig, trimul_t2_psig, trimul_t2fold, triatt_tail_t_pipe, triatt_ln_b8g, dit_kv_res, dit_kl1 join Wormhole
+# fast on the 11-set fast grade (wh_f_g1, .103, 44 paired folds per model, 2026-12-09), PASS on both: OpenFold3 top pose
+# median 0.871 A (floor 1.716 A), CA-lDDT +0.0009 [-0.0005, +0.0032], docking 21 -> 23/44; OpenBind-0 0.438 A (floor
+# 1.275 A), CA-lDDT +0.0005 [-0.0002, +0.0014], docking 25 -> 25/44. 512-token page fold on .103 at 998-1000 MHz
+# (wh_f_ab2, warm1-3 medians): OpenFold3 14.043 -> 13.625 s (-2.98 %), OpenBind-0 14.160 -> 13.662 s (-3.52 %).
+WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm"} | {
+    "apb_ln", "trimul_sig6", "trimul_bres", "triatt_hifi2", "dit_sigf32",
+    "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "dit_mask8",
+    "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1"}
 
 def kabsch_rmsd(pred_ca, gt_ca):
     """Optimal-superposition Cα-RMSD (Kabsch). pred_ca, gt_ca: [N, 3].
