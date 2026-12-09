@@ -42,9 +42,16 @@ TAIL_ABL = 0
 # Optional bench overrides (0 = auto: z^T R=16 up to 512 and 8 above; k_buf=2 on plain / <=512, 1 on 1024 z^T)
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
-# Largest S the lever serves. At 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
-# of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so the site falls through to it.
+# Largest S the lever serves. On Blackhole at 1024 the unfused SDPA with `triatt_pack_grid` + `triatt_stream` saves more
+# of the fold than this kernel does (state/opendde-v2/WC/ZPASS.md), so BH stops at 512. On Wormhole neither
+# `triatt_pack_grid` nor `triatt_stream` runs, and L1 fits up to S=1024 with k_buf=1, R=8.
 MAX_S = 512
+MAX_S_WH = 1024
+
+
+def max_s() -> int:
+    from .tenstorrent import is_wormhole
+    return MAX_S_WH if is_wormhole() else MAX_S
 # Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
 GATE_PACK_THREAD_EN = True
 _UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
@@ -413,7 +420,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     B, H, S_raw, DH = (int(d) for d in q.shape)
     S = int(rows) if rows is not None else S_raw
     groups = core_groups(grid, H)
-    if H not in (4, 8, 12, 16) or DH != 32 or S > MAX_S or not groups or plan_chunks(S, B, len(groups)) is None:
+    if H not in (4, 8, 12, 16) or DH != 32 or S > max_s() or not groups or plan_chunks(S, B, len(groups)) is None:
         STATS[1] += 1
         return None
     if int(wo.shape[-2]) != H * TILE or int(wo.shape[-1]) != H * TILE:

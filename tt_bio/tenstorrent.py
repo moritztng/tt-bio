@@ -14625,7 +14625,7 @@ class TriangleAttention(Module):
                             and not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE
                                      or self.subtile or self.o_bias is not None)
                             and fold_o is None and isinstance(qkv, tuple) and len(g.shape) == 4
-                            and (pitch_rows or int(qkv[0].shape[2])) <= _triatt_sdpa_tail.MAX_S
+                            and (pitch_rows or int(qkv[0].shape[2])) <= _triatt_sdpa_tail.max_s()
                             and (not self.ending or (transposed and fused is not None)))
             keep_x = (sdpa_tail_ok and self.ending and transposed) or (
                 self.ending and zt and len(zt) > 1 and zt[1] == "zt_only" and x is zt[0])
