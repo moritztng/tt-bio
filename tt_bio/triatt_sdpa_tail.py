@@ -50,30 +50,48 @@ GATE_PACK_THREAD_EN = True
 _UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
 
 
-def core_groups(grid: tuple[int, int]) -> list[list[tuple[int, int]]]:
-    """Six disjoint 2x8 (or 8x2) rectangles ordered as h = ring_pos * 2 + pair_lane.
+def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]]]:
+    """Disjoint 2x(H/2) (or (H/2)x2) rectangles ordered as h = ring_pos * 2 + pair_lane.
 
-    On >= 12x8 (BH Galaxy 13x10): six vertical 2x8 columns in x=[0..11], y=[0..7].
-    On >= 10x10 (qb2 11x10 / 10x10): five vertical 2x8 columns in x=[0..9], y=[0..7] plus one
-    horizontal 8x2 strip in x=[0..7], y=[8..9].
-    In every rectangle, ring_pos -> (ring_pos - 1) % 8 is a 1-hop -Y (or -X) step on NOC_1 with
-    zero inter-cluster sharing along the 8-core ring axis.
+    In every rectangle, ring_pos -> (ring_pos - 1) % (H // 2) is a 1-hop -Y (or -X) step on
+    NOC_1 with zero inter-cluster sharing along the ring axis.
     """
     gx, gy = grid
-    if gx >= 12 and gy >= 8:
-        groups = []
-        for g in range(6):
-            x0 = 2 * g
-            groups.append([(x0 + lane, r) for r in range(8) for lane in range(2)])
+    if H == 16:
+        if gx >= 12 and gy >= 8:
+            return [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(6)]
+        if gx < 10 or gy < 10:
+            return []
+        groups = [[(2 * g + lane, r) for r in range(8) for lane in range(2)] for g in range(5)]
+        groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
         return groups
-    if gx < 10 or gy < 10:
-        return []
-    groups = []
-    for g in range(5):
-        x0 = 2 * g
-        groups.append([(x0 + lane, r) for r in range(8) for lane in range(2)])
-    groups.append([(r, 8 + lane) for r in range(8) for lane in range(2)])
-    return groups
+    if H == 12:
+        if gx < 8 or gy < 8:
+            return []
+        groups = [[(2 * g + lane, r) for r in range(6) for lane in range(2)] for g in range(gx // 2)]
+        for y0 in range(6, gy - 1, 2):
+            for x0 in range(0, gx - 5, 6):
+                groups.append([(x0 + r, y0 + lane) for r in range(6) for lane in range(2)])
+        return groups
+    if H == 8:
+        if gx < 2 or gy < 4:
+            return []
+        groups = [
+            [(2 * g + lane, 4 * ry + r) for r in range(4) for lane in range(2)]
+            for ry in range(gy // 4) for g in range(gx // 2)
+        ]
+        for y0 in range(4 * (gy // 4), gy - 1, 2):
+            for x0 in range(0, gx - 3, 4):
+                groups.append([(x0 + r, y0 + lane) for r in range(4) for lane in range(2)])
+        return groups
+    if H == 4:
+        if gx < 2 or gy < 2:
+            return []
+        return [
+            [(2 * g + lane, 2 * ry + r) for r in range(2) for lane in range(2)]
+            for ry in range(gy // 2) for g in range(gx // 2)
+        ]
+    return []
 
 
 def _split_mult(total: int, n: int, align: int = 8) -> list[tuple[int, int]]:
@@ -93,23 +111,23 @@ def _split_mult8(total: int, n: int) -> list[tuple[int, int]]:
     return _split_mult(total, n, 8)
 
 
-def plan_chunks(S: int, B: int) -> tuple[int, int, int, int] | None:
-    """Return (q_chunk, k_chunk, batch_pf, q_pf) for sequence S and batch B on 6 x 16-core groups."""
-    if S % (2 * TILE) != 0 or B % TILE != 0 or S > 1024 or S < 64 or B < 64:
+def plan_chunks(S: int, B: int, n_groups: int = 6) -> tuple[int, int, int, int] | None:
+    """Return (q_chunk, k_chunk, batch_pf, q_pf) for sequence S and batch B on n_groups core groups."""
+    if S % (2 * TILE) != 0 or B % TILE != 0 or S > 1024 or S < 64 or B < 64 or n_groups < 1:
         return None
     k_chunk = S
     q_chunk = 192 if S > 512 else min(256, S)
     q_pf = -(-S // q_chunk)
-    if q_pf > 6:
+    if q_pf > n_groups:
         return None
-    batch_pf = min(6 // q_pf, B // 8)
+    batch_pf = min(n_groups // q_pf, B // 8)
     if batch_pf < 1:
         return None
     return q_chunk, k_chunk, batch_pf, q_pf
 
 
-def _dram_tile_bf16(t) -> bool:
-    if t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT:
+def _dram_tile(t, dtypes=(ttnn.bfloat16,)) -> bool:
+    if t.dtype not in dtypes or t.layout != ttnn.TILE_LAYOUT:
         return False
     mc = t.memory_config()
     return (mc.buffer_type == ttnn.BufferType.DRAM
@@ -122,27 +140,21 @@ def _acc(t) -> list[int]:
 
 def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
            rows: int | None, out_t: bool, ckc: tuple, grid: tuple[int, int]):
+    from .tenstorrent import is_wormhole
     B = int(q.shape[0])
     H = int(q.shape[1])
     S = int(rows) if rows is not None else int(q.shape[2])
     DH = int(q.shape[3])
-    assert H == 16 and DH == 32, (H, DH)
-    cfg = plan_chunks(S, B)
-    assert cfg is not None, (S, B)
+    assert H in (4, 8, 12, 16) and DH == 32, (H, DH)
+    groups = core_groups(grid, H)
+    cfg = plan_chunks(S, B, len(groups))
+    assert cfg is not None, (S, B, len(groups))
     q_chunk, k_chunk, batch_pf, q_pf = cfg
-
-    groups = core_groups(grid)
     assert len(groups) >= batch_pf * q_pf
 
     gx, gy = grid
     num_cores = gx * gy
     core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))})
-
-    # K/V buffer depths, sized to the BH L1 budget (1,461,760 B): 1024 z^T has room for one K and one V
-    # chunk beside its staging (1,458,176 B), everything else double-buffers both.
-    k_buf = v_buf = 1 if S > 512 and out_t else 2
-    if K_BUF_OVERRIDE in (1, 2):
-        k_buf = K_BUF_OVERRIDE
 
     p = SG.plan(q, k, v, mask, q, q_chunk, k_chunk, grid, ckc, scale,
                 split=(batch_pf, H, q_pf), kv_buffer_factor=1, rows=rows)
@@ -160,10 +172,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
     tile_b = SG.tile_bytes(ttnn.bfloat16)
     persistent = p["k_num_chunks"] * qk_chunk_tiles
 
-    def cb_spec_for(R: int) -> list[tuple]:
+    def cb_spec_for(R: int, k_buf: int, v_buf: int) -> list[tuple]:
         extra_cbs = [
             (11, H, tile_b, ttnn.bfloat16),                                    # cb_wo: Wo[:, h]
-            (12, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_gate_in (1-slot, read after cb_out)
+            (12, Sq_chunk_t, SG.tile_bytes(g.dtype), g.dtype),                 # cb_gate_in (1-slot, read after cb_out)
             (13, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_in (1-slot, read after cb_z_out)
             (17, Sq_chunk_t, tile_b, ttnn.bfloat16),                           # cb_z_out (1-slot, popped before next wo)
             (18, H * Sq_chunk_t, tile_b, ttnn.bfloat16),                       # cb_y_all (dedicated, enables overlap)
@@ -183,14 +195,24 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
                  page, df)
                 for idx, n, page, df in spec if idx not in _UNUSED_ONE_K_CBS]
 
-    # z^T stages R rows in each of two alternating L1 buffers: the largest R the budget takes.
-    for R in ((ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (8, 16)
-              else (16, 8) if out_t and B % 16 == 0 and B >= batch_pf * 16 else (8,)):
-        cb_spec = cb_spec_for(R)
-        cb_bytes = sum(n * page for _, n, page, _ in cb_spec)
-        if cb_bytes <= SG.cb_budget(wormhole=False):
+    # Pick the largest (k_buf, R) that fits the active board's L1 budget (BH 1,461,760 B; WH 1,395,424 B).
+    budget = SG.cb_budget(wormhole=is_wormhole())
+    r_choices = ((ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (8, 16)
+                 else (16, 8) if out_t and B % 16 == 0 and B >= batch_pf * 16 else (8,))
+    kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)
+                  else (1,) if S > 512 and out_t else (2, 1))
+    cb_spec = None
+    R = 8
+    for kb in kb_choices:
+        for r_try in r_choices:
+            cand = cb_spec_for(r_try, kb, kb)
+            if sum(n * page for _, n, page, _ in cand) <= budget:
+                cb_spec, R = cand, r_try
+                break
+        if cb_spec is not None:
             break
-    assert cb_bytes <= SG.cb_budget(wormhole=False), (S, out_t, R, k_buf, v_buf, cb_bytes)
+    if cb_spec is None:
+        return None
     cbs = [ttnn.CBDescriptor(
         total_size=n * page, core_ranges=core_grid,
         format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=df, page_size=page)])
@@ -336,10 +358,11 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
         rr.append((core, r_row))
 
         p_coords = group_phys[g_idx]
+        ring_size = H // 2
         r_pos, lane = h >> 1, h & 1
         pair_x, pair_y = p_coords[h ^ 1]
-        prev_x, prev_y = p_coords[((r_pos + 1) & 7) * 2 + lane]
-        next_x, next_y = p_coords[((r_pos + 7) & 7) * 2 + lane]
+        prev_x, prev_y = p_coords[((r_pos + 1) % ring_size) * 2 + lane]
+        next_x, next_y = p_coords[((r_pos + ring_size - 1) % ring_size) * 2 + lane]
         w_row = [wo_a, g_a, zin_a, zout_a, lb, lbe, h, q_idx, valid_q,
                  pair_x, pair_y, prev_x, prev_y, next_x, next_y]
         wr.append((core, w_row))
@@ -370,15 +393,10 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
               rows: int | None = None, out_t: bool = False, ckc: tuple | None = None):
     """Run fused SDPA + gated out-projection + residual, returning z_out (or None if declined)."""
-    from .tenstorrent import COMPUTE_GRID_MAIN, arch_name
-    if arch_name() != "blackhole":
-        STATS[1] += 1
-        return None
+    from .tenstorrent import COMPUTE_GRID_MAIN
     grid = tuple(COMPUTE_GRID_MAIN)
-    if not core_groups(grid):
-        STATS[1] += 1
-        return None
-    if any(not _dram_tile_bf16(t) for t in (q, k, v, mask, g, wo, z_in, z_out)):
+    if (any(not _dram_tile(t, (ttnn.bfloat16, ttnn.bfloat8_b)) for t in (q, k, v, g))
+            or any(not _dram_tile(t) for t in (mask, wo, z_in, z_out))):
         STATS[1] += 1
         return None
     if out_t and z_in.buffer_address() == z_out.buffer_address():
@@ -386,23 +404,27 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
         return None
     B, H, S_raw, DH = (int(d) for d in q.shape)
     S = int(rows) if rows is not None else S_raw
-    if H != 16 or DH != 32 or S > MAX_S or plan_chunks(S, B) is None:
+    groups = core_groups(grid, H)
+    if H not in (4, 8, 12, 16) or DH != 32 or S > MAX_S or not groups or plan_chunks(S, B, len(groups)) is None:
         STATS[1] += 1
         return None
-    if int(wo.shape[-2]) != 512 or int(wo.shape[-1]) != 512:
+    if int(wo.shape[-2]) != H * TILE or int(wo.shape[-1]) != H * TILE:
         STATS[1] += 1
         return None
 
     # Default ckc: HiFi2, math_approx=True, fp32_dest_acc=False (ds=8 SDPA + 1-acquire Wo from 0 + add_z_after
     # matches fp32 f64 parity while unlocking pack-thread gate overlap with FPU Wo matmul).
     ckc = ckc or (ttnn.MathFidelity.HiFi2, True, False, False)
-    key = (B, H, S_raw, S, int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
+    key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype,
+           int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
            bool(GATE_PACK_THREAD_EN), struct.pack("f", float(scale)))
-    e = _CACHE.get(key)
-    dev = q.device()
+    if key not in _CACHE:
+        _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
+    e = _CACHE[key]
     if e is None:
-        e = _CACHE[key] = _build(dev, q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
+        STATS[1] += 1
+        return None
     addrs = (q.buffer_address(), k.buffer_address(), v.buffer_address(), mask.buffer_address(),
              wo.buffer_address(), g.buffer_address(), z_in.buffer_address(), z_out.buffer_address())
     if addrs != e["addrs"]:
