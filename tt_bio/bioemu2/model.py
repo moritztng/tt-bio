@@ -742,7 +742,7 @@ class BioEmu2Device:
     ) -> "BioEmu2Device":
         from tt_bio.bioemu2.weights import load_checkpoint
 
-        cfg, sd = load_checkpoint(checkpoint_path=checkpoint)
+        sd, cfg = load_checkpoint(checkpoint=checkpoint)
         return cls(sd, cfg=cfg, device=device)
 
     @torch.no_grad()
