@@ -75,3 +75,17 @@ def test_fc12_interleave_takes_three_weights_for_the_dit_pass():
 def test_fc12g_is_fast_only():
     assert "swiglu_fc12g" in tt.FAST_LEVERS and "silu_f32" in tt.FAST_LEVERS
     assert "swiglu_fc12g" not in tt.NORMAL_LEVERS | tt.UNGRADED_LEVERS
+
+
+def test_dit_fc123g_kb_keeps_1sample_and_fits_5sample():
+    # 1-sample (pm=2, pn=6, kt=24): keeps bw=8 in both bf16 and fp32 dest.
+    assert tt._dit_fc123g_kb(2, 6, 24, 8, fp32_dest=False) == 8
+    assert tt._dit_fc123g_kb(2, 6, 24, 8, fp32_dest=True) == 8
+    # 5-sample BH fast (pm=8, pn=6, kt=24, bf16): steps bw down to 4 (812 KB <= 900 KB).
+    assert tt._dit_fc123g_kb(8, 6, 24, 8, fp32_dest=False) == 4
+    # 5-sample WH fast (pm=10, pn=6, kt=24, bf16): steps bw down to 3 (828 KB <= 900 KB).
+    assert tt._dit_fc123g_kb(10, 6, 24, 8, fp32_dest=False) == 3
+    # 5-sample BH normal (pm=8, pn=6, kt=24, fp32): steps bw down to 2 (892 KB <= 900 KB).
+    assert tt._dit_fc123g_kb(8, 6, 24, 8, fp32_dest=True) == 2
+    # 5-sample WH normal (pm=10, pn=6, kt=24, fp32): partials+out alone exceed 900 KB -> declines cleanly.
+    assert tt._dit_fc123g_kb(10, 6, 24, 8, fp32_dest=True) is None
