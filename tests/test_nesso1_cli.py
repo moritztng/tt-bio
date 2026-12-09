@@ -99,6 +99,90 @@ def test_a_screen_spreads_across_cards(tmp_path, monkeypatch):
     assert not list(out_dir.glob(".card*"))
 
 
+def test_second_multi_card_run_into_same_out_dir_replaces_processed(tmp_path, monkeypatch):
+    """Re-running multi-card affinity into the same --out_dir replaces non-empty
+    processed/card* directories instead of failing with OSError ENOTEMPTY (#41),
+    clears stale .card* scratch dirs, and avoids half-merging if a card fails."""
+    import csv
+    import json
+    import subprocess
+
+    from tt_bio import main as M
+
+    data = tmp_path / "in"
+    data.mkdir()
+    for stem in ("lig1", "lig2", "lig3"):
+        (data / f"{stem}.yaml").write_text("version: 1\n")
+    monkeypatch.setattr(M, "_local_cards", lambda devices, n: [0, 1, 2])
+    run_idx = [0]
+    fail_card = [None]
+
+    class FakeProc:
+        def __init__(self, argv):
+            i, n = map(int, argv[argv.index("--shard") + 1].split("/"))
+            card = int(argv[argv.index("--devices") + 1])
+            out = __import__("pathlib").Path(argv[argv.index("--out_dir") + 1])
+            out.mkdir(parents=True, exist_ok=True)
+            if fail_card[0] == card:
+                self._rc = 2
+                return
+            self._rc = 0
+            stems = ["lig1", "lig2", "lig3"][i::n]
+            tag = f"run{run_idx[0]}"
+            with (out / "affinity.csv").open("w", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["id", "n_tokens", "seconds", "affinity_pred_value", "error"])
+                for s in stems:
+                    w.writerow([s, 10, 1.0, float(run_idx[0]), ""])
+                    (out / f"{s}_affinity.json").write_text(json.dumps({"run": tag}))
+            proc = out / "processed"
+            proc.mkdir(exist_ok=True)
+            (proc / "manifest.json").write_text(json.dumps({"run": tag, "card": card}))
+
+        def wait(self):
+            return self._rc
+
+    monkeypatch.setattr(subprocess, "Popen", FakeProc)
+    out_dir = tmp_path / "affinity"
+
+    # First run populates non-empty affinity/processed/card{0,1,2}.
+    run_idx[0] = 1
+    res1 = CliRunner().invoke(M.affinity_cmd, [str(data), "--devices", "0,1,2,3",
+                                               "--out_dir", str(out_dir)])
+    assert res1.exit_code == 0, res1.output
+    assert json.loads((out_dir / "processed" / "card0" / "manifest.json").read_text())["run"] == "run1"
+
+    # Seed a stale .card0 file from a hypothetical crashed run to confirm pre-clean.
+    stale = out_dir / ".card0"
+    stale.mkdir(parents=True, exist_ok=True)
+    (stale / "stale_affinity.json").write_text("{}")
+
+    # Second run into the same --out_dir must overwrite processed/card* cleanly.
+    run_idx[0] = 2
+    res2 = CliRunner().invoke(M.affinity_cmd, [str(data), "--devices", "0,1,2,3",
+                                               "--out_dir", str(out_dir)])
+    assert res2.exit_code == 0, (res2.output, res2.exception)
+    for c in (0, 1, 2):
+        assert json.loads((out_dir / "processed" / f"card{c}" / "manifest.json").read_text())["run"] == "run2"
+    for stem in ("lig1", "lig2", "lig3"):
+        assert json.loads((out_dir / f"{stem}_affinity.json").read_text())["run"] == "run2"
+    with (out_dir / "affinity.csv").open() as fh:
+        rows = list(csv.DictReader(fh))
+    assert [r["id"] for r in rows] == ["lig1", "lig2", "lig3"]
+    assert all(r["affinity_pred_value"] == "2.0" for r in rows)
+    assert not (out_dir / "stale_affinity.json").exists()
+    assert not list(out_dir.glob(".card*"))
+
+    # Third run where card 1 fails before scoring: must not half-merge card 0's run3 files.
+    run_idx[0] = 3
+    fail_card[0] = 1
+    res3 = CliRunner().invoke(M.affinity_cmd, [str(data), "--devices", "0,1,2,3",
+                                               "--out_dir", str(out_dir)])
+    assert res3.exit_code != 0
+    assert json.loads((out_dir / "lig1_affinity.json").read_text())["run"] == "run2"
+    assert json.loads((out_dir / "processed" / "card0" / "manifest.json").read_text())["run"] == "run2"
+
+
 def test_one_record_that_raises_does_not_end_the_screen(tmp_path, monkeypatch):
     """A device failure on one ligand is that ligand's error row; the rest still score."""
     import types
