@@ -9,7 +9,10 @@ from tt_bio.rfd4 import swiglu_fused as SW
 from tt_bio.tenstorrent import fused_sdpa, _sdpa_program_config, get_device
 
 
-@pytest.fixture(scope="module")
+pytestmark = pytest.mark.device
+
+
+@pytest.fixture
 def device():
     return get_device()
 
