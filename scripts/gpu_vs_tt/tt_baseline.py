@@ -236,6 +236,7 @@ PHASES: dict[str, list[tuple[str, str, str]]] = {
 }
 # OpenBind-0 is OpenFold3's model code under other weights: same _predict_openfold3_one, same phases.
 PHASES["openbind"] = PHASES["openfold3"]
+PHASES["mol1"] = PHASES["protenix-v2"]
 
 
 class Instrument:
