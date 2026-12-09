@@ -179,9 +179,9 @@ def main() -> None:
         with torch.no_grad():
             ref_trunk = ref.compute_trunk_embeddings(feats, num_steps_recycle=args.recycles)
             ref_ctx = ref.compute_static_context(feats, ref_trunk)
-            ref_step, _ = ref.denoise(ref_ctx, ref_trunk, x_test, sigma_test)
+            _, ref_step = ref.denoise(ref_ctx, ref_trunk, x_test, sigma_test)
             ref_coords = sample_edm(
-                denoise_fn=lambda x, s: ref.denoise(ref_ctx, ref_trunk, x, s)[0],
+                denoise_fn=lambda x, s: ref.denoise(ref_ctx, ref_trunk, x, s)[1],
                 atom_mask=feats["atom_pad_mask"],
                 multiplicity=args.samples,
                 num_steps=args.steps,

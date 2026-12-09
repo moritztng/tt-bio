@@ -149,7 +149,7 @@ def test_sample_edm_and_write_cif(tmp_path: Path):
         trunk = model.compute_trunk_embeddings(sf.feats, num_steps_recycle=0)
         ctx = model.compute_static_context(sf.feats, trunk)
         coords = sample_edm(
-            denoise_fn=lambda x, s: model.denoise(ctx, trunk, x, s)[0],
+            denoise_fn=lambda x, s: model.denoise(ctx, trunk, x, s)[1],
             atom_mask=sf.feats["atom_pad_mask"],
             multiplicity=2,
             num_steps=3,
