@@ -13,6 +13,23 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   `--out_dir`.
 
 ### Changed
+- **RFdiffusion3 is faster on Wormhole in both normal and `--fast` modes.** DiT dense SDPA via
+  `sdpa_generic` (`merged_out`, `kv_resident`, `mask_preload`) and packed SwiGLU (`swiglu_fwd_packed`)
+  are enabled by default on Wormhole (opt-in on Blackhole). On one Wormhole Galaxy chip at 1000 MHz
+  (`rfd3_R4`, 4 interleaved reps), design time drops from 35.96 to 34.96 s (-2.8 %) in normal mode and
+  from 35.45 to 34.50 s (-2.7 %) in `--fast` mode. Eight paired Wormhole seeds (62 to 69) clear the seed
+  floor in both modes. Wormhole designs can differ from previous releases for the same seed; Blackhole is
+  unchanged.
+- **ESMFold2 and ESMFold2-Fast are faster on Wormhole with `--fast`.** The T1/T2 triangle-multiplication
+  stack with bfp8 weights and `g_out` (`trimul_t1`, `trimul_t1_c256`, `trimul_t1w8`, `trimul_t1_psig`,
+  `trimul_t1g8`, `trimul_t2`, `trimul_t2cm`) is enabled by default on Wormhole in `--fast` mode. On one
+  Wormhole Galaxy chip at 1000 MHz, a 512-residue `--fast` fold drops from 21.62 to 20.40 s (-5.5 %) for
+  ESMFold2 and from 12.90 to 12.24 s (-5.1 %) for ESMFold2-Fast, and a 1280-residue ESMFold2-Fast
+  `--fast` fold drops from 89.17 to 75.51 s (-15.3 %). Both pass the Wormhole 11-set fast-mode accuracy
+  grade (44 paired folds per model): ESMFold2 top-pose median 0.52 A (1.51 A between seeds, DockQ +0.0106,
+  CA-lDDT +0.0021, docking 31/44 to 32/44) and ESMFold2-Fast top-pose median 1.07 A (1.53 A between seeds,
+  DockQ +0.0020, CA-lDDT -0.0009, docking 24/44 to 24/44). Wormhole `--fast` folds can differ from previous
+  releases for the same seed; Wormhole normal mode and Blackhole are unchanged.
 - **Protenix-v2 is faster on Wormhole in normal mode.** Five diffusion-transformer and EDM levers
   (`dit_mmgate`, `dit_adaln_m5`, `dit_rec_k`, `dit_kc`, `edm_device`) are enabled by default on Wormhole
   in normal mode (`WH_V2_NORMAL`). On one Wormhole Galaxy chip at 1000 MHz, a 512-residue fold drops from
