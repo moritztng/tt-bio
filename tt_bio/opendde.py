@@ -623,9 +623,10 @@ WH_DIT_N = frozenset({"dit_mmgate", "dit_shoist_mm", "dit_step_mm", "dit_adaln_m
 # 101-104, 2026-12-08): PASS, top-pose median 0.193 A (bar 0.60 A, A/A floor 1.154 A), DockQ +0.0057 [-0.0048, +0.0221],
 # CA-lDDT +0.0004 [-0.0002, +0.0013], pLDDT +0.0003, ipTM +0.0072, docking 25/44 -> 26/44.
 WH_X8_N = WH_X8 | {"trimul_t1g8", "apb_sdpa", "apb_qkvf"}
-# Wormhole normal fused triangle attention SDPA+tail (<=512) + T2 packer sigmoid + T1 bfp8/split/sig6 stack.
-WH_PVD_N = frozenset({"triatt_sdpa_tail", "trimul_t2_psig", "trimul_t1b8", "trimul_t1b8_near",
-                      "trimul_t1split", "trimul_sig6"})
+# Wormhole normal fused triangle attention SDPA+tail (<=512) + T2 packer sigmoid (graded PASS on WH 11-set, 44 paired
+# folds, 2026-12-10: top-pose median 0.185 A vs 0.60 A bar / 1.670 A A/A floor, DockQ -0.0043 [-0.0221, +0.0077],
+# CA-lDDT -0.0004 [-0.0013, +0.0002], pLDDT -0.0005, ipTM -0.0043 [-0.0105, +0.0002]).
+WH_PVD_N = frozenset({"triatt_sdpa_tail", "trimul_t2_psig"})
 NORMAL_LEVERS = (_FAMILY_NORMAL | PAIR16 | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | DIT_SEAM | TRIATT_Q10 | TRIATT_K1 | PACKER
                  | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram",
                     "transition_b8", "ws_b8_plain", "trimul_t1_c512", "dit_qbox", "dit_qkvf",
@@ -757,6 +758,9 @@ FAST_LEVERS = (_T.FAST_LEVERS - {"dit_b8"}) | {"trimul_b8in", "trimul_t2w"} | WS
 # +0.0061 [-0.0090, +0.0258], CA-lDDT +0.0000 [-0.0007, +0.0012], pLDDT +0.0001, ipTM -0.0007, docking 25/44 -> 26/44.
 WH_FAST_S2 = frozenset({"apb_sdpa", "apb_qkvf", "trimul_t2_psig", "dit_fc123g", "dit_mask8", "dit_shoist_mm",
                         "dit_step_mm", "edm_device"})
+# Wormhole fast fused triangle attention SDPA+tail (<=512) + T1 bfp8 gated output (graded PASS on WH 11-set, 44 paired
+# folds, 2026-12-10: top-pose median 0.386 A vs 0.60 A bar / 1.659 A A/A floor, DockQ -0.0005 [-0.0064, +0.0061],
+# CA-lDDT +0.0001 [-0.0004, +0.0007], pLDDT +0.0001, ipTM +0.0047, docking 26/44 -> 26/44).
 WH_PVD_F = frozenset({"triatt_sdpa_tail", "trimul_t1g8"})
 WH_FAST_LEVERS = (FAST_LEVERS | {"trimul_t1_c384", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split",
                                    "trimul_t1_dram", "trunk_hifi2", "bres_ta_hifi3"}
