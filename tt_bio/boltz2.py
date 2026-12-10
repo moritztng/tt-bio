@@ -223,8 +223,12 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # atom_kvw + trimul_x8 + pair_x8t: p300c 512 x 1 normal, 4 in-process pairs at AICLK median 1331-1343 MHz, -0.24 s
 # median (n2bh, 2026-11-20). 44-fold normal grade vs the set before them (g1bh): PASS, top pose median 1.407 A (floor
 # 2.366 A), DockQ -0.0028 [-0.0080, +0.0024], CA-lDDT +0.0002 [-0.0006, +0.0012], docking 24 -> 24.
+# triatt_k1 + triatt_ln: clean p150a 512 x 1 normal at AICLK 1350 MHz, ~-0.36..-0.67 s (~-3..-5%). 44-fold BH normal
+# grade (g1bhn2, spd-m-boltz2-7, 2026-12-10, n2 vs n0): PASS, 0 failed, top pose median 0.973 A (floor 1.772 A),
+# DockQ +0.0063 [-0.0004, +0.0135], CA-lDDT -0.0007 [-0.0021, +0.0004], pLDDT -0.0020, ipTM +0.0026, docking 24 -> 24.
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
-                                   "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t"}
+                                   "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
+                                   "triatt_ln"}
 
 
 def _under_levers(method):
