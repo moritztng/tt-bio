@@ -448,6 +448,13 @@ def test_results_json_with_no_confidence_metric_is_caught(mod, tmp_path):
     assert problems and "no confidence metric" in problems[0]
 
 
+def test_results_json_without_confidence_passes_for_no_confidence_models(mod, tmp_path):
+    """BioEmu-2 is a conformational ensemble sampler with no confidence head."""
+    path = _results(tmp_path, [{"id": "trpcage", "status": "ok", "n_tokens": 20, "samples": 1}])
+    assert mod._check_results_json(path, require_confidence=False) == []
+    assert mod.NO_CONFIDENCE <= set(mod.FOLD_MODELS)
+
+
 def test_results_json_that_is_not_a_list_is_caught(mod, tmp_path):
     problems = mod._check_results_json(_results(tmp_path, {"id": "t", "status": "ok"}))
     assert problems and "not a non-empty list" in problems[0]
