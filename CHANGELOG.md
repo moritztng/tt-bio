@@ -6,6 +6,9 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 ## [Unreleased]
 
 ### Added
+- **BioEmu-2 conformational ensemble sampling.** `tt-bio predict --model bioemu2` runs BioEmu-2
+  for protein, RNA, DNA, and SMILES ligand equilibrium conformational sampling on Wormhole and
+  Blackhole with full-step `ttnn` trace capture and 32-token bucketing.
 - **RFD4 classifier-free guidance (CFG) and channel ablation.** `tt-bio design --model rfd4` now
   supports `--guidance-w` (global CFG scale; `1.0` off, `0.0` unconditional), `--cfg-weights`
   (per-channel CFG weights as inline JSON or a `.json` file), and `--ablate-channels`
@@ -20,6 +23,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   `--out_dir`.
 
 ### Changed
+- **ESMFold2 avoids per-length MSA encoder recompiles.** `MSAEncoder` now buckets to the token
+  bucket length with `pair_mask` and `-1e9` attention masking, matching unbucketed outputs within
+  1 bf16 ULP (0.15-0.16 % relative error) with no mode or accuracy-bar change. On one Wormhole
+  Galaxy chip at 1000 MHz (depth-128 MSA), previously unseen sequence lengths drop from 29.05 to
+  22.37 s (-23.0 %) at 505 residues and from 31.00 to 22.49 s (-27.5 %) at 507 residues; seen
+  `msa_s` drops from 0.463 to 0.326 s.
 - **Mol-1 is faster on Wormhole in both normal and `--fast` modes.** Wormhole-tuned triangle-multiplication,
   triangle-attention, attention-pair-bias, and fp32 diffusion-transformer/EDM levers (`MOL1_WH`, with
   `trimul_t2` and `atom_mm16` scoped to `MOL1_WH_FAST`) are enabled by default on Wormhole. On one Wormhole

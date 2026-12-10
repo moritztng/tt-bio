@@ -234,7 +234,11 @@ def test_atom_gres_against_float64(F, bcast):
         old = ttnn.to_torch(_gated_residual(up(a1, ttnn.float32), at._transition(xb, "ct."), _Sig((gt,)))).double()
         assert at._transition(xb, "ct.", gres=(up(a1, ttnn.float32), gt)) is None     # lever off: composes
     with T.levers(base | {"atom_gres"}):
-        new = ttnn.to_torch(at._transition(xb, "ct.", gres=(up(a1, ttnn.float32), gt))).double()
+        gres_out = at._transition(xb, "ct.", gres=(up(a1, ttnn.float32), gt))
+        if not T.unpack_to_dest_fp32_ok():
+            assert gres_out is None
+            return
+        new = ttnn.to_torch(gres_out).double()
     bf = lambda t: t.to(torch.bfloat16).double()                                     # noqa: E731
     xd = bf(x)
     h = torch.nn.functional.silu(xd @ bf(w["ct.linear_nobias_a1.weight"]).T) * (xd @ bf(w["ct.linear_nobias_a2.weight"]).T)
