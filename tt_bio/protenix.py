@@ -319,8 +319,21 @@ WH_V2_FAST = frozenset({"dit_gres", "atom_ws", "atom_gres", "atom_kvcat", "edm_d
 # triatt_pack_grid, triatt_tail_t_pipe, dit_mask_mcast, dit_kv_res (bit-identical stack from OpenDDE S15/S15b/S16):
 # paired in-process A/B x4 on cdk2x2_512 (qb1 p150a card 0, AICLK 1350 MHz median in-run, spd-m-protenix-10 s16_bh,
 # 2026-12-03): identical CIF sha256 on all 4 warm pairs; warm reps 1..3 median 25.367 -> 24.580 s (-0.816 s, -3.22%).
+# Blackhole normal DiT+Atom+shoist 26-lever stack (dit_qbox, dit_q128, dit_mask_chain, dit_qkvf, dit_rec_k, dit_step_mm,
+# dit_gres, dit_mmgate, dit_lean, dit_hifi2, dit_adaln_m5, dit_mask_bf16, apb_qkvg, adaln32, adaln_mod, atom_mm16,
+# atom_l1, atom_frame, atom_adaln32, atom_ws, atom_kvcat, atom_gres, small_mm, pz_rows_dev, dit_shoist, dit_shoist_mm):
+# Blackhole 512-token normal grade (spd-m-protenix-11 bh_grade_n, 2026-12-10, 11 complexes, 44 paired folds, PASS):
+# same-seed top pose median 0.340 A vs 0.6 A bar (1.209 A A/A floor), docking 37/44 -> 37/44 (84.1%), DockQ -0.0001
+# [-0.0048, +0.0044], CA-lDDT +0.0024 [+0.0003, +0.0054], pLDDT +0.0004 [+0.0002, +0.0006], ipTM -0.0012 [-0.0020, -0.0006].
+# Paired warm folds on qb1 p150a at AICLK 1350 MHz: cdk2x2 512 x 1 24.913 -> 22.404 s (-2.509 s, -10.07%), set512 5-sample
+# median -22.88% (11/11 faster).
 BH_V2_NORMAL = frozenset({"trimul_t1w8", "ws_psilu", "pz_device", "edm_device",
-                          "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast", "dit_kv_res"})
+                          "triatt_pack_grid", "triatt_tail_t_pipe", "dit_mask_mcast", "dit_kv_res",
+                          "dit_qbox", "dit_q128", "dit_mask_chain", "dit_qkvf", "dit_rec_k", "dit_step_mm",
+                          "dit_gres", "dit_mmgate", "dit_lean", "dit_hifi2", "dit_adaln_m5", "dit_mask_bf16",
+                          "apb_qkvg", "adaln32", "adaln_mod", "atom_mm16", "atom_l1", "atom_frame",
+                          "atom_adaln32", "atom_ws", "atom_kvcat", "atom_gres", "small_mm", "pz_rows_dev",
+                          "dit_shoist", "dit_shoist_mm"})
 # Protenix-v2's Blackhole normal pair stack: T1 writes g_out bfp8 (trimul_t1g8), the contraction writes x bfp8 for the move
 # back (trimul_x8) and the plain T2 tail reads that moved x as bfp8 (pair_x8t). x8 needs the row-major tail, so this mode
 # drops T2CM (BH_NORMAL_DROP). Device kernel seconds from a Tracy census of cdk2x2 512 x 1 on a p300 chip, AICLK 1350 MHz
