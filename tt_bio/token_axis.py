@@ -259,6 +259,14 @@ TOKEN_AXIS = {
         "test_padding_does_not_touch_the_real_tokens pins the real rows unchanged under padding "
         "and ::test_trunk_run_bucketed_ragged_length runs a ragged length end to end",
     ),
+    "bioemu2": (
+        BUCKETED, TOKEN_BUCKET,
+        "tt_bio/bioemu2/data.py::featurize_chains (pad_tokens_to=TOKEN_BUCKET) and "
+        "tt_bio/bioemu2/model.py::BioEmu2Device.compute_trunk_and_context",
+        "pad + pair-mask + additive -1e6/-1e9 attn mask + slice back at atom readout; "
+        "tests/test_bioemu2.py pins 32-token bucket invariance against unpadded reference "
+        "(rel max diff 3.5e-7) and refuses non-multiple-of-32 token axes on device",
+    ),
     # AF2-IG runs RAGGED, and it is the one row here whose bucket is not a mechanical change.
     # Where it reduces: both triangle attentions and the MSA row attention go through
     # `tenstorrent._fp32_softmax_attention` (af2.py sets `fp32_softmax=True` on all three), the
