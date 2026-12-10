@@ -39,8 +39,9 @@ def _size(c_z, wh, fast, monkeypatch, env=None):
 
 def test_size_set_only_mol1_bh(monkeypatch):
     assert _size(448, False, False, monkeypatch) == P.MOL1_BH_512 <= set(T.LEVERS)
-    assert _size(448, False, True, monkeypatch) == P.MOL1_BH_512        # --fast is a superset of normal
-    assert not _size(448, True, False, monkeypatch)          # Wormhole
+    assert _size(448, False, True, monkeypatch) == P.MOL1_BH_512     # --fast is a superset of normal on BH
+    assert not _size(448, True, False, monkeypatch)                  # WH normal keeps bf16/fp32 trunk precision
+    assert not _size(448, True, True, monkeypatch)                   # WH --fast gets MOL1_BH_512 via MOL1_WH_FAST
     assert not _size(448, False, False, monkeypatch, env="normal")   # a harness set is exact
     for c_z in (128, 256, 384):
         assert not _size(c_z, False, False, monkeypatch)

@@ -181,3 +181,17 @@ def test_hs_layout_wmc_bands_hold_one_chunk_a_row(gx, gy, n):
     nb = gy // n
     for g in bands[:gx * nb]:
         assert [c[1] % n for c in g] == list(range(n)) and len({c[0] for c in g}) == 1
+
+
+def test_gres_eligible_declines_on_wormhole(monkeypatch):
+    """WS_GRES unpacks fp32 resid/gate via UnpackToDestFp32, which corrupts outputs on Wormhole."""
+    from tt_bio import tenstorrent as T
+    x = _t([5, 1, 128, 128], ttnn.bfloat16)
+    w12, w3 = _t([128, 512], ttnn.bfloat16), _t([256, 128], ttnn.bfloat16)
+    r = _t([5, 1, 128, 128], ttnn.float32)
+    g = _t([1, 1, 128, 128], ttnn.float32)
+    monkeypatch.setattr(T, "unpack_to_dest_fp32_ok", lambda: True)
+    assert W.gres_eligible(x, w12, w3, r, g)
+    monkeypatch.setattr(T, "unpack_to_dest_fp32_ok", lambda: False)
+    assert not W.gres_eligible(x, w12, w3, r, g)
+
