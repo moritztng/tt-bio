@@ -112,6 +112,7 @@ def sample_edm(
     sigma_data: float = 16.0,
     alignment_reverse_diff: bool = True,
     seed: int | None = None,
+    progress_fn: Callable[[str, int, int], None] | None = None,
 ) -> Tensor:
     """Run Karras EDM reverse diffusion calling ``denoise_fn(noisy_coords, sigmas) -> denoised_coords``.
 
@@ -157,6 +158,8 @@ def sample_edm(
 
         d = (coords_noisy - coords_denoised) / t_hat
         coords = coords_noisy + step_scale * (sigma_t - t_hat) * d
+        if progress_fn is not None:
+            progress_fn("diffusion", i + 1, num_steps)
 
     # Center final coordinates on valid atoms
     mask = am_rep.float().unsqueeze(-1)

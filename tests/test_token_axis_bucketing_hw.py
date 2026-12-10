@@ -82,6 +82,7 @@ JOBS = {
     # Mol-1 runs the protenix-v2 trunk at its own widths. tests/test_mol1_bucket_hw.py censuses those too, but only
     # where MOL1_CKPT is set, which no gate host does; this row goes through the CLI's own weight fetch.
     "mol1": _PREDICT + ["mol1"],
+    "bioemu2": _PREDICT + ["bioemu2"],
 }
 
 #: BUCKETED rows with no `JOBS` entry, each with the reason it cannot take the shared 98-aa fasta.
