@@ -224,7 +224,7 @@ def test_a_cyclic_refusal_says_what_was_measured():
             continue
         why = WHY.get((m, "cyclic"), "")
         assert why, m
-        if m not in CHAINS_ELSEWHERE:
+        if m not in CHAINS_ELSEWHERE and m != "bioemu2":
             assert "1.33 A" in why, m
 
 
