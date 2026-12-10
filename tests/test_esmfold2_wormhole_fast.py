@@ -61,11 +61,13 @@ def test_mode_sets_per_arch(monkeypatch, wormhole):
     assert "trimul_b8in" in fast_set and "trimul_b8in" not in normal_set
     # trimul_x8 failed Wormhole's normal bar alone (gx8en); with pair_x8t it passes both bars there (gs).
     assert all((n in s) is wormhole for s in (fast_set, normal_set) for n in ("trimul_x8", "pair_x8t"))
-    # The T1/T2 trimul stack passed both bars on Blackhole (bt1g, bt1ng) and loses time on Wormhole.
-    t12 = ("trimul_t1", "trimul_t1_c256", "trimul_t1w8", "trimul_t2", "trimul_t2cm")
-    assert all((n in s) is not wormhole for s in (fast_set, normal_set) for n in t12)
-    # trimul_t1g8 rides T1 on Blackhole and passed only the fast bar (t1gfg, t1gng).
-    assert ("trimul_t1g8" in fast_set) is not wormhole and "trimul_t1g8" not in normal_set
+    # The T1/T2 trimul stack passed both bars on Blackhole (bt1g, bt1ng) and the fast bar on Wormhole (g1);
+    # on Wormhole normal (g2), ESMFold2 passed while ESMFold2-Fast failed on tm, so Wormhole keeps it fast-only.
+    t12 = ("trimul_t1", "trimul_t1_c256", "trimul_t1w8", "trimul_t1_psig", "trimul_t2", "trimul_t2cm")
+    assert all(n in fast_set for n in t12)
+    assert all((n in normal_set) is not wormhole for n in t12)
+    # trimul_t1g8 rides T1 in --fast on both arches (t1gfg on BH, g1 on WH) and stays off normal.
+    assert "trimul_t1g8" in fast_set and "trimul_t1g8" not in normal_set
     # Wormhole's normal mode takes the --fast trimul pair too (wnsg), Blackhole's does not.
     normal = tenstorrent.parse_levers(rt.fold_levers(False))
     assert all((n in normal) is wormhole for n in ("trimul_t2fold", "trimul_gin_w8"))

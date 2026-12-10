@@ -50,6 +50,8 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
            backend: str = "native", recipe: str | None = None, adapter: str | Path | None = None,
            checkpoint: str | Path | None = None, conditioning: Any = None,
            cond_values: dict | None = None, use_ema: bool = True,
+           guidance_w: float = 1.0, cfg_weights: dict[str, float] | None = None,
+           ablate_channels: Sequence[str] | None = None,
            tsr_k: float | None = None, nsteps: int | None = None, seed: int = 0,
            only: Sequence[str] | None = None,
            validate: bool = True, annotated_cif: bool = False, engine: Any = None,
@@ -142,7 +144,11 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
             # still a valid engine for a default run.
             steering = {k: v for k, v in (("transforms", transforms), ("guidance", guidance),
                                           ("save_trajectory_every", save_trajectory_every),
-                                          ("cond_values", cond_values)) if v}
+                                          ("cond_values", cond_values),
+                                          ("cfg_weights", cfg_weights),
+                                          ("ablate_channels", ablate_channels)) if v}
+            if guidance_w != 1.0:
+                steering["guidance_w"] = guidance_w
             start_writer(num_designs)  # its start-up runs while the card designs
             output = engine.design(features, num_designs=num_designs, nsteps=nsteps, seed=seed,
                                    first=first_index, **steering, **sampling)

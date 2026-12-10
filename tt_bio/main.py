@@ -5240,6 +5240,24 @@ def _load_rfd4_cond_values(spec: str | None) -> dict | None:
     raise click.UsageError(f"--cond-values expects inline JSON or a .npz/.json file, got {path.name}")
 
 
+def _load_rfd4_cfg_weights(spec: str | None) -> dict[str, float] | None:
+    if not spec:
+        return None
+    import json as _json
+
+    s = spec.strip()
+    if s.startswith("{"):
+        val = _json.loads(s)
+    else:
+        path = Path(s).expanduser()
+        if not path.is_file():
+            raise click.UsageError(f"--cfg-weights file not found: {path}")
+        val = _json.loads(path.read_text())
+    if not isinstance(val, dict):
+        raise click.UsageError("--cfg-weights must be a JSON object mapping channel names to numeric weights")
+    return {str(k): float(v) for k, v in val.items()}
+
+
 def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nsteps, seed,
                   spec_subset, annotated_cif: bool, validate: bool, fast: bool = False,
                   controller: str | None = None, run_id: str | None = None, owner: str | None = None,
@@ -5247,7 +5265,9 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
                   save_trajectory_every: int = 0, shards: int | None = None,
                   chips: int | None = None,
                   checkpoint: str | None = None, cond_spec: str | None = None,
-                  cond_values: str | None = None, no_ema: bool = False) -> None:
+                  cond_values: str | None = None, no_ema: bool = False,
+                  guidance_w: float = 1.0, cfg_weights: str | None = None,
+                  ablate_channels: str | None = None) -> None:
     """`tt-bio design --model rfd4`: a design spec to annotated-CIF designs.
 
     The host path is RFD4's own (tt_bio/_vendor/rfd4_prep): the spec is built into an
@@ -5273,10 +5293,11 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
         raise click.UsageError(
             "--lora is a local run: the adapter is not shipped to fleet workers. Merge it into a "
             "checkpoint the workers can load, or drop --controller.")
-    if controller and (checkpoint or cond_spec or cond_values):
+    if controller and (checkpoint or cond_spec or cond_values or guidance_w != 1.0 or cfg_weights or ablate_channels):
         raise click.UsageError(
-            "--checkpoint / --cond-spec / --cond-values are local runs: custom checkpoints are not "
-            "shipped to fleet workers. Drop --controller.")
+            "--checkpoint / --cond-spec / --cond-values / --guidance-w / --cfg-weights / "
+            "--ablate-channels are local runs: custom checkpoints are not shipped to fleet workers. "
+            "Drop --controller.")
     if controller:
         # The designs are split into one batched slice per card; the inputs are built here so a
         # worker needs no view of this filesystem (tt_bio/rfd4/fleet.py).
@@ -5301,6 +5322,11 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
     click.echo(f"Designing {Path(inputs).name} × {num_designs} design(s) → {out_dir} (seed {seed})")
     try:
         parsed_cond_values = _load_rfd4_cond_values(cond_values)
+        parsed_cfg_weights = _load_rfd4_cfg_weights(cfg_weights)
+        parsed_ablate = (
+            [s.strip() for s in ablate_channels.split(",") if s.strip()]
+            if ablate_channels else None
+        )
         extra_ckpt = {}
         if checkpoint is not None:
             extra_ckpt["checkpoint"] = checkpoint
@@ -5310,6 +5336,12 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
             extra_ckpt["conditioning"] = cond_spec
         if parsed_cond_values is not None:
             extra_ckpt["cond_values"] = parsed_cond_values
+        if guidance_w != 1.0:
+            extra_ckpt["guidance_w"] = guidance_w
+        if parsed_cfg_weights is not None:
+            extra_ckpt["cfg_weights"] = parsed_cfg_weights
+        if parsed_ablate:
+            extra_ckpt["ablate_channels"] = parsed_ablate
         written = rfd4.design(inputs, out_dir, num_designs=num_designs, backend=backend,
                               recipe=recipe, adapter=lora, tsr_k=tsr_k, nsteps=nsteps, seed=seed,
                               only=only, validate=validate, annotated_cif=annotated_cif,
@@ -5457,6 +5489,15 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
 @click.option("--no-ema", "no_ema", is_flag=True,
               help="rfd4 only. Load raw master weights instead of EMA weights from a "
                    "training --checkpoint.")
+@click.option("--guidance-w", "guidance_w", default=1.0, type=float, show_default=True,
+              help="rfd4 only. Classifier-free guidance scale for conditioned post-trained "
+                   "checkpoints (--checkpoint + --cond-spec). 1.0 is off; 0.0 is unconditional.")
+@click.option("--cfg-weights", "cfg_weights", default=None, metavar="JSON_OR_PATH",
+              help="rfd4 only. Per-channel CFG weights as inline JSON or a .json file, "
+                   "e.g. '{\"res_renal_clearance\": 2.0, \"global_energetics\": 1.5}'.")
+@click.option("--ablate-channels", "ablate_channels", default=None, metavar="CH1,CH2",
+              help="rfd4 only. Comma-separated conditioning channel names to turn off (ablate) "
+                   "during inference.")
 @click.option("--host_threads", default=None, type=int,
               help="rfd3 only. Total host CPU threads this process may use, split across its "
                    "cards. Defaults to every core, which is right when this is the only tt-bio "
@@ -5517,7 +5558,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                spec_subset, from_pdb, batch_size, n_step, backend, recipe, lora, nsteps,
                annotated_cif, no_validate, tsr_k, partial_fraction, partial_t_backbone,
                partial_t_latent, couple_partial_t, inverse_folding, save_trajectory_every,
-               cond_spec, cond_values, no_ema,
+               cond_spec, cond_values, no_ema, guidance_w, cfg_weights, ablate_channels,
                host_threads,
                protocol, steps, configs, budget, reuse, fast, diffusion_trace, debug, log,
                controller, run_id, owner, chips):
@@ -5614,7 +5655,8 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                            ("--inverse_folding", "inverse_folding"),
                            ("--save_trajectory_every", "save_trajectory_every"),
                            ("--cond-spec", "cond_spec"), ("--cond-values", "cond_values"),
-                           ("--no-ema", "no_ema")):
+                           ("--no-ema", "no_ema"), ("--guidance-w", "guidance_w"),
+                           ("--cfg-weights", "cfg_weights"), ("--ablate-channels", "ablate_channels")):
             if _explicit(name):
                 click.secho(f"Note: --model boltzgen does not use {flag}; ignoring.", fg="yellow")
         argv = ["run", str(inputs)]
@@ -5661,6 +5703,8 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
         if not controller:
             local_only = model == "rfd4" and bool(
                 lora or tsr_k is not None or save_trajectory_every
+                or checkpoint or cond_spec or cond_values
+                or guidance_w != 1.0 or cfg_weights or ablate_channels
                 or _rfd4_sampling(partial_fraction, partial_t_backbone, partial_t_latent,
                                   couple_partial_t, inverse_folding))
             cards = [] if local_only else _local_cards(devices, num_designs or 1)
@@ -5692,7 +5736,8 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                            ("--inverse_folding", "inverse_folding"),
                            ("--save_trajectory_every", "save_trajectory_every"),
                            ("--cond-spec", "cond_spec"), ("--cond-values", "cond_values"),
-                           ("--no-ema", "no_ema")):
+                           ("--no-ema", "no_ema"), ("--guidance-w", "guidance_w"),
+                           ("--cfg-weights", "cfg_weights"), ("--ablate-channels", "ablate_channels")):
             if _explicit(name):
                 click.secho(f"Note: --model pxdesign does not use {flag}; ignoring.", fg="yellow")
         if controller:
@@ -5744,7 +5789,9 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                       tsr_k=tsr_k, save_trajectory_every=save_trajectory_every,
                       shards=len(cards) or None, chips=chips,
                       checkpoint=checkpoint, cond_spec=cond_spec,
-                      cond_values=cond_values, no_ema=no_ema)
+                      cond_values=cond_values, no_ema=no_ema,
+                      guidance_w=guidance_w, cfg_weights=cfg_weights,
+                      ablate_channels=ablate_channels)
         return
 
     # --model rfd3
@@ -5763,7 +5810,8 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                        ("--inverse_folding", "inverse_folding"),
                        ("--save_trajectory_every", "save_trajectory_every"),
                        ("--cond-spec", "cond_spec"), ("--cond-values", "cond_values"),
-                       ("--no-ema", "no_ema")):
+                       ("--no-ema", "no_ema"), ("--guidance-w", "guidance_w"),
+                       ("--cfg-weights", "cfg_weights"), ("--ablate-channels", "ablate_channels")):
         if _explicit(name):
             click.secho(f"Note: --model rfd3 does not use {flag}; ignoring.", fg="yellow")
     if golden_dir is not None:

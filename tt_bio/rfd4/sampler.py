@@ -39,6 +39,7 @@ any chunk width, which is what makes the quality grade and the seed floor mean a
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Protocol, Sequence
 
@@ -778,6 +779,10 @@ class ChunkedNetwork:
         self.reset = reset
         self.width: int | None = None
 
+    @property
+    def cfg_capable(self) -> bool:
+        return bool(getattr(self.network, "cfg_capable", False))
+
     def __call__(self, x_t: dict[str, Any], t: dict[str, float], *, recycle_depth: int, step: int):
         from tt_bio.sample_chunks import denoise_in_chunks, resolve_sample_chunk_width
 
@@ -931,23 +936,158 @@ def _noised_target_backbone(spec: SamplingSpec, target_backbone, t: float, rng: 
                        rng=rng, coord_cond_mask=coord_cond_mask, groups=groups)[BB_CA]
 
 
-def check_guidance_w(spec: SamplingSpec) -> None:
-    """Classifier-free guidance is off in the release, and cannot be turned on from it.
+@dataclass(frozen=True)
+class CFGSpec:
+    """Classifier-free guidance and channel-ablation settings for conditioned RFD4 checkpoints.
 
-    `v_guided = w * v + (1 - w) * v_ucond` needs a second, unconditional network call, and
-    upstream builds that call by dropping `cath_code` / `x_motif` from the batch
-    (`rfproteina/proteina.py::predict_for_sampling`, which asserts one of them is present).
-    The released RFD4 pipeline carries neither: CATH arrives as the `condition_cath-label`
-    palette entry and the motif as coordinate conditioning, so upstream's own unconditional
-    branch cannot run on a release batch, and its BioIR backend rejects `guidance_w` outright.
-    A weight other than 1.0 is therefore refused here rather than silently ignored.
+    Supports both scalar CFG (``v_guided = v_uncond + guidance_w * (v_cond - v_uncond)``) and
+    multi-channel compositional CFG (``v_guided = v_uncond + sum_i w_i * (v_cond_i - v_uncond)``),
+    plus explicit channel ablation toggles (``ablate_channels``).
     """
-    if spec.guidance_w != 1.0:
+
+    guidance_w: float = 1.0
+    channel_weights: tuple[tuple[str, float], ...] = ()
+    ablate_channels: tuple[str, ...] = ()
+
+    @classmethod
+    def from_args(
+        cls,
+        *,
+        guidance_w: float = 1.0,
+        cfg_weights: dict[str, float] | None = None,
+        ablate_channels: Sequence[str] | None = None,
+    ) -> "CFGSpec":
+        w = float(guidance_w)
+        if not math.isfinite(w):
+            raise ValueError(f"guidance_w must be finite, got {guidance_w!r}")
+        ch_weights: list[tuple[str, float]] = []
+        if cfg_weights is not None:
+            if not isinstance(cfg_weights, dict):
+                raise TypeError(f"cfg_weights must be a dict mapping channel names to floats, got {type(cfg_weights).__name__}")
+            for name, val in cfg_weights.items():
+                fv = float(val)
+                if not math.isfinite(fv):
+                    raise ValueError(f"cfg_weights[{name!r}] must be finite, got {val!r}")
+                ch_weights.append((str(name), fv))
+        ablated: list[str] = []
+        if ablate_channels is not None:
+            if isinstance(ablate_channels, str):
+                ablated = [s.strip() for s in ablate_channels.split(",") if s.strip()]
+            else:
+                ablated = [str(s).strip() for s in ablate_channels if str(s).strip()]
+        return cls(
+            guidance_w=w,
+            channel_weights=tuple(ch_weights),
+            ablate_channels=tuple(dict.fromkeys(ablated)),
+        )
+
+    @property
+    def is_default(self) -> bool:
+        return self.guidance_w == 1.0 and not self.channel_weights and not self.ablate_channels
+
+    def resolve_branches(
+        self, available_channels: Sequence[str]
+    ) -> tuple[tuple[tuple[str, ...], ...], tuple[float, ...]]:
+        """Resolve minimal ``(branch_channels, weights)`` for CFG evaluation.
+
+        Returns ``(branches, weights)`` where:
+        - If ``len(branches) == 1``: single-pass evaluation with ``branches[0]`` active channels
+          (no CFG overhead; covers ``guidance_w == 1.0``, ``guidance_w == 0.0``, and pure ablations).
+        - If ``len(branches) > 1``: ``branches[0] == ()`` is the unconditional branch and
+          ``branches[1:]`` are conditional branches with corresponding ``weights`` (length
+          ``len(branches) - 1``) combined via
+          ``v_guided = v_uncond + sum_i weights[i] * (v_cond_i - v_uncond)``.
+        """
+        avail = tuple(available_channels)
+        avail_set = set(avail)
+        unknown = sorted((set(self.ablate_channels) | {k for k, _ in self.channel_weights}) - avail_set)
+        if unknown:
+            raise ValueError(
+                f"Unknown conditioning channel(s) in CFG config: {unknown}; "
+                f"checkpoint registers {list(avail)}"
+            )
+        ablated = set(self.ablate_channels)
+
+        if self.channel_weights:
+            cond_branches: list[tuple[str, ...]] = []
+            weights: list[float] = []
+            for ch_name, ch_w in self.channel_weights:
+                if ch_name in ablated:
+                    continue
+                eff_w = self.guidance_w * ch_w
+                if eff_w == 0.0:
+                    continue
+                cond_branches.append((ch_name,))
+                weights.append(eff_w)
+            if not cond_branches:
+                return (((),), ())
+            return (((), *cond_branches), tuple(weights))
+
+        active = tuple(ch for ch in avail if ch not in ablated)
+        if self.guidance_w == 0.0 or not active:
+            return (((),), ())
+        if self.guidance_w == 1.0:
+            return ((active,), ())
+        return (((), active), (self.guidance_w,))
+
+
+def combine_cfg_outputs(
+    branch_outputs: Sequence[dict[str, dict[str, Any]]],
+    weights: Sequence[float],
+    x_t: dict[str, Any],
+    t: dict[str, float],
+    data_modes: Sequence[str] = DATA_MODES,
+) -> dict[str, dict[str, Any]]:
+    """Combine unconditional (index 0) and conditional (index 1..) branch outputs via CFG:
+
+        v_guided = v_uncond + sum_i weights[i] * (v_cond_i - v_uncond)
+        x_1_guided = x_t + (1 - t) * v_guided
+
+    Discrete readout logits (``sequence``, ``insertion``) use the matching log-space blend.
+    """
+    if len(branch_outputs) != len(weights) + 1:
+        raise ValueError(
+            f"combine_cfg_outputs expected {len(weights) + 1} branches (uncond + {len(weights)} cond), "
+            f"got {len(branch_outputs)}"
+        )
+    uncond = branch_outputs[0]
+    conds = branch_outputs[1:]
+    guided: dict[str, dict[str, Any]] = {}
+    for mode in data_modes:
+        u_mode = add_clean_prediction(dict(uncond[mode]), x_t[mode], t[mode])
+        v_u = u_mode["v"]
+        v = v_u
+        for out_i, w_i in zip(conds, weights):
+            c_mode = add_clean_prediction(dict(out_i[mode]), x_t[mode], t[mode])
+            v = v + w_i * (c_mode["v"] - v_u)
+        guided[mode] = {"v": v, "x_1": x_t[mode] + (1.0 - t[mode]) * v}
+    for head in ("sequence", "insertion"):
+        if head in uncond and "logits" in uncond[head]:
+            lu = uncond[head]["logits"]
+            logits = lu
+            for out_i, w_i in zip(conds, weights):
+                logits = logits + w_i * (out_i[head]["logits"] - lu)
+            guided[head] = {"logits": logits}
+    return guided
+
+
+def check_guidance_w(spec: SamplingSpec, *, cfg_capable: bool = False) -> None:
+    """Validate classifier-free guidance settings against checkpoint capability.
+
+    The released base RFD4 checkpoint has no unconditional branch (upstream's unconditional pass
+    drops ``cath_code``/``x_motif``, which the release palette does not carry), so a weight other
+    than 1.0 is refused when ``cfg_capable=False``. Conditioned post-trained checkpoints provide
+    toggleable custom conditioning channels (``cfg_capable=True``), enabling exact CFG.
+    """
+    if not math.isfinite(spec.guidance_w):
+        raise ValueError(f"guidance_w must be finite, got {spec.guidance_w!r}")
+    if not cfg_capable and spec.guidance_w != 1.0:
         raise ValueError(
             f"guidance_w={spec.guidance_w}: classifier-free guidance is not available on the "
             "released RFD4 checkpoint. Upstream's unconditional pass drops cath_code/x_motif, "
             "and the release conditions through the condition palette instead, so there is no "
-            "unconditional model to blend with. Use metric gradient guidance "
+            "unconditional model to blend with. Use a conditioned post-trained checkpoint "
+            "(--checkpoint + --cond-spec) for CFG, or metric gradient guidance "
             "(tt_bio.rfd4.guidance) for a steered run.")
 
 
@@ -974,7 +1114,7 @@ def generate(spec: SamplingSpec, network: Network, *, n_designs: int, n_tokens: 
     the designs are the same; it needs ``rng_mode="per_design"``, because under ``"upstream"`` a
     design's noise depends on the order the whole batch is drawn in.
     """
-    check_guidance_w(spec)
+    check_guidance_w(spec, cfg_capable=bool(getattr(network, "cfg_capable", False)))
     common = dict(n_tokens=n_tokens, seed=seed, rng_mode=rng_mode, start=start or PartialStart(),
                   device=device, dtype=dtype, **kwargs)
     if lane_width is None or lane_width >= n_designs:

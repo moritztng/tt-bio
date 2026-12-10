@@ -1792,8 +1792,19 @@ LEVERS_FAST = ("normal+trimul_b8in+transition_ws+trimul_gin+trimul_t2g+trimul_gi
 # median 0.94 A vs 1.60 A seed floor). Normal bar (t1gng, 44 paired folds per model): ESMFold2 passes (top-pose median
 # 0.50 A vs 1.60 A seed floor, docking 33 -> 31), ESMFold2-Fast fails (CA-lDDT -0.0011, CI [-0.0023, -0.0001] excludes 0).
 # Both models fold under one set per mode, so it is fast-only.
-_BH_ONLY = ("trimul_t1", "trimul_t1_c256", "trimul_t2", "trimul_t2cm", "trimul_t1w8", "trimul_t1_psig", "ws_ln_resid",
-            "ef2_opm_proj", "trimul_t1g8")
+# On Wormhole, the T1/T2 stack with bfp8 weights and g_out (trimul_t1 + trimul_t1_c256 + trimul_t1w8 +
+# trimul_t1_psig + trimul_t1g8 + trimul_t2 + trimul_t2cm) wins in --fast on both 512 aa and 1280 aa: in-process A/B,
+# Galaxy chip at 1000 MHz (w2/w3): ESMFold2 512 aa --fast 21.62 -> 20.40 s (-5.5%), ESMFold2-Fast 512 aa --fast
+# 12.90 -> 12.24 s (-5.1%), 1280 aa --fast 89.17 -> 75.51 s (-15.3%). Fast-bar grade on Wormhole, 11 complexes x 4
+# seeds, 44 paired folds per model (.103, 1000 MHz, g1): ESMFold2 DockQ +0.0106, CA-lDDT +0.0021 [-0.0003, +0.0061],
+# top-pose median 0.52 A vs 1.51 A seed floor, docking 31 -> 32 of 44; ESMFold2-Fast DockQ +0.0020, CA-lDDT -0.0009
+# [-0.0018, -0.0000], top-pose median 1.07 A vs 1.53 A seed floor, docking 24 -> 24 of 44. Normal-bar grade on Wormhole
+# (g2, 44 paired folds per model): ESMFold2 passes (DockQ +0.0167, CA-lDDT +0.0008, docking 32 -> 33 of 44),
+# ESMFold2-Fast fails (tm -0.0062, CI [-0.0121, -0.0010] excludes 0). Both models share one set per mode, so Wormhole
+# takes the T1/T2 stack in --fast only.
+_BH_ONLY = ("ws_ln_resid", "ef2_opm_proj")
+_BH_NORMAL_ONLY = ("trimul_t1", "trimul_t1_c256", "trimul_t2", "trimul_t2cm", "trimul_t1w8", "trimul_t1_psig",
+                   "trimul_t1g8")
 # Wormhole's normal mode folds with the LM in bfp8 (load_ttnn_esmfold2) and adds ef2_lm_combine to LEVERS_NORMAL.
 # The pair SwiGLU kernel was Wormhole-only in normal mode until bnwg (above); its Wormhole grade:
 # Without transition_ws ESMFold2's pair FFN runs row-blocked, 65 ms a call against 10 ms, and a 512 aa fold takes
@@ -1892,7 +1903,7 @@ def fold_levers(fast: bool) -> str:
     levers = LEVERS_FAST if fast else LEVERS_NORMAL
     if is_wormhole():
         # ws_lofi too, since 2026-10-20: LoFi hangs Wormhole chips (tenstorrent.lofi_allowed)
-        drop = _BH_ONLY + ("ws_lofi",) if fast else _BH_ONLY
+        drop = _BH_ONLY + ("ws_lofi",) if fast else _BH_ONLY + _BH_NORMAL_ONLY
         levers = "+".join(n for n in levers.split("+") if n not in drop)
         levers += (_WH_FAST_EXTRA if fast else _WH_NORMAL_EXTRA) + _WH_EXTRA
     else:
