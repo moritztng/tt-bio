@@ -13,6 +13,27 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   `--out_dir`.
 
 ### Changed
+- **Mol-1 is faster on Wormhole in both normal and `--fast` modes.** Wormhole-tuned triangle-multiplication,
+  triangle-attention, attention-pair-bias, and fp32 diffusion-transformer/EDM levers (`MOL1_WH`, with
+  `trimul_t2` and `atom_mm16` scoped to `MOL1_WH_FAST`) are enabled by default on Wormhole. On one Wormhole
+  Galaxy chip at 1000 MHz, a 512-token 5-sample fold drops from 177.66 to 164.56 s (-7.4 %) in normal mode
+  and from 167.20 to 128.04 s (-23.4 %) in `--fast` mode, and a 1024-token 1-sample `--fast` fold drops from
+  584.32 to 545.98 s (-6.6 %). Both modes pass the Wormhole 11-set accuracy grade (44 paired folds, 5 samples
+  per fold): normal DockQ +0.0036, CA-lDDT +0.0012, docking 32/44 to 32/44; `--fast` DockQ +0.0005, CA-lDDT
+  +0.0009, docking 32/44 to 32/44, top-pose median 0.600 A (1.279 A between seeds), plus exact match on 7PZB
+  constraints and flat 1024-token DRAM behavior. Wormhole folds can differ from previous releases for the same
+  seed; Blackhole is unchanged.
+- **OpenDDE v2 and OpenDDE-AbAg v2 are faster on Wormhole in both normal and `--fast` modes.**
+  `triatt_sdpa_tail` (72 Wormhole cores for `H=12`, capped at 512 tokens), `triatt_ln` `HEAD_PITCH`, and
+  `(12, 24, 12)` `trimul_tail` `T1_MCAST`/`T1_G8` paths are enabled on Wormhole (`WH_PVD_N` normal and
+  `WH_PVD_F` `--fast`). On one Wormhole Galaxy chip at 1000 MHz, OpenDDE v2 drops from 75.59 to 72.13 s
+  (-4.6 %) at 512 tokens and from 197.39 to 184.18 s (-6.7 %) at 768 tokens in normal mode, and from 69.13 to
+  66.47 s (-3.9 %) at 512 tokens and from 182.12 to 175.58 s (-3.6 %) at 768 tokens in `--fast` mode; 5-sample
+  OpenDDE-AbAg v2 folds drop 2.0 % to 2.7 % in normal mode and 1.0 % to 2.3 % in `--fast` mode. Both modes
+  pass the Wormhole 11-set accuracy grade (44 paired folds): normal top-pose median 0.185 A (1.670 A between
+  seeds, DockQ -0.0043, CA-lDDT -0.0004) and `--fast` top-pose median 0.386 A (1.659 A between seeds, DockQ
+  -0.0005, CA-lDDT +0.0001, docking 26/44 to 26/44). Wormhole folds can differ from previous releases for the
+  same seed; Blackhole is unchanged.
 - **RFdiffusion3 is faster on Wormhole in both normal and `--fast` modes.** DiT dense SDPA via
   `sdpa_generic` (`merged_out`, `kv_resident`, `mask_preload`) and packed SwiGLU (`swiglu_fwd_packed`)
   are enabled by default on Wormhole (opt-in on Blackhole). On one Wormhole Galaxy chip at 1000 MHz
