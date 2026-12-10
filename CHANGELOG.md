@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-10
+
 ### Changed
 - **Protenix-v2 is faster on Wormhole in normal mode.** Five diffusion-transformer and EDM levers
   (`dit_mmgate`, `dit_adaln_m5`, `dit_rec_k`, `dit_kc`, `edm_device`) are enabled by default on Wormhole
