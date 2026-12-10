@@ -155,6 +155,7 @@ _MODEL_RESULTS_PREFIX = {
     "opendde-v2": "opendde_v2_results",
     "rf3": "rf3_results",
     "af2ig": "af2ig_results",
+    "bioemu2": "bioemu2_results",
 }
 PREDICT_MODELS = tuple(_MODEL_RESULTS_PREFIX)
 
@@ -3644,6 +3645,7 @@ RECYCLING_STEPS = {
     "esmfold2": 10,
     "esmfold2-fast": 10,
     "rf3": 10,
+    "bioemu2": 3,
 }
 RECYCLING_STEPS_DEFAULT = 3
 
@@ -3651,7 +3653,7 @@ RECYCLING_STEPS_DEFAULT = 3
 #: off the live progress stream, not asserted: esmfold2 shows "Trunk 0/11" at its default
 #: of 10, openfold3 "Trunk 0/4" at 3, while rf3 and opendde show 10/10 at 10. The help is
 #: built from this, because it used to name openfold3 alone.
-TRUNK_CYCLES_PLUS_ONE = ("boltz2", "esmfold2", "esmfold2-fast", "openfold3", "openbind")
+TRUNK_CYCLES_PLUS_ONE = ("boltz2", "esmfold2", "esmfold2-fast", "openfold3", "openbind", "bioemu2")
 
 
 def _check_recycling_steps(recycling_steps, model):
@@ -3769,7 +3771,7 @@ def _resolve_sampling_steps(sampling_steps, model):
 # scripts/release_gate.py reads this so the accuracy gate folds each model the way it is
 # actually used, instead of hand-listing the same set a second time.
 MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3", "openbind", *OPENDDE_FAMILY,
-                     "rf3")
+                     "rf3", "bioemu2")
 
 # The models whose worker path actually passes --msa_endpoint to its MSA search
 # (grep msa_endpoint in worker.py: _predict_esmfold2_one, _fold_opendde,
@@ -3779,7 +3781,7 @@ MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3
 # and passing the flag with --model boltz2 was accepted and then died mid-run
 # with "Missing MSAs", blaming the user for supplying no source.
 MSA_ENDPOINT_MODELS = ("esmfold2", "esmfold2-fast", "protenix-v1", "protenix-v2", "mol1",
-                       "openfold3", "openbind", *OPENDDE_FAMILY, "rf3")
+                       "openfold3", "openbind", *OPENDDE_FAMILY, "rf3", "bioemu2")
 
 
 def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
@@ -4195,7 +4197,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     from tt_bio.capabilities import unread_flags
 
     if model in ("esmfold2", "esmfold2-fast", *PROTENIX_FAMILY, "openfold3", "openbind", *OPENDDE_FAMILY,
-                 "rf3", "af2ig"):
+                 "rf3", "af2ig", "bioemu2"):
         # ESMFold2, Protenix, OpenFold3, OpenDDE and RF3 ride the SAME scheduler / worker /
         # progress path as Boltz-2: build a run config, then fan jobs across devices via
         # _local_workers + _dispatch_run (or submit to a running --controller). Only the
@@ -4217,7 +4219,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 f"on the card; --model boltz2 is the one model with a CPU/GPU path."
             )
         for n, on in [("--use_potentials", use_potentials),
-                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY, "opendde-v2"))]:
+                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY, "opendde-v2", "bioemu2"))]:
             if on:
                 click.secho(f"Note: --model {model} does not read {n}; ignoring it", fg="yellow")
         # --max_msa_seqs left at its default means "the depth this model already uses", not

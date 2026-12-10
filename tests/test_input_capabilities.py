@@ -297,7 +297,7 @@ def test_cyclic_and_bond_reach_every_path_that_honours_them():
     # af2ig is here for a different reason than the other two: it has no constraints reader
     # at all, so there is no door for `cyclic:` to be read through (see CHAINS_ELSEWHERE).
     assert [m for m in PREDICT_MODELS if CAPABILITY[m]["cyclic"] != HONOURED] == [
-        "protenix-v1", "rf3", "af2ig"]
+        "protenix-v1", "rf3", "af2ig", "bioemu2"]
 
 
 def test_modifications_reach_every_featurizer_that_honours_them():

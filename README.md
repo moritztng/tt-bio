@@ -40,6 +40,7 @@ Each runs as `tt-bio <command> --model <name>`:
 | OpenDDE | Antibody-antigen co-folding | [`predict`](#structure-prediction) | `opendde`, `opendde-abag` |
 | [OpenDDE v2](https://github.com/aurekaresearch/OpenDDE) | Wider OpenDDE from Aureka Biotechnologies: complexes of protein, DNA, RNA, ligands and ions, with distance constraints | [`predict`](#structure-prediction) | `opendde-v2` |
 | [RoseTTAFold3](https://github.com/RosettaCommons/foundry) | AlphaFold3-family folding, or refining a start structure | [`predict`](#structure-prediction) | `rf3` |
+| [BioEmu-2](https://github.com/microsoft/bioemu2) | Biomolecular equilibrium conformational ensemble sampling (protein, RNA, DNA, SMILES ligands) | [`predict`](#structure-prediction) | `bioemu2` |
 | AlphaFold2 initial guess | Scores a designed binder complex | [`predict`](#structure-prediction) | `af2ig` |
 | [BoltzGen](https://github.com/HannesStark/boltzgen) | Protein, peptide, nanobody and antibody binder design | [`design`](#design) | `boltzgen` |
 | [RFdiffusion3](https://www.biorxiv.org/content/10.1101/2025.09.18.676967) | All-atom design: binders, motif scaffolding, nucleic-acid binders | [`design`](#design) | `rfd3` |
