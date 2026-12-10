@@ -222,7 +222,9 @@ def test_boltz2_mode_sets_name_only_known_levers():
                                                     "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8",
                                                     "pair_x8t"}
     assert B.BH_LEVERS_FAST - B.LEVERS_FAST == {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4", "triatt_ln", "triatt_ln_b8",
-                                                "triatt_ln_b8g", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at"}
+                                                "triatt_ln_b8g", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at",
+                                                "atom_l1", "dit_chunk", "dit_fc123g", "dit_hifi2", "dit_mask8", "dit_shard",
+                                                "small_mm"}
 
 
 def test_pxdesign_wormhole_set_names_only_known_levers():
