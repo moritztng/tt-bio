@@ -759,12 +759,12 @@
           "when": "2026-12-09T03:07:20Z",
           "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 6.703,
+            "s_per_fold": 6.559,
             "n": 4,
-            "spread_pct": 1.18,
+            "spread_pct": 2.36,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 996af1d97, ttnn 0.68.0, qb1 p150a card 0",
-            "when": "2026-12-07T22:45:15Z"
+            "versions": "tt-bio main 213fcb88d, ttnn 0.68.0, qb1 p150a card 1",
+            "when": "2026-12-10T03:14:46Z"
           }
         },
         "h200": {
