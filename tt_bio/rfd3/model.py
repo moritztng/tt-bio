@@ -477,12 +477,30 @@ _HIFI2 = env_flag("RFD3_HIFI2", False)
 # mask-size cap is the atom SDPA's.
 _DIT_SDPA = env_flag("RFD3_DIT_SDPA", True)
 DIT_SDPA_CALLS = [0]
-_DIT_SDPA_GEN = env_flag("RFD3_DIT_SDPA_GEN", False)
-_DIT_SDPA_MP = env_flag("RFD3_DIT_SDPA_MP", False)
+# DiT dense SDPA via sdpa_generic (merged_out=True drops 36 nlp_concat_heads/step, box_split q=64/k=352,
+# kv_resident=True, mask_preload=True) and packed W12 SwiGLU via rfd4/swiglu_fused.py (45 atom/DiT blocks/step).
+# WH page cell @1000 MHz (4 interleaved reps): fast 35.45 -> 34.50 s (-2.69%), normal 35.96 -> 34.96 s (-2.78%).
+# 8 paired WH seeds (62..69): fast drift 5.4-12.6 A vs 14.0-19.6 A floor (breaks 3->2, clashes 476->361);
+# normal drift 3.6-12.3 A vs 13.2-19.1 A floor (breaks 2->4, clashes 370->367). On by default on Wormhole;
+# RFD3_DIT_SDPA_GEN / RFD3_DIT_SDPA_MP / RFD3_DIT_SWIGLU = 0/1 force each lever.
+_DIT_SDPA_GEN = env_flag("RFD3_DIT_SDPA_GEN", False) if os.environ.get("RFD3_DIT_SDPA_GEN") else None
+_DIT_SDPA_MP = env_flag("RFD3_DIT_SDPA_MP", False) if os.environ.get("RFD3_DIT_SDPA_MP") else None
 DIT_SDPA_GEN_CALLS = [0]
-_DIT_SWIGLU = env_flag("RFD3_DIT_SWIGLU", False)
+_DIT_SWIGLU = env_flag("RFD3_DIT_SWIGLU", False) if os.environ.get("RFD3_DIT_SWIGLU") else None
 DIT_SWIGLU_CALLS = [0, 0]
 _ATOM_SDPA_MP = env_flag("RFD3_ATOM_SDPA_MP", False)
+
+
+def _dit_sdpa_gen_on():
+    return _DIT_SDPA_GEN if _DIT_SDPA_GEN is not None else is_wormhole()
+
+
+def _dit_sdpa_mp_on():
+    return _DIT_SDPA_MP if _DIT_SDPA_MP is not None else is_wormhole()
+
+
+def _dit_swiglu_on():
+    return _DIT_SWIGLU if _DIT_SWIGLU is not None else is_wormhole()
 # The DiT's stacked SDPA masks as one program (`tt_bio.dit_pair_bias`): projection, head-first layout, scale, mask
 # add and padding in a single pass over z, the packer doing the re-tiling the permute did. WH @1000, 685 tokens:
 # 24.6 -> 4.0 ms a call, closer to a float64 reference than the ttnn chain (rel err 0.0024 vs 0.0042, no element
@@ -2854,7 +2872,7 @@ class RFD3AtomBlock(Module):
         self.t_fc12 = (self.torch_to_tt(
             t + "linear_2.weight", dtype=dt,
             transform=lambda w2: torch.cat([w2.t(), self.weights[t + "linear_1.weight"].t()], dim=1),
-        ) if _DIT_SWIGLU and dt == ttnn.bfloat16 else None)
+        ) if _dit_swiglu_on() and dt == ttnn.bfloat16 else None)
         self.t_fc3 = self.torch_to_tt(t + "linear_3.weight", dtype=dt)
         self.t_out_w = self.torch_to_tt(t + "linear_output_project.0.weight", dtype=dt)
         self.t_out_b = self.torch_to_tt(t + "linear_output_project.0.bias", dtype=dt)
@@ -3332,7 +3350,7 @@ class RFD3AtomBlock(Module):
             pair_bias = ttnn.permute(pair_bias, (0, 3, 1, 2))
             mask = _sdpa_dense_mask(pair_bias, additive_mask, self.head_dim, n_key)
             ttnn.deallocate(pair_bias)
-        if _DIT_SDPA_GEN and dt == ttnn.bfloat16:
+        if _dit_sdpa_gen_on() and dt == ttnn.bfloat16:
             div = [c for c in range(32, n_key + 1, 32) if n_key % c == 0]
             q_chunk = min(div, key=lambda c: abs(c - 64))
             k_chunk = max(c for c in div if c <= 352)
@@ -3345,7 +3363,7 @@ class RFD3AtomBlock(Module):
                      mask, o, q_chunk, k_chunk, (g.x, g.y),
                      (ckc.math_fidelity, ckc.math_approx_mode, ckc.fp32_dest_acc_en, False),
                      self.head_dim**-0.5, merged_out=True, boxes=bs[1] if bs is not None else None,
-                     kv_resident=True, mask_preload=_DIT_SDPA_MP)
+                     kv_resident=True, mask_preload=_dit_sdpa_mp_on())
             ttnn.deallocate(mask)
             DIT_SDPA_GEN_CALLS[0] += 1
         else:
