@@ -1917,10 +1917,10 @@ class MSAPairWeightedAveraging(Module):
             {f"{k}.{t}": sd[f"{v}.{t}"] for k, v in names.items() for t in ("weight", "bias")
              if f"{v}.{t}" in sd}), compute_kernel_config)
 
-    def __call__(self, m, pair):
+    def __call__(self, m, pair, attn_mask=None):
         """Returns `m + update`."""
         mt = ttnn.permute(m, (0, 2, 1, 3))
-        o = self.pwa(mt, pair)
+        o = self.pwa(mt, pair, attn_mask=attn_mask)
         ttnn.deallocate(mt)
         u = ttnn.permute(o, (0, 2, 1, 3))
         ttnn.deallocate(o)
@@ -1965,19 +1965,19 @@ class MSAEncoderBlock(Module):
         ffn.add_into(x)
         return x
 
-    def __call__(self, m, pair, recip_nvalid, mf=None):
+    def __call__(self, m, pair, recip_nvalid, mf=None, pair_mask=None, attn_mask=None):
         # `pair` is the encoder's own tensor (block 0 gets MSAEncoder.forward's upload), so every
         # residual adds in place. A fresh sum is a third pair tensor beside the MSA: 3abq at 1536
         # with its MSA was refused the pair-transition sum, 1193803776 B against a 64.7 MiB/bank
         # largest block.
         self.opm(m, pair, recip_nvalid, mf)
         if not self.is_final:
-            m = self.mpwa(m, pair)  # residual included
+            m = self.mpwa(m, pair, attn_mask=attn_mask)  # residual included
             m = self._residual("msa_transition", m)
         # The trunk's form: a row-blocked update goes into the pair's rows, never a second pair beside it
         # (1664 tokens with a 16,384-row MSA was refused that update on Wormhole, 118 MiB a bank with 177 free).
-        pair = self.tri_out(pair, None, add_to_input=True)
-        pair = self.tri_in(pair, None, add_to_input=True)
+        pair = self.tri_out(pair, pair_mask, add_to_input=True)
+        pair = self.tri_in(pair, pair_mask, add_to_input=True)
         return m, self._residual("pair_transition", pair)
 
 
@@ -1998,7 +1998,7 @@ class MSAEncoderModel(Module):
             for i in range(n_layers)
         ]
 
-    def __call__(self, x_pair, x_inputs, m_feat, recip_nvalid, mf=None):
+    def __call__(self, x_pair, x_inputs, m_feat, recip_nvalid, mf=None, pair_mask=None, attn_mask=None):
         ck = self.compute_kernel_config
         lin = self._lin
         m = ttnn.add(lin(m_feat, self.embed_w), ttnn.unsqueeze(lin(x_inputs, self.project_w), 2))
@@ -2006,7 +2006,7 @@ class MSAEncoderModel(Module):
         ttnn.deallocate(m_feat)
         pair = x_pair
         for block in self.blocks:
-            m, pair = block(m, pair, recip_nvalid, mf)
+            m, pair = block(m, pair, recip_nvalid, mf, pair_mask=pair_mask, attn_mask=attn_mask)
         return pair
 
 
@@ -2020,18 +2020,44 @@ class MSAEncoder(TorchWrapper):
     def _create_module(self, weights: WeightScope) -> MSAEncoderModel:
         return MSAEncoderModel(self.n_layers, self.n_heads_msa, self.msa_head_width, weights, self.compute_kernel_config)
 
-    def forward(self, x_pair, x_inputs, msa_oh, has_deletion, deletion_value, msa_mask, to_host=True):
+    def forward(self, x_pair, x_inputs, msa_oh, has_deletion, deletion_value, msa_mask, to_host=True, pad_to=None):
         """`to_host=False` returns the device pair, for a caller that keeps the injection on the chip."""
+        L = int(x_inputs.shape[1])
+        Lp = int(x_pair.shape[1]) if isinstance(x_pair, ttnn.Tensor) else (int(pad_to) if pad_to is not None else L)
+        pad = Lp - L
         m_feat = torch.cat([msa_oh, has_deletion.unsqueeze(-1), deletion_value.unsqueeze(-1)], dim=-1)  # [B,L,M,35]
         mask_f = msa_mask.float()
-        n_valid = (mask_f @ mask_f.transpose(-1, -2)).clamp(min=1.0).unsqueeze(-1)  # [B,L,L,1]
+        all_valid = bool(mask_f.all())
+        if pad > 0:
+            x_inputs = F.pad(x_inputs, (0, 0, 0, pad))
+            m_feat = F.pad(m_feat, (0, 0, 0, 0, 0, pad))
+            mask_f = F.pad(mask_f, (0, 0, 0, pad))
+            if not isinstance(x_pair, ttnn.Tensor) and x_pair.shape[1] == L:
+                x_pair = F.pad(x_pair, (0, 0, 0, pad, 0, pad))
+        n_valid = (mask_f @ mask_f.transpose(-1, -2)).clamp(min=1.0).unsqueeze(-1)  # [B,Lp,Lp,1]
         ft = self._from_torch
         # An all-ones mask (no column masking) multiplies by one: skip it.
-        mf = None if bool(mask_f.all()) else ft(mask_f.unsqueeze(-1))
+        mf = None if all_valid else ft(mask_f.unsqueeze(-1))
+        pair_mask = attn_mask = None
+        if pad > 0:
+            pm = torch.zeros(1, Lp, Lp)
+            pm[:, :L, :L] = 1.0
+            pair_mask = ft(pm)
+            am = torch.zeros(1, 1, 1, Lp)
+            am[:, :, :, L:] = -1e9
+            attn_mask = ft(am)
         # A device x_pair (ESMFold2's z_init built on the device) is copied: the blocks update the pair in place.
         xp = ttnn.clone(x_pair) if isinstance(x_pair, ttnn.Tensor) else ft(x_pair)
-        out = self.module(xp, ft(x_inputs), ft(m_feat.float()), ft((1.0 / n_valid).float()), mf)
-        return self._to_torch(out) if to_host else out
+        out = self.module(xp, ft(x_inputs), ft(m_feat.float()), ft((1.0 / n_valid).float()), mf,
+                          pair_mask=pair_mask, attn_mask=attn_mask)
+        if pair_mask is not None:
+            ttnn.deallocate(pair_mask)
+        if attn_mask is not None:
+            ttnn.deallocate(attn_mask)
+        if to_host:
+            res = self._to_torch(out)
+            return res[:, :L, :L] if pad > 0 else res
+        return out
 
 
 # ===========================================================================

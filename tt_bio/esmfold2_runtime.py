@@ -1089,8 +1089,6 @@ def _install_resident_trunk_loop(model):
         msa_loops = None
         if self.msa_encoder is not None and _msa_kwargs is not None:
             msa_loops = _msa_per_loop(_msa_kwargs, total_steps, max_depth, col_rate)
-            if isinstance(z_init, _DevPair):  # the MSA encoder reads the pair at its own length
-                z_init.t = _unpad(z_init.t, z_init.seq_len)
 
         def msa_inject(msa_kw):
             # reference passes x_pair (the current pair state) separately from _msa_kwargs
@@ -1186,10 +1184,12 @@ def _install_resident_trunk_loop(model):
             x_pair = z_init.t if isinstance(z_init, _DevPair) else z_init
             out = self.msa_encoder(x_pair=x_pair, to_host=False, **msa_kw)
             dram_peak("esmfold2/msa-encoder")
-            if pad:
+            if pad and int(out.shape[1]) != Lp + pad:
                 src = out
                 out = ttnn.pad(src, [(0, 0), (0, pad), (0, pad), (0, 0)], value=0.0)
                 ttnn.deallocate(src)
+            elif pad:
+                out = ttnn.multiply_(out, real4)
             return out
 
         def inject_dev(step):
