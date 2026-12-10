@@ -170,9 +170,19 @@ def _af2ig(tmp_path, model):
     return _chains_in(tmp_path / f"{p.stem}.cif")
 
 
+class _BioEmu2Stub:
+    """Minimal BioEmu-2 device stub returning zero coordinates of the featurized atom count."""
+
+    def sample(self, feats, num_samples=1, **_kw):
+        n_atoms = int(feats["atom_to_token_idx"].shape[0])
+        return np.zeros((num_samples, n_atoms, 3), dtype=np.float32)
+
+
 def _probe(model, tmp_path, monkeypatch):
     if model == "af2ig":
         return _af2ig(tmp_path, model)
+    if model == "bioemu2":
+        return _fold(tmp_path, model, _BioEmu2Stub())
     if model == "boltz2":
         return _boltz2(tmp_path)
     if model in ("esmfold2", "esmfold2-fast"):

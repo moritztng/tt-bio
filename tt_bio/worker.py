@@ -1434,6 +1434,7 @@ class _WorkerState:
                 num_timesteps=int(cfg.get("sampling_steps") or 200))
         elif model_id == "bioemu2":
             from tt_bio.bioemu2.model import BioEmu2Device
+            from tt_bio.tenstorrent import cleanup, get_device, trace_region_bytes, trace_region_size
 
             if trace_region_size() < trace_region_bytes("diffusion"):
                 cleanup()

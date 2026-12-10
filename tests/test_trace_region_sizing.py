@@ -36,6 +36,7 @@ CAPTURE_SITES = {
     "tt_bio/diffdock/capture.py": "diffdock",
     "tt_bio/train/spmd_trace.py": "rfd4_spmd",
     "tt_bio/cellgemma/model.py": "cellgemma",
+    "tt_bio/bioemu2/model.py": "diffusion",
 }
 
 

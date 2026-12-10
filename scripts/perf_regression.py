@@ -453,6 +453,8 @@ SPECS_EXEMPT: dict[str, str] = {
                  "fold wall-time",
     "opendde-v2": "non-public checkpoint (Aureka Research); public gate trees do not carry its "
                   "weights (TT_BIO_OPENDDE_V2 is unset on shared gate hosts)",
+    "bioemu2": "not yet seeded -- TODO: measure and add a SPECS entry once the bioemu2 release "
+               "gate baseline is recorded",
 }
 
 

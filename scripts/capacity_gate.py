@@ -207,6 +207,8 @@ EXEMPT = {
                 "polymer sequence fixture is not a valid input for it at any bar. Its cap is "
                 "atom-denominated as well (TARGET_ATOMS, 14786 atoms on a Wormhole Galaxy chip), "
                 "which a token bar cannot express. Needs an atom-denominated cell of its own.",
+    "bioemu2":  "not yet seeded on p150a/p300c -- TODO: record capacity baseline after initial "
+                "bioemu2 release cut",
     "rfd3":     "design, not a fold: sized on DESIGN_TOTAL (motif plus designed) from a contig "
                 "spec, so the 1536-token fixture here is not a valid input. Its wall is "
                 "fragmentation rather than capacity and wants its own cell.",
