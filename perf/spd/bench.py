@@ -61,7 +61,7 @@ ap.add_argument("--out", required=True, type=Path)
 ap.add_argument("--chip", required=True, type=int, help="UMD index handed to TT_VISIBLE_DEVICES")
 ap.add_argument("--model", default="protenix-v2",
                 choices=("protenix-v2", "protenix-v1", "opendde", "opendde-abag", "openfold3", "openbind", "boltz2", "rf3", "bindcraft2", "af2ig",
-                         "esmfold2", "esmfold2-fast"))
+                         "esmfold2", "esmfold2-fast", "mol1"))
 ap.add_argument("--arm", default="exact")
 ap.add_argument("--inputs", default="c730")
 ap.add_argument("--warm", type=int, default=3)
@@ -168,7 +168,7 @@ PV2 = a.model == "protenix-v2"
 # `L=+lever` edits the model's own mode set (tenstorrent.model_levers), which every model reads from TT_BIO_LEVERS.
 RELATIVE = LEVER_SPEC is not None and LEVER_SPEC[:1] in ("+", "-")
 if LEVER_SPEC is not None and (RELATIVE and PV2 or a.model in ("openfold3", "openbind", "rf3", "opendde", "opendde-abag", "boltz2", "esmfold2",
-                                           "esmfold2-fast")):
+                                           "esmfold2-fast", "mol1")):
     # OpenFold3, OpenBind-0, RF3, OpenDDE and Boltz-2 build under `tenstorrent.model_levers()`, ESMFold2 folds under
     # `lever_scope`; all read the set from TT_BIO_LEVERS.
     ARM_ENV["TT_BIO_LEVERS"] = LEVER_SPEC

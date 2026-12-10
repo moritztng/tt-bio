@@ -443,8 +443,9 @@ SIZE_LEVERS_MIN_TOKENS = 512
 
 def size_levers(state_dict):
     """The levers a checkpoint's normal mode adds from `SIZE_LEVERS_MIN_TOKENS` padded tokens: `MOL1_BH_512` for Mol-1
-    on Blackhole in either mode, else none. None under a harness set (TT_BIO_LEVERS) that names the whole set;
-    one that edits the mode's set (`+lever`) keeps them."""
+    on Blackhole in either mode, else none. Wormhole keeps `MOL1_BH_512` in `MOL1_WH_FAST` (--fast only) so normal mode
+    preserves full bf16/fp32 trunk precision. None under a harness set (TT_BIO_LEVERS) that names the whole set; one
+    that edits the mode's set (`+lever`) keeps them."""
     if os.environ.get("TT_BIO_LEVERS", "").lstrip()[:1] not in ("", "+", "-") or _T.is_wormhole():
         return frozenset()
     widths = Trunk._pair_widths(state_dict)
@@ -474,14 +475,22 @@ def _under_size_levers(method):
 # all-atom lDDT 0.996 vs 0.965. T2 (trimul_t2, t2w) is not graded on Wormhole at 320/448 and stays out.
 # T1's DRAM-share cap (was trimul_t1_3g) keeps c_z 448 on T1 at 1024 tokens (2.63 GiB of outputs) instead
 # of the chunk-32 channel loop, and changes nothing below ~900 tokens. Its A/B: state/mol1/evidence/wh1024-host.
-MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG
+MOL1_WH_T1_EXTRA = frozenset({"pair_x8t", "trimul_t1split", "trimul_t1_lnpass", "inproj_split"})
+MOL1_WH_T2_FAST = frozenset({"trimul_t2", "trimul_t2w", "trimul_t2_psig", "atom_mm16"})
+MOL1_WH_TA = frozenset({"triatt_pack_grid", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "apb_cat", "pwa_heads"})
+MOL1_WH_DIT = frozenset({"dit_shoist", "adaln32", "adaln_mod", "atom_adaln32", "atom_frame", "atom_kvcat",
+                         "atom_l1", "atom_ws", "dit_gres", "dit_kv_res",
+                         "dit_mask_chain", "dit_mask_mcast", "dit_qbox", "dit_qkvf", "dit_mmgate",
+                         "dit_adaln_m5", "dit_rec_k", "dit_kc", "edm_device", "pz_rows_dev", "apb_qkvg"})
+MOL1_WH = MOL1_T1 | DIT_MM_WH | TRIATT_Q10_WH | X8_WH | BRES_NORMAL | T1_PSIG | MOL1_WH_T1_EXTRA | MOL1_WH_TA | MOL1_WH_DIT
 # Mol-1 --fast: its tuned normal set plus the levers that pay at Mol-1 widths on that chip. Wormhole takes the bfp8
-# weights Blackhole normal takes from 512 tokens, plus trimul_gin_w8 and opm_b8cfg; Blackhole takes the shared
-# FAST_LEVERS, which cost Wormhole +12.5 s on 9DBP. Of the bfp8 pair stack Protenix-v2 grades into its --fast sets,
-# triangle attention cost Mol-1 0.04-0.05 ipTM on both chips and flipped 9W8A seed 103 off its interface on Wormhole,
-# and ws_ln, trimul_sig6 and dit_mod16 bought nothing on Wormhole, so Mol-1 takes none of it.
-# Times and the accuracy grade: state/mol1/evidence/fast/ROOT.md.
-MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST
+# weights Blackhole normal takes from 512 tokens, plus trimul_gin_w8, opm_b8cfg, and MOL1_WH_T2_FAST (trimul_t2/t2w/
+# t2_psig + atom_mm16, which pass the 44-fold --fast gate while staying out of normal mode to keep irmsd/lrmsd CI
+# clean); Blackhole takes the shared FAST_LEVERS, which cost Wormhole +12.5 s on 9DBP. Of the bfp8 pair stack
+# Protenix-v2 grades into its --fast sets, triangle attention cost Mol-1 0.04-0.05 ipTM on both chips and flipped 9W8A
+# seed 103 off its interface on Wormhole, and ws_ln, trimul_sig6 and dit_mod16 bought nothing on Wormhole, so Mol-1
+# takes none of it. Times and the accuracy grade: state/mol1/evidence/fast/ROOT.md and state/pvd-wh-mol1.md.
+MOL1_WH_FAST = MOL1_BH_512 | GIN_W8_FAST | OPM_B8CFG_FAST | MOL1_WH_T2_FAST
 MOL1_BH_FAST = FAST_LEVERS
 from .eltwise_fusion import scale_add, norm_residual, gated_add
 
