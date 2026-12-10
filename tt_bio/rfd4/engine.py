@@ -265,7 +265,10 @@ class DesignEngine:
                inverse_folding_method: str = "resampled_forward_marginal",
                transforms: "Sequence[Callable]" = (), guidance=None,
                save_trajectory_every: int = 0,
-               cond_values: dict | None = None) -> DesignOutput:
+               cond_values: dict | None = None,
+               guidance_w: float = 1.0,
+               cfg_weights: dict[str, float] | None = None,
+               ablate_channels: Sequence[str] | None = None) -> DesignOutput:
         """`first` is the design index of row 0: designs `first .. first + num_designs - 1` of a
         larger run come out exactly as they would in it, which is how a run splits across cards.
 
@@ -302,10 +305,29 @@ class DesignEngine:
             batch = _network.merge_cond_values(batch, cond_values, self.conditioning)
         n_tokens = batch["padding_mask"].shape[1]
         spec = self.spec
+        cfg_spec = _sampler.CFGSpec.from_args(
+            guidance_w=guidance_w, cfg_weights=cfg_weights, ablate_channels=ablate_channels
+        )
+        if cfg_spec.guidance_w != spec.guidance_w:
+            spec = replace(spec, guidance_w=cfg_spec.guidance_w)
         if nsteps != spec.nsteps:
             # Fewer steps is a different (worse) recipe, not a faster one; say which ran.
             logger.info("rfd4: %d steps instead of the recipe's %d", nsteps, spec.nsteps)
             spec = replace(spec, nsteps=nsteps)
+        cfg_channel_names = tuple(dict.fromkeys(
+            (self.conditioning.names if self.conditioning is not None else ())
+            + tuple(getattr(self.glue, "custom_channel_names", ()))
+        ))
+        if not cfg_spec.is_default:
+            _sampler.check_guidance_w(spec, cfg_capable=bool(cfg_channel_names))
+            if not cfg_channel_names:
+                raise ValueError(
+                    "CFG (guidance_w != 1.0, cfg_weights, or ablate_channels) requires a conditioned "
+                    "checkpoint (--checkpoint with --cond-spec / conditioning)."
+                )
+            n_branches = len(cfg_spec.resolve_branches(cfg_channel_names)[0])
+        else:
+            n_branches = 1
 
         start = _sampler.resolve_partial_start(
             spec, partial_t_backbone=partial_t_backbone, partial_t_latent=partial_t_latent,
@@ -314,16 +336,18 @@ class DesignEngine:
             inverse_folding=inverse_folding, inverse_folding_method=inverse_folding_method)
         x_1 = self.clean_sample(batch, num_designs=num_designs, seed=seed) if start.is_partial else None
 
+        cap = auto_width(n_tokens) if self.max_parallel_samples == "auto" else self.max_parallel_samples
+        design_cap = max(1, cap // n_branches) if cap is not None else None
         network = _network.FlowNetwork(self.glue, _CardTrunk(self.trunk, self._device, self.pair), batch,
                                        plan=_sampler.step_plan(spec, start),
-                                       conditioning=self.conditioning)
+                                       conditioning=self.conditioning,
+                                       cfg=cfg_spec, max_branch_batch=cap)
         args = dict(n_designs=num_designs, n_tokens=n_tokens, seed=seed, rng_mode=rng, first=first,
                     emit_masks=compute_flow_emit_masks(batch), groups=_groups(batch),
                     coord_cond_mask=batch.get("coord_cond_mask"), start=start, x_1=x_1,
                     guidance=guidance, save_trajectory_every=save_trajectory_every)
         out = None
-        cap = auto_width(n_tokens) if self.max_parallel_samples == "auto" else self.max_parallel_samples
-        width = resolve_sample_chunk_width(num_designs, cap)
+        width = resolve_sample_chunk_width(num_designs, design_cap)
         if rng == "per_design" and guidance is None and width < num_designs:
             # The chunks ChunkedNetwork would run one after another, run as interleaved lanes:
             # same designs, but the host prepares one chunk while the card runs another.
@@ -344,7 +368,7 @@ class DesignEngine:
             network.device_heads = self._card_heads() if self.heads_on_card else None
             if rng == "upstream":
                 torch.manual_seed(seed)
-            chunked = _sampler.ChunkedNetwork(network, spec, max_parallel_samples=cap)
+            chunked = _sampler.ChunkedNetwork(network, spec, max_parallel_samples=design_cap)
             out = _sampler.generate(spec, chunked, **args)
             #: The sample width the trajectory finished at: `max_parallel_samples`, or less where DRAM
             #: refused a chunk and the chunker halved it. A throughput number quotes this, not the cap.
