@@ -1234,6 +1234,15 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     from tt_bio.openfold3_weights import _sub
 
     dev = model.device
+    # ttnn 0.68.0 keys its program cache on a 64-bit shape hash with no equality check
+    # (tt-metal #45821), so a program compiled for one shape can be handed to a different one.
+    # Protenix and OpenDDE start each fold on a cache filled only by inputs of the same shape
+    # signature (`program_cache_for`); without it here, a second complex of a different size in
+    # the same process can fold on the first one's programs and come out with garbage geometry.
+    # Warm repeats of one input keep their programs.
+    from tt_bio.tenstorrent import input_shapes, program_cache_for
+    program_cache_for(
+        (input_shapes(host.features), int(diffusion_samples), int(sampling_steps)), dev)
     if getattr(model, "input_atom_transformer", None) is None:
         model.input_atom_transformer = input_atom_transformer(model.ckc, model.sd)
     ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,

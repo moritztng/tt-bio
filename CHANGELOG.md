@@ -16,6 +16,12 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   (`--checkpoint` + `--cond-spec`).
 
 ### Fixed
+- **OpenFold3 / OpenBind folded a second, differently sized input on the first one's programs.**
+  ttnn 0.68.0's program cache hash can collide on nearby shapes (tt-metal #45821), so in a process
+  that folds several inputs the second fold could reuse a program compiled for the first, and came
+  out with wrong geometry while the same input folded alone was correct. `openfold3_device_fold` now calls
+  `program_cache_for` as Protenix-v2 and OpenDDE already do, so the cache is cleared when the input
+  shape signature (or the sample or step count) changes and warm repeats of one input stay warm.
 - **Multi-card `tt-bio affinity` reruns into the same `--out_dir` (#41).** `_affinity_across_cards`
   now removes existing `processed/card*` directories before replacing them (avoiding
   `OSError: [Errno 39] Directory not empty`), clears stale `.card*` scratch directories before
