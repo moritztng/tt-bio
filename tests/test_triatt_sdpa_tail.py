@@ -58,4 +58,5 @@ def test_lever_registered_and_on_only_in_bh_s16():
     assert "triatt_sdpa_tail" not in TT.NORMAL_LEVERS
     assert "triatt_sdpa_tail" not in TT.FAST_LEVERS
     assert "triatt_sdpa_tail" in opendde.BH_S16 <= opendde.BH_NORMAL_LEVERS
-    assert "triatt_sdpa_tail" not in opendde.WH_FAST_LEVERS
+    assert "triatt_sdpa_tail" in opendde.WH_PVD_N <= opendde.NORMAL_LEVERS
+    assert "triatt_sdpa_tail" in opendde.WH_PVD_F <= opendde.WH_FAST_LEVERS
