@@ -326,10 +326,17 @@ tt-bio design binder.yaml --model rfd4 \
   checkpoint.
 - `--cond-values PATH_OR_JSON` supplies the conditioning values as a `.npz` or `.json` file or an
   inline JSON object mapping channel names to values.
+- `--guidance-w FLOAT` sets the classifier-free guidance scale for conditioned checkpoints (`1.0`
+  is off, `0.0` is unconditional).
+- `--cfg-weights JSON_OR_PATH` sets per-channel CFG weights as inline JSON or a `.json` file,
+  e.g. `'{"res_renal_clearance": 2.0, "global_energetics": 1.5}'`.
+- `--ablate-channels CH1,CH2` turns off (ablates) the named comma-separated conditioning channels
+  during inference.
 
-From Python, pass `checkpoint=`, `conditioning=`, `cond_values=`, and `use_ema=False` to
-`rfd4.design(...)`. Custom checkpoints are not shipped to fleet workers, so `--checkpoint`,
-`--cond-spec`, and `--cond-values` are refused with `--controller`.
+From Python, pass `checkpoint=`, `conditioning=`, `cond_values=`, `use_ema=False`, `guidance_w=`,
+`cfg_weights=`, and `ablate_channels=` to `rfd4.design(...)`. Custom checkpoints are not shipped to
+fleet workers, so `--checkpoint`, `--cond-spec`, `--cond-values`, `--guidance-w`, `--cfg-weights`,
+and `--ablate-channels` are refused with `--controller`.
 
 ## Checkpoint
 

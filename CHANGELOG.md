@@ -5,6 +5,13 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+### Added
+- **RFD4 classifier-free guidance (CFG) and channel ablation.** `tt-bio design --model rfd4` now
+  supports `--guidance-w` (global CFG scale; `1.0` off, `0.0` unconditional), `--cfg-weights`
+  (per-channel CFG weights as inline JSON or a `.json` file), and `--ablate-channels`
+  (comma-separated conditioning channels to disable during inference) for conditioned checkpoints
+  (`--checkpoint` + `--cond-spec`).
+
 ### Fixed
 - **Multi-card `tt-bio affinity` reruns into the same `--out_dir` (#41).** `_affinity_across_cards`
   now removes existing `processed/card*` directories before replacing them (avoiding
