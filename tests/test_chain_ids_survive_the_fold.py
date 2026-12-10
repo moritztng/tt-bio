@@ -176,7 +176,7 @@ class _BioEmu2Stub:
     """Minimal BioEmu-2 device stub returning zero coordinates of the featurized atom count."""
 
     def sample(self, feats, num_samples=1, **_kw):
-        n_atoms = int(feats["atom_to_token_idx"].shape[0])
+        n_atoms = int(feats["atom_pad_mask"].shape[1])
         return np.zeros((num_samples, n_atoms, 3), dtype=np.float32)
 
 
