@@ -51,8 +51,10 @@ def _expected(model):
 
 def _input(tmp_path, model):
     p = tmp_path / "ids.yaml"
-    p.write_text("version: 1\nsequences:\n"
-                 + "".join(CHAINS[c][0] for c in _expected(model)))
+    body = "".join(CHAINS[c][0] for c in _expected(model))
+    if model == "bioemu2":
+        body = body.replace("ccd: ATP", 'smiles: "CCO"')
+    p.write_text("version: 1\nsequences:\n" + body)
     return p
 
 
