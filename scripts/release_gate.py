@@ -723,6 +723,10 @@ SIZE_LADDER_EXEMPT = {
     "opendde-v2":    "Non-public checkpoint (Aureka Research); public gate trees do not carry "
                      "its weights (TT_BIO_OPENDDE_V2 is unset on shared gate hosts), matching "
                      "its exemption in perf_regression.py, ux_regression.py, and capacity_gate.py.",
+    "bioemu2":       "Equilibrium-ensemble conformational sampler merged without a recorded "
+                     "p150a/tt-galaxy-wh-l size-ladder baseline; exempted until the initial "
+                     "size-ladder sweep is recorded, matching capacity_gate.py and "
+                     "perf_regression.py.",
 }
 # A model ON the ladder (SIZE_LADDER_MODELS, not SIZE_LADDER_EXEMPT) can still ship with no
 # recorded rungs on a given card because the hardware to record them was unavailable, not
