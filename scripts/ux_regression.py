@@ -121,6 +121,9 @@ FOLD_DATA = {"opendde-abag": ABAG_DATA,
 # AF2-IG samples nothing (tt_bio/main.py: "no diffusion, no seed"): its live view runs
 # prep -> trunk -> saving, so a missing diffusion stage is its correct stream.
 NO_DIFFUSION = {"af2ig"}
+# BioEmu-2 is a conformational ensemble sampler with no confidence head, so its
+# results.json row carries n_tokens/samples without plddt/ptm/iptm/confidence_score.
+NO_CONFIDENCE = {"bioemu2"}
 # Every embed choice, across both subcommands: `tt-bio embed` for esmc-*, `tt-bio
 # saprot` for saprot-* (SaProt has its own CLI entry, not the esmc embed command).
 # Both write the same npz + manifest.json shape, so the parse/manifest checks are
@@ -463,7 +466,7 @@ def _check_npz(npz: Path, seq: str) -> list[str]:
     return []
 
 
-def _check_results_json(path: Path) -> list[str]:
+def _check_results_json(path: Path, *, require_confidence: bool = True) -> list[str]:
     try:
         rows = json.loads(path.read_text())
     except Exception as e:
@@ -478,15 +481,16 @@ def _check_results_json(path: Path) -> list[str]:
     missing = [k for k in ("id", "status") if k not in r]
     if missing:
         return [f"results.json ok row missing keys {missing}: {r}"]
-    # Every fold surface writes a per-structure confidence metric the UI/CLI
-    # summary reads — its absence is a real shape regression. boltz2 writes
-    # complex_plddt / confidence_score; protenix-v2 / esmfold2 write plddt; all
-    # write iptm/ptm. Accept any one — the point is a confidence number exists.
-    confidence_keys = ("plddt", "complex_plddt", "complex_iplddt", "iptm",
-                        "ptm", "confidence_score")
-    if not any(k in r for k in confidence_keys):
-        return [f"results.json ok row has no confidence metric (none of "
-                f"{confidence_keys} present): {sorted(r)}"]
+    if require_confidence:
+        # Every fold surface with a confidence head writes a per-structure metric the
+        # UI/CLI summary reads — its absence is a real shape regression. boltz2 writes
+        # complex_plddt / confidence_score; protenix-v2 / esmfold2 write plddt; all
+        # write iptm/ptm. Accept any one — the point is a confidence number exists.
+        confidence_keys = ("plddt", "complex_plddt", "complex_iplddt", "iptm",
+                            "ptm", "confidence_score")
+        if not any(k in r for k in confidence_keys):
+            return [f"results.json ok row has no confidence metric (none of "
+                    f"{confidence_keys} present): {sorted(r)}"]
     return []
 
 
@@ -744,7 +748,9 @@ def run_fold(model: str, base: Path) -> dict:
             row["error"] = "parse: " + "; ".join(parse_problems)
 
     # Leg 3: results.json shape
-    res_problems = _check_results_json(results_path) if results_path.exists() else [
+    res_problems = _check_results_json(
+        results_path, require_confidence=model not in NO_CONFIDENCE
+    ) if results_path.exists() else [
         f"predict wrote no results.json at {results_path}"]
 
     row["progress"] = not prog_problems

@@ -2382,9 +2382,6 @@ class _WorkerState:
         recycling_steps = int(cfg.get("recycling_steps") if cfg.get("recycling_steps") is not None else 3)
         seed = int(cfg.get("seed") if cfg.get("seed") is not None else 42)
 
-        def _prog(stage, cur, total):
-            report_progress(f"{stage} {cur}/{total}")
-
         coords = self.model.sample(
             sys_feats.feats,
             num_samples=num_samples,
@@ -2392,7 +2389,7 @@ class _WorkerState:
             step_scale=1.0,
             num_recycles=recycling_steps,
             seed=seed,
-            progress_fn=_prog,
+            progress_fn=report_progress,
         )
 
         struct_dir = Path(cfg["struct_dir"])
