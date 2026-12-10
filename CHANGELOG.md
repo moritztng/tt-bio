@@ -58,6 +58,10 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
   CA-lDDT +0.0021, docking 31/44 to 32/44) and ESMFold2-Fast top-pose median 1.07 A (1.53 A between seeds,
   DockQ +0.0020, CA-lDDT -0.0009, docking 24/44 to 24/44). Wormhole `--fast` folds can differ from previous
   releases for the same seed; Wormhole normal mode and Blackhole are unchanged.
+
+## [0.57.0] - 2026-12-10
+
+### Changed
 - **Protenix-v2 is faster on Wormhole in normal mode.** Five diffusion-transformer and EDM levers
   (`dit_mmgate`, `dit_adaln_m5`, `dit_rec_k`, `dit_kc`, `edm_device`) are enabled by default on Wormhole
   in normal mode (`WH_V2_NORMAL`). On one Wormhole Galaxy chip at 1000 MHz, a 512-residue fold drops from
