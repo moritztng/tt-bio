@@ -177,7 +177,7 @@ class _BioEmu2Stub:
 
     def sample(self, feats, num_samples=1, **_kw):
         n_atoms = int(feats["atom_pad_mask"].shape[1])
-        return np.zeros((num_samples, n_atoms, 3), dtype=np.float32)
+        return torch.zeros((num_samples, n_atoms, 3), dtype=torch.float32)
 
 
 def _probe(model, tmp_path, monkeypatch):
