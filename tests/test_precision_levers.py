@@ -220,7 +220,7 @@ def test_boltz2_mode_sets_name_only_known_levers():
         "trimul_t1", "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "pwa_heads"}
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL == {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1",
                                                     "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8",
-                                                    "pair_x8t"}
+                                                    "pair_x8t", "triatt_k1", "triatt_ln"}
     assert B.BH_LEVERS_FAST - B.LEVERS_FAST == {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4", "triatt_ln", "triatt_ln_b8",
                                                 "triatt_ln_b8g", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at",
                                                 "atom_l1", "dit_chunk", "dit_fc123g", "dit_hifi2", "dit_mask8", "dit_shard",
