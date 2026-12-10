@@ -712,6 +712,7 @@ void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_
     cb_wait_front(in1_cb, rows);
     cb_wait_front(gate_cb, num_tiles);
     cb_reserve_back(out_cb, num_tiles);
+    reconfig_data_format(in0_cb, in1_cb);
 
     for (uint32_t i = 0; i < rows; i += G) {
         tile_regs_acquire();
@@ -719,10 +720,12 @@ void mul_block_bcast_cols_gated(uint32_t in0_cb, uint32_t in1_cb, uint32_t gate_
         for (uint32_t j = 0; j < G; ++j) {
             mul_tiles_bcast_cols(in0_cb, in1_cb, i + j, i + j, j);
         }
+        reconfig_data_format_srca(in0_cb, gate_cb);
         copy_tile_to_dst_init_short(gate_cb);
         for (uint32_t j = 0; j < G; ++j) {
             copy_tile(gate_cb, i + j, G + j);
         }
+        reconfig_data_format_srca(gate_cb, in0_cb);
 #ifdef GATE_PACK_THREAD
         tile_regs_commit();
         PACK(TTI_SEMWAIT(

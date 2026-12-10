@@ -149,17 +149,22 @@ void kernel_main() {
 
 #if !(TAIL_ABL & 1)
         if constexpr (!uniform_dataformat) {
-            reconfig_data_format(cb_wo, cb_y_all);
             pack_reconfig_data_format(cb_z_out);
         }
         for (uint32_t m0 = 0; m0 < valid_q_tiles; m0 += sb) {
             tile_regs_acquire();
 #ifdef BF16_DST_WO
+            if constexpr (!uniform_dataformat) {
+                reconfig_data_format(cb_wo, cb_y_all);
+            }
             mm_block_init_short(cb_y_all, cb_wo, 0, 1, sb, 1);
             for (uint32_t k = 0; k < NQH; ++k) {
                 matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, sb, 1);
             }
 #if !(TAIL_ABL & 32)
+            if constexpr (!uniform_dataformat) {
+                reconfig_data_format(cb_z_in, cb_zero);
+            }
             add_tiles_init(cb_zero, cb_z_in, true);
             for (uint32_t i = 0; i < sb; ++i) {
                 add_tiles(cb_zero, cb_z_in, 0, m0 + i, i);
@@ -167,11 +172,17 @@ void kernel_main() {
 #endif
 #else
 #if !(TAIL_ABL & 32)
+            if constexpr (!uniform_dataformat) {
+                reconfig_data_format_srca(cb_z_in);
+            }
             copy_tile_to_dst_init_short(cb_z_in);
             for (uint32_t i = 0; i < sb; ++i) {
                 copy_tile(cb_z_in, m0 + i, i);
             }
 #endif
+            if constexpr (!uniform_dataformat) {
+                reconfig_data_format(cb_wo, cb_y_all);
+            }
             mm_block_init_short(cb_y_all, cb_wo, 0, 1, sb, 1);
             for (uint32_t k = 0; k < NQH; ++k) {
                 matmul_block(cb_y_all, cb_wo, k * Sq_chunk_t + m0, k, 0, 0, 1, sb, 1);

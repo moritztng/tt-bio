@@ -78,6 +78,8 @@ void kernel_main() {
     const uint32_t STAGE = R * Sq_chunk_t * get_tile_size(cb_t_scratch);
 
     const uint32_t tb = get_tile_size(cb_out);
+    const uint32_t wo_tb = get_tile_size(cb_wo);
+    const uint32_t g_tb = get_tile_size(cb_gate_in);
     const uint32_t q0 = local_q_start * Sq_chunk_t;
 
     generate_reduce_scaler(tt::CBIndex::c_5, identity_scalar_packed);
@@ -122,7 +124,7 @@ void kernel_main() {
     cb_reserve_back(cb_wo, NQH);
     {
         uint32_t wp = get_write_ptr(cb_wo);
-        for (uint32_t k = 0; k < NQH; ++k, wp += tb) {
+        for (uint32_t k = 0; k < NQH; ++k, wp += wo_tb) {
             noc_async_read_page(k * NQH + nq, wo_acc, wp);
         }
         noc_async_read_barrier();
@@ -134,7 +136,7 @@ void kernel_main() {
         cb_reserve_back(cb_gate_in, Sq_chunk_t);
         uint32_t gp = get_write_ptr(cb_gate_in);
         const uint32_t g_base = (nb * NQH + nq) * g_stride_t + q0;
-        for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += tb) {
+        for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
             const uint32_t gm = m < valid_q_tiles ? m : 0;
             noc_async_read_page(g_base + gm, g_acc, gp);
         }
@@ -219,6 +221,10 @@ void kernel_main() {
                 // The buffer about to be refilled was last read by the packets of block blk - 1.
                 noc_async_write_flushed_with_trid(TRID_ZOUT);
             }
+#else
+            if (r == 0 && blk > 0) {
+                noc_async_writes_flushed();
+            }
 #endif
             const uint32_t row_base = get_read_ptr(cb_z_out);
             const uint32_t stage = t_base + (blk & 1) * STAGE;
@@ -292,13 +298,15 @@ void kernel_main() {
         noc_semaphore_inc(pair_done_noc, 1);
         noc_semaphore_wait_min(pair_done_sem_ptr, i + 1);
 
-        const uint32_t ring_base = i * 7;
-        for (uint32_t s = 0; s < 7; ++s) {
+        constexpr uint32_t RING_SIZE = NQH / 2;
+        constexpr uint32_t RING_STEPS = RING_SIZE - 1;
+        const uint32_t ring_base = i * RING_STEPS;
+        for (uint32_t s = 0; s < RING_STEPS; ++s) {
             if (s > 0) {
                 noc_semaphore_wait_min(ring_done_sem_ptr, ring_base + s);
             }
 #if !(TAIL_ABL & 16)
-            const uint32_t send_pair = (ring_pos + s) & 7;
+            const uint32_t send_pair = (ring_pos + s) % RING_SIZE;
             const uint32_t off = send_pair * pair_stride;
 #ifdef ARCH_BLACKHOLE
             noc_async_write_one_packet_with_trid(y_all_base + off, next_y_all_noc_base + off, y_bytes, TRID_AG);
@@ -318,7 +326,7 @@ void kernel_main() {
 #endif
             noc_semaphore_inc(next_ring_done_noc, 1);
         }
-        noc_semaphore_wait_min(ring_done_sem_ptr, ring_base + 7);
+        noc_semaphore_wait_min(ring_done_sem_ptr, ring_base + RING_STEPS);
 #else
         cb_pop_front(cb_out, Sq_chunk_t);
 #endif
@@ -334,7 +342,7 @@ void kernel_main() {
             cb_reserve_back(cb_gate_in, Sq_chunk_t);
             uint32_t gp = get_write_ptr(cb_gate_in);
             const uint32_t g_base = ((nb + 1) * NQH + nq) * g_stride_t + q0;
-            for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += tb) {
+            for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
                 const uint32_t gm = m < valid_q_tiles ? m : 0;
                 noc_async_read_page(g_base + gm, g_acc, gp);
             }

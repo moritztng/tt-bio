@@ -1902,7 +1902,7 @@ T1_SPLIT = {(12, 16, 12): 1, (8, 16, 8): 1}
 # c512 (four channel-group launches): the whole module (T1 + einsum + tail) under OpenDDE's Blackhole
 # normal set, qb2 p300 chip at 1118-1318 MHz in-loop, output torch.equal: 5.44 -> 4.76 ms at 256 tokens,
 # 15.7 -> 15.5 at 512, both orientations (perf/opendde_v2/wcfuse/t1mc.py).
-T1_MCAST = {(12, 16, 12): 1, (10, 20, 10): 1, (14, 28, 14): 1, (8, 16, 8): 2, (16, 32, 16): 1}
+T1_MCAST = {(12, 16, 12): 1, (10, 20, 10): 1, (14, 28, 14): 1, (8, 16, 8): 2, (16, 32, 16): 1, (12, 24, 12): 1}
 # Largest token count a key multicasts at. c512 at 1024 tokens (trimul_t1_3g, one process, interleaved, qb2 c1 at
 # 1093-1150 MHz, output torch.equal): 62.4 -> 63.7 ms and 63.4 -> 64.8 ms with the multicast, so it stops at 512.
 T1_MCAST_SMAX = {(16, 32, 16): 512}
@@ -2006,7 +2006,7 @@ T1_B8_CBS = (2, 21, 24, 25)       # a / b on their way out and the gather stagin
 # trimul_t1g8: g_out (c_19 and the DRAM tensor) bfp8 at RFD4's key, Mol-1's c_z 320 / 448 keys and Protenix-v2's
 # c_z 256 (whichever model turns the lever on); T1_G8 forces it on for the benches.
 T1_G8 = False
-T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8)}
+T1_G8_KEYS = {(12, 16, 12), (10, 20, 10), (14, 28, 14), (8, 16, 8), (12, 24, 12)}
 # trimul_t1_fgate: p and g of a channel tile in one 2 x 2 matmul block and a = p * sigmoid(g) on the packer's SFPU in
 # DST, no p / g round trip through L1 and no FPU gate multiply (kernels/trimul_in_t1 T1FGATE). Packer sigmoid only.
 # The mask multiply has no room in a 4-tile fp32 DST half, so a masked call qualifies only when the caller says its

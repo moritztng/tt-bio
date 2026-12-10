@@ -56,8 +56,9 @@ TR_GROUPS = {"wormhole": 1, "blackhole": 2}
 DRAM_BANKS = {"wormhole": 12, "blackhole": 8}
 #: parts where `head_pitch` gives those outputs a pitch of MT + 1 instead (a spare row tile per head, never read).
 #: Blackhole, LN alone (bench at 684fa2311, q/k/v/g torch.equal): 1024 x 320 14.41 -> 11.17 ms,
-#: 512 x 320 3.81 -> 3.07, 1024 x 448 34.76 -> 32.59. Wormhole is unmeasured and stays off.
-HEAD_PITCH = {"wormhole": False, "blackhole": True}
+#: 512 x 320 3.81 -> 3.07, 1024 x 448 34.76 -> 32.59.
+#: Wormhole, whole tri-att block (hp_ab.py, .112 chip 22, 1000 MHz, torch.equal): 768 x 384 (H=12) 60.57 -> 58.18 ms (-4.0%).
+HEAD_PITCH = {"wormhole": True, "blackhole": True}
 
 
 def head_pitch(MT) -> int:
