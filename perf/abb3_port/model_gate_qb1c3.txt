@@ -1,6 +1,6 @@
 # The 8-block ABodyBuilder3 model against tt_bio/abodybuilder3_reference.py in float64,
 # re-recorded on the BCP merge tree.
-RECORDED-AT: 0caae64cfb64c592ad54424f595736402db2c8ec scripts/abb3_port/model_gate.py
+RECORDED-AT: f50e002605b7f5fe41478a2d351b576deb36b9fb scripts/abb3_port/model_gate.py
 #
 # TREE: wk/bcp-land 3e617f520, origin/main 2e2cbacb4 plus BCP (the fused layer-norm backward, lnbw).
 # Replaces the record taken at 93edb1b24, whose import closure changed in tt_bio/autograd.py when lnbw
@@ -299,6 +299,11 @@ RECORDED-AT: 0caae64cfb64c592ad54424f595736402db2c8ec scripts/abb3_port/model_ga
 # RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 0caae64cf, 04:33-04:44Z 2026-12-10,
 # qb2:0, p300c, the gate's wheel venv with the tree on PYTHONPATH. Every ok/FAIL row and every gradient
 # row is identical to the 3c4a89ff1 record, which still FAILs angles at 5.11e-02 (sigma 0.3, 256 tokens).
+# NO TIMING CLAIM.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at f50e00260, 23:51-00:02Z 2026-12-11,
+# qb2:2, p300c, the gate's wheel venv with the tree on PYTHONPATH. Every ok/FAIL row and every gradient
+# row is identical to the 0caae64cf record, which still FAILs angles at 5.11e-02 (sigma 0.3, 256 tokens).
 # NO TIMING CLAIM.
 #
 === sigma=0.05, 64 tokens ===

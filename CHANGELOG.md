@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-11
+
 ### Added
 - **BioEmu-2 conformational ensemble sampling.** `tt-bio predict --model bioemu2` runs BioEmu-2
   for protein, RNA, DNA, and SMILES ligand equilibrium conformational sampling on Wormhole and
