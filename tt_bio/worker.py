@@ -3469,10 +3469,20 @@ def _execute_rfd4_job_inprocess(
         count = int(data.get("count") or 1)
         first = int(data.get("first") or 0)
         total = int(data.get("total") or count)
+        extra_design: dict[str, Any] = {}
+        if cfg.get("cond_values") is not None:
+            extra_design["cond_values"] = cfg["cond_values"]
+        if cfg.get("guidance_w") is not None:
+            extra_design["guidance_w"] = float(cfg["guidance_w"])
+        if cfg.get("cfg_weights") is not None:
+            extra_design["cfg_weights"] = cfg["cfg_weights"]
+        if cfg.get("ablate_channels"):
+            extra_design["ablate_channels"] = list(cfg["ablate_channels"])
         written = rfd4.design(cif, out_dir, num_designs=count, first_index=first,
                               total_designs=total, nsteps=cfg.get("nsteps"), seed=seed,
                               annotated_cif=True, engine=engine,
-                              on_design=lambda _id, n, _cif: tokens.append(n))
+                              on_design=lambda _id, n, _cif: tokens.append(n),
+                              **extra_design)
         row.update({"status": "ok", "tokens": tokens[0] if tokens else None,
                     "names": [p.name[:-len("_generated.cif")] for p in written],
                     "runtime_s": round(time.time() - t_design, 1)})
@@ -3483,6 +3493,8 @@ def _execute_rfd4_job_inprocess(
     finally:
         stop.set()
         shutil.rmtree(workdir, ignore_errors=True)
+        if cfg.get("checkpoint"):
+            _free_rfd4_engine()  # never retain private/custom checkpoint weights in DRAM across jobs
         gc.collect()  # drop host refs; the engine and the chip stay
 
     try:
@@ -3525,7 +3537,16 @@ def _rfd4_engine(cfg: dict[str, Any]):
 
         _RFD4_ENGINE = (None, None)
         set_fast_mode(bool(cfg.get("fast")))   # read once, when the trunk picks its lever set
-        _RFD4_ENGINE = (key, get_engine(**({"recipe": recipe} if recipe else {})))
+        eng_kw: dict[str, Any] = {}
+        if recipe:
+            eng_kw["recipe"] = recipe
+        if cfg.get("checkpoint"):
+            eng_kw["checkpoint"] = cfg["checkpoint"]
+            if cfg.get("use_ema") is False:
+                eng_kw["use_ema"] = False
+        if cfg.get("conditioning"):
+            eng_kw["conditioning"] = cfg["conditioning"]
+        _RFD4_ENGINE = (key, get_engine(**eng_kw))
     return _RFD4_ENGINE[1]
 
 

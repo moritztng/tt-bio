@@ -75,7 +75,14 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
                           recipe: str | None = None,
                           nsteps: int | None = None, seed: int = 0,
                           only: list[str] | None = None, validate: bool = True,
-                          annotated_cif: bool = False, fast: bool = False, run_id: str | None = None,
+                          annotated_cif: bool = False, fast: bool = False,
+                          checkpoint: str | Path | None = None, use_ema: bool = True,
+                          conditioning: str | Path | None = None,
+                          cond_values: dict[str, Any] | None = None,
+                          guidance_w: float = 1.0,
+                          cfg_weights: dict[str, float] | None = None,
+                          ablate_channels: list[str] | None = None,
+                          run_id: str | None = None,
                           owner: str | None = None, shards: int | None = None,
                           chips: int | None = None, verbose: bool = True) -> list[dict]:
     """Fleet twin of :func:`tt_bio.rfd4.design`. Returns one row per design written.
@@ -117,6 +124,20 @@ def design_via_controller(spec: str | Path, out_dir: str | Path, *, controller_u
         config["nsteps"] = int(nsteps)
     if fast:
         config["fast"] = True
+    if checkpoint is not None:
+        config["checkpoint"] = str(checkpoint)
+        if not use_ema:
+            config["use_ema"] = False
+    if conditioning is not None:
+        config["conditioning"] = str(conditioning)
+    if cond_values is not None:
+        config["cond_values"] = cond_values
+    if guidance_w != 1.0:
+        config["guidance_w"] = float(guidance_w)
+    if cfg_weights is not None:
+        config["cfg_weights"] = cfg_weights
+    if ablate_channels:
+        config["ablate_channels"] = list(ablate_channels)
 
     jobs = _jobs(inputs, int(num_designs), int(seed), int(shards or chips or online or 1),
                  sized=not shards)
