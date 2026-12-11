@@ -5295,23 +5295,28 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
         raise click.UsageError(
             "--lora is a local run: the adapter is not shipped to fleet workers. Merge it into a "
             "checkpoint the workers can load, or drop --controller.")
-    if controller and (checkpoint or cond_spec or cond_values or guidance_w != 1.0 or cfg_weights or ablate_channels):
-        raise click.UsageError(
-            "--checkpoint / --cond-spec / --cond-values / --guidance-w / --cfg-weights / "
-            "--ablate-channels are local runs: custom checkpoints are not shipped to fleet workers. "
-            "Drop --controller.")
     if controller:
         # The designs are split into one batched slice per card; the inputs are built here so a
         # worker needs no view of this filesystem (tt_bio/rfd4/fleet.py).
         from tt_bio.rfd4.fleet import design_via_controller
 
         try:
+            parsed_cond_values = _load_rfd4_cond_values(cond_values)
+            parsed_cfg_weights = _load_rfd4_cfg_weights(cfg_weights)
+            parsed_ablate = (
+                [s.strip() for s in ablate_channels.split(",") if s.strip()]
+                if ablate_channels else None
+            )
             design_via_controller(inputs, out_dir,
                                   controller_url=controller, num_designs=num_designs,
                                   shards=shards, chips=chips,
                                   backend=backend,
                                   recipe=recipe, nsteps=nsteps, seed=seed, only=only,
                                   validate=validate, annotated_cif=annotated_cif, fast=fast,
+                                  checkpoint=checkpoint, use_ema=not no_ema,
+                                  conditioning=cond_spec, cond_values=parsed_cond_values,
+                                  guidance_w=guidance_w, cfg_weights=parsed_cfg_weights,
+                                  ablate_channels=parsed_ablate,
                                   run_id=run_id, owner=owner)
         except NotImplementedError as e:
             raise click.ClickException(str(e))
