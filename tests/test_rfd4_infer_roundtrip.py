@@ -306,7 +306,13 @@ def test_design_api_and_cli_plumbing(tmp_path, monkeypatch):
     assert seen["engine_kwargs"]["use_ema"] is False
     assert seen["design_kwargs"]["cond_values"] == {"global_targets": [[1.0, 2.0]]}
 
-    # Controller + checkpoint is refused cleanly
+    # Controller + checkpoint forwards checkpoint through design_via_controller
+    ctrl_seen = {}
+
+    def _fake_ctrl(inputs, out_dir, **kwargs):
+        ctrl_seen["kwargs"] = kwargs
+
+    monkeypatch.setattr("tt_bio.rfd4.fleet.design_via_controller", _fake_ctrl)
     res_ctrl = runner.invoke(
         cli,
         [
@@ -314,5 +320,5 @@ def test_design_api_and_cli_plumbing(tmp_path, monkeypatch):
             "--controller", "http://127.0.0.1:8765", "--checkpoint", str(ckpt),
         ],
     )
-    assert res_ctrl.exit_code != 0
-    assert "local runs" in res_ctrl.output
+    assert res_ctrl.exit_code == 0, res_ctrl.output
+    assert ctrl_seen["kwargs"]["checkpoint"] == str(ckpt)

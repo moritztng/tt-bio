@@ -307,16 +307,27 @@ def test_cfg_cli_plumbing(tmp_path: Path, monkeypatch):
     assert seen["design_kwargs"]["cfg_weights"] == {"res_renal_clearance": 2.0, "global_energetics": 1.5}
     assert seen["design_kwargs"]["ablate_channels"] == ["pair_renal_clearance"]
 
-    # Controller + --guidance-w is rejected cleanly
+    # Controller + --guidance-w forwards CFG params through design_via_controller
+    ctrl_seen = {}
+
+    def _fake_ctrl(inputs, out_dir, **kwargs):
+        ctrl_seen["kwargs"] = kwargs
+
+    monkeypatch.setattr("tt_bio.rfd4.fleet.design_via_controller", _fake_ctrl)
     res_ctrl = runner.invoke(
         cli,
         [
             "design", str(spec), "--model", "rfd4", "--out_dir", str(tmp_path / "out2"),
-            "--controller", "http://127.0.0.1:8765", "--guidance-w", "2.0",
+            "--controller", "http://127.0.0.1:8765",
+            "--guidance-w", "2.0",
+            "--cfg-weights", json.dumps({"res_renal_clearance": 1.5}),
+            "--ablate-channels", "pair_renal_clearance",
         ],
     )
-    assert res_ctrl.exit_code != 0
-    assert "local runs" in res_ctrl.output
+    assert res_ctrl.exit_code == 0, res_ctrl.output
+    assert ctrl_seen["kwargs"]["guidance_w"] == 2.0
+    assert ctrl_seen["kwargs"]["cfg_weights"] == {"res_renal_clearance": 1.5}
+    assert ctrl_seen["kwargs"]["ablate_channels"] == ["pair_renal_clearance"]
 
 
 def test_pl_ckpt_generic_custom_features_and_cfg(tmp_path: Path):
