@@ -5,6 +5,18 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.58.1] - 2026-12-12
+
+### Fixed
+- **RFD4 checkpoint and CFG forwarding in controller/worker mode.** `tt-bio serve` controller and
+  worker paths now forward `--checkpoint`, `--cond-spec`, `--guidance-w`, `--cfg-weights`, and
+  `--ablate-channels` end to end for conditioned RFD4 design jobs.
+- **BioEmu-2 live progress and confidence display.** Fixed `progress_fn` and `NO_CONFIDENCE`
+  handling in `tt-bio predict --model bioemu2`.
+- **Blackhole grid neutrality and Boltz-2 normal-mode tuning.** Capped Protenix-v2 `dit_shoist_mm`
+  `minimal_matmul` `gx` at 8 for p150a/p300c grid neutrality, and enabled graded Blackhole
+  normal-mode `triatt_k1` + `triatt_ln` on Boltz-2 (-3 to -5% on p150a).
+
 ## [0.58.0] - 2026-12-11
 
 ### Added
