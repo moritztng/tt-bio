@@ -172,12 +172,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 8.136,
+          "s_per_fold": 7.937,
           "n": 4,
-          "spread_pct": 3.26,
+          "spread_pct": 2.17,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main f50ad4739, ttnn 0.68.0, qb1 p150a card 0",
-          "when": "2026-12-09T02:22:11Z",
+          "versions": "tt-bio main 13484a93e, ttnn 0.68.0, qb1 p150a card 0",
+          "when": "2026-12-12T10:23:45Z",
           "parity": "Passes all 6 release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 7.232,
@@ -654,12 +654,12 @@
       "cells": {
         "p150a": {
           "status": "measured",
-          "s_per_fold": 11.284,
+          "s_per_fold": 10.964,
           "n": 4,
-          "spread_pct": 1.13,
+          "spread_pct": 3.15,
           "aiclk_mhz": 1350,
-          "versions": "tt-bio main 996af1d97, ttnn 0.68.0, qb1 p150a card 0",
-          "when": "2026-12-07T22:42:12Z",
+          "versions": "tt-bio main 13484a93e, ttnn 0.68.0, qb1 p150a card 0",
+          "when": "2026-12-12T10:28:46Z",
           "parity": "Passes both release-gate accuracy checks against the reference implementation on Blackhole (tt-bio 469ed1356)",
           "fast": {
             "s_per_fold": 9.924,
@@ -856,12 +856,12 @@
           "when": "2026-12-11T13:43:42Z",
           "parity": "Passes both release-gate accuracy checks against the reference implementation on Blackhole, with an MSA (tt-bio 469ed1356)",
           "fast": {
-            "s_per_fold": 7.444,
+            "s_per_fold": 7.293,
             "n": 4,
-            "spread_pct": 4.04,
+            "spread_pct": 0.78,
             "aiclk_mhz": 1350,
-            "versions": "tt-bio main 3944e5295, ttnn 0.68.0, qb1 p150a card 3",
-            "when": "2026-12-11T14:43:00Z"
+            "versions": "tt-bio main 13484a93e, ttnn 0.68.0, qb1 p150a card 0",
+            "when": "2026-12-12T10:27:22Z"
           }
         },
         "h200": {
