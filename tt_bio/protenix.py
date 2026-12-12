@@ -2594,7 +2594,9 @@ class DiffusionModule(_KeyedWeights):
             # ttnn.linear's own schedule reads these [N, 384] x [384, 36864] at ~57 GB/s; a 2 x 16 tile block per core
             # runs 2.2x (fp32) / 2.0x (bf16) faster at the same fidelity and the same float64 error (shm2, WH). K block 1
             # only: minimal_matmul returned elements off by 4-8 at fp32 with K block >= 2 and at bf16 with K block 12.
-            gx, gy = _T.COMPUTE_GRID_MAIN
+            gx, gy = min(_T.COMPUTE_GRID_MAIN[0], 8), _T.COMPUTE_GRID_MAIN[1]
+            # minimal_matmul on [N, 384] x [384, 36864] is bit-identical across gy but varies across gx (8 vs 10 vs 11);
+            # capping gx at 8 keeps dit_shoist_mm grid-neutral across every BH/WH part (8x8..13x10) at ~0.01 ms/call.
             cfg = ttnn.MinimalMatmulConfig(M_block_size=2, K_block_size=1,
                                            N_block_size=16, subblock_h=1, subblock_w=4,
                                            compute_with_storage_grid_size=ttnn.CoreCoord(gx, gy))
