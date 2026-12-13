@@ -34,7 +34,7 @@ ap.add_argument("--arm", default="exact", help="bench.py arm grammar: NAME[:K=V,
 ap.add_argument("--input", default="c730")
 ap.add_argument("--job", type=Path, default=None, help="fold this job file instead of --input from --data: a YAML, or an "
                 "upstream JSON job list run with cwd beside its MSAs (its MSA paths are relative)")
-ap.add_argument("--model", default="protenix-v2", choices=("protenix-v2", "opendde", "opendde-v2", "openfold3", "boltz2"))
+ap.add_argument("--model", default="protenix-v2", choices=("protenix-v2", "opendde", "opendde-v2", "openfold3", "boltz2", "esmfold2", "esmfold2-fast"))
 ap.add_argument("--checkpoint", default=None, help="local checkpoint for a model without a download (opendde-v2)")
 ap.add_argument("--folds", default=None, help="name:cycles:steps,...; default warm:1:2,full:10:200 for Protenix-v2, "
                 "warm:1:2,full:-:- otherwise")
