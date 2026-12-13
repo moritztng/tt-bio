@@ -5,6 +5,8 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.58.2] - 2026-12-13
+
 ### Fixed
 - **OpenFold3 / OpenBind folded a second, differently sized input on the first one's programs.**
   ttnn 0.68.0's program cache hash can collide on nearby shapes (tt-metal #45821), so in a process
