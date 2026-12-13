@@ -23,17 +23,31 @@ _CACHE: dict = {}
 _ZEROS: dict = {}
 
 
+def _dev_key(dev):
+    try:
+        if hasattr(dev, "get_device_ids"):
+            return ("mesh", tuple(dev.get_device_ids()))
+        if hasattr(dev, "id"):
+            return ("dev", int(dev.id()))
+    except Exception:
+        pass
+    return id(dev)
+
+
 def _zero_row(dev, n: int):
-    z = _ZEROS.get((id(dev), n))
-    if z is None:
-        z = _ZEROS[(id(dev), n)] = ttnn.from_torch(torch.zeros(1, n), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-                                                  device=dev)
+    key = (_dev_key(dev), n)
+    z = _ZEROS.get(key)
+    if z is None or not z.is_allocated():
+        z = _ZEROS[key] = ttnn.from_torch(torch.zeros(1, n), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                          device=dev)
     return z
 
 
 def gate_window(gate, m_tiles: int):
-    """(tensor, page0, width-in-tiles) of a gate given as a tensor or a `(t, off, width, row)` column window, or None
-    where the window is not tile-aligned."""
+    """(tensor, page0, width-in-tiles, shared tile rows) of a gate given as a tensor or a `(t, off, width, row)` column
+    window, or None where the window is not tile-aligned or its rows neither match the output's nor divide them.
+    Shared rows is 0 where the gate has the output's rows, else the gate's tile rows, which every sample of a
+    sample-batched output reads (the kernel reads output row i at gate row i % shared)."""
     if isinstance(gate, tuple):
         t, off, width, row = gate
     else:
@@ -46,19 +60,20 @@ def gate_window(gate, m_tiles: int):
     for d in ps[:-1]:
         rows_t *= d
     rows_t //= 32
-    # a stepped tensor stacks the steps' [M, W] blocks on its leading dim; the window must be exactly one block (a
-    # sample-batched x against a gate shared across samples is a broadcast the kernel does not do)
+    # a stepped tensor stacks the steps' [M, W] blocks on its leading dim; the window is one block, either the
+    # output's rows or one sample's rows shared by every sample (M x the gate's rows)
     per = rows_t if row is None else rows_t // ps[0]
-    if per != m_tiles:
+    if not per or m_tiles % per:
         return None
-    r0 = 0 if row is None else row * m_tiles
-    return t, r0 * wt + off // 32, wt
+    r0 = 0 if row is None else row * per
+    return t, r0 * wt + off // 32, wt, 0 if per == m_tiles else per
 
 
 def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG, out_dtype=None):
     """resid + gate * (x @ w + b), [.., N] at `out_dtype` (default the residual's), for block config `cfg` (M, K, N, subblock_h, subblock_w) on `grid`, or
-    None where the residual's or the gate's tile grid is not the output's (the caller keeps the projection and the
-    addcmul). `b` may be None; `gate` a tensor or a `(t, off, width, row)` window of one."""
+    None where the residual's tile grid is not the output's or the gate's rows neither match nor divide it (the
+    caller keeps the projection and the addcmul). `b` may be None; `gate` a tensor or a `(t, off, width, row)` window
+    of one, with the output's rows or one sample's rows shared by every sample."""
     n = int(w.padded_shape[-1])
     m_tiles = 1
     for d in list(x.padded_shape)[:-1]:
@@ -69,7 +84,7 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
             or resid.layout != ttnn.TILE_LAYOUT or (gate[2] if isinstance(gate, tuple) else int(gate.shape[-1])) != n):
         STATS[1] += 1
         return None
-    g, page0, wt = win
+    g, page0, wt, gmt = win
     dev = x.device()
     ck = MG.ckc_args(ckc)
     # fp32 accumulation into an fp32 stream with no bias: the epilogue runs on the SFPU at fp32 (compute.cpp,
@@ -80,11 +95,11 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
     shape = [int(d) for d in x.shape][:-1] + [int(w.shape[-1])]
     out = ttnn.allocate_tensor_on_device(ttnn.Shape(shape), out_dtype or resid.dtype, ttnn.TILE_LAYOUT, dev,
                                          memory_config)
-    spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
+    spec = lambda t: (tuple(t.padded_shape), t.dtype, t.memory_config().buffer_type, t.memory_config().memory_layout)
     key = (spec(x), spec(w), spec(b), spec(resid), spec(g), wt, spec(out), tuple(cfg), tuple(grid),
-           tuple(str(c) for c in ck), fp32)
+           tuple(str(c) for c in ck), fp32, gmt)
     entry = _CACHE.get(key)
-    defs = {"MM_RESID": 1, "MM_GRES": 1, "MM_GRES_GATE_WT": wt}
+    defs = {"MM_RESID": 1, "MM_GRES": 1, "MM_GRES_GATE_WT": wt, "MM_GRES_GATE_MT": gmt}
     if entry is None:
         entry = MG.build(dev, x, w, [out], (tuple(cfg), tuple(grid)), ck, defines=defs, kernel_dir=KERNEL_DIR,
                          bias=b, extra=(resid, g))
@@ -115,8 +130,15 @@ def matmul_gate_add(x, w, b, gate, resid, cfg, grid, ckc, memory_config=ttnn.DRA
     addrs = (x.buffer_address(), w.buffer_address(), (out.buffer_address(),), b.buffer_address())
     extra = (resid.buffer_address(), g.buffer_address(), page0)
     if addrs != entry["addrs"] or extra != entry["extra"]:
-        MG.rebind(entry, *addrs, extra_addrs=extra)
-        entry["extra"] = extra
+        full = (addrs, extra)
+        pd = MG.bound_descriptor(entry, full)
+        if pd is None:
+            MG.remember_bound(entry, (entry["addrs"], entry["extra"]), entry["pd"])
+            MG.rebind(entry, *addrs, extra_addrs=extra)
+            entry["extra"] = extra
+            MG.remember_bound(entry, full, entry["pd"])
+        else:
+            entry["pd"], entry["addrs"], entry["extra"] = pd, addrs, extra
     ttnn.generic_op([x, w, resid, g, out], entry["pd"])
     STATS[0] += 1
     return out

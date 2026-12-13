@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# OpenDDE v2 confidence-shift device arms: one fold per plan line, sequential on one qb2 chip, under a book.py window.
+#   bash run.sh PLAN OUT CHIP OWNER
+# PLAN lines: "LABEL CASE SEED LEVERS CACHE" (LEVERS: TT_BIO_LEVERS spec, "ship" = the model's own set; CACHE: a
+# --trunk_cache dir, "-" for none). A cache dir holding an entry for the fold's key makes the fold read that trunk
+# instead of computing it, which is how upstream trunk tensors are injected. Writes OUT/LABEL/{log,rc,aiclk.log,results}
+# and skips labels already at rc=0. Engine tree: $TT_BIO_TREE.
+set -uo pipefail
+PLAN=$(realpath "${1:?plan}"); OUT=$(mkdir -p "${2:?out}" && cd "$2" && pwd); CHIP=${3:?chip}; OWNER=${4:?owner}
+K=$HOME/conf/opendde-v2; IN=$HOME/mol1-quality/inputs
+TREE=${TT_BIO_TREE:?engine tree}; export PYTHONPATH=$TREE
+export TT_BIO_OPENDDE_V2_CONFORMERS=$K/fair/ccd_table.npz PATH=$K/ref/tools/kalign/build/src:$PATH
+BIN=$K/ttbio-venv/bin/tt-bio
+umask 077
+until python3 ~/spd/feed/book.py active "$CHIP" 2>/dev/null | tr ' ' '\n' | grep -qx "$OWNER"; do
+  python3 ~/spd/feed/book.py list | grep -q "^.* $OWNER " || { echo "$(date -u +%FT%TZ) no booking"; exit 1; }
+  sleep 60
+done
+exec 9> "$HOME/spd_qb2_chip$CHIP.lock"; flock -w 1800 9 || { echo "chip $CHIP flock held"; exit 3; }
+while read -r label case seed levers cache; do
+  [[ -z "$label" || "$label" == \#* ]] && continue
+  d=$OUT/$label; [ -f "$d/rc" ] && grep -q "rc=0" "$d/rc" && continue
+  python3 ~/spd/feed/book.py active "$CHIP" | tr ' ' '\n' | grep -qx "$OWNER" || { echo "window over"; exit 0; }
+  rm -rf "$d"; mkdir -p "$d"; git -C "$TREE" rev-parse HEAD > "$d/code_sha"
+  env=(); [ "$levers" = ship ] || env=(TT_BIO_LEVERS="$levers")
+  tc=(); [ "${cache:--}" = - ] || tc=(--trunk_cache "$cache")
+  ( while :; do echo "$(date -u +%T) $(cat /sys/class/tenstorrent/tenstorrent!$CHIP/tt_aiclk 2>/dev/null)"; sleep 1; done ) \
+    > "$d/aiclk.log" & clk=$!
+  ( cd "$IN" && exec env "${env[@]}" TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:opendde-v2-confshift \
+      setsid timeout 3600 $BIN predict "$case.json" --model opendde-v2 --seed "$seed" --out_dir "$d/results" \
+      --diffusion_samples 5 --checkpoint "$K/drop/opendde_v2_rc_bf16.pt" "${tc[@]}" ) > "$d/log" 2>&1 &
+  pg=$!; wait $pg; rc=$?; kill -KILL -- -$pg 2>/dev/null; kill $clk 2>/dev/null
+  echo "rc=$rc" > "$d/rc"; echo "$(date -u +%FT%TZ) $label rc=$rc"
+done < "$PLAN"
+echo ALL-DONE

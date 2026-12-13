@@ -84,6 +84,8 @@ def test_the_wrapper_never_forwards_none(monkeypatch):
     seen, uploads = [], []
 
     class T:
+        dtype = ttnn.bfloat16  # float32 operands take `_sdpa_fp32`, not the fused op
+
         def __init__(self, shape):
             self.shape = shape
 
@@ -92,8 +94,12 @@ def test_the_wrapper_never_forwards_none(monkeypatch):
 
     monkeypatch.setattr(ttnn.transformer, OP,
                         lambda q, k, v, **kw: seen.append(kw) or "o", raising=False)
+    class Mask(tuple):   # fused_sdpa re-uploads a cached mask whose buffer was freed
+        def is_allocated(self):
+            return True
+
     monkeypatch.setattr(ttnn, "zeros",
-                        lambda shape, **kw: uploads.append(("zeros", tuple(shape), kw["device"]))
+                        lambda shape, **kw: uploads.append(Mask(("zeros", tuple(shape), kw["device"])))
                         or uploads[-1])
     monkeypatch.setattr(ten, "_ZERO_MASKS", {})
     q, k = T((2, 16, 128, 64)), T((2, 16, 96, 64))
@@ -151,17 +157,19 @@ def test_the_generic_op_route_is_only_reached_masked(monkeypatch):
     # OpenFold3's atom transformer runs it in `_attend_superset`, which reads `sup_b.shape` first.
     # ESMFold2's windowed atom attention runs it in `attend` with the bias `_frame` returns: `self.bias`, which
     # `__init__` always uploads, or its B-fold repeat.
-    # RFD3's atom attention runs it with the mask `_sdpa_bias` returns, which always builds one.
+    # RFD3's atom attention runs it at two sites with the mask `_sdpa_bias` returns (always built),
+    # and its DiT dense attention runs it with `mask`, built by `_sdpa_dense_mask` when `sdpa_mask` is None.
     # shsdpa runs it with the key-padding row of the `pad` pair its caller builds, never None.
     assert _generic_sdpa_runners() == ["tt_bio/esmfold2.py", "tt_bio/openfold3_atom_transformer.py",
                                        "tt_bio/protenix.py", "tt_bio/rfd3/model.py", "tt_bio/shsdpa.py",
                                        "tt_bio/tenstorrent.py", "tt_bio/triatt_sdpa.py"]
     rf_src = (PKG / "rfd3" / "model.py").read_text()
     assert rf_src.count("mask = self._sdpa_bias(") == 1
+    assert rf_src.count("mask = _sdpa_dense_mask(") >= 1
     rf = ast.parse(rf_src)
     rcalls = [n for n in ast.walk(rf) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
               and n.func.attr == "sdpa" and isinstance(n.func.value, ast.Name) and n.func.value.id == "_SG"]
-    assert len(rcalls) == 1 and ast.unparse(rcalls[0].args[4]) == "mask"
+    assert len(rcalls) == 3 and all(ast.unparse(c.args[4]) == "mask" for c in rcalls)
     sb = next(n for n in ast.walk(rf) if isinstance(n, ast.FunctionDef) and n.name == "_sdpa_bias")
     assert all(r.value is not None and ast.unparse(r.value) in ("bias", "hit[2]")
                for r in ast.walk(sb) if isinstance(r, ast.Return))
@@ -170,7 +178,8 @@ def test_the_generic_op_route_is_only_reached_masked(monkeypatch):
               and n.func.attr == "sdpa" and isinstance(n.func.value, ast.Name) and n.func.value.id == "SG"]
     assert len(ecalls) == 1 and ast.unparse(ecalls[0].args[4]) == "bias"
     att = next(n for n in ast.walk(ef2) if isinstance(n, ast.FunctionDef) and n.name == "attend")
-    assert ecalls[0] in list(ast.walk(att)) and "bias, zero = self._frame(B)" in ast.unparse(att)
+    att_src = ast.unparse(att).replace("(bias, zero)", "bias, zero")  # 3.10 parenthesises the target
+    assert ecalls[0] in list(ast.walk(att)) and "bias, zero = self._frame(B)" in att_src
     of3 = ast.parse((PKG / "openfold3_atom_transformer.py").read_text())
     sup = next(n for n in ast.walk(of3) if isinstance(n, ast.FunctionDef) and n.name == "_attend_superset")
     ocalls = [n for n in ast.walk(of3) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
@@ -194,7 +203,7 @@ def test_the_generic_op_route_is_only_reached_masked(monkeypatch):
     calls = [n for n in ast.walk(ast.parse((PKG / "protenix.py").read_text()))
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "sdpa"
              and isinstance(n.func.value, ast.Name) and n.func.value.id == "SG"]
-    assert len(calls) == 1 and isinstance(calls[0].args[4], ast.Name) and calls[0].args[4].id == "zs"
+    assert calls and all(isinstance(c.args[4], ast.Name) and c.args[4].id == "zs" for c in calls)
     pytest.importorskip("ttnn")
     tri = pytest.importorskip("tt_bio.triatt_sdpa")
     monkeypatch.setattr(tri, "_ENABLED", True)  # else both entries decline everything

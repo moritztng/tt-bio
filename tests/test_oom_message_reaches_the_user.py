@@ -56,7 +56,7 @@ class _Client:
         self.error = error
         self.sent = False
 
-    def events(self, run_id, after):
+    def events(self, run_id, after, wait=0.0):
         if self.sent:
             return {"events": [], "status": "failed", "failed": 1}
         self.sent = True

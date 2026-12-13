@@ -5,14 +5,444 @@ releases are cut from a commit that has passed the on-hardware test suite (see `
 
 ## [Unreleased]
 
+## [0.58.1] - 2026-12-12
+
+### Fixed
+- **RFD4 checkpoint and CFG forwarding in controller/worker mode.** `tt-bio serve` controller and
+  worker paths now forward `--checkpoint`, `--cond-spec`, `--guidance-w`, `--cfg-weights`, and
+  `--ablate-channels` end to end for conditioned RFD4 design jobs.
+- **BioEmu-2 live progress and confidence display.** Fixed `progress_fn` and `NO_CONFIDENCE`
+  handling in `tt-bio predict --model bioemu2`.
+- **Blackhole grid neutrality and Boltz-2 normal-mode tuning.** Capped Protenix-v2 `dit_shoist_mm`
+  `minimal_matmul` `gx` at 8 for p150a/p300c grid neutrality, and enabled graded Blackhole
+  normal-mode `triatt_k1` + `triatt_ln` on Boltz-2 (-3 to -5% on p150a).
+
+## [0.58.0] - 2026-12-11
+
+### Added
+- **BioEmu-2 conformational ensemble sampling.** `tt-bio predict --model bioemu2` runs BioEmu-2
+  for protein, RNA, DNA, and SMILES ligand equilibrium conformational sampling on Wormhole and
+  Blackhole with full-step `ttnn` trace capture and 32-token bucketing.
+- **RFD4 classifier-free guidance (CFG) and channel ablation.** `tt-bio design --model rfd4` now
+  supports `--guidance-w` (global CFG scale; `1.0` off, `0.0` unconditional), `--cfg-weights`
+  (per-channel CFG weights as inline JSON or a `.json` file), and `--ablate-channels`
+  (comma-separated conditioning channels to disable during inference) for conditioned checkpoints
+  (`--checkpoint` + `--cond-spec`).
+
+### Fixed
+- **OpenFold3 / OpenBind folded a second, differently sized input on the first one's programs.**
+  ttnn 0.68.0's program cache hash can collide on nearby shapes (tt-metal #45821), so in a process
+  that folds several inputs the second fold could reuse a program compiled for the first, and came
+  out with wrong geometry while the same input folded alone was correct. `openfold3_device_fold` now calls
+  `program_cache_for` as Protenix-v2 and OpenDDE already do, so the cache is cleared when the input
+  shape signature (or the sample or step count) changes and warm repeats of one input stay warm.
+- **Multi-card `tt-bio affinity` reruns into the same `--out_dir` (#41).** `_affinity_across_cards`
+  now removes existing `processed/card*` directories before replacing them (avoiding
+  `OSError: [Errno 39] Directory not empty`), clears stale `.card*` scratch directories before
+  spawning shards, and verifies every card produced `affinity.csv` before merging outputs into
+  `--out_dir`.
+
+### Changed
+- **ESMFold2 avoids per-length MSA encoder recompiles.** `MSAEncoder` now buckets to the token
+  bucket length with `pair_mask` and `-1e9` attention masking, matching unbucketed outputs within
+  1 bf16 ULP (0.15-0.16 % relative error) with no mode or accuracy-bar change. On one Wormhole
+  Galaxy chip at 1000 MHz (depth-128 MSA), previously unseen sequence lengths drop from 29.05 to
+  22.37 s (-23.0 %) at 505 residues and from 31.00 to 22.49 s (-27.5 %) at 507 residues; seen
+  `msa_s` drops from 0.463 to 0.326 s.
+- **Mol-1 is faster on Wormhole in both normal and `--fast` modes.** Wormhole-tuned triangle-multiplication,
+  triangle-attention, attention-pair-bias, and fp32 diffusion-transformer/EDM levers (`MOL1_WH`, with
+  `trimul_t2` and `atom_mm16` scoped to `MOL1_WH_FAST`) are enabled by default on Wormhole. On one Wormhole
+  Galaxy chip at 1000 MHz, a 512-token 5-sample fold drops from 177.66 to 164.56 s (-7.4 %) in normal mode
+  and from 167.20 to 128.04 s (-23.4 %) in `--fast` mode, and a 1024-token 1-sample `--fast` fold drops from
+  584.32 to 545.98 s (-6.6 %). Both modes pass the Wormhole 11-set accuracy grade (44 paired folds, 5 samples
+  per fold): normal DockQ +0.0036, CA-lDDT +0.0012, docking 32/44 to 32/44; `--fast` DockQ +0.0005, CA-lDDT
+  +0.0009, docking 32/44 to 32/44, top-pose median 0.600 A (1.279 A between seeds), plus exact match on 7PZB
+  constraints and flat 1024-token DRAM behavior. Wormhole folds can differ from previous releases for the same
+  seed; Blackhole is unchanged.
+- **OpenDDE v2 and OpenDDE-AbAg v2 are faster on Wormhole in both normal and `--fast` modes.**
+  `triatt_sdpa_tail` (72 Wormhole cores for `H=12`, capped at 512 tokens), `triatt_ln` `HEAD_PITCH`, and
+  `(12, 24, 12)` `trimul_tail` `T1_MCAST`/`T1_G8` paths are enabled on Wormhole (`WH_PVD_N` normal and
+  `WH_PVD_F` `--fast`). On one Wormhole Galaxy chip at 1000 MHz, OpenDDE v2 drops from 75.59 to 72.13 s
+  (-4.6 %) at 512 tokens and from 197.39 to 184.18 s (-6.7 %) at 768 tokens in normal mode, and from 69.13 to
+  66.47 s (-3.9 %) at 512 tokens and from 182.12 to 175.58 s (-3.6 %) at 768 tokens in `--fast` mode; 5-sample
+  OpenDDE-AbAg v2 folds drop 2.0 % to 2.7 % in normal mode and 1.0 % to 2.3 % in `--fast` mode. Both modes
+  pass the Wormhole 11-set accuracy grade (44 paired folds): normal top-pose median 0.185 A (1.670 A between
+  seeds, DockQ -0.0043, CA-lDDT -0.0004) and `--fast` top-pose median 0.386 A (1.659 A between seeds, DockQ
+  -0.0005, CA-lDDT +0.0001, docking 26/44 to 26/44). Wormhole folds can differ from previous releases for the
+  same seed; Blackhole is unchanged.
+- **RFdiffusion3 is faster on Wormhole in both normal and `--fast` modes.** DiT dense SDPA via
+  `sdpa_generic` (`merged_out`, `kv_resident`, `mask_preload`) and packed SwiGLU (`swiglu_fwd_packed`)
+  are enabled by default on Wormhole (opt-in on Blackhole). On one Wormhole Galaxy chip at 1000 MHz
+  (`rfd3_R4`, 4 interleaved reps), design time drops from 35.96 to 34.96 s (-2.8 %) in normal mode and
+  from 35.45 to 34.50 s (-2.7 %) in `--fast` mode. Eight paired Wormhole seeds (62 to 69) clear the seed
+  floor in both modes. Wormhole designs can differ from previous releases for the same seed; Blackhole is
+  unchanged.
+- **ESMFold2 and ESMFold2-Fast are faster on Wormhole with `--fast`.** The T1/T2 triangle-multiplication
+  stack with bfp8 weights and `g_out` (`trimul_t1`, `trimul_t1_c256`, `trimul_t1w8`, `trimul_t1_psig`,
+  `trimul_t1g8`, `trimul_t2`, `trimul_t2cm`) is enabled by default on Wormhole in `--fast` mode. On one
+  Wormhole Galaxy chip at 1000 MHz, a 512-residue `--fast` fold drops from 21.62 to 20.40 s (-5.5 %) for
+  ESMFold2 and from 12.90 to 12.24 s (-5.1 %) for ESMFold2-Fast, and a 1280-residue ESMFold2-Fast
+  `--fast` fold drops from 89.17 to 75.51 s (-15.3 %). Both pass the Wormhole 11-set fast-mode accuracy
+  grade (44 paired folds per model): ESMFold2 top-pose median 0.52 A (1.51 A between seeds, DockQ +0.0106,
+  CA-lDDT +0.0021, docking 31/44 to 32/44) and ESMFold2-Fast top-pose median 1.07 A (1.53 A between seeds,
+  DockQ +0.0020, CA-lDDT -0.0009, docking 24/44 to 24/44). Wormhole `--fast` folds can differ from previous
+  releases for the same seed; Wormhole normal mode and Blackhole are unchanged.
+
+## [0.57.0] - 2026-12-10
+
+### Changed
+- **Protenix-v2 is faster on Wormhole in normal mode.** Five diffusion-transformer and EDM levers
+  (`dit_mmgate`, `dit_adaln_m5`, `dit_rec_k`, `dit_kc`, `edm_device`) are enabled by default on Wormhole
+  in normal mode (`WH_V2_NORMAL`). On one Wormhole Galaxy chip at 1000 MHz, a 512-residue fold drops from
+  46.55 to 44.96 s (-3.4 %), a deep 5-sample complex fold drops from 151.39 to 141.61 s (-6.5 %), and an
+  11-complex 5-sample suite improves by a median -8.8 % (11/11 faster). It passes the 11-set accuracy grade
+  (44 paired folds): top-pose median 0.085 A against the 0.60 A bar (1.189 A between seeds, DockQ +0.0017,
+  CA-lDDT +0.0001, docking 36/44 to 36/44). Wormhole normal folds can differ from previous releases for the
+  same seed; `--fast` mode and Blackhole are unchanged.
+- **OpenFold3 and OpenBind-0 are 9.7 % and 9.0 % faster on Blackhole with `--fast`.** Pair-stack,
+  triangle-multiplication, triangle-attention, and diffusion-transformer precision/fusion levers are enabled
+  by default on Blackhole in fast mode (`whf` stack). On one Blackhole p150a chip at 1350 MHz, a 512-residue
+  `--fast` fold drops from 8.05 to 7.26 s (-9.7 %) for OpenFold3 and from 8.08 to 7.35 s (-9.0 %) for
+  OpenBind-0. Both pass the 11-set accuracy grade (44 paired folds per model): OpenFold3 top-pose median
+  1.350 A (0.970 A between seeds, DockQ -0.0064, CA-lDDT -0.0030, docking 23/44 to 23/44) and OpenBind-0
+  top-pose median 0.906 A (0.773 A between seeds, DockQ -0.0003, CA-lDDT -0.0042, docking 25/44 to 24/44).
+  Blackhole `--fast` folds can differ from previous releases for the same seed; Blackhole normal mode and
+  Wormhole are unchanged.
+
+## [0.56.0] - 2026-12-09
+
+### Changed
+- **OpenFold3 and OpenBind-0 are 3.0 % and 3.5 % faster on Wormhole with `--fast`.** Pair-stack,
+  triangle-attention, and diffusion-transformer precision/fusion levers are enabled by default on Wormhole
+  in fast mode (`kl1` stack). On one Wormhole chip at 1000 MHz, a 512-residue `--fast` fold drops from
+  14.04 to 13.63 s (-3.0 %) for OpenFold3 and from 14.16 to 13.66 s (-3.5 %) for OpenBind-0. Both pass the
+  11-set accuracy grade (44 paired folds per model): OpenFold3 top-pose median 0.871 A (1.716 A between
+  seeds, DockQ +0.0216, CA-lDDT +0.0009, docking 21/44 to 23/44) and OpenBind-0 top-pose median 0.438 A
+  (1.275 A between seeds, DockQ +0.0018, CA-lDDT +0.0005, docking 25/44 to 25/44). Wormhole `--fast` folds
+  can differ from 0.55.0's for the same seed; Wormhole normal mode and Blackhole are unchanged.
+
+## [0.55.0] - 2026-12-09
+
+### Changed
+- **OpenDDE is about 6.0 % faster on Blackhole with `--fast`.** Pair-stack and triangle-multiplication
+  precision/fusion levers are enabled by default on Blackhole in fast mode (`BH_X8_F`). On one Blackhole
+  p150a chip at 1350 MHz, a 512-residue `--fast` fold drops from 34.31 to 32.22 s (-6.0 %). It passes the
+  11-set accuracy grade (44 paired folds, seeds 101 to 104): top-pose median 0.522 A against the 0.60 A bar
+  (1.279 A between seeds, DockQ +0.0132, CA-lDDT +0.0007, docking 25/44 to 26/44). Blackhole `--fast` folds
+  can differ from 0.54.0's for the same seed; Wormhole and Blackhole normal mode are unchanged.
+
+## [0.54.0] - 2026-12-08
+
+### Changed
+- **OpenDDE is about 4.0 % faster on Blackhole in normal mode.** Pair-stack and triangle-multiplication
+  precision/fusion levers are enabled by default on Blackhole (`BH_X8_N` in normal mode). On one Blackhole
+  p150a chip at 1350 MHz, a 512-residue fold drops from 36.57 to 35.06 s (-4.0 %). It passes the 11-set
+  accuracy grade (44 paired folds, seeds 101 to 104): top-pose median 0.175 A against the 0.60 A bar
+  (1.305 A between seeds, DockQ +0.0012, CA-lDDT +0.0003, docking 25/44 to 25/44). Blackhole normal folds
+  can differ from 0.53.0's for the same seed.
+- **OpenDDE is about 3.0 % faster on Wormhole in normal mode.** Pair-stack and triangle-multiplication
+  precision/fusion levers are enabled by default on Wormhole (`WH_X8_N` in normal mode). On one Wormhole
+  chip at 1000 MHz, a 512-residue fold drops from 76.46 to 74.18 s (-3.0 %). It passes the 11-set accuracy
+  grade (44 paired folds, seeds 101 to 104): top-pose median 0.193 A against the 0.60 A bar (1.154 A
+  between seeds, DockQ +0.0057, CA-lDDT +0.0004, docking 25/44 to 26/44). Wormhole normal folds can differ
+  from 0.53.0's for the same seed; `--fast` modes are unchanged.
+
+### Fixed
+- **Triangle-multiplication scratch DRAM OOM fallback.** `_t1_launches` now catches DRAM allocation refusals
+  on its `xn` scratch buffer and falls back cleanly instead of failing on fragmented DRAM (such as cold
+  Wormhole folds around 678 to 679 tokens).
+
+## [0.53.0] - 2026-12-08
+
+### Changed
+- **OpenDDE is about 3.1 % faster on Wormhole in both normal and `--fast` modes.** Diffusion transformer
+  and pair-stack precision/fusion levers are enabled by default on Wormhole (`WH_DIT_N` in normal mode and
+  `WH_FAST_S2` in `--fast` mode). On one Wormhole chip at 1000 MHz, a 512-residue fold drops from 79.85 to
+  77.38 s (-3.1 %) in normal mode and from 70.32 to 68.16 s (-3.1 %) with `--fast`. Both modes pass the
+  11-set accuracy grade (44 paired folds, seeds 101 to 104): normal top-pose median 0.146 A against the
+  0.60 A bar (1.384 A between seeds, DockQ -0.0003, CA-lDDT +0.0016, docking 25/44 to 25/44); `--fast`
+  top-pose median 0.311 A (1.164 A between seeds, DockQ +0.0061, CA-lDDT 0.0000, docking 25/44 to 26/44).
+  Wormhole folds can differ from 0.52.0's for the same seed; Blackhole is unchanged.
+
+## [0.52.0] - 2026-12-06
+
+### Added
+- **RFD4-Proteina SPMD training scaling and fast resume.** `tt-bio train` adds `--micro-bs`, `--serial-accum`,
+  `--grad-checkpoint` (per-group and pair-only activation checkpointing), `--prefetch-depth`,
+  `--resume-no-skip-data`, and `--additional-steps` for higher-throughput multi-chip training and fast
+  high-step checkpoint resumption.
+
+### Changed
+- **Faster RFD4-Proteina training on Blackhole Galaxies.** Trunk, pair stack, non-trunk heads, optimizer, and
+  multi-Galaxy cross-host gradient sync are significantly faster via fused Blackhole kernels, on-device frozen
+  autoencoder encoding, and process-isolated background data prefetching.
+
+### Fixed
+- **RFD4-Proteina training and Wormhole kernel edge cases.** Detached trunk state for `sequence_readout` and
+  `insertion` heads, refreshed the frozen Muon schedule on `--additional-steps` resume, and fixed Wormhole
+  LayerNorm reduction, width-guard, and triangle-multiplication synchronization edge cases.
+
+## [0.51.0] - 2026-12-06
+
+### Added
+- **RFD4-Proteina trained and conditioned checkpoint inference (`--checkpoint`, `--cond-spec`, `--cond-values`,
+  `--no-ema`).** `tt-bio design --model rfd4` now loads `.safetensors` files or `Checkpointer` directories written
+  by `tt-bio train`, overlaying the trained trunk and custom conditioning weights onto the base model while keeping
+  the frozen autoencoder. EMA weights load by default when present (`--no-ema` selects raw master weights),
+  `--cond-spec` names the `ConditioningRegistry` factory, and `--cond-values` passes channel values from a `.npz`,
+  `.json`, or inline JSON object. See [`docs/rfd4-design.md`](docs/rfd4-design.md#trained-and-conditioned-checkpoints).
+
+## [0.50.0] - 2026-12-04
+
+### Added
+- **CellGemma (`tt-bio perturb`).** Self-contained `google/cellgemma-e4b` ttnn port and `tt-bio perturb` CLI for
+  single-cell transcriptional perturbation prediction, supporting small molecules (`--drug-name`, `--smiles`,
+  `--concentration`), CRISPR knockdowns (`--gene-knockdown`), cytokines (`--cytokine`), clinical treatments
+  (`--treatment`), bundled or file control cells (`--control-dataset`, `--cell-idx`, `--cell-input`), pretrained
+  expression decoders (`--decoder`, `--no-decoder`), batch screening (`--batch`, `--batch-size`), generation and
+  I/O options (`--temperature`, `--max-new-tokens`, `--output-dir`, `--model-dir`, `--seed`, `--backend`). See
+  [`docs/cellgemma.md`](docs/cellgemma.md). On a 32-chip Blackhole Galaxy (1281-1350 MHz), CellGemma reaches
+  12.58 simulations/s, 5.18x simulations per dollar vs a DGX B200 with prefix caching (6.42x vs cold-prompt BF16).
+- **OpenDDE v2 (`--model opendde-v2`).** The new OpenDDE from Aureka runs on Tenstorrent from its release day, on Wormhole and Blackhole, with every input upstream ships, including the new `distance_constraint`. See [`docs/opendde-v2.md`](docs/opendde-v2.md). Per dollar of hardware, a Wormhole Galaxy predicts 3.4x to 4.5x as many structures as a DGX B200 at 256/512/1024 tokens, on the same recipe (see [benchmarks](https://tt-bio.com/benchmarks/)).
+
+### Changed
+- **BoltzGen `--fast` is about 3 % faster on Blackhole.** Token-DiT AdaLN now runs as one fused `ln_split` program
+  (`adaln_at`, already on by default on Wormhole). On one Blackhole chip at 1343 MHz median, 514-token designs drop
+  from 18.38 to 17.83 s each and pass the 40-design fast accuracy grade (`design_iptm` -0.021 [-0.055, +0.013],
+  `design_ptm` +0.022, filter 40/40). Normal mode is unchanged.
+- **Large folds keep the fused triangle-multiplication kernel up to 1536 tokens.** Its outputs may now use a third of the
+  chip's memory on every model, replacing three per-model levers (`trimul_t1_2g`, `trimul_t1_3g`, `trimul_t1_part`).
+  On a Wormhole chip at 1536 tokens a Protenix-v2 fold goes 293 -> 215 s and Boltz-2 233 -> 144 s.
+- **Wormhole folds of 1120 to 1536 tokens are faster.** The pair stack now runs unchunked up to 1536 tokens on a
+  12 GiB chip, as it already did on Blackhole. Warm folds at 1000 MHz, 3 recycles, 1 sample: Protenix-v2 211.7 s to
+  136.1 s at 1280 tokens and 283.9 s to 186.7 s at 1408, Boltz-2 286.1 s to 231.3 s at 1536, OpenDDE 511.7 s to
+  456.6 s at 1280 residues. Results at these sizes are not bit-identical to the previous release; smaller folds are
+  unchanged except OpenDDE from 576 residues, which stays within 0.2 A (median) of its previous pose on the same seed.
+- **RFD4-Proteina fuses pair bias into the pair transition on Blackhole, about 1 % faster at 512 tokens.**
+  The pair transition now writes the next attention group's pair biases directly in 64 B rows (`pair_bias_fuse`,
+  already on by default on Wormhole, now also on Blackhole normal and `--fast`). On one p300c chip at 1212 to
+  1225 MHz (base 1231 to 1237 MHz), 512-token designs drop from 20.05 to 19.86 s each (1.010x) and pass the
+  binder accuracy grade (32 designs a side, Rg KS p 0.999). Designs can differ from 0.49.0's for the same seed.
+- **BoltzGen normal mode is about 2 % faster on Blackhole, with identical designs.** The trunk's outer-product
+  mean and triangle-multiplication products take the layouts Wormhole already uses. One Blackhole chip at about
+  1340 MHz: 18.56 to 18.23 s a design (414-residue target, 100-residue binder); the output files are byte-identical.
+- **RFD4-Proteina runs more designs per call from 224 to 512 tokens, 1.04x to 1.12x faster a design on
+  Blackhole.** The default batch is now the widest the triangle multiplication takes on its fused kernel (9 at
+  256 tokens, was 4; 4 at 384, was 1; 2 at 512, was 1). Paired on one p300c chip at about 1240 MHz: 256 tokens
+  1.042x, 320 1.071x, 384 1.120x, 512 1.048x; one Wormhole chip at 1000 MHz 1.016x at 256. A design can differ
+  from the same seed run at another width by about a seed change and passes the binder accuracy grade.
+- **DiffDock-L docking is now part of the release gate.** Leg `diffdock-pb2` docks two PoseBusters complexes
+  on a Blackhole card at four seeds with the default recipe and compares each ten-pose set with upstream
+  DiffDock-L's poses for the same complexes. It passes while the card's poses are no further from upstream's
+  than upstream's own seeds are from each other. See `docs/implementation-parity.md`.
+- **An RFD4-Proteina design keeps its speed on a busy host.** The host work between trunk calls now runs on
+  the card's share of the CPUs (cores divided by cards on the machine) instead of a thread for every core.
+  With other jobs on a 16-core, four-card Blackhole box a 512-token design took 22.8 to 31.3 s before and
+  21.0 to 21.6 s on four threads or fewer (AICLK 1256 to 1306 MHz median). Designs are identical; a served
+  worker already ran this way.
+- **RFD4-Proteina builds its initial pair about four times faster on the card.** The gather of the distance-bin
+  rows now runs as memory reads instead of a copy loop, about 0.42 s less per design at 352 tokens on one Wormhole
+  chip at 1000 MHz (24.46 s to 24.05 s). Designs are bit-identical on Wormhole and Blackhole.
+- **OpenDDE folds of 704 to 1088 tokens are 1.10x to 1.19x faster on Wormhole.** From 704 tokens up the
+  triangle multiplication had fallen off its fused kernel onto a slower per-channel path; it now stays on the
+  kernel up to 1088 tokens (lever `trimul_t1_3g`, normal mode, Wormhole only). One chip at 1000 MHz, three
+  recycles: 704 tokens 101.6 to 87.2 s, 1024 tokens 240.9 to 218.1 s. Folds in that range differ from 0.49.0's
+  for the same seed by a median 0.41 A, against 1.37 A between two seeds, and pass the accuracy grade (5
+  complexes, 16 seeds). `--fast` gets the same lever (768 tokens 107.6 to 90.9 s, 1088 tokens 273.4 to 234.0 s) and
+  passes the fast grade. Blackhole is unchanged.
+- **A fleet design run batches its designs instead of queueing them, and `tt-bio design` takes `--chips N`.**
+  An RFD4-Proteina or PXDesign run on a controller is cut by the cards it was given (`--chips`, else the workers
+  online), and a card batches the designs the run has no card for. RFD4 designs of up to 181 tokens share a card
+  even when others are free, four to a card at 128 tokens: four take 14.7 s on a Wormhole chip against 10.8 s for
+  one. No RFD4 job is longer than four batches, so a long run hands its cards back between jobs. A batched design
+  is not bit-identical to the same design run alone. See `docs/rfd4-design.md`.
+- **A chip that stops answering now ends the run with an error instead of hanging it.** tt-bio sets tt-metal's
+  device timeout to 120 s by default: when the chip completes nothing for that long, the call raises a
+  `RuntimeError` naming the timeout and the process exits non-zero about two minutes later, where it used to
+  wait for ever. The timeout watches progress, not duration, so long folds are unaffected: no healthy run of any
+  served model went even 2 s without progress at its largest Wormhole size on a cold kernel cache. A
+  `tt-bio worker` whose chip timed out exits with code 76 instead of taking the next job onto a dead chip; reset
+  the chip before restarting it. Set `TT_METAL_OPERATION_TIMEOUT_SECONDS` yourself to change the limit, `0` for
+  the old behaviour. On Blackhole, RFD4-Proteina at 512 and Boltz-2, Protenix-v2 and ESMFold-2 at 1024 each ran
+  clean on a cold kernel cache with the limit at 2 s (one chip, 1350 MHz median during every run).
+- **Batched RFD4-Proteina designs are 1.29x faster on Wormhole.** At batch sizes above one the triangle
+  contraction fell back to `ttnn.matmul`; it now runs on the same L1-resident kernel a single design uses. Four
+  336-token designs on one Wormhole chip at 1000 MHz take 23.3 s each instead of 30.1 s, so a batch of four is
+  now cheaper per design than one alone (28.0 s). Batched designs can differ from 0.49.0's for the same seed.
+- **A batched RFD4-Proteina call on Wormhole no longer hangs.** Two of RFD4's triangle kernels ran at a math
+  fidelity that can stall a Wormhole chip, the same stall the fold models were taken off earlier. A batched call
+  hit it often (13 of 22 test processes hung) and a single design rarely. On Wormhole both kernels now run at
+  the fidelity the fold models use: 73 batched calls from 128 to 352 tokens returned with none hung, and a
+  336-token design costs 0.3 % more (26.92 to 26.99 s at 1000 MHz). RFD4 designs on Wormhole, single and
+  batched, differ from 0.49.0's for the same seed and pass the design quality gate against it (32 designs a
+  side). Blackhole is unchanged.
+- **RFD4-Proteina designs whose length is not a multiple of 32 are about 1.5 % faster on Wormhole.** A padded
+  design now runs the same fused triangle gate an unpadded one does (lever `trimul_t1_fgmask`, on by default for
+  RFD4-Proteina on Wormhole). A 336-token design on one Wormhole chip at 1000 MHz drops from 27.75 to 27.32 s.
+  Such designs can differ from 0.49.0's for the same seed; the design quality grade passes.
+- **RFD4-Proteina's triangle update is about 3 % faster a design on Wormhole.** The gate sigmoid of the triangle
+  tail runs beside the projection instead of after it (lever `trimul_t2_psig`, on by default for RFD4-Proteina on
+  Wormhole). Four 336-token designs on one Wormhole chip at 1000 MHz drop from 23.25 to 22.52 s each. Designs can
+  differ from 0.49.0's for the same seed; with the entry above it passes the design quality grade as one set, 32
+  designs a side at batch 1 and batch 4. Boltz-2 and Protenix-v2 folds are bit-identical.
+- **Batched and large RFD4-Proteina designs are 3 to 8 % faster on Wormhole.** The triangle contraction reads its
+  two inputs at half the bytes at more sizes (lever `trimul_t1b8_near`, on by default for RFD4-Proteina on
+  Wormhole): single designs in the 352-token bucket and from 448 tokens up, and most batched designs from 224.
+  On one Wormhole chip at 1000 MHz four 336-token designs drop from 22.22 to 21.01 s each and a 512-token design
+  from 48.2 to 44.8 s; a single 336-token design gains under 1 %. Designs at those sizes can differ from
+  0.49.0's for the same seed and pass the design quality grade, 32 designs a side at batch 1 and batch 4. No
+  other model changes.
+- **An RFD4-Proteina recycle starts on one program.** The recycled pair input (the norm of the last
+  pair, its projection and the add) is one kernel instead of three (lever `pair_recycle`, on by default for
+  RFD4-Proteina on Wormhole and Blackhole, normal and `--fast`). With the entry above, four 336-token designs on one Wormhole
+  chip at 1000 MHz drop from 21.5 to 20.0 s each and a single one from 25.3 to 24.9 s; under `--fast` a design
+  gains 0.3 s. Designs can differ from 0.49.0's for the same seed. The two entries pass the design quality grade
+  as one set, 32 designs a side at batch 1 and batch 4, and `--fast` passes with the lever on its own. On one
+  Blackhole card a 512-token design drops from 20.8 to 20.5 s at 1200 MHz and passes the grade, 32 designs a side.
+  No other model changes.
+- **Boltz-2 deep-MSA folds are 7 to 8 % faster on Wormhole.** The MSA module's pair-weighted averaging runs its
+  value projection, gate and output projection as two fused kernels (lever `pwa_heads`, on by default for Boltz-2
+  on Wormhole in both modes). At 506 tokens and 8,192 MSA rows on a Galaxy chip at 1000 MHz a fold drops from
+  24.68 to 22.90 s in normal mode and from 23.21 to 21.29 s with `--fast`. Accuracy grades pass in both modes and
+  the 1920-token ceiling still folds. Protenix-v2 on Wormhole takes it in both modes too: about 1 % on a deep-MSA
+  fold (730 tokens, 9,947 rows: 186.80 to 184.12 s normal, 157.84 to 156.24 s with `--fast`), grades pass and the
+  2048-token ceiling still folds. See `docs/tuning-flags.md`.
+- **A host that serves several accounts from one worker can have the engine drop what it kept of the last
+  input.** Some models keep state from one run for the next (RFD4-Proteina keeps a design's pair constant, on
+  the host and on the card, for the next design of the same input). `tt_bio.account_state.drop_all()` frees
+  all of it, device tensors included; the next run of the same input rebuilds it and gives the same result.
+- **A fleet keeps RFD4-Proteina designs on the cards that already hold the engine.** A worker holding the
+  engine now reports it to the controller, so a design shard no longer lands on a card that has to rebuild the
+  engine first (2.9 to 7.9 s on a Wormhole chip). `metrics.json` rows split that build (`load_s`) from the design
+  (`runtime_s`) and name the card (`chip`) and controller job (`job`).
+- **RFD4-Proteina designs after the first against the same target skip rebuilding the pair constant.** Its host
+  projection and card copy are kept for the next design while the features it is built from are bit-identical,
+  on any seed, about 0.5 s less per design at 352 tokens on one Wormhole chip at 1000 MHz (25.00 s to 24.45 s,
+  read on a repeated seed). Designs are unchanged.
+- **`tt-bio dock` keeps a ligand's whole reverse diffusion on the card, and the confidence network joins the fused kernel on Blackhole.**
+  A ligand in a 64-ligand screen against one receptor takes about 19 s on one Blackhole chip (1350 MHz, 10 poses),
+  where it took about 25 s. Top pose within 2 A of the crystal ligand on the 85-complex PoseBusters subset: 24.7 %,
+  the same as the card's fp32 form (paired 95 % interval -3.5 to +3.5 points). `--max_parallel_samples` below the
+  pose count and `--save_trajectory` step the diffusion from the host as before. Poses can differ from the
+  previous default on Blackhole for the same seed.
+
+### Fixed
+- **Bond lengths far from the centre of large complexes.** OpenDDE, Protenix-v2, Mol-1 and the rest of the
+  Protenix family placed residues far from the centroid slightly off against their neighbours: inter-residue bonds
+  were up to 0.4 A long or short at 80-120 A out, against 0.02 A on a GPU. Two places carried absolute positions in
+  too narrow a format. The diffusion transformer's attention now adds back each token's own value for the weight its
+  rounding lost, and OpenDDE runs its diffusion in fp32 like Protenix-v2. `OPENDDE_DIFFUSION_FP32` is gone.
+- **RFD4-Proteina tears down its CIF writer pool on every exit.** A crashed or timed-out `rfd4.design()` run
+  could leave the CIF writer pool and its forkserver alive behind it. `rfd4.design()` now shuts both down on
+  normal return, exception and SIGTERM. Design outputs are unchanged.
+- **`tt-bio design --model rfd4` into a directory that already holds the design stops before designing.** The
+  writer never overwrites a design, so a re-run on one card spent the whole design and then died at the write
+  with `FileExistsError`. The run is now refused first, with the file named; `rfd4.design()` raises the same
+  error. JapanFold was not affected: every job attempt there writes into a fresh directory.
+- **A relative `file:` in a predict input works.** `tt-bio predict --model af2ig` with a relative `target.file`,
+  and a fold whose ligand names a relative `file:`, failed with "does not exist": the worker reads a copy of the
+  input in a directory of its own and looked for the file there. The path is now resolved against the input
+  file's directory before the input leaves for a worker. An input without a relative `file:` is sent unchanged.
+- **A fleet RFD4-Proteina run lists its designs in run order.** The returned rows and `metrics.json` followed
+  the order the cards finished, so the same run could list its designs differently from one time to the next.
+- **A concatenation below rank 4 no longer picks up another call's cached program.** ttnn 0.68 could hand a
+  rank-2 concatenation the program of a rank-4 one at the same `dim` (or the reverse), and whichever ran second
+  in a process returned wrong values. TT-Bio now lifts such parts to rank 4 itself, at the real axis. No served
+  predict model hit the pair at the release smoke size and outputs are unchanged (ESMFold2 and Protenix-v2
+  digests identical on Wormhole).
+
+## [0.49.0] - 2026-11-29
+
+### Added
+- **Device-resident RFD4-Proteina training (`--resident`, `--mesh`, `--dry-run`) beats NVIDIA DGX B200 on throughput per dollar on both one Blackhole chip and a full 32-chip Blackhole Galaxy.** On Blackhole, `--resident` is on by default with `--optimizer muon` (1.69 s/step mean and 1.58x throughput per dollar vs DGX B200 under upstream's Poisson(3) recycle schedule, 1.45 s/step at depth 2, 15.83 GB peak DRAM at crop 256, 1350 MHz; opt out with `--no-resident` or fall back to host AdamW with `--optimizer adamw`). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`, `2x4`, `4x4`, `8x4`, auto-selected when `--chips` matches a Galaxy mesh, with `--dp-cards` fallback on non-Galaxy boxes) runs 2D Ring CCL SPMD data parallelism at 1.75 s/step (18.30 examples/s, 1.53x throughput per dollar vs DGX B200, 69.1 ms sync, 0 B DRAM drift, 558/558 bit-identical consensus; 83.7 % scaling efficiency at depth 2). `--dry-run` reports measured Blackhole memory and timing tables without opening a device, invalid flag/mesh combinations refuse before launch, training tracks upstream's 2,000-step loss curve within 3.2 % running mean in float32 attention (exact loss parity at `8.2e-6` relative error), and inference/design outputs stay bit-identical (`0.000 A`) when gradients are off. See [`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own).
+
+### Changed
+- **`tt-bio dock` uses the fused edge kernel on Blackhole by default, and its accuracy is graded on PoseBusters.**
+  The score network's convolutions run about 3.6x faster per diffusion step (0.91 s to about 0.25 s, 10 poses, one
+  Blackhole chip at 1350 MHz); the torsion head and the confidence network keep the fp32 form, and Wormhole is
+  unchanged. Top pose within 2 A of the crystal ligand: 24.1 % against upstream's 24.5 % on 424 complexes on host
+  (paired 95 % interval -4.0 to +3.1 points); on an 85-complex subset the card's fp32 form matches host at 24.7 %
+  and the new default reads 23.5 % (one complex differs). Poses can differ from 0.48.0's on Blackhole for the same
+  seed.
+- **Boltz-2 deep-MSA folds are 5 to 7 % faster on Wormhole.** `process_msa_features` computes the MSA profile with `torch.bincount`, `TrunkModule` uploads compact MSA indices and scalars for an on-chip embedding gather instead of a 1.1 GB one-hot tensor, and `MSALayer` reuses pair-weighted averaging head weights across row chunks. On a Wormhole Galaxy chip at 1000 MHz (normal mode, 8,192 MSA rows), plain folds drop from 26.6 to 25.3 s at 506 tokens (-1.3 s) and from 43.2 to 41.0 s at 690 tokens (-2.2 s). Graded on 506 and 690 tokens within the seed floor (tensor parity within 1 bf16 ULP, `pcc=1.0`; bincount bit-exact).
+- **ESMFold2 avoids kernel recompilation on new sequence lengths.** The atom axis pads to 256-atom buckets and the
+  trunk, structure head and confidence head run at the token bucket with padded keys masked out, reusing compiled
+  programs across lengths. On a served Wormhole Galaxy chip at 1000 MHz (`--fast`), folding an unseen ~680-residue
+  sequence drops from 85.9 s to 50.8 s (1.69x). Graded on Wormhole and Blackhole (`--fast` CA RMSD 0.069 A on WH
+  and 0.086 A on BH for T4L, 0.000 A on BH for 681 aa and custom MSA).
+- **BindCraft 2 MSA row attention uses the fused triangle-attention SDPA on Blackhole.** Folding the two MSA rows into the head axis removes 1,158 programs and 918 calls per gradient iteration (-0.066 s/it synced, -0.032 s/it derived device at the row-attention sites on Blackhole at 1350 MHz). Graded PASS on 27 PD-L1 trajectories (13/27 accepted vs 8/30 TT-REF and 10/34 GPU, 17/27 completed vs 16/30). See [`docs/tuning-flags.md`](docs/tuning-flags.md#bindcraft-2-round-kernels).
+
+### Fixed
+- **`tt-bio dock` no longer fails when the card has no room left to rank a large ligand's poses.** The graphs a
+  rollout keeps on the card for the next ligand could leave too little memory for the ranking pass, which then
+  raised. The cached graphs are now freed and the ranking runs again; poses and scores are unchanged.
+
+## [0.48.0] - 2026-11-28
+
+### Changed
+- **`tt-bio dock` runs on the card.** On a host with a Tenstorrent card the convolutions of both the score and the
+  confidence network run on the card, otherwise on CPU. The card's confidence network ranks poses exactly as
+  upstream's does. See [`docs/docking.md`](docs/docking.md).
+- **Ranking docked poses on the card no longer recompiles for every ligand.** The confidence network pads its
+  pose-dependent edge sets to a small set of sizes, so a new ligand or pose set reuses the programs the first one
+  compiled: an unseen pose set took 7.5 to 130 s on three test ligands and now takes 0.9 to 1.4 s (one Galaxy
+  chip at 1350 MHz). The receptor's all-atom graph is also built once per structure file instead of once per
+  ligand. Ranking is unchanged on those ligands.
+- **Ranking docked poses on the card is about 14 % faster per pose.** The receptor-only convolutions of the
+  confidence network's first layer run once per receptor instead of once per pose: 0.047 / 0.090 / 0.086 s ->
+  0.040 / 0.078 / 0.074 s of card time per pose on three test ligands (one Galaxy chip at 1350 MHz). Scores are
+  bit-identical.
+- **Protenix-v2 `--fast` is about 1 s faster on Blackhole.** It takes the attention read Wormhole got in 0.46.0. A warm
+  512-token fold is a median 1.0 s faster at 1312-1343 MHz, faster on 11 of 11 complexes. Graded on 11 complexes x 4
+  seeds inside the fast-mode accuracy bar (CA-lDDT -0.002, docking success 37 -> 36 of 44).
+
+### Fixed
+- **`tt-bio dock` no longer writes a pose far outside the receptor.** On a few inputs the score network returns a
+  huge finite number for one sample at one step, and that sample could end up 1e8 A or more away and still be
+  ranked first. Such a sample is now stopped and left out, so a complex can return fewer than
+  `--samples_per_complex` poses. The count is printed on stderr and reported as `failed_samples` in the JSON.
+  The other samples are unchanged. See [`docs/docking.md`](docs/docking.md).
+- **Writing a result no longer stalls on a host that has been serving for a day.** numpy asks the kernel for huge
+  pages behind every large array, and once the host has no free 2 MB block each such write waits on memory
+  compaction: filling four 127 MB arrays took 4.5 to 5.8 s on a Galaxy up 26 hours and 0.24 s without the request.
+  tt-bio now turns the request off at import. Set `NUMPY_MADVISE_HUGEPAGE=1` to keep it. Results are unchanged.
+
+## [0.47.0] - 2026-11-28
+
+### Added
+- **`tt-bio train batches/ --model rfd4` trains RFD4-Proteina's release trunk weights on Tenstorrent cards.** Each
+  step runs `k` noise candidates through the production trunk with gradients off, picks the winner on upstream's
+  flow-matching objective, and tapes the winner's last recycle using upstream's Muon + Adam update rule. Supports
+  single-chip and multi-chip data parallel (`--chips`), checkpoint and bit-identical resume from the same `--out`,
+  `status.json` / `progress.jsonl`, and refuses unhonoured flags by name. Inference and design outputs are
+  byte-identical when gradients are off. See [`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own).
+- **`tt-bio dock --model diffdock` places a ligand in a receptor and ranks the poses.** DiffDock-L, end to end:
+  upstream's four-column CSV or a tt-bio job YAML in, upstream's `rank1.sdf` / `rank1_confidence-0.42.sdf` layout
+  out, plus a `confidence.json` with the ranking. Defaults are the published inference recipe, so a plain command
+  reproduces the paper's settings, and `tt-bio weights --download diffdock` fetches the v1.1 release. The score
+  network is graded against upstream's own at PCC 0.9999999999984 or better across three complexes at five points
+  of the schedule. On a host with a Tenstorrent card the convolutions of both the score and the confidence network
+  run on the card, otherwise on CPU; the card's confidence network ranks poses exactly as upstream's does. Every
+  upstream inference option has a flag: `--ligand`, `--name`, `--weights`, `--confidence_checkpoint`, `--no_confidence`, `--actual_steps`,
+  `--initial_noise_std`, `--init_at_residue`, `--sampler`, `--deterministic`, `--no_model`, `--pocket`,
+  `--pocket_radius`, `--minimize`, `--gnina_path` and `--limit_failures`. See
+  [`docs/docking.md`](docs/docking.md).
+
+### Changed
+- **ESMFold2 and ESMFold2-Fast fold about 4 % faster on Wormhole**, in both normal and `--fast` mode. A 512-residue
+  fold on a Galaxy chip at 1000 MHz: ESMFold2 22.9 -> 21.8 s (normal) and 22.2 -> 21.3 s (`--fast`), ESMFold2-Fast
+  13.5 -> 13.0 s and 13.4 -> 12.9 s. The triangle update keeps one pair tensor in 8-bit block floating point across
+  two kernels; structures change slightly and pass each mode's accuracy bar on 11 complexes x 4 seeds.
+
+## [0.46.0] - 2026-11-27
+
 ### Added
 - **`tt-bio dock --model diffdock` places a ligand in a receptor and ranks the poses.** DiffDock-L, end to end:
   upstream's four-column CSV or a tt-bio job YAML in, upstream's `rank1.sdf` / `rank1_confidence-0.42.sdf` layout
   out, plus a `confidence.json` with the ranking. Defaults are the published inference recipe, so a plain command
   reproduces the paper's settings, and `tt-bio weights --download diffdock` fetches the v1.1 release. The score
   network is graded against upstream's own at PCC 0.9999999999984 or better across three complexes at five points
-  of the schedule. On a host with a Tenstorrent card the score network runs on the card, otherwise on CPU;
-the confidence network stays on the host. Every upstream inference option has a
+  of the schedule. It runs on CPU for now; the card path comes next. Every upstream inference option has a
   flag: `--ligand`, `--name`, `--weights`, `--confidence_checkpoint`, `--no_confidence`, `--actual_steps`,
   `--initial_noise_std`, `--init_at_residue`, `--sampler`, `--deterministic`, `--no_model`, `--pocket`,
   `--pocket_radius`, `--minimize`, `--gnina_path` and `--limit_failures`. See
@@ -24,10 +454,6 @@ the confidence network stays on the host. Every upstream inference option has a
 - **Protenix-v2 is about 2 % faster on Wormhole.** The pair-biased token attention now runs as one fp32 program read
   straight out of the fused projection, in both modes: 512 tokens at 1000 MHz go 40.2 -> 39.4 s (`--fast`) and
   46.2 -> 45.6 s. Graded on 11 complexes x 4 seeds with no accuracy loss; Blackhole is unchanged.
-- **ESMFold2 and ESMFold2-Fast fold about 4 % faster on Wormhole**, in both normal and `--fast` mode. A 512-residue
-  fold on a Galaxy chip at 1000 MHz: ESMFold2 22.9 -> 21.8 s (normal) and 22.2 -> 21.3 s (`--fast`), ESMFold2-Fast
-  13.5 -> 13.0 s and 13.4 -> 12.9 s. The triangle update keeps one pair tensor in 8-bit block floating point across
-  two kernels; structures change slightly and pass each mode's accuracy bar on 11 complexes x 4 seeds.
 
 ## [0.45.2] - 2026-11-25
 

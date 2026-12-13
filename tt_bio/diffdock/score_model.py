@@ -43,14 +43,17 @@ the same edge set wherever the cap does not bind and a superset where it does; s
 
 from __future__ import annotations
 
+import os
+
 import torch
 from torch import Tensor, nn
 
+from tt_bio import account_state
 from tt_bio.diffdock.config import DiffDockConfig
 from tt_bio.diffdock.constants import lig_feature_dims, rec_residue_feature_dims
 from tt_bio.diffdock.conv import TensorProductConvLayer
 from tt_bio.diffdock.features import GaussianSmearing, timestep_embedding
-from tt_bio.diffdock.harmonics import spherical_harmonics
+from tt_bio.diffdock.harmonics import reversed_harmonics, spherical_harmonics
 from tt_bio.diffdock.heads import CenterHead, TorsionHead, _degrees, _mlp
 
 
@@ -271,7 +274,7 @@ class ScoreModel(nn.Module):
         lr_attr = self.cross_edge_embedding(torch.cat(
             [node_sigma_emb[lr[0]], self.cross_distance_expansion(lr_vec.norm(dim=-1))], dim=1))
         lr_sh = spherical_harmonics(lr_vec, self.sh_ls)
-        rev_lr_sh = spherical_harmonics(-lr_vec, self.sh_ls)
+        rev_lr_sh = reversed_harmonics(lr_sh, self.sh_ls)
 
         node_attr = torch.cat([lig_node_attr, rec_node_attr], dim=0)
         lr_shifted = torch.stack([lr[0], lr[1] + n_lig])
@@ -384,6 +387,9 @@ class HostScoreNetwork:
         self.config = model.config
         self.lm_embeddings = lm_embeddings
         self.confidence_model = confidence_model
+        #: (structure file identity, centre, embedded receptor) of the last :meth:`confidence`
+        self._confidence_receptor = (None, None, None)
+        account_state.register(self.drop)
         #: host torch: the ESM-2 pass runs on the CPU so the whole dock does.
         self.on_device = False
 
@@ -432,8 +438,17 @@ class HostScoreNetwork:
 
         return score
 
-    def confidence(self, graph, poses: Tensor):
+    def drop(self):
+        """Forget the last receptor: its embedding for the confidence model and the score model's
+        receptor tower output (`tt_bio.account_state`)."""
+        self._confidence_receptor = (None, None, None)
+        self.model.receptor_cache = None
+
+    def confidence(self, graph, poses: Tensor, *, convolve=None):
         """Confidence of each pose, ``[B]``, or None when no confidence model is loaded.
+
+        *convolve* is :func:`~tt_bio.diffdock.confidence_model.score_poses`' executor hook;
+        the card network passes its own.
 
         *poses* arrive in the score graph's centred frame, which is not the confidence
         graph's: the two centre on their own receptor graphs. They are put back in the input
@@ -442,7 +457,9 @@ class HostScoreNetwork:
         The confidence network reads an all-atom receptor graph
         (:data:`tt_bio.diffdock.input.CONFIDENCE_GRAPH`), which the score graph is not, so
         the graph is rebuilt from the structure -- with the ESM-2 embedding the complex
-        already carries, not a second pass over the same sequence.
+        already carries, not a second pass over the same sequence. It and its embedding are
+        the receptor's alone, so they are kept while consecutive calls name the same
+        structure file: a screen builds them once, not once per ligand.
         """
         if self.confidence_model is None:
             return None
@@ -456,11 +473,18 @@ class HostScoreNetwork:
             raise ValueError(
                 f"{graph.name}: the confidence network needs the receptor structure the "
                 "graph was built from; build the graph with input.build_complex_graph")
-        rec = build_receptor_graph(parse_receptor(graph.receptor_path),
-                                   lm_embeddings=graph.lm_embeddings,
-                                   **dfd_input.CONFIDENCE_GRAPH)
-        centre = rec["pos"].mean(dim=0, keepdim=True)
-        rec["pos"] = rec["pos"] - centre
-        rec["atom"]["pos"] = rec["atom"]["pos"] - centre
+        stat = os.stat(graph.receptor_path)
+        key = (str(graph.receptor_path), stat.st_mtime_ns, stat.st_size)
+        if self._confidence_receptor[0] != key:
+            rec = build_receptor_graph(parse_receptor(graph.receptor_path),
+                                       lm_embeddings=graph.lm_embeddings,
+                                       **dfd_input.CONFIDENCE_GRAPH)
+            centre = rec["pos"].mean(dim=0, keepdim=True)
+            rec["pos"] = rec["pos"] - centre
+            rec["atom"]["pos"] = rec["atom"]["pos"] - centre
+            self._confidence_receptor = (key, centre,
+                                         cm.embed_receptor(self.confidence_model, rec))
+        _, centre, rec = self._confidence_receptor
         pos = torch.as_tensor(poses, dtype=torch.float32) + graph.original_center - centre
-        return cm.score_poses(self.confidence_model, rec, graph.ligand, pos)
+        return cm.score_poses(self.confidence_model, None, graph.ligand, pos,
+                              convolve=convolve, embedded=rec)

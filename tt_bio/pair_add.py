@@ -49,10 +49,11 @@ def ok(z, blk) -> bool:
             and int(z.shape[3]) % TILE == 0)
 
 
-def _build(z, blk, n_tiles):
+def _build(z, blk, n_tiles, rne):
     dev = z.device()
     g = dev.compute_with_storage_grid_size()
     page = TILE * TILE * 2
+    gran = GRAN // 2 if rne else GRAN    # the RNE arm holds two DEST slots a tile
     num_cores, core_grid, cg1, cg2, w1, w2 = core_split.split_work_to_cores(g, n_tiles)
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     t0 = 0
@@ -70,35 +71,36 @@ def _build(z, blk, n_tiles):
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(
         kernel_source=str(_DIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[GRAN, page] + za + ba, runtime_args=rd, common_runtime_args=[0, 0, 0],
+        compile_time_args=[gran, page] + za + ba, runtime_args=rd, common_runtime_args=[0, 0, 0],
         config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[GRAN, page] + za, runtime_args=wr, common_runtime_args=[0, 0],
+        compile_time_args=[gran, page] + za, runtime_args=wr, common_runtime_args=[0, 0],
         config=ttnn.WriterConfigDescriptor())
     compute = ttnn.KernelDescriptor(
         kernel_source=str(_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[GRAN], runtime_args=cp,
+        compile_time_args=[gran, int(rne)], runtime_args=cp,
         config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4,
                                             math_approx_mode=False, fp32_dest_acc_en=True))
 
     def cb(i):
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=ttnn.bfloat16, page_size=page)
-        return ttnn.CBDescriptor(total_size=DEPTH * GRAN * page, core_ranges=core_grid,
+        return ttnn.CBDescriptor(total_size=DEPTH * gran * page, core_ranges=core_grid,
                                  format_descriptors=[fmt])
     return {"ks": [reader, writer, compute], "cbs": [cb(0), cb(1), cb(16)]}
 
 
-def add_rows(z, blk, start: int) -> None:
-    """``z[:, start:start + R] += blk`` for ``blk`` of shape ``[1, R, S, C]``; ``blk`` is kept."""
+def add_rows(z, blk, start: int, rne: bool = False) -> None:
+    """``z[:, start:start + R] += blk`` for ``blk`` of shape ``[1, R, S, C]``; ``blk`` is kept.
+    rne=True rounds the sum half-to-even (``rne_add``'s bytes) instead of the packer's ties-away."""
     S, C = int(z.shape[2]), int(z.shape[3])
     row = _tiles(S) * (C // TILE)
     n = int(blk.shape[1]) * row
     key = (z.device().id(), n, tuple(ttnn.TensorAccessorArgs(z).get_compile_time_args()),
-           tuple(ttnn.TensorAccessorArgs(blk).get_compile_time_args()))
+           tuple(ttnn.TensorAccessorArgs(blk).get_compile_time_args()), bool(rne))
     e = _CACHE.get(key)
     if e is None:
-        e = _CACHE[key] = _build(z, blk, n)
+        e = _CACHE[key] = _build(z, blk, n, bool(rne))
     reader, writer, _ = e["ks"]
     reader.common_runtime_args = [z.buffer_address(), blk.buffer_address(), start * row]
     writer.common_runtime_args = [z.buffer_address(), start * row]

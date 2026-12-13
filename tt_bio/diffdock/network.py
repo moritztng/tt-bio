@@ -35,6 +35,12 @@ network does not implement it and is run step by step;
 `tests/test_diffdock_trace.py::test_traced_rollout_matches_untraced` is what says the two
 agree, and it skips until a device network offers this member.
 
+`network.rollout(graph, start, cfg, bounds, noise) -> sampling.Rollout` runs that body eagerly
+and reads once, and `tt-bio dock` calls it when the network has it (`run._roll_out`). It holds
+a pose whose score leaves the schedule the way `sampling.sample` does and reports it failed.
+On a 287k-edge complex at one seed its poses sit 0.59 A median from the stepped rollout
+(`state/dfd/PERF.md` section 17), in 11.8 s where the stepped form takes 17.1 s.
+
 `load` returns the host implementation, `score_model.HostScoreNetwork`, around the released
 v1.1 weights, or with ``DockOptions(device="tt")`` `device.DeviceScoreNetwork`, the same
 weights with every convolution on the card. The dock path above it (graph, ESM-2 embeddings,
@@ -114,7 +120,21 @@ def load(options, *, cache=None, download: bool = False) -> ScoreNetwork:
     from tt_bio.tenstorrent import get_device
 
     ensure_p300_mesh_descriptor()
-    # The fp32 GEMM form is the approved default: the fused edge-tile kernel is 3.9x faster
-    # whole-step but its pose and SE(3) re-grade is not finished, and a measured win is not
-    # made the default before the accuracy bar clears it.
-    return DeviceScoreNetwork(host, get_device())
+    edge_tp, confidence_edge_tp = card_forms(options.edge_tp)
+    return DeviceScoreNetwork(host, get_device(), edge_tp=edge_tp,
+                              confidence_edge_tp=confidence_edge_tp)
+
+
+def card_forms(edge_tp: str | None) -> tuple[str, str]:
+    """The edge tensor-product form of the rollout and of the confidence pass on this host's card.
+
+    An explicit *edge_tp* sets both. The default is the form the PoseBusters device grade
+    covered: on Blackhole the rollout on the fused tile kernel (about 3.6x faster per step,
+    top-1 under 2 A 0.2353 against GEMM's 0.2471 on 85 complexes, paired CI [-0.035, 0.0]) and
+    the confidence pass on GEMM; on Wormhole, which has no tile kernel, GEMM for both.
+    """
+    if edge_tp is not None:
+        return edge_tp, edge_tp
+    from tt_bio.tenstorrent import is_wormhole
+
+    return ("gemm" if is_wormhole() else "tile"), "gemm"

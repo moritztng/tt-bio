@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import base64
 import json
-import time
 from pathlib import Path
 from typing import Any
 
@@ -94,7 +93,7 @@ def dock_via_controller(jobs: list[DockJob], options: DockOptions, out_dir, *,
 
     done, failures, after = [], [], 0
     while True:
-        snap = client.events(run_id, after)
+        snap = client.events(run_id, after, wait=0.5)
         for ev in snap.get("events", []):
             after = max(after, int(ev.get("seq", after)))
             if ev.get("event") != "done":
@@ -103,7 +102,8 @@ def dock_via_controller(jobs: list[DockJob], options: DockOptions, out_dir, *,
             name = str(row.get("name") or row.get("id", ""))
             if row.get("status") == "ok":
                 _write_job_outputs(client, run_id, str(row.get("id")), out_dir)
-                done.append({"name": name, "files": list(row.get("files") or [])})
+                done.append({"name": name, "files": list(row.get("files") or []),
+                             "failed_samples": int(row.get("failed_samples") or 0)})
                 if verbose:
                     print(f"[dock:{name}] done ({row.get('runtime_s', '?')}s)", flush=True)
             else:
@@ -113,7 +113,6 @@ def dock_via_controller(jobs: list[DockJob], options: DockOptions, out_dir, *,
             raise RuntimeError("the docking run was canceled on the controller")
         if status in ("ok", "failed"):
             break
-        time.sleep(0.5)
 
     output.write_failures(out_dir, failures)
     if failures and not done:

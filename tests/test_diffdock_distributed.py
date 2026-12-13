@@ -180,9 +180,10 @@ def host_network(monkeypatch):
                         lambda options, **kw: loads.append(1) or object())
     from dataclasses import replace
 
-    def sample(job, options, write_dir, receptor, model, *, cache=None):
+    def sample(job, options, write_dir, receptor, model, *, cache=None, progress=None):
         time.sleep(0.3)
-        return dock_run._dock_one(job, replace(options, no_model=True), write_dir)
+        return dock_run._dock_one(job, replace(options, no_model=True), write_dir,
+                                  progress=progress)
 
     monkeypatch.setattr(dock_run, "_sample_one", sample)
     return loads
@@ -235,3 +236,87 @@ def test_one_card_or_one_complex_stays_in_process(screen, tmp_path, monkeypatch,
                                  "--diffusion_samples", "2"], catch_exceptions=False)
     assert r.exit_code == 0, r.output
     assert (tmp_path / "solo" / "solo" / "rank1.sdf").is_file()
+
+
+def test_dock_controller_emits_stage_progress(tmp_path):
+    """Per-stage progress events (prepare, sample, save) reach the controller for a dock job."""
+    rec = _receptor(tmp_path / "rec.pdb")
+    job = DockJob(name="c0", receptor_path=rec, ligand=ASPIRIN)
+    options = DockOptions(no_model=True, diffusion_samples=2, seed=7)
+    taken: list = []
+    with pool([0], tmp_path, taken) as url:
+        client = ControllerClient(url)
+        fleet.dock_via_controller([job], options, tmp_path / "out", controller_url=url,
+                                  run_id="dock-stage-run", verbose=False)
+        events = client.events("dock-stage-run", 0, wait=0.0).get("events", [])
+    stages = [e["stage"] for e in events if e.get("event") == "stage"]
+    assert stages == ["prepare", "sample", "save"]
+
+
+def test_dock_controller_oom_chunks_and_reports_unrecoverable_error(tmp_path, monkeypatch):
+    """Server-side OOM chunking: a batch that triggers an alloc refusal chunks down and
+    succeeds; an unrecoverable OOM reports a real error without wedging the worker."""
+    import torch
+    from types import SimpleNamespace
+
+    rec = _receptor(tmp_path / "rec.pdb")
+    limit = {"max_b": 2}
+
+    class _FakeModel:
+        on_device = False
+        config = SimpleNamespace(
+            all_atoms=False, lig_max_radius=5.0, no_torsion=False, crop_beyond=20.0,
+            tr_sigma_min=0.1, tr_sigma_max=19.0, rot_sigma_min=0.03, rot_sigma_max=1.55,
+            tor_sigma_min=0.0314, tor_sigma_max=3.14,
+        )
+
+        def score_fn(self, graph):
+            n_tor = len(graph.ligand["mask_rotate"])
+
+            def _call(step):
+                b = step.lig_pos.shape[0]
+                if b > limit["max_b"]:
+                    raise RuntimeError(
+                        "Out of Memory: Not enough space to allocate 1274019840 B DRAM buffer "
+                        "across 12 banks, where each bank needs to store 106168320 B, but bank "
+                        "size is 1073741792 B (allocated: 852732192 B, free: 221009600 B, "
+                        "largest free block: 92528640 B)"
+                    )
+                return (torch.zeros(b, 3), torch.zeros(b, 3), torch.zeros(b, n_tor))
+
+            return _call
+
+    monkeypatch.setattr(worker_mod, "_dock_model", lambda opts: _FakeModel())
+    monkeypatch.setattr("tt_bio.diffdock.esm.receptor_embeddings",
+                        lambda chains, **kw: [torch.zeros(len(s), 1280) for s in chains])
+
+    taken: list = []
+    with pool([0], tmp_path, taken) as url:
+        # 1) 4 poses with max_b=2: chunks down from 4 -> 2 and succeeds.
+        opts = DockOptions(diffusion_samples=4, max_parallel_samples=4,
+                           sampling_steps=2, actual_steps=1, no_confidence=True, seed=1)
+        s1 = fleet.dock_via_controller([DockJob(name="chunks_ok", receptor_path=rec,
+                                                ligand=ASPIRIN)],
+                                       opts, tmp_path / "out1", controller_url=url,
+                                       verbose=False)
+        assert len(s1["docked"]) == 1 and not s1["failed"]
+        assert (tmp_path / "out1" / "chunks_ok" / "rank1.sdf").is_file()
+
+        # 2) max_b=0: even 1 pose OOMs -> reports a real error, worker stays alive for #3.
+        limit["max_b"] = 0
+        with pytest.raises(RuntimeError):
+            fleet.dock_via_controller([DockJob(name="oom_hard", receptor_path=rec,
+                                               ligand=ASPIRIN)],
+                                      opts, tmp_path / "out2", controller_url=url,
+                                      verbose=False)
+        failures_csv = (tmp_path / "out2" / "failures.csv").read_text()
+        assert "oom_hard" in failures_csv and "Out of Memory" in failures_csv
+
+        # 3) Worker is not wedged: next normal job succeeds on the same worker.
+        limit["max_b"] = 4
+        s3 = fleet.dock_via_controller([DockJob(name="after_oom", receptor_path=rec,
+                                                ligand=ASPIRIN)],
+                                       opts, tmp_path / "out3", controller_url=url,
+                                       verbose=False)
+        assert len(s3["docked"]) == 1
+        assert (tmp_path / "out3" / "after_oom" / "rank1.sdf").is_file()

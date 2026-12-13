@@ -26,20 +26,21 @@ DATA = REPO / "site" / "data" / "perf-512aa.json"
 PAGE = REPO / "site" / "benchmarks" / "index.html"
 PENDING = REPO / "perf" / "page_rows_pending.json"
 
-CATEGORIES = ("models", "design", "affinity", "embed")
+CATEGORIES = ("models", "design", "affinity", "docking", "embed")
 WORDS = {0: "no", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
          7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve",
          13: "thirteen", 14: "fourteen", 15: "fifteen", 16: "sixteen", 17: "seventeen",
          18: "eighteen", 19: "nineteen", 20: "twenty"}
 NOUNS = {"models": "structure-prediction model", "design": "binder-design model",
-         "affinity": "binding-affinity model", "embed": "protein-embedding model"}
+         "affinity": "binding-affinity model", "docking": "molecular-docking model",
+         "embed": "protein-embedding model"}
 # What the meta description calls each category. Shorter than NOUNS because the sentence
 # already says "models", and it is a search result, not a caption.
 SHORT = {"models": "folding", "design": "binder design", "affinity": "binding affinity",
-         "embed": "protein embedding"}
+         "docking": "molecular docking", "embed": "protein embedding"}
 # What the page title calls each category. The title names the work, not the row count.
 TOPIC = {"models": "structure prediction", "design": "design", "affinity": "binding affinity",
-         "embed": "embeddings"}
+         "docking": "docking", "embed": "embeddings"}
 META_RE = re.compile(r'(<meta name="description" content=")([^"]*)(">)')
 TITLE_RE = re.compile(r"(<title>)([^<]*)(</title>)")
 
@@ -65,9 +66,10 @@ def missing(row: dict) -> list[str]:
 def unlabelled(doc: dict) -> list[str]:
     """Cells that do not say what they are.
 
-    An NVIDIA cell is either the Anthropic kit's exact mode or the authors' own release, and
-    the page labels every bar from `ref`, so a cell without one would draw an unattributed
-    number. A campaign cell (one without the free-text `provenance` the older cells carry)
+    An NVIDIA cell is the Anthropic kit's exact mode, the authors' own release, or a timing
+    NVIDIA published for its own NIM (`nim`, which must say so in `provenance` because it has
+    no run of ours behind it). The page labels every bar from `ref`, so a cell without one
+    would draw an unattributed number. A campaign cell (one without the free-text `provenance` the older cells carry)
     states its run in fields: sample count, clock, versions and date. A number without the
     clock it ran at is not a measurement.
     """
@@ -81,8 +83,12 @@ def unlabelled(doc: dict) -> list[str]:
                 where = f"{cat}/{row['id']}/{k}"
                 if c.get("fake") or "FAKE" in str(c.get("versions", "")):
                     bad.append(f"{where} is a fake render fixture (perf/pnr/cells_to_page.py --fake)")
-                if vendor.get(k) == "nvidia" and c.get("ref") not in ("kit", "stock"):
-                    bad.append(f"{where} has no ref (kit or stock)")
+                if vendor.get(k) == "nvidia" and c.get("ref") not in ("kit", "stock", "nim", "bioir"):
+                    bad.append(f"{where} has no ref (kit, stock, nim or bioir)")
+                if c.get("ref") == "nim" and not c.get("provenance"):
+                    bad.append(f"{where} is a vendor-published cell without provenance")
+                if c.get("ref") == "bioir" and not c.get("provenance"):
+                    bad.append(f"{where} is a bioir cell without provenance")
                 if not c.get("provenance"):
                     clock = "aiclk_mhz" if vendor.get(k) == "tenstorrent" else "clock_mhz"
                     gone = [f for f in ("n", clock, "versions", "when") if not c.get(f)]

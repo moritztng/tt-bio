@@ -82,6 +82,7 @@ JOBS = {
     # Mol-1 runs the protenix-v2 trunk at its own widths. tests/test_mol1_bucket_hw.py censuses those too, but only
     # where MOL1_CKPT is set, which no gate host does; this row goes through the CLI's own weight fetch.
     "mol1": _PREDICT + ["mol1"],
+    "bioemu2": _PREDICT + ["bioemu2"],
 }
 
 #: BUCKETED rows with no `JOBS` entry, each with the reason it cannot take the shared 98-aa fasta.
@@ -97,6 +98,13 @@ NO_SHARED_INPUT = {
     "rfd4": "`tt-bio design` takes a condition spec, not a fasta; Trunk.run_bucketed is graded on "
             "a ragged 100-token input against float64 by tests/test_rfd4_trunk_parity.py::"
             "test_trunk_run_bucketed_ragged_length",
+    "diffdock": "`tt-bio dock` takes a receptor and a ligand, not a fasta, and its only reduce is "
+                "the masked scatter; censused by tests/test_diffdock_conv.py::"
+                "test_padding_does_not_change_a_real_row, real rows bit-identical to the unpadded layer",
+    "cellgemma": "`tt-bio perturb` takes an AnnData .h5ad expression matrix, not a protein fasta; "
+                 "covered by tests/test_cellgemma_parity.py and tests/test_cellgemma_perf.py",
+    "opendde-v2": "non-public checkpoint (Aureka Research); public gate trees do not carry its "
+                  "weights, and its trunk shares OpenDDE's bucketed path censused by opendde",
 }
 _RFD3_TARGET = os.path.join(REPO, "perf", "wh-correctness", "results", "payloads",
                             "des_rfd3_binder.json")

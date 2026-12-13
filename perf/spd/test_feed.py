@@ -203,11 +203,11 @@ def test_probe_drops_the_booking_of_a_concluded_row(tmp_path):
     assert [l.split("\t")[2] for l in w.read_text().splitlines()] == ["rfd4-live"]
 
 
-def _probe_bh(tmp_path, queued):
+def _probe_bh(tmp_path, queued, waiter="4-a.sh"):
     import fcntl
     jobs = tmp_path / "spd/feed/jobs"; jobs.mkdir(parents=True)
     me = str(subprocess.os.getpid())
-    for n, card, started in (("4-a.sh", -1, False), ("4-b.sh", 1, True))[0 if queued else 1:]:
+    for n, card, started in ((waiter, -1, False), ("4-b.sh", 1, True))[0 if queued else 1:]:
         (jobs / n).write_text(""); (jobs / f"{n}.card").write_text(str(card)); (jobs / f"{n}.pid").write_text(me)
         if started:
             (jobs / f"{n}.start").touch()
@@ -230,7 +230,12 @@ def test_probe_reports_waiter_age(tmp_path):
     out = _probe_bh(tmp_path, queued=True)
     assert out["free"] == [] and out["queued"] == 1
     assert out["jobs"]["4-a.sh"]["state"] == "queued" and out["jobs"]["4-a.sh"]["age"] >= 0
-    assert out["qprio"] == [0, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert out["qprio"] == [0, 0, 0, 0, 1, 0, 0, 0, 0, 0]
+
+
+def test_probe_counts_a_priority_9_waiter(tmp_path):
+    """A hand-queued `9-*.sh` waiter indexed past a 9-slot list and failed the whole qb2 probe (53 passes, 10-18..11-29)."""
+    assert _probe_bh(tmp_path, queued=True, waiter="9-probe.sh")["qprio"][9] == 1
 
 
 def test_a_bh_box_full_of_backfill_still_takes_a_lower_digit_cell(tmp_path, monkeypatch):
@@ -775,9 +780,12 @@ def _sentinels(names):
     return subprocess.Popen(["bash", "-c", sh], env=env, start_new_session=True)
 
 
-def _book(tmp_path, *rows):
+def _book(tmp_path, *rows, asked=True):
+    """Bookings in the box's file. `asked`: their owners were offered the card long ago and did not move (book.py PULL_S),
+    so a booking that would fit from now no longer holds the feed off."""
     (tmp_path / "spd/feed").mkdir(parents=True, exist_ok=True)
     (tmp_path / "spd/feed/windows.tsv").write_text("".join(f"{s}\t{e}\t{o}\t{c}\t\n" for s, e, o, c in rows))
+    (tmp_path / "spd/feed/windows.tsv.pull").write_text("".join(f"{o} {s} 0\n" for s, e, o, c in rows) if asked else "")
 
 
 def test_a_sleep_sentinel_blocks_its_card_only_for_a_while(tmp_path):
@@ -801,6 +809,15 @@ def test_a_bh_waiter_takes_a_booked_card_only_if_it_ends_before_the_booking(tmp_
     assert Path(f"{sh}.log").read_text() == "card 6\n"
     sh = _place_bh(tmp_path, [5, 6, 7], "echo card $CHIP\n", cap=3000, name="4-b.sh")
     assert Path(f"{sh}.log").read_text() == "card 7\n"
+
+
+def test_a_freed_card_goes_to_a_booking_that_fits_from_now_before_the_feed(tmp_path):
+    # 11-28 qb2: an 80 min booking waited behind a feed job's worst-case end, the job ended early and the feed started
+    # its next job on the card at once. The booking on chip 5 fits from now, so the waiter takes chip 6.
+    now = int(time.time())
+    _book(tmp_path, (now + 7200, now + 12000, "abba", "5"), asked=False)
+    sh = _place_bh(tmp_path, [5, 6], "echo card $CHIP\n", name="4-a.sh")
+    assert Path(f"{sh}.log").read_text() == "card 6\n"
 
 
 def test_a_waiter_too_long_for_a_booking_gap_lets_a_shorter_one_through(tmp_path):
@@ -1284,3 +1301,18 @@ def test_galaxy_probe_reports_queue_age_and_idle_chips(tmp_path):
     assert out["jobs"]["3-b-f-2.sh"]["state"] == "queued" and 990 <= out["jobs"]["3-b-f-2.sh"]["age"] <= 1100, out
     q.unlink(); (P / "PAUSE").write_text("")
     assert run_probe()["free"] == 0
+
+
+def test_a_cell_done_on_a_galaxy_that_went_back_to_japanfold_is_not_run_again(tmp_path, monkeypatch):
+    # 11-30 08:53Z: .111 returned and 103 cells whose done files lived only there were placed again on three other pools
+    box = make_pool(tmp_path, monkeypatch, healthy=4)
+    c = feed.cells(tmp_path / "state/spd/grids")[0]
+    (tmp_path / "state/spd/feed").mkdir(parents=True)
+    led = tmp_path / "state/spd/feed/ledger.json"
+    led.write_text(json.dumps({c["key"]: {"host": "8", "name": c["name"], "state": "done", "hash": c["hash"], "fails": []}}))
+    run(tmp_path)
+    assert c["name"] not in box.queue and len(box.queue) == 3
+    assert json.loads(led.read_text())[c["key"]]["state"] == "done"
+    L = json.loads(led.read_text()); L[c["key"]]["hash"] = "changed"; led.write_text(json.dumps(L)); box.queue.clear()
+    run(tmp_path)   # the row changed the cell: the old result no longer counts
+    assert c["name"] in box.queue

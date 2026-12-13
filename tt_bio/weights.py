@@ -203,6 +203,7 @@ MOL1_REPO = "RUIMA294264/Mol-1"
 #: The ESM-2 650M Nesso-1 conditions on (tt_bio/nesso1_input.py). The hub now redirects it to
 #: biohub/, but transformers caches it under the name asked for, so this name is the key.
 ESM2_650M_REPO = "facebook/esm2_t33_650M_UR50D"
+CELLGEMMA_REPO = "google/cellgemma-e4b"
 
 HF_REVISIONS = {
     ESMFOLD2_REPO: "8fc3ff471022fdce52c77030685eb775de0c00a3",
@@ -218,6 +219,7 @@ HF_REVISIONS = {
     NESSO_REPO: NESSO_REVISION,
     RFD4_REPO: "48377e45eb25a4fce8d2aff56c1a659b726d2106",
     ESM2_650M_REPO: "08e4846e537177426273712802403f7ba8261b6c",
+    CELLGEMMA_REPO: "6212145e0131d3744171739ea5232afc6aaa7c76",
 }
 
 # Repo owners whose pushes we control, so their rows track the default branch.
@@ -280,7 +282,7 @@ _ROWS: tuple[Artifact, ...] = (
     Artifact("boltz2-aff", ("boltz2",), "file", "MIT",
              repo=BOLTZ2_REPO, filename="boltz2_aff.ckpt", approx_bytes=2062139170,
              note="affinity head; only read for ligand affinity"),
-    Artifact("mols", ("boltz2", "protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag"), "file", "MIT",
+    Artifact("mols", ("boltz2", "protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2"), "file", "MIT",
              repo=BOLTZ2_REPO, filename="mols.tar", approx_bytes=1855662080,
              derived=Derived("mols", "tar", min_entries=45227),
              note="CCD molecule library, extracted to <cache>/mols"),
@@ -396,15 +398,21 @@ _ROWS: tuple[Artifact, ...] = (
              repo="westlake-repl/SaProt_35M_AF2", approx_bytes=408021893),
     Artifact("saprot-650m", ("saprot-650m",), "hf-repo", "MIT",
              repo="westlake-repl/SaProt_650M_AF2", approx_bytes=7816264089),
-    # The 1.3B is the one row no host has cached, so its size is scaled from the 650M's
-    # measured 7.28 GiB rather than measured. Nothing depends on it being exact.
+    # Measured on disk: pytorch_model.bin (5,204,098,228 B) + config/tokenizer files.
     Artifact("saprot-1.3b", ("saprot-1.3b",), "hf-repo", "MIT",
-             repo="westlake-repl/SaProt_1.3B_AF2", approx_bytes=15000000000),
+             repo="westlake-repl/SaProt_1.3B_AF2", approx_bytes=5204102744),
 
     # -- RFD4-Proteina: the repo also ships AF2, OpenFold3 and container images (~100 GB);
     # the engine reads the config and NVIDIA's adapter-folded export, nothing else.
     Artifact("rfd4", ("rfd4",), "hf-repo", "BSD-3-Clause (Institute for Protein Design)",
              repo=RFD4_REPO, allow=("config.json", "model.safetensors"), approx_bytes=1742667866),
+
+    # -- BioEmu-2 (Microsoft Research, MIT) -----------------------------------
+    Artifact("bioemu2", ("bioemu2",), "hf-repo", "MIT (Microsoft Research)",
+             repo="microsoft/bioemu2", revision="dd4b0c1b69984b68edcb6200a544213be4d75242",
+             allow=("checkpoints/bioemu2-preview/checkpoint.ckpt",
+                    "checkpoints/bioemu2-preview/config.yaml"),
+             approx_bytes=2047662850),
 
     # -- OpenDDE --------------------------------------------------------------
     Artifact("opendde", ("opendde",), "hf-repo", "Apache-2.0 (Aureka Research)",
@@ -413,6 +421,14 @@ _ROWS: tuple[Artifact, ...] = (
     Artifact("opendde-abag", ("opendde-abag",), "hf-repo", "Apache-2.0 (Aureka Research)",
              repo=OPENDDE_REPO, filename="opendde_abag.pt", approx_bytes=2625271509,
              legacy_env=("OPENDDE_CKPT",)),
+    # OpenDDE v2 has no download yet: --checkpoint, $TT_BIO_OPENDDE_V2, or staged under <cache>/opendde-v2/.
+    Artifact("opendde-v2", ("opendde-v2",), "manual", "Apache-2.0 code (Aureka Research); weights not public",
+             filename="opendde-v2/opendde_v2_rc_bf16.pt", approx_bytes=2043741899, legacy_env=("TT_BIO_OPENDDE_V2",),
+             note="Pass the checkpoint with --checkpoint, set $TT_BIO_OPENDDE_V2, or stage under <cache>/opendde-v2/."),
+    Artifact("opendde-v2-ccd", ("opendde-v2",), "manual", "Apache-2.0 code (Aureka Research); CCD data PDB terms",
+             filename="opendde-v2/ccd_table.npz", approx_bytes=142498117,
+             legacy_env=("TT_BIO_OPENDDE_V2_CONFORMERS",),
+             note="Reference conformers beside the opendde-v2 checkpoint, or set $TT_BIO_OPENDDE_V2_CONFORMERS."),
     # Upstream reads every CCD reference conformer from its own RDKit pickle (mol.ref_conf_id),
     # not the CCD ideal coordinates, the same mechanism as mol1-ccd but OpenDDE's own pickle.
     Artifact("opendde-ccd", ("opendde", "opendde-abag"), "file", "Apache-2.0 (Aureka Research); CCD data PDB terms",
@@ -550,6 +566,9 @@ _ROWS: tuple[Artifact, ...] = (
              filename="of3-ob-2025-06-30-174k.pt",
              url=f"{OF3_BASE}/of3-ob-2025-06-30-174k.pt", approx_bytes=2287872989,
              note="OpenBind-0, upstream openfold-3 v0.5.0"),
+    Artifact("cellgemma", ("cellgemma",), "hf-repo", "Apache-2.0 (Google)",
+             repo=CELLGEMMA_REPO, approx_bytes=16000000000,
+             note="CellGemma E4B single-cell perturbation model"),
 )
 
 ARTIFACTS: dict[str, Artifact] = {a.key: a for a in _ROWS}
@@ -1326,7 +1345,16 @@ def resolve(key: str, root: str | Path | None = None) -> Path | None:
             return Path(hit) if isinstance(hit, str) else None
         return _snapshot_dir(art.repo, art.revision)
     if art.source == "manual":
-        return cache_root(root) / art.filename
+        if art.key == "opendde-v2-ccd":
+            ckpt = resolve("opendde-v2", root)
+            if ckpt is not None:
+                return ckpt.with_name("ccd_table.npz")
+        primary = cache_root(root) / art.filename
+        if art.key == "opendde-v2" and not primary.exists():
+            legacy = cache_root(root) / "opendde-v2.pt"
+            if legacy.exists():
+                return legacy
+        return primary
     return art.dest(root)
 
 
@@ -1409,10 +1437,36 @@ def status(key: str, root: str | Path | None = None) -> Status:
 
     if path is None or not path.exists():
         return Status(art, "missing", path, override=override)
+    if not os.access(path, os.R_OK):
+        return Status(art, "corrupt", path, 0, override, "not readable")
     size = _tree_bytes(path)
-    if path.is_file() and not artifact_intact(path):
-        return Status(art, "corrupt", path, size, override, "failed integrity check")
+    if path.is_file() and (size == 0 or not artifact_intact(path)):
+        return Status(art, "corrupt", path, size, override,
+                      "empty file" if size == 0 else "failed integrity check")
+    if path.is_dir() and art.source == "hf-repo":
+        why = _hf_snapshot_incomplete(path, art, size)
+        if why:
+            return Status(art, "partial", path, size, override, why)
     return Status(art, "present", path, size, override)
+
+
+def _hf_snapshot_incomplete(path: Path, art: Artifact, size: int) -> str | None:
+    """Return a short reason if an hf-repo snapshot directory is partial/incomplete."""
+    import json
+
+    idx_file = path / "model.safetensors.index.json"
+    if idx_file.is_file():
+        try:
+            weight_map = json.loads(idx_file.read_text(encoding="utf-8")).get("weight_map") or {}
+            shards = sorted(set(weight_map.values()))
+            missing = [s for s in shards if not (path / s).is_file() or (path / s).stat().st_size <= 0]
+            if missing:
+                return f"missing {len(missing)}/{len(shards)} weight shard(s)"
+        except (OSError, ValueError):
+            return "unreadable model.safetensors.index.json"
+    if art.approx_bytes > 0 and size < int(art.approx_bytes * 0.5):
+        return f"incomplete snapshot ({size // (1024 * 1024)} MB < expected ~{art.approx_bytes // (1024 * 1024)} MB)"
+    return None
 
 
 def fetch(key: str, *, root: str | Path | None = None, force: bool = False,

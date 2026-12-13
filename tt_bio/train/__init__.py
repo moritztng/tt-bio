@@ -64,18 +64,26 @@ _WHERE = {
     "CARD_DRAM_BYTES": "dryrun",
     "batches": "sharding", "Batch": "sharding",
     "Mesh": "mesh", "Axis": "mesh", "UnreducedGradients": "mesh",
-    "AdamW": "optim", "af3_lr": "optim", "DISPLACEMENT_BAND": "optim",
+    "AdamW": "optim", "EMA": "optim", "af3_lr": "optim", "make_lr_schedule": "optim",
+    "LR_SCHEDULES": "optim", "DISPLACEMENT_BAND": "optim",
     "LoraConfig": "lora", "LoraSite": "lora", "lora_factors": "lora",
     "lora_factors_for": "lora", "lora_linear": "lora", "census": "lora", "select": "lora",
     "attach": "lora", "trainable": "lora", "weights_for": "lora",
     "walked_weights": "lora", "Parameters": "lora",
     "Checkpointer": "checkpoint", "save_adapter": "checkpoint",
-    "load_adapter": "checkpoint",
+    "load_adapter": "checkpoint", "export_ema_inference_checkpoint": "checkpoint",
     "to_host": "tensors", "to_device": "tensors",
     "gradcheck": "checks", "GradcheckReport": "checks", "BARS": "checks",
     "GradientCoverage": "parity", "zero_or_missing": "parity", "loss_parity": "parity",
     "curve_match": "parity",
     "Objective": "objectives",
+    "ChannelSpec": "conditioning", "ConditioningChannel": "conditioning",
+    "ConditioningRegistry": "conditioning", "load_registry": "conditioning",
+    "developability_channels": "conditioning",
+    "RFD4BatchBridge": "rfd4_data", "PyTorchBatchAdapter": "rfd4_data",
+    "FrozenAEEncoder": "rfd4_data", "MetricsLogger": "rfd4_data",
+    "load_dataloader_factory": "rfd4_data", "validate_raw_batch": "rfd4_data",
+    "train_rfd4": "rfd4_run",
 }
 # Submodules exposed as attributes. No entry here shares a name with a public FUNCTION, which
 # is why `plan()` lives in `dryrun.py`, `batches()` in `sharding.py` and `gradcheck()` in
@@ -85,7 +93,7 @@ _WHERE = {
 # permanent.
 _SUBMODULES = ("losses", "objectives", "provenance", "recipes", "mesh", "optim", "lora",
                "checkpoint", "tensors", "loop", "cli", "dryrun", "sharding", "checks",
-               "catalogue", "launcher", "parity")
+               "catalogue", "launcher", "parity", "conditioning")
 # `release_pins` is Tier 2 rather than an engine detail because a Tier-2 user owns the `for`
 # statement, and owning the loop means owning this: `checkpoint` pins each segment's input
 # across its untaped forward and only the loop knows when the backward that needs it has run.

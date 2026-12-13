@@ -224,7 +224,7 @@ def test_a_cyclic_refusal_says_what_was_measured():
             continue
         why = WHY.get((m, "cyclic"), "")
         assert why, m
-        if m not in CHAINS_ELSEWHERE:
+        if m not in CHAINS_ELSEWHERE and m != "bioemu2":
             assert "1.33 A" in why, m
 
 
@@ -246,12 +246,12 @@ def test_every_predict_path_calls_check_capabilities():
     ESMFold2 cyclic hole sat unnoticed."""
     from tt_bio.worker import _WorkerState
 
-    for method in ("_predict_esmfold2_one", "_predict_opendde_one", "_protenix_inputs",
+    for method in ("_predict_esmfold2_one", "_fold_opendde", "_protenix_inputs",
                    "_predict_rf3_one", "_predict_openfold3_one", "_predict_af2ig_one"):
         src = _path_source(method)
         assert "check_capabilities(path, chains," in src, f"{method} does not call check_input"
     # protenix-v1/v2 reach it one level down, through the shared input builder.
-    assert "self._protenix_inputs(" in inspect.getsource(_WorkerState._predict_protenix_one)
+    assert "self._protenix_inputs(" in inspect.getsource(_WorkerState._fold_protenix)
 
 
 @pytest.mark.parametrize("model", ["esmfold2", "esmfold2-fast"])
@@ -285,7 +285,7 @@ def test_cyclic_and_bond_reach_every_path_that_honours_them():
     from tt_bio.worker import _WorkerState
 
     reads = {"_predict_esmfold2_one": ("_read_bio_bonds(path, chains)",),
-             "_predict_opendde_one": ("_read_bio_bonds(path, chains)",),
+             "_fold_opendde": ("_read_bio_bonds(path, chains)",),
              "_protenix_inputs": ("_read_bio_bonds(path, chains)",),
              "_predict_rf3_one": ("_rf3_bonds(components, _read_bio_constraints(path))",),
              "_predict_openfold3_one": ("bonds=_read_bio_constraints(path), "
@@ -297,7 +297,7 @@ def test_cyclic_and_bond_reach_every_path_that_honours_them():
     # af2ig is here for a different reason than the other two: it has no constraints reader
     # at all, so there is no door for `cyclic:` to be read through (see CHAINS_ELSEWHERE).
     assert [m for m in PREDICT_MODELS if CAPABILITY[m]["cyclic"] != HONOURED] == [
-        "protenix-v1", "rf3", "af2ig"]
+        "protenix-v1", "rf3", "af2ig", "bioemu2"]
 
 
 def test_modifications_reach_every_featurizer_that_honours_them():
@@ -307,7 +307,7 @@ def test_modifications_reach_every_featurizer_that_honours_them():
     from tt_bio.worker import _WorkerState
 
     assert "modifications" in inspect.signature(build_complex_features).parameters
-    for name in ("_predict_opendde_one", "_protenix_inputs"):
+    for name in ("_fold_opendde", "_protenix_inputs"):
         assert "modifications=[mods" in inspect.getsource(getattr(_WorkerState, name)), \
             f"{name} builds features without the chain's modifications"
     of3 = _path_source("_predict_openfold3_one")

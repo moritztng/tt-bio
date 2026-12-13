@@ -1,4 +1,4 @@
-"""``a [1, C, M, K] @ b [1, C, K, N]`` per channel with ``b[c]`` resident in L1, for the trimul einsum on Wormhole.
+"""``a [B, C, M, K] @ b [B, C, K, N]`` per channel with ``b[c]`` resident in L1, for the trimul einsum on Wormhole.
 
 The production plan (`tenstorrent._triangle_mul_program_config`, a 2D multicast with a 2x2-tile block per core at
 512 tokens) runs the [1, 256, 512, 512] einsum at 3.39 ms on a Wormhole chip at 1000 MHz, 2.5x its ~1.4 ms DRAM floor
@@ -11,7 +11,10 @@ per channel. One fp32 dest pass over all of K.
 Where b[c] does not fit (above 704 tokens bf16), BRES_SPLIT (Wormhole; TT_BIO_BRES_SPLIT=0/1 forces it) splits N: a work
 unit is (channel, a block of NB of the NT output tile columns), so b[c] is resident one column block at a time and
 a[c] is read once per block. At 1024 tokens that is two blocks, a read twice: 8 MB of DRAM traffic a channel against
-the 6 MB floor. A split call streams the transposed a in 4-tile groups and drains the output one dest group (compute's
+the 6 MB floor. The blocks are the fewest that fit, all NB = ceil(NT / blocks) wide; where NB does not divide NT the
+last block starts at NT - NB and recomputes the columns it shares with the one before it (one of 23 at 736 tokens),
+the same bytes written twice. Blocks that had to divide NT gave a prime NT one block per column: 23 reads of a[c] at
+736 tokens. A split call streams the transposed a in 4-tile groups and drains the output one dest group (compute's
 OG) at a time, so b's block fits L1 beside them. The accumulation order over K is unchanged, so a split call returns
 exactly what an unsplit one would.
 
@@ -90,20 +93,26 @@ def _bg(kt, nb):
     return 2 if kt * nb % 2 == 0 else 1
 
 
+def _nb(nt, ns):
+    """Width in tiles of each of `ns` column blocks over `nt` columns (the last overlaps where it does not divide)."""
+    return -(-nt // ns) if ns else 0
+
+
 def _plan(kt, nt, a_bytes, b_bytes, budget=L1_BUDGET, transpose_a=False, split=None, b8=False):
     """(column blocks ns, b units in flight 2 or 1) for the fewest blocks that fit, or (0, 0). `split` None takes
-    BRES_SPLIT; False allows only ns = 1, an int forces that ns."""
+    BRES_SPLIT; False allows only ns = 1, an int asks for that many (fewer where the same width covers NT in fewer)."""
     if split is None:
         from .tenstorrent import arch_name     # ttnn.get_arch_name() would open the card to plan
         split = BRES_SPLIT if BRES_SPLIT is not None else arch_name() == "wormhole_b0"
     if split is False:
         cands = (1,)
     elif split is True:
-        cands = tuple(n for n in range(1, nt + 1) if nt % n == 0)
+        cands = range(1, nt + 1)
     else:
-        cands = (split,) if nt % split == 0 else ()
+        cands = (split,)
     for ns in cands:
-        nb = nt // ns
+        nb = _nb(nt, ns)
+        ns = _nb(nt, nb)
         rest = _rest_bytes(kt, nb, ns, a_bytes, transpose_a, b8)
         for depth in (2, 1):
             if depth * kt * nb * b_bytes + rest <= budget:
@@ -122,7 +131,7 @@ def cb_bytes(kt, nt, a_dtype, b_dtype, transpose_a=False, compute_kernel_config=
         return 0
     a_bytes, b_bytes = MG.tile_bytes(a_dtype), MG.tile_bytes(b_dtype)
     ns, depth = _plan(kt, nt, a_bytes, b_bytes, budget, transpose_a)
-    nb = nt // ns if ns else 0
+    nb = _nb(nt, ns)
     return depth and depth * kt * nb * b_bytes + _rest_bytes(kt, nb, ns, a_bytes, transpose_a)
 
 
@@ -134,7 +143,7 @@ def rot_pays(device, n) -> bool:
 def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl=0, b8=False, rot=False):
     g = a.device().compute_with_storage_grid_size()
     _, grid, cg1, cg2, work1, work2 = core_split.split_work_to_cores(g, C * ns, max_cores)
-    nb = nt // ns
+    nb = _nb(nt, ns)
     ag, w = _groups(kt, nb, ns, ta, b8)
 
     def cb(idx, tiles, dtype):
@@ -159,7 +168,7 @@ def _build(a, b, out, C, mt, kt, nt, ta, tb, ns, depth, fidelity, max_cores, abl
     path = ttnn.KernelDescriptor.SourceType.FILE_PATH
     reader = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=rct, runtime_args=rd, common_runtime_args=[0] * 2,
-                                   defines=[("BRES_NO_A", "1")] if abl & 4 else [], config=ttnn.ReaderConfigDescriptor())
+                                   defines=[("BRES_NO_A", "1")] * bool(abl & 4) + [("BRES_NO_B", "1")] * bool(abl & 8), config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=path, core_ranges=grid,
                                    compile_time_args=wct, runtime_args=wr, common_runtime_args=[0],
                                    defines=([("BRES_NO_WRITE", "1")] if abl & 2 else []) + ([("BRES_ROT", "1")] if rot else []),
@@ -189,7 +198,8 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
     `max_cores` caps the channel split (0 = the whole grid) and `depth` forces b's channel depth; both are bench
     knobs that move scheduling, never a number, and so is `split` (see `_plan`). `b8` (None: BRES_B8) rounds a bf16 b
     to bfp8 in L1 where that plans fewer column blocks than bf16 does, and changes the result as that rounding does. `abl` is a bench-only stage mask that does change the result:
-    1 skips the matmuls, 2 the output writes, 4 the reads of a (time attribution, af2_trimul_bmm_sweep --abl).
+    1 skips the matmuls, 2 the output writes, 4 the reads of a, 8 the reads of b (time attribution, af2_trimul_bmm_sweep --abl,
+    perf/rfd4/whbytes/bres_stage.py).
     `rot` (bool, or a callable asked with the allocated output) writes the output page-rotated (module doc).
     `out_dtype` bfloat8_b packs the fp32 dest straight to bfp8 (`trimul_x8`, `pair_x8`).
     """
@@ -201,6 +211,9 @@ def matmul(a, b, compute_kernel_config=None, transpose_a=False, transpose_b=Fals
 
 def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_cores, depth, abl, split, b8, rot,
             out_dtype=ttnn.bfloat16):
+    from . import ops
+    if ops.declines_under_tape("bmm_res", a, b):
+        return None
     if compute_kernel_config is not None and not compute_kernel_config.fp32_dest_acc_en:
         return None
     fidelity = ttnn.MathFidelity.HiFi4 if compute_kernel_config is None else compute_kernel_config.math_fidelity
@@ -211,17 +224,17 @@ def _matmul(a, b, compute_kernel_config, transpose_a, transpose_b, budget, max_c
     for t in (a, b):
         mc = t.memory_config()
         if (t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b) or t.layout != ttnn.TILE_LAYOUT
-                or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or len(t.shape) != 4
-                or int(t.shape[0]) != 1):
+                or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED or len(t.shape) != 4):
             return None
     sa, sb = [int(d) for d in a.padded_shape], [int(d) for d in b.padded_shape]
     if (transpose_a or transpose_b) and (sa != [int(d) for d in a.shape] or sb != [int(d) for d in b.shape]):
         return None
     M, K = (sa[3], sa[2]) if transpose_a else (sa[2], sa[3])
     K2, N = (sb[3], sb[2]) if transpose_b else (sb[2], sb[3])
-    if sa[1] != sb[1] or K != K2:
+    if sa[:2] != sb[:2] or K != K2:
         return None
-    C, mt, kt, nt = sa[1], M // 32, K // 32, N // 32
+    # A batch is more channels: [B, C, .., ..] pages are those of [1, B * C, .., ..], and no core reads past its own.
+    C, mt, kt, nt = sa[0] * sa[1], M // 32, K // 32, N // 32
     ns, fit = _plan(kt, nt, MG.tile_bytes(a.dtype), MG.tile_bytes(b.dtype), budget, transpose_a, split)
     b8 = bool(b8) and b.dtype == ttnn.bfloat16 and ns != 1
     if b8:

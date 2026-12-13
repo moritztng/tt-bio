@@ -137,7 +137,7 @@ LEVERS_FAST = frozenset({"acc_off", "diffusion_bf16", "dit_sdpa", "transition_b8
 WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "triatt_k1", "triatt_ln", "apb_ln",
                                     "dit_cond_jit", "dit_cond_jcat", "dit_cond_steps", "adaln_mod", "transition_ws",
                                     "ws_resid", "trimul_sig6", "trimul_t2", "trimul_t1", "triatt_ln_b8",
-                                    "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t"}
+                                    "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "pwa_heads"}
 # atom_kvw + trimul_x8 + pair_x8t on top of that set, graded as a stack (g1wh, spd-m-boltz2-5, 2026-11-20): 44-fold
 # normal grade PASS, top pose median 1.332 A (floor 2.355 A), DockQ -0.0041 [-0.0139, +0.0028], CA-lDDT -0.0001
 # [-0.0006, +0.0004], docking 24 -> 24. Galaxy chip 512 x 1 (AICLK median 1000 MHz), warm pairs past warm0:
@@ -166,7 +166,17 @@ WH_LEVERS_NORMAL = LEVERS_NORMAL | {"atom_l1", "trimul_bres", "triatt_tail", "tr
 # normal +0.03/-0.10/-0.10 s (l6wh, spd-m-boltz2-4, 2026-11-16).
 WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_sig6", "dit_cond_jcat", "triatt_k1",
                                 "atom_l1", "triatt_ln_b8", "triatt_ln_b8g", "dit_shard", "trimul_bres", "ie_dev", "opm_b8cfg",
-                                "dit_cond_steps", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at"}
+                                "dit_cond_steps", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at", "pwa_heads"}
+# pwa_heads (PairWeightedAveraging's value projection, gate and output projection as two kernels around the stock head
+# contraction, tt_bio/pwa_heads.py) is in both Wormhole sets (spd-m-protenix-9, 2026-11-29, tree f9be1f896). Its sums add
+# one K tile a dest pass, so they do not carry the Wormhole fp32 dest fault, and inside real folds it sits closer to
+# float64 than the path it replaces (rel_rms 0.0024-0.0027 vs 0.0026-0.0029 normal, 0.0040-0.0049 vs 0.0067-0.0086 fast,
+# 16 calls each). The head contraction itself stays the stock matmul. Deep-MSA cell (506 tok x 8,192 rows, 1000 MHz,
+# 12 paired folds a mode): normal 24.68 -> 22.90 s, fast 23.21 -> 21.29 s. Fast grade, 44 paired folds: PASS, top pose
+# median 1.793 A (floor 2.472 A), docking 24 -> 24. Normal grade, 180 paired folds (11 complexes x 12 seeds, plus 24
+# more seeds on 9W8A and 9TY2): PASS, ipTM +0.0005 [-0.0091, +0.0131], top pose median 1.761 A, docking 72 -> 72. The
+# first 88 of those folds alone fail on ipTM (-0.0194 [-0.0460, -0.0011]), all of it 9W8A, whose ipTM moves 0.12
+# between two seeds of the base path; over 36 seeds its delta is -0.005 [-0.056, +0.047].
 # atom_kvw + trimul_x8 + pair_x8t + adaln_at on top of that set, graded as a stack (g2wh, spd-m-boltz2-5, 2026-11-20):
 # 44-fold fast grade PASS, top pose median 1.155 A (floor 2.365 A), DockQ -0.0004 [-0.0075, +0.0063], CA-lDDT +0.0003
 # [-0.0004, +0.0010], docking 24 -> 24. Galaxy chip 512 x 1 (1000 MHz), 3 warm pairs: -0.64 s (-0.64 -0.81 -0.60, n3wh).
@@ -188,8 +198,15 @@ WH_LEVERS_FAST = LEVERS_FAST | {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_s
 # pairs at AICLK median 1331-1343 MHz, -0.38 s median (n2bh, 2026-11-20). 44-fold fast grade vs the set before them
 # (g2bh): PASS, top pose median 1.042 A (floor 1.584 A), DockQ +0.0052 [-0.0007, +0.0135], CA-lDDT -0.0005
 # [-0.0019, +0.0007], docking 24 -> 24.
+# atom_l1 + dit_chunk + dit_fc123g + dit_hifi2 + dit_mask8 + dit_shard + small_mm (f_h2 stack, with _dit_fc123g_kb
+# L1-budget K-block sizing so 5-sample BH diffusion fits at bw=2 <= 900 KB): clean p150a 512 x 1 fast, 4 in-process
+# pairs at AICLK 1350 MHz, -0.716 s (-6.9%) median (bh_p150a_ab/f_h2, spd-m-boltz2-7, 2026-12-09). 43/44-fold fast
+# grade on qb2 (g1bhf3, 2026-12-10): PASS, 0 failed/non-finite, top pose median 1.684 A (floor 1.716 A), CA-lDDT
+# -0.0028 [-0.0075, +0.0039], pLDDT -0.0020 [-0.0033, -0.0007], ipTM +0.0466 [+0.0255, +0.0695], docking 23 -> 23.
 BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4", "triatt_ln", "triatt_ln_b8",
-                                "triatt_ln_b8g", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at"}
+                                "triatt_ln_b8g", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at",
+                                "atom_l1", "dit_chunk", "dit_fc123g", "dit_hifi2", "dit_mask8", "dit_shard",
+                                "small_mm"}
 # Blackhole normal adds the fast set's fusions that change no arithmetic or only regroup an fp32 modulate: triatt_tail,
 # adaln_mod, transition_ws, ws_resid. p150a 512 x 1, in-process pairs at AICLK ~1349 MHz: -0.60 s median (l0bh,
 # spd-m-boltz2-3, 2026-11-05). 44-fold normal grade on p150a against TT_BIO_LEVERS=none (gsbh): PASS, top pose median
@@ -206,8 +223,12 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # atom_kvw + trimul_x8 + pair_x8t: p300c 512 x 1 normal, 4 in-process pairs at AICLK median 1331-1343 MHz, -0.24 s
 # median (n2bh, 2026-11-20). 44-fold normal grade vs the set before them (g1bh): PASS, top pose median 1.407 A (floor
 # 2.366 A), DockQ -0.0028 [-0.0080, +0.0024], CA-lDDT +0.0002 [-0.0006, +0.0012], docking 24 -> 24.
+# triatt_k1 + triatt_ln: clean p150a 512 x 1 normal at AICLK 1350 MHz, ~-0.36..-0.67 s (~-3..-5%). 44-fold BH normal
+# grade (g1bhn2, spd-m-boltz2-7, 2026-12-10, n2 vs n0): PASS, 0 failed, top pose median 0.973 A (floor 1.772 A),
+# DockQ +0.0063 [-0.0004, +0.0135], CA-lDDT -0.0007 [-0.0021, +0.0004], pLDDT -0.0020, ipTM +0.0026, docking 24 -> 24.
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
-                                   "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t"}
+                                   "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
+                                   "triatt_ln"}
 
 
 def _under_levers(method):

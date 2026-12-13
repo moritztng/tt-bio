@@ -26,10 +26,19 @@ from pathlib import Path
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
+from tt_bio.runtime import card_share_threads, host_threads
+
 logger = logging.getLogger(__name__)
 
 #: The released bundle, as `tt_bio.weights` resolves it.
 DEFAULT_WEIGHTS = "nvidia/RFD4-Proteina"
+
+#: Torch threads a design's host work runs on at most: this card's share of the host. Between
+#: trunk calls the card waits on token-sized host math (heads, bins, uploads), and torch's own
+#: pool is sized to the machine, so it stalls the card whenever the other cards' processes are
+#: busy too. At 512 tokens on a 16-core, four-card host at load 11-15 a design took 22.8-31.3 s
+#: on torch's 8 threads and 21.0-21.6 s on 2 or 4, same designs.
+HOST_THREADS = card_share_threads()
 
 
 @dataclass(frozen=True)
@@ -72,15 +81,39 @@ class DesignOutput:
         return hashlib.sha256("".join(self.digests()).encode()).hexdigest()
 
 
+#: The bytes T1, the trimul's fused in-projection, may write in one call (`tenstorrent._TRIMUL_INPROJ_FUSED_BYTES`),
+#: and what one design costs it a pair row: a and b (256 hidden channels each) and g_out (c_z 384), bf16.
+T1_BUDGET_BYTES = 1024 * 2 ** 20
+T1_BYTES_PER_PAIR_ROW = (2 * 256 + 384) * 2
+
+
 def auto_width(n_tokens: int) -> int:
-    """The default sample width at `n_tokens`: the most designs whose pair rows together fit in one 512-token
-    design's, twice that below 256 tokens, and at most 16, the widest graded (128 tokens). That is 10 at 224, 4 at
-    256, 1 from 363. The trunk's triangle multiplication takes such a batch as one call on the 512-token route
-    (`pair_batch`): at 128 tokens a design costs 2.27 s at width 16 against 4.86 s alone (p300c, ~1330 MHz). Below
-    256 a call still pays per launch, so the doubled budget buys 1.056x a design at 224 and 1.024x at 192; from 384
-    a wider call is slower (traced trunk, p300c, 1275-1350 MHz). A width DRAM refuses narrows by itself."""
+    """The default sample width at `n_tokens`: the most designs whose T1 outputs fit T1's byte budget, at most 16,
+    the widest graded (128 tokens). That is 16 to 192 tokens, 9 at 256, 5 at 320, 2 at 512, 1 from 545. The trunk
+    takes the batch as one triangle call (`pair_batch`); a wider batch would fall off T1 onto the channel loop, the
+    slow path at every size. Up to that bound wider is faster on Blackhole, in whole designs, paired: 256 tokens at
+    8 against 4 1.042x, 320 at 5 against 2 1.071x, 352 at 4 against 2 1.072x (p300c, ~1240 MHz). The width does not
+    change a design's numerics: with the a / b dtype held, 256 tokens at 8 and at 4 give the same digests. A width
+    DRAM refuses narrows by itself."""
+    n = -(-max(1, int(n_tokens)) // 32) * 32
+    return min(16, max(1, T1_BUDGET_BYTES // (T1_BYTES_PER_PAIR_ROW * n * n)))
+
+
+def job_batch(n_tokens: int) -> tuple[int, int]:
+    """``(floor, cap)``: the fewest and the most designs one fleet job carries at `n_tokens`
+    (`host_controller.designs_per_job`).
+
+    A design's time follows the pair rows the card moves, and under one 256-token design's rows the card is
+    launch-bound: on a Wormhole chip 4 designs at 128 tokens take 14.7 s against 10.8 s for one, the time of one
+    256-token design (14.7 s). So the floor is the designs that fit those rows, 4 at 128, 2 to 181, 1 above: a
+    job that small costs a chip a third longer and bills 2.9x fewer chip-seconds a design at 128. Above it a
+    wider batch buys little (1.14x at 256 for 4, 1.07x at 352) and costs the run its other chips, so a job
+    only batches the designs the fleet has no chip for.
+
+    The cap is four `auto_width` batches, which run as lanes of one trajectory.
+    """
     n = max(1, int(n_tokens))
-    return min(16, max(1, 512 ** 2 * (2 if n < 256 else 1) // n ** 2))
+    return max(1, 256 ** 2 // n ** 2), 4 * auto_width(n)
 
 
 @runtime_checkable
@@ -92,11 +125,12 @@ class Engine(Protocol):
         ...
 
 
-def load_trunk(glue, state: dict, cfg: dict, training: bool = False, dtype=None):
+def load_trunk(glue, state: dict, cfg: dict, training: bool = False, dtype=None, attn_fp32: bool = False,
+               matmul_fidelity: str | None = None, bfp8_mode: str = "none"):
     """The device trunk over the `nn.` weights the heads left to it. Refuses a checkpoint where a
     weight is read by neither, so a renamed or extra tensor fails the load instead of designing.
     `training` builds it on the training lever set (`trunk.TRAIN_DROPS`). `dtype` is the trunk compute dtype
-    (bf16 by default; the gradient control passes float32)."""
+    (bf16 by default; the gradient control passes float32). `attn_fp32`: see `Trunk`."""
     import ttnn
 
     from tt_bio.rfd4 import network as _network
@@ -113,7 +147,8 @@ def load_trunk(glue, state: dict, cfg: dict, training: bool = False, dtype=None)
     trunk = Trunk(scope, trunk_compute_kernel_config(compute_kernel_config()), nlayers=cfg["nlayers"],
                   n_heads=cfg["nheads"],
                   every_n=cfg["update_pair_repr_every_n"], residual_dtype=ttnn.float32,
-                  training=training, dtype=dtype)
+                  training=training, dtype=dtype, attn_fp32=attn_fp32,
+                  matmul_fidelity=matmul_fidelity, bfp8_mode=bfp8_mode)
     glue.check_trunk_reads(scope.reads)
     return trunk
 
@@ -130,6 +165,8 @@ class DesignEngine:
 
     def __init__(self, weights: str | Path = DEFAULT_WEIGHTS, *, recipe: str = "thinking_medium",
                  tsr_k: float | None = None, adapter: str | Path | None = None,
+                 checkpoint: str | Path | None = None, conditioning: Any = None,
+                 use_ema: bool = True,
                  max_parallel_samples: int | None | str = "auto"):
         from tt_bio.rfd4 import network as _network
         from tt_bio.rfd4 import sampler as _sampler
@@ -144,6 +181,13 @@ class DesignEngine:
             get_device(trace="rfd4")
         path = _resolve_weights(weights)
         state, config = _network.load_checkpoint(path, adapter=adapter)
+        if checkpoint is not None:
+            state, cond_reg = _network.apply_training_checkpoint(
+                state, config, checkpoint, conditioning=conditioning, use_ema=use_ema
+            )
+        else:
+            cond_reg = _network.resolve_conditioning(conditioning, config)
+        self.conditioning = cond_reg
         cfg = config["nn"]
         self.spec = _sampler.recycle_strategy(recipe)
         if tsr_k is not None:
@@ -167,6 +211,17 @@ class DesignEngine:
                      else PairOnCard(self.glue.pair_split, self._device))
         self._weights = path
         self._encoder = None
+        #: The heads on the card where they would sit between trunk calls (`FlowNetwork.device_heads`).
+        #: Off until graded: float32 on the card is not the host's float32 bit for bit.
+        self.heads_on_card = False
+        self._device_heads = None
+
+    def _card_heads(self):
+        if self._device_heads is None:
+            from tt_bio.rfd4.heads import DeviceHeads
+
+            self._device_heads = DeviceHeads(self.glue, self._device)
+        return self._device_heads
 
     @property
     def encoder(self):
@@ -200,6 +255,7 @@ class DesignEngine:
         ``rfd4.Proteina.from_pretrained``; the arguments and the default checkpoint are the same."""
         return cls(weights, **kwargs)
 
+    @host_threads(HOST_THREADS)
     def design(self, features: dict, *, num_designs: int, nsteps: int, seed: int,
                first: int = 0,
                rng: str = "per_design", partial_t_backbone: float | None = None,
@@ -208,7 +264,11 @@ class DesignEngine:
                inverse_folding: bool = False,
                inverse_folding_method: str = "resampled_forward_marginal",
                transforms: "Sequence[Callable]" = (), guidance=None,
-               save_trajectory_every: int = 0) -> DesignOutput:
+               save_trajectory_every: int = 0,
+               cond_values: dict | None = None,
+               guidance_w: float = 1.0,
+               cfg_weights: dict[str, float] | None = None,
+               ablate_channels: Sequence[str] | None = None) -> DesignOutput:
         """`first` is the design index of row 0: designs `first .. first + num_designs - 1` of a
         larger run come out exactly as they would in it, which is how a run splits across cards.
 
@@ -241,12 +301,33 @@ class DesignEngine:
         if transforms:
             batch = apply_transforms(batch, num_designs=num_designs, transforms=transforms,
                                      seed=seed)
+        if cond_values:
+            batch = _network.merge_cond_values(batch, cond_values, self.conditioning)
         n_tokens = batch["padding_mask"].shape[1]
         spec = self.spec
+        cfg_spec = _sampler.CFGSpec.from_args(
+            guidance_w=guidance_w, cfg_weights=cfg_weights, ablate_channels=ablate_channels
+        )
+        if cfg_spec.guidance_w != spec.guidance_w:
+            spec = replace(spec, guidance_w=cfg_spec.guidance_w)
         if nsteps != spec.nsteps:
             # Fewer steps is a different (worse) recipe, not a faster one; say which ran.
             logger.info("rfd4: %d steps instead of the recipe's %d", nsteps, spec.nsteps)
             spec = replace(spec, nsteps=nsteps)
+        cfg_channel_names = tuple(dict.fromkeys(
+            (self.conditioning.names if self.conditioning is not None else ())
+            + tuple(getattr(self.glue, "custom_channel_names", ()))
+        ))
+        if not cfg_spec.is_default:
+            _sampler.check_guidance_w(spec, cfg_capable=bool(cfg_channel_names))
+            if not cfg_channel_names:
+                raise ValueError(
+                    "CFG (guidance_w != 1.0, cfg_weights, or ablate_channels) requires a conditioned "
+                    "checkpoint (--checkpoint with --cond-spec / conditioning)."
+                )
+            n_branches = len(cfg_spec.resolve_branches(cfg_channel_names)[0])
+        else:
+            n_branches = 1
 
         start = _sampler.resolve_partial_start(
             spec, partial_t_backbone=partial_t_backbone, partial_t_latent=partial_t_latent,
@@ -255,15 +336,18 @@ class DesignEngine:
             inverse_folding=inverse_folding, inverse_folding_method=inverse_folding_method)
         x_1 = self.clean_sample(batch, num_designs=num_designs, seed=seed) if start.is_partial else None
 
+        cap = auto_width(n_tokens) if self.max_parallel_samples == "auto" else self.max_parallel_samples
+        design_cap = max(1, cap // n_branches) if cap is not None else None
         network = _network.FlowNetwork(self.glue, _CardTrunk(self.trunk, self._device, self.pair), batch,
-                                       plan=_sampler.step_plan(spec, start))
+                                       plan=_sampler.step_plan(spec, start),
+                                       conditioning=self.conditioning,
+                                       cfg=cfg_spec, max_branch_batch=cap)
         args = dict(n_designs=num_designs, n_tokens=n_tokens, seed=seed, rng_mode=rng, first=first,
                     emit_masks=compute_flow_emit_masks(batch), groups=_groups(batch),
                     coord_cond_mask=batch.get("coord_cond_mask"), start=start, x_1=x_1,
                     guidance=guidance, save_trajectory_every=save_trajectory_every)
         out = None
-        cap = auto_width(n_tokens) if self.max_parallel_samples == "auto" else self.max_parallel_samples
-        width = resolve_sample_chunk_width(num_designs, cap)
+        width = resolve_sample_chunk_width(num_designs, design_cap)
         if rng == "per_design" and guidance is None and width < num_designs:
             # The chunks ChunkedNetwork would run one after another, run as interleaved lanes:
             # same designs, but the host prepares one chunk while the card runs another.
@@ -280,9 +364,11 @@ class DesignEngine:
                 self.trunk.counted = ran  # an abandoned trajectory produced nothing; the chunker reruns it whole
                 gc.collect()
         if out is None:
+            # No lanes: the host heads would sit between trunk calls, so they run on the card.
+            network.device_heads = self._card_heads() if self.heads_on_card else None
             if rng == "upstream":
                 torch.manual_seed(seed)
-            chunked = _sampler.ChunkedNetwork(network, spec, max_parallel_samples=cap)
+            chunked = _sampler.ChunkedNetwork(network, spec, max_parallel_samples=design_cap)
             out = _sampler.generate(spec, chunked, **args)
             #: The sample width the trajectory finished at: `max_parallel_samples`, or less where DRAM
             #: refused a chunk and the chunker halved it. A throughput number quotes this, not the cap.
@@ -291,8 +377,10 @@ class DesignEngine:
                     start.nsteps or nsteps, out.trunk_passes, self.chunk_width,
                     f", from t={start.t}" if start.is_partial else "")
 
+        network.release()
         if self.pair is not None:
-            self.pair.release()  # the design's constant pair projection
+            # the design's constant pair projection, unless the next design of this input reuses it
+            self.pair.release(keep=self.glue.pair_split.kept)
         decoded = self.decode(batch, out, num_designs=num_designs)
         return DesignOutput(coords_nm=decoded["coors_nm"], residue_type=decoded["residue_type"],
                             atom_mask=decoded["atom_mask"],
@@ -381,8 +469,8 @@ class _CardTrunk:
         return self.trunk.launch(s_init, z_init, conds, mask, self.device, pair=False,
                                  z_builder=self.pair)
 
-    def collect(self, pending):
-        return self.trunk.collect(pending)
+    def collect(self, pending, readout=None):
+        return self.trunk.collect(pending, readout)
 
 
 def preprocess(features: dict) -> dict:

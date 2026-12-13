@@ -386,6 +386,52 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
                      "0.701), above the 5062 s cube-scaled platform watchdog at 1536 on a loaded host",
         ),
     },
+    # opendde-v2 shares opendde's trunk, and opendde FREEZES that trunk at 1536 on Blackhole and
+    # takes the chip with it. Both rows below are set from opendde-v2's OWN walks, not inherited:
+    # Blackhole folds every rung to 1536 with the chip opening clean after each; Wormhole folds
+    # to 1280 and fails cleanly (DRAM fragmentation) at 1344. Evidence: state/opendde-v2/evidence/ on pc.
+    "opendde-v2": {
+        "blackhole": Ceiling(
+            residues=1536, pass_at=1536, fail_at=None, binds=LADDER_TOP, mechanism=NO_FAILURE,
+            ladder_ligand_atoms=0,
+            evidence="its OWN walk, not inherited from opendde. perf/opendde_v2/ceiling/walk.py on qb2 "
+                     "p300c chip 2 with its pair chip 3 booked and held idle, tt-bio 51afb8e6e, "
+                     "2026-11-16 09:20-11:24Z, scripts/capacity_fixture.py's all-protein tandem "
+                     "chain with its alignment, 10 recycles, 200 steps, 5 samples, guard off, "
+                     "AICLK sampled DURING every fold: 1088 PASS 625.6 s (median 1296 MHz), 1152 "
+                     "PASS 625.9 s (1281), 1216 PASS 817.0 s (1293), 1280 PASS 824.2 s (1293), 1344 "
+                     "PASS 873.0 s (1275), 1408 PASS 1067.3 s (1318), 1472 PASS 1097.4 s (1246), "
+                     "1536 PASS 1250.8 s (1225), every CA placed and a fresh device open on the "
+                     "same chip dispatching after every rung. opendde's trunk froze at recycle 9 "
+                     "of 10 at 1536 on the same board type; opendde-v2 ran through it. LADDER_TOP "
+                     "because 1536 is the top of the walk, nothing above it has run, so 1537 and "
+                     "up stay refused. Below the walk, the fair-protocol gate folded k1024_7wux "
+                     "(perf/opendde_v2/fair/qb2arm.sh, 976 residues plus ligands, 1024 TOKENS) five "
+                     "times on qb2 p300c chip 1, "
+                     "2026-11-14, tt-bio 50fc41ac6, warm 366.4-374.3 s at 1200-1212 MHz "
+                     "(state/opendde-v2/evidence/tt-galaxy_bh.jsonl). The wall is on TOKENS and "
+                     "ladder_ligand_atoms=0 leaves no room for a ligand on top of 1536 residues",
+        ),
+        "wormhole_b0": Ceiling(
+            residues=1280, pass_at=1280, fail_at=1344, binds=MEMORY, mechanism=FRAGMENTATION,
+            ladder_ligand_atoms=0,
+            evidence="its OWN walk, not inherited from opendde. perf/opendde_v2/ceiling/wh.sh on the "
+                     "UF-EV-A6-GWH02 Galaxy (.112), two reserved-lend chips, tt-bio 0a5bc6964, "
+                     "2026-11-15 22:35Z-11-16 00:12Z, all-protein fixtures with alignment, 10 "
+                     "recycles, 200 steps, 5 samples, guard off, AICLK median 1000 MHz sampled "
+                     "DURING every fold: 1088 PASS 1535 s (chip 2), 1152 PASS 1806 s (chip 28), "
+                     "1216 PASS 2146 s (chip 2), 1280 PASS 2167 s (chip 28), every one with every "
+                     "CA placed and the chip opening clean after it. 1344 FAILS on chip 2 after "
+                     "2027 s: 6.54 GiB requested, 826.7 MiB free but the largest block 512.6 MiB "
+                     "(fragmentation); 1408 fails the same way at trunk recycle 1 on chip 28. "
+                     "Both failures are clean refusals and the chip opened healthy after each "
+                     "(state/opendde-v2/evidence/ceiling.md). Below the walk, the fair-protocol gate "
+                     "folded k1024_7wux (976 residues plus ligands, 1024 TOKENS) 40 times on 20 "
+                     "GWH01 chips at 839.8-861.7 s, 1000 MHz (evidence/tt-galaxy_wh.jsonl). The "
+                     "wall is on TOKENS and ladder_ligand_atoms=0 leaves no room for a ligand on "
+                     "top of 1280 residues",
+        ),
+    },
     "openfold3": {
         "wormhole_b0": Ceiling(
             residues=1664, pass_at=1664, fail_at=1792, binds=MEMORY, mechanism=FRAGMENTATION,
@@ -764,7 +810,21 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
         "wormhole_b0": Ceiling(
             residues=1920, pass_at=1920, fail_at=2048, binds=MEMORY, mechanism=FRAGMENTATION,
             msa_rows=8192,
-            evidence="re-walked 2026-09-23 after the combos merge freed the trunk's staged inputs "
+            evidence="1920 x 8192 rows folds twice in one process again, 2026-11-29 on 7ab730de94, one WH "
+                     "chip on .111/.107, AICLK 1000 MHz in every fold (ws:spd-b2ceil): 541.7 s cold and "
+                     "540.9 s warm in normal mode (z-dn), 457.0 and 442.5 s under --fast (z-df), the "
+                     "same structure file from both folds of an arm. Single-sequence 1920: 491.7 s "
+                     "warm in normal mode (z-sn2), 407.7 and 401.9 s under --fast (z-sf2). 2048 x 8192 "
+                     "fails in the cold fold at the MSA module's scalar linear, 170.7 MiB a bank asked "
+                     "against a 158.3 MiB largest block with 351.3 MiB free (z-2048n). "
+                     "Tag 0.48.0 (92611ef18f) failed 1920 x 8192 in normal mode in the cold fold: the "
+                     "token-bias staging permute (tenstorrent.py _stage_token_bias) asked 225.0 MiB "
+                     "per bank against a 201.7 MiB largest block with 595.7 MiB free, and with that "
+                     "fixed the warm fold was refused 150-160 MiB because the triangle "
+                     "multiplications' lazily built weight copies sat in the middle of the heap. "
+                     "Staging now permutes two layers at a time (18.8 MiB a bank) and each fold "
+                     "starts with those copies settled beside the weights (settle_shape_keyed). "
+                     "Before that: re-walked 2026-09-23 after the combos merge freed the trunk's staged inputs "
                      "before diffusion (ws:mgx-ceilings, perf/mgxceil, j10glx02 card 16, guard off, "
                      "--host_threads 2, apo CDK2 tiled with 8192 alignment rows). On a2a70b160 1792 "
                      "folds in 813.6 s (pLDDT 0.77, no CA-CA gap over 4.2 A), 1920 in 880.7 s, and "
@@ -802,7 +862,13 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
         "wormhole_b0": Ceiling(
             residues=1664, pass_at=1664, fail_at=1792, binds=MEMORY, mechanism=DRAM,
             msa_rows=16384, ladder_ligand_atoms=0,
-            evidence="walked 2026-09-23 on origin/main 1b423e9e4 (esmfold2 folds its MSA, a "
+            evidence="RE-PROVEN 2026-11-29 on 15b439ab42 (scripts/ceiling_gate.py run_leg, two folds in one "
+                     "worker, Wormhole Galaxy .103, AICLK median 1000 MHz during the folds): 1664 x 16384 "
+                     "rows PASS twice, normal cold 758.2 s / warm 796.9 s, fast 657.8 / 695.2 s. Earlier "
+                     "the same day 1664 did not fold (c0507ac479: the MSA encoder ran with five pair "
+                     "tensors alive and built its updates beside the pair); the limit read 1536 for a "
+                     "few hours and was never released. "
+                     "walked 2026-09-23 on origin/main 1b423e9e4 (esmfold2 folds its MSA, a "
                      "fresh <=1024-row subsample per trunk loop), j10glx02, guard off, "
                      "--host_threads 2, --fast as Wormhole forces, apo CDK2 tiled "
                      "(ws:mgx-ceilings, perf/mgxceil), AICLK median 1000 MHz sampled during "
@@ -972,6 +1038,12 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
                      "B, more than the chip had free); pair-residency removed that wall. Until "
                      "these rows it was unmeasured and never refused",
         ),
+    },
+    "bioemu2": {
+        "wormhole_b0": _unmeasured(
+            "new port (BioEmu-2 preview, 511.7M params); no Wormhole size ladder has been walked yet"),
+        "blackhole": _unmeasured(
+            "new port (BioEmu-2 preview, 511.7M params); no Blackhole size ladder has been walked yet"),
     },
     "af2ig": {
         # Folds exist at 208, 336, 592 and 848 tokens on qb1 p150a (scripts/af2_port/fold_timing.py
@@ -1281,6 +1353,10 @@ CEILINGS: dict[str, dict[str, Ceiling]] = {
                 "rather than exempted. The Wormhole row above is UNMEASURED and this does not "
                 "fill it in: nobody walked this ladder on a Galaxy chip.",
         ),
+    },
+    "cellgemma": {
+        "wh": _unmeasured("single-cell perturbation LLM (tt-bio perturb); context/batch ceiling not walked on Wormhole"),
+        "bh": _unmeasured("single-cell perturbation LLM (tt-bio perturb); context/batch ceiling not walked on Blackhole"),
     },
 }
 

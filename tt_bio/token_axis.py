@@ -162,6 +162,10 @@ TOKEN_AXIS = {
         BUCKETED, TOKEN_BUCKET, "same trunk, confidence head and refiner as opendde",
         "same helper, same flag, same counters",
     ),
+    "opendde-v2": (
+        BUCKETED, TOKEN_BUCKET, "same trunk, confidence head and refiner as opendde",
+        "same helper, same flag, same counters",
+    ),
     "openfold3": (
         BUCKETED, TOKEN_BUCKET,
         "openfold3_fold.py OF3Fold.fold pads every trunk-side host feature to n_tok_trunk before "
@@ -255,6 +259,14 @@ TOKEN_AXIS = {
         "test_padding_does_not_touch_the_real_tokens pins the real rows unchanged under padding "
         "and ::test_trunk_run_bucketed_ragged_length runs a ragged length end to end",
     ),
+    "bioemu2": (
+        BUCKETED, TOKEN_BUCKET,
+        "tt_bio/bioemu2/data.py::featurize_chains (pad_tokens_to=TOKEN_BUCKET) and "
+        "tt_bio/bioemu2/model.py::BioEmu2Device.compute_trunk_and_context",
+        "pad + pair-mask + additive -1e6/-1e9 attn mask + slice back at atom readout; "
+        "tests/test_bioemu2.py pins 32-token bucket invariance against unpadded reference "
+        "(rel max diff 3.5e-7) and refuses non-multiple-of-32 token axes on device",
+    ),
     # AF2-IG runs RAGGED, and it is the one row here whose bucket is not a mechanical change.
     # Where it reduces: both triangle attentions and the MSA row attention go through
     # `tenstorrent._fp32_softmax_attention` (af2.py sets `fp32_softmax=True` on all three), the
@@ -283,6 +295,14 @@ TOKEN_AXIS = {
     # DiffDock-L has no token trunk. Its axes are the nodes and the edges of a radius graph over
     # residues and ligand atoms, and both are padded to 32 by the graph builder, so it takes the
     # fleet multiple like everyone else rather than an exemption.
+    "cellgemma": (
+        BUCKETED, TOKEN_BUCKET,
+        "tt_bio/cellgemma/model.py::CellGemmaTTNN.forward pads the prefill token axis to "
+        "PAD_MULTIPLE = 32, masks padded key columns with -1e9 in _build_prefill_masks_tt and "
+        "_build_decode_masks_tt, and slices back to seq_len before logits",
+        "tests/test_cellgemma_parity.py::test_non_multiple_of_32_prompt_length_parity verifies "
+        "PCC > 0.999 against fp32 reference on a ragged S=19 prompt length",
+    ),
     "diffdock": (
         BUCKETED, TOKEN_BUCKET,
         "tt_bio/diffdock/graph.py::pad_count and the pad_edge_index calls beside it pad the node "

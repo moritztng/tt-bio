@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -28,12 +29,13 @@ from typing import Any
 import torch
 
 from tt_bio.device_lease import CONTENDED_EXIT_CODE, DeviceInUseError, install_parent_death_guard
-from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, ControllerClient,
-                                    HttpProgressQueue, diffusion_precision,
+from tt_bio.host_controller import (HEARTBEAT_PER_LEASE, LEASE_S, LONG_POLL_S,
+                                    ControllerClient, HttpProgressQueue, diffusion_precision,
                                     run_config_hash)
 from tt_bio.envflags import env_flag
+from tt_bio import hostlane
 from tt_bio import ranking as rank
-from tt_bio.cache import EMPTY_MSA, cached, msa_pinned, seq_hash, single_flight, staged
+from tt_bio.cache import EMPTY_MSA, cached, msa_cache_dir, msa_pinned, seq_hash, single_flight, staged
 from tt_bio.capabilities import check_capabilities
 
 
@@ -146,6 +148,9 @@ def _bind_host_threads() -> None:
 
 
 def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
+    from tt_bio.main import canonical_model
+    if "model" in cfg:
+        cfg["model"] = canonical_model(cfg["model"])
     """Make sure model files and caches exist locally for this worker.
 
     Model checkpoints and the molecule library are always resolved to the
@@ -167,7 +172,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # missing or corrupt, so a truncated file from a killed download can never be
     # loaded as if it were complete.
     if cfg.get("model") in _protenix_family():
-        cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+        cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         cfg["protenix_ckpt"] = cfg.get("checkpoint") or str(weights.fetch(cfg["model"]))
         cfg["mol_dir"] = str(weights.fetch("mols"))    # CCD templates for nucleic acids / ligands
         _own_conformers(cfg)
@@ -176,7 +181,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # local cache, else upstream's bucket. The artifact key is the model id, so the
     # right checkpoint follows from --model with no second mapping to keep in sync.
     if cfg.get("model") in _of3_family():
-        cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+        cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         cfg["of3_ckpt"] = str(weights.fetch(cfg["model"]))
         cfg["of3_max_msa_seqs"] = os.environ.get("OF3_MAX_MSA_SEQS")
         return
@@ -184,7 +189,7 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # main.py pre-fetches in the parent before fanning out, so this is normally a
     # cache hit; a worker serving a persistent controller fetches for itself.
     if cfg.get("model") == "rf3":
-        cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+        cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         cfg["rf3_ckpt"] = str(weights.fetch("rf3"))
         return
     # OpenDDE loads its weights from HF on the first fold; None means "the registry
@@ -194,6 +199,29 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
         cfg["opendde_ckpt"] = os.environ.get("TT_BIO_OPENDDE") or os.environ.get("OPENDDE_CKPT")
         cfg["mol_dir"] = str(weights.fetch("mols"))
         _own_conformers(cfg)
+        return
+    # OpenDDE v2 has no public download yet: --checkpoint or $TT_BIO_OPENDDE_V2 names a local copy. Its reference
+    # conformers are upstream's own, as Mol-1 reads its own: `ccd_table.npz` beside the checkpoint (written
+    # from upstream's CCD pickle by protenix_data.write_conformer_table), or $TT_BIO_OPENDDE_V2_CONFORMERS.
+    if cfg.get("model") == "opendde-v2":
+        ckpt = cfg.get("checkpoint") or os.environ.get("TT_BIO_OPENDDE_V2")
+        if not ckpt:
+            staged_ckpt = Path(cache) / "opendde-v2" / "opendde_v2_rc_bf16.pt"
+            if staged_ckpt.is_file():
+                ckpt = str(staged_ckpt)
+        if not ckpt or not Path(ckpt).is_file():
+            raise FileNotFoundError(
+                f"--model opendde-v2 needs its checkpoint ({ckpt or Path(cache) / 'opendde-v2' / 'opendde_v2_rc_bf16.pt'}): "
+                "pass --checkpoint or set TT_BIO_OPENDDE_V2")
+        cfg["opendde_ckpt"] = ckpt
+        table = os.environ.get("TT_BIO_OPENDDE_V2_CONFORMERS") or Path(cfg["opendde_ckpt"]).with_name("ccd_table.npz")
+        if not Path(table).is_file():
+            raise FileNotFoundError(
+                f"--model opendde-v2 reads upstream's reference conformers from {table}, which is missing; "
+                "write it with tt_bio.protenix_data.write_conformer_table from upstream's "
+                "components.cif.rdkit_mol.pkl")
+        cfg["conformer_table"] = str(table)
+        cfg["mol_dir"] = str(weights.fetch("mols"))
         return
     # AF2-IG reads one member out of DeepMind's 4 GB parameter archive (weights.py:
     # `af2-params`), and folds single-sequence, so it needs no MSA dir and no molecule
@@ -208,16 +236,16 @@ def _ensure_local_artifacts(cfg: dict[str, Any]) -> None:
     # ESMFold2 loads its weights from HF on the first fold and needs no Boltz-2
     # checkpoints / molecule library — only a writable MSA dir.
     if cfg.get("model", "boltz2") in ("esmfold2", "esmfold2-fast"):
-        cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+        cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
         return
     # Embedding models (ESMC, SaProt): weights come straight from the HF cache,
     # no Boltz-2 checkpoints/molecule library/MSA dir needed.
-    if _is_embed_model(cfg.get("model", "boltz2")):
+    if _is_embed_model(cfg.get("model", "boltz2")) or _is_perturb_model(cfg.get("model", "boltz2")):
         return
     cfg["conf_ckpt"] = str(weights.fetch("boltz2-conf"))
     cfg["aff_ckpt"] = str(weights.fetch("boltz2-aff"))
     cfg["mol_dir"] = str(weights.fetch("mols"))
-    cfg["msa_dir"] = _resolve_msa_dir(cfg.get("msa_dir"), cache)
+    cfg["msa_dir"] = _resolve_msa_dir(cfg, cache)
 
 
 def _template_structure_dir(cache: Path) -> str:
@@ -233,14 +261,16 @@ def _template_structure_dir(cache: Path) -> str:
     return str(d)
 
 
-def _resolve_msa_dir(requested: str | None, cache: Path) -> str:
+def _resolve_msa_dir(cfg: dict, cache: Path) -> str:
     """Honor controller's msa_dir if it already exists and is writable by this
-    worker; otherwise fall back to ~/.boltz/msa/ on the worker."""
+    worker; otherwise fall back to ~/.boltz/msa/ on the worker (its ``env/`` for an
+    environmental-DB search, :func:`tt_bio.cache.msa_cache_dir`)."""
+    requested = cfg.get("msa_dir")
     if requested:
         path = Path(requested)
         if path.is_dir() and os.access(path, os.W_OK):
             return str(path)
-    fallback = cache / "msa"
+    fallback = msa_cache_dir(cache / "msa", cfg.get("use_envdb", False))
     fallback.mkdir(parents=True, exist_ok=True)
     return str(fallback)
 
@@ -387,6 +417,7 @@ def _err_text(exc: BaseException, limit: int = 2000) -> str:
     circular-buffer clash in the AbAg-XM campaign was recorded unattributably. 2000 keeps
     the OOM parenthetical, the TT_THROW payload and the first backtrace frames.
     """
+    _chip_hung(exc)  # every failed job's exception passes through here, so this is where a device timeout is seen
     s = str(exc)
     if len(s) > limit:
         keep = limit - 5                   # room for the " ... " elision marker
@@ -394,6 +425,18 @@ def _err_text(exc: BaseException, limit: int = 2000) -> str:
         s = s[:head] + " ... " + s[-(keep - head):]
     origin = _origin_frame(exc)
     return f"{s}\n[tt_bio origin: {origin}]" if origin else s
+
+
+#: Exit code of a worker whose chip stopped answering. Any non-zero exit tells a supervisor the chip was not left
+#: clean (JapanFold's agent marks it dirty and resets it before it serves again); this one says why.
+HUNG_CHIP_EXIT_CODE = 76
+
+
+def _chip_hung(exc: BaseException | None = None) -> bool:
+    """Whether this worker's chip has timed out in a device wait (`tenstorrent.device_hung`), now or earlier.
+    False in a process that never loaded the device module."""
+    device = sys.modules.get("tt_bio.tenstorrent")
+    return device is not None and device.device_hung(exc)
 
 
 def _origin_frame(exc: BaseException) -> str | None:
@@ -649,6 +692,18 @@ def _with_searched(side: dict, chains, chain_specs, paired_a3ms) -> dict:
     return out
 
 
+def _sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg) -> dict:
+    """A JSON input's MSA features, built exactly as upstream builds them, from the sidecar alignments plus the
+    searched ones for chains it left out. Empty for ordinary YAML/FASTA inputs (no sidecar) and --single_sequence.
+    Protenix-v2 / Mol-1 and OpenDDE share it: OpenDDE once built only the searched MSA, so a JSON input's own
+    alignments were replaced by an online search of every chain."""
+    if not side or cfg.get("single_sequence"):
+        return {}
+    from tt_bio.protenix_msa import features_from_sidecar
+    return features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
+                                 use_rna_msa=bool(cfg.get("use_rna_msa")))
+
+
 def search_msas(path, chains, cfg, progress=None) -> None:
     """Search the unpaired a3m of every protein chain the input left to the search and the
     cache lacks, batched into one call, into ``cfg["msa_dir"]``. Touches no device.
@@ -686,7 +741,7 @@ def _msa_source(cfg) -> bool:
 #: Models that read no alignment at all, so there is nothing to search ahead of the lease.
 _NO_MSA = ("esmfold2-fast", "af2ig")
 #: Models whose upstream pairs a heteromer's MSA (see _paired_msa).
-_PAIRS = ("esmfold2", "opendde", "opendde-abag", "openbind")
+_PAIRS = ("esmfold2", "opendde", "opendde-abag", "opendde-v2", "openbind")
 
 
 def prefetch_msas(model: str, paths, cfg) -> None:
@@ -706,7 +761,7 @@ def prefetch_msas(model: str, paths, cfg) -> None:
     worker searches, and fails, exactly as it did before this existed."""
     from tt_bio.main import _read_bio_chains, search_boltz2_msas
 
-    if (model in _NO_MSA or _is_embed_model(model) or cfg.get("single_sequence")
+    if (model in _NO_MSA or _is_embed_model(model) or _is_perturb_model(model) or cfg.get("single_sequence")
             or not _msa_source(cfg)):
         return
     t0 = time.time()
@@ -835,7 +890,7 @@ def _rf3_bonds(components: list[dict], bonds) -> list[list[str]] | None:
 
 # The models whose upstream writes `<job>/seed_<s>/predictions/` (summary_confidence + full_data per sample), so a
 # fold of theirs keeps the confidence logits and lands that layout beside tt-bio's own files.
-UPSTREAM_LAYOUT_MODELS = ("mol1", "opendde", "opendde-abag")
+UPSTREAM_LAYOUT_MODELS = ("mol1", "opendde", "opendde-abag", "opendde-v2")
 
 
 def _protenix_family() -> tuple[str, ...]:
@@ -846,6 +901,21 @@ def _protenix_family() -> tuple[str, ...]:
     from tt_bio.main import PROTENIX_FAMILY
 
     return PROTENIX_FAMILY
+
+
+def _conf_list(conf):
+    """The per-sample confidence list of a fold run with confidence_later: the fold returned once the chip was
+    done, and this waits for the host lane's post-processing. Called from ``finish``, so in the worker loop it
+    waits on the finisher thread while the chip folds the next job."""
+    conf = conf()
+    return conf if isinstance(conf, list) else [conf]
+
+
+def _finishes_on_host(cfg: dict[str, Any]) -> bool:
+    """Whether ``fold_one``'s ``finish`` for this run is host work only (OpenDDE, OpenDDE v2, Protenix), so the
+    worker loop may write job N's outputs on its finisher thread while the chip folds job N+1. Boltz-2's
+    affinity leg runs on the chip after the structure, so it and every other model finish in line."""
+    return cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2", *_protenix_family())
 
 
 def _trace_default(flag) -> bool:
@@ -915,6 +985,11 @@ def _is_embed_model(model_id: str) -> bool:
     checkpoints.
     """
     return _is_esmc_model(model_id) or _is_saprot_model(model_id)
+
+
+def _is_perturb_model(model_id: str) -> bool:
+    """True for CellGemma perturbation models served through the perturb path."""
+    return model_id in ("cellgemma", "cellgemma-e4b")
 
 
 @contextlib.contextmanager
@@ -1159,6 +1234,15 @@ def openfold3_device_fold(model, host: "OpenFold3HostInputs", *, sampling_steps:
     from tt_bio.openfold3_weights import _sub
 
     dev = model.device
+    # ttnn 0.68.0 keys its program cache on a 64-bit shape hash with no equality check
+    # (tt-metal #45821), so a program compiled for one shape can be handed to a different one.
+    # Protenix and OpenDDE start each fold on a cache filled only by inputs of the same shape
+    # signature (`program_cache_for`); without it here, a second complex of a different size in
+    # the same process can fold on the first one's programs and come out with garbage geometry.
+    # Warm repeats of one input keep their programs.
+    from tt_bio.tenstorrent import input_shapes, program_cache_for
+    program_cache_for(
+        (input_shapes(host.features), int(diffusion_samples), int(sampling_steps)), dev)
     if getattr(model, "input_atom_transformer", None) is None:
         model.input_atom_transformer = input_atom_transformer(model.ckc, model.sd)
     ai = run_input_atom_encoder(dev, model.ckc, model.sd, host.features, host.aux,
@@ -1357,7 +1441,17 @@ class _WorkerState:
             self.model = rf3_model.load(
                 cfg["rf3_ckpt"], ckc,
                 num_timesteps=int(cfg.get("sampling_steps") or 200))
-        elif model_id in ("opendde", "opendde-abag"):
+        elif model_id == "bioemu2":
+            from tt_bio.bioemu2.model import BioEmu2Device
+            from tt_bio.tenstorrent import cleanup, get_device, trace_region_bytes, trace_region_size
+
+            if trace_region_size() < trace_region_bytes("diffusion"):
+                cleanup()
+                get_device(trace="diffusion")
+            self.model = BioEmu2Device.from_checkpoint(
+                checkpoint=cfg.get("checkpoint"),
+            )
+        elif model_id in ("opendde", "opendde-abag", "opendde-v2"):
             from tt_bio.opendde import OpenDDE
 
             # OpenDDE denoises through Protenix-v2's sampler, so it takes the family's trace rule.
@@ -1403,6 +1497,19 @@ class _WorkerState:
             if trace_region_size() <= 0:
                 _tt_cleanup()
             self.model = load_saprot(model_id, fast=cfg.get("fast", False))
+        elif _is_perturb_model(model_id):
+            from transformers import AutoTokenizer
+            from tt_bio.cellgemma.model import CellGemmaTTNN
+            from tt_bio.cellgemma.runner import resolve_model_dir
+            from tt_bio.tenstorrent import get_device
+
+            resolved_dir = resolve_model_dir(cfg.get("model_dir"))
+            device = get_device()
+            self.model = {
+                "engine": CellGemmaTTNN.from_checkpoint_dir(resolved_dir, device),
+                "tokenizer": AutoTokenizer.from_pretrained(str(resolved_dir)),
+                "model_dir": resolved_dir,
+            }
         else:
             from tt_bio.boltz2 import Boltz2
             from tt_bio.data.featurizer import Boltz2Featurizer
@@ -1487,20 +1594,36 @@ class _WorkerState:
         return contextlib.nullcontext()
 
     def predict_one(self, path: Path, cfg: dict[str, Any]):
-        if cfg.get("model") in ("opendde", "opendde-abag"):
-            return self._predict_opendde_one(path, cfg)
+        return self.fold_one(path, cfg)()
+
+    def fold_one(self, path: Path, cfg: dict[str, Any]):
+        """Fold ``path`` and return ``finish``, a zero-argument callable giving predict_one's
+        (metrics, best, feats). For OpenDDE, OpenDDE v2 and Protenix the fold ends with the
+        coordinates on the host and ``finish`` (rank, structure files, confidence write-out)
+        touches no device, so a caller may run it on another thread while the next fold starts.
+        Every other model folds and finishes here, and its ``finish`` only returns the result."""
+        if cfg.get("model") in ("opendde", "opendde-abag", "opendde-v2"):
+            return self._fold_opendde(path, cfg)
         if cfg.get("model") in _protenix_family():
-            return self._predict_protenix_one(path, cfg)
+            return self._fold_protenix(path, cfg)
+        result = self._predict_other_one(path, cfg)
+        return lambda: result
+
+    def _predict_other_one(self, path: Path, cfg: dict[str, Any]):
         if cfg.get("model") in _of3_family():
             return self._predict_openfold3_one(path, cfg)
         if cfg.get("model") == "rf3":
             return self._predict_rf3_one(path, cfg)
+        if cfg.get("model") == "bioemu2":
+            return self._predict_bioemu2_one(path, cfg)
         if cfg.get("model") == "af2ig":
             return self._predict_af2ig_one(path, cfg)
         if cfg.get("model", "boltz2") in ("esmfold2", "esmfold2-fast"):
             return self._predict_esmfold2_one(path, cfg)
         if _is_embed_model(cfg.get("model", "boltz2")):
             return self._predict_embed_one(path, cfg)
+        if _is_perturb_model(cfg.get("model", "boltz2")):
+            return self._predict_perturb_one(path, cfg)
 
         from tt_bio.main import to_batch, write_result
 
@@ -1707,7 +1830,7 @@ class _WorkerState:
         feats = {"record": types.SimpleNamespace(affinity=False)}
         return metrics, None, feats
 
-    def _predict_opendde_one(self, path: Path, cfg: dict[str, Any]):
+    def _fold_opendde(self, path: Path, cfg: dict[str, Any]):
         """OpenDDE protein co-fold: sequence(s) -> (optional per-chain MSA) -> on-device
         structural-token fold -> structure. Rides the SAME MSA stage as Protenix-v2 /
         ESMFold2 / Boltz-2: each protein chain whose {seq_hash}.a3m is not cached is
@@ -1731,23 +1854,28 @@ class _WorkerState:
                            output_format=cfg.get("output_format"))
         bonds = _read_bio_bonds(path, chains)   # covalent bonds + ring closures -> token_bonds
         msa_dir = Path(cfg["msa_dir"])
+        # An upstream JSON input's own alignments (its sidecar) are used and never searched, as in Protenix-v2.
+        from tt_bio.protenix_json import sidecar
+        side = sidecar(path)
+        left = _left_to_search(path, chains)
 
-        search_msas(path, chains, cfg, report_progress)
+        search_msas(path, left, cfg, report_progress)
         chain_specs = _build_chain_specs(chains, msa_dir, cfg, protein_only=False)
 
         # --msa_cache_only: the cache is the only source, so a miss is an error. Without this
         # _resolve_a3m_text returns None for an uncached chain and the fold quietly proceeds
         # single-sequence for it -- a large, invisible accuracy loss in a benchmark run.
         if cfg.get("msa_cache_only"):
+            todo = {c[0] for c in left}
             uncached = [cid for (cid, _s, _sp, mt, _mo), (_q, a3m, _m)
-                        in zip(chains, chain_specs) if mt == "protein" and not a3m]
+                        in zip(chains, chain_specs) if mt == "protein" and not a3m and cid in todo]
             if uncached:
                 raise RuntimeError(
                     f"--msa_cache_only: no cached a3m in {msa_dir} for protein chain(s) "
                     f"{uncached}. Folding them single-sequence would silently change MSA "
                     "depth; search them first, or drop --msa_cache_only.")
 
-        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg)
+        paired_a3ms = _paired_a3ms(path, chains, msa_dir, cfg) if _protein(left) else None
 
         report_progress("prep")
         # `templates:` -> real template features. The template embedder is always on for
@@ -1763,8 +1891,26 @@ class _WorkerState:
                                        bonds=bonds, paired_a3ms=paired_a3ms,
                                        modifications=[mods for *_x, mods in chains],
                                        templates=[tmpl_map.get(cid) for cid, *_r in chains],
-                                       template_dir=tmpl_dir,
+                                       template_dir=tmpl_dir, template_all_gap=(model == "opendde-v2"),
                                        conformer_table=_conformer_table(cfg.get("conformer_table")))
+        feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
+        if side and side.get("templates") and cfg.get("use_template"):
+            # the job's templatesPath hits under --use_template; without it upstream OpenDDE keeps its all-gap slots
+            from tt_bio import protenix_templates_json as ptj
+            feats.update(ptj.features_from_sidecar(feats, chains, side, True))
+        if model == "opendde-v2":                      # X / N / DN reduced to backbone, identity hidden
+            from tt_bio.opendde_v2.io import opendde_v2_features
+            opendde_v2_features(feats)
+        # OpenDDE v2's trunk input (tt_bio.opendde_v2.constraint); the earlier checkpoints have no embedder for it.
+        from tt_bio.opendde_v2.io import read_distance_constraint
+        spec = read_distance_constraint(path)
+        if spec is not None:
+            if model != "opendde-v2":
+                raise RuntimeError(f"distance_constraint needs a checkpoint with a constraint embedder (--model opendde-v2); "
+                                   f"{model} has none")
+            from tt_bio.opendde_v2.constraint import distance_constraint_feature
+            from tt_bio.tfg.features import entity_groups
+            feats["constraint_feature.distance"] = distance_constraint_feature(spec, feats, chains, entity_groups(path))
 
         # OpenDDE.fold rides the Protenix-v2 trunk + EDM sampler, so the same
         # progress_fn path reports trunk iterations and diffusion steps — no
@@ -1777,7 +1923,7 @@ class _WorkerState:
             from tt_bio.cache import TrunkCache
             trunk_cache = TrunkCache(cfg["trunk_cache"])
         # Integration-parity envelope: run the bf16 CPU reference fold under bf16
-        # autocast (see _predict_protenix_one / _maybe_ref_bf16). nullcontext on
+        # autocast (see _fold_protenix / _maybe_ref_bf16). nullcontext on
         # device and on the fp32 reference, so those paths are untouched.
         with torch.no_grad(), self._maybe_ref_bf16():
             coords, conf = self.model.fold(
@@ -1786,12 +1932,11 @@ class _WorkerState:
                 n_cycles=cfg.get("recycling_steps"), trace=_protenix_trace(cfg) and _protenix_region_reserved(),
                 return_confidence=True, max_parallel_samples=cfg.get("max_parallel_samples"),
                 distogram=bool(cfg.get("write_pae")), guidance=guidance, trunk_cache=trunk_cache,
-                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS)
-        confs = conf if isinstance(conf, list) else [conf]
+                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS, confidence_later=True)
 
         # Rank, write and emit through the Protenix-v2 builder: OpenDDE rides that trunk, sampler
         # and ConfidenceHead, so it gets the same structure names and the same metrics row.
-        return self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, confs)
+        return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, _conf_list(conf))
 
     def _protenix_inputs(self, path: Path, cfg: dict[str, Any]):
         """Sequences -> (optional per-chain MSA) -> model-ready features for one target.
@@ -1841,10 +1986,7 @@ class _WorkerState:
                                        constraints=conditions)
         # A JSON input's MSA features are built exactly as upstream builds them, from the sidecar alignments
         # plus the searched ones for chains it left out. Ordinary YAML/FASTA inputs have no sidecar.
-        if side and not cfg.get("single_sequence"):
-            from tt_bio.protenix_msa import features_from_sidecar
-            feats.update(features_from_sidecar(feats, chains, _with_searched(side, chains, chain_specs, paired_a3ms),
-                                               use_rna_msa=bool(cfg.get("use_rna_msa"))))
+        feats.update(_sidecar_msa_features(side, feats, chains, chain_specs, paired_a3ms, cfg))
         if side:
             # its templates too: templatesPath hits under --use_template, upstream's empty set otherwise
             from tt_bio import protenix_templates_json as ptj
@@ -1921,7 +2063,7 @@ class _WorkerState:
                 {"contact_probs": f"tt-bio does not run the {model} distogram head"})
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
-    def _predict_protenix_one(self, path: Path, cfg: dict[str, Any]):
+    def _fold_protenix(self, path: Path, cfg: dict[str, Any]):
         """Protenix-v2 protein fold: sequence(s) -> (optional per-chain MSA) -> on-device fold
         -> structure. Rides the same MSA stage as ESMFold2/Boltz-2: each chain whose
         {seq_hash}.a3m is not cached is searched into the shared msa_dir, resolved, and
@@ -1954,10 +2096,9 @@ class _WorkerState:
                 # every protenix fold ran the untraced per-step dispatch. The OpenDDE branch
                 # above forwards it, which is why the flag looked plumbed.
                 trace=_protenix_trace(cfg) and _protenix_region_reserved(),
-                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS,
+                return_logits=cfg.get("model") in UPSTREAM_LAYOUT_MODELS, confidence_later=True,
             )
-        confs = conf if isinstance(conf, list) else [conf]
-        return self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, confs)
+        return lambda: self._protenix_emit(path, cfg, feats, chains, chain_specs, coords, _conf_list(conf))
 
     def predict_many(self, paths: list, cfg: dict[str, Any]):
         """Fold several targets in one batched diffusion trajectory. Returns one
@@ -2202,6 +2343,83 @@ class _WorkerState:
                                     cutoff=cfg.get("contact_cutoff", 8.0))
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
+    def _predict_bioemu2_one(self, path: Path, cfg: dict[str, Any]):
+        """BioEmu-2 fold / equilibrium ensemble sampling on Tenstorrent."""
+        import types
+
+        from tt_bio.bioemu2.data import featurize_chains, write_cif
+        from tt_bio.esmfold2 import report_progress
+        from tt_bio.main import _read_bio_chains, _resolve_a3m_path
+
+        chains = _read_bio_chains(path)
+        if not chains:
+            raise RuntimeError("no sequences")
+        check_capabilities(path, chains, "bioemu2",
+                           output_format=cfg.get("output_format"))
+        search_msas(path, chains, cfg, report_progress)
+
+        report_progress("prep")
+        msa_dir = Path(cfg["msa_dir"])
+        chain_specs: list[dict[str, Any]] = []
+        msa_by_chain: dict[str, str] = {}
+        msa_used = False
+        for cid, cseq, spec, mt, _mods in chains:
+            if mt == "ligand":
+                if cseq.startswith("CCD_"):
+                    raise RuntimeError(
+                        f"bioemu2 accepts SMILES ligands; CCD code {cseq[4:]} is not supported"
+                    )
+                chain_specs.append({"type": "ligand", "id": cid, "smiles": cseq})
+                continue
+            item: dict[str, Any] = {"type": mt, "id": cid, "sequence": "".join(cseq.split())}
+            if mt == "protein" and not cfg.get("single_sequence"):
+                a3m = _resolve_a3m_path(spec, cseq, msa_dir)
+                if a3m is not None:
+                    msa_by_chain[cid] = a3m.read_text()
+                    msa_used = True
+            chain_specs.append(item)
+
+        max_msa = int(cfg["msa_cap"]) if cfg.get("msa_cap") else 16384
+        sys_feats = featurize_chains(
+            chain_specs,
+            msa_by_chain=msa_by_chain or None,
+            max_msa_seqs=max_msa,
+        )
+
+        num_steps = int(cfg.get("sampling_steps") or 200)
+        num_samples = int(cfg.get("diffusion_samples") or 1)
+        recycling_steps = int(cfg.get("recycling_steps") if cfg.get("recycling_steps") is not None else 3)
+        seed = int(cfg.get("seed") if cfg.get("seed") is not None else 42)
+
+        coords = self.model.sample(
+            sys_feats.feats,
+            num_samples=num_samples,
+            num_steps=num_steps,
+            step_scale=1.0,
+            num_recycles=recycling_steps,
+            seed=seed,
+            progress_fn=report_progress,
+        )
+
+        struct_dir = Path(cfg["struct_dir"])
+        struct_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(num_samples):
+            stem = path.stem if idx == 0 else f"{path.stem}_model_{idx}"
+            write_cif(coords[idx], sys_feats, struct_dir / f"{stem}.cif")
+
+        metrics = {
+            "n_tokens": int(sys_feats.num_tokens),
+            "n_tokens_padded": int(sys_feats.padded_tokens),
+            "n_atoms": int(sys_feats.num_atoms),
+            "n_chains": len({c[0] for c in chains}),
+            "msa": msa_used,
+            "msa_depth": int(sys_feats.feats["msa"].shape[1]),
+            "recycling_steps": recycling_steps,
+            "sampling_steps": num_steps,
+            "samples": num_samples,
+        }
+        return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
+
     def _predict_openfold3_one(self, path: Path, cfg: dict[str, Any]):
         """OpenFold3 fold: sequence(s) -> per-chain MSA -> fixture-free on-device fold
         (host featurization + device glue/trunk/diffusion/confidence) -> structure.
@@ -2315,6 +2533,50 @@ class _WorkerState:
             # which times embed_sequences alone.
             "device_s": round(device_s, 4),
             "write_s": round(write_s, 4),
+        }
+        return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
+
+    def _predict_perturb_one(self, path: Path, cfg: dict[str, Any]):
+        """Run one CellGemma perturbation request with the resident model."""
+        import json
+        import types
+
+        from tt_bio.cellgemma.runner import PerturbRequest, run_perturb_batch
+
+        pfn = getattr(self, "pfn", None)
+        if pfn is not None:
+            pfn("prep")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        req = PerturbRequest(
+            perturbation_text=raw["perturbation_text"],
+            control_dataset=raw.get("control_dataset"),
+            cell_idx=int(raw.get("cell_idx", 0)),
+            cell_input=raw.get("cell_input"),
+            decoder=raw.get("decoder"),
+            request_id=raw.get("request_id"),
+        )
+        t0 = time.perf_counter()
+        results = run_perturb_batch(
+            [req],
+            model_dir=self.model["model_dir"],
+            backend="ttnn",
+            engine=self.model["engine"],
+            tokenizer=self.model["tokenizer"],
+            temperature=float(cfg.get("temperature", 0.7)),
+            max_new_tokens=int(cfg.get("max_new_tokens", 8192)),
+            seed=cfg.get("seed"),
+            use_decoder=bool(cfg.get("use_decoder", True)),
+            step_cb=(lambda step, total: pfn("decode", step, total)) if pfn is not None else None,
+        )
+        device_s = time.perf_counter() - t0
+        if pfn is not None:
+            pfn("saving")
+        struct_dir = Path(cfg["struct_dir"])
+        out_file = struct_dir / f"{cfg['job_id']}.json"
+        out_file.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        metrics = {
+            "n_perturbations": len(results),
+            "device_s": round(device_s, 4),
         }
         return metrics, None, {"record": types.SimpleNamespace(affinity=False)}
 
@@ -2538,26 +2800,52 @@ def run_worker_loop(
     # KeyboardInterrupt handler below reads it to tell an ordinary stop from a
     # killed fold.
     inflight: dict[str, Any] | None = None
+    # One job at a time may still be finishing (outputs written, result sent) on this thread
+    # while the chip folds the next one; see _finishes_on_host. ``pending`` is (job id, future).
+    finisher = ThreadPoolExecutor(1, thread_name_prefix="finish")
+    pending: tuple[str, Any] | None = None
+
+    def drain():
+        nonlocal pending
+        if pending is not None:
+            pending[1].result()
+            pending = None
+
     try:
         while True:
             if _dispatcher_pid and os.getppid() != _dispatcher_pid:
                 return
+            # A chip that timed out once times out on every later wait, so the job that met the timeout has
+            # failed and the next one must not be leased onto it. Exiting non-zero hands the chip to whoever
+            # resets chips; staying would fail a job per timeout until someone noticed.
+            if _chip_hung():
+                _report_fatal(f"tt-bio worker {worker_info['label']}: its chip stopped answering (device "
+                              "timeout) and needs a reset (tt-smi -r) before its next use; exiting\n")
+                raise SystemExit(HUNG_CHIP_EXIT_CODE)
             # Tolerate a controller that's briefly unreachable (restart, network
             # blip): retry leasing instead of crashing the worker. This makes the
             # fleet self-healing — a worker reconnects on its own when the
             # controller comes back, with no manual restart.
+            asked = time.monotonic()
             try:
                 # Tell the scheduler which model we already have resident so it
                 # can keep us on it (affinity) and avoid a reload.
+                # A worker holding a design engine holds no predict model, and says so
+                # the same way: without it every design shard went to the first free chip
+                # and each chip coming from another model rebuilt the engine inside the lease.
                 worker_info["model"] = state.model_id
-                worker_info["warm"] = state.config_hash
-                lease = client.lease(worker_info, batch_size=1)
+                worker_info["warm"] = state.config_hash or _RFD4_ENGINE[0]
+                # The controller holds an empty answer until work arrives, so a job
+                # starts when it is submitted, not at this loop's next turn.
+                lease = client.lease(worker_info, batch_size=1, wait=LONG_POLL_S,
+                                     finishing=[pending[0]] if pending else ())
             except Exception:
-                time.sleep(idle_poll)
-                continue
+                lease = {}
             jobs = lease.get("jobs") or []
             if not jobs:
-                time.sleep(idle_poll)
+                # Nothing held the request (a failure, a controller too old to hold):
+                # this is the pace the loop had before, and it never spins.
+                time.sleep(max(0.0, idle_poll - (time.monotonic() - asked)))
                 continue
 
             run_id = lease["run_id"]
@@ -2575,16 +2863,31 @@ def run_worker_loop(
             if cfg.get("kind") == "dock":
                 state.free_model()
                 _free_rfd4_engine()
+                _free_perturb_model()
                 for job in jobs:
                     _execute_dock_job_inprocess(client, run_id, worker_id, meta, job, cfg)
                 continue
             _free_dock_model()
 
-            if cfg.get("kind") == "design":
+            if cfg.get("kind") == "perturb":
                 state.free_model()
+                _free_rfd4_engine()
+                for job in jobs:
+                    _execute_perturb_job_inprocess(client, run_id, worker_id, meta, job, cfg)
+                continue
+            _free_perturb_model()
+
+            if cfg.get("kind") == "design":
+                drain()
+                state.free_model()
+                if cfg.get("engine") == "rfd4":
+                    for job in jobs:
+                        _execute_rfd4_job_inprocess(client, run_id, worker_id, worker_info,
+                                                    meta, job, cfg, leased_at)
+                        leased_at = time.time()
+                    continue
                 shard = {"rfd3": _execute_rfd3_job_inprocess,
-                         "pxdesign": _execute_pxdesign_job_inprocess,
-                         "rfd4": _execute_rfd4_job_inprocess}.get(
+                         "pxdesign": _execute_pxdesign_job_inprocess}.get(
                              cfg.get("engine"), _execute_design_job_inprocess)
                 for job in jobs:
                     shard(client, run_id, worker_id, worker_info, meta, job, cfg)
@@ -2599,6 +2902,7 @@ def run_worker_loop(
                 # Reload weights only when the model actually changes — a resident
                 # model is reused across runs/users of the same model.
                 if not state.configured_for(cfg):
+                    drain()
                     state.reset()
                     emit(run_id, "loading")
                     state.load_model(cfg)
@@ -2624,12 +2928,18 @@ def run_worker_loop(
                 state.reset()
                 continue
 
+            host_finish = _finishes_on_host(cfg)
             for job in jobs:
                 # Cleared only on the way OUT of a finished job, deliberately not in a
                 # finally: a finally runs before the exception reaches the handler
                 # below, which would hide the very case this exists to catch.
                 inflight = job
-                _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
+                settle = _execute_job(state, job, cfg, run_id, client, worker_id, meta, leased_at)
+                drain()                        # at most one finish in flight
+                if host_finish:
+                    pending = (job["id"], finisher.submit(hostlane.beside(settle)))
+                else:
+                    settle()
                 inflight = None
                 leased_at = time.time()
     except KeyboardInterrupt as exc:
@@ -2657,6 +2967,8 @@ def run_worker_loop(
             _complete_failure(client, run_id, worker_id, meta, [inflight], text)
             _report_fatal(f"tt-bio {text}\n")
             raise SystemExit(128 + signum if signum else 1) from None
+    except SystemExit:
+        raise  # said its reason where it was raised
     except BaseException:
         # Anything escaping the per-job handling above kills this worker, and with
         # stdout/stderr on /dev/null the traceback would otherwise vanish — the
@@ -2666,6 +2978,7 @@ def run_worker_loop(
                       f"{traceback.format_exc()}")
         raise
     finally:
+        finisher.shutdown(wait=True)   # a finishing job's outputs and result still go out
         state.reset()
         _cleanup_worker_capture()
 
@@ -2679,13 +2992,16 @@ def _execute_job(
     worker_id: str,
     meta: dict[str, Any],
     leased_at: float | None = None,
-) -> None:
+):
+    """Fold one leased job and return ``settle``, which writes its outputs and sends its result. When
+    the model finishes on the host (_finishes_on_host) the loop runs settle on its finisher thread
+    while the chip folds the next job; otherwise it settles in line."""
     job_id = job["id"]
     filename = job.get("name") or f"{job_id}.yaml"
     t0 = time.time()
     # runtime_s is the job; load_s is the lease before it, the model load on a
     # cold worker and ~0 on a warm one. Their sum is what this attempt held.
-    row: dict[str, Any] = {"id": job_id, "status": "failed",
+    row: dict[str, Any] = {"id": job_id, "status": "failed", "chip": meta.get("dev"),
                            "load_s": round(t0 - (leased_at or t0), 1)}
 
     def emit(event: str, **kw):
@@ -2703,63 +3019,73 @@ def _execute_job(
     job_cfg["struct_dir"] = str(output_dir)
     job_cfg["job_id"] = job_id
 
-    outputs: dict[str, str] = {}
     emit("start", name=job_id)
+    finish = None
     try:
         try:
             stage_input(job, input_path)
         except Exception as exc:
             raise RuntimeError(f"failed to decode input bytes: {exc}") from exc
-
-        metrics, best, feats = state.predict_one(input_path, job_cfg)
-        emit("stage", stage="saving")
-        if metrics:
-            row.update(metrics)
-            row["status"] = "ok"
-            # runtime_s is the whole job, affinity included. Stamping it here, before
-            # predict_affinity, made results.json report the structure leg only: a 191 s
-            # affinity prediction read 32 s, so anyone pricing the affinity path off the
-            # result file was off by ~6x. The split is reported too, because the two legs
-            # have very different cost drivers.
-            structure_runtime_s = round(time.time() - t0, 1)
-            if feats["record"].affinity and best is not None:
-                t_aff = time.time()
-                try:
-                    aff = state.predict_affinity(input_path, best, job_cfg)
-                    row.update(aff)
-                except Exception as exc:
-                    # The structure stands, so the row stays ok; but a screen reads the
-                    # affinity, and a row with no affinity and no reason reads as a pass.
-                    traceback.print_exc()
-                    row["affinity_error"] = _err_text(exc)
-                row["structure_runtime_s"] = structure_runtime_s
-                row["affinity_runtime_s"] = round(time.time() - t_aff, 1)
-            row["runtime_s"] = round(time.time() - t0, 1)
-        outputs = _read_outputs(output_dir, _shared_outputs_dir(cfg))
+        finish = state.fold_one(input_path, job_cfg)
     except Exception as exc:
         traceback.print_exc()
         row["error"] = _err_text(exc)
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
 
-    try:
-        client.complete(
-            run_id,
-            worker_id,
-            row,
-            {
-                **meta,
-                "event": "done",
-                "name": job_id,
-                "time": round(time.time() - t0, 1),
-                "status": row["status"],
-                "error": row.get("error", ""),
-                "row": row,
-            },
-            outputs=outputs or None,
-        )
-    except Exception:
-        traceback.print_exc()
+    def settle() -> None:
+        outputs: dict[str, str] = {}
+        try:
+            if finish is not None:
+                metrics, best, feats = finish()
+                emit("stage", stage="saving")
+                if metrics:
+                    row.update(metrics)
+                    row["status"] = "ok"
+                    # runtime_s is the whole job, affinity included. Stamping it here, before
+                    # predict_affinity, made results.json report the structure leg only: a 191 s
+                    # affinity prediction read 32 s, so anyone pricing the affinity path off the
+                    # result file was off by ~6x. The split is reported too, because the two legs
+                    # have very different cost drivers.
+                    structure_runtime_s = round(time.time() - t0, 1)
+                    if feats["record"].affinity and best is not None:
+                        t_aff = time.time()
+                        try:
+                            aff = state.predict_affinity(input_path, best, job_cfg)
+                            row.update(aff)
+                        except Exception as exc:
+                            # The structure stands, so the row stays ok; but a screen reads the
+                            # affinity, and a row with no affinity and no reason reads as a pass.
+                            traceback.print_exc()
+                            row["affinity_error"] = _err_text(exc)
+                        row["structure_runtime_s"] = structure_runtime_s
+                        row["affinity_runtime_s"] = round(time.time() - t_aff, 1)
+                    row["runtime_s"] = round(time.time() - t0, 1)
+                outputs = _read_outputs(output_dir, _shared_outputs_dir(cfg))
+        except Exception as exc:
+            traceback.print_exc()
+            row["error"] = _err_text(exc)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+        try:
+            client.complete(
+                run_id,
+                worker_id,
+                row,
+                {
+                    **meta,
+                    "event": "done",
+                    "name": job_id,
+                    "time": round(time.time() - t0, 1),
+                    "status": row["status"],
+                    "error": row.get("error", ""),
+                    "row": row,
+                },
+                outputs=outputs or None,
+            )
+        except Exception:
+            traceback.print_exc()
+
+    return settle
 
 
 def _execute_design_job_inprocess(
@@ -3089,6 +3415,7 @@ def _execute_rfd4_job_inprocess(
     meta: dict[str, Any],
     job: dict[str, Any],
     cfg: dict[str, Any],
+    leased_at: float | None = None,
 ) -> None:
     """Run one RFD4 design IN-PROCESS on this worker's persistent device.
 
@@ -3113,7 +3440,7 @@ def _execute_rfd4_job_inprocess(
 
     workdir = Path(tempfile.mkdtemp(prefix=f"tt-bio-rfd4-{job_id}-"))
     out_dir = workdir / "out"
-    row: dict[str, Any] = {"id": job_id, "status": "failed"}
+    row: dict[str, Any] = {"id": job_id, "status": "failed", "chip": meta.get("dev")}
     outputs: dict[str, str] = {}
     emit("start", name=job.get("name") or job_id)
 
@@ -3142,17 +3469,32 @@ def _execute_rfd4_job_inprocess(
         cif.write_text(str(data["cif"]))
 
         engine = _rfd4_engine(cfg)
+        # load_s is this attempt's lease before the design itself: the wait since the lease
+        # plus the engine build, ~0 on a worker that already holds the engine. runtime_s is
+        # the design. Same split as a predict job's row, so a bill can say which was which.
+        t_design = time.time()
+        row["load_s"] = round(t_design - (leased_at or t0), 1)
         tokens: list[int] = []
         count = int(data.get("count") or 1)
         first = int(data.get("first") or 0)
         total = int(data.get("total") or count)
+        extra_design: dict[str, Any] = {}
+        if cfg.get("cond_values") is not None:
+            extra_design["cond_values"] = cfg["cond_values"]
+        if cfg.get("guidance_w") is not None:
+            extra_design["guidance_w"] = float(cfg["guidance_w"])
+        if cfg.get("cfg_weights") is not None:
+            extra_design["cfg_weights"] = cfg["cfg_weights"]
+        if cfg.get("ablate_channels"):
+            extra_design["ablate_channels"] = list(cfg["ablate_channels"])
         written = rfd4.design(cif, out_dir, num_designs=count, first_index=first,
                               total_designs=total, nsteps=cfg.get("nsteps"), seed=seed,
                               annotated_cif=True, engine=engine,
-                              on_design=lambda _id, n, _cif: tokens.append(n))
+                              on_design=lambda _id, n, _cif: tokens.append(n),
+                              **extra_design)
         row.update({"status": "ok", "tokens": tokens[0] if tokens else None,
                     "names": [p.name[:-len("_generated.cif")] for p in written],
-                    "runtime_s": round(time.time() - t0, 1)})
+                    "runtime_s": round(time.time() - t_design, 1)})
         outputs = _read_outputs(out_dir, _shared_outputs_dir(cfg))
     except Exception as exc:
         traceback.print_exc()
@@ -3160,6 +3502,8 @@ def _execute_rfd4_job_inprocess(
     finally:
         stop.set()
         shutil.rmtree(workdir, ignore_errors=True)
+        if cfg.get("checkpoint"):
+            _free_rfd4_engine()  # never retain private/custom checkpoint weights in DRAM across jobs
         gc.collect()  # drop host refs; the engine and the chip stay
 
     try:
@@ -3174,7 +3518,8 @@ def _execute_rfd4_job_inprocess(
         traceback.print_exc()
 
 
-#: ((recipe, fast), engine) — the RFD4 engine this worker holds, reused across shards of a run.
+#: (run_config_hash, engine): the RFD4 engine this worker holds, kept across shards and runs. The
+#: hash is also what the worker reports as ``warm``, so the controller keeps RFD4 work on it.
 _RFD4_ENGINE: tuple[Any, Any] = (None, None)
 
 
@@ -3190,17 +3535,27 @@ def _rfd4_engine(cfg: dict[str, Any]):
     """This worker's RFD4 engine, loading it on first use and on a recipe or `--fast` change.
 
     The recipe and the lever set (`--fast`) are what a run can change that the loaded engine
-    carries, so they key the cache; everything else per design (seed, steps, the input) is an argument.
+    carries, and run_config_hash keeps both, so it keys the cache; everything else per design
+    (seed, steps, the input) is an argument.
     """
     global _RFD4_ENGINE
-    recipe, fast = cfg.get("recipe"), bool(cfg.get("fast"))
-    if _RFD4_ENGINE[0] != (recipe, fast) or _RFD4_ENGINE[1] is None:
+    key, recipe = run_config_hash(cfg), cfg.get("recipe")
+    if _RFD4_ENGINE[0] != key or _RFD4_ENGINE[1] is None:
         from tt_bio.rfd4 import get_engine
         from tt_bio.tenstorrent import set_fast_mode
 
         _RFD4_ENGINE = (None, None)
-        set_fast_mode(fast)   # read once, when the trunk picks its lever set
-        _RFD4_ENGINE = ((recipe, fast), get_engine(**({"recipe": recipe} if recipe else {})))
+        set_fast_mode(bool(cfg.get("fast")))   # read once, when the trunk picks its lever set
+        eng_kw: dict[str, Any] = {}
+        if recipe:
+            eng_kw["recipe"] = recipe
+        if cfg.get("checkpoint"):
+            eng_kw["checkpoint"] = cfg["checkpoint"]
+            if cfg.get("use_ema") is False:
+                eng_kw["use_ema"] = False
+        if cfg.get("conditioning"):
+            eng_kw["conditioning"] = cfg["conditioning"]
+        _RFD4_ENGINE = (key, get_engine(**eng_kw))
     return _RFD4_ENGINE[1]
 
 
@@ -3237,9 +3592,18 @@ def _execute_dock_job_inprocess(
         row["name"] = dock_job.name
         options = DockOptions.from_dict(cfg.get("options") or {})
         out_dir = workdir / "out"
+
+        def _emit_stage(stage: str) -> None:
+            try:
+                client.event(run_id, worker_id,
+                             {"event": "stage", "stage": stage, **meta, "name": row["name"]})
+            except Exception:
+                pass
+
         summary = dock_run.dock([dock_job], options, out_dir, download=True,
-                                model=_dock_model(options))
+                                model=_dock_model(options), progress=_emit_stage)
         row.update({"status": "ok", "files": summary["docked"][0]["files"],
+                    "failed_samples": summary["docked"][0]["failed_samples"],
                     "runtime_s": round(time.time() - t0, 1)})
         outputs = _read_outputs(out_dir, _shared_outputs_dir(cfg))
     except Exception as exc:
@@ -3284,6 +3648,121 @@ def _free_dock_model() -> None:
     if _DOCK_MODEL[1] is not None:
         _DOCK_MODEL = (None, None)
         gc.collect()
+
+
+#: (key, engine) — the CellGemma perturbation engine this worker holds.
+_PERTURB_MODEL: tuple[Any, Any] = (None, None)
+
+
+def _free_perturb_model() -> None:
+    """Drop this worker's CellGemma engine, if it holds one, before another model loads."""
+    global _PERTURB_MODEL
+    if _PERTURB_MODEL[1] is not None:
+        _PERTURB_MODEL = (None, None)
+        gc.collect()
+
+
+def _perturb_requests_from_payload(
+    payload: dict[str, Any],
+    cfg: dict[str, Any],
+) -> list[Any]:
+    """Decode a worker perturb job payload into one or more PerturbRequest instances."""
+    from tt_bio.cellgemma.runner import PerturbRequest, build_perturbation_text
+
+    raw_items = payload.get("requests")
+    if isinstance(raw_items, list):
+        items = raw_items
+    else:
+        items = [payload]
+
+    default_ds = cfg.get("control_dataset")
+    default_dec = cfg.get("decoder")
+    model_dir = Path(cfg["model_dir"]) if cfg.get("model_dir") else None
+    reqs: list[PerturbRequest] = []
+    for idx, item in enumerate(items):
+        ptext = item.get("perturbation_text")
+        if not ptext:
+            ptext = build_perturbation_text(
+                drug_name=item.get("drug_name"),
+                smiles=item.get("smiles"),
+                concentration=item.get("concentration"),
+                gene_knockdown=item.get("gene_knockdown"),
+                cytokine=item.get("cytokine"),
+                treatment=item.get("treatment"),
+                model_dir=model_dir,
+            )
+        reqs.append(
+            PerturbRequest(
+                perturbation_text=ptext,
+                control_dataset=item.get("control_dataset") or default_ds,
+                cell_idx=int(item.get("cell_idx", 0) or 0),
+                cell_input=item.get("cell_input"),
+                decoder=item.get("decoder", default_dec),
+                request_id=str(item.get("id", f"pert_{idx:04d}")),
+            )
+        )
+    return reqs
+
+
+def _execute_perturb_job_inprocess(
+    client: ControllerClient,
+    run_id: str,
+    worker_id: str,
+    meta: dict[str, Any],
+    job: dict[str, Any],
+    cfg: dict[str, Any],
+) -> None:
+    """Run one CellGemma perturbation shard IN-PROCESS on this worker's chip (TP=1, DP fanout)."""
+    from tt_bio.cellgemma.runner import run_perturb_batch
+
+    job_id = job["id"]
+    t0 = time.time()
+    row: dict[str, Any] = {"id": job_id, "name": job.get("name") or job_id, "status": "failed"}
+    outputs: dict[str, str] = {}
+    workdir = Path(tempfile.mkdtemp(prefix=f"tt-bio-perturb-{job_id}-"))
+    try:
+        client.event(run_id, worker_id, {"event": "start", **meta, "name": row["name"]})
+    except Exception:
+        pass
+    try:
+        if job.get("input_b64"):
+            payload = json.loads(base64.b64decode(job["input_b64"]).decode("utf-8"))
+        else:
+            payload = dict(job.get("payload") or {})
+        reqs = _perturb_requests_from_payload(payload, cfg)
+        out_dir = workdir / "out"
+        results = run_perturb_batch(
+            reqs,
+            model_dir=cfg.get("model_dir"),
+            backend=cfg.get("backend", "ttnn"),
+            temperature=float(cfg.get("temperature", 0.7)),
+            max_new_tokens=int(cfg.get("max_new_tokens", 8192)),
+            seed=cfg.get("seed"),
+            batch_size=int(cfg.get("batch_size", 1)),
+            output_dir=out_dir,
+            use_decoder=bool(cfg.get("use_decoder", True)),
+        )
+        row.update({
+            "status": "ok",
+            "results_count": len(results),
+            "runtime_s": round(time.time() - t0, 1),
+        })
+        outputs = _read_outputs(out_dir, _shared_outputs_dir(cfg))
+    except Exception as exc:
+        traceback.print_exc()
+        row["error"] = _err_text(exc)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    try:
+        client.complete(
+            run_id, worker_id, row,
+            {**meta, "event": "done", "name": row["name"], "status": row["status"],
+             "time": round(time.time() - t0, 1), "error": row.get("error", ""), "row": row},
+            outputs=outputs or None,
+        )
+    except Exception:
+        traceback.print_exc()
 
 
 def _forward_design_progress(path: Path, pos: int, emit) -> int:

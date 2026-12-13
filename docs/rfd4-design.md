@@ -62,7 +62,8 @@ Each design is first built into an annotated CIF under `<out_dir>/inputs/`. That
 model's actual input, and it is kept rather than hidden in a temp directory because a design that
 comes out wrong is almost always a selection that matched the wrong atoms, which is visible there
 and nowhere else. Designs land beside it as `<design-id>_generated.cif`, in the input structure's
-own frame, so they open alongside your target.
+own frame, so they open alongside your target. A design is never overwritten: a run on one card whose output directory
+already holds one of its designs stops before it starts and names the file.
 
 An annotated CIF you already have (one from an earlier run, or one written by upstream) is an input
 on its own:
@@ -227,15 +228,15 @@ against the previous default, while a different seed moves it 25.7 A, and the bi
 ## Many designs at once
 
 A spec can hold any number of designs and `--num_designs` multiplies them. Locally, one card
-denoises several of a spec's designs in one batched step: as many as fit in the pair rows of one
-512-token design (twice that below 256 tokens) and at most 16: 16 up to 160 tokens, 14 at 192, 10 at 224, 4 at 256
-and one from 363 tokens up. Each design keeps its own seed and trajectory. At 128 tokens a design then takes 2.3 s of
-card time instead of 4.9 s one at a time (Blackhole p300, 1318-1337 MHz median during the run, 32 designs), and a
-256-token design 7.8 s. Running twice as many designs together below 256 tokens makes a 224-token design 1.056x
-faster on the card than the old width of 5, and a 192-token one 1.024x.
+denoises several of a spec's designs in one batched step: as many as the trunk's triangle multiplication can take in
+one fused call, and at most 16: 16 up to 192 tokens, 11 at 224, 9 at 256, 5 at 320, 4 at 352 and 384, 2 at 448 and
+512, and one from 545 tokens up. Each design keeps its own seed and trajectory. At 128 tokens a design then takes 2.3 s
+of card time instead of 4.9 s one at a time (Blackhole p300, 1318-1337 MHz median during the run, 32 designs). Paired
+against the previous, narrower widths, a design runs 1.04x faster at 256 tokens, 1.07x at 320 and 352 (Blackhole,
+~1240 MHz) and 1.02x at 336 (Wormhole, 1000 MHz).
 A batched design is not bit-identical to the same design run alone: on 31 seeds at 128 tokens the
 designed chain moves 0.08 A median against 5.4 A between seeds, and the binder grade passes. At 224 and 192 tokens
-the wider batch passes the same binder grade on 31 seeds. Across a fleet, each design becomes its own job:
+the wider batch passes the same binder grade on 31 seeds, and so does 336 tokens at 4 against 2 (32 seeds). Across a fleet the designs are cut into jobs, one job a card:
 
 ```bash
 tt-bio design specs.yaml --model rfd4 --num_designs 32 --controller http://127.0.0.1:8765
@@ -245,7 +246,16 @@ The inputs are built once on the submitting host and each prepared CIF rides wit
 worker needs no view of your filesystem and a spec that selects nothing fails here rather than on
 every worker. Design *k* gets seed `seed + k`, so a single design out of a 32-design run
 reproduces on its own. `<out_dir>/metrics.json` lists every design that landed with its token
-count and runtime.
+count, its runtime, the seconds its card spent building the engine first (`load_s`, about zero on
+a card that already held it) and the card (`chip`).
+
+A run spreads over the workers the controller has online, and with more designs than workers each card
+batches its share. Designs of up to 181 tokens share a card even when others are free, four to a card at
+128 tokens: on a Wormhole card four such designs take 14.7 s against 10.8 s for one, so the run waits a
+few seconds longer and uses a third of the card time. No job is longer than four batches, so a long run
+hands its cards back every few minutes and other users get a turn. `--chips N` tells a run it was given
+N of the controller's cards; a service that schedules jobs itself passes what it granted, and a run given
+fewer cards than designs batches them instead of queueing.
 
 Without a controller, a local run uses one card. `--devices N` makes card N the only one the
 process opens, so a scheduler can pack a multi-card host with one process per card:
@@ -293,8 +303,40 @@ rfd4.design("binder.yaml", "designs/", adapter="my-lora/")
 and alpha come from that config. An adapter naming a layer the checkpoint does not have is
 refused rather than silently skipped, and a path that is not a directory is refused before the
 weights load. An adapter is not shipped to fleet workers, so `--lora` and `--controller` together
-are refused rather than quietly dropping the fine-tune. Training an adapter is not something
-tt-bio does; it runs one you already have.
+are refused rather than quietly dropping the fine-tune. Training a LoRA adapter is not something
+tt-bio does (it runs one you already have); for full-weight RFD4-Proteina training, see
+[`docs/training.md`](training.md#rfd4-proteina-a-model-whose-step-is-its-own).
+
+### Trained and conditioned checkpoints
+
+A checkpoint written by `tt-bio train --model rfd4` (either a `.safetensors` file or a
+`Checkpointer` directory, which picks the latest checkpoint) overlays onto the base RFD4 trunk
+weights while keeping the frozen autoencoder:
+
+```bash
+tt-bio design binder.yaml --model rfd4 \
+  --checkpoint runs/rfd4/ \
+  --cond-spec tt_bio.train.conditioning:developability_channels \
+  --cond-values '{"solubility_tm": [0.8, 0.5]}'
+```
+
+- `--checkpoint PATH` loads EMA weights by default when present; pass `--no-ema` to load the raw
+  master weights instead.
+- `--cond-spec MOD:FN` supplies the `ConditioningRegistry` factory matching a conditioned training
+  checkpoint.
+- `--cond-values PATH_OR_JSON` supplies the conditioning values as a `.npz` or `.json` file or an
+  inline JSON object mapping channel names to values.
+- `--guidance-w FLOAT` sets the classifier-free guidance scale for conditioned checkpoints (`1.0`
+  is off, `0.0` is unconditional).
+- `--cfg-weights JSON_OR_PATH` sets per-channel CFG weights as inline JSON or a `.json` file,
+  e.g. `'{"res_renal_clearance": 2.0, "global_energetics": 1.5}'`.
+- `--ablate-channels CH1,CH2` turns off (ablates) the named comma-separated conditioning channels
+  during inference.
+
+From Python, pass `checkpoint=`, `conditioning=`, `cond_values=`, `use_ema=False`, `guidance_w=`,
+`cfg_weights=`, and `ablate_channels=` to `rfd4.design(...)`. Custom checkpoints are not shipped to
+fleet workers, so `--checkpoint`, `--cond-spec`, `--cond-values`, `--guidance-w`, `--cfg-weights`,
+and `--ablate-channels` are refused with `--controller`.
 
 ## Checkpoint
 

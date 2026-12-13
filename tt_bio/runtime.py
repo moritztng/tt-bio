@@ -11,6 +11,7 @@ import contextlib
 import glob
 import os
 import subprocess
+import sys
 import re
 import socket
 import time
@@ -152,6 +153,12 @@ def host_thread_cap(n_workers: int, host_threads: int | None = None) -> int:
     return max(1, budget // max(1, n_workers))
 
 
+def card_share_threads() -> int:
+    """The host threads one card's process gets when every card on this box runs its own:
+    the CPUs this process may use over the box's cards. What ``serve`` hands each worker."""
+    return host_thread_cap(len(glob.glob("/dev/tenstorrent/[0-9]*")), len(os.sched_getaffinity(0)))
+
+
 def host_thread_cap_env(n_workers: int, host_threads: int | None = None) -> dict[str, str]:
     """Thread-cap environment for a spawned per-card child.
 
@@ -184,28 +191,39 @@ SERIAL_HOST = True
 
 
 @contextlib.contextmanager
+def host_threads(cap: int):
+    """Run a block of host tensor math on at most ``cap`` torch threads.
+
+    A sampler's per-step host work is token- or atom-sized. A pool wider than the cores the
+    process really gets costs far more than the work, and torch sizes its pool to the machine,
+    not to what is free on it. The thread count changes the summation order of the reductions,
+    so a CIF digest can move with it (it already depends on the host's core count); the
+    accuracy does not.
+    """
+    import torch
+
+    n = torch.get_num_threads()
+    if not SERIAL_HOST or n <= cap:
+        yield
+        return
+    torch.set_num_threads(cap)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(n)
+
+
 def serial_host():
-    """Run a block of tiny host tensor math on one torch thread.
+    """Run a block of tiny host tensor math on one torch thread (:func:`host_threads`).
 
     A diffusion sampler does a few atom-sized ops on the host every step (the random
     augmentation, Boltz-2's rigid alignment). At 4117 atoms each is microseconds of work, and
     fanning it out to every core costs more than the work: measured per step on a loaded qb1
     (loadavg 11-16, 16 threads) 10-12 ms against 1.1 ms on one thread, and on qb2 at loadavg 6
     0.9 ms against 0.4 ms. Two hundred steps a fold make that 2 s of a 15 s Boltz-2 fold on a
-    busy host. The thread count changes the summation order of the reductions, so the CIF
-    digest can move (it already depends on the host's core count); the accuracy does not.
+    busy host.
     """
-    import torch
-
-    n = torch.get_num_threads()
-    if not SERIAL_HOST or n == 1:
-        yield
-        return
-    torch.set_num_threads(1)
-    try:
-        yield
-    finally:
-        torch.set_num_threads(n)
+    return host_threads(1)
 
 
 def bind_host_threads() -> None:
@@ -346,6 +364,26 @@ def tt_bdf_to_index() -> dict[str, int]:
     """
     return {bdf: i for i, bdf in enumerate(sorted(tt_dev_node_bdfs().values(),
                                                   key=_bdf_sort_key))}
+
+
+def tt_root_complexes() -> dict[int, str]:
+    """UMD device index -> the PCIe root complex (host bridge, ``pci0000:40``) the chip sits on.
+
+    Read from the sysfs device path, whose first ``pciDDDD:BB`` component is the host bridge.
+    A Galaxy puts its 32 chips on four complexes of eight (UMD 0-7, 8-15, 16-23, 24-31), and
+    ranks that share a complex share its host<->device bandwidth: measured on a BH Galaxy,
+    eight data-parallel ranks on one complex step in 10.9 s and the same eight spread over two
+    in 9.1 s, same digests.
+    """
+    by_bdf = tt_bdf_to_index()
+    out: dict[int, str] = {}
+    for entry in glob.glob("/sys/class/tenstorrent/tenstorrent!*/device"):
+        path = os.path.realpath(entry)
+        bdf = os.path.basename(path).lower()
+        bridge = next((part for part in path.split(os.sep) if part.startswith("pci")), "")
+        if bdf in by_bdf:
+            out[by_bdf[bdf]] = bridge
+    return out
 
 
 def umd_index_to_dev_node() -> dict[int, int]:
@@ -731,6 +769,28 @@ def cap_malloc_arenas(arenas: int) -> bool:
     if arenas <= 0 or libc is None:
         return False
     return libc.mallopt(M_ARENA_MAX, int(arenas)) == 1
+
+
+def drop_numpy_hugepage_hint() -> None:
+    """Stop numpy asking the kernel for huge pages behind every array of 4 MB or more.
+
+    With transparent huge pages on ``madvise`` (the Ubuntu default) a hinted page fault compacts
+    memory in the faulting thread when no 2 MB block is free. On a host that has served for a day
+    there is none, every such fault fails after the compaction, and a fold stalls in the kernel
+    while it writes its result: a 127 MB array took 1.1 to 1.4 s to fill against 0.06 s unhinted on a
+    serving Galaxy, and Boltz-2 folds of 640 tokens and up lost 10 to 30 s there one time in
+    five. On a freshly booted host the hint saves about 0.05 s per array, which is not worth it.
+    The hint also sticks to the heap range, so torch tensors that later reuse it stall the same
+    way. numpy reads the variable at import; if numpy is already loaded the switch is flipped.
+    A user's own NUMPY_MADVISE_HUGEPAGE wins.
+    """
+    if os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0") != "0":
+        return
+    for name in ("numpy._core.multiarray", "numpy.core.multiarray"):  # numpy 2, numpy 1
+        flip = getattr(sys.modules.get(name), "_set_madvise_hugepage", None)
+        if flip is not None:
+            flip(False)
+            return
 
 
 def reuse_freed_heap(trim_bytes: int = 1 << 30) -> bool:

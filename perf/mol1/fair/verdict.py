@@ -39,31 +39,42 @@ def jsonl(path):
     return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
 
 
-def on_main(sha, repo):
-    return bool(sha) and subprocess.run(["git", "merge-base", "--is-ancestor", sha, "origin/main"], cwd=repo,
+def on_main(sha, repo, ref="origin/main"):
+    return bool(sha) and subprocess.run(["git", "merge-base", "--is-ancestor", sha, ref], cwd=repo,
                                         capture_output=True).returncode == 0
 
 
-def admit(r, repo):
-    """(arch, None) when the round is evidence, else (arch, why not)."""
-    arch = {"p150a": "bh", "wh": "wh"}.get(r.get("part"))
+def admit(r, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150a",)):
+    """(arch, None) when the round is evidence, else (arch, why not). ``ref`` is the branch that counts as main;
+    ``check(r, arch)`` is a campaign's own extra rule, returning why not or None; ``bh_boards`` are the Blackhole
+    boards (run.py --part) the campaign's protocol admits."""
+    arch = "bh" if r.get("part") in bh_boards else {"wh": "wh"}.get(r.get("part"))
     if r.get("kind") != "warm" or r.get("phase") != "measure":
         return arch, "not a warm measure round"
-    for why in ((arch is None and f"part {r.get('part')}"), (r.get("model") != "mol1" and f"model {r.get('model')}"),
+    for why in ((arch is None and f"part {r.get('part')}"), (r.get("model") != model and f"model {r.get('model')}"),
                 r.get("discard"), (r.get("cli_extra") and "dev flags"), (r.get("tree_dirty") and "dirty tree"),
-                (arch == "bh" and r.get("board_type") != "p150a" and f"board {r.get('board_type')}"),
+                (arch == "bh" and r.get("board_type") != r.get("part") and f"board {r.get('board_type')}"),
                 (arch == "wh" and r.get("chips", 0) < MIN_WH_CHIPS and f"{r.get('chips')} WH chips"),
-                (not on_main(r.get("sha"), repo) and f"sha {str(r.get('sha'))[:9]} not on main")):
+                (check and check(r, arch)),
+                (not on_main(r.get("sha"), repo, ref) and f"sha {str(r.get('sha'))[:9]} not on {ref}")):
         if why:
             return arch, why
     return arch, None
 
 
-def tt_side(paths, repo):
+def timing(r):
+    """lockstep: rounds behind a barrier, the rate is chips / round wall; stream: one line per free-running chip, folds
+    back to back (run.py --stream). Lines from before the field existed are lockstep. A run is one or the other."""
+    return r.get("timing", "lockstep")
+
+
+def tt_side(paths, repo, model="mol1", ref="origin/main", check=None, bh_boards=("p150a",), scale=None):
+    """scale(line) -> factor applied to a line's rate before runs are compared (OpenDDE v2's control charge)."""
+    rate = (lambda r: r["predictions_per_s"] * scale(r)) if scale else (lambda r: r["predictions_per_s"])
     lines, rejected = defaultdict(list), defaultdict(int)
     for p in paths:
         for r in jsonl(p):
-            arch, why = admit(r, repo)
+            arch, why = admit(r, repo, model, ref, check, bh_boards)
             if why is None:
                 lines[arch].append(r)
             elif r.get("phase") == "measure":
@@ -74,17 +85,19 @@ def tt_side(paths, repo):
             runs = defaultdict(list)
             for r in rs:
                 if r["size"] == size:
-                    runs[(r["raw"], r["sha"], r["batch"], r["chips"])].append(r)
-            full = [v for v in runs.values() if len(v) >= MIN_ROUNDS]
+                    runs[(r["raw"], r["sha"], r["batch"], r["chips"], timing(r))].append(r)
+            full = [v for v in runs.values() if len(v) >= MIN_ROUNDS
+                    or timing(v[0]) == "stream" and min(r["folds"] for r in v) >= MIN_ROUNDS]
             if not full:
                 continue
             sha = max(full, key=lambda v: max(r["t"] for r in v))[0]["sha"]
             v = max((v for v in full if v[0]["sha"] == sha),
-                    key=lambda v: statistics.median(r["predictions_per_s"] for r in v))
-            d = [r["predictions_per_s"] for r in v]
+                    key=lambda v: statistics.median(rate(r) for r in v))
+            d = [rate(r) for r in v]
             per[arch][size] = {
                 "predictions_per_s": round(statistics.median(d), 6), "min": round(min(d), 6),
                 "max": round(max(d), 6), "rounds": len(v), "batch": v[0]["batch"], "chips": v[0]["chips"],
+                "timing": timing(v[0]),
                 "chip_ids": v[0]["chip_ids"], "sha": sha, "host": v[0]["host"], "board_type": v[0].get("board_type"),
                 "firmware": v[0].get("firmware"), "arm": v[0].get("arm"), "raw": v[0]["raw"],
                 "aiclk_mhz": [r["aiclk_mhz"] for r in v], "aiclk_min_mhz": min(r["aiclk_min_mhz"] for r in v),
@@ -94,18 +107,24 @@ def tt_side(paths, repo):
     return per, dict(rejected)
 
 
+def gpu_mode(r):
+    """How a B200 line shared the GPU: one process (lockstep), K processes under CUDA MPS (mps) or time-sliced
+    (stream). One session can hold both K-process modes at the same K; they are different rungs, never one median."""
+    return "mps" if (r.get("knobs") or {}).get("mps") else r.get("mode") or "lockstep"
+
+
 def gpu_side(path):
     groups = defaultdict(list)
     for r in jsonl(path):
         if r.get("kind") == "warm" and (r.get("wall_s") or 0) > 0 and (r.get("predictions") or 0) > 0:
-            groups[(r["size"], r.get("arm"), r.get("batch"), r.get("session"))].append(r)
+            groups[(r["size"], r.get("arm"), r.get("batch"), r.get("session"), gpu_mode(r))].append(r)
     per = {}
-    for (size, arm, b, session), v in groups.items():
+    for (size, arm, b, session, mode), v in groups.items():
         d = [r["predictions"] / r["wall_s"] for r in v]
         cand = {"predictions_per_s": round(statistics.median(d), 6), "min": round(min(d), 6),
-                "max": round(max(d), 6), "arm": arm, "batch": b, "session": session, "batches": len(v),
+                "max": round(max(d), 6), "arm": arm, "batch": b, "mode": mode, "session": session, "batches": len(v),
                 "gpu": v[0].get("gpu"), "host": v[0].get("host"), "sha": v[0].get("sha"),
-                "clock_mhz": statistics.median(r.get("clock_mhz") or 0 for r in v),
+                "clock_mhz": statistics.median(r.get("clock_mhz") or r.get("sm_mhz_busy_median") or 0 for r in v),
                 "date": max(r.get("t", "") for r in v), "short": len(v) < MIN_ROUNDS}
         cur = per.get(size)
         if cur is None or (cur["short"], -cur["predictions_per_s"]) > (cand["short"], -cand["predictions_per_s"]):
@@ -117,8 +136,9 @@ def evidence_line(r):
     keep = ("kind", "size", "tokens", "predictions", "wall_s", "predictions_per_s", "batch", "chips", "chip_ids",
             "part", "board_type", "firmware", "host", "arm", "sha", "seed", "aiclk_mhz", "aiclk_per_chip",
             "aiclk_min_mhz", "aiclk_samples", "foreign_cores_median", "foreign_device_holders",
-            "host_load_per_core_median", "work", "raw", "t")
-    return {k: r.get(k) for k in keep} | {"coords_sha256": [c["coords_sha256"] for c in r["per_chip"]]}
+            "host_load_per_core_median", "work", "raw", "t", "folds", "chip_wall_s")
+    return {k: r.get(k) for k in keep} | {"timing": timing(r),
+                                          "coords_sha256": [c["coords_sha256"] for c in r["per_chip"]]}
 
 
 def main():

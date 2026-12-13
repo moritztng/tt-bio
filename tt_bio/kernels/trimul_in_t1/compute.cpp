@@ -27,6 +27,7 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "../trimul_gin_moved/sigmoid_poly.hpp"
+#include "unit.hpp"
 #if defined(T1_PSIG) && defined(TRISC_PACK)
 #include "llk_math_eltwise_unary_sfpu_silu.h"   // the packer-side SFPU init, as pair_swiglu_ws's WS_PACK_SILU
 #endif
@@ -62,7 +63,8 @@
 // T1FGATE (trimul_tail.t1_fgate, lever trimul_t1_fgate): step 3 as one 2 x 2 matmul block per two row tiles, w_cb rows
 // q (p) and QN + q (g) against xn rows il, il + 1, so DST holds p0 p1 g0 g1; the packer thread computes
 // p * sigmoid(g) into tiles 0 and 1 on its own dest half and packs them. p and g stay fp32 into the product, and
-// nothing goes through p_cb / g_cb. Unmasked, packer sigmoid (T1_PSIG), no RNE: the host gates it.
+// nothing goes through p_cb / g_cb. Unmasked here (a 0/1 mask is folded by the gathers, T1GMASK), packer sigmoid
+// (T1_PSIG), no RNE: the host gates it.
 #ifndef T1FGATE
 #define T1FGATE 0
 #endif
@@ -276,7 +278,7 @@ void kernel_main() {
             reconfig_data_format(p_cb, g_cb);
             pack_reconfig_data_format(ocb);
             for (uint32_t t0 = 0; t0 < IL && !(ABL & 8); t0 += 4) {
-                const bool masked = MASK && Q0 + q < CT2 / 2;
+                const bool masked = MASK && t1_q::Route<CT2, Q0, QN>::is_a(Q0 + q);
                 if (masked) {
                     cb_reserve_back(gm_cb, 4);
                     tile_regs_acquire();

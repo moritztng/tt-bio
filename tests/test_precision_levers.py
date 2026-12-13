@@ -11,6 +11,8 @@ def test_fast_set_never_holds_the_grid_dependent_lever_or_an_ungraded_one():
     assert T.FAST_LEVERS <= frozenset(T.LEVERS) and "triatt_b8" not in T.FAST_LEVERS
     assert not T.UNGRADED_LEVERS & (T.FAST_LEVERS | T.NORMAL_LEVERS)
     assert T.NORMAL_LEVERS <= T.FAST_LEVERS
+    # graded and ceiling-tested for Boltz-2 on Wormhole only: a model takes it by naming it, never through the shared set
+    assert "pwa_heads" not in T.FAST_LEVERS
 
 
 def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatch):
@@ -18,15 +20,20 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     monkeypatch.delenv("TT_BIO_LEVERS", raising=False)
     monkeypatch.setattr(T, "_FAST_MODE", True)
     assert T.model_levers() == T.FAST_LEVERS
-    assert T.model_levers(of3.NORMAL_LEVERS, of3.FAST_LEVERS) == of3.FAST_LEVERS == of3.NORMAL_LEVERS | {"dit_s16", "diffusion_bf16", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "dit_fuse", "edm_device", "ws_l1dest", "dit_kc", "dit_mask16", "triatt_ln", "dit_b8", "ws_lofi", "dit_l1"}
+    assert T.model_levers(of3.NORMAL_LEVERS, of3.FAST_LEVERS) == of3.FAST_LEVERS == of3.NORMAL_LEVERS | {
+        "dit_s16", "diffusion_bf16", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "dit_fuse", "edm_device",
+        "ws_l1dest", "dit_kc", "dit_mask16", "triatt_ln", "dit_b8", "ws_lofi", "dit_l1",
+        "apb_ln", "trimul_sig6", "trimul_bres", "trimul_bres_hifi2", "triatt_hifi2",
+        "dit_sigf32", "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "dit_mask8"}
     monkeypatch.setenv("TT_BIO_LEVERS", "fast")
     assert T.model_levers(of3.NORMAL_LEVERS, of3.FAST_LEVERS) == T.FAST_LEVERS
     monkeypatch.setattr(T, "_FAST_MODE", False)
     monkeypatch.delenv("TT_BIO_LEVERS")
     assert T.model_levers(of3.NORMAL_LEVERS, of3.FAST_LEVERS) == of3.NORMAL_LEVERS
-    assert of3.NORMAL_LEVERS == T.NORMAL_LEVERS - {"transition_bw", "transition_shard"} | {"opm_jd", "dit_qsplit", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "ws_l1dest", "triatt_ln", "edm_device", "trimul_t1_2g", "atom_l1"}
-    assert of3.FAST_LEVERS - of3.WH_FAST_LEVERS == {"ws_lofi", "trimul_t2cm"}   # LoFi hangs Wormhole chips; plain T2 is faster there
-    assert of3.WH_FAST_LEVERS <= set(T.LEVERS) and of3.WH_FAST_LEVERS - of3.FAST_LEVERS == {"apb_ln", "trimul_sig6", "trimul_bres", "triatt_hifi2", "dit_sigf32", "triatt_ln_b8", "ws_psilu", "dit_mask8"}
+    assert of3.NORMAL_LEVERS == T.NORMAL_LEVERS - {"transition_bw", "transition_shard"} | {"opm_jd", "dit_qsplit", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "ws_l1dest", "triatt_ln", "edm_device", "atom_l1"}
+    assert of3.FAST_LEVERS - of3.WH_FAST_LEVERS == {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"}   # LoFi/HiFi2-bres BH-only; plain T2 faster on WH
+    assert of3.WH_FAST_LEVERS <= set(T.LEVERS) and of3.WH_FAST_LEVERS - of3.FAST_LEVERS == {
+        "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1"}
     assert of3.NORMAL_LEVERS <= of3.FAST_LEVERS and of3.WH_NORMAL_LEVERS <= of3.WH_FAST_LEVERS
     assert of3.WH_NORMAL_LEVERS ^ of3.NORMAL_LEVERS == {"trimul_bres", "trimul_t2cm"}
     # OpenFold3 adds the bf16 fused DiT in normal mode; OpenBind-0 failed its grade and keeps the fp32 DiT, fused on Wormhole.
@@ -35,8 +42,7 @@ def test_a_model_names_its_own_sets_and_the_harness_switch_still_wins(monkeypatc
     assert set(of3.NORMAL_MODEL_LEVERS) == {"openfold3"} and set(of3.WH_NORMAL_MODEL_LEVERS) == {"openfold3", "openbind"}
     assert of3.WH_NORMAL_MODEL_LEVERS["openbind"] == {"dit_fuse", "dit_l1", "dit_kl1", "apb_ln", "trimul_sig6"}
     assert of3.NORMAL_LEVERS | of3.NORMAL_MODEL_LEVERS["openfold3"] <= of3.FAST_LEVERS
-    # dit_kl1 is normal only: fast takes dit_kc, which keeps the same full k chunk with its sums in dest.
-    assert all(of3.WH_NORMAL_LEVERS | v <= of3.WH_FAST_LEVERS | {"dit_kl1"} for v in of3.WH_NORMAL_MODEL_LEVERS.values())
+    assert all(of3.WH_NORMAL_LEVERS | v <= of3.WH_FAST_LEVERS for v in of3.WH_NORMAL_MODEL_LEVERS.values())
 
 
 def test_parse_expands_modes_and_rejects_unknown_names():
@@ -88,6 +94,18 @@ def test_dit_lowp_formats_follow_the_dit_dtype_and_the_levers():
     with T.levers("dit_mm16"):
         assert T.dit_lowp(ttnn.bfloat16, ckc) is None
     assert T.dit_lowp(ttnn.float32, ckc) is None
+
+
+def test_dit_hifi2_drops_the_fp32_dits_bf16_linears_to_hifi2_and_keeps_fp32_accumulation():
+    ttnn = T.ttnn
+    ckc = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                                           fp32_dest_acc_en=True, packer_l1_acc=True)
+    with T.levers("dit_mm16+dit_hifi2"):
+        h2 = T.dit_lowp(ttnn.float32, ckc).ckc
+    with T.levers("dit_mm16"):
+        assert T.dit_lowp(ttnn.float32, ckc).ckc is ckc
+    assert (h2.math_fidelity, h2.fp32_dest_acc_en, h2.packer_l1_acc) == (ttnn.MathFidelity.HiFi2, True, True)
+    assert ckc.math_fidelity == ttnn.MathFidelity.HiFi4
 
 
 @pytest.mark.parametrize("fast", [False, True])
@@ -159,7 +177,7 @@ def test_model_levers_take_the_mode_set_unless_a_harness_names_one(monkeypatch):
     monkeypatch.setenv("TT_BIO_LEVERS", "none")
     assert T.model_levers({"silu_f32"}, {"opm_b8"}) == frozenset()
     monkeypatch.setenv("TT_BIO_LEVERS", "normal-trimul_ibw")
-    assert T.model_levers((), ()) == T.NORMAL_LEVERS - {"trimul_ibw"}
+    assert T.model_levers() == T.NORMAL_LEVERS - {"trimul_ibw"}
 
 
 def test_trimul_levers_reach_their_kernels_only_inside_the_set():
@@ -195,16 +213,18 @@ def test_boltz2_mode_sets_name_only_known_levers():
     assert B.WH_LEVERS_FAST <= set(T.LEVERS) and B.WH_LEVERS_FAST - B.LEVERS_FAST == {"triatt_ln", "apb_ln", "dit_cond_jit", "trimul_sig6", "dit_cond_jcat", "triatt_k1", "atom_l1",
                                                                                           "triatt_ln_b8", "triatt_ln_b8g", "dit_shard", "trimul_bres", "ie_dev", "opm_b8cfg",
                                                                                           "dit_cond_steps", "ws_psilu", "atom_kvw", "trimul_x8",
-                                                                                          "pair_x8t", "adaln_at"}
+                                                                                          "pair_x8t", "adaln_at", "pwa_heads"}
     assert B.WH_LEVERS_NORMAL <= set(T.LEVERS) and B.WH_LEVERS_NORMAL - B.LEVERS_NORMAL == {
         "atom_l1", "trimul_bres", "triatt_tail", "triatt_k1", "triatt_ln", "apb_ln", "dit_cond_jit", "dit_cond_jcat",
         "dit_cond_steps", "adaln_mod", "transition_ws", "ws_resid", "trimul_sig6", "trimul_t2",
-        "trimul_t1", "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t"}
+        "trimul_t1", "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "atom_kvw", "trimul_x8", "pair_x8t", "pwa_heads"}
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL == {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1",
                                                     "dit_qkvf", "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8",
-                                                    "pair_x8t"}
+                                                    "pair_x8t", "triatt_k1", "triatt_ln"}
     assert B.BH_LEVERS_FAST - B.LEVERS_FAST == {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4", "triatt_ln", "triatt_ln_b8",
-                                                "triatt_ln_b8g", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at"}
+                                                "triatt_ln_b8g", "atom_kvw", "trimul_x8", "pair_x8t", "adaln_at",
+                                                "atom_l1", "dit_chunk", "dit_fc123g", "dit_hifi2", "dit_mask8", "dit_shard",
+                                                "small_mm"}
 
 
 def test_pxdesign_wormhole_set_names_only_known_levers():
@@ -212,7 +232,9 @@ def test_pxdesign_wormhole_set_names_only_known_levers():
 
     assert WH_DESIGN_LEVERS <= set(T.LEVERS)
     assert WH_DESIGN_LEVERS - T.NORMAL_LEVERS == {"adaln_mod", "atom_kvcat", "atom_mm16", "pz_device", "dit_shoist", "dit_qsplit",
-                                                   "dit_shoist_mm", "dit_step_mm", "dit_kc", "dit_mask8"}
+                                                   "dit_shoist_mm", "dit_step_mm", "dit_kc", "dit_mask8",
+                                                   "adaln32", "atom_adaln32", "atom_frame", "dit_gres", "dit_kv_res",
+                                                   "dit_mask_mcast", "edm_device", "atom_ws", "dit_adaln_m5", "dit_z16"}
 
 
 def test_boltzgen_mode_sets_name_only_known_levers():
@@ -233,7 +255,8 @@ def test_boltzgen_mode_sets_name_only_known_levers():
     # design_iptm 0.041 normal / 0.040 fast, and the trunk group is the group both the seed-cluster bootstrap and the
     # refold-only re-run convict. Wormhole keeps its own, separately graded, trunk levers.
     assert B.BH_LEVERS_NORMAL - B.LEVERS_NORMAL - B.HOST_LEVERS == {"dit_qkvf", "dit_pad_short", "dit_bpad",
-                                                  "dit_shard", "dit_fc123g", "adaln_mod", "dit_shoist", "atom_l1"}
+                                                  "dit_shard", "dit_fc123g", "adaln_mod", "dit_shoist", "atom_l1",
+                                                  "opm_jd", "trimul_bres"}
     assert B.BH_LEVERS_NORMAL <= set(T.LEVERS) | T.UNGRADED_LEVERS
     assert B.WH_LEVERS_FAST - B.LEVERS_FAST - B.HOST_LEVERS == {"atom_l1", "trimul_bres", "trimul_t1", "trimul_t2", "transition_ws",
                                                 "triatt_ln", "dit_cond_steps", "dit_qkvf", "dit_chunk", "dit_pad_short",
@@ -242,17 +265,30 @@ def test_boltzgen_mode_sets_name_only_known_levers():
                                                 "trimul_sig6", "triatt_ln_b8", "triatt_ln_b8g", "trimul_t1w8",
                                                 "ws_psilu", "trimul_t1_psig"} | B.WH_KVW_STACK
     assert B.BH_LEVERS_FAST - B.LEVERS_FAST - B.HOST_LEVERS == {"atom_l1", "dit_qkvf", "dit_chunk", "dit_pad_short",
-                                                "dit_bpad", "dit_shard", "dit_fc123g", "dit_shoist", "atom_kvw"}
+                                                "dit_bpad", "dit_shard", "dit_fc123g", "dit_shoist", "atom_kvw", "adaln_at"}
     assert B.BH_LEVERS_FAST <= set(T.LEVERS) | T.UNGRADED_LEVERS
     assert B.WH_LEVERS_FAST <= set(T.LEVERS) | T.UNGRADED_LEVERS
 
 
 def test_protenix_family_normal_set():
-    from tt_bio.opendde import BH_DIT, BH_NORMAL_LEVERS, BH_TRUNK, NORMAL_LEVERS as DDE, WH_APB
+    from tt_bio.opendde import BH_ATOM, BH_DIT, BH_NORMAL_LEVERS, BH_S15, BH_S15B, BH_S16, BH_S3, BH_S5, BH_S6, BH_S7, BH_S8, BH_S8P, BH_S9, BH_TRUNK, BH_X8_N, NORMAL_LEVERS as DDE, WH_APB, WH_DIT_N, WH_PVD_N, WH_S2, WH_X8_N
     from tt_bio.protenix import BRES_NORMAL, NORMAL_LEVERS, T2_TAIL, TRIATT_LN, WS_CHAIN
 
-    assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "trunk_hifi2", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "apb_cat"} and DDE <= set(T.LEVERS)
-    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB) | {"trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+    assert DDE == NORMAL_LEVERS | WS_CHAIN | T2_TAIL | TRIATT_LN | BRES_NORMAL | {"ws_resid", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "transition_b8", "ws_b8_plain", "pz_device", "dit_mod16", "triatt_q10", "triatt_k1", "ws_psilu", "trimul_t1_psig", "trimul_t1_c512", "apb_cat", "dit_z16", "dit_mask16", "dit_qbox", "dit_qkvf", "dit_rec_k"} | WH_S2 | WH_DIT_N | WH_X8_N | WH_PVD_N and DDE <= set(T.LEVERS) | T.UNGRADED_LEVERS
+    assert WH_S2 == {"dit_shoist", "atom_mm16", "dit_mask_chain", "dit_kc"} and WH_S2 - {"dit_kc"} <= BH_DIT
+    assert BH_NORMAL_LEVERS == (DDE - WS_CHAIN - WH_APB - {"dit_z16", "dit_mask16", "dit_kc"} - WH_X8_N - WH_PVD_N) | {"trimul_bres_bh", "trimul_t1_il4", "trimul_t2_wmc", "ws_hsplit_wmc", "triatt_tail_wmc", "triatt_tail_t_pipe", "dit_mask_mcast"} | BH_S15 | BH_S15B | BH_S16 | BH_DIT | BH_TRUNK | BH_S9 | BH_ATOM | BH_X8_N
+    assert BH_S15B == {"dit_kv_res"}
+    assert BH_S16 == {"dit_lean", "triatt_sdpa_tail"}
+    assert BH_S15 == {"triatt_pack_grid", "triatt_stream", "trimul_t1_big", "triatt_tail_pg", "dit_mask_bf16", "dit_adaln_m5"}
+    assert BH_S3 == {"dit_hifi2", "dit_step_mm", "triatt_tail_free", "triatt_head_groups", "ws_hsplit"}
+    assert BH_S5 == BH_S3 | {"small_mm"}
+    assert BH_S6 == BH_S5 | {"pz_rows_dev", "apb_qkvg", "atom_adaln32"}
+    assert BH_S7 == BH_S6 | {"dit_shoist_mm", "dit_gres"}
+    assert BH_S8 == BH_S7 | {"atom_ws", "atom_kvcat", "ws_hsplit_mmred", "triatt_tail_zt"}
+    assert BH_S8P == BH_S8 | {"dit_mmgate"}
+    assert BH_S9 == BH_S8P | {"atom_gres"}
+    # Normal trunk at HiFi3 on both chips: HiFi2 put BH 9W3L in a low-ipTM mode.
+    assert "trunk_hifi3" in BH_NORMAL_LEVERS and "trunk_hifi2" not in BH_NORMAL_LEVERS | DDE
     assert BH_NORMAL_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
     assert NORMAL_LEVERS - T.NORMAL_LEVERS == {"transition_ws", "ws_l1acc", "trimul_t1_c256", "trimul_t1_c384"}
 
@@ -260,8 +296,8 @@ def test_protenix_family_normal_set():
 def test_protenix_v2_normal_takes_t2_tail(monkeypatch):
     import torch
     from tt_bio.protenix import (BH_NORMAL_DROP, BH_PAIR_NORMAL, BH_V2_FAST, BH_V2_NORMAL, BRES_NORMAL, DIT_SEAM_FAST, FAST_LEVERS, GIN_W8_FAST, NORMAL_LEVERS, OPM_B8CFG_FAST, QSPLIT_NORMAL, T1W8_FAST, WH_PAIR_FAST, WH_PAIR_NORMAL,
-                                 T2_TAIL, SHOIST_FAST, DIT_MM_WH, T1_PSIG, TRIATT_Q10_WH, TRIATT_K1, TRIATT_LN, TRIATT_LN_B8_FAST, WH_V2_NORMAL, WS_CHAIN, WS_FAST, WS_RESID_NORMAL,
-                                 WS_NORMAL, X8_WH, APB_SDPA_WH, mode_levers)
+                                 T2_TAIL, SHOIST_FAST, DIT_MM_WH, T1_PSIG, TRIATT_Q10_WH, TRIATT_K1, TRIATT_LN, TRIATT_LN_B8_FAST, WH_V2_FAST, WH_V2_NORMAL, WS_CHAIN, WS_FAST, WS_RESID_NORMAL,
+                                 WS_NORMAL, X8_WH, APB_BH_FAST, APB_SDPA_WH, PWA_HEADS_WH, mode_levers)
 
     def ck(c_z):
         return {"layernorm_z_cycle.weight": torch.zeros(c_z)}
@@ -277,18 +313,18 @@ def test_protenix_v2_normal_takes_t2_tail(monkeypatch):
     assert mode_levers(ck(128)) == NORMAL_LEVERS
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
     assert (mode_levers(ck(256))
-            == NORMAL_LEVERS | T2_TAIL | WS_CHAIN | QSPLIT_NORMAL | TRIATT_LN | TRIATT_K1 | BRES_NORMAL | WS_RESID_NORMAL | WH_V2_NORMAL | WH_PAIR_NORMAL | DIT_MM_WH | T1_PSIG | TRIATT_Q10_WH | X8_WH | APB_SDPA_WH)
+            == NORMAL_LEVERS | T2_TAIL | WS_CHAIN | QSPLIT_NORMAL | TRIATT_LN | TRIATT_K1 | BRES_NORMAL | WS_RESID_NORMAL | WH_V2_NORMAL | WH_PAIR_NORMAL | DIT_MM_WH | T1_PSIG | TRIATT_Q10_WH | X8_WH | APB_SDPA_WH | PWA_HEADS_WH)
     assert mode_levers(ck(128)) == NORMAL_LEVERS
     monkeypatch.setattr(T, "_FAST_MODE", True)
     monkeypatch.setattr(T, "is_wormhole", lambda: False)
-    assert mode_levers(ck(256)) == FAST_LEVERS | BH_V2_FAST | SHOIST_FAST | DIT_SEAM_FAST | T1_PSIG | TRIATT_K1
+    assert mode_levers(ck(256)) == FAST_LEVERS | BH_V2_FAST | APB_BH_FAST | SHOIST_FAST | DIT_SEAM_FAST | T1_PSIG | TRIATT_K1
     assert mode_levers(ck(128)) == FAST_LEVERS
     monkeypatch.setattr(T, "is_wormhole", lambda: True)
     assert (mode_levers(ck(256)) == FAST_LEVERS - {"trimul_t1_c256"} | TRIATT_LN | TRIATT_K1 | WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST
-            | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST | X8_WH | DIT_SEAM_FAST | SHOIST_FAST | DIT_MM_WH | T1_PSIG | TRIATT_Q10_WH | APB_SDPA_WH)
+            | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST | WH_V2_FAST | X8_WH | DIT_SEAM_FAST | SHOIST_FAST | DIT_MM_WH | T1_PSIG | TRIATT_Q10_WH | APB_SDPA_WH | PWA_HEADS_WH)
     assert mode_levers(ck(128)) == FAST_LEVERS - {"trimul_t1_c256"}
-    assert (TRIATT_LN | TRIATT_K1 | WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST | SHOIST_FAST
-            | BRES_NORMAL | WS_RESID_NORMAL | QSPLIT_NORMAL | WH_V2_NORMAL | WH_PAIR_NORMAL | BH_V2_NORMAL | BH_PAIR_NORMAL | DIT_MM_WH | T1_PSIG | TRIATT_Q10_WH | DIT_SEAM_FAST | X8_WH | APB_SDPA_WH <= set(T.LEVERS))
+    assert (TRIATT_LN | TRIATT_K1 | WS_FAST | TRIATT_LN_B8_FAST | GIN_W8_FAST | T1W8_FAST | OPM_B8CFG_FAST | WH_PAIR_FAST | WH_V2_FAST | SHOIST_FAST
+            | BRES_NORMAL | WS_RESID_NORMAL | QSPLIT_NORMAL | WH_V2_NORMAL | WH_PAIR_NORMAL | BH_V2_NORMAL | BH_PAIR_NORMAL | DIT_MM_WH | T1_PSIG | TRIATT_Q10_WH | DIT_SEAM_FAST | X8_WH | APB_SDPA_WH | PWA_HEADS_WH <= set(T.LEVERS))
 
 
 def test_protenix_fast_set_takes_t1_c256(monkeypatch):
@@ -307,15 +343,15 @@ def test_protenix_wormhole_fast_set_drops_t1_c256():
 
 
 def test_opendde_fast_set_names_only_known_levers():
-    from tt_bio.opendde import BH_DIT, BH_FAST_LEVERS, BH_TRUNK, FAST_LEVERS, WH_DIT, WH_FAST_LEVERS, WH_X8
+    from tt_bio.opendde import BH_DIT, BH_FAST_LEVERS, BH_TRUNK, BH_X8_F, FAST_LEVERS, WH_DIT, WH_FAST_LEVERS, WH_FAST_S2, WH_PVD_F, WH_X8
     from tt_bio.protenix import WS_CHAIN, WS_FAST
 
     assert FAST_LEVERS <= set(T.LEVERS) and {"trimul_b8in", "trimul_t2w"} | WS_CHAIN <= FAST_LEVERS and "dit_b8" not in FAST_LEVERS
     assert WH_FAST_LEVERS - FAST_LEVERS == {"trimul_t1_c384", "triatt_ln", "apb_ln", "triatt_k1", "ws_resid2", "trimul_t1w8", "dit_bpad", "inproj_split", "trimul_t1_dram", "pz_device", "dit_mod16", "triatt_q10", "trunk_hifi2", "bres_ta_hifi3",
-                                                "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8
+                                                "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "trimul_t1_psig"} | WH_DIT | WH_X8 | WH_FAST_S2 | WH_PVD_F
     assert WH_DIT < BH_DIT
     assert WH_X8 == {"trimul_x8", "pair_x8t"} <= set(T.LEVERS)
-    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8) | WS_FAST | {"ws_lofi", "trimul_bres_bh", "trimul_t1_2g"} | BH_DIT | BH_TRUNK
+    assert BH_FAST_LEVERS == (WH_FAST_LEVERS - WH_X8 - WH_FAST_S2 - WH_PVD_F) | WS_FAST | {"ws_lofi", "trimul_bres_bh"} | BH_DIT | BH_TRUNK | BH_X8_F
     assert BH_FAST_LEVERS <= set(T.LEVERS) | T.UNGRADED_LEVERS
 
 
@@ -385,3 +421,17 @@ def test_mode_levers_keys_the_transition_stack_on_pair_width(monkeypatch):
         assert mode_levers({tr.format(0): torch.zeros(128)}) == NORMAL_LEVERS
         monkeypatch.setattr(T, "_FAST_MODE", True)
         assert mode_levers(mol1) == normal | (MOL1_WH_FAST if wh else MOL1_BH_FAST)
+
+
+def test_signed_spec_edits_the_models_own_set(monkeypatch):
+    """`+lever` / `-lever` is the model's graded set with that edit; `normal+lever` stays the shared set."""
+    from tt_bio import tenstorrent as T
+    own = T.NORMAL_LEVERS | {"transition_ws"}
+    monkeypatch.setattr(T, "_FAST_MODE", False)
+    monkeypatch.setenv("TT_BIO_LEVERS", "+opm_b8-opm_jd")
+    assert T.model_levers(normal=own) == own - {"opm_jd"} | {"opm_b8"}
+    monkeypatch.setenv("TT_BIO_LEVERS", "normal+opm_b8")
+    assert T.model_levers(normal=own) == T.NORMAL_LEVERS | {"opm_b8"}
+    monkeypatch.delenv("TT_BIO_LEVERS")
+    assert T.model_levers(normal=own) == own
+    assert T.parse_levers("+opm_b8") == {"opm_b8"}

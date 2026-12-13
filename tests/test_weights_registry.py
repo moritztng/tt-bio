@@ -776,3 +776,33 @@ def test_nesso1_esm2_is_fetched_by_preflight_and_found_offline(tmp_path):
     res = subprocess.run([sys.executable, "-c", _ESM2_OFFLINE_CHILD, repo_root], env=env,
                          capture_output=True, text=True, timeout=300)
     assert "TOKENIZER_OK" in res.stdout, res.stderr[-2000:]
+
+
+def test_hf_repo_partial_snapshot_is_reported_partial(tmp_path, monkeypatch):
+    """An interrupted HuggingFace snapshot (missing safetensors shards or far below
+    approx_bytes) must report state='partial', never 'present'."""
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"a": "model-00001-of-00003.safetensors", "b": "model-00002-of-00003.safetensors"}}'
+    )
+    (snap / "model-00001-of-00003.safetensors").write_bytes(b"x" * 1024)
+    monkeypatch.setattr(weights, "resolve", lambda key, root=None: snap if key == "cellgemma" else None)
+
+    st = weights.status("cellgemma")
+    assert st.state == "partial", st
+    assert "missing 1/2" in st.extra
+
+    # Even with all indexed shards present, a tiny stub far below approx_bytes is partial.
+    (snap / "model-00002-of-00003.safetensors").write_bytes(b"y" * 1024)
+    st2 = weights.status("cellgemma")
+    assert st2.state == "partial", st2
+    assert "incomplete snapshot" in st2.extra
+
+
+def test_saprot_1_3b_real_snapshot_size_is_not_flagged_incomplete(tmp_path):
+    """SaProt 1.3B ships only pytorch_model.bin (~5.20 GB); approx_bytes must match it
+    so _hf_snapshot_incomplete does not reject a complete snapshot as partial."""
+    art = weights.ARTIFACTS["saprot-1.3b"]
+    assert weights._hf_snapshot_incomplete(tmp_path, art, 5_204_102_744) is None
+    assert weights._hf_snapshot_incomplete(tmp_path, art, 1024) is not None

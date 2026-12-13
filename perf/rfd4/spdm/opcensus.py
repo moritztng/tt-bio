@@ -134,6 +134,7 @@ def main():
     ap.add_argument("--real", type=int, default=336)
     ap.add_argument("--batch", type=int, default=1)
     ap.add_argument("--depth", type=int, default=3, help="recycles in the call (thinking_medium runs 1..6)")
+    ap.add_argument("--add-levers", nargs="*", default=[], help="levers on top of the mode's set (mask_at_mix_z8)")
     a = ap.parse_args()
 
     from tt_bio import tenstorrent as T
@@ -146,6 +147,7 @@ def main():
     trunk = TR.Trunk(T.WeightScope({k: v.float() for k, v in N._sub(state, "nn.").items()}),
                      TR.compute_kernel_config(), nlayers=cfg["nlayers"], n_heads=cfg["nheads"],
                      every_n=cfg["update_pair_repr_every_n"], residual_dtype=ttnn.float32)
+    trunk._levers = trunk._levers | frozenset(a.add_levers)   # call-time levers only: the trunk is already built
     n, b = a.n, a.batch
     tok, pair, dc = cfg["token_dim"], cfg["pair_repr_dim"], cfg["dim_cond"]
     g = torch.Generator().manual_seed(0)

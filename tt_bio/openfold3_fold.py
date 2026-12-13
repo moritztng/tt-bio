@@ -37,9 +37,8 @@ from .envflags import env_flag
 # CA-lDDT +0.0004 [-0.0004, +0.0014], docking 26 -> 28/44. 512-token page fold on a p300c chip at 1350 MHz,
 # off/on/on/off processes (pnb): OpenFold3 11.39 -> 9.72 s, OpenBind-0 12.67 -> 11.54 s.
 NORMAL_LEVERS = _T.NORMAL_LEVERS - {"transition_bw", "transition_shard"} | {
-    "dit_qsplit", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "ws_l1dest", "triatt_ln", "edm_device",
-    "trimul_t1_2g", "atom_l1"}
-# trimul_t1_2g lets T1 serve above ~1180 tokens, where a + b + g_out pass its 1 GiB cap and every trimul fell back to
+    "dit_qsplit", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws", "ws_l1dest", "triatt_ln", "edm_device", "atom_l1"}
+# T1's DRAM-share cap (`tenstorrent._t1_cap`, was trimul_t1_2g) lets T1 serve above ~1180 tokens, where a + b + g_out pass its 1 GiB cap and every trimul fell back to
 # the gated-move channel loop. Inert at and below 1024 (T1 already serves there). 1536-token OpenFold3 fold, p300c:
 # fast 87.8 -> 64.2 s, normal 89.0 -> 72.1 s. On Wormhole T1 also needs the chunking gate open, which it is only to
 # ~1088 tokens; with the gate held at 1536 (not shipped) the 1536 fold goes 322 -> 205 s fast, 356 -> 248 s normal.
@@ -102,9 +101,18 @@ NORMAL_LEVERS = _T.NORMAL_LEVERS - {"transition_bw", "transition_shard"} | {
 # so the saving holds at 1 sample). The Wormhole grade is not complete, so Wormhole leaves it out for now.
 # dit_l1 only moves the DiT's per-step tensors into L1 (CIF-identical); neutral in Blackhole fast, in the set because
 # Blackhole normal takes it (NORMAL_MODEL_LEVERS) and the fast set holds the normal one.
+# Blackhole --fast adds the 10-lever whf stack (apb_ln, trimul_sig6, trimul_bres, trimul_bres_hifi2, triatt_hifi2,
+# dit_sigf32, triatt_ln_b8, triatt_ln_b8g, ws_psilu, dit_mask8) on the 11-set fast grade (bh_f_g1, qb1/qb2, 44 paired
+# folds per model, 0 failed, 2026-12-09), PASS on both: OpenFold3 CA-lDDT -0.0030 [-0.0056, -0.0001], pLDDT -0.0071,
+# DockQ -0.0064 [-0.0188, +0.0043], docking 23 -> 23/44, top pose median 1.350 A (floor 0.970 A); OpenBind-0 CA-lDDT
+# -0.0042 [-0.0074, -0.0012], pLDDT -0.0067, DockQ -0.0003 [-0.0132, +0.0137], docking 25 -> 24/44, top pose median
+# 0.906 A (floor 0.773 A). 512-token page fold on qb1 p150a at 1350 MHz (bh_f_ab2, warm medians): OpenFold3
+# 8.045 -> 7.262 s (-9.73 %), OpenBind-0 8.079 -> 7.354 s (-8.97 %).
 FAST_LEVERS = NORMAL_LEVERS | {"dit_s16", "diffusion_bf16", "trimul_t1", "trimul_t2", "trimul_t2cm", "transition_ws",
                                "dit_fuse", "edm_device", "ws_l1dest", "dit_kc", "dit_mask16", "triatt_ln",
-                               "dit_b8", "ws_lofi", "dit_l1"}
+                               "dit_b8", "ws_lofi", "dit_l1",
+                               "apb_ln", "trimul_sig6", "trimul_bres", "trimul_bres_hifi2", "triatt_hifi2",
+                               "dit_sigf32", "triatt_ln_b8", "triatt_ln_b8g", "ws_psilu", "dit_mask8"}
 # Wormhole --fast adds apb_ln (the attention pair-bias projection reads the pair through the same fused LayerNorm).
 # Wormhole 11-set fast grade of --fast + apb_ln against --fast, 44 paired folds per model (whlg, 2026-10-15), PASS:
 # OpenFold3 top pose median 0.543 A (floor 1.238 A), CA-lDDT -0.0010 [-0.0036, +0.0007], docking 22 -> 22/44;
@@ -199,8 +207,13 @@ WH_NORMAL_MODEL_LEVERS = {**NORMAL_MODEL_LEVERS,
 # trimul_t2cm leaves Wormhole fast too: plain T2 + reblock_permute_back is faster there at the page cell. Galaxy chip at
 # 1000 MHz, 4 warm pairs after the compile pair, CIFs identical (t2cw, 2026-10-20): OpenFold3 -0.21 s, OpenBind-0
 # -0.17 s mean without it.
-WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm"} | {"apb_ln", "trimul_sig6", "trimul_bres", "triatt_hifi2", "dit_sigf32",
-                                  "triatt_ln_b8", "ws_psilu", "dit_mask8"}
+# trimul_t1_psig, trimul_t2_psig, trimul_t2fold, triatt_tail_t_pipe, triatt_ln_b8g, dit_kv_res, dit_kl1 join Wormhole
+# fast on the 11-set fast grade (wh_f_g1, .103, 44 paired folds per model, 2026-12-09), PASS on both: OpenFold3 top pose
+# median 0.871 A (floor 1.716 A), CA-lDDT +0.0009 [-0.0005, +0.0032], docking 21 -> 23/44; OpenBind-0 0.438 A (floor
+# 1.275 A), CA-lDDT +0.0005 [-0.0002, +0.0014], docking 25 -> 25/44. 512-token page fold on .103 at 998-1000 MHz
+# (wh_f_ab2, warm1-3 medians): OpenFold3 14.043 -> 13.625 s (-2.98 %), OpenBind-0 14.160 -> 13.662 s (-3.52 %).
+WH_FAST_LEVERS = FAST_LEVERS - {"ws_lofi", "trimul_t2cm", "trimul_bres_hifi2"} | {
+    "trimul_t1_psig", "trimul_t2_psig", "trimul_t2fold", "triatt_tail_t_pipe", "dit_kv_res", "dit_kl1"}
 
 def kabsch_rmsd(pred_ca, gt_ca):
     """Optimal-superposition Cα-RMSD (Kabsch). pred_ca, gt_ca: [N, 3].
@@ -516,13 +529,25 @@ class OpenFold3(Module):
             representative = sample[aux["representative_atom_indices"].long()]
         n_tok = si_trunk.shape[0]
         vecs = _pae_bin_vectors(n_tok, aux.get("asym_id")) if _T.lever("conf_bins") else None
+        # A device trunk pair wider than the token count is the fold's bucketed pair: the head
+        # runs at that width behind its token mask and the readings are cut back below.
+        z_d = None if shared is None else shared.get("zij_trunk_d")
+        pad = 0 if z_d is None else int(z_d.shape[1]) - n_tok
+        rows = lambda t, k=1: torch.nn.functional.pad(t.float(), (0, 0) * (t.dim() - 1) + (0, pad * k))
+        atom_slots = aux["max_atom_per_token_mask"].float()
         out = self.confidence_head.forward(
-            si_input=si_input.float(), si_trunk=si_trunk.float(),
-            zij_trunk=None if zij_trunk is None else zij_trunk.float(), repr_x_pred=representative.float(),
-            max_atom_per_token_mask=aux["max_atom_per_token_mask"].float(),
+            si_input=rows(si_input), si_trunk=rows(si_trunk),
+            zij_trunk=None if zij_trunk is None else zij_trunk.float(), repr_x_pred=rows(representative),
+            max_atom_per_token_mask=rows(atom_slots, atom_slots.shape[0] // n_tok),
             use_zij_trunk_embedding=True, shared=shared,
+            token_mask=rows(torch.ones(n_tok)) if pad else None,
             bin_vectors=None if vecs is None else torch.stack(vecs, -1),
         )
+        if pad:
+            cut = {"si_conf": 1, "pae_logits": 2, "pde_logits": 2, "distogram_logits": 2,
+                   "zij_conf": 2, "pae_proj": 2, "pde_proj": 2}
+            out = {k: v if v is None or k not in cut else v[:n_tok] if cut[k] == 1
+                   else v[:n_tok, :n_tok] for k, v in out.items()}
         if "pae_proj" in out:
             # The pae / pde heads were reduced on the card: every reading below is softmax(pae)
             # times one bin vector, so the [N, N, 64] logits never cross.
@@ -614,13 +639,20 @@ class OpenFold3(Module):
         tok_pad = pad_amount(n_token, bucket_multiple("openfold3")) if bucket_enabled() else 0
         n_tok_trunk = n_token + tok_pad
         pair_mask_pad = attn_mask_pad = None
+        # The pair stays at the trunk's bucket through the sampler's pair branch and the
+        # confidence head when the sampler's own tile pad is the same width, so no pair op
+        # downstream of the trunk sees the exact token count: a length new to the card then
+        # reuses the bucket's compiled kernels instead of building its own.
+        pair_bucketed = bool(tok_pad) and n_tok_trunk == n_tok_pad
 
         s_input_d = ft(s_input.unsqueeze(0))
+        relpos_dev = None
         if isinstance(relpos, tuple):
             # derive_relpos_codes: the device expands the one-hots, the host keeps them only to pad.
-            relpos_dev = pair_lookup_device(*relpos, self.device)
+            if not pair_bucketed:
+                relpos_dev = pair_lookup_device(*relpos, self.device)
             relpos = relpos[1][relpos[0].long()] if tok_pad else None
-        else:
+        elif not pair_bucketed:
             relpos_dev = ft(relpos.unsqueeze(0))
         token_bonds_dev = ft(token_bonds.unsqueeze(0).unsqueeze(-1))
         if tok_pad:
@@ -650,20 +682,26 @@ class OpenFold3(Module):
                                           template_slots=template_slots,
                                           pair_mask=pair_mask_pad, attn_mask=attn_mask_pad)
         if tok_pad:
-            # Slice both trunk outputs back: the sampler wants them at the real n_token.
+            # The sampler's single branch wants s at the real n_token. The pair goes on at the
+            # bucket (`pair_bucketed`) with the padded relpos, or is sliced back like s.
             s_trunk_d = ttnn.slice(s_trunk_d, (0, 0, 0), (1, n_token, s_trunk_d.shape[2]))
-            z_trunk_d = ttnn.slice(z_trunk_d, (0, 0, 0, 0),
-                                   (1, n_token, n_token, z_trunk_d.shape[3]))
+            if pair_bucketed:
+                relpos_dev = relpos_t
+            else:
+                z_trunk_d = ttnn.slice(z_trunk_d, (0, 0, 0, 0),
+                                       (1, n_token, n_token, z_trunk_d.shape[3]))
+                ttnn.deallocate(relpos_t)
             # msa_d is NOT here: it stays on the host and the trunk's `msa_embed` uploads it,
             # whole or a depth chunk at a time, so it is never held across the trunk.
-            for t in (s_input_t, relpos_t, token_bonds_t, pair_mask_pad, attn_mask_pad):
+            for t in (s_input_t, token_bonds_t, pair_mask_pad, attn_mask_pad):
                 ttnn.deallocate(t)
         si_trunk_d = s_trunk_d
         zij_trunk_d = z_trunk_d
 
         si_input_dev = s_input_d
         n_tok = token_mask.shape[0]
-        pair_mask = (token_mask[:, None] * token_mask[None, :]).reshape(n_tok, n_tok, 1).unsqueeze(0)
+        tm_pair = F.pad(token_mask, (0, tok_pad)) if pair_bucketed else token_mask
+        pair_mask = (tm_pair[:, None] * tm_pair[None, :]).unsqueeze(-1).unsqueeze(0)
         tok_mask = token_mask.reshape(n_tok, 1).unsqueeze(0)
         pair_mask_dev, tok_mask_dev = ft(pair_mask), ft(tok_mask)
         tm_dev = ft(token_mask.reshape(1, n_tok))
@@ -706,6 +744,7 @@ class OpenFold3(Module):
             [r[3] for r in rollouts], t_l, c_tau_l,
             self.step_scale, progress_fn=progress_fn, max_parallel_samples=max_parallel_samples)
         del rollouts
+        ttnn.deallocate(relpos_dev)      # the sampler's pair branch was its last reader
         samples = []
         for sample_index, (x0, xf) in enumerate(zip(xl_init_devs, xl_final_devs)):
             xl_final = torch.Tensor(ttnn.to_torch(xf)).float().reshape(n_atom, 3)

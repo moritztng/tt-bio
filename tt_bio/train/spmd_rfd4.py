@@ -1,0 +1,2803 @@
+"""SPMD MeshDevice data-parallel orchestration for device-resident RFD4 training (D89 / D99).
+
+Provides:
+  * Exact B200 ``final-mat-nocg`` ``n_recycle`` depth-sequence loading (:func:`load_depths_jsonl`)
+    and G4 whole-Galaxy per-dollar metrics (:func:`compute_spmd_g4_metrics`).
+  * Per-rank batch selection & heterogeneous per-rank exploration winner gathering
+    (:func:`select_rank_batches`, :func:`gather_winner_batches`).
+  * :class:`SPMDZero1Step`: runs the Axis-0 K-sharded Muon ZeRO-1 Sandwich
+    (``RS_2D -> AG_ax1 -> 1/rm Muon NS -> AG_ax0``) alongside ``DeviceCCLReducer`` for the
+    remaining non-sharded parameters, keeping full replicated ``opt.master`` bit-identical across
+    every chip in the Galaxy mesh.
+
+Zero ``ttnn`` import at module load (preserves ``tests/test_training_opt_in.py``).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from .ccl import (
+    DEFAULT_FULL_MESH,
+    DeviceCCLReducer,
+    SPMDMuonPlan,
+    SPMDMuonSharder,
+    plan_spmd_muon_shards,
+)
+from .mesh_dp import (
+    assert_mesh_consensus,
+    mesh_shape,
+    mesh_world,
+    put_replicated,
+    put_sharded,
+    put_sharded_2d,
+    read_axis0_shards,
+    read_axis0_vectors,
+    read_rep0,
+    read_sharded_rm,
+    stack_batches,
+)
+
+B200_REF_EX_S_PER_GPU = 5.2440
+DGX_B200_GPUS = 8
+DGX_B200_USD = 562_154.0
+BH_GALAXY_CHIPS = 32
+BH_GALAXY_USD = 160_000.0
+
+__all__ = [
+    "B200_REF_EX_S_PER_GPU",
+    "DGX_B200_GPUS",
+    "DGX_B200_USD",
+    "BH_GALAXY_CHIPS",
+    "BH_GALAXY_USD",
+    "parse_mesh_arg",
+    "load_depths_jsonl",
+    "select_rank_batches",
+    "take_example",
+    "gather_winner_batches",
+    "compute_spmd_g4_metrics",
+    "master_consensus_digest",
+    "SPMDZero1Step",
+]
+
+
+def parse_mesh_arg(spec: str) -> Tuple[int, int]:
+    """Parse ``'8x4'``, ``'4x4'``, ``'2x4'``, ``'1x4'``, or ``'1x1'`` into ``(rm, cm)``."""
+    parts = spec.lower().strip().split("x")
+    if len(parts) != 2:
+        raise ValueError(f"mesh spec must be 'RxC' (e.g. '8x4'), got {spec!r}")
+    rm, cm = int(parts[0]), int(parts[1])
+    if rm <= 0 or cm <= 0:
+        raise ValueError(f"mesh dimensions must be positive, got {(rm, cm)}")
+    return (rm, cm)
+
+
+def load_depths_jsonl(path: str | Path) -> List[int]:
+    """Load per-step ``n_recycle`` depth sequence from a B200/TT ``steps.jsonl`` file."""
+    p = Path(path)
+    depths: List[int] = []
+    with p.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if "n_recycle" in row:
+                depths.append(int(row["n_recycle"]))
+            elif "depth" in row:
+                depths.append(int(row["depth"]))
+            else:
+                raise ValueError(f"row in {p} missing 'n_recycle'/'depth': {list(row)}")
+    if not depths:
+        raise ValueError(f"no depth entries found in {p}")
+    return depths
+
+
+WINNER_SMALL_KEYS = frozenset({
+    "padding_mask",
+    "is_in_context_conditioning",
+    "supports_local_latent",
+    "is_resolved_mask",
+    "loss_weight",
+    "x_1",
+    "x_t",
+    "t",
+    "residue_type",
+    "condition_sequence_1_residue",
+    "tetrahedral_vertices",
+    "insertion_source_idx",
+    "condition_cath-label_1_residue",
+    "condition_secondary-structure_1_residue",
+    "token_type",
+    "charge",
+    "element",
+    "cond",
+})
+
+
+def take_example(
+    batch: Mapping[str, Any],
+    idx: int,
+    *,
+    keys: Optional[Collection[str]] = None,
+) -> dict:
+    """Slice candidate ``idx`` (preserving leading dim 1) from a single-rank ``[K, ...]`` batch."""
+    import torch
+
+    out: dict[str, Any] = {}
+    for k, v in batch.items():
+        if keys is not None and k not in keys:
+            continue
+        if isinstance(v, Mapping):
+            out[k] = take_example(v, idx)
+        elif torch.is_tensor(v):
+            out[k] = v[idx:idx + 1]
+        else:
+            out[k] = v
+    return out
+
+
+def select_rank_batches(
+    batch_pool: Sequence[Mapping[str, Any]],
+    step_idx: int,
+    world: int,
+    *,
+    stack: bool = True,
+) -> Tuple[List[int], List[Mapping[str, Any]], Optional[dict]]:
+    """Select ``world`` batches for ``step_idx`` using the canonical ``(step*world + r) % len`` order."""
+    if not batch_pool:
+        raise ValueError("batch_pool must be non-empty")
+    if world <= 0:
+        raise ValueError(f"world must be > 0, got {world}")
+    m = len(batch_pool)
+    indices = [(step_idx * world + r) % m for r in range(world)]
+    per_rank = [batch_pool[i] for i in indices]
+    if not stack:
+        return indices, per_rank, None
+    stacked = per_rank[0] if world == 1 else stack_batches(per_rank)
+    return indices, per_rank, stacked
+
+
+def gather_winner_batches(
+    per_rank_batches: Sequence[Mapping[str, Any]],
+    win_indices: Sequence[int],
+    *,
+    keys: Optional[Collection[str]] = None,
+) -> Tuple[List[dict], dict]:
+    """Slice each rank's chosen exploration winner and stack into ``[world, ...]``."""
+    if len(per_rank_batches) != len(win_indices):
+        raise ValueError(
+            f"per_rank_batches ({len(per_rank_batches)}) != win_indices ({len(win_indices)})"
+        )
+    per_rank_w = [take_example(bt, int(w), keys=keys) for bt, w in zip(per_rank_batches, win_indices)]
+    stacked = per_rank_w[0] if len(per_rank_w) == 1 else stack_batches(per_rank_w)
+    return per_rank_w, stacked
+
+
+def compute_spmd_g4_metrics(
+    step_times_s: Sequence[float],
+    depths: Sequence[int],
+    world: int,
+    *,
+    warmup: int = 5,
+    serial_accum: int = 1,
+    micro_bs: int = 1,
+    single_chip_step_s: Optional[float] = None,
+    b200_ex_s_per_gpu: float = B200_REF_EX_S_PER_GPU,
+    dgx_b200_gpus: int = DGX_B200_GPUS,
+    dgx_b200_usd: float = DGX_B200_USD,
+    bh_galaxy_chips: int = BH_GALAXY_CHIPS,
+    bh_galaxy_usd: float = BH_GALAXY_USD,
+) -> dict:
+    """Compute exact G4 throughput, per-$ ratio vs DGX B200, and DP scaling efficiency."""
+    if len(step_times_s) <= warmup:
+        raise ValueError(f"need > {warmup} steps, got {len(step_times_s)}")
+    timed_s = [float(x) for x in step_times_s[warmup:]]
+    timed_d = [int(d) for d in depths[warmup:len(step_times_s)]]
+    n = len(timed_s)
+    total_s = sum(timed_s)
+    mean_s = total_s / n
+    sorted_s = sorted(timed_s)
+    med_s = sorted_s[n // 2] if (n % 2 == 1) else 0.5 * (sorted_s[n // 2 - 1] + sorted_s[n // 2])
+    mean_depth = sum(timed_d) / len(timed_d) if timed_d else float("nan")
+
+    # Throughput in examples/s across all ``world`` chips (micro_bs * serial_accum examples/chip/step).
+    ex_per_chip_step = float(int(serial_accum) * int(micro_bs))
+    ex_s_total = float(world) * ex_per_chip_step / mean_s
+    ex_s_per_chip = ex_per_chip_step / mean_s
+    # Per-chip $ basis: bh_galaxy_usd / bh_galaxy_chips; whole Galaxy at world=32 is identical.
+    bh_usd_for_world = bh_galaxy_usd * (float(world) / float(bh_galaxy_chips))
+    b200_ex_s_dgx = float(dgx_b200_gpus) * float(b200_ex_s_per_gpu)
+    ratio_per_dollar = (ex_s_total / bh_usd_for_world) / (b200_ex_s_dgx / float(dgx_b200_usd))
+
+    out = {
+        "world": int(world),
+        "n_timed": n,
+        "warmup": int(warmup),
+        "mean_depth": mean_depth,
+        "mean_step_s": mean_s,
+        "median_step_s": med_s,
+        "min_step_s": min(timed_s),
+        "max_step_s": max(timed_s),
+        "ex_s_total": ex_s_total,
+        "ex_s_per_chip": ex_s_per_chip,
+        "ratio_per_dollar_vs_b200": ratio_per_dollar,
+        "clears_g4_1p50x": ratio_per_dollar >= 1.50,
+    }
+    if single_chip_step_s is not None and single_chip_step_s > 0.0:
+        out["single_chip_step_s"] = float(single_chip_step_s)
+        out["dp_efficiency"] = float(single_chip_step_s) / mean_s
+    return out
+
+
+def master_consensus_digest(
+    masters: Mapping[str, object],
+    device,
+    *,
+    check_names: Optional[Collection[str]] = None,
+) -> Tuple[str, int]:
+    """Verify bit-identical consensus across all mesh ranks for ``check_names`` (or all) masters.
+
+    Returns ``(combined_sha256_16, n_checked)``. Raises ``AssertionError`` if any chip diverges.
+    """
+    names = sorted(masters) if check_names is None else sorted(nm for nm in check_names if nm in masters)
+    h = hashlib.sha256()
+    for nm in names:
+        d = assert_mesh_consensus(masters[nm], device, name=nm)
+        h.update(nm.encode("utf-8"))
+        h.update(d.encode("ascii"))
+    return h.hexdigest()[:16], len(names)
+
+
+class SPMDZero1Step:
+    """Orchestrates Axis-0 K-sharded Muon ZeRO-1 + ``DeviceCCLReducer`` with ``DeviceOptimizer``.
+
+    When ``use_zero1_muon=True`` and ``mesh_shape[0] > 1`` (e.g. ``8x4``, ``4x4``, ``2x4``):
+      * The 10 large tile-aligned RFD4 Muon buckets (265 matrices, 99.66% of Muon FLOPs) keep
+        their master shard, momentum buffer, and EMA shadow sharded ``1/rm`` along mesh axis 0
+        via :class:`SPMDMuonSharder` (``RS_2D -> AG_ax1 -> 1/rm Muon NS -> AG_ax0``).
+      * All remaining parameters (AdamW + tiny Muon buckets) reduce through :class:`DeviceCCLReducer`
+        and step identically via ``base_opt`` (constructed with ``shard_mask = non_sharded_names``).
+      * ``self.master`` always holds the complete, bit-identical replicated master dict on every
+        chip after every step, so ``DeviceFolds.refold()`` and ``assert_mesh_consensus`` work
+        unchanged.
+
+    When ``use_zero1_muon=False`` or ``mesh_shape[0] == 1`` (e.g. ``1x4``):
+      * Runs ``base_opt.step(dev_grads, reduce_fn=self.reducer, ...)`` directly with zero sharding.
+    """
+
+    def __init__(
+        self,
+        base_opt,
+        initial_weights: Mapping[str, object],
+        device,
+        *,
+        full_shape: Tuple[int, int] = DEFAULT_FULL_MESH,
+        replicated_names: Collection[str] = (),
+        use_zero1_muon: bool = True,
+        num_links: int = 2,
+        ag_ring: bool = True,
+        force_linear: bool = False,
+        scale: float = 1.0,
+        ccl_dtype: Optional[str] = None,
+    ) -> None:
+        import os as _os
+
+        self.base_opt = base_opt
+        self.device = device
+        self.mshape = mesh_shape(device)
+        self.world = mesh_world(device)
+        self.full_shape = tuple(int(v) for v in full_shape)
+        self.replicated_names = frozenset(replicated_names)
+        self.use_zero1_muon = bool(use_zero1_muon and self.mshape[0] > 1 and base_opt.muon is not None)
+        _cd = (
+            ccl_dtype
+            if ccl_dtype is not None
+            else _os.environ.get("TT_BIO_CCL_DTYPE", "exact_fp32")
+        )
+        _cd = str(_cd).strip().lower()
+        if _cd not in ("exact_fp32", "native_fp32", "bf16"):
+            raise ValueError(f"ccl_dtype must be 'exact_fp32', 'native_fp32', or 'bf16', got {_cd!r}")
+        self.ccl_dtype: str = _cd
+        self._ag_kw: Dict[str, int] = {
+            "chunks_per_sync": 40,
+            "num_workers_per_link": 4,
+            "num_buffers_per_channel": 4,
+        }
+
+        self.muon_plan: Optional[SPMDMuonPlan] = None
+        self.muon_sharder: Optional[SPMDMuonSharder] = None
+        self.sh_master: Dict[Tuple[int, int], object] = {}
+        self.sh_mom: Dict[Tuple[int, int], object] = {}
+        self.sh_ema: Dict[Tuple[int, int], object] = {}
+        self._state_epoch: int = 0
+        self._mask_cache: Dict[tuple, Tuple[object, object]] = {}
+        self._gnorm_sh_buf: Optional[object] = None
+        self._gnorm_rem_bufs: Dict[tuple, object] = {}
+        self._gnorm_pack_bufs: Dict[tuple, object] = {}
+
+        if self.use_zero1_muon:
+            self.muon_plan = plan_spmd_muon_shards(
+                base_opt.shapes, base_opt.muon_names - self.replicated_names, self.mshape
+            )
+            if not self.muon_plan.sharded_names:
+                self.use_zero1_muon = False
+
+        if self.use_zero1_muon:
+            assert self.muon_plan is not None
+            self.muon_sharder = SPMDMuonSharder(
+                self.muon_plan,
+                full_shape=self.full_shape,
+                num_links=num_links,
+                ag_ring=ag_ring,
+                force_linear=force_linear,
+                scale=scale,
+            )
+            self.sh_master = self.muon_sharder.shard_initial_masters(initial_weights, device)
+            # Detach sharded Muon buckets from base_opt so DRAM is not duplicated (~1.3 GB/chip
+            # saved) and base_opt.host_master() / master_digest() / ema.update() never read stale
+            # unsharded buckets.
+            import ttnn
+
+            sh_names = self.muon_plan.sharded_names
+            kept_muon = []
+            for bk in base_opt._muon_buckets:
+                if all(nm in sh_names for nm in bk.names):
+                    for attr in ("master_b", "state1_b", "state2_b", "ema_b", "_zero1"):
+                        t = getattr(bk, attr, None)
+                        if t is not None and t.is_allocated():
+                            ttnn.deallocate(t)
+                        setattr(bk, attr, None)
+                else:
+                    kept_muon.append(bk)
+            base_opt._muon_buckets = kept_muon
+            base_opt._all_buckets = base_opt._muon_buckets + base_opt._adam_buckets
+            if base_opt.ema is not None and getattr(base_opt.ema, "_buckets", None) is not None:
+                base_opt.ema._buckets = base_opt._all_buckets
+            self._ensure_persistent_state()
+            # Remaining non-sharded params reduce via DeviceCCLReducer (skipping sharded Muon + host glue).
+            self.reducer = DeviceCCLReducer(
+                self.mshape,
+                full_shape=self.full_shape,
+                num_links=num_links,
+                ag_ring=ag_ring,
+                force_linear=force_linear,
+                scale=scale,
+                replicated_names=self.replicated_names | self.muon_plan.sharded_names,
+            )
+        else:
+            self.reducer = DeviceCCLReducer(
+                self.mshape,
+                full_shape=self.full_shape,
+                num_links=num_links,
+                ag_ring=ag_ring,
+                force_linear=force_linear,
+                scale=scale,
+                replicated_names=self.replicated_names,
+            )
+
+    @property
+    def master(self) -> Dict[str, object]:
+        return self.base_opt.master
+
+    @property
+    def muon_names(self) -> frozenset[str]:
+        return self.base_opt.muon_names
+
+    def sharded_names(self) -> frozenset[str]:
+        if self.use_zero1_muon and self.muon_plan is not None:
+            return self.muon_plan.sharded_names
+        return frozenset()
+
+    def _ensure_persistent_state(self) -> None:
+        """Pre-allocate persistent optimizer/EMA buffers in low DRAM before any MeshTrace capture.
+
+        Keeping ``sh_mom``, ``sh_ema``, and non-sharded ``state1_b``/``state2_b``/``ema_b``
+        allocated before ``TraceScratch`` opens its hole (and updating them strictly in-place)
+        guarantees no persistent optimizer state lands in post-capture DRAM addresses.
+        """
+        import ttnn
+        from .device_optim import _clone_exact_f32
+
+        opt = self.base_opt
+        has_ema = opt.ema is not None
+        if self.use_zero1_muon and self.muon_plan is not None:
+            for wg in self.muon_plan.width_groups:
+                for slot in wg.buckets:
+                    shp = slot.shape
+                    m_sh = self.sh_master[shp]
+                    if shp not in self.sh_mom or not self.sh_mom[shp].is_allocated():
+                        self.sh_mom[shp] = ttnn.multiply(m_sh, 0.0)
+                    if has_ema and (shp not in self.sh_ema or not self.sh_ema[shp].is_allocated()):
+                        self.sh_ema[shp] = _clone_exact_f32(m_sh)
+        for bk in opt._muon_buckets:
+            if bk.state1_b is None or not bk.state1_b.is_allocated():
+                bk.state1_b = ttnn.multiply(bk.master_b, 0.0)
+            if has_ema and (bk.ema_b is None or not bk.ema_b.is_allocated()):
+                bk.ema_b = _clone_exact_f32(bk.master_b)
+        for bk in opt._adam_buckets:
+            if bk.state1_b is None or not bk.state1_b.is_allocated():
+                bk.state1_b = ttnn.multiply(bk.master_b, 0.0)
+            if bk.state2_b is None or not bk.state2_b.is_allocated():
+                bk.state2_b = ttnn.multiply(bk.master_b, 0.0)
+            if has_ema and (bk.ema_b is None or not bk.ema_b.is_allocated()):
+                bk.ema_b = _clone_exact_f32(bk.master_b)
+
+    def _build_sh_masks(self, slot, flags: Tuple[bool, ...]):
+        """Build temporary ``(m_act, m_inact)`` sharded ``[k_shard, 1, 1]`` masks for staging."""
+        import torch
+        import ttnn
+        from .ccl import _safe_dealloc
+
+        rm, cm = self.muon_sharder.mesh_shape
+        mapper = ttnn.ShardTensor2dMesh(self.device, (rm, cm), dims=(0, None))
+        act_t = torch.tensor(
+            [1.0 if f else 0.0 for f in flags], dtype=torch.float32
+        ).reshape(rm, slot.k_shard, 1, 1)
+        inact_t = 1.0 - act_t
+        ma4 = ttnn.from_torch(
+            act_t.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+            device=self.device, mesh_mapper=mapper,
+        )
+        mi4 = ttnn.from_torch(
+            inact_t.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT,
+            device=self.device, mesh_mapper=mapper,
+        )
+        ma = ttnn.reshape(ma4, [slot.k_shard, 1, 1])
+        mi = ttnn.reshape(mi4, [slot.k_shard, 1, 1])
+        _safe_dealloc(ma4, keep=ma)
+        _safe_dealloc(mi4, keep=mi)
+        return (ma, mi)
+
+    def _get_cached_masks(self, kind: str, bk_idx: int, flags: Tuple[bool, ...], s0: int):
+        k = (kind, bk_idx, flags, s0)
+        pair = self._mask_cache.get(k)
+        if pair is None:
+            pair = self.base_opt._mask_tensor(list(flags), s0)
+            self._mask_cache[k] = pair
+        return pair
+
+    def _get_cached_sh_masks(self, slot, flags: Tuple[bool, ...]):
+        if all(flags):
+            return None
+        k = ("sh_muon", slot.shape, flags)
+        pair = self._mask_cache.get(k)
+        if pair is None:
+            pair = self._build_sh_masks(slot, flags)
+            self._mask_cache[k] = pair
+        return pair
+
+    @staticmethod
+    def _buf_addr(t) -> int:
+        if t is None:
+            return 0
+        fn = getattr(t, "buffer_address", None)
+        return int(fn()) if fn is not None else id(t)
+
+    def _rs_axis_fast(self, cur, axis: int, n_axis: int, is_full_ring: bool, num_links: int):
+        """Fast single-axis reduce-scatter on dim 2 (0.0-ULP C++ tree_reduce or native RS)."""
+        import ttnn
+        from .ccl import TILE, _tree_reduce_dim_tt
+        from ..rfd4.opt_fused import tree_reduce_dim1_eligible, tree_reduce_dim1_f32
+
+        _, _, rows, _cols = (int(d) for d in cur.shape)
+        if rows % (TILE * n_axis) != 0:
+            raise ValueError(
+                f"dim 2 ({rows}) must be divisible by {TILE * n_axis} for tile-aligned RS on axis {axis}"
+            )
+        topo = ttnn.Topology.Ring if is_full_ring else ttnn.Topology.Linear
+        if self.ccl_dtype == "native_fp32":
+            # Default workers only — never pass num_workers_per_link=4 to ttnn.reduce_scatter.
+            return ttnn.reduce_scatter(cur, dim=2, cluster_axis=axis, topology=topo, num_links=num_links)
+        if self.ccl_dtype == "bf16":
+            cur_bf = ttnn.typecast(cur, ttnn.bfloat16)
+            rs_bf = ttnn.reduce_scatter(cur_bf, dim=2, cluster_axis=axis, topology=topo, num_links=num_links)
+            ttnn.deallocate(cur_bf)
+            rs_f32 = ttnn.typecast(rs_bf, ttnn.float32)
+            ttnn.deallocate(rs_bf)
+            return rs_f32
+        y = ttnn.experimental.all_to_all_async_generic(
+            cur, in_dim=1, out_dim=2, cluster_axis=axis, topology=topo, num_links=num_links
+        )
+        if tree_reduce_dim1_eligible(y):
+            acc = tree_reduce_dim1_f32(y)
+        else:
+            acc = _tree_reduce_dim_tt(y, dim=1, n_slices=n_axis)
+        ttnn.deallocate(y)
+        return acc
+
+    def _rs_2d_fast(self, tensor):
+        """Fast 2D reduce-scatter along axis 0 then axis 1."""
+        import ttnn
+
+        rm, cm = self.mshape
+        full_r, full_c = self.full_shape
+        nl = self.muon_sharder.num_links if self.muon_sharder is not None else self.reducer.num_links
+        fl = self.muon_sharder.force_linear if self.muon_sharder is not None else self.reducer.force_linear
+        cur = tensor
+        if rm > 1:
+            cur = self._rs_axis_fast(cur, 0, rm, (rm == full_r) and not fl, nl)
+        if cm > 1:
+            nxt = self._rs_axis_fast(cur, 1, cm, (cm == full_c) and not fl, nl)
+            if cur is not tensor:
+                ttnn.deallocate(cur)
+            cur = nxt
+        return cur
+
+    def _ag_axis_fast(self, tensor, axis: int, *, deallocate_input: bool = True):
+        """Fast single-axis all_gather(dim=2) with tuned Ring/Linear fabric parameters (bit-exact)."""
+        from .ccl import exact_all_gather_axis
+
+        sh = self.muon_sharder
+        nl = sh.num_links if sh is not None else self.reducer.num_links
+        ar = sh.ag_ring if sh is not None else self.reducer.ag_ring
+        fl = sh.force_linear if sh is not None else self.reducer.force_linear
+        return exact_all_gather_axis(
+            tensor,
+            axis,
+            self.mshape,
+            full_shape=self.full_shape,
+            num_links=nl,
+            ag_ring=ar,
+            force_linear=fl,
+            deallocate_input=deallocate_input,
+            **self._ag_kw,
+        )
+
+    def _all_reduce_2d_fast(self, tensor):
+        """Fast 2D all-reduce (2D RS + 2D AG) on a ``[1, 1, R, C]`` fp32 TILE tensor."""
+        import ttnn
+
+        rs = self._rs_2d_fast(tensor)
+        rm, cm = self.mshape
+        cur = rs
+        if cm > 1:
+            cur = self._ag_axis_fast(cur, 1, deallocate_input=(cur is not tensor))
+        if rm > 1:
+            cur = self._ag_axis_fast(cur, 0, deallocate_input=(cur is not tensor))
+        return cur
+
+    def _reduce_scatter_width_groups_fast(
+        self,
+        grads: Mapping[str, object],
+        disabled: Collection[str],
+    ) -> list:
+        """Pack sharded Muon grads via C++ ``gather_pack_tiles_f32`` + fast 2D RS per width group."""
+        import ttnn
+        from .ccl import TILE
+        from ..rfd4.opt_fused import gather_pack_tiles_f32, tile_pack_unpack_eligible
+
+        assert self.muon_plan is not None and self.muon_sharder is not None
+        if not hasattr(ttnn, "allocate_tensor_on_device"):
+            return self.muon_sharder.reduce_scatter_width_groups(grads, self.device, disabled=set(disabled))
+        rm, _cm = self.mshape
+        dis = set(disabled)
+        dev = self.device
+        wg_rs = []
+
+        for wg in self.muon_plan.width_groups:
+            wt = wg.cols // TILE
+            tail_r = wg.row_block_h - wg.row_block_raw
+            entries = []
+            tensors_chk = []
+            for r in range(rm):
+                r_base = r * wg.row_block_h
+                for slot in wg.buckets:
+                    nt = (slot.m // TILE) * wt
+                    for j in range(slot.k_shard):
+                        idx = r * slot.k_shard + j
+                        g = None
+                        if idx < slot.k:
+                            nm = slot.names[idx]
+                            if nm not in dis:
+                                g = grads.get(nm)
+                        t_off = ((r_base + slot.slot_off + j * slot.m) // TILE) * wt
+                        entries.append((g, t_off, nt))
+                        if g is not None:
+                            tensors_chk.append(g)
+                if tail_r > 0:
+                    entries.append((None, ((r_base + wg.row_block_raw) // TILE) * wt, (tail_r // TILE) * wt))
+
+            packed = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, wg.full_rows, wg.cols]),
+                ttnn.float32,
+                ttnn.TILE_LAYOUT,
+                dev,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            if tile_pack_unpack_eligible(packed, tensors_chk):
+                gather_pack_tiles_f32(entries, packed)
+            else:
+                ttnn.deallocate(packed)
+                return self.muon_sharder.reduce_scatter_width_groups(grads, dev, disabled=dis)
+
+            rs = self._rs_2d_fast(packed)
+            ttnn.deallocate(packed)
+            wg_rs.append((wg, rs))
+        return wg_rs
+
+    def _finish_width_groups_fast(
+        self,
+        wg_rs: Sequence[Tuple[object, object]],
+    ) -> Dict[Tuple[int, int], object]:
+        """Run fast ``AG_axis1`` + optional scaling + slot slicing on ``[(wg, rs), ...]``."""
+        import ttnn
+        from .ccl import _safe_dealloc
+
+        assert self.muon_sharder is not None
+        scale = self.muon_sharder.scale
+        out: Dict[Tuple[int, int], object] = {}
+        for wg, rs in wg_rs:
+            tail_r = wg.row_block_h - wg.row_block_raw
+            row_block = self._ag_axis_fast(rs, 1, deallocate_input=True)
+            if scale != 1.0:
+                scaled = ttnn.multiply(row_block, scale)
+                ttnn.deallocate(row_block)
+                row_block = scaled
+
+            for slot in wg.buckets:
+                h = slot.k_shard * slot.m
+                if len(wg.buckets) == 1 and tail_r == 0:
+                    sl = row_block
+                    row_block = None
+                else:
+                    sl = ttnn.slice(row_block, [0, 0, slot.slot_off, 0], [1, 1, slot.slot_off + h, wg.cols])
+                sh = ttnn.reshape(sl, [slot.k_shard, slot.m, wg.cols])
+                _safe_dealloc(sl, keep=sh)
+                out[slot.shape] = sh
+
+            if row_block is not None and row_block.is_allocated():
+                ttnn.deallocate(row_block)
+        return out
+
+    def _all_gather_width_groups_fast(self) -> list:
+        """Pack sharded Muon masters via ``gather_pack_tiles_f32`` + fast ``AG_axis0``."""
+        import ttnn
+        from .ccl import TILE
+        from ..rfd4.opt_fused import gather_pack_tiles_f32, tile_pack_unpack_eligible
+
+        assert self.muon_plan is not None and self.muon_sharder is not None
+        if not hasattr(ttnn, "allocate_tensor_on_device"):
+            return self.muon_sharder.all_gather_width_groups(self.sh_master, self.device)
+        dev = self.device
+        full_wgs = []
+        for wg in self.muon_plan.width_groups:
+            wt = wg.cols // TILE
+            tail_r = wg.row_block_h - wg.row_block_raw
+            entries = []
+            tensors_chk = []
+            for slot in wg.buckets:
+                sh = self.sh_master[slot.shape]
+                nt = (slot.k_shard * slot.m // TILE) * wt
+                entries.append((sh, (slot.slot_off // TILE) * wt, nt))
+                tensors_chk.append(sh)
+            if tail_r > 0:
+                entries.append((None, (wg.row_block_raw // TILE) * wt, (tail_r // TILE) * wt))
+
+            local_blk = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, wg.row_block_h, wg.cols]),
+                ttnn.float32,
+                ttnn.TILE_LAYOUT,
+                dev,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            if tile_pack_unpack_eligible(local_blk, tensors_chk):
+                gather_pack_tiles_f32(entries, local_blk)
+            else:
+                ttnn.deallocate(local_blk)
+                for f in full_wgs:
+                    ttnn.deallocate(f)
+                return self.muon_sharder.all_gather_width_groups(self.sh_master, dev)
+
+            full = self._ag_axis_fast(local_blk, 0, deallocate_input=True)
+            full_wgs.append(full)
+        return full_wgs
+
+    def _can_unpack_width_groups_fast(
+        self,
+        full_wgs: Sequence[object],
+        masters: Mapping[str, object],
+    ) -> bool:
+        """Return True iff every width group can scatter-unpack directly via C++ without MeshTrace staging."""
+        from ..rfd4.opt_fused import tile_pack_unpack_eligible
+
+        if self.muon_plan is None or self.muon_sharder is None:
+            return False
+        for wg, full in zip(self.muon_plan.width_groups, full_wgs):
+            dsts = []
+            for slot in wg.buckets:
+                for nm in slot.names:
+                    dst = masters.get(nm)
+                    if dst is None or tuple(int(d) for d in dst.shape) != (slot.m, wg.cols):
+                        return False
+                    dsts.append(dst)
+            if not tile_pack_unpack_eligible(full, dsts):
+                return False
+        return True
+
+    def _unpack_width_groups_fast(
+        self,
+        full_wgs: Sequence[object],
+        masters: Mapping[str, object],
+    ) -> None:
+        """Unpack gathered width-group tensors directly into ``masters[nm]`` via ``scatter_unpack_tiles_f32``."""
+        from .ccl import TILE
+        from ..rfd4.opt_fused import scatter_unpack_tiles_f32, tile_pack_unpack_eligible
+
+        assert self.muon_plan is not None and self.muon_sharder is not None
+        for wg, full in zip(self.muon_plan.width_groups, full_wgs):
+            wt = wg.cols // TILE
+            entries = []
+            dsts = []
+            ok = True
+            for slot in wg.buckets:
+                nt = (slot.m // TILE) * wt
+                for i, nm in enumerate(slot.names):
+                    r = i // slot.k_shard
+                    j = i % slot.k_shard
+                    off = r * wg.row_block_h + slot.slot_off + j * slot.m
+                    dst = masters[nm]
+                    if tuple(int(d) for d in dst.shape) != (slot.m, wg.cols):
+                        ok = False
+                        break
+                    entries.append((dst, (off // TILE) * wt, nt))
+                    dsts.append(dst)
+                if not ok:
+                    break
+            if ok and tile_pack_unpack_eligible(full, dsts):
+                scatter_unpack_tiles_f32(full, entries)
+            else:
+                self.muon_sharder.unpack_width_groups_in_place(full_wgs, masters)
+                return
+
+    @staticmethod
+    def _unpack_bucket_master_fast(opt, bk) -> None:
+        """Bit-exact single-dispatch unpack of ``bk.master_b`` into ``opt.master[nm]`` (MeshTrace-safe)."""
+        from ..rfd4.opt_fused import _tile_count, scatter_unpack_tiles_f32, tile_pack_unpack_eligible
+
+        mb = bk.master_b
+        dsts = [opt.master.get(nm) for nm in bk.names]
+        if mb is None or any(d is None for d in dsts):
+            opt._unpack_master(bk, in_place=True)
+            return
+        nt_total = _tile_count(mb)
+        nts = [_tile_count(d) for d in dsts]
+        if sum(nts) != nt_total or not tile_pack_unpack_eligible(mb, dsts):
+            opt._unpack_master(bk, in_place=True)
+            return
+        entries = []
+        off = 0
+        for d, nt in zip(dsts, nts):
+            entries.append((d, off, nt))
+            off += nt
+        scatter_unpack_tiles_f32(mb, entries)
+
+    def _reduce_remaining_single_buffer(
+        self,
+        rem_in: Mapping[str, object],
+        dis: set,
+        sh_names: frozenset,
+    ):
+        """Reduce ALL remaining unsharded Muon + AdamW non-replicated grads in ONE 2D CCL call.
+
+        Packs raw fp32 tiles from every active non-replicated grad (1D, 2D, 3D, non-32-aligned)
+        in bucket order into a single ``[1, 1, R_pad, 256]`` buffer via ``gather_pack_tiles_f32``,
+        runs one fast 2D all-reduce (``_all_reduce_2d_fast``), and unpacks directly into bucket
+        tensors ``(packed_rem_muon, packed_adam)``. Returns ``None`` if ineligible (caller falls back).
+        """
+        import ttnn
+        from .ccl import TILE
+        from ..rfd4.opt_fused import (
+            _tile_count,
+            gather_pack_tiles_f32,
+            scatter_unpack_tiles_f32,
+            tile_pack_unpack_eligible,
+        )
+
+        if not hasattr(ttnn, "allocate_tensor_on_device"):
+            return None
+        opt = self.base_opt
+        dev = self.device
+        rm, cm = self.mshape
+        rep_set = self.replicated_names
+
+        c_tiles = 8  # cols = 256
+        cols = c_tiles * TILE
+        row_q_tiles = rm * cm * c_tiles
+
+        gather_entries: List[Tuple[Optional[object], int, int]] = []
+        chk_tensors: List[object] = []
+        cur_tile = 0
+
+        def _scan(buckets, prefix):
+            nonlocal cur_tile
+            plan = []
+            for bk in buckets:
+                if prefix == "m" and any(nm in sh_names for nm in bk.names):
+                    continue
+                flags = [(nm not in dis) and (rem_in.get(nm) is not None) for nm in bk.names]
+                if not any(flags):
+                    plan.append(("empty", bk, flags, 0, 0, None))
+                    continue
+                n_rep = sum(1 for nm in bk.names if nm in rep_set)
+                s0, m_d, n_d = bk.canon
+                bk_tiles_each = s0 * ((m_d + TILE - 1) // TILE) * ((n_d + TILE - 1) // TILE)
+                if n_rep == 0:
+                    bk_off = cur_tile
+                    for nm, ok in zip(bk.names, flags):
+                        g = rem_in[nm] if ok else None
+                        if g is not None:
+                            if _tile_count(g) != bk_tiles_each:
+                                return None
+                            chk_tensors.append(g)
+                        gather_entries.append((g, cur_tile, bk_tiles_each))
+                        cur_tile += bk_tiles_each
+                    plan.append(("pure", bk, flags, bk_off, bk.k * bk_tiles_each, None))
+                elif n_rep == len(bk.names):
+                    # Pure replicated (e.g. host_glue): pack directly, skip CCL.
+                    plan.append(("rep", bk, flags, 0, bk_tiles_each, None))
+                else:
+                    # Mixed bucket: gather only active non-replicated grads into the CCL buffer.
+                    mix_slots = []
+                    for i_nm, (nm, ok) in enumerate(zip(bk.names, flags)):
+                        if ok:
+                            g = rem_in[nm]
+                            if _tile_count(g) != bk_tiles_each:
+                                return None
+                            chk_tensors.append(g)
+                            if nm not in rep_set:
+                                gather_entries.append((g, cur_tile, bk_tiles_each))
+                                mix_slots.append((i_nm, nm, cur_tile, bk_tiles_each))
+                                cur_tile += bk_tiles_each
+                    plan.append(("mix", bk, flags, 0, bk_tiles_each, mix_slots))
+            return plan
+
+        muon_plan = _scan(opt._muon_buckets, "m")
+        if muon_plan is None:
+            return None
+        adam_plan = _scan(opt._adam_buckets, "a")
+        if adam_plan is None:
+            return None
+
+        reduced = None
+        if cur_tile > 0:
+            padded_tiles = ((cur_tile + row_q_tiles - 1) // row_q_tiles) * row_q_tiles
+            rows = (padded_tiles // c_tiles) * TILE
+            packed = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, rows, cols]),
+                ttnn.float32,
+                ttnn.TILE_LAYOUT,
+                dev,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            if not tile_pack_unpack_eligible(packed, chk_tensors):
+                ttnn.deallocate(packed)
+                return None
+            if padded_tiles > cur_tile:
+                gather_entries.append((None, cur_tile, padded_tiles - cur_tile))
+            gather_pack_tiles_f32(gather_entries, packed)
+            reduced = self._all_reduce_2d_fast(packed)
+            ttnn.deallocate(packed)
+            scale = self.reducer.scale
+            if scale != 1.0:
+                scaled = ttnn.multiply(reduced, scale)
+                ttnn.deallocate(reduced)
+                reduced = scaled
+
+        # Scatter reduced pure buckets + mixed non-rep slots in ONE batched scatter_unpack call.
+        pure_scatter: List[Tuple[object, int, int]] = []
+        mix_temps: Dict[Tuple[int, int], object] = {}
+
+        def _alloc_buckets(plan, tag_base: int):
+            out = []
+            for p_idx, (mode, bk, flags, bk_off, aux_t, mix_slots) in enumerate(plan):
+                if mode == "empty":
+                    out.append((bk, None, flags))
+                    continue
+                s0, m_d, n_d = bk.canon
+                g_b = ttnn.allocate_tensor_on_device(
+                    ttnn.Shape([bk.k * s0, m_d, n_d]),
+                    ttnn.float32,
+                    ttnn.TILE_LAYOUT,
+                    dev,
+                    ttnn.DRAM_MEMORY_CONFIG,
+                )
+                if mode == "pure":
+                    pure_scatter.append((g_b, bk_off, aux_t))
+                    out.append((bk, g_b, flags))
+                elif mode == "rep":
+                    bk_tiles_each = aux_t
+                    rep_entries = []
+                    rep_chk = []
+                    for i_nm, (nm, ok) in enumerate(zip(bk.names, flags)):
+                        g = rem_in[nm] if ok else None
+                        if g is not None:
+                            rep_chk.append(g)
+                        rep_entries.append((g, i_nm * bk_tiles_each, bk_tiles_each))
+                    if tile_pack_unpack_eligible(g_b, rep_chk):
+                        gather_pack_tiles_f32(rep_entries, g_b)
+                    else:
+                        ttnn.deallocate(g_b)
+                        g_b, flags = opt._pack_grads(bk, rem_in, dis)
+                    out.append((bk, g_b, flags))
+                else:
+                    # Allocate tiny per-slot temps for mixed non-rep reduced grads, scattered below.
+                    for i_nm, nm, t_off, nt in mix_slots:
+                        tmp = ttnn.allocate_tensor_on_device(
+                            ttnn.Shape([s0, m_d, n_d]),
+                            ttnn.float32,
+                            ttnn.TILE_LAYOUT,
+                            dev,
+                            ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        mix_temps[(tag_base + p_idx, i_nm)] = tmp
+                        pure_scatter.append((tmp, t_off, nt))
+                    out.append((bk, g_b, flags))
+            return out
+
+        packed_rem_muon = _alloc_buckets(muon_plan, 0)
+        packed_adam = _alloc_buckets(adam_plan, 10000)
+
+        if reduced is not None and pure_scatter:
+            scatter_unpack_tiles_f32(reduced, pure_scatter)
+        if reduced is not None:
+            ttnn.deallocate(reduced)
+
+        # Assemble mixed buckets from reduced temps + replicated rem_in entries via gather_pack_tiles_f32.
+        for plan, out_list, tag_base in ((muon_plan, packed_rem_muon, 0), (adam_plan, packed_adam, 10000)):
+            for p_idx, (mode, bk, flags, _bk_off, bk_tiles_each, _mix_slots) in enumerate(plan):
+                if mode != "mix":
+                    continue
+                g_b = out_list[p_idx][1]
+                entries = []
+                for i_nm, (nm, ok) in enumerate(zip(bk.names, flags)):
+                    if not ok:
+                        src = None
+                    elif nm not in rep_set:
+                        src = mix_temps[(tag_base + p_idx, i_nm)]
+                    else:
+                        src = rem_in[nm]
+                    entries.append((src, i_nm * bk_tiles_each, bk_tiles_each))
+                gather_pack_tiles_f32(entries, g_b)
+
+        for tmp in mix_temps.values():
+            if tmp.is_allocated():
+                ttnn.deallocate(tmp)
+
+        return packed_rem_muon, packed_adam
+
+    def _read_gnorm_vectors(self, sh_sq, rem_sq):
+        """Read sharded-Muon and remaining per-param squared norms in ONE chip-0 D2H transfer.
+
+        Gathers the tiny ``[N_sh, 1, 1]`` axis-0 sharded norm vector across ``cluster_axis=0``
+        (Ethernet Ring/Linear), concatenates ``rem_sq`` if present, and executes a single
+        ``read_rep0`` instead of ``rm + 1`` sequential D2H transfers (100% bit-exact).
+        """
+        import ttnn
+        from .ccl import _safe_dealloc
+
+        rm, _cm = self.mshape
+        if (
+            rm > 1
+            and self.muon_sharder is not None
+            and hasattr(ttnn, "all_gather")
+            and hasattr(ttnn, "Topology")
+        ):
+            n_sh = int(sh_sq.shape[0])
+            topo0 = (
+                ttnn.Topology.Ring
+                if (rm == self.full_shape[0] and self.muon_sharder.ag_ring and not self.muon_sharder.force_linear)
+                else ttnn.Topology.Linear
+            )
+            sh4 = ttnn.reshape(sh_sq, [1, n_sh, 1, 1])
+            g0 = ttnn.all_gather(sh4, dim=0, cluster_axis=0, topology=topo0, num_links=1)
+            _safe_dealloc(sh4, keep=sh_sq)
+            g0f = ttnn.reshape(g0, [rm * n_sh, 1, 1])
+            _safe_dealloc(g0, keep=g0f)
+            if rem_sq is not None:
+                joined = ttnn.concat([g0f, rem_sq], dim=0)
+                vals = read_rep0(joined, self.device).float().numpy().reshape(-1)
+                ttnn.deallocate(joined)
+                ttnn.deallocate(g0f)
+                sh_arr = vals[:rm * n_sh].reshape(rm, n_sh)
+                return [sh_arr[r] for r in range(rm)], vals[rm * n_sh:]
+            vals = read_rep0(g0f, self.device).float().numpy().reshape(-1)
+            ttnn.deallocate(g0f)
+            sh_arr = vals.reshape(rm, n_sh)
+            return [sh_arr[r] for r in range(rm)], None
+
+        row_vecs = read_axis0_vectors(sh_sq, self.mshape, self.device)
+        rem_vals = (
+            read_rep0(rem_sq, self.device).float().numpy().reshape(-1)
+            if rem_sq is not None else None
+        )
+        return row_vecs, rem_vals
+
+    def _try_traced_gnorm_and_pack(
+        self,
+        tracer,
+        ordered_slots: list,
+        grad_shards: Mapping[Tuple[int, int], object],
+        rem_grads: Mapping[str, object],
+        dis: set,
+        sh_names: frozenset,
+    ):
+        """Trace sharded-Muon grad norms + unsharded Muon/AdamW grad packing + norms in one MeshTrace.
+
+        Returns ``(sh_sq_buf, packed_rem_muon, packed_adam, rem_sq_buf, rem_meta)`` on hit,
+        or ``None`` on first-seen signature / disabled tracer so caller runs eager and seeds buffers.
+        """
+        if tracer is None or not getattr(tracer, "enabled", False) or not ordered_slots:
+            return None
+        if self._gnorm_sh_buf is None or not self._gnorm_sh_buf.is_allocated():
+            return None
+
+        import ttnn
+        from .device_optim import (
+            _concat_dim0_exact_f32,
+            _safe_dealloc,
+            _sum_sq_last2_exact_f32,
+        )
+
+        opt = self.base_opt
+        inputs: List[object] = [grad_shards[slot.shape] for slot in ordered_slots]
+        n_sh = len(inputs)
+
+        rem_muon_bks = [bk for bk in opt._muon_buckets if not any(nm in sh_names for nm in bk.names)]
+        adam_bks = list(opt._adam_buckets)
+
+        pack_spec = []
+        packed_rem_muon = []
+        packed_adam = []
+        rem_meta = []
+        rem_sig_parts = []
+
+        for kind, bks, out_list in (("muon", rem_muon_bks, packed_rem_muon), ("adam", adam_bks, packed_adam)):
+            for idx, bk in enumerate(bks):
+                flags = tuple((nm not in dis) and (rem_grads.get(nm) is not None) for nm in bk.names)
+                if not any(flags):
+                    out_list.append((bk, None, list(flags)))
+                    rem_sig_parts.append((kind, idx, False))
+                    continue
+                pbuf = self._gnorm_pack_bufs.get((kind, idx))
+                if pbuf is None or not pbuf.is_allocated():
+                    return None
+                pos_list = []
+                for nm, ok in zip(bk.names, flags):
+                    if ok:
+                        pos_list.append(len(inputs))
+                        inputs.append(rem_grads[nm])
+                    else:
+                        pos_list.append(-1)
+                pack_spec.append((kind, idx, bk, flags, tuple(pos_list), pbuf))
+                out_list.append((bk, pbuf, list(flags)))
+                rem_meta.append((kind, bk, list(flags)))
+                rem_sig_parts.append((kind, idx, True))
+
+        rem_sig = tuple(rem_sig_parts)
+        rem_buf = self._gnorm_rem_bufs.get(rem_sig) if rem_meta else None
+        if rem_meta and (rem_buf is None or not rem_buf.is_allocated()):
+            return None
+
+        addr = self._buf_addr
+        trace_key = (
+            self._state_epoch,
+            tuple(s.shape for s in ordered_slots),
+            addr(self._gnorm_sh_buf),
+            addr(rem_buf) if rem_buf is not None else 0,
+            tuple((k, i, fl, addr(pb)) for k, i, _bk, fl, _pl, pb in pack_spec),
+        )
+        input_sig = tuple((tuple(int(d) for d in x.shape), x.dtype) for x in inputs)
+
+        def _body(staged: Sequence[object]) -> None:
+            sh_slices = [_sum_sq_last2_exact_f32(staged[i]) for i in range(n_sh)]
+            if len(sh_slices) == 1:
+                sh_j = sh_slices[0]
+            else:
+                sh_j = _concat_dim0_exact_f32(sh_slices)
+                for s in sh_slices:
+                    ttnn.deallocate(s)
+            ttnn.copy(sh_j, self._gnorm_sh_buf)
+            ttnn.deallocate(sh_j)
+
+            rem_parts = []
+            for _kind, _idx, bk, flags, pos_list, pbuf in pack_spec:
+                s0, m, n_dim = bk.canon
+                pieces = []
+                owned = []
+                z1 = None
+                for ok, pos in zip(flags, pos_list):
+                    if ok:
+                        g = staged[pos]
+                        p = ttnn.reshape(g, (s0, m, n_dim))
+                        pieces.append(p)
+                        owned.append((p, g))
+                    else:
+                        if z1 is None:
+                            z1 = opt._bucket_zero1(bk)
+                        pieces.append(z1)
+                g_b = _concat_dim0_exact_f32(pieces)
+                for p, orig in owned:
+                    _safe_dealloc(p, keep=orig)
+                ttnn.copy(g_b, pbuf)
+                ttnn.deallocate(g_b)
+                rem_parts.append(_sum_sq_last2_exact_f32(pbuf))
+
+            if rem_parts:
+                if len(rem_parts) == 1:
+                    rem_j = rem_parts[0]
+                else:
+                    rem_j = _concat_dim0_exact_f32(rem_parts)
+                    for p in rem_parts:
+                        ttnn.deallocate(p)
+                ttnn.copy(rem_j, rem_buf)
+                ttnn.deallocate(rem_j)
+
+        ran = tracer.run_in_place_trace(
+            "gnorm_pack", trace_key, inputs, _body,
+            warm_key="gnorm_pack", share_slots_key=input_sig,
+        )
+        if not ran:
+            return None
+        return self._gnorm_sh_buf, packed_rem_muon, packed_adam, rem_buf, rem_meta
+
+    def _try_traced_gnorm_only(
+        self,
+        tracer,
+        ordered_slots: list,
+        grad_shards: Mapping[Tuple[int, int], object],
+        packed_rem_muon: list,
+        packed_adam: list,
+    ):
+        """Trace grad-norm sum-of-squares over sharded Muon + pre-packed reduced buckets (~30 inputs).
+
+        Returns ``(sh_sq_buf, rem_sq_buf, rem_meta)`` on hit, or ``None`` on first-seen signature.
+        """
+        if tracer is None or not getattr(tracer, "enabled", False) or not ordered_slots:
+            return None
+        if self._gnorm_sh_buf is None or not self._gnorm_sh_buf.is_allocated():
+            return None
+
+        import ttnn
+        from .device_optim import _concat_dim0_exact_f32, _sum_sq_last2_exact_f32
+
+        inputs: List[object] = [grad_shards[slot.shape] for slot in ordered_slots]
+        n_sh = len(inputs)
+
+        rem_pos: List[int] = []
+        rem_meta = []
+        rem_sig_parts = []
+        for kind, packed in (("muon", packed_rem_muon), ("adam", packed_adam)):
+            for idx_b, (bk, g_b, flags) in enumerate(packed):
+                if g_b is None:
+                    rem_sig_parts.append((kind, idx_b, False))
+                    continue
+                rem_pos.append(len(inputs))
+                inputs.append(g_b)
+                rem_meta.append((kind, bk, flags))
+                rem_sig_parts.append((kind, idx_b, True))
+
+        rem_sig = tuple(rem_sig_parts)
+        rem_buf = self._gnorm_rem_bufs.get(rem_sig) if rem_meta else None
+        if rem_meta and (rem_buf is None or not rem_buf.is_allocated()):
+            return None
+
+        addr = self._buf_addr
+        trace_key = (
+            "gnorm_only",
+            self._state_epoch,
+            tuple(s.shape for s in ordered_slots),
+            addr(self._gnorm_sh_buf),
+            addr(rem_buf) if rem_buf is not None else 0,
+            rem_sig,
+        )
+        input_sig = tuple((tuple(int(d) for d in x.shape), x.dtype) for x in inputs)
+
+        def _body(staged: Sequence[object]) -> None:
+            sh_slices = [_sum_sq_last2_exact_f32(staged[i]) for i in range(n_sh)]
+            if len(sh_slices) == 1:
+                sh_j = sh_slices[0]
+            else:
+                sh_j = _concat_dim0_exact_f32(sh_slices)
+                for s in sh_slices:
+                    ttnn.deallocate(s)
+            ttnn.copy(sh_j, self._gnorm_sh_buf)
+            ttnn.deallocate(sh_j)
+
+            if rem_pos:
+                rem_parts = [_sum_sq_last2_exact_f32(staged[p]) for p in rem_pos]
+                if len(rem_parts) == 1:
+                    rem_j = rem_parts[0]
+                else:
+                    rem_j = _concat_dim0_exact_f32(rem_parts)
+                    for p in rem_parts:
+                        ttnn.deallocate(p)
+                ttnn.copy(rem_j, rem_buf)
+                ttnn.deallocate(rem_j)
+
+        ran = tracer.run_in_place_trace(
+            "gnorm_only", trace_key, inputs, _body,
+            warm_key="gnorm_only", share_slots_key=input_sig,
+        )
+        if not ran:
+            return None
+        return self._gnorm_sh_buf, rem_buf, rem_meta
+
+    def _try_traced_opt_body(
+        self,
+        tracer,
+        sh_slots: list,
+        grad_shards: Mapping[Tuple[int, int], object],
+        dev_grads: Mapping[str, object],
+        packed_rem_muon: list,
+        packed_adam: list,
+        dis: set,
+        *,
+        clip_muon: float,
+        lr_muon: float,
+        clip_adam: float,
+        lr_now: float,
+        bc1: float,
+        bc2: float,
+        in_place_masters: bool,
+    ) -> bool:
+        """Execute Phase B + unsharded Muon + AdamW + EMA inside a single MeshTrace (Trace A)."""
+        opt = self.base_opt
+        mu = opt.muon
+        has_ema = opt.ema is not None
+        if not (
+            tracer is not None
+            and getattr(tracer, "enabled", False)
+            and in_place_masters
+            and bool(sh_slots)
+            and all(s.shape in self.sh_mom for s in sh_slots)
+            and (
+                not has_ema
+                or (
+                    all(s.shape in self.sh_ema for s in sh_slots)
+                    and opt.ema.n_averaged >= 1
+                    and getattr(opt.ema, "_buckets", None) is not None
+                    and all(bk.ema_b is not None for bk in opt.ema._buckets)
+                )
+            )
+            and all((g_b is None) or (bk.state1_b is not None) for bk, g_b, _ in packed_rem_muon)
+            and all(
+                (not any(nm not in dis for nm in bk.names))
+                or (g_b is None)
+                or (bk.state1_b is not None and bk.state2_b is not None)
+                for bk, g_b, _ in packed_adam
+            )
+        ):
+            return False
+
+        import torch
+        import ttnn
+        from .device_optim import _clone_exact_f32, newton_schulz_device
+        from .mesh_dp import mesh_world
+        from ..rfd4.opt_fused import (
+            adamw_ema_eligible,
+            adamw_ema_fused,
+            muon_ema_eligible,
+            muon_ema_fused,
+            muon_momentum_eligible,
+            muon_momentum_fused,
+        )
+
+        # Pack dynamic per-step scalars into ONE [S, 1, 1] replicated fp32 TILE tensor.
+        # Layout: [clip_muon, decay_muon, clip_adam, inv_bc1, inv_bc2, lr_adam, decay_adam_only,
+        #          step_scale(ratio_0), ..., step_scale(ratio_{R-1})]
+        decay_muon = float(1.0 - lr_muon * mu.weight_decay)
+        inv_bc1 = float(1.0 / bc1)
+        inv_bc2 = float(1.0 / bc2)
+        decay_adam_only = float(1.0 - lr_now * opt.weight_decay)
+        ratio_idx: Dict[float, int] = {}
+        scalar_vals: List[float] = [
+            float(clip_muon),
+            decay_muon,
+            float(clip_adam),
+            inv_bc1,
+            inv_bc2,
+            float(lr_now),
+            decay_adam_only,
+        ]
+        for slot in sh_slots:
+            r = float(mu.ratio(slot.shape))
+            if r not in ratio_idx:
+                ratio_idx[r] = len(scalar_vals)
+                scalar_vals.append(float(-lr_muon * r))
+        for bk, g_b, _ in packed_rem_muon:
+            if g_b is not None:
+                r = float(mu.ratio(bk.shape))
+                if r not in ratio_idx:
+                    ratio_idx[r] = len(scalar_vals)
+                    scalar_vals.append(float(-lr_muon * r))
+
+        rep_cls = getattr(ttnn, "ReplicateTensorToMesh", None)
+        sc_kw = (
+            {"mesh_mapper": rep_cls(self.device)}
+            if (rep_cls is not None and mesh_world(self.device) > 1) else {}
+        )
+        scalars_dev = ttnn.from_torch(
+            torch.tensor(scalar_vals, dtype=torch.float32).reshape(-1, 1, 1),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            **sc_kw,
+        )
+
+        inputs: List[object] = [scalars_dev]
+        temp_masks: List[object] = []
+        sh_spec = []
+        for slot in sh_slots:
+            g_pos = len(inputs)
+            inputs.append(grad_shards[slot.shape])
+            # Padding slots (i >= slot.k) stay zero-filled and are never read by gnorm,
+            # AG_axis0 unpack, or host gathers, while muon_momentum_fused, newton_schulz_device,
+            # and muon_ema_fused are independent per leading slice. Checking only real params
+            # 0..slot.k-1 drops unnecessary padding masks and unlocks fused Muon kernels for all
+            # 10 sharded buckets. When a real param IS disabled/missing, stage fresh masks into
+            # trace inputs so replay never depends on persistent post-capture mask buffers.
+            real_flags = tuple(
+                (slot.names[i] not in dis) and (dev_grads.get(slot.names[i]) is not None)
+                for i in range(slot.k)
+            )
+            if all(real_flags):
+                ma_pos = mi_pos = -1
+            else:
+                fl_pad = real_flags + (False,) * (slot.k_pad - slot.k)
+                ma_t, mi_t = self._build_sh_masks(slot, fl_pad)
+                ma_pos = len(inputs)
+                inputs.append(ma_t)
+                mi_pos = len(inputs)
+                inputs.append(mi_t)
+                temp_masks.extend((ma_t, mi_t))
+            sh_spec.append((slot, g_pos, real_flags, ma_pos, mi_pos))
+
+        rem_muon_spec = []
+        for idx, (bk, g_b, flags) in enumerate(packed_rem_muon):
+            fl_t = tuple(bool(f) for f in flags)
+            has_g = g_b is not None
+            g_pos = len(inputs) if has_g else -1
+            if has_g:
+                inputs.append(g_b)
+            ma_pos = mi_pos = -1
+            if has_g and not all(fl_t):
+                ma_t, mi_t = opt._mask_tensor(list(fl_t), bk.canon[0])
+                ma_pos = len(inputs)
+                inputs.append(ma_t)
+                mi_pos = len(inputs)
+                inputs.append(mi_t)
+                temp_masks.extend((ma_t, mi_t))
+            rem_muon_spec.append((bk, g_pos, fl_t, ma_pos, mi_pos))
+
+        adam_spec = []
+        for idx, (bk, g_b, _flags) in enumerate(packed_adam):
+            en_t = tuple(nm not in dis for nm in bk.names)
+            has_g = g_b is not None
+            has_s1 = bk.state1_b is not None
+            g_pos = len(inputs) if has_g else -1
+            if has_g:
+                inputs.append(g_b)
+            ma_pos = mi_pos = -1
+            if any(en_t) and not all(en_t):
+                ma_t, mi_t = opt._mask_tensor(list(en_t), bk.canon[0])
+                ma_pos = len(inputs)
+                inputs.append(ma_t)
+                mi_pos = len(inputs)
+                inputs.append(mi_t)
+                temp_masks.extend((ma_t, mi_t))
+            adam_spec.append((bk, g_pos, en_t, has_s1, ma_pos, mi_pos))
+
+        # Key on epoch, active/enabled flags, and exact persistent buffer addresses.
+        addr = self._buf_addr
+        sh_addrs = tuple(
+            (s.shape, real_flags, ma_pos >= 0,
+             addr(self.sh_master[s.shape]), addr(self.sh_mom[s.shape]),
+             addr(self.sh_ema[s.shape]) if has_ema else 0)
+            for s, _g_pos, real_flags, ma_pos, _mi_pos in sh_spec
+        )
+        rm_key = tuple(
+            (bk.shape, g_pos >= 0, fl_t, ma_pos >= 0, addr(bk.master_b), addr(bk.state1_b),
+             addr(bk.ema_b) if has_ema else 0,
+             tuple(addr(opt.master[nm]) for nm in bk.names))
+            for bk, g_pos, fl_t, ma_pos, _mi_pos in rem_muon_spec
+        )
+        ad_key = tuple(
+            (bk.shape, g_pos >= 0, en_t, has_s1, ma_pos >= 0, addr(bk.master_b),
+             addr(bk.state1_b), addr(bk.state2_b),
+             addr(bk.ema_b) if has_ema else 0,
+             tuple(addr(opt.master[nm]) for nm in bk.names))
+            for bk, g_pos, en_t, has_s1, ma_pos, _mi_pos in adam_spec
+        )
+        trace_key = (
+            self._state_epoch,
+            has_ema,
+            len(scalar_vals),
+            opt.ns_mode,
+            mu.ns_steps,
+            tuple(mu.ns_coefficients),
+            sh_addrs,
+            rm_key,
+            ad_key,
+        )
+
+        one_minus_mu = float(1.0 - mu.momentum)
+        b1, b2 = float(opt.beta1), float(opt.beta2)
+        om1, om2 = float(1.0 - b1), float(1.0 - b2)
+        wd_adam = float(opt.weight_decay)
+        eps_adam = float(opt.eps)
+        ema_decay_f = float(opt.ema.decay) if has_ema else 0.999
+        ema_w = float(1.0 - opt.ema.decay) if has_ema else 0.0
+
+        def _body(staged: Sequence[object]) -> None:
+            sc_vec = staged[0]
+            sc_cache: Dict[int, object] = {}
+            ema_done: set[int] = set()
+
+            def _sc(i: int):
+                t = sc_cache.get(i)
+                if t is None:
+                    t = ttnn.slice(sc_vec, [i, 0, 0], [i + 1, 1, 1])
+                    sc_cache[i] = t
+                return t
+
+            clip_m_t = _sc(0)
+            decay_m_t = _sc(1)
+            clip_a_t = _sc(2)
+            inv_bc1_t = _sc(3)
+            inv_bc2_t = _sc(4)
+            lr_a_t = _sc(5)
+            decay_a_only_t = _sc(6)
+
+            # 1. Sharded Muon buckets (1/rm): momentum -> NS -> master -> EMA, all in-place.
+            for slot, g_pos, _real_flags, ma_pos, mi_pos in sh_spec:
+                shp = slot.shape
+                g_sh = staged[g_pos]
+                m_prev = self.sh_mom[shp]
+                w_prev = self.sh_master[shp]
+                has_mask = ma_pos >= 0
+
+                if (not has_mask) and muon_momentum_eligible(g_sh, m_prev, scalars=sc_vec):
+                    u_b = muon_momentum_fused(
+                        g_sh,
+                        m_prev,
+                        momentum=float(mu.momentum),
+                        nesterov=bool(mu.nesterov),
+                        scalars=sc_vec,
+                        clip_idx=0,
+                    )
+                else:
+                    g_eff = ttnn.multiply(g_sh, clip_m_t)
+                    diff = ttnn.subtract(g_eff, m_prev)
+                    scaled = ttnn.multiply(diff, one_minus_mu)
+                    ttnn.deallocate(diff)
+                    if not has_mask:
+                        ttnn.add(m_prev, scaled, output_tensor=m_prev)
+                        ttnn.deallocate(scaled)
+                    else:
+                        buf_cand = ttnn.add(m_prev, scaled)
+                        ttnn.deallocate(scaled)
+                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        p1 = ttnn.multiply(buf_cand, ma)
+                        p2 = ttnn.multiply(m_prev, mi)
+                        ttnn.deallocate(buf_cand)
+                        ttnn.add(p1, p2, output_tensor=m_prev)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
+
+                    if mu.nesterov:
+                        d2 = ttnn.subtract(m_prev, g_eff)
+                        s2 = ttnn.multiply(d2, one_minus_mu)
+                        ttnn.deallocate(d2)
+                        u_b = ttnn.subtract(m_prev, s2)
+                        ttnn.deallocate(s2)
+                    else:
+                        u_b = _clone_exact_f32(m_prev)
+                    ttnn.deallocate(g_eff)
+
+                o_b = newton_schulz_device(
+                    u_b,
+                    steps=mu.ns_steps,
+                    coeffs=mu.ns_coefficients,
+                    eps=mu.eps,
+                    mode=opt.ns_mode,
+                )
+                ttnn.deallocate(u_b)
+
+                r_idx = ratio_idx[float(mu.ratio(shp))]
+                e_prev = self.sh_ema[shp] if has_ema else None
+                if (not has_mask) and muon_ema_eligible(w_prev, o_b, ema=e_prev, scalars=sc_vec):
+                    muon_ema_fused(
+                        w_prev,
+                        o_b,
+                        ema=e_prev,
+                        ema_decay=ema_decay_f,
+                        scalars=sc_vec,
+                        scalar_indices=(1, r_idx),
+                    )
+                    ttnn.deallocate(o_b)
+                else:
+                    step_sc_t = _sc(r_idx)
+                    t2 = ttnn.multiply(o_b, step_sc_t)
+                    ttnn.deallocate(o_b)
+                    t1 = ttnn.multiply(w_prev, decay_m_t)
+                    if not has_mask:
+                        ttnn.add(t1, t2, output_tensor=w_prev)
+                        ttnn.deallocate(t1)
+                        ttnn.deallocate(t2)
+                    else:
+                        w_cand = ttnn.add(t1, t2)
+                        ttnn.deallocate(t1)
+                        ttnn.deallocate(t2)
+                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        p1 = ttnn.multiply(w_cand, ma)
+                        p2 = ttnn.multiply(w_prev, mi)
+                        ttnn.deallocate(w_cand)
+                        ttnn.add(p1, p2, output_tensor=w_prev)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
+
+                    if has_ema:
+                        ediff = ttnn.subtract(w_prev, e_prev)
+                        esc = ttnn.multiply(ediff, ema_w)
+                        ttnn.deallocate(ediff)
+                        ttnn.add(e_prev, esc, output_tensor=e_prev)
+                        ttnn.deallocate(esc)
+
+            # 2. Remaining unsharded Muon buckets (in-place).
+            for bk, g_pos, fl_t, ma_pos, mi_pos in rem_muon_spec:
+                if g_pos < 0:
+                    continue
+                g_b = staged[g_pos]
+                all_active = all(fl_t)
+
+                if all_active and muon_momentum_eligible(g_b, bk.state1_b, scalars=sc_vec):
+                    u_b = muon_momentum_fused(
+                        g_b,
+                        bk.state1_b,
+                        momentum=float(mu.momentum),
+                        nesterov=bool(mu.nesterov),
+                        scalars=sc_vec,
+                        clip_idx=0,
+                    )
+                else:
+                    g_eff = ttnn.multiply(g_b, clip_m_t)
+                    diff = ttnn.subtract(g_eff, bk.state1_b)
+                    scaled = ttnn.multiply(diff, one_minus_mu)
+                    ttnn.deallocate(diff)
+                    if all_active:
+                        ttnn.add(bk.state1_b, scaled, output_tensor=bk.state1_b)
+                        ttnn.deallocate(scaled)
+                    else:
+                        buf_cand = ttnn.add(bk.state1_b, scaled)
+                        ttnn.deallocate(scaled)
+                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        p1 = ttnn.multiply(buf_cand, ma)
+                        p2 = ttnn.multiply(bk.state1_b, mi)
+                        ttnn.deallocate(buf_cand)
+                        ttnn.add(p1, p2, output_tensor=bk.state1_b)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
+
+                    if mu.nesterov:
+                        d2 = ttnn.subtract(bk.state1_b, g_eff)
+                        s2 = ttnn.multiply(d2, one_minus_mu)
+                        ttnn.deallocate(d2)
+                        u_b = ttnn.subtract(bk.state1_b, s2)
+                        ttnn.deallocate(s2)
+                    else:
+                        u_b = _clone_exact_f32(bk.state1_b)
+                    ttnn.deallocate(g_eff)
+
+                o_b = newton_schulz_device(
+                    u_b,
+                    steps=mu.ns_steps,
+                    coeffs=mu.ns_coefficients,
+                    eps=mu.eps,
+                    mode=opt.ns_mode,
+                )
+                ttnn.deallocate(u_b)
+
+                r_idx = ratio_idx[float(mu.ratio(bk.shape))]
+                e_b = bk.ema_b if has_ema else None
+                if all_active and muon_ema_eligible(bk.master_b, o_b, ema=e_b, scalars=sc_vec):
+                    muon_ema_fused(
+                        bk.master_b,
+                        o_b,
+                        ema=e_b,
+                        ema_decay=ema_decay_f,
+                        scalars=sc_vec,
+                        scalar_indices=(1, r_idx),
+                    )
+                    if has_ema:
+                        ema_done.add(id(bk))
+                    ttnn.deallocate(o_b)
+                else:
+                    step_sc_t = _sc(r_idx)
+                    t1 = ttnn.multiply(bk.master_b, decay_m_t)
+                    t2 = ttnn.multiply(o_b, step_sc_t)
+                    ttnn.deallocate(o_b)
+                    if all_active:
+                        ttnn.add(t1, t2, output_tensor=bk.master_b)
+                        ttnn.deallocate(t1)
+                        ttnn.deallocate(t2)
+                    else:
+                        cand = ttnn.add(t1, t2)
+                        ttnn.deallocate(t1)
+                        ttnn.deallocate(t2)
+                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        p1 = ttnn.multiply(cand, ma)
+                        p2 = ttnn.multiply(bk.master_b, mi)
+                        ttnn.deallocate(cand)
+                        ttnn.add(p1, p2, output_tensor=bk.master_b)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
+
+                self._unpack_bucket_master_fast(opt, bk)
+
+            # 3. AdamW buckets (in-place).
+            for bk, g_pos, en_t, has_s1, ma_pos, mi_pos in adam_spec:
+                if not any(en_t):
+                    continue
+                all_enabled = all(en_t)
+                if g_pos < 0 and not has_s1 and wd_adam == 0.0:
+                    continue
+
+                e_b = bk.ema_b if has_ema else None
+                if (
+                    g_pos >= 0
+                    and all_enabled
+                    and has_s1
+                    and adamw_ema_eligible(
+                        bk.master_b, staged[g_pos], bk.state1_b, bk.state2_b,
+                        ema=e_b, scalars=sc_vec,
+                    )
+                ):
+                    adamw_ema_fused(
+                        bk.master_b,
+                        staged[g_pos],
+                        bk.state1_b,
+                        bk.state2_b,
+                        ema=e_b,
+                        beta1=b1,
+                        beta2=b2,
+                        eps=eps_adam,
+                        wd=wd_adam,
+                        ema_decay=ema_decay_f,
+                        scalars=sc_vec,
+                        scalar_indices=(2, 3, 4, 5),
+                    )
+                    if has_ema:
+                        ema_done.add(id(bk))
+                    self._unpack_bucket_master_fast(opt, bk)
+                    continue
+
+                if g_pos < 0:
+                    if has_s1:
+                        if all_enabled:
+                            ttnn.multiply(bk.state1_b, b1, output_tensor=bk.state1_b)
+                            ttnn.multiply(bk.state2_b, b2, output_tensor=bk.state2_b)
+                        else:
+                            m_cand = ttnn.multiply(bk.state1_b, b1)
+                            v_cand = ttnn.multiply(bk.state2_b, b2)
+                            ma, mi = staged[ma_pos], staged[mi_pos]
+                            m1 = ttnn.multiply(m_cand, ma)
+                            m2 = ttnn.multiply(bk.state1_b, mi)
+                            v1 = ttnn.multiply(v_cand, ma)
+                            v2 = ttnn.multiply(bk.state2_b, mi)
+                            ttnn.deallocate(m_cand)
+                            ttnn.deallocate(v_cand)
+                            ttnn.add(m1, m2, output_tensor=bk.state1_b)
+                            ttnn.add(v1, v2, output_tensor=bk.state2_b)
+                            ttnn.deallocate(m1)
+                            ttnn.deallocate(m2)
+                            ttnn.deallocate(v1)
+                            ttnn.deallocate(v2)
+                else:
+                    g_b = staged[g_pos]
+                    g_eff = ttnn.multiply(g_b, clip_a_t)
+                    g2 = ttnn.square(g_eff)
+                    mb = ttnn.multiply(bk.state1_b, b1)
+                    mg = ttnn.multiply(g_eff, om1)
+                    vb = ttnn.multiply(bk.state2_b, b2)
+                    vg = ttnn.multiply(g2, om2)
+                    ttnn.deallocate(g2)
+                    ttnn.deallocate(g_eff)
+                    if all_enabled:
+                        ttnn.add(mb, mg, output_tensor=bk.state1_b)
+                        ttnn.add(vb, vg, output_tensor=bk.state2_b)
+                        ttnn.deallocate(mb)
+                        ttnn.deallocate(mg)
+                        ttnn.deallocate(vb)
+                        ttnn.deallocate(vg)
+                    else:
+                        m_cand = ttnn.add(mb, mg)
+                        v_cand = ttnn.add(vb, vg)
+                        ttnn.deallocate(mb)
+                        ttnn.deallocate(mg)
+                        ttnn.deallocate(vb)
+                        ttnn.deallocate(vg)
+                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        m1 = ttnn.multiply(m_cand, ma)
+                        m2 = ttnn.multiply(bk.state1_b, mi)
+                        v1 = ttnn.multiply(v_cand, ma)
+                        v2 = ttnn.multiply(bk.state2_b, mi)
+                        ttnn.deallocate(m_cand)
+                        ttnn.deallocate(v_cand)
+                        ttnn.add(m1, m2, output_tensor=bk.state1_b)
+                        ttnn.add(v1, v2, output_tensor=bk.state2_b)
+                        ttnn.deallocate(m1)
+                        ttnn.deallocate(m2)
+                        ttnn.deallocate(v1)
+                        ttnn.deallocate(v2)
+
+                if not has_s1:
+                    if all_enabled:
+                        ttnn.multiply(bk.master_b, decay_a_only_t, output_tensor=bk.master_b)
+                    else:
+                        cand = ttnn.multiply(bk.master_b, decay_a_only_t)
+                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        p1 = ttnn.multiply(cand, ma)
+                        p2 = ttnn.multiply(bk.master_b, mi)
+                        ttnn.deallocate(cand)
+                        ttnn.add(p1, p2, output_tensor=bk.master_b)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
+                else:
+                    m_hat = ttnn.multiply(bk.state1_b, inv_bc1_t)
+                    v_hat = ttnn.multiply(bk.state2_b, inv_bc2_t)
+                    sqv = ttnn.sqrt(v_hat)
+                    ttnn.deallocate(v_hat)
+                    den = ttnn.add(sqv, eps_adam)
+                    ttnn.deallocate(sqv)
+                    ratio = ttnn.divide(m_hat, den)
+                    ttnn.deallocate(m_hat)
+                    ttnn.deallocate(den)
+                    if wd_adam != 0.0:
+                        wd_term = ttnn.multiply(bk.master_b, wd_adam)
+                        comb = ttnn.add(ratio, wd_term)
+                        ttnn.deallocate(ratio)
+                        ttnn.deallocate(wd_term)
+                        ratio = comb
+                    upd = ttnn.multiply(ratio, lr_a_t)
+                    ttnn.deallocate(ratio)
+                    if all_enabled:
+                        ttnn.subtract(bk.master_b, upd, output_tensor=bk.master_b)
+                        ttnn.deallocate(upd)
+                    else:
+                        cand = ttnn.subtract(bk.master_b, upd)
+                        ttnn.deallocate(upd)
+                        ma, mi = staged[ma_pos], staged[mi_pos]
+                        p1 = ttnn.multiply(cand, ma)
+                        p2 = ttnn.multiply(bk.master_b, mi)
+                        ttnn.deallocate(cand)
+                        ttnn.add(p1, p2, output_tensor=bk.master_b)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
+
+                self._unpack_bucket_master_fast(opt, bk)
+
+            # 4. Non-sharded EMA buckets not already updated by fused AdamW/Muon kernels.
+            if has_ema:
+                for bk in opt.ema._buckets:
+                    if id(bk) in ema_done:
+                        continue
+                    e = bk.ema_b
+                    ediff = ttnn.subtract(bk.master_b, e)
+                    esc = ttnn.multiply(ediff, ema_w)
+                    ttnn.deallocate(ediff)
+                    ttnn.add(e, esc, output_tensor=e)
+                    ttnn.deallocate(esc)
+
+            for t in sc_cache.values():
+                ttnn.deallocate(t)
+
+        input_sig = tuple((tuple(x.shape), x.dtype) for x in inputs)
+        # Separate warm_key whenever a variant introduces masked or missing-grad fallback paths
+        # (e.g. d=1 skipping recycle params after d>=2 warmed only the all-active fused path) so
+        # first encounter warms fallback kernels eagerly instead of refusing trace capture.
+        warm_sig = (
+            "opt_body",
+            tuple(ma_pos >= 0 for _s, _gp, _rf, ma_pos, _mp in sh_spec),
+            tuple((g_pos >= 0, ma_pos >= 0) for _bk, g_pos, _fl, ma_pos, _mp in rem_muon_spec),
+            tuple((g_pos >= 0, ma_pos >= 0) for _bk, g_pos, _en, _s1, ma_pos, _mp in adam_spec),
+        )
+        ran = tracer.run_in_place_trace(
+            "opt_body", trace_key, inputs, _body,
+            warm_key=warm_sig, share_slots_key=input_sig,
+        )
+        ttnn.deallocate(scalars_dev)
+        for t in temp_masks:
+            if t.is_allocated():
+                ttnn.deallocate(t)
+        if not ran:
+            return False
+
+        if has_ema:
+            opt.ema.n_averaged += 1
+        for slot in sh_slots:
+            g_sh = grad_shards[slot.shape]
+            if g_sh.is_allocated():
+                ttnn.deallocate(g_sh)
+        keep_packed = {id(t) for t in self._gnorm_pack_bufs.values()}
+        for _bk, g_b, _flags in packed_rem_muon:
+            if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
+                ttnn.deallocate(g_b)
+        for _bk, g_b, _flags in packed_adam:
+            if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
+                ttnn.deallocate(g_b)
+        return True
+
+    def _xhost_reduce_replicated(
+        self,
+        grads: Mapping[str, object],
+        keys: Sequence[str],
+        host_ring,
+        *,
+        orig_grads: Mapping[str, object] = (),
+        buckets: int = 4,
+    ) -> Dict[str, object]:
+        """All-reduce replicated MeshDevice gradients across ``host_ring`` in deterministic key order.
+
+        Keys missing from ``grads`` (or ``None``) are zero-filled before reduction so every host
+        exchanges identical byte lengths even when a parameter had no local gradient on one Galaxy.
+        """
+        import numpy as np
+        import torch
+        import ttnn
+        from .device_optim import _safe_dealloc
+        from .xhost import AsyncRingReducer, reduce_named_arrays
+
+        if not keys or host_ring is None or host_ring.world <= 1:
+            return dict(grads)
+        opt = self.base_opt
+        orig = orig_grads if isinstance(orig_grads, Mapping) else {}
+        host_arrs: Dict[str, Optional[np.ndarray]] = {}
+        shapes: Dict[str, tuple[int, ...]] = {}
+        for nm in keys:
+            shapes[nm] = tuple(int(d) for d in opt.shapes[nm])
+            g = grads.get(nm)
+            if g is not None:
+                host_arrs[nm] = read_rep0(g, self.device).detach().to(torch.float32).contiguous().numpy()
+            else:
+                host_arrs[nm] = None
+        n_b = buckets if isinstance(host_ring, AsyncRingReducer) else 1
+        reduced = reduce_named_arrays(host_ring, host_arrs, shapes, keys=keys, buckets=n_b)
+        out = dict(grads)
+        for nm in keys:
+            old = out.get(nm)
+            t_cpu = torch.from_numpy(reduced[nm])
+            out[nm] = put_replicated(t_cpu, self.device, dtype=ttnn.float32)
+            if old is not None and old is not orig.get(nm):
+                _safe_dealloc(old)
+        return out
+
+    def step(
+        self,
+        dev_grads: Mapping[str, object],
+        *,
+        disabled: Collection[str] = (),
+        free_grads: bool = False,
+        skip_reduce_for_broken_arm: bool = False,
+        profile_sync: bool = False,
+        in_place_masters: bool = False,
+        free_skip: Optional[set] = None,
+        tracer=None,
+        host_ring=None,
+        ring_dtype: str = "fp32",
+    ) -> dict:
+        """Run one synchronized SPMD optimizer step on ``MeshDevice``."""
+        import time as _time
+        import ttnn
+
+        skip = set(free_skip) if free_skip is not None else ()
+
+        if not self.use_zero1_muon:
+            sync_s = 0.0
+            xhost_sync_s = 0.0
+            use_xh = host_ring is not None and host_ring.world > 1 and not skip_reduce_for_broken_arm
+            if skip_reduce_for_broken_arm:
+                rfn = None
+            elif profile_sync or use_xh:
+                def rfn(g):
+                    nonlocal sync_s, xhost_sync_s
+                    if profile_sync:
+                        ttnn.synchronize_device(self.device)
+                        _ts0 = _time.time()
+                    out = self.reducer(g)
+                    if profile_sync:
+                        ttnn.synchronize_device(self.device)
+                        sync_s += _time.time() - _ts0
+                    if use_xh:
+                        ttnn.synchronize_device(self.device)
+                        _xh0 = _time.time()
+                        all_keys = sorted(self.base_opt.shapes)
+                        out = self._xhost_reduce_replicated(out, all_keys, host_ring, orig_grads=g)
+                        ttnn.synchronize_device(self.device)
+                        xhost_sync_s += _time.time() - _xh0
+                    return out
+            else:
+                rfn = self.reducer
+            step_kw = dict(reduce_fn=rfn, disabled=disabled, free_grads=free_grads)
+            if in_place_masters:
+                step_kw["in_place_masters"] = True
+            if skip:
+                step_kw["free_skip"] = skip
+            info = self.base_opt.step(dev_grads, **step_kw)
+            if profile_sync:
+                info["sync_s"] = round(sync_s, 5)
+            if use_xh:
+                info["xhost_sync_s"] = round(xhost_sync_s, 5)
+            return info
+
+        import numpy as np
+        from .device_optim import (
+            _clone_exact_f32,
+            _concat_dim0_exact_f32,
+            _safe_dealloc,
+            _slice_exact_f32,
+            _sum_sq_last2_exact_f32,
+            newton_schulz_device,
+        )
+
+        assert self.muon_sharder is not None and self.muon_plan is not None
+        opt = self.base_opt
+        dis = set(disabled)
+        sh_names = self.muon_plan.sharded_names
+        sync_s = 0.0
+        xhost_sync_s = 0.0
+        xhost_phase: Optional[Dict[str, float]] = {} if profile_sync else None
+        opt_phase: Optional[Dict[str, float]] = {} if profile_sync else None
+
+        # 1. Phase A: RS_2D -> AG_ax1 for sharded Muon + exact 2D all-reduce for remaining params.
+        if profile_sync:
+            ttnn.synchronize_device(self.device)
+            _ts0 = _time.time()
+        prepacked_rem = None
+        if skip_reduce_for_broken_arm:
+            # Deliberate broken arm for G5 verification: drop cross-rank reduction on sharded Muon.
+            grad_shards = {}
+            for wg in self.muon_plan.width_groups:
+                for slot in wg.buckets:
+                    pieces = []
+                    owned = []
+                    for j in range(slot.k_shard):
+                        nm = slot.names[j] if j < slot.k else None
+                        g = dev_grads.get(nm) if (nm and nm not in dis) else None
+                        if g is not None:
+                            p = ttnn.reshape(g, [1, slot.m, slot.cols])
+                            pieces.append(p)
+                            owned.append((p, g))
+                        else:
+                            z = ttnn.zeros(
+                                [1, slot.m, slot.cols], dtype=ttnn.float32,
+                                layout=ttnn.TILE_LAYOUT, device=self.device,
+                            )
+                            pieces.append(z)
+                            owned.append((z, None))
+                    grad_shards[slot.shape] = _concat_dim0_exact_f32(pieces)
+                    for p, orig in owned:
+                        _safe_dealloc(p, keep=orig)
+            rem_grads = {nm: g for nm, g in dev_grads.items() if nm not in sh_names}
+        else:
+            rem_in = {nm: g for nm, g in dev_grads.items() if nm not in sh_names}
+            use_xh = host_ring is not None and host_ring.world > 1
+            xhost_sync_s = 0.0
+            if use_xh:
+                import torch as _torch
+                from .xhost import AsyncRingReducer
+                as_bf16 = (str(ring_dtype).lower() == "bf16")
+                wg_rs = self._reduce_scatter_width_groups_fast(dev_grads, dis)
+                ttnn.synchronize_device(self.device)
+                _xh0 = _time.time()
+                _ring_red0 = float(getattr(host_ring, "reduce_s", 0.0))
+                _t_p0 = _time.perf_counter()
+                if not hasattr(self, "_xh_wg_bufs"):
+                    self._xh_wg_bufs = {}
+                _wg_pending = []
+                _muon_bytes = 0
+                for _wi, (_wg, _rs) in enumerate(wg_rs):
+                    _bkey = (_wi, as_bf16)
+                    _t_cpu = read_sharded_rm(
+                        _rs, self.device, as_bf16=as_bf16, out_buf=self._xh_wg_bufs.get(_bkey),
+                    )
+                    self._xh_wg_bufs[_bkey] = _t_cpu
+                    ttnn.deallocate(_rs)
+                    _muon_bytes += int(_t_cpu.numel() * _t_cpu.element_size())
+                    if isinstance(host_ring, AsyncRingReducer):
+                        if as_bf16:
+                            host_ring.submit_bf16(f"spmd_wg:{_wi}", _t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                        else:
+                            host_ring.submit(f"spmd_wg:{_wi}", _t_cpu.numpy(), in_place=True)
+                    else:
+                        if as_bf16:
+                            host_ring.allreduce_sum_bf16(_t_cpu.view(_torch.uint16).numpy(), in_place=True)
+                        else:
+                            host_ring.allreduce_sum(_t_cpu.numpy(), in_place=True)
+                    _wg_pending.append((_wg, _t_cpu))
+                _t_p1 = _time.perf_counter()
+                _rem_all_shapes = {
+                    nm: tuple(int(d) for d in opt.shapes[nm])
+                    for nm in opt.shapes
+                    if nm not in sh_names
+                }
+                _rem_state = self.reducer.reduce_packed_xhost_start(
+                    rem_in, host_ring, all_shapes=_rem_all_shapes, device=self.device,
+                )
+                _t_p2 = _time.perf_counter()
+                _wait_sh_s = 0.0
+                _h2d_sh_s = 0.0
+                _wg_reduced_rs = []
+                for _wi, (_wg, _t_cpu) in enumerate(_wg_pending):
+                    _tw0 = _time.perf_counter()
+                    if isinstance(host_ring, AsyncRingReducer):
+                        host_ring.wait(f"spmd_wg:{_wi}")
+                    _tw1 = _time.perf_counter()
+                    _rs_dev = put_sharded(
+                        _t_cpu, self.device,
+                        dtype=(ttnn.bfloat16 if as_bf16 else ttnn.float32),
+                    )
+                    if as_bf16:
+                        _rs_f32 = ttnn.typecast(_rs_dev, ttnn.float32)
+                        ttnn.deallocate(_rs_dev)
+                        _rs_dev = _rs_f32
+                    _wg_reduced_rs.append((_wg, _rs_dev))
+                    _tw2 = _time.perf_counter()
+                    _wait_sh_s += _tw1 - _tw0
+                    _h2d_sh_s += _tw2 - _tw1
+                _t_ag0 = _time.perf_counter()
+                grad_shards = self._finish_width_groups_fast(_wg_reduced_rs)
+                _t_ag1 = _time.perf_counter()
+                rem_grads, _wait_rem_s, _h2d_rem_s = self.reducer.reduce_packed_xhost_finish(
+                    _rem_state, host_ring, self.device,
+                )
+                _t_p4 = _time.perf_counter()
+                ttnn.synchronize_device(self.device)
+                _t_p5 = _time.perf_counter()
+                xhost_sync_s = _time.time() - _xh0
+                if xhost_phase is not None:
+                    xhost_phase["d2h_muon_s"] = round(_t_p1 - _t_p0, 5)
+                    xhost_phase["ccl_rem_s"] = round((_t_p2 - _t_p1) - _rem_state["d2h_s"], 5)
+                    xhost_phase["d2h_rem_s"] = round(_rem_state["d2h_s"], 5)
+                    xhost_phase["wait_muon_s"] = round(_wait_sh_s, 5)
+                    xhost_phase["h2d_muon_s"] = round(_h2d_sh_s, 5)
+                    xhost_phase["ag1_muon_s"] = round(_t_ag1 - _t_ag0, 5)
+                    xhost_phase["wait_rem_s"] = round(_wait_rem_s, 5)
+                    xhost_phase["h2d_rem_s"] = round(_h2d_rem_s, 5)
+                    xhost_phase["final_sync_s"] = round(_t_p5 - _t_p4, 5)
+                    xhost_phase["ring_reduce_s"] = round(float(getattr(host_ring, "reduce_s", 0.0)) - _ring_red0, 5)
+                    xhost_phase["n_wg"] = len(_wg_pending)
+                    xhost_phase["n_rem_packed"] = int(_rem_state["n_packed"])
+                    xhost_phase["muon_MB"] = round(_muon_bytes / 1e6, 2)
+                    xhost_phase["rem_MB"] = round(_rem_state["n_bytes"] / 1e6, 2)
+                    xhost_phase["ring_dtype"] = "bf16" if as_bf16 else "fp32"
+            else:
+                _wg_rs_fast = self._reduce_scatter_width_groups_fast(dev_grads, dis)
+                grad_shards = self._finish_width_groups_fast(_wg_rs_fast)
+                _single_rem = self._reduce_remaining_single_buffer(rem_in, dis, sh_names)
+                if _single_rem is not None:
+                    packed_rem_muon, packed_adam = _single_rem
+                else:
+                    # Fallback to bucketed DeviceCCLReducer path if any tensor is non-DRAM/non-tile.
+                    packed_to_reduce = {}
+                    pre_owned_keys = set()
+                    rep_set = self.replicated_names
+
+                    def _prep_buckets(buckets, prefix):
+                        spec = []
+                        for idx, bk in enumerate(buckets):
+                            if prefix == "m" and any(nm in sh_names for nm in bk.names):
+                                continue
+                            n_rep = sum(1 for nm in bk.names if nm in rep_set)
+                            if n_rep == 0:
+                                g_b, flags = opt._pack_grads(bk, rem_in, dis)
+                                key = f"__{prefix}:{idx}" if g_b is not None else None
+                                if key is not None:
+                                    packed_to_reduce[key] = g_b
+                                    pre_owned_keys.add(key)
+                                spec.append(("pure", bk, key, g_b, flags))
+                            elif n_rep == len(bk.names):
+                                g_b, flags = opt._pack_grads(bk, rem_in, dis)
+                                spec.append(("rep", bk, None, g_b, flags))
+                            else:
+                                s0, m, n_dim = bk.canon
+                                nr_pieces = []
+                                nr_owned = []
+                                nr_indices = []
+                                for i_nm, nm in enumerate(bk.names):
+                                    if nm not in rep_set and nm not in dis and rem_in.get(nm) is not None:
+                                        g = rem_in[nm]
+                                        p = ttnn.reshape(g, (s0, m, n_dim))
+                                        nr_pieces.append(p)
+                                        nr_owned.append((p, g))
+                                        nr_indices.append(i_nm)
+                                if nr_pieces:
+                                    g_nr = _concat_dim0_exact_f32(nr_pieces)
+                                    for p, orig in nr_owned:
+                                        _safe_dealloc(p, keep=orig)
+                                    mkey = f"__{prefix}_mix:{idx}"
+                                    packed_to_reduce[mkey] = g_nr
+                                    pre_owned_keys.add(mkey)
+                                else:
+                                    mkey = None
+                                spec.append(("mix", bk, mkey, nr_indices, None))
+                        return spec
+
+                    raw_rem_muon = _prep_buckets(opt._muon_buckets, "m")
+                    raw_adam = _prep_buckets(opt._adam_buckets, "a")
+                    reduced_packed = self.reducer(packed_to_reduce) if packed_to_reduce else {}
+                    for key in pre_owned_keys:
+                        _safe_dealloc(packed_to_reduce[key], keep=reduced_packed.get(key))
+
+                    def _finish_buckets(spec):
+                        out_list = []
+                        for mode, bk, key, aux, flags in spec:
+                            if mode == "pure":
+                                out_list.append((bk, reduced_packed.get(key) if key is not None else None, flags))
+                            elif mode == "rep":
+                                out_list.append((bk, aux, flags))
+                            else:
+                                nr_indices = aux
+                                nr_pos = {idx_i: k for k, idx_i in enumerate(nr_indices)}
+                                red_nr = reduced_packed.get(key) if key is not None else None
+                                fl_mix = [
+                                    (nm not in dis) and (rem_in.get(nm) is not None)
+                                    for nm in bk.names
+                                ]
+                                if not any(fl_mix):
+                                    if red_nr is not None:
+                                        _safe_dealloc(red_nr)
+                                    out_list.append((bk, None, fl_mix))
+                                    continue
+                                s0, m, n_dim = bk.canon
+                                pieces = []
+                                temp_views = []
+                                temp_slices = []
+                                z1 = None
+                                i_cur = 0
+                                n_bk = len(bk.names)
+                                n_nr = len(nr_indices)
+                                while i_cur < n_bk:
+                                    if i_cur in nr_pos:
+                                        k_start = nr_pos[i_cur]
+                                        run_len = 1
+                                        while (
+                                            (i_cur + run_len) in nr_pos
+                                            and nr_pos[i_cur + run_len] == k_start + run_len
+                                        ):
+                                            run_len += 1
+                                        if k_start == 0 and run_len == n_nr:
+                                            pieces.append(red_nr)
+                                        else:
+                                            sl = _slice_exact_f32(
+                                                red_nr,
+                                                [k_start * s0, 0, 0],
+                                                [(k_start + run_len) * s0, m, n_dim],
+                                            )
+                                            pieces.append(sl)
+                                            temp_slices.append(sl)
+                                        i_cur += run_len
+                                    elif fl_mix[i_cur]:
+                                        g = rem_in[bk.names[i_cur]]
+                                        p = ttnn.reshape(g, (s0, m, n_dim))
+                                        pieces.append(p)
+                                        temp_views.append((p, g))
+                                        i_cur += 1
+                                    else:
+                                        if z1 is None:
+                                            z1 = opt._bucket_zero1(bk)
+                                        pieces.append(z1)
+                                        i_cur += 1
+                                g_mix = _concat_dim0_exact_f32(pieces)
+                                for p, orig in temp_views:
+                                    _safe_dealloc(p, keep=orig)
+                                for sl in temp_slices:
+                                    _safe_dealloc(sl, keep=g_mix)
+                                if red_nr is not None:
+                                    _safe_dealloc(red_nr, keep=g_mix)
+                                out_list.append((bk, g_mix, fl_mix))
+                        return out_list
+
+                    packed_rem_muon = _finish_buckets(raw_rem_muon)
+                    packed_adam = _finish_buckets(raw_adam)
+                prepacked_rem = (packed_rem_muon, packed_adam)
+                rem_grads = {}
+        if profile_sync:
+            ttnn.synchronize_device(self.device)
+            _rs_dt = _time.time() - _ts0
+            sync_s += _rs_dt
+            opt_phase["rs_s"] = round(_rs_dt, 5)
+            _t_gn0 = _time.time()
+
+        # 2. Schedule & exact global norms + dead_grads across all 558 params (MeshDevice-safe).
+        lr_now = opt.lr if opt.schedule is None else float(opt.schedule(opt.steps))
+        lr_muon = (
+            lr_now if (opt.muon is None or opt.muon.schedule is None)
+            else float(opt.muon.schedule(opt.steps))
+        )
+        opt.steps += 1
+        opt.beta1_pow *= opt.beta1
+        opt.beta2_pow *= opt.beta2
+        bc1 = 1.0 - opt.beta1_pow
+        bc2 = 1.0 - opt.beta2_pow
+
+        dead: set[str] = set()
+        ordered_slots = [slot for wg in self.muon_plan.width_groups for slot in wg.buckets]
+        if prepacked_rem is not None:
+            packed_rem_muon, packed_adam = prepacked_rem
+            for _kind, packed in (("muon", packed_rem_muon), ("adam", packed_adam)):
+                for bk, g_b, _flags in packed:
+                    if g_b is None:
+                        dead.update(bk.names)
+            traced_go = self._try_traced_gnorm_only(
+                tracer, ordered_slots, grad_shards, packed_rem_muon, packed_adam,
+            )
+            if traced_go is not None:
+                sh_sq_buf, rem_sq_buf, rem_meta = traced_go
+                row_vecs, rem_vals = self._read_gnorm_vectors(sh_sq_buf, rem_sq_buf)
+            else:
+                sh_sq_slices = [_sum_sq_last2_exact_f32(grad_shards[slot.shape]) for slot in ordered_slots]
+                if len(sh_sq_slices) == 1:
+                    sh_sq_joined = sh_sq_slices[0]
+                else:
+                    sh_sq_joined = _concat_dim0_exact_f32(sh_sq_slices)
+                    for s in sh_sq_slices:
+                        ttnn.deallocate(s)
+                if tracer is not None and getattr(tracer, "enabled", False) and self._gnorm_sh_buf is None:
+                    self._gnorm_sh_buf = ttnn.clone(sh_sq_joined)
+                row_vecs = read_axis0_vectors(sh_sq_joined, self.mshape, self.device)
+                ttnn.deallocate(sh_sq_joined)
+
+                rem_parts = []
+                rem_meta = []
+                rem_sig_parts = []
+                for group_kind, packed in (("muon", packed_rem_muon), ("adam", packed_adam)):
+                    for idx_b, (bk, g_b, flags) in enumerate(packed):
+                        if g_b is None:
+                            rem_sig_parts.append((group_kind, idx_b, False))
+                            continue
+                        rem_parts.append(_sum_sq_last2_exact_f32(g_b))
+                        rem_meta.append((group_kind, bk, flags))
+                        rem_sig_parts.append((group_kind, idx_b, True))
+
+                rem_vals = None
+                if rem_parts:
+                    if len(rem_parts) == 1:
+                        rem_joined = rem_parts[0]
+                    else:
+                        rem_joined = _concat_dim0_exact_f32(rem_parts)
+                        for p in rem_parts:
+                            ttnn.deallocate(p)
+                    rem_sig = tuple(rem_sig_parts)
+                    if (tracer is not None and getattr(tracer, "enabled", False)
+                            and rem_sig not in self._gnorm_rem_bufs):
+                        self._gnorm_rem_bufs[rem_sig] = ttnn.clone(rem_joined)
+                    rem_vals = read_rep0(rem_joined, self.device).float().numpy().reshape(-1)
+                    ttnn.deallocate(rem_joined)
+        else:
+            traced_gp = self._try_traced_gnorm_and_pack(
+                tracer, ordered_slots, grad_shards, rem_grads, dis, sh_names,
+            )
+            if traced_gp is not None:
+                sh_sq_buf, packed_rem_muon, packed_adam, rem_sq_buf, rem_meta = traced_gp
+                row_vecs, rem_vals = self._read_gnorm_vectors(sh_sq_buf, rem_sq_buf)
+                for group_kind, packed in (("muon", packed_rem_muon), ("adam", packed_adam)):
+                    for bk, g_b, _flags in packed:
+                        if g_b is None:
+                            dead.update(bk.names)
+            else:
+                sh_sq_slices = [_sum_sq_last2_exact_f32(grad_shards[slot.shape]) for slot in ordered_slots]
+                if len(sh_sq_slices) == 1:
+                    sh_sq_joined = sh_sq_slices[0]
+                else:
+                    sh_sq_joined = _concat_dim0_exact_f32(sh_sq_slices)
+                    for s in sh_sq_slices:
+                        ttnn.deallocate(s)
+                if tracer is not None and getattr(tracer, "enabled", False) and self._gnorm_sh_buf is None:
+                    self._gnorm_sh_buf = ttnn.clone(sh_sq_joined)
+                row_vecs = read_axis0_vectors(sh_sq_joined, self.mshape, self.device)
+                ttnn.deallocate(sh_sq_joined)
+
+                packed_rem_muon = []
+                rem_muon_idx = 0
+                for bk in opt._muon_buckets:
+                    if any(nm in sh_names for nm in bk.names):
+                        continue
+                    g_b, flags = opt._pack_grads(bk, rem_grads, dis)
+                    if (g_b is not None and tracer is not None and getattr(tracer, "enabled", False)
+                            and ("muon", rem_muon_idx) not in self._gnorm_pack_bufs):
+                        self._gnorm_pack_bufs[("muon", rem_muon_idx)] = ttnn.clone(g_b)
+                    packed_rem_muon.append((bk, g_b, flags))
+                    rem_muon_idx += 1
+                packed_adam = []
+                for adam_idx, bk in enumerate(opt._adam_buckets):
+                    g_b, flags = opt._pack_grads(bk, rem_grads, dis)
+                    if (g_b is not None and tracer is not None and getattr(tracer, "enabled", False)
+                            and ("adam", adam_idx) not in self._gnorm_pack_bufs):
+                        self._gnorm_pack_bufs[("adam", adam_idx)] = ttnn.clone(g_b)
+                    packed_adam.append((bk, g_b, flags))
+
+                rem_parts = []
+                rem_meta = []
+                rem_sig_parts = []
+                for group_kind, packed in (("muon", packed_rem_muon), ("adam", packed_adam)):
+                    for idx_b, (bk, g_b, flags) in enumerate(packed):
+                        if g_b is None:
+                            dead.update(bk.names)
+                            rem_sig_parts.append((group_kind, idx_b, False))
+                            continue
+                        rem_parts.append(_sum_sq_last2_exact_f32(g_b))
+                        rem_meta.append((group_kind, bk, flags))
+                        rem_sig_parts.append((group_kind, idx_b, True))
+
+                rem_vals = None
+                if rem_parts:
+                    if len(rem_parts) == 1:
+                        rem_joined = rem_parts[0]
+                    else:
+                        rem_joined = _concat_dim0_exact_f32(rem_parts)
+                        for p in rem_parts:
+                            ttnn.deallocate(p)
+                    rem_sig = tuple(rem_sig_parts)
+                    if (tracer is not None and getattr(tracer, "enabled", False)
+                            and rem_sig not in self._gnorm_rem_bufs):
+                        self._gnorm_rem_bufs[rem_sig] = ttnn.clone(rem_joined)
+                    rem_vals = read_rep0(rem_joined, self.device).float().numpy().reshape(-1)
+                    ttnn.deallocate(rem_joined)
+
+        rm = self.mshape[0]
+        sh_sq = 0.0
+        slot_off = 0
+        for slot in ordered_slots:
+            for r0 in range(rm):
+                vec = row_vecs[r0]
+                for j in range(slot.k_shard):
+                    idx = r0 * slot.k_shard + j
+                    if idx >= slot.k:
+                        continue
+                    nm = slot.names[idx]
+                    if nm in dis or (dev_grads.get(nm) is None and (host_ring is None or host_ring.world <= 1 or skip_reduce_for_broken_arm)):
+                        dead.add(nm)
+                    else:
+                        p_sq = float(vec[slot_off + j])
+                        if p_sq == 0.0:
+                            dead.add(nm)
+                        sh_sq += p_sq
+            slot_off += slot.k_shard
+
+        rem_muon_sq = 0.0
+        adam_sq = 0.0
+        if rem_vals is not None:
+            off = 0
+            for group_kind, bk, flags in rem_meta:
+                s0 = bk.canon[0]
+                for i, (nm, ok) in enumerate(zip(bk.names, flags)):
+                    sl = rem_vals[off + i * s0:off + (i + 1) * s0]
+                    if not ok:
+                        dead.add(nm)
+                    else:
+                        p_sq = float(np.sum(sl, dtype=np.float64))
+                        if p_sq == 0.0:
+                            dead.add(nm)
+                        if group_kind == "muon":
+                            rem_muon_sq += p_sq
+                        else:
+                            adam_sq += p_sq
+                off += bk.k * s0
+
+        muon_gnorm = math.sqrt(max(sh_sq + rem_muon_sq, 0.0))
+        adam_gnorm = math.sqrt(max(adam_sq, 0.0))
+        clip_muon = opt.clip_coef(muon_gnorm)
+        clip_adam = opt.clip_coef(adam_gnorm)
+        opt.last_grad_norm = adam_gnorm
+        opt.last_grad_norm_muon = muon_gnorm
+        opt.last_dead_grads = frozenset(dead)
+
+        # 3. Phase B + unsharded Muon + AdamW + EMA: single MeshTrace (Trace A) when steady-state.
+        if profile_sync:
+            ttnn.synchronize_device(self.device)
+            opt_phase["gnorm_s"] = round(_time.time() - _t_gn0, 5)
+            _t_ob0 = _time.time()
+        mu = opt.muon
+        one_minus_mu = float(1.0 - mu.momentum)
+        sh_slots = [slot for wg in self.muon_plan.width_groups for slot in wg.buckets]
+
+        traced_body = self._try_traced_opt_body(
+            tracer,
+            sh_slots,
+            grad_shards,
+            dev_grads,
+            packed_rem_muon,
+            packed_adam,
+            dis,
+            clip_muon=clip_muon,
+            lr_muon=lr_muon,
+            clip_adam=clip_adam,
+            lr_now=lr_now,
+            bc1=bc1,
+            bc2=bc2,
+            in_place_masters=in_place_masters,
+        )
+
+        if not traced_body:
+            masks = self.muon_sharder.active_masks_for_step(dev_grads, dis, self.device)
+            u_list = []
+            for slot in sh_slots:
+                shp = slot.shape
+                g_sh = grad_shards[shp]
+                g_eff = ttnn.multiply(g_sh, float(clip_muon)) if clip_muon != 1.0 else g_sh
+                m_prev = self.sh_mom.get(shp)
+                m_pair = masks[shp]
+                if m_prev is None:
+                    buf_new = ttnn.multiply(g_eff, one_minus_mu)
+                    self.sh_mom[shp] = buf_new
+                else:
+                    diff = ttnn.subtract(g_eff, m_prev)
+                    scaled = ttnn.multiply(diff, one_minus_mu)
+                    ttnn.deallocate(diff)
+                    buf_cand = ttnn.add(m_prev, scaled)
+                    ttnn.deallocate(scaled)
+                    if m_pair is None:
+                        buf_new = buf_cand
+                    else:
+                        ma, mi = m_pair
+                        p1 = ttnn.multiply(buf_cand, ma)
+                        p2 = ttnn.multiply(m_prev, mi)
+                        ttnn.deallocate(buf_cand)
+                        buf_new = ttnn.add(p1, p2)
+                        ttnn.deallocate(p1)
+                        ttnn.deallocate(p2)
+                    if in_place_masters:
+                        ttnn.copy(buf_new, m_prev)
+                        ttnn.deallocate(buf_new)
+                        buf_new = m_prev
+                    else:
+                        ttnn.deallocate(m_prev)
+                        self.sh_mom[shp] = buf_new
+
+                if mu.nesterov:
+                    d2 = ttnn.subtract(buf_new, g_eff)
+                    s2 = ttnn.multiply(d2, one_minus_mu)
+                    ttnn.deallocate(d2)
+                    u_b = ttnn.subtract(buf_new, s2)
+                    ttnn.deallocate(s2)
+                else:
+                    u_b = _clone_exact_f32(buf_new)
+
+                if g_eff is not g_sh:
+                    ttnn.deallocate(g_eff)
+                ttnn.deallocate(g_sh)
+
+                u_list.append(u_b)
+
+            def _run_ns_all(us):
+                return [
+                    newton_schulz_device(
+                        u_cur, steps=mu.ns_steps, coeffs=mu.ns_coefficients, eps=mu.eps,
+                        mode=opt.ns_mode,
+                    )
+                    for u_cur in us
+                ]
+
+            if tracer is not None and sh_slots:
+                ns_key = (
+                    "muon_ns",
+                    tuple((s.k_shard, s.m, s.cols) for s in sh_slots),
+                    opt.ns_mode, mu.ns_steps, tuple(mu.ns_coefficients),
+                )
+                o_list = tracer.run_muon_ns_batch(ns_key, u_list, _run_ns_all)
+            else:
+                o_list = _run_ns_all(u_list)
+            for u_cur in u_list:
+                ttnn.deallocate(u_cur)
+
+            for slot, o_b in zip(sh_slots, o_list):
+                shp = slot.shape
+                m_pair = masks[shp]
+                w_prev = self.sh_master[shp]
+                decay_scale = float(1.0 - lr_muon * mu.weight_decay)
+                step_scale = float(-lr_muon * mu.ratio(shp))
+                t2 = ttnn.multiply(o_b, step_scale)
+                ttnn.deallocate(o_b)
+                if decay_scale == 1.0:
+                    w_cand = ttnn.add(w_prev, t2)
+                    ttnn.deallocate(t2)
+                else:
+                    t1 = ttnn.multiply(w_prev, decay_scale)
+                    w_cand = ttnn.add(t1, t2)
+                    ttnn.deallocate(t1)
+                    ttnn.deallocate(t2)
+
+                if m_pair is None:
+                    w_new = w_cand
+                else:
+                    ma, mi = m_pair
+                    p1 = ttnn.multiply(w_cand, ma)
+                    p2 = ttnn.multiply(w_prev, mi)
+                    ttnn.deallocate(w_cand)
+                    w_new = ttnn.add(p1, p2)
+                    ttnn.deallocate(p1)
+                    ttnn.deallocate(p2)
+                    ttnn.deallocate(ma)
+                    ttnn.deallocate(mi)
+                if in_place_masters:
+                    ttnn.copy(w_new, w_prev)
+                    ttnn.deallocate(w_new)
+                    w_new = w_prev
+                else:
+                    ttnn.deallocate(w_prev)
+                    self.sh_master[shp] = w_new
+
+                if opt.ema is not None:
+                    if opt.ema.n_averaged == 0:
+                        e_slot = self.sh_ema.get(shp)
+                        if in_place_masters and e_slot is not None and e_slot.is_allocated():
+                            ttnn.copy(w_new, e_slot)
+                        else:
+                            new_e = _clone_exact_f32(w_new)
+                            _safe_dealloc(e_slot, keep=new_e)
+                            self.sh_ema[shp] = new_e
+                    else:
+                        e_prev = self.sh_ema[shp]
+                        diff = ttnn.subtract(w_new, e_prev)
+                        sc = ttnn.multiply(diff, float(1.0 - opt.ema.decay))
+                        ttnn.deallocate(diff)
+                        e_nxt = ttnn.add(e_prev, sc)
+                        ttnn.deallocate(sc)
+                        if in_place_masters:
+                            ttnn.copy(e_nxt, e_prev)
+                            ttnn.deallocate(e_nxt)
+                        else:
+                            ttnn.deallocate(e_prev)
+                            self.sh_ema[shp] = e_nxt
+
+            # 4. Step remaining unsharded Muon + AdamW buckets identically on every chip.
+            ip_kw = {"in_place_masters": True} if in_place_masters else {}
+            keep_packed = {id(t) for t in self._gnorm_pack_bufs.values()}
+            for bk, g_b, flags in packed_rem_muon:
+                opt._step_muon_bucket(bk, g_b, flags, clip_muon, lr_muon, **ip_kw)
+                if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
+                    ttnn.deallocate(g_b)
+            for bk, g_b, _flags in packed_adam:
+                opt._step_adam_bucket(bk, g_b, dis, clip_adam, lr_now, bc1, bc2, **ip_kw)
+                if g_b is not None and id(g_b) not in keep_packed and g_b.is_allocated():
+                    ttnn.deallocate(g_b)
+            if opt.ema is not None:
+                opt.ema.update(in_place=in_place_masters)
+
+        # 5. Phase C: AG_axis0 -> bit-identical replicated masters for all sharded Muon params.
+        if profile_sync:
+            ttnn.synchronize_device(self.device)
+            _ts1 = _time.time()
+            opt_phase["opt_body_s"] = round(_ts1 - _t_ob0, 5)
+        full_wgs = self._all_gather_width_groups_fast()
+        if profile_sync:
+            ttnn.synchronize_device(self.device)
+            _ag_dt = _time.time() - _ts1
+            sync_s += _ag_dt
+            opt_phase["ag_s"] = round(_ag_dt, 5)
+            _t_au0 = _time.time()
+
+        can_in_place_ag = in_place_masters and all(
+            opt.master.get(nm) is not None for nm in self.muon_plan.sharded_names
+        )
+        ag_done = False
+        if can_in_place_ag and self._can_unpack_width_groups_fast(full_wgs, opt.master):
+            # Direct C++ batched scatter (~11 dispatches total): skips the 786 MB
+            # MeshTrace staging copy (~3.8 ms/step + 786 MB DRAM).
+            self._unpack_width_groups_fast(full_wgs, opt.master)
+            ag_done = True
+        elif can_in_place_ag and tracer is not None and getattr(tracer, "enabled", False):
+            ag_key = (
+                self._state_epoch,
+                tuple(tuple(int(d) for d in f.shape) for f in full_wgs),
+                tuple(self._buf_addr(opt.master[nm]) for nm in sorted(self.muon_plan.sharded_names)),
+            )
+            ag_done = tracer.run_in_place_trace(
+                "ag_unpack",
+                ag_key,
+                full_wgs,
+                lambda staged: self.muon_sharder.unpack_width_groups_in_place(staged, opt.master),
+            )
+        if not ag_done:
+            if can_in_place_ag:
+                self.muon_sharder.unpack_width_groups_in_place(full_wgs, opt.master)
+            else:
+                for wg, full in zip(self.muon_plan.width_groups, full_wgs):
+                    for slot in wg.buckets:
+                        for i, nm in enumerate(slot.names):
+                            r = i // slot.k_shard
+                            j = i % slot.k_shard
+                            off = r * wg.row_block_h + slot.slot_off + j * slot.m
+                            sl = ttnn.slice(full, [0, 0, off, 0], [1, 1, off + slot.m, wg.cols])
+                            new_m = ttnn.reshape(sl, [slot.m, wg.cols])
+                            _safe_dealloc(sl, keep=new_m)
+                            old_m = opt.master.get(nm)
+                            opt.master[nm] = new_m
+                            _safe_dealloc(old_m, keep=new_m)
+        for full in full_wgs:
+            if full.is_allocated():
+                ttnn.deallocate(full)
+
+        if not skip_reduce_for_broken_arm:
+            for nm, g in rem_grads.items():
+                if g is not None and g is not dev_grads.get(nm):
+                    _safe_dealloc(g)
+        if free_grads:
+            for nm, g in dev_grads.items():
+                if g is not None and g.is_allocated() and nm not in skip:
+                    ttnn.deallocate(g)
+
+        out = {
+            "step": opt.steps,
+            "lr": lr_now,
+            "lr_muon": lr_muon,
+            "grad_norm": adam_gnorm,
+            "grad_norm_muon": muon_gnorm,
+            "clip": clip_adam,
+            "clip_adam": clip_adam,
+            "clip_muon": clip_muon,
+            "dead_grads": dead,
+        }
+        if profile_sync:
+            ttnn.synchronize_device(self.device)
+            opt_phase["ag_unpack_s"] = round(_time.time() - _t_au0, 5)
+            out["sync_s"] = round(sync_s, 5)
+            out["opt_phase"] = opt_phase
+        if host_ring is not None and host_ring.world > 1 and not skip_reduce_for_broken_arm:
+            out["xhost_sync_s"] = round(xhost_sync_s, 5)
+            if xhost_phase:
+                out["xhost_phase"] = xhost_phase
+        return out
+
+    def host_master(self) -> Dict[str, "np.ndarray"]:
+        """Return full host fp32 master dict across both unsharded and axis-0 sharded Muon buckets."""
+        out = self.base_opt.host_master()
+        if self.use_zero1_muon and self.muon_sharder is not None and self.sh_master:
+            out.update(self.muon_sharder.gather_host_shards(self.sh_master))
+        return out
+
+    def master_digest(self) -> str:
+        """SHA-256 prefix over sorted fp32 master bytes across all parameters."""
+        import hashlib
+
+        hm = self.host_master()
+        h = hashlib.sha256()
+        for k in sorted(hm):
+            h.update(hm[k].tobytes())
+        return h.hexdigest()[:16]
+
+    def host_ema_shadow(self) -> Dict[str, "np.ndarray"]:
+        """Return full host EMA shadow combining replicated and axis-0 sharded Muon buckets."""
+        out: Dict[str, Any] = {}
+        if self.base_opt.ema is None or self.base_opt.ema.n_averaged == 0:
+            return out
+        out.update(self.base_opt.ema.host_shadow())
+        if self.use_zero1_muon and self.muon_sharder is not None and self.sh_ema:
+            out.update(self.muon_sharder.gather_host_shards(self.sh_ema))
+        return out
+
+    def state_dict(self) -> dict:
+        return self.base_opt.state_dict()
+
+    def load_state_dict(self, d: dict) -> None:
+        self.base_opt.load_state_dict(d)
+
+    def drop_unowned(self) -> None:
+        self.base_opt.drop_unowned()
+
+    def state_families(self) -> Dict[str, Dict[str, "np.ndarray"]]:
+        """Per-parameter host fp32 optimizer and EMA state dicts across replicated and sharded buckets."""
+        import numpy as np
+
+        fams = self.base_opt.state_families()
+        if self.use_zero1_muon and self.muon_sharder is not None and self.muon_plan is not None:
+            mom = dict(fams.get("momentum_buffer", {}))
+            if self.sh_mom:
+                mom.update(self.muon_sharder.gather_host_shards(self.sh_mom))
+            else:
+                for wg in self.muon_plan.width_groups:
+                    for slot in wg.buckets:
+                        for nm in slot.names:
+                            mom[nm] = np.zeros(slot.shape, dtype=np.float32)
+            fams["momentum_buffer"] = mom
+            if self.base_opt.ema is not None and self.base_opt.ema.n_averaged > 0:
+                ema = dict(fams.get("ema_shadow", {}))
+                if self.sh_ema:
+                    ema.update(self.muon_sharder.gather_host_shards(self.sh_ema))
+                else:
+                    ema.update(self.muon_sharder.gather_host_shards(self.sh_master))
+                fams["ema_shadow"] = ema
+        return fams
+
+    def load_host_state(
+        self,
+        masters: Mapping[str, object],
+        families: Mapping[str, Mapping[str, object]] = (),
+    ) -> None:
+        """Reload checkpoint masters, moments, and EMA across replicated and axis-0 sharded buckets."""
+        import numpy as np
+        from .device_optim import _safe_dealloc
+
+        fams = dict(families) if families else {}
+        self._state_epoch += 1
+        self.base_opt.load_host_state(masters, fams)
+        if not (self.use_zero1_muon and self.muon_sharder is not None and self.muon_plan is not None):
+            return
+
+        sh_names = self.muon_plan.sharded_names
+
+        def _replace_shards(
+            dst: Dict[Tuple[int, int], object],
+            src_map: Optional[Mapping[str, object]],
+        ) -> None:
+            new_map = (
+                self.muon_sharder.shard_initial_masters(src_map, self.device)
+                if src_map is not None else {}
+            )
+            for shp, old_t in list(dst.items()):
+                _safe_dealloc(old_t, keep=new_map.get(shp))
+            dst.clear()
+            dst.update(new_map)
+
+        _replace_shards(self.sh_master, masters)
+
+        mom = fams.get("momentum_buffer")
+        if mom and any(nm in mom for nm in sh_names):
+            mom_full = {
+                nm: (mom[nm] if nm in mom else np.zeros(self.base_opt.shapes[nm], dtype=np.float32))
+                for nm in sh_names
+            }
+            _replace_shards(self.sh_mom, mom_full)
+        else:
+            _replace_shards(self.sh_mom, None)
+
+        if self.base_opt.ema is not None:
+            es = fams.get("ema_shadow")
+            if es and any(nm in es for nm in sh_names):
+                ema_full = {nm: (es[nm] if nm in es else masters[nm]) for nm in sh_names}
+                _replace_shards(self.sh_ema, ema_full)
+            else:
+                _replace_shards(self.sh_ema, None)
+        else:
+            _replace_shards(self.sh_ema, None)
+
+        gathered = self.muon_sharder.all_gather_masters(self.sh_master, self.device)
+        for nm, new_m in gathered.items():
+            old_m = self.base_opt.master.get(nm)
+            self.base_opt.master[nm] = new_m
+            _safe_dealloc(old_m, keep=new_m)
+        self._ensure_persistent_state()
+
+    def deallocate(self) -> None:
+        import ttnn
+
+        self.reducer.deallocate_caches()
+        if self.muon_sharder is not None:
+            self.muon_sharder.deallocate_caches()
+        for d in (self.sh_master, self.sh_mom, self.sh_ema):
+            for v in d.values():
+                if v is not None and v.is_allocated():
+                    ttnn.deallocate(v)
+            d.clear()
+        for m_act, m_inact in self._mask_cache.values():
+            for m in (m_act, m_inact):
+                if m is not None and m.is_allocated():
+                    ttnn.deallocate(m)
+        self._mask_cache.clear()
+        if self._gnorm_sh_buf is not None and self._gnorm_sh_buf.is_allocated():
+            ttnn.deallocate(self._gnorm_sh_buf)
+        self._gnorm_sh_buf = None
+        for d in (self._gnorm_rem_bufs, self._gnorm_pack_bufs):
+            for v in d.values():
+                if v is not None and v.is_allocated():
+                    ttnn.deallocate(v)
+            d.clear()
+        for bk in (*getattr(self.base_opt, "_muon_buckets", ()), *getattr(self.base_opt, "_adam_buckets", ())):
+            ema_b = getattr(bk, "ema_b", None)
+            if ema_b is not None and ema_b.is_allocated():
+                ttnn.deallocate(ema_b)
+                bk.ema_b = None

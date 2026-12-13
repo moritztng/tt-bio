@@ -1,4 +1,4 @@
-"""Keep every fp32-accumulating matmul on Wormhole at K block 1.
+"""Keep every fp32-accumulating matmul on Wormhole at K block 1 (or off the fp32 dest).
 
 On Wormhole, a matmul that accumulates more than one K tile in an fp32 dest writes a wrong value when
 the next tile's partial sum nearly cancels the one already in dest: the result comes back as about
@@ -12,6 +12,7 @@ At K block 1 dest holds one K tile at a time and the packer adds the partial sum
 
 * `install()` wraps ttnn.linear, ttnn.matmul and ttnn.experimental.minimal_matmul: a program config
   with in0_block_w > 1 is cloned at 1, an unconfigured 2D-weight call gets a 2D multicast config at 1,
+  an unconfigured batched matmul (PairWeightedAveraging's head contraction) runs with a bf16 dest instead,
   a minimal_matmul config gets K_block_size 1, and packer_l1_acc is switched on (without it the partials
   are reloaded into dest between K blocks, the same add).
 * `descriptor()` does the same for the generic_op launchers that drive the minimal_matmul compute
@@ -85,6 +86,17 @@ def _l1acc(ckc):
     return _L1ACC[key]
 
 
+def _bf16(ckc):
+    """`ckc` with a bf16 dest."""
+    key = (str(ckc.math_fidelity), bool(ckc.math_approx_mode), bool(getattr(ckc, "packer_l1_acc", False)),
+           bool(getattr(ckc, "dst_full_sync_en", False)), "bf16")
+    if key not in _L1ACC:
+        _L1ACC[key] = ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ckc.math_fidelity, math_approx_mode=ckc.math_approx_mode, fp32_dest_acc_en=False,
+            packer_l1_acc=key[2], dst_full_sync_en=key[3])
+    return _L1ACC[key]
+
+
 # Output block caps (tiles) tried in order for an unconfigured call: the largest block keeps ttnn's own
 # operand reuse, a smaller one is the fallback when L1 is already holding something.
 _AUTO_CAPS = (128, 32, 8)
@@ -142,6 +154,11 @@ def _rewrite(op, a, b, kw):
     if "auto" not in GUARDED:
         return []
     kw2.pop("core_grid", None)
+    if any(int(d) != 1 for d in tuple(b.shape)[:-2]):
+        # A batched weight (PairWeightedAveraging's head contraction) has no K block 1 program that is right:
+        # the per-core one with packer_l1_acc was wrong all over on one chip of two (batched_probe r1, 11-29).
+        # A bf16 dest does not have the fault and costs no wall; kw keeps core_grid.
+        return [dict(kw, compute_kernel_config=_bf16(kw["compute_kernel_config"]))]
     out = []
     for cap in _AUTO_CAPS:
         pc = _auto2d(a, b, cap)

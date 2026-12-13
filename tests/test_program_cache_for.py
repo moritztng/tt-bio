@@ -62,7 +62,9 @@ def evicting(monkeypatch):
     monkeypatch.setattr(T, "_PROGRAM_CACHE_SHAPES", [None])
     monkeypatch.setattr(T, "dram_free", lambda: 0)
     monkeypatch.setattr(T, "_TRIMULS", T.weakref.WeakSet())
+    monkeypatch.setattr(T, "_KVW_MODULES", T.weakref.WeakSet())
     monkeypatch.setattr(T, "_ZERO_MASKS", {})
+    monkeypatch.setattr(T, "_ZERO_MASKS_SETTLED", {})
     monkeypatch.setattr(T, "DRAM_REFUSALS", [0])
 
 
@@ -120,6 +122,10 @@ class WidthVariants:
     def drop_width_variants(self):
         self.gp.clear()
 
+    def settle_width_variants(self):
+        self.settled = set(self.gp)
+        return len(self.gp)
+
 
 def test_a_refusal_drops_per_width_weight_copies_even_with_no_programs(evicting):
     # Program eviction alone left these, and JapanFold's ESMFold2 retries were refused beside them.
@@ -153,3 +159,169 @@ def test_a_fold_after_a_refused_fold_starts_on_an_evicted_heap(evicting):
     dev.programs = 1546
     T.program_cache_for(a, dev)                      # and the one after a clean fold is warm again
     assert dev.programs == 1546
+
+
+def test_a_fold_starts_with_the_last_folds_lazy_weight_copies_settled(evicting, monkeypatch):
+    # Boltz-2 at 1920 on Wormhole: 516 copies built mid-trunk sat between the activations of every
+    # later fold, and the second fold in a process was refused (state/spd-b2ceil.md).
+    dev, tm = CachingDevice(programs=0), WidthVariants()
+    T._TRIMULS.add(tm)
+    T.program_cache_for(None, dev)
+    assert tm.settled == {(64, 1), (32, 2)}
+    tm.settled = None
+    monkeypatch.setattr(T, "_trace_region_size", 1 << 20)   # a trace has the old addresses baked in
+    T.program_cache_for(None, dev)
+    assert tm.settled is None
+
+
+def test_resettled_keeps_the_container_shape():
+    assert T._resettled([("a", None), ["b"]]) == [("a", None), ["b"]]
+
+
+def test_lazy_weights_settle_once_and_again_after_a_rebuild(evicting, monkeypatch):
+    # Protenix-v2 at 2048 on Wormhole: by-key weight uploads made mid-fold stayed between the next
+    # fold's activations (state/spd-b2ceil.md). A settled copy is left alone; a replaced one moves.
+    moved = []
+    monkeypatch.setattr(T, "_resettled", lambda v: moved.append(v) or ("low", v))
+    w = T.LazyWeights()
+    w["a"], w["b"] = "A", "B"
+    T.program_cache_for(None, CachingDevice(programs=0))
+    assert moved == ["A", "B"] and w == {"a": ("low", "A"), "b": ("low", "B")}
+    T.program_cache_for(None, CachingDevice(programs=0))
+    assert moved == ["A", "B"]
+    w["a"] = "A2"
+    assert T.settle_shape_keyed() == 1 and moved[-1] == "A2"
+    del w
+    T.settle_shape_keyed()
+    assert not T._LAZY_WEIGHTS
+
+
+def test_resettled_invokes_settle_weights_hook(evicting, monkeypatch):
+    # Lazily constructed AdaLN modules in AtomAttention._adaln_cache settle their 4 weights once.
+    moved = []
+    monkeypatch.setattr(T, "_resettled", lambda v: (v._settle_weights() or v) if hasattr(v, "_settle_weights") else (moved.append(v) or ("low", v)))
+
+    class FakeAdaLN:
+        def __init__(self):
+            self.s_norm_weight = "nw"
+            self.s_scale_weight = "sw"
+            self.s_scale_bias = "sb"
+            self.s_bias_weight = "bw"
+
+        def _settle_weights(self):
+            for name in ("s_norm_weight", "s_scale_weight", "s_scale_bias", "s_bias_weight"):
+                setattr(self, name, T._resettled(getattr(self, name)))
+
+    w = T.LazyWeights()
+    ada = FakeAdaLN()
+    w["pre"] = ada
+    assert T.settle_shape_keyed() == 1
+    assert (ada.s_norm_weight, ada.s_scale_weight, ada.s_scale_bias, ada.s_bias_weight) == (
+        ("low", "nw"), ("low", "sw"), ("low", "sb"), ("low", "bw"),
+    )
+    assert T.settle_shape_keyed() == 0               # settled once, skipped on subsequent folds
+    del w
+
+
+def test_lazy_weights_skips_none_placeholders(evicting, monkeypatch):
+    # Transition._fc pre-populates None placeholders for its b8 modes; settle must ignore None
+    # and settle the tuple once populated.
+    moved = []
+    monkeypatch.setattr(T, "_resettled", lambda v: moved.append(v) or ("low", v))
+    w = T.LazyWeights()
+    w[False] = None
+    assert T.settle_shape_keyed() == 0 and moved == []
+    w[False] = ("fc1", "fc2", "fc3")
+    assert T.settle_shape_keyed() == 1 and w[False] == ("low", ("fc1", "fc2", "fc3"))
+    assert T.settle_shape_keyed() == 0
+    del w
+
+
+def test_zero_masks_settle_once_and_kvw_bias_drops_deallocated_z(evicting, monkeypatch):
+    moved, freed = [], []
+    monkeypatch.setattr(T, "_resettled", lambda v: moved.append(v) or ("low", v))
+    monkeypatch.setattr(T.ttnn, "deallocate", lambda v: freed.append(v))
+    T._ZERO_MASKS[("dev", 256, 256)] = ("dev", "m0")
+
+    class FakeTensor:
+        def __init__(self, tag, alive):
+            self.tag = tag
+            self._alive = alive
+
+        def is_allocated(self):
+            return self._alive
+
+    class FakeAPB:
+        def __init__(self):
+            self._kvw_bias = {1: (FakeTensor("z_dead", False), "x_dead"),
+                              2: (FakeTensor("z_live", True), "x_live")}
+
+    apb = FakeAPB()
+    T._KVW_MODULES.add(apb)
+    assert T.settle_shape_keyed() == 1
+    assert moved == ["m0"] and T._ZERO_MASKS[("dev", 256, 256)] == ("dev", ("low", "m0"))
+    assert freed == ["x_dead"] and 1 not in apb._kvw_bias and 2 in apb._kvw_bias
+    assert T.settle_shape_keyed() == 0
+
+
+def test_confidence_pair_embed_accumulates_in_place_without_mutating_z_base(monkeypatch):
+    import tt_bio.protenix as P
+
+    class FakeTensor:
+        def __init__(self, name, val, dtype="bf16", shape=(1, 4, 4, 8)):
+            self.name = name
+            self.val = val
+            self.dtype = dtype
+            self.shape = shape
+
+    freed, add_inplace_calls = [], []
+
+    class FakeTTNN:
+        TILE_LAYOUT = "tile"
+        float32 = "f32"
+        bfloat16 = "bf16"
+
+        def from_torch(self, x, **kw):
+            return FakeTensor("d", x.clone(), dtype=kw["dtype"], shape=tuple(x.shape))
+
+        def unsqueeze(self, t, dim):
+            return FakeTensor("d3_f", t.val.unsqueeze(dim), dtype=t.dtype, shape=tuple(t.val.unsqueeze(dim).shape))
+
+        def ge(self, a, b):
+            return FakeTensor("ge", (a.val >= b.val).float(), dtype="f32")
+
+        def lt(self, a, b):
+            return FakeTensor("lt", (a.val < b.val).float(), dtype="f32")
+
+        def multiply(self, a, b):
+            return FakeTensor("prod", a.val * b.val, dtype="f32")
+
+        def typecast(self, t, dt):
+            return FakeTensor(t.name + "_tc", t.val.clone(), dtype=dt, shape=t.shape)
+
+        def add_(self, dst, src):
+            add_inplace_calls.append((dst.name, src.name))
+            dst.val = dst.val + src.val
+            return dst
+
+        def add(self, a, b):
+            raise AssertionError("out-of-place add should not be used for matching bf16 shapes")
+
+        def deallocate(self, t):
+            freed.append(t.name)
+
+    monkeypatch.setattr(P, "ttnn", FakeTTNN(), raising=False)
+    ch = object.__new__(P.ConfidenceHead)
+    ch.dev = "dev"
+    ch._dev_lin = lambda x, key: FakeTensor(key, torch.full((1, 4, 4, 8), 2.0 if "onehot" not in key else 3.0))
+    z_base = FakeTensor("z_base", torch.ones(1, 4, 4, 8))
+    rc = {"lb4": FakeTensor("lb4", torch.zeros(1, 1, 1, 2)), "ub4": FakeTensor("ub4", torch.ones(1, 1, 1, 2))}
+    out = ch._pair_embed(z_base, rc, torch.full((1, 4, 4), 0.5))
+    assert torch.equal(z_base.val, torch.ones(1, 4, 4, 8))
+    assert torch.equal(out.val, torch.full((1, 4, 4, 8), 6.0))
+    assert add_inplace_calls == [
+        ("linear_no_bias_d.weight", "z_base"),
+        ("linear_no_bias_d.weight", "linear_no_bias_d_wo_onehot.weight"),
+    ]
+    assert set(freed) == {"ge", "lt", "prod", "d", "prod_tc", "d3_f_tc", "linear_no_bias_d_wo_onehot.weight"}
+

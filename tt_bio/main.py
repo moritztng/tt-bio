@@ -92,8 +92,8 @@ from tt_bio.diffdock.job import RECIPE as _DOCK_RECIPE
 from tt_bio.data import const
 from tt_bio.data.mol import load_molecules
 from tt_bio.data.msa import run_mmseqs2
-from tt_bio.cache import (EMPTY_MSA, cached, paired_msa_dir, publish_file, publish_text, seq_hash,
-                          single_flight)
+from tt_bio.cache import (EMPTY_MSA, cached, msa_cache_dir, paired_msa_dir, publish_file, publish_text,
+                          seq_hash, single_flight)
 from tt_bio.data.parse import parse_a3m, parse_csv, parse_fasta, parse_yaml
 from tt_bio.data.pdb import write_atom_array
 from tt_bio.data.types import Coords, Input, Interface
@@ -152,8 +152,10 @@ _MODEL_RESULTS_PREFIX = {
     "openbind": "openbind_results",
     "opendde": "opendde_results",
     "opendde-abag": "opendde_results",
+    "opendde-v2": "opendde_v2_results",
     "rf3": "rf3_results",
     "af2ig": "af2ig_results",
+    "bioemu2": "bioemu2_results",
 }
 PREDICT_MODELS = tuple(_MODEL_RESULTS_PREFIX)
 
@@ -167,6 +169,16 @@ PREDICT_MODELS = tuple(_MODEL_RESULTS_PREFIX)
 # cannot be applied to preview2 without shifting the input distribution its
 # weights were trained on. Anything that means "either OF3 checkpoint" reads this.
 OF3_FAMILY = ("openfold3", "openbind")
+
+# The OpenDDE engine (tt_bio.opendde): OpenDDE, OpenDDE-AbAg, and OpenDDE v2 (wider variant with a
+# distance-constraint input). Anything that means "rides the OpenDDE worker path" reads this.
+OPENDDE_FAMILY = ("opendde", "opendde-abag", "opendde-v2")
+MODEL_ALIASES = {}
+
+
+def canonical_model(model):
+    """The model id a possibly aliased id names."""
+    return MODEL_ALIASES.get(model, model)
 
 # Protenix: two ByteDance releases, one implementation. protenix-v1 is upstream's v0.5.0
 # base checkpoint (c_z 128, 4 MSA blocks, no template pairformer stack, N_cycle 4);
@@ -184,7 +196,8 @@ def _upstream_search_options(f):
     helps = {"hmmsearch_binary_path": "hmmsearch for template search (default: PATH)",
              "hmmbuild_binary_path": "hmmbuild for template search (default: PATH)",
              "seqres_database_path": "template search database (default: $MOL_ROOT_DIR/search_database/"
-                                     "pdb_seqres_20261001.fasta)",
+                                     "pdb_seqres_20261001.fasta; opendde-v2: pdb_seqres_2022_09_28.fasta, "
+                                     "as upstream)",
              "nhmmer_binary_path": "nhmmer for RNA MSA search (default: PATH)",
              "hmmalign_binary_path": "hmmalign for RNA MSA search (default: PATH)",
              "hmmbuild_rna_binary_path": "RNA hmmbuild (default: --hmmbuild_binary_path)",
@@ -230,6 +243,7 @@ DOCK_MODELS = ("diffdock",)
 # because these fold nothing — no coordinates, no PAE, no confidence — so they do not
 # ride the structure-writing scheduler path predict uses.
 AFFINITY_MODELS = ("nesso1",)
+PERTURB_MODELS = ("cellgemma",)
 
 
 def predict_results_dir_name(model: str, stem: str) -> str:
@@ -238,7 +252,7 @@ def predict_results_dir_name(model: str, stem: str) -> str:
     every consumer (CLI, release gate, parity harness) derives the results-folder
     name from here so a new model gets a correct, model-named folder automatically
     and no generic output path ever hardcodes boltz_."""
-    return f"{_MODEL_RESULTS_PREFIX.get(model, 'results')}_{stem}"
+    return f"{_MODEL_RESULTS_PREFIX.get(canonical_model(model), 'results')}_{stem}"
 
 
 def ensure_rfd3_weights(cache: Path) -> Path:
@@ -1666,7 +1680,7 @@ def _stream_run(client: ControllerClient, run_id: str, total: int, n_workers: in
             # A transient controller error (e.g. a store hiccup on a full shared disk) must
             # not kill an hours-long run. The retry lives in ControllerClient._request now,
             # so every reader has it rather than only this loop.
-            snapshot = client.events(run_id, after)
+            snapshot = client.events(run_id, after, wait=0.5)
             for ev in snapshot.get("events", []):
                 after = max(after, int(ev.get("seq", after)))
                 if ev.get("event") in ("run", "run_done"):
@@ -1737,7 +1751,6 @@ def _stream_run(client: ControllerClient, run_id: str, total: int, n_workers: in
                 all_dead_seen = True
             else:
                 all_dead_seen = False
-            time.sleep(0.5)
     finally:
         display.stop()
         if cap_fh is not None:
@@ -2373,8 +2386,13 @@ def dock(data, ligand, name, out_dir, model, config, loglevel, cache, device_ids
                                     isolate=len(jobs) > 1, download=True)
     except (RuntimeError, ValueError, FileNotFoundError) as e:
         raise click.ClickException(str(e))
+    lost = {d["name"]: d["failed_samples"] for d in summary["docked"] if d["failed_samples"]}
+    for name, n in lost.items():
+        click.echo(f"{name}: {n} sample(s) failed during the rollout and were not written",
+                   err=True)
     click.echo(json.dumps({"docked": [d["name"] for d in summary["docked"]],
                            "failed": [f[0] for f in summary["failed"]],
+                           "failed_samples": lost,
                            "out_dir": summary["out_dir"]}, indent=2))
 
 
@@ -3051,7 +3069,8 @@ _NA_HEADER_TYPES = {"rna": "rna", "rnasequence": "rna", "dna": "dna", "dnasequen
 #: complex one chain short, `constrains:` folded without the covalent bond, both status=ok.
 #: What a MODEL does with a key it cannot honour is a separate question, answered by the one
 #: table in tt_bio/capabilities.py.
-_DOC_KEYS = frozenset({"version", "sequences", "constraints", "properties", "templates", "constraint"})
+_DOC_KEYS = frozenset({"version", "sequences", "constraints", "properties", "templates", "constraint",
+                        "distance_constraint"})
 _ENTRY_KEYS = frozenset({"protein", "rna", "dna", "ligand"})
 _POLYMER_KEYS = frozenset({"id", "sequence", "msa", "modifications", "cyclic", "templates"})
 _LIGAND_KEYS = frozenset({"id", "ccd", "smiles", "file"})
@@ -3622,9 +3641,11 @@ RECYCLING_STEPS = {
     "mol1": 20,
     "opendde": 10,
     "opendde-abag": 10,
+    "opendde-v2": 10,
     "esmfold2": 10,
     "esmfold2-fast": 10,
     "rf3": 10,
+    "bioemu2": 3,
 }
 RECYCLING_STEPS_DEFAULT = 3
 
@@ -3632,7 +3653,7 @@ RECYCLING_STEPS_DEFAULT = 3
 #: off the live progress stream, not asserted: esmfold2 shows "Trunk 0/11" at its default
 #: of 10, openfold3 "Trunk 0/4" at 3, while rf3 and opendde show 10/10 at 10. The help is
 #: built from this, because it used to name openfold3 alone.
-TRUNK_CYCLES_PLUS_ONE = ("boltz2", "esmfold2", "esmfold2-fast", "openfold3", "openbind")
+TRUNK_CYCLES_PLUS_ONE = ("boltz2", "esmfold2", "esmfold2-fast", "openfold3", "openbind", "bioemu2")
 
 
 def _check_recycling_steps(recycling_steps, model):
@@ -3656,10 +3677,46 @@ SAMPLING_STEPS = {"esmfold2": 100, "esmfold2-fast": 100, "rf3": 50}
 SAMPLING_STEPS_DEFAULT = 200
 SAMPLING_STEPS_EXECUTED = {100: 68, 50: 49}
 
-#: Structures per fold when --diffusion_samples is unset. mol1 is 5, `mol pred -e`'s default, so a
-#: plain `tt-bio predict --model mol1` writes the same five ranked samples upstream does.
-DIFFUSION_SAMPLES = {"mol1": 5}
+#: Structures per fold when --diffusion_samples is unset. mol1 and opendde-v2 are 5, their upstream CLIs'
+#: default (`mol pred -e`, `batch_inference.py pred -e`), so a plain `tt-bio predict` writes the same five
+#: ranked samples upstream does.
+DIFFUSION_SAMPLES = {"mol1": 5, "opendde-v2": 5}
 DIFFUSION_SAMPLES_DEFAULT = 1
+
+#: Models whose upstream unpaired MSA search also reads the ColabFold environmental DB, used when
+#: --use_envdb/--no_use_envdb is left unset. Every other model searches without it.
+#: opendde-v2: upstream msa_service_client.py:381 (run_mmseqs2(..., use_env=True, use_pairing=False)).
+MSA_USE_ENV = {"opendde-v2": True}
+
+#: Models whose upstream template search defaults to another PDB seqres snapshot than Mol-1's
+#: pdb_seqres_20261001.fasta, used when --use_template searches and --seqres_database_path is unset.
+#: opendde-v2: upstream runner/template_search.py:110 (pdb_seqres_2022_09_28.fasta under the root dir).
+SEQRES_DEFAULT = {"opendde-v2": "pdb_seqres_2022_09_28.fasta"}
+
+
+def _default_seqres(model, search_tools):
+    """``search_tools`` with --seqres_database_path filled from :data:`SEQRES_DEFAULT` when unset;
+    the file sits where the vendored search looks for its own default ($MOL_ROOT_DIR/search_database)."""
+    if search_tools.get("seqres_database_path") is not None or model not in SEQRES_DEFAULT:
+        return search_tools
+    root = Path(os.environ.get("MOL_ROOT_DIR", str(Path.home()))) / "search_database"
+    return {**search_tools, "seqres_database_path": str(root / SEQRES_DEFAULT[model])}
+
+
+def _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server=False):
+    """--use_envdb as given, else the model's upstream default (:data:`MSA_USE_ENV`). The default
+    only steers a search this run makes (ColabFold API or local DB): with --msa_cache_only, an
+    --msa_endpoint or no source it would just move the cache lookup to ``env/`` and miss the
+    plain cache. A local DB without the environmental DB cannot honour it either, so it searches
+    without it and says so."""
+    if use_envdb is not None:
+        return use_envdb
+    want = MSA_USE_ENV.get(model, False) and bool(use_msa_server or msa_db_path)
+    if want and msa_db_path and not (Path(msa_db_path) / "COLABDB_READY").exists():
+        click.secho(f"Note: {model}'s upstream also searches the ColabFold environmental DB, which {msa_db_path} "
+                    "lacks; its MSAs will be shallower (`tt-bio msa --db all` adds it).", fg="yellow")
+        return False
+    return want
 
 
 def _grouped_defaults(table, default, models):
@@ -3713,18 +3770,18 @@ def _resolve_sampling_steps(sampling_steps, model):
 # single-sequence with an OPTIONAL MSA and esmfold2-fast ships no MSA encoder at all.
 # scripts/release_gate.py reads this so the accuracy gate folds each model the way it is
 # actually used, instead of hand-listing the same set a second time.
-MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3", "openbind", "opendde", "opendde-abag",
-                     "rf3")
+MSA_DEFAULT_MODELS = ("boltz2", "protenix-v1", "protenix-v2", "mol1", "openfold3", "openbind", *OPENDDE_FAMILY,
+                     "rf3", "bioemu2")
 
 # The models whose worker path actually passes --msa_endpoint to its MSA search
-# (grep msa_endpoint in worker.py: _predict_esmfold2_one, _predict_opendde_one,
+# (grep msa_endpoint in worker.py: _predict_esmfold2_one, _fold_opendde,
 # _protenix_inputs, _predict_rf3_one, _predict_openfold3_one). boltz2 resolves
 # MSAs through main.py's own path, which has no endpoint client. The option help
 # is built from this tuple so the two cannot drift: the help used to omit rf3,
 # and passing the flag with --model boltz2 was accepted and then died mid-run
 # with "Missing MSAs", blaming the user for supplying no source.
 MSA_ENDPOINT_MODELS = ("esmfold2", "esmfold2-fast", "protenix-v1", "protenix-v2", "mol1",
-                       "openfold3", "openbind", "opendde", "opendde-abag", "rf3")
+                       "openfold3", "openbind", *OPENDDE_FAMILY, "rf3", "bioemu2")
 
 
 def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
@@ -3817,7 +3874,8 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
 @click.option("--cache", default=lambda: os.environ.get("BOLTZ_CACHE", str(Path("~/.boltz").expanduser())))
 @click.option("--checkpoint", type=click.Path(exists=True, dir_okay=False), default=None,
               help="Weights to fold with instead of the shipped ones (boltz2, openfold3, "
-                   "openbind, protenix-v1/v2, mol1). For openfold3 this can be a checkpoint "
+                   "openbind, protenix-v1/v2, mol1, opendde-v2). opendde-v2 needs it (or "
+                   "$TT_BIO_OPENDDE_V2) until public weights are wired. For openfold3 this can be a checkpoint "
                    "`tt-bio train` wrote.")
 @click.option("--accelerator", type=click.Choice(["gpu", "cpu", "tenstorrent"]), default="tenstorrent")
 @click.option("--recycling_steps", default=None, type=int,
@@ -3883,7 +3941,9 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
               help="Treat --msa_dir as the ONLY MSA source: never search (online or local), and "
                    "fail rather than fold a chain single-sequence when its a3m is not cached. Use "
                    "for reproducible benchmark runs, where an unnoticed search changes MSA depth.")
-@click.option("--use_envdb", is_flag=True, help="Also search ColabFold environmental database (requires envdb)")
+@click.option("--use_envdb/--no_use_envdb", default=None,
+              help="Also search the ColabFold environmental database (offline: requires envdb). "
+                   "Default: as the model's upstream does, on for opendde-v2, off otherwise.")
 @click.option("--single_sequence", is_flag=True,
               help="Fold single-sequence: skip MSA entirely for boltz2/protenix-v1/protenix-v2/openfold3/"
                    "opendde (no local DB, no online server). Explicit opt-out for batch-screening "
@@ -3910,7 +3970,7 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
                    "stream (lossless; collapses per-step host dispatch). boltz2 only. "
                    "Default on for Blackhole, off elsewhere; reserves 0.2 GB of device memory.")
 @click.option("--use_tfg_guidance", is_flag=True,
-              help="opendde and opendde-abag. Guided sampling (OpenDDE 1.2.0): apply the input's "
+              help="opendde, opendde-abag and opendde-v2. Guided sampling (OpenDDE 1.2.0): apply the input's "
                    "`constraint:` block (contact pairs or an epitope) by moving the movable "
                    "chains as a rigid body during diffusion, plus physics restraints on every "
                    "step. See docs/constraint-guidance.md.")
@@ -3961,7 +4021,7 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
 @click.option("--controller", default=None, help="Submit to a running `tt-bio controller` at URL (e.g. http://127.0.0.1:8765) instead of starting a scheduler for this run. Compute comes from its workers.")
 @click.option("--run-id", "run_id", default=None, help="Use this run id on the controller (lets the submitter cancel the run later). Requires --controller.")
 @click.option("--owner", "owner", default=None, help="Opaque fairness key (e.g. a hashed session id) the controller uses to fair-share devices across users. Requires --controller.")
-@click.option("--model", type=click.Choice(list(PREDICT_MODELS)), default="boltz2", show_default=True,
+@click.option("--model", type=click.Choice(list(PREDICT_MODELS) + list(MODEL_ALIASES)), default="boltz2", show_default=True,
               help="Structure model. boltz2: MSA + Pairformer (MSA-dependent; MSA on by default). "
                    "esmfold2: ESMC-6B + 48-block trunk + diffusion (single-sequence; optional MSA). "
                    "esmfold2-fast: lighter 24-block checkpoint (single-sequence, no MSA encoder). "
@@ -3973,6 +4033,8 @@ def _resolve_msa_default(model, use_msa_server, msa_db_path, msa_endpoint,
                    "tuned for protein-ligand co-folding; weights via TT_BIO_OPENBIND. "
                    "opendde / opendde-abag: AF3-family co-folding (Protenix-v2 stack + structural-token expander); "
                    "opendde-abag selects the antibody-antigen checkpoint. "
+                   "opendde-v2: wider OpenDDE (512 single/pair channels, 1.02 B params) for protein, DNA, RNA, "
+                   "ligand and ion complexes, with covalent bonds, modified residues and distance_constraint. "
                    "rf3: RoseTTAFold3 (AF3-family; MSA + template embedder + 48-block Pairformer "
                    "+ atom diffusion), MSA on by default; proteins, nucleic acids and ligands. "
                    "af2ig: AlphaFold2 initial-guess, the binder-design selection filter. It takes a "
@@ -4020,6 +4082,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
         1   every target failed
         2   some targets failed, some folded
     """
+    model = canonical_model(model)
     # Refuse a size this model is MEASURED not to fold, before anything opens a device. Placed
     # ahead of the model branch so both routes are covered by one call: past this point predict
     # forks into the scheduler path and the Boltz-2 path, and guarding each separately is how one
@@ -4040,7 +4103,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 if names & seen:
                     raise ValueError(f"job names {sorted(names & seen)} repeat across the directory's JSON files")
                 seen |= names
-                f = protenix_json.search(f, staged, use_template, use_rna_msa, **search_tools)
+                f = protenix_json.search(f, staged, use_template, use_rna_msa, **_default_seqres(model, search_tools))
                 if use_template:
                     protenix_json.check_template_tools(f)
                 protenix_json.stage(f, staged, seeds=[seed] if seed is not None else None,
@@ -4129,11 +4192,12 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     use_msa_server, msa_db_path = _resolve_msa_default(
         model, use_msa_server, msa_db_path, msa_endpoint, single_sequence, cache,
         controller, msa_server_url, msa_cache_only, msa_dir_opt)
+    use_envdb = _resolve_use_envdb(model, use_envdb, msa_db_path, use_msa_server)
 
     from tt_bio.capabilities import unread_flags
 
-    if model in ("esmfold2", "esmfold2-fast", *PROTENIX_FAMILY, "openfold3", "openbind", "opendde",
-                 "opendde-abag", "rf3", "af2ig"):
+    if model in ("esmfold2", "esmfold2-fast", *PROTENIX_FAMILY, "openfold3", "openbind", *OPENDDE_FAMILY,
+                 "rf3", "af2ig", "bioemu2"):
         # ESMFold2, Protenix, OpenFold3, OpenDDE and RF3 ride the SAME scheduler / worker /
         # progress path as Boltz-2: build a run config, then fan jobs across devices via
         # _local_workers + _dispatch_run (or submit to a running --controller). Only the
@@ -4155,7 +4219,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
                 f"on the card; --model boltz2 is the one model with a CPU/GPU path."
             )
         for n, on in [("--use_potentials", use_potentials),
-                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY))]:
+                      ("--checkpoint", bool(checkpoint) and model not in (*OF3_FAMILY, *PROTENIX_FAMILY, "opendde-v2", "bioemu2"))]:
             if on:
                 click.secho(f"Note: --model {model} does not read {n}; ignoring it", fg="yellow")
         # --max_msa_seqs left at its default means "the depth this model already uses", not
@@ -4208,7 +4272,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
         data = Path(data).expanduser()
         out_dir_path = Path(out_dir).expanduser()
         out = out_dir_path / predict_results_dir_name(model, data.stem)
-        msa_dir = Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa"
+        msa_dir = msa_cache_dir(Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa", use_envdb)
         struct_dir = out / "structures"
         msa_dir.mkdir(parents=True, exist_ok=True)
         struct_dir.mkdir(parents=True, exist_ok=True)
@@ -4321,7 +4385,7 @@ def predict(data, out_dir, cache, checkpoint, accelerator, recycling_steps, samp
     data = Path(data).expanduser()
     out_dir_path = Path(out_dir).expanduser()
     out = out_dir_path / predict_results_dir_name(model, data.stem)
-    msa_dir = Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa"
+    msa_dir = msa_cache_dir(Path(msa_dir_opt).expanduser() if msa_dir_opt else out_dir_path / "msa", use_envdb)
     struct_dir = out / "structures"
     msa_dir.mkdir(parents=True, exist_ok=True)
     struct_dir.mkdir(parents=True, exist_ok=True)
@@ -4948,16 +5012,19 @@ def _affinity_across_cards(ctx, data, yamls: list[Path], out: Path, cards: list[
         argv += [p.opts[0]] if v is True else [p.opts[0], str(v)]
     threads = ctx.params["host_threads"] or max(1, (os.cpu_count() or n) // n)
     parts = [out / f".card{c}" for c in cards]
+    for d in parts:
+        shutil.rmtree(d, ignore_errors=True)
     procs = [subprocess.Popen([_sys.executable, "-m", "tt_bio.main", "affinity", str(data), *argv,
                                "--devices", str(c), "--shard", f"{i}/{n}", "--out_dir", str(d),
                                "--host_threads", str(threads)])
              for i, (c, d) in enumerate(zip(cards, parts))]
     rcs = [p.wait() for p in procs]
-    rows, order = [], {y.stem: i for i, y in enumerate(yamls)}
     for c, d, rc in zip(cards, parts, rcs):
         if not (d / "affinity.csv").exists():
             raise click.ClickException(f"card {c} failed (exit {rc}) before scoring anything; "
                                        f"its files are in {d}")
+    rows, order = [], {y.stem: i for i, y in enumerate(yamls)}
+    for c, d in zip(cards, parts):
         # rc 1 is "some input failed"; those rows carry their error and are merged like any other.
         with (d / "affinity.csv").open() as fh:
             rows += list(csv.DictReader(fh))
@@ -4965,7 +5032,12 @@ def _affinity_across_cards(ctx, data, yamls: list[Path], out: Path, cards: list[
             f.replace(out / f.name)
         if (d / "processed").exists():
             (out / "processed").mkdir(parents=True, exist_ok=True)
-            (d / "processed").replace(out / "processed" / f"card{c}")
+            dst = out / "processed" / f"card{c}"
+            if dst.is_dir() and not dst.is_symlink():
+                shutil.rmtree(dst)
+            elif dst.exists() or dst.is_symlink():
+                dst.unlink()
+            (d / "processed").replace(dst)
         shutil.rmtree(d, ignore_errors=True)
     _write_affinity_csv(out, sorted(rows, key=lambda r: order.get(r["id"], len(order))))
 
@@ -5144,11 +5216,60 @@ def _rfd4_sampling(partial_fraction, partial_t_backbone, partial_t_latent, coupl
     return args if any(v not in (None, False) for v in args.values()) else {}
 
 
+def _load_rfd4_cond_values(spec: str | None) -> dict | None:
+    if not spec:
+        return None
+    import json as _json
+    import numpy as _np
+
+    s = spec.strip()
+    if s.startswith("{"):
+        val = _json.loads(s)
+        if not isinstance(val, dict):
+            raise click.UsageError("--cond-values JSON must be an object mapping channel/feature names to values")
+        return val
+    path = Path(s).expanduser()
+    if not path.is_file():
+        raise click.UsageError(f"--cond-values file not found: {path}")
+    if path.suffix == ".npz":
+        with _np.load(path, allow_pickle=False) as z:
+            return {k: z[k] for k in z.files}
+    if path.suffix == ".json":
+        val = _json.loads(path.read_text())
+        if not isinstance(val, dict):
+            raise click.UsageError(f"--cond-values JSON file {path} must contain an object")
+        return val
+    raise click.UsageError(f"--cond-values expects inline JSON or a .npz/.json file, got {path.name}")
+
+
+def _load_rfd4_cfg_weights(spec: str | None) -> dict[str, float] | None:
+    if not spec:
+        return None
+    import json as _json
+
+    s = spec.strip()
+    if s.startswith("{"):
+        val = _json.loads(s)
+    else:
+        path = Path(s).expanduser()
+        if not path.is_file():
+            raise click.UsageError(f"--cfg-weights file not found: {path}")
+        val = _json.loads(path.read_text())
+    if not isinstance(val, dict):
+        raise click.UsageError("--cfg-weights must be a JSON object mapping channel names to numeric weights")
+    return {str(k): float(v) for k, v in val.items()}
+
+
 def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nsteps, seed,
                   spec_subset, annotated_cif: bool, validate: bool, fast: bool = False,
                   controller: str | None = None, run_id: str | None = None, owner: str | None = None,
                   sampling: dict | None = None, tsr_k: float | None = None,
-                  save_trajectory_every: int = 0, shards: int | None = None) -> None:
+                  save_trajectory_every: int = 0, shards: int | None = None,
+                  chips: int | None = None,
+                  checkpoint: str | None = None, cond_spec: str | None = None,
+                  cond_values: str | None = None, no_ema: bool = False,
+                  guidance_w: float = 1.0, cfg_weights: str | None = None,
+                  ablate_channels: str | None = None) -> None:
     """`tt-bio design --model rfd4`: a design spec to annotated-CIF designs.
 
     The host path is RFD4's own (tt_bio/_vendor/rfd4_prep): the spec is built into an
@@ -5180,12 +5301,22 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
         from tt_bio.rfd4.fleet import design_via_controller
 
         try:
+            parsed_cond_values = _load_rfd4_cond_values(cond_values)
+            parsed_cfg_weights = _load_rfd4_cfg_weights(cfg_weights)
+            parsed_ablate = (
+                [s.strip() for s in ablate_channels.split(",") if s.strip()]
+                if ablate_channels else None
+            )
             design_via_controller(inputs, out_dir,
                                   controller_url=controller, num_designs=num_designs,
-                                  shards=shards,
+                                  shards=shards, chips=chips,
                                   backend=backend,
                                   recipe=recipe, nsteps=nsteps, seed=seed, only=only,
                                   validate=validate, annotated_cif=annotated_cif, fast=fast,
+                                  checkpoint=checkpoint, use_ema=not no_ema,
+                                  conditioning=cond_spec, cond_values=parsed_cond_values,
+                                  guidance_w=guidance_w, cfg_weights=parsed_cfg_weights,
+                                  ablate_channels=parsed_ablate,
                                   run_id=run_id, owner=owner)
         except NotImplementedError as e:
             raise click.ClickException(str(e))
@@ -5197,15 +5328,37 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
     set_fast_mode(fast)   # the trunk picks its lever set (rfd4.trunk.FAST_LEVERS) when it is built
     click.echo(f"Designing {Path(inputs).name} × {num_designs} design(s) → {out_dir} (seed {seed})")
     try:
+        parsed_cond_values = _load_rfd4_cond_values(cond_values)
+        parsed_cfg_weights = _load_rfd4_cfg_weights(cfg_weights)
+        parsed_ablate = (
+            [s.strip() for s in ablate_channels.split(",") if s.strip()]
+            if ablate_channels else None
+        )
+        extra_ckpt = {}
+        if checkpoint is not None:
+            extra_ckpt["checkpoint"] = checkpoint
+            if no_ema:
+                extra_ckpt["use_ema"] = False
+        if cond_spec is not None:
+            extra_ckpt["conditioning"] = cond_spec
+        if parsed_cond_values is not None:
+            extra_ckpt["cond_values"] = parsed_cond_values
+        if guidance_w != 1.0:
+            extra_ckpt["guidance_w"] = guidance_w
+        if parsed_cfg_weights is not None:
+            extra_ckpt["cfg_weights"] = parsed_cfg_weights
+        if parsed_ablate:
+            extra_ckpt["ablate_channels"] = parsed_ablate
         written = rfd4.design(inputs, out_dir, num_designs=num_designs, backend=backend,
                               recipe=recipe, adapter=lora, tsr_k=tsr_k, nsteps=nsteps, seed=seed,
                               only=only, validate=validate, annotated_cif=annotated_cif,
                               sampling=sampling,
                               save_trajectory_every=save_trajectory_every,
+                              **extra_ckpt,
                               on_design=lambda example_id, tokens, cif: click.echo(
                                   f"  {example_id}: {tokens} tokens <- {cif}"),
                               on_write=lambda path: click.echo(f"    -> {path}"))
-    except NotImplementedError as e:
+    except (NotImplementedError, FileExistsError) as e:
         raise click.ClickException(str(e))
     except (ValueError, KeyError, FileNotFoundError) as e:
         raise click.ClickException(f"{type(e).__name__}: {e}")
@@ -5244,10 +5397,11 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
                    "'0,1,2,3' (data-parallel, the same pattern `tt-bio predict` uses). "
                    "Default: every card on this machine, never more cards than designs.")
 # ---- rfd3-scoped options ----
-@click.option("--checkpoint", "checkpoint", default=None, metavar="DIR",
-              help="rfd3 only. Directory of extracted RFD3 device weights. Default: "
-                   "auto-download the checkpoint and extract it into --cache on first "
-                   "run (~2.5 GiB download).")
+@click.option("--checkpoint", "checkpoint", default=None, metavar="PATH",
+              help="rfd3 and rfd4. For rfd3: directory of extracted RFD3 device weights. "
+                   "For rfd4: trained checkpoint (.safetensors or Checkpointer directory "
+                   "written by `tt-bio train`) overlaid onto the base RFD4 weights with "
+                   "the frozen autoencoder.")
 @click.option("--golden_dir", "golden_dir", default=None, hidden=True)
 @click.option("--num_timesteps", default=4, show_default=True,
               help="rfd3 only. Diffusion denoising timesteps (low for a fast smoke; "
@@ -5332,6 +5486,25 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
               help="rfd4 only. Write every Nth step of each design's trajectory to "
                    "<out_dir>/<design>_trajectory.cif, CA only, one model per saved step. "
                    "0 writes none.")
+@click.option("--cond-spec", "cond_spec", default=None, metavar="MOD:FN",
+              help="rfd4 only. Custom conditioning registry factory 'module:callable' "
+                   "(e.g. tt_bio.train.conditioning:developability_channels) matching a "
+                   "conditioned training --checkpoint.")
+@click.option("--cond-values", "cond_values", default=None, metavar="PATH_OR_JSON",
+              help="rfd4 only. Custom conditioning values as a .npz/.json file or inline "
+                   "JSON object mapping channel/feature names to values.")
+@click.option("--no-ema", "no_ema", is_flag=True,
+              help="rfd4 only. Load raw master weights instead of EMA weights from a "
+                   "training --checkpoint.")
+@click.option("--guidance-w", "guidance_w", default=1.0, type=float, show_default=True,
+              help="rfd4 only. Classifier-free guidance scale for conditioned post-trained "
+                   "checkpoints (--checkpoint + --cond-spec). 1.0 is off; 0.0 is unconditional.")
+@click.option("--cfg-weights", "cfg_weights", default=None, metavar="JSON_OR_PATH",
+              help="rfd4 only. Per-channel CFG weights as inline JSON or a .json file, "
+                   "e.g. '{\"res_renal_clearance\": 2.0, \"global_energetics\": 1.5}'.")
+@click.option("--ablate-channels", "ablate_channels", default=None, metavar="CH1,CH2",
+              help="rfd4 only. Comma-separated conditioning channel names to turn off (ablate) "
+                   "during inference.")
 @click.option("--host_threads", default=None, type=int,
               help="rfd3 only. Total host CPU threads this process may use, split across its "
                    "cards. Defaults to every core, which is right when this is the only tt-bio "
@@ -5374,23 +5547,28 @@ def _run_rfd4_cli(inputs: Path, out_dir, num_designs, backend, recipe, lora, nst
                    "running locally; compute comes from that cluster's workers. boltzgen: the "
                    "pipeline's own fleet path (merge + filter here). rfd3: one shard per spec, "
                    "each worker runs its shard in-process on its own card and ships CIFs back. "
-                   "rfd4: one job per design (spec entries times --num_designs), each carrying "
-                   "its own prepared input, with a metrics.json collecting what landed.")
+                   "rfd4: the designs of each spec entry are cut into batched jobs, a chip a job, "
+                   "each carrying its own prepared input, with a metrics.json collecting what landed.")
 @click.option("--run-id", "run_id", default=None,
               help="Use this run id on the controller (lets the submitter cancel the run later). "
                    "Requires --controller.")
 @click.option("--owner", default=None,
               help="Opaque fairness key (e.g. a hashed session id) the controller uses to "
                    "fair-share devices across users. Requires --controller.")
+@click.option("--chips", type=click.IntRange(min=1), default=None,
+              help="rfd4, pxdesign with --controller: how many of the controller's chips this run "
+                   "was given. Its designs are split over that many and a chip batches the rest. "
+                   "Default: the workers online.")
 @torch.no_grad()
 def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                checkpoint, golden_dir, num_timesteps, seed, partial_t, fp32_residual,
                spec_subset, from_pdb, batch_size, n_step, backend, recipe, lora, nsteps,
                annotated_cif, no_validate, tsr_k, partial_fraction, partial_t_backbone,
                partial_t_latent, couple_partial_t, inverse_folding, save_trajectory_every,
+               cond_spec, cond_values, no_ema, guidance_w, cfg_weights, ablate_channels,
                host_threads,
                protocol, steps, configs, budget, reuse, fast, diffusion_trace, debug, log,
-               controller, run_id, owner):
+               controller, run_id, owner, chips):
     """Run structure design on Tenstorrent: generate new protein binders, scaffolds,
     or sequences from a specification instead of folding an existing one.
 
@@ -5482,7 +5660,10 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                            ("--partial_t_latent", "partial_t_latent"),
                            ("--couple_partial_t", "couple_partial_t"),
                            ("--inverse_folding", "inverse_folding"),
-                           ("--save_trajectory_every", "save_trajectory_every")):
+                           ("--save_trajectory_every", "save_trajectory_every"),
+                           ("--cond-spec", "cond_spec"), ("--cond-values", "cond_values"),
+                           ("--no-ema", "no_ema"), ("--guidance-w", "guidance_w"),
+                           ("--cfg-weights", "cfg_weights"), ("--ablate-channels", "ablate_channels")):
             if _explicit(name):
                 click.secho(f"Note: --model boltzgen does not use {flag}; ignoring.", fg="yellow")
         argv = ["run", str(inputs)]
@@ -5529,6 +5710,8 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
         if not controller:
             local_only = model == "rfd4" and bool(
                 lora or tsr_k is not None or save_trajectory_every
+                or checkpoint or cond_spec or cond_values
+                or guidance_w != 1.0 or cfg_weights or ablate_channels
                 or _rfd4_sampling(partial_fraction, partial_t_backbone, partial_t_latent,
                                   couple_partial_t, inverse_folding))
             cards = [] if local_only else _local_cards(devices, num_designs or 1)
@@ -5545,7 +5728,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                            ("--config", "configs"), ("--budget", "budget"),
                            ("--reuse", "reuse"), ("--fast", "fast"),
                            ("--diffusion_trace", "diffusion_trace"), ("--debug", "debug"),
-                           ("--log", "log"), ("--checkpoint", "checkpoint"),
+                           ("--log", "log"),
                            ("--golden_dir", "golden_dir"), ("--num_timesteps", "num_timesteps"),
                            ("--partial_t", "partial_t"), ("--fp32_residual", "fp32_residual"),
                            ("--spec", "spec_subset"), ("--from_pdb", "from_pdb"),
@@ -5558,7 +5741,10 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                            ("--partial_t_latent", "partial_t_latent"),
                            ("--couple_partial_t", "couple_partial_t"),
                            ("--inverse_folding", "inverse_folding"),
-                           ("--save_trajectory_every", "save_trajectory_every")):
+                           ("--save_trajectory_every", "save_trajectory_every"),
+                           ("--cond-spec", "cond_spec"), ("--cond-values", "cond_values"),
+                           ("--no-ema", "no_ema"), ("--guidance-w", "guidance_w"),
+                           ("--cfg-weights", "cfg_weights"), ("--ablate-channels", "ablate_channels")):
             if _explicit(name):
                 click.secho(f"Note: --model pxdesign does not use {flag}; ignoring.", fg="yellow")
         if controller:
@@ -5573,7 +5759,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                     Path(inputs), out_dir or "./designs", controller_url=controller,
                     num_designs=num_designs if num_designs is not None else 1,
                     n_step=n_step, seed=seed, run_id=run_id, owner=owner,
-                    shards=len(cards) or None)
+                    shards=len(cards) or None, chips=chips)
             except (ValueError, FileNotFoundError) as e:
                 raise click.ClickException(str(e))
             click.echo(f"Done — {len(rows)} design(s) → {out_dir or './designs'}")
@@ -5591,7 +5777,7 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                            ("--config", "configs"), ("--budget", "budget"),
                            ("--reuse", "reuse"),
                            ("--diffusion_trace", "diffusion_trace"), ("--debug", "debug"),
-                           ("--log", "log"), ("--checkpoint", "checkpoint"),
+                           ("--log", "log"),
                            ("--golden_dir", "golden_dir"), ("--num_timesteps", "num_timesteps"),
                            ("--partial_t", "partial_t"), ("--fp32_residual", "fp32_residual"),
                            ("--from_pdb", "from_pdb"), ("--batch_size", "batch_size"),
@@ -5608,7 +5794,11 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                                               partial_t_latent, couple_partial_t,
                                               inverse_folding),
                       tsr_k=tsr_k, save_trajectory_every=save_trajectory_every,
-                      shards=len(cards) or None)
+                      shards=len(cards) or None, chips=chips,
+                      checkpoint=checkpoint, cond_spec=cond_spec,
+                      cond_values=cond_values, no_ema=no_ema,
+                      guidance_w=guidance_w, cfg_weights=cfg_weights,
+                      ablate_channels=ablate_channels)
         return
 
     # --model rfd3
@@ -5625,7 +5815,10 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
                        ("--partial_t_latent", "partial_t_latent"),
                        ("--couple_partial_t", "couple_partial_t"),
                        ("--inverse_folding", "inverse_folding"),
-                       ("--save_trajectory_every", "save_trajectory_every")):
+                       ("--save_trajectory_every", "save_trajectory_every"),
+                       ("--cond-spec", "cond_spec"), ("--cond-values", "cond_values"),
+                       ("--no-ema", "no_ema"), ("--guidance-w", "guidance_w"),
+                       ("--cfg-weights", "cfg_weights"), ("--ablate-channels", "ablate_channels")):
         if _explicit(name):
             click.secho(f"Note: --model rfd3 does not use {flag}; ignoring.", fg="yellow")
     if golden_dir is not None:
@@ -5713,5 +5906,237 @@ def design_cmd(inputs, model, out_dir, cache, num_designs, devices,
         click.echo(f"  {r.spec_id}#{r.design_idx}: {r.out_path} ({r.n_atoms} atoms)")
 
 
+
+
+def _dispatch_perturb_to_controller(
+    controller_url: str,
+    requests: list,
+    *,
+    model: str,
+    out: Path,
+    temperature: float,
+    max_new_tokens: int,
+    seed: int | None,
+    use_decoder: bool,
+    model_dir: str | None,
+    run_id: str | None,
+    owner: str | None,
+) -> list[dict]:
+    """Dispatch CellGemma perturbation requests to a running `tt-bio controller`."""
+    from dataclasses import asdict
+    from tt_bio.cellgemma.runner import write_perturb_outputs
+
+    out.mkdir(parents=True, exist_ok=True)
+    client, online = connect_controller(controller_url)
+    jobs = []
+    for i, req in enumerate(requests):
+        req_dict = asdict(req)
+        if not req_dict.get("request_id"):
+            req_dict["request_id"] = f"pert_{i:04d}"
+        job_id = f"perturb_{i}"
+        jobs.append({
+            "id": job_id,
+            "name": f"{job_id}.json",
+            "input_b64": base64.b64encode(json.dumps(req_dict).encode("utf-8")).decode("ascii"),
+        })
+    worker_cfg = {
+        "model": model,
+        "temperature": temperature,
+        "max_new_tokens": max_new_tokens,
+        "seed": seed,
+        "use_decoder": use_decoder,
+        "model_dir": model_dir,
+    }
+    results_path = out / "results.json"
+    run_payload = {
+        "data": f"{len(requests)} perturbation(s)",
+        "out_dir": str(out),
+        "result_dir": str(out),
+        "jobs": jobs,
+        "config": worker_cfg,
+        "owner": owner,
+    }
+    if run_id:
+        run_payload["run_id"] = run_id
+    click.echo(f"Dispatching {len(jobs)} perturbation(s) to {online} worker(s) at {controller_url}")
+    _dispatch_to_controller(
+        controller_url, run_payload, total=len(jobs),
+        results_path=results_path, struct_dir=out,
+        model=model, debug=False, log=False,
+    )
+    rows = [r for r in _load_results_resilient(results_path) if r.get("status") == "ok"]
+    if not rows:
+        raise click.ClickException("Every perturbation job failed -- see the errors above.")
+    all_results: list[dict] = []
+    for j in jobs:
+        shard_path = out / f"{j['id']}.json"
+        if shard_path.is_file():
+            all_results.extend(json.loads(shard_path.read_text(encoding="utf-8")))
+            shard_path.unlink(missing_ok=True)
+    write_perturb_outputs(all_results, out)
+    return all_results
+
+
+@cli.command("perturb")
+@click.option("--model", type=click.Choice(PERTURB_MODELS), default="cellgemma", show_default=True,
+              help="Virtual-cell perturbation model.")
+@click.option("--drug-name", default=None, help="Small-molecule drug name.")
+@click.option("--smiles", default=None, help="Small-molecule SMILES string.")
+@click.option("--concentration", default=None, help="Small-molecule concentration with units (e.g. '0.5 uM').")
+@click.option("--gene-knockdown", multiple=True, help="Gene symbol(s) for single or combinatorial CRISPR knockdown.")
+@click.option("--cytokine", multiple=True, help="Cytokine gene symbol(s) for single or combinatorial stimulation.")
+@click.option("--treatment", default=None, help="Clinical / patient tumor treatment text.")
+@click.option("--control-dataset", default=None, help="Bundled control dataset from controls_sample.json (e.g. tahoe, k562).")
+@click.option("--cell-idx", type=int, default=0, show_default=True, help="Control cell index.")
+@click.option("--cell-input", type=click.Path(exists=True), default=None, help="Cell expression file (.json, .csv, or .h5ad).")
+@click.option("--decoder", default=None, help="Pretrained ExpressionDecoder dataset name (one of 13).")
+@click.option("--no-decoder", is_flag=True, default=False, help="Output raw ranked +GENE/-GENE residuals without ExpressionDecoder.")
+@click.option("--batch", "batch_manifest", type=click.Path(exists=True), default=None, help="Batch virtual-screening manifest (.json or .csv).")
+@click.option("--temperature", type=float, default=0.7, show_default=True, help="Sampling temperature (0 for greedy).")
+@click.option("--max-new-tokens", type=int, default=8192, show_default=True, help="Maximum generated tokens.")
+@click.option("--seed", type=int, default=None, help="Random seed for deterministic sampling.")
+@click.option("--batch-size", type=int, default=1, show_default=True, help="Batch size (auto-shrinks on OOM).")
+@click.option("--output-dir", type=click.Path(), default=None, help="Directory to write perturb_results.json and perturb_summary.csv.")
+@click.option("--model-dir", type=click.Path(exists=True), default=None, help="Local google/cellgemma-e4b directory.")
+@click.option("--backend", type=click.Choice(("ttnn", "torch")), default="ttnn", show_default=True, help="Execution backend.")
+@click.option("--controller", default=None,
+              help="Submit to a running `tt-bio controller` at URL instead of opening a local device.")
+@click.option("--run-id", "run_id", default=None,
+              help="Use this run id on the controller (lets the submitter cancel the run later). Requires --controller.")
+@click.option("--owner", "owner", default=None,
+              help="Opaque fairness key the controller uses to fair-share devices across users. Requires --controller.")
+def perturb(
+    model, drug_name, smiles, concentration, gene_knockdown, cytokine, treatment,
+    control_dataset, cell_idx, cell_input, decoder, no_decoder, batch_manifest,
+    temperature, max_new_tokens, seed, batch_size, output_dir, model_dir, backend,
+    controller, run_id, owner,
+):
+    """Predict single-cell transcriptional perturbation responses with CellGemma."""
+    from tt_bio.cellgemma.config import DECODER_NAMES
+    from tt_bio.cellgemma.io import validate_smiles
+    from tt_bio.cellgemma.runner import (
+        PerturbRequest,
+        build_perturbation_text,
+        load_batch_manifest,
+        resolve_model_dir,
+        run_perturb_batch,
+    )
+
+    # Validate CLI arguments BEFORE triggering any Hugging Face download or device init.
+    if temperature < 0:
+        raise click.BadParameter(f"must be >= 0 (got {temperature})", param_hint="--temperature")
+    if max_new_tokens <= 0:
+        raise click.BadParameter(f"must be > 0 (got {max_new_tokens})", param_hint="--max-new-tokens")
+    if batch_size <= 0:
+        raise click.BadParameter(f"must be >= 1 (got {batch_size})", param_hint="--batch-size")
+    if cell_idx < 0:
+        raise click.BadParameter(f"must be >= 0 (got {cell_idx})", param_hint="--cell-idx")
+    if decoder is not None and not no_decoder and decoder.lower().strip() not in DECODER_NAMES:
+        raise click.BadParameter(
+            f"unknown decoder {decoder!r}. Valid decoders: {', '.join(DECODER_NAMES)}",
+            param_hint="--decoder",
+        )
+    if not batch_manifest:
+        if not (drug_name or smiles or concentration or gene_knockdown or cytokine or treatment):
+            raise click.UsageError(
+                "Specify a perturbation via --drug-name/--smiles/--concentration, "
+                "--gene-knockdown, --cytokine, --treatment, or --batch."
+            )
+        if drug_name or smiles or concentration:
+            if not (drug_name and smiles and concentration):
+                raise click.UsageError(
+                    "Small-molecule perturbations require --drug-name, --smiles, and --concentration."
+                )
+            try:
+                validate_smiles(smiles)
+            except ValueError as exc:
+                raise click.BadParameter(str(exc), param_hint="--smiles") from exc
+
+    try:
+        resolved_dir = resolve_model_dir(model_dir)
+        if batch_manifest:
+            requests = load_batch_manifest(
+                batch_manifest,
+                default_control_dataset=control_dataset,
+                default_decoder=None if no_decoder else decoder,
+                model_dir=resolved_dir,
+            )
+        else:
+            ptext = build_perturbation_text(
+                drug_name=drug_name,
+                smiles=smiles,
+                concentration=concentration,
+                gene_knockdown=gene_knockdown or None,
+                cytokine=cytokine or None,
+                treatment=treatment,
+                model_dir=resolved_dir,
+            )
+            requests = [
+                PerturbRequest(
+                    perturbation_text=ptext,
+                    control_dataset=control_dataset,
+                    cell_idx=cell_idx,
+                    cell_input=cell_input,
+                    decoder=None if no_decoder else (decoder or control_dataset),
+                )
+            ]
+
+        def _on_progress(done: int, total: int, rec: dict) -> None:
+            if total > 1:
+                click.echo(
+                    f"[{done}/{total}] {rec['id']}: +{len(rec['upregulated'])} / -{len(rec['downregulated'])} DEGs",
+                    err=True,
+                )
+
+        if controller:
+            if backend != "ttnn":
+                raise click.UsageError("--controller only supports --backend ttnn.")
+            results = _dispatch_perturb_to_controller(
+                controller,
+                requests,
+                model=model,
+                out=Path(output_dir) if output_dir else Path("."),
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+                seed=seed,
+                use_decoder=not no_decoder,
+                model_dir=str(model_dir) if model_dir else None,
+                run_id=run_id,
+                owner=owner,
+            )
+        else:
+            results = run_perturb_batch(
+                requests,
+                model_dir=resolved_dir,
+                backend=backend,
+                temperature=temperature,
+                max_new_tokens=max_new_tokens,
+                seed=seed,
+                batch_size=batch_size,
+                output_dir=output_dir,
+                use_decoder=not no_decoder,
+                progress_cb=_on_progress,
+            )
+    except (ValueError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    for r in results:
+        up = r["upregulated"]
+        down = r["downregulated"]
+        preview_parts = []
+        if up:
+            preview_parts.append("top up: " + ", ".join(up[:3]))
+        if down:
+            preview_parts.append("top down: " + ", ".join(down[:3]))
+        suffix = f" ({'; '.join(preview_parts)})" if preview_parts else ""
+        click.echo(f"{r['id']}: +{len(up)} / -{len(down)} DEGs{suffix}")
+    if output_dir:
+        click.echo(
+            f"Done: {len(results)} perturbation(s) -> {output_dir}/perturb_results.json, "
+            f"{output_dir}/perturb_summary.csv"
+        )
+
+
 if __name__ == "__main__":
+
     cli()

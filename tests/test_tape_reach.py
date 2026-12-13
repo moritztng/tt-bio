@@ -35,6 +35,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent / "tt_bio"
 ALLOWED = {
     "esmfold2_runtime.py", "main.py", "mm_generic.py", "opendde.py", "protenix.py",
     "token_axis.py", "worker.py",
+    # `cellgemma/runner.py` is the CLI/worker entry point for `tt-bio perturb`, not device work
+    # under a tape, and imports ttnn lazily so the module imports without the wheel.
+    "cellgemma/runner.py",
     # `train/` reaches ttnn from outside any forward: `tensors.py` is the host-transfer pair
     # and says in its own docstring that the import is deferred so the module imports without
     # the wheel, and `mesh.py` all-reduces GRADIENTS between chips, after the backward has
@@ -46,6 +49,10 @@ ALLOWED = {
     # `duotraj.free_device_bytes` reads the card's DRAM view before any trajectory starts, to
     # refuse an interleave that will not fit. A memory query, not device work under a tape.
     "duotraj.py",
+    # `account_state.free` only deallocates tensors a holder is dropping between accounts. It
+    # produces nothing a tape could follow, and the serving host imports the module to call
+    # `drop_all` where the wheel may be absent.
+    "account_state.py",
     # The OpenFold3 training forward builds its inputs with the raw `from_torch` and wraps each
     # one in `ag.Tensor` itself, so they enter the tape as constants. A module-scope import
     # would hand it the shim and change what the gradient-parity result was measured on.
@@ -56,7 +63,18 @@ ALLOWED = {
     # brings the leaf gradients home. Through the shim the uploads would be taped twice.
     # `train/folds.py` patches the real `ttnn.from_torch` while the model is built (as `lineage.py`
     # does) and moves gradients only after the tape replay has finished (as `mesh.py` does).
-    "train/bridge.py", "train/folds.py",
+    "train/bridge.py", "train/folds.py", "train/device_optim.py",
+    # `train/rfd4_run.py` is the RFD4 step driver, moved verbatim from perf/r4t_step/trunk_step.py
+    # (D56) and pinned by an A/A on master digests. Its own uploads under a tape are the
+    # trunk's inputs and seeds, which it wraps itself; the network's taped work runs in the
+    # trunk's modules, and the host glue crosses through `train/bridge.py`.
+    "train/rfd4_run.py",
+    # `train/ccl.py` all-reduces gradients on device after the backward has closed (same as
+    # `train/mesh.py`), `train/mesh_dp.py` shards/reads batches and wraps leaves at the
+    # host-mesh boundary (same as `train/bridge.py`), and `train/spmd_rfd4.py` runs the post-
+    # backward SPMD ZeRO-1 Muon optimizer sandwich. All three defer `import ttnn` so CPU
+    # callers and unit tests import them without loading the wheel.
+    "train/ccl.py", "train/mesh_dp.py", "train/spmd_rfd4.py", "train/spmd_trace.py",
     # `af2_structure.Card` uploads its leaves with the raw `from_torch` and tapes its own VJPs
     # (`sqrt`, `reciprocal` on `.value`, then `autograd._tape`), so the shim would tape them
     # twice. It defers the import for the same `pin_card()` reason as `bindcraft2.py`, which
@@ -64,12 +82,16 @@ ALLOWED = {
     "af2_structure.py",
     # RFD4 is inference only and nothing tapes it. The engine defers the import so the package
     # imports without the wheel, and reads only `ttnn.float32` from it. `pair.py` holds the
-    # host-side `PairSplit` that the ttnn-free `network.py` imports beside the card's
-    # `PairOnCard`, so it defers for the same reason.
-    "rfd4/engine.py", "rfd4/pair.py",
-    # DiffDock-L is inference only and nothing tapes it either. `device.py` and `capture.py`
-    # defer the import so `tt-bio dock` and the CPU reference path import without the wheel.
-    "diffdock/device.py", "diffdock/capture.py",
+    # host-side `PairSplit` that `network.py` imports beside the card's `PairOnCard`, and
+    # `network.py` defers the import in `_card_heads` / `release` for the same reason.
+    "rfd4/engine.py", "rfd4/pair.py", "rfd4/network.py",
+    # DiffDock-L is inference only and nothing tapes it either. `device.py`, `capture.py` and
+    # `edge_tile.py` (whose plan the CPU tests build) defer the import so `tt-bio dock` and the
+    # CPU reference path import without the wheel. `device_loop.py` is the resident rollout:
+    # its host halves (crop, column concat, pose update) are graded by card-free tests that
+    # import the module with no wheel installed.
+    "diffdock/device.py", "diffdock/capture.py", "diffdock/edge_tile.py",
+    "diffdock/device_loop.py",
     # A kernel-source patcher, not a model path.
     "kernels/trimul_tail/patch_trimul_tail.py",
     # `bindcraft2.py` defers the import because `pin_card()` has to set TT_VISIBLE_DEVICES
@@ -80,6 +102,11 @@ ALLOWED = {
     # `to_torch` to bring results and gradients back, and `synchronize_device`. The taped work
     # itself is `tt_bio/af2.py`'s device Evoformer blocks, which import ttnn at module scope.
     "bindcraft2.py",
+    # Training driver CLI: defers `import ttnn` so CPU-only callers can import `DEVICE_PARAM_KEYS`
+    # without loading ttnn; all taped device work lives in `tt_bio/rfd4/autoencoder.py` (module scope).
+    "train/rfd4_ae_run.py",
+    # Fused optimizer kernels run outside any autograd tape; defers `import ttnn` so CPU tests import cleanly.
+    "rfd4/opt_fused.py",
 }
 
 

@@ -1398,6 +1398,26 @@ class NucleicSecondaryStructureStateSeqFeat(Feature):
 ####################################
 
 
+_EXTRA_FEATURE_RESOLVERS: dict[str, list] = {"seq": [], "pair": []}
+
+
+def register_feature_resolver(mode: Literal["seq", "pair"], resolver) -> None:
+    """Register a custom ``(feature_name, **kwargs) -> Feature | None`` resolver."""
+    if mode not in _EXTRA_FEATURE_RESOLVERS:
+        raise ValueError(f"Unknown feature mode {mode!r}; expected 'seq' or 'pair'")
+    if resolver not in _EXTRA_FEATURE_RESOLVERS[mode]:
+        _EXTRA_FEATURE_RESOLVERS[mode].append(resolver)
+
+
+def unregister_feature_resolver(mode: Literal["seq", "pair"], resolver) -> None:
+    """Remove a previously registered custom feature resolver."""
+    if mode in _EXTRA_FEATURE_RESOLVERS:
+        try:
+            _EXTRA_FEATURE_RESOLVERS[mode].remove(resolver)
+        except ValueError:
+            pass
+
+
 class FeatureFactory(torch.nn.Module):
     def __init__(
         self,
@@ -1516,6 +1536,10 @@ class FeatureFactory(torch.nn.Module):
                 return ChiralitySeqFeat(**kwargs)
 
             else:
+                for _resolver in _EXTRA_FEATURE_RESOLVERS["seq"]:
+                    _feat = _resolver(f, **kwargs)
+                    if _feat is not None:
+                        return _feat
                 raise OSError(f"Sequence feature {f} not implemented.")
 
         elif self.mode == "pair":
@@ -1554,6 +1578,10 @@ class FeatureFactory(torch.nn.Module):
                 return CanonicalPolymerOrderingPairFeat(**kwargs)
 
             else:
+                for _resolver in _EXTRA_FEATURE_RESOLVERS["pair"]:
+                    _feat = _resolver(f, **kwargs)
+                    if _feat is not None:
+                        return _feat
                 raise OSError(f"Pair feature {f} not implemented.")
 
         else:

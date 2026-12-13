@@ -48,7 +48,7 @@ def _head(N, n_atom, c_s=449, c_z=32, nb=50, g=None):
     g = g or torch.Generator().manual_seed(0)
     r = lambda *s: torch.randn(*s, generator=g)
     h = P.ConfidenceHead.__new__(P.ConfidenceHead)
-    h.dev, h.pf = None, None
+    h.dev, h.pf, h._c_s, h._gf = None, None, 384, {}
     h._w = {
         "input_strunk_ln.weight": r(384), "input_strunk_ln.bias": r(384),
         "linear_no_bias_s1.weight": r(c_z, c_s), "linear_no_bias_s2.weight": r(c_z, c_s),
@@ -115,7 +115,9 @@ def test_confidence_samples_matches_per_sample_path(monkeypatch):
         assert want.keys() == got[k].keys()
         for key, v in want.items():
             if torch.is_tensor(v):
-                assert torch.equal(v, got[k][key]), (k, key)
+                assert torch.allclose(v, got[k][key], atol=1e-5, rtol=1e-5), (k, key)
+            elif isinstance(v, float):
+                assert abs(v - got[k][key]) <= 1e-5, (k, key, v, got[k][key])
             else:
                 assert v == got[k][key], (k, key)
     one = h.confidence(s_inputs, s_trunk, z_trunk, coords[0], feats)

@@ -68,17 +68,21 @@ def postprocess(src, dst):
 
 def cache(work, arm, arm_dir):
     """An arm's grading cache. Postprocessed CIFs and OST outputs are reused by file name, so an arm dir that names its
-    engine (ENGINE_SHA) gets its own cache: tt_bh at 7374eb5a6 would otherwise read 90cef828f's cached scores."""
-    sha = Path(arm_dir) / "ENGINE_SHA"
-    return work / (f"{arm}@{sha.read_text().strip()}" if sha.exists() else arm)
+    engine gets its own cache: tt_bh at 7374eb5a6 would otherwise read 90cef828f's cached scores. The engine is ENGINE_SHA
+    if the arm dir has one, else the code_sha the TT runner writes (an arm re-run on a fix commit keeps its arm name)."""
+    for name in ("ENGINE_SHA", "code_sha"):
+        sha = Path(arm_dir) / name
+        if sha.exists() and sha.read_text().strip():
+            return work / f"{arm}@{sha.read_text().split()[0][:9]}"
+    return work / arm
 
 
 def predictions(arm_dir, case, work):
     """[(seed, sample, ranking_score, postprocessed cif, summary dict)] for one case of one arm."""
     name = safe(case); out = []
-    # upstream writes <dump>/<case>/seed_*; tt-bio predict writes <out>/mol1_results_<input stem>/<case>/seed_*
+    # upstream writes <dump>/<case>/seed_*; tt-bio predict writes <out>/<model>_results_<input stem>/<case>/seed_*
     hits = [*(arm_dir / name).glob("seed_*/predictions/*_sample_*.cif"),
-            *arm_dir.glob(f"mol1_results_*/{name}/seed_*/predictions/*_sample_*.cif")]  # a multi-job JSON names one dir
+            *arm_dir.glob(f"*_results_*/{name}/seed_*/predictions/*_sample_*.cif")]  # a multi-job JSON names one dir
     for cif in sorted(hits):
         seed = int(cif.parts[-3].split("_")[1]); k = int(re.search(r"_sample_(\d+)\.cif$", cif.name).group(1))
         summ = json.loads(cif.with_name(f"{name}_summary_confidence_sample_{k}.json").read_text())
@@ -86,7 +90,8 @@ def predictions(arm_dir, case, work):
         if not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
             postprocess(cif, dst)
-        out.append((seed, k, float(summ.get("ranking_score", 0)), dst, summ))
+        # upstream's dumper ranks by final_score when the summary has one (OpenDDE constraint runs), else ranking_score
+        out.append((seed, k, float(summ.get("final_score", summ.get("ranking_score", 0))), dst, summ))
     return out
 
 

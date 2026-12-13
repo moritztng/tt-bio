@@ -173,6 +173,11 @@ def job_to_doc(job: dict) -> Job:
     cons += [{k: v} for k, v in (parse(job.get("constraints")) or {}).items()]
     if cons:
         out.doc["constraints"] = cons
+    # job-level blocks addressed by upstream's own entity/copy/position, which the staged YAML keeps one-to-one
+    # (one `sequences` entry per upstream entity, its copies as the `id` list)
+    for key in ("constraint", "distance_constraint"):
+        if key in job:
+            out.doc[key] = job[key]
     return out
 
 
@@ -282,8 +287,9 @@ SEARCH_TOOLS = ("hmmsearch_binary_path", "hmmbuild_binary_path", "seqres_databas
 
 def search(path, dest, use_template: bool = False, use_rna_msa: bool = False, **tools) -> Path:
     """Upstream's template and RNA MSA searches (``mol pred`` preprocess steps 2 and 3, Mol-1's own code under
-    tt_bio/_vendor/mol1). Under ``use_template`` a protein chain without ``templatesPath`` whose MSA directory holds
-    pairing.a3m/non_pairing.a3m gets ``hmmsearch.a3m`` there; under ``use_rna_msa`` an RNA chain without
+    tt_bio/_vendor/mol1, OpenDDE-v2's path handling). Under ``use_template`` a protein chain without ``templatesPath``
+    gets the hmmsearch hits of the MSA files it names, beside them (``hmmsearch.a3m``, or ``hmmsearch-<hash>.a3m``
+    for other file names), and a chain naming no MSA file raises; under ``use_rna_msa`` an RNA chain without
     ``unpairedMsaPath`` is searched with nhmmer into ``dest/<job>/rna_msa/<k>/``. ``tools`` are upstream's
     ``SEARCH_TOOLS`` options (None: PATH and $MOL_ROOT_DIR/search_database, as upstream). Returns ``path`` when
     nothing changed, else ``dest/<stem>-final-updated.json``."""

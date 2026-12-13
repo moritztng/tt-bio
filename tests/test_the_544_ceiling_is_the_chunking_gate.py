@@ -34,7 +34,7 @@ from tt_bio.token_axis import TOKEN_BUCKET, bucketed_width
 
 GIB = 2 ** 30
 WH_GRID = (8, 9)          # the Galaxy chip this task's wall was measured on
-WH_DRAM = 12 * GIB        # 12 banks x ~1 GiB
+WH_DRAM = 12 * (GIB - 32)   # what a Galaxy chip's allocator reports: 12 banks, 32 B under a GiB each
 BH_DRAM = 32 * GIB        # p150a
 
 # Structural tokens per rung, MEASURED host-only with the real feature builder on 2026-09-08
@@ -74,8 +74,9 @@ def _pair_axis(residues):
     return bucketed_width(TOKENS[residues], TOKEN_BUCKET)
 
 
-def test_the_gate_resolves_to_1088_tokens_on_a_12_gib_wormhole(restore_globals):
-    assert _gate(WH_DRAM) == 1088
+def test_the_gate_resolves_to_the_measured_unchunked_size_on_a_12_gib_wormhole(restore_globals):
+    assert _gate(WH_DRAM) == T._UNCHUNKED_MEASURED[0] == 1536      # measured there, so not scaled
+    assert _gate(WH_DRAM // 2) == 1056                              # half the DRAM: 1536 / sqrt(2), snapped down
     assert _gate(BH_DRAM) == 1536      # and to the Blackhole baseline on a 32 GiB part
 
 
@@ -93,15 +94,16 @@ def test_the_old_544_boundary_straddled_the_gate(restore_globals):
     What still matters is the gate value, because anything that moves it moves which sizes take the
     chunked path.
     """
-    gate = _gate(WH_DRAM)
-    assert _pair_axis(544) == gate == 1088      # the last rung on the whole-tensor path
+    gate = 1088                                 # the gate from 2026-08 until it was re-anchored at 1536 (2026-11-30)
+    assert _pair_axis(544) == gate              # the last rung on the whole-tensor path then
     assert _pair_axis(576) == 1120 > gate       # the first rung over it
+    assert _gate(WH_DRAM) >= 1120               # both sit on the whole-tensor path now
 
 
 def test_no_other_rung_boundary_lands_on_the_gate(restore_globals):
     """The negative control: if several rung gaps contained the gate the coincidence would be
-    worth nothing. Exactly one does, and it is the measured one."""
-    gate = _gate(WH_DRAM)
+    worth nothing. Exactly one does, and it is the measured one. Read at the gate of the time, 1088."""
+    gate = 1088
     rungs = sorted(TOKENS)
     crossings = [(a, b) for a, b in zip(rungs, rungs[1:])
                  if _pair_axis(a) <= gate < _pair_axis(b)]

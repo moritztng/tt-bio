@@ -7,7 +7,7 @@ Release-gate legs keep absolute priority and book through `take`, so the booker 
     book.py add OWNER CARDS SECONDS [--now] [--note TEXT]   book a window, print "START END"
     book.py take OWNER CARDS SECONDS [--note TEXT]          book from now ahead of everything (a release leg)
     book.py rm OWNER                                        drop OWNER's booking
-    book.py next CARD [--except OWNER]                      earliest start of a booking on CARD not yet over
+    book.py next CARD [--except OWNER] [--pull]             earliest start of a booking on CARD not yet over
     book.py active CARD [--except OWNER]                    who holds CARD now (rc 1 if nobody)
     book.py list
 
@@ -38,6 +38,14 @@ windows started under a foreign holder, gave them up and rebooked by hand up to 
 Why: on 10-24 the rfd4-bh-scaling chain read qb2 cards 0-1 as free in such a gap and took them, and two ladder legs of
 gate a06d92c6d FAILed on DeviceInUseError.
 
+`next CARD --pull` is the feed's question before it starts a job: it answers "now" while a later booking on CARD would
+fit from now (every card it names clear for its whole length), so the freed card goes to that booking's owner, who
+re-runs `add` within the minute and lands on it. An owner that has not moved PULL_S after the first such answer does
+not re-run `add`, and its booking stops holding the feed off (windows.tsv.pull remembers who was asked when).
+Why: on 11-28 an 80 min window on qb2 card 3 waited behind a feed job's worst-case end, the job ended early, and the
+feed started the next 90 min job at once; four bookings read 5 h late while the feed back-filled the cards they waited
+for.
+
 `active` prints the owners of the bookings started on CARD; with none, the feed jobs running on it as feed:<job>; with
 neither, held:unbooked if its flock is held or its node open, unless the caller's own booking (--except) covers CARD.
 Why: on 11-05 it printed nothing for qb1 cards 1-3 and qb2 cards 1-2 while feed jobs ran on them, so a caller probing
@@ -46,9 +54,12 @@ for a free card read busy cards as free.
 A blocked card (blocked(): a fleet cardblock ~/.coworker/state/cardblock-<box>-<node> or the feed's ~/spd/locks/chipN.BAD)
 takes no new booking: `add` refuses it (rc 3), `next` prints now, `active` prints blocked:<marker>. Recovery uses the same
 marker (scripts/chip_recover.py in the coworker repo: a dirty chip, its draining p300 sibling, a fenced slot), so a chip
-comes back to every booker at the moment its block is renamed. `take` (a release leg already holding the card flock) only
-warns. Why: on 11-15 a fold booked qb2 chip 3 through `add` while cardblock-qb2-3 (fault since 11-12) stood, and
-hung 30 min; the block was visible only to fleet.sh.
+comes back to every booker at the moment its block is renamed. A cardblock line `allow: PREFIX` scopes the block:
+an owner whose name starts with PREFIX (`add OWNER`, `--except OWNER`) books the card as if unblocked, everyone else stays
+off. Why: on 11-30 qb1's hold was released to one grade campaign in prose only and its lanes could never book.
+`active` still names an allowed owner behind the marker. `take` (a release leg already holding the card flock) only
+warns. Why: on 11-15 a fold booked qb2 chip 3 through `add` while cardblock-qb2-3 (fault since 11-12) stood, and hung
+30 min; the block was visible only to fleet.sh.
 """
 import fcntl
 import glob
@@ -64,6 +75,7 @@ J = os.environ.get("SPD_FEED_JOBS", H + "/spd/feed/jobs")
 NEVER = 9999999999
 LAPSE_S = 1800
 GAP_S = 300
+PULL_S = 180
 LOCKS = os.environ.get("SPD_CARD_LOCKS", H + "/spd_*.lock")
 PROC_LOCKS = os.environ.get("SPD_PROC_LOCKS", "/proc/locks")
 BLOCKS = os.environ.get("SPD_CARDBLOCKS", H + "/.coworker/state")
@@ -122,12 +134,13 @@ def nodes():
         return []
 
 
-def blocked(card):
-    """Why `card` must take no new work (the marker's name), or None. The one availability check of the box."""
+def blocked(card, owner=None):
+    """Why `card` takes no new work from `owner` (the marker's name), or None. The one availability check of the box."""
     ns = nodes()
     node = ns[card] if card < len(ns) else str(card)
     for f in ("%s/cardblock-%s-%s" % (BLOCKS, BOX, node), "%s/chip%d.BAD" % (BAD, card)):
-        if os.path.isfile(f):
+        if os.path.isfile(f) and not (owner and "cardblock" in f and any(
+                owner.startswith(p) for p in re.findall(r"^#?\s*allow:\s*(\S+)", open(f).read(), re.M))):
             return os.path.basename(f)
     return None
 
@@ -220,6 +233,31 @@ def earliest(rows, cards, dur, start):
         start = max(hit)
 
 
+def pull(rows, card, now, x=None, feed_end=feed_end):
+    """True while a booking on `card` that starts later would fit from now (see the module doc)."""
+    try:
+        seen = dict(l.rsplit(" ", 1) for l in open(F + ".pull").read().splitlines())
+    except (OSError, ValueError):
+        seen = {}
+    live = {"%s %d" % (r[2], r[0]) for r in rows}
+    keep, hit = {k: int(v) for k, v in seen.items() if k in live}, False
+    for r in rows:
+        s, e, o, cs, _ = r
+        if card not in cs or o == x or s <= now:
+            continue
+        rest = [q for q in rows if q is not r]
+        if earliest(rest, cs, e - s, max(now, feed_end(cs))) > now:
+            continue
+        k = "%s %d" % (o, s)
+        keep.setdefault(k, now)
+        hit = hit or now - keep[k] < PULL_S
+    if keep != {k: int(v) for k, v in seen.items()}:
+        with open(F + ".pull.tmp", "w") as f:
+            f.writelines("%s %d\n" % kv for kv in keep.items())
+        os.replace(F + ".pull.tmp", F + ".pull")
+    return hit
+
+
 def take(rows, owner, cards, dur, now, note, log=None):
     """`rows` with OWNER booked on `cards` for [now, now + dur) and the queue behind it pushed later, order kept.
 
@@ -250,7 +288,7 @@ def main(a):
         opt = lambda k: a[a.index(k) + 1] if k in a else None
         if a[0] == "add":
             owner, cards, dur = a[1], {int(c) for c in a[2].split(",")}, int(a[3])
-            why = {c: b for c in sorted(cards) if (b := blocked(c))}
+            why = {c: b for c in sorted(cards) if (b := blocked(c, owner))}
             if why:
                 print(" ".join("card %d blocked: %s" % kv for kv in why.items()), file=sys.stderr)
                 return 3
@@ -273,9 +311,11 @@ def main(a):
         elif a[0] in ("next", "active"):
             c, x = int(a[1]), opt("--except")
             if a[0] == "next":
-                print(now if blocked(c) else min([r[0] for r in rows if c in r[3] and r[2] != x], default=NEVER))
+                print(now if blocked(c, x) or "--pull" in a and pull(rows, c, now, x) else
+                      min([r[0] for r in rows if c in r[3] and r[2] != x], default=NEVER))
             else:
-                on = ["blocked:" + blocked(c)] if blocked(c) else holders(rows, c, now, x)
+                b = blocked(c, x)   # a scoped block still names the allowed owners that hold the card
+                on = (["blocked:" + b] if b else []) + [h for h in holders(rows, c, now, x) if not blocked(c, h)]
                 print(" ".join(on))
                 return 0 if on else 1
         elif a[0] == "list":

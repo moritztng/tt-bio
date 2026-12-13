@@ -210,6 +210,7 @@ T.ttnn.from_torch = lambda *a, **k: "t"
 T.ttnn.add = lambda *a, **k: "t"
 T.ttnn.synchronize_device = lambda d: re.match(r"(a+)+$", "a" * 40 + "b")
 T._close_device_locked = lambda d: None
+T._probe_node = lambda: None      # a faked wedge says nothing about this host's real chips
 T._assert_local_dispatch(object(), timeout_s=1)
 print("returned")
 """

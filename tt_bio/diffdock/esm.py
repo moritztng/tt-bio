@@ -28,6 +28,7 @@ from typing import Callable, Iterable
 
 import torch
 
+from tt_bio import account_state
 from tt_bio.diffdock.config import ESM2_DIM, ESM2_MODEL, ESM2_TRUNCATION
 
 #: distinct sequences kept per encoder; a dock needs one receptor, a screen a few.
@@ -95,6 +96,13 @@ def memoize(encode: Callable[[str], torch.Tensor], *, keep: int = CACHED_SEQUENC
 
     cached.cache = store          # the cache-hit test reads this, nothing else does
     return cached
+
+
+@account_state.register
+def drop_embeddings():
+    """Forget every kept receptor sequence and its embedding (`tt_bio.account_state`)."""
+    for enc in _ENCODERS.values():
+        enc.cache.clear()
 
 
 def encoder(*, on_device: bool = True, model_name: str = ESM2_MODEL, cache_dir=None):

@@ -20,9 +20,12 @@ move against the accuracy bar and the seed-to-seed spread.
 | [`OF3_DIFFUSION_TRACE`](#of3_diffusion_trace) | on | OpenFold3, OpenBind-0 | identical |
 | [`TT_BIO_AF2_G_BIAS_IN_MATMUL`](#bindcraft-2-round-kernels) | on; off in a BindCraft 2 round on Wormhole | AF2-IG, BindCraft 2 on Blackhole | within 0.12 A |
 | [`TT_BIO_AF2_OPM_ROWS_IN_K`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round | BindCraft 2 | moves the forward, closer to float64 |
+| [`TT_BIO_AF2_ROW_SDPA`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round, Blackhole only | BindCraft 2 on Blackhole | moves, inside the design-outcome bar |
 | [`TT_BIO_AF2_TRANSITION_WS`](#bindcraft-2-round-kernels) | on | AF2-IG, BindCraft 2 | within 0.03 A for AF2-IG |
+| [`TT_BIO_AF2_TRANSITION_RES`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_AF2_COL_DEPTH2`](#bindcraft-2-round-kernels) | on | AF2-IG, BindCraft 2 | within 0.30 A for AF2-IG; BindCraft 2 design metrics not worse |
 | [`TT_BIO_AF2_T2CM`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
+| [`TT_BIO_COL_MIX`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round, Blackhole only | BindCraft 2 | moves, inside the design-outcome bar |
 | [`TT_BIO_TRIMUL_GIN_BIASED`](#bindcraft-2-round-kernels) | on in a BindCraft 2 round on Blackhole | BindCraft 2 on Blackhole | moves, design metrics not worse |
 | [`TT_BIO_ATOM_AXIS_BUCKET`](#tt_bio_atom_axis_bucket) | on | | identical at 298 residues, not guaranteed at 512 |
 | [`TT_BIO_ATOM_SHIFT_GATHER`](#tt_bio_atom_shift_gather) | on | | identical |
@@ -163,9 +166,12 @@ and pLDDT 0.897 against 0.901. AF2-IG structures are bit-identical with it on.
 | `TT_BIO_PAIR_TRANSPOSE_FUSED` | The pair tensor's i/j swap as one move kernel, forward and backward. |
 | `TT_BIO_PAIR_MM` | Pair-track linears and their input gradients on `minimal_matmul` with a per-shape block table, ReLU fused at pack. |
 | `TT_BIO_PAIR_LINEAR` | On Wormhole, the bias-free pair linears and their input gradients, including the pair-bias projection to the head count, run on a kernel that keeps the whole weight in L1 on every core, so all cores work instead of the 32 of 72 `minimal_matmul` uses at 128 output channels. |
+| `TT_BIO_COL_MIX` | The MSA column attention over a round's two MSA rows runs its 13 elementwise programs between the projections as one kernel, and their gradients as one more (`col_mix` in `TT_BIO_TAPED_KERNELS`). About 2,600 fewer programs a gradient iteration. Blackhole only until it has a Wormhole round. Over 30 PD-L1 trajectories it accepted 9 designs against 8 without it and completed 16 against 16. |
+| `TT_BIO_AF2_ROW_SDPA` | Routes AF2's MSA row attention with pair bias through the fused triangle-attention SDPA and its fused backward (`tri_att_sdpa_hifi`) by folding MSA rows into the head axis. Cuts 1,158 programs per gradient iteration (-0.066 s/it synced, -0.032 s/it derived device at the row-attention sites on Blackhole). Blackhole only until it has a Wormhole round. Over 27 PD-L1 trajectories it accepted 13 designs against 8/30 (TT-REF) and 10/34 (GPU), and completed 17/27 against 16/30. |
 | `TT_BIO_AF2_OPM_ROWS_IN_K` | The outer product mean sums its MSA rows inside one contraction instead of one product per row. Acts only with more than one MSA row, which a BindCraft 2 round has. Both boards. |
 | `TT_BIO_RNE_MASK` | The dropout keep-mask multiply and the residual add after it as one kernel, so the masked update is never written. On by default, not only in the round: only a round draws dropout masks. |
 | `TT_BIO_AF2_TRANSITION_WS` | AF2's pair Transition (LayerNorm, fc1, ReLU, fc2) as one program with both weights in L1, so the normed input and the 4x-wide hidden never reach DRAM. In a round its backward is two programs (`pair_relu` in `TT_BIO_TAPED_KERNELS`). On for every AF2 fold, not only in the round. |
+| `TT_BIO_AF2_TRANSITION_RES` | Folds the residual add after AF2's pair Transition into `pair_relu`, with a matching tape entry for the recorded round. Blackhole only. |
 | `TT_BIO_AF2_COL_DEPTH2` | The MSA column attention over two MSA rows in closed form: with two keys the softmax is a sigmoid of the logit gap, so it runs in the MSA's own layout instead of a transposed one where each 32-row tile holds 2 real rows. On for every AF2 fold, not only in the round. |
 | `TT_BIO_AF2_T2CM` | In the forwards a round does not record, the triangle multiplication's output tail and the residual add after it as one kernel, so the update is never written. Blackhole only. |
 | `TT_BIO_TRIMUL_GIN_BIASED` | In the same forwards, the triangle multiplication's biased input projection, its gate and the channel move as one kernel per channel chunk, so the projection is never written whole. Blackhole only. |
@@ -223,6 +229,14 @@ p300c chip accepted 9 binders where the stock B200 reference accepted 10 of 34 a
 about 0.7 SD, so it rules out a gross regression rather than proving the designs equivalent. Both stay
 off on Wormhole, where they were not graded, and outside the round: with both on, AF2-IG's trunk moves
 ipTM by 0.006 against its 0.005 bar.
+
+`TT_BIO_AF2_TRANSITION_RES` folds the residual add after the pair Transition into `pair_relu` on both
+taped and untaped forwards. On a Blackhole Galaxy chip at AICLK 1350 (interleaved census A/B, 6 legs per
+arm), synced device time on the changed sites drops from 0.240 to 0.200 s/it (per-site min; 0.370 to 0.281
+by median). Against float64, the fused forward reads 0.0018 rel L2 and the backward 0.0078, matching the
+composed path. On designs, 29 PD-L1 trajectories accepted 8 binders (17 completed) against 10 of 34 on B200
+and 8 of 30 on the TT reference, with no metric significantly different and no NaN or collapse. It stays
+off on Wormhole and outside the round, where it was not graded.
 
 ## `BOLTZ2_TOKEN_DIT_SDPA`
 
@@ -748,10 +762,9 @@ there). Blackhole `--fast` also runs the triangle multiplication as T1 + T2 (`tr
 `trimul_t2`, `trimul_t2cm`), graded on the fast bar on 11 complexes x 4 seeds per model: ESMFold2 CA-lDDT
 +0.0006 [-0.0001, +0.0014], ESMFold2-Fast -0.0009 [-0.0021, +0.0000], docking unchanged. It takes 0.26 s off
 ESMFold2 and 0.25 s off ESMFold2-Fast at 512 residues on p150a. Wormhole leaves it off, where it is 2.4 s slower. With
-`trimul_t1w8` (T1's weights held as bfp8, one launch at c_z 256) and `trimul_t1_2g` (T1 serves up to ~1152
-tokens) it takes another 1.04 s off ESMFold2 and 0.76 s off ESMFold2-Fast at 512 residues, graded on the same
+`trimul_t1w8` (T1's weights held as bfp8, one launch at c_z 256) it takes another 1.04 s off ESMFold2 and 0.76 s off ESMFold2-Fast at 512 residues, graded on the same
 fast bar: ESMFold2 CA-lDDT -0.0006 [-0.0032, +0.0025], ESMFold2-Fast -0.0002 [-0.0007, +0.0001], docking unchanged.
-Blackhole normal mode runs the same six trimul levers, graded on the normal bar on 11 complexes x 4 seeds per
+Blackhole normal mode runs the same five trimul levers, graded on the normal bar on 11 complexes x 4 seeds per
 model: ESMFold2 CA-lDDT -0.0009 [-0.0051, +0.0019], ESMFold2-Fast -0.0014 [-0.0033, +0.0002], top-pose deviation
 0.54 A and 0.58 A against 1.85 A and 1.64 A between seeds. At 512 residues on p150a it takes 1.68 s off ESMFold2 and
 0.96 s off ESMFold2-Fast, 2.3 s off ESMFold2-Fast at 1024.
@@ -905,6 +918,17 @@ Each was graded on its own and then all together, and only the combination that 
 `--fast` uses a larger set. `TT_BIO_LEVERS=none` runs the reference numerics; a comma list of names
 picks a set by hand (the names are listed in `tt_bio/tenstorrent.py`).
 
+On Wormhole a matmul that accumulates in an fp32 dest returns a few values per fold low by a power of
+two (0.25, 0.5, sometimes more). It is a hardware fault, Blackhole does not have it, and it affects the
+reference path as well as the normal set: one Protenix-v2 fold at 512 tokens had 105 such values on
+`TT_BIO_LEVERS=none` and 155 on the normal set. `TT_BIO_DEST_GUARD=1` removes them by adding one K tile
+at a time. It is off by default because it costs fold time (Protenix-v2 at 512 tokens: 167 to 179 s on
+the reference path, 79 to 122 s on the normal set, AICLK 1000) and the structures with and without it
+differ by less than two seeds do (1.6 to 1.9 A against 7 to 8 A, CA RMSD of the whole complex).
+Boltz-2 and Protenix-v2 on Wormhole run the MSA module's pair weighted averaging through a kernel
+(`pwa_heads`) whose value projection, gate and output projection add one K tile at a time, so those
+three sums do not need the guard. The head contraction between them is still the stock matmul and still does.
+
 **Accuracy: moves, inside the seed-to-seed spread.** On 11 post-cutoff complexes the same-seed top-pose
 deviation from the reference path has a median of 0.58 A on Wormhole (20 seeds, 220 pairs) and 0.55 A on
 Blackhole (4 seeds, 44 pairs), against a 0.60 A bar and a 0.75 to 0.76 A median between two seeds of the
@@ -957,6 +981,14 @@ The input kernel also writes its two projections in block-fp8 so the
 contraction reads half the bytes (`trimul_t1b8`, RFD4's set only): 26.48 to 25.76 s a 512-token design on the trunk
 (1.028x, 1350 MHz, paired), 1.018x at 384, 256 unchanged; the designed chain moves 2.24 A median against a 38.8 A
 seed-to-seed spread and the binder grade passes.
+On Wormhole, RFD4's normal set also takes block-fp8 projections where the pairing costs the busiest core one work
+item in seven or more (`trimul_t1b8_near`): single designs in the 352 bucket and from 448 tokens up, most batched
+shapes from 224. Four 336-token designs drop from 22.22 to 21.01 s each on one chip at 1000 MHz, a 512-token design
+from 48.2 to 44.8 s, and the binder grade passes at batch 1 and batch 4.
+Also on Wormhole, in both modes, a recycle's pair input is one program instead of the norm, the projection and the
+add (`pair_recycle`): nothing is rounded before the add, so designs move and the binder grade passes at batch 1 and
+batch 4. With the block-fp8 pairing above, four 336-token designs go from 21.5 to 20.0 s each on one chip at
+1000 MHz; under `--fast` the program alone saves 0.3 s a design.
 With several designs a step (`pair_batch`), the triangle multiplication takes the whole sample batch in one call and
 picks its route on the batch's pair rows, so 16 designs of 128 tokens run the route one 512-token design runs, where
 they ran one call per design. At one design a step nothing changes. 128 tokens at width 16 goes from 4.34 to 2.27 s a

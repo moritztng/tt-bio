@@ -221,3 +221,16 @@ def test_lora_and_controller_together_are_refused_with_the_reason(host, tmp_path
                                       "--lora", str(adapter), "--controller", "http://c"])
     assert result.exit_code != 0
     assert "not shipped to fleet workers" in result.output
+
+
+def test_a_design_already_in_the_out_dir_is_refused_before_the_engine_runs(host):
+    """The writer never overwrites, so a re-run into a directory that holds one of this run's designs used to
+    spend the whole design and die at the write. It is refused first, by name."""
+    engine = StubEngine()
+    host.out.mkdir()
+    (host.out / "b_1_generated.cif").write_text("an earlier run's design\n")
+    with pytest.raises(FileExistsError, match="b_1_generated.cif already exists"):
+        rfd4.design(host.spec, host.out, num_designs=2, engine=engine)
+    assert engine.calls == [] and host.written == []
+    assert [p.name for p in rfd4.design(host.spec, host.out, engine=engine)] == ["a_generated.cif",
+                                                                                 "b_generated.cif"]

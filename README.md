@@ -38,7 +38,9 @@ Each runs as `tt-bio <command> --model <name>`:
 | [OpenFold3](https://github.com/aqlaboratory/openfold-3) | AlphaFold3-family folding of protein, RNA and DNA | [`predict`](#structure-prediction) | `openfold3` |
 | OpenBind-0 | OpenFold3 tuned for protein-ligand co-folding | [`predict`](#structure-prediction) | `openbind` |
 | OpenDDE | Antibody-antigen co-folding | [`predict`](#structure-prediction) | `opendde`, `opendde-abag` |
+| [OpenDDE v2](https://github.com/aurekaresearch/OpenDDE) | Wider OpenDDE from Aureka Biotechnologies: complexes of protein, DNA, RNA, ligands and ions, with distance constraints | [`predict`](#structure-prediction) | `opendde-v2` |
 | [RoseTTAFold3](https://github.com/RosettaCommons/foundry) | AlphaFold3-family folding, or refining a start structure | [`predict`](#structure-prediction) | `rf3` |
+| [BioEmu-2](https://github.com/microsoft/bioemu2) | Biomolecular equilibrium conformational ensemble sampling (protein, RNA, DNA, SMILES ligands) | [`predict`](#structure-prediction) | `bioemu2` |
 | AlphaFold2 initial guess | Scores a designed binder complex | [`predict`](#structure-prediction) | `af2ig` |
 | [BoltzGen](https://github.com/HannesStark/boltzgen) | Protein, peptide, nanobody and antibody binder design | [`design`](#design) | `boltzgen` |
 | [RFdiffusion3](https://www.biorxiv.org/content/10.1101/2025.09.18.676967) | All-atom design: binders, motif scaffolding, nucleic-acid binders | [`design`](#design) | `rfd3` |
@@ -76,7 +78,7 @@ On a host without a Tenstorrent card, plain `pip install tt-bio` is enough: the 
 ### From GitHub / source
 Pin to a tagged release, track nightly `main` (may be untested), or work from an editable clone:
 ```bash
-pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@v0.45.2"   # pinned release, see Releases for the latest
+pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@v0.58.1"   # pinned release, see Releases for the latest
 pip install "tt-bio[tenstorrent] @ git+https://github.com/moritztng/tt-bio.git@main"     # nightly
 # or
 git clone https://github.com/moritztng/tt-bio.git
@@ -127,6 +129,10 @@ this. On an older kernel that has the driver but does not default to it, add
 `amd_pstate=active` to the kernel command line. Kernels before 6.3 (RHEL 8, Oracle UEK 6,
 anything 4.18 or 5.4) have no amd-pstate at all.
 
+**A run that ends with `TIMEOUT: device timeout`.** The chip completed nothing for 120 s, so tt-bio stopped
+instead of waiting for ever. Reset the chip (`tt-smi -r <id>`) and run again. A healthy run never comes near the
+limit, whatever its length; `TT_METAL_OPERATION_TIMEOUT_SECONDS` changes it.
+
 Single-host prediction needs no MPI setup of yours. tt-metal ships the OpenMPI it wants, and a
 system OpenMPI on the environment breaks that build instead of replacing it: with `OMPI_MCA_*` or
 `OPAL_PREFIX` set, or a foreign `libmpi` on `LD_LIBRARY_PATH`, `MPI_Init` aborts before the fold
@@ -157,6 +163,7 @@ Every command names its model with `--model`:
 - **`saprot`**: structure-aware protein embeddings, an ESM-2 encoder over a fused amino-acid + Foldseek-3Di vocabulary (446 tokens). Needs a structure for the 3Di structural tokens (`--structure`); runs sequence-only without it. Use for variant-effect / mutation-fitness scoring and function prediction.
 - **`nesso1`** (`tt-bio affinity`): protein-ligand binding affinity without a structure. Predicts a soft distogram and reads the affinity off that, so it is much cheaper than folding and it returns no coordinates. Proteins and ligands only.
 - **`opendde`** / **`opendde-abag`**: antibody-antigen co-folding built on the Protenix-v2 stack plus a structural-token expander; `opendde-abag` selects the antibody-antigen checkpoint. Protein, RNA, DNA and ligand chains, with covalent `bond` constraints, cyclic peptides, modified residues and templates in either form (see [Templates](#templates)). Proteins are MSA-dependent (uses an MSA by default, like Protenix-v2). `opendde-abag` matches the upstream checkpoint on the standard 1AHW antibody-antigen target; both implementations perform poorly on 9DSG. With `--use_tfg_guidance`, a `constraint:` block (known contacts or an epitope) steers the antibody as a rigid body during sampling, as OpenDDE 1.2.0 does; see [Constraint-guided sampling](docs/constraint-guidance.md). Each run also writes upstream's per-sample `seed_<s>/predictions/` files (`summary_confidence`, plus `full_data` with `--write_pae`), so a pipeline built on upstream OpenDDE reads them unchanged.
+- **`opendde-v2`**: [OpenDDE v2](https://github.com/aurekaresearch/OpenDDE) from Aureka Biotechnologies, the OpenDDE network widened to 512 single and pair channels (1.02 B parameters against 0.66 B) with one new input, `distance_constraint`, which adds known distances to the pair representation before the first recycle. It runs on the same engine as `opendde` and takes the same chains, MSAs, templates, covalent bonds, modified residues and `constraint:` block; see [`docs/opendde-v2.md`](docs/opendde-v2.md). Per dollar of hardware, a Wormhole Galaxy predicts 3.4x to 4.5x as many structures as a DGX B200 at 256/512/1024 tokens, on the same recipe (see [benchmarks](https://tt-bio.com/benchmarks/)).
 - **`af2ig`**: AlphaFold2 initial-guess, the filter binder-design pipelines use to tell a real design from a plausible one. It takes a design you already have (a structure carrying the target chain and the binder backbone, plus the binder's sequence), re-predicts the complex starting from those coordinates, and reports pLDDT, pTM, ipTM, pAE and interface pAE. Single-sequence, no diffusion, no seed: the same input gives the same answer. Input format and an example are in [`examples/af2_designed_complex.yaml`](examples/af2_designed_complex.yaml); the file takes `target:` and `binder:` and nothing else, and any other key is refused rather than ignored. Weights are DeepMind's AlphaFold2 monomer pTM parameters; `tt-bio weights --download af2ig` fetches them (4 GB, one file kept).
 - **`rf3`**: folds complexes of proteins, RNA, DNA, and ligands (an AlphaFold3-family model, [RoseTTAFold3](https://github.com/RosettaCommons/foundry) from the Institute for Protein Design); MSA-dependent for proteins (uses an MSA by default). Writes AlphaFold3-style `<name>_summary_confidences.json` (pTM, ipTM, chain-pair PAE/PDE, ranking score) next to each structure. Modified residues and covalent bonds to a ligand or modified residue are supported; cyclic chains, a bond between two standard residues (a disulfide) and pocket constraints are refused. Templates work in either form (see [Templates](#templates)). Weights download from the IPD on first use.
 
@@ -425,8 +432,24 @@ Poses are written in upstream DiffDock's layout (`rank1.sdf`,
 `rank1_confidence-0.42.sdf`, ...) plus a `confidence.json` listing the ranking, so an
 existing pipeline reads them unchanged. Defaults are DiffDock-L's published recipe, and
 the weights are fetched on first use with `tt-bio weights --download diffdock`. On a host
-with a Tenstorrent card the score network runs on the card, otherwise on CPU. See [`docs/docking.md`](docs/docking.md) for the input forms, pocket docking and the
+with a Tenstorrent card both networks run on the card, otherwise on CPU. On the PoseBusters
+set the top pose is within 2 A of the crystal ligand as often as upstream's (24.1 % against
+24.5 % of 424 complexes). See [`docs/docking.md`](docs/docking.md) for the input forms, pocket docking and the
 full flag map.
+
+## Perturbation prediction
+
+`tt-bio perturb` predicts single-cell transcriptional perturbation responses with CellGemma
+(`google/cellgemma-e4b`) for small molecules, CRISPR gene knockdowns, cytokines and clinical
+treatments:
+
+```bash
+tt-bio perturb --drug-name trametinib --smiles "CC1=C2C(=C(N(C1=O)C)NC3=C(C=C(C=C3)I)F)C(=O)N(C(=O)N2C4=CC(=CC=C4)NC(=O)C)C5CC5" --concentration "0.5 uM" --control-dataset tahoe --output-dir out/
+tt-bio perturb --batch screen.csv --control-dataset tahoe --batch-size 4 --output-dir out/
+```
+
+See [`docs/cellgemma.md`](docs/cellgemma.md) for all perturbation inputs, `ExpressionDecoder`
+options and the full CLI flag reference.
 
 ## Design
 
@@ -889,7 +912,7 @@ Model-specific options are labelled below.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--model` | `boltz2` | `boltz2`, `esmfold2`, `esmfold2-fast` (single-sequence ESMFold2; protein / DNA / RNA / ligand complexes), `protenix-v1` / `protenix-v2` (AlphaFold3-family folder; protein / RNA / DNA / ligand complexes; `protenix-v1` is upstream's v0.5.0 base checkpoint at 4 trunk recycles, `protenix-v2` the wider one at 10, on weights you supply), `mol1` (Mol-1, the Protenix stack with a wider pair track; 20 recycles and 5 samples by default), `openfold3` (AlphaFold3-family folder; protein / RNA / DNA polymers, optional templates), `openbind` (OpenBind-0; the OpenFold3 stack on upstream v0.5.0 weights, protein-ligand co-folding), `opendde` / `opendde-abag` (antibody-antigen co-folding on the Protenix-v2 stack plus a structural-token expander; `opendde-abag` selects the antibody-antigen checkpoint; protein-only for now), `rf3` (RoseTTAFold3, AlphaFold3-family folder; protein / RNA / DNA / ligand complexes), or `af2ig` (AlphaFold2 initial guess: scores a designed binder complex from its own coordinates) |
+| `--model` | `boltz2` | `boltz2`, `esmfold2`, `esmfold2-fast` (single-sequence ESMFold2; protein / DNA / RNA / ligand complexes), `protenix-v1` / `protenix-v2` (AlphaFold3-family folder; protein / RNA / DNA / ligand complexes; `protenix-v1` is upstream's v0.5.0 base checkpoint at 4 trunk recycles, `protenix-v2` the wider one at 10, on weights you supply), `mol1` (Mol-1, the Protenix stack with a wider pair track; 20 recycles and 5 samples by default), `openfold3` (AlphaFold3-family folder; protein / RNA / DNA polymers, optional templates), `openbind` (OpenBind-0; the OpenFold3 stack on upstream v0.5.0 weights, protein-ligand co-folding), `opendde` / `opendde-abag` (antibody-antigen co-folding on the Protenix-v2 stack plus a structural-token expander; `opendde-abag` selects the antibody-antigen checkpoint; protein-only for now), `opendde-v2` (wider OpenDDE from Aureka Biotechnologies with `distance_constraint`; protein, DNA, RNA, ligands and ions), `rf3` (RoseTTAFold3, AlphaFold3-family folder; protein / RNA / DNA / ligand complexes), `af2ig` (AlphaFold2 initial guess: scores a designed binder complex from its own coordinates), or `bioemu2` (BioEmu-2, equilibrium conformational ensemble sampling; protein / RNA / DNA / SMILES ligands) |
 | `--out_dir` | `./` | Output directory |
 | `--checkpoint` | shipped weights | Fold with this checkpoint instead (Boltz-2, OpenFold3, OpenBind-0, Protenix-v1/v2, Mol-1). Except for Boltz-2, the shipped one is then not downloaded |
 | `--cache` | `~/.boltz` | Weight cache directory. Whole-repo models (ESMFold2, ESMC, SaProt, OpenDDE) use the Hugging Face cache; `TT_BIO_CACHE` moves both, see [docs/weights.md](docs/weights.md) |
@@ -942,7 +965,7 @@ Model-specific options are labelled below.
 | `--msa_db_path` | auto-detect | Path to local ColabFold database (`~/.boltz/msa_db` if present), e.g. `--msa_db_path /data/colabfold_db` |
 | `--msa_dir` | `<out_dir>/msa` | MSA cache directory. Point it at a shared persistent path to reuse `{seq_hash}.a3m` across runs |
 | `--msa_cache_only` | `False` | Treat `--msa_dir` as the only MSA source: never search, and fail rather than quietly fold a chain single-sequence |
-| `--use_envdb` | `False` | Also search environmental database |
+| `--use_envdb` / `--no_use_envdb` | the model's upstream (off for most) | Also search the ColabFold environmental database. Those MSAs are cached under `<msa_dir>/env`, so they never stand in for a plain search |
 | `--use_msa_server` | auto | Use ColabFold API for MSA (auto-enabled when no local DB is found) |
 | `--single_sequence` | `False` | Fold without an MSA (Boltz-2/Protenix-v1/Protenix-v2/OpenFold3/OpenDDE) |
 | `--msa_server_url` | `https://api.colabfold.com` | MSA server URL |
@@ -1086,7 +1109,7 @@ model tt-bio does not ship, and what it took for the ones it does: [`docs/portin
 
 ## Training
 
-Train OpenFold3 with the same forward the inference path uses:
+Train OpenFold3 or RFD4-Proteina with the same forward the inference path uses:
 
 ```bash
 pip install 'tt-bio[tenstorrent,train]'
@@ -1119,11 +1142,53 @@ tt-bio predict target.yaml --model openfold3 --checkpoint runs/openfold3/weights
 
 Without `--checkpoint`, `predict` folds with the shipped weights exactly as before.
 
+### RFD4-Proteina
+
+```bash
+tt-bio train --model rfd4 --dry-run
+tt-bio train batches/ --model rfd4 --steps 2000
+tt-bio train --model rfd4 --data-loader my_pkg.data:make_loader \
+  --cond-spec tt_bio.conditioning:renal_clearance_channels \
+  --crop 384 --steps 2000 --mesh 8x4 --out runs/rfd4
+tt-bio design binder.json --model rfd4 --checkpoint runs/rfd4 \
+  --cond-spec tt_bio.conditioning:renal_clearance_channels \
+  --cond-values '{"global_energetics": [-0.2, -0.3, 0.05, 0.5]}'
+tt-bio train batches/ --model rfd4-ae --steps 2000
+```
+
+Trains RFD4-Proteina's release flow-matching trunk (`--model rfd4`, 8.2e-6 loss parity, inference
+and design stay bit-identical at 0.000 A when gradients are off) or its 130M all-atom autoencoder
+(`--model rfd4-ae`). Pass either a live PyTorch `DataLoader` (`--data-loader module:factory` or
+`tt_bio.train.train_rfd4(dataloader=...)`, which runs the frozen autoencoder `encode()` on the
+fly and samples noise, timestep, and recycle depth dynamically) or a directory of `.npz` batches.
+
+On Blackhole, `--resident` and `--optimizer muon` are on by default (`--no-resident` or
+`--optimizer adamw` falls back to host state). On a 32-chip Blackhole Galaxy, `--mesh` (`1x4`,
+`2x4`, `4x4`, `8x4`, auto-selected for matching `--chips`) runs 2D Ring CCL SPMD over the Ethernet
+fabric, `--host-ring` extends data-parallel training across 2 to 8 Galaxies over TCP (reducing
+both trunk and custom conditioning gradients), and `--cond-spec` / `tt_bio.conditioning.ConditioningRegistry`
+attaches custom sequence, pair, or global conditioning channels with automatic VJP, EMA, and
+direct loading into `tt-bio design --model rfd4 --checkpoint`. Measured on Blackhole at 1350 MHz
+against NVIDIA DGX B200 under the same protocol:
+
+- **Flow-matching, crop 256** (`k=4`, Poisson(3)): 1.69 s/step on 1 chip (1.58x/$ vs DGX B200,
+  15.83 GB peak DRAM) and 1.75 s/step on a 32-chip Galaxy (`--mesh 8x4`, 18.30 examples/s, 1.53x/$,
+  558/558 bit-identical consensus).
+- **Flow-matching, crop 384** (`--crop 384`, `k=4`, Poisson(3)): 2.40 s/step on 1 chip (2.37x/$ vs
+  DGX B200, 31.30 GB peak DRAM) and 1.99x/$ on a 32-chip Galaxy.
+- **Autoencoder (`--model rfd4-ae`, crop 256)**: 1.45 s/step at batch 32 on 1 chip (22.05
+  examples/s, 2.79x/$ vs DGX B200, 19.55 GB peak DRAM) and 2.34x/$ on a 32-chip Galaxy.
+
+Unhonoured flags and invalid mesh or chip combinations refuse by name before a device opens. See
+[`docs/training.md`](docs/training.md#rfd4-proteina-a-model-whose-step-is-its-own) for the full
+protocol, custom conditioning API, multi-Galaxy launch recipe, and data format.
+
 `--help` lists the next layer: `--steps`, `--chips`, `--global-batch`, `--lr`,
 `--warmup-steps`, `--checkpoint-every`, `--tokens`, `--seed`. `--help-all` adds the expert
-ones: precision (`--exact`), the objective, the recipe, and `--train` with the LoRA shape.
-OpenFold3 trains its own weights only; `--train adapters` is refused for it with what to do
-instead. [`docs/training.md`](docs/training.md#data) has the data layout and the rest.
+ones: precision (`--exact`), RFD4 device placement and mesh (`--resident`/`--no-resident`,
+`--optimizer`, `--mesh`), the objective, the recipe, and `--train` with the LoRA shape.
+OpenFold3 and RFD4 train their own weights only; `--train adapters` is refused for both.
+[`docs/training.md`](docs/training.md#data) has the data layout and the rest.
 
 **For an agent**, everything a run says it also writes, in JapanFold's vocabulary:
 
@@ -1156,12 +1221,13 @@ and the hook becomes public. More chips is `mesh=train.Mesh({"dp": [1, 2]})` one
 and adapters instead of weights is `train="adapters"`; one loop body serves both, which the
 escape-hatch test checks instruction for instruction.
 
-**What works today:** OpenFold3 end to end from the command line (data, featurisation, the
-weights, training its weights, checkpoints, resume, the agent files, folding with the result), the dry run, gradient
-checking, and data parallelism across the chips in one box. **What does not:** OpenFold3 is the
-only model that ships a training featuriser; `--model` offers only it, and another model
-registers its own with `tt_bio.train.catalogue.register`. LoRA adapters are not offered for
-OpenFold3: they have never been measured on it, and `predict` loads full weights only.
+**What works today:** OpenFold3 and RFD4-Proteina end to end from the command line and Python
+API (weights training, checkpoints, resume, the agent files, on-the-fly featurisation and
+`weights.pt` export for OpenFold3, live PyTorch `DataLoader` + frozen AE + custom conditioning +
+32-chip Galaxy SPMD + multi-Galaxy `--host-ring` + direct checkpoint sampling for RFD4), the dry
+run, gradient checking, and data parallelism across one or more boxes. **What does not:** other
+models register a featuriser with `tt_bio.train.catalogue.register`. LoRA adapters are not
+offered for OpenFold3 or RFD4: both train their own weights.
 
 `tt-bio train` follows OpenFold3's optimizer setup rather than Adam's library defaults, which
 differ in three places that no loss curve shows: `betas=(0.9, 0.95)`, no weight decay, and the
@@ -1185,8 +1251,7 @@ Four things the API enforces rather than documents, because each is a bug we hit
 
 - `plan()` answers from measured numbers or returns `UNMEASURED`. It refuses a crop size whose
   forward is measured to run out of memory instead of estimating one, and it will not report a
-  4-chip step time from a 2-chip measurement. Protenix's own 384-token crop is one of the
-  refusals.
+  4-chip step time from a 2-chip measurement. OpenFold3's 640-token crop is one of the refusals.
 - The optimizer refuses a bfloat16 master copy of the weights. An update accumulated at
   bfloat16 stops moving the weight while the gradient still looks healthy.
 - `opt.step()` raises if you spread training over several chips and never gave it a way to
@@ -1198,7 +1263,7 @@ Global batch is always yours to set and is never derived from how many chips you
 recipe means the same thing on a bigger box.
 
 Training on several chips is one flag, `--chips 2`, or one argument,
-`mesh=train.Mesh({"dp": [0, 1]})`. Under it a launcher runs your program once per chip and sums
+`mesh=train.Mesh({"dp": [0, 1]})`. A count spreads the chips across the box's PCIe root complexes, because ranks on one complex share its bandwidth: eight ranks on a Blackhole Galaxy step in 9.1 s spread over two complexes against 10.9 s on one. Under it a launcher runs your program once per chip and sums
 the gradients between them, the way `torchrun` does, so the program has to be re-runnable and
 must not open a card before the `finetune` call. Both are checked before anything starts. Two
 p150a chips on a QuietBox measured **1.96x** at a 0.33 MB adapter gradient and **1.70x** at 5.24

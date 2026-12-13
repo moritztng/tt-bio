@@ -1,0 +1,8 @@
+k_cyc_none 8c5h-assembly1 42 none /home/ttuser/conf/opendde-v2/confshift/cache_k_cyc_none inj:-
+k_out0 8c5h-assembly1 42 none /home/ttuser/conf/opendde-v2/confshift/cache_k_out0 inj:pf_out@0
+k_out2 8c5h-assembly1 42 none /home/ttuser/conf/opendde-v2/confshift/cache_k_out2 inj:pf_out@2
+k_out4 8c5h-assembly1 42 none /home/ttuser/conf/opendde-v2/confshift/cache_k_out4 inj:pf_out@4
+k_out6 8c5h-assembly1 42 none /home/ttuser/conf/opendde-v2/confshift/cache_k_out6 inj:pf_out@6
+k_out8 8c5h-assembly1 42 none /home/ttuser/conf/opendde-v2/confshift/cache_k_out8 inj:pf_out@8
+k_in0 8c5h-assembly1 42 none /home/ttuser/conf/opendde-v2/confshift/cache_k_in0 inj:pf_in@0
+k_in5 8c5h-assembly1 42 none /home/ttuser/conf/opendde-v2/confshift/cache_k_in5 inj:pf_in@5

@@ -84,6 +84,9 @@ def main():
                     help="add tt_bio/bmm_res arms (b[c] resident in L1, whole channels per core)")
     ap.add_argument("--abl", default="",
                     help="with --res: bmm_res stage masks to time (1 no matmul, 2 no write, 4 no a read; e.g. 1,2,3,6,7)")
+    ap.add_argument("--splits", default="",
+                    help="with --res: column-block counts to force as res_split<n> arms and nothing but prod beside "
+                         "them; exact_vs_res is torch.equal against bmm_res's own plan (e.g. 23,2 at 736)")
     a = ap.parse_args()
     dev = tt.get_device()
     gx, gy = tt.COMPUTE_GRID_MAIN
@@ -121,8 +124,10 @@ def main():
                     ("plain", mm()),
                     (f"grid{gx}x{gy}", mm(core_grid=ttnn.CoreGrid(y=gy, x=gx))),
                     ("grid8x8", mm(core_grid=ttnn.CoreGrid(y=8, x=8)))]
+            if a.splits:
+                del arms[1:]
             # 1D reuse: batch folded into M, whole channels per core (per_core_M a multiple of St).
-            for chans in ((1,) if a.no_reuse2 else (1, 2)):
+            for chans in (() if a.splits else (1,) if a.no_reuse2 else (1, 2)):
                 for kw in (tuple(map(int, a.kws.split(","))) if a.kws else (1, St)):
                     if St % kw:
                         continue
@@ -141,10 +146,11 @@ def main():
                 ablk = tuple((f"res_abl{m}", {"abl": m}) for m in map(int, filter(None, a.abl.split(","))))
                 for name, kw in (("res", {}), ("res_d1", {"depth": 1}), ("res_c64", {"max_cores": 64}),
                                  ("res_split", {"split": True}), ("res_split4", {"split": 4}),
-                                 ("res_b8", {"split": True, "b8": True})) + ablk:
+                                 ("res_b8", {"split": True, "b8": True})) + ablk if not a.splits else (
+                        ("res", {}),) + tuple((f"res_split{n}", {"split": n}) for n in map(int, a.splits.split(","))):
                     arms.append((name, (lambda kw: lambda: bmm_res.matmul(x, y, ckc, **tkw, **kw))(kw)))
             cell = {"S": S, "C": C, "St": St, "arms": []}
-            ref = None
+            ref = ref_res = None
             for name, fn in arms:
                 row = {"arm": name}
                 try:
@@ -152,6 +158,9 @@ def main():
                     got = ttnn.to_torch(o); ttnn.deallocate(o)
                     if ref is None:
                         ref = got
+                    if name.startswith("res"):
+                        ref_res = got if ref_res is None else ref_res
+                        row["exact_vs_res"] = bool(torch.equal(got, ref_res))
                     d = got.double() - ref64
                     row.update(ms=1e3 * s, ms_min=1e3 * timed.last[0], ms_max=1e3 * timed.last[1],
                                exact_vs_prod=bool(torch.equal(got, ref)),

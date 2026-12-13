@@ -35,18 +35,22 @@ class SamplerUnavailable(RuntimeError):
 
 
 class PoseRolloutFailed(RuntimeError):
-    """Every pose of one complex went non-finite in the rollout.
+    """Every sample of one complex failed in the rollout.
 
-    One pose going bad is recorded and ranked last (`sampling.Rollout.failed`); losing all
-    of them means there is no answer for this complex, which is a `failures.csv` row on a
+    One sample failing is counted and left out (`sampling.Rollout.failed`); losing all of
+    them means there is no answer for this complex, which is a `failures.csv` row on a
     CSV or directory run and a loud error on a single complex -- the same split every other
     per-complex failure takes.
     """
 
 
 def dock(jobs: list[DockJob], options: DockOptions, out_dir, *, cache=None,
-         isolate: bool = False, download: bool = False, model=None) -> dict:
+         isolate: bool = False, download: bool = False, model=None,
+         progress=None) -> dict:
     """Dock every job, writing upstream's layout under ``out_dir``. Returns a summary.
+
+    Each docked complex carries ``failed_samples``: how many of its samples the rollout
+    froze, which are not among the written poses.
 
     ``model`` is a network :func:`load_model` already built, which a fleet worker keeps
     across the complexes it is handed; without it this call loads its own.
@@ -59,8 +63,10 @@ def dock(jobs: list[DockJob], options: DockOptions, out_dir, *, cache=None,
     done, failures = [], []
     for job in jobs:
         try:
-            written = _dock_one(job, options, out_dir / job.name, cache=cache, model=model)
-            done.append({"name": job.name, "files": [p.name for p in written]})
+            written, n_failed = _dock_one(job, options, out_dir / job.name, cache=cache,
+                                          model=model, progress=progress)
+            done.append({"name": job.name, "files": [p.name for p in written],
+                         "failed_samples": n_failed})
         except Exception as e:                       # noqa: BLE001 - reported, not swallowed
             if not isolate:
                 raise
@@ -90,9 +96,12 @@ def load_model(options: DockOptions, *, cache=None, download: bool = False):
 
 
 def _dock_one(job: DockJob, options: DockOptions, write_dir: Path, *, cache=None,
-              model=None):
+              model=None, progress=None):
+    emit = progress or (lambda _stage: None)
+    emit("prepare")
     receptor = _receptor_structure(job, write_dir)
     if options.no_model:
+        emit("sample")
         mol = seed_pose.load_ligand(job.ligand)
         centre = seed_pose.receptor_centre(receptor)
         poses = seed_pose.seed_poses(mol, centre, options, n=options.diffusion_samples)
@@ -104,14 +113,19 @@ def _dock_one(job: DockJob, options: DockOptions, write_dir: Path, *, cache=None
         # is the confidence model's real output, not a docking result.
         confidences = None
         if options.confidence_checkpoint is not None:
+            emit("score")
             poses, confidences = rank_poses(poses, mol, receptor, options, cache=cache,
                                             name=job.name)
-        return output.write_poses(write_dir, mol, poses, confidences=confidences)
+        emit("save")
+        return output.write_poses(write_dir, mol, poses, confidences=confidences), 0
+    if progress is not None:
+        return _sample_one(job, options, write_dir, receptor, model, cache=cache,
+                           progress=emit)
     return _sample_one(job, options, write_dir, receptor, model, cache=cache)
 
 
 def _sample_one(job: DockJob, options: DockOptions, write_dir: Path, receptor: Path,
-                model, *, cache=None):
+                model, *, cache=None, progress=None):
     """The real path: build the graph, roll the diffusion out, rank, write.
 
     The score network arrives through :mod:`tt_bio.diffdock.network`, the rollout's only
@@ -119,8 +133,10 @@ def _sample_one(job: DockJob, options: DockOptions, write_dir: Path, receptor: P
     """
     import torch
 
-    from tt_bio.diffdock import (chunking, confidence_model, esm, input as dfd_input,
-                                 neighbour_cap, sampling)
+    from tt_bio.diffdock import (confidence_model, esm, input as dfd_input, neighbour_cap,
+                                 sampling)
+
+    emit = progress or (lambda _stage: None)
 
     spec = dfd_input.ComplexSpec(name=job.name, protein_path=str(receptor),
                                  ligand_description=job.ligand)
@@ -140,29 +156,22 @@ def _sample_one(job: DockJob, options: DockOptions, write_dir: Path, receptor: P
 
     cfg = _sampling_config(options)
     bounds = sampling.SigmaBounds.from_config(model.config)
-    noise = sampling.Noise(seed=options.seed)
     centre = None
     if options.pocket is not None:
         centre = torch.tensor(options.pocket, dtype=torch.float32) - graph.original_center[0]
+    rot_edges = graph.ligand["edge_index"].T[graph.ligand["edge_mask"]]
 
-    start = sampling.randomize_position(
-        graph.ligand["pos"], receptor_pos=graph.receptor["pos"],
-        n_samples=options.diffusion_samples, cfg=cfg, bounds=bounds, noise=noise,
-        edge_index=graph.ligand["edge_index"].T[graph.ligand["edge_mask"]],
-        mask_rotate=graph.ligand["mask_rotate"], no_torsion=model.config.no_torsion,
-        centre=centre)
-    # The score function, not the sampler, is what the pose batch is chunked through: the
-    # poses are disjoint graphs there, so the chunking is exact, while the sampler's per-step
-    # noise is one draw over the whole batch and chunking it would be a different trajectory.
-    n_torsions = 0 if model.config.no_torsion else len(graph.ligand["mask_rotate"])
-    score_fn = chunking.chunked_score_fn(model.score_fn(graph), options.max_parallel_samples,
-                                         n_torsions=n_torsions,
-                                         reset=getattr(model, "drop_trace", None))
-    rollout = sampling.sample(
-        score_fn, start, cfg=cfg, bounds=bounds, noise=noise,
-        edge_index=graph.ligand["edge_index"].T[graph.ligand["edge_mask"]],
-        mask_rotate=graph.ligand["mask_rotate"], no_torsion=model.config.no_torsion,
-        crop_beyond_a=model.config.crop_beyond, trajectory=options.save_trajectory)
+    def draw():
+        noise = sampling.Noise(seed=options.seed)
+        start = sampling.randomize_position(
+            graph.ligand["pos"], receptor_pos=graph.receptor["pos"],
+            n_samples=options.diffusion_samples, cfg=cfg, bounds=bounds, noise=noise,
+            edge_index=rot_edges, mask_rotate=graph.ligand["mask_rotate"],
+            no_torsion=model.config.no_torsion, centre=centre)
+        return start, noise
+
+    emit("sample")
+    rollout = _roll_out(model, graph, draw, cfg, bounds, options, rot_edges)
 
     from rdkit import Chem
 
@@ -172,33 +181,86 @@ def _sample_one(job: DockJob, options: DockOptions, write_dir: Path, receptor: P
     # ligand raised `KekulizeException` AFTER the whole rollout had run and lost the complex
     # (5S8I_2LY, CNC(=O)c1scc2c1OCCO2).
     mol = Chem.RemoveHs(Chem.Mol(graph.mol))
-    failed = rollout.failed
-    if bool(failed.all()):
+    # A failed sample is not a pose the model produced, so it is neither scored against
+    # the others nor written. Dropping it after the confidence pass rather than before keeps
+    # that pass's batch, and so every healthy pose's logit, what it is on a clean run. Before
+    # this a frozen sample far from the receptor took the confidence model's zero-edge path,
+    # scored about -1.0 and ranked first (`state/dfd/COLLAPSE.md`).
+    kept = (~rollout.failed).nonzero().flatten().tolist()
+    n_failed = len(rollout.failed) - len(kept)
+    if not kept:
         raise PoseRolloutFailed(
-            f"every one of the {len(failed)} poses went non-finite during the rollout")
-    if bool(failed.any()):
-        log.warning("%s: %d of %d poses went non-finite during the rollout; they are frozen "
-                    "at their last finite coordinates and ranked last",
-                    job.name, int(failed.sum()), len(failed))
-    poses = (rollout.poses + graph.original_center).numpy()
+            f"{job.name}: all {n_failed} samples failed during the rollout, no pose written")
+    if n_failed:
+        log.warning("%s: %d of %d samples failed during the rollout and are not written",
+                    job.name, n_failed, len(rollout.failed))
+    poses = (rollout.poses + graph.original_center).numpy()[kept]
+    if not options.no_confidence:
+        emit("score")
     confidences = None if options.no_confidence else model.confidence(graph, rollout.poses)
-    order = list(range(len(poses)))
+    order = kept
     if confidences is not None:
-        confidences = torch.as_tensor(confidences).flatten().float()
+        confidences = torch.as_tensor(confidences).flatten().float()[kept]
         # Same answer as the confidence model's own for a pose it cannot score: far below
         # any real logit, so it sorts last instead of disappearing. `isfinite`, not `isnan`:
         # an infinite logit would otherwise sort *first* (D-dfd-sampling-9).
-        confidences = torch.where(torch.isfinite(confidences) & ~failed, confidences,
+        confidences = torch.where(torch.isfinite(confidences), confidences,
                                   torch.full_like(confidences, confidence_model.UNSCORABLE))
-        order = torch.argsort(confidences, descending=True).tolist()
-        poses, confidences = poses[order], confidences[order].tolist()
+        rank = torch.argsort(confidences, descending=True, stable=True).tolist()
+        order = [kept[i] for i in rank]
+        poses, confidences = poses[rank], confidences[rank].tolist()
+        log.info("%s: ranked %d poses, best confidence %.3f",
+                 job.name, len(confidences), confidences[0])
 
     trajectories = None
     if options.save_trajectory and rollout.trajectory:
         frames = [(f + graph.original_center).numpy() for f in rollout.trajectory]
         trajectories = [output.trajectory_pdb(mol, [f[b] for f in frames]) for b in order]
+    emit("save")
     return output.write_poses(write_dir, mol, poses, confidences=confidences,
-                              trajectories=trajectories)
+                              trajectories=trajectories), n_failed
+
+
+def _roll_out(model, graph, draw, cfg, bounds, options: DockOptions, rot_edges):
+    """The reverse diffusion, on the card end to end when the network offers that.
+
+    ``network.rollout`` keeps the poses and every edge feature on the card for all the steps
+    and reads once. The stepped form below it calls the score function from the host each
+    step, which on a card means uploading the edge features of every pose each time. The
+    resident form takes the pose batch whole and keeps no intermediate frame, so a
+    ``--batch_size`` under the pose count, ``--save_visualisation`` and a card that refuses
+    the whole batch all run the stepped form. *draw* returns a fresh ``(start, noise)`` from
+    the seed, so the fallback starts where the refused attempt did.
+    """
+    import torch
+
+    from tt_bio.diffdock import chunking, sampling
+    from tt_bio.size_limits import is_alloc_refusal
+
+    start, noise = draw()
+    resident = getattr(model, "rollout", None)
+    if (resident is not None and not options.save_trajectory
+            and options.max_parallel_samples >= start.shape[0]
+            and bool(torch.isfinite(start).all())):
+        try:
+            return resident(graph, start, cfg, bounds, noise)
+        except Exception as exc:  # noqa: BLE001 -- anything but a refusal is re-raised
+            if not is_alloc_refusal(exc):
+                raise
+            log.warning("the card refused the %d-pose rollout in one piece; stepping it "
+                        "from the host instead", start.shape[0])
+            start, noise = draw()
+    # The score function, not the sampler, is what the pose batch is chunked through: the
+    # poses are disjoint graphs there, so the chunking is exact, while the sampler's per-step
+    # noise is one draw over the whole batch and chunking it would be a different trajectory.
+    n_torsions = 0 if model.config.no_torsion else len(graph.ligand["mask_rotate"])
+    score_fn = chunking.chunked_score_fn(model.score_fn(graph), options.max_parallel_samples,
+                                         n_torsions=n_torsions,
+                                         reset=getattr(model, "drop_trace", None))
+    return sampling.sample(
+        score_fn, start, cfg=cfg, bounds=bounds, noise=noise, edge_index=rot_edges,
+        mask_rotate=graph.ligand["mask_rotate"], no_torsion=model.config.no_torsion,
+        crop_beyond_a=model.config.crop_beyond, trajectory=options.save_trajectory)
 
 
 def _sampling_config(options: DockOptions):

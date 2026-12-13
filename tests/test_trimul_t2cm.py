@@ -113,6 +113,40 @@ def test_c384_declines_on_its_part_count(monkeypatch, arch, bank):
     assert TTL.t2cm_fit(torch.zeros(128, 128)) is None
 
 
+@pytest.mark.parametrize("arch,bank", [("blackhole", L1_BH_BANK), ("wormhole_b0", L1_WH_BANK)])
+def test_c512_takes_a_one_row_t2_block(monkeypatch, arch, bank):
+    """At c_z 512 the 512 KB Wp leaves L1 room for one row tile: T2 runs at (1, 16, 1, 1, 1). T2CM's stage does not fit
+    beside it in any part count, so the trimul keeps the move + T2."""
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: bank)
+    monkeypatch.setattr(T, "arch_name", lambda: arch)
+    TTL._t2_fit_here.cache_clear()
+    assert TTL._t2_block(16, 16) == (1, 16, 1, 1, 1)
+    assert TTL._t2cm_parts(torch.zeros(512, 512)) is None
+    assert TTL.t2cm_fit(torch.zeros(512, 512)) == "l1"
+    TTL._t2_fit_here.cache_clear()
+
+
+def test_a_width_without_a_t2_block_declines_on_l1(monkeypatch):
+    """Where no T2 block fits L1 (t2_fit_block is None), T2CM declines instead of indexing a missing block."""
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: 600_000)
+    monkeypatch.setattr(T, "arch_name", lambda: "blackhole")
+    TTL._t2_fit_here.cache_clear()
+    assert TTL.t2_fit_block(16, 16, 600_000) is None
+    assert TTL._t2cm_parts(torch.zeros(512, 512)) is None
+    assert TTL.t2cm_fit(torch.zeros(512, 512)) == "l1"
+    TTL._t2_fit_here.cache_clear()
+
+
+@pytest.mark.parametrize("bank", [L1_BH_BANK, L1_WH_BANK])
+def test_c512_t1_plan(bank):
+    """T1 at c_z = hidden = 512 runs eight channel groups of 8-row units, four with bfp8 weights, under its own lever."""
+    key = (16, 32, 16)
+    assert TTL.t1_fit(key, False, bank) == (8, 8)
+    assert TTL.t1_fit(key, True, bank) == (4, 8)
+    assert TTL.t1_wide_lever(key) == "trimul_t1_c512"
+    assert "trimul_t1_c512" in TTL.T1_WIDE_LEVERS and "trimul_t1_c512" in T.LEVERS
+
+
 @pytest.mark.parametrize("arch,bank,fit", [("blackhole", L1_BH_BANK, None), ("wormhole_b0", L1_WH_BANK, "parts")])
 def test_c256_two_parts_only_on_blackhole(monkeypatch, arch, bank, fit):
     """Protenix-v2's c_z 256 stage needs 2 parts: Blackhole takes T2CM, Wormhole keeps the move + T2."""

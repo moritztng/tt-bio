@@ -23,3 +23,21 @@ inline Unit decode(uint32_t u) {
 }
 
 }  // namespace t1_unit
+
+#ifndef T1PAIR
+#define T1PAIR 0
+#endif
+// Where [a | b] channel tile q of a launch (Q0 .. Q0 + QN of CT2) lands. Default: q < CT2 / 2 is a, the rest b, in
+// the whole hidden's a and b. T1PAIR (lever trimul_t1_gx): the host orders the weight rows as one [a_g | b_g] block
+// per channel group, so a launch's first QN / 2 tiles are a and the rest b of the same channels, written to that
+// group's own [B, QN / 2, S, S] a and b. The einsum can then take each group as it lands.
+namespace t1_q {
+
+template <uint32_t CT2, uint32_t Q0, uint32_t QN>
+struct Route {
+    static constexpr uint32_t CT = T1PAIR ? QN / 2 : CT2 / 2;   // channel tiles of the a / b this launch writes
+    static constexpr bool is_a(uint32_t q) { return T1PAIR ? q - Q0 < QN / 2 : q < CT2 / 2; }
+    static constexpr uint32_t ch(uint32_t q) { return T1PAIR ? (q - Q0) % (QN / 2) : (q < CT ? q : q - CT); }
+};
+
+}  // namespace t1_q

@@ -5,8 +5,8 @@
 // triatt_ln compute (tt_bio/triatt_ln.py): per row tile of the raw pair x, the channel LayerNorm
 // (kernels/common/ln_prologue.hpp, as trimul T1) packed bf16 into c_1, then xn @ W for the NW
 // output tiles [q | k | v | g | bias], SBW tiles a DST block, packed in n order to c_2.
-// fp32 DEST (the statistics), the caller's fidelity. LNS: the two cores of a column-group pair each norm every
-// other row and project the partner's xn for the rest, so neither norms a row twice.
+// fp32 DEST (the statistics), the caller's fidelity. LNS (= G): the G cores of a row block, one per column group,
+// each norm every G-th row and project the partners' xn for the rest, so no row is normed twice.
 #include <cstdint>
 #define REDUCE_OP PoolType::SUM
 #define REDUCE_DIM ReduceDim::REDUCE_ROW
@@ -37,14 +37,14 @@ constexpr uint32_t ABL = get_compile_time_arg_val(3);
 #define HM 0   // triatt_ln.BIAS_HEADS: the bias tile (this group's tile runtime arg 3) leaves transposed, h rows x j
 #endif
 #ifndef LNS
-#define LNS 0  // triatt_ln.LN_SHARE: this core norms rows i % 2 == runtime arg 2 and takes the others' xn in c_5
+#define LNS 0  // triatt_ln.LN_SHARE: G; this core norms rows i % G == runtime arg 2 and takes the others' xn in c_5
 #endif
 constexpr uint32_t SBW = 4;                              // fp32 half-sync DST holds 4 tiles
 constexpr uint32_t NFULL = NW / SBW * SBW;
 
 constexpr uint32_t w_cb = tt::CBIndex::c_0;      // W [Kt x NW], resident
 constexpr uint32_t xn_cb = tt::CBIndex::c_1;     // layer_norm(x) of one row tile, Kt tiles
-constexpr uint32_t xp_cb = tt::CBIndex::c_5;     // LNS: the partner core's xn of the rows it norms (writer.cpp)
+constexpr uint32_t xp_cb = tt::CBIndex::c_5;     // LNS: the partner cores' xn of the rows they norm (reader.cpp)
 constexpr uint32_t tok_cb = tt::CBIndex::c_6;    // LNS: one empty page per own xn, tells the writer it is in c_1
 constexpr uint32_t out_cb = tt::CBIndex::c_2;    // NW tiles a row tile to the writer
 constexpr uint32_t cb_x = tt::CBIndex::c_7;
@@ -119,12 +119,12 @@ void kernel_main() {
     cb_wait_front(cb_scaler, 1);
     cb_wait_front(cb_eps, 1);
 
-    // LNS walks rows in pairs (2p, 2p + 1): norm this core's row of the pair first, then project both, so the two
-    // cores of a pair norm at the same time instead of each waiting on the other's norm between projections.
+    // LNS walks rows in groups of G: norm this core's row of the group first, then project all G, so the G cores
+    // norm at the same time instead of each waiting on another's norm between projections.
     const uint32_t own = LNS ? get_arg_val<uint32_t>(2) : 0;
     for (uint32_t r = 0; r < nrows; ++r) {
-        const uint32_t o = LNS ? (r & ~1u) + own : r;   // the row this core norms in r's pair
-        if (r == (LNS ? (r & ~1u) : r) && o < nrows) {
+        const uint32_t base = LNS ? r - r % (LNS ? LNS : 1) : r, o = base + own;   // the row this core norms in r's group
+        if (r == base && o < nrows) {
             cb_reserve_back(xn_cb, Kt);
             if constexpr (ABL & 1) {
                 cb_wait_front(cb_x, Kt);

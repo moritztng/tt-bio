@@ -24,6 +24,12 @@ from tt_bio.runtime import cap_malloc_arenas as _cap_malloc_arenas  # noqa: E402
 
 _cap_malloc_arenas(_env_int("TT_BIO_MALLOC_ARENAS", 2))
 
+# numpy hints huge pages for every large array, and on a host short of free 2 MB blocks each hinted
+# fault stalls in kernel compaction. Off before numpy is imported; see tt_bio.runtime.
+from tt_bio.runtime import drop_numpy_hugepage_hint as _drop_numpy_hugepage_hint  # noqa: E402
+
+_drop_numpy_hugepage_hint()
+
 # Every process that opens a device starts tt-metal's bundled OpenMPI, whose tcp BTL would otherwise
 # listen on the LAN for the whole fold. Spawned workers inherit the default from here.
 from tt_bio.runtime import keep_mpi_local as _keep_mpi_local  # noqa: E402
@@ -35,3 +41,15 @@ _keep_mpi_local()
 from tt_bio.metal_overlay import ensure_bh_dram_read_split as _ensure_bh_dram_read_split  # noqa: E402
 
 _ensure_bh_dram_read_split()
+
+# A chip that stops answering must end as an error, not as a spin. tt-metal bounds its two device waits (the
+# completion queue and fetch-queue space) only when this is set, and reads it once, before the first device opens;
+# unset, a stalled core leaves the process in the wait for ever (RFD4 batched calls on Wormhole, 2026-11-29).
+# The bound is not on the length of a wait: it fires when the chip's dispatcher has completed no command for
+# this long, so a 25 minute cold fold passes under a 2 s bound. No healthy run of any served model went 2 s
+# without progress at its Wormhole ceiling size on a cold kernel cache (2026-11-30, 14 models, AICLK 1000 MHz;
+# RFD4 512 and Boltz-2 1024 not 0.5 s). 120 s is 60x that, and half of the shortest stall window a JapanFold job
+# gets, so the job has its error before a watchdog has to kill it. A user's own value wins.
+import os as _os  # noqa: E402
+
+_os.environ.setdefault("TT_METAL_OPERATION_TIMEOUT_SECONDS", "120")

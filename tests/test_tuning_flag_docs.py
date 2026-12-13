@@ -45,6 +45,7 @@ NOT_A_TUNING_ROW: dict[str, str] = {
     "TT_BIO_OPENBIND": "a checkpoint path, documented in docs/weights.md",
     # Shows stderr that tt-bio filters by default, for debugging; the same as `--debug`.
     "TT_BIO_DEBUG_STDERR": "a debug switch, the environment form of --debug",
+    "OPENDDE_DIFFUSION_FP32": "a diagnostic precision switch for OpenDDE diffusion, not a general tuning choice",
 }
 
 

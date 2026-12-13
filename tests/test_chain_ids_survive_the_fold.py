@@ -51,8 +51,10 @@ def _expected(model):
 
 def _input(tmp_path, model):
     p = tmp_path / "ids.yaml"
-    p.write_text("version: 1\nsequences:\n"
-                 + "".join(CHAINS[c][0] for c in _expected(model)))
+    body = "".join(CHAINS[c][0] for c in _expected(model))
+    if model == "bioemu2":
+        body = body.replace("ccd: ATP", 'smiles: "CCO"')
+    p.write_text("version: 1\nsequences:\n" + body)
     return p
 
 
@@ -83,7 +85,8 @@ class _ProtenixStub:
 
     def fold(self, feats, **_kw):
         n = feats["atom_to_token_idx"].shape[0]
-        return [torch.randn(n, 3)], [{"plddt": 0.5, "plddt_atom": torch.zeros(n)}]
+        confs = [{"plddt": 0.5, "plddt_atom": torch.zeros(n)}]
+        return [torch.randn(n, 3)], ((lambda: confs) if _kw.get("confidence_later") else confs)
 
 
 class _ESMFold2Stub:
@@ -169,14 +172,24 @@ def _af2ig(tmp_path, model):
     return _chains_in(tmp_path / f"{p.stem}.cif")
 
 
+class _BioEmu2Stub:
+    """Minimal BioEmu-2 device stub returning zero coordinates of the featurized atom count."""
+
+    def sample(self, feats, num_samples=1, **_kw):
+        n_atoms = int(feats["atom_pad_mask"].shape[1])
+        return torch.zeros((num_samples, n_atoms, 3), dtype=torch.float32)
+
+
 def _probe(model, tmp_path, monkeypatch):
     if model == "af2ig":
         return _af2ig(tmp_path, model)
+    if model == "bioemu2":
+        return _fold(tmp_path, model, _BioEmu2Stub())
     if model == "boltz2":
         return _boltz2(tmp_path)
     if model in ("esmfold2", "esmfold2-fast"):
         return _fold(tmp_path, model, _ESMFold2Stub())
-    if model in ("protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag"):
+    if model in ("protenix-v1", "protenix-v2", "mol1", "opendde", "opendde-abag", "opendde-v2"):
         return _fold(tmp_path, model, _ProtenixStub())
     if model == "rf3":
         return _write_featurized(tmp_path, model, monkeypatch, "tt_bio.rf3.featurize",

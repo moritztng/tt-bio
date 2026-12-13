@@ -20,7 +20,8 @@ the `L=` lever set. bindcraft2 is a design loop, not a fold: see "BindCraft 2" b
 ARM grammar: NAME[:K=V[,K=V...]][:L=<set>[+lever|-lever...]][:fast]. K=V are environment variables set
 before tt_bio is imported; `fast` passes --fast; `L=` builds Protenix-v2, OpenFold3, OpenBind-0, RF3, OpenDDE, Boltz-2 or ESMFold2
 under that precision-lever set
-(tenstorrent.LEVERS, e.g. `L=fast-lofi`, `L=normal+opm_b8`), otherwise the mode's own set. Nothing here edits the model: an arm is only switches the engine already has.
+(tenstorrent.LEVERS, e.g. `L=fast-lofi`, `L=normal+opm_b8`), otherwise the mode's own set. `L=+lever` / `L=-lever` is the model's own
+mode set with that edit, the arm to A/B a lever against the served fold (`normal` is the shared set, not Boltz-2's or Protenix-v2's). Nothing here edits the model: an arm is only switches the engine already has.
 `L=` is refused for every other model: none of them reads tenstorrent.LEVERS, so the arm would be a no-op.
 
 Inputs live in --data (default ~/spd-data, built by perf/spd/make_inputs.py): <data>/inputs/<name>.yaml with
@@ -60,7 +61,7 @@ ap.add_argument("--out", required=True, type=Path)
 ap.add_argument("--chip", required=True, type=int, help="UMD index handed to TT_VISIBLE_DEVICES")
 ap.add_argument("--model", default="protenix-v2",
                 choices=("protenix-v2", "protenix-v1", "opendde", "opendde-abag", "openfold3", "openbind", "boltz2", "rf3", "bindcraft2", "af2ig",
-                         "esmfold2", "esmfold2-fast"))
+                         "esmfold2", "esmfold2-fast", "mol1"))
 ap.add_argument("--arm", default="exact")
 ap.add_argument("--inputs", default="c730")
 ap.add_argument("--warm", type=int, default=3)
@@ -164,8 +165,10 @@ def parse_arm(spec):
 
 ARM, ARM_ENV, FAST, LEVER_SPEC, TRACE = parse_arm(a.arm)
 PV2 = a.model == "protenix-v2"
-if LEVER_SPEC is not None and a.model in ("openfold3", "openbind", "rf3", "opendde", "opendde-abag", "boltz2", "esmfold2",
-                                           "esmfold2-fast"):
+# `L=+lever` edits the model's own mode set (tenstorrent.model_levers), which every model reads from TT_BIO_LEVERS.
+RELATIVE = LEVER_SPEC is not None and LEVER_SPEC[:1] in ("+", "-")
+if LEVER_SPEC is not None and (RELATIVE and PV2 or a.model in ("openfold3", "openbind", "rf3", "opendde", "opendde-abag", "boltz2", "esmfold2",
+                                           "esmfold2-fast", "mol1")):
     # OpenFold3, OpenBind-0, RF3, OpenDDE and Boltz-2 build under `tenstorrent.model_levers()`, ESMFold2 folds under
     # `lever_scope`; all read the set from TT_BIO_LEVERS.
     ARM_ENV["TT_BIO_LEVERS"] = LEVER_SPEC
@@ -503,7 +506,7 @@ def lever_set(spec):
     return sorted(out)
 
 
-LEVER_SET = None if LEVER_SPEC is None else lever_set(LEVER_SPEC)
+LEVER_SET = None if LEVER_SPEC is None or RELATIVE else lever_set(LEVER_SPEC)
 if PV2:
     # What `Worker.load_model` does before it builds. Without it `load_from_checkpoint` reads fast mode
     # as off, takes NORMAL_LEVERS, and a `:fast` arm folds exact (same digest as `exact` at seed 101).
@@ -551,13 +554,19 @@ def unpack(r):
     if hasattr(r, "samples"):  # OpenFold3
         return torch.stack(list(r.samples)), [{k: float(c[k]) for k in CONF if k in c} for c in r.confidence]
     coords, conf = r if isinstance(r, tuple) else (r, None)
+    if callable(conf):  # Protenix confidence_later=True returns a host-finish thunk
+        conf = conf()
     if conf is not None:
         conf = [{k: float(v) for k, v in c.items() if k in CONF} for c in (conf if isinstance(conf, list) else [conf])]
     return coords, conf
 
 
 def fold(*args, **kw):
-    t0 = time.monotonic(); r = orig(*args, **kw); LAST["fold_s"] = time.monotonic() - t0
+    t0 = time.monotonic(); r = orig(*args, **kw)
+    if isinstance(r, tuple) and len(r) == 2 and callable(r[1]):
+        _c = r[1]()
+        r = (r[0], (lambda _v=_c: _v))
+    LAST["fold_s"] = time.monotonic() - t0
     coords, conf = unpack(r)
     if coords is not None:
         LAST["coords"] = coords.detach().float().cpu().clone()
@@ -624,6 +633,8 @@ for i_in, (name, y) in enumerate(INPUTS):
             aiclk=clock(t0, t1, OPENED), arch=ARCH, nodes=OPENED, finite=finite, digest=digest, err=err,
             loadavg=[round(la0[0], 2), round(os.getloadavg()[0], 2)], programs=programs, jit_new=sum(jit_new.values()), jit_top=dict(sorted(jit_new.items(), key=lambda x: -x[1])[:12]),
             jit_cache=os.environ.get("TT_METAL_CACHE"), conf=LAST.get("conf"),
+            # PWA head-path calls the pwa_heads kernel served so far (0: lever off, or it declined every one)
+            pwa_kernel=T.PWA_KERNEL_STATS[0],
             metrics={k: metrics.get(k) for k in ("plddt", "ptm", "iptm", "msa_depth", "n_tokens", "confidence_score")
                      if k in metrics},
             samples_conf=[{k: v for k, v in r.items() if not isinstance(v, dict)} for r in metrics.get("all_runs", [])],

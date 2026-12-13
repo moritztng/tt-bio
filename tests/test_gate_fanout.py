@@ -22,7 +22,7 @@ spec.loader.exec_module(gf)
 ROSTER = {"parity": ["esmc-300m", "boltzgen", "capacity"],
           "rg": ["boltz2", "boltzgen", "opendde-abag", "capacity", "nesso1", "rf3-1024aa",
                  "l1-budget", "size-ladder"],
-          "ladder": ["boltz2", "rf3"], "capacity": ["boltz2"], "ux": ["boltz2"]}
+          "ladder": ["boltz2", "rf3"], "capacity": ["boltz2"], "ceiling": ["boltz2"], "ux": ["boltz2"]}
 
 
 @pytest.fixture(autouse=True)
@@ -45,7 +45,7 @@ def test_every_arm_becomes_a_leg_and_duplicates_of_parity_are_dropped():
     for arm in gf.PARITY_COVERS_RG:
         assert f"rg:{arm}" not in names
     assert "rg:size-ladder" not in names
-    assert {"ladder:boltz2", "ladder:rf3", "capacity:boltz2", "ux:boltz2", "perf"} <= set(names)
+    assert {"ladder:boltz2", "ladder:rf3", "capacity:boltz2", "ceiling:boltz2", "ux:boltz2", "perf"} <= set(names)
     assert {"check", "packaging_smoke", "pytest_cpu"} <= set(names)
 
 
@@ -220,6 +220,29 @@ def test_a_commit_with_the_same_dependencies_installs_the_last_gated_resolution(
     assert led.pins("b" * 40, "spec2") is None                  # a dependency changed: resolve again
     assert led.pins("a" * 40, "spec2") == {"venv": "beartype==0.23.0\n"}   # its own, whatever the spec
     assert not led.shas()                                       # the pins are not ledger rows
+
+
+def test_dep_spec_changes_when_gate_host_prep_changes(tmp_path):
+    r = tmp_path / "repo"
+    r.mkdir()
+    git = lambda *a: subprocess.run(["git", "-C", str(r), *a], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.name", "t")
+    git("config", "user.email", "t@t")
+    (r / "pyproject.toml").write_text('name = "tt-bio"\nversion = "0.1.0"\n')
+    (r / "scripts").mkdir()
+    (r / "scripts" / "gate_host_prep.sh").write_text('"$UV" pip install "$WHL[tenstorrent,test]"\n')
+    git("add", ".")
+    git("commit", "-q", "-m", "a")
+    s1 = git("rev-parse", "HEAD")
+    (r / "pyproject.toml").write_text('name = "tt-bio"\nversion = "0.2.0"\n')
+    git("commit", "-q", "-am", "bump version only")
+    s2 = git("rev-parse", "HEAD")
+    (r / "scripts" / "gate_host_prep.sh").write_text('"$UV" pip install "$WHL[tenstorrent,test,eval]"\n')
+    git("commit", "-q", "-am", "add eval extra")
+    s3 = git("rev-parse", "HEAD")
+    assert gf.dep_spec(s1, r) == gf.dep_spec(s2, r)
+    assert gf.dep_spec(s2, r) != gf.dep_spec(s3, r)
 
 
 def test_env_hash_ignores_order_only():
@@ -699,6 +722,89 @@ def test_a_pool_leg_that_left_the_queue_and_went_quiet_past_its_cap_is_lost(tmp_
         rc = gf.run_in_pool(h, gf.POOL, leg, str(rdir), f)
     t.join()
     assert rc == 1 and gf.VANISHED in (tmp_path / "leg.log").read_text()
+
+
+def test_a_pool_leg_sigkilled_by_recall_reads_pool_end_as_given_back(tmp_path, monkeypatch):
+    """rel-2887809f9 (12-05): capacity:opendde got SIGKILLed on recall (`137 recall` in pool running/*.end),
+    never wrote rdir/rc, and `# requeue: no` kept it out of queue/. Reading pool .end reports GIVEN_BACK
+    immediately instead of waiting leg.budget + 900."""
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.05)
+    monkeypatch.setattr(gf, "REQUEUE_GRACE_S", 0)
+    boot = tmp_path / "boot_id"
+    boot.write_text("first\n")
+    monkeypatch.setattr(gf, "BOOT_ID", str(boot))
+    queue = tmp_path / "queue"
+    running = tmp_path / "running"
+    queue.mkdir()
+    running.mkdir()
+    h = gf.Host("g", {"arch": "wh", "card_type": "w", "root": str(tmp_path), "ssh": "localhost",
+                      "lock": str(tmp_path / "chip{card}.lock"), "python": sys.executable,
+                      "pool": {"queue": str(queue), "prio": 0}}, "b" * 40)
+    leg = gf.Leg("capacity:opendde", ["PY", "-c", "pass"], "capacity")
+    rdir = tmp_path / "o" / "run1" / "wh" / "capacity_opendde"
+
+    def pool():
+        while not (jobs := list(queue.glob("*.sh"))):
+            time.sleep(0.02)
+        job = jobs[0]
+        first = next(l for l in job.read_text().splitlines() if l.startswith("mkdir"))
+        subprocess.run(["bash", "-c", first], check=True)
+        run_sh = running / f"1205T1023Z-c0-{job.name}"
+        job.rename(run_sh)
+        (rdir / "leg.log").write_text("##CHIP 0\n")
+        (running / f"{run_sh.name}.end").write_text("137 recall\n")
+    t = threading.Thread(target=pool)
+    t.start()
+    with open(tmp_path / "leg.log", "w") as f:
+        rc = gf.run_in_pool(h, gf.POOL, leg, str(rdir), f)
+    t.join()
+    log = (tmp_path / "leg.log").read_text()
+    assert rc == 1 and gf.GIVEN_BACK in log and "137 recall" in log
+
+
+def test_a_pool_leg_marked_stale_in_pool_end_reads_as_vanished_and_ignores_prior_end(tmp_path, monkeypatch):
+    """An older .end from a prior attempt of the same leg must not fire while the retry is live;
+    once the retry's own .end appears with `stale` and no rc, run_in_pool reports VANISHED."""
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.05)
+    monkeypatch.setattr(gf, "REQUEUE_GRACE_S", 0)
+    boot = tmp_path / "boot_id"
+    boot.write_text("first\n")
+    monkeypatch.setattr(gf, "BOOT_ID", str(boot))
+    queue = tmp_path / "queue"
+    running = tmp_path / "running"
+    queue.mkdir()
+    running.mkdir()
+    h = gf.Host("g", {"arch": "wh", "card_type": "w", "root": str(tmp_path), "ssh": "localhost",
+                      "lock": str(tmp_path / "chip{card}.lock"), "python": sys.executable,
+                      "pool": {"queue": str(queue), "prio": 0}}, "b" * 40)
+    leg = gf.Leg("ux:x", ["PY", "-c", "pass"], "ux")
+    rdir = tmp_path / "o" / "run1" / "wh" / "ux_x"
+    old_sh = running / "1205T0900Z-c1-0-gate-run1-ux_x.sh"
+    old_sh.write_text("#!/bin/bash\n")
+    old_end = running / f"{old_sh.name}.end"
+    old_end.write_text("137 recall\n")
+    old_t = time.time() - 600
+    os.utime(old_sh, (old_t, old_t))
+    os.utime(old_end, (old_t, old_t))
+
+    def pool():
+        while not (jobs := list(queue.glob("*.sh"))):
+            time.sleep(0.02)
+        job = jobs[0]
+        first = next(l for l in job.read_text().splitlines() if l.startswith("mkdir"))
+        subprocess.run(["bash", "-c", first], check=True)
+        run_sh = running / f"1205T1023Z-c2-{job.name}"
+        job.rename(run_sh)
+        (rdir / "leg.log").write_text("##CHIP 2\n")
+        time.sleep(0.25)  # stay alive across several polls while old_end exists
+        (running / f"{run_sh.name}.end").write_text("stale\n")
+    t = threading.Thread(target=pool)
+    t.start()
+    with open(tmp_path / "leg.log", "w") as f:
+        rc = gf.run_in_pool(h, gf.POOL, leg, str(rdir), f)
+    t.join()
+    log = (tmp_path / "leg.log").read_text()
+    assert rc == 1 and gf.VANISHED in log and "stale" in log and gf.GIVEN_BACK not in log
 
 
 def test_a_pool_leg_requeued_after_a_reboot_waits_for_its_new_run(tmp_path, monkeypatch):
@@ -1851,3 +1957,114 @@ def test_a_chip_whose_mark_clears_mid_gate_rejoins_it(tmp_path, monkeypatch):
 
     res = gf.Gate({"bh": list(legs)}, [(h, 0), (h, 1)], set(), execute, tmp_path).run()
     assert 0 in ran and len(res) == len(legs)
+
+
+def test_no_leg_starts_into_a_whole_box_window(tmp_path, monkeypatch):
+    """A feed window booking every card of a box is a timed whole-box run (11-29): from
+    QUIET_LEAD_S before it to its end no leg starts on that host, nor earlier if it is expected to still run then. A
+    window on some of the cards, or one already over, holds nothing."""
+    now = int(time.time())
+    dev = tmp_path / "dev"
+    for n in ("0", "1", "by-id"):
+        (dev / n).mkdir(parents=True)
+    (tmp_path / "spd" / "feed").mkdir(parents=True)
+    (tmp_path / "spd" / "feed" / "windows.tsv").write_text(
+        f"{now - 7200}\t{now - 3600}\tover\t0,1\twhole box, over\n"
+        f"{now + 600}\t{now + 900}\tone-card\t0\tone card\n"
+        f"{now + 3600}\t{now + 7200}\tretime\t0,1\twhole box\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(gf, "QUIET", gf.QUIET.replace("/dev/tenstorrent", str(dev)))
+    h = _host("qb2", "bh", tmp_path)
+    h.read_lend()
+    assert h.quiet == ((now + 3600, now + 7200),)
+    short, long = gf.Leg("a", [], "check", known_s=600), gf.Leg("b", [], "check", known_s=3000)
+    assert not h.lent(short) and h.lent(long)       # 3000 s reaches the 900 s lead of a window 3600 s out
+    h.quiet = ((now - 10, now + 60),)
+    assert h.lent(short)
+    h.quiet = ((now - 100, now - 10),)
+    assert not h.lent(short)
+    pool = _pool_host("g111", tmp_path)             # a pool host reads the same record, and LEND-AT stays clean
+    pool.lend = (float("-inf"),) + pool.lend[1:]
+    pool.read_lend()
+    assert pool.quiet == ((now + 3600, now + 7200),) and pool.lend[1] is None
+
+
+def test_a_yield_host_starts_a_leg_only_in_the_gap_before_its_cards_next_booking(tmp_path, monkeypatch):
+    """qb2's chips 0-2 went to a tier-B grade on 11-29 and every leg's `book.py take` pushed its lanes later (14-19 h).
+    On a `"yield"` host a leg starts on a card only if it ends before that card's next window of another row; a
+    gate's own booking, a window on another card or one over holds nothing, and a host without the key takes as before."""
+    now = int(time.time())
+    (tmp_path / "spd" / "feed").mkdir(parents=True)
+    (tmp_path / "spd" / "feed" / "windows.tsv").write_text(
+        f"{now - 7200}\t{now - 3600}\tgrade-old\t0,1,2\tover\n"
+        f"{now - 60}\t{now + 900}\trelease:spd_qb2_chip2:77\t2\ta gate leg\n"
+        f"{now - 60}\t{now + 3600}\tgrade-c0\t0\trunning\n"
+        f"{now + 1800}\t{now + 9000}\tgrade-c1\t1\tin 30 min\n")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for n in "0123":
+        (tmp_path / "dev" / n).mkdir(parents=True)
+    monkeypatch.setattr(gf, "QUIET", gf.QUIET.replace("/dev/tenstorrent", str(tmp_path / "dev")))
+    h = _host("qb2", "bh", tmp_path)
+    h.cfg["yield"] = True
+    h.read_lend()
+    assert h.booked == ((now - 60, now + 3600, frozenset({0})), (now + 1800, now + 9000, frozenset({1})))
+    short, long = gf.Leg("a", [], "check", known_s=600), gf.Leg("b", [], "check", known_s=3000)
+    assert h.lent(short, 0) and h.lent(long, 0)             # the window runs
+    assert not h.lent(short, 1) and h.lent(long, 1)         # 600 s fits the 1800 s gap, 3000 s does not
+    assert not h.lent(short, 2) and not h.lent(long, 2)     # only a gate leg's own booking there
+    assert not h.lent(long, gf.POOL) and not h.lent(long)
+    del h.cfg["yield"]
+    assert not h.lent(long, 0)
+
+
+def _timed_gate(tmp_path, monkeypatch, loads, execute, benched=()):
+    monkeypatch.setattr(gf, "POOL_POLL_S", 0.01)
+    hosts = [_host(n, "wh", tmp_path) for n in loads]
+    for h in hosts:
+        h.read_lend = lambda h=h: setattr(h, "lend", (time.time(),) + h.lend[1:]) or setattr(h, "load", loads[h.name])
+        h.marked_bad = lambda card, h=h: "mark" if h.name in benched else None
+    workers = [(h, c) for h in hosts for c in (0, 1)]
+    todo = {"wh": [gf.Leg("rg:boltz2", [], "rg"), gf.Leg("perf", [], "perf", timed=True)]}
+    return gf.Gate(todo, workers, {(h.name, 1) for h in hosts}, execute, tmp_path).run()
+
+
+def test_the_timed_leg_runs_on_the_least_loaded_timed_host(tmp_path, monkeypatch):
+    # rel-69dab5fb8 (11-29): perf wh went to g112 at 24/64 and read boltz2 -20.9 % with g107 at 11/64
+    res = _timed_gate(tmp_path, monkeypatch, {"g103": 0.63, "g107": 0.17, "g112": 0.41}, lambda host, card, leg: {
+        "leg": leg.name, "arch": "wh", "verdict": "PASS", "worker": f"{host.name}:{card}"})
+    assert [r["worker"] for r in res if r["leg"] == "perf"] == ["g107:1"]
+
+
+def test_a_timed_leg_does_not_wait_for_a_quieter_host_whose_chip_is_benched(tmp_path, monkeypatch):
+    res = _timed_gate(tmp_path, monkeypatch, {"g103": 0.63, "g107": 0.17}, lambda host, card, leg: {
+        "leg": leg.name, "arch": "wh", "verdict": "PASS", "worker": f"{host.name}:{card}"}, benched={"g107"})
+    assert [r["worker"] for r in res if r["leg"] == "perf"] == ["g103:1"]
+
+
+def test_a_timed_card_stays_for_a_leg_refused_just_before_its_rival_was_benched(tmp_path, monkeypatch):
+    # rel-e84edcc7f (11-29): _take read g107 as quieter, g107's card was benched, the next read said
+    # nobody was quieter and nothing was held back, so g103:1 left and perf wh was recorded UNRUN
+    reads = iter([False])
+    monkeypatch.setattr(gf.Gate, "_quietest", lambda self, host, rivals, lg: next(reads, True))
+    res = _timed_gate(tmp_path, monkeypatch, {"g103": 0.63}, lambda host, card, leg: {
+        "leg": leg.name, "arch": "wh", "verdict": "PASS", "worker": f"{host.name}:{card}"})
+    assert [r["worker"] for r in res if r["leg"] == "perf"] == ["g103:1"]
+
+
+@pytest.mark.parametrize("second", ["PASS", "FAIL"])
+def test_a_timed_fail_runs_once_more_before_it_is_recorded(tmp_path, monkeypatch, capsys, second):
+    loads = {"g107": 0.17, "g112": 0.41}
+    ran = []
+
+    def execute(host, card, leg):
+        if leg.timed:
+            ran.append(host.name)
+            loads["g107"], loads["g112"] = 0.5, 0.1     # the first host fills up, the rerun moves
+            host.lend = (float("-inf"),) + host.lend[1:]
+        return {"leg": leg.name, "arch": "wh", "worker": f"{host.name}:{card}", "log": "perf.log",
+                "verdict": "PASS" if not leg.timed else ("FAIL", second)[len(ran) - 1]}
+
+    res = _timed_gate(tmp_path, monkeypatch, loads, execute)
+    assert ran == ["g107", "g112"]
+    assert [(r["verdict"], r["worker"]) for r in res if r["leg"] == "perf"] == [(second, "g112:1")]
+    assert "perf wh read FAIL on g107:1 at load 0.17 per core" in capsys.readouterr().out

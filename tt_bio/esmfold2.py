@@ -28,6 +28,7 @@ from tt_bio.esmc import SwiGLUFFN, apply_rotary
 from tt_bio.envflags import env_flag
 from tt_bio.runtime import serial_host
 from tt_bio.tenstorrent import (
+    _SDPA32_PAD_MASK,
     CORE_GRID_MAIN,
     Module,
     TorchWrapper,
@@ -395,9 +396,9 @@ class AttentionPairBias(Module):
             self._fold = (to_tt(qkv), to_tt(b), to_tt(W("g_proj.weight").t() @ Sg))
         return self._fold
 
-    def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, z: ttnn.Tensor, terms=None) -> ttnn.Tensor:
+    def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, z: ttnn.Tensor, terms=None, key_mask=None) -> ttnn.Tensor:
         """`terms` (dit_shoist): the adaLN windows; the output then comes back without its s-gate, which the
-        caller applies with the residual add."""
+        caller applies with the residual add. `key_mask`: see `_pair_bias`."""
         ck = self.compute_kernel_config
         d_model = a.shape[-1]
         head_dim = d_model // self.num_heads
@@ -414,7 +415,7 @@ class AttentionPairBias(Module):
             g_pad = ttnn.sigmoid(lin(x, g_w))
             ttnn.deallocate(x)
             B, _, n, w = (int(d) for d in qkv.shape)
-            ctx = _sdpa32_fused(qkv, self._pair_bias(z, head_dim, ck), head_dim**-0.5, self.num_heads,
+            ctx = _sdpa32_fused(qkv, self._pair_bias(z, head_dim, ck, key_mask), head_dim**-0.5, self.num_heads,
                                 out_dtype=_DTYPE)
             ttnn.deallocate(qkv)
             return self._out(ttnn.reshape(ctx, (B, n, w // 3)), g_pad, s)
@@ -423,7 +424,7 @@ class AttentionPairBias(Module):
             qh, kh, vh = self._split_heads(lin(x, qkv_w, qkv_b), self.num_heads)
             g_pad = ttnn.sigmoid(lin(x, g_w))  # pad lanes read 0.5, against ctx pad lanes that are 0
             ttnn.deallocate(x)
-            return self._attend(qh, kh, vh, g_pad, s, z, head_dim, ck)
+            return self._attend(qh, kh, vh, g_pad, s, z, head_dim, ck, key_mask)
         q = lin(x, self.q_w, self.q_b)
         kv = lin(x, self.kv_w)
         k, v = ttnn.chunk(kv, 2, dim=-1)
@@ -445,9 +446,9 @@ class AttentionPairBias(Module):
         qh, kh, vh = self._split_heads(qkv, self.num_heads)
         g_pad = lin(g, self.scatter_g)  # [B, L, Dpad]
         ttnn.deallocate(g)
-        return self._attend(qh, kh, vh, g_pad, s, z, head_dim, ck)
+        return self._attend(qh, kh, vh, g_pad, s, z, head_dim, ck, key_mask)
 
-    def _pair_bias(self, z, head_dim, ck):
+    def _pair_bias(self, z, head_dim, ck, key_mask=None):
         """pair_bias = pair_bias_proj(layer_norm(z)) [B, H, L, L], or under dit_qkvf `_sdpa32`'s mask
         made from it (`_sdpa32_mask`).
 
@@ -455,7 +456,10 @@ class AttentionPairBias(Module):
         resident sampler feeds the same cached z object each step). So it is built once and reused while the same
         z is fed; a new protein passes a fresh z, which rebuilds it. Bit-identical to recomputing, and saves an
         O(L^2 . H) layer_norm + projection per step per layer, the single largest step-invariant cost in the
-        token DiT."""
+        token DiT.
+
+        `key_mask` [1, 1, 1, L], 0 on real tokens and `_SDPA32_PAD_MASK` on the pad of a token axis held at its
+        bucket: added to the bias, it takes the pad keys out of every softmax and adds 0.0 to the real ones."""
         if _STEP_CACHE and self._pb_src is z:
             return self._pb
         if self._pb is not None:
@@ -467,6 +471,10 @@ class AttentionPairBias(Module):
         ttnn.deallocate(z_norm)
         pair_bias = ttnn.permute(pb, (0, 3, 1, 2))  # [B, H, L, L]
         ttnn.deallocate(pb)
+        if key_mask is not None:
+            masked = ttnn.add(pair_bias, key_mask)
+            ttnn.deallocate(pair_bias)
+            pair_bias = masked
         if lever("dit_qkvf"):  # cache the fp32 mask in place of the bf16 bias
             m = _sdpa32_mask(pair_bias, head_dim**-0.5)
             ttnn.deallocate(pair_bias)
@@ -475,8 +483,8 @@ class AttentionPairBias(Module):
         self._pb_src = z
         return pair_bias
 
-    def _attend(self, qh, kh, vh, g_pad, s, z, head_dim, ck):
-        pair_bias = self._pair_bias(z, head_dim, ck)
+    def _attend(self, qh, kh, vh, g_pad, s, z, head_dim, ck, key_mask=None):
+        pair_bias = self._pair_bias(z, head_dim, ck, key_mask)
         ctx = _attn_fp32(qh, kh, vh, pair_bias, head_dim**-0.5, ck, self.accurate_softmax)
         ttnn.deallocate(qh); ttnn.deallocate(kh); ttnn.deallocate(vh)
         return self._out(self._merge_heads(ctx), g_pad, s)  # [B, L, H*head_dim_pad]  (pad value dims are 0)
@@ -561,7 +569,7 @@ class DiffusionTransformerModel(Module):
         ttnn.deallocate(s_hat)
         return out
 
-    def _blocks_shoist(self, a, s, z):
+    def _blocks_shoist(self, a, s, z, key_mask=None):
         """The block loop under dit_shoist: each sub-block reads its adaLN windows and returns ungated; the gate
         window multiplies it into the residual in one op."""
         sc, sh, g = self._shoist(s)
@@ -570,7 +578,7 @@ class DiffusionTransformerModel(Module):
         for i, (attn, trans) in enumerate(zip(self.attn, self.trans)):
             for j, blk in ((2 * i, attn), (2 * i + 1, trans)):
                 terms = (W(sc, j), W(sh, j))
-                y = blk(x, s, z, terms) if blk is attn else blk(x, s, terms)
+                y = blk(x, s, z, terms, key_mask) if blk is attn else blk(x, s, terms)
                 x_new = _win_addcmul(x, y, W(g, j))
                 if x_new is None:
                     gj = W(g, j).cut()
@@ -584,7 +592,7 @@ class DiffusionTransformerModel(Module):
             ttnn.deallocate(t)
         return x
 
-    def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, z: ttnn.Tensor) -> ttnn.Tensor:
+    def __call__(self, a: ttnn.Tensor, s: ttnn.Tensor, z: ttnn.Tensor, key_mask=None) -> ttnn.Tensor:
         # dit_qkvf runs the attention at sdpa32_rows. The token stream is padded to it here, once a call, not
         # q, k and v in every block: rows are independent everywhere but the attention, and its mask
         # (`_sdpa32_mask`) hides the new keys. The same padding Protenix's and OpenFold3's token DiTs do.
@@ -593,11 +601,11 @@ class DiffusionTransformerModel(Module):
         if npad != n:
             a, s = (ttnn.pad(t, [(0, 0), (0, npad - n), (0, 0)], value=0.0) for t in (a, s))
         if lever("dit_shoist"):
-            x = self._blocks_shoist(a, s, z)
+            x = self._blocks_shoist(a, s, z, key_mask)
         else:
             x = a
             for attn, trans in zip(self.attn, self.trans):
-                x = ttnn.add(x, attn(x, s, z))
+                x = ttnn.add(x, attn(x, s, z, key_mask=key_mask))
                 x = ttnn.add(x, trans(x, s))
         if npad != n:
             out = ttnn.slice(x, [0, 0, 0], [int(x.shape[0]), n, int(x.shape[2])])
@@ -1241,21 +1249,21 @@ class DiffusionModuleModel(Module):
         self.token_norm_w = self.torch_to_tt("token_norm.weight")
         self.token_norm_b = self.torch_to_tt("token_norm.bias")
 
-    def _denoise(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid):
+    def _denoise(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask=None):
         # atom_l1: the step's linears write L1 where the output fits (placement only, the same bits). The DiT's
         # short-K and 512-row projections wait on their interleaved DRAM write: on a Galaxy chip at 1000 MHz
         # [4128, 128] x [128, 256] reads 59.9 us with a DRAM output and 30.5 us with an L1 one, [512, 768] x
         # [768, 3072] 103.2 vs 70.1 us, rel_l2 vs float64 equal (wdy).
         with atom_l1_linears():
-            return self._denoise_step(s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid)
+            return self._denoise_step(s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask)
 
-    def _denoise_step(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid):
+    def _denoise_step(self, s, z, atom_feats, r_input, cos, sin, band, scatter_m, gather_g, valid, key_mask):
         ck = self.compute_kernel_config
         lin = self._lin
         a, q_skip, c_skip = self.atom_encoder(atom_feats, cos, sin, band, scatter_m, r_input=r_input, valid=valid)
         s_step = ttnn.layer_norm(s, weight=self.s_step_norm_w, bias=self.s_step_norm_b, epsilon=1e-5, compute_kernel_config=ck)
         a = ttnn.add(a, lin(s_step, self.s_to_token_w))
-        a = self.token_transformer(a, s, z)
+        a = self.token_transformer(a, s, z, key_mask)
         a = ttnn.layer_norm(a, weight=self.token_norm_w, bias=self.token_norm_b, epsilon=1e-5, compute_kernel_config=ck)
         return self.atom_decoder(a, q_skip, c_skip, cos, sin, band, gather_g, valid=valid)
 
@@ -1271,10 +1279,10 @@ class DiffusionModuleModel(Module):
     # re-transferring z_trunk/relpos (~L²·256) and re-computing the pair
     # conditioning at every one of the ~20 sampling steps. ---
     def prepare(self, s_inputs, z_trunk, relpos, atom_feats, cos, sin, band,
-                scatter_m, gather_g, valid=None):
+                scatter_m, gather_g, valid=None, key_mask=None):
         self._ctx = dict(
             s_inputs=s_inputs, atom_feats=atom_feats, cos=cos, sin=sin, band=band,
-            scatter_m=scatter_m, gather_g=gather_g, valid=valid,
+            scatter_m=scatter_m, gather_g=gather_g, valid=valid, key_mask=key_mask,
             z=self.conditioning.cond_pair(z_trunk, relpos),  # cached pair conditioning
         )
         ttnn.deallocate(z_trunk); ttnn.deallocate(relpos)
@@ -1283,7 +1291,7 @@ class DiffusionModuleModel(Module):
         c = self._ctx
         s = self.conditioning.cond_single(c["s_inputs"], n_raw)
         out = self._denoise(s, c["z"], c["atom_feats"], r_input, c["cos"], c["sin"],
-                            c["band"], c["scatter_m"], c["gather_g"], c["valid"])
+                            c["band"], c["scatter_m"], c["gather_g"], c["valid"], c["key_mask"])
         ttnn.deallocate(s)
         return out
 
@@ -1502,12 +1510,13 @@ class InputsEmbedder(TorchWrapper):
         cos, sin = build_3d_rope_tables(ref_pos, ref_space_uid, 32, **ATOM_ROPE)
         band = swa_band(atom_mask, 64, self._from_torch, self.tt_device)
         valid = atom_mask.reshape(1, N, 1).float()
-        oh = F.one_hot(atom_to_token[0].long(), L).float() * atom_mask[0].float()[:, None]
+        # The atom-to-token mean runs at the token bucket: the extra tokens own no atom and are cut on the host.
+        oh = F.one_hot(atom_to_token[0].long(), L + pad_amount(L, PAD_MULTIPLE)).float() * atom_mask[0].float()[:, None]
         scatter_m = (oh / oh.sum(0).clamp(min=1)).t().unsqueeze(0)
         ft = self._from_torch
         a, _q, _c = self.module(ft(atom_feats.float()), ft(cos.float()), ft(sin.float()),
                                 band, ft(scatter_m.float()), valid=ft(valid))
-        a = self._to_torch(a)  # [B,L,384]
+        a = self._to_torch(a)[:, :L]  # [B,L,384]
         return torch.cat([a, aatype, profile, deletion_mean.unsqueeze(-1)], dim=-1)
 
 
@@ -1798,7 +1807,8 @@ class OuterProductMean(Module):
             x = ttnn.multiply(x, mf)
         return ttnn.chunk(x, 2, dim=-1)
 
-    def __call__(self, m, recip_nvalid, mf=None):  # m [B,L,M,128]; recip_nvalid [B,L,L,1]; mf [B,L,M,1] or None
+    def __call__(self, m, pair, recip_nvalid, mf=None):  # m [B,L,M,128]; recip_nvalid [B,L,L,1]; mf [B,L,M,1] or None
+        """`pair += outer_product_mean(m)`, in place."""
         ck = self.compute_kernel_config
         B, L, M = m.shape[0], m.shape[1], m.shape[2]
         # The LayerNorm transient is a full [B,L,M,128] (2 GiB at L=1024, M=8192);
@@ -1836,8 +1846,10 @@ class OuterProductMean(Module):
         # blocked: 2048*L^2 bytes, 4.50 GiB at L=1536.
         from tt_bio import tenstorrent
         chunk = tenstorrent.pair_row_tile(L)
+        done = [0]  # rows already in `pair`: a block re-run after a refusal resumes here and adds no row twice
+        blocked = lambda n: self._row_blocked(pair, a, b2, recip_nvalid, L, M, n, rows, done)
         if chunk:
-            return self._row_blocked(a, b2, recip_nvalid, L, M, chunk, rows)
+            return blocked(chunk)
         # `pair_row_tile` returns 0 on a big grid, so Blackhole runs this op in a single
         # pass -- which was right at every size it was measured at and is not at 1536.
         # `_rows` builds a [B, Bl*32, L*32] product, quadratic in L with a 32x blow-up on
@@ -1854,18 +1866,35 @@ class OuterProductMean(Module):
         # After the refusal, never before it, so every size that fits keeps its single pass.
         # The try/refuse/halve/remember loop itself is `tenstorrent.row_block_after_refusal`,
         # shared with the pair transition rather than written out again here.
-        return tenstorrent.row_block_after_refusal(
-            _OPM_ROWS_REFUSED, L,
-            lambda: rows(a, b2, recip_nvalid, L, M),
-            lambda n: self._row_blocked(a, b2, recip_nvalid, L, M, n, rows),
-            rows=_opm_fallback_rows(L), tag="opm")
+        def single():
+            u = rows(a, b2, recip_nvalid, L, M)
+            ttnn.add_(pair, u)
+            ttnn.deallocate(u)
 
-    def _row_blocked(self, a, b2, recip_nvalid, L, M, chunk, rows):
-        """`rows` (one of the `_rows*` paths) over `chunk`-row blocks. A further refusal is the caller's to shrink."""
-        outs = [rows(a[:, s:min(s + chunk, L), :, :], b2,
-                           recip_nvalid[:, s:min(s + chunk, L), :, :], L, M)
-                for s in range(0, L, chunk)]
-        return ttnn.concat(outs, dim=1)
+        tenstorrent.row_block_after_refusal(_OPM_ROWS_REFUSED, L, single, blocked, rows=_opm_fallback_rows(L), tag="opm")
+
+    def _row_blocked(self, pair, a, b2, recip_nvalid, L, M, chunk, rows, done):
+        """`pair += rows(...)` (one of the `_rows*` paths) over `chunk`-row blocks. A further refusal is the caller's to shrink.
+
+        Each block is added into its rows of `pair` and freed (`tt_bio/pair_add.py`, the bytes `add_` writes).
+        Joining the blocks first needs every block and the whole update live beside `pair`: at 1664 tokens
+        with a 16,384-row MSA Wormhole refused that join, 1.42 GB with 11.8 of 12.5 GB allocated."""
+        from tt_bio import ops, pair_add
+        inplace = not ops.taping() and pair_add.ok(pair, pair)
+        outs = []
+        for s in range(done[0], L, chunk):
+            e = min(s + chunk, L)
+            u = rows(a[:, s:e, :, :], b2, recip_nvalid[:, s:e, :, :], L, M)
+            if inplace:
+                pair_add.add_rows(pair, u, s)
+                ttnn.deallocate(u)
+                done[0] = e
+            else:
+                outs.append(u)
+        if outs:
+            u = ttnn.concat(outs, dim=1)
+            ttnn.add_(pair, u)
+            ttnn.deallocate(u)
 
 
 class MSAPairWeightedAveraging(Module):
@@ -1888,10 +1917,10 @@ class MSAPairWeightedAveraging(Module):
             {f"{k}.{t}": sd[f"{v}.{t}"] for k, v in names.items() for t in ("weight", "bias")
              if f"{v}.{t}" in sd}), compute_kernel_config)
 
-    def __call__(self, m, pair):
+    def __call__(self, m, pair, attn_mask=None):
         """Returns `m + update`."""
         mt = ttnn.permute(m, (0, 2, 1, 3))
-        o = self.pwa(mt, pair)
+        o = self.pwa(mt, pair, attn_mask=attn_mask)
         ttnn.deallocate(mt)
         u = ttnn.permute(o, (0, 2, 1, 3))
         ttnn.deallocate(o)
@@ -1933,26 +1962,22 @@ class MSAEncoderBlock(Module):
         ffn = self._ffns[name, False]
         if name == "msa_transition":
             return _msa_transition_residual(x, ffn)
-        u = ffn(x)
-        ttnn.add_(x, u)
-        ttnn.deallocate(u)
+        ffn.add_into(x)
         return x
 
-    def __call__(self, m, pair, recip_nvalid, mf=None):
+    def __call__(self, m, pair, recip_nvalid, mf=None, pair_mask=None, attn_mask=None):
         # `pair` is the encoder's own tensor (block 0 gets MSAEncoder.forward's upload), so every
         # residual adds in place. A fresh sum is a third pair tensor beside the MSA: 3abq at 1536
         # with its MSA was refused the pair-transition sum, 1193803776 B against a 64.7 MiB/bank
         # largest block.
-        u = self.opm(m, recip_nvalid, mf)
-        ttnn.add_(pair, u)
-        ttnn.deallocate(u)
+        self.opm(m, pair, recip_nvalid, mf)
         if not self.is_final:
-            m = self.mpwa(m, pair)  # residual included
+            m = self.mpwa(m, pair, attn_mask=attn_mask)  # residual included
             m = self._residual("msa_transition", m)
-        for f in (lambda z: self.tri_out(z, None), lambda z: self.tri_in(z, None)):
-            u = f(pair)
-            ttnn.add_(pair, u)
-            ttnn.deallocate(u)
+        # The trunk's form: a row-blocked update goes into the pair's rows, never a second pair beside it
+        # (1664 tokens with a 16,384-row MSA was refused that update on Wormhole, 118 MiB a bank with 177 free).
+        pair = self.tri_out(pair, pair_mask, add_to_input=True)
+        pair = self.tri_in(pair, pair_mask, add_to_input=True)
         return m, self._residual("pair_transition", pair)
 
 
@@ -1973,7 +1998,7 @@ class MSAEncoderModel(Module):
             for i in range(n_layers)
         ]
 
-    def __call__(self, x_pair, x_inputs, m_feat, recip_nvalid, mf=None):
+    def __call__(self, x_pair, x_inputs, m_feat, recip_nvalid, mf=None, pair_mask=None, attn_mask=None):
         ck = self.compute_kernel_config
         lin = self._lin
         m = ttnn.add(lin(m_feat, self.embed_w), ttnn.unsqueeze(lin(x_inputs, self.project_w), 2))
@@ -1981,7 +2006,7 @@ class MSAEncoderModel(Module):
         ttnn.deallocate(m_feat)
         pair = x_pair
         for block in self.blocks:
-            m, pair = block(m, pair, recip_nvalid, mf)
+            m, pair = block(m, pair, recip_nvalid, mf, pair_mask=pair_mask, attn_mask=attn_mask)
         return pair
 
 
@@ -1995,18 +2020,44 @@ class MSAEncoder(TorchWrapper):
     def _create_module(self, weights: WeightScope) -> MSAEncoderModel:
         return MSAEncoderModel(self.n_layers, self.n_heads_msa, self.msa_head_width, weights, self.compute_kernel_config)
 
-    def forward(self, x_pair, x_inputs, msa_oh, has_deletion, deletion_value, msa_mask, to_host=True):
+    def forward(self, x_pair, x_inputs, msa_oh, has_deletion, deletion_value, msa_mask, to_host=True, pad_to=None):
         """`to_host=False` returns the device pair, for a caller that keeps the injection on the chip."""
+        L = int(x_inputs.shape[1])
+        Lp = int(x_pair.shape[1]) if isinstance(x_pair, ttnn.Tensor) else (int(pad_to) if pad_to is not None else L)
+        pad = Lp - L
         m_feat = torch.cat([msa_oh, has_deletion.unsqueeze(-1), deletion_value.unsqueeze(-1)], dim=-1)  # [B,L,M,35]
         mask_f = msa_mask.float()
-        n_valid = (mask_f @ mask_f.transpose(-1, -2)).clamp(min=1.0).unsqueeze(-1)  # [B,L,L,1]
+        all_valid = bool(mask_f.all())
+        if pad > 0:
+            x_inputs = F.pad(x_inputs, (0, 0, 0, pad))
+            m_feat = F.pad(m_feat, (0, 0, 0, 0, 0, pad))
+            mask_f = F.pad(mask_f, (0, 0, 0, pad))
+            if not isinstance(x_pair, ttnn.Tensor) and x_pair.shape[1] == L:
+                x_pair = F.pad(x_pair, (0, 0, 0, pad, 0, pad))
+        n_valid = (mask_f @ mask_f.transpose(-1, -2)).clamp(min=1.0).unsqueeze(-1)  # [B,Lp,Lp,1]
         ft = self._from_torch
         # An all-ones mask (no column masking) multiplies by one: skip it.
-        mf = None if bool(mask_f.all()) else ft(mask_f.unsqueeze(-1))
+        mf = None if all_valid else ft(mask_f.unsqueeze(-1))
+        pair_mask = attn_mask = None
+        if pad > 0:
+            pm = torch.zeros(1, Lp, Lp)
+            pm[:, :L, :L] = 1.0
+            pair_mask = ft(pm)
+            am = torch.zeros(1, 1, 1, Lp)
+            am[:, :, :, L:] = -1e9
+            attn_mask = ft(am)
         # A device x_pair (ESMFold2's z_init built on the device) is copied: the blocks update the pair in place.
         xp = ttnn.clone(x_pair) if isinstance(x_pair, ttnn.Tensor) else ft(x_pair)
-        out = self.module(xp, ft(x_inputs), ft(m_feat.float()), ft((1.0 / n_valid).float()), mf)
-        return self._to_torch(out) if to_host else out
+        out = self.module(xp, ft(x_inputs), ft(m_feat.float()), ft((1.0 / n_valid).float()), mf,
+                          pair_mask=pair_mask, attn_mask=attn_mask)
+        if pair_mask is not None:
+            ttnn.deallocate(pair_mask)
+        if attn_mask is not None:
+            ttnn.deallocate(attn_mask)
+        if to_host:
+            res = self._to_torch(out)
+            return res[:, :L, :L] if pad > 0 else res
+        return out
 
 
 # ===========================================================================
@@ -2136,7 +2187,7 @@ class StructureHead(TorchWrapper):
             self.release()
 
     def prepare(self, z_trunk, s_inputs, relpos, ref_pos, ref_charge, ref_mask, ref_element,
-                ref_atom_name_chars, ref_space_uid, tok_idx):
+                ref_atom_name_chars, ref_space_uid, tok_idx, n_real=None):
         # Build the step-invariant tensors ONCE and keep them resident on the
         # device until release(): the pair conditioning, atom features,
         # 3D-RoPE / band / scatter / gather tables. Only the (tiny) noisy coords
@@ -2145,6 +2196,9 @@ class StructureHead(TorchWrapper):
         # sample chunk: the fp32 z_trunk upload is one contiguous L²·256·4 B
         # request, and re-making it per chunk is what failed 1152 tokens x 2
         # samples on Wormhole once the first chunk had fragmented DRAM.
+        #
+        # `n_real`: the token count when z_trunk, s_inputs and relpos arrive padded to the token bucket. No atom
+        # maps to a pad token, so the atom side never reads one; the token DiT must not attend to them (key_mask).
         dmm = self.module
         B, N, L = ref_pos.shape[0], ref_pos.shape[1], s_inputs.shape[1]
         ft = self._from_torch
@@ -2159,9 +2213,14 @@ class StructureHead(TorchWrapper):
         gather_g = oh.unsqueeze(0)
         scatter_m = (oh / oh.sum(0).clamp(min=1)).t().unsqueeze(0)
         relpos = relpos.device(self.tt_device) if isinstance(relpos, PairLookup) else ft(relpos)
+        key_mask = None
+        if n_real is not None and n_real != L:
+            key_mask = torch.zeros(1, 1, 1, L)
+            key_mask[..., n_real:] = _SDPA32_PAD_MASK
+            key_mask = ft(key_mask)
         dmm.prepare(ft(s_inputs), z_trunk if isinstance(z_trunk, ttnn.Tensor) else ft(z_trunk), relpos, ft(atom_feats.float()),
                     ft(cos.float()), ft(sin.float()), band,
-                    ft(scatter_m.float()), ft(gather_g.float()), ft(valid))
+                    ft(scatter_m.float()), ft(gather_g.float()), ft(valid), key_mask)
         self._base, self._ref_mask, self._n_atoms = dmm._ctx, ref_mask, N
 
     def draw(self, steps=14, seed=0, multiplicity=1):

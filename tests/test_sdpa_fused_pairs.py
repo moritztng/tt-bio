@@ -137,8 +137,9 @@ def test_padded_pairs_at_736_lead_with_the_measured_best():
 
 
 def _clear_pair_memos():
-    for f in (TS.fused_pairs, getattr(TS, "_ranked_pairs", None)):
-        if f is not None:
+    for f in (TS.fused_pairs, getattr(TS, "_fused_pairs", None),
+              getattr(TS, "_ranked_pairs", None), getattr(TS, "_costed_pairs", None)):
+        if f is not None and hasattr(f, "cache_clear"):
             f.cache_clear()
 
 

@@ -22,10 +22,13 @@ rows stay finite and are dropped by the emit mask after the head).
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 import ttnn
 
-from ..tenstorrent import Module
+from .. import ops
+from ..tenstorrent import Module, fused_sdpa
 from ..token_axis import TILE, bucketed_width
 from . import ae_fold as AF
 
@@ -37,20 +40,92 @@ def _ckc():
     return ttnn.WormholeComputeKernelConfig(**_PRECISE)
 
 
+def _mesh_world(device) -> int:
+    if device is None:
+        return 1
+    fn = getattr(device, "get_num_devices", None)
+    return int(fn()) if callable(fn) else 1
+
+
+def _read_sharded(tt_tensor, device=None):
+    dev = tt_tensor.device() if device is None else device
+    if _mesh_world(dev) > 1:
+        return ttnn.to_torch(tt_tensor, mesh_composer=ttnn.ConcatMeshToTensor(dev, dim=0))
+    return ttnn.to_torch(tt_tensor)
+
+
 class AEHalf(Module):
     """One folded AE half (`ae_fold.fold(sd, part)`) resident on the device."""
 
-    def __init__(self, folded: dict):
+    def __init__(self, folded: dict, *, fast_on_device: bool = False):
         super().__init__({}, _ckc())
         dev = self.device
+        self._fast_dev = bool(fast_on_device or _mesh_world(dev) > 1)
+        self._tracer = None
+        self._ae_seen: dict[tuple[int, int], int] = {}
+        self._ae_traces: dict[tuple[int, int], Any] = {}
         w = lambda t, dt=ttnn.bfloat16: ttnn.from_torch(t.float().contiguous(), dtype=dt,  # noqa: E731
                                                        layout=ttnn.TILE_LAYOUT, device=dev)
         row = lambda t: w(t.reshape(1, -1), ttnn.float32)  # noqa: E731  (a linear's bias)
         vec = row  # a layer norm's affine, [1, D] fp32 like a bias
         self.ones = w(torch.ones(TILE, 1))  # the last 32-term reduction of `_row_mean`
-        self.in_w = folded["in_w"].float().T.contiguous()  # host fp32, see the module docstring
-        self.n_feat = self.in_w.shape[0]
+        in_w_t = folded["in_w"].float().T.contiguous()  # [F, D]
+        self.n_feat = int(in_w_t.shape[0])
         self.layers = []
+
+        if self._fast_dev:
+            self._ckc_ln = ttnn.WormholeComputeKernelConfig(
+                math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False,
+                fp32_dest_acc_en=True, packer_l1_acc=False,
+            )
+            _minmm_cls = getattr(ttnn, "MinimalMatmulConfig", None)
+            _has_minmm = _minmm_cls is not None and hasattr(getattr(ttnn, "experimental", None), "minimal_matmul")
+            self._mm_cfg = (
+                _minmm_cls(
+                    M_block_size=4, K_block_size=4, N_block_size=4,
+                    subblock_h=2, subblock_w=2,
+                    compute_with_storage_grid_size=dev.compute_with_storage_grid_size(),
+                )
+                if _has_minmm else None
+            )
+            row_bf16 = lambda t: w(t.reshape(1, -1), ttnn.bfloat16)  # noqa: E731
+
+            def _split_hilo(t_f32: torch.Tensor):
+                t_f32 = t_f32.float().contiguous()
+                hi = t_f32.to(torch.bfloat16)
+                lo = (t_f32 - hi.float()).to(torch.bfloat16)
+                return (
+                    ttnn.from_torch(hi, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
+                    ttnn.from_torch(lo, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev),
+                )
+
+            self.f_pad = bucketed_width(self.n_feat, TILE)
+            in_w_pad = torch.zeros(self.f_pad, in_w_t.shape[1], dtype=torch.float32)
+            in_w_pad[:self.n_feat] = in_w_t
+            self.in_w_hi, self.in_w_lo = _split_hilo(in_w_pad)
+            for L in folded["layers"]:
+                w1a, w1g = L["w1"].chunk(2)
+                layer = {
+                    "ln1_w": vec(L["ln1_w"]), "ln1_b": vec(L["ln1_b"]),
+                    "node_w": vec(L["node_w"]), "node_b": vec(L["node_b"]),
+                    "q_ln_w": vec(L["q_ln_w"]), "q_ln_b": vec(L["q_ln_b"]),
+                    "k_ln_w": vec(L["k_ln_w"]), "k_ln_b": vec(L["k_ln_b"]),
+                    "ln2_w": vec(L["ln2_w"]), "ln2_b": vec(L["ln2_b"]),
+                    "qkv_w": w(L["qkv_w"].T),
+                    "qkv_b": row_bf16(L["qkv_b"]) if self._mm_cfg is not None else row(L["qkv_b"]),
+                    "g_w": w(L["g_w"].T),
+                    "g_b": row_bf16(L["g_b"]) if self._mm_cfg is not None else row(L["g_b"]),
+                    "o_w": w(L["o_w"].T),
+                    "o_b": row_bf16(L["o_b"]) if self._mm_cfg is not None else row(L["o_b"]),
+                    "w1a": w(w1a.T), "w1g": w(w1g.T),
+                    "w2": w(L["w2"].T),
+                }
+                self.layers.append(layer)
+            self.head_w_hi, self.head_w_lo = _split_hilo(folded["head_w"].T)
+            self.head_b = row(folded["head_b"])
+            return
+
+        self.in_w = in_w_t  # host fp32, see the module docstring
         hw = lambda t: t.float().T.contiguous()  # noqa: E731  (host fp32 copy for the common rows)
         for L in folded["layers"]:
             q_w, k_w, v_w = L["qkv_w"].chunk(3)
@@ -69,6 +144,8 @@ class AEHalf(Module):
             }
             for n, (wt, bt) in mats.items():
                 layer[n] = w(wt.T)
+                if bt is not None:
+                    layer[n + "_b"] = row(bt)
                 layer[n + "_h"] = (hw(wt), None if bt is None else bt.float())
             self.layers.append(layer)
         self.head_w = folded["head_w"].float().T.contiguous()  # host fp32, see the module docstring
@@ -135,6 +212,43 @@ class AEHalf(Module):
 
     def _block(self, L, x, bias, kmean):
         ckc = self.compute_kernel_config
+        if ops.taping():
+            dt = getattr(self, "_train_dtype", ttnn.float32)
+            tckc = getattr(self, "_train_ckc", ckc)
+            if dt == ttnn.float32:
+                lin = self._lin32
+            else:
+                lin = lambda a, w, b=None: ttnn.linear(a, w, bias=b, dtype=dt, compute_kernel_config=tckc)  # noqa: E731
+            h1 = ttnn.layer_norm(x, weight=L["ln1_w"], bias=L["ln1_b"], epsilon=AF.LN_EPS)
+            h = ttnn.layer_norm(h1, weight=L["node_w"], bias=L["node_b"], epsilon=AF.LN_EPS)
+            q = ttnn.layer_norm(self._lin32(h, L["q"], L["q_b"]), weight=L["q_ln_w"], bias=L["q_ln_b"], epsilon=AF.LN_EPS)
+            k = ttnn.layer_norm(self._lin32(h, L["k"], L["k_b"]), weight=L["k_ln_w"], bias=L["k_ln_b"], epsilon=AF.LN_EPS)
+            if dt != ttnn.float32:
+                q = ttnn.typecast(q, dt)
+                k = ttnn.typecast(k, dt)
+            v = lin(h, L["v"], L["v_b"])
+            qkv = ttnn.concat([q, k, v], dim=-1)
+            q, k, v = self._split_heads(qkv, AF.HEADS)
+            if getattr(self, "_train_sdpa", False):
+                b_sdpa = ttnn.typecast(bias, ttnn.bfloat16) if getattr(bias, "dtype", None) == ttnn.float32 else bias
+                o = self._merge_heads(
+                    fused_sdpa(
+                        q, k, v, attn_mask=b_sdpa, is_causal=False, scale=AF.DH ** -0.5,
+                        compute_kernel_config=tckc,
+                    )
+                )
+            else:
+                kt = ttnn.permute(k, (0, 1, 3, 2))
+                s = ttnn.matmul(q, kt, dtype=dt, compute_kernel_config=tckc)
+                s = ttnn.add(ttnn.multiply(s, AF.DH ** -0.5), bias)
+                p = ttnn.softmax(s, dim=-1, numeric_stable=True, compute_kernel_config=tckc)
+                o = self._merge_heads(ttnn.matmul(p, v, dtype=dt, compute_kernel_config=tckc))
+            g = ttnn.sigmoid(lin(h, L["g"], L["g_b"]))
+            x2 = ttnn.add(x, lin(ttnn.multiply(o, g), L["o"], L["o_b"]))
+            t = ttnn.layer_norm(x2, weight=L["ln2_w"], bias=L["ln2_b"], epsilon=AF.LN_EPS)
+            u = lin(t, L["w1a"])
+            gate = ttnn.silu(lin(t, L["w1g"]))
+            return ttnn.add(x2, lin(ttnn.multiply(u, gate), L["w2"]))
         h1 = self._ln(x, L["ln1_w"], L["ln1_b"])  # the folded adaLN
         h0 = self._ln(h1, L["node_w"], L["node_b"])
         ttnn.deallocate(h1)
@@ -190,11 +304,301 @@ class AEHalf(Module):
         ttnn.deallocate(ug); ttnn.deallocate(x2)
         return out
 
+    def forward_blocks(self, x, bias, kmean=None):
+        """Run the 12 transformer blocks on a device tensor x [B, Np, D]."""
+        for L in self.layers:
+            x = self._block(L, x, bias, kmean)
+        return x
+
+    def forward_full_taped(self, feats, in_w, att_dev, bias, head_w, head_b, dt):
+        """Run in_w -> blocks -> final LN -> head_w+head_b wholly on device under tape."""
+        x = ttnn.multiply(self._lin(feats, in_w, dtype=dt), att_dev)
+        out = self.forward_blocks(x, bias)
+        out_ln = ttnn.layer_norm(out, epsilon=AF.LN_EPS)
+        return self._lin(out_ln, head_w, bias=head_b, dtype=ttnn.float32)
+
+    # ------------------------------------------------------------------
+    # Pure on-device common-mode + bf16 hi/lo path (SPMD & MeshTrace safe)
+    # ------------------------------------------------------------------
+
+    def set_tracer(self, tracer) -> None:
+        """Attach an ``SPMDMeshTracer`` so ``forward_prepared`` captures a MeshTrace once the DRAM hole is ready."""
+        self._tracer = tracer
+
+    def _minmm(self, a, wt, bias=None, *, out_dt=ttnn.bfloat16, act=None):
+        """HiFi4 fp32-acc minimal_matmul on the full compute grid (fallback to ttnn.linear)."""
+        ckc = self.compute_kernel_config
+        if self._mm_cfg is not None:
+            a_in = ttnn.typecast(a, ttnn.bfloat16) if a.dtype != ttnn.bfloat16 else a
+            kw = {"fused_activation": ttnn.UnaryWithParam(act)} if act is not None else {}
+            y = ttnn.experimental.minimal_matmul(
+                a_in, wt, bias_tensor=bias, config=self._mm_cfg,
+                compute_kernel_config=ckc, dtype=out_dt, **kw,
+            )
+            if a_in is not a:
+                ttnn.deallocate(a_in)
+            return y
+        y = ttnn.linear(a, wt, bias=bias, dtype=out_dt, compute_kernel_config=ckc)
+        if act == ttnn.UnaryOpType.SIGMOID:
+            y2 = ttnn.sigmoid(y); ttnn.deallocate(y); return y2
+        if act == ttnn.UnaryOpType.SILU:
+            y2 = ttnn.silu(y); ttnn.deallocate(y); return y2
+        return y
+
+    def _mm_hilo(self, a, w_hi, w_lo, bias=None):
+        """fp32-accurate linear ``a @ (w_hi + w_lo) (+ bias)`` 100% on device via bf16 hi/lo split."""
+        ckc = self.compute_kernel_config
+        a_hi = ttnn.typecast(a, ttnn.bfloat16)
+        a_lo = ttnn.typecast(ttnn.subtract(a, ttnn.typecast(a_hi, ttnn.float32)), ttnn.bfloat16)
+        if self._mm_cfg is not None:
+            p1 = ttnn.experimental.minimal_matmul(
+                a_hi, w_hi, config=self._mm_cfg, compute_kernel_config=ckc, dtype=ttnn.float32,
+            )
+            p2 = ttnn.experimental.minimal_matmul(
+                a_hi, w_lo, config=self._mm_cfg, compute_kernel_config=ckc, dtype=ttnn.float32,
+            )
+            p3 = ttnn.experimental.minimal_matmul(
+                a_lo, w_hi, config=self._mm_cfg, compute_kernel_config=ckc, dtype=ttnn.float32,
+            )
+            ttnn.deallocate(a_hi); ttnn.deallocate(a_lo)
+            y = ttnn.add(p1, p2)
+            ttnn.deallocate(p1); ttnn.deallocate(p2)
+            y2 = ttnn.add(y, p3)
+            ttnn.deallocate(y); ttnn.deallocate(p3)
+            if bias is not None:
+                y3 = ttnn.add(y2, bias)
+                ttnn.deallocate(y2)
+                return y3
+            return y2
+        p1 = ttnn.linear(a_hi, w_hi, bias=bias, dtype=ttnn.float32, compute_kernel_config=ckc)
+        p2 = ttnn.matmul(a_hi, w_lo, dtype=ttnn.float32, compute_kernel_config=ckc)
+        p3 = ttnn.matmul(a_lo, w_hi, dtype=ttnn.float32, compute_kernel_config=ckc)
+        ttnn.deallocate(a_hi); ttnn.deallocate(a_lo)
+        y = ttnn.add(p1, p2)
+        ttnn.deallocate(p1); ttnn.deallocate(p2)
+        y2 = ttnn.add(y, p3)
+        ttnn.deallocate(y); ttnn.deallocate(p3)
+        return y2
+
+    def _block_dev(self, L, x, bias, kmean):
+        """One AE transformer block 100% on device (SPMD + MeshTrace safe, PCC >= 0.99995)."""
+        ckc = self.compute_kernel_config
+        ln_ckc = self._ckc_ln
+        h1 = ttnn.layer_norm(x, weight=L["ln1_w"], bias=L["ln1_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
+        h = ttnn.layer_norm(h1, weight=L["node_w"], bias=L["node_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
+        ttnn.deallocate(h1)
+        h_bf = ttnn.typecast(h, ttnn.bfloat16) if h.dtype != ttnn.bfloat16 else h
+        if h_bf is not h:
+            ttnn.deallocate(h)
+
+        qkv = self._minmm(h_bf, L["qkv_w"], L["qkv_b"], out_dt=ttnn.float32)
+        B, Np, _ = (int(d) for d in qkv.shape)
+        q0 = ttnn.slice(qkv, [0, 0, 0], [B, Np, AF.D])
+        k0 = ttnn.slice(qkv, [0, 0, AF.D], [B, Np, 2 * AF.D])
+        v = ttnn.slice(qkv, [0, 0, 2 * AF.D], [B, Np, 3 * AF.D])
+        ttnn.deallocate(qkv)
+
+        q = ttnn.layer_norm(q0, weight=L["q_ln_w"], bias=L["q_ln_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
+        ttnn.deallocate(q0)
+        k = ttnn.layer_norm(k0, weight=L["k_ln_w"], bias=L["k_ln_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
+        ttnn.deallocate(k0)
+        k_mean = ttnn.matmul(kmean, k, dtype=ttnn.float32, compute_kernel_config=ckc)
+        k_c = ttnn.subtract(k, k_mean)
+        ttnn.deallocate(k_mean); ttnn.deallocate(k)
+
+        qkv2 = ttnn.concat([q, k_c, v], dim=-1)
+        ttnn.deallocate(q); ttnn.deallocate(k_c); ttnn.deallocate(v)
+        qkv2_bf = ttnn.typecast(qkv2, ttnn.bfloat16)
+        ttnn.deallocate(qkv2)
+        q, k, v = self._split_heads(qkv2_bf, AF.HEADS)
+        ttnn.deallocate(qkv2_bf)
+        o_h = fused_sdpa(
+            q, k, v, attn_mask=bias, is_causal=False, scale=AF.DH ** -0.5, compute_kernel_config=ckc
+        )
+        ttnn.deallocate(q); ttnn.deallocate(k); ttnn.deallocate(v)
+        o = self._merge_heads(o_h)
+        ttnn.deallocate(o_h)
+
+        g = self._minmm(h_bf, L["g_w"], L["g_b"], out_dt=ttnn.bfloat16, act=ttnn.UnaryOpType.SIGMOID)
+        ttnn.deallocate(h_bf)
+        og = ttnn.multiply(o, g)
+        ttnn.deallocate(o); ttnn.deallocate(g)
+        o_proj = self._minmm(og, L["o_w"], L["o_b"], out_dt=ttnn.float32)
+        ttnn.deallocate(og)
+        x2 = ttnn.add(x, o_proj)
+        ttnn.deallocate(o_proj); ttnn.deallocate(x)
+
+        t = ttnn.layer_norm(x2, weight=L["ln2_w"], bias=L["ln2_b"], epsilon=AF.LN_EPS, compute_kernel_config=ln_ckc)
+        t_bf = ttnn.typecast(t, ttnn.bfloat16) if t.dtype != ttnn.bfloat16 else t
+        if t_bf is not t:
+            ttnn.deallocate(t)
+        u = self._minmm(t_bf, L["w1a"], out_dt=ttnn.bfloat16)
+        gate = self._minmm(t_bf, L["w1g"], out_dt=ttnn.bfloat16, act=ttnn.UnaryOpType.SILU)
+        ttnn.deallocate(t_bf)
+        ug = ttnn.multiply(u, gate)
+        ttnn.deallocate(u); ttnn.deallocate(gate)
+        mlp_out = self._minmm(ug, L["w2"], out_dt=ttnn.float32)
+        ttnn.deallocate(ug)
+        out = ttnn.add(x2, mlp_out)
+        ttnn.deallocate(mlp_out); ttnn.deallocate(x2)
+        return out
+
+    def _forward_on_device_cm(self, fd, att_d, bias_d, kmean_d):
+        """Run ``in_w -> 12 blocks -> final LN -> head_w`` 100% on device."""
+        x0 = self._mm_hilo(fd, self.in_w_hi, self.in_w_lo)
+        x = ttnn.multiply(x0, att_d)
+        ttnn.deallocate(x0)
+        for L in self.layers:
+            x = self._block_dev(L, x, bias_d, kmean_d)
+        xf = ttnn.layer_norm(x, epsilon=AF.LN_EPS, compute_kernel_config=self._ckc_ln)
+        ttnn.deallocate(x)
+        raw = self._mm_hilo(xf, self.head_w_hi, self.head_w_lo, self.head_b)
+        ttnn.deallocate(xf)
+        return raw
+
+    def _forward_from_rm(self, fd_rm, ad_rm, bd_rm, kd_rm):
+        """Tilize ROW_MAJOR device inputs on-chip (~0.14 ms on 32 chips) and run AE forward."""
+        fd = ttnn.tilize(fd_rm)
+        ad = ttnn.tilize_with_zero_padding(ad_rm)
+        bd = ttnn.tilize(bd_rm)
+        kd = ttnn.tilize_with_zero_padding(kd_rm)
+        raw = self._forward_on_device_cm(fd, ad, bd, kd)
+        ttnn.deallocate(fd); ttnn.deallocate(ad); ttnn.deallocate(bd); ttnn.deallocate(kd)
+        return raw
+
+    def prepare_inputs(self, feats: torch.Tensor, attend: torch.Tensor):
+        """Pure-CPU input padding & mask construction (thread-safe for background prefetch)."""
+        B, N, F = feats.shape
+        assert F == self.n_feat, (F, self.n_feat)
+        w = _mesh_world(self.device)
+        B_pad = B if w <= 1 or (B % w == 0) else ((B + w - 1) // w) * w
+        Np = bucketed_width(N, TILE)
+        feats_pad = torch.zeros(B_pad, Np, self.f_pad, dtype=torch.float32)
+        feats_pad[:B, :N, :F] = feats.float()
+        att = torch.zeros(B_pad, Np, dtype=torch.bool)
+        att[:B, :N] = attend
+        att_f = att.float().unsqueeze(-1).contiguous()
+        bias_h = AF.key_bias(att, torch.bfloat16).contiguous()  # [B_pad, 1, Np, Np] bf16
+        kmean_h = (att / att.sum(-1, keepdim=True).clamp_min(1)).float()[:, None, :].contiguous()
+        return (feats_pad, att_f, bias_h, kmean_h, B, B_pad, N, Np)
+
+    def forward_prepared(self, prepped) -> torch.Tensor:
+        """Execute ``prepare_inputs`` output on device (traced when ``SPMDMeshTracer`` hole is ready).
+
+        Uploads inputs in ROW_MAJOR layout via ``copy_host_to_device_tensor`` (skipping ~300 ms
+        single-threaded CPU tilization) and runs ``ttnn.tilize`` / ``ttnn.untilize`` on device
+        inside the MeshTrace (~0.14 ms across 32 chips).
+        """
+        feats_pad, att_f, bias_h, kmean_h, B, B_pad, N, Np = prepped
+        dev = self.device
+        key = (B_pad, Np)
+        tracer = self._tracer
+        can_trace = bool(tracer is not None and getattr(tracer, "enabled", False) and getattr(tracer, "_hole_ready", False))
+        mapper_kw = {"mesh_mapper": ttnn.ShardTensorToMesh(dev, dim=0)} if _mesh_world(dev) > 1 else {}
+        n_head = int(self.head_b.shape[-1])
+        use_rm_out = (n_head % TILE == 0)
+
+        def _put_rm(t_h: torch.Tensor, dt):
+            return ttnn.from_torch(
+                t_h.contiguous(), dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, **mapper_kw
+            )
+
+        def _h2d_rm(t_h: torch.Tensor, dt, dst_dev) -> None:
+            ht = ttnn.from_torch(
+                t_h.contiguous(), dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, **mapper_kw
+            )
+            ttnn.copy_host_to_device_tensor(ht, dst_dev)
+
+        if can_trace:
+            tr = self._ae_traces.get(key)
+            if tr is not None and tr != "eager":
+                _h2d_rm(feats_pad, ttnn.float32, tr["fd"])
+                _h2d_rm(att_f, ttnn.float32, tr["ad"])
+                _h2d_rm(bias_h, ttnn.bfloat16, tr["bd"])
+                _h2d_rm(kmean_h, ttnn.float32, tr["kd"])
+                ttnn.execute_trace(dev, tr["tid"], cq_id=0, blocking=False)
+                tracer.stats["ae_replay"] = tracer.stats.get("ae_replay", 0) + 1
+                return _read_sharded(tr["out"], dev).float()[:B, :N]
+
+            if tr != "eager" and self._ae_seen.get(key, 0) >= 1:
+                bufs = []
+                try:
+                    fd_buf = _put_rm(feats_pad, ttnn.float32); bufs.append(fd_buf)
+                    ad_buf = _put_rm(att_f, ttnn.float32); bufs.append(ad_buf)
+                    bd_buf = _put_rm(bias_h, ttnn.bfloat16); bufs.append(bd_buf)
+                    kd_buf = _put_rm(kmean_h, ttnn.float32); bufs.append(kd_buf)
+                    out_layout = ttnn.ROW_MAJOR_LAYOUT if use_rm_out else ttnn.TILE_LAYOUT
+                    out_buf = ttnn.from_torch(
+                        torch.zeros(B_pad, Np, n_head, dtype=torch.float32),
+                        dtype=ttnn.float32, layout=out_layout, device=dev, **mapper_kw,
+                    ); bufs.append(out_buf)
+                    # Warm tilize/untilize + copy for exact shapes before fenced trace capture.
+                    w_raw = self._forward_from_rm(fd_buf, ad_buf, bd_buf, kd_buf)
+                    if use_rm_out:
+                        w_u = ttnn.untilize(w_raw)
+                        ttnn.copy(w_u, out_buf)
+                        ttnn.deallocate(w_u)
+                    else:
+                        ttnn.copy(w_raw, out_buf)
+                    ttnn.deallocate(w_raw)
+                    ttnn.synchronize_device(dev)
+
+                    def _cap_ae():
+                        raw_c = self._forward_from_rm(fd_buf, ad_buf, bd_buf, kd_buf)
+                        if use_rm_out:
+                            u_c = ttnn.untilize(raw_c)
+                            ttnn.deallocate(raw_c)
+                            ttnn.copy(u_c, out_buf)
+                            ttnn.deallocate(u_c)
+                        else:
+                            ttnn.copy(raw_c, out_buf)
+                            ttnn.deallocate(raw_c)
+
+                    # Capture inside SPMDTracer's fenced TraceScratch hole so replay
+                    # intermediates never overlap eager tensors (e.g. acc_dev_grads).
+                    tid = tracer._capture_runs([_cap_ae])[0]
+                    for sl in bufs:
+                        tracer._owned_slots.append(sl)
+                        tracer._owned_ids.add(id(sl))
+                    self._ae_traces[key] = {
+                        "tid": tid, "fd": fd_buf, "ad": ad_buf, "bd": bd_buf, "kd": kd_buf, "out": out_buf,
+                    }
+                    ttnn.execute_trace(dev, tid, cq_id=0, blocking=False)
+                    return _read_sharded(out_buf, dev).float()[:B, :N]
+                except Exception as exc:
+                    for sl in bufs:
+                        try:
+                            ttnn.deallocate(sl)
+                        except Exception:
+                            pass
+                    self._ae_traces[key] = "eager"
+                    if hasattr(tracer, "refusal_reasons"):
+                        tracer.refusal_reasons.append(f"ae_encode{key}: {type(exc).__name__}: {exc}")
+
+        self._ae_seen[key] = self._ae_seen.get(key, 0) + 1
+        fd = _put_rm(feats_pad, ttnn.float32)
+        ad = _put_rm(att_f, ttnn.float32)
+        bd = _put_rm(bias_h, ttnn.bfloat16)
+        kd = _put_rm(kmean_h, ttnn.float32)
+        raw_d = self._forward_from_rm(fd, ad, bd, kd)
+        ttnn.deallocate(fd); ttnn.deallocate(ad); ttnn.deallocate(bd); ttnn.deallocate(kd)
+        if use_rm_out:
+            out_u = ttnn.untilize(raw_d)
+            ttnn.deallocate(raw_d)
+            out = _read_sharded(out_u, dev).float()[:B, :N]
+            ttnn.deallocate(out_u)
+        else:
+            out = _read_sharded(raw_d, dev).float()[:B, :N]
+            ttnn.deallocate(raw_d)
+        return out
+
     def __call__(self, feats: torch.Tensor, attend: torch.Tensor) -> torch.Tensor:
         """`feats` [B, N, n_feat], `attend` [B, N] bool -> raw head output [B, N, n_head] fp32 (host).
 
         Pads the token axis to the 32-bucket; padded tokens are masked keys, so the valid rows equal
         the unpadded forward."""
+        if self._fast_dev:
+            return self.forward_prepared(self.prepare_inputs(feats, attend))
         B, N, F = feats.shape
         assert F == self.n_feat, (F, self.n_feat)
         Np = bucketed_width(N, TILE)
@@ -208,8 +612,7 @@ class AEHalf(Module):
         kmean = (att / att.sum(-1, keepdim=True).clamp_min(1)).float()[:, None, :]  # [B, 1, Np]
         kmean = ttnn.from_torch(kmean, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
         x = ttnn.from_torch(f, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=dev)
-        for L in self.layers:
-            x = self._block(L, x, bias, kmean)
+        x = self.forward_blocks(x, bias, kmean)
         ttnn.deallocate(bias)
         ttnn.deallocate(kmean)
         out = ttnn.to_torch(x).float()[:, :N]
@@ -223,26 +626,43 @@ class RFD4AutoEncoder:
     Batches are upstream's (the keys `ae_fold.encoder_features` / `decoder_features` read), any
     number of designs along dim 0."""
 
-    def __init__(self, state_dict: dict, parts=("encoder", "decoder")):
+    def __init__(self, state_dict: dict, parts=("encoder", "decoder"), *, fast_encoder: bool = False):
         self.tab = AF.tables()
         self.folded = {p: AF.fold(state_dict, p, torch.float32) for p in parts}
-        self.dev = {p: AEHalf(self.folded[p]) for p in parts}
+        self.dev = {p: AEHalf(self.folded[p], fast_on_device=(fast_encoder and p == "encoder")) for p in parts}
         #: Designs the decoder ran a forward on, counted per call (`DesignEngine.counted`).
         self.decoded = 0
 
     @classmethod
-    def from_checkpoint(cls, path: str, parts=("encoder", "decoder")):
+    def from_checkpoint(cls, path: str, parts=("encoder", "decoder"), *, fast_encoder: bool = False):
         # The released .ckpt is a Lightning pickle with an omegaconf config, as upstream loads it.
         sd = torch.load(path, map_location="cpu", weights_only=False)["state_dict"]
-        return cls(sd, parts)
+        return cls(sd, parts, fast_encoder=fast_encoder)
 
-    def encode(self, batch: dict, noise: torch.Tensor | None = None) -> dict:
+    def set_tracer(self, tracer) -> None:
+        if "encoder" in self.dev:
+            self.dev["encoder"].set_tracer(tracer)
+
+    def prepare_encode(self, batch: dict):
+        """Pure-CPU feature extraction + padding for ``encode_prepared`` (thread-safe)."""
         attend, emit = AF.ae_masks(batch)
-        raw = self.dev["encoder"](AF.encoder_features(batch, self.folded["encoder"]["emb"]), attend)
+        feats = AF.encoder_features(batch, self.folded["encoder"]["emb"])
+        enc = self.dev["encoder"]
+        if enc._fast_dev:
+            return (enc.prepare_inputs(feats, attend), emit, True)
+        return ((feats, attend), emit, False)
+
+    def encode_prepared(self, prepared, noise: torch.Tensor | None = None) -> dict:
+        payload, emit, is_fast = prepared
+        enc = self.dev["encoder"]
+        raw = enc.forward_prepared(payload) if is_fast else enc(*payload)
         raw = raw * emit[..., None]
         mean, log_scale = raw.chunk(2, -1)
         z = mean if noise is None else mean + noise.float() * torch.exp(log_scale)
         return {"mean": mean, "log_scale": log_scale, "z_latent": z * emit[..., None], "emit_mask": emit}
+
+    def encode(self, batch: dict, noise: torch.Tensor | None = None) -> dict:
+        return self.encode_prepared(self.prepare_encode(batch), noise=noise)
 
     def decode_raw(self, batch: dict) -> dict:
         """`DecoderTransformer.forward`'s outputs."""

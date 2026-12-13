@@ -136,7 +136,7 @@ if A["kind"] == "galaxy":
         out["healthy"] = len([n for n in os.listdir("/dev/tenstorrent") if n.isdigit()]) - bad
     q = [os.path.basename(f) for f in glob.glob(P + "/queue/*.sh")]
     out["queued"] = sum(1 for n in q if n[0] in "012345678")
-    out["qprio"] = [sum(1 for n in q if n[0] == str(d)) for d in range(9)]
+    out["qprio"] = [sum(1 for n in q if n[0] == str(d)) for d in range(10)]
     out["paused"] = os.path.exists(P + "/PAUSE") or not A.get("lend") and os.path.exists(P + "/RETURNED")
     # the agent lends only while its pool holds queued work (lend/want), so a lend box with an empty pool reads 0 chips
     # and the feed never gave it any: 11-23 .107/.108/.110 lent nothing for 3 h while .111 held 149 queued and ~170
@@ -198,7 +198,7 @@ else:
             out["arc"].append({"card": c, "at": int(b.rsplit(".", 1)[1]), "result": open(b + ".result").read().strip()})
         elif os.path.exists("/proc/" + open(f).read().strip()):
             out["arc_busy"].append(c)
-    out["healthy"] = len(cards); out["cards"] = cards; queued = 0; held = set(); out["qprio"] = [0] * 9
+    out["healthy"] = len(cards); out["cards"] = cards; queued = 0; held = set(); out["qprio"] = [0] * 10
     # an ended job older than a day was accounted long ago (the feed reads every 10 min); tailing every one of them
     # each tick timed the qb2 probe out at 120 s on 10-25 with 3357 records, and the box got no work. Archive them.
     JA = H + "/spd/feed/archive/" + time.strftime("%Y%m%d") + "/jobs"
@@ -261,7 +261,7 @@ NODE = ('node() { for s in "${TT_SYSFS:-/sys/class/tenstorrent}"/*; do echo "$(b
         'held() { local n=$(node $1); [ -n "$n" ] && fuser -s "${TT_DEV:-/dev/tenstorrent}/$n" 2>/dev/null; }; '
         'gate() { local p n=$(($(date +%s) + $1 + 600)) b; for p in $(pgrep -f "$G"); do '
         '[ "$(cat /proc/$p/comm 2>/dev/null)" = sleep ] && [ "$(ps -o etimes= -p $p | tr -d " ")" -ge "${SENT_S:-600}" ] 2>/dev/null && continue; '
-        'return 0; done; b=$(python3 "${SPD_BOOK:-$HOME/spd/feed/book.py}" next $c 2>/dev/null) || b=; '
+        'return 0; done; b=$(python3 "${SPD_BOOK:-$HOME/spd/feed/book.py}" next $c --pull 2>/dev/null) || b=; '
         '[ $n -le "${b:-9999999999}" ] && return 1; W="$W $c"; return 0; }; ')
 
 
@@ -772,16 +772,16 @@ def main(argv=None):
                                              "concluded": concluded, "lock": p.get("lock", ""), "lend": p.get("lend", False), "sweep": not a.dry_run, "outdirs": outdirs})
         except Exception as e:  # an unreachable box is skipped, never fatal
             log(f"{name}: probe failed: {e}")
-    # a box whose probe failed hides its done files, so its ledger counts as for a dark box: 10-25 13:44Z a qb2 probe timeout
-    # turned 825 qb2-done cells undone and feed queued 29 of them, graded days before, on qb1's four chips
-    dark |= set(P) - set(st)
+    # a box not probed this pass hides its done files, so its ledger `done` stands: 10-25 13:44Z a qb2 probe timeout turned
+    # 825 qb2-done cells undone and feed queued 29 of them, graded days before, on qb1's four chips; 11-30 08:53Z .111 went
+    # back to JapanFold and 103 cells done only there were placed again on three other Galaxies
     # 1. account every ledger entry: done, pending, or a failed attempt
     before = {k: L.get("state") for k, L in ledger.items()}
     for c in cs:
         L = ledger.get(c["key"])
         hosts = [n for n in st if P[n]["arch"] == c["arch"]]
         c["is_done"] = (any(all(st[n]["exists"].get(x) for x in c["done"]) for n in hosts)
-                        or bool(L) and L.get("state") == "done" and L.get("host") in dark and L.get("hash") == c["hash"])
+                        or bool(L) and L.get("state") == "done" and L.get("host") not in st and L.get("hash") == c["hash"])
         if not L:
             continue
         if L.get("hash") != c["hash"]:          # the row changed the cell: fresh start
@@ -875,7 +875,7 @@ def main(argv=None):
     weight = lambda k: min(1.0, max(0.1, est[exp(k)] / TICK_S)) if exp(k) in est else 1.0
     key_of = {L["name"]: k for k, L in ledger.items() if L.get("name")}
     slot = lambda n, p: p if st[n].get("qprio") else 0
-    qp = {n: list(s.get("qprio") or [s["queued"]] + [0] * 8) for n, s in st.items()}
+    qp = {n: list(s.get("qprio") or [s["queued"]] + [0] * 9) for n, s in st.items()}
     for n, s in st.items():
         for m, j in s.get("jobs", {}).items():
             if j["state"] == "queued" and m in key_of and m[0].isdigit():

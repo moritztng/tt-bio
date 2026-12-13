@@ -80,8 +80,16 @@ def test_every_category_block_is_shaped_like_the_others():
                     assert c.get("n") or c.get("provenance"), \
                         f"{k}/{m['id']}/{cell} measured with no provenance"
                     if plat_vendor.get(cell) == "nvidia":
-                        assert c.get("ref") in ("kit", "stock"), \
-                            f"{k}/{m['id']}/{cell} does not say whether it ran the kit or stock"
+                        # nim: the vendor's own published timing, which must say so and carry its batch
+                        # bioir: our own measurement of NVIDIA's bioir backend, which carries provenance and batch
+                        assert c.get("ref") in ("kit", "stock", "nim", "bioir"), \
+                            f"{k}/{m['id']}/{cell} does not say whether it ran the kit, stock, NIM or bioir"
+                        if c["ref"] == "nim":
+                            assert "published" in c.get("provenance", "") and c.get("batch"), \
+                                f"{k}/{m['id']}/{cell} is a vendor's number and does not say so"
+                        elif c["ref"] == "bioir":
+                            assert c.get("provenance") and c.get("batch"), \
+                                f"{k}/{m['id']}/{cell} is a bioir cell without provenance or batch"
                 else:
                     assert c.get("detail") or c.get("reason"), \
                         f"{k}/{m['id']}/{cell} is not measured and says nothing about why"

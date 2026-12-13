@@ -198,7 +198,7 @@ def test_protenix_and_opendde_share_the_rule():
 
     from tt_bio.worker import _WorkerState, openfold3_host_inputs
 
-    for name in ("_protenix_inputs", "_predict_opendde_one"):
+    for name in ("_protenix_inputs", "_fold_opendde"):
         src = inspect.getsource(getattr(_WorkerState, name))
         assert "_paired_a3ms(path, chains, msa_dir, cfg)" in src, name
         assert "n_prot" not in src and "_generate_paired_a3m" not in src, name

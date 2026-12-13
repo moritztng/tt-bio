@@ -9,8 +9,8 @@
 <link rel="icon" href="../assets/favicon.ico?v=efa39745" sizes="32x32" type="image/x-icon">
 <link rel="icon" href="../assets/icon-500.png?v=c70df9a5" sizes="500x500" type="image/png">
 <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png?v=b63e0473" sizes="180x180">
-<title>TT-Bio benchmarks: biomolecular structure prediction, design and binding affinity on Tenstorrent hardware</title>
-<meta name="description" content="Fourteen open biomolecular models measured on Tenstorrent hardware: nine folding, four binder design and one binding affinity. Seconds per prediction and throughput per dollar against NVIDIA H200, B200 and A100 at 512 residues, with every number's provenance on the page.">
+<title>TT-Bio benchmarks: biomolecular structure prediction, design, binding affinity and docking on Tenstorrent hardware</title>
+<meta name="description" content="Fifteen open biomolecular models measured on Tenstorrent hardware: nine folding, four binder design, one binding affinity and one molecular docking. Seconds per prediction and throughput per dollar against NVIDIA H200, B200 and A100 at 512 residues, with every number's provenance on the page.">
 <link rel="preload" href="../assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="../assets/site.css?v=12112f56?v=rf1">
 <style>
@@ -183,6 +183,7 @@ details.disclose > div{ padding-top:var(--s-4); }
         <tr><td>openfold3</td><td>protein, RNA, DNA</td><td>no</td><td>on by default</td></tr>
         <tr><td>boltz2</td><td>protein, DNA, RNA, ligand</td><td>yes</td><td>on by default</td></tr>
         <tr><td>opendde</td><td>multi-chain protein complexes</td><td>no</td><td>on by default</td></tr>
+        <tr><td>opendde-v2</td><td>protein, DNA, RNA, ligand, ions</td><td>no</td><td>on by default</td></tr>
         <tr><td>protenix-v2</td><td>protein, DNA, RNA, ligand</td><td>no</td><td>on by default</td></tr>
         <tr><td>rf3</td><td>protein, nucleic acid, ligand</td><td>no</td><td>on by default</td></tr>
         <tr><td>esmfold2</td><td>single protein chain</td><td>no</td><td>not needed</td></tr>
@@ -190,6 +191,7 @@ details.disclose > div{ padding-top:var(--s-4); }
         <tr><td>protenix-v1</td><td>protein, DNA, RNA, ligand</td><td>no</td><td>on by default</td></tr>
         <tr><td>mol1</td><td>protein, DNA, RNA, ligand</td><td>no</td><td>on by default</td></tr>
         <tr><td>af2ig</td><td>a designed complex, from its own coordinates</td><td>no</td><td>not needed</td></tr>
+        <tr><td>bioemu2</td><td>protein, RNA, DNA, SMILES ligand (equilibrium ensembles)</td><td>no</td><td>on by default</td></tr>
         <tr><td>nesso1</td><td>nothing, it returns scalars</td><td>yes</td><td>not needed</td></tr>
       </tbody>
     </table></div>
@@ -207,8 +209,22 @@ details.disclose > div{ padding-top:var(--s-4); }
         <tr><td>diffdock</td><td>DiffDock-L</td><td>one small molecule in a receptor, ranked poses</td><td>receptor structure plus a SMILES or molecule file</td></tr>
       </tbody>
     </table></div>
-    <p class="mnote">DiffDock-L runs under <code>tt-bio dock</code>. It runs on the CPU today, so it is
-    not in the performance figures below.</p>
+    <p class="mnote">DiffDock-L runs under <code>tt-bio dock</code>, on the card by default. In a 64-ligand
+    screen against one receptor at the default recipe of 10 poses, one Blackhole AI Processor docks a
+    ligand in <span class="num">18.7 s</span>, measured with its clock at 1350 MHz. One B200 running four
+    docks at once takes <span class="num">4.2 s</span> a ligand, so a Galaxy Blackhole docks
+    <span class="num">3.1x</span> the ligands of a DGX B200 per dollar of purchase price.</p>
+  </div>
+
+  <div class="mgroup">
+    <h3>Single-cell perturbation</h3>
+    <div class="tablewrap"><table class="mtable">
+      <thead><tr><th>--model</th><th>Model</th><th>Predicts</th><th>Input</th></tr></thead>
+      <tbody>
+        <tr><td>cellgemma</td><td>CellGemma E4B</td><td>post-perturbation single-cell gene expression</td><td>AnnData <code>.h5ad</code> plus drug or genetic perturbation</td></tr>
+      </tbody>
+    </table></div>
+    <p class="mnote">CellGemma runs under <code>tt-bio perturb</code>, on the card by default.</p>
   </div>
 
   <div class="mgroup">
@@ -422,7 +438,9 @@ details.disclose > div{ padding-top:var(--s-4); }
     { key: "design", label: "Design", methodsLabel: "Binder design",
       one: "design", many: "designs", sub: "binder design" },
     { key: "affinity", label: "Affinity", methodsLabel: "Binding affinity",
-      one: "prediction", many: "predictions", sub: "binding affinity, no structure" }
+      one: "prediction", many: "predictions", sub: "binding affinity, no structure" },
+    { key: "docking", label: "Docking", methodsLabel: "Molecular docking",
+      one: "ligand", many: "ligands", sub: "small-molecule docking, 64-ligand screen" }
   ];
   function catModels(k) { return ((D[k] && D[k].models) || []).filter(shown); }
   function catRows() {
@@ -478,7 +496,7 @@ details.disclose > div{ padding-top:var(--s-4); }
    * sample count, the clock it ran at and the date. */
   function tip(m, key, headline) {
     var c = m.cells[key], p = plat(key), bits = [m.name + " on " + p.name, headline];
-    if (c.ref) bits.push(c.ref === "kit" ? "Anthropic kit, exact mode" : "authors' release");
+    if (c.ref) bits.push({ kit: "Anthropic kit, exact mode", nim: "published by NVIDIA", bioir: "NVIDIA bioir, measured" }[c.ref] || "authors' release");
     var run = [];
     if (c.n) run.push("median of " + c.n);
     if (c.batch !== undefined) run.push("batch " + c.batch);

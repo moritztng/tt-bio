@@ -16,7 +16,7 @@ zero harmonics, so no NaN can ride a masked edge into the sum.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 from torch import Tensor
@@ -24,7 +24,7 @@ from torch import Tensor
 from tt_bio.diffdock.conv import pad_nodes
 from tt_bio.diffdock.features import timestep_embedding
 from tt_bio.diffdock.graph import StaticGraphs, pad_edge_index, tile_disjoint
-from tt_bio.diffdock.harmonics import spherical_harmonics
+from tt_bio.diffdock.harmonics import reversed_harmonics, spherical_harmonics
 from tt_bio.diffdock.schedules import so3_score_norm
 
 
@@ -45,6 +45,23 @@ class StaticComplex:
     rec_edge_index: Tensor   # [2, E_rec] receptor-local, tiled, padded
     rot_bonds: Tensor        # [2, n_bond_padded] atom indices of rotatable bonds, tiled
     lig_valid: Tensor        # [n_lig_padded] 1 on real atoms
+    _receptor_base: tuple | None = field(default=None, repr=False)
+
+    def receptor_base(self, model):
+        """``(node embedding, edge embedding before sigma, harmonics)`` of the receptor graph.
+
+        The receptor does not move, so these are the same for every pose and every step: they
+        are computed on the first step and held. The crop is a mask and the sigma term is added
+        afterwards, so neither is in here.
+        """
+        if self._receptor_base is None or self._receptor_base[0] is not model:
+            rei = self.rec_edge_index
+            rvec = self.rec_pos[rei[1]] - self.rec_pos[rei[0]]
+            self._receptor_base = (model, (
+                model.rec_node_embedding(self.rec_x),
+                model.rec_edge_embedding(model.rec_distance_expansion(rvec.norm(dim=-1))),
+                spherical_harmonics(rvec, model.sh_ls)))
+        return self._receptor_base[1]
 
     @classmethod
     def build(cls, lig: dict, rec_x: Tensor, rec_pos: Tensor, rec_edges: Tensor,
@@ -76,22 +93,49 @@ def _conv(lyr, node_attr, edge_index, edge_attr, edge_sh, mask, ns, groups=None,
     return lyr(node_attr, edge_index, e, edge_sh, edge_mask=mask, **kw)
 
 
-def run_stack(layers, node_attr, edge_index, edge_attr, edge_sh, mask, ns, plan=None):
+def run_stack(layers, node_attr, edge_index, edge_attr, edge_sh, mask, ns, plan=None,
+              poses=None):
     """Convolutions in sequence over one edge set; *plan* is ``[(cut, splits)]`` per layer (the
     layer sees edges ``[:cut]``, FC groups split at *splits*), default all edges, one group.
 
     Card layers that are not grading run as one device-resident stack
-    (:meth:`tt_bio.diffdock.device.DeviceConvModule.run_stack`), same arithmetic.
+    (:meth:`tt_bio.diffdock.device.DeviceConvModule.run_stack`), same arithmetic. *poses*,
+    ``(node_sets, n_poses)``, tells that form the graph is one pose tiled.
     """
     layers = list(layers)
     plan = plan or [(edge_index.shape[1], None)] * len(layers)
     if layers and all(getattr(lyr, "resident", False) for lyr in layers):
         return type(layers[0]).run_stack(layers, node_attr, edge_index, edge_attr, edge_sh,
-                                         mask, ns, plan)
+                                         mask, ns, plan, poses)
     for lyr, (cut, splits) in zip(layers, plan):
         node_attr = _conv(lyr, node_attr, edge_index[:, :cut], edge_attr[:cut], edge_sh[:cut],
                           mask[:cut], ns, splits)
     return node_attr
+
+
+def main_stack_plan(model, sg, rec_edge_index):
+    """The main convolution stack's edge index, per-layer plan and segment offsets.
+
+    The stack runs over four blocks in this order: the ligand edges, the cross edges, the
+    receptor edges shifted onto the receptor node block, and the cross edges reversed. The last
+    layer only needs the rows that reach a ligand node, so it is cut at the end of the cross
+    block; with ``differentiate_convolutions`` each layer splits its edges into FC groups at the
+    block boundaries.
+
+    Returns ``(ei, plan, (s1, s2, s3))``. Shared by :func:`static_forward`, which concatenates
+    host edge features into it, and by the card-resident loop, which builds them on the card --
+    one definition, so the two cannot disagree about which edges a layer sees.
+    """
+    rei, lei, cg = rec_edge_index, sg.lig_edge_index, sg.cross_edge_index_global()
+    ei = torch.cat([lei, cg, rei + sg.rec_offset, cg.flip(0)], 1)
+    s1 = lei.shape[1]
+    s2, s3 = s1 + cg.shape[1], s1 + cg.shape[1] + rei.shape[1]
+    plan = []
+    for i in range(len(model.conv_layers)):
+        last = i == len(model.conv_layers) - 1
+        groups = ([s1] if last else [s1, s2, s3]) if model.config.differentiate_convolutions else None
+        plan.append((s2 if last else ei.shape[1], groups))
+    return ei, plan, (s1, s2, s3)
 
 
 def static_forward(model, c: StaticComplex, lig_pos: Tensor, t_tr: float, tr_sigma, rot_sigma,
@@ -111,16 +155,14 @@ def static_forward(model, c: StaticComplex, lig_pos: Tensor, t_tr: float, tr_sig
 
     # The receptor tower. Its graph never moves, but the crop is per pose, so the tower runs
     # per step as soon as a crop is on -- which is upstream's behaviour too (its cache is only
-    # used on an uncropped step).
+    # used on an uncropped step). The features going into it are held: the crop is a mask.
     rei = c.rec_edge_index
     keep = (sg.rec_keep(lig_pos, c.rec_pos, crop_cutoff) if crop_cutoff is not None else
             pad_nodes(torch.ones(sg.n_rec_total, 1, dtype=dt), sg.n_rec_padded)[:, 0])
     rec_mask = sg.rec_edge_mask(keep, rei)
-    rvec = c.rec_pos[rei[1]] - c.rec_pos[rei[0]]
-    rec_eattr = model.rec_edge_embedding(model.rec_distance_expansion(rvec.norm(dim=-1)))
-    rec_sh = spherical_harmonics(rvec, model.sh_ls)
-    rec_h = model.rec_node_embedding(c.rec_x)
-    rec_h = run_stack(model.rec_emb_layers, rec_h, rei, rec_eattr, rec_sh, rec_mask, ns)
+    rec_h, rec_eattr, rec_sh = c.receptor_base(model)
+    rec_h = run_stack(model.rec_emb_layers, rec_h, rei, rec_eattr, rec_sh, rec_mask, ns,
+                      poses=([(0, sg.n_rec)], P))
     rec_sig = model.rec_sigma_embedding(sigma_emb)
     rec_h = rec_h + 0
     rec_h[:, :ns] = rec_h[:, :ns] + rec_sig
@@ -136,7 +178,8 @@ def static_forward(model, c: StaticComplex, lig_pos: Tensor, t_tr: float, tr_sig
         [bond, lig_sig[lei[0]], model.lig_distance_expansion(lvec.norm(dim=-1))], 1))
     lig_sh = spherical_harmonics(lvec, model.sh_ls)
     lig_h = model.lig_node_embedding(torch.cat([c.lig_x, lig_sig], 1))
-    lig_h = run_stack(model.lig_emb_layers, lig_h, lei, lig_eattr, lig_sh, lig_mask, ns)
+    lig_h = run_stack(model.lig_emb_layers, lig_h, lei, lig_eattr, lig_sh, lig_mask, ns,
+                      poses=([(0, sg.n_lig)], P))
 
     # Cross edges, then the main stack on cat([ligand rows, receptor rows]).
     cutoff = (tr_sigma * 3 + 20).expand(P) if cfg.dynamic_max_cross else cfg.cross_max_distance
@@ -146,22 +189,16 @@ def static_forward(model, c: StaticComplex, lig_pos: Tensor, t_tr: float, tr_sig
     cross_eattr = model.cross_edge_embedding(torch.cat(
         [lig_sig[cei[0]], model.cross_distance_expansion(cvec.norm(dim=-1))], 1))
     cross_sh = spherical_harmonics(cvec, model.sh_ls)
-    rev_sh = spherical_harmonics(-cvec, model.sh_ls)
+    rev_sh = reversed_harmonics(cross_sh, model.sh_ls)
     off = sg.rec_offset
     cg = sg.cross_edge_index_global()
     node = torch.cat([pad_width(lig_h, rec_h.shape[1]), rec_h], 0)
-    ei = torch.cat([lei, cg, rei + off, cg.flip(0)], 1)
+    ei, plan, _ = main_stack_plan(model, sg, rei)
     ea = torch.cat([lig_eattr, cross_eattr, rec_eattr, cross_eattr], 0)
     esh = torch.cat([lig_sh, cross_sh, rec_sh, rev_sh], 0)
     em = torch.cat([lig_mask, cross_m, rec_mask, cross_m], 0)
-    s1 = lei.shape[1]
-    s2, s3 = s1 + cg.shape[1], s1 + cg.shape[1] + rei.shape[1]
-    plan = []
-    for i in range(len(model.conv_layers)):
-        last = i == len(model.conv_layers) - 1
-        groups = ([s1] if last else [s1, s2, s3]) if cfg.differentiate_convolutions else None
-        plan.append((s2 if last else ei.shape[1], groups))
-    node = run_stack(model.conv_layers, node, ei, ea, esh, em, ns, plan)
+    node = run_stack(model.conv_layers, node, ei, ea, esh, em, ns, plan,
+                     poses=([(0, sg.n_lig), (off, sg.n_rec)], P))
     lig_h = node[:off]
 
     # The centre head: every atom into its own pose's centre of mass, pad atoms masked out.

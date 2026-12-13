@@ -32,6 +32,7 @@ from typing import Optional, Sequence
 import ttnn
 
 from tt_bio.envflags import env_flag
+from tt_bio import lead_sum as _lead_sum
 from tt_bio import mm_layout as _mm_layout
 from tt_bio import fanin_l1 as _fanin_l1
 from tt_bio import mm_generic as _mm_generic
@@ -60,6 +61,17 @@ DEVICE_ZEROS = True
 _ZERO_CACHE: dict = {}
 
 
+def _dev_key(device):
+    try:
+        if hasattr(device, "get_device_ids"):
+            return ("mesh", tuple(device.get_device_ids()))
+        if hasattr(device, "id"):
+            return ("dev", int(device.id()))
+    except Exception:
+        pass
+    return id(device)
+
+
 def grad_zeros(shape, dtype, device):
     """A zero tensor of ``shape`` on ``device``, for a backward that pads a gradient out.
 
@@ -69,9 +81,9 @@ def grad_zeros(shape, dtype, device):
     shape = [int(d) for d in shape]
     if not DEVICE_ZEROS:
         return ttnn.zeros(shape, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
-    key = (tuple(shape), str(dtype), id(device))
+    key = (tuple(shape), str(dtype), _dev_key(device))
     z = _ZERO_CACHE.get(key)
-    if z is None:
+    if z is None or not z.is_allocated():
         z = _ZERO_CACHE[key] = ttnn.zeros(shape, dtype=dtype, layout=ttnn.TILE_LAYOUT,
                                           device=device)
     # A clone, so a caller that frees its input cannot free the cache entry. It costs a device
@@ -90,7 +102,7 @@ __all__ = [
     "relu", "silu", "reshape", "pairwise_distance", "split_heads", "merge_heads",
     "split_heads_value", "merge_heads_value",
     "triangle_attention", "permute", "pair_contract", "checkpoint",
-    "install", "uninstall", "installed", "is_grad_enabled", "backward", "tape",
+    "install", "uninstall", "installed", "suspended", "is_grad_enabled", "backward", "tape",
     "exact", "exact_training", "exact_training_ops", "EXACT_TRAINING_OPS", "exact_softmax", "exact_softmax_installed",
     "exact_layer_norm_installed", "EXACT_SOFTMAX_STATS", "EXACT_LAYER_NORM_STATS",
 ]
@@ -108,6 +120,44 @@ def precise_config():
     from .tenstorrent import precise_fidelity
     return ttnn.WormholeComputeKernelConfig(
         math_fidelity=precise_fidelity(),
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+
+
+_MATMUL_BW_FIDELITY: Optional[str] = None
+_VALID_BW_FIDELITIES = (None, "hifi4", "hifi2", "lofi")
+
+
+def set_matmul_bw_fidelity(fidelity: Optional[str]) -> Optional[str]:
+    """Set MathFidelity for non-fp32 backward matmuls (``None``/``'hifi4'``/``'hifi2'``/``'lofi'``).
+
+    Returns the previous setting. Float32 operands (e.g. ``attn_fp32``), LayerNorm,
+    RMSNorm, and softmax backward always stay on :func:`precise_config` (HiFi4).
+    """
+    global _MATMUL_BW_FIDELITY
+    fid = None if fidelity in (None, "", "hifi4") else str(fidelity).lower()
+    if fid not in _VALID_BW_FIDELITIES:
+        raise ValueError(f"unknown matmul backward fidelity {fidelity!r}")
+    prev = _MATMUL_BW_FIDELITY
+    _MATMUL_BW_FIDELITY = fid
+    return prev
+
+
+def get_matmul_bw_fidelity() -> Optional[str]:
+    """Return the active non-fp32 backward matmul fidelity override (or ``None`` for HiFi4)."""
+    return _MATMUL_BW_FIDELITY
+
+
+def bw_matmul_config(*operands):
+    """Backward matmul compute config: honors ``set_matmul_bw_fidelity`` for non-fp32 operands."""
+    fid = _MATMUL_BW_FIDELITY
+    if fid is None or any(getattr(t, "dtype", None) == ttnn.float32 for t in operands):
+        return precise_config()
+    mf = ttnn.MathFidelity.HiFi2 if fid == "hifi2" else ttnn.MathFidelity.LoFi
+    return ttnn.WormholeComputeKernelConfig(
+        math_fidelity=mf,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
@@ -287,7 +337,7 @@ FANIN_MIXED = False
 # for the closure: 1,719 Typecast calls a BindCraft 2 round right after a widen_add, 0.249 s of
 # card. On, `add_grad` holds the last contribution back and the closure's read does that add with
 # a bf16 output, rounded once at pack (`rne_add.round_add`). Any other read flushes it as before.
-FANIN_CAST_FUSED = env_flag("TT_BIO_FANIN_CAST_FUSED", False)
+FANIN_CAST_FUSED = env_flag("TT_BIO_FANIN_CAST_FUSED", True)
 FANIN_CAST_STATS = {"served": 0, "flushed": 0}
 #: `Tensor.grad_slab` joins: whole (every slice written, no concat) or cut back out.
 SLAB_STATS = {"whole": 0, "cut": 0}
@@ -714,6 +764,12 @@ class Tensor:
         self._join_parts()
         if self._pend is not None:
             self._flush_pend()
+        if (self._grad is not None
+                and getattr(self._grad, "dtype", None) == ttnn.bfloat16
+                and getattr(self._value, "dtype", None) == ttnn.float32):
+            old = self._grad
+            self._grad = ttnn.typecast(old, ttnn.float32)
+            ttnn.deallocate(old)
         return self._grad
 
     @grad.setter
@@ -1100,6 +1156,19 @@ def _evict_read_parents(parents: Sequence[Tensor]) -> None:
 MIXED_TRANSPOSE_A = {"promoted": 0}
 
 
+_MM_CG_CACHE: dict = {}
+MM_SMALL_CORE_GRID = env_flag("TT_BIO_MM_SMALL_CORE_GRID", True)
+
+
+def _mm_core_grid(device):
+    did = device.id()
+    cg = _MM_CG_CACHE.get(did)
+    if cg is None:
+        g = device.compute_with_storage_grid_size()
+        cg = _MM_CG_CACHE[did] = ttnn.CoreGrid(y=g.y, x=g.x)
+    return cg
+
+
 def _matmul(a, b, **kw):
     """`ttnn.matmul`, with the operands brought to one dtype when `transpose_a` is set.
 
@@ -1116,9 +1185,49 @@ def _matmul(a, b, **kw):
     `sampler.dc.w_lin_*` gradients. The narrower operand is promoted to fp32, which is exact,
     and nothing changes where the dtypes already agree.
     """
+    if (kw.get("transpose_b") and not kw.get("transpose_a")
+            and kw.get("program_config") is None and kw.get("config") is None
+            and kw.get("core_grid") is None and kw.get("memory_config") is None
+            and kw.get("dtype") in (None, a.dtype)
+            and _mmvjp_dx_narrow_ok(a, b, False)):
+        out = _mmvjp_dx(a, b, kw.get("compute_kernel_config"), pre=False)
+        if out is not None:
+            return out
     kw = _mm_layout.plan(a, b, kw)
+    added_core_grid = False
+    if (MM_SMALL_CORE_GRID and "program_config" not in kw and "core_grid" not in kw
+            and len(a.shape) == 2 and len(b.shape) == 2
+            and a.layout == ttnn.TILE_LAYOUT and b.layout == ttnn.TILE_LAYOUT
+            and not a.is_sharded() and not b.is_sharded()):
+        ta, tb = bool(kw.get("transpose_a")), bool(kw.get("transpose_b"))
+        M = int(a.shape[1] if ta else a.shape[0])
+        K = int(a.shape[0] if ta else a.shape[1])
+        N = int(b.shape[0] if tb else b.shape[1])
+        if M <= 4096 and N <= 4096 and K >= 256 and N >= 256:
+            kw = {**kw, "core_grid": _mm_core_grid(a.device())}
+            added_core_grid = True
     if not kw.get("transpose_a") or a.dtype == b.dtype:
         return _split_k(a, b, kw) or ttnn.matmul(a, b, **kw)
+    if {a.dtype, b.dtype} == {ttnn.bfloat8_b, ttnn.bfloat16}:
+        # Mixed bfp8/bf16 transpose_a=True hits the same ttnn mixed-dtype bug as fp32/bf16
+        # (rel_L2=inf), while same-dtype bfp8^T @ bfp8 -> fp32 is exact (cos=0.999934 vs fp64)
+        # and lets DW_2D serve without promoting a large bfp8 activation to fp32.
+        tmp = []
+        if a.dtype != ttnn.bfloat8_b:
+            a = ttnn.typecast(a, ttnn.bfloat8_b)
+            tmp.append(a)
+        if b.dtype != ttnn.bfloat8_b:
+            b = ttnn.typecast(b, ttnn.bfloat8_b)
+            tmp.append(b)
+        if added_core_grid:
+            kw = {k: v for k, v in kw.items() if k != "core_grid"}
+        kw = _mm_layout.plan(a, b, kw)
+        if added_core_grid and "program_config" not in kw and "core_grid" not in kw:
+            kw = {**kw, "core_grid": _mm_core_grid(a.device())}
+        out = _split_k(a, b, kw) or ttnn.matmul(a, b, **kw)
+        for t in tmp:
+            ttnn.deallocate(t)
+        return out
     MIXED_TRANSPOSE_A["promoted"] += 1
     tmp = []
     if a.dtype != ttnn.float32:
@@ -1134,12 +1243,17 @@ def _matmul(a, b, **kw):
 
 
 # A 2-D ``a^T @ b`` whose output is at most this many tiles and whose contraction is at least
-# `SPLIT_K_MIN_KT` tiles runs as K chunks on separate cores (`_split_k`).
-SPLIT_K_OUT_TILES = 32
+# `SPLIT_K_MIN_KT` tiles runs as K chunks on separate cores (`_split_k`). Larger bf16->fp32 dW
+# shapes (`32 < Mt*Nt <= 1024`, `Kt >= 256`) are served by `mm_layout.DW_2D` instead, leaving
+# `_split_k` to the small/ragged outputs (e.g. 384x12, 384x24, 64x224) safely within L1 for both
+# bf16 and fp32 operands.
+SPLIT_K_OUT_TILES = int(os.environ.get("TT_BIO_SPLIT_K_OUT_TILES", "32"))
 SPLIT_K_MIN_KT = 64
 # At most this many chunks, a constant rather than the core count so that the grouping, and so
 # the bits, are the same on every card.
-SPLIT_K_CHUNKS = 64
+SPLIT_K_CHUNKS = int(os.environ.get("TT_BIO_SPLIT_K_CHUNKS", "64"))
+SPLIT_K_BROKEN = env_flag("TT_BIO_SPLIT_K_BROKEN", False)  # grader broken arm: drops upper K half
+SPLIT_K_SUM_FUSED = env_flag("TT_BIO_SPLIT_K_SUM_FUSED", True)  # the partials' sum tree as one kernel
 SPLIT_K_STATS = {"served": 0}
 
 
@@ -1148,31 +1262,136 @@ SPLIT_K_STATS = {"served": 0}
 # whatever the fidelity (LoFi = HiFi4 time), while minimal_matmul on a pre-transposed operand is 1.1-2.9x faster
 # at the same or better rel vs float64 (perf/r4t_perf/mm/prog.json). Served only on what was measured:
 # bf16, 2-D, interleaved, tile-multiple, >= MMVJP_MIN_ROWS tokens. Anything else, or any error, falls back.
-MMVJP_MIN = env_flag("TT_BIO_MMVJP_MIN", False)
+MMVJP_MIN = env_flag("TT_BIO_MMVJP_MIN", True)
 MMVJP_BROKEN = env_flag("TT_BIO_MMVJP_BROKEN", False)  # grader's broken arm: dX against the UN-transposed W
+MMVJP_TUNE = env_flag("TT_BIO_MMVJP_TUNE", True)       # grid-filling MinimalMatmulConfig on dW/dX
+MMVJP_DW_SPLIT_K = env_flag("TT_BIO_MMVJP_DW_SPLIT_K", False)  # prefer zero-transpose _split_k on uncached small dW
 MMVJP_MIN_ROWS = 4096
 MMVJP_STATS = {"dx": 0, "dw": 0, "declined": 0}
+#: Optional per-(Mt, Kt, Nt) or (Mt, Nt) overrides: (M_block, K_block, N_block, subblock_h, subblock_w).
+MMVJP_DW_CFG: dict = {}
+MMVJP_DX_CFG: dict = {}
 
 
 def _mmvjp_ok(*ts):
     for t in ts:
-        if (len(t.shape) != 2 or t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT or t.is_sharded()
+        if (len(t.shape) != 2 or t.dtype not in (ttnn.bfloat16, ttnn.bfloat8_b)
+                or t.layout != ttnn.TILE_LAYOUT or t.is_sharded()
                 or int(t.shape[0]) % ttnn.TILE_SIZE or int(t.shape[1]) % ttnn.TILE_SIZE):
             return False
     return True
 
 
+def _mmvjp_dx_narrow_ok(v, w, pre: bool) -> bool:
+    """Narrow-K pair-bias dX: `[M, K] @ [K, N]` where K in 1..31, M >= 16384, N >= 128 tile-aligned."""
+    if (len(v.shape) != 2 or len(w.shape) != 2
+            or v.dtype != ttnn.bfloat16 or w.dtype != ttnn.bfloat16
+            or v.layout != ttnn.TILE_LAYOUT or w.layout != ttnn.TILE_LAYOUT
+            or v.is_sharded() or w.is_sharded()):
+        return False
+    M, K = int(v.shape[0]), int(v.shape[1])
+    N = int(w.shape[1] if pre else w.shape[0])
+    Kw = int(w.shape[0] if pre else w.shape[1])
+    return (K == Kw and 0 < K < ttnn.TILE_SIZE and M >= 16384 and M % ttnn.TILE_SIZE == 0
+            and N >= 128 and N % ttnn.TILE_SIZE == 0)
+
+
+#: BH 1350 MHz swept (Kt, Nt) -> (M_block, K_block, N_block, subblock_h, subblock_w) for long-M dX.
+_MMVJP_DX_KT_NT = {
+    (24, 12): (8, 8, 2, 4, 1),
+    (12, 24): (8, 4, 4, 1, 4),
+    (32, 12): (8, 8, 2, 2, 2),
+    (44, 12): (8, 11, 2, 2, 2),
+    (12, 12): (8, 4, 2, 2, 2),
+    (12, 8): (8, 6, 4, 1, 4),
+    (8, 12): (8, 8, 2, 1, 2),
+    (1, 12): (4, 1, 4, 2, 2),
+}
+
+
+def _mmvjp_config(M: int, K: int, N: int, table: dict, device, *, fill_small: bool = False):
+    """Build a `MinimalMatmulConfig` for `[M, K] @ [K, N]` on `device`, or None for ttnn's default."""
+    if not MMVJP_TUNE:
+        return None
+    T = ttnn.TILE_SIZE
+    Mt, Kt, Nt = -(-M // T), -(-K // T), -(-N // T)
+    grid = device.compute_with_storage_grid_size()
+    spec = table.get((Mt, Kt, Nt)) or table.get((Mt, Nt))
+    if spec is None:
+        if not fill_small:
+            if Mt >= 128:
+                if int(grid.x) >= 12 and (Kt, Nt) == (12, 32) and Mt % 16 == 0:
+                    spec = (16, 6, 4, 1, 4)
+                else:
+                    spec = _MMVJP_DX_KT_NT.get((Kt, Nt))
+            if spec is None and Mt >= 128 and Kt % 4 == 0 and Nt >= 8:
+                if Nt <= 12 and Nt % 2 == 0:
+                    spec = (8, 4, 2, 2, 2)
+                elif Nt % 4 == 0:
+                    spec = (8, 4, 4, 1, 4)
+            if spec is None:
+                return None
+        else:
+            # Unified grid-filling rule for small-output long-K dW products: pick (Mb, Nb) dividing
+            # (Mt, Nt) so ceil(Mt/Mb)*ceil(Nt/Nb) fills the core grid instead of default 8x8 (2-8 cores).
+            ncores = int(grid.x) * int(grid.y)
+            kb = max(d for d in (8, 4, 2, 1) if Kt % d == 0)
+            best = None
+            for mb in (1, 2, 4):
+                if Mt % mb:
+                    continue
+                for nb in (1, 2, 4):
+                    if Nt % nb:
+                        continue
+                    blocks = (Mt // mb) * (Nt // nb)
+                    waves = -(-blocks // ncores)
+                    active = min(blocks, ncores)
+                    # Prefer 1 wave with maximum active cores, breaking ties toward larger blocks (more reuse).
+                    score = (waves == 1, active, mb * nb)
+                    if best is None or score > best[0]:
+                        sh = max(d for d in (2, 1) if mb % d == 0)
+                        sw = max(d for d in (4 // sh, 2, 1) if nb % d == 0 and sh * d <= 4)
+                        best = (score, (mb, kb, nb, sh, sw))
+            if best is None:
+                return None
+            spec = best[1]
+    mb, kb, nb, sh, sw = spec
+    return ttnn.MinimalMatmulConfig(
+        M_block_size=mb, K_block_size=kb, N_block_size=nb,
+        subblock_h=sh, subblock_w=sw, compute_with_storage_grid_size=grid)
+
+
 def _mmvjp_dx(v, w, cfg, pre=False):
-    """dX = v @ w^T on minimal_matmul with w^T materialised (weight-sized), or None. `pre`: the forward was
-    a @ w^T, so dX = v @ w and w is already in the layout minimal_matmul wants."""
+    """dX = v @ w^T via `pair_wres_mm` (hardware transpose_b, zero transpose op) or minimal_matmul.
+
+    `pre`: the forward was a @ w^T, so dX = v @ w and w is already in the layout minimal_matmul wants."""
     if not MMVJP_MIN:
         return None
-    if not (_mmvjp_ok(v, w) and int(v.shape[0]) >= MMVJP_MIN_ROWS):
+    if not MMVJP_BROKEN:
+        from . import pair_mm as _pair_mm
+        out = _pair_mm.wres_matmul(
+            v, w, compute_kernel_config=cfg, dtype=v.dtype, transpose_b=(not pre),
+        )
+        if out is not None:
+            MMVJP_STATS["dx"] += 1
+            return out
+    if not ((_mmvjp_ok(v, w) and int(v.shape[0]) >= MMVJP_MIN_ROWS) or _mmvjp_dx_narrow_ok(v, w, pre)):
         MMVJP_STATS["declined"] += 1
         return None
     wt = w if (pre or (MMVJP_BROKEN and int(w.shape[0]) == int(w.shape[1]))) else ttnn.transpose(w, -2, -1)
+    mcfg = _mmvjp_config(int(v.shape[0]), int(v.shape[1]), int(wt.shape[1]), MMVJP_DX_CFG, v.device())
+    if (mcfg is None and int(v.shape[0]) >= 65536 and int(v.shape[1]) == 1408 and int(wt.shape[1]) == 384
+            and v.dtype == ttnn.bfloat16 and wt.dtype == ttnn.bfloat16
+            and cfg is not None and getattr(cfg, "math_fidelity", None) == ttnn.MathFidelity.HiFi2):
+        g = v.device().compute_with_storage_grid_size()
+        if int(g.x) >= 12 and int(g.y) >= 10:
+            mcfg = ttnn.MinimalMatmulConfig(
+                M_block_size=8, K_block_size=22, N_block_size=2,
+                subblock_h=2, subblock_w=2, compute_with_storage_grid_size=g,
+            )
+    kw = {"config": mcfg} if mcfg is not None else {}
     try:
-        out = ttnn.experimental.minimal_matmul(v, wt, compute_kernel_config=cfg, dtype=v.dtype)
+        out = ttnn.experimental.minimal_matmul(v, wt, compute_kernel_config=cfg, dtype=v.dtype, **kw)
     except Exception:  # noqa: BLE001
         out = None
     if wt is not w:
@@ -1181,16 +1400,39 @@ def _mmvjp_dx(v, w, cfg, pre=False):
     return out
 
 
+def _mmvjp_xt_cached(x) -> bool:
+    key = (x.buffer_address(), tuple(int(d) for d in x.shape))
+    return any(k == key and xr.is_allocated() and xt.is_allocated() for k, xr, xt in _MMVJP_XT)
+
+
 def _mmvjp_dw(x, g, cfg):
-    """dW = x^T @ g (fp32 out) on minimal_matmul with x^T materialised, or None."""
+    """dW = x^T @ g (fp32 out) on split-K / swapped DW_2D / minimal_matmul, or None.
+
+    Tries `mm_layout.dw_matmul` first (custom split-K 2D-multicast for mixed b8/bf16 and
+    tall-M/wide-N Blackhole shapes, plus symmetric swapped DW_2D for `Mt > Nt` and narrow
+    `PairBias`), then returns None when `mm_layout.DW_2D` will serve `ttnn.matmul` directly."""
+    out = _mm_layout.dw_matmul(x, g, compute_kernel_config=cfg)
+    if out is not None:
+        return out
     if not MMVJP_MIN:
+        return None
+    if _mm_layout.dw_2d_eligible(x, g, dtype=ttnn.float32):
+        return None
+    if x.dtype != ttnn.bfloat16 or g.dtype != ttnn.bfloat16:
         return None
     if not (_mmvjp_ok(x, g) and int(x.shape[0]) >= MMVJP_MIN_ROWS):
         MMVJP_STATS["declined"] += 1
         return None
+    K, M, N = int(x.shape[0]), int(x.shape[1]), int(g.shape[1])
+    T = ttnn.TILE_SIZE
+    if (MMVJP_DW_SPLIT_K and not _mmvjp_xt_cached(x)
+            and (M // T) * (N // T) <= SPLIT_K_OUT_TILES and (K // T) >= SPLIT_K_MIN_KT):
+        return None
     xt = _mmvjp_xt(x)
+    mcfg = _mmvjp_config(M, K, N, MMVJP_DW_CFG, x.device(), fill_small=True)
+    kw = {"config": mcfg} if mcfg is not None else {}
     try:
-        out = ttnn.experimental.minimal_matmul(xt, g, compute_kernel_config=cfg, dtype=ttnn.float32)
+        out = ttnn.experimental.minimal_matmul(xt, g, compute_kernel_config=cfg, dtype=ttnn.float32, **kw)
     except Exception:  # noqa: BLE001
         out = None
     MMVJP_STATS["dw" if out is not None else "declined"] += 1
@@ -1254,10 +1496,11 @@ def _split_k(a, b, kw):
             or b.layout != ttnn.TILE_LAYOUT or a.is_sharded() or b.is_sharded()):
         return None
     K, M, N = int(a.shape[0]), int(a.shape[1]), int(b.shape[1])
-    if K % ttnn.TILE_SIZE or M % ttnn.TILE_SIZE or N % ttnn.TILE_SIZE:
+    T = ttnn.TILE_SIZE
+    if K % T or M % T:
         return None
-    Kt = K // ttnn.TILE_SIZE
-    if (M // ttnn.TILE_SIZE) * (N // ttnn.TILE_SIZE) > SPLIT_K_OUT_TILES or Kt < SPLIT_K_MIN_KT:
+    Kt, Mt, Nt = K // T, M // T, -(-N // T)
+    if Mt * Nt > SPLIT_K_OUT_TILES or Kt < SPLIT_K_MIN_KT:
         return None
     P = 1
     while P * 2 <= min(Kt // 2, SPLIT_K_CHUNKS) and Kt % (P * 2) == 0:
@@ -1267,22 +1510,34 @@ def _split_k(a, b, kw):
     a3 = ttnn.reshape(a, [P, K // P, M])
     b3 = ttnn.reshape(b, [P, K // P, N])
     cfg = kw.get("compute_kernel_config")
-    plan = bmm_program_config(a3, b3, True, dtype=ttnn.float32, compute_kernel_config=cfg)
+    plan = bmm_program_config(a3, b3, True, dtype=ttnn.float32, compute_kernel_config=cfg,
+                              max_out_tiles=SPLIT_K_OUT_TILES)
     if plan is None:
         return None
     parts = ttnn.matmul(a3, b3, transpose_a=True, program_config=plan, dtype=ttnn.float32,
                         compute_kernel_config=cfg)
     # Halve with fp32 adds, not ttnn.sum: a reduction feeds the FPU, which reads fp32 as tf32, and
     # took rel L2 against float64 from the partials' 4.1e-4 to 1.0e-3 (stock 4.9e-4). P is a power of two.
-    out = parts
+    # `lead_sum`'s pairwise form is that tree in one program, same adds in the same order; the
+    # loop below is 3 log2(P) programs and stays for what the kernel declines.
+    if SPLIT_K_SUM_FUSED and not SPLIT_K_BROKEN and _lead_sum.pair_eligible(parts):
+        out = _lead_sum.lead_sum(parts, pairwise=True)
+        ttnn.deallocate(parts)
+        P = 1
+    else:
+        out = parts
     while P > 1:
         P //= 2
         lo = ttnn.slice(out, [0, 0, 0], [P, M, N])
         hi = ttnn.slice(out, [P, 0, 0], [2 * P, M, N])
         ttnn.deallocate(out)
-        out = ttnn.add(lo, hi, dtype=ttnn.float32)
-        ttnn.deallocate(lo)
-        ttnn.deallocate(hi)
+        if SPLIT_K_BROKEN and P == 1:
+            ttnn.deallocate(hi)
+            out = lo
+        else:
+            out = ttnn.add(lo, hi, dtype=ttnn.float32)
+            ttnn.deallocate(lo)
+            ttnn.deallocate(hi)
     out = ttnn.reshape(out, [M, N])
     dtype = kw.get("dtype") or a.dtype
     if dtype != ttnn.float32:
@@ -1290,7 +1545,7 @@ def _split_k(a, b, kw):
     mc = kw.get("memory_config")
     if mc is not None and mc != out.memory_config():
         out = ttnn.to_memory_config(out, mc)
-    SPLIT_K_STATS["served"] += 1
+    SPLIT_K_STATS["served"] = SPLIT_K_STATS.get("served", 0) + 1
     return out
 
 
@@ -1411,7 +1666,7 @@ def _l1_bank(device) -> int:
     1461760 (`perf/bcw_bmm/out/cb_probe2_bh.json`). Wormhole's bank is 1395424. One read per
     device, because the view drains the pipeline.
     """
-    k = id(device)
+    k = _dev_key(device)
     if k not in _L1_BANK:
         _L1_BANK[k] = int(ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank)
     return _L1_BANK[k]
@@ -1431,7 +1686,8 @@ def bmm_cb_bytes(Mt, Nt, in0_block_w, transpose_a, a_tile, b_tile, out_tile, fp3
 
 
 def bmm_program_config(a, b, transpose_a: bool = False, transpose_b: bool = False, *,
-                       dtype=None, compute_kernel_config=None, in0_block_w: int | None = None):
+                       dtype=None, compute_kernel_config=None, in0_block_w: int | None = None,
+                       max_out_tiles: int | None = None):
     """An explicit program config for a batched ``op(a) @ op(b)``, or None to keep ttnn's plan.
 
     With a real batch axis on both operands and no program config, ttnn's matmul plans a
@@ -1474,7 +1730,8 @@ def bmm_program_config(a, b, transpose_a: bool = False, transpose_b: bool = Fals
     M, K = (sa[-1], sa[-2]) if transpose_a else (sa[-2], sa[-1])
     N = sb[-2] if transpose_b else sb[-1]
     Mt, Nt, Kt = (-(-d // ttnn.TILE_SIZE) for d in (M, N, K))
-    if Mt * Nt > BMM_OUT_TILES:
+    cap = BMM_OUT_TILES if max_out_tiles is None else max_out_tiles
+    if Mt * Nt > cap:
         return None
 
     def largest_divisor(n, cap):
@@ -1495,7 +1752,10 @@ def bmm_program_config(a, b, transpose_a: bool = False, transpose_b: bool = Fals
         w = in0_block_w
     else:
         budget = _l1_bank(a.device())
-        asked = largest_divisor(Kt, 8)
+        # Swept on BH 1350 MHz: for TriMul dB (Mt=Nt=Kt=8, transpose_a=True), in0_block_w=2
+        # beats 8 by 5-9% (0.263 vs 0.289 ms B=1, 1.009 vs 1.063 ms B=4) at cos=0.999999.
+        max_w = 2 if (transpose_a and not transpose_b and Mt == 8 and Nt == 8 and Kt == 8) else 8
+        asked = largest_divisor(Kt, max_w)
         w = next((d for d in range(asked, 0, -1) if Kt % d == 0
                   and bmm_cb_bytes(Mt, Nt, d, transpose_a, *tiles, partials) <= budget), None)
         if w != asked:
@@ -1721,7 +1981,7 @@ def _unshard(t):
     return ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
 # Whether `_reduce_to` sums an fp32 gradient over a leading axis with `_tree_sum` instead of
 # `ttnn.sum`. A module switch so an A/B can flip it in one process.
-TREE_REDUCE = True
+TREE_REDUCE = env_flag("TT_BIO_TREE_REDUCE", False)
 
 
 def _tree_sum(t, ax):
@@ -1759,6 +2019,13 @@ def _tree_sum(t, ax):
     return cur
 
 
+SUM_LEADING_SPLIT = env_flag("TT_BIO_SUM_LEADING_SPLIT", True)
+SUM_LEADING_BROKEN = env_flag("TT_BIO_SUM_LEADING_BROKEN", False)
+SUM_LEADING_MIN_ROWS = 4096
+SUM_LEADING_CHUNKS = int(os.environ.get("TT_BIO_SUM_LEADING_CHUNKS", "16"))
+SUM_LEADING_STATS = {"split": 0, "stock": 0}
+
+
 def _sum_leading(t, out_shape):
     """Sum ``t`` down to ``out_shape``, which must be its trailing dims. Used for bias/gamma.
 
@@ -1769,6 +2036,17 @@ def _sum_leading(t, out_shape):
     the float64 reference, 0.999995 after. That config still leaves `ttnn.sum` 7.7e-4 from
     float64 on an fp32 input (`_tree_sum`), so fp32 goes through the add tree.
     """
+    if not SUM_LEADING_BROKEN:
+        in_shp = [int(d) for d in t.shape]
+        out_dt = (
+            ttnn.float32
+            if (SUM_LEADING_SPLIT and t.dtype == ttnn.bfloat16
+                and len(in_shp) >= 2 and math.prod(in_shp[:-1]) >= SUM_LEADING_MIN_ROWS)
+            else None
+        )
+        if _lead_sum.sum_leading_eligible(t, out_shape, out_dtype=out_dt):
+            SUM_LEADING_STATS["split"] += 1
+            return _lead_sum.sum_leading(t, out_shape, out_dtype=out_dt)
     flat = _flat2d(t)
     n, c = (int(d) for d in flat.shape)
     T = ttnn.TILE_SIZE
@@ -1783,8 +2061,33 @@ def _sum_leading(t, out_shape):
         for x in (rows, rm, tiles):
             if x is not flat:
                 ttnn.deallocate(x)
+    elif (SUM_LEADING_SPLIT and flat.dtype == ttnn.bfloat16 and n >= SUM_LEADING_MIN_ROWS
+            and n % T == 0 and flat.layout == ttnn.TILE_LAYOUT and not flat.is_sharded()):
+        # Split long-row bf16 reductions into P chunks along dim 0 (zero-copy view) so `ttnn.sum`
+        # fans out across P * ceil(c/32) cores instead of ceil(c/32) (12-24 cores), then sum the
+        # P partials with an exact fp32 pairwise tree.
+        P = 1
+        while P * 2 <= SUM_LEADING_CHUNKS and n % (P * 2 * T) == 0 and n // (P * 2) >= 128:
+            P *= 2
+        if P >= 4:
+            part = ttnn.sum(ttnn.reshape(flat, [P, n // P, c]), dim=1, keepdim=True,
+                            compute_kernel_config=precise_config())
+            p32 = ttnn.typecast(part, ttnn.float32)
+            ttnn.deallocate(part)
+            if SUM_LEADING_BROKEN:
+                half = ttnn.slice(p32, [0, 0, 0], [P // 2, 1, c])
+                ttnn.deallocate(p32)
+                p32 = half
+            summed = _tree_sum(p32, 0)
+            if summed is not p32:
+                ttnn.deallocate(p32)
+            SUM_LEADING_STATS["split"] += 1
+        else:
+            summed = ttnn.sum(flat, dim=0, keepdim=True, compute_kernel_config=precise_config())
+            SUM_LEADING_STATS["stock"] += 1
     else:
         summed = ttnn.sum(flat, dim=0, keepdim=True, compute_kernel_config=precise_config())
+        SUM_LEADING_STATS["stock"] += 1
     return ttnn.reshape(summed, [int(d) for d in out_shape])
 
 
@@ -1809,6 +2112,7 @@ def matmul(a: Tensor, b: Tensor, *, transpose_a: bool = False, transpose_b: bool
     ashape, bshape = a.value.shape, b.value.shape
 
     def make():
+        bwcfg = bw_matmul_config(a.value, b.value)
         def bw(g):
             # ttnn broadcasts a rank-3+ operand whose leading axis is 1 against a taller one, so
             # the forward accepts (S, N, K) @ (1, K, M) and the backward hands that operand back a
@@ -1822,21 +2126,21 @@ def matmul(a: Tensor, b: Tensor, *, transpose_a: bool = False, transpose_b: bool
                 if not transpose_a:
                     # dA = g @ op(b)^T
                     a.add_grad(_reduce_to(rows(g, lambda v: bmm(v, b.value, False, not transpose_b,
-                                                                compute_kernel_config=cfg)),
+                                                                compute_kernel_config=bwcfg)),
                                           ashape))
                 else:
                     # A entered as A^T, so dA = (dA_eff)^T = op(b) @ g^T
                     a.add_grad(_reduce_to(bmm(b.value, g, transpose_b, True,
-                                              compute_kernel_config=cfg), ashape))
+                                              compute_kernel_config=bwcfg), ashape))
             if b.requires_grad:
                 if not transpose_b:
                     # dB = op(a)^T @ g
                     b.add_grad(_reduce_to(bmm(a.value, g, not transpose_a,
-                                              compute_kernel_config=cfg), bshape))
+                                              compute_kernel_config=bwcfg), bshape))
                 else:
                     # B entered as B^T, so dB = (dB_eff)^T = g^T @ op(a)
                     b.add_grad(_reduce_to(bmm(g, a.value, True, transpose_a,
-                                              compute_kernel_config=cfg), bshape))
+                                              compute_kernel_config=bwcfg), bshape))
         return bw
 
     return _tape(out_v, [a, b], make, reads=_cross_reads(a, b))
@@ -1945,24 +2249,25 @@ def _layer_norm_bw(x, gamma, beta, eps, bwcfg, center=True):
     """
     def bw(g):
         xv = x.value
-        # dx alone, which is all a sequence gradient asks for, in one kernel when it serves
-        # (`tt_bio.lnbw`). A weight gradient needs the composed path's `norm`.
-        if center and x.requires_grad and not any(p is not None and p.requires_grad
-                                                  for p in (gamma, beta)):
+        # dx alone, which is all a sequence gradient (or weight-free RMSNorm) asks for, in one
+        # kernel when it serves (`tt_bio.lnbw`).
+        if x.requires_grad and not any(p is not None and p.requires_grad for p in (gamma, beta)):
             from . import lnbw
             gv = None if gamma is None else gamma.value
-            if lnbw.eligible(xv, g, gv):
-                x.add_grad(lnbw.layer_norm_bw(xv, g, gv, eps))
+            if lnbw.eligible(xv, g, gv, center=center):
+                x.add_grad(lnbw.layer_norm_bw(xv, g, gv, eps, center=center))
                 return
-        # dx, dgamma and dbeta in one kernel when the training lever serves (`lnbw.WEIGHTS`).
-        if center and x.requires_grad and any(p is not None and p.requires_grad for p in (gamma, beta)):
+        # dx, dgamma (and dbeta when center/beta) in one kernel when the training lever serves.
+        if x.requires_grad and any(p is not None and p.requires_grad for p in (gamma, beta)):
             from . import lnbw
             gv = None if gamma is None else gamma.value
-            if lnbw.eligible(xv, g, gv, weights=True):
-                dx, dg, db = lnbw.layer_norm_bw_weights(xv, g, gv, eps, precise_config())
+            need_beta = beta is not None and beta.requires_grad
+            if lnbw.eligible(xv, g, gv, weights=True, center=center, do_beta=need_beta):
+                dx, dg, db = lnbw.layer_norm_bw_weights(xv, g, gv, eps, precise_config(),
+                                                        center=center, do_beta=need_beta)
                 if gamma is not None and gamma.requires_grad:
                     gamma.add_grad(ttnn.reshape(dg, list(gamma.value.shape)))
-                if beta is not None and beta.requires_grad:
+                if need_beta and db is not None:
                     beta.add_grad(ttnn.reshape(db, list(beta.value.shape)))
                 x.add_grad(dx)
                 return
@@ -2558,9 +2863,15 @@ def relu(x: Tensor) -> Tensor:
             # through DRAM; the GTZ as the multiply's operand activation is one program,
             # bit-identical, 1.015 -> 0.598 ms at the pair transition's [1,288,288,512]
             # (`perf/bcw_callcut/out/relu_op.json`).
-            if RELU_BW_GATED:
+            if RELU_BW_GATED and box[0].dtype != ttnn.bfloat8_b:
                 x.add_grad(ttnn.multiply(g, box[0],
                                          input_tensor_b_activations=[ttnn.UnaryOpType.GTZ]))
+            elif box[0].dtype == ttnn.bfloat8_b:
+                # ttnn.multiply(..., input_tensor_b_activations=[GTZ]) silently corrupts
+                # bfloat8_b operand B (cos=0.507 vs fp64 on BH); explicit gtz is exact.
+                mask = ttnn.gtz(box[0])
+                x.add_grad(ttnn.multiply(g, mask))
+                ttnn.deallocate(mask)
             else:
                 x.add_grad(ttnn.relu_bw(g, box[0])[0])
         return bw
@@ -4046,10 +4357,11 @@ def _taped_linear(shipped, args, kwargs):
     # The activation is composed rather than fused, because `ttnn.linear` fuses it into the
     # packer and silu's output cannot be inverted back to its input. That is a real deviation
     # of the training forward from the served one, and it is measured, not assumed away.
-    out_v = shipped(x.value, w.value, bias=(bias.value if bias is not None else None),
-                    activation=None, compute_kernel_config=cfg, **kw)
+    from . import pair_mm as _pmm
+    out_v = _pmm.or_linear(shipped, x.value, w.value, bias=(bias.value if bias is not None else None),
+                           activation=None, compute_kernel_config=cfg, **kw)
     cfg = cfg or precise_config()
-    bwcfg = precise_config()
+    bwcfg = bw_matmul_config(x.value, w.value)
     parents = [t for t in (x, w, bias) if t is not None]
     xshape, wshape = x.value.shape, w.value.shape
 
@@ -4192,8 +4504,17 @@ def _checkpoint_segment(fn, *inputs):
     return checkpoint(fn, *inputs, params=_ALL_PARAMS)
 
 
+def _suspend_tape_cm():
+    from .taped_ttnn import suspend
+    return suspend()
+
+
+def _wrap_untaped(t):
+    return t if isinstance(t, Tensor) else Tensor(t, requires_grad=False)
+
+
 def _install_hooks():
-    """The four hooks, and nothing else. What `tape()` re-arms on every entry. Returns the four
+    """The autograd hooks, and nothing else. What `tape()` re-arms on every entry. Returns what
     it replaced, in `_restore_hooks` order."""
     from . import ops
     # A recycling model asks `ops.recycle_region` whether a non-final cycle is differentiated.
@@ -4203,18 +4524,22 @@ def _install_hooks():
             # The host float64 softmax a construction site may select. Injected rather than
             # imported, so `tt_bio/tenstorrent.py` can offer the lever without reaching the tape.
             ops.set_host_softmax_hook(host_f64_softmax),
-            ops.set_grad_hook(_hook))
+            ops.set_grad_hook(_hook),
+            ops.set_suspend_tape_hook(_suspend_tape_cm),
+            ops.set_wrap_untaped_hook(_wrap_untaped))
 
 
 def _restore_hooks(prev):
     """Put back what `_install_hooks` replaced. A checkpoint hook left behind sends a later
     inference forward through `checkpoint`, which hands raw ttnn verbs an `autograd.Tensor`."""
     from . import ops
-    recycle, ckpt, host_softmax, grad = prev
+    recycle, ckpt, host_softmax, grad, susp, wrap = prev
     ops.set_recycle_hook(recycle)
     ops.set_checkpoint_hook(ckpt)
     ops.set_host_softmax_hook(host_softmax)
     ops.set_grad_hook(grad)
+    ops.set_suspend_tape_hook(susp)
+    ops.set_wrap_untaped_hook(wrap)
 
 
 # What each open `install()` armed, innermost last, so `uninstall()` takes out exactly what its
@@ -4256,12 +4581,41 @@ def uninstall(*, exact_softmax: bool = False) -> None:
     ops.set_host_softmax_hook(None)
     if _INSTALL_EXACT:
         _uninstall_exact(_INSTALL_EXACT.pop())
+    ops.set_suspend_tape_hook(None)
+    ops.set_wrap_untaped_hook(None)
     ops.set_grad_hook(None)
 
 
 def installed() -> bool:
     from . import ops
     return ops.grad_hook() is _hook
+
+
+@contextlib.contextmanager
+def suspended():
+    """Run a grad-off inference pass inside a training process with autograd hooks cleared.
+
+    `install()` leaves `ops.taping() == True` for the whole process, which makes every shipped
+    serving fused kernel decline even inside `no_grad()`. Entering `suspended()` outside `tape()`
+    clears the hooks (and any installed exact-training overrides) for the block and restores
+    them on exit, so a grad-off candidate or evaluation pass takes the exact serving path. Raises
+    `RuntimeError` if entered while `tape()` is active.
+    """
+    from . import ops
+    _tt = sys.modules.get("tt_bio.taped_ttnn")
+    if _tt is not None and _tt._SHIMMED:
+        raise RuntimeError("autograd.suspended() must be entered outside autograd.tape()")
+    prev = (ops.set_recycle_hook(None),
+            ops.set_checkpoint_hook(None),
+            ops.set_host_softmax_hook(None),
+            ops.set_grad_hook(None),
+            ops.set_suspend_tape_hook(None),
+            ops.set_wrap_untaped_hook(None))
+    try:
+        with without_exact():
+            yield
+    finally:
+        _restore_hooks(prev)
 
 
 # The taped ttnn surface lives in `taped_ttnn.py`, not here: `state/ptx/DESIGN.md` §6 puts

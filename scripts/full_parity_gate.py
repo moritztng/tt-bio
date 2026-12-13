@@ -653,6 +653,15 @@ LEGS += [
     Leg("bindcraft2-afgrad-stack", "bindcraft2", "bc2_grad", "", seeds=(0,),
         note="BindCraft 2 design-gradient round vs float64 autograd, torch bf16 as the envelope "
              "(perf/spd/bc2_stack_grade.py)"),
+    # DiffDock-L docks two PoseBusters complexes on the card at the shipped default recipe and
+    # grades each 10-pose ensemble against upstream DiffDock-L's own ensembles, committed under
+    # tests/data/diffdock_gate/. The bar is that complex's upstream seed floor, measured beside
+    # the poses. seeds=(0,) because the card rollout is bit-identical run to run (D-dfd-perf-24)
+    # and the leg docks at the reference's own four seeds itself.
+    Leg("diffdock-pb2", "diffdock", "diffdock_pose", "", seeds=(0,),
+        note="DiffDock-L 10-pose ensembles vs upstream's at four seeds on 2 PoseBusters "
+             "complexes (10 and 31 heavy atoms), each complex's median under its own upstream "
+             "seed floor; crystal RMSD reported beside it"),
 ]
 
 LEGS_BY_ID = {l.id: l for l in LEGS}
@@ -1626,6 +1635,7 @@ DELEGATED_KINDS = {
     "mol1_xtal": lambda rg: rg.run_model("mol1", rg._load_structure_harness(), keep=False),
     "rfd4_trunk": lambda rg: rg.run_rfd4_trunk(keep=False),
     "bc2_grad": lambda rg: rg.run_bc2_stack(keep=False),
+    "diffdock_pose": lambda rg: rg.run_diffdock_pose(keep=False),
 }
 
 
@@ -2015,6 +2025,23 @@ def _bc2_grad_verdict(report: dict) -> tuple[str, str]:
     return ("PASS" if report.get("gate") else "GAP"), detail
 
 
+def _diffdock_pose_verdict(report: dict) -> tuple[str, str]:
+    """DiffDock-L: every complex docked its full pose ensemble, and every ensemble sits no
+    further from upstream's ensembles than upstream's own seeds sit from each other. A complex
+    that did not dock is NO-DATA for that cell and so a miss for the leg: the pose is the
+    product, and a leg that grades one of two grades a different thing each run."""
+    cells = report.get("complexes") or {}
+    if not cells:
+        return "ERROR", str(report.get("error") or "no complex graded")
+    detail = "; ".join(
+        f"{i} " + (c["error"] if c.get("error") else
+                   f"{c['vs_upstream_A']} A vs upstream ensembles (floor {c['floor_A']} A, "
+                   f"{c['over_floor']}x), rank-1 to crystal {c['crystal_A']} A vs upstream's "
+                   f"{c['upstream_crystal_A']} A")
+        for i, c in sorted(cells.items()))
+    return ("PASS" if report.get("gate") else "GAP"), detail
+
+
 def _capacity_verdict(report: dict) -> tuple[str, str]:
     """Capacity: PASS iff the largest-input fold stayed inside the DRAM budget AND wrote
     every sample it was asked for. An ERROR here is a real device fatal, not a soft miss --
@@ -2245,6 +2272,8 @@ def extract_verdict(leg: Leg, report: dict | None) -> tuple[str, str]:
         return _rfd4_trunk_verdict(report)
     if leg.kind == "bc2_grad":
         return _bc2_grad_verdict(report)
+    if leg.kind == "diffdock_pose":
+        return _diffdock_pose_verdict(report)
     if leg.kind == "pxdesign":
         return _pxdesign_featurizer_verdict(report)
     if leg.kind in ("rfd3", "af2ig"):

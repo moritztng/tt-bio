@@ -28,10 +28,14 @@ import ttnn
 
 import torch
 
+from .. import account_state
 from .. import dit_pair_bias
 from .. import ops
 from .. import outer_residual
+from .. import pair_recycle
 from .. import rne_add
+from . import attn_fused as _attn_fused
+from . import rope_qkv_fused as _rope_qkv
 from ..envflags import env_flag
 from ..tenstorrent import (CORE_GRID_MAIN, Module, TriangleMultiplication, WeightScope, _pair_proj_minimal_matmul,
                            TraceScratch, _sdpa_program_config_for_lengths, bfp8_fidelity, device_generation,
@@ -47,6 +51,35 @@ NEG_INF = -1e4
 #: `trunk_masks` hands back None for the masks of a call with no padded token. Bit-identical: every
 #: one of them multiplies by 1.0 or adds 0.0. `TT_BIO_RFD4_ELIDE_MASKS=0` builds them anyway.
 ELIDE_FULL_MASKS = env_flag("TT_BIO_RFD4_ELIDE_MASKS", True)
+
+#: Under a tape, `_taped_linear` cannot fuse `activation="sigmoid"` into the matmul epilogue;
+#: fusing it into the following `ttnn.multiply(..., input_tensor_b_activations=[SIGMOID])` saves
+#: a standalone sigmoid op in forward AND routes the backward through `gate_bw` (1 kernel vs 7 ops).
+GATE_FUSE_TAPED = env_flag("TT_BIO_RFD4_GATE_FUSE_TAPED", True)
+#: Arm `reblock_permute`, `reblock_permute_back`, and `reblock_permute_gated` during taped RFD4 trunk passes.
+REBLOCK_TAPED = env_flag("TT_BIO_RFD4_REBLOCK_TAPED", True)
+#: Use fused `dit_pair_bias.rms_pair_bias` with custom autograd VJP during taped RFD4 trunk passes.
+BIAS_RMS_TAPED = env_flag("TT_BIO_RFD4_BIAS_RMS_TAPED", True)
+
+
+def _mul_sigmoid(x, g_pre):
+    u = getattr(ttnn, "UnaryOpType", None)
+    if u is not None and hasattr(u, "SIGMOID"):
+        return ttnn.multiply(x, g_pre, input_tensor_b_activations=[u.SIGMOID])
+    g = ttnn.sigmoid(g_pre)
+    out = ttnn.multiply(x, g)
+    ttnn.deallocate(g)
+    return out
+
+
+def _mul_silu(x, g_pre):
+    u = getattr(ttnn, "UnaryOpType", None)
+    if u is not None and hasattr(u, "SILU"):
+        return ttnn.multiply(x, g_pre, input_tensor_b_activations=[u.SILU])
+    g = ttnn.silu(g_pre)
+    out = ttnn.multiply(x, g)
+    ttnn.deallocate(g)
+    return out
 
 def _rms(x, w, ckc):
     """RMSNorm, with or without the elementwise weight (`elementwise_affine=False` upstream)."""
@@ -72,6 +105,12 @@ def _residual(x, update, res_dtype, mask=None, low=None):
     residual and the copy the next sublayer reads; for a float32 stream and a bfloat16 update that
     is one kernel writing both (`rne_add.residual_dual`, bit-identical to add then cast)."""
     if mask is not None:
+        if x.dtype == res_dtype:
+            from . import trunk_bias_fused as _tbf
+            fused = _tbf.masked_residual_dual(x, update, mask, low=low)
+            if fused is not None:
+                ttnn.deallocate(update)
+                return fused if low is not None else fused[0]
         masked = ttnn.multiply(update, mask)
         ttnn.deallocate(update)
         update = masked
@@ -111,6 +150,47 @@ def _masked_copy(x, mask, dtype, alias=False):
     return out
 
 
+def _with_fidelity(ckc, fidelity: str | None, *, fp32_acc: bool | None = None, approx: bool | None = None):
+    """Clone `ckc` with a different `MathFidelity` ('hifi4'|'hifi2'|'lofi'), optionally toggling fp32 dest / approx."""
+    if fidelity in (None, "", "hifi4") and fp32_acc is None and approx is None:
+        return ckc
+    fid = str(fidelity or "hifi4").lower()
+    if fid == "hifi4":
+        mf = ttnn.MathFidelity.HiFi4
+    elif fid == "hifi2":
+        mf = ttnn.MathFidelity.HiFi2
+    elif fid == "lofi":
+        mf = ttnn.MathFidelity.LoFi
+    else:
+        raise ValueError(f"unknown matmul fidelity {fidelity!r}")
+    return type(ckc)(
+        math_fidelity=mf,
+        math_approx_mode=ckc.math_approx_mode if approx is None else bool(approx),
+        fp32_dest_acc_en=ckc.fp32_dest_acc_en if fp32_acc is None else bool(fp32_acc),
+        packer_l1_acc=ckc.packer_l1_acc,
+    )
+
+
+class _SeqLinMixin:
+    """Routes eligible 3D token-sequence linears through BH 12x10 `seq_mm` (fwd/dX/dW+db)."""
+
+    def _lin(self, x, w, bias=None, dtype=None, **kw):
+        from . import trunk_bias_fused as _tbf
+        if _tbf.SEQ_MM_FUSED:
+            out = _tbf.seq_linear(
+                x,
+                w,
+                bias=bias,
+                dtype=dtype,
+                activation=kw.get("activation"),
+                memory_config=kw.get("memory_config"),
+                compute_kernel_config=kw.get("compute_kernel_config", self.compute_kernel_config),
+            )
+            if out is not None:
+                return out
+        return super()._lin(x, w, bias=bias, dtype=dtype, **kw)
+
+
 class AdaptiveNorm(Module):
     """`AdaptiveLayerNorm`: norm(x) * sigmoid(W_g norm_c(c) + b_g) + W_b norm_c(c), then mask.
 
@@ -120,29 +200,115 @@ class AdaptiveNorm(Module):
     (`cn`) instead of 28 times (two per block).
     """
 
-    def __init__(self, state_dict, ckc, dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, *, mm_ckc=None):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
+        self.mm_ckc = mm_ckc or ckc
         w = self.weights["norm_cond.weight"].to(torch.float32)
-        self.gamma_w = self.torch_to_tt("to_gamma.0.weight", transform=lambda m: (m.float() * w).t(),
-                                        dtype=self.dtype)
         self.gamma_b = self.torch_to_tt("to_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
-        self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=self.dtype)
+        from . import trunk_bias_fused as _tbf
+        c_out = int(self.weights["to_gamma.0.weight"].shape[0])
+        if _tbf.ADALN_PACKED_FUSED and self.dtype == ttnn.bfloat16 and c_out % 32 == 0 and c_out <= 1536:
+            self.gb_w = self.torch_to_tt(
+                "to_gamma.0.weight",
+                transform=lambda m: torch.cat(
+                    [(m.float() * w).t(), (self.weights["to_beta.weight"].float() * w).t()],
+                    dim=1,
+                ),
+                dtype=self.dtype,
+            )
+            self.gamma_w = None
+            self.beta_w = None
+        else:
+            self.gb_w = None
+            self.gamma_w = self.torch_to_tt("to_gamma.0.weight", transform=lambda m: (m.float() * w).t(),
+                                            dtype=self.dtype)
+            self.beta_w = self.torch_to_tt("to_beta.weight", transform=lambda m: (m.float() * w).t(), dtype=self.dtype)
 
     def __call__(self, x, cond, mask, cn=None):
         """`cn` is rms0(cond) when the caller already has it."""
         ckc = self.compute_kernel_config
-        xn = _rms(x, None, ckc)
         own = cn is None
         if own:
             cn = _rms(cond, None, ckc)
-        gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid")
-        beta = self._lin(cn, self.beta_w, dtype=self.dtype)
+        if self.gb_w is not None:
+            from . import trunk_bias_fused as _tbf
+            gb = self._lin(cn, self.gb_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            if own:
+                ttnn.deallocate(cn)
+            fused = _tbf.rms_adaln_packed(x, gb, self.gamma_b, mask, EPS)
+            if fused is not None:
+                ttnn.deallocate(gb)
+                return fused
+            # Fallback if shape/layout is ineligible
+            sx = [int(d) for d in gb.shape]
+            c = sx[-1] // 2
+            beg0, end0 = [0] * len(sx), list(sx)
+            end0[-1] = c
+            beg1, end1 = [0] * len(sx), list(sx)
+            beg1[-1] = c
+            g0 = ttnn.slice(gb, beg0, end0)
+            beta = ttnn.slice(gb, beg1, end1)
+            ttnn.deallocate(gb)
+            g_pre = ttnn.add(g0, self.gamma_b)
+            ttnn.deallocate(g0)
+            xn = _rms(x, None, ckc)
+            if GATE_FUSE_TAPED and ops.taping():
+                prod = _mul_sigmoid(xn, g_pre)
+                ttnn.deallocate(g_pre)
+            else:
+                gamma = ttnn.sigmoid(g_pre)
+                ttnn.deallocate(g_pre)
+                prod = ttnn.multiply(xn, gamma)
+                ttnn.deallocate(gamma)
+            out = ttnn.add(prod, beta)
+            ttnn.deallocate(xn)
+            ttnn.deallocate(prod)
+            ttnn.deallocate(beta)
+            return _mul_mask(out, mask)
+        if GATE_FUSE_TAPED and ops.taping():
+            from .. import rms_adaln as _RA
+            g_pre = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype,
+                              compute_kernel_config=self.mm_ckc)
+            beta = self._lin(cn, self.beta_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            if own:
+                ttnn.deallocate(cn)
+            out = None
+            if _RA.RMS_ADALN_FUSED:
+                import sys as _sys; _TT = _sys.modules["tt_bio.taped_ttnn"]
+                prev_k = None
+                if "rms_adaln" not in ops._KERNEL_ENTRIES and "rms_adaln" in _TT.KERNELS:
+                    merged = dict(ops._KERNEL_ENTRIES)
+                    merged["rms_adaln"] = _TT.KERNELS["rms_adaln"]
+                    prev_k = ops.set_kernel_entries(merged)
+                try:
+                    out = _RA.rms_adaln(x, g_pre, beta, EPS)
+                finally:
+                    if prev_k is not None:
+                        ops.set_kernel_entries(prev_k)
+            if out is not None:
+                ttnn.deallocate(g_pre)
+                ttnn.deallocate(beta)
+                return _mul_mask(out, mask)
+            xn = _rms(x, None, ckc)
+            prod = _mul_sigmoid(xn, g_pre)
+            ttnn.deallocate(g_pre)
+            out = ttnn.add(prod, beta)
+            ttnn.deallocate(xn)
+            ttnn.deallocate(prod)
+            ttnn.deallocate(beta)
+            return _mul_mask(out, mask)
+        xn = _rms(x, None, ckc)
+        gamma = self._lin(cn, self.gamma_w, bias=self.gamma_b, dtype=self.dtype, activation="sigmoid",
+                          compute_kernel_config=self.mm_ckc)
+        prod = ttnn.multiply(xn, gamma)
+        ttnn.deallocate(gamma)
+        beta = self._lin(cn, self.beta_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
         if own:
             ttnn.deallocate(cn)
-        out = ttnn.add(ttnn.multiply(xn, gamma), beta)
+        out = ttnn.add(prod, beta)
         ttnn.deallocate(xn)
-        ttnn.deallocate(gamma)
+        ttnn.deallocate(prod)
         ttnn.deallocate(beta)
         return _mul_mask(out, mask)
 
@@ -152,16 +318,31 @@ class AdaptiveScale(Module):
     a freshly initialised block almost shut; at inference it is an ordinary per-channel gate. The
     sigmoid runs in the matmul's epilogue."""
 
-    def __init__(self, state_dict, ckc, dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, *, mm_ckc=None):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
+        self.mm_ckc = mm_ckc or ckc
         self.w = self.torch_to_tt("to_adaln_zero_gamma.0.weight", dtype=self.dtype)
         self.b = self.torch_to_tt("to_adaln_zero_gamma.0.bias", transform=lambda x: x, dtype=self.dtype)
 
-    def __call__(self, x, cond, mask):
-        gamma = self._lin(cond, self.w, bias=self.b, dtype=self.dtype, activation="sigmoid")
-        out = _mul_mask(ttnn.multiply(x, gamma), mask)
-        ttnn.deallocate(gamma)
+    def __call__(self, x, cond, mask, *, residual=None, res_dtype=None, low_dtype=None):
+        use_sig = GATE_FUSE_TAPED and ops.taping()
+        g = self._lin(cond, self.w, bias=self.b, dtype=self.dtype,
+                      activation=None if use_sig else "sigmoid",
+                      compute_kernel_config=self.mm_ckc)
+        from . import gate_res_fused as _GR
+        fused = _GR.gate_res(residual, x, g, mask=mask, use_sigmoid=use_sig,
+                             res_dtype=res_dtype, low_dtype=low_dtype)
+        if fused is not None:
+            ttnn.deallocate(g)
+            return fused
+        prod = _mul_sigmoid(x, g) if use_sig else ttnn.multiply(x, g)
+        ttnn.deallocate(g)
+        out = _mul_mask(prod, mask)
+        if out is not prod:
+            ttnn.deallocate(prod)
+        if residual is not None:
+            return _residual(residual, out, res_dtype, low=low_dtype)
         return out
 
 
@@ -176,7 +357,7 @@ def _token_weights(mod):
     return ttnn.bfloat8_b, w8
 
 
-class Transition(Module):
+class Transition(_SeqLinMixin, Module):
     """`Transition` with `layer_norm=False`: linear_out(silu(gates) * x), where x and gates
     are the two halves of one [dim -> 2 * dim_inner] projection. Upstream masks the output; here
     the adaptive scale after it does, which multiplies by the same 0/1 mask.
@@ -187,23 +368,24 @@ class Transition(Module):
     gate matmul's epilogue. The output is not masked (see `AdaptiveScale`).
     """
 
-    def __init__(self, state_dict, ckc, dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, *, mm_ckc=None, bfp8: bool = False):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
         inner = self.weights["swish_linear.0.weight"].shape[0] // 2
-        wd, self.wckc = _token_weights(self)
-        self.fc_x = self.torch_to_tt("swish_linear.0.weight", transform=lambda w: w[:inner].t(), dtype=wd)
-        self.fc_g = self.torch_to_tt("swish_linear.0.weight", transform=lambda w: w[inner:].t(), dtype=wd)
+        if bfp8:
+            wd = ttnn.bfloat8_b
+            self.wckc = mm_ckc or ckc
+        else:
+            wd, wckc = _token_weights(self)
+            self.wckc = mm_ckc if (mm_ckc is not None and not lever("tok_w8")) else wckc
+        from . import swiglu_fused as _SW
+        _SW.init_transition_weights(self, inner, wd)
         self.out_w = self.torch_to_tt("linear_out.weight", dtype=wd)
 
     def __call__(self, x):
-        c = self.wckc
-        a = self._lin(x, self.fc_x, dtype=self.dtype, compute_kernel_config=c)
-        g = self._lin(x, self.fc_g, dtype=self.dtype, activation="silu", compute_kernel_config=c)
-        h = ttnn.multiply(g, a)
-        ttnn.deallocate(a)
-        ttnn.deallocate(g)
-        out = self._lin(h, self.out_w, dtype=self.dtype, compute_kernel_config=c)
+        from . import swiglu_fused as _SW
+        h = _SW.transition_hidden(self, x, GATE_FUSE_TAPED, _mul_silu)
+        out = self._lin(h, self.out_w, dtype=self.dtype, compute_kernel_config=self.wckc)
         ttnn.deallocate(h)
         return out
 
@@ -212,18 +394,18 @@ class TransitionADALN(Module):
     """`TransitionADALN`: adaptive norm, transition, adaptive scale. The output is masked once, by
     the scale; upstream's second mask on it multiplies by the same 0/1 values."""
 
-    def __init__(self, state_dict, ckc, dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, *, mm_ckc=None, bfp8: bool = False):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
-        self.adaln = AdaptiveNorm(self.scope("adaln"), ckc, dtype=self.dtype)
-        self.transition = Transition(self.scope("transition"), ckc, dtype=self.dtype)
-        self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype)
+        self.adaln = AdaptiveNorm(self.scope("adaln"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
+        self.transition = Transition(self.scope("transition"), ckc, dtype=self.dtype, mm_ckc=mm_ckc, bfp8=bfp8)
+        self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
 
-    def __call__(self, x, cond, mask, cn=None):
+    def __call__(self, x, cond, mask, cn=None, *, residual=None, res_dtype=None, low_dtype=None):
         h = self.adaln(x, cond, mask, cn)
         t = self.transition(h)
         ttnn.deallocate(h)
-        out = self.scale_output(t, cond, mask)
+        out = self.scale_output(t, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype)
         ttnn.deallocate(t)
         return out
 
@@ -266,29 +448,40 @@ class PairBiasAttention(Module):
     -1e4 fill is scaled with it by the caller and stays far below every real score.
     """
 
-    def __init__(self, state_dict, ckc, n_heads: int, dtype=None):
+    def __init__(self, state_dict, ckc, n_heads: int, dtype=None, attn_dtype=None, *, mm_ckc=None, bfp8: bool = False):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
+        #: q/k/v, their norms and the attention: `dtype` unless the trunk runs `attn_fp32` (see `Trunk`)
+        self.attn_dtype = attn_dtype or self.dtype
         self.n_heads = n_heads
         inner = self.weights["to_qkv.weight"].shape[0] // 3
         self.inner = inner
         self.head_dim = inner // n_heads
         self.node_norm_w = self.torch_to_tt("node_norm.weight", transform=lambda x: x, dtype=self.dtype)
-        wd, self.wckc = _token_weights(self)
-        self.q_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[:inner].t(), dtype=wd)
-        self.k_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[inner:2 * inner].t(), dtype=wd)
-        self.v_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[2 * inner:].t(), dtype=wd)
-        self.q_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[:inner], dtype=self.dtype)
-        self.k_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[inner:2 * inner], dtype=self.dtype)
-        self.v_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[2 * inner:], dtype=self.dtype)
+        if bfp8:
+            wd = ttnn.bfloat8_b
+            self.wckc = mm_ckc or ckc
+        else:
+            wd, wckc = _token_weights(self)
+            self.wckc = mm_ckc if (mm_ckc is not None and not lever("tok_w8")) else wckc
+        ad = self.attn_dtype
+        # Keep float32 Q/K/V projections on the precise HiFi4 config when attn_fp32 is on.
+        self.qkv_ckc = ckc if ad == ttnn.float32 else self.wckc
+        qd = wd if ad == self.dtype else ad
+        self.q_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[:inner].t(), dtype=qd)
+        self.k_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[inner:2 * inner].t(), dtype=qd)
+        self.v_w = self.torch_to_tt("to_qkv.weight", transform=lambda w: w[2 * inner:].t(), dtype=qd)
+        self.q_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[:inner], dtype=ad)
+        self.k_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[inner:2 * inner], dtype=ad)
+        self.v_b = self.torch_to_tt("to_qkv.bias", transform=lambda b: b[2 * inner:], dtype=ad)
         self.g_w = self.torch_to_tt("to_g.weight", dtype=wd)
         self.g_b = self.torch_to_tt("to_g.bias", transform=lambda x: x, dtype=self.dtype)
         self.out_w = self.torch_to_tt("to_out_node.weight", dtype=wd)
         self.out_b = self.torch_to_tt("to_out_node.bias", transform=lambda x: x, dtype=self.dtype)
         self.qk_norm = "q_layer_norm.weight" in self.weights
         if self.qk_norm:
-            self.q_norm_w = self.torch_to_tt("q_layer_norm.weight", transform=lambda x: x, dtype=self.dtype)
-            self.k_norm_w = self.torch_to_tt("k_layer_norm.weight", transform=lambda x: x, dtype=self.dtype)
+            self.q_norm_w = self.torch_to_tt("q_layer_norm.weight", transform=lambda x: x, dtype=ad)
+            self.k_norm_w = self.torch_to_tt("k_layer_norm.weight", transform=lambda x: x, dtype=ad)
         #: [pair, heads] fp32: sqrt(head_dim) * diag(pair_norm.weight) to_bias.weight^T.
         self.bias_w_host = (self.weights["to_bias.weight"].float().t()
                             * self.weights["pair_norm.weight"].float()[:, None] * self.head_dim ** 0.5)
@@ -311,42 +504,86 @@ class PairBiasAttention(Module):
         recomputed nor freed); otherwise it is built from `z` and `pair_bias_mask`."""
         ckc = self.compute_kernel_config
         a = _rms(x, self.node_norm_w, ckc)
-        c = self.wckc
-        q = self._lin(a, self.q_w, bias=self.q_b, dtype=self.dtype, compute_kernel_config=c)
-        k = self._lin(a, self.k_w, bias=self.k_b, dtype=self.dtype, compute_kernel_config=c)
-        v = self._lin(a, self.v_w, bias=self.v_b, dtype=self.dtype, compute_kernel_config=c)
-        g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype, activation="sigmoid", compute_kernel_config=c)
+        c, cq = self.wckc, self.qkv_ckc
+        untaped_bf16 = (not ops.taping()) and getattr(self, "_untaped_bf16_attn", False) and self.attn_dtype == ttnn.float32
+        ad = self.dtype if untaped_bf16 else self.attn_dtype
+        # ttnn.linear(bf16, fp32, dtype=fp32) is bit-exact (0.00e+00) vs casting input to fp32 first
+        # and avoids 2x input DRAM traffic plus forward/backward typecasts.
+        aq = a if (untaped_bf16 or (a.dtype == ttnn.bfloat16 and ad == ttnn.float32)) else _as(a, ad)
+        q = self._lin(aq, self.q_w, bias=self.q_b, dtype=ad, compute_kernel_config=cq)
+        k = self._lin(aq, self.k_w, bias=self.k_b, dtype=ad, compute_kernel_config=cq)
+        v = self._lin(aq, self.v_w, bias=self.v_b, dtype=ad, compute_kernel_config=cq)
+        fuse_g = GATE_FUSE_TAPED and ops.taping()
+        g = self._lin(a, self.g_w, bias=self.g_b, dtype=self.dtype,
+                      activation=None if fuse_g else "sigmoid", compute_kernel_config=c)
+        if aq is not a:
+            ttnn.deallocate(aq)
         ttnn.deallocate(a)
-        if self.qk_norm:
-            qn, kn = _rms(q, self.q_norm_w, ckc), _rms(k, self.k_norm_w, ckc)
+        qkv_heads = _rope_qkv.qkv_qk_rms_heads(
+            q, k, v, self.q_norm_w if self.qk_norm else None,
+            self.k_norm_w if self.qk_norm else None, self.n_heads, EPS,
+        )
+        if qkv_heads is not None:
+            for t in (q, k, v):
+                ttnn.deallocate(t)
+            q, k, v = qkv_heads
+        elif self.qk_norm:
+            qnw = _as(self.q_norm_w, ad) if untaped_bf16 else self.q_norm_w
+            knw = _as(self.k_norm_w, ad) if untaped_bf16 else self.k_norm_w
+            qn, kn = _rms(q, qnw, ckc), _rms(k, knw, ckc)
+            if qnw is not self.q_norm_w:
+                ttnn.deallocate(qnw)
+            if knw is not self.k_norm_w:
+                ttnn.deallocate(knw)
             ttnn.deallocate(q)
             ttnn.deallocate(k)
             q, k = qn, kn
-        qkv = ttnn.concat([q, k, v], dim=-1)
-        for t in (q, k, v):
-            ttnn.deallocate(t)
-        q, k, v = self._split_heads(qkv, self.n_heads)
         own = bias is None
         if own:
             bias = self.pair_bias(z, pair_bias_mask)
-        # The kernel config and the exact exponential are worth 3.19e-2 -> 2.05e-2 rel_rms against
-        # float64 on the parity case: the default call runs the scores at a lower fidelity and an
-        # approximate exp, and this attention's output is a near-cancelling average over the whole
-        # token axis, which magnifies both.
-        # `work` (batch x heads, SDPA_FILL) lets the q chunk narrow until the grid is full.
-        n = int(q.shape[2])
-        work = int(q.shape[0]) * self.n_heads if SDPA_FILL else 0
-        o = fused_sdpa(q, k, v, attn_mask=bias, scale=self.head_dim ** -0.5,
-                       compute_kernel_config=ckc,
-                       program_config=_sdpa_program_config_for_lengths(n, n, work, site="rfd4_trunk",
-                                                                      d=self.head_dim))
-        for t in (q, k, v) + ((bias,) if own else ()):
-            ttnn.deallocate(t)
-        om = self._merge_heads(o)
-        ttnn.deallocate(o)
-        gated = ttnn.multiply(om, g)
-        ttnn.deallocate(om)
-        ttnn.deallocate(g)
+        o = _attn_fused.pair_bias_attn(q, k, v, bias, n_heads=self.n_heads,
+                                       scale=self.head_dim ** -0.5, out_dtype=self.dtype)
+        if o is not None:
+            for t in (q, k, v) + ((bias,) if own else ()):
+                ttnn.deallocate(t)
+        else:
+            if qkv_heads is None:
+                qkv = ttnn.concat([q, k, v], dim=-1)
+                for t in (q, k, v):
+                    ttnn.deallocate(t)
+                q, k, v = self._split_heads(qkv, self.n_heads)
+            # The kernel config and the exact exponential are worth 3.19e-2 -> 2.05e-2 rel_rms against
+            # float64 on the parity case: the default call runs the scores at a lower fidelity and an
+            # approximate exp, and this attention's output is a near-cancelling average over the whole
+            # token axis, which magnifies both.
+            # `work` (batch x heads, SDPA_FILL) lets the q chunk narrow until the grid is full.
+            n = int(q.shape[2])
+            work = int(q.shape[0]) * self.n_heads if SDPA_FILL else 0
+            sdpa_ckc = getattr(self, "_untaped_sdpa_ckc", None) if not ops.taping() else None
+            o = fused_sdpa(q, k, v, attn_mask=bias, scale=self.head_dim ** -0.5,
+                           compute_kernel_config=sdpa_ckc or ckc,
+                           program_config=_sdpa_program_config_for_lengths(n, n, work, site="rfd4_trunk",
+                                                                          d=self.head_dim))
+            for t in (q, k, v) + ((bias,) if own else ()):
+                ttnn.deallocate(t)
+        if len(o.shape) == 3:
+            gated = _mul_sigmoid(o, g) if fuse_g else ttnn.multiply(o, g)
+            ttnn.deallocate(o)
+            ttnn.deallocate(g)
+        else:
+            gated = _rope_qkv.merge_heads_gate(o, g, gate_sigmoid=fuse_g, out_dtype=self.dtype)
+            if gated is not None:
+                ttnn.deallocate(o)
+                ttnn.deallocate(g)
+            else:
+                om = self._merge_heads(o)
+                ttnn.deallocate(o)
+                if om.dtype != self.dtype:
+                    o32, om = om, ttnn.typecast(om, self.dtype)
+                    ttnn.deallocate(o32)
+                gated = _mul_sigmoid(om, g) if fuse_g else ttnn.multiply(om, g)
+                ttnn.deallocate(om)
+                ttnn.deallocate(g)
         out = self._lin(gated, self.out_w, bias=self.out_b, dtype=self.dtype, compute_kernel_config=self.wckc)
         ttnn.deallocate(gated)
         return out
@@ -356,19 +593,21 @@ class AttnADALN(Module):
     """`MultiHeadBiasedAttentionADALN_MM`: adaptive norm, pair-bias attention, adaptive scale. The
     scale masks the output, so upstream's second mask is not repeated."""
 
-    def __init__(self, state_dict, ckc, n_heads: int, dtype=None):
+    def __init__(self, state_dict, ckc, n_heads: int, dtype=None, attn_dtype=None, *, mm_ckc=None, bfp8: bool = False):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
-        self.adaln = AdaptiveNorm(self.scope("adaln"), ckc, dtype=self.dtype)
-        self.mha = PairBiasAttention(self.scope("mha"), ckc, n_heads, dtype=self.dtype)
-        self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype)
+        self.adaln = AdaptiveNorm(self.scope("adaln"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
+        self.mha = PairBiasAttention(self.scope("mha"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype,
+                                     mm_ckc=mm_ckc, bfp8=bfp8)
+        self.scale_output = AdaptiveScale(self.scope("scale_output"), ckc, dtype=self.dtype, mm_ckc=mm_ckc)
 
-    def __call__(self, x, z, cond, mask, pair_bias_mask, cn=None, bias=None):
+    def __call__(self, x, z, cond, mask, pair_bias_mask, cn=None, bias=None,
+                 *, residual=None, res_dtype=None, low_dtype=None):
         """`cn` and `bias` are the trunk's per-pass shares (see `TrunkBlock`)."""
         h = self.adaln(x, cond, mask, cn)
         a = self.mha(h, z, pair_bias_mask, bias)
         ttnn.deallocate(h)
-        out = self.scale_output(a, cond, mask)
+        out = self.scale_output(a, cond, mask, residual=residual, res_dtype=res_dtype, low_dtype=low_dtype)
         ttnn.deallocate(a)
         return out
 
@@ -377,34 +616,37 @@ class TrunkBlock(Module):
     """`MultiheadAttnAndTransition` with the release settings: sequential (not parallel) attention
     and transition, both residual, both masked."""
 
-    def __init__(self, state_dict, ckc, n_heads: int = 16, dtype=None, residual_dtype=None):
+    def __init__(self, state_dict, ckc, n_heads: int = 16, dtype=None, residual_dtype=None, attn_dtype=None,
+                 *, mm_ckc=None, bfp8_mode: str = "none"):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype
-        self.mhba = AttnADALN(self.scope("mhba"), ckc, n_heads, dtype=self.dtype)
-        self.transition = TransitionADALN(self.scope("transition"), ckc, dtype=self.dtype)
+        self.mhba = AttnADALN(self.scope("mhba"), ckc, n_heads, dtype=self.dtype, attn_dtype=attn_dtype,
+                              mm_ckc=mm_ckc, bfp8=(bfp8_mode in ("trunk", "trunk_act")))
+        self.transition = TransitionADALN(self.scope("transition"), ckc, dtype=self.dtype,
+                                          mm_ckc=mm_ckc, bfp8=(bfp8_mode in ("mlp", "trunk", "mlp_act", "trunk_act")))
 
-    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None):
+    def __call__(self, x, z, cond, mask, pair_bias_mask, res_mask=None, cn=None, bias=None, low=None, carry=False):
         """`x` is the masked residual stream in `residual_dtype`; the sublayers read a `dtype` copy
         of it, as autocast hands a matmul bf16 inputs. Both sublayers mask their own output, so the
         residual adds need no mask (`res_mask` is accepted for the old call shape and unused).
         `cn` (rms0(cond)) and `bias` (this block's pre-scaled pair bias) are the trunk's per-pass
-        shares; without them the block builds its own. Does not free `x`."""
-        given, h = x, _as(x, self.dtype)
-        subs = (lambda h: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias),
-                lambda h: self.transition(h, cond, mask, cn))
+        shares; without them the block builds its own. `low` is x's `dtype` copy when the block before
+        made it (consumed here); with `carry` the block returns `(x, its dtype copy)` for the next one.
+        Does not free `x`."""
+        given, h = x, _as(x, self.dtype) if low is None else low
+        subs = (lambda h, **kw: self.mhba(h, z, cond, mask, pair_bias_mask, cn, bias, **kw),
+                lambda h, **kw: self.transition(h, cond, mask, cn, **kw))
         for k, sub in enumerate(subs):
-            u = sub(h)
+            want_low = self.dtype if (k + 1 < len(subs) or carry) else None
+            res = sub(h, residual=x, res_dtype=self.residual_dtype, low_dtype=want_low)
             if h is not x:
                 ttnn.deallocate(h)
-            if k + 1 < len(subs):
-                x_new, h = _residual(x, u, self.residual_dtype, low=self.dtype)
-            else:
-                x_new = _residual(x, u, self.residual_dtype)
+            x_new, h = res if want_low is not None else (res, h)
             if x is not given:
                 ttnn.deallocate(x)
             x = x_new
-        return x
+        return (x, h) if carry else x
 
 
 
@@ -475,10 +717,12 @@ class PairUpdate(Module):
     Build both once per stack call.
     """
 
-    def __init__(self, state_dict, ckc, dtype=None, pair_write="hadamard", residual_dtype=None):
+    def __init__(self, state_dict, ckc, dtype=None, pair_write="hadamard", residual_dtype=None,
+                 *, mm_ckc=None, bfp8_mode: str = "none"):
         super().__init__(state_dict, ckc)
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype
+        self.mm_ckc = mm_ckc or ckc
         self.pair_write = pair_write
         # pair_block: the transition's weights for one `pair_relu` program, bfp8 (in bf16 they would not fit L1)
         self.tr_ws = None
@@ -492,31 +736,53 @@ class PairUpdate(Module):
         self.ln_w = self.torch_to_tt("layer_norm_in.weight", transform=ident, dtype=self.dtype)
         self.ln_b = self.torch_to_tt("layer_norm_in.bias", transform=ident, dtype=self.dtype)
         p = self.weights["linear_x.weight"].shape[0] // 2
-        self.xi_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[:p].t(), dtype=self.dtype)
-        self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=self.dtype)
-        self.tri_out = TriangleMultiplication(False, _trimul_weights(self.scope("tri_mult_out")), ckc)
-        self.tri_in = TriangleMultiplication(True, _trimul_weights(self.scope("tri_mult_in")), ckc)
+        x_wd = ttnn.bfloat8_b if bfp8_mode in ("trunk", "trunk_act") else self.dtype
+        from . import trunk_bias_fused as _tbf
+        if _tbf.OPM_FUSED and self.pair_write == "hadamard" and p % 32 == 0:
+            self.xij_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w.t(), dtype=x_wd)
+            self.xi_w = None
+            self.xj_w = None
+        else:
+            self.xij_w = None
+            self.xi_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[:p].t(), dtype=x_wd)
+            self.xj_w = self.torch_to_tt("linear_x.weight", transform=lambda w: w[p:].t(), dtype=x_wd)
+        self.tri_out = TriangleMultiplication(False, _trimul_weights(self.scope("tri_mult_out")), self.mm_ckc)
+        self.tri_in = TriangleMultiplication(True, _trimul_weights(self.scope("tri_mult_in")), self.mm_ckc)
+        self.tri_out.mask01 = self.tri_in.mask01 = True   # the pair mask is the outer product of a 0/1 token mask
         t = "transition_out"
         # transition_b8: both weights and the hidden activation in bfp8. The linears write their
         # output, so the hidden's bytes are most of their time (fc1 at 128 tokens 0.407 -> 0.240 ms,
         # perf/rfd4/bfp8/sites.py); fc2 then reads two bfp8 operands at HiFi2, the same bits.
         b8 = lever("transition_b8")
-        self.tr_hidden_dtype = ttnn.bfloat8_b if b8 else self.dtype
+        self.tr_hidden_dtype = ttnn.bfloat8_b if (b8 or bfp8_mode in ("mlp_act", "trunk_act")) else self.dtype
+        tr_wd = ttnn.bfloat8_b if (b8 or bfp8_mode in ("mlp", "trunk", "mlp_act", "trunk_act")) else self.dtype
         self.tr_ln_w = self.torch_to_tt(f"{t}.layer_norm.weight", transform=ident, dtype=self.dtype)
         self.tr_ln_b = self.torch_to_tt(f"{t}.layer_norm.bias", transform=ident, dtype=self.dtype)
-        self.tr_w1 = self.torch_to_tt(f"{t}.linear_1.weight", dtype=self.tr_hidden_dtype)
+        self.tr_w1 = self.torch_to_tt(f"{t}.linear_1.weight", dtype=tr_wd)
         self.tr_b1 = self.torch_to_tt(f"{t}.linear_1.bias", transform=ident, dtype=self.dtype)
-        self.tr_w2 = self.torch_to_tt(f"{t}.linear_2.weight", dtype=self.tr_hidden_dtype)
+        self.tr_w2 = self.torch_to_tt(f"{t}.linear_2.weight", dtype=tr_wd)
         self.tr_b2 = self.torch_to_tt(f"{t}.linear_2.bias", transform=ident, dtype=self.dtype)
 
     def _factors(self, x, mask):
         """The write's per-token factors pi, pj [b, n, pair], masked per token for the Hadamard write."""
         ckc = self.compute_kernel_config
-        h = ttnn.layer_norm(_mul_mask(x, mask), weight=self.ln_w, bias=self.ln_b, epsilon=EPS,
+        xm = _mul_mask(x, mask)
+        h = ttnn.layer_norm(xm, weight=self.ln_w, bias=self.ln_b, epsilon=EPS,
                             compute_kernel_config=ckc)
-        pi = self._lin(h, self.xi_w, dtype=self.dtype)
-        pj = self._lin(h, self.xj_w, dtype=self.dtype)
-        ttnn.deallocate(h)
+        if xm is not x:
+            ttnn.deallocate(xm)
+        if self.xij_w is not None:
+            xij = self._lin(h, self.xij_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            ttnn.deallocate(h)
+            b, n, w2 = (int(d) for d in xij.shape)
+            c = w2 // 2
+            pi = ttnn.slice(xij, [0, 0, 0], [b, n, c])
+            pj = ttnn.slice(xij, [0, 0, c], [b, n, w2])
+            ttnn.deallocate(xij)
+        else:
+            pi = self._lin(h, self.xi_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            pj = self._lin(h, self.xj_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            ttnn.deallocate(h)
         if self.pair_write == "hadamard" and mask is not None:
             pi, pj = ttnn.multiply(pi, mask), ttnn.multiply(pj, mask)
         return pi, pj
@@ -527,6 +793,30 @@ class PairUpdate(Module):
         The Hadamard write comes back masked: its factors are masked per token, which is the pair
         mask's mi * mj, so the [n, n, pair] product never needs a mask of its own. Returns
         `(update, masked)`."""
+        if self.xij_w is not None and self.pair_write == "hadamard":
+            ckc = self.compute_kernel_config
+            xm = _mul_mask(x, mask)
+            h = ttnn.layer_norm(xm, weight=self.ln_w, bias=self.ln_b, epsilon=EPS,
+                                compute_kernel_config=ckc)
+            if xm is not x:
+                ttnn.deallocate(xm)
+            xij = self._lin(h, self.xij_w, dtype=self.dtype, compute_kernel_config=self.mm_ckc)
+            ttnn.deallocate(h)
+            from . import trunk_bias_fused as _tbf
+            out = _tbf.pair_outer_hadamard(xij, None, mask)
+            if out is not None:
+                ttnn.deallocate(xij)
+                return out, True
+            b, n, w2 = (int(d) for d in xij.shape)
+            c = w2 // 2
+            pi = ttnn.slice(xij, [0, 0, 0], [b, n, c])
+            pj = ttnn.slice(xij, [0, 0, c], [b, n, w2])
+            ttnn.deallocate(xij)
+            if mask is not None:
+                pi, pj = ttnn.multiply(pi, mask), ttnn.multiply(pj, mask)
+            pi4 = ttnn.reshape(pi, (b, 1, n, c))
+            pj4 = ttnn.reshape(pj, (b, n, 1, c))
+            return ttnn.multiply(pj4, pi4), True
         pi, pj = self._factors(x, mask)
         hadamard = self.pair_write == "hadamard"
         b, n, c = (int(d) for d in pi.shape)
@@ -546,7 +836,11 @@ class PairUpdate(Module):
         ln = (self.tr_ln_w, self.tr_ln_b)
         if not pair_swiglu_ws.relu_eligible(z, w1, w2, ln, resid=resid):
             return None
-        fid = ttnn.MathFidelity.HiFi2 if lever("pair_block_hifi2") else self.compute_kernel_config.math_fidelity
+        ufid = None if ops.taping() else getattr(self, "_untaped_relu_fid", None)
+        if ufid is not None:
+            fid = ufid
+        else:
+            fid = ttnn.MathFidelity.HiFi2 if lever("pair_block_hifi2") else self.compute_kernel_config.math_fidelity
         if pb is not None and resid is z and pair_swiglu_ws.pb_eligible(z):
             z, zb, self.biases = pair_swiglu_ws.pair_relu(z, w1, b1, w2, b2, fidelity=fid, ln=ln + (EPS,), resid=resid,
                                                           pb=pb)
@@ -557,15 +851,22 @@ class PairUpdate(Module):
         """The masked transition update."""
         ckc = self.compute_kernel_config
         out = None if self.tr_ws is None else self._transition_block(z)
+        if out is None:
+            from .pair_transition import pair_transition
+            out = pair_transition(
+                z, self.tr_ln_w, self.tr_ln_b, self.tr_w1, self.tr_b1, self.tr_w2, self.tr_b2,
+                eps=EPS, ckc=ckc, mm_ckc=self.mm_ckc, dtype=self.dtype, hidden_dtype=self.tr_hidden_dtype,
+            )
         if out is not None:
             masked = _mul_mask(out, pair_mask_c)
             if masked is not out:
                 ttnn.deallocate(out)
             return masked
         zn = ttnn.layer_norm(z, weight=self.tr_ln_w, bias=self.tr_ln_b, epsilon=EPS, compute_kernel_config=ckc)
-        h = self._lin(zn, self.tr_w1, bias=self.tr_b1, dtype=self.tr_hidden_dtype, activation="relu")
+        h = self._lin(zn, self.tr_w1, bias=self.tr_b1, dtype=self.tr_hidden_dtype, activation="relu",
+                      compute_kernel_config=self.mm_ckc)
         ttnn.deallocate(zn)
-        out = ops.linear(h, self.tr_w2, bias=self.tr_b2, compute_kernel_config=bfp8_fidelity(ckc, h, self.tr_w2),
+        out = ops.linear(h, self.tr_w2, bias=self.tr_b2, compute_kernel_config=bfp8_fidelity(self.mm_ckc, h, self.tr_w2),
                          dtype=self.dtype, core_grid=CORE_GRID_MAIN)
         ttnn.deallocate(h)
         return _mul_mask(out, pair_mask_c)
@@ -580,16 +881,21 @@ class PairUpdate(Module):
             ttnn.deallocate(zb)
         return z
 
-    def run(self, x, z, mask, pair_mask, pair_mask_c, pb=None):
+    def run(self, x, z, mask, pair_mask, pair_mask_c, pb=None, xs=None):
         """`__call__`, returning `(z, zb)`: the new pair and its `dtype` copy, which every residual
         write produces alongside the pair and the trunk's next pair bias reads. `pb` = (W^T, eps, heads, n_out) of
         the next bias group (`pair_bias_fuse`): `self.biases` is then that group's biases if the transition made
         them, else None."""
         self.biases = None
-        xs = _as(x, self.dtype)
+        own_xs = xs is None
+        if own_xs:
+            xs = _as(x, self.dtype)
         rd = z.dtype if self.residual_dtype == ttnn.bfloat8_b else self.residual_dtype   # `Trunk.pair_dtype`
         both, stats = None, None
-        if (lever("pair_write_res") and self.pair_write == "hadamard" and mask is None
+        from . import pair_opm_fused as _popm
+        if _popm.can_fuse(z, rd, self.dtype, self.pair_write, mask, taping=ops.taping()):
+            both = _popm.pair_opm_residual(z, *self._factors(xs, mask), mode=self.pair_write)
+        elif (lever("pair_write_res") and self.pair_write == "hadamard" and mask is None
                 and (z.dtype == ttnn.float32 or lever("pair_bf16z"))):
             # no padded token: the Hadamard product is formed and added to the pair stream in one program;
             # `trimul_t1_stats`: it also writes the row statistics of zb that tri_out's T1 LayerNorm would compute
@@ -604,7 +910,7 @@ class PairUpdate(Module):
             write, write_masked = self._write(xs, mask)
             z, zb = _residual(z, write, rd, None if write_masked else pair_mask_c,
                               low=self.dtype)
-        if xs is not x:
+        if own_xs and xs is not x:
             ttnn.deallocate(xs)
         # pair_batch: the triangle multiplication takes the sample batch whole and picks its route on the batch's rows
         whole = int(z.shape[0]) == 1 or lever("pair_batch")
@@ -616,50 +922,65 @@ class PairUpdate(Module):
         fused = zb is not z or lever("pair_bf16z")
         # no residual mask to apply: no padded token (the triangle mask is None), or `mask_at_mix` dropped it
         unmasked = pair_mask is None or pair_mask_c is None
-        for sub, own_mask in subs:
-            u = None
-            if not own_mask and unmasked and fused and whole and lever("pair_tail"):
-                # no residual mask: the triangle's output tail adds into the pair stream in the same program,
-                # z and zb written in place. `trimul_t1_stats2`: tri_out's tail also writes the row statistics of
-                # the z tri_in's T1 then reads (zb is z on the bf16 stream), as outer_residual does for tri_out
-                tri = self.tri_out if sub is subs[0][0] else self.tri_in
-                st_out = None
-                if tri is self.tri_out and zb is z and lever("trimul_t1_stats2"):
-                    B, n = int(z.shape[0]), int(z.shape[1])
-                    st_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32,
-                                                            ttnn.ROW_MAJOR_LAYOUT, z.device(), ttnn.DRAM_MEMORY_CONFIG)
-                u = tri(zb, pair_mask, stream32=z, stats=stats, stats_out=st_out)
+        prev_k = None
+        if REBLOCK_TAPED and ops.taping():
+            import sys as _sys; _tt = _sys.modules["tt_bio.taped_ttnn"]
+            merged = dict(ops._KERNEL_ENTRIES)
+            need = False
+            for kn in ("reblock_permute", "reblock_permute_back", "reblock_permute_gated"):
+                if kn not in merged and kn in _tt.KERNELS:
+                    merged[kn] = _tt.KERNELS[kn]
+                    need = True
+            if need:
+                prev_k = ops.set_kernel_entries(merged)
+        try:
+            for sub, own_mask in subs:
+                u = None
+                if not own_mask and unmasked and fused and whole and lever("pair_tail"):
+                    # no residual mask: the triangle's output tail adds into the pair stream in the same program,
+                    # z and zb written in place. `trimul_t1_stats2`: tri_out's tail also writes the row statistics of
+                    # the z tri_in's T1 then reads (zb is z on the bf16 stream), as outer_residual does for tri_out
+                    tri = self.tri_out if sub is subs[0][0] else self.tri_in
+                    st_out = None
+                    if tri is self.tri_out and zb is z and lever("trimul_t1_stats2"):
+                        B, n = int(z.shape[0]), int(z.shape[1])
+                        st_out = ttnn.allocate_tensor_on_device(ttnn.Shape([B, n, n // 32, 64]), ttnn.float32,
+                                                                ttnn.ROW_MAJOR_LAYOUT, z.device(), ttnn.DRAM_MEMORY_CONFIG)
+                    u = tri(zb, pair_mask, stream32=z, stats=stats, stats_out=st_out)
+                    if stats is not None:
+                        ttnn.deallocate(stats)   # read by this call alone: z moves on
+                        stats = None
+                    if st_out is not None:
+                        if tri.took_residual and tri.stats_written:
+                            stats = st_out
+                        else:
+                            ttnn.deallocate(st_out)
+                    if tri.took_residual:
+                        continue
                 if stats is not None:
-                    ttnn.deallocate(stats)   # read by this call alone: z moves on
+                    ttnn.deallocate(stats)   # z moves on without a reader of these
                     stats = None
-                if st_out is not None:
-                    if tri.took_residual and tri.stats_written:
-                        stats = st_out
-                    else:
-                        ttnn.deallocate(st_out)
-                if tri.took_residual:
-                    continue
-            if stats is not None:
-                ttnn.deallocate(stats)   # z moves on without a reader of these
-                stats = None
-            if own_mask and unmasked and self.tr_ws is not None and fused:
-                # the transition with no residual mask: its residual write rides the same program, in place
-                both = self._transition_block(zb, resid=z, pb=pb)
-                if both is not None:
-                    z, zb = both
-                    continue
-            if u is None:
-                u = sub(zb)
-            if zb is not z:
-                ttnn.deallocate(zb)
-            z_new, zb = _residual(z, u, rd, None if own_mask else pair_mask_c,
-                                  low=self.dtype)
-            ttnn.deallocate(z)
-            z = z_new
+                if own_mask and unmasked and self.tr_ws is not None and fused:
+                    # the transition with no residual mask: its residual write rides the same program, in place
+                    both = self._transition_block(zb, resid=z, pb=pb)
+                    if both is not None:
+                        z, zb = both
+                        continue
+                if u is None:
+                    u = sub(zb)
+                if zb is not z:
+                    ttnn.deallocate(zb)
+                z_new, zb = _residual(z, u, rd, None if own_mask else pair_mask_c,
+                                      low=self.dtype)
+                ttnn.deallocate(z)
+                z = z_new
+        finally:
+            if prev_k is not None:
+                ops.set_kernel_entries(prev_k)
         return z, zb
 
 
-def trunk_masks(mask, device, dtype=ttnn.bfloat16, residual_dtype=None, elide=None):
+def trunk_masks(mask, device, dtype=ttnn.bfloat16, residual_dtype=None, elide=None, *, sharded: bool = False):
     """The device masks one trunk call reads, from a host [b, n] 0/1 token mask: the token mask
     [b, n, 1], the attention's additive [b, 1, n, n] pair mask, the pair mask as [b, n, n]
     (triangle multiplication) and [b, n, n, 1], then the token and [b, n, n, 1] pair masks again in
@@ -672,8 +993,11 @@ def trunk_masks(mask, device, dtype=ttnn.bfloat16, residual_dtype=None, elide=No
     `mask:none`, bit-identical)."""
     m = mask.to(torch.float32)
     pair = m[:, :, None] * m[:, None, :]
+    mm = (ttnn.ShardTensorToMesh(device, dim=0)
+          if (sharded and getattr(device, "get_num_devices", lambda: 1)() > 1) else None)
     up = lambda t: ttnn.from_torch(t.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT,  # noqa: E731
-                                   device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                                   device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                   **({"mesh_mapper": mm} if mm is not None else {}))
     if (ELIDE_FULL_MASKS if elide is None else elide) and bool((m == 1).all()):
         return None, None, None, None, None, None
     tok, pair_c = up(m[..., None]), up(pair[..., None])
@@ -791,26 +1115,56 @@ NORMAL_LEVERS = frozenset({"trimul_t1", "pair_mm", "pair_mm_tr", "transition_b8"
                            "trimul_bres", "trimul_bres_hifi2", "pair_bf16z",
                            "pair_tail_cm", "trimul_t1b8", "pair_batch", "pair_block_hifi2",
                            "trimul_t1g8", "trimul_tail_hifi2", "pair_bfp8z", "trimul_t1_fgate", "pair_x8", "pair_x8t",
-                           "tok_recycle_mm", "dit_sigf32", "tok_w8", "mask_at_mix", "trimul_sig6"})
+                           "tok_recycle_mm", "dit_sigf32", "tok_w8", "mask_at_mix", "trimul_sig6", "pair_recycle",
+                           "pair_bias_fuse"})
+#: `pair_recycle` (graded on Wormhole below) on Blackhole: 512 tokens on one card, the default set with and without it,
+#: 32 designs a side: binder grade PASS (Rg KS p 1.00), 20.75-20.83 -> 20.49 s a design at 1200-1206 MHz, 1.013x
+#: (state/rfn/GRADE2.md 11).
+#: `pair_bias_fuse` on Blackhole (`WS_PB_PAIR`, 64 B bias rows): 512 tokens batch 4 on one card, 32 designs a side:
+#: binder grade PASS (Rg KS p 0.999), 20.046 -> 19.857 s a design (1.010x) at 1212-1225 vs 1231-1237 MHz
+#: (state/rfn/GRADE2.md 14).
 #: `--fast` on Blackhole runs the same set: its two extra levers were graded into the default (bet 23).
 FAST_LEVERS = NORMAL_LEVERS
-#: Wormhole `--fast` adds `mask_at_mix_z8`. At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
+#: Wormhole `--fast` adds `mask_at_mix_z8` and leaves `pair_bias_fuse` out (ungraded under Wormhole `--fast`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium, b1)
 #: it is -1.31 / -1.46 s on a 28.56 s design (-4.9 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of
 #: 6 per arm. Grade at that shape, 12 paired seeds: designed-chain CA RMSD median 6.73 A against a 28.51 A seed floor,
 #: ratio 0.236 against the 0.5 kill line, no oracle-free column failed; with the 35-seed 620-token grade above it
 #: clears the fast bar. It fails the normal trunk parity suite (above), so normal does not take it, and Blackhole
 #: is ungraded (state/spd-m-rfd4.md).
-WH_FAST_LEVERS = NORMAL_LEVERS | {"mask_at_mix_z8"}
-#: Wormhole normal adds two pair-stream fusions. `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
-#: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`:
-#: the pair transition also computes the next group's pair biases from the z it writes (Wormhole only, its 32 B
-#: DRAM rows; `pair_swiglu_ws.pb_eligible`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium,
+#: `pair_recycle` runs here on the bfp8 pair stream: 336 tokens on one Galaxy chip at 1000 MHz, 25.37 -> 25.08 s a
+#: design at batch 1 and 22.34 -> 22.06 at batch 4; binder grade PASS, 32 designs a side at both (state/rfn/GRADE2.md 7).
+WH_FAST_LEVERS = (NORMAL_LEVERS - {"pair_bias_fuse"}) | {"mask_at_mix_z8"}
+#: Wormhole normal adds `trimul_t1_stats`: outer_residual writes the LayerNorm row mean and
+#: rstd of the z it emits, so the outgoing triangle multiplication's T1 skips its own reduction. `pair_bias_fuse`
+#: (also in `NORMAL_LEVERS` for Blackhole, 64 B rows via `WS_PB_PAIR`): the pair transition also computes the next
+#: group's pair biases from the z it writes (`pair_swiglu_ws.pb_eligible`). At the gapboard shape (336 tokens in the 352 bucket, thinking_medium,
 #: b1): 28.505 -> 27.706 s a design (-2.8 %), WH paired A/B on one Galaxy chip at AICLK 1000, two rounds of 6 per
 #: arm, every pair -0.76 to -0.78 s. T1's g vs float64: rel RMS 0.0129 against 0.0131 computing the stats in place.
 #: The bias fusion is bit-equal to the separate bias program. 12 paired seeds: designed-chain CA RMSD median 2.33 A
 #: against a 28.51 A seed floor, ratio 0.082 against the 0.5 kill line, no oracle-free column failed
-#: (state/spd-m-rfd4-2.md). Blackhole is unmeasured.
-WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse"}
+#: (state/spd-m-rfd4-2.md).
+#: `trimul_t1_fgmask`: a padded T1 keeps the folded gate, its gathers zero `a` where the 0/1 mask does. 336 tokens in
+#: the 352 bucket on one Galaxy chip at 1000 MHz, same chip A/B: 27.75 -> 27.32 s a design at batch 1, trunk call
+#: 1444.4 -> 1421.9 ms at batch 4. Masked `a` equals the unpadded fold with the mask's zeros, bit for bit. Graded as
+#: a stack with the batched contraction, 32 designs at batch 4 against the batch 1 recipe: binder grade PASS, radius
+#: of gyration KS p 0.97, CA RMSD median 2.51 A against a 28.1 A seed floor (state/rfn/WH-PAIR.md). Blackhole is
+#: unmeasured.
+#: `trimul_t2_psig`: the triangle tail's gate sigmoid runs on the packer thread beside the p GEMM. 336 tokens at
+#: batch 4 on one Galaxy chip at 1000 MHz: 23.25 -> 22.52 s a design, tail kernel 7.32 -> 6.26 ms a call. Not
+#: bit-identical; the tail's update against float64 moves from 0.0094 to 0.0070 rel RMS (state/rfn/WH-TAIL.md).
+#: `trimul_t1b8_near`: T1 pairs its 8-row items, so a and b are bfp8, also where that costs the busiest core one item
+#: in seven or more. On a Wormhole chip that is batch 1 at 352 and from 448 up, and most batched shapes from 224.
+#: One Galaxy chip at 1000 MHz, same chip A/B: 336 tokens 22.22 -> 21.01 s a design at batch 4 and 25.81 -> 25.65 at
+#: batch 1; one-seed smokes at 512 b1 (48.2 -> 44.8 s), 448 b1, 256 b4 and 224 b4 all run and win. Rounds a and b as
+#: `trimul_t1b8` does. Binder grade PASS at 336, 32 designs a side at batch 1 and batch 4 (state/rfn/GRADE2.md 5, 6,
+#: 8). Blackhole is unmeasured.
+#: `pair_recycle`: a recycle's pair input (RMSNorm of the last z, its projection, the add into z_init) is one
+#: program. Not bit-identical: nothing is rounded before the add. Graded as a stack with `trimul_t1b8_near`, 336
+#: tokens, 32 designs a side: binder grade PASS at batch 1 and batch 4. Same chip at 1000 MHz, both levers: 25.29 ->
+#: 24.89 s a design at batch 1, 21.43-21.62 -> 19.95-20.17 at batch 4 in four pairs (state/rfn/GRADE2.md 7, 9).
+#: It is in `NORMAL_LEVERS`, so every set here carries it.
+WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "trimul_t1_fgmask", "trimul_t2_psig",
+                                    "trimul_t1b8_near"}
 
 
 #: Levers training leaves out (D43, state/r4t/rows/perf.md): every lever that serves at crop 256. With all on, the
@@ -818,6 +1172,9 @@ WH_NORMAL_LEVERS = NORMAL_LEVERS | {"trimul_t1_stats", "pair_bias_fuse"}
 #: serving lever off and every pair with `transition_b8` still misses bb_ca or sequence_prediction somewhere; only
 #: all five off passes both terms on all 9. The other 28 are digest-neutral at crop 256 and stay. Inference keeps
 #: the full set: its grade is the design RMSD above.
+#: B1 (r4t-bwd, default off): run non-final recycle cycles under `ops.suspend_tape()` ("fp32" or "bf16").
+RECYCLE_SERVE = ""
+
 TRAIN_DROPS = frozenset({"dit_sigf32", "pair_bf16z", "tok_recycle_mm", "tok_w8", "transition_b8"})
 
 
@@ -830,6 +1187,18 @@ def mode_levers(training: bool = False) -> frozenset:
     if training:
         normal, fast = normal - TRAIN_DROPS, fast - TRAIN_DROPS
     return model_levers(normal=normal, fast=fast)
+
+
+#: A pass that starts on a bfloat8_b pair hands it to the first pair-bias program as it is. Off, the pass makes a
+#: bfloat16 copy first (0.9 ms at 512 tokens), which only the composed bias path needs. Same bits either way.
+BIAS_Z8 = True
+#: A block's last residual write also makes the `dtype` copy the next block's sublayers read (`_residual` with
+#: `low`), instead of a cast, an add and a second cast, and the pair update between them reads that copy instead
+#: of casting its own: 33 programs fewer a pass. Same bits either way: the same sum, cast once.
+CARRY_LOW = True
+#: The pair recycle's projection reads the bfloat8_b norm output as it is. Off, it reads a bfloat16 copy made first
+#: (0.9 ms at 512 tokens, 120 times a design). Same bits either way.
+RECYCLE_Z8 = True
 
 
 class Trunk(Module):
@@ -845,6 +1214,10 @@ class Trunk(Module):
     inference config's `precision: bf16-mixed` does on a GPU (autocast runs the matmuls in bf16
     and leaves the residual adds in fp32). Over 6 recycles x 12 pair updates an all-bf16 pair stream
     drifts far from float64 even when every op is at its bf16 floor; see the parity test.
+
+    `attn_fp32` is a training precision option (r4t D59): every block's q/k/v projections, q/k norms and
+    attention run in float32 on float32 weights, and the attention output returns to `dtype` before the
+    gate. Off, the build is the served one bit for bit.
     """
 
     #: What ran, counted rather than derived from the recycle schedule: per design, the trunk passes and
@@ -853,29 +1226,48 @@ class Trunk(Module):
     #: path. Replaced, never mutated in place, so the class default serves a stand-in trunk that never runs
     #: `__call__` and a bench that calls `run_pass` directly.
     _ran = (0, 0)
+    #: Activation checkpointing under an autograd tape: ``None`` (auto) enables per-group
+    #: ``ops.checkpoint_segment`` for all bias groups whenever ``batch > 1`` so multi-example
+    #: micro-batches fit inside Blackhole 32 GB DRAM; ``True`` checkpoints all groups at any batch
+    #: size; ``False`` or ``0`` disables it; ``"pair"`` checkpoints only the 7 ``PairUpdate``
+    #: sublayers (keeping all ``TrunkBlock`` activations in DRAM to avoid ~61% of recompute);
+    #: a positive ``int`` ``K`` checkpoints only the first ``K`` bias groups.
+    grad_checkpoint: bool | int | str | None = None
 
     def __init__(self, state_dict, ckc, nlayers: int = 24, n_heads: int = 16, every_n: int = 2,
-                 dtype=None, residual_dtype=None, pair_residual_dtype=None, training: bool = False):
+                 dtype=None, residual_dtype=None, pair_residual_dtype=None, training: bool = False,
+                 attn_fp32: bool = False, matmul_fidelity: str | None = None, bfp8_mode: str = "none"):
         super().__init__(state_dict, ckc)
+        if bfp8_mode not in ("none", "mlp", "trunk", "mlp_act", "trunk_act"):
+            raise ValueError(f"unknown bfp8_mode {bfp8_mode!r}")
         self.dtype = dtype or ttnn.bfloat16
         self.residual_dtype = residual_dtype or self.dtype
         self.nlayers = nlayers
+        self.mm_ckc = _with_fidelity(ckc, matmul_fidelity)
+        self.bfp8_mode = bfp8_mode
+        account_state.register(self.drop)
         self._levers = mode_levers(training)
         self.pair_residual_dtype = pair_residual_dtype or (
             (ttnn.bfloat8_b if "pair_bfp8z" in self._levers else ttnn.bfloat16) if "pair_bf16z" in self._levers
             else self.residual_dtype)
         with lever_scope(self._levers):   # a lever that picks a stored dtype is read at build
             self.blocks = [TrunkBlock(self.scope(f"transformer_layers.{i}"), ckc, n_heads, dtype=self.dtype,
-                                      residual_dtype=self.residual_dtype)
+                                      residual_dtype=self.residual_dtype,
+                                      attn_dtype=ttnn.float32 if attn_fp32 else None,
+                                      mm_ckc=self.mm_ckc, bfp8_mode=bfp8_mode)
                            for i in range(nlayers)]
             self.pair_updates = {i: PairUpdate(self.scope(f"pair_update_layers.{i}"), ckc, dtype=self.dtype,
-                                               residual_dtype=self.pair_residual_dtype)
+                                               residual_dtype=self.pair_residual_dtype,
+                                               mm_ckc=self.mm_ckc, bfp8_mode=bfp8_mode)
                                  for i in range(nlayers - 1) if i % every_n == 0}
         ident = lambda x: x  # noqa: E731
         self.s_norm = self.torch_to_tt("s_cycle_norm.weight", transform=ident, dtype=self.dtype)
         self.s_proj = self.torch_to_tt("s_cycle_proj.weight", dtype=self.dtype)
         self.z_norm = self.torch_to_tt("z_cycle_norm.weight", transform=ident, dtype=self.dtype)
         self.z_proj = self.torch_to_tt("z_cycle_proj.weight", dtype=self.dtype)
+        #: `pair_recycle`: the z norm weight folded into the z projection, for the one-program recycle
+        self.z_fused = (pair_recycle.weight(self.weights["z_cycle_norm.weight"], self.weights["z_cycle_proj.weight"],
+                                            self.device) if "pair_recycle" in self._levers else None)
         # The blocks between two pair updates read the same z, so their pair biases are one
         # stacked projection: [[0], [1, 2], [3, 4], ..., [23]] at every_n 2.
         self.bias_groups, group = [], []
@@ -903,14 +1295,106 @@ class Trunk(Module):
             ttnn.deallocate(t)
         return masked
 
+    def _bias_fused(self, k, zb, mask_scaled) -> bool:
+        """Whether group `k`'s biases come from `zb` as one `rms_pair_bias` program."""
+        return (self.bias_wts is not None and (mask_scaled is None or lever("mask_at_mix"))
+                and dit_pair_bias.rms_eligible(zb, self.bias_wts[k]))
+
+    def _group_biases_taped_rms(self, k, zb, mask_scaled):
+        """Taped `dit_pair_bias.rms_pair_bias` for group `k`: 4.3x faster fwd/ckpt than unfused
+        `rms_norm + linear + permute + slice`, with exact VJP routed to `(zb, self.bias_ws[k])`."""
+        import sys as _sys; ag = _sys.modules["tt_bio.autograd"]; from .. import lnbw as _lnbw
+        g = self.bias_groups[k]
+        n_out = len(g)
+        zb_t = ag._wrap(zb)
+        w_t = ag._wrap(self.bias_ws[k])
+        zb_v = zb_t.value
+        wt_v = getattr(self.bias_wts[k], "value", self.bias_wts[k])
+        ckc = self.compute_kernel_config
+        with ops.suspend_tape():
+            outs_v = dit_pair_bias.rms_pair_bias(
+                zb_v, wt_v, EPS, self.n_heads, n_out=n_out, fidelity=ckc.math_fidelity,
+            )
+            if mask_scaled is not None:
+                ms_v = getattr(mask_scaled, "value", mask_scaled)
+                masked_v = [ttnn.add(t, ms_v) for t in outs_v]
+                for t in outs_v:
+                    ttnn.deallocate(t)
+                outs_v = masked_v
+        if not (zb_t.requires_grad or w_t.requires_grad):
+            return [ag.Tensor(o, requires_grad=False) for o in outs_v]
+
+        grads = [None] * n_out
+        rem = [n_out]
+        bwcfg = ag.precise_config()
+
+        def _make_for(idx):
+            def make():
+                def bw(g_in):
+                    rem[0] -= 1
+                    if rem[0] > 0:
+                        grads[idx] = ttnn.clone(g_in)
+                        return
+                    grads[idx] = g_in
+                    if n_out == 1:
+                        db_hn = grads[0]
+                        own_hn = False
+                    else:
+                        db_hn = ttnn.concat(grads, dim=1)
+                        own_hn = True
+                        for j, gt in enumerate(grads):
+                            if j != idx and gt is not None and gt.is_allocated():
+                                ttnn.deallocate(gt)
+                    grads[:] = [None] * n_out
+                    mid = ttnn.transpose(db_hn, -3, -2)
+                    db = ttnn.transpose(mid, -2, -1)
+                    ttnn.deallocate(mid)
+                    if own_hn:
+                        ttnn.deallocate(db_hn)
+                    zn = ttnn.rms_norm(zb_v, epsilon=EPS, compute_kernel_config=bwcfg)
+                    if w_t.requires_grad:
+                        dw = ag._matmul(ag._flat2d(zn), ag._flat2d(db),
+                                        transpose_a=True, compute_kernel_config=bwcfg)
+                        w_t.add_grad(dw)
+                    ttnn.deallocate(zn)
+                    if zb_t.requires_grad:
+                        w_v = w_t.value
+                        dzn = ag._via2d(db, lambda v: ag._matmul(v, w_v, transpose_b=True,
+                                                                 compute_kernel_config=bwcfg))
+                        dzb = _lnbw.layer_norm_bw(zb_v, dzn, None, EPS, center=False)
+                        ttnn.deallocate(dzn)
+                        zb_t.add_grad(dzb)
+                    ttnn.deallocate(db)
+                return bw
+            return make
+
+        return [ag._tape(outs_v[j], [zb_t, w_t], _make_for(j), reads=(0, 1)) for j in range(n_out)]
+
     def _group_biases(self, k, zb, mask_scaled):
         """The pre-scaled [b, heads, n, n] pair bias of every block in `bias_groups[k]`."""
         g = self.bias_groups[k]
-        if (self.bias_wts is not None and (mask_scaled is None or lever("mask_at_mix"))
-                and dit_pair_bias.rms_eligible(zb, self.bias_wts[k])):
+        fid = self.compute_kernel_config.math_fidelity
+        if not ops.taping() and mask_scaled is None and self._bias_fused(k, zb, mask_scaled):
+            return dit_pair_bias.rms_pair_bias(zb, self.bias_wts[k], EPS, self.n_heads, n_out=len(g),
+                                               fidelity=fid)
+        from . import trunk_bias_fused as _tbf
+        if _tbf.GB_FUSED and getattr(self, "bias_ws", None) is not None and (BIAS_RMS_TAPED or not ops.taping()):
+            out = _tbf.group_biases(zb, self.bias_ws[k], self.n_heads, len(g), EPS,
+                                    mask_scaled=mask_scaled, fidelity=fid)
+            if out is not None:
+                return out
+        if self._bias_fused(k, zb, mask_scaled):
             out = dit_pair_bias.rms_pair_bias(zb, self.bias_wts[k], EPS, self.n_heads, n_out=len(g),
-                                              fidelity=self.compute_kernel_config.math_fidelity)
+                                              fidelity=fid)
             return out if mask_scaled is None else self._masked(out, mask_scaled)
+        if (BIAS_RMS_TAPED and ops.taping() and self.bias_wts is not None
+                and (mask_scaled is None or lever("mask_at_mix"))):
+            zb_raw = getattr(zb, "value", zb)
+            wt_raw = getattr(self.bias_wts[k], "value", self.bias_wts[k])
+            with ops.untaped_kernel():
+                ok = dit_pair_bias.rms_eligible(zb_raw, wt_raw)
+            if ok:
+                return self._group_biases_taped_rms(k, zb, mask_scaled)
         both = pair_biases(zb, self.bias_ws[k], mask_scaled, self.compute_kernel_config, self.dtype)
         if len(g) == 1:
             return [both]
@@ -923,16 +1407,26 @@ class Trunk(Module):
     def _recycle(self, init, prev, norm_w, proj_w, res_dtype, low=None):
         """init + proj(norm(prev)) in `res_dtype`. With `low` (a float32 stream) it returns `(out, out in low)`
         from one residual write, the copy the next pass's pair bias reads, instead of an add and a cast."""
-        h = _rms(prev, norm_w, self.compute_kernel_config)
-        hb = _as(h, self.dtype)
-        if hb is not h:
-            ttnn.deallocate(h)
+        if (proj_w is self.z_proj and self.z_fused is not None and low is None and prev.dtype == res_dtype
+                and lever("pair_recycle") and pair_recycle.eligible(prev, init, self.z_fused)):
+            return pair_recycle.pair_recycle(prev, init, self.z_fused, EPS, self.compute_kernel_config.math_fidelity)
+        pv = ttnn.typecast(prev, self.dtype) if (ops.taping() and prev.dtype == ttnn.bfloat8_b) else prev
+        h = _rms(pv, norm_w, self.compute_kernel_config)
+        if pv is not prev:
+            ttnn.deallocate(pv)
+        mm = lever("tok_recycle_mm")   # None where the contraction is not one K block (the 768-wide single recycle)
         p = None
-        if lever("tok_recycle_mm"):   # None where the contraction is not one K block (the 768-wide single recycle)
-            p = _pair_proj_minimal_matmul(hb, proj_w, self.compute_kernel_config, self.dtype)
+        if mm and RECYCLE_Z8 and h.dtype == ttnn.bfloat8_b:   # the projection unpacks the norm output itself
+            p = _pair_proj_minimal_matmul(h, proj_w, self.compute_kernel_config, self.dtype, x8=True)
         if p is None:
-            p = self._lin(hb, proj_w, dtype=self.dtype)
-        ttnn.deallocate(hb)
+            hb = _as(h, self.dtype)
+            if hb is not h:
+                ttnn.deallocate(h)
+            h = hb
+            p = _pair_proj_minimal_matmul(h, proj_w, self.compute_kernel_config, self.dtype) if mm else None
+            if p is None:
+                p = self._lin(h, proj_w, dtype=self.dtype)
+        ttnn.deallocate(h)
         if low is not None or (res_dtype == ttnn.bfloat16 and lever("pair_bf16z")):   # rounded to even
             return _residual(init, p, res_dtype, low=low)
         if res_dtype == ttnn.bfloat8_b:   # pair_bfp8z: the sum rounded once into the blocks, not p first
@@ -957,10 +1451,132 @@ class Trunk(Module):
             mask = pair_mask_c = res_mask = None
         ckc = self.compute_kernel_config
         cn = _rms(cond, None, ckc)  # every adaptive norm of the pass reads rms0(cond)
+        n_groups = len(self.bias_groups)
+        ckpt_count = 0
+        pair_ckpt = False
+        pair_full_groups = 0
+        if ops.taping():
+            gc = self.grad_checkpoint
+            if isinstance(gc, str) and (gc.lower() == "pair" or gc.lower().startswith(("pair:", "pair_"))):
+                from . import trunk_ckpt as _tc
+                plan = _tc.parse_pair_ckpt_spec(
+                    gc, n_groups=n_groups, n_pu=len(self.pair_updates), micro_bs=int(s.shape[0]),
+                )
+                if plan is not None:
+                    return _tc.run_pass_pair_plan(self, s, z, cond, cn, masks, zb, plan)
+                pair_ckpt = True
+            elif gc is None:
+                ckpt_count = n_groups if int(s.shape[0]) > 1 else 0
+            elif isinstance(gc, bool):
+                ckpt_count = n_groups if gc else 0
+            else:
+                ckpt_count = max(0, min(int(gc), n_groups))
+        if ckpt_count > 0 or pair_ckpt:
+            if zb is not None and zb is not z:
+                ttnn.deallocate(zb)
+            full_groups = ckpt_count if ckpt_count > 0 else pair_full_groups
+            for k, g in enumerate(self.bias_groups):
+                pu = self.pair_updates.get(g[-1])
+                if k < full_groups or not pair_ckpt:
+                    def _run_group(s_in, z_in, cond_in, cn_in, *, _k=k, _g=g, _pu=pu):
+                        ms_ = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
+                        direct_ = BIAS_Z8 and z_in.dtype == ttnn.bfloat8_b and self._bias_fused(_k, z_in, ms_)
+                        zb_ = z_in if direct_ else _as(z_in, self.dtype)
+                        biases_ = self._group_biases(_k, zb_, ms_)
+                        s_cur, low_ = s_in, None
+                        for j_idx, bi in enumerate(_g):
+                            bias_ = biases_.pop(0)
+                            carry_ = CARRY_LOW and (j_idx + 1 < len(_g) or _pu is not None)
+                            s_next = self.blocks[bi](
+                                s_cur, zb_, cond_in, mask, bias_mask, res_mask,
+                                cn=cn_in, bias=bias_, low=low_, carry=carry_,
+                            )
+                            s_next, low_ = s_next if carry_ else (s_next, None)
+                            ttnn.deallocate(bias_)
+                            if s_cur is not s_in:
+                                ttnn.deallocate(s_cur)
+                            s_cur = s_next
+                        if _pu is not None:
+                            z_next, zb_next = _pu.run(s_cur, z_in, mask, pair_mask, pair_mask_c, pb=None, xs=low_)
+                            if zb_next is not z_next:
+                                ttnn.deallocate(zb_next)
+                            if zb_ is not z_in:
+                                ttnn.deallocate(zb_)
+                            if low_ is not None:
+                                ttnn.deallocate(low_)
+                            if ms_ is not None:
+                                ttnn.deallocate(ms_)
+                            return s_cur, z_next
+                        if zb_ is not z_in:
+                            ttnn.deallocate(zb_)
+                        if low_ is not None:
+                            ttnn.deallocate(low_)
+                        if ms_ is not None:
+                            ttnn.deallocate(ms_)
+                        return s_cur
+
+                    if k < full_groups:
+                        out_g = ops.checkpoint_segment(_run_group, s, z, cond, cn)
+                    else:
+                        out_g = _run_group(s, z, cond, cn)
+                        ttnn.deallocate(s)
+                        if pu is not None:
+                            ttnn.deallocate(z)
+                    if pu is not None:
+                        s, z = out_g
+                    else:
+                        s = out_g
+                else:
+                    # Pair-only checkpointing for group k: checkpoint _group_biases + PairUpdate
+                    # (the large [B, N, N, C] pair activations), keeping TrunkBlocks un-checkpointed
+                    # in DRAM (~0.12 GB/block) to avoid recomputing ~61% of trunk forward.
+                    def _run_biases(z_in, *, _k=k):
+                        ms_ = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
+                        direct_ = BIAS_Z8 and z_in.dtype == ttnn.bfloat8_b and self._bias_fused(_k, z_in, ms_)
+                        zb_ = z_in if direct_ else _as(z_in, self.dtype)
+                        biases_ = self._group_biases(_k, zb_, ms_)
+                        if zb_ is not z_in:
+                            ttnn.deallocate(zb_)
+                        if ms_ is not None:
+                            ttnn.deallocate(ms_)
+                        return tuple(biases_) if len(biases_) > 1 else biases_[0]
+
+                    b_out = ops.checkpoint_segment(_run_biases, z)
+                    biases_ = list(b_out) if len(g) > 1 else [b_out]
+                    low_ = None
+                    for j_idx, bi in enumerate(g):
+                        bias_ = biases_.pop(0)
+                        carry_ = CARRY_LOW and (j_idx + 1 < len(g))
+                        s_next = self.blocks[bi](
+                            s, None, cond, mask, bias_mask, res_mask,
+                            cn=cn, bias=bias_, low=low_, carry=carry_,
+                        )
+                        s_next, low_ = s_next if carry_ else (s_next, None)
+                        ttnn.deallocate(bias_)
+                        ttnn.deallocate(s)
+                        s = s_next
+                    if low_ is not None:
+                        ttnn.deallocate(low_)
+                    if pu is not None:
+                        def _run_pu(s_in, z_in, *, _pu=pu):
+                            z_next, zb_next = _pu.run(s_in, z_in, mask, pair_mask, pair_mask_c, pb=None, xs=None)
+                            if zb_next is not z_next:
+                                ttnn.deallocate(zb_next)
+                            return z_next
+
+                        z_next = ops.checkpoint_segment(_run_pu, s, z)
+                        ttnn.deallocate(z)
+                        z = z_next
+                self._ran = (self._ran[0], self._ran[1] + len(g))
+            self._ran = (self._ran[0] + 1, self._ran[1])
+            return s, z
         mask_scaled = None if bias_mask is None else ttnn.multiply(bias_mask, self.head_dim ** 0.5)
         if zb is None:
-            zb = _as(z, self.dtype)  # the attention's pair bias reads z; cast once per pair update
-        biases, made = [], None
+            # The first group's pair bias reads z. The fused bias program unpacks a bfloat8_b pair (`pair_bfp8z`)
+            # itself, as it does for every later group, so only the composed path needs the `dtype` copy.
+            direct = BIAS_Z8 and z.dtype == ttnn.bfloat8_b and self._bias_fused(0, z, mask_scaled)
+            zb = z if direct else _as(z, self.dtype)
+        biases, made, low = [], None, None
         fuse = (self.bias_wts is not None and lever("pair_bias_fuse")
                 and (mask_scaled is None or lever("mask_at_mix")))
         for i, block in enumerate(self.blocks):
@@ -971,7 +1587,9 @@ class Trunk(Module):
                 else:
                     biases = self._group_biases(self._group_at[i], zb, mask_scaled)
             bias = biases.pop(0)
-            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias)
+            carry = CARRY_LOW and i + 1 < len(self.blocks)
+            s_new = block(s, zb, cond, mask, bias_mask, res_mask, cn=cn, bias=bias, low=low, carry=carry)
+            s_new, low = s_new if carry else (s_new, None)
             self._ran = (self._ran[0], self._ran[1] + 1)
             ttnn.deallocate(bias)
             ttnn.deallocate(s)
@@ -980,7 +1598,7 @@ class Trunk(Module):
             if pu is not None:
                 k = self._group_at.get(i + 1)
                 pb = None if not fuse or k is None else (self.bias_wts[k], EPS, self.n_heads, len(self.bias_groups[k]))
-                z_new, zb_new = pu.run(s, z, mask, pair_mask, pair_mask_c, pb=pb)
+                z_new, zb_new = pu.run(s, z, mask, pair_mask, pair_mask_c, pb=pb, xs=low)
                 made = pu.biases
                 if zb is not z:
                     ttnn.deallocate(zb)
@@ -1005,10 +1623,14 @@ class Trunk(Module):
         return ttnn.bfloat16 if zd == ttnn.bfloat8_b and masks[0] is not None and not padded_ok else zd
 
     @under_lever_scope
-    def __call__(self, s_init, z_init, conds, masks):
+    def __call__(self, s_init, z_init, conds, masks, *, prev=None, return_penultimate=False):
         """`conds[k]` is cycle k's conditioning ([b, n, dim_cond]); upstream recomputes it each cycle
         because it carries the remaining-pass count. `masks` is `trunk_masks(...)` built with this
-        trunk's residual dtype. Returns the final (s, z) in the residual dtype; the inputs survive."""
+        trunk's residual dtype. Returns the final (s, z) in the residual dtype; the inputs survive.
+
+        `prev=(s_prev, z_prev)`: detached state entering `conds[0]` (caller retains ownership).
+        `return_penultimate=True`: returns `(s, z, (s_prev, z_prev))` with the state entering the
+        final cycle (`(None, None)` when `len(conds) == 1`). Both default off so inference is untouched."""
         res_mask = masks[4]
         zd = self.pair_dtype(masks)
         res_pair_mask_c = masks[5] if zd == self.residual_dtype else masks[3]
@@ -1019,12 +1641,64 @@ class Trunk(Module):
         z_init = _masked_copy(z_init, res_pair_mask_c, zd, alias=True)
         # a float32 pair stream takes its recycle as one dual write, which also gives the next pass its bf16 copy
         low = self.dtype if zd == ttnn.float32 and self.dtype == ttnn.bfloat16 else None
-        s = z = None
+        borrowed = prev if prev is not None else (None, None)
+        s, z = borrowed
+        penult = (None, None)
         self._ran = (0, 0)
         # Under a tape every cycle but the last runs under no_grad, as upstream trains it (only the last
         # pass is differentiated); all cycles still run. With no tape `recycle_region` is a null context.
+        # B1 (`RECYCLE_SERVE` = "fp32" or "bf16"): suspend the tape on non-final cycles so shipped serving
+        # fused kernels (trimul_t1, pair_tail_cm, outer_residual, pair_relu, rms_pair_bias) serve cycle 0..d-2.
+        last = len(conds) - 1
         for cyc, c in enumerate(conds):
-            with ops.recycle_region(cyc, len(conds) - 1):
+            if cyc < last and RECYCLE_SERVE and ops.taping():
+                raw = lambda t: getattr(t, "value", t)  # noqa: E731
+                rmasks = tuple(None if m is None else raw(m) for m in masks)
+                rc = raw(c)
+                rs_init, rz_init = raw(s_init), raw(z_init)
+                bf16_cyc = RECYCLE_SERVE == "bf16"
+                mods = [self] + list(self.pair_updates.values()) if bf16_cyc else ()
+                saved_d = [(m, m.pair_residual_dtype if m is self else m.residual_dtype) for m in mods]
+                saved_levs = self._levers
+                zd_c = ttnn.bfloat16 if bf16_cyc else zd
+                low_c = self.dtype if zd_c == ttnn.float32 and self.dtype == ttnn.bfloat16 else None
+                try:
+                    if bf16_cyc:
+                        self.pair_residual_dtype = ttnn.bfloat16
+                        for m in mods[1:]:
+                            m.residual_dtype = ttnn.bfloat16
+                        self._levers = saved_levs | {"pair_bf16z", "dit_sigf32", "tok_recycle_mm"}
+                    with ops.suspend_tape(), lever_scope(self._levers):
+                        zb = None
+                        if s is None:
+                            s_in = ttnn.clone(rs_init)
+                            z_in = ttnn.typecast(rz_init, zd_c) if rz_init.dtype != zd_c else ttnn.clone(rz_init)
+                        else:
+                            rs, rz = raw(s), raw(z)
+                            s_in = self._recycle(rs_init, rs, self.s_norm, self.s_proj, self.residual_dtype)
+                            rz_init_c = ttnn.typecast(rz_init, zd_c) if rz_init.dtype != zd_c else rz_init
+                            z_in = self._recycle(rz_init_c, rz, self.z_norm, self.z_proj, zd_c, low=low_c)
+                            if rz_init_c is not rz_init:
+                                ttnn.deallocate(rz_init_c)
+                            if low_c is not None:
+                                z_in, zb = z_in
+                            if s is not borrowed[0]:
+                                ttnn.deallocate(rs)
+                            if z is not borrowed[1]:
+                                ttnn.deallocate(rz)
+                        s_raw, z_raw = self.run_pass(s_in, z_in, rc, rmasks, zb=zb)
+                        if bf16_cyc and cyc + 1 == last and z_raw.dtype != zd:
+                            z_up = ttnn.typecast(z_raw, zd)
+                            ttnn.deallocate(z_raw)
+                            z_raw = z_up
+                finally:
+                    self._levers = saved_levs
+                    for m, d in saved_d:
+                        setattr(m, "pair_residual_dtype" if m is self else "residual_dtype", d)
+                s = ops.wrap_untaped(s_raw) if cyc + 1 == last else s_raw
+                z = ops.wrap_untaped(z_raw) if cyc + 1 == last else z_raw
+                continue
+            with ops.recycle_region(cyc, last):
                 zb = None
                 if s is None:
                     s_in, z_in = ttnn.clone(s_init), ttnn.clone(z_init)
@@ -1033,19 +1707,45 @@ class Trunk(Module):
                     z_in = self._recycle(z_init, z, self.z_norm, self.z_proj, zd, low=low)
                     if low is not None:
                         z_in, zb = z_in
-                    ttnn.deallocate(s)
-                    ttnn.deallocate(z)
-                s, z = self.run_pass(s_in, z_in, c, masks, zb=zb)
+                    if return_penultimate and cyc == last:
+                        penult = (s, z)
+                    else:
+                        if s is not borrowed[0]:
+                            ttnn.deallocate(s)
+                        if z is not borrowed[1]:
+                            ttnn.deallocate(z)
+                prev_k = None
+                if REBLOCK_TAPED and ops.taping():
+                    import sys as _sys; _tt = _sys.modules["tt_bio.taped_ttnn"]
+                    merged = dict(ops._KERNEL_ENTRIES)
+                    for kn in ("reblock_permute", "reblock_permute_back", "reblock_permute_gated"):
+                        if kn not in merged and kn in _tt.KERNELS:
+                            merged[kn] = _tt.KERNELS[kn]
+                    prev_k = ops.set_kernel_entries(merged)
+                try:
+                    s, z = self.run_pass(s_in, z_in, c, masks, zb=zb)
+                finally:
+                    if prev_k is not None:
+                        ops.set_kernel_entries(prev_k)
         if res_mask is not None and lever("mask_at_mix"):
             # the passes left the padded tokens unmasked; the call hands them back as zeros, as upstream does
             ms, mz = _masked_copy(s, res_mask, self.residual_dtype), _masked_copy(z, res_pair_mask_c, zd)
             ttnn.deallocate(s)
             ttnn.deallocate(z)
             s, z = ms, mz
+            if penult[0] is not None:
+                pm = masks[5] if penult[1].dtype == self.residual_dtype else masks[3]
+                ps = _masked_copy(penult[0], res_mask, penult[0].dtype)
+                pz = _masked_copy(penult[1], pm, penult[1].dtype)
+                if penult[0] is not borrowed[0]:
+                    ttnn.deallocate(penult[0])
+                if penult[1] is not borrowed[1]:
+                    ttnn.deallocate(penult[1])
+                penult = (ps, pz)
         for t, given in zip((s_init, z_init), inputs):
             if t is not given:
                 ttnn.deallocate(t)
-        return s, z
+        return (s, z, penult) if return_penultimate else (s, z)
 
     def masks_for(self, mask, device):
         """`trunk_masks` for a padded host [b, n] mask, kept on the device while the mask stays the
@@ -1054,16 +1754,20 @@ class Trunk(Module):
         if cached is not None and cached[0] is device and torch.equal(cached[1], mask):
             return cached[2]
         if cached is not None and cached[0] is device:
-            # A capture reads these mask tensors at the addresses they had when it was taken, and a
-            # trace key is shapes and dtypes, which a different mask of the same shape matches. So
-            # the captures go with the masks they were taken against, before the masks are freed.
-            self.release_traces(device)
-            for t in {id(t): t for t in cached[2] if t is not None}.values():
-                if t.is_allocated():
-                    ttnn.deallocate(t)
+            self.drop()
         masks = trunk_masks(mask, device, dtype=self.dtype, residual_dtype=self.residual_dtype)
         self._masks = (device, mask.clone(), masks)
         return masks
+
+    def drop(self):
+        """Free the kept masks and every capture: a capture's buffers hold the last design's activations
+        (`tt_bio.account_state`), and it reads the mask tensors at the addresses they had when it was taken.
+        A trace key is shapes and dtypes, which a different mask of the same shape matches, so the captures
+        go with the masks they were taken against, before the masks are freed."""
+        cached = self.__dict__.pop("_masks", None)
+        self.release_traces(cached[0] if cached is not None else self.device)
+        if cached is not None:
+            account_state.free(*{id(t): t for t in cached[2] if t is not None}.values())
 
     @property
     def counted(self) -> dict:
@@ -1250,13 +1954,17 @@ class Trunk(Module):
         self.__dict__.pop("_trace_rise", None)
         self.__dict__.pop("_trace_warm", None)
 
-    def collect(self, pending):
-        """The `(s, z)` of a `launch`, back on the host, and its device tensors freed."""
+    def collect(self, pending, readout=None):
+        """The `(s, z)` of a `launch`, back on the host, and its device tensors freed.
+
+        `readout(s_out, n)` replaces s's download with whatever it reads off the card from it
+        (`FlowNetwork` runs the heads there)."""
         n, pair, (s_out, z_out), inputs, (passes, blocks) = pending
         b = int(s_out.shape[0])
         self.counted["passes"] += passes * b
         self.counted["blocks"] += blocks * b
-        out = download(s_out)[:, :n], download(z_out)[:, :n, :n] if pair else None
+        s = readout(s_out, n) if readout is not None else download(s_out)[:, :n]
+        out = s, download(z_out)[:, :n, :n] if pair else None
         # `inputs is None` is a replayed call: its tensors are the capture's own and the next
         # replay writes them again, so freeing them here would free the program's buffers.
         for t in (*inputs, s_out, z_out) if inputs is not None else ():
@@ -1269,3 +1977,70 @@ def compute_kernel_config():
     """The config the rest of tt-bio's trunks run on: HiFi4, fp32 dest, packer L1 accumulate."""
     from ..rfd3.model import _default_compute_kernel_config
     return _default_compute_kernel_config()
+
+
+def untaped_fast_scope(
+    trunk,
+    *,
+    fidelity: str | None = "lofi",
+    bf16_attn: bool = True,
+    pair_bfp8z: bool = True,
+    extra_levers: frozenset[str] = frozenset({"trimul_t1_stats", "trimul_t1_stats2", "trimul_t2_psig", "trimul_t1b8_near"}),
+):
+    """Context manager for inference-only untaped trunk cycles (e.g. ``win_pre`` d-1 passes).
+
+    Applies inference-only speedups strictly while outside any autograd tape:
+    - ``pair_bfp8z``: bfloat8_b pair residual stream (halves z DRAM traffic across PairUpdates)
+    - ``bf16_attn``: runs PairBiasAttention Q/K/V, QK-norm, and SDPA in bfloat16 instead of float32
+    - ``fidelity`` ('lofi' | 'hifi2' | None): lowers matmul fidelity on untaped linear projections,
+      pair_relu, and TriMul while keeping SDPA and norms at HiFi4
+    - ``extra_levers``: additional fused serving levers (e.g. T1 stats reuse, packer-thread sigmoid)
+    Restores all module attributes on exit so taped ``win_last`` is completely untouched.
+    """
+    import contextlib
+
+    @contextlib.contextmanager
+    def _cm():
+        saved: list[tuple[object, str, object]] = []
+        _MISSING = object()
+
+        def _set(obj, attr, val):
+            saved.append((obj, attr, getattr(obj, attr, _MISSING)))
+            setattr(obj, attr, val)
+
+        f_ckc = _with_fidelity(trunk.compute_kernel_config, fidelity) if fidelity else None
+        new_levs = set(trunk._levers) | set(extra_levers)
+        if fidelity == "lofi":
+            new_levs -= {"trimul_gin_hifi2", "trimul_bres_hifi2", "trimul_tail_hifi2", "pair_block_hifi2"}
+        try:
+            _set(trunk, "_levers", frozenset(new_levs))
+            if pair_bfp8z and "pair_bfp8z" in new_levs:
+                _set(trunk, "pair_residual_dtype", ttnn.bfloat8_b)
+                for pu in trunk.pair_updates.values():
+                    _set(pu, "residual_dtype", ttnn.bfloat8_b)
+            if f_ckc is not None:
+                for blk in trunk.blocks:
+                    for sub in (blk.mhba.adaln, blk.mhba.scale_output,
+                                blk.transition.adaln, blk.transition.scale_output):
+                        _set(sub, "mm_ckc", f_ckc)
+                    _set(blk.transition.transition, "wckc", f_ckc)
+                    _set(blk.mhba.mha, "wckc", f_ckc)
+                    _set(blk.mhba.mha, "qkv_ckc", f_ckc)
+                for pu in trunk.pair_updates.values():
+                    _set(pu, "mm_ckc", f_ckc)
+                    _set(pu, "_untaped_relu_fid", f_ckc.math_fidelity)
+                    _set(pu.tri_out, "compute_kernel_config", f_ckc)
+                    _set(pu.tri_in, "compute_kernel_config", f_ckc)
+            if bf16_attn:
+                for blk in trunk.blocks:
+                    _set(blk.mhba.mha, "_untaped_bf16_attn", True)
+            with lever_scope(trunk._levers):
+                yield
+        finally:
+            for obj, attr, old in reversed(saved):
+                if old is _MISSING:
+                    delattr(obj, attr)
+                else:
+                    setattr(obj, attr, old)
+
+    return _cm()

@@ -312,6 +312,8 @@ void read_resid_block(
  * tt-bio mm_gres: the gate's [M, N] output block into c_6, as read_resid_block reads the residual. The gate is a column
  * window of a tensor GATE_WT tiles wide whose output-tile (i, j) is page page0 + i * GATE_WT + j, so a conditioning
  * tensor that stacks several diffusion steps' gates side by side (and down its rows) is read in place, never cut.
+ * MM_GRES_GATE_MT > 0: the gate holds MM_GRES_GATE_MT tile rows shared by every sample of a sample-batched output, so
+ * output row i reads gate row i % MM_GRES_GATE_MT (the DiT's conditioning is one row per step, the stream M samples).
  */
 template <uint32_t M_block_tiles, uint32_t N_block_tiles, uint32_t GATE_WT, typename TensorAccessorType>
 void read_gate_block(
@@ -324,7 +326,11 @@ void read_gate_block(
         uint32_t ptr = get_write_ptr(cb);
         for (uint32_t j = d1_start; j < d1_end && j < shape.logical_d1; j++, ptr += tile_size) {
             if (i < shape.logical_d0) {
+#if MM_GRES_GATE_MT > 0
+                noc_async_read_tile(page0 + (i % MM_GRES_GATE_MT) * GATE_WT + j, gate, ptr);
+#else
                 noc_async_read_tile(page0 + i * GATE_WT + j, gate, ptr);
+#endif
             }
         }
         noc_async_read_barrier();

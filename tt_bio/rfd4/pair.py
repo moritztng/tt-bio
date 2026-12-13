@@ -41,6 +41,8 @@ from dataclasses import dataclass
 
 import torch
 
+from .. import account_state
+
 #: The pair features a sampler step changes. Everything else in `feats_pair_repr` is read off the
 #: featurized input, which is the same on every step of a design.
 STEP_FEATURE = "XtBBCAPairwiseDistancesPairFeat"
@@ -60,6 +62,38 @@ def split_bf16(w: torch.Tensor) -> torch.Tensor:
     mid = top8(w - hi)
     lo = w - hi - mid
     return torch.stack([hi, mid, lo]).bfloat16()
+
+
+def _snapshot(value):
+    """A private copy of features, so a later in-place edit of the caller's cannot pass for them."""
+    if torch.is_tensor(value):
+        return value.clone()
+    if isinstance(value, dict):
+        return {k: _snapshot(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot(v) for v in value]
+    return value
+
+
+def _same(a, b) -> bool:
+    """Whether two sets of features are the same, bit for bit (so a NaN equals itself)."""
+    if torch.is_tensor(a) or torch.is_tensor(b):
+        if not (torch.is_tensor(a) and torch.is_tensor(b)) or a.dtype != b.dtype or a.shape != b.shape:
+            return False
+        if a.is_floating_point():
+            bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[a.element_size()]
+            a, b = a.contiguous().view(bits), b.contiguous().view(bits)
+        return torch.equal(a, b)
+    if isinstance(a, dict) or isinstance(b, dict):
+        return (isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys()
+                and all(_same(a[k], b[k]) for k in a))
+    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+        return (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b)
+                and all(_same(x, y) for x, y in zip(a, b)))
+    try:
+        return type(a) is type(b) and bool(a == b)
+    except Exception:  # noqa: BLE001 -- a value that cannot be compared is not known to be the same
+        return False
 
 
 @dataclass
@@ -82,6 +116,7 @@ class PairInputs:
     scale: torch.Tensor  # [b, n, n] fp32
     gamma: torch.Tensor  # [b, pair] fp32
     beta: torch.Tensor  # [b, pair] fp32
+    delta: torch.Tensor | None = None  # optional [b, n, n, pair] custom pair conditioning
 
 
 class PairSplit:
@@ -122,9 +157,27 @@ class PairSplit:
         self._cross = torch.cat([w, w * w2]).t().contiguous()  # [pair, 2 nbins]
         self._sq = torch.stack([torch.ones_like(w2), w2], 1)  # [pair, 2]
         self._wsq = torch.stack([(w * w).sum(-1), (w * w * w2).sum(-1)])  # [2, nbins]
+        self._kept = None  # (the pair width and constant features it was built from, its PairConstant)
+        account_state.register(self.drop)
+
+    def drop(self):
+        """Forget the kept design: its input belongs to one account (`tt_bio.account_state`)."""
+        self._kept = None
 
     #: Project and scale a batch of identical constant rows once (`constant`).
     DEDUP = True
+    #: The last design's constant is kept for the next one while its projection is at most this large (590
+    #: tokens). A campaign designs against one target for hours, and every design after the first then skips
+    #: the projection, the float64 scales and the upload: 0.39 s of 0.43 s before the first trunk call at 352
+    #: tokens on a serving Wormhole. Above it a constant is rebuilt, so a large design holds no memory for the next.
+    #: The key is the constant's own features, not the batch: featurization is seeded, and the seed moves
+    #: features the constant never reads, so jobs against one target on other seeds share one constant.
+    KEEP_BYTES = 512 << 20
+
+    @property
+    def kept(self):
+        """The constant `constant` would hand the next design of the same input, or None."""
+        return None if self._kept is None else self._kept[1]
 
     def _weight_versions(self) -> tuple:
         return tuple(p._version for p in self.builder.parameters())
@@ -139,13 +192,25 @@ class PairSplit:
             raise RuntimeError("the pair builder's weights changed since this PairSplit copied them (an optimizer "
                                "step?): build a new PairSplit. Training builds z_init on the host through the "
                                "builder itself and `train.bridge.Bridge.up`, never through a split.")
+        parts = self._constant_features(batch)
+        key = [batch["padding_mask"].shape[-1], parts]  # per-example features carry no pair width of their own
+        if self._kept is not None and _same(self._kept[0], key):
+            return self._kept[1]  # the constant is a function of the key and the weights checked above
+        self._kept = None
+        const = self._build_constant(batch, parts)
+        if const.proj.untyped_storage().nbytes() <= self.KEEP_BYTES:
+            self._kept = (_snapshot(key), const)
+        return const
+
+    def _constant_features(self, batch: dict) -> list:
+        """What each constant creator makes of `batch`, before any broadcast over the pair."""
+        return [creator(batch).float() for creator in self.const_creators]
+
+    def _build_constant(self, batch: dict, parts: list | None = None) -> PairConstant:
         n = batch["padding_mask"].shape[-1]
-        parts = []
-        for creator in self.const_creators:
-            f = creator(batch)
-            if f.ndim == 2:  # per-example features broadcast over the pair, as FeatureFactory does
-                f = f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1)
-            parts.append(f.float())
+        # per-example features broadcast over the pair, as FeatureFactory does
+        parts = [f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1) if f.ndim == 2 else f
+                 for f in (self._constant_features(batch) if parts is None else parts)]
         b = parts[0].shape[0]
         # Every constant feature is structural, so a batch of one design's samples (the K training
         # candidates, serving's samples) repeats one row b times: project and scale it once.
@@ -154,6 +219,18 @@ class PairSplit:
             return PairConstant(proj.expand(b, -1, -1, -1), self.scales(proj).expand(b, -1, -1, -1))
         proj = torch.cat(parts, dim=-1) @ self.w_const.t()
         return PairConstant(proj, self.scales(proj))
+
+    def features(self, batch: dict) -> torch.Tensor:
+        """`[b, n, n, 107]` fp32: every pair feature in the projection's column order, the step's one-hot included.
+        What a weight gradient of the projection reads (`PairOnCard.taped`)."""
+        n = batch["padding_mask"].shape[-1]
+        parts = []
+        for creator in self.builder.init_repr_factory.feat_creators:
+            f = creator(batch)
+            if f.ndim == 2:
+                f = f.reshape(f.shape[0], 1, 1, -1).expand(-1, n, n, -1)
+            parts.append(f.float())
+        return torch.cat(parts, dim=-1)
 
     def scales(self, proj: torch.Tensor, rows: int = 4096) -> torch.Tensor:
         """`[..., nbins]` fp32: `r1 * r2` of `proj + W_x[k]` for every bin k, in float64.
@@ -196,7 +273,10 @@ class PairSplit:
         pair on entry."""
         x = p.constant.proj.double() + self.w_step.double()[p.bins]
         wg = self.ln_weight.double() * p.gamma.double()
-        return x * p.scale.double()[..., None] * wg[:, None, None] + p.beta.double()[:, None, None]
+        out = x * p.scale.double()[..., None] * wg[:, None, None] + p.beta.double()[:, None, None]
+        if p.delta is not None:
+            out = out + p.delta.double()
+        return out
 
 
 class PairOnCard:
@@ -224,6 +304,7 @@ class PairOnCard:
         self.table = ttnn.from_torch(split.w_step.float().contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
                                      dtype=ttnn.float32)
         self._const = None  # (host PairConstant, npad, its padded projection on the card)
+        account_state.register(self.release)
 
     def _constant(self, c: PairConstant, npad: int):
         """The design's constant projection on the card, uploaded on its first step only."""
@@ -235,6 +316,10 @@ class PairOnCard:
             return self._const[2]
         self.release()
         proj = c.proj
+        if proj.shape[0] > 1 and proj.stride(0) == 0:
+            # PairSplit.constant's dedup view (K candidates / samples of one design): upload the one row, which
+            # `pair_build` broadcasts. Materialising the expansion cost 4x the host memory traffic and PCIe bytes.
+            proj = proj[:1]
         padded = torch.nn.functional.pad(proj, [0, 0, 0, npad, 0, npad]) if npad else proj
         self._const = (c, npad, upload(padded.float().contiguous(), dtype=ttnn.float32, device=self.device))
         return self._const[2]
@@ -251,10 +336,13 @@ class PairOnCard:
             scale = torch.nn.functional.pad(scale, [0, npad, 0, npad])
         z = self.one_program(const, bins, scale, p.gamma, p.beta)
         if z is not None:
-            return z
+            return self._add_delta(z, p.delta, npad)
         rows = self.rows(bins)
-        x = ttnn.add(rows, const)
+        full = const if int(const.shape[0]) == int(bins.shape[0]) else ttnn.concat([const] * int(bins.shape[0]), dim=0)
+        x = ttnn.add(rows, full)
         ttnn.deallocate(rows)
+        if full is not const:
+            ttnn.deallocate(full)
         # z = x * r1 r2 * (w gamma) + beta; r1 r2 is the host's per-pair scale.
         s = upload(scale[..., None].float().contiguous(), dtype=ttnn.float32, device=self.device)
         wg = (self.split.ln_weight.double() * p.gamma.double()).float()
@@ -268,9 +356,24 @@ class PairOnCard:
         z = ttnn.add(x, beta)
         for t in (x, wg, beta):
             ttnn.deallocate(t)
-        return z
+        return self._add_delta(z, p.delta, npad)
 
-    def one_program(self, const, bins: torch.Tensor, scale: torch.Tensor, gamma: torch.Tensor, beta: torch.Tensor):
+    def _add_delta(self, z, delta: torch.Tensor | None, npad: int):
+        if delta is None:
+            return z
+        import ttnn
+        from ..tenstorrent import upload
+
+        d = delta.float()
+        if npad:
+            d = torch.nn.functional.pad(d, [0, 0, 0, npad, 0, npad])
+        d_tt = upload(d.contiguous(), dtype=z.dtype, device=self.device)
+        out = ttnn.add(z, d_tt)
+        ttnn.deallocate(d_tt)
+        ttnn.deallocate(z)
+        return out
+
+    def one_program(self, const, bins: torch.Tensor, scale: torch.Tensor, gamma, beta, unit: bool = False):
         """The same z as the ttnn ops below, as one program (`tt_bio.pair_build`), or None where it declines.
         Its gather is exact, so z sits closer to float64 than the one-hot matmul's."""
         import ttnn
@@ -281,13 +384,33 @@ class PairOnCard:
         rm = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=self.device)
         bins_tt = ttnn.from_torch(bins.reshape(b * n, n).to(torch.int32), dtype=ttnn.uint32, **rm)
         scale_tt = ttnn.from_torch(scale.reshape(b * n, n).float().contiguous(), dtype=ttnn.float32, **rm)
-        wg = (self.split.ln_weight.double() * gamma.double()).float()
-        wg_tt, beta_tt = (ttnn.from_torch(v.float()[:, None, :].expand(b, 32, c).contiguous(), layout=ttnn.TILE_LAYOUT,
-                                          device=self.device, dtype=ttnn.float32) for v in (wg, beta))
+        if unit:  # x itself: unit scale and gain, no shift (`_x`)
+            wg, beta = torch.ones(b, c), torch.zeros(b, c)
+        else:
+            wg = (self.split.ln_weight.double() * gamma.double()).float()
+        wg_tt, beta_tt = (ttnn.from_torch(v.detach().float()[:, None, :].expand(b, 32, c).contiguous(),
+                                          layout=ttnn.TILE_LAYOUT, device=self.device, dtype=ttnn.float32)
+                          for v in (wg, beta))
         z = pair_build(const, self.table, bins_tt, scale_tt, wg_tt, beta_tt)
         for t in (bins_tt, scale_tt, wg_tt, beta_tt):
             ttnn.deallocate(t)
         return z
+
+    def _x(self, const, bins: torch.Tensor):
+        """`C + W_x[bins]`, [b, n, n, pair] fp32: the pre-norm projection the forward normalises."""
+        import ttnn
+
+        b, n, c = int(bins.shape[0]), int(bins.shape[1]), int(self.table.shape[1])
+        z = self.one_program(const, bins, torch.ones(b, n, n), None, None, unit=True)
+        if z is not None:
+            return z
+        rows = self.rows(bins)
+        full = const if int(const.shape[0]) == b else ttnn.concat([const] * b, dim=0)
+        x = ttnn.add(rows, full)
+        ttnn.deallocate(rows)
+        if full is not const:
+            ttnn.deallocate(full)
+        return x
 
     def rows(self, bins: torch.Tensor):
         """`W_x[bins]` on the card, [b, n, n, pair] fp32, the fp32 weight rows to ~1e-4."""
@@ -304,7 +427,10 @@ class PairOnCard:
         ttnn.deallocate(onehot)
         return ttnn.reshape(rows, (b, n, n, rows.shape[-1]))
 
-    def release(self):
+    def release(self, keep: PairConstant | None = None):
+        """Free the design's constant projection, unless it is `keep`: the one the next design would reuse."""
+        if self._const is not None and self._const[0] is keep:
+            return
         if self._const is not None and self._const[2].is_allocated():
             import ttnn
 

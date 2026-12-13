@@ -139,6 +139,9 @@ def test_a_refused_triangle_attention_block_is_halved(monkeypatch):
     class _Att:
         affinity, ending = True, False
 
+        def _materialize_zt_only(self, x):
+            return None
+
         def _attend_pair(self, x, attn_mask, rows, add_to_input=False):
             rows_run.append(rows)
             if rows > 256:

@@ -24,10 +24,12 @@ per-complex failure that returns rc=0 must not quietly leave the denominator.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import os
 import random
+import re
 import statistics
 import subprocess
 import sys
@@ -124,8 +126,29 @@ def smiles_of(i):
     return None if m is None else Chem.MolToSmiles(Chem.RemoveHs(m))
 
 
-def dock_chunk(ids, out_dir: Path, seed: int):
-    """Dock `ids` in THIS process with the default recipe. Used by the worker subprocess."""
+def crashed(out_dir: Path, i: str) -> bool:
+    """The worker died on this complex twice, the second time as the first job of a fresh
+    process. It is an outcome of the arm (the form cannot dock it), not a complex to retry."""
+    return (out_dir / i / "CRASHED").exists() and not docked(out_dir, i)
+
+
+def _death(log: Path) -> str | None:
+    """The exception a dead worker left in its log, or None if it was stopped from outside."""
+    text = log.read_text(errors="replace")
+    if "Traceback" not in text or "KeyboardInterrupt" in text:
+        return None
+    hit = re.search(r"^\w[\w.]*(?:Error|Exception|Exit)\b.*$", text[text.rindex("Traceback"):], re.M)
+    return hit.group(0)[:300] if hit else "worker died without an exception line"
+
+
+def dock_chunk(ids, out_dir: Path, seed: int, device: str = "cpu", edge_tp: str = "gemm"):
+    """Dock `ids` in THIS process with the default recipe. Used by the worker subprocess.
+
+    *device* and *edge_tp* select the arm: ``cpu``/``gemm`` is the host-torch network that the
+    428-complex set grade uses, ``tt``/``gemm`` the card's default form, ``tt``/``tile`` the
+    fused edge-tile form. The recipe is identical in all three, which is the point: the arms
+    differ in the network, not in the sampling.
+    """
     sys.path.insert(0, str(REPO))
     from tt_bio.diffdock.job import DockJob, DockOptions
     from tt_bio.diffdock import run
@@ -137,16 +160,46 @@ def dock_chunk(ids, out_dir: Path, seed: int):
             print(f"skip {i}: unreadable ligand", flush=True)
             continue
         jobs.append(DockJob(name=i, receptor_path=Path(f"{PB}/{i}/{i}_protein.pdb"), ligand=smi))
-    options = DockOptions(seed=seed)
-    summary = run.dock(jobs, options, out_dir, isolate=True)
+    kw = {}
+    if device != "cpu":
+        kw["device"] = device
+        if edge_tp == "auto":
+            pass  # the checkout's own default form for this card
+        elif "edge_tp" in {f.name for f in dataclasses.fields(DockOptions)}:
+            kw["edge_tp"] = edge_tp
+        elif edge_tp != "gemm":
+            raise SystemExit("this checkout has no DockOptions.edge_tp: merge wk/dfd-perf-tile "
+                             "before running the tile arm, do not grade a form you did not run")
+    options = DockOptions(seed=seed, **kw)
+    # isolate=False on a card: run.dock opens the device and loads the 30 M-parameter network
+    # once for the whole list, and a per-complex subprocess would re-open the card per complex.
+    summary = run.dock(jobs, options, out_dir, isolate=(device == "cpu"))
     for name, why in summary["failed"]:
         print(f"FAILED {name}: {why}", flush=True)
     return summary
 
 
-def dock(ids, out_dir: Path, workers: int, chunk: int, seed: int, threads: int):
+def _sample_sysfs(stop, out: list, path: str, period: float = 2.0):
+    """AICLK from the driver's sysfs node. On a Galaxy `tt-smi -s` walks all 32 chips per poll
+    and indexes them by a different numbering than TT_VISIBLE_DEVICES, so the caller names the
+    node of its own chip instead."""
+    while not stop.is_set():
+        try:
+            out.append(int(Path(path).read_text().split()[0]))
+        except (OSError, ValueError, IndexError):
+            pass
+        stop.wait(period)
+
+
+def dock(ids, out_dir: Path, workers: int, chunk: int, seed: int, threads: int,
+         device: str = "cpu", edge_tp: str = "gemm", clk_sysfs: str | None = None):
     out_dir.mkdir(parents=True, exist_ok=True)
-    todo = [i for i in ids if not docked(out_dir, i)]
+    if device != "cpu":
+        # One chip, one process: the card is the serial resource, so the pool is a pool of one
+        # and the whole list is one chunk. A clock sample runs for the length of the arm, because
+        # a device timing without the AICLK it ran at is not a measurement.
+        workers, chunk = 1, max(1, len(ids))
+    todo = [i for i in ids if not docked(out_dir, i) and not crashed(out_dir, i)]
     print(f"{len(ids)} complexes, {len(ids) - len(todo)} already docked, {len(todo)} to go",
           flush=True)
     chunks = [todo[s:s + chunk] for s in range(0, len(todo), chunk)]
@@ -155,6 +208,20 @@ def dock(ids, out_dir: Path, workers: int, chunk: int, seed: int, threads: int):
     env = dict(os.environ, OMP_NUM_THREADS=str(threads), MKL_NUM_THREADS=str(threads),
                PYTHONHASHSEED="0", PYTHONUNBUFFERED="1")
     running = []
+    clk_samples, clk_stop, clk_thread = [], None, None
+    if device != "cpu":
+        import threading
+        sys.path.insert(0, str(REPO))
+        from tt_bio.diffdock.capture import sample_aiclk
+        clk_stop = threading.Event()
+        if clk_sysfs:
+            clk_thread = threading.Thread(target=_sample_sysfs, daemon=True,
+                                          args=(clk_stop, clk_samples, clk_sysfs))
+        else:
+            clk_thread = threading.Thread(
+                target=sample_aiclk, daemon=True,
+                args=(clk_stop, clk_samples, os.environ.get("TT_VISIBLE_DEVICES", "0")))
+        clk_thread.start()
     t0 = time.time()
     while chunks or running:
         while chunks and len(running) < workers:
@@ -162,7 +229,8 @@ def dock(ids, out_dir: Path, workers: int, chunk: int, seed: int, threads: int):
             log = open(logs / f"dock-{part[0]}.log", "w")
             p = subprocess.Popen(
                 [sys.executable, __file__, "worker", "--out", str(out_dir),
-                 "--seed", str(seed), "--complexes", ",".join(part)],
+                 "--seed", str(seed), "--device", device, "--edge-tp", edge_tp,
+                 "--complexes", ",".join(part)],
                 stdout=log, stderr=subprocess.STDOUT, env=env)
             running.append((p, part, log))
         time.sleep(5)
@@ -174,9 +242,51 @@ def dock(ids, out_dir: Path, workers: int, chunk: int, seed: int, threads: int):
                 done = sum(1 for i in part if docked(out_dir, i))
                 print(f"chunk {part[0]}..{part[-1]}: rc={p.returncode} {done}/{len(part)} "
                       f"({time.time() - t0:.0f}s elapsed)", flush=True)
+                rest = [i for i in part if not docked(out_dir, i)]
+                why = _death(logs / f"dock-{part[0]}.log") if p.returncode and rest else None
+                if why:
+                    # The worker died on rest[0] and took the complexes behind it down too.
+                    # Give it one fresh process of its own before calling it a crash: the
+                    # first death may be the chip state its predecessors left.
+                    if rest[0] == part[0]:
+                        (out_dir / rest[0]).mkdir(exist_ok=True)
+                        (out_dir / rest[0] / "CRASHED").write_text(why + "\n")
+                        print(f"CRASHED {rest[0]}: {why}", flush=True)
+                        rest = rest[1:]
+                    if rest:
+                        chunks.insert(0, rest)
+    # The done-marker must assert the work this run did, not the artifacts it happens to find.
+    # On 2026-11-27 Galaxy .112 was launched without the checkpoints: all 20 workers raised
+    # CheckpointMissing, every chunk returned rc=1 0/n, and the run still printed
+    # "DOCK_DONE 108/214" after 10 s, because 108 poses were sitting in the output directory
+    # from the rsync that seeded it. A marker counted off the directory cannot tell a finished
+    # run from a run that did nothing, which is the whole question the grade gate asks it.
+    if clk_stop is not None:
+        clk_stop.set()
+        clk_thread.join(timeout=30)
+        from tt_bio.diffdock.capture import clock_summary
+        clk = dict(clock_summary(clk_samples), device=device, edge_tp=edge_tp,
+                   chip=os.environ.get("TT_VISIBLE_DEVICES"), seconds=round(time.time() - t0, 1),
+                   n_requested=len(ids))
+        json.dump(clk, open(out_dir / "clock.json", "w"), indent=1)
+        print("CLOCK " + json.dumps(clk), flush=True)
     n = sum(1 for i in ids if docked(out_dir, i))
-    print(f"DOCK_DONE {n}/{len(ids)} complexes have rank1.sdf after "
-          f"{time.time() - t0:.0f}s", flush=True)
+    refused = set()
+    for lg in sorted(logs.glob("dock-*.log")):
+        for ln in lg.read_text(errors="replace").splitlines():
+            if ln.startswith("FAILED ") or ln.startswith("skip "):
+                refused.add(ln.split(None, 2)[1].rstrip(":"))
+    refused |= {i for i in ids if crashed(out_dir, i)}
+    unexplained = [i for i in ids if not docked(out_dir, i) and i not in refused]
+    el = time.time() - t0
+    if unexplained:
+        print(f"DOCK_INCOMPLETE {n}/{len(ids)} docked, {len(refused)} refused with a reason, "
+              f"{len(unexplained)} unaccounted after {el:.0f}s. First unaccounted: "
+              f"{unexplained[:8]}. This run is NOT a finished set and must not gate a grade.",
+              flush=True)
+    else:
+        print(f"DOCK_DONE {n}/{len(ids)} complexes have rank1.sdf and {len(refused)} are "
+              f"refused with a recorded reason, after {el:.0f}s", flush=True)
 
 
 # ---------------------------------------------------------------- grading
@@ -244,6 +354,7 @@ def grade(ids, out_dir: Path, acc_dir: Path, label: str):
             rec["nonfinite_coords"] = True
         recs.append(rec)
 
+    acc_dir.mkdir(parents=True, exist_ok=True)
     try:
         from posebusters import PoseBusters
         import pandas as pd
@@ -264,7 +375,6 @@ def grade(ids, out_dir: Path, acc_dir: Path, label: str):
     except Exception as e:
         print(f"PoseBusters validity failed: {e}", flush=True)
 
-    acc_dir.mkdir(parents=True, exist_ok=True)
     json.dump(recs, open(acc_dir / "per_complex.json", "w"), indent=1)
 
     graded = [r for r in recs if r.get("rmsd") and r["rmsd"] and r["rmsd"][0] is not None]
@@ -413,11 +523,22 @@ def main():
     d.add_argument("--chunk", type=int, default=4)
     d.add_argument("--threads", type=int, default=2)
     d.add_argument("--seed", type=int, default=42)
+    d.add_argument("--device", default="cpu",
+                   help="DockOptions.device: cpu (host torch, the set grade) or tt (the card). "
+                        "On a card the pool is one process on one chip.")
+    d.add_argument("--edge-tp", default="gemm", choices=("gemm", "tile", "auto"),
+                   help="device only: the edge tensor-product form of the score network; "
+                        "auto leaves DockOptions at its default.")
+    d.add_argument("--clk-sysfs", default=None,
+                   help="device only: read AICLK from this sysfs tt_aiclk file instead of "
+                        "tt-smi (a Galaxy, where the chip id is not the device node).")
 
     w = sub.add_parser("worker")
     w.add_argument("--out", required=True)
     w.add_argument("--complexes", required=True)
     w.add_argument("--seed", type=int, default=42)
+    w.add_argument("--device", default="cpu")
+    w.add_argument("--edge-tp", default="gemm", choices=("gemm", "tile", "auto"))
 
     g = sub.add_parser("grade")
     g.add_argument("--ids", default="all")
@@ -432,7 +553,8 @@ def main():
 
     args = ap.parse_args()
     if args.cmd == "worker":
-        dock_chunk(args.complexes.split(","), Path(args.out), args.seed)
+        dock_chunk(args.complexes.split(","), Path(args.out), args.seed,
+                   args.device, args.edge_tp)
         return 0
     if args.cmd == "compare":
         compare(args.tt, args.ref, args.out)
@@ -443,7 +565,8 @@ def main():
         if n > 1:
             ids = [c for k, c in enumerate(ids) if k % n == i]
             print(f"shard {i}/{n}: {len(ids)} complexes", flush=True)
-        dock(ids, Path(args.out), args.workers, args.chunk, args.seed, args.threads)
+        dock(ids, Path(args.out), args.workers, args.chunk, args.seed, args.threads,
+             args.device, args.edge_tp, args.clk_sysfs)
     else:
         grade(ids, Path(args.out), Path(args.acc), args.label)
     return 0

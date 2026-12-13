@@ -3,7 +3,8 @@
 Joins progs_<fold>.jsonl to ops_<fold>.jsonl by runtime id, sums device kernel time per op signature, places
 each signature on the measured Wormhole roofline (roof.json from roofline_wh.py) and groups into classes.
 If the profiled fold ran fewer cycles/steps than the real one, trunk-loop and denoise calls are scaled by
-call count (cycles beyond the first x (CF-1)/(C-1), steps beyond the first x (SF-1)/(S-1)).
+call count (cycles beyond the first x (CF-1)/(C-1), steps beyond the first x (SF-1)/(S-1); a single profiled
+cycle or step stands for all CF or SF).
 
 usage: analyze.py RUN_DIR FOLD ROOF.json CYCLES_FULL STEPS_FULL OUT_PREFIX
 """
@@ -61,9 +62,9 @@ expected = int((calls[:, 2] - calls[:, 1]).sum())
 def is_reg(sig, name): return name in sigs[sig]["reg"].split("/")
 def weight(sig, cyc, step):
     if step >= 0 and is_reg(sig, "denoise"):
-        return 1.0 if step == 0 or S <= 1 else (SF - 1) / (S - 1)
+        return (SF if S <= 1 else 1.0) if step == 0 else (SF - 1) / (S - 1)
     if cyc >= 0 and is_reg(sig, "trunk") and "confidence" not in sigs[sig]["reg"]:
-        return 1.0 if cyc == 0 or C <= 1 else (CF - 1) / (C - 1)
+        return (CF if C <= 1 else 1.0) if cyc == 0 else (CF - 1) / (C - 1)
     return 1.0
 cw = {}
 wcall = np.array([cw.setdefault((s, c, t), weight(s, c, t)) for s, c, t in calls[:, [0, 3, 4]].tolist()])

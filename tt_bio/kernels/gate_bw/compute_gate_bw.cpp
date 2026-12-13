@@ -32,6 +32,7 @@ void kernel_main() {
     constexpr uint32_t dg_cb = get_compile_time_arg_val(4);
     constexpr uint32_t G = 5;
     constexpr uint32_t COMPACT = get_compile_time_arg_val(G);
+    constexpr uint32_t IS_SILU = get_compile_time_arg_val(G + 8);
     uint32_t num_tiles;
     if constexpr (COMPACT) {
         num_tiles = genq::slice<get_compile_time_arg_val(G + 1), get_compile_time_arg_val(G + 2),
@@ -51,32 +52,79 @@ void kernel_main() {
         cb_reserve_back(do_cb, 1);
         cb_reserve_back(dg_cb, 1);
 
-        tile_regs_acquire();
-        // `_with_dt` reconfigures the unpacker only where the formats differ (a float32 d).
-        copy_tile_to_dst_init_short_with_dt(o_cb, d_cb);
-        copy_tile(d_cb, 0, 0);
-        copy_tile_to_dst_init_short_with_dt(d_cb, g_cb);
-        copy_tile(g_cb, 0, 1);
-        copy_tile_to_dst_init_short_with_dt(g_cb, o_cb);
-        copy_tile(o_cb, 0, 2);
-        sigmoid_tile_init();
-        sigmoid_tile(1);
-        mul_binary_tile_init();
-        mul_binary_tile(0, 1, 3);  // do = d * s
-        mul_binary_tile(2, 0, 2);  // o * d
-        mul_binary_tile(1, 1, 0);  // s * s
-        sub_binary_tile_init();
-        sub_binary_tile(1, 0, 1);  // s (1 - s)
-        mul_binary_tile_init();
-        mul_binary_tile(2, 1, 2);  // dg
-        tile_regs_commit();
+        if constexpr (IS_SILU) {
+            // y = o * (g * sigmoid(g)) -> do = d * g * s; dg = d * o * (s + s * g * (1 - s))
+            tile_regs_acquire();
+            copy_tile_to_dst_init_short_with_dt(o_cb, d_cb);
+            copy_tile(d_cb, 0, 0);
+            copy_tile_to_dst_init_short_with_dt(d_cb, g_cb);
+            copy_tile(g_cb, 0, 1);
+            copy_tile(g_cb, 0, 2);
+            sigmoid_tile_init();
+            sigmoid_tile(1);
+            mul_binary_tile_init();
+            mul_binary_tile(1, 2, 1);  // silu(g) = g * s
+            mul_binary_tile(0, 1, 0);  // do = d * silu(g)
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(do_cb);
+            pack_tile(0, do_cb);
+            tile_regs_release();
 
-        tile_regs_wait();
-        pack_reconfig_data_format(do_cb);
-        pack_tile(3, do_cb);
-        pack_reconfig_data_format(dg_cb);
-        pack_tile(2, dg_cb);
-        tile_regs_release();
+            tile_regs_acquire();
+            copy_tile_to_dst_init_short_with_dt(o_cb, d_cb);
+            copy_tile(d_cb, 0, 2);
+            copy_tile_to_dst_init_short_with_dt(d_cb, g_cb);
+            copy_tile(g_cb, 0, 0);
+            copy_tile(g_cb, 0, 1);
+            copy_tile_to_dst_init_short_with_dt(g_cb, o_cb);
+            copy_tile(o_cb, 0, 3);
+            sigmoid_tile_init();
+            sigmoid_tile(1);           // s = sigmoid(g)
+            mul_binary_tile_init();
+            mul_binary_tile(2, 3, 2);  // d * o
+            mul_binary_tile(0, 1, 3);  // g * s
+            sub_binary_tile_init();
+            sub_binary_tile(0, 3, 0);  // g * (1 - s)
+            mul_binary_tile_init();
+            mul_binary_tile(1, 0, 0);  // s * g * (1 - s)
+            add_binary_tile_init();
+            add_binary_tile(1, 0, 1);  // dsilu(g) = s + s * g * (1 - s)
+            mul_binary_tile_init();
+            mul_binary_tile(2, 1, 2);  // dg
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(dg_cb);
+            pack_tile(2, dg_cb);
+            tile_regs_release();
+        } else {
+            tile_regs_acquire();
+            // `_with_dt` reconfigures the unpacker only where the formats differ (a float32 d).
+            copy_tile_to_dst_init_short_with_dt(o_cb, d_cb);
+            copy_tile(d_cb, 0, 0);
+            copy_tile_to_dst_init_short_with_dt(d_cb, g_cb);
+            copy_tile(g_cb, 0, 1);
+            copy_tile_to_dst_init_short_with_dt(g_cb, o_cb);
+            copy_tile(o_cb, 0, 2);
+            sigmoid_tile_init();
+            sigmoid_tile(1);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 1, 3);  // do = d * s
+            mul_binary_tile(2, 0, 2);  // o * d
+            mul_binary_tile(1, 1, 0);  // s * s
+            sub_binary_tile_init();
+            sub_binary_tile(1, 0, 1);  // s (1 - s)
+            mul_binary_tile_init();
+            mul_binary_tile(2, 1, 2);  // dg
+            tile_regs_commit();
+
+            tile_regs_wait();
+            pack_reconfig_data_format(do_cb);
+            pack_tile(3, do_cb);
+            pack_reconfig_data_format(dg_cb);
+            pack_tile(2, dg_cb);
+            tile_regs_release();
+        }
 
         cb_pop_front(d_cb, 1);
         cb_pop_front(o_cb, 1);

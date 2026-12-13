@@ -14,7 +14,7 @@ class _Head:
     def __init__(self, oom_at=None):
         self.calls, self.oom_at = [], oom_at
 
-    def prepare(self, *args):
+    def prepare(self, *args, **kwargs):
         self.calls.append(("prepare",))
 
     def draw(self, steps, seed, multiplicity):

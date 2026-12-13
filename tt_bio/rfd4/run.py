@@ -48,6 +48,10 @@ def check_backend(backend: str) -> None:
 def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: int = 1,
            first_index: int = 0, total_designs: int | None = None,
            backend: str = "native", recipe: str | None = None, adapter: str | Path | None = None,
+           checkpoint: str | Path | None = None, conditioning: Any = None,
+           cond_values: dict | None = None, use_ema: bool = True,
+           guidance_w: float = 1.0, cfg_weights: dict[str, float] | None = None,
+           ablate_channels: Sequence[str] | None = None,
            tsr_k: float | None = None, nsteps: int | None = None, seed: int = 0,
            only: Sequence[str] | None = None,
            validate: bool = True, annotated_cif: bool = False, engine: Any = None,
@@ -78,12 +82,15 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
     ``on_write(path)`` as each output lands; the CLI prints its progress from both.
     """
     from tt_bio.rfd4.engine import get_engine
-    from tt_bio.rfd4.io import featurize, resolve_inputs, start_writer, write_designs
+    from tt_bio.rfd4.io import featurize, resolve_inputs, start_writer, write_designs, writer_scope
 
     check_backend(backend)
-    if engine is not None and (recipe is not None or adapter is not None or tsr_k is not None):
-        raise ValueError("an engine already carries its recipe and adapter, and its sequence "
-                         "temperature; pass one or the other")
+    if engine is not None and (
+        recipe is not None or adapter is not None or tsr_k is not None
+        or checkpoint is not None or conditioning is not None
+    ):
+        raise ValueError("an engine already carries its recipe and adapter, checkpoint, conditioning, "
+                         "and sequence temperature; pass one or the other")
     sampling = dict(sampling or {})
     if recipe is not None or sampling:
         from tt_bio.rfd4.sampler import recycle_strategy, resolve_partial_start
@@ -96,43 +103,66 @@ def design(spec: str | Path, out_dir: str | Path = "designs", *, num_designs: in
             resolve_partial_start(strategy, **sampling)
     if adapter is not None and not Path(adapter).expanduser().is_dir():
         raise ValueError(f"no LoRA adapter directory at {adapter}")
+    if checkpoint is not None and not Path(checkpoint).expanduser().exists():
+        raise FileNotFoundError(f"no training checkpoint at {checkpoint}")
     out_dir = Path(out_dir).expanduser()
     inputs = resolve_inputs(spec, out_dir / "inputs", only=only, validate=validate,
                             annotated_cif=annotated_cif)
 
-    loaded = {k: v for k, v in (("recipe", recipe), ("adapter", adapter), ("tsr_k", tsr_k))
+    total = num_designs if total_designs is None else int(total_designs)
+    suffixes = [""] if total == 1 else [f"_{first_index + row}" for row in range(num_designs)]
+
+    def design_paths(design_input):
+        return [out_dir / f"{design_input.example_id}{x}_generated.cif" for x in suffixes]
+
+    # write_design never overwrites, so a file in the way is refused here, before the card runs the design.
+    taken = [p for design_input in inputs for p in design_paths(design_input) if p.exists()]
+    if taken:
+        raise FileExistsError(
+            f"{taken[0]} already exists" + (f" (and {len(taken) - 1} more of this run's designs)"
+                                            if len(taken) > 1 else "")
+            + "; a design is never overwritten. Move it, or give another output directory.")
+
+    loaded = {k: v for k, v in (("recipe", recipe), ("adapter", adapter),
+                                ("checkpoint", checkpoint), ("conditioning", conditioning),
+                                ("tsr_k", tsr_k))
               if v is not None}
+    if checkpoint is not None and not use_ema:
+        loaded["use_ema"] = False
     engine = engine if engine is not None else get_engine(**loaded)
     if nsteps is None:
         nsteps = getattr(getattr(engine, "spec", None), "nsteps", 60)
 
     written: list[Path] = []
-    for design_input in inputs:
-        features, atom_array = featurize(design_input.cif, seed=seed)
-        if on_design is not None:
-            on_design(design_input.example_id, int(features["padding_mask"].shape[-1]),
-                      design_input.cif)
-        # Only what was asked for: an engine that offers neither steering nor trajectories is
-        # still a valid engine for a default run.
-        steering = {k: v for k, v in (("transforms", transforms), ("guidance", guidance),
-                                      ("save_trajectory_every", save_trajectory_every)) if v}
-        start_writer(num_designs)  # its start-up runs while the card designs
-        output = engine.design(features, num_designs=num_designs, nsteps=nsteps, seed=seed,
-                               first=first_index, **steering, **sampling)
-        total = num_designs if total_designs is None else int(total_designs)
-        suffixes = [""] if total == 1 else [f"_{first_index + row}" for row in range(num_designs)]
-        paths = write_designs(output, features, atom_array,
-                              [out_dir / f"{design_input.example_id}{x}_generated.cif" for x in suffixes])
-        for row, (suffix, path) in enumerate(zip(suffixes, paths)):
-            if on_write is not None:
-                on_write(path)
-            written.append(path)
-            if getattr(output, "trajectory", None):
-                from tt_bio.rfd4.trajectory import write_trajectory
-
-                frames = write_trajectory(
-                    output.trajectory, features,
-                    out_dir / f"{design_input.example_id}{suffix}_trajectory.cif", row=row)
+    with writer_scope():
+        for design_input in inputs:
+            features, atom_array = featurize(design_input.cif, seed=seed)
+            if on_design is not None:
+                on_design(design_input.example_id, int(features["padding_mask"].shape[-1]),
+                          design_input.cif)
+            # Only what was asked for: an engine that offers neither steering nor trajectories is
+            # still a valid engine for a default run.
+            steering = {k: v for k, v in (("transforms", transforms), ("guidance", guidance),
+                                          ("save_trajectory_every", save_trajectory_every),
+                                          ("cond_values", cond_values),
+                                          ("cfg_weights", cfg_weights),
+                                          ("ablate_channels", ablate_channels)) if v}
+            if guidance_w != 1.0:
+                steering["guidance_w"] = guidance_w
+            start_writer(num_designs)  # its start-up runs while the card designs
+            output = engine.design(features, num_designs=num_designs, nsteps=nsteps, seed=seed,
+                                   first=first_index, **steering, **sampling)
+            paths = write_designs(output, features, atom_array, design_paths(design_input))
+            for row, (suffix, path) in enumerate(zip(suffixes, paths)):
                 if on_write is not None:
-                    on_write(frames)
+                    on_write(path)
+                written.append(path)
+                if getattr(output, "trajectory", None):
+                    from tt_bio.rfd4.trajectory import write_trajectory
+
+                    frames = write_trajectory(
+                        output.trajectory, features,
+                        out_dir / f"{design_input.example_id}{suffix}_trajectory.cif", row=row)
+                    if on_write is not None:
+                        on_write(frames)
     return written

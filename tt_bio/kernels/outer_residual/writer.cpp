@@ -16,6 +16,12 @@
 #ifndef OR_STATS
 #define OR_STATS 0
 #endif
+// OR_WFL (outer_residual.WRITE_FLUSH): a group's CB pages are released once its writes have left the core
+// (`noc_async_writes_flushed`), not once DRAM has acknowledged them, so a core's next group does not wait on the
+// DRAM's service of its last; one barrier ends the kernel. Same bytes to the same pages.
+#ifndef OR_WFL
+#define OR_WFL 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t GRAN = get_compile_time_arg_val(0);
@@ -57,14 +63,15 @@ void kernel_main() {
         for (uint32_t k = 0; k < n; ++k, r += os) {
             const uint32_t w = p + k;
             const uint32_t bj = w / RUN;
-            const uint32_t q = (((bj / NT) * N + (w / KT) % N) * NT + bj % NT) * KT + w % KT;
+            const uint32_t q = OR_DM & 64 ? w : (((bj / NT) * N + (w / KT) % N) * NT + bj % NT) * KT + w % KT;
             if constexpr (!(OR_DM & 4)) noc_async_write_page(q, so, r);
 #ifndef OR_BF16
             noc_async_write_page(q, sl, rl);
             rl += ls;
 #endif
         }
-        noc_async_write_barrier();
+        if constexpr (OR_WFL) noc_async_writes_flushed();
+        else noc_async_write_barrier();
 #if OR_STATS
         for (uint32_t k = 0; k < n; ++k) {
             const uint32_t w = p + k;
@@ -74,13 +81,14 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_st));
             volatile tt_l1_ptr uint32_t* r = m + 1024;
             // column 0 of a 32 x 32 fp32 tile: rows 0..15 in face 0, rows 16..31 in face 2, 16 values a face row
-            for (uint32_t row = 0; row < 32; ++row) {
+            for (uint32_t row = 0; row < 32 && !(OR_DM & 16); ++row) {
                 const uint32_t at = (row >> 4) * 512 + (row & 15) * 16;
                 page[row] = m[at];
                 page[32 + row] = r[at];
             }
             noc_async_write_page(((bj / NT) * N + (w / KT) % N) * NT + bj % NT, st, reinterpret_cast<uint32_t>(page));
-            noc_async_write_barrier();
+            if constexpr (OR_WFL) noc_async_writes_flushed();   // the staging page is rebuilt for the next row tile
+            else noc_async_write_barrier();
             cb_pop_front(cb_st, 2);
         }
 #endif
@@ -89,4 +97,5 @@ void kernel_main() {
         cb_pop_front(cb_lo, GRAN);
 #endif
     }
+    noc_async_write_barrier();
 }

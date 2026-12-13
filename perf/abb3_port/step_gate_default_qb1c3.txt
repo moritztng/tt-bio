@@ -1,6 +1,6 @@
 # scripts/abb3_port/step_gate.py at its default and at the --micro 8 value that does not fit, on
 # qb2 card 3 (/dev/tenstorrent/3), Blackhole p300c, 34.23 GB of DRAM (8 banks x 4 278 190 016 B).
-RECORDED-AT: bca20ee85a60e6206c4557b2a3035ee6a23eac41 scripts/abb3_port/step_gate.py
+RECORDED-AT: 13484a93e7d9caf414a1a380bb0a253aaa610475 scripts/abb3_port/step_gate.py
 #
 # TREE: wk/bcp-land 3e617f520, origin/main 2e2cbacb4 plus BCP (lnbw). Replaces the record taken at
 # 93edb1b24, whose import closure changed in tt_bio/autograd.py when lnbw was wired into the layer-norm
@@ -261,6 +261,87 @@ RECORDED-AT: bca20ee85a60e6206c4557b2a3035ee6a23eac41 scripts/abb3_port/step_gat
 # 500 taped parameters and the 30981 MB DRAM peak as in the dd3061f74 record; --micro 8 still OOMs, on a
 # 67,108,864 B request. Median 21.074 s at AICLK median 1350 (min 1331), two cotenants elsewhere on the host.
 # A fit record, not a perf claim.
+# RE-RECORDED by r4t-land's c10 chain at 1263b5a7e, 06:50-06:56Z 2026-11-27, qb2:0, p300c, same env. Losses,
+# 500 taped parameters and the 30981 MB DRAM peak as in the bca20ee85 record; --micro 8 still OOMs, on a
+# 67,108,864 B request. Median 20.679 s at AICLK median 1350 (min 1337). A fit record, not a perf claim.
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at e3c3a56c7, 05:46-05:58Z 2026-11-28,
+# qb2:2, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the 1263b5a7e record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 22.702 s at AICLK median 1350 (min 1343). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 297e5f5dc, 13:51-14:01Z 2026-11-28,
+# qb2:0, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the e3c3a56c7 record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 20.057 s at AICLK median 1350 (min 1331). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 69dab5fb8, 12:39-12:51Z 2026-11-29,
+# qb2:3, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the 297e5f5dc record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 20.816 s at AICLK median 1350 (min 1312). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at cb12519fe, 05:08-05:21Z 2026-12-04,
+# qb2:0, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the 69dab5fb8 record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 21.584 s at AICLK median 1350 (min 1325). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 6e866f597, 14:51-15:08Z 2026-12-05,
+# qb2:0, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the cb12519fe record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 19.720 s at AICLK median 1350 (min 1343). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 1f6443f30, 11:57-12:07Z 2026-12-06,
+# qb2:0, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the 6e866f597 record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 19.129 s at AICLK median 1350 (min 1337). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 0222b2cb9, 04:16-04:25Z 2026-12-08,
+# qb2:1, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the 1f6443f30 record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 19.839 s at AICLK median 1350 (min 1343). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 5e0539989, 15:00-15:10Z 2026-12-08,
+# qb2:1, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the 0222b2cb9 record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 20.562 s at AICLK median 1350 (min 1331). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at bac2828b2, 06:22-06:32Z 2026-12-09,
+# qb2:1, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the 5e0539989 record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 20.414 s at AICLK median 1350 (min 1300). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 3c4a89ff1, 16:34-16:44Z 2026-12-09,
+# qb2:1, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the bac2828b2 record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 20.538 s at AICLK median 1350 (min 1343). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 0caae64cf, 04:33-04:44Z 2026-12-10,
+# qb2:0, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the 3c4a89ff1 record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 22.402 s at AICLK median 1350 (min 1343). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at f50e00260, 23:51-00:02Z 2026-12-11,
+# qb2:2, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the 0caae64cf record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 20.808 s at AICLK median 1350 (min 1343). A fit record,
+# not a perf claim.
+#
+# RE-RECORDED by the release gate (gate_fanout.py record:abb3) at 13484a93e, 06:38-06:55Z 2026-12-12,
+# qb2:2, p300c, the gate's wheel venv with the tree on PYTHONPATH. Losses 4.9937 / 4.9918 / 4.9911 at
+# steps 1, 5, 10, 500 taped parameters and the 30981 MB DRAM peak as in the f50e00260 record; --micro 8
+# still OOMs, on a 67,108,864 B request. Median 18.617 s at AICLK median 1350 (min 1343). A fit record,
+# not a perf claim.
+#
 == --micro 8 --accumulate 8 --steps 1 --warmup 1 ==
 2026-10-10 17:40:20.258 | critical |          Always | TT_FATAL: Out of Memory: Not enough space to allocate 100663296 B DRAM buffer across 8 banks, where each bank needs to store 12582912 B, but bank size is 4278190016 B (allocated: 4252363136 B, free: 25826880 B, largest free block: 8388608 B) (assert.hpp:104)
 host [before opening the device]: our node(s) not open yet; 0 cotenant(s) on our node, 2 elsewhere, 294 pid(s) unreadable
