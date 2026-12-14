@@ -1,6 +1,6 @@
 {
   "schema": 3,
-  "updated": "2026-12-13",
+  "updated": "2026-12-14",
   "title": "TT-Bio benchmarks: biomolecular structure prediction, design, binding affinity and docking on Tenstorrent hardware",
   "subtitle": "Nine structure-prediction models, four binder-design models, one binding-affinity model and one molecular-docking model at 512 residues, measured on Tenstorrent Blackhole and on NVIDIA H200, B200 and A100.",
   "notes": [
@@ -1470,13 +1470,13 @@
             "when": "2026-12-13T03:40:13Z",
             "parity": "Passes its release-gate accuracy check against the reference implementation on Blackhole (tt-bio 469ed1356)",
             "fast": {
-              "s_per_batch": 0.04395,
+              "s_per_batch": 0.0544,
               "n": 7,
-              "spread_pct": 78.68,
+              "spread_pct": 146.03,
               "batch": 7,
               "aiclk_mhz": 1350,
-              "versions": "tt-bio main 973a61fa8, ttnn None, qb1 p150a card 0",
-              "when": "2026-12-11T20:18:54Z"
+              "versions": "tt-bio main 47e958a1c, ttnn None, qb1 p150a card 3",
+              "when": "2026-12-14T03:51:38Z"
             }
           },
           "h200": {
