@@ -14,18 +14,9 @@ TT-Bio runs biomolecular structure prediction, protein design and protein langua
 Tenstorrent Blackhole and Wormhole hardware, on one card or many (a QuietBox has 4 cards, a Galaxy
 server 32).
 
-Each release scores every model against its official reference implementation on the same input,
-and a check passes inside that reference's own run-to-run noise. Boltz-2 and OpenFold3 miss on some
-inputs run without an MSA or templates, ESMFold2-Fast's confidence score at 512 residues is being
-re-checked, and the other gated models pass every check. The methodology,
-per-target results and reproduction commands are in
-[`docs/implementation-parity.md`](docs/implementation-parity.md).
-Predictions and designs per hour per server, and throughput per dollar of purchase price and of
-total cost of ownership against NVIDIA DGX H200, B200 and A100, are on
-[tt-bio.com](https://tt-bio.com). The NVIDIA figures run each model's own upstream code, not
-BioNeMo or Anthropic's life-sciences kit; an optimised serving stack might be faster and is not
-measured. The [benchmark page](https://tt-bio.com/benchmarks/) has the measured seconds behind
-every figure, the fixtures, the run conditions and the cost model.
+Every release checks each model against its official reference implementation
+([parity results](docs/implementation-parity.md)). Throughput and cost per prediction against
+NVIDIA DGX systems are on [tt-bio.com](https://tt-bio.com/benchmarks/).
 
 Each runs as `tt-bio <command> --model <name>`:
 
