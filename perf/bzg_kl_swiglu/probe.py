@@ -484,15 +484,20 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
             ("LN_FIDELITY", "MathFidelity::HiFi4"), ("LN_RFID", "MathFidelity::HiFi2"),
         )
         # (name, use_ln_fused, fid, silu_poly, defs)
+        sm = (("WS_STAGGER", "1"), ("WS_MERGE_RD", "1"))
+        fc1 = (("WS_FC1_FIRST", "1"),)
         arms = [
             ("main_poly6_h2", False, fid_h2, 2, ()),
-            ("poly6_nostall_h2", False, fid_h2, 2, (("WS_PSILU_NOSTALL", "1"),)),
-            ("lut2_stall_h2", False, fid_h2, 3, ()),
-            ("lut2_nostall_h2", False, fid_h2, 3, (("WS_PSILU_NOSTALL", "1"),)),
-            ("lut2_nostall_lofi", False, fid_lo, 3, (("WS_PSILU_NOSTALL", "1"),)),
-            ("ln_blk4_poly6_ns_h2", True, fid_h2, 2, (("WS_PSILU_NOSTALL", "1"),) + ln_fast_defs),
-            ("ln_blk4_lut2_ns_h2", True, fid_h2, 3, (("WS_PSILU_NOSTALL", "1"),) + ln_fast_defs),
-            ("ln_blk4_lut2_ns_lofi", True, fid_lo, 3, (("WS_PSILU_NOSTALL", "1"),) + ln_fast_defs),
+            ("lut2_h2", False, fid_h2, 3, ()),
+            ("lut2_h2_mrd", False, fid_h2, 3, (("WS_MERGE_RD", "1"),)),
+            ("lut2_h2_stg", False, fid_h2, 3, (("WS_STAGGER", "1"),)),
+            ("lut2_h2_sm", False, fid_h2, 3, sm),
+            ("lut2_h2_sm_fc1", False, fid_h2, 3, sm + fc1),
+            ("lut2_lofi_sm", False, fid_lo, 3, sm),
+            ("lut2_lofi_sm_fc1", False, fid_lo, 3, sm + fc1),
+            ("ln_blk4_lut2_h2_stg", True, fid_h2, 3, (("WS_STAGGER", "1"),) + ln_fast_defs),
+            ("ln_blk4_lut2_lofi_stg", True, fid_lo, 3, (("WS_STAGGER", "1"),) + ln_fast_defs),
+            ("ln_blk4_lut2_lofi_stg_fc1", True, fid_lo, 3, (("WS_STAGGER", "1"),) + fc1 + ln_fast_defs),
         ]
 
         def call_arm(x, use_ln, fid, sp, defs):
@@ -552,13 +557,11 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
         x_norm_fixed = ttnn.layer_norm(base, weight=mod.norm_weight, bias=mod.norm_bias, epsilon=1e-5,
                                        compute_kernel_config=cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
         ws_arms = [
-            ("ws_poly6_stall_h2", fid_h2, 2, ()),
-            ("ws_poly6_ns_h2", fid_h2, 2, (("WS_PSILU_NOSTALL", "1"),)),
-            ("ws_lut2_stall_h2", fid_h2, 3, ()),
-            ("ws_lut2_ns_h2", fid_h2, 3, (("WS_PSILU_NOSTALL", "1"),)),
-            ("ws_lut2_ns_lofi", fid_lo, 3, (("WS_PSILU_NOSTALL", "1"),)),
-            ("ws_nosilu_h2", fid_h2, 2, (("WS_NO_SILU", "1"),)),
-            ("ws_nosilu_lofi", fid_lo, 2, (("WS_NO_SILU", "1"),)),
+            ("ws_lut2_h2", fid_h2, 3, ()),
+            ("ws_lut2_h2_sm", fid_h2, 3, sm),
+            ("ws_lut2_h2_sm_fc1", fid_h2, 3, sm + fc1),
+            ("ws_lut2_lofi_sm", fid_lo, 3, sm),
+            ("ws_lut2_lofi_sm_fc1", fid_lo, 3, sm + fc1),
         ]
         ws_samples = {s[0]: [] for s in ws_arms}
         for rep in range(args.reps + 1):
@@ -579,7 +582,7 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
                 if rep:
                     ws_samples[name].append((ms, clock))
         ttnn.deallocate(x_norm_fixed)
-        wb = ws_samples["ws_poly6_stall_h2"]
+        wb = ws_samples["ws_lut2_h2"]
         for name, rows in ws_samples.items():
             med = statistics.median(r[0] for r in rows)
             delta = statistics.median(r[0] - b[0] for r, b in zip(rows, wb))

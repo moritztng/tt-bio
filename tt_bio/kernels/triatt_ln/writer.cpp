@@ -24,8 +24,11 @@ inline uint32_t row_of(uint32_t r0, uint32_t i) {
         const uint32_t ir = i + get_arg_val<uint32_t>(7);
         return r0 + (ir >= get_arg_val<uint32_t>(1) ? ir - get_arg_val<uint32_t>(1) : ir);
     }
-    const uint32_t MT = get_arg_val<uint32_t>(3), u = r0 + i / 16;
-    return ((u >> 1) / MT * 32 + (u & 1) * 16 + i % 16) * MT + (u >> 1) % MT;
+    const uint32_t nrows = get_arg_val<uint32_t>(1);
+    uint32_t ir = i + (get_arg_val<uint32_t>(2) ? 0u : get_arg_val<uint32_t>(7));
+    if (ir >= nrows) ir -= nrows;
+    const uint32_t MT = get_arg_val<uint32_t>(3), u = r0 + ir / 16;
+    return ((u >> 1) / MT * 32 + (u & 1) * 16 + ir % 16) * MT + (u >> 1) % MT;
 }
 
 #ifndef ABL_W
@@ -72,7 +75,9 @@ void write_rows(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint3
             }
             if (i % 16 == 15) {
                 asm volatile("" ::: "memory");
-                const uint32_t u = r0 + i / 16, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
+                uint32_t ir = i + get_arg_val<uint32_t>(7);
+                if (ir >= nrows) ir -= nrows;
+                const uint32_t u = r0 + ir / 16, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
                 for (uint32_t h = 0; h < hm; ++h)
                     if constexpr (!ABL_W) noc_async_write(st + h * HALF, oo.get_noc_addr((h * MT + bt) * MT + jt) + (u & 1) * HALF, HALF);
                 noc_async_writes_flushed();
@@ -141,7 +146,9 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
         if (HM && hm) {
             noc_async_read_barrier();
             if (i % 16 == 15) {
-                const uint32_t u = r0 + i / 16, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
+                uint32_t ir = i + (get_arg_val<uint32_t>(2) ? 0u : get_arg_val<uint32_t>(7));
+                if (ir >= nrows) ir -= nrows;
+                const uint32_t u = r0 + ir / 16, bt = (u >> 1) / MT, jt = (u >> 1) % MT;
                 const uint32_t st = stage + ((i / 16) & 1) * hm * HALF;
                 for (uint32_t h = 0; h < hm; ++h)
                     if constexpr (!ABL_W) noc_async_write(st + h * HALF, ob.get_noc_addr((h * MT + bt) * MT + jt) + (u & 1) * HALF, HALF);

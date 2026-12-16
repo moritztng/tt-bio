@@ -21,6 +21,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import math
+import os
 import struct
 
 import torch
@@ -220,7 +221,8 @@ def _build(x, w12, w3, out, device, mt, kt, nh, ct, fidelity, defines, silu_poly
 
     cbs = [cb(X_CB, 2 * kt, x.dtype), cb(W3_CB, nh * ct, w3.dtype), cb(HID_CB, 2 * nh), cb(OUT_CB, 2 * ct, out.dtype)]
     if bias is None or bw:
-        cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, 2 * _SW)]
+        gate_tiles = nh if ("WS_FC1_FIRST", "1") in defines else 2 * _SW
+        cbs += [cb(W12_CB, kt * 2 * nh, w12.dtype), cb(GATE_CB, gate_tiles)]
     if bw:
         cbs += [cb(B1_CB, nh), cb(DY_CB, 2 * kt)]
         defines = tuple(defines) + (("WS_RELU_BW", "1"),)
@@ -379,6 +381,14 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         defines = tuple(defines) + (("WS_SILU_LUT2", "1"),)
     if pack_silu and silu_poly in (1, 2, 3):
         defines = tuple(defines) + (("WS_PACK_SILU", "1"),)
+        if os.environ.get("WS_PSILU_NOSTALL", "1") != "0":
+            defines = tuple(defines) + (("WS_PSILU_NOSTALL", "1"),)
+    if os.environ.get("WS_STAGGER", "0") == "1" and rows is None and not any(k == "WS_PB_PAIR" for k, _ in defines):
+        defines = tuple(defines) + (("WS_STAGGER", "1"),)
+    if os.environ.get("WS_MERGE_RD", "0") == "1" and resid is not None:
+        defines = tuple(defines) + (("WS_MERGE_RD", "1"),)
+    if os.environ.get("WS_FC1_FIRST", "0") == "1" and pack_silu and silu_poly in (1, 2, 3) and not l1acc:
+        defines = tuple(defines) + (("WS_FC1_FIRST", "1"),)
     if WFL:
         defines = tuple(defines) + (("WS_WFL", "1"),)
     if l1acc:

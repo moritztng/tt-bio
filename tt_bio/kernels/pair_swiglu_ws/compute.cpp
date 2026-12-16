@@ -166,7 +166,7 @@ void acc_to_dest() {
 // thread's LayerNorm SFPU work never meets the packer's: a row's last silu is packed into the gate CB before that
 // row's fc2 can finish, and the next row's fc1 (the packer's next silu) waits on the LN's packed x. With WS_L1ACC
 // the matmul's K chunks go through c_19 as on the math-thread path and the silu reads the same fp32 copy in dest.
-template <uint32_t KT, uint32_t NH, uint32_t SW, uint32_t V>
+template <uint32_t KT, uint32_t NH, uint32_t SW, uint32_t V, bool INIT_MM = true>
 void fc1_gate(uint32_t j) {
     constexpr uint32_t cb_x = 0, cb_w12 = 1, cb_gate = 3;
 #ifdef WS_L1ACC
@@ -175,8 +175,10 @@ void fc1_gate(uint32_t j) {
     acc_to_dest<SW>();
     pack_reconfig_data_format(cb_gate);
 #else
-    mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
-    reconfig_data_format(cb_w12, cb_x);
+    if constexpr (INIT_MM) {
+        mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
+        reconfig_data_format(cb_w12, cb_x);
+    }
     tile_regs_acquire();
 #ifndef WS_NO_FC12
     for (uint32_t k = 0; k < KT; ++k) {
@@ -400,6 +402,45 @@ void kernel_main() {
 #error "WS_RNE runs on the math thread's SFPU, which the packer-thread silu holds"
 #endif
         static_assert(SILU_POLY == 1 || SILU_POLY == 2 || SILU_POLY == 3);
+#if defined(WS_FC1_FIRST) && !defined(WS_L1ACC)
+        mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
+        reconfig_data_format(cb_w12, cb_x);
+        for (uint32_t j = 0; j < NH; j += SW) {
+            fc1_gate<KT, NH, SW, SILU_POLY, false>(j);
+        }
+        for (uint32_t j = 0; j < NH; j += SW) {
+            if (j > 0) {
+                mm_block_init_short(cb_x, cb_w12, false, SW, 1, KT);
+                reconfig_data_format(cb_w12, cb_x);
+            }
+            tile_regs_acquire();
+#ifndef WS_NO_FC12
+            for (uint32_t k = 0; k < KT; ++k) {
+                matmul_block(cb_x, cb_w12, k, k * 2 * NH + NH + j, 0, false, SW, 1, KT);
+            }
+#endif
+            cb_wait_front(cb_gate, SW);
+            reconfig_data_format_srca(cb_w12, cb_gate);
+#ifndef WS_NO_GATE
+            UNPACK((llk_unpack_A_init<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false, false, cb_gate)));
+            MATH((llk_math_eltwise_binary_init<ELWMUL, NONE, mul_fidelity, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                false)));
+            for (uint32_t i = 0; i < SW; ++i) {
+                UNPACK((llk_unpack_A<BroadcastType::NONE, true, EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gate, i)));
+                MATH((llk_math_eltwise_binary<ELWMUL, NONE, DST_ACCUM_MODE, mul_fidelity,
+                                              EltwiseBinaryReuseDestType::DEST_TO_SRCB>(cb_gate, cb_gate, i, true)));
+            }
+#endif
+            cb_pop_front(cb_gate, SW);
+            tile_regs_commit();
+            cb_reserve_back(cb_hid, SW);
+            tile_regs_wait();
+            pack_tile_block(0, cb_hid, SW);
+            tile_regs_release();
+            cb_push_back(cb_hid, SW);
+        }
+#else
         fc1_gate<KT, NH, SW, SILU_POLY>(0);
         for (uint32_t j = 0; j < NH; j += SW) {
             if (j + SW < NH) {
@@ -445,6 +486,7 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(cb_hid, SW);
         }
+#endif
 #else
         for (uint32_t j = 0; j < NH; j += SW) {
 #ifdef WS_RELU

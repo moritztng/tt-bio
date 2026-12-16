@@ -14643,7 +14643,7 @@ class TriangleAttention(Module):
             # The mask add is hoisted above the projection so the fold below sees the bias the
             # attention actually uses; without the fold this is the same tensor, one line earlier.
             if attn_mask is not None:
-                tb_masked = ttnn.add(triangle_bias, attn_mask)
+                tb_masked = ttnn.add(triangle_bias, attn_mask, memory_config=triangle_bias.memory_config())
                 ttnn.deallocate(triangle_bias)
                 triangle_bias = tb_masked
             # ROOF Phase A: the qkv projection folded into the SDPA. When it takes the call the
@@ -20914,7 +20914,9 @@ class PairformerModule(TorchWrapper):
                 if pair_mask is None:
                     pair_mask = mask_1d[:, :, None] * mask_1d[:, None, :]
                 self._cache_set("mask_tt", self._from_torch(pair_mask))
-                attn_mask = self._from_torch((1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9)
+                attn_mask = None if bool((mask_1d == 1).all().item()) else self._from_torch(
+                    (1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9
+                )
                 self._cache_set("attn_mask_start_tt", attn_mask)
                 self._cache_set("attn_mask_end_tt", attn_mask)
             else:
@@ -21108,7 +21110,9 @@ class MiniformerModule(TorchWrapper):
             )
             self._cache_set(
                 "seq_mask_tt",
-                self._from_torch((1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9),
+                None if bool((mask_1d == 1).all().item()) else self._from_torch(
+                    (1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9
+                ),
             )
             self._first_forward_pass = False
 
@@ -23009,7 +23013,9 @@ class TrunkModule(TorchWrapper):
             mask_1d_pf = pad(mask_1d_pf, (0, seq_pad))
             pair_mask = pad(pair_mask, (0, seq_pad, 0, seq_pad))
         pf_mask_tt = self._from_torch(pair_mask)
-        pf_attn_tt = self._from_torch((1 - mask_1d_pf).unsqueeze(1).unsqueeze(1) * -1e9)
+        pf_attn_tt = None if bool((mask_1d_pf == 1).all().item()) else self._from_torch(
+            (1 - mask_1d_pf).unsqueeze(1).unsqueeze(1) * -1e9
+        )
 
         # ---- MSA masks (mirror MSAModule.forward: derived from padding only) ----
         if seq_pad:
