@@ -8,6 +8,11 @@ bzg_proc() {   # 0 if pid $1 belongs to the BZG campaign (any row)
   local p=$1
   [ "$(stat -c %U /proc/$p 2>/dev/null)" = ttuser ] || return 1
   tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q /home/ttuser/bzg && return 0
+  # tt-smi itself is campaign tooling wherever it was started from: a ttuser `tt-smi -ls` run from the home
+  # directory (a health check) holds every /dev/tenstorrent node for a second and otherwise reads as an
+  # intruder; it stopped this row's whole fan-out at 15:08Z. A real intruder still shows up as a login or a
+  # .33 claim line, which the other two legs of foreign() check.
+  case "$(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null)" in *tt-smi*) return 0 ;; esac
   case "$(readlink /proc/$p/cwd 2>/dev/null)" in /home/ttuser/bzg*) return 0 ;; esac
   return 1
 }
