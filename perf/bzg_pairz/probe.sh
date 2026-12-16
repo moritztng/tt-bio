@@ -7,6 +7,7 @@
 # lever does).
 set -u
 CHIP=$1; TAG=$2; shift 2
+CORES=$CHIP,$((CHIP + 32))   # the inner `bash -c` has no CHIP of its own, so the pinning is computed here
 ROW=/home/ttuser/bzg/bzg-pair-bfp8; T=$ROW/tt-bio
 mkdir -p $ROW/out $ROW/mcache
 
@@ -31,7 +32,7 @@ flock -w 10800 /tmp/bzg-timing.lock bash -c "
   env TT_VISIBLE_DEVICES=$CHIP TT_BIO_LEASE_CARDS=$CHIP TT_BIO_LEASE_HOLDER=worker:bzg-pair-bfp8 \
       TT_METAL_CACHE=$ROW/mcache/c$CHIP TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache \
       OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 TORCH_NUM_THREADS=2 \
-    timeout 3600 taskset -c $CHIP,\$((CHIP + 32)) /home/ttuser/bzg/env/bin/python \
+    timeout 3600 taskset -c $CORES /home/ttuser/bzg/env/bin/python \
       perf/bzg_pairz/z_bytes.py $ROW/out/$TAG.jsonl $* >> $ROW/out/$TAG.log 2>&1"
 rc=$?
 echo "$(date -u +%FT%TZ) $TAG rc=$rc"
