@@ -220,6 +220,7 @@ ALWI void _silu_poly_pack_nostall_(uint32_t idst) {
 }  // namespace ckernel
 #endif
 
+#ifdef WS_PACK_SILU
 template <uint32_t V = 2>
 ALWI void silu_poly_v_init_pack() {
     PACK((ckernel::sfpu::_sig_init_<V>()));
@@ -229,6 +230,7 @@ template <uint32_t V = 2>
 ALWI void silu_poly_v_tile_pack_nostall(uint32_t idst) {
     PACK((ckernel::sfpu::_silu_poly_pack_nostall_<V>(idst)));
 }
+#endif
 
 #ifdef WS_SILU_LUT2
 // Blackhole SFPLUTFP32 6-entry TABLE1 piecewise-linear tanh(u) for silu(x) = u * tanh(u) + u, u = 0.5 * x.
@@ -299,6 +301,7 @@ ALWI void _silu_lut2_pack_nostall_(uint32_t idst) {
 }  // namespace ckernel
 #endif
 
+#ifdef WS_PACK_SILU
 ALWI void silu_lut2_init_pack() { PACK((ckernel::sfpu::_silu_lut2_init_())); }
 ALWI void silu_lut2_tile_pack_nostall(uint32_t idst) { PACK((ckernel::sfpu::_silu_lut2_pack_nostall_(idst))); }
 ALWI void silu_lut2_tile_pack(uint32_t idst) {
@@ -306,6 +309,7 @@ ALWI void silu_lut2_tile_pack(uint32_t idst) {
     PACK((_llk_math_eltwise_unary_sfpu_params_<false>(
         []() __attribute__((always_inline)) { ckernel::sfpu::_silu_lut2_rows_<8>(); }, idst, (int)VectorMode::RC)));
 }
+#endif
 ALWI void silu_lut2_tile(uint32_t idst) {
     MATH((ckernel::sfpu::_silu_lut2_init_()));
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(

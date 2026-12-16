@@ -590,9 +590,215 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
                  proj_s_288=round(delta * 288 / 1000, 4), mhz=statistics.median(r[1] for r in rows))
 
 
+def run_pace_ws(dev, torch, ttnn, T, boltz2, args):
+    from tt_bio import pair_swiglu_ws as PWS
+    emit("grid", kind="pace_ws", grid=tuple(T.COMPUTE_GRID_MAIN))
+    gen = torch.Generator().manual_seed(733)
+    rand = lambda *s: torch.randn(*s, generator=gen)  # noqa: E731
+    w = {
+        "norm.weight": (1 + rand(C) / 10).bfloat16().float(),
+        "norm.bias": (rand(C) / 10).bfloat16().float(),
+        "fc1.weight": (rand(H_TR, C) / C**0.5).bfloat16().float(),
+        "fc2.weight": (rand(H_TR, C) / C**0.5).bfloat16().float(),
+        "fc3.weight": (rand(C, H_TR) / H_TR**0.5).bfloat16().float(),
+    }
+    x_t = rand(1, N, N, C).bfloat16().float()
+    base = ttnn.from_torch(x_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
+                           device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        mod = T.Transition(w, cfg, dtype=ttnn.bfloat16)
+        y0 = mod(ttnn.clone(base), add_to_input=True)
+        ttnn.synchronize_device(dev)
+        ttnn.deallocate(y0)
+        w12, w3 = mod._ws[0]
+        xn = ttnn.layer_norm(base, weight=mod.norm_weight, bias=mod.norm_bias, epsilon=1e-5,
+                             compute_kernel_config=cfg, memory_config=ttnn.L1_MEMORY_CONFIG)
+        fid_h2, fid_lo = ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi
+        arms = [
+            ("h2_base", fid_h2, ()),
+            ("h2_wp4", fid_h2, (("WS_W_PACE", "4"),)),
+            ("h2_wp8", fid_h2, (("WS_W_PACE", "8"),)),
+            ("h2_rp2", fid_h2, (("WS_RD_PACE", "2"),)),
+            ("h2_rp4", fid_h2, (("WS_RD_PACE", "4"),)),
+            ("h2_stgmod", fid_h2, (("WS_STG_MOD", "1"),)),
+            ("lo_base", fid_lo, ()),
+            ("lo_wp4", fid_lo, (("WS_W_PACE", "4"),)),
+            ("lo_wp8", fid_lo, (("WS_W_PACE", "8"),)),
+            ("lo_rp2", fid_lo, (("WS_RD_PACE", "2"),)),
+            ("lo_rp4", fid_lo, (("WS_RD_PACE", "4"),)),
+            ("lo_stgmod", fid_lo, (("WS_STG_MOD", "1"),)),
+            ("lo_no_xread", fid_lo, (("WS_NO_XREAD", "1"),)),
+            ("lo_no_res", fid_lo, (("WS_NO_RES", "1"),)),
+            ("lo_no_write", fid_lo, (("WS_NO_WRITE", "1"),)),
+            ("lo_no_compute", fid_lo, (("WS_NO_FC12", "1"), ("WS_NO_SILU", "1"), ("WS_NO_GATE", "1"), ("WS_NO_FC3", "1"))),
+        ]
+        ref = {}
+        for name, fid, defs in arms:
+            if "no_" in name:
+                continue
+            x = ttnn.clone(base)
+            PWS.pair_swiglu(xn, w12, w3, fid, defines=defs, silu_poly=3, resid=x, pack_silu=True)
+            ttnn.synchronize_device(dev)
+            raw = ttnn.to_torch(x).contiguous()
+            ttnn.deallocate(x)
+            k = "h2" if fid == fid_h2 else "lo"
+            if k not in ref:
+                ref[k] = raw
+            emit("pace_ws_chk", arm=name, sha=sha(raw), eq=bool(torch.equal(raw, ref[k])))
+        samples = {s[0]: [] for s in arms}
+        for rep in range(args.reps + 1):
+            for name, fid, defs in (arms if rep % 2 == 0 else arms[::-1]):
+                xs = [ttnn.clone(base) for _ in range(args.calls)]
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                clock = 0
+                for i, x in enumerate(xs):
+                    PWS.pair_swiglu(xn, w12, w3, fid, defines=defs, silu_poly=3, resid=x, pack_silu=True)
+                    if i == args.calls // 2:
+                        clock = clk()
+                ttnn.synchronize_device(dev)
+                ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                for x in xs:
+                    ttnn.deallocate(x)
+                if rep:
+                    samples[name].append((ms, clock))
+        ttnn.deallocate(xn)
+        for name, rows in samples.items():
+            base_k = "h2_base" if name.startswith("h2_") else "lo_base"
+            med = statistics.median(r[0] for r in rows)
+            delta = statistics.median(r[0] - b[0] for r, b in zip(rows, samples[base_k]))
+            emit("pace_ws", arm=name, ms=round(med, 4), delta_ms=round(delta, 4),
+                 proj_s_288=round(delta * 288 / 1000, 4), mhz=statistics.median(r[1] for r in rows))
+
+
+def run_pace_pb(dev, torch, ttnn, T, boltz2, args):
+    from tt_bio import permute_back_pk as PB
+    grid = tuple(T.COMPUTE_GRID_MAIN)
+    gen = torch.Generator().manual_seed(735)
+    x_t = torch.randn(1, C, N, N, generator=gen).bfloat16().float()
+    x_l1 = ttnn.from_torch(x_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b,
+                           device=dev, memory_config=ttnn.L1_MEMORY_CONFIG)
+    out_l1 = ttnn.allocate_tensor_on_device(ttnn.Shape([1, N, N, C]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT,
+                                            dev, ttnn.L1_MEMORY_CONFIG)
+    arms = [
+        ("base_rp0_wb8", 0, 8),
+        ("rp4_wb8", 4, 8),
+        ("rp2_wb8", 2, 8),
+        ("rp0_wb4", 0, 4),
+        ("rp4_wb4", 4, 4),
+        ("rp2_wb4", 2, 4),
+    ]
+    ctrl = None
+    for name, rp, wb in arms:
+        PB.R_PACE, PB.WB, PB.WG, PB.RR = rp, wb, None, 0
+        PB.permute_back_pk(x_l1, out_l1, grid)
+        ttnn.synchronize_device(dev)
+        raw = ttnn.to_torch(out_l1).contiguous()
+        if ctrl is None:
+            ctrl = raw
+        emit("pace_pb_chk", arm=name, sha=sha(raw), eq=bool(torch.equal(raw, ctrl)))
+    samples = {s[0]: [] for s in arms}
+    for rep in range(args.reps + 1):
+        for name, rp, wb in (arms if rep % 2 == 0 else arms[::-1]):
+            PB.R_PACE, PB.WB, PB.WG, PB.RR = rp, wb, None, 0
+            ttnn.synchronize_device(dev)
+            t0 = time.perf_counter_ns()
+            clock = 0
+            for i in range(args.calls):
+                PB.permute_back_pk(x_l1, out_l1, grid)
+                if i == args.calls // 2:
+                    clock = clk()
+            ttnn.synchronize_device(dev)
+            ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+            if rep:
+                samples[name].append((ms, clock))
+    b_rows = samples["base_rp0_wb8"]
+    for name, rows in samples.items():
+        med = statistics.median(r[0] for r in rows)
+        delta = statistics.median(r[0] - b[0] for r, b in zip(rows, b_rows))
+        emit("pace_pb", arm=name, ms=round(med, 4), delta_ms=round(delta, 4),
+             proj_s_544=round(delta * 544 / 1000, 4), mhz=statistics.median(r[1] for r in rows))
+
+
+def run_pace_apb(dev, torch, ttnn, T, boltz2, args):
+    from tt_bio import triatt_ln as TLN
+    grid = tuple(T.COMPUTE_GRID_MAIN)
+    gen = torch.Generator().manual_seed(737)
+    rand = lambda *s: torch.randn(*s, generator=gen)  # noqa: E731
+    w = {
+        "proj_z.0.weight": (1 + rand(C) / 10).bfloat16().float(),
+        "proj_z.0.bias": (rand(C) / 10).bfloat16().float(),
+        "proj_z.1.weight": (rand(H_APB, C) / C**0.5).bfloat16().float(),
+        "proj_q.weight": (rand(C, C) / C**0.5).bfloat16().float(),
+        "proj_k.weight": (rand(C, C) / C**0.5).bfloat16().float(),
+        "proj_v.weight": (rand(C, C) / C**0.5).bfloat16().float(),
+        "proj_g.weight": (rand(C, C) / C**0.5).bfloat16().float(),
+        "proj_o.weight": (rand(C, C) / C**0.5).bfloat16().float(),
+        "proj_q.bias": (rand(C) / 10).bfloat16().float(),
+        "proj_s.weight": (rand(C, C) / C**0.5).bfloat16().float(),
+    }
+    z_t = rand(1, N, N, C).bfloat16().float()
+    z = ttnn.from_torch(z_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
+                        device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"apb_ln"}):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        apb = T.AttentionPairBias(C // H_APB, H_APB, True, False, w, cfg)
+        # (name, RB, OUT_ROWS, ABL)
+        arms = [
+            ("rb4_or2", 4, 2, 0),
+            ("rb2_or2", 2, 2, 0),
+            ("rb1_or2", 1, 2, 0),
+            ("rb2_or4", 2, 4, 0),
+            ("rb4_or4", 4, 4, 0),
+            ("abl_no_ln", 4, 2, 1),
+            ("abl_no_proj", 4, 2, 2),
+            ("abl_no_wr", 4, 2, 4),
+            ("abl_no_rd", 4, 2, 8),
+            ("abl_no_io", 4, 2, 12),
+        ]
+        ctrl = None
+        for name, rb, orw, abl in arms:
+            if abl:
+                continue
+            TLN.RB, TLN.OUT_ROWS, TLN.ABL = rb, orw, abl
+            y = apb._pair_bias(z)
+            ttnn.synchronize_device(dev)
+            raw = ttnn.to_torch(y).contiguous()
+            ttnn.deallocate(y)
+            if ctrl is None:
+                ctrl = raw
+            emit("pace_apb_chk", arm=name, sha=sha(raw), eq=bool(torch.equal(raw, ctrl)))
+        samples = {s[0]: [] for s in arms}
+        for rep in range(args.reps + 1):
+            for name, rb, orw, abl in (arms if rep % 2 == 0 else arms[::-1]):
+                TLN.RB, TLN.OUT_ROWS, TLN.ABL = rb, orw, abl
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                clock = 0
+                for i in range(args.calls):
+                    y = apb._pair_bias(z)
+                    ttnn.deallocate(y)
+                    if i == args.calls // 2:
+                        clock = clk()
+                ttnn.synchronize_device(dev)
+                ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                if rep:
+                    samples[name].append((ms, clock))
+        b_rows = samples["rb4_or2"]
+        for name, rows in samples.items():
+            med = statistics.median(r[0] for r in rows)
+            delta = statistics.median(r[0] - b[0] for r, b in zip(rows, b_rows))
+            emit("pace_apb", arm=name, ms=round(med, 4), delta_ms=round(delta, 4),
+                 proj_s_272=round(delta * 272 / 1000, 4), mhz=statistics.median(r[1] for r in rows))
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("transition", "transition_v2", "pb", "apb", "triatt_mask"))
+    ap.add_argument("mode", choices=("transition", "transition_v2", "pb", "apb", "triatt_mask",
+                                     "pace_ws", "pace_pb", "pace_apb"))
     ap.add_argument("--calls", type=int, default=16)
     ap.add_argument("--reps", type=int, default=6)
     args = ap.parse_args()
@@ -603,7 +809,8 @@ def main():
     dev = T.get_device()
     try:
         {"transition": run_transition, "transition_v2": run_transition_v2,
-         "pb": run_pb, "apb": run_apb, "triatt_mask": run_triatt_mask}[args.mode](
+         "pb": run_pb, "apb": run_apb, "triatt_mask": run_triatt_mask,
+         "pace_ws": run_pace_ws, "pace_pb": run_pace_pb, "pace_apb": run_pace_apb}[args.mode](
             dev, torch, ttnn, T, boltz2, args)
     finally:
         ttnn.close_device(dev)

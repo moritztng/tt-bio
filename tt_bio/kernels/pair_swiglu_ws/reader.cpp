@@ -133,10 +133,16 @@ void kernel_main() {
         uint32_t wp = a12;
         for (uint32_t p = 0; p < KT * W12; ++p, wp += t12) {
             noc_async_read_page(p, s12, wp);
+#ifdef WS_W_PACE
+            if (((p + 1) & (WS_W_PACE - 1)) == 0) noc_async_read_barrier();
+#endif
         }
         wp = a3;
         for (uint32_t p = 0; p < NH * CT; ++p, wp += t3) {
             noc_async_read_page(p, s3, wp);
+#ifdef WS_W_PACE
+            if (((p + 1) & (WS_W_PACE - 1)) == 0) noc_async_read_barrier();
+#endif
         }
 #ifdef WS_MCAST
         noc_async_read_barrier();
@@ -226,7 +232,9 @@ void kernel_main() {
         const uint32_t r = rows[i];
 #else
     const uint32_t stagger =
-#ifdef WS_STAGGER
+#ifdef WS_STG_MOD
+        (count > 1) ? ((first / count) % count) : 0u;
+#elif defined(WS_STAGGER)
         (count > 1) ? ((first / count) & 1u) : 0u;
 #else
         0u;
@@ -245,6 +253,9 @@ void kernel_main() {
 #ifndef WS_NO_XREAD  // time attribution only (ws_attr.py)
         for (uint32_t k = 0; k < KT; ++k, w += tx) {
             noc_async_read_page(r * KT + k, sx, w);
+#ifdef WS_RD_PACE
+            if (((k + 1) & (WS_RD_PACE - 1)) == 0) noc_async_read_barrier();
+#endif
         }
 #endif
 #ifdef WS_RELU_BW
@@ -261,9 +272,14 @@ void kernel_main() {
 #endif
         cb_reserve_back(cb_res, CT);
         uint32_t wr = get_write_ptr(cb_res);
+#ifndef WS_NO_RES  // time attribution only
         for (uint32_t c = 0; c < CT; ++c, wr += tr) {
             noc_async_read_page(r * CT + c, sr, wr);
+#ifdef WS_RD_PACE
+            if (((c + 1) & (WS_RD_PACE - 1)) == 0) noc_async_read_barrier();
+#endif
         }
+#endif
 #ifdef WS_RESID2
         cb_reserve_back(cb_res2, CT);
         uint32_t wr2 = get_write_ptr(cb_res2);

@@ -35,6 +35,7 @@ ORD = 1
 # DRAM bank wherever St * Ht is a multiple of the bank count, so what spreads the banks is which units run at once;
 # round-robin runs consecutive units side by side. Same units per core, same tiles: bit-identical. A/B knob.
 RR = 0
+R_PACE = 0
 _CACHE: dict = {}
 TILE = 32
 
@@ -64,7 +65,7 @@ def permute_back_pk(x, out, grid, c_off=0):
     rr = 1 if (not RR and WG is None and not is_wormhole() and l1_out) else RR
     # The accessor args differ by buffer type (DRAM / L1) and bank layout, so the memory configs are part of the key.
     key = (B, C, N, H, c_off, tuple(grid), str(x.dtype), str(out.dtype), str(x.memory_config()), str(out.memory_config()), ABL, OUT_TILES,
-           WB, ORD, rr, wg)
+           WB, ORD, rr, wg, R_PACE)
     entry = _CACHE.get(key)
     if entry is None:
         gx, gy = grid
@@ -83,6 +84,7 @@ def permute_back_pk(x, out, grid, c_off=0):
         reader = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
             compile_time_args=[St, ABL, CT, ORD] + acc(x), runtime_args=rd, common_runtime_args=[0],
+            defines=[("PB_R_PACE", str(R_PACE))] if R_PACE else [],
             config=ttnn.ReaderConfigDescriptor())
         writer = ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,

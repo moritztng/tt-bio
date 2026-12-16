@@ -150,7 +150,9 @@ void kernel_main() {
         cb_reserve_back(out_cb, NQ ? nq : NW);
         if constexpr (NQ) cb_reserve_back(tt::CBIndex::c_4, NW - nq);
         if constexpr (!(ABL & 2)) {
-            mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);
+            if constexpr (NFULL > 0) {
+                mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);
+            }
             reconfig_data_format(w_cb, a_cb);
             pack_reconfig_data_format(out_cb);
             for (uint32_t n0 = 0; n0 < NFULL; n0 += SBW) project<SBW>(a_cb, n0, nq, bi);
