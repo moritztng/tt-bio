@@ -993,7 +993,7 @@ void sdpa_tail_v4_step(
     cb_reserve_back(cb_max_B, Sq_chunk_t);
 #if (CORE_ABL & 16)
     tile_regs_acquire();
-    MATH((TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC))));
+    MATH(TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC)));
     tile_regs_commit();
     tile_regs_wait();
     tile_regs_release();
@@ -1010,7 +1010,7 @@ void sdpa_tail_v4_step(
     }
     reduce_block_max_row_uninit(cb_qkt_im);
     // Reset SFPU handoff semaphore BEFORE MAX commits so PACK's post below is strictly after SEMINIT.
-    MATH((TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC))));
+    MATH(TTI_SEMINIT(1, 0, semaphore::t6_sem(semaphore::UNPACK_OPERAND_SYNC)));
     tile_regs_commit();
     tile_regs_wait();
     for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
