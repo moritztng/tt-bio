@@ -24,7 +24,7 @@ def validate_pairs(folds, arm):
     for side, records in sides.items():
         if not records[0]["cif_sha256"] or any(r["cif_sha256"] != records[0]["cif_sha256"] for r in records):
             raise ValueError(f"missing or inconsistent structures on {side}")
-    if not arm.startswith("fg") and sides["off"][0]["cif_sha256"] != sides["on"][0]["cif_sha256"]:
+    if arm != "fg" and not arm.startswith("fg_") and sides["off"][0]["cif_sha256"] != sides["on"][0]["cif_sha256"]:
         raise ValueError("placement changed the structure file")
     gains = [off["fold_s"] - on["fold_s"] for on, off in zip(sides["on"], sides["off"])]
     return dict(arm=arm, median_saved_s=round(statistics.median(gains), 3),
