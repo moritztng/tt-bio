@@ -75,6 +75,9 @@ def main() -> int:
     ap.add_argument("--steps", type=int, default=200)
     ap.add_argument("--fixture", default=str(FIXTURE))
     ap.add_argument("--trace", action="store_true", help="--diffusion_trace (the served default on Blackhole?)")
+    ap.add_argument("--samples-arm", action="store_true",
+                    help="also time ONE fold at S = each B diffusion samples (the shipped multiplicity path): the "
+                         "ceiling of a batched rollout with one shared conditioning, no new code involved")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -153,6 +156,24 @@ def main() -> int:
         print(json.dumps({k: cell[k] for k in ("B", "s_per_fold", "folds_per_hour", "clock_line")}), flush=True)
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         Path(a.out).write_text(json.dumps(out, indent=2) + "\n")
+
+    if a.samples_arm:
+        out["samples_arm"] = []
+        for S in Bs:
+            model.predict_args["diffusion_samples"] = S
+            model.predict_args["max_parallel_samples"] = None
+            run([batches[0]])
+            walls = []
+            with during(period=0.5) as clk:
+                for _ in range(a.repeat):
+                    t0 = time.perf_counter()
+                    run([batches[0]])
+                    walls.append(time.perf_counter() - t0)
+            out["samples_arm"].append(dict(S=S, walls_s=[round(w, 3) for w in walls], clock_line=clk.line(),
+                                           aiclk=clk.summary()))
+            print(json.dumps(out["samples_arm"][-1]), flush=True)
+            Path(a.out).write_text(json.dumps(out, indent=2) + "\n")
+        model.predict_args["diffusion_samples"] = 1
 
     # Leak test: same seed, same width, slot 0 identical whatever slot 1 holds.
     same = run([batches[0], batches[0]])[0]["coords"]
