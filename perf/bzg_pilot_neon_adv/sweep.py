@@ -51,6 +51,7 @@ S.LN = {
     "abl2": {"ABL": 2},
     "abl3": {"ABL": 3},
     "abl12": {"ABL": 12},
+    "lnrows4_abl12": {"LN_ROWS": 4, "ABL": 12},
 }
 
 if __name__ == "__main__":
