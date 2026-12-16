@@ -57,6 +57,10 @@ def main() -> int:
                     help="pre: seed the global RNG before featurisation (main); post: after it (the fix)")
     ap.add_argument("--chip", type=int, required=True, help="UMD index, for the record (TT_VISIBLE_DEVICES selects)")
     ap.add_argument("--inputs", required=True, help="comma-separated names under <data>/inputs")
+    ap.add_argument("--row-draws", action="store_true",
+                    help="each batch row draws its sampler noise from a generator seeded with its own seed "
+                         "(boltz2.RowDraws), so fold (complex, seed) sees the same noise at any width; without "
+                         "it rows 1..N-1 of a batch are re-seeds of their serial fold")
     ap.add_argument("--seeds", default="101-108")
     ap.add_argument("--data", type=Path, default=Path("~/spd-data").expanduser())
     ap.add_argument("--out", type=Path, required=True)
@@ -123,7 +127,7 @@ def main() -> int:
     HEAD = dict(sha=sha, engine=str(Path(tt_bio.__file__).parent), arm=a.arm, fast=False,
                 arm_env={"TT_BIO_LEVERS": lever} if lever else {},
                 host=socket.gethostname(), ncpu=os.cpu_count(), chip=a.chip, samples=1,
-                recycles=cfg0.get("recycling_steps"), model="boltz2", B=B, seed_order=a.seed_order,
+                recycles=cfg0.get("recycling_steps"), model="boltz2", B=B, seed_order=a.seed_order, row_draws=a.row_draws,
                 env={k: v for k, v in os.environ.items() if k.startswith(("TT_BIO_", "TT_METAL_", "TT_VISIBLE"))})
 
     def log(**rec):
@@ -160,8 +164,14 @@ def main() -> int:
             structs.append(input_struct)
         if a.seed_order == "post":
             runtime.seed_everything(group[0])
-        with state._maybe_ref_bf16():
-            preds = [model.predict_step(batches[0])] if len(group) == 1 else model.predict_many(batches)
+        if a.row_draws:
+            from tt_bio.boltz2 import RowDraws
+            model.structure_module.row_draws = RowDraws(group)
+        try:
+            with state._maybe_ref_bf16():
+                preds = [model.predict_step(batches[0])] if len(group) == 1 else model.predict_many(batches)
+        finally:
+            model.structure_module.row_draws = None
         return batches, structs, preds
 
     def fold_wide(name, y, group, width):

@@ -441,6 +441,31 @@ def compute_random_augmentation(multiplicity, s_trans=1.0, device=None, dtype=to
     return R, random_trans
 
 
+class RowDraws:
+    """Per-row RNG for the diffusion sampler: row k draws its noise from its own generator, so a fold sees the
+    same draws whichever batch row it occupies.
+
+    Set it on the sampler (`model.structure_module.row_draws = RowDraws([seed, ...])`) to compare a cross-fold
+    batch against the same folds run one at a time: without it, one `torch.randn([B, ...])` hands row 0 the
+    draw a `torch.randn([1, ...])` would have made and every other row a fresh one, so rows above 0 differ from
+    their B=1 run by a re-seed and the comparison measures noise. Unset (None) in production: the sampler then
+    draws from the global stream exactly as before.
+    """
+
+    def __init__(self, seeds, device=None):
+        self.gens = [torch.Generator(device=device or "cpu").manual_seed(int(s)) for s in seeds]
+
+    def randn(self, shape, device=None, dtype=None):
+        assert shape[0] == len(self.gens), f"row_draws holds {len(self.gens)} rows, the sampler asked for {shape[0]}"
+        return torch.cat([torch.randn((1, *shape[1:]), generator=g, device=device, dtype=dtype) for g in self.gens])
+
+    def augmentation(self, s_trans=1.0, device=None, dtype=torch.float32):
+        """`compute_random_augmentation` row by row, in the same draw order (quaternion, then translation)."""
+        o = self.randn((len(self.gens), 4), device=device, dtype=dtype)
+        o = o / _copysign(torch.sqrt((o * o).sum(1)), o[:, 0])[:, None]
+        return quaternion_to_matrix(o), self.randn((len(self.gens), 1, 3), device=device, dtype=dtype) * s_trans
+
+
 def randomly_rotate(coords, return_second_coords=False, second_coords=None, generator=None):
     R = random_rotations(len(coords), coords.dtype, coords.device, generator=generator)
     if return_second_coords:
@@ -4760,7 +4785,11 @@ class AtomDiffusion(Module):
         _sds = os.environ.get("TT_BIO_SHARED_DRAW_SEED")
         if _sds:
             torch.manual_seed(int(_sds))
-        atom_coords = init_sigma * torch.randn(shape, device=self.device)
+        # Per-row draws when a grading harness asked for them (`RowDraws`), the global stream otherwise.
+        draws = getattr(self, "row_draws", None)
+        noise = ((lambda shp: draws.randn(shp, device=self.device)) if draws is not None
+                 else (lambda shp: torch.randn(shp, device=self.device)))
+        atom_coords = init_sigma * noise(shape)
         # Optional trajectory hook, off by default: dump_fn(step, coords, denoised) sees the
         # sampler's real coordinates (step -1 is the initial noise). It reads, never writes, so
         # the fold is bit-identical with or without it; an exception from it aborts the fold.
@@ -4790,8 +4819,11 @@ class AtomDiffusion(Module):
                 progress_fn("diffusion", step=step_idx, total=_n_steps)
             # Atom-sized host math, cheaper on one thread than fanned out (runtime.serial_host).
             with serial_host():
-                random_R, random_tr = compute_random_augmentation(
-                    rows, device=atom_coords.device, dtype=atom_coords.dtype
+                random_R, random_tr = (
+                    draws.augmentation(device=atom_coords.device, dtype=atom_coords.dtype) if draws is not None
+                    else compute_random_augmentation(
+                        rows, device=atom_coords.device, dtype=atom_coords.dtype
+                    )
                 )
                 atom_coords = atom_coords - atom_coords.mean(dim=-2, keepdims=True)
                 atom_coords = (
@@ -4816,7 +4848,7 @@ class AtomDiffusion(Module):
             t_hat = sigma_tm * (1 + gamma)
             steering_t = 1.0 - (step_idx / num_sampling_steps)
             noise_var = self.noise_scale**2 * (t_hat**2 - sigma_tm**2)
-            eps = sqrt(noise_var) * torch.randn(shape, device=self.device)
+            eps = sqrt(noise_var) * noise(shape)
             atom_coords_noisy = atom_coords + eps
 
             with torch.no_grad():
