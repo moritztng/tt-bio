@@ -73,6 +73,20 @@ def head_pitch(MT) -> int:
 BIAS_HEADS = {"wormhole": False, "blackhole": True}
 #: bench-only stage skips (kernels/triatt_ln/compute.cpp ABL; perf/spd_m_protenix/tl_attr.py), 0 in production
 ABL = 0
+#: reader NOC pacing: in-flight tile reads per noc_async_read_barrier (0 = whole burst, as shipped)
+R_PACE = 0
+#: weight-load NOC pacing: tiles per noc_async_read_barrier (0 = whole weight burst)
+W_PACE = 0
+#: TR local-L1 shuffle pacing: reads per noc_async_read_barrier (0 = whole 1024-read burst)
+TR_SHUF_PACE = 0
+#: rotate weight/x channel read order across cores to break DRAM bank lockstep (0 = off, 1 = on)
+R_ROT = 0
+#: writer NOC pacing: writes per noc_async_writes_flushed inside a row (0 = once per row)
+WR_PACE = 0
+#: gather HM bias rows via local L1 CPU load/store instead of local NOC read + barrier (0 = NOC, 1 = CPU)
+BG_CPU = 0
+#: skip redundant per-block pack_reconfig and end-of-row transpose_bias mm_init in compute.cpp (0 = off, 1 = on)
+OPT_CMP = 0
 #: rotate each core's plain-read rows by its row-split index, so the cores of a group do not all start on the same
 #: row residue and hit the same few DRAM banks in lockstep (head-major pages of one row tile are MT apart). Order
 #: only: every row is read, computed and written exactly as before. OpenDDE WH normal fold, same chip, CIFs identical,
@@ -82,6 +96,17 @@ STAGGER = True
 LN_BLK = 1
 #: row tiles of output the compute-to-writer CBs (c_2, c_4) hold; deeper decouples compute from the writer's bursts
 OUT_ROWS = 2
+#: rows a core's range is cut at under TR and HM: 16 whole units, 2 the finest (a core whose range starts or ends inside
+#: a unit reads and writes only its rows of the unit's half tiles, in 64 B pieces). 0 picks by `FINE_SPLIT`.
+SPLIT = 0
+#: parts where `unit_split` cuts every 2 rows once whole units leave the busiest core 1.2x the mean or more. Blackhole,
+#: Boltz-2 triatt_ln on 120 cores, ms/call start / end, torch.equal with outputs poisoned first (perf/bzg_pilot_neon_adv,
+#: .33, 1306-1350 MHz): 256 tokens 0.347 / 0.346 -> 0.257 / 0.256 (busiest 32 -> 18 rows), 320 0.362 / 0.361 -> 0.344 /
+#: 0.344 (32 -> 28), 448 0.746 / 0.748 -> 0.641 / 0.647 (64 -> 54). 384 (48 -> 40) is the one size it costs: 0.479 /
+#: 0.481 -> 0.487 / 0.485 over 10 interleaved passes, ~3 ms a fold; skew alone does not separate it from 320 and 448.
+#: 512 (80 rows against a 68.3 mean) stays whole: cut every 2 it reads 0.820 -> 0.884, every 8 0.832, so the call is
+#: bound by its bytes there, not its tail.
+FINE_SPLIT = {"wormhole": False, "blackhole": True}
 #: with two column groups (plain read), the two cores of a pair each read and norm every other row and copy the
 #: partner's normed tiles for the rest over the NOC (reader.cpp), so no row is read or normed twice. Same
 #: tiles into the same projection, so bit-identical. Only with bfp8 q|k|v (`_share`), i.e. OpenDDE WH fast today.
@@ -145,6 +170,17 @@ def split_rows(m, ncores):
         out.append((r0, n))
         r0 += n
     return out
+
+
+def unit_split(m, ncores, fine=False):
+    """`split_rows` for m rows that run in 16-row units (TR, HM): [(first row, rows)] per core, cut every SPLIT rows, or
+    with SPLIT 0 every 2 where `fine`, every core gets a whole unit and whole units leave the busiest core 1.2x the mean
+    or more, else 16. With fewer units than cores each core already holds at most one, and cutting them only adds
+    partial-unit reads: 224 tokens (98 units) read 0.313 ms whole against 0.352 cut on the ending call."""
+    assert SPLIT in (0, 2, 4, 8, 16), f"triatt_ln.SPLIT {SPLIT}: 0 or a 2-row multiple that divides 16 (64 B pieces)"
+    units = m // 16
+    cut = SPLIT or (2 if fine and units >= ncores and 5 * 16 * -(-units // ncores) * ncores >= 6 * m else 16)
+    return [(cut * a, cut * n) for a, n in split_rows(m // cut, ncores)]
 
 
 def out_page(r, h, H, MT):
@@ -239,10 +275,12 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     gx, gy = grid
     core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gx - 1, gy - 1))])
     rd, wr, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-    # TR and HM split 16-row units (2 per row-tile pair (bt, jt)), the rest splits row tiles. Core c is in
-    # column group c % g, and every group splits the same rows.
+    # TR and HM walk rows in 16-row units (2 per row-tile pair (bt, jt)) and split them every SPLIT rows, the rest
+    # splits row tiles. Core c is in column group c % g, and every group splits the same rows.
     units = tr or hm
-    split = split_rows(m // 16 if units else m, gx * gy // g) + [(0, 0)] * (g - 1)   # the idle remainder
+    from .tenstorrent import is_wormhole
+    fine = FINE_SPLIT["wormhole" if is_wormhole() else "blackhole"]
+    split = (unit_split(m, gx * gy // g, fine) if units else split_rows(m, gx * gy // g)) + [(0, 0)] * (g - 1)   # idle
     nq = max(q for _, q, _ in cols) if cols else 0
     lns = _share(g, tr, H, bool(nq))
     phys = lambda c: x.device().worker_core_from_logical_core(ttnn.CoreCoord(c % gx, c // gx))  # noqa: E731
@@ -250,16 +288,15 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     for c in range(gx * gy):
         r0, n = split[c // g]
         cx, cy = c % gx, c // gx
-        rows = 16 * n if units else n
         n0, q, end = cols[c % g] if cols else ((c % g) * nw, 0, nwf)
         s = (c // g) % n if STAGGER and not units and n else 0
         bi = 4 * H - n0 if hm and 0 <= 4 * H - n0 < nw else 0xFFFF   # the bias tile's place in this group, if any
         own = 2 + c % g if lns else 0
         part = [phys(c - c % g + j) for j in range(g) if j != c % g] if lns and n else []   # partners, group order
-        rd[cx][cy] = [r0, n if tr else rows, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
-            + [0, 0] * (g - 1 - len(part))   # TR reads units, plain rows
-        wr[cx][cy] = [r0, rows, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
-        cp[cx][cy] = [rows, q, c % g, bi]
+        rd[cx][cy] = [r0, n, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
+            + [0, 0] * (g - 1 - len(part))
+        wr[cx][cy] = [r0, n, int(bool(tr)), MT, n0, q, end, s, hm if bi != 0xFFFF else 0]
+        cp[cx][cy] = [n, q, c % g, bi]
     inv = struct.unpack("<I", struct.pack("<f", 1.0 / int(x.shape[-1])))[0] >> 16
     eps_bits = struct.unpack("<I", struct.pack("<f", float(eps)))[0]
     acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
@@ -267,17 +304,28 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     reader = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "reader.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[kt, nw, RB, (inv << 16) | inv, eps_bits, nwf] + acc(x) + acc(w) + acc(ln_w) + acc(ln_b),
-        defines=([("ABL_R", "1")] if ABL & 8 else []) + [("HM", "1")] * bool(hm),
+        defines=([("ABL_R", "1")] if ABL & 8 else [])
+        + ([("ABL_RW", "1")] if ABL & 16 else [])
+        + ([("R_PACE", str(R_PACE))] if R_PACE else [])
+        + ([("W_PACE", str(W_PACE))] if W_PACE else [])
+        + ([("TR_SHUF_PACE", str(TR_SHUF_PACE))] if TR_SHUF_PACE else [])
+        + ([("R_ROT", str(R_ROT))] if R_ROT else [])
+        + [("HM", "1")] * bool(hm),
         runtime_args=rd, common_runtime_args=[0] * 4, config=ttnn.ReaderConfigDescriptor())
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[H, MT, nw, nwf] + sum((acc(o) for o in outs), []),
-        defines=([("ABL_W", "1")] if ABL & 4 else []) + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm),
+        defines=([("ABL_W", "1")] if ABL & 4 else [])
+        + ([("WR_PACE", str(WR_PACE))] if WR_PACE else [])
+        + ([("BG_CPU", str(BG_CPU))] if BG_CPU else [])
+        + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm),
         runtime_args=wr, common_runtime_args=[0] * len(outs), config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
+        compile_time_args=[kt, nw, 0, ABL & 3], runtime_args=cp,
+        defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm)
+        + ([("OPT_CMP", str(OPT_CMP))] if OPT_CMP else []),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, 2 * kt), _cb(2, core_grid, c2, outs[0].dtype),
@@ -377,8 +425,8 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     key = (x.device().id(), str(x.memory_config().buffer_type),
            tuple(str(o.memory_config().buffer_type) for o in outs),
            tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
-           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
-           _hp(outs, H, MT), hm)
+           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, SPLIT, tuple(FINE_SPLIT.values()), RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
+           _hp(outs, H, MT), hm, R_PACE, W_PACE, TR_SHUF_PACE, R_ROT, WR_PACE, BG_CPU, OPT_CMP)
     entry = _CACHE.get(key)
     if entry is None:
         entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols, hm)
