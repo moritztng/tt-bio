@@ -400,7 +400,7 @@ def run_bmm_l1(dev, torch, ttnn, T, boltz2, args):
             BR.FORCE_BUDGET = bud
             BR.FORCE_ABL = abl
 
-    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL) | {"trimul_t1_fgmask"}):
         cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
         mods = [T.TriangleMultiplication(e, weights, cfg) for e in (False, True)]
