@@ -49,15 +49,14 @@
 #if defined(ARCH_BLACKHOLE) && defined(PERSISTENT_MASK) && defined(QK_MASK_PRELOAD) && defined(QK_SEED_SRCB) && \
     defined(TRIATT_STREAMING) && (TAIL_STREAMING > 0)
 // Bit-exact overlapped pack-thread EXP + L1-acc row sum into reduce_cb[q_subblock] (with ZERO_RELU).
-template <uint32_t scale_fp32, bool blocked_pack, bool pipe4>
+template <uint32_t scale_fp32, uint32_t sbw, bool blocked_pack, bool pipe4>
 inline void sub_exp_tail_fast_l1acc(
     uint32_t inout_cb,
     uint32_t max_cb,
     uint32_t reduce_cb,
     uint32_t cols_in_row,
     uint32_t q_subblock,
-    uint32_t global_col_base,
-    uint32_t sbw) {
+    uint32_t global_col_base) {
     sub_bcast_cols_init_short_custom(inout_cb, max_cb, sbw);
     cb_wait_front(max_cb, q_subblock + 1);
 
@@ -201,8 +200,8 @@ void sdpa_tail_streaming(
                     sub_exp_block_bcast_cols_fast<scale_fp32, true /*blocked_pack*/, pipe4>(
                         cb_qkt_im, cb_max_B, Sk_chunk_t, q - 1, kt * sbw, sbw);
                 } else {
-                    sub_exp_tail_fast_l1acc<scale_fp32, true /*blocked_pack*/, pipe4>(
-                        cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, q - 1, kt * sbw, sbw);
+                    sub_exp_tail_fast_l1acc<scale_fp32, sbw, true /*blocked_pack*/, pipe4>(
+                        cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, q - 1, kt * sbw);
                 }
                 if constexpr (!uniform_dataformat) {
                     reconfig_data_format(cb_kt_in, cb_q_in);
@@ -293,8 +292,8 @@ void sdpa_tail_streaming(
             sub_exp_block_bcast_cols_fast<scale_fp32, false /*blocked_pack*/, pipe4>(
                 cb_qkt_im, cb_max_B, Sk_chunk_t, Sq_chunk_t - 1, kt * sbw, sbw);
         } else {
-            sub_exp_tail_fast_l1acc<scale_fp32, false /*blocked_pack*/, pipe4>(
-                cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, Sq_chunk_t - 1, kt * sbw, sbw);
+            sub_exp_tail_fast_l1acc<scale_fp32, sbw, false /*blocked_pack*/, pipe4>(
+                cb_qkt_im, cb_max_B, cb_sum_B, Sk_chunk_t, Sq_chunk_t - 1, kt * sbw);
         }
 
         if (kt == 0) {
