@@ -138,6 +138,34 @@ CONFIGS = {
     "st3_no_rsum":      ({"TAIL_STREAMING": 3, "CORE_ABL": 3 | 128, "TAIL_ABL": DF_SKIP}, False),
     "st3_no_gate":      ({"TAIL_STREAMING": 3, "CORE_ABL": 3 | 256, "TAIL_ABL": DF_SKIP}, False),
     "st3_no_wo":        ({"TAIL_STREAMING": 3, "CORE_ABL": 3, "TAIL_ABL": 1 | DF_SKIP}, False),
+
+    # --- Stage 5: v4 (MATH/PACK split SUBEXP + MAX||GATE0 + PV||GATE1) + NOC read pacing ---
+    "v4_m4":            ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4}, True),
+    "v4_m3":            ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 3, "QK_SEED_SRCB": 4}, True),
+    "v4_m5":            ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 5, "QK_SEED_SRCB": 4}, True),
+    "v4_m4_s3":         ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 3}, True),
+    "v4_m4_zt3":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True}, True),
+    "v4_m4_zt2":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 2, "ZIN_PREFETCH": True}, True),
+    "v4_m4_zt4":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True}, True),
+    "v4_m3_zt3":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 3, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True}, True),
+    "v4_m5_zt3":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 5, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True}, True),
+    "v4_m4_zt3_rp4":    ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 4}, True),
+    "v4_m4_zt3_rp8":    ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 8}, True),
+    "v4_m4_zt3_nozin":  ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": False}, True),
+    "v4_cmp_m4":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "v4_cmp_m3":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 3, "QK_SEED_SRCB": 4, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "v4_cmp_m5":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 5, "QK_SEED_SRCB": 4, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "v4_no_qk":         ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "CORE_ABL": 3 | 8, "TAIL_ABL": DF_SKIP}, False),
+    "v4_no_max":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "CORE_ABL": 3 | 16, "TAIL_ABL": DF_SKIP}, False),
+    "v4_no_subexp":     ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "CORE_ABL": 3 | 32, "TAIL_ABL": DF_SKIP}, False),
+    "v4_no_pv":         ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "CORE_ABL": 3 | 64, "TAIL_ABL": DF_SKIP}, False),
+    "v4_no_rsum":       ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "CORE_ABL": 3 | 128, "TAIL_ABL": DF_SKIP}, False),
+    "v4_no_gate":       ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "CORE_ABL": 3 | 256, "TAIL_ABL": DF_SKIP}, False),
+    "v4_no_wo":         ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "CORE_ABL": 3, "TAIL_ABL": 1 | DF_SKIP}, False),
+    "zt3_df_rp4":       ({"ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 4, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "zt3_df_rp8":       ({"ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 8, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "df_only_rdr_rp4":  ({"READ_PACE": 4, "CORE_ABL": 4, "TAIL_ABL": 1 | DF_SKIP}, False),
+    "df_only_rdr_rp8":  ({"READ_PACE": 8, "CORE_ABL": 4, "TAIL_ABL": 1 | DF_SKIP}, False),
 }
 
 
@@ -281,8 +309,8 @@ def main() -> int:
         for k in ("TAIL_ABL", "CORE_ABL", "ZT_R_OVERRIDE", "K_BUF_OVERRIDE",
                   "Q_CHUNK_OVERRIDE", "GATE_PACK_THREAD_EN", "QK_SEED_SRCB",
                   "SUBEXP_SPLIT", "QK_TILEWISE_MAX", "ALIGN1_PLAIN",
-                  "TAIL_STREAMING", "TAIL_PIPE4", "TAIL_RSUM_MODE",
-                  "ZT_NCRISC_TILES", "ZIN_PREFETCH")
+                  "TAIL_STREAMING", "TAIL_PIPE4", "TAIL_RSUM_MODE", "SUBEXP_MATH_TILES",
+                  "ZT_NCRISC_TILES", "ZIN_PREFETCH", "READ_PACE")
     }
 
     def apply_cfg(ov):

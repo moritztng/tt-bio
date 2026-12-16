@@ -22,6 +22,12 @@
 #ifndef ZIN_PREFETCH
 #define ZIN_PREFETCH 0
 #endif
+#ifndef DEFERRED_GATE
+#define DEFERRED_GATE 0
+#endif
+#ifndef READ_PACE
+#define READ_PACE 0
+#endif
 
 void kernel_main() {
     constexpr uint32_t B = get_compile_time_arg_val(0);
@@ -149,9 +155,16 @@ void kernel_main() {
 #if !(TAIL_ABL & 256)
         uint32_t gp = get_write_ptr(cb_gate_in);
         const uint32_t g_base = (nb * NQH + nq) * g_stride_t + q0;
+        uint32_t pace_cnt = 0;
         for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
             const uint32_t gm = m < valid_q_tiles ? m : 0;
             noc_async_read_page(g_base + gm, g_acc, gp);
+            if constexpr (READ_PACE > 0) {
+                if (++pace_cnt == READ_PACE) {
+                    noc_async_read_barrier();
+                    pace_cnt = 0;
+                }
+            }
         }
         noc_async_read_barrier();
 #else
@@ -291,8 +304,13 @@ void kernel_main() {
         }
     };
 
-    // Startup prefetch: g(0) fills single-buffered cb_gate_in.
+    // Startup prefetch: g(0) (and g(1) under DEFERRED_GATE) fills cb_gate_in.
     read_g(local_batch_start);
+#if DEFERRED_GATE
+    if (local_batch_start + 1 < local_batch_end) {
+        read_g(local_batch_start + 1);
+    }
+#endif
 
     const uint32_t num_rows = local_batch_end - local_batch_start;
     for (uint32_t i = 0; i < num_rows; ++i) {
@@ -312,25 +330,44 @@ void kernel_main() {
         {
             uint32_t zp = get_write_ptr(cb_z_in);
             const uint32_t z_row = (nb * St + q0) * NQH + nq;
+            uint32_t pace_cnt = 0;
             for (uint32_t m = 0; m < Sq_chunk_t; ++m, zp += tb) {
                 const uint32_t zm = m < valid_q_tiles ? m : 0;
                 noc_async_read_page(z_row + zm * NQH, zin_acc, zp);
+                if constexpr (READ_PACE > 0) {
+                    if (++pace_cnt == READ_PACE && m + 1 < Sq_chunk_t) {
+                        noc_async_read_barrier();
+                        pace_cnt = 0;
+                    }
+                }
             }
         }
 #endif
 #endif
         cb_wait_front(cb_out, Sq_chunk_t);
-        const bool need_g = (nb + 1 < local_batch_end);
+#if DEFERRED_GATE
+        const uint32_t next_g_nb = nb + 2;
+#else
+        const uint32_t next_g_nb = nb + 1;
+#endif
+        const bool need_g = (next_g_nb < local_batch_end);
 #if ZIN_PREFETCH && !(TAIL_ABL & 4)
-        // Compute already popped cb_gate_in(nb) before pushing cb_out(nb): prefetch g(nb + 1) during AG(nb).
+        // Compute already popped cb_gate_in(nb) before pushing cb_out(nb): prefetch g(next_g_nb) during AG(nb).
         if (need_g) {
             cb_reserve_back(cb_gate_in, Sq_chunk_t);
 #if !(TAIL_ABL & 256)
             uint32_t gp = get_write_ptr(cb_gate_in);
-            const uint32_t g_base = ((nb + 1) * NQH + nq) * g_stride_t + q0;
+            const uint32_t g_base = (next_g_nb * NQH + nq) * g_stride_t + q0;
+            uint32_t pace_cnt = 0;
             for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
                 const uint32_t gm = m < valid_q_tiles ? m : 0;
                 noc_async_read_page(g_base + gm, g_acc, gp);
+                if constexpr (READ_PACE > 0) {
+                    if (++pace_cnt == READ_PACE && m + 1 < Sq_chunk_t) {
+                        noc_async_read_barrier();
+                        pace_cnt = 0;
+                    }
+                }
             }
 #endif
         }
@@ -400,17 +437,24 @@ void kernel_main() {
         noc_async_write_barrier();
 #endif
 
-        // Single-barrier read of g(nb + 1) and z_in(nb) into already-reserved cb_z_in (when not prefetched).
+        // Single-barrier read of g(next_g_nb) and z_in(nb) into already-reserved cb_z_in (when not prefetched).
 #if !ZIN_PREFETCH
 #if !(TAIL_ABL & 4)
         if (need_g) {
             cb_reserve_back(cb_gate_in, Sq_chunk_t);
 #if !(TAIL_ABL & 256)
             uint32_t gp = get_write_ptr(cb_gate_in);
-            const uint32_t g_base = ((nb + 1) * NQH + nq) * g_stride_t + q0;
+            const uint32_t g_base = (next_g_nb * NQH + nq) * g_stride_t + q0;
+            uint32_t pace_cnt = 0;
             for (uint32_t m = 0; m < Sq_chunk_t; ++m, gp += g_tb) {
                 const uint32_t gm = m < valid_q_tiles ? m : 0;
                 noc_async_read_page(g_base + gm, g_acc, gp);
+                if constexpr (READ_PACE > 0) {
+                    if (++pace_cnt == READ_PACE) {
+                        noc_async_read_barrier();
+                        pace_cnt = 0;
+                    }
+                }
             }
 #endif
         }
@@ -418,9 +462,16 @@ void kernel_main() {
 #if !(TAIL_ABL & 8)
         uint32_t zp = get_write_ptr(cb_z_in);
         const uint32_t z_row = (nb * St + q0) * NQH + nq;
+        uint32_t z_pace_cnt = 0;
         for (uint32_t m = 0; m < Sq_chunk_t; ++m, zp += tb) {
             const uint32_t zm = m < valid_q_tiles ? m : 0;
             noc_async_read_page(z_row + zm * NQH, zin_acc, zp);
+            if constexpr (READ_PACE > 0) {
+                if (++z_pace_cnt == READ_PACE) {
+                    noc_async_read_barrier();
+                    z_pace_cnt = 0;
+                }
+            }
         }
 #endif
 #endif
