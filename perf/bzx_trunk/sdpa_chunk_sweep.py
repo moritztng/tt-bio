@@ -5,8 +5,8 @@ The fold picks its pair from a ladder (`_tri_att_q_chunks` / `_tri_att_k_chunks`
 and takes the first rung that RUNS. That makes "the ladder is optimal" an assumption, not a
 measurement: no harness has timed the rungs it skips at this exact shape. This does.
 
-arm 0 is whatever the real ladder serves, found by calling the production entry point and reading
-`SDPA_CHUNK_PICKS`. Every other arm is a forced (q_chunk, k_chunk). Arms interleave per rep so
+Arm 0 records the pick under Boltz-2 Blackhole normal plus any TT_BIO_LEVERS edits.
+Every other arm is a forced (q_chunk, k_chunk). Arms interleave per rep so
 host or clock drift hits them all, and each arm's output is compared to arm 0's on host, since
 k_chunk sets the online-softmax reduction order and a faster rung that moves numerics is a graded
 lever, not a free one.
@@ -17,8 +17,13 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
+from tt_bio.main import ensure_p300_mesh_descriptor
+
+ensure_p300_mesh_descriptor()
+
 import torch
 import ttnn
+from tt_bio.boltz2 import BH_LEVERS_NORMAL
 from tt_bio import tenstorrent as T
 from tt_bio import triatt_sdpa as TS
 from perf import clocksample as CS
@@ -33,10 +38,19 @@ def main():
     ap.add_argument("--warm", type=int, default=2)
     ap.add_argument("--out", default="perf/bzx_trunk/out/sdpa_chunk_sweep.json")
     a = ap.parse_args()
+    # A bare kernel call misses the model's triatt_k1 and prices an already shipped win.
+    active = T.model_levers(normal=BH_LEVERS_NORMAL)
+    with T.lever_scope(active):
+        sweep(a, active)
+
+
+def sweep(a, active):
     S, H, D = a.n, a.heads, a.head_dim
     scale = D ** -0.5
 
     dev = T.get_device()
+    if T.is_wormhole():
+        raise ValueError("This sweep uses the Blackhole Boltz-2 defaults")
     torch.manual_seed(0)
     f = lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev,
                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)
@@ -127,7 +141,7 @@ def main():
     res = {"n": S, "heads": H, "head_dim": D, "reps": a.reps, "warm": a.warm,
            "host": os.uname().nodename, "card": os.environ.get("TT_VISIBLE_DEVICES"),
            "grid": list(T.COMPUTE_GRID_MAIN), "ttnn": im.version("ttnn"),
-           "levers": os.environ.get("TT_BIO_LEVERS", ""),
+           "levers": os.environ.get("TT_BIO_LEVERS", ""), "active_levers": sorted(active),
            "served": {"q_chunk": sq, "k_chunk": sk, "route": sroute, "median_ms": base},
            "ladder": ladder, "declined": declined, "arms": arms,
            "all_ms": times, "loadavg": os.getloadavg(),
