@@ -24,7 +24,7 @@ from tt_bio.main import ensure_p300_mesh_descriptor
 ensure_p300_mesh_descriptor()
 import torch, ttnn
 import clocksample
-from tt_bio import tenstorrent as T, trimul_tail as TT, boltz2, reference as R
+from tt_bio import tenstorrent as T, trimul_tail as TT, boltz2
 
 dev = T.get_device()
 BASE = frozenset(boltz2.BH_LEVERS_NORMAL | {"trimul_t1", "ws_l1dest"})
@@ -38,6 +38,18 @@ sd = {"norm_in.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_in.bias": 0
       "norm_out.weight": 1 + 0.1 * torch.randn(C, generator=g), "norm_out.bias": 0.1 * torch.randn(C, generator=g),
       "g_in.weight": r(2 * C, C), "p_in.weight": r(2 * C, C), "g_out.weight": r(C, C), "p_out.weight": r(C, C)}
 sd = {k: v.to(torch.bfloat16).float() for k, v in sd.items()}
+
+
+def ref_f64(z, mask, incoming):
+    """Boltz-2 TriangleMultiplication{Outgoing,Incoming} update in float64 (reference.py casts a, b to float32)."""
+    W = {k: v.double() for k, v in sd.items()}
+    ln = lambda x, p: torch.nn.functional.layer_norm(x, (C,), W[p + ".weight"], W[p + ".bias"], 1e-5)  # noqa: E731
+    x = ln(z, "norm_in")
+    x_in = x
+    x = (x @ W["p_in.weight"].T) * torch.sigmoid(x @ W["g_in.weight"].T) * mask.unsqueeze(-1)
+    a, b = x.chunk(2, dim=-1)
+    x = torch.einsum("bkid,bkjd->bijd" if incoming else "bikd,bjkd->bijd", a, b)
+    return (ln(x, "norm_out") @ W["p_out.weight"].T) * torch.sigmoid(x_in @ W["g_out.weight"].T)
 
 
 def emit(rec):
@@ -72,11 +84,7 @@ for n in [int(v) for v in A.ns.split(",") if v]:
     for var in A.variants.split(","):
         rec = {"n": n, "variant": var}
         try:
-            ref_mod = (R.TriangleMultiplicationIncoming if var == "end" else R.TriangleMultiplicationOutgoing)(C)
-            ref_mod.load_state_dict({k: v.clone() for k, v in sd.items()})
-            ref_mod = ref_mod.double()
-            with torch.no_grad():
-                ref = ref_mod(z0.double(), mt.double())
+            ref = ref_f64(z0.double(), mt.double(), var == "end")
             mod = T.TriangleMultiplication(var == "end", sd, kcfg)
             zs, served, acc = {}, {}, {}
             for name, lv in ARMS:   # compile + first call, checked against float64

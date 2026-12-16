@@ -18,7 +18,10 @@ from pathlib import Path
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # perf/ for clocksample
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # this worktree's tt_bio, not the shared checkout
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # perf/ for clocksample
+from tt_bio.main import ensure_p300_mesh_descriptor
+ensure_p300_mesh_descriptor()
 import clocksample
 
 torch.set_grad_enabled(False)

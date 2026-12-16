@@ -111,21 +111,25 @@ def sample_aiclk(stop, out, *, period=2.0, load=None, power=None, stamps=None):
     ``stamps``, if given, collects the wall time of each AICLK sample beside it, per device index.
     """
     while not stop.is_set():
-        if load is not None:
-            load.append(os.getloadavg()[0] / (os.cpu_count() or 1))
-        try:
-            now = time.time()
-            for i, (clk, w) in enumerate(_sysfs_reading() or _tt_smi_reading()):
-                clk = None if clk is None else aiclk_reading(int(clk))
-                if clk is not None:
-                    out.setdefault(i, []).append(clk)
-                    if stamps is not None:
-                        stamps.setdefault(i, []).append(now)
-                if power is not None and w is not None:
-                    power.setdefault(i, []).append(w)
-        except Exception:
-            pass
+        _sample_once(out, load, power, stamps)
         time.sleep(period)
+
+
+def _sample_once(out, load=None, power=None, stamps=None):
+    if load is not None:
+        load.append(os.getloadavg()[0] / (os.cpu_count() or 1))
+    try:
+        now = time.time()
+        for i, (clk, w) in enumerate(_sysfs_reading() or _tt_smi_reading()):
+            clk = None if clk is None else aiclk_reading(int(clk))
+            if clk is not None:
+                out.setdefault(i, []).append(clk)
+                if stamps is not None:
+                    stamps.setdefault(i, []).append(now)
+            if power is not None and w is not None:
+                power.setdefault(i, []).append(w)
+    except Exception:
+        pass
 
 
 class during:
@@ -144,6 +148,9 @@ class during:
         self._period = period
 
     def __enter__(self):
+        # The thread alone can come back empty: a sub-second region whose main thread sits in a C call holding
+        # the GIL (ttnn.synchronize_device) never lets it run before __exit__ stops it. Bracket it synchronously.
+        self._once()
         self._t = threading.Thread(target=sample_aiclk,
                                    args=(self._stop, self.clocks),
                                    kwargs={"period": self._period, "load": self.load, "power": self.power,
@@ -155,7 +162,11 @@ class during:
     def __exit__(self, *exc):
         self._stop.set()
         self._t.join(timeout=30)
+        self._once()
         return False
+
+    def _once(self):
+        _sample_once(self.clocks, self.load, self.power, self.stamps)
 
     def summary(self, windows=None):
         """Per device index; ``windows`` {index: (t0, t1)} keeps only that device's samples taken inside its window
