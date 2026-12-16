@@ -152,8 +152,9 @@ def out_page(r, h, H, MT):
     return ((r // MT) * H + h) * MT + r % MT
 
 
-def _lnblk():
-    return [("LN_BLK", str(LN_BLK)), ("LN_PACK_BLK", "1")] if LN_BLK != 1 else []
+def _lnblk(hm=0):
+    blk = 4 if (LN_BLK == 1 and hm > 0) else LN_BLK
+    return [("LN_BLK", str(blk)), ("LN_PACK_BLK", "1")] if blk != 1 else []
 
 
 def _cb(idx, core_grid, tiles, dtype=ttnn.bfloat16):
@@ -277,7 +278,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "compute.cpp"), source_type=src, core_ranges=core_grid,
-        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk() + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
+        compile_time_args=[kt, nw, 0, ABL], runtime_args=cp, defines=_nq(nq) + _lnblk(hm) + [("LNS", str(g))] * lns + [("HM", "1")] * bool(hm),   # RNE off: pack truncates, as T1 ships
         config=ttnn.ComputeConfigDescriptor(math_fidelity=fid, math_approx_mode=approx,
                                             fp32_dest_acc_en=True, dst_full_sync_en=full))
     cbs = [_cb(0, core_grid, kt * nw), _cb(1, core_grid, 2 * kt), _cb(2, core_grid, c2, outs[0].dtype),
