@@ -10,8 +10,11 @@ Arms are switched inside the process between folds, interleaved round by round:
   fill   core + a nice-19 spinner on the main thread's CPU. It only runs while the main thread sleeps,
          so the core never drops into a C-state or a lower P-state between device waits. Diagnostic
          for C-state / frequency-ramp cost; not a recipe.
-  hog    core + a nice-0 spinner on the SMT sibling. Slows the main thread by a measurable factor
-         (its CPU time grows); d(wall)/d(main CPU) is how much of the fold the host sets.
+  hog    core + a nice-0 spinner on the SMT sibling (confounded: the other threads then queue on the
+         main thread's CPU; use solo/solohog for the slope).
+  solo   main thread alone on one CPU, every other thread on the rest of the CCD (off its core)
+  solohog  solo + a nice-0 spinner on the main thread's SMT sibling: only the main thread slows, by a
+         measurable factor (its CPU time grows); d(wall)/d(main CPU) is how much of the fold the host sets.
 
 Per fold: wall, main-thread CPU, process CPU, main-thread voluntary/involuntary switches and
 migrations, AICLK sampled during the fold, the CPU clock of the core the main thread ran on (sampled
@@ -150,6 +153,10 @@ def main() -> int:
             pin_all(all_cpus); torch.set_num_threads(t_default)
         elif arm == "ccd":
             pin_all(ccd_cpus(a.core)); torch.set_num_threads(2)
+        elif arm in ("solo", "solohog"):            # main thread alone on its core, the rest elsewhere on the CCD
+            pin_all(ccd_cpus(a.core) - siblings(a.core), main_cpu=a.core); torch.set_num_threads(2)
+            if arm == "solohog":
+                side.append(spinner(a.core + NCORE, 0))
         else:                                       # core, fill, hog
             pin_all(siblings(a.core), main_cpu=a.core if arm == "hog" else None); torch.set_num_threads(2)
             if arm == "fill":
@@ -178,6 +185,10 @@ def main() -> int:
                "aiclk": {k: cs.get(k) for k in ("median", "min", "max", "n")},
                "loadavg": open("/proc/loadavg").read().split()[:3],
                "cif": [hashlib.sha256(p.read_bytes()).hexdigest()[:16] for p in sorted(struct_dir.glob("*.cif"))]}
+        for p in sorted(struct_dir.glob("*.cif")):      # keep one CIF per digest, for the Angstrom check
+            keep = a.out.parent / f"{a.out.stem}.{hashlib.sha256(p.read_bytes()).hexdigest()[:16]}.cif"
+            if not keep.exists():
+                keep.write_bytes(p.read_bytes())
         out["folds"].append(rec); flush()
         print(f"[{arm}] wall {wall:.3f} cpu {cpu:.3f} pcpu {pcpu:.2f} vol {rec['vol_sw']} invol {rec['invol_sw']} "
               f"mig {rec['migrations']} host {rec['host_mhz']['median']} aiclk {cs.get('median')}/{cs.get('min')} "
