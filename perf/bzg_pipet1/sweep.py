@@ -18,6 +18,7 @@ ap.add_argument("--reps", type=int, default=10)
 ap.add_argument("--only", default="")
 ap.add_argument("--no-abl", action="store_true")
 ap.add_argument("--out", default="")
+ap.add_argument("--timing-lock", default="", help="flock this file around the timed rounds only (builds run outside it)")
 A = ap.parse_args()
 
 from tt_bio.main import ensure_p300_mesh_descriptor
@@ -134,6 +135,14 @@ base_dig = res["base"]["digest"]
 for k in alive:
     res[k]["equal"] = res[k]["digest"] == base_dig
     res[k]["ms"] = []
+if A.timing_lock:
+    import fcntl, os
+    lk = open(A.timing_lock, "a")
+    tw = time.time()
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    print(f"timing lock after {time.time() - tw:.0f}s, loadavg {os.getloadavg()}", flush=True)
+for k in alive:   # re-warm after the wait
+    once(*CFG[k], 2)
 clk = clocksample.during(period=0.5).__enter__()
 t0 = time.time()
 for r in range(A.rounds):
@@ -146,7 +155,8 @@ clk.__exit__(None, None, None)
 for k in alive:
     v = res[k]["ms"]
     res[k]["med"], res[k]["min"] = round(statistics.median(v), 4), min(v)
-out = {"info": info, "aiclk": clk.summary(), "res": res}
+import os
+out = {"info": info, "aiclk": clk.summary(), "loadavg_end": os.getloadavg(), "res": res}
 b = res["base"]["med"]
 for k in alive:
     print(f"{k:14s} med {res[k]['med']:.4f} min {res[k]['min']:.4f} d {res[k]['med'] - b:+.4f} eq {res[k]['equal']}")
