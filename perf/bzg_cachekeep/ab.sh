@@ -11,7 +11,7 @@ why=$(foreign) && { echo "NOT LAUNCHING: $why"; exit 3; }
 mkdir -p $ROW/out $TT_METAL_CACHE; cd $TREE
 ( exec 8>/tmp/bzg-chip-$K.lock; flock -w 600 8 || exit 6
   PYTHONPATH=$TREE TT_VISIBLE_DEVICES=$K TT_BIO_LEASE_CARDS=$K TT_BIO_LEASE_HOLDER=worker:bzg-cachekeep-grade \
-    timeout 5400 taskset -c $K,$((K+32)) python perf/bzg_cachekeep/ab_keep.py --tree . --pairs ${PAIRS:-5} \
+    timeout 18000 taskset -c $K,$((K+32)) python perf/bzg_cachekeep/ab_keep.py --tree . --pairs ${PAIRS:-5} \
     --timing-lock /tmp/bzg-timing.lock --out $ROW/out/$NAME.json > $ROW/out/$NAME.log 2>&1; echo "rc=$?" ) &
 P=$!
 while kill -0 $P 2>/dev/null; do

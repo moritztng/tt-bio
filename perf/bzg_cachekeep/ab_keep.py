@@ -23,6 +23,7 @@ def main() -> int:
     ap.add_argument("--size", type=int, default=512)
     ap.add_argument("--pairs", type=int, default=4)
     ap.add_argument("--timing-lock", default=None)
+    ap.add_argument("--max-wait-s", type=float, default=4 * 3600)
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
 
@@ -68,8 +69,18 @@ def main() -> int:
         return f
 
     res["cold"] = one("cold", False); flush()
-    if a.timing_lock:
-        lk = open(a.timing_lock, "a"); t0 = time.time(); fcntl.flock(lk, fcntl.LOCK_EX)
+    if a.timing_lock:                          # a timing leg needs the lock AND a single-digit loadavg
+        lk = open(a.timing_lock, "a"); t0 = time.time()
+        load1 = lambda: float(open("/proc/loadavg").read().split()[0])
+        while True:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            if load1() < 10:
+                break
+            fcntl.flock(lk, fcntl.LOCK_UN)     # never hold the lock while the host is loud
+            if time.time() - t0 > a.max_wait_s:
+                res["void"] = f"loadavg {load1()} still >= 10 after {a.max_wait_s} s"; flush()
+                print(res["void"], flush=True); return 5
+            time.sleep(60)
         res["timing_lock_wait_s"] = round(time.time() - t0, 1)
         res["loadavg_at_lock"] = open("/proc/loadavg").read().split()[:3]
     one("settle", False)                       # first warm fold after the lock, not graded
