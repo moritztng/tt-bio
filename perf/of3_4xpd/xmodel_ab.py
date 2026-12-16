@@ -161,16 +161,22 @@ def main():
             d = T.get_device()
             ttnn.synchronize_device(d)
 
+        # A stage that re-enters itself (Transition._transition calls self() on its add-to-input path) is
+        # timed at its outermost call only, or the inner call counts twice.
+        active = set()
+
         def _timed(key, fn):
             def w(*args, **kw):
-                if capturing["on"]:      # unsynced inside a capture: not a wall, so not counted
+                if capturing["on"] or key in active:   # unsynced inside a capture / nested: not counted
                     return fn(*args, **kw)
+                active.add(key)
                 _sync()
                 t0 = time.perf_counter()
                 try:
                     return fn(*args, **kw)
                 finally:
                     _sync()
+                    active.discard(key)
                     phase_s[key] = phase_s.get(key, 0.0) + time.perf_counter() - t0
             return w
         for spec in a.phases.split(","):
