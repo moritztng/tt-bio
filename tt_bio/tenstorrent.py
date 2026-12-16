@@ -95,6 +95,9 @@ _TRIATT_WHOLE_REFUSED: dict = {}
 # The same for the always-blocked path (above SEQ_LEN_MORE_CHUNKING): shapes whose 512-row block
 # DRAM refused, and the block they settled at.
 _TRIATT_BLOCK_REFUSED: dict = {}
+# Skip constructing and adding an all-zero additive attn_mask when mask_1d is all-ones (bit-exact);
+# False restores the old zero-add path for A/B.
+SKIP_ZERO_ATTN_MASK = True
 # Cap on OPM's per-I-block matmul result, which is (rows*c_a, c_b*tokens) in bf16 and therefore
 # grows with the SQUARE of the token count at fixed `rows`. At OPM_CHUNK_SIZE=256 and 992 padded
 # tokens that single tensor is 520093696 B -- which is exactly, to the byte, the allocation 9i3p
@@ -20915,7 +20918,7 @@ class PairformerModule(TorchWrapper):
                 if pair_mask is None:
                     pair_mask = mask_1d[:, :, None] * mask_1d[:, None, :]
                 self._cache_set("mask_tt", self._from_torch(pair_mask))
-                attn_mask = None if bool((mask_1d == 1).all().item()) else self._from_torch(
+                attn_mask = None if (SKIP_ZERO_ATTN_MASK and bool((mask_1d == 1).all().item())) else self._from_torch(
                     (1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9
                 )
                 self._cache_set("attn_mask_start_tt", attn_mask)
@@ -21111,7 +21114,7 @@ class MiniformerModule(TorchWrapper):
             )
             self._cache_set(
                 "seq_mask_tt",
-                None if bool((mask_1d == 1).all().item()) else self._from_torch(
+                None if (SKIP_ZERO_ATTN_MASK and bool((mask_1d == 1).all().item())) else self._from_torch(
                     (1 - mask_1d).unsqueeze(1).unsqueeze(1) * -1e9
                 ),
             )
@@ -23014,7 +23017,7 @@ class TrunkModule(TorchWrapper):
             mask_1d_pf = pad(mask_1d_pf, (0, seq_pad))
             pair_mask = pad(pair_mask, (0, seq_pad, 0, seq_pad))
         pf_mask_tt = self._from_torch(pair_mask)
-        pf_attn_tt = None if bool((mask_1d_pf == 1).all().item()) else self._from_torch(
+        pf_attn_tt = None if (SKIP_ZERO_ATTN_MASK and bool((mask_1d_pf == 1).all().item())) else self._from_torch(
             (1 - mask_1d_pf).unsqueeze(1).unsqueeze(1) * -1e9
         )
 
