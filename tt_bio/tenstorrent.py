@@ -15421,7 +15421,7 @@ class AttentionPairBias(Module):
                           and _B2_TOKEN_DIT_SDPA and bias_precomputed and z is not None and seq_mask is None
                           and not self._raw_fp32() and not self.recentre and cat_w is not None
                           and lever("dit_qkvf") and int(z.shape[-1]) == int(s.shape[-2])
-                          and _l1_fits(_padded_bytes(tuple(s.shape[:-1]) + (int(self.qkv_weight.shape[-1]),), 2),
+                          and _l1_fits(_padded_bytes(tuple(s.shape)[:-1] + (int(self.qkv_weight.shape[-1]),), 2),
                                        3.0, _PAIR_L1_CONSUMER_RESERVE))
             qkv = (lp.linear(s, lw["qkv_weight"], lw["qkv_bias"],
                              dtype=lp.qkv if self.sdpa32 and not self.kq_norm else lp.out)
@@ -18501,7 +18501,7 @@ class ConditionedTransitionBlock(Module):
                                        self.b_to_a_weight, self.compute_kernel_config, self._w123(), out_fn=gres)
                if lever("dit_shard") and not self.atom_level and self.a_to_b_gate
                and not (lever("dit_act_l1") and lever("dit_tl1")
-                        and prod(int(d) for d in a.padded_shape[:-1]) // 32 > 64) else None)
+                        and prod(int(d) for d in tuple(a.padded_shape)[:-1]) // 32 > 64) else None)
         if gres is not None and b_a is not None:
             b_a, fused = b_a
             if fused:
@@ -18917,12 +18917,12 @@ class DiffusionTransformer(Module):
                  and not is_wormhole() and s.dtype == ttnn.bfloat16
                  and (_B2_ADALN_ADDCMUL or lever("adaln_mod")) and not lever("dit_cond_grid"))):
             return None
-        mt = prod(int(d) for d in s.padded_shape[:-1]) // 32
+        mt = prod(int(d) for d in tuple(s.padded_shape)[:-1]) // 32
         kt = int(s.padded_shape[-1]) // 32
         nt = (2 * self.dim) // 32
         if mt <= 64 or kt % 2 != 0 or (2 * self.dim) % 32 != 0:
             return None
-        lay_bytes = _padded_bytes(tuple(s.shape[:-1]) + (2 * self.dim,), 2)
+        lay_bytes = _padded_bytes(tuple(s.shape)[:-1] + (2 * self.dim,), 2)
         if not _l1_fits(lay_bytes, 6.0, _PAIR_L1_CONSUMER_RESERVE):
             return None
         g = self.device.compute_with_storage_grid_size()
