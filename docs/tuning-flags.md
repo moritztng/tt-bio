@@ -1001,7 +1001,10 @@ On Blackhole at 512 tokens, the pair trunk keeps triangle-multiplication operand
 permuted outputs in L1 with 120-core `bmm_res` tail balancing, 4-row split T1 (`trimul_t1_psig`), writer-pipelined
 pair SwiGLU (`ws_psilu`, L1 `x_norm`), and L1 `q`/`g`/`b` into `triatt_sdpa_tail` (`QK_SEED_SRCB=3`, `ALIGN1_PLAIN`).
 All 44 normal-gate folds are bit-identical (0.000 A median/max pose deviation), taking 0.51 s off a 512-token fold
-at 1318-1350 MHz.
+at 1318-1350 MHz. The 512-token L1 contraction itself runs the `a`-resident, `b`-column-streamed `bmm_res` kernel
+(`RES_A`, NOC-paced L1 `a` reads on NCRISC overlapped with rotated DRAM `b` columns on BRISC, automatic fallback to
+`ns=2` when L1 is tighter). Same bits (`coords` and `z` equal, max diff 0.0), taking a further 0.094 s off an 8-fold
+batch of 512-token folds (6.335 to 6.242 s a fold at 1343 MHz median).
 
 **RFD4** runs its trunk's pair transition and triangle-multiplication input projection with block-fp8
 weights and a bf16 matmul kernel, and runs the pair transition (`pair_block`) and the triangle
