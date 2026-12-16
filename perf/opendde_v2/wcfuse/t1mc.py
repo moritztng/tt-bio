@@ -1,7 +1,7 @@
 """OpenDDE v2 trimul module A/B at c_z 512: T1's weight multicast (trimul_tail.T1_MCAST key) and `trimul_t1_3g`.
 
 One TriangleMultiplication (random weights, c_z = hidden = --c) called as the pairformer calls it (add_to_input,
-pair mask), levers = opendde.BH_NORMAL_LEVERS (OpenDDE v2's Blackhole normal set) minus trimul_t1_3g. Arms (--arms):
+pair mask), levers = opendde.BH_NORMAL_LEVERS (OpenDDE v2's Blackhole normal set, or --model boltz2's) minus trimul_t1_3g. Arms (--arms):
 base, t1mc (T1_MCAST holds this key), 3g (+trimul_t1_3g: T1 may hold 3 GiB of outputs, which c_z 512 needs at 1024
 tokens), 3g_mc (both), gx (+trimul_t1_gx: T1 one channel group at a time where whole T1 declines; must equal 3g
 where both serve), h2 (+opendde.TRIMUL_HIFI2, the S0 canary set tmh2: T1 and the einsum at HiFi2), h2t (h2 + the
@@ -25,6 +25,8 @@ ap.add_argument("--reps", type=int, default=9)
 ap.add_argument("--c", type=int, default=512)
 ap.add_argument("--variants", default="start,end")
 ap.add_argument("--arms", default="t1mc")
+ap.add_argument("--model", default="opendde", choices=["opendde", "boltz2"],
+                help="whose Blackhole normal set is the base arm (boltz2: c_z 128, --c 128)")
 ap.add_argument("--out")
 ap.add_argument("--ref-max", type=int, default=512, help="no whole float64 reference above this N")
 ap.add_argument("--ref-big", action="store_true", help="above --ref-max, the float64 reference on 64 rows (~20 GB host at 1952)")
@@ -34,10 +36,10 @@ A = ap.parse_args()
 from tt_bio.main import ensure_p300_mesh_descriptor
 ensure_p300_mesh_descriptor()
 import torch, ttnn
-from tt_bio import tenstorrent as T, trimul_tail as TT, opendde
+from tt_bio import tenstorrent as T, trimul_tail as TT, opendde, boltz2
 
 dev = T.get_device()
-BASE = frozenset(opendde.BH_NORMAL_LEVERS) - {"trimul_t1_3g"}
+BASE = frozenset(boltz2.BH_LEVERS_NORMAL if A.model == "boltz2" else opendde.BH_NORMAL_LEVERS) - {"trimul_t1_3g"}
 T._LEVERS = BASE
 kcfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
     dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
@@ -90,7 +92,7 @@ class Sampler:
         return {k: {"min": min(v), "med": int(statistics.median(v)), "n": len(v)} for k, v in by.items()}
 
 
-print(json.dumps({"grid": tuple(T.COMPUTE_GRID_MAIN), "arch": str(dev.arch()), "fid": str(kcfg.math_fidelity),
+print(json.dumps({"model": A.model, "grid": tuple(T.COMPUTE_GRID_MAIN), "arch": str(dev.arch()), "fid": str(kcfg.math_fidelity),
                   "c": C, "arms": [a[0] for a in ARMS], "visible": os.environ.get("TT_VISIBLE_DEVICES"),
                   "aiclk": aiclk()}), flush=True)
 
