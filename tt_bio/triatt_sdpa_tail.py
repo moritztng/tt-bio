@@ -55,8 +55,6 @@ def max_s() -> int:
 # Overlap GATE_EPILOGUE sigmoid*mul on TRISC_PACK with FPU run_wo_resid (enabled automatically under bf16 DST)
 GATE_PACK_THREAD_EN = True
 _UNUSED_ONE_K_CBS = frozenset({4, 25, 27, 29, 31})
-#: H=4 only: also use an odd grid's last column (as 1x4 head groups). Placement only, so values do not change.
-FILL_ODD_COLUMN = False
 
 
 def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]]]:
@@ -104,16 +102,10 @@ def core_groups(grid: tuple[int, int], H: int = 16) -> list[list[tuple[int, int]
     if H == 4:
         if gx < 2 or gy < 2:
             return []
-        groups = [
+        return [
             [(2 * g + lane, 2 * ry + r) for r in range(2) for lane in range(2)]
             for ry in range(gy // 2) for g in range(gx // 2)
         ]
-        if FILL_ODD_COLUMN and gx % 2:
-            # An odd grid's last column as 1x4 strips: 13x10 gets 32 groups instead of 30, so 512 rows split
-            # 16 x 32 instead of 2 x 48 + 13 x 32.
-            groups += [[(gx - 1, y0 + 2 * r + lane) for r in range(2) for lane in range(2)]
-                       for y0 in range(0, gy - 3, 4)]
-        return groups
     return []
 
 
@@ -147,6 +139,28 @@ def plan_chunks(S: int, B: int, n_groups: int = 6) -> tuple[int, int, int, int] 
     if batch_pf < 1:
         return None
     return q_chunk, k_chunk, batch_pf, q_pf
+
+
+def _max_rows(B: int, batch_pf: int, R: int) -> int:
+    """Rows of the largest of `batch_pf` row ranges when B rows split in R-row blocks."""
+    return -(-(B // R) // batch_pf) * R
+
+
+def zt_r_choices(B: int, batch_pf: int, out_t: bool) -> tuple[int, ...]:
+    """z^T rows per staged block (R), best first. Every core of a group runs its row range, so the call lasts as long
+    as the largest range: Boltz-2 at 512 (H=4, 15 row ranges on 12x10) splits 512 rows 48, 48, 32 x 13 in 16-row
+    blocks, 40 x 4 + 32 x 11 in 8-row and 36 x 8 + 32 x 7 in 4-row ones. A smaller R writes z^T in smaller packets,
+    so it is taken only when it cuts that largest range by more than 1/16. Placement only: values do not change."""
+    if not out_t:
+        return (8,)
+    fits = [r for r in (16, 8, 4) if B % r == 0 and B >= batch_pf * r]
+    best = fits[:1]
+    for r in fits[1:]:
+        if 16 * _max_rows(B, batch_pf, r) < 15 * _max_rows(B, batch_pf, best[0]):
+            best.insert(0, r)
+        else:
+            best.append(r)
+    return tuple(best)
 
 
 def _dram_tile(t, dtypes=(ttnn.bfloat16,)) -> bool:
@@ -220,8 +234,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
 
     # Pick the largest (k_buf, R) that fits the active board's L1 budget (BH 1,461,760 B; WH 1,395,424 B).
     budget = SG.cb_budget(wormhole=is_wormhole())
-    r_choices = ((ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (4, 8, 16)
-                 else (16, 8) if out_t and B % 16 == 0 and B >= batch_pf * 16 else (8,))
+    r_choices = (ZT_R_OVERRIDE,) if ZT_R_OVERRIDE in (4, 8, 16) else zt_r_choices(B, batch_pf, out_t)
     kb_choices = ((K_BUF_OVERRIDE,) if K_BUF_OVERRIDE in (1, 2)
                   else (1,) if S > 512 and out_t else (2, 1))
     cb_spec = None
@@ -441,7 +454,7 @@ def sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale: float,
     key = (B, H, S_raw, S, q.dtype, k.dtype, v.dtype, g.dtype, mask.dtype, wo.dtype,
            int(g.padded_shape[2]), int(mask.padded_shape[2]), int(mask.padded_shape[3]),
            bool(out_t), grid, tuple(str(x) for x in ckc), TAIL_ABL, ZT_R_OVERRIDE, K_BUF_OVERRIDE,
-           bool(GATE_PACK_THREAD_EN), FILL_ODD_COLUMN, struct.pack("f", float(scale)))
+           bool(GATE_PACK_THREAD_EN), struct.pack("f", float(scale)))
     if key not in _CACHE:
         _CACHE[key] = _build(q.device(), q, k, v, mask, g, wo, z_in, z_out, scale, rows, out_t, ckc, grid)
     e = _CACHE[key]
