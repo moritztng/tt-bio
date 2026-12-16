@@ -74,6 +74,8 @@ def main() -> int:
     ap.add_argument("--spy-folds", type=int, default=2)
     ap.add_argument("--spy", default=None, help="py-spy binary; omit to skip the spy arm")
     ap.add_argument("--rate", type=int, default=200)
+    ap.add_argument("--sync-folds", type=int, default=0,
+                    help="folds with every trunk layer synced on both sides: issue CPU per layer, census method")
     ap.add_argument("--timing-lock", default=None, help="flock taken after the cold fold, held to the end")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
@@ -195,6 +197,36 @@ def main() -> int:
         if raw.exists():
             res["spy"]["summary"] = summarize(raw, res["main_ident"], main_tid)
         flush()
+    if a.sync_folds:
+        import ttnn
+        dev = T.get_device()
+        lay = {}
+
+        def synced(key, fn):
+            def w(*args, **kw):
+                if T.CAPTURING[0]:
+                    return fn(*args, **kw)
+                ttnn.synchronize_device(dev)
+                c0, t0 = time.thread_time(), time.perf_counter()
+                try:
+                    return fn(*args, **kw)
+                finally:
+                    c1 = time.thread_time()
+                    ttnn.synchronize_device(dev)
+                    r = lay.setdefault(key, {"issue_cpu": 0.0, "wall": 0.0, "sync_cpu": 0.0, "n": 0})
+                    r["issue_cpu"] += c1 - c0; r["sync_cpu"] += time.thread_time() - c1
+                    r["wall"] += time.perf_counter() - t0; r["n"] += 1
+            return w
+        for name in ("PairformerLayer", "MSALayer"):
+            cls = getattr(T, name)
+            cls.__call__ = synced(name, cls.__call__)
+        res["sync"] = []
+        for i in range(a.sync_folds):
+            lay.clear()
+            f = one(f"sync{i}")
+            f["layers"] = {k: {kk: round(vv, 3) for kk, vv in v.items()} for k, v in lay.items()}
+            res["sync"].append(f); flush()
+            print(f"sync{i} {f['fold_s']}s main {f['main_cpu_s']} layers {f['layers']}", flush=True)
     return 0
 
 
