@@ -121,6 +121,27 @@ struct Gather {
         noc_async_writes_flushed();
         cb_pop_front(src_cb, IL);
 #else
+#ifdef T1_DIRECT_L1_A
+        if (masked) {
+            // `a` is in interleaved L1: bypass local gather staging and send face rows directly to target L1 bank.
+            static_assert(!B8 && !GM);
+            for (uint32_t c = 0; c < 32; ++c, page += SS) {
+                const uint64_t dst = out.get_noc_addr(page);
+                noc_async_write_one_packet_set_state<false>(dst, RB);
+                for (uint32_t il = 0; il < IL; ++il) {
+                    const uint32_t s = face_row(src + il * TB, c);
+                    const uint32_t d = face_row(static_cast<uint32_t>(dst), r0 + il);
+                    if constexpr (!(SKIP & 64)) {
+                        noc_async_write_one_packet_with_state<false>(s, d);
+                        noc_async_write_one_packet_with_state<false>(s + FB, d + FB);
+                    }
+                }
+            }
+            noc_async_writes_flushed();
+            cb_pop_front(src_cb, IL);
+            return;
+        }
+#endif
         [[maybe_unused]] const uint32_t page0 = page;
         [[maybe_unused]] const uint32_t hold = hold0 + slot * 32 * HB;
         [[maybe_unused]] const uint32_t hl = (r0 >> 3) & 1u;   // first or second item of the face pair
@@ -181,8 +202,27 @@ struct Gather {
                         const uint32_t r = r0 + il;
                         const uint32_t d0 = st + (r >> 4) * 2 * FB + (r & 15) * RB;
                         const uint32_t mr = face_row(mk0, r);
-                        noc_async_read_one_packet_with_state(zl >> il & 1u ? mr : s0, d0);
-                        noc_async_read_one_packet_with_state(zr >> il & 1u ? mr + FB : s0 + FB, d0 + FB);
+                        const uint32_t sl = zl >> il & 1u ? mr : s0;
+                        const uint32_t sr = zr >> il & 1u ? mr + FB : s0 + FB;
+#if defined(T1_CPU_GATH) && T1_CPU_GATH == 1
+                        noc_async_read_one_packet_with_state(sl, d0);
+                        const volatile tt_l1_ptr uint32_t* ps = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sr);
+                        volatile tt_l1_ptr uint32_t* pd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB);
+                        pd[0] = ps[0]; pd[1] = ps[1]; pd[2] = ps[2]; pd[3] = ps[3];
+                        pd[4] = ps[4]; pd[5] = ps[5]; pd[6] = ps[6]; pd[7] = ps[7];
+#elif defined(T1_CPU_GATH) && T1_CPU_GATH == 2
+                        const volatile tt_l1_ptr uint32_t* psl = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sl);
+                        volatile tt_l1_ptr uint32_t* pdl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
+                        pdl[0] = psl[0]; pdl[1] = psl[1]; pdl[2] = psl[2]; pdl[3] = psl[3];
+                        pdl[4] = psl[4]; pdl[5] = psl[5]; pdl[6] = psl[6]; pdl[7] = psl[7];
+                        const volatile tt_l1_ptr uint32_t* psr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sr);
+                        volatile tt_l1_ptr uint32_t* pdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB);
+                        pdr[0] = psr[0]; pdr[1] = psr[1]; pdr[2] = psr[2]; pdr[3] = psr[3];
+                        pdr[4] = psr[4]; pdr[5] = psr[5]; pdr[6] = psr[6]; pdr[7] = psr[7];
+#else
+                        noc_async_read_one_packet_with_state(sl, d0);
+                        noc_async_read_one_packet_with_state(sr, d0 + FB);
+#endif
                     }
                 }
             }

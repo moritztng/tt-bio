@@ -187,7 +187,11 @@ void kernel_main() {
 
         // 3. gin_moved's gated projection on xn. The sigmoid is re-initialised every unit: the
         // prologue's rsqrt init reprograms the SFPU (as in T2).
+#if defined(T1_PSIG) && defined(T1_PSIG_NOSTALL)
+        // Skip MATH sigmoid_tile_init under nostall packer sigmoid; packer SFPU constants load on qi == 0 after SEMWAIT.
+#else
         sigmoid_tile_init();
+#endif
         if constexpr (MASK) cb_wait_front(m_cb, IL);
 #if T1FGATE
         static_assert(!MASK && !(RNE & 1) && IL % 2 == 0, "T1FGATE: unmasked, no output RNE, even IL");
@@ -221,7 +225,27 @@ void kernel_main() {
             cb_push_back(ocb, IL);
         }
 #else
-        for (uint32_t q = 0; q < QN; ++q) {
+        constexpr uint32_t QORD =
+#ifdef T1_Q_ORDER
+            T1_Q_ORDER;
+#else
+            0;
+#endif
+        auto map_q = [](uint32_t qi) -> uint32_t {
+            if constexpr (QORD == 1 && QN % 2 == 0) {
+                // Even qi -> a (reader), odd qi -> b (writer).
+                return (qi >> 1) + (qi & 1u) * (QN / 2);
+            } else if constexpr (QORD == 2 && QN % 4 == 0) {
+                // Alternating pairs: (a0, a1, b0, b1, a2, a3, b2, b3) so both reader and writer alternate a (L1) / b (DRAM).
+                const uint32_t blk = qi >> 2;
+                const uint32_t rem = qi & 3u;
+                return (rem < 2 ? 0 : QN / 2) + blk * 2 + (rem & 1u);
+            } else {
+                return qi;
+            }
+        };
+        for (uint32_t qi = 0; qi < QN; ++qi) {
+            const uint32_t q = map_q(qi);
 #if defined(T1_PSIG) && defined(T1_PSIG_FIRST)
             // Run pass 1 (g + packer sigmoid) before pass 0 (p matmul) so the FPU's p matmul overlaps the packer's
             // sigmoid even when IL == SBW (e.g. 4-row split). Also hoist the matmul unpacker init across both passes.
@@ -264,12 +288,22 @@ void kernel_main() {
                         // T1_PSIG: the gate sigmoid runs on the packer thread's SFPU, on the dest half it holds, so
                         // the FPU's next matmul block overlaps it (pair_swiglu_ws's WS_PACK_SILU pattern). The math
                         // thread issues no SFPU work until the gate multiply, whose unpack waits on this CB.
+#ifdef T1_PSIG_NOSTALL
+                        PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG | p_stall::STALL_SFPU,
+                                         semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
+                        PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                        if constexpr (!(ABL & 512)) {
+                            if (qi == 0 && il0 == 0) sigmoid_poly_pack_init<SIGPOLY>();
+                            for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack_nostall<SIGPOLY, false>(i);
+                        }
+#else
                         PACK(TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_CFG,
                                          semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
                         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
                         if constexpr (!(ABL & 512)) {
                             for (uint32_t i = 0; i < SBW; ++i) sigmoid_poly_tile_pack<SIGPOLY>(i);
                         }
+#endif
                         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
                     } else {
                         tile_regs_wait();
@@ -282,7 +316,7 @@ void kernel_main() {
                 }
                 cb_push_back(pass_cb, IL);
             }
-            const uint32_t ocb = T1SPLIT && !(q & 1) ? out_rd_cb : out_cb;
+            const uint32_t ocb = T1SPLIT && !(qi & 1) ? out_rd_cb : out_cb;
             cb_wait_front(p_cb, IL);
             cb_wait_front(g_cb, IL);
             cb_reserve_back(ocb, IL);
