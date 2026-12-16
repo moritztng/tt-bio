@@ -12832,9 +12832,25 @@ class TriangleMultiplication(Module):
                         bres_split != "auto_l1"
                         or (not is_wormhole() and tuple(a_chunk.shape) == (1, 128, 512, 512) and a_in_l1)))
                     if use_bres:
+                        out_dt = ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16
+                        bres_out_mc = ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc
                         if bres_split == "auto_l1":
                             out_l1_share = _l1_bank_share(a_chunk.shape, 1) // 1024 * 1088 if "x" in back_l1 else 0
                             live_free = _triatt_qkv._free_l1(self.device) - out_l1_share
+                            if getattr(_bmm_res, "RES_A", False):
+                                x_chunk = _bmm_res.matmul(
+                                    a_chunk, b_chunk,
+                                    compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
+                                    transpose_a=defer_a, transpose_b=defer_b,
+                                    budget=live_free, depth=2,
+                                    abl=getattr(_bmm_res, "FORCE_ABL", 0),
+                                    tail_split=2, tail_n_split=4, l1_rot=True,
+                                    res_a=True, a_chunk_rows=4,
+                                    a_pace=0 if defer_a else 4,
+                                    ag_raw=2 if defer_a else None,
+                                    b_pace=8 if defer_a else 0,
+                                    out_dtype=out_dt, out_memory_config=bres_out_mc)
+                            # Fallback when res_a declines or is disabled:
                             # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
                             # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.
                             sp, dep, ad, ag, bud = ((2, 1, 2, 4, min(580 * 1024, live_free)) if defer_a
@@ -12845,16 +12861,16 @@ class TriangleMultiplication(Module):
                             ad = getattr(_bmm_res, "FORCE_A_DEPTH", _bmm_res.A_DEPTH)
                             ag = getattr(_bmm_res, "FORCE_TA_AG", 0)
                             bud = getattr(_bmm_res, "FORCE_BUDGET", 580 * 1024)
-                        x_chunk = _bmm_res.matmul(
-                            a_chunk, b_chunk,
-                            compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
-                            transpose_a=defer_a, transpose_b=defer_b, split=sp,
-                            budget=bud, depth=dep,
-                            abl=getattr(_bmm_res, "FORCE_ABL", 0),
-                            tail_split=getattr(_bmm_res, "FORCE_TAIL_SPLIT", 4 if bres_split == "auto_l1" else 1),
-                            a_depth=ad, ta_ag=ag,
-                            out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
-                            out_memory_config=ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc)
+                        if x_chunk is None:
+                            x_chunk = _bmm_res.matmul(
+                                a_chunk, b_chunk,
+                                compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
+                                transpose_a=defer_a, transpose_b=defer_b, split=sp,
+                                budget=bud, depth=dep,
+                                abl=getattr(_bmm_res, "FORCE_ABL", 0),
+                                tail_split=getattr(_bmm_res, "FORCE_TAIL_SPLIT", 4 if bres_split == "auto_l1" else 1),
+                                a_depth=ad, ta_ag=ag,
+                                out_dtype=out_dt, out_memory_config=bres_out_mc)
                     elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
                         x_chunk = _bmm_res.matmul(
                             a_chunk, b_chunk,
