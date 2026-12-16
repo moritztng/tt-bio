@@ -8,7 +8,8 @@ import sys
 from perf.bzg_astra import placement
 
 ROOT = placement.ROOT
-KNOBS = ("T1_ROWS", "T1_SPLIT", "T1_NB", "T1_MCAST", "T1_FG", "T1_GMASK", "T1_PSIG", "T1_L1_OUTPUT", "T1_L1_BACK")
+KNOBS = ("T1_ROWS", "T1_SPLIT", "T1_NB", "T1_MCAST", "T1_FG", "T1_GMASK", "T1_PSIG",
+         "T1_WFL", "T1_ZPRE", "T1_LN_BLK", "T1_L1_OUTPUT", "T1_L1_BACK")
 CANDIDATES = ("b+xy", *placement.SCHEDULE_ARMS)
 
 
