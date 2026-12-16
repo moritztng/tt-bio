@@ -166,6 +166,21 @@ CONFIGS = {
     "zt3_df_rp8":       ({"ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 8, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
     "df_only_rdr_rp4":  ({"READ_PACE": 4, "CORE_ABL": 4, "TAIL_ABL": 1 | DF_SKIP}, False),
     "df_only_rdr_rp8":  ({"READ_PACE": 8, "CORE_ABL": 4, "TAIL_ABL": 1 | DF_SKIP}, False),
+    "df_only_rdr_rp12": ({"READ_PACE": 12, "CORE_ABL": 4, "TAIL_ABL": 1 | DF_SKIP}, False),
+    "df_only_rdr_rp16": ({"READ_PACE": 16, "CORE_ABL": 4, "TAIL_ABL": 1 | DF_SKIP}, False),
+    "zt3_df_rp12":      ({"ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 12, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "zt3_df_rp16":      ({"ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 16, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "zt4_df_rp8":       ({"ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True, "READ_PACE": 8, "CORE_ABL": 4, "TAIL_ABL": 1}, False),
+    "v4_cmp_m8":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 8, "QK_SEED_SRCB": 4, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "v4_cmp_m2":        ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 2, "QK_SEED_SRCB": 4, "CORE_ABL": 3, "TAIL_ABL": DF_SKIP}, False),
+    "v4_m8_zt3_rp8":    ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 8, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 8}, True),
+    "v4_m2_zt3_rp8":    ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 2, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 8}, True),
+    "v4_m3_zt3_rp8":    ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 3, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 8}, True),
+    "v4_m4_zt4_rp8":    ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True, "READ_PACE": 8}, True),
+    "v4_m8_zt4_rp8":    ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 8, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 4, "ZIN_PREFETCH": True, "READ_PACE": 8}, True),
+    "v4_m4_zt3_rp12":   ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 12}, True),
+    "v4_m4_zt3_rp16":   ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 4, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 16}, True),
+    "v4_m8_zt3_rp16":   ({"TAIL_STREAMING": 4, "SUBEXP_MATH_TILES": 8, "QK_SEED_SRCB": 4, "ZT_NCRISC_TILES": 3, "ZIN_PREFETCH": True, "READ_PACE": 16}, True),
 }
 
 
