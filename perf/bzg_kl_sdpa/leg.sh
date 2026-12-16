@@ -8,8 +8,8 @@ mkdir -p "$R/out"
 L="$R/out/$NAME.log"
 S="$R/out/$NAME.status"
 g=$(bash "$G") || { echo "$g" > "$R/ALERT"; echo "refused: $g" > "$S"; exit 3; }
-export TT_VISIBLE_DEVICES=$CHIP TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache OMP_NUM_THREADS=2
-export TT_METAL_CACHE="$R/metal-cache" PATH="/home/ttuser/bzg/env/bin:$PATH"
+export TT_VISIBLE_DEVICES=$CHIP TT_BIO_CACHE=/home/ttuser/bzg/cache BOLTZ_CACHE=/home/ttuser/bzg/cache OMP_NUM_THREADS=2 PYTHONUNBUFFERED=1
+export TT_METAL_CACHE="$R/metal-cache-c$CHIP" PATH="/home/ttuser/bzg/env/bin:$PATH"
 cd "$R/tt-bio"
 echo "start $(date -u +%FT%TZ) chip=$CHIP cores=$CORES script=$SCRIPT args=$* git=$(git rev-parse --short HEAD)" > "$S"
 [ -n "${TLOCK:-}" ] && PRE="flock /tmp/bzg-timing.lock" || PRE=""

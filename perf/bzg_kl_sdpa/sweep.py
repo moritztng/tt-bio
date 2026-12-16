@@ -86,6 +86,8 @@ def main() -> int:
     ap.add_argument("--passes", type=int, default=2)
     ap.add_argument("--configs", default=",".join(CONFIGS))
     ap.add_argument("--tokens", type=int, default=0)
+    ap.add_argument("--fast-capture", action="store_true",
+                    help="Skip cold/warm full folds and stop capture right after call #4.")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out_path = Path(a.out)
@@ -142,14 +144,18 @@ def main() -> int:
         started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     )
     flush = lambda: out_path.write_text(json.dumps(out, indent=1) + "\n")  # noqa: E731
-    t0 = time.perf_counter(); run(); out["cold_s"] = round(time.perf_counter() - t0, 3)
-    t0 = time.perf_counter(); run(); out["warm_s"] = round(time.perf_counter() - t0, 3)
-    flush()
+    if not a.fast_capture:
+        t0 = time.perf_counter(); run(); out["cold_s"] = round(time.perf_counter() - t0, 3)
+        t0 = time.perf_counter(); run(); out["warm_s"] = round(time.perf_counter() - t0, 3)
+        flush()
 
     # Capture calls #3 and #4 (one starting, one ending block) on real operands
     captured = []
     orig_sdpa_tail = ST.sdpa_tail
     seen = [0]
+
+    class _StopCapture(Exception):
+        pass
 
     def clone_t(t, to_dram=False):
         mc = ttnn.DRAM_MEMORY_CONFIG if to_dram else t.memory_config()
@@ -184,13 +190,18 @@ def main() -> int:
                 scale=scale, rows=rows, out_t=out_t, ckc=ckc,
             )
             captured.append(saved)
+            if a.fast_capture and seen[0] == 4:
+                raise _StopCapture()
         return orig_sdpa_tail(q, k, v, mask, g, wo, z_in, z_out, scale, rows=rows, out_t=out_t, ckc=ckc)
 
     ST.sdpa_tail = hook
     try:
         run()
+    except _StopCapture:
+        pass
     finally:
         ST.sdpa_tail = orig_sdpa_tail
+    import gc; gc.collect()
     sync()
     out["calls_captured"] = [c["meta"] for c in captured]
     flush()
