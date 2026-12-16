@@ -465,7 +465,7 @@ def test_t1_rows(plan_il, units, ncores, want, monkeypatch):
     ((11, 10), 512, (11, 10)),   # p300c: no slack
     ((13, 10), 256, (13, 10)),   # p150a, whole units: 2 rounds need all 10 rows
     ((12, 10), 1024, (12, 10)),  # 9 rounds need 114 cores
-    ((8, 8), 16, (8, 1)),
+    ((8, 8), 16, (8, 2)),        # one round needs two rows of eight
 ])
 def test_t1_grid(grid, items, want):
     assert TTL.t1_grid(grid, items) == want
