@@ -208,25 +208,8 @@ struct Gather {
                         const uint32_t mr = face_row(mk0, r);
                         const uint32_t sl = zl >> il & 1u ? mr : s0;
                         const uint32_t sr = zr >> il & 1u ? mr + FB : s0 + FB;
-#if defined(T1_CPU_GATH) && T1_CPU_GATH == 1
-                        noc_async_read_one_packet_with_state(sl, d0);
-                        const volatile tt_l1_ptr uint32_t* ps = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sr);
-                        volatile tt_l1_ptr uint32_t* pd = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB);
-                        pd[0] = ps[0]; pd[1] = ps[1]; pd[2] = ps[2]; pd[3] = ps[3];
-                        pd[4] = ps[4]; pd[5] = ps[5]; pd[6] = ps[6]; pd[7] = ps[7];
-#elif defined(T1_CPU_GATH) && T1_CPU_GATH == 2
-                        const volatile tt_l1_ptr uint32_t* psl = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sl);
-                        volatile tt_l1_ptr uint32_t* pdl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0);
-                        pdl[0] = psl[0]; pdl[1] = psl[1]; pdl[2] = psl[2]; pdl[3] = psl[3];
-                        pdl[4] = psl[4]; pdl[5] = psl[5]; pdl[6] = psl[6]; pdl[7] = psl[7];
-                        const volatile tt_l1_ptr uint32_t* psr = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(sr);
-                        volatile tt_l1_ptr uint32_t* pdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d0 + FB);
-                        pdr[0] = psr[0]; pdr[1] = psr[1]; pdr[2] = psr[2]; pdr[3] = psr[3];
-                        pdr[4] = psr[4]; pdr[5] = psr[5]; pdr[6] = psr[6]; pdr[7] = psr[7];
-#else
                         noc_async_read_one_packet_with_state(sl, d0);
                         noc_async_read_one_packet_with_state(sr, d0 + FB);
-#endif
                     }
                 }
             }
