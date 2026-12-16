@@ -224,11 +224,6 @@ void kernel_main() {
     };
     // Rows i0 .. i1 - 1 of the unit at `page`, RB per barrier, into x_cb.
     auto read_rows = [&](uint32_t page, uint32_t i0, uint32_t i1) {
-#ifdef T1_ZPACE
-        constexpr uint32_t ZPACE = T1_ZPACE;
-#else
-        constexpr uint32_t ZPACE = 0;
-#endif
         page += i0 * St * Kt;
         for (uint32_t il0 = i0; il0 < i1; il0 += RB) {
             cb_reserve_back(x_cb, RB * Kt);
@@ -237,10 +232,10 @@ void kernel_main() {
                 for (uint32_t dt = 0; dt < Kt; ++dt, dst += tb) {
                     if constexpr (!(ABL & 16)) {
                         noc_async_read_page(page + dt, x, dst);
-                        if constexpr (ZPACE) {
-                            const uint32_t n = r * Kt + dt + 1;
-                            if ((n % ZPACE) == 0 && n < RB * Kt) noc_async_read_barrier();
-                        }
+#if defined(T1_ZPACE) && T1_ZPACE > 0
+                        const uint32_t n = r * Kt + dt + 1;
+                        if ((n % T1_ZPACE) == 0 && n < RB * Kt) noc_async_read_barrier();
+#endif
                     }
                 }
 #if T1STATS

@@ -302,7 +302,6 @@ def set_mask_fold(on: bool) -> bool:
 # triatt_tail ships the same polynomial (TT_BIO_TRIATT_TAIL_SIGPOLY).
 SIGPOLY = env_flag("TT_BIO_TRIMUL_SIGPOLY", True)
 SIGPOLY_OV = None                 # optional override (1=poly8, 2=poly6, 3=BH SFPLUTFP32 LUT2)
-SIGLUT2_MODE = 2                  # 0=legacy s=0.5, 1=s=0.615 (bp4=3), 2=s=0.65 (bp4=4)
 
 
 def _sigpoly():
@@ -1270,8 +1269,6 @@ def _build_t2(x, ln_w, ln_b, wp, g, resid, grid, ckc, block, eps, wg=None, moved
         defines.append(("T2_GPACE", str(int(T2_GPACE))))
     if T2_WPACE and moved is None:
         defines.append(("T2_WPACE", str(int(T2_WPACE))))
-    if _sigpoly() == 3:
-        defines.append(("SIGLUT2_MODE", str(int(SIGLUT2_MODE))))
     if moved is None:
         mt = 1
         for d in [int(d) for d in x.padded_shape][:-1]:
@@ -1515,7 +1512,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
         wp, ln_b = _fold_weights(wp, ln_w, ln_b)
     spec = lambda t: (str(t.padded_shape), str(t.dtype), str(t.memory_config()))
     key = ("t2", spec(x), spec(wp), spec(g), str(resid.dtype), spec(ln_w), spec(ln_b), wg is not None, tuple(grid),
-           tuple(str(c) for c in ckc), float(eps), _sigpoly(), int(SIGLUT2_MODE) if _sigpoly() == 3 else 0,
+           tuple(str(c) for c in ckc), float(eps), _sigpoly(),
            RNE, RES_RNE, T2_ABL, _t2_psig(), bool(T2_PSIG_FIRST),
            bool(T2_LN_BATCH), bool(T2_BANK_ROT), bool(T2_RR), int(T2_XPACE), int(T2_GPACE), int(T2_WPACE),
            T2_DMABL, T2_GROW, T2_S1K, T2_SBIG, T2_SSTR, _t2_zw(kt, nt, x), tuple(block),
@@ -2354,8 +2351,6 @@ def _build_t1(x, ln_w, ln_b, wpT, wgT, wgo, outs, grid, ckc, mask, eps, il, nb, 
         abl.append(("T1_APACE", str(int(T1_APACE))))
     if T1_WPACE:
         abl.append(("T1_WPACE", str(int(T1_WPACE))))
-    if _sigpoly() == 3:
-        abl.append(("SIGLUT2_MODE", str(int(SIGLUT2_MODE))))
     if _t1_psig():
         abl.append(("T1_PSIG", "1"))
         if T1_PSIG_FIRST:
@@ -2500,8 +2495,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     yield gout
     outs = (whole or a_b()) + [gout]
     key = ("t1", l1_out, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
-           tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(),
-           int(SIGLUT2_MODE) if _sigpoly() == 3 else 0, RNE, nb,
+           tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), bool(T1_PSIG_NOSTALL), bool(T1_DBL_OUT),
            bool(T1_RR), int(T1_Q_ORDER), bool(T1_DIRECT_L1_A), bool(T1_LN_BATCH), bool(T1_PIPE_G),
            int(T1_ZPACE), int(T1_APACE), int(T1_WPACE),
