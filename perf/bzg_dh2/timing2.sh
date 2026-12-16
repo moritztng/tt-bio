@@ -22,15 +22,15 @@ why=$(foreign) && { log "NOT LAUNCHING: $why"; echo "$why" > "$OUT/STOPPED"; exi
 exec 9> /tmp/bzg-chip-$CHIP.lock
 flock -w 7200 9 || { log "chip $CHIP busy 2 h, giving up"; exit 4; }
 log "chip $CHIP lock held"
-exec 8> /tmp/bzg-timing.lock
-flock -w ${LOCK_WAIT_S:-10800} 8 || { log "timing lock not granted"; exit 4; }
-log "TIMING LOCK taken, load $(load)"
-
-t0=$(date +%s)
-while awk -v l="$(load)" 'BEGIN{exit !(l>9.99)}'; do
-  [ $(( $(date +%s) - t0 )) -lt ${LOAD_WAIT_S:-3600} ] || { log "load $(load) still loud: leg NOT run"; exit 5; }
-  sleep 60
-done
+# The campaign timing lock is taken PER PAIR, not for the whole run: a pair is two adjacent legs, which is
+# what the comparison needs, and releasing between pairs keeps a queued leg from waiting an hour.
+quiet() {
+  local t0=$(date +%s)
+  while awk -v l="$(load)" 'BEGIN{exit !(l>9.99)}'; do
+    [ $(( $(date +%s) - t0 )) -lt ${LOAD_WAIT_S:-3600} ] || { log "load $(load) still loud, pair skipped"; return 5; }
+    sleep 60
+  done
+}
 
 RUN=$OUT PAT="bzg_batch/batch_bench.py" EVERY=120 setsid nohup bash perf/bzg_precision/pod_watch.sh \
   >> "$OUT/watch.log" 2>&1 &
@@ -51,8 +51,15 @@ leg() {  # leg <name> <levers>
 }
 
 for p in $(seq 1 $PAIRS); do
-  if [ $((p % 2)) = 1 ]; then leg n0_$p ""; leg ${TAG}_$p "$LEV"
-  else                        leg ${TAG}_$p "$LEV"; leg n0_$p ""; fi
+  (
+    exec 8> /tmp/bzg-timing.lock
+    flock -w ${LOCK_WAIT_S:-10800} 8 || { log "pair $p: timing lock not granted"; exit 4; }
+    quiet || exit 5
+    log "TIMING LOCK taken for pair $p, load $(load)"
+    if [ $((p % 2)) = 1 ]; then leg n0_$p ""; leg ${TAG}_$p "$LEV"
+    else                        leg ${TAG}_$p "$LEV"; leg n0_$p ""; fi
+    log "TIMING LOCK released after pair $p"
+  )
 done
 
 kill $WATCH 2>/dev/null
