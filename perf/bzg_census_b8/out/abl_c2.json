@@ -1,0 +1,142 @@
+{
+ "machine": "DC16-2-BG-0103-u13-33",
+ "visible": "2",
+ "B": 1,
+ "git": "ba86be602",
+ "levers": null,
+ "omp": "2",
+ "tokens": 512,
+ "atoms": 4128,
+ "started": "2026-12-16T17:52:58Z",
+ "cold_s": 91.492,
+ "warm_s": 8.891,
+ "plddt": [
+  0.333211
+ ],
+ "abl": {
+  "cells": {
+   "T1 in-edge (trimul_in_t1)": {
+    "entry": "tt_bio.trimul_tail.fused_in_ln",
+    "real": {
+     "mask": 0,
+     "ms": 2.2792,
+     "ms_min": 2.243,
+     "served": true
+    },
+    "no_dram": {
+     "mask": 112,
+     "ms": 1.7686,
+     "ms_min": 1.7397,
+     "served": true
+    },
+    "no_compute": {
+     "mask": 15,
+     "ms": 2.0278,
+     "ms_min": 2.0096,
+     "served": true
+    },
+    "no_both": {
+     "mask": 127,
+     "ms": 0.6496,
+     "ms_min": 0.6278,
+     "served": true
+    },
+    "real_again": {
+     "mask": 0,
+     "ms": 2.4968,
+     "ms_min": 2.295,
+     "served": true
+    },
+    "dram_share": 0.224,
+    "compute_share": 0.1103,
+    "floor_share": 0.285,
+    "what": "DRAM: z reads, gather, writes; compute: LN, g_out mm, [a|b] mm, gate"
+   },
+   "TriAtt LN+qkvg (triatt_ln)": {
+    "entry": "tt_bio.triatt_ln.ln_qkvgb_heads",
+    "real": {
+     "mask": 0,
+     "ms": 1.1552,
+     "ms_min": 1.1005,
+     "served": true
+    },
+    "no_dram": {
+     "mask": 12,
+     "ms": 0.8574,
+     "ms_min": 0.8429,
+     "served": true
+    },
+    "no_compute": {
+     "mask": 3,
+     "ms": 0.7752,
+     "ms_min": 0.7633,
+     "served": true
+    },
+    "no_both": {
+     "mask": 15,
+     "ms": 0.2134,
+     "ms_min": 0.2079,
+     "served": true
+    },
+    "real_again": {
+     "mask": 0,
+     "ms": 1.0189,
+     "ms_min": 0.9878,
+     "served": true
+    },
+    "dram_share": 0.2578,
+    "compute_share": 0.3289,
+    "floor_share": 0.1847,
+    "what": "DRAM: x reads, writes; compute: layer_norm, projection"
+   },
+   "TriAtt SDPA+tail (triatt_sdpa_tail)": {
+    "entry": "tt_bio.triatt_sdpa_tail.sdpa_tail",
+    "real": {
+     "mask": 0,
+     "ms": 1.7441,
+     "ms_min": 1.7321,
+     "served": true
+    },
+    "no_dram": {
+     "mask": 76,
+     "ms": 1.4498,
+     "ms_min": 1.4267,
+     "served": true
+    },
+    "no_compute": {
+     "mask": 33,
+     "ms": 1.6861,
+     "ms_min": 1.6686,
+     "served": true
+    },
+    "no_both": {
+     "mask": 109,
+     "ms": 1.4051,
+     "ms_min": 1.3802,
+     "served": true
+    },
+    "real_again": {
+     "mask": 0,
+     "ms": 1.7503,
+     "ms_min": 1.7337,
+     "served": true
+    },
+    "dram_share": 0.1687,
+    "compute_share": 0.0333,
+    "floor_share": 0.8056,
+    "what": "DRAM: g reads, z writes, z^T packets (q/k/v reads have no skip bit); compute: Wo matmul + residual"
+   }
+  },
+  "aiclk": {
+   "0": {
+    "min": 1318,
+    "max": 1350,
+    "median": 1350,
+    "n": 11
+   }
+  },
+  "clock_line": "CLOCK: dev0 min 1318 / median 1350 / max 1350 MHz over 11 samples, polled DURING the work",
+  "loadavg": 13.052734375
+ },
+ "finished": "2026-12-16T17:54:58Z"
+}

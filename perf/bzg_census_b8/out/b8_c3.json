@@ -1,0 +1,2179 @@
+{
+ "machine": "DC16-2-BG-0103-u13-33",
+ "visible": "3",
+ "B": 8,
+ "git": "4ab609c2c",
+ "levers": null,
+ "omp": "2",
+ "tokens": 512,
+ "atoms": 4128,
+ "started": "2026-12-16T17:42:57Z",
+ "cold_s": 359.599,
+ "warm_s": 60.791,
+ "plddt": [
+  0.334403,
+  0.279069,
+  0.329142,
+  0.389976,
+  0.342075,
+  0.33485,
+  0.330027,
+  0.305129
+ ],
+ "plain": {
+  "walls_s": [
+   61.657,
+   61.062
+  ],
+  "s_per_fold": 7.6699,
+  "aiclk": {
+   "0": {
+    "min": 1268,
+    "max": 1350,
+    "median": 1343,
+    "n": 117
+   }
+  },
+  "clock_line": "CLOCK: dev0 min 1268 / median 1343 / max 1350 MHz over 117 samples, polled DURING the work",
+  "loadavg": [
+   13.96240234375,
+   7.794921875
+  ]
+ },
+ "phases": {
+  "wall_s": 67.065,
+  "stages": {
+   "tt_bio.boltz2:InputEmbedder.forward": {
+    "s": 3.7434,
+    "cpu_s": 3.7426,
+    "n": 8
+   },
+   "tt_bio.tenstorrent:TrunkRecycle.__call__": {
+    "s": 0.1262,
+    "cpu_s": 0.0371,
+    "n": 32
+   },
+   "tt_bio.tenstorrent:Transition.__call__": {
+    "s": 4.4821,
+    "cpu_s": 0.7599,
+    "n": 4484
+   },
+   "tt_bio.tenstorrent:TriangleMultiplication.__call__": {
+    "s": 17.7458,
+    "cpu_s": 4.7793,
+    "n": 4480
+   },
+   "tt_bio.tenstorrent:TriangleAttention.__call__": {
+    "s": 12.1978,
+    "cpu_s": 1.9502,
+    "n": 4480
+   },
+   "tt_bio.tenstorrent:PairformerLayer.__call__": {
+    "s": 37.4614,
+    "cpu_s": 9.2831,
+    "n": 2240
+   },
+   "tt_bio.tenstorrent:AttentionPairBias.__call__": {
+    "s": 2.6045,
+    "cpu_s": 1.159,
+    "n": 2172
+   },
+   "tt_bio.tenstorrent:TrunkModule.forward": {
+    "s": 40.1928,
+    "cpu_s": 10.8183,
+    "n": 8
+   },
+   "tt_bio.boltz2:DistogramModule.forward": {
+    "s": 0.9213,
+    "cpu_s": 0.9205,
+    "n": 8
+   },
+   "tt_bio.boltz2:AtomDiffusion.sample": {
+    "s": 17.915,
+    "cpu_s": 2.2203,
+    "n": 1
+   },
+   "tt_bio.tenstorrent:PairformerModule.forward": {
+    "s": 1.1724,
+    "cpu_s": 0.344,
+    "n": 8
+   },
+   "tt_bio.boltz2:ConfidenceModule.forward": {
+    "s": 3.1288,
+    "cpu_s": 2.0474,
+    "n": 8
+   },
+   "tt_bio.boltz2:Boltz2.forward_many": {
+    "s": 66.9422,
+    "cpu_s": 20.5208,
+    "n": 1
+   }
+  }
+ },
+ "op_floor_ms": 0.0361,
+ "ops": {
+  "wall_s": 80.787,
+  "n_wrapped": 702,
+  "total_s": 43.817,
+  "by_stage": {
+   "AtomDiffusion.sample": 0.8897,
+   "ConfidenceModule.forward": 1.6139,
+   "TrunkModule.forward": 40.6737,
+   "other": 0.6397
+  },
+  "calls_by_stage": {
+   "AtomDiffusion.sample": 3162,
+   "ConfidenceModule.forward": 5144,
+   "TrunkModule.forward": 163856,
+   "other": 411
+  },
+  "rows": [
+   {
+    "stage": "TrunkModule.forward",
+    "op": "triatt_sdpa_tail.sdpa_tail:464 generic_op",
+    "s": 7.51819,
+    "n": 4352
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "trimul_tail._t1_launches:2379 generic_op",
+    "s": 7.13559,
+    "n": 4352
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "triatt_ln._launch:377 generic_op",
+    "s": 3.71673,
+    "n": 4352
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._multiply:12819 matmul",
+    "s": 3.65542,
+    "n": 4352
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "trimul_tail.fused_tail_ln:1498 generic_op",
+    "s": 3.33104,
+    "n": 4352
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "pair_swiglu_ws._run:575 generic_op",
+    "s": 2.64432,
+    "n": 2304
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.ws_swiglu:16314 layer_norm",
+    "s": 1.27165,
+    "n": 2304
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "permute_back_pk.permute_back_pk:99 generic_op",
+    "s": 1.13713,
+    "n": 4352
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._l1_layer_norm:7164 layer_norm",
+    "s": 0.78068,
+    "n": 2176
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._attend_pair:14570 add",
+    "s": 0.56152,
+    "n": 4096
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._transition_linear:16010 linear",
+    "s": 0.47143,
+    "n": 6144
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._narrow_proj_linear:8234 linear",
+    "s": 0.43163,
+    "n": 2176
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.outer_product_mean:19921 linear",
+    "s": 0.38407,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15464 softmax",
+    "s": 0.37663,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "opm_relayout.opm_relayout:58 generic_op",
+    "s": 0.3678,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.<genexpr>:23074 zeros",
+    "s": 0.36695,
+    "n": 16
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.batched_matmul:5603 matmul",
+    "s": 0.36678,
+    "n": 4096
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.whole:15690 permute",
+    "s": 0.36042,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.contract:19820 matmul",
+    "s": 0.32439,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "triatt_ln.<lambda>:342 allocate_tensor_on_device",
+    "s": 0.30557,
+    "n": 17408
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._attend_pair:14179 typecast",
+    "s": 0.27833,
+    "n": 4352
+   },
+   {
+    "stage": "other",
+    "op": "pair_mm.or_linear:238 linear",
+    "s": 0.25931,
+    "n": 112
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "trimul_tail.<lambda>:2315 allocate_tensor_on_device",
+    "s": 0.25314,
+    "n": 13056
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._s_residual:17328 add_",
+    "s": 0.22754,
+    "n": 4096
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "triatt_sdpa_tail.sdpa_tail:464 generic_op",
+    "s": 0.22197,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15460 add_",
+    "s": 0.2212,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15461 multiply_",
+    "s": 0.21563,
+    "n": 2048
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "trimul_tail._t1_launches:2379 generic_op",
+    "s": 0.21457,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15339 linear",
+    "s": 0.20641,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.pair_gather:21705 embedding",
+    "s": 0.19727,
+    "n": 40
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15446 add_",
+    "s": 0.19339,
+    "n": 2048
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.pair_gather:21705 embedding",
+    "s": 0.17845,
+    "n": 56
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.forward_traced:21453 from_device",
+    "s": 0.17159,
+    "n": 200
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._gate_out:15792 multiply",
+    "s": 0.15923,
+    "n": 2048
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.forward_traced:21450 copy_host_to_device_tensor",
+    "s": 0.15034,
+    "n": 200
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._gate_out:15798 linear",
+    "s": 0.15031,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "triatt_ln._lcf:166 get_memory_view",
+    "s": 0.14699,
+    "n": 8704
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._gate_proj:15752 linear",
+    "s": 0.14177,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15373 nlp_create_qkv_heads",
+    "s": 0.13782,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.swiglu_l1:16633 multiply_",
+    "s": 0.13441,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "pair_mm.or_linear:238 linear",
+    "s": 0.1284,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._multiply:12819 matmul",
+    "s": 0.12327,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:17294 layer_norm",
+    "s": 0.12311,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.swiglu_l1:16610 layer_norm",
+    "s": 0.12013,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.<listcomp>:18951 slice",
+    "s": 0.11941,
+    "n": 1024
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "triatt_ln._launch:377 generic_op",
+    "s": 0.11795,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15456 transpose",
+    "s": 0.11538,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._multiply:12223 allocate_tensor_on_device",
+    "s": 0.11234,
+    "n": 4352
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "trimul_tail.fused_tail_ln:1498 generic_op",
+    "s": 0.10384,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.<listcomp>:19027 repeat",
+    "s": 0.09776,
+    "n": 384
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "trimul_tail._cb_room:1415 get_memory_view",
+    "s": 0.09486,
+    "n": 4352
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "pair_mm.or_linear:238 linear",
+    "s": 0.09305,
+    "n": 152
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._attend_pair:14053 reshape",
+    "s": 0.09252,
+    "n": 4352
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15477 nlp_concat_heads",
+    "s": 0.09071,
+    "n": 2048
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "pair_swiglu_ws._run:575 generic_op",
+    "s": 0.07702,
+    "n": 64
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._branch:21636 linear",
+    "s": 0.07291,
+    "n": 64
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "triatt_ln.ln_qkvgb_heads:352 allocate_tensor_on_device",
+    "s": 0.07291,
+    "n": 4352
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20132 add_",
+    "s": 0.06623,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._head_contract:19159 matmul",
+    "s": 0.06417,
+    "n": 128
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent._gather:21971 embedding",
+    "s": 0.05788,
+    "n": 24
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "triatt_qkv.tail_zt_alloc:713 allocate_tensor_on_device",
+    "s": 0.04841,
+    "n": 2176
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22563 from_device",
+    "s": 0.04658,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._stage_token_bias:21227 permute",
+    "s": 0.04453,
+    "n": 12
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._branch:21629 layer_norm",
+    "s": 0.04405,
+    "n": 64
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19120 matmul",
+    "s": 0.04331,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.frame:15603 concat",
+    "s": 0.04202,
+    "n": 48
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.<listcomp>:19027 transpose",
+    "s": 0.04172,
+    "n": 384
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.ws_swiglu:16314 layer_norm",
+    "s": 0.03993,
+    "n": 64
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.whole:15652 reshape",
+    "s": 0.03944,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15372 unsqueeze",
+    "s": 0.03885,
+    "n": 2048
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19129 multiply_",
+    "s": 0.03674,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:15478 reshape",
+    "s": 0.03651,
+    "n": 2048
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "permute_back_pk.permute_back_pk:99 generic_op",
+    "s": 0.03368,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._softmax_over_tokens:18905 permute",
+    "s": 0.03188,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "sdpa_generic.sdpa:1442 generic_op",
+    "s": 0.03095,
+    "n": 60
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:21748 add_",
+    "s": 0.03063,
+    "n": 24
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19127 matmul",
+    "s": 0.0303,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._softmax_over_tokens:18908 softmax",
+    "s": 0.03022,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.permute_120:218 transpose",
+    "s": 0.02883,
+    "n": 256
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19131 matmul",
+    "s": 0.02792,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.m_norm:19219 layer_norm",
+    "s": 0.02676,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20204 embedding",
+    "s": 0.02669,
+    "n": 32
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.project_ab:19554 linear",
+    "s": 0.02652,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19121 permute",
+    "s": 0.02629,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.download:9879 to_layout",
+    "s": 0.02595,
+    "n": 8
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._l1_layer_norm:7164 layer_norm",
+    "s": 0.02545,
+    "n": 64
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.permute_120:220 transpose",
+    "s": 0.02476,
+    "n": 256
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._stage_token_bias:21226 slice",
+    "s": 0.02476,
+    "n": 12
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19124 permute",
+    "s": 0.02446,
+    "n": 128
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.pair_gather:21705 embedding",
+    "s": 0.02431,
+    "n": 8
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22009 to_layout",
+    "s": 0.02386,
+    "n": 8
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:21880 multiply_",
+    "s": 0.0238,
+    "n": 16
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.upload:9867 to_layout",
+    "s": 0.02289,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "addcmul_at.addcmul_at:178 generic_op",
+    "s": 0.02275,
+    "n": 192
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19136 transpose",
+    "s": 0.02226,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:22396 unsqueeze",
+    "s": 0.02219,
+    "n": 8
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.project_ab:19570 multiply_",
+    "s": 0.02189,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19119 transpose",
+    "s": 0.02131,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_fused:19026 concat",
+    "s": 0.02124,
+    "n": 128
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:21995 permute",
+    "s": 0.02085,
+    "n": 8
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._acc:22339 add_",
+    "s": 0.02055,
+    "n": 40
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20209 linear",
+    "s": 0.02054,
+    "n": 32
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20208 to_layout",
+    "s": 0.02046,
+    "n": 32
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._acc:22338 add",
+    "s": 0.0198,
+    "n": 16
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._transition_linear:16010 linear",
+    "s": 0.01977,
+    "n": 192
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22011 pad",
+    "s": 0.01898,
+    "n": 8
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20228 linear",
+    "s": 0.01895,
+    "n": 32
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._branch:21643 add",
+    "s": 0.01889,
+    "n": 64
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._iteration:23038 clone",
+    "s": 0.01873,
+    "n": 32
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:21863 layer_norm",
+    "s": 0.01869,
+    "n": 8
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._attend_pair:14570 add",
+    "s": 0.0178,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._iteration:23048 add",
+    "s": 0.01702,
+    "n": 32
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:15339 linear",
+    "s": 0.01684,
+    "n": 48
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22526 permute",
+    "s": 0.01629,
+    "n": 8
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:21861 concat",
+    "s": 0.01626,
+    "n": 8
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:21888 layer_norm",
+    "s": 0.0161,
+    "n": 8
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._contact:22316 cos",
+    "s": 0.01572,
+    "n": 8
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._contact:22316 multiply",
+    "s": 0.01557,
+    "n": 8
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22039 relu",
+    "s": 0.01553,
+    "n": 8
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._contact:22321 multiply_",
+    "s": 0.01551,
+    "n": 8
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22053 permute",
+    "s": 0.01531,
+    "n": 8
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22016 concat",
+    "s": 0.01498,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18354 linear",
+    "s": 0.0147,
+    "n": 60
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent._gather:21974 slice",
+    "s": 0.01463,
+    "n": 24
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22047 layer_norm",
+    "s": 0.014,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18391 linear",
+    "s": 0.01375,
+    "n": 60
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._narrow_proj_linear:8234 linear",
+    "s": 0.01375,
+    "n": 64
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18750 linear",
+    "s": 0.01373,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._gate_proj:15752 linear",
+    "s": 0.0137,
+    "n": 60
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.<listcomp>:18951 is_tensor_storage_on_device",
+    "s": 0.01359,
+    "n": 1024
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.forward_traced:21453 is_tensor_storage_on_device",
+    "s": 0.0134,
+    "n": 200
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15464 softmax",
+    "s": 0.01327,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.batched_matmul:5603 matmul",
+    "s": 0.01298,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._acc:22339 add_",
+    "s": 0.0126,
+    "n": 24
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:21748 add_",
+    "s": 0.01252,
+    "n": 24
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._transition_linear:16010 linear",
+    "s": 0.01236,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18368 multiply_",
+    "s": 0.0123,
+    "n": 60
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18244 layer_norm",
+    "s": 0.0119,
+    "n": 120
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18758 linear",
+    "s": 0.0118,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20130 add_",
+    "s": 0.01153,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20128 add_",
+    "s": 0.01143,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.project_ab:19547 layer_norm",
+    "s": 0.01125,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._gate_out:15798 linear",
+    "s": 0.01125,
+    "n": 60
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.whole:15690 permute",
+    "s": 0.01117,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._reduce:22510 softmax",
+    "s": 0.01102,
+    "n": 32
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.stack_structures:20992 concat",
+    "s": 0.01098,
+    "n": 3
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.<listcomp>:15612 slice",
+    "s": 0.01085,
+    "n": 48
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.<listcomp>:21235 slice",
+    "s": 0.01045,
+    "n": 24
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.<listcomp>:21045 slice",
+    "s": 0.00988,
+    "n": 16
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15339 linear",
+    "s": 0.00966,
+    "n": 64
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:19788 multiply_",
+    "s": 0.00947,
+    "n": 128
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:21873 layer_norm",
+    "s": 0.00933,
+    "n": 16
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18378 multiply_",
+    "s": 0.00932,
+    "n": 60
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18370 linear",
+    "s": 0.00922,
+    "n": 60
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "triatt_ln.<lambda>:342 allocate_tensor_on_device",
+    "s": 0.00916,
+    "n": 512
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22056 slice",
+    "s": 0.00911,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18361 linear",
+    "s": 0.00896,
+    "n": 60
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.project_ab:19561 linear",
+    "s": 0.00883,
+    "n": 128
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22057 slice",
+    "s": 0.00854,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._stage_token_bias:21203 multiply_",
+    "s": 0.00853,
+    "n": 1
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:21884 add_",
+    "s": 0.00843,
+    "n": 16
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._acc:22338 add",
+    "s": 0.00839,
+    "n": 16
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._attend_pair:14179 typecast",
+    "s": 0.00839,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18751 linear",
+    "s": 0.00833,
+    "n": 2
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22357 layer_norm",
+    "s": 0.0078,
+    "n": 8
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "trimul_tail.<lambda>:2315 allocate_tensor_on_device",
+    "s": 0.0077,
+    "n": 384
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._s_residual:17328 add_",
+    "s": 0.00768,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._gate_out:15792 multiply",
+    "s": 0.00757,
+    "n": 60
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15461 multiply_",
+    "s": 0.00712,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._gate_proj:15752 linear",
+    "s": 0.00699,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15460 add_",
+    "s": 0.00683,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._gate_out:15798 linear",
+    "s": 0.00676,
+    "n": 64
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.<listcomp>:19027 unsqueeze",
+    "s": 0.00604,
+    "n": 384
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15446 add_",
+    "s": 0.00602,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22404 multiply",
+    "s": 0.006,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.frame:15602 permute",
+    "s": 0.00572,
+    "n": 48
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.frame:15604 to_layout",
+    "s": 0.00564,
+    "n": 48
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._gate_out:15792 multiply",
+    "s": 0.00535,
+    "n": 64
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.forward_traced:21451 copy_host_to_device_tensor",
+    "s": 0.0053,
+    "n": 200
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:17294 layer_norm",
+    "s": 0.00525,
+    "n": 64
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22036 add_",
+    "s": 0.00489,
+    "n": 16
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.frame:15600 typecast",
+    "s": 0.00484,
+    "n": 48
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.frame:15600 to_layout",
+    "s": 0.0048,
+    "n": 48
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22552 where",
+    "s": 0.00476,
+    "n": 8
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:21903 layer_norm",
+    "s": 0.00469,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15623 linear",
+    "s": 0.00452,
+    "n": 12
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.swiglu_l1:16610 layer_norm",
+    "s": 0.00452,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "triatt_ln._lcf:166 get_memory_view",
+    "s": 0.0045,
+    "n": 256
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15596 full",
+    "s": 0.00449,
+    "n": 6
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20492 matmul",
+    "s": 0.00446,
+    "n": 2
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15373 nlp_create_qkv_heads",
+    "s": 0.00443,
+    "n": 64
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.permute_120:218 reshape",
+    "s": 0.00442,
+    "n": 256
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.permute_120:222 reshape",
+    "s": 0.00428,
+    "n": 256
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._contact:22316 cos",
+    "s": 0.00423,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.s_terms:18177 linear",
+    "s": 0.00421,
+    "n": 12
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22527 add",
+    "s": 0.00421,
+    "n": 8
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._contact:22319 add_",
+    "s": 0.00418,
+    "n": 8
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._contact:22323 add_",
+    "s": 0.00416,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18280 multiply_",
+    "s": 0.00414,
+    "n": 24
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.upload:9867 to_layout",
+    "s": 0.00412,
+    "n": 3
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._contact:22319 add_",
+    "s": 0.0041,
+    "n": 8
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.swiglu_l1:16633 multiply_",
+    "s": 0.0041,
+    "n": 64
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_windows:21026 reshape",
+    "s": 0.00407,
+    "n": 1
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._contact:22321 multiply_",
+    "s": 0.00407,
+    "n": 8
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22408 add_",
+    "s": 0.00405,
+    "n": 8
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._contact:22323 add_",
+    "s": 0.00402,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "addcmul_at.addcmul_at:156 allocate_tensor_on_device",
+    "s": 0.00394,
+    "n": 192
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.<listcomp>:21278 slice",
+    "s": 0.00382,
+    "n": 6
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18384 linear",
+    "s": 0.00376,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15626 nlp_create_qkv_heads",
+    "s": 0.00375,
+    "n": 12
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._contact:22316 multiply",
+    "s": 0.00365,
+    "n": 8
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15456 transpose",
+    "s": 0.00354,
+    "n": 64
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18286 add_",
+    "s": 0.00352,
+    "n": 24
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._multiply:12223 allocate_tensor_on_device",
+    "s": 0.00344,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.gate:18527 addcmul",
+    "s": 0.00343,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._condition_once:20352 linear",
+    "s": 0.00325,
+    "n": 1
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._s_to_a:20407 linear",
+    "s": 0.00307,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18496 linear",
+    "s": 0.00304,
+    "n": 6
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "opm_relayout.opm_relayout:47 allocate_tensor_on_device",
+    "s": 0.00293,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._gated_residual:18413 multiply_",
+    "s": 0.00292,
+    "n": 12
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent._attend_pair:14053 reshape",
+    "s": 0.00288,
+    "n": 128
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "trimul_tail._cb_room:1415 get_memory_view",
+    "s": 0.00287,
+    "n": 128
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15477 nlp_concat_heads",
+    "s": 0.00287,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22541 add_",
+    "s": 0.00285,
+    "n": 16
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:19214 reshape",
+    "s": 0.00283,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_windows:21021 reshape",
+    "s": 0.00281,
+    "n": 1
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "opm_relayout.opm_relayout:59 reshape",
+    "s": 0.00274,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "pair_swiglu_ws._run:544 allocate_tensor_on_device",
+    "s": 0.0027,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20216 add_",
+    "s": 0.00265,
+    "n": 32
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20485 linear",
+    "s": 0.0026,
+    "n": 2
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22020 add_",
+    "s": 0.00256,
+    "n": 8
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20226 add_",
+    "s": 0.00254,
+    "n": 32
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15613 concat",
+    "s": 0.00254,
+    "n": 6
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19124 reshape",
+    "s": 0.00253,
+    "n": 128
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22044 add_",
+    "s": 0.0025,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18243 to_memory_config",
+    "s": 0.00248,
+    "n": 24
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.outer_product_mean:19938 reshape",
+    "s": 0.00247,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.s_terms:18171 layer_norm",
+    "s": 0.00246,
+    "n": 12
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:19541 reshape",
+    "s": 0.00242,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20579 linear",
+    "s": 0.00241,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20545 linear",
+    "s": 0.0024,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:19358 reshape",
+    "s": 0.00233,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15622 concat",
+    "s": 0.00232,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20382 linear",
+    "s": 0.00229,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19121 reshape",
+    "s": 0.00227,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19126 reshape",
+    "s": 0.00226,
+    "n": 128
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "triatt_ln.ln_qkvgb_heads:352 allocate_tensor_on_device",
+    "s": 0.00225,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15639 nlp_concat_heads",
+    "s": 0.00222,
+    "n": 12
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.z_rows:19867 reshape",
+    "s": 0.00216,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20560 permute",
+    "s": 0.00213,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20031 reshape",
+    "s": 0.00212,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_windows:21023 matmul",
+    "s": 0.00212,
+    "n": 1
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._heads_cmajor:19123 reshape",
+    "s": 0.00211,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.outer_product_mean:19915 reshape",
+    "s": 0.00209,
+    "n": 128
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent._z_heads:18881 reshape",
+    "s": 0.00208,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.s_terms:18185 linear",
+    "s": 0.00207,
+    "n": 12
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.<listcomp>:19029 slice",
+    "s": 0.00205,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_bias:21046 concat",
+    "s": 0.00199,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20554 matmul",
+    "s": 0.00192,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.opm_flat_b:255 reshape",
+    "s": 0.00185,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20498 permute",
+    "s": 0.00183,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.<listcomp>:19029 is_tensor_storage_on_device",
+    "s": 0.00182,
+    "n": 128
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.swiglu_l1:16610 layer_norm",
+    "s": 0.00182,
+    "n": 4
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.s_terms:18196 to_memory_config",
+    "s": 0.0018,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20468 linear",
+    "s": 0.00179,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20572 layer_norm",
+    "s": 0.00179,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._condition_once:20345 layer_norm",
+    "s": 0.00178,
+    "n": 1
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._populate_diffusion_cache:21179 reciprocal",
+    "s": 0.00175,
+    "n": 1
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_windows:21022 permute",
+    "s": 0.00172,
+    "n": 1
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._populate_diffusion_cache:21177 multiply",
+    "s": 0.00168,
+    "n": 1
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18290 to_memory_config",
+    "s": 0.00166,
+    "n": 24
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_bias:21048 add_",
+    "s": 0.00164,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20553 permute",
+    "s": 0.00163,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_windows:21028 add",
+    "s": 0.00152,
+    "n": 1
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_windows:21025 permute",
+    "s": 0.0015,
+    "n": 1
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18548 add",
+    "s": 0.0015,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._populate_diffusion_cache:21180 sum",
+    "s": 0.00149,
+    "n": 1
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "triatt_qkv.tail_zt_alloc:713 allocate_tensor_on_device",
+    "s": 0.00146,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.pair_gather:21707 reshape",
+    "s": 0.00143,
+    "n": 56
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._condition_once:20344 concat",
+    "s": 0.00142,
+    "n": 1
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_bias:21051 multiply_",
+    "s": 0.00129,
+    "n": 2
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15372 unsqueeze",
+    "s": 0.00129,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.whole:15652 reshape",
+    "s": 0.00129,
+    "n": 64
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:15478 reshape",
+    "s": 0.00118,
+    "n": 64
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20366 linear",
+    "s": 0.00117,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:18745 layer_norm",
+    "s": 0.00117,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20388 unsqueeze",
+    "s": 0.00107,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.pair_gather:21707 reshape",
+    "s": 0.00101,
+    "n": 40
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._sdpa32_fused:3826 allocate_tensor_on_device",
+    "s": 0.00098,
+    "n": 48
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._qkvf:15734 unsqueeze",
+    "s": 0.00094,
+    "n": 48
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._qkvf:15743 reshape",
+    "s": 0.00094,
+    "n": 48
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20365 unsqueeze",
+    "s": 0.00086,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.frame:15604 reshape",
+    "s": 0.00084,
+    "n": 48
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_bias:21043 zeros",
+    "s": 0.00082,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.s_terms:18197 to_memory_config",
+    "s": 0.0008,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.frame:15600 reshape",
+    "s": 0.0008,
+    "n": 48
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20375 layer_norm",
+    "s": 0.0008,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:20207 reshape",
+    "s": 0.00074,
+    "n": 32
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22396 unsqueeze",
+    "s": 0.00073,
+    "n": 8
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22404 unsqueeze",
+    "s": 0.0007,
+    "n": 16
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.s_terms:18170 to_memory_config",
+    "s": 0.00069,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.<listcomp>:15612 is_tensor_storage_on_device",
+    "s": 0.00069,
+    "n": 48
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.<genexpr>:15629 reshape",
+    "s": 0.00059,
+    "n": 36
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent._gather:21973 reshape",
+    "s": 0.00056,
+    "n": 24
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.<listcomp>:21235 is_tensor_storage_on_device",
+    "s": 0.00038,
+    "n": 24
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.swiglu_l1:16633 multiply_",
+    "s": 0.00033,
+    "n": 4
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20474 add",
+    "s": 0.0003,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.stage_atom_windows:21028 multiply",
+    "s": 0.00029,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20561 add",
+    "s": 0.00029,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.download:9880 is_tensor_storage_on_device",
+    "s": 0.00027,
+    "n": 8
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22013 reshape",
+    "s": 0.00027,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20389 add",
+    "s": 0.00027,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15626 reshape",
+    "s": 0.00026,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20538 layer_norm",
+    "s": 0.00026,
+    "n": 2
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.__call__:22053 reshape",
+    "s": 0.00025,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.<listcomp>:21045 is_tensor_storage_on_device",
+    "s": 0.00025,
+    "n": 16
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._s_to_a:20400 layer_norm",
+    "s": 0.00025,
+    "n": 2
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.__call__:22397 unsqueeze",
+    "s": 0.00024,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15633 allocate_tensor_on_device",
+    "s": 0.00023,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20505 add",
+    "s": 0.00023,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15622 reshape",
+    "s": 0.00022,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15639 reshape",
+    "s": 0.00022,
+    "n": 12
+   },
+   {
+    "stage": "other",
+    "op": "tenstorrent.pair_gather:21707 reshape",
+    "s": 0.00021,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20373 multiply",
+    "s": 0.00021,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20392 add",
+    "s": 0.00021,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._atom_kvw:15642 reshape",
+    "s": 0.0002,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20374 cos",
+    "s": 0.00019,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._conditioning:20395 add",
+    "s": 0.00019,
+    "n": 2
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22397 unsqueeze",
+    "s": 0.00019,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._stage_token_bias:21226 is_tensor_storage_on_device",
+    "s": 0.00018,
+    "n": 12
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:15486 to_memory_config",
+    "s": 0.00017,
+    "n": 12
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.__call__:22563 is_tensor_storage_on_device",
+    "s": 0.00015,
+    "n": 8
+   },
+   {
+    "stage": "TrunkModule.forward",
+    "op": "tenstorrent.download:9878 is_tensor_storage_on_device",
+    "s": 0.00014,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._populate_diffusion_cache:21180 add",
+    "s": 0.00013,
+    "n": 1
+   },
+   {
+    "stage": "ConfidenceModule.forward",
+    "op": "tenstorrent.download:9878 is_tensor_storage_on_device",
+    "s": 0.00013,
+    "n": 8
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.<listcomp>:21278 is_tensor_storage_on_device",
+    "s": 0.00011,
+    "n": 6
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20476 reshape",
+    "s": 4e-05,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20484 reshape",
+    "s": 4e-05,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20563 reshape",
+    "s": 4e-05,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent.__call__:20571 reshape",
+    "s": 4e-05,
+    "n": 2
+   },
+   {
+    "stage": "AtomDiffusion.sample",
+    "op": "tenstorrent._condition_once:20360 reshape",
+    "s": 3e-05,
+    "n": 1
+   }
+  ]
+ }
+}
