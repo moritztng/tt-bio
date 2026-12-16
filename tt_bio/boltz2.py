@@ -264,7 +264,7 @@ BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
                                    "triatt_ln", "trimul_t1", "ws_l1dest", "dit_shoist", "adaln_at",
                                    "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g", "transition_b8",
-                                   "triatt_sdpa_tail", "dit_gres", "dit_shard", "dit_fc123g", "atom_mod"}
+                                   "triatt_sdpa_tail", "dit_gres", "dit_shard", "dit_fc123g", "atom_mod", "dit_tl1"}
 
 
 def _under_levers(method):
