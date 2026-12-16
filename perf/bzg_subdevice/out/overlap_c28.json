@@ -1,0 +1,343 @@
+{
+ "split": 6,
+ "reps": 40,
+ "n": 4096,
+ "cells": [
+  {
+   "name": "eager_A_0",
+   "s": 0.09309,
+   "aiclk": {
+    "min": 1306,
+    "max": 1306,
+    "median": 1306,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_B_0",
+   "s": 0.02179,
+   "aiclk": {
+    "min": 1350,
+    "max": 1350,
+    "median": 1350,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_AB_interleaved_0",
+   "s": 0.09343,
+   "aiclk": {
+    "min": 1306,
+    "max": 1306,
+    "median": 1306,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_A_then_B_0",
+   "s": 0.1017,
+   "aiclk": {
+    "min": 1293,
+    "max": 1293,
+    "median": 1293,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_A_1",
+   "s": 0.09327,
+   "aiclk": {
+    "min": 1312,
+    "max": 1312,
+    "median": 1312,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_B_1",
+   "s": 0.01161,
+   "aiclk": {
+    "min": 1350,
+    "max": 1350,
+    "median": 1350,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_AB_interleaved_1",
+   "s": 0.09518,
+   "aiclk": {
+    "min": 1343,
+    "max": 1343,
+    "median": 1343,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_A_then_B_1",
+   "s": 0.10433,
+   "aiclk": {
+    "min": 1306,
+    "max": 1306,
+    "median": 1306,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_A_2",
+   "s": 0.09329,
+   "aiclk": {
+    "min": 1300,
+    "max": 1300,
+    "median": 1300,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_B_2",
+   "s": 0.01138,
+   "aiclk": {
+    "min": 1300,
+    "max": 1300,
+    "median": 1300,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_AB_interleaved_2",
+   "s": 0.09405,
+   "aiclk": {
+    "min": 1300,
+    "max": 1300,
+    "median": 1300,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_A_then_B_2",
+   "s": 0.10148,
+   "aiclk": {
+    "min": 1350,
+    "max": 1350,
+    "median": 1350,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_A_0",
+   "s": 0.09301,
+   "aiclk": {
+    "min": 1312,
+    "max": 1312,
+    "median": 1312,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_B_0",
+   "s": 0.01051,
+   "aiclk": {
+    "min": 1350,
+    "max": 1350,
+    "median": 1350,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_A_B_cq0_0",
+   "s": 0.10143,
+   "aiclk": {
+    "min": 1293,
+    "max": 1293,
+    "median": 1293,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_A_1",
+   "s": 0.09361,
+   "aiclk": {
+    "min": 1306,
+    "max": 1306,
+    "median": 1306,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_B_1",
+   "s": 0.01051,
+   "aiclk": {
+    "min": 1350,
+    "max": 1350,
+    "median": 1350,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_A_B_cq0_1",
+   "s": 0.10127,
+   "aiclk": {
+    "min": 1350,
+    "max": 1350,
+    "median": 1350,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_A_2",
+   "s": 0.09301,
+   "aiclk": {
+    "min": 1306,
+    "max": 1306,
+    "median": 1306,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_B_2",
+   "s": 0.01051,
+   "aiclk": {
+    "min": 1350,
+    "max": 1350,
+    "median": 1350,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_A_B_cq0_2",
+   "s": 0.10133,
+   "aiclk": {
+    "min": 1312,
+    "max": 1312,
+    "median": 1312,
+    "n": 1
+   }
+  },
+  {
+   "name": "mixed_traceB_then_eagerA_0",
+   "s": 0.10345,
+   "aiclk": {
+    "min": 1312,
+    "max": 1312,
+    "median": 1312,
+    "n": 1
+   }
+  },
+  {
+   "name": "mixed_eagerA_then_traceB_0",
+   "s": 0.10165,
+   "aiclk": {
+    "min": 1293,
+    "max": 1293,
+    "median": 1293,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_A_then_eagerB_0",
+   "s": 0.10163,
+   "aiclk": {
+    "min": 1312,
+    "max": 1312,
+    "median": 1312,
+    "n": 1
+   }
+  },
+  {
+   "name": "mixed_traceB_then_eagerA_1",
+   "s": 0.10357,
+   "aiclk": {
+    "min": 1306,
+    "max": 1306,
+    "median": 1306,
+    "n": 1
+   }
+  },
+  {
+   "name": "mixed_eagerA_then_traceB_1",
+   "s": 0.10217,
+   "aiclk": {
+    "min": 1331,
+    "max": 1331,
+    "median": 1331,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_A_then_eagerB_1",
+   "s": 0.10168,
+   "aiclk": {
+    "min": 1306,
+    "max": 1306,
+    "median": 1306,
+    "n": 1
+   }
+  },
+  {
+   "name": "mixed_traceB_then_eagerA_2",
+   "s": 0.10333,
+   "aiclk": {
+    "min": 1306,
+    "max": 1306,
+    "median": 1306,
+    "n": 1
+   }
+  },
+  {
+   "name": "mixed_eagerA_then_traceB_2",
+   "s": 0.10155,
+   "aiclk": {
+    "min": 1350,
+    "max": 1350,
+    "median": 1350,
+    "n": 1
+   }
+  },
+  {
+   "name": "trace_A_then_eagerB_2",
+   "s": 0.10171,
+   "aiclk": {
+    "min": 1306,
+    "max": 1306,
+    "median": 1306,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_A_fullgrid_0",
+   "s": 0.05822,
+   "aiclk": {
+    "min": 1175,
+    "max": 1175,
+    "median": 1175,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_A_fullgrid_1",
+   "s": 0.05842,
+   "aiclk": {
+    "min": 1218,
+    "max": 1218,
+    "median": 1218,
+    "n": 1
+   }
+  },
+  {
+   "name": "eager_A_fullgrid_2",
+   "s": 0.05792,
+   "aiclk": {
+    "min": 1243,
+    "max": 1243,
+    "median": 1243,
+    "n": 1
+   }
+  }
+ ],
+ "grid": [
+  12,
+  10
+ ],
+ "grid_with_manager": "(x=12,y=10)",
+ "origin_op_on_right_sd0": "ran (program on columns 0..split, i.e. SD1 of this manager)"
+}
