@@ -202,6 +202,34 @@ template <uint32_t V = 2>
 ALWI void silu_poly_v_tile_pack_nostall(uint32_t idst) {
     PACK((ckernel::sfpu::_sig_poly_pack_nostall_<V, true, 0>(idst)));
 }
+
+// Block version: _sig_init_<V>() once + single WAIT_SFPU / clear_dst_reg_addr across all SW tiles.
+#ifdef TRISC_PACK
+namespace ckernel {
+namespace sfpu {
+template <uint32_t V, uint32_t SW>
+ALWI void _silu_poly_block_pack_nostall_() {
+    _sig_init_<V>();
+    for (uint32_t ip = 0; ip < SW; ++ip) {
+        math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(ip);
+        TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+        for (int face = 0; face < 4; face++) {
+            _sig_rows_<V, true, 0>();
+            math::inc_dst_addr<8>();
+            math::inc_dst_addr<8>();
+        }
+    }
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    math::clear_dst_reg_addr();
+}
+}  // namespace sfpu
+}  // namespace ckernel
+#endif
+
+template <uint32_t V, uint32_t SW>
+ALWI void silu_poly_v_block_pack_nostall() {
+    PACK((ckernel::sfpu::_silu_poly_block_pack_nostall_<V, SW>()));
+}
 #endif
 
 template <uint32_t V = 2>
