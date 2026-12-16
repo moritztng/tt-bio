@@ -33,7 +33,7 @@ from tt_bio.main import ensure_p300_mesh_descriptor
 ensure_p300_mesh_descriptor()
 import torch, ttnn
 import clocksample
-from tt_bio import boltz2, tenstorrent as T, triatt_ln as TL, triatt_qkv as TQ, triatt_sdpa as TS
+from tt_bio import boltz2, mm_generic as MG, tenstorrent as T, triatt_ln as TL, triatt_qkv as TQ, triatt_sdpa as TS
 from tt_bio import triatt_sdpa_tail as ST
 
 
@@ -83,9 +83,13 @@ with torch.no_grad():
     att = torch.einsum("bhqd,bhkd->bhqk", qf, kf) * SCALE + b_h.double()
     o_ref = torch.einsum("bhqk,bhkd->bhqd", att.softmax(-1), vf)
     upd = (o_ref * torch.sigmoid(g_h.double())).permute(0, 2, 1, 3).reshape(N, N, H * DH) @ wo_h.double()
-    ref = z_h.double()[0] + upd
-    del att, o_ref, upd, qf, kf, vf
-ref_rms = (ref - z_h.double()[0]).pow(2).mean().sqrt()
+    # Grade the UPDATE, not z + update: attention over 512 keys makes the update ~50x smaller than
+    # z, so bf16 rounding of z alone swamps it (the r4m_check instrument fault in bzx/ROOF.md).
+    # The accuracy pass therefore runs with a zero residual, so the arm's output IS the update.
+    ref = upd
+    del att, o_ref, qf, kf, vf
+ref_rms = ref.pow(2).mean().sqrt()
+z0_h = torch.zeros_like(z_h)
 
 Q_CHUNK = next((q for q, kc in TS.fused_pairs(N, H, DH, GRID[0] * GRID[1], ttnn.bfloat16) if kc == N), N)
 emit({"ev": "start", "arch": str(dev.arch()), "grid": GRID, "n": N, "cz": C, "heads": H,
@@ -109,7 +113,8 @@ def run_tail(ckc):
 
 
 def run_ln(_z=None):
-    r = TL.ln_qkvgb_heads(xd, lnwd, lnbd, wd, TRUNK_CKC, H, DH, 16, GRID, pitch=False, bias_heads=True)
+    r = TL.ln_qkvgb_heads(xd, lnwd, lnbd, wd, MG.ckc_args(TRUNK_CKC), H, DH, 16, GRID,
+                          pitch=False, bias_heads=True)
     assert r is not None, "ln_qkvgb_heads declined"
     (q, k, v), g, b = r
     for t in (q, k, v, g, b):
@@ -129,7 +134,7 @@ STAGES = [("ln_only", run_ln), ("sdpa_only", run_sdpa)]
 # Accuracy pass: one call per arm into a fresh z.
 live, outs = [], {}
 for name, fn in ARMS:
-    z = put(z_h)
+    z = put(z0_h)
     try:
         fn(z)
         ttnn.synchronize_device(dev)
