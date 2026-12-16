@@ -224,7 +224,7 @@ def _cb_tiles(cols, nw):
     return 2 * lcm([q for _, q, _ in cols]), 2 * lcm([nw - q for _, q, _ in cols if nw > q])
 
 
-def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, hm=0):
+def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, hm=0, nch=4):
     kt, nwf = int(x.shape[-1]) // TILE, int(w.padded_shape[-1]) // TILE
     m = 1
     for d in list(x.padded_shape)[:-1]:
@@ -247,7 +247,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
         rows = 16 * n if units else n
         n0, q, end = cols[c % g] if cols else ((c % g) * nw, 0, nwf)
         s = (c // g) % n if STAGGER and not units and n else 0
-        bi = 4 * H - n0 if hm and 0 <= 4 * H - n0 < nw else 0xFFFF   # the bias tile's place in this group, if any
+        bi = nch * H - n0 if hm and 0 <= nch * H - n0 < nw else 0xFFFF   # the bias tile's place in this group, if any
         own = 2 + c % g if lns else 0
         part = [phys(c - c % g + j) for j in range(g) if j != c % g] if lns and n else []   # partners, group order
         rd[cx][cy] = [r0, n if tr else rows, int(bool(tr)), MT, n0, s, own, g] + [v for q_ in part for v in (q_.x, q_.y)] \
@@ -266,7 +266,8 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[H, MT, nw, nwf] + sum((acc(o) for o in outs), []),
-        defines=([("ABL_W", "1")] if ABL & 4 else []) + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm),
+        defines=([("ABL_W", "1")] if ABL & 4 else []) + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm)
+        + [("NCH", str(nch))] * (nch != 4),
         runtime_args=wr, common_runtime_args=[0] * len(outs), config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
@@ -358,35 +359,77 @@ def _hp(outs, H, MT):
     return int(bool(H) and int(outs[0].padded_shape[2]) == (MT + 1) * TILE)
 
 
-def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0):
+def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None, hm=0, nch=4):
     g, nw, tr = plan
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program.
     key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
            tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
-           _hp(outs, H, MT), hm)
+           _hp(outs, H, MT), hm, nch)
     entry = _CACHE.get(key)
     if entry is None:
-        entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols, hm)
+        entry = _CACHE[key] = _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols, hm, nch)
     reader, writer, _ = entry["kernels"]
     reader.common_runtime_args = [x.buffer_address(), w.buffer_address(), ln_w.buffer_address(),
                                   ln_b.buffer_address()]
     writer.common_runtime_args = [o.buffer_address() for o in outs]
     pd = ttnn.ProgramDescriptor(kernels=entry["kernels"], semaphores=entry["sems"], cbs=entry["cbs"])
     try:
-        ttnn.generic_op([x, w, ln_w, ln_b] + outs, pd)
+        ttnn.generic_op([x, w, ln_w, ln_b] + list({id(o): o for o in outs}.values()), pd)
     except RuntimeError as exc:
         # `_plan` priced the CBs against the largest free L1 block. Where that block is a hole above a live
         # buffer (an L1 pair) rather than the bottom region the CBs take, the launch refuses: decline.
         if "circular buffers" not in str(exc):
             raise
-        for o in outs:
+        for o in {id(o): o for o in outs}.values():
             ttnn.deallocate(o)
         return _reject("cb_clash", x)
     STATS[0] += 1
+    if H and nch == 2:
+        return outs[0], outs[1], outs[4]
     if H:
         return tuple(outs[:3]), outs[3], outs[4]
     return outs[0]
+
+
+def ln_xgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid, eps=1e-5, pitch=False,
+                 bias_heads=False):
+    """`(xn, gate, bias)` of `layer_norm(x)` in one kernel, or None: the normed pair itself head-major
+    (`[B, H, S (+ 32), 32]`, chunk h = channels 32h..32h+31) beside the gate and bias `ln_qkvgb_heads` writes.
+
+    R4a (state/bzx/TRIATT-QKV.md): q, k and v are left to `triatt_sdpa.sdpa_fused_qkv(x_rows=S)`, which
+    projects them from xn inside the attention. `w` is `[K, 2c + 32]` = `[I | W_g | W_b]`: the identity block
+    passes the bf16-packed normed tile through the projection unchanged (one nonzero product per output,
+    exact at fp32 DEST), so xn is the tile the q/k/v projection of `ln_qkvgb_heads` would have read.
+    Plain (untransposed) read only, bf16 outputs."""
+    from .tenstorrent import is_wormhole
+    why = _check(x, w, ln_w, ln_b, ckc)
+    if why:
+        return _reject(why, x)
+    shp, pad = [int(d) for d in x.shape], [int(d) for d in x.padded_shape]
+    K = shp[-1]
+    c = n_heads * head_dim
+    if head_dim != TILE or c != K or list(w.shape) != [K, 2 * c + TILE] or not 0 < bias_channels <= TILE:
+        return _reject("xgb_weight_shape", x)
+    H, MT = c // TILE, pad[-2] // TILE
+    plan = _plan(K // TILE, int(w.padded_shape[-1]) // TILE, False, x.device(), grid[0] * grid[1])
+    if plan is None or plan[0] != 1:
+        return _reject("xgb_plan", x)
+    dev = x.device()
+    hp = head_pitch(MT) if pitch and shp[1] == MT * TILE else 0
+    hd = lambda: ttnn.allocate_tensor_on_device(ttnn.Shape([shp[0], n_heads, shp[1] + TILE * hp, head_dim]),  # noqa: E731
+                                                ttnn.bfloat16, ttnn.TILE_LAYOUT, dev, ttnn.DRAM_MEMORY_CONFIG)
+    xo, go = hd(), hd()
+    hm = bias_channels if (bias_heads and BIAS_HEADS["wormhole" if is_wormhole() else "blackhole"]
+                           and shp[0] == shp[1] and shp[0] % TILE == 0) else 0
+    if hm and _cb_bytes(K // TILE, plan[1], plan[2]) + (hm + 1) * MG.tile_bytes(ttnn.bfloat16) > _lcf(dev):
+        hm = 0
+    bshape = [1, bias_channels, shp[0], shp[1]] if hm else [shp[0], shp[1], bias_channels]
+    bo = ttnn.allocate_tensor_on_device(ttnn.Shape(bshape), ttnn.bfloat16, ttnn.TILE_LAYOUT, dev,
+                                        ttnn.DRAM_MEMORY_CONFIG)
+    # the writer keeps its five accessors; chunks 2 and 3 are never written under NCH 2
+    return _launch(x, w, ln_w, ln_b, [xo, go, xo, go, bo], grid, ckc, eps, H, MT, ("xgb", bias_channels), plan,
+                   None, hm, nch=2)
 
 
 def ln_proj(x, ln_w, ln_b, w, ckc, grid, eps=1e-5):

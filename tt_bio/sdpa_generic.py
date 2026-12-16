@@ -957,7 +957,7 @@ def build(device, q, k, v, mask, out, q_chunk_size, k_chunk_size, grid, ckc, sca
     Ct = proj_h = None
     if fuse_qkv is not None:
         x, w, x_buffer_factor = fuse_qkv
-        C = int(x.padded_shape[-1])
+        C = int(w.padded_shape[-2])   # the channels of x; a head-major x (FUSE_X_P) ends in 32
         assert C % TILE == 0, C
         Ct = C // TILE
         assert p["DHt"] == 1, ("the fold's K layout is the reader's tile-order transpose, which is "

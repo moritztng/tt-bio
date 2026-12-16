@@ -34,6 +34,9 @@ inline uint32_t row_of(uint32_t r0, uint32_t i) {
 #ifndef HP
 #define HP 0      // triatt_ln.head_pitch: head-major outputs at a head pitch of MT + 1 row tiles
 #endif
+#ifndef NCH
+#define NCH 4     // head-major chunks before the bias tile: 4 (q, k, v, g) or 2 (ln_xgb_heads: normed x, g)
+#endif
 #ifndef NQ
 #define NQ 0      // triatt_ln_b8: the first nq tiles (runtime arg 5: q, k, v) come bfp8 from c_2, the rest bf16 from c_4
 #endif
@@ -69,7 +72,7 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
     const auto ov = TensorAccessor(v_args, get_common_arg_val<uint32_t>(2));
     const auto og = TensorAccessor(g_args, get_common_arg_val<uint32_t>(3));
     const auto ob = TensorAccessor(b_args, get_common_arg_val<uint32_t>(4));
-    const uint32_t nq = NQ ? get_arg_val<uint32_t>(5) : 0, n_end = NQ ? get_arg_val<uint32_t>(6) : 4 * H + 1;
+    const uint32_t nq = NQ ? get_arg_val<uint32_t>(5) : 0, n_end = NQ ? get_arg_val<uint32_t>(6) : NCH * H + 1;
     const uint32_t hi_cb = NQ ? (uint32_t)tt::CBIndex::c_4 : out_cb;   // g, bias (NQ) or nothing
     const uint32_t tb_hi = get_tile_size(hi_cb);
     // HM: the bias tile arrives transposed (h rows, j columns) for the 16 b of a unit in turn. Row h of the tile for
@@ -92,7 +95,7 @@ void write_heads(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint
             const uint32_t s = src;
             src += (NQ && j >= nq) ? tb_hi : tb;
             if constexpr (ABL_W) continue;
-            switch (n / H) {
+            switch (n / H < NCH ? n / H : 4) {
                 case 0: noc_async_write_page(page, oq, s); break;
                 case 1: noc_async_write_page(page, ok, s); break;
                 case 2: noc_async_write_page(page, ov, s); break;
@@ -130,7 +133,7 @@ void write(uint32_t r0, uint32_t nrows, uint32_t out_cb, uint32_t tb, uint32_t n
     if constexpr (H == 0) {
         write_rows<NW, NWF>(r0, nrows, out_cb, tb, n0);
     } else {
-        static_assert(NWF == 4 * H + 1);
+        static_assert(NWF == NCH * H + 1);
         write_heads<H, MT, NW, 4>(r0, nrows, out_cb, tb, n0);
     }
 }

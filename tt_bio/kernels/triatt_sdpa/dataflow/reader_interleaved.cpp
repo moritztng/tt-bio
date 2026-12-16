@@ -439,6 +439,34 @@ void kernel_main() {
 
         for (uint32_t nb = local_batch_start; nb < local_batch_end; ++nb) {
             for (uint32_t nq = local_nh_start; nq < local_nh_end; ++nq) {
+#if defined(FUSE_X_P) || defined(FUSE_X_ABL)
+                // FUSE_X_P: x is head-major [B, Ct, FUSE_X_P tiles, 32] (triatt_ln.ln_xgb_heads), tile (row, c)
+                // of batch nb at page (nb * Ct + c) * FUSE_X_P + row; the CB keeps the row-major order.
+                // FUSE_X_ABL (bench only, output wrong by design): read only the rows row % 4 == nq % 4, the
+                // DRAM traffic of a perfect 4-way share of x[nb] across the head-cores.
+                cb_reserve_back(cb_x_in, Sqt * FUSE_QKV);
+                const uint32_t xw0 = get_write_ptr(cb_x_in);
+                uint32_t xbc = 0;
+                for (uint32_t row = 0; row < Sqt; ++row) {
+#ifdef FUSE_X_ABL
+                    if ((row & 3) != (nq & 3)) continue;
+#endif
+                    for (uint32_t c = 0; c < FUSE_QKV; ++c) {
+#ifdef FUSE_X_P
+                        const uint32_t page = (nb * FUSE_QKV + c) * FUSE_X_P + row;
+#else
+                        const uint32_t page = (nb * Sqt + row) * FUSE_QKV + c;
+#endif
+                        noc_async_read_tile(page, x_reader, xw0 + (row * FUSE_QKV + c) * x_tile_bytes);
+                        if (++xbc == barrier_threshold) {
+                            noc_async_read_barrier();
+                            xbc = 0;
+                        }
+                    }
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_x_in, Sqt * FUSE_QKV);
+#else
                 read_chunk_with_padding<x_tile_bytes>(
                     x_reader,
                     cb_x_in,
@@ -448,6 +476,7 @@ void kernel_main() {
                     Sqt,
                     FUSE_QKV,
                     barrier_threshold);
+#endif
             }
         }
 #else

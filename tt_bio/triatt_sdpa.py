@@ -893,7 +893,7 @@ def _fuse_reject(reason, shape):
 
 
 def sdpa_fused_qkv(x, w, bias, scale, n_heads, head_dim, q_chunk, k_chunk, ckc_default=None,
-                   x_buffer_factor=2, force=False):
+                   x_buffer_factor=2, force=False, x_rows=None, abl=False):
     """Triangle attention from the PRE-projection pair tensor, or `None` to decline.
 
     `x` is `[B, S, C]` and `w` its `[C, 3*n_heads*head_dim]` qkv weight, laid out exactly as
@@ -910,10 +910,18 @@ def sdpa_fused_qkv(x, w, bias, scale, n_heads, head_dim, q_chunk, k_chunk, ckc_d
     if not _ENABLED:
         return _fuse_reject("persistent_mask_off", [])
     shape = [int(d) for d in x.shape]
-    if len(shape) != 3 or len(bias.shape) != 4:
-        return _fuse_reject("rank", shape)
-    B, S, C = shape
-    S_pad = int(x.padded_shape[-2])
+    x_defs = {"FUSE_X_ABL": "1"} if abl else {}   # bench only: a perfect 4-way share of the x DRAM reads
+    if x_rows:
+        # head-major x `[B, C / 32, P * 32, 32]` (triatt_ln.ln_xgb_heads), `x_rows` real rows a head
+        if len(shape) != 4 or shape[-1] != 32 or len(bias.shape) != 4 or x_rows % 32:
+            return _fuse_reject("rank", shape)
+        B, S, C, S_pad = shape[0], x_rows, shape[1] * 32, x_rows
+        x_defs["FUSE_X_P"] = str(int(x.padded_shape[2]) // 32)
+    else:
+        if len(shape) != 3 or len(bias.shape) != 4:
+            return _fuse_reject("rank", shape)
+        B, S, C = shape
+        S_pad = int(x.padded_shape[-2])
     if C != n_heads * head_dim or head_dim != 32:
         # The reader's K read is a tile-ORDER transpose, which is the identity only at DHt == 1.
         return _fuse_reject("head_dim", shape)
@@ -969,7 +977,7 @@ def sdpa_fused_qkv(x, w, bias, scale, n_heads, head_dim, q_chunk, k_chunk, ckc_d
         SG.sdpa(dev, out, out, out, bias, out, q_chunk, k_chunk, grid, ckc, scale, split=split,
                 kernel_dir=KERNEL_DIR, mask_cb_tiles=persistent, kv_buffer_factor=kvbf,
                 fuse_qkv=(x, w, xbf),
-                defines_extra=_mask_defines(p["k_num_chunks"]))
+                defines_extra={**_mask_defines(p["k_num_chunks"]), **x_defs})
     except Exception as exc:  # noqa: BLE001
         ttnn.deallocate(out)
         if "circular buffers" not in str(exc):
