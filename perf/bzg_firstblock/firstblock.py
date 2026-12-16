@@ -41,6 +41,8 @@ def main() -> int:
     ap.add_argument("--blocks", type=int, default=4)
     ap.add_argument("--target", default="cfcb")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--feats-only", action="store_true",
+                    help="featurise the copies twice and report per-key digests; no fold")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     out_path = Path(a.out)
@@ -100,6 +102,29 @@ def main() -> int:
     out["feats_digests"] = [_feat_dig(b) for b in batches]
     out["feats_equal_across_folds"] = len(set(out["feats_digests"])) == 1
     dump()
+
+    if a.feats_only:
+        # Which feature tensor moves between two byte-identical inputs, and whether the same
+        # input featurised twice in one process gives the same tensors.
+        def per_key(b):
+            return {k: _dig(v) for k, v in b.items() if isinstance(v, torch.Tensor)}
+
+        keys0 = [per_key(b) for b in batches]
+        again = [to_batch(state.prepare(p, method=None, progress=state.pfn)[0], state.torch_device)
+                 for p in paths]
+        keys1 = [per_key(b) for b in again]
+        names = sorted(keys0[0])
+        out["feats_keys_differing_across_folds"] = [
+            n for n in names if len({k[n] for k in keys0}) > 1]
+        out["feats_keys_differing_on_refeaturise"] = [
+            n for n in names if any(a_[n] != b_[n] for a_, b_ in zip(keys0, keys1))]
+        out["feats_shapes"] = {n: list(batches[0][n].shape) for n in names}
+        out["done"] = True
+        dump()
+        print(json.dumps({k: out[k] for k in ("feats_equal_across_folds",
+                                              "feats_keys_differing_across_folds",
+                                              "feats_keys_differing_on_refeaturise")}))
+        return 0
 
     for i in range(a.blocks):
         seed_everything(a.seed)
