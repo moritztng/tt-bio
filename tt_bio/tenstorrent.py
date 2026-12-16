@@ -12836,8 +12836,8 @@ class TriangleMultiplication(Module):
                             out_l1_share = _l1_bank_share(a_chunk.shape, 1) // 1024 * 1088 if "x" in back_l1 else 0
                             live_free = _triatt_qkv._free_l1(self.device) - out_l1_share
                             # Outgoing (TA=0): depth=2, a_depth=2 fits 598.5 KB <= 602.5 KB (falls back to depth=1 if tight).
-                            # Incoming (TA=1): depth=2, a_depth=2, ag=4 fits 582.1 KB <= 602.5 KB (falls back to depth=1 if tight).
-                            sp, dep, ad, ag, bud = ((2, None, 2, 4, min(602000, live_free)) if defer_a
+                            # Incoming (TA=1): depth=2, a_depth=4, ag=4 fits 598.5 KB <= 602.5 KB (falls back to depth=1 if tight).
+                            sp, dep, ad, ag, bud = ((2, None, 4, 4, min(602000, live_free)) if defer_a
                                                     else (2, None, 2, 0, min(602000, live_free)))
                         else:
                             sp = bres_split

@@ -57,7 +57,7 @@ def main():
              dict(split=2, depth=None, a_depth=2, ta_ag=0, budget=602000, tail_split=4)),
             ("in_TA1_TB0", True, False,
              dict(split=2, depth=1, a_depth=2, ta_ag=4, budget=580 * 1024, tail_split=4),
-             dict(split=2, depth=None, a_depth=2, ta_ag=4, budget=602000, tail_split=4)),
+             dict(split=2, depth=None, a_depth=4, ta_ag=4, budget=602000, tail_split=4)),
         ]:
             # Bit-exactness check
             bmm_res.SPLIT_A = False
@@ -126,7 +126,7 @@ def main():
             ("out_TA0_TB1", False, True,
              dict(split=2, depth=None, a_depth=2, ta_ag=0, budget=602000, tail_split=4)),
             ("in_TA1_TB0", True, False,
-             dict(split=2, depth=None, a_depth=2, ta_ag=4, budget=602000, tail_split=4)),
+             dict(split=2, depth=None, a_depth=4, ta_ag=4, budget=602000, tail_split=4)),
         ]:
             for lbl, abl in [("real", 0), ("no_mm", 1), ("no_wr", 2), ("no_a", 4), ("no_b", 8), ("dm_only", 1), ("comp_only", 14)]:
                 fn = lambda abl=abl, ta=ta, tb=tb, kw=kw: bmm_res.matmul(

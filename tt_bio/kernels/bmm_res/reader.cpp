@@ -55,25 +55,32 @@ void kernel_main() {
             const uint32_t w0 = get_write_ptr(cb_b);
             const uint32_t rot = (c + j * 4) & 7;
             if constexpr (TB) {
-                // TB: pages are c*KT*NT + n*KT + k; looping n outer, k inner reads KT contiguous DRAM banks
-                // instead of striding by KT (which hits one DRAM bank for all NB columns when KT is a multiple of 8).
-                const uint32_t rn = rot % NB;
+                // TB: pages are c*KT*NT + n*KT + k; k is the stride-1 axis (page % 8 == k % 8 when KT % 8 == 0),
+                // so rotating k spreads all 120 cores evenly across all 8 DRAM banks on every read step.
+                const uint32_t rk = rot % KT;
+                const uint32_t rn = (rot >> 1) % NB;
                 for (uint32_t ni = 0; ni < NB; ++ni) {
                     const uint32_t lo = ni + rn < NB ? ni + rn : ni + rn - NB;
                     const uint32_t n = n0 + lo;
-                    for (uint32_t k = 0; k < KT; ++k) {
+                    for (uint32_t ki = 0; ki < KT; ++ki) {
+                        const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
 #ifndef BRES_NO_B
                         noc_async_read_page(c * KT * NT + n * KT + k, sb, w0 + (k * NB + lo) * tb);
 #endif
                     }
                 }
             } else {
-                const uint32_t rk = rot % KT;
+                // TB=0: pages are c*KT*NT + k*NT + n; n is the stride-1 axis (page % 8 == n % 8 when NT % 8 == 0),
+                // so rotating n spreads all 120 cores evenly across all 8 DRAM banks on every read step.
+                const uint32_t rk = (rot >> 1) % KT;
+                const uint32_t rn = rot % NB;
                 for (uint32_t ki = 0; ki < KT; ++ki) {
                     const uint32_t k = ki + rk < KT ? ki + rk : ki + rk - KT;
-                    for (uint32_t n = n0; n < n0 + NB; ++n) {
+                    for (uint32_t ni = 0; ni < NB; ++ni) {
+                        const uint32_t lo = ni + rn < NB ? ni + rn : ni + rn - NB;
+                        const uint32_t n = n0 + lo;
 #ifndef BRES_NO_B
-                        noc_async_read_page(c * KT * NT + k * NT + n, sb, w0 + (k * NB + (n - n0)) * tb);
+                        noc_async_read_page(c * KT * NT + k * NT + n, sb, w0 + (k * NB + lo) * tb);
 #endif
                     }
                 }
