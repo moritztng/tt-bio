@@ -74,6 +74,7 @@ def main() -> int:
     ap.add_argument("--spy-folds", type=int, default=2)
     ap.add_argument("--spy", default=None, help="py-spy binary; omit to skip the spy arm")
     ap.add_argument("--rate", type=int, default=200)
+    ap.add_argument("--timing-lock", default=None, help="flock taken after the cold fold, held to the end")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
 
@@ -169,6 +170,12 @@ def main() -> int:
                            for k, v in st.items()}}
 
     res["cold"] = one("cold"); flush()
+    if a.timing_lock:                      # JIT and load stay outside the shared timing window
+        import fcntl
+        lk = open(a.timing_lock, "a")
+        t0 = time.time(); fcntl.flock(lk, fcntl.LOCK_EX)
+        res["timing_lock_wait_s"] = round(time.time() - t0, 1)
+        res["loadavg_at_lock"] = open("/proc/loadavg").read().split()[:3]
     for i in range(a.warm):
         res["folds"].append(one(f"warm{i}")); flush()
         f = res["folds"][-1]
