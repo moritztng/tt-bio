@@ -19,7 +19,7 @@ export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2
 
 if [ "${NO_RESET:-0}" != "1" ]; then
   echo "reset chip=$CHIP $(date -u +%FT%TZ)" > "$S"
-  flock -w 300 /tmp/bzg-reset.lock tt-smi -r "$CHIP" >> "$L" 2>&1 || true
+  env -u TT_VISIBLE_DEVICES flock -w 300 /tmp/bzg-reset.lock tt-smi -r "$CHIP" >> "$L" 2>&1 || true
 fi
 
 cd "$(dirname "$(readlink -f "$0")")/../.."
