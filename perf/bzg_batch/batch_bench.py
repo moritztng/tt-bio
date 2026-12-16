@@ -184,10 +184,15 @@ def main() -> int:
         model.predict_args["diffusion_samples"] = 1
 
     # Leak test: same seed, same width, slot 0 identical whatever slot 1 holds.
-    same = run([batches[0], batches[0]])[0]["coords"]
+    # The same run gives the batch noise floor: slots 0 and 1 hold the SAME protein and differ only in
+    # which row of the batch's noise draw they got, which is exactly how a batched fold k > 0 differs
+    # from its B=1 run (one randn([B, ...]) hands row 0 the draw a randn([1, ...]) would have made).
+    pair = run([batches[0], batches[0]])
+    same = pair[0]["coords"]
     other = run([batches[0], batches[1]])[0]["coords"]
     out["leak_slot0_equal"] = bool(torch.equal(same, other))
     out["leak_slot0_max_abs"] = float((same - other).abs().max())
+    out["batch_noise_floor_ca_rmsd"] = _kabsch(_ca(pair[0], batches[0]), _ca(pair[1], batches[0]))
     Path(a.out).write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps({k: out[k] for k in ("seed_floor_ca_rmsd", "leak_slot0_equal", "leak_slot0_max_abs")}),
           flush=True)
