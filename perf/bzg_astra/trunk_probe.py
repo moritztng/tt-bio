@@ -354,13 +354,14 @@ def run_bmm_l1(dev, torch, ttnn, T, boltz2, args):
     arms = [
         ("dram", "", "", 0, None, 1, 2, 0),
         ("b_xy_mm", "b", "xy", 0, None, 1, 2, 0),
-        ("a_xy_bres2_ts1", "a", "xy", 2, 1, 1, 2, 0),
-        ("a_xy_bres2_ts2", "a", "xy", 2, 1, 2, 2, 0),
         ("a_xy_bres2_ts4", "a", "xy", 2, 1, 4, 2, 0),
         ("a_xy_bres2_ts4_ag16", "a", "xy", 2, 1, 4, 1, 16),
-        ("a_xy_bres3_d2_ts1", "a", "xy", 3, 2, 1, 1, 16),
-        ("a_xy_bres3_d2_ts4", "a", "xy", 3, 2, 4, 1, 16),
-        ("a_y_bres2_d2_ts4", "a", "y", 2, 2, 4, 1, 16),
+        ("a_xy_bres4_d2_ts1", "a", "xy", 4, 2, 1, 2, 16),
+        ("a_xy_bres4_d2_ts2", "a", "xy", 4, 2, 2, 2, 16),
+        ("a_xy_bres4_d2_ts2_ad1", "a", "xy", 4, 2, 2, 1, 16),
+        ("a_xy_bres4_d1_ts2", "a", "xy", 4, 1, 2, 2, 16),
+        ("a_xy_bres8_d2_ts1", "a", "xy", 8, 2, 1, 2, 16),
+        ("a_xy_bres8_d2_ts1_ag4", "a", "xy", 8, 2, 1, 2, 4),
     ]
 
     def set_arm(l1o, bl1, sp, dep, ts, ad, ag, abl=0):
@@ -464,7 +465,7 @@ def run_t2_probe(dev, torch, ttnn, T, boltz2, args):
     g_dr = put(g_t)
     z_base = put(z_t)
     wp, lw, lb = put(wp_t), put(lw_t.reshape(1, C)), put(lb_t.reshape(1, C))
-    grid = tuple(T.COMPUTE_GRID_MAIN)
+    grid0 = tuple(T.COMPUTE_GRID_MAIN)
     TT.T1_L1_BACK = "xy"
     with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
         cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
@@ -472,30 +473,32 @@ def run_t2_probe(dev, torch, ttnn, T, boltz2, args):
         ckc = T._mm_generic.ckc_args(cfg)
         why = TT.t2_eligible(y_l1, lw, lb, wp, g_dr, z_base)
         emit("t2_elig", why=why)
-        # Test T2 knobs: default, T2_MCAST, T2_PSIG, T2_ZW, and stage ablations (T2_ABL)
+        # (name, mcast_set, psig, zw, abl, grid)
         configs = [
-            ("default", 0, 0, False, 0),
-            ("mcast", 1, 0, False, 0),
-            ("psig1", 0, 1, False, 0),
-            ("psig2", 0, 2, False, 0),
-            ("zw", 0, 0, True, 0),
-            ("mcast_psig1_zw", 1, 1, True, 0),
-            ("abl_no_ln", 0, 0, False, 1),
-            ("abl_no_mm", 0, 0, False, 2),
-            ("abl_no_gate", 0, 0, False, 4),
-            ("abl_no_read", 0, 0, False, 8),
-            ("abl_no_write", 0, 0, False, 16),
+            ("default", set(), 0, False, 0, grid0),
+            ("mcast", {(4, 4)}, 0, False, 0, grid0),
+            ("psig1", set(), 1, False, 0, grid0),
+            ("psig2", set(), 2, False, 0, grid0),
+            ("zw", set(), 0, True, 0, grid0),
+            ("mcast_psig2", {(4, 4)}, 2, False, 0, grid0),
+            ("grid_12x9", set(), 0, False, 0, (12, 9)),
+            ("grid_11x10", set(), 0, False, 0, (11, 10)),
+            ("abl_no_ln", set(), 0, False, 1, grid0),
+            ("abl_no_mm", set(), 0, False, 2, grid0),
+            ("abl_no_gate", set(), 0, False, 4, grid0),
+            ("abl_no_read", set(), 0, False, 8, grid0),
+            ("abl_no_write", set(), 0, False, 16, grid0),
         ]
         control = None
-        for name, mc, ps, zw, abl in configs:
-            TT.T2_MCAST = mc
+        for name, mc, ps, zw, abl, gr in configs:
+            TT.T2_MCAST = set(mc)
             TT.T2_PSIG = ps
             TT.T2_ZW = zw
             TT.T2_ABL = abl
             z = ttnn.clone(z_base)
             s0 = TT.T2_STATS[0]
             try:
-                res = TT.fused_tail_ln(y_l1, lw, lb, wp, g_dr, z, ckc, grid)
+                res = TT.fused_tail_ln(y_l1, lw, lb, wp, g_dr, z, ckc, gr)
                 ttnn.synchronize_device(dev)
             except RuntimeError as exc:
                 emit("no_fit", arm=name, err=str(exc)[:180])
@@ -514,7 +517,7 @@ def run_t2_probe(dev, torch, ttnn, T, boltz2, args):
                 ttnn.synchronize_device(dev)
                 t0 = time.perf_counter_ns()
                 for i, z in enumerate(zs):
-                    TT.fused_tail_ln(y_l1, lw, lb, wp, g_dr, z, ckc, grid)
+                    TT.fused_tail_ln(y_l1, lw, lb, wp, g_dr, z, ckc, gr)
                     if i == args.calls // 2:
                         clock = clk()
                 ttnn.synchronize_device(dev)
@@ -525,11 +528,176 @@ def run_t2_probe(dev, torch, ttnn, T, boltz2, args):
                  ms=round(statistics.median(ts), 4), identical=eq,
                  max_abs=float((raw.float() - control.float()).abs().max()), mhz=clock,
                  load=round(os.getloadavg()[0], 2))
+        ttnn.deallocate(y_l1)
+        # Now test T2CM reading channel-major bf16 xcm directly from L1 (no permute_back_pk!)
+        xcm_t = y_t.permute(0, 3, 1, 2).contiguous()
+        y_bf16_l1 = put(y_t, ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG)
+        TT.T2_MCAST = set()
+        TT.T2_PSIG = 0
+        TT.T2_ZW = False
+        TT.T2_ABL = 0
+        z_ref = ttnn.clone(z_base)
+        TT.fused_tail_ln(y_bf16_l1, lw, lb, wp, g_dr, z_ref, ckc, grid0)
+        ttnn.synchronize_device(dev)
+        ref_bf16 = ttnn.to_torch(z_ref).reshape(z_t.shape).contiguous()
+        ttnn.deallocate(z_ref)
+        ttnn.deallocate(y_bf16_l1)
+        xcm_l1 = put(xcm_t, ttnn.bfloat16, ttnn.L1_MEMORY_CONFIG)
+        TT.T2CM = True
+        TT.T2CM_L1_X = True
+        # (name, min_p, s1k, grow, mcast, psig, gr)
+        cm_configs = [
+            ("t2cm_l1_p1", 1, 0, 0, set(), 0, grid0),
+            ("t2cm_l1_p2", 2, 0, 0, set(), 0, grid0),
+            ("t2cm_l1_p2_s1k", 2, 1, 0, set(), 0, grid0),
+            ("t2cm_l1_p2_s1k_grow", 2, 1, 1, set(), 0, grid0),
+            ("t2cm_l1_p2_s1k_mc", 2, 1, 1, {(4, 4)}, 0, grid0),
+            ("t2cm_l1_p2_s1k_12x9", 2, 1, 1, {(4, 4)}, 0, (12, 9)),
+            ("t2cm_l1_p4_grow", 4, 0, 1, {(4, 4)}, 0, grid0),
+        ]
+        for name, mp, s1k, grow, mc, ps, gr in cm_configs:
+            TT.T2CM_MIN_P = mp
+            TT.T2_S1K = s1k
+            TT.T2_GROW = grow
+            TT.T2_MCAST = set(mc)
+            TT.T2_PSIG = ps
+            z = ttnn.clone(z_base)
+            s0 = TT.T2CM_STATS[0]
+            try:
+                res = TT.fused_tail_ln_cm(xcm_l1, lw, lb, wp, g_dr, z, ckc, gr)
+                ttnn.synchronize_device(dev)
+            except RuntimeError as exc:
+                emit("no_fit", arm=name, err=str(exc)[:180])
+                ttnn.deallocate(z)
+                continue
+            served = TT.T2CM_STATS[0] - s0
+            if res is None:
+                emit("t2cm_unserved", arm=name, why=TT.t2cm_eligible(xcm_l1, lw, lb, wp, g_dr, z, ckc))
+                ttnn.deallocate(z)
+                continue
+            raw = ttnn.to_torch(z).reshape(z_t.shape).contiguous()
+            ttnn.deallocate(z)
+            ts = []
+            clock = 0
+            for rep in range(args.reps):
+                zs = [ttnn.clone(z_base) for _ in range(args.calls)]
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                for i, z in enumerate(zs):
+                    TT.fused_tail_ln_cm(xcm_l1, lw, lb, wp, g_dr, z, ckc, gr)
+                    if i == args.calls // 2:
+                        clock = clk()
+                ttnn.synchronize_device(dev)
+                ts.append((time.perf_counter_ns() - t0) / (1e6 * args.calls))
+                for z in zs:
+                    ttnn.deallocate(z)
+            emit("t2cm_arm", arm=name, served=served, ms=round(statistics.median(ts), 4),
+                 eq_bf16=bool(torch.equal(raw, ref_bf16)),
+                 max_abs_bf16=float((raw.float() - ref_bf16.float()).abs().max()),
+                 mhz=clock, load=round(os.getloadavg()[0], 2))
+
+
+def run_t1_grid(dev, torch, ttnn, T, boltz2, args):
+    from tt_bio import trimul_tail as TT, triatt_qkv
+    from perf.bzg_astra import placement as PL
+    emit("grid", kind="t1_grid", grid=tuple(T.COMPUTE_GRID_MAIN), free=triatt_qkv._free_l1(dev))
+    weights, z_t, mask_t = PL.fixture(torch)
+    mask_t.fill_(1)
+    base = ttnn.from_torch(z_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
+                           device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    m = ttnn.from_torch(mask_t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16,
+                        device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    # Test T1 standalone (via TriangleMultiplication stage timer or direct fused_in_ln) across grids + il + l1_out
+    with T.lever_scope(set(boltz2.BH_LEVERS_NORMAL)):
+        cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
+            dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
+        mod = T.TriangleMultiplication(False, weights, cfg)
+        mod.mask01 = True
+        ckc = T._mm_generic.ckc_args(cfg)
+        wpT, wgT, wgo = mod._t1_weights()
+        # (name, grid, il, nb, split, psig, l1_out, gmask)
+        arms = [
+            ("dram_12x10_16", (12, 10), 16, 2, 0, 0, "", False),
+            ("dram_12x9_16_sp", (12, 9), 16, 2, 1, 0, "", False),
+            ("a_12x10_4_n32_ps", (12, 10), 4, 32, 1, 1, "a", False),
+            ("a_12x9_4_n32_ps", (12, 9), 4, 32, 1, 1, "a", False),
+            ("a_11x10_4_n32_ps", (11, 10), 4, 32, 1, 1, "a", False),
+            ("a_10x10_4_n32_ps", (10, 10), 4, 32, 1, 1, "a", False),
+            ("a_12x9_8_n32_ps", (12, 9), 8, 32, 1, 1, "a", False),
+            ("a_11x10_8_n32_ps", (11, 10), 8, 32, 1, 1, "a", False),
+            ("a_12x9_16_n32_ps", (12, 9), 16, 32, 1, 1, "a", False),
+            ("a_12x10_4_n32_ps_gm", (12, 10), 4, 32, 1, 1, "a", True),
+            ("a_12x9_4_n32_ps_gm", (12, 9), 4, 32, 1, 1, "a", True),
+            ("a_12x9_4_n8_ps", (12, 9), 4, 8, 1, 1, "a", False),
+        ]
+        ctrl = None
+        live = []
+        for spec in arms:
+            name, gr, il, nb, sp, ps, l1o, gm = spec
+            TT.T1_GRID_OVERRIDE = gr
+            TT.T1_ROWS = il
+            TT.T1_NB = nb
+            TT.T1_SPLIT[(4, 8, 4)] = sp
+            TT.T1_PSIG = ps
+            TT.T1_L1_OUTPUT = l1o
+            TT.T1_GMASK = gm
+            TT.T1_MCAST[(4, 8, 4)] = 1
+            try:
+                it = TT.fused_in_ln(base, mod.norm_weight, mod.norm_bias, wpT, wgT, wgo, m, ckc, gr, mask01=True)
+                gout = next(it)
+                a, b = next(it)
+                ttnn.synchronize_device(dev)
+            except Exception as exc:
+                emit("no_fit", arm=name, err=str(exc)[:180])
+                continue
+            ra = ttnn.to_torch(a).contiguous()
+            rb = ttnn.to_torch(b).contiguous()
+            rg = ttnn.to_torch(gout).contiguous()
+            for t in (a, b, gout):
+                ttnn.deallocate(t)
+            if name == "dram_12x10_16":
+                ctrl = (ra, rb, rg)
+            eq = bool(torch.equal(ra, ctrl[0]) and torch.equal(rb, ctrl[1]) and torch.equal(rg, ctrl[2]))
+            emit("check", arm=name, eq=eq)
+            live.append(spec)
+        samples = {s[0]: [] for s in live}
+        for rep in range(args.reps + 1):
+            for name, gr, il, nb, sp, ps, l1o, gm in (live if rep % 2 == 0 else live[::-1]):
+                TT.T1_GRID_OVERRIDE = gr
+                TT.T1_ROWS = il
+                TT.T1_NB = nb
+                TT.T1_SPLIT[(4, 8, 4)] = sp
+                TT.T1_PSIG = ps
+                TT.T1_L1_OUTPUT = l1o
+                TT.T1_GMASK = gm
+                TT.T1_MCAST[(4, 8, 4)] = 1
+                ttnn.synchronize_device(dev)
+                t0 = time.perf_counter_ns()
+                clock = 0
+                for i in range(args.calls):
+                    it = TT.fused_in_ln(base, mod.norm_weight, mod.norm_bias, wpT, wgT, wgo, m, ckc, gr, mask01=True)
+                    gout = next(it)
+                    a, b = next(it)
+                    if i == args.calls // 2:
+                        clock = clk()
+                    for t in (a, b, gout):
+                        ttnn.deallocate(t)
+                ttnn.synchronize_device(dev)
+                ms = (time.perf_counter_ns() - t0) / (1e6 * args.calls)
+                if rep:
+                    samples[name].append((ms, clock, os.getloadavg()[0]))
+        base_rows = samples["dram_12x10_16"]
+        for name, rows in samples.items():
+            med = statistics.median(r[0] for r in rows)
+            d = statistics.median(r[0] - b[0] for r, b in zip(rows, base_rows))
+            emit("summary", arm=name, ms=round(med, 4), d_dram=round(d, 4),
+                 proj_s_560=round(d * 560 / 1000, 4),
+                 mhz=statistics.median(r[1] for r in rows), max_load=round(max(r[2] for r in rows), 2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kind", choices=("triatt", "transition", "trimul_split", "bmm_l1", "t2_probe"), required=True)
+    parser.add_argument("--kind", choices=("triatt", "transition", "trimul_split", "bmm_l1", "t2_probe", "t1_grid"), required=True)
     parser.add_argument("--calls", type=int, default=6)
     parser.add_argument("--reps", type=int, default=6)
     args = parser.parse_args()
@@ -543,7 +711,7 @@ def main():
     dev = T.get_device()
     try:
         {"triatt": run_triatt, "transition": run_transition, "trimul_split": run_trimul_split,
-         "bmm_l1": run_bmm_l1, "t2_probe": run_t2_probe}[args.kind](
+         "bmm_l1": run_bmm_l1, "t2_probe": run_t2_probe, "t1_grid": run_t1_grid}[args.kind](
             dev, torch, ttnn, T, boltz2, args)
     finally:
         ttnn.close_device(dev)

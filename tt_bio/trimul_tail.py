@@ -1513,6 +1513,7 @@ def fused_tail_ln(x, ln_w, ln_b, wp, g, resid, ckc, grid, eps=1e-5, wg=None, mov
 # T2 on the permuted tensor; T2CM had its own reader / writer until T2m's whole-tile staging read
 # matched it (Blackhole c128, N 512 4.51 vs 4.64 ms, N 1024 level, bit-exact).
 T2CM = False            # bench switch, as T2
+T2CM_L1_X = False       # bench switch: allow interleaved L1 xcm in t2cm_eligible
 T2CM_STATS = [0, 0]     # served, declined (lever on)
 
 
@@ -1550,7 +1551,8 @@ def t2cm_eligible(xcm, ln_w, ln_b, wp, g, resid, ckc=None, wg=None, ex=None, pre
         if t.dtype != ttnn.bfloat16 and not b8:
             return "dtype"
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
-            return "memcfg"
+            if not (T2CM_L1_X and t is xcm and t.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED):
+                return "memcfg"
     xs, xps = [int(d) for d in xcm.shape], [int(d) for d in xcm.padded_shape]
     if len(xs) != 4 or xs[0] != 1 or xs[2] != xs[3] or xs != xps or xs[2] % TILE:
         return "cm_shape"
@@ -2317,12 +2319,13 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     w8 = bool(t1_w8(wpT, wgT, wgo))
     pkey = (int(x.shape[-1]) // TILE, 2 * C // TILE, int(wgo.shape[-1]) // TILE)
     groups, il = t1_plan(pkey, w8)
+    grid = tuple(T1_GRID_OVERRIDE) if globals().get("T1_GRID_OVERRIDE") else grid
     il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
     b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
     fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
     # A binary mask may be folded after the multiply even with separate p and g.
     # Require explicit caller knowledge and the one-group layout for this probe.
-    if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or T1_L1_OUTPUT != "b"):
+    if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or T1_L1_OUTPUT not in ("a", "b")):
         raise ValueError("gather mask probe requires binary mask and single-group b placement")
     gm = mask is not None and (fg or T1_GMASK)
     nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp)
