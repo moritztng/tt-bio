@@ -19,9 +19,13 @@ X="$PY perf/of3_4xpd/xmodel_ab.py --model boltz2 --tree $WT --size 512"
 log "chain start pid $$"
 step census_normal 3600 $PY perf/bzx_census/census.py --reps 3 --phase-reps 2 --out $O/census_normal.json
 step census_fast 3600 $PY perf/bzx_census/census.py --fast --reps 3 --phase-reps 2 --out $O/census_fast.json
+step abtrace_normal 3600 $X --repeat 3 --ab-trace --label abtrace --out $O/abtrace_normal.json
+step census2_normal 3600 $PY perf/bzx_census/census.py --reps 3 --phase-reps 2 --out $O/census2_normal.json
+step census2_fast 3600 $PY perf/bzx_census/census.py --fast --reps 3 --phase-reps 2 --out $O/census2_fast.json
+step replay_normal 3600 $PY perf/bzx_census/replay.py --out $O/replay_normal.json
+step replay_fast 3600 $PY perf/bzx_census/replay.py --fast --out $O/replay_fast.json
 locked timed_normal 3600 $X --repeat 4 --label normal --out $O/timed_normal.json
 locked timed_fast 3600 $X --repeat 4 --label fast --fast --out $O/timed_fast.json
-step abtrace_normal 3600 $X --repeat 3 --ab-trace --label abtrace --out $O/abtrace_normal.json
 locked abl_rec0 3600 $X --repeat 3 --recycles 0 --label rec0 --out $O/abl_rec0.json
 locked abl_steps100 3600 $X --repeat 3 --steps 100 --label steps100 --out $O/abl_steps100.json
 log "chain done"

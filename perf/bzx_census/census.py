@@ -72,8 +72,10 @@ def main() -> int:
     cnt = {"n": 0}
     stack = []
 
+    _syncdev = ttnn.synchronize_device          # bound before the op counters wrap ttnn
+
     def sync():
-        ttnn.synchronize_device(T.get_device())
+        _syncdev(T.get_device())
 
     capturing = {"on": False}
     _cap = T.capture_trace
@@ -88,7 +90,7 @@ def main() -> int:
 
     def wrap(key0, fn):
         def w(*args, **kw):
-            if capturing["on"]:
+            if capturing["on"] or key0 in stack:   # inside a capture, or a recursive call: no double count
                 return fn(*args, **kw)
             key = f"diff/{key0}" if f"{B2}:AtomDiffusion.sample" in stack and "AtomDiffusion" not in key0 else key0
             sync()
