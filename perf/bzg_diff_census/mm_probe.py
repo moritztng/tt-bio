@@ -26,6 +26,7 @@ for p in (ROOT, ROOT / "perf"):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=20)
+    ap.add_argument("--shapes", default="token_qkv,token_trans,cond_sig,cond_plain")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import torch
@@ -54,7 +55,7 @@ def main() -> int:
         return r, round(1e3 * statistics.median(ts), 4)
 
     with during(period=0.5) as clk:
-        for name, (K, N, has_b, act) in shapes.items():
+        for name, (K, N, has_b, act) in ((k, shapes[k]) for k in a.shapes.split(",")):
             xt = torch.randn(8, 512, K) * 0.5
             wt = torch.randn(K, N) / K ** 0.5
             bt = torch.randn(N) * 0.1
@@ -69,6 +70,8 @@ def main() -> int:
                 "lofi": lambda: ttnn.linear(x, w, compute_kernel_config=ckc("LoFi"), core_grid=T.CORE_GRID_MAIN, **kw),
                 "w_bfp8": lambda: ttnn.linear(x, w8, compute_kernel_config=ckc("HiFi4"), core_grid=T.CORE_GRID_MAIN, **kw),
             }
+            # the in-fold call: no core_grid, ttnn picks the program config (the DiT conditioning block)
+            arms["auto_grid"] = lambda: ttnn.linear(x, w, compute_kernel_config=ckc("HiFi4"), **kw)
             xl = ttnn.to_memory_config(x, L1)
             arms["in0_l1"] = lambda: ttnn.linear(xl, w, compute_kernel_config=ckc("HiFi4"), core_grid=T.CORE_GRID_MAIN, **kw)
             if N <= 3072:
