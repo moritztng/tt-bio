@@ -1,0 +1,8 @@
+{"ev": "start", "arch": "Arch.BLACKHOLE", "n": 512, "cz": 128, "heads": 4, "R": 32, "free_l1": 1461760}
+{"ev": "check", "arm": "base", "gop": [1, 0], "equal_base": true, "rel_rms_f64": 0.007458162050697445, "max_abs_f64": 0.01804349238074643}
+{"ev": "check", "arm": "pipe1", "gop": [1, 0], "equal_base": true, "rel_rms_f64": 0.007458162050697445, "max_abs_f64": 0.01804349238074643}
+{"ev": "check", "arm": "pipe2", "gop": [1, 0], "equal_base": true, "rel_rms_f64": 0.007458162050697445, "max_abs_f64": 0.01804349238074643}
+{"ev": "check", "arm": "wmc", "gop": [1, 0], "equal_base": true, "rel_rms_f64": 0.007458162050697445, "max_abs_f64": 0.01804349238074643}
+{"ev": "check", "arm": "pg", "gop": [1, 0], "equal_base": false, "rel_rms_f64": 0.007011344416575198, "max_abs_f64": 0.01848693231813492}
+{"ev": "check", "arm": "pipe2_wmc", "gop": [1, 0], "equal_base": true, "rel_rms_f64": 0.007458162050697445, "max_abs_f64": 0.01804349238074643}
+{"ev": "timing", "arms": {"base": {"ms_med": 1.5537, "ms_min": 1.5514, "vs_base_ms": 0.0}, "pipe1": {"ms_med": 1.4852, "ms_min": 1.4683, "vs_base_ms": -0.0685}, "pipe2": {"ms_med": 1.3439, "ms_min": 1.3372, "vs_base_ms": -0.2098}, "wmc": {"ms_med": 1.5539, "ms_min": 1.545, "vs_base_ms": 0.0002}, "pg": {"ms_med": 1.3858, "ms_min": 1.3787, "vs_base_ms": -0.1679}, "pipe2_wmc": {"ms_med": 1.3442, "ms_min": 1.3376, "vs_base_ms": -0.2095}}, "aiclk": {"0": {"min": 1350, "max": 1350, "median": 1350, "n": 1}}, "calls": 16, "reps": 8}
