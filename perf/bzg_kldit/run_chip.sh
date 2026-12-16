@@ -24,7 +24,7 @@ mkdir -p "$TT_METAL_CACHE"
 
 cd "$R/tt-bio"
 echo "start $(date -u +%FT%TZ) chip=$CHIP cmd=$*" > "$S"
-setsid flock "/tmp/bzg-chip-$CHIP.lock" taskset -c "$CHIP,$((CHIP + 32))" timeout 3000 "$@" > "$L" 2>&1 < /dev/null &
+setsid flock "/tmp/bzg-chip-$CHIP.lock" taskset -c "$CHIP,$((CHIP + 32))" timeout --foreground 3000 "$@" > "$L" 2>&1 < /dev/null &
 J=$!
 echo "pid $J" >> "$S"
 while kill -0 "$J" 2>/dev/null; do

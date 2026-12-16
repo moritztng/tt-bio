@@ -440,3 +440,43 @@ def test_signed_spec_edits_the_models_own_set(monkeypatch):
     monkeypatch.delenv("TT_BIO_LEVERS")
     assert T.model_levers(normal=own) == own
     assert T.parse_levers("+opm_b8") == {"opm_b8"}
+
+
+def test_dit_cond_l1_cfg_grids_and_guards(monkeypatch):
+    """`dit_cond_l1` picks a kb=2 2D mcast ProgramConfig across BH 11x10/12x10/13x10 grids at B=8 S=512
+    and declines narrow batches, Wormhole, `dit_cond_grid`, and shapes exceeding the 1 MB CB reserve."""
+    import types
+    import ttnn
+
+    def make_dt(gx, gy):
+        dt = object.__new__(T.DiffusionTransformer)
+        dt.atom_level = False
+        dt.dim = 768
+        dt.device = types.SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(gx, gy))
+        return dt
+
+    def fake_s(b, s, d=768):
+        return types.SimpleNamespace(dtype=ttnn.bfloat16, shape=(b, s, d), padded_shape=(b, s, d))
+
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    monkeypatch.setattr(T, "_l1_fits", lambda nbytes, mult=1.0, reserve=0:
+                        (nbytes / 120) * mult + reserve <= 1461760)
+    with T.levers("dit_cond_l1,adaln_mod"):
+        for gx, gy, exp_gx in ((11, 10, 8), (12, 10, 12), (13, 10, 12)):
+            cfg = make_dt(gx, gy)._cond_l1_cfg(fake_s(8, 512))
+            assert cfg is not None
+            assert cfg.in0_block_w == 2
+            assert int(cfg.compute_with_storage_grid_size.x) == exp_gx
+            assert int(cfg.compute_with_storage_grid_size.y) == gy
+            assert cfg.per_core_M % cfg.out_subblock_h == 0
+            assert cfg.per_core_N % cfg.out_subblock_w == 0
+        # Narrower batches and oversized wide shapes decline cleanly
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(1, 512)) is None
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 384)) is None
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 768)) is None
+        monkeypatch.setattr(T, "is_wormhole", lambda: True)
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
+    monkeypatch.setattr(T, "is_wormhole", lambda: False)
+    with T.levers("dit_cond_l1,dit_cond_grid,adaln_mod"):
+        assert make_dt(12, 10)._cond_l1_cfg(fake_s(8, 512)) is None
+
