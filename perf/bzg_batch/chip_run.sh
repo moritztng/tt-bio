@@ -36,7 +36,11 @@ flock -x 9
 # revived). Wait for the heartbeat, not for a fixed sleep. On .33 the UMD index is the /dev node + 8.
 NODE=${NODE:-$((CHIP - 8))}
 hb() { cat "/sys/class/tenstorrent/tenstorrent!$NODE/tt_heartbeat" 2>/dev/null; }
+# AND reset ONLY a chip whose ARC is dead: a reset takes the ARC down for ~30-60 s, so resetting a live chip
+# before every launch is what left all eight of this row's chips dead at 14:34Z and again at 14:56Z. A chip
+# that is alive but refuses `open_device` (the dirty-after-exit case) is reset by the caller's next attempt.
 for i in 1 2 3; do
+  [ "$(hb)" != 4294967295 ] && break
   flock -x /tmp/bzg-reset.lock -c "timeout 300 tt-smi -r $CHIP >> $ROW/reset_c$CHIP.log 2>&1"
   for _ in $(seq 1 12); do sleep 5; [ "$(hb)" != 4294967295 ] && break; done
   [ "$(hb)" != 4294967295 ] && break
