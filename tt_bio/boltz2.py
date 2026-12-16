@@ -6089,6 +6089,7 @@ class Boltz2(nn.Module):
         except StopIteration as done:
             return done.value
 
+    @_under_levers
     def forward_many(
         self,
         feats_list: list,
