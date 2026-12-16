@@ -133,6 +133,17 @@ ALWI void sigmoid_poly_tile(uint32_t idst) {
 }
 
 template <uint32_t V = 1>
+ALWI void sigmoid_poly_tile_noinit(uint32_t idst) {
+    MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
+        []() __attribute__((always_inline)) { ckernel::sfpu::_sig_rows_<V, false>(); }, idst, (int)VectorMode::RC)));
+}
+
+template <uint32_t V = 1>
+ALWI void sigmoid_poly_init() {
+    MATH((ckernel::sfpu::_sig_init_<V>()));
+}
+
+template <uint32_t V = 1>
 ALWI void silu_poly_v_tile(uint32_t idst) {
     MATH((ckernel::sfpu::_sig_init_<V>()));
     MATH((_llk_math_eltwise_unary_sfpu_params_<false>(
@@ -162,7 +173,7 @@ ALWI void gate_poly_tile_pack(uint32_t ip) {
 // Same as gate_poly_tile_pack without _llk_math_eltwise_unary_sfpu_start_'s STALLWAIT(STALL_SFPU, MATH),
 // which serializes TRISC_PACK SFPU behind TRISC_MATH FPU on the opposite DST half. Caller must have already
 // waited on MATH_PACK with STALL_SFPU | STALL_CFG before invoking.
-#if defined(TRISC_PACK) && defined(GATE_PACK_THREAD)
+#if defined(TRISC_PACK) && (defined(GATE_PACK_THREAD) || defined(T1_PSIG) || defined(T2_PSIG) || defined(WS_PACK_SILU) || defined(TAIL_PG))
 namespace ckernel {
 namespace sfpu {
 template <uint32_t V, uint32_t GAP>
@@ -179,9 +190,34 @@ ALWI void _gate_poly_pack_nostall_(uint32_t ip) {
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
     math::clear_dst_reg_addr();
 }
+
+template <uint32_t V, bool DO_INIT = true>
+ALWI void _sigmoid_poly_pack_nostall_(uint32_t idst) {
+    if constexpr (DO_INIT) _sig_init_<V>();
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(idst);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::CFGEXU);
+#pragma GCC unroll 0
+    for (int face = 0; face < 4; face++) {
+        _sig_rows_<V, false, 0>();
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+    }
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    math::clear_dst_reg_addr();
+}
 }  // namespace sfpu
 }  // namespace ckernel
 #endif
+
+template <uint32_t V = 1>
+ALWI void sigmoid_poly_pack_init() {
+    PACK((ckernel::sfpu::_sig_init_<V>()));
+}
+
+template <uint32_t V = 1, bool DO_INIT = true>
+ALWI void sigmoid_poly_tile_pack_nostall(uint32_t idst) {
+    PACK((ckernel::sfpu::_sigmoid_poly_pack_nostall_<V, DO_INIT>(idst)));
+}
 
 #ifdef GATE_PACK_THREAD
 template <uint32_t V, uint32_t GAP>
