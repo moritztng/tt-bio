@@ -1126,7 +1126,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
            "triatt_head_groups", "triatt_tail_free", "small_mm",
            "apb_qkvg", "dit_q128", "pz_rows_dev", "trimul_t1_il4", "trimul_t1_il4g", "trimul_t2_wmc", "ws_hsplit_wmc", "ws_hsplit_seed", "ws_hsplit_mmred", "triatt_tail_wmc", "triatt_tail_zt",
            "dit_mmgate", "triatt_tail_t_pipe", "apb_sdpa", "apb_qkvf", "triatt_stream", "triatt_pack_grid", "triatt_tail_pg",
-           "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail", "trimul_dram_chunk")
+           "pwa_heads", "pwa_mm_hifi3", "pair_recycle", "triatt_sdpa_tail")
 # Named but in no shared mode set until their fold grade puts them in one. ESMFold2's own --fast set
 # (esmfold2_runtime.LEVERS_FAST) names trimul_b8in and the ef2_* switches, graded on ESMFold2's fold. AF2 names
 # triatt_tail_bias and pair_mm in its own set: graded on AF2-IG only, and each would reach any other
@@ -1145,7 +1145,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"trimul_dram_chunk", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -2549,26 +2549,6 @@ def _trimul_route_n(seq_len: int, batch: int) -> int:
     return int(seq_len * batch ** 0.5) if batch > 1 and lever("pair_batch") else seq_len
 
 
-# Live DRAM a single [batch, chunk, seq, seq] chunk tensor may occupy on the DRAM trimul path
-# (`trimul_dram_chunk`). 128 MiB buys chunk 128 at 512 tokens and chunk 64 at 1024, where the
-# default 32 runs four and sixteen chunk iterations.
-TRIMUL_DRAM_CHUNK_BUDGET = 128 * 1024 * 1024
-
-
-def _trimul_chunk_clamp(c: int, seq_len: int, hidden: int, batch: int) -> int:
-    """`c` lowered to the tuned cap and below any width already seen to clash at this shape.
-
-    Issue 11: the L1 budget is a 130-core calibration, and a tighter grid learns its ceiling from
-    the clash itself. Monotonic -- a narrower chunk always holds less -- so below a recorded clash
-    is the safe side, and narrowing is bit-exact, so this can never move an output."""
-    while _TRIMUL_CHUNK_CAP and c > _TRIMUL_CHUNK_CAP and c > TRIANGLE_MULT_CHUNK_SIZE:
-        c //= 2
-    failed = _TRIMUL_CHUNK_CLASH.get(_trimul_chunk_key(seq_len, hidden, batch))
-    while failed is not None and c >= failed and c > TRIANGLE_MULT_CHUNK_SIZE:
-        c //= 2
-    return c
-
-
 def _trimul_chunk_size(seq_len: int, hidden: int, batch: int = 1) -> int:
     """Hidden-channel chunk width for the trimul at this sequence length and batch.
 
@@ -2596,22 +2576,7 @@ def _trimul_chunk_size(seq_len: int, hidden: int, batch: int = 1) -> int:
     the chunk width is a partition of an independent-channel sum, bit-exact at every width.
     """
     if seq_len > _trimul_l1_max_seq():
-        if not lever("trimul_dram_chunk"):
-            return TRIANGLE_MULT_CHUNK_SIZE
-        # On the DRAM path nothing here is an L1 fit, so the width is bound by the live DRAM
-        # footprint of one chunk tensor, [batch, chunk, seq, seq] priced at bf16 even under
-        # bfloat8_b so the number is a bound. Widening deletes whole chunk iterations -- each a
-        # four-way unpack, two gated multiplies, two channel moves, a transpose and a concat --
-        # and no arithmetic: the width is a partition of an independent-channel sum, bit-exact
-        # at every width (perf/trunk_layout/trimul_chunk_ab.py). The in-projection does not
-        # re-read the pair input per chunk either way (`_trimul_inproj_group` fuses the loop),
-        # so this trades DRAM footprint for program launches and nothing else. A width DRAM
-        # refuses is narrowed by the call site's own OOM retry, which re-enters here.
-        c = TRIANGLE_MULT_CHUNK_SIZE
-        while (hidden % (c * 2) == 0
-               and batch * (c * 2) * seq_len * seq_len * 2 <= TRIMUL_DRAM_CHUNK_BUDGET):
-            c *= 2
-        return _trimul_chunk_clamp(c, seq_len, hidden, batch)
+        return TRIANGLE_MULT_CHUNK_SIZE
     gx, gy = COMPUTE_GRID_MAIN
     budget = TRIANGLE_MULT_L1_CHUNK_BUDGET * gx * gy / (COMPUTE_GRID_X_13 * 10)
     if _IS_SMALL_GRID:
@@ -2637,7 +2602,16 @@ def _trimul_chunk_size(seq_len: int, hidden: int, batch: int = 1) -> int:
     _sq = (-(-int(seq_len) // 32) * 32) if _IS_SMALL_GRID else seq_len
     while hidden % (c * 2) == 0 and batch * (c * 2) * _sq * _sq <= budget:
         c *= 2
-    return _trimul_chunk_clamp(c, seq_len, hidden, batch)
+    while _TRIMUL_CHUNK_CAP and c > _TRIMUL_CHUNK_CAP and c > TRIANGLE_MULT_CHUNK_SIZE:
+        c //= 2
+    # Clamp below any width already seen to clash at this exact call shape (issue
+    # 11): the budget is a 130-core calibration, and a tighter grid learns its
+    # ceiling from the clash itself. Monotonic: a narrower chunk always holds less
+    # L1, so below a recorded clash is the safe side.
+    failed = _TRIMUL_CHUNK_CLASH.get(_trimul_chunk_key(seq_len, hidden, batch))
+    while failed is not None and c >= failed and c > TRIANGLE_MULT_CHUNK_SIZE:
+        c //= 2
+    return c
 
 
 @lru_cache(maxsize=None)
