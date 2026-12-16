@@ -49,7 +49,7 @@ void kernel_main() {
 #endif
                 }
 #endif
-                noc_async_write_barrier();
+                noc_async_writes_flushed();
                 cb_pop_front(cb_out, W);
             }
         }
@@ -60,4 +60,5 @@ void kernel_main() {
     if (tail_rc > 0) {
         run_unit(tail_u, tail_r0, tail_rc);
     }
+    noc_async_write_barrier();
 }
