@@ -12803,10 +12803,20 @@ class TriangleMultiplication(Module):
                     back_l1 = _trimul_tail.T1_L1_BACK
                     if back_l1 and (branch != "t1" or back_l1 not in ("x", "y", "xy")
                                     or tuple(a_chunk.shape) != (1, 128, 512, 512)
-                                    or _trimul_tail.T1_L1_OUTPUT not in ("", "b")
+                                    or _trimul_tail.T1_L1_OUTPUT not in ("", "a", "b")
                                     or not x8(out_mc) or not self._x8t_out()):
                         raise ValueError("unsupported triangle back placement experiment")
-                    if not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
+                    bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
+                    if bres_split and branch == "t1":
+                        x_chunk = _bmm_res.matmul(
+                            a_chunk, b_chunk,
+                            compute_kernel_config=_trimul_einsum_ckc(self.compute_kernel_config),
+                            transpose_a=defer_a, transpose_b=defer_b, split=bres_split,
+                            budget=getattr(_bmm_res, "FORCE_BUDGET", 580 * 1024),
+                            depth=getattr(_bmm_res, "FORCE_DEPTH", None),
+                            out_dtype=ttnn.bfloat8_b if x8(out_mc) else ttnn.bfloat16,
+                            out_memory_config=ttnn.L1_MEMORY_CONFIG if "x" in back_l1 else out_mc)
+                    elif not back_l1 and _trimul_bres_serves(out_mc, program_config, prod(list(a_chunk.shape)[:-2])):
                         x_chunk = _bmm_res.matmul(
                             a_chunk, b_chunk,
                             compute_kernel_config=_trimul_bres_ckc(self.compute_kernel_config),
