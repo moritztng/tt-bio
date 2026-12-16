@@ -991,7 +991,7 @@ T2_BLOCK = {(12, 12): (2, 12, 1, 2, 1), (8, 12): (2, 12, 1, 2, 1)}
 # (kt, nt) keys whose plain-form T2 reads Wp, gamma and beta on one core and multicasts them (reader_ln /
 # reader_moved T2MCAST, common/weight_mcast.hpp) instead of every core pulling the same 228 KB: RFD4's tail.
 # Same bytes in the same CBs, bit-identical. A/B knob (stack_ab --base-set "trimul_tail.T2_MCAST=set()").
-T2_MCAST = {(8, 12)}
+T2_MCAST = {(8, 12), (4, 4)}
 # T2_ZW: the plain-form T2's z read moves from the reader to the writer, which prefetches the next block's z rows
 # while compute works and then writes the block in place. Same bytes into the same CB, bit-identical. T2 is bound on
 # its reader (x, g and z on one RISC), the writer idles. Taken at T2_ZW_KEYS: c_z 320 runs a trimul call 1.011-1.017x
@@ -1000,7 +1000,7 @@ T2_MCAST = {(8, 12)}
 # bound and the call at 1024 tokens is 1.6-2.9 % faster without ZW (768 flat, 512 3.7 % slower; mol1
 # evidence/bh/mulroof.md). T2_ZW (bench) forces it at every key and size.
 T2_ZW = env_flag("TT_BIO_T2_ZW", False)
-T2_ZW_KEYS = {(10, 10)}
+T2_ZW_KEYS = {(10, 10), (4, 4)}
 T2_ZW_MAX_ROWS = 768 * 768
 
 
@@ -1132,7 +1132,7 @@ def t2_eligible(x, ln_w, ln_b, wp, g, resid, wg=None, copy=None, stream16=False)
         if t.memory_config() != ttnn.DRAM_MEMORY_CONFIG and not (
                 (t is x or t is g) and t.memory_config() == ttnn.L1_MEMORY_CONFIG
                 and (lever("pair_tail_small") or (t is g and T1_L1_OUTPUT == "g")
-                     or (t is x and "y" in T1_L1_BACK))):
+                     or (t is x and (T1_L1_BACK == "auto" or "y" in T1_L1_BACK)))):
             return "memcfg"
     return _t2_shape_why([int(d) for d in x.shape], [int(d) for d in x.padded_shape],
                          ln_w, ln_b, wp, g, resid, wg, res32=copy is not None or stream16)
@@ -1768,7 +1768,8 @@ def _t1_psig():
     """T1's gate sigmoid on the packer thread's SFPU (lever trimul_t1_psig): the same sigmoid_poly on the same
     values, so a, b and g_out are bit-identical, but it overlaps the FPU's next [a|b] matmul block instead of
     following it. Needs the polynomial sigmoid; off under RNE bit 1, which rounds DST on the math thread first."""
-    return bool((T1_PSIG or _lever("trimul_t1_psig")) and _sigpoly() and not RNE & 2)
+    on = _lever("trimul_t1_psig") if T1_PSIG is None else T1_PSIG
+    return bool(on and _sigpoly() and not RNE & 2)
 
 
 def t1_plan(key, w8=False):
@@ -1871,13 +1872,13 @@ T1_WIDE_LEVERS = ("trimul_t1_c256", "trimul_t1_c320", "trimul_t1_c384", "trimul_
 T1_RB = 8                         # z row tiles per reader barrier
 T1_SBW = 4                        # DST tiles per matmul block (half-sync fp32 DST holds 4)
 T1_ABL = 0                        # bench-only stage-skip bits (kernels/trimul_in_t1 ABL); 0 = the real T1
-# Bench only, perf/bzg_astra/placement.py. Keep T1 -> matmul -> T2 intact.
-T1_L1_OUTPUT = ""                 # a, b, g, or ab (direct face-row writes)
-T1_L1_BACK = ""                   # x (contraction), y (moved x), or xy, bfp8 placement probe
+# L1 operand placement for Boltz-2 512-token c_z=128 on BH ("auto" places a + bfp8 x/y in L1 when free L1 fits; "" = DRAM).
+T1_L1_OUTPUT = "auto"             # "auto", "", or explicit a, b, g, ab
+T1_L1_BACK = "auto"               # "auto", "", or explicit x, y, xy
 T1_NOG = 0                        # bench-only: no launch computes or writes g_out (NG 0), the price of T1 without it
 T1_LN_BLK = 1                     # channel tiles per dest acquire in T1's LayerNorm (ln_prologue.hpp LN_BLK), bit-identical
-T1_PSIG = 0                       # bench knob for lever trimul_t1_psig (kernels/trimul_in_t1 T1_PSIG)
-T1_PSIG_FIRST = False             # A/B knob: run g + packer sigmoid before p matmul so IL == SBW overlaps
+T1_PSIG = None                    # tri-state override for lever trimul_t1_psig (None = follow lever, 0/1 = force)
+T1_PSIG_FIRST = True              # run g + packer sigmoid before p matmul so IL == SBW overlaps (bit-exact)
 T1_B8 = 0                         # bench knob: a and b as bfp8 (lever trimul_t1b8 in a model)
 T1_C256 = 0                       # bench knob: the c_z 256 / 384 plans without their levers
 # Output tiles T1's writer gathers per read barrier (a divisor of 32) by plan key, where L1 holds the staging
@@ -2343,39 +2344,59 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
     w8 = bool(t1_w8(wpT, wgT, wgo))
     pkey = (int(x.shape[-1]) // TILE, 2 * C // TILE, int(wgo.shape[-1]) // TILE)
     groups, il = t1_plan(pkey, w8)
-    grid = tuple(T1_GRID_OVERRIDE) if globals().get("T1_GRID_OVERRIDE") else grid
-    il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
-    grid = t1_grid(grid, B * (S // TILE) ** 2 * (32 // il))
-    b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
-    fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
-    # A binary mask may be folded after the multiply even with separate p and g.
-    # Require explicit caller knowledge and the one-group layout for this probe.
-    if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or T1_L1_OUTPUT not in ("a", "b")):
-        raise ValueError("gather mask probe requires binary mask and single-group b placement")
-    gm = mask is not None and (fg or T1_GMASK)
-    nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp)
+    base_grid = tuple(T1_GRID_OVERRIDE) if globals().get("T1_GRID_OVERRIDE") else grid
+    from .tenstorrent import is_wormhole
+    auto_l1 = (T1_L1_OUTPUT == "auto" and device is not None and not is_wormhole()
+               and pkey == (4, 8, 4) and (B, S) == (1, 512) and groups == 1 and not pair
+               and stats is None and not (b8 or T1_B8) and not (g8 or T1_G8) and not w8
+               and not T1_ABL and not T1_GMASK and not t1_fgate(pkey, mask, fg, mask01))
+    l1_out = ""
+    if auto_l1:
+        from .triatt_qkv import _free_l1
+        cand_il = min(il, T1_ROWS) if T1_ROWS else 4
+        cand_grid = t1_grid(base_grid, B * (S // TILE) ** 2 * (32 // cand_il))
+        cand_nb = _t1_nb_pref(pkey) if T1_NB else 32
+        cand_sp = bool(sp or _t1_knob(T1_SPLIT, pkey, 0))
+        cb = t1_cb_bytes(*pkey, mask is not None, nb=cand_nb, split=cand_sp, il=cand_il, fg=False)
+        share = -(-(C * S * S // 1024) // (cand_grid[0] * cand_grid[1])) * BF16_TILE
+        if cand_sp and cb + share <= _free_l1(device):
+            l1_out, il, grid, nb, split = "a", cand_il, cand_grid, cand_nb, True
+            b8, fg, gm = False, False, False
+    if not l1_out:
+        grid = base_grid
+        il = t1_rows(il, B * (S // TILE) ** 2, grid[0] * grid[1])
+        grid = t1_grid(grid, B * (S // TILE) ** 2 * (32 // il))
+        b8 = bool(b8 or T1_B8) and (il == 32 or il == 8 and t1_pair_free(B * (S // TILE) ** 2 * 4, grid[0] * grid[1], b8_near))
+        fg = t1_fgate(pkey, mask, fg, mask01) and groups == 1
+        l1_out = "" if T1_L1_OUTPUT == "auto" else T1_L1_OUTPUT
+        # A binary mask may be folded after the multiply even with separate p and g.
+        # Require explicit caller knowledge and the one-group layout for this probe.
+        if T1_GMASK and mask is not None and (not mask01 or groups != 1 or pair or l1_out not in ("a", "b")):
+            raise ValueError("gather mask probe requires binary mask and single-group b placement")
+        gm = mask is not None and (fg or T1_GMASK)
+        nb, split = t1_dm(pkey, mask is not None and not gm, w8, b8, sp)
+        if l1_out:
+            from .triatt_qkv import _free_l1
+            if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
+                    or b8 or g8 or w8 or (fg and l1_out != "b") or T1_ABL or l1_out not in ("a", "b", "g", "ab")
+                    or (l1_out == "ab" and (split or il != 4))):
+                raise ValueError("unsupported T1 placement experiment")
+            cb_mask = "gather" if gm else mask is not None
+            cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, fg=fg)
+            cores = grid[0] * grid[1]
+            share = -(-(C * S * S // 1024) // cores) * BF16_TILE
+            if cb + share * len(l1_out) > _free_l1(device):
+                raise ValueError(f"T1 placement exceeds free L1: {cb=} {share=}")
     mc = _t1_knob(T1_MCAST, pkey, 0)
     mcast = bool(mc) and (mc != 2 or split) and grid[0] * grid[1] > 1 and S <= T1_MCAST_SMAX.get(pkey, S)
 
     def alloc(s, dt=ttnn.bfloat16, role=None):
-        mc = ttnn.L1_MEMORY_CONFIG if role and role in T1_L1_OUTPUT else ttnn.DRAM_MEMORY_CONFIG
+        mc = ttnn.L1_MEMORY_CONFIG if role and role in l1_out else ttnn.DRAM_MEMORY_CONFIG
         return ttnn.allocate_tensor_on_device(ttnn.Shape(s), dt, ttnn.TILE_LAYOUT, device, mc)
 
     ab = ttnn.bfloat8_b if b8 else ttnn.bfloat16
     g8 = bool(g8 or T1_G8) and pkey in T1_G8_KEYS
     cg = C // groups if pair else C
-    if T1_L1_OUTPUT:
-        from .triatt_qkv import _free_l1
-        if (pkey != (4, 8, 4) or (B, S) != (1, 512) or groups != 1 or pair or stats is not None
-                or b8 or g8 or w8 or (fg and T1_L1_OUTPUT != "b") or T1_ABL or T1_L1_OUTPUT not in ("a", "b", "g", "ab")
-                or (T1_L1_OUTPUT == "ab" and (split or il != 4))):
-            raise ValueError("unsupported T1 placement experiment")
-        cb_mask = "gather" if gm else mask is not None
-        cb = t1_cb_bytes(*pkey, cb_mask, nb=nb, split=split, il=il, fg=fg)
-        cores = grid[0] * grid[1]
-        share = -(-(C * S * S // 1024) // cores) * BF16_TILE
-        if cb + share * len(T1_L1_OUTPUT) > _free_l1(device):
-            raise ValueError(f"T1 placement exceeds free L1: {cb=} {share=}")
     a_b = lambda: [alloc([B, cg, S, S], ab, role) for role in "ab"]  # noqa: E731
     from .size_limits import is_alloc_refusal
     whole, gout = None, None
@@ -2393,7 +2414,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         return
     yield gout
     outs = (whole or a_b()) + [gout]
-    key = ("t1", T1_L1_OUTPUT, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
+    key = ("t1", l1_out, str(x.padded_shape), str(x.dtype), str(wpT.padded_shape), str(wgo.padded_shape), tuple(grid),
            tuple(str(c) for c in ckc), mask is not None, float(eps), _sigpoly(), RNE, nb,
            T1_RB, T1_SBW, T1_ABL, _t1_psig(), bool(T1_PSIG_FIRST), b8, il, w8, split, mcast, g8, gm, fg, T1_FGD if fg else 0, T1_ZPRE, T1_ZIL,
            T1_LN_BLK, T1_WFL, pair, stats is not None, T1_STATS_RND)
@@ -2422,7 +2443,7 @@ def _t1_launches(x, ln_w, ln_b, wpT, wgT, wgo, ckc, grid, mask, eps, b8, g8, fg,
         row_stats = stats if ln1 != 2 else None
         launch_key = key + (g, ln1, lay[g], ln_w.memory_config().buffer_type, ln_b.memory_config().buffer_type,
                             str(row_stats.memory_config()) if row_stats is not None else None,
-                            device.id() if mcast else None)
+                            device.id() if (mcast and device is not None) else None)
         entry = _CACHE.get(launch_key)
         if pair and g:
             outs[:2] = a_b()

@@ -69,7 +69,9 @@ BRES_B8 = env_flag("TT_BIO_BRES_B8", False)
 #: A/B switch for `rot` (on): False makes `rot_pays` say no, so every caller writes the plain order.
 ROT = True
 #: A/B switch for reader DRAM bank-conflict avoidance on TB=1 + channel rotation on b reads (bit-exact).
-READ_ROT = False
+READ_ROT = True
+#: Default split policy for T1 L1-operand 512-token contractions ("auto_l1" = 120-core bmm_res split=2 + tail_split=4; 0 = off).
+FORCE_SPLIT = "auto_l1"
 #: L1 a core may spend on CBs: b depth * kt * nt + a A_DEPTH * kt (+ kt bf16 staged for transpose_a) + out 2 * nt tiles.
 L1_BUDGET = 1200 * 1024
 _CACHE: dict = {}

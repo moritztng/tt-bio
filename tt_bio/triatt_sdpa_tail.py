@@ -43,9 +43,9 @@ TAIL_ABL = 0
 ZT_R_OVERRIDE = 0
 K_BUF_OVERRIDE = 0
 Q_CHUNK_OVERRIDE = 0
-# Bit-exact A/B switches for sdpa_tail (all off by default; verified before enabling)
-ALIGN1_PLAIN = False
-QK_SEED_SRCB = 0
+# Bit-exact switches for sdpa_tail (verified 44/44 bit-identical on BH)
+ALIGN1_PLAIN = True
+QK_SEED_SRCB = 3
 SUBEXP_SPLIT = 0
 SUBEXP_XSGATE = True
 QK_TILEWISE_MAX = False
@@ -367,7 +367,7 @@ def _build(device, q, k, v, mask, g, wo, z_in, z_out, scale: float,
             compute_defs["GATE_PACK_THREAD"] = "1"
     if TAIL_ABL:
         compute_defs["TAIL_ABL"] = str(TAIL_ABL)
-    if QK_SEED_SRCB:
+    if QK_SEED_SRCB and mask.dtype == q.dtype and not is_wormhole():
         compute_defs["QK_SEED_SRCB"] = str(int(QK_SEED_SRCB))
     if SUBEXP_SPLIT:
         compute_defs["SUBEXP_SPLIT"] = str(int(SUBEXP_SPLIT))

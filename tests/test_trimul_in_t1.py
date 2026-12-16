@@ -60,8 +60,8 @@ def test_rfd4_splits_the_gather_at_nb_8(mask, monkeypatch):
     assert TTL.t1_cb_bytes(12, 16, 12, mask, w8=True, split=True, b8=True, il=8) < one + 16 * 2048
     assert TTL.t1_dm((12, 16, 12), mask, False)[1] is False          # bf16 weights: no room
     assert TTL.t1_dm((8, 16, 8), mask, True)[1] is True               # ESMFold2's c_z 256 key, in T1_SPLIT
-    for key in [(4, 8, 4), (12, 24, 12)]:
-        assert TTL.t1_dm(key, mask, True)[1] is False
+    assert TTL.t1_dm((4, 8, 4), mask, True)[1] is True                # Boltz-2's c_z 128 key, in T1_SPLIT
+    assert TTL.t1_dm((12, 24, 12), mask, True)[1] is False
 
 
 @pytest.mark.parametrize("mask", [False, True])
@@ -582,7 +582,7 @@ def test_t1_reuses_descriptors_and_rebinds_buffers(monkeypatch):
                                       stats=stats)
             rd, wr = launches[-1]
             assert rd[0] == id(args["x"])
-            assert rd[7:] == ([id(stats)] if with_stats else [])
+            assert rd[7:] == list(map(id, outputs[:2])) + ([id(stats)] if with_stats else [])
             assert wr == list(map(id, outputs))
         mask = _Fake([1, 512, 512])
         monkeypatch.setattr(TTL, "T1_GMASK", True)

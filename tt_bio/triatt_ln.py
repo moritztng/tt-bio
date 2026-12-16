@@ -103,8 +103,8 @@ _CACHE: dict = {}
 #: (served, declined, served with bfp8 q/k/v, served head-pitched, served with a head-major bias)
 STATS = [0, 0, 0, 0, 0]
 REJECTS: dict = {}
-#: bench/placement knob: subset of "qkvgb" placed in interleaved L1 instead of DRAM (bit-exact)
-L1_OUTS = ""
+#: bench/placement override: None follows caller `l1_outs`; string forces subset of "qkvgb" in L1 ("" = DRAM)
+L1_OUTS = None
 #: when True and L1_OUTS includes any of q/k/v/g, omit head_pitch (unnecessary in L1, saves 6% tiles)
 L1_NO_HP = True
 
@@ -297,7 +297,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
 
 
 def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid, eps=1e-5, transposed=False,
-                   pitch=False, bias_heads=False):
+                   pitch=False, bias_heads=False, l1_outs=""):
     """`((q, k, v), gate, bias)` of `layer_norm(x)` (of `x^T` with `transposed`) in one kernel, or None
     (nothing allocated).
 
@@ -343,8 +343,9 @@ def ln_qkvgb_heads(x, ln_w, ln_b, w, ckc, n_heads, head_dim, bias_channels, grid
             cols = None
     nq = (4 if gate else 3) * H if cols else 0
     STATS[2] += bool(nq)
-    l1_set = set(L1_OUTS) if (L1_OUTS and shp[0] <= 512 and shp[1] <= 512 and nq >= 3 * H
-                              and _lcf(dev) >= 1_300_000) else set()
+    eff_l1 = l1_outs if L1_OUTS is None else L1_OUTS
+    l1_set = set(eff_l1) if (eff_l1 and shp[0] <= 512 and shp[1] <= 512 and nq >= 3 * H
+                             and _lcf(dev) >= 1_300_000) else set()
     hp = 0 if (L1_NO_HP and (l1_set & {"q", "k", "v", "g"})) else (head_pitch(MT) if pitch and shp[1] == MT * TILE else 0)
     STATS[3] += hp
     names = ("q", "k", "v", "g")

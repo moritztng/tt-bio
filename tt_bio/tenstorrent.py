@@ -12217,7 +12217,9 @@ class TriangleMultiplication(Module):
         # and sent every trimul of the process to the host join. Reserve it here, and if it does
         # not fit beside the norm, drop the norm for the row blocks, which do not hold one.
         x_out_pre, keep_chunks = None, False
-        if ("y" not in _trimul_tail.T1_L1_BACK and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
+        if ("y" not in _trimul_tail.T1_L1_BACK
+                and not (_trimul_tail.T1_L1_BACK == "auto" and H == 512 and not is_wormhole())
+                and large_seq and _TRIMUL_BACK_INTO and not _TRIMUL_RAW_CHANNEL_MOVES
                 and not _host_concat(x) and Hr == H):
             from tt_bio.size_limits import is_alloc_refusal
             # Reserve it in the dtype the move will write. Under `pair_x8t` that is bfp8, and a bf16 reservation was
@@ -12808,20 +12810,35 @@ class TriangleMultiplication(Module):
                     # taking the deferred transpose as ttnn.matmul would; it declines (None) where b[c]
                     # does not fit or a layout is not its own.
                     x_chunk = None
-                    # The normal 512 probe preserves both bfp8 roundings. x8 checks the
+                    # The normal 512 L1 path preserves both bfp8 roundings. x8 checks the
                     # original DRAM route, then only the storage of those tiles changes.
-                    back_l1 = _trimul_tail.T1_L1_BACK
-                    if back_l1 and (branch != "t1" or back_l1 not in ("x", "y", "xy")
-                                    or tuple(a_chunk.shape) != (1, 128, 512, 512)
-                                    or _trimul_tail.T1_L1_OUTPUT not in ("", "a", "b")
-                                    or not x8(out_mc) or not self._x8t_out()):
-                        raise ValueError("unsupported triangle back placement experiment")
+                    raw_back = _trimul_tail.T1_L1_BACK
+                    auto_back = raw_back == "auto"
+                    a_in_l1 = a_chunk.memory_config().buffer_type == ttnn.BufferType.L1
+                    if auto_back:
+                        back_l1 = ("xy" if (not is_wormhole() and branch == "t1"
+                                            and tuple(a_chunk.shape) == (1, 128, 512, 512)
+                                            and a_in_l1 and x8(out_mc) and self._x8t_out())
+                                   else "")
+                    else:
+                        back_l1 = raw_back
+                        if back_l1 and (branch != "t1" or back_l1 not in ("x", "y", "xy")
+                                        or tuple(a_chunk.shape) != (1, 128, 512, 512)
+                                        or _trimul_tail.T1_L1_OUTPUT not in ("", "a", "b")
+                                        or not x8(out_mc) or not self._x8t_out()):
+                            raise ValueError("unsupported triangle back placement experiment")
                     bres_split = getattr(_bmm_res, "FORCE_SPLIT", 0)
-                    if bres_split and branch == "t1":
+                    use_bres = bool(bres_split and branch == "t1" and (
+                        bres_split != "auto_l1"
+                        or (not is_wormhole() and tuple(a_chunk.shape) == (1, 128, 512, 512) and a_in_l1)))
+                    if use_bres:
                         if bres_split == "auto_l1":
+                            out_l1_share = _l1_bank_share(a_chunk.shape, 1) // 1024 * 1088 if "x" in back_l1 else 0
+                            live_free = _triatt_qkv._free_l1(self.device) - out_l1_share
                             # Outgoing (TA=0): depth=2, a_depth=1 fits 565 KB <= 602 KB.
                             # Incoming (TA=1): depth=1, a_depth=2, ag=4 pipelines reader + transpose_wh.
-                            sp, dep, ad, ag, bud = (2, 1, 2, 4, 580 * 1024) if defer_a else (2, 2, 1, 0, 602000)
+                            sp, dep, ad, ag, bud = ((2, 1, 2, 4, min(580 * 1024, live_free)) if defer_a
+                                                    else (2, 2, 1, 0, min(602000, live_free)))
                         else:
                             sp = bres_split
                             dep = getattr(_bmm_res, "FORCE_DEPTH", None)
@@ -12886,7 +12903,10 @@ class TriangleMultiplication(Module):
                     # for that op's forced 64-byte stores.
                     back_mc, one_pass, into = moves(x_chunk)
                     if back_l1 and not into:
-                        raise ValueError("placement probe needs the packed move back")
+                        if auto_back:
+                            back_l1 = ""
+                        else:
+                            raise ValueError("placement probe needs the packed move back")
                     if (into and af2 and cm_on and x_cm is None and x_out is not None
                             and c_done + int(x_chunk.shape[1]) == self._hidden
                             and _trimul_tail.t2cm_fit(self.out_p_weight, True, _trimul_tail._extra_bits(cm_ex),
@@ -14189,11 +14209,21 @@ class TriangleAttention(Module):
             # leaves L1. x stays the raw (or transposed) pair then, owned only when transposed here.
             transposed = self.ending and fused is None
             if fused is None and fusable:
+                sdpa_l1 = (
+                    "qgb"
+                    if (not is_wormhole() and lever("triatt_sdpa_tail") and add_to_input and not ops.taping()
+                        and not (_FP32_SOFTMAX or self.fp32_softmax or _TRIATT_DUALPROBE
+                                 or self.subtile or self.o_bias is not None)
+                        and int(x.shape[1]) <= _triatt_sdpa_tail.max_s()
+                        and int(x.shape[2]) <= _triatt_sdpa_tail.max_s()
+                        and int(x.shape[1]) >= 64 and int(x.shape[1]) % 64 == 0 and int(x.shape[2]) % 32 == 0)
+                    else ""
+                )
                 fused = _triatt_ln.ln_qkvgb_heads(
                     x, self.layer_norm_weight, self.layer_norm_bias, self.qkvgb_weight,
                     _mm_generic.ckc_args(self.compute_kernel_config), self.n_heads,
                     self.head_dim, int(self.bias_weight.shape[-1]), tuple(COMPUTE_GRID_MAIN), pitch=pitch_ok,
-                    bias_heads=bias_heads)
+                    bias_heads=bias_heads, l1_outs=sdpa_l1)
             x_owned = fused is None or transposed
             if fused is not None:
                 pre_qkv, pre_g, triangle_bias = fused
@@ -14613,7 +14643,9 @@ class TriangleAttention(Module):
             # The mask add is hoisted above the projection so the fold below sees the bias the
             # attention actually uses; without the fold this is the same tensor, one line earlier.
             if attn_mask is not None:
-                triangle_bias = ttnn.add(triangle_bias, attn_mask)
+                tb_masked = ttnn.add(triangle_bias, attn_mask)
+                ttnn.deallocate(triangle_bias)
+                triangle_bias = tb_masked
             # ROOF Phase A: the qkv projection folded into the SDPA. When it takes the call the
             # projection program does not run at all. The gate still needs its own pass over x.
             if qkv is not None:
@@ -16324,8 +16356,8 @@ def _ws_applies(x, ckc) -> bool:
 
 # How many hidden chunks `ws_swiglu` may add into `resid` (see its docstring); a bench knob, never raised in production.
 _WS_RESID_CHUNKS = 1
-WS_LN_L1 = False
-WS_PSILU = False
+WS_LN_L1 = True
+WS_PSILU = None  # tri-state override for lever ws_psilu (None = follow lever, True/False = force)
 
 
 def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
@@ -16348,7 +16380,7 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
     fid = ttnn.MathFidelity.HiFi2 if parts[0][0].dtype == ttnn.bfloat8_b else ckc.math_fidelity
     if lever("ws_lofi") and lofi_allowed():   # LoFi drops the low bits of every operand
         fid = ttnn.MathFidelity.LoFi
-    ps = lever("ws_psilu") or WS_PSILU   # silu on the packer, overlapping the matmuls; bit-identical
+    ps = lever("ws_psilu") if WS_PSILU is None else bool(WS_PSILU)   # silu on the packer, overlapping the matmuls; bit-identical
     if (resid is x and len(parts) > 1 and not acc and lever("ws_hsplit")
             and _pair_ws.hsplit_eligible(x, parts, (norm_weight, norm_bias, 1e-5))):
         return _pair_ws.pair_swiglu_hsplit(x, parts, (norm_weight, norm_bias, 1e-5), fid, pack_silu=ps)
@@ -16367,8 +16399,10 @@ def ws_swiglu(x, norm_weight, norm_bias, ckc, parts, resid=None):
         # generic_op hands back a new handle over resid's buffer; the caller owns (and frees) its own
         return out if resid is None else resid
     ln_mc = ttnn.DRAM_MEMORY_CONFIG
-    if WS_LN_L1 and len(parts) == 1 and int(x.padded_shape[-1]) <= 128 and _l1_bank_share(x.padded_shape, 2) <= 600_000:
-        ln_mc = ttnn.L1_MEMORY_CONFIG
+    if WS_LN_L1 and not is_wormhole() and len(parts) == 1 and int(x.padded_shape[-1]) <= 128:
+        share = _l1_bank_share(x.padded_shape, 2)
+        if share <= 600_000 and _triatt_qkv._free_l1(x.device()) >= share + 600_000:
+            ln_mc = ttnn.L1_MEMORY_CONFIG
     x_norm = ttnn.layer_norm(x, weight=norm_weight, bias=norm_bias, epsilon=1e-5, compute_kernel_config=ckc,
                              memory_config=ln_mc)
     out = None
