@@ -117,7 +117,9 @@ def main() -> int:
     torch.set_grad_enabled(False)
     sha = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
                          capture_output=True, text=True).stdout.strip()
-    HEAD = dict(sha=sha, engine=str(Path(tt_bio.__file__).parent), arm=a.arm, arm_env={}, fast=False,
+    lever = f"batch{B}" if B > 1 else ""
+    HEAD = dict(sha=sha, engine=str(Path(tt_bio.__file__).parent), arm=a.arm, fast=False,
+                arm_env={"TT_BIO_LEVERS": lever} if lever else {},
                 host=socket.gethostname(), ncpu=os.cpu_count(), chip=a.chip, samples=1,
                 recycles=cfg0.get("recycling_steps"), model="boltz2", B=B,
                 env={k: v for k, v in os.environ.items() if k.startswith(("TT_BIO_", "TT_METAL_", "TT_VISIBLE"))})
@@ -198,12 +200,14 @@ def main() -> int:
                 metrics = {}
                 if pred is not None and not pred.get("exception"):
                     metrics = write_result(pred, batches[i], structs[i], sdir, "cif", False, False, False, 8.0)[0] or {}
-                c = pred["coords"].detach().float().cpu() if pred is not None and pred.get("coords") is not None else None
+                have = pred is not None and pred.get("coords") is not None
+                c = pred["coords"].detach().float().cpu() if have else None
                 finite = bool(c is not None and torch.isfinite(c).all().item())
                 log(ev="rep", input=name, seed=sd, kind="warm", arch=arch, b=width, row=i % max(width, 1),
                     group=group, wall_s=round(wall, 3), s_per_fold=round(wall / len(group), 3),
                     aiclk=clock, clock_line=clk.line(), loadavg=[round(la0, 2), round(os.getloadavg()[0], 2)],
-                    finite=finite, err=err, struct_dir=str(sdir), latches={},
+                    finite=finite, err=err, struct_dir=str(sdir),
+                    latches={lever: {"served": 1}} if lever and width > 1 else {},
                     digest=hashlib.sha256(c.numpy().tobytes()).hexdigest()[:16] if c is not None else None,
                     metrics={k: metrics.get(k) for k in ("plddt", "ptm", "iptm", "confidence_score") if k in metrics},
                     samples_conf=[{"rank": 0, **{k: metrics[k] for k in
