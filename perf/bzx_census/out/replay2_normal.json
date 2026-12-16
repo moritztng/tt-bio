@@ -1,0 +1,35 @@
+{
+ "fast": false,
+ "card": "0",
+ "units": {
+  "MSALayer": {
+   "eager_ms_median": 47.266,
+   "eager_issue_cpu_ms_median": 5.702,
+   "replay_ms_back_to_back": 46.934,
+   "replay_ms_synced_median": 46.926
+  },
+  "PairformerLayer": {
+   "eager_ms_median": 28.843,
+   "eager_issue_cpu_ms_median": 3.067,
+   "replay_ms_back_to_back": 28.733,
+   "replay_ms_synced_median": 28.77
+  }
+ },
+ "started": "2026-12-16T00:42:39Z",
+ "cold_s": 11.983,
+ "grab_fold_s": 10.724,
+ "calls_per_fold": {
+  "MSALayer": 16,
+  "PairformerLayer": 280
+ },
+ "trace_region_bytes": 28311552,
+ "diffusion": {
+  "exec_s": 2.931,
+  "step_s": 3.1374,
+  "n_exec": 200,
+  "n_step": 200,
+  "capture_s": 0.0864,
+  "sample_s": 3.375,
+  "fold_s": 10.766
+ }
+}

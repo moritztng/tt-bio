@@ -1,0 +1,26 @@
+{
+ "fast": false,
+ "card": "0",
+ "units": {
+  "MSALayer": {
+   "eager_ms_median": 47.062,
+   "eager_issue_cpu_ms_median": 5.028,
+   "replay_ms_back_to_back": 46.976,
+   "replay_ms_synced_median": 46.989
+  },
+  "PairformerLayer": {
+   "eager_ms_median": 29.04,
+   "eager_issue_cpu_ms_median": 4.649,
+   "replay_ms_back_to_back": 28.757,
+   "replay_ms_synced_median": 28.878
+  }
+ },
+ "started": "2026-12-16T00:39:41Z",
+ "cold_s": 11.793,
+ "grab_fold_s": 10.693,
+ "calls_per_fold": {
+  "MSALayer": 16,
+  "PairformerLayer": 280
+ },
+ "trace_region_bytes": 28311552
+}
