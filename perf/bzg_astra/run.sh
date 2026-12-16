@@ -11,7 +11,7 @@ chip=${2:-}
 arm=${3:-b+xy}
 shard=${4:-0}
 [[ $shard =~ ^[012]$ ]] || exit 2
-[[ $arm =~ ^(dram|b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?|[a-z0-9_]+_[ab]\+xy|triatt|transition|trimul_split|bmm_l1|t2_probe|t1_grid)$ ]] || exit 2
+[[ $arm =~ ^(dram|b|xy|b\+x|b\+y|b\+xy|fg(_split8?)?_b(\+xy)?|[a-z0-9_]+_[ab]\+xy|triatt|transition|trimul_split|bmm_l1|t2_probe|t1_grid|t19_bmm|t19_t1|t19_t2)$ ]] || exit 2
 # A full-box grant temporarily supersedes the individual HOLDER entries.
 bzg=$d/state/bzg
 release=$bzg/note-bzg-orchestrator-to-bzg-astra-trunk-resume.md
@@ -29,11 +29,15 @@ if [[ $mode == stage ]]; then
         "$ssh33" "mkdir -p $tree && tar -xzf - -C $tree"
     exit
 fi
-[[ $mode =~ ^(check|time|warm|fold|grade|probe)$ && $chip =~ ^1[2345]$ ]] || exit 2
+[[ $mode =~ ^(check|time|warm|fold|grade|probe)$ && $chip =~ ^([0-9]|[12][0-9]|3[01])$ ]] || exit 2
 if ! awk -v chip="$chip" -v row="$row" '
-    $2 == row && $1 ~ /^[0-9]+(-[0-9]+)?$/ {
-        n = split($1, bounds, "-")
-        if (bounds[1] + 0 <= chip && chip <= bounds[n] + 0) assigned = 1
+    $2 == row && $1 ~ /^[0-9,-]+$/ {
+        m = split($1, parts, ",")
+        for (i = 1; i <= m; ++i) {
+            n = split(parts[i], bounds, "-")
+            if (n == 1 && bounds[1] + 0 == chip + 0) assigned = 1
+            if (n == 2 && bounds[1] + 0 <= chip + 0 && chip + 0 <= bounds[2] + 0) assigned = 1
+        }
     }
     END {exit !assigned}
 ' "$bzg/HOLDER"; then

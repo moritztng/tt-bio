@@ -66,7 +66,7 @@ void kernel_main() {
             noc_async_write_page(r * CT + c, sb, rb);
         }
 #endif
-        noc_async_write_barrier();
+        noc_async_writes_flushed();
         cb_pop_front(cb_out, CT);
 #if defined(WS_RES32) && !defined(WS_RES_NOCOPY) && !defined(WS_GRES)
         cb_pop_front(cb_outb, CT);
@@ -102,7 +102,5 @@ void kernel_main() {
         }
 #endif
     }
-#ifdef WS_PB
     noc_async_write_barrier();
-#endif
 }
