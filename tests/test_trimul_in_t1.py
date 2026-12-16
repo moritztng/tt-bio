@@ -537,3 +537,38 @@ def test_t1_pair_rows_put_each_groups_a_and_b_on_the_same_channels():
         for q in range(ct2):
             is_a, ch = _route(q, ct2, 0, ct2, False)
             assert (ch + (0 if is_a else ct2 // 2)) == q
+
+
+def test_t1_reuses_descriptors_and_rebinds_buffers(monkeypatch):
+    from types import SimpleNamespace
+
+    builds, launches = [], []
+
+    def build(*args):
+        builds.append(args[-1] is not None)
+        return dict(kernels=[SimpleNamespace() for _ in range(3)], mc=[], sems=[], cbs=[])
+
+    def launch(tensors, program):
+        reader, writer, _ = program.kernels
+        launches.append((reader.common_runtime_args, writer.common_runtime_args))
+
+    monkeypatch.setattr(T, "_l1_bank_bytes", lambda: L1_ALLOCATOR_BANK)
+    monkeypatch.setattr(TTL, "_CACHE", {})
+    monkeypatch.setattr(TTL, "T1_STATS", [0, 0])
+    monkeypatch.setattr(TTL, "_build_t1", build)
+    monkeypatch.setattr(_Fake, "device", lambda self: None, raising=False)
+    monkeypatch.setattr(_Fake, "buffer_address", lambda self: id(self), raising=False)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda shape, *args: _Fake(shape))
+    monkeypatch.setattr(ttnn, "ProgramDescriptor", SimpleNamespace)
+    monkeypatch.setattr(ttnn, "generic_op", launch)
+    with T.levers("trimul_t1"):
+        for with_stats in (False, False, True, True, False):
+            args = _args()
+            stats = _Fake([1, 512, 16, 64], ttnn.float32, ttnn.ROW_MAJOR_LAYOUT) if with_stats else None
+            outputs = TTL.fused_in_ln(**args, grid=(12, 10), ckc=(ttnn.MathFidelity.HiFi3, False, True, False),
+                                      stats=stats)
+            rd, wr = launches[-1]
+            assert rd[0] == id(args["x"])
+            assert rd[7:] == ([id(stats)] if with_stats else [])
+            assert wr == list(map(id, outputs))
+    assert builds == [False, True]
