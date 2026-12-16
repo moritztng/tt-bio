@@ -14,9 +14,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "perf"))
-FIXTURE = ROOT / "tests" / "fixtures" / "cfcb_512.yaml"
+for p in (ROOT, ROOT / "perf", ROOT / "perf" / "other512", ROOT / "scripts" / "gpu_vs_tt"):
+    sys.path.insert(0, str(p))
+FIXTURE = ROOT / "perf" / "size512" / "fixtures" / "cfcb_512.yaml"
 
 
 def _digest(arr) -> str:
@@ -28,7 +28,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--b", type=int, default=8)
-    ap.add_argument("--cand", default="L1_NO_HP=False,W_MCAST=1,CMP_BATCH=4,BBLK=4,BG_CPU=1,R_PACE=2")
+    ap.add_argument("--cand", default="L1_NO_HP=False,W_MCAST=1,CMP_BATCH=4,BBLK=4,BG_CPU=1,R_PACE=1")
     a = ap.parse_args()
 
     from tt_bio.main import ensure_p300_mesh_descriptor
