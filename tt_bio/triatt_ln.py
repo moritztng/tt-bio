@@ -82,6 +82,11 @@ STAGGER = True
 LN_BLK = 1
 #: row tiles of output the compute-to-writer CBs (c_2, c_4) hold; deeper decouples compute from the writer's bursts
 OUT_ROWS = 2
+#: rows per writer batch (writer.cpp WB): the head writer waits for, flushes and pops WB rows at once, so a batch's
+#: writes are in flight together instead of draining to zero every row. Divides 16 and OUT_ROWS.
+WB = 1
+#: HM bias gather by the writer core's own L1 loads (writer.cpp BG_L1) instead of NOC self-reads plus a read barrier
+BIAS_L1 = False
 #: with two column groups (plain read), the two cores of a pair each read and norm every other row and copy the
 #: partner's normed tiles for the rest over the NOC (reader.cpp), so no row is read or normed twice. Same
 #: tiles into the same projection, so bit-identical. Only with bfp8 q|k|v (`_share`), i.e. OpenDDE WH fast today.
@@ -146,6 +151,11 @@ def split_rows(m, ncores):
 def out_page(r, h, H, MT):
     """writer.cpp: head-major page of row tile r, head tile h (kernels/triatt HEAD_MAJOR_MT)."""
     return ((r // MT) * H + h) * MT + r % MT
+
+
+def _wb():
+    assert 16 % WB == 0 and OUT_ROWS % WB == 0, (WB, OUT_ROWS)
+    return ([("WB", str(WB))] if WB != 1 else []) + ([("BG_L1", "1")] if BIAS_L1 else [])
 
 
 def _lnblk():
@@ -268,7 +278,7 @@ def _build(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tr, g, nw, cols=None, 
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "writer.cpp"), source_type=src, core_ranges=core_grid,
         compile_time_args=[H, MT, nw, nwf] + sum((acc(o) for o in outs), []),
-        defines=([("ABL_W", "1")] if ABL & 4 else []) + _nq(nq) + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm),
+        defines=([("ABL_W", "1")] if ABL & 4 else []) + _nq(nq) + _wb() + [("HP", "1")] * _hp(outs, H, MT) + [("HM", "1")] * bool(hm),
         runtime_args=wr, common_runtime_args=[0] * len(outs), config=ttnn.WriterConfigDescriptor())
     fid, approx, _, full = ckc
     compute = ttnn.KernelDescriptor(
@@ -365,7 +375,7 @@ def _launch(x, w, ln_w, ln_b, outs, grid, ckc, eps, H, MT, tag, plan, cols=None,
     # x's buffer type is in the reader's compile-time args (TensorAccessorArgs): an L1 pair (the ending
     # block's transpose) must not reuse a DRAM pair's program.
     key = (x.device().id(), str(x.memory_config().buffer_type), tuple(int(d) for d in x.padded_shape), tuple(int(d) for d in w.padded_shape), H, tag,
-           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
+           tuple(grid), tuple(str(a) for a in ckc), float(eps), plan, ABL, STAGGER, LN_BLK, OUT_ROWS, WB, BIAS_L1, RB, LN_SHARE, tuple(LN_SHARE_WIDE.values()), tuple(cols or ()),
            _hp(outs, H, MT), hm)
     entry = _CACHE.get(key)
     if entry is None:
