@@ -148,6 +148,7 @@ def main() -> int:
 
     for B in Bs:
         run(batches[:B])                                   # warm this width (compile, trace capture)
+        la0 = os.getloadavg()[0]
         walls = []
         with during(period=0.5) as clk:
             for _ in range(a.repeat):
@@ -162,7 +163,8 @@ def main() -> int:
         clock = clk.summary()
         cell = dict(B=B, walls_s=[round(w, 3) for w in walls], s_per_fold=round(med / B, 4),
                     folds_per_hour=round(3600 * B / med, 1), aiclk=clock, clock_line=clk.line(),
-                    accuracy=acc)
+                    # A timed cell on .33 is void above single-digit load (state/bzg/PRECISION.md).
+                    loadavg=[round(la0, 2), round(os.getloadavg()[0], 2)], accuracy=acc)
         out["cells"].append(cell)
         print(json.dumps({k: cell[k] for k in ("B", "s_per_fold", "folds_per_hour", "clock_line")}), flush=True)
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
