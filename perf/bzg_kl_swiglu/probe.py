@@ -463,8 +463,10 @@ def run_transition_v2(dev, torch, ttnn, T, boltz2, args):
         cfg = T.trunk_compute_kernel_config(ttnn.init_device_compute_kernel_config(
             dev.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True))
         mod = T.Transition(w, cfg, dtype=ttnn.bfloat16)
-        mod.enable_bfp8()
-        w12, w3 = mod._ws_w()[0]
+        y0 = mod(ttnn.clone(base), add_to_input=True)
+        ttnn.synchronize_device(dev)
+        ttnn.deallocate(y0)
+        w12, w3 = mod._ws[0]
         ln_args = (mod.norm_weight, mod.norm_bias, 1e-5)
         fid_h2, fid_lo = ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.LoFi
         ln_fast_defs = (
