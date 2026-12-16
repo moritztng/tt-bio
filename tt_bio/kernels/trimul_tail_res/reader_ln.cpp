@@ -55,6 +55,16 @@ void kernel_main() {
 #else
     constexpr uint32_t BSTRIDE = 1;
 #endif
+#ifdef T2_XPACE
+    constexpr uint32_t XPACE = T2_XPACE;
+#else
+    constexpr uint32_t XPACE = 0;
+#endif
+#ifdef T2_GPACE
+    constexpr uint32_t GPACE = T2_GPACE;
+#else
+    constexpr uint32_t GPACE = 0;
+#endif
 
     constexpr uint32_t in0_cb = tt::CBIndex::c_0;
     constexpr uint32_t in1_cb = tt::CBIndex::c_1;
@@ -118,29 +128,35 @@ void kernel_main() {
         const uint32_t m = m0 + b * BSTRIDE * Mb;
         cb_reserve_back(in0_cb, Mb * Kt);
         w = get_write_ptr(in0_cb);
-#ifdef T2_BANK_ROT
         constexpr uint32_t MK = Mb * Kt;
+#ifdef T2_BANK_ROT
         const uint32_t rx = rot % MK;
         for (uint32_t i = 0; i < (NOREAD ? 0 : MK); ++i) {
             const uint32_t t = (i + rx) < MK ? (i + rx) : (i + rx - MK);
             noc_async_read_page(m * Kt + t, x, w + t * tb);
+            if constexpr (XPACE) if (((i + 1) % XPACE) == 0 && (i + 1) < MK) noc_async_read_barrier();
         }
 #else
-        for (uint32_t t = 0; t < (NOREAD ? 0 : Mb * Kt); ++t, w += tb) noc_async_read_page(m * Kt + t, x, w);
+        for (uint32_t t = 0; t < (NOREAD ? 0 : MK); ++t, w += tb) {
+            noc_async_read_page(m * Kt + t, x, w);
+            if constexpr (XPACE) if (((t + 1) % XPACE) == 0 && (t + 1) < MK) noc_async_read_barrier();
+        }
 #endif
         noc_async_read_barrier();
         cb_push_back(in0_cb, Mb * Kt);
 
         cb_reserve_back(g_cb, Mb * gt);
         w = get_write_ptr(g_cb);
-#ifdef T2_BANK_ROT
         constexpr uint32_t MG = Mb * gt;
+#ifdef T2_BANK_ROT
         const uint32_t rg = rot % MG;
         for (uint32_t i = 0; i < (NOREAD ? 0 : MG); ++i) {
             const uint32_t t = (i + rg) < MG ? (i + rg) : (i + rg - MG);
             noc_async_read_page(m * gt + t, g, w + t * tg);
+            if constexpr (GPACE) if (((i + 1) % GPACE) == 0 && (i + 1) < MG) noc_async_read_barrier();
         }
 #ifndef T2_ZW
+        if constexpr (GPACE && !NOREAD) noc_async_read_barrier();
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t wz = get_write_ptr(z_cb);
         constexpr uint32_t MN = Mb * Nt;
@@ -148,14 +164,23 @@ void kernel_main() {
         for (uint32_t i = 0; i < (NOREAD ? 0 : MN); ++i) {
             const uint32_t t = (i + rz) < MN ? (i + rz) : (i + rz - MN);
             noc_async_read_page(m * Nt + t, z, wz + t * tz);
+            if constexpr (GPACE) if (((i + 1) % GPACE) == 0 && (i + 1) < MN) noc_async_read_barrier();
         }
 #endif
 #else
-        for (uint32_t t = 0; t < (NOREAD ? 0 : Mb * gt); ++t, w += tg) noc_async_read_page(m * gt + t, g, w);
+        for (uint32_t t = 0; t < (NOREAD ? 0 : MG); ++t, w += tg) {
+            noc_async_read_page(m * gt + t, g, w);
+            if constexpr (GPACE) if (((t + 1) % GPACE) == 0 && (t + 1) < MG) noc_async_read_barrier();
+        }
 #ifndef T2_ZW
+        if constexpr (GPACE && !NOREAD) noc_async_read_barrier();
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t wz = get_write_ptr(z_cb);
-        for (uint32_t t = 0; t < (NOREAD ? 0 : Mb * Nt); ++t, wz += tz) noc_async_read_page(m * Nt + t, z, wz);
+        constexpr uint32_t MN = Mb * Nt;
+        for (uint32_t t = 0; t < (NOREAD ? 0 : MN); ++t, wz += tz) {
+            noc_async_read_page(m * Nt + t, z, wz);
+            if constexpr (GPACE) if (((t + 1) % GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
+        }
 #endif
 #endif
         noc_async_read_barrier();

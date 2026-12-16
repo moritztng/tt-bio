@@ -129,6 +129,11 @@ struct Gather {
         if (masked) {
             // `a` is in interleaved L1: bypass local gather staging and send face rows directly to target L1 bank.
             static_assert(!B8 && !GM);
+#ifdef T1_APACE
+            constexpr uint32_t APACE = T1_APACE;
+#else
+            constexpr uint32_t APACE = 0;
+#endif
             for (uint32_t c = 0; c < 32; ++c, page += SS) {
                 const uint64_t dst = out.get_noc_addr(page);
                 noc_async_write_one_packet_set_state<false>(dst, RB);
@@ -139,6 +144,9 @@ struct Gather {
                         noc_async_write_one_packet_with_state<false>(s, d);
                         noc_async_write_one_packet_with_state<false>(s + FB, d + FB);
                     }
+                }
+                if constexpr (APACE && !(SKIP & 64)) {
+                    if (((c + 1) % APACE) == 0 && (c + 1) < 32) noc_async_writes_flushed();
                 }
             }
             noc_async_writes_flushed();
@@ -252,6 +260,11 @@ struct Gather {
                     noc_async_write(st + off0, dst, wlen);
                     if constexpr (IL < 16) noc_async_write(st + off0 + FB, dst + FB, wlen);
                 }
+#ifdef T1_WPACE
+                if constexpr (T1_WPACE > 0) {
+                    if (((j + 1) % T1_WPACE) == 0 && (j + 1) < NB) noc_async_writes_flushed();
+                }
+#endif
             }
             dirty[grp] = true;
         }

@@ -42,6 +42,16 @@ void kernel_main() {
 #else
     constexpr uint32_t BSTRIDE = 1;
 #endif
+#ifdef T2_GPACE
+    constexpr uint32_t GPACE = T2_GPACE;
+#else
+    constexpr uint32_t GPACE = 0;
+#endif
+#ifdef T2_WPACE
+    constexpr uint32_t WPACE = T2_WPACE;
+#else
+    constexpr uint32_t WPACE = 0;
+#endif
 
     constexpr uint32_t out_cb = tt::CBIndex::c_2;
     const uint32_t tb = get_tile_size(out_cb);
@@ -54,15 +64,19 @@ void kernel_main() {
     auto read_z = [&](uint32_t m) {
         cb_reserve_back(z_cb, Mb * Nt);
         uint32_t w = get_write_ptr(z_cb);
-#ifdef T2_BANK_ROT
         constexpr uint32_t MN = Mb * Nt;
+#ifdef T2_BANK_ROT
         const uint32_t rz = rot % MN;
         for (uint32_t i = 0; i < MN; ++i) {
             const uint32_t t = (i + rz) < MN ? (i + rz) : (i + rz - MN);
             noc_async_read_page(m * Nt + t, o0, w + t * tz);
+            if constexpr (GPACE) if (((i + 1) % GPACE) == 0 && (i + 1) < MN) noc_async_read_barrier();
         }
 #else
-        for (uint32_t t = 0; t < Mb * Nt; ++t, w += tz) noc_async_read_page(m * Nt + t, o0, w);
+        for (uint32_t t = 0; t < MN; ++t, w += tz) {
+            noc_async_read_page(m * Nt + t, o0, w);
+            if constexpr (GPACE) if (((t + 1) % GPACE) == 0 && (t + 1) < MN) noc_async_read_barrier();
+        }
 #endif
     };
     if (nblocks) {
@@ -86,13 +100,20 @@ void kernel_main() {
             for (uint32_t k = 0; k < MN; ++k) {
                 const uint32_t t = (k + rw) < MN ? (k + rw) : (k + rw - MN);
                 noc_async_write_page(m * Nt + t, o0, r + t * tb);
+                if constexpr (WPACE) if (((k + 1) % WPACE) == 0 && (k + 1) < MN) noc_async_writes_flushed();
             }
         } else
 #endif
         for (uint32_t i = 0; i < Mb; ++i) {
             const uint32_t row = (m + i) * Ns;
             if constexpr (NOWRITE) continue;
-            for (uint32_t c = 0; c < Ns; ++c, r += tb) noc_async_write_page(row + c, o0, r);
+            for (uint32_t c = 0; c < Ns; ++c, r += tb) {
+                noc_async_write_page(row + c, o0, r);
+                if constexpr (WPACE && SPLIT == 1) {
+                    const uint32_t n = i * Ns + c + 1;
+                    if ((n % WPACE) == 0 && n < Mb * Ns) noc_async_writes_flushed();
+                }
+            }
             if constexpr (SPLIT == 2) {
                 for (uint32_t c = 0; c < Ns; ++c, r += tb) noc_async_write_page(row + c, o1, r);
             }
