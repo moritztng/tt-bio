@@ -78,6 +78,9 @@ def _groups(kt, nb, ns, transpose_a, small=False, ta_ag=0):
     group and compute's OG."""
     if ns == 1 and not small:
         return kt, nb
+    # compute.cpp transposes 4 tiles per iteration and pops SLOT when AG < KT, so AG must be SPLIT_GROUP (4) or KT.
+    if transpose_a and ta_ag not in (0, SPLIT_GROUP, kt):
+        raise ValueError(f"ta_ag={ta_ag} must be 0, {SPLIT_GROUP}, or kt={kt}")
     ag = (ta_ag or SPLIT_GROUP) if transpose_a else kt
     return ag, (4 if nb % 4 == 0 else 2 if nb % 2 == 0 else 1)
 
