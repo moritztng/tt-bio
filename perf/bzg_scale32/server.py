@@ -10,6 +10,11 @@ together. After the barrier each worker claims up to --block targets at a time (
 the queue) and folds them through `_WorkerState.predict_many`, which for Boltz-2 streams the host
 stages (featurise + embed fold i+1, write fold i-1) beside the chip's fold i.
 
+--width B > 1 is serving width with cross-fold batching (B2, `Boltz2.predict_many`): each worker claims
+B targets, runs their trunks and confidence one by one and their 200 diffusion steps as one batch, while
+one host thread featurises block k+1 and writes block k-1's files beside the chip. A block's wall runs
+from the end of the previous block (including any wait on its host prep) to the end of its fold.
+
 Modes (host CPU recipe):
     default  torch/OMP threads left at their defaults, no affinity (what every row did before 12:25Z)
     capped   OMP/MKL/torch threads = --threads, each worker pinned with taskset to one physical
@@ -121,12 +126,70 @@ def worker(a) -> int:
                 "loadavg": os.getloadavg(), "digests": dg,
                 "plddt": [round(float(r[0]["plddt"]), 6) for r in res]}
 
+    if a.width > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        from tt_bio import hostlane
+        from tt_bio.main import write_result
+        from tt_bio.runtime import seed_everything
+
+        host = ThreadPoolExecutor(1, thread_name_prefix="bzg-host")
+        prep = hostlane.beside(lambda paths: [state._prefetch_boltz2(p, cfg, embed=False) for p in paths])
+
+        def write(prepared, preds, sdir):
+            sdir.mkdir(parents=True, exist_ok=True)
+            pl = []
+            for (_f, st, batch, _s), pred in zip(prepared, preds):
+                m, _best = write_result(pred, batch, st, sdir, cfg["output_format"], cfg["write_pae"],
+                                        cfg["write_pde"], cfg["write_embeddings"], cfg.get("contact_cutoff", 8.0))
+                pl.append(round(float(m["plddt"]), 6))
+            dg = sorted(hashlib.sha256(f.read_bytes()).hexdigest()[:16] for f in sdir.rglob("*.cif"))
+            assert len(dg) == len(prepared), f"{len(dg)} CIFs for {len(prepared)} targets"
+            return dg, pl
+        write = hostlane.beside(write)
+
+        def fold_wide(prep_fut, sdir, then):
+            """Fold one block of --width targets; `then()` queues the next block's host prep once this
+            block's inputs are in hand. Returns (record, future of this block's write)."""
+            ru0, tc0 = resource.getrusage(resource.RUSAGE_SELF), time.thread_time()
+            with clocksample.during(period=1.0) as clk:
+                t0 = time.time()
+                prepared = prep_fut.result()
+                nxt = then()
+                if cfg.get("seed") is not None:
+                    seed_everything(cfg["seed"])
+                with torch.no_grad(), state._maybe_ref_bf16():
+                    preds = state.model.predict_many([p[2] for p in prepared])
+                t1 = time.time()
+            tc1, ru1 = time.thread_time(), resource.getrusage(resource.RUSAGE_SELF)
+            s = clk.summary()
+            med = min((v["median"] for v in s.values()), default=None)
+            n = len(prepared)
+            return {"folds": n, "width": n, "t0": t0, "t1": t1, "wall_s": round(t1 - t0, 3),
+                    "s_per_fold": round((t1 - t0) / n, 4),
+                    "main_cpu_s": round(tc1 - tc0, 3),
+                    "proc_cpu_s": round((ru1.ru_utime + ru1.ru_stime) - (ru0.ru_utime + ru0.ru_stime), 3),
+                    "aiclk": s, "aiclk_median": med,
+                    "clock_artifact": med is None or clocksample.is_clock_artifact(med, arch),
+                    "loadavg": os.getloadavg(), "_next": nxt}, host.submit(write, prepared, preds, sdir)
+
+        def settle_wide(r, wf, got):
+            r["digests"], r["plddt"] = wf.result()
+            settle(r, got)
+
     priv = run / f"priv_c{chip}"
     priv.mkdir(exist_ok=True)
     for w in range(a.warmup):
-        p = priv / f"warm{w}.yaml"
-        shutil.copy(tgt, p)
-        r = fold_block([p], run / f"out_c{chip}" / f"warm{w}")
+        if a.width == 1:
+            p = priv / f"warm{w}.yaml"
+            shutil.copy(tgt, p)
+            r = fold_block([p], run / f"out_c{chip}" / f"warm{w}")
+        else:
+            ps = [priv / f"warm{w}_{i}.yaml" for i in range(a.width)]
+            for p in ps:
+                shutil.copy(tgt, p)
+            r, wf = fold_wide(host.submit(prep, ps), run / f"out_c{chip}" / f"warm{w}", lambda: None)
+            r.pop("_next")
+            r["digests"], r["plddt"] = wf.result()
         rec["warmup"].append(r)
         dump()
     (run / f"ready_{chip}").touch()
@@ -136,26 +199,58 @@ def worker(a) -> int:
     q, mine, done = run / "queue", run / f"claimed_c{chip}", run / f"done_c{chip}"
     mine.mkdir(exist_ok=True)
     done.mkdir(exist_ok=True)
-    b = 0
-    while not (run / "stop").exists():
+
+    def claim(n):
         got = []
+        if (run / "stop").exists():
+            return got
         for f in sorted(q.glob("*.yaml")):
             try:
                 os.rename(f, mine / f.name)
             except FileNotFoundError:
                 continue
             got.append(mine / f.name)
-            if len(got) == a.block:
+            if len(got) == n:
                 break
-        if not got:
-            break
-        r = fold_block(got, run / f"out_c{chip}" / f"b{b}")
+        return got
+
+    def settle(r, got):
         r["targets"] = [g.name for g in got]
         for g in got:
             os.rename(g, done / g.name)
         rec["blocks"].append(r)
         dump()
-        b += 1
+
+    b = 0
+    if a.width == 1:
+        while got := claim(a.block):
+            r = fold_block(got, run / f"out_c{chip}" / f"b{b}")
+            settle(r, got)
+            b += 1
+    else:
+        # while block k folds, the host thread preps block k+1 (queued first: it gates the next fold),
+        # then writes block k; that write is settled into the record one block later.
+        got = claim(a.width)
+        nxt = host.submit(prep, got) if got else None
+        last = None
+        while got:
+            sdir = run / f"out_c{chip}" / f"b{b}"
+            following = claim(a.width)
+            r, wf = fold_wide(nxt, sdir, lambda: host.submit(prep, following) if following else None)
+            nxt = r.pop("_next")
+            if last:
+                settle_wide(*last)
+            last = (r, wf, got)
+            got = following
+            if got and (run / "stop").exists():      # claimed before the stop: hand it back unfolded
+                nxt.result()
+                for g in got:
+                    os.rename(g, q / g.name)
+                got = []
+            b += 1
+        if last:
+            settle_wide(*last)
+        host.shutdown(wait=True)
     rec["done"] = time.time()
     rec["maxrss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
     dump()
@@ -230,7 +325,7 @@ def parent(a) -> int:
     for i, chip in enumerate(chips):
         env = dict(os.environ, TT_VISIBLE_DEVICES=chip)
         cmd = [sys.executable, __file__, "--worker", "--run-dir", str(run), "--target", a.target,
-               "--block", str(a.block), "--warmup", str(a.warmup)]
+               "--block", str(a.block), "--width", str(a.width), "--warmup", str(a.warmup)]
         if a.mode == "capped":
             for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
                 env[k] = str(a.threads)
@@ -446,7 +541,9 @@ def main() -> int:
     ap.add_argument("--target", default="cfcb")
     ap.add_argument("--folds-per-chip", type=int, default=12)
     ap.add_argument("--block", type=int, default=4)
-    ap.add_argument("--warmup", type=int, default=2)
+    ap.add_argument("--width", type=int, default=1,
+                    help="Boltz-2 cross-fold batch width; >1 folds blocks of this many through predict_many")
+    ap.add_argument("--warmup", type=int, default=2, help="private blocks (folds at --width 1) before the barrier")
     ap.add_argument("--duration-s", type=float, default=0,
                     help="steady window length; 0 = fold --folds-per-chip each and stop when the queue drains")
     ap.add_argument("--min-fold-s", type=float, default=6.0, help="queue depth for --duration-s")
