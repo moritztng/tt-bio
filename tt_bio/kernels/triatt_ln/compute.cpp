@@ -77,8 +77,10 @@ ALWI void transpose_bias(uint32_t a_cb, uint32_t cb, uint32_t slot) {
     pack_tile<true>(0, cb, slot);
     tile_regs_release();
     cb_pop_front(bias_cb, 1);
-    mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);   // the next full block's; a tail inits its own
-    reconfig_data_format(w_cb, a_cb);
+    if constexpr (NFULL > 0) {
+        mm_block_init_short(a_cb, w_cb, false, SBW, 1, Kt);   // the next full block's; a tail inits its own
+        reconfig_data_format(w_cb, a_cb);
+    }
 }
 
 template <uint32_t W>

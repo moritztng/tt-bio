@@ -225,7 +225,15 @@ void kernel_main() {
     for (uint32_t i = 0; i < nrows; ++i) {
         const uint32_t r = rows[i];
 #else
-    for (uint32_t q = first; q < first + count; ++q) {
+    const uint32_t stagger =
+#ifdef WS_STAGGER
+        (count > 1) ? ((first / count) & 1u) : 0u;
+#else
+        0u;
+#endif
+    for (uint32_t qi = 0; qi < count; ++qi) {
+        const uint32_t qj = qi + stagger;
+        const uint32_t q = first + (qj >= count ? qj - count : qj);
 #ifdef WS_PB_PAIR   // the writer's order: the two pair rows of a 64 B bias write are consecutive
         const uint32_t r = (((q >> 1) / WS_PB_NT) * 2 + (q & 1)) * WS_PB_NT + (q >> 1) % WS_PB_NT;
 #else
@@ -247,8 +255,10 @@ void kernel_main() {
         }
 #endif
 #if defined(WS_RESID) && !defined(WS_RES_X)
+#ifndef WS_MERGE_RD
         noc_async_read_barrier();
         cb_push_back(cb_x, KT);
+#endif
         cb_reserve_back(cb_res, CT);
         uint32_t wr = get_write_ptr(cb_res);
         for (uint32_t c = 0; c < CT; ++c, wr += tr) {
@@ -270,7 +280,7 @@ void kernel_main() {
 #endif
 #endif
         noc_async_read_barrier();
-#if !defined(WS_RESID) || defined(WS_RES_X)
+#if !defined(WS_RESID) || defined(WS_RES_X) || defined(WS_MERGE_RD)
         cb_push_back(cb_x, KT);
 #endif
 #ifdef WS_RELU_BW
