@@ -25,18 +25,15 @@ export TT_BIO_LEASE_HOLDER=worker:bzg-batch-grade CHIP ROW
 echo "$(date -u +%FT%TZ) chip $CHIP: reset then $*"
 
 # The chip lock is held across the reset AND the folds (fd 9 survives the exec below), so no sibling leg can
-# reset a chip this one is folding on. Resets themselves are serialised box-wide: eight concurrent `tt-smi -r`
-# on .33 left every one of this row's chips reading 0xffffffff (2026-12-16 14:34Z), and a chip left dirty by
-# an earlier process needs a second reset anyway, so retry until the board re-initialises.
+# reset a chip this one is folding on, and resets are serialised box-wide: eight concurrent `tt-smi -r` on .33
+# left every chip they touched reading 0xffffffff (2026-12-16 14:34Z). Whether the reset worked is answered by
+# the fold opening the chip, NOT by `tt-smi -ls`: enumeration walks the whole cluster and fails on ANY dirty
+# chip on the box, including other rows' chips this row must not reset. The caller retries the whole leg.
 exec 9> "/tmp/bzg-chip-$CHIP.lock"
 flock -x 9
-for i in 1 2 3 4; do
-  flock -x /tmp/bzg-reset.lock -c \
-    "timeout 300 tt-smi -r $CHIP >> $ROW/reset_c$CHIP.log 2>&1; sleep 5; timeout 240 tt-smi -ls > /dev/null 2>&1" \
-    && break
-  echo "$(date -u +%FT%TZ) chip $CHIP: reset attempt $i did not clear the board" | tee -a "$ROW/reset_c$CHIP.log"
-  sleep $((15 * i))
-done
+flock -x /tmp/bzg-reset.lock -c "timeout 300 tt-smi -r $CHIP >> $ROW/reset_c$CHIP.log 2>&1"
+sleep 5
+
 # Two cores per chip process (the campaign's launch recipe): uncapped host threads read 16.3-16.9 s against
 # 9.73 s quiet and took loadavg to 140 (bzg-orchestrator 2026-12-16).
 exec taskset -c "$CHIP,$((CHIP + 32))" env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 "$PY" "$@"
