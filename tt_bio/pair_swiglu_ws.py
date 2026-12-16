@@ -71,6 +71,7 @@ def _ln_budget(t1=False) -> int:
 # 20.95 -> 20.05 ms at 640 tokens, 6.18 -> 5.26 ms at 320, 1000 MHz). False forces the per-core read, for A/B.
 WEIGHTS_MCAST = True
 WFL = True  # writer uses noc_async_writes_flushed() per row + one final barrier (bit-exact)
+WS_OPT = True  # BH I/O + scheduling opts (nostall/stagger/merge_rd/rd_pace); False for A/B
 
 
 SILU_POLY = 2  # ws5 on WH 1000 MHz: c_z 128 fast 5.64 -> 4.77 ms, c_z 256 13.08 -> 11.28, rel_rms to float64 unchanged
@@ -378,10 +379,12 @@ def pair_swiglu(x, w12, w3, fidelity=ttnn.MathFidelity.HiFi4, defines=(), silu_p
         assert not is_wormhole(), "silu_poly=3 (SFPLUTFP32) is Blackhole-only"
         defines = tuple(defines) + (("WS_SILU_LUT2", "1"),)
     if pack_silu and silu_poly in (1, 2, 3):
-        defines = tuple(defines) + (("WS_PACK_SILU", "1"), ("WS_PSILU_NOSTALL", "1"))
-    if rows is None and not any(k == "WS_PB_PAIR" for k, _ in defines):
+        defines = tuple(defines) + (("WS_PACK_SILU", "1"),)
+        if WS_OPT:
+            defines = defines + (("WS_PSILU_NOSTALL", "1"),)
+    if WS_OPT and rows is None and not any(k == "WS_PB_PAIR" for k, _ in defines):
         defines = tuple(defines) + (("WS_STAGGER", "1"),)
-    if resid is not None:
+    if WS_OPT and resid is not None:
         defines = tuple(defines) + (("WS_MERGE_RD", "1"), ("WS_RD_PACE", "2"))
     if WFL:
         defines = tuple(defines) + (("WS_WFL", "1"),)
