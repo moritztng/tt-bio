@@ -241,10 +241,15 @@ BH_LEVERS_FAST = LEVERS_FAST | {"dit_shoist", "ie_dev", "dit_qkvf", "dit_qkvf_h4
 # torch.equal at the op, byte-identical CIFs. Op at 512: ending tail 1.554 -> 1.344 ms. p300c 512 x 1 normal on
 # +trimul_t1,+ws_l1dest, 9 in-process pairs at AICLK 1331-1350 MHz: -0.036 s median, 8/9 pairs (r2a_pipe9, bzx-trunk-roof,
 # 2026-12-16).
+# triatt_ln_b8 + triatt_ln_b8g + transition_b8 (triangle attention's fused LN projections write q/k/v and the gate
+# bfp8, the pair transitions run bfp8): normal grade, 11 complexes x 4 seeds, ipTM -0.0341 (CI touches 0), CA-lDDT
+# +0.0000, same-seed pose 1.034 A against a 1.569 A seed floor, docking 24/44 both arms. p300c 512 x 1 at AICLK 1350:
+# -0.282 s, 15/15 pairs; -0.297 s on a second die (bzg-precision-graded, 2026-12-16). trimul_t1b8/t1g8 stay out:
+# stacked with these they fail ipTM.
 BH_LEVERS_NORMAL = LEVERS_NORMAL | {"triatt_tail", "adaln_mod", "transition_ws", "ws_resid", "atom_l1", "dit_qkvf",
                                    "dit_qkvf_h4", "trimul_t2", "atom_kvw", "trimul_x8", "pair_x8t", "triatt_k1",
                                    "triatt_ln", "trimul_t1", "ws_l1dest", "dit_shoist", "adaln_at",
-                                   "triatt_tail_t_pipe"}
+                                   "triatt_tail_t_pipe", "triatt_ln_b8", "triatt_ln_b8g", "transition_b8"}
 
 
 def _under_levers(method):
