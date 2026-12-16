@@ -41,7 +41,7 @@ def main():
     ensure_p300_mesh_descriptor()
     import tt_baseline as baseline
     import clocksample
-    from tt_bio import tenstorrent as engine, trimul_tail as tt
+    from tt_bio import bmm_res as br, tenstorrent as engine, trimul_tail as tt
     import placement
 
     # Only for the cfcb speed fixture. Both trunk and confidence form the pair
@@ -80,16 +80,20 @@ def main():
             arm_name = placement.ARM
             placement.select(engine, tt, arm_name)
             before = placement.counters(tt)
+            bres0 = br.STATS[0]
             masks, gathered = tt.MASK_STATS[0], tt.T1_GMASK_STATS[0]
             result = predict()
             masked = tt.MASK_STATS[0] - masks
             moved = tt.T1_GMASK_STATS[0] - gathered
+            bres = br.STATS[0] - bres0
             # The 32 MSA calls omit the mask. Only trunk and confidence can move it.
             expected = 528 if arm_name.startswith(("gm_", "fg")) else 0
             if (masked, moved) != (528, expected):
                 raise RuntimeError(f"{arm_name} masked={masked} gathered={moved}, expected 528/{expected}")
+            if arm_name == "gm_bres_a+xy" and bres != 560:
+                raise RuntimeError(f"{arm_name} bmm_res served={bres}, expected 560")
             counts = placement.verify_dispatch(tt, before, arm_name, 560)
-            print(f"placement={arm_name} served={counts[:2]} fused={counts[2:4]} multicast={counts[4]} gathered={moved}/{masked}", flush=True)
+            print(f"placement={arm_name} served={counts[:2]} fused={counts[2:4]} multicast={counts[4]} gathered={moved}/{masked} bres={bres}", flush=True)
             return result
 
         return checked, meta, state

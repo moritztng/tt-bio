@@ -9,7 +9,7 @@ from perf.bzg_astra import placement
 
 ROOT = placement.ROOT
 KNOBS = ("T1_ROWS", "T1_SPLIT", "T1_NB", "T1_MCAST", "T1_FG", "T1_GMASK", "T1_PSIG",
-         "T1_WFL", "T1_ZPRE", "T1_LN_BLK", "T1_L1_OUTPUT", "T1_L1_BACK")
+         "T1_WFL", "T1_ZPRE", "T1_LN_BLK", "T1_L1_OUTPUT", "T1_L1_BACK", "T2_MCAST")
 CANDIDATES = ("b+xy", *placement.SCHEDULE_ARMS)
 
 
@@ -27,9 +27,11 @@ def install(engine, tt, arm):
     Only this single-worker process registers the schedule. Multi-sample
     confidence batches can have B > 1 and must keep the original descriptors.
     """
+    from tt_bio import bmm_res as br
     lever = "astra_" + arm.replace("+", "_")
     engine.LEVERS += (lever,)
     original = engine.TriangleMultiplication.__call__
+    orig_ws = engine.ws_swiglu
     binary = arm.startswith(("fg", "gm_"))
     if binary:
         tt.T1_FG_KEYS.add((4, 8, 4))
@@ -54,9 +56,24 @@ def install(engine, tt, arm):
         finally:
             module.mask01 = mask01
             vars(tt).update(defaults)
+            br.FORCE_SPLIT = 0
+            engine.WS_LN_L1 = False
+            engine.WS_PSILU = False
             engine.set_trimul_subblock(subblock)
 
+    def checked_ws(*args, **kwargs):
+        if arm == "gm_bres_a+xy" and engine.lever(lever):
+            engine.WS_LN_L1 = True
+            engine.WS_PSILU = True
+            try:
+                return orig_ws(*args, **kwargs)
+            finally:
+                engine.WS_LN_L1 = False
+                engine.WS_PSILU = False
+        return orig_ws(*args, **kwargs)
+
     engine.TriangleMultiplication.__call__ = checked
+    engine.ws_swiglu = checked_ws
     return f"{lever}:L=+{lever}" + ("+trimul_t1_fgmask" if binary else "")
 
 
