@@ -46,6 +46,8 @@ def main() -> int:
     ap.add_argument("--prep", choices=("once", "per-block"), default="per-block",
                     help="per-block featurises every block's inputs fresh, on a prefetch thread "
                          "beside the previous block's fold, the way the serving loop does")
+    ap.add_argument("--save-coords", action="store_true",
+                    help="write each block's slot-0 coordinates beside --out, for an A/B in Angstrom")
     ap.add_argument("--legacy-rng", action="store_true",
                     help="A/B control: featurise off the global RNG, as before the fix")
     ap.add_argument("--out", required=True)
@@ -165,6 +167,10 @@ def main() -> int:
                "plddt": [round(float(p["plddt"].mean()), 6) for p in preds],
                "plddt_dig": [_dig(p["plddt"]) for p in preds]}
         rec["trunk_equal_across_folds"] = len(set(rec["s"])) == 1 and len(set(rec["z"])) == 1
+        if a.save_coords:
+            import numpy as np
+            np.save(out_path.with_name(f"{out_path.stem}_coords_b{i}.npy"),
+                    preds[0]["coords"].detach().float().cpu().numpy())
         out["blocks_out"].append(rec)
         dump()
 
