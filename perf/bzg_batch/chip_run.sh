@@ -31,8 +31,17 @@ echo "$(date -u +%FT%TZ) chip $CHIP: reset then $*"
 # chip on the box, including other rows' chips this row must not reset. The caller retries the whole leg.
 exec 9> "/tmp/bzg-chip-$CHIP.lock"
 flock -x 9
-flock -x /tmp/bzg-reset.lock -c "timeout 300 tt-smi -r $CHIP >> $ROW/reset_c$CHIP.log 2>&1"
-sleep 5
+# A Galaxy chip's ARC needs ~30 s after `tt-smi -r` before it is back: opening it 5 s later reads heartbeat
+# 0xffffffff and tt-bio refuses the chip as dead (2026-12-16, seven chips "dead" that a reset plus 30 s
+# revived). Wait for the heartbeat, not for a fixed sleep. On .33 the UMD index is the /dev node + 8.
+NODE=${NODE:-$((CHIP - 8))}
+hb() { cat "/sys/class/tenstorrent/tenstorrent!$NODE/tt_heartbeat" 2>/dev/null; }
+for i in 1 2 3; do
+  flock -x /tmp/bzg-reset.lock -c "timeout 300 tt-smi -r $CHIP >> $ROW/reset_c$CHIP.log 2>&1"
+  for _ in $(seq 1 12); do sleep 5; [ "$(hb)" != 4294967295 ] && break; done
+  [ "$(hb)" != 4294967295 ] && break
+  echo "$(date -u +%FT%TZ) chip $CHIP: ARC still dead after reset $i" | tee -a "$ROW/reset_c$CHIP.log"
+done
 
 # Two cores per chip process (the campaign's launch recipe): uncapped host threads read 16.3-16.9 s against
 # 9.73 s quiet and took loadavg to 140 (bzg-orchestrator 2026-12-16).
