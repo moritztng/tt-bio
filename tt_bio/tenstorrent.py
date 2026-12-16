@@ -1087,6 +1087,10 @@ _FAST_MODE = False
 #                   `atom_frame`): no pad, frame concat, head split, head join or slice per block (state/opendde-v2/WC/ATOMTX.md)
 #   atom_adaln32    with atom_frame on an fp32 atom stack: each atom AdaLN as `fp32_ln.adaln` (one program for layer_norm
 #                   then addcmul; exact fp32 statistics, so not bit-exact: GATED, state/opendde-v2/WC/ATOMTX.md)
+#   atom_mod        a bf16 atom AdaLN (Boltz-2's atom DiT) as two programs, layer_norm then one addcmul against a
+#                   sigmoid(scale) memoised per rollout beside the (scale, shift) memo, where it ran five (copy to L1,
+#                   layer_norm, sigmoid-multiply, add, copy to DRAM). The product is not rounded before the add, so
+#                   not bit-exact: GATED (state/bzx/DIFFUSE.md P3).
 #   atom_ws         the atom transformer's conditioned transition, linear_b(silu(an a1) * (an a2)), as one
 #                   `pair_swiglu_ws` program (weights in L1, the hidden never leaves the core) where a1, a2, the
 #                   multiply and b ran; bf16 out, cast back to the stream: GATED, state/opendde-v2/WC/ATOMTX.md
@@ -1106,7 +1110,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
           "transition_b8", "opm_b8", "atom_sdpa", "trimul_ibw", "trimul_tail", "trimul_b8in",
           "trimul_gin", "trunk_hifi3", "dit_sdpa32", "silu_f32", "ln_f32", "triatt_tail", "transition_bw",
           "transition_shard", "dit_mm16", "atom_k1", "dit_b8", "dit_qkv16", "atom_mm16", "adaln_mod", "atom_kvcat", "atom_frame", "atom_adaln32", "atom_ws", "atom_gres",
-          "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
+          "atom_mod", "swiglu_fc12g", "msa_sample", "dit_sdpa_pm", "dit_s16", "dit_chunk", "dit_bpad", "conf_bins", "trimul_t1", "trimul_t2",
           "trimul_t2g", "triatt_tail_bias", "dit_cond_hifi2", "transition_ws", "ws_ln", "trimul_t1_dram",
           "trimul_t2m", "trimul_t2cm", "dit_fuse", "pair_mm", "ref_memo", "edm_device", "ws_l1acc", "ws_resid", "pib_where", "relp_host",
           "trimul_t2w", "narrow_bw16", "ws_l1dest", "opm_jd", "trimul_gin_hifi2", "trimul_gin_b8",
@@ -1145,7 +1149,7 @@ LEVERS = ("lofi", "trimul_l1x2", "inproj_k6", "inproj_split", "acc_off", "diffus
 # trunk_trace changes no arithmetic -- a replay is the captured program on new input-buffer contents --
 # so it owes a digest comparison rather than a fold grade. It is named here so that it stays out of
 # every shared --fast set until RFD4's own set asks for it.
-UNGRADED_LEVERS = frozenset({"triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
+UNGRADED_LEVERS = frozenset({"atom_mod", "triatt_tail_pg", "trimul_t1b8_near", "pwa_mm_hifi3", "atom_ws", "atom_gres", "trunk_trace", "triatt_tail_zt", "triatt_sdpa_tail", "triatt_head_groups", "triatt_tail_free", "dit_z16", "dit_bf16", "atom_kvcat", "bres_ta_hifi3", "pz_device", "trimul_b8in", "inproj_k6", "inproj_split", "dit_bpad", "atom_mm16", "triatt_tail_bias", "dit_cond_hifi2", "ws_ln", "dit_fuse",
                              "pair_mm", "ref_memo", "trimul_t2m", "edm_device", "ws_l1acc", "pib_where", "relp_host", "trimul_t2w",
                              "narrow_bw16", "ws_l1dest", "trimul_gin_hifi2", "trimul_gin_b8",
                              "ef2_bit_draw", "ef2_pair_init", "ef2_lm_combine",
@@ -16198,7 +16202,7 @@ def _dit_fc123g_kb(pm, pn, kt, bw_max, fp32_dest, in0_tb=2048, in1_tb=2048, out_
     return None
 
 
-def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
+def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None, out_fn=None):
     """`b_to_a((silu(a w_gt) * (a w_sw)) * (a w_ab))`, the token DiT's conditioned transition (`dit_shard`), with
     the three [N, 2D] hidden products block-sharded in L1, or None where no grid fits. `a` is read from wherever it
     is and the output goes to DRAM. Shipped, each hidden product goes to DRAM and back (ditshard.py: the whole block
@@ -16206,7 +16210,11 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
 
     `w3` (w_gt, w_sw and w_ab interleaved per core column, `_fc12_interleave`) computes the hidden product in one
     fc12g pass (`dit_fc123g`): no hidden tensors and no separate multiplies. A shape fc12g cannot build falls back
-    to the three linears, and only that shape."""
+    to the three linears, and only that shape.
+
+    `out_fn(b)`, when given, computes the output from the hidden product in place of the `w_ba` linear (`dit_gres`:
+    the gated residual in that projection's epilogue) and returns None where it declines; the result is then
+    `(out, True)` if it served, `(out, False)` if the linear did."""
     xs = [int(d) for d in a.padded_shape]
     mt, kt = prod(xs[:-1]) // 32, xs[-1] // 32
     nt, ct = int(w_sw.shape[-1]) // 32, int(w_ba.shape[-1]) // 32
@@ -16248,8 +16256,11 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
                                        memory_config=mc, dtype=a.dtype))
             b = ttnn.multiply_(hid[1], hid[0], input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
             b = ttnn.multiply_(b, hid[2])
-        out = ttnn.linear(b, w_ba, program_config=cfg(pn, ct // gx), compute_kernel_config=ckc, dtype=a.dtype,
-                          memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = out_fn(b) if out_fn is not None else None
+        fused = out is not None
+        if out is None:
+            out = ttnn.linear(b, w_ba, program_config=cfg(pn, ct // gx), compute_kernel_config=ckc, dtype=a.dtype,
+                              memory_config=ttnn.DRAM_MEMORY_CONFIG)
     except Exception as e:  # noqa: BLE001  a circular-buffer clash beside live L1: the interleaved path from then on
         for t in hid:
             ttnn.deallocate(t)
@@ -16259,7 +16270,7 @@ def _dit_transition_sharded(a, w_sw, w_gt, w_ab, w_ba, ckc, w3=None):
     for t in hid:
         ttnn.deallocate(t)
     _latch("dit_shard", "served")
-    return out
+    return (out, fused) if out_fn is not None else out
 
 
 def _ws_applies(x, ckc) -> bool:
@@ -18135,6 +18146,7 @@ class AdaLN(Module):
         # Kept apart so a reset can free the pair without touching the caller's `s`.
         self._s_memo = None
         self._s_memo_src = None
+        self._sig_memo = None       # atom_mod: sigmoid of the memo's scale, keyed by the memo pair itself
         account_state.register(self.drop)
         self.s_norm_weight = self.torch_to_tt("s_norm.weight", dtype=dtype)
         self.s_scale_weight = self.torch_to_tt("s_scale.weight", dtype=dtype)
@@ -18143,8 +18155,8 @@ class AdaLN(Module):
 
     def drop(self):
         """Free the memo, a projection of the last input's conditioning (`tt_bio.account_state`)."""
-        account_state.free(*(self._s_memo or ()))
-        self._s_memo = self._s_memo_src = None
+        account_state.free(*(self._s_memo or ()), *(self._sig_memo or ())[:1])
+        self._s_memo = self._s_memo_src = self._sig_memo = None
 
     def _settle_weights(self):
         for name in ("s_norm_weight", "s_scale_weight", "s_scale_bias", "s_bias_weight"):
@@ -18202,6 +18214,22 @@ class AdaLN(Module):
             return self._s_memo
         return s_scale, s_bias
 
+    def _atom_mod(self, a, s, large_seq_len, memory_config):
+        """`atom_mod`: `shift + layer_norm(a) * sigmoid(scale)` as layer_norm then one addcmul, the sigmoid taken
+        once per rollout off the memoised scale; None where the scale is not memoised (a call outside a rollout)."""
+        terms = self.s_terms(s, large_seq_len)
+        if terms is not self._s_memo or tuple(terms[0].shape) != tuple(a.shape):
+            return None
+        if self._sig_memo is None or self._sig_memo[1] is not terms:
+            if self._sig_memo is not None:
+                ttnn.deallocate(self._sig_memo[0])
+            self._sig_memo = (ttnn.sigmoid(terms[0], memory_config=ttnn.DRAM_MEMORY_CONFIG), terms)
+        an = ttnn.layer_norm(a, epsilon=1e-5, compute_kernel_config=self.compute_kernel_config,
+                             memory_config=memory_config)
+        out = ttnn.addcmul(terms[1], an, self._sig_memo[0], value=1.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(an)
+        return out
+
     def folded_weights(self):
         """`(gamma * s_scale_w, s_scale_b, gamma * s_bias_w)` for the concatenated projection.
 
@@ -18237,6 +18265,10 @@ class AdaLN(Module):
             # atom_frame rows are whole tiles, so the token DiT's one-program fp32 AdaLN serves the atoms too.
             w = int(a.shape[-1])
             out = _fp32_ln.adaln(a, _ColWin(s_terms[0], 0, w), _ColWin(s_terms[1], 0, w), 1e-5, dtype or ttnn.float32)
+            if out is not None:
+                return out
+        if self.atom_level and s_terms is None and _B2_ADALN_S_MEMO and lever("atom_mod") and a.dtype == ttnn.bfloat16:
+            out = self._atom_mod(a, s, large_seq_len, memory_config)
             if out is not None:
                 return out
         if self.atom_level:
@@ -18340,9 +18372,15 @@ class ConditionedTransitionBlock(Module):
         given, is added to the gated output here (`residual + s_out * b_a`, one op under dit_shoist)."""
         s_terms, s_out = cond if cond is not None else (None, None)
         a = self.adaln(a, s, large_seq_len=large_seq_len, s_terms=s_terms)
+        gres = self._gres_fn(s_out, residual)
         b_a = (_dit_transition_sharded(a, self.swish_weight, self.gates_weight, self.a_to_b_weight,
-                                       self.b_to_a_weight, self.compute_kernel_config, self._w123())
+                                       self.b_to_a_weight, self.compute_kernel_config, self._w123(), out_fn=gres)
                if lever("dit_shard") and not self.atom_level and self.a_to_b_gate else None)
+        if gres is not None and b_a is not None:
+            b_a, fused = b_a
+            if fused:
+                ttnn.deallocate(a)
+                return b_a
         if b_a is not None:
             ttnn.deallocate(a)
             if s_out is None:
@@ -18380,6 +18418,10 @@ class ConditionedTransitionBlock(Module):
         else:
             ttnn.deallocate(a)
             b = a_swish
+        out = gres(b) if gres is not None else None
+        if out is not None:
+            ttnn.deallocate(b)
+            return out
         if s_out is None:
             s = ttnn.linear(
                 s,
@@ -18397,6 +18439,15 @@ class ConditionedTransitionBlock(Module):
         )
         ttnn.deallocate(b)
         return self._gated_residual(b_a, s, s_out, residual)
+
+    def _gres_fn(self, s_out, residual):
+        """`dit_gres` on the transition: `b -> residual + s_out * (b @ b_to_a)` as one mm_gres program, returning
+        None where it declines; None outright unless the token DiT hands in a windowed gate and the residual."""
+        if residual is None or self.atom_level or not isinstance(s_out, _ColWin) or not lever("dit_gres"):
+            return None
+        ckc = self.compute_kernel_config
+        k1 = bool(getattr(ckc, "fp32_dest_acc_en", False))
+        return lambda b: dit_gres_mm(b, self.b_to_a_weight, s_out, residual, ckc, k1)
 
     @staticmethod
     def _gated_residual(b_a, s, s_out, residual):
