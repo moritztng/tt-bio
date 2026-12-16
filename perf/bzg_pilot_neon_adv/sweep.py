@@ -41,6 +41,8 @@ S.LN = {
     "default": {},
     "clamp4": {"SPLIT": 16, "split_rows": clamp4},
     "split2": {"SPLIT": 2},
+    "split4": {"SPLIT": 4},
+    "split8": {"SPLIT": 8},
     "bgl1": {"BIAS_L1": True},
     "wb4": {"OUT_ROWS": 8, "WB": 4},
     "wb4_bgl1": {"OUT_ROWS": 8, "WB": 4, "BIAS_L1": True},
