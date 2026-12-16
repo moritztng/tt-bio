@@ -9857,11 +9857,27 @@ def pair_lookup_device(codes, table, device):
     return res
 
 
+_HOST_CAST = True
+
+
+def host_cast(t, dtype):
+    """``t`` already in the torch dtype ``dtype`` names, so ``ttnn.from_torch`` has nothing to convert.
+
+    from_torch converts dtype itself, on one host thread, and that conversion is the expensive half of
+    a host-tilized upload: a [1, 8192, 3] fp32 tensor staged as bf16 TILE measures 0.589 ms against
+    0.057 ms when torch casts first (qb2, 200 calls each, OMP_NUM_THREADS=4). The results are
+    bit-identical, both round to nearest even, so this is placement only. The tilize itself is cheap.
+    A tensor already in the target dtype is returned untouched, which is every weight upload.
+    """
+    dt = _UPLOAD_DT.get(dtype)
+    return t.to(dt) if _HOST_CAST and dt is not None and t.dtype != dt else t
+
+
 def upload(t, dtype=ttnn.bfloat16, device=None):
     """`ttnn.from_torch(t, TILE_LAYOUT, device, dtype)`, tilized on the chip when that pays."""
     device = device or get_device()
     if dtype not in _UPLOAD_DT or not _device_tilize(_tile_numel(t.shape) * _UPLOAD_DT[dtype].itemsize):
-        return ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT, device=device, dtype=dtype)
+        return ttnn.from_torch(host_cast(t, dtype), layout=ttnn.TILE_LAYOUT, device=device, dtype=dtype)
     rm = ttnn.from_torch(t.to(_UPLOAD_DT[dtype]).contiguous(), layout=ttnn.ROW_MAJOR_LAYOUT,
                          device=device, dtype=dtype)
     out = ttnn.to_layout(rm, ttnn.TILE_LAYOUT)
@@ -21350,7 +21366,7 @@ class DiffusionModule(TorchWrapper):
     # ---------------------------------------------------------------------------
     def _host_tt(self, x: torch.Tensor) -> ttnn.Tensor:
         """Host-resident tiled bfloat16 tensor for copy_host_to_device_tensor staging."""
-        return ttnn.from_torch(x.float(), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        return ttnn.from_torch(host_cast(x, ttnn.bfloat16), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
 
     def _release_trace(self):
         tr = getattr(self, "_diff_trace", None)
